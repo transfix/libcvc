@@ -551,6 +551,12 @@ struct carrot_params {
   float reach_tol = 0.8f; // normalized "arrived" radius
   float a_max = 1.5f;     // brake decel used by the parked branch
   float dt = 0.06f;       // world dt
+  // The frame's normalized units per libcvc's default frame's (a navigator at nav scale s:
+  // s / 0.05). The FSM's thresholds on an agent's progress (stalled, closing, its wall-mode exit)
+  // are their 0.05-frame values times this, so they keep their size in metres: at 1/300 a Humvee
+  // covers 0.08 units a second, and 0.15 units in 40 ticks took it for stalled. Its carrots stay
+  // where they are, in the policy's units. 1: swarm.py's FSM, bit for bit.
+  float progress_scale = 1.0f;
 };
 
 // Advance the carrot FSM one tick and place each agent's steering carrot,

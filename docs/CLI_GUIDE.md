@@ -750,17 +750,51 @@ A **manifest** (`cvc.world_manifest/1`) is what a sealed role holds: `{"worlds":
 cvc terrain family family.json --id                # the family's id (--canonical: its bytes too)
 cvc terrain family family.json --range 1..20       # "<index> <world id>" a line
 cvc terrain family family.json --range 1..20 --specs > worlds.jsonl   # a registry file
+cvc terrain family cvc:town --range 10000..10031   # one of libcvc's own families, by name
+cvc terrain families                               # libcvc's families: name, id, seeds, ranges, base
+cvc terrain families --json                        # the same, one JSON object a line
+cvc terrain families town > town.family.json       # a family's file, as shipped
 cvc terrain split split.json                       # the split's id and each role's size
 cvc terrain split split.json --family family.json --role train        # the role's world ids
 cvc terrain seal test.json --store /campaigns/sealed                  # prints the digest
 cvc terrain open <digest> --store /campaigns/sealed --campaign spring-run
 ```
 
+**libcvc's own families** are compiled in and named `cvc:<name>` wherever a family file is taken (`family`, `split
+--family`, and a split's `"family"`, which may be written `"cvc:town"` and is read as its id;
+[roadmap/WORLD_IDENTITY.md §7](roadmap/WORLD_IDENTITY.md#7-families-splits-and-sealed-sets-wi4)). A split whose family
+is one of them needs no `--family`. libcvc ships no splits; a new one takes the convention train 1–99,999,
+validation 100,000–199,999, test from 200,000 up.
+
 `split --family` also checks the split against its family (the ids match, every range is inside the seeds, no listed
 world id is a member some range holds). `seal` writes the manifest's bytes, as given, into the store and prints their
 SHA-256; `open` prints them and appends a line (time, campaign, digest, user, host, outcome) to the store's
 `open.log`. A campaign's second open of a manifest is refused (and logged as `refused`) unless `--again` is given
 (logged as `again`). Keep the store outside any repository that trains on it; libcvc gives the tool, not the store.
+
+---
+
+## Run Collections
+
+`cvc nav runs` reads many training runs and scored episodes as one table, keyed by the world each ran on
+([NAV_LAB.md, "Run collections"](NAV_LAB.md#run-collections); design in
+[roadmap/NAV_RUN_COLLECTIONS.md](roadmap/NAV_RUN_COLLECTIONS.md)). RUNS are `cvc.nav.runs/1` indexes, directories (their
+`index.jsonl`, or indexed on the fly), run logs or training histories.
+
+```bash
+cvc nav runs index runs/b2 --out runs/b2/index.jsonl     # from the run logs and histories under it
+cvc nav runs ls runs/b2 --where "world.role == 'test' && world.amp_m >= 25"
+cvc nav runs ls runs/b2 --columns world.short,world.buildings,policy,metrics.reach --limit 0
+cvc nav runs agg runs/b2 --metric metrics.reach --group policy --bin world.amp_m --each
+cvc nav runs contrast runs/b2 --metric metrics.reach --a const --b state \
+    --bin world.buildings --quantiles 4 --trend world.buildings --json contrast.json
+```
+
+`agg` prints each group's and bin's mean with a two-level bootstrap interval (worlds, then episodes within each;
+`--cluster` names another column, `--resamples`, `--seed`, `--level`). `contrast` pairs B with A on the index's keys
+(world, seed, pair by default), and prints per bin B − A, its interval, its p-value Holm-adjusted across the bins and a
+Bonferroni-wide interval for all bins together; `--trend COLUMN` adds the slope of B − A against a world parameter.
+Bins: `--each` (each value), `--edges e0,e1,...` or `--quantiles N` (of the per-world values).
 
 ---
 

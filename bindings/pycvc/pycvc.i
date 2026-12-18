@@ -1477,6 +1477,7 @@ struct pycvc_py_conversion {
 %include "pycvc_secondary_structures.i" // ... as this does
 %include "pycvc_surface_curation.i"     // ... and this
 %include "pycvc_super_secondary.i"      // ... and this
+%include "pycvc_hls_surface.i"          // after mol.i: it takes a molecule
 
 // ── UTF-8 display-width utilities (cvc::text, roadmap §17) ───────────────
 // text_display_width / _pad_to_width / _truncate_to_width / … so a pycvc UI does
@@ -2930,7 +2931,8 @@ PYCVC_STATE_EXEC_ENUM(cvc::state_exec::resource_policy::mode, "_resource_policy_
          {"lock_enter", static_cast<int>(eval_phase::lock_enter)},
          {"lock_body", static_cast<int>(eval_phase::lock_body)},
          {"and_next", static_cast<int>(eval_phase::and_next)},
-         {"or_next", static_cast<int>(eval_phase::or_next)}}));
+         {"or_next", static_cast<int>(eval_phase::or_next)},
+         {"set_outer_value", static_cast<int>(eval_phase::set_outer_value)}}));
     using cvc::state_exec::step_kind;
     pycvc_add_to_module(
         d, "step_kind",

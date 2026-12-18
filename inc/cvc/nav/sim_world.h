@@ -80,6 +80,9 @@ public:
     double fov_rad = 6.283185307179586;
     veh_params veh;         // vehicle + integration params (rr/d_hat/dt/vmax/... /nsub)
     float reach_tol = 0.8f; // normalized "arrived" radius (also drives park)
+    // The carrot FSM's progress thresholds, in units of libcvc's default frame's
+    // (carrot_params::progress_scale: nav scale / 0.05). 1 keeps swarm.py's.
+    float carrot_progress_scale = 1.0f;
     // ARRIVAL (both default false = OFF, byte-identical). `stop_at_goal`: the drive holds each
     // agent's speed toward its goal to the speed from which it stops there (veh_params::stop_at),
     // so it comes to rest at the goal rather than meeting it at the speed the goal's pull leaves
@@ -447,11 +450,11 @@ public:
   // Add an agent and return its id. Its per-agent settings are the world's defaults: the scalar
   // vehicle (a per-agent column gets the scalar), no override, no intent path. With a plant set,
   // the plant adds its vehicle (vehicle_plant::add_vehicle, `vehicle`) at rest at the start, so
-  // `speed` is not used, and the agent reads its pose and limits back from it. Throws
+  // `speed` is not used, and the agent reads its pose and limits back from it. While nav_stats is
+  // armed the agent joins its episode from here (nav_stats_collector::add_agent). Throws
   // std::logic_error with a plant that cannot take vehicles at run time
-  // (vehicle_plant::resizable) or while nav_stats is armed (its episode counts the agents it
-  // began with), and std::invalid_argument for a plane out of range or a start or goal that is
-  // not finite; on a throw nothing has changed.
+  // (vehicle_plant::resizable), and std::invalid_argument for a plane out of range or a start or
+  // goal that is not finite; on a throw nothing has changed.
   std::uint64_t add_agent(const agent_spec &a);
   // Remove the agent with this id; false if there is none. A plant removes its vehicle. When no
   // other agent is in its belief plane and there is more than one, the plane goes too
@@ -601,6 +604,7 @@ public:
     cfg_.veh = c.veh; // all veh_params scalars are step-fresh (drive.h)
     refresh_columns(); // the per-agent columns are the world's own, wherever c's pointed
     cfg_.reach_tol = c.reach_tol;
+    cfg_.carrot_progress_scale = c.carrot_progress_scale;
     cfg_.sense_every = c.sense_every;
     cfg_.freeze_sense = c.freeze_sense;
     cfg_.l_occ = c.l_occ;

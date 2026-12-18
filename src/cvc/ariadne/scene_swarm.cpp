@@ -631,10 +631,15 @@ struct SceneSwarm::impl {
 
   build_request request_from_keys() const {
     build_request r;
-    r.agents = std::clamp(read_or<int>(app, key("agents"), spec.agents), 1, 100000);
+    r.agents =
+        std::clamp(read_or<int>(app, key("agents"), spec.agents), 1, std::max(1, spec.max_agents));
     r.belief = lower(read_or<std::string>(app, key("belief"), spec.belief));
     if (r.belief != "shared" && r.belief != "grouped" && r.belief != "private")
       r.belief = "grouped";
+    if (r.belief == "private" && spec.max_private_cells > 0.0) { // a grid per agent, capped
+      const double per = double(spec.grid) * spec.grid;
+      r.agents = std::max(1, std::min(r.agents, static_cast<int>(spec.max_private_cells / per)));
+    }
     r.fog = read_bool_or(app, key("fog"), spec.fog ? 1 : 0) != 0;
     r.seed = static_cast<unsigned>(std::max(0, read_or<int>(app, key("seed"), int(spec.seed))));
     r.plant = read_or<std::string>(app, key("plant"), spec.plant);

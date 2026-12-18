@@ -565,7 +565,9 @@ run is byte-unchanged.
 **Landed in part 2: `--controller coph`.** `pycvc.NavCophDriver` binds C5's `coph_driver` to a
 `nav_sim_world_create` handle. `pycvc_gl.cars` uses it: `Cars(..., coph={...})` and
 `step_coph()`, the template's `--controller coph` and the Run panel's CoPH choice (docs/CARS.md,
-"CoPH, natively").
+"CoPH, natively"). ARIADNE_WORLDS.md OW7k (c) (2026-12-13) deleted `Cars`: the template's cars
+are a document's vehicles, its `--controller coph` is `CophControl` from their state, and
+`pycvc.NavCophDriver` stays for a script's own `sim_world`.
 - **The Froude scale.** By default it is the car's length over a RoboRacer's: 1 for a RoboRacer,
   about 9 for a Humvee (D3, D4). `--coph-scale` sets it.
 - **The coefficient plots.** They show each car's account: the allocation residual, the work, the
@@ -618,6 +620,22 @@ router's last waypoint), and the goal only before a route is planned. `coph_upda
 - `CophFleet.TheEnergyAccountStaysAtRoundOffOverALongRun` checks each agent's summed jumps against
   torch's over the same crossing: -0.2239 and -0.1559. At the goal they were -0.3192 and -0.2124.
 - G8 is unchanged. Its scripted run never plans a route, so its target is the goal.
+
+**The router's snap fallback.** GRL-SNAM's topology ladder (CVC-Lab/GRL-SNAM#236) found a defect
+in `maze_route`, which `coph_maze_route` ports. The router takes a clear waypoint along its route,
+snaps it to the 0.1 m grid and checks the line to it again. Beside a wall's end the snapped line
+can fall within the 0.17 m clearance. The router then reports `unsafe_connector`, the same at
+every step, and the agent stays put. GRL-SNAM's local change 11 adds the navigation key
+`route_snap_fallback`: when the snapped waypoint fails the check, the router takes the nearest
+clear corner of the waypoint's grid cell, then the waypoint itself. Only demo 2c's learners set
+it.
+- `coph_maze_route` does the same when `coph_route_context::route_snap_fallback` is set.
+  `coph_learner_state` carries the flag into every stage's entry context, so replays route alike,
+  and `coph_agent::set_route_snap_fallback` sets it.
+- It is off by default, so the crossing, the goldens and the live parity route as before.
+- `CophMazeRoute.BesideAWallsEndTheSnapFallbackFindsAWayOn` replays three of the ladder's stalls
+  on demo 2c's aisles and rooms floors. Without the key the router reports `unsafe_connector`.
+  With it, it returns the Python router's waypoint and route, bit for bit.
 
 ## 5. Golden cases and tiers
 

@@ -1183,10 +1183,10 @@ TEST(AriadneHostVerbs, AMountsDataVerbsStayInItsScope) {
   EXPECT_TRUE(fs::exists(dir / "d.vgr"));
 }
 
-// A mounted document's data-load and data-generate resolve a relative path against its own
-// directory, as its data: block does (ARIADNE_SPEC.md 4.4), not the outer document's: a file only
-// beside the module loads and one only beside the document does not. The document's own programs
-// keep the document's directory.
+// A mounted document's data-load, data-generate and data-save resolve a relative path against its
+// own directory, as its data: block does (ARIADNE_SPEC.md 4.4), not the outer document's: a file
+// only beside the module loads and one only beside the document does not, and what it saves lands
+// beside it. The document's own programs keep the document's directory.
 TEST(AriadneHostVerbs, AMountsDataVerbsResolveAgainstItsOwnDirectory) {
   REQUIRE_YAML();
   const fs::path dir = test_dir("data_mount_dir");
@@ -1224,10 +1224,15 @@ TEST(AriadneHostVerbs, AMountsDataVerbsResolveAgainstItsOwnDirectory) {
         "  (data-load \"inner\" \"inner.rawiv\")\n"
         "  (data-load \"outer\" \"outer.rawiv\")\n"
         "  (data-generate \"made\" \"where\" \"{\\\"by\\\": \\\"m\\\"}\")\n"
+        "  (data-save \"pts\" \"saved.vgr\")\n"
         "root: [ { text: m } ]\n");
   const fs::path doc = write(dir, "p.ari",
                              "meta: {min_libcvc: 3.4.0}\n"
                              "root:\n  - load: mod/mod.ari\n    as: m\n");
+  cvc::point_classes pc;
+  pc.add("seeds", 1, 2, 3);
+  cvc::state::instance(app)("ui.docs.dd.includes.m.pts")
+      .data(boost::any(std::make_shared<const cvc::point_classes>(pc)));
   FtxuiBackend be;
   AppRuntime art(app, "ui.docs.dd");
   art.set_backend(be);
@@ -1241,6 +1246,8 @@ TEST(AriadneHostVerbs, AMountsDataVerbsResolveAgainstItsOwnDirectory) {
   EXPECT_TRUE(store->wait("ui.docs.dd.includes.m.data.made", 30.0))
       << data_status(app, "ui.docs.dd.includes.m.data.made");
   EXPECT_TRUE(same_dir(base_for("m"), mod)) << base_for("m");
+  EXPECT_TRUE(fs::exists(mod / "saved.vgr")) << "beside the module";
+  EXPECT_FALSE(fs::exists(dir / "saved.vgr"));
   // The document's own programs: its directory.
   std::string how = "running";
   art.run_program(R"((begin (data-load "outer" "outer.rawiv") (data-load "inner" "inner.rawiv")
@@ -1253,6 +1260,55 @@ TEST(AriadneHostVerbs, AMountsDataVerbsResolveAgainstItsOwnDirectory) {
   EXPECT_FALSE(store->wait("ui.docs.dd.data.inner", 30.0));
   EXPECT_TRUE(store->wait("ui.docs.dd.data.made", 30.0));
   EXPECT_TRUE(same_dir(base_for("d"), dir)) << base_for("d");
+}
+
+// A document's data: entry and its own program's (data-generate) with the same generator and
+// params ask from one directory, so they share one dataset, made once, however the document's path
+// was spelled when it was opened: through a `..`, in another letter case where names ignore it, or
+// through a directory link. (The loader and the host each work out the document's directory, and
+// a made dataset's store key holds it.)
+TEST(AriadneHostVerbs, ADocumentsGeneratedDatasetIsOneHoweverItsPathIsSpelled) {
+  REQUIRE_YAML();
+  const fs::path dir = test_dir("generated_spelling");
+  const fs::path real = dir / "Docs";
+  fs::create_directories(real);
+  write(real, "g.ari",
+        "meta: {min_libcvc: 3.4.0}\n"
+        "data:\n"
+        "  made: { generate: where, params: { by: x } }\n"
+        "root: [ { text: g } ]\n");
+  std::vector<std::pair<std::string, fs::path>> spellings{
+      {"as made", real / "g.ari"}, {"through ..", real / ".." / "Docs" / "g.ari"}};
+#if defined(_WIN32)
+  spellings.emplace_back("in another case", dir / "docs" / "g.ari");
+#endif
+  std::error_code ec;
+  fs::create_directory_symlink(real, dir / "link", ec); // not everywhere (Windows: a privilege)
+  if (!ec)
+    spellings.emplace_back("through a link", dir / "link" / "g.ari");
+  for (const auto &[how, path] : spellings) {
+    SCOPED_TRACE(how + ": " + path.string());
+    cvc::app app;
+    const auto runs = std::make_shared<std::atomic<int>>(0);
+    register_data_generator(app, "where", [runs](DataDecode &) {
+      ++*runs;
+      return std::vector<cvc::archive::file>{}; // no files, no as: it wrote what it makes
+    });
+    FtxuiBackend be;
+    AppRuntime art(app, "ui.docs.g");
+    art.set_backend(be);
+    art.load(path.string());
+    std::string ran = "running";
+    art.run_program(R"((data-generate "again" "where" "{\"by\":\"x\"}"))",
+                    [&](const std::string &h) { ran = h; });
+    EXPECT_TRUE(drain_until(art, [&] { return ran != "running"; }));
+    EXPECT_EQ(ran, "");
+    const std::shared_ptr<DataStore> store = DataStore::of(app);
+    EXPECT_TRUE(store->wait("ui.docs.g.data.made", 30.0));
+    EXPECT_TRUE(store->wait("ui.docs.g.data.again", 30.0));
+    EXPECT_EQ(store->resolve("ui.docs.g.data.again"), store->resolve("ui.docs.g.data.made"));
+    EXPECT_EQ(runs->load(), 1);
+  }
 }
 
 // The volume_filters component (components/volume/volume_filters.ari,

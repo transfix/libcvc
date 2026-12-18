@@ -1,0 +1,30 @@
+{
+  "library": "HLevelSet",
+  "volrover": "1cf0fbd72c7539e415a4f0fbc58c6bfce3d3caf8",
+  "case": "ellipsoid",
+  "input": "tools/volrover-goldens/inputs/hls/ellipsoid.pts",
+  "input_sha256": "16fbf46a6f665e51c35945dd9720f7f5cfa17f6fba992b3f759a8a6666d4545e",
+  "parameters": {
+    "scheme": "dialog",
+    "iterations": 1,
+    "edge_length": 0.6,
+    "max_dim": 48
+  },
+  "dims": [
+    48,
+    43,
+    48
+  ],
+  "box": [
+    -12.9852705,
+    -10.2924347,
+    -9.98822021,
+    10.9955454,
+    11.1372299,
+    13.9925957
+  ],
+  "field_sha256": "54dbd681925b2a3aa1f2317ba6306de8e160dcb1561322f435f16869007d4d09",
+  "debug_files": [],
+  "made_by": "tools/volrover-goldens/make_goldens.py",
+  "platform": "Linux x86_64, Linux-7.0.0-1020-azure-x86_64-with-glibc2.39, Python 3.12.3"
+}

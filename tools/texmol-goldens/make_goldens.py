@@ -34,6 +34,10 @@ The goldens:
   skin/<case>.txt       AtomPopulator's grid, boundary cells and skin from 1pnx_n.pqr, its rand()
                         the port's generator (skin_driver.cpp's grid mode)
   skin/1pnx_n.json      the cases, the TexMol sha, the platform and the files' SHA-256
+  hls/<case>.f32        HLevelSet's higher-order level set function of 1GRL's atoms
+                        (hls_driver.cpp), with its .grid.txt and a .json; the atoms it read must be
+                        1grl.atoms.txt's, in order, or the run fails; --check compares the field to
+                        within HLS_TOLERANCE (absolute)
 
 --check compares the atoms, grids, tree and skins exactly, each density to within 1e-5 relative,
 each torsion to within 1e-6 and the colours at all but 0.1% of the points, since a compiler may
@@ -65,7 +69,8 @@ SPARSE = ["inc/PDBParser", "src/PDBParser", "inc/Blurmaps", "src/Blurmaps", "inc
           "src/Utility", "inc/UsefulMath", "src/UsefulMath", "inc/SimpleVolumeData",
           "src/SimpleVolumeData", "inc/DPG", "inc/ByteOrder", "src/ByteOrder", "inc/ColorManager",
           "src/ColorManager", "inc/TexMol", "inc/SphericalPatchIntersections",
-          "src/SphericalPatchIntersections"]
+          "src/SphericalPatchIntersections", "inc/HLevelSet", "src/HLevelSet/HLevelSet_SES.cpp",
+          "inc/LBIE_lib/normalspline.h", "src/LBIE_lib/normalspline.cpp"]
 MOLECULES = os.path.join(REPO, "examples", "data", "molecules")
 PDB = os.path.join(MOLECULES, "1grl.pdb")
 # name: (input, resolution in Å, blobbiness, blur_legacy's further arguments)
@@ -84,6 +89,13 @@ CASES = {
 SES_CASES = {
     "1grl_ses48": (48, 1.4, 3),  # TexMol's probe and depth
 }
+# HLevelSet (hls_legacy): name: (grid points a side, iterations, weight)
+HLS_CASES = {
+    "1grl_hls48": (48, 2, 1e-5),  # TexMol's iterations and weight (MainWindow.cpp:1969)
+}
+# The largest difference --check allows between a made and a committed HLevelSet function (it lies
+# within +-4.4): another libm's expf may round a last bit differently, and the flow carries it on.
+HLS_TOLERANCE = 1e-4
 # F2D generation (f2d_legacy): the roles, a skin atom radius of 1.1 Å (molsurf's default).
 F2D_ROLES = ("receptor", "ligand")
 F2D_SKIN_RADIUS = 1.1
@@ -306,6 +318,8 @@ def main():
                                                        "texmol-goldens", "f2d"))
     ap.add_argument("--skin-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
                                                         "texmol-goldens", "skin"))
+    ap.add_argument("--hls-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
+                                                       "texmol-goldens", "hls"))
     ap.add_argument("--check", action="store_true",
                     help="make the goldens in a scratch directory and compare them with --out")
     args = ap.parse_args()
@@ -319,13 +333,15 @@ def main():
     ses_exe = build(texmol, work, "ses_legacy")
     f2d_exe = build(texmol, work, "f2d_legacy")
     skin_exe = build(texmol, work, "skin_legacy")
+    hls_exe = build(texmol, work, "hls_legacy")
 
     out = os.path.join(work, "check") if args.check else args.out
     parser_out = os.path.join(work, "check-parser") if args.check else args.parser_out
     ses_out = os.path.join(work, "check-ses") if args.check else args.ses_out
     f2d_out = os.path.join(work, "check-f2d") if args.check else args.f2d_out
     skin_out = os.path.join(work, "check-skin") if args.check else args.skin_out
-    for d in (out, parser_out, ses_out, f2d_out, skin_out):
+    hls_out = os.path.abspath(os.path.join(work, "check-hls") if args.check else args.hls_out)
+    for d in (out, parser_out, ses_out, f2d_out, skin_out, hls_out):
         if args.check and os.path.exists(d):
             shutil.rmtree(d)
         os.makedirs(d, exist_ok=True)
@@ -463,9 +479,43 @@ def main():
         }, f, indent=2)
         f.write("\n")
 
+    os.makedirs(hls_out, exist_ok=True)
+    for case, (dim, iterations, weight) in sorted(HLS_CASES.items()):
+        prefix = os.path.join(hls_out, case)
+        with tempfile.TemporaryDirectory(prefix="hls-") as tmp:
+            run([hls_exe, PDB, str(dim), str(iterations), repr(weight), prefix], cwd=tmp)
+            debug = sorted(os.listdir(tmp))
+        # HLevelSet reads the atoms as GOABlur does (FlattenGOA, van der Waals radii): the blur
+        # goldens' 1grl.atoms.txt holds them, so they are not stored twice. The parser driver
+        # writes that file in text mode (CRLF on Windows), this one in binary.
+        with open(prefix + ".atoms.txt", "rb") as f, \
+                open(os.path.join(out, "1grl.atoms.txt"), "rb") as g:
+            if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
+                raise SystemExit("hls/%s: the atoms HLevelSet read are not 1grl.atoms.txt's" % case)
+        os.remove(prefix + ".atoms.txt")
+        with open(prefix + ".json", "w", newline="\n") as f:
+            json.dump({
+                "library": "TexMol PDBParser + HLevelSet (HLevelSet_SES.cpp, "
+                           "getHigherOrderLevelSetSurface)",
+                "texmol": sha,
+                "case": case,
+                "input": "examples/data/molecules/1grl.pdb",
+                "input_sha256": sha256(PDB, text=True),
+                "dims": [dim, dim, dim],
+                "iterations": iterations,
+                "weight": weight,
+                "field_sha256": sha256(prefix + ".f32"),
+                "grid_sha256": sha256(prefix + ".grid.txt", text=True),
+                "atoms": "blur/1grl.atoms.txt",
+                "debug_files": debug,
+                "made_by": "tools/texmol-goldens/make_goldens.py",
+                "platform": describe_platform(),
+            }, f, indent=2)
+            f.write("\n")
+
     if not args.check:
         print("wrote the goldens to " + out + ", " + parser_out + ", " + ses_out + ", " +
-              f2d_out + " and " + skin_out)
+              f2d_out + ", " + skin_out + " and " + hls_out)
         return
     problems = []
     why = trees_differ(tree, os.path.join(args.parser_out, "1grl.tree.txt"))
@@ -505,6 +555,18 @@ def main():
                 open(os.path.join(args.skin_out, name), "rb") as g:
             if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
                 problems.append("skin/" + name + " differs")
+    for case in sorted(HLS_CASES):
+        made, kept = os.path.join(hls_out, case), os.path.join(args.hls_out, case)
+        with open(made + ".grid.txt", "rb") as f, open(kept + ".grid.txt", "rb") as g:
+            if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
+                problems.append("hls/" + case + ".grid.txt differs")
+        a, b = read_f32(made + ".f32"), read_f32(kept + ".f32")
+        if len(a) != len(b):
+            problems.append("hls/%s.f32: %d voxels, not %d" % (case, len(a), len(b)))
+        else:
+            worst = max((abs(x - y) for x, y in zip(a, b)), default=0.0)
+            if worst > HLS_TOLERANCE:
+                problems.append("hls/%s.f32: a voxel %.3g off" % (case, worst))
     if problems:
         raise SystemExit("the goldens changed (the new ones are in %s):\n  %s" %
                          (out, "\n  ".join(problems)))

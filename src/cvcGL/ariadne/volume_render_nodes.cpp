@@ -160,6 +160,7 @@ std::shared_ptr<GraphicsNode> realize_volume_render(SceneGraph &sg, const ari::S
   l->follower = std::make_shared<VolumeFollower>(v, prefix);
   l->opt.seed = transfer_function_prop(n, warnings);
   l->opt.model_key = v->stateName("transfer_function");
+  apply_transfer_function_options(n, *v, l->opt, true, warnings);
   l->tick(); // a volume already on the tree is drawn now, so the scene frames on it
   out.custom_ticks.push_back([l](vtkRenderer *) { l->tick(); });
 

@@ -35,6 +35,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcInstallRpath.cmake")
 cvc_set_install_rpath(ari bin)
 # A deep document's load and draw: an 8 MB stack on Windows, as on Linux (CMake/CvcHostStack.cmake).
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
+# Documents' tests: blocks as ctests (ari_add_document_tests, docs/ARIADNE.md §13).
+include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/AriDocumentTests.cmake")
 cvc_document_host_stack(ari)
 install(TARGETS ari RUNTIME DESTINATION bin COMPONENT ari)
 
@@ -93,8 +95,8 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
     # needs Python.
     if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       set(_pyt "${CVC_ARIADNE_PYTHON_TESTS}")
-      add_test(NAME arix_python_block
-               COMMAND arix test ${CVC_ARIADNE_PYTHON_TEST_PATH} "${_pyt}/python_block.ari")
+      ari_add_document_tests(HOST arix GLOB ../ariadne_python/tests/python_block.ari
+                             ARGS ${CVC_ARIADNE_PYTHON_TEST_PATH})
       # Two documents, each in an app of its own, lent in turn to the one interpreter: the
       # second's python: block runs in its own app, with nothing left of the first's.
       add_test(NAME arix_python_two_apps
@@ -134,9 +136,9 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
       # arix_engine_test's, below.)
       set(_comps --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
       # (py_console.ari exports an async function, which pycvc registers.)
-      add_test(NAME arix_py_console
-               COMMAND arix test ${CVC_ARIADNE_PYTHON_TEST_PATH} ${_comps} "${_pyt}/py_console.ari")
-      add_test(NAME arix_py_console_off COMMAND arix test "${_pyt}/py_console_off.ari")
+      ari_add_document_tests(HOST arix GLOB ../ariadne_python/tests/py_console.ari
+                             ARGS ${CVC_ARIADNE_PYTHON_TEST_PATH} ${_comps})
+      ari_add_document_tests(HOST arix GLOB ../ariadne_python/tests/py_console_off.ari)
       add_test(NAME arix_py_console_terminal
                COMMAND arix snapshot --frames 3 --width 80 --height 16
                        ${CVC_ARIADNE_PYTHON_TEST_PATH} ${_comps} "${_pyt}/py_console.ari")
@@ -172,8 +174,9 @@ if(NOT EMSCRIPTEN AND (CVC_BUILD_PYCVC OR ARI_WITH_PYTHON))
       # A document with a WebAssembly guest (arix test), one with a guest built for WASI on the
       # preview-1 stubs, and stock ari's answer to one.
       if(CVC_ARIADNE_WASM_FOUND)
-        add_test(NAME arix_wasm_block COMMAND arix test "${CVC_ARIADNE_WASM_TESTS}/wasm_block.ari")
-        add_test(NAME arix_wasi_stubs COMMAND arix test "${CVC_ARIADNE_WASM_TESTS}/wasi_block.ari")
+        ari_add_document_tests(HOST arix GLOB ../ariadne_wasm/tests/wasm_block.ari)
+        ari_add_document_tests(HOST arix NAME arix_wasi_stubs
+                               GLOB ../ariadne_wasm/tests/wasi_block.ari)
         add_test(NAME ari_wasm_needs_arix COMMAND ari check "${CVC_ARIADNE_WASM_TESTS}/wasm_block.ari")
         set_tests_properties(ari_wasm_needs_arix PROPERTIES
                              PASS_REGULAR_EXPRESSION "scripting hosts, arix or ariglx")
@@ -247,12 +250,17 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
            COMMAND ari snapshot --mp4 "${CMAKE_CURRENT_BINARY_DIR}/ari_no.mp4" --seconds 1
                    "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/hello.ari")
   set_tests_properties(ari_refuses_mp4 PROPERTIES PASS_REGULAR_EXPRESSION "arigl can record one")
-  # The chat and users components' DSL (components/chat.ari, room_users.ari), with the room verbs
-  # they call played by the test document's functions: ari has no relay.
-  add_test(NAME ari_chat_component
-           COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
-                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/chat_component.ari"
-           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # The documents' own tests (docs/ARIADNE.md §13): each document in tests/ and in the examples
+  # with a tests: block, under `ari test` with the component library, as ari_<name> (the
+  # components' DSL, the dev tools, the data browser...; each document's header says what it
+  # tests). A document given tests: later is registered at the next build. Not these: the grants
+  # and sandbox documents, run alone and mounted below, and the HLS demo, whose tests need its
+  # scene (arigl_test_command_test runs them).
+  ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
+                         EXCLUDE tests/grants_component.ari tests/sandbox_component.ari
+                                 ../../examples/ariadne/documents/hls_surface.ari
+                         ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                         OUT_VAR _ari_doc_tests)
   # Rich text (docs/ARIADNE.md §5.20): a post's runs from state wrapped inside a clickable card, a
   # list with a run's own on_click:, and max_lines: cutting a paragraph (tests/rich_text.ari).
   add_test(NAME ari_rich_text
@@ -280,39 +288,15 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(ari_snapshot_click_missing PROPERTIES
                        PASS_REGULAR_EXPRESSION "--click 'nowhere at all': no frame shows it")
-  # The Processes window's DSL (components/dev/processes.ari): its rows by application, from (ps)'s
-  # scope and the ariadne.apps mirror of the application it loads (tests/processes_app.ari).
-  add_test(NAME ari_processes_component
-           COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
-                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/processes_component.ari"
-           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-  # The dev tools (components/dev/state_inspector.ari, exec_console.ari; VOLROVER-TEXMOL-APPS-ROADMAP
-  # §7.3): the demo's tests, typed seeds from init:, a node shown, and Set refusing text for an int.
-  add_test(NAME ari_dev_tools
-           COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
-                   "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/dev_tools.ari"
-           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-  # A type: table's rows sorted, paged and cached (components/paged_table.ari): the sort string, rows
-  # the document holds turned a page at a time, and the page cache's keys, LRU and expiry
-  # (tests/paged_table_component.ari).
-  add_test(NAME ari_paged_table_component
-           COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
-                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/paged_table_component.ari"
-           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   # Asks and grants, input and argv (docs/roadmap/ARIADNE_SHELL.md 4.5, 4.6): one document's tests
   # pass on its own and mounted as a shell's application (ari test --mounted), which grants it what
   # it would hold alone (tests/grants_component.ari).
-  add_test(NAME ari_grants_alone
-           COMMAND ari test "${CMAKE_CURRENT_SOURCE_DIR}/tests/grants_component.ari"
-           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-  add_test(NAME ari_grants_mounted
-           COMMAND ari test --mounted "${CMAKE_CURRENT_SOURCE_DIR}/tests/grants_component.ari"
-           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  ari_add_document_tests(NAME ari_grants_alone GLOB tests/grants_component.ari)
+  ari_add_document_tests(NAME ari_grants_mounted GLOB tests/grants_component.ari ARGS --mounted)
   # Mounted from a file, a document is sandboxed (docs/roadmap/ARIADNE_SHELL.md 4.12): it names
   # nothing at the app root, neither a lock nor a bind (tests/sandbox_component.ari).
-  add_test(NAME ari_sandbox_mounted
-           COMMAND ari test --mounted "${CMAKE_CURRENT_SOURCE_DIR}/tests/sandbox_component.ari"
-           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  ari_add_document_tests(NAME ari_sandbox_mounted GLOB tests/sandbox_component.ari
+                         ARGS --mounted)
   # ARIADNE_SHELL.md 4.9 (SH19) the bar line: the shell's (app_menus: Apps) holds its own menus and
   # no application's, on each terminal backend; apps_demo.ari's (no app_menus:) is today's.
   set(_sh19_bars "")
@@ -333,8 +317,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
     list(APPEND _sh19_bars ari_snapshot_shell_bar_${_backend} ari_snapshot_apps_demo_bar_${_backend})
   endforeach()
-  set_tests_properties(ari_docset ari_url_document ari_chat_component ari_processes_component
-                       ari_paged_table_component
+  set_tests_properties(ari_docset ari_url_document ${_ari_doc_tests}
                        ari_rich_text ari_snapshot_click ari_grants_alone ari_grants_mounted
                        ari_sandbox_mounted ${_sh19_bars} PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
@@ -376,6 +359,17 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   add_dependencies(ari_test_command_test ari)
   gtest_discover_tests(ari_test_command_test
                        PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
+  # Document coverage end to end (ari_coverage_test.cpp, ACV-5): ari test --coverage, the variable,
+  # --mounted, shards adding up, and ari coverage report against its golden.
+  add_executable(ari_coverage_test ari_coverage_test.cpp)
+  target_link_libraries(ari_coverage_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_definitions(ari_coverage_test PRIVATE
+    ARI_COVERAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../cvc/tests/ari_coverage")
+  add_dependencies(ari_coverage_test ari)
+  gtest_discover_tests(ari_coverage_test PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
+  # Its fixture's tests: one fails on purpose, and this test checks what that run leaves.
+  ari_document_tests_exclude(../cvc/tests/ari_coverage/runtime.ari
+                             REASON "a coverage fixture whose test fails on purpose")
   # Sign-in in the hosts as a person runs them (tests/oidc_hosts_test.sh): ari (FTXUI, tvision) and
   # arigl --terminal in tmux, with a device code and through the loopback redirect, and arigl's
   # window snapshot where there is a display. No output may carry a token. Skipped (77) without

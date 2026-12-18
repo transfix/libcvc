@@ -17,6 +17,8 @@
 //     secondary structure (T3);
 //   - each style's spheres, sticks and cartoon, the colour schemes and the atom selection (T3, T4:
 //     unit normals, indices in range, bounds holding everything drawn);
+//   - 120 chains with names longer than one character (data/mmcif/long_chains.cif): each its own
+//     place among the chains and its own colour by it, and hiding one hides exactly that chain;
 //   - picking a sphere and the drawn atom nearest a point;
 //   - bad parameters (T5);
 //   - two apps on two threads give what each gives alone (T6);
@@ -46,6 +48,7 @@ namespace {
 
 const std::string kRepo = CVC_REPO_DIR;
 const std::string k1grl = kRepo + "/examples/data/molecules/1grl.pdb";
+const std::string kLongChains = kRepo + "/src/cvc/tests/data/mmcif/long_chains.cif";
 
 std::shared_ptr<const mol::molecule> grl() {
   std::ifstream in(k1grl, std::ios::binary);
@@ -54,7 +57,8 @@ std::shared_ptr<const mol::molecule> grl() {
 }
 
 mol::atom make_atom(const std::string &name, const std::string &element, double x, double y,
-                    double z, char chain = 'A', int seq = 1, const std::string &residue = "ALA") {
+                    double z, const std::string &chain = "A", int seq = 1,
+                    const std::string &residue = "ALA") {
   mol::atom a;
   a.name = name;
   a.element = element;
@@ -72,8 +76,8 @@ mol::atom make_atom(const std::string &name, const std::string &element, double 
 // the first residue of A in a helix, plus a water and a zinc ion.
 std::shared_ptr<const mol::molecule> peptides() {
   mol::molecule m;
-  for (char chain : {'A', 'B'}) {
-    const double y = chain == 'A' ? 0.0 : 20.0;
+  for (const std::string chain : {"A", "B"}) {
+    const double y = chain == "A" ? 0.0 : 20.0;
     for (int r = 0; r < 3; ++r) {
       const double x = 3.8 * r;
       m.atoms.push_back(make_atom("N", "N", x - 1.0, y + 0.8, 0.0, chain, r + 1));
@@ -83,15 +87,15 @@ std::shared_ptr<const mol::molecule> peptides() {
       m.atoms.back().b_factor = 10.0 * r;
     }
   }
-  mol::atom w = make_atom("O", "O", 0.0, 50.0, 0.0, 'A', 100, "HOH");
+  mol::atom w = make_atom("O", "O", 0.0, 50.0, 0.0, "A", 100, "HOH");
   w.hetero = true;
   m.atoms.push_back(w);
-  mol::atom zn = make_atom("ZN", "ZN", 2.0, -3.0, 0.0, 'A', 101, "ZN");
+  mol::atom zn = make_atom("ZN", "ZN", 2.0, -3.0, 0.0, "A", 101, "ZN");
   zn.hetero = true;
   m.atoms.push_back(zn);
   mol::secondary_structure h;
   h.type = mol::secondary_structure::kind::helix;
-  h.chain = 'A';
+  h.chain = "A";
   h.start_seq = 1;
   h.end_seq = 2;
   m.structures.push_back(h);
@@ -392,9 +396,9 @@ TEST(MolView, ColoursAndSelection) {
   p.color_by = mol::color_scheme::chain;
   mol::molecule_view v = mol::build_view(app, m, p);
   ASSERT_EQ(v.radii.size(), m->atoms.size());
-  EXPECT_EQ(v.chains, "AB");
+  EXPECT_EQ(v.chains, (std::vector<std::string>{"A", "B"}));
   for (std::size_t i = 0; i < v.sphere_atoms.size(); ++i)
-    EXPECT_EQ(v.colors[i], mol::chain_color(m->atoms[v.sphere_atoms[i]].chain == 'A' ? 0 : 1));
+    EXPECT_EQ(v.colors[i], mol::chain_color(m->atoms[v.sphere_atoms[i]].chain == "A" ? 0 : 1));
   // B-factors over a given range: 0 blue, 20 (past 10) red.
   p.color_by = mol::color_scheme::b_factor;
   p.b_range = {0.0, 10.0};
@@ -411,11 +415,11 @@ TEST(MolView, ColoursAndSelection) {
   EXPECT_EQ(mol::build_view(app, m, p).atoms_drawn, 2u);
   p.atoms = mol::atom_set::polymer;
   EXPECT_EQ(mol::build_view(app, m, p).atoms_drawn, 24u);
-  p.hidden_chains = "B";
+  p.hidden_chains = {"B"};
   v = mol::build_view(app, m, p);
   EXPECT_EQ(v.atoms_drawn, 12u);
   for (int a : v.sphere_atoms)
-    EXPECT_EQ(m->atoms[a].chain, 'A');
+    EXPECT_EQ(m->atoms[a].chain, "A");
   // Ball and stick: the zinc gets no bond.
   p = mol::view_params();
   v = mol::build_view(app, m, p);
@@ -426,6 +430,51 @@ TEST(MolView, ColoursAndSelection) {
   h.atoms.push_back(make_atom("H", "H", 0.0, 0.0, 1.0));
   p.hydrogens = false;
   EXPECT_EQ(mol::build_view(app, h, p).atoms_drawn, m->atoms.size());
+}
+
+// 120 chains C0 .. C119, past the 90 a PDB file's one-character column keeps apart: chain_ids and
+// the view list every whole name, each chain's colour is its place among them, and hiding chains
+// hides exactly theirs (C9 is not C95), in spheres and in the cartoon's trace.
+TEST(MolView, HidingOneOfMoreThanNinetyLongChains) {
+  cvc::app app;
+  std::ifstream in(kLongChains, std::ios::binary);
+  ASSERT_TRUE(in) << kLongChains;
+  const auto m = std::make_shared<const mol::molecule>(mol::read_mmcif(in, {}, kLongChains));
+  ASSERT_EQ(m->atoms.size(), 360u);
+  const std::vector<std::string> ids = mol::chain_ids(*m);
+  ASSERT_EQ(ids.size(), 120u);
+  for (std::size_t i = 0; i < ids.size(); ++i)
+    EXPECT_EQ(ids[i], "C" + std::to_string(i));
+
+  mol::view_params p;
+  p.style = mol::view_style::spacefill;
+  p.color_by = mol::color_scheme::chain;
+  p.hidden_chains = {"C95", "C5"};
+  mol::molecule_view v = mol::build_view(app, m, p);
+  EXPECT_EQ(v.chains, ids);
+  EXPECT_EQ(v.atoms_drawn, 354u);
+  ASSERT_EQ(v.sphere_atoms.size(), 354u);
+  for (std::size_t i = 0; i < v.sphere_atoms.size(); ++i) {
+    const mol::atom &a = m->atoms[static_cast<std::size_t>(v.sphere_atoms[i])];
+    EXPECT_NE(a.chain, "C95");
+    EXPECT_NE(a.chain, "C5");
+    EXPECT_EQ(v.colors[i], mol::chain_color(std::stoul(a.chain.substr(1)))) << a.chain;
+  }
+  // Names the molecule hasn't, or one that only starts another's, hide nothing.
+  p.hidden_chains = {"C9", "C1190", "ZZZ"};
+  v = mol::build_view(app, m, p);
+  EXPECT_EQ(v.atoms_drawn, 357u); // C9's three
+  for (int a : v.sphere_atoms)
+    EXPECT_NE(m->atoms[static_cast<std::size_t>(a)].chain, "C9");
+  // The cartoon: a residue a chain, C95's (on the strand) left out.
+  p = mol::view_params();
+  p.style = mol::view_style::cartoon;
+  EXPECT_EQ(mol::build_view(app, m, p).residues, 120u);
+  p.hidden_chains = {"C95"};
+  v = mol::build_view(app, m, p);
+  EXPECT_EQ(v.residues, 119u);
+  for (int a : v.cartoon_atoms)
+    EXPECT_NE(m->atoms[static_cast<std::size_t>(a)].chain, "C95");
 }
 
 TEST(MolView, TessellatedSpheres) {

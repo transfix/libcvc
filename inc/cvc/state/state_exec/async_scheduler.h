@@ -266,6 +266,17 @@ public:
   cycle_registry *registry() const noexcept { return registry_; }
   /// Use `s` (null: none) for math.random, in its evaluation context. The owner keeps it alive.
   void set_random_stream(random_stream *s);
+  /// DSL coverage (coverage.h): count what its processes run into a shard of its own, bound in
+  /// its evaluation context, and register the scripts it parses (and its spawns') in `r`. The
+  /// shard merges into `r` when the scheduler goes, at merge_coverage(), and when coverage is set
+  /// again (null: off, after merging what was counted). The owner keeps `r` alive past the
+  /// scheduler. Call it while nothing steps the scheduler (an exec_group's options::coverage
+  /// calls it as the group is made).
+  void set_coverage(coverage_registry *r);
+  coverage_registry *coverage() const noexcept { return coverage_; }
+  /// Merge what the shard counted so far into the registry set_coverage() gave (nothing without
+  /// one). Only while nothing steps the scheduler: between pumps, or under its pump token.
+  void merge_coverage();
   /// The context its processes' steps run in (exec_context): its registry and random stream, and
   /// during a step the step's deadline and allocation guard. An exec_group's pump sets the group
   /// in it.
@@ -396,6 +407,11 @@ public:
     /// messages and router entries no home took: the destructor's, a teardown's ('#' keys, an
     /// island's own messages) and a forward that found no home left (~app)
     std::uint64_t destroy_dropped = 0;
+    /// set_priority_as commands the target's check refused (S2c, S2-Q8: silent, counted here, not
+    /// in control_refused), and one settled false for a pid moved away (MC.8). One refused before
+    /// that check (the destructor's, a drain's throw, a requeue or forward that failed) counts in
+    /// control_refused, as any command does. Last, as fields are appended (S2.md section 8).
+    std::uint64_t priority_refused = 0;
   };
   ingress_stats ingress_counters() const noexcept;
 
@@ -414,6 +430,15 @@ public:
   std::optional<published_process> published_info(int pid) const;
   /// Every published row, in pid order, any thread (S2c's cross-group ps filters them by owner).
   std::vector<published_process> published_rows() const;
+  /// S2c (MS-11): `key`'s pending count as this home last published it, any thread: what
+  /// msg-pending in another group reads (exec_router::published_pending). While the router is
+  /// on, each publish writes the count of every key whose pending FIFO changed since the last
+  /// one, so it is at most a pump stale. 0 for a key with none, and always with no router.
+  std::size_t published_pending(const std::string &key) const;
+  /// S2c (MS-11): whether any key's count is published, any thread. A run loop that sees the
+  /// router off drops them all; until one runs, what was published while it was on stays (the
+  /// router's wake of group 0 reads it, exec_router::register_prefix).
+  bool has_published_pending() const;
 
   // --- Stage 3: posted processes and moves (S3a; the rules above the class) ---
 
@@ -868,6 +893,8 @@ public:
   /// at submit) unless the host sets it.
   void set_parser_defaults(const parse_options &defaults) {
     parser_defaults_ = defaults;
+    if (coverage_) // set_coverage's registry stays
+      parser_defaults_.coverage = coverage_;
     submit_valid_ = false;
   }
   const parse_options &parser_defaults() const { return parser_defaults_; }
@@ -1269,6 +1296,9 @@ private:
   random_stream *random_ = nullptr;
   std::shared_ptr<std::atomic<int>> pid_source_;
   std::atomic<std::thread::id> pump_owner_{};
+  /// DSL coverage (set_coverage): the registry, and the shard its evaluation context counts into.
+  coverage_registry *coverage_ = nullptr;
+  std::unique_ptr<coverage_shard> coverage_shard_;
 
   /// Stage 2 (S2a): the last run loop's report (last_run_report), and the long-step monitor's
   /// sink, default threshold and count.
@@ -1290,7 +1320,8 @@ private:
   bool ingress_cap_set_ = false;
   struct ingress_counter_set {
     std::atomic<std::uint64_t> ingress_refused{0}, requeued{0}, stale_dropped{0},
-        pending_dropped{0}, control_refused{0}, throw_dropped{0}, destroy_dropped{0};
+        pending_dropped{0}, control_refused{0}, throw_dropped{0}, destroy_dropped{0},
+        priority_refused{0};
   };
   ingress_counter_set ingress_counts_;
   /// Channel homes (S2b.4; exec_router.h's protocol, as amended in S2b.0a), scheduler thread. As a
@@ -1420,6 +1451,32 @@ private:
   void drop_arriving(int pid) noexcept;
   std::uint64_t pub_generation_ = ~std::uint64_t{0};
   clock::time_point pub_refreshed_{};
+  /// S2c (MS-11): the published pending counts (published_pending), under pub_mu_, a key whose
+  /// count fell to 0 erased; and the keys whose pending FIFO changed since the last publish,
+  /// scheduler thread. publish_pending, called by publish_info, writes the first from the second.
+  std::unordered_map<std::string, std::size_t> pub_pending_;
+  /// Recorded only while the router is on (S2c-report D4), each key with its FIFO's size at its
+  /// last change ('#' keys, never routed, are not). The next publish takes every key instead when
+  /// the last one saw the router off (none recorded meanwhile), the router's epoch moved since (an
+  /// off and on again between two publishes moves it), or `all` is set (a record found no memory,
+  /// a teardown emptied the FIFOs).
+  struct pending_record {
+    std::unordered_map<std::string, std::size_t> keys;
+    bool on = false;         // the last publish saw the router on
+    bool all = false;        // the next publish takes every key
+    std::uint64_t epoch = 0; // the router's epoch at the last publish
+    /// `key`'s FIFO holds `size` now; never throws (no memory: `all`).
+    void note(const std::string &key, std::size_t size) noexcept {
+      if (key.find('#') != std::string::npos)
+        return;
+      try {
+        keys.insert_or_assign(key, size);
+      } catch (...) {
+        all = true;
+      }
+    }
+  } pending_changed_;
+  void publish_pending();
   /// Publish at the run loop's end (S2-Q9): the summary always; the rows when the table's
   /// generation moved, their counters at most every 100 ms. Pump owner; nothing without a router.
   void publish_info();

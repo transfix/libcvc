@@ -16,6 +16,7 @@
 // SSH session (SSH_CONNECTION, SSH_CLIENT or SSH_TTY set) the default policy plays nothing: players
 // say `remote` and offer "Open" instead. A host flag (`--media-play always|never|auto`) sets it.
 
+#include <cvc/ariadne/media_feed.h>
 #include <cvc/image/image.h>
 #include <functional>
 #include <memory>
@@ -40,6 +41,10 @@ enum class PlayerState {
 };
 const char *player_state_name(PlayerState s); // "idle", "loading", ... "unsupported"
 
+// SH17d-7b: what makes the feed (media_feed.h) for a player whose widget's application runs in a
+// sandbox process of its own: one that decodes there (sandbox_players.h SandboxPlayerRoute).
+using FeedRoute = std::function<std::unique_ptr<MediaFeed>()>;
+
 // What a player is asked to play.
 struct PlayerSource {
   // The app whose network and resolver fetch the source (fetch_bytes). make_player sets it.
@@ -59,6 +64,10 @@ struct PlayerSource {
   // A link the user typed (the shell's main window, ARIADNE_SHELL.md 4.14): fetched past the
   // allowlists with no credential, as media.h's ImageRequest::user_link.
   bool user_link = false;
+  // SH17d-7b: where the widget's application runs in a process of its own, what makes the feed
+  // that decodes there (make_player sets it from the scope's route, set_player_route). A factory
+  // given one presents that feed, or fails the player: it never decodes the media here instead.
+  FeedRoute feed;
 };
 
 // One source being played. Created by a PlayerFactory, driven from the frame thread: every method
@@ -96,8 +105,15 @@ using PlayerFactory = std::function<std::unique_ptr<Player>(const PlayerSource &
 // documents don't use it.
 void register_player_factory(cvc::app &app, PlayerFactory factory);
 bool have_player_factory(cvc::app &app);
-// A new player for `src` from `app`'s factory; null when there is none.
+// A new player for `src` from `app`'s factory; null when there is none. Its source's `feed` is the
+// route of the innermost scope with one (set_player_route) that src.scope is or is under.
 std::unique_ptr<Player> make_player(cvc::app &app, const PlayerSource &src);
+// SH17d-7b the players of widgets at `scope`, or under it, decode where `route` says (a sandbox
+// process's, SandboxPlayerRoute::route_of). The Runtime sets one as a mount's process starts,
+// beside its decode routes; an empty route forgets it. Thread-safe, per app.
+void set_player_route(cvc::app &app, const std::string &scope, FeedRoute route);
+// The route for a widget at `scope` (empty: none, it decodes here).
+FeedRoute player_route(cvc::app &app, const std::string &scope);
 
 // In a browser build (ari.html, arigl-web): register the page's own <video> / <audio> elements as
 // `app`'s player (media_browser.cpp), the policy and credentials decided in C++ before the element

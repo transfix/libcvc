@@ -78,15 +78,26 @@ public:
   }
 };
 
-// A client's end: its shard's messages reach the relay's shard.
+// A client's end: its shard's messages reach the relay's shard at once, and its own writes when it
+// is pumped (a host pumps its link each frame), as a relay with bound writes takes them: those
+// under its participant's path (OWN) only.
 class client_wire final : public wire_base {
 public:
   cvc::state_cluster_shard *relay = nullptr;
+  std::string own;
   publish_message_stats publish_message(const cvc::state_message &m) override {
     publish_message_stats s;
     if (relay && relay->ingest_remote_message(m))
       s.delivered = 1;
     return s;
+  }
+  std::size_t pump_shard(cvc::state_cluster_shard &shard) override {
+    std::size_t n = 0;
+    for (const cvc::state_mutation &m : shard.drain_local())
+      if (relay && (m.path == own || m.path.rfind(own + ".", 0) == 0) &&
+          relay->ingest_remote(m).applied)
+        ++n;
+    return n;
   }
 };
 
@@ -114,11 +125,16 @@ struct harness {
   // PID joins: present in the relay's roster, with a client on the wire.
   client &join(const std::string &pid, const std::string &name) {
     conf::room_join(relay_app, kRoom, pid, name);
+    return connect(pid);
+  }
+  // PID's client on the wire, not in the room until it joins itself.
+  client &connect(const std::string &pid) {
     auto c = std::make_unique<client>();
     c->shard = std::make_unique<cvc::state_cluster_shard>(c->app, "conf", pid);
     c->shard->attach();
     c->shard->set_transport(&c->wire);
     c->wire.relay = &relay_shard;
+    c->wire.own = conf::room_participant_path(kRoom, pid);
     wire.clients[pid] = c->shard.get();
     client &ref = *c;
     clients[pid] = std::move(c);
@@ -528,6 +544,31 @@ TEST(RoomChat, AClientShowsARefusalOnItsChannel) {
   ASSERT_TRUE(view.post("hi", "bob", why));
   ASSERT_TRUE(view.post("hello", "carol", why));
   EXPECT_EQ(view.refresh("carol", 1.0).error, "");
+}
+
+// A participant that joins and posts at once (relay_links_client.ari's main-room post): its
+// presence is its own write, which its link sends on the host's next frame, and the post a request
+// sent now. The client sends its own writes first, so the relay has the poster present when it
+// takes the post; before, it could take the post first and refuse it ("you are not in the room"),
+// and the post was lost (the arisrv_calls flake).
+TEST(RoomChat, APostRightAfterAJoinFindsItsPosterPresent) {
+  harness h;
+  h.join("alice", "Alice");
+  harness::client &bob = h.connect("bob");
+  conf::room_join(bob.app, kRoom, "bob", "");
+  ASSERT_EQ(conf::room_roster(h.relay_app, kRoom).size(), 1u) << "no frame has sent it yet";
+  conf::room_chat_client view(bob.app, kRoom, "bob");
+  std::string why;
+  ASSERT_TRUE(view.post("hello from bob", "", why)) << why;
+  h.step();
+  const conf::room_chat_client::info i = view.refresh("", 1.0);
+  EXPECT_EQ(i.error, "") << "the post found bob present";
+  EXPECT_EQ(i.count, 1u);
+  const std::vector<conf::chat_message> m = view.messages("");
+  ASSERT_EQ(m.size(), 1u);
+  EXPECT_EQ(m[0].from, "bob");
+  EXPECT_EQ(m[0].text, "hello from bob");
+  EXPECT_EQ(message_at(h.clients["alice"]->app, chat("room.m.0")).text, "hello from bob");
 }
 
 // A new relay process (another epoch) is another history: what the old one pushed is dropped.

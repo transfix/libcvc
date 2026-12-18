@@ -178,6 +178,21 @@ struct tf_binding_options {
   // keys (its tables, volslice.window) stay the renderer's, and <tf>.range and the overlays are
   // published beside the model.
   std::string model_key;
+  // The binding owns what sits beside the model: it seeds an empty key, publishes <tf>.range, the
+  // overlays and <tf>.overlay_status, and is the one find_transfer_function returns. False makes it
+  // a FOLLOWER, for a second graphic drawing another node's model (model_key names it): it lowers
+  // the model onto its own renderer over its own volume's range and writes nothing beside the
+  // model, never seeds it (until the owner does, it lowers nothing) and computes no overlay, so two
+  // graphics of one volume share one model without a second histogram or a second writer.
+  bool publish = true;
+  // Fit the model's opacity to each volume's histogram while nobody has edited the model
+  // (cvc::tf::fit_opacity: none over the background peak, a cubed ramp past it): when the histogram
+  // of a volume arrives and the key still holds the seed, or the fit an earlier histogram gave, the
+  // seed's opacity is replaced by the fit. An edit (an editor's drag, a script, a restored session)
+  // ends it for that key; a document that seeds the key afresh (a hot reload with a new transfer
+  // function) starts it again. Only with publish and an `auto` seed domain (the histogram is over
+  // the volume's range).
+  bool fit_opacity = false;
 };
 
 class tf_binding;
@@ -227,6 +242,8 @@ public:
   // The absolute state path of the model key (`<node state path>.transfer_function`).
   const std::string &model_path() const { return _model_path; }
   tf_target target() const { return _target; }
+  // False for a follower (tf_binding_options::publish).
+  bool publishes() const { return _publishes; }
 
   // For tests and headless tools that have no Ariadne Runtime pumping the scheduler: pump
   // app.exec_scheduler() (cvc::tf::wait_overlays, which runs every process on it) until each
@@ -241,6 +258,7 @@ private:
   std::unique_ptr<impl> _impl;
   std::string _model_path;
   tf_target _target;
+  bool _publishes = true;
 };
 
 } // namespace ariadne

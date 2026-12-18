@@ -79,6 +79,11 @@ public:
     ledger_.set_goal(goal);
   }
 
+  // The maze router's snap fallback (coph_route_context::route_snap_fallback) in the live context
+  // and every stage's entry context, as GRL-SNAM's demo 2c learners set it at construction. Off by
+  // default, as CoPH-Stagewise routes.
+  void set_route_snap_fallback(bool on) { s_.route_snap_fallback = on; }
+
   // CrossingLearner.observe: the observation (its readings carry the world's uids, which the
   // agent prefixes with '<id>:'), the shapes the sensor sees, and the transition that led here.
   void observe(const coph_observation &observation, const std::vector<coph_shape> &obstacles,

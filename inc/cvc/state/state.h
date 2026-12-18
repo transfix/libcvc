@@ -273,14 +273,27 @@ public:
 
   std::string value();
   std::string valueTypeName();
+#ifndef SWIG
+  // The value and its type name, read under one hold of the node's mutex, so a typed write
+  // between them can't pair one write's text with another's type (the DSL's state-ref).
+  std::pair<std::string, std::string> valueAndTypeName();
+#endif
   // Set the value's declared type name directly, WITHOUT changing the value or emitting a change
-  // signal. Replication uses this on apply/snapshot to preserve a value's source type across a node
-  // that only receives the string form (the plain value(const std::string&) setter would stamp
-  // "std::string"). Not for ordinary code, which sets the type by writing a typed value<T>().
+  // signal, so neither watchers nor replication hear of it. Not for ordinary code, which sets the
+  // type with a typed write: value<T>() or valueWithType() (replication's apply uses the latter).
   void valueTypeName(const std::string &typeName);
   std::vector<std::string>
   values(bool unique = false); // shortcut for comma separated values in value()
+  // Set the value. With setValueType its type name becomes "std::string"; without, it keeps the
+  // type it had. An equal value is no change: nothing is written and nothing fires, whatever the
+  // node's type name.
   state &value(const std::string &v, bool setValueType = true);
+  // A typed write: set the value and its type name together, under one hold of the node's mutex.
+  // Unlike value(v), a change of type alone is a change: it fires valueChanged and the parent's
+  // child signal, once, so replication journals the new type. An equal value and type fire
+  // nothing. It routes through links as value(v) does. The DSL's typed writes (state-set-typed)
+  // and replication's live apply use it.
+  state &valueWithType(const std::string &v, const std::string &typeName);
 
   // Atomic single-node updates (docs/STATE_API.md, "Value Operations"), behind the DSL's
   // state-cas, state-swap and state-incr. Each compares or computes and assigns under one hold of
@@ -289,7 +302,8 @@ public:
   // through a transparent link sees: a writable transparent link writes its target, as value(v)
   // does. Unlike value(v), a transparent link that is not writable, or cannot be resolved, throws
   // read_only_error rather than taking the write on the link node, and so does a read-only node. A
-  // changed value's type name becomes "std::string".
+  // changed value's type name becomes "std::string", unless the update is given a type rule (the
+  // overloads below).
   //
   // Set the value to `desired` if it equals `expected`; true when it did (an equal `desired`
   // succeeds without writing).
@@ -299,6 +313,23 @@ public:
   // Set the value to f(old value), and return that. An exception from f leaves the node unchanged
   // and propagates. f runs under the node's mutex, so it must not touch the node.
   std::string updateValue(const std::function<std::string(const std::string &)> &f);
+
+#ifndef SWIG
+  // The type name a changed value takes in an atomic update with a rule: rule(the node's type name
+  // before the update, the new value). It runs under the node's mutex, so it must not touch the
+  // node; an exception from it leaves the node unchanged and propagates. The DSL's state-cas,
+  // state-swap and state-incr pass state_exec::atomic_value_type, which keeps a type the new value
+  // still fits.
+  using value_type_rule =
+      std::function<std::string(const std::string &old_type, const std::string &value)>;
+  // The three updates above, with a changed value's type name from `rule`, under the same hold of
+  // the mutex, instead of "std::string". An unchanged value fires nothing and keeps its type.
+  bool compareAndSetValue(const std::string &expected, const std::string &desired,
+                          const value_type_rule &rule);
+  std::string exchangeValue(const std::string &desired, const value_type_rule &rule);
+  std::string updateValue(const std::function<std::string(const std::string &)> &f,
+                          const value_type_rule &rule);
+#endif
 
   // Get value with optional callback that fires when value changes
   template <class T>
@@ -317,8 +348,13 @@ public:
     return boost::lexical_cast<T>(value());
   }
 
+  // A typed write: the value takes dataTypeName<T>() as its type name, and, as with
+  // valueWithType(), a change of type alone is a change. A string literal or char pointer is text,
+  // not a typed value: as with value(v), equal text is no change.
   template <class T> state &value(const T &v) {
     std::string str_value = boost::lexical_cast<std::string>(v);
+    constexpr bool is_text =
+        std::is_same_v<std::remove_cv_t<std::remove_pointer_t<std::decay_t<T>>>, char>;
 
     // Phase 8: writes through a writable transparent link route to the
     // resolved target, mirroring the string overload
@@ -349,6 +385,7 @@ public:
       }
     }
 
+    const std::string type_name = _ctx.dataTypeName<T>(); // the app's lock, outside the node's
     {
       boost::mutex::scoped_lock lock(_mutex);
 
@@ -358,10 +395,10 @@ public:
             boost::str(boost::format("Cannot modify read-only state: %1%") % fullName()));
       }
 
-      if (_value == str_value)
+      if (_value == str_value && (is_text || _valueTypeName == type_name))
         return *this; // do nothing if equal
 
-      _valueTypeName = _ctx.dataTypeName<T>();
+      _valueTypeName = type_name;
       _value = str_value;
       _lastMod = boost::posix_time::microsec_clock::universal_time();
       _initialized = true;
@@ -1022,9 +1059,15 @@ private:
   state(const state &);
 
   // The three atomic updates' common body. `next(old, out)` runs under the written node's mutex
-  // and returns whether to store `out`. Returns the value the node held before.
+  // and returns whether to store `out`. A stored value's type name is (*rule)(the old type name,
+  // out), or "std::string" when `rule` is null. Returns the value the node held before.
   std::string
-  atomicUpdate(const std::function<bool(const std::string &old, std::string &out)> &next);
+  atomicUpdate(const std::function<bool(const std::string &old, std::string &out)> &next,
+               const std::function<std::string(const std::string &, const std::string &)> *rule);
+
+  // value(v) and valueWithType(v, type)'s common body. `type`, when not null, is the type name a
+  // written value takes; with `typeCounts`, a change of type alone is a change.
+  state &assignValue(const std::string &v, const std::string *type, bool typeCounts);
 };
 
 // Template implementations for state_future

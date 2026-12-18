@@ -8,17 +8,20 @@
 #include <chrono>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
-#include <cvc/ariadne/backend.h>  // cvc::ariadne::Backend (set_backend)
-#include <cvc/ariadne/bind.h>     // resolve_bind / read_or_seed / write
-#include <cvc/ariadne/doc_args.h> // the document's command line
-#include <cvc/ariadne/files.h>    // (data-open): the files the app's programs picked
-#include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 grant tokens in requires:
-#include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
+#include <cvc/ariadne/backend.h>     // cvc::ariadne::Backend (set_backend)
+#include <cvc/ariadne/bind.h>        // resolve_bind / read_or_seed / write
+#include <cvc/ariadne/doc_args.h>    // the document's command line
+#include <cvc/ariadne/files.h>       // (data-open): the files the app's programs picked
+#include <cvc/ariadne/grants.h>      // ARIADNE_SHELL.md 4.5 grant tokens in requires:
+#include <cvc/ariadne/holon.h>       // kMujocoMenagerieProperty: the world worker's robot model
+#include <cvc/ariadne/loader.h>      // load_file / LoadResult / ChannelDecl / sources_changed
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
 #include <cvc/ariadne/principal.h> // (data-open, data-load): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
 #include <cvc/ariadne/sandbox.h>  // (data-open, data-load): what a sandboxed caller may read
+#include <cvc/ariadne/scene_caps.h>
+#include <cvc/ariadne/scene_geometry.h> // SH17d-6 a mount's scene parsed in its process
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
@@ -870,11 +873,12 @@ void AppRuntime::ensure_intrinsics() {
         // new, empty dataset in memory, for data-put to fill), (data-close NAME) (no longer the
         // program's; its own dropped from the store), (data-status NAME),
         // (data-files NAME), (data-file NAME PATH) (its bytes, or nil), (data-save PATH FILE
-        // [AS]) (what a state key's data channel holds, written beside the document or, in a
-        // browser, downloaded: data_save) and (data-save-files NAME TARGET [EXPORTS]) (the whole
-        // dataset as its files: a directory, or a zip for TARGET.zip and in a browser; EXPORTS
-        // adds a world's files for other software; returns where: data_save_files). The store
-        // first: it is reset when this runtime dies, and only then is `app` still ours.
+        // [AS]) (what a state key's data channel holds, written beside the calling document, a
+        // mount's in its own directory, or in a browser downloaded: data_save) and (data-save-files
+        // NAME TARGET [EXPORTS]) (the whole dataset as its files: a directory, or a zip for
+        // TARGET.zip and in a browser; EXPORTS adds a world's files for other software; returns
+        // where: data_save_files). The store first: it is reset when this runtime dies, and only
+        // then is `app` still ours.
         std::shared_ptr<DataStore> store;
         std::string doc_prefix, doc_dir;
         {
@@ -900,8 +904,9 @@ void AppRuntime::ensure_intrinsics() {
         };
         if (!store || !own_program())
           return;
-        // Where a relative URI it loads resolves (§12): a mounted document's own directory, as its
-        // data: block's do, which the Runtime gave the store as the mount opened; else this one's.
+        // Where a relative URI it loads, or a file it saves, resolves (§12): a mounted document's
+        // own directory, as its data: block's do, which the Runtime gave the store as the mount
+        // opened; else this one's.
         std::string base = store->base_of(prefix);
         if (base.empty())
           base = doc_dir;
@@ -1017,9 +1022,12 @@ void AppRuntime::ensure_intrinsics() {
               }
               return se::value_t(live("data-open")->bind(prefix, spec));
             });
+        // A sandboxed caller's generation is a stranger's request (DataSpec::sandbox): its own
+        // dataset, never a trusted caller's. The generator's files are made here, not fetched,
+        // so they are not checked by name (decode_loaded).
         se::builtins::register_fn(
             env, "data-generate",
-            [live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
+            [app, live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError",
                                     "data-generate: expected NAME GENERATOR [PARAMS], got " +
@@ -1029,6 +1037,8 @@ void AppRuntime::ensure_intrinsics() {
               spec.generate = text(a, 1, "data-generate");
               spec.params = a.size() > 2 ? text(a, 2, "data-generate") : std::string("{}");
               spec.base = base;
+              if (const ScopePrincipal who = scope_principal(*app, prefix); !who.local())
+                spec.sandbox = who.principal;
               return se::value_t(live("data-generate")->bind(prefix, spec));
             });
         se::builtins::register_fn(
@@ -1076,16 +1086,24 @@ void AppRuntime::ensure_intrinsics() {
                                                      std::to_string(a.size()) + " args");
               return se::value_t(live("data-close")->close(prefix, name(a, "data-close")));
             });
+        // A sandboxed caller writes only within its own directory (sandbox_write_refusal).
+        const auto writable = [app, prefix, base](const std::string &file, const char *fn) {
+          if (const ScopePrincipal who = scope_principal(*app, prefix); !who.local())
+            if (const std::string why = sandbox_write_refusal(who, file, base); !why.empty())
+              throw se::dsl_error("PermissionError", std::string(fn) + ": " + why);
+        };
         se::builtins::register_fn(
             env, "data-save",
-            [app, text, key, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [app, text, key, writable, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError", "data-save: expected PATH FILE [AS], got " +
                                                      std::to_string(a.size()) + " args");
               const std::string path = key(text(a, 0, "data-save"), "data-save");
+              const std::string file = text(a, 1, "data-save");
+              writable(file, "data-save");
               try {
-                data_save(*app, path, text(a, 1, "data-save"),
-                          a.size() > 2 ? text(a, 2, "data-save") : std::string(), doc_dir);
+                data_save(*app, path, file, a.size() > 2 ? text(a, 2, "data-save") : std::string(),
+                          base);
               } catch (const se::dsl_error &) {
                 throw;
               } catch (const std::exception &e) {
@@ -1095,17 +1113,20 @@ void AppRuntime::ensure_intrinsics() {
             });
         se::builtins::register_fn(
             env, "data-save-files",
-            [app, text, name, entry, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [app, text, name, entry, writable,
+             base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError",
                                     "data-save-files: expected NAME TARGET [EXPORTS], got " +
                                         std::to_string(a.size()) + " args");
               DataSaveOptions o;
               o.exports = a.size() > 2 && a[2].is_truthy();
+              const std::string target = text(a, 1, "data-save-files");
+              writable(target, "data-save-files");
               try {
-                return se::value_t(data_save_files(*app, entry(name(a, "data-save-files")),
-                                                   text(a, 1, "data-save-files"), doc_dir, o)
-                                       .where);
+                return se::value_t(
+                    data_save_files(*app, entry(name(a, "data-save-files")), target, base, o)
+                        .where);
               } catch (const se::dsl_error &) {
                 throw;
               } catch (const std::exception &e) {
@@ -1807,7 +1828,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
                                : lr.root.functions->prelude + lr.init_script;
   run_init(
       app_, prefix_, init, &initErrors, [this](const std::string &n) { return rt_.has_in_init(n); },
-      rt_.program_intrinsics());
+      rt_.program_intrinsics(), 0, lr.init_script); // counted by its own text (ACV-2)
   for (std::string &e : initErrors) // a failed init: is not fatal, but it must not be silent
     lr.warnings.push_back(std::move(e));
   rt_.set_tick_program(lr.on_tick_script);          // empty = no resident (safe)
@@ -2013,6 +2034,7 @@ void AppRuntime::start_world_holon() {
   o.threaded = threaded;
   if (worldMaxLag_ > 0.0) // the scene's clock: { max_lag }
     o.max_lag = worldMaxLag_;
+  o.mujoco_menagerie = app_.properties(kMujocoMenagerieProperty);
   try {
     worker_ = std::make_unique<world_worker>(*world_, app_.world_clock(), o);
     app_.log(2, threaded
@@ -2348,9 +2370,24 @@ void AppRuntime::sync_mount_scenes() {
       RealizedMount &rm = it->second;
       rm.scene = m.scene;
       std::vector<std::string> warns;
-      rm.realized = std::make_shared<const Scene>(mount_world_scene(*m.scene, &warns));
+      Scene realized = mount_world_scene(*m.scene, &warns);
+      // SH17d-6 an application that runs in a process of its own has the files its nodes name
+      // parsed there (stamp_scene_process), its scene's and its scenes:' alike. SH17d-6b and its
+      // procedural nodes past their caps are refused by name, not built (refuse_scene_past_caps).
+      const std::vector<Scene> *scenes = &m.scene->scenes;
+      if (rt_.sandbox_decodes(m.scope)) {
+        stamp_scene_process(realized, m.scope);
+        refuse_scene_past_caps(realized, &warns);
+        rm.scenes = m.scene->scenes;
+        for (Scene &s : rm.scenes) {
+          stamp_scene_process(s, m.scope);
+          refuse_scene_past_caps(s, &warns);
+        }
+        scenes = &rm.scenes;
+      }
+      rm.realized = std::make_shared<const Scene>(std::move(realized));
       if (scene_)
-        rm.drawn = scene_->realize_mount(m.scope, *rm.realized, m.scene->scenes, m.scope, &warns);
+        rm.drawn = scene_->realize_mount(m.scope, *rm.realized, *scenes, m.scope, &warns);
       else
         warns.push_back("ari: this host draws no scene: the scene of " + m.name + " (mounted at '" +
                         m.scope + "') is not drawn");
@@ -2489,6 +2526,7 @@ void AppRuntime::start_mount_holon(const std::string &sub, RealizedMount &rm) {
   o.threaded = threaded;
   if (rm.realized && rm.realized->clock.max_lag > 0.0) // its scene's clock: { max_lag }
     o.max_lag = rm.realized->clock.max_lag;
+  o.mujoco_menagerie = app_.properties(kMujocoMenagerieProperty);
   try {
     rm.worker = std::make_unique<world_worker>(*rm.world, cvc::scene_clock(app_, sub), o);
     app_.log(2, "ari: the world mounted at '" + sub +

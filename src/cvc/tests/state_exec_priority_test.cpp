@@ -1086,3 +1086,127 @@ TEST(PriorityRules, CfsWeights) {
     EXPECT_LT(ratio, 1.35) << n;
   }
 }
+
+// --- S2c (C) ---
+// The rule across groups (S2-Q8, D3) on a caller's identity: against a row another group
+// published (the caller's side) and against a live process (the target's side). The same owner,
+// which must not be "", then the same uid; no descent; a caller always sees itself; a finished
+// target is not seen; lowering always, raising only down to the worse of the two floors.
+
+namespace {
+published_process row_of(int pid, const std::string &owner, const std::string &uid, int base,
+                         int floor, int parent = -1) {
+  published_process r;
+  r.pid = pid;
+  r.owner = owner;
+  r.uid = uid;
+  r.base_priority = base;
+  r.effective_priority = base;
+  r.floor = floor;
+  r.parent_pid = parent;
+  r.status = process_status::ready;
+  return r;
+}
+} // namespace
+
+TEST(PriorityRulesAcrossGroups, IdentityOfIsThePidOwnerUidAndFloor) {
+  procs ps;
+  const caller_identity id = detail::identity_of(ps.add(7, "doc", "u", 4, 2));
+  EXPECT_EQ(id.pid, 7);
+  EXPECT_EQ(id.owner, "doc");
+  EXPECT_EQ(id.uid, "u");
+  EXPECT_EQ(id.floor, 2);
+  // No floor: the priority, as floor_of reads it.
+  EXPECT_EQ(detail::identity_of(ps.add(8, "doc", "u", 5)).floor, 5);
+}
+
+TEST(PriorityRulesAcrossGroups, ARowIsSeenByTheSameOwnerAndUidOnly) {
+  using detail::check_priority_change;
+  using detail::visible_to;
+  const caller_identity me{1, "doc", "u", 0};
+  published_process peer = row_of(2, "doc", "u", 5, 1);
+  EXPECT_TRUE(visible_to(me, peer));
+  EXPECT_FALSE(visible_to(me, row_of(3, "other", "u", 5, 1)));
+  EXPECT_FALSE(visible_to(me, row_of(4, "doc", "eve", 5, 1)));
+  EXPECT_EQ(check_priority_change(me, row_of(3, "other", "u", 5, 1), 9), priority_change::unknown);
+  EXPECT_EQ(check_priority_change(me, row_of(4, "doc", "eve", 5, 1), 9), priority_change::unknown);
+  // No descent across groups: the caller's own child of another uid is not seen.
+  EXPECT_FALSE(visible_to(me, row_of(5, "doc", "eve", 5, 1, /*parent=*/1)));
+  // An unowned caller sees nothing in another group, an unowned row of its uid included.
+  const caller_identity host{6, "", "u", 0};
+  EXPECT_FALSE(visible_to(host, row_of(7, "", "u", 5, 1)));
+  EXPECT_EQ(check_priority_change(host, row_of(7, "", "u", 5, 1), 9), priority_change::unknown);
+  // Itself it always sees, ended or not, owned or not.
+  published_process self = row_of(1, "doc", "u", 0, 0);
+  self.status = process_status::terminated;
+  EXPECT_TRUE(visible_to(me, self));
+  EXPECT_TRUE(visible_to(host, row_of(6, "", "u", 0, 0)));
+  // A finished target is not seen.
+  peer.status = process_status::killed;
+  EXPECT_FALSE(visible_to(me, peer));
+  EXPECT_EQ(check_priority_change(me, peer, 9), priority_change::unknown);
+}
+
+TEST(PriorityRulesAcrossGroups, ARowsChangeLowersAlwaysAndRaisesToTheWorseFloor) {
+  using detail::check_priority_change;
+  caller_identity me{1, "doc", "u", 0};
+  const published_process peer = row_of(2, "doc", "u", 5, 1);
+  EXPECT_EQ(check_priority_change(me, peer, 19), priority_change::applied);
+  EXPECT_EQ(check_priority_change(me, peer, 5), priority_change::applied);
+  EXPECT_EQ(check_priority_change(me, peer, 1), priority_change::applied);
+  EXPECT_EQ(check_priority_change(me, peer, 0), priority_change::refused);
+  me.floor = 3; // now the caller's floor is the worse
+  EXPECT_EQ(check_priority_change(me, peer, 3), priority_change::applied);
+  EXPECT_EQ(check_priority_change(me, peer, 2), priority_change::refused);
+  // Lowering is allowed past both floors.
+  me.floor = 10;
+  EXPECT_EQ(check_priority_change(me, peer, 6), priority_change::applied);
+  // The caller itself: to its own floor.
+  const caller_identity self{2, "doc", "u", 1};
+  EXPECT_EQ(check_priority_change(self, peer, 1), priority_change::applied);
+  EXPECT_EQ(check_priority_change(self, peer, 0), priority_change::refused);
+}
+
+TEST(PriorityRulesAcrossGroups, ALiveTargetByTheSameRule) {
+  using detail::check_priority_change;
+  using detail::visible_to;
+  procs ps;
+  caller_identity me{1, "doc", "u", 0};
+  ps.add(1, "doc", "u", 0, 0); // the caller, were it in the table: never walked from
+  process &peer = ps.add(2, "doc", "u", 5, 1);
+  process &stranger = ps.add(3, "other", "u", 5, 1);
+  process &eve = ps.add(4, "doc", "eve", 5, 1);
+  process &child = ps.add(5, "doc", "eve", 5, 1, /*parent=*/1);
+  EXPECT_TRUE(visible_to(me, peer));
+  EXPECT_FALSE(visible_to(me, stranger));
+  EXPECT_FALSE(visible_to(me, eve));
+  EXPECT_FALSE(visible_to(me, child)); // no descent from a caller in another group
+  EXPECT_TRUE(visible_to(caller_identity{5, "doc", "eve", 1}, child)); // itself
+  EXPECT_EQ(check_priority_change(me, stranger, 9), priority_change::unknown);
+  EXPECT_EQ(check_priority_change(me, eve, 9), priority_change::unknown);
+  EXPECT_EQ(check_priority_change(me, child, 9), priority_change::unknown);
+  // An unowned caller: nothing, an unowned process of its uid included.
+  process &unowned = ps.add(6, "", "u", 5, 1);
+  EXPECT_FALSE(visible_to(caller_identity{7, "", "u", 0}, unowned));
+  EXPECT_EQ(check_priority_change(caller_identity{7, "", "u", 0}, unowned, 9),
+            priority_change::unknown);
+  // Lowering always; raising to the worse floor: the target's, then the caller's.
+  EXPECT_EQ(check_priority_change(me, peer, 19), priority_change::applied);
+  EXPECT_EQ(check_priority_change(me, peer, 1), priority_change::applied);
+  EXPECT_EQ(check_priority_change(me, peer, 0), priority_change::refused);
+  me.floor = 3;
+  EXPECT_EQ(check_priority_change(me, peer, 3), priority_change::applied);
+  EXPECT_EQ(check_priority_change(me, peer, 2), priority_change::refused);
+  me.floor = 0;
+  // The target's floor as floor_of reads it: no floor, its priority.
+  process &bare = ps.add(8, "doc", "u", 4);
+  EXPECT_EQ(check_priority_change(me, bare, 4), priority_change::applied);
+  EXPECT_EQ(check_priority_change(me, bare, 3), priority_change::refused);
+  // Itself, to its own floor, ended or not for visibility; a finished target is not seen.
+  EXPECT_EQ(check_priority_change(caller_identity{2, "doc", "u", 1}, peer, 0),
+            priority_change::refused);
+  peer.status = process_status::killed;
+  EXPECT_TRUE(visible_to(caller_identity{2, "doc", "u", 1}, peer));
+  EXPECT_FALSE(visible_to(me, peer));
+  EXPECT_EQ(check_priority_change(me, peer, 9), priority_change::unknown);
+}

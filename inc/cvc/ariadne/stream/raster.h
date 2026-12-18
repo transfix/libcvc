@@ -124,10 +124,19 @@ struct raster_params {
   // absolute state path to keep them under as well (empty: none): inside a server document's
   // published namespace, the relay carries it to the clients that subscribe (raster_follower).
   std::string mirror;
+  // False: nothing of it in state, neither its stream's descriptor nor its frames at its token,
+  // and no `mirror` (open() refuses one). A sandbox process's raster: its tree is its mount's
+  // replica, and its frames reach the shell another way (ARIADNE_SHELL_SH17.md SH17d-5).
+  bool keep_in_state = true;
 };
 
 // Frames a mirror keeps, so a client that reads a few at once misses none.
 constexpr int kRasterRing = 8;
+
+// The most bytes a key frame of a w x h raster takes: its header, at most 64 changed rectangles,
+// and the whole raster as one patch. A delta can take more (its rectangles may overlap, and each
+// has a patch header too); a sandbox process sends a key frame of its pixels in its place.
+std::size_t raster_frame_max(int w, int h) noexcept;
 
 // A producer: a raster in memory, painted and published a part at a time. One thread (the owner
 // of its stream) paints and publishes.
@@ -236,6 +245,49 @@ private:
   int w_ = 0, h_ = 0;
   raster_canvas canvas_;
   std::size_t subscribers_ = 0;
+};
+
+// A raster painted in another process (a sandbox process, ARIADNE_SHELL_SH17.md SH17d-5), as a
+// stream here at the token it has there, with nothing of it in state. Each frame pushed in is
+// checked as a frame of this raster (decode_raster_frame, its size, at most raster_frame_max
+// bytes), drawn into a canvas of its own, and published as it came when the canvas takes it. A
+// subscriber that joins gets a key frame of the canvas first, so it starts from the picture as it
+// is now (poll(), and each push). Owner thread.
+class raster_relay {
+public:
+  // Null (and `error` says why) for a bad size or id, or a stream already live on that token.
+  static std::unique_ptr<raster_relay> open(app &ctx, const std::string &root_path,
+                                            const std::string &id, int w, int h,
+                                            std::string *error = nullptr);
+  ~raster_relay();
+  raster_relay(const raster_relay &) = delete;
+  raster_relay &operator=(const raster_relay &) = delete;
+
+  // Take one frame. False (and `error` says why) for bytes that are no frame of this raster;
+  // true for one the canvas passed over (after a gap it waits for a key frame), unpublished.
+  bool push(const std::uint8_t *data, std::size_t size, std::string *error = nullptr);
+  // A key frame of the canvas for a subscriber that joined since the last look. Returns how many
+  // frames it published (0 or 1).
+  int poll();
+
+  const std::string &token() const;
+  int width() const noexcept { return w_; }
+  int height() const noexcept { return h_; }
+  const raster_canvas &canvas() const noexcept { return canvas_; }
+  std::uint64_t frames() const noexcept { return frames_; } // pushed and published
+  std::uint64_t bytes() const noexcept;                     // its canvas's
+
+private:
+  raster_relay(app &ctx);
+  void send(std::shared_ptr<std::vector<std::uint8_t>> bytes);
+  int key_for_new_subscribers();
+
+  app &ctx_;
+  std::unique_ptr<ariadne::stream::stream> stream_;
+  int w_ = 0, h_ = 0;
+  raster_canvas canvas_;
+  std::size_t subscribers_ = 0;
+  std::uint64_t frames_ = 0;
 };
 
 } // namespace stream

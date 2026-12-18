@@ -16,6 +16,7 @@
 #include <cvc/ariadne/ftxui_backend.h> // a deep document drawn in a terminal
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
+#include <cvc/ariadne/net_intrinsics.h> // the network verbs mol/rcsb.ari calls
 #include <cvc/ariadne/state_io.h>  // §13.10 save_state / restore_state
 #include <cvc/ariadne/uri.h>       // §13 resolver (import routes through it)
 #include <cvc/ariadne/uri_http.h>  // §13.6 http:// handler
@@ -594,6 +595,40 @@ windows:
   EXPECT_TRUE(is_builtin_widget_type("chart")) << "so requires: and (has? \"chart\") see it";
 }
 
+// chart: x_time: utc or local (any case), a flag (true is utc), none, or a path / expression read
+// each frame. Absent, the axis is plain numbers.
+TEST(AriadneLoader, ChartTimeAxis) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - {chart: A, series: [a], x_time: UTC}
+      - {chart: B, series: [a], x_time: local}
+      - {chart: C, series: [a], x_time: true}
+      - {chart: D, series: [a], x_time: false}
+      - {chart: E, series: [a], x_time: none}
+      - {chart: F, series: [a], x_time: view.zone}
+      - {chart: G, series: [a]}
+      - {chart: H, series: [a], x_time: [utc]}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto zone = [&](const char *label) {
+    const Widget *w = find(r.root, Kind::Chart, label);
+    return w ? w->x_time : std::string("?");
+  };
+  EXPECT_EQ(zone("A"), "utc");
+  EXPECT_EQ(zone("B"), "local");
+  EXPECT_EQ(zone("C"), "utc");
+  EXPECT_EQ(zone("D"), "");
+  EXPECT_EQ(zone("E"), "");
+  EXPECT_EQ(zone("F"), "view.zone") << "a path read each frame";
+  EXPECT_EQ(zone("G"), "");
+  EXPECT_EQ(zone("H"), "");
+  EXPECT_TRUE(has_warning(r, "chart 'H' x_time: must be utc, local, a flag or a key"));
+}
+
 // settings: an editor for every key under root: (a path, or a list of them), with filter: (a
 // pattern or a list), groups: (a key, {key: title} or {key: {title, help, open}}), search:,
 // readouts:, open:, commit: and on:. type: settings is the same widget.
@@ -887,6 +922,92 @@ windows:
   EXPECT_TRUE(has_warning(r, "table 'idle': on_select: with select: none never runs"));
   EXPECT_TRUE(has_warning(r, "table 'idle': row_key: names rows for a selection"));
   EXPECT_FALSE(r.schema_issues.empty()) << "select: several is not a value the schema takes";
+}
+
+// type: table with columns: {bind} and cells: {bind} (columns from state): the keys kept for the
+// walk, no columns or cells of its own, valid to the schema and no warning. One from state and the
+// other a list warns, saying what it draws; so do columns from state with no cells:, a {bind}
+// that is no state key (an expression: none) and another key beside bind:.
+TEST(AriadneLoader, TableFromState) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    children:
+      - type: table
+        id: runs
+        rows: runs.table.count
+        columns: { bind: runs.table.columns }
+        cells: { bind: runs.table.cells }
+        select: single
+        row_key: runs.table.keys.{i}
+        on_activate: (state-set "open" (get-attr event "key"))
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *t = find(r.root, Kind::Table);
+  ASSERT_NE(t, nullptr);
+  ASSERT_TRUE(t->table);
+  EXPECT_EQ(t->table->columns_bind, "runs.table.columns");
+  EXPECT_EQ(t->table->cells_bind, "runs.table.cells");
+  EXPECT_TRUE(t->table->columns.empty());
+  EXPECT_TRUE(t->children.empty());
+  EXPECT_TRUE(t->layout.col_widths.empty()) << "the walk lays the grid out from state";
+  EXPECT_TRUE(t->layout.header_row);
+  EXPECT_TRUE(t->layout.resizable);
+  EXPECT_EQ(t->table->select.mode, SelectMode::Single);
+  EXPECT_EQ(t->table->row_key, "runs.table.keys.{i}");
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(r.schema_issues.empty());
+
+  const LoadResult m = fresh_load(R"(
+meta: { name: T, min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    children:
+      - type: table
+        id: listed
+        rows: 1
+        columns: { bind: cols }
+        cells:
+          - text: a{i}
+      - type: table
+        id: fixed
+        rows: 1
+        columns: [a, b]
+        cells: { bind: cells }
+      - type: table
+        id: bare
+        rows: 1
+        columns: { bind: cols }
+      - type: table
+        id: expr
+        rows: 1
+        columns: { bind: (state-get "k") }
+        cells: { bind: cells, as: text }
+)");
+  ASSERT_TRUE(m.ok) << m.error;
+  const Widget *w = find(m.root, Kind::Window);
+  ASSERT_NE(w, nullptr);
+  ASSERT_EQ(w->children.size(), 4u);
+  const Widget &listed = w->children[0], &fixed = w->children[1], &expr = w->children[3];
+  EXPECT_EQ(listed.table->columns_bind, "cols");
+  ASSERT_EQ(listed.children.size(), 1u) << "kept: column 0 draws it";
+  EXPECT_TRUE(has_warning(m, "table 'listed': columns: {bind} over a cells: list — column j "
+                             "draws the list's cell j"))
+      << ::testing::PrintToString(m.warnings);
+  EXPECT_EQ(fixed.table->cells_bind, "cells");
+  EXPECT_EQ(fixed.table->columns.size(), 2u);
+  EXPECT_TRUE(has_warning(m, "table 'fixed': cells: {bind} under a columns: list — row i's "
+                             "column j is the text at cells.<i>.<j>"));
+  EXPECT_TRUE(has_warning(m, "table 'bare' has no cells: — its rows are empty"));
+  EXPECT_FALSE(has_warning(m, "table 'listed' has 1 cells:")) << "no count to hold it to";
+  EXPECT_EQ(expr.table->columns_bind, "") << "an expression is no key";
+  EXPECT_TRUE(has_warning(m, "table 'expr': columns: {bind} takes a state key, not an expression"));
+  EXPECT_TRUE(has_warning(m, "table 'expr' has no columns:"));
+  EXPECT_EQ(expr.table->cells_bind, "cells");
+  EXPECT_TRUE(has_warning(m, "table 'expr': cells: as: is not { bind } — ignored"));
+  EXPECT_FALSE(m.schema_issues.empty()) << "as: is not a key of cells: {bind}";
 }
 
 // type: tree (SDK-7): its root (bind:), selection (single by default), field:, depth:, rows:,
@@ -5966,6 +6087,8 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
     ScopedEnv hermetic("CVC_ARIADNE_PATH", nullptr); // the source tree only
     register_cvc_uri_handler(app, {ariadne_dir.string()});
   }
+  // A host with the network's verbs: rcsb searches the PDB with http-get.
+  cvc::ariadne::register_net_intrinsics(app);
   std::ifstream idx(mol / "INDEX.ari", std::ios::binary);
   ASSERT_TRUE(idx.good()) << "mol/INDEX.ari is missing";
   const std::string index((std::istreambuf_iterator<char>(idx)), std::istreambuf_iterator<char>());
@@ -5991,11 +6114,14 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
     }
     const std::size_t entry = index.find("file: " + file);
     ASSERT_NE(entry, std::string::npos) << "mol/INDEX.ari does not list " << file;
-    EXPECT_NE(index.find("nodes: [molecule]", entry), std::string::npos)
-        << file << "'s entry names no node types";
+    // Its entry's node types (`nodes: []` for one that drives none, as `surface` and `rcsb`).
+    const std::size_t next = index.find("- component:", entry);
+    const std::size_t nodes = index.find("nodes: [", entry);
+    EXPECT_TRUE(nodes != std::string::npos && nodes < next)
+        << file << "'s entry has no nodes: list";
     ++checked;
   }
-  EXPECT_GE(checked, 1); // molecule_view
+  EXPECT_GE(checked, 3); // molecule_view, surface, rcsb
 }
 
 // A python: block warns where there is no Python, unless it says it is optional (an application's
@@ -9582,7 +9708,8 @@ windows:
 // are parsed and carried on the mount, for a static load: and a mounts: entry alike, each node's
 // and dataset's relative paths against the fragment's own directory; one with a scene: gets its
 // scene window (a window in its tree, titled by its name, with its scene's own view); the load:'s
-// view: and in_background: are kept; a dataset whose URI is an argument is not loaded in a mount.
+// view: and in_background: are kept; a dataset whose URI is an argument the fragment declares no
+// args: for is left out (ariadne_grants_test: one it declares takes its own command line).
 TEST(AriadneLoader, AFragmentsSceneIsParsed) {
   SKIP_WITHOUT_YAML();
   const std::string frag =
@@ -9642,7 +9769,7 @@ root:
   EXPECT_EQ(ms.scene.assets[0].id, "cube");
   ASSERT_EQ(ms.scenes.size(), 1u);
   EXPECT_EQ(ms.scenes[0].id, "side");
-  ASSERT_EQ(ms.data.size(), 1u) << "the argument's dataset is left out";
+  ASSERT_EQ(ms.data.size(), 1u) << "the argument's dataset is left out: it has no args:";
   EXPECT_EQ(ms.data[0].name, "table");
   EXPECT_TRUE(std::filesystem::equivalent(ms.data[0].base, dir)) << "relative to the fragment";
   EXPECT_EQ(ms.view, "window");

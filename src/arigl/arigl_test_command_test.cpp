@@ -4,13 +4,14 @@
 // result, frames going on between their steps: a volume_grid's segmentation of a small volume the
 // test writes, and (with libigl) a mesh_lab's decimation of the built-in bunny. The arigl binary
 // is run as a launcher would (ari_run.h, with ARI_BINARY naming arigl). Skips where nothing
-// renders, unless CVC_REQUIRE_RENDER is set.
+// renders, unless CVC_REQUIRE_RENDER is set. And a shipped demo's own tests: the HLS surfaces'.
 
 #include "../ari/ari_run.h"
 
 #include <cmath>
 #include <cstdlib>
 #include <cvc/core/app.h>
+#include <cvc/state/state_exec/coverage_file.h> // ACV-5 arigl test --coverage
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 #include <cvc/volume/volume_file_io.h>
@@ -100,6 +101,34 @@ TEST(AriglTest, PassingDocumentWithItsScene) {
   EXPECT_EQ(r.status, 0) << r.output;
   EXPECT_TRUE(has(r, "ok   " + p.string() + ran)) << r.output;
   EXPECT_TRUE(has(r, "arigl test: 1 document, 0 failed")) << r.output;
+}
+
+// ACV-5 document coverage: arigl test --coverage DIR writes the run's shard, whose runtime layer
+// has the scene's node, built as the scene was realized, and the window, drawn.
+TEST(AriglTest, CoverageCountsTheSceneNodeBuilt) {
+  REQUIRE_ARIGL();
+  namespace se = cvc::state_exec;
+  TempDir dir;
+  const fs::path p = dir.write("scene.ari", scene_doc("tests:\n  waits: (sleep 0.05)\n"));
+  const fs::path shards = dir.path / "shards";
+  const AriRun r =
+      arigl("test --coverage " + quoted(shards) + " --width 320 --height 240 " + quoted(p));
+  EXPECT_EQ(r.status, 0) << r.output;
+  se::coverage_sum sum;
+  for (const se::coverage_file &f : se::read_shards(shards.string()))
+    sum.add(f);
+  ASSERT_EQ(sum.shards(), 1u) << r.output;
+  std::uint64_t node = 0, window = 0;
+  for (const auto &[k, c] : sum.get("runtime")) {
+    const auto it = c.find("realized");
+    const std::uint64_t n = it == c.end() ? 0 : it->second;
+    if (k.kind == "scene_node" && k.line == 14 && k.column == 7) // - node: bunny
+      node += n;
+    if (k.kind == "widget" && k.line == 4 && k.column == 5) // - window: Panel
+      window += n;
+  }
+  EXPECT_GT(node, 0u) << "the bunny node was built";
+  EXPECT_GT(window, 0u) << "its window was drawn";
 }
 
 TEST(AriglTest, AFailingTestFailsTheRun) {
@@ -246,4 +275,20 @@ tests:
   const AriRun r = arigl("test --timeout 120 --width 320 --height 240 " + quoted(p));
   EXPECT_EQ(r.status, 0) << r.output;
   EXPECT_TRUE(has(r, "ok   " + p.string() + " (1 test, ")) << r.output;
+}
+
+// The shipped HLS demo (examples/ariadne/documents/hls_surface.ari), from the source tree: its
+// tests: wait for both runs, a scanned head's points and 1GRL's atoms, and check each volren's
+// isosurface is at its run's level (the hls_surface dialog's hls-surface-show), which needs the
+// renderer's transfer-function binding to have seeded each node's model.
+TEST(AriglTest, TheHlsSurfaceDemoDrawsBothSurfacesAtTheirLevels) {
+  REQUIRE_ARIGL();
+  const fs::path src(ARIGL_SOURCE_DIR);
+  const fs::path doc = src / ".." / ".." / "examples" / "ariadne" / "documents" / "hls_surface.ari";
+  if (!fs::is_regular_file(doc))
+    GTEST_SKIP() << "the demo is not at " << doc.string();
+  const AriRun r = arigl("test --timeout 300 --width 800 --height 600 --component-path " +
+                         quoted(src / ".." / "cvc" / "ariadne") + " " + quoted(doc));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, " (2 tests, ")) << r.output;
 }

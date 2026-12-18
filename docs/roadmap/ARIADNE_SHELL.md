@@ -652,7 +652,10 @@ root:
   `Widget::command_line`) before anything of it is built; the Runtime publishes it at the
   sub-prefix before the `init:` runs (a static `load:` as the walk first meets it). A `mounts:`
   entry's refusal carries the usage; a `load:`'s is a load warning, and the load is left out. A
-  module with a command line of its own gets no `args` or `argv` hole.
+  module with a command line of its own gets no `args` or `argv` hole. Its datasets whose `uri:`
+  is `{ arg: <name> }` take its own arguments (the loader, `resolve_mount_arg_data`): a relative
+  value the argv passes resolves in the directory of the document that passes it, a default in
+  the module's own, and a sandboxed module's is checked as any URI its `data:` names.
 - **`net.origin`.** An origin is read as the network policy reads one
   (`cvc::net::parse_origin_spec`, which SH11's net host reads `net_origins` with), and kept in its
   form (`Origin::str()`): one it would refuse (a path after it, not http(s)) is refused at grant
@@ -1342,8 +1345,11 @@ mounts or loads in turn):
   sandboxed document gets no verb that document lacks (it writes its own `mounts:` entries). A
   call the static scan sees to a denied verb is not refused at mount: it raises when it runs.
 - **Processes.** `(ps)` and `(inspect)` are confined to the processes under its scope (every mount
-  shares the Runtime's owner, so the owner rule alone did not); `(kill)`, `(pause)` and `(resume)`
-  of another's raise; at most `kSandboxMaxProcesses` (64) live at once.
+  shares the Runtime's owner, so the owner rule alone did not); `(kill)`, `(pause)`, `(resume)`,
+  `(set-priority pid p)` and `(get-priority pid)` of another's raise (the priority verbs since
+  threaded execution's S2c, which made them reach other groups), and of a pid its scheduler does
+  not have give `#f` or nil, or raise for one the host's `foreign_pid` names another's (SH17's
+  `ari-sandbox`); at most `kSandboxMaxProcesses` (64) live at once.
 - **The global `#` channels** (SH11's open item): `channel_policy::sandbox` in state_exec refuses a
   `/`-global and every `#` channel but its own tick and its own async replies, from `msg-send`,
   `msg-recv`, `msg-pending`, `(await)` and `(await-all)`, a forged channel future included; and a
@@ -1443,7 +1449,8 @@ the shipped documents already load, and anything else is refused with a notifica
 - models: glTF (`.glb`) and OFF;
 - volumes: RawIV and MRC;
 - contours (`.contour`, `.ser`, `.cvcc`) and VolumeGridRover point classes (`.vgr`);
-- JSON, a heightfield's `terrain.json` among it, and PDB molecules;
+- JSON, a heightfield's `terrain.json` among it, and PDB molecules (`.pdb`, and PDBx/mmCIF's
+  `.cif` and `.mmcif`);
 - video: MP4;
 - cvcpkg data packages, which the registry's SHA-256 checks (§5.17).
 

@@ -28,6 +28,7 @@
 #include <cvc/image/image_encode.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h>
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/net/http_client.h>
@@ -771,8 +772,20 @@ TEST(AriadneData, MoleculesLoadByTheirExtension) {
          "END\n";
   std::ofstream(t.dir / "three.xyzr") << "0 0 0 1.5\n1 0 0 1.5\n2 0 0 1.7\n";
   std::ofstream(t.dir / "none.pdb") << "REMARK nothing here\nEND\n";
-  for (const auto &[name, atoms] :
-       std::vector<std::pair<std::string, std::size_t>>{{"two.pdb", 2}, {"three.xyzr", 3}}) {
+  // The same two atoms in PDBx/mmCIF, as .cif and .mmcif (read_mmcif, from the bytes).
+  const char *const two_cif =
+      "data_TWO\nloop_\n_atom_site.group_PDB\n_atom_site.id\n"
+      "_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+      "_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+      "_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n"
+      "_atom_site.Cartn_z\n_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n"
+      "ATOM 1 N  N  ALA A 1 11.104 6.134 -6.504 1.00 0.00\n"
+      "ATOM 2 C  CA ALA A 1 11.639 6.071 -5.147 1.00 0.00\n";
+  std::ofstream(t.dir / "two.cif") << two_cif;
+  std::ofstream(t.dir / "two.mmcif") << two_cif;
+  std::ofstream(t.dir / "bad.cif") << "data_BAD\n_struct.title 'not closed\n";
+  for (const auto &[name, atoms] : std::vector<std::pair<std::string, std::size_t>>{
+           {"two.pdb", 2}, {"three.xyzr", 3}, {"two.cif", 2}, {"two.mmcif", 2}}) {
     DataSpec spec;
     spec.uri = (t.dir / name).generic_string();
     const std::string node = store->load(spec);
@@ -792,6 +805,36 @@ TEST(AriadneData, MoleculesLoadByTheirExtension) {
   EXPECT_NE(root(node + ".error").value().find("holds no atoms"), std::string::npos)
       << root(node + ".error").value();
   EXPECT_TRUE(cvc::ariadne::has_data_decoder(app, "molecule"));
+
+  // The mmCIF atoms are the PDB file's, and a malformed mmCIF fails the load naming its line.
+  const auto molecule_at = [&](const std::string &name) {
+    DataSpec s;
+    s.uri = (t.dir / name).generic_string();
+    const std::string n = store->load(s);
+    EXPECT_TRUE(store->wait(n, 30)) << root(n + ".error").value();
+    return boost::any_cast<std::shared_ptr<const cvc::mol::molecule>>(root(n + ".molecule").data());
+  };
+  const auto from_pdb = molecule_at("two.pdb"), from_cif = molecule_at("two.cif");
+  ASSERT_TRUE(from_pdb && from_cif);
+  for (std::size_t i = 0; i < 2; ++i) {
+    const cvc::mol::atom &p = from_pdb->atoms.at(i), &c = from_cif->atoms.at(i);
+    EXPECT_EQ(p.name, c.name);
+    EXPECT_EQ(p.residue, c.residue);
+    EXPECT_EQ(p.chain, c.chain);
+    EXPECT_EQ(p.residue_seq, c.residue_seq);
+    EXPECT_EQ(p.element, c.element);
+    EXPECT_EQ(p.x, c.x);
+    EXPECT_EQ(p.y, c.y);
+    EXPECT_EQ(p.z, c.z);
+    EXPECT_EQ(p.radius, c.radius);
+  }
+  DataSpec bad;
+  bad.uri = (t.dir / "bad.cif").generic_string();
+  const std::string bad_node = store->load(bad);
+  EXPECT_FALSE(store->wait(bad_node, 30));
+  EXPECT_EQ(status_of(app, bad_node), "error");
+  EXPECT_NE(root(bad_node + ".error").value().find("bad.cif:2"), std::string::npos)
+      << root(bad_node + ".error").value();
 
   // Saved through the app (the molecule encoder, by the file's extension) and loaded back.
   DataSpec two;
@@ -818,6 +861,99 @@ TEST(AriadneData, MoleculesLoadByTheirExtension) {
   } catch (const std::exception &e) {
     EXPECT_NE(std::string(e.what()).find("no writer"), std::string::npos) << e.what();
   }
+}
+
+// A docking run's pose table loads by its extension (.out, `as: dock_results` at `poses`) and its
+// parameter file the same way (.inp, `as: dock_input` at `input`); each saves back through its
+// encoder, read again as the same run. F2Dock's own runs name the table <name>_out.txt, which is
+// `text` by extension and needs `as:` spelled out.
+TEST(AriadneData, DockResultsAndInputLoadAndSave) {
+  cvc::app app;
+  TempDir t;
+  auto store = DataStore::of(app);
+  cvc::state &root = cvc::state::instance(app);
+  const std::string out = "# INPUT PARAMETERS:\n#\n# \t numThreads = 2\n#\n"
+                          "# OUTPUT FORMAT: 3\n#\t COLNAME rank int \n#\t COLNAME score float \n"
+                          "#\t COLNAME rmsd float \n#\n# number of peaks = 2\n"
+                          "# START PEAKS\n2 10.5 8.25 \n1 20.5 1.5 \n# END PEAKS\n";
+  const std::string inp = "complexType E\nnumRot 7\nnumThreads 3\nstaticMolecule r.f2d\n";
+  std::ofstream(t.dir / "run.out", std::ios::binary) << out;
+  std::ofstream(t.dir / "run_out.txt", std::ios::binary) << out;
+  std::ofstream(t.dir / "job.inp", std::ios::binary) << inp;
+  std::ofstream(t.dir / "none.out", std::ios::binary) << "# nothing\n";
+
+  DataSpec os;
+  os.uri = (t.dir / "run.out").generic_string();
+  const std::string on = store->load(os);
+  ASSERT_TRUE(store->wait(on, 30)) << root(on + ".error").value();
+  EXPECT_EQ(root(on + ".as").value(), "dock_results");
+  EXPECT_EQ(root(on + ".poses").value(), "2");
+  auto r =
+      boost::any_cast<std::shared_ptr<const cvc::mol::dock_results>>(root(on + ".poses").data());
+  ASSERT_TRUE(r);
+  ASSERT_EQ(r->poses.size(), 2u);
+  EXPECT_EQ(r->poses[0].rank, 1); // best first
+  EXPECT_DOUBLE_EQ(r->poses[0].score, 20.5);
+  EXPECT_EQ(r->statistics.parameter("numThreads"), "2");
+
+  // The same table under the name F2Dock gives it: text by extension, the poses when `as:` says so.
+  DataSpec ts;
+  ts.uri = (t.dir / "run_out.txt").generic_string();
+  const std::string text_node = store->load(ts);
+  ASSERT_TRUE(store->wait(text_node, 30));
+  EXPECT_EQ(root(text_node + ".as").value(), "text");
+  ts.as = "dock_results";
+  const std::string tn = store->load(ts);
+  ASSERT_TRUE(store->wait(tn, 30)) << root(tn + ".error").value();
+  EXPECT_EQ(root(tn + ".poses").value(), "2");
+
+  DataSpec is;
+  is.uri = (t.dir / "job.inp").generic_string();
+  const std::string in_node = store->load(is);
+  ASSERT_TRUE(store->wait(in_node, 30)) << root(in_node + ".error").value();
+  EXPECT_EQ(root(in_node + ".as").value(), "dock_input");
+  EXPECT_EQ(root(in_node + ".input").value(), "enzyme");
+  auto i =
+      boost::any_cast<std::shared_ptr<const cvc::mol::dock_input>>(root(in_node + ".input").data());
+  ASSERT_TRUE(i);
+  EXPECT_EQ(i->params.rotations, 7);
+  EXPECT_EQ(i->params.threads, 3);
+  EXPECT_EQ(i->inputs.receptor_f2d, "r.f2d");
+
+  DataSpec none;
+  none.uri = (t.dir / "none.out").generic_string();
+  const std::string nn = store->load(none);
+  EXPECT_FALSE(store->wait(nn, 30));
+  EXPECT_NE(root(nn + ".error").value().find("no pose table"), std::string::npos)
+      << root(nn + ".error").value();
+
+  // Saved back and loaded again: the same run.
+  root("work.poses").data(boost::any(r));
+  root("work.input").data(boost::any(i));
+  EXPECT_EQ(cvc::ariadne::default_data_encoder(root("work.poses").data()), "dock_results");
+  EXPECT_EQ(cvc::ariadne::default_data_encoder(root("work.input").data()), "dock_input");
+  cvc::ariadne::data_save(app, "work.poses", "saved.out", "", t.dir.generic_string());
+  cvc::ariadne::data_save(app, "work.input", "saved.inp", "", t.dir.generic_string());
+  DataSpec again;
+  again.uri = (t.dir / "saved.out").generic_string();
+  const std::string an = store->load(again);
+  ASSERT_TRUE(store->wait(an, 30)) << root(an + ".error").value();
+  auto saved =
+      boost::any_cast<std::shared_ptr<const cvc::mol::dock_results>>(root(an + ".poses").data());
+  ASSERT_TRUE(saved);
+  ASSERT_EQ(saved->poses.size(), 2u);
+  EXPECT_EQ(saved->poses[0].rank, 1);
+  EXPECT_NEAR(saved->poses[0].score, 20.5, 1e-5);
+  EXPECT_EQ(saved->statistics.parameter("numThreads"), "2");
+  DataSpec again_in;
+  again_in.uri = (t.dir / "saved.inp").generic_string();
+  const std::string ain = store->load(again_in);
+  ASSERT_TRUE(store->wait(ain, 30)) << root(ain + ".error").value();
+  auto saved_in =
+      boost::any_cast<std::shared_ptr<const cvc::mol::dock_input>>(root(ain + ".input").data());
+  ASSERT_TRUE(saved_in);
+  EXPECT_EQ(saved_in->params.rotations, 7);
+  EXPECT_EQ(saved_in->inputs.receptor_f2d, "r.f2d");
 }
 
 // F2Dock's input (cvc/mol/f2d_io.h) loads by its extension, `as: f2d` at `f2d`; TexMol's points
@@ -914,8 +1050,9 @@ TEST(AriadneData, AGeneratorThatWritesItsOutputsNeedsNoDecoder) {
 
 // A generated dataset is its caller's: the generator reads what its params name relative to the
 // request's directory, so two callers in different directories with the same generator and params
-// get a dataset each, and so do a sandboxed caller and a local one, or two sandboxes. The same
-// request again, from the same directory, shares the one dataset.
+// get a dataset each, and so do a sandboxed caller and a local one, or two sandboxes, and a
+// request a mount's own process decodes (DataSpec::process) and one decoded here. The same request
+// again, from the same directory, shares the one dataset.
 TEST(AriadneData, AGeneratedDatasetIsKeyedByItsDirectoryAndSandbox) {
   cvc::app app;
   auto runs = std::make_shared<std::atomic<int>>(0);
@@ -945,10 +1082,14 @@ TEST(AriadneData, AGeneratedDatasetIsKeyedByItsDirectoryAndSandbox) {
   const std::string two = store->bind("", request("two", "/docs/two", ""));
   const std::string boxed = store->bind("", request("boxed", "/docs/one", "mount:a"));
   const std::string other = store->bind("", request("other", "/docs/one", "mount:b"));
+  DataSpec in_process = request("in_process", "/docs/one", "");
+  in_process.process = "ui.docs.m"; // no route set: a made dataset with no files decodes nothing
+  const std::string apart = store->bind("", in_process);
   EXPECT_NE(one, two) << "two directories";
   EXPECT_NE(one, boxed) << "a sandboxed caller and a local one";
   EXPECT_NE(boxed, other) << "two sandboxes";
-  for (const char *name : {"one", "two", "boxed", "other"})
+  EXPECT_NE(one, apart) << "a mount's process and this one";
+  for (const char *name : {"one", "two", "boxed", "other", "in_process"})
     ASSERT_TRUE(store->wait(std::string("data.") + name, 30))
         << name << ": "
         << cvc::state::instance(app)("data." + std::string(name) + ".error").value();
@@ -960,7 +1101,31 @@ TEST(AriadneData, AGeneratedDatasetIsKeyedByItsDirectoryAndSandbox) {
   // The same request from the same directory: the same dataset, made once.
   EXPECT_EQ(store->bind("", request("again", "/docs/one", "")), one);
   EXPECT_EQ(store->bind("", request("boxed_again", "/docs/one", "mount:a")), boxed);
-  EXPECT_EQ(runs->load(), 4);
+  EXPECT_EQ(runs->load(), 5);
+}
+
+// A made dataset's directory is one key however its path is spelled (a `..`, a trailing
+// separator), since the loader and a host each work a document's directory out their own way; a
+// URL's is as written.
+TEST(AriadneData, AGeneratedDatasetsDirectoryIsOneKeyHoweverItIsSpelled) {
+  TempDir t;
+  fs::create_directories(t.dir / "docs");
+  DataSpec a;
+  a.generate = "where";
+  a.params = R"({"terrain_file": "hills.raw"})";
+  a.base = (t.dir / "docs").string();
+  const auto key_at = [&](const std::string &base) {
+    DataSpec s = a;
+    s.base = base;
+    return cvc::ariadne::data_key(s);
+  };
+  const std::string key = cvc::ariadne::data_key(a);
+  EXPECT_EQ(key_at((t.dir / "docs" / ".." / "docs").string()), key);
+  EXPECT_EQ(key_at((t.dir / "docs").string() + "/"), key);
+  EXPECT_EQ(key_at("file://" + (t.dir / "docs").generic_string()), key);
+  EXPECT_NE(key_at((t.dir / "other").string()), key);
+  EXPECT_NE(key_at(""), key);
+  EXPECT_NE(key_at("https://example.com/docs/../docs"), key_at("https://example.com/docs"));
 }
 
 // A load running is what a host's settle waits for besides its requests (AppRuntime::idle;

@@ -12,7 +12,7 @@ endif()
 
 # First declare project with C and CXX to initialize CMake properly
 project(libcvc
-  VERSION 4.0.16
+  VERSION 4.0.19
   DESCRIPTION "Computational Visualization Center library from VolumeRover package"
   LANGUAGES C CXX
 )
@@ -417,6 +417,21 @@ if(CVC_BUILD_TESTS)
   cvc_setup_gtest()
 
   message(STATUS "Google Test enabled - tests will be built")
+endif()
+
+# Ariadne documents' tests in ctest (CMake/AriDocumentTests.cmake, docs/ARIADNE.md §13). In a build
+# of libcvc's own tests, configure fails when a tracked document with a tests: block is neither
+# registered, nor run by a test named for it, nor excluded with a reason: the document coverage
+# lane measures what the registered tests run. ari_document_tests_check runs the check on
+# fixtures, a registration missing among them.
+include(AriDocumentTests)
+if(CVC_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  ari_check_document_tests(ROOT "${PROJECT_SOURCE_DIR}")
+  add_test(NAME ari_document_tests_check
+           COMMAND "${CMAKE_COMMAND}"
+                   "-DMODULE=${PROJECT_SOURCE_DIR}/CMake/AriDocumentTests.cmake"
+                   "-DWORK_DIR=${CMAKE_BINARY_DIR}/ari_document_tests_check"
+                   -P "${PROJECT_SOURCE_DIR}/CMake/tests/ari_document_tests_check.cmake")
 endif()
 
 add_subdirectory(src)

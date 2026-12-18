@@ -42,6 +42,9 @@ class Backend;
 struct SandboxOptions; // sandbox_process.h (Runtime::set_sandbox_options)
 class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
 class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
+class SandboxDecodeRoute; // sandbox_readers.h (Runtime::sandbox_decodes)
+class SandboxDecodeOnly;  // sandbox_readers.h (Runtime::sandbox_decode_only)
+class SandboxPlayerRoute; // sandbox_players.h (Runtime::sandbox_players)
 namespace media {
 class ImageCache; // media.h (Runtime::media_cache)
 } // namespace media
@@ -678,6 +681,14 @@ public:
   // this process, its process is not running, or it is quit). Host thread; valid until the next
   // frame.
   SandboxReplica *sandbox_replica(const std::string &scope) const;
+  // SH17d: where its data decodes, in its process (null once it has run in none). Host thread.
+  std::shared_ptr<SandboxDecodeRoute> sandbox_decodes(const std::string &scope) const;
+  // SH17d-7b: where its players' media decodes, in its process (null once it has run in none).
+  // Host thread.
+  std::shared_ptr<SandboxPlayerRoute> sandbox_players(const std::string &scope) const;
+  // SH17d-4b: the decode-only process applications' icons are decoded in (null until the first
+  // icon sent there). Host thread.
+  std::shared_ptr<SandboxDecodeOnly> sandbox_decode_only() const;
 
 private:
   struct Impl;
@@ -742,11 +753,14 @@ bool has_widget_type(cvc::app &app, const std::string &type);
 // when set, binds the document's own intrinsics after the app's providers, in the script's env
 // and its children's (AppRuntime passes Runtime::program_intrinsics). `max_bytes`, when not 0, caps
 // what the script and its children allocate (a sandboxed mount's memory budget, ARIADNE_SHELL.md
-// 4.11/4.12): past it the script is stopped, as its programs would be.
+// 4.11/4.12): past it the script is stopped, as its programs would be. `cov_text`, when not empty,
+// is the script's own text, which document coverage counts the run against when `script` has its
+// scope's functions ahead of it (FunctionScope::prelude).
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors = nullptr,
               const std::function<bool(const std::string &)> &has = {},
-              const ActionIntrinsicProvider &own = {}, std::uint64_t max_bytes = 0);
+              const ActionIntrinsicProvider &own = {}, std::uint64_t max_bytes = 0,
+              const std::string &cov_text = std::string());
 
 // Write a `state:` block's seeds (LoadResult::state_seeds, a mount's Widget::state_seeds; §5.3),
 // each at resolve_bind(prefix, path), in order: the same keys an init: `(state-set path value)`

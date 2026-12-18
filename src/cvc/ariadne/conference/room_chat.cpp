@@ -314,6 +314,17 @@ cvc::state_message make_chat_page(const std::string &room, const std::string &pi
   return m;
 }
 
+bool send_chat_request(cvc::state_cluster_shard *shard, const cvc::state_message &m) {
+  cvc::state_transport *tp = shard ? shard->transport() : nullptr;
+  if (!tp)
+    return false;
+  // The presence a (room-join) just wrote waits in the journal for the host's next frame, while a
+  // message goes out now: without this the relay can take the post first and refuse it.
+  tp->pump_shard(*shard);
+  shard->send_message(m);
+  return true;
+}
+
 bool clean_chat_text(std::string &text, std::size_t text_max, std::string &why) {
   std::string out;
   out.reserve(text.size());
@@ -827,11 +838,7 @@ struct room_chat_client::impl {
         root(chat_root_path(room)) {
     if (!send)
       send = [this](const cvc::state_message &m) {
-        cvc::state_cluster_shard *shard = cvc::state_cluster_shard::default_for(app);
-        if (!shard || !shard->transport())
-          return false;
-        shard->send_message(m);
-        return true;
+        return send_chat_request(cvc::state_cluster_shard::default_for(app), m);
       };
   }
 

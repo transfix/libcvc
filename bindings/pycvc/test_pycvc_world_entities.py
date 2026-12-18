@@ -7,12 +7,14 @@ controller may drive. From Python:
   * a force on a nav@1 entity's drive moves it off the path it takes without one;
   * its policy (policy(), set_policy()'s refusals), its drive while it is kept
     (set_drive_telemetry, drive_telemetry()) and its rays on the world's grid (rays()), OW7i;
+  * a leg of nav_stats on its navigator (begin_nav_stats, nav_stats()), OW7j (c);
   * set_intent() from another thread, while frames run, is safe, and the last one holds;
   * the refusals: no such entity, a bad mode or weight, a bad force;
   * a dynamic4w entity (every plant runs in a scene world) is listed with its plant and driven.
 pycvc.ari.Host(mode="headless").entities is the same object.
 """
 
+import json
 import math
 import os
 import sys
@@ -173,6 +175,18 @@ n = pushed.rays(count=3, range=20.0, fov=np.pi / 2, ids=[b])
 check(n["ranges"].shape == (1, 3) and abs(n["angles"][2] - np.pi / 4) < 1e-12, "a narrow fan")
 check(pushed.rays(ids=[])["ranges"].shape == (0, 16), "none asked for: none")
 raises(lambda: pushed.rays(range=0.0), "a range that is not > 0")
+
+# OW7j (c): a leg of nav_stats on its navigator, as live's begin_stats arms one per arm.
+check(pushed.nav_stats(b) is None, "no leg until one is armed")
+check(not pushed.begin_nav_stats(99) and "99" in pushed.why(), "no such entity: refused")
+check(pushed.begin_nav_stats(b, 0.10, 0.20, 2.0, scene_id="square", seed=3, checkpoint="arm"),
+      f"armed ({pushed.why()})")
+frames(rt3, 40)
+ns = json.loads(pushed.nav_stats(b))
+check(ns["checkpoint"] == "arm" and ns["seed"] == 3 and ns["ticks"] > 0,
+      f"its leg ({ns['checkpoint']}, {ns['ticks']} ticks)")
+check(len(ns["per_vehicle"]) == 1 and ns["per_vehicle"][0]["total_path_m"] > 0.0,
+      "its own record, as tick_arms reads per_vehicle[0]")
 del plain, pushed, rt2, rt3
 
 # set_intent from another thread while frames run.

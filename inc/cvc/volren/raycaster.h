@@ -8,8 +8,11 @@
 #ifndef CVC_VOLREN_RAYCASTER_H
 #define CVC_VOLREN_RAYCASTER_H
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cvc/core/sliced_task.h>
 #include <cvc/image/image.h>
 #include <cvc/volren/camera.h>
 #include <cvc/volren/settings.h>
@@ -17,6 +20,7 @@
 #include <cvc/volume/volume.h>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace cvc {
@@ -49,6 +53,17 @@ struct frame {
 // Either GPU mode falls back to the CPU (recording it in backend_used()) when
 // the device path itself fails with cvc::cuda_error.
 enum class backend { automatic, cpu, cuda };
+
+class render_pass;
+
+// What raycaster::begin_render() is asked for.
+struct pass_options {
+  // March a raster `preview` times smaller on each side first and lay it, scaled up, into the
+  // frame, so the frame shows the whole picture coarsely (a stand-in) before the full raster's rays
+  // replace it tile by tile. It costs about 1 / preview^2 of the full march. 1 (or less) marches
+  // the full raster alone; the CUDA path never previews. Clamped to [1, 64].
+  int preview = 1;
+};
 
 class raycaster {
 public:
@@ -140,7 +155,33 @@ public:
   // tiles.  Deterministic: output is byte-identical for any thread count.
   frame render();
 
+  // Begin one frame marched a few pixels at a time instead: render() as a cvc::sliced_job that a
+  // caller steps between its own frames (see render_pass). Resolves everything render() resolves
+  // first (the transfer functions, the shadow maps) and allocates the frame, and throws
+  // cvc::volren_error where render() would. Under a GPU backend the CUDA path renders the whole
+  // frame here, and the pass is done at once.
+  //
+  // The pass reads this raycaster's volumes, settings, camera and caches as they stand: it must not
+  // outlive the raycaster, and nothing may register, clear or reconfigure it (settings(), view(),
+  // volume_config(), add_volume, render(), another begin_render) until the pass is done or let
+  // go of.
+  std::unique_ptr<render_pass> begin_render(const pass_options &opt = pass_options());
+
 private:
+  friend class render_pass;
+  struct pass_state;
+  // render()'s setup for one raster seen through `cam` at `supersample` rays per pixel per axis:
+  // validation, the resolved volumes, the shadow maps, the frame (cleared when `clear`). The CUDA
+  // path renders the frame here (pass_state::gpu).
+  std::unique_ptr<pass_state> prepare_pass(const camera &cam, int supersample, bool clear);
+  // March the next `budget` pixels of `P` (0: all the rest) and return how many ran. `report`:
+  // render()'s thread progress and boost interruption points. `stop`, when set, ends the march
+  // within a few rays; so does `deadline` passing, after at least one ray (single pixels) or one
+  // slab of tiles (the pool).
+  std::size_t run_pass(pass_state &P, std::size_t budget, bool report,
+                       const std::atomic<bool> *stop,
+                       const std::chrono::steady_clock::time_point *deadline = nullptr);
+
   cvc::app &_ctx;
   camera _camera;
   render_settings _settings;
@@ -189,6 +230,90 @@ private:
   // Rebuild _shadow_views/_shadow_depth if `scene` or any light-pass input
   // moved since they were built.  Called by render() before it marches.
   void ensure_shadow_maps(const cvc::bounding_box &scene);
+};
+
+// One frame raycast a few pixels at a time (raycaster::begin_render), so a caller with one thread
+// (single-threaded wasm) can march it between its frames, and one with threads can stop it
+// part-way, show it filling in, and report its progress. A cvc::sliced_job
+// (cvc/core/sliced_task.h): its unit of work is one pixel (its supersample rays), so
+// cvc::schedule_sliced_job can run it.
+//
+// Finished, image() is byte-identical to what render() returns for the same raycaster, whatever
+// the budgets, the thread count or the preview. Until then image() is the frame so far: pixels not
+// yet marched are clear (RGBA 0, depth +inf), or show the preview scaled up once it has run
+// (colour bilinear, depth nearest).
+//
+// Threads. Like any sliced_job it is not thread-safe, except cancel(), and progress(), phase(),
+// done() and revision(), which read atomics and may be polled from another thread while a step
+// runs. image() is the buffer the steps write into: read it between steps, on the stepping thread
+// or after one, and deep-copy what is to outlive the next step. With threads (render_settings::
+// threads != 1 where threads exist) a step fans whole tiles out to the raycaster's pool, so a step
+// costs at least one tile; without, it marches single pixels.
+class render_pass : public cvc::sliced_job {
+public:
+  ~render_pass() override;
+
+  // March about `budget` more pixels (0: to the end); true once done. Never throws: a failure ends
+  // the pass, and failed() and status() say so.
+  bool step(std::size_t budget) override;
+  // March until `deadline` (steady_clock) or the end, whichever comes first; true once done. What
+  // a caller with a frame to keep uses, rather than a budget: a ray that hits costs a hundred
+  // times one that misses, so no pixel count is a fixed time. Single pixels check the clock every
+  // 16 rays, so a step overruns by at most 16 rays' cost; the pool, between slabs of tiles. At
+  // least one ray (or one slab) runs, however late the call.
+  bool step_until(std::chrono::steady_clock::time_point deadline);
+  bool done() const override;
+  void cancel() override;
+  bool cancelled() const override;
+  // "preview", then "raycast", then "done" (or "cancelled", "failed").
+  const char *phase() const override;
+  // Pixels marched of all the pass's pixels (the preview's included): [0, 1], never falling, 1 once
+  // done.
+  double progress() const override;
+  // "raycast 42%" while it runs; "raycast 640x480" once done, or "cancelled", or the failure.
+  std::string status() const override;
+
+  bool failed() const;
+  // The full raster so far (empty once take() has moved it out).
+  const frame &image() const;
+  // Bumped each time a step changes image(): what a caller showing it compares to upload again.
+  std::uint64_t revision() const;
+  // Whether image() holds the preview (or more): true once the preview has run, and at once for a
+  // pass with none.
+  bool preview_shown() const;
+  // The preview's factor (1 when there is none) and the full raster's size.
+  int preview_factor() const { return _factor; }
+  // Pixels marched so far (the preview's included) and the pass's whole count.
+  std::size_t pixels_marched() const { return _marched.load(std::memory_order_relaxed); }
+  std::size_t pixel_count() const { return _total; }
+  int width() const;
+  int height() const;
+  // What the frame ran on (backend::cuda only when the GPU rendered it whole at the start).
+  backend backend_used() const { return _backend; }
+  // Move the finished frame out. Throws cvc::volren_error unless done and neither cancelled nor
+  // failed.
+  frame take();
+
+private:
+  friend class raycaster;
+  render_pass(raycaster &rc, const pass_options &opt);
+  bool advance(std::size_t budget, const std::chrono::steady_clock::time_point *deadline);
+  void finish(const char *phase);
+
+  raycaster &_rc;
+  std::unique_ptr<raycaster::pass_state> _full, _preview;
+  int _factor = 1;
+  backend _backend = backend::cpu;
+  std::size_t _total = 0;
+  std::atomic<std::size_t> _marched{0};
+  std::atomic<const char *> _phase{nullptr};
+  std::atomic<bool> _done{false};
+  std::atomic<bool> _stop{false};
+  std::atomic<bool> _cancelled{false};
+  std::atomic<bool> _failed{false};
+  std::atomic<bool> _preview_shown{false};
+  std::atomic<std::uint64_t> _revision{0};
+  std::string _error;
 };
 
 } // namespace volren

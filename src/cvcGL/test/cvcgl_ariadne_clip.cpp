@@ -8,19 +8,26 @@
 //   - half way and at the end, the mesh's points are where the skinned model puts them, and the
 //     animation stops at the clip's end;
 //   - the node's fit: holds for the posed points;
-//   - a clip the model does not have, and a node with no model file, are refused with a warning.
+//   - a clip the model does not have, and a node with no model file, are refused with a warning;
+//   - a node of a sandboxed application's (SH17d-6d) asks its process for its mesh and its model,
+//     each crossing as its codec writes it, and poses as the node read here does.
 #include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
+#include <boost/any.hpp>
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/scene_geometry.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/GeometryNode.h>
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/ariadne/scene_realize.h>
+#include <cvc/model/model.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_codec_registry.h>
+#include <cvc/state/state_volume_codec.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -219,6 +226,50 @@ scene:
   cvc::state::instance(app)("clip.animations.bend.time").value(std::string("0"));
   tick(1);
   check(draws_point(bar, 0, 2, 0), "time 0: the first pose again");
+
+  std::printf("From its sandbox process (SH17d-6d)\n");
+  {
+    // The node's file parsed as its process parses it, each object crossing as its codec writes it.
+    cvc::state_codec_registry reg;
+    cvc::register_volume_geometry_codecs(app, reg);
+    std::vector<std::string> asked;
+    cvc::ariadne::set_scene_source_route(
+        app, "ui.p", [&](cvc::app &a, const cvc::ariadne::SceneSourceAsk &ask) {
+          asked.push_back(ask.node + " " + ask.key + " " + ask.as);
+          const cvc::model m = cvc::ariadne::scene_model_from_bytes(a, ask.name, *ask.bytes, false);
+          cvc::ariadne::SceneSourceDecoded d;
+          if (ask.as == "model")
+            d.model = std::make_shared<const cvc::model>(boost::any_cast<cvc::model>(
+                reg.decode("cvc::model", reg.encode("cvc::model", boost::any(m)))));
+          else
+            d.mesh = std::make_shared<const cvc::geometry>(boost::any_cast<cvc::geometry>(
+                reg.decode("cvc::geometry", reg.encode("cvc::geometry", boost::any(m.merged())))));
+          return d;
+        });
+    cvc::ariadne::Scene scene = lr.scene;
+    scene.nodes.resize(1);                // bar
+    scene.animations.resize(1);           // bend
+    scene.animations[0].tracks.resize(1); // { node: bar, clip: bend }
+    cvc::ariadne::stamp_scene_process(scene, "ui.p");
+    cvc::gl::SceneGraph psg(app, "pclip");
+    std::vector<std::string> pwarns;
+    gla::RealizedScene prs = gla::realize_scene(psg, scene, "pclip", &pwarns);
+    for (const std::string &w : pwarns)
+      check(false, "it realizes without warnings", w);
+    std::string seen;
+    for (const std::string &s : asked)
+      seen += "[" + s + "]";
+    check(asked == std::vector<std::string>{"bar source mesh", "bar source model"},
+          "its mesh and its model were asked of its process", seen);
+    const std::shared_ptr<GraphicsNode> pbar = psg.getGraphics("bar");
+    check(draws_point(pbar, 0, 2, 0) && draws_point(pbar, 1, 2, 0), "the clip's first pose");
+    for (int f = 0; f < 10; ++f)
+      gla::tick_scene(prs, nullptr, 0.05);
+    psg.processEvents();
+    check(draws_point(pbar, -0.70710678, 1.70710678, 0) && draws_point(pbar, 0, 0, 0),
+          "half way: the head 45 degrees about (0,1,0), as read here");
+    cvc::ariadne::set_scene_source_route(app, "ui.p", {});
+  }
 
   return cvcgl_test::finish("cvcgl_ariadne_clip");
 }

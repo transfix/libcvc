@@ -86,12 +86,14 @@ struct DataSpec {
   // dataset, for one its owner remakes in place (a generated_world node's: DataStore::put);
   // without one the params name it. Either way `base` is part of it too (the generator resolves
   // the params' relative paths there), so the same params share one dataset only from one
-  // directory.
+  // directory, however its path is spelled.
   std::string generate;
   std::string params;
   // `uri: { arg: <name> }` (docs/roadmap/ARIADNE_SHELL.md 4.1): the uri is the document's argument
-  // <name> (its args: block, doc_args.h), filled in by the host once the command line is parsed;
-  // a relative path given there is relative to the working directory. Empty: `uri` as written.
+  // <name> (its args: block, doc_args.h), filled in once its command line is parsed: by the host
+  // for the outermost document, a relative path relative to the working directory; by the loader
+  // for a mounted one (4.6), a relative path where it was written (the argv's in the directory of
+  // the document that passes it, a default in the fragment's own). Empty: `uri` as written.
   std::string uri_arg;
   // A sandboxed document's request (docs/roadmap/ARIADNE_SHELL.md 4.12, sandbox.h): its principal,
   // which the Runtime fills in as it binds the mount's data; "" for a trusted one. What is fetched
@@ -100,6 +102,11 @@ struct DataSpec {
   // as a stranger's (model_read_options::untrusted). It is part of the request, so a sandboxed load
   // shares no store node with a trusted one.
   std::string sandbox;
+  // SH17d (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) the scope of the sandbox process that decodes
+  // it: a mount whose application runs in a process of its own (DataStore::set_decode_route). bind
+  // fills it in for a request made under that scope; "" decodes here. It is part of the request,
+  // so what a process decoded is kept apart for its mount, and no other request shares it.
+  std::string process;
   // A file the user picked ((data-open NAME FILE), docs/ARIADNE.md §5.17): read in place of `uri`,
   // which only names it ("picked:N/<name>", never its path), a slice at a time. Natively, and on a
   // build's worker thread, each slice is waited for; in a browser build without threads the page's
@@ -107,6 +114,10 @@ struct DataSpec {
   // fetched file's does. A reload reads it again (a file on disk that changed size since it was
   // picked fails, as http-upload's does).
   std::shared_ptr<FileSource> file;
+  // ACV-5 coverage (doc_coverage.h): the data: entry's element, which the store counts as realized
+  // when its load ends, ready or failed; 0 (coverage off, or not from a document) counts nothing.
+  // Not part of the request.
+  std::uint32_t origin = 0;
 };
 
 // A file's bytes, as a store node holds them.
@@ -133,14 +144,18 @@ using DataDecoder = std::function<void(DataDecode &)>;
 
 // Register (or replace) `app`'s decoder named `as` (an empty decoder removes it). Every app
 // starts with the built-ins: files, bytes, text, json, mesh, heightfield, volume, city_bundle,
-// point_classes (a .vgr's classes, cvc/volume/point_classes.h, at `classes`),
+// point_classes (a .vgr's classes, cvc/volume/point_classes.h, at `classes`), nav_runs (a
+// cvc::nav::run_collection from a cvc.nav.runs/1 index and the files it names, at `runs`),
 // volume_grid_session (a volume grid session's JSON, cvc/volume/volume_grid.h, at `session`),
 // contours (a cvc::contour_stack, cvc/geometry/contours.h, at `contours`: .ser, .contour, .cvcc and
 // the other formats the app reads; a .ser's section files come from its archive or the page's
 // preload), molecule (a cvc::mol::molecule, cvc/mol/molecule.h, at `molecule`: .pdb, .ent, .pqr
 // and .xyzr, and any other format the app's molecule handlers read), f2d (F2Dock's input, a
-// cvc::mol::f2d_molecule, cvc/mol/f2d_io.h, at `f2d`: .f2d) and f2d_points (TexMol's points file, a
-// cvc::mol::f2d_points, at `points`; named by as: alone, since .xyz is other software's too).
+// cvc::mol::f2d_molecule, cvc/mol/f2d_io.h, at `f2d`: .f2d), f2d_points (TexMol's points file, a
+// cvc::mol::f2d_points, at `points`; named by as: alone, since .xyz is other software's too),
+// dock_results (a docking run's poses, a cvc::mol::dock_results, cvc/mol/dock_io.h, at `poses`:
+// .out, and a <name>_out.txt by as: alone) and dock_input (a run's parameters and the files it
+// names, a cvc::mol::dock_input, at `input`: .inp).
 // Thread-safe; a decoder runs on a load's worker thread and throws std::exception to fail the
 // load. Another app's documents don't see it.
 void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder decoder);
@@ -151,6 +166,24 @@ void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder dec
 // that only a handler an application added reads (a molecule or F2D format, say). Thread-safe.
 std::uint64_t data_decode_spills(cvc::app &app);
 bool has_data_decoder(cvc::app &app, const std::string &as);
+
+// Runs `app`'s decoder spec.as on `files`, writing its outputs under the state node `node` (made
+// when absent), as a load's decoding does but with no store: what a sandbox process does for the
+// shell (SH17d, sandbox_readers.h). Throws std::exception as the decoder does, or for no decoder
+// of that name.
+void run_data_decoder(cvc::app &app, const DataSpec &spec, const std::string &node,
+                      const std::vector<cvc::archive::file> &files);
+
+// The decoders that parse nothing (files, bytes, text): a request whose decoder is one of these is
+// decoded here even when its process would decode it.
+bool data_decoder_parses(const std::string &as);
+
+// SH17d where a request with a process decodes (DataSpec::process): given the request (its `as`
+// filled in) and its files, on the load's worker thread and holding nothing of the store's, it
+// returns what writes the outputs, which the store runs as a decoder (holding the app). Throws
+// std::exception, saying why, to fail the load.
+using DataDecodeRoute =
+    std::function<DataDecoder(const DataSpec &spec, const std::vector<cvc::archive::file> &files)>;
 std::vector<std::string> data_decoders(cvc::app &app);
 
 // What a request with `generate:` runs in place of a fetch: it makes the dataset's files from
@@ -183,9 +216,11 @@ using DataEncoder = std::function<std::string(const DataEncode &)>;
 // extension: .off, .ply, .raw, ...), point_classes (cvc::point_classes as .vgr),
 // volume_grid_session (its JSON), contours (a cvc::contour_stack in a one-file format: .cvcc,
 // .contour or .pcd), molecule (a cvc::mol::molecule as .pdb, .ent, .pqr or .xyzr, by the file's
-// extension), f2d (a cvc::mol::f2d_molecule as .f2d) and f2d_points (a cvc::mol::f2d_points as
-// TexMol's points file). Each takes the payload as a std::shared_ptr<const T>, a std::shared_ptr<T>
-// or a T. Thread-safe and per app, as the decoders are.
+// extension), f2d (a cvc::mol::f2d_molecule as .f2d), f2d_points (a cvc::mol::f2d_points as
+// TexMol's points file), dock_results (a cvc::mol::dock_results as F2Dock's pose table) and
+// dock_input (a cvc::mol::dock_input as F2Dock's .inp). Each takes the payload as a
+// std::shared_ptr<const T>, a std::shared_ptr<T> or a T. Thread-safe and per app, as the decoders
+// are.
 void register_data_encoder(cvc::app &app, const std::string &as, DataEncoder encoder);
 bool has_data_encoder(cvc::app &app, const std::string &as);
 std::vector<std::string> data_encoders(cvc::app &app);
@@ -229,7 +264,8 @@ DataSaved data_save_files(cvc::app &app, const std::string &path, const std::str
                           const DataSaveOptions &options = {});
 
 // The store key of a request: a slug of its source and a hash of the request (uri, path, as; a
-// made one's generator, params or uri, as and base) and of its sandbox, when it has one.
+// made one's generator, params or uri, as and base) and of its sandbox and process, when it has
+// them.
 std::string data_key(const DataSpec &spec);
 
 // The local cache of downloaded archives, by hash: CVC_DATA_CACHE, else the user's cache directory
@@ -262,6 +298,12 @@ public:
   // it, "" when none is (the document's own programs: its directory is its host's to say).
   void set_base(const std::string &scope, std::string dir);
   std::string base_of(const std::string &scope) const;
+
+  // SH17d the requests bound under `scope` (a mount's absolute sub-prefix) or below it decode
+  // through `route`, in the scope's sandbox process: bind sets their DataSpec::process to `scope`.
+  // The Runtime sets one as a mount's process starts; an empty route forgets it, and a request
+  // whose process has no route fails ("its sandbox process is not running"). Thread-safe.
+  void set_decode_route(const std::string &scope, DataDecodeRoute route);
 
   // A dataset its owner has already made (a generated_world node's world, as its bundle's files):
   // `also` first (outputs of the owner's own, such as the made world), then `files` decoded as a

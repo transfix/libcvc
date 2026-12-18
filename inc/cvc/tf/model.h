@@ -188,7 +188,9 @@ bool from_string(const std::string &s, model &out, std::string *error = nullptr)
 //                    the node positions: at `cubed_samples` evenly spaced points (<= 0, the
 //                    default: the model's `resolution`; else at least 2) MERGED with every alpha
 //                    node position in [0,1], so no node-level feature -- a one-node spike, a
-//                    step -- falls between the samples; duplicate positions are written once)
+//                    step -- falls between the samples; duplicate positions are written once,
+//                    and an interior sample within an eighth of the spacing of a node is left
+//                    out, since VTK sizes its opacity texture by the closest two positions)
 // isovalues      -> the data value of each isocontour, in model order.
 // Positions 0 and 1 map to exactly lo and hi (lo + (hi - lo) * 1 can miss hi by an ulp), so the
 // endpoints survive from_tables bit-exactly.

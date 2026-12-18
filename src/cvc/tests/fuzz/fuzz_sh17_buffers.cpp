@@ -9,7 +9,8 @@
 */
 
 // fuzz_sh17_buffers: the buffers a sandbox process sends the shell (docs/roadmap/
-// ARIADNE_SHELL_SH17.md 4.6, SH17d): a volume, a mesh or a picture in its state codec, through
+// ARIADNE_SHELL_SH17.md 4.6, SH17d): a volume, a mesh, a picture, point classes, contours or a
+// height field in its state codec, through
 // check_buffer (as the write gate runs it, with the sandbox's caps, and without caps, as each
 // decoder runs it first) and then the codec's decoder. The input's first byte picks the kind.
 //
@@ -22,10 +23,13 @@
 #include <boost/any.hpp>
 #include <cstdlib>
 #include <cvc/core/app.h>
+#include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry.h>
+#include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_volume_codec.h>
+#include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 #include <exception>
 #include <string>
@@ -33,7 +37,9 @@
 
 namespace {
 
-const char *const kTypes[] = {"cvc::volume", "cvc::geometry", "cvc::image"};
+const char *const kTypes[] = {"cvc::volume",        "cvc::geometry",      "cvc::image",
+                              "cvc::point_classes", "cvc::contour_stack", "cvc::height_field"};
+constexpr std::size_t kKinds = sizeof(kTypes) / sizeof(kTypes[0]);
 
 void require(bool ok) {
   if (!ok)
@@ -45,7 +51,7 @@ void require(bool ok) {
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
   if (size < 1)
     return 0;
-  const std::string type = kTypes[data[0] % 3];
+  const std::string type = kTypes[data[0] % kKinds];
   const std::vector<unsigned char> bytes(data + 1, data + size);
 
   const cvc::buffer_check lenient = cvc::check_buffer(type, bytes.data(), bytes.size());
@@ -72,8 +78,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   return 0;
 }
 
-// A small volume, mesh (with normals, colours, quads, lines and face materials) and picture, each
-// led by the byte that picks its kind.
+// A small volume, mesh (with normals, colours, quads, lines and face materials), picture, point
+// classes, contour stack and height field, each led by the byte that picks its kind.
 std::vector<std::string> cvc_fuzz_seeds() {
   cvc::app app;
   cvc::state_codec_registry reg;
@@ -105,5 +111,21 @@ std::vector<std::string> cvc_fuzz_seeds() {
 
   cvc::image picture(3, 2, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
   out.push_back(seed('\2', "cvc::image", boost::any(picture)));
+
+  cvc::point_classes pcs;
+  pcs.add("seeds", 1, 2, 3);
+  pcs.add("seeds", 4, 5, 6);
+  pcs.add("bg", 0, 0, 0, 1, 2);
+  out.push_back(seed('\3', "cvc::point_classes", boost::any(pcs)));
+
+  cvc::contour_stack stack;
+  stack.add(0, "a", {0, 0, 1, 0, 0, 1});
+  stack.add(2, "a", {0, 0, 2, 0, 0, 2});
+  stack.add(2, "b", {1, 1, 2, 1, 1, 2});
+  stack.slices[2].z = 5.5;
+  out.push_back(seed('\4', "cvc::contour_stack", boost::any(stack)));
+
+  const cvc::height_field field(3, 2, 0.0, 0.0, 1.0, 2.0, {0, 1, 2, 3, 4, 5}, {7, 8});
+  out.push_back(seed('\5', "cvc::height_field", boost::any(field)));
   return out;
 }

@@ -23,6 +23,7 @@
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/bind.h>              // OW7g: read_or, write
 #include <cvc/ariadne/data.h>              // data_status: the shell's catalog
+#include <cvc/ariadne/doc_coverage.h>      // set_coverage_env: coverage off for a test
 #include <cvc/ariadne/holon.h>             // OW7g: a mounted world's holon's tick
 #include <cvc/ariadne/loader.h>            // §12 end-to-end load: mount through the real Runtime
 #include <cvc/ariadne/net_host.h>          // enable_net: the host's allowlist and credentials
@@ -145,11 +146,13 @@ struct MockBackend : Backend {
       rec("drag_anywhere"); // only when on: the default leaves the log as it was
   }
   std::vector<std::string> grid_ids; // the id the core gave each begin_grid, in walk order
+  std::vector<std::vector<Track>> grid_widths; // ... and its columns' tracks
   bool begin_grid(const Layout &L, const char *id) override {
     rec(std::string("begin_grid:cols=") + std::to_string(L.col_widths.size()));
     if (L.fill)
       rec("begin_grid:fill");
     grid_ids.push_back(id ? id : "");
+    grid_widths.push_back(L.col_widths);
     return true;
   }
   void grid_next_cell() override { rec("next_cell"); }
@@ -356,6 +359,10 @@ struct MockBackend : Backend {
   // outlive the call), and a programmable edit. The default {drawn:false} makes the core compose
   // the editor from the leaves above.
   TfEdit tf_ret{};
+  // Per editor instance (the key the core passes, "<model path>#<id>"): an edit to return in place
+  // of tf_ret, and the model each instance was last handed.
+  std::map<std::string, TfEdit> tf_ret_by_key;
+  std::map<std::string, cvc::tf::model> tf_models;
   int tf_calls = 0;
   std::string last_tf_key;
   TfEditorInput last_tf_in;
@@ -370,7 +377,9 @@ struct MockBackend : Backend {
     last_tf_model = in.model ? *in.model : cvc::tf::model();
     last_tf_overlays = in.overlays ? *in.overlays : cvc::tf::overlays();
     rec(std::string("tf_editor:") + l + "@" + last_tf_key);
-    return tf_ret;
+    tf_models[last_tf_key] = last_tf_model;
+    const auto it = tf_ret_by_key.find(last_tf_key);
+    return it != tf_ret_by_key.end() ? it->second : tf_ret;
   }
 };
 
@@ -1300,6 +1309,24 @@ struct SchedulerProbeApp : cvc::app {
     return _execScheduler != nullptr;
   }
 };
+
+// CVC_ARI_COVERAGE unset for a test's scope, and put back after it. Coverage on binds the app's
+// exec scheduler as a runtime is made (ACV-2, the DSL layer), and CI's libcvc-release lane (ACV-6)
+// runs every test with it set.
+struct CoverageEnvOff {
+  std::string was;
+  CoverageEnvOff() {
+    if (const char *v = std::getenv(cvc::state_exec::kCoverageEnv))
+      was = v;
+    set_coverage_env(std::string());
+  }
+  ~CoverageEnvOff() {
+    if (!was.empty())
+      set_coverage_env(was);
+  }
+  CoverageEnvOff(const CoverageEnvOff &) = delete;
+  CoverageEnvOff &operator=(const CoverageEnvOff &) = delete;
+};
 } // namespace
 
 // Every Runtime pumps the app scheduler while a process is live on it, whoever submitted it: a
@@ -1388,6 +1415,7 @@ TEST(AriadneScheduler, DrainEndDoesNotPumpAgainAfterAFramePump) {
 // A document that never touches the scheduler, in an app where nothing else did either, pumps
 // nothing and never builds it (exec_scheduler() is lazy).
 TEST(AriadneScheduler, DrainNeverBuildsAnUnusedScheduler) {
+  const CoverageEnvOff env_off; // coverage on builds the scheduler to count what it runs
   SchedulerProbeApp app;
   {
     Runtime rt(app, "ui");
@@ -2510,22 +2538,56 @@ TEST(AriadneIsolatedDocs, AnAttachedGroupsTeardownIsNotRefused) {
   EXPECT_EQ(pool.stats().attached, 0u);
 }
 
+namespace {
+
+// The teardown death tests' document at `prefix`: one text, its channels open. Each test makes it
+// first in the test itself, to skip where it is not isolated, then again in the death test's child.
+std::unique_ptr<Runtime> teardown_doc(cvc::app &app, MockBackend &mb, const std::string &prefix,
+                                      const std::string &label) {
+  auto doc = std::make_unique<Runtime>(app, prefix);
+  doc->set_backend(&mb);
+  doc->set_channel_policy({}, {}, true, true);
+  doc->set_root(group({text(label)}));
+  return doc;
+}
+
+// A death test's child that does not die as its case expects says why on stderr (the failure
+// shows it as the child's output) and exits with a code of its own: 2 when its document is not
+// placed as the test itself found it, 4 when the native that tears the victim down never ran, 5
+// when the teardown went through. (3 is abort()'s status on Windows.)
+[[noreturn]] void child_exit(int code, const std::string &why) {
+  std::fprintf(stderr, "death test child, exit %d: %s\n", code, why.c_str());
+  std::fflush(stderr);
+  std::exit(code);
+}
+
+// The end of what refuse_if_held writes (ariadne.cpp), matched whole: no other output of a child
+// passes for it.
+constexpr const char *kHeldGroupRefused = "holds its group: refused";
+
+} // namespace
+
 // R1b-mid c-m4, R1b skeptic m2: tearing down a document whose group a pump_all holds is refused in
 // every build: logged, then aborted before anything is touched. Here a group-0 native, run while
 // exec_pump_frame pumps group 0 first, closes an isolated document whose group the same call holds.
 TEST(AriadneIsolatedDocsDeathTest, ATeardownInsideAPumpIsRefused) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  {
+    cvc::app app;
+    isolate_documents(app, 0);
+    MockBackend mb;
+    const auto doc = teardown_doc(app, mb, "docs.victim", "victim");
+    if (!doc->isolated_group())
+      GTEST_SKIP() << "not isolated: " << doc->isolation_reason();
+  }
   EXPECT_DEATH(
       {
         cvc::app app;
         isolate_documents(app, 0);
         MockBackend mb;
-        auto victim = std::make_unique<Runtime>(app, "docs.victim");
-        victim->set_backend(&mb);
-        victim->set_channel_policy({}, {}, true, true);
-        victim->set_root(group({text("victim")}));
+        auto victim = teardown_doc(app, mb, "docs.victim", "victim");
         if (!victim->isolated_group())
-          std::exit(0); // not isolated: no group for the pump to hold
+          child_exit(2, "not isolated in the child: " + victim->isolation_reason());
         register_action_intrinsics(app, [&](std::shared_ptr<cvc::state_exec::environment> env,
                                             cvc::state_exec::intrinsics_context &) {
           cvc::state_exec::builtins::register_fn(env, "close-victim",
@@ -2539,16 +2601,39 @@ TEST(AriadneIsolatedDocsDeathTest, ATeardownInsideAPumpIsRefused) {
         closer.run_program("(close-victim)", [](const std::string &) {});
         closer.drain_begin();
         victim->drain_begin();
-        app.exec_pump_frame(); // the victim's group is a frame group: this call holds it
-        std::exit(0);          // not refused
+        // The victim's group is a frame group: each call holds it. Group 0 gets what is left of
+        // the frame's 0.1 s when its turn comes, none once that has passed (the child descheduled
+        // on a loaded machine), and goes first in the next frame: so frames until the native ran.
+        for (int f = 0; f < 50 && victim; ++f)
+          app.exec_pump_frame();
+        if (victim)
+          child_exit(4, "(close-victim) did not run in 50 frames");
+        child_exit(5, "the victim was torn down inside the pump, and no abort");
       },
-      "refused");
+      kHeldGroupRefused);
 }
 
 // R1b skeptic m2: the refusal is by the held group, from any thread: a teardown on another thread
 // while the frame thread's pump holds the document's group is refused too.
 TEST(AriadneIsolatedDocsDeathTest, ATeardownFromAnotherThreadWhileAPumpHoldsItsGroupIsRefused) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  {
+    cvc::app app;
+    isolate_documents(app, 0);
+    register_action_intrinsics( // as the child's, binding the same name
+        app,
+        [](std::shared_ptr<cvc::state_exec::environment> env,
+           cvc::state_exec::intrinsics_context &) {
+          cvc::state_exec::builtins::register_fn(
+              env, "hold-the-pump",
+              [](std::span<const cvc::state_exec::value_t>) { return cvc::state_exec::value_t{}; });
+        },
+        cvc::state_exec::provider_affinity::any);
+    MockBackend mb;
+    const auto doc = teardown_doc(app, mb, "docs.held", "held");
+    if (!doc->isolated_group())
+      GTEST_SKIP() << "not isolated: " << doc->isolation_reason();
+  }
   EXPECT_DEATH(
       {
         cvc::app app;
@@ -2568,22 +2653,25 @@ TEST(AriadneIsolatedDocsDeathTest, ATeardownFromAnotherThreadWhileAPumpHoldsItsG
             },
             cvc::state_exec::provider_affinity::any);
         MockBackend mb;
-        auto victim = std::make_unique<Runtime>(app, "docs.held");
-        victim->set_backend(&mb);
-        victim->set_channel_policy({}, {}, true, true);
-        victim->set_root(group({text("held")}));
+        auto victim = teardown_doc(app, mb, "docs.held", "held");
         if (!victim->isolated_group())
-          std::exit(0);
+          child_exit(2, "not isolated in the child: " + victim->isolation_reason());
         victim->run_program("(hold-the-pump)", [](const std::string &) {});
         victim->drain_begin();
-        std::thread frame([&app] { app.exec_pump_frame(); });
+        // Frames until the native runs (a frame whose 0.1 s passed before the victim's group's
+        // turn skips it); from then on the frame thread stays in its pump.
+        std::thread frame([&app, inside] {
+          while (!inside->load())
+            app.exec_pump_frame();
+        });
         frame.detach();
         while (!inside->load())
           std::this_thread::sleep_for(std::chrono::milliseconds(1));
         victim.reset(); // this thread, while the frame thread's pump holds the group
-        std::exit(0);   // not refused
+        child_exit(5, "the victim was torn down while another thread's pump held its group, and "
+                      "no abort");
       },
-      "refused");
+      kHeldGroupRefused);
 }
 
 // R1b skeptic m2: a teardown that touches no group a pump holds is allowed inside a pump: here an
@@ -2591,6 +2679,25 @@ TEST(AriadneIsolatedDocsDeathTest, ATeardownFromAnotherThreadWhileAPumpHoldsItsG
 // pool) destroys a group-0 document that never ran.
 TEST(AriadneIsolatedDocsDeathTest, TearingDownAnUnpumpedDocumentInsideAPumpIsAllowed) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  {
+    namespace se = cvc::state_exec;
+    cvc::app app;
+    isolate_documents(app, 0);
+    register_action_intrinsics( // as the child's, binding the same name
+        app,
+        [](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+          se::builtins::register_fn(env, "close-victim",
+                                    [](std::span<const se::value_t>) { return se::value_t{}; });
+        },
+        se::provider_affinity::host_only);
+    MockBackend mb;
+    const auto doc = teardown_doc(app, mb, "docs.closer", "closer");
+    se::exec_group *g = doc->isolated_group();
+    if (!g)
+      GTEST_SKIP() << "not isolated: " << doc->isolation_reason();
+    if (g->opts().affinity != se::group_affinity::host)
+      GTEST_SKIP() << "the closer's group is not host-affinity";
+  }
   EXPECT_EXIT(
       {
         namespace se = cvc::state_exec;
@@ -2613,14 +2720,18 @@ TEST(AriadneIsolatedDocsDeathTest, TearingDownAnUnpumpedDocumentInsideAPumpIsAll
         closer.set_channel_policy({}, {}, true, true);
         closer.set_root(group({text("closer")}));
         se::exec_group *g = closer.isolated_group();
-        if (!g || g->opts().affinity != se::group_affinity::host)
-          std::exit(5); // not the setting this case needs (3 is abort()'s status on Windows)
+        if (!g)
+          child_exit(2, "not isolated in the child: " + closer.isolation_reason());
+        if (g->opts().affinity != se::group_affinity::host)
+          child_exit(2, "the closer's group is not host-affinity in the child");
         closer.run_program("(close-victim)", [](const std::string &) {});
         for (int f = 0; f < 5; ++f) {
           closer.render();
           closer.drain();
         }
-        std::exit(victim ? 4 : 0);
+        if (victim)
+          child_exit(4, "(close-victim) did not run in 5 frames");
+        std::exit(0);
       },
       ::testing::ExitedWithCode(0), "");
 }
@@ -4198,6 +4309,51 @@ TEST(AriadneReactive, WriteIntrinsicIsUnavailableInAPredicate) {
   EXPECT_FALSE(mb.saw("text_line:shown"));                       // unbound symbol -> hidden
   EXPECT_EQ(cvc::state::instance(app)("x").value(), "sentinel"); // read-only: nothing written
   EXPECT_FALSE(rt.take_reactive_warnings().empty());             // and it was reported
+}
+
+TEST(AriadneReactive, ARefReadsTypedAndItsPathIsWatched) {
+  // T1-1: (ref ...) reads through state-ref, which the read lane binds and notes: an int node is
+  // a number, with no (int ...), and a write to it re-evaluates the predicate.
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  ASSERT_TRUE(run_init(app, "ui.demo", "(<- \"n\" 10)", nullptr));
+  EXPECT_EQ(cvc::state::instance(app)("ui.demo.n").valueTypeName(), "int");
+  Widget w = text("shown");
+  w.visible_when = "(> (ref \"n\") 5)";
+  rt.set_root(group({w}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:shown"));
+  cvc::state::instance(app)("ui.demo.n").value(3);
+  mb.log.clear();
+  rt.render();
+  EXPECT_FALSE(mb.saw("text_line:shown"));
+  EXPECT_TRUE(rt.take_reactive_warnings().empty());
+}
+
+TEST(AriadneReactive, APredicateAssignsANameButNeverState) {
+  // <- of a name is set, which the read lane allows; <- of a state path calls state-put, which it
+  // doesn't bind; <<- is outside the lane's special forms.
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("x").value(std::string("sentinel"));
+  Widget local = text("local");
+  local.visible_when = "(begin (<- k 7) (> k 5))";
+  Widget write = text("write");
+  write.visible_when = "(<- \"x\" 1)";
+  Widget outer = text("outer");
+  outer.visible_when = "(begin (<<- k 1) t)";
+  rt.set_root(group({local, write, outer}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:local"));
+  EXPECT_FALSE(mb.saw("text_line:write"));
+  EXPECT_FALSE(mb.saw("text_line:outer"));
+  EXPECT_EQ(cvc::state::instance(app)("x").value(), "sentinel");
+  const auto warnings = rt.take_reactive_warnings();
+  EXPECT_EQ(warnings.size(), 2u);
 }
 
 TEST(AriadneReactive, PredicateReadsArePrefixScoped) {
@@ -10355,6 +10511,66 @@ TEST(AriadneTfEditor, BackendCommitWritesTheNormalizedModelAndFiresOn) {
   EXPECT_EQ(cvc::tf::to_string(mb.last_tf_model), cvc::tf::to_string(expect)); // what it draws
 }
 
+// Two editors on one model -- a document's Transfer function window and an editor in a tool's tab,
+// say: an edit committed through either is the model, and the other draws it on the next frame,
+// in either direction; a write from anywhere else (a script, a peer, a binding's fit) reaches both.
+TEST(AriadneTfEditor, TwoEditorsOnOneModelEachDrawTheOthersEdits) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  mb.tf_ret.drawn = true;
+  Widget a = tf_editor("A", "tf");
+  a.id = "tf_a";
+  Widget b = tf_editor("B", "tf");
+  b.id = "tf_b";
+  rt.set_root(group({a, b}));
+  rt.render(); // the first seeds the key; the second shows that seed
+  rt.drain();
+  const std::string ka = "ui.tf#tf_a", kb = "ui.tf#tf_b";
+  ASSERT_EQ(mb.tf_models.count(ka), 1u);
+  ASSERT_EQ(mb.tf_models.count(kb), 1u);
+  const std::string seeded = tf_val(app, "ui.tf");
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[ka]), seeded);
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[kb]), seeded);
+
+  const auto commit = [&](const std::string &key, const cvc::tf::model &m) {
+    TfEdit e;
+    e.drawn = e.changed = e.committed = true;
+    e.model = m;
+    mb.tf_ret_by_key[key] = e;
+    rt.render(); // the edit lands
+    rt.drain();
+    mb.tf_ret_by_key.clear();
+    rt.render(); // both editors draw what the key holds now
+    rt.drain();
+  };
+
+  // A drags: the model is A's edit, and B draws it.
+  const cvc::tf::model first = tf_sample();
+  commit(ka, first);
+  EXPECT_EQ(tf_val(app, "ui.tf"), cvc::tf::to_string(first));
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[kb]), cvc::tf::to_string(first));
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[ka]), cvc::tf::to_string(first));
+
+  // B drags it on: A follows.
+  cvc::tf::model second = first;
+  second.alpha = {{0.0, 0.f}, {0.4, 0.9f}, {1.0, 0.2f}};
+  second.normalize();
+  commit(kb, second);
+  EXPECT_EQ(tf_val(app, "ui.tf"), cvc::tf::to_string(second));
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[ka]), cvc::tf::to_string(second));
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[kb]), cvc::tf::to_string(second));
+
+  // Someone else writes the key: both draw it.
+  const std::string grey = cvc::tf::to_string(cvc::tf::model::preset("grayscale"));
+  tf_set(app, "ui.tf", grey);
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[ka]), grey);
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[kb]), grey);
+}
+
 TEST(AriadneTfEditor, UncommittedEditDoesNotWrite) {
   cvc::app app;
   Runtime rt(app, "ui");
@@ -16023,6 +16239,66 @@ root:
   fs::remove_all(dir);
 }
 
+// ARIADNE_SHELL.md 4.6 a module's dataset whose uri: is { arg: <name> } loads the file its own
+// command line names, linked at its sub-prefix before its init: runs: a load:'s argv relative to
+// the document that holds the load:, a mounts: entry's relative to the slot's document (here
+// app/other.json: the entry, opened from a file, reads only its own directory), and its args:
+// default relative to the module's own directory.
+TEST(AriadneMounts, AModulesArgDatasetLoadsWhatItsCommandLineNames) {
+  const TempPath dir("ariadne_mounts_arg_data");
+  write_doc(dir, "data/m.json", "{\"from\": \"argv\"}");
+  write_doc(dir, "app/other.json", "{\"from\": \"entry\"}");
+  write_doc(dir, "app/t.json", "{\"from\": \"default\"}");
+  const fs::path viewer =
+      write_doc(dir, "app/viewer.ari", R"(meta: { name: Viewer, min_libcvc: "0.0.0" }
+args:
+  model: string
+  table: { type: string, default: t.json }
+data:
+  m: { uri: { arg: model }, as: json }
+  t: { uri: { arg: table }, as: json }
+init: (state-set "saw" (if (is-null (state-get "data.m.status")) "no" "yes"))
+)");
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - load: app/viewer.ari
+    as: st
+    argv: [--model, data/m.json]
+  - mounts: apps
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.o.argv").value("--model app/other.json");
+  tree("ui.shell.apps.o.uri").value(viewer.generic_string());
+  const auto file_of = [&](const std::string &key) {
+    const std::vector<std::string> files = data_files(app, key);
+    if (files.size() != 1)
+      return std::string();
+    const DataBytes b = data_file(app, key, files[0]);
+    return b ? *b : std::string();
+  };
+  const auto ready = [&](const std::string &sub) {
+    const std::string at = "ui.shell.includes." + sub + ".data.";
+    return data_status(app, at + "m") == "ready" && data_status(app, at + "t") == "ready";
+  };
+  ASSERT_TRUE(pump_until(
+      rt, [&] { return ready("st") && ready("o"); }, 30000))
+      << sval(app, "ui.shell.apps.o.error") << "\n"
+      << data_status(app, "ui.shell.includes.st.data.m") << "\n"
+      << be.dump();
+  EXPECT_EQ(peek(app, "ui.shell.includes.st.saw"), "yes") << "linked before its init: ran";
+  EXPECT_EQ(file_of("ui.shell.includes.st.data.m"), "{\"from\": \"argv\"}");
+  EXPECT_EQ(file_of("ui.shell.includes.st.data.t"), "{\"from\": \"default\"}");
+  EXPECT_EQ(file_of("ui.shell.includes.o.data.m"), "{\"from\": \"entry\"}");
+  EXPECT_EQ(file_of("ui.shell.includes.o.data.t"), "{\"from\": \"default\"}");
+  fs::remove_all(dir);
+}
+
 // (app-open URI [AS [ARGS]]) writes the calling document's entry and returns its id; picking one
 // already open returns it; ARGS that is not a dict is a TypeError that leaves the entry as it was;
 // (app-close AS) removes it. A mounted document's programs may not.
@@ -19119,6 +19395,283 @@ TEST(AriadneTableSelect, TheDefaultRowIsACheckbox) {
   EXPECT_FALSE(e.clicked);
 }
 
+// --- Kind::Table, columns and cells from state (columns: {bind}, cells: {bind}) ---------------
+
+namespace {
+// A table "t" over `rows` rows whose columns are at the state key `cols` and its cells at `cells`
+// ("" : none from state).
+Widget state_table(std::string rows = "2", std::string cols = "runs.cols",
+                   std::string cells = "runs.cells") {
+  Widget t = table("t", {}, std::move(rows), {});
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->columns_bind = std::move(cols);
+  spec->cells_bind = std::move(cells);
+  t.table = std::move(spec);
+  return t;
+}
+// Two columns at ui.runs.cols: world (96 px) and success (its label as its own value, sorting by
+// success), over two rows of cells with row 1's success missing.
+void seed_runs(cvc::app &app) {
+  put(app, "ui.runs.cols.0.label", "world");
+  put(app, "ui.runs.cols.0.width", "96");
+  put(app, "ui.runs.cols.1", "success");
+  put(app, "ui.runs.cols.1.sort", "success");
+  put(app, "ui.runs.cells.0.0", "w0");
+  put(app, "ui.runs.cells.0.1", "0.82");
+  put(app, "ui.runs.cells.1.0", "w1");
+}
+} // namespace
+
+// The columns are <key>.<j> while it exists, read each frame, the cells the text at
+// <cells>.<i>.<j> (empty where there is none). A third column written between frames is drawn on
+// the next, with its label from state, as a grid of its own; the same columns keep their grid.
+TEST(AriadneTableFromState, TheColumnsAndCellsFollowState) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  seed_runs(app);
+  rt.set_root(group({state_table()}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=2"), 1) << ::testing::PrintToString(mb.log);
+  EXPECT_TRUE(mb.saw("table_header:world:0"));
+  EXPECT_TRUE(mb.saw("table_header:success:0:s")) << "a column with only its label, and a sort";
+  EXPECT_EQ(mb.times("next_cell"), 2 + 2 * 2) << "the header, then two rows of two";
+  for (const char *cell : {"w0", "0.82", "w1"})
+    EXPECT_EQ(mb.times(std::string("text_value:=") + cell), 1) << cell;
+  EXPECT_EQ(mb.times("text_value:="), 1) << "row 1's success: there is none, so empty";
+  EXPECT_LT(log_at(mb, "text_value:=w0"), log_at(mb, "push_id:1")) << "row 0, then row 1";
+  ASSERT_EQ(mb.grid_widths.size(), 1u);
+  ASSERT_EQ(mb.grid_widths[0].size(), 2u);
+  EXPECT_EQ(mb.grid_widths[0][0].unit, Unit::Px);
+  EXPECT_EQ(mb.grid_widths[0][0].value, 96.0f) << "width: as a col_widths entry";
+  EXPECT_EQ(mb.grid_widths[0][1].unit, Unit::Auto);
+  const std::string first = mb.grid_ids.at(0);
+  EXPECT_EQ(first.rfind("t#", 0), 0u) << "its id, and the set of columns: " << first;
+
+  mb.log.clear();
+  mb.grid_ids.clear();
+  rt.render();
+  ASSERT_EQ(mb.grid_ids.size(), 1u);
+  EXPECT_EQ(mb.grid_ids[0], first) << "the same columns: the same grid";
+
+  put(app, "ui.runs.cols.2.label", "steps");
+  put(app, "ui.runs.cells.0.2", "120");
+  mb.log.clear();
+  mb.grid_ids.clear();
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=3"), 1) << ::testing::PrintToString(mb.log);
+  EXPECT_TRUE(mb.saw("table_header:steps:0"));
+  EXPECT_EQ(mb.times("next_cell"), 3 + 2 * 3);
+  EXPECT_EQ(mb.times("text_value:=120"), 1);
+  EXPECT_EQ(mb.times("text_value:="), 2) << "row 1's success and steps";
+  ASSERT_EQ(mb.grid_ids.size(), 1u);
+  EXPECT_NE(mb.grid_ids[0], first) << "another set of columns: a grid of its own";
+  EXPECT_EQ(mb.grid_ids[0].rfind("t#", 0), 0u);
+  EXPECT_EQ(state_value(app, "ui.tree.t.column_labels"), "world\nsuccess\nsteps");
+
+  // A label changed, the count not: another grid too. A sort: changed alone keeps it.
+  put(app, "ui.runs.cols.2.label", "ticks");
+  mb.grid_ids.clear();
+  rt.render();
+  const std::string relabelled = mb.grid_ids.at(0);
+  EXPECT_NE(relabelled, first);
+  put(app, "ui.runs.cols.2.sort", "ticks");
+  mb.log.clear();
+  mb.grid_ids.clear();
+  rt.render();
+  EXPECT_EQ(mb.grid_ids.at(0), relabelled) << "only its sort: the grid it was";
+  EXPECT_TRUE(mb.saw("table_header:ticks:0:s"));
+  const std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
+}
+
+// A sortable column from state sorts as the document's do: a click on its header writes its key
+// (to bind:), then runs on:, which sees it; the header shows the way; a header with no sort does
+// nothing.
+TEST(AriadneTableFromState, ASortableColumnsHeaderWritesItsKey) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  seed_runs(app);
+  Widget t = state_table();
+  t.bind = "runs.sort";
+  t.on = "(state-set \"seen\" (state-get \"runs.sort\"))";
+  rt.set_root(group({t}));
+  const auto click = [&](const std::string &label) {
+    mb.click_header = label;
+    rt.render();
+    mb.click_header.clear();
+    rt.drain();
+  };
+  click("success");
+  EXPECT_EQ(state_value(app, "ui.runs.sort"), "success");
+  EXPECT_EQ(state_value(app, "ui.seen"), "success") << "on: ran after the write";
+  EXPECT_EQ(state_value(app, "ui.tree.t.sort"), "") << "a bind: replaces tree.<id>.sort";
+  click("success");
+  EXPECT_EQ(state_value(app, "ui.runs.sort"), "-success");
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("table_header:success:-1:s")) << ::testing::PrintToString(mb.log);
+  put(app, "ui.seen", "");
+  click("world");
+  EXPECT_EQ(state_value(app, "ui.runs.sort"), "-success") << "world has no sort";
+  EXPECT_EQ(state_value(app, "ui.seen"), "");
+}
+
+// Rows of a table from state select and activate as any table's: a click selects the row by its
+// row_key: and runs on_select:, a double-click runs on_activate:, both with the row in `event`.
+TEST(AriadneTableFromState, SelectionAndActivationGiveTheRow) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_runs(app);
+  put(app, "ui.runs.keys.0", "3f2a91");
+  put(app, "ui.runs.keys.1", "77c0de");
+  Widget t = state_table();
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->select.mode = SelectMode::Single;
+  spec->select.selection = "runs.sel";
+  spec->select.on_select = keep_row("sel");
+  spec->select.on_activate = keep_row("act");
+  spec->row_key = "runs.keys.{i}";
+  t.table = std::move(spec);
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_EQ(be.times("row_end"), 2) << ::testing::PrintToString(be.log);
+  be.row_events[1] = row_click();
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.runs.sel"), "77c0de");
+  EXPECT_EQ(state_value(app, "ui.sel.row"), "1");
+  EXPECT_EQ(state_value(app, "ui.sel.key"), "77c0de");
+  be.log.clear();
+  rt.render();
+  EXPECT_TRUE(be.saw("row:1:sel")) << ::testing::PrintToString(be.log);
+  TableRowEvent dbl;
+  dbl.activated = true;
+  be.row_events[0] = dbl;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.act.row"), "0");
+  EXPECT_EQ(state_value(app, "ui.act.key"), "3f2a91");
+}
+
+// The widths persist at tree.<id>.columns with the labels they were drawn for at
+// tree.<id>.column_labels: the same columns are seeded with them; widths with no labels, or
+// another set's, are dropped (the key emptied), never applied to these columns, and the new
+// columns' widths persist from the next frame on.
+TEST(AriadneTableFromState, WidthsForOtherColumnsAreReseededNotMisapplied) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  seed_runs(app);
+  put(app, "ui.tree.t.columns", "120,80"); // from before, for columns nobody named
+  rt.set_root(group({state_table()}));
+  rt.render();
+  EXPECT_FALSE(mb.seeded_columns_called) << "widths with no labels are not these columns'";
+  EXPECT_EQ(state_value(app, "ui.tree.t.column_labels"), "world\nsuccess");
+  EXPECT_EQ(state_value(app, "ui.tree.t.columns"), "") << "dropped";
+
+  mb.grid_columns_ret = {130.0f, 70.0f}; // as the user dragged them
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.columns"), "130,70");
+  mb.seeded_columns_called = false;
+  rt.render();
+  ASSERT_TRUE(mb.seeded_columns_called) << "the same columns: their widths";
+  EXPECT_EQ(mb.seeded_columns, (std::vector<float>{130.0f, 70.0f}));
+
+  // Another label, the same count: the widths were world's and success's, so not applied.
+  put(app, "ui.runs.cols.1", "failure");
+  put(app, "ui.runs.cols.1.label", "failure");
+  mb.seeded_columns_called = false;
+  mb.grid_columns_ret = {96.0f, 0.0f}; // the new grid's: its authored widths
+  rt.render();
+  EXPECT_FALSE(mb.seeded_columns_called) << "success's width is not failure's";
+  EXPECT_EQ(state_value(app, "ui.tree.t.column_labels"), "world\nfailure");
+  EXPECT_EQ(state_value(app, "ui.tree.t.columns"), "96,0") << "the new grid's, as drawn";
+  mb.seeded_columns_called = false;
+  rt.render();
+  ASSERT_TRUE(mb.seeded_columns_called);
+  EXPECT_EQ(mb.seeded_columns, (std::vector<float>{96.0f, 0.0f}));
+}
+
+// One from state and the other a list draws what it can: under columns from state, column j
+// draws the list's cell j and a column past its end is empty; under a list of columns, the cells
+// are read from state. No columns at the key draws nothing, and warns nothing.
+TEST(AriadneTableFromState, MixedFormsDrawWhatTheyCanAndNoColumnsNothing) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  seed_runs(app);
+  put(app, "ui.runs.cols.2.label", "steps");
+  Widget listed = state_table("2", "runs.cols", "");
+  listed.children = {text("a{i}"), text("b{i}")};
+  rt.set_root(group({listed}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=3"), 1);
+  EXPECT_EQ(mb.times("next_cell"), 3 + 2 * 3) << "every row has its three cells";
+  for (const char *cell : {"a0", "b0", "a1", "b1"})
+    EXPECT_TRUE(mb.saw(std::string("text_line:") + cell)) << cell;
+  EXPECT_FALSE(mb.saw_prefix("text_value:")) << "the third column is empty";
+
+  Widget fixed =
+      table("t", {TableColumn{"world", Track{}, ""}, TableColumn{"success", Track{}, ""}}, "2", {});
+  auto spec = std::make_shared<TableSpec>(*fixed.table);
+  spec->cells_bind = "runs.cells";
+  fixed.table = std::move(spec);
+  mb.log.clear();
+  mb.grid_ids.clear();
+  rt.set_root(group({fixed}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=2"), 1);
+  EXPECT_EQ(mb.grid_ids.at(0), "t") << "the document's columns: the table's own id";
+  EXPECT_TRUE(mb.saw("text_value:=0.82"));
+  EXPECT_EQ(mb.times("text_value:="), 1) << "row 1's success";
+  EXPECT_EQ(state_value(app, "ui.tree.t.column_labels"), "world\nsuccess\nsteps")
+      << "as the bound table left it: a static table writes none";
+
+  mb.log.clear();
+  rt.set_root(group({state_table("2", "runs.none")}));
+  rt.render();
+  EXPECT_FALSE(mb.saw_prefix("begin_grid")) << ::testing::PrintToString(mb.log);
+  EXPECT_FALSE(mb.saw_prefix("table_header"));
+  const std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
+}
+
+// A repeated table: the outer {i} reaches its columns' and cells' keys; each instance reads its
+// own.
+TEST(AriadneTableFromState, ARepeatedTableReadsItsOwnKeys) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  put(app, "ui.v.0.cols.0", "alpha");
+  put(app, "ui.v.0.cells.0.0", "a00");
+  put(app, "ui.v.1.cols.0", "beta");
+  put(app, "ui.v.1.cols.1", "gamma");
+  put(app, "ui.v.1.cells.0.1", "b01");
+  Widget t = state_table("1", "v.{i}.cols", "v.{i}.cells");
+  t.id = "t{i}";
+  t.repeat = "2";
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=1"), 1) << ::testing::PrintToString(mb.log);
+  EXPECT_EQ(mb.times("begin_grid:cols=2"), 1);
+  for (const char *h : {"alpha", "beta", "gamma"})
+    EXPECT_TRUE(mb.saw(std::string("table_header:") + h + ":0")) << h;
+  EXPECT_TRUE(mb.saw("text_value:=a00"));
+  EXPECT_TRUE(mb.saw("text_value:=b01"));
+  ASSERT_EQ(mb.grid_ids.size(), 2u);
+  EXPECT_EQ(mb.grid_ids[0].rfind("t0#", 0), 0u) << mb.grid_ids[0];
+  EXPECT_EQ(mb.grid_ids[1].rfind("t1#", 0), 0u) << mb.grid_ids[1];
+}
+
 // The root's children are the top nodes, in name order; a closed node lists no children, only
 // whether it has any.
 TEST(AriadneTree, TheRootsChildrenAreItsNodesInNameOrder) {
@@ -20189,4 +20742,62 @@ TEST(SpawnContext, IS10_TeardownWithChildrenInFourSpawnGroups) {
     EXPECT_FALSE(app.exec_router().directory().find(pid).has_value())
         << "pid " << pid << " is still in the directory";
   clear_action_intrinsics(app);
+}
+
+// --- S2c (F2) ---
+
+// R2b SF-1, PA-1's (S3d.2, S3-Q11) for the priority verbs: since S2c the core set-priority posts
+// a change of a pid in another group to that group (set_priority_as) and get-priority reads its
+// published row. A sandboxed program's (set-priority pid p) answers #f and its (get-priority pid)
+// nil for a pid its own scheduler does not have, though the Runtime's owner, which every group of
+// the document shares, has that pid in an action group; the target keeps its priority. Before,
+// the change was posted and applied there, and the row read.
+TEST(AriadneIsolatedDocs, F2_ASandboxCannotSetOrGetPriorityAcrossGroups) {
+  namespace se = cvc::state_exec;
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  parallel_actions(app, 0, "2");
+  S3dShell shell(app, "docs.paf2", "paf2");
+  Runtime &rt = shell.rt();
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 2u);
+  ASSERT_TRUE(shell.opened());
+  std::string target_how = "pending";
+  rt.run_program("(begin (state-set \"tpid\" (self-pid)) (msg-recv \"paf2.never\"))",
+                 [&](const std::string &h) { target_how = h; });
+  ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "docs.paf2.tpid").empty(); }));
+  const std::string tpid = peek(app, "docs.paf2.tpid");
+  const int pid = std::stoi(tpid);
+  const int at = action_group_of(rt, pid);
+  ASSERT_GE(at, 0) << "the document's action did not run in an action group";
+  se::async_scheduler &target = rt.action_groups()[static_cast<std::size_t>(at)]->sched();
+  const std::optional<se::process_info> before = target.get_process_info(pid);
+  ASSERT_TRUE(before.has_value());
+  ASSERT_NE(before->priority, 19);
+  // Its group published its row: a read across groups would find it.
+  for (int f = 0; f < 2; ++f) {
+    rt.render();
+    rt.drain();
+  }
+  std::string how = "pending";
+  ASSERT_TRUE(rt.run_program_in_mount(
+      "sbx",
+      "(begin (state-set \"set\" (if (set-priority " + tpid +
+          " 19) \"set\" \"refused\")) (state-set \"get\" (if (is-null (get-priority " + tpid +
+          ")) \"nil\" \"read\")))",
+      [&](const std::string &h) { how = h; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return how != "pending"; }));
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(peek(app, "docs.paf2.includes.sbx.set"), "refused");
+  EXPECT_EQ(peek(app, "docs.paf2.includes.sbx.get"), "nil");
+  for (int f = 0; f < 3; ++f) {
+    rt.render();
+    rt.drain();
+  }
+  const std::optional<se::process_info> info = target.get_process_info(pid);
+  ASSERT_TRUE(info.has_value()) << "the target is gone";
+  EXPECT_EQ(info->priority, before->priority) << "the sandbox changed the target's priority";
+  EXPECT_EQ(info->status, se::process_status::waiting);
+  EXPECT_EQ(target_how, "pending");
 }

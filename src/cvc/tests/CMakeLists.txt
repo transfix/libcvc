@@ -10,6 +10,8 @@ add_executable(thread_class_test thread_class_test.cpp)
 add_executable(text_test text_test.cpp)
 add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
+# ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
+add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
 add_executable(ariadne_doc_fetch_test ariadne_doc_fetch_test.cpp)
 add_executable(ariadne_scene_tf_test ariadne_scene_tf_test.cpp)
 add_executable(ariadne_runtime_test ariadne_runtime_test.cpp)
@@ -60,9 +62,15 @@ add_executable(ariadne_room_streams_test ariadne_room_streams_test.cpp)
 # Their end-to-end encryption (cvc/state/relay_stream_e2ee.h, X9); also built as plain wasm for node
 # (../CMakeLists.txt, CVC_BUILD_WASM_GUEST_TESTS).
 add_executable(relay_stream_e2ee_test relay_stream_e2ee_test.cpp)
+add_executable(call_frame_test call_frame_test.cpp)
+add_executable(call_e2ee_test call_e2ee_test.cpp)
 # The relay's stream table and its host's hooks (cvc/state/relay_streams.h, X8c).
 add_executable(relay_streams_test relay_streams_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
+# Call tokens and call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1): the token, the relay's rooms
+# without transports, and on both transports (gRPC and WebSocket, bridged).
+add_executable(call_token_test call_token_test.cpp)
+add_executable(call_rooms_test call_rooms_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
 # Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
@@ -78,6 +86,9 @@ add_executable(ariadne_aria_test ariadne_aria_test.cpp)
 add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
 # ... and opening them (4.12, 4.13, SH14): the sheet, the badge, the settings, request.open.
 add_executable(ariadne_opening_test ariadne_opening_test.cpp)
+# The RCSB component (cvc://components/mol/rcsb.ari) against a localhost stand-in for RCSB's
+# services: searching, paging, looking an ID up and opening an entry into a dataset.
+add_executable(mol_rcsb_test mol_rcsb_test.cpp)
 # ... and the golden (4.12, SH15): the real shell opens signed archives a fixture feed links to,
 # fetched over https from a localhost server with a certificate the test makes, GL-free and on
 # FTXUI (cvcGL's cvcgl_shell_remote_golden draws the opened scene window).
@@ -99,6 +110,14 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(state_transport_pipe_test state_transport_pipe_test.cpp)
   # SH17c: its programs in its process (define/start, ticks, the call gate, has?, ps and kill).
   add_executable(ariadne_sandbox_programs_test ariadne_sandbox_programs_test.cpp)
+  # SH17d: buffers in chunks across the pipe, both ways (4.6).
+  add_executable(ariadne_sandbox_buffers_test ariadne_sandbox_buffers_test.cpp)
+  # SH17d: a sandboxed mount's data decoded in its process, and what the shell refuses of it.
+  add_executable(ariadne_sandbox_readers_test ariadne_sandbox_readers_test.cpp)
+  # SH17d-7b: its players' media decoded in its process (ari-sandbox-test's scripted feed).
+  add_executable(ariadne_sandbox_players_test ariadne_sandbox_players_test.cpp)
+  # SH17f: a running application moved out to its own process (4.14).
+  add_executable(ariadne_sandbox_move_test ariadne_sandbox_move_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -121,6 +140,7 @@ add_executable(state_device_key_test state_device_key_test.cpp)
 add_executable(media_rungs_test media_rungs_test.cpp)
 add_executable(voice_mixer_test voice_mixer_test.cpp)
 add_executable(voice_monitor_test voice_monitor_test.cpp)
+add_executable(room_media_client_test room_media_client_test.cpp)
 add_executable(fast_lane_test fast_lane_test.cpp)
 add_executable(state_distributed_metrics_test state_distributed_metrics_test.cpp)
 add_executable(state_delegation_manager_test state_delegation_manager_test.cpp)
@@ -168,6 +188,8 @@ add_executable(state_exec_stdlib_test state_exec_stdlib_test.cpp)
 add_executable(state_exec_heap_test state_exec_heap_test.cpp)
 add_executable(state_exec_grammar_test state_exec_grammar_test.cpp)
 add_executable(state_exec_corpus_test state_exec_corpus_test.cpp)
+add_executable(state_exec_coverage_test state_exec_coverage_test.cpp
+                                         state_exec_coverage_report_test.cpp)
 add_executable(state_exec_pegtl_test state_exec_pegtl_test.cpp)
 add_executable(state_exec_async_test state_exec_async_test.cpp)
 add_executable(async_lane_test async_lane_test.cpp)
@@ -298,6 +320,8 @@ add_executable(nav_binding_test nav_binding_test.cpp)
 add_executable(nav_trace_test nav_trace_test.cpp)
 add_executable(nav_arms_test nav_arms_test.cpp)
 add_executable(nav_scrub_test nav_scrub_test.cpp)
+add_executable(nav_run_collection_test nav_run_collection_test.cpp)
+add_executable(nav_runs_view_test nav_runs_view_test.cpp)
 add_executable(nav_coef_train_worlds_test nav_coef_train_worlds_test.cpp)
 add_executable(input_trace_test input_trace_test.cpp)
 add_executable(nav_sim_world_agents_test nav_sim_world_agents_test.cpp)
@@ -352,6 +376,12 @@ target_compile_definitions(physics_mujoco_robot_test
 # every lane; without CVC_WITH_MUJOCO the constructors refuse and the rest skips.
 add_executable(physics_g1_walk_test physics_g1_walk_test.cpp)
 target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# holon_test walks humanoid@1's G1 avatars when it has MuJoCo (skipped without).
+target_compile_definitions(holon_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(holon_sync_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(pose_stream_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(ariadne_scene_world_test
+  PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # ph_mech_test checks the Go2 legs' chains against MuJoCo's Go2 when it has it (skipped without).
 target_compile_definitions(ph_mech_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 add_executable(geometry_height_field_test geometry_height_field_test.cpp)
@@ -384,6 +414,9 @@ endif()
 if(CVC_ENABLE_GRPC OR CVC_ENABLE_WS)
   add_executable(room_relay_integration_test room_relay_integration_test.cpp)
 endif()
+if(CVC_ENABLE_GRPC AND CVC_ENABLE_WS)
+  add_executable(call_rooms_relay_test call_rooms_relay_test.cpp)
+endif()
 add_executable(voxels_test voxels_test.cpp)
 add_executable(volume_test volume_test.cpp)
 add_executable(volren_math_test volren_math_test.cpp)
@@ -391,6 +424,7 @@ add_executable(volren_camera_test volren_camera_test.cpp)
 add_executable(volren_tf_test volren_tf_test.cpp)
 add_executable(volren_kernels_test volren_kernels_test.cpp)
 add_executable(volren_render_test volren_render_test.cpp)
+add_executable(volren_pass_test volren_pass_test.cpp)
 add_executable(volren_state_test volren_state_test.cpp)
 add_executable(volren_cuda_test volren_cuda_test.cpp)
 add_executable(volslice_test volslice_test.cpp)
@@ -525,6 +559,7 @@ set(TEST_TARGETS
   text_test
   ariadne_loader_test
   ariadne_schema_test
+  ariadne_doc_coverage_test
   ariadne_doc_fetch_test
   ariadne_scene_tf_test
   ariadne_runtime_test
@@ -559,8 +594,12 @@ set(TEST_TARGETS
   ariadne_e2ee_test
   ariadne_room_streams_test
   relay_stream_e2ee_test
+  call_frame_test
+  call_e2ee_test
   relay_streams_test
   net_oidc_test
+  call_token_test
+  call_rooms_test
   ariadne_net_principal_test
   ariadne_main_window_test
   ariadne_saved_settings_test
@@ -568,6 +607,7 @@ set(TEST_TARGETS
   ariadne_aria_test
   ariadne_doc_link_test
   ariadne_opening_test
+  mol_rcsb_test
   shell_remote_golden
   ariadne_sandbox_test
   uri_http_cache_test
@@ -591,6 +631,7 @@ set(TEST_TARGETS
   media_rungs_test
   voice_mixer_test
   voice_monitor_test
+  room_media_client_test
   fast_lane_test
   state_distributed_metrics_test
   state_delegation_manager_test
@@ -669,6 +710,8 @@ set(TEST_TARGETS
   nav_trace_test
   nav_arms_test
   nav_scrub_test
+  nav_run_collection_test
+  nav_runs_view_test
   nav_coef_train_worlds_test
   input_trace_test
   nav_sim_world_agents_test
@@ -805,6 +848,7 @@ set(TEST_TARGETS
   volren_tf_test
   volren_kernels_test
   volren_render_test
+  volren_pass_test
   volren_state_test
   volren_cuda_test
   volslice_test
@@ -837,6 +881,7 @@ list(APPEND TEST_TARGETS
   state_exec_heap_test
   state_exec_grammar_test
   state_exec_corpus_test
+  state_exec_coverage_test
   state_exec_pegtl_test
   state_exec_async_test
   async_lane_test
@@ -869,7 +914,8 @@ if(TARGET net_engine_test)
 endif()
 if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
-       state_transport_pipe_test ariadne_sandbox_programs_test)
+       state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test
+       ariadne_sandbox_readers_test ariadne_sandbox_players_test ariadne_sandbox_move_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -968,6 +1014,13 @@ target_link_libraries(thread_class_test
 )
 
 target_link_libraries(text_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_doc_coverage_test
   PRIVATE
     cvc
     GTest::gtest
@@ -1247,6 +1300,20 @@ target_link_libraries(net_oidc_test
     GTest::gtest_main
 )
 
+target_link_libraries(call_token_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(call_rooms_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(net_ws_client_test
   PRIVATE
     cvc
@@ -1273,8 +1340,19 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_programs_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_programs_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_programs_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_move_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_move_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_move_test ari-sandbox ari-sandbox-test)
   target_link_libraries(state_transport_pipe_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
+  target_link_libraries(ariadne_sandbox_buffers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_buffers_test PRIVATE cxx_std_20)
+  target_link_libraries(ariadne_sandbox_readers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_readers_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_readers_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_players_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_players_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_players_test ari-sandbox ari-sandbox-test)
 endif()
 
 if(TARGET net_engine_test)
@@ -1317,6 +1395,18 @@ target_link_libraries(ariadne_room_streams_test
 )
 
 target_link_libraries(relay_stream_e2ee_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(call_frame_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(call_e2ee_test
   PRIVATE
     cvc
     GTest::gtest
@@ -1381,6 +1471,17 @@ target_link_libraries(ariadne_opening_test
     GTest::gtest_main
 )
 target_compile_features(ariadne_opening_test PRIVATE cxx_std_20)
+
+target_link_libraries(mol_rcsb_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(mol_rcsb_test PRIVATE cxx_std_20)
+# It reads the component and PDB entry 1GRL (examples/data/molecules) from the source tree.
+target_compile_definitions(mol_rcsb_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
 target_link_libraries(shell_remote_golden
   PRIVATE
@@ -1508,6 +1609,13 @@ target_link_libraries(volren_render_test
     GTest::gtest_main
 )
 target_compile_features(volren_render_test PRIVATE cxx_std_17)
+
+target_link_libraries(volren_pass_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(volren_state_test
   PRIVATE
@@ -2169,6 +2277,12 @@ target_link_libraries(voice_monitor_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(room_media_client_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 target_link_libraries(fast_lane_test
   PRIVATE
     cvc
@@ -2523,6 +2637,12 @@ target_link_libraries(state_exec_grammar_test
     GTest::gtest_main
 )
 target_link_libraries(state_exec_corpus_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(state_exec_coverage_test
   PRIVATE
     cvc
     GTest::gtest
@@ -2990,6 +3110,18 @@ target_link_libraries(nav_scrub_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(nav_run_collection_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(nav_runs_view_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 target_link_libraries(nav_coef_train_worlds_test
   PRIVATE
     cvc
@@ -3204,7 +3336,21 @@ if(TARGET room_relay_integration_test)
       GTest::gtest_main
   )
   target_compile_features(room_relay_integration_test PRIVATE cxx_std_17)
+  # humanoid@1's G1 over the wire, when it has MuJoCo (skipped without).
+  target_compile_definitions(room_relay_integration_test
+    PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
   list(APPEND TEST_TARGETS room_relay_integration_test)
+endif()
+
+if(TARGET call_rooms_relay_test)
+  target_link_libraries(call_rooms_relay_test
+    PRIVATE
+      cvc
+      GTest::gtest
+      GTest::gtest_main
+  )
+  target_compile_features(call_rooms_relay_test PRIVATE cxx_std_17)
+  list(APPEND TEST_TARGETS call_rooms_relay_test)
 endif()
 
 if(TARGET state_stream_transport_grpc_test)
@@ -3327,6 +3473,7 @@ target_compile_features(state_device_key_test PRIVATE cxx_std_17)
 target_compile_features(media_rungs_test PRIVATE cxx_std_17)
 target_compile_features(voice_mixer_test PRIVATE cxx_std_17)
 target_compile_features(voice_monitor_test PRIVATE cxx_std_17)
+target_compile_features(room_media_client_test PRIVATE cxx_std_17)
 target_compile_features(fast_lane_test PRIVATE cxx_std_17)
 target_compile_features(state_distributed_metrics_test PRIVATE cxx_std_17)
 target_compile_features(state_delegation_manager_test PRIVATE cxx_std_17)
@@ -3377,6 +3524,7 @@ target_compile_features(state_exec_stdlib_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_heap_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_grammar_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_corpus_test PRIVATE cxx_std_20)
+target_compile_features(state_exec_coverage_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_pegtl_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_async_test PRIVATE cxx_std_20)
 target_compile_features(async_lane_test PRIVATE cxx_std_20)
@@ -3459,6 +3607,8 @@ target_compile_features(nav_binding_test PRIVATE cxx_std_17)
 target_compile_features(nav_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_arms_test PRIVATE cxx_std_20)
 target_compile_features(nav_scrub_test PRIVATE cxx_std_20)
+target_compile_features(nav_run_collection_test PRIVATE cxx_std_20)
+target_compile_features(nav_runs_view_test PRIVATE cxx_std_20)
 target_compile_features(nav_coef_train_worlds_test PRIVATE cxx_std_17)
 target_compile_features(input_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_sim_world_agents_test PRIVATE cxx_std_17)
@@ -3630,6 +3780,7 @@ cvc_discover_tests(thread_class_test)
 cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
+cvc_discover_tests(ariadne_doc_coverage_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
 cvc_discover_tests(ariadne_scene_tf_test)
 cvc_discover_tests(ariadne_runtime_test)
@@ -3678,8 +3829,22 @@ else()
   cvc_discover_tests(ariadne_room_streams_test)
   cvc_discover_tests(relay_stream_e2ee_test)
 endif()
+# A call's frames need libsodium alone: a build with it must run them (call_frame.h).
+if(CVC_HAVE_SODIUM)
+  cvc_discover_tests(call_frame_test PROPERTIES ENVIRONMENT "CVC_REQUIRE_E2EE=1")
+else()
+  cvc_discover_tests(call_frame_test)
+endif()
+# A call's session needs device keys (OpenSSL) as well.
+if(CVC_HAVE_SODIUM AND TARGET OpenSSL::Crypto)
+  cvc_discover_tests(call_e2ee_test PROPERTIES ENVIRONMENT "CVC_REQUIRE_E2EE=1")
+else()
+  cvc_discover_tests(call_e2ee_test)
+endif()
 cvc_discover_tests(relay_streams_test)
 cvc_discover_tests(net_oidc_test)
+cvc_discover_tests(call_token_test)
+cvc_discover_tests(call_rooms_test)
 cvc_discover_tests(ariadne_net_principal_test)
 cvc_discover_tests(ariadne_main_window_test)
 cvc_discover_tests(ariadne_saved_settings_test)
@@ -3687,6 +3852,7 @@ cvc_discover_tests(ariadne_main_view_test)
 cvc_discover_tests(ariadne_aria_test)
 cvc_discover_tests(ariadne_doc_link_test)
 cvc_discover_tests(ariadne_opening_test)
+cvc_discover_tests(mol_rcsb_test)
 cvc_discover_tests(shell_remote_golden)
 cvc_discover_tests(ariadne_sandbox_test)
 if(TARGET ariadne_sandbox_process_test)
@@ -3694,7 +3860,11 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(ariadne_sandbox_process_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_replica_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_programs_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_move_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(state_transport_pipe_test)
+  cvc_discover_tests(ariadne_sandbox_buffers_test)
+  cvc_discover_tests(ariadne_sandbox_readers_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_players_test PROPERTIES TIMEOUT 600)
 endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
@@ -3711,6 +3881,7 @@ cvc_discover_tests(volren_camera_test)
 cvc_discover_tests(volren_tf_test)
 cvc_discover_tests(volren_kernels_test)
 cvc_discover_tests(volren_render_test)
+cvc_discover_tests(volren_pass_test)
 cvc_discover_tests(volren_state_test)
 cvc_discover_tests(volren_cuda_test)
 cvc_discover_tests(volslice_test)
@@ -3977,6 +4148,7 @@ cvc_discover_tests(state_device_key_test)
 cvc_discover_tests(media_rungs_test)
 cvc_discover_tests(voice_mixer_test)
 cvc_discover_tests(voice_monitor_test)
+cvc_discover_tests(room_media_client_test)
 cvc_discover_tests(fast_lane_test)
 cvc_discover_tests(state_distributed_metrics_test)
 cvc_discover_tests(state_delegation_manager_test)
@@ -4034,6 +4206,7 @@ cvc_discover_tests(state_exec_stdlib_test)
 cvc_discover_tests(state_exec_heap_test)
 cvc_discover_tests(state_exec_grammar_test)
 cvc_discover_tests(state_exec_corpus_test)
+cvc_discover_tests(state_exec_coverage_test)
 cvc_discover_tests(state_exec_pegtl_test)
 cvc_discover_tests(state_exec_async_test)
 # Stage S (S2-Q12): the async suite again with every scheduler's runs at 256 steps
@@ -4176,6 +4349,8 @@ cvc_discover_tests(nav_binding_test)
 cvc_discover_tests(nav_trace_test)
 cvc_discover_tests(nav_arms_test)
 cvc_discover_tests(nav_scrub_test)
+cvc_discover_tests(nav_run_collection_test)
+cvc_discover_tests(nav_runs_view_test)
 cvc_discover_tests(nav_coef_train_worlds_test)
 cvc_discover_tests(input_trace_test)
 cvc_discover_tests(nav_sim_world_agents_test)
@@ -4209,6 +4384,9 @@ if(TARGET state_transport_grpc_test)
 endif()
 if(TARGET state_transport_ws_test)
   cvc_discover_tests(state_transport_ws_test)
+endif()
+if(TARGET call_rooms_relay_test)
+  cvc_discover_tests(call_rooms_relay_test)
 endif()
 if(TARGET room_relay_integration_test)
   # Its suite is RoomRelayLoopbackTest, not *Integration*: CI's PR and recipe runs exclude names

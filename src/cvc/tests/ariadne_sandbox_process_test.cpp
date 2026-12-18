@@ -32,11 +32,17 @@
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_readers.h>
+#include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_adapter.h>
+#include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/geometry/height_field.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport_pipe.h>
@@ -801,6 +807,7 @@ namespace fs = std::filesystem;
 struct ShellBackend : ca::Backend {
   std::string pick, toggle;
   std::map<std::string, bool> toggles; // label -> the tick it was drawn with
+  std::set<std::string> titles;        // every window title drawn
   ca::Capabilities capabilities() const override {
     ca::Capabilities c;
     c.windows = true;
@@ -811,7 +818,8 @@ struct ShellBackend : ca::Backend {
   void end_main_menu_bar() override {}
   bool begin_menu(const char *) override { return true; }
   void end_menu() override {}
-  bool begin_window(const char *, const char *, const ca::Size &, float, bool *) override {
+  bool begin_window(const char *title, const char *, const ca::Size &, float, bool *) override {
+    titles.insert(title);
     return false;
   }
   void end_window() override {}
@@ -895,10 +903,56 @@ bool posted(cvc::app &app, const std::string &part) {
   return false;
 }
 
+// SH17d-6 a scene adapter that draws mounts by reading the mesh each node's source: names, as
+// cvcGL's does (read_scene_node_geometry): for a mount whose application runs in a process of its
+// own, there. It records each mount's nodes' ids and processes, and its first mesh's points.
+struct SourceReadingScene : ca::SceneAdapter {
+  cvc::app &app;
+  explicit SourceReadingScene(cvc::app &a) : app(a) {}
+  std::map<std::string, std::vector<std::string>> processes; // by mount: each node's
+  std::map<std::string, std::vector<std::string>> ids;       // by mount: each node's
+  std::map<std::string, std::size_t> points;                 // by mount: its first node's
+  std::vector<std::string> warns;
+  void realize(const ca::Scene &, const std::string &, std::vector<std::string> *) override {}
+  bool draws_mounts() const override { return true; }
+  bool realize_mount(const std::string &id, const ca::Scene &scene, const std::vector<ca::Scene> &,
+                     const std::string &, std::vector<std::string> *) override {
+    for (const ca::SceneNode &n : scene.nodes) {
+      processes[id].push_back(n.process);
+      ids[id].push_back(n.id);
+      if (n.source_file.empty())
+        continue; // a procedural node: nothing to read
+      cvc::geometry g;
+      std::shared_ptr<const cvc::height_field> field;
+      if (ca::read_scene_node_geometry(app, n, g, field, &warns) && !points.count(id))
+        points[id] = g.const_points().size();
+    }
+    return true;
+  }
+  void sync_visibility(cvc::app &) override {}
+  void tick() override {}
+};
+
+const char *const kLitDoc = R"(meta: { name: Lit, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - node: tri
+      source: { file: tri.off }
+    - node: forest
+      type: forest_trees
+      count: 100000
+root:
+  - window: Lit
+    id: main
+    children:
+      - text: lit
+)";
+
 struct OwnProcessShell : ::testing::Test {
   fs::path dir;
   cvc::app app;
   ShellBackend be;
+  std::unique_ptr<ca::SceneAdapter> scene; // the shell's, when a case gives it one before start()
   std::unique_ptr<ca::AppRuntime> art;
   void SetUp() override {
     dir = cvc_test::own_temp_path(
@@ -915,7 +969,7 @@ struct OwnProcessShell : ::testing::Test {
   // The shell, with its processes: setting `own` (and `max`, when not 0).
   void start(bool own = true, ca::SandboxOptions o = test_options(), int max = 0) {
     const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
-    art = std::make_unique<ca::AppRuntime>(app, "ui.shell");
+    art = std::make_unique<ca::AppRuntime>(app, "ui.shell", scene.get());
     art->set_backend(be);
     art->runtime().set_sandbox_options(o);
     cvc::state &tree = cvc::state::instance(app);
@@ -1089,6 +1143,37 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   cvc::state::instance(app)("ui.shell.apps.local.catalog").value("1");
   EXPECT_EQ(open("local", local), "open");
   EXPECT_EQ(process("local"), nullptr);
+}
+
+// 4.7: an application whose process the OS does not confine (every one until SH17e) is badged "not
+// isolated", in its entry's badge and after its window's title: from its first process and from
+// the one it gets when opened again after Quit. A catalog's document runs in this process, with no
+// badge.
+TEST_F(OwnProcessShell, ItsBadgeSaysNotIsolatedWhileTheOSDoesNotConfineItsProcess) {
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  open("boxed", doc);
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  const auto first = process("boxed");
+  ASSERT_TRUE(first);
+  EXPECT_FALSE(first->confined()) << "no platform confines it until SH17e";
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "not isolated");
+  EXPECT_TRUE(pump_until([&] { return be.titles.count("Boxed [not isolated]") != 0; }))
+      << "after its window's title";
+  click_menu("Quit Boxed");
+  ASSERT_TRUE(first->wait(ca::SandboxState::stopped, 30.0));
+  tick("Boxed");
+  ASSERT_TRUE(pump_until([&] {
+    return process("boxed") && process("boxed") != first && status("boxed") == "open" &&
+           be.toggles["Boxed"];
+  })) << status("boxed");
+  EXPECT_FALSE(process("boxed")->confined());
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "not isolated") << "opened again";
+  const fs::path local = write_doc(dir, "cat/local.ari", boxed_doc("Local"));
+  cvc::state::instance(app)("ui.shell.apps.local.catalog").value("1");
+  EXPECT_EQ(open("local", local), "open");
+  EXPECT_EQ(process("local"), nullptr);
+  EXPECT_EQ(val(app, "ui.shell.apps.local.badge"), "");
 }
 
 // 4.1, SH17-Q9: a process that cannot start stops the application; it never opens in the shell's
@@ -1272,6 +1357,53 @@ TEST_F(OwnProcessShell, ClosingItOrTheShellEndsItsProcess) {
   art.reset();
   EXPECT_EQ(two->state(), ca::SandboxState::stopped) << "the shell's teardown waited for it";
   EXPECT_TRUE(wait_dead(pid, 10s));
+}
+
+// SH17d-6 (4.6) a mounted scene's sources: an application in a process of its own has the files
+// its scene's nodes name parsed there, and the shell draws what came back; one in this process has
+// them read here.
+namespace {
+void expect_scene_sources(OwnProcessShell &t, bool own) {
+  t.scene = std::make_unique<SourceReadingScene>(t.app);
+  auto &reading = static_cast<SourceReadingScene &>(*t.scene);
+  t.start(own);
+  write_doc(t.dir, "apps/tri.off", "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n");
+  const fs::path doc = write_doc(t.dir, "apps/lit.ari", kLitDoc);
+  const std::string scope = "ui.shell.includes.lit";
+  t.open("lit", doc);
+  const bool drawn =
+      t.pump_until([&] { return t.status("lit") == "open" && reading.points.count(scope); });
+  ASSERT_TRUE(drawn) << t.status("lit") << " " << t.error("lit") << " "
+                     << ::testing::PrintToString(reading.warns);
+  // SH17d-6b its forest asks for 100000 trees: past the cap for an application in a process of
+  // its own, it is refused by name and never reaches the adapter; in this process it is built.
+  const std::string refused = "ari: scene node 'forest' (forest_trees): its count 100000 is past "
+                              "its cap of 500 trees for an application in a process of its own; "
+                              "it is not built";
+  const std::vector<std::string> ids =
+      own ? std::vector<std::string>{"tri"} : std::vector<std::string>{"tri", "forest"};
+  const std::vector<std::string> processes =
+      own ? std::vector<std::string>{scope} : std::vector<std::string>{"", ""};
+  EXPECT_EQ(reading.ids[scope], ids);
+  EXPECT_EQ(reading.processes[scope], processes);
+  EXPECT_EQ(posted(t.app, refused), own);
+  EXPECT_EQ(reading.points[scope], 3u);
+  EXPECT_TRUE(reading.warns.empty()) << ::testing::PrintToString(reading.warns);
+  const std::shared_ptr<ca::SandboxDecodeRoute> route = t.rt().sandbox_decodes(scope);
+  ASSERT_EQ(route != nullptr, own);
+  if (own) {
+    EXPECT_EQ(route->stats().decoded, 1u) << "its mesh, decoded there";
+    EXPECT_GT(route->held_bytes(), 0u) << "and counted for it";
+  }
+}
+} // namespace
+
+TEST_F(OwnProcessShell, ItsScenesSourcesAreParsedInItsProcess) {
+  expect_scene_sources(*this, true);
+}
+
+TEST_F(OwnProcessShell, InThisProcessItsScenesSourcesAreReadHere) {
+  expect_scene_sources(*this, false);
 }
 
 // Section 1 rule 4, 4.12: the terminal hosts get it as arigl does. ari's own backends, FTXUI and

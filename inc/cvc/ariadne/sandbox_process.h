@@ -33,8 +33,9 @@
 //     from the launcher's own long-lived thread (Linux), its pipe's end of file (macOS, the BSDs);
 //   - its pid range: its slot times 2^24, slots numbered from 1 and freed when it is reaped;
 //   - at most max_processes at once (16, SH17-Q19); the next is refused, naming the limit.
-// No OS confinement yet (SH17e). SH17b gives it a replica of its mount's state (sandbox_replica.h),
-// and SH17c runs the application's programs there (sandbox_programs.h).
+// No OS confinement yet (SH17e): confined() is false on every platform, so the shell badges each
+// such application "not isolated". SH17b gives it a replica of its mount's state
+// (sandbox_replica.h), and SH17c runs the application's programs there (sandbox_programs.h).
 //
 // The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
 // then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
@@ -64,6 +65,7 @@
 #include <cstdint>
 #include <cvc/state/state_exec/types.h>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -120,8 +122,10 @@ cvc::state_exec::value_t sandbox_field(const cvc::state_exec::value_t &msg, cons
 std::string sandbox_kind(const cvc::state_exec::value_t &msg);
 
 // ari-sandbox where the shell looks for it: next to the libcvc library that holds this code (or the
-// program, when libcvc is linked in), else in ../bin beside it. Empty when neither exists.
-std::filesystem::path sandbox_binary();
+// program, when libcvc is linked in), else in ../bin beside it. Empty when neither exists. `name`:
+// one of its variants (SH17-Q17), such as ari-sandbox-media, the one with players; ".exe" is added
+// on Windows.
+std::filesystem::path sandbox_binary(std::string_view name = "ari-sandbox");
 
 enum class SandboxState { starting, running, stopped };
 const char *sandbox_state_name(SandboxState s);
@@ -174,6 +178,11 @@ public:
   bool responding() const;
   SandboxHello hello() const; // once running
   long long os_pid() const;   // 0 until it is started
+  // Whether the OS confines it (4.7: SH17e's token, job and mitigations, seccomp with namespaces or
+  // Landlock, the profile, pledge or Capsicum), final once it is running. False on every platform
+  // until SH17e confines it there. The shell badges an application whose process is not confined
+  // "not isolated".
+  bool confined() const;
   // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
   std::string node_id() const;
   // Queues the control message `msg` (a map whose "k" names it) for it; false once it is stopping.
@@ -186,6 +195,12 @@ public:
   // SH17c what its programs sent since the last take (call, ended, ack, ps, warn), in order: the
   // shell's thread takes them each frame (sandbox_programs.h).
   std::vector<cvc::state_exec::value_t> take_messages();
+  // SH17d-7b where its players' messages go (sandbox_players.h: player.opened, .picture, .sound,
+  // .end), on the pipe's reader thread as they come, not each frame: a sink's false, with why,
+  // stops it. With none they are dropped.
+  using PlayerSink = std::function<bool(const std::string &kind,
+                                        const cvc::state_exec::value_t &msg, std::string &why)>;
+  void set_player_sink(PlayerSink sink);
   // The shell's end of its pipe (null in a build without sandbox processes): the mount's state
   // crosses on it (SandboxReplica, sandbox_replica.h).
   std::shared_ptr<cvc::state_transport_pipe> transport() const;

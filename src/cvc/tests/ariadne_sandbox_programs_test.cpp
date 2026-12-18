@@ -26,7 +26,8 @@
 //     its spawned children with it;
 //   - 5.4 a nested load:'s links behave the same out of process as in: its module reads through
 //     them, the shell's writes to their targets reach it, and writes through them land where they
-//     land in process, with nothing refused.
+//     land in process, with nothing refused;
+//   - SH17d-5 its rasters are painted there and shown here, at the token they have in process.
 
 #include "temp_path.h"
 
@@ -37,6 +38,7 @@
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/data.h>  // DataStore: what a granted data-load bound
+#include <cvc/ariadne/doc_coverage.h> // ACV-5: its process's own shard
 #include <cvc/ariadne/files.h> // picked_files: a picked file's handle
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
@@ -44,11 +46,16 @@
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
 #include <cvc/ariadne/sandbox_replica.h>
+#include <cvc/ariadne/stream/raster.h>
+#include <cvc/ariadne/stream/stream_channel.h>
+#include <cvc/ariadne/stream/stream_registry.h>
+#include <cvc/ariadne/stream_intrinsics.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/coverage_file.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -299,6 +306,48 @@ TEST_F(Programs, ItsProgramsRunInItsProcess) {
   EXPECT_TRUE(contains(s.run("(raise (ValueError \"no\"))"), "failed: ValueError: no"));
 }
 
+// ACV-5: with CVC_ARI_COVERAGE set, the application's process writes a shard of its own as it
+// ends, its programs counted there (the shell counts none of them) where the shell says they are
+// written: its on_tick: resident in apps/boxed.ari, started and parked on its channel.
+TEST_F(Programs, ItsProcessWritesItsOwnCoverageShard) {
+  const fs::path shards = dir / "shards";
+  ca::set_coverage_env(shards.string());
+  {
+    Shell s(dir, true);
+    s.load();
+    ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+    ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }));
+  } // the shell closes it; its process ends, then the shell's app goes
+  ca::set_coverage_env(std::string());
+  // Its process writes its shard as it exits, which may be a moment after the shell has gone.
+  se::coverage_sum sum;
+  const auto end = std::chrono::steady_clock::now() + 20s;
+  for (;;) {
+    sum = se::coverage_sum{};
+    std::vector<std::string> errors;
+    for (const se::coverage_file &f : se::read_shards(shards.string(), &errors))
+      sum.add(f);
+    bool child = false;
+    for (const auto &[host, n] : sum.hosts())
+      child = child || host.rfind("ari-sandbox", 0) == 0;
+    if (child || std::chrono::steady_clock::now() > end)
+      break;
+    std::this_thread::sleep_for(50ms);
+  }
+  std::string hosts;
+  for (const auto &[host, n] : sum.hosts())
+    hosts += host + " ";
+  ASSERT_GE(sum.shards(), 2u) << "the shell's and its process's: " << hosts;
+  std::uint64_t runs = 0, parked = 0;
+  for (const auto &[k, c] : sum.get("runtime"))
+    if (k.kind == "program" && contains(k.file, "apps/boxed.ari")) {
+      runs += c.count("runs") ? c.at("runs") : 0;
+      parked += c.count("parked") ? c.at("parked") : 0;
+    }
+  EXPECT_GE(runs, 2u) << "its init: and its on_tick: ran in its process: " << hosts;
+  EXPECT_GE(parked, 1u) << "its on_tick: waits on its channel between ticks";
+}
+
 // Every SH12 refusal holds out of process, with the same text (rule 1). Each program runs in the
 // same document, in process and out, and the two runs' outcomes are compared, a pid in the text
 // aside.
@@ -495,6 +544,58 @@ TEST_F(Programs, AGrantedDataLoadIsCheckedOutOfProcessAsInProcess) {
 }
 
 // 4.5 the call gate's checks, each refusing its excess.
+// SH17d-5 its raster is painted in its process, not by calls, and shown here: the shell's registry
+// has it at the token it has in process, with the pixels it painted, and the shell's copy of the
+// application holds nothing of it (a raster the shell painted keeps its frames at its token), with
+// nothing refused. A mirror refuses there. Closed, it goes here too.
+TEST_F(Programs, ARasterIsPaintedInItsProcessAndShownHere) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, true);
+  ca::register_stream_intrinsics(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.process());
+  const std::string token = s.sub + ".streams.board";
+  EXPECT_EQ(s.run("(let ((r (raster-open (dict \"id\" \"board\" \"w\" 64 \"h\" 32))))"
+                  " (raster-fill r (list 0 0 64 32) (list 255 0 0 255))"
+                  " (raster-fill r (list 8 4 2 2) (list 0 0 255 255)) (raster-publish r)"
+                  " (state-set \"token\" (get-attr r \"token\"))"
+                  " (state-set \"mirror\" (get-attr (raster-open (dict \"id\" \"m\" \"w\" 4"
+                  " \"h\" 4 \"mirror\" \"out\")) \"error\")))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".token") == token; }))
+      << val(s.app, s.sub + ".token");
+  EXPECT_TRUE(contains(val(s.app, s.sub + ".mirror"), "keeps no mirror"))
+      << val(s.app, s.sub + ".mirror");
+  sx::stream_channel *ch = nullptr;
+  ASSERT_TRUE(s.pump_until(
+      [&] { return (ch = sx::stream_registry::for_app(s.app).lookup(token)) != nullptr; }));
+  EXPECT_EQ(ch->format().codec, sx::kRasterCodec);
+  std::shared_ptr<sx::subscription> sub = ch->subscribe(sx::deliver_mode::ring, 8);
+  ASSERT_NE(sub, nullptr);
+  sx::raster_canvas c;
+  ASSERT_TRUE(s.pump_until([&] {
+    sx::frame_ptr f;
+    while (sub->try_pop(f)) {
+      sx::raster_frame_view v;
+      if (sx::decode_raster_frame(f->data, f->size, v))
+        c.apply(v);
+    }
+    return c.synced() && c.image().width() == 64;
+  })) << "a key frame of its picture, for a subscriber that joins";
+  const std::uint8_t *px = c.image().data();
+  EXPECT_EQ(px[0], 255);
+  EXPECT_EQ(px[(4 * 64 + 8) * 4 + 2], 255) << "the blue square it painted";
+  const std::vector<std::string> kids = cvc::state::instance(s.app)(s.sub).childNames();
+  EXPECT_EQ(std::count(kids.begin(), kids.end(), "streams"), 0) << "not painted by the shell";
+  const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+  EXPECT_EQ(s.run("(raster-close \"" + token + "\")"), "");
+  EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }));
+  EXPECT_EQ(s.status(), "open");
+}
+
 TEST(SandboxCallGate, EachQuantityRefusesItsExcess) {
   ca::ScopePrincipal who;
   who.principal = "file:/tmp/apps";
@@ -662,10 +763,17 @@ root:
       - text: slow
 )");
   cvc::state::instance(s.app)("ui.shell.apps.boxed.uri").value(p.generic_string());
+  // Its window, whatever its badge adds to the title ("not isolated" until SH17e, 4.7).
+  const auto shown = [&] {
+    for (const std::string &t : s.be.windows)
+      if (t.starts_with("Slow window"))
+        return true;
+    return false;
+  };
   bool held = false;
   ASSERT_TRUE(s.pump_until([&] {
     if (s.process() && s.status() == "starting" && !val(s.app, s.sub + ".ran").size()) {
-      held = held || !s.be.windows.count("Slow window");
+      held = held || !shown();
       s.be.windows.clear();
     }
     return val(s.app, s.sub + ".ran") == "1" && s.status() == "open";
@@ -673,7 +781,7 @@ root:
       << ": " << s.error();
   EXPECT_TRUE(held) << "its window waited while its init: ran";
   s.be.windows.clear();
-  ASSERT_TRUE(s.pump_until([&] { return s.be.windows.count("Slow window") != 0; }));
+  ASSERT_TRUE(s.pump_until(shown));
 }
 
 // 4.3: where its program cannot park (a generator's body), a host verb says it needs the shell.

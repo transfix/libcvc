@@ -1,9 +1,12 @@
 """pycvc's molecules (pycvc_mol.i, pycvc_jobs.i): the TexMol ports' cvc::mol from Python (TexMol
 plan M0 part 2, docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2): 1GRL read with keywords and its
-facts, every writer's round trip, a file's IOError and a parameter's ValueError, a molecule built in
-Python, the view, the group tree against TexMol's (tools/texmol-goldens), the torsions, the blur (its
-functions, box and colours), the GIL released during a call, and the jobs' steps, cancel and the app
-they keep alive."""
+facts, every writer's round trip, mmCIF read as its PDB file, 120 chains named past one character
+(each kept apart, listed, hidden alone), a file's IOError and a parameter's ValueError, a molecule
+built in Python, the view, the group tree against TexMol's
+(tools/texmol-goldens), the torsions, the blur (its functions, box and colours), the GIL released
+during a call, the jobs' steps, cancel and the app they keep alive, and a whole docking run from
+Python (T4): the parameters, the .inp, F2Dock's own pose table read back, and a pose applied to the
+ligand, which is what the F2Dock service of arisrvx does."""
 
 import gc
 import math
@@ -17,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "..", "..")
 GRL = os.path.join(REPO, "examples", "data", "molecules", "1grl.pdb")
 GOLDENS = os.path.join(REPO, "src", "cvc", "tests", "data", "texmol-goldens")
+F2DOCK = os.path.join(REPO, "src", "cvc", "tests", "data", "f2dock-goldens")
 
 app = pycvc.make_app()
 grl = pycvc.read_molecule(app, GRL)
@@ -36,18 +40,18 @@ def test_1grl_and_its_facts():
     assert len(grl_atoms) == 4186
     assert sum(a.element == "H" for a in grl_atoms) == 757
     assert grl_atoms[0].residue == "VAL" and grl_atoms[-1].name == "H"
-    assert all(a.chain == " " and a.model == 0 for a in grl_atoms[:50])
+    assert all(a.chain == "" and a.model == 0 for a in grl_atoms[:50])  # the 1995 file has none
     helix = pycvc.secondary_structure.kind_helix
     sheet = pycvc.secondary_structure.kind_sheet
     kinds = [s.type for s in grl.structures]
     assert kinds.count(helix) == 19 and kinds.count(sheet) == 11
     first = grl.structures[0]
     assert (first.start_seq, first.end_seq) == (9, 30)
-    assert first.contains(" ", 12) and not first.contains(" ", 31)
+    assert first.contains("", 12) and not first.contains("", 31)
     assert grl.structure_of(next(a for a in grl_atoms if a.residue_seq == 20)) == 0
     b, br = grl.bounds(), grl.bounds(with_radii=True)
     assert len(b) == 6 and all(br[k] < b[k] and br[k + 3] > b[k + 3] for k in range(3))
-    assert pycvc.chain_ids(grl) == " "
+    assert pycvc.chain_ids(grl) == ("",)
     assert "1GRL" in repr(grl) and "4186 atoms" in repr(grl)
 
 
@@ -66,8 +70,8 @@ def test_read_keywords_and_params():
 
 
 def test_every_writer_reads_back():
-    assert list(pycvc.molecule_read_extensions(app)) == [".ent", ".pdb", ".pdb1", ".pqr", ".pts",
-                                                         ".xyzr"]
+    assert list(pycvc.molecule_read_extensions(app)) == [".cif", ".ent", ".mmcif", ".pdb", ".pdb1",
+                                                         ".pqr", ".pts", ".xyzr"]
     exts = pycvc.molecule_write_extensions(app)
     assert {".pdb", ".pqr", ".xyzr", ".pts"} <= set(exts), exts
     with tempfile.TemporaryDirectory() as d:
@@ -83,6 +87,77 @@ def test_every_writer_reads_back():
             if ext == ".pdb":
                 assert back.id == "1GRL" and len(back.structures) == len(grl.structures)
                 assert [a.name for a in atoms[:30]] == [a.name for a in grl_atoms[:30]]
+
+
+def test_mmcif_reads_as_its_pdb_file():
+    """An entry's mmCIF file reads as its PDB file does (src/cvc/tests/data/mmcif): every atom's
+    names, numbers, chain and place, the secondary structures; with keywords too. mmCIF is read
+    only; an author chain longer than a character keeps its whole name."""
+    data = os.path.join(REPO, "src", "cvc", "tests", "data", "mmcif")
+    assert ".cif" not in pycvc.molecule_write_extensions(app)
+    for entry in ("3ptb", "1ejg"):
+        for kw in ({}, {"hydrogens": False, "alt_locs": False}):
+            a = pycvc.read_molecule(app, os.path.join(data, entry + ".pdb"), **kw)
+            b = pycvc.read_molecule(app, os.path.join(data, entry + ".cif"), **kw)
+            assert (a.id, a.title, a.models) == (b.id, b.title, b.models), entry
+            pa, pb = a.atoms, b.atoms
+            assert len(pa) == len(pb) > 0, entry
+            for p, q in zip(pa, pb):
+                assert (p.name, p.alt_loc, p.residue, p.chain, p.residue_seq, p.insertion,
+                        p.element, p.hetero, p.model) == \
+                       (q.name, q.alt_loc, q.residue, q.chain, q.residue_seq, q.insertion,
+                        q.element, q.hetero, q.model), (entry, p.serial)
+                assert (p.x, p.y, p.z, p.occupancy, p.b_factor, p.radius) == \
+                       (q.x, q.y, q.z, q.occupancy, q.b_factor, q.radius), (entry, p.serial)
+                assert q.label_chain
+            assert [(s.type, s.id, s.chain, s.start_seq, s.end_seq, s.sense)
+                    for s in a.structures] == \
+                   [(s.type, s.id, s.chain, s.start_seq, s.end_seq, s.sense)
+                    for s in b.structures], entry
+    only = pycvc.read_molecule(app, os.path.join(data, "9dyz.cif"))
+    atoms = only.atoms
+    assert only.id == "9DYZ" and len(atoms) == 94
+    assert all(a.chain == "AAA" for a in atoms)
+    with tempfile.TemporaryDirectory() as d:
+        bad = os.path.join(d, "bad.cif")
+        with open(bad, "w") as f:
+            f.write("data_bad\n_entry.id 'open\n")
+        assert "bad.cif:2" in raises(IOError, pycvc.read_molecule, app, bad)
+
+
+def test_past_ninety_long_chains():
+    """120 chains C0 .. C119 (src/cvc/tests/data/mmcif/long_chains.cif), more than the 90 a PDB
+    file's one-character column keeps apart: each keeps its whole name, chain_ids lists them all,
+    hiding one hides exactly its atoms, and a PQR keeps the names where a PDB file can't."""
+    path = os.path.join(REPO, "src", "cvc", "tests", "data", "mmcif", "long_chains.cif")
+    m = pycvc.read_molecule(app, path)
+    atoms = m.atoms
+    assert len(atoms) == 360
+    assert [a.chain for a in atoms[::3]] == ["C%d" % i for i in range(120)]
+    ids = pycvc.chain_ids(m)
+    assert ids == tuple("C%d" % i for i in range(120))
+    assert m.structures[0].chain == "C95" and m.structures[0].contains("C95", 1)
+    assert pycvc.build_view(app, m).chains == ids
+    v = pycvc.build_view(app, m, hidden_chains=["C95", "C100"], style="spacefill")
+    assert v.atoms_drawn == 354
+    assert not any(atoms[i].chain in ("C95", "C100") for i in v.sphere_atoms)
+    p = pycvc.molecule_view_params()
+    p.hidden_chains = ["C9"]
+    assert tuple(p.hidden_chains) == ("C9",)
+    assert pycvc.build_view(app, m, p).atoms_drawn == 357  # C9's alone, not C95's
+    assert pycvc.build_view(app, m, p, hidden_chains=["C5"]).atoms_drawn == 357
+    assert tuple(p.hidden_chains) == ("C9",)  # the caller's params stay as they were
+    assert "list of chain names" in raises(TypeError, pycvc.build_view, app, m,
+                                           hidden_chains="C9")
+    names = [t.chain for t in pycvc.torsions(m)]
+    assert len(names) == 120 and names[95] == "C95"
+    with tempfile.TemporaryDirectory() as d:
+        assert "120 chains" in raises(IOError, pycvc.write_molecule, app, m,
+                                      os.path.join(d, "long.pdb"))
+        assert not os.path.exists(os.path.join(d, "long.pdb"))
+        pqr = os.path.join(d, "long.pqr")
+        pycvc.write_molecule(app, m, pqr)
+        assert [a.chain for a in pycvc.read_molecule(app, pqr).atoms] == [a.chain for a in atoms]
 
 
 def test_a_file_raises_ioerror():
@@ -125,7 +200,7 @@ def test_the_view():
     assert len(v.sphere_atoms) == 4186 and all(0 <= c <= 255 for c in v.colors[:300])
     assert v.sticks.num_triangles() > 0 and v.spheres.num_triangles() == 0
     assert abs(v.radii[0] - 0.25 * grl_atoms[v.sphere_atoms[0]].radius) < 1e-5
-    assert len(v.bounds) == 6 and v.chains == " " and v.warnings == ()
+    assert len(v.bounds) == 6 and v.chains == ("",) and v.warnings == ()
     assert "4186 atoms" in repr(v)
     mesh = pycvc.build_view(app, grl, sphere_mesh=True, hydrogens=False)
     assert mesh.atoms_drawn == 4186 - 757 and mesh.spheres.num_triangles() > 0
@@ -327,6 +402,105 @@ def test_make_f2d():
     raises(ValueError, pycvc.make_f2d, pqr, [("I", 0, 0)])
 
 
+def test_dock_params_and_input():
+    # The defaults are F2DockClient's, and dock_preset gives a complex type's weights.
+    p = pycvc.dock_params()
+    assert p.rotations == 54000 and p.solutions == 20000 and p.threads == 4
+    assert p.validate() == []
+    assert p.get_text("complex") == "unknown"
+    e = pycvc.dock_preset("enzyme")
+    assert e.get_text("complex") == "enzyme"
+    assert (e.core_core_weight, e.peaks_per_rotation) == (5.0, 2)
+    assert math.isclose(e.skin_skin_weight, 0.78)
+    # The keywords come over the preset, and an unknown one is a TypeError.
+    tuned = pycvc.dock_preset("antibody", solutions=5000, threads=8, rerank=True)
+    assert (tuned.solutions, tuned.threads, tuned.rerank) == (5000, 8, True)
+    assert math.isclose(tuned.core_core_weight, 31.0)
+    raises(TypeError, pycvc.dock_preset, "enzyme", nope=1)
+    raises(ValueError, pycvc.dock_preset, "bystander")
+    bad = pycvc.dock_params()
+    bad.grid_spacing = 0.0
+    assert any("grid_spacing" in why for why in bad.validate())
+    assert "dock_params(" in repr(p) and len(pycvc.dock_params.fields()) == 23
+
+    # The run's input, as a service builds it: the parameters and the files it names.
+    i = pycvc.make_dock_input(e, receptor_f2d="r.f2d", ligand_f2d="l.f2d", output="r_out.txt",
+                              extra={"numFreq": "64"})
+    assert i.params.get_text("complex") == "enzyme"
+    assert i.inputs.receptor_f2d == "r.f2d" and i.inputs.output == "r_out.txt"
+    assert i.inputs.extra == {"numFreq": "64"}
+    text = pycvc.dock_input_text(i)
+    assert "complexType E" in text and "staticMolecule r.f2d" in text and "numFreq 64" in text
+    back = pycvc.dock_input_from_text(text)
+    assert back.params.rotations == i.params.rotations
+    assert back.inputs.ligand_f2d == "l.f2d" and back.inputs.extra == {"numFreq": "64"}
+    raises(TypeError, pycvc.make_dock_input, e, nope="x")
+    with tempfile.TemporaryDirectory() as d:
+        job = os.path.join(d, "job.inp")
+        pycvc.write_dock_input(app, i, job)
+        read = pycvc.read_dock_input(app, job)
+        assert read.params.get_text("complex") == "enzyme"
+        assert read.inputs.output == "r_out.txt"
+        raises(IOError, pycvc.read_dock_input, app, os.path.join(d, "missing.inp"))
+    # F2Dock's own file (transfix/F2Dock tests/1ACB.inp).
+    f2dock = pycvc.read_dock_input(app, os.path.join(F2DOCK, "1ACB.inp"))
+    assert f2dock.params.get_text("complex") == "enzyme"
+    assert (f2dock.params.rotations, f2dock.params.rerank_count) == (100000, 2000)
+    assert f2dock.inputs.ligand_f2d == "tests/1ACB_L_U.f2d"
+
+
+def test_dock_results_and_poses():
+    # F2Dock's own smoke-test table, read as a service reads what the engine wrote.
+    out = os.path.join(F2DOCK, "1ACB_smoke_out.txt")
+    r = pycvc.read_dock_results(app, out)
+    assert len(r) == len(r.poses) == 54 and not r.reranked
+    with open(out) as f:
+        assert len(pycvc.dock_results_from_text(f.read()).poses) == 54
+    best = r.poses[0]  # best first, where the file writes them worst first
+    assert best.rank == 1 and math.isclose(best.score, 85.06497)
+    assert math.isclose(best.rmsd, 46.0) and best.clashes == 0
+    assert len(best.transform) == 12
+    assert [round(v, 3) for v in best.translation] == [29.007, 2.828, 23.364]
+    assert r.pose(18).rank == 18 and math.isclose(r.pose(18).rmsd, 16.1)
+    assert r.pose(99) is None
+    s = r.statistics
+    assert (s.columns, s.peaks, s.rotations, s.best_rank) == (32, 54, 54, 18)
+    assert math.isclose(s.grid_spacing, 1.129099) and math.isclose(s.best_rmsd, 16.1)
+    assert s.hits_in_range == [0, 0, 0, 0, 0, 0]
+    assert len(s.centers) == 1 and len(s.centers[0]) == 3
+    assert s.parameters["numThreads"] == "1" and s.parameter("numfreq") == "98"
+    assert "54 poses" in repr(r) and "rank 1" in repr(best)
+
+    # Written and read again: the same poses at the file's precision.
+    with tempfile.TemporaryDirectory() as d:
+        saved = os.path.join(d, "poses.out")
+        pycvc.write_dock_results(app, r, saved)
+        again = pycvc.read_dock_results(app, saved)
+        assert len(again.poses) == 54
+        assert all(a.rank == b.rank and math.isclose(a.score, b.score, abs_tol=1e-5)
+                   for a, b in zip(r.poses, again.poses))
+        assert pycvc.dock_results_text(again).count("COLNAME") == 32
+    raises(IOError, pycvc.dock_results_from_text, "# nothing\n")
+
+    # The pose applied to the ligand, which is what a service hands back: x' = M x + t.
+    posed = pycvc.apply_pose(grl, best)
+    assert len(posed.atoms) == len(grl_atoms)
+    moved = posed.atoms[0]
+    assert not math.isclose(moved.x, grl_atoms[0].x) and moved.name == grl_atoms[0].name
+    assert math.isclose(pycvc.pose_rmsd(grl, grl), 0.0)
+    shift = pycvc.dock_pose()
+    shift.transform = [1, 0, 0, 3, 0, 1, 0, 0, 0, 0, 1, 4]
+    assert math.isclose(pycvc.pose_rmsd(grl, pycvc.apply_pose(grl, shift)), 5.0)
+    assert pycvc.posed_points([1, 2, 3], shift) == [4.0, 2.0, 7.0]
+    raises(ValueError, pycvc.posed_points, [1, 2], shift)
+
+    def short_transform():
+        shift.transform = [1, 2, 3]
+
+    raises(ValueError, short_transform)
+    raises(ValueError, pycvc.pose_rmsd, grl, pycvc.molecule())
+
+
 def test_the_gil_is_released():
     ticks = [0]
     stop = threading.Event()
@@ -342,10 +516,20 @@ def test_the_gil_is_released():
         for _ in range(3):
             pycvc.build_view(app, grl, style="cartoon", subdivisions=16)
         during = ticks[0] - before
+        # The long calls the headers declare, whose maps sit above the %include: SWIG applies only
+        # a map it has in hand when it parses the declaration, so one written below the headers
+        # never reaches the call and it keeps the GIL.
+        before = ticks[0]
+        for _ in range(3):
+            pycvc.torsions(grl)
+            pycvc.build_group_tree(grl)
+            pycvc.find_bonds(grl)
+        during_headers = ticks[0] - before
     finally:
         stop.set()
         t.join()
     assert during > 0
+    assert during_headers > 0
 
 
 def test_the_jobs():

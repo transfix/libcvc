@@ -1,0 +1,12 @@
+# The library the ACV-4 fixture imports: one unit it uses, one it never does.
+meta: { min_libcvc: "0.0.0" }
+units:
+  lib_used:
+    type: group
+    children:
+      - checkbox: Lib
+        bind: lib.flag
+  lib_unused:
+    type: group
+    children:
+      - text: Lib never

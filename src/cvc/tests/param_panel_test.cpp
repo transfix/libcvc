@@ -45,6 +45,7 @@
 #include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/dock.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
@@ -55,6 +56,7 @@
 #include <cvc/volume/class_surfaces.h>
 #include <cvc/volume/contour_tree_params.h>
 #include <cvc/volume/gradient_vector_diffusion_params.h>
+#include <cvc/volume/hls_surface_params.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/seed_generators_params.h>
@@ -205,6 +207,8 @@ std::vector<table_panel> shipped_panels() {
             "inc/cvc/volume/material_classes.h", ""),
       PANEL(cvc::tight_cocone_params, "tight_cocone", "tight_cocone.params", "Tight Cocone",
             "inc/cvc/geometry/tight_cocone_params.h", ""),
+      PANEL(cvc::hls_surface_params, "hls_surface", "hls_surface.params", "HLS surface",
+            "inc/cvc/volume/hls_surface_params.h", ""),
       PANEL(cvc::volume_filter_params, "volume_filter", "volume_filter", "Volume filter",
             "inc/cvc/volume/volume_filter.h", ""),
       PANEL(cvc::contour_tree_options, "contour_tree", "contour_tree", "Contour tree",
@@ -220,6 +224,7 @@ std::vector<table_panel> shipped_panels() {
       PANEL(cvc::mol::populate_params, "mol_populate", "mol_populate", "Skin points on a grid",
             "inc/cvc/mol/skin.h", ""),
       PANEL(cvc::mol::f2d_params, "mol_f2d", "mol_f2d", "F2Dock input", "inc/cvc/mol/f2d.h", ""),
+      PANEL(cvc::mol::dock_params, "mol_dock", "mol_dock", "F2Dock run", "inc/cvc/mol/dock.h", ""),
       PANEL(cvc::mol::molecule_read_params, "molecule_read", "molecule_read", "Molecule reading",
             "inc/cvc/mol/molecule.h", ""),
       PANEL(cvc::mol::view_params, "molecule_view", "graphics.root.children.molecule",

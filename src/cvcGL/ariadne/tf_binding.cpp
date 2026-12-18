@@ -174,6 +174,11 @@ struct tf_bindings {
   // transfer function then replaces it, exactly as the renderer's own keys are re-configured.
   // A key that differs was edited (or restored from a saved session) and is kept.
   std::map<std::string, std::string> seeds;
+  // The fit (tf_binding_options::fit_opacity) each model key was last given on this app. A key
+  // still holding it is unedited: the next volume's histogram fits it again, and a binding made
+  // again over the same seed (a renderer swapped, a hot reload that kept the document's transfer
+  // function) keeps it rather than going back to the seed.
+  std::map<std::string, std::string> fits;
   // Whose <tf>.overlay_status it is, per model key: the owner tag of the newest binding for the
   // key. A hot reload builds the new binding (whose histogram task says "computing histogram...")
   // before the old one is destroyed, so a binding that stops for good leaves the status idle only
@@ -296,7 +301,7 @@ struct tf_binding::impl {
   // Start a task computing `bits` from the current volume. Its results come back through its
   // mailbox (take_results); it writes its own progress notes to <tf>.overlay_status meanwhile.
   void submit(unsigned bits) {
-    if (!bits || !app || !has_volume)
+    if (!bits || !app || !has_volume || !opt.publish)
       return; // (with no volume yet, follow_volume submits them when one arrives)
     auto mailbox = std::make_shared<overlay_mailbox>();
     cvc::tf::overlay_task_options o;
@@ -381,6 +386,8 @@ struct tf_binding::impl {
   // Unpublish every layer beside the model key: they were computed from a volume the binding no
   // longer follows (a replaced one, or a predecessor's), and publish_overlays never clears a layer.
   void clear_layers() {
+    if (!opt.publish)
+      return; // a follower's: the layers are the owner's
     try {
       cvc::tf::clear_overlays(cvc::state::instance(*app)(model_key));
     } catch (const std::exception &) {
@@ -389,7 +396,7 @@ struct tf_binding::impl {
 
   // Publish the members `bits` names from `raw`, on the published range.
   void publish(unsigned bits) {
-    if (!bits || !app)
+    if (!bits || !app || !opt.publish)
       return;
     cvc::tf::overlays out; // has_range stays false: <tf>.range is refresh_range()'s
     // publish_overlays always writes the status: while a task runs, the note there is the task's
@@ -469,6 +476,41 @@ struct tf_binding::impl {
       arrived |= bits;
     }
     publish(arrived);
+    if (arrived & cvc::tf::overlay_histogram)
+      fit_to_histogram();
+  }
+
+  // The histogram over the published range (`raw`'s re-binned onto it when they differ), as
+  // publish() writes it.
+  std::vector<double> published_histogram() const {
+    const bool remap =
+        has_range && raw.has_range && !same_range(raw.range_lo, raw.range_hi, range_lo, range_hi);
+    return remap ? rebin(raw.histogram, raw.range_lo, raw.range_hi, range_lo, range_hi)
+                 : raw.histogram;
+  }
+
+  // opt.fit_opacity: a histogram arrived. While the key holds the seed, or the fit an earlier
+  // histogram gave it (nobody edited it since), the seed's opacity is fitted to this one; the next
+  // tick reads and lowers it as any write.
+  void fit_to_histogram() {
+    if (!opt.fit_opacity || !opt.publish || !opt.seed.domain.automatic || raw.histogram.empty())
+      return;
+    const std::string cur = ari::read_or<std::string>(*app, model_key, "");
+    tf_bindings &b = app->slot<tf_bindings>();
+    {
+      std::lock_guard<std::mutex> lock(b.m);
+      const auto it = b.fits.find(model_key);
+      if (cur != seed_str && (it == b.fits.end() || cur != it->second))
+        return; // edited: the fit is over for this key
+    }
+    const std::string fitted =
+        cvc::tf::to_string(cvc::tf::fit_opacity(opt.seed, published_histogram()));
+    {
+      std::lock_guard<std::mutex> lock(b.m);
+      b.fits[model_key] = fitted;
+    }
+    if (fitted != cur) // written outside the lock: the write runs state handlers
+      ari::write<std::string>(*app, model_key, fitted);
   }
 
   // Idle (no task running), <tf>.overlay_status says why any layer is missing (idle_status). While
@@ -479,6 +521,8 @@ struct tf_binding::impl {
   }
 
   void service_overlays() {
+    if (!opt.publish)
+      return; // a follower computes no overlay and writes no status
     take_results();
     const std::string req = ari::read_or<std::string>(*app, tf_key("overlay_request"), "");
     if (req != request_seen) {
@@ -507,11 +551,17 @@ struct tf_binding::impl {
     tf_bindings &bindings = app->slot<tf_bindings>();
     std::string before = ari::read_or<std::string>(*app, model_key, "");
     bool reseed = before.empty();
-    {
+    if (opt.publish) { // a follower never seeds: the key's owner does
       std::lock_guard<std::mutex> lock(bindings.m);
       std::string &prev = bindings.seeds[model_key];
-      reseed = reseed || (!prev.empty() && before == prev);
+      // The key still holding the last fit (fit_opacity) is unedited too: it keeps the fit while
+      // the seed is the one fitted, and takes a new seed (a hot reload's) like an unedited seed.
+      const auto fit = bindings.fits.find(model_key);
+      const bool fitted = fit != bindings.fits.end() && before == fit->second;
+      reseed = reseed || (!prev.empty() && (before == prev || (fitted && prev != seed_str)));
       prev = seed_str;
+    } else {
+      reseed = false;
     }
     if (reseed) { // written outside the lock: the write runs the node's state handlers
       ari::write<std::string>(*app, model_key, seed_str);
@@ -625,8 +675,10 @@ struct tf_binding::impl {
     has_range = true;
     range_lo = lo;
     range_hi = hi;
-    ari::write<std::string>(*app, tf_key("range"), s);
-    publish(computed); // every published layer stays uniform over the range beside it
+    if (opt.publish) { // a follower lowers over its own volume's range and publishes none
+      ari::write<std::string>(*app, tf_key("range"), s);
+      publish(computed); // every published layer stays uniform over the range beside it
+    }
     return true;
   }
 
@@ -636,6 +688,8 @@ struct tf_binding::impl {
   // parse keeps the last good model (and the renderer what it draws).
   bool read_model(std::string *error = nullptr) {
     std::string cur = ari::read_or<std::string>(*app, model_key, "");
+    if (cur.empty() && !opt.publish)
+      return true; // a follower waits for the key's owner to seed it
     if (cur.empty()) {
       ari::write<std::string>(*app, model_key, seed_str);
       cur = ari::read_or<std::string>(*app, model_key, seed_str);
@@ -998,6 +1052,7 @@ tf_binding::tf_binding(std::shared_ptr<GraphicsNode> node, tf_target target, con
   impl &d = *_impl;
   d.target = target;
   d.opt = std::move(opt);
+  _publishes = d.opt.publish;
   if (!node)
     return;
   d.node = node;
@@ -1008,15 +1063,19 @@ tf_binding::tf_binding(std::shared_ptr<GraphicsNode> node, tf_target target, con
       d.opt.model_key.empty() ? node->stateName("transfer_function") : d.opt.model_key;
   d.owner = task_owner(*d.app, d.model_key);
   tf_bindings &bindings = d.app->slot<tf_bindings>();
-  {
+  if (d.opt.publish) {
     // The newest binding for a key owns its overlay_status (a predecessor being replaced by a hot
-    // reload leaves it alone).
+    // reload leaves it alone); a follower never writes it.
     std::lock_guard<std::mutex> lock(bindings.m);
     bindings.status_owners[d.model_key] = d.owner;
   }
   if (target == tf_target::volume) {
-    if (auto *vn = dynamic_cast<VolumeNode *>(node.get()))
+    if (auto *vn = dynamic_cast<VolumeNode *>(node.get())) {
       d.volume_seen = vn->getSharedVolume();
+      // The model's opacity is per voxel, as volren and volslice apply it (VolumeNode's legacy
+      // unit, a hundredth of the voxel's diagonal, would draw it some 58 times as dense).
+      vn->setOpacityPerVoxel(true);
+    }
   } else if (d.opt.volume_source) {
     // fe_lab: the volume as its loads bring it -- none yet while an SDF is being computed.
     const std::shared_ptr<const cvc::volume> v = d.opt.volume_source();
@@ -1151,7 +1210,8 @@ std::shared_ptr<tf_binding> make_transfer_function(std::shared_ptr<GraphicsNode>
   tf_bindings &bindings = node->app().slot<tf_bindings>();
   std::lock_guard<std::mutex> lock(bindings.m);
   bindings.prune();
-  bindings.live[b->model_path()] = b;
+  if (b->publishes()) // a follower is not the key's binding: its owner is
+    bindings.live[b->model_path()] = b;
   return b;
 }
 

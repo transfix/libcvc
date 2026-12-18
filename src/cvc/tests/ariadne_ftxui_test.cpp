@@ -2041,6 +2041,122 @@ TEST(AriadneFtxui, ATableColumnDraggedOnAnyRowMovesInEveryRowAndPersists) {
   EXPECT_EQ(val(app, "tree.t.columns"), "112,48");
 }
 
+// A table that takes its columns and cells from state (columns: {bind}, cells: {bind}), loaded
+// from a document: nothing while there are no columns; then the headers are the labels at the
+// columns' key, each row's cells the text under them (empty where there is none), and a click on a
+// sortable header sorts. A third column written between frames is drawn on the next frame.
+TEST(AriadneFtxui, ATableTakesItsColumnsAndCellsFromState) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app loader_app;
+  const LoadResult r = load_string(loader_app, R"(
+meta: { name: Runs, min_libcvc: "0.0.0" }
+windows:
+  - window: Runs
+    children:
+      - type: table
+        id: runs
+        rows: runs.count
+        borders: { show: inner }
+        columns: { bind: runs.columns }
+        cells: { bind: runs.cells }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  Term t(r.root);
+  EXPECT_FALSE(t.shows("world")) << t.screen;
+  cvc::state &st = cvc::state::instance(t.app);
+  st("runs.count").value(std::string("2"));
+  st("runs.columns.0.label").value(std::string("world"));
+  st("runs.columns.0.width").value(std::string("80"));
+  st("runs.columns.1.label").value(std::string("success"));
+  st("runs.columns.1.width").value(std::string("80"));
+  st("runs.columns.1.sort").value(std::string("success"));
+  st("runs.cells.0.0").value(std::string("w0"));
+  st("runs.cells.0.1").value(std::string("0.82"));
+  st("runs.cells.1.0").value(std::string("w1"));
+  t.draw();
+  int hx = 0, hy = 0, sx = 0, sy = 0, x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "world", hx, hy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "success", sx, sy)) << t.screen;
+  EXPECT_EQ(sy, hy) << "one header row\n" << t.screen;
+  EXPECT_EQ(sx, hx + 11) << "80 px columns: 10 cells and the seam\n" << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "w0", x, y)) << t.screen;
+  EXPECT_EQ(x, hx) << t.screen;
+  EXPECT_EQ(y, hy + 2) << "under the header, past the rule\n" << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "0.82", x, y)) << t.screen;
+  EXPECT_EQ(x, sx) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "w1", x, y)) << t.screen;
+  EXPECT_EQ(y, hy + 4) << t.screen;
+
+  ASSERT_TRUE(t.click("success")) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.runs.sort"), "success");
+  EXPECT_TRUE(t.shows("success \xE2\x96\xB2")) << t.screen;
+
+  st("runs.columns.2.label").value(std::string("steps"));
+  st("runs.cells.0.2").value(std::string("120"));
+  t.draw();
+  int tx = 0, ty = 0;
+  ASSERT_TRUE(find_cell(t.screen, "steps", tx, ty)) << t.screen;
+  EXPECT_EQ(ty, hy) << t.screen;
+  EXPECT_GT(tx, sx) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "120", x, y)) << t.screen;
+  EXPECT_EQ(x, tx) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.runs.column_labels"), "world\nsuccess\nsteps");
+}
+
+// A seam dragged in a table whose columns are from state moves its columns only: relabelled (the
+// same count), the table draws its new columns at their own widths, and the persisted widths are
+// theirs. Back to the old labels, the old columns have the widths they were dragged to.
+TEST(AriadneFtxui, ATableFromStateKeepsDraggedWidthsWithTheirColumns) {
+  REQUIRE_FTXUI();
+  Widget tbl = table("t", {}, "2", {});
+  auto spec = std::make_shared<TableSpec>(*tbl.table);
+  spec->columns_bind = "cols";
+  spec->cells_bind = "cells";
+  tbl.table = std::move(spec);
+  tbl.layout.borders = BorderShow::Inner;
+  Term t(group({tbl}));
+  cvc::state &st = cvc::state::instance(t.app);
+  for (const char *c : {"0", "1"})
+    st(std::string("cols.") + c + ".width").value(std::string("80"));
+  st("cols.0.label").value(std::string("name"));
+  st("cols.1.label").value(std::string("size"));
+  for (const char *r : {"0", "1"}) {
+    st(std::string("cells.") + r + ".0").value(std::string("n") + r);
+    st(std::string("cells.") + r + ".1").value(std::string("s") + r);
+  }
+  t.draw();
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "80,80") << t.screen;
+  int ax = 0, ay = 0, bx = 0, by = 0;
+  ASSERT_TRUE(find_cell(t.screen, "n1", ax, ay)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "s1", bx, by)) << t.screen;
+  ASSERT_EQ(bx, ax + 11) << t.screen;
+  t.mouse(TermEvent::Mouse::Press, bx - 1, by); // the seam on the last row
+  t.mouse(TermEvent::Mouse::Move, bx + 3, by);
+  t.mouse(TermEvent::Mouse::Release, bx + 3, by);
+  t.draw();
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "size", x, y)) << t.screen;
+  EXPECT_EQ(x, bx + 4) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "112,48") << "14 and 6 cells, in px";
+
+  st("cols.1.label").value(std::string("bytes"));
+  t.draw();
+  ASSERT_TRUE(find_cell(t.screen, "bytes", x, y)) << t.screen;
+  EXPECT_EQ(x, bx) << "its own 80 px, not the dragged size's\n" << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "s1", x, y)) << t.screen;
+  EXPECT_EQ(x, bx) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "80,80");
+  EXPECT_EQ(val(t.app, "tree.t.column_labels"), "name\nbytes");
+
+  st("cols.1.label").value(std::string("size"));
+  t.draw();
+  ASSERT_TRUE(find_cell(t.screen, "size", x, y)) << t.screen;
+  EXPECT_EQ(x, bx + 4) << "name and size, as they were dragged\n" << t.screen;
+}
+
 // fill: true in a window with a size (Layout::fill): its px columns share the window's width in
 // proportion to their widths, its rows' area runs down to what the window draws after it (a line
 // that stays at the window's bottom), and the rows that fit are written to tree.<id>.fit. Measured
@@ -4344,6 +4460,75 @@ TEST(AriadneFtxui, ChartDrawsSparklinesMarkersAndTheCursor) {
       "cursor: x=2500",
   };
   EXPECT_EQ(body, golden) << t.screen;
+}
+
+// chart: with x_time: on a terminal: the heading is the time range rather than numbers, and the
+// cursor a time. FTXUI's window body, then tvision's (the same text chart, in a hosted window).
+namespace {
+Widget time_chart() {
+  Widget c = chart("Requests a second", "", {{"rps", "all", ""}});
+  c.x_time = "utc";
+  c.cursor = "play.t";
+  return c;
+}
+void seed_time_chart(cvc::app &app) {
+  cvc::state &s = cvc::state::instance(app);
+  // 2026-12-08 14:00, 14:30 and 15:00 UTC.
+  s("rps.x").value("1796738400,1796740200,1796742000");
+  s("rps.y").value("1,2,3");
+  s("play.t").value("1796741100");
+}
+const std::vector<std::string> kTimeChartBody = {
+    "Requests a second (14:00..15:00 UTC)",
+    "all: [_               =              #] 3 (1..3)",
+    "cursor: Dec 08 14:45 UTC",
+};
+} // namespace
+
+TEST(AriadneFtxui, ChartOnATimeAxisPrintsTimes) {
+  REQUIRE_FTXUI();
+  Term t(group({window("Traffic", {time_chart()})}));
+  seed_time_chart(t.app);
+  t.width = 60;
+  t.height = 8;
+  t.draw();
+  const std::string bar = "\xE2\x94\x82";
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (start < t.screen.size()) {
+    const std::size_t nl = std::min(t.screen.find('\n', start), t.screen.size());
+    const std::string line = t.screen.substr(start, nl - start);
+    const std::size_t a = line.find(bar), z = line.rfind(bar);
+    if (a != std::string::npos && z > a) {
+      std::string row = line.substr(a + bar.size(), z - a - bar.size());
+      row.erase(row.find_last_not_of(' ') + 1);
+      if (!row.empty())
+        body.push_back(row);
+    }
+    start = nl + 1;
+  }
+  EXPECT_EQ(body, kTimeChartBody) << t.screen;
+}
+
+TEST(AriadneTvision, ChartOnATimeAxisPrintsTimes) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  cvc::app app;
+  TvisionBackend be;
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  seed_time_chart(app);
+  rt.set_root(group({window("Traffic", {time_chart()})}));
+  be.render_to_string(rt, 60, 10);
+  const TermRows rows = be.render_window("Traffic", 58, 6);
+  std::vector<std::string> body;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    std::string row = row_text(rows, y);
+    row.erase(row.find_last_not_of(' ') + 1);
+    if (!row.empty())
+      body.push_back(row);
+  }
+  EXPECT_EQ(body, kTimeChartBody);
 }
 
 // settings: on a terminal is the default editor, a flat list of the backend's own widgets: each

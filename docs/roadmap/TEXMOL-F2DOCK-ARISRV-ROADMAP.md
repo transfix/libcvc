@@ -101,6 +101,33 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   point. Not kept: TexMol's byte counter of the spheres over a grid point, which wraps at 256.
   `mol.skin`, `mol.populate`, `cvc mol-skin`, `cvc mol-populate`, pycvc's `skin_points` and
   `populate_skin` (and their jobs), and `mol_skin` and `mol_populate` panels.
+- **T4, the docking inputs and results** (2026-12-13, in review, #1882): `cvc::mol`'s docking
+  values and their files, so a run F2Dock made loads into arimol and a service can drive one from
+  Python.
+  `inc/cvc/mol/dock.h`: `dock_params`, F2DockClient's 23 run parameters with a `cvc::param_table`
+  (so the CLI flags, the DSL dict, pycvc's keywords, the Markdown and the `mol_dock` panel are all
+  generated), and its four complex types' presets, which are the legacy client's own numbers;
+  `dock_inputs`, the files a run names; `dock_pose`, one row of the pose table held by value (rank,
+  score and its eleven parts, the 3x4 transform, conformation and RMSD, and GB-Rerank's four
+  columns); `dock_statistics`, the run's own numbers; `dock_results`, the poses best first with the
+  statistics and the parameters F2Dock echoed. `apply_pose` puts a ligand under a pose
+  (x' = M x + t), `apply_pose_to_points` any points, `pose_rmsd` the distance between two
+  molecules' atoms. Files are libcvc's (`inc/cvc/mol/dock_io.h`): F2Dock's `.inp` and its pose
+  table (`.out`, `<name>_out.txt`) as each app's own handlers (no singletons) and as the data
+  system's `dock_results` and `dock_input` codecs, so File > Open decodes a run's results.
+  `mol.dock-params`, `mol.dock-input`, `mol.dock-read`, `mol.dock-read-input`, `mol.dock-results`,
+  `mol.dock-poses`, `mol.dock-pose`, `mol.apply-pose` and `mol.pose-rmsd`; `cvc mol-dock-input` and
+  `cvc mol-dock-results`; pycvc's `dock_preset`, `make_dock_input`, `read_dock_results`,
+  `apply_pose` and the rest, which is the whole path the F2Dock service of arisrvx needs from
+  Python (F3). The component is `mol/dock_results.ari`, the pose table over the data the app put on
+  the state tree, where picking a row shows that pose's ligand: the window AM2 mounts. Written from
+  the file format and F2Dock's own writer (`Docking.cpp`, `GB-rerank.cpp`) with F2DockClient's
+  structs beside it, all UT LGPL-2.1 (TexMol#7 merged, `ed20eae`). Tested against F2Dock's own
+  files (`tests/1ACB.inp` and two smoke-test tables, 54 and 108 poses in 32 columns, in
+  `src/cvc/tests/data/f2dock-goldens`), round trips at the file's precision, and malformed files.
+  A file whose COLNAME lines are not one a column is refused rather than read wrongly (an old
+  antibody build wrote 57 lines over 32 values). The engine itself is F1/F4; this is only what goes
+  in and what comes out.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv
 and Ariadne documents, with TexMol talking to it; consider conference mode for this; make arisrv
 general for TexMol and VolumeRover compute tasks; and load scientific visualizations and digital
@@ -173,7 +200,8 @@ twins in different rooms with different scenes, in the conference mode cyprty us
 - **F2Dock** (§3) needs more than a move: today there is no engine library and no real server.
   - **The engine** is globbed into the executable, with all defaults inside `main()`.
     - It keeps its work queues in globals, so two jobs in one process corrupt each other.
-    - It calls `exit()` 55 times, including on a malformed input. One bad job kills the host.
+    - It calls `exit()` on a malformed input, so one bad job kills the host: 53 calls reachable
+      from the engine, mostly in the filter libraries rather than `src/f2dock` (§3.1).
     - It mutates its own inputs. The multi-state goldens bake that in.
   - **The XML-RPC "server" never calls the engine.** It writes a shell script that runs the
     F2Dock, GB-Rerank, MolSurf and PDB2PQR executables, and runs it inside `Submit`, blocking.
@@ -186,7 +214,8 @@ twins in different rooms with different scenes, in the conference mode cyprty us
        stepper (sliced within a rotation, so it runs even on single-threaded wasm), progress by
        rotation, cancel, and results by value (F1);
     3. an A/B against the legacy executable (F2);
-    4. then the service on the job layer (F3);
+    4. then the service (F3), built on the `arisrvx` side as part of the shared world work
+       (ARIADNE_WORLDS.md), as Joe set it on 2026-12-13;
     5. `cvc::dock` inside libcvc later (F4).
 - **arisrv becomes a many-room server** (§4) that hosts **scene rooms** and **compute services**
   side by side.
@@ -218,8 +247,11 @@ twins in different rooms with different scenes, in the conference mode cyprty us
   - Then the arisrvx stages the services need: S1, S2, S5, S6, as cyconv's D14 orders them.
   - Then rooms, room features, the job service and the scene format, in parallel with the library
     ports.
-- **Decisions for Joe** (§9): native C++ job service vs Python-only, rooms per process, MolSurf /
-  PDB2PQR in-process, the arisrvx order, and names. The legacy F2Dock client is settled: retired.
+- **Decisions for Joe** (§9): rooms per process, MolSurf / PDB2PQR in-process, the arisrvx order,
+  and names. Settled:
+  - the legacy F2Dock client: retired;
+  - F2Dock's server: on the `arisrvx` side, in the shared world work (Joe, 2026-12-13; §3.2 F3);
+  - the job core, J0: C++ in libcvc (Joe, 2026-12-13; §5, §9 item 1).
 
 ---
 
@@ -320,7 +352,8 @@ intrinsics, a job kind, and Ariadne components, wasm included.
 - **MultiresolutionSurface,** which links GPL FFTW; it could move to PocketFFT.
 - **libCG** (coarse-graining), which has no licence headers and uses GPL levmar; Eigen could
   replace levmar.
-- **ASpline and TriElement,** only if a boundary-element solver is planned.
+- **TriElement,** only if a boundary-element solver is planned. ASpline is no longer on this list:
+  QUAD generation needs it (§3.2, input preparation).
 - **AssemblyUtils and VirusAssembly,** which only test executables use.
 
 ### 2.4 What stays behind
@@ -342,7 +375,8 @@ intrinsics, a job kind, and Ariadne components, wasm included.
     surfaces.
   - **levmar** (GPL), **KIFMM3D** (GPL), **FastSummation** (its `fastsum.c` is GPL).
 - **Dead code:** Docking and F2DockAnimator (they can't build), PatchComplex, Interface (an older
-  copy of the filters), MolSurfAPI (its own `WARNING.txt` says to remove it), vis-lib,
+  copy of the filters), MolSurfAPI (its own `WARNING.txt` says to remove it; its QUAD path is
+  ASpline's, which is ported instead, §3.2), vis-lib,
   DynamicAdaptiveGrid and the small helpers.
 
 ### 2.5 Found on the way (for TexMol's own tracker)
@@ -464,8 +498,13 @@ parallelism is across rotations. PocketFFT measures 1.3–1.7× slower than FFTW
 - The adaptive pseudo-Gsol cutoff keeps function statics that are never reset (`:6227`), so even a
   second job run after the first differs.
 - `srand(time(NULL))` runs in `main` and in the cuckoo hash.
-- 55 `exit()` calls, including in filter constructors on an unreadable PQR or a parameter file
-  missing its QUAD keys.
+- 53 `exit()` calls reachable from the engine, including in filter constructors on an unreadable
+  PQR or a parameter file missing its QUAD keys. Measured 2026-12-17 over `libf2dock`'s link
+  closure in the default configuration, with comments and string literals stripped; they sit in
+  the filter libraries rather than the engine itself -- fast-GB 16, fast-LJ 10, fast-hydro 10,
+  fast-clash 8, fast-resCont 7, and only 2 in `src/f2dock`. `libmol` holds 100 more, which reach
+  the default path only if cyconv's D13 rules it back in, and the bundled test programs' own
+  `main()`s hold 6 that nothing in the engine reaches.
 - `dockingMain` centres and rotates the caller's coordinates in place, and rewrites the caller's
   grid parameters and rotations.
 
@@ -558,9 +597,25 @@ VolumeRover plan's §1.4 shape:
   a time is sliced as above. Both feed the same pose queue, so with the deterministic cutoff
   (below) the results don't depend on the mode.
 - **No exits:** `exit()` becomes exceptions, and the `printf`s become the warnings sink and
-  `app.log()`.
-- **Determinism:** the adaptive pseudo-Gsol cutoff is shared by all workers, so with more than one
-  thread its result can depend on scheduling (unverified). F1 makes it per-job, and offers a
+  `app.log()`. The scope is the whole link closure, not `src/f2dock`: 53 `exit()` and 590 console
+  writes (395 `printf`, 195 `fprintf`), of which the engine's own four translation units hold 2
+  and 359. Because a library that exits kills its host, this comes before `dock_params` and the
+  stepper: F3's in-process service and any embedding app need it first. F1's parts are listed
+  here without an order, and cyconv agreed to this one on 2026-12-17.
+- **No stray `main()`s reachable from the library.** `fast-GB`, `fast-LJ` and `fast-hydro` are
+  globbed from `*.cpp`, so their bundled test programs' `main()`s sit inside those static
+  libraries and resolve `main` ahead of `GTest::gtest_main` -- a test that links the engine runs
+  F2Dock's argument parser instead of its tests unless it defines its own `main()`, which is what
+  happened to `test_dock_context` in F2Dock#44. `libmol` and `hbondFilter` add three more if D13
+  rules them in. The engine's own command line is unaffected: `F2Dock.cpp` is the only `main()`
+  in `src/f2dock`, and F2Dock#45 leaves it out of the library.
+- **Determinism:** the adaptive pseudo-Gsol cutoff was shared across whole jobs, not just
+  workers, and F2Dock#44 verified the cause: `updatePseudoGsolCutoff()` locked the per-job
+  `pseudoGsolLock` while mutating three function statics, so two jobs in one process took
+  different locks over the same accumulators and the mutex ordered nothing, while
+  `maxAttempts += 2` was never reset, so a job's adaptation rate depended on whatever ran before
+  it in the process. Harmless while the engine is an executable running one job per process. F1
+  makes it per-job -- merged in #44 -- and offers a
   deterministic variant that does not depend on thread order. That variant is new behaviour,
   compared by tolerance, not exactly.
 - **Wasm:** a rotation costs 0.5–1.8 s natively, far too long for one frame, which is why a step
@@ -586,6 +641,15 @@ complexes and on new ones:
 This is the VolumeRover plan's T16, with the legacy program as side A.
 
 **F3, the service** (§5). Docking becomes a `cvc::jobs` kind, `dock`.
+- **Where it is built** (Joe, 2026-12-13: "note that the f2dock server functionality should be
+  built on the arisrvx side as part of the shared world work"):
+  - F2Dock's server functionality lives in `arisrvx`, not in a server of its own: submitting,
+    workers, progress, results and the FastAPI and `room-call` fronts.
+  - It comes with the shared world work of ARIADNE_WORLDS.md: rooms (§10, RM1), a room's
+    features (§11, CF1) and server programs (§7). The docking lab is a room whose features
+    include docking, and its poses go into that room's scene.
+  - libcvc keeps what the server calls: T4's parameter and result types with their pycvc API,
+    and later `libf2dock` and `cvc::dock` (F1, F4).
 - Before F1 passes its no-singletons scan and its bad-input tests, the service runs the legacy
   executable in a worker process, as cyconv's §9.3 describes.
 - After that, it runs `libf2dock` in-process or in a worker, by configuration.
@@ -606,8 +670,17 @@ external programs, which the legacy server shells out to.
 - **TexMol's Blurmaps already has an `F2dGenerator`,** so the F2D step comes in-process with the
   Blurmaps port (§2.2). That is what makes docking in the browser possible: a browser can't run
   MolSurf.
-- **QUAD (surface quadrature) generation:** where its source lives is unverified. MolSurf is not
-  among TexMol's libraries. It is ported or rewritten on Blurmaps' skin surfaces once found.
+- **QUAD (surface quadrature) generation is in TexMol** (found 2026-12-17). MolSurf's
+  `-aSpline -quad` mode is `aSplineRawQuad()` in `src/MolSurfAPI/molsurf.cpp:172-178`, which
+  calls ASpline's `Triangle_Bezier_Patch_With_Quadrature`, `printRawnWithQuadrature` and
+  `printQuadratureResults`.
+  - **Licence:** `molsurf.cpp` and ASpline (`src/ASpline/ASpline.cpp`, `bezier.cpp` and
+    `quadrature.cpp`, about 1.8k lines, and `inc/ASpline/`) are UT 2011 under LGPL-2.1.
+    transfix/MolSurf, a mirror of CVC-Lab/MolSurf described as GPL v2, is not the copy to port.
+  - **What the port takes:** ASpline's Bezier patches and quadrature, run on Blurmaps' surfaces,
+    giving QUAD (and RAWN) in memory. MolSurfAPI is dead code (§2.4), so its wrapper stays
+    behind. ASpline needs TexMol's Utility and Geometry and LBIE_lib's `Geoframe`.
+  - **Not started;** no phase in §8 names it yet.
 - **PDB2PQR** stays a worker kind (`mol.pqr`) until a native replacement is worth writing
   (§9 item 5).
 
@@ -797,6 +870,8 @@ per cyconv's §9.3.
   the same schema.
 - Python services register kinds on the same layer. **Recommended:** the C++ layer, with Python
   kinds on it; cyconv's F2Dock package becomes a set of kinds rather than its own service.
+- **Settled (Joe, 2026-12-13):** "J0 should be C++ in libcvc". The server around it, F2Dock's
+  included, is `arisrvx`'s, in the shared world work (§3.2 F3).
 
 ---
 
@@ -844,11 +919,11 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | T1 Surfaces | L | Blurmaps with Summation, DPG and SphericalPatchIntersections: densities, molecular surfaces, SAS, skin regions, F2D generation; `mol.surface` / `mol.blur` kinds | M0, VolumeRover P0a–P0b |
 | T2 SES and pockets | M | HLevelSet; Pocket rebuilt on `cvc::sdf` and `cvc::iso`; `mol.hls` / `mol.pockets` | T1 |
 | T3 Docking analysis | M | InterfaceStats, MolecularCharacteristics, and the `cvc::mol` filters (clash, pseudo-Gsol, LJ, residue contacts) shared with F2Dock, with an A/B against `libf2dock`'s copies | M0, the D13 rulings |
-| T4 Docking inputs and results | S | F2DockClient's Qt-free parameter structs, `.inp` writers and `.out` parser, so legacy jobs load into arimol | M0 |
+| T4 Docking inputs and results | S | **Built (2026-12-13, in review, #1882):** F2DockClient's Qt-free parameter structs, `.inp` writer and `.out` parser as `cvc::mol`'s `dock_params` / `dock_results` with their codecs, intrinsics, CLI, pycvc and the `mol/dock_results` component, so legacy jobs load into arimol and a Python service can drive a run | M0 |
 | T5 Tunnels and secondary structure | M | PocketTunnel and SecondaryStructures on the cocone core (both cores, their tests and legacy A/Bs built); T5b: their CLI, pycvc, DSL, mesh_lab requests and components (built) | VolumeRover P1 (SecondaryStructures' licence settled 2026-11-21: LGPL-2.1) |
 | T6 Small pieces | S | Curvatures, ColorSurfaceByFunction, the DX volume reader | T1 |
-| F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock | — |
-| F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included) | F0 |
+| F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock. **Done, all five merged 2026-12-15/16, each on its own green run:** #43 configure accepts libcvc 3.3 through 4.x (`e45a1fa`; it has since taken 4.0.18 with no change, where `SameMajorVersion` would have broken again), #39 auto-detect and parser (`579d7bb`), #40 one output per state from uncentred coordinates (`357fbf9`), #41 `deg15.mtx` / `f2dock::fft` / NFFT3 opt-in (`2bd6ad6`), #42 PocketFFT goldens and four-thread runs (`01a6bad`). The package lanes' qhull blocker is cleared: qhull entered F2Dock's bundles with libcvc 4.x and its package carried no licence texts, so F2Dock's own licence gate stopped there until cy-pca/cvcpkg#673 shipped them as `8.0.2+cvc.4` — nothing in F2Dock changed for it. `GetOutput` dropped: the server is retired on the arisrvx side (F3) | — |
+| F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included). **Started 2026-12-16 in transfix/F2Dock, roughly ten increments:** #44 moved the engine's eleven pieces of per-process state into a per-job `DOCK_CONTEXT` (`62ee3631`, 10/10 green), which is the no-singletons scan F3 is gated on; #45 builds the engine's four non-`main` translation units as `libf2dock` (target `f2dock-engine`, `a24215eb` on a 10/10 green run, with `lib/libf2dock.a` and the F2Dock executable linked against it confirmed in the Linux lane's log), so the engine is now something a host can link. Next is `exit()` to exceptions and the `printf`s to the warnings sink, ahead of `dock_params` and the stepper, because a library that exits kills its host; §3.1's count puts that work mostly in the filter libraries rather than in `src/f2dock`. | F0 |
 | F2 F2Dock A/B | S | §3.2 F2 | F1 |
 | M0 Molecular types | M | Molecules, F2D / PQR / PDB / QUAD readers on the app, molecule scene nodes (cyconv's SDK-15) | VolumeRover P0a |
 | J0 `cvc::jobs` core | M | Kinds, specs from parameter tables, in-process executor running each kind's stepper as a sliced task (`result_job`), the published `jobs.*` layout, the store; works in a local app and the CLI with no server | VolumeRover P0b |
@@ -857,7 +932,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | R1 Many rooms | L | `room_host`, the lobby, run-time rooms, bound reads per room, real `room-join` wiring, room parameters for arigl and arigl-web | VolumeRover P0a, S6 |
 | R2 Room features | M | `presence` / `avatars` / `media` / `scene` / `compute` (CF1), workspaces with no holon or media (SDK-19) | R1 |
 | R3 Science scenes | L | Room scene sections for volumes, molecules, port geometry and `data:` sources, assets by hash (AD1), fetch by need (AD2) | R1, M0 |
-| F3 Docking service | M | `dock` and `dock.rerank` kinds: legacy executable in a worker first, then `libf2dock`; then `F2DockServer` and F2Dock's `cvc::xmlrpc` dependency deleted (§1 item 6) | J1, F1 for in-process |
+| F3 Docking service | M | On the `arisrvx` side, as part of the shared world work (Joe, 2026-12-13; §3.2 F3): `dock` and `dock.rerank` kinds, legacy executable in a worker first, then `libf2dock`; then `F2DockServer` and F2Dock's `cvc::xmlrpc` dependency deleted (§1 item 6) | J1, the worlds plan's RM1 and CF1, T4, F1 for in-process |
 | C1 cyprty rooms | M | The lobby and the docking lab, volume lab and twin rooms, a relay past S0 / WD1, the page's room parameter | R2, R3, J1, F3 |
 | F4 `cvc::dock` | L | `libf2dock`'s implementation inside libcvc, docking intrinsics, the browser's arimol docking in wasm, single-threaded (cooperative) and wasm-mt (threaded) | F2, M0 |
 
@@ -879,6 +954,14 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 
    **Recommended:** C++, with FastAPI from `arisrvx` and the F2Dock package as kinds. That amends
    cyconv's D8 without reversing it: the server still runs in `arisrvx`, with FastAPI.
+
+   **Answered for the server side (Joe, 2026-12-13):** "note that the f2dock server
+   functionality should be built on the arisrvx side as part of the shared world work". F3 is
+   `arisrvx`'s, built with ARIADNE_WORLDS.md's rooms and features (§3.2 F3).
+
+   **Answered for the job core (Joe, 2026-12-13):** "J0 should be C++ in libcvc". So `cvc::jobs`
+   is C++ in libcvc, shared with local apps, the CLI and wasm hosts. `arisrvx`'s Python registers
+   kinds on it and serves its FastAPI front, as recommended.
 2. **Many rooms in one process, or a process per room behind a lobby?**
    - One process is simpler to operate and is what the worlds plan describes.
    - Processes isolate a crashed room.
@@ -889,7 +972,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
    with R1 right after S6. Confirm D14.
 4. **The legacy TexMol `F2DockClient`. Settled 2026-11-09: retired, with no XML-RPC shim.** Joe
    asked for XML-RPC to go altogether (§1 item 6), and arimol replaces the client. Its Qt-free
-   parameter structs, `.inp` writers and `.out` parser still come over (T4).
+   parameter structs, `.inp` writers and `.out` parser still come over (T4, built 2026-12-13).
 5. **Input preparation in-process.** Bring MolSurf's F2D and QUAD generation into libcvc (§3.2),
    and replace PDB2PQR (Python) with a native step or a worker kind?
 
