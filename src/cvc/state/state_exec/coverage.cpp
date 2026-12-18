@@ -24,6 +24,20 @@ void coverage_shard::call(const closure &cls) {
     function_form(static_cast<const void *>(nullptr)); // made without coverage: unmapped
 }
 
+void coverage_shard::switch_to(std::uint32_t context) {
+  // Park the tables in force under their context, in the place of the ones `context` had (empty,
+  // the first time), which come into force.
+  auto it = std::find_if(_others.begin(), _others.end(),
+                         [context](const auto &o) { return o.first == context; });
+  if (it == _others.end()) {
+    _others.emplace_back(context, tables{});
+    it = std::prev(_others.end());
+  }
+  std::swap(it->second, _now);
+  it->first = _now_context;
+  _now_context = context;
+}
+
 // -- Origins ----------------------------------------------------------------------------------
 
 file_position map_to_file(const source_origin &origin, std::uint32_t text_line,
@@ -115,6 +129,22 @@ struct coverage_registry::program_rec {
   std::vector<std::uint64_t> form_hits; // by list index
   std::vector<std::uint64_t> arm_hits;  // by list_rec::arm_base + arm
   std::vector<std::uint64_t> function_hits;
+  // ACV-8: the part of those counts made in each context (1, 2, ...) that counted any.
+  struct hits {
+    std::vector<std::uint64_t> forms, arms, functions;
+  };
+  std::map<std::uint32_t, hits> contexts;
+
+  // Context `context`'s counts, made the first time.
+  hits &in(std::uint32_t context) {
+    auto [it, fresh] = contexts.try_emplace(context);
+    if (fresh) {
+      it->second.forms.assign(form_hits.size(), 0);
+      it->second.arms.assign(arm_hits.size(), 0);
+      it->second.functions.assign(function_hits.size(), 0);
+    }
+    return it->second;
+  }
 
   // The segment list `list` is in, or null.
   const segment *segment_of(std::uint32_t list) const {
@@ -461,60 +491,68 @@ std::vector<coverage_key> coverage_registry::keys_of(std::size_t program,
   return out;
 }
 
-void coverage_registry::count_form(const location &at, std::uint64_t n) {
+void coverage_registry::count_form(const location &at, std::uint64_t n, std::uint32_t context) {
   program_rec &p = *_programs[at.program];
   p.form_hits[at.list] += n;
+  if (context != 0)
+    p.in(context).forms[at.list] += n;
   if (p.anonymous(at.list))
     _anonymous_hits += n;
 }
 
 void coverage_registry::merge(coverage_shard &shard) {
   std::lock_guard<std::mutex> lock(_mutex);
-  shard.forms().for_each([&](const void *list, std::uint64_t n) {
-    if (const location *at = locate(list))
-      count_form(*at, n);
-    else
-      _unmapped += n;
-  });
-  shard.evaluator_forms().for_each([&](const void *list, std::uint64_t n) {
-    if (const location *at = locate(list))
-      count_form(*at, n); // a program's own (begin ...)
-    else
-      _evaluator_hits += n;
-  });
-  shard.templates().for_each([&](const void *list, std::uint64_t n) {
-    // Only a registered macro template counts: the (begin ...) defmacro made of several, and the
-    // lists inside a one-form template (data), are passed over.
-    if (const location *at = locate(list);
-        at && _programs[at->program]->lists[at->list].cls.kind == list_kind::macro_template)
-      count_form(*at, n);
-  });
-  shard.arms().for_each([&](const detail::tagged_address &k, std::uint64_t n) {
-    const location *at = locate(k.list);
-    if (!at) {
-      _unmapped += n;
-      return;
-    }
-    program_rec &p = *_programs[at->program];
-    const program_rec::list_rec &r = p.lists[at->list];
-    if (r.arm_base == npos || k.n >= r.cls.arms) {
-      _unmapped += n;
-      return;
-    }
-    p.arm_hits[r.arm_base + k.n] += n;
-  });
-  shard.functions().for_each([&](const detail::tagged_address &k, std::uint64_t n) {
-    // k.n: 0 names the function by its first body form, 1 by its defining list.
-    const location *at = locate(k.list);
-    if (at) {
-      program_rec &p = *_programs[at->program];
-      const auto &by = k.n == 0 ? p.function_by_body : p.function_by_form;
-      if (const auto it = by.find(at->list); it != by.end()) {
-        p.function_hits[it->second] += n;
+  shard.for_each_context([&](std::uint32_t context, const coverage_shard::tables &t) {
+    t.forms.for_each([&](const void *list, std::uint64_t n) {
+      if (const location *at = locate(list))
+        count_form(*at, n, context);
+      else
+        _unmapped += n;
+    });
+    t.evaluator_forms.for_each([&](const void *list, std::uint64_t n) {
+      if (const location *at = locate(list))
+        count_form(*at, n, context); // a program's own (begin ...)
+      else
+        _evaluator_hits += n;
+    });
+    t.templates.for_each([&](const void *list, std::uint64_t n) {
+      // Only a registered macro template counts: the (begin ...) defmacro made of several, and
+      // the lists inside a one-form template (data), are passed over.
+      if (const location *at = locate(list);
+          at && _programs[at->program]->lists[at->list].cls.kind == list_kind::macro_template)
+        count_form(*at, n, context);
+    });
+    t.arms.for_each([&](const detail::tagged_address &k, std::uint64_t n) {
+      const location *at = locate(k.list);
+      if (!at) {
+        _unmapped += n;
         return;
       }
-    }
-    _unmapped += n;
+      program_rec &p = *_programs[at->program];
+      const program_rec::list_rec &r = p.lists[at->list];
+      if (r.arm_base == npos || k.n >= r.cls.arms) {
+        _unmapped += n;
+        return;
+      }
+      p.arm_hits[r.arm_base + k.n] += n;
+      if (context != 0)
+        p.in(context).arms[r.arm_base + k.n] += n;
+    });
+    t.functions.for_each([&](const detail::tagged_address &k, std::uint64_t n) {
+      // k.n: 0 names the function by its first body form, 1 by its defining list.
+      const location *at = locate(k.list);
+      if (at) {
+        program_rec &p = *_programs[at->program];
+        const auto &by = k.n == 0 ? p.function_by_body : p.function_by_form;
+        if (const auto it = by.find(at->list); it != by.end()) {
+          p.function_hits[it->second] += n;
+          if (context != 0)
+            p.in(context).functions[it->second] += n;
+          return;
+        }
+      }
+      _unmapped += n;
+    });
   });
   shard.clear();
 }
@@ -576,39 +614,73 @@ coverage_registry::program_counts coverage_registry::counts(std::size_t program)
 }
 
 void coverage_registry::collect(coverage_file &out) const {
-  std::vector<coverage_record> &layer = out.layers["dsl"]; // measured, whatever ran
-  std::map<coverage_record_key, std::map<std::string, std::uint64_t>> records;
+  using records = std::map<coverage_record_key, std::map<std::string, std::uint64_t>>;
   std::vector<coverage_key> keys;
-  const auto add = [&](const program_rec &p, std::uint32_t list, const char *kind,
-                       const std::string &counter, std::uint64_t n) {
-    keys.clear();
-    keys_locked(p, list, keys);
-    for (const coverage_key &k : keys)
-      if (k.line != 0)
-        records[{k.file, k.line, k.column, kind ? kind : to_string(k.kind), k.shared}][counter] +=
-            n;
+  // A program's counts (its totals, or one context's part of them) as records.
+  const auto add_program = [&](records &to, const program_rec &p,
+                               const std::vector<std::uint64_t> &forms,
+                               const std::vector<std::uint64_t> &arms,
+                               const std::vector<std::uint64_t> &functions) {
+    const auto add = [&](std::uint32_t list, const char *kind, const std::string &counter,
+                         std::uint64_t n) {
+      keys.clear();
+      keys_locked(p, list, keys);
+      for (const coverage_key &k : keys)
+        if (k.line != 0)
+          to[{k.file, k.line, k.column, kind ? kind : to_string(k.kind), k.shared}][counter] += n;
+    };
+    for (std::uint32_t i = 0; i < p.lists.size(); ++i) {
+      const program_rec::list_rec &r = p.lists[i];
+      if (const std::uint64_t n = forms[i];
+          n != 0 && (r.cls.kind == list_kind::code || r.cls.kind == list_kind::macro_template))
+        add(i, nullptr, "hits", n);
+      if (r.arm_base != npos)
+        for (std::uint32_t arm = 0; arm < r.cls.arms; ++arm)
+          if (const std::uint64_t n = arms[r.arm_base + arm])
+            add(i, "branch", std::to_string(arm), n);
+    }
+    for (std::size_t f = 0; f < p.functions.size(); ++f)
+      if (const std::uint64_t n = functions[f]; n != 0 && p.functions[f].form < p.lists.size())
+        add(p.functions[f].form, "function", "calls", n);
   };
+  const auto put = [](std::vector<coverage_record> &layer, records &from) {
+    layer.reserve(layer.size() + from.size());
+    for (auto &[k, c] : from)
+      layer.push_back({k, std::move(c)});
+  };
+
+  std::vector<coverage_record> &layer = out.layers["dsl"]; // measured, whatever ran
+  records total;
+  std::map<std::uint32_t, records> by_context;
   std::lock_guard<std::mutex> lock(_mutex);
   for (const auto &rec : _programs) {
     const program_rec &p = *rec;
-    for (std::uint32_t i = 0; i < p.lists.size(); ++i) {
-      const program_rec::list_rec &r = p.lists[i];
-      if (const std::uint64_t n = p.form_hits[i];
-          n != 0 && (r.cls.kind == list_kind::code || r.cls.kind == list_kind::macro_template))
-        add(p, i, nullptr, "hits", n);
-      if (r.arm_base != npos)
-        for (std::uint32_t arm = 0; arm < r.cls.arms; ++arm)
-          if (const std::uint64_t n = p.arm_hits[r.arm_base + arm])
-            add(p, i, "branch", std::to_string(arm), n);
-    }
-    for (std::size_t f = 0; f < p.functions.size(); ++f)
-      if (const std::uint64_t n = p.function_hits[f];
-          n != 0 && p.functions[f].form < p.lists.size())
-        add(p, p.functions[f].form, "function", "calls", n);
+    add_program(total, p, p.form_hits, p.arm_hits, p.function_hits);
+    for (const auto &[context, h] : p.contexts)
+      add_program(by_context[context], p, h.forms, h.arms, h.functions);
   }
-  layer.reserve(layer.size() + records.size());
-  for (auto &[k, c] : records)
-    layer.push_back({k, std::move(c)});
+  put(layer, total);
+  for (auto &[context, r] : by_context) {
+    if (r.empty() || context == 0 || context > _contexts.size())
+      continue;
+    const context_info &c = _contexts[context - 1];
+    put(out.tests[{c.file, c.name}]["dsl"], r);
+  }
+}
+
+std::uint32_t coverage_registry::add_context(const std::string &file, const std::string &name) {
+  std::lock_guard<std::mutex> lock(_mutex);
+  const context_info c{file, name};
+  for (std::size_t i = 0; i < _contexts.size(); ++i)
+    if (_contexts[i] == c)
+      return static_cast<std::uint32_t>(i + 1);
+  _contexts.push_back(c);
+  return static_cast<std::uint32_t>(_contexts.size());
+}
+
+coverage_registry::context_info coverage_registry::context_of(std::uint32_t id) const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  return id != 0 && id <= _contexts.size() ? _contexts[id - 1] : context_info{};
 }
 
 void coverage_registry::reset() {

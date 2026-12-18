@@ -4,13 +4,15 @@
 // (ACV-2): each form, arm and function that ran, where it is written; nothing is written
 // without them; a mounted document counts as itself; shards add up in any order; and `ari coverage
 // report` turns them into lcov and a summary, pinned by ari_coverage/runtime.golden
-// (CVC_UPDATE_GOLDEN=1 rewrites it). The fixture is src/cvc/tests/ari_coverage/runtime.ari. The ari
-// binary is run as a launcher would.
+// (CVC_UPDATE_GOLDEN=1 rewrites it). ACV-8: what each of the document's tests ran is that test's
+// too, and the report gives it an lcov record of its own (TN:). The fixture is
+// src/cvc/tests/ari_coverage/runtime.ari. The ari binary is run as a launcher would.
 
 #include "ari_run.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/doc_coverage.h>
 #include <cvc/state/state_exec/coverage_file.h>
@@ -18,10 +20,16 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h> // WIFEXITED
+#endif
 
 namespace fs = std::filesystem;
 namespace se = cvc::state_exec;
@@ -145,6 +153,98 @@ std::string hits(const std::string &lcov) {
     out << l << '\n';
   }
   return out.str();
+}
+
+// ACV-8: lcov with each file's records under every test name added up into one, under the first's
+// test name, as lcov adds them: the totals. The first record of a file (what ran outside every
+// test) names everything in its order; a test's only what the test ran.
+std::string merged(const std::string &lcov) {
+  struct file {
+    std::string tn;
+    std::vector<std::pair<std::string, std::string>> fns; // FN: line, name
+    std::map<std::string, std::uint64_t> calls;           // FNDA by name
+    std::vector<std::string> arms;                        // BRDA "line,block,arm", in order
+    std::map<std::string, std::string> taken;             // ... its count, or "-"
+    std::map<std::uint32_t, std::uint64_t> lines;         // DA
+  };
+  std::vector<std::string> order;
+  std::map<std::string, file> files;
+  std::istringstream in(lcov);
+  std::string tn;
+  file *f = nullptr;
+  for (std::string l; std::getline(in, l);) {
+    const std::size_t colon = l.find(':');
+    const std::string tag = l.substr(0, colon),
+                      v = colon == std::string::npos ? "" : l.substr(colon + 1);
+    const std::size_t comma = v.rfind(',');
+    if (tag == "TN") {
+      tn = v;
+    } else if (tag == "SF") {
+      const auto [it, fresh] = files.try_emplace(v);
+      if (fresh) {
+        order.push_back(v);
+        it->second.tn = tn;
+      }
+      f = &it->second;
+    } else if (f && tag == "FN") {
+      const std::string name = v.substr(v.find(',') + 1);
+      if (!f->calls.count(name))
+        f->fns.emplace_back(v.substr(0, v.find(',')), name);
+      f->calls[name] += 0;
+    } else if (f && tag == "FNDA") {
+      f->calls[v.substr(v.find(',') + 1)] += std::stoull(v.substr(0, v.find(',')));
+    } else if (f && tag == "BRDA") {
+      const std::string key = v.substr(0, comma), n = v.substr(comma + 1);
+      const auto [it, fresh] = f->taken.try_emplace(key, n);
+      if (fresh)
+        f->arms.push_back(key);
+      else if (n != "-")
+        it->second =
+            it->second == "-" ? n : std::to_string(std::stoull(it->second) + std::stoull(n));
+    } else if (f && tag == "DA") {
+      f->lines[static_cast<std::uint32_t>(std::stoul(v.substr(0, comma)))] +=
+          std::stoull(v.substr(comma + 1));
+    }
+  }
+  std::ostringstream out;
+  for (const std::string &name : order) {
+    const file &x = files[name];
+    out << "TN:" << x.tn << "\nSF:" << name << '\n';
+    std::size_t fnh = 0, brh = 0, lh = 0;
+    for (const auto &[line, fn] : x.fns)
+      out << "FN:" << line << ',' << fn << '\n';
+    for (const auto &[line, fn] : x.fns) {
+      out << "FNDA:" << x.calls.at(fn) << ',' << fn << '\n';
+      fnh += x.calls.at(fn) > 0 ? 1 : 0;
+    }
+    out << "FNF:" << x.fns.size() << "\nFNH:" << fnh << '\n';
+    for (const std::string &arm : x.arms) {
+      const std::string &n = x.taken.at(arm);
+      out << "BRDA:" << arm << ',' << n << '\n';
+      brh += n != "-" && n != "0" ? 1 : 0;
+    }
+    out << "BRF:" << x.arms.size() << "\nBRH:" << brh << '\n';
+    for (const auto &[line, n] : x.lines) {
+      out << "DA:" << line << ',' << n << '\n';
+      lh += n > 0 ? 1 : 0;
+    }
+    out << "LF:" << x.lines.size() << "\nLH:" << lh << "\nend_of_record\n";
+  }
+  return out.str();
+}
+
+// ACV-8: lcov's records by test name, each file's in one string.
+std::map<std::string, std::string> records_by_test(const std::string &lcov) {
+  std::map<std::string, std::string> out;
+  std::istringstream in(lcov);
+  std::string tn;
+  for (std::string l; std::getline(in, l);) {
+    if (l.rfind("TN:", 0) == 0)
+      tn = l.substr(3);
+    else
+      out[tn] += l + '\n';
+  }
+  return out;
 }
 
 } // namespace
@@ -286,14 +386,128 @@ TEST(AriCoverage, TheReportMatchesItsGolden) {
   for (std::string l; std::getline(lines, l);)
     if (l.rfind("| runtime.ari |", 0) == 0)
       row = l;
-  const std::string got = "# lcov, each count read as hit or not\n" + hits(read_text(lcov)) +
-                          "# the summary's line\n" + row + "\n";
+  // Its records added up as lcov adds them: a record per test (ACV-8) changes no total.
+  const std::string got = "# lcov, each count read as hit or not\n" +
+                          hits(merged(read_text(lcov))) + "# the summary's line\n" + row + "\n";
   const fs::path golden = kFixtures / "runtime.golden";
   if (const char *update = std::getenv("CVC_UPDATE_GOLDEN"); update && *update == '1') {
     std::ofstream(golden, std::ios::binary) << got;
     GTEST_SKIP() << "wrote " << golden.string();
   }
   EXPECT_EQ(got, read_text(golden)) << "CVC_UPDATE_GOLDEN=1 rewrites " << golden.string();
+}
+
+// ACV-8: each of the document's tests has an lcov record of its own (TN: <document>__<test>), with
+// what ran while it ran: the function a test calls, the arm it took, the test's own program; and
+// the record of what ran outside every test has the rest, at 0 what only a test ran.
+TEST(AriCoverage, EachTestHasItsOwnRecord) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path shards = dir.path / "shards";
+  run_fixture(shards);
+  const se::coverage_sum sum = read_sum(shards);
+  std::set<std::string> names;
+  for (const auto &[key, layers] : sum.tests()) {
+    names.insert(key.name);
+    EXPECT_EQ(fs::path(key.file).filename().string(), "runtime.ari") << key.file;
+  }
+  EXPECT_EQ(names, (std::set<std::string>{"raises", "shows", "signs"}));
+
+  const fs::path cb = dir.write("code_base.txt", "gate fixture runtime.ari\n");
+  const fs::path lcov = dir.path / "out.info", md = dir.path / "out.md";
+  const AriRun r = ari("coverage report --code-base " + quoted(cb) + " --root " +
+                       quoted(kFixtures) + " --shards " + quoted(shards) + " --lcov " +
+                       quoted(lcov) + " --summary " + quoted(md) + " --test-name runtime");
+  ASSERT_EQ(r.status, 0) << r.output;
+  EXPECT_NE(read_text(md).find("Tests: 3, each its own lcov test (TN:)."), std::string::npos)
+      << read_text(md);
+  const std::map<std::string, std::string> by = records_by_test(read_text(lcov));
+  ASSERT_EQ(by.size(), 4u) << read_text(lcov);
+  const std::string &rest = by.at("runtime"), &signs = by.at("runtime_ari__signs"),
+                    &shows = by.at("runtime_ari__shows"), &raises = by.at("runtime_ari__raises");
+  const auto has = [](const std::string &record, const std::string &line) {
+    return record.find(line + '\n') != std::string::npos;
+  };
+  // What ran outside every test: init:, the definitions; each test's program ran in it alone.
+  EXPECT_TRUE(has(rest, "FNDA:1,init")) << rest;
+  EXPECT_TRUE(has(rest, "FNDA:0,tests.signs")) << rest;
+  EXPECT_TRUE(has(rest, "FNDA:0,sign")) << rest;
+  EXPECT_TRUE(has(rest, "FNDA:0,never-called")) << rest;
+  EXPECT_TRUE(has(rest, "DA:11,0")) << "never-called's body: in no record but this one";
+  // signs: its program, the function it calls and the arm that function took.
+  EXPECT_TRUE(has(signs, "FNDA:1,tests.signs")) << signs;
+  EXPECT_TRUE(has(signs, "FNDA:1,sign")) << signs;
+  EXPECT_TRUE(has(signs, "BRDA:9,2,0,1")) << signs;
+  EXPECT_TRUE(has(signs, "BRDA:9,2,1,0")) << signs;
+  EXPECT_TRUE(has(signs, "DA:28,1")) << signs;
+  EXPECT_TRUE(has(signs, "DA:9,1")) << signs;
+  EXPECT_FALSE(has(signs, "FN:24,root[0].children[3].on")) << "it ran no handler";
+  // The other two: their own programs, and not sign.
+  EXPECT_TRUE(has(shows, "FNDA:1,tests.shows")) << shows;
+  EXPECT_TRUE(has(raises, "FNDA:1,tests.raises")) << raises;
+  for (const std::string *t : {&signs, &shows, &raises}) {
+    EXPECT_EQ(t->find("never-called"), std::string::npos) << *t;
+    EXPECT_EQ(t->find("DA:11,"), std::string::npos) << *t;
+    // Only what the test ran: no line or function at 0.
+    std::istringstream lines(*t);
+    for (std::string l; std::getline(lines, l);) {
+      if (l.rfind("DA:", 0) == 0)
+        EXPECT_NE(l.substr(l.rfind(',')), ",0") << l;
+      EXPECT_NE(l.rfind("FNDA:0,", 0), 0u) << l;
+    }
+  }
+  EXPECT_EQ(shows.find(",sign\n"), std::string::npos) << shows;
+  EXPECT_EQ(raises.find(",sign\n"), std::string::npos) << raises;
+}
+
+// ACV-8: lcov reads the per-test records and adds them up to the report's own figures (the
+// golden's 19 of 22 lines, 4 of 6 branches), and genhtml lists each line's tests. Where lcov and
+// genhtml are installed (CI's coverage lane names them by LCOV_PREFIX); not on Windows.
+TEST(AriCoverage, LcovAddsTheTestsRecordsUp) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "lcov and genhtml are checked on Linux";
+#else
+  REQUIRE_ARI();
+  const auto shell = [](const std::string &cmd) {
+    AriRun r;
+    FILE *fp = popen((cmd + " 2>&1").c_str(), "r");
+    if (!fp)
+      return r;
+    char buf[4096];
+    while (std::fgets(buf, sizeof buf, fp))
+      r.output += buf;
+    const int status = pclose(fp);
+    r.status = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return r;
+  };
+  std::string bin;
+  if (const char *prefix = std::getenv("LCOV_PREFIX"); prefix && *prefix)
+    bin = (fs::path(prefix) / "bin").string() + "/";
+  const std::string lcov_tool = "\"" + bin + "lcov\"", genhtml = "\"" + bin + "genhtml\"";
+  if (shell(lcov_tool + " --version").status != 0 || shell(genhtml + " --version").status != 0)
+    GTEST_SKIP() << "lcov or genhtml is not installed";
+  TempDir dir;
+  const fs::path shards = dir.path / "shards";
+  run_fixture(shards);
+  const fs::path cb = dir.write("code_base.txt", "gate fixture runtime.ari\n");
+  const fs::path lcov = dir.path / "out.info";
+  const AriRun r =
+      ari("coverage report --code-base " + quoted(cb) + " --root " + quoted(kFixtures) +
+          " --shards " + quoted(shards) + " --lcov " + quoted(lcov) + " --test-name runtime");
+  ASSERT_EQ(r.status, 0) << r.output;
+  ASSERT_EQ(records_by_test(read_text(lcov)).size(), 4u) << read_text(lcov);
+  const AriRun summary =
+      shell(lcov_tool + " --summary " + quoted(lcov) + " --rc branch_coverage=1");
+  EXPECT_EQ(summary.status, 0) << summary.output;
+  EXPECT_NE(summary.output.find("(19 of 22 lines)"), std::string::npos) << summary.output;
+  EXPECT_NE(summary.output.find("(4 of 6 branches)"), std::string::npos) << summary.output;
+  // genhtml reads the sources by the lcov's SF: paths, relative to the root.
+  const AriRun html = shell("cd " + quoted(kFixtures) + " && " + genhtml +
+                            " --quiet --branch-coverage --show-details -o " +
+                            quoted(dir.path / "html") + " " + quoted(lcov));
+  EXPECT_EQ(html.status, 0) << html.output;
+  EXPECT_TRUE(fs::exists(dir.path / "html" / "index.html")) << html.output;
+#endif
 }
 
 TEST(AriCoverage, ReportUsage) {

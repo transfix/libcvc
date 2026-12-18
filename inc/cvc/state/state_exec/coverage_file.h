@@ -20,6 +20,12 @@
  *
  * A record credited through program text that is written in more than one place (ACV-D3) is
  * `shared`; a strict report leaves such counts out.
+ *
+ * ACV-8: a shard may also say which test counted what. Its `tests` hold, for each document test
+ * that ran (its document's file and its name), the records of the counts made while it ran, in
+ * the same layers. Every such count is in the shard's layers too: the tests break the totals down,
+ * and a reader that knows nothing of them reads the same totals. A shard with no tests has no
+ * `tests` member.
  */
 #ifndef CVC_STATE_EXEC_COVERAGE_FILE_H
 #define CVC_STATE_EXEC_COVERAGE_FILE_H
@@ -56,6 +62,18 @@ struct coverage_record {
   std::map<std::string, std::uint64_t> counts;
 };
 
+/// A test a shard counted on its own (ACV-8): a document test, by its document's file (named as
+/// the records name files) and its name.
+struct coverage_test_key {
+  std::string file;
+  std::string name;
+  auto operator<=>(const coverage_test_key &) const = default;
+  bool operator==(const coverage_test_key &) const = default;
+};
+
+/// Records by layer name.
+using coverage_layers = std::map<std::string, std::vector<coverage_record>>;
+
 /// One shard: what one app (or one `cvc exec` run) in one OS process counted.
 struct coverage_file {
   std::string host;            ///< the program that wrote it: ari, arigl, ari-sandbox, ...
@@ -65,7 +83,9 @@ struct coverage_file {
   std::uint64_t unmapped = 0;  ///< DSL hits on lists no program registered (coverage_registry)
   std::uint64_t anonymous = 0; ///< DSL hits on programs with no origin
   /// The layers it measured, each a list of records. A layer it did not measure is absent.
-  std::map<std::string, std::vector<coverage_record>> layers;
+  coverage_layers layers;
+  /// ACV-8: the part of those counts made while each test ran (see the file comment).
+  std::map<coverage_test_key, coverage_layers> tests;
 };
 
 /// `f` as JSON: its records sorted by key, so the same counts give the same text.
@@ -87,6 +107,7 @@ class coverage_sum {
 public:
   using counters = std::map<std::string, std::uint64_t>;
   using layer = std::map<coverage_record_key, counters>;
+  using layers = std::map<std::string, layer>;
 
   void add(const coverage_file &f);
 
@@ -102,6 +123,8 @@ public:
   /// One counter of one key (0 when it was never counted).
   std::uint64_t count(const std::string &layer_name, const coverage_record_key &key,
                       const std::string &counter) const;
+  /// ACV-8: each test's part of the sum, by layer (coverage_file::tests, added up the same way).
+  const std::map<coverage_test_key, layers> &tests() const { return _tests; }
   /// The sum as one shard (host "sum", pid 0), for a report to keep.
   coverage_file as_file() const;
 
@@ -111,7 +134,8 @@ private:
   std::size_t _shards = 0;
   std::uint64_t _unmapped = 0, _anonymous = 0;
   std::map<std::string, std::size_t> _hosts;
-  std::map<std::string, layer> _layers;
+  layers _layers;
+  std::map<coverage_test_key, layers> _tests;
   layer _none; // what get() gives for a layer no shard measured: always empty
 };
 

@@ -3,12 +3,14 @@
 // run by run; the registry's counts as a shard's `dsl` layer (collect); and the static model of
 // DSL text with the layer's counts as lcov's lines, branches and functions.
 
+#include <atomic>
 #include <cstdint>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/coverage_file.h>
 #include <cvc/state/state_exec/coverage_report.h>
 #include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/types.h>
 #include <gtest/gtest.h>
@@ -70,10 +72,10 @@ se::value_t run_covered(se::coverage_registry &reg, const std::string &src,
 }
 
 // The `dsl` layer's records as "kind line:column counter=n ...", in key order.
-std::vector<std::string> records(const se::coverage_file &f) {
+std::vector<std::string> records(const se::coverage_layers &layers) {
   std::vector<std::string> out;
-  const auto it = f.layers.find("dsl");
-  if (it == f.layers.end())
+  const auto it = layers.find("dsl");
+  if (it == layers.end())
     return out;
   for (const se::coverage_record &r : it->second) {
     std::string s =
@@ -84,6 +86,7 @@ std::vector<std::string> records(const se::coverage_file &f) {
   }
   return out;
 }
+std::vector<std::string> records(const se::coverage_file &f) { return records(f.layers); }
 
 } // namespace
 
@@ -280,4 +283,104 @@ TEST(StateExecCoverageReport, AShardKeepsTheListsItCountedUntilItMerges) {
   EXPECT_GT(evaluated.kept(), 0u);
   reg.merge(evaluated);
   EXPECT_EQ(evaluated.kept(), 0u);
+}
+
+// ACV-8: a shard that follows a registry's context (a scheduler's does) counts each hit in the
+// context in force as it counts it. collect() gives the totals as before, and each context's part
+// of them as that context's test; what ran in no context is in the totals alone.
+TEST(StateExecCoverageReport, EachHitGoesToTheContextInForce) {
+  se::coverage_registry reg;
+  const std::string def = "(defun f (x)\n  (if (> x 0) 1 2))";
+  reg.add_text(def, reg.add_origin({"s.sx", 1, 1, se::source_style::none, ""}));
+  const std::uint32_t pos = reg.add_context("/d/doc.ari", "positive");
+  const std::uint32_t neg = reg.add_context("/d/doc.ari", "negative");
+  EXPECT_EQ(reg.add_context("/d/doc.ari", "positive"), pos) << "the same pair, the same id";
+  EXPECT_NE(pos, neg);
+  EXPECT_EQ(reg.context_of(neg), (se::coverage_registry::context_info{"/d/doc.ari", "negative"}));
+  EXPECT_EQ(reg.context_of(0), se::coverage_registry::context_info{});
+  EXPECT_EQ(reg.context(), 0u);
+
+  se::scheduler sched;
+  sched.set_coverage(&reg);
+  se::execute_options eo; // one environment, so the calls find f
+  eo.env = se::environment::extend(se::builtins::make_default_environment());
+  const auto run = [&sched, &eo](const std::string &src) {
+    sched.execute(src, eo);
+    sched.run();
+  };
+  run(def); // in no context
+  reg.set_context(pos);
+  run("(f 1)");
+  run("(f 2)");
+  reg.set_context(neg);
+  run("(f -1)");
+  reg.set_context(0);
+  run("(f 3)");
+  sched.merge_coverage();
+
+  se::coverage_file f;
+  reg.collect(f);
+  EXPECT_EQ(records(f), (std::vector<std::string>{
+                            "code 1:1 hits=1",
+                            "function 1:1 calls=4",
+                            "branch 2:3 0=3 1=1",
+                            "code 2:3 hits=4",
+                            "code 2:7 hits=4",
+                        }));
+  ASSERT_EQ(f.tests.size(), 2u);
+  EXPECT_EQ(records(f.tests[{"/d/doc.ari", "positive"}]), (std::vector<std::string>{
+                                                              "function 1:1 calls=2",
+                                                              "branch 2:3 0=2",
+                                                              "code 2:3 hits=2",
+                                                              "code 2:7 hits=2",
+                                                          }));
+  EXPECT_EQ(records(f.tests[{"/d/doc.ari", "negative"}]), (std::vector<std::string>{
+                                                              "function 1:1 calls=1",
+                                                              "branch 2:3 1=1",
+                                                              "code 2:3 hits=1",
+                                                              "code 2:7 hits=1",
+                                                          }));
+
+  // A shard that follows nothing counts every hit in no context; a reset keeps the contexts.
+  se::coverage_shard alone;
+  alone.form(static_cast<const void *>(&f));
+  reg.set_context(pos);
+  alone.form(static_cast<const void *>(&f));
+  std::size_t contexts = 0;
+  alone.for_each_context([&](std::uint32_t c, const se::coverage_shard::tables &t) {
+    ++contexts;
+    EXPECT_EQ(c, 0u);
+    EXPECT_EQ(t.forms.get(&f), 2u);
+  });
+  EXPECT_EQ(contexts, 1u);
+  reg.set_context(0);
+  reg.reset();
+  EXPECT_EQ(reg.add_context("/d/doc.ari", "negative"), neg);
+}
+
+// A shard switching back and forth keeps one table set per context, and empties them all at
+// merge.
+TEST(StateExecCoverageReport, AShardKeepsOneTableSetPerContext) {
+  std::atomic<std::uint32_t> context{0};
+  se::coverage_shard shard;
+  shard.follow(&context);
+  int a = 0, b = 0;
+  shard.form(static_cast<const void *>(&a));
+  context = 2;
+  shard.form(static_cast<const void *>(&a));
+  shard.form(static_cast<const void *>(&b));
+  context = 0;
+  shard.form(static_cast<const void *>(&b));
+  context = 2;
+  shard.form(static_cast<const void *>(&b));
+  std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> got;
+  shard.for_each_context([&](std::uint32_t c, const se::coverage_shard::tables &t) {
+    EXPECT_EQ(got.count(c), 0u) << "context " << c << " twice";
+    got[c] = {t.forms.get(&a), t.forms.get(&b)};
+  });
+  EXPECT_EQ(got, (std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>{{0, {1, 1}},
+                                                                                   {2, {1, 2}}}));
+  EXPECT_FALSE(shard.empty());
+  shard.clear();
+  EXPECT_TRUE(shard.empty());
 }

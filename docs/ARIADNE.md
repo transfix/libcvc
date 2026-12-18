@@ -12597,6 +12597,19 @@ report` is the same command as `ari coverage report`, for a tree with `cvc` and 
 `src/cvc-cli/cvc_coverage_test.cpp` covers it, with `lcov --summary` and `genhtml` reading the
 output where they are installed (CI's coverage lane).
 
+Each document test is a context of its own (ACV-8). While `ari test` (or `arigl test`) runs a
+`tests:` case, from the frame its program starts in to the one it ends in, every lane's DSL hits
+and the runtime layer's counts are credited to that test as well as to the totals. The shard keeps
+each test's part in its `tests` list (the document's file, the test's name and the same layers),
+and a shard with no tests has no such list. The report then gives each file one lcov record under
+`--test-name` for what ran outside every test, with every line, branch and function (at 0 what
+nothing else ran), and one more per test that ran any of it, under `TN:<document>__<test>` (each
+character but `[A-Za-z0-9_]` as `_`), with what that test ran alone. lcov adds a file's records
+up, so every figure is as without tests, and `genhtml --show-details` lists the tests that ran each
+line. A hit on another thread near the moment a test starts or ends can land on either side of
+it. A sandboxed application's own process knows no tests, so what it runs is credited outside
+them.
+
 In libcvc's CI, `package-linux / libcvc-release` runs its tests with `CVC_ARI_COVERAGE` set
 (the heavy suites of a push run aside). `tools/ari_coverage/ci_lane.sh report` then writes the
 strict report, genhtml's pages (artifact `ari-coverage-html`) and the summary into the job's
