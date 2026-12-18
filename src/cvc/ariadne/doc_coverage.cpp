@@ -8,9 +8,9 @@
 #include <cstdlib>
 #include <cvc/ariadne/doc_coverage.h>
 #include <cvc/core/app.h>
-#include <cvc/core/config.h>  // CVC_VERSION_STRING, the shard's version
 #include <cvc/core/process.h> // self_path: the shard's host
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/coverage_report.h> // dsl_shard
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -450,14 +450,10 @@ void doc_coverage::collect(se::coverage_file &out) const {
 }
 
 se::coverage_file coverage_tables::shard() const {
-  se::coverage_file f;
-  f.host = host;
-  f.pid = se::current_pid();
-  f.version = CVC_VERSION_STRING;
-  f.unmapped = dsl.unmapped();
-  f.anonymous = dsl.anonymous_hits() + doc.anonymous();
+  // The DSL layer (what the schedulers bound to it ran, merged so far), then the document's.
+  se::coverage_file f = se::dsl_shard(dsl, host);
+  f.anonymous += doc.anonymous();
   doc.collect(f);
-  dsl.collect(f); // the DSL layer: what the schedulers bound to it ran, merged so far
   return f;
 }
 

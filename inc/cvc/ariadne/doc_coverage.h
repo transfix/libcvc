@@ -369,7 +369,8 @@ bool glob_match(std::string_view glob, std::string_view path);
 /// The area `relative` belongs to (its index in `cb.areas`), or -1.
 int code_base_area(const code_base &cb, std::string_view relative);
 /// Each area's files under `root`, relative to it and '/'-separated, sorted: `extension`'s files
-/// (".ari") found by walking `root`, each in the area code_base_area gives it.
+/// (".ari", or ".sx" for state_exec scripts) found by walking `root`, each in the area
+/// code_base_area gives it.
 std::vector<std::vector<std::string>> code_base_files(const code_base &cb, const std::string &root,
                                                       const std::string &extension = ".ari");
 
@@ -425,6 +426,12 @@ struct coverage_report_result {
 coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
                                        const cvc::state_exec::coverage_sum &sum,
                                        const report_options &opts);
+
+/// `<program> coverage report ...`: `ari coverage` and `cvc coverage` (ACV-3), with `args` the
+/// arguments after `coverage`. The shards in a directory added up over a code base's .ari
+/// documents and .sx scripts (coverage_report), written as lcov and a Markdown summary. Exits 0,
+/// 1 when it failed, 2 for a bad command line.
+int coverage_command(const std::vector<std::string> &args, const std::string &program);
 
 } // namespace cvc::ariadne
 

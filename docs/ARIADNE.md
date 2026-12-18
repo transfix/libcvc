@@ -12588,6 +12588,15 @@ functions and programs by area and by file. Until a shard has the DSL layer, a D
 uncovered. `--map` rewrites the files the shards name (an installed path to the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
 cover it.
 
+State_exec scripts are measured the same way (ACV-3). `cvc exec -f SCRIPT.sx --coverage DIR`, or
+`cvc exec` with `CVC_ARI_COVERAGE=DIR`, writes a shard of host `cvc` with the `dsl` layer alone,
+each form keyed where the script has it (an `-e` expression is anonymous). The report takes a code
+base's `.sx` files beside its `.ari` files, each parsed whole as `cvc exec` parses it, so a script
+no run ran counts at 0 %; such a file has DSL lines, branches and functions only. `cvc coverage
+report` is the same command as `ari coverage report`, for a tree with `cvc` and no `ari`.
+`src/cvc-cli/cvc_coverage_test.cpp` covers it, with `lcov --summary` and `genhtml` reading the
+output where they are installed (CI's coverage lane).
+
 In libcvc's CI, `package-linux / libcvc-release` runs its tests with `CVC_ARI_COVERAGE` set
 (the heavy suites of a push run aside). `tools/ari_coverage/ci_lane.sh report` then writes the
 strict report, genhtml's pages (artifact `ari-coverage-html`) and the summary into the job's

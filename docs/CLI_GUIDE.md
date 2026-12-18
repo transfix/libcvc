@@ -505,6 +505,22 @@ cvc exec -e '(+ 1 2)' --max-time 5.0
 cvc exec -e '(+ 1 2)' --name my-computation
 ```
 
+### Coverage
+
+```bash
+# Count which forms, decision arms and functions a script ran: one shard per run
+cvc exec -f pipeline.sx --coverage cov/
+CVC_ARI_COVERAGE=cov/ cvc exec -f pipeline.sx    # the same, from the environment
+
+# Add the shards up over a code base, scripts never run included at 0 %
+echo 'gate scripts scripts/**/*.sx' > code_base.txt
+cvc coverage report --code-base code_base.txt --shards cov/ --lcov cov.info --summary cov.md
+```
+
+The shards are the `ari-coverage/1` files Ariadne's hosts write, and `cvc coverage report` is
+`ari coverage report`; [ARIADNE.md](ARIADNE.md) ("Document coverage") has the format and the
+report's rules.
+
 ### Process Listing
 
 ```bash

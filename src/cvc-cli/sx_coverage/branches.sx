@@ -1,0 +1,8 @@
+; ACV-3's fixture (src/cvc-cli/cvc_coverage_test.cpp, `cvc exec --coverage`): a function called
+; twice whose decision takes one arm and never the other, and a function nothing calls.
+(defun sign (x)
+  (if (> x 0) "positive" "not positive"))
+(defun unused ()
+  (set never 1))
+(sign 1)
+(sign 2)
