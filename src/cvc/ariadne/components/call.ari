@@ -1,0 +1,523 @@
+# call.ari — a call's windows and the functions that drive them (docs/roadmap/ARIADNE_CALLS.md §5,
+# CR4): the incoming-call dialog and the call window, shared by every app that makes calls. It knows
+# nothing of how a call is rung: the app that rang does the signalling and hands the component a
+# relay URL, a call token and the call's keys, and acts on what the dialog chose.
+#
+# Import the file for its units and functions:
+#   call_incoming   who is calling, a guest badge, the group's name, a warning the app sets, Accept
+#                   with audio, Accept with video (when the call is a video call), Decline
+#       args: id (incoming), title (Incoming call)
+#   call_window     a tile for each member, 1 to 8 (their camera, or their name, green and marked
+#                   "talking" while they talk),
+#                   Mute, Camera, Hang up, and the call's safety code on demand
+#       args: id (call), title (Call)
+#   call_tile       one member's tile, not a window: call_window includes it once per member
+#       args: id (call), i (0), w (320), h (240): the state's id, the tile's index (a repeat's
+#       {i}, passed on), and the camera's box
+#
+# And call, from on_tick:
+#   (call-incoming-step ID)   the dialog's ring and its lines, while ID.open is "1"
+#   (call-step ID)            the call: its media once joined, its state, its tiles
+# (call-step is kept cheap, as it runs inside on_tick's step budget, 5000 by default: about 2300 a
+# tick in a call of eight, which looks again at two tiles a tick, in turn.)
+# with (call-join ID URL TOKEN OPTS) to join and (call-leave ID) to hang up (the window's Hang up
+# calls it). OPTS: media ("audio" or "video"), keys (the call key set's JSON, as fetched) and
+# issuer (its issuer's URL). A call is joined only end-to-end encrypted: with no keys or no issuer
+# it ends at once, with the reason.
+#
+# What they read and write, under the document's prefix:
+#   ID.open, ID.from, ID.guest, ID.video,   the incoming call, written by the app: "1" shows the
+#   ID.group, ID.warn                       dialog; who calls; "1" for a guest; "1" for a video call;
+#                                           the group's name ("" for a call with one person); a
+#                                           warning to show before accepting ("" none)
+#   ID.ring                                 "0": the app mutes the ring
+#   ID.choice                               audio, video or decline: what the dialog chose (it closes)
+#   ID.line, ID.ringing, ID.shown           the dialog's line; "1" while it rings; "1" while it is
+#                                           open (opened again, the last choice goes)
+#   ID.state, ID.reason                     connecting, live or ended, and why it ended
+#   ID.status                               the window's state line
+#   ID.h                                    the call's link (relay-open's handle)
+#   ID.media                                audio or video, as joined
+#   ID.sends                                "1" where this host sends media (it has audio)
+#   ID.mic, ID.cam, ID.mic_on, ID.cam_on    the streams sent, and whether each is on
+#   ID.e2ee, ID.code, ID.code_n             the link's call.e2ee, the safety code and its devices
+#   ID.code_open, ID.code_seen,             the code shown; the one last shown; "1" when it differs
+#   ID.code_changed                         from it
+#   ID.n, ID.layout, ID.more,               the tiles: how many (you first, then the others in pid
+#   ID.tile.<i>.{pid, name, note, cam,      order), their layout (1, 2, 4, 6 or 8), the members past
+#   talking}                                eight; each tile's member, its name from the member's
+#                                           verified token, a note (guest, not verified), its camera
+#                                           token ("" off), and whether they talk
+#
+# A document using them lists what it calls, the media verbs optional (a host without them, ari in
+# a terminal, joins the call without sending media and shows who is in it, who talks and the safety
+# code):
+#     requires: [relay-open, relay-close, room-roster,
+#                {name: stream-open, optional: true}, {name: stream-close, optional: true},
+#                {name: stream-capture-audio, optional: true},
+#                {name: stream-capture-camera, optional: true},
+#                {name: stream-set-muted, optional: true}, {name: stream_view, optional: true},
+#                {name: audio-tone, optional: true}, {name: audio-tone-stop, optional: true}]
+#     import: cvc://components/call.ari
+#     windows:
+#       - include: call_incoming
+#       - include: call_window
+#     on_tick: (begin (call-incoming-step "incoming") (call-step "call"))
+# and, when the dialog's choice is audio or video, joins:
+#     (call-join "call" url token (dict "media" choice "keys" keys "issuer" issuer))
+
+units:
+  call_incoming:
+    args: { id: incoming, title: Incoming call }
+    window: "{title}"
+    id: "{id}_window"
+    visible_when: (= (state-get "{id}.open") "1")
+    pos: [240, 160]
+    size: [420, 230]
+    closable: false
+    children:
+      - text: ""
+        bind: "{id}.line"
+      - text: "guest"
+        color: [1.0, 0.8, 0.3]
+        visible_when: (= (state-get "{id}.guest") "1")
+      - text: ""
+        bind: "{id}.warn"
+        color: [1.0, 0.4, 0.4]
+        visible_when: (and (state-exists "{id}.warn") (!= (state-get "{id}.warn") ""))
+      - separator
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - type: button
+            label: "Accept with audio"
+            on: (call-incoming-choose "{id}" "audio")
+          - type: button
+            label: "Accept with video"
+            on: (call-incoming-choose "{id}" "video")
+            visible_when: (= (state-get "{id}.video") "1")
+          - type: button
+            label: "Decline"
+            on: (call-incoming-choose "{id}" "decline")
+
+  call_tile:
+    args: { id: call, i: 0, w: 320, h: 240 }
+    type: group
+    layout:
+      kind: grid
+      col_widths: ["100%"]
+      borders: {show: outer}
+    children:
+      - type: stream_view
+        bind: "{id}.tile.{i}.cam"
+        size: ["{w}", "{h}"]
+        visible_when: (and (state-exists "{id}.tile.{i}.cam") (!= (state-get "{id}.tile.{i}.cam") ""))
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          # The name, green while they talk (a text's colour is static: two texts, one shown), and
+          # "talking" beside it: text, which every backend draws (a status_dot is ImGui's only).
+          - text: ""
+            bind: "{id}.tile.{i}.name"
+            visible_when: (!= (state-get "{id}.tile.{i}.talking") "1")
+          - text: ""
+            bind: "{id}.tile.{i}.name"
+            color: [0.30, 1.0, 0.40]
+            visible_when: (= (state-get "{id}.tile.{i}.talking") "1")
+          - text: " talking"
+            color: [0.30, 1.0, 0.40]
+            visible_when: (= (state-get "{id}.tile.{i}.talking") "1")
+      - text: ""
+        bind: "{id}.tile.{i}.note"
+        color: [0.75, 0.75, 0.75]
+        visible_when: (and (state-exists "{id}.tile.{i}.note") (!= (state-get "{id}.tile.{i}.note") ""))
+
+  call_window:
+    args: { id: call, title: Call }
+    window: "{title}"
+    id: "{id}_window"
+    pos: [40, 40]
+    size: [900, 620]
+    closable: false
+    children:
+      - text: ""
+        bind: "{id}.status"
+      - text: "This device can't play the call's audio or video: it shows who is in it, who is talking and the safety code."
+        color: [1.0, 0.8, 0.3]
+        visible_when: (not (has? "audio.out"))
+      - separator
+      # The tiles, laid out by how many there are: 1, 2 side by side, 2x2, 3x2 and 4x2.
+      - type: group
+        visible_when: (= (state-get "{id}.layout") "1")
+        layout: { kind: grid, col_widths: [500] }
+        children:
+          - type: group
+            repeat: (if (state-exists "{id}.n") (int (state-get "{id}.n")) 0)
+            children:
+              - include: call_tile
+                args: { id: "{id}", i: "{i}", w: 480, h: 360 }
+      - type: group
+        visible_when: (= (state-get "{id}.layout") "2")
+        layout: { kind: grid, col_widths: [420, 420] }
+        children:
+          - type: group
+            repeat: (if (state-exists "{id}.n") (int (state-get "{id}.n")) 0)
+            children:
+              - include: call_tile
+                args: { id: "{id}", i: "{i}", w: 400, h: 300 }
+      - type: group
+        visible_when: (= (state-get "{id}.layout") "4")
+        layout: { kind: grid, col_widths: [340, 340] }
+        children:
+          - type: group
+            repeat: (if (state-exists "{id}.n") (int (state-get "{id}.n")) 0)
+            children:
+              - include: call_tile
+                args: { id: "{id}", i: "{i}", w: 320, h: 240 }
+      - type: group
+        visible_when: (= (state-get "{id}.layout") "6")
+        layout: { kind: grid, col_widths: [280, 280, 280] }
+        children:
+          - type: group
+            repeat: (if (state-exists "{id}.n") (int (state-get "{id}.n")) 0)
+            children:
+              - include: call_tile
+                args: { id: "{id}", i: "{i}", w: 260, h: 195 }
+      - type: group
+        visible_when: (= (state-get "{id}.layout") "8")
+        layout: { kind: grid, col_widths: [212, 212, 212, 212] }
+        children:
+          - type: group
+            repeat: (if (state-exists "{id}.n") (int (state-get "{id}.n")) 0)
+            children:
+              - include: call_tile
+                args: { id: "{id}", i: "{i}", w: 200, h: 150 }
+      - text: ""
+        bind: "{id}.more"
+        visible_when: (and (state-exists "{id}.more") (!= (state-get "{id}.more") ""))
+      - separator
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          # One button each, whatever the state (a terminal's focus stays on it when it is
+          # pressed); your tile says you are muted, and the mark beside Safety code that it changed.
+          - type: button
+            label: "Mute"
+            on: (call-mute "{id}")
+            tooltip: "Mute or unmute your microphone"
+            visible_when: (= (state-get "{id}.sends") "1")
+          - type: button
+            label: "Camera"
+            on: (call-camera "{id}")
+            tooltip: "Turn your camera on or off"
+            visible_when: (= (state-get "{id}.sends") "1")
+          - type: button
+            label: "Safety code"
+            on: (call-code-toggle "{id}")
+            tooltip: "Show or hide the call's safety code"
+          - text: "(changed)"
+            color: [1.0, 0.8, 0.3]
+            visible_when: (= (state-get "{id}.code_changed") "1")
+          - type: button
+            label: "Hang up"
+            on: (call-leave "{id}")
+            visible_when: (!= (state-get "{id}.state") "ended")
+      # The safety code (§4.5): the same at every member's device while the call's devices are
+      # the same ones; compare it with the others, by voice or in person.
+      - type: group
+        visible_when: (= (state-get "{id}.code_open") "1")
+        children:
+          - separator
+          - text: ""
+            bind: "{id}.code_line"
+          - text: "Every member sees the same code while the call's devices are the ones they expect. Compare it with the others, by voice or in person."
+            color: [0.75, 0.75, 0.75]
+
+functions: |
+  ; ── helpers, kept small (call-step runs every tick, inside on_tick's step budget): a key's value
+  ;    ("" unset; every value these write is a string), a write only when it changes, an OPTS
+  ;    field as text ("" absent; str-concat, since str quotes a string) ──
+  (defun call-val (k) (if (state-exists k) (state-get k) ""))
+  (defun call-get (id leaf) (call-val (str-concat id "." leaf)))
+  (defun call-put (k v) (if (= (state-get k) v) #f (state-set k v)))
+  (defun call-set (id leaf v) (call-put (str-concat id "." leaf) v))
+  (defun call-link (id leaf) (call-val (str-concat "relays." (call-get id "h") "." leaf)))
+  (defun call-opt (opts k) (try (str-concat (get-attr opts k)) (catch (e) "")))
+
+  ; ── the incoming call: its line and its ring (a cadence through the mixer, never captured) ──
+  (defun call-incoming-step (id)
+    (set open (= (call-get id "open") "1"))
+    (if (and (not open) (!= (call-get id "shown") "1") (!= (call-get id "ringing") "1"))
+        #f ; closed and quiet: nothing to do (it runs every tick)
+        (call-incoming-show id open)))
+  (defun call-incoming-show (id open)
+    ; opened for a new call: the last one's choice goes
+    (if (and open (!= (call-get id "shown") "1")) (call-set id "choice" "") #f)
+    (call-set id "shown" (if open "1" "0"))
+    (if open
+        (call-set id "line"
+          (if (= (call-get id "group") "")
+              (str-concat (call-get id "from") " is calling")
+              (str-concat (call-get id "from") " is calling, in " (call-get id "group"))))
+        #f)
+    (if (and open (!= (call-get id "ring") "0") (has? "audio-tone"))
+        (begin
+          (set r (audio-tone "call-ring" (dict "hz" (list 440 480) "amp" 0.15 "on_ms" 1000
+                                               "off_ms" 2000)))
+          (call-set id "ring_error" (if (get-attr r "ok") "" (call-opt r "error")))
+          (call-set id "ringing" "1"))
+        (if (= (call-get id "ringing") "1")
+            (begin
+              (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") #f)
+              (call-set id "ringing" "0"))
+            #f)))
+  (defun call-incoming-choose (id choice)
+    (state-set (str-concat id ".choice") choice)
+    (state-set (str-concat id ".open") "0")
+    (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") #f)
+    (call-set id "ringing" "0"))
+
+  ; ── joining, leaving ──
+  (defun call-end (id reason)
+    (call-stop-media id)
+    (call-set id "state" "ended")
+    (call-set id "reason" reason)
+    (call-set id "status" (str-concat "ended: " reason)))
+  (defun call-stop-media (id)
+    (if (and (has? "stream-close") (!= (call-get id "mic") "")) (stream-close (call-get id "mic")) #f)
+    (if (and (has? "stream-close") (!= (call-get id "cam") "")) (stream-close (call-get id "cam")) #f)
+    (call-set id "mic" "")
+    (call-set id "cam" ""))
+  (defun call-join (id url token opts)
+    (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") #f)
+    (set media (if (= (call-opt opts "media") "video") "video" "audio"))
+    (call-set id "h" "")
+    (call-set id "state" "connecting")
+    (call-set id "reason" "")
+    (call-set id "status" "connecting...")
+    (call-set id "media" media)
+    (call-set id "sends" (if (and (has? "stream-open") (has? "audio.out")) "1" "0"))
+    (call-set id "captured" "0")
+    (call-set id "mic" "")
+    (call-set id "cam" "")
+    (call-set id "media_error" "")
+    (call-set id "mic_on" "1")
+    (call-set id "cam_on" (if (= media "video") "1" "0"))
+    (call-set id "e2ee" "")
+    (call-set id "code" "")
+    (call-set id "code_n" "")
+    (call-set id "code_line" "")
+    (call-set id "code_open" "0")
+    (call-set id "code_seen" "")
+    (call-set id "code_changed" "0")
+    (call-set id "n" "0")
+    (call-set id "turn" "0")
+    (call-set id "layout" "")
+    (call-set id "more" "")
+    (if (or (= (call-opt opts "keys") "") (= (call-opt opts "issuer") ""))
+        (call-end id "no call keys or issuer: a call is joined only end-to-end encrypted")
+        (begin
+          (set h (try (relay-open url (dict "call" token "call_keys" (call-opt opts "keys")
+                                            "call_issuer" (call-opt opts "issuer")))
+                   (catch (e) (begin (call-end id (str-concat "not opened: " (str-concat (get-attr e "message"))))
+                                     ""))))
+          (if (= (str-concat h) "") #f (call-set id "h" (str-concat h))))))
+  (defun call-leave (id)
+    (if (= (call-get id "state") "ended") #f
+      (begin
+        (call-stop-media id)
+        (if (= (call-get id "h") "") #f (relay-close (call-get id "h")))
+        (call-set id "state" "ended")
+        (call-set id "reason" "left")
+        (call-set id "status" "ended: left"))))
+
+  ; ── this member's media on the link: the mic, the camera (a test pattern and a tone where
+  ;    cam_synthetic is "1", as conference.ari's) ──
+  (defun call-open-mic (id)
+    (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1 "frames_per_chunk" 1024
+                                "subscriber_depth" 8 "expected_subscribers" 2)))
+    (set r (stream-capture-audio (get-attr mic "token")
+             (if (= (call-val "cam_synthetic") "1")
+                 (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440) "link" (call-get id "h"))
+                 (dict "device" 0 "rate" 48000 "ch" 1 "frames" 1024 "link" (call-get id "h")))))
+    (if (get-attr r "ok")
+        (begin
+          (call-set id "mic" (str-concat (get-attr mic "token")))
+          (if (= (call-get id "mic_on") "0")
+              (stream-set-muted (get-attr mic "token") #t (dict "link" (call-get id "h")))
+              #f))
+        (begin
+          (stream-close (get-attr mic "token"))
+          (call-set id "media_error" (str-concat "the mic: " (call-opt r "error"))))))
+  (defun call-open-cam (id)
+    (set cam (stream-open (dict "id" "camera" "codec" "mjpeg" "w" 320 "h" 240 "stride" 1280
+                                "expected_subscribers" 3)))
+    (set r (stream-capture-camera (get-attr cam "token")
+             (if (= (call-val "cam_synthetic") "1")
+                 (dict "synthetic" #t "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60 "link" (call-get id "h"))
+                 (dict "device" 0 "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60 "link" (call-get id "h")))))
+    (if (get-attr r "ok")
+        (call-set id "cam" (str-concat (get-attr cam "token")))
+        (begin
+          (stream-close (get-attr cam "token"))
+          (call-set id "media_error" (str-concat "the camera: " (call-opt r "error"))))))
+
+  ; ── the window's buttons ──
+  (defun call-mute (id)
+    (set on (if (= (call-get id "mic_on") "0") "1" "0"))
+    (call-set id "mic_on" on)
+    (call-set id "mine" "1")
+    (if (= (call-get id "mic") "") #f
+        (stream-set-muted (call-get id "mic") (= on "0") (dict "link" (call-get id "h")))))
+  (defun call-camera (id)
+    (set on (if (= (call-get id "cam_on") "1") "0" "1"))
+    (call-set id "cam_on" on)
+    (call-set id "mine" "1")
+    (if (= (call-get id "state") "live")
+        (if (= (call-get id "cam") "")
+            (if (and (= on "1") (= (call-get id "sends") "1")) (call-open-cam id) #f)
+            (stream-set-muted (call-get id "cam") (= on "0") (dict "link" (call-get id "h"))))
+        #f))
+  (defun call-code-toggle (id)
+    (if (= (call-get id "code_open") "1")
+        (call-set id "code_open" "0")
+        (begin
+          (call-set id "code_open" "1")
+          (call-set id "code_seen" (call-get id "code"))
+          (call-set id "code_changed" "0"))))
+
+  ; ── each tick ──
+  (defun call-code-step (id)
+    (set code (call-link id "call.safety"))
+    (call-set id "code" code)
+    (call-set id "code_n" (call-link id "call.safety_members"))
+    (call-set id "code_line"
+      (if (= code "") "no safety code yet: no other member is verified"
+          (str-concat code "   (" (call-get id "code_n") " devices)")))
+    (if (= (call-get id "code_open") "1") (call-set id "code_seen" code) #f)
+    (call-set id "code_changed"
+      (if (and (!= (call-get id "code_seen") "") (!= code (call-get id "code_seen"))) "1" "0")))
+  ; One tile at AT: written only when what it shows changed (SIG, compared at AT.sig), so a tick
+  ; that changes nothing writes nothing.
+  (defun call-tile (at sig pid name note cam talk)
+    (if (= (state-get (str-concat at "sig")) sig) #f
+      (begin
+        (state-set (str-concat at "sig") sig)
+        (state-set (str-concat at "pid") pid)
+        (state-set (str-concat at "name") name)
+        (state-set (str-concat at "note") note)
+        (state-set (str-concat at "cam") cam)
+        (state-set (str-concat at "talking") talk))))
+  ; The tiles: you, then the others in the roster's (pid) order, at most 8. A member talks by its
+  ; voice on the link, or, where the link has no media (a host without audio), by the room's
+  ; voice.talking. This runs every tick, inside on_tick's step budget, so it is inline, not in
+  ; helpers, and in a call of more than 4 it looks again at two tiles a tick, in turn (each every
+  ; fourth tick), and at once at a tile whose member changed.
+  (defun call-tiles-step (id)
+    (set h (call-get id "h"))
+    (set roster (room-roster h))
+    (set every (<= (length roster) 4))
+    (set turn (% (int (call-get id "turn")) 4))
+    (call-set id "turn" (str (+ turn 1)))
+    (set base (str-concat "relays." h "."))
+    (set self (call-val (str-concat base "pid")))
+    (set voices (str-concat "/conf.rooms." (call-val (str-concat base "room")) ".participants."))
+    (set tiles (str-concat id ".tile."))
+    (set n 0)
+    (set total 0)
+    (if (= self "") #f
+      (begin
+        ; yours: on its turn, at once when you mute or turn your camera (ID.mine)
+        (if (or every (= turn 0) (= (call-get id "mine") "1")
+                (!= (state-get (str-concat tiles "0.pid")) self))
+            (begin
+              (call-set id "mine" "0")
+              (set note (if (= (call-get id "sends") "0") "this device sends no audio or video"
+                            (if (= (call-get id "mic_on") "0") "muted" "")))
+              (set cam (if (= (call-get id "cam_on") "1") (call-get id "cam") ""))
+              (set tk (str-concat base "media." self ".talking"))
+              (set talk (if (= (if (state-exists tk) (state-get tk)
+                                   (state-get (str-concat voices self ".voice.talking"))) "1") "1" "0"))
+              (call-tile (str-concat tiles "0.") (str-concat self "|You|" note "|" cam "|" talk)
+                         self "You" note cam talk))
+            #f)
+        (set n 1)
+        (set total 1)
+        (for p roster
+          (set pid (str-concat (get-attr p "pid")))
+          (if (= pid self) #f
+            (begin
+              (set total (+ total 1))
+              (set at (str-concat tiles (str n) "."))
+              (if (or (>= n 8)
+                      (not (or every (= (% n 4) turn) (!= (state-get (str-concat at "pid")) pid))))
+                  (set n (if (>= n 8) n (+ n 1)))
+                (begin
+                  (set m (str-concat base "call.members." pid "."))
+                  (set ok (= (state-get (str-concat m "verified")) "1"))
+                  (set nk (str-concat m "name"))
+                  (set name (if (and ok (state-exists nk)) (state-get nk) ""))
+                  (set wk (str-concat m "why"))
+                  (set note (if ok (if (= (state-get (str-concat m "guest")) "1") "guest" "")
+                                (str-concat "not verified: "
+                                            (if (state-exists wk) (state-get wk) "checking"))))
+                  (set ck (str-concat base "media." pid ".camera"))
+                  (set cam (if (and ok (!= (get-attr p "video_off") "1") (state-exists ck))
+                               (state-get ck) ""))
+                  (set tk (str-concat base "media." pid ".talking"))
+                  (set talk (if (and ok (= (if (state-exists tk) (state-get tk)
+                                               (state-get (str-concat voices pid ".voice.talking")))
+                                           "1"))
+                                "1" "0"))
+                  (call-tile at (str-concat pid "|" name "|" note "|" cam "|" talk)
+                             pid name note cam talk)
+                  (set n (+ n 1)))))))))
+    (call-set id "n" (str n))
+    (call-set id "layout" (if (= n 0) "" (if (<= n 2) (str n) (if (<= n 4) "4" (if (<= n 6) "6" "8")))))
+    (call-set id "more" (if (> total 8) (str-concat (str (- total 8)) " more in the call, not shown") "")))
+  (defun call-status (e)
+    (if (string.starts-with e "refused")
+        (str-concat "not encrypted, so nothing is sent: " e)
+        (if (= e "on") "live, end-to-end encrypted" "live, waiting for the others")))
+  ; Each tick. It reads its keys once, with no helpers, and writes what changed: it runs inside
+  ; on_tick's step budget.
+  (defun call-step (id)
+    (set k (str-concat id "."))
+    (set h (state-get (str-concat k "h")))
+    (set st (state-get (str-concat k "state")))
+    (if (or (is-null h) (= h "") (= st "ended")) #f
+      (begin
+        (set base (str-concat "relays." h "."))
+        (set ls (state-get (str-concat base "state")))
+        (if (or (= ls "ended") (= ls "closed"))
+            (begin
+              (call-end id (if (state-exists (str-concat base "error"))
+                               (if (= (state-get (str-concat base "error")) "") "the call ended"
+                                   (state-get (str-concat base "error")))
+                               "the call ended"))
+              (relay-close h))
+            (begin
+              (if (and (= ls "joined") (!= st "live"))
+                  (begin
+                    (state-set (str-concat k "state") "live")
+                    (set st "live")
+                    (state-set (str-concat k "e2ee") "-")) ; the status is written below
+                  #f)
+              (if (and (= st "live") (= (state-get (str-concat k "sends")) "1")
+                       (= (state-get (str-concat k "captured")) "0"))
+                  (begin
+                    (state-set (str-concat k "captured") "1")
+                    (call-open-mic id)
+                    (if (= (state-get (str-concat k "cam_on")) "1") (call-open-cam id) #f))
+                  #f)
+              (set e (if (state-exists (str-concat base "call.e2ee"))
+                         (state-get (str-concat base "call.e2ee")) ""))
+              (if (= e (state-get (str-concat k "e2ee"))) #f
+                (begin
+                  (state-set (str-concat k "e2ee") e)
+                  (if (= st "live") (state-set (str-concat k "status") (call-status e)) #f)))
+              ; the safety code: when it changes, and every fourth tick (the turn the tiles keep)
+              (if (or (= (% (int (call-get id "turn")) 4) 0)
+                      (!= (state-get (str-concat base "call.safety")) (state-get (str-concat k "code"))))
+                  (call-code-step id) #f)
+              (call-tiles-step id))))))

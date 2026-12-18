@@ -1,0 +1,54 @@
+# call_fakes.ari — what the call goldens (call_window_<n>.ari, call_incoming.ari) draw the
+# components/call.ari windows over: the relay and the media verbs played by functions, so a call
+# of N shows the same on every run. Members are p1..p<N-1> beside you: Bob talks, Cy is a guest,
+# Eli does not verify; nobody's camera is on (a camera's picture moves, and a golden must not).
+
+meta: { name: call goldens' fakes, min_libcvc: 4.0.16 }
+
+functions: |
+  (defun relay-open (url opts)
+    (state-set "relays.rl1.state" "joined")
+    (state-set "relays.rl1.pid" "me")
+    (state-set "relays.rl1.room" "call-golden")
+    "rl1")
+  (defun relay-close (h) #t)
+  (defun stream-open (opts) (dict "ok" #t "token" (str-concat "tok-" (get-attr opts "id"))))
+  (defun stream-capture-audio (tok opts) (dict "ok" #t))
+  (defun stream-capture-camera (tok opts) (dict "ok" #t))
+  (defun stream-set-muted (&rest a) (dict "ok" #t))
+  (defun stream-close (tok) #t)
+  (defun audio-tone (key opts) (dict "ok" #t))
+  (defun audio-tone-stop (key) (dict "ok" #t))
+  (defun golden-names () (list "Bob" "Cy" "Dee" "Eli" "Fay" "Gus" "Hal"))
+  (defun golden-setup (n)
+    (set pids (list))
+    (for k (range 1 n)
+      (set pid (str-concat "p" (str k)))
+      (append pids pid)
+      (set m (str-concat "relays.rl1.call.members." pid "."))
+      (if (= k 4)
+          (begin
+            (state-set (str-concat m "verified") "0")
+            (state-set (str-concat m "why") "its call token: exp has passed"))
+          (begin
+            (state-set (str-concat m "verified") "1")
+            (state-set (str-concat m "name") (nth (golden-names) (- k 1)))
+            (state-set (str-concat m "guest") (if (= k 2) "1" "0"))))
+      (state-set (str-concat "relays.rl1.media." pid ".talking") (if (= k 1) "1" "0")))
+    (state-set "golden.pids" (string.join pids ","))
+    (state-set "relays.rl1.call.e2ee" (if (> n 1) "on" "waiting"))
+    (state-set "relays.rl1.call.safety" (if (> n 1) "31415 92653 58979 32384" ""))
+    (state-set "relays.rl1.call.safety_members" (str n)))
+  (defun room-roster (h)
+    (set out (list (dict "pid" "me" "video_off" "1")))
+    (for pid (string.split (state-get "golden.pids") ",")
+      (if (= pid "") #f (append out (dict "pid" pid "video_off" "1"))))
+    out)
+  ; (golden-call N MEDIA): join once, a call of N; then step it, as an app's on_tick does
+  (defun golden-call (n media)
+    (if (state-exists "call.state") #f
+        (begin
+          (golden-setup n)
+          (call-join "call" "wss://relay.test" "TOKEN"
+                     (dict "media" media "keys" "{\"keys\": []}" "issuer" "https://txwtf.test"))))
+    (call-step "call"))

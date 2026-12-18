@@ -594,6 +594,14 @@ void install_audio_output(cvc::app &app) {
   cvc::ariadne::conference::media_output::install(app, std::move(out));
 }
 
+// CVC_ARIADNE_SYNTHETIC_CAM outside conference mode, which seeds it itself (seed_client_state): a
+// document's own media, a call's (call.ari), captures the test pattern and a tone, not devices.
+void seed_synthetic_cam(cvc::app &app, const std::string &prefix) {
+  const char *e = std::getenv("CVC_ARIADNE_SYNTHETIC_CAM");
+  if (e && *e && std::string(e) != "0")
+    ari::seed_state(app, prefix, {{"cam_synthetic", "1"}});
+}
+
 void note_misplaced(const ari::AppRuntime &rt, const ari::HostOptions &o) {
   if (rt.has_args_block())
     return;
@@ -2058,6 +2066,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     std::fprintf(stderr, "arigl: conference setup failed (%s); running the document locally\n",
                  e.what());
   }
+  if (!conf.active)
+    seed_synthetic_cam(app, sg.getStatePrefix());
   const auto relay = attach_document_relay(app, rt.app_runtime(), o, conf.active,
                                            [&conf] { conf.narrow_to_own_room(); });
   if (!relay)
@@ -2557,6 +2567,7 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
     rt.set_settings_store(ari::default_settings_store(o.settings_dir));
   gla::register_gl_basics(app);
   gla::register_streaming(app);
+  seed_synthetic_cam(app, prefix);
   const auto relay = attach_document_relay(app, rt, o, /*conference=*/false);
   if (!relay)
     return 2;

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cvc/ariadne/conference/audio_tone.h>
 #include <cvc/ariadne/conference/room_media.h>
 #include <cvc/ariadne/conference/room_net.h>
 #include <cvc/ariadne/stream/stream.h>
@@ -580,6 +581,76 @@ TEST(MediaOutput, AnAppHasOneUnlessItsHostInstalledAnother) {
   auto mine = std::make_shared<cf::media_output>(kRate, 1);
   cf::media_output::install(app, mine);
   EXPECT_EQ(cf::media_output::for_app(app), mine);
+}
+
+// audio.out (requires.h): an app has a device only where its host installed one.
+TEST(MediaOutput, AnAppHasADeviceOnlyWhereItsHostInstalledOne) {
+  cvc::app app;
+  EXPECT_FALSE(cf::media_output::app_has_device(app));
+  cf::media_output::for_app(app); // the device-less one (ari in a terminal)
+  EXPECT_FALSE(cf::media_output::app_has_device(app));
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &, std::string &) { return true; };
+  out->set_device(std::move(d));
+  cf::media_output::install(app, out);
+  EXPECT_TRUE(cf::media_output::app_has_device(app));
+}
+
+// A call's ring (audio_tone.h): its cadence is on and off, ramped, and nothing in its off part.
+TEST(AudioTone, ItsCadenceIsOnThenSilent) {
+  cf::tone_spec spec;
+  spec.hz = {400.0};
+  spec.amp = 0.5;
+  spec.on_s = 0.1;
+  spec.off_s = 0.2;
+  const int rate = 8000;
+  std::vector<float> s(static_cast<std::size_t>(rate) * 6 / 10); // two cycles
+  cf::render_tone(spec, rate, 1, 0, s.size(), s.data());
+  float on_peak = 0.0f, off_peak = 0.0f;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const bool on = std::fmod(static_cast<double>(i) / rate, 0.3) < 0.1;
+    float &peak = on ? on_peak : off_peak;
+    peak = std::max(peak, std::fabs(s[i]));
+  }
+  EXPECT_NEAR(on_peak, 0.5f, 0.01f);
+  EXPECT_LT(off_peak, 1e-6f) << "silent off (a rounding at its edge aside)";
+  EXPECT_LT(std::fabs(s[0]), 0.01f) << "it ramps in";
+  std::vector<float> two(4);
+  cf::render_tone(spec, rate, 2, 100, 2, two.data());
+  EXPECT_EQ(two[0], two[1]) << "every channel the same";
+}
+
+// The ring plays through the app's one output, topped up just ahead of now as it is called each
+// frame, and stops at once; with no device it says so and plays nothing.
+TEST(AudioTone, ItPlaysThroughTheMixerAndStops) {
+  cvc::app app;
+  std::string why;
+  cf::tone_spec spec;
+  EXPECT_FALSE(cf::feed_tone(app, "ring", spec, 10.0, why)) << "no device (ari)";
+  EXPECT_EQ(why, "no audio output here");
+  EXPECT_TRUE(cf::media_output::for_app(app)->mixer().peers().empty());
+
+  cvc::app with;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &period, std::string &name) {
+    period = 0.01;
+    name = "fake";
+    return true;
+  };
+  out->set_device(std::move(d));
+  cf::media_output::install(with, out);
+  ASSERT_TRUE(cf::feed_tone(with, "ring", spec, 10.0, why)) << why;
+  EXPECT_NEAR(out->mixer().buffered_s("tone/ring"), 0.12, 0.001) << "just ahead of now";
+  ASSERT_TRUE(cf::feed_tone(with, "ring", spec, 10.05, why));
+  EXPECT_NEAR(out->mixer().buffered_s("tone/ring"), 0.17, 0.001)
+      << "no one pulled: it grows by the time";
+  EXPECT_TRUE(cf::feed_tone(with, "ring", spec, 10.05, why));
+  EXPECT_NEAR(out->mixer().buffered_s("tone/ring"), 0.17, 0.001) << "the same time adds nothing";
+  cf::stop_tone(with, "ring");
+  EXPECT_TRUE(out->mixer().peers().empty()) << "it leaves the mix at once";
+  cf::stop_tone(with, "ring"); // twice is nothing
 }
 
 TEST(MediaOutput, OpensItsDeviceOnceAndClosesItBeforeItsMixer) {
