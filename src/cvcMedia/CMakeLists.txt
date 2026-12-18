@@ -13,7 +13,8 @@ cmake_minimum_required(VERSION 3.15)
 # never links SDL. Dual-mode:
 #   In-tree    (src/CMakeLists.txt adds it before ari, and cvcGL links it).
 #   Standalone (the ari-media cvcpkg recipe builds it beside src/ari against an installed libcvc,
-#              statically, so bin/ari-media carries it and nothing more is installed).
+#              statically, so bin/ari-media carries it; bin/ari-sandbox-media, below, is installed
+#              beside it).
 # ---------------------------------------------------------------------------
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   project(cvcMedia LANGUAGES C CXX)
@@ -147,7 +148,10 @@ endif()
 # shell with a player starts it in place of ari-sandbox where it is installed beside it. On Windows
 # FFmpeg is delay-loaded, as libcvc's own (src/cvc/CMakeLists.txt): loaded at a player's first
 # decode, never at start, so a process that plays nothing loads no FFmpeg, nor what it imports.
-if(_cvcmedia_decode AND _ffmpeg_libs AND TARGET ari-sandbox)
+# Built in-tree beside ari-sandbox, or standalone from src/ari against an installed libcvc that has
+# ari-sandbox (the ari-media recipe, ARI_WITH_SANDBOX_MEDIA), which installs it in the component
+# CVC_MEDIA_SANDBOX_COMPONENT names.
+if(_cvcmedia_decode AND _ffmpeg_libs AND (TARGET ari-sandbox OR CVC_MEDIA_SANDBOX_COMPONENT))
   add_executable(ari-sandbox-media ../ari-sandbox/main.cpp)
   target_compile_features(ari-sandbox-media PRIVATE cxx_std_20)
   target_compile_definitions(ari-sandbox-media PRIVATE CVC_SANDBOX_MEDIA=1)
@@ -214,11 +218,19 @@ if(_cvcmedia_decode AND _ffmpeg_libs AND TARGET ari-sandbox)
     endforeach()
     message(STATUS "ari-sandbox-media: FFmpeg delay-loaded: ${_ffmpeg_dlls}")
   endif()
-  target_link_libraries(ari-sandbox-media PRIVATE cvc cvcMediaDecode ${_ffmpeg_delay_libs})
+  if(TARGET cvc::cvc)
+    set(_cvc_lib cvc::cvc)
+  else()
+    set(_cvc_lib cvc)
+  endif()
+  target_link_libraries(ari-sandbox-media PRIVATE ${_cvc_lib} cvcMediaDecode ${_ffmpeg_delay_libs})
   if(_ffmpeg_dlls)
     target_link_libraries(ari-sandbox-media PRIVATE delayimp)
   endif()
-  if(NOT CVC_MEDIA_NO_INSTALL)
+  if(CVC_MEDIA_SANDBOX_COMPONENT)
+    install(TARGETS ari-sandbox-media RUNTIME DESTINATION bin
+            COMPONENT ${CVC_MEDIA_SANDBOX_COMPONENT})
+  elseif(NOT CVC_MEDIA_NO_INSTALL)
     install(TARGETS ari-sandbox-media RUNTIME DESTINATION bin)
   endif()
 endif()

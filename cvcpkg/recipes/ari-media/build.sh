@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # cvcpkg/recipes/ari-media/build.sh — build ari-media (ari with cvcMedia's SDL3 audio) standalone
 # against an installed libcvc SDK and the sdl3 package. Compiles src/ari and src/cvcMedia (static,
-# linked into the binary), so libcvc is NOT rebuilt. Installs just bin/ari-media.
+# linked into the binary), so libcvc is NOT rebuilt. Installs bin/ari-media and
+# bin/ari-sandbox-media, the sandbox process whose players decode a sandboxed application's media.
 set -euo pipefail
 
 : "${CVC_SOURCE_DIR:?CVC_SOURCE_DIR must be set}"   # libcvc repo root (vendored)
@@ -29,6 +30,9 @@ CMAKE_ARGS=(
   -DCMAKE_INSTALL_PREFIX="$CVC_INSTALL_DIR"
   -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE"
   -DARI_WITH_MEDIA=ON
+  # ari-sandbox-media beside it (src/ari/CMakeLists.txt): without it the shell starts ari-sandbox
+  # for a sandboxed application, whose videos then fail, saying its process plays no media.
+  -DARI_WITH_SANDBOX_MEDIA=ON
 )
 
 # The deps prefix carries the installed libcvc SDK and SDL3 (find_package(cvc), find_package(SDL3)),
@@ -51,5 +55,5 @@ cmake "${CMAKE_ARGS[@]}"
 # fails on a bin/ari that was never built.
 cmake --build "$CVC_BUILD_DIR" -j "$CVC_JOBS"
 cmake --install "$CVC_BUILD_DIR" --component ari
-# The ari component holds bin/ari too; this package is bin/ari-media alone.
+# The ari component holds bin/ari too; this package is bin/ari-media and bin/ari-sandbox-media.
 rm -f "$CVC_INSTALL_DIR/bin/ari" "$CVC_INSTALL_DIR/bin/ari.exe"
