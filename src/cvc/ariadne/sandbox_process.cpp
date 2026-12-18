@@ -460,6 +460,12 @@ void apply_memory_limit(Proc &p);
 // SH17e at its Hello, under its mutex: the base its limit adds to its cap, as the OS's limit counts
 // it (Linux's RLIMIT_DATA counts VmData; elsewhere its private memory).
 std::uint64_t limit_base(const Proc &p);
+// 4.8 a process past its memory limit, in the same words on every platform (SH17e): Windows's job
+// says so and the shell kills it; on Linux an allocation fails and the process says so.
+std::string past_memory_limit(std::uint64_t limit) {
+  const std::uint64_t mib = (limit + (std::uint64_t{1} << 20) - 1) >> 20; // rounded up
+  return "out of memory (past its " + std::to_string(mib) + " MiB)";
+}
 } // namespace
 
 bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
@@ -1446,9 +1452,8 @@ bool os_exited(Proc &p, std::string &why) {
   const bool by_signal = WIFSIGNALED(st) || (p.ns && code > 128 && code <= 128 + 64);
   if (WIFEXITED(st) && !by_signal && p.confining && code == kSandboxExitOutOfMemory) {
     // SH17e-2: an allocation failed past its data limit, and it said so (4.7, 4.8).
-    why = "out of memory" + (p.mem_limit ? " (an allocation past its " +
-                                               std::to_string(p.mem_limit >> 20) + " MiB failed)"
-                                         : std::string());
+    why = (p.mem_limit ? past_memory_limit(p.mem_limit) : std::string("out of memory")) +
+          ": an allocation failed";
   } else if (WIFEXITED(st) && !by_signal) {
     why = "it exited (code " + std::to_string(code) + ")";
   } else if (by_signal) {
@@ -1667,8 +1672,7 @@ void SandboxLauncher::Impl::drain_port() {
     for (const std::shared_ptr<Proc> &p : live) {
       std::lock_guard<std::mutex> pl(p->mu);
       if (static_cast<ULONG_PTR>(p->slot) == key && p->os_pid == pid)
-        p->ask_kill("killed: out of memory (past its " +
-                    std::to_string((p->mem_limit + (std::uint64_t{1} << 20) - 1) >> 20) + " MiB)");
+        p->ask_kill("killed: " + past_memory_limit(p->mem_limit));
     }
   }
 #endif

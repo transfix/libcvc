@@ -230,6 +230,13 @@ void refused_what_the_sandbox_forbids(bool namespaces) {
   const std::string exec = in.probe("exec_memory");
   EXPECT_TRUE(starts_with(exec, "denied")) << "memory it could run: " << exec;
   EXPECT_FALSE(fs::exists(users.dir / "sh17-probe.txt"));
+#if defined(__linux__)
+  // 4.8 SH17e-2: no way to a new limit, so its soft RLIMIT_DATA holds.
+  for (const char *route : {"setrlimit", "prlimit"}) {
+    const std::string set = in.probe(route);
+    EXPECT_TRUE(starts_with(set, "denied")) << route << ": " << set;
+  }
+#endif
   EXPECT_TRUE(in.p->ping(10.0)) << "refused, not stopped: " << in.p->reason();
   EXPECT_EQ(in.probe("alloc", {}, 0, 0, 8), "allowed: 8 MiB") << "memory under its cap";
 }
@@ -279,7 +286,36 @@ TEST(SandboxConfine, AnUnconfinedProcessIsAllowedTheSame) {
   EXPECT_TRUE(starts_with(proc, "allowed")) << proc;
   const std::string exec = out.probe("exec_memory");
   EXPECT_TRUE(starts_with(exec, "allowed")) << exec;
+#if defined(__linux__)
+  std::vector<std::string> routes = {"setrlimit", "prlimit"};
+#if defined(__x86_64__)
+  routes.insert(routes.end(), {"setrlimit_i386", "setrlimit_x32"});
+#endif
+  for (const std::string &route : routes) {
+    const std::string set = out.probe(route);
+    EXPECT_TRUE(starts_with(set, "allowed")) << route << ": " << set;
+  }
+#endif
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+// 4.8 SH17e-2: another architecture's call (i386's int 0x80, x32's) ends a confined process
+// (SIGSYS), so neither ABI's setrlimit is a way round the filter. Each in a process of its own.
+TEST(SandboxConfine, ACallFromAnotherArchitectureEndsAConfinedProcess) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  for (const char *route : {"setrlimit_i386", "setrlimit_x32"}) {
+    Probed in(true, "foreign");
+    ASSERT_TRUE(in.running()) << in.p->reason();
+    ASSERT_TRUE(in.p->send(se::make_dict({{"k", se::value_t("test.probe")},
+                                          {"id", se::value_t(std::int64_t{9})},
+                                          {"what", se::value_t(route)}})));
+    ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 30.0)) << route;
+    std::printf("SH17e probe %s (confined): %s\n", route, in.p->reason().c_str());
+    EXPECT_TRUE(contains(in.p->reason(), "signal 31, SIGSYS")) << route << ": " << in.p->reason();
+  }
+}
+#endif
 
 // 4.7, 4.8 the OS's limit: its cap plus its base, past which an allocation fails and it stops, "out
 // of memory": on Windows the job's port says so and the shell kills it; on Linux (RLIMIT_DATA) its
@@ -299,7 +335,7 @@ TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
                                         {"what", se::value_t("alloc")},
                                         {"mib", se::value_t(std::int64_t{512})}})));
   ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 60.0)) << "past it";
-  EXPECT_TRUE(contains(in.p->reason(), "out of memory")) << in.p->reason();
+  EXPECT_TRUE(contains(in.p->reason(), "out of memory (past its ")) << in.p->reason();
 }
 
 #if defined(__linux__)

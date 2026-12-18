@@ -127,8 +127,10 @@ bool sandbox_processes_confined();
 // anything of the application's, so it is ari-sandbox's own word.
 inline constexpr const char *kSandboxLandlockCapability = "landlock";
 // SH17e-2: what a confined Linux process exits with when an allocation fails past its data limit
-// (RLIMIT_DATA; its new_handler), which the shell reports as out of memory. 4.7 has it abort.
-constexpr int kSandboxExitOutOfMemory = 3;
+// (RLIMIT_DATA; its new_handler), which the shell reports as out of memory, in Windows's words. No
+// other exit of ari-sandbox's means it, on any platform (3 would be Windows's abort()), and it is
+// below 129, which a process in namespaces of its own reports a signal with.
+constexpr int kSandboxExitOutOfMemory = 113;
 
 // The pipe's cluster, the shell's node id on it, and a child's (sandbox_<slot>).
 constexpr const char *kSandboxCluster = "sandbox";

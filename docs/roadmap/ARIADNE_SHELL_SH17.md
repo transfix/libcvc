@@ -843,6 +843,8 @@ SH17d's readers read from memory (4.6).
     - the clock;
     - `exit_group`.
   - `clone3` returns `ENOSYS`, so glibc falls back to the `clone` the filter can check.
+  - Another architecture's calls (i386's and x32's on x86-64) end the process, so their compat
+    calls are no way round it.
   - Nothing that opens a file or a socket, executes a program, forks a process, or traces or
     signals another process.
 - **Landlock** (kernel 5.13 and later), where namespaces are not available: a ruleset that grants
@@ -854,10 +856,14 @@ SH17d's readers read from memory (4.6).
   - `RLIMIT_NOFILE` 16.
   - `RLIMIT_CORE` and `RLIMIT_FSIZE` 0.
 
-  An rlimit also makes allocations fail rather than kill. The process then aborts, and the shell
-  reports "stopped (abort)", adding "likely out of memory" when the last reading was near the cap.
-  The child could raise its own soft limit, so the hard limit is the real ceiling. The shell sets
-  the hard limit to the cap *Allow more* may reach without a restart (4.8).
+  An rlimit makes allocations fail rather than kill. A failed C++ allocation reaches
+  ari-sandbox's `new_handler`, which writes a fixed line to its log and exits with a code of its
+  own; the shell reports "out of memory (past its N MiB): an allocation failed". A C library's
+  failed `malloc` (FFmpeg, ImageMagick) ends the process as that library handles it, usually by a
+  signal, which the shell reports with no memory hint. The shell sets only the soft limit, which
+  *Allow more* raises at run time (4.8), and leaves the hard limit: the seccomp filter refuses
+  `setrlimit`, `prlimit64` with a new limit and every other architecture's calls, so the child
+  cannot raise its soft limit, and the shell's check sees the filter before it sets the limit.
 - **cgroup v2.** Where the shell can have systemd create a transient scope for it with
   `Delegate=yes` (a user session's systemd can), each sandbox process gets a child cgroup with
   `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`. The shell keeps no process of its
@@ -2919,7 +2925,8 @@ false.
      any byte of the application's.
   4. `RLIMIT_NOFILE` 16, `RLIMIT_CORE` and `RLIMIT_FSIZE` 0.
   5. A `SIGSYS` handler and the seccomp filter, on every thread (`SECCOMP_FILTER_FLAG_TSYNC`).
-- **The filter.** Another architecture's calls kill it, and x32's are refused. It allows reading
+- **The filter.** Another architecture's calls (i386's, and x32's on x86-64) end it with `SIGSYS`,
+  so no compat `setrlimit` gets round it. It allows reading
   and writing its descriptors, polling and waiting, memory without `PROT_EXEC`, `clone` with
   `CLONE_THREAD` alone (`clone3` returns `ENOSYS`), futexes, the clock, `tgkill` to its own
   process, `fstat` of a descriptor (`newfstatat` and `statx` only with `AT_EMPTY_PATH`), `prctl`
@@ -2937,19 +2944,28 @@ false.
 - **`sandbox_processes_confined()`** is true where seccomp has the actions the filter uses, and
   Landlock answers its ABI or a process in new namespaces can mount there (one is started to
   try).
-- **Memory.** `set_memory_limit(cap)` sets `RLIMIT_DATA`'s soft limit at the cap plus the
-  process's `VmData` at its `Hello`. Its hard limit is left: the filter refuses `setrlimit` and
-  `prlimit64` with a new limit, so the process cannot raise the soft limit, and a shell that lowered
-  the hard limit of a process outside namespaces could not raise it again for *Allow more*.
-  Past the limit an allocation fails. ari-sandbox's `new_handler` then says so on its log and
-  exits with `kSandboxExitOutOfMemory`, which the shell reports as *out of memory (an allocation
-  past its N MiB failed)*. 4.7 had it abort, with the shell adding *likely out of memory* from its
-  last reading; the shell keeps no readings, and the code says it exactly. The probes' `alloc`
-  allocates with `operator new` on POSIX for the same reason. `VmData` counts each thread's
-  stack reservation (8 MiB by default) whether used or not, so a cap is reached sooner than on
-  Windows, which counts commit.
+- **Memory** (coordinator's decisions, which Joe can overrule; 4.7 now says what ships).
+  `set_memory_limit(cap)` sets `RLIMIT_DATA`'s soft limit at the cap plus the process's `VmData`
+  at its `Hello`, and *Allow more* raises it in place, as the Windows job's limit is. Its hard limit
+  is left as it was. The filter refuses `setrlimit`, `prlimit64` with a new limit and every other
+  architecture's calls, each probed, so the process cannot raise the soft limit; the shell's check
+  sees the filter (`Seccomp: 2`) before the limit is set or anything of the application's is sent.
+  And the shell lacks `CAP_SYS_RESOURCE`, so it could not raise a hard limit it had lowered on a
+  process outside namespaces. Past the limit an allocation fails. ari-sandbox's `new_handler` then
+  writes a fixed line to its log by `write(2)` and leaves by `_exit` with `kSandboxExitOutOfMemory`
+  (113: no other exit of ari-sandbox's means it on any platform, where 3 would be Windows's
+  `abort()`, and it is below the 129 a process in namespaces reports a signal from). The shell
+  reports *out of memory (past its N MiB): an allocation failed*, the words Windows's *killed:*
+  reason uses, from one function. 4.7 had the process abort, with the shell adding *likely out of
+  memory* from its last reading; the shell keeps no readings. The text is the process's own
+  report, which only misdescribes its own exit; on Windows the job's notice is the shell's own.
+  The probes' `alloc` allocates with `operator new` on POSIX for the same reason. `VmData` counts
+  each thread's stack reservation (8 MiB by default) whether used or not, so a cap is reached
+  sooner than on Windows, which counts commit.
 - **The probes**, as on Windows; the clipboard's is a UNIX socket, which a display server's
-  clipboard needs.
+  clipboard needs. Each way to a new limit is one too: `setrlimit`, `prlimit` (with a new limit),
+  and on x86-64 `setrlimit_i386` (`int 0x80`) and `setrlimit_x32`. Each sets the core-file limit
+  to what it is, so the unconfined control changes nothing.
 
 **Tests** (`ariadne_sandbox_confine_test`, on the Linux CI jobs that run the sandbox suites):
 those of SH17e-1, and
@@ -2958,7 +2974,11 @@ those of SH17e-1, and
   (where the kernel has Landlock), and its `Hello` names `landlock`;
 - `ACrashInItsNamespacesIsSeenWithItsSignal`: a crash reaches the shell through the init as
   *it crashed (signal 11, SIGSEGV)*;
-- `MemoryPastItsCapStopsItOutOfMemory` holds on Linux unchanged.
+- `ACallFromAnotherArchitectureEndsAConfinedProcess` (x86-64): i386's and x32's `setrlimit` each
+  end a confined process, *it crashed (signal 31, SIGSYS)*; `setrlimit` and `prlimit` are refused
+  in the confined process's probes, and all four are allowed in the control;
+- `MemoryPastItsCapStopsItOutOfMemory` holds on Linux unchanged: *out of memory (past its* on
+  both platforms.
 
 **Left for later.**
 
@@ -2969,6 +2989,9 @@ those of SH17e-1, and
   cannot see that the path is empty: without namespaces such a process can learn a path's
   metadata, which Landlock does not hold. With namespaces its root is empty.
 - A process that exits with a code from 129 to 192 of its own is reported as a signal.
+- Only C++ allocations say *out of memory*: a C library's failed `malloc` (FFmpeg, ImageMagick)
+  ends the process by its own signal, which the shell reports with no memory hint. SH17e-3's
+  cgroup, whose kill `memory.events` records, covers both.
 - Thread priorities in the sandbox, should a program's thread class need them there.
 
 ## 6. state_exec prerequisites: Stage M's codec part

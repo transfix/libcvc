@@ -61,6 +61,8 @@ struct Probe {
   // file (read `path`), write (make a file in the directory `path`), socket (connect to `port` on
   // 127.0.0.1), process (start one), open_process (open `pid` to read its memory), clipboard (read
   // it), exec_memory (map memory to run), alloc (allocate `mib` MiB, a MiB at a time, touched).
+  // Linux: setrlimit, prlimit (set its core-file limit to what it is by each), and on x86-64
+  // setrlimit_i386 and setrlimit_x32 (by another architecture's call, which ends it confined).
   std::string what;
   std::string path;
   long long port = 0;

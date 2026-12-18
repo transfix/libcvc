@@ -409,10 +409,10 @@ Filter make_filter(pid_t self) {
   f.put(BPF_JMP | BPF_JEQ | BPF_K, kArch, 1, 0);
   f.ret(SECCOMP_RET_KILL_PROCESS);
 #if defined(__x86_64__)
-  // x32's, which carry __X32_SYSCALL_BIT, are refused.
+  // x32's too, which carry __X32_SYSCALL_BIT: no compat setrlimit gets round the filter (4.8).
   f.load_nr();
   f.put(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
-  f.ret(refuse(ENOSYS));
+  f.ret(SECCOMP_RET_KILL_PROCESS);
 #endif
   // Reading and writing the descriptors it has.
   f.on(Calls{__NR_read, __NR_write, __NR_readv, __NR_writev, __NR_pread64, __NR_pwrite64,
@@ -825,6 +825,57 @@ std::string probe(const Probe &p) {
     }
     return denied("mmap: " + errno_text(errno));
   }
+#if defined(__linux__)
+  // SH17e-2, 4.8: each way to a new limit, which the filter refuses: its RLIMIT_DATA soft limit is
+  // the shell's ceiling. Each sets its core-file limit to what it is, which changes nothing.
+  if (p.what == "setrlimit" || p.what == "prlimit") {
+    rlimit now{};
+    ::getrlimit(RLIMIT_CORE, &now);
+    const bool set = p.what == "setrlimit" ? ::setrlimit(RLIMIT_CORE, &now) == 0
+                                           : ::prlimit(0, RLIMIT_CORE, &now, nullptr) == 0;
+    if (!set)
+      return denied(p.what + ": " + errno_text(errno));
+    return allowed("it set its core-file limit by " + p.what);
+  }
+#if defined(__x86_64__)
+  // The same by another architecture's calls, i386's (int 0x80) and x32's, which end a confined
+  // process (SIGSYS): no answer comes from one there.
+  if (p.what == "setrlimit_i386") {
+    rlimit now{};
+    ::getrlimit(RLIMIT_CORE, &now);
+    void *low = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (low == MAP_FAILED)
+      return denied("mmap below 4 GiB: " + errno_text(errno));
+    const auto word = [](rlim_t v) {
+      return v > 0xffffffffu ? std::uint32_t{0xffffffffu} : static_cast<std::uint32_t>(v);
+    };
+    auto *limit = static_cast<std::uint32_t *>(low); // i386's struct rlimit
+    limit[0] = word(now.rlim_cur);
+    limit[1] = word(now.rlim_max);
+    long r = 75; // i386's setrlimit
+    __asm__ volatile("int $0x80"
+                     : "+a"(r)
+                     : "b"(static_cast<long>(RLIMIT_CORE)), "c"(reinterpret_cast<long>(low))
+                     : "memory", "r8", "r9", "r10", "r11");
+    ::munmap(low, 4096);
+    const int got = static_cast<int>(r);
+    if (got != 0)
+      return denied("i386's setrlimit: " + errno_text(-got));
+    return allowed("it set its core-file limit by i386's setrlimit");
+  }
+  if (p.what == "setrlimit_x32") {
+    rlimit now{};
+    ::getrlimit(RLIMIT_CORE, &now);
+    constexpr long kX32 = 0x40000000L; // __X32_SYSCALL_BIT; x32's setrlimit is x86-64's number
+    if (::syscall(kX32 | SYS_setrlimit, RLIMIT_CORE, &now) == 0)
+      return allowed("it set its core-file limit by x32's setrlimit");
+    if (errno == ENOSYS) // the kernel answered it: one built without x32
+      return allowed("the kernel answered x32's setrlimit: " + errno_text(errno));
+    return denied("x32's setrlimit: " + errno_text(errno));
+  }
+#endif
+#endif
 #endif
   if (p.what == "alloc")
     return probe_alloc(p.mib);

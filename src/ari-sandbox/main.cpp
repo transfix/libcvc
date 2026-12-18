@@ -214,13 +214,16 @@ struct Pipe {
 #endif
 };
 
+#if !defined(_WIN32)
 // SH17e-2: an allocation failed past its data limit. It says so on its log and exits with the code
-// the shell reports as out of memory, rather than throw into code that cannot go on without it.
+// the shell reports as out of memory, rather than throw into code that cannot go on without it. It
+// allocates nothing: a fixed line by write(2), then _exit (no atexit handler or destructor runs).
 [[noreturn]] void out_of_memory() {
-  std::fputs("ari-sandbox: an allocation failed: out of memory\n", stderr);
-  std::fflush(stderr);
-  std::_Exit(ca::kSandboxExitOutOfMemory);
+  constexpr char line[] = "ari-sandbox: an allocation failed: out of memory\n";
+  (void)!::write(2, line, sizeof(line) - 1);
+  ::_exit(ca::kSandboxExitOutOfMemory);
 }
+#endif
 
 #if defined(CVC_SANDBOX_TEST_HOOKS)
 [[noreturn]] void crash() {
@@ -839,8 +842,10 @@ int main(int argc, char **argv) {
   }
   if (confinement.files == "landlock")
     hello.capabilities.emplace_back(ca::kSandboxLandlockCapability);
+#if !defined(_WIN32)
   if (!confinement.files.empty()) // Linux: past RLIMIT_DATA an allocation fails (4.7)
     std::set_new_handler(out_of_memory);
+#endif
   if (!transport.send_hello(hello))
     return 1;
   // The reader: what it reads waits in the inbox for the main thread. Its end of file is the
