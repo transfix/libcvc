@@ -80,11 +80,15 @@ report() {
 
   if [ -n "$genhtml" ]; then
     # The lcov names files relative to --root, so genhtml reads the sources from there.
-    # source/inconsistent/unmapped are warnings here, not errors: a document's lines have no
-    # compiler's line table behind them, and a pages-only fault must not hide the figures.
-    (cd "$root" && "$genhtml" "$out/ari-coverage.info" --output-directory "$out/html" \
+    # source/inconsistent/unmapped/category are warnings here, not errors: a document's lines have
+    # no compiler's line table behind them (4.0.19's ari writes a predicate's BRDA on a line with
+    # no DA, which genhtml files under "category"). And a pages-only fault must not hide the
+    # figures: should genhtml still fail, the job goes on without the pages.
+    if ! (cd "$root" && "$genhtml" "$out/ari-coverage.info" --output-directory "$out/html" \
       --title "$title" --legend --branch-coverage \
-      --ignore-errors source,inconsistent,unmapped)
+      --ignore-errors source,inconsistent,unmapped,category); then
+      echo "::warning::genhtml could not render the pages; the lcov and the summaries are still in $out"
+    fi
   fi
 
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
