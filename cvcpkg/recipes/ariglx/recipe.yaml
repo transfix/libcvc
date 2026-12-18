@@ -1,9 +1,8 @@
 schema_version: 1
 recipe:
   name: ariglx
-  upstream_version: "4.0.19"
-  # Bumped 1 -> 2: it depends on ari-media at run time, for bin/ari-sandbox-media (SH17d-7b).
-  cvc_revision: 2
+  upstream_version: "4.0.20"
+  cvc_revision: 1
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
   maintainer_url: "https://cvcpkg.org"
@@ -47,9 +46,9 @@ patches: []
 depends:
   build:
     - name: libcvc
-      version: "==4.0.19"
+      version: "==4.0.20"
     - name: cvcgl
-      version: "==4.0.19"
+      version: "==4.0.20"
     # ariglx itself links VTK's RenderingUI and IOImage modules (its window and --png), beyond
     # what cvcGL links.
     - name: vtk
@@ -62,18 +61,18 @@ depends:
     - name: wasmtime
   runtime:
     - name: libcvc
-      version: "==4.0.19"
+      version: "==4.0.20"
     - name: cvcgl
-      version: "==4.0.19"
+      version: "==4.0.20"
     - name: vtk
     - name: imgui-w32
     - name: sdl3
     - name: python312
     - name: wasmtime
     - name: pycvc-cp312
-      version: "==4.0.19"
+      version: "==4.0.20"
     - name: pycvc-gl-cp312
-      version: "==4.0.19"
+      version: "==4.0.20"
     - name: numpy-cp312
     # ari-media's bin/ari-sandbox-media (docs/roadmap/ARIADNE_SHELL_SH17.md SH17d-7b): ariglx
     # registers cvcMedia's player, so its shell starts that process for an application that runs
@@ -82,7 +81,7 @@ depends:
     # that ships it (two packages with the same file would collide in a prefix), and it adds
     # nothing else to ariglx's closure: libcvc, sdl3 and ffmpeg-lgpl (cvcgl's) are already in it.
     - name: ari-media
-      version: "==4.0.19"
+      version: "==4.0.20"
   host_tools:
     - cmake
     - ninja

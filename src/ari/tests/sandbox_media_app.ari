@@ -4,7 +4,7 @@
 # video (ARIADNE_SHELL.md 4.12), so its clip is cvc://clip.mp4, found on CVC_ARIADNE_PATH
 # (src/ari/tests/media): one second of H.264 (a bar crossing a checker, 192x108).
 
-meta: { name: Sandboxed video, min_libcvc: "4.0.19" }
+meta: { name: Sandboxed video, min_libcvc: "4.0.20" }
 
 root:
   - window: Sandboxed video

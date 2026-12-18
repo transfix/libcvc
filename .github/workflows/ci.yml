@@ -1019,31 +1019,16 @@ jobs:
             || { echo "::error::wasi-sdk bundle has no share/cmake/wasi-sdk-p1.cmake"; exit 1; }
           "$WASI_SDK/bin/wasmtime" --version
 
-      # pegtl's recipe, from cy-pca/cvcpkg after #646. The pegtl recipe in cvcpkg 2.5.16 has no wasi
-      # build, so install-deps takes pegtl for a host tool and leaves it out, and cvc's configure
-      # (find_package(pegtl) REQUIRED) fails. The catalog has pegtl for wasi; only the client's
-      # recipe lags. Drop this step and the --recipes-dir below once the cvcpkg that `version:
-      # latest` installs carries #646 (the publish lane needs that release too).
-      - name: Check out cvcpkg's pegtl recipe (cvcpkg 2.5.16 has no wasi pegtl)
-        if: steps.paths.outputs.run == 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: cy-pca/cvcpkg
-          ref: 5ad9d19f956aa903983de123843ee574a5adc1b0
-          path: _cvcpkg-recipes
-          sparse-checkout: |
-            recipes/pegtl
-          sparse-checkout-cone-mode: false
-
       - name: Install the recipe's wasi deps
         if: steps.paths.outputs.run == 'true'
         run: |
           mkdir -p "$WASI_DEPS"
           cvcpkg install-deps cvcpkg/recipes/libcvc --prefix "$WASI_DEPS" \
-            --recipes-dir "$GITHUB_WORKSPACE/_cvcpkg-recipes/recipes" \
             --platform wasi --arch wasm32 --config release --link static \
             --no-fallback-to-source \
             || { echo "::error::failed to install libcvc's wasi deps"; exit 1; }
+          # cvcpkg before 2.5.17 (cy-pca/cvcpkg#646) took pegtl for a host tool on wasi and left it
+          # out, and cvc's configure (find_package(pegtl) REQUIRED) then failed.
           test -f "$WASI_DEPS/share/pegtl/cmake/pegtl-config.cmake" \
             || { echo "::error::install-deps left pegtl out of the wasi prefix"; exit 1; }
 

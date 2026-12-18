@@ -10,7 +10,7 @@
 #
 # ctest ari_media_sandboxed_video, and ari-media's package check (publish-cvcpkg.yml).
 
-meta: { name: Sandboxed media, min_libcvc: "4.0.19" }
+meta: { name: Sandboxed media, min_libcvc: "4.0.20" }
 
 state:
   apps:

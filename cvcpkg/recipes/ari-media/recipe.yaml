@@ -1,12 +1,8 @@
 schema_version: 1
 recipe:
   name: ari-media
-  upstream_version: "4.0.19"
-  # Bumped 1 -> 2: the package carries bin/ari-sandbox-media (SH17d-7b), the sandbox process whose
-  # players decode a sandboxed application's video: and audio: media. Without it ari-media's shell
-  # started ari-sandbox for such an application, whose videos failed, saying its process plays no
-  # media.
-  cvc_revision: 2
+  upstream_version: "4.0.20"
+  cvc_revision: 1
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
   maintainer_url: "https://cvcpkg.org"
@@ -51,12 +47,12 @@ patches: []
 depends:
   build:
     - name: libcvc
-      version: "==4.0.19"
+      version: "==4.0.20"
     - name: sdl3
     - name: ffmpeg-lgpl
   runtime:
     - name: libcvc
-      version: "==4.0.19"
+      version: "==4.0.20"
     - name: sdl3
     - name: ffmpeg-lgpl
   host_tools:

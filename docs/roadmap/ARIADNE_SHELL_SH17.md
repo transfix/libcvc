@@ -619,8 +619,7 @@ trip.
 - the DSL and its stdlib;
 - the state verbs, on the replica;
 - `msg-*` on its own channels, and timers;
-- `raster-*` painting and the granted `stream-*` verbs (their frames cross as pictures; see part 4
-  below);
+- `raster-*` painting (its frames cross to the shell; see part 4 below);
 - `data-*`, when granted. The data store for a sandboxed mount lives in the sandbox process;
 - wasm guests;
 - the decoders.
@@ -632,7 +631,9 @@ trip.
 - `open-url`, which the shell accepts for `https:` alone, and for `http:` to localhost in tests;
 - `file-pick`, `save-url` and `data-save`;
 - the mount verbs (`app-open` as `request.open`, `app-request-view`, ...);
-- the network verbs (4.9).
+- the network verbs (4.9);
+- the granted `stream-*` verbs, whose producers and consumers are the shell's devices and links
+  (as built, SH17d-7c).
 
 **Files the user picks.** A file the user picks (`file-pick`) is a capability, not a path. The
 child gets a handle, and reads the file's bytes through the shell. When the child names a file for
@@ -705,9 +706,11 @@ process stops.
     frame due at each moment.
 
   So the child needs no audio device (SH17-Q18).
-- **Rasters and streams**: `raster-*` painting and granted `stream-*` verbs run in the sandbox
-  process. Each published frame crosses as a picture. (As built, a raster's frames cross as the
-  `rgba8.patch` frames they are in process, checked in the shell; 5.5, SH17d-5.)
+- **Rasters**: `raster-*` painting runs in the sandbox process. Each published frame crosses as a
+  picture. (As built, a raster's frames cross as the `rgba8.patch` frames they are in process,
+  checked in the shell; 5.5, SH17d-5.) The granted `stream-*` verbs are calls instead: what
+  produces into a stream or consumes one is a camera, a microphone, a speaker or a call's link,
+  which the child may not open (SH17-Q18, SH17e), so its streams are the shell's (5.5, SH17d-7c).
 - **Scene sources**: `source: { file }`, material textures, SDF meshes and assets. (As built,
   each file the shell fetched crosses as bytes, and the shell builds its nodes from what comes
   back; 5.5, SH17d-6a.)
@@ -2124,7 +2127,8 @@ before.
   process binds them itself (`bind_raster_intrinsics`, no document in `init:`, as in process) and
   never calls the shell for them. Only verbs its principal may use are its own. The granted
   `stream-*` verbs stay host calls: a stream's producers (cvcGL's media verbs, a room's publish)
-  run in the shell, and they move with the players (SH17d-7).
+  run in the shell. SH17d-7 moved the players' decoding, not any device, so they stay there
+  (SH17d-7c).
 - **Nothing in state.** A raster in the process keeps no descriptor and no frames at its token
   (`raster_params::keep_in_state`, `stream_params::descriptor`): those writes would reach the
   shell through the replica, whose gate admits no stream data. Its stream is in the process's
@@ -2172,8 +2176,8 @@ before.
     which the shell shows at its in-process token, holding nothing of it in state. (A raster
     painted in the shell keeps its descriptor and frames as data at its token, under the mount,
     and `move_state_refusal` refuses a move while there is data there.)
-- **Left for later.** A raster's `mirror` in the sandbox process. The `stream-*` verbs and a
-  player's frames (SH17d-7).
+- **Left for later.** A raster's `mirror` in the sandbox process. A player's frames (SH17d-7b) and
+  the `stream-*` verbs (SH17d-7c).
 
 **SH17d-6a: a mounted scene's sources, parsed in the sandbox process.** 4.6's scene sources: the
 files an application's `scene:` nodes name, when the application runs in a process of its own, are
@@ -2539,7 +2543,7 @@ presenter does in process.
   - cvcpkg's `ari-media` recipe builds cvcMedia on its own, without `ari-sandbox`, so its
     sandboxed applications' videos say their process plays no media until it builds and ships
     `ari-sandbox-media`;
-  - (SH17d-7c) the `stream-*` verbs.
+  - (SH17d-7c) the `stream-*` verbs, below.
 - **Tested**:
   - `ariadne_sandbox_players_test`, in a real `ari-sandbox-test`, whose players play a feed the
     test scripts (no FFmpeg):
@@ -2568,6 +2572,57 @@ presenter does in process.
     - a player made with its route opens, plays, seeks and ends; when the process goes it fails,
       saying so;
     - on Windows the process has no FFmpeg loaded at start.
+
+**SH17d-7c: the `stream-*` verbs of an application in its own process are the shell's.** 4.6
+listed the granted `stream-*` verbs among what runs in the process. They do not, as built.
+`stream-open`, `stream-info` and `stream-close` only open, describe and close a stream. What
+produces into a stream or consumes one, besides a raster, is a cvcGL media verb that needs a
+device or a call's link in the shell (`stream-capture-camera`, `stream-capture-audio`,
+`stream-play-audio`, `stream-set-muted`, `link:`) or a room's (`room-publish`, `room-subscribe`).
+The child may open neither (SH17-Q18, SH17e), and SH17d-7b moved decoding, not devices. So the
+verbs stay granted host calls (`run_call`): each runs in the shell at the caller's scope, its stream
+in the shell's document's table, where the media verbs find it. SH17d-7c makes that path whole.
+
+- **Nothing of them in its state.** The shell marks an application's scope while its state is its
+  process's replica (`stream_registry::set_process_scope`: `start_sandbox`, a finished move;
+  cleared when its mount closes). A stream opened at or under it keeps no descriptor
+  (`stream::open`), so neither its value nor its stats cross into the process's tree; the shell's
+  consumers find it by its token in the registry, as they find a raster's.
+- **Bounded.** `stream-open` there refuses, saying why:
+  - a picture past the sandbox's caps (8192 a side, 40 megapixels), as its rasters are;
+  - more than 32 streams of its open at once (`kSandboxStreamsMax`);
+  - frame pools past 512 MiB in all (`kSandboxStreamBytes`; a pool is its frame's bytes by the
+    slabs its subscribers' rings and its producer need, `stream::pool_bytes`).
+- **Owned by the application.** The document's stream table records the scope each stream is for:
+  the one that opened it, or that took it (`room-subscribe`'s proxy, whose token is its
+  publisher's). `quit_app` closes them (`close_scope_streams`): when it quits, its process stops,
+  it restarts or its mount closes. Each companion's hold goes first (`add_stream_closer`: cvcGL's
+  audio players, their pumps joined and their sound devices closed), then each stream, its producer
+  joined. Before, they lasted until the shell's Runtime went. The same holds in process, where an
+  application's streams keep their descriptors.
+- **A move.** A stream an application holds in process keeps its descriptor in its state and its
+  producer in the shell, so a move is refused while it has one, naming it (*it has 1 stream open
+  (...), which a move does not carry yet*). Once moved, its streams are opened as above.
+- **Left for later**:
+  - a stream's `seq` and `evt` events go to the shell's scheduler, so an application in its own
+    process reads its stream with `stream-info`, not by waiting on those channels;
+  - a closed stream's descriptor keeps its stats as data, which holds a move (5.6) until the
+    application deletes it;
+  - the frame pools are bounded by the 512 MiB above, not counted in the mount's memory.
+- **Tested**:
+  - `stream_test`: a stream opened under a marked scope keeps no descriptor and installs its token,
+    the innermost marked scope is named, another app's registry has none, and unmarked one keeps
+    its descriptor again;
+  - `ariadne_sandbox_programs_test`, through a real `ari-sandbox-test`:
+    - a stream it opens is fed here by a producer (as a camera's would be, through a granted test
+      verb), drawn by a consumer here, and live with frames by `stream-info` from its process; it
+      is in neither tree and the replica refused nothing; `stream-close` there closes it here;
+    - its streams close when its process stops and when it quits;
+    - a picture past the caps, pools past 512 MiB and a 33rd stream are refused, saying why;
+    - in process its stream keeps its descriptor, opens unbounded by those caps, and goes when it
+      quits, its descriptor saying *closed*;
+  - `ariadne_sandbox_move_test`: a stream it holds refuses a move, naming it; closed, it moves, and
+    a stream it opens there keeps nothing in state.
 
 ### 5.6 As built in SH17f
 

@@ -27,7 +27,10 @@
 //   - 5.4 a nested load:'s links behave the same out of process as in: its module reads through
 //     them, the shell's writes to their targets reach it, and writes through them land where they
 //     land in process, with nothing refused;
-//   - SH17d-5 its rasters are painted there and shown here, at the token they have in process.
+//   - SH17d-5 its rasters are painted there and shown here, at the token they have in process;
+//   - SH17d-7c its streams are the shell's, opened at its calls: fed and drawn here, read by
+//     stream-info there, with nothing of them in its state; bounded; closed when its process stops
+//     or it quits (in process too, where they keep their descriptors).
 
 #include "temp_path.h"
 
@@ -37,9 +40,9 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
-#include <cvc/ariadne/data.h>  // DataStore: what a granted data-load bound
+#include <cvc/ariadne/data.h>         // DataStore: what a granted data-load bound
 #include <cvc/ariadne/doc_coverage.h> // ACV-5: its process's own shard
-#include <cvc/ariadne/files.h> // picked_files: a picked file's handle
+#include <cvc/ariadne/files.h>        // picked_files: a picked file's handle
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_calls.h>
@@ -47,15 +50,19 @@
 #include <cvc/ariadne/sandbox_programs.h>
 #include <cvc/ariadne/sandbox_replica.h>
 #include <cvc/ariadne/stream/raster.h>
+#include <cvc/ariadne/stream/stream.h>
 #include <cvc/ariadne/stream/stream_channel.h>
 #include <cvc/ariadne/stream/stream_registry.h>
+#include <cvc/ariadne/stream/synthetic_source.h> // SH17d-7c a camera's frames, without a camera
 #include <cvc/ariadne/stream_intrinsics.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/builtins.h> // register_fn: test-stream-feed
 #include <cvc/state/state_exec/coverage_file.h>
+#include <cvc/state/state_exec/intrinsics.h> // intrinsics_context, document_scope
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -63,6 +70,7 @@
 #include <optional>
 #include <regex>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -265,6 +273,30 @@ struct Shell {
     return n;
   }
 };
+
+// SH17d-7c the camera's synthetic path (stream-capture-camera synthetic: #t) without cvcGL: a host
+// verb an application may be granted, which starts a producer here for a stream its document holds.
+void register_feed_verb(cvc::app &app) {
+  namespace sx = cvc::ariadne::stream;
+  ca::register_action_intrinsics(
+      app, "test.stream-feed",
+      [](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+        se::document_scope *doc = ictx.document;
+        se::builtins::register_fn(
+            env, "test-stream-feed", [doc](std::span<const se::value_t> args) -> se::value_t {
+              const auto *token = args.empty() ? nullptr : std::get_if<std::string>(&args[0].v);
+              sx::stream *s = token ? ca::document_stream(doc, *token) : nullptr;
+              if (!s)
+                return se::value_t(false);
+              s->start_producer(
+                  std::make_unique<sx::synthetic_source>(s->format().w, s->format().h, 30.0), 30.0);
+              return se::value_t(true);
+            });
+      });
+}
+
+const std::vector<std::string> kStreamVerbs = {"stream-open", "stream-info", "stream-close",
+                                               "test-stream-feed"};
 
 struct Programs : ::testing::Test {
   fs::path dir;
@@ -1140,4 +1172,148 @@ root:
   EXPECT_EQ(in[7], ".includes.inner.cfg.color=blue") << "its own child";
   EXPECT_EQ(in[8], ".includes.inner.seen=8");
   EXPECT_EQ(in[9], ".counter");
+}
+
+// ── SH17d-7c its streams ─────────────────────────────────────────────────────────────────────────
+
+// A stream it opens is the shell's, opened at its call: a producer here feeds it (as a camera's
+// would), a consumer here draws it, and stream-info from its process says so. It keeps no
+// descriptor: nothing of it is in the shell's copy of the application or crosses into its process's
+// tree, and the replica refused nothing. Closed from there, it goes here.
+TEST_F(Programs, ItsStreamsAreTheShellsAndNothingOfThemCrossesIntoItsTree) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, true, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  register_feed_verb(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.process());
+  const std::string token = s.sub + ".streams.cam";
+  const std::string open_and_feed =
+      "(let ((h (stream-open (dict \"id\" \"cam\" \"w\" 64 \"h\" 32))))"
+      " (state-set \"token\" (get-attr h \"token\"))"
+      " (state-set \"fed\" (if (test-stream-feed (get-attr h \"token\")) \"yes\" \"no\")))";
+  EXPECT_EQ(s.run(open_and_feed), "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".token") == token; }))
+      << val(s.app, s.sub + ".token");
+  EXPECT_EQ(val(s.app, s.sub + ".fed"), "yes");
+  sx::stream_channel *ch = sx::stream_registry::for_app(s.app).lookup(token);
+  ASSERT_NE(ch, nullptr) << "the shell's";
+  // At the depth its pool was sized for (stream-open's subscriber_depth, 3).
+  std::shared_ptr<sx::subscription> sub = ch->subscribe(sx::deliver_mode::ring, 3);
+  ASSERT_NE(sub, nullptr);
+  sx::frame_ptr f;
+  ASSERT_TRUE(s.pump_until([&] { return sub->try_pop(f); })) << "its frames, drawn here";
+  EXPECT_EQ(f->size, 64u * 32u * 4u);
+  const std::string info = "(let ((i (stream-info \"" + token + "\")))" +
+                           " (state-set \"live\" (if (get-attr i \"live\") \"yes\" \"no\"))"
+                           " (state-set \"published\" (get-attr i \"published\"))"
+                           " (state-set \"seen\" (if (state-exists \"streams.cam\") \"yes\""
+                           " \"no\")))";
+  EXPECT_EQ(s.run(info), "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".live") == "yes"; }))
+      << val(s.app, s.sub + ".live");
+  EXPECT_GT(std::atoi(val(s.app, s.sub + ".published").c_str()), 0);
+  EXPECT_EQ(val(s.app, s.sub + ".seen"), "no") << "nothing of it in its process's tree";
+  const std::vector<std::string> kids = cvc::state::instance(s.app)(s.sub).childNames();
+  EXPECT_EQ(std::count(kids.begin(), kids.end(), "streams"), 0) << "nor in the shell's copy";
+  const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+  EXPECT_EQ(s.run("(stream-close \"" + token + "\")"), "");
+  EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }));
+}
+
+// Its streams go with its process: when it stops on its own, their producers stop and they close
+// here, and the shell holds none for it.
+TEST_F(Programs, ItsStreamsCloseWhenItsProcessStops) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, true, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  register_feed_verb(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  const std::string token = s.sub + ".streams.cam";
+  EXPECT_EQ(s.run("(test-stream-feed (get-attr (stream-open (dict \"id\" \"cam\" \"w\" 16 \"h\""
+                  " 16)) \"token\"))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return sx::stream_registry::for_app(s.app).lookup(token); }));
+  ASSERT_TRUE(s.process()->send(se::make_dict({{"k", se::value_t(std::string("test.crash"))}})));
+  ASSERT_TRUE(s.pump_until([&] { return s.status() == "stopped"; })) << s.status();
+  EXPECT_EQ(sx::stream_registry::for_app(s.app).lookup(token), nullptr);
+  EXPECT_TRUE(ca::scope_streams(&s.rt().document_scope(), s.sub).empty());
+}
+
+// ... and when it quits, which ends its process.
+TEST_F(Programs, ItsStreamsCloseWhenItQuits) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, true, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  register_feed_verb(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  const auto p = s.process();
+  ASSERT_TRUE(p);
+  const std::string token = s.sub + ".streams.cam";
+  EXPECT_EQ(s.run("(test-stream-feed (get-attr (stream-open (dict \"id\" \"cam\" \"w\" 16 \"h\""
+                  " 16)) \"token\"))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return sx::stream_registry::for_app(s.app).lookup(token); }));
+  s.click_menu("Quit Boxed");
+  EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }));
+  EXPECT_TRUE(ca::scope_streams(&s.rt().document_scope(), s.sub).empty());
+  EXPECT_TRUE(s.pump_until([&] { return p->state() == ca::SandboxState::stopped; }, 30000));
+}
+
+// What it opens is bounded as its rasters are: a picture within the sandbox's caps, at most
+// kSandboxStreamsMax open at once, and their frames within kSandboxStreamBytes. Each refusal says
+// why, and what it opened stays.
+TEST_F(Programs, WhatItOpensIsBounded) {
+  Shell s(dir, true, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  const auto open = [&](const std::string &id, const std::string &opts) {
+    const std::string key = "e_" + id;
+    const std::string how = s.run("(let ((h (stream-open (dict \"id\" \"" + id + "\" " + opts +
+                                  "))))" + " (state-set \"" + key +
+                                  "\" (if (get-attr h \"ok\") \"ok\" (get-attr h \"error\"))))");
+    if (!how.empty())
+      return how;
+    s.pump_until([&] { return !val(s.app, s.sub + "." + key).empty(); });
+    return val(s.app, s.sub + "." + key);
+  };
+  const std::string wide = open("wide", "\"w\" 9000 \"h\" 10");
+  EXPECT_TRUE(contains(wide, "a 9000 x 10 stream is past the 8192 a side")) << wide;
+  // 4096 x 4096 RGBA is 64 MiB a frame; two subscribers' rings and the producer's are 10 frames.
+  const std::string deep = open("deep", "\"w\" 4096 \"h\" 4096 \"expected_subscribers\" 2");
+  EXPECT_TRUE(contains(deep, "would hold 640 MiB of frames, past the 512 MiB")) << deep;
+  for (std::size_t i = 0; i < ca::kSandboxStreamsMax; ++i)
+    EXPECT_EQ(open("s" + std::to_string(i), "\"w\" 16 \"h\" 16"), "ok") << i;
+  const std::string more = open("more", "\"w\" 16 \"h\" 16");
+  EXPECT_TRUE(contains(more, "has 32 streams open, the most one in its own process may")) << more;
+  EXPECT_EQ(ca::scope_streams(&s.rt().document_scope(), s.sub).size(), ca::kSandboxStreamsMax);
+}
+
+// In the shell's process (its own process off) its scope is no process's: its stream keeps its
+// descriptor in its state as before, and is not bounded so; it goes when it quits, its descriptor
+// saying so.
+TEST_F(Programs, InProcessItsStreamsKeepTheirDescriptorAndGoWhenItQuits) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, false, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  register_feed_verb(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  EXPECT_FALSE(s.process());
+  const std::string token = s.sub + ".streams.cam";
+  EXPECT_EQ(s.run("(test-stream-feed (get-attr (stream-open (dict \"id\" \"cam\" \"w\" 9000"
+                  " \"h\" 10)) \"token\"))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return sx::stream_registry::for_app(s.app).lookup(token); }));
+  EXPECT_EQ(val(s.app, token), "live") << "its descriptor";
+  s.click_menu("Quit Boxed");
+  EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }))
+      << "closed when it quit";
+  EXPECT_EQ(val(s.app, token), "closed");
 }

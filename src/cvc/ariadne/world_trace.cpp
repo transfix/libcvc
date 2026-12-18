@@ -398,12 +398,14 @@ input_trace_header world_trace_header(const AppRuntime &rt, const world_trace_op
   h.seed = o.seed;
   h.dt = clock.fixed_dt(); // the world follows the clock quantum by quantum
   h.world_id = o.world_id;
-  h.world = obj()
-                .str("kind", kWorldTraceKind)
-                .str("document", path)
-                .str("sha256", sha)
-                .str("prefix", rt.prefix())
-                .done();
+  obj world = obj()
+                  .str("kind", kWorldTraceKind)
+                  .str("document", path)
+                  .str("sha256", sha)
+                  .str("prefix", rt.prefix());
+  if (const WorldVehicles *v = w->vehicles())
+    world.num("nav_scale", v->nav_scale()); // the frame its navigators plan in from tick 0
+  h.world = world.done();
   for (const entity_info &e : by_id(w->vehicles())) {
     input_trace_agent a;
     a.id = e.id;
@@ -487,13 +489,20 @@ void trace_set_wander(WorldVehicles &v, input_trace_recorder *rec, bool wander) 
     rec->event("world.wander", obj().flag("on", wander).done());
 }
 
+void trace_set_nav_scale(WorldVehicles &v, input_trace_recorder *rec, double scale) {
+  const bool changes = scale != v.nav_scale();
+  v.set_nav_scale(scale); // throws for a scale that is not finite and > 0, recording nothing
+  if (rec && changes)
+    rec->event("world.nav_scale", obj().num("scale", scale).done());
+}
+
 bool apply_world_trace_event(WorldVehicles &v, const input_trace_record &e,
                              const std::map<std::uint64_t, std::string> &policy_files) {
   if (e.type != input_trace_record::kind::event)
     return false;
-  static const char *const kVerbs[] = {"world.spawn", "world.despawn",       "entity.intent",
-                                       "entity.goal", "entity.clear_intent", "entity.policy",
-                                       "entity.pose", "entity.command",      "world.wander"};
+  static const char *const kVerbs[] = {
+      "world.spawn",   "world.despawn", "entity.intent",  "entity.goal",  "entity.clear_intent",
+      "entity.policy", "entity.pose",   "entity.command", "world.wander", "world.nav_scale"};
   if (std::find_if(std::begin(kVerbs), std::end(kVerbs),
                    [&](const char *k) { return e.name == k; }) == std::end(kVerbs))
     return false;
@@ -503,6 +512,10 @@ bool apply_world_trace_event(WorldVehicles &v, const input_trace_record &e,
     const tj::value args = tj::parse(e.args);
     if (e.name == "world.wander") {
       v.set_wander(rd_flag(args, "on", true));
+      return true;
+    }
+    if (e.name == "world.nav_scale") {
+      v.set_nav_scale(rd_num(args, "scale", 0.0)); // throws for a missing or bad scale
       return true;
     }
     const std::uint64_t id = rd_id(args);
@@ -562,7 +575,7 @@ namespace {
 bool reshapes(const input_trace_record &r) {
   return r.type == input_trace_record::kind::event &&
          (r.name == "world.spawn" || r.name == "world.despawn" || r.name == "entity.pose" ||
-          r.name == "entity.policy");
+          r.name == "entity.policy" || r.name == "world.nav_scale");
 }
 } // namespace
 
@@ -572,6 +585,7 @@ struct world_replay::impl {
   world_replay_options o;
   std::uint64_t every = 0;
   std::string doc, prefix;
+  double nav_scale = 0.0; // the header's (0: a trace from before it was recorded)
   std::vector<std::string> notes;
   std::unique_ptr<AppRuntime> rt;
   SceneWorld *w = nullptr;
@@ -609,6 +623,13 @@ struct world_replay::impl {
     w = rt->scene_world();
     if (!w || (!w->vehicles() && !t.header.agents.empty()))
       fail("the document '" + doc + "' runs no world with entities here");
+    if (nav_scale > 0.0 && w->vehicles()) {
+      try {
+        w->vehicles()->set_nav_scale(nav_scale); // the navigators' frame, as recorded
+      } catch (const std::exception &ex) {
+        fail(std::string("the header's nav_scale: ") + ex.what());
+      }
+    }
     cvc::world_clock &clock = app.world_clock();
     if (!play) {
       play = std::make_unique<input_trace_player>(app, clock, t);
@@ -731,6 +752,7 @@ world_replay::world_replay(cvc::app &app, input_trace trace, world_replay_option
     d.notes.push_back("entity " + std::to_string(id) + "'s policy from " + file +
                       ", not the recorded one");
   d.prefix = rd_str(wj, "prefix");
+  d.nav_scale = rd_num(wj, "nav_scale", 0.0);
   d.load();
   if (d.every > 0)
     d.keep();
