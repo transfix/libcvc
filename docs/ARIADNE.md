@@ -12551,16 +12551,18 @@ cover it.
 
 In libcvc's CI, `package-linux / libcvc-release` runs its tests with `CVC_ARI_COVERAGE` set
 (the heavy suites of a push run aside). `tools/ari_coverage/ci_lane.sh report` then writes the
-strict report, genhtml's pages (artifact `ari-coverage-html`) and the summary into the job's
-summary, and the lcov goes to Codecov under flag `ariadne-dsl`, apart from the C++ figure (flag
-`cpp`). `ci_lane.sh gate` fails the job when the gated document % is below `ARI_COVERAGE_MIN`; while
-that is empty the lane only reports. The script holds no libcvc path, so another repository with
+strict report: `ari-coverage.txt`, a plain-text table of the gated figure and each file's path,
+area, lines covered of its lines and document % (the summary's figures, printed in the job's log),
+the lcov, genhtml's pages and the Markdown summary, which also goes into the job's summary. All of
+them are the artifact `ari-coverage-html`; no coverage service is involved (Joe, 2026-12-17: our
+own tooling, not Codecov). `ci_lane.sh gate` fails the job when the gated document % is below
+`ARI_COVERAGE_MIN`; while that is empty the lane only reports. The script holds no libcvc path, so another repository with
 documents gets the same lane from the reusable workflow `.github/workflows/ari-coverage.yml`
 (`workflow_call`): its test job runs its document tests as before with `CVC_ARI_COVERAGE` set
 (any host from libcvc 4.0.19 on writes the shards) and uploads that directory as the artifact
 `ari-coverage-shards` (several jobs: `ari-coverage-shards-<job>` each, all counted), and a job that `uses: transfix/libcvc/.github/workflows/ari-coverage.yml@master`
 with its own `code-base:` installs a released `ari` and lcov from cvcpkg, runs `ci_lane.sh` over
-the shards, and uploads the pages and the `ariadne-dsl` lcov; `min:` is its `ARI_COVERAGE_MIN`.
+the shards, and uploads the text report, the lcov and the pages; `min:` is its `ARI_COVERAGE_MIN`.
 The header of the workflow shows a caller, and `ari-coverage-selftest.yml` runs it on a few of
 libcvc's own documents.
 

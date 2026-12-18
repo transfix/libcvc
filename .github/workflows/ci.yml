@@ -2704,23 +2704,11 @@ jobs:
           path: build/coverage_html/
           retention-days: 30
 
-      # Flag `cpp`, so the C++ figure stays apart from the Ariadne one (flag `ariadne-dsl`, below);
-      # codecov.yml gives each flag its own statuses.
-      - name: Upload coverage to Codecov
-        if: matrix.kind == 'libcvc' && matrix.build_type == 'Debug'
-        uses: codecov/codecov-action@v4
-        with:
-          files: build/coverage_filtered.info
-          flags: cpp
-          fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-
       # ── Ariadne document and DSL coverage (ACV-6; docs/ARIADNE.md section 13) ──
-      # The shards "Run tests" wrote, over tools/ari_coverage/code_base.txt: lcov, genhtml's pages
-      # and the Markdown summary (into the job summary), by tools/ari_coverage/ci_lane.sh, which
-      # holds no libcvc path so another repository's CI can run it (ACV-9). The gate is the last
-      # step, as the C++ one is.
+      # The shards "Run tests" wrote, over tools/ari_coverage/code_base.txt: the per-file text
+      # report (ari-coverage.txt, printed here), lcov, genhtml's pages and the Markdown summary
+      # (into the job summary), by tools/ari_coverage/ci_lane.sh, which holds no libcvc path so
+      # another repository's CI can run it (ACV-9). The gate is the last step, as the C++ one is.
       - name: Ariadne document coverage report
         id: aricov
         if: matrix.name == 'libcvc-release'
@@ -2744,22 +2732,6 @@ jobs:
           path: ${{ runner.temp }}/aricov-report/
           if-no-files-found: error
           retention-days: 30
-
-      # Only the lcov file: no search, no gcov plugin (the C++ upload's gcov pass takes minutes) and
-      # no line fixes, which are for C-like sources.
-      - name: Upload Ariadne document coverage to Codecov
-        if: steps.aricov.outcome == 'success'
-        uses: codecov/codecov-action@v4
-        with:
-          files: ${{ runner.temp }}/aricov-report/ari-coverage.info
-          flags: ariadne-dsl
-          name: ariadne-dsl
-          disable_search: true
-          disable_file_fixes: true
-          plugins: noop
-          fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Pack libcvc tarball
         if: matrix.kind == 'libcvc'

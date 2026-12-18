@@ -1414,9 +1414,10 @@ jobs:
         run: cmake --build build --target coverage
       
       - name: Upload Coverage
-        uses: codecov/codecov-action@v3
+        uses: actions/upload-artifact@v4
         with:
-          files: ./build/coverage.info
+          name: coverage-report
+          path: ./build/coverage_html/
 ```
 
 ### Running Tests in CI

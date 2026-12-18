@@ -3,9 +3,9 @@
 # CVC_ARI_COVERAGE set, the shards go up as an artifact, and the workflow, at this commit, reports
 # them over tools/ari_coverage/code_base.txt.
 #
-# It checks the plumbing, not libcvc's figure (package-linux / libcvc-release measures that), so it
-# sends nothing to Codecov. The documents are this commit's and the host is the newest release,
-# so a document test that fails here is a warning; a run that writes no shard fails.
+# It checks the plumbing, not libcvc's figure (package-linux / libcvc-release measures that). The
+# documents are this commit's and the host is the newest release, so a document test that fails
+# here is a warning; a run that writes no shard fails.
 name: Ariadne coverage workflow check
 
 on:
@@ -83,4 +83,3 @@ jobs:
       code-base: tools/ari_coverage/code_base.txt
       libcvc-ref: ${{ github.event.pull_request.head.sha || github.sha }}
       title: Ariadne coverage workflow check (libcvc documents, released ari)
-      codecov: false

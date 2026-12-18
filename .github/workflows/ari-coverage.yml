@@ -9,12 +9,15 @@
 #
 # - `ari coverage report --strict` over the caller's code_base.txt (the format is described in
 #   libcvc's tools/ari_coverage/code_base.txt), and again without --strict for the gap;
-# - genhtml's pages, as the artifact `ari-coverage-html`;
+# - ari-coverage.txt, the plain-text report (the gated figure, then each file's path, area, lines
+#   covered/lines and document %), printed in the job's log;
+# - that, the lcov, the Markdown summaries and genhtml's pages, as the artifact
+#   `ari-coverage-html`;
 # - the summary in the job summary;
-# - the lcov to Codecov under flag `ariadne-dsl`, with the caller's CODECOV_TOKEN if it has one
-#   (a refused upload never fails the job);
 # - and a gate, report-only while `min` is empty (ACV-D5: report-only for two weeks, then the
 #   measured figure minus 1 pp, raised monthly).
+#
+# Nothing goes to a coverage service: the reports are our own tooling's (Joe, 2026-12-17).
 #
 # Every Ariadne host (ari, arigl, ariglx, ari-media, arix, arisrvx) of libcvc 4.0.19 or newer
 # writes a shard per app when CVC_ARI_COVERAGE names a directory, so the caller's commands do not
@@ -41,7 +44,6 @@
 #       uses: transfix/libcvc/.github/workflows/ari-coverage.yml@master
 #       with:
 #         code-base: ci/ari_coverage/code_base.txt
-#       secrets: inherit
 #
 # The shards name each document by its absolute path on the test runner. On GitHub's hosted
 # runners every job of a repository checks it out at the same path, so the report finds them
@@ -87,14 +89,6 @@ on:
         description: The pages' title and the job summary's heading.
         type: string
         default: Ariadne document coverage
-      flag:
-        description: The Codecov flag.
-        type: string
-        default: ariadne-dsl
-      codecov:
-        description: Upload the lcov to Codecov.
-        type: boolean
-        default: true
       allow-no-shards:
         description: >-
           A run with no shard is a warning and the job reports nothing, rather than an error: for a
@@ -110,9 +104,6 @@ on:
         description: The transfix/libcvc ref the script and the cvcpkg installer come from; the ref in `uses:`.
         type: string
         default: master
-    secrets:
-      CODECOV_TOKEN:
-        required: false
 
 permissions:
   contents: read
@@ -215,22 +206,6 @@ jobs:
           path: ${{ runner.temp }}/aricov-report/
           if-no-files-found: error
           retention-days: 30
-
-      # Only the lcov file: no search, no gcov plugin, no line fixes (they are for C-like
-      # sources). Without a token Codecov refuses it, and the job goes on.
-      - name: Upload Ariadne document coverage to Codecov
-        if: inputs.codecov && steps.gather.outputs.shards != '0'
-        uses: codecov/codecov-action@v4
-        with:
-          files: ${{ runner.temp }}/aricov-report/ari-coverage.info
-          flags: ${{ inputs.flag }}
-          name: ${{ inputs.flag }}
-          disable_search: true
-          disable_file_fixes: true
-          plugins: noop
-          fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Enforce Ariadne document coverage gate
         if: steps.gather.outputs.shards != '0'
