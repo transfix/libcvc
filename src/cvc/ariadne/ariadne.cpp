@@ -3959,6 +3959,9 @@ struct Runtime::Impl {
   std::string start_sandbox(MountSlot &slot); // "" started, else why not
   // SH17d the launcher every sandbox process starts from (an open's, a move's), made at the first.
   SandboxLauncher &sandbox_launcher();
+  // SH17d `p` was refused as from another build and its launcher now starts its fallback: true
+  // when its start is to be tried once more (the shell says why, once).
+  bool falls_back(const SandboxProcess &p);
   // SH17d its slot's decode and player routes, made the first time, given its slot's process.
   void route_decodes(MountSlot &slot);
   // 4.7 its process answered: "not isolated" unless the OS confines that process.
@@ -10090,15 +10093,35 @@ bool Runtime::Impl::icons_apart(const std::string &scope) {
 // SH17d-7b (SH17-Q17) the launcher this shell's sandbox processes start from, made at the first,
 // an application's open or a move's (SH17f): a shell that plays media starts ari-sandbox-media
 // where it is installed beside ari-sandbox, so its applications' players decode in their processes;
-// else ari-sandbox, whose players fail, saying it plays no media.
+// else ari-sandbox, whose players fail, saying it plays no media. One of another build than this
+// libcvc (a stale build, a libcvc published again without it) falls back on ari-sandbox, so its
+// applications start with players that fail as they would without it (falls_back).
 SandboxLauncher &Runtime::Impl::sandbox_launcher() {
   if (!sandboxes_) {
     SandboxOptions o = sandbox_options_;
-    if (o.binary.empty() && media::have_player_factory(app))
+    if (o.binary.empty() && media::have_player_factory(app)) {
       o.binary = sandbox_binary("ari-sandbox-media");
+      if (!o.binary.empty()) {
+        o.fallback = sandbox_binary();
+        o.fallback_args = o.extra_args;
+      }
+    }
     sandboxes_ = std::make_unique<SandboxLauncher>(o);
   }
   return *sandboxes_;
+}
+
+// SH17d its process's Hello named another build (kSandboxAnotherBuild), and its launcher has a
+// fallback: the first such refusal switches the launcher to it for good, each start refused so
+// is tried once more (a start from the fallback is never tried again), and the log says why.
+bool Runtime::Impl::falls_back(const SandboxProcess &p) {
+  if (!sandboxes_ || !sandboxes_->fall_back(p))
+    return false;
+  warn_once("ari: " + p.binary().filename().string() + " is from another build (" +
+            p.hello().build_id + "; this shell's libcvc is " + sandbox_build_id() +
+            "): its sandbox processes start from " +
+            sandboxes_->options().fallback.filename().string() + " instead");
+  return true;
 }
 
 // SH17d what an application in a process of its own binds is decoded in that process: the store
@@ -10168,6 +10191,11 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     const SandboxState st = slot.process ? slot.process->state() : SandboxState::stopped;
     if (st == SandboxState::starting)
       return;
+    if (st == SandboxState::stopped && slot.process && falls_back(*slot.process)) {
+      if (const std::string why = start_sandbox(slot); !why.empty()) // again, from the fallback
+        return refuse_mount(slot, why);
+      return;
+    }
     slot.awaiting_hello = false;
     if (st == SandboxState::stopped)
       return stop_sandboxed(sub, slot,
@@ -10233,6 +10261,11 @@ void Runtime::Impl::watch_sandboxes() {
     SandboxProcess *p = slot.process.get();
     const SandboxState st = p ? p->state() : SandboxState::stopped;
     if (p && st == SandboxState::stopped && !p->stopped_by_shell()) {
+      if (slot.holding && falls_back(*p)) { // opened again: once more, from the fallback
+        if (const std::string why = start_sandbox(slot); !why.empty())
+          stop_sandboxed(sub, slot, why);
+        continue;
+      }
       stop_sandboxed(sub, slot, p->reason());
       continue;
     }
@@ -11078,6 +11111,14 @@ void Runtime::Impl::step_moves() {
       continue;
     }
     const SandboxState st = m.process->state();
+    if (st == SandboxState::stopped && m.phase == MoveOut::Phase::starting &&
+        falls_back(*m.process)) {
+      std::string why; // once more, from the fallback
+      m.process = sandbox_launcher().start(slot.as, &why);
+      if (!m.process)
+        roll_back_move(sub, slot, why);
+      continue;
+    }
     if (st == SandboxState::stopped) {
       roll_back_move(sub, slot, "its process stopped: " + m.process->reason());
       continue;

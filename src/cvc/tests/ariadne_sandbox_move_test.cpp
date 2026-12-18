@@ -29,7 +29,8 @@
 //   - SH17d-7c a stream it holds here refuses a move, naming it; once moved, a stream it opens at
 //     its call keeps nothing in state;
 //   - SH17d once moved, what it binds is decoded there and what it bound before stays here, and a
-//     move starts the binary an open starts (ari-sandbox-media in a shell that plays media).
+//     move starts the binary an open starts (ari-sandbox-media in a shell that plays media);
+//   - SH17d a binary from another build, with a fallback, falls back for an open and a move.
 
 #include "temp_path.h"
 
@@ -969,6 +970,41 @@ TEST_F(Move, AMoveStartsTheSandboxAnOpenStarts) {
     const std::vector<std::string> caps = s.process()->hello().capabilities;
     EXPECT_NE(std::find(caps.begin(), caps.end(), ca::kSandboxPlayersCapability), caps.end())
         << ::testing::PrintToString(caps);
+  }
+}
+
+// SH17d a sandbox binary from another build than the shell's libcvc, with a fallback (a stale
+// ari-sandbox-media, ari-sandbox beside it): its first refusal switches the launcher to the
+// fallback for good, the refused start is tried once more from it, and the shell says why. An
+// application opened in its own process and one moved there alike start and run.
+TEST_F(Move, ABinaryFromAnotherBuildFallsBackForAnOpenAndAMove) {
+  const std::string other = "4.0.0+0123456789ab.Other-1.0";
+  for (const bool moved : {false, true}) {
+    SCOPED_TRACE(moved ? "a move" : "an open");
+    Shell s(dir / (moved ? "move" : "open"));
+    ca::SandboxOptions o;
+    o.binary = test_binary();
+    o.extra_args = {"--test-build-id", other};
+    o.fallback = test_binary();
+    s.rt().set_sandbox_options(o);
+    cvc::state::instance(s.app)("ui.shell.settings.processes.own").value(moved ? "0" : "1");
+    s.load();
+    ASSERT_TRUE(s.open()) << s.status();
+    if (moved) {
+      EXPECT_FALSE(s.process());
+      s.pick_move();
+      ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+          << posted(s.app, "was not moved");
+    }
+    ASSERT_TRUE(s.process());
+    ASSERT_TRUE(s.process()->wait(ca::SandboxState::running, 30.0)) << s.process()->reason();
+    EXPECT_EQ(s.process()->hello().build_id, ca::sandbox_build_id());
+    const std::string said = posted(s.app, "is from another build");
+    EXPECT_TRUE(contains(said, other)) << said;
+    EXPECT_TRUE(contains(said, "start from ari-sandbox-test")) << said;
+    EXPECT_EQ(posted(s.app, "was not moved"), "");
+    EXPECT_EQ(s.run("(state-set \"ran\" 1)"), "");
+    EXPECT_TRUE(s.pump_until([&] { return s.get("ran") == "1"; })) << "it runs there";
   }
 }
 
