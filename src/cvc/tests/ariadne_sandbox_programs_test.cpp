@@ -820,16 +820,21 @@ root:
 // SH17d-8 (coordinator 2026-12-19) init: runs to run_init's caps (10M steps, 5 s) and draws on no
 // frame budget, in its process as in the shell's. One that needs more steps than a frame has (a
 // document from a file's 20000) runs to its end and is never held; one that never ends is stopped
-// at those caps, and says so in the same words, both ways.
+// at those caps, and says so in the same words, both ways. The busy one is sized in steps, several
+// frames' worth and no more, so a slow debug build on a loaded runner ends it far inside run_init's
+// 5 s too (60000 turns, near a million steps, went past it there). The endless one
+// ends on whichever cap comes first, and the test asks only that it ended.
 TEST_F(Programs, ItsInitRunsToRunInitsCapsAsInTheShellsProcess) {
   const std::uint64_t frame = ca::Runtime::default_mount_budget("file:").steps;
   ASSERT_GT(frame, 0u);
+  // A turn of its loop is 16 steps: frame / 3 turns is about five frames' steps.
   const std::string busy = "meta: { name: Busy, min_libcvc: \"0.0.0\" }\n"
                            "init: |\n"
                            "  (set i 0)\n"
                            "  (while (< i " +
-                           std::to_string(3 * frame) +
+                           std::to_string(frame / 3) +
                            ") (set i (+ i 1)))\n"
+                           "  (state-set \"steps\" (step-count))\n"
                            "  (state-set \"ran\" 1)\n"
                            "root:\n  - text: busy\n";
   const std::string endless = "meta: { name: Endless, min_libcvc: \"0.0.0\" }\n"
@@ -846,6 +851,9 @@ TEST_F(Programs, ItsInitRunsToRunInitsCapsAsInTheShellsProcess) {
       s.load();
       ASSERT_TRUE(s.open(busy)) << s.status() << ": " << s.error();
       ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".ran") == "1"; }));
+      const std::uint64_t steps = std::stoull("0" + val(s.app, s.sub + ".steps"));
+      EXPECT_GT(steps, 2 * frame) << "more than a frame's steps";
+      EXPECT_LT(steps, 10 * frame) << "and several frames', not millions";
       EXPECT_EQ(s.process() != nullptr, own);
       bool found = false;
       for (const ca::Runtime::MountState &m : s.rt().mounts())
