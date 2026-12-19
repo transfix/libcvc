@@ -895,9 +895,10 @@ says *not isolated*. A setting refuses such documents instead.
 whose sandbox process the OS does not confine says *not isolated* on its badge.
 `SandboxProcess::confined()` answers that, and was false on every platform until SH17e. The shell
 reads `confined()` each time one of its processes answers (its first, one opened again after Quit,
-the one it moved out to, 4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes
-`confined()` true on a platform once the confinement above is applied and checked before `Hello`,
-and the badge goes there: Windows first (5.7).
+the one it moved out to, 4.14). `processes.own` stayed off by default (SH17-Q10) until SH17e-6,
+whose default, `confined`, is on exactly where the platform confines the process (5.7). SH17e
+makes `confined()` true on a platform once the confinement above is applied and checked before
+`Hello`, and the badge goes there: Windows first (5.7).
 
 **arigl-web** (SH17-Q15).
 
@@ -3047,6 +3048,84 @@ limit before its own accounting parks it.
   (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
 - An AppContainer, the stronger step 4.7 names.
 
+**SH17e-6, the settings** (SH17-Q9, SH17-Q10). Built after SH17d-8, against
+`sandbox_processes_confined()`, not a list of platforms, so SH17e-2 (Linux) and SH17e-4 (macOS)
+turn both on where they land without a change here.
+
+- **`processes.own` by default** (SH17-Q10). It takes `1`, `0` or `confined`, and `confined` is
+  the default, for the slot's literal and for a leaf that holds none: on where the platform
+  confines the processes the shell starts (`Runtime::Impl::processes_of`, through
+  `unconfined_why`: the shell starts processes, and `SandboxOptions::platform_confines`, which is
+  `sandbox_processes_confined()`), off elsewhere. `ProcessesSpec::own` is an enum (`off`, `on`,
+  `confined`); the loader and the schema take the third value.
+  - **Why a value of its own.** A checkbox writes its default into its key the first time it is
+    drawn, and SH16 keeps `shell.settings`: a platform's answer written there as `0` would stay
+    after its confinement arrived. So Settings shows `own` as a radio, *Run each in a process of
+    its own*: *Where this computer can isolate it* (`confined`, the default), *Always* (`1`),
+    *Never* (`0`).
+  - **The kept 0, migrated once** (coordinator 2026-12-19, Joe can say no). The earlier checkbox
+    wrote `0` the first time Settings drew it, so a kept `0` was nobody's choice, the owner's
+    included. At the first load with kept settings, `AppRuntime`'s restore
+    (`confine_kept_processes`) reads a kept `0` (or `false`) of a slot's bound `own` as
+    `confined`, once, and writes the mark `own_migrated` beside it, which is kept with the rest;
+    a store that has kept nothing yet is marked at once. With the mark, a `0` chosen later stays.
+    It only moves toward isolation, so it is safe for someone who did choose off: *Never* again
+    keeps it. An `own` the host set over before the load (`--set`) is the host's: neither changed
+    nor marked.
+  - On Windows every top-level `file:` or `remote:` document in the shell now runs in a process of
+    its own unless Settings says *Never*; on the other platforms nothing changes until their
+    SH17e parts.
+- **The refusal** (SH17-Q9's setting). `processes.refuse_unconfined`, off by default, and in
+  Settings *Refuse documents that would run not isolated*, refuses exactly the documents the shell
+  would otherwise badge *not isolated*, before any of them runs, with the reason in the entry's
+  `error` and the *Not opened* notice, then *and the shell refuses documents that would run not
+  isolated (its Refuse documents that would run not isolated setting)*, as the unsigned refusal
+  names its setting:
+  - before a process starts (`open_or_start`, by `unconfined_why`): *this shell starts no process
+    of its own for it* (a build without protobuf), or *this platform does not confine the
+    processes the shell starts*;
+  - at its process's `Hello`, where the process that answered is not confined (`ari-sandbox-media`
+    on Windows, or `SandboxOptions::confine` off): *its process is not confined (&lt;binary&gt;)*.
+    The process is closed and its routes let go, as at a refusal after its open.
+
+  It is read when a document opens, as the slot's other settings are; one already running keeps
+  running, badged. With `own` `0` a document runs in the shell's process unbadged, as chosen, and
+  is not refused. A move out (SH17f) does not read it.
+- **The test hook** (coordinator 2026-12-19, Joe can say no: test-only).
+  `SandboxOptions::platform_confines` stands for the platform a CI leg is not on: with it true and
+  `confine` off, a Linux or macOS leg starts the process a confining platform would, and sees it
+  refused at its `Hello`; with it false, Windows sees an unconfined platform's default and
+  refusal. Only a build with the tests reads it: CMake defines `CVC_SANDBOX_TEST_HOOKS` on
+  `ariadne.cpp` when `CVC_BUILD_TESTS` is on, and any other build takes
+  `sandbox_processes_confined()`, so no caller can say a platform confines when it does not.
+- **At `Hello`, before anything of it** (coordinator 2026-12-19, Joe can say no). The refusal
+  comes before `open_mount` and the replica's snapshot, so the shell applies none of the process's
+  state and shows none of its windows.
+
+**Tests** (`ariadne_sandbox_process_test`, every leg):
+
+- `ItsOwnIsOnByDefaultWhereThePlatformConfinesItsProcesses`: no leaf, then `confined`, start a
+  process; `0` keeps it in the shell's process, unbadged;
+- `ItsOwnIsOffByDefaultWhereThePlatformConfinesNone`: no leaf and `confined` run it in the shell's
+  process, unbadged; `1` starts one, badged *not isolated*;
+- `ADocumentThatWouldRunNotIsolatedIsRefusedWhereTheSettingSaysSo`: refused before a process
+  starts, naming the platform and the setting, with nothing run; `own` `0` opens; the setting off
+  opens it badged;
+- `ADocumentIsRefusedWhenTheShellStartsNoProcessForIt`: with `available` off, unbadged by default,
+  badged with `own` `1`, and refused with the setting;
+- `AProcessThatAnswersUnconfinedIsClosedAndItsDocumentRefused`: started, then refused at its
+  `Hello`, naming its binary, its process closed, nothing run, nothing under its scope in the tree
+  and none of its windows shown;
+- `WhereThePlatformConfinesItsProcessesTheDefaultOpensItConfined`: on a confining platform
+  (Windows), the default opens it in a confined process, unbadged, with the setting on;
+- `AriSandboxLoader.ASlotsProcessesIsReadAndABadOneWarns` and
+  `TheSchemaTakesASlotsProcessesAndFindsItsMistakes`: `confined` and `refuse_unconfined`, and their
+  bad values;
+- `SavedSettingsRuntime.AKeptOwnOfZeroReadsConfinedOnceAndAZeroChosenAfterItStays`
+  (`ariadne_saved_settings_test`): a kept `0` reads `confined` once and is marked; a `0` chosen
+  after the mark stays; a `--set` `0` is the host's and not marked; a store that kept nothing is
+  marked at its first load.
+
 ## 6. state_exec prerequisites: Stage M's codec part
 
 The commits below are Stage M's codec part (td 4.20, 7), extended to families. They are labelled
@@ -3178,7 +3257,8 @@ decided first, then the alternatives that were weighed, kept as history.
   - Alternative: always refuse on such platforms.
 - **SH17-Q10. The default.**
   - **Decided:** off until SH17e, since without confinement a sandbox process buys only crash
-    isolation. Then on, wherever confinement exists.
+    isolation. Then on, wherever confinement exists. SH17e-6 built that as `own`'s default,
+    `confined` (5.7).
 - **SH17-Q11. Crashes** (4.8).
   - **Decided:** no automatic restart. The feed posts a notice, whose window has Restart.
   - Alternative: one automatic restart, then stop.

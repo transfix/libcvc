@@ -3930,6 +3930,9 @@ struct Runtime::Impl {
     // SH17d-7b its players' media, decoded in that process: the route its players' feeds ask.
     std::shared_ptr<SandboxPlayerRoute> players;
     bool not_isolated = false;
+    // SH17e-6 its slot refuses a document that would run not isolated: checked again at its
+    // process's Hello, when that process says whether the OS confines it.
+    bool refuse_unconfined = false;
     std::shared_ptr<const ProcessesSpec> processes;
     std::string stopped;
     bool holding = false;
@@ -3953,9 +3956,13 @@ struct Runtime::Impl {
   bool icons_apart(const std::string &scope);
   struct Processes {
     bool own = false;
+    bool refuse_unconfined = false;
     int max = kSandboxMaxDefault;
   };
   Processes processes_of(const ProcessesSpec &spec, const std::string &scope) const;
+  // SH17e-6 why a document started now would run not isolated before its process answers: this
+  // shell starts no process, or the platform confines none ("" when it may start one).
+  std::string unconfined_why() const;
   bool wants_own_process(const MountSlot &slot, const Widget &w) const;
   std::string start_sandbox(MountSlot &slot); // "" started, else why not
   // SH17d the launcher every sandbox process starts from (an open's, a move's), made at the first.
@@ -10047,18 +10054,49 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
 // it runs only while the process does. SH17a builds the process and its life; SH17c runs the
 // application's programs there (below).
 
+// SH17e-6 (SH17-Q10) own is on by default exactly where the platform confines the processes this
+// shell starts: `confined`, the literal's default and a leaf's third value, means that, so a
+// platform whose confinement lands (SH17e) turns it on with no setting changed.
 Runtime::Impl::Processes Runtime::Impl::processes_of(const ProcessesSpec &spec,
                                                      const std::string &scope) const {
-  Processes p{spec.own, std::clamp(spec.max, 0, kSandboxSlotsMax)};
-  if (spec.bind.empty())
-    return p;
-  // As the slot's other keys are read (SH12's rule: a sandboxed document's '/...' stays in its own
-  // scope), though only a top-level slot's setting is ever used (wants_own_process).
-  const std::string at = resolve_at(scope, spec.bind) + cvc::state::SEPARATOR;
-  p.own = read_bool_or(app, at + "own", p.own ? 1 : 0) != 0;
-  if (const double max = read_number_or(app, at + "max", -1.0); max >= 0.0)
-    p.max = static_cast<int>(std::min(max, static_cast<double>(kSandboxSlotsMax)));
+  ProcessesSpec::Own own = spec.own;
+  Processes p{false, spec.refuse_unconfined, std::clamp(spec.max, 0, kSandboxSlotsMax)};
+  if (!spec.bind.empty()) {
+    // As the slot's other keys are read (SH12's rule: a sandboxed document's '/...' stays in its
+    // own scope), though only a top-level slot's setting is ever used (wants_own_process).
+    const std::string at = resolve_at(scope, spec.bind) + cvc::state::SEPARATOR;
+    if (read_string(app, at + "own") == "confined")
+      own = ProcessesSpec::Own::confined;
+    else if (const int on = read_bool_or(app, at + "own", -1); on >= 0)
+      own = on ? ProcessesSpec::Own::on : ProcessesSpec::Own::off;
+    p.refuse_unconfined =
+        read_bool_or(app, at + "refuse_unconfined", p.refuse_unconfined ? 1 : 0) != 0;
+    if (const double max = read_number_or(app, at + "max", -1.0); max >= 0.0)
+      p.max = static_cast<int>(std::min(max, static_cast<double>(kSandboxSlotsMax)));
+  }
+  p.own = own == ProcessesSpec::Own::on ||
+          (own == ProcessesSpec::Own::confined && unconfined_why().empty());
   return p;
+}
+
+// SH17e-6 SandboxOptions::platform_confines stands for another platform in a build with the tests
+// only (CMake defines CVC_SANDBOX_TEST_HOOKS on this file there; coordinator 2026-12-19): any other
+// build takes the platform's own answer, so no caller can say a platform confines when it does not.
+static bool platform_confines(const SandboxOptions &o) {
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+  return o.platform_confines;
+#else
+  (void)o;
+  return sandbox_processes_confined();
+#endif
+}
+
+std::string Runtime::Impl::unconfined_why() const {
+  if (!sandbox_options_.available)
+    return "this shell starts no process of its own for it";
+  if (!platform_confines(sandbox_options_))
+    return "this platform does not confine the processes the shell starts";
+  return std::string();
 }
 
 bool Runtime::Impl::wants_own_process(const MountSlot &slot, const Widget &w) const {
@@ -10170,6 +10208,13 @@ void Runtime::Impl::note_confinement(const std::string &sub, MountSlot &slot) {
     set_badge(sub, slot);
 }
 
+// SH17e-6 a refusal of a document that would run not isolated: why, then the setting that refused
+// it, as the refusal of an unsigned document names its setting.
+static std::string refuse_unconfined_text(const std::string &why) {
+  return why + ", and the shell refuses documents that would run not isolated (its Refuse "
+               "documents that would run not isolated setting)";
+}
+
 // 4.1 the first open: its process starts (refused past the limit, naming it), and the application
 // waits for it as starting. A process that fails to start, or stops before its Hello, stops the
 // application with the reason: it never opens in this process instead (SH17-Q9).
@@ -10177,11 +10222,21 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
   if (!slot.stopped.empty())
     return; // stopped before it opened: until its entry is opened again
   const std::string sub = resolve_bind(slot.parent_scope, "includes." + slot.as);
-  if (!slot.process && !slot.wrapper && wants_own_process(slot, w) && !sandbox_options_.available) {
+  const bool starts = !slot.process && !slot.wrapper && wants_own_process(slot, w);
+  if (starts) {
+    // SH17e-6 (SH17-Q9) a slot that refuses documents that would run not isolated refuses it now
+    // when it would, and checks its process's confinement at its Hello (below).
+    slot.refuse_unconfined =
+        processes_of(*w.mounts->processes, slot.parent_scope).refuse_unconfined;
+    if (slot.refuse_unconfined)
+      if (const std::string why = unconfined_why(); !why.empty())
+        return refuse_mount(slot, refuse_unconfined_text(why));
+  }
+  if (starts && !sandbox_options_.available) {
     // SH17-Q9: a shell that starts no sandbox process (a build without protobuf) runs it here,
     // under SH12's sandbox, and its badge says so.
     slot.not_isolated = true;
-  } else if (!slot.process && !slot.wrapper && wants_own_process(slot, w)) {
+  } else if (starts) {
     slot.own_process = true;
     slot.processes = w.mounts->processes;
     if (const std::string why = start_sandbox(slot); !why.empty())
@@ -10202,6 +10257,21 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     if (st == SandboxState::stopped)
       return stop_sandboxed(sub, slot,
                             slot.process ? slot.process->reason() : std::string("it stopped"));
+    // SH17e-6 it answered, but the OS does not confine it (ari-sandbox-media without its win32k
+    // lockdown; a shell that starts its processes unconfined): in a slot that refuses documents
+    // that would run not isolated, it is closed and the document refused, before any of it runs.
+    if (slot.refuse_unconfined && slot.process && !slot.process->confined()) {
+      const std::string binary = slot.process->binary().stem().string();
+      slot.process->close();
+      slot.process.reset();
+      if (slot.decodes)
+        slot.decodes->set_process(nullptr);
+      if (slot.players)
+        slot.players->set_process(nullptr);
+      cvc::ariadne::stream::stream_registry::for_app(app).set_process_scope(sub, false);
+      return refuse_mount(slot,
+                          refuse_unconfined_text("its process is not confined (" + binary + ")"));
+    }
   }
   // SH17c its programs go to its process (sync_link opens the link once its replica is open).
   if (slot.own_process && slot.process && !slot.link) {

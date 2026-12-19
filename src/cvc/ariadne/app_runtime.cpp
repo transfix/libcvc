@@ -2163,6 +2163,34 @@ bool under_root(const std::string &key, const std::vector<std::string> &roots) {
       return true;
   return false;
 }
+// ARIADNE_SHELL_SH17.md 5.7 (SH17e-6; coordinator 2026-12-19, Joe can say no) each mounts: slot's
+// processes: bind the document keeps. An `own` of 0 kept with no `own_migrated` mark beside it was
+// the earlier checkbox's default, written the first time Settings drew it, so nobody chose it: it
+// reads `confined`, its default since, once. The mark is written at the first load with a store,
+// so a 0 chosen after it stays 0. A kept `own` the host set over before the load (--set) is the
+// host's: neither changed nor marked. `restored` is what was written back from `kept`.
+void confine_kept_processes(cvc::app &app, const std::string &prefix, const Widget &w,
+                            const std::vector<std::string> &roots,
+                            const std::map<std::string, std::string> &kept,
+                            const std::set<std::string> &restored) {
+  if (w.kind == Kind::Mounts && w.mounts && w.mounts->processes &&
+      !w.mounts->processes->bind.empty()) {
+    const std::string sep = cvc::state::SEPARATOR;
+    const std::string own = w.mounts->processes->bind + sep + "own";
+    const std::string mark = w.mounts->processes->bind + sep + "own_migrated";
+    const std::string own_at = resolve_bind(prefix, own);
+    const std::string mark_at = resolve_bind(prefix, mark);
+    const bool host_set = kept.count(own) != 0 && restored.count(own_at) == 0;
+    if (under_root(mark, roots) && kept_leaf(app, mark_at).empty() && !host_set) {
+      const std::string was = kept_leaf(app, own_at);
+      if (restored.count(own_at) != 0 && (was == "0" || was == "false"))
+        write<std::string>(app, own_at, "confined");
+      write<std::string>(app, mark_at, "1");
+    }
+  }
+  for (const Widget &c : w.children)
+    confine_kept_processes(app, prefix, c, roots, kept, restored);
+}
 } // namespace
 
 void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
@@ -2210,6 +2238,7 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
       return;
     }
     k.active = true; // nothing kept yet: the first change writes it
+    confine_kept_processes(app_, prefix_, lr.root, k.roots, {}, {});
     return;
   }
   SavedSettings s;
@@ -2227,7 +2256,7 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
   k.written = *text;
   k.active = true;
   // Over the document's state: seeds; a key the host set before the load (--set) keeps its value.
-  std::set<std::string> seeded;
+  std::set<std::string> seeded, restored;
   for (const auto &[key, value] : lr.state_seeds)
     seeded.insert(resolve_bind(prefix_, key));
   for (const auto &[key, value] : k.saved.leaves) {
@@ -2238,7 +2267,9 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
       continue;
     write<std::string>(app_, at, value);
     rt_.note_user_value(at, value); // ARIADNE_SHELL.md 4.14: the user's, as they left it
+    restored.insert(at);
   }
+  confine_kept_processes(app_, prefix_, lr.root, k.roots, k.saved.leaves, restored);
 }
 
 void AppRuntime::restore_app(const Runtime::KeptApp &a) {
