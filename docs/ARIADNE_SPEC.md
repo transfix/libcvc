@@ -727,6 +727,18 @@ and `version` are provenance only; a reader MUST NOT change behaviour by them. `
 the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
 gates the fragment. **Guide:** §5.2.
 
+#### `dsl:`
+
+**Schema:** `$defs/document/properties/dsl`. **When:** load step 3, before the schema check.
+
+How the file's program blocks are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)).
+With `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`,
+`on_signal:` and each test of `tests:` are clew; a text tagged `!clew` is clew in any file. A
+reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
+check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
+governs only that file: a library it imports and a fragment it mounts say their own.
+**Guide:** §5.1.
+
 #### `customs:`
 
 **Schema:** `$defs/document/properties/customs`. **When:** load step 4.
