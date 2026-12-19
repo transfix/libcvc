@@ -1369,6 +1369,27 @@ jobs:
             --media-play always --width 60 --height 20 media_player.ari) | tee ari-media-player.txt
           grep -qE "video (ready|playing) audio (ready|playing)" ari-media-player.txt \
             || { echo "::error::ari-media did not open the test clip and tone"; exit 1; }
+          # ari-sandbox-media (SH17d-7b): a sandboxed application's video plays, decoded in a
+          # process of its own (src/ari/tests/sandbox_media.ari). The shell looks for it beside the
+          # libcvc library it loaded, so ari-media runs from a prefix laid out as an install lays
+          # it out: bin/ with ari-media, ari-sandbox-media and libcvc's ari-sandbox, and lib/ the
+          # libcvc stage's.
+          test -x stage-ari-media/bin/ari-sandbox-media \
+            || { echo "::error::ari-media's stage has no bin/ari-sandbox-media"; exit 1; }
+          readelf -d stage-ari-media/bin/ari-sandbox-media | grep -qF "[$avformat_soname]" || {
+            echo "::error::ari-sandbox-media does not link ffmpeg-lgpl's $avformat_soname"
+            exit 1
+          }
+          TRY="$GITHUB_WORKSPACE/try-ari-media"
+          rm -rf "$TRY" && mkdir -p "$TRY/bin" && ln -s "$STAGE/lib" "$TRY/lib"
+          cp stage-ari-media/bin/ari-media stage-ari-media/bin/ari-sandbox-media \
+            "$STAGE/bin/ari-sandbox" "$TRY/bin/"
+          (cd src/ari/tests && SDL_AUDIO_DRIVER=dummy CVC_ARIADNE_PATH="$PWD/media" \
+            LD_LIBRARY_PATH="$TRY/lib:$DEPS/lib:$MEDIA/lib" "$TRY/bin/ari-media" test \
+            --media-play always sandbox_media.ari) | tee ari-media-sandboxed.txt || {
+            echo "::error::a sandboxed application's video did not play from ari-sandbox-media"
+            exit 1
+          }
           mkdir -p dist
           cvcpkg pack cvcpkg/recipes/ari-media \
             --from-prefix stage-ari-media \
@@ -2235,6 +2256,25 @@ jobs:
             --media-play always --width 60 --height 20 media_player.ari) | tee ari-media-player.txt
           grep -qE "video (ready|playing) audio (ready|playing)" ari-media-player.txt \
             || { echo "::error::ari-media did not open the test clip and tone"; exit 1; }
+          # ari-sandbox-media: a sandboxed application's video plays, from a prefix laid out as an
+          # install lays it out (see the Linux lane).
+          test -x stage-ari-media/bin/ari-sandbox-media \
+            || { echo "::error::ari-media's stage has no bin/ari-sandbox-media"; exit 1; }
+          otool -L stage-ari-media/bin/ari-sandbox-media |
+            grep -qE 'libavformat(\.[0-9]+)+\.dylib' || {
+            echo "::error::ari-sandbox-media does not link ffmpeg-lgpl's libavformat"
+            exit 1
+          }
+          TRY="$GITHUB_WORKSPACE/try-ari-media"
+          rm -rf "$TRY" && mkdir -p "$TRY/bin" && ln -s "$STAGE/lib" "$TRY/lib"
+          cp stage-ari-media/bin/ari-media stage-ari-media/bin/ari-sandbox-media \
+            "$STAGE/bin/ari-sandbox" "$TRY/bin/"
+          (cd src/ari/tests && SDL_AUDIO_DRIVER=dummy CVC_ARIADNE_PATH="$PWD/media" \
+            DYLD_LIBRARY_PATH="$TRY/lib:$DEPS/lib:$MEDIA/lib" "$TRY/bin/ari-media" test \
+            --media-play always sandbox_media.ari) | tee ari-media-sandboxed.txt || {
+            echo "::error::a sandboxed application's video did not play from ari-sandbox-media"
+            exit 1
+          }
           mkdir -p dist
           cvcpkg pack cvcpkg/recipes/ari-media \
             --from-prefix stage-ari-media \
@@ -3027,9 +3067,32 @@ jobs:
             Tee-Object -FilePath "$env:GITHUB_WORKSPACE/ari-media-player.txt"
           $played = $LASTEXITCODE
           Pop-Location
+          # ari-sandbox-media (SH17d-7b): a sandboxed application's video plays, decoded in a
+          # process of its own (src/ari/tests/sandbox_media.ari). The shell looks for it beside
+          # cvc.dll, so ari-media runs from a bin/ laid out as an install lays it out: ari-media,
+          # cvc.dll, ari-sandbox-media and libcvc's ari-sandbox (the rest is on PATH).
+          if (-not (Test-Path 'stage-ari-media/bin/ari-sandbox-media.exe')) {
+            throw 'ari-media build installed no bin/ari-sandbox-media.exe'
+          }
+          $try = "$env:GITHUB_WORKSPACE/try-ari-media"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $try
+          New-Item -ItemType Directory -Force -Path "$try/bin" | Out-Null
+          Copy-Item -Destination "$try/bin" -Path 'stage-ari-media/bin/ari-media.exe',
+            'stage-ari-media/bin/ari-sandbox-media.exe', "$stage/bin/ari-sandbox.exe",
+            "$stage/bin/cvc.dll"
+          $env:CVC_ARIADNE_PATH = "$env:GITHUB_WORKSPACE/src/ari/tests/media"
+          Push-Location src/ari/tests
+          & "$try/bin/ari-media.exe" test --media-play always sandbox_media.ari |
+            Tee-Object -FilePath "$env:GITHUB_WORKSPACE/ari-media-sandboxed.txt"
+          $sandboxed = $LASTEXITCODE
+          Pop-Location
+          Remove-Item Env:CVC_ARIADNE_PATH
           Remove-Item Env:SDL_AUDIO_DRIVER
           $env:PATH = $savedPath
           if ($played -ne 0) { throw "ari-media player snapshot failed ($played)" }
+          if ($sandboxed -ne 0) {
+            throw "a sandboxed application's video did not play from ari-sandbox-media ($sandboxed)"
+          }
           foreach ($want in @('"runtime": "ari-media"', '"ftxui": true', '"audio": true', '"media_player": true')) {
             if (-not (Select-String -Path ari-media-info.json -SimpleMatch $want -Quiet)) {
               throw "ari-media info does not report $($want): it would ship a stub"
