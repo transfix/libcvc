@@ -3768,7 +3768,7 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(parse text)` | DSL `text` as code: one form as it is, several (or none) in a `begin` |
+| `(parse text [dialect])` | DSL `text` as code: one form as it is, several (or none) in a `begin`. `text` is s-expressions, or clew with `"clew"` ([CLEW.md](CLEW.md)) |
 | `(unparse code [dialect [width]])` | `code` as DSL text that `parse` reads back as it: s-expressions, or clew with `"clew"`, lines of `width` columns (96) |
 
 - With `eval`, `parse` runs text: `(eval (parse "(+ 1 2)"))` is 3. It runs nothing itself, and a

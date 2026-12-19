@@ -21,12 +21,13 @@ defun total (rows)
   sum
 ```
 
-> **Status (T1-3).** The clew reader and the printer are built. Every `clew` block in this guide
-> is paired with the `lisp` block before it, and `state_exec_corpus_test` checks that the two read
-> as the same forms. A block marked `clew printed` is also exactly what the printer writes for its
-> `lisp` block. Hosts can't select clew yet: `.clew` files and the `.ari` markings are planned for
-> T1-4. Until then, C++ reads clew with `parse_options::dialect = text_dialect::clew`. `@path`
-> (T1-6) is in the classic reader, so clew has it too. The exact rules, errors and positions are
+> **Status (T1-4a).** The clew reader and the printer are built, and clew runs: a `.clew` script
+> file, `cvc exec --dialect clew`, `(parse text "clew")` and pycvc's `Exec.run(src,
+> dialect="clew")`. Every `clew` block in this guide is paired with the `lisp` block before it, and
+> `state_exec_corpus_test` checks that the two read as the same forms. A block marked
+> `clew printed` is also exactly what the printer writes for its `lisp` block. `.ari` documents
+> can't hold clew yet: `dsl: clew` and `!clew` are planned for T1-4b. `@path` (T1-6) is in the
+> classic reader, so clew has it too. The exact rules, errors and positions are
 > in [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew). The design and its evidence are in the
 > state-exec-lang workstream's `SCOPING.md` §2.2.
 
@@ -42,15 +43,34 @@ Contents:
 
 ## Which text is clew
 
-Clew is opt-in, and nothing guesses. Classic text stays classic. A C++ caller selects clew with
-`parse_options::dialect`. The planned ways to mark clew in files and documents (T1-4) are:
+Clew is opt-in, and nothing guesses. Classic text stays classic. What reads clew:
 
-- a `.clew` script file;
-- in an `.ari` document, `dsl: clew` for the whole document, or the YAML tag `!clew` on one field
-  (`functions: !clew |`).
+- **A `.clew` script file.** `cvc exec -f job.clew` runs it, and `cvc coverage report` models it
+  as clew in a code base. `--dialect clew` reads any script as clew (`-e` too), and
+  `--dialect sexp` reads a `.clew` file as s-expressions.
+- **`(parse text "clew")`** in a program: the text's forms, as `(parse text)` gives a classic
+  text's. `(eval (parse text "clew"))` runs it.
+- **pycvc's `Exec.run(src, dialect="clew")`.** A dialect that isn't `"sexp"` or `"clew"` raises
+  `ValueError`, and runs nothing.
+- **In C++,** `parse_options::dialect = text_dialect::clew` for `parse()`, `parse_all()` and
+  `script_reader`, and `execute_options::dialect` for a scheduler's `execute`, either scheduler.
 
-A one-line field such as `on:` or `visible_when:` gains little from clew. It can stay classic in a
-clew document, because a line that starts with `(` reads the same either way.
+```
+$ cvc exec -f total.clew
+6
+$ cvc exec --dialect clew -e "+ 1 2 3"
+6
+```
+
+A process reads its script the same way whatever it is written in: at submit, or a slice at a
+time inside the process (`parser.step_tokens`). A syntax error is a parse error with its line and
+column either way. Coverage keys a clew script's lists where its lines are written: a list made
+from a line at the line's first item.
+
+Planned for `.ari` documents (T1-4b): `dsl: clew` for the whole document, or the YAML tag `!clew`
+on one field (`functions: !clew |`). A one-line field such as `on:` or `visible_when:` gains little
+from clew. It can stay classic in a clew document, because a line that starts with `(` reads the
+same either way.
 
 ## The six rules
 
@@ -234,12 +254,15 @@ holding the last element.
 The printer writes code as clew, or as s-expressions, so that it reads back as the same forms:
 
 - `cvc exec --print clew -f script.sx` writes a script's forms as clew, and runs nothing.
-  `--print sexp` writes them as s-expressions, and `--width N` sets the line width (96).
+  `--print sexp` writes them as s-expressions, and `--width N` sets the line width (96). The
+  script is read in its own dialect, so `cvc exec --print sexp -f job.clew` turns a clew file
+  back into s-expressions.
 - `(unparse code "clew")` in a program, and `print_source` or `to_clew` in C++
   (`printer.h`), write one form.
 
 A printed text keeps no comments, since comments aren't part of the forms. A converter that keeps
-them is planned (T1-5). `ari fmt` and reading a `.clew` file come with the hosting (T1-4).
+them is planned (T1-5). `ari fmt`, which converts an `.ari` document's fields, comes with the
+`.ari` hosting (T1-4b).
 
 The printer lays a form out the same way in both spellings:
 

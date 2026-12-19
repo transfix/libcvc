@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/coverage_file.h>
+#include <cvc/state/state_exec/parser.h> // text_dialect
 #include <map>
 #include <set>
 #include <string>
@@ -34,9 +35,10 @@ struct dsl_model {
   std::map<file_at, std::uint32_t> decisions; ///< how many arms
   std::map<file_at, std::string> functions;   ///< the defun's name, `Class.method`, or `lambda`
 
-  /// Add `text`, written at `origin` (in this model's file). False, adding nothing, when it does
-  /// not parse, with the parser's message in `error`.
-  bool add(const std::string &text, const source_origin &origin, std::string *error = nullptr);
+  /// Add `text`, written at `origin` (in this model's file) in `dialect` (docs/CLEW.md). False,
+  /// adding nothing, when it does not parse, with the parser's message in `error`.
+  bool add(const std::string &text, const source_origin &origin, std::string *error = nullptr,
+           text_dialect dialect = text_dialect::sexp);
 };
 
 /// The `dsl` layer's counts for one file (coverage_registry::collect's records).
