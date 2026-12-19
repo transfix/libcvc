@@ -247,6 +247,8 @@ float too, and false with NaN)
 **Logic:** `not`, `and`, `or`
 **String:** `str` (convert to string), `str-concat`, `url-encode`, `url-decode`
 **JSON:** `json-parse`, `json-encode` ([below](#json))
+**Code:** `parse` (text to code), `unparse` (code to text that reads back, as s-expressions or
+clew: `(unparse code "clew")`; [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing))
 **List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
 **Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
@@ -394,6 +396,9 @@ The C++ jobs are `make_json_parse_job` and `make_json_encode_job` (`data_job.h`)
 
 ### Example Programs
 
+Each of the first two is followed by the same program in clew ([CLEW.md](CLEW.md)), as the
+printer writes it (`(unparse code "clew")`, `cvc exec --print clew`).
+
 ```lisp
 ;; Factorial
 (begin
@@ -402,7 +407,18 @@ The C++ jobs are `make_json_parse_job` and `make_json_encode_job` (`data_job.h`)
       (* n (fact (- n 1)))))
   (fact 10))
 ;; => 3628800
+```
 
+```clew printed
+begin
+  defun fact (n)
+    if (<= n 1)
+      1
+      * n (fact (- n 1))
+  fact 10
+```
+
+```lisp
 ;; Map over a list using for-loop
 (begin
   (set result (list))
@@ -410,7 +426,17 @@ The C++ jobs are `make_json_parse_job` and `make_json_encode_job` (`data_job.h`)
     (set result (append result (list (* x x)))))
   result)
 ;; => (1 4 9 16 25)
+```
 
+```clew printed
+begin
+  set result (list)
+  for x (list 1 2 3 4 5)
+    set result (append result (list (* x x)))
+  result
+```
+
+```lisp
 ;; Producer-consumer via state tree
 ;; Process 1 writes, Process 2 reads
 (state-set "shared.counter" "0")

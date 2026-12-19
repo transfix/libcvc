@@ -598,10 +598,57 @@ strings. Every row is a case in `state_exec_grammar_test`.
 | `r"a\nb"`, `br"…"` | the symbol `r` or `br`, then a string | raw string, raw bytes | P4 |
 | `r#"say "hi""#` | a symbol `r#`, strings and symbols | raw string `say "hi"` | P4 |
 
-Printing is not part of the grammar. `to_string` writes a float in its shortest round-trip form
-(`std::to_chars`): `0.30000000000000004`, `1e+21`, a whole float as an integer's digits (`2`),
-and the specials as `inf`, `-inf` and `nan`. The rest of the round trip (escaping strings,
-`+inf.0`, a whole float that reads back as a float) is phase P5.
+## Printing
+
+`to_string` (`types.h`) shows a value, for display. It writes a float in its shortest round-trip
+form (`std::to_chars`): `0.30000000000000004`, `1e+21`, a whole float as an integer's digits
+(`2`), and the specials as `inf`, `-inf` and `nan`. It writes a string's text in quotes with no
+escapes, and stops at 64 KiB.
+
+The printer (`printer.h`) writes code as text that the reader reads back as the same values, as
+s-expressions or as clew. `print_source(form, opts)` writes one form, `print_script(forms, opts)`
+a script with each form starting a line, and `to_clew(form, width)` one form as clew. A program
+calls it as `(unparse code [dialect [width]])`, and `cvc exec --print sexp|clew -f FILE` runs it
+on a script.
+
+| Value | Written |
+|---|---|
+| nil | `nil` |
+| true, false | `#t`, `#f`. The reader reads `#f` as nil. |
+| an int | its digits |
+| a float | its shortest round-trip text, with `.0` added when that is only digits: `2.0`, `-0.0`, `1e+21`, `inf`, `nan` |
+| a string | in quotes, with `\"`, `\\`, `\n`, `\t`, `\r`, `\0`, and `\xNN` for any other byte below 0x20 and for 0x7F. Other bytes are written as they are. |
+| bytes | `b"…"`, with `\"`, `\\` and `\xNN` for each byte that isn't printable ASCII |
+| a symbol | its name |
+| `(quote x)` | `'x` |
+| `(ref "p")` | `@p` when `p` is one token that doesn't start with `@`, else `@"p"` |
+| `(ref x)`, `x` a list of one or more | `@` and `x`: `@(f x)`, `@'x`, `@@p` |
+
+- With `print_options::strict`, the default, a value that wouldn't read back is an error
+  (`std::invalid_argument`):
+  - a closure, dict, native function, generator or data object;
+  - a symbol whose name reads as something else: `12`, `nil`, `a b`, a name that starts with `@`;
+  - a list that contains itself.
+
+  Without it, such a value is written as `to_string` shows it.
+- `print_options::max_bytes` stops a text that would pass it (`std::length_error`). A list shared
+  many times over can be far longer written out than it is in memory. `unparse` stops at 1 MiB.
+- The layout is the same in both spellings. A list goes on one line when it fits in
+  `print_options::width` (96), and otherwise keeps its head and header arguments on the line, with
+  each other argument on a line of its own. Clew writes a list as a line without its parentheses,
+  writes `(<- t v)` infix, and writes a body form whose body holds a call as a block.
+  [CLEW.md](CLEW.md#converting-a-file) has the rules, with an example.
+- Comments aren't values, so printed text has none.
+
+What the printer writes reads back as what it printed:
+- `state_exec_corpus_test` writes every corpus script both ways, at widths 96, 40 and 0, and reads
+  each back. It also writes each `lisp` block in the docs that is paired with a `clew` block as
+  clew and reads that back.
+- `ariadne_doc_coverage_test` does the same for every DSL text of the repository's documents.
+
+Infinity and NaN are written `inf`, `-inf` and `nan`, which today's reader reads as floats. P2 makes
+those symbols and reads `+inf.0`, `-inf.0` and `+nan.0` as the floats. The printer changes with
+it, and these tests show where it must.
 
 ## Not in the grammar
 

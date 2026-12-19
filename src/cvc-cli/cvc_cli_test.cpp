@@ -20,6 +20,7 @@
     applies.
 */
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1231,6 +1232,50 @@ TEST_F(CvcCliTest, ExecMissingInput) {
 TEST_F(CvcCliTest, ExecBadFile) {
   auto r = cvc("exec -f /nonexistent/path.sx");
   EXPECT_NE(0, r.exit_code);
+}
+
+// --print writes the script's forms as clew or s-expressions (printer.h), and runs nothing. A
+// comment isn't a form, so it isn't kept.
+TEST_F(CvcCliTest, ExecPrintWritesTheScriptAndRunsNothing) {
+  std::string script_file = path("print_script.sx");
+  {
+    std::ofstream f(script_file);
+    f << "; totals\n"
+         "(defun total (rows) (<- sum 0)\n"
+         "  (for r rows (<- sum (+ sum (get-attr r \"n\")))) sum)\n"
+         "(print \"ran\")\n";
+  }
+  const auto lf = [](std::string s) {
+    s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+    return s;
+  };
+  auto clew = cvc("exec --print clew -f " + script_file);
+  EXPECT_EQ(0, clew.exit_code) << clew.output;
+  EXPECT_NE(std::string::npos, lf(clew.output)
+                                   .find("defun total (rows)\n"
+                                         "  sum <- 0\n"
+                                         "  for r rows\n"
+                                         "    sum <- + sum (get-attr r \"n\")\n"
+                                         "  sum\n"
+                                         "print \"ran\"\n"))
+      << clew.output;
+  EXPECT_EQ(std::string::npos, lf(clew.output).find("\nran\n")) << clew.output; // nothing ran
+  EXPECT_EQ(std::string::npos, clew.output.find("totals"));
+
+  auto sexp = cvc("exec --print sexp --width 40 -f " + script_file);
+  EXPECT_EQ(0, sexp.exit_code) << sexp.output;
+  EXPECT_NE(std::string::npos, lf(sexp.output)
+                                   .find("(defun total (rows)\n"
+                                         "  (<- sum 0)\n"
+                                         "  (for r rows\n"
+                                         "    (<- sum (+ sum (get-attr r \"n\"))))\n"
+                                         "  sum)\n"
+                                         "(print \"ran\")\n"))
+      << sexp.output;
+
+  auto bad = cvc("exec --print lisp -e " + sq("(+ 1 2)"));
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("sexp or clew")) << bad.output;
 }
 
 // ===========================================================================

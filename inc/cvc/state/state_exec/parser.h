@@ -291,6 +291,10 @@ namespace detail {
 /// (strtod, for a token that may be one), else nothing. The parser reads number literals with it,
 /// and state-incr reads a node's text with it, so both agree on what a number is.
 std::optional<value_t> read_number_text(std::string_view token);
+/// Whether the reader takes `c` as part of a token (a symbol or number) after its first character:
+/// an ASCII letter or digit, one of `_-+*/%<>=!?.&@#$^~:`, or any byte of 0x80 and up. The printer
+/// (printer.h) asks it whether a symbol's name reads back as that symbol.
+bool token_char(char c);
 } // namespace detail
 
 } // namespace cvc::state_exec
