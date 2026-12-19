@@ -197,11 +197,22 @@ twins in different rooms with different scenes, in the conference mode cyprty us
   - **On the server,** each port becomes a job kind, matching TexMol's own batch commands (about
     45 `TexMol -<cmd>` modes).
 
-- **F2Dock** (§3) needs more than a move: today there is no engine library and no real server.
-  - **The engine** is globbed into the executable, with all defaults inside `main()`.
-    - It keeps its work queues in globals, so two jobs in one process corrupt each other.
-    - It calls `exit()` on a malformed input, so one bad job kills the host: 53 calls reachable
-      from the engine, mostly in the filter libraries rather than `src/f2dock` (§3.1).
+- **F2Dock** (§3) needs more than a move: as found, there was no engine library and no real
+  server. The library exists now (below); there is still no real server.
+  - **The engine** was globbed into the executable, with all defaults inside `main()`.
+    *Half overtaken:* transfix/F2Dock#45 (2026-12-17, `a24215eb`) builds the four translation
+    units other than `main` as `libf2dock` (target `f2dock-engine`), and the executable links
+    it. The defaults are still inside `main()` (now `f2dockMain`), in `F2Dock.cpp`, the one file
+    left out of the library.
+    - It kept its work queues in globals, so two jobs in one process corrupted each other.
+      *Overtaken:* transfix/F2Dock#44 (2026-12-16, `62ee3631`) moved eleven pieces of
+      per-process state (the rotation cursor and its lock, the pose queue's counters and locks,
+      the adaptive cutoff's accumulators) into a per-job `DOCK_CONTEXT` on `PARAMS_IN` (§3.1).
+    - It called `exit()` on a malformed input, so one bad job killed the host: 53 calls
+      reachable from the engine, mostly in the filter libraries rather than `src/f2dock`
+      (§3.1). *Overtaken, bar two:* transfix/F2Dock#46 (2026-12-19, `c2b150a1`) made all 53
+      throw `f2dock::error`, and a re-count of those libraries reads 0. Two more `exit(0)`s,
+      which the 53 never counted, remain in PG-range, which the engine links (§3.1).
     - It mutates its own inputs. The multi-state goldens bake that in.
   - **The XML-RPC "server" never calls the engine.** It writes a shell script that runs the
     F2Dock, GB-Rerank, MolSurf and PDB2PQR executables, and runs it inside `Submit`, blocking.
@@ -465,7 +476,11 @@ intrinsics, a job kind, and Ariadne components, wasm included.
 - `PG-range`, `fft-utils`, `math`, `vol`, `misc-ident`;
 - the F3 modules.
 
-All of them are globbed into one executable. `libmol` (~20k lines) is not built.
+All of them were globbed into one executable. `libmol` (~20k lines) is not built. Since
+transfix/F2Dock#45 (2026-12-17, `a24215eb`), `src/f2dock`'s sources other than `F2Dock.cpp`, which
+holds `main()`, build as the static library `libf2dock` (target `f2dock-engine`, which links the
+libraries above `PUBLIC`), and the `F2Dock` executable is `F2Dock.cpp` linked against it. The
+target is not called `f2dock` because that would differ from the executable's name only in case.
 
 **The pipeline:**
 1. Read two molecules (F2D: atoms plus skin pseudo-atoms; PQR; QUAD quadrature points) and a
@@ -491,12 +506,20 @@ parallelism is across rotations. PocketFFT measures 1.3–1.7× slower than FFTW
   examples' rotation set has 4,392 rotations, and the full sets go to 232,020. So a production run
   is tens of minutes to hours.
 
-**State that makes it single-job.**
+**State that makes it single-job,** as found, with line numbers from before transfix/F2Dock#44.
+What F1 has since changed is marked on each item.
 - The rotation work queue and its lock are globals (`Docking.cpp:47-48`), re-initialised by each
-  job.
-- The pose queue's counters are function statics (`:4606`).
+  job. *Overtaken by #44 (2026-12-16, `62ee3631`):* the lock and the cursor (`curRotation`,
+  `maxRotation`, `processedRotations`) are fields of a per-job `DOCK_CONTEXT`, `PARAMS_IN::ctx`,
+  which `initRotationServer` resets.
+- The pose queue's counters are function statics (`:4606`). *Overtaken by #44:* they are per-job
+  fields too (`queueCount`, `queueMax`), and so are the queue's two locks, which this item did
+  not list.
 - The adaptive pseudo-Gsol cutoff keeps function statics that are never reset (`:6227`), so even a
-  second job run after the first differs.
+  second job run after the first differs. *Overtaken by #44:* its three accumulators are per-job
+  fields that `initPseudoGsolFilter` zeroes at the start of each run, and
+  `tests/unit/test_dock_context.cpp` checks that two jobs hand out their own rotations and that a
+  job's cutoff trace does not depend on the jobs before it.
 - `srand(time(NULL))` runs in `main` and in the cuckoo hash.
 - 53 `exit()` calls reachable from the engine, including in filter constructors on an unreadable
   PQR or a parameter file missing its QUAD keys. Measured 2026-12-17 over `libf2dock`'s link
@@ -504,11 +527,18 @@ parallelism is across rotations. PocketFFT measures 1.3–1.7× slower than FFTW
   the filter libraries rather than the engine itself -- fast-GB 16, fast-LJ 10, fast-hydro 10,
   fast-clash 8, fast-resCont 7, and only 2 in `src/f2dock`. `libmol` holds 100 more, which reach
   the default path only if cyconv's D13 rules it back in, and the bundled test programs' own
-  `main()`s hold 6 that nothing in the engine reaches. **All 53 reachable calls are throws of
-  `f2dock::error` as of transfix/F2Dock#46 (2026-12-19, `c2b150a1`): a re-count on master reads 0
-  for every library in the closure, the bundled test `main()`s included. The console writes are
-  now 588 (393 `printf`, 195 `fprintf`), two fewer than measured, because two of them became
-  throws.**
+  `main()`s hold 6 that nothing in the engine reaches. **All 53 counted calls are throws of
+  `f2dock::error` as of transfix/F2Dock#46 (2026-12-19, `c2b150a1`): a re-count of those six
+  places on master reads 0, the bundled test `main()`s included. The console writes are now 588
+  (393 `printf`, 195 `fprintf`), two fewer than measured, because two of them became throws.**
+  - **Not in the 53, and still there:** PG-range, which the engine links, was never counted. Its
+    cuckoo hash calls `exit(0)` when a `calloc` fails (`alloc_dict`, `src/PG-range/cuckoo.cc:48`
+    and `:52`), and every `PG` constructs `IntegerRange`s that reach it; `pseudoGsol` and the
+    clustering both build `PG`s. The same count over every library `libf2dock` links in the
+    default configuration, made on `c2b150a1` (2026-12-19), reads 2, not 0, so a failed
+    allocation there ends the host, with status 0. The other `exit()`s in the tree are outside
+    the closure: `libmol` is off, `f3dock-icp`'s 16 need `F2DOCK_ENABLE_GPL_COMPONENTS`, and
+    `f3dock-loop-closure`'s one is linked only by its own test.
 - `dockingMain` centres and rotates the caller's coordinates in place, and rewrites the caller's
   grid parameters and rotations.
 
@@ -573,6 +603,11 @@ VolumeRover plan's §1.4 shape:
   - a seeded generator;
   - the grids, plans and filters, and per-worker scratch;
   - a cancel flag, progress counters and a warnings sink.
+
+  **Begun in transfix/F2Dock#44** (2026-12-16, `62ee3631`): the first two items are now
+  `DOCK_CONTEXT`, a plain struct in `inc/f2dock/Docking.h` that `PARAMS_IN` carries as `ctx`.
+  The seeded generator, the grids and plans, the cancel flag, the progress counters and the
+  warnings sink are still to come, and `rand()`'s process-wide seed is untouched.
 - **The stepper and the job:** `dock_stepper`, and
   `std::unique_ptr<result_job<dock_result>> dock_job(inputs, params)` around it (the VolumeRover
   plan's §1.9).
@@ -600,11 +635,13 @@ VolumeRover plan's §1.4 shape:
   side by side on the pool, each worker on its own rotation. In cooperative mode one rotation at
   a time is sliced as above. Both feed the same pose queue, so with the deterministic cutoff
   (below) the results don't depend on the mode.
-- **No exits:** **done for `exit()` in transfix/F2Dock#46** (2026-12-19, `c2b150a1`, 10/10
-  green): all 53 calls reachable from `libf2dock` throw `f2dock::error`, a type deriving from
+- **No exits:** **done for the 53 `exit()` calls counted, in transfix/F2Dock#46** (2026-12-19,
+  `c2b150a1`, 10/10 green): all 53 throw `f2dock::error`, a type deriving from
   `std::runtime_error`, so a host catching `std::exception` needs no F2Dock header; a re-count
-  on master reads 0. Sixteen of them were conditional, fatal only before the octree exists,
-  and kept that distinction. The `printf`s remain: 588 console writes over the link closure
+  of them on master reads 0. Sixteen of them were conditional, fatal only before the octree
+  exists, and kept that distinction. **Two more were never counted** -- the `exit(0)`s on a
+  failed `calloc` in PG-range's cuckoo hash (§3.1) -- so the item stays open until they throw
+  too. The `printf`s remain: 588 console writes over the link closure
   (393 `printf`, 195 `fprintf`), of which the engine's own four translation units hold 357.
   They become the warnings sink and `app.log()`, which needs somewhere for a warning to go
   and so arrives with `dock_context` rather than before it. The exits came first because a
