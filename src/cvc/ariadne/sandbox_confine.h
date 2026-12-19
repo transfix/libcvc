@@ -22,10 +22,10 @@
 //   - its job: one active process, the UI restrictions (no clipboard, desktop, global atoms,
 //     system parameters, display settings, USER handles of other processes or exiting Windows),
 //     and the process memory limit (set_job_memory);
-//   - the mitigations it is created with: win32k system calls disabled (not for
-//     ari-sandbox-media, whose FFmpeg imports user32 and gdi32 until cvcpkg's ffmpeg-lgpl drops
-//     DXVA2 and Media Foundation), no child processes, no images from remote or low-label files,
-//     strict handle checks, no extension points, no dynamic code.
+//   - the mitigations it is created with: win32k system calls disabled (ari-sandbox-media too:
+//     cvcpkg's ffmpeg-lgpl 7.1.2+cvc.4 and its libraries import neither user32, gdi32 nor ole32),
+//     no child processes, no images from remote or low-label files, strict handle checks, no
+//     extension points, no dynamic code.
 // Elsewhere nothing yet: platform_confines() is false.
 #ifndef CVC_ARIADNE_SANDBOX_CONFINE_H
 #define CVC_ARIADNE_SANDBOX_CONFINE_H
@@ -58,16 +58,15 @@ struct WinPlan {
   HANDLE impersonation = nullptr;
   DWORD64 mitigations[2] = {0, 0};
   DWORD child_policy = 0;
-  bool win32k = false; // win32k system calls disabled
   WinPlan() = default;
   WinPlan(const WinPlan &) = delete;
   WinPlan &operator=(const WinPlan &) = delete;
   ~WinPlan();
 };
 
-// The tokens and mitigations for a process of the binary `binary_stem` (ari-sandbox-media gets no
-// win32k lockdown). False, with `why`, when the shell's own token cannot be read or restricted.
-bool plan(const std::wstring &binary_stem, WinPlan &out, std::string &why);
+// The tokens and mitigations for a confined process, ari-sandbox's or ari-sandbox-media's alike.
+// False, with `why`, when the shell's own token cannot be read or restricted.
+bool plan(WinPlan &out, std::string &why);
 // The plan's mitigations and child process policy, added to `attrs`, which was made with room for
 // them. `plan` must outlive the process's creation, which reads them from it.
 bool set_attributes(LPPROC_THREAD_ATTRIBUTE_LIST attrs, const WinPlan &plan, std::string &why);
@@ -78,9 +77,9 @@ bool limit_job(HANDLE job, HANDLE port, ULONG_PTR key, std::string &why);
 bool set_job_memory(HANDLE job, std::uint64_t bytes, std::string &why);
 // At its Hello, before the shell sends it anything of the application's: lowers it to untrusted
 // integrity, then checks each part of its confinement, from outside: its token, that no thread of
-// it still impersonates, its mitigation policies (win32k as planned) and its job. False, naming
-// the first part that does not hold.
-bool seal_and_check(HANDLE process, DWORD pid, HANDLE job, bool win32k, std::string &why);
+// it still impersonates, its mitigation policies and its job. False, naming the first part that
+// does not hold.
+bool seal_and_check(HANDLE process, DWORD pid, HANDLE job, std::string &why);
 #endif
 
 } // namespace cvc::ariadne::sandbox_confine

@@ -2540,7 +2540,9 @@ presenter does in process.
     DXVA2 and `avcodec` through `ole32` for Media Foundation. A player's process therefore loads
     them, which SH17e's win32k lockdown forbids. cvcMedia's recorder uses neither, so a recipe
     built without `dxva2`, `d3d11va` and `mediafoundation` (or a decode-only variant for
-    `ari-sandbox-media`) would remove them; a cvcpkg change;
+    `ari-sandbox-media`) would remove them; a cvcpkg change. Done: `ffmpeg-lgpl` 7.1.2+cvc.4
+    (cy-pca/cvcpkg#684) is built without them, and `ari-sandbox-media` has the win32k lockdown
+    (5.7, SH17e-1);
   - cvcpkg's `ari-media` recipe builds cvcMedia on its own, without `ari-sandbox`, so its
     sandboxed applications' videos say their process plays no media until it builds and ships
     `ari-sandbox-media`;
@@ -2860,20 +2862,22 @@ covers a post from the host and a send from one of the shell's programs.
   CPU rate cap is not set (optional in 4.7).
 - **The mitigations, at creation:** win32k system calls off, no child processes (the child process
   policy), no images from remote or low-label files, strict handle checks, extension points off,
-  dynamic code prohibited. `ari-sandbox-media` starts with win32k calls on until cvcpkg's
-  ffmpeg-lgpl stops importing `user32` and `gdi32`. Everything else is applied and checked for
-  it, but it is not `confined()` (coordinator's ruling: confined means every part of 4.7, win32k
-  included), so a media application keeps *not isolated* until the follow-up that turns win32k
-  off for it. It loads FFmpeg in its warm-up (`cvc::media::warm_up_media_decoder`), since a
-  confined process can load no library, so one that plays nothing now loads it too (5.5 had it
-  load at the first decode); `ari-sandbox` has no FFmpeg.
+  dynamic code prohibited. `ari-sandbox-media` gets the same. It first ran with win32k calls on,
+  since cvcpkg's ffmpeg-lgpl imported `user32`, `gdi32` and `ole32`, and so was not
+  `confined()` (coordinator's ruling: confined means every part of 4.7, win32k included). Its
+  follow-up pins `ffmpeg-lgpl` 7.1.2+cvc.4 (cy-pca/cvcpkg#684), built without DXVA2, D3D11VA and
+  Media Foundation, whose libraries import none of the three, and drops the exception: a media
+  application now has no badge on Windows. It loads FFmpeg in its warm-up
+  (`cvc::media::warm_up_media_decoder`), since a confined process can load no library, so one
+  that plays nothing now loads it too (5.5 had it load at the first decode); `ari-sandbox` has no
+  FFmpeg.
 - **The shell's check**, at `Hello`, before the application's first byte: its integrity is
   untrusted; its token's only restricting SID is the NULL SID; its user and groups are deny-only;
   it holds no privilege; none of its threads impersonates; each mitigation above is set; its job
   holds it, with its limits. Any that fails stops it: *ari-sandbox could not be confined
   (&lt;what&gt;)*, and the application stops with that reason.
-- **`confined()`** is that check's result, and false for `ari-sandbox-media` while it goes without
-  the win32k lockdown. `sandbox_processes_confined()` says whether this build
+- **`confined()`** is that check's result, for `ari-sandbox-media` as for `ari-sandbox`.
+  `sandbox_processes_confined()` says whether this build
   confines the processes it starts: Windows 10 or later, whose child process policy it needs. The
   build declares Windows 7's API (`_WIN32_WINNT` 0x0601), so `sandbox_confine.cpp` declares
   Windows 10's for itself and finds `GetProcessMitigationPolicy` at run time; on an older Windows
@@ -2923,9 +2927,10 @@ mapped each.
 
 `OwnProcessShell.ItsBadgeGoesWhereTheOSConfinesItsProcess` checks the badge is gone from the
 entry and the title, also after a Quit and open; the *not isolated* test now starts its process
-with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is not confined
-(no win32k lockdown) and loaded FFmpeg in its warm-up (it checked that it had not). The other
-sandbox suites run confined on Windows as they are.
+with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is confined, win32k
+lockdown included, and loaded FFmpeg in its warm-up (it checked that it had not), and
+`Move.AMoveStartsTheSandboxAnOpenStarts` that its application has no badge where the platform
+confines. The other sandbox suites run confined on Windows as they are.
 
 **Found.** The state accounting counts a key at 256 bytes plus its name and value
 (`kSandboxStateNodeBytes`), but a key costs the process several times that. In
@@ -2939,8 +2944,6 @@ limit before its own accounting parks it.
 - The accounting's cost of a key against the process's own, or headroom in the OS limit over the
   cap: a decision for 4.8.
 - The CPU rate cap, and a memory limit for the decode-only process.
-- Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`
-  (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
 - An AppContainer, the stronger step 4.7 names.
 
 ## 6. state_exec prerequisites: Stage M's codec part
