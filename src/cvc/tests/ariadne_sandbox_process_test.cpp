@@ -584,6 +584,34 @@ TEST(AriSandbox, AnAriSandboxFromAnotherBuildIsRefused) {
   EXPECT_EQ(p->state(), ca::SandboxState::stopped);
   EXPECT_EQ(p->reason(), "ari-sandbox is from another build");
   EXPECT_EQ(p->hello().build_id, "4.0.0+0123456789ab.Other-1.0");
+  EXPECT_FALSE(launcher.fall_back(*p)) << "with no fallback, there is nothing to try again";
+}
+
+// SH17d a launcher with a fallback: its binary's processes from another build are refused as
+// before, each worth trying again once the shell asks it to fall back, and from then on it starts
+// its fallback, with its own arguments; one that runs, or stopped for another reason, is not.
+TEST(AriSandbox, AFallbackReplacesABinaryFromAnotherBuildForGood) {
+  ca::SandboxOptions o = test_options();
+  o.fallback = o.binary;
+  o.extra_args = {"--test-build-id", "4.0.0+0123456789ab.Other-1.0"};
+  ca::SandboxLauncher launcher(o);
+  const auto first = launcher.start("first");
+  const auto second = launcher.start("second"); // started before the shell fell back
+  ASSERT_TRUE(first && second);
+  EXPECT_FALSE(first->wait(ca::SandboxState::running, 60.0));
+  EXPECT_FALSE(second->wait(ca::SandboxState::running, 60.0));
+  EXPECT_EQ(first->reason(), ca::kSandboxAnotherBuild);
+  EXPECT_TRUE(launcher.fall_back(*first));
+  EXPECT_TRUE(launcher.fall_back(*second)) << "refused so too, from its binary";
+  const auto again = launcher.start("again");
+  ASSERT_TRUE(again);
+  ASSERT_TRUE(again->wait(ca::SandboxState::running, 60.0)) << again->reason();
+  EXPECT_EQ(again->hello().build_id, ca::sandbox_build_id());
+  EXPECT_EQ(again->confined(), ca::sandbox_processes_confined()) << "as its fallback's plan says";
+  EXPECT_FALSE(launcher.fall_back(*again)) << "it runs";
+  again->kill("killed: the test");
+  ASSERT_TRUE(again->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_FALSE(launcher.fall_back(*again)) << "stopped for another reason, from the fallback";
 }
 
 // 4.2: it dies with the shell, whatever way the shell ends (the stand-in is killed outright), and
