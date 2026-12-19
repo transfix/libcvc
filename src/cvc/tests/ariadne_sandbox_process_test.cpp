@@ -607,6 +607,7 @@ TEST(AriSandbox, AFallbackReplacesABinaryFromAnotherBuildForGood) {
   ASSERT_TRUE(again);
   ASSERT_TRUE(again->wait(ca::SandboxState::running, 60.0)) << again->reason();
   EXPECT_EQ(again->hello().build_id, ca::sandbox_build_id());
+  EXPECT_EQ(again->confined(), ca::sandbox_processes_confined()) << "as its fallback's plan says";
   EXPECT_FALSE(launcher.fall_back(*again)) << "it runs";
   again->kill("killed: the test");
   ASSERT_TRUE(again->wait(ca::SandboxState::stopped, 30.0));

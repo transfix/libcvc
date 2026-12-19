@@ -1013,6 +1013,9 @@ TEST_F(Move, ABinaryFromAnotherBuildFallsBackForAnOpenAndAMove) {
     ASSERT_TRUE(s.process());
     ASSERT_TRUE(s.process()->wait(ca::SandboxState::running, 30.0)) << s.process()->reason();
     EXPECT_EQ(s.process()->hello().build_id, ca::sandbox_build_id());
+    // 4.7 (SH17e): confined by its fallback's own plan, the win32k lockdown included where it
+    // applies (ari-sandbox-media goes without it; ari-sandbox does not).
+    EXPECT_EQ(s.process()->confined(), ca::sandbox_processes_confined());
     const std::string said = posted(s.app, "is from another build");
     EXPECT_TRUE(contains(said, other)) << said;
     EXPECT_TRUE(contains(said, "start from ari-sandbox-test")) << said;
