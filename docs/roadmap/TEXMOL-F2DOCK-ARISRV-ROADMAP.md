@@ -504,7 +504,11 @@ parallelism is across rotations. PocketFFT measures 1.3–1.7× slower than FFTW
   the filter libraries rather than the engine itself -- fast-GB 16, fast-LJ 10, fast-hydro 10,
   fast-clash 8, fast-resCont 7, and only 2 in `src/f2dock`. `libmol` holds 100 more, which reach
   the default path only if cyconv's D13 rules it back in, and the bundled test programs' own
-  `main()`s hold 6 that nothing in the engine reaches.
+  `main()`s hold 6 that nothing in the engine reaches. **All 53 reachable calls are throws of
+  `f2dock::error` as of transfix/F2Dock#46 (2026-12-19, `c2b150a1`): a re-count on master reads 0
+  for every library in the closure, the bundled test `main()`s included. The console writes are
+  now 588 (393 `printf`, 195 `fprintf`), two fewer than measured, because two of them became
+  throws.**
 - `dockingMain` centres and rotates the caller's coordinates in place, and rewrites the caller's
   grid parameters and rotations.
 
@@ -596,12 +600,17 @@ VolumeRover plan's §1.4 shape:
   side by side on the pool, each worker on its own rotation. In cooperative mode one rotation at
   a time is sliced as above. Both feed the same pose queue, so with the deterministic cutoff
   (below) the results don't depend on the mode.
-- **No exits:** `exit()` becomes exceptions, and the `printf`s become the warnings sink and
-  `app.log()`. The scope is the whole link closure, not `src/f2dock`: 53 `exit()` and 590 console
-  writes (395 `printf`, 195 `fprintf`), of which the engine's own four translation units hold 2
-  and 359. Because a library that exits kills its host, this comes before `dock_params` and the
-  stepper: F3's in-process service and any embedding app need it first. F1's parts are listed
-  here without an order, and cyconv agreed to this one on 2026-12-17.
+- **No exits:** **done for `exit()` in transfix/F2Dock#46** (2026-12-19, `c2b150a1`, 10/10
+  green): all 53 calls reachable from `libf2dock` throw `f2dock::error`, a type deriving from
+  `std::runtime_error`, so a host catching `std::exception` needs no F2Dock header; a re-count
+  on master reads 0. Sixteen of them were conditional, fatal only before the octree exists,
+  and kept that distinction. The `printf`s remain: 588 console writes over the link closure
+  (393 `printf`, 195 `fprintf`), of which the engine's own four translation units hold 357.
+  They become the warnings sink and `app.log()`, which needs somewhere for a warning to go
+  and so arrives with `dock_context` rather than before it. The exits came first because a
+  library that exits kills its host, and F3's in-process service and any embedding app need
+  that before anything else: F1's parts are listed here without an order, and cyconv agreed
+  to this one on 2026-12-17.
 - **No stray `main()`s reachable from the library.** `fast-GB`, `fast-LJ` and `fast-hydro` are
   globbed from `*.cpp`, so their bundled test programs' `main()`s sit inside those static
   libraries and resolve `main` ahead of `GTest::gtest_main` -- a test that links the engine runs
@@ -923,7 +932,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | T5 Tunnels and secondary structure | M | PocketTunnel and SecondaryStructures on the cocone core (both cores, their tests and legacy A/Bs built); T5b: their CLI, pycvc, DSL, mesh_lab requests and components (built) | VolumeRover P1 (SecondaryStructures' licence settled 2026-11-21: LGPL-2.1) |
 | T6 Small pieces | S | Curvatures, ColorSurfaceByFunction, the DX volume reader | T1 |
 | F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock. **Done, all five merged 2026-12-15/16, each on its own green run:** #43 configure accepts libcvc 3.3 through 4.x (`e45a1fa`; it has since taken 4.0.18 with no change, where `SameMajorVersion` would have broken again), #39 auto-detect and parser (`579d7bb`), #40 one output per state from uncentred coordinates (`357fbf9`), #41 `deg15.mtx` / `f2dock::fft` / NFFT3 opt-in (`2bd6ad6`), #42 PocketFFT goldens and four-thread runs (`01a6bad`). The package lanes' qhull blocker is cleared: qhull entered F2Dock's bundles with libcvc 4.x and its package carried no licence texts, so F2Dock's own licence gate stopped there until cy-pca/cvcpkg#673 shipped them as `8.0.2+cvc.4` — nothing in F2Dock changed for it. `GetOutput` dropped: the server is retired on the arisrvx side (F3) | — |
-| F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included). **Started 2026-12-16 in transfix/F2Dock, roughly ten increments:** #44 moved the engine's eleven pieces of per-process state into a per-job `DOCK_CONTEXT` (`62ee3631`, 10/10 green), which is the no-singletons scan F3 is gated on; #45 builds the engine's four non-`main` translation units as `libf2dock` (target `f2dock-engine`, `a24215eb` on a 10/10 green run, with `lib/libf2dock.a` and the F2Dock executable linked against it confirmed in the Linux lane's log), so the engine is now something a host can link. Next is `exit()` to exceptions and the `printf`s to the warnings sink, ahead of `dock_params` and the stepper, because a library that exits kills its host; §3.1's count puts that work mostly in the filter libraries rather than in `src/f2dock`. | F0 |
+| F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included). **Started 2026-12-16 in transfix/F2Dock, roughly ten increments:** #44 moved the engine's eleven pieces of per-process state into a per-job `DOCK_CONTEXT` (`62ee3631`, 10/10 green), which is the no-singletons scan F3 is gated on; #45 builds the engine's four non-`main` translation units as `libf2dock` (target `f2dock-engine`, `a24215eb` on a 10/10 green run, with `lib/libf2dock.a` and the F2Dock executable linked against it confirmed in the Linux lane's log), so the engine is now something a host can link. #46 made every `exit()` reachable from the library a throw of `f2dock::error` (`c2b150a1` on a 10/10 green run), taking the count over the link closure from 53 to **0** and so clearing what F3's in-process service is gated on: the executable keeps its message and exit code 1 through a top-level catch in `main`, two allocation failures and `pseudoGsol::processQPoints` now clean up before throwing where `exit()` had made that moot, and `tests/unit/test_no_exit.cpp` shows a host surviving three bad jobs in a row (209/209 local, the seven integration cases included). Next are the 588 console writes to the warnings sink and `app.log()`, which arrive with `dock_params` and `dock_context` because a warning needs somewhere to go, then the stepper. | F0 |
 | F2 F2Dock A/B | S | §3.2 F2 | F1 |
 | M0 Molecular types | M | Molecules, F2D / PQR / PDB / QUAD readers on the app, molecule scene nodes (cyconv's SDK-15) | VolumeRover P0a |
 | J0 `cvc::jobs` core | M | Kinds, specs from parameter tables, in-process executor running each kind's stepper as a sliced task (`result_job`), the published `jobs.*` layout, the store; works in a local app and the CLI with no server | VolumeRover P0b |
