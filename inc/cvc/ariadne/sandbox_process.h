@@ -33,9 +33,19 @@
 //     from the launcher's own long-lived thread (Linux), its pipe's end of file (macOS, the BSDs);
 //   - its pid range: its slot times 2^24, slots numbered from 1 and freed when it is reaped;
 //   - at most max_processes at once (16, SH17-Q19); the next is refused, naming the limit.
-// No OS confinement yet (SH17e): confined() is false on every platform, so the shell badges each
-// such application "not isolated". SH17b gives it a replica of its mount's state
-// (sandbox_replica.h), and SH17c runs the application's programs there (sandbox_programs.h).
+// SH17b gives it a replica of its mount's state (sandbox_replica.h), and SH17c runs the
+// application's programs there (sandbox_programs.h).
+//
+// SH17e: the OS confines it (4.7), where the platform can (sandbox_confine.h). On Windows it is
+// started with a lockdown token, in a job that holds it to one process, no USER objects and its
+// memory limit, with win32k system calls, child processes and dynamic code disabled; its warm-up
+// runs impersonating a token with the shell's access, which it drops before its Hello. At its
+// Hello the shell lowers it to untrusted integrity and checks each part from outside before it
+// sends anything of the application's: one that does not hold stops it, "ari-sandbox could not be
+// confined (<what>)". confined() is then true, and the shell badges the application "not
+// isolated" only where it is false: every platform but Windows until their own SH17e parts, and
+// ari-sandbox-media on Windows, which runs without the win32k lockdown (its FFmpeg imports user32
+// and gdi32) until cvcpkg's ffmpeg-lgpl fix: everything else is applied and checked there.
 //
 // The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
 // then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
@@ -98,6 +108,10 @@ std::vector<std::string> sandbox_capabilities();
 // Whether this build can run sandbox processes: it has the pipe (protobuf) and can start processes
 // (not a browser).
 bool sandbox_processes_available();
+// SH17e: whether the processes this build starts are confined by the OS (4.7) unless
+// SandboxOptions::confine is off: Windows so far (SH17e-1); false where processes are not
+// available.
+bool sandbox_processes_confined();
 
 // The pipe's cluster, the shell's node id on it, and a child's (sandbox_<slot>).
 constexpr const char *kSandboxCluster = "sandbox";
@@ -158,6 +172,10 @@ struct SandboxOptions {
   std::size_t log_lines = 200; // its log keeps the last lines
   int log_rate = 100;          // lines a second it keeps; the rest are counted (log_dropped)
   int max_processes = kSandboxMaxDefault;
+  // SH17e: start each process confined where the platform can (4.7), and check it at its Hello.
+  // False starts it as SH17a did, unconfined (confined() false): the tests of the "not isolated"
+  // badge use it.
+  bool confine = true;
   // false: this shell starts no sandbox process, and runs sandboxed documents in its own process,
   // "not isolated" (SH17-Q9). A build without protobuf has it false; a test sets it to see that.
   bool available = sandbox_processes_available();
@@ -189,9 +207,11 @@ public:
   // SH17d the binary it was started from: its launcher's, or its fallback's.
   std::filesystem::path binary() const;
   // Whether the OS confines it (4.7: SH17e's token, job and mitigations, seccomp with namespaces or
-  // Landlock, the profile, pledge or Capsicum), final once it is running. False on every platform
-  // until SH17e confines it there. The shell badges an application whose process is not confined
-  // "not isolated".
+  // Landlock, the profile, pledge or Capsicum), checked by the shell at its Hello, so final once it
+  // is running. True on Windows (SH17e-1), but for ari-sandbox-media, which goes without the win32k
+  // lockdown until cvcpkg's ffmpeg-lgpl fix; false elsewhere until SH17e confines it there, and
+  // with SandboxOptions::confine off. The shell badges an application whose process is not
+  // confined "not isolated".
   bool confined() const;
   // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
   std::string node_id() const;
@@ -226,6 +246,13 @@ public:
   // Its private memory now in bytes: Windows' private usage, Linux's private resident pages
   // (smaps_rollup), macOS's physical footprint; 0 when the platform cannot say or it is gone.
   std::uint64_t memory() const;
+  // SH17e (4.8) the OS's limit on its memory: `cap` (its application's memory cap) plus its base,
+  // its private memory at its Hello; 0 for none. Set before its Hello it applies there, before the
+  // shell sends anything of the application's; set after, at once. Windows: the job's process
+  // memory limit, past which an allocation fails and the launcher kills it, "killed: out of memory
+  // (past its N MiB)". Elsewhere it does nothing yet. memory_limit() is what holds it now.
+  void set_memory_limit(std::uint64_t cap);
+  std::uint64_t memory_limit() const;
   // The lines it wrote to stdout and stderr (the last log_lines), and how many past log_rate.
   std::vector<std::string> log() const;
   std::uint64_t log_dropped() const;

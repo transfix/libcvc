@@ -203,8 +203,14 @@ def run_arigl(a, d, port) -> int:
     for name, sub, url, peer, conference in members:
         seed = os.urandom(32).hex()
         token = tool("mint", d, seed, url, "cr2bcall", sub)
+        # The call component captures the test pattern and a tone where CVC_ARIADNE_SYNTHETIC_CAM
+        # is set (call.ari's cam_synthetic): no camera or mic is needed. It is this tree's
+        # (cvc://components/call.ari from src/cvc/ariadne), not an installed one.
+        components = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                   "..", "..", "cvc", "ariadne"))
         env = dict(os.environ, CVC_DEVICE_KEY=seed, CVC_DEVICE_ID=f"{name}-device",
-                   SDL_AUDIODRIVER="dummy")
+                   SDL_AUDIODRIVER="dummy", CVC_ARIADNE_SYNTHETIC_CAM="1",
+                   CVC_ARIADNE_PATH=components)
         if conference:
             env.update(CVC_ARIADNE_RELAY=url, CVC_ARIADNE_ROOM="ctest", CVC_ARIADNE_NAME=name)
         # The document's own budget and linger end it (call_media_arigl.ari: 200 s and 20 s, in

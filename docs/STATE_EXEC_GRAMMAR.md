@@ -40,9 +40,10 @@ program        ::= bom? atmosphere* (datum atmosphere*)*
 single_datum   ::= bom? atmosphere* (datum atmosphere*)?
 
 /* Data */
-datum          ::= list | quoted | text_literal | bytes_literal | atom
+datum          ::= list | quoted | state_ref | text_literal | bytes_literal | atom
 list           ::= '(' atmosphere* (datum atmosphere*)* ')'
 quoted         ::= "'" atmosphere* datum
+state_ref      ::= '@' (text_literal | list | quoted | state_ref | token)  /* no atmosphere */
 
 /* Source characters and atmosphere */
 bom            ::= #xFEFF
@@ -58,7 +59,7 @@ line_end       ::= #xA | #xD
 
 /* Atoms: the longest run of constituents, then classified (see "Atoms") */
 atom           ::= boolean | nil | number | symbol
-token          ::= constituent+
+token          ::= (constituent - '@') constituent*
 constituent    ::= source_char - (whitespace | other_space | delimiter | reserved)
 delimiter      ::= #x22 | #x27 | #x28 | #x29 | #x3B                       /* " ' ( ) ; */
 reserved       ::= #x2C | #x5B | #x5C | #x5D | #x60 | #x7B | #x7C | #x7D  /* , [ \ ] ` { | } */
@@ -350,6 +351,7 @@ running process.
 |---|---|
 | `list` | `list_ptr` of the elements; `()` is an empty list |
 | `quoted` | the two-element list `(quote datum)` |
+| `state_ref` | the two-element list `(ref path)`: after a token, the token's text as a string; otherwise the datum ([State references](#state-references)) |
 | `text_string`, `raw_text` | `std::string` holding UTF-8 text |
 | `byte_string`, `raw_bytes` | `bytes_value` |
 | `boolean` | `true` |
@@ -363,7 +365,8 @@ nil for input that holds only atmosphere, and anything after the datum is an err
 
 ## Atoms
 
-An atom is the longest run of constituents (`token`). The whole token is then classified, in this
+An atom is the longest run of constituents (`token`). A token can't start with `@`: there, `@`
+starts a [state reference](#state-references). The whole token is then classified, in this
 order:
 
 1. `#t` and `true` are `boolean`. `#f`, `false` and `nil` are `nil`.
@@ -374,7 +377,8 @@ order:
    `nan`.
 
 **Symbols** may use any character except whitespace, `other_space`, the delimiters `" ' ( ) ;`,
-the reserved characters, controls and bidi controls. So `λ`, `→`, `café`, `日本語` and emoji
+the reserved characters, controls and bidi controls, and can't start with `@` (`a@b` is a
+symbol). So `λ`, `→`, `café`, `日本語` and emoji
 (including ZWJ sequences and variation selectors) are all symbol characters. Symbols are not
 normalized, so a composed and a decomposed `é` are different symbols. That matches the raw-bytes
 policy for strings and keys in UNICODE_SUPPORT_ROADMAP.md (SE-4). The grammar does not check
@@ -432,6 +436,50 @@ as opened it, so `r##"a"#b"##` is `a"#b`.
 touching the quote, or the `#` fence of a raw string. `ab"x"` is the symbol `ab` followed by the
 string `x`, and `r#foo` is a symbol. Once a datum starts with `b"`, `r"`, `br"` or a prefix,
 hashes and `"`, it is a string literal, and leaving it unterminated is an error.
+
+## State references
+
+`@` at the start of a datum reads a state node. It is shorthand for `ref`, the typed state read
+(STATE_EXEC_DEVELOPER_GUIDE.md,
+[Places](STATE_EXEC_DEVELOPER_GUIDE.md#places-----and-ref)):
+
+| Text | Reads as |
+|---|---|
+| `@ui.page` | `(ref "ui.page")` |
+| `@"a path"` | `(ref "a path")`, for a path that isn't one token |
+| `@(f x)` | `(ref (f x))`, a computed path |
+| `@'x` | `(ref (quote x))` |
+| `@@p` | `(ref (ref "p"))`: the node whose path is node `p`'s value |
+
+- After `@`, a token is a path: its text, taken verbatim and never classified. `@42` is
+  `(ref "42")`, and `@nil` is `(ref "nil")`. The token ends where any token ends, so `@a(b)` is
+  `(ref "a")` followed by `(b)`.
+- `@` is a constituent inside a token, as it always was: `a@b` is a symbol, and `@a@b` is
+  `(ref "a@b")`. A symbol whose name starts with `@` can now only be made at run time.
+  `state_exec_grammar_dump.h` writes it `|@x|`.
+- `@` takes the datum right after it. Before atmosphere, a `)` or the end of the input, it is a
+  `parse_error` at the `@`: `` @ needs a path after it: @name, @"a path" or @(expr) ``. A quote,
+  by contrast, may be separated from its datum.
+- `(ref seg ...)` is the form under the shorthand, and the way to join segments:
+  `(ref table "offset")`. A path held in a variable is `(ref p)`, since `@p` is the path `"p"`.
+- `@x` is one level of nesting, as `'x` is, so it counts against `max_depth`.
+- With `parse_options::coverage` set, the list `@` makes starts at the `@`.
+- `@x` reads what `ref` reads. A node is typed by its writes: one written by `state-set` is text,
+  so after `(state-set "n" 1)`, `@n` is `"1"`. After `(<- "n" 1)` it is `1`.
+- A host whose reader predates `@` reads `@x` as the symbol `@x`. Nothing binds it, so the
+  script fails when it runs instead of reading another path.
+- Quasiquote is not in the grammar (`` ` `` and `,` are reserved). If it comes, its
+  unquote-splicing is the one token `,@`, as in Scheme. Then `,@x` splices, and `, @x` unquotes a
+  state read.
+
+**In YAML.** YAML reserves `@` at the start of a plain value, so an `.ari` field written
+`visible_when: @ui.flag` stops the YAML parser before the DSL sees it. Quote the value
+(`visible_when: '@ui.flag'`), use a block scalar, or write `(ref "ui.flag")`. Inside a longer
+expression it needs nothing: `visible_when: (= @ui.mode "edit")` loads as it is. The `.ari`
+loader's error says so.
+
+**In Markdown.** Outside a code span, GitHub reads `@name` as a mention. Keep `@path` examples in
+code spans in docs, pull requests and comments.
 
 ## Clew
 
@@ -550,10 +598,57 @@ strings. Every row is a case in `state_exec_grammar_test`.
 | `r"a\nb"`, `br"…"` | the symbol `r` or `br`, then a string | raw string, raw bytes | P4 |
 | `r#"say "hi""#` | a symbol `r#`, strings and symbols | raw string `say "hi"` | P4 |
 
-Printing is not part of the grammar. `to_string` writes a float in its shortest round-trip form
-(`std::to_chars`): `0.30000000000000004`, `1e+21`, a whole float as an integer's digits (`2`),
-and the specials as `inf`, `-inf` and `nan`. The rest of the round trip (escaping strings,
-`+inf.0`, a whole float that reads back as a float) is phase P5.
+## Printing
+
+`to_string` (`types.h`) shows a value, for display. It writes a float in its shortest round-trip
+form (`std::to_chars`): `0.30000000000000004`, `1e+21`, a whole float as an integer's digits
+(`2`), and the specials as `inf`, `-inf` and `nan`. It writes a string's text in quotes with no
+escapes, and stops at 64 KiB.
+
+The printer (`printer.h`) writes code as text that the reader reads back as the same values, as
+s-expressions or as clew. `print_source(form, opts)` writes one form, `print_script(forms, opts)`
+a script with each form starting a line, and `to_clew(form, width)` one form as clew. A program
+calls it as `(unparse code [dialect [width]])`, and `cvc exec --print sexp|clew -f FILE` runs it
+on a script.
+
+| Value | Written |
+|---|---|
+| nil | `nil` |
+| true, false | `#t`, `#f`. The reader reads `#f` as nil. |
+| an int | its digits |
+| a float | its shortest round-trip text, with `.0` added when that is only digits: `2.0`, `-0.0`, `1e+21`, `inf`, `nan` |
+| a string | in quotes, with `\"`, `\\`, `\n`, `\t`, `\r`, `\0`, and `\xNN` for any other byte below 0x20 and for 0x7F. Other bytes are written as they are. |
+| bytes | `b"…"`, with `\"`, `\\` and `\xNN` for each byte that isn't printable ASCII |
+| a symbol | its name |
+| `(quote x)` | `'x` |
+| `(ref "p")` | `@p` when `p` is one token that doesn't start with `@`, else `@"p"` |
+| `(ref x)`, `x` a list of one or more | `@` and `x`: `@(f x)`, `@'x`, `@@p` |
+
+- With `print_options::strict`, the default, a value that wouldn't read back is an error
+  (`std::invalid_argument`):
+  - a closure, dict, native function, generator or data object;
+  - a symbol whose name reads as something else: `12`, `nil`, `a b`, a name that starts with `@`;
+  - a list that contains itself.
+
+  Without it, such a value is written as `to_string` shows it.
+- `print_options::max_bytes` stops a text that would pass it (`std::length_error`). A list shared
+  many times over can be far longer written out than it is in memory. `unparse` stops at 1 MiB.
+- The layout is the same in both spellings. A list goes on one line when it fits in
+  `print_options::width` (96), and otherwise keeps its head and header arguments on the line, with
+  each other argument on a line of its own. Clew writes a list as a line without its parentheses,
+  writes `(<- t v)` infix, and writes a body form whose body holds a call as a block.
+  [CLEW.md](CLEW.md#converting-a-file) has the rules, with an example.
+- Comments aren't values, so printed text has none.
+
+What the printer writes reads back as what it printed:
+- `state_exec_corpus_test` writes every corpus script both ways, at widths 96, 40 and 0, and reads
+  each back. It also writes each `lisp` block in the docs that is paired with a `clew` block as
+  clew and reads that back.
+- `ariadne_doc_coverage_test` does the same for every DSL text of the repository's documents.
+
+Infinity and NaN are written `inf`, `-inf` and `nan`, which today's reader reads as floats. P2 makes
+those symbols and reads `+inf.0`, `-inf.0` and `+nan.0` as the floats. The printer changes with
+it, and these tests show where it must.
 
 ## Not in the grammar
 
@@ -564,7 +659,8 @@ symbols that start with `:`.
 These were considered and left out. Each would need its own decision:
 
 - block comments (`#| … |#`) and datum comments (`#;`);
-- quasiquote, unquote and unquote-splicing (the reserved `` ` `` and `,`);
+- quasiquote, unquote and unquote-splicing (the reserved `` ` `` and `,`; unquote-splicing would
+  be the one token `,@`, see [State references](#state-references));
 - quoted symbols (`|…|`), dict literals (`{…}`) and vector literals (`[…]`);
 - hex byte literals such as `#x"de ad be ef"`;
 - `\N{NAME}` escapes, which need the Unicode name tables;
@@ -588,7 +684,9 @@ These were considered and left out. Each would need its own decision:
   - It checks that every `clew` block in the docs reads as the same forms as the `lisp` block
     before it.
 - `src/cvc/tests/state_exec_parser_test.cpp` has the clew reader's cases (`ClewReader.*`): each
-  rule, each error and its position, the top level, and reading in slices.
+  rule, each error and its position, the top level, and reading in slices. It has the state
+  references' cases too (`StateRef.*`), and `state_exec_coverage_test` checks where their lists
+  start.
 
 To regenerate the corpus after adding scripts, run the extractor (it needs PyYAML), then rewrite
 the expected parses:

@@ -695,3 +695,119 @@ TEST(ClewReader, ClassicTextWithOneFormALineReadsTheSame) {
   // Several forms on one line are one form in clew: a list of them.
   EXPECT_EQ(clew("(set a 1) (set b 2) (+ a b)"), "((set a 1) (set b 2) (+ a b))");
 }
+
+// -- State references: `@path` ("State references" in docs/STATE_EXEC_GRAMMAR.md) --
+
+namespace {
+
+// parse_all() of classic text, dumped: one top-level form per line, or "!error line:col".
+std::string sexp(const std::string &src) { return dump::dump_all(src); }
+
+// The message of the parse_error that reading `src` throws, with its position.
+std::string sexp_error(const std::string &src, const parse_options &opts = {}) {
+  try {
+    parse_all(src, opts);
+  } catch (const parse_error &e) {
+    return std::to_string(e.line()) + ":" + std::to_string(e.col()) + " " + e.what();
+  }
+  return "no error";
+}
+
+const std::string kNoPath = "@ needs a path after it: @name, @\"a path\" or @(expr)";
+
+} // namespace
+
+TEST(StateRef, ATokenAfterAtIsItsTextAsAPath) {
+  // The token's text, verbatim and never classified: a number, nil or #t is a path like any other.
+  EXPECT_EQ(sexp("@ui.page"), "(ref \"ui.page\")");
+  EXPECT_EQ(sexp("@42 @nil @#t @-1.5 @caf\xC3\xA9"),
+            "(ref \"42\")\n(ref \"nil\")\n(ref \"#t\")\n(ref \"-1.5\")\n(ref \"caf\xC3\xA9\")");
+  EXPECT_EQ(sexp("(f @a.b @c)"), "(f (ref \"a.b\") (ref \"c\"))");
+  const value_t v = parse("@ui.page");
+  const auto &l = *std::get<list_ptr>(v.v);
+  ASSERT_EQ(l.size(), 2u);
+  EXPECT_EQ(std::get<symbol>(l[0].v).name, "ref");
+  EXPECT_EQ(std::get<std::string>(l[1].v), "ui.page");
+}
+
+TEST(StateRef, AStringAListAQuoteOrAnotherAtIsTheDatumAfterIt) {
+  EXPECT_EQ(sexp("@\"a path\""), "(ref \"a path\")");
+  EXPECT_EQ(sexp("@(f x)"), "(ref (f x))");
+  EXPECT_EQ(sexp("@(ref t \"x\")"), "(ref (ref t \"x\"))");
+  EXPECT_EQ(sexp("@'x"), "(ref (quote x))");
+  EXPECT_EQ(sexp("@@p"), "(ref (ref \"p\"))");
+  EXPECT_EQ(sexp("@@\"a b\""), "(ref (ref \"a b\"))");
+  EXPECT_EQ(sexp("'@x ''@x"), "(quote (ref \"x\"))\n(quote (quote (ref \"x\")))");
+}
+
+TEST(StateRef, InsideATokenAtIsASymbolCharacter) {
+  EXPECT_EQ(sexp("a@b x@ (f a@)"), "a@b\nx@\n(f a@)");
+  EXPECT_EQ(sexp("@a@b"), "(ref \"a@b\")");
+}
+
+TEST(StateRef, ThePathTokenEndsWhereAnyTokenEnds) {
+  EXPECT_EQ(sexp("@a\"b\""), "(ref \"a\")\n\"b\"");
+  EXPECT_EQ(sexp("@a(b)"), "(ref \"a\")\n(b)");
+  EXPECT_EQ(sexp("@a'b"), "(ref \"a\")\n(quote b)");
+  EXPECT_EQ(sexp("(f @a)"), "(f (ref \"a\"))");
+  EXPECT_EQ(sexp("@a;c\n1"), "(ref \"a\")\n1");
+  // b"..." is a byte string only at a datum's start; after `@`, `b` is the path's token.
+  EXPECT_EQ(sexp("@b\"x\""), "(ref \"b\")\n\"x\"");
+}
+
+TEST(StateRef, AnAtWithNoPathIsAnErrorAtTheAt) {
+  EXPECT_EQ(sexp_error("@"), "1:1 " + kNoPath);
+  EXPECT_EQ(sexp_error("@ x"), "1:1 " + kNoPath); // unlike a quote, never across atmosphere
+  EXPECT_EQ(sexp_error("@\nx"), "1:1 " + kNoPath);
+  EXPECT_EQ(sexp_error("@;c\nx"), "1:1 " + kNoPath);
+  EXPECT_EQ(sexp_error("(f @)"), "1:4 " + kNoPath);
+  EXPECT_EQ(sexp_error("a\n  @"), "2:3 " + kNoPath);
+  EXPECT_EQ(sexp_error("'@"), "1:2 " + kNoPath);
+  EXPECT_EQ(sexp_error("@@ x"), "1:2 " + kNoPath);
+  EXPECT_EQ(sexp_error("@,x"), "1:1 " + kNoPath);
+  EXPECT_THROW(parse("@"), parse_error);
+}
+
+TEST(StateRef, EachAtIsOneLevelOfNesting) {
+  parse_options opts;
+  opts.max_depth = 1;
+  EXPECT_EQ(dump::dump_all("@x @\"x\"", opts), "(ref \"x\")\n(ref \"x\")");
+  const std::string too_deep = "nesting deeper than 1 levels (state_exec setting parser.max_depth)";
+  EXPECT_EQ(sexp_error("@(f)", opts), "1:2 " + too_deep);
+  EXPECT_EQ(sexp_error("(@x)", opts), "1:2 " + too_deep);
+  EXPECT_EQ(sexp_error("'@x", opts), "1:2 " + too_deep);
+  EXPECT_EQ(sexp_error("@@x", opts), "1:2 " + too_deep);
+}
+
+TEST(StateRef, ReadsInSlicesAsItDoesWhole) {
+  const std::string src = "(f @a @\"b c\" @(g @d) '@e @@f)\n@x @'y";
+  std::vector<std::string> whole;
+  for (const value_t &v : parse_all(src))
+    whole.push_back(dump::value(v));
+  ASSERT_EQ(whole.size(), 3u);
+  for (std::size_t slice : {1u, 2u, 3u, 7u}) {
+    script_reader reader(src, parse_options{});
+    while (!reader.step(slice)) {
+    }
+    std::vector<std::string> sliced;
+    for (const value_t &v : reader.forms())
+      sliced.push_back(dump::value(v));
+    EXPECT_EQ(sliced, whole) << slice << " tokens a slice";
+  }
+}
+
+TEST(StateRef, ClewItemsReadItAsClassicTextDoes) {
+  EXPECT_EQ(clew("x <- @ui.page\n"
+                 "if @flag\n"
+                 "  print @\"a b\"\n"
+                 "@t.row.3 <- 0\n"),
+            "(<- x (ref \"ui.page\"))\n(if (ref \"flag\") (print (ref \"a b\")))\n"
+            "(<- (ref \"t.row.3\") 0)");
+  EXPECT_EQ(clew_error("x <- @\n"), "1:6 " + kNoPath);
+}
+
+TEST(StateRef, ASymbolWhoseNameStartsWithAtDumpsInBars) {
+  // Only made at run time now: its bare name would read as a state reference.
+  EXPECT_EQ(dump::value(value_t(symbol{"@x"})), "|@x|");
+  EXPECT_EQ(dump::value(value_t(symbol{"a@b"})), "a@b");
+}

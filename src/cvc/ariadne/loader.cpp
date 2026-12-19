@@ -3435,6 +3435,18 @@ std::string place_text(const Place &p) {
   return p.source.empty() ? "line " + at : p.source + ":" + at;
 }
 
+// A YAML parse error's text. YAML reserves `@` and `` ` `` at the start of a plain value, so a DSL
+// field written as `visible_when: @ui.flag` (STATE_EXEC_GRAMMAR.md, "State references") stops
+// yaml-cpp with "unknown token" before the DSL sees it; the error then says how to write it.
+std::string yaml_error_text(const std::exception &e) {
+  std::string text = e.what();
+  const auto *yaml = dynamic_cast<const YAML::Exception *>(&e);
+  if (yaml && yaml->msg == YAML::ErrorMsg::UNKNOWN_TOKEN)
+    text += " (YAML reserves @ and ` at the start of a plain value: quote a DSL field that starts "
+            "with one, as '@ui.flag', or write (ref \"ui.flag\"))";
+  return text;
+}
+
 // §2.1 a file holds one YAML document: the first of those `all` reads (a YAML::LoadAll), and in
 // `more` whether any follow it, which the reader warns about (warn_more_documents). When a later
 // one does not parse, `first` reads the first alone, and throws if the first is the bad one.
@@ -3912,7 +3924,7 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
       sub = first_document([&] { return YAML::LoadAll(res.content); },
                            [&] { return YAML::Load(res.content); }, more);
     } catch (const std::exception &e) {
-      ctx.warn("ari: import '" + uri + "' parse error: " + e.what());
+      ctx.warn("ari: import '" + uri + "' parse error: " + yaml_error_text(e));
       continue;
     }
     warn_more_documents(ctx, more, res.canonical);
@@ -4243,7 +4255,7 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
     frag = first_document([&] { return YAML::LoadAll(res.content); },
                           [&] { return YAML::Load(res.content); }, more);
   } catch (const std::exception &e) {
-    return fail("ari: load '" + uri + "' parse error: " + e.what());
+    return fail("ari: load '" + uri + "' parse error: " + yaml_error_text(e));
   }
   // Every fragment keeps the min_libcvc gate a top-level document has (§3.1a), before anything
   // else is read: a static load: is an empty group, a mounts: entry is refused.
@@ -7648,7 +7660,7 @@ LoadResult load_string(cvc::app &app, const std::string &yaml) {
     return load_node(app, doc, std::string(), std::string(), more);
   } catch (const YAML::Exception &e) {
     LoadResult r;
-    r.error = std::string("ari: YAML parse error: ") + e.what();
+    r.error = std::string("ari: YAML parse error: ") + yaml_error_text(e);
     return r;
   } catch (const std::exception &e) {
     LoadResult r;
@@ -7740,7 +7752,7 @@ AppInfo read_app_info(cvc::app &app, const std::string &uri, const std::string &
                                           [&] { return YAML::Load(res.content); }, more);
     info.meta = doc.IsMap() ? parse_meta(doc["meta"]) : Meta{};
   } catch (const std::exception &e) {
-    info.error = "ari: app-info '" + uri + "' parse error: " + e.what();
+    info.error = "ari: app-info '" + uri + "' parse error: " + yaml_error_text(e);
     return info;
   }
   // Its icons' files are the document's: relative to its own directory (a URL's is the URL's).
@@ -7776,7 +7788,7 @@ LoadResult load_file(cvc::app &app, const std::string &path) {
     return r;
   } catch (const YAML::Exception &e) {
     LoadResult r;
-    r.error = std::string("ari: YAML parse error in '") + path + "': " + e.what();
+    r.error = std::string("ari: YAML parse error in '") + path + "': " + yaml_error_text(e);
     return r;
   } catch (const std::exception &e) {
     LoadResult r;
@@ -7854,7 +7866,7 @@ ValidationResult validate_string(cvc::app &app, const std::string &yaml) {
     doc = YAML::Load(yaml);
   } catch (const std::exception &e) {
     ValidationResult v;
-    v.error = std::string("ari: YAML parse error: ") + e.what();
+    v.error = std::string("ari: YAML parse error: ") + yaml_error_text(e);
     return v;
   }
   return validate_node(app, doc, std::string());
@@ -7870,7 +7882,7 @@ ValidationResult validate_file(cvc::app &app, const std::string &path) {
     return v;
   } catch (const std::exception &e) {
     ValidationResult v;
-    v.error = std::string("ari: YAML parse error in '") + path + "': " + e.what();
+    v.error = std::string("ari: YAML parse error in '") + path + "': " + yaml_error_text(e);
     return v;
   }
   return validate_node(app, doc, path);

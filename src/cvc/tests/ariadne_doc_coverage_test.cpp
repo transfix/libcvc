@@ -18,6 +18,8 @@
 #include <cvc/ariadne/uri.h> // register_cvc_uri_handler: cvc://components for the repo's documents
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
+#include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/printer.h> // the printer's round trip over every document
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -514,6 +516,81 @@ TEST(AriadneDocCoverage, WalkerAndLoaderAgreeOnEveryDocument) {
             << " loaded), " << elements << " elements listed, " << recorded
             << " recorded by loads (" << outside << " outside), in "
             << std::chrono::duration<double>(t1 - t0).count() << " s\n";
+}
+
+// The printer (printer.h, the state-exec-lang workstream's T1-3) writes every DSL text in the
+// repository's documents so that it reads back as it was, as s-expressions and as clew: each DSL
+// scalar census_file lists, and each document's functions, init: and resident handlers, and
+// tests. A scalar that starts with `(` but isn't DSL (a label) is skipped.
+TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
+  SKIP_WITHOUT_YAML();
+  const std::vector<fs::path> docs = repo_documents();
+  ASSERT_GT(docs.size(), 100u);
+  const std::string components = (repo_root() / "src" / "cvc" / "ariadne").string();
+  cvc::app walker, loader;
+  for (cvc::app *a : {&walker, &loader})
+    register_cvc_uri_handler(*a, {components});
+
+  std::size_t texts = 0, failures = 0;
+  const auto check = [&](const std::string &where, const std::string &text) {
+    std::vector<se::value_t> forms;
+    try {
+      forms = se::parse_all(text);
+    } catch (const se::parse_error &) {
+      return; // not DSL
+    }
+    ++texts;
+    for (se::text_dialect dialect : {se::text_dialect::sexp, se::text_dialect::clew}) {
+      const char *name = dialect == se::text_dialect::clew ? "clew" : "sexp";
+      se::print_options opts;
+      opts.dialect = dialect;
+      se::parse_options read;
+      read.dialect = dialect;
+      std::string written;
+      std::vector<se::value_t> back;
+      try {
+        written = se::print_script(forms, opts);
+        back = se::parse_all(written, read);
+      } catch (const std::exception &e) {
+        if (++failures <= 10)
+          ADD_FAILURE() << where << ": " << name << ": " << e.what() << "\n--- text\n"
+                        << text << "\n--- written\n"
+                        << written;
+        continue;
+      }
+      bool same = back.size() == forms.size();
+      for (std::size_t i = 0; same && i < forms.size(); ++i)
+        same = se::values_equal(back[i], forms[i]);
+      if (!same && ++failures <= 10)
+        ADD_FAILURE() << where << ": written as " << name << ", it reads differently\n--- text\n"
+                      << text << "\n--- written\n"
+                      << written;
+    }
+  };
+  for (const fs::path &p : docs) {
+    const doc_census c = census_file(walker, p.string());
+    for (const doc_scalar &s : c.scalars)
+      check(s.file + ":" + std::to_string(s.line), s.text);
+    const LoadResult r = load_file(loader, p.string());
+    if (!r.ok)
+      continue;
+    const std::string file = p.filename().string();
+    for (const FunctionDef &f : r.functions)
+      check(file + " function " + f.name, f.source);
+    for (const auto &[what, script] :
+         {std::pair<const char *, const std::string *>{"init", &r.init_script},
+          {"on_tick", &r.on_tick_script},
+          {"on_key", &r.on_key_script},
+          {"on_pointer", &r.on_pointer_script},
+          {"on_signal", &r.on_signal_script}})
+      if (!script->empty())
+        check(file + " " + what, *script);
+    for (const auto &[name, program] : r.tests)
+      check(file + " test " + name, program);
+  }
+  EXPECT_EQ(failures, 0u);
+  EXPECT_GT(texts, 1000u);
+  std::cout << texts << " DSL texts written both ways and read back\n";
 }
 
 // -- ACV-5: the runtime layer, its shard and the report ---------------------------------------

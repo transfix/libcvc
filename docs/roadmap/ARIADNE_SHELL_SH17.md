@@ -893,11 +893,11 @@ says *not isolated*. A setting refuses such documents instead.
 
 **Until SH17e confines it** (Joe, 2026-12-13): the badge comes before SH17e, not with it. An entry
 whose sandbox process the OS does not confine says *not isolated* on its badge.
-`SandboxProcess::confined()` answers that, and is false on every platform until SH17e. So every
-entry with a process of its own says *not isolated* today: the shell reads `confined()` each time
-one of its processes answers (its first, one opened again after Quit, the one it moved out to,
-4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes `confined()` true on a platform
-once the confinement above is applied and checked before `Hello`, and the badge goes there.
+`SandboxProcess::confined()` answers that, and was false on every platform until SH17e. The shell
+reads `confined()` each time one of its processes answers (its first, one opened again after Quit,
+the one it moved out to, 4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes
+`confined()` true on a platform once the confinement above is applied and checked before `Hello`,
+and the badge goes there: Windows first (5.7).
 
 **arigl-web** (SH17-Q15).
 
@@ -2813,6 +2813,135 @@ covers a post from the host and a send from one of the shell's programs.
   `finish_move` calls `route_decodes` before `thaw`. In the sent phase, per-replica work keyed by
   `slot.replica` in `pump_sandboxes` does not reach the move's replica; work added to
   `feed_replica` does.
+
+### 5.7 As built in SH17e
+
+**The split.** One PR per platform, Windows first:
+
+1. **SH17e-1, Windows** (this section, below): the token, the job, the mitigations, the shell's
+   check at `Hello`, the memory limit, the probes. `confined()` is true on Windows.
+2. **SH17e-2, Linux:** `PR_SET_NO_NEW_PRIVS`; seccomp-bpf always (`clone3` returns `ENOSYS`); the
+   user, mount, PID, network, IPC and UTS namespaces where they work, tested by use, with a pivot
+   into an empty tmpfs; Landlock with no file access where they do not; the rlimits; the shell's
+   check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock domain); the probes, on a
+   leg with namespaces and one with seccomp and Landlock alone.
+3. **SH17e-3, Linux's delegated cgroup:** a systemd transient scope with `Delegate=yes`, and per
+   process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read from
+   `memory.events`.
+4. **SH17e-4, macOS:** `sandbox_init` with a deny-default profile; the footprint watch four times
+   a second; the shell's check; 5.1's record of the children's pids, killed at the next start;
+   the probes on the macOS leg.
+5. **SH17e-5, OpenBSD and FreeBSD:** `pledge("stdio")` with an empty `unveil`, and
+   `cap_enter()`. Code only: `confined()` stays false there until a BSD leg runs the probes.
+6. **SH17e-6, the settings:** the setting that refuses a sandboxed document where its process
+   cannot be confined, then `processes.own` on by default where confinement exists, after
+   SH17d-8.
+
+**SH17e-1, Windows.** `src/cvc/ariadne/sandbox_confine.{h,cpp}` is the shell's side and
+`src/ari-sandbox/confine.{h,cpp}` the process's.
+
+- **The tokens** (Chromium's `LowerToken`).
+  - The process is created suspended (`CreateProcessAsUserW`) with the lockdown token as its
+    primary token: every SID of the shell's token deny-only, the NULL SID as its one restricting
+    SID, and no privileges. Such a token opens no file, key, socket or process.
+  - Its first thread impersonates, from before it runs, a restricted token whose restricting SIDs
+    are the shell's own enabled ones, with no privileges, so the loader and the warm-up read the
+    package's DLLs wherever it lives (a cvcpkg prefix in the user's directory).
+  - Both are created at low integrity. Once the warm-up is over, the process stops impersonating
+    (`RevertToSelf`) and closes the registry keys cached while it did, then sends `Hello`. At
+    that `Hello` the shell lowers its token to untrusted integrity (`TOKEN_ADJUST_DEFAULT` on the
+    child's token), as Chromium's delayed integrity level does, and then checks it.
+- **The process kind.** It is started with `DETACHED_PROCESS`, not `CREATE_NO_WINDOW`: a console
+  host started for it under the lockdown token in a one-process job fails its initialisation, and
+  the process with it (`0xC0000142`). Its output goes to the log pipe as before.
+- **The job.** Besides kill on close and die on an unhandled exception (SH17a): one active process;
+  the UI restrictions (desktop, display settings, exit Windows, global atoms, USER handles, the
+  clipboard, system parameters); the process memory limit; and the launcher's completion port. The
+  CPU rate cap is not set (optional in 4.7).
+- **The mitigations, at creation:** win32k system calls off, no child processes (the child process
+  policy), no images from remote or low-label files, strict handle checks, extension points off,
+  dynamic code prohibited. `ari-sandbox-media` starts with win32k calls on until cvcpkg's
+  ffmpeg-lgpl stops importing `user32` and `gdi32`. Everything else is applied and checked for
+  it, but it is not `confined()` (coordinator's ruling: confined means every part of 4.7, win32k
+  included), so a media application keeps *not isolated* until the follow-up that turns win32k
+  off for it. It loads FFmpeg in its warm-up (`cvc::media::warm_up_media_decoder`), since a
+  confined process can load no library, so one that plays nothing now loads it too (5.5 had it
+  load at the first decode); `ari-sandbox` has no FFmpeg.
+- **The shell's check**, at `Hello`, before the application's first byte: its integrity is
+  untrusted; its token's only restricting SID is the NULL SID; its user and groups are deny-only;
+  it holds no privilege; none of its threads impersonates; each mitigation above is set; its job
+  holds it, with its limits. Any that fails stops it: *ari-sandbox could not be confined
+  (&lt;what&gt;)*, and the application stops with that reason.
+- **`confined()`** is that check's result, and false for `ari-sandbox-media` while it goes without
+  the win32k lockdown. `sandbox_processes_confined()` says whether this build
+  confines the processes it starts: Windows 10 or later, whose child process policy it needs. The
+  build declares Windows 7's API (`_WIN32_WINNT` 0x0601), so `sandbox_confine.cpp` declares
+  Windows 10's for itself and finds `GetProcessMitigationPolicy` at run time; on an older Windows
+  the process runs unconfined, badged. `SandboxOptions::confine` off starts SH17a's unconfined
+  process: the *not isolated* badge's tests use it.
+- **Memory** (4.8). `SandboxProcess::set_memory_limit(cap)` sets the job's limit at the cap plus
+  the process's private memory at its `Hello`. `sync_replica` passes the mount's
+  `budget.memory` each frame while the application runs; the job is set again only when it
+  changes. Past it an allocation fails; the job's port says so, and the launcher stops it:
+  *killed: out of memory (past its N MiB)*. The decode-only process has no limit yet.
+- **Coverage** (ACV-5). A confined process cannot write its shard. Its replica's coverage tables
+  have a sink (`coverage_tables::shard_sink`) that sends the shard to the shell as a `coverage`
+  message; the shell checks it (`from_json`), names its host `ari-sandbox...`, sets its pid, and
+  writes it into the directory `CVC_ARI_COVERAGE` named as the process started; frames are 4 MiB
+  at most and a process sends 64 shards at most. The shard crosses in ACV-8's format, its
+  `tests` list (each test's part of its counts) with it, and the shell writes what it read, so
+  the report reads a process's tests as it reads the shell's. The process puts no test in force
+  itself: ACV-8 credits what it runs outside every test. A shell started unmeasured drops the
+  shard and the process runs on (`AriSandbox.AShellNotMeasuredDropsTheShardsItsProcessSends`,
+  with ari-sandbox-test's `test.coverage`, whose shard has a test the written one keeps).
+- **ImageMagick.** Its formats (TIFF, AVIF, HEIC, WebP without libwebp) cannot be decoded in a
+  confined process: libcvc delay-loads ImageMagick, which imports `user32` and `gdi32`, and the
+  process can load no library. `magick_decode_memory` refuses them by name there rather than let
+  the loader's exception end the process.
+- **The probes.** ari-sandbox-test is built with `CVC_SH17_PROBES`: a `test.probe` message tries
+  one thing from inside and replies `denied: ...` or `allowed: ...`. `--test-keep-token` skips the
+  revert, so the shell's check fails.
+
+**Tests** (`ariadne_sandbox_confine_test`, on every Windows CI job):
+
+- `AProcessIsConfinedWhereThePlatformConfinesIt`: `confined()` matches the platform, and is false
+  with `confine` off;
+- `AConfinedProcessIsRefusedWhatTheSandboxForbids`: reading the user's file, making a file, a
+  socket to the test's listener on 127.0.0.1, starting a process, opening the shell's process,
+  the clipboard and executable memory are each denied; it still answers, and memory under its cap
+  is allowed;
+- `AnUnconfinedProcessIsAllowedTheSame`: the control, with `confine` off;
+- `MemoryPastItsCapStopsItOutOfMemory`: its limit is its cap plus its base, and past it it stops,
+  "out of memory";
+- `AProcessThatKeepsItsWarmUpsTokenIsStopped`: the check refuses it, "could not be confined".
+
+Each probe prints what it came to. On Windows 11 (MSVC Release) the confined process got: the
+user's file, a new file, a process and the shell's process, access denied (5); a socket,
+`WSAEACCES` (10013); the clipboard, `user32` could not load (5); executable memory,
+`ERROR_DYNAMIC_CODE_BLOCKED` (1655). The unconfined control opened, made, connected, started and
+mapped each.
+
+`OwnProcessShell.ItsBadgeGoesWhereTheOSConfinesItsProcess` checks the badge is gone from the
+entry and the title, also after a Quit and open; the *not isolated* test now starts its process
+with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is not confined
+(no win32k lockdown) and loaded FFmpeg in its warm-up (it checked that it had not). The other
+sandbox suites run confined on Windows as they are.
+
+**Found.** The state accounting counts a key at 256 bytes plus its name and value
+(`kSandboxStateNodeBytes`), but a key costs the process several times that. In
+`Shell.TheBacklogLimitStopsTheApplication` a flood of 12,000 keys took the process past its OS
+limit (the 64 MiB default cap plus its base, 68 MiB) before the shell's 10,000-change backlog
+limit stopped it; that test now runs with no memory cap. So a mount with many keys reaches the OS
+limit before its own accounting parks it.
+
+**Left for later.**
+
+- The accounting's cost of a key against the process's own, or headroom in the OS limit over the
+  cap: a decision for 4.8.
+- The CPU rate cap, and a memory limit for the decode-only process.
+- Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`
+  (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
+- An AppContainer, the stronger step 4.7 names.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

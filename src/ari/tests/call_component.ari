@@ -1,0 +1,229 @@
+# call_component.ari — `ari test` for the logic of components/call.ari (ARIADNE_CALLS.md §5, CR4):
+# the incoming call's lines and ring, joining (never without the call's keys and issuer), the
+# call's state, its tiles (names only from verified call tokens, the layouts from 1 to 8), the
+# safety code's mark, and hanging up. ari has no relay and no media here, so the verbs call.ari
+# calls are played by functions over fake.* state, and the call's link is relays.rl1.* as
+# relay-open's would be. ari has no audio output, so this is the no-audio member's path: it sends
+# no media (arisrv_calls_arigl covers the media). ctest: ari_call_component.
+#
+#   ari test --component-path src/cvc/ariadne src/ari/tests/call_component.ari
+
+meta: { name: call component test, min_libcvc: 4.0.16 }
+
+import: cvc://components/call.ari
+
+functions: |
+  (defun fake-num (k) (if (state-exists k) (int (state-get k)) 0))
+  (defun fake-bump (k) (state-set k (str (+ 1 (fake-num k)))))
+  (defun relay-open (url opts)
+    (state-set "fake.url" url)
+    (state-set "fake.call" (get-attr opts "call"))
+    (state-set "fake.call_keys" (get-attr opts "call_keys"))
+    (state-set "fake.call_issuer" (get-attr opts "call_issuer"))
+    (state-set "relays.rl1.state" "connecting")
+    (state-set "relays.rl1.pid" "me")
+    (state-set "relays.rl1.room" "call-c1")
+    "rl1")
+  (defun relay-close (h)
+    (state-set "fake.closed" h)
+    (state-set (str-concat "relays." h ".state") "closed")
+    #t)
+  ; the call's members, fake.roster: pid:video_off, comma-separated (you included); a pid in
+  ; fake.talking (comma-separated) talks by its roster entry, as the room's voice.talking says
+  (defun room-roster (h)
+    (set out (list))
+    (set talkers (if (state-exists "fake.talking") (string.split (state-get "fake.talking") ",") (list)))
+    (for e (string.split (if (state-exists "fake.roster") (state-get "fake.roster") "") ",")
+      (if (= e "") #f
+        (begin
+          (set pid (nth (string.split e ":") 0))
+          (set talks "0")
+          (for t2 talkers (if (= t2 pid) (set talks "1") #f))
+          (append out (dict "pid" pid "name" "Mallory" "video_off" (nth (string.split e ":") 1)
+                            "talking" talks)))))
+    out)
+  ; ari has no media verbs: call.ari calls them only where it sends media (it doesn't here, with
+  ; no audio output), so these stand in for the load's scan
+  (defun stream-open (opts) (dict "ok" #t "token" "tok"))
+  (defun stream-close (tok) #t)
+  (defun stream-capture-audio (tok opts) (dict "ok" #t))
+  (defun stream-capture-camera (tok opts) (dict "ok" #t))
+  (defun stream-set-muted (&rest a) (dict "ok" #t))
+  (defun audio-tone (key opts)
+    (fake-bump "fake.tones")
+    (state-set "fake.tone_key" key)
+    (dict "ok" #t))
+  (defun audio-tone-stop (key)
+    (fake-bump "fake.tone_stops")
+    (dict "ok" #t))
+  ; a member as CR3's link shows it: verified with NAME (GUEST "1"), or not with WHY
+  (defun fake-member (pid ok name guest why)
+    (set m (str-concat "relays.rl1.call.members." pid "."))
+    (state-set (str-concat m "verified") (if ok "1" "0"))
+    (if ok
+        (begin (state-set (str-concat m "name") name) (state-set (str-concat m "guest") guest))
+        (state-set (str-concat m "why") why)))
+  (defun fake-tile (i leaf) (state-get (str-concat "call.tile." (str i) "." leaf)))
+  (defun fake-join ()
+    (call-join "call" "wss://relay.test" "TOKEN"
+               (dict "media" "video" "keys" "{\"keys\": []}" "issuer" "https://txwtf.test")))
+
+windows:
+  - include: call_incoming
+  - include: call_window
+
+tests:
+  the_incoming_call_rings_and_says_who: |
+    (state-set "incoming.from" "Ana")
+    (state-set "incoming.guest" "1")
+    (state-set "incoming.video" "1")
+    (state-set "incoming.warn" "Someone you blocked is in this call.")
+    (state-set "incoming.open" "1")
+    (call-incoming-step "incoming")
+    (assert (= (state-get "incoming.line") "Ana is calling") (state-get "incoming.line"))
+    (assert (= (state-get "incoming.ringing") "1"))
+    (assert (= (state-get "fake.tone_key") "call-ring"))
+    (call-incoming-step "incoming")
+    (assert (= (fake-num "fake.tones") 2) "it rings each tick, through the mixer")
+  a_group_call_names_the_group: |
+    (state-set "incoming.group" "Design")
+    (call-incoming-step "incoming")
+    (assert (= (state-get "incoming.line") "Ana is calling, in Design") (state-get "incoming.line"))
+  the_app_mutes_the_ring: |
+    (state-set "incoming.ring" "0")
+    (set before (fake-num "fake.tones"))
+    (call-incoming-step "incoming")
+    (assert (= (fake-num "fake.tones") before) "no more tone")
+    (assert (= (state-get "incoming.ringing") "0"))
+    (assert (= (fake-num "fake.tone_stops") 1) "and it stopped")
+    (state-set "incoming.ring" "1")
+  a_choice_closes_the_dialog_and_stops_the_ring: |
+    (call-incoming-step "incoming")
+    (assert (= (state-get "incoming.ringing") "1"))
+    (call-incoming-choose "incoming" "video")
+    (assert (= (state-get "incoming.choice") "video"))
+    (assert (= (state-get "incoming.open") "0"))
+    (assert (= (state-get "incoming.ringing") "0"))
+    (set before (fake-num "fake.tones"))
+    (call-incoming-step "incoming")
+    (assert (= (fake-num "fake.tones") before) "closed: no ring")
+  no_keys_or_issuer_never_joins: |
+    (call-join "call" "wss://relay.test" "TOKEN" (dict "media" "audio" "keys" "{\"keys\": []}"))
+    (assert (= (state-get "call.state") "ended"))
+    (assert (string.contains (state-get "call.reason") "end-to-end encrypted") (state-get "call.reason"))
+    (assert (not (state-exists "fake.url")) "no link was opened")
+  joining_opens_the_call_link: |
+    (fake-join)
+    (assert (= (state-get "call.state") "connecting"))
+    (assert (= (state-get "call.h") "rl1"))
+    (assert (= (state-get "fake.url") "wss://relay.test"))
+    (assert (= (state-get "fake.call") "TOKEN"))
+    (assert (= (state-get "fake.call_issuer") "https://txwtf.test"))
+    (assert (= (state-get "call.media") "video"))
+    (assert (= (state-get "call.sends") "0") "ari has no audio output: it sends nothing")
+  joined_it_is_live_and_you_are_the_first_tile: |
+    (state-set "relays.rl1.state" "joined")
+    (state-set "relays.rl1.call.e2ee" "waiting")
+    (state-set "fake.roster" "me:0")
+    (call-step "call")
+    (assert (= (state-get "call.state") "live"))
+    (assert (= (state-get "call.status") "live, waiting for the others") (state-get "call.status"))
+    (assert (= (state-get "call.n") "1"))
+    (assert (= (state-get "call.layout") "1"))
+    (assert (= (fake-tile 0 "name") "You") (str (fake-tile 0 "name")))
+    (assert (= (fake-tile 0 "note") "this device sends no audio or video") (fake-tile 0 "note"))
+  members_are_named_by_their_verified_tokens_only: |
+    (state-set "fake.roster" "b:0,c:1,d:0,me:0")
+    (fake-member "b" #t "Bob" "0" "")
+    (fake-member "c" #t "Cy" "1" "")
+    (fake-member "d" #f "" "" "its call token: exp has passed")
+    (state-set "relays.rl1.media.b.camera" "tok-b")
+    (state-set "relays.rl1.media.d.camera" "tok-d")
+    (state-set "relays.rl1.media.c.talking" "1")
+    (state-set "relays.rl1.call.e2ee" "on")
+    (call-step "call")
+    (assert (= (state-get "call.status") "live, end-to-end encrypted"))
+    (assert (= (state-get "call.n") "4"))
+    (assert (= (state-get "call.layout") "4"))
+    (assert (= (fake-tile 1 "name") "Bob") (str (fake-tile 1 "name")))
+    (assert (= (fake-tile 1 "cam") "tok-b"))
+    (assert (= (fake-tile 2 "name") "Cy"))
+    (assert (= (fake-tile 2 "note") "guest"))
+    (assert (= (fake-tile 2 "cam") "") "its camera is off")
+    (assert (= (fake-tile 2 "talking") "1"))
+    (assert (= (fake-tile 3 "name") "") "never a name it did not verify")
+    (assert (= (fake-tile 3 "note") "not verified: its call token: exp has passed") (fake-tile 3 "note"))
+    (assert (= (fake-tile 3 "cam") "") "nor its camera")
+  a_member_with_no_media_talks_by_its_roster_entry: |
+    (state-set "fake.talking" "b")
+    (call-step "call")
+    (assert (= (fake-tile 1 "talking") "1") "media.<pid>.talking unset: the roster's talking")
+  and_not_once_it_stops: |
+    (state-set "fake.talking" "")
+    (call-step "call")
+    (assert (= (fake-tile 1 "talking") "0") "and not, once it stops")
+  five_are_laid_out_three_by_two: |
+    (state-set "fake.roster" "b:0,c:0,d:0,e:0,me:0")
+    (call-step "call")
+    (assert (= (state-get "call.layout") "6"))
+  eight_are_laid_out_four_by_two: |
+    (state-set "fake.roster" "b:0,c:0,d:0,e:0,f:0,g:0,h:0,me:0")
+    (call-step "call")
+    (assert (= (state-get "call.layout") "8"))
+    (assert (= (state-get "call.more") ""))
+  past_eight_the_rest_are_counted: |
+    (state-set "fake.roster" "b:0,c:0,d:0,e:0,f:0,g:0,h:0,i:0,j:0,me:0")
+    (call-step "call")
+    (assert (= (state-get "call.n") "8"))
+    (assert (= (state-get "call.more") "2 more in the call, not shown") (state-get "call.more"))
+  two_are_side_by_side: |
+    (state-set "fake.roster" "b:0,me:0")
+    (call-step "call")
+    (assert (= (state-get "call.layout") "2"))
+  the_safety_code_shows_on_demand: |
+    (state-set "relays.rl1.call.safety" "11111 22222 33333 44444")
+    (state-set "relays.rl1.call.safety_members" "2")
+    (call-step "call")
+    (assert (= (state-get "call.code_changed") "0") "never shown: nothing to mark")
+    (call-code-toggle "call")
+    (assert (= (state-get "call.code_open") "1"))
+    (assert (= (state-get "call.code_line") "11111 22222 33333 44444   (2 devices)") (state-get "call.code_line"))
+    (call-code-toggle "call")
+  a_changed_code_is_marked_until_shown: |
+    (state-set "relays.rl1.call.safety" "55555 66666 77777 88888")
+    (call-step "call")
+    (assert (= (state-get "call.code_changed") "1") "another code than the one shown")
+    (call-code-toggle "call")
+    (assert (= (state-get "call.code_changed") "0") "shown again: no mark")
+  a_refused_encryption_says_nothing_is_sent: |
+    (state-set "relays.rl1.call.e2ee" "refused: no libsodium")
+    (call-step "call")
+    (assert (string.starts-with (state-get "call.status") "not encrypted, so nothing is sent")
+            (state-get "call.status"))
+    (state-set "relays.rl1.call.e2ee" "on")
+  hanging_up_closes_the_link: |
+    (call-leave "call")
+    (assert (= (state-get "call.state") "ended"))
+    (assert (= (state-get "call.reason") "left"))
+    (assert (= (state-get "fake.closed") "rl1"))
+    (state-set "fake.closed" "")
+    (call-leave "call")
+    (assert (= (state-get "fake.closed") "") "once")
+  a_link_that_ends_ends_the_call_with_its_reason: |
+    (fake-join)
+    (state-set "relays.rl1.state" "ended")
+    (state-set "relays.rl1.error" "refused (the call is over)")
+    (call-step "call")
+    (assert (= (state-get "call.state") "ended"))
+    (assert (= (state-get "call.reason") "refused (the call is over)") (state-get "call.reason"))
+    (assert (= (state-get "call.status") "ended: refused (the call is over)"))
+  opened_again_it_rings_for_the_new_call: |
+    (state-set "incoming.open" "1")
+    (call-incoming-step "incoming")
+    (assert (= (state-get "incoming.choice") "") "the last call's choice goes")
+    (assert (= (state-get "incoming.ringing") "1"))
+  joining_stops_a_ring: |
+    (call-incoming-step "incoming")
+    (set before (fake-num "fake.tone_stops"))
+    (fake-join)
+    (assert (> (fake-num "fake.tone_stops") before) "call-join stops the ring")

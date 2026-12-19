@@ -401,7 +401,7 @@ TEST_F(BuiltinsTest, DefaultEnvironmentHasAllBuiltins) {
       "slice",      "del-nth",     "dict",    "get-attr",   "set-attr",   "del-attr", "send",
       "apply",      "is-null",     "is-list", "type-of",    "print",      "not",      "and",
       "or",         "generator",   "next",    "generator?", "gen-done?",  "range",    "collect",
-      "json-parse", "json-encode", "parse",
+      "json-parse", "json-encode", "parse",   "unparse",
   };
   for (auto &name : expected) {
     EXPECT_NE(env->lookup(name), nullptr) << "missing: " << name;
@@ -995,4 +995,41 @@ TEST(ParseBuiltin, ASyntaxErrorIsAParseErrorWithWhereItIs) {
   } catch (const dsl_error &e) {
     EXPECT_EQ(e.class_name(), "TypeError");
   }
+}
+
+// (unparse code [dialect [width]]) writes code as text that parse reads back as it (printer.h):
+// s-expressions, or clew.
+TEST(UnparseBuiltin, CodeIsTextThatParseReadsBack) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  EXPECT_EQ(std::get<std::string>(ev.evaluate_script("(unparse '(+ 1 (* 2 3)))").v),
+            "(+ 1 (* 2 3))");
+  // A string's escapes, a float that stays a float, 'x and @path.
+  EXPECT_EQ(std::get<std::string>(
+                ev.evaluate_script("(unparse (list 'f \"a\\n\\\"b\" 2.0 ''x '@ui.page))").v),
+            "(f \"a\\n\\\"b\" 2.0 'x @ui.page)");
+  EXPECT_EQ(std::get<int64_t>(ev.evaluate_script("(eval (parse (unparse '(+ 40 2))))").v), 42);
+  // Clew, and a width that breaks the form.
+  EXPECT_EQ(std::get<std::string>(
+                ev.evaluate_script("(unparse '(defun f (x) (<- y (+ x 1)) y) \"clew\")").v),
+            "defun f (x)\n  y <- + x 1\n  y");
+  EXPECT_EQ(std::get<std::string>(ev.evaluate_script("(unparse '(f aaa bbb ccc) \"sexp\" 8)").v),
+            "(f aaa\n  bbb\n  ccc)");
+}
+
+TEST(UnparseBuiltin, WhatHasNoTextIsAValueError) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto error_class = [&ev](const std::string &call) {
+    const value_t got = ev.evaluate_script(
+        "(try " + call + " (catch (e) (get-attr (get-attr e \"__class__\") \"__name__\")))");
+    return std::get<std::string>(got.v);
+  };
+  EXPECT_EQ(error_class("(unparse (lambda (x) x))"), "ValueError");          // a closure
+  EXPECT_EQ(error_class("(unparse (list 1 (dict \"a\" 1)))"), "ValueError"); // a dict
+  EXPECT_EQ(error_class("(unparse '(f) \"lisp\")"), "ValueError");           // no such dialect
+  EXPECT_EQ(error_class("(unparse '(f) \"clew\" -1)"), "ValueError");        // a negative width
+  EXPECT_EQ(error_class("(unparse '(f) 'clew)"), "TypeError"); // a dialect not a string
+  EXPECT_EQ(error_class("(unparse '(f) \"clew\" \"80\")"), "TypeError");
+  EXPECT_EQ(error_class("(unparse)"), "TypeError");
+  // A list that contains itself.
+  EXPECT_EQ(error_class("(begin (set l (list 1 2)) (set-nth l 0 l) (unparse l))"), "ValueError");
 }

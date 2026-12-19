@@ -2,7 +2,8 @@
 
 Status: AGREED (Joe, 2026-12-09). CR1 is built (transfix/libcvc#1805, merged 2026-12-11; §2.6), and
 so are CR2's run-time links and room verbs (CR2a: transfix/libcvc#1807, merged 2026-12-12; §3.1).
-CR2's media on a link (CR2b) is being built; CR3 and CR4 are not started. Asked for by sublevels'
+CR2's media on a link (CR2b, CR2c) is built (§3.2). So is CR3 (transfix/libcvc#1865, merged
+2026-12-17, and its bounds, #1925; §4.6), and CR4's components (§5.1). Asked for by sublevels'
 D21 (cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video calls of up to 8
 people, in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a call token for
 each member who accepts. An arisrv relay admits each token's holder into a call room, routes media
@@ -599,6 +600,68 @@ token and what to show.
   - `ID.state` is `connecting`, `live` or `ended`, with `ID.reason`.
 - **A host with no audio,** such as ari in a terminal, shows the members, their talking dots and the
   safety code, and says it can't play the call.
+
+### 5.1 As built (CR4)
+
+Decided 2026-12-18, from the plan the spec writer reviewed:
+- **`(call-join ID URL TOKEN OPTS)`**, with OPTS a dict `{media, keys, issuer}`, as relay-open takes
+  its options. With no keys or no issuer the call ends at once (`ID.state` is `ended`, with the
+  reason): a call is never joined without its end-to-end encryption.
+- **`call_incoming`'s per-call values are state, not args.** A unit's args are fixed when the
+  document loads, and a call rings later. The app writes `ID.from`, `ID.guest`, `ID.video`,
+  `ID.group` and `ID.warn`, and shows the dialog with `ID.open` set to "1". Its args are `id` and
+  `title`.
+- **The ring:** `(call-incoming-step ID)` calls `(audio-tone "call-ring" ...)` each tick while the
+  dialog is open, unless `ID.ring` is "0". `audio-tone` is new: a cadence of two tones, 1 s on and
+  2 s off, fed into the app's one output (`media_output`'s mixer) just ahead of now, so it runs dry
+  by itself once the calls stop. It only plays: nothing of it is captured or sent. It stops on a
+  choice, on `call-join`, when `ID.open` goes "0", and on `(audio-tone-stop KEY)`. With no audio
+  output it answers `ok #f`. A KEY is at most 64 bytes (a ValueError past it), and at most 4 tones
+  play at once in an app (a fifth answers `ok #f`, "too many tones playing"; one already playing
+  always tops up), so a document can't grow the tones or the mixer without bound.
+  - As a new tone starts, every tone not fed for a second gives up its place, so tones a closed
+    document left behind don't block a ring.
+  - The 4 is the app's tree setting `ariadne.limits.audio_tones`, 1 to 64, read on every new tone.
+    Anything else keeps 4, 0 included: there is no "no limit".
+  - The host sets it, or the parent document in its `state:` block,
+    `/ariadne.limits.audio_tones: 8` (a leading `/` is the app root there, §7.1). A sandboxed
+    document's app-root seeds are left out, and a program's writes stay in its own subtree, so a
+    mounted application can't raise it.
+- **The tiles:** you first, then the others in pid order, at most 8 (a 9th and more are counted
+  under them). A member's name comes only from its verified call token (`call.members.<pid>.name`),
+  never from the relay's roster. A present member that doesn't verify shows "not verified: <why>",
+  and no camera. A tile shows the member's camera while it sends one, and otherwise the name. The
+  name is green, with "talking" beside it, while the member talks (`media.<pid>.talking`, or,
+  where the link has no media, its `room-roster` entry's `talking`, the room's `voice.talking`; a
+  program can't read the room's tree itself, which is outside its document's subtree). That is
+  text, not a `status_dot`, which only cvcGL hosts register, so `ari` would warn at load.
+  - The layouts are 1, 2 side by side, 2×2, 3×2 and 4×2, each a fixed grid chosen by `ID.layout`.
+    `call_tile` is the tile, a unit that isn't a window, included with `i: "{i}"` from the repeat.
+  - `call-step` runs every tick inside `on_tick`'s step budget (5,000 by default,
+    `ariadne.limits.action_max_steps`). So each tile is written only when what it shows changes. In
+    a call of more than 4 it looks at two tiles a tick, in turn, each every fourth tick, and at once
+    at a tile whose member changed. A tick of a call of 8 costs about 2,300 steps.
+- **The buttons** are one each, whatever the state: Mute, Camera, Safety code and Hang up. Your
+  tile says when you're muted, and "(changed)" stands beside Safety code. A terminal's focus stays
+  on a button as it's pressed.
+- **The safety code** shows on demand, and "(changed)" marks it while it differs from the one last
+  shown.
+- **A host without audio** is `(not (has? "audio.out"))`. `audio.out` is a new capability token:
+  the host installed an audio output (arigl's window, a browser), which `arigl --terminal` and `ari`
+  don't. Such a member joins without sending media, its own tile says so, and its window shows who
+  is in the call, who talks and the code, with a line that it can't play the call.
+- **Synthetic media:** where `cam_synthetic` is "1" the component captures arigl's test pattern
+  and a tone, as conference.ari does. arigl seeds it from `CVC_ARIADNE_SYNTHETIC_CAM` in any mode
+  now, not only in conference mode.
+- **Out of scope:** device pickers (device 0, as conference.ari's first open), per-member volume,
+  more than 8 tiles, and the ring's timeout, which is the signalling's.
+- **Tests:**
+  - goldens of the call window at 1, 2, 5 and 8 members, and of the dialog (`cvcgl_ari_golden`,
+    which now has the streaming widgets and an audio output that never opens);
+  - `ari_call_component`, the functions over fakes;
+  - `ari_run_call_{ftxui,tvision}`, a tmux walk of the terminal form;
+  - `arisrv_calls_arigl`, whose two arigl members now join, step and leave through the component,
+    with its window drawn.
 
 ## 6. Phases
 

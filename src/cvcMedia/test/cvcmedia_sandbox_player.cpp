@@ -1,8 +1,11 @@
 // A sandboxed application's media decoded in ari-sandbox-media and presented here
 // (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d-7b): what its FFmpeg decodes there equals what the
 // same decoder gives here, picture for picture and sample for sample, and a player made with its
-// route (PlayerSource::feed) opens, plays, seeks and ends on it. On Windows the process loads no
-// FFmpeg until a player asks it to decode (delay-loaded, src/cvcMedia/CMakeLists.txt).
+// route (PlayerSource::feed) opens, plays, seeks and ends on it. On Windows the process runs with
+// SH17e's token, job and mitigations, but not the win32k lockdown (its FFmpeg imports user32 and
+// gdi32), so it is not confined(): cvcpkg's ffmpeg-lgpl fix flips that in a follow-up. It loads
+// FFmpeg in its warm-up, before the rest applies: after that it can load no library
+// (src/cvcMedia/CMakeLists.txt).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -111,12 +114,13 @@ int main() {
   chk(std::find(caps.begin(), caps.end(), ca::kSandboxPlayersCapability) != caps.end(),
       "its Hello names players");
 #if defined(_WIN32)
+  chk(!p->confined(), "without the win32k lockdown it is not confined (until ffmpeg-lgpl's fix)");
   const std::vector<std::string> mods = p->modules();
   std::string ff;
   for (const std::string &m : mods)
     if (m.compare(0, 2, "av") == 0 || m.compare(0, 2, "sw") == 0)
       ff += " " + m;
-  chk(ff.empty(), "it loads no FFmpeg at start (delay-loaded):" + ff);
+  chk(!ff.empty(), "it loaded FFmpeg in its warm-up, before its token and mitigations held");
 #endif
   const auto decodes = std::make_shared<ca::SandboxDecodeRoute>();
   decodes->set_process(p);
