@@ -11,9 +11,11 @@
 
 namespace cvc::state_exec {
 
-bool dsl_model::add(const std::string &text, const source_origin &origin, std::string *error) {
+bool dsl_model::add(const std::string &text, const source_origin &origin, std::string *error,
+                    text_dialect dialect) {
   coverage_registry reg; // the text's own, so that its lists are keyed as a run keys them
   parse_options po;
+  po.dialect = dialect;
   po.coverage = &reg;
   po.origin = reg.add_origin(origin);
   try {

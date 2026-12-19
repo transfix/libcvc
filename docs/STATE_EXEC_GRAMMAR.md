@@ -488,8 +488,13 @@ values as the classic text it stands for, so a program runs, steps, snapshots an
 the same either way.
 
 `clew_reader` (`parser.h`) reads it. Set `parse_options::dialect` to `text_dialect::clew` to have
-`parse()`, `parse_all()` and `script_reader` use it. Nothing selects clew by default, and nothing
-guesses it from the text.
+`parse()`, `parse_all()` and `script_reader` use it, and `execute_options::dialect` to have a
+scheduler read a script as clew. Nothing selects clew by default, and nothing guesses it from the
+text. The hosts select it explicitly: a `.clew` file in `cvc exec` and `cvc coverage report`,
+`--dialect clew`, `(parse text "clew")`, pycvc's `Exec.run(src, dialect="clew")`, and in an `.ari`
+document `dsl: clew` or a `!clew` tag ([CLEW.md](CLEW.md#which-text-is-clew)). The `.ari` loader
+reads a clew field as the s-expressions it reads into (`clew_to_sexp`, `printer.h`), and
+coverage maps their lists back to its lines (`source_origin::remap`).
 
 **Items.** A clew text is a sequence of items separated by `atmosphere`. Each item is one
 `datum` of the grammar above, and the classic reader reads it. Inside an item the classic rules

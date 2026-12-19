@@ -143,8 +143,16 @@ public:
   std::uint32_t function_form(std::string_view file, std::uint32_t line, std::uint32_t column,
                               std::string_view scalar, std::size_t offset, std::string_view form);
 
+  /// The scalar whose node is at (line, column) of `file` was written in clew (docs/CLEW.md) and
+  /// is read as the s-expressions it reads into: `remap` maps their lists back to its clew lines
+  /// (clew_to_sexp). Its text, and each of its function forms, is registered with it from then
+  /// on. Before dsl_scalar or function_form is told of the scalar.
+  void written_in_clew(std::string_view file, std::uint32_t line, std::uint32_t column,
+                       std::vector<cvc::state_exec::text_remap> remap);
+
   /// Where the text of the scalar whose node is at (line, column) of `file` starts, and its
-  /// style, read from the file (a style it cannot read, as a plain scalar at the node).
+  /// style, read from the file (a style it cannot read, as a plain scalar at the node). A tag
+  /// before the style's indicator (`!clew |`) is passed over.
   cvc::state_exec::source_origin scalar_origin(std::string_view file, std::uint32_t line,
                                                std::uint32_t column);
 
@@ -225,6 +233,10 @@ private:
   std::vector<doc_scalar> _scalars;
   std::map<key, std::size_t> _scalar_by_key;
   std::map<std::string, std::string> _files; // the text of each file read (scalar styles)
+  // written_in_clew's maps, by the scalar's node: (file, line, column).
+  std::map<std::tuple<std::string, std::uint32_t, std::uint32_t>,
+           std::vector<cvc::state_exec::text_remap>>
+      _clew;
   std::map<std::string, std::vector<std::size_t>> _lines; // each file's line starts
 
   // The runtime layer: per element (by origin - 1) its realized count and what it realizes; each
@@ -381,7 +393,7 @@ bool glob_match(std::string_view glob, std::string_view path);
 /// The area `relative` belongs to (its index in `cb.areas`), or -1.
 int code_base_area(const code_base &cb, std::string_view relative);
 /// Each area's files under `root`, relative to it and '/'-separated, sorted: `extension`'s files
-/// (".ari", or ".sx" for state_exec scripts) found by walking `root`, each in the area
+/// (".ari", or ".sx" and ".clew" for state_exec scripts) found by walking `root`, each in the area
 /// code_base_area gives it.
 std::vector<std::vector<std::string>> code_base_files(const code_base &cb, const std::string &root,
                                                       const std::string &extension = ".ari");

@@ -997,6 +997,40 @@ TEST(ParseBuiltin, ASyntaxErrorIsAParseErrorWithWhereItIs) {
   }
 }
 
+// (parse text "clew") reads clew (docs/CLEW.md): the same forms as their s-expressions.
+TEST(ParseBuiltin, ClewIsReadWhenAsked) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto run = [&](const std::string &program) { return ev.evaluate_script(program); };
+  EXPECT_EQ(to_string(run("(parse \"f x (g y)\" \"clew\")")), "(f x (g y))");
+  EXPECT_EQ(to_string(run("(parse \"n <- + n 1\" \"clew\")")), "(<- n (+ n 1))");
+  EXPECT_EQ(to_string(run("(parse \"(f x)\" \"sexp\")")), "(f x)");
+  // Read as s-expressions, the same text is three data.
+  EXPECT_EQ(to_string(run("(parse \"f x (g y)\")")), "(begin f x (g y))");
+  EXPECT_EQ(
+      std::get<int64_t>(run("(eval (parse \"defun twice (x)\n  * 2 x\ntwice 21\" \"clew\"))").v),
+      42);
+  // What unparse writes as clew, parse reads back as clew.
+  EXPECT_EQ(to_string(run("(parse (unparse '(defun f (x) (<- y (+ x 1)) y) \"clew\") \"clew\")")),
+            "(defun f (x) (<- y (+ x 1)) y)");
+  // A clew error is a ParseError with where it is.
+  const value_t got = run("(try (parse \"f\n  g\n h\" \"clew\") (catch (e) (list (get-attr "
+                          "(get-attr e \"__class__\") \"__name__\") (get-attr e \"line\"))))");
+  ASSERT_TRUE(std::holds_alternative<list_ptr>(got.v)) << to_string(got);
+  const auto &l = *std::get<list_ptr>(got.v);
+  ASSERT_EQ(l.size(), 2u) << to_string(got);
+  EXPECT_EQ(std::get<std::string>(l[0].v), "ParseError");
+  EXPECT_EQ(std::get<int64_t>(l[1].v), 3);
+  // A dialect that isn't one is a ValueError; one that isn't a string, or a third argument, a
+  // TypeError.
+  const auto class_of = [&](const std::string &call) {
+    return std::get<std::string>(
+        run("(try " + call + " (catch (e) (get-attr (get-attr e \"__class__\") \"__name__\")))").v);
+  };
+  EXPECT_EQ(class_of("(parse \"x\" \"lisp\")"), "ValueError");
+  EXPECT_EQ(class_of("(parse \"x\" 'clew)"), "TypeError");
+  EXPECT_EQ(class_of("(parse \"x\" \"clew\" 1)"), "TypeError");
+}
+
 // (unparse code [dialect [width]]) writes code as text that parse reads back as it (printer.h):
 // s-expressions, or clew.
 TEST(UnparseBuiltin, CodeIsTextThatParseReadsBack) {

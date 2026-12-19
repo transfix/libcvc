@@ -360,6 +360,7 @@ import pycvc
 app = pycvc.make_app()
 ex = pycvc.Exec(app)
 ex.run("(+ 1 2)")                                     # "3"
+ex.run("+ 1 2", dialect="clew")                       # "3": clew, docs/CLEW.md
 
 pycvc.parse_options()                                 # max_depth 100000, step_tokens 0
 pycvc.async_scheduler.host_parser_defaults()          # step_tokens 1024
