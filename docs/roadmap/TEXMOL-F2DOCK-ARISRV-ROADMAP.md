@@ -529,8 +529,7 @@ What F1 has since changed is marked on each item.
   the default path only if cyconv's D13 rules it back in, and the bundled test programs' own
   `main()`s hold 6 that nothing in the engine reaches. **All 53 counted calls are throws of
   `f2dock::error` as of transfix/F2Dock#46 (2026-12-19, `c2b150a1`): a re-count of those six
-  places on master reads 0, the bundled test `main()`s included. The console writes are now 588
-  (393 `printf`, 195 `fprintf`), two fewer than measured, because two of them became throws.**
+  places on master reads 0, the bundled test `main()`s included.**
   - **Not in the 53, and still there:** PG-range, which the engine links, was never counted. Its
     cuckoo hash calls `exit(0)` when a `calloc` fails (`alloc_dict`, `src/PG-range/cuckoo.cc:48`
     and `:52`), and every `PG` constructs `IntegerRange`s that reach it; `pseudoGsol` and the
@@ -539,6 +538,20 @@ What F1 has since changed is marked on each item.
     allocation there ends the host, with status 0. The other `exit()`s in the tree are outside
     the closure: `libmol` is off, `f3dock-icp`'s 16 need `F2DOCK_ENABLE_GPL_COMPONENTS`, and
     `f3dock-loop-closure`'s one is linked only by its own test.
+  - **Console writes, recounted** (master `c2b150a1`, 2026-12-19; `src/` of the same
+    libraries, PG-range's `.cc` files included, comments and string literals stripped, files that
+    define `main()` and header-inline code left out). The 588 recorded here before (393 `printf`,
+    195 `fprintf`) counted every `fprintf` as a console write and missed the other kinds. Of 599
+    console-bound writes, 393 are `printf`, 152 `printError` (which writes to `std::cerr`), 12
+    `f_printf` (which writes to `std::cout` and to its file at once, which is how the two kinds
+    got conflated), 21 `std::cout`, 10 `std::cerr`, 10 `fprintf(stderr)` and 1 `fputs`. A
+    further 188 are `fprintf` to a `FILE*` the caller opens: 174 in `src/f2dock`, mostly the
+    pose table and its header, and 14 in fast-GB and fast-hydro. The integration cases compare
+    that table row by row within a tolerance, so it is not console output, and routing it into
+    a log would break every golden. The `printf` count is two fewer than the 395 measured on
+    2026-12-17, because two of them became throws. The 599 are not 599 independent sites: 152 go
+    through one function, `printError` in `src/utils/utils.cpp`, and 12 through `f_printf` beside
+    it.
 - `dockingMain` centres and rotates the caller's coordinates in place, and rewrites the caller's
   grid parameters and rotations.
 
@@ -641,9 +654,12 @@ VolumeRover plan's §1.4 shape:
   of them on master reads 0. Sixteen of them were conditional, fatal only before the octree
   exists, and kept that distinction. **Two more were never counted** -- the `exit(0)`s on a
   failed `calloc` in PG-range's cuckoo hash (§3.1) -- so the item stays open until they throw
-  too. The `printf`s remain: 588 console writes over the link closure
-  (393 `printf`, 195 `fprintf`), of which the engine's own four translation units hold 357.
-  They become the warnings sink and `app.log()`, which needs somewhere for a warning to go
+  too. The console writes remain: 599 over the link closure (§3.1 has the kinds), and 188
+  `fprintf`s to files, mostly the pose table, that stay as they are. The engine's own four
+  translation units hold 214 of the 599 (183 `printf`, 12 `f_printf`, 12 `std::cout`, 7
+  `std::cerr`) and 174 of the 188; 164 of the 599 go through `printError` and `f_printf`, so the
+  work is two funnels and 435 direct calls. The console writes become the warnings sink and
+  `app.log()`, which needs somewhere for a warning to go
   and so arrives with `dock_context` rather than before it. The exits came first because a
   library that exits kills its host, and F3's in-process service and any embedding app need
   that before anything else: F1's parts are listed here without an order, and cyconv agreed
