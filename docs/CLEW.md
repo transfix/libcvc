@@ -24,7 +24,8 @@ defun total (rows)
 > **Status (T1-2).** The clew reader is built. Every `clew` block in this guide is paired with
 > the `lisp` block before it, and `state_exec_corpus_test` checks that the two read as the same
 > forms. Hosts can't select clew yet: `.clew` files and the `.ari` markings are planned for T1-4.
-> Until then, C++ reads clew with `parse_options::dialect = text_dialect::clew`. The exact rules,
+> Until then, C++ reads clew with `parse_options::dialect = text_dialect::clew`. `@path` (T1-6) is
+> in the classic reader, so clew has it too. The exact rules,
 > errors and positions are in [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew). The design and
 > its evidence are in the state-exec-lang workstream's `SCOPING.md` §2.2.
 
@@ -140,6 +141,7 @@ The text inside an item has the classic errors: an unclosed `(` or string, for i
 | a name | `x <- 5` | `(<- x 5)` | the name, in this scope (`set`) |
 | a state path | `"ui.page" <- 2` | `(<- "ui.page" 2)` | the node, typed (`state-put`) |
 | `(ref seg ...)` | `(ref "t" "row" i) <- 0` | `(<- (ref "t" "row" i) 0)` | the node at the joined path |
+| `@path` | `@t.row.3 <- 0` | `(<- @t.row.3 0)` | the node at that path: `@t.row.3` is `(ref "t.row.3")` |
 | `(nth xs i)` | `(nth row 0) <- 1` | `(<- (nth row 0) 1)` | the list element (`set-nth`) |
 | `(get-attr d k)` | `(get-attr cfg "w") <- 640` | `(<- (get-attr cfg "w") 640)` | the dict entry (`set-attr`) |
 
@@ -165,7 +167,29 @@ stays a `double`. Otherwise the node takes the value's own type: `int`, `double`
 The developer guide's [Places](STATE_EXEC_DEVELOPER_GUIDE.md#places-----and-ref) section has the
 rules.
 
-`@ui.page` will be shorthand for `(ref "ui.page")` (planned, T1-6). It is not in the DSL yet.
+`@ui.page` is shorthand for `(ref "ui.page")`, in clew and in classic text:
+
+```lisp
+(<- @app.count (+ @app.count 1))
+(if (> @app.count 10) (print "busy"))
+```
+
+```clew
+@app.count <- + @app.count 1
+if (> @app.count 10)
+  print "busy"
+```
+
+- The token after `@` is the path, as written: `@42` is `(ref "42")`.
+- A path that isn't one token is a string, `@"a b"`, and a computed one is a list, `@(f x)`.
+- To join segments, or to read a path held in a variable, use `ref`: `(ref "t" "row" i)`,
+  `(ref p)`. `@p` would read the node named `p`.
+- `@` must touch what follows it: `@ x` is an error.
+- In an `.ari` field, YAML refuses a plain value that starts with `@`. Quote it, as in
+  `visible_when: '@ui.flag'`. A value that starts with `(` needs nothing.
+
+The grammar's [State references](STATE_EXEC_GRAMMAR.md#state-references) section has the exact
+rules.
 
 ## Scope: `<-` and `<<-`
 

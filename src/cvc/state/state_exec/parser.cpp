@@ -155,17 +155,17 @@ value_t parser::parse_expr() {
   return read(out, unlimited) == read_status::datum ? out : nil_value();
 }
 
-// Push an open list or quote. The depth check comes first, so the error points at the `(` or `'`
-// that would go one level too deep.
-template <bool Coverage> void parser::open_frame(bool quote) {
+// Push an open list, quote or state reference. The depth check comes first, so the error points
+// at the `(`, `'` or `@` that would go one level too deep.
+template <bool Coverage> void parser::open_frame(frame::kind_t kind) {
   if (_frames.size() >= _opts.max_depth)
     error("nesting deeper than " + std::to_string(_opts.max_depth) +
           " levels (state_exec setting parser.max_depth)");
-  if constexpr (Coverage) // where the `(` or `'` (not yet read) is
+  if constexpr (Coverage) // where the `(`, `'` or `@` (not yet read) is
     _open_at.push_back({nullptr, static_cast<std::uint32_t>(_line),
                         static_cast<std::uint32_t>(_col), static_cast<std::uint32_t>(_pos), 0});
-  frame f{quote, {}};
-  if (!quote) {
+  frame f{kind, {}};
+  if (kind == frame::list) {
     // Collect the elements in a kept vector, or one with room for a typical form's, so that
     // collecting doesn't grow it an element at a time.
     if (!_spare_elements.empty()) {
@@ -188,6 +188,44 @@ void parser::record_span(const value_t &list) {
   _spans.push_back(span);
 }
 
+static bool is_symbol_char(char c); // with the atoms, below
+
+// `@` at a datum's start (STATE_EXEC_GRAMMAR.md, "State references"). Before a token it makes
+// (ref "text") at once from the token's text, taken verbatim (`@42` is (ref "42")), and returns
+// true with it in `datum`. Before `"`, `(`, `'` or another `@` it opens a prefix frame, which
+// closes as (ref datum) the way a quote's closes, and returns false. Anything else after it
+// (whitespace, a comment, a `)`, the end of the input) is an error at the `@`.
+template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
+  const char next = _pos + 1 < _input.size() ? _input[_pos + 1] : '\0';
+  if (next == '"' || next == '(' || next == '\'' || next == '@') {
+    open_frame<Coverage>(frame::ref);
+    advance();
+    return false;
+  }
+  if (!is_symbol_char(next))
+    error("@ needs a path after it: @name, @\"a path\" or @(expr)");
+  if (_frames.size() >= _opts.max_depth) // (ref "text") is one level, as a quote is
+    error("nesting deeper than " + std::to_string(_opts.max_depth) +
+          " levels (state_exec setting parser.max_depth)");
+  const auto line = static_cast<std::uint32_t>(_line);
+  const auto column = static_cast<std::uint32_t>(_col);
+  const auto offset = static_cast<std::uint32_t>(_pos);
+  // The token after the `@`: symbol characters only, so no newline, and the column moves on by
+  // the token's length. `@` inside it is a symbol character as anywhere in a token.
+  const std::size_t start = _pos + 1;
+  std::size_t end = start;
+  while (end < _input.size() && is_symbol_char(_input[end]))
+    ++end;
+  _col += end - _pos;
+  _pos = end;
+  datum =
+      make_list({value_t(symbol{"ref"}), value_t(std::string(_input.substr(start, end - start)))});
+  if constexpr (Coverage)
+    _spans.push_back({std::get<list_ptr>(datum.v).get(), line, column, offset,
+                      static_cast<std::uint32_t>(_pos)});
+  return true;
+}
+
 // Coverage is decided once a call, not at each list or quote, so a parse without it runs the loop
 // the parser ran before coverage existed, with no coverage code in it.
 parser::read_status parser::read(value_t &out, std::size_t &budget) {
@@ -201,23 +239,28 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
     if (_pos >= _input.size()) {
       if (_frames.empty())
         return read_status::end;
-      if (!_frames.back().quote)
+      if (_frames.back().kind == frame::list)
         error("unclosed parenthesis");
-      datum = nil_value(); // a quote at end of input quotes nil (the pre-grammar behavior)
+      // A quote at end of input quotes nil (the pre-grammar behavior). A state reference's frame
+      // is never innermost here: it opens only before a `"`, `(`, `'` or `@`.
+      datum = nil_value();
     } else {
       --budget;
       const char c = peek();
       if (c == '(') {
-        open_frame<Coverage>(false);
+        open_frame<Coverage>(frame::list);
         advance();
         continue;
       }
       if (c == '\'') { // 'expr -> (quote expr)
-        open_frame<Coverage>(true);
+        open_frame<Coverage>(frame::quote);
         advance();
         continue;
       }
-      if (c == ')' && !_frames.empty() && !_frames.back().quote) {
+      if (c == '@') { // @path -> (ref "path"); @"p", @(e), @'x and @@p -> (ref datum)
+        if (!read_state_ref<Coverage>(datum))
+          continue;
+      } else if (c == ')' && !_frames.empty() && _frames.back().kind == frame::list) {
         advance();
         // A short list gets a vector of its exact size, and the one it was collected in is kept
         // for the next list; a long one takes the vector it was collected in, as it always did,
@@ -249,11 +292,12 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
       }
     }
 
-    // A complete datum closes every quote waiting on it, then joins the innermost open list, or
-    // is the result when nothing is open.
-    while (!_frames.empty() && _frames.back().quote) {
+    // A complete datum closes every quote and state reference waiting on it, then joins the
+    // innermost open list, or is the result when nothing is open.
+    while (!_frames.empty() && _frames.back().kind != frame::list) {
+      const char *head = _frames.back().kind == frame::quote ? "quote" : "ref";
       _frames.pop_back();
-      datum = make_list({value_t(symbol{"quote"}), std::move(datum)});
+      datum = make_list({value_t(symbol{head}), std::move(datum)});
       if constexpr (Coverage)
         record_span(datum);
     }

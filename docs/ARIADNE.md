@@ -125,6 +125,13 @@ stackless evaluator
   set / return / quote / yield / break / and / or` (`kAllowedForms`, in the same constructor,
   [`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)).
 
+**`@path` in a field.** The DSL's `@ui.flag` is `(ref "ui.flag")`, a typed state read
+([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#state-references)). YAML reserves `@` at the start
+of a plain value, so `visible_when: @ui.flag` stops the YAML parser before the DSL sees it, and
+the load fails with a parse error that says so. Quote the value (`visible_when: '@ui.flag'`), use a
+block scalar, or write `(ref "ui.flag")`. A value that starts with `(` needs nothing:
+`visible_when: (= @ui.mode "edit")` loads as it is.
+
 Nothing that writes state, schedules, watches, sends messages, or does I/O is
 reachable. That includes the atomic updates `state-incr`, `state-cas` and `state-swap`: they
 write, so they are not on the allowlist (actions may use them). Nor is `with-lock`
