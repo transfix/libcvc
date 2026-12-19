@@ -3677,6 +3677,42 @@ TEST(AriadneInit, RunsAScriptThatLeavesCycles) {
   EXPECT_EQ(cvc::state::instance(app)("ui.cycles.made").value(), "64");
 }
 
+// docs/CLEW.md's document written in clew: the loader reads its clew as s-expressions, so it runs
+// as any other does: init:, then the button's on:, each with the document's functions ahead of it.
+TEST(AriadneInit, ADocumentWrittenInClewRuns) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  const LoadResult r = load_string(app, R"(
+meta: { name: Counter, min_libcvc: "0.0.0" }
+dsl: clew
+functions: |
+  defun bump (n)
+    "count" <- + n 1
+init: |
+  "count" <- 0
+root:
+  - button: Add
+    on: !clew bump @count
+  - text: ""
+    bind: (str @count)
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_NE(r.root.functions, nullptr);
+  ASSERT_EQ(r.root.children.size(), 2u);
+  const std::string &on = r.root.children[0].on;
+  EXPECT_EQ(on, "(bump @count)");
+  const std::string prelude = r.root.functions->prelude;
+  std::vector<std::string> errs;
+  ASSERT_TRUE(run_init(app, "ui.counter", prelude + r.init_script, &errs))
+      << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(cvc::state::instance(app)("ui.counter.count").value(), "0");
+  for (int i = 0; i < 2; ++i)
+    ASSERT_TRUE(run_init(app, "ui.counter", prelude + on, &errs))
+        << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(cvc::state::instance(app)("ui.counter.count").value(), "2");
+}
+
 // --- custom widget: the backend novel-primitive escape (Backend::custom_widget) ---
 
 TEST(AriadneRuntime, CustomWidgetBackendEscapeBindsState) {

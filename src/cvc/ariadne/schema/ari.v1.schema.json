@@ -251,6 +251,10 @@
           "$ref": "#/$defs/program",
           "description": "(defun name (params) body...) forms every program in the document can call."
         },
+        "dsl": {
+          "enum": ["sexp", "clew"],
+          "description": "How the document's program blocks (functions:, init:, on_tick:, on_key:, on_pointer:, on_signal:, tests:) are written: s-expressions (the default) or clew (docs/CLEW.md). A text tagged !clew is clew in either."
+        },
         "channels": {
           "type": "array",
           "items": {

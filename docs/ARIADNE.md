@@ -1114,8 +1114,11 @@ The built-in top-level keys (`is_builtin_block`,
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
 state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
 args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
-notifications  context_menu  main_window  front  contributes
+notifications  context_menu  main_window  front  contributes  dsl
 ```
+
+`dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
+([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
 `tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).
