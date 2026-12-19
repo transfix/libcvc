@@ -188,6 +188,12 @@ void media_output::install(cvc::app &app, std::shared_ptr<media_output> out) {
   slot.out = std::move(out);
 }
 
+bool media_output::app_has_device(cvc::app &app) {
+  installed_output &slot = app.slot<installed_output>();
+  std::lock_guard<std::mutex> lk(slot.mu);
+  return slot.out && slot.out->has_device();
+}
+
 std::shared_ptr<media_output> media_output::for_app(cvc::app &app) {
   installed_output &slot = app.slot<installed_output>();
   std::lock_guard<std::mutex> lk(slot.mu);

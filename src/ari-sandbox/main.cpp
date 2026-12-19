@@ -711,6 +711,12 @@ int main(int argc, char **argv) {
     if (kind == "test.coverage") { // ACV-5 a shard of its making, whether the shell measures or not
       se::coverage_file f;
       f.host = "ari-sandbox-test";
+      // A record, and (ACV-8) a test's part of it: the shell writes the shard with its tests.
+      se::coverage_record r;
+      r.key = {"sh17e.ari", 1, 1, "widget", false};
+      r.counts["realized"] = 1;
+      f.layers["runtime"] = {r};
+      f.tests[{"sh17e.ari", "sandboxed"}]["runtime"] = {r};
       const se::value_t out =
           se::make_dict({{"k", se::value_t("coverage")}, {"shard", se::value_t(se::to_json(f))}});
       return transport.send_control("coverage", ca::encode_sandbox_control(out));

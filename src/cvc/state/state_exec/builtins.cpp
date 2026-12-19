@@ -1104,6 +1104,7 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "json-parse", builtin_json_parse);
   register_fn(env, "json-encode", builtin_json_encode);
   register_fn(env, "parse", builtin_parse); // DSL text as code (parse_text.cpp)
+  register_fn(env, "unparse", builtin_unparse); // code as DSL text (printer.cpp)
   register_fn(env, "int", builtin_int);
   register_fn(env, "float", builtin_float);
   register_fn(env, "is-int", builtin_is_int);

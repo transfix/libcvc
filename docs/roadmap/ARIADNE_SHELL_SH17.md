@@ -2077,8 +2077,8 @@ decode, for every `ImageRequest` whose scope is a mount's that runs in a process
   - in `ariadne_sandbox_replica_test`: a mount's `image:` widget shows a picture its process
     decoded, and the mount's memory counts it.
 - **Left for later.** Icons decoded before any sandbox process exists, and `ari` showing a picture
-  (SH17d-4b, below). SH17f's move-out gives a moved application no route yet: a later SH17d PR
-  adds it once SH17f has landed.
+  (SH17d-4b, below). SH17f's move-out gave a moved application no route; it has one since *SH17d:
+  a moved application's decodes* (below).
 
 **SH17d-4b: icons in a decode-only process, and `ari` showing a picture.** 4.6's icons: the
 pictures another document names, which the shell shows before that document runs anywhere.
@@ -2120,8 +2120,9 @@ pictures another document names, which the shell shows before that document runs
     process shows in half-block cells;
   - `src/ari/tests/shell_sandbox_tmux_test.sh` (Linux, tmux): `ari run` on FTXUI and tvision shows
     a sandboxed application's picture, decoded in its process.
-- **Left for later.** SH17e confines the decode-only process with the others. The data entries and
-  pictures of an application SH17f moved out get their route in a later SH17d PR.
+- **Left for later.** SH17e confines the decode-only process with the others. (The data entries and
+  pictures of an application SH17f moved out have their route since *SH17d: a moved application's
+  decodes*, below.)
 
 **SH17d-5: rasters painted in the sandbox process.** 4.6's rasters: an application's `raster-*`
 verbs run in its process, and the shell shows what they paint, at the token the raster has in
@@ -2236,8 +2237,8 @@ call that asks the node's process when it has one.
 - **Left for later**: a model's clips and a DEM's file (SH17d-6d, below); the `mesh` and `sdf` data
   generators' mesh files, which they parse in the shell (SH17d-6e). Procedural nodes' parameter
   caps are SH17d-6b's; mesh_lab's and fe_lab's sources and the PDB surface, SH17d-6c's. An
-  application SH17f moved out still has no route, so its scene's files are read here, as its
-  data's are.
+  application SH17f moved out has a route since *SH17d: a moved application's decodes* (below),
+  but its scene, realized when it opened, keeps its files read here.
 
 **SH17d-6b: procedural nodes' parameter caps.** 4.4's procedural nodes: the shell computes what
 their parameters ask for, so for an application in a process of its own each such parameter has a
@@ -2630,6 +2631,38 @@ in the shell's document's table, where the media verbs find it. SH17d-7c makes t
   - `ariadne_sandbox_move_test`: a stream it holds refuses a move, naming it; closed, it moves, and
     a stream it opens there keeps nothing in state.
 
+**SH17d: a moved application's decodes.** The route 5.6 left for later: an application SH17f
+moves out had no decode route, so what it bound after the move was still decoded in the shell.
+Now its slot gets the routes an application that opened in a process of its own gets, at the hook
+5.6 named, and its process is started as an open's is.
+
+- **Two helpers in `ariadne.cpp`**, each the one copy of what it does:
+  - `Runtime::Impl::sandbox_launcher()` makes the shell's `SandboxLauncher` at its first process
+    and returns it. `start_sandbox` and `begin_move` both start their processes from it, so a move
+    that starts the shell's first process picks the binary an open would: `ari-sandbox-media` in a
+    shell that plays media (SH17d-7b). Before, `begin_move` made it with the plain options, and a
+    shell whose first process was a move's started `ari-sandbox` for every application after it,
+    whose players fail.
+  - `Runtime::Impl::route_decodes(MountSlot &)` makes the slot's `SandboxDecodeRoute` and
+    `SandboxPlayerRoute` the first time and registers them for its scope (with the data store, the
+    image cache, its scene's sources and its players), then gives both the slot's process.
+    `start_sandbox` calls it as before. `finish_move` calls it after the slot takes the process,
+    replica and link and is marked as its own process, and before `thaw`.
+- **What crosses and what stays.** A request takes its process when it is bound
+  (`DataStore::bind`), a picture when the cache is asked for it, a player when it is made, and a
+  scene's nodes when the scene is first realized. So what the application bound before the move
+  stays decoded in the shell, a reload too, and what it binds after goes to its process. Its scene,
+  realized when it opened, keeps its files read here. While it moves (the sent phase) it has no
+  buffers on offer: they are its route's (`SandboxDecodeRoute::set_process` attaches a
+  `SandboxBuffers` and the pipe's chunk source to the process), and the move's own parts are
+  control messages, not chunk requests.
+- **Tested** in `ariadne_sandbox_move_test`:
+  - once moved, its slot has both routes, given its new process, and its widgets a player route;
+    a data entry it loads after the move is decoded there, and one it loaded before is reloaded
+    here;
+  - a move that starts the shell's first process starts `ari-sandbox-media` where it is built, as
+    an open does: its Hello names players.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
@@ -2755,20 +2788,10 @@ covers a post from the host and a send from one of the shell's programs.
   groups first.
 - Of the controls the router forwards for a moved pid, only a kill reaches the process: the
   protocol has no pause, resume, signal or priority for one pid, so the forwarder refuses those.
-- SH17d's decode route (3b, #1797). `finish_move` gives a moved application no
-  `SandboxDecodeRoute`, so what it binds after the move is still decoded in the shell, as what it
-  bound before is. SH17d wires it once this has landed:
-  - The hook goes in `finish_move`, after the slot takes the process, replica and link and is
-    marked as its own process, and before `thaw`: make the slot's route, register it with the data
-    store for the mount's scope and give it the slot's process, as `start_sandbox` does. A request
-    takes its process when it is bound (`DataStore::bind`), so what was bound before the move
-    stays decoded in the shell, and only what is bound after goes to the process.
-  - Before that, in the sent phase, per-replica work keyed by `slot.replica` in `pump_sandboxes`
-    does not reach the move's replica. Work added to `feed_replica` does.
-  - The shell's buffers for a decode are its route's (`SandboxDecodeRoute::set_process` attaches
-    a `SandboxBuffers` and the pipe's chunk source to the process), so with no route a moving or
-    moved application has none on offer. The move's own parts are control messages, not chunk
-    requests. `stop_sandboxed` and `measure_mounts` skip a slot with no route.
+- SH17d's decode route (3b, #1797) is given since *SH17d: a moved application's decodes* (5.5):
+  `finish_move` calls `route_decodes` before `thaw`. In the sent phase, per-replica work keyed by
+  `slot.replica` in `pump_sandboxes` does not reach the move's replica; work added to
+  `feed_replica` does.
 
 ### 5.7 As built in SH17e
 
@@ -2844,9 +2867,12 @@ covers a post from the host and a send from one of the shell's programs.
   have a sink (`coverage_tables::shard_sink`) that sends the shard to the shell as a `coverage`
   message; the shell checks it (`from_json`), names its host `ari-sandbox...`, sets its pid, and
   writes it into the directory `CVC_ARI_COVERAGE` named as the process started; frames are 4 MiB
-  at most and a process sends 64 shards at most. A shell started unmeasured drops the shard and
-  the process runs on (`AriSandbox.AShellNotMeasuredDropsTheShardsItsProcessSends`, with
-  ari-sandbox-test's `test.coverage`).
+  at most and a process sends 64 shards at most. The shard crosses in ACV-8's format, its
+  `tests` list (each test's part of its counts) with it, and the shell writes what it read, so
+  the report reads a process's tests as it reads the shell's. The process puts no test in force
+  itself: ACV-8 credits what it runs outside every test. A shell started unmeasured drops the
+  shard and the process runs on (`AriSandbox.AShellNotMeasuredDropsTheShardsItsProcessSends`,
+  with ari-sandbox-test's `test.coverage`, whose shard has a test the written one keeps).
 - **ImageMagick.** Its formats (TIFF, AVIF, HEIC, WebP without libwebp) cannot be decoded in a
   confined process: libcvc delay-loads ImageMagick, which imports `user32` and `gdi32`, and the
   process can load no library. `magick_decode_memory` refuses them by name there rather than let

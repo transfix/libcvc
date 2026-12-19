@@ -125,6 +125,13 @@ stackless evaluator
   set / return / quote / yield / break / and / or` (`kAllowedForms`, in the same constructor,
   [`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)).
 
+**`@path` in a field.** The DSL's `@ui.flag` is `(ref "ui.flag")`, a typed state read
+([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#state-references)). YAML reserves `@` at the start
+of a plain value, so `visible_when: @ui.flag` stops the YAML parser before the DSL sees it, and
+the load fails with a parse error that says so. Quote the value (`visible_when: '@ui.flag'`), use a
+block scalar, or write `(ref "ui.flag")`. A value that starts with `(` needs nothing:
+`visible_when: (= @ui.mode "edit")` loads as it is.
+
 Nothing that writes state, schedules, watches, sends messages, or does I/O is
 reachable. That includes the atomic updates `state-incr`, `state-cas` and `state-swap`: they
 write, so they are not on the allowlist (actions may use them). Nor is `with-lock`
@@ -4457,6 +4464,7 @@ entry warns. An entry is one of:
   | `input.on_change` | `message_input:` takes `live: true` and `on_change:` (the draft as it is typed), and a draft the document writes while it is edited (§5.15) |
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
   | `relay` | the document is a relay's server document, run by `arisrv --doc` (§9.7) |
+  | `audio.out` | sound plays here: the host installed an audio output, so a call's voices and its ring (`audio-tone`) reach a speaker. arigl's window and a browser; not `ari`, and not `arigl --terminal` (ARIADNE_CALLS.md §5) |
   | `image.fullscreen` | `fullscreen: true` on `image:` and `video:` shows the picture alone, filling the window or the terminal (§5.13) |
   | `image.badge` | `badge:` on `image:` and `video:` shows a label over the picture, dimmed under it, or on the line under it in a terminal (§5.11) |
   | `text.runs` | `text:` takes `runs:`: bold, italic and code runs and links, wrapped to its width; a terminal's Tab reaches each link and Enter activates it (§5.20); ImGui, FTXUI and tvision |
@@ -5507,7 +5515,7 @@ pid:
 | `(chat-more ROOM [CHANNEL])` | `{ok loading more}`: asks for the page before the oldest message held. One request per channel is in flight; one unanswered for 3 s is sent again. |
 | `(chat-conversations ROOM)` | the direct-message conversations: `{peer name head present}`. |
 | `(chat-rev ROOM)` | a number that changes with every push the relay makes to you. |
-| `(room-roster ROOM [KIND [LIMIT]])` | who is in the room: `"participants"` (the default), `"bridged"` (another chat system's users, below) or `"all"` (the participants, then the bridged), with at most LIMIT bridged users. Each entry has `pid`, `name` and `bridged` (`"0"` or `"1"`); a bridged one adds `via`, `uid` and `detail`. |
+| `(room-roster ROOM [KIND [LIMIT]])` | who is in the room: `"participants"` (the default), `"bridged"` (another chat system's users, below) or `"all"` (the participants, then the bridged), with at most LIMIT bridged users. Each entry has `pid`, `name` and `bridged` (`"0"` or `"1"`); a participant's also has `video_off` and `talking` (`"1"` while it talks, as its own client measures its mic: the room's `voice.talking`, which a document can't read itself), and its link (`ping`, `down`, `up`); a bridged one adds `via`, `uid` and `detail`. |
 | `(room-bridged-count ROOM)` | how many bridged users are in the room. |
 | `(room-bridged-rev ROOM)` | a number that moves whenever a bridged user comes, goes or changes. |
 
@@ -8260,6 +8268,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
+| `call_incoming`, `call_window`, `call_tile` | a call's windows (`call.ari`, ARIADNE_CALLS.md §5). The incoming-call dialog (the app writes `ID.from`, `guest`, `video`, `group`, `warn` and `ID.open`; Accept with audio or video, or Decline, writes `ID.choice`; `(call-incoming-step ID)` rings through the mixer meanwhile). The call window: a tile per member, 1 to 8, named from their verified call tokens, Mute, Camera, Hang up and the safety code on demand. `(call-join ID URL TOKEN OPTS)` with OPTS `{media, keys, issuer}`, `(call-step ID)` from `on_tick`, `(call-leave ID)`; `ID.state` is `connecting`, `live` or `ended`, with `ID.reason`. A host without audio (`(has? "audio.out")` false) joins without sending media and shows who is in the call, who talks and the code. No signalling: the app rings and accepts, the component only joins |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
 | `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
 | `dock_results` (`mol/`) | no node: a docking run's poses (F2Dock's pose table, T4). The table is the app's data (`data.{data}.poses`, a `.out` decoded `as: dock_results`): the window reads it through `mol.dock-poses`, a page of rows at a time (rank, score, shape, elec, hydrophobicity, vdw, clashes, RMSD, conformation) with the run's statistics under `{job}.stats.*`, and holds no copy. Show, or a double-click on a row, puts the ligand (`data.{ligand}.molecule`) under that pose (`mol.apply-pose`) in the dataset `result` as its output `molecule`, where a scene's molecule node draws it beside the receptor; it also writes `{job}.shown.*`, which an app with slots of its own follows. Args `job` (default `dock_results`), `data` (`poses`), `ligand` (`ligand`), `result` (`pose`, `""` for none), `title` and `id`. Call `(dock-results-step JOB DATA)` from `on_tick:` so a table loaded later is picked up. `dock_test` and `molecule_intrinsics_test` cover what it reads |
@@ -12608,13 +12617,38 @@ report` is the same command as `ari coverage report`, for a tree with `cvc` and 
 `src/cvc-cli/cvc_coverage_test.cpp` covers it, with `lcov --summary` and `genhtml` reading the
 output where they are installed (CI's coverage lane).
 
+Each document test is a context of its own (ACV-8). While `ari test` (or `arigl test`) runs a
+`tests:` case, from the frame its program starts in to the one it ends in, every lane's DSL hits
+and the runtime layer's counts are credited to that test as well as to the totals. The shard keeps
+each test's part in its `tests` list (the document's file, the test's name and the same layers),
+and a shard with no tests has no such list. The report then gives each file one lcov record under
+`--test-name` for what ran outside every test, with every line, branch and function (at 0 what
+nothing else ran), and one more per test that ran any of it, under `TN:<document>__<test>` (each
+character but `[A-Za-z0-9_]` as `_`), with what that test ran alone. lcov adds a file's records
+up, so every figure is as without tests, and `genhtml --show-details` lists the tests that ran each
+line. A hit on another thread near the moment a test starts or ends can land on either side of
+it. A sandboxed application's own process knows no tests, so what it runs is credited outside
+them.
+
 In libcvc's CI, `package-linux / libcvc-release` runs its tests with `CVC_ARI_COVERAGE` set
 (the heavy suites of a push run aside). `tools/ari_coverage/ci_lane.sh report` then writes the
-strict report, genhtml's pages (artifact `ari-coverage-html`) and the summary into the job's
-summary, and the lcov goes to Codecov under flag `ariadne-dsl`, apart from the C++ figure (flag
-`cpp`). `ci_lane.sh gate` fails the job when the gated document % is below `ARI_COVERAGE_MIN`; while
-that is empty the lane only reports. The script holds no libcvc path: another repository with
-documents runs it with its own `code_base.txt` and a released `ari`.
+strict report: `ari-coverage.txt`, a plain-text table of the gated figure and each file's path,
+area, lines covered of its lines and document % (the summary's figures, printed in the job's log),
+the lcov, genhtml's pages and the Markdown summary, which also goes into the job's summary. All of
+them are the artifact `ari-coverage-html`; no coverage service is involved (Joe, 2026-12-17: our
+own tooling, not Codecov). `ci_lane.sh gate` fails the job when the gated document % is below
+`ARI_COVERAGE_MIN`; while that is empty the lane only reports. The script holds no libcvc path, so another repository with
+documents gets the same lane from the reusable workflow `.github/workflows/ari-coverage.yml`
+(`workflow_call`): its test job runs its document tests as before with `CVC_ARI_COVERAGE` set
+(any host from libcvc 4.0.19 on writes the shards) and uploads that directory as the artifact
+`ari-coverage-shards` (several jobs: `ari-coverage-shards-<job>` each, all counted), and a job that `uses: transfix/libcvc/.github/workflows/ari-coverage.yml@master`
+with its own `code-base:` installs a released `ari` and lcov from cvcpkg, runs `ci_lane.sh` over
+the shards, and uploads the text report, the lcov and the pages; `min:` is its `ARI_COVERAGE_MIN`.
+A repository whose CI runs no document test yet calls it alone with `allow-no-shards: true`
+(`ci_lane.sh report --allow-empty`): the lane passes and reads 0 %, every file of its code base
+listed at 0 %, until document tests write shards. Without it, a run with no shard fails.
+The header of the workflow shows a caller, and `ari-coverage-selftest.yml` runs it on a few of
+libcvc's own documents.
 
 Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,
 as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file

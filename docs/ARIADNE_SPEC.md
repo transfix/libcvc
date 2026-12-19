@@ -3769,11 +3769,16 @@ keep the built-in.
 | Call | Result |
 |---|---|
 | `(parse text)` | DSL `text` as code: one form as it is, several (or none) in a `begin` |
+| `(unparse code [dialect [width]])` | `code` as DSL text that `parse` reads back as it: s-expressions, or clew with `"clew"`, lines of `width` columns (96) |
 
 - With `eval`, `parse` runs text: `(eval (parse "(+ 1 2)"))` is 3. It runs nothing itself, and a
   program could already run text with `spawn`; the exec console runs each entry this way.
 - Text that does not parse is a `ParseError` with its `line` and `col`. The text is read a slice
   at a time, as a program's text is read inside its process.
+- `unparse` writes `'x` for `(quote x)` and `@p` for `(ref "p")`, and strings with escapes. A
+  value with no text (a closure, a dict, a list that contains itself) is a `ValueError`, and so is
+  text past 1 MiB. Comments aren't part of the code, so they aren't written
+  ([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing)).
 - A number with no fraction and no exponent is an int when it fits in 64 bits, and otherwise a
   float. Any other number is a float. A number too large for a double is an error.
 - A repeated key keeps its first place and takes its last value.

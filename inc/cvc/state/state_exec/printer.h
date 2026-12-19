@@ -1,0 +1,51 @@
+#ifndef CVC_STATE_EXEC_PRINTER_H
+#define CVC_STATE_EXEC_PRINTER_H
+
+// The printer: code (values) written as DSL text that the reader reads back as the same values, in
+// either spelling, s-expressions or clew (docs/STATE_EXEC_GRAMMAR.md "Printing", docs/CLEW.md).
+// to_string (types.h) is for showing a value; this is for writing code.
+
+#include <cstddef>
+#include <cvc/state/state_exec/parser.h> // text_dialect
+#include <cvc/state/state_exec/types.h>
+#include <string>
+#include <vector>
+
+namespace cvc::state_exec {
+
+/// How print_source and print_script lay out code.
+struct print_options {
+  /// The spelling: s-expressions, or clew's lines and blocks.
+  text_dialect dialect = text_dialect::sexp;
+  /// A list stays on one line when the line fits in this many columns (bytes). One that doesn't
+  /// fit breaks: its head and first arguments stay on the line, and each of the rest goes on a
+  /// line of its own below, 2 columns deeper. An atom never breaks, so a line that holds a long
+  /// one runs past the width. In clew, a body form (`defun`, `lambda`, `let`, `if`, `for`,
+  /// `while`, `begin`, `try`, `catch` and a few more) also breaks when its body holds a call.
+  std::size_t width = 96;
+  /// Refuse, with std::invalid_argument, a value the reader can't read back: a closure, dict,
+  /// native function, generator or data object; a symbol whose name reads as something else (a
+  /// number, `nil`, a name with a space); a list that contains itself. Off, such a value is
+  /// written as to_string shows it, for display.
+  bool strict = true;
+  /// Stop with std::length_error once the text passes this many bytes. 0: no limit.
+  std::size_t max_bytes = 0;
+};
+
+/// `form` as text that parse() with `opts.dialect` reads back as `form`, with no newline at the
+/// end. `(quote x)` is written `'x`, and `(ref "p")` `@p`. A string is written with escapes
+/// (`\n`, `\t`, `\r`, `\0`, `\"`, `\\`, `\xNN` for other control bytes), and a float always
+/// reads back as a float (`2.0`, not `2`). `#f` reads back as nil, as the reader reads every `#f`.
+/// Comments aren't values, so a printed script has none.
+std::string print_source(const value_t &form, const print_options &opts = {});
+
+/// `forms` as a script: each top-level form starts a line at column 1, and the text ends with a
+/// newline (empty for no forms). parse_all() with `opts.dialect` reads it back as `forms`.
+std::string print_script(const std::vector<value_t> &forms, const print_options &opts = {});
+
+/// print_source(form) in clew, `width` columns wide.
+std::string to_clew(const value_t &form, std::size_t width = 96);
+
+} // namespace cvc::state_exec
+
+#endif // CVC_STATE_EXEC_PRINTER_H

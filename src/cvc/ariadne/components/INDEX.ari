@@ -335,6 +335,32 @@ catalog:
     args: { id: users, title: Users, rows: peer, chat: chat, self: conf.self }
     verbs: [room-roster]
     note: "call (room-users-step ROWS ROOM CHAT) from on_tick; room_users_compact is the same list without the media columns"
+  - component: call_incoming
+    file: call.ari
+    unit: call_incoming
+    nodes: []
+    binds: "<prefix>.{id}.{open,from,guest,video,group,warn,ring} (the app's), {id}.{choice,line,ringing} (the dialog's)"
+    for: "an incoming call: who is calling, a guest badge, the group's name, a warning the app sets, Accept with audio, Accept with video (a video call), Decline; it rings through the mixer until a choice, unless the app mutes it"
+    args: { id: incoming, title: Incoming call }
+    verbs: [audio-tone, audio-tone-stop]
+    note: "the app writes {id}.from ... and {id}.open \"1\", calls (call-incoming-step ID) from on_tick, and acts on {id}.choice (audio, video or decline); the component knows nothing of how the call was rung"
+  - component: call_window
+    file: call.ari
+    unit: call_window
+    nodes: []
+    binds: "<prefix>.{id}.* (state, reason, status, tiles, the streams sent, the safety code) and relays.<H>.* (the call's link)"
+    for: "a call (ARIADNE_CALLS.md §5): a tile per member, 1 to 8 (their camera, or their name, green and marked talking while they talk; names from the members' verified call tokens), Mute, Camera, Hang up, and the safety code on demand, marked when it changes; a host without audio shows the members, who talks and the code"
+    args: { id: call, title: Call }
+    verbs: [relay-open, relay-close, room-roster, stream-open, stream-close, stream-capture-audio, stream-capture-camera, stream-set-muted]
+    note: "(call-join ID URL TOKEN OPTS) joins, OPTS { media keys issuer } (no keys or issuer: it ends, never joined unencrypted); call (call-step ID) from on_tick; (call-leave ID) hangs up"
+  - component: call_tile
+    file: call.ari
+    unit: call_tile
+    nodes: []
+    binds: "<prefix>.{id}.tile.{i}.{name,note,cam,talking}"
+    for: "one member's tile of a call: their camera, or their name (green and marked talking while they talk), and a note"
+    args: { id: call, i: 0, w: 320, h: 240 }
+    note: "not a window: include it inside a repeat: over {id}.n with i: {i}, as call_window does; (call-step ID) writes the tiles"
   - component: swarm_controls
     file: swarm_controls.ari
     unit: swarm_controls

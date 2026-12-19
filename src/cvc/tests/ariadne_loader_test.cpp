@@ -10190,3 +10190,55 @@ menubar:
   EXPECT_TRUE(plain->button_icon.empty());
   fs::remove_all(dir);
 }
+
+// YAML reserves `@` at the start of a plain value, so a DSL field written `@ui.flag`
+// (STATE_EXEC_GRAMMAR.md, "State references") stops the YAML parser before the DSL sees it. The
+// error says how to write it. Quoted, or inside a longer expression, the field loads as written.
+TEST(AriadneLoader, AFieldThatStartsWithAtMustBeQuoted) {
+  SKIP_WITHOUT_YAML();
+  const char *bare = R"(
+meta: { name: T }
+windows:
+  - window: W
+    children:
+      - text: shown
+        visible_when: @ui.flag
+)";
+  const LoadResult bad = fresh_load(bare);
+  ASSERT_FALSE(bad.ok);
+  EXPECT_NE(bad.error.find("ari: YAML parse error: "), std::string::npos) << bad.error;
+  EXPECT_NE(bad.error.find("unknown token"), std::string::npos) << bad.error;
+  EXPECT_NE(bad.error.find("YAML reserves @ and ` at the start of a plain value: quote a DSL field "
+                           "that starts with one, as '@ui.flag', or write (ref \"ui.flag\")"),
+            std::string::npos)
+      << bad.error;
+  const ValidationResult checked = [&] {
+    cvc::app app;
+    return validate_string(app, bare);
+  }();
+  EXPECT_NE(checked.error.find("as '@ui.flag'"), std::string::npos) << checked.error;
+
+  const char *quoted = R"(
+meta: { name: T }
+windows:
+  - window: W
+    children:
+      - text: shown
+        visible_when: '@ui.flag'
+      - text: also
+        visible_when: (= @ui.mode "edit")
+)";
+  const LoadResult r = fresh_load(quoted);
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *shown = find(r.root, Kind::Text, "shown");
+  const Widget *also = find(r.root, Kind::Text, "also");
+  ASSERT_NE(shown, nullptr);
+  ASSERT_NE(also, nullptr);
+  EXPECT_EQ(shown->visible_when, "@ui.flag");
+  EXPECT_EQ(also->visible_when, "(= @ui.mode \"edit\")");
+
+  // Another YAML error keeps its own text, with no word about `@`.
+  const LoadResult other = fresh_load("windows: [\n");
+  ASSERT_FALSE(other.ok);
+  EXPECT_EQ(other.error.find("YAML reserves"), std::string::npos) << other.error;
+}

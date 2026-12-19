@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/conference/room_media.h> // an output for audio.out
 #include <cvc/core/app.h>
 #include <cvc/core/sliced_task.h>
 #include <cvc/gl/CameraController.h>
@@ -297,6 +298,18 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
   ui.setFixedDeltaTime(static_cast<float>(kDt));
 
   cvc::gl::ariadne::AriRuntime rt(view, cam, ui);
+  // stream_view, status_dot and the streaming verbs, as arigl has them (a call's tiles, call.ari):
+  // a golden with no stream draws them as their placeholders.
+  rt.enable_streaming();
+  // An audio output whose device never opens: `audio.out` holds, as in arigl's window (a call's
+  // window shows its Mute and Camera), and nothing plays.
+  {
+    auto out = std::make_shared<cvc::ariadne::conference::media_output>(48000, 1, "golden");
+    cvc::ariadne::conference::media_output::device dev;
+    dev.open = [](cvc::voice_mixer &, double &, std::string &) { return false; };
+    out->set_device(std::move(dev));
+    cvc::ariadne::conference::media_output::install(rt.app_runtime().app(), std::move(out));
+  }
   // cvc://components/... from the source tree, so a golden of a shipped component draws this
   // tree's copy, not an installed one.
   rt.add_component_path((std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /

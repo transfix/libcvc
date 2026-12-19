@@ -1,9 +1,10 @@
 // requires: — see the header. The capability-token table and the free-head scan that derives what a
 // program calls; AppRuntime::load applies both.
 
+#include <cvc/ariadne/conference/room_media.h> // audio.out: an output with a device
 #include <cvc/ariadne/requires.h>
 #include <cvc/ariadne/script_engine.h> // the engines a scripting host registered
-#include <cvc/physics/backend.h> // scene.physics: is there an engine
+#include <cvc/physics/backend.h>       // scene.physics: is there an engine
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/types.h>
@@ -144,6 +145,11 @@ std::span<const TokenRule> rules() {
       {{"media.player",
         "the host has a player for video: and audio: (ari-media, arigl, a browser)"},
        [](const HostFacts &f) { return f.media_player; }},
+      {{"audio.out", "the host plays sound: a call's voices and its ring go to a speaker (arigl's "
+                     "window, a browser; not ari or arigl --terminal)"},
+       [](const HostFacts &f) {
+         return f.app && cvc::ariadne::conference::media_output::app_has_device(*f.app);
+       }},
       {{"oidc", "the host signs in with OAuth 2.0 / OpenID Connect providers (oidc-sign-in)"},
        [](const HostFacts &f) { return f.oidc; }},
       {{"oidc.loopback", "sign-in through the system browser and a loopback redirect (RFC 8252)"},
