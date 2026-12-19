@@ -2664,6 +2664,50 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 - **The relay-less user and a relay.** A document that starts local and then joins a room moves
   its user from the local holon to the relay's; OW7f keeps the two apart and leaves the hand-over
   for later.
+  - **Where it stands (surveyed 2026-12-19, master 68faed119).**
+    - Who holds the user is decided once, at start. arigl walks the user in the local holon
+      (`local_user`, `set_local_walk`) unless a relay holds them. A relay holds them when the
+      document has a `relay:` block or the host has `--relay`, which starts the
+      `ConferenceSession` (`conf.active`).
+    - A document can join a room while it runs: `relay-open` opens a link, and `room-join` joins
+      its room. But that link carries state, chat and calls, not the user. Nothing starts a
+      `ConferenceSession` on it.
+    - So no hand-over happens today, because nothing starts one. The one case close to it is a
+      relay link lost and dialled again. That stays with the relay: the user does not walk
+      locally while it is down.
+  - **Settled (Joe, 2026-12-19, "Accept as proposed").** Not built yet.
+    - **What starts it.** A run-time link the document opens for its world:
+      `(relay-open ENDPOINT {room: R, world: #t})`, or the shell's "join this world's room" on
+      the same verb. Only one link at a time holds the user. A second world link is refused, and
+      ordinary links (state, chat, calls) never move the user.
+    - **Joining.**
+      1. The local user leaves the local holon: `stop_local_user`, then `set_local_walk(never)`
+         while the link holds them.
+      2. The `ConferenceSession` starts on the link, as a `relay:` block's would.
+      3. The relay places the user at one of its spawns, as it places anyone who joins.
+      4. Optionally, the join carries the user's local pose as a hint (`spawn_near`). The relay
+         uses it only when its world is the same document (what `publish_world_on` records for the
+         room names it) and its rules allow it. Otherwise it is ignored.
+    - **The document's own world while joined.** Two choices:
+      - (a) Its world pauses and its vehicles are hidden, so only the room's entities are drawn
+        (`room_view`). This matches the relay already running the same world.
+      - (b) It keeps running, drawn under the room's. That fits a document whose world is not the
+        room's (a lab beside a lobby), but then the two worlds' vehicles do not meet.
+      - Settled: (a) when the room's world is the same document, (b) otherwise.
+    - **Leaving.** When the link closes (`relay-close`, the room ends, or the relay refuses), the
+      user returns to the local holon. They stand at their last relayed pose if the worlds are
+      the same document, and at a local spawn otherwise. The document's world resumes where it
+      paused.
+    - **Losing the link.** Dialling again keeps the user with the relay, as now, for the link's
+      grace. Past it, the link counts as closed (leaving, above).
+    - **Tests.**
+      - `cvcgl_local_user` grows the hand-over: walk locally, then join a local arisrv's room
+        through the verb.
+      - The room has the user at a relay spawn, or near the hint when the worlds match.
+      - The local holon has no user while joined.
+      - After `relay-close`, the user walks locally again from the last relayed pose.
+    - **Size.** M, in cvcGL (AriRuntime and the conference session) and the `relay-open` verb.
+      Nothing changes on the relay except honouring `spawn_near`.
 
 ### 18.12 Humanoids: a walking G1 as the avatar (humanoid@1, 2026-12-06)
 
