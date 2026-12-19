@@ -817,6 +817,103 @@ root:
   ASSERT_TRUE(s.pump_until(shown));
 }
 
+// SH17d-8 (coordinator 2026-12-19) init: runs to run_init's caps (10M steps, 5 s) and draws on no
+// frame budget, in its process as in the shell's. One that needs more steps than a frame has (a
+// document from a file's 20000) runs to its end and is never held; one that never ends is stopped
+// at those caps, and says so in the same words, both ways.
+TEST_F(Programs, ItsInitRunsToRunInitsCapsAsInTheShellsProcess) {
+  const std::uint64_t frame = ca::Runtime::default_mount_budget("file:").steps;
+  ASSERT_GT(frame, 0u);
+  const std::string busy = "meta: { name: Busy, min_libcvc: \"0.0.0\" }\n"
+                           "init: |\n"
+                           "  (set i 0)\n"
+                           "  (while (< i " +
+                           std::to_string(3 * frame) +
+                           ") (set i (+ i 1)))\n"
+                           "  (state-set \"ran\" 1)\n"
+                           "root:\n  - text: busy\n";
+  const std::string endless = "meta: { name: Endless, min_libcvc: \"0.0.0\" }\n"
+                              "init: |\n"
+                              "  (set i 0)\n"
+                              "  (while 1 (set i (+ i 1)))\n"
+                              "root:\n  - text: endless\n";
+  const std::string stopped = "ari: mount init at 'ui.shell.includes.boxed': ari: init: script did "
+                              "not complete normally";
+  for (const bool own : {false, true}) {
+    SCOPED_TRACE(own ? "in its own process" : "in the shell's");
+    {
+      Shell s(dir / (own ? "busy_own" : "busy_here"), own);
+      s.load();
+      ASSERT_TRUE(s.open(busy)) << s.status() << ": " << s.error();
+      ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".ran") == "1"; }));
+      EXPECT_EQ(s.process() != nullptr, own);
+      bool found = false;
+      for (const ca::Runtime::MountState &m : s.rt().mounts())
+        if (m.scope == s.sub) {
+          found = true;
+          EXPECT_FALSE(m.held) << "its init: is on no frame budget";
+          EXPECT_EQ(m.holds, 0u);
+        }
+      EXPECT_TRUE(found);
+      EXPECT_FALSE(posted(s.app, "did not complete"));
+    }
+    {
+      Shell s(dir / (own ? "endless_own" : "endless_here"), own);
+      s.load();
+      const fs::path doc = write_doc(s.dir, "apps/boxed.ari", endless);
+      cvc::state::instance(s.app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+      EXPECT_TRUE(s.pump_until([&] { return posted(s.app, stopped); }, 60000))
+          << "stopped at run_init's caps, as in the shell's process";
+    }
+  }
+}
+
+// SH17d-8 (coordinator 2026-12-19, Joe can say no) its program closes its own window and picks its
+// own tab set's tab, in its process as in the shell's: the last write the shell applies wins. In
+// its process, a window its document does not give, and another leaf of its own window's, stay
+// the shell's.
+TEST_F(Programs, ItsOwnWindowsOpenAndTabAreItsAsInTheShellsProcess) {
+  const std::string doc = R"(meta: { name: Windows, min_libcvc: "0.0.0" }
+root:
+  - window: Main window
+    id: main
+    children:
+      - tabs: Pages
+        id: pages
+        options: [One, Two]
+)";
+  for (const bool own : {false, true}) {
+    SCOPED_TRACE(own ? "in its own process" : "in the shell's");
+    Shell s(dir / (own ? "own" : "here"), own);
+    s.load();
+    ASSERT_TRUE(s.open(doc)) << s.status() << ": " << s.error();
+    EXPECT_EQ(s.process() != nullptr, own);
+    // The shell's values first (as drawing seeds them; this backend draws no window's body).
+    const std::string tree = s.sub + ".tree.";
+    cvc::state::instance(s.app)(tree + "main.open").value("1");
+    cvc::state::instance(s.app)(tree + "pages.tab").value("One");
+    s.frame();
+    ASSERT_EQ(s.run(R"((state-set "tree.main.open" 0) (state-set "tree.pages.tab" "Two"))"), "");
+    EXPECT_TRUE(s.pump_until([&] {
+      return val(s.app, tree + "main.open") == "0" && val(s.app, tree + "pages.tab") == "Two";
+    })) << val(s.app, tree + "main.open")
+        << " " << val(s.app, tree + "pages.tab");
+    if (!own)
+      continue;
+    const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+    ASSERT_EQ(s.run(R"((state-set "tree.other.open" 0) (state-set "tree.main.raise" 1))"), "");
+    EXPECT_TRUE(s.pump_until([&] {
+      const ca::SandboxReplicaStats st = r->stats();
+      const auto it = st.refused_by.find("a key the shell owns (tree)");
+      return it != st.refused_by.end() && it->second == 2;
+    })) << r->stats().last_refusal;
+    EXPECT_EQ(val(s.app, tree + "other.open"), "");
+    EXPECT_NE(val(s.app, tree + "main.raise"), "1");
+  }
+}
+
 // 4.3: where its program cannot park (a generator's body), a host verb says it needs the shell.
 TEST_F(Programs, ACallWhereItCannotParkSaysItNeedsTheShell) {
   Shell s(dir, true);

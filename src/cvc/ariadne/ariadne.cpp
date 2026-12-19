@@ -10346,6 +10346,25 @@ void Runtime::Impl::sync_replica(const std::string &sub, MountSlot &slot) {
   sync_link(sub, slot); // SH17c ... and its programs follow the snapshot
 }
 
+// SH17d-8 the ids of a mount's own windows and tab sets, as the gate takes them
+// (MountWriteGate::set_own_windows): those its document's tree gives (its components' included),
+// not the loader's scene window, and none of a document it loads, which has a scope of its own.
+static void own_windows(const Widget &w, std::vector<std::string> &windows,
+                        std::vector<std::string> &tabs) {
+  for (const Widget &c : w.children) {
+    if (!c.scope.empty())
+      continue;
+    if (c.kind == Kind::Window) {
+      const std::string &id = c.id.empty() ? c.label : c.id;
+      if (id != kSceneWindowId)
+        windows.push_back(id);
+    } else if (c.kind == Kind::Tabs && c.bind.empty()) {
+      tabs.push_back(c.id.empty() ? std::string("tabs:") + c.label : c.id);
+    }
+    own_windows(c, windows, tabs);
+  }
+}
+
 void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
   std::vector<MountWriteGate::Hole> holes;
   if (const auto h = settings_holes_.find(sub); h != settings_holes_.end())
@@ -10363,6 +10382,10 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
   // 4.5 the world's keys, while a world runs: the mount carries a scene or a world block.
   const std::shared_ptr<const MountScene> &scene = slot.wrapper->mount_scene;
   slot.replica->set_world_running(scene && (scene->has_world || scene->has_scene()));
+  // SH17d-8 its own windows' open and tab sets' tab are its document's, as in process.
+  std::vector<std::string> windows, tabs;
+  own_windows(*slot.wrapper, windows, tabs);
+  slot.replica->set_own_windows(std::move(windows), std::move(tabs));
   slot.replica->set_memory_cap(slot.budget.memory);
 }
 

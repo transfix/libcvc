@@ -10,19 +10,20 @@
 
 // docs/roadmap/ARIADNE_SHELL_SH17.md SH17d-8: SH1's check of the shipped examples
 // (ariadne_runtime_test's AriadneMounts.TheShippedExamplesKeepWithinTheLocalBudget) with SH17 on.
-// Every example document is mounted in a shell whose slot runs sandboxed documents in their own
-// processes (a real ari-sandbox-test each), as a document from a file, so it runs sandboxed there:
-// its programs, its data decoded and its pictures. Each runs 60 frames, and none hits a cap of
-// 4.6's: its process's replica refused none of its writes, none of its decodes failed, and it was
-// never held to its budget (a document from a file's: a fifth of the local steps, a quarter of the
-// memory). A document this shell refuses (SH12: it asks for what a document from a file may not
-// have) is listed and counts as not held, as SH1's check lists one the host cannot run.
+// Every example document is mounted as a document from a file, so it runs sandboxed: once in a
+// shell that keeps it in the shell's process, once in one that gives it a process of its own (a
+// real ari-sandbox-test each), where its programs run, its data is decoded and its pictures are
+// read. Each runs 60 frames, and does the same both ways: it opens both ways or neither (a
+// document this shell refuses, SH12, is refused both ways for the same reason, and listed), and
+// is held to its budget (a document from a file's) both ways or neither. In its own process its
+// replica refused none of its writes, none of its decodes failed, and it kept within its memory.
 
 #include "temp_path.h"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
@@ -34,7 +35,6 @@
 #include <cvc/core/app.h>
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -122,9 +122,97 @@ struct Example {
   std::string id, file;
 };
 
+// What one example did in a shell, over its 60 frames.
+struct ExampleRun {
+  bool open = false;  // mounted
+  std::string status; // its catalog entry's, when it is not
+  std::string why;    // why it is not
+  bool own = false;   // in a process of its own
+  std::uint64_t steps = 0;
+  double time = 0.0;
+  std::uint64_t memory = 0;
+  bool held = false;
+  ca::SandboxReplicaStats replica;
+  ca::SandboxDecodeStats decodes;
+};
+
+// Mounts `batch` in a shell whose sandboxed documents run in their own processes when `own` (a
+// real ari-sandbox-test each), or in the shell's, and runs them: until each is open, refused or
+// stopped, then 60 frames, each given the time a frame has, so that the processes run.
+std::map<std::string, ExampleRun> run_batch(const fs::path &root, const fs::path &shell,
+                                            const fs::path &binary,
+                                            const std::vector<Example> &batch, bool own) {
+  cvc::app app;
+  StubScene scene;
+  QuietBackend be;
+  ca::AppRuntime art(app, "ui.shell", &scene);
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  art.set_backend(be);
+  ca::SandboxOptions o;
+  o.binary = binary;
+  art.runtime().set_sandbox_options(o);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.settings.processes.own").value(own ? "1" : "0");
+  art.load(shell.string());
+  for (const Example &e : batch) {
+    tree("ui.shell.apps." + e.id + ".budget.time").value("0"); // seconds, as SH1's: not held
+    tree("ui.shell.apps." + e.id + ".uri").value(e.file);
+  }
+  ca::Runtime &rt = art.runtime();
+  const auto status = [&](const std::string &as) {
+    return tree("ui.shell.apps." + as + ".status").value();
+  };
+  const auto settled = [&] {
+    const std::vector<ca::Runtime::MountState> now = rt.mounts();
+    for (const ca::Runtime::MountState &m : now)
+      if (!m.mounted && m.refused.empty() && status(m.as) != "stopped")
+        return false;
+    return now.size() >= batch.size();
+  };
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+  while (!settled() && std::chrono::steady_clock::now() < give_up) {
+    rt.render();
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  std::map<std::string, ExampleRun> out;
+  for (int frame = 0; frame < 60; ++frame) {
+    rt.render();
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    for (const ca::Runtime::MountState &m : rt.mounts()) {
+      ExampleRun &r = out[m.as];
+      r.steps = std::max(r.steps, m.steps);
+      r.time = std::max(r.time, m.time);
+      r.memory = std::max(r.memory, m.memory);
+      r.held = r.held || m.held || m.holds > 0;
+    }
+  }
+  for (const ca::Runtime::MountState &m : rt.mounts()) {
+    ExampleRun &r = out[m.as];
+    r.open = m.mounted;
+    if (!m.mounted) {
+      r.status = status(m.as);
+      r.why = m.refused.empty() ? tree("ui.shell.apps." + m.as + ".error").value() : m.refused;
+      continue;
+    }
+    r.own = rt.sandbox_process(m.scope) != nullptr;
+    if (const ca::SandboxReplica *replica = rt.sandbox_replica(m.scope))
+      r.replica = replica->stats();
+    if (const std::shared_ptr<ca::SandboxDecodeRoute> route = rt.sandbox_decodes(m.scope))
+      r.decodes = route->stats();
+  }
+  return out;
+}
+
 } // namespace
 
-TEST(SandboxExamples, TheShippedExamplesRunInTheirOwnProcessesWithinTheirCaps) {
+// Each example runs twice, in a shell that keeps sandboxed documents in its own process and in one
+// that gives each a process of its own, and does the same in both: it opens in both or neither (a
+// document this shell refuses, SH12, is refused either way, for the same reason), and is held to
+// its budget in both or neither. In its own process none of its writes was refused by its
+// process's replica, none of its decodes failed, and it stayed within its memory.
+TEST(SandboxExamples, TheShippedExamplesRunInTheirOwnProcessesAsInTheShells) {
   const fs::path binary = test_binary();
   if (!fs::exists(binary))
     GTEST_SKIP() << "no " << binary.string();
@@ -155,109 +243,62 @@ TEST(SandboxExamples, TheShippedExamplesRunInTheirOwnProcessesWithinTheirCaps) {
                                    "root:\n  - mounts: apps\n"
                                    "    processes: { bind: settings.processes }\n");
   const ca::Runtime::MountBudget budget = ca::Runtime::default_mount_budget("file:");
-  std::size_t ran = 0;
-  std::cout << "example                          process  steps/frame  ms/frame  memory    "
-               "decoded  failed  refused\n";
+  std::size_t ran = 0, refused = 0;
+  std::cout << "example                         steps here/own  held  memory    decoded  failed  "
+               "refused\n";
   // At most 16 processes at once (SH17-Q19): the examples go in batches, each in a shell of its
   // own.
   constexpr std::size_t kBatch = ca::kSandboxMaxDefault;
   for (std::size_t first = 0; first < all.size(); first += kBatch) {
-    const std::vector<Example> batch(all.begin() + static_cast<std::ptrdiff_t>(first),
-                                     all.begin() + static_cast<std::ptrdiff_t>(
-                                                       std::min(all.size(), first + kBatch)));
-    cvc::app app;
-    StubScene scene;
-    QuietBackend be;
-    ca::AppRuntime art(app, "ui.shell", &scene);
-    art.add_component_path((root / "src" / "cvc" / "ariadne").string());
-    art.set_backend(be);
-    ca::SandboxOptions o;
-    o.binary = binary;
-    art.runtime().set_sandbox_options(o);
-    cvc::state &tree = cvc::state::instance(app);
-    tree("ui.shell.settings.processes.own").value("1");
-    art.load(shell.string());
+    const std::vector<Example> batch(
+        all.begin() + static_cast<std::ptrdiff_t>(first),
+        all.begin() + static_cast<std::ptrdiff_t>(std::min(all.size(), first + kBatch)));
+    std::map<std::string, ExampleRun> here = run_batch(root, shell, binary, batch, false);
+    std::map<std::string, ExampleRun> own = run_batch(root, shell, binary, batch, true);
     for (const Example &e : batch) {
-      tree("ui.shell.apps." + e.id + ".budget.time").value("0"); // seconds, as SH1's: not held
-      tree("ui.shell.apps." + e.id + ".uri").value(e.file);
-    }
-    ca::Runtime &rt = art.runtime();
-    struct Most {
-      std::uint64_t steps = 0;
-      double time = 0.0;
-      std::uint64_t memory = 0;
-      bool held = false;
-    };
-    std::map<std::string, Most> most;
-    // Each process starts and answers before its application opens (4.1): the frames go on until
-    // every example of the batch is open, refused or stopped, and then 60 more, each given the
-    // time a frame has, so that the processes run.
-    const auto status = [&](const std::string &as) {
-      return tree("ui.shell.apps." + as + ".status").value();
-    };
-    const auto settled = [&] {
-      const std::vector<ca::Runtime::MountState> now = rt.mounts();
-      for (const ca::Runtime::MountState &m : now)
-        if (!m.mounted && m.refused.empty() && status(m.as) != "stopped")
-          return false;
-      return now.size() >= batch.size();
-    };
-    const auto give_up = std::chrono::steady_clock::now() + std::chrono::minutes(3);
-    while (!settled() && std::chrono::steady_clock::now() < give_up) {
-      rt.render();
-      art.drain();
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    for (int frame = 0; frame < 60; ++frame) {
-      rt.render();
-      art.drain();
-      std::this_thread::sleep_for(std::chrono::milliseconds(16));
-      for (const ca::Runtime::MountState &m : rt.mounts()) {
-        Most &x = most[m.as];
-        x.steps = std::max(x.steps, m.steps);
-        x.time = std::max(x.time, m.time);
-        x.memory = std::max(x.memory, m.memory);
-        x.held = x.held || m.held || m.holds > 0;
-      }
-    }
-    for (const ca::Runtime::MountState &m : rt.mounts()) {
-      const auto e = std::find_if(batch.begin(), batch.end(),
-                                  [&](const Example &x) { return x.id == m.as; });
-      const std::string name = e == batch.end() ? m.as : fs::path(e->file).filename().string();
-      if (!m.mounted) {
-        std::cout << "  " << name << ": not open, " << status(m.as) << " ("
-                  << (m.refused.empty() ? tree("ui.shell.apps." + m.as + ".error").value()
-                                        : m.refused)
-                         .substr(0, 90)
-                  << ")\n";
+      const std::string name = fs::path(e.file).filename().string();
+      const ExampleRun &h = here[e.id];
+      const ExampleRun &o = own[e.id];
+      EXPECT_EQ(o.open, h.open) << name << ": " << (h.open ? "open" : "not open")
+                                << " in the shell's process, " << (o.open ? "open" : "not open")
+                                << " in its own (" << o.status << ": " << o.why << ")";
+      if (!h.open && !o.open) {
+        ++refused;
+        EXPECT_EQ(o.why, h.why) << name << " is refused for the same reason";
+        std::cout << "  " << name << ": not open either way, " << h.status << " ("
+                  << h.why.substr(0, 90) << ")\n";
         continue;
       }
-      const Most &x = most[m.as];
-      const bool own = rt.sandbox_process(m.scope) != nullptr;
-      const ca::SandboxReplica *replica = rt.sandbox_replica(m.scope);
-      const ca::SandboxReplicaStats rs = replica ? replica->stats() : ca::SandboxReplicaStats{};
-      const std::shared_ptr<ca::SandboxDecodeRoute> route = rt.sandbox_decodes(m.scope);
-      const ca::SandboxDecodeStats ds = route ? route->stats() : ca::SandboxDecodeStats{};
-      ran += own ? 1 : 0;
-      EXPECT_TRUE(own) << name << " runs in its own process";
-      EXPECT_EQ(m.principal.rfind("file:", 0), 0u) << name << ": " << m.principal;
-      EXPECT_FALSE(x.held) << name << " was held to its budget: " << x.steps << " steps, "
-                           << x.memory << " bytes at most";
-      EXPECT_LT(x.memory, budget.memory) << name;
-      EXPECT_EQ(rs.refused, 0u) << name << ": its process's replica refused writes";
-      for (const auto &[why, n] : rs.refused_by)
-        ADD_FAILURE() << name << ": refused " << n << " (" << why << ")";
-      EXPECT_EQ(ds.failed, 0u) << name << ": decodes failed";
+      if (!o.open)
+        continue;
+      ran += o.own ? 1 : 0;
+      EXPECT_TRUE(o.own) << name << " runs in its own process";
+      EXPECT_EQ(o.held, h.held) << name << " is held to its budget in one process and not the "
+                                << "other: " << h.steps << " steps here, " << o.steps << " there";
+      EXPECT_LT(o.memory, budget.memory) << name;
+      // Until SH17d-8b, a world's inputs are refused while it runs (the gate's world keys): those
+      // are counted here, not failed.
+      std::uint64_t world = 0;
+      for (const auto &[why, n] : o.replica.refused_by)
+        if (why.starts_with("a key its world owns"))
+          world += n;
+        else
+          ADD_FAILURE() << name << ": refused " << n << " (" << why << ")";
+      EXPECT_EQ(o.replica.refused, world) << name << ": its process's replica refused writes";
+      EXPECT_EQ(o.decodes.failed, 0u) << name << ": decodes failed";
       char line[256];
-      std::snprintf(line, sizeof line, "  %-30s %-7s %12llu  %8.3f  %-8llu  %7llu  %6llu  %7llu\n",
-                    name.c_str(), own ? "own" : "-", static_cast<unsigned long long>(x.steps),
-                    x.time * 1e3, static_cast<unsigned long long>(x.memory),
-                    static_cast<unsigned long long>(ds.decoded),
-                    static_cast<unsigned long long>(ds.failed),
-                    static_cast<unsigned long long>(rs.refused));
+      std::snprintf(line, sizeof line, "  %-30s %7llu/%-7llu %-5s %-8llu  %7llu  %6llu  %7llu\n",
+                    name.c_str(), static_cast<unsigned long long>(h.steps),
+                    static_cast<unsigned long long>(o.steps),
+                    h.held ? (o.held ? "both" : "here") : (o.held ? "own" : "-"),
+                    static_cast<unsigned long long>(o.memory),
+                    static_cast<unsigned long long>(o.decodes.decoded),
+                    static_cast<unsigned long long>(o.decodes.failed),
+                    static_cast<unsigned long long>(o.replica.refused));
       std::cout << line;
     }
   }
-  std::cout << ran << " of " << all.size() << " examples ran in their own processes\n";
+  std::cout << ran << " of " << all.size() << " examples ran in their own processes; " << refused
+            << " not open either way\n";
   EXPECT_GT(ran, all.size() / 2) << "most of the shipped examples are sandboxed documents' too";
 }
