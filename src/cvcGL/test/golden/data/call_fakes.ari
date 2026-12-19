@@ -40,9 +40,9 @@ functions: |
     (state-set "relays.rl1.call.safety" (if (> n 1) "31415 92653 58979 32384" ""))
     (state-set "relays.rl1.call.safety_members" (str n)))
   (defun room-roster (h)
-    (set out (list (dict "pid" "me" "video_off" "1")))
+    (set out (list (dict "pid" "me" "video_off" "1" "talking" "0")))
     (for pid (string.split (state-get "golden.pids") ",")
-      (if (= pid "") #f (append out (dict "pid" pid "video_off" "1"))))
+      (if (= pid "") #f (append out (dict "pid" pid "video_off" "1" "talking" "0"))))
     out)
   ; (golden-call N MEDIA): join once, a call of N; then step it, as an app's on_tick does
   (defun golden-call (n media)

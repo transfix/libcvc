@@ -5515,7 +5515,7 @@ pid:
 | `(chat-more ROOM [CHANNEL])` | `{ok loading more}`: asks for the page before the oldest message held. One request per channel is in flight; one unanswered for 3 s is sent again. |
 | `(chat-conversations ROOM)` | the direct-message conversations: `{peer name head present}`. |
 | `(chat-rev ROOM)` | a number that changes with every push the relay makes to you. |
-| `(room-roster ROOM [KIND [LIMIT]])` | who is in the room: `"participants"` (the default), `"bridged"` (another chat system's users, below) or `"all"` (the participants, then the bridged), with at most LIMIT bridged users. Each entry has `pid`, `name` and `bridged` (`"0"` or `"1"`); a bridged one adds `via`, `uid` and `detail`. |
+| `(room-roster ROOM [KIND [LIMIT]])` | who is in the room: `"participants"` (the default), `"bridged"` (another chat system's users, below) or `"all"` (the participants, then the bridged), with at most LIMIT bridged users. Each entry has `pid`, `name` and `bridged` (`"0"` or `"1"`); a participant's also has `video_off` and `talking` (`"1"` while it talks, as its own client measures its mic: the room's `voice.talking`, which a document can't read itself), and its link (`ping`, `down`, `up`); a bridged one adds `via`, `uid` and `detail`. |
 | `(room-bridged-count ROOM)` | how many bridged users are in the room. |
 | `(room-bridged-rev ROOM)` | a number that moves whenever a bridged user comes, goes or changes. |
 
