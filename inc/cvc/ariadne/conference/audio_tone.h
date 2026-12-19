@@ -23,8 +23,8 @@
 //                            audio output (ari in a terminal), or where the app's cap of tones is
 //                            already playing (an existing KEY always tops up; a tone not fed for a
 //                            second gives up its place). The cap is the tree setting
-//                            ariadne.limits.audio_tones, kTonesMax by default and 0 for none: the
-//                            host sets it, or the parent document's state: block
+//                            ariadne.limits.audio_tones, 1 to kTonesSettingMax (anything else keeps
+//                            kTonesMax): the host sets it, or the parent document's state: block
 //                            (/ariadne.limits.audio_tones: 8), and a mounted document can't
 //                            raise it. KEY is at most
 //                            kToneKeyMax bytes (a ValueError past it): a document cannot grow the
@@ -43,6 +43,7 @@ namespace conference {
 
 constexpr std::size_t kToneKeyMax = 64; // a tone's KEY, in bytes
 constexpr std::size_t kTonesMax = 4;    // the tones an app plays at once, by default
+constexpr std::size_t kTonesSettingMax = 64; // ... and at most, whatever its setting
 
 // Why KEY can't name a tone ("" when it can): empty, or longer than kToneKeyMax.
 std::string tone_key_problem(const std::string &key);
@@ -61,9 +62,8 @@ void render_tone(const tone_spec &spec, int rate, int channels, std::uint64_t st
 
 // Play KEY's tone in APP's output up to NOW_S (seconds, steady_clock's) and a little past it,
 // starting it if it is new; false, with WHY, where the output has no device, or where KEY is new
-// and the app's cap of tones (ariadne.limits.audio_tones, kTonesMax by default) are playing that
-// were fed within the last second (one not fed for a second gives up its place, and leaves the
-// mix).
+// and the app's cap of tones (ariadne.limits.audio_tones, kTonesMax by default) are playing. A new
+// KEY first reaps every tone not fed for a second: it leaves the registry and the mix.
 bool feed_tone(cvc::app &app, const std::string &key, const tone_spec &spec, double now_s,
                std::string &why);
 // How many tones APP holds (for tests).

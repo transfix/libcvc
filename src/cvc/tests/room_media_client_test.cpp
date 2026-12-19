@@ -681,7 +681,7 @@ TEST(AudioTone, ItsKeysAreShortAndFewPlayAtOnce) {
 }
 
 // The cap is the app's tree setting ariadne.limits.audio_tones, which the host or the parent
-// document sets: lower, higher, 0 for none, or unreadable (the default, 4).
+// document sets: 1 to 64; 0, past 64 and unreadable keep the default, 4 (there is no "none").
 TEST(AudioTone, TheCapIsTheAppsSetting) {
   cvc::app app;
   auto out = std::make_shared<cf::media_output>(kRate, 1);
@@ -692,7 +692,7 @@ TEST(AudioTone, TheCapIsTheAppsSetting) {
   cf::tone_spec spec;
   std::string why;
   const auto playing = [&](const std::string &setting, std::size_t tries, double at) {
-    for (std::size_t i = 0; i < cf::kTonesMax * 4; ++i)
+    for (std::size_t i = 0; i < 80; ++i)
       cf::stop_tone(app, "t" + std::to_string(i));
     app.root()("ariadne.limits.audio_tones").value(setting);
     std::size_t played = 0;
@@ -703,8 +703,10 @@ TEST(AudioTone, TheCapIsTheAppsSetting) {
   EXPECT_EQ(playing("2", 6, 10.0), 2u);
   EXPECT_EQ(why, "too many tones playing");
   EXPECT_EQ(playing("8", 10, 20.0), 8u);
-  EXPECT_EQ(playing("0", 16, 30.0), 16u) << "0: no limit";
-  EXPECT_EQ(playing("many", 6, 40.0), cf::kTonesMax) << "unreadable: the default";
+  EXPECT_EQ(playing("64", 70, 30.0), 64u) << "the most it takes";
+  EXPECT_EQ(playing("65", 70, 40.0), cf::kTonesMax) << "past 64: the default";
+  EXPECT_EQ(playing("0", 16, 50.0), cf::kTonesMax) << "0 is not no limit: the default";
+  EXPECT_EQ(playing("many", 6, 60.0), cf::kTonesMax) << "unreadable: the default";
 }
 
 // The tones are the app's, and a document that closed leaves its own behind: a tone not fed for a
@@ -728,6 +730,20 @@ TEST(AudioTone, AToneNotFedForASecondGivesUpItsPlace) {
   std::sort(peers.begin(), peers.end());
   EXPECT_EQ(peers, (std::vector<std::string>{"tone/late", "tone/t0"}))
       << "the three stale ones left the mix";
+
+  // Reaped as any new tone starts, not only at the cap: a high cap holds no dead ones.
+  cvc::app high;
+  auto out8 = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d8;
+  d8.open = [](cvc::voice_mixer &, double &, std::string &) { return true; };
+  out8->set_device(std::move(d8));
+  cf::media_output::install(high, out8);
+  high.root()("ariadne.limits.audio_tones").value("8");
+  for (int i = 0; i < 4; ++i)
+    ASSERT_TRUE(cf::feed_tone(high, "t" + std::to_string(i), spec, 10.0, why)) << why;
+  ASSERT_TRUE(cf::feed_tone(high, "new", spec, 11.2, why)) << why;
+  EXPECT_EQ(cf::tones_playing(high), 1u) << "the four fed at 10.0 gave up their places";
+  EXPECT_EQ(out8->mixer().peers(), (std::vector<std::string>{"tone/new"}));
 }
 
 TEST(MediaOutput, OpensItsDeviceOnceAndClosesItBeforeItsMixer) {

@@ -618,12 +618,15 @@ Decided 2026-12-18, from the plan the spec writer reviewed:
   choice, on `call-join`, when `ID.open` goes "0", and on `(audio-tone-stop KEY)`. With no audio
   output it answers `ok #f`. A KEY is at most 64 bytes (a ValueError past it), and at most 4 tones
   play at once in an app (a fifth answers `ok #f`, "too many tones playing"; one already playing
-  always tops up), so a document can't grow the tones or the mixer without bound. The 4 is the
-  app's tree setting `ariadne.limits.audio_tones` (0 for no limit), read on every new tone. The
-  host sets it, or the parent document in its `state:` block, `/ariadne.limits.audio_tones: 8`
-  (a leading `/` is the app root there, §7.1). A sandboxed document's app-root seeds are left
-  out, and a program's writes stay in its own subtree, so a mounted application can't raise it. A tone not fed
-  for a second gives up its place, so tones a closed document left behind don't block a ring.
+  always tops up), so a document can't grow the tones or the mixer without bound.
+  - As a new tone starts, every tone not fed for a second gives up its place, so tones a closed
+    document left behind don't block a ring.
+  - The 4 is the app's tree setting `ariadne.limits.audio_tones`, 1 to 64, read on every new tone.
+    Anything else keeps 4, 0 included: there is no "no limit".
+  - The host sets it, or the parent document in its `state:` block,
+    `/ariadne.limits.audio_tones: 8` (a leading `/` is the app root there, §7.1). A sandboxed
+    document's app-root seeds are left out, and a program's writes stay in its own subtree, so a
+    mounted application can't raise it.
 - **The tiles:** you first, then the others in pid order, at most 8 (a 9th and more are counted
   under them). A member's name comes only from its verified call token (`call.members.<pid>.name`),
   never from the relay's roster. A present member that doesn't verify shows "not verified: <why>",
