@@ -2733,6 +2733,29 @@ inputs.
   more characters. A value (`set_value`) on `tree.<id>.open` of one of its windows, or on
   `tree.<id>.tab` of one of its tab sets, is admitted; anything else under `tree` is still "a
   key the shell owns (tree)": another id, another leaf (`raise`, a geometry), a delete or reset.
+- **A world's inputs** (SH17d-8b). `world_inputs.h` holds what they share. Each subsystem's
+  input keys are one constexpr list beside its reader:
+  - `kVehicleInputs` (`world_vehicles.h`): `selected`, `spawn.*` as the selector writes them,
+    `spawn.request`, `remove.id`, `remove.request`, `clear.request`, `sense`, `avoid`, `watch`,
+    `pick.at`, `pick.fleet`, and a fleet's `restart.request`, `reseed.request`, settings, `size`
+    and `rally.{t}.x` and `.y`;
+  - `kEntityInputs` (`world_vehicles.h`): an entity's `intent.*`, `force.*` and `pose.*`, and
+    `poses`;
+  - `kSpawnInputs` (`world_spawns.h`): the tool, the tag, the policy and scope, the requests and
+    `pick.seq`, `hit`, `phase`, `x` and `y`;
+  - `kPhysicsInputs` (`scene_world.h`): `enabled`, `telemetry_hz` and `hash`;
+  - `kSceneWorldInputs` (`scene_world.h`): `source`.
+
+  A `{name}` segment stands for any one segment. While the world runs, the gate admits a value
+  on a listed key and refuses the rest of the subsystem's keys as before: its outputs, keys no
+  reader reads, and anything but a value. Each reader names the inputs it reads as a
+  `world_input_name`, made at compile time from its list (`vehicle_input("fleets.{f}.size")`,
+  `spawn_input`, `entity_input`, `physics_input`, `scene_world_input`). One its list lacks does
+  not compile, so a new input cannot be read without being listed. The entities' leaf arrays
+  are made from their list. A test checks the other way: each listed input is still named by
+  its reader. A widget's own writes (an input field's, a viewport's `pick:`) are the shell's, so
+  the gate never sees them. Left for later: an extra scene's physics key (`scenes.<id>.physics`,
+  cvcGL's `AriRuntime`) is outside the keys the gate gives the world, as it was before SH17d-8.
 - **The goldens** (SH17d-8a). `scene_windows_own.ari` and `main_view_own.ari` are SH3's
   `scene_windows` and SH6's `main_view` with the slot's `processes: { own: true }`, so each
   application, a document from a file, runs in `ari-sandbox`, which reads its scene's sources and
@@ -2743,8 +2766,17 @@ inputs.
   their own. Here (Intel Arc) both match the in-process pictures with no pixel differing. SH12 has
   no golden of its own.
 - **Tested**:
-  - `ariadne_sandbox_examples_test`, above. With SH17d-8a every example does the same both ways;
-    a world's refused inputs are counted, not failed, until SH17d-8b;
+  - `ariadne_sandbox_examples_test`, above. With SH17d-8a every example does the same both ways,
+    but for a world's refused inputs, which it counts until SH17d-8b; with SH17d-8b its process's
+    replica refuses none of any example's writes;
+  - `MountWriteGateWorld.WhileItRunsItsInputsPassAndTheRestIsItsWorlds`: with no world, as
+    before; while it runs, an input of each subsystem passes (a fleet's rally point, an entity's
+    intent, `scene.world.source`), and an output (a fleet's count, `physics.stats.hash`), a key no
+    reader reads, a delete on an input and a delete of `scene` are refused;
+  - `Replicated.AShellOwnedKeyIsRefusedAndAnsweredWithItsValue`, through the pipe while the
+    world runs: a fleet's rally point lands, and its count is refused;
+  - `WorldInputs.EachListedInputIsNamedByItsReader`: each list against its reader's source, and
+    none listed twice;
   - `Programs.ItsInitRunsToRunInitsCapsAsInTheShellsProcess`: an init that needs three frames'
     steps runs to its end in its process and is never held, as in the shell's (without the fix it
     was held 48 times); one that never ends is stopped at the caps, in the same words both ways;

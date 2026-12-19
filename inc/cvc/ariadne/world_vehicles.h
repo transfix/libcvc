@@ -21,6 +21,7 @@
 #include <cvc/ariadne/people_walk.h>        // walker_car: footprints() (OW7d)
 #include <cvc/ariadne/vehicle_drive.h>      // dynamic_drive
 #include <cvc/ariadne/vehicle_kinematics.h> // kinematic_drive
+#include <cvc/ariadne/world_inputs.h>       // world_input_name: kVehicleInputs, kEntityInputs
 #include <cvc/ariadne/world_rules.h>        // vehicle_archetype
 #include <cvc/ariadne/world_spawns.h>
 #include <cvc/nav/detail/dyn_4w.h> // the models a twin steps: dyn4_params, dyn_bike_params, bike_veh
@@ -448,6 +449,75 @@ struct fleet_poses {
   std::vector<std::int16_t> team;
   double min_x = 0.0, min_y = 0.0, max_x = 0.0, max_y = 0.0; // all 0 with none placed
   std::size_t size() const { return id.size(); }
+};
+
+// The vehicles' inputs (world_inputs.h), under the vehicles key: what the selector and a
+// document write and WorldVehicles reads. Its other keys (status, count, archetypes.*,
+// selection.*, spawn.status, spawn.last, pick.id, pick.rev, fleets.names and each fleet's
+// outputs) are the world's.
+inline constexpr std::string_view kVehicleInputs[] = {
+    "selected",
+    "spawn.mass",
+    "spawn.mass_t",
+    "spawn.max_speed",
+    "spawn.max_speed_t",
+    "spawn.name",
+    "spawn.team",
+    "spawn.color",
+    "spawn.color2",
+    "spawn.metadata",
+    "spawn.controller",
+    "spawn.plant",
+    "spawn.policy",
+    "spawn.policy_sha256",
+    "spawn.at",
+    "spawn.count",
+    "spawn.request",
+    "remove.id",
+    "remove.request",
+    "clear.request",
+    "sense",
+    "avoid",
+    "watch",
+    "pick.at",
+    "pick.fleet",
+    "fleets.{f}.restart.request",
+    "fleets.{f}.reseed.request",
+    "fleets.{f}.policy",
+    "fleets.{f}.collide",
+    "fleets.{f}.righting",
+    "fleets.{f}.righting_after",
+    "fleets.{f}.sense",
+    "fleets.{f}.belief",
+    "fleets.{f}.plant",
+    "fleets.{f}.metric",
+    "fleets.{f}.size",
+    "fleets.{f}.rally.{t}.x",
+    "fleets.{f}.rally.{t}.y",
+};
+// The entities' inputs, under the entities key: an entity's intent and force (what drives it),
+// its pose (where a host puts it), and the packed poses of many. Its other keys (each entity's
+// state, ids, count, summary, rev) are the world's.
+inline constexpr std::string_view kEntityInputs[] = {
+    "{id}.intent.mode",
+    "{id}.intent.steer",
+    "{id}.intent.accel",
+    "{id}.intent.weight",
+    "{id}.force.x",
+    "{id}.force.y",
+    "{id}.force.steer",
+    "{id}.pose.x",
+    "{id}.pose.y",
+    "{id}.pose.z",
+    "{id}.pose.heading",
+    "{id}.pose.pitch",
+    "{id}.pose.roll",
+    "{id}.pose.speed",
+    "{id}.pose.steer",
+    "{id}.pose.t",
+    "{id}.pose.ref",
+    "{id}.pose.matrix",
+    "poses",
 };
 
 class WorldVehicles {
