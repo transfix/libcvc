@@ -44,6 +44,10 @@
               "type": ["string", "number"],
               "pattern": "^\\s*[vV]?[0-9]+(\\.[0-9]+){0,2}([-+].*)?$",
               "description": "The oldest libcvc that may load the document: an older one refuses it."
+            },
+            "test_only": {
+              "$ref": "#/$defs/flag",
+              "description": "A library only a test run (ari test, arigl test) imports, such as cvc://testing/stubs.ari: anywhere else an import: of it is skipped with a warning (docs/ARIADNE.md §13)."
             }
           },
           "required": ["min_libcvc"],

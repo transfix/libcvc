@@ -266,6 +266,14 @@ LoadResult load_string(cvc::app &app, const std::string &yaml);
 // Parse a .ari document from a file path, against `app`'s registries. Never throws.
 LoadResult load_file(cvc::app &app, const std::string &path);
 
+// docs/ARIADNE.md §13, "Stubbing host verbs": whether `app` runs documents' tests. DocumentTest
+// (ari test, arigl test) turns it on before it loads a document; a C++ test that loads one to run
+// its tests may too. Only then does an import: take a test-only library (its meta: says
+// test_only: true, as cvc://testing/stubs.ari does). Anywhere else that import is skipped with a
+// warning, so a stub never stands in for a real host verb in a running app. Off by default.
+void set_test_run(cvc::app &app, bool on);
+bool test_run(cvc::app &app);
+
 // A `mounts:` entry's document (docs/roadmap/ARIADNE_SHELL.md 4.2): mount `uri` as a static
 // `load: <uri>` with `as: <as>` and `args:` would be, its relative URI resolved against `base_dir`
 // (the directory of the document that holds the slot).

@@ -11,6 +11,7 @@
 #include "heatmap_emit.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -422,6 +423,23 @@ bool is_builtin_widget_type(const std::string &type) {
 
 std::vector<std::string> builtin_widget_types() {
   return std::vector<std::string>(std::begin(kBuiltinWidgetTypes), std::end(kBuiltinWidgetTypes));
+}
+
+namespace {
+// §13 whether the app runs documents' tests: the app's own (app::slot), off until DocumentTest
+// turns it on.
+struct test_run_slot {
+  static constexpr const char *app_slot = "cvc.ariadne.test-run";
+  std::atomic<bool> on{false};
+};
+} // namespace
+
+void set_test_run(cvc::app &app, bool on) {
+  app.slot<test_run_slot>().on.store(on, std::memory_order_release);
+}
+
+bool test_run(cvc::app &app) {
+  return app.slot<test_run_slot>().on.load(std::memory_order_acquire);
 }
 
 #ifdef CVC_ARIADNE_HAVE_YAML
@@ -3925,6 +3943,19 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
                            [&] { return YAML::Load(res.content); }, more);
     } catch (const std::exception &e) {
       ctx.warn("ari: import '" + uri + "' parse error: " + yaml_error_text(e));
+      continue;
+    }
+    // §13 a test-only library (its meta: says test_only, as cvc://testing/stubs.ari does) is
+    // imported only into a test run, so a stub never stands in for a real host verb in an app; or
+    // by a test-only library, which was itself imported only so (or is the document).
+    const auto test_only = [](const YAML::Node &d) {
+      const YAML::Node meta = d.IsMap() ? d["meta"] : YAML::Node();
+      return meta && meta.IsMap() && flag(meta, "test_only");
+    };
+    if (test_only(sub) && !test_only(doc) && !(ctx.app && test_run(*ctx.app))) {
+      ctx.warn("ari: import '" + uri +
+               "' is a test-only library (meta: test_only), which only a test run (ari test, "
+               "arigl test) imports: skipped");
       continue;
     }
     warn_more_documents(ctx, more, res.canonical);

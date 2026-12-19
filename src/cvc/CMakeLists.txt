@@ -2310,6 +2310,13 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/components
         DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne
         COMPONENT libcvc
         FILES_MATCHING PATTERN "*.ari")
+# The host-verb stubs a document's tests import (cvc://testing/stubs.ari, room.ari; docs/ARIADNE.md
+# §13): installed, so another repository's tests run them on the released hosts. Test-only: a
+# document that is not under test skips the import.
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/testing
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne
+        COMPONENT libcvc
+        FILES_MATCHING PATTERN "*.ari")
 # The stock worlds beside them (cvc://worlds/default.ari, large.ari): what arisrv seeds a room
 # with (ARIADNE_WORLDS.md WD1); and traffic.ari, a server world with vehicles (arisrv --doc).
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/worlds
