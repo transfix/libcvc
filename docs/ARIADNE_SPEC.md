@@ -78,13 +78,14 @@ A document is a [YAML 1.2](https://yaml.org/spec/1.2.2/) file, read by yaml-cpp.
   no anchor is a YAML error.
 - Merge keys are not part of the format: `<<` is an ordinary key, so the schema reports it as an
   unknown key in every closed map.
-- Tags are not part of the format. A reader ignores them.
+- One tag is part of the format: `!clew` on a text says the text is written in clew (§2.2). A
+  reader ignores any other tag, and warns about `!clew` on a map or a list.
 - A map MUST NOT repeat a key. A reader SHOULD warn about a repeated key, and reads the first of
   them wherever it reads the map: by looking a key up, by going through its keys, or in the
   schema check.
 - A YAML error in the document refuses the load. A YAML error in a library it imports warns and
   the import is skipped. A YAML error in a fragment it `load:`s warns and the mount is an empty
-  group.
+  group. A clew error (§2.2) is treated the same way in each.
 
 ### 2.2 Scalars
 
@@ -96,6 +97,12 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
 - **A number** is a scalar that is wholly a finite number.
 - **A program** (`$defs/program`) is a string holding a state_exec program, whose syntax is
   [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md), or a bare name that a host handles (§7.5).
+- **Clew** ([CLEW.md](CLEW.md)) is the program syntax's other spelling. A text tagged `!clew` is
+  clew, and so are the program blocks of a document whose top-level `dsl:` is `clew`:
+  `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:` and each test of
+  `tests:`. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the load. A reader
+  reads each clew text as the s-expressions it reads into, in place, before the schema check
+  (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
 ### 2.3 The root, and the three uses of a file
 
@@ -161,7 +168,8 @@ A reader loads a document in these steps. A refused step ends the load.
 1. **Read and parse** the file (§2.1). A YAML error refuses.
 2. **The version gate** (§3). A document too new, or written to a schema version the reader
    does not have, refuses.
-3. **The schema check** of the document (§4.2).
+3. **The clew texts** (§2.2) are read as s-expressions, then **the schema check** of the
+   document (§4.2). A clew error refuses, at its line and column in the file.
 4. **`customs:`.** A required custom type or block the reader lacks refuses; an optional one warns.
 5. **`channels:`, `lint:` and `args:`.** A malformed `args:` refuses.
 6. **Composition** (§4.4): the document's imports, recursively, then its own `units:` and

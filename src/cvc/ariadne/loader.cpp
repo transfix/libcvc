@@ -33,6 +33,7 @@
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
 #include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
 #include <cvc/state/state_exec/types.h>
 #include <cvc/tf/model.h> // tf_editor presets + the scene transfer_function: model
 #include <cvc/tf/vinay.h> // the scene transfer_function: vinay: import
@@ -109,13 +110,13 @@ struct block_table {
 };
 // The top-level keys the loader reads itself (builtin_ari_blocks).
 constexpr const char *kBuiltinBlocks[] = {
-    "meta",         "menubar",  "windows",      "overlays",      "root",          "children",
-    "scene",        "customs",  "init",         "on_tick",       "on_key",        "on_pointer",
-    "on_signal",    "units",    "import",       "channels",      "lint",          "args",
-    "requires",     "keys",     "windows_menu", "tests",         "functions",     "data",
-    "assets",       "scenes",   "clock",        "menu_collapse", "notifications", "prototypes",
-    "context_menu", "state",    "main_window",  "front",         "contributes",   "shares",
-    "saved",        "app_menus"};
+    "meta",         "menubar",   "windows",      "overlays",      "root",          "children",
+    "scene",        "customs",   "init",         "on_tick",       "on_key",        "on_pointer",
+    "on_signal",    "units",     "import",       "channels",      "lint",          "args",
+    "requires",     "keys",      "windows_menu", "tests",         "functions",     "data",
+    "assets",       "scenes",    "clock",        "menu_collapse", "notifications", "prototypes",
+    "context_menu", "state",     "main_window",  "front",         "contributes",   "shares",
+    "saved",        "app_menus", "dsl"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -3517,6 +3518,154 @@ CVC_ARI_NOINLINE void drop_repeated_keys(Ctx &ctx, const YAML::Node &root,
   }
 }
 
+// docs/CLEW.md: the program blocks a document whose dsl: is clew writes in clew.
+constexpr const char *kClewBlocks[] = {"functions",  "init",      "on_tick", "on_key",
+                                       "on_pointer", "on_signal", "tests"};
+
+// A clew error: its text, "<file>:<line>:<column>: <message>", and its place in the file when the
+// file can be read (`line` 0 when not).
+struct ClewError {
+  std::string text;
+  int line = 0, column = 0;
+};
+
+// A clew field: `n`'s text, read as clew, replaced in place by the s-expressions it reads into
+// (clew_to_sexp). The node keeps its place and tag, so what reads the field, and coverage
+// (written_in_clew), find it where it is written. False, with `error` set, for a clew error, at
+// its place in the file when the file can be read.
+bool read_clew_field(Ctx &ctx, YAML::Node n, const std::string &file, ClewError &error) {
+  namespace se = cvc::state_exec;
+  const YAML::Mark m = n.Mark();
+  const std::string text = n.Scalar();
+  std::vector<se::text_remap> remap;
+  std::string sexp;
+  try {
+    sexp = se::clew_to_sexp(text, ctx.cov && !m.is_null() ? &remap : nullptr);
+  } catch (const se::parse_error &e) {
+    // Where the error is in the file: its place in the field's text, through the field's style
+    // (read from the file); without the file, the field's place and the error's in its text.
+    const std::string where = file.empty() ? std::string("<string>") : file;
+    const auto line = static_cast<std::uint32_t>(e.line());
+    const auto column = static_cast<std::uint32_t>(e.col());
+    se::file_position at;
+    if (!file.empty() && !m.is_null()) {
+      doc_coverage probe;
+      at = se::map_to_file(probe.scalar_origin(file, static_cast<std::uint32_t>(m.line) + 1,
+                                               static_cast<std::uint32_t>(m.column) + 1),
+                           line, column);
+    }
+    if (at.line != 0) {
+      error.text = where + ":" + std::to_string(at.line) + ":" + std::to_string(at.column) +
+                   ": clew: " + e.what();
+      error.line = static_cast<int>(at.line);
+      error.column = static_cast<int>(at.column);
+    } else if (!m.is_null()) {
+      error.text = where + ":" + std::to_string(m.line + 1) + ":" + std::to_string(m.column + 1) +
+                   ": clew, at line " + std::to_string(line) + ", column " +
+                   std::to_string(column) + " of the field: " + e.what();
+    } else {
+      error.text = where + ": clew, at line " + std::to_string(line) + ", column " +
+                   std::to_string(column) + " of a field: " + e.what();
+    }
+    return false;
+  }
+  // A one-line field reads back as one line: the printed script's newline goes.
+  if (!sexp.empty() && sexp.back() == '\n' && (text.empty() || text.back() != '\n'))
+    sexp.pop_back();
+  if (ctx.cov && !m.is_null() && !file.empty())
+    ctx.cov->table->written_in_clew(file, static_cast<std::uint32_t>(m.line) + 1,
+                                    static_cast<std::uint32_t>(m.column) + 1, std::move(remap));
+  n = sexp;
+  return true;
+}
+
+// docs/CLEW.md: the clew fields of `root`, a file's document (`file` its path, "" for a string),
+// read as the s-expressions they read into, in place, before anything else reads them. A clew
+// field is a text tagged !clew, anywhere, and in a document whose dsl: is clew, the texts of its
+// program blocks (kClewBlocks; each test of tests:). A !clew on a map or a list warns and is
+// ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor clew.
+CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const std::string &file,
+                                       ClewError &error) {
+  const auto at = [&file](const YAML::Mark &m) {
+    return (file.empty() ? std::string("<string>") : file) + ":" + std::to_string(m.line + 1) +
+           ":" + std::to_string(m.column + 1);
+  };
+  // Every text tagged !clew: a loop over a list, as drop_repeated_keys walks (§6.7). Each node is
+  // read once, by its place in the text: an alias shares its anchor's node.
+  std::set<int> walked;
+  std::vector<YAML::Node> todo{root};
+  while (!todo.empty()) {
+    YAML::Node n = todo.back();
+    todo.pop_back();
+    if (!n.IsDefined())
+      continue;
+    if (const YAML::Mark m = n.Mark(); !m.is_null() && !walked.insert(m.pos).second)
+      continue;
+    if (n.Tag() == "!clew") {
+      if (n.IsScalar()) {
+        if (!read_clew_field(ctx, n, file, error))
+          return false;
+      } else {
+        ctx.warn("ari: " + at(n.Mark()) + ": !clew tags a " + (n.IsMap() ? "map" : "list") +
+                 ", not a text: it is read as written");
+      }
+    }
+    if (n.IsMap()) {
+      for (const auto &kv : n)
+        todo.push_back(kv.second);
+    } else {
+      for (const auto &c : n)
+        todo.push_back(c);
+    }
+  }
+  if (!root.IsMap())
+    return true;
+  const YAML::Node dsl = root["dsl"];
+  if (!dsl)
+    return true;
+  const std::string how = dsl.IsScalar() ? dsl.Scalar() : std::string();
+  if (how != "sexp" && how != "clew") {
+    error.text =
+        at(dsl.Mark()) + ": dsl: is sexp or clew, not " +
+        (dsl.IsScalar() ? "'" + how + "'" : std::string("a ") + (dsl.IsMap() ? "map" : "list"));
+    if (!file.empty() && !dsl.Mark().is_null()) {
+      error.line = dsl.Mark().line + 1;
+      error.column = dsl.Mark().column + 1;
+    }
+    return false;
+  }
+  if (how == "sexp")
+    return true;
+  std::set<int> read;
+  for (const char *block : kClewBlocks) {
+    const YAML::Node b = root[block];
+    if (!b)
+      continue;
+    std::vector<YAML::Node> texts;
+    if (b.IsScalar()) {
+      texts.push_back(b);
+    } else if (b.IsMap()) {
+      for (const auto &kv : b)
+        if (kv.second.IsScalar())
+          texts.push_back(kv.second);
+    } else if (b.IsSequence()) {
+      for (const auto &c : b)
+        if (c.IsScalar())
+          texts.push_back(c);
+    }
+    for (const YAML::Node &t : texts) {
+      // A text tagged !clew was read above; an alias of a text read here is not read again.
+      if (t.Tag() == "!clew")
+        continue;
+      if (const YAML::Mark m = t.Mark(); !m.is_null() && !read.insert(m.pos).second)
+        continue;
+      if (!read_clew_field(ctx, t, file, error))
+        return false;
+    }
+  }
+  return true;
+}
+
 // §6.7 refuse `n`, the first widget (or with `scene`, scene node) past the nesting limit: the parse
 // stops, and the load fails with an error at `n`, which counts the include:s and load:s (a scene
 // node's use:s) on the way down and names each that goes into another file.
@@ -3929,6 +4078,10 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
     }
     warn_more_documents(ctx, more, res.canonical);
     drop_repeated_keys(ctx, sub, res.canonical);
+    if (ClewError clew; !read_clew_fields(ctx, sub, res.canonical, clew)) { // docs/CLEW.md
+      ctx.warn("ari: import '" + uri + "': " + clew.text);
+      continue;
+    }
     // §14 a library is a document too: its structure is checked (its units as they are included).
     check_schema(ctx, sub, schema_root::document, res.canonical, "", sub, YAML::Mark::null_mark(),
                  "");
@@ -4282,6 +4435,9 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
       if (kv.first.IsScalar() && kv.second.IsScalar())
         args[kv.first.Scalar()] = kv.second.Scalar();
   substitute_node(frag, args);
+  // docs/CLEW.md its clew fields, as its args made them.
+  if (ClewError clew; !read_clew_fields(ctx, frag, res.canonical, clew))
+    return fail("ari: load '" + uri + "': " + clew.text);
   // §14 a fragment is a document: its structure is checked, as its args made it.
   check_schema(ctx, frag, schema_root::document, res.canonical, "", frag, YAML::Mark::null_mark(),
                "");
@@ -7423,6 +7579,17 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   // §2.1 one YAML document, and no map repeating a key: what follows reads the first of each.
   warn_more_documents(ctx, more_documents, self_path);
   drop_repeated_keys(ctx, doc, self_path);
+  // docs/CLEW.md its clew fields, as the s-expressions everything below reads.
+  if (ClewError clew; !read_clew_fields(ctx, doc, self_path, clew)) {
+    r.error = "ari: " + clew.text;
+    if (clew.line > 0) { // ari validate reports it there
+      r.error_source = self_path;
+      r.error_line = clew.line;
+      r.error_column = clew.column;
+    }
+    r.warnings = std::move(ctx.warnings);
+    return r;
+  }
   if (ctx.cov)
     cov_document(ctx, doc, ctx.source, /*library=*/false);
 
