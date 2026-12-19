@@ -2675,7 +2675,7 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
     - So no hand-over happens today, because nothing starts one. The one case close to it is a
       relay link lost and dialled again. That stays with the relay: the user does not walk
       locally while it is down.
-  - **Proposed (for Joe to settle).**
+  - **Settled (Joe, 2026-12-19, "Accept as proposed").** Not built yet.
     - **What starts it.** A run-time link the document opens for its world:
       `(relay-open ENDPOINT {room: R, world: #t})`, or the shell's "join this world's room" on
       the same verb. Only one link at a time holds the user. A second world link is refused, and
@@ -2693,7 +2693,7 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
         (`room_view`). This matches the relay already running the same world.
       - (b) It keeps running, drawn under the room's. That fits a document whose world is not the
         room's (a lab beside a lobby), but then the two worlds' vehicles do not meet.
-      - Recommended: (a) when the room's world is the same document, (b) otherwise.
+      - Settled: (a) when the room's world is the same document, (b) otherwise.
     - **Leaving.** When the link closes (`relay-close`, the room ends, or the relay refuses), the
       user returns to the local holon. They stand at their last relayed pose if the worlds are
       the same document, and at a local spawn otherwise. The document's world resumes where it
