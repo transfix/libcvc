@@ -680,6 +680,33 @@ TEST(AudioTone, ItsKeysAreShortAndFewPlayAtOnce) {
   EXPECT_TRUE(cf::feed_tone(app, "one more", spec, 10.1, why)) << "a stopped one frees its place";
 }
 
+// The cap is the app's tree setting ariadne.limits.audio_tones, which the host or the parent
+// document sets: lower, higher, 0 for none, or unreadable (the default, 4).
+TEST(AudioTone, TheCapIsTheAppsSetting) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &, std::string &) { return true; };
+  out->set_device(std::move(d));
+  cf::media_output::install(app, out);
+  cf::tone_spec spec;
+  std::string why;
+  const auto playing = [&](const std::string &setting, std::size_t tries, double at) {
+    for (std::size_t i = 0; i < cf::kTonesMax * 4; ++i)
+      cf::stop_tone(app, "t" + std::to_string(i));
+    app.root()("ariadne.limits.audio_tones").value(setting);
+    std::size_t played = 0;
+    for (std::size_t i = 0; i < tries; ++i)
+      played += cf::feed_tone(app, "t" + std::to_string(i), spec, at, why) ? 1 : 0;
+    return played;
+  };
+  EXPECT_EQ(playing("2", 6, 10.0), 2u);
+  EXPECT_EQ(why, "too many tones playing");
+  EXPECT_EQ(playing("8", 10, 20.0), 8u);
+  EXPECT_EQ(playing("0", 16, 30.0), 16u) << "0: no limit";
+  EXPECT_EQ(playing("many", 6, 40.0), cf::kTonesMax) << "unreadable: the default";
+}
+
 // The tones are the app's, and a document that closed leaves its own behind: a tone not fed for a
 // second gives up its place (it ran dry long before), out of the registry and the mix.
 TEST(AudioTone, AToneNotFedForASecondGivesUpItsPlace) {
