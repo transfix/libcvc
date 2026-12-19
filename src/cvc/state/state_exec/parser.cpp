@@ -564,6 +564,8 @@ static bool may_be_float(std::string_view token) {
 
 namespace detail {
 
+bool token_char(char c) { return cvc::state_exec::is_symbol_char(c); }
+
 std::optional<value_t> read_number_text(std::string_view token) {
   if (token.empty())
     return std::nullopt;

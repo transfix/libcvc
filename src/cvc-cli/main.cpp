@@ -94,6 +94,7 @@
 #include <cvc/state/state_exec/coverage_report.h> // dsl_shard
 #include <cvc/state/state_exec/exec_coordinator.h>
 #include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/printer.h> // cvc exec --print
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
@@ -3331,7 +3332,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "Examples:\n"
       "  cvc exec -e '(+ 1 2 3)'\n"
       "  cvc exec -f script.sx\n"
-      "  cvc exec -e '(state-set! \"scene.camera.x\" 1.5)'\n");
+      "  cvc exec -e '(state-set! \"scene.camera.x\" 1.5)'\n"
+      "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
@@ -3340,7 +3342,11 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "name,n", po::value<std::string>()->default_value("cli"), "process name")(
       "coverage", po::value<std::string>(),
       "DSL coverage: write an ari-coverage/1 shard into DIR (CVC_ARI_COVERAGE=DIR does too); "
-      "cvc coverage report adds shards up");
+      "cvc coverage report adds shards up")(
+      "print", po::value<std::string>(),
+      "write the script's forms to stdout as sexp or clew (docs/CLEW.md), instead of running it; "
+      "comments are not kept")("width", po::value<std::size_t>()->default_value(96),
+                               "with --print: the columns a line may take before a list breaks");
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
@@ -3367,6 +3373,18 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     script = std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
   } else {
     script = vm["expression"].as<std::string>();
+  }
+
+  if (vm.count("print")) {
+    const std::string dialect = vm["print"].as<std::string>();
+    cvc::state_exec::print_options popts;
+    if (dialect == "clew")
+      popts.dialect = cvc::state_exec::text_dialect::clew;
+    else if (dialect != "sexp")
+      throw std::runtime_error("--print takes sexp or clew, not " + dialect);
+    popts.width = vm["width"].as<std::size_t>();
+    std::cout << cvc::state_exec::print_script(cvc::state_exec::parse_all(script), popts);
+    return 0;
   }
 
   // The registry outlives the scheduler, which merges its counts into it as it goes.

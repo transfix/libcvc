@@ -146,6 +146,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_memory_manager.h
   ../../inc/cvc/state/state_exec/types.h
   ../../inc/cvc/state/state_exec/parser.h
+  ../../inc/cvc/state/state_exec/printer.h
   ../../inc/cvc/state/state_exec/coverage.h
   ../../inc/cvc/state/state_exec/coverage_file.h
   ../../inc/cvc/state/state_exec/coverage_report.h
@@ -487,6 +488,7 @@ set(SOURCE_FILES
   state/state_exec/data_job.cpp
   state/state_exec/json.cpp
   state/state_exec/parse_text.cpp
+  state/state_exec/printer.cpp
   state/state_exec/native_stack.cpp
   state/state_exec/native_stack.h
   state/state_exec/heap.cpp

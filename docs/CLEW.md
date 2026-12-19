@@ -13,7 +13,7 @@ coverage exactly as its classic spelling does.
   sum)
 ```
 
-```clew
+```clew printed
 defun total (rows)
   sum <- 0
   for r rows
@@ -21,13 +21,14 @@ defun total (rows)
   sum
 ```
 
-> **Status (T1-2).** The clew reader is built. Every `clew` block in this guide is paired with
-> the `lisp` block before it, and `state_exec_corpus_test` checks that the two read as the same
-> forms. Hosts can't select clew yet: `.clew` files and the `.ari` markings are planned for T1-4.
-> Until then, C++ reads clew with `parse_options::dialect = text_dialect::clew`. `@path` (T1-6) is
-> in the classic reader, so clew has it too. The exact rules,
-> errors and positions are in [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew). The design and
-> its evidence are in the state-exec-lang workstream's `SCOPING.md` §2.2.
+> **Status (T1-3).** The clew reader and the printer are built. Every `clew` block in this guide
+> is paired with the `lisp` block before it, and `state_exec_corpus_test` checks that the two read
+> as the same forms. A block marked `clew printed` is also exactly what the printer writes for its
+> `lisp` block. Hosts can't select clew yet: `.clew` files and the `.ari` markings are planned for
+> T1-4. Until then, C++ reads clew with `parse_options::dialect = text_dialect::clew`. `@path`
+> (T1-6) is in the classic reader, so clew has it too. The exact rules, errors and positions are
+> in [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew). The design and its evidence are in the
+> state-exec-lang workstream's `SCOPING.md` §2.2.
 
 Contents:
 
@@ -81,7 +82,7 @@ one item is a call:
   (if (> n 10) 10 n))
 ```
 
-```clew
+```clew printed
 defun clamp (n)
   print "clamping" n
   if (> n 10) 10 n
@@ -174,7 +175,7 @@ rules.
 (if (> @app.count 10) (print "busy"))
 ```
 
-```clew
+```clew printed
 @app.count <- + @app.count 1
 if (> @app.count 10)
   print "busy"
@@ -202,7 +203,7 @@ global of the same name keeps its value. To change a variable of an enclosing sc
   (<<- calls (+ calls 1)))
 ```
 
-```clew
+```clew printed
 calls <- 0
 defun bump ()
   calls <<- + calls 1
@@ -230,5 +231,47 @@ holding the last element.
 
 ## Converting a file
 
-A printer that writes clew from classic text, and `ari fmt` to run it on a file, are planned for
-T1-3. Until then, write clew by hand from the rules above.
+The printer writes code as clew, or as s-expressions, so that it reads back as the same forms:
+
+- `cvc exec --print clew -f script.sx` writes a script's forms as clew, and runs nothing.
+  `--print sexp` writes them as s-expressions, and `--width N` sets the line width (96).
+- `(unparse code "clew")` in a program, and `print_source` or `to_clew` in C++
+  (`printer.h`), write one form.
+
+A printed text keeps no comments, since comments aren't part of the forms. A converter that keeps
+them is planned (T1-5). `ari fmt` and reading a `.clew` file come with the hosting (T1-4).
+
+The printer lays a form out the same way in both spellings:
+
+- A list goes on one line when the line fits in the width.
+- A list that doesn't fit keeps its head and first arguments on the line, and puts each other
+  argument on a line of its own, 2 columns deeper: two for `defun` and `for`, none for `begin`
+  and `try`, one for most forms. A call whose arguments all fit on the line except a long last
+  one puts that one below.
+- In clew, a body form (`defun`, `lambda`, `let`, `if`, `for`, `while`, `begin`, `try`,
+  `catch`) whose body holds a call is written as a block, one call a line, even when it would fit
+  on one line. `if (> n 10) 10 n` stays on one line.
+- `(<- t v)` and `(<<- t v)` are written infix. `(quote x)` is `'x`, and `(ref "p")` is `@p`.
+- Shapes that a clew line can't stand for keep their parentheses: `()`, a one-element `(f)`,
+  `'x`, `@x`, and a list whose second element is `<-` or `<<-`, such as `(x <- y)`.
+
+```lisp
+(defun average (xs)
+  (<- total (collections.reduce (lambda (a b) (+ a b)) xs 0))
+  (if (= (length xs) 0) 0 (/ total (length xs))))
+```
+
+```clew printed
+defun average (xs)
+  total <- collections.reduce (lambda (a b) (+ a b)) xs 0
+  if (= (length xs) 0)
+    0
+    / total (length xs)
+```
+
+The `if` is a block because its else branch is a call. `collections.reduce` isn't a body form, so
+its `lambda` stays inside parentheses on the line.
+
+Strings are written with escapes (`\n`, `\t`, `\"`, `\\`), and a float always reads back
+as a float, so `2.0` stays `2.0`. A value that has no text, such as a closure or a dict, can't be
+printed. The grammar's [Printing](STATE_EXEC_GRAMMAR.md#printing) section has the details.

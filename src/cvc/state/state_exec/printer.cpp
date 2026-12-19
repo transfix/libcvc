@@ -1,0 +1,614 @@
+// The printer (printer.h): code written as DSL text that reads back as the same values, as
+// s-expressions or as clew. Every list is laid out the same way in both spellings: on one line
+// when it fits, else its head and header arguments on the line and the rest below. Clew drops the
+// parentheses of a list written as a line (docs/CLEW.md's rules 2-5) and writes `(<- t v)` infix.
+//
+// An atom, and a list that must keep its parentheses, is written by flat_writer, which is
+// iterative: depth alone can't overflow the stack. The layout recurses once per block level, up
+// to kMaxBlockDepth, and writes anything deeper on one line.
+
+#include <cstdint>
+#include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/printer.h>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace cvc::state_exec {
+
+namespace {
+
+constexpr std::size_t kNoLimit = std::numeric_limits<std::size_t>::max();
+constexpr std::size_t kMaxBlockDepth = 64;        // deeper blocks are written one line each
+constexpr std::size_t kUnparseMaxBytes = 1 << 20; // (unparse ...): 1 MiB of text
+constexpr const char *kEllipsis = "\xE2\x80\xA6"; // U+2026, a cycle when not strict
+
+using list_t = std::vector<value_t>;
+
+const list_t *as_list(const value_t &v) {
+  const auto *l = std::get_if<list_ptr>(&v.v);
+  return l && *l ? l->get() : nullptr;
+}
+
+const std::string *symbol_name(const value_t &v) {
+  const auto *s = std::get_if<symbol>(&v.v);
+  return s ? &s->name : nullptr;
+}
+
+bool is_symbol(const value_t &v, std::string_view name) {
+  const std::string *n = symbol_name(v);
+  return n && *n == name;
+}
+
+bool is_assign_symbol(const value_t &v) { return is_symbol(v, "<-") || is_symbol(v, "<<-"); }
+
+// Whether `name` read as a token is that symbol: not empty; a first character the reader starts
+// a token with (not a space or control byte, `(`, `)`, `'`, `"`, `;` or `@`); every other
+// character a token character; and not a word the reader reads as something else (nil, a boolean
+// or a number).
+bool symbol_reads_back(std::string_view name) {
+  if (name.empty())
+    return false;
+  const unsigned char first = static_cast<unsigned char>(name[0]);
+  if (first <= ' ' || first == 0x7F || first == '(' || first == ')' || first == '\'' ||
+      first == '"' || first == ';' || first == '@')
+    return false;
+  for (std::size_t i = 1; i < name.size(); ++i)
+    if (!detail::token_char(name[i]))
+      return false;
+  if (name == "nil" || name == "#t" || name == "#f" || name == "true" || name == "false")
+    return false;
+  return !detail::read_number_text(name).has_value();
+}
+
+// Whether `@` and then `path` reads as (ref "path"): a token after the `@`, which doesn't start
+// with another `@` (that would be @@).
+bool path_token(std::string_view path) {
+  if (path.empty() || path[0] == '@')
+    return false;
+  for (char c : path)
+    if (!detail::token_char(c))
+      return false;
+  return true;
+}
+
+// `(quote x)`, written 'x.
+bool quote_sugar(const list_t &l) { return l.size() == 2 && is_symbol(l[0], "quote"); }
+
+// `(ref x)`, written @x: when x is a string (@tok or @"..."), or a list that isn't empty (its text
+// starts with `(`, `'` or `@`). `(ref name)` keeps its parentheses: @name would read the node
+// called "name".
+bool ref_sugar(const list_t &l) {
+  if (l.size() != 2 || !is_symbol(l[0], "ref"))
+    return false;
+  if (std::holds_alternative<std::string>(l[1].v))
+    return true;
+  const list_t *inner = as_list(l[1]);
+  return inner && !inner->empty();
+}
+
+void write_hex_byte(std::string &out, unsigned char b) {
+  static const char kHex[] = "0123456789abcdef";
+  out += "\\x";
+  out += kHex[b >> 4];
+  out += kHex[b & 0x0F];
+}
+
+void write_string(std::string &out, std::string_view s) {
+  out += '"';
+  for (const char ch : s) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    switch (c) {
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\0':
+      out += "\\0";
+      break;
+    default:
+      if (c < 0x20 || c == 0x7F)
+        write_hex_byte(out, c); // \xNN is U+00NN, the same one byte below 0x80
+      else
+        out += ch; // UTF-8 (and any other byte at 0x80 and up) as it is
+    }
+  }
+  out += '"';
+}
+
+void write_bytes(std::string &out, std::string_view data) {
+  out += "b\"";
+  for (const char ch : data) {
+    const unsigned char b = static_cast<unsigned char>(ch);
+    if (b == '"' || b == '\\') {
+      out += '\\';
+      out += ch;
+    } else if (b >= 0x20 && b < 0x7F) {
+      out += ch;
+    } else {
+      write_hex_byte(out, b); // in bytes, \xNN is the raw byte
+    }
+  }
+  out += '"';
+}
+
+// A float's text, so that it reads back as a float: 2.0 is "2.0", not the integer 2.
+std::string float_text(double d) {
+  std::string t = format_number_shortest(d);
+  if (t.find_first_not_of("+-0123456789") == std::string::npos)
+    t += ".0";
+  return t;
+}
+
+const char *no_text_kind(const value_t &v) {
+  if (std::holds_alternative<closure_ptr>(v.v))
+    return "a closure";
+  if (std::holds_alternative<dict_ptr>(v.v))
+    return "a dict";
+  if (std::holds_alternative<native_fn>(v.v))
+    return "a native function";
+  if (std::holds_alternative<data_object_ptr>(v.v))
+    return "a data object";
+  if (std::holds_alternative<generator_ptr>(v.v))
+    return "a generator";
+  return nullptr;
+}
+
+// Writes a value on one line, iteratively.
+class flat_writer {
+public:
+  explicit flat_writer(const print_options &opts) : _opts(opts) {}
+
+  // Append `v` to `out`. Returns false, having stopped, once `out` passes `limit` bytes.
+  bool write(std::string &out, const value_t &v, std::size_t limit) {
+    _stack.clear();
+    _open.clear();
+    visit(out, v);
+    return run(out, limit);
+  }
+
+  // Append the items of `l`, a list that isn't empty, with a space between them and no
+  // parentheses: a clew line. Returns false as write() does.
+  bool write_items(std::string &out, const list_t &l, std::size_t limit) {
+    _stack.clear();
+    _open.clear();
+    _stack.push_back({&l, 0, false, true});
+    _open.insert(&l);
+    return run(out, limit);
+  }
+
+private:
+  struct frame {
+    const list_t *list;
+    std::size_t next;
+    bool prefix; // 'x or @x: one datum after the prefix
+    bool bare;   // a line's items: no ")" after them
+  };
+
+  bool run(std::string &out, std::size_t limit) {
+    const std::size_t cap =
+        _opts.max_bytes != 0 && _opts.max_bytes < limit ? _opts.max_bytes : limit;
+    while (!_stack.empty()) {
+      if (out.size() > cap)
+        break;
+      frame &f = _stack.back();
+      if (f.prefix) { // 'x or @x: the one datum after the prefix, then done
+        if (f.next == 1) {
+          f.next = 2;
+          visit(out, (*f.list)[1]); // may push, invalidating f
+        } else {
+          close();
+        }
+        continue;
+      }
+      if (f.next >= f.list->size()) {
+        if (!f.bare)
+          out += ')';
+        close();
+        continue;
+      }
+      if (f.next > 0)
+        out += ' ';
+      const value_t &item = (*f.list)[f.next++];
+      visit(out, item); // may push, invalidating f
+    }
+    if (out.size() <= cap && _stack.empty())
+      return true;
+    if (cap < limit) // the text passed max_bytes, not just the room asked for
+      throw std::length_error("the text is longer than " + std::to_string(_opts.max_bytes) +
+                              " bytes");
+    return false;
+  }
+
+  void open(const list_t *l, std::size_t next, bool prefix) {
+    _stack.push_back({l, next, prefix, false});
+    _open.insert(l);
+  }
+
+  void close() {
+    _open.erase(_stack.back().list);
+    _stack.pop_back();
+  }
+
+  void visit(std::string &out, const value_t &v) {
+    if (const list_t *l = as_list(v)) {
+      if (_open.count(l)) {
+        if (_opts.strict)
+          throw std::invalid_argument("a list that contains itself can't be written as text");
+        out += kEllipsis;
+        return;
+      }
+      if (l->empty()) {
+        out += "()";
+      } else if (quote_sugar(*l)) {
+        out += '\'';
+        open(l, 1, true);
+      } else if (ref_sugar(*l)) {
+        out += '@';
+        if (const auto *path = std::get_if<std::string>(&(*l)[1].v)) {
+          if (path_token(*path))
+            out += *path;
+          else
+            write_string(out, *path);
+        } else {
+          open(l, 1, true);
+        }
+      } else {
+        out += '(';
+        open(l, 0, false);
+      }
+      return;
+    }
+    if (std::holds_alternative<list_ptr>(v.v)) { // a null list
+      out += "()";
+      return;
+    }
+    atom(out, v);
+  }
+
+  void atom(std::string &out, const value_t &v) {
+    if (std::holds_alternative<std::monostate>(v.v)) {
+      out += "nil";
+    } else if (const bool *b = std::get_if<bool>(&v.v)) {
+      out += *b ? "#t" : "#f";
+    } else if (const auto *i = std::get_if<int64_t>(&v.v)) {
+      out += std::to_string(*i);
+    } else if (const double *d = std::get_if<double>(&v.v)) {
+      out += float_text(*d);
+    } else if (const auto *s = std::get_if<std::string>(&v.v)) {
+      write_string(out, *s);
+    } else if (const auto *bytes = std::get_if<bytes_value>(&v.v)) {
+      write_bytes(out, bytes->data);
+    } else if (const std::string *name = symbol_name(v)) {
+      if (_opts.strict && !symbol_reads_back(*name))
+        throw std::invalid_argument("the symbol `" + *name +
+                                    "` can't be written as text that reads back as it");
+      out += *name;
+    } else {
+      if (_opts.strict) {
+        const char *kind = no_text_kind(v);
+        throw std::invalid_argument(std::string(kind ? kind : "a value of this type") +
+                                    " can't be written as text");
+      }
+      out += to_string(v);
+    }
+  }
+
+  const print_options &_opts;
+  std::vector<frame> _stack;
+  std::unordered_set<const list_t *> _open;
+};
+
+// How many of a form's arguments stay on its first line when the rest go below.
+std::size_t header_count(const list_t &l) {
+  const std::string *head = symbol_name(l[0]);
+  if (!head)
+    return 0;
+  struct entry {
+    std::string_view name;
+    std::size_t count;
+  };
+  static constexpr entry kHeader[] = {
+      {"defun", 2}, {"defmacro", 2}, {"for", 2}, {"begin", 0},
+      {"try", 0},   {"finally", 0},  {"and", 0}, {"or", 0},
+  };
+  for (const entry &e : kHeader)
+    if (e.name == *head)
+      return e.count < l.size() - 1 ? e.count : l.size() - 1;
+  return 1;
+}
+
+// Whether `v` can be written over several lines: a list of two or more, or 'x or @x of one.
+bool breakable(const value_t &v) {
+  const list_t *l = as_list(v);
+  if (!l || l->size() < 2)
+    return false;
+  if (quote_sugar(*l) || ref_sugar(*l)) {
+    const list_t *inner = as_list((*l)[1]);
+    return inner && inner->size() >= 2;
+  }
+  return true;
+}
+
+// How many arguments of `l`, a list that doesn't fit on its line, stay on its first line. When
+// the header would hold them all and the last can break, it goes below instead, so that
+// (print (str-concat ...)) breaks inside the call.
+std::size_t first_line_count(const list_t &l) {
+  const std::size_t n = header_count(l);
+  if (n + 1 >= l.size() && breakable(l.back()))
+    return l.size() - 2;
+  return n;
+}
+
+// Forms whose arguments after the header are a body: in clew one with a call in its body is
+// written as a block, one call a line.
+bool body_form(const list_t &l) {
+  const std::string *head = symbol_name(l[0]);
+  if (!head)
+    return false;
+  static constexpr std::string_view kBody[] = {"defun", "defmacro", "defclass", "lambda", "let",
+                                               "if",    "while",    "for",      "begin",  "try",
+                                               "catch", "finally",  "with-lock"};
+  for (std::string_view b : kBody)
+    if (b == *head)
+      return true;
+  return false;
+}
+
+class layout {
+public:
+  explicit layout(const print_options &opts) : _opts(opts), _flat(opts) {}
+
+  void form(const value_t &v) {
+    if (_opts.dialect == text_dialect::clew)
+      clew_line(v, 0);
+    else
+      sexp_form(v, 0);
+    check_size();
+  }
+
+  void newline() { _out += '\n'; }
+
+  std::string take() { return std::move(_out); }
+
+private:
+  std::string flat_text(const value_t &v) {
+    std::string s;
+    _flat.write(s, v, kNoLimit);
+    return s;
+  }
+
+  // v's one-line text, if it is at most `room` bytes.
+  std::optional<std::string> flat_within(const value_t &v, std::size_t room) {
+    std::string s;
+    if (_flat.write(s, v, room) && s.size() <= room)
+      return s;
+    return std::nullopt;
+  }
+
+  // The items of `l` on one line, if they take at most `room` bytes (kNoLimit: any).
+  std::optional<std::string> items_within(const list_t &l, std::size_t room) {
+    std::string s;
+    if (_flat.write_items(s, l, room) && s.size() <= room)
+      return s;
+    return std::nullopt;
+  }
+
+  void check_size() {
+    if (_opts.max_bytes != 0 && _out.size() > _opts.max_bytes)
+      throw std::length_error("the text is longer than " + std::to_string(_opts.max_bytes) +
+                              " bytes");
+  }
+
+  void break_line(std::size_t column) {
+    check_size();
+    _out += '\n';
+    _out.append(column, ' ');
+  }
+
+  std::size_t room(std::size_t column) const {
+    return column < _opts.width ? _opts.width - column : 0;
+  }
+
+  // Whether `l` can be written as a clew line, without its parentheses, and read back as itself.
+  // `()` and `(x)` can't: a line of one item is that item. Nor can 'x and @x, which are written
+  // as they are, nor a list whose second item is <- or <<- (it would read as an assignment)
+  // unless it is the assignment, which is written infix.
+  static bool line_able(const list_t &l) {
+    if (l.size() < 2 || quote_sugar(l) || ref_sugar(l))
+      return false;
+    if (is_assign_symbol(l[1]))
+      return infix(l);
+    return true;
+  }
+
+  static bool infix(const list_t &l) { return l.size() == 3 && is_assign_symbol(l[0]); }
+
+  // In clew, whether a body form's body holds a call, so that it is written as a block.
+  static bool body_holds_call(const list_t &l) {
+    if (!body_form(l))
+      return false;
+    for (std::size_t i = 1 + header_count(l); i < l.size(); ++i)
+      if (const list_t *x = as_list(l[i]); x && line_able(*x))
+        return true;
+    return false;
+  }
+
+  // `v` with its parentheses, starting at `column` (the text so far ends there). A list that
+  // doesn't fit puts its head and header arguments on its first line and each of the rest on a
+  // line of its own, 2 columns right of its `(`; its `)` ends its last line.
+  void sexp_form(const value_t &v, std::size_t column) {
+    if (auto s = flat_within(v, room(column))) {
+      _out += *s;
+      return;
+    }
+    const list_t *l = as_list(v);
+    if (!l || l->size() < 2 || _depth >= kMaxBlockDepth ||
+        (ref_sugar(*l) && std::holds_alternative<std::string>((*l)[1].v))) {
+      _out += flat_text(v);
+      return;
+    }
+    if (quote_sugar(*l) || ref_sugar(*l)) {
+      _out += quote_sugar(*l) ? '\'' : '@';
+      ++_depth;
+      sexp_form((*l)[1], column + 1);
+      --_depth;
+      return;
+    }
+    ++_depth;
+    _out += '(';
+    const std::size_t n = first_line_count(*l);
+    _out += flat_text((*l)[0]);
+    for (std::size_t i = 1; i <= n; ++i) {
+      _out += ' ';
+      _out += flat_text((*l)[i]);
+    }
+    for (std::size_t i = n + 1; i < l->size(); ++i) {
+      break_line(column + 2);
+      sexp_form((*l)[i], column + 2);
+    }
+    _out += ')';
+    --_depth;
+  }
+
+  // `v` as a clew line whose first item is at `column` (the text so far ends there), with its
+  // block under it.
+  void clew_line(const value_t &v, std::size_t column) {
+    const list_t *l = as_list(v);
+    if (!l || !line_able(*l) || _depth >= kMaxBlockDepth) {
+      sexp_form(v, column);
+      return;
+    }
+    if (!infix(*l)) {
+      items(*l, column, column);
+      return;
+    }
+    // t <- v: the value's items carry on the line, and its block goes under the line.
+    std::string lead = flat_text((*l)[1]);
+    lead += ' ';
+    lead += *symbol_name((*l)[0]);
+    lead += ' ';
+    _out += lead;
+    const value_t &value = (*l)[2];
+    const list_t *vl = as_list(value);
+    if (!vl || !line_able(*vl) || is_assign_symbol((*vl)[0])) {
+      sexp_form(value, column + lead.size());
+      return;
+    }
+    items(*vl, column + lead.size(), column);
+  }
+
+  // The items of `l`, from `at` on a line that starts at `line_column`: on the line when they fit
+  // and, for a body form, its body holds no call; else the head and header arguments, with each
+  // other item a line of the block, 2 columns right of the line.
+  void items(const list_t &l, std::size_t at, std::size_t line_column) {
+    if (!body_holds_call(l))
+      if (auto s = items_within(l, room(at))) {
+        _out += *s;
+        return;
+      }
+    const std::size_t n = first_line_count(l);
+    if (n + 1 >= l.size()) { // nothing to put in a block
+      _out += *items_within(l, kNoLimit);
+      return;
+    }
+    ++_depth;
+    _out += flat_text(l[0]);
+    for (std::size_t i = 1; i <= n; ++i) {
+      _out += ' ';
+      _out += flat_text(l[i]);
+    }
+    for (std::size_t i = n + 1; i < l.size(); ++i) {
+      break_line(line_column + 2);
+      clew_line(l[i], line_column + 2);
+    }
+    --_depth;
+  }
+
+  const print_options &_opts;
+  flat_writer _flat;
+  std::string _out;
+  std::size_t _depth = 0;
+};
+
+} // namespace
+
+std::string print_source(const value_t &form, const print_options &opts) {
+  layout out(opts);
+  out.form(form);
+  return out.take();
+}
+
+std::string print_script(const std::vector<value_t> &forms, const print_options &opts) {
+  layout out(opts);
+  for (const value_t &f : forms) {
+    out.form(f);
+    out.newline();
+  }
+  return out.take();
+}
+
+std::string to_clew(const value_t &form, std::size_t width) {
+  print_options opts;
+  opts.dialect = text_dialect::clew;
+  opts.width = width;
+  return print_source(form, opts);
+}
+
+value_t builtin_unparse(call_args args) {
+  if (args.size() < 1 || args.size() > 3)
+    throw dsl_error("TypeError",
+                    "unparse: expected 1 to 3 argument(s), got " + std::to_string(args.size()));
+  print_options opts;
+  opts.max_bytes = kUnparseMaxBytes;
+  if (args.size() >= 2) {
+    const auto *dialect = std::get_if<std::string>(&args[1].v);
+    if (!dialect)
+      throw dsl_error("TypeError", "unparse: expected a dialect, \"sexp\" or \"clew\", got " +
+                                       args[1].type_name());
+    if (*dialect == "clew")
+      opts.dialect = text_dialect::clew;
+    else if (*dialect != "sexp")
+      throw dsl_error("ValueError", "unparse: unknown dialect \"" + *dialect +
+                                        "\": expected \"sexp\" or \"clew\"");
+  }
+  if (args.size() == 3) {
+    const auto *width = std::get_if<int64_t>(&args[2].v);
+    if (!width)
+      throw dsl_error("TypeError",
+                      "unparse: expected a width (an int), got " + args[2].type_name());
+    if (*width < 0)
+      throw dsl_error("ValueError",
+                      "unparse: the width can't be negative, got " + std::to_string(*width));
+    opts.width = static_cast<std::size_t>(*width);
+  }
+  std::string text;
+  try {
+    text = print_source(args[0], opts);
+  } catch (const std::invalid_argument &e) {
+    throw dsl_error("ValueError", std::string("unparse: ") + e.what());
+  } catch (const std::length_error &e) {
+    throw dsl_error("ValueError", std::string("unparse: ") + e.what());
+  }
+  eval_alloc_check(args.context(), text.size(), "unparse");
+  return value_t(std::move(text));
+}
+
+} // namespace cvc::state_exec
