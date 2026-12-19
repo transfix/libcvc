@@ -1,0 +1,53 @@
+# call_terminal.ari — components/call.ari's call window in a terminal (ARIADNE_CALLS.md §5, CR4),
+# for call_tmux_test.sh: ari has no audio output, so the window is the no-audio member's. It shows
+# who is in the call, who talks and the safety code, says it can't play the call, and hangs up.
+# The relay is played by functions over fake state: a call of three, two verified (one a guest,
+# talking) and one not, end-to-end encrypted, with its safety code.
+#
+#   ari run --component-path src/cvc/ariadne src/ari/tests/call_terminal.ari
+
+meta: { name: a call in a terminal, min_libcvc: 4.0.16 }
+
+import: cvc://components/call.ari
+
+functions: |
+  (defun relay-open (url opts)
+    (state-set "relays.rl1.state" "joined")
+    (state-set "relays.rl1.pid" "me")
+    (state-set "relays.rl1.room" "call-c1")
+    (state-set "relays.rl1.call.e2ee" "on")
+    (state-set "relays.rl1.call.safety" "12345 67890 13579 24680")
+    (state-set "relays.rl1.call.safety_members" "3")
+    (state-set "relays.rl1.call.members.b.verified" "1")
+    (state-set "relays.rl1.call.members.b.name" "Bob")
+    (state-set "relays.rl1.call.members.b.guest" "0")
+    (state-set "relays.rl1.call.members.c.verified" "1")
+    (state-set "relays.rl1.call.members.c.name" "Cy")
+    (state-set "relays.rl1.call.members.c.guest" "1")
+    (state-set "relays.rl1.media.c.talking" "1")
+    (state-set "relays.rl1.call.members.d.verified" "0")
+    (state-set "relays.rl1.call.members.d.why" "its call token: exp has passed")
+    "rl1")
+  (defun relay-close (h) (state-set "relays.rl1.state" "closed") #t)
+  ; ari has no media verbs: call.ari calls them only where it sends media (it doesn't here, with
+  ; no audio output), so these stand in for the load's scan
+  (defun stream-open (opts) (dict "ok" #t "token" "tok"))
+  (defun stream-close (tok) #t)
+  (defun stream-capture-audio (tok opts) (dict "ok" #t))
+  (defun stream-capture-camera (tok opts) (dict "ok" #t))
+  (defun stream-set-muted (&rest a) (dict "ok" #t))
+  (defun audio-tone (key opts) (dict "ok" #f "error" "no audio output here"))
+  (defun audio-tone-stop (key) (dict "ok" #t))
+  (defun room-roster (h)
+    (list (dict "pid" "b" "video_off" "0") (dict "pid" "c" "video_off" "0")
+          (dict "pid" "d" "video_off" "0") (dict "pid" "me" "video_off" "0")))
+
+windows:
+  - include: call_window
+    args: { id: call, title: Call }
+
+on_tick: |
+  (if (state-exists "call.state") #f
+      (call-join "call" "wss://relay.test" "TOKEN"
+                 (dict "media" "audio" "keys" "{\"keys\": []}" "issuer" "https://txwtf.test")))
+  (call-step "call")

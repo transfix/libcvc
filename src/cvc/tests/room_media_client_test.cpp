@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cvc/ariadne/conference/audio_tone.h>
 #include <cvc/ariadne/conference/room_media.h>
 #include <cvc/ariadne/conference/room_net.h>
 #include <cvc/ariadne/stream/stream.h>
@@ -580,6 +581,126 @@ TEST(MediaOutput, AnAppHasOneUnlessItsHostInstalledAnother) {
   auto mine = std::make_shared<cf::media_output>(kRate, 1);
   cf::media_output::install(app, mine);
   EXPECT_EQ(cf::media_output::for_app(app), mine);
+}
+
+// audio.out (requires.h): an app has a device only where its host installed one.
+TEST(MediaOutput, AnAppHasADeviceOnlyWhereItsHostInstalledOne) {
+  cvc::app app;
+  EXPECT_FALSE(cf::media_output::app_has_device(app));
+  cf::media_output::for_app(app); // the device-less one (ari in a terminal)
+  EXPECT_FALSE(cf::media_output::app_has_device(app));
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &, std::string &) { return true; };
+  out->set_device(std::move(d));
+  cf::media_output::install(app, out);
+  EXPECT_TRUE(cf::media_output::app_has_device(app));
+}
+
+// A call's ring (audio_tone.h): its cadence is on and off, ramped, and nothing in its off part.
+TEST(AudioTone, ItsCadenceIsOnThenSilent) {
+  cf::tone_spec spec;
+  spec.hz = {400.0};
+  spec.amp = 0.5;
+  spec.on_s = 0.1;
+  spec.off_s = 0.2;
+  const int rate = 8000;
+  std::vector<float> s(static_cast<std::size_t>(rate) * 6 / 10); // two cycles
+  cf::render_tone(spec, rate, 1, 0, s.size(), s.data());
+  float on_peak = 0.0f, off_peak = 0.0f;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const bool on = std::fmod(static_cast<double>(i) / rate, 0.3) < 0.1;
+    float &peak = on ? on_peak : off_peak;
+    peak = std::max(peak, std::fabs(s[i]));
+  }
+  EXPECT_NEAR(on_peak, 0.5f, 0.01f);
+  EXPECT_LT(off_peak, 1e-6f) << "silent off (a rounding at its edge aside)";
+  EXPECT_LT(std::fabs(s[0]), 0.01f) << "it ramps in";
+  std::vector<float> two(4);
+  cf::render_tone(spec, rate, 2, 100, 2, two.data());
+  EXPECT_EQ(two[0], two[1]) << "every channel the same";
+}
+
+// The ring plays through the app's one output, topped up just ahead of now as it is called each
+// frame, and stops at once; with no device it says so and plays nothing.
+TEST(AudioTone, ItPlaysThroughTheMixerAndStops) {
+  cvc::app app;
+  std::string why;
+  cf::tone_spec spec;
+  EXPECT_FALSE(cf::feed_tone(app, "ring", spec, 10.0, why)) << "no device (ari)";
+  EXPECT_EQ(why, "no audio output here");
+  EXPECT_TRUE(cf::media_output::for_app(app)->mixer().peers().empty());
+
+  cvc::app with;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &period, std::string &name) {
+    period = 0.01;
+    name = "fake";
+    return true;
+  };
+  out->set_device(std::move(d));
+  cf::media_output::install(with, out);
+  ASSERT_TRUE(cf::feed_tone(with, "ring", spec, 10.0, why)) << why;
+  EXPECT_NEAR(out->mixer().buffered_s("tone/ring"), 0.12, 0.001) << "just ahead of now";
+  ASSERT_TRUE(cf::feed_tone(with, "ring", spec, 10.05, why));
+  EXPECT_NEAR(out->mixer().buffered_s("tone/ring"), 0.17, 0.001)
+      << "no one pulled: it grows by the time";
+  EXPECT_TRUE(cf::feed_tone(with, "ring", spec, 10.05, why));
+  EXPECT_NEAR(out->mixer().buffered_s("tone/ring"), 0.17, 0.001) << "the same time adds nothing";
+  cf::stop_tone(with, "ring");
+  EXPECT_TRUE(out->mixer().peers().empty()) << "it leaves the mix at once";
+  cf::stop_tone(with, "ring"); // twice is nothing
+}
+
+// A document can't grow the app's tones, or the mixer, without bound: a KEY is at most 64 bytes,
+// and at most 4 tones play at once; one already playing always tops up, and one stopped frees its
+// place.
+TEST(AudioTone, ItsKeysAreShortAndFewPlayAtOnce) {
+  EXPECT_EQ(cf::tone_key_problem("call-ring"), "");
+  EXPECT_EQ(cf::tone_key_problem(std::string(cf::kToneKeyMax, 'k')), "");
+  EXPECT_EQ(cf::tone_key_problem(std::string(cf::kToneKeyMax + 1, 'k')), "KEY is at most 64 bytes");
+  EXPECT_EQ(cf::tone_key_problem(""), "KEY is empty");
+
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &, std::string &) { return true; };
+  out->set_device(std::move(d));
+  cf::media_output::install(app, out);
+  cf::tone_spec spec;
+  std::string why;
+  for (std::size_t i = 0; i < cf::kTonesMax; ++i)
+    ASSERT_TRUE(cf::feed_tone(app, "t" + std::to_string(i), spec, 10.0, why)) << why;
+  EXPECT_FALSE(cf::feed_tone(app, "one more", spec, 10.0, why));
+  EXPECT_EQ(why, "too many tones playing");
+  EXPECT_EQ(out->mixer().peers().size(), cf::kTonesMax) << "the fifth went nowhere";
+  EXPECT_TRUE(cf::feed_tone(app, "t0", spec, 10.05, why)) << "one playing tops up";
+  cf::stop_tone(app, "t0");
+  EXPECT_TRUE(cf::feed_tone(app, "one more", spec, 10.1, why)) << "a stopped one frees its place";
+}
+
+// The tones are the app's, and a document that closed leaves its own behind: a tone not fed for a
+// second gives up its place (it ran dry long before), out of the registry and the mix.
+TEST(AudioTone, AToneNotFedForASecondGivesUpItsPlace) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &, std::string &) { return true; };
+  out->set_device(std::move(d));
+  cf::media_output::install(app, out);
+  cf::tone_spec spec;
+  std::string why;
+  for (std::size_t i = 0; i < cf::kTonesMax; ++i)
+    ASSERT_TRUE(cf::feed_tone(app, "t" + std::to_string(i), spec, 10.0, why)) << why;
+  EXPECT_FALSE(cf::feed_tone(app, "late", spec, 10.5, why)) << "all four fed within the second";
+  ASSERT_TRUE(cf::feed_tone(app, "t0", spec, 11.0, why)) << why;
+  ASSERT_TRUE(cf::feed_tone(app, "late", spec, 11.2, why)) << why;
+  EXPECT_EQ(cf::tones_playing(app), 2u) << "t0, fed at 11.0, and the new one";
+  std::vector<std::string> peers = out->mixer().peers();
+  std::sort(peers.begin(), peers.end());
+  EXPECT_EQ(peers, (std::vector<std::string>{"tone/late", "tone/t0"}))
+      << "the three stale ones left the mix";
 }
 
 TEST(MediaOutput, OpensItsDeviceOnceAndClosesItBeforeItsMixer) {

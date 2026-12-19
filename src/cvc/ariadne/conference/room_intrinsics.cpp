@@ -17,6 +17,7 @@
 #include <cstdlib>                                // strtod (room-set-intent numeric args)
 #include <ctime>                                  // a chat message's local clock time
 #include <cvc/ariadne/ariadne.h>                  // register_action_intrinsics
+#include <cvc/ariadne/conference/audio_tone.h>    // audio-tone
 #include <cvc/ariadne/conference/relay_links.h>   // a run-time link's handle: its room and pid
 #include <cvc/ariadne/conference/relay_session.h> // ... and its shard, for chat to send through
 #include <cvc/ariadne/conference/room_avatar.h>   // room-avatar-options / room-set-avatar
@@ -726,6 +727,7 @@ std::uint64_t room_bridge_rev(cvc::app &app, const std::string &room_id) {
 void register_room_intrinsics(cvc::app &app) {
   register_room_call_intrinsics(app);   // room-call (room_calls.h): a host that joined a relay
   register_room_stream_intrinsics(app); // room-stream-* (room_streams.h): the same
+  register_audio_tone_intrinsics(app);  // audio-tone (audio_tone.h): a call's ring
   auto provider = [&app](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
     se::document_scope *doc = ictx.document; // per-document owner; null on the init: lane
     const std::string scope = ictx.root_path; // a run-time link is its opener's (relay_links.h)

@@ -444,6 +444,13 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/media_images.ari" ${_backend}
                 "banner ready avatar ready gone failed" 130 "background ready▀")
       set_tests_properties(ari_run_media_images_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # A call's window in a terminal (components/call.ari, ARIADNE_CALLS.md §5): no audio here, so
+      # it shows who is in the call, who talks and the safety code on demand, and hangs up.
+      add_test(NAME ari_run_call_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/call_tmux_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/call_terminal.ari" ${_backend}
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+      set_tests_properties(ari_run_call_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
       # Cards from the component library (§6.5): an avatar, a byline, a picture and a failed one.
       add_test(NAME ari_run_media_card_${_backend}
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/media_in_tmux_test.sh" $<TARGET_FILE:ari>
