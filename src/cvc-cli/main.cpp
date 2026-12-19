@@ -3349,9 +3349,10 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "how the script is written: sexp or clew (docs/CLEW.md); by default a file named *.clew "
       "is clew and anything else s-expressions")(
       "print", po::value<std::string>(),
-      "write the script's forms to stdout as sexp or clew (docs/CLEW.md), instead of running it; "
-      "comments are not kept")("width", po::value<std::size_t>()->default_value(96),
-                               "with --print: the columns a line may take before a list breaks");
+      "write the script to stdout as sexp or clew (docs/CLEW.md), instead of running it, with "
+      "its comments where they were")(
+      "width", po::value<std::size_t>()->default_value(96),
+      "with --print: the columns a line may take before a list breaks");
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
@@ -3399,9 +3400,7 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     cvc::state_exec::print_options popts;
     popts.dialect = dialect_named("--print", vm["print"].as<std::string>());
     popts.width = vm["width"].as<std::size_t>();
-    cvc::state_exec::parse_options read;
-    read.dialect = dialect;
-    std::cout << cvc::state_exec::print_script(cvc::state_exec::parse_all(script, read), popts);
+    std::cout << cvc::state_exec::convert_source(script, dialect, popts);
     return 0;
   }
 
