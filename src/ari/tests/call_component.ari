@@ -28,13 +28,19 @@ functions: |
     (state-set "fake.closed" h)
     (state-set (str-concat "relays." h ".state") "closed")
     #t)
-  ; the call's members, fake.roster: pid:video_off, comma-separated (you included)
+  ; the call's members, fake.roster: pid:video_off, comma-separated (you included); a pid in
+  ; fake.talking (comma-separated) talks by its roster entry, as the room's voice.talking says
   (defun room-roster (h)
     (set out (list))
+    (set talkers (if (state-exists "fake.talking") (string.split (state-get "fake.talking") ",") (list)))
     (for e (string.split (if (state-exists "fake.roster") (state-get "fake.roster") "") ",")
       (if (= e "") #f
-        (append out (dict "pid" (nth (string.split e ":") 0) "name" "Mallory"
-                          "video_off" (nth (string.split e ":") 1)))))
+        (begin
+          (set pid (nth (string.split e ":") 0))
+          (set talks "0")
+          (for t2 talkers (if (= t2 pid) (set talks "1") #f))
+          (append out (dict "pid" pid "name" "Mallory" "video_off" (nth (string.split e ":") 1)
+                            "talking" talks)))))
     out)
   ; ari has no media verbs: call.ari calls them only where it sends media (it doesn't here, with
   ; no audio output), so these stand in for the load's scan
@@ -148,10 +154,14 @@ tests:
     (assert (= (fake-tile 3 "name") "") "never a name it did not verify")
     (assert (= (fake-tile 3 "note") "not verified: its call token: exp has passed") (fake-tile 3 "note"))
     (assert (= (fake-tile 3 "cam") "") "nor its camera")
-  a_member_with_no_media_talks_by_the_room: |
-    (state-set "/conf.rooms.call-c1.participants.b.voice.talking" "1")
+  a_member_with_no_media_talks_by_its_roster_entry: |
+    (state-set "fake.talking" "b")
     (call-step "call")
-    (assert (= (fake-tile 1 "talking") "1") "media.<pid>.talking unset: the room's voice.talking")
+    (assert (= (fake-tile 1 "talking") "1") "media.<pid>.talking unset: the roster's talking")
+  and_not_once_it_stops: |
+    (state-set "fake.talking" "")
+    (call-step "call")
+    (assert (= (fake-tile 1 "talking") "0") "and not, once it stops")
   five_are_laid_out_three_by_two: |
     (state-set "fake.roster" "b:0,c:0,d:0,e:0,me:0")
     (call-step "call")

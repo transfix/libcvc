@@ -631,9 +631,10 @@ Decided 2026-12-18, from the plan the spec writer reviewed:
   under them). A member's name comes only from its verified call token (`call.members.<pid>.name`),
   never from the relay's roster. A present member that doesn't verify shows "not verified: <why>",
   and no camera. A tile shows the member's camera while it sends one, and otherwise the name. The
-  name is green, with "talking" beside it, while the member talks (`media.<pid>.talking`, or the
-  room's `voice.talking` where the link has no media). That is text, not a `status_dot`, which only
-  cvcGL hosts register, so `ari` would warn at load.
+  name is green, with "talking" beside it, while the member talks (`media.<pid>.talking`, or,
+  where the link has no media, its `room-roster` entry's `talking`, the room's `voice.talking`; a
+  program can't read the room's tree itself, which is outside its document's subtree). That is
+  text, not a `status_dot`, which only cvcGL hosts register, so `ari` would warn at load.
   - The layouts are 1, 2 side by side, 2×2, 3×2 and 4×2, each a fixed grid chosen by `ID.layout`.
     `call_tile` is the tile, a unit that isn't a window, included with `i: "{i}"` from the repeat.
   - `call-step` runs every tick inside `on_tick`'s step budget (5,000 by default,

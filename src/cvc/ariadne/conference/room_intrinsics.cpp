@@ -832,8 +832,13 @@ void register_room_intrinsics(cvc::app &app) {
             // the size the relay sends it video at ("" = not adapted yet).
             bool video_off = false;
             read_participant_video_off(app, room_id, p.pid, video_off);
+            // Whether it talks, as its own client measures its mic (voice.talking): a document
+            // can't read the room's tree, which is outside its subtree, so the roster brings it.
+            bool talking = false;
+            read_participant_voice(app, room_id, p.pid, talking);
             list.push_back(se::make_dict({
                 {"video_off", se::value_t(std::string(video_off ? "1" : "0"))},
+                {"talking", se::value_t(std::string(talking ? "1" : "0"))},
                 {"video", se::value_t(read_relay_video_rung(app, room_id, p.pid))},
                 {"pid", se::value_t(p.pid)},
                 {"name", se::value_t(p.name)},

@@ -409,8 +409,8 @@ functions: |
         (state-set (str-concat at "cam") cam)
         (state-set (str-concat at "talking") talk))))
   ; The tiles: you, then the others in the roster's (pid) order, at most 8. A member talks by its
-  ; voice on the link, or, where the link has no media (a host without audio), by the room's
-  ; voice.talking. This runs every tick, inside on_tick's step budget, so it is inline, not in
+  ; voice on the link, or, where the link has no media (a host without audio), by its roster
+  ; entry's talking (the room's voice.talking; a program can't read the room's tree itself). This runs every tick, inside on_tick's step budget, so it is inline, not in
   ; helpers, and in a call of more than 4 it looks again at two tiles a tick, in turn (each every
   ; fourth tick), and at once at a tile whose member changed.
   (defun call-tiles-step (id)
@@ -421,31 +421,17 @@ functions: |
     (call-set id "turn" (str (+ turn 1)))
     (set base (str-concat "relays." h "."))
     (set self (call-val (str-concat base "pid")))
-    (set voices (str-concat "/conf.rooms." (call-val (str-concat base "room")) ".participants."))
     (set tiles (str-concat id ".tile."))
+    (set mine "0") ; your roster entry's talking, for a link with no media (the loop finds it)
     (set n 0)
     (set total 0)
     (if (= self "") #f
       (begin
-        ; yours: on its turn, at once when you mute or turn your camera (ID.mine)
-        (if (or every (= turn 0) (= (call-get id "mine") "1")
-                (!= (state-get (str-concat tiles "0.pid")) self))
-            (begin
-              (call-set id "mine" "0")
-              (set note (if (= (call-get id "sends") "0") "this device sends no audio or video"
-                            (if (= (call-get id "mic_on") "0") "muted" "")))
-              (set cam (if (= (call-get id "cam_on") "1") (call-get id "cam") ""))
-              (set tk (str-concat base "media." self ".talking"))
-              (set talk (if (= (if (state-exists tk) (state-get tk)
-                                   (state-get (str-concat voices self ".voice.talking"))) "1") "1" "0"))
-              (call-tile (str-concat tiles "0.") (str-concat self "|You|" note "|" cam "|" talk)
-                         self "You" note cam talk))
-            #f)
         (set n 1)
         (set total 1)
         (for p roster
           (set pid (str-concat (get-attr p "pid")))
-          (if (= pid self) #f
+          (if (= pid self) (set mine (get-attr p "talking"))
             (begin
               (set total (+ total 1))
               (set at (str-concat tiles (str n) "."))
@@ -466,12 +452,26 @@ functions: |
                                (state-get ck) ""))
                   (set tk (str-concat base "media." pid ".talking"))
                   (set talk (if (and ok (= (if (state-exists tk) (state-get tk)
-                                               (state-get (str-concat voices pid ".voice.talking")))
+                                               (get-attr p "talking"))
                                            "1"))
                                 "1" "0"))
                   (call-tile at (str-concat pid "|" name "|" note "|" cam "|" talk)
                              pid name note cam talk)
-                  (set n (+ n 1)))))))))
+                  (set n (+ n 1)))))))
+        ; yours: on its turn, at once when you mute or turn your camera (ID.mine)
+        (if (or every (= turn 0) (= (call-get id "mine") "1")
+                (!= (state-get (str-concat tiles "0.pid")) self))
+            (begin
+              (call-set id "mine" "0")
+              (set note (if (= (call-get id "sends") "0") "this device sends no audio or video"
+                            (if (= (call-get id "mic_on") "0") "muted" "")))
+              (set cam (if (= (call-get id "cam_on") "1") (call-get id "cam") ""))
+              (set tk (str-concat base "media." self ".talking"))
+              (set talk (if (= (if (state-exists tk) (state-get tk) mine) "1") "1" "0"))
+              (call-tile (str-concat tiles "0.") (str-concat self "|You|" note "|" cam "|" talk)
+                         self "You" note cam talk))
+            #f)
+        #t))
     (call-set id "n" (str n))
     (call-set id "layout" (if (= n 0) "" (if (<= n 2) (str n) (if (<= n 4) "4" (if (<= n 6) "6" "8")))))
     (call-set id "more" (if (> total 8) (str-concat (str (- total 8)) " more in the call, not shown") "")))

@@ -24,7 +24,6 @@ functions: |
     (state-set "relays.rl1.call.members.c.verified" "1")
     (state-set "relays.rl1.call.members.c.name" "Cy")
     (state-set "relays.rl1.call.members.c.guest" "1")
-    (state-set "relays.rl1.media.c.talking" "1")
     (state-set "relays.rl1.call.members.d.verified" "0")
     (state-set "relays.rl1.call.members.d.why" "its call token: exp has passed")
     "rl1")
@@ -38,9 +37,10 @@ functions: |
   (defun stream-set-muted (&rest a) (dict "ok" #t))
   (defun audio-tone (key opts) (dict "ok" #f "error" "no audio output here"))
   (defun audio-tone-stop (key) (dict "ok" #t))
+  ; ari has no media here: who talks comes from the roster (Cy does)
   (defun room-roster (h)
-    (list (dict "pid" "b" "video_off" "0") (dict "pid" "c" "video_off" "0")
-          (dict "pid" "d" "video_off" "0") (dict "pid" "me" "video_off" "0")))
+    (list (dict "pid" "b" "video_off" "0" "talking" "0") (dict "pid" "c" "video_off" "0" "talking" "1")
+          (dict "pid" "d" "video_off" "0" "talking" "0") (dict "pid" "me" "video_off" "0" "talking" "0")))
 
 windows:
   - include: call_window
