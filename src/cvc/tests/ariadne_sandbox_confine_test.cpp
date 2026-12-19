@@ -26,6 +26,11 @@
 // cgroup of its own there, whose memory.max is its limit; a host without one skips those checks,
 // saying why.
 //
+// On macOS (SH17e-4) a confined process runs under its sandbox profile, which the same probes
+// show, and the launcher's footprint watch holds its memory limit. Its death with the shell rests
+// on its pipe's end of file, so each launcher records its children, and the next launcher to start
+// kills what a shell that is gone left running.
+//
 // On a platform SH17e does not confine yet, its processes are not confined() and the probes are
 // skipped.
 
@@ -41,6 +46,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <thread>
@@ -63,6 +69,10 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
+#endif
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <sys/proc_info.h>
 #endif
 #endif
 
@@ -235,6 +245,34 @@ std::string cgroup_file(const std::string &cgroup, const char *name) {
 }
 #endif
 
+#if defined(__APPLE__)
+// SH17e-4 when a process started, in microseconds since 1970, as a launcher's record has it; 0 for
+// none.
+std::uint64_t started_at(long long pid) {
+  proc_bsdinfo bi{};
+  if (proc_pidinfo(static_cast<pid_t>(pid), PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) !=
+      static_cast<int>(sizeof(bi)))
+    return 0;
+  return static_cast<std::uint64_t>(bi.pbi_start_tvsec) * 1000000u +
+         static_cast<std::uint64_t>(bi.pbi_start_tvusec);
+}
+
+// The launchers' records in `dir`.
+std::vector<fs::path> records_in(const fs::path &dir) {
+  std::vector<fs::path> out;
+  std::error_code ec;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    if (it->path().extension() == ".pids")
+      out.push_back(it->path());
+  return out;
+}
+
+std::string read_all(const fs::path &file) {
+  std::ifstream in(file);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+#endif
+
 } // namespace
 
 // 4.7: where SH17e confines its processes, one the shell starts is confined once it runs; with
@@ -258,7 +296,9 @@ void refused_what_the_sandbox_forbids(bool namespaces) {
   ASSERT_TRUE(in.running()) << in.p->reason();
   ASSERT_TRUE(in.p->confined());
   std::printf("SH17e its files are confined by %s\n",
-              says_landlock(*in.p) ? "Landlock" : "the platform (Linux: an empty root)");
+              says_landlock(*in.p)
+                  ? "Landlock"
+                  : "the platform (Linux: an empty root; macOS: its sandbox profile)");
   const std::string file = in.probe("file", users.file.string());
   EXPECT_TRUE(starts_with(file, "denied")) << "reading the user's file: " << file;
   const std::string write = in.probe("write", users.dir.string());
@@ -383,7 +423,8 @@ TEST(SandboxConfine, ACallFromAnotherArchitectureEndsAConfinedProcess) {
 
 // 4.7, 4.8 the OS's limit: its cap plus its base, past which an allocation fails and it stops, "out
 // of memory": on Windows the job's port says so and the shell kills it; on Linux (RLIMIT_DATA) its
-// new_handler exits with the code the shell reads as that.
+// new_handler exits with the code the shell reads as that; on macOS (SH17e-4) the launcher's
+// footprint watch kills it (the probe holds what it allocated a second, as a program would).
 TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
   if (!ca::sandbox_processes_confined())
     GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
@@ -404,6 +445,9 @@ TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
   // SH17e-3: in its cgroup the kernel killed it at memory.max, and memory.events said so.
   if (!in.p->cgroup().empty())
     EXPECT_TRUE(starts_with(in.p->reason(), "killed: out of memory (past its ")) << in.p->reason();
+#elif defined(__APPLE__)
+  // SH17e-4: the footprint watch read it past its limit, and the launcher killed it.
+  EXPECT_TRUE(starts_with(in.p->reason(), "killed: out of memory (past its ")) << in.p->reason();
 #endif
 }
 
@@ -477,6 +521,50 @@ TEST(SandboxConfine, AProcessWithoutACgroupSaysWhy) {
   EXPECT_EQ(why, "SandboxOptions::cgroup is off");
 #else
   EXPECT_EQ(why, "this platform has none");
+#endif
+}
+
+// 4.2, 5.1 SH17e-4: on macOS a process dies with the shell only by its pipe's end of file, which a
+// compromised one can ignore. Each launcher records its children's pids and start times, and the
+// next launcher to start kills those a shell that is gone left running. A record named for this
+// test's pid with another start time stands for a shell that is gone (its pid since given to
+// another process): the process it names is killed at the next launcher's first start and the
+// record removed, while the running launchers' records stay, and each goes with its launcher.
+TEST(SandboxConfine, WhatAShellThatIsGoneLeftRunningIsKilledAtTheNextStart) {
+#if !defined(__APPLE__)
+  GTEST_SKIP() << "the record is macOS's: Windows's job and Linux's PR_SET_PDEATHSIG end the "
+                  "processes with the shell";
+#else
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  cvc_test::TempPath dir{"sh17e_records"};
+  ca::SandboxOptions o = options(true);
+  o.records = dir;
+  {
+    ca::SandboxLauncher left(o);
+    const auto orphan = left.start("orphan");
+    ASSERT_TRUE(orphan && orphan->wait(ca::SandboxState::running, 60.0))
+        << (orphan ? orphan->reason() : "");
+    const long long pid = orphan->os_pid();
+    const std::uint64_t started = started_at(pid);
+    ASSERT_NE(started, 0u);
+    const std::string line = std::to_string(pid) + " " + std::to_string(started);
+    const std::vector<fs::path> own = records_in(dir);
+    ASSERT_EQ(own.size(), 1u) << "its launcher's record";
+    EXPECT_TRUE(contains(read_all(own[0]), line)) << read_all(own[0]);
+    const fs::path gone = dir / (std::to_string(my_pid()) + "-1-gone.pids");
+    std::ofstream(gone) << line << '\n';
+    {
+      ca::SandboxLauncher next(o);
+      const auto p = next.start("next");
+      ASSERT_TRUE(p && p->wait(ca::SandboxState::running, 60.0)) << (p ? p->reason() : "");
+      ASSERT_TRUE(orphan->wait(ca::SandboxState::stopped, 30.0)) << "the next launcher kills it";
+      EXPECT_TRUE(contains(orphan->reason(), "signal 9, SIGKILL")) << orphan->reason();
+      EXPECT_FALSE(fs::exists(gone)) << "its record is removed";
+      EXPECT_EQ(records_in(dir).size(), 2u) << "the running launchers' own stay";
+    }
+  }
+  EXPECT_TRUE(records_in(dir).empty()) << "each launcher's record goes with it";
 #endif
 }
 
