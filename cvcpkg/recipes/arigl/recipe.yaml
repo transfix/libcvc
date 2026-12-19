@@ -59,6 +59,14 @@ depends:
     - name: vtk
     - name: imgui-w32
     - name: sdl3
+    # ari-media's bin/ari-sandbox-media (docs/roadmap/ARIADNE_SHELL_SH17.md SH17d-7b): arigl
+    # registers cvcMedia's player, so its shell starts that process for an application that runs
+    # in a process of its own, finding it beside the libcvc library; without it the
+    # application's videos fail, saying its process plays no media. ari-media is the one package
+    # that ships it (two packages with the same file would collide in a prefix), and it adds
+    # nothing else to arigl's closure: libcvc, sdl3 and ffmpeg-lgpl (cvcgl's) are already in it.
+    - name: ari-media
+      version: "==4.0.20"
   host_tools:
     - cmake
     - ninja
