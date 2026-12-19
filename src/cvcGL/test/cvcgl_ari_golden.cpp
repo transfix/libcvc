@@ -113,6 +113,9 @@ struct PointerStep {
 struct GoldenCase {
   const char *name;
   std::vector<PointerStep> pointer;
+  // Another document's golden this one draws (and is never written over from it): the same
+  // documents drawn another way, which must not change a pixel.
+  const char *picture = nullptr;
 };
 const GoldenCase kCases[] = {
     // Click "File" on the menu bar: the dropdown opens on the press and stays open.
@@ -126,6 +129,11 @@ const GoldenCase kCases[] = {
     // Right-click the card (button 1, ImGui's right): its menu opens on the release and stays open.
     {"context_menu",
      {{1, 60.0f, 109.0f, -1, false}, {2, 60.0f, 109.0f, 1, true}, {3, 60.0f, 109.0f, 1, false}}},
+    // SH17d-8 (ARIADNE_SHELL_SH17.md 4.6): the same two applications, each in a process of its own
+    // (processes: own), where their scenes' sources are read and their data decoded; the shell
+    // draws them as it does when they run in its own process.
+    {"scene_windows_own", {}, "scene_windows"},
+    {"main_view_own", {}, "main_view"},
 };
 
 const GoldenCase *findCase(const std::string &name) {
@@ -326,6 +334,35 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 #endif
     rt.step(kDt);
   }
+  // A mounted application that runs in a process of its own (SH17) opens when its process answers,
+  // some frames after the load: step on until each mount is open or refused. A document
+  // whose mounts run in its own process takes no frames here; the ceiling is a hang guard.
+  {
+    cvc::ariadne::Runtime &shell = rt.app_runtime().runtime();
+    const auto opening = [&] {
+      for (const cvc::ariadne::Runtime::MountState &m : shell.mounts())
+        if (!m.mounted && m.refused.empty())
+          return true;
+      return false;
+    };
+    const auto start = std::chrono::steady_clock::now();
+    int openFrames = 0;
+    while (opening() && std::chrono::steady_clock::now() - start < std::chrono::seconds(60)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      rt.step(kDt);
+      ++openFrames;
+    }
+    // Its scene is realized from the frame after it opened: the frames a load has, again.
+    if (openFrames > 0)
+      for (int f = 0; f < frames; ++f, ++openFrames)
+        rt.step(kDt);
+    check(!opening(), name + ": its mounted applications have opened",
+          std::to_string(openFrames) + " frames more");
+    if (gc && gc->picture)
+      for (const cvc::ariadne::Runtime::MountState &m : shell.mounts())
+        check(shell.sandbox_process(m.scope) != nullptr,
+              name + ": " + m.as + " runs in a process of its own");
+  }
   // A picture still loading (an image:, a menu item's icon, fetched on the app's pool) changes the
   // frame when it lands: step on until none is (Runtime::media_stale). A document with none takes
   // no frames here; the ceiling is a hang guard.
@@ -475,10 +512,15 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 
   // Which golden, and how strictly.
   const std::string variant = goldenVariant();
-  const fs::path reference = goldenDir / (name + ".png");
-  const fs::path platform = goldenDir / (name + "." + variant + ".png");
+  const std::string picture = gc && gc->picture ? gc->picture : name;
+  const fs::path reference = goldenDir / (picture + ".png");
+  const fs::path platform = goldenDir / (picture + "." + variant + ".png");
   fs::path golden = reference;
   const Tolerance tol = kTolerance;
+  if (update && picture != name) {
+    std::printf("  draws %s's golden, which it does not write\n", picture.c_str());
+    update = false;
+  }
   if (update) {
     if (!variant.empty()) {
       golden = platform;
