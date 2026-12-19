@@ -381,7 +381,7 @@ bool glob_match(std::string_view glob, std::string_view path);
 /// The area `relative` belongs to (its index in `cb.areas`), or -1.
 int code_base_area(const code_base &cb, std::string_view relative);
 /// Each area's files under `root`, relative to it and '/'-separated, sorted: `extension`'s files
-/// (".ari", or ".sx" for state_exec scripts) found by walking `root`, each in the area
+/// (".ari", or ".sx" and ".clew" for state_exec scripts) found by walking `root`, each in the area
 /// code_base_area gives it.
 std::vector<std::vector<std::string>> code_base_files(const code_base &cb, const std::string &root,
                                                       const std::string &extension = ".ari");
