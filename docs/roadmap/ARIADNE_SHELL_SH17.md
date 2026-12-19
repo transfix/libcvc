@@ -3061,10 +3061,22 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
 - **Its cgroup.** Each confined process gets a child cgroup of the scope, `p<slot>-<n>`, with:
   - `memory.swap.max` 0;
   - `memory.oom.group` 1, so the kernel kills its namespace's init with its child;
-  - `pids.max` from `SandboxOptions::tasks`, 1024 by default: its threads, since its filter lets
-    it start no process;
-  - `cpu.max` from `SandboxOptions::cpus`; by default all of the machine's CPUs but one, at least
-    one.
+  - `pids.max` from `SandboxOptions::tasks`, 1024 by default;
+  - `cpu.max` from `SandboxOptions::cpus`, by default all of the machine's CPUs but one; on a
+    one-CPU machine, the whole CPU.
+- **The chosen values** (coordinator, 2026-12-19; Joe can say no). 4.7 names the limits but no
+  values.
+  - 1024 tasks. Its filter lets the process start no process, so every task in its cgroup is its
+    namespace's init, the process, or one of its threads. The limit is meant to sit far above what
+    a program's threads reach in use. A program that makes threads without end stops there, long
+    before the user's limit or the kernel's (`threads-max`), which would stop the shell and the
+    user's other processes too.
+  - All CPUs but one. A busy application cannot take all of the machine's time: one CPU's worth is
+    always left for the shell's frame and the rest of the desktop, the OS cap 4.8 puts behind the
+    budget. Each process has its own cap, so two busy applications together can still fill the
+    machine; the cap holds back one runaway, not all of them. A one-CPU machine has no CPU to
+    leave, so the cap is the whole CPU, in effect none, and the scheduler's fairness between the
+    shell and the process is all that is left.
 - **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
   pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
   - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
