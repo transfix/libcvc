@@ -46,6 +46,22 @@ bool have_media_decoder() {
 
 #if CVC_MEDIA_FFMPEG
 namespace {
+void quiet_ffmpeg();
+} // namespace
+#endif
+
+void warm_up_media_decoder() {
+#if CVC_MEDIA_FFMPEG
+  // One call into each library loads it (delay-loaded on Windows, src/cvcMedia/CMakeLists.txt).
+  volatile unsigned v = avformat_version() ^ avcodec_version() ^ avutil_version() ^
+                        swresample_version() ^ swscale_version();
+  (void)v;
+  quiet_ffmpeg();
+#endif
+}
+
+#if CVC_MEDIA_FFMPEG
+namespace {
 
 std::string av_error(int err) {
   char buf[AV_ERROR_MAX_STRING_SIZE] = {0};

@@ -146,13 +146,14 @@ endif()
 # players, which decode a sandboxed application's video: and audio: media for the shell to present.
 # The same program as src/ari-sandbox's, with the decoder (cvcMediaDecode: FFmpeg, no SDL3); a
 # shell with a player starts it in place of ari-sandbox where it is installed beside it. On Windows
-# FFmpeg is delay-loaded, as libcvc's own (src/cvc/CMakeLists.txt): loaded at a player's first
-# decode, never at start, so a process that plays nothing loads no FFmpeg, nor what it imports.
+# FFmpeg is delay-loaded, as libcvc's own (src/cvc/CMakeLists.txt), and loaded in the process's
+# warm-up (cvc::media::warm_up_media_decoder): once it is confined (SH17e) it can load no library.
 # Built in-tree beside ari-sandbox, or standalone from src/ari against an installed libcvc that has
 # ari-sandbox (the ari-media recipe, ARI_WITH_SANDBOX_MEDIA), which installs it in the component
-# CVC_MEDIA_SANDBOX_COMPONENT names.
+# CVC_MEDIA_SANDBOX_COMPONENT names. confine.cpp (SH17e, its side of the OS sandbox) uses system
+# headers alone and nothing of libcvc's, so it builds standalone too.
 if(_cvcmedia_decode AND _ffmpeg_libs AND (TARGET ari-sandbox OR CVC_MEDIA_SANDBOX_COMPONENT))
-  add_executable(ari-sandbox-media ../ari-sandbox/main.cpp)
+  add_executable(ari-sandbox-media ../ari-sandbox/main.cpp ../ari-sandbox/confine.cpp)
   target_compile_features(ari-sandbox-media PRIVATE cxx_std_20)
   target_compile_definitions(ari-sandbox-media PRIVATE CVC_SANDBOX_MEDIA=1)
   cvc_set_install_rpath(ari-sandbox-media bin)

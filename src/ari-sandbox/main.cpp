@@ -41,9 +41,13 @@
 // the shell sends each program it would start as a start, with its scope's description and its
 // functions first, and each frame a tick; every host verb is a call to the shell. A reader thread
 // reads the pipe; the main thread feeds what it read to the transport, runs the programs a slice
-// at a time, and sleeps until input arrives or its scheduler's next timer is due. It is not
-// confined yet (SH17e): SandboxProcess::confined() is false, so the shell badges its application
-// "not isolated".
+// at a time, and sleeps until input arrives or its scheduler's next timer is due.
+//
+// SH17e: the OS confines it (4.7; confine.h, and the shell's side in sandbox_confine.h). It loads
+// everything it needs before it is confined (its warm-up), then drops what the warm-up ran with
+// (on Windows the token its first thread impersonated) before its Hello; the shell checks the
+// rest from outside at that Hello. ACV-5's coverage shard, which a confined process cannot write,
+// goes to the shell as a coverage message, which the shell writes.
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello
@@ -54,6 +58,7 @@
 //   --test-refuse-adopt            answer each moved family (SH17f's adopt) refused
 //   --test-ignore-adopt            never answer a moved family (the shell rolls back after 5 s)
 //   --test-slow-adopt MS           wait MS before restoring a moved family (a slow restore)
+//   --test-keep-token              (SH17e) keep the warm-up's token: the shell's check refuses it
 // and its players' feed is a scripted one (SH17d-7b), whose bytes are its script: "test-feed" and
 // words key=value: duration (2 s), fps (25), video and audio (1: the media has them), fail (open
 // fails with the rest of the line), big (1: pictures twice the box, which the shell refuses), hang
@@ -70,10 +75,19 @@
 //                                  application's trivial reaction to the shell's write
 //   {k: test.dump, id: I}          reply with every key of its app tree and its value
 //   {k: test.echo, id: I}          reply at once (a call's round trip, the bench)
+//   {k: test.coverage}             send the shell a coverage shard of its making (ACV-5), as
+//                                  measured or not
 //   {k: test.read, id: I, path: P} reply with P's value as a program's read sees it (through
 //                                  links), nil when there is none
 //   {k: test.link, path: P, target: T, writable: W}  make P a transparent link to T in its
 //                                  replica, of its own making (not one the shell sent)
+// and, built with CVC_SH17_PROBES as ari-sandbox-test is (SH17e):
+//   {k: test.probe, id: I, what: W, path: P, port: N, pid: N, mib: N}  try W from inside
+//                                  (confine.h: file, write, socket, process, open_process,
+//                                  clipboard, exec_memory, alloc) and reply with its result:
+//                                  "denied: ..." or "allowed: ..."
+
+#include "confine.h" // SH17e the OS sandbox, its side
 
 #include <atomic>
 #include <chrono>
@@ -308,13 +322,22 @@ private:
 #endif
 
 // What it loads and initialises before it is confined (4.2 step 3): the evaluator, run once with
-// its pids from its range; the C locale; the time zone. Returns the pid the run drew.
+// its pids from its range; the C locale; the time zone; what libraries load on first use
+// (SH17e: the CRT's random source, ari-sandbox-media's FFmpeg, the probes' Winsock). Returns the
+// pid the run drew.
 long long warm_up(long long pid_base) {
   std::locale::global(std::locale::classic());
 #if defined(_WIN32)
   _tzset();
 #else
   tzset();
+#endif
+  ari_sandbox::warm_up_platform();
+#if defined(CVC_SANDBOX_MEDIA)
+  cvc::media::warm_up_media_decoder();
+#endif
+#if defined(CVC_SH17_PROBES)
+  ari_sandbox::warm_up_probes();
 #endif
   se::async_scheduler sched;
   sched.set_pid_source(std::make_shared<std::atomic<int>>(static_cast<int>(pid_base)));
@@ -371,6 +394,7 @@ int main(int argc, char **argv) {
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
   [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false;
   [[maybe_unused]] long slow_adopt_ms = 0;
+  [[maybe_unused]] bool keep_token = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     const bool has = i + 1 < argc;
@@ -407,6 +431,8 @@ int main(int argc, char **argv) {
         ignore_adopt = true;
       else if (a == "--test-slow-adopt" && has)
         slow_adopt_ms = std::stol(argv[++i]);
+      else if (a == "--test-keep-token")
+        keep_token = true;
 #endif
       else {
         usage();
@@ -568,8 +594,14 @@ int main(int argc, char **argv) {
       transport.unregister_shard(replica ? replica->shard.get() : nullptr);
       replica = std::make_unique<Replica>();
       // ACV-5 coverage on (the shell's run passed CVC_ARI_COVERAGE on): the programs it runs are
-      // counted in its app, which writes its shard when the replica goes.
-      ca::enable_exec_coverage_from_env(replica->app);
+      // counted in its app, whose shard goes to the shell when the replica goes (SH17e: a
+      // confined process writes no file; the shell writes it).
+      if (ca::coverage_tables *t = ca::enable_exec_coverage_from_env(replica->app))
+        t->shard_sink = [&transport](const std::string &json) {
+          return transport.send_control(
+              "coverage", ca::encode_sandbox_control(se::make_dict(
+                              {{"k", se::value_t("coverage")}, {"shard", se::value_t(json)}})));
+        };
       ca::bind_exec_coverage(replica->app); // and what its exec scheduler runs (the DSL layer)
       replica->root = root;
       replica->shard = std::make_unique<cvc::state_cluster_shard>(replica->app, ca::kSandboxCluster,
@@ -653,6 +685,19 @@ int main(int argc, char **argv) {
       reply(ca::sandbox_field(msg, "id"), {});
       return true;
     }
+    if (kind == "test.coverage") { // ACV-5 a shard of its making, whether the shell measures or not
+      se::coverage_file f;
+      f.host = "ari-sandbox-test";
+      // A record, and (ACV-8) a test's part of it: the shell writes the shard with its tests.
+      se::coverage_record r;
+      r.key = {"sh17e.ari", 1, 1, "widget", false};
+      r.counts["realized"] = 1;
+      f.layers["runtime"] = {r};
+      f.tests[{"sh17e.ari", "sandboxed"}]["runtime"] = {r};
+      const se::value_t out =
+          se::make_dict({{"k", se::value_t("coverage")}, {"shard", se::value_t(se::to_json(f))}});
+      return transport.send_control("coverage", ca::encode_sandbox_control(out));
+    }
     if (kind == "test.dump") {
       std::vector<se::value_t> rows;
       if (replica) {
@@ -665,6 +710,23 @@ int main(int argc, char **argv) {
       reply(ca::sandbox_field(msg, "id"), {{"rows", se::make_list(std::move(rows))}});
       return true;
     }
+#if defined(CVC_SH17_PROBES)
+    if (kind == "test.probe") { // SH17e what a confined process must be refused, tried from here
+      ari_sandbox::Probe p;
+      p.what = text_of(ca::sandbox_field(msg, "what"));
+      p.path = text_of(ca::sandbox_field(msg, "path"));
+      const auto number = [&](const char *key) {
+        const se::value_t v = ca::sandbox_field(msg, key);
+        const auto *n = std::get_if<std::int64_t>(&v.v);
+        return n ? static_cast<long long>(*n) : 0LL;
+      };
+      p.port = number("port");
+      p.pid = number("pid");
+      p.mib = number("mib");
+      reply(ca::sandbox_field(msg, "id"), {{"result", se::value_t(ari_sandbox::probe(p))}});
+      return true;
+    }
+#endif
     if (kind == "test.tamper") { // its readers' buffers, forged before they are offered
       const std::string how = text_of(ca::sandbox_field(msg, "how"));
       if (how.empty()) {
@@ -753,6 +815,14 @@ int main(int argc, char **argv) {
   hello.app = app;
   hello.pid_base = pid_base;
   hello.warm_pid = warm_pid;
+  // SH17e (4.2 step 4): its warm-up is over, everything it needs is loaded and made; what the
+  // warm-up ran with goes before its Hello, and the shell checks the rest at that Hello.
+  std::string not_confined;
+  if (!keep_token && !ari_sandbox::confine_self(not_confined)) {
+    std::cerr << "ari-sandbox: it could not be confined: " << not_confined << "\n";
+    std::fflush(stderr);
+    std::_Exit(1);
+  }
   if (!transport.send_hello(hello))
     return 1;
   // The reader: what it reads waits in the inbox for the main thread. Its end of file is the
