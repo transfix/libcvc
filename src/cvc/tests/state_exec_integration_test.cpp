@@ -2731,6 +2731,42 @@ TEST_F(SchedulerSettingsTest, AsyncSchedulerEvaluatesAScriptReadInSlices) {
   EXPECT_EQ(std::get<int64_t>(results[pid].v), 42);
 }
 
+// --- execute_options::dialect: a script written in clew (docs/CLEW.md) ---
+
+TEST_F(SchedulerSettingsTest, ASchedulerReadsAScriptInTheDialectItIsGiven) {
+  auto &root = cvc::state::instance(app_ctx);
+  const std::string clew = "defun twice (x)\n  * 2 x\nn <- twice 20\n+ n 2\n";
+  execute_options opts;
+  opts.dialect = text_dialect::clew;
+  // Read at submit and read in slices, by both schedulers.
+  for (const char *step_tokens : {"0", "2"}) {
+    root("state_exec.defaults.parser.step_tokens").value(step_tokens);
+    scheduler sync;
+    sync.set_watch_root(&root);
+    sync.load_settings();
+    const int pid = sync.execute(clew, opts);
+    auto results = sync.run();
+    EXPECT_EQ(std::get<int64_t>(results[pid].v), 42) << "step_tokens " << step_tokens;
+
+    async_scheduler async;
+    async.set_watch_root(&root);
+    const int apid = async.execute(clew, opts);
+    auto aresults = async.sync_run(1000, 1.0);
+    EXPECT_EQ(std::get<int64_t>(aresults[apid].v), 42) << "step_tokens " << step_tokens;
+  }
+  // Without it, the text is s-expressions: `defun` alone is an unbound symbol, an exception the
+  // program doesn't catch.
+  root("state_exec.defaults.parser.step_tokens").value("0");
+  scheduler sexp;
+  sexp.set_watch_root(&root);
+  sexp.load_settings();
+  const int pid = sexp.execute(clew);
+  sexp.run();
+  EXPECT_EQ(sexp.get_process_info(pid)->status, process_status::failed);
+  // A clew error is a parse_error, as a syntax error is.
+  EXPECT_THROW(sexp.execute(std::string("f\n  g\n h\n"), opts), parse_error);
+}
+
 // ===========================================================================
 // §12 message-channel scoping — end-to-end through the scheduler + chroot
 // ===========================================================================

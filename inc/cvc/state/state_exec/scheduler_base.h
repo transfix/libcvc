@@ -76,6 +76,9 @@ struct execute_options {
   /// What the process holds for its life (a spawned child's intrinsics context, td 4.15): freed
   /// with the process object, after its frames.
   std::shared_ptr<void> keep_alive;
+  /// The dialect a script's text is read in (docs/CLEW.md), in place of the scheduler's parser
+  /// settings' (s-expressions). A process started from a value has no text, and ignores it.
+  std::optional<text_dialect> dialect;
   /// The priority floor (docs/STATE_EXEC_LOCKS.md 7.2): how far the process may raise its own
   /// priority. Unset: the submit priority. Given by a host, it clamps under every policy.
   std::optional<int> priority_floor;
