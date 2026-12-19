@@ -1365,7 +1365,7 @@ process has three threads of its own: its reader, its writer and its log.
 | Platform | What is read | Private memory |
 |---|---|---|
 | Windows 11, MSVC Release | `PrivateUsage` | 3.0 MiB |
-| Linux | `Private_Clean` + `Private_Dirty` (`smaps_rollup`) | from CI: `AriSandbox.TheIdleProcesssMemoryIsMeasured` |
+| Linux | `Private_Clean` + `Private_Dirty` (`smaps_rollup`); in its namespaces (SH17e-2), `RssAnon` (5.7) | from CI: `AriSandbox.TheIdleProcesssMemoryIsMeasured` |
 | macOS | `ri_phys_footprint` | from CI: the same test |
 
 The DLLs' and shared libraries' shared pages are not counted. An application's worst case is
@@ -2938,6 +2938,12 @@ false.
   a crash still says *it crashed (signal 11, SIGSEGV)*. At `Hello` the shell finds the running
   process as the init's child (`/proc/<init>/task/<init>/children`, or a scan of `/proc`), and
   `os_pid()` names it from then on. Killing the init kills the namespace.
+- **Its memory reading.** The init forks it once the loader and the static initializers have run,
+  so every page it has not written since is the init's too (copy-on-write) and counts in neither's
+  `Private_Clean` or `Private_Dirty`: read that way, an idle process in CI's Release builds came to
+  0.5 to 0.7 MiB. In its namespaces the shell reads its `RssAnon` (`/proc/<pid>/status`) instead:
+  its anonymous pages, those it shares with its init included. Outside them it reads
+  `smaps_rollup` as 5.1 says.
 - **Confining itself**, at its warm-up's end, in order:
   1. It refuses to go on if its stack is executable: a library without `.note.GNU-stack` makes
      every thread's stack so, which the filter would refuse.

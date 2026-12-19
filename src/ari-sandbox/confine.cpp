@@ -371,11 +371,11 @@ void on_trapped(int, siginfo_t *info, void *context) {
     line[n++] = *c;
   char digits[12];
   int d = 0;
-  unsigned nr = static_cast<unsigned>(info->si_syscall);
+  unsigned v = static_cast<unsigned>(nr);
   do {
-    digits[d++] = static_cast<char>('0' + nr % 10);
-    nr /= 10;
-  } while (nr && d < 11);
+    digits[d++] = static_cast<char>('0' + v % 10);
+    v /= 10;
+  } while (v && d < 11);
   while (d)
     line[n++] = digits[--d];
   for (const char *c = " refused\n"; *c; ++c)
@@ -992,9 +992,9 @@ std::string probe(const Probe &p) {
     const auto word = [](rlim_t v) {
       return v > 0xffffffffu ? std::uint32_t{0xffffffffu} : static_cast<std::uint32_t>(v);
     };
-    auto *limit = static_cast<std::uint32_t *>(low); // i386's struct rlimit
-    limit[0] = word(now.rlim_cur);
-    limit[1] = word(now.rlim_max);
+    auto *rl = static_cast<std::uint32_t *>(low); // i386's struct rlimit
+    rl[0] = word(now.rlim_cur);
+    rl[1] = word(now.rlim_max);
     long r = 75; // i386's setrlimit
     __asm__ volatile("int $0x80"
                      : "+a"(r)

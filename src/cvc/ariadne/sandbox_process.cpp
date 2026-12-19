@@ -828,8 +828,13 @@ std::uint64_t memory_locked(const Proc &p) {
     return any ? kb * 1024 : std::uint64_t{0};
   };
   const std::string at = "/proc/" + std::to_string(p.os_pid) + "/";
-  if (const std::uint64_t b = sum_kb(at + "smaps_rollup", {"Private_Clean:", "Private_Dirty:"}))
-    return b;
+  // In its namespaces (SH17e-2) its init forked it once the loader had run, and shares with it
+  // every page it has not written since (copy-on-write): none of those is private, though only
+  // the two map them. Its anonymous memory, those pages included, is read there instead.
+  if (!p.ns) {
+    if (const std::uint64_t b = sum_kb(at + "smaps_rollup", {"Private_Clean:", "Private_Dirty:"}))
+      return b;
+  }
   return sum_kb(at + "status", {"RssAnon:"});
 #elif defined(__APPLE__)
   rusage_info_v2 ri{};
