@@ -1497,6 +1497,12 @@ so a graphics client never received a published namespace and could not present 
     the origin the program logs.
   - The out-of-scope read is S6's read scope (`echo.private`).
 
+**After S7: the server document's world** (2026-12-19; ARIADNE.md §9.8.12). A program reaches its
+server document's world through `host.entities`, a `pycvc.WorldEntities` that holds the world
+between the relay's steps (ARIADNE_WORLDS.md §18.11). `ServerHarness(document=)` runs that document
+in-process (`pycvc.ServerDocumentRuntime`), and `step_world(n)` steps its world. ctest:
+`arisrvx_entities`.
+
 #### 6.5.9 Operating it
 
 - **Checking before starting.** `arisrvx check main.py` imports the script without serving.
