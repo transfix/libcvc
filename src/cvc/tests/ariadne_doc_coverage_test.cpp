@@ -1047,6 +1047,67 @@ TEST(AriadneDocCoverage, ReportGivesEachTestItsOwnRecord) {
       << rep.summary;
 }
 
+// A program may open with `;` comment lines: it is still a program, listed where its text starts
+// and credited with its own runs. 4.0.19's census left such a program out, so its runs counted for
+// no program (found by the ACV-9 document tests in GRL-SNAM, grl-snam-dbg and cyprty).
+TEST(AriadneDocCoverage, AProgramThatOpensWithACommentIsAProgram) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv9_comment_first");
+  fs::create_directories(dir);
+  write_text(dir / "doc.ari", "meta: { min_libcvc: \"0.0.0\" }\n"
+                              "init: |\n"
+                              "  ; seed it\n"
+                              "  (state-set \"a\" 1)\n"
+                              "tests:\n"
+                              "  plain: |\n"
+                              "    (state-set \"t\" 1)\n"
+                              "  comment_first: |\n"
+                              "    ; the same form, after a comment\n"
+                              "    (state-set \"t\" 1)\n");
+  {
+    cvc::app walker;
+    const doc_census c = census_file(walker, (dir / "doc.ari").string());
+    ASSERT_TRUE(c.error.empty()) << c.error;
+    EXPECT_TRUE(c.unplaced.empty()) << joined(c.unplaced);
+    std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> at; // key path -> text start
+    for (const doc_scalar &s : c.scalars)
+      at[s.key_path] = {s.origin.line, s.origin.column};
+    EXPECT_EQ(at.count("tests.plain"), 1u);
+    EXPECT_EQ(at["init"], std::make_pair(3u, 3u));
+    EXPECT_EQ(at["tests.comment_first"], std::make_pair(9u, 5u));
+  }
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("gate docs *.ari\n", cb));
+  se::coverage_sum sum;
+  {
+    cvc::app app;
+    coverage_tables &cov = enable_exec_coverage(app);
+    const LoadResult r = load_file(app, (dir / "doc.ari").string());
+    ASSERT_TRUE(r.ok) << r.error;
+    ASSERT_EQ(r.tests.size(), 2u);
+    // Each program counted by its own text, as the runtime does (run_init's cov_text, run_program).
+    for (const std::string *text : {&r.init_script, &r.tests[1].second, &r.tests[1].second}) {
+      cov.doc.program_started(*text);
+      cov.doc.program_ended(*text, program_end::ok);
+    }
+    EXPECT_EQ(cov.doc.anonymous(), 0u) << "every program is written somewhere";
+    sum.add(cov.shard());
+  }
+  cvc::app app;
+  report_options o;
+  o.root = dir.string();
+  o.test_name = "t";
+  const coverage_report_result rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 1u) << rep.summary;
+  EXPECT_EQ(rep.files[0].programs, 3u);
+  EXPECT_EQ(rep.files[0].programs_run, 2u);
+  EXPECT_NE(rep.lcov.find("FN:3,init\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:1,init\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:0,tests.plain\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:9,tests.comment_first\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:2,tests.comment_first\n"), std::string::npos) << rep.lcov;
+}
+
 // The loader records weakly canonical paths, so a root named another way (through a link, or by
 // a Windows short name such as a CI runner's C:/Users/RUNNER~1) still holds the files it loaded.
 TEST(AriadneDocCoverage, ReportRootNamedThroughALink) {

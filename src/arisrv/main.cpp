@@ -1314,20 +1314,36 @@ int main(int argc, char **argv) {
              cvc::ariadne::python::ServerLink::Start::waiting) {
       }
     int status = 0;
+    // What fails the check in a document that loads: an init: that failed. Served, that is a
+    // warning and the relay serves the rest; checked, the document does not start as written
+    // (ACV-9: 4.0.19 printed it and exited 0).
+    std::string docProblem;
     if (serverDoc && (!checker.joinable() || !scriptLink.finished())) {
       try {
         for (const std::string &w : serverDoc->load(docPath))
           std::printf("arisrvx check: --doc: %s\n", w.c_str());
+        if (serverDoc->runtime().init_failed())
+          docProblem = "--doc " + docPath + ": its init: failed";
       } catch (const std::exception &e) {
         std::fprintf(stderr, "arisrvx check: --doc: %s\n", e.what());
         status = 1;
       }
     }
+    if (!docProblem.empty())
+      status = 1;
+    std::fflush(stdout);
     int ran = 0;
     if (checker.joinable()) {
-      scriptLink.post("shutdown"); // the program reports, then ends
+      // The program reports, then ends: the document's problem is one of its report's (a str, so
+      // the program needs no pycvc to read it).
+      cvc::ariadne::python::ServerLink::Event shutdown{"shutdown", 0, {}};
+      if (!docProblem.empty())
+        shutdown.value = cvc::state_exec::value_t(docProblem);
+      scriptLink.post(std::move(shutdown));
       checker.join();
       ran = scriptLink.status();
+    } else if (!docProblem.empty()) {
+      std::fprintf(stderr, "arisrvx check: %s\n", docProblem.c_str());
     }
     std::fflush(stdout);
     return status ? status : ran;
