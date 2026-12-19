@@ -247,8 +247,9 @@ float too, and false with NaN)
 **Logic:** `not`, `and`, `or`
 **String:** `str` (convert to string), `str-concat`, `url-encode`, `url-decode`
 **JSON:** `json-parse`, `json-encode` ([below](#json))
-**Code:** `parse` (text to code), `unparse` (code to text that reads back, as s-expressions or
-clew: `(unparse code "clew")`; [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing))
+**Code:** `parse` (text to code; `(parse text "clew")` reads clew, [CLEW.md](CLEW.md)), `unparse`
+(code to text that reads back, as s-expressions or clew: `(unparse code "clew")`;
+[STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing))
 **List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
 **Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`

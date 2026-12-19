@@ -9763,9 +9763,13 @@ while the frame does. A callback may read and write state and queue programs, bu
 frame: `step()`, `run()`, `frame()` or `render()` from inside one raises `RuntimeError`
 (`AriRuntime` refuses it too), and `load()` from inside one waits for the frame to end.
 `close()` waits for the async functions still running, so a long one should watch
-`call.cancelled()`. Python functions are `host_only` host functions (§9.1), so a document that can
-call one never runs on a pool worker: with `ariadne.exec.isolate_documents` on, its group is pumped
-on the frame's thread, where the function takes the GIL back for its call.
+`call.cancelled()`. It then takes everything down, the app last (one passed as `Host(app=...)`
+goes when its caller lets it go), so the app's coverage shard (`CVC_ARI_COVERAGE`, §13) is
+written before `close()` returns, whatever still holds the Host: the functions the document
+called do. A closed Host's state can't be read or written (`RuntimeError`). Python functions are
+`host_only` host functions (§9.1), so a document that can call one never runs on a pool worker:
+with `ariadne.exec.isolate_documents` on, its group is pumped on the frame's thread, where the
+function takes the GIL back for its call.
 
 **Errors.** An exception in an `on()` handler, an `on_frame` hook or a `watch` callback is raised
 from the `step()`/`run()` that ran it. A function's is the document's (above); one it does not
@@ -10497,8 +10501,9 @@ host.run()                          # until SIGTERM; the app's shutdown, then th
   <level>: <message>`, unless the program sets up its own.
 - **`arisrvx check [main.py] [relay flags]`** runs the program without serving, then loads the
   server document (its `python:` block, its `requires:`, which take `python.fastapi` and the like,
-  §9.6, and its `init:`). It reports a missing module, an `--http-listen` with no `app`, and a port
-  that is taken (the relay's and the apps'), and exits 1 on any of them, 2 on a bad flag. It also
+  §9.6, and its `init:`). It reports a missing module, an `--http-listen` with no `app`, a port
+  that is taken (the relay's and the apps'), and a document whose `init:` fails (served, that is a
+  warning, and the relay serves the rest), and exits 1 on any of them, 2 on a bad flag. It also
   names the functions clients may call.
 - **`arisrvx python [args]`** is the embedded interpreter as a plain python3.
 - **Under plain `python`** the same program runs: `pycvc.ariadne` ships with pycvc, `Host` keeps a
@@ -12429,7 +12434,10 @@ step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a documen
 allows, and `0` lifts it. The tests run one at a time, in document order, starting
 after `init:` and the first frame, and each starts once the one before has ended. A test fails
 when it raises an exception it doesn't catch, or is killed (a step or time cap, a syntax error).
-The rest still run. The loader's free-head check (§5.7) covers test programs too.
+The rest still run. The loader's free-head check (§5.7) covers test programs too, in a run of the
+tests (`set_test_run`, which `ari test` and `arigl test` turn on), so a test that calls a function
+the host lacks fails the load. A host that skips the block doesn't check what it calls: `ari
+check` doesn't, nor does a relay serving rules whose tests run in a client.
 
 **`ari test [flags] doc.ari...`.** Runs each document in turn, headless: a fresh app and state
 tree per document, laid out each frame by the FTXUI backend at `--width` x `--height` (100 x 30)

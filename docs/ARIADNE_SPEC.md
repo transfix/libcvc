@@ -11,7 +11,7 @@ contain, and what a reader does with it. It has two halves.
 [ARIADNE.md](ARIADNE.md) is the guide. It explains, shows examples and names the code; it is
 informative. Where it and this file disagree, this file is right and the guide has a defect.
 
-**Status: describes libcvc 4.0.16.** Part 1 covers the document as a whole: its text (§2), its
+**Status: describes libcvc 4.0.21.** Part 1 covers the document as a whole: its text (§2), its
 version gate (§3), loading (§4), starting (§5), frames (§6), programs and state paths (§7), and
 every top-level block (§8). Part 2 covers what the blocks hold: the scene (§9), the widgets (§10)
 and the built-ins a program calls (§11). Where libcvc does not do what this file says, §12 lists
@@ -32,7 +32,7 @@ for, and §10 one for each widget type it has an entry for, and none for any oth
 9. [The scene](#9-the-scene)
 10. [Widgets](#10-widgets)
 11. [Built-ins](#11-built-ins)
-12. [Where libcvc 4.0.16 differs](#12-where-libcvc-4016-differs)
+12. [Where libcvc 4.0.21 differs](#12-where-libcvc-4021-differs)
 13. [Not yet specified](#13-not-yet-specified)
 
 ## 1. Conformance
@@ -878,13 +878,14 @@ focus, any other signal to every application. A document with one passes signals
 **Schema:** `$defs/document/properties/tests`. **When:** load step 10; run only by `ari test`.
 
 `name: program`. A reader that is not testing ignores them, apart from checking them for the
-channels and host functions they use. Under `ari test`, after the first frame, each test runs as
-an action, one after another. `(quit [code])` ends the run with a code from 0 to 255, and the
-first code stands; `(assert …)` fails the test. A document fails its test run on a load warning
-or error, on any warning in a frame, on a failed test, on a non-zero quit or a quit before every
-test has ended, or on a timeout (30 s unless the host says otherwise). A `mounts:` entry's
-`tests:` are kept, and `ari test --mounted` runs the document as the one entry of a shell made
-for the run, its tests in its mount's scope; a `load:` fragment's are ignored. **Guide:** §13.
+channels they use. A test run also checks the functions they call (§11.9), so a test that calls one
+the host lacks fails the run with that load warning. Under `ari test`, after the first frame, each
+test runs as an action, one after another. `(quit [code])` ends the run with a code from 0 to 255,
+and the first code stands; `(assert …)` fails the test. A document fails its test run on a load
+warning or error, on any warning in a frame, on a failed test, on a non-zero quit or a quit before
+every test has ended, or on a timeout (30 s unless the host says otherwise). A `mounts:` entry's
+`tests:` are kept, and `ari test --mounted` runs the document as the one entry of a shell made for
+the run, its tests in its mount's scope; a `load:` fragment's are ignored. **Guide:** §13.
 
 ### 8.4 The user interface
 
@@ -3768,7 +3769,7 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(parse text)` | DSL `text` as code: one form as it is, several (or none) in a `begin` |
+| `(parse text [dialect])` | DSL `text` as code: one form as it is, several (or none) in a `begin`. `text` is s-expressions, or clew with `"clew"` ([CLEW.md](CLEW.md)) |
 | `(unparse code [dialect [width]])` | `code` as DSL text that `parse` reads back as it: s-expressions, or clew with `"clew"`, lines of `width` columns (96) |
 
 - With `eval`, `parse` runs text: `(eval (parse "(+ 1 2)"))` is 3. It runs nothing itself, and a
@@ -4808,20 +4809,44 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
 A name is tried as a grant token, then as a capability token, then as a function, then as a
 widget type.
 
-At load (§5.1), a required entry the host lacks refuses, and an optional one warns. The reader
-also scans the document's programs for the functions they call, and warns once for each name the
-host lacks that `requires:` does not list. The scan skips special forms, quoted data, names the
-program binds itself and the scope's `functions:`. It cannot see a name built at run time or
-passed to `apply`, so it only warns; `requires:` is the authoritative list. A call behind a
-`(has? …)` guard is still scanned, so a document lists that name as `optional: true`.
+At load (§5.1), a required entry the host lacks refuses, and an optional one warns. The reader also
+scans the document's programs for the functions they call (its `tests:` only in a test run, §8.3),
+and warns once for each name the host lacks that `requires:` does not list. The scan skips special
+forms, quoted data, names the program binds itself and the scope's `functions:`. It cannot see a
+name built at run time or passed to `apply`, so it only warns; `requires:` is the authoritative
+list. A call behind a `(has? …)` guard is still scanned, so a document lists that name as
+`optional: true`.
 
 **Guide:** §5.7.
 
-## 12. Where libcvc 4.0.16 differs
+## 12. Where libcvc 4.0.21 differs
 
 None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
 libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 
-None. A part of a document found unspecified later is listed here until it is specified.
+A document can use these parts of libcvc 4.0.21, which this file does not specify yet. The guide
+and the design documents named describe them.
+
+- **Calls on relay links** ([ARIADNE_CALLS.md](roadmap/ARIADNE_CALLS.md) §2 to §5):
+  - the verbs `relay-open`, `relay-close`, `relay-device-key` and `device-sign-challenge`, and the
+    end-to-end encryption of a call's media (guide §9.8.10);
+  - the `link` option of `stream-capture-camera`, `stream-capture-audio` and `stream-set-muted`,
+    and `link:` and `peer:` on `type: stream_view` (guide §9.8.11);
+  - `audio-tone` and `audio-tone-stop`, and the setting `ariadne.limits.audio_tones` that caps
+    them (ARIADNE_CALLS.md §5.1);
+  - a relay's call rooms, `arisrv --call-keys` (guide §9.8.9).
+- **Byte streams between participants:** the `room-stream-*` verbs (guide §10.9), and a relay
+  program's `host.stream_admit` and `host.stream_closed` hooks (guide §9.8.8).
+- **The molecule verbs.** Of the `mol.*` verbs the GL hosts register
+  (`install_molecule_intrinsics`), §11.7 lists only `mol.hls`. It does not list `mol.info`,
+  `mol.populate`, `mol.surface`, `mol.ses`, `mol.skin`, `mol.blur`, `mol.colored-blur`,
+  `mol.torsions`, `mol.view`, or the docking verbs `mol.dock-input`, `mol.dock-params`,
+  `mol.dock-read`, `mol.dock-read-input`, `mol.dock-pose`, `mol.dock-poses`, `mol.dock-results`,
+  `mol.apply-pose` and `mol.pose-rmsd` (guide §5.4).
+- **A scene in a process of its own** (§4.4): its files are parsed in that process, and one that
+  cannot be parsed there is not drawn; its procedural nodes' parameters have caps, and a node past
+  one as written is not built (guide §6.8).
+
+A part of a document found unspecified later is listed here until it is specified.
