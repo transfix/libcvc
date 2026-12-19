@@ -11,6 +11,7 @@
 // (audio-tone KEY [OPTS]) and (audio-tone-stop KEY): see audio_tone.h.
 
 #include <algorithm>
+#include <charconv> // from_chars: ariadne.limits.audio_tones
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <cvc/ariadne/conference/room_media.h> // media_output
 #include <cvc/core/app.h>
 #include <cvc/media/voice_mixer.h>
+#include <cvc/state/state.h>
 #include <cvc/state/state_exec/builtins.h>   // register_fn
 #include <cvc/state/state_exec/exceptions.h> // dsl_error
 #include <cvc/state/state_exec/intrinsics.h>
@@ -137,6 +139,25 @@ tone_spec parse_opts(std::span<const se::value_t> args) {
   return spec;
 }
 
+// The tones an app plays at once: the tree setting ariadne.limits.audio_tones, 1 to
+// kTonesSettingMax (anything else, 0 and unreadable values included, keeps kTonesMax), read on
+// every new tone, as the action caps are. It is app-wide, outside
+// any document's prefix: the host sets it, or the parent document's state: block (a leading / is
+// the app root there), and a mounted document, whose seeds and writes stay in its own subtree,
+// can't raise it. There is no "no limit": dead tones are reaped as a new one starts, but a
+// bounded registry is what keeps a runaway document from growing the mixer.
+std::size_t tones_max(cvc::app &app) {
+  cvc::state *node = app.root().findDescendant("ariadne.limits.audio_tones");
+  if (!node)
+    return kTonesMax;
+  const std::string v = node->value();
+  std::size_t n = 0;
+  const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+  if (v.empty() || ec != std::errc() || end != v.data() + v.size() || n < 1 || n > kTonesSettingMax)
+    return kTonesMax;
+  return n;
+}
+
 double steady_s() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -187,9 +208,10 @@ bool feed_tone(cvc::app &app, const std::string &key, const tone_spec &spec, dou
   tone_registry &reg = app.slot<tone_registry>();
   std::lock_guard<std::mutex> lk(reg.mu);
   cvc::voice_mixer &mixer = out->mixer();
-  if (!reg.tones.count(key) && reg.tones.size() >= kTonesMax) {
-    // A tone not fed for a second gives up its place: the registry is the app's, and a document
-    // that closed (a mounted application's) leaves its tones behind.
+  if (!reg.tones.count(key)) {
+    // A new tone: first every tone not fed for a second gives up its place (the registry is the
+    // app's, and a document that closed, a mounted application's, leaves its tones behind), so
+    // no cap holds dead ones; then the cap.
     for (auto i = reg.tones.begin(); i != reg.tones.end();)
       if (i->second.fed_s < now_s - kStaleS) {
         mixer.remove(mixer_key(i->first));
@@ -197,7 +219,7 @@ bool feed_tone(cvc::app &app, const std::string &key, const tone_spec &spec, dou
       } else {
         ++i;
       }
-    if (reg.tones.size() >= kTonesMax) {
+    if (reg.tones.size() >= tones_max(app)) {
       why = "too many tones playing";
       return false;
     }
