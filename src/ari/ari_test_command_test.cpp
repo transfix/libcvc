@@ -66,6 +66,27 @@ TEST(AriQuit, CheckAndSnapshotExitWithTheCode) {
   EXPECT_EQ(ari("info --json").status, 0); // info registers (quit) too and still exits 0
 }
 
+// An init: that fails fails `ari check`, as it does `arisrvx check --doc`: the document does not
+// start as written (ACV-9: 4.0.19 printed the error and exited 0). One that quit with a code first
+// keeps that code.
+TEST(AriQuit, CheckFailsADocumentWhoseInitFailed) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path bad = dir.write("bad.ari", doc("init: (assert (= 1 2) \"no seed\")\n"));
+  const AriRun c = ari("check " + quoted(bad));
+  EXPECT_EQ(c.status, 1) << c.output;
+  EXPECT_TRUE(has(c, "init: script failed: AssertionError: assertion failed: no seed")) << c.output;
+  EXPECT_TRUE(has(c, "ari check: " + bad.string() + ": its init: failed")) << c.output;
+  const fs::path quit = dir.write("quit.ari", doc("init: |\n"
+                                                  "  (quit 4)\n"
+                                                  "  (assert (= 1 2) \"after the quit\")\n"));
+  EXPECT_EQ(ari("check " + quoted(quit)).status, 4);
+  const fs::path good = dir.write("good.ari", doc("init: (state-set \"x\" \"1\")\n"));
+  const AriRun g = ari("check " + quoted(good));
+  EXPECT_EQ(g.status, 0) << g.output;
+  EXPECT_FALSE(has(g, "its init: failed")) << g.output;
+}
+
 TEST(AriTest, PassingDocumentsAndTheSummary) {
   REQUIRE_ARI();
   TempDir dir;

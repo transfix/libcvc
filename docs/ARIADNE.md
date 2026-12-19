@@ -12396,7 +12396,10 @@ commands exit with that code. The first request's code stands, a later `(quit)` 
 it, and the program that called it keeps running to its end. A code that is not an integer is a
 `TypeError`, and one outside 0..255 a `ValueError`; neither closes anything. A menu item's
 `on: quit` is the same request with code 0. `(quit 3)` in `init:` makes `ari check` exit 3,
-since `check` runs `init:`. `snapshot` stops at the frame in which the document quit.
+since `check` runs `init:`. An `init:` that fails (an uncaught error, or a cap it ran into)
+makes `ari check` and `arigl check` exit 1, or with its `(quit code)` if it quit with one first,
+and say `its init: failed` after the error, as `arisrvx check --doc` does: the document does not
+start as written. `snapshot` stops at the frame in which the document quit.
 
 **`(assert cond [message [data]])`.** A state_exec builtin, in every lane that has the builtins
 (not the read lane's reduced environment). It returns nil when `cond` is truthy and otherwise
