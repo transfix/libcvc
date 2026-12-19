@@ -143,6 +143,8 @@ std::filesystem::path sandbox_binary(std::string_view name = "ari-sandbox");
 
 enum class SandboxState { starting, running, stopped };
 const char *sandbox_state_name(SandboxState s);
+// The reason a process whose Hello names another build (or protocol) stops with.
+inline constexpr const char *kSandboxAnotherBuild = "ari-sandbox is from another build";
 
 struct SandboxHello {
   long long protocol = 0;
@@ -156,6 +158,12 @@ struct SandboxHello {
 struct SandboxOptions {
   std::filesystem::path binary;        // empty: sandbox_binary()
   std::vector<std::string> extra_args; // after its own (a test build's hooks)
+  // SH17d a binary to start in `binary`'s place, with `fallback_args` in place of `extra_args`,
+  // once one of its processes started from `binary` stopped as from another build and the shell
+  // asked it to fall back (SandboxLauncher::fall_back): from then on every start is this one's.
+  // Empty: none, and such a process only stops.
+  std::filesystem::path fallback;
+  std::vector<std::string> fallback_args;
   double hello_timeout = 15.0;         // seconds from its start to its Hello
   double ping_interval = 1.0;
   double hang_after = 5.0; // no pong for this long while pings were sent: not responding
@@ -196,6 +204,8 @@ public:
   bool responding() const;
   SandboxHello hello() const; // once running
   long long os_pid() const;   // 0 until it is started
+  // SH17d the binary it was started from: its launcher's, or its fallback's.
+  std::filesystem::path binary() const;
   // Whether the OS confines it (4.7: SH17e's token, job and mitigations, seccomp with namespaces or
   // Landlock, the profile, pledge or Capsicum), checked by the shell at its Hello, so final once it
   // is running. True on Windows (SH17e-1), but for ari-sandbox-media, which goes without the win32k
@@ -277,6 +287,11 @@ public:
   // 0 to kSandboxSlotsMax; a lower limit stops none of those running.
   void set_max_processes(int n);
   const SandboxOptions &options() const;
+  // SH17d `p`, one of its processes, stopped as from another build (kSandboxAnotherBuild) and was
+  // started from its binary, not its fallback: from now on it starts its fallback
+  // (SandboxOptions::fallback), when it has one. True when it has one: what it starts next is not
+  // what `p` was started from, so `p`'s start is worth trying once more. Any thread.
+  bool fall_back(const SandboxProcess &p);
 
   struct Impl;
 
