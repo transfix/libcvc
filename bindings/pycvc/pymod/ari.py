@@ -694,6 +694,8 @@ class Host:
     # ── data in ──────────────────────────────────────────────────────────────────────────────────
 
     def _path(self, key: str) -> str:
+        if self.app is None:  # close() let the app, and its state, go
+            raise RuntimeError("Host: closed")
         if not key:
             raise ValueError("pycvc.ari: the key is empty")
         return key[1:] if key.startswith("/") else f"{self.prefix}.{key}"
@@ -1113,7 +1115,10 @@ class Host:
 
     def close(self) -> None:
         """Close the document and the window: wait for async functions still running, then take
-        everything down in order. Idempotent. Not from inside a frame."""
+        everything down in order, the app last (an app passed to ``Host(app=...)`` goes when its
+        caller lets it go). The app's coverage shard (``CVC_ARI_COVERAGE``) is written as it goes,
+        so it is there when close() returns, whatever still holds the Host. A closed Host's state
+        can't be read or written. Idempotent. Not from inside a frame."""
         if self._closed:
             return
         if self._in_frame:
@@ -1145,6 +1150,11 @@ class Host:
                 self.view.close()
                 self.view = None
             self.scene = None
+            # The app last. The functions the document called hold this Host (_guard_function),
+            # and the app's programs hold them, so an app kept here would live as long as anything
+            # holds the Host, and its coverage shard, written as it goes, with it: a process's last
+            # document lost its shard (ACV-9).
+            self.app = None
 
     def __enter__(self):
         return self
