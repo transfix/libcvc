@@ -766,6 +766,41 @@ TEST(StreamScoping, RegistryKeyIsCanonicalScopedPath) {
   EXPECT_EQ(cvc::ariadne::stream::stream::registry_key("doc.a", "cam0"), "doc.a.streams.cam0");
 }
 
+// ARIADNE_SHELL_SH17.md SH17d-7c: a stream opened at or under a scope its app's registry marks as a
+// sandbox process's keeps no descriptor, its token installed all the same; the innermost marked
+// scope is the one named, and another app's registry has none of them. Unmarked, the next stream
+// there keeps one again. pool_bytes is what open sizes its pool to.
+TEST(StreamScoping, AProcessScopesStreamsKeepNoDescriptor) {
+  cvc::app app, other;
+  stream_registry &reg = stream_registry::for_app(app);
+  reg.set_process_scope("ui.apps.boxed", true);
+  EXPECT_EQ(reg.process_scope_of("ui.apps.boxed"), "ui.apps.boxed");
+  EXPECT_EQ(reg.process_scope_of("ui.apps.boxed.includes.inner"), "ui.apps.boxed");
+  EXPECT_EQ(reg.process_scope_of("ui.apps.boxedx"), "");
+  EXPECT_EQ(reg.process_scope_of("ui.apps"), "");
+  reg.set_process_scope("ui.apps.boxed.includes.inner", true);
+  EXPECT_EQ(reg.process_scope_of("ui.apps.boxed.includes.inner.x"), "ui.apps.boxed.includes.inner");
+  EXPECT_EQ(stream_registry::for_app(other).process_scope_of("ui.apps.boxed"), "");
+
+  stream_params p;
+  p.id = "cam";
+  p.root_path = "ui.apps.boxed.includes.inner";
+  p.format = rgba(4, 2);
+  auto s = stream::open(app, p);
+  ASSERT_TRUE(s);
+  EXPECT_EQ(reg.lookup(s->token()), &s->channel()) << "its token is installed";
+  EXPECT_EQ(cvc::state::instance(app).findDescendant(s->token()), nullptr) << "no descriptor";
+  s->close();
+
+  reg.set_process_scope("ui.apps.boxed.includes.inner", false);
+  reg.set_process_scope("ui.apps.boxed", false);
+  EXPECT_EQ(reg.process_scope_of("ui.apps.boxed.includes.inner"), "");
+  auto again = stream::open(app, p);
+  ASSERT_TRUE(again);
+  EXPECT_EQ(cvc::state::instance(app)(again->token()).value(), "live");
+  EXPECT_EQ(stream::pool_bytes(p), 4u * 2u * 4u * (1u * (3u + 1u) + 2u));
+}
+
 TEST(StreamScoping, SameIdDifferentScopesDoNotCollideAndAreIsolated) {
   cvc::app app;
   stream_params pa;

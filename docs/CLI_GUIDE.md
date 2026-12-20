@@ -492,6 +492,20 @@ EOF
 cvc exec -f pipeline.sx          # → 78.53975
 ```
 
+A `.clew` file is read as clew, the DSL written with lines and indented blocks
+([CLEW.md](CLEW.md)). `--dialect sexp|clew` says how any script is written, `-e` included.
+`--print sexp|clew` writes a script's forms in either spelling instead of running it.
+
+```bash
+cat > pipeline.clew << 'EOF'
+let ((pi 3.14159) (r 5))
+  * pi r r
+EOF
+cvc exec -f pipeline.clew                    # → 78.53975
+cvc exec --dialect clew -e '+ 1 2 3'         # → 6
+cvc exec --print sexp -f pipeline.clew       # (let ((pi 3.14159) (r 5)) (* pi r r))
+```
+
 ### Resource Limits
 
 ```bash
@@ -504,6 +518,22 @@ cvc exec -e '(+ 1 2)' --max-time 5.0
 # Name the process (for ps output)
 cvc exec -e '(+ 1 2)' --name my-computation
 ```
+
+### Coverage
+
+```bash
+# Count which forms, decision arms and functions a script ran: one shard per run
+cvc exec -f pipeline.sx --coverage cov/
+CVC_ARI_COVERAGE=cov/ cvc exec -f pipeline.sx    # the same, from the environment
+
+# Add the shards up over a code base, scripts never run included at 0 % (.sx and .clew)
+echo 'gate scripts scripts/**/*.sx' > code_base.txt
+cvc coverage report --code-base code_base.txt --shards cov/ --lcov cov.info --summary cov.md
+```
+
+The shards are the `ari-coverage/1` files Ariadne's hosts write, and `cvc coverage report` is
+`ari coverage report`; [ARIADNE.md](ARIADNE.md) ("Document coverage") has the format and the
+report's rules.
 
 ### Process Listing
 

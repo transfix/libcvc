@@ -10,7 +10,10 @@ continuous pool (attached groups pumped whenever they have work, the split kerne
 long-step monitor), is on master (transfix/libcvc#1404); S2b, the router and process control
 across groups (channel homes, one ordered ingress, the pid directory, published info, the owner
 rule and `pool.kill_owner`), is on master (#1524); S2c (priority across groups, merged `ps` and
-`inspect`, the weights, the coordinator) is not. Section 9.2 records the S2 decisions. Stage 3
+`inspect`, the home's `msg-pending` count, the weights, the workers' class and the coordinator on
+the pool) is built in `perf/threaded-s2c`, and 4.4's weights, 4.5's priority and reads across
+groups, 4.12's coordinator, 4.13's two keys and 4.19's Stage 2 describe it as built, naming
+functions. Section 9.2 records the S2 decisions. Stage 3
 ships in four parts (`threaded-impl/S3.md`, S3-Q1, which records its decisions S3-Q1 to S3-Q16):
 S3a, the move core (the isolation walk, a live process's detach and its insert at its pid's place,
 posted processes, the `move` control and the owner gate), is on master (transfix/libcvc#1679), and
@@ -658,17 +661,23 @@ like `exec_scheduler()`, 4.12):
   fewer workers than CPUs never uses it. `cpu_set::performance` takes the highest efficiency class
   only; with `cpu_set::all`, P-core workers take groups from the front of the LPT list and E-core
   workers from the back (4.4).
-- **Thread class** (declared in `pool_options::worker_class` and `exec_group::options` for the
-  locks track's L4 and Stage 2; not applied in Stage 1). `pool_options::worker_class`
-  (`background`, `utility` or `normal`; default `normal`, never above) sets each worker's OS
-  priority through `set_current_thread_class`
-  ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 7.6). It is best effort, and every result is
-  logged. A group's `thread_class` applies while that group is pumped; a worker switches only when
-  the class changes. On Linux an unprivileged thread cannot raise its nice value back, so a shared
-  worker is demoted for a group only when raising back is known to work (`CAP_SYS_NICE`, or
-  `RLIMIT_NICE` allowing 0); otherwise per-group classes apply only to dedicated workers, and groups
-  with a lower class are pinned to workers already at that class. On macOS, `utility` and
-  `background` steer workers to E-cores, against Q8. No DSL intrinsic reaches it.
+- **Thread class** (`pool_options::worker_class`, built in S2c; `exec_group::options::thread_class`
+  is declared for the locks track's L4 and still not applied, S2-Q13). `pool_options::worker_class`
+  (`background`, `utility` or `normal`; default `normal`, never above; the tree's
+  `state_exec.worker_class`, 4.13) sets each worker's OS priority through
+  `set_current_thread_class` ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 7.6), once, as the
+  worker starts and after the process class (`detail::apply_process_class_here`), so it is the
+  class the workers run at. The calling thread keeps its own: the pool never changes a host's
+  class. It is best effort: the constructor waits for every worker to report, then notes once (in
+  `take_notes`, which `app::exec_pool` logs) that the workers run at the class, or on how many of
+  them the OS refused it; `normal` changes and notes nothing. Per-group classes are not built
+  (S2-Q13): a group's `thread_class` would apply while that group is pumped, and a worker would
+  switch only when the class changes. On Linux an unprivileged thread cannot raise its nice value
+  back, so a shared worker would be demoted for a group only when raising back is known to work
+  (`CAP_SYS_NICE`, or `RLIMIT_NICE` allowing 0); otherwise per-group classes would apply only to
+  dedicated workers, and groups with a lower class would be pinned to workers already at that
+  class. On macOS, `utility` and `background` steer workers to E-cores, against Q8. No DSL
+  intrinsic reaches it.
 - **Lifetime.** Workers never start or stop per task. `~exec_pool` stops them after their current
   pumps; the pool owns no group (4.17).
 
@@ -697,7 +706,7 @@ like `exec_scheduler()`, 4.12):
 | A host's group | a C++ host: `exec_group(options)`, pumped by `app.exec_pool().pump_all(...)`, or registered as a frame group (`app::register_frame_group`) for `exec_pump_frame` (Stage 1a), or attached (`exec_pool::attach`, S2a) | as its options say |
 | An `ExecPool` group | `pycvc.ExecPool` (Stage 1a): one per pooled `Exec`, owned by it | `any` |
 | A document group | an Ariadne `Runtime` whose document `ariadne.exec.isolate_documents` isolates (Stage 1b, 4.12), registered as a frame group | `host` when the document's env holds a `host_only` native or its host declared a thread-affine prefix at, above or under its prefix (4.8); else `any` |
-| A job group | `exec_coordinator::submit_local` with a pool attached (Stage 2, S2c) | `any` |
+| A job group | an `exec_coordinator` with a pool attached (`attach_pool`; Stage 2, built in S2c; 4.12): k shared job groups in a spawn set (`drive::attached`) under the owner `coordinator:<node_id>`, made at the attach, and a group of its own for a job submitted with `job_group::own`, destroyed once the job ended and was reaped | `any` |
 | A spawn group | a host's spawn set (`cvc::spawn_set`, `inc/cvc/core/spawn_set.h`; Stage 3, built in S3b, S3-Q3; 4.12), where its owner's `spawn-isolated` children run: all its groups made at once when the host opts in (Ariadne's `ariadne.exec.spawn_groups: k` for an isolated `any` document, pycvc's `ExecPool(spawn_groups=k)` per pooled `Exec`, a C++ embedder's own set; `groups` 0 is the pool's threads, at least 1), each named `<owner>.spawn.<i>`, with the owner's tag, no prefix and `island` false (4.6), driven as the host drives its own groups (`frame`, `listed` or `attached`), and destroyed by the set; the pool owns none | `any` |
 | An action group | an Ariadne `Runtime` whose isolated `any` document has `ariadne.exec.parallel_actions: k` (Stage 3, built in S3d; 4.12): k of them, made beside the document group in `ensure_placement` and retired with it, each with the Runtime's owner, no prefix and `island` false (4.6), registered as a frame group | `any` |
 
@@ -1026,10 +1035,10 @@ run queue keys on a process's effective priority (its base, or a lock-inheritanc
 **Stage 1: fork-join across groups** (built in Stage 1a, `exec_pool::pump_all`).
 - **Order.** `pump_all` orders groups longest-last-pump first (LPT), which approximates the
   shortest makespan; groups skipped by the last deadline go first, and ties go by creation order.
-  From S2c, ties go to the group with the better `best_runnable` (4.5), which S2a's pumps publish
-  (`pump_result::best_runnable`) and nothing reads yet. At threads 0, and in deterministic mode,
-  every group is pumped on the caller in
-  creation order (4.14).
+  With `priority_weights` on (S2c, S2-Q13), a tie in the last pump's time goes first to the group
+  with the better `best_runnable` as it last published it (4.5), a group with none runnable last,
+  and only then by creation order; with the weights off the order is Stage 1's. At threads 0, and
+  in deterministic mode, every group is pumped on the caller in creation order (4.14).
 - **Execution.** Workers and the caller take groups from one mutex-guarded list per `pump_all`
   call. The caller pumps the host-affinity groups first, in creation order, and the groups on a
   single-mode lock manager with them (4.13), then helps. The pool's mutex is the handoff edge. A
@@ -1123,15 +1132,18 @@ S2.md section 0 (rows 7-12) records why each was built otherwise, as below.
   with which to starve the busy ones, weights or not. Q is taken about once per pump per worker, so
   per-worker deques with stealing are not needed at group granularity; they stay a later option if
   `mt.groups.flood` shows contention.
-- **Weights ship off** (S2-Q13). `pool_options::priority_weights` is declared and false, and a
-  group's virtual time is its pump time, unweighted. S2c builds the weights: at the end of each
-  pump a group publishes
-  `best_runnable` (`process_table::best_runnable()`, the best effective priority among its ready
-  processes, lock boosts included; S2a copies it into `pump_result`, unused), and under a priority
-  policy its weight is that priority's CFS weight (1024 at 0, about 1.25x per step), so a group
-  holding a -10 process gets about 9x the pump share of a nice-0 group and none starves;
-  round-robin groups keep 1024. They are turned on (`priority_weights`, the tree's
-  `state_exec.groups.priority_weights`) once `prio.groups_weighted` passes (6.3).
+- **Weights ship off** (S2-Q13; built in S2c). With `pool_options::priority_weights` (the tree's
+  `state_exec.groups.priority_weights`, 4.13) a pump advances its group's virtual time by
+  `seconds * 1024 / weight` instead of its seconds. The thread that pumped the group computes the
+  weight right after the pump (`pump_weight`): under a priority policy, the CFS weight
+  (`detail::weight_of`: 1024 at 0, about 1.25x per step) of that pump's own `best_runnable`
+  (`process_table::best_runnable()`, the best effective priority among its ready processes, lock
+  boosts included, as the run loop's end left it), so a group holding a -10 process gets about 9x
+  the pump share of a nice-0 group and none starves. A round-robin group, a failed pump and a pump
+  that left nothing runnable keep 1024. No weight is kept between pumps: the clamp at a wake and the
+  queue's order are in virtual time alone. `priority_weights` is false by default, so a group's
+  virtual time is its pump time, unweighted; turning it on is a one-line change, made once
+  `prio.groups_weighted` passes in a quiet window (6.3).
 - **Locality.** A group a worker's pump wakes (a cross-group message, a lock grant) goes into that
   worker's one-entry `next` slot, Go's `runnext`, so a request-and-reply pair of groups stays on
   one core while the waker is about to go idle. The slot is bypassed after 3 consecutive uses
@@ -1313,7 +1325,10 @@ has `pid` in, through that group's handle.
 - Stage 0 built the scheduler half: `post_control` on both schedulers (`control_cmd` in
   `scheduler_base.h`: `kill`, `pause`, `resume`, `signal`, `set_priority` and `query`, with an
   optional `done(bool)`), which `exec_coordinator`'s bus threads use (4.12). S2b adds the kind
-  `kill_owner` (below).
+  `kill_owner` (below), and S2c `set_priority_as`, a program's checked `set-priority` of a pid in
+  another group (below): `control_cmd::caller`, a `caller_identity` (the caller's pid, owner, uid
+  and floor), says whose change it is, and the target checks it again. The sync scheduler refuses
+  it.
 
 **The owner rule** (built in S2b; S2-Q7, S2-Q8; `scheduler_base::control_as`). It decides what a
 program's `kill`, `pause`, `resume`, `ps` and `inspect` reach. The caller's owner is the owner of
@@ -1336,14 +1351,42 @@ context).
   (S2-Q7); a plain `Exec` and a C++ host's processes have `""` unless the host sets one. Forked and
   spawned children keep their parent's. So one document reaches its own sliced tasks in group 0
   from its isolated group, and one pooled `Exec` reaches none of another's processes.
-- **Not in S2b:** `set-priority` and `get-priority` across groups (checked against the published
-  row on the caller's side and again at the target, with a caller-identity control kind:
-  [`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 7.5), and `ps` and `inspect` merging the
-  owner's rows from other groups' published rows, are S2c's. Until then a program's `ps` sees its
-  own group only, and so did `inspect` until S3b: since S3b (S3-Q4) an owned caller's `inspect` of
-  a pid its table lacks gives the row another group published for a process of its owner, or an
-  ended child's row from its owner's spawn set (4.15). `send-signal` gets no intrinsic (S2-Q8):
-  hosts keep `post_control`'s `signal`.
+- **`ps` and `inspect` across groups** (S2c; S3b for `inspect`). An owned caller's `ps` lists its
+  own group's rows first, the owner's only, in pid order, then the owner's processes in other
+  groups as each group last published them, in pid order (`exec_router::owner_rows`), with the same
+  eight keys (`pid`, `name`, `status`, `priority` (the base), `uid`, `steps`, `scope`, `owner`).
+  `owner_rows` reads each group of `groups_of(owner)` but the caller's, then the list again, and
+  keeps one row per pid the directory still has: the row of the group the directory places it in,
+  else the lowest group id's. So a process mid-move is listed once, a reaped one is gone at once, a
+  moved-away one (Stage M) is not listed, and one moved twice during the call can be missed. A
+  process the directory places in the caller's group that its table lacks yet (moving in) is
+  listed from the group's arriving row. Each call walks the directory's shards twice (`groups_of`,
+  once a pass), with one group too: a cost S2c's review noted (its N-7) and left for now. An
+  unowned caller's `ps` stays local (S2-Q7). Since S3b (S3-Q4) an owned caller's `inspect` of a
+  pid its table lacks gives the row another group published for a process of its owner, or an
+  ended child's row from its owner's spawn set (4.15), with the fields a row has; S2c adds
+  `elapsed_time` (the row's run seconds) and `memory` (the row's; an ended child's is its group's
+  count at its end). Its rule is the owner alone, as `ps`'s is; the priority verbs' adds the uid
+  (below).
+- **Priority across groups** (S2c; S2-Q8; `async_scheduler::set_priority_checked` and
+  `get_priority_as`, LG-4). A pid the caller's table lacks is looked up in the directory, never
+  `home_of`, and is unknown (`#f` for `set-priority`, nil for `get-priority`) when it has no entry,
+  its entry moved away (Stage M; 9.2's D6), its owner is not the caller's, or the caller's
+  owner is `""`. Across groups a caller sees a live process of its own owner and its own uid
+  (`detail::visible_to` on a `caller_identity`); descent by parent pid is followed only within one
+  group's table (9.2's D3). `set-priority` checks the target's published row, when its group
+  has published one: a row the caller does not see gives `#f`, and a raise past the worse of the
+  target's floor and the caller's raises PermissionError at the caller
+  ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 7.2). Otherwise it posts `set_priority_as`
+  through the router and returns `#t` for "requested", as `kill` does. A pid with no row yet (made
+  since its group's last publish) is posted unchecked here; one on its way into the caller's own
+  group is checked against its arriving row, if any, and queues behind its arrival. The target
+  checks the change again against its live table at its next drain; a refusal there is silent and
+  counted in `ingress_stats::priority_refused` (4.17), as is one settled false for a pid that moved
+  away meanwhile (the forwarder does not take the kind). `get-priority` gives `{base effective floor
+  policy}` from the published row, as of its group's last publish, and nil before the first. A
+  sandboxed Ariadne program's priority verbs follow its `kill`'s rule (4.12). `send-signal` gets no
+  intrinsic (S2-Q8): hosts keep `post_control`'s `signal`.
 - So documents stop seeing and killing each other's processes, in group 0 as in groups of their
   own. Within one document nothing is lost (Q5).
 
@@ -1362,20 +1405,37 @@ Ariadne's drain, `cvc::pump_exec_frame`):
   thread shares nothing with the group. It carries `scope` (`process_scope` of the chroot and the
   owner's root, computed when the row is rebuilt) and no chroot or owner root (Joe, 2026-11-23),
   and `name`, so that S2c's merged `ps` rows match a local `(ps)` row field for field. Ended
-  processes not yet reaped have rows, as `ps` lists them.
+  processes not yet reaped have rows, as `ps` lists them. S2c appends the group's policy and
+  `floor_explicit` (whether a host set the floor), which `get-priority` across groups reads, and
+  `gid`, `peak_memory`, `max_memory`, `max_time`, `message_count` and `max_messages`, which a
+  pool-attached coordinator's status broadcast gives its peers (4.12).
 - **When the rows are rebuilt:** when the process table's generation moved (an insert, an erase, a
   status change other than ready and running, a priority change or relevel, a floor set by the
   host), or when a lock hold moved. An uncontended grant or a release changes no status, and the
   lock home's paths are frozen for the locks track's speed work, so the publisher compares each
   holder's holds with its row instead: one walk of the table per publish when nothing else moved.
-  Otherwise steps, run seconds and memory are refreshed in place at most every 100 ms, so status
-  and identity are as of the run loop's end and the counters may lag 100 ms. A row set is built
-  outside the rows' mutex and swapped in under it; one that cannot be built (no memory) leaves the
-  old rows, and the next run loop rebuilds.
+  Otherwise steps, run seconds, memory, `peak_memory` and `message_count` are refreshed in place
+  at most every 100 ms, so status and identity are as of the run loop's end and the counters may
+  lag 100 ms; the gid and the limits are as of the row's last rebuild. A row set is built outside
+  the rows' mutex and swapped in under it; one that cannot be built (no memory) leaves the old
+  rows, and the next run loop rebuilds.
+- **Pending counts** (S2c, MS-11; `async_scheduler::published_pending(key)`, any thread, under the
+  rows' mutex). While the router is on, each change to a key's pending FIFO notes the key and its
+  size (a `#` key never: it is not routed). At the run loop's end `publish_pending` writes the
+  noted keys' counts, a zero erasing; it writes every key's instead when the last publish saw the
+  router off, the router's epoch moved since, or a note found no memory. With the router off it
+  records nothing and drops what it published. Group 0's FIFOs change unrecorded while the router
+  is off, so the registration that turns it on posts group 0 a no-op (a `taken` of no broadcast)
+  when group 0 holds a message or another thread holds its token: an idle group 0 is pumped by
+  nothing else, and that pump's publish takes every key. `pool.kill_owner`'s drain of group 0
+  ends with a run loop (`sync_run_steps(0)`), so it publishes too.
 - **Readers:** `pool.info(pid)` (the directory's group, then that group's row, read under its
   handle; `nullopt` for a pid not in the directory, or not published since its creation), pycvc's
-  `ExecPool.info(pid)`, and in S2c cross-group `ps`, `inspect`, `set-priority`'s check and the
-  ready queue's weights.
+  `ExecPool.info(pid)`, and since S2c cross-group `ps`, `inspect`, `set-priority`'s check and
+  `get-priority`, `msg-pending` of a key homed elsewhere (the counts), a pool-attached
+  coordinator's `ps_all`, `cluster_stats` and broadcasts (4.12), and, with `priority_weights` on,
+  `pump_all`'s tie-break (the summary's `best_runnable`). The weights read no published info: a
+  pump's weight comes from its own `pump_result` (4.4).
 
 **`kill_owner`** (D's graft). Stage 1a built the scheduler's half, which group teardowns and
 Ariadne's rely on: `async_scheduler::kill_owner(owner)` takes the owner's live processes first and
@@ -1552,8 +1612,10 @@ asks whether the key is homed elsewhere (never for a `#` key, never with the rou
 5. **On a timeout, a kill or a reap** of a remote wait, R posts `unsubscribe{key, pid, seq}` to H,
    which drops its record if unused; a used one has a `deliver` in flight, which step 4 returns.
    A process that parks again ends its old wait the same way.
-6. **`msg-pending`** on a key homed elsewhere gives 0 and `pop_pending_message` nothing: the FIFO is
-   at the home, and a receive subscribes there. Reading the home's published count (MS-11) is S2c's.
+6. **`msg-pending`** on a key homed elsewhere gives the count the home last published (S2c, MS-11;
+   4.5's pending counts), read through the home's handle (the scheduler's cache of homes): at most
+   one run loop of the home stale, and 0 once that home is closed. `pop_pending_message` gives
+   nothing: the FIFO is at the home, and a receive subscribes there.
 
 **Broadcast tracking.** A send that a local waiter at H took sends its remote copies with
 `requeue_if_stale` false: a stale one is dropped (`stale_dropped`). One that reached no local waiter
@@ -2542,11 +2604,11 @@ struct pool_options {
   bool deterministic = false;
   double inline_below = 100e-6;             // adaptive helper wake (4.4)
   cpu_set placement = cpu_set::performance;
-  cvc::thread_class worker_class = cvc::thread_class::normal; // L4; not applied in Stage 1
+  cvc::thread_class worker_class = cvc::thread_class::normal; // S2c: each worker, once (4.1)
   // Stage 2 (S2a; S2-Q12, S2-Q13, S2-Q17)
   std::uint64_t pump_steps = 20000;         // one continuous pump's budget (deterministic: steps)
   double pump_seconds = 2e-3;
-  bool priority_weights = false;            // declared off; S2c builds the weights
+  bool priority_weights = false;            // S2c: weighted virtual time, LPT's tie-break (4.4)
   bool force_move = false;                  // as CVC_EXEC_FORCE_MOVE=1, for this pool, both modes
   // Stage 3 (S3c): forced process moves, as CVC_EXEC_FORCE_PROCESS_MOVE=1 (4.13)
   bool force_process_move = false;
@@ -2603,7 +2665,12 @@ Stage 2's `pool_options` add `pump_steps` and `pump_seconds` (20000 steps, 2 ms:
 pump's budget), `priority_weights` (false; 4.4) and `force_move`; this text first called the
 budget `slice_steps` and `slice_seconds`, which name Stage S's runs now (S2.md section 0, row 4;
 S2-Q17). S3c adds `force_process_move`, the forced process moves, apart from `force_move`'s group
-moves (4.13). The pool owns no group: a group's owner destroys it before the pool goes (4.17). A
+moves (4.13). S2c applies `worker_class` and builds the weights, both off by default; only
+`app::exec_pool()` reads their tree keys (4.13), and a pool built with options given
+(`app::exec_pool(opts)`, pycvc's `ExecPool(threads=N)`) takes them as given, with none of the
+tree's merged in. A later call whose options differ from the built pool's in `threads`,
+`placement`, `deterministic`, `inline_below`, `priority_weights` or `worker_class` logs that they
+were not applied. The pool owns no group: a group's owner destroys it before the pool goes (4.17). A
 group whose lock home attached to a single-mode manager is marked caller-only
 (`group_pool_link::caller_only`), and every pool pumps it on the caller of `pump_all` only, as a
 host-affinity group, logging it once per pool (a debug build asserts when a pool with workers is
@@ -3173,13 +3240,19 @@ and 9.1).
   - **Costs:** actions from one frame may run at the same time, so their state writes within a
     frame are in no fixed order (5 item 15); a message an action sends to a document channel
     arrives at the document group's next drain, possibly a frame later, and one between two actions
-    takes two hops; `(msg-pending)` of a document channel gives 0 in an action group; `(ps)` in a
-    resident misses processes in action groups until S2c's merged `ps`
-    (`components/processes.ari`), and `(set-priority)`/`(get-priority)` of a pid in another of the
-    document's groups give `#f`/nil; an idle action group costs one check per frame pump.
+    takes two hops; `(msg-pending)` of a document channel in an action group gives the count the
+    document's group last published, at most one of its pumps stale (S2c, 4.5); `(ps)` in a
+    resident lists the action groups' processes after its own group's, as they last published
+    them (S2c's merged `ps`, `components/dev/processes.ari`), and `(set-priority)` and
+    `(get-priority)` of a pid in another of the document's groups go by the owner and uid rule
+    across groups (S2c, 4.5): `#t` means requested; an idle action group costs one check per frame
+    pump.
   - **Always, whatever the setting** (S3d.2): a sandboxed program's `kill`, `pause` and `resume`
     answer `#f` for a pid its own scheduler does not have (they used to post it to the group the
-    directory had it in for the Runtime's owner, which every action group shares), and a sandboxed
+    directory had it in for the Runtime's owner, which every action group shares), and since S2c
+    its `set-priority` and `get-priority` of such a pid give `#f` and nil, by the same rule
+    (`ProgramHost::confine`), unless a host's `foreign_pid` hook calls it another's; that one, and
+    a pid its scheduler has that is not its own, raise PermissionError for all five; and a sandboxed
     principal's `spawn-isolated` is bound to a refusal (`PermissionError` "spawn-isolated: not
     allowed in a sandbox"), which `has?` does not see, before the intrinsic exists (S3b).
   - This is the first speedup for a single document.
@@ -3239,7 +3312,8 @@ and 9.1).
     message on its way to its parent); `wait_idle()` waits for the spawn groups' hosts; and
     `Runtime::spawn_groups()`, beside `action_groups()`, lists them (it decides nothing).
   - **Costs:** as action groups' (a message from a child to a document channel arrives at the
-    document group's next drain; `(ps)` misses the spawn groups' processes until S2c); k idle
+    document group's next drain; since S2c `(ps)` lists the spawn groups' processes of the
+    document's owner after its own group's, as they last published them); k idle
     spawn groups are pumped every frame, one check each (`mt.ariadne_docs` with
     `CVC_BENCH_SPAWN_GROUPS`, recorded). A sandboxed principal's `spawn-isolated` still raises
     (S3d.2), whatever the setting.
@@ -3464,7 +3538,8 @@ and 9.1).
     env, and the fallback is noted once per scheduler on stderr; so does a pooled `Exec` at
     `spawn_groups=0`, noted once through the app's log.
 
-**exec_coordinator.** Its `sched_` is the sync `scheduler` (`exec_coordinator.h:236`).
+**exec_coordinator.** Its `sched_` is the sync `scheduler`, or, with `attach_pool` (S2c, test-only
+for now), the app's pool runs its jobs (Stage 2, below).
 - **Stage 0 (built).** Every path by which a bus thread reached the scheduler posts instead
   (`scheduler::post_control`), which fixed a race the coordinator had (S0-Q2, S0-Q3):
   - `handle_control`'s pause, resume, kill, send_signal and set_priority
@@ -3497,18 +3572,62 @@ and 9.1).
   by `~scheduler`) does nothing. The token does not wait for an entry already running on another
   thread, so a host destroys the coordinator on its scheduler's thread, or while nothing pumps the
   scheduler. Until Stage M, `migrate`'s kill of the source releases its locks like any kill; Stage M
-  adds the refusal of lock holders (4.20).
-- **Stage 2** (S2c, S2-Q14; not built).
-  - `attach_pool(exec_pool &)` generalizes `attach_scheduler` (`exec_coordinator.cpp:223`).
-  - `submit_local` (`exec_coordinator.cpp:586-615`) places a job in its own job group, or in the
-    least-loaded of k job groups. This is the in-process analogue of its leader forwarding
-    (`539-569`).
-  - The sync-scheduler path stays for the CLI (Q13).
+  adds the refusal of lock holders (4.20). On a pool every one of these calls may come from any
+  thread (Stage 2, below).
+- **Stage 2** (built in S2c, S2c.5; S2-Q14, AR-7). `attach_pool(app, groups)` runs this node's jobs
+  on the app's pool instead of a scheduler. It is test-only for now: the CLI keeps
+  `attach_scheduler`, and the sync-scheduler path is unchanged (Q13).
+  - **The job groups.** A `cvc::spawn_set` (`drive::attached`) of `groups` job groups (0: the
+    pool's threads, at least 1) under the owner `coordinator:<node_id>`, attached on the calling
+    thread, the attaching thread. `set_node_id` comes first, and `attach_pool` before `start()`,
+    which takes a pool in place of a scheduler. It is exclusive with `attach_scheduler` and
+    attached once (`std::logic_error` otherwise), and the app outlives the coordinator, or
+    `detach_pool` comes first.
+  - **Submissions** come from any thread, validated as `submit_local`'s are (the limits,
+    `apply_priority_floor`, `max_processes`). Every job runs under the coordinator's owner,
+    whatever `execute_options::owner` says; the sync path keeps the submitter's. `submit(script,
+    opts, where)` takes a `job_group`: `shared`, the default, places the job in the job group with
+    the fewest live processes (`spawn_set::spawn`); `own` makes a group for it, destroyed once the
+    job ended and was reaped. An own job submitted off the attaching thread, or in pool work, is
+    queued for the next `service_jobs` and answered `{-1, true, "", node}`, as a forwarded one is.
+    A non-leader forwards as before, an own job's submission carrying `own_group`. `max_processes`
+    counts the jobs live in the groups and the own jobs queued or being started; a job that ended
+    and is not reaped yet no longer counts (the sync path counts it until its reap). An expression
+    (`submit(value_t)`) is refused ("expression submission is not supported on a pool-attached
+    coordinator"), counted received and rejected.
+  - **Controls** (`admin_pause`, `admin_resume`, `admin_kill`, a local `admin_set_priority`, and
+    `handle_control`'s commands) are routed through the app's router (`exec_router::post_control`)
+    to the job's group, for a pid the directory gives the coordinator's owner. Any other pid, an
+    Ariadne document's or group 0's included, gives false, where the sync path returns true once
+    posted.
+  - **Observation.** `ps_all`, `cluster_stats`, `emit_heartbeat` and `emit_status_broadcast` read
+    the job groups' published rows (4.5) from any thread, keeping the coordinator's rows the
+    directory still places in each group, by `owner_rows`' rule. A row gives the peers the job's
+    gid and its limits, as of the row's last rebuild, and `peak_memory` and `message_count`,
+    at most 100 ms stale;
+    `total_steps` is cumulative, the reaped jobs' steps included, as the sync path's is.
+  - **Migration** is refused by name until Stage M's PR E (SM2-Q10): `migrate()` fails with
+    "migrate is not supported on a pool-attached coordinator", and an incoming `migrate-request`
+    ingests nothing and is answered with a failed ack carrying that `error`; each counts in
+    `migrations_failed`.
+  - **`service_jobs()`**, on the attaching thread outside a pump of its groups: services the
+    groups (`spawn_set::service`), attaches a failed job group again (counted in
+    `coordinator_stats::job_groups_failed`, appended; what is placed in one whose attach threw is
+    killed until it is attached), starts the queued own jobs, reaps the jobs that ended (under
+    each group's token) and destroys the own groups left with no process. A job's callback that
+    runs in pool work has its own-group submissions queued for the next call.
+  - **`detach_pool()`**, on the attaching thread outside pool work (`service_jobs`, a pool
+    callback, a pump of its groups; `std::logic_error` there, before anything is torn down): waits
+    for the submissions, controls and reads in progress on other threads, kills the jobs, tears
+    the job groups down and drops the queued own jobs. Later calls get "no scheduler attached",
+    false, or nothing listed, so a bus thread needs no `stop()` first. The destructor, on the
+    attaching thread, stops, then detaches the pool; in pool work it aborts.
 - **Cross-node `migrate`.** Today it sends metadata and the target starts `nil`
-  (`exec_coordinator.cpp:809-866`). It can send `encode_process` of a process paused under its
-  group's token, and the target restores it and calls `rebind_natives` (`state_value_codec.h:72-82`).
-  The codec omits the inbox, watches and pending signals (`66-71`); Stage M (4.20) closes those
-  gaps and builds the cross-node move. The in-process move of Stage 3 does not use the codec.
+  (`exec_coordinator::migrate`, `handle_migrate`). It can send `encode_process` of a process paused
+  under its group's token, and the target restores it and calls `rebind_natives`
+  (`state_value_codec.h:72-82`). The codec omits the inbox, watches and pending signals (`66-71`);
+  Stage M (4.20) closes those gaps and builds the cross-node move. The in-process move of Stage 3
+  does not use the codec.
 
 ### 4.13 Configuration and opting in
 
@@ -3516,14 +3635,20 @@ From highest to lowest precedence, following the settings rules of
 [`docs/STATE_EXEC_EXCEPTIONS.md`](STATE_EXEC_EXCEPTIONS.md) 3.8:
 1. the `pool_options` a host passes (`app::exec_pool(opts)`);
 2. the app tree's `state_exec.threads` (a whole number or `auto`; `CVC_EXEC_THREADS` overrides
-   it), `state_exec.cpu_set` (`performance` or `all`) and `state_exec.deterministic` (`true`,
-   `1`, `on` or `yes`; `false`, `0`, `off` or `no`), read through `detail::setting_value`;
-3. the built-in defaults: threads 0, P-cores, not deterministic.
+   it), `state_exec.cpu_set` (`performance` or `all`), `state_exec.deterministic` (`true`,
+   `1`, `on` or `yes`; `false`, `0`, `off` or `no`), and since S2c
+   `state_exec.groups.priority_weights` (read as `deterministic` is; 4.4) and
+   `state_exec.worker_class` (`background`, `utility` or `normal`; 4.1), read through
+   `detail::setting_value` (`pool_options_from_state`);
+3. the built-in defaults: threads 0, P-cores, not deterministic, the weights off, workers at
+   `normal`.
 
-The pool reads them once, when it is built (`app::exec_pool()`, at its first call). An unknown
-value is logged and the default used. Options given once the pool is built are not applied: the
-built pool is kept, and a different request is logged. A built pool's `threads` never changes,
-groups attached or not.
+Only `app::exec_pool()` reads the tree, once, when its first call builds the pool. A pool built
+with options given (`app::exec_pool(opts)`, pycvc's `ExecPool(threads=N)`) takes them as given,
+with none of the tree's merged in. An unknown value is logged and the default used. Options given
+once the pool is built are not applied: the built pool is kept, and a request that differs in
+`threads`, `placement`, `deterministic`, `inline_below`, `priority_weights` or `worker_class` is
+logged. A built pool's `threads` never changes, groups attached or not.
 
 **The long-step monitor's threshold** (S2a.7; S2-Q11, S2-Q17), `state_exec.long_step_ms`: in
 milliseconds, read under each async scheduler's watch root when a run loop starts after a setting
@@ -3535,15 +3660,14 @@ slice settings now reads the tree's settings version once a run loop (R2b's S-m3
 
 **Lock and priority settings** ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md)) follow the same
 precedence: `state_exec.policy` (`round_robin` by default), `state_exec.locks.threading` (`auto`,
-`single`, `shared`), `state_exec.groups.priority_weights` (S2c's; the weights ship off until
-`prio.groups_weighted` passes, S2-Q13, and S2a reads no such setting), `state_exec.worker_class`
-(`normal`, `pool_options::worker_class`), `state_exec.process_class`, and
-`ariadne.exec.lock_timeout` (1.0 s). `auto` makes the app's lock manager `shared` when the build
-has threads and `state_exec.threads` is above 0 (`CVC_EXEC_THREADS` counts here too), or pycvc is
-running the app (`detail::note_threaded_host(app)`, for each app pycvc makes or runs an `Exec`
-on), or this app's `exec_pool(opts)` asked for threads above 0 before anything had made the
-manager (S1-Q1). Both are app-local hints. Their names await approval as Q14's did
-([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 14.2).
+`single`, `shared`), `state_exec.groups.priority_weights` and `state_exec.worker_class` (the pool's,
+above; the weights ship off until `prio.groups_weighted` passes, S2-Q13),
+`state_exec.process_class`, and `ariadne.exec.lock_timeout` (1.0 s). `auto` makes the app's lock
+manager `shared` when the build has threads and `state_exec.threads` is above 0 (`CVC_EXEC_THREADS`
+counts here too), or pycvc is running the app (`detail::note_threaded_host(app)`, for each app pycvc
+makes or runs an `Exec` on), or this app's `exec_pool(opts)` asked for threads above 0 before
+anything had made the manager (S1-Q1). Both are app-local hints. Their names await approval as Q14's
+did ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 14.2).
 
 **One manager, one mode** (S1-Q1). Every group's scheduler attaches to `app::lock_manager()` in
 the manager's own mode (`lock_attach{shared}`), as the app scheduler does: `with-lock` in a group
@@ -4239,6 +4363,11 @@ thread, since the scheduler was made). Each is counted by the group where it hap
 - `destroy_dropped`: messages and router entries no home took: the destructor's plain messages, a
   teardown's messages of keys it did not home, and a forward, bounce or stale copy whose key had no
   home left (group 0 closed, as the app goes).
+- `priority_refused` (S2c, appended last): `set_priority_as` commands the target's check refused
+  (no caller, a pid not in its table or finished, or the change the check refuses: S2-Q8, silent),
+  and one settled false for a pid whose family moved away (Stage M's forwarder does not take the
+  kind). A `set_priority_as` refused before its check (by the destructor, a drain's throw, or a
+  failed requeue or forward) counts in `control_refused`, as any command does.
 
 A posted process (S3a, 4.15) is in none of these counts: each one ends in `move_counters()`, as
 `spawned`, `spawn_refused`, `adopted` or `adopt_killed`. A command the moved-to map sends on
@@ -4310,8 +4439,10 @@ section says how they meet the groups.
   post plus a wake when the group is parked (5-20 us). A post calls `wake(g)` inside its port's
   mutex while the port is open, and a group's teardown closes its lock port right after it takes the
   group's token, before it kills its processes (4.2), so no post reaches a dying group (4.6).
-  `pool.kill_owner`'s acknowledgement covers locks. Cross-group `set-priority` goes through
-  `post_control` (Q5). The ready queue weights groups by `best_runnable` (4.4).
+  `pool.kill_owner`'s acknowledgement covers locks. Built in S2c: a program's `set-priority` of a
+  pid in another group is checked against its published row and posted as `set_priority_as`
+  through the router, the target checking it again (4.5, LG-4); with `priority_weights` on, the
+  ready queue weights groups by each pump's `best_runnable`, lock boosts included (4.4, LG-5).
 - **Stage 3 (moves; built in S3c, S3c.2 and S3c.3; S3-Q8).** Holders move across groups; waiters
   never do (`check_locks` refuses a waiter, a ticket or a lock expiry pending, `lock_wait`; 4.15).
   The lock manager's `move` (protocol 4.16, `lock_table::move`), which rekeys a holder's record
@@ -4349,8 +4480,8 @@ section says how they meet the groups.
   over paths, not from the direct waiters' effective priorities; across groups a `relevel` post
   makes the holder's group re-read it, so a late post changes nothing. Inheritance is not user
   control; this design reads Q5 as not gating it (9.2).
-- **OS priority.** Workers take `worker_class` or their group's `thread_class` (4.1). It is
-  host-only.
+- **OS priority.** Workers take `worker_class` once, as they start (S2c; 4.1); a group's
+  `thread_class` is not applied yet (S2-Q13). It is host-only.
 - **Tests:** LG-1 to LG-7 (8.11).
 
 ### 4.20 Moving programs between hosts (Stage M)
@@ -4360,8 +4491,9 @@ after the single-machine work. It needs only Stage 0 (`post_control`) and the lo
 hardened: nothing here uses groups, and a cross-host restore is not an in-process move.
 
 - **The move.** `exec_coordinator::migrate` pauses the process through `post_control` (under its
-  group's token once Stage 2 runs the coordinator's jobs in groups), ships `encode_process`, and
-  the target restores it. Today it ships metadata and the target starts `nil` (4.12).
+  group's token once Stage 2 runs the coordinator's jobs in groups; a pool-attached coordinator
+  refuses `migrate` until PR E, 4.12), ships `encode_process`, and the target restores it. Today
+  it ships metadata and the target starts `nil` (4.12).
 - **What the codec keeps today.** `encode_process` (the comment on it in `state_value_codec.h`
   has the full list) keeps the evaluator state, the name, identity, chroot, owner, priority,
   limits, signal handlers, exit values and what the process has used. Since MC.3-MC.5 it also
@@ -4611,15 +4743,22 @@ Each item says when it applies. "Always" items land whether or not a host enable
     - FIFO holds per sender group and channel, with no order across groups.
     - A message bounced by a vanished waiter may be reordered (handed out after later ones).
     - A full ingress makes `msg-send` return `{status: "error", path, reason: "ingress full"}`.
-    - `msg-pending` on a key homed in another group gives 0 until S2c reads the home's count.
+    - `msg-pending` on a key homed in another group gives the count the home last published
+      (S2c, MS-11): at most one run loop of the home stale, 0 once that home is closed.
     - A group with no prefix keeps the keys no prefix covers, as before, unless it is made not an
       island (Stage 3, 4.6); two such groups exchange messages only on keys a group with a prefix
       homes.
 13. **Opt-in (Stage 2's S2b and S2c): cross-group control.** Built in S2b: `kill`, `pause` and
     `resume` on a process of the caller's (non-empty) owner in another group return `#t`,
-    "requested", and land at its next drain; any other pid in another group gives `#f`. Not built
-    (S2c): `set-priority` and `get-priority` across groups, and `ps` and `inspect` merging other
-    groups' published rows (at most one slice old). `send-signal` is dropped: no intrinsic.
+    "requested", and land at its next drain; any other pid in another group gives `#f`. Built in
+    S2c (4.5): `set-priority` and `get-priority` of a live process of the caller's owner and uid
+    in another group (no descent across groups); `set-priority` returns `#t`, "requested", once
+    its check of the published row passes, a raise past the floors is PermissionError there, and
+    the target checks again, silently; `get-priority` gives the row as of its group's last
+    publish. An owned caller's `ps` lists its own group's rows, then the owner's rows from other
+    groups in pid order, and `inspect` of such a pid gives its row with `elapsed_time` and
+    `memory`: published rows, as of their group's last publish. `send-signal` is dropped: no
+    intrinsic.
 14. **Opt-in (Stage 3, built in S3b): `spawn-isolated`.** With a spawn set for the caller's owner
     (a host's opt-in: `ariadne.exec.spawn_groups`, `ExecPool(spawn_groups=)`, a C++ host's
     `spawn_set`), the child runs in one of the set's groups, on another thread when the pool has
@@ -4670,9 +4809,10 @@ Each item says when it applies. "Always" items land whether or not a host enable
     ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md)).
     - A contended lock handed to a waiter in another group lands at that group's next drain (the
       next frame in fork-join mode; in continuous mode the lock post wakes the group, S2a).
-    - A `set-priority` on a same-owner process in another group returns `#t` for "requested" (S2c).
-    - Under a priority policy a group's pump share follows its best runnable priority (S2c; S2a
-      ships the weights off).
+    - A `set-priority` on a process of the same owner and uid in another group returns `#t` for
+      "requested" (S2c).
+    - Under a priority policy, with `priority_weights` on, a group's pump share follows its best
+      runnable priority (S2c, which ships the weights off).
     - Inside a group, locks and priority behave exactly as on one scheduler.
 19. **Unchanged, deliberately:**
     - fork's shared environments;
@@ -5021,9 +5161,9 @@ or refute it.
 | `mt.groups.move` | 2a, 3 | G (16) groups attached in turn to two pools of `t` workers that differ only in `pool_options::force_move`, in pumps of `steps` (2000) steps, both pools in each rep, twice each, ABBA; as built. S3c added process moves: `heap` (100, 10^4, 10^5) above 0 moves one process of that many heap nodes back and forth between two groups of a spawn set with `pool.move` | `extra.ns_per_move` (the time `force_move` added over the moves it added, `pool_stats::moves`), `extra.moves`, each pool's time, moves and pumps; for process moves `extra.ns_per_process_move`, recorded |
 | `mt.isolated_spawn` | 3 | one parent in a group of its own spawning k (32) `spawn-isolated` fib children into a spawn set of t groups (drive `listed`), each reporting by message to a key the parent's group homes; `spawn=plain` runs the same parent with `spawn`, for the CTest pin; each rep also runs the children's work in one group and over t groups (an `mt.groups`-shaped baseline); as built in S3b | `extra.of_groups` (the speedup over the one-thread run, divided by the baseline's), `extra.threads_seen`, `extra.child_ns`, the children per group, the pool's counters |
 | `sched.single.*` `slice_steps` (built for `sched.slice`) | S | the `sched.single` workloads at `slice_steps` 1, 16, 64, 256, 1024, paired in one binary | ns/step; fairness in the bench's Stage S points |
-| `mt.groups.locks` | 2 | G groups (one per document or `ExecPool` `Exec`) whose processes take `with-lock` on keys under their own prefix, then on one shared `/` key; the same workload without `with-lock` alternated in the same rep | throughput, cross-group handoff latency |
+| `mt.groups.locks` | 2 | G groups (one per document or `ExecPool` `Exec`) whose processes take `with-lock` on keys under their own prefix, then on one shared `/` key; the same workload without `with-lock` alternated in the same rep. Built in S2c with the disjoint keys only: 8 groups on the app's pool, each chrooted at its own prefix, running sections of `(with-lock "k" (bench-work))`, the same loop with `begin` first in each rep; the shared-key half is not built | throughput (`extra.ratio_to_nolock`); cross-group handoff latency not built |
 | `mt.groups.locks.isolated` | 3 | `spawn-isolated` children locking their parent document's keys; disjoint keys, then one hot key; as built in S3c | throughput, handoff latency |
-| `prio.groups_weighted` | 2 | 2 busy groups at best priorities 0 and 10 at threads 1; 4 busy groups at 0, 0, 10, 10 on 2 workers | `extra.share_ratio` against the CFS ratio expected for the configuration |
+| `prio.groups_weighted` | 2 | 2 busy groups at best priorities 0 and 10 at threads 1; 4 busy groups at 0, 0, 10, 10 on 2 workers; continuous, `weights=on` and `off` (built in S2c) | `extra.share_ratio` against the CFS ratio expected for the configuration (`extra.share_over_expected`) |
 | `mt.migrate` | M | a program moved between two hosts on loopback, with and without held leases | move latency, rebind round trips |
 
 **New keys on existing scenarios** (Stage 1a). `sched.single.*`'s async points take `driver`
@@ -5075,11 +5215,20 @@ binary's records match the candidate's default points (`driver=spin`, `base=own`
   - S2b, in CTest: `state_exec_bench_gates` runs `mt.cross_group_msg`'s smoke points in one group
     and across groups, in both pump modes, and pins `steps_total` across groups to one group's,
     point by point;
-  - S2c: `mt.groups.locks` with disjoint keys within 5% of the same workload without `with-lock`
-    in the same rep;
+  - S2c, recorded: `mt.groups.locks` with disjoint keys, its locked run's ratio to the same
+    workload without `with-lock` in the same rep, by thread count and section length. S2c changes
+    nothing on the lock path, so this measures L1's per-lock cost, and the 5% gate this list first
+    set moved to the sharding item ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 14.2 item 9;
+    9.2's D1). The shared `/` key half and the handoff latency are not built;
   - S2c: `prio.groups_weighted` within 20% of the CFS ratio expected for each configuration
     (about 9.3 between a 0 and a 10 group), or the weights ship off. Weights matter only while
-    runnable groups outnumber workers, so the scenario fixes the thread count.
+    runnable groups outnumber workers, so the scenario fixes the thread count, and its
+    `GATE_GUARDS` entry judges `weights=on` only and fails a point whose `extra.excess_groups`
+    (the runnable groups less max(1, workers)) is under 1 as vacuous (`gate --scenario
+    prio.groups_weighted --metric extra.share_over_expected --min 0.8 --max 1.2`;
+    [`docs/STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md), "Threaded execution's Stage 2c gates");
+  - S2c: `mt.groups` fork-join unchanged by the tie-break: it is behind `priority_weights`, off by
+    default, so the order with the weights off is Stage 1's.
 - **Stage 3:** `mt.isolated_spawn` with children of at least 1 ms of work reaches at least 0.8x
   `mt.groups` at 8; `mt.groups.locks.isolated` recorded. As S3.md section 6 states S3b's gate:
   at t=8, `extra.of_groups` at least 0.8, the in-rep ratio of its speedup to the `mt.groups`-shaped
@@ -5110,7 +5259,7 @@ Stage 0 has not landed (its L2). Stage M comes last.
 |---|---|---|---|
 | 0 | Process-global hazard fixes; no threads added | `perf/async` (pool), `perf/sched` (ingress flag) | HZ cases pass; TSan clean on `mt.multi_exec` |
 | 1 | 1a (built): `exec_group`, a fork-join `exec_pool`, registry and random stream per group, lightweight groups, pid source, pump owner, the foreign-future check, provider kinds, `ExecPool`. 1b (built): host natives classified, Ariadne one pump per frame and isolated documents, the spawn context in Ariadne's groups | Stage 0 | GR, IS-1, IS-2 and AR-1 to AR-4 pass; Stage 1 gate |
-| 2 | In three PRs (S2-Q1). S2a (built): the continuous pool with wakeups, split kernel pools, the long-step monitor, pycvc's batch wait. S2b (built): router with channel homes, cross-group control, bounded ingress, the pid directory, published info. S2c: priority across groups, merged `ps`, the weights, `exec_coordinator` on the pool | Stage 1, Stage S; `perf/sched` (timer heap, `wait_for_work`) | S2a: S2.md section 4's PL, CT, ST-3, LG and RA-1 cases and its gates; then MS and AR-7; Stage 2 gate |
+| 2 | In three PRs (S2-Q1). S2a (built): the continuous pool with wakeups, split kernel pools, the long-step monitor, pycvc's batch wait. S2b (built): router with channel homes, cross-group control, bounded ingress, the pid directory, published info. S2c (built): priority across groups, merged `ps`, the home's `msg-pending` count, the weights (off by default), `worker_class`, `exec_coordinator` on the pool (test-only) | Stage 1, Stage S; `perf/sched` (timer heap, `wait_for_work`) | S2a: S2.md section 4's PL, CT, ST-3, LG and RA-1 cases and its gates; then MS and AR-7; Stage 2 gate |
 | 3 | `spawn-isolated`, spawn groups, movable processes and moves, Ariadne parallel actions | Stage 2 | IS-3 to IS-10, AR-5 and AR-6 pass; Stage 3 gate |
 | S | Slices (runs) in today's `async_scheduler`, single-threaded; built in `perf/threaded-ss` | `perf/sched` (direct step, one clock reading); cut from master | SL-1 to SL-10 pass; Stage S gate |
 | L | Locks and priority on one machine, one thread and several `Exec`s ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) L0-L3, with the spawn context on one scheduler in L1b); its L4 rides Stages 1-3 | `perf/sched`, `perf/eval`, `perf/async`; it lands B28 (L1) and B27's single-scheduler part (L1b) itself, and Stage 0's `post_control` for `set_priority` if Stage 0 has not landed (L2) | that document's phase exits, with section 5's compatibility scans; its L1b also passes IS-1 and IS-2 on one scheduler (they move to whichever of L1b or Stage 1 merges first, and Stage 1 re-runs them in groups) |
@@ -5443,19 +5592,50 @@ S2b.0-S2b.9, with S2b.0a's amendments).
     [`STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md), [`TESTING.md`](TESTING.md) and
     `bindings/pycvc/README.md`.
 - **Tests:** MS-1 to MS-10, MS-7b, MS-12, PL-6 to PL-8, KO-3, OW-1, RT-1, DT-3, DT-4, ST-1, ST-2
-  (8.4, 8.8), and the implementers' own beside them (8.4); MS-11 moves to S2c.
+  (8.4, 8.8), and the implementers' own beside them (8.4); MS-11 moved to S2c, built there.
 - **Exit:** these pass; with one group, or no group with a prefix, the router is never consulted,
   and step counts are those before S2b (section 5), at the default and at
   `CVC_EXEC_SLICE_STEPS=256`; the sanitizer legs are clean with `SAN_REQUIRED_S2B` found; the S2b
   gates (6.3) pass or are recorded as no verdict with the owner's agreement.
 
-**S2c** (not built):
-- **Files:** `intrinsics.cpp`: `set-priority` and `get-priority` across groups (a caller-identity
-  control kind), `ps` and `inspect` merging published rows, `msg-pending` reading the home's
-  published count; `exec_pool.cpp`: the weights by `best_runnable`, `worker_class`;
-  `exec_coordinator.cpp`: `attach_pool`, job groups.
-- **Tests:** MS-11, AR-7, LG-4, LG-5.
-- **Exit:** the Stage 2 gate.
+**S2c** (built in `perf/threaded-s2c`, S2c.0-S2c.6; the decisions are 9.2's D0-D7):
+- **Files:**
+  - `scheduler_base.h`: `caller_identity`, `control_cmd`'s `set_priority_as` and `caller`, and
+    `published_process`'s policy, `floor_explicit`, gid, limits, `peak_memory` and
+    `message_count`; `detail/priority.h`/`priority.cpp`: the rule across groups (`identity_of`,
+    and `visible_to` and `check_priority_change` on a caller identity);
+  - `async_scheduler.h`/`.cpp`: `set_priority_checked` and `get_priority_as` across groups,
+    `apply_control`'s `set_priority_as` and `ingress_stats::priority_refused`, the published
+    pending counts (`publish_pending`, `published_pending`) and `pending_message_count`'s read of
+    the home's; `scheduler.cpp`: the sync scheduler refuses `set_priority_as`;
+  - `exec_router.h`/`.cpp` and `exec_control.cpp`: `owner_rows`, `published_pending`, group 0's
+    no-op when the router turns on;
+  - `intrinsics.cpp`: the merged `ps`, `inspect`'s `elapsed_time` and `memory`;
+    `lock_intrinsics.cpp`: the priority verbs' comments; `program_host.h`/`.cpp`: a sandboxed
+    program's `set-priority` and `get-priority` (`confine`);
+  - `exec_pool.h`/`.cpp`: `priority_weights` (the weighted virtual time and `pump_all`'s
+    tie-break), `worker_class`, and `kill_owner`'s drain of group 0 publishing; `app.cpp`: the two
+    tree keys and the built-already note's fields; `spawn_set.h`/`.cpp`: the ended ring's memory;
+  - `exec_coordinator.h`/`.cpp`: `attach_pool`, `job_group`, `service_jobs`, `detach_pool`,
+    `pool_attached`, routed control, observation from published rows, the refusals by name and
+    `coordinator_stats::job_groups_failed`;
+  - tools: the bench's `prio.groups_weighted` and `mt.groups.locks`, `prio.groups_weighted`'s
+    `GATE_GUARDS` entry and its tool test; no CTest pin (`state_exec_bench_smoke` runs both
+    scenarios' smoke points);
+  - CI: `SAN_REQUIRED_S2C`, with no new binary and no suppression;
+  - docs: this document, [`STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) (7.2, 7.5, 7.6, 12),
+    [`STATE_EXEC_DEVELOPER_GUIDE.md`](STATE_EXEC_DEVELOPER_GUIDE.md), [`ARIADNE.md`](ARIADNE.md),
+    [`ARIADNE_SPEC.md`](ARIADNE_SPEC.md), [`APP_API.md`](APP_API.md),
+    [`THREAD_POOL.md`](THREAD_POOL.md), [`STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md),
+    [`TESTING.md`](TESTING.md), [`ARIADNE_SHELL.md`](roadmap/ARIADNE_SHELL.md) (4.12),
+    `bindings/pycvc/README.md`, `components/dev/processes.ari`'s comment, and the comments S2c's
+    review asked for (`async_scheduler`, `exec_router.h`, `exec_pool.h`, `scheduler_base.h`,
+    `exec_coordinator.h`).
+- **Tests:** MS-11, AR-7, LG-4, LG-5 (8.4, 8.6, 8.11), and the implementers' own beside them
+  ([`docs/TESTING.md`](TESTING.md) lists them).
+- **Exit:** these pass; the sanitizer legs are clean with `SAN_REQUIRED_S2C` found; the S2c gates
+  (6.3) pass or are recorded as no verdict with the owner's agreement, and the weights stay off
+  until `prio.groups_weighted` passes.
 - **Risk:** medium. The router's corner cases (timed waits on remote homes, kills between subscribe
   and deliver, caps at the home, teardowns) were S2b's, checked by the router model, MS-12 and
   ST-1.
@@ -5705,7 +5885,7 @@ and RA-1 (a post ends `ExecPool.run_all`'s batch wait), in `exec_pool_test`,
 | MS-8 | an app-global key sent from a document group | homed at group 0; a receiver there gets it |
 | MS-9 | a `#` tick channel in a document group | local; the host's posts reach the group |
 | MS-10 | H's ingress at its cap | the sender's `msg-send` returns `{status: "error", reason: "ingress full"}`; `post_message` returns false |
-| MS-11 | `msg-pending` on a remote-homed key | the home's count, at most one slice stale |
+| MS-11 | `msg-pending` on a remote-homed key | the home's count, at most one run loop of the home stale; 0 for a closed home and for a `#` key |
 | MS-12 | **Semantics matrix**: for {same group, home remote, receiver remote, both remote} x {waiter present or absent, broadcast to M waiters, timed receive expiring with a message in flight, waiter killed, pending cap, chroot-resolved key, future channel}; deterministic mode | every outcome equals the single-group outcome, except the documented requeue order |
 
 As built in S2b (`threaded-impl/S2.md` section 4, narrowed against wall-clock assertions: counts
@@ -5721,8 +5901,13 @@ and outcomes, with 60 s ceilings only as hang guards), in `state_exec_router_tes
 `MS12_SemanticsMatrix` (its columns also a hand-built future, broadcasts with every copy stale and
 with one taken, a local taker with a stale remote copy, and a tracked broadcast whose home is torn
 down; each cell checks that the protocol posted what it should, so a remote cell cannot pass by
-delivering locally). MS-11 moves to S2c (`msg-pending` on a key homed elsewhere gives 0 in S2b). The
-same suite has PL-6..PL-8 (`PL06_ControlAcrossGroups`, `PL07_AnotherOwnersPid`,
+delivering locally). MS-11 moved to S2c and is built there (`MS11_RemotePendingIsAtMostAPumpStale`:
+a reader in another group sees 0 before the home drained the sends, then each count the home
+published at its pumps, never one it has not published, and with group 0 alone the router is
+never consulted), with S2c's `RouterS2cR` cases beside it (pending counts published at each pump,
+keys pending before the router turned on, one group publishing nothing, a reader on a pool) and
+`RouterF2`'s (group 0's counts published when the router turns on, and after `kill_owner`'s
+drains). The same suite has PL-6..PL-8 (`PL06_ControlAcrossGroups`, `PL07_AnotherOwnersPid`,
 `PL08_KillOwnerIsAcknowledged`), `KO03_KillOwnerSurvivesADyingGroup`, `RT01_OneGroupNeverRoutes`,
 `DT03_DeterministicEqualsThreaded` and `DT04_CrossGroupOrderRepeats`; ST-1 and ST-2 are
 `state_exec_stress_test`'s `RandomPrograms.ST01_SixteenGroupsLoseAndDuplicateNothing` and
@@ -5805,7 +5990,7 @@ are required lines in every sanitizer leg, with `mt.isolated_spawn`'s point.
 | AR-5 | 3 | an isolated `any` document with `parallel_actions: 4`, 8 actions in one frame, beside a local mount's action and a sandboxed mount's (`AriadneFrames.AR05_ParallelActions`, S3d) | ran on at least two threads (skipped with no workers); each completed in its drain; host-proxied verbs ran on the frame's thread; mount-scoped and sandboxed actions ran in the document's group |
 | AR-6 | 3 | a pooled pycvc `Exec`'s program (`ExecPool(spawn_groups=k)`) spawning 8 isolated children that report by message, through `ExecPool.run` and through `run_all` (`test_pycvc_exec_pool.py::test_ar06_isolated_children`, S3b; S3-Q13: a plain `Exec` falls back) | correct; children on at least two threads; the parent wakes on each message; no idle-timeout kill (TSan leg) |
 | CM-1..CM-12 | 2 | `ExecPool(..., mode="continuous")` (S2-Q6's follow-up; `test_pycvc_exec_pool.py::test_cm01_*`..`test_cm12_*`, at threads 0 and 2 where it matters): the `mode` argument; results in program order with per-`Exec` definitions; errors equal to fork-join's; the idle rule by its looks alone; every kind of end, and `close()` from another thread, waking the batch with the beat at an hour (`CVC_PYCVC_TEST_POOL_BEAT_MS`); `close()` from inside; Python functions and frames; spawn sets; a group-0 key; `host_waits`; a fork-join and a continuous pool sharing one app's pool | the same results and errors as fork-join; no hang (a lost wake would hang its case) |
-| AR-7 | 2 | `exec_coordinator` with a pool attached: 16 local jobs | each in a job group; results correct; control from a bus thread is TSan-clean |
+| AR-7 | 2 | `exec_coordinator` with a pool attached: 16 local jobs (`Coordinator.AR07_JobsInJobGroups`, S2c: node id `node-A`, threads 2 and 0, 8 jobs from the test thread and 8 from another thread at once; `Coordinator.S2cAR07b_AJobMidMoveIsListedOnce` beside it, and the `CoordinatorPool` suite) | each in a job group (not group 0, owner `coordinator:node-A`, at most max(1, threads) groups); results correct; `ps_all` lists a job parked in `msg-recv`; `migrate` refused by name and counted; a kill control message on another thread kills the parked job (TSan-clean); `service_jobs` reaps every job; `detach_pool` leaves no job group |
 
 As built in Stage 1b: the Ariadne cases are in `ariadne_runtime_test.cpp` (the section's own at its
 end, under `// --- Stage 1b Ariadne (td 8.2) ---`; HZ-8's rework beside HZ-8), and PIN-1 is in
@@ -5962,8 +6147,8 @@ GL-2 (8.2), the lock attach and the teardown's order; the LG cases stay L4's.
 | LG-1 | the GR-1 oracle with `with-lock` sections inside each group | every group equal to its solo run |
 | LG-2 | a cross-group grant racing a kill and a timeout, fork-join and continuous (`CVC_EXEC_FUZZ`); a lock post racing the target group's destruction, 10^4 times (ASan, TSan); a grant to a waiter of a group in teardown, between its port's close and its kills | one outcome each (released by the kill, or adopted by the timeout); nothing lost or doubled; no use after free, no race: each post's `wake(g)` completes before the close or the post is dropped; that waiter's kill releases the grant, and the next waiter is granted |
 | LG-3 | forced process moves (`force_process_move`, with `force_move` too) on lock holders; a move of a lock waiter | results unchanged; the waiter's move refused |
-| LG-4 | `set-priority` on a pid in another group, same owner and another owner | posted and applied at the next step boundary; `#f` |
-| LG-5 | group weights under a priority policy: 2 busy groups at best priorities 0 and 10 at threads 1; 4 at 0, 0, 10, 10 on 2 workers | `extra.share_ratio` within 20% of the CFS ratio for each configuration (about 9.3 between a 0 and a 10 group) |
+| LG-4 | `set-priority` on a pid in another group, same owner and uid, and another owner (as built in S2c, `LocksGroups.LG04_SetPriorityAcrossGroups`: also the same owner with another uid, an unowned caller, raises past either floor, refusals at the target and a moved-away pid) | posted and applied at the next step boundary, `#t`, and `get-priority` gives the target's row; `#f` and nil, nothing posted; PermissionError at the caller, and a raise to exactly the worse floor applied; refusals at the target silent, counted in `priority_refused`, not `control_refused`; `#f` and nil |
+| LG-5 | group weights under a priority policy: 2 busy groups at best priorities 0 and 10 at threads 1; 4 at 0, 0, 10, 10 on 2 workers | `extra.share_ratio` within 20% of the CFS ratio for each configuration (about 9.3 between a 0 and a 10 group). As built in S2c, `LocksGroups.LG05_WeightsOrderGroups` asserts only the order (each 0 group's pumps at least 5:4 of each 10 group's, the 10 groups still pumped, none starved with the weights off), and the ratio is `prio.groups_weighted`'s gate (6.3) |
 | LG-6 | deterministic mode, threads 4, LG-1's programs twice | identical grant order |
 | LG-7 | a lock cycle across two groups, in deterministic mode | the same `DeadlockError` victim every run |
 
@@ -6204,15 +6389,16 @@ approved as recommended on 2026-11-12 (its section 1 keeps the alternatives weig
   staying the default (4.12, "Continuous `ExecPool`").
 - **S2-Q7. Owners across groups** (built in S2b): the rule is per process; pooled `Exec`s get owner
   tags, `pycvc:<prefix>.<i>`; owner `""` has no rights across groups.
-- **S2-Q8. Process control across groups** (S2b's half built, S2c's not): `kill`, `pause` and
-  `resume` posted when
-  the directory gives the pid the caller's owner, returning `#t` for "requested"; owned processes
-  see only their owner's processes locally too; `set-priority`, `ps` and `inspect` across groups in
-  S2c; no `send-signal` intrinsic; `pool.kill_owner` with a `done`.
+- **S2-Q8. Process control across groups** (built in S2b and S2c): `kill`, `pause` and `resume`
+  posted when the directory gives the pid the caller's owner, returning `#t` for "requested";
+  owned processes see only their owner's processes locally too; `set-priority`, `get-priority`,
+  `ps` and `inspect` across groups in S2c (same owner, then same uid for the priority verbs; 4.5);
+  no `send-signal` intrinsic; `pool.kill_owner` with a `done`.
 - **S2-Q9. Published info** (built in S2b): published at the end of every run loop; rows rebuilt
   when a generation moves, counters refreshed at most every 100 ms; `pool.info(pid)` returns that
-  row. Its readers across groups (merged `ps`, `inspect`, `set-priority`'s check, the weights) are
-  S2c's.
+  row. Its readers across groups (merged `ps`, `inspect`, the priority verbs' check, the
+  coordinator's reads; the tie-break reads the summary) are S2c's, built; the weights read each
+  pump's own report instead (4.4).
 - **S2-Q10. The router** (built in S2b, as S2b.0a amended it, below): one ordered ingress for
   messages, controls and router entries; the throw rule kept; router entries bounced, not dropped;
   `#` keys never routed; requeue to the front; the cap `state_exec.groups.ingress_cap` (65536) with
@@ -6228,9 +6414,9 @@ approved as recommended on 2026-11-12 (its section 1 keeps the alternatives weig
   readings; the settings (4.4).
 - **S2-Q13. L4's Stage 2 half**: lock-post wakes, the teardown order, LG-1, LG-2, LG-6 and LG-7 in
   S2a (built), with the virtual-time clamp; LG-4, `best_runnable`'s use, the weights (shipped off,
-  `priority_weights` false) and `worker_class` in S2c.
+  `priority_weights` false) and `worker_class` in S2c (built; per-group classes wait).
 - **S2-Q14. The coordinator**: CB-1 and CB-2 as two small PRs from master; `attach_pool` with k job
-  groups in S2c.
+  groups in S2c (built, test-only for now: 9.2's D5).
 - **S2-Q15. Model checking and fuzzing** (built in S2a): a Python model of the state word in
   `tools/locks_model`'s style, with no C++ port, in CTest and a `locks-deep.yml` lane (PL-1);
   `CVC_EXEC_FUZZ` points at the word's transitions, the ingress push and the eventcount, the
@@ -6307,6 +6493,24 @@ text; the lead amended it as S2b.0a, before the implementation:
 - Then (ae66f1952) an island homes nothing for another group, so its teardown forwards none of its
   own keys' messages: they die with it, counted, as a Stage 1 group's do.
 - Kept as documented: the requeue position (`gap-requeue-order`).
+
+S2c's report recorded eight decisions within the S2 decisions, which Joe accepted as
+recommended on 2026-12-13:
+- **D0.** S2c started before the triage of the 2026-12-13 A/B night's regressions, since it changes
+  no default hot path; `pump_all`'s tie-break went behind `priority_weights` with the weights
+  (4.4).
+- **D1.** `mt.groups.locks` is recorded, not gated: it measures L1's per-lock cost, which S2c does
+  not change, and its 5% gate moved to the sharding item (6.3).
+- **D2.** A pool-attached coordinator refuses `migrate`, and an incoming migrate, by name, until
+  Stage M's PR E; one function routes its controls (4.12).
+- **D3.** No descent across groups: the priority verbs' rule there is the same owner, then the same
+  uid, as S2-Q8 approved (4.5).
+- **D4.** Every key whose pending count changed is published, not only keys with a remote waiter
+  (MS-11; 4.5).
+- **D5.** `attach_pool` is test-only: the CLI keeps `attach_scheduler`.
+- **D6.** The checked `set-priority` and `get-priority` of a pid moved away to another host give
+  `#f` and nil, until Stage M's control forwarding defines what the far side answers.
+- **D7.** One PR, as S2.md planned.
 
 ## 10. Prior art and lessons
 

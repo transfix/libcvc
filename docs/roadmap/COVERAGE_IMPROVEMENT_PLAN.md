@@ -131,12 +131,12 @@ These are the modules our 17 k LoC of GTest already covers thoroughly.
 These improvements pay off across all three phases.
 
 1. **Per-job coverage merging.** Today only `package-linux / libcvc-debug` produces `coverage-report`. macOS & Windows runs build but no `.gcda` data is harvested. Add a `coverage-macos` artifact and merge with `lcov -a` so we catch platform-conditional code. Effort: small CMake/CI change.
-2. **Codecov flags + PR comment.** We already upload to codecov; enable flags by component (`libcvc`, `mesher`, `sdf`) and post a PR diff comment so reviewers see when a PR drops coverage.
+2. **~~Codecov flags + PR comment.~~ Dropped (2026-12-17):** libcvc no longer uses Codecov. Coverage reports come from our own tooling: genhtml's pages (`coverage-report-*`, `ari-coverage-html`) and, for the Ariadne documents, a per-file text report and the job summary (`docs/ARIADNE.md` §13).
 3. **Branch coverage.** Append `--rc lcov_branch_coverage=1` to lcov capture and `--branch-coverage` to genhtml. Surfaces untested error paths in modules that already report 80 %+ line coverage.
 4. **Coverage gate (advisory at first).** Add a check step that fails if `coverage_filtered.info` drops below a watermark vs `master`. Start advisory (warning), promote to required once Phase 1 lands.
 5. **Drop `--repeat until-pass:3` from `ctest`** (per earlier directive). The retry policy hid the `ThreadFeedbackExceptionSafety` race for weeks. Once Phase 1 is stable, switch CI to a single deterministic run.
 6. **Component pages.** Configure lcov genhtml with `--prefix /home/runner/work/libcvc/libcvc` and `--list-full-path off` so per-component summaries (`cvc`, `cvc-mesher`, `SDF`) show up at the top of the report.
-7. **Coverage badge auto-update.** Replace the static badge in `README.md` with a `shields.io` JSON endpoint backed by a `coverage.json` published to a `gh-pages`/`codecov` source so we don't manually re-edit per release.
+7. **Coverage badge auto-update.** Replace the static badge in `README.md` with a `shields.io` JSON endpoint backed by a `coverage.json` published to a `gh-pages` source so we don't manually re-edit per release.
 
 ---
 

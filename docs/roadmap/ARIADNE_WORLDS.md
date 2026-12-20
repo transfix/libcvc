@@ -2639,14 +2639,75 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 
   Not yet: libcvc's native CoPH driver (`coph_driver`, which reads the grid and the material
   layer) drives no document's vehicles; the template's `--controller coph` is `CophControl`, from
-  the cars' state. GRL-SNAM pins libcvc v4.0.10, so its ports (live, fleet, scrub, coph_cars on
-  `C.Cars`) break only when they bump past this release; moving them onto `HostCars` is theirs.
+  the cars' state. GRL-SNAM's CI takes the newest pycvc-gl (only its pages build pins a
+  release), so its ports moved onto `HostCars` first (CVC-Lab/GRL-SNAM#244 for coph_cars,
+  #245 for live, fleet, scrub and its worlds) and (c) merged after them (2026-12-16).
+
+- **As built (after OW7k: the nav scale, 2026-12-17).** A world's navigators plan in one frame,
+  nav's normalized units per metre (`WorldVehicles::set_nav_scale`, 0.05 by default;
+  transfix/libcvc#1900 made it a world's, for GRL-SNAM's policy at 1/300).
+  - **World traces keep it.** The header's world section holds `nav_scale` and the replay sets it
+    before its first step; a change on the way is a `world.nav_scale` event
+    (`trace_set_nav_scale`, and `WorldEntities.set_nav_scale` while recording), which reshapes
+    the world, so a seek back across it loads the document again. A trace without it replays at
+    0.05, as before.
+  - **nav_lab's `--scale`** is the frame every arm's navigator plans in (`make_fleet(scale=)`,
+    `HostCars`' `scale`), and the run log's header keeps it; it no longer refuses one other than
+    0.05.
+  - **Tests.** gtest `AriadneWorldTrace.ARunAtAnotherNavScaleReplaysAtIt`: a run at 1/300 that
+    changes to 0.01 replays tick for tick, seeks back across the change, and diverges with the
+    scale taken out. `test_pycvc_gl_nav_lab`: the trained arm at `--scale` 1/300 drives otherwise
+    and its log says 1/300; `--scale 0` is refused.
 
 **Open:**
 
 - **The relay-less user and a relay.** A document that starts local and then joins a room moves
   its user from the local holon to the relay's; OW7f keeps the two apart and leaves the hand-over
   for later.
+  - **Where it stands (surveyed 2026-12-19, master 68faed119).**
+    - Who holds the user is decided once, at start. arigl walks the user in the local holon
+      (`local_user`, `set_local_walk`) unless a relay holds them. A relay holds them when the
+      document has a `relay:` block or the host has `--relay`, which starts the
+      `ConferenceSession` (`conf.active`).
+    - A document can join a room while it runs: `relay-open` opens a link, and `room-join` joins
+      its room. But that link carries state, chat and calls, not the user. Nothing starts a
+      `ConferenceSession` on it.
+    - So no hand-over happens today, because nothing starts one. The one case close to it is a
+      relay link lost and dialled again. That stays with the relay: the user does not walk
+      locally while it is down.
+  - **Settled (Joe, 2026-12-19, "Accept as proposed").** Not built yet.
+    - **What starts it.** A run-time link the document opens for its world:
+      `(relay-open ENDPOINT {room: R, world: #t})`, or the shell's "join this world's room" on
+      the same verb. Only one link at a time holds the user. A second world link is refused, and
+      ordinary links (state, chat, calls) never move the user.
+    - **Joining.**
+      1. The local user leaves the local holon: `stop_local_user`, then `set_local_walk(never)`
+         while the link holds them.
+      2. The `ConferenceSession` starts on the link, as a `relay:` block's would.
+      3. The relay places the user at one of its spawns, as it places anyone who joins.
+      4. Optionally, the join carries the user's local pose as a hint (`spawn_near`). The relay
+         uses it only when its world is the same document (what `publish_world_on` records for the
+         room names it) and its rules allow it. Otherwise it is ignored.
+    - **The document's own world while joined.** Two choices:
+      - (a) Its world pauses and its vehicles are hidden, so only the room's entities are drawn
+        (`room_view`). This matches the relay already running the same world.
+      - (b) It keeps running, drawn under the room's. That fits a document whose world is not the
+        room's (a lab beside a lobby), but then the two worlds' vehicles do not meet.
+      - Settled: (a) when the room's world is the same document, (b) otherwise.
+    - **Leaving.** When the link closes (`relay-close`, the room ends, or the relay refuses), the
+      user returns to the local holon. They stand at their last relayed pose if the worlds are
+      the same document, and at a local spawn otherwise. The document's world resumes where it
+      paused.
+    - **Losing the link.** Dialling again keeps the user with the relay, as now, for the link's
+      grace. Past it, the link counts as closed (leaving, above).
+    - **Tests.**
+      - `cvcgl_local_user` grows the hand-over: walk locally, then join a local arisrv's room
+        through the verb.
+      - The room has the user at a relay spawn, or near the hint when the worlds match.
+      - The local holon has no user while joined.
+      - After `relay-close`, the user walks locally again from the last relayed pose.
+    - **Size.** M, in cvcGL (AriRuntime and the conference session) and the `relay-open` verb.
+      Nothing changes on the relay except honouring `spawn_near`.
 
 ### 18.12 Humanoids: a walking G1 as the avatar (humanoid@1, 2026-12-06)
 

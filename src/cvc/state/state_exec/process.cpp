@@ -415,7 +415,9 @@ const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
 // update()'s reads are forced inline into it, and the room it may need is made out of line, only
 // when something is to be made. One out-of-line call on every update (plan's, #1763 and #1841)
 // cost prio.set 19-33%, where an update is most of a change's work (state-exec-perf, the A/B night
-// of 2026-12-13): MSVC did not inline it, and it carried a /GS cookie.
+// of 2026-12-13): MSVC did not inline it, and it carried a /GS cookie. A level alone (a queued
+// process's re-level under a priority policy, every prio.set change there) is found by update()
+// itself, as enqueue found it before #1763: through make_room it cost one more call per re-level.
 #if defined(_MSC_VER)
 #define CVC_PT_FORCE_INLINE __forceinline
 #elif defined(__GNUC__) || defined(__clang__)
@@ -424,8 +426,9 @@ const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
 #define CVC_PT_FORCE_INLINE inline
 #endif
 
-// What p's fields ask of update(), read once (a channel's path is compared once), and whether
-// entering it needs room made first (make_room). It allocates nothing.
+// What p's fields ask of update(), read once (a channel's path is compared once): the level it
+// enters, if any, and whether it needs room or a bucket made first (make_room). It allocates
+// nothing.
 CVC_PT_FORCE_INLINE process_table::planned process_table::read_plan(const process &p) const {
   const process::table_entry &e = p.table;
   planned r;
@@ -439,10 +442,11 @@ CVC_PT_FORCE_INLINE process_table::planned process_table::read_plan(const proces
   r.awaiting = r.waiting && p.awaiting_frame;
   r.deadline = deadline_of(p);
   r.watching = !r.finished && !p.watch_handlers.empty();
-  // make_room's conditions, one for each thing it makes.
+  r.enter_level = r.want && (!e.queued || e.level != r.key);
+  // make_room's other conditions, one for each thing it makes but the level.
   r.room = (r.awaiting && e.await_pos == none) ||
            (r.deadline && (!e.timer || e.timer_at != *r.deadline)) ||
-           (r.watching && e.watch_pos == none) || (r.want && (!e.queued || e.level != r.key)) ||
+           (r.watching && e.watch_pos == none) ||
            (r.receiving && (e.recv_bucket == none || r.leaves_channel));
   return r;
 }
@@ -458,7 +462,7 @@ void process_table::make_room(const process &p, planned &r) {
   if (r.watching && e.watch_pos == none)
     room_for(watchers_);
   // Its level, made empty if new: a level with nothing queued, as regrow drops.
-  if (r.want && (!e.queued || e.level != r.key))
+  if (r.enter_level)
     r.into = level_for(r.key, true);
   if (r.receiving && (e.recv_bucket == none || r.leaves_channel))
     r.recv_into = receiver_bucket(*p.recv_path);
@@ -467,7 +471,9 @@ void process_table::make_room(const process &p, planned &r) {
 process_table::planned process_table::plan(const process &p) {
   planned r = read_plan(p);
   if (r.room)
-    make_room(p, r);
+    make_room(p, r); // the level too, after the room
+  else if (r.enter_level)
+    r.into = level_for(r.key, true);
   return r;
 }
 
@@ -475,13 +481,17 @@ void process_table::update(process &p) {
   // S2-Q9: every status change but ready <-> running (set_status), and every priority change (a
   // set-priority, a relevel), comes through here, so a publisher rebuilds its rows only when this
   // moved. One that changed nothing a row shows moves it too: a rebuild costs nothing wrong.
-  // What it may allocate comes first (make_room, when read_plan finds something to make), so a
-  // bad_alloc leaves every index as it was; nothing below allocates. (Its caller changed p's
-  // fields first, and puts them back.) A change that enters nothing new (a parked process's
-  // priority, prio.set's) makes no call.
+  // What it may allocate comes first (make_room, or level_for alone, when read_plan finds something
+  // to make), so a bad_alloc leaves every index as it was; nothing below allocates. (Its caller
+  // changed p's fields first, and puts them back.) A change that enters nothing new (a parked
+  // process's priority; any priority under round-robin, prio.set's there) makes no call, and one
+  // that enters a level alone (a queued process's re-level under a priority policy) calls
+  // level_for alone.
   planned r = read_plan(p);
   if (r.room)
-    make_room(p, r);
+    make_room(p, r); // the level too, after the room
+  else if (r.enter_level)
+    r.into = level_for(r.key, true);
   ++generation_;
   process::table_entry &e = p.table;
 

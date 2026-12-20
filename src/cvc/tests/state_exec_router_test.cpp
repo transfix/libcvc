@@ -6140,3 +6140,1185 @@ TEST(Router, S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob) {
     EXPECT_EQ(moved, 0u) << "a child moved without CVC_EXEC_FORCE_PROCESS_MOVE=1";
   }
 }
+
+// --- S2c (C) ---
+// S2c.1 and S2c.2's ps half (S2-Q8): a posted set_priority_as checked again at the target;
+// set_priority_checked and get_priority_as of a pid in another group, through the scheduler's API
+// (the DSL's cells are LG-4's); exec_router::owner_rows, a merged (ps)'s other groups.
+
+namespace c_tests {
+namespace {
+
+// A set_priority_as from `who` (null: none), its done recorded.
+se::control_cmd priority_as(std::shared_ptr<const se::caller_identity> who, int value,
+                            std::optional<bool> &done) {
+  se::control_cmd cmd;
+  cmd.what = se::control_cmd::kind::set_priority_as;
+  cmd.value = value;
+  cmd.caller = std::move(who);
+  cmd.done = [&done](bool r) { done = r; };
+  return cmd;
+}
+
+std::shared_ptr<const se::caller_identity> identity(int pid, const std::string &owner,
+                                                    const std::string &uid, int floor) {
+  return std::make_shared<const se::caller_identity>(se::caller_identity{pid, owner, uid, floor});
+}
+
+// A program of `owner` and `uid` at `priority` in `w`'s group, parked in msg-recv once pumped.
+int waiter(group_world &w, const std::string &owner, const std::string &uid, int priority = 0) {
+  se::execute_options o = w.opts(owner);
+  o.uid = uid;
+  o.priority = priority;
+  return w.g().execute(std::string(kWaits), o);
+}
+
+int base_of(const se::async_scheduler &s, int pid) { return s.get_priority(pid).value().base; }
+
+// get_priority_as's base, or -999 for nil.
+int seen_base(const se::async_scheduler &s, int caller, int pid) {
+  const std::optional<se::priority_info> i = s.get_priority_as(caller, pid);
+  return i ? i->base : -999;
+}
+
+std::vector<int> pids_of(const std::vector<se::published_process> &rows) {
+  std::vector<int> out;
+  for (const se::published_process &r : rows)
+    out.push_back(r.pid);
+  return out;
+}
+
+} // namespace
+
+// The target's check (S2-Q8): applied by its live table, or refused silently: done(false) and
+// priority_refused, never control_refused, nothing raised, the base unchanged.
+TEST(PriorityAsC, TheTargetChecksAPostedChangeByItsLiveTable) {
+  cvc::app app;
+  quiet_rates(app);
+  group_world a(app, "a");
+  const int target = waiter(a, "X", "u", 5);
+  const int unowned = waiter(a, "", "u", 5);
+  a.g().pump(kRun);
+  ASSERT_EQ(status_of(a.sched(), target), se::process_status::waiting);
+  ASSERT_TRUE(a.sched().set_priority_floor(target, 2));
+  const se::async_scheduler::ingress_stats before = a.sched().ingress_counters();
+  const auto post = [&](int pid, std::shared_ptr<const se::caller_identity> who, int value) {
+    std::optional<bool> done;
+    EXPECT_TRUE(a.sched().post_control(pid, priority_as(std::move(who), value, done)));
+    EXPECT_NO_THROW(a.g().pump(kRun));
+    return done;
+  };
+  const std::optional<bool> yes(true), no(false);
+  // The same owner and uid, from a pid elsewhere: lowered.
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 0), 9), yes);
+  EXPECT_EQ(base_of(a.sched(), target), 9);
+  // Refused: a raise past the caller's floor, past the target's, another owner, another uid, an
+  // unowned caller (an unowned target of its uid too), no caller.
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 4), 3), no);
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 0), 1), no);
+  EXPECT_EQ(post(target, identity(90001, "Y", "u", 0), 12), no);
+  EXPECT_EQ(post(target, identity(90001, "X", "eve", 0), 12), no);
+  EXPECT_EQ(post(target, identity(90001, "", "u", 0), 12), no);
+  EXPECT_EQ(post(unowned, identity(90001, "", "u", 0), 12), no);
+  EXPECT_EQ(post(target, nullptr, 12), no);
+  EXPECT_EQ(base_of(a.sched(), target), 9);
+  EXPECT_EQ(base_of(a.sched(), unowned), 5);
+  se::async_scheduler::ingress_stats after = a.sched().ingress_counters();
+  EXPECT_EQ(after.priority_refused, before.priority_refused + 7);
+  EXPECT_EQ(after.control_refused, before.control_refused);
+  EXPECT_EQ(after.throw_dropped, before.throw_dropped);
+  // Raised to the target's floor; and the target itself, to its own floor.
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 0), 2), yes);
+  EXPECT_EQ(base_of(a.sched(), target), 2);
+  EXPECT_EQ(post(target, identity(target, "X", "u", 2), 6), yes);
+  EXPECT_EQ(base_of(a.sched(), target), 6);
+  EXPECT_EQ(a.sched().ingress_counters().priority_refused, before.priority_refused + 7);
+  // An ended target, and an unknown pid: refused, counted.
+  ASSERT_TRUE(a.sched().kill(target));
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 0), 12), no);
+  EXPECT_EQ(post(999999, identity(90001, "X", "u", 0), 12), no);
+  after = a.sched().ingress_counters();
+  EXPECT_EQ(after.priority_refused, before.priority_refused + 9);
+  EXPECT_EQ(after.control_refused, before.control_refused);
+  EXPECT_TRUE(a.sched().kill(unowned));
+}
+
+// set_priority_checked and get_priority_as of a pid in another group (S2-Q8, D3, D6): by the
+// directory's owner and the published row; posted, applied at the target's next pump and seen
+// once its group published (the change moved the table's generation). A pid made since its group's
+// last publish is posted unchecked here (the target decides) and reads nil.
+TEST(PriorityAsC, SetAndGetPriorityOfAPidInAnotherGroup) {
+  cvc::app app;
+  quiet_rates(app);
+  group_world a(app, "a"), b(app, "b");
+  const int caller = waiter(a, "X", "u");
+  const int host = waiter(a, "", "u");
+  const int target = waiter(b, "X", "u", 5);
+  const int other_owner = waiter(b, "Y", "u", 5);
+  const int other_uid = waiter(b, "X", "eve", 5);
+  const int unowned = waiter(b, "", "u", 5);
+  a.g().pump(kRun);
+  b.g().pump(kRun);
+  se::async_scheduler &sa = a.sched();
+  using change = se::priority_change;
+
+  // The row's priorities, as the target's own scheduler reports them.
+  const std::optional<se::priority_info> seen = sa.get_priority_as(caller, target);
+  const std::optional<se::priority_info> there = b.sched().get_priority(target);
+  ASSERT_TRUE(seen.has_value());
+  ASSERT_TRUE(there.has_value());
+  EXPECT_EQ(seen->base, there->base);
+  EXPECT_EQ(seen->effective, there->effective);
+  EXPECT_EQ(seen->floor, there->floor);
+  EXPECT_EQ(seen->policy, there->policy);
+  EXPECT_EQ(seen->floor_explicit, there->floor_explicit);
+  // Another owner, another uid, an unowned caller, an unknown pid: nil and unknown, nothing posted.
+  EXPECT_FALSE(sa.get_priority_as(caller, other_owner));
+  EXPECT_FALSE(sa.get_priority_as(caller, other_uid));
+  EXPECT_FALSE(sa.get_priority_as(host, unowned));
+  EXPECT_FALSE(sa.get_priority_as(caller, 999999));
+  EXPECT_EQ(sa.set_priority_checked(caller, other_owner, 9), change::unknown);
+  EXPECT_EQ(sa.set_priority_checked(caller, other_uid, 9), change::unknown);
+  EXPECT_EQ(sa.set_priority_checked(host, unowned, 9), change::unknown);
+  EXPECT_EQ(sa.set_priority_checked(caller, 999999, 9), change::unknown);
+  // A raise past the published floor: refused at the caller, nothing posted.
+  EXPECT_EQ(sa.set_priority_checked(caller, target, 4), change::refused);
+  EXPECT_FALSE(b.sched().has_pending_control());
+  // Lowered: requested; the row is as of b's last publish until b pumps again.
+  EXPECT_EQ(sa.set_priority_checked(caller, target, 8), change::applied);
+  EXPECT_TRUE(b.sched().has_pending_control());
+  EXPECT_EQ(seen_base(sa, caller, target), 5);
+  b.g().pump(kRun);
+  EXPECT_EQ(base_of(b.sched(), target), 8);
+  EXPECT_EQ(seen_base(sa, caller, target), 8);
+
+  // No row yet: nil, and posted; the target decides.
+  const int fresh = waiter(b, "X", "u", 3);
+  const int fresh_floor = waiter(b, "X", "u", 3);
+  ASSERT_FALSE(b.sched().published_info(fresh));
+  EXPECT_FALSE(sa.get_priority_as(caller, fresh));
+  EXPECT_EQ(sa.set_priority_checked(caller, fresh, 7), change::applied);
+  EXPECT_EQ(sa.set_priority_checked(caller, fresh_floor, 1), change::applied); // past its floor
+  const std::uint64_t refused = b.sched().ingress_counters().priority_refused;
+  b.g().pump(kRun);
+  EXPECT_EQ(base_of(b.sched(), fresh), 7);
+  EXPECT_EQ(base_of(b.sched(), fresh_floor), 3);
+  EXPECT_EQ(b.sched().ingress_counters().priority_refused, refused + 1);
+  EXPECT_EQ(seen_base(sa, caller, fresh), 7);
+
+  // A moved-away pid (MC.8): unknown and nil until Stage M forwards the checked kind (D6).
+  ASSERT_TRUE(app.exec_router().directory().move_away(target, "elsewhere", 7));
+  EXPECT_EQ(sa.set_priority_checked(caller, target, 9), change::unknown);
+  EXPECT_FALSE(sa.get_priority_as(caller, target));
+  EXPECT_FALSE(b.sched().has_pending_control());
+  app.exec_router().directory().forget_moved_away(target);
+  // The local path is today's: the caller sees itself and its group's own.
+  EXPECT_EQ(seen_base(sa, caller, caller), 0);
+  EXPECT_FALSE(sa.get_priority_as(caller, host)); // another owner, locally
+  EXPECT_EQ(sa.set_priority_checked(host, caller, 9), change::unknown);
+}
+
+// A pid the directory names in the caller's own group that its table lacks is on its way in (a
+// spawn entry queued there): the change queues behind it and applies once it is made.
+TEST(PriorityAsC, APidOnItsWayInGetsTheChangeBehindIt) {
+  t3_world w;
+  se::execute_options o;
+  o.owner = "X";
+  o.uid = "u";
+  const int caller =
+      w.a->execute(std::string("(begin (set i 0) (while (< i 9) (set i (+ i 1))) i)"), o);
+  const int drawn = w.draw();
+  w.dir().add(drawn, w.a->route(), "X");
+  ASSERT_TRUE(w.a->sched().post_process(t3_spawn(drawn, kT4Loop, o)));
+  EXPECT_EQ(w.a->sched().set_priority_checked(caller, drawn, 6), se::priority_change::applied);
+  t3_world::pump(*w.a);
+  ASSERT_TRUE(w.a->sched().get_priority(drawn));
+  EXPECT_EQ(w.a->sched().get_priority(drawn)->base, 6);
+  EXPECT_EQ(t3_int(w.a->sched(), drawn), 44850);
+}
+
+// owner_rows (S2-Q8): the owner's rows in every group but `except`, from each group's last
+// publish, in pid order, each where the directory has it; nothing for owner "".
+TEST(OwnerRowsC, AnOwnersRowsInTheOtherGroupsInPidOrder) {
+  cvc::app app;
+  quiet_rates(app);
+  group_world a(app, "a"), b(app, "b");
+  group0_world zero(app);
+  const int in_b = b.submit(kWaits, "X");
+  const int in_a = a.submit(kWaits, "X");
+  const int in0 = zero.submit(kWaits, "X");
+  const int other = b.submit(kWaits, "Y");
+  const int unowned = b.submit(kWaits, "");
+  const int in_b2 = b.submit(kWaits, "X");
+  a.g().pump(kRun);
+  b.g().pump(kRun);
+  zero.pump();
+  const se::exec_router &r = app.exec_router();
+  EXPECT_EQ(pids_of(r.owner_rows("X", &a.sched())), (std::vector<int>{in_b, in0, in_b2}));
+  EXPECT_EQ(pids_of(r.owner_rows("X", &b.sched())), (std::vector<int>{in_a, in0}));
+  EXPECT_EQ(pids_of(r.owner_rows("X", nullptr)), (std::vector<int>{in_b, in_a, in0, in_b2}));
+  EXPECT_EQ(pids_of(r.owner_rows("Y", &a.sched())), (std::vector<int>{other}));
+  EXPECT_TRUE(r.owner_rows("", nullptr).empty());
+  EXPECT_TRUE(r.owner_rows("Z", nullptr).empty());
+  // The groups' published rows.
+  const std::vector<se::published_process> rows = r.owner_rows("X", &a.sched());
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0].owner, "X");
+  EXPECT_EQ(rows[0].status, se::process_status::waiting);
+  // One made since its group's last publish is listed once it published; one reaped is not,
+  // even before its group publishes again (the directory no longer has it).
+  const int later = b.submit(kWaits, "X");
+  EXPECT_EQ(pids_of(r.owner_rows("X", &a.sched())), (std::vector<int>{in_b, in0, in_b2}));
+  b.g().pump(kRun);
+  EXPECT_EQ(pids_of(r.owner_rows("X", &a.sched())), (std::vector<int>{in_b, in0, in_b2, later}));
+  ASSERT_TRUE(b.sched().kill(in_b2));
+  ASSERT_TRUE(b.sched().reap(in_b2));
+  ASSERT_TRUE(b.sched().published_info(in_b2)) << "b's row, until its next publish";
+  EXPECT_EQ(pids_of(r.owner_rows("X", &a.sched())), (std::vector<int>{in_b, in0, later}));
+  (void)unowned;
+  EXPECT_TRUE(app.exec_scheduler().kill(in0));
+  zero.pump();
+}
+
+// A process moved between groups (Stage 3) while its source's row is stale (no publish there since
+// the detach) is listed once, from the group the directory names.
+TEST(OwnerRowsC, AProcessMidMoveIsListedOnceWhereTheDirectoryHasIt) {
+  t3_world w;
+  se::execute_options o;
+  o.owner = "X";
+  const int twin = t4_movable(w, *w.a, kT4Loop, o); // stays: a is one of X's groups
+  const int pid = t4_movable(w, *w.a, kT4Loop, o);
+  w.a->pump(se::pump_budget{40, kT3Inf}); // both part way, ready, published
+  ASSERT_TRUE(w.a->sched().published_info(pid));
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress(); // detached: the directory names b; a has not published since
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  ASSERT_EQ(w.dir().find(pid)->group, w.b->route());
+  ASSERT_TRUE(w.a->sched().published_info(pid)) << "a's row, stale until its next publish";
+  const se::exec_router &r = w.app.exec_router();
+  EXPECT_EQ(pids_of(r.owner_rows("X", nullptr)), (std::vector<int>{twin, pid})); // b's arriving
+  EXPECT_EQ(pids_of(r.owner_rows("X", &w.b->sched())), (std::vector<int>{twin}));
+  w.b->pump(se::pump_budget{10, kT3Inf}); // adopted, published
+  EXPECT_EQ(pids_of(r.owner_rows("X", nullptr)), (std::vector<int>{twin, pid}));
+  EXPECT_EQ(pids_of(r.owner_rows("X", &w.a->sched())), (std::vector<int>{pid}));
+  t3_world::pump(*w.b);
+  t3_world::pump(*w.a);
+  EXPECT_EQ(t3_int(w.b->sched(), pid), 44850);
+  EXPECT_EQ(t3_int(w.a->sched(), twin), 44850);
+}
+
+} // namespace c_tests
+
+// --- S2c (R) ---
+// S2c.2's msg-pending across groups (MS-11; S2c-report D4): while the router is on, a home
+// publishes, at each run loop's end, the pending count of every key whose FIFO changed since its
+// last publish; msg-pending in a group the key is not homed in reads it.
+
+// A home's published counts follow its FIFOs a pump behind: host posts with no receiver, a pop, a
+// receive, a requeue at the front, a family's keys taken by a move, and the last pop (the key
+// erased). A key never sent on, and a '#' key, read 0, here and through the router.
+TEST(RouterS2cR, AHomePublishesItsPendingCountsAtEachPump) {
+  cvc::app app;
+  r_world h(app, "h", {"h"}); // a prefix: the router on
+  ASSERT_TRUE(app.exec_router().active());
+  for (const char *m : {"a", "b", "c"})
+    ASSERT_TRUE(h.sched->post_message("h.k", str(m)));
+  ASSERT_TRUE(h.sched->post_message("h.r#1", str("reply")));
+  h.sched->drain_ingress(); // queued, and no run loop has ended since
+  EXPECT_EQ(h.sched->pending_message_count("h.k"), 3u);
+  EXPECT_EQ(h.sched->published_pending("h.k"), 0u) << "published before a run loop ended";
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.k"), 3u);
+  EXPECT_EQ(app.exec_router().published_pending("h.k"), 3u);
+  EXPECT_EQ(h.sched->published_pending("h.none"), 0u);
+  EXPECT_EQ(app.exec_router().published_pending("h.none"), 0u);
+  EXPECT_EQ(h.sched->published_pending("h.r#1"), 0u) << "a '#' key is never routed";
+  EXPECT_EQ(app.exec_router().published_pending("h.r#1"), 0u);
+
+  ASSERT_TRUE(h.sched->pop_pending_message("h.k"));
+  EXPECT_EQ(h.sched->published_pending("h.k"), 3u) << "changed before its next publish";
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.k"), 2u);
+  const int pid = h.submit(R"((msg-recv "h.k"))");
+  h.pump();
+  ASSERT_TRUE(se::is_finished(h.status(pid)));
+  EXPECT_EQ(h.sched->published_pending("h.k"), 1u);
+  ASSERT_TRUE(h.sched->post_route(entry(route_kind::requeue, "h.k", str("z"))));
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.k"), 2u);
+
+  ASSERT_TRUE(h.sched->post_message("h.fam.box", str("x")));
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.fam.box"), 1u);
+  const std::vector<std::string> roots{"h.fam"};
+  EXPECT_EQ(h.sched->take_pending_messages(roots, {}).size(), 1u);
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.fam.box"), 0u);
+
+  EXPECT_EQ(drain_fifo(*h.sched, "h.k"), (std::vector<std::string>{"z", "c"}));
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.k"), 0u);
+  EXPECT_EQ(app.exec_router().published_pending("h.k"), 0u);
+}
+
+// msg-pending in a group the key is not homed in reads its home's published count (MS-11): 0 until
+// the home applied the sends and published, then each change one pump of the home later (here a
+// receive in the reader's group, which its home answers from the FIFO).
+TEST(RouterS2cR, MsgPendingElsewhereReadsTheHomesCount) {
+  cvc::app app;
+  r_world h(app, "h", {"h"}), r(app, "r");
+  const auto pending = [&] {
+    const int pid = r.submit(R"((msg-pending "h.k"))");
+    r.pump();
+    const std::optional<value_t> n = r.sched->get_result(pid);
+    return n ? se::to_string(*n) : std::string("(no result)");
+  };
+  const int ps = r.submit(R"((begin (msg-send "h.k" "a") (msg-send "h.k" "b") "sent"))");
+  r.pump();
+  ASSERT_EQ(r.result(ps), "sent");
+  EXPECT_EQ(pending(), "0") << "its home has not applied the sends";
+  h.pump();
+  EXPECT_EQ(pending(), "2");
+  EXPECT_EQ(r.sched->pending_message_count("h.k"), 2u);
+  EXPECT_EQ(r.sched->total_pending_messages(), 0u) << "the FIFO is at the home";
+
+  const int pr = r.submit(kReceive);
+  r.pump(); // subscribes at h
+  EXPECT_EQ(pending(), "2") << "its home has not answered";
+  h.pump(); // answers from its FIFO: one left
+  r.pump();
+  EXPECT_EQ(r.result(pr), "a");
+  EXPECT_EQ(pending(), "1");
+  EXPECT_EQ(drain_fifo(*h.sched, "h.k"), (std::vector<std::string>{"b"}));
+  EXPECT_EQ(pending(), "1") << "a pump stale";
+  h.pump();
+  EXPECT_EQ(pending(), "0");
+}
+
+// The router turning on: a home's FIFOs that changed while it was off were never recorded, so the
+// first publish with it on takes every key. An off and on again between two publishes moves the
+// router's epoch, which does the same; and a publish with it off drops what was published.
+TEST(RouterS2cR, KeysPendingBeforeTheRouterTurnedOnArePublished) {
+  cvc::app app;
+  r_world g0(app);
+  ASSERT_TRUE(g0.sched->post_message("q.k", str("a")));
+  ASSERT_TRUE(g0.sched->post_message("q.k", str("b")));
+  g0.pump();
+  ASSERT_FALSE(app.exec_router().active());
+  EXPECT_EQ(g0.sched->published_pending("q.k"), 0u) << "published with the router off";
+  auto p = std::make_unique<r_world>(app, "p", std::vector<std::string>{"p"}); // on
+  g0.pump(); // nothing changed since its last publish
+  EXPECT_EQ(g0.sched->published_pending("q.k"), 2u);
+  EXPECT_EQ(p->sched->pending_message_count("q.k"), 2u) << "homed at group 0 for p";
+
+  p.reset(); // off
+  ASSERT_FALSE(app.exec_router().active());
+  ASSERT_TRUE(g0.sched->pop_pending_message("q.k"));                        // not recorded
+  p = std::make_unique<r_world>(app, "p2", std::vector<std::string>{"p2"}); // on again
+  g0.pump();
+  EXPECT_EQ(g0.sched->published_pending("q.k"), 1u) << "a change made while off was missed";
+  EXPECT_EQ(p->sched->pending_message_count("q.k"), 1u);
+
+  p.reset();
+  g0.pump(); // off
+  EXPECT_EQ(g0.sched->published_pending("q.k"), 0u) << "kept with the router off";
+  EXPECT_EQ(g0.sched->pending_message_count("q.k"), 1u);
+}
+
+// RT-1: with group 0 alone, msg-pending reads the local FIFO as today, nothing is published, and
+// the router is never consulted, exec_router::published_pending's included.
+TEST(RouterS2cR, OneGroupPublishesNothingAndNeverConsults) {
+  cvc::app app;
+  r_world g0(app);
+  const int pid = g0.submit(R"((begin (msg-send "z" "a") (msg-send "z" "b") (msg-pending "z")))");
+  g0.pump();
+  const std::optional<value_t> n = g0.sched->get_result(pid);
+  ASSERT_TRUE(n);
+  EXPECT_EQ(se::to_string(*n), "2");
+  EXPECT_EQ(g0.sched->published_pending("z"), 0u);
+  EXPECT_EQ(app.exec_router().published_pending("z"), 0u);
+  EXPECT_FALSE(app.exec_router().active());
+  EXPECT_EQ(app.exec_router().consulted(), 0u);
+}
+
+// On a continuous pool (threads 0, 1, 2, 4): a process in R polls (msg-pending) of a key homed at H
+// while S sends to it, and sees every message once H applied and published them: read on R's
+// thread from H's publish on another. CVC_ROUTER_R_THREADS=<n> runs one thread count.
+TEST(RouterS2cR, MsgPendingElsewhereOnAPool) {
+  std::vector<unsigned> counts{0, 1, 2, 4};
+  if (const char *v = std::getenv("CVC_ROUTER_R_THREADS"); v && *v)
+    counts = {static_cast<unsigned>(std::strtoul(v, nullptr, 10))};
+  constexpr int kMessages = 200;
+  for (const unsigned threads : counts) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    cvc::app app;
+    cvc::state::instance(app)("state_exec.defaults.limits.async_steps_per_cpu_ms")
+        .value(std::string("0"));
+    cvc::pool_options opts;
+    opts.threads = threads;
+    opts.pump_steps = 97;
+    opts.pump_seconds = std::numeric_limits<double>::infinity();
+    cvc::exec_pool &pool = app.exec_pool(opts);
+    r_world h(app, "h", {"h"}), r(app, "r"), s(app, "s");
+    const std::string n = std::to_string(kMessages);
+    const int pr = r.submit("(begin (set seen 0) (while (< seen " + n +
+                            ") (begin (set seen (msg-pending \"h.k\")) (if (< seen " + n +
+                            ") (sleep 0.001) nil))) seen)");
+    const int ps =
+        s.submit("(begin (for i (range " + n + ") (msg-send \"h.k\" (str i))) \"sent\")");
+    for (r_world *w : {&h, &r, &s})
+      pool.attach(*w->group);
+    bool done = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!done &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60)) { // hang guard
+      if (!pool.pump_host(std::numeric_limits<double>::infinity()))
+        pool.wait_for_work(0.01);
+      pool.with_group(*r.group, [&] { done = se::is_finished(r.status(pr)); });
+    }
+    for (r_world *w : {&h, &r, &s})
+      pool.detach(*w->group);
+    ASSERT_TRUE(done) << "the reader never saw every message";
+    const std::optional<value_t> seen = r.sched->get_result(pr);
+    ASSERT_TRUE(seen);
+    EXPECT_EQ(se::to_string(*seen), n);
+    EXPECT_EQ(s.result(ps), "sent");
+    EXPECT_EQ(h.sched->pending_message_count("h.k"), static_cast<std::size_t>(kMessages));
+    EXPECT_EQ(h.sched->published_pending("h.k"), static_cast<std::size_t>(kMessages));
+  }
+}
+
+// --- S2c: across groups (S2.md 4) ---
+//
+// K's cases (S2c.6: MS-11, the merged ps and inspect), written against S2c.0's declarations
+// (async_scheduler::published_pending, exec_router::owner_rows and published_pending) before
+// S2c.2. The groups are rt_nodes pumped by hand, so a read in one group follows the pump of
+// another that published what it reads; the moved process's cell uses Stage 3's pool.move
+// between the groups of a listed spawn set, each pumped fewer than 10 times (no forced move under
+// CVC_EXEC_FORCE_PROCESS_MOVE=1).
+
+namespace {
+
+// `script` submitted to group node `n` as `owner` and `uid`.
+int s2ck_submit_as(rt_node &n, const std::string &script, const std::string &owner,
+                   const std::string &uid) {
+  execute_options o;
+  o.env = environment::extend(n.env());
+  o.max_time = kRtProcessCeiling;
+  o.owner = owner;
+  o.uid = uid;
+  return n.group()->execute(script, o);
+}
+
+// Pump `n` by hand until `pid` ended (a hang guard of 200 pumps): what it came to.
+std::string s2ck_run(rt_node &n, int pid) {
+  for (int i = 0; i < 200 && !n.finished(pid); ++i)
+    n.pump();
+  return n.outcome(pid);
+}
+
+// A value as text: a string bare, anything else as to_string writes it.
+std::string s2ck_text(const value_t &v) {
+  if (const auto *s = std::get_if<std::string>(&v.v))
+    return *s;
+  return to_string(v);
+}
+
+// One dict of a result: its keys in order, and each key's value as text.
+struct s2ck_dict {
+  std::vector<std::string> keys;
+  std::map<std::string, std::string> text;
+  std::map<std::string, value_t> value;
+  std::string at(const std::string &k) const {
+    const auto it = text.find(k);
+    return it == text.end() ? "<absent>" : it->second;
+  }
+};
+
+s2ck_dict s2ck_dict_of(const value_t &v) {
+  s2ck_dict out;
+  if (const auto *d = std::get_if<dict_ptr>(&v.v))
+    for (const auto &[k, x] : **d) {
+      out.keys.push_back(k);
+      out.text[k] = s2ck_text(x);
+      out.value.emplace(k, x);
+    }
+  return out;
+}
+
+// `pid`'s result at `sched` as a list of dicts (a (ps)): empty, and a failure, for anything else.
+std::vector<s2ck_dict> s2ck_rows(async_scheduler &sched, int pid) {
+  std::vector<s2ck_dict> out;
+  const std::optional<value_t> r = sched.get_result(pid);
+  if (!r || !std::holds_alternative<list_ptr>(r->v)) {
+    ADD_FAILURE() << "(ps) gave no list: " << rt_outcome(sched, pid);
+    return out;
+  }
+  for (const value_t &x : *std::get<list_ptr>(r->v))
+    out.push_back(s2ck_dict_of(x));
+  return out;
+}
+
+std::vector<int> s2ck_pids(const std::vector<s2ck_dict> &rows) {
+  std::vector<int> out;
+  for (const s2ck_dict &d : rows)
+    out.push_back(std::atoi(d.at("pid").c_str()));
+  return out;
+}
+
+// The pids of `sched`'s table of `owner` ("" every one), in its list_processes order.
+std::vector<int> s2ck_local_pids(async_scheduler &sched, const std::string &owner) {
+  std::vector<int> out;
+  for (const process_info &i : sched.list_processes())
+    if (owner.empty() || i.owner == owner)
+      out.push_back(i.pid);
+  return out;
+}
+
+// A (ps) row's keys, in local (ps)'s order.
+std::vector<std::string> s2ck_ps_keys() {
+  return {"pid", "name", "status", "priority", "uid", "steps", "scope", "owner"};
+}
+
+} // namespace
+
+// MS-11 (td 8.4; S2-Q9, S2.md 4; S2c.2): (msg-pending key) in a group other than the key's home
+// reads the count the home last published, so it is at most a pump stale. H homes docs.h; S sends
+// to docs.h.k, R reads. Before H drained the sends R reads 0; once H pumped, 3; a fourth send
+// posted and not yet drained: still 3; after H's next pump, 4; a receiver at H takes one: 3 after
+// that pump; three more taken: 0. With group 0 alone (RT-1), msg-pending never consults the
+// router.
+TEST(Router, MS11_RemotePendingIsAtMostAPumpStale) {
+  {
+    SCOPED_TRACE("a key homed in another group");
+    rt_app a(rt_pool(0));
+    rt_node h(a.app, "h", {"docs.h"}, "h");
+    rt_node r(a.app, "r", {"docs.r"}, "r");
+    rt_node s(a.app, "s", {"docs.s"}, "s");
+    ASSERT_TRUE(a.router().active());
+    const auto pending = [&] {
+      return s2ck_run(r, r.submit("(msg-pending \"" + std::string(kMsKey) + "\")"));
+    };
+    const auto send = [&](int n) {
+      std::string script = "(begin";
+      for (int k = 0; k < n; ++k)
+        script += " (msg-send \"" + std::string(kMsKey) + "\" \"m" + std::to_string(k) + "\")";
+      EXPECT_EQ(s2ck_run(s, s.submit(script + " \"sent\")")), "sent");
+    };
+    const auto take = [&](int n) {
+      std::vector<int> pids;
+      for (int k = 0; k < n; ++k)
+        pids.push_back(h.submit(rt_recv(kMsKey)));
+      h.pump();
+      for (const int pid : pids)
+        EXPECT_TRUE(h.finished(pid))
+            << "a receive at the home did not take a pending message: " << h.outcome(pid);
+    };
+    h.pump(); // H's first run loop: nothing pending yet
+    EXPECT_EQ(pending(), "0");
+    send(3);
+    EXPECT_TRUE(h.posted()) << "S's sends were not posted to the home";
+    EXPECT_EQ(pending(), "0") << "read before the home drained the sends";
+    h.pump();
+    EXPECT_EQ(pending(), "3") << "the home's published count, after its pump";
+    send(1);
+    EXPECT_EQ(pending(), "3") << "a send not yet drained at the home: a pump stale";
+    h.pump();
+    EXPECT_EQ(pending(), "4");
+    take(1);
+    EXPECT_EQ(pending(), "3") << "one taken at the home";
+    take(3);
+    EXPECT_EQ(pending(), "0") << "all taken at the home (the key's count erased)";
+  }
+  {
+    SCOPED_TRACE("group 0 alone (RT-1)");
+    rt_app a;
+    rt_node g0(a.app);
+    EXPECT_EQ(
+        s2ck_run(g0,
+                 g0.submit(R"((begin (msg-send "ms11.q" "a") (msg-send "ms11.q" "b") "sent"))")),
+        "sent");
+    EXPECT_FALSE(a.router().active());
+    const std::uint64_t before = a.router().consulted();
+    EXPECT_EQ(s2ck_run(g0, g0.submit(R"((msg-pending "ms11.q"))")), "2");
+    EXPECT_EQ(a.router().consulted(), before) << "msg-pending consulted the router";
+  }
+}
+
+namespace {
+
+// What (ps1-move-then ps) does for PS01's own-group cell, in one step of the caller (a step
+// drains its group's ingress first, so (ps) in a later step might see the mover adopted). It posts
+// a move of `pid` to `to` (pool.post_move, which any thread may call, inside pool work too), then
+// drains the source, `from`, on a thread of its own (its token is free: nothing else pumps it), so
+// the move applies there and posts the adopt to `to`; with `republish` that drain is a pump of 0
+// steps, whose run loop republishes the source without the pid. It waits for that thread, so the
+// adopt is posted to the caller's own group while that group's pump runs the caller, and records
+// what the directory and the source show then. Then it calls its argument, the (ps) native, and
+// records whether the caller's group had adopted the mover by its end: the window is checked.
+struct s2ck_mover {
+  cvc::exec_pool *pool = nullptr;
+  const exec_directory *directory = nullptr;
+  exec_group *from = nullptr;
+  exec_group *to = nullptr;
+  int pid = -1;
+  bool republish = false;
+  bool moved = false; // the move's done, on the helper thread (read after its join)
+  std::string error;
+  bool named_to = false;   // after the move: the directory names `to`
+  bool source_row = false; // after the move: the source still publishes a row of it
+  int adopted = -1;        // after (ps): 1 when `to` had it in its table (its own pump's thread)
+
+  value_t move_then(call_args a) {
+    if (a.size() != 1 || !std::holds_alternative<native_fn>(a[0].v))
+      throw std::runtime_error("ps1-move-then: give it ps");
+    std::thread helper([this] {
+      try {
+        if (!pool->post_move(pid, *to, [this](bool ok) { moved = ok; })) {
+          error = "post_move refused";
+          return;
+        }
+        if (republish) {
+          from->pump({0, kRtInf});
+        } else {
+          async_scheduler::pump_owner_scope token(from->sched());
+          from->sched().drain_ingress();
+        }
+      } catch (const std::exception &e) {
+        error = e.what();
+      }
+    });
+    helper.join();
+    const std::optional<directory_entry> e = directory->find(pid);
+    named_to = e && e->group == to->route();
+    source_row = from->sched().published_info(pid).has_value();
+    value_t rows = std::get<native_fn>(a[0].v)(call_args(std::span<const value_t>{}, a.context()));
+    adopted = to->sched().get_process_info(pid) ? 1 : 0;
+    return rows;
+  }
+};
+
+// PS01's cell for a move into the caller's own group: a listed set "doc1" of two groups whose
+// children have (ps1-move-then); the mover spawned first (into one group), the caller second (into
+// the other); the mover's group pumped once (it publishes the mover). The caller's
+// (ps1-move-then ps) moves the mover into its own group and lists, with the adopt posted to that
+// group and not drained, the source's row stale or, with `republish`, gone. The mover is listed
+// exactly once.
+void s2ck_ps_own_group(bool republish) {
+  rt_app w(rt_pool(0));
+  cvc::exec_pool &pool = w.pool();
+  s2ck_mover m;
+  m.pool = &pool;
+  m.directory = &w.router().directory();
+  m.republish = republish;
+  cvc::spawn_set::options so;
+  so.groups = 2;
+  so.how = cvc::spawn_set::drive::listed;
+  // The children may move (the mover must): (ps1-move-then) reaches no scheduler, host or group of
+  // the child's, only the case's s2ck_mover, and only the caller, which never moves, calls it.
+  so.context = make_spawn_context(
+      nullptr,
+      [&m](const environment_ptr &env, intrinsics_context &) {
+        builtins::register_fn(env, "ps1-move-then",
+                              [mp = &m](call_args a) -> value_t { return mp->move_then(a); });
+      },
+      spawn_flags{true});
+  std::unique_ptr<cvc::spawn_set> set = s3b_make_set(w.app, "doc1", std::move(so));
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 2u);
+  execute_options eo;
+  eo.max_time = kRtProcessCeiling;
+  const int mover = set->spawn(rt_loop(), eo, nil_value());
+  const int caller = set->spawn("(ps1-move-then ps)", eo, nil_value());
+  const auto group_of = [&](int pid) -> exec_group * {
+    const std::optional<directory_entry> e = w.router().directory().find(pid);
+    for (exec_group *g : gs)
+      if (e && e->group == g->route())
+        return g;
+    return nullptr;
+  };
+  m.pid = mover;
+  m.from = group_of(mover);
+  m.to = group_of(caller);
+  ASSERT_TRUE(m.from && m.to && m.from != m.to) << "the mover and the caller share a group";
+  const std::vector<exec_group *> first{m.from}, second{m.to};
+  pool.pump_all(first, {500, kRtInf}, kRtNoDeadline); // the mover runs; its group publishes it
+  ASSERT_TRUE(m.from->sched().published_info(mover)) << "the source published no row for it";
+  pool.pump_all(second, {kRtSteps, kRtInf}, kRtNoDeadline); // the caller: the move, then (ps)
+  ASSERT_EQ(m.error, "");
+  ASSERT_TRUE(m.moved) << "the move was not taken";
+  ASSERT_TRUE(rt_finished(m.to->sched(), caller)) << rt_outcome(m.to->sched(), caller);
+  // The window: the directory named the caller's group, which had not adopted the mover by the
+  // end of its (ps).
+  ASSERT_TRUE(m.named_to) << "the directory did not name the target after the move";
+  ASSERT_EQ(m.adopted, 0) << "(ps) not run (-1), or the mover adopted by its end (1)";
+  EXPECT_EQ(m.source_row, !republish) << "the source's row of the mover after the move";
+  const std::vector<int> pids = s2ck_pids(s2ck_rows(m.to->sched(), caller));
+  EXPECT_EQ(std::count(pids.begin(), pids.end(), mover), 1)
+      << "a process moving into the caller's own group, listed "
+      << std::count(pids.begin(), pids.end(), mover) << " times";
+  EXPECT_EQ(pids, (std::vector<int>{caller, mover})) << "the caller's row, then the mover's";
+}
+
+} // namespace
+
+// S2c ps (S2-Q8, S2.md 4; S2c.2): an owned caller's (ps) lists its owner's processes in every
+// group, from the other groups' published rows. Groups B (created first, so its pids are lower)
+// and A of owner doc1, U unowned. B runs b1 and b2 (doc1, uid ub) and bx (doc2); A runs a1
+// (doc1). Once B published:
+// - a doc1 caller in A lists A's doc1 rows first, as local (ps) does, then b1 and b2 in pid order,
+//   with the local rows' keys, and pid, name, status, priority (the base), uid, scope and owner as
+//   B's table has them; bx is absent;
+// - a doc2 caller in A lists itself, then bx;
+// - an unowned caller in U lists U's rows only.
+// A process moved between groups (pool.post_move between a listed set's two groups, applied at
+// the source's drain) is listed exactly once at each point: with the target's adopt posted and the
+// source's row stale; with the source republished without it (a 0-step pump) and the target's
+// adopt still posted; and once the target published it. And moved into the caller's own group
+// (s2ck_ps_own_group), with the source's row stale, then with it republished: listed exactly
+// once, though the caller's live table has no row of it then (the directory places it in the
+// caller's own group, whose arriving row has it).
+TEST(Router, S2cPS01_MergedPsAcrossGroups) {
+  {
+    SCOPED_TRACE("two groups of one owner");
+    rt_app w(rt_pool(0));
+    rt_node b(w.app, "ps1b", {"docs.ps1b"}, "doc1");
+    rt_node a(w.app, "ps1a", {"docs.ps1a"}, "doc1");
+    rt_node u(w.app, "ps1u", {"docs.ps1u"}, "");
+    const int b1 = s2ck_submit_as(b, rt_loop(), "doc1", "ub");
+    const int b2 = s2ck_submit_as(b, rt_loop(), "doc1", "ub");
+    const int bx = s2ck_submit_as(b, rt_loop(), "doc2", "ux");
+    const int a1 = s2ck_submit_as(a, rt_loop(), "doc1", "ua");
+    b.pump(); // B publishes its rows
+    a.pump();
+    ASSERT_TRUE(b.sched().published_info(b1)) << "B published no row for b1";
+
+    const int c1 = s2ck_submit_as(a, "(ps)", "doc1", "ua");
+    s2ck_run(a, c1);
+    const std::vector<s2ck_dict> rows = s2ck_rows(a.sched(), c1);
+    std::vector<int> want = s2ck_local_pids(a.sched(), "doc1");
+    {
+      std::vector<int> local = want;
+      std::sort(local.begin(), local.end());
+      EXPECT_EQ(local, (std::vector<int>{a1, c1})) << "A's own doc1 rows";
+    }
+    want.push_back(b1);
+    want.push_back(b2);
+    EXPECT_EQ(s2ck_pids(rows), want) << "A's rows, then B's of doc1 in pid order";
+    for (const s2ck_dict &d : rows)
+      EXPECT_EQ(d.keys, s2ck_ps_keys()) << "pid " << d.at("pid");
+    for (const process_info &i : b.sched().list_processes()) {
+      if (i.pid != b1 && i.pid != b2)
+        continue;
+      SCOPED_TRACE("B's pid " + std::to_string(i.pid));
+      const auto it = std::find_if(rows.begin(), rows.end(), [&](const s2ck_dict &d) {
+        return d.at("pid") == std::to_string(i.pid);
+      });
+      if (it == rows.end())
+        continue; // the pid list above failed
+      EXPECT_EQ(it->at("name"), i.name);
+      EXPECT_EQ(it->at("status"), to_string(i.status));
+      EXPECT_EQ(it->at("priority"), std::to_string(i.priority));
+      EXPECT_EQ(it->at("uid"), "ub");
+      EXPECT_EQ(it->at("scope"), i.scope);
+      EXPECT_EQ(it->at("owner"), "doc1");
+      EXPECT_TRUE(std::holds_alternative<int64_t>(it->value.at("steps").v));
+    }
+
+    const int c2 = s2ck_submit_as(a, "(ps)", "doc2", "ux");
+    s2ck_run(a, c2);
+    EXPECT_EQ(s2ck_pids(s2ck_rows(a.sched(), c2)), (std::vector<int>{c2, bx}))
+        << "another owner's caller: its own rows here, then bx";
+
+    const int cu = s2ck_submit_as(u, "(ps)", "", "");
+    s2ck_run(u, cu);
+    EXPECT_EQ(s2ck_pids(s2ck_rows(u.sched(), cu)), (std::vector<int>{cu}))
+        << "an unowned caller's (ps) is local";
+  }
+  {
+    SCOPED_TRACE("a process moved between groups");
+    rt_app w(rt_pool(0));
+    cvc::exec_pool &pool = w.pool();
+    rt_node a(w.app, "ps1m", {"docs.ps1m"}, "doc1");
+    std::unique_ptr<cvc::spawn_set> set =
+        s3b_make_set(w.app, "doc1", {.groups = 2, .how = cvc::spawn_set::drive::listed});
+    ASSERT_TRUE(set);
+    const std::vector<exec_group *> gs = set->groups();
+    ASSERT_EQ(gs.size(), 2u);
+    std::vector<int> kids;
+    execute_options eo;
+    eo.max_time = kRtProcessCeiling;
+    for (int k = 0; k < 3; ++k)
+      kids.push_back(set->spawn(rt_loop(), eo, nil_value()));
+    pool.pump_all(gs, {500, kRtInf}, kRtNoDeadline); // each group once: they publish
+    const int mover = kids[0];
+    const std::optional<directory_entry> at = w.router().directory().find(mover);
+    ASSERT_TRUE(at);
+    exec_group *const src = at->group == gs[0]->route() ? gs[0] : gs[1];
+    exec_group *const to = src == gs[0] ? gs[1] : gs[0];
+    ASSERT_TRUE(src->sched().published_info(mover)) << "the source published no row for it";
+    // A doc1 caller's (ps) in A: its pids, and what they should be (A's doc1 rows, the callers so
+    // far, then the children in pid order).
+    std::vector<int> sorted_kids = kids;
+    std::sort(sorted_kids.begin(), sorted_kids.end());
+    const auto listed = [&] {
+      const int c = s2ck_submit_as(a, "(ps)", "doc1", "ua");
+      s2ck_run(a, c);
+      std::vector<int> want = s2ck_local_pids(a.sched(), "doc1");
+      want.insert(want.end(), sorted_kids.begin(), sorted_kids.end());
+      return std::make_pair(s2ck_pids(s2ck_rows(a.sched(), c)), want);
+    };
+    {
+      const auto [pids, want] = listed();
+      EXPECT_EQ(pids, want) << "before the move";
+    }
+    // The move posted (post_move: pool.move's wait would drain the target too) and applied at the
+    // source's drain, which posts the adopt to the target and does not publish.
+    bool moved = false;
+    ASSERT_TRUE(pool.post_move(mover, *to, [&moved](bool ok) { moved = ok; }));
+    {
+      async_scheduler::pump_owner_scope token(src->sched());
+      src->sched().drain_ingress();
+    }
+    ASSERT_TRUE(moved) << "the move was refused";
+    const std::optional<directory_entry> now = w.router().directory().find(mover);
+    ASSERT_TRUE(now && now->group == to->route()) << "the directory does not name the target";
+    const std::vector<exec_group *> source{src}, target{to};
+    {
+      SCOPED_TRACE("the target's adopt posted, the source's row stale");
+      ASSERT_TRUE(src->sched().published_info(mover));
+      ASSERT_FALSE(to->sched().get_process_info(mover));
+      const auto [pids, want] = listed();
+      EXPECT_EQ(std::count(pids.begin(), pids.end(), mover), 1);
+      EXPECT_EQ(pids, want);
+    }
+    pool.pump_all(source, {0, kRtInf}, kRtNoDeadline); // the source republishes without it
+    {
+      SCOPED_TRACE("the target's adopt posted, the source republished");
+      ASSERT_FALSE(src->sched().published_info(mover));
+      ASSERT_FALSE(to->sched().get_process_info(mover));
+      const auto [pids, want] = listed();
+      EXPECT_EQ(std::count(pids.begin(), pids.end(), mover), 1);
+      EXPECT_EQ(pids, want);
+    }
+    pool.pump_all(target, {500, kRtInf}, kRtNoDeadline); // the target publishes it
+    ASSERT_TRUE(to->sched().published_info(mover)) << "the target published no row for it";
+    {
+      const auto [pids, want] = listed();
+      EXPECT_EQ(pids, want) << "after the target published: each child once";
+    }
+  }
+  if (threads_compiled_in) { // (ps1-move-then)'s drain runs on a thread of its own
+    for (const bool republish : {false, true}) {
+      SCOPED_TRACE(republish ? "moved into the caller's own group, the source republished"
+                             : "moved into the caller's own group, the source's row stale");
+      s2ck_ps_own_group(republish);
+    }
+  }
+}
+
+// S2c inspect (S2-Q9, S2.md 4; S2c.2): (inspect pid) of a process in another group of the caller's
+// owner has elapsed_time (its row's run_seconds) and memory (its row's memory), as local inspect
+// names them, and pid, name, status, priority, uid, scope, owner, steps, parent_pid, locks_held,
+// effective_priority and priority_floor from the row, as before.
+TEST(Router, S2cPS02_InspectElsewhereHasElapsedAndMemory) {
+  rt_app w(rt_pool(0));
+  rt_node b(w.app, "ps2b", {"docs.ps2b"}, "doc1");
+  rt_node a(w.app, "ps2a", {"docs.ps2a"}, "doc1");
+  const int b1 = s2ck_submit_as(b, rt_loop(), "doc1", "ub");
+  b.pump();
+  const std::optional<published_process> row = b.sched().published_info(b1);
+  ASSERT_TRUE(row) << "B published no row for b1";
+  const int c = s2ck_submit_as(a, "(inspect " + std::to_string(b1) + ")", "doc1", "ua");
+  s2ck_run(a, c);
+  const std::optional<value_t> r = a.sched().get_result(c);
+  ASSERT_TRUE(r && std::holds_alternative<dict_ptr>(r->v)) << a.outcome(c);
+  const s2ck_dict d = s2ck_dict_of(*r);
+  std::string keys;
+  for (const std::string &k : d.keys)
+    keys += k + " ";
+  SCOPED_TRACE("keys: " + keys);
+  ASSERT_TRUE(d.value.count("elapsed_time")) << "no elapsed_time";
+  ASSERT_TRUE(d.value.count("memory")) << "no memory";
+  const value_t &elapsed = d.value.at("elapsed_time");
+  ASSERT_TRUE(std::holds_alternative<double>(elapsed.v)) << "elapsed_time is not a float";
+  EXPECT_EQ(std::get<double>(elapsed.v), row->run_seconds);
+  const value_t &memory = d.value.at("memory");
+  ASSERT_TRUE(std::holds_alternative<int64_t>(memory.v)) << "memory is not an int";
+  EXPECT_EQ(std::get<int64_t>(memory.v), static_cast<int64_t>(row->memory));
+  EXPECT_EQ(d.at("pid"), std::to_string(b1));
+  EXPECT_EQ(d.at("name"), row->name);
+  EXPECT_EQ(d.at("status"), to_string(row->status));
+  EXPECT_EQ(d.at("priority"), std::to_string(row->base_priority));
+  EXPECT_EQ(d.at("uid"), "ub");
+  EXPECT_EQ(d.at("scope"), row->scope);
+  EXPECT_EQ(d.at("owner"), "doc1");
+  EXPECT_EQ(d.at("steps"), std::to_string(row->steps));
+  EXPECT_EQ(d.at("parent_pid"), std::to_string(row->parent_pid));
+  EXPECT_EQ(d.at("locks_held"), std::to_string(row->locks_held.size()));
+  EXPECT_EQ(d.at("effective_priority"), std::to_string(row->effective_priority));
+  EXPECT_EQ(d.at("priority_floor"), std::to_string(row->floor));
+}
+
+// --- S2c (F2) ---
+
+#include <cvc/state/state_exec/exceptions.h> // exception_summary
+
+namespace {
+
+// (msg-pending key) read by a new process in `w`'s group, pumped once: its result as text.
+std::string f2_pending(r_world &w, const std::string &key) {
+  const int pid = w.submit("(msg-pending \"" + key + "\")");
+  w.pump();
+  const std::optional<value_t> n = w.sched->get_result(pid);
+  return n ? se::to_string(*n) : std::string("(no result)");
+}
+
+// A process of `owner` parked in `w`'s scheduler (a receive on a key nothing sends), not yet run.
+int f2_parked(r_world &w, const std::string &owner, const std::string &key) {
+  se::execute_options o;
+  o.env = se::environment::extend(w.env);
+  o.owner = owner;
+  o.max_time = 300.0; // a backstop only
+  const std::string src = "(get-attr (msg-recv \"" + key + "\") \"payload\")";
+  return w.group ? w.group->execute(src, o) : w.sched->execute(src, o);
+}
+
+// How `pid` ended, for a failure's message.
+std::string f2_how(r_world &w, int pid) {
+  const std::optional<value_t> e = w.sched->get_exit_exception(pid);
+  return e ? se::exception_summary(*e) : w.sched->get_exit_error(pid).value_or("");
+}
+
+} // namespace
+
+// R2b SF-2: group 0, alone (the router off), holds two messages on a key no prefix covers, and is
+// idle: no process, nothing queued. A prefixed group's registration turns the router on, and
+// nothing else is posted to group 0: the next frame pumps it all the same (the registration's
+// no-op), its run loop publishes every key, and msg-pending in the other group reads 2. Before,
+// nothing pumped an idle group 0 and the read stayed 0. A registration with the router on already
+// posts nothing, the no-op changes no FIFO or counter, and a group 0 that holds no message is not
+// woken (a frame pumps it no more than before).
+TEST(RouterF2, GroupZerosCountsArePublishedWhenTheRouterTurnsOn) {
+  cvc::app app;
+  se::async_scheduler &g0 = app.exec_scheduler();
+  {
+    r_world c(app, "c", {"c"}); // on, group 0 holding nothing
+    EXPECT_FALSE(g0.has_pending_ingress()) << "a group 0 with no message was woken";
+  } // off
+  ASSERT_FALSE(app.exec_router().active());
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("a")));
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("b")));
+  app.exec_pump_frame(); // group 0 pumped for them: queued
+  ASSERT_FALSE(app.exec_router().active());
+  ASSERT_FALSE(g0.has_pending_ingress());
+  ASSERT_EQ(g0.pending_message_count("jobs.q"), 2u);
+  EXPECT_EQ(g0.published_pending("jobs.q"), 0u) << "published with the router off";
+  const se::async_scheduler::ingress_stats before = g0.ingress_counters();
+  r_world d(app, "d", {"d"}); // on
+  ASSERT_TRUE(app.exec_router().active());
+  app.exec_pump_frame();
+  EXPECT_EQ(g0.published_pending("jobs.q"), 2u) << "group 0 was not pumped once the router was on";
+  EXPECT_EQ(f2_pending(d, "jobs.q"), "2");
+  EXPECT_FALSE(g0.has_pending_ingress());
+  EXPECT_EQ(g0.pending_message_count("jobs.q"), 2u) << "the no-op changed a FIFO";
+  const se::async_scheduler::ingress_stats after = g0.ingress_counters();
+  EXPECT_EQ(after.control_refused, before.control_refused);
+  EXPECT_EQ(after.throw_dropped, before.throw_dropped);
+  EXPECT_EQ(after.destroy_dropped, before.destroy_dropped);
+  EXPECT_EQ(after.stale_dropped, before.stale_dropped);
+  r_world e(app, "e", {"e"}); // the router on already
+  EXPECT_FALSE(g0.has_pending_ingress()) << "a registration with the router on posted to group 0";
+}
+
+// R2b U-1: pool.kill_owner drains group 0 on the calling thread (its token free), applying the
+// sends queued there and the kill of its last process outside a run loop; with no process and
+// nothing queued after, no frame pumps group 0. The drain publishes what it applied: msg-pending
+// in another group reads the two messages, and the killed process's published row says killed.
+// Before, both stayed as group 0's last run loop published them (0, and waiting).
+TEST(RouterF2, AKillOwnersDrainOfGroupZeroIsPublished) {
+  cvc::app app;
+  r_world zero(app);
+  r_world d(app, "d", {"d"}); // the router on
+  const int pid = f2_parked(zero, "x", "f2.never");
+  app.exec_pump_frame(); // it parks; group 0 publishes
+  ASSERT_EQ(zero.status(pid), se::process_status::waiting) << f2_how(zero, pid);
+  ASSERT_FALSE(zero.sched->has_pending_ingress());
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("a")));
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("b")));
+  app.exec_pool().kill_owner("x");
+  ASSERT_FALSE(zero.sched->has_pending_ingress());
+  ASSERT_EQ(zero.status(pid), se::process_status::killed);
+  ASSERT_EQ(zero.sched->pending_message_count("jobs.q"), 2u);
+  for (int f = 0; f < 3; ++f)
+    app.exec_pump_frame(); // group 0 is idle: skipped
+  EXPECT_EQ(zero.sched->published_pending("jobs.q"), 2u);
+  EXPECT_EQ(f2_pending(d, "jobs.q"), "2");
+  const std::optional<se::published_process> row = app.exec_router().info(pid);
+  ASSERT_TRUE(row);
+  EXPECT_EQ(row->status, se::process_status::killed) << "the kill was not published";
+}
+
+// R2b U-1 for a group attached to the calling thread (a continuous pool with no workers), the
+// half that was not a gap: kill_owner drains it under with_group, whose release queues it again,
+// so its host's next pump runs a run loop that publishes what the drain applied: msg-pending
+// elsewhere reads it, and the kill's row says killed. (It passed before the fix too.)
+TEST(RouterF2, AKillOwnersDrainOfAnAttachedGroupIsPublishedByItsHost) {
+  cvc::app app;
+  cvc::pool_options po;
+  po.threads = 0;
+  po.pump_seconds = std::numeric_limits<double>::infinity();
+  cvc::exec_pool &pool = app.exec_pool(po);
+  r_world h(app, "h", {"h"}), r(app, "r");
+  const int pid = f2_parked(h, "y", "h.never");
+  pool.attach(*h.group);
+  const auto status = [&] {
+    se::process_status s = se::process_status::ready;
+    pool.with_group(*h.group, [&] { s = h.status(pid); });
+    return s;
+  };
+  const auto t0 = std::chrono::steady_clock::now();
+  while (status() != se::process_status::waiting &&
+         std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30)) // hang guard
+    pool.pump_host(std::numeric_limits<double>::infinity());
+  ASSERT_EQ(status(), se::process_status::waiting) << f2_how(h, pid);
+  for (int i = 0; i < 3; ++i)
+    pool.pump_host(std::numeric_limits<double>::infinity()); // nothing left to do there
+  ASSERT_TRUE(app.exec_router().post_message("h.q", str("a")));
+  ASSERT_TRUE(app.exec_router().post_message("h.q", str("b")));
+  pool.kill_owner("y");
+  ASSERT_EQ(status(), se::process_status::killed);
+  for (int i = 0; i < 3; ++i)
+    pool.pump_host(std::numeric_limits<double>::infinity()); // the host's loop
+  EXPECT_EQ(h.sched->published_pending("h.q"), 2u);
+  EXPECT_EQ(f2_pending(r, "h.q"), "2");
+  const std::optional<se::published_process> row = app.exec_router().info(pid);
+  ASSERT_TRUE(row);
+  EXPECT_EQ(row->status, se::process_status::killed) << "the kill was not published";
+  pool.detach(*h.group);
+}
+
+// --- S2c (F4) ---
+
+// The skeptic's U-1 (reviews/skeptic.md, "Unconfirmed"): pool.kill_owner from a group-0 callback
+// run between the steps of a group-0 run loop (an on_end that a posted kill runs: current_pid()
+// is -1 there, so kill_owner's in-pump check lets it through) drains group 0 under its token,
+// inside that run loop. Its publish runs no run loop of its own there: the outer run stays
+// running, honours a stop() made before the call, and its end publishes the kill. Before, a
+// nested 0-step run reset the outer run: is_running() read false in the callback once kill_owner
+// returned, and the run went on to its whole step budget.
+TEST(RouterF4, AKillOwnerInsideGroupZerosRunLeavesThatRunAlone) {
+  cvc::app app;
+  r_world zero(app);
+  r_world d(app, "d", {"d"}); // the router on
+  se::async_scheduler &g0 = *zero.sched;
+  cvc::exec_pool &pool = app.exec_pool();
+  const int y = f2_parked(zero, "y", "f4.never");
+  bool hooked = false, threw = false, running_after = false;
+  se::execute_options o;
+  o.env = se::environment::extend(zero.env);
+  o.owner = "x";
+  o.max_time = 300.0; // a backstop only
+  o.on_end = [&](const se::process &) {
+    hooked = true;
+    g0.stop(); // the outer run stops after this step
+    try {
+      pool.kill_owner("y");
+    } catch (...) {
+      threw = true;
+    }
+    running_after = g0.is_running();
+  };
+  const int x = g0.execute(std::string(R"((get-attr (msg-recv "f4.never") "payload"))"), o);
+  app.exec_pump_frame(); // both park
+  ASSERT_EQ(zero.status(x), se::process_status::waiting) << f2_how(zero, x);
+  ASSERT_EQ(zero.status(y), se::process_status::waiting) << f2_how(zero, y);
+  const int spinner = zero.submit(c_tests::kSpins); // runnable: the run steps it
+  se::control_cmd kill;
+  kill.what = se::control_cmd::kind::kill;
+  ASSERT_TRUE(g0.post_control(x, std::move(kill))); // applied by the run's first drain
+  constexpr std::uint64_t kBudget = 20000;
+  const std::uint64_t taken = g0.sync_run_steps(kBudget);
+  ASSERT_TRUE(hooked) << "the kill's on_end never ran";
+  EXPECT_FALSE(threw);
+  EXPECT_TRUE(running_after) << "a run nested in the outer run ended it";
+  EXPECT_LT(taken, kBudget) << "the outer run dropped the stop() made before kill_owner";
+  EXPECT_EQ(zero.status(y), se::process_status::killed);
+  const std::optional<se::published_process> row = app.exec_router().info(y);
+  ASSERT_TRUE(row);
+  EXPECT_EQ(row->status, se::process_status::killed) << "the outer run's end did not publish it";
+  g0.kill(spinner);
+}
+
+// The skeptic's F-D: group 0 published f4.k:3 while the router was on. The router went off, and
+// the FIFO was emptied outside a run loop (take_pending_messages, as a mount move takes them,
+// under the token), so no run loop saw the router off and the published map still says 3. A
+// registration that turns the router on again wakes group 0 for that alone, with no message held:
+// the frame pumps it, and its run loop publishes 0. Before, the wake waited for a message, and
+// readers in other groups saw 3 until group 0 next ran, which for an idle group 0 is never.
+TEST(RouterF2, GroupZerosStaleCountsAreClearedWhenTheRouterTurnsOn) {
+  cvc::app app;
+  se::async_scheduler &g0 = app.exec_scheduler();
+  for (const char *m : {"a", "b", "c"})
+    ASSERT_TRUE(g0.post_message("f4.k", str(m)));
+  auto g1 = std::make_unique<r_world>(app, "g1", std::vector<std::string>{"g1"}); // on
+  app.exec_pump_frame(); // group 0 queues them and publishes
+  ASSERT_EQ(g0.pending_message_count("f4.k"), 3u);
+  ASSERT_EQ(g0.published_pending("f4.k"), 3u);
+  g1.reset(); // off
+  ASSERT_FALSE(app.exec_router().active());
+  {
+    se::async_scheduler::pump_owner_scope token(g0);
+    const std::vector<std::string> roots{"f4.k"};
+    (void)g0.take_pending_messages(roots, {});
+  }
+  ASSERT_EQ(g0.total_pending_messages(), 0u);
+  ASSERT_FALSE(g0.has_pending_ingress());
+  ASSERT_EQ(g0.published_pending("f4.k"), 3u) << "no run loop ran: as published";
+  r_world g2(app, "g2", {"g2"}); // on again
+  app.exec_pump_frame();
+  EXPECT_EQ(g0.published_pending("f4.k"), 0u) << "a count from before the router went off stayed";
+  EXPECT_EQ(f2_pending(g2, "f4.k"), "0");
+}
+
+#include <cvc/state/state_exec/memory_tracker.h>
+
+// F1's request (a) (the skeptic's F-H): publish_info's counter refresh, at most every 100 ms
+// between rebuilds of the rows, takes peak_memory and message_count as it takes steps,
+// run_seconds and memory. A running process's sends move no generation (ready <-> running does
+// not), so its row is not rebuilt for them. Before, its published message_count and peak stayed
+// as of its last rebuild (0 here) while its steps moved on.
+TEST(RouterF4, ARunningProcesssSendsAndPeakAreRefreshedInItsRow) {
+  cvc::app app;
+  r_world zero(app);
+  se::async_scheduler &g0 = *zero.sched;
+  const int pid = zero.submit(R"((begin (set i 0)
+      (while (< i 5) (begin (msg-send "f4.sink" "x") (set i (+ i 1))))
+      (while #t (set i (+ i 1)))))");
+  g0.sync_run_steps(0); // a publish with no step: its row built, nothing run
+  std::optional<se::published_process> row = g0.published_info(pid);
+  ASSERT_TRUE(row);
+  ASSERT_EQ(row->steps, 0u);
+  ASSERT_EQ(row->message_count, 0u);
+  ASSERT_EQ(row->peak_memory, 0u);
+  // A peak, by hand (nothing in the library writes the tracker), and 0 bytes now.
+  auto &tracker = const_cast<se::memory_tracker &>(g0.mem_tracker());
+  tracker.record_write(pid, 0xf4, 4096);
+  tracker.record_delete(0xf4);
+  // Run until a publish refreshes the counters: its steps move only then (or at a rebuild, which
+  // nothing here causes). The refresh is at most every 100 ms; a 30 s hang guard.
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (row->steps == 0 && std::chrono::steady_clock::now() < give_up) {
+    g0.sync_run_steps(1000);
+    row = g0.published_info(pid);
+    ASSERT_TRUE(row);
+  }
+  ASSERT_GT(row->steps, 0u) << "no refresh in 30 s";
+  EXPECT_FALSE(se::is_finished(row->status));
+  EXPECT_EQ(row->message_count, 5u) << "its sends are not in its published row";
+  EXPECT_EQ(row->peak_memory, 4096u) << "its peak is not in its published row";
+  EXPECT_EQ(row->memory, 0u);
+  g0.kill(pid);
+}

@@ -207,7 +207,8 @@ public:
   void add_origins_text(std::string_view text, std::string_view origins);
 
   /// The parse and runtime layers as shard records (coverage_file.h), each keyed by where its
-  /// element, predicate or program is written.
+  /// element, predicate or program is written; and (ACV-8) the part of the runtime counts made in
+  /// each context the registry put in force (a document test), as that test's runtime layer.
   void collect(cvc::state_exec::coverage_file &out) const;
 
   cvc::state_exec::coverage_registry *dsl() const { return _dsl; }
@@ -239,6 +240,17 @@ private:
   };
   std::map<std::pair<std::uint32_t, bool>, program_counts> _programs;
   std::uint64_t _anonymous = 0;
+  // ACV-8: the part of those counts made in each context (the registry's, in force when they were
+  // counted): realized by origin - 1, predicate arms by place, programs as _programs.
+  struct context_counts {
+    std::map<std::uint32_t, std::uint64_t> realized;
+    std::map<place, std::array<std::uint64_t, 2>> predicates;
+    std::map<std::pair<std::uint32_t, bool>, program_counts> programs;
+  };
+  std::map<std::uint32_t, context_counts> _contexts;
+
+  // The context in force: the registry's (0: none, or no registry).
+  std::uint32_t context() const;
 
   void program_event(std::string_view text, int what); // -1 started, -2 parked, else program_end
   // The origins recorded for a program's own text.
@@ -256,6 +268,10 @@ struct coverage_tables {
   doc_coverage doc{&dsl};
   std::string shard_dir; ///< where the app writes its shard when it goes; empty: it writes none
   std::string host;      ///< the shard's host (the program's name)
+  /// Where the shard goes in place of shard_dir when the app goes: its JSON (coverage_file.h
+  /// to_json), false if it could not take it. A confined ari-sandbox sends it to the shell, which
+  /// writes it (SH17e: its process may not write a file). Unset: shard_dir's file.
+  std::function<bool(const std::string &json)> shard_sink;
 
   /// The tables as a shard: the parse and runtime layers, the registry's unmapped count, and the
   /// anonymous counts of both. Its pid is this process's.
@@ -369,7 +385,8 @@ bool glob_match(std::string_view glob, std::string_view path);
 /// The area `relative` belongs to (its index in `cb.areas`), or -1.
 int code_base_area(const code_base &cb, std::string_view relative);
 /// Each area's files under `root`, relative to it and '/'-separated, sorted: `extension`'s files
-/// (".ari") found by walking `root`, each in the area code_base_area gives it.
+/// (".ari", or ".sx" and ".clew" for state_exec scripts) found by walking `root`, each in the area
+/// code_base_area gives it.
 std::vector<std::vector<std::string>> code_base_files(const code_base &cb, const std::string &root,
                                                       const std::string &extension = ".ari");
 
@@ -413,6 +430,7 @@ struct coverage_report_result {
   std::string summary; ///< Markdown: the figures per area and per file
   std::size_t shards = 0;
   std::uint64_t unmapped = 0, anonymous = 0;
+  std::size_t tests = 0; ///< ACV-8: the tests the shards counted on their own (each an lcov TN)
   std::vector<std::string> warnings; ///< files the census could not read, shard files unmatched
 };
 
@@ -422,9 +440,23 @@ struct coverage_report_result {
 /// 2.4): a DSL form when the DSL layer was measured (else the line is "not measured", with no DA
 /// record), else a realizable element realized, else an element read. Predicates are BRDA records
 /// (truthy, falsy) and document programs FN records named by their key path.
+///
+/// ACV-8: when the shards counted tests on their own (`ari test` with coverage), each file has a
+/// record under `opts.test_name` for what ran outside every test (every line, branch and function,
+/// at 0 when nothing ran it), then one per test that ran any of it, under the test's own name
+/// (`<document>__<test>`, characters other than [A-Za-z0-9_] as '_'), with only what it ran. lcov
+/// adds a file's records up: what is hit, and so every figure, is as in a report without tests (a
+/// line's count can differ, each record taking its line's strongest rule from its own counts), and
+/// genhtml's --show-details lists the tests that ran each line.
 coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
                                        const cvc::state_exec::coverage_sum &sum,
                                        const report_options &opts);
+
+/// `<program> coverage report ...`: `ari coverage` and `cvc coverage` (ACV-3), with `args` the
+/// arguments after `coverage`. The shards in a directory added up over a code base's .ari
+/// documents and .sx scripts (coverage_report), written as lcov and a Markdown summary. Exits 0,
+/// 1 when it failed, 2 for a bad command line.
+int coverage_command(const std::vector<std::string> &args, const std::string &program);
 
 } // namespace cvc::ariadne
 

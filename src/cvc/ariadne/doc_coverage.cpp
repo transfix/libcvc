@@ -8,9 +8,9 @@
 #include <cstdlib>
 #include <cvc/ariadne/doc_coverage.h>
 #include <cvc/core/app.h>
-#include <cvc/core/config.h>  // CVC_VERSION_STRING, the shard's version
 #include <cvc/core/process.h> // self_path: the shard's host
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/coverage_report.h> // dsl_shard
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -262,12 +262,17 @@ namespace {
 constexpr int kMaxRealizeChain = 64;
 } // namespace
 
+std::uint32_t doc_coverage::context() const { return _dsl ? _dsl->context() : 0; }
+
 void doc_coverage::realized(std::uint32_t origin) {
   if (origin == 0)
     return; // a widget a host made, not the loader: nothing to count it against
+  const std::uint32_t c = context();
   std::lock_guard<std::mutex> lock(_mutex);
   for (int i = 0; i < kMaxRealizeChain && origin != 0 && origin <= _realized.size(); ++i) {
     ++_realized[origin - 1];
+    if (c != 0)
+      ++_contexts[c].realized[origin - 1];
     origin = _instance[origin - 1];
   }
 }
@@ -299,6 +304,7 @@ void doc_coverage::predicate_site(std::uint32_t origin, doc_predicate which, std
 }
 
 void doc_coverage::predicate(std::uint32_t origin, doc_predicate which, bool value) {
+  const std::uint32_t c = context();
   std::lock_guard<std::mutex> lock(_mutex);
   // The widget's own site, else the one of what it realizes (an include: site whose unit has the
   // predicate), as far as the links go.
@@ -306,6 +312,8 @@ void doc_coverage::predicate(std::uint32_t origin, doc_predicate which, bool val
     const auto it = _predicate_sites.find({origin, static_cast<std::uint8_t>(which)});
     if (it != _predicate_sites.end()) {
       ++_predicates[it->second][value ? 0 : 1];
+      if (c != 0)
+        ++_contexts[c].predicates[it->second][value ? 0 : 1];
       return;
     }
     origin = _instance[origin - 1];
@@ -336,13 +344,8 @@ std::vector<std::uint32_t> doc_coverage::program_origins(std::string_view text) 
 
 void doc_coverage::program_event(std::string_view text, int what) {
   const std::vector<se::coverage_registry::origin_id> ids = program_origins(text);
-  std::lock_guard<std::mutex> lock(_mutex);
-  if (ids.empty()) {
-    ++_anonymous;
-    return;
-  }
-  for (const se::coverage_registry::origin_id id : ids) {
-    program_counts &c = _programs[{id, ids.size() > 1}];
+  const std::uint32_t context = this->context();
+  const auto count = [what](program_counts &c) {
     switch (what) {
     case -1:
       ++c.runs;
@@ -360,6 +363,16 @@ void doc_coverage::program_event(std::string_view text, int what) {
       ++c.killed;
       break;
     }
+  };
+  std::lock_guard<std::mutex> lock(_mutex);
+  if (ids.empty()) {
+    ++_anonymous;
+    return;
+  }
+  for (const se::coverage_registry::origin_id id : ids) {
+    count(_programs[{id, ids.size() > 1}]);
+    if (context != 0)
+      count(_contexts[context].programs[{id, ids.size() > 1}]);
   }
 }
 
@@ -425,6 +438,26 @@ void doc_coverage::collect(se::coverage_file &out) const {
         m[name] = n;
     return m;
   };
+  // The predicates' and programs' runtime records: the totals', or one context's part of them.
+  const auto add_runtime =
+      [&](std::vector<se::coverage_record> &to,
+          const std::map<place, std::array<std::uint64_t, 2>> &predicates,
+          const std::map<std::pair<std::uint32_t, bool>, program_counts> &programs) {
+        for (const auto &[at, arms] : predicates)
+          to.push_back({{std::get<0>(at), std::get<1>(at), std::get<2>(at), "predicate", false},
+                        counts({{"true", arms[0]}, {"false", arms[1]}})});
+        for (const auto &[id, c] : programs) {
+          const se::source_origin o = _dsl ? _dsl->origin(id.first) : se::source_origin{};
+          if (o.file.empty())
+            continue;
+          to.push_back({{o.file, o.line, o.column, "program", id.second},
+                        counts({{"runs", c.runs},
+                                {"ok", c.ok},
+                                {"raised", c.raised},
+                                {"killed", c.killed},
+                                {"parked", c.parked}})});
+        }
+      };
   std::lock_guard<std::mutex> lock(_mutex);
   for (std::size_t i = 0; i < _elements.size(); ++i) {
     const doc_element &e = _elements[i];
@@ -433,31 +466,27 @@ void doc_coverage::collect(se::coverage_file &out) const {
     if (_realized[i] != 0)
       runtime.push_back({std::move(k), counts({{"realized", _realized[i]}})});
   }
-  for (const auto &[at, arms] : _predicates)
-    runtime.push_back({{std::get<0>(at), std::get<1>(at), std::get<2>(at), "predicate", false},
-                       counts({{"true", arms[0]}, {"false", arms[1]}})});
-  for (const auto &[id, c] : _programs) {
-    const se::source_origin o = _dsl ? _dsl->origin(id.first) : se::source_origin{};
-    if (o.file.empty())
+  add_runtime(runtime, _predicates, _programs);
+  for (const auto &[context, cc] : _contexts) {
+    const se::coverage_registry::context_info test =
+        _dsl ? _dsl->context_of(context) : se::coverage_registry::context_info{};
+    if (test.name.empty() && test.file.empty())
       continue;
-    runtime.push_back({{o.file, o.line, o.column, "program", id.second},
-                       counts({{"runs", c.runs},
-                               {"ok", c.ok},
-                               {"raised", c.raised},
-                               {"killed", c.killed},
-                               {"parked", c.parked}})});
+    std::vector<se::coverage_record> &to = out.tests[{test.file, test.name}]["runtime"];
+    for (const auto &[i, n] : cc.realized) {
+      const doc_element &e = _elements[i];
+      to.push_back(
+          {{e.file, e.line, e.column, to_string(e.kind), false}, counts({{"realized", n}})});
+    }
+    add_runtime(to, cc.predicates, cc.programs);
   }
 }
 
 se::coverage_file coverage_tables::shard() const {
-  se::coverage_file f;
-  f.host = host;
-  f.pid = se::current_pid();
-  f.version = CVC_VERSION_STRING;
-  f.unmapped = dsl.unmapped();
-  f.anonymous = dsl.anonymous_hits() + doc.anonymous();
+  // The DSL layer (what the schedulers bound to it ran, merged so far), then the document's.
+  se::coverage_file f = se::dsl_shard(dsl, host);
+  f.anonymous += doc.anonymous();
   doc.collect(f);
-  dsl.collect(f); // the DSL layer: what the schedulers bound to it ran, merged so far
   return f;
 }
 
@@ -500,7 +529,10 @@ struct coverage_slot {
       return;
     try {
       std::string error;
-      if (tables->write_shard(&error).empty() && !error.empty())
+      if (tables->shard_sink) { // SH17e: a confined process's, to the shell
+        if (!tables->shard_sink(se::to_json(tables->shard())))
+          std::fprintf(stderr, "ari: coverage: the shard was not sent\n");
+      } else if (tables->write_shard(&error).empty() && !error.empty())
         std::fprintf(stderr, "ari: %s\n", error.c_str());
     } catch (const std::exception &e) {
       std::fprintf(stderr, "ari: coverage: the shard was not written: %s\n", e.what());

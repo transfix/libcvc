@@ -313,7 +313,8 @@ void register_lock_intrinsics(environment_ptr env, intrinsics_context *ctx) {
 
   // (set-priority p) or (set-priority pid p) (design 7.1, 7.2): #t when applied, #f for a pid
   // the caller may not see, PermissionError for a raise past the floors. Under round_robin the
-  // change is stored and reported, and changes no pick.
+  // change is stored and reported, and changes no pick. A pid in another group (S2c, S2-Q8) is
+  // checked against its published row and posted: #t means requested, as kill's does.
   builtins::register_fn(env, "set-priority", [ctx](std::span<const value_t> args) -> value_t {
     if (args.size() != 1 && args.size() != 2)
       throw dsl_error("TypeError",
@@ -343,7 +344,8 @@ void register_lock_intrinsics(environment_ptr env, intrinsics_context *ctx) {
                      {"priority", value_t(static_cast<int64_t>(p))}});
   });
 
-  // (get-priority [pid]): {base effective floor policy}, or nil for a pid the caller may not see.
+  // (get-priority [pid]): {base effective floor policy}, or nil for a pid the caller may not see;
+  // a pid in another group's as its group last published it (S2c).
   builtins::register_fn(env, "get-priority", [ctx](std::span<const value_t> args) -> value_t {
     if (args.size() > 1)
       throw dsl_error("TypeError", "get-priority: expected at most a pid");

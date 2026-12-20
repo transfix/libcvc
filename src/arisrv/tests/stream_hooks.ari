@@ -17,7 +17,7 @@
 # Each has a device key (CVC_DEVICE_KEY), so the stream is end to end encrypted (RELAY_STREAMS.md
 # §2.2) while its tag stays plain for the program. Each prints "stream_hooks <role>: ok" and quits
 # 0; a frame budget it runs out of quits 1, saying where it was.
-meta: { name: the relay's program admits and caps streams, min_libcvc: 4.0.14 }
+meta: { name: the relay's program admits and caps streams, min_libcvc: 4.0.17 }
 requires: [room-join, room-roster, room-stream-open, on-room-stream]
 
 args:

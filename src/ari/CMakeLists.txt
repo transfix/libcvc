@@ -45,13 +45,33 @@ install(TARGETS ari RUNTIME DESTINATION bin COMPONENT ari)
 # built wherever cvcMedia is (CVC_BUILD_ARI_MEDIA, or with cvcGL); standalone (the ari-media cvcpkg
 # recipe, -DARI_WITH_MEDIA=ON) it builds cvcMedia from src/cvcMedia, statically, into the binary.
 option(ARI_WITH_MEDIA "Also build ari-media, with cvcMedia (src/cvcMedia) linked in" OFF)
+# ... and, standalone, ari-sandbox-media (docs/roadmap/ARIADNE_SHELL_SH17.md SH17d-7b): ari-sandbox
+# with players, which ari-media's shell starts for a sandboxed application where it is installed
+# beside the libcvc library (sandbox_binary). It needs FFmpeg, and an installed libcvc that runs
+# sandbox processes: one with bin/ari-sandbox. Installed with ari-media (the ari component).
+option(ARI_WITH_SANDBOX_MEDIA "Standalone with ARI_WITH_MEDIA: also build ari-sandbox-media" OFF)
 if(NOT EMSCRIPTEN AND (TARGET cvcMedia OR ARI_WITH_MEDIA))
   if(NOT TARGET cvcMedia)
     set(CVC_MEDIA_NO_INSTALL ON)
+    if(ARI_WITH_SANDBOX_MEDIA)
+      get_filename_component(_ari_cvc_prefix "${cvc_DIR}/../../.." ABSOLUTE)
+      if(NOT TARGET ari-sandbox AND
+         NOT EXISTS "${_ari_cvc_prefix}/bin/ari-sandbox${CMAKE_EXECUTABLE_SUFFIX}")
+        message(FATAL_ERROR "ARI_WITH_SANDBOX_MEDIA: the libcvc in ${_ari_cvc_prefix} has no "
+                            "bin/ari-sandbox (it runs no sandbox processes), so a shell would "
+                            "never start ari-sandbox-media")
+      endif()
+      set(CVC_MEDIA_SANDBOX_COMPONENT ari)
+    endif()
     set(_ari_shared "${BUILD_SHARED_LIBS}")
     set(BUILD_SHARED_LIBS OFF)
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../cvcMedia" "${CMAKE_CURRENT_BINARY_DIR}/cvcMedia")
     set(BUILD_SHARED_LIBS "${_ari_shared}")
+    if(ARI_WITH_SANDBOX_MEDIA AND NOT TARGET ari-sandbox-media)
+      message(FATAL_ERROR "ARI_WITH_SANDBOX_MEDIA: cvcMedia found no FFmpeg, so there is no "
+                          "ari-sandbox-media to build (name it with CVC_FFMPEG_INCLUDE_DIR and the "
+                          "CVC_FFMPEG_<lib>_LIBRARY paths)")
+    endif()
   endif()
   add_executable(ari-media main.cpp)
   target_link_libraries(ari-media PRIVATE cvcMedia)
@@ -254,10 +274,11 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   # with a tests: block, under `ari test` with the component library, as ari_<name> (the
   # components' DSL, the dev tools, the data browser...; each document's header says what it
   # tests). A document given tests: later is registered at the next build. Not these: the grants
-  # and sandbox documents, run alone and mounted below, and the HLS demo, whose tests need its
-  # scene (arigl_test_command_test runs them).
+  # and sandbox documents, run alone and mounted below, the sandboxed video, which ari-media runs
+  # below, and the HLS demo, whose tests need its scene (arigl_test_command_test runs them).
   ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
                          EXCLUDE tests/grants_component.ari tests/sandbox_component.ari
+                                 tests/sandbox_media.ari
                                  ../../examples/ariadne/documents/hls_surface.ari
                          ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                          OUT_VAR _ari_doc_tests)
@@ -310,6 +331,15 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   # nothing at the app root, neither a lock nor a bind (tests/sandbox_component.ari).
   ari_add_document_tests(NAME ari_sandbox_mounted GLOB tests/sandbox_component.ari
                          ARGS --mounted)
+  # ARIADNE_SHELL_SH17.md SH17d-7b a sandboxed application's video plays from its own process:
+  # ari-media's shell starts ari-sandbox-media, built beside ari-sandbox, whose players decode it
+  # (tests/sandbox_media.ari). Its clip is a cvc:// one, on the search path.
+  if(TARGET ari-media AND TARGET ari-sandbox-media)
+    ari_add_document_tests(NAME ari_media_sandboxed_video HOST ari-media
+                           GLOB tests/sandbox_media.ari ARGS --media-play always)
+    set_tests_properties(ari_media_sandboxed_video PROPERTIES TIMEOUT 90 ENVIRONMENT
+      "SDL_AUDIO_DRIVER=dummy;CVC_ARIADNE_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/media")
+  endif()
   # ARIADNE_SHELL.md 4.9 (SH19) the bar line: the shell's (app_menus: Apps) holds its own menus and
   # no application's, on each terminal backend; apps_demo.ari's (no app_menus:) is today's.
   set(_sh19_bars "")
@@ -428,6 +458,13 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/media_images.ari" ${_backend}
                 "banner ready avatar ready gone failed" 130 "background ready▀")
       set_tests_properties(ari_run_media_images_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # A call's window in a terminal (components/call.ari, ARIADNE_CALLS.md §5): no audio here, so
+      # it shows who is in the call, who talks and the safety code on demand, and hangs up.
+      add_test(NAME ari_run_call_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/call_tmux_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/call_terminal.ari" ${_backend}
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+      set_tests_properties(ari_run_call_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
       # Cards from the component library (§6.5): an avatar, a byline, a picture and a failed one.
       add_test(NAME ari_run_media_card_${_backend}
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/media_in_tmux_test.sh" $<TARGET_FILE:ari>

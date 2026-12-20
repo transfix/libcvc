@@ -125,6 +125,13 @@ stackless evaluator
   set / return / quote / yield / break / and / or` (`kAllowedForms`, in the same constructor,
   [`ariadne.cpp`](../src/cvc/ariadne/ariadne.cpp)).
 
+**`@path` in a field.** The DSL's `@ui.flag` is `(ref "ui.flag")`, a typed state read
+([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#state-references)). YAML reserves `@` at the start
+of a plain value, so `visible_when: @ui.flag` stops the YAML parser before the DSL sees it, and
+the load fails with a parse error that says so. Quote the value (`visible_when: '@ui.flag'`), use a
+block scalar, or write `(ref "ui.flag")`. A value that starts with `(` needs nothing:
+`visible_when: (= @ui.mode "edit")` loads as it is.
+
 Nothing that writes state, schedules, watches, sends messages, or does I/O is
 reachable. That includes the atomic updates `state-incr`, `state-cas` and `state-swap`: they
 write, so they are not on the allowlist (actions may use them). Nor is `with-lock`
@@ -441,9 +448,12 @@ functions; §9.1). Otherwise the pool's workers may pump it.
   the documents it loads included, and a program with an owner lists, inspects, kills, pauses and
   resumes only its owner's processes ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.5). A
   `kill`, `pause` or `resume` of one of its own processes in another group (a sliced task in group
-  0, for an isolated document) is passed there and returns `#t` for "requested"; another
-  document's pid gives `#f`, as an unknown one does, and so does a sandboxed program's for any pid
-  its own scheduler does not have (§10.3, "The sandbox").
+  0, for an isolated document) is passed there and returns `#t` for "requested", as is a
+  `set-priority` of one (since threaded Stage 2's S2c; a raise past the floors raises
+  `PermissionError` in the caller; the developer guide's "Priorities"), and a `get-priority` of
+  one gives the row its group last published; another document's pid gives `#f` (`nil` for
+  `get-priority`), as an unknown one does, and so does a sandboxed program's for any pid its own
+  scheduler does not have (§10.3, "The sandbox").
 - When a worker pumps it, an action that calls a verb the host must run itself (`quit`, the
   `data-*` verbs, `open-url`, the room and chat verbs) parks at the call and resumes at the next
   frame, so it completes a frame later. `(has? ...)` there answers from what the frame's start saw.
@@ -494,13 +504,18 @@ moves the document, as any placement change does. `Runtime::action_groups()` lis
   ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 5 item 15). A message an action sends on one of
   the document's channels goes to the document's group, its home, and arrives at that group's next
   drain, possibly a frame later, and one between two actions (or from a fork to its parent) on
-  such a channel takes two hops. `(msg-pending)` of a document channel gives 0 in an action group.
-  `(ps)` sees only the group it runs in, so a resident's `(ps)` (the `processes` component's,
-  §6.5) misses the action groups' processes until `ps` merges groups (threaded Stage 2's S2c), and
-  `(set-priority)` and `(get-priority)` of a pid in another of the document's groups give `#f` and
-  nil. `(inspect pid)` of one of the document's processes in another group gives the row that group
-  last published, with fewer fields than a local one (since S3b; a sandboxed program's gives nil).
-  Each idle action group costs one check per frame pump.
+  such a channel takes two hops. `(msg-pending)` of a document channel in an action group gives
+  the count the document's group published at the end of its last pump (since threaded Stage 2's
+  S2c; 0 before). `(ps)` lists the group it runs in first, then the document's processes in its
+  other groups as each group last published them, each part in pid order (since S2c), so a
+  resident's `(ps)` (the `processes` component's, §6.5) lists the action groups' processes too,
+  except one started since its group's last pump. `(set-priority pid p)` and `(get-priority pid)`
+  of one of the document's processes in another group post the change there (`#t`, "requested")
+  and read that group's published row (since S2c; a sandboxed program's give `#f` and nil).
+  `(inspect pid)` of one of the document's processes in another group gives the row that group
+  last published, with fewer fields than a local one, `elapsed_time` and `memory` among them
+  (since S3b, those two since S2c; a sandboxed program's gives nil). Each idle action group costs
+  one check per frame pump.
 
 **Spawn groups (`spawn_groups`).** The app tree's `ariadne.exec.spawn_groups: k` gives an isolated
 document whose group is `any` a spawn set of k groups beside its own, where its programs'
@@ -540,8 +555,9 @@ and moves the document. `Runtime::spawn_groups()` lists them.
   calls, runnable children and pending messages, and `wait_idle()` waits for their async calls.
 - **What it costs.** Each idle spawn group costs one check per frame pump. A child's message to a
   document channel arrives at the document group's next drain, possibly a frame later, and `(ps)`
-  misses the spawn groups' processes until `ps` merges groups (S2c). A sandboxed program's
-  `(spawn-isolated)` still raises (§10.3, "The sandbox"), whatever the setting.
+  lists the spawn groups' processes as each group last published them, so a child started since
+  its group's last pump is not listed yet (since S2c; before, it missed them). A sandboxed
+  program's `(spawn-isolated)` still raises (§10.3, "The sandbox"), whatever the setting.
 
 **Limits.** An `AriApp` (or any Ariadne host) and a pycvc `ExecPool.run_all` on one app run on one
 thread: both drive group 0, and the Runtime submits programs to group 0 and kills them there
@@ -4448,6 +4464,7 @@ entry warns. An entry is one of:
   | `input.on_change` | `message_input:` takes `live: true` and `on_change:` (the draft as it is typed), and a draft the document writes while it is edited (§5.15) |
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
   | `relay` | the document is a relay's server document, run by `arisrv --doc` (§9.7) |
+  | `audio.out` | sound plays here: the host installed an audio output, so a call's voices and its ring (`audio-tone`) reach a speaker. arigl's window and a browser; not `ari`, and not `arigl --terminal` (ARIADNE_CALLS.md §5) |
   | `image.fullscreen` | `fullscreen: true` on `image:` and `video:` shows the picture alone, filling the window or the terminal (§5.13) |
   | `image.badge` | `badge:` on `image:` and `video:` shows a label over the picture, dimmed under it, or on the line under it in a terminal (§5.11) |
   | `text.runs` | `text:` takes `runs:`: bold, italic and code runs and links, wrapped to its width; a terminal's Tab reaches each link and Enter activates it (§5.20); ImGui, FTXUI and tvision |
@@ -5498,7 +5515,7 @@ pid:
 | `(chat-more ROOM [CHANNEL])` | `{ok loading more}`: asks for the page before the oldest message held. One request per channel is in flight; one unanswered for 3 s is sent again. |
 | `(chat-conversations ROOM)` | the direct-message conversations: `{peer name head present}`. |
 | `(chat-rev ROOM)` | a number that changes with every push the relay makes to you. |
-| `(room-roster ROOM [KIND [LIMIT]])` | who is in the room: `"participants"` (the default), `"bridged"` (another chat system's users, below) or `"all"` (the participants, then the bridged), with at most LIMIT bridged users. Each entry has `pid`, `name` and `bridged` (`"0"` or `"1"`); a bridged one adds `via`, `uid` and `detail`. |
+| `(room-roster ROOM [KIND [LIMIT]])` | who is in the room: `"participants"` (the default), `"bridged"` (another chat system's users, below) or `"all"` (the participants, then the bridged), with at most LIMIT bridged users. Each entry has `pid`, `name` and `bridged` (`"0"` or `"1"`); a participant's also has `video_off` and `talking` (`"1"` while it talks, as its own client measures its mic: the room's `voice.talking`, which a document can't read itself), and its link (`ping`, `down`, `up`); a bridged one adds `via`, `uid` and `detail`. |
 | `(room-bridged-count ROOM)` | how many bridged users are in the room. |
 | `(room-bridged-rev ROOM)` | a number that moves whenever a bridged user comes, goes or changes. |
 
@@ -8249,12 +8266,13 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
-| `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
+| `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5). For an isolated document it lists, since threaded execution's S2c, those in the document's action and spawn groups too, after its own group's, as each group last published them |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
 | `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
+| `call_incoming`, `call_window`, `call_tile` | a call's windows (`call.ari`, ARIADNE_CALLS.md §5). The incoming-call dialog (the app writes `ID.from`, `guest`, `video`, `group`, `warn` and `ID.open`; Accept with audio or video, or Decline, writes `ID.choice`; `(call-incoming-step ID)` rings through the mixer meanwhile). The call window: a tile per member, 1 to 8, named from their verified call tokens, Mute, Camera, Hang up and the safety code on demand. `(call-join ID URL TOKEN OPTS)` with OPTS `{media, keys, issuer}`, `(call-step ID)` from `on_tick`, `(call-leave ID)`; `ID.state` is `connecting`, `live` or `ended`, with `ID.reason`. A host without audio (`(has? "audio.out")` false) joins without sending media and shows who is in the call, who talks and the code. No signalling: the app rings and accepts, the component only joins |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
 | `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
 | `dock_results` (`mol/`) | no node: a docking run's poses (F2Dock's pose table, T4). The table is the app's data (`data.{data}.poses`, a `.out` decoded `as: dock_results`): the window reads it through `mol.dock-poses`, a page of rows at a time (rank, score, shape, elec, hydrophobicity, vdw, clashes, RMSD, conformation) with the run's statistics under `{job}.stats.*`, and holds no copy. Show, or a double-click on a row, puts the ligand (`data.{ligand}.molecule`) under that pose (`mol.apply-pose`) in the dataset `result` as its output `molecule`, where a scene's molecule node draws it beside the receptor; it also writes `{job}.shown.*`, which an app with slots of its own follows. Args `job` (default `dock_results`), `data` (`poses`), `ligand` (`ligand`), `result` (`pose`, `""` for none), `title` and `id`. Call `(dock-results-step JOB DATA)` from `on_tick:` so a table loaded later is picked up. `dock_test` and `molecule_intrinsics_test` cover what it reads |
@@ -8845,11 +8863,18 @@ processes.max    the most such processes at once (16); past it, a document is re
   A move the setting began and gave up on is not tried again until `own` goes off and on.
 - **Not isolated.** An entry whose process the OS does not confine says *not isolated* in its
   `badge` (after its origin and trust when its slot has `opening:`), after each of its windows'
-  titles and in its application menu, as the badge above is shown. No platform confines the
-  process yet (SH17e), so every entry with a process of its own says so: from its first process,
-  from each one it gets when opened again, and, for one moved out, from its move. `own` stays off
-  by default until then. Once SH17e confines the process on a platform, entries there lose the
-  badge.
+  titles and in its application menu, as the badge above is shown. On Windows the shell confines
+  each process it starts ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md) 4.7, SH17e): a
+  token that opens no file, socket or other process, a job that holds one process and no
+  clipboard, and no code made at run time; an application whose process plays media
+  (`ari-sandbox-media`) keeps the badge there until that process can also run without win32k's
+  system calls. It checks that before the application's first byte reaches the process, so
+  entries there have no badge; a process that fails the check stops the
+  application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
+  application's memory cap beyond what it used as it started; past that it stops, *killed: out of
+  memory (past its N MiB)*. Elsewhere no platform confines the process yet, so every entry with a
+  process of its own says so: from its first process, from each one it gets when opened again,
+  and, for one moved out, from its move. `own` stays off by default until then.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
@@ -9742,9 +9767,13 @@ while the frame does. A callback may read and write state and queue programs, bu
 frame: `step()`, `run()`, `frame()` or `render()` from inside one raises `RuntimeError`
 (`AriRuntime` refuses it too), and `load()` from inside one waits for the frame to end.
 `close()` waits for the async functions still running, so a long one should watch
-`call.cancelled()`. Python functions are `host_only` host functions (§9.1), so a document that can
-call one never runs on a pool worker: with `ariadne.exec.isolate_documents` on, its group is pumped
-on the frame's thread, where the function takes the GIL back for its call.
+`call.cancelled()`. It then takes everything down, the app last (one passed as `Host(app=...)`
+goes when its caller lets it go), so the app's coverage shard (`CVC_ARI_COVERAGE`, §13) is
+written before `close()` returns, whatever still holds the Host: the functions the document
+called do. A closed Host's state can't be read or written (`RuntimeError`). Python functions are
+`host_only` host functions (§9.1), so a document that can call one never runs on a pool worker:
+with `ariadne.exec.isolate_documents` on, its group is pumped on the frame's thread, where the
+function takes the GIL back for its call.
 
 **Errors.** An exception in an `on()` handler, an `on_frame` hook or a `watch` callback is raised
 from the `step()`/`run()` that ran it. A function's is the document's (above); one it does not
@@ -10476,8 +10505,9 @@ host.run()                          # until SIGTERM; the app's shutdown, then th
   <level>: <message>`, unless the program sets up its own.
 - **`arisrvx check [main.py] [relay flags]`** runs the program without serving, then loads the
   server document (its `python:` block, its `requires:`, which take `python.fastapi` and the like,
-  §9.6, and its `init:`). It reports a missing module, an `--http-listen` with no `app`, and a port
-  that is taken (the relay's and the apps'), and exits 1 on any of them, 2 on a bad flag. It also
+  §9.6, and its `init:`). It reports a missing module, an `--http-listen` with no `app`, a port
+  that is taken (the relay's and the apps'), and a document whose `init:` fails (served, that is a
+  warning, and the relay serves the rest), and exits 1 on any of them, 2 on a bad flag. It also
   names the functions clients may call.
 - **`arisrvx python [args]`** is the embedded interpreter as a plain python3.
 - **Under plain `python`** the same program runs: `pycvc.ariadne` ships with pycvc, `Host` keeps a
@@ -11326,14 +11356,17 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   not. The shell grants one by name in the entry's `verbs`, or the user on its sheet (§6.8,
   *Opening documents from files and the network*); a mount inside a sandboxed document gets no
   verb that document lacks.
-- **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
-  `(pause)` and `(resume)` of another's raise, and of a pid its own scheduler does not have give
-  `#f`, as an unknown pid does, whatever `parallel_actions` says (before threaded Stage 3's S3d,
-  one in another group of the document's owner was passed there, §2.5). At most 64 of its
-  processes may be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose
-  child would run in another group, outside that cap, raises a `PermissionError`
-  ("spawn-isolated: not allowed in a sandbox"), whatever `spawn_groups` says, and
-  `(has? "spawn-isolated")` is false.
+- **Processes.** `(ps)` and `(inspect)` show only its own processes: those under its own scope, in
+  its own scheduler. `(kill)`, `(pause)`, `(resume)`, `(set-priority pid p)` and `(get-priority
+  pid)` of another process its scheduler has raise a `PermissionError`. Of a pid its own scheduler
+  does not have they give `#f` (`nil` for `get-priority`), as an unknown pid does, even when it is
+  the document's own in another group, whatever `parallel_actions` says: the core verbs would pass
+  it there (§2.5), as `kill`, `pause` and `resume` did before threaded Stage 3's S3d. In an
+  `ari-sandbox` process (§6.8, *In a process of its own*) such a pid raises instead when it is
+  outside the sandbox's range: the shell's or another application's. At most 64 of its processes may
+  be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose child would run
+  in another group, outside that cap, raises a `PermissionError` ("spawn-isolated: not allowed in a
+  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
@@ -12405,7 +12438,10 @@ step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a documen
 allows, and `0` lifts it. The tests run one at a time, in document order, starting
 after `init:` and the first frame, and each starts once the one before has ended. A test fails
 when it raises an exception it doesn't catch, or is killed (a step or time cap, a syntax error).
-The rest still run. The loader's free-head check (§5.7) covers test programs too.
+The rest still run. The loader's free-head check (§5.7) covers test programs too, in a run of the
+tests (`set_test_run`, which `ari test` and `arigl test` turn on), so a test that calls a function
+the host lacks fails the load. A host that skips the block doesn't check what it calls: `ari
+check` doesn't, nor does a relay serving rules whose tests run in a client.
 
 **`ari test [flags] doc.ari...`.** Runs each document in turn, headless: a fresh app and state
 tree per document, laid out each frame by the FTXUI backend at `--width` x `--height` (100 x 30)
@@ -12661,13 +12697,47 @@ functions and programs by area and by file. Until a shard has the DSL layer, a D
 uncovered. `--map` rewrites the files the shards name (an installed path to the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
 cover it.
 
+State_exec scripts are measured the same way (ACV-3). `cvc exec -f SCRIPT.sx --coverage DIR`, or
+`cvc exec` with `CVC_ARI_COVERAGE=DIR`, writes a shard of host `cvc` with the `dsl` layer alone,
+each form keyed where the script has it (an `-e` expression is anonymous). The report takes a code
+base's `.sx` files beside its `.ari` files, each parsed whole as `cvc exec` parses it, so a script
+no run ran counts at 0 %; such a file has DSL lines, branches and functions only. `cvc coverage
+report` is the same command as `ari coverage report`, for a tree with `cvc` and no `ari`.
+`src/cvc-cli/cvc_coverage_test.cpp` covers it, with `lcov --summary` and `genhtml` reading the
+output where they are installed (CI's coverage lane).
+
+Each document test is a context of its own (ACV-8). While `ari test` (or `arigl test`) runs a
+`tests:` case, from the frame its program starts in to the one it ends in, every lane's DSL hits
+and the runtime layer's counts are credited to that test as well as to the totals. The shard keeps
+each test's part in its `tests` list (the document's file, the test's name and the same layers),
+and a shard with no tests has no such list. The report then gives each file one lcov record under
+`--test-name` for what ran outside every test, with every line, branch and function (at 0 what
+nothing else ran), and one more per test that ran any of it, under `TN:<document>__<test>` (each
+character but `[A-Za-z0-9_]` as `_`), with what that test ran alone. lcov adds a file's records
+up, so every figure is as without tests, and `genhtml --show-details` lists the tests that ran each
+line. A hit on another thread near the moment a test starts or ends can land on either side of
+it. A sandboxed application's own process knows no tests, so what it runs is credited outside
+them.
+
 In libcvc's CI, `package-linux / libcvc-release` runs its tests with `CVC_ARI_COVERAGE` set
 (the heavy suites of a push run aside). `tools/ari_coverage/ci_lane.sh report` then writes the
-strict report, genhtml's pages (artifact `ari-coverage-html`) and the summary into the job's
-summary, and the lcov goes to Codecov under flag `ariadne-dsl`, apart from the C++ figure (flag
-`cpp`). `ci_lane.sh gate` fails the job when the gated document % is below `ARI_COVERAGE_MIN`; while
-that is empty the lane only reports. The script holds no libcvc path: another repository with
-documents runs it with its own `code_base.txt` and a released `ari`.
+strict report: `ari-coverage.txt`, a plain-text table of the gated figure and each file's path,
+area, lines covered of its lines and document % (the summary's figures, printed in the job's log),
+the lcov, genhtml's pages and the Markdown summary, which also goes into the job's summary. All of
+them are the artifact `ari-coverage-html`; no coverage service is involved (Joe, 2026-12-17: our
+own tooling, not Codecov). `ci_lane.sh gate` fails the job when the gated document % is below
+`ARI_COVERAGE_MIN`; while that is empty the lane only reports. The script holds no libcvc path, so another repository with
+documents gets the same lane from the reusable workflow `.github/workflows/ari-coverage.yml`
+(`workflow_call`): its test job runs its document tests as before with `CVC_ARI_COVERAGE` set
+(any host from libcvc 4.0.19 on writes the shards) and uploads that directory as the artifact
+`ari-coverage-shards` (several jobs: `ari-coverage-shards-<job>` each, all counted), and a job that `uses: transfix/libcvc/.github/workflows/ari-coverage.yml@master`
+with its own `code-base:` installs a released `ari` and lcov from cvcpkg, runs `ci_lane.sh` over
+the shards, and uploads the text report, the lcov and the pages; `min:` is its `ARI_COVERAGE_MIN`.
+A repository whose CI runs no document test yet calls it alone with `allow-no-shards: true`
+(`ci_lane.sh report --allow-empty`): the lane passes and reads 0 %, every file of its code base
+listed at 0 %, until document tests write shards. Without it, a run with no shard fails.
+The header of the workflow shows a caller, and `ari-coverage-selftest.yml` runs it on a few of
+libcvc's own documents.
 
 Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,
 as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file

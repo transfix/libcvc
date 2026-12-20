@@ -32,6 +32,11 @@ namespace media {
 // Whether this build decodes with FFmpeg.
 bool have_media_decoder();
 
+// Load what decoding needs now, not at the first open (SH17e): FFmpeg's libraries, which Windows
+// builds load on first use, and its log level. ari-sandbox-media calls it before it is confined,
+// when it can no longer load a library. Nothing without FFmpeg.
+void warm_up_media_decoder();
+
 // One media file being decoded. Use it on one thread.
 class media_decoder {
 public:

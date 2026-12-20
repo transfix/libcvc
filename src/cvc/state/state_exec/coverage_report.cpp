@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cvc/core/config.h> // CVC_VERSION_STRING, the shard's version
 #include <cvc/state/state_exec/coverage_report.h>
 #include <cvc/state/state_exec/parser.h>
 #include <exception>
@@ -10,14 +11,18 @@
 
 namespace cvc::state_exec {
 
-bool dsl_model::add(const std::string &text, const source_origin &origin) {
+bool dsl_model::add(const std::string &text, const source_origin &origin, std::string *error,
+                    text_dialect dialect) {
   coverage_registry reg; // the text's own, so that its lists are keyed as a run keys them
   parse_options po;
+  po.dialect = dialect;
   po.coverage = &reg;
   po.origin = reg.add_origin(origin);
   try {
     (void)parse_all(text, po);
-  } catch (const std::exception &) {
+  } catch (const std::exception &e) {
+    if (error)
+      *error = e.what();
     return false; // text that does not parse is no form: its loader says so where it reads it
   }
   if (reg.programs() == 0)
@@ -118,6 +123,17 @@ dsl_lcov dsl_report(const dsl_model &model, const dsl_counts &counts) {
     out.functions.push_back(std::move(f));
   }
   return out;
+}
+
+coverage_file dsl_shard(const coverage_registry &registry, const std::string &host) {
+  coverage_file f;
+  f.host = host;
+  f.pid = current_pid();
+  f.version = CVC_VERSION_STRING;
+  f.unmapped = registry.unmapped();
+  f.anonymous = registry.anonymous_hits();
+  registry.collect(f);
+  return f;
 }
 
 } // namespace cvc::state_exec

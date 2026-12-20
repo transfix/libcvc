@@ -327,10 +327,33 @@ private:
 
 namespace detail {
 
+#ifdef _WIN32
+namespace {
+// Whether this process may load no library it has not loaded: a sandbox process the OS confines
+// (docs/roadmap/ARIADNE_SHELL_SH17.md 4.7, SH17e) runs on a restricted token that opens no file
+// (and, but for ari-sandbox-media, with win32k system calls off, so nothing that imports user32
+// or gdi32 loads). libcvc delay-loads ImageMagick (src/cvc/CMakeLists.txt), so there its first
+// call would raise the loader's exception, which ends the process.
+bool loads_no_library() {
+  // GetCurrentProcessToken(), Windows 8's, which _WIN32_WINNT 0x0601 does not declare.
+  const HANDLE self = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(-4));
+  return IsTokenRestricted(self) != FALSE;
+}
+} // namespace
+#endif
+
 // For decode_image (image_decode.cpp): decode `size` bytes as `format` ("TIFF", "AVIF", ...),
 // named rather than guessed, so bytes from the network never pick a coder of their own.
 image magick_decode_memory(const void *data, std::size_t size, const std::string &format,
                            std::string *why) {
+#ifdef _WIN32
+  if (loads_no_library()) {
+    if (why)
+      *why = format + " is not decoded in a confined sandbox process (ImageMagick cannot load "
+                      "there)";
+    return image();
+  }
+#endif
   init_magick_once();
   try {
     Magick::Blob blob(data, size);

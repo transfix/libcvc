@@ -89,9 +89,14 @@ value_t builtin_json_encode(call_args args); // (json-encode v [indent]) -> text
 /// @}
 
 /// DSL text as code: one form as it is, several (or none) in a begin; a syntax error is a
-/// ParseError with its `line` and `col`. With eval, "evaluate this string" (make_parse_job in
-/// data_job.h).
-value_t builtin_parse(call_args args); // (parse text) -> code
+/// ParseError with its `line` and `col`. The text is s-expressions, or clew with "clew"
+/// (docs/CLEW.md). With eval, "evaluate this string" (make_parse_job in data_job.h).
+value_t builtin_parse(call_args args); // (parse text [dialect]) -> code
+
+/// Code as DSL text that parse reads back as it: s-expressions, or clew with "clew"; `width`
+/// columns wide (96). A value with no text (a closure, a dict, a list that contains itself) is a
+/// ValueError, and so is text past 1 MiB (print_source in printer.h).
+value_t builtin_unparse(call_args args); // (unparse code [dialect [width]]) -> text
 
 /// @name List
 /// @{

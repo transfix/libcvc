@@ -82,6 +82,7 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
+#include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/evaluator.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/exec_group.h>
@@ -10028,6 +10029,171 @@ std::vector<scenario> make_scenarios() {
     };
     all.push_back(std::move(sc));
   }
+  // mt.groups.locks: groups on the app's exec_pool taking with-lock on keys of their own, against
+  // the same work without it in the same rep (td 6.3's Stage 2 row; threaded Stage 2's S2c.6;
+  // recorded by S2c's decision D1: its 5% gate moved to L1 sharding's item).
+  {
+    scenario sc;
+    sc.name = "mt.groups.locks";
+    sc.what = "G exec_groups on the app's exec_pool, t pumping threads as mt.groups' "
+              "(pump=fork_join: pump_all rounds on t - 1 workers and the caller; pump=continuous: "
+              "the groups attached to t workers, none at t=1), each running `work_ms` of sections "
+              "of `section_ns` of lock.cross_thread's calibrated CPU work (its xorshift rounds, in "
+              "a native) in a loop, each section in with-lock on a key of its group's own (k "
+              "under the group's chroot, bench.gl.g<k>): disjoint keys. In every rep the same "
+              "loops run first with begin for with-lock (the same steps on the fast path), so "
+              "ratio_to_nolock (the no-lock run's time over the locked run's) comes from one rep; "
+              "the app's lock manager is shared at every t. extra.sections_per_s, "
+              "extra.ns_per_lock (the time the locks added, over the sections each pumping thread "
+              "ran), the manager's grants, waits, posts and mutex waits, and the pool's counters. "
+              "Recorded (S2c; td 6.3's 5% gate moved to L1 sharding's item)";
+    sc.executors = {"async"};
+    sc.sizes = {{"t", {"1", "2", "4", "8"}},
+                {"groups", {"8"}},
+                {"section_ns", {"300", "3000", "30000"}},
+                {"work_ms", {"20"}},
+                {"pump", {"fork_join", "continuous"}}};
+    sc.smoke = {{"t", {"1", "2"}},
+                {"groups", {"2"}},
+                {"section_ns", {"3000"}},
+                {"work_ms", {"1"}},
+                {"pump", {"fork_join", "continuous"}}};
+    sc.spawns_threads = true;
+    sc.accept = [](const std::string &exec, const point_ctx &pc) {
+      const std::string pump = pc.s("pump", "fork_join");
+      if (pump == "fork_join" || pump == "continuous")
+        return true;
+      std::printf("  %-28s %-9s %-34s skipped: pump=%s is not fork_join or continuous\n",
+                  pc.sc.name.c_str(), exec.c_str(), params_text(pc.params).c_str(), pump.c_str());
+      return false;
+    };
+    sc.run = [](point_ctx &pc) {
+      const int64_t nt = std::max<int64_t>(1, pc.i("t")), ng = std::max<int64_t>(1, pc.i("groups"));
+      const int64_t section_ns = std::max<int64_t>(1, pc.i("section_ns"));
+      const int64_t per = std::max<int64_t>(1, pc.i("work_ms") * 1'000'000 / section_ns);
+      const bool continuous = pc.s("pump", "fork_join") == "continuous";
+      // A section's work, calibrated once per point on the driver thread (lock.cross_thread's).
+      const double ns_per_round = burn_ns_per_round();
+      const uint64_t rounds =
+          uint64_t(std::max<int64_t>(1, std::llround(double(section_ns) / ns_per_round)));
+      // Every group's two loops, one AST each (a group's execute copies it): the key is relative
+      // to the group's chroot, so the same text locks a key of each group's own.
+      const std::vector<se::value_t> plain{
+          se::parse(loop_src(per, "", "(begin (bench-work))", "i"))};
+      const std::vector<se::value_t> locked{
+          se::parse(loop_src(per, "", "(with-lock \"k\" (bench-work))", "i"))};
+      const std::vector<std::string> expect{istr(per)};
+      auto app = make_app();
+      cvc::state &root = cvc::state::instance(*app);
+      // Groups on several threads lock through one manager: the shared one at every t, as
+      // mt.groups.locks.isolated sets it, so t=1 measures the same lock path.
+      root("state_exec.locks.threading").value(std::string("shared"));
+      pool_point pp(*app, pool_workers_for(nt, continuous), pc);
+      // Each group's burn state, on a cache line of its own: written by its sections on whichever
+      // thread pumps the group (under its token), read by nobody; it keeps the work.
+      struct alignas(64) burn_state {
+        uint64_t x = 0;
+      };
+      std::vector<burn_state> xs(static_cast<std::size_t>(ng));
+      // Each group's intrinsics (with-lock among them) over the frozen builtins, in a context of
+      // its own chrooted at bench.gl.g<k>, and its bench-work.
+      std::deque<se::intrinsics_context> ctx;
+      const group_set groups(*app, ng, [&](int64_t k) {
+        se::intrinsics_context &c = ctx.emplace_back();
+        c.root = &root;
+        c.proc = se::make_process();
+        c.proc->pid = 0;
+        c.pid = 0;
+        c.uid = "bench";
+        c.cluster_id = "local";
+        c.node_id = "local";
+        se::apply_chroot(c, root, "bench.gl.g" + istr(k));
+        se::environment_ptr env = se::environment::extend(se::frozen_builtins(*app));
+        se::register_intrinsics(env, &c);
+        uint64_t &x = xs[std::size_t(k)].x;
+        x = 0x9e3779b97f4a7c15ull + uint64_t(k);
+        se::builtins::register_fn(env, "bench-work", [&x, rounds](std::span<const se::value_t>) {
+          x = burn(rounds, x);
+          return se::value_t(int64_t(0));
+        });
+        return env;
+      });
+      for (int64_t k = 0; k < ng; ++k)
+        ctx[std::size_t(k)].sched = &groups.gs[std::size_t(k)]->sched();
+      std::optional<attached_groups> attached; // continuous: for the point, by this thread
+      if (continuous)
+        attached.emplace(pp.pool, groups.gs);
+      const std::shared_ptr<se::lock_manager> locks = app->lock_manager();
+      // The threads that pump the groups: fork-join the workers and the caller, continuous the
+      // workers (the caller alone with none); no more than the groups.
+      const unsigned workers = pp.pool.threads();
+      const int64_t pumping =
+          std::min<int64_t>(ng, continuous ? int64_t(std::max(1u, workers)) : int64_t(workers) + 1);
+      const auto run = [&](const std::vector<se::value_t> &asts, meter *m, groups_out &out) {
+        return continuous
+                   ? run_attached(pp.pool, groups.gs, asts, expect, {1}, pc.cfg.timeout, m, out)
+                   : run_groups(pp.pool, groups.gs, asts, expect, {1}, pc.cfg.timeout, m, out);
+      };
+      pc.reps([&](meter &m, rep_out &o) {
+        m.widen = false; // the workers keep their CPUs (Linux)
+        // The no-lock run, then the locked run, measured.
+        groups_out nolock_out, out;
+        const int64_t nolock_ns = run(plain, nullptr, nolock_out);
+        if (!nolock_out.error.empty())
+          o.fail("the no-lock run: " + nolock_out.error);
+        const se::lock_stats l0 = locks->stats();
+        const cvc::pool_stats s0 = pp.pool.stats();
+        const int64_t locked_ns = run(locked, &m, out);
+        const cvc::pool_stats s1 = pp.pool.stats();
+        const se::lock_stats l1 = locks->stats();
+        if (!out.error.empty())
+          o.fail(out.error);
+        // Every section granted once, nothing left held or queued; disjoint keys never wait.
+        const int64_t sections = ng * per;
+        const int64_t grants = int64_t(l1.grants - l0.grants);
+        const int64_t waits = int64_t(l1.waits - l0.waits);
+        if (o.ok && (grants != sections || l1.holds || l1.queued || waits != 0))
+          o.fail("lock stats: " + istr(grants) + " grants, " + istr(waits) + " waits, " +
+                 istr(int64_t(l1.holds)) + " held, " + istr(int64_t(l1.queued)) +
+                 " queued; expected " + istr(sections) + " grants and no wait");
+        o.programs = ng;
+        o.iterations = sections;
+        o.steps_total = out.steps;
+        o.extra.i("sections_per_group", per)
+            .i("section_rounds", int64_t(rounds))
+            .d("burn_ns_per_round", ns_per_round)
+            .d("section_cal_ns", double(rounds) * ns_per_round)
+            .i("nolock_ns", nolock_ns)
+            .i("locked_ns", locked_ns)
+            .d("ratio_to_nolock", locked_ns > 0 ? double(nolock_ns) / double(locked_ns) : 0.0)
+            .d("sections_per_s", locked_ns > 0 ? double(sections) * 1e9 / double(locked_ns) : 0.0)
+            .d("nolock_sections_per_s",
+               nolock_ns > 0 ? double(sections) * 1e9 / double(nolock_ns) : 0.0)
+            .i("pumping_threads", pumping)
+            .d("ns_per_lock", double(locked_ns - nolock_ns) * double(pumping) / double(sections))
+            .i("nolock_steps", int64_t(nolock_out.steps))
+            .d("steps_per_lock", (double(out.steps) - double(nolock_out.steps)) / double(sections))
+            .i("grants", grants)
+            .i("fast_grants", int64_t(l1.fast_grants - l0.fast_grants))
+            .i("waits", waits)
+            .i("posts", int64_t(l1.posts - l0.posts))
+            .i("pool_threads", int64_t(workers))
+            .i("pumps", int64_t(s1.pumps - s0.pumps))
+            .i("worker_pumps", int64_t(s1.worker_pumps - s0.worker_pumps))
+            .i("helper_wakes", int64_t(s1.helper_wakes - s0.helper_wakes))
+            .i("effective_threads", s1.effective_threads)
+            .i("rounds", int64_t(out.rounds))
+            .i("caller_cpu", pp.caller_cpu);
+        if (const auto mw = mutex_wait_between(l0, l1))
+          o.extra.i("mutex_waits", mw->first)
+              .i("mutex_wait_ns", mw->second)
+              .d("mutex_wait_ns_per_lock", double(mw->second) / double(sections));
+        if (continuous)
+          stage2_extras(o.extra, s0, s1);
+      });
+    };
+    all.push_back(std::move(sc));
+  }
   // N. prio.*: priority changes (docs/STATE_EXEC_LOCKS.md 7 and 11.2).
   {
     scenario sc;
@@ -10118,6 +10284,169 @@ std::vector<scenario> make_scenarios() {
         o.programs = n;
         o.extra.d("ns_per_change", double(m.wall()) / double(changes))
             .d("ns_per_pick", double(pick_ns) / double(changes));
+      });
+    };
+    all.push_back(std::move(sc));
+  }
+  // prio.groups_weighted: busy groups at best priorities 0 and 10 on fewer workers than groups,
+  // the pool's weights on and off (td 6.3's Stage 2 row, S2-Q13; threaded Stage 2's S2c.6).
+  {
+    scenario sc;
+    sc.name = "prio.groups_weighted";
+    sc.what = "2t exec_groups under the priority policy, each one busy process ((while #t nil)), t "
+              "of them at priority 0 and t at 10, attached to a pool of t workers in continuous "
+              "mode on the pool's own pump budget (t=1: two groups on one worker; t=2: four at 0, "
+              "0, 10, 10 on two workers; td 6.3), weights=on|off its priority_weights. Each rep "
+              "counts each group's steps over `window_ms` (every group runs the same loop, so a "
+              "step is the same work): extra.share_ratio, the 0 groups' steps over the 10 "
+              "groups'; extra.expected, the CFS ratio weight_of(0) / weight_of(10) (about 9.3; "
+              "the two kinds are as many, so the counts cancel); extra.share_over_expected (gate: "
+              "0.8 to 1.2 at weights=on; weights=off recorded); extra.runnable_groups (those that "
+              "published a runnable process at their priority at the window's end), extra.workers "
+              "and extra.excess_groups (the runnable groups less the threads pumping them: the "
+              "workers, or the caller alone with none), below 1 a point where the weights cannot "
+              "matter; each group's steps and pumps, and the pool's counters";
+    sc.executors = {"async"};
+    sc.sizes = {{"t", {"1", "2"}}, {"weights", {"on", "off"}}, {"window_ms", {"1000"}}};
+    sc.smoke = {{"t", {"1", "2"}}, {"weights", {"on", "off"}}, {"window_ms", {"100"}}};
+    sc.spawns_threads = true;
+    sc.accept = [](const std::string &exec, const point_ctx &pc) {
+      const std::string weights = pc.s("weights");
+      if (weights == "on" || weights == "off")
+        return true;
+      std::printf("  %-28s %-9s %-34s skipped: weights=%s is not on or off\n", pc.sc.name.c_str(),
+                  exec.c_str(), params_text(pc.params).c_str(), weights.c_str());
+      return false;
+    };
+    sc.run = [](point_ctx &pc) {
+      const int64_t nt = std::max<int64_t>(1, pc.i("t")), ng = 2 * nt;
+      const bool weights = pc.s("weights") == "on";
+      const auto window = std::chrono::milliseconds(std::max<int64_t>(1, pc.i("window_ms")));
+      // Groups 0 to t - 1 at priority 0, t to 2t - 1 at 10.
+      const auto prio_of = [nt](int64_t k) { return k < nt ? 0 : 10; };
+      // Each group's share goes as its weight (CFS), and there are as many 0 groups as 10 groups.
+      const int w0 = se::detail::weight_of(0), w10 = se::detail::weight_of(10);
+      const double expected = double(w0) / double(w10);
+      auto app = make_app();
+      cvc::state::instance (*app)("state_exec.policy").value(std::string("priority"));
+      // The app's pool, built as pool_point builds one (before any group, unpinned), with t
+      // workers and the weights as the point says.
+      cvc::exec_pool &built = [&]() -> cvc::exec_pool & {
+        unpinned_scope u;
+        cvc::pool_options po;
+        po.threads = static_cast<unsigned>(nt);
+        po.priority_weights = weights;
+        return app->exec_pool(po);
+      }();
+      pool_point pp(built, pc);
+      // Each group's counts, written by its pump hook on whichever thread pumps it (holding the
+      // group's token) and read by the driver: the steps the group had run when its latest pump
+      // began, and its pumps. Declared before the groups, whose hooks point at them.
+      struct counts {
+        std::atomic<uint64_t> steps{0}, pumps{0};
+      };
+      const auto count = std::make_unique<counts[]>(static_cast<std::size_t>(ng));
+      const se::value_t busy = se::parse("(while #t nil)");
+      std::vector<std::unique_ptr<se::exec_group>> owned;
+      std::vector<se::exec_group *> gs;
+      for (int64_t k = 0; k < ng; ++k) {
+        se::exec_group::options o;
+        o.name = "bench.gw.g" + istr(k);
+        o.app = app.get();
+        o.coverage = bench_coverage();
+        o.pump_hook_for_test = [c = &count[std::size_t(k)]](se::exec_group &g) {
+          c->steps.store(g.sched().get_stats().total_steps, std::memory_order_relaxed);
+          c->pumps.fetch_add(1, std::memory_order_relaxed);
+        };
+        owned.push_back(std::make_unique<se::exec_group>(std::move(o)));
+        gs.push_back(owned.back().get());
+        se::execute_options eo;
+        eo.priority = prio_of(k);
+        gs.back()->execute(busy, eo);
+      }
+      attached_groups attached(pp.pool, gs);
+      const unsigned workers = pp.pool.threads();
+      // This thread drives the pool until `done` or `until`: with workers pump_host has nothing
+      // to pump and it waits; with none it pumps every group itself.
+      const auto drive_until = [&](const auto &done, clk::time_point until) {
+        while (!done() && clk::now() < until)
+          if (!pp.pool.pump_host(1e-3))
+            pp.pool.wait_for_work(1e-3);
+        return done();
+      };
+      const auto read = [&](std::vector<int64_t> &steps, std::vector<int64_t> &pumps) {
+        for (std::size_t k = 0; k < std::size_t(ng); ++k) {
+          steps[k] = int64_t(count[k].steps.load(std::memory_order_relaxed));
+          pumps[k] = int64_t(count[k].pumps.load(std::memory_order_relaxed));
+        }
+      };
+      pc.reps([&](meter &m, rep_out &o) {
+        m.widen = false; // the workers keep their CPUs (Linux)
+        // Every group pumped twice before the first window: its steps count from a pump's start,
+        // and it has published its best_runnable.
+        const bool warm = drive_until(
+            [&] {
+              for (std::size_t k = 0; k < std::size_t(ng); ++k)
+                if (count[k].pumps.load(std::memory_order_relaxed) < 2)
+                  return false;
+              return true;
+            },
+            clk::now() + std::chrono::duration_cast<clk::duration>(
+                             std::chrono::duration<double>(pc.cfg.timeout)));
+        if (!warm) {
+          o.fail("timeout: a group was not pumped twice");
+          return;
+        }
+        const std::size_t n = static_cast<std::size_t>(ng);
+        std::vector<int64_t> steps0(n), pumps0(n), steps(n), pumps(n);
+        const cvc::pool_stats s0 = pp.pool.stats();
+        m.begin();
+        read(steps0, pumps0);
+        drive_until([] { return false; }, clk::now() + window);
+        read(steps, pumps);
+        m.end();
+        const cvc::pool_stats s1 = pp.pool.stats();
+        for (se::exec_group *g : pp.pool.take_failed())
+          o.fail(g->opts().name + " failed: a C++ exception escaped its pump");
+        // The window's counts by kind, and the groups runnable at its end: those whose last run
+        // loop published a runnable process, at the group's priority.
+        int64_t steps_0 = 0, steps_10 = 0, pumps_0 = 0, pumps_10 = 0, runnable = 0;
+        for (std::size_t k = 0; k < n; ++k) {
+          steps[k] -= steps0[k];
+          pumps[k] -= pumps0[k];
+          const int prio = prio_of(int64_t(k));
+          (prio == 0 ? steps_0 : steps_10) += steps[k];
+          (prio == 0 ? pumps_0 : pumps_10) += pumps[k];
+          const std::optional<int> best = gs[k]->sched().published().best_runnable;
+          if (!best)
+            continue;
+          ++runnable;
+          if (*best != prio)
+            o.fail(gs[k]->opts().name + " published best_runnable " + istr(*best) + ", not " +
+                   istr(prio));
+        }
+        // The 10 groups starved in the window: 0, which the gate fails.
+        const double share = steps_10 > 0 ? double(steps_0) / double(steps_10) : 0.0;
+        o.extra.d("share_ratio", share)
+            .d("expected", expected)
+            .d("share_over_expected", share / expected)
+            .i("weight_0", w0)
+            .i("weight_10", w10)
+            .i("steps_0", steps_0)
+            .i("steps_10", steps_10)
+            .i("pumps_0", pumps_0)
+            .i("pumps_10", pumps_10)
+            .raw("steps_per_group", json_ints(steps))
+            .raw("pumps_per_group", json_ints(pumps))
+            .i("groups", ng)
+            .i("runnable_groups", runnable)
+            .i("workers", int64_t(workers))
+            .i("excess_groups", runnable - int64_t(std::max(1u, workers)))
+            .i("pumps", int64_t(s1.pumps - s0.pumps))
+            .i("worker_pumps", int64_t(s1.worker_pumps - s0.worker_pumps))
+            .i("effective_threads", s1.effective_threads)
+            .i("caller_cpu", pp.caller_cpu);
+        stage2_extras(o.extra, s0, s1);
       });
     };
     all.push_back(std::move(sc));

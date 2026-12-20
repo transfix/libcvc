@@ -247,17 +247,19 @@ private:
     bool awaiting = false;
     std::optional<clock::time_point> deadline; // its timer's (deadline_of)
     bool watching = false;
-    bool room = false; // something is to be made first (make_room)
+    bool enter_level = false; // enqueued at a level it is not queued at (found, or made, first)
+    bool room = false;        // room or a bucket is to be made first (make_room, the level too)
   };
-  // What update(p) reads from p's fields, and whether make_room has anything to make. It
-  // allocates nothing; process.cpp forces it inline into update.
+  // What update(p) reads from p's fields, the level it enters, and whether make_room has room or
+  // a bucket to make. It allocates nothing; process.cpp forces it inline into update.
   planned read_plan(const process &p) const;
   // What update(p) may allocate, by r's reads, so that it then allocates nothing: room among the
   // frame waiters, the timers and the watchers it enters, its level, its channel's bucket (made,
   // empty, if the channel has none) with room for it. A bad_alloc leaves every index as it was,
   // but for an empty level or bucket made.
   void make_room(const process &p, planned &r);
-  // read_plan, then make_room when it has something to make. insert and insert_ordered call it
+  // read_plan, then make_room when it has room or a bucket to make, else level_for when there is a
+  // level alone to enter (update does the same inline). insert and insert_ordered call it
   // for the room alone, before they change anything (update then plans again, finding it); a plan
   // is good only until the table next changes.
   planned plan(const process &p);

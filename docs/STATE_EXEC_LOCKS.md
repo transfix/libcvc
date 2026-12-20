@@ -691,7 +691,10 @@ the next `run()` applies the grant (LT-2).
   `""` reaches no process in another group, whatever its owner. The same owner rule governs a
   program's `kill`, `pause`, `resume`, `ps` and `inspect`
   ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.5): an owned caller sees only its owner's
-  processes, in its own group too.
+  processes, in its own group too. Across groups (td S2c, 7.5) `set-priority` and `get-priority`
+  reach a live process of the caller's non-empty owner and the caller's `uid`; descent by
+  `parent_pid` is followed only within one group's table, never from a caller in another group
+  (td S2c's decision D3), so a descendant with another `uid` in another group is unknown.
 - **A refusal raises `PermissionError`**, never a silent no-op. **Host calls are unchecked**.
 - **`spawn`'s priority argument.** Under `priority` and `priority_rr`, a value better than the
   caller's floor is clamped to it, logged once and counted (`priority_clamped`). Under
@@ -838,28 +841,35 @@ the next `run()` applies the grant (LT-2).
   rest, rebuilt when its process table changes, td 4.5), and `kill`, `pause` and `resume` across
   groups: posted to the target's group when the directory gives the pid the caller's non-empty
   owner, returning `#t` for "requested"; `#f` otherwise. Owner `""` has no rights across groups
-  (7.2). `set-priority` and `get-priority` across groups, below, are S2c's and not built: on a pid
-  in another group they return `#f` and `nil`, as for an unknown pid.
-- **Another group's process** (td Stage 2, S2c). `set-priority` on a pid in another group applies
-  7.2 to the target's published info, which carries its `owner`, `uid`, `parent_pid` and floor (td
-  4.5): the same non-empty owner, then the caller's `uid` or descent, walked over the pool's
-  published `parent_pid`s (pids are pool-wide, at most 64 hops; descent cannot cross groups until
-  Stage 3 moves processes), then the floor. A pid that fails the first two returns `#f` (Q5), a
-  refused raise raises `PermissionError`, and otherwise the call posts `control{set_priority, p,
-  caller}` through `pool.post_control`, `caller` carrying the caller's pid, `owner`, `uid` and
-  floor, and returns `#t`. The target re-applies the whole rule with
-  `detail::check_priority_change`, against its authoritative process and the carried caller, the
-  descent walked as before; a refusal there is silent and counted, and `PermissionError` comes only
-  from the caller's side (S2-Q8).
+  (7.2). `set-priority` and `get-priority` across groups, below, are S2c's.
+- **Another group's process** (td Stage 2, built in S2c; S2-Q8). `set-priority` on a pid in another
+  group finds it in the directory (never by a key's home) and applies 7.2's rule across groups to
+  the target's published row, which carries its `owner`, `uid` and floor (td 4.5): the same
+  non-empty owner, then the caller's `uid` (no descent: 7.2), then the floors. A pid that fails the
+  first two returns `#f` (Q5), as do a pid with no directory entry and one whose family moved to
+  another host (td S2c's decision D6); a refused raise raises `PermissionError`; otherwise the call
+  posts a `control_cmd::kind::set_priority_as` with `value` p and `caller` (a `caller_identity`: the
+  caller's pid, `owner`, `uid` and floor) through the app's router (`exec_router::post_control`) and
+  returns `#t`, "requested". A pid made since its group's last publish has no row yet, and is posted
+  unchecked. The target applies the rule again with `detail::check_priority_change` on the carried
+  identity, against its live process; a refusal there is silent and counted in its
+  `ingress_stats::priority_refused`, so `PermissionError` comes only from the caller's side. A pid
+  whose family moved to another host by the time the command is drained is settled false and counted
+  there too. `get-priority` of such a pid gives its row's base, effective priority, floor and
+  policy, as of its group's last publish, or `nil` by the same rule and before the first publish.
 - **A group's place in the pool follows its priorities.** At the end of each pump a group publishes
   `best_runnable`, the best effective priority among its runnable processes, boosts included.
   Under a priority policy, Stage 2's ready queue advances the group's virtual time by
   `pump_time / weight(best_runnable)`, with CFS weights (1024 at 0, about 1.25x per step): a group
   holding a -10 process gets about 9x the pump share of a nice-0 group, and none starves. Weights
   matter only while runnable groups outnumber workers. `state_exec.groups.priority_weights`
-  switches it; S2a ships it off (`pool_options::priority_weights` false), and S2c builds the
-  weights and turns them on only after `prio.groups_weighted` passes (11.2; S2-Q13).
-- **Fork-join (Stage 1)** keeps its LPT order, with ties broken by `best_runnable`.
+  switches it (`pool_options::priority_weights`). td S2c built the weights, charging each pump at
+  the weight of its own `best_runnable`, as the pump's run loop left it, with 1024 for a
+  round-robin group, a failed pump or nothing runnable; they ship off, and are turned on only after
+  `prio.groups_weighted` passes (11.2; S2-Q13).
+- **Fork-join (Stage 1)** keeps its LPT order. With `priority_weights` on, a threaded `pump_all`
+  (not at threads 0 or in deterministic mode) breaks its ties by each group's last published
+  `best_runnable`, the better first and a group with none last.
 
 ### 7.6 OS thread and process priority (host-only)
 
@@ -878,12 +888,14 @@ the next `run()` applies the grant (LT-2).
   per thread, applied to the main thread at app start and to each worker as it is created. macOS:
   `background` is `PRIO_DARWIN_BG` (which also throttles I/O), `utility` returns false. On macOS
   `utility` and `background` steer threads to E-cores, against Q8; the docs say so.
-- **Hosts.** `state_exec.process_class`, `pycvc.set_thread_class`; from td Stage 1
-  `pool_options::worker_class` (`state_exec.worker_class`) and `exec_group::options::thread_class`,
-  applied at pump start when it differs.
-- **Linux workers are demoted one way**, since an unprivileged thread cannot raise its nice value
-  back: a shared worker is demoted for a group only if raising back is known to work; otherwise
-  per-group classes apply only to dedicated workers.
+- **Hosts.** `state_exec.process_class`, `pycvc.set_thread_class`; since td S2c
+  `pool_options::worker_class` (`state_exec.worker_class`, read by `app::exec_pool()` only),
+  applied once by each worker as it starts, after the process class; the calling thread keeps its
+  own. `exec_group::options::thread_class`, to be applied at pump start when it differs, is
+  declared and not applied yet (td S2-Q13).
+- **Linux workers would be demoted one way**, since an unprivileged thread cannot raise its nice
+  value back: with per-group classes, a shared worker would be demoted for a group only if raising
+  back is known to work; otherwise per-group classes would apply only to dedicated workers.
 
 ## 8. The C++ architecture
 
@@ -1423,9 +1435,9 @@ read. They are reported under `extra.*`.
 | `lock.inherit` | async, `priority_rr` | low holder, high waiter, m medium spinners; `inherit=off` reps bounded by a 50 ms spinner window | m 0, 1, 8; `inherit` on, off | the high waiter's `wait_ns`, `extra.starved`; gate (on): p99 at most 2x the holder's section |
 | `lock.cross_thread` | t async schedulers on t threads, one shared manager | disjoint keys (sections of 0.3, 3, 30 us), then one hot key; the disjoint workload without `with-lock` in the same rep | t 1, 2, 4, 8 | scaling, mutex wait time, cross-thread `ns_per_handoff`; gate: disjoint 3 us sections at t=4 at least 0.9x the no-lock run, handoff p50 under 50 us (Windows) and 20 us (Linux); decides sharding (3.3) |
 | `prio.set` | sync, async | `set-priority` flipping one process with n queued | n 1, 1000; policy rr, priority; levels 1, 40 | `extra.ns_per_change`, `extra.ns_per_pick`; gate: at most 500 ns per change at n=1000 under `priority` |
-| `mt.groups.locks` | pool (td Stage 2) | G groups locking keys under their own prefix, then one shared `/` key; the same without `with-lock` in the same rep | threads 1-8 | throughput, cross-group handoff latency; gate: disjoint keys within 5% of the no-lock run |
+| `mt.groups.locks` | pool (td Stage 2) | G groups locking keys under their own prefix, then one shared `/` key; the same without `with-lock` in the same rep. Built in td S2c with the disjoint keys only (8 groups, sections of 0.3, 3 and 30 us, fork-join and continuous); the shared-key half is not built | threads 1-8 | throughput (`extra.ratio_to_nolock`), recorded (td S2c's decision D1); cross-group handoff latency not built; the 5% gate on disjoint keys moved to the sharding question (14.2 question 9) |
 | `mt.groups.locks.isolated` | pool (td Stage 3) | `spawn-isolated` children locking their parent document's keys; disjoint, then one hot key | threads 1-8 | throughput, handoff latency |
-| `prio.groups_weighted` | pool (td Stage 2) | 2 busy groups at best priorities 0 and 10 at threads 1; 4 at 0, 0, 10, 10 on 2 workers | - | `extra.share_ratio` against the CFS ratio (about 9.3 between a 0 and a 10 group); gate: within 20% |
+| `prio.groups_weighted` | pool (td Stage 2) | 2 busy groups at best priorities 0 and 10 at threads 1; 4 at 0, 0, 10, 10 on 2 workers; continuous, weights on and off (built in td S2c) | weights on, off | `extra.share_ratio` against the CFS ratio (about 9.3 between a 0 and a 10 group); gate: `extra.share_over_expected` within 20%, weights on, judged only with more runnable groups than workers (`GATE_GUARDS`) |
 | `mt.migrate` | coordinator harness (td Stage M) | a program moved between two hosts on loopback, with and without held leases (L7) | - | move latency, rebind round trips |
 
 **The policy and locks sweeps, and paired points.** `compare BASE CAND` matches records on
@@ -1592,7 +1604,7 @@ macOS, with Emscripten building.
 | **L1b: spawn context** (~1 week) | td 4.15's single-scheduler part of B27: `spawn_context`, `make_spawn_context`, Ariadne's and pycvc's callbacks; `with-lock` in children against the parent's chroot | yes, after L1 | LK-24, LK-31; td IS-1 and IS-2 (on one scheduler, no groups); `lock.handoff` `workers=spawn`; td 5's spawn scan |
 | **L2: priority** (1-1.5 weeks) | `set-priority`, `get-priority`, floors and the spawn clamp, `parent_pid` on spawn, the `scheduler_base` virtuals, `state_exec.policy`, inheritance switched on (homes attach with their scheduler's policy; the run queue keys on `effective_priority()` through `level_key`), `inspect` fields, `thread_class`, pycvc's policy and priority API, coordinator control (with `post_control`). It uses the bench's `policy` sweep (11.2) | yes | PR, PI-1..PI-5, PI-8, PI-9, PI-11; LT-5 with priorities; `prio.set` and `lock.inherit` gates; `sched.single.*` under `priority_rr` within noise |
 | **L3: one app, several threads** (1-1.5 weeks) | shared mode (the manager mutex), `app::lock_manager()` for every scheduler, several homes, the port with `wake` and `relevel` posts on both schedulers, the sync `idle_wait` contract, pycvc `Exec`s on the app manager with `idle_timeout`, `Exec.lock_query`, Ariadne's init lane on the app manager, the bench's `locks=shared` (11.2), TSan | yes, after L1-L2 are hardened | LT; LD-5, LD-6; PI-7, PI-10; LX-5, LX-7, LX-10, LX-11 posted; LT-5 on two homes; TSan clean; `lock.uncontended` shared and `lock.cross_thread` gates; `sched.single.*`, `flood.small` and `msg.*` at `locks=shared` within 3% (and the noise) of `locks=none` in the same run (`compare --pair`, 11.2) |
-| **L4: groups** (with td Stages 1-3, ~1 week each) | a home per group, `wake(g)` on posts, the spawn context in groups, cross-group `set-priority`, `best_runnable` and pool weights, `worker_class`, `adopt`'s record rename (the protocol's `move`, protocol 9, specified, proved and model-checked first), `group_scheduler_ref`'s `locks()` and priority overrides (9.3) | partly: td Stage 1a built a home per group on the app's manager in its own mode, the teardown's port close, and the shared-mode hint from the app's pool options (td S1-Q1; GL-1, GL-2); td Stage 3 built `group_scheduler_ref`'s `locks()` and priority overrides (S3b) and holders' moves (S3c: the protocol's `move` specified, proved and model-checked, protocol 4.16 and 9, then `lock_table::move` and `lock_home::rekey_for_move`, with the rekey in the source's post rather than in `adopt`, 9.3), so Stage 3's holders row is done; cross-group `set-priority`, `best_runnable` and pool weights, and `worker_class` wait for td S2c | LT-5 with moves; LG; `mt.groups.locks`, `mt.groups.locks.isolated`, `prio.groups_weighted` |
+| **L4: groups** (with td Stages 1-3, ~1 week each) | a home per group, `wake(g)` on posts, the spawn context in groups, cross-group `set-priority`, `best_runnable` and pool weights, `worker_class`, `adopt`'s record rename (the protocol's `move`, protocol 9, specified, proved and model-checked first), `group_scheduler_ref`'s `locks()` and priority overrides (9.3) | partly: td Stage 1a built a home per group on the app's manager in its own mode, the teardown's port close, and the shared-mode hint from the app's pool options (td S1-Q1; GL-1, GL-2); td Stage 3 built `group_scheduler_ref`'s `locks()` and priority overrides (S3b) and holders' moves (S3c: the protocol's `move` specified, proved and model-checked, protocol 4.16 and 9, then `lock_table::move` and `lock_home::rekey_for_move`, with the rekey in the source's post rather than in `adopt`, 9.3), so Stage 3's holders row is done; td S2c built cross-group `set-priority` (and `get-priority`), `best_runnable`'s use and the pool weights (shipped off), and `worker_class`; per-group thread classes remain | LT-5 with moves; LG; `mt.groups.locks`, `mt.groups.locks.isolated`, `prio.groups_weighted` |
 | **L5: guarded subtrees** (optional) | host-declared prefixes where DSL writes need a covering X | no: on request | `native.state_set` within 2% with none declared |
 | **L6: semaphores** (optional) | `:permits N` on a key, owned permits released on end | no: on request | semaphore tests; the model check extended |
 | **L7: migration between hosts** (late) | `migrate`'s refusal of holders, `release_locks`, `locks_lost` and its raise (10.1); leases, tokens, fencing, rebind, failures (10.2), with td's Stage M | no: last; needs L1-L3 and td Stage 0 | LM; `mt.migrate` recorded |
@@ -1621,7 +1633,12 @@ are not built, except what td's Stage 1a took from L4 under its S1-Q1 (9.2): eac
 the app's manager in the manager's own mode, workers only over a shared manager, the app's pool
 options as a shared-mode hint, and the teardown's port close, with td's GL-1 and GL-2; and L4's
 Stage 3 half, which td's Stage 3 built (S3b's `group_scheduler_ref` overrides; S3c's holders'
-moves, the protocol's `move` specified and model-checked first, 9.3).
+moves, the protocol's `move` specified and model-checked first, 9.3); and L4's Stage 2 half, which
+td's S2a and S2c built (S2-Q13): the lock posts' wakes and the teardown order with LG-1, LG-2, LG-6
+and LG-7 in S2a; cross-group `set-priority` and `get-priority` (7.5, LG-4), `best_runnable`'s use
+and the pool weights, off by default (LG-5), and `worker_class` in S2c, with `mt.groups.locks`
+recorded (disjoint keys only) and `prio.groups_weighted`'s gate. Per-group thread classes (7.6)
+are not built.
 
 ## 13. The test list
 
@@ -1798,7 +1815,7 @@ Each case runs with the process queued, and granted but not yet resumed.
 | LG-1 | the td GR-1 oracle with locks inside each group | each group equal to its solo run |
 | LG-2 | a cross-group grant under kill and timeout races, fork-join and continuous; a lock post racing the target group's destruction, 10^4 times (ASan, TSan); a grant to a waiter of a group in teardown, between its port's close and its kills | one outcome each; nothing lost; no use after free, no race: each post's `wake(g)` completes before the close or the post is dropped; that waiter's kill releases the grant, and the next waiter is granted |
 | LG-3 | forced process moves (`force_process_move`, with `force_move` too) on holders; a waiter's move | results unchanged; the move refused |
-| LG-4 | a cross-group `set-priority`, same owner and other owner | applied at the next step boundary; `#f` |
+| LG-4 | a cross-group `set-priority`, same owner and same `uid`, and other owner | applied at the next step boundary; `#f` |
 | LG-5 | group weights: 2 busy groups at 0 and 10 at threads 1; 4 at 0, 0, 10, 10 on 2 workers | `extra.share_ratio` within 20% of the CFS ratio |
 | LG-6 | deterministic mode, threads 4 | identical grant order across runs |
 | LG-7 | LD-6's cycle across two groups, deterministic mode | the same victim every run |

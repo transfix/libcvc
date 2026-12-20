@@ -282,6 +282,12 @@ cvc::set_process_class(cvc::thread_class::utility);           // the process, fr
   on whatever thread builds it; the result, or an unknown value, is logged.
   pycvc has `pycvc.set_thread_class(pycvc.thread_class.background)` for the
   calling thread.
+- **`state_exec.worker_class`** (`background`, `utility` or `normal`; C++
+  hosts: `pool_options::worker_class`) sets the class of the app's exec
+  pool's workers: each applies it once as it starts, after the process
+  class, and the pool's build logs that they run at it or how many the OS
+  refused. The thread that builds or calls the pool keeps its own class.
+  Only `app::exec_pool()` with no options reads the key (APP_API.md).
 
 ## See Also
 

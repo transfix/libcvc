@@ -71,21 +71,13 @@ bool count_of(const json::Value &v, std::uint64_t &out) {
   return true;
 }
 
-} // namespace
-
-std::string to_json(const coverage_file &f) {
-  std::ostringstream out;
-  out << "{\n  \"format\": ";
-  quote(out, kCoverageFormat);
-  out << ",\n  \"host\": ";
-  quote(out, f.host);
-  out << ",\n  \"pid\": " << f.pid << ",\n  \"seq\": " << f.seq << ",\n  \"version\": ";
-  quote(out, f.version);
-  out << ",\n  \"unmapped\": " << f.unmapped << ",\n  \"anonymous\": " << f.anonymous
-      << ",\n  \"layers\": {";
+// `layers` as a JSON object, its members indented by `indent` spaces past the object's own.
+void write_layers(std::ostringstream &out, const coverage_layers &layers,
+                  const std::string &indent) {
+  out << '{';
   bool first_layer = true;
-  for (const auto &[name, records] : f.layers) {
-    out << (first_layer ? "\n    " : ",\n    ");
+  for (const auto &[name, records] : layers) {
+    out << (first_layer ? "\n    " : ",\n    ") << indent;
     first_layer = false;
     quote(out, name);
     out << ": [";
@@ -97,7 +89,7 @@ std::string to_json(const coverage_file &f) {
               [](const coverage_record *a, const coverage_record *b) { return a->key < b->key; });
     bool first = true;
     for (const coverage_record *r : sorted) {
-      out << (first ? "\n      {" : ",\n      {");
+      out << (first ? "\n      " : ",\n      ") << indent << '{';
       first = false;
       out << "\"file\": ";
       quote(out, r->key.file);
@@ -115,38 +107,17 @@ std::string to_json(const coverage_file &f) {
       }
       out << "}}";
     }
-    out << (first ? "]" : "\n    ]");
+    out << (first ? std::string("]") : "\n    " + indent + "]");
   }
-  out << (first_layer ? "}" : "\n  }") << "\n}\n";
-  return out.str();
+  out << (first_layer ? std::string("}") : "\n  " + indent + "}");
 }
 
-bool from_json(std::string_view text, coverage_file &out, std::string *error) {
-  out = coverage_file{};
-  std::string why;
-  const std::optional<json::Value> doc = json::parse(std::string(text), &why);
-  if (!doc)
-    return fail(error, "not JSON: " + why);
-  if (!doc->is_object())
-    return fail(error, "not a JSON object");
-  if (doc->string_at("format") != std::string(kCoverageFormat))
-    return fail(error, std::string("not an ") + kCoverageFormat + " shard");
-  out.host = doc->string_at("host").value_or(std::string());
-  out.version = doc->string_at("version").value_or(std::string());
-  if (const std::optional<std::int64_t> pid = doc->int_at("pid"))
-    out.pid = *pid;
-  for (const auto &[name, field] : {std::pair<const char *, std::uint64_t *>{"seq", &out.seq},
-                                    {"unmapped", &out.unmapped},
-                                    {"anonymous", &out.anonymous}})
-    if (const json::Value *v = doc->get(name); v && !count_of(*v, *field))
-      return fail(error, std::string("'") + name + "' is not a count");
-  const json::Value *layers = doc->get("layers");
-  if (!layers || !layers->is_object())
-    return fail(error, "no 'layers' object");
-  for (const json::Value::Member &layer : layers->members) {
+// Read a layers object into `out`. False, with `error`, when a record is not one.
+bool read_layers(const json::Value &layers, coverage_layers &out, std::string *error) {
+  for (const json::Value::Member &layer : layers.members) {
     if (layer.second.kind != json::Value::Kind::array)
       return fail(error, "layer '" + layer.first + "' is not a list");
-    std::vector<coverage_record> &records = out.layers[layer.first];
+    std::vector<coverage_record> &records = out[layer.first];
     for (const json::Value &item : layer.second.items) {
       const auto bad = [&](const std::string &what) {
         return fail(error, "layer '" + layer.first + "': a record " + what);
@@ -179,6 +150,102 @@ bool from_json(std::string_view text, coverage_file &out, std::string *error) {
         r.counts[m.first] += n;
       }
       records.push_back(std::move(r));
+    }
+  }
+  return true;
+}
+
+// Add `records` into `to`, by key.
+void add_layers(const coverage_layers &records, coverage_sum::layers &to) {
+  for (const auto &[name, list] : records) {
+    coverage_sum::layer &l = to[name];
+    for (const coverage_record &r : list) {
+      coverage_sum::counters &c = l[r.key];
+      for (const auto &[counter, n] : r.counts)
+        c[counter] += n;
+    }
+  }
+}
+
+// `layers` as records.
+coverage_layers records_of(const coverage_sum::layers &layers) {
+  coverage_layers out;
+  for (const auto &[name, l] : layers) {
+    std::vector<coverage_record> &records = out[name];
+    for (const auto &[key, counts] : l)
+      records.push_back({key, counts});
+  }
+  return out;
+}
+
+} // namespace
+
+std::string to_json(const coverage_file &f) {
+  std::ostringstream out;
+  out << "{\n  \"format\": ";
+  quote(out, kCoverageFormat);
+  out << ",\n  \"host\": ";
+  quote(out, f.host);
+  out << ",\n  \"pid\": " << f.pid << ",\n  \"seq\": " << f.seq << ",\n  \"version\": ";
+  quote(out, f.version);
+  out << ",\n  \"unmapped\": " << f.unmapped << ",\n  \"anonymous\": " << f.anonymous
+      << ",\n  \"layers\": ";
+  write_layers(out, f.layers, "");
+  if (!f.tests.empty()) {
+    out << ",\n  \"tests\": [";
+    bool first = true;
+    for (const auto &[key, layers] : f.tests) {
+      out << (first ? "\n    {\"file\": " : ",\n    {\"file\": ");
+      first = false;
+      quote(out, key.file);
+      out << ", \"name\": ";
+      quote(out, key.name);
+      out << ",\n     \"layers\": ";
+      write_layers(out, layers, "    ");
+      out << '}';
+    }
+    out << "\n  ]";
+  }
+  out << "\n}\n";
+  return out.str();
+}
+
+bool from_json(std::string_view text, coverage_file &out, std::string *error) {
+  out = coverage_file{};
+  std::string why;
+  const std::optional<json::Value> doc = json::parse(std::string(text), &why);
+  if (!doc)
+    return fail(error, "not JSON: " + why);
+  if (!doc->is_object())
+    return fail(error, "not a JSON object");
+  if (doc->string_at("format") != std::string(kCoverageFormat))
+    return fail(error, std::string("not an ") + kCoverageFormat + " shard");
+  out.host = doc->string_at("host").value_or(std::string());
+  out.version = doc->string_at("version").value_or(std::string());
+  if (const std::optional<std::int64_t> pid = doc->int_at("pid"))
+    out.pid = *pid;
+  for (const auto &[name, field] : {std::pair<const char *, std::uint64_t *>{"seq", &out.seq},
+                                    {"unmapped", &out.unmapped},
+                                    {"anonymous", &out.anonymous}})
+    if (const json::Value *v = doc->get(name); v && !count_of(*v, *field))
+      return fail(error, std::string("'") + name + "' is not a count");
+  const json::Value *layers = doc->get("layers");
+  if (!layers || !layers->is_object())
+    return fail(error, "no 'layers' object");
+  if (!read_layers(*layers, out.layers, error))
+    return false;
+  if (const json::Value *tests = doc->get("tests")) {
+    if (tests->kind != json::Value::Kind::array)
+      return fail(error, "'tests' is not a list");
+    for (const json::Value &t : tests->items) {
+      const std::optional<std::string> file = t.is_object() ? t.string_at("file") : std::nullopt;
+      const std::optional<std::string> name = t.is_object() ? t.string_at("name") : std::nullopt;
+      const json::Value *l = t.is_object() ? t.get("layers") : nullptr;
+      if (!file || !name || !l || !l->is_object())
+        return fail(error, "a test has no file, name and layers");
+      std::string why;
+      if (!read_layers(*l, out.tests[{*file, *name}], &why))
+        return fail(error, "test '" + *name + "': " + why);
     }
   }
   return true;
@@ -235,14 +302,9 @@ void coverage_sum::add(const coverage_file &f) {
   ++_hosts[f.host];
   _unmapped += f.unmapped;
   _anonymous += f.anonymous;
-  for (const auto &[name, records] : f.layers) {
-    layer &l = _layers[name];
-    for (const coverage_record &r : records) {
-      counters &c = l[r.key];
-      for (const auto &[counter, n] : r.counts)
-        c[counter] += n;
-    }
-  }
+  add_layers(f.layers, _layers);
+  for (const auto &[key, records] : f.tests)
+    add_layers(records, _tests[key]);
 }
 
 const coverage_sum::layer &coverage_sum::get(const std::string &name) const {
@@ -265,11 +327,9 @@ coverage_file coverage_sum::as_file() const {
   f.host = "sum";
   f.unmapped = _unmapped;
   f.anonymous = _anonymous;
-  for (const auto &[name, l] : _layers) {
-    std::vector<coverage_record> &records = f.layers[name];
-    for (const auto &[key, counts] : l)
-      records.push_back({key, counts});
-  }
+  f.layers = records_of(_layers);
+  for (const auto &[key, l] : _tests)
+    f.tests[key] = records_of(l);
   return f;
 }
 
