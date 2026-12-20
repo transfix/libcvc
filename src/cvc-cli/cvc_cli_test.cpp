@@ -1278,6 +1278,51 @@ TEST_F(CvcCliTest, ExecPrintWritesTheScriptAndRunsNothing) {
   EXPECT_NE(std::string::npos, bad.output.find("sexp or clew")) << bad.output;
 }
 
+// A *.clew file is read as clew (docs/CLEW.md); --dialect says how any script is written.
+TEST_F(CvcCliTest, ExecReadsClew) {
+  const std::string text = "defun total (rows)\n"
+                           "  sum <- 0\n"
+                           "  for r rows\n"
+                           "    sum <- + sum r\n"
+                           "  sum\n"
+                           "total (list 1 2 3)\n";
+  const auto write = [&](const std::string &name, const std::string &body) {
+    std::ofstream f(path(name), std::ios::binary);
+    f << body;
+    return path(name);
+  };
+  const std::string clew_file = write("total.clew", text);
+  auto r = cvc("exec -f " + clew_file);
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("6")) << r.output;
+
+  // Named otherwise, the same text is s-expressions unless --dialect says clew.
+  const std::string txt_file = write("total.txt", text);
+  auto as_clew = cvc("exec --dialect clew -f " + txt_file);
+  EXPECT_EQ(0, as_clew.exit_code) << as_clew.output;
+  EXPECT_NE(std::string::npos, as_clew.output.find("6")) << as_clew.output;
+  auto e = cvc("exec --dialect clew -e " + sq("+ 1 2 3"));
+  EXPECT_EQ(0, e.exit_code) << e.output;
+  EXPECT_NE(std::string::npos, e.output.find("6")) << e.output;
+
+  // --print reads the script in its dialect: a clew file written as s-expressions.
+  auto printed = cvc("exec --print sexp -f " + clew_file);
+  EXPECT_EQ(0, printed.exit_code) << printed.output;
+  std::string out = printed.output;
+  out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+  EXPECT_NE(std::string::npos,
+            out.find("(defun total (rows) (<- sum 0) (for r rows (<- sum (+ sum r))) sum)\n"
+                     "(total (list 1 2 3))\n"))
+      << printed.output;
+
+  // A clew error stops it, and so does a dialect that isn't one.
+  const std::string bad_file = write("bad.clew", "print 1\n\tprint 2\n");
+  EXPECT_NE(0, cvc("exec -f " + bad_file).exit_code);
+  auto bad = cvc("exec --dialect lisp -e " + sq("(+ 1 2)"));
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("sexp or clew")) << bad.output;
+}
+
 // ===========================================================================
 // state command — fast tests
 // ===========================================================================
