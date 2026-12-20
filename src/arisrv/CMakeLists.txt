@@ -316,6 +316,17 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "-DEXPECT2=\"doc_python: later\" \"int\" \"float\" 4\\.5 \"float score:\" \"float\""
                      "-DEXPECT3=\"doc_python: caught\" \"PythonError\" \"ok\""
                      -P "${_srv_tests}/run_arisrv.cmake")
+    # host.entities (ARIADNE_WORLDS.md section 18.11): the program spawns a vehicle in the server
+    # document's world, which the relay's holon drives on the relay's thread, pushes it with a
+    # force, and reads the world from a second thread; each call holds the world between steps.
+    add_test(NAME arisrvx_entities
+             COMMAND ${CMAKE_COMMAND} ${_x}
+                     "-DARGS=--python@@${_srv_tests}/entities_program.py@@--doc@@${_srv_tests}/entities_server.ari@@${_x_path}@@${_srv_listen}"
+                     -DSTATUS=0
+                     "-DEXPECT1=entities: the relay drove [0-9]+ from x -[56][0-9.]+ to"
+                     "-DEXPECT2=entities: the force pushed it from y"
+                     "-DEXPECT3=entities: another thread read the world [1-9][0-9]* times, errors \\[\\]"
+                     -P "${_srv_tests}/run_arisrv.cmake")
     add_test(NAME arisrvx_check_doc_python
              COMMAND ${CMAKE_COMMAND} ${_x}
                      "-DARGS=check@@--doc@@${_srv_tests}/doc_python.ari@@${_x_path}@@${_srv_listen}"
