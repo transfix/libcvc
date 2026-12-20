@@ -460,7 +460,7 @@ bool avatar_world::standing(const avatar &a, const ph::body_state &s) const {
 }
 
 bool avatar_world::pay_work(avatar &a, double cost) const {
-  if (!_energy.enabled)
+  if (!_energy.enabled || kind_of(a).robot_stand_in)
     return true;
   const bool stopped =
       _energy.empty == avatar_energy_policy::when_empty::stop && a.energy.exhausted;
@@ -601,12 +601,16 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   double dvx = 0.0, dvy = 0.0;
   avatar_energy &e = a.energy;
   avatar_ledger &book = e.ledger;
-  if (!_energy.enabled) {
+  const bool stand_in = kind_of(a).robot_stand_in;
+  if (!_energy.enabled || stand_in) {
     capped_change(tx0, ty0, dvx, dvy);
     s.linear_velocity.x += dvx, s.linear_velocity.y += dvy;
-    // No budget: nothing is spent, and the reserve stays full (any change booked as a correction).
-    book.corrections += _energy.reserve_max - e.reserve;
-    e.reserve = _energy.reserve_max, e.power = 0.0, e.exhausted = false;
+    if (stand_in) { // a robot's stand-in: its draw is booked where the robot runs
+      e.power = 0.0;
+    } else { // no budget: nothing is spent, and the reserve stays full (a change is a correction)
+      book.corrections += _energy.reserve_max - e.reserve;
+      e.reserve = _energy.reserve_max, e.power = 0.0, e.exhausted = false;
+    }
     book.distance += std::sqrt(s.linear_velocity.x * s.linear_velocity.x +
                                s.linear_velocity.y * s.linear_velocity.y) *
                      dt;
@@ -872,6 +876,9 @@ avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params) 
   get("max_vy", h.max_vy);
   get("max_wz", h.max_wz);
   get("k_yaw", h.k_yaw);
+  double charge = 0.0;
+  get("charge", charge);
+  h.charge = charge != 0.0;
   return h;
 }
 
@@ -918,7 +925,9 @@ ph::body_state avatar_world::walker_feet(const ph::g1_walker &g) const {
 void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   ph::g1_walker &g = *a.g1;
   const avatar_humanoid &hk = kind_of(a).humanoid;
-  const ph::vec3 c = humanoid_command(in, g.heading(), hk);
+  // A robot whose reserve pays its draw and ran out stands (its stand mode) until it refills.
+  const bool out = hk.charge && _energy.enabled && a.energy.exhausted;
+  const ph::vec3 c = out ? ph::vec3{} : humanoid_command(in, g.heading(), hk);
   g.set_command(c.x, c.y, c.z);
   // The MuJoCo steps this drive's time reaches: drive k of a robot standing since its last reset
   // ends at k dt, which is floor(k dt / h) of its steps (a hair of slack for k dt / h landing just
@@ -934,10 +943,14 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   const bool pushed = n > 0 && (push.x != 0.0 || push.y != 0.0 || push.z != 0.0);
   if (pushed)
     g.robot().apply_wrench(g.robot().body("torso_link"), push * (1.0 / (n * h)));
+  const ph::g1_energy before = g.energy();
+  const ph::vec3 from = g.pelvis_position();
   if (n > 0)
     g.advance(n);
   if (pushed)
     g.robot().clear_wrenches();
+  const ph::vec3 to = g.pelvis_position();
+  book_robot(a, before, g.energy(), std::hypot(to.x - from.x, to.y - from.y));
   if (g.fallen()) { // it cannot get up: it stands again where it fell
     const ph::vec3 p = g.pelvis_position();
     const ph::vec3 at = on_terrain(hk.terrain.get(), p.x, p.y);
@@ -945,6 +958,39 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
     a.drives = 0;
   }
   set_proxy(a);
+}
+
+void avatar_world::book_robot(avatar &a, const ph::g1_energy &before, const ph::g1_energy &after,
+                              double moved) const {
+  avatar_energy &e = a.energy;
+  avatar_ledger &book = e.ledger;
+  const double motors = after.motors - before.motors, copper = after.copper - before.copper,
+               idle = after.idle - before.idle, t = after.time - before.time;
+  const double drawn = motors + copper + idle;
+  book.robot_motors += motors;
+  book.robot_copper += copper;
+  book.robot_idle += idle;
+  e.robot_mass = a.g1->robot().mass();
+  if (t > 0.0) // a drive that reached no MuJoCo step keeps the last one's power
+    e.power = drawn / t;
+  book.peak_power = std::max(book.peak_power, e.power);
+  book.distance += moved;
+  book.time += _dt;
+  if (!kind_of(a).humanoid.charge || !_energy.enabled)
+    return; // shown, not charged
+  const double refill = _energy.power_rest * _dt;
+  const double unclamped = e.reserve + refill - drawn;
+  e.reserve = std::clamp(unclamped, 0.0, _energy.reserve_max);
+  book.refilled += refill;
+  book.robot_charged += drawn;
+  book.overflow += std::max(0.0, unclamped - _energy.reserve_max);
+  book.unpaid += std::max(0.0, -unclamped);
+  if (e.exhausted)
+    book.exhausted_time += _dt;
+  if (e.reserve <= 0.0)
+    e.exhausted = true;
+  else if (e.exhausted && e.reserve >= _energy.recover_fraction * _energy.reserve_max)
+    e.exhausted = false;
 }
 
 void avatar_world::set_proxy(avatar &a) {

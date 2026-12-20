@@ -447,6 +447,65 @@ bool read_avatar_reserve(cvc::app &app, const std::string &room_id, const std::s
   return true;
 }
 
+avatar_robot_energy avatar_robot_energy_of(const avatar_energy &e) {
+  avatar_robot_energy r;
+  if (!(e.robot_mass > 0.0))
+    return r;
+  const avatar_ledger &b = e.ledger;
+  r.power = e.power;
+  r.peak = b.peak_power;
+  r.motors = b.robot_motors;
+  r.copper = b.robot_copper;
+  r.idle = b.robot_idle;
+  r.charged = b.robot_charged;
+  r.distance = b.distance;
+  r.time = b.time;
+  r.mass = e.robot_mass;
+  return r;
+}
+
+namespace {
+// Each leaf, its field, and how it is written: whole W and J, m to the cm, s and kg to the tenth.
+struct robot_leaf {
+  const char *name;
+  double avatar_robot_energy::*field;
+  const char *format;
+};
+const robot_leaf kRobotLeaves[] = {{"power", &avatar_robot_energy::power, "%.0f"},
+                                   {"peak", &avatar_robot_energy::peak, "%.0f"},
+                                   {"motors", &avatar_robot_energy::motors, "%.0f"},
+                                   {"copper", &avatar_robot_energy::copper, "%.0f"},
+                                   {"idle", &avatar_robot_energy::idle, "%.0f"},
+                                   {"charged", &avatar_robot_energy::charged, "%.0f"},
+                                   {"distance", &avatar_robot_energy::distance, "%.2f"},
+                                   {"time", &avatar_robot_energy::time, "%.1f"},
+                                   {"mass", &avatar_robot_energy::mass, "%.1f"}};
+} // namespace
+
+void write_avatar_robot_energy(cvc::app &app, const std::string &room_id, const std::string &pid,
+                               const avatar_robot_energy &r) {
+  const std::string base = sub(reserve_path(room_id, pid), {"robot"});
+  for (const robot_leaf &l : kRobotLeaves) {
+    char text[64];
+    std::snprintf(text, sizeof text, l.format, r.*l.field);
+    set_changed(app, sub(base, {l.name}), text);
+  }
+}
+
+bool read_avatar_robot_energy(cvc::app &app, const std::string &room_id, const std::string &pid,
+                              avatar_robot_energy &out) {
+  const std::string base = sub(reserve_path(room_id, pid), {"robot"});
+  avatar_robot_energy r;
+  for (const robot_leaf &l : kRobotLeaves) {
+    const std::string v = get_s(app, sub(base, {l.name}));
+    if (v.empty())
+      return false;
+    r.*l.field = std::strtod(v.c_str(), nullptr);
+  }
+  out = r;
+  return true;
+}
+
 void write_avatar_motion(cvc::app &app, const std::string &room_id, const std::string &pid,
                          avatar_motion motion) {
   const std::string path = sub(room_participant_path(room_id, pid), {"motion"});

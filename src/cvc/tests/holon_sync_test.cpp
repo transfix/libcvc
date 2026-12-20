@@ -2048,6 +2048,18 @@ TEST(HolonSyncTest, TheRoomTreeCarriesNoJointBlock) {
   EXPECT_EQ(now.tick, server.tick());
   EXPECT_EQ(server_app.root().findDescendant(rc::room_participant_path(room, "A") + ".joints"),
             nullptr);
+  // Its draw is there for its owner's Avatar window (a client may run a box in its place), as of
+  // the last half second: what the robot drew, its distance and its model's mass.
+  rc::avatar_robot_energy r;
+  ASSERT_TRUE(rc::read_avatar_robot_energy(server_app, room, "A", r));
+  cvc::ariadne::avatar_energy e;
+  ASSERT_TRUE(server.energy("A", e));
+  EXPECT_NEAR(r.mass, e.robot_mass, 0.05);
+  EXPECT_NEAR(r.time, 2.0, 0.51);
+  EXPECT_GT(r.drawn(), 100.0 * r.time) << "a G1 draws over 100 W";
+  EXPECT_LE(r.drawn(), e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle + 2.0);
+  EXPECT_GT(r.distance, 0.3);
+  EXPECT_EQ(r.charged, 0.0) << "shown, not charged";
 }
 
 // A participant's pick of another person (ARIADNE_WORLDS.md section 18.12) goes through the room

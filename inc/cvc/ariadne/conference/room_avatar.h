@@ -169,6 +169,38 @@ bool read_avatar_reserve(cvc::app &app, const std::string &room_id, const std::s
                          double &joules, std::uint64_t &server_tick);
 
 // ----------------
+// A robot's draw (humanoid@1, docs/MUJOCO.md "Energy")
+// ----------------
+//   conf.rooms.<room>.participants.<pid>.energy.robot.{power, peak, motors, copper, idle, charged,
+//                                                      distance, time, mass}   relay-owned
+//
+// What the robot the relay runs for PID draws, for its owner's Avatar window: a client that does
+// not run the robot itself has only a box standing in for it (avatar_kind::robot_stand_in), which
+// books nothing. Written every half second of the world's time, never for a person.
+
+struct avatar_robot_energy {
+  double power = 0.0;    // W over the last drive
+  double peak = 0.0;     // W, the most over a drive
+  double motors = 0.0;   // J: the joints' positive mechanical work since it joined...
+  double copper = 0.0;   // ...their windings' loss...
+  double idle = 0.0;     // ...and the idle draw (avatar_ledger's robot_* lines)
+  double charged = 0.0;  // J of that the reserve paid (0: shown, not charged)
+  double distance = 0.0; // m it walked
+  double time = 0.0;     // s
+  double mass = 0.0;     // kg, its model's
+  double drawn() const { return motors + copper + idle; }
+};
+// A robot's figures from its avatar's energy (robot_mass 0: none, all 0).
+avatar_robot_energy avatar_robot_energy_of(const avatar_energy &e);
+// Each leaf rounded (W and J whole, m to the cm, s to the tenth, kg to the tenth); a leaf journals
+// one mutation when it changes.
+void write_avatar_robot_energy(cvc::app &app, const std::string &room_id, const std::string &pid,
+                               const avatar_robot_energy &r);
+// False when the relay has published none for PID.
+bool read_avatar_robot_energy(cvc::app &app, const std::string &room_id, const std::string &pid,
+                              avatar_robot_energy &out);
+
+// ----------------
 // Each avatar's motion (walker@2, ARIADNE_WORLDS.md section 18.10, OW9c)
 // ----------------
 //   conf.rooms.<room>.participants.<pid>.motion   "walking" | "wading" | "swimming", relay-owned

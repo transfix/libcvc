@@ -306,9 +306,9 @@ command, the pelvis's rotation and velocity, the leg angles and speeds) and what
 measured velocity, the command the policy got, the 12 targets) in
 `src/cvc/tests/data/g1_rlgym_walk_trace.json`. `G1WalkPolicy.ReplaysMjcharsTrace` feeds each
 period's inputs to `g1_walk_controller` (with the stand mode off: mjchar's walker has none, and the
-trace starts with a second of marching at a zero command), and the outputs must match. They do: over the 300
-periods the measured velocity and the policy's command are the same doubles, and the targets
-are within 9.4e-16 rad (the test allows 1e-12 and 1e-9 rad).
+trace starts with a second of marching at a zero command), and the outputs must match. They do:
+over the 300 periods the measured velocity and the policy's command are the same doubles, and the
+targets are within 9.4e-16 rad (the test allows 1e-12 and 1e-9 rad).
 
 **Walking in libcvc's MuJoCo.** Windows x86_64, MSVC 19.44 Release, MuJoCo 4.0.0 from cvcpkg, on
 the Menagerie's floor plane, as mjchar's bench runs (mujoco-characters
@@ -337,6 +337,70 @@ A flat field's elevation range in MuJoCo (its hfield `size[2]`) is now 1 mm inst
 surface is the same, but the field's bounding box no longer reaches a metre up, so only the geoms
 at the ground are tested against its cells: the G1 walked 3.6 times slower with the 1 m range, to
 the same bits.
+
+### Energy: what the G1's motors draw
+
+`g1_walker` keeps energy books (`g1_energy`, `energy()`, in its snapshot but not its digest) from a
+power model (`g1_power_model`, `g1_walker_options::power`). Each 2 ms MuJoCo step books, per joint,
+three things:
+
+- **Motors:** the positive mechanical power, the force the step applied times the joint's mean
+  speed over the step (as `mujoco_books` prices work). There is no regeneration: a joint braking
+  draws nothing and gives nothing back.
+- **Copper:** the windings' loss b τ², which is I²R with τ = Kt I, so b = R / Kt². It is paid
+  whether the joint moves or holds.
+- **Idle:** the draw of everything else (computers, sensors, the drives' electronics).
+
+Unitree publishes no winding resistance or torque constant for the G1's motors. The numbers
+(`g1_power_unitree()`) come from three places:
+
+| Part | Copper b, W/(N m)² | Where from |
+|---|---|---|
+| Shoulder pitch, roll, yaw; elbow; wrist pitch | 0.4184, 0.3563, 0.2799, 0.3942, 0.3768 | Deniz, Vega, Parsons, Auat Cheein, *Identification of a Physics-Based Electrical Power Consumption Model for the Unitree G1 Humanoid Arm*, arXiv 2606.15915 (2026). They fitted P = a τq̇ + b τ² + c\|q̇\| + d q̇² per arm joint, with a = 1 |
+| Wrist roll, wrist yaw | 0.362, 0.3768 | They found no b for these. Wrist roll takes the mean of the 25 N m arm motors; wrist yaw takes wrist pitch's |
+| Legs and waist | 0.362 (25 / τ_max)²: hip pitch and yaw, waist yaw 0.0292; hip roll and knee 0.0117; ankles, waist roll and pitch 0.0905 | A fit, not a measurement: the same copper loss at each motor's peak torque (the Menagerie's force range) as the 25 N m arm motors have at theirs |
+| Idle | 106.7 W | Fitted so that the robot standing in the stand mode draws 135 W, the battery reading the same paper reports for a G1 standing under Unitree's locomotion controller. Of that, 28.3 W is copper (`G1Walker.DrawsWhatAG1Draws`) |
+
+What it draws (`DrawsWhatAG1Draws`, the Menagerie's floor, 5 s after 2 s of settling). The model's
+mass is 33.3 kg. Unitree gives "up to about 2 h" on the G1's 9000 mAh, 46.8 V battery (421 Wh), or
+some 210 W on average:
+
+| | Draw | Motors | Copper | Idle | Peak | On 421 Wh |
+|---|---|---|---|---|---|---|
+| Standing (stand mode) | 135.0 W | 0.0 | 28.3 | 106.7 | 135 W | 3.1 h |
+| Marching in place at a zero command (no stand mode, as before it) | 263.0 W | 66.2 | 90.1 | 106.7 | 424 W | 1.6 h |
+| Walking at 0.8 m/s (4.48 m in 5 s; cost of transport 1.14) | 336.7 W | 108.5 | 121.5 | 106.7 | 582 W | 1.25 h |
+
+So the stand mode halves what a G1 draws at rest. An hour split between walking at 0.8 m/s and
+standing comes to Unitree's 2 h.
+
+**As an avatar** (humanoid@1, `avatar_physics.h`). Each drive books its robot's steps into the
+avatar's ledger as lines of their own: `robot_motors`, `robot_copper` and `robot_idle`. The
+avatar's `power` is that draw and its peak the most a drive drew. Its distance is the pelvis's,
+and `robot_mass` is the model's mass, not the rules' body mass.
+
+- **Charging the reserve.** By default the draw is shown, not charged: the reserve is not spent.
+  With the controller's `charge` param set (not 0), the reserve pays the draw
+  (`robot_charged`, in the books' residual) and resting power refills it as for a person. A
+  charged robot whose reserve runs out stands until `recover_fraction` of it has refilled,
+  whatever the policy's `empty`. A robot cannot walk slower on less power the way a box does.
+- **Which budget, undecided.** Should a robot draw on the room's budget, shared with its people
+  (by default a 30 kJ reserve, refilled at 300 W, more than a G1 draws standing), or on a
+  battery of its own? That is open.
+- **A client that doesn't run the robot.** Such a client (no `humanoid_prediction`) has a box
+  standing in for it (`avatar_kind::robot_stand_in`), and the box books nothing. Its reserve is
+  left as the relay has it, and its power is 0. The relay publishes the robot's figures every half
+  second under `participants.<pid>.energy.robot` (`room_avatar.h`, `write_avatar_robot_energy`).
+- **The Avatar window.** Its "Robot" section (`avatar_panel`, `self.avatar.robot.*`) shows the
+  window's own figures when its client runs the robot, and the relay's otherwise. It shows:
+  - the draw now and its peak;
+  - the three lines and their means;
+  - whether it is charged;
+  - the mass;
+  - the cost of transport;
+  - how long a G1's battery would last at the mean draw.
+
+  Its power plot follows the robot, not the box.
 
 ## Python (`pycvc.mujoco_robot`)
 

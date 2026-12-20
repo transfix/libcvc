@@ -12,6 +12,7 @@
 // mujoco_robot. The robot is built with the policy's servos and its 2 ms step (Walker._retune), and
 // starts at rest in the stand pose on the ground (Walker.reset).
 
+#include <algorithm>
 #include <cmath>
 #include <cvc/core/exception.h>
 #include <cvc/geometry/height_field.h>
@@ -69,13 +70,51 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
   return r;
 }
 
+// The arms' copper loss b (W / (N m)^2) from Deniz et al. 2026 (arXiv 2606.15915, table of the
+// identified electrical model's b_i): shoulder pitch, roll, yaw, elbow, wrist pitch. They found
+// none for the wrist's roll and yaw.
+constexpr double kShoulderPitchB = 0.4184, kShoulderRollB = 0.3563, kShoulderYawB = 0.2799;
+constexpr double kElbowB = 0.3942, kWristPitchB = 0.3768;
+// The 25 N m arm motors' mean b, for the wrist roll (also 25 N m) and the motors of the legs and
+// the waist scaled to the same loss at their peak torque.
+constexpr double kArm25B = (kShoulderPitchB + kShoulderRollB + kShoulderYawB + kElbowB) / 4.0;
+constexpr double copper_at(double tau_max) { return kArm25B * (25.0 / tau_max) * (25.0 / tau_max); }
+// The idle draw: 135 W (a G1 standing, Deniz et al.) less the 28.3 W the motors draw here standing
+// in the stand mode (all of it copper: G1Walker.DrawsWhatAG1Draws).
+constexpr double kIdle = 106.7;
+
 } // namespace
+
+g1_power_model g1_power_unitree() {
+  g1_power_model m;
+  m.idle = kIdle;
+  // Each leg: hip pitch 88 N m, roll 139, yaw 88, knee 139, ankle pitch and roll 50 (the
+  // Menagerie's force ranges).
+  constexpr double leg[6] = {copper_at(88.0),  copper_at(139.0), copper_at(88.0),
+                             copper_at(139.0), copper_at(50.0),  copper_at(50.0)};
+  for (int j = 0; j < 6; ++j)
+    m.copper[j] = m.copper[6 + j] = leg[j];
+  m.copper[12] = copper_at(88.0); // waist yaw
+  m.copper[13] = copper_at(50.0); // waist roll
+  m.copper[14] = copper_at(50.0); // waist pitch
+  const double arm[7] = {kShoulderPitchB, kShoulderRollB, kShoulderYawB, kElbowB,
+                         kArm25B,         kWristPitchB,   kWristPitchB};
+  for (int j = 0; j < 7; ++j)
+    m.copper[15 + j] = m.copper[22 + j] = arm[j];
+  return m;
+}
 
 bool g1_walker::available() { return mujoco_robot::available() && g1_walk_policy::available(); }
 
 g1_walker::g1_walker(const g1_walker_options &o)
     : _robot(robot_options(o)), _ctl(o.limits, o.correction, o.stand), _terrain(o.terrain),
-      _floor_height(o.terrain ? 0.0 : o.floor_height) {
+      _floor_height(o.terrain ? 0.0 : o.floor_height), _power_model(o.power) {
+  bool power_ok = o.power.idle >= 0.0 && std::isfinite(o.power.idle);
+  for (const double b : o.power.copper)
+    power_ok = power_ok && b >= 0.0 && std::isfinite(b);
+  if (!power_ok)
+    throw cvc::physics_error("g1_walker: the power model's idle draw and copper losses must be "
+                             "finite and >= 0");
   for (int i = 0; i < g1_joint_count; ++i) {
     const int a = _robot.actuator(g1_joint_name(i));
     if (a < 0 || _robot.mode(a) != actuator_mode::position)
@@ -106,6 +145,8 @@ void g1_walker::reset(double x, double y, double yaw) {
   _robot.reset(x, y, yaw);
   _ctl.reset();
   _steps = 0;
+  _energy = {};
+  _power = 0.0;
 }
 
 void g1_walker::move_to(double x, double y, double yaw) {
@@ -122,6 +163,9 @@ vec3 g1_walker::set_command(double vx, double vy, double wz) {
 void g1_walker::step() { advance(kSubsteps - static_cast<int>(_steps % kSubsteps)); }
 
 void g1_walker::advance(int steps) {
+  if (steps <= 0)
+    return;
+  std::vector<double> v0 = _robot.qvel();
   for (int i = 0; i < steps; ++i) {
     if (_steps % kSubsteps == 0) {
       const g1_joints targets = _ctl.control(observe());
@@ -131,7 +175,27 @@ void g1_walker::advance(int steps) {
     }
     _robot.step();
     ++_steps;
+    book_step(v0);
   }
+}
+
+void g1_walker::book_step(std::vector<double> &v0) {
+  std::vector<double> v1 = _robot.qvel();
+  const std::vector<double> f = _robot.actuator_forces();
+  const double h = _robot.timestep();
+  double motors = 0.0, copper = 0.0;
+  for (int j = 0; j < g1_joint_count; ++j) {
+    const double tau = f[static_cast<std::size_t>(_act[j])];
+    const std::size_t k = static_cast<std::size_t>(_qvel[j]);
+    motors += std::max(0.0, tau * 0.5 * (v0[k] + v1[k]));
+    copper += _power_model.copper[j] * tau * tau;
+  }
+  _power = motors + copper + _power_model.idle;
+  _energy.motors += h * motors;
+  _energy.copper += h * copper;
+  _energy.idle += h * _power_model.idle;
+  _energy.time += h;
+  v0 = std::move(v1);
 }
 
 void g1_walker::stand_gains() {
@@ -208,7 +272,9 @@ vec3 g1_walker::pelvis_position() const { return _robot.base_position(); }
 quat g1_walker::pelvis_rotation() const { return _robot.base_rotation(); }
 double g1_walker::time() const { return _robot.time(); }
 
-g1_walker::snapshot g1_walker::save() const { return {_robot.save(), _ctl, _steps}; }
+g1_walker::snapshot g1_walker::save() const {
+  return {_robot.save(), _ctl, _steps, _energy, _power};
+}
 
 std::uint64_t g1_walker::digest() const {
   const mujoco_snapshot s = _robot.save();
@@ -232,6 +298,8 @@ void g1_walker::restore(const snapshot &s) {
   _robot.restore(s.robot);
   _ctl = s.controller;
   _steps = s.steps;
+  _energy = s.energy;
+  _power = s.power;
 }
 
 } // namespace physics

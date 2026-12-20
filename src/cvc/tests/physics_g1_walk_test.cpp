@@ -35,6 +35,7 @@
 #include <cvc/physics/walk_policy.h>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -592,6 +593,82 @@ TEST(MujocoRobotSettings, RefusesBadSettings) {
 }
 
 // --- the walker ---------------------------------------------------------------------------------
+
+// What the G1 draws from its battery (g1_power_model, docs/MUJOCO.md "Energy"): 5 s standing (the
+// stand mode), marching in place at a zero command (without it, as before it), and walking at
+// 0.8 m/s, each after 2 s to settle. Standing is the idle draw's fit to the 135 W Deniz et al.
+// measured at a standing G1's battery; Unitree gives about 2 h on its 9000 mAh, 46.8 V battery
+// (421 Wh), some 210 W on average. The books add up, line by line, and come back with a snapshot.
+TEST(G1Walker, DrawsWhatAG1Draws) {
+  NEED_WALKER();
+  struct run {
+    const char *what;
+    bool stand;
+    double vx;
+    double watts = 0.0;
+  };
+  run runs[] = {{"standing", true, 0.0}, {"marching", false, 0.0}, {"walking 0.8 m/s", true, 0.8}};
+  const double g = 9.81;
+  for (run &r : runs) {
+    g1_walker_options o = g1_on(nullptr);
+    o.stand.enabled = r.stand;
+    g1_walker g1(o);
+    g1.set_command(r.vx, 0.0, 0.0);
+    g1.step(100);
+    ASSERT_FALSE(g1.fallen());
+    const g1_energy a = g1.energy();
+    const vec3 p0 = g1.pelvis_position();
+    const g1_walker::snapshot mid = g1.save();
+    double peak = 0.0;
+    for (int k = 0; k < 250; ++k) {
+      g1.step();
+      peak = std::max(peak, g1.power());
+    }
+    ASSERT_FALSE(g1.fallen());
+    const g1_energy b = g1.energy();
+    const vec3 p1 = g1.pelvis_position();
+    const double t = b.time - a.time, d = std::hypot(p1.x - p0.x, p1.y - p0.y);
+    EXPECT_NEAR(t, 5.0, 1e-9);
+    r.watts = (b.total() - a.total()) / t;
+    const double motors = (b.motors - a.motors) / t, copper = (b.copper - a.copper) / t,
+                 idle = (b.idle - a.idle) / t;
+    EXPECT_NEAR(idle, g1.power_model().idle, 1e-9);
+    EXPECT_NEAR(r.watts, motors + copper + idle, 1e-9);
+    const double m = g1.robot().mass();
+    std::printf("g1 power %-16s %6.1f W (motors %5.1f, copper %5.1f, idle %5.1f), peak %6.1f W, "
+                "%.2f m in 5 s, %s%.2f h on 421 Wh\n",
+                r.what, r.watts, motors, copper, idle, peak, d,
+                d > 0.5
+                    ? (std::string("cost of transport ") +
+                       std::to_string((b.total() - a.total()) / (m * g * d)).substr(0, 4) + ", ")
+                          .c_str()
+                    : "",
+                421.2 / r.watts);
+    // The books are in the snapshot: back to the middle, the same 5 s books the same joules.
+    g1.restore(mid);
+    EXPECT_EQ(g1.energy().total(), a.total());
+    g1.step(250);
+    EXPECT_EQ(g1.energy().total(), b.total());
+  }
+  std::printf("g1 mass %.1f kg (the model's)\n", g1_walker(g1_on(nullptr)).robot().mass());
+  EXPECT_NEAR(runs[0].watts, 135.0, 5.0) << "the idle draw is fitted to 135 W standing";
+  EXPECT_GT(runs[1].watts, runs[0].watts + 20.0) << "marching in place costs more than standing";
+  EXPECT_GT(runs[2].watts, runs[1].watts) << "walking costs more than marching";
+  // A reset begins the books again.
+  g1_walker g1(g1_on(nullptr));
+  g1.step(10);
+  EXPECT_GT(g1.energy().total(), 0.0);
+  g1.reset(0.0, 0.0, 0.0);
+  EXPECT_EQ(g1.energy().total(), 0.0);
+  EXPECT_EQ(g1.power(), 0.0);
+  // A power model's numbers must be finite and >= 0.
+  g1_walker_options bad = g1_on(nullptr);
+  bad.power.idle = -1.0;
+  EXPECT_THROW(g1_walker{bad}, cvc::physics_error);
+  bad = g1_on(nullptr);
+  bad.power.copper[3] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(g1_walker{bad}, cvc::physics_error);
+}
 
 // At a zero command for 3 s from the start. It starts in the stand mode, so the policy never runs
 // and its gait clock stays at zero: the servos hold the stand pose at the stand gains, and it

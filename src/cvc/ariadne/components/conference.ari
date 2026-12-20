@@ -322,6 +322,95 @@ units:
           - text: ""
             bind: self.avatar.ledger.swam
       - separator
+      - type: group
+        visible_when: (= (state-get "self.avatar.robot.on") "1")
+        children:
+          - text: "Robot: what its motors draw"
+            color: [0.75, 0.85, 1.0]
+            tooltip: "A MuJoCo G1: its joints' work, their copper loss and its idle draw, from its own steps."
+          - text: ""
+            bind: self.avatar.robot.source
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "now"
+                tooltip: "What its motors and electronics draw now."
+              - text: ""
+                bind: self.avatar.robot.power
+                tooltip: "What its motors and electronics draw now."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "peak"
+                tooltip: "The most it has drawn over a drive."
+              - text: ""
+                bind: self.avatar.robot.peak
+                tooltip: "The most it has drawn over a drive."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "motors"
+                tooltip: "Its joints' positive mechanical work since it joined (none given back braking)."
+              - text: ""
+                bind: self.avatar.robot.motors
+                tooltip: "Its joints' positive mechanical work since it joined (none given back braking)."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "copper"
+                tooltip: "Its motors' windings' loss, holding or moving: b tau^2 per joint."
+              - text: ""
+                bind: self.avatar.robot.copper
+                tooltip: "Its motors' windings' loss, holding or moving: b tau^2 per joint."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "idle"
+                tooltip: "Everything else: computers, sensors, the drives' electronics."
+              - text: ""
+                bind: self.avatar.robot.idle
+                tooltip: "Everything else: computers, sensors, the drives' electronics."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "drawn"
+                tooltip: "All of it, and its mean."
+              - text: ""
+                bind: self.avatar.robot.drawn
+                tooltip: "All of it, and its mean."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "reserve"
+                tooltip: "Whether the room's reserve pays its draw (the controller's charge)."
+              - text: ""
+                bind: self.avatar.robot.charged
+                tooltip: "Whether the room's reserve pays its draw (the controller's charge)."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "mass"
+                tooltip: "Its model's mass, which its cost of transport is per."
+              - text: ""
+                bind: self.avatar.robot.mass
+                tooltip: "Its model's mass, which its cost of transport is per."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "transport"
+                tooltip: "Its cost of transport: what it drew over m g times the distance."
+              - text: ""
+                bind: self.avatar.robot.cost
+                tooltip: "Its cost of transport: what it drew over m g times the distance."
+          - type: group
+            layout: { kind: grid, col_widths: [104, 300] }
+            children:
+              - text: "battery"
+                tooltip: "How long a G1's own battery would last at this mean draw."
+              - text: ""
+                bind: self.avatar.robot.battery
+                tooltip: "How long a G1's own battery would last at this mean draw."
+      - separator
       - plot: Reserve kJ
         bind: self.avatar.history.reserve
         height: 70

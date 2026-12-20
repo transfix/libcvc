@@ -41,6 +41,7 @@ class world;
 struct world_config;
 class flow_velocity;
 class g1_walker;
+struct g1_energy;
 } // namespace physics
 namespace ariadne {
 
@@ -123,6 +124,7 @@ struct avatar_energy_policy {
 
 // Where an avatar's reserve went since it was added, in J (the energy books). They balance:
 //   reserve now = start + refilled - work - carried - overflow + unpaid + corrections
+//                 - robot_charged
 struct avatar_ledger {
   double start = 0.0;       // the reserve it was added with
   double refilled = 0.0;    // power_rest over every drive
@@ -134,23 +136,36 @@ struct avatar_ledger {
   double distance = 0.0;    // m moved horizontally
   double time = 0.0;        // s of drives booked
   double exhausted_time = 0.0;
-  double peak_power = 0.0; // W, the most one drive spent
+  double peak_power = 0.0; // W, the most one drive spent (a robot's: the most it drew)
+  // A robot's (humanoid@1, docs/MUJOCO.md "Energy"): what its motors drew in its MuJoCo steps,
+  // by line (cvc::physics::g1_energy: positive mechanical work, the windings' copper loss, the idle
+  // draw of the rest), and what of it the reserve paid: all of it with the controller's `charge`
+  // (avatar_humanoid::charge), none without (shown, not charged). Only robot_charged is in
+  // residual(); the other three are what it drew.
+  double robot_motors = 0.0;
+  double robot_copper = 0.0;
+  double robot_idle = 0.0;
+  double robot_charged = 0.0;
   // Swimming's share of the lines above (walker@2, OW9c): the work and carrying it paid for while
   // swimming, in J, and the metres it swam. In `work` and `carried` already, so not in residual().
   double swam = 0.0;
   double swam_distance = 0.0;
   // The books' own error: what the lines do not account for (0 up to rounding).
   double residual(double reserve) const {
-    return reserve - (start + refilled - work - carried - overflow + unpaid + corrections);
+    return reserve -
+           (start + refilled - work - carried - overflow + unpaid + corrections - robot_charged);
   }
 };
 
 // An avatar's energy now.
 struct avatar_energy {
   double reserve = 0.0;   // J
-  double power = 0.0;     // W spent over the last drive
+  double power = 0.0;     // W spent over the last drive (a robot's: what its motors drew)
   bool exhausted = false; // `stop`: ran out, waiting for recover_fraction
   avatar_ledger ledger;
+  // A robot this world runs (humanoid@1): its model's mass (kg), what its cost of transport is per;
+  // 0 for anything else, and for a robot's stand-in (avatar_kind::robot_stand_in).
+  double robot_mass = 0.0;
 };
 
 // How an avatar is in the water (walker@2, ARIADNE_WORLDS.md section 18.10): its controller's
@@ -193,8 +208,17 @@ avatar_swim avatar_swim_of(const std::map<std::string, double> &params);
 // last step comes back to the robot as a push on its torso (two-way contact: a car knocks it over,
 // a wall stops it). A drive turns the intent into a velocity command (humanoid_command), and the
 // robot takes the 2 ms MuJoCo steps the world's time has reached, so the policy keeps its 2 ms step
-// and 20 ms control period on any holon rate. The reserve is not spent. A robot that falls stands
-// up again where it fell (the policy cannot get up).
+// and 20 ms control period on any holon rate. A robot that falls stands up again where it fell (the
+// policy cannot get up).
+//
+// Its energy is its motors' (docs/MUJOCO.md, "Energy"): what they draw in its MuJoCo steps
+// (g1_walker's books) goes into the avatar's ledger as its own lines (robot_motors, robot_copper,
+// robot_idle), its power and peak are that draw, and its distance the pelvis's. By default that is
+// shown, not charged: the reserve is not spent. With `charge`, the reserve pays the draw and the
+// refill (power_rest) comes in as for a person, and a robot whose reserve runs out stands until
+// recover_fraction of it has refilled, whatever the policy's `empty` (a robot cannot walk slower on
+// less power). Which budget a robot should draw on -- the room's, shared with its people, as now,
+// or a battery of its own -- is not decided.
 struct avatar_humanoid {
   bool on = false;
   // The robot's MJCF: the Menagerie's unitree_g1/scene.xml (the host finds it; holon_config).
@@ -203,14 +227,16 @@ struct avatar_humanoid {
   // range (vx -0.8 to 1, vy +-0.5, wz +-1): a move faster than these is cut to them.
   double max_vx = 1.0, max_vy = 0.5, max_wz = 1.0;
   double k_yaw = 2.0; // the turn toward the intent's facing: rad/s per rad of error
+  // The reserve pays its motors' draw (the controller's `charge` param, not 0); else it is shown.
+  bool charge = false;
   // Its MuJoCo ground: the world's terrain (the holon gives it), or null for the model's floor,
   // a plane, raised to the height of the feet each robot is stood on (a flat world is best given
   // so: see docs/MUJOCO.md).
   std::shared_ptr<const cvc::height_field> terrain;
   bool operator==(const avatar_humanoid &) const = default;
 };
-// Its knobs from a controller's params (max_vx, max_vy, max_wz, k_yaw: each one left out keeps its
-// default), on; the model is the host's to set.
+// Its knobs from a controller's params (max_vx, max_vy, max_wz, k_yaw, charge: each one left out
+// keeps its default), on; the model is the host's to set.
 avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params);
 // mjchar's from_intent: a One World intent (a move in the world's frame, m/s, and an absolute
 // facing) as the walker's command (forward, left, yaw rate) for a robot heading `heading`: the
@@ -229,6 +255,11 @@ struct avatar_kind {
   double jump_speed = 4.0;
   avatar_swim swim;
   avatar_humanoid humanoid;
+  // A robot (humanoid@1) this world does not run, its box standing in for it (a client that does
+  // not predict robots, or a host without MuJoCo or the model): the box books no energy, its
+  // reserve left as it is and its power 0. What the robot draws is booked where it runs (the relay
+  // publishes it: room_avatar.h, write_avatar_robot_energy).
+  bool robot_stand_in = false;
   bool operator==(const avatar_kind &) const = default;
 };
 
@@ -346,6 +377,8 @@ public:
   // Off (the default), the walker of walker@1, which ignores the water. The world's (an avatar of
   // its own kind swims as its kind does).
   void set_swim(const avatar_swim &swim) { _kind.swim = swim; }
+  // Whether the world's avatars are robots' stand-ins (avatar_kind::robot_stand_in).
+  void set_robot_stand_in(bool on) { _kind.robot_stand_in = on; }
   const avatar_swim &swim() const { return _kind.swim; }
   // The motion of an avatar's last drive (walking before its first, and always without swim).
   // Throws std::out_of_range for an unknown pid.
@@ -470,6 +503,10 @@ private:
   std::shared_ptr<cvc::physics::g1_walker> make_walker(const avatar_humanoid &h,
                                                        const cvc::physics::body_state &feet) const;
   cvc::physics::body_state walker_feet(const cvc::physics::g1_walker &g) const;
+  // Robot A's drive, its books from BEFORE to AFTER and MOVED metres, into its energy
+  // (avatar_humanoid's comment).
+  void book_robot(avatar &a, const cvc::physics::g1_energy &before,
+                  const cvc::physics::g1_energy &after, double moved) const;
   // humanoid@1's drive: the push from the last step, the command, the steps the time has reached,
   // the proxy after the robot.
   void drive_humanoid(avatar &a, const avatar_intent &in);
