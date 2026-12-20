@@ -8880,9 +8880,7 @@ processes.max    the most such processes at once (16); past it, a document is re
   memory limit of its own, so the shell reads the process's memory four times a second and stops
   it past its cap, *killed: out of memory (past its N MiB)*. A macOS process the shell left
   running when it ended (it ignored its closed pipe) is stopped when the shell next starts one.
-  On OpenBSD (`pledge` and an empty `unveil`) and FreeBSD (Capsicum) the process confines
-  itself, but nothing has tested that there yet, so the shell does not count it and the badge
-  stays. Elsewhere no platform confines the process yet, so every entry with a process of its own
+  Elsewhere no platform confines the process yet, so every entry with a process of its own
   says so: from its first process, from each one it gets when opened again,
   and, for one moved out, from its move. `own` stays off by default until then.
 

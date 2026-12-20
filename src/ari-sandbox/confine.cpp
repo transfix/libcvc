@@ -71,8 +71,9 @@
 #endif
 #endif
 #endif
-// SH17e-5 (4.7) OpenBSD's pledge and unveil, FreeBSD's capability mode: applied when asked, and
-// untested until a BSD CI leg runs the probes, so the shell counts neither (sandbox_confine.h).
+// SH17e-5 (4.7) OpenBSD's pledge and unveil, FreeBSD's capability mode: applied when told
+// --confine, which the launcher does not say there until a BSD CI job runs them (see
+// sandbox_confine.h).
 #if defined(__OpenBSD__)
 #define ARI_SANDBOX_PLEDGE 1
 #include <unistd.h>

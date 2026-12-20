@@ -52,7 +52,8 @@
 // namespace's init, which forks the process that runs (become_namespace_init), and that process
 // confines itself at its warm-up's end; its Hello names landlock when Landlock, not an empty root,
 // confines its files. On macOS (SH17e-4) --confine has it apply its sandbox profile there; on
-// OpenBSD its pledge and an empty unveil, on FreeBSD capability mode (SH17e-5, untested).
+// OpenBSD its pledge and an empty unveil, on FreeBSD capability mode (SH17e-5), which the shell
+// does not ask for until a BSD CI job runs them.
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello

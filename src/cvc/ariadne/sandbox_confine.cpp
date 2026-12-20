@@ -240,14 +240,6 @@ bool platform_confines() {
 #endif
 }
 
-bool platform_confines_untested() {
-#if defined(__OpenBSD__) || defined(__FreeBSD__)
-  return true; // ari-sandbox's confine.cpp: pledge and unveil; cap_enter
-#else
-  return false;
-#endif
-}
-
 #if defined(CVC_SANDBOX_CONFINE_LINUX)
 int namespace_flags() {
   return CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;

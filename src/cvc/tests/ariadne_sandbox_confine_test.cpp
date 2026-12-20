@@ -170,7 +170,8 @@ struct Probed {
   ca::SandboxLauncher launcher;
   std::shared_ptr<ca::SandboxProcess> p;
   explicit Probed(bool confine, const std::string &app = "probed", bool namespaces = true)
-      : launcher(options(confine, namespaces)) {
+      : Probed(options(confine, namespaces), app) {}
+  Probed(const ca::SandboxOptions &o, const std::string &app) : launcher(o) {
     p = launcher.start(app);
   }
   bool running() { return p && p->wait(ca::SandboxState::running, 60.0); }
@@ -403,14 +404,16 @@ TEST(SandboxConfine, AnUnconfinedProcessIsAllowedTheSame) {
 }
 
 #if defined(__OpenBSD__) || defined(__FreeBSD__)
-// 4.7 SH17e-5: on OpenBSD and FreeBSD the process confines itself all the same (pledge("stdio")
-// with an empty unveil; Capsicum's capability mode), untested until a BSD CI leg runs this. The
-// shell checks nothing there, so it is not confined(). Reading the user's file is refused
-// (FreeBSD: ECAPMODE) or ends the process (OpenBSD: pledge kills it, SIGABRT); with
-// SandboxOptions::confine off the file is read.
+// 4.7 SH17e-5: on OpenBSD and FreeBSD ari-sandbox can confine itself (pledge("stdio") with an
+// empty unveil; Capsicum's capability mode), but the launcher does not ask it to until a BSD CI
+// job runs this, so the test asks (--confine among its arguments). The shell checks nothing there,
+// so it is not confined(). Reading the user's file is refused (FreeBSD: ECAPMODE) or ends the
+// process (OpenBSD: pledge kills it, SIGABRT); one the launcher starts as it would reads it.
 TEST(SandboxConfine, OnOpenBsdAndFreeBsdItConfinesItselfUnchecked) {
   UsersFiles users;
-  Probed in(true);
+  ca::SandboxOptions asked = options(true);
+  asked.extra_args = {"--confine"};
+  Probed in(asked, "probed");
   ASSERT_TRUE(in.running()) << in.p->reason();
   EXPECT_FALSE(in.p->confined()) << "untested there: the shell checks nothing";
 #if defined(__FreeBSD__)
@@ -426,7 +429,8 @@ TEST(SandboxConfine, OnOpenBsdAndFreeBsdItConfinesItselfUnchecked) {
   std::printf("SH17e probe file (pledged): %s\n", in.p->reason().c_str());
   EXPECT_TRUE(contains(in.p->reason(), "SIGABRT")) << in.p->reason();
 #endif
-  Probed out(false, "open");
+  // The launcher's own, SandboxOptions::confine on: not asked there, so it reads the file.
+  Probed out(true, "open");
   ASSERT_TRUE(out.running()) << out.p->reason();
   const std::string read = out.probe("file", users.file.string());
   EXPECT_TRUE(starts_with(read, "allowed")) << read;
