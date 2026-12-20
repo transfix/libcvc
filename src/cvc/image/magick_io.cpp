@@ -331,9 +331,9 @@ namespace detail {
 namespace {
 // Whether this process may load no library it has not loaded: a sandbox process the OS confines
 // (docs/roadmap/ARIADNE_SHELL_SH17.md 4.7, SH17e) runs on a restricted token that opens no file
-// (and, but for ari-sandbox-media, with win32k system calls off, so nothing that imports user32
-// or gdi32 loads). libcvc delay-loads ImageMagick (src/cvc/CMakeLists.txt), so there its first
-// call would raise the loader's exception, which ends the process.
+// (and with win32k system calls off, so nothing that imports user32 or gdi32 loads). libcvc
+// delay-loads ImageMagick (src/cvc/CMakeLists.txt), so there its first call would raise the
+// loader's exception, which ends the process.
 bool loads_no_library() {
   // GetCurrentProcessToken(), Windows 8's, which _WIN32_WINNT 0x0601 does not declare.
   const HANDLE self = reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(-4));
