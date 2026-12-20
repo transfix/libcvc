@@ -46,6 +46,22 @@ std::string print_script(const std::vector<value_t> &forms, const print_options 
 /// print_source(form) in clew, `width` columns wide.
 std::string to_clew(const value_t &form, std::size_t width = 96);
 
+/// `text`, read as `from`, written as `to.dialect` with its comments kept: a converter for source
+/// files, where print_script is for code. Each `;` comment goes back where it was among the
+/// forms: on a line of its own before the same form, element or block line, or at the end of the
+/// line of the one it followed. A run of blank lines between two lines is kept as one. Layout is
+/// the printer's, so a list with a comment inside it is written over several lines. Converting
+/// the result back gives the forms and comments again (the round trip is tested in both
+/// directions over the corpus and every `.ari` DSL text).
+/// The result is checked before it is returned: it must read back, in `to.dialect`, as the same
+/// forms with the same comments in the same order.
+/// @throws parse_error when `text` doesn't read as `from`.
+/// @throws std::invalid_argument for a value print_source refuses (`to.strict` is used).
+/// @throws std::runtime_error when the result fails that check, for a comment the layout can't
+/// hold: one more than 64 blocks deep, say.
+std::string convert_source(const std::string &text, text_dialect from,
+                           const print_options &to = {});
+
 } // namespace cvc::state_exec
 
 #endif // CVC_STATE_EXEC_PRINTER_H

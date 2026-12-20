@@ -1938,10 +1938,25 @@ The same producer, three ways:
   | `(raster-open (dict "id" "tint" "w" 256 "h" 256 "mirror" "fog.tint" "key_every" 30))` | opens it, or hands back the one already open under that token; the mirror path resolves as a bind does, through the document's holes |
   | `(raster-fill R (list x y w h) (list r g b a))` | paints a rectangle one colour (0–255) |
   | `(raster-grid R (list x y w h) values (dict "colormap" "turbo" "lo" 0 "hi" 1 "alpha" 160))` | paints `w × h` numbers through a colour map |
+  | `(raster-paint R picture (list x y) (dict "over" #t))` | paints a picture from its encoded bytes (below) with its top-left at x y; returns `{ok w h}`, its size |
   | `(raster-publish R)` | sends what was painted, as a frame; returns its number (0: nothing) |
   | `(raster-key R)` | sends a key frame now |
   | `(raster-close R)` | closes it |
 
+- **A picture's bytes.** `raster-paint` takes the bytes of a PNG or a JPEG, as a reply's `body`
+  brings them: `(http-get URL)` of a map server's picture, for one. The format comes from the
+  bytes' signature, not a name, so a URL with no picture's extension
+  (`.../wms.cgi?...&FORMAT=image/png`) is no different; only these two, as a sandboxed
+  document's pictures are. A picture is refused before it is decoded past 8192 pixels a side, 40
+  million in all or 64 MiB (`cvc::decode_image`), and a refused or corrupt one paints nothing:
+  the reply is `{ok #f error}`.
+  - Left out, x y is 0 0. A picture that runs past the raster's edge is clipped to it.
+  - Without `over` the picture's pixels replace the raster's, alpha and all. With `"over" #t` each
+    goes over the raster's by its alpha: an opaque one replaces it and a transparent one leaves
+    it, so two pictures painted in turn give the newer one's pixels where it has any, the older
+    one's elsewhere.
+  - It decodes on the thread that runs the verb, as the other raster verbs paint there: a large
+    picture takes a frame's time or more, once.
 - **In a sandboxed application's own process** (a shell's `processes: { own }`), the raster verbs
   run there, and the shell shows the raster at the same token, where a texture finds it as before.
   Its frames cross the pipe and the shell checks each one. Such a raster keeps nothing in state,
@@ -9770,9 +9785,13 @@ while the frame does. A callback may read and write state and queue programs, bu
 frame: `step()`, `run()`, `frame()` or `render()` from inside one raises `RuntimeError`
 (`AriRuntime` refuses it too), and `load()` from inside one waits for the frame to end.
 `close()` waits for the async functions still running, so a long one should watch
-`call.cancelled()`. Python functions are `host_only` host functions (§9.1), so a document that can
-call one never runs on a pool worker: with `ariadne.exec.isolate_documents` on, its group is pumped
-on the frame's thread, where the function takes the GIL back for its call.
+`call.cancelled()`. It then takes everything down, the app last (one passed as `Host(app=...)`
+goes when its caller lets it go), so the app's coverage shard (`CVC_ARI_COVERAGE`, §13) is
+written before `close()` returns, whatever still holds the Host: the functions the document
+called do. A closed Host's state can't be read or written (`RuntimeError`). Python functions are
+`host_only` host functions (§9.1), so a document that can call one never runs on a pool worker:
+with `ariadne.exec.isolate_documents` on, its group is pumped on the frame's thread, where the
+function takes the GIL back for its call.
 
 **Errors.** An exception in an `on()` handler, an `on_frame` hook or a `watch` callback is raised
 from the `step()`/`run()` that ran it. A function's is the document's (above); one it does not
@@ -10504,8 +10523,9 @@ host.run()                          # until SIGTERM; the app's shutdown, then th
   <level>: <message>`, unless the program sets up its own.
 - **`arisrvx check [main.py] [relay flags]`** runs the program without serving, then loads the
   server document (its `python:` block, its `requires:`, which take `python.fastapi` and the like,
-  §9.6, and its `init:`). It reports a missing module, an `--http-listen` with no `app`, and a port
-  that is taken (the relay's and the apps'), and exits 1 on any of them, 2 on a bad flag. It also
+  §9.6, and its `init:`). It reports a missing module, an `--http-listen` with no `app`, a port
+  that is taken (the relay's and the apps'), and a document whose `init:` fails (served, that is a
+  warning, and the relay serves the rest), and exits 1 on any of them, 2 on a bad flag. It also
   names the functions clients may call.
 - **`arisrvx python [args]`** is the embedded interpreter as a plain python3.
 - **Under plain `python`** the same program runs: `pycvc.ariadne` ships with pycvc, `Host` keeps a
@@ -10808,6 +10828,11 @@ assert alice.get("cyprov.public.status") == "up"     # what the relay would send
   - The room's own tree (`conf`), where each participant's own subtree is, and the chat's rate limit
     and pages.
   - Byte streams, and so the `stream_admit` and `stream_closed` hooks (§9.8.8).
+- **The server document** (§9.8.12). `ServerHarness(document="server.ari")` runs it as the relay
+  does (`pycvc.ServerDocumentRuntime`: its `init:`, its programs, its world in a holon), and
+  `publish` defaults to its `server: publish:`. `host.entities` reaches its world, and
+  `harness.step_world(n)` runs that world exactly `n` quanta, then one step of the document, and
+  returns the world clock's tick. The world's entities are not sent to the harness's clients.
 
 #### 9.8.7 Another chat system in the room: bridged users
 
@@ -11083,6 +11108,40 @@ it, by naming the link (ARIADNE_CALLS.md §3.2). H is a handle its `relay-open` 
   distance fade (a link's members play at their volume).
 
 ---
+
+#### 9.8.12 The server document's world: `host.entities`
+
+A server document with a `world: vehicles:` block (§14) has its world run by the relay. The relay's
+holon steps it on the relay's thread, at the room's clock, and sends its entities to every client.
+arisrvx's program reaches that world through `host.entities`, a `pycvc.WorldEntities`, the same
+object a drawn host's `pycvc.ari.Host.entities` is:
+
+```python
+from pycvc.ariadne import Host
+
+host = Host()
+
+async def convoy():
+    ents = host.entities
+    i = ents.spawn("humvee", name="ALPHA 1", controller="nav@1", team=1, at=(-300.0, 0.0, 0.0))
+    ents.set_goal(i, 400.0, 0.0)
+    ents.set_intent(i, force=(0.0, 1.5))     # a push (m/s^2, world frame) the navigator adds
+    for d in ents.list():                    # each entity's pose, speed, goal, body, ...
+        ...
+```
+
+- **Holding the world.** Each call holds the world between two of the relay's steps. Arisrv holds
+  it while its holon steps the world, while the document's step runs, and while it reads the world
+  to send its entities. A vehicle spawned or pushed here is the room's at the next step, and a
+  `list()` is one step's.
+- **From any thread.** Calls work from `host.loop` and from a worker thread (`asyncio.to_thread`).
+- **No server document.** Without `--doc`, `host.entities` raises a RuntimeError. With a document
+  that runs no world with vehicles, `available()` is False.
+- **Waiting functions.** The document's step holds the world while it runs. A Python function the
+  document calls and waits for, rather than parks on, must not reach `host.entities`: the call
+  would wait for that step, and the step for it.
+- **Testing.** Under plain `python`, `ServerHarness(document=)` runs the document and its world
+  (§9.8.6).
 
 ## 10. Async and networking
 
@@ -12398,7 +12457,10 @@ commands exit with that code. The first request's code stands, a later `(quit)` 
 it, and the program that called it keeps running to its end. A code that is not an integer is a
 `TypeError`, and one outside 0..255 a `ValueError`; neither closes anything. A menu item's
 `on: quit` is the same request with code 0. `(quit 3)` in `init:` makes `ari check` exit 3,
-since `check` runs `init:`. `snapshot` stops at the frame in which the document quit.
+since `check` runs `init:`. An `init:` that fails (an uncaught error, or a cap it ran into)
+makes `ari check` and `arigl check` exit 1, or with its `(quit code)` if it quit with one first,
+and say `its init: failed` after the error, as `arisrvx check --doc` does: the document does not
+start as written. `snapshot` stops at the frame in which the document quit.
 
 **`(assert cond [message [data]])`.** A state_exec builtin, in every lane that has the builtins
 (not the read lane's reduced environment). It returns nil when `cond` is truthy and otherwise
@@ -12436,7 +12498,10 @@ step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a documen
 allows, and `0` lifts it. The tests run one at a time, in document order, starting
 after `init:` and the first frame, and each starts once the one before has ended. A test fails
 when it raises an exception it doesn't catch, or is killed (a step or time cap, a syntax error).
-The rest still run. The loader's free-head check (§5.7) covers test programs too.
+The rest still run. The loader's free-head check (§5.7) covers test programs too, in a run of the
+tests (`set_test_run`, which `ari test` and `arigl test` turn on), so a test that calls a function
+the host lacks fails the load. A host that skips the block doesn't check what it calls: `ari
+check` doesn't, nor does a relay serving rules whose tests run in a client.
 
 **`ari test [flags] doc.ari...`.** Runs each document in turn, headless: a fresh app and state
 tree per document, laid out each frame by the FTXUI backend at `--width` x `--height` (100 x 30)
@@ -12586,7 +12651,9 @@ loaded them from. A shard has three layers:
 - `dsl`: what the state_exec code ran, where it is written: each code form (`hits`), each arm a
   decision took (`branch`, counters `0`, `1`, ...: `if`'s then and else, `and`/`or`'s deciding
   operand, `while`/`for`/`try`/`with-lock`'s), and each function called (`function`, `calls`, at
-  its `defun` or `lambda`). It counts every lane: the app's exec scheduler, each document's group
+  its `defun` or `lambda`). `<-`, `<<-` and `ref` (and `@path`, at its `@`) are forms like any
+  other; a place under `<-` (`(nth ...)`, `(get-attr ...)`, `(ref ...)`) is never run as itself,
+  so it is no form, but its operands are. It counts every lane: the app's exec scheduler, each document's group
   with its action and spawn groups, `init:`, and the predicates' read lane. A program the runtime
   joins of several texts (its scope's `functions:` ahead of it, a resident's body inside its loop)
   is credited text by text, each where it is written; a form it built itself is anonymous (the

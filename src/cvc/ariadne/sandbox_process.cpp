@@ -320,6 +320,7 @@ struct SandboxProcess::Impl {
   std::string stop_reason; // a kill decided, kept as the reason
   bool by_shell = false;
   bool responding = true;
+  bool from_fallback = false; // SH17d started from its launcher's fallback
   SandboxHello hello;
   long long os_pid = 0;
   bool spawned = false;
@@ -477,7 +478,7 @@ bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
     std::lock_guard<std::mutex> l(mu);
     hello = h;
     if (h.protocol != kSandboxProtocol || h.build_id != sandbox_build_id())
-      ask_kill("ari-sandbox is from another build");
+      ask_kill(kSandboxAnotherBuild);
     else if (h.app != app)
       ask_kill("killed: its Hello names another application");
     else
@@ -659,6 +660,9 @@ SandboxHello SandboxProcess::hello() const {
 long long SandboxProcess::os_pid() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return m_->os_pid;
+}
+std::filesystem::path SandboxProcess::binary() const { // fixed at its start
+  return m_->opt.binary.empty() ? sandbox_binary() : m_->opt.binary;
 }
 bool SandboxProcess::confined() const {
   std::lock_guard<std::mutex> l(m_->mu);
@@ -1717,6 +1721,8 @@ struct SandboxLauncher::Impl {
   std::condition_variable cv;
   bool woken = false;
   bool quit = false;
+  // SH17d its starts are its fallback's (fall_back).
+  bool fell_back = false;
   std::vector<std::shared_ptr<Proc>> live;     // started, not reaped
   std::vector<std::shared_ptr<Proc>> to_spawn; // for the thread
   std::vector<bool> slots = std::vector<bool>(kSandboxSlotsMax + 1, false);
@@ -1802,7 +1808,7 @@ void SandboxLauncher::Impl::start_one(const std::shared_ptr<Proc> &p) {
 #if !defined(CVC_SANDBOX_SPAWNS)
   err = sandbox_unavailable_reason();
 #else
-  const std::filesystem::path binary = opt.binary.empty() ? sandbox_binary() : opt.binary;
+  const std::filesystem::path binary = p->opt.binary.empty() ? sandbox_binary() : p->opt.binary;
   std::error_code ec;
   if (binary.empty() || !std::filesystem::is_regular_file(binary, ec)) {
     err = binary.empty() ? "ari-sandbox was not found next to the libcvc library"
@@ -2165,6 +2171,11 @@ std::shared_ptr<SandboxProcess> SandboxLauncher::start(const std::string &app, s
     }
     m_->slots[static_cast<std::size_t>(slot)] = true;
     p->slot = slot;
+    if (m_->fell_back) { // SH17d its binary proved to be from another build
+      p->opt.binary = m_->opt.fallback;
+      p->opt.extra_args = m_->opt.fallback_args;
+      p->from_fallback = true;
+    }
     p->started = sclock::now();
     make_transport(p); // before its threads start: they feed it and write its frames
     m_->live.push_back(p);
@@ -2185,5 +2196,19 @@ int SandboxLauncher::max_processes() const { return m_->max.load(); }
 void SandboxLauncher::set_max_processes(int n) { m_->max = std::clamp(n, 0, kSandboxSlotsMax); }
 
 const SandboxOptions &SandboxLauncher::options() const { return m_->opt; }
+
+bool SandboxLauncher::fall_back(const SandboxProcess &p) {
+  {
+    std::lock_guard<std::mutex> l(p.m_->mu);
+    if (p.m_->from_fallback || p.m_->state != SandboxState::stopped ||
+        p.m_->reason != kSandboxAnotherBuild)
+      return false;
+  }
+  std::lock_guard<std::mutex> l(m_->mu);
+  if (m_->opt.fallback.empty())
+    return false;
+  m_->fell_back = true;
+  return true;
+}
 
 } // namespace cvc::ariadne
