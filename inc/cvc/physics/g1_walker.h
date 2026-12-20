@@ -57,6 +57,11 @@ struct g1_walker_options {
   bool energy = false;
   walk_limits limits;
   walk_correction correction;
+  // The stand mode (walk_stand): on by default, so a zero command stands still rather than
+  // marching in place. A foot is down when its ankle-roll link is within 8 mm of the height over
+  // the ground it had standing at the start (the joint angles' forward kinematics, g1_body_poses,
+  // so a restored snapshot reads the same).
+  walk_stand stand;
 };
 
 class g1_walker {
@@ -88,8 +93,11 @@ public:
   // MuJoCo steps since the start (or the last reset).
   std::int64_t steps() const { return _steps; }
 
-  // What the controller reads: the pelvis and the 29 joints now.
+  // What the controller reads: the pelvis and the 29 joints now, and whether each foot is down.
   walk_observation observe() const;
+  // Standing still (the stand mode, walk_stand): the policy stopped, the legs held at the stand
+  // pose.
+  bool standing() const { return _ctl.standing(); }
   // The pelvis's heading (rad) and velocity in its heading frame (forward, left m/s; yaw rate).
   double heading() const;
   vec3 velocity() const;
@@ -130,6 +138,9 @@ private:
   std::array<int, g1_joint_count> _qpos{}, _qvel{};
   int _pelvis = -1, _torso = -1;
   std::int64_t _steps = 0; // MuJoCo steps since the start: the control periods' phase
+  // Each foot's ankle-roll link's height over the ground, standing at the start (m).
+  std::array<double, 2> _foot_rest{};
+  void stand_gains(); // the legs' gains for the stand mode's blend now
 };
 
 } // namespace physics
