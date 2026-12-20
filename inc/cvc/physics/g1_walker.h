@@ -95,8 +95,8 @@ public:
 
   // What the controller reads: the pelvis and the 29 joints now, and whether each foot is down.
   walk_observation observe() const;
-  // Standing still (the stand mode, walk_stand): the policy stopped, the legs held at the stand
-  // pose.
+  // Standing still (the stand mode, walk_stand): the policy stopped, the legs held at the stance
+  // it stopped in (the stand pose, from a reset).
   bool standing() const { return _ctl.standing(); }
   // The pelvis's heading (rad) and velocity in its heading frame (forward, left m/s; yaw rate).
   double heading() const;
