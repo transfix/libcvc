@@ -2080,9 +2080,22 @@ scene:
     and `clip:` are the ladder's. A rung's nodes have no `body:` or `world:` (the loader drops
     them, with a warning).
   - Its `lod.rung` and `lod.rungs` keys say what it draws, as a mesh's do.
-- **Not yet:** coarser rungs of the texture itself (mip levels are the GPU's), streaming finer
-  textures in as a node comes near, letting go of rungs not drawn for a while, and rungs whose
-  textures and meshes come from a `cvcpkg://` package.
+- **Files in packages.** A node's `source: { file }` or `material: { texture }` may be
+  `cvcpkg://ORG/NAME[@VERSION]/PATH`: the file at PATH in a cvcpkg data package's archive
+  (`share/...`), so a ladder's finer tiers can ship as packages and come only when wanted.
+  - The package is fetched as a `data:` entry's is (§5.17): from the registry, its size and
+    sha256 checked, its archive cached by that hash. The file is written once under the data
+    cache, by that hash, for the renderer to open. Its other files come from the same fetch.
+  - A rung waits for its packages: the rung it is replacing draws until they are in, and no frame
+    waits for a fetch. A package that fails (the registry has no such build, a bad sum) stays failed
+    for the run, fetched once, not every frame. Its rung is not drawn, with one warning. The ladder
+    draws the finest coarser rung that is made or whose packages are in. Elsewhere, at realize, a native host waits for the package as it waits for
+    an `https://` file. A browser cannot wait in a frame, so a node there whose package is still
+    being fetched is drawn without it, with a warning. Put such files in a rung.
+  - It needs the host's network for the registry (`--net-allow https://cvcpkg.org`), and the
+    document lists `net` in `requires:`. A PATH that climbs out of the archive is refused.
+- **Not yet:** coarser rungs of the texture itself (mip levels are the GPU's), and letting go of
+  rungs not drawn for a while.
 
 **Physically based materials.** `material: { pbr: ... }` shades a geometry node physically, with
 VTK's PBR, in place of the Phong keys. The scene's `environment:` is the light that reaches it
