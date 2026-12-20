@@ -2674,6 +2674,13 @@ void AppRuntime::set_warning_listener(std::function<void(const std::string &)> l
   warningListener_ = std::move(listener);
 }
 
+// IO-0b stubs (tests first): the listener is kept and hears nothing.
+void AppRuntime::set_print_listener(std::function<void(const std::string &)> listener) {
+  printListener_ = std::move(listener);
+}
+
+void AppRuntime::collect_prints() {}
+
 // §5.24 a warning of the AppRuntime's own (the Runtime posts its own) to the app's feed.
 void AppRuntime::post_warning(const std::string &warning) {
   cvc::notification n;

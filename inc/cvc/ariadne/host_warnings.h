@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,16 @@ public:
   // How many warnings operator() has seen.
   std::size_t count() const { return count_; }
 
+  // A line a program printed while a full-screen UI owns the terminal (the ariadne-stdio design,
+  // IO-Q10), as AppRuntime::set_print_listener hands it: to the log file as
+  // "<runtime>: print: <line>"; to stderr as it comes when stderr is not a terminal (as a warning
+  // goes); else held, the newest kHeldPrints, for summarize() to print once the screen is gone.
+  // Escaped everywhere (cvc::state_exec::escape_controls): the log is read on a terminal too.
+  static constexpr std::size_t kHeldPrints = 200;
+  void print(const std::string &line);
+  // How many lines print() has seen.
+  std::size_t prints() const { return prints_; }
+
   // At exit, `rest` being AppRuntime::take_warnings(): each one to stderr as
   // "<runtime>: warning: ...", or, when they went to stderr as they came, one line counting them.
   void summarize(const std::vector<std::string> &rest) const;
@@ -65,6 +76,8 @@ private:
   std::size_t count_ = 0;
   std::string latest_;
   std::chrono::steady_clock::time_point latestAt_{};
+  std::size_t prints_ = 0;
+  std::deque<std::string> heldPrints_; // print()'s newest lines, for summarize()
 };
 
 } // namespace ariadne

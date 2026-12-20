@@ -75,6 +75,9 @@ void LiveWarnings::operator()(const std::string &warning) {
   report_warning(warning);
 }
 
+// IO-0b stub (tests first): a line is dropped.
+void LiveWarnings::print(const std::string &line) { (void)line; }
+
 std::string LiveWarnings::notice(double seconds) const {
   if (!count_ ||
       std::chrono::steady_clock::now() - latestAt_ > std::chrono::duration<double>(seconds))

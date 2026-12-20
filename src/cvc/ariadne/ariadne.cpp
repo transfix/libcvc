@@ -18386,6 +18386,15 @@ std::vector<std::string> Runtime::take_reactive_warnings() {
   return out;
 }
 
+// IO-0b stubs (tests first): print is not captured yet.
+void Runtime::set_print_capture(bool on) { (void)on; }
+
+std::vector<std::string> Runtime::take_print_lines(std::size_t *dropped) {
+  if (dropped)
+    *dropped = 0;
+  return {};
+}
+
 // The same per-document scope submit_action/ensure_resident install on each lane as
 // ictx.document — exposed so a scene-bound host can publish a routing handle for its verbs.
 cvc::state_exec::document_scope &Runtime::document_scope() { return m_->doc_scope_; }

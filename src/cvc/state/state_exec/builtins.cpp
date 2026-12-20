@@ -910,6 +910,19 @@ void write_print_line(std::string line) {
 }
 } // namespace
 
+// IO-0b stubs (tests first): the API, with print's behaviour unchanged.
+std::string escape_controls(std::string_view text) { return std::string(text); }
+
+void print_to_stdout(std::string line, bool raw) {
+  (void)raw;
+  write_print_line(std::move(line));
+}
+
+native_fn make_print(print_sink sink) {
+  (void)sink;
+  return builtin_print;
+}
+
 value_t builtin_print(call_args args) {
   if (std::any_of(args.begin(), args.end(), is_compound)) {
     // The line goes out once all of it is printed. A string prints quoted here, as to_string

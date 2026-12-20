@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cvc/state/state_exec/builtins.h>
@@ -1066,4 +1067,78 @@ TEST(UnparseBuiltin, WhatHasNoTextIsAValueError) {
   EXPECT_EQ(error_class("(unparse)"), "TypeError");
   // A list that contains itself.
   EXPECT_EQ(error_class("(begin (set l (list 1 2)) (set-nth l 0 l) (unparse l))"), "ValueError");
+}
+
+// ─── print: control characters (the ariadne-stdio design, S3; F1) ─────────
+
+// Text, tabs and newlines pass as they are, in any script, and so does a carriage return just
+// before a newline.
+TEST(PrintEscape, KeepsTextTabsAndNewlines) {
+  EXPECT_EQ(escape_controls("plain"), "plain");
+  EXPECT_EQ(escape_controls("a\tb\nc"), "a\tb\nc");
+  EXPECT_EQ(escape_controls("dos\r\nline"), "dos\r\nline");
+  EXPECT_EQ(escape_controls("h\xc3\xa9llo \xe4\xb8\xad \xf0\x9f\x98\x80"), // é, a CJK one, an emoji
+            "h\xc3\xa9llo \xe4\xb8\xad \xf0\x9f\x98\x80");
+  EXPECT_EQ(escape_controls("\xef\xbf\xbd"), "\xef\xbf\xbd"); // U+FFFD itself is text
+  EXPECT_EQ(escape_controls(""), "");
+}
+
+// What drives a terminal is written as \xNN: ESC and BEL (an OSC 2 title, an OSC 52 clipboard
+// write), a bare carriage return, NUL, DEL, a C1 control in its UTF-8 form, and the bytes that
+// are not UTF-8 (a lone 0x9b is an 8-bit CSI to some terminals).
+TEST(PrintEscape, WritesControlsAsHex) {
+  EXPECT_EQ(escape_controls("\x1b]2;pwned\x07"), "\\x1b]2;pwned\\x07");
+  EXPECT_EQ(escape_controls("\x1b]52;c;aGk=\x1b\\"), "\\x1b]52;c;aGk=\\x1b\\");
+  EXPECT_EQ(escape_controls("\x1b[2J\x1b[H"), "\\x1b[2J\\x1b[H");
+  EXPECT_EQ(escape_controls("over\rwrite"), "over\\x0dwrite");
+  EXPECT_EQ(escape_controls("end\r"), "end\\x0d");
+  EXPECT_EQ(escape_controls(std::string("a\0b", 3)), "a\\x00b");
+  EXPECT_EQ(escape_controls("\x7f"), "\\x7f");
+  EXPECT_EQ(escape_controls(std::string("\xc2\x9b") + "31m"), "\\xc2\\x9b31m"); // U+009B, CSI
+  EXPECT_EQ(escape_controls("\xc2\x85"), "\\xc2\\x85");                         // U+0085, NEL
+  EXPECT_EQ(escape_controls("\xc2\xa0"), "\xc2\xa0");                           // U+00A0 is text
+  EXPECT_EQ(escape_controls(std::string("\x9b") + "2J"), "\\x9b2J");
+  EXPECT_EQ(escape_controls("\xff\xfe"), "\\xff\\xfe");
+  EXPECT_EQ(escape_controls("\xe2\x82"), "\\xe2\\x82");          // cut short
+  EXPECT_EQ(escape_controls("\xc0\xaf"), "\\xc0\\xaf");          // overlong '/'
+  EXPECT_EQ(escape_controls("\xed\xa0\x80"), "\\xed\\xa0\\x80"); // a surrogate
+}
+
+// make_print makes the line builtin_print writes, for a scalar and for a compound argument (the
+// data job), and hands it to its sink: nothing goes to stdout.
+TEST(PrintEscape, MakePrintHandsTheBuiltinsLineToItsSink) {
+  const char *const programs[] = {"(print \"a\" 1 2.5 nil)", "(print \"x\" (list 1 \"y\"))",
+                                  "(print (dict \"k\" (list 1 2)))", "(print)"};
+  for (const char *program : programs) {
+    stackless_evaluator plain(builtins::make_default_environment());
+    testing::internal::CaptureStdout();
+    plain.evaluate_script(program);
+    std::string want = testing::internal::GetCapturedStdout();
+    ASSERT_FALSE(want.empty()) << program;
+    want.pop_back(); // the newline
+    if (!want.empty() && want.back() == '\r')
+      want.pop_back();
+
+    std::vector<std::string> lines;
+    environment_ptr env = builtins::make_default_environment();
+    builtins::register_fn(env, "print",
+                          make_print([&lines](std::string line) { lines.push_back(line); }));
+    stackless_evaluator ev(env);
+    testing::internal::CaptureStdout();
+    ev.evaluate_script(program);
+    EXPECT_EQ(testing::internal::GetCapturedStdout(), "") << program;
+    ASSERT_EQ(lines.size(), 1u) << program;
+    EXPECT_EQ(lines[0], want) << program;
+  }
+}
+
+// To a pipe or a file a line goes as it is (gtest's capture is a file): the user built that
+// pipeline, and its consumer decides.
+TEST(PrintEscape, StdoutThatIsNotATerminalTakesTheBytes) {
+  testing::internal::CaptureStdout();
+  print_to_stdout("\x1b[31mred\x1b[0m");
+  print_to_stdout("\x1b]2;t\x07", /*raw=*/true);
+  std::string out = testing::internal::GetCapturedStdout();
+  out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+  EXPECT_EQ(out, "\x1b[31mred\x1b[0m\n\x1b]2;t\x07\n");
 }
