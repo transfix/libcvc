@@ -394,11 +394,22 @@ public:
   }
   // The world held, for a host that reaches into it (its vehicles, its holon) between frames, until
   // the lock goes; an empty lock when no holon steps it (nothing else does then). A thread that
-  // holds it (a host function inside the frame) takes it again at once.
+  // holds it (a host function inside the frame) takes it again at once. A world stepped outside
+  // this runtime (set_world_external) is held by the hold its stepper gave (set_world_hold).
   world_worker::frame_lock lock_world() {
-    world_worker *w = running_worker();
-    return w ? w->lock() : world_worker::frame_lock{};
+    if (world_worker *w = running_worker())
+      return w->lock();
+    return world_worker::frame_lock(worldHold_);
   }
+  // The lock of a world whose host steps it itself on one thread while others reach into it
+  // (world_worker::make_hold: arisrv, whose holon steps its server document's world, held around
+  // each step): lock_world() takes it when no worker of this runtime steps the world, and so does
+  // each drain. Set it before other threads reach in; null: none.
+  void set_world_hold(std::shared_ptr<world_worker::hold_state> hold) {
+    worldHold_ = std::move(hold);
+  }
+  // Whether lock_world() holds anything: a worker steps the world, or a host gave its hold.
+  bool world_held() const { return running_worker() != nullptr || worldHold_ != nullptr; }
   // OW7g: the world of the mounted scene at sub-prefix `sub` that this runtime runs (no adapter
   // draws it), and the holon it steps in (set_world_holon). Null when it runs none there.
   SceneWorld *mount_world(const std::string &sub) const;
@@ -456,6 +467,7 @@ private:
   bool workerTried_ = false;
   double worldMaxLag_ = 0.0;
   world_worker::frame_lock drainLock_;
+  std::shared_ptr<world_worker::hold_state> worldHold_; // set_world_hold
   void start_world_holon(); // drain_end: the holon, once the world has been followed once
   void stop_world_holon();  // before the world goes
   std::shared_ptr<const world_rules> avatarRules_; // avatar_rules

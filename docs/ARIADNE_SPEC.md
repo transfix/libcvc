@@ -4704,6 +4704,7 @@ not raised.
 | `raster-open` | `{id w h [key_every] [subscribers] [mirror]}` | `{ok id token mirror w h}`; one already open is given as it is | sandbox-safe |
 | `raster-fill` | handle [x y w h] [r g b a] | true | sandbox-safe |
 | `raster-grid` | handle [x y w h] values [`{colormap lo hi alpha}`] | true | sandbox-safe |
+| `raster-paint` | handle picture [x y] [`{over}`] | `{ok w h}`, the picture's size | sandbox-safe |
 | `raster-publish` | handle | the frame's number, 0 when nothing was painted | sandbox-safe |
 | `raster-key` | handle | the key frame's number | sandbox-safe |
 | `raster-close` | handle | `{ok}` | sandbox-safe |
@@ -4712,6 +4713,10 @@ not raised.
   codec needs `w` and `h` (1 to 65536); `f32` takes `rate` (48000), `ch` (1) and
   `frames_per_chunk` (1024). A value out of range or an unknown codec fails the open.
 - A raster's `subscribers` is 1 to 64 (4); a key frame comes every `key_every` frames (30).
+- `raster-paint`'s picture is an encoded picture's bytes (or a string holding them): a PNG or a
+  JPEG by its signature, refused past 8192 pixels a side, 40 million in all or 64 MiB. It is painted with its top-left at x y (0 0), clipped to the raster; `over` puts each
+  pixel over the raster's by its alpha instead of replacing it. One that does not decode paints
+  nothing.
 
 **Guide:** [STREAMING.md](STREAMING.md).
 

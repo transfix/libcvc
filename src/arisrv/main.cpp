@@ -1069,6 +1069,11 @@ int main(int argc, char **argv) {
   // scoped by it, and a document that does not parse stops arisrv here. It runs once the room is
   // up (below the seeding).
   std::unique_ptr<cvc::ariadne::ServerDocument> serverDoc;
+  // The server document's world held while this thread steps it (the holon's step, the document's
+  // drain) and reads it (its entities, what it has on, its wakes), so arisrvx's Python reaches it
+  // between them (host.entities, a WorldEntities that takes it: AppRuntime::set_world_hold).
+  const std::shared_ptr<cvc::ariadne::world_worker::hold_state> docWorldHold =
+      cvc::ariadne::world_worker::make_hold();
   if (docFlag) {
     if (docPath.empty()) {
       std::fprintf(stderr, "arisrv: --doc expects a path\n");
@@ -1087,6 +1092,7 @@ int main(int argc, char **argv) {
       docPath = found.canonical;
     }
     serverDoc = std::make_unique<cvc::ariadne::ServerDocument>(app, room);
+    serverDoc->runtime().set_world_hold(docWorldHold);
     std::vector<std::string> warnings;
     if (const std::string error = serverDoc->read(docPath, &warnings); !error.empty()) {
       std::fprintf(stderr, "arisrv: --doc: %s\n", error.c_str());
@@ -1978,6 +1984,8 @@ int main(int argc, char **argv) {
 #endif
   std::uint64_t room_steps = 0;
   const auto pump_room = [&] {
+    // The holon steps the server document's world (attach_world): held while it does.
+    const cvc::ariadne::world_worker::frame_lock held(docWorldHold);
     cvc::ariadne::server_pump(*server_holon, app, room, -1.0, room_steps % kTreePoseSteps == 0,
                               kTreePoseHeartbeatS);
   };
@@ -2052,6 +2060,9 @@ int main(int argc, char **argv) {
       bridge_step();
 #endif
     chat->step(now_s);
+    // The server document's world held while this step reads it (arisrvx's Python reaches it
+    // between steps).
+    cvc::ariadne::world_worker::frame_lock docHeld(docWorldHold);
     const cvc::ariadne::SceneWorld *docWorld =
         serverDoc ? serverDoc->runtime().scene_world() : nullptr;
     const std::vector<cvc::ariadne::pose_subject> &entities =
@@ -2061,6 +2072,7 @@ int main(int argc, char **argv) {
     if (docWorld)
       cvc::ariadne::publish_world_on(app, room, *docWorld);
     wake_relay.step(app, room, docWorld, *server_holon);
+    docHeld = {};
     cvc::ariadne::conference::relay_room_step(shard, planes, aoi_relay.get(), *server_holon, now_s,
                                               trimJournal);
     const std::shared_ptr<const cvc::ariadne::conference::aoi_snapshot> tiers =
@@ -2275,7 +2287,8 @@ int main(int argc, char **argv) {
                   docPath.c_str(), serverDoc->prefix().c_str(),
                   published.empty() ? "nothing" : (published + " (to every client)").c_str());
       // Its world, run here: the vehicles it starts with go to every client as the room's
-      // entities (room_entities.h).
+      // entities (room_entities.h). Held: arisrvx's program may reach it already.
+      const cvc::ariadne::world_worker::frame_lock held(docWorldHold);
       if (const cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world())
         if (const cvc::ariadne::WorldVehicles *v = w->vehicles())
           std::printf("[arisrv] server document's world: %zu vehicles of %zu archetypes running, "
@@ -2924,6 +2937,9 @@ int main(int argc, char **argv) {
   // which every client builds its holon again (holon_sync's on_room_clock).
   const auto restart_rate = [&](double hz) {
     const auto t0 = std::chrono::steady_clock::now();
+    // The document's world is restarted and attached again: held, as a step holds it (arisrvx's
+    // Python reaches it between steps through host.entities).
+    const cvc::ariadne::world_worker::frame_lock held(docWorldHold);
     const double from = simHz;
     const std::vector<cvc::ariadne::carried_participant> carried =
         cvc::ariadne::carry_participants(*server_holon);

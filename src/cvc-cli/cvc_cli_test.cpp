@@ -1234,8 +1234,8 @@ TEST_F(CvcCliTest, ExecBadFile) {
   EXPECT_NE(0, r.exit_code);
 }
 
-// --print writes the script's forms as clew or s-expressions (printer.h), and runs nothing. A
-// comment isn't a form, so it isn't kept.
+// --print writes the script as clew or s-expressions (printer.h's convert_source), and runs
+// nothing. Its comments are kept where they were.
 TEST_F(CvcCliTest, ExecPrintWritesTheScriptAndRunsNothing) {
   std::string script_file = path("print_script.sx");
   {
@@ -1252,7 +1252,8 @@ TEST_F(CvcCliTest, ExecPrintWritesTheScriptAndRunsNothing) {
   auto clew = cvc("exec --print clew -f " + script_file);
   EXPECT_EQ(0, clew.exit_code) << clew.output;
   EXPECT_NE(std::string::npos, lf(clew.output)
-                                   .find("defun total (rows)\n"
+                                   .find("; totals\n"
+                                         "defun total (rows)\n"
                                          "  sum <- 0\n"
                                          "  for r rows\n"
                                          "    sum <- + sum (get-attr r \"n\")\n"
@@ -1260,12 +1261,12 @@ TEST_F(CvcCliTest, ExecPrintWritesTheScriptAndRunsNothing) {
                                          "print \"ran\"\n"))
       << clew.output;
   EXPECT_EQ(std::string::npos, lf(clew.output).find("\nran\n")) << clew.output; // nothing ran
-  EXPECT_EQ(std::string::npos, clew.output.find("totals"));
 
   auto sexp = cvc("exec --print sexp --width 40 -f " + script_file);
   EXPECT_EQ(0, sexp.exit_code) << sexp.output;
   EXPECT_NE(std::string::npos, lf(sexp.output)
-                                   .find("(defun total (rows)\n"
+                                   .find("; totals\n"
+                                         "(defun total (rows)\n"
                                          "  (<- sum 0)\n"
                                          "  (for r rows\n"
                                          "    (<- sum (+ sum (get-attr r \"n\"))))\n"

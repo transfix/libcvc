@@ -60,6 +60,7 @@ constexpr std::string_view kSafeVerbs[] = {
     "raster-grid",
     "raster-key",
     "raster-open",
+    "raster-paint",
     "raster-publish",
     "ws-close",
     "ws-open",
