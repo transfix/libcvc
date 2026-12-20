@@ -2,7 +2,9 @@
 
 *Design, 2026-12-19, at master 7f36b8ddf. Nothing here is built. Joe settled each question in
 section 10 as its recommended answer, (a), on 2026-12-19, and the design is written to those
-answers. Appendix A drafts the specification's text and appendix B the
+answers. Section 13 (2026-12-20) amends it on Joe's word: the chart widgets move onto the canvas
+(reopening Q8), rich text, and speed for games and sprites. Joe settled its questions, Q13 to Q20,
+as (a) on 2026-12-20. Appendix A drafts the specification's text and appendix B the
 schema's: each phase moves its part into [ARIADNE_SPEC.md](../ARIADNE_SPEC.md) and
 [`ari.v1.schema.json`](../../src/cvc/ariadne/schema/ari.v1.schema.json) as it builds it, not
 before (section 8 says why). Citations: spec §N is ARIADNE_SPEC.md, guide §N is
@@ -624,6 +626,9 @@ same raster and backend paths:
 The ImGui forms stay as they are in every case: moving them onto the canvas's primitives would
 churn three goldens for no visible change.
 
+*Reopened 2026-12-20:* Joe asked for all four graphics widgets on the canvas, ImGui included.
+Section 13.2 is the new design, and its Q13 replaces Q8.
+
 ## 10. Questions, settled
 
 Each question had a recommendation, (a). Joe settled all twelve as (a) on 2026-12-19 ("Take all
@@ -664,7 +669,8 @@ what was weighed.
 - **Q8. The fixed widgets.** (a) Not rebuilt; later draw `chart:`'s terminal form through the
   canvas's picture (CV7); `heatmap:` and `tf_editor:` stay (section 9). (b) Port all three's
   drawing onto the canvas's primitives. (c) Leave all three, terminal forms included.
-  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.** *Reopened 2026-12-20 by Joe's
+  request to move the chart widgets onto the canvas: Q13 (section 13.7) replaces it.*
 - **Q9. Tessellation.** (a) libcvc's own scanline sweep and coverage rasterizer (4.3), no new
   dependency. (b) mapbox's earcut (header-only, ISC), which handles holes but not self-crossing
   paths or `evenodd`. (c) libtess2 (SGI Free B), which handles all of it, as a new cvcpkg recipe.
@@ -792,7 +798,8 @@ its canvas drawn from the shell's copy and its click run in the sandbox.
 
 ## 12. Not in scope
 
-- Rich text in a shape (runs, links, wrapping); a text is one line of one style.
+- Rich text in a shape (runs, links, wrapping); a text is one line of one style. *Changed
+  2026-12-20: section 13.3 adds it.*
 - Clipping paths, masks, filters, blend modes and patterns.
 - Keyboard focus on shapes; a canvas takes no keys.
 - SVG files: reading one into a list would be a decoder that writes state (`data-load` with an
@@ -800,6 +807,230 @@ its canvas drawn from the shell's copy and its click run in the sandbox.
   would reuse it.
 - A GLSL canvas (`shader_canvas`, `gl.ui.shaders`): a different widget, still unbuilt.
 - Changing `shell.ari`: a desktop of icons is an example (CV5), not the shell's default.
+
+## 13. Amendment, 2026-12-20: the chart widgets on the canvas, rich text, and speed for games
+
+Joe, 2026-12-20: "once the canvas is done, we should adapt all of the existing charting widgets we
+used in demos to plot graphs and other graphics (like the transfer function widget) to be based on
+the new canvas component. make sure rich text support is robust and working. also make sure the
+canvas is fast and that it can support fast paced 2D gaming type graphics and sprites"
+
+This reopens Q8 (the fixed widgets were not to be rebuilt) and section 12's first item (no rich
+text in a shape), and adds two goals the design did not have: a frame budget, and sprites. CV1
+(transfix/libcvc#1995) stands: its shape model is extended here, not replaced. Q13 to Q20 (13.7)
+each had a recommendation, (a); Joe settled all eight as (a) on 2026-12-20 ("Take all
+recommended"), and the design below is written to them.
+
+### 13.1 What exists (checked at 87b9e8087)
+
+- **Four widgets draw graphics**, each through its own backend call (section 2): `plot:`
+  (`Backend::plot_lines`; in `coph.ari`, `data_feed.ari`, `form.ari`, `nav.ari`,
+  `conference.ari`, `world_physics.ari`, `cars.ari` and `cars_panels.ari`), `chart:`
+  (`data_feed.ari` and the four `nav_lab_*.ari` components), `tf_editor:` (`fe_controls.ari`,
+  `mesh_tools.ari`, `volume/transfer_function.ari`) and `heatmap:` (specified and tested; no
+  document in the repository uses it). Their ImGui drawing is 2078 lines in three files, plus
+  `ImGuiBackend::plot_lines`. `progress:` and `spinner:` are controls, not graphics. matplotlib's
+  figures reach a document as pictures (`ariadne_mpl.py`).
+- **Rich text** is a `text:` with `runs:` (spec §10.3; guide §5.20): bold, italic and code runs,
+  links, `emoji:` pictures, `wrap:`, `max_lines:`.
+  [`rich_text.h`](../../inc/cvc/ariadne/rich_text.h) lays a paragraph out the same way for every
+  backend. ImGui and FTXUI set `Capabilities::rich_text`; tvision does not, so there, and in
+  `ari_tvision.html`, a paragraph of runs shows as one line and its links do nothing. ImGui draws
+  bold and italic from its one UI font, bold twice a pixel apart and italic slanted
+  (`ImGuiBackend.cpp`, near line 2909).
+- **A frame-paced program** is a document's `on_tick:`, which gets `"tick"` once a frame, with no
+  time; `on_key:` gets each key's events with `repeat`, and nothing records which keys are held.
+  Each resident step has a budget of 0.05 s.
+- **Write budgets.** SH17's gate drains at most 2000 writes a frame from a sandboxed program, each
+  value at most 1 MiB (SH17 4.5). The read lane makes every result stale past 4096 writes in a
+  frame (`kMaxPendingWrites`, 4.1). A game that moves 2000 shapes a leaf at a time meets both.
+
+### 13.2 The chart widgets on the canvas (Q13, Q14)
+
+Each widget keeps its specification, its state, its C++ geometry and its tests; what changes is
+who draws it. Its core half (`chart_emit.cpp`, `heatmap_emit.cpp`, `tf_editor_emit.cpp`, and
+`plot:`'s in `ariadne.cpp`) builds a canvas's primitives (`CanvasPrim`, CV1) in C++ from the spec it
+already parses, with no display list in state, and hands them to `Backend::canvas` as a canvas
+widget's are. Its hit testing and gestures stay in its core: `tf::editor`'s `hit_test` and
+`gesture`, the chart's time axis and bands, the heatmap's cells. `chart_imgui.cpp`,
+`heatmap_imgui.cpp`, `tf_editor_imgui.cpp` and the four backend calls are retired as each widget
+moves. Every backend then draws the four as it draws a canvas: natively in ImGui and the browser,
+as the core's picture in a terminal with its texts as cells (section 6), and as the widget's
+present text form where neither can. Axis labels, ticks and legends are text primitives with
+coloured runs (13.3), so a legend's swatch and its series' name are one line.
+
+Q8 (a) weighed three goldens' churn against no visible gain in ImGui. With Joe's goal the gains
+are one drawing path to keep fast and correct, real charts in terminals and the browser where
+today there are sparklines and composed sliders, and charts that look like a document's own
+canvases, which can draw over them or beside them with the same primitives. The cost is each
+widget's ImGui goldens, regenerated in its PR with before and after shown, and the 2078 lines
+rewritten as primitive builders in the core, where they are tested without GL.
+
+`plot:` and `chart:` go first, sharing axes, ticks and the time axis; then `heatmap:`; then the
+transfer-function editor, the largest, whose `render_preview` raster becomes the canvas
+rasterizer's picture, so a terminal has one path for all four.
+
+### 13.3 Rich text (Q15, Q16, Q20)
+
+**The `text:` widget, robust on every backend** (CV9; it needs no canvas phase and can start now):
+
+1. tvision draws runs: wrapped by `rich_text.h` in cells, bold, italic and code as tvision's
+   attributes, links reached by Tab and activated by Enter, as FTXUI does.
+2. A conformance document, `src/ari/tests/rich_text_conformance.ari` (beside `rich_text.ari`),
+   drawn by every backend with a golden each (`ari snapshot` for FTXUI and tvision, a
+   `cvcgl_ari_golden` picture for ImGui): wrapping at several widths, `max_lines:` and its
+   ellipsis, a word longer than the line, indents after `\n`, styles changing inside a word, links
+   by click and by key, `emoji:` pictures, and the caps (4096 runs, 256 KiB).
+3. Unicode: widths and cuts by grapheme cluster, not by byte or code point, so combining marks,
+   emoji sequences joined by ZWJ and East Asian wide characters (two cells in a terminal) are
+   measured and cut whole; invalid UTF-8 is drawn as U+FFFD, never a crash. A fuzz harness,
+   `fuzz_rich_text`, lays out runs from the fuzzer's bytes at random widths.
+4. ImGui: real bold, italic and bold-italic faces of the UI font where the font bundle has them,
+   the present synthesis where it does not; a glyph missing from the atlas drawn as a box, with one
+   warning a document.
+
+Scripts that need shaping or reordering (Arabic, Hebrew in a line of Latin, the Indic scripts) are
+drawn unshaped, in logical order (Q20).
+
+**Text in a shape** (CV1b). A text shape gains what a `text:` paragraph has:
+
+- `runs`: a key holding a list of runs, as `text:`'s `runs:` from a key: data, so a run's
+  `on_click` never runs, and a link is reported in the canvas's event (`event.href`,
+  `event.link`). A shape's runs also take `color` (any colour of 3.2) and `size` (px), which a
+  chart's legend and axis titles need. `text` stays: a plain text is one run.
+- `wrap` (px, 0 for one line), `max_lines`, `align` (`start`, `middle`, `end`: each line within
+  the paragraph's box) and `line_height` (a multiple of the size, 1.2 by default).
+- Layout by `rich_text.h` with `Backend::measure_text` for each style, so a shape wraps where a
+  `text:` would; its box, hit test and anchor are the paragraph's.
+- Rotation (Q16): a text turned by its `rotate` and its groups' where the backend draws vectors
+  (ImGui, the browser), upright at its anchor in a terminal. Its size stays px.
+
+### 13.4 Speed (Q18)
+
+What each case costs a frame, and what changes:
+
+- **Nothing changed:** one write-generation lookup (4.1); no geometry work; ImGui redraws the kept
+  primitives; a terminal's picture is not rasterized again.
+- **A shape moved by `translate`, `rotate` or `scale` alone:** CV1's `build_canvas` rebuilds the
+  whole list. CV1b adds an incremental builder that keeps each shape's flattened, triangulated
+  geometry in its own units and re-places it (one affine a vertex), and flattens it again only when
+  its scale changes by more than 2 (4.3's rule, per shape). A changed shape costs its own vertices.
+- **Draw calls:** consecutive primitives with the same picture, or none, are one draw call in
+  ImGui and the browser, so a canvas of one sprite sheet draws in one call per run of z order.
+- **Writes:** a game moving 2000 shapes a leaf at a time meets both budgets of 13.1. The `sprites`
+  kind (13.5) moves a whole batch with one write.
+- **The program:** `on_tick:` moving N sprites in the document's language is measured in CV10, in
+  process and out (the step budget is 0.05 s); a faster path waits on those numbers.
+
+The targets (Q18 (a)): an unchanged canvas does no geometry work a frame; a 10,000-instance batch
+moved by one write costs under 1 ms of core time a frame on the CI's Linux machine; 2000 moving
+sprites keep 60 frames a second in ImGui and in the browser on the reference machines CV10 names.
+Tests assert work counts (vertices built, shapes re-read, draw calls), which do not vary with the
+machine; times are recorded by `canvas_bench` and in the PRs, not asserted.
+
+### 13.5 Sprites (Q17)
+
+- `clip: x, y, w, h` on an image: the part of its picture drawn, in the picture's px, so many
+  shapes share one sheet.
+- `sheet: cols, rows` and `frame: n`: a sheet of equal cells, frame n counted along its rows. An
+  animation is a program writing `frame`.
+- `sampling: linear` (the default) or `nearest`, for pixel art. The rasterizer samples nearest
+  already; ImGui and the browser choose a sampler per draw.
+- **`kind: sprites`:** one picture (`src`, with `sheet` and `clip` as above) drawn many times, each
+  instance `w` by `h` canvas units about its centre. The instances are number lists, one entry an
+  instance: `at` (x, y pairs; required), and optionally `frames`, `angles` (degrees), `scales` and
+  `alphas`, a shorter list repeating its last entry. One write to `at` moves every instance. A hit
+  names the shape and sets `event.index` to the instance, the last drawn first.
+- **Caps.** At most 16384 instances a batch. Each instance is 4 vertices against the canvas's
+  262144 (4.4). The picture cap (64) counts distinct pictures, not image shapes as CV1 does, so any
+  number of shapes may use 64 sheets.
+- Collisions, physics, sound and key mapping stay the document's. The canvas draws and hit tests.
+
+### 13.6 A game's clock and keys (Q19)
+
+The reader writes, before each frame's `on_tick:`, `ariadne.frame.index`, `ariadne.frame.time`
+(seconds since the document started) and `ariadne.frame.dt` (since the last frame), and keeps
+`ariadne.input.keys` as the list of keys held now, by `on_key:`'s names, emptied when the window
+loses focus. `on_tick:`'s event stays `"tick"`, so documents that compare it keep working. A
+sandboxed mount reads the same keys through its scope.
+
+### 13.7 Questions, settled
+
+- **Q13. How the chart widgets move onto the canvas** (replaces Q8). (a) Their cores build
+  canvas primitives in C++ and draw through `Backend::canvas`; specification, state and tests
+  unchanged; each widget's ImGui file and backend call retired; ImGui goldens regenerated (13.2).
+  (b) Rewrite them as documents: `.ari` components drawing display lists in state, losing the
+  read lane's speed and the C++ tests. (c) Only their terminal forms through the canvas's picture
+  (Q8 (a), CV7).
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q14. Which widgets.** (a) `plot:`, `chart:`, `heatmap:` and `tf_editor:`, the four that draw
+  graphics; `progress:` and `spinner:` stay the backends' own controls; matplotlib's figures stay
+  pictures, with a matplotlib backend that draws canvas shapes (vectors, hit testing) later on
+  request. (b) Also `progress:` and `spinner:`. (c) Also the matplotlib backend now.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q15. Rich text in a shape.** (a) `text:`'s runs from a key, plus `color` and `size` a run,
+  `wrap`, `max_lines`, `align` and `line_height`, laid out by `rich_text.h` (13.3). (b) A markup
+  string (a Markdown subset) in `text`, parsed by the core: shorter to write, but a second rich
+  text language beside `runs:`. (c) Plain one-line text (section 12 as it was).
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q16. Rotated text** (reopens Q3 in part). (a) A text turns with its `rotate` and its groups'
+  where the backend draws vectors, upright in a terminal; size stays px. A chart's vertical axis
+  title needs it. (b) Upright everywhere, as Q3 (a) settled.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q17. Sprites.** (a) `clip`, `sheet`, `frame` and `sampling` on images, the `sprites` kind
+  with its instance lists, and the picture cap counting distinct pictures (13.5). (b) Image shapes
+  only: a shape and its leaves a sprite, so 2000 moving sprites meet the write budgets. (c) (a)
+  with the instances in a published float buffer (SH17's buffers) in place of number lists: less
+  parsing, but a program writes buffers, not keys.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q18. Speed targets.** (a) 13.4's: work counts asserted in tests, times recorded and not
+  asserted, the 10,000-instance and 2000-sprite numbers held by `canvas_bench` and CV10. (b) Frame
+  times asserted in CI, which vary with the runner and fail at random. (c) No targets until a game
+  needs them.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q19. A game's clock and keys.** (a) The keys of 13.6, `on_tick:`'s event unchanged. (b)
+  `on_tick:`'s event becomes `{kind: tick, index, time, dt}`, which breaks a document comparing it
+  to `"tick"`. (c) Left to documents: count ticks, and follow `on_key:` to know what is held.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+- **Q20. Scripts that need shaping.** (a) Drawn unshaped, in logical order, and said so in the
+  specification. (b) HarfBuzz shaping and the Unicode bidirectional algorithm in every backend,
+  two new cvcpkg dependencies and a font per script.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
+
+### 13.8 Phases
+
+These join section 11's, one PR each from master, with the same two-app rule.
+
+**CV1b, the shape model for rich text and sprites** (GL-free; needs CV1). The leaves of 13.3 and
+13.5, the `sprites` kind, the picture cap counted by picture, rich text's primitive (a paragraph's
+runs, lines and rotation, laid out by `rich_text.h`), and the incremental builder of 13.4. Tests,
+in `ariadne_canvas_geometry_test.cpp`: each new leaf's parse and its warnings; a paragraph's lines
+at three widths, matching a `text:`'s; a link hit by its run; a sprite hit by its index; a shape
+whose transform alone changed re-placed with no vertex built again (a counter); goldens for a sheet
+with `clip`, frames and `nearest`. `canvas_bench`, an executable that prints each case's work and
+time: 4096 still shapes, 2000 moved shapes, a 10,000-instance batch, a 1000-run paragraph.
+`fuzz_canvas_list` seeds the new leaves.
+
+**CV2 to CV6** as section 11, with these additions. CV2 reads the new leaves and keeps the clock
+and keys of 13.6. CV3 draws a shape's runs as cells. CV4 batches draws by picture, samples per
+draw, turns rotated texts, and records `canvas_bench` and a 2000-sprite frame time in ImGui and in
+the browser.
+
+**CV8, the chart widgets on the canvas** (needs CV2, CV3 and CV4; Q13, Q14). One PR a step: CV8a
+`plot:` and `chart:`, CV8b `heatmap:`, CV8c `tf_editor:`. Each moves the widget's drawing into
+its core's primitive builder and retires its ImGui file and backend call. Its present tests pass
+unchanged; its ImGui goldens are regenerated, before and after shown in the PR; its terminal form
+becomes the picture, its text form stays. CV8a supersedes CV7's first item.
+
+**CV9, rich text on every backend** (needs nothing; Q20). The four items of 13.3's first list.
+
+**CV10, a game** (needs CV1b, CV4 and CV5). An original example,
+`examples/ariadne/documents/canvas_sparks.ari`: a ship steered by the keys collects sparks and
+dodges debris, all of it drawn from one sheet as a `sprites` batch, using the clock and keys of
+13.6, over the whole window by `main_window: show: canvas`. It is measured at 60 frames a second in
+ImGui and the browser, in process and as a sandboxed copy within the gate's 2000 writes a frame,
+with the frame times and the reference machines in the PR. What the measurements show decides
+whether a faster path for `on_tick:` (Q17 (c)'s buffers, or vector verbs) is designed next.
 
 ---
 
