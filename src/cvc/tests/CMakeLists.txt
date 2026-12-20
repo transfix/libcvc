@@ -1333,6 +1333,13 @@ target_link_libraries(net_policy_test
     GTest::gtest
     GTest::gtest_main
 )
+# https://* against loopback https servers (local_https_server.h, OpenSSL's); without libssl those
+# cases are left out.
+find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  target_link_libraries(net_policy_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(net_policy_test PRIVATE CVC_NET_POLICY_HAVE_TLS=1)
+endif()
 
 if(TARGET ariadne_sandbox_process_test)
   # Its own main (gtest_main left out): run with --sh17-helper it is the tests' stand-in shell.

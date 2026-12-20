@@ -2,6 +2,9 @@
 // external network:
 //   - origins and the policy file: what parses, what is refused, and the errors;
 //   - sockets' origins (tcp, tcps, their wildcards) and the public addresses they may reach;
+//   - https://*: requests to any https origin, at public addresses only, each hop checked, and
+//     (with OpenSSL, CVC_NET_POLICY_HAVE_TLS) libcurl refusing a private address before it
+//     connects;
 //   - send(req, policy): a refused origin is never dispatched, and redirects are followed here,
 //     each hop checked (a fake transport for the rules, two localhost servers end to end);
 //   - start(req[, policy]): the same without blocking, on a transport that answers later (the
@@ -10,6 +13,9 @@
 //   - take_json_string / redact: the capture's JSON scan and the blanking.
 
 #include "local_http_server.h"
+#if CVC_NET_POLICY_HAVE_TLS
+#include "local_https_server.h" // https://* against loopback servers, through libcurl
+#endif
 
 #include <cstdlib>
 #include <cvc/core/app.h>
@@ -317,7 +323,7 @@ TEST(NetSocketOrigin, TcpAndTcpsAlwaysNameTheirPortAndHaveAWildcard) {
   EXPECT_TRUE(any->wildcard());
   EXPECT_EQ(any->str(), "tcps://*");
   EXPECT_FALSE(cvc::net::parse_origin_spec("tcp://*:411"));
-  EXPECT_FALSE(cvc::net::parse_origin_spec("https://*"));
+  EXPECT_FALSE(cvc::net::parse_origin_spec("http://*")); // https://* is a wildcard; http has none
   EXPECT_FALSE(cvc::net::parse_origin_spec("tcp://hub.example"));
 }
 
@@ -409,6 +415,184 @@ TEST(NetSocketPolicy, AWildcardReachesPublicAddressesAndAPrivateOneOnlyByItsOwnL
   EXPECT_FALSE(cvc::net::parse_net_policy("credential hub tcp://hub.example:411\n", bad, &why));
   EXPECT_NE(why.find("http(s) origins"), std::string::npos) << why;
 }
+
+// --- https://*: any public https server (#1994) -------------------------------------------------
+
+// A scripted transport that checks addresses as libcurl does: each request's address_refusal is
+// asked about `addresses` (what the URL's host resolves to here), and a request none of them
+// passes is not sent.
+class CheckingClient : public ScriptedClient {
+public:
+  std::vector<std::string> addresses{"93.184.215.14"};
+  bool checks_addresses() const override { return true; }
+  HttpResponse send(const HttpRequest &req) override {
+    if (req.address_refusal) {
+      std::string why;
+      for (const std::string &a : addresses)
+        if ((why = req.address_refusal(a)).empty())
+          return ScriptedClient::send(req);
+      HttpResponse r;
+      r.canonical_url = req.url;
+      r.error = "cvc::net: refused: " + why;
+      return r;
+    }
+    return ScriptedClient::send(req);
+  }
+};
+
+TEST(NetHttpsWildcard, ParsesAndKeepsCredentialsAndIssuersOffIt) {
+  const std::optional<Origin> any = cvc::net::parse_origin_spec("https://*");
+  ASSERT_TRUE(any);
+  EXPECT_TRUE(any->wildcard());
+  EXPECT_EQ(any->str(), "https://*");
+  std::string why;
+  EXPECT_FALSE(cvc::net::parse_origin_spec("http://*", &why)) << "there is no http://*";
+  EXPECT_FALSE(cvc::net::parse_origin_spec("https://*:8443"));
+  EXPECT_FALSE(cvc::net::parse_origin("https://*/x")) << "a URL is never the wildcard";
+  NetPolicy p;
+  ASSERT_TRUE(cvc::net::parse_net_policy("allow https://*\n", p, &why)) << why;
+  EXPECT_TRUE(p.allows_any_https());
+  EXPECT_FALSE(p.allows_url("https://any.example/")) << "allows_url stays exact";
+  NetPolicy bad;
+  EXPECT_FALSE(
+      cvc::net::parse_net_policy("allow https://*\ncredential tok https://*\n", bad, &why));
+  EXPECT_NE(why.find("never bound to a wildcard"), std::string::npos) << why;
+  EXPECT_FALSE(cvc::net::parse_net_policy("oidc https://id.example https://*\n", bad, &why));
+  // A browser host warns of the line, which admits nothing there.
+  EXPECT_NE(cvc::net::browser_policy_warning(p).find("no effect in a browser"), std::string::npos);
+  EXPECT_EQ(cvc::net::browser_policy_warning(NetPolicy{}), "");
+}
+
+TEST(NetHttpsWildcard, AdmitsAnyHttpsOriginForPublicAddressesOnly) {
+  NetPolicy p;
+  std::string why;
+  ASSERT_TRUE(cvc::net::parse_net_policy("allow https://*\n"
+                                         "allow https://hub.lan\n"
+                                         "allow https://192.168.1.5:8443\n",
+                                         p, &why))
+      << why;
+  bool public_only = false;
+  EXPECT_TRUE(p.allows_request("https://any.example/.well-known/x", &why, &public_only));
+  EXPECT_TRUE(public_only) << "only the wildcard admits it";
+  EXPECT_TRUE(p.allows_request("https://hub.lan/", &why, &public_only));
+  EXPECT_FALSE(public_only) << "a line naming a host keeps today's reach";
+  EXPECT_TRUE(p.allows_request("https://192.168.1.5:8443/", &why, &public_only));
+  EXPECT_FALSE(public_only);
+  why.clear();
+  EXPECT_FALSE(p.allows_request("http://any.example/", &why)) << "no http://*";
+  EXPECT_NE(why.find("not an origin this host allows"), std::string::npos) << why;
+
+  const Origin any = origin("https://any.example");
+  EXPECT_EQ(cvc::net::request_address_refusal(any, "93.184.215.14"), "");
+  for (const char *priv : {"127.0.0.1", "10.0.0.1", "192.168.1.5", "169.254.169.254", "::1"})
+    EXPECT_NE(cvc::net::request_address_refusal(any, priv).find("not a public address"),
+              std::string::npos)
+        << priv;
+  EXPECT_NE(cvc::net::request_address_refusal(any, "10.0.0.1").find("allow https://10.0.0.1)"),
+            std::string::npos)
+      << cvc::net::request_address_refusal(any, "10.0.0.1");
+  EXPECT_NE(cvc::net::request_address_refusal(origin("https://x.example:8443"), "::1")
+                .find("allow https://[::1]:8443)"),
+            std::string::npos);
+}
+
+TEST(NetHttpsWildcard, EachHopIsCheckedAndATransportThatCannotCheckIsRefused) {
+  NetPolicy p;
+  std::string why;
+  ASSERT_TRUE(
+      cvc::net::parse_net_policy("allow https://*\nallow https://named.example\n", p, &why));
+  CheckingClient c;
+  c.script = {{"https://named.example/a", redirect(302, "https://wild.example/b")},
+              {"https://wild.example/b", ok_body("found")}};
+  HttpRequest req;
+  req.url = "https://named.example/a";
+  HttpResponse r = cvc::net::send(c, req, p);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.body, "found");
+  ASSERT_EQ(c.sent.size(), 2u);
+  EXPECT_FALSE(c.sent[0].address_refusal) << "the named origin's request has no address check";
+  EXPECT_TRUE(c.sent[1].address_refusal) << "the hop the wildcard admits has one";
+
+  // The same hop to a name that resolves to a private address is refused there.
+  c.sent.clear();
+  c.addresses = {"10.0.0.1"};
+  r = cvc::net::send(c, req, p);
+  EXPECT_FALSE(r.ok);
+  EXPECT_NE(r.error.find("not a public address"), std::string::npos) << r.error;
+  EXPECT_EQ(c.sent.size(), 1u) << "the first went; the hop was refused at its addresses";
+
+  // A transport that does not check addresses gets no wildcard request at all.
+  ScriptedClient blind;
+  req.url = "https://wild.example/b";
+  r = cvc::net::send(blind, req, p);
+  EXPECT_FALSE(r.ok);
+  EXPECT_NE(r.error.find("cannot honour"), std::string::npos) << r.error;
+  EXPECT_TRUE(blind.sent.empty());
+}
+
+#if CVC_NET_POLICY_HAVE_TLS
+// Through libcurl, against https servers on loopback: their names and addresses are private, so
+// only lines naming 127.0.0.1 reach them, never the wildcard, at the first request or at a hop.
+TEST(NetHttpsWildcard, LibcurlRefusesAPrivateAddressBeforeConnecting) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc_test::LocalHttpsServer target(id,
+                                    [](const LocalHttpServer::Request &) -> LocalHttpServer::Reply {
+                                      return {200, {}, "hello"};
+                                    });
+  const std::string target_by_name = target.url("/x"); // https://localhost:PORT/x
+  const std::string target_by_address = "https://127.0.0.1:" + std::to_string(target.port()) + "/x";
+  cvc_test::LocalHttpsServer hop(id, [&](const LocalHttpServer::Request &) {
+    return LocalHttpServer::Reply{302, {"Location: " + target_by_name}, ""};
+  });
+  std::string err;
+  cvc::net::HttpClientOptions opts;
+  opts.ca_pem = id.ca_pem;
+  std::unique_ptr<cvc::net::HttpClient> client = cvc::net::make_http_client(opts, &err);
+  if (!client)
+    GTEST_SKIP() << err;
+  if (!client->checks_addresses())
+    GTEST_SKIP() << "this build's transport checks no addresses (the browser's)";
+  NetPolicy p;
+  ASSERT_TRUE(cvc::net::parse_net_policy(
+      "allow https://*\nallow https://127.0.0.1:" + std::to_string(hop.port()) + "\n", p, &err))
+      << err;
+  HttpRequest req;
+  for (const std::string &url :
+       {target_by_name, target_by_address,
+        std::string("https://10.0.0.1:" + std::to_string(target.port())) + "/x"}) {
+    req.url = url;
+    const HttpResponse r = cvc::net::send(*client, req, p);
+    EXPECT_FALSE(r.ok) << url;
+    EXPECT_EQ(r.status, 0) << url;
+    EXPECT_NE(r.error.find("not a public address"), std::string::npos) << url << ": " << r.error;
+  }
+  EXPECT_TRUE(target.requests().empty()) << "nothing reached the server";
+
+  // A private address its own line names is reached; its redirect to a name the wildcard alone
+  // admits is refused at the hop.
+  req.url = "https://127.0.0.1:" + std::to_string(hop.port()) + "/start";
+  HttpResponse r = cvc::net::send(*client, req, p);
+  EXPECT_FALSE(r.ok);
+  EXPECT_NE(r.error.find("https://localhost:" + std::to_string(target.port()) + " resolved to"),
+            std::string::npos)
+      << r.error;
+  EXPECT_NE(r.error.find("not a public address"), std::string::npos) << r.error;
+  EXPECT_EQ(hop.requests().size(), 1u);
+  EXPECT_TRUE(target.requests().empty());
+
+  // And the target by its own address's line: reached.
+  NetPolicy named;
+  ASSERT_TRUE(cvc::net::parse_net_policy(
+      "allow https://127.0.0.1:" + std::to_string(target.port()) + "\n", named, &err));
+  req.url = target_by_address;
+  r = cvc::net::send(*client, req, named);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.status, 200);
+  EXPECT_EQ(r.body, "hello");
+}
+#endif
 
 TEST(NetPolicy, DefaultAllowsNothing) {
   NetPolicy p;

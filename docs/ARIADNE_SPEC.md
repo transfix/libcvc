@@ -4631,6 +4631,11 @@ which a network host always has; the socket verbs (`net-connect` to `net-open?`,
 | `net-auth-clear` | none | true; drops every credential | sandbox-safe |
 | `open-url` | url | true when the user's browser opened it; false where there is none, and the host shows the URL | the origin allowed |
 
+- An http(s) URL's origin is allowed by its own `allow` line, or, for https, by `allow
+  https://*`, which reaches public addresses only: each address the host resolves to is checked
+  as the host connects there, at every redirect hop too, and a request with `auth` or
+  `capture_auth` needs the origin's own line. `net-allowed?` answers for the wildcard too. In a
+  browser the wildcard admits nothing.
 - `opts` for the http verbs: `query` (a dict), `headers` (a dict, or a list of `"Name: value"`),
   `body` (a string or bytes), `form` (a dict), `auth` (a credential's name), `capture_auth`.
   `body` and `form` together, an option of the wrong type, or `auth` with an `Authorization`

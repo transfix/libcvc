@@ -1522,13 +1522,14 @@ void register_net_verbs(const std::shared_ptr<se::environment> &env, const NetAc
     if (!is_live(access))
       throw std::runtime_error(std::string(verb) + ": the host has turned the network off");
   };
-  // (net-allowed? URL): whether a request to URL may be made here.
+  // (net-allowed? URL): whether a request to URL may be made here (through `allow https://*`
+  // too, which then reaches public addresses only).
   se::builtins::register_fn(env, "net-allowed?",
                             [access, live](std::span<const se::value_t> args) -> se::value_t {
                               live("net-allowed?");
                               const std::string url = arg_string(args, 0);
                               if (access.policy)
-                                return se::value_t(access.policy->allows_url(url));
+                                return se::value_t(access.policy->allows_request(url));
                               return se::value_t(cvc::net::parse_origin(url).has_value());
                             });
   if (!access.credentials)
@@ -2389,7 +2390,8 @@ void register_net_intrinsics(cvc::app &app, NetAccess base, NetAccessFor for_sco
             if (const std::string *u = std::get_if<std::string>(&args[0].v)) {
               const std::string scheme = parse_uri(*u).scheme;
               std::string why;
-              if ((scheme == "http" || scheme == "https") && !own_policy->allows_url(*u, &why)) {
+              if ((scheme == "http" || scheme == "https") &&
+                  !own_policy->allows_request(*u, &why)) {
                 UriResult refused;
                 refused.canonical = *u;
                 refused.error = "fetch: " + why;

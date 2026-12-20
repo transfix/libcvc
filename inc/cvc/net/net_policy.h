@@ -22,6 +22,7 @@
 //   allow http://127.0.0.1:8080
 //   allow tcp://hub.example:411                  # a socket may go to this host and port
 //   allow tcps://*                               # a TLS socket may go to any public address
+//   allow https://*                              # a request may go to any public https server
 //   credential txwtf https://tx.wtf https://api.tx.wtf   # where credential txwtf may be sent
 //   oidc https://id.example/realms/demo          # documents may sign in with this issuer only
 //   oidc https://accounts.example https://oauth2.example   # ... whose endpoints are also there
@@ -34,6 +35,14 @@
 // cannot lead it somewhere else: a wildcard or a line naming a host reaches public addresses only,
 // and a loopback, private, link-local, shared (CGNAT) or cloud-metadata address only through a line
 // that names that very address (allow tcp://192.168.1.5:411, allow tcp://[::1]:411).
+//
+// `allow https://*` does the same for requests: an https URL whose origin has no line of its own
+// may be fetched, but only from public addresses, checked by the transport on each address it
+// connects to, for the first request and each redirect hop (allows_request,
+// request_address_refusal). A line naming a host keeps reaching whatever it resolves to; a
+// credential is never bound to the wildcard, so a host's token never goes where only it reaches;
+// there is no http://*. In a browser, whose page cannot see the addresses, it admits nothing
+// (browser_policy_warning).
 //
 // Every origin a credential line names must also be allowed (by the file or by the host's own
 // flags); the host checks that when it puts the policy together. An oidc or oidc-client line
@@ -69,7 +78,7 @@ struct MediaRelay {
 
 struct Origin {
   std::string scheme; // "http", "https", or a socket's "tcp" or "tcps"
-  std::string host;   // lowercased; an IPv6 literal keeps its brackets; "*" a socket wildcard's
+  std::string host;   // lowercased; an IPv6 literal keeps its brackets; "*" a wildcard's
   int port = 0;       // always explicit: the scheme's default (80, 443) when the URL gave none;
                       // a socket's is its URL's (0 only for a wildcard)
 
@@ -87,7 +96,8 @@ std::optional<Origin> parse_origin(const std::string &url, std::string *error = 
 
 // An origin as a policy or a flag writes it: scheme://host[:port], with at most a trailing '/'.
 // A path is refused, so nobody reads an allow line as allowing only part of a site. A socket's
-// (tcp://host:port, tcps://host:port) needs its port; tcp://* and tcps://* are its wildcards.
+// (tcp://host:port, tcps://host:port) needs its port; tcp://*, tcps://* and https://* are the
+// wildcards (there is no http://*).
 std::optional<Origin> parse_origin_spec(const std::string &spec, std::string *error = nullptr);
 
 // The origin of a socket's URL, tcp://host:port or tcps://host:port, with at most a trailing '/'.
@@ -100,6 +110,10 @@ std::optional<Origin> parse_socket_url(const std::string &url, std::string *erro
 // reserved, nor any of those mapped into IPv6. False for what is not an address, and in a build
 // with no sockets (a browser's).
 bool public_address(const std::string &address);
+
+// Why a request to `o` that `allow https://*` alone admits may not reach `address`, one its host
+// resolved to: "" when it is public, else a sentence naming the allow line that would reach it.
+std::string request_address_refusal(const Origin &o, const std::string &address);
 
 // An OpenID Connect issuer the host lets documents sign in with (docs/ARIADNE.md §10.5).
 struct OidcIssuer {
@@ -117,6 +131,16 @@ public:
   // wrong otherwise.
   bool allows_url(const std::string &url, std::string *why = nullptr) const;
   const std::vector<Origin> &allowed() const { return allowed_; }
+
+  // A request to `url` (an http or https URL): whether it may be made, by its origin's own allow
+  // line, or, for an https URL, by `allow https://*`. Then `public_only` (when given) is true: it
+  // may reach public addresses only, and its transport checks each address it connects to
+  // (request_address_refusal). In a browser build the wildcard admits nothing. `why` says what is
+  // wrong. allows_url() is the exact check, for what is not such a request (a WebSocket, a link).
+  bool allows_request(const std::string &url, std::string *why = nullptr,
+                      bool *public_only = nullptr) const;
+  // Whether the policy holds `allow https://*`.
+  bool allows_any_https() const;
 
   // A socket (`o` a tcp or tcps origin): whether it may be tried at all, by its own allow line or
   // its scheme's wildcard; and whether it may then reach `address`, one its host resolved to (or
@@ -168,6 +192,10 @@ private:
 // errors (a file name).
 bool parse_net_policy(const std::string &text, NetPolicy &into, std::string *error = nullptr,
                       const std::string &source = "net policy");
+// What a browser host warns of in `policy` ("" nothing): `allow https://*`, which admits nothing
+// there.
+std::string browser_policy_warning(const NetPolicy &policy);
+
 // parse_net_policy over the file at `path`.
 bool load_net_policy_file(const std::string &path, NetPolicy &into, std::string *error = nullptr);
 

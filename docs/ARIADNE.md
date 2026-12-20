@@ -11226,7 +11226,7 @@ against a local test server. `ari snapshot` prints the programs' warnings after 
 | flag | what |
 |---|---|
 | `--net` | turn the network on (off by default); in a browser the page's own origin is allowed |
-| `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`); a socket's is `tcp://host:port` or `tcps://host:port`, or the wildcard `tcp://*` or `tcps://*` (§10.10) |
+| `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`); `https://*` allows any https origin at public addresses only (below); a socket's is `tcp://host:port` or `tcps://host:port`, or the wildcard `tcp://*` or `tcps://*` (§10.10) |
 | `--net-policy FILE` | read `allow`, `credential`, `user-links` and `media-relay` lines from `FILE` (repeatable; implies `--net`) |
 | `--credential-store S` | keep credentials across runs in `S` (implies `--net`; not in a browser) |
 | `--credential-env N=V` | credential `N` is the token in environment variable `V`, for this run (repeatable; a policy `credential` line must bind `N`; not in a browser) |
@@ -11413,7 +11413,32 @@ user-links allowlist                                 # the links a user types ke
 media-relay https://hub.example/media/ txwtf         # what a page can't read, through the hub
 ```
 
-Every origin a `credential` line names must also be allowed. A link the user types for the
+Every origin a `credential` line names must also be allowed.
+
+**Any public https server: `allow https://*`.** A document that reads a well-known file from any
+server of a kind (`https://<host>/.well-known/<name>`, the host from a public list or from the
+user) can't name each origin in advance. `allow https://*` (or `--net-allow 'https://*'`, or a
+grant) lets the http verbs and `fetch` request any https URL, but only from **public**
+addresses:
+- **The check is on each address** the URL's host resolves to, made as the host connects there,
+  for the first request and for each redirect hop. A public name that resolves to a loopback,
+  private, link-local, shared (CGNAT) or cloud-metadata address is refused (`ok` `#f`), and the
+  `error` names the line that would reach it.
+- **A line naming an origin keeps its own reach:** `allow https://hub.lan` reaches whatever
+  hub.lan resolves to, as before. A private address is reached through the wildcard never, but
+  through a line naming it, as `allow https://192.168.1.5:8443`.
+- **Not for credentials:** a `credential` line can't name `https://*`, and a request with `auth`
+  or `capture_auth` needs its origin's own line, so a host's token never goes where only the
+  wildcard reaches.
+- **Not for everything else:** WebSockets, `open-url`, the shell's links and a relay need their
+  origins' own lines.
+- **Only for https:** there is no `http://*`.
+- **The transport checks it,** as libcurl does natively, going direct, past any proxy. A
+  transport that can't check addresses gets no such request.
+- **In a browser,** whose page can't see the addresses, `https://*` admits nothing, and the host
+  says so on the page's console.
+
+A link the user types for the
 shell's main window (§5.31) is fetched past the allowlist, as an address bar's is, with no
 credential; `user-links allowlist` keeps it to the allowlist as everything else is, and
 `user-links any` says the default. A line saying `allowlist` holds over one saying `any`.

@@ -18,6 +18,14 @@
 #include <cstddef>
 #include <curl/curl.h>
 #include <memory>
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 #include <mutex>
 #include <string>
 #include <utility>
@@ -147,6 +155,38 @@ int xferinfo_cb(void *clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   }
 }
 
+// HttpRequest::address_refusal over libcurl: its open-socket callback, asked with each address
+// before a socket is made for it. A refused one gets no socket, so libcurl goes on to the host's
+// next address, and the transfer fails once none is left; `why` keeps the last refusal for the
+// reply. A refusal that throws refuses too.
+struct AddressCheck {
+  const HttpRequest *req = nullptr;
+  std::string why;
+};
+
+curl_socket_t open_checked(void *clientp, curlsocktype, struct curl_sockaddr *a) {
+  auto *check = static_cast<AddressCheck *>(clientp);
+  char text[INET6_ADDRSTRLEN] = {0};
+  const void *bytes = nullptr;
+  if (a->family == AF_INET)
+    bytes = &reinterpret_cast<const sockaddr_in *>(&a->addr)->sin_addr;
+  else if (a->family == AF_INET6)
+    bytes = &reinterpret_cast<const sockaddr_in6 *>(&a->addr)->sin6_addr;
+  std::string refused;
+  try {
+    refused = bytes && inet_ntop(a->family, bytes, text, sizeof text)
+                  ? check->req->address_refusal(text)
+                  : std::string("cvc::net: an address that is not IPv4 or IPv6");
+  } catch (...) {
+    refused = "cvc::net: the address check failed";
+  }
+  if (!refused.empty()) {
+    check->why = std::move(refused);
+    return CURL_SOCKET_BAD;
+  }
+  return ::socket(a->family, a->socktype, a->protocol);
+}
+
 HttpResponse cancelled_response(const HttpRequest &req) {
   HttpResponse resp;
   resp.canonical_url = req.url;
@@ -266,6 +306,16 @@ public:
     if (hdrs)
       curl_easy_setopt(h.get(), CURLOPT_HTTPHEADER, hdrs.get());
 
+    // The addresses it may reach (HttpRequest::address_refusal), asked as each socket is made. A
+    // proxy would be the address asked about instead of the host's, so such a request goes
+    // direct ("" turns off the environment's proxy too).
+    AddressCheck check{&req, {}};
+    if (req.address_refusal) {
+      curl_easy_setopt(h.get(), CURLOPT_OPENSOCKETFUNCTION, open_checked);
+      curl_easy_setopt(h.get(), CURLOPT_OPENSOCKETDATA, &check);
+      curl_easy_setopt(h.get(), CURLOPT_PROXY, "");
+    }
+
     const CURLcode rc = curl_easy_perform(h.get());
     long status = 0;
     curl_easy_getinfo(h.get(), CURLINFO_RESPONSE_CODE, &status);
@@ -279,12 +329,16 @@ public:
       return cancelled_response(req);
     if (rc != CURLE_OK) {
       resp.ok = false;
-      resp.error = std::string("cvc::net: ") + curl_easy_strerror(rc);
+      resp.error = !check.why.empty() && rc == CURLE_COULDNT_CONNECT
+                       ? "cvc::net: refused: " + check.why
+                       : std::string("cvc::net: ") + curl_easy_strerror(rc);
       return resp;
     }
     resp.ok = true;
     return resp;
   }
+
+  bool checks_addresses() const override { return true; }
 
 private:
   std::string ca_pem_;

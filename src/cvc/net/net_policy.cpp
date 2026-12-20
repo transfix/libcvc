@@ -99,7 +99,8 @@ std::optional<Origin> parse(const std::string &url, std::string *rest, std::stri
     return std::nullopt;
   }
   std::string host = authority, port;
-  if (authority == "*" && o.socket() && (kinds & kWildcard)) { // tcp://*: any public address
+  // tcp://*, tcps://* and https://*: any public address (http has none)
+  if (authority == "*" && (o.socket() || o.scheme == "https") && (kinds & kWildcard)) {
     o.host = "*";
     o.port = 0;
     return o;
@@ -169,7 +170,7 @@ std::string trimmed(const std::string &s) {
 
 std::string Origin::str() const {
   std::string s = scheme + "://" + host;
-  if (port != default_port(scheme))
+  if (!wildcard() && port != default_port(scheme))
     s += ":" + std::to_string(port);
   return s;
 }
@@ -287,6 +288,44 @@ namespace {
 bool same_address(const std::string &, const std::string &) { return false; }
 } // namespace
 #endif
+
+bool NetPolicy::allows_any_https() const { return allows(Origin{"https", "*", 0}); }
+
+bool NetPolicy::allows_request(const std::string &url, std::string *why, bool *public_only) const {
+  if (public_only)
+    *public_only = false;
+  const std::optional<Origin> o = parse_origin(url, why);
+  if (!o)
+    return false;
+  if (allows(*o))
+    return true;
+#if !defined(__EMSCRIPTEN__)
+  if (o->scheme == "https" && allows_any_https()) {
+    if (public_only)
+      *public_only = true;
+    return true;
+  }
+#endif
+  return fail(why, o->str() + " is not an origin this host allows");
+}
+
+std::string request_address_refusal(const Origin &o, const std::string &address) {
+  if (public_address(address))
+    return std::string();
+  const bool v6 = address.find(':') != std::string::npos;
+  const Origin line{o.scheme, v6 ? "[" + address + "]" : address, o.port};
+  return o.str() + " resolved to " + address +
+         ", which is not a public address: https://* reaches public addresses only, and this one "
+         "only an allow line naming it (allow " +
+         line.str() + ")";
+}
+
+std::string browser_policy_warning(const NetPolicy &policy) {
+  if (!policy.allows_any_https())
+    return std::string();
+  return "allow https://* has no effect in a browser, whose page cannot see the addresses a name "
+         "resolves to: name each origin it may reach";
+}
 
 bool NetPolicy::allows_socket(const Origin &o) const {
   if (!o.socket() || o.wildcard())
@@ -431,6 +470,9 @@ bool parse_net_policy(const std::string &text, NetPolicy &into, std::string *err
           return fail(error, where + why);
         if (o->socket())
           return fail(error, where + "a credential is bound to http(s) origins, not " + w[i]);
+        if (o->wildcard())
+          return fail(error, where + "a credential is never bound to a wildcard (" + w[i] +
+                                 "): name each origin it may go to");
         into.bind_credential(w[1], *o);
       }
     } else if (w[0] == "oidc") {
@@ -441,7 +483,7 @@ bool parse_net_policy(const std::string &text, NetPolicy &into, std::string *err
         const std::optional<Origin> o = parse_origin_spec(w[i], &why);
         if (!o)
           return fail(error, where + why);
-        if (o->socket())
+        if (o->socket() || o->wildcard())
           return fail(error, where + "an issuer's endpoints are http(s) origins, not " + w[i]);
         origins.push_back(*o);
       }
