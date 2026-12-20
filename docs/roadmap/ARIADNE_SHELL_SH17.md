@@ -3124,7 +3124,9 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
 - **The profile.** At its warm-up's end the process calls `sandbox_init` with a profile of its
   own, `(deny default)` allowing only signals to itself, its own process's information and
   sysctl reads (the CPU count, the page size). Files, the network, processes, Mach services and
-  IOKit are refused. The descriptors it has, the pipe among them, keep working: the sandbox
+  IOKit are refused. Other processes' information too: `(deny default)` leaves `process-info*`
+  allowed, so the profile denies it and allows it back for the process itself, as WebKit's and
+  Chromium's profiles do. The descriptors it has, the pipe among them, keep working: the sandbox
   checks a file when it is opened. Where that profile were refused, the process applies the named
   `kSBXProfilePureComputation` (4.7's least) and says so on its log. Then it sends `Hello`.
 - **The shell's check**, at `Hello`: `sandbox_check` (libsandbox's, which Chromium and WebKit
@@ -3159,9 +3161,9 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
 
 **Tests** (`ariadne_sandbox_confine_test`, on the macOS CI legs: package-macos, which runs on
 pushes to master and `ci/full/**`). SH17e-1's run there now: the process is confined; the probes
-are refused confined and allowed in the control; `MemoryPastItsCapStopsItOutOfMemory` gives
-*killed: out of memory (past its*; a process that keeps its warm-up (`--test-keep-token`, no
-profile) fails the check. And:
+are refused confined, all but `exec_memory` (below), and allowed in the control;
+`MemoryPastItsCapStopsItOutOfMemory` gives *killed: out of memory (past its*; a process that keeps
+its warm-up (`--test-keep-token`, no profile) fails the check. And:
 
 - `WhatAShellThatIsGoneLeftRunningIsKilledAtTheNextStart`: a launcher's record names its child.
   A record named for this test's pid with another start time (a shell that is gone, its pid given
@@ -3171,10 +3173,19 @@ profile) fails the check. And:
 
 The other sandbox suites run confined on macOS as they are.
 
-**Not yet seen.** There is no Mac here: this part is checked syntax-only, by clang against stub
-SDK headers, and by CI's macOS legs. Those legs' probes will show whether the sandbox refuses an
-unsigned process `MAP_JIT` (its `dynamic-code-generation`) and written pages made executable;
-4.7's hardened runtime without the JIT entitlement refuses both in a signed build.
+**What CI's macOS legs showed** (there is no Mac here: this part is checked by clang against stub
+SDK headers, and by those legs). Their first run, 2026-12-20, refused the confined process its
+files, writes, sockets, processes and the pasteboard, but not two things:
+
+- `open_process` read the shell's task information: `(deny default)` does not cover
+  `process-info*` (WebKit's profiles say so too). The profile now denies it (above); that is not
+  yet seen on CI.
+- `exec_memory` mapped `MAP_JIT` memory to write and run. macOS's sandbox does not govern memory to
+  run for a process without the hardened runtime; Alex Gaynor found in 2018 that even an explicit
+  `(deny dynamic-code-generation)` leaves written pages made executable running, and Apple said
+  that was expected. 4.7's hardened runtime without the JIT entitlement refuses it, with the
+  signing left for later. Until then the test says what the probe got on macOS and does not check
+  it.
 
 **Left for later.**
 

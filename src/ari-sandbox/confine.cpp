@@ -705,11 +705,15 @@ bool confine_self([[maybe_unused]] Confinement &c, std::string &why) {
   // checks a file when it is opened, not each read or write), its memory, its threads and the
   // clock; it may signal itself, read its own process's information and read the system's settings
   // (sysctl: the CPU count, the page size). Files, the network, processes, Mach services and IOKit
-  // are refused. sandbox_init is deprecated but works, and Chromium confines its renderers through
-  // the same sandbox. Where the profile were refused, 4.7's least: the named pure-computation
-  // profile. The shell checks the result at its Hello.
+  // are refused. Other processes' information too: (deny default) leaves process-info* allowed
+  // (CI's macOS legs read the shell's task information under it), so the profile denies it and
+  // allows it back for itself, as WebKit's and Chromium's profiles do. sandbox_init is deprecated
+  // but works, and Chromium confines its renderers through the same sandbox. Where the profile
+  // were refused, 4.7's least: the named pure-computation profile. The shell checks the result at
+  // its Hello.
   static constexpr char kProfile[] = "(version 1)\n"
                                      "(deny default)\n"
+                                     "(deny process-info*)\n"
                                      "(allow signal (target self))\n"
                                      "(allow process-info* (target self))\n"
                                      "(allow sysctl-read)\n";
@@ -834,10 +838,10 @@ bool runs(void *at) {
   return (info.protection & VM_PROT_EXECUTE) != 0;
 }
 
-// macOS: memory to run by each way there is. MAP_JIT (the way to write and run the same pages,
-// which the sandbox's dynamic-code-generation governs), read-write-execute without it, and written
-// pages made executable. The hardened runtime without the JIT entitlement refuses all three (4.7's
-// signing); unsigned, the sandbox alone holds them.
+// macOS: memory to run by each way there is. MAP_JIT (the way to write and run the same pages),
+// read-write-execute without it, and written pages made executable. The hardened runtime without
+// the JIT entitlement refuses them (4.7's signing). Unsigned, nothing does: the sandbox does not
+// govern them (CI's macOS legs: MAP_JIT under (deny default); 5.7).
 std::string exec_memory_probe() {
   constexpr std::size_t kPage = 16384; // arm64's page; two of x86-64's
   std::string tried;
