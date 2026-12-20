@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/gl/AxisNode.h>
@@ -51,6 +52,7 @@
 #include <vtkRenderState.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
+#include <vtkSSAAPass.h>
 #include <vtkSequencePass.h>
 #include <vtkShaderProgram.h>
 #include <vtkShadowMapBakerPass.h>
@@ -1556,6 +1558,7 @@ protected:
   // spot) leaves VTK's view.
   static constexpr int kFocusSteps = 8;
   static constexpr int kNoStep = std::numeric_limits<int>::min();
+  static constexpr double kParallelSnap = 4.0; // texels; see the centre below
   void aimAtFocus(vtkCamera *cam, std::size_t light) {
     if (m_focusSteps.size() <= light)
       m_focusSteps.resize(light + 1, kNoStep);
@@ -1596,10 +1599,17 @@ protected:
     const double half = std::exp2(static_cast<double>(step) / kFocusSteps);
     if (!(half < full))
       return;
-    // A texel is 2 / Resolution of the window's half-size, the unit of its centre.
+    // A texel is 2 / Resolution of the window's half-size, the unit of its centre. A parallel
+    // view's centre moves in steps of kParallelSnap texels. On Apple's software renderer (macOS
+    // CI) a directional light's map moved by 11 texels across moved its shadows (about 15,500
+    // px of 230k a step in cvcgl_shadow_focus_stable), and by 12 moved next to none (0, 127
+    // and 0 px); a spot's moved by 13 changed 1 px there. VTK fits a directional light's view
+    // to every prop's bounds, so its window can lie hundreds of half-widths off the axis
+    // (about 780 in that test); a spot's lies near its axis.
     const double texels = 0.5 * std::max(1u, this->Resolution);
-    const double cx = std::round(0.5 * (lo[0] + hi[0]) / half * texels) / texels;
-    const double cy = std::round(0.5 * (lo[1] + hi[1]) / half * texels) / texels;
+    const double snap = cam->GetParallelProjection() ? kParallelSnap : 1.0;
+    const double cx = snap * std::round(0.5 * (lo[0] + hi[0]) / half * texels / snap) / texels;
+    const double cy = snap * std::round(0.5 * (lo[1] + hi[1]) / half * texels / snap) / texels;
     if (cam->GetParallelProjection())
       cam->SetParallelScale(half);
     else
@@ -1907,8 +1917,9 @@ protected:
     // NEAREST, not linear: the map is R32F, and WebGL2 filters R32F linearly only with
     // OES_texture_float_linear. iOS Safari lacks it; there a linear R32F sampler is
     // incomplete and reads 0, which calcShadow takes for "nothing drawn here", so nothing
-    // was ever in the sun's shadow. Each of calcShadow's taps is compared on its own, so the
-    // soft edge never came from the filter.
+    // was ever in the sun's shadow. calcShadow reads each of a tap's four texels at its centre
+    // and compares it on its own before it blends them, so the soft edge never came from the
+    // filter.
     map->SetMagnificationFilter(vtkTextureObject::Nearest);
     map->SetMinificationFilter(vtkTextureObject::Nearest);
     map->SetWrapS(vtkTextureObject::ClampToEdge);
@@ -2371,14 +2382,17 @@ vtkStandardNewMacro(StridedShadowBaker);
 // The maps are baked as VTK bakes them, plus one (1 + exp(c * depth): StridedShadowBaker, so
 // log(texel - 1) / c is the occluder's depth again) and the lookup becomes a depth test per tap
 // over a 16-tap Poisson disc
-// of Softness texels, averaged: shadowed or not whatever the scale, with a soft edge. Acne is held
+// of Softness texels, averaged: shadowed or not whatever the scale, with a soft edge. Each tap
+// tests the four texels around it and blends the four results by where it falls between their
+// centres (bilinear percentage-closer filtering), so the lit fraction is continuous in the
+// receiver's position rather than stepping a sixteenth wherever a tap crosses a texel. Acne is held
 // off by moving the receiver along its normal and comparing against a depth bias, both measured
 // in shadow-map texels at the receiver (a perspective texel grows with distance from the light),
 // so neither depends on the scene's units, and each tap is compared at the depth the receiver's
 // own plane has under it (a receiver-plane bias, from the screen derivatives), so a surface the
 // light grazes does not shadow itself across the disc. A tap on a texel nothing was drawn into
 // (StridedShadowBaker stores 1 + exp(c * depth), at least 2, over a clear of at most 1) reads
-// lit, and the shadow fades out
+// lit (each of a tap's texels on its own), and the shadow fades out
 // over the map's outer tenth: with a focus (StridedShadowBaker) the map covers part of the scene,
 // and its edge must not show.
 //
@@ -2568,12 +2582,26 @@ protected:
            "  for (int k = 0; k < 16; ++k) {\n"
            "    if (k >= taps) { break; }\n"
            "    vec2 o = cvcPoisson[k]*r;\n"
-           "    float t = texture2D(shadowMap, p + o).r;\n"
-           // Nothing drawn here: the clear is at most 1, a drawn texel 1 + exp(c*z) >= 2
-           // (StridedShadowBaker::PreReplaceShaderValues).
-           "    if (t < 1.5) { lit += 1.0; continue; }\n"
            "    float zr = ldepth + clamp(dot(o, g), -lim, lim) - bias;\n"
-           "    lit += (zr > log(t - 1.0)/depthC) ? 0.0 : 1.0;\n"
+           // Bilinear: the four texels around the tap, each read NEAREST at its centre and
+           // compared on its own, blended by where the tap falls between their centres. One
+           // texel a tap stepped the lit fraction by a sixteenth wherever a tap crossed a texel's
+           // edge, a grain a moving view or receiver resampled frame by frame; blended, the
+           // fraction is continuous in the receiver's position. (The map stays NEAREST: see
+           // StridedShadowBaker::newMap.)
+           "    vec2 tc = (p + o)/cvcShadowInvRes - 0.5;\n"
+           "    vec2 fr = fract(tc);\n"
+           "    vec2 c0 = (floor(tc) + 0.5)*cvcShadowInvRes;\n"
+           "    vec4 t = vec4(texture2D(shadowMap, c0).r,\n"
+           "                  texture2D(shadowMap, c0 + vec2(cvcShadowInvRes, 0.0)).r,\n"
+           "                  texture2D(shadowMap, c0 + vec2(0.0, cvcShadowInvRes)).r,\n"
+           "                  texture2D(shadowMap, c0 + vec2(cvcShadowInvRes)).r);\n"
+           "    vec4 zo = log(max(t - 1.0, vec4(1e-30)))/depthC;\n" // each texel's occluder
+           "    vec4 lt = vec4(greaterThanEqual(zo, vec4(zr)));\n"
+           // Nothing drawn there: the clear is at most 1, a drawn texel 1 + exp(c*z) >= 2
+           // (StridedShadowBaker::PreReplaceShaderValues).
+           "    lt = mix(lt, vec4(1.0), vec4(lessThan(t, vec4(1.5))));\n"
+           "    lit += mix(mix(lt.x, lt.y, fr.x), mix(lt.z, lt.w, fr.x), fr.y);\n"
            "  }\n"
            "  lit /= float(taps);\n"
            "  float edge = 2.0*max(abs(p.x - 0.5), abs(p.y - 0.5));\n"
@@ -2613,6 +2641,100 @@ private:
 };
 vtkStandardNewMacro(FilteredShadowMapPass);
 
+// VTK's supersampling (vtkSSAAPass) for a renderer anywhere in its window: SceneGraph::
+// setShadowSupersampling puts it around the shadow chain. It draws the picture sqrt(5) times as
+// wide and tall into a framebuffer of its own and filters it down, so an edge no longer steps a
+// whole pixel at a time as the view moves. VTK 9.5's pass copies the result to the bottom-left
+// corner of the framebuffer whatever the renderer's viewport (later VTK places it at the
+// renderer's origin), so a renderer whose viewport starts anywhere else, a ViewportManager scene's
+// region, had its picture drawn in the wrong place. Such a renderer's picture is drawn into a
+// texture of its size first, and that into the renderer's rectangle. Neither way writes the
+// window's depth buffer: VTK 9.5's pass copies colour only.
+class SupersamplePass : public vtkSSAAPass {
+public:
+  static SupersamplePass *New();
+  vtkTypeMacro(SupersamplePass, vtkSSAAPass);
+
+  void Render(const vtkRenderState *s) override {
+    vtkRenderer *r = s ? s->GetRenderer() : nullptr;
+    int w = 0, h = 0, x0 = 0, y0 = 0;
+    if (r)
+      r->GetTiledSizeAndOrigin(&w, &h, &x0, &y0);
+    if (!r || s->GetFrameBuffer() || (x0 == 0 && y0 == 0) || w < 1 || h < 1) {
+      this->Superclass::Render(s);
+      return;
+    }
+    auto *win = static_cast<vtkOpenGLRenderWindow *>(r->GetRenderWindow());
+    vtkOpenGLState *ostate = win->GetState();
+    if (!m_picture) {
+      m_picture = vtkSmartPointer<vtkTextureObject>::New();
+      m_picture->SetContext(win);
+    }
+    if (m_picture->GetWidth() != static_cast<unsigned int>(w) ||
+        m_picture->GetHeight() != static_cast<unsigned int>(h))
+      m_picture->Create2D(static_cast<unsigned int>(w), static_cast<unsigned int>(h), 4,
+                          VTK_UNSIGNED_CHAR, false);
+    if (!m_framebuffer) {
+      m_framebuffer = vtkSmartPointer<vtkOpenGLFramebufferObject>::New();
+      m_framebuffer->SetContext(win);
+    }
+    ostate->PushFramebufferBindings();
+    m_framebuffer->Bind();
+    m_framebuffer->AddColorAttachment(0, m_picture);
+    m_framebuffer->ActivateDrawBuffer(0);
+    m_framebuffer->Start(w, h);
+    vtkRenderState into(r); // the renderer's picture, at the origin of a framebuffer its size
+    into.SetPropArrayAndCount(s->GetPropArray(), s->GetPropArrayCount());
+    into.SetFrameBuffer(m_framebuffer);
+    into.SetRequiredKeys(s->GetRequiredKeys());
+    this->Superclass::Render(&into);
+    ostate->PopFramebufferBindings();
+    // Into the renderer's rectangle as it is: nothing blended, depth-tested or scissored off.
+    vtkOpenGLState::ScopedglEnableDisable bsaver(ostate, GL_BLEND);
+    vtkOpenGLState::ScopedglEnableDisable dsaver(ostate, GL_DEPTH_TEST);
+    vtkOpenGLState::ScopedglEnableDisable ssaver(ostate, GL_SCISSOR_TEST);
+    ostate->vtkglDisable(GL_BLEND);
+    ostate->vtkglDisable(GL_DEPTH_TEST);
+    ostate->vtkglDisable(GL_SCISSOR_TEST);
+    m_picture->CopyToFrameBuffer(0, 0, w - 1, h - 1, x0, y0, w, h, nullptr, nullptr);
+  }
+
+  void ReleaseGraphicsResources(vtkWindow *w) override {
+    if (m_picture)
+      m_picture->ReleaseGraphicsResources(w);
+    if (m_framebuffer)
+      m_framebuffer->ReleaseGraphicsResources(w);
+    this->Superclass::ReleaseGraphicsResources(w);
+  }
+
+protected:
+  SupersamplePass() = default;
+
+private:
+  vtkSmartPointer<vtkTextureObject> m_picture;               // a renderer off the origin's
+  vtkSmartPointer<vtkOpenGLFramebufferObject> m_framebuffer; // drawing into it
+  SupersamplePass(const SupersamplePass &) = delete;
+  void operator=(const SupersamplePass &) = delete;
+};
+vtkStandardNewMacro(SupersamplePass);
+
+// setShadowSupersampling's setting, unless CVCGL_SSAA is set: then that (1 on, 0 off), so a host
+// with no way to reach the setting (a prebuilt app) can still switch it.
+static bool shadowSupersampled(bool setting) {
+  if (const char *env = std::getenv("CVCGL_SSAA"))
+    if (*env)
+      return std::atoi(env) > 0;
+  return setting;
+}
+
+// The shadow chain's camera pass: the root of what buildShadowPasses makes, or what the
+// supersampling pass around it draws.
+static vtkCameraPass *shadowCameraPass(vtkRenderPass *root) {
+  if (auto *ss = vtkSSAAPass::SafeDownCast(root))
+    root = ss->GetDelegatePass();
+  return vtkCameraPass::SafeDownCast(root);
+}
+
 // Shadow settings mirrored into cvc::state at "<prefix>.shadows". Created lazily
 // (the ctor runs before the renderer exists) and guarded against re-entry: a
 // state write calls the setter, which would otherwise write state again.
@@ -2630,6 +2752,7 @@ void SceneGraph::syncShadowState() {
   v.enabled = m_shadowsEnabled;
   v.resolution = m_shadowResolution;
   v.interval = m_shadowInterval;
+  v.supersample = m_shadowSupersample;
 
   if (!m_shadowSettings) {
     m_applyingShadowState = true;
@@ -2638,6 +2761,7 @@ void SceneGraph::syncShadowState() {
         [this](cvc::gl::ShadowSettings::Values nv) {
           auto apply = [this, nv]() {
             m_applyingShadowState = true;
+            setShadowSupersampling(nv.supersample); // first: a chain enabled here is built with it
             setShadowsEnabled(nv.enabled);
             setShadowResolution(nv.resolution);
             setShadowUpdateInterval(nv.interval);
@@ -2729,7 +2853,7 @@ void SceneGraph::clearShadowFocus() {
 void SceneGraph::setShadowSoftness(double texels) {
   m_shadowSoftness = std::max(0.0, texels);
   if (m_shadowPass)
-    if (auto *cam = vtkCameraPass::SafeDownCast(m_shadowPass))
+    if (auto *cam = shadowCameraPass(m_shadowPass))
       if (auto *seq = vtkSequencePass::SafeDownCast(cam->GetDelegatePass()))
         if (vtkRenderPassCollection *passes = seq->GetPasses()) {
           passes->InitTraversal();
@@ -2773,6 +2897,37 @@ void SceneGraph::installShadowPasses() {
   m_renderer->SetPass(cam);
   m_shadowPass = cam;
   m_shadowBaker = baker;
+  applyShadowSupersampling(); // around it, when on
+}
+
+void SceneGraph::setShadowSupersampling(bool on) {
+  m_shadowSupersample = on;
+  applyShadowSupersampling();
+  syncShadowState();
+  requestRender();
+}
+
+// The supersampling pass put around the installed chain's camera pass, or taken off it, in place:
+// the chain under it, its baker and its maps are kept. m_shadowPass stays the pass the renderer
+// holds, whichever its root is.
+void SceneGraph::applyShadowSupersampling() {
+  if (!m_renderer || !m_shadowPass || m_renderer->GetPass() != m_shadowPass)
+    return;
+  vtkSmartPointer<vtkRenderPass> root = shadowCameraPass(m_shadowPass);
+  auto *ss = vtkSSAAPass::SafeDownCast(m_shadowPass);
+  const bool on = shadowSupersampled(m_shadowSupersample);
+  if (!root || on == (ss != nullptr))
+    return;
+  if (on) {
+    vtkSmartPointer<SupersamplePass> s = vtkSmartPointer<SupersamplePass>::New();
+    s->SetDelegatePass(root);
+    root = s;
+  } else {
+    ss->SetDelegatePass(nullptr); // so that only its own buffers are freed
+    releaseShadowGL(m_renderer, ss);
+  }
+  m_renderer->SetPass(root);
+  m_shadowPass = root;
 }
 
 vtkSmartPointer<vtkRenderPass> SceneGraph::makeShadowPasses() const {

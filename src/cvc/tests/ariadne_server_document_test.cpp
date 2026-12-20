@@ -326,6 +326,65 @@ TEST(ServerDocumentTest, QuitAsksTheRelayToStop) {
   EXPECT_EQ(doc.exit_code(), 3);
 }
 
+// A failed init: is one of the load's warnings, not an error: the relay serves the rest. The
+// runtime says so apart (AppRuntime::init_failed), for arisrvx check, which fails on it (ACV-9).
+TEST(ServerDocumentTest, AFailedInitIsAWarningTheHostCanAskAbout) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string bad = dir.write("bad.ari", "meta: { name: bad init, min_libcvc: 3.7.5 }\n"
+                                               "init: (assert (= 1 2) \"no seed\")\n");
+  const std::string good = dir.write("good.ari", "meta: { name: good init, min_libcvc: 3.7.5 }\n"
+                                                 "init: (state-set \"own.seeded\" 1)\n");
+  cvc::app app;
+  ari::ServerDocument doc(app, kRoom);
+  EXPECT_FALSE(doc.runtime().init_failed()) << "nothing loaded yet";
+  ASSERT_EQ(doc.read(bad), "");
+  const std::vector<std::string> warnings = doc.load(bad);
+  EXPECT_TRUE(std::any_of(warnings.begin(), warnings.end(), [](const std::string &w) {
+    return w.find("init: script failed: AssertionError: assertion failed: no seed") !=
+           std::string::npos;
+  })) << ::testing::PrintToString(warnings);
+  EXPECT_TRUE(doc.runtime().init_failed());
+  EXPECT_TRUE(doc.load(good).empty());
+  EXPECT_FALSE(doc.runtime().init_failed()) << "the last load's, not an earlier one's";
+}
+
+// A relay never runs a document's tests: block (its tests run in a client, ari test --relay), so
+// it does not check what they call: 4.0.19 logged a line at start for each room verb they called,
+// which a relay has none of (cyprty's room rules, ACV-9). A run that runs them (set_test_run, as
+// ari test's DocumentTest does) still checks.
+TEST(ServerDocumentTest, TheRelayDoesNotCheckTheCallsOfTestsItNeverRuns) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("rules.ari", "meta: { name: rules, min_libcvc: 3.7.5 }\n"
+                                                  "init: (state-set \"own.up\" 1)\n"
+                                                  "tests:\n"
+                                                  "  joins: |\n"
+                                                  "    (room-join \"\" \"r\" (dict))\n"
+                                                  "  picks: (room-set-archetype nil \"g1\")\n");
+  const auto calls = [](const std::vector<std::string> &warnings) {
+    return std::count_if(warnings.begin(), warnings.end(), [](const std::string &w) {
+      return w.find("which this host does not provide") != std::string::npos;
+    });
+  };
+  {
+    cvc::app app;
+    ari::ServerDocument doc(app, kRoom);
+    ASSERT_EQ(doc.read(path), "");
+    const std::vector<std::string> warnings = doc.load(path);
+    EXPECT_EQ(calls(warnings), 0) << ::testing::PrintToString(warnings);
+    EXPECT_EQ(doc.runtime().tests().size(), 2u) << "the block is still read";
+  }
+  cvc::app app;
+  ari::set_test_run(app, true);
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  const std::vector<std::string> warnings = doc.load(path);
+  EXPECT_EQ(calls(warnings), 2) << ::testing::PrintToString(warnings);
+}
+
 // The relay publishes a document's scene as the room's world (WD1) from the copy read() keeps,
 // and the load runs that world headless (ARIADNE_WORLDS.md §14): its physics world and bodies,
 // and its vehicles (the ones it starts with, and more on request), driven by nav@1 on the world

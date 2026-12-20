@@ -521,7 +521,9 @@ TEST(AriadneDocCoverage, WalkerAndLoaderAgreeOnEveryDocument) {
 // The printer (printer.h, the state-exec-lang workstream's T1-3) writes every DSL text in the
 // repository's documents so that it reads back as it was, as s-expressions and as clew: each DSL
 // scalar census_file lists, and each document's functions, init: and resident handlers, and
-// tests. A scalar that starts with `(` but isn't DSL (a label) is skipped.
+// tests. A scalar that starts with `(` but isn't DSL (a label) is skipped. The converter that
+// keeps comments (T1-5, convert_source) turns each text into clew and back; it checks each result
+// reads back with the same forms and comments, and the clew converted back is unchanged.
 TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
   SKIP_WITHOUT_YAML();
   const std::vector<fs::path> docs = repo_documents();
@@ -531,7 +533,7 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
   for (cvc::app *a : {&walker, &loader})
     register_cvc_uri_handler(*a, {components});
 
-  std::size_t texts = 0, failures = 0;
+  std::size_t texts = 0, failures = 0, with_comments = 0;
   const auto check = [&](const std::string &where, const std::string &text) {
     std::vector<se::value_t> forms;
     try {
@@ -566,6 +568,25 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
                       << text << "\n--- written\n"
                       << written;
     }
+    std::string clew;
+    try {
+      se::print_options to_clew, to_sexp;
+      to_clew.dialect = se::text_dialect::clew;
+      clew = se::convert_source(text, se::text_dialect::sexp, to_clew);
+      const std::string sexp = se::convert_source(clew, se::text_dialect::clew, to_sexp);
+      if (se::convert_source(sexp, se::text_dialect::sexp, to_clew) != clew && ++failures <= 10)
+        ADD_FAILURE() << where
+                      << ": converted to clew and back, it converts differently\n--- text\n"
+                      << text << "\n--- clew\n"
+                      << clew << "\n--- sexp\n"
+                      << sexp;
+    } catch (const std::exception &e) {
+      if (++failures <= 10)
+        ADD_FAILURE() << where << ": converting: " << e.what() << "\n--- text\n"
+                      << text << "\n--- clew\n"
+                      << clew;
+    }
+    with_comments += text.find(';') != std::string::npos;
   };
   for (const fs::path &p : docs) {
     const doc_census c = census_file(walker, p.string());
@@ -590,7 +611,8 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
   }
   EXPECT_EQ(failures, 0u);
   EXPECT_GT(texts, 1000u);
-  std::cout << texts << " DSL texts written both ways and read back\n";
+  std::cout << texts << " DSL texts written both ways and read back, and converted ("
+            << with_comments << " with a ';')\n";
 }
 
 // -- ACV-5: the runtime layer, its shard and the report ---------------------------------------
@@ -1045,6 +1067,67 @@ TEST(AriadneDocCoverage, ReportGivesEachTestItsOwnRecord) {
                       "end_of_record\n");
   EXPECT_NE(rep.summary.find("Tests: 1, each its own lcov test (TN:)."), std::string::npos)
       << rep.summary;
+}
+
+// A program may open with `;` comment lines: it is still a program, listed where its text starts
+// and credited with its own runs. 4.0.19's census left such a program out, so its runs counted for
+// no program (found by the ACV-9 document tests in GRL-SNAM, grl-snam-dbg and cyprty).
+TEST(AriadneDocCoverage, AProgramThatOpensWithACommentIsAProgram) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv9_comment_first");
+  fs::create_directories(dir);
+  write_text(dir / "doc.ari", "meta: { min_libcvc: \"0.0.0\" }\n"
+                              "init: |\n"
+                              "  ; seed it\n"
+                              "  (state-set \"a\" 1)\n"
+                              "tests:\n"
+                              "  plain: |\n"
+                              "    (state-set \"t\" 1)\n"
+                              "  comment_first: |\n"
+                              "    ; the same form, after a comment\n"
+                              "    (state-set \"t\" 1)\n");
+  {
+    cvc::app walker;
+    const doc_census c = census_file(walker, (dir / "doc.ari").string());
+    ASSERT_TRUE(c.error.empty()) << c.error;
+    EXPECT_TRUE(c.unplaced.empty()) << joined(c.unplaced);
+    std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> at; // key path -> text start
+    for (const doc_scalar &s : c.scalars)
+      at[s.key_path] = {s.origin.line, s.origin.column};
+    EXPECT_EQ(at.count("tests.plain"), 1u);
+    EXPECT_EQ(at["init"], std::make_pair(3u, 3u));
+    EXPECT_EQ(at["tests.comment_first"], std::make_pair(9u, 5u));
+  }
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("gate docs *.ari\n", cb));
+  se::coverage_sum sum;
+  {
+    cvc::app app;
+    coverage_tables &cov = enable_exec_coverage(app);
+    const LoadResult r = load_file(app, (dir / "doc.ari").string());
+    ASSERT_TRUE(r.ok) << r.error;
+    ASSERT_EQ(r.tests.size(), 2u);
+    // Each program counted by its own text, as the runtime does (run_init's cov_text, run_program).
+    for (const std::string *text : {&r.init_script, &r.tests[1].second, &r.tests[1].second}) {
+      cov.doc.program_started(*text);
+      cov.doc.program_ended(*text, program_end::ok);
+    }
+    EXPECT_EQ(cov.doc.anonymous(), 0u) << "every program is written somewhere";
+    sum.add(cov.shard());
+  }
+  cvc::app app;
+  report_options o;
+  o.root = dir.string();
+  o.test_name = "t";
+  const coverage_report_result rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 1u) << rep.summary;
+  EXPECT_EQ(rep.files[0].programs, 3u);
+  EXPECT_EQ(rep.files[0].programs_run, 2u);
+  EXPECT_NE(rep.lcov.find("FN:3,init\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:1,init\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:0,tests.plain\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:9,tests.comment_first\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:2,tests.comment_first\n"), std::string::npos) << rep.lcov;
 }
 
 // The loader records weakly canonical paths, so a root named another way (through a link, or by

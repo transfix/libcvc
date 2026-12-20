@@ -21,6 +21,7 @@
 #include <exception>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 #endif
 
@@ -65,6 +66,13 @@ struct batch_control {
   std::atomic<std::uint64_t> host_waits{0};
   double beat = 0.05;
   double look_cap = 1.0;
+};
+#endif
+
+#ifndef SWIG
+// Exec.run's dialect is neither "sexp" nor "clew": ValueError in Python.
+struct bad_dialect : std::invalid_argument {
+  using std::invalid_argument::invalid_argument;
 };
 #endif
 
@@ -172,7 +180,10 @@ public:
   // included; from run()'s own thread (a registered function) they work. A
   // run() started while another thread pumps the scheduler through one of its
   // raw calls raises the same.
-  std::string run(const std::string &src);
+  //
+  // `dialect` is how src is written: "sexp" (s-expressions) or "clew"
+  // (docs/CLEW.md). Any other raises ValueError (bad_dialect), before anything runs.
+  std::string run(const std::string &src, const std::string &dialect = "sexp");
 
   // A process's priorities (docs/STATE_EXEC_LOCKS.md 7.4). set_priority(pid, p)
   // changes its base priority, unchecked, as a host does, and returns whether the
