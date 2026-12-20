@@ -46,8 +46,14 @@ std::vector<value_t> parse_all(const std::string &input, const parse_options &op
   }
   parser p(input, opts);
   std::vector<value_t> results;
-  while (!p.at_end()) {
-    results.push_back(p.parse_expr());
+  if (opts.trivia) { // read() to the end, so it records the comments after the last form too
+    std::size_t unlimited = static_cast<std::size_t>(-1);
+    for (value_t form; p.read(form, unlimited) == parser::read_status::datum;)
+      results.push_back(std::move(form));
+  } else {
+    while (!p.at_end()) {
+      results.push_back(p.parse_expr());
+    }
   }
   if (opts.coverage)
     opts.coverage->register_program(results, input, p.take_spans(), opts.origin);
@@ -145,6 +151,78 @@ void parser::skip_whitespace_and_comments() {
   }
 }
 
+// skip_whitespace_and_comments, recording what it skips for parse_options::trivia: each comment,
+// and each run of blank lines once. Only the coverage loop (and a clew_reader) calls it, so a
+// parse without coverage or trivia never runs it.
+void parser::skip_trivia() {
+  if (!_opts.trivia) {
+    skip_whitespace_and_comments();
+    return;
+  }
+  std::size_t newlines = 0; // since the last code or comment ended
+  bool blank_noted = false;
+  while (_pos < _input.size()) {
+    const char c = _input[_pos];
+    if (c == ';') {
+      source_trivia t;
+      t.line = static_cast<std::uint32_t>(_line);
+      t.column = static_cast<std::uint32_t>(_col);
+      std::size_t line_start = _pos;
+      while (line_start > 0 && _input[line_start - 1] != '\n')
+        --line_start;
+      for (std::size_t i = line_start; i < _pos && !t.trailing; ++i)
+        t.trailing = !std::isspace(static_cast<unsigned char>(_input[i]));
+      const std::size_t start = _pos;
+      while (_pos < _input.size() && _input[_pos] != '\n')
+        advance();
+      std::size_t end = _pos;
+      while (end > start && std::isspace(static_cast<unsigned char>(_input[end - 1])))
+        --end;
+      t.text.assign(_input.substr(start, end - start));
+      note_trivia(std::move(t));
+      newlines = 0;
+      blank_noted = false;
+    } else if (c == '\n') {
+      if (++newlines == 2 && !blank_noted) {
+        source_trivia t;
+        t.kind = source_trivia::blank;
+        t.line = static_cast<std::uint32_t>(_line);
+        t.column = 1;
+        note_trivia(std::move(t));
+        blank_noted = true;
+      }
+      advance();
+    } else if (std::isspace(static_cast<unsigned char>(c))) {
+      advance();
+    } else {
+      break;
+    }
+  }
+}
+
+// `t` comes before the element the innermost open list is about to collect (that list is placed
+// when it closes), or before the next top-level datum. A clew_reader places what is skipped
+// outside every list itself.
+void parser::note_trivia(source_trivia t) {
+  for (std::size_t d = _frames.size(); d-- > 0;)
+    if (_frames[d].kind == frame::list) {
+      t.before = static_cast<std::uint32_t>(_frames[d].elements.size());
+      _pending_trivia.push_back({_opts.trivia->size(), d});
+      _opts.trivia->push_back(std::move(t));
+      return;
+    }
+  t.before = _clew_owned ? kTriviaUnplaced : _top_read;
+  _opts.trivia->push_back(std::move(t));
+}
+
+void parser::place_trivia(const std::vector<value_t> *list) {
+  const std::size_t depth = _frames.size() - 1;
+  while (!_pending_trivia.empty() && _pending_trivia.back().depth == depth) {
+    (*_opts.trivia)[_pending_trivia.back().index].container = list;
+    _pending_trivia.pop_back();
+  }
+}
+
 void parser::error(const std::string &msg) { throw parse_error(msg, _line, _col); }
 
 value_t parser::parse_expr() {
@@ -229,12 +307,16 @@ template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
 // Coverage is decided once a call, not at each list or quote, so a parse without it runs the loop
 // the parser ran before coverage existed, with no coverage code in it.
 parser::read_status parser::read(value_t &out, std::size_t &budget) {
-  return _opts.coverage ? read_loop<true>(out, budget) : read_loop<false>(out, budget);
+  return _opts.coverage || _opts.trivia ? read_loop<true>(out, budget)
+                                        : read_loop<false>(out, budget);
 }
 
 template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std::size_t &budget) {
   while (budget > 0) {
-    skip_whitespace_and_comments();
+    if constexpr (Coverage)
+      skip_trivia();
+    else
+      skip_whitespace_and_comments();
     value_t datum;
     if (_pos >= _input.size()) {
       if (_frames.empty())
@@ -275,8 +357,11 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
           if (_spare_elements.size() < _frames.capacity())
             _spare_elements.push_back(std::move(elements));
         }
-        if constexpr (Coverage)
+        if constexpr (Coverage) {
           record_span(datum);
+          if (_opts.trivia)
+            place_trivia(std::get<list_ptr>(datum.v).get());
+        }
         _frames.pop_back();
       } else if (c == '"') {
         datum = parse_string();
@@ -303,6 +388,8 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
     }
     if (_frames.empty()) {
       out = std::move(datum);
+      if constexpr (Coverage)
+        ++_top_read;
       return read_status::datum;
     }
     _frames.back().elements.push_back(std::move(datum));

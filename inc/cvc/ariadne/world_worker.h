@@ -86,6 +86,15 @@ public:
   world_worker(const world_worker &) = delete;
   world_worker &operator=(const world_worker &) = delete;
 
+  // The lock a frame_lock takes, apart from any worker: what a worker's thread and its host's
+  // frame_locks share. A host that steps a world itself on one thread while other threads reach
+  // into it (arisrv's holon steps its server document's world on the relay's thread, and arisrvx's
+  // Python reaches it through host.entities) makes one (make_hold), holds it around each step and
+  // each read (frame_lock(hold)), and gives it to the world's runtime (AppRuntime::set_world_hold),
+  // whose lock_world() then takes it.
+  struct hold_state;
+  static std::shared_ptr<hold_state> make_hold();
+
   // The host's hold on the world, released when it goes. It may outlive the worker (a frame that
   // drops its world, or a failed one, while it holds it): it then only lets go. A thread that holds
   // one may take another (a host function inside a frame that holds the world): it holds the world
@@ -94,6 +103,7 @@ public:
   public:
     frame_lock() = default;
     explicit frame_lock(world_worker &w);
+    explicit frame_lock(std::shared_ptr<hold_state> hold); // a hold no worker steps (make_hold)
     ~frame_lock();
     frame_lock(frame_lock &&o) noexcept;
     frame_lock &operator=(frame_lock &&o) noexcept;

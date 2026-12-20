@@ -10806,6 +10806,11 @@ assert alice.get("cyprov.public.status") == "up"     # what the relay would send
   - The room's own tree (`conf`), where each participant's own subtree is, and the chat's rate limit
     and pages.
   - Byte streams, and so the `stream_admit` and `stream_closed` hooks (§9.8.8).
+- **The server document** (§9.8.12). `ServerHarness(document="server.ari")` runs it as the relay
+  does (`pycvc.ServerDocumentRuntime`: its `init:`, its programs, its world in a holon), and
+  `publish` defaults to its `server: publish:`. `host.entities` reaches its world, and
+  `harness.step_world(n)` runs that world exactly `n` quanta, then one step of the document, and
+  returns the world clock's tick. The world's entities are not sent to the harness's clients.
 
 #### 9.8.7 Another chat system in the room: bridged users
 
@@ -11081,6 +11086,40 @@ it, by naming the link (ARIADNE_CALLS.md §3.2). H is a handle its `relay-open` 
   distance fade (a link's members play at their volume).
 
 ---
+
+#### 9.8.12 The server document's world: `host.entities`
+
+A server document with a `world: vehicles:` block (§14) has its world run by the relay. The relay's
+holon steps it on the relay's thread, at the room's clock, and sends its entities to every client.
+arisrvx's program reaches that world through `host.entities`, a `pycvc.WorldEntities`, the same
+object a drawn host's `pycvc.ari.Host.entities` is:
+
+```python
+from pycvc.ariadne import Host
+
+host = Host()
+
+async def convoy():
+    ents = host.entities
+    i = ents.spawn("humvee", name="ALPHA 1", controller="nav@1", team=1, at=(-300.0, 0.0, 0.0))
+    ents.set_goal(i, 400.0, 0.0)
+    ents.set_intent(i, force=(0.0, 1.5))     # a push (m/s^2, world frame) the navigator adds
+    for d in ents.list():                    # each entity's pose, speed, goal, body, ...
+        ...
+```
+
+- **Holding the world.** Each call holds the world between two of the relay's steps. Arisrv holds
+  it while its holon steps the world, while the document's step runs, and while it reads the world
+  to send its entities. A vehicle spawned or pushed here is the room's at the next step, and a
+  `list()` is one step's.
+- **From any thread.** Calls work from `host.loop` and from a worker thread (`asyncio.to_thread`).
+- **No server document.** Without `--doc`, `host.entities` raises a RuntimeError. With a document
+  that runs no world with vehicles, `available()` is False.
+- **Waiting functions.** The document's step holds the world while it runs. A Python function the
+  document calls and waits for, rather than parks on, must not reach `host.entities`: the call
+  would wait for that step, and the step for it.
+- **Testing.** Under plain `python`, `ServerHarness(document=)` runs the document and its world
+  (§9.8.6).
 
 ## 10. Async and networking
 
@@ -12396,7 +12435,10 @@ commands exit with that code. The first request's code stands, a later `(quit)` 
 it, and the program that called it keeps running to its end. A code that is not an integer is a
 `TypeError`, and one outside 0..255 a `ValueError`; neither closes anything. A menu item's
 `on: quit` is the same request with code 0. `(quit 3)` in `init:` makes `ari check` exit 3,
-since `check` runs `init:`. `snapshot` stops at the frame in which the document quit.
+since `check` runs `init:`. An `init:` that fails (an uncaught error, or a cap it ran into)
+makes `ari check` and `arigl check` exit 1, or with its `(quit code)` if it quit with one first,
+and say `its init: failed` after the error, as `arisrvx check --doc` does: the document does not
+start as written. `snapshot` stops at the frame in which the document quit.
 
 **`(assert cond [message [data]])`.** A state_exec builtin, in every lane that has the builtins
 (not the read lane's reduced environment). It returns nil when `cond` is truthy and otherwise
@@ -12587,7 +12629,9 @@ loaded them from. A shard has three layers:
 - `dsl`: what the state_exec code ran, where it is written: each code form (`hits`), each arm a
   decision took (`branch`, counters `0`, `1`, ...: `if`'s then and else, `and`/`or`'s deciding
   operand, `while`/`for`/`try`/`with-lock`'s), and each function called (`function`, `calls`, at
-  its `defun` or `lambda`). It counts every lane: the app's exec scheduler, each document's group
+  its `defun` or `lambda`). `<-`, `<<-` and `ref` (and `@path`, at its `@`) are forms like any
+  other; a place under `<-` (`(nth ...)`, `(get-attr ...)`, `(ref ...)`) is never run as itself,
+  so it is no form, but its operands are. It counts every lane: the app's exec scheduler, each document's group
   with its action and spawn groups, `init:`, and the predicates' read lane. A program the runtime
   joins of several texts (its scope's `functions:` ahead of it, a resident's body inside its loop)
   is credited text by text, each where it is written; a form it built itself is anonymous (the

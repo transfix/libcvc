@@ -10377,6 +10377,51 @@ TEST(AriadneWorldWorker, AHostThreadMayHoldTheWorldTwice) {
   EXPECT_EQ(ww->steps(), before + cvc::kSimTickQuanta);
 }
 
+// A host that steps a world itself (arisrv, whose holon steps its server document's world) gives
+// the runtime a hold of its own (world_worker::make_hold, AppRuntime::set_world_hold): lock_world()
+// takes it with no worker behind it, again at once on a thread that holds it, and another thread
+// waits until the last of them goes. Without a hold or a worker, lock_world() holds nothing.
+TEST(AriadneWorldWorker, AHostsOwnHoldIsTheWorldsLock) {
+  if (!world_worker::available())
+    GTEST_SKIP() << "no threads in this build";
+  cvc::app app;
+  AppRuntime art(app, "");
+  EXPECT_FALSE(art.world_held());
+  {
+    world_worker::frame_lock none = art.lock_world(); // nothing to hold: no worker, no hold
+    std::atomic<bool> other{false};
+    std::thread t([&] {
+      world_worker::frame_lock theirs = art.lock_world();
+      other = true;
+    });
+    t.join();
+    EXPECT_TRUE(other.load()) << "an empty lock holds nothing";
+  }
+  const std::shared_ptr<world_worker::hold_state> hold = world_worker::make_hold();
+  art.set_world_hold(hold);
+  EXPECT_TRUE(art.world_held());
+  std::atomic<bool> other{false};
+  std::thread t;
+  {
+    world_worker::frame_lock outer(hold); // the host's step
+    {
+      world_worker::frame_lock inner = art.lock_world(); // at once: this thread holds it
+      t = std::thread([&] {
+        world_worker::frame_lock theirs = art.lock_world(); // another thread's call
+        other = true;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      EXPECT_FALSE(other.load()) << "held: another thread waits";
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    EXPECT_FALSE(other.load()) << "the outer lock still holds it";
+  }
+  t.join();
+  EXPECT_TRUE(other.load()) << "let go: the other thread takes it";
+  art.set_world_hold(nullptr);
+  EXPECT_FALSE(art.world_held());
+}
+
 // OW7e (ARIADNE_WORLDS.md §18.11): the host's local holon has participants. One joins a local room
 // (no relay: the room tree on the host's own app) and proposes a walk; server_pump with advance
 // false takes it into the holon and writes its pose back each frame, while the worker alone steps

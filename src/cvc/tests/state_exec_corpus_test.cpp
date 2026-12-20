@@ -489,3 +489,129 @@ TEST(StateExecPrinter, MaxBytesStopsTheText) {
     EXPECT_THROW(se::print_source(se::parse("(a b c d e f g)"), opts), std::length_error);
   }
 }
+
+// -- The converter that keeps comments (T1-5, printer.h convert_source) --------------------------
+
+namespace {
+
+std::string convert(const std::string &text, se::text_dialect from, se::text_dialect to,
+                    std::size_t width = 96) {
+  return se::convert_source(text, from, print_opts(to, width));
+}
+
+std::string to_clew_text(const std::string &sexp) {
+  return convert(sexp, se::text_dialect::sexp, se::text_dialect::clew);
+}
+
+std::string to_sexp_text(const std::string &clew) {
+  return convert(clew, se::text_dialect::clew, se::text_dialect::sexp);
+}
+
+} // namespace
+
+// Each comment goes back where it was: on a line of its own before the same form, element or
+// block line (a list's last, after its last element), or at the end of the line of the one it
+// followed. A run of blank lines is kept as one. Converting back gives the text again.
+TEST(StateExecConverter, KeepsCommentsAndBlankLinesBothWays) {
+  const std::string sexp = "; A counter.\n"
+                           "(set n 0) ; start\n"
+                           "\n"
+                           "\n"
+                           ";; bump it\n"
+                           "(defun bump (by)\n"
+                           "  ; add, then report\n"
+                           "  (<- n (+ n by)) ; the sum\n"
+                           "  (print n)\n"
+                           "  ; done\n"
+                           ")\n"
+                           "\n"
+                           "(bump 1)\n";
+  const std::string clew = "; A counter.\n"
+                           "set n 0 ; start\n"
+                           "\n"
+                           ";; bump it\n"
+                           "defun bump (by)\n"
+                           "  ; add, then report\n"
+                           "  n <- + n by ; the sum\n"
+                           "  print n\n"
+                           "  ; done\n"
+                           "\n"
+                           "bump 1\n";
+  EXPECT_EQ(to_clew_text(sexp), clew);
+  std::string back = sexp;
+  back.erase(back.find("\n\n;;"), 1); // the two blank lines are one
+  EXPECT_EQ(to_sexp_text(clew), back);
+  EXPECT_EQ(to_clew_text(back), clew);
+}
+
+// Comments beside atoms, in a quoted list, in an assignment's value, before a list's head (it
+// goes before the list), and after a list's last element.
+TEST(StateExecConverter, KeepsCommentsInEveryPlace) {
+  EXPECT_EQ(to_clew_text("(begin\n  ; first\n  x\n  ; second\n  y)"),
+            "begin\n  ; first\n  x\n  ; second\n  y\n");
+  EXPECT_EQ(to_sexp_text("begin\n  ; first\n  x\n  ; second\n  y\n"),
+            "(begin\n  ; first\n  x\n  ; second\n  y)\n");
+  EXPECT_EQ(to_clew_text("(f\n  ; the head's comment\n  g)"), "f\n  ; the head's comment\n  g\n");
+  EXPECT_EQ(to_clew_text("(\n ; before f\n f x)"), "; before f\nf x\n");
+  EXPECT_EQ(to_sexp_text("x <- if a\n  ; why\n  b\n  c\n"),
+            "(<- x\n  (if a\n    ; why\n    b\n    c))\n");
+  EXPECT_EQ(to_clew_text("(f a ; after a\n)"), "f a ; after a\n");
+  // In clew a comment after a line's last item follows the line's value.
+  EXPECT_EQ(to_sexp_text("f a ; after a\n"), "(f a) ; after a\n");
+  for (const std::string sexp :
+       {"'(a ; one\n b)", "(f '(a\n  ; one\n  b) c)", "(g @(h ; one\n x))",
+        "(defun f (x) ; f\n  (if x ; x?\n    (g x) ; yes\n    nil)) ; no", "()", "(\n ; empty\n)",
+        "(f ; after f\n)", "(set x 1)\n; the end"}) {
+    std::string clew;
+    ASSERT_NO_THROW(clew = to_clew_text(sexp)) << sexp;
+    std::string again;
+    ASSERT_NO_THROW(again = to_sexp_text(clew)) << sexp << "\n--- clew\n" << clew;
+    EXPECT_EQ(to_clew_text(again), clew) << sexp << "\n--- clew\n" << clew;
+  }
+}
+
+// The converter checks what it writes: the forms and the comments must read back. A comment the
+// layout can't hold (deeper than its 64 block levels, where it writes lists on one line) fails
+// that check rather than being dropped.
+TEST(StateExecConverter, RefusesToDropAComment) {
+  std::string deep;
+  for (int i = 0; i < 80; ++i)
+    deep += "(f ";
+  deep += "x ; deep\n";
+  deep += std::string(80, ')');
+  for (se::text_dialect to : kDialects)
+    EXPECT_THROW(convert(deep, se::text_dialect::sexp, to), std::runtime_error) << name_of(to);
+  EXPECT_THROW(to_clew_text("(f"), se::parse_error);
+}
+
+// Every corpus script that reads converts to clew and back, at the default width and a narrow
+// one, keeping its comments (convert_source checks each), and the clew it gives is converted
+// back to that same clew.
+TEST(StateExecConverter, EveryCorpusScriptConvertsBothWays) {
+  const auto scripts = read_entries(corpus_dir() / "scripts.txt");
+  std::size_t converted = 0, with_comments = 0;
+  for (const auto &[source, script] : scripts) {
+    if (dump::dump_all(script).rfind("!error", 0) == 0)
+      continue;
+    with_comments += script.find(';') != std::string::npos;
+    for (std::size_t width : {std::size_t{96}, std::size_t{40}}) {
+      try {
+        const std::string clew =
+            convert(script, se::text_dialect::sexp, se::text_dialect::clew, width);
+        const std::string sexp =
+            convert(clew, se::text_dialect::clew, se::text_dialect::sexp, width);
+        EXPECT_EQ(convert(sexp, se::text_dialect::sexp, se::text_dialect::clew, width), clew)
+            << source << " at width " << width << "\n--- script\n"
+            << script << "\n--- clew\n"
+            << clew << "\n--- sexp\n"
+            << sexp;
+      } catch (const std::exception &e) {
+        ADD_FAILURE() << source << " at width " << width << ": " << e.what() << "\n--- script\n"
+                      << script;
+      }
+    }
+    ++converted;
+  }
+  EXPECT_GT(converted, 500u);
+  std::cout << converted << " scripts converted, " << with_comments << " with a ';'\n";
+}

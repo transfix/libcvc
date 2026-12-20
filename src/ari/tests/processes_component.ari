@@ -106,10 +106,14 @@ tests:
     (state-set "processes.max" "50")
   sorts_by_its_columns: |
     ; The table's sort (its bind:, processes.sort): "" in (ps)'s order, "key" ascending, "-key"
-    ; descending, numbers by value and text naturally.
+    ; descending, numbers by value and text naturally. Each wait reads every row, a test's steps
+    ; are an action's (5000, ARIADNE.md §2.2), and one more 0.1 s try costs some 400: one test a
+    ; column, or the walk over all of them comes within one try of the cap.
     (assert (wait-until (lambda () (rows-in-order "pid" #f))) "no sort: in pid order")
     (state-set "processes.sort" "-pid")
     (assert (wait-until (lambda () (rows-in-order "pid" #t))) (str (column "processes" "pid")))
+    (state-set "processes.sort" "")
+  sorts_by_application: |
     ; (A step writes its rows one at a time, so each wait is for the whole order.)
     (state-set "processes.sort" "app")
     (assert (wait-until (lambda () (and (= (state-get "processes.0.app") "Process monitor test")
@@ -119,6 +123,8 @@ tests:
     (assert (wait-until (lambda () (and (= (state-get "processes.0.app") "Worker")
                                         (rows-in-order "app" #t))))
             (str-concat "by application, descending, Worker's first: " (str (column "processes" "app"))))
+    (state-set "processes.sort" "")
+  sorts_by_name_and_memory: |
     (state-set "processes.sort" "name")
     (assert (wait-until (lambda () (rows-in-order "name" #f))) (str (column "processes" "name")))
     ; By memory, which (inspect) gives: every row has it.
