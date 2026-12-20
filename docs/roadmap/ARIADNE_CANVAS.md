@@ -45,7 +45,6 @@ the terminal form of the fixed widgets (section 9).
 - **Every backend.** Each backend draws it in its own form or in a form made of what it has
   (spec §10.5): ImGui natively, FTXUI and tvision as a picture, any backend without pixels or
   colour as text.
-- **No Claude attribution** in anything this work commits, pushes or posts.
 
 ## 2. What exists (checked at 7f36b8ddf)
 
