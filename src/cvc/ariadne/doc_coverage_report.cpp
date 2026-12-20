@@ -31,6 +31,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 
 namespace cvc::ariadne {
@@ -144,19 +145,25 @@ se::dsl_model dsl_model_of(const doc_census &c) {
   return m;
 }
 
-// Whether `rel` is a state_exec script (cvc exec -f), not a document.
-bool is_script(const std::string &rel) {
-  return rel.size() > 3 && rel.compare(rel.size() - 3, 3, ".sx") == 0;
+bool ends_with(const std::string &s, std::string_view end) {
+  return s.size() > end.size() && s.compare(s.size() - end.size(), end.size(), end) == 0;
 }
 
-// A script's model: its whole text, as cvc exec --coverage registers it. An error, or "".
+// Whether `rel` is a state_exec script (cvc exec -f), not a document: a .sx file, or a .clew one
+// (docs/CLEW.md).
+bool is_script(const std::string &rel) { return ends_with(rel, ".sx") || ends_with(rel, ".clew"); }
+
+// A script's model: its whole text, as cvc exec --coverage registers it, read as clew when the
+// file is a .clew one (as cvc exec reads it). An error, or "".
 std::string script_model(const std::string &path, se::dsl_model &m) {
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return path + ": cannot read it";
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   std::string why;
-  if (!m.add(text, {path, 1, 1, se::source_style::none, ""}, &why))
+  const se::text_dialect dialect =
+      ends_with(path, ".clew") ? se::text_dialect::clew : se::text_dialect::sexp;
+  if (!m.add(text, {path, 1, 1, se::source_style::none, ""}, &why, dialect))
     return path + ": " + why;
   return std::string();
 }
@@ -303,13 +310,16 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
   out.tests = sum.tests().size();
 
   std::ostringstream lcov;
-  // Each area's documents and, ACV-3, its state_exec scripts (cvc exec -f), in one sorted list.
+  // Each area's documents and, ACV-3, its state_exec scripts (cvc exec -f), .sx and .clew
+  // (docs/CLEW.md), in one sorted list.
   std::vector<std::vector<std::string>> areas = code_base_files(cb, root);
-  const std::vector<std::vector<std::string>> scripts = code_base_files(cb, root, ".sx");
-  for (std::size_t a = 0; a < areas.size() && a < scripts.size(); ++a) {
-    areas[a].insert(areas[a].end(), scripts[a].begin(), scripts[a].end());
-    std::sort(areas[a].begin(), areas[a].end());
+  for (const char *extension : {".sx", ".clew"}) {
+    const std::vector<std::vector<std::string>> scripts = code_base_files(cb, root, extension);
+    for (std::size_t a = 0; a < areas.size() && a < scripts.size(); ++a)
+      areas[a].insert(areas[a].end(), scripts[a].begin(), scripts[a].end());
   }
+  for (std::vector<std::string> &files : areas)
+    std::sort(files.begin(), files.end());
   std::set<std::string> in_code_base;
   const file_counts none;
   const auto counts_of = [&none](const std::map<std::string, file_counts> &m,
@@ -325,8 +335,8 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
       fig.area = cb.areas[a].name;
       fig.gated = cb.areas[a].gated;
       fig.dsl_measured = dsl_measured;
-      // A document is walked as the loader reads it; a script (.sx) is DSL text alone, its forms
-      // where the file has them.
+      // A document is walked as the loader reads it; a script (.sx, .clew) is DSL text alone, its
+      // forms where the file has them.
       const bool script = is_script(rel);
       std::string error;
       const doc_census census = script ? doc_census{} : census_file(app, root + "/" + rel);

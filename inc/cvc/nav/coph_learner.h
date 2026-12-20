@@ -90,6 +90,14 @@ struct coph_route_context {
   // (GRL-SNAM's local change 11, set by demo 2c's learners): the nearest clear corner of the
   // waypoint's grid cell, then the waypoint itself. Off, as CoPH-Stagewise routes.
   bool route_snap_fallback = false;
+  // The step guard checks a wall (a slab) along the straight braking path, not a stopping distance
+  // all round (GRL-SNAM's local change 12, set by demo 2c's learners), so an agent at the clearance
+  // may slide along the wall. Off, as CoPH-Stagewise guards.
+  bool guard_brake_path = false;
+  // The maze router links an agent pushed past the corridor's edge back to the network, allowing
+  // its own distance from the network rather than the corridor less the clearance (GRL-SNAM's
+  // local change 13, set by demo 2c's learners). Off, as CoPH-Stagewise routes.
+  bool route_rejoin = false;
   // The profile's own router (navigation.route, without a network): its planned path (points of
   // the 0.1 m grid, the goal possibly last), the waypoint's index on it, the step it planned at,
   // its last 17 [step, x, y] (progress shaping) and the step of its last stagnation.
@@ -113,6 +121,8 @@ struct coph_learner_state {
   std::vector<coph_shape> reported_geometry; // the navigation context's
   std::vector<coph_anchor> terrain_anchors;  // the navigation context's
   bool route_snap_fallback = false;          // the navigation context's (coph_route_context's)
+  bool guard_brake_path = false;             // the navigation context's (coph_route_context's)
+  bool route_rejoin = false;                 // the navigation context's (coph_route_context's)
   double damping = 0.6;
   coph_vec2 policy{1.0, 2.0};
   std::int64_t version = 0;

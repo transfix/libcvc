@@ -1610,10 +1610,11 @@ TEST(AriadneTests, AppRuntimeKeepsTheTestsBlock) {
   FtxuiBackend be;
   AppRuntime art(app, "ui.docs.tb");
   art.set_backend(be);
+  set_test_run(app, true); // §13 in a test run, the free-head preflight covers a test's program too
   const std::vector<std::string> warnings = art.load(doc.string());
   ASSERT_EQ(art.tests().size(), 2u);
   EXPECT_EQ(art.tests()[1].first, "two");
-  bool named = false; // the free-head preflight covers a test's program too
+  bool named = false;
   for (const std::string &w : warnings)
     named = named || w.find("test 'two' calls (nope ...)") != std::string::npos;
   EXPECT_TRUE(named);

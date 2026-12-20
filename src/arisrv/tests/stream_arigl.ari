@@ -22,7 +22,7 @@
 # The open may come before the relay's roster lists Bob (it reads it about five times a second):
 # the relay refuses it, and the client sends it once more. Each finds the other by name, so each
 # needs a device id of its own (src/arigl/CMakeLists.txt says why).
-meta: { name: relay byte streams between two participants, min_libcvc: 4.0.14 }
+meta: { name: relay byte streams between two participants, min_libcvc: 4.0.16 }
 requires: [room-join, room-roster, room-stream-open, on-room-stream]
 
 args:

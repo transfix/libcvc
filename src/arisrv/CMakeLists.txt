@@ -291,6 +291,22 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "-DARGS=check@@${_srv_tests}/missing_module.py" -DSTATUS=1
                      "-DEXPECT1=No module named 'arisrvx_no_such_module'"
                      -P "${_srv_tests}/run_arisrv.cmake")
+    # A server document whose init: fails fails the check (ACV-9), alone and beside a program,
+    # whose report then names the failure instead of saying ok.
+    add_test(NAME arisrvx_check_init_fails
+             COMMAND ${CMAKE_COMMAND} ${_x}
+                     "-DARGS=check@@--doc@@${_srv_tests}/init_fails_server.ari@@${_srv_listen}"
+                     -DSTATUS=1
+                     "-DEXPECT1=init: script failed: AssertionError: assertion failed: the seed is missing"
+                     "-DEXPECT2=arisrvx check: --doc [^\n]*init_fails_server\\.ari: its init: failed"
+                     "-DREJECT=relay up" -P "${_srv_tests}/run_arisrv.cmake")
+    add_test(NAME arisrvx_check_program_init_fails
+             COMMAND ${CMAKE_COMMAND} ${_x}
+                     "-DARGS=check@@${_srv_tests}/program.py@@--doc@@${_srv_tests}/init_fails_server.ari@@${_srv_listen}"
+                     -DSTATUS=1
+                     "-DEXPECT1=init: script failed: AssertionError: assertion failed: the seed is missing"
+                     "-DEXPECT2=arisrvx check: --doc [^\n]*init_fails_server\\.ari: its init: failed"
+                     "-DREJECT=relay up|: ok: " -P "${_srv_tests}/run_arisrv.cmake")
     # pycvc from this build, which converts the values (--python-path, as arix's tests name it).
     string(JOIN "@@" _x_path ${CVC_ARIADNE_PYTHON_TEST_PATH})
     add_test(NAME arisrvx_doc_python
@@ -322,7 +338,8 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set_tests_properties(arisrvx_python_interpreter PROPERTIES PASS_REGULAR_EXPRESSION
                          "arisrvx False")
     set(_x_tests arisrvx_serve arisrvx_program arisrvx_http_listen arisrvx_startup_fails arisrvx_check
-                 arisrvx_check_missing_module arisrvx_doc_python arisrvx_check_doc_python
+                 arisrvx_check_missing_module arisrvx_check_init_fails
+                 arisrvx_check_program_init_fails arisrvx_doc_python arisrvx_check_doc_python
                  arisrvx_net arisrvx_python_interpreter)
 
     # room-call (S2, ARIADNE_SCRIPTING_HOSTS.md §6.5.5, §6.5.7): tests/relay_pair.py starts the relay

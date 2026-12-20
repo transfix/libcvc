@@ -118,6 +118,8 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_players_test ariadne_sandbox_players_test.cpp)
   # SH17f: a running application moved out to its own process (4.14).
   add_executable(ariadne_sandbox_move_test ariadne_sandbox_move_test.cpp)
+  # SH17e: the OS sandbox, and the probes that show what a confined process is refused (4.7).
+  add_executable(ariadne_sandbox_confine_test ariadne_sandbox_confine_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -915,7 +917,8 @@ endif()
 if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
        state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test
-       ariadne_sandbox_readers_test ariadne_sandbox_players_test ariadne_sandbox_move_test)
+       ariadne_sandbox_readers_test ariadne_sandbox_players_test ariadne_sandbox_move_test
+       ariadne_sandbox_confine_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1353,6 +1356,12 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_players_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_players_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_players_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_confine_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  if(WIN32)
+    target_link_libraries(ariadne_sandbox_confine_test PRIVATE ws2_32) # its socket probe's listener
+  endif()
+  target_compile_features(ariadne_sandbox_confine_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_confine_test ari-sandbox-test)
 endif()
 
 if(TARGET net_engine_test)
@@ -3865,6 +3874,7 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(ariadne_sandbox_buffers_test)
   cvc_discover_tests(ariadne_sandbox_readers_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_players_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_confine_test PROPERTIES TIMEOUT 600)
 endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the

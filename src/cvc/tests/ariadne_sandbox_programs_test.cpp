@@ -795,7 +795,8 @@ root:
       - text: slow
 )");
   cvc::state::instance(s.app)("ui.shell.apps.boxed.uri").value(p.generic_string());
-  // Its window, whatever its badge adds to the title ("not isolated" until SH17e, 4.7).
+  // Its window, whatever its badge adds to the title ("not isolated" where the OS does not confine
+  // its process, 4.7).
   const auto shown = [&] {
     for (const std::string &t : s.be.windows)
       if (t.starts_with("Slow window"))

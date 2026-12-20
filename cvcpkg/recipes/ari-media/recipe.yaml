@@ -1,12 +1,18 @@
 schema_version: 1
 recipe:
   name: ari-media
-  upstream_version: "4.0.20"
+  upstream_version: "4.0.21"
   cvc_revision: 1
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
   maintainer_url: "https://cvcpkg.org"
-  description: "ari-media — ari, the terminal runner for Ariadne (.ari) documents, with sound and video (the video: and audio: widgets, decoded by FFmpeg). The same program as `ari` (FTXUI and tvision backends, Kitty/Sixel/iTerm/half-block pictures) with libcvc's GL-free media library linked in: SDL3's audio subsystem alone, so it plays sound with no window or display, and still no GL, VTK or ImGui."
+  description: >-
+    ari-media — ari, the terminal runner for Ariadne (.ari) documents, with sound and video (the
+    video: and audio: widgets, decoded by FFmpeg). The same program as `ari` (FTXUI and tvision
+    backends, Kitty/Sixel/iTerm/half-block pictures) with libcvc's GL-free media library linked in:
+    SDL3's audio subsystem alone, so it plays sound with no window or display, and still no GL, VTK
+    or ImGui. With ari-sandbox-media, the sandbox process that decodes a sandboxed application's
+    media, so its videos play while it runs in a process of its own.
   homepage: https://github.com/transfix/libcvc
   license: LGPL-2.1-only
   tags: [ui, terminal, tui, cli, tools, audio, media]
@@ -20,9 +26,17 @@ recipe:
 #
 # It builds src/ari standalone against the installed libcvc SDK, as the ari recipe does, with
 # -DARI_WITH_MEDIA=ON: src/ari then builds src/cvcMedia (the GL-free media library) STATICALLY into
-# bin/ari-media, so the package is that one file. SDL3 comes from the sdl3 package, linked
-# shared (zlib-licensed); FFmpeg, which decodes the video: and audio: widgets, from ffmpeg-lgpl,
-# linked SHARED (LGPL-2.1, the decoders only), which keeps the LGPL's terms.
+# bin/ari-media. SDL3 comes from the sdl3 package, linked shared (zlib-licensed); FFmpeg, which
+# decodes the video: and audio: widgets, from ffmpeg-lgpl, linked SHARED (LGPL-2.1, the decoders
+# only), which keeps the LGPL's terms.
+#
+# With -DARI_WITH_SANDBOX_MEDIA=ON it also builds bin/ari-sandbox-media (docs/roadmap/
+# ARIADNE_SHELL_SH17.md SH17d-7b): src/ari-sandbox's program with cvcMedia's decoder (FFmpeg, no
+# SDL3). A shell with a player starts it, in place of the libcvc package's bin/ari-sandbox, for an
+# application that runs in a process of its own, and finds it beside the libcvc library; its
+# players decode there and the shell presents what they send. It is built against the installed
+# libcvc's headers, so its build id is that libcvc's, which the shell checks. The configure fails
+# without FFmpeg or without the libcvc's bin/ari-sandbox (a libcvc that runs no sandbox processes).
 
 source:
   type: vendored
@@ -33,12 +47,12 @@ patches: []
 depends:
   build:
     - name: libcvc
-      version: "==4.0.20"
+      version: "==4.0.21"
     - name: sdl3
     - name: ffmpeg-lgpl
   runtime:
     - name: libcvc
-      version: "==4.0.20"
+      version: "==4.0.21"
     - name: sdl3
     - name: ffmpeg-lgpl
   host_tools:
@@ -65,9 +79,11 @@ build:
       script: build.sh
 
 package:
-  # Just bin/ari-media (bin/ari-media.exe on Windows); cvcMedia is linked into it.
+  # bin/ari-media (bin/ari-media.exe on Windows), with cvcMedia linked into it, and
+  # bin/ari-sandbox-media. cvcpkg's pack fails when either is missing.
   files:
     - bin/ari-media*
+    - bin/ari-sandbox-media*
 
 abi:
   cxx_std: 20

@@ -697,6 +697,10 @@ settings as a state subtree.
   - once AR2's parity holds, VolumeRover2 and every legacy library with a libcvc port retire from
     volrover's master, with #123's VolUtils leftovers. That is P11's last item. volrover3 retires
     when arirov passes its checklist too.
+- **AR4 a shared scene (M):** arirov's clients in one room on an arisrvx at paladin.sublevels.net,
+  every client a guest with a stable id (its verified device tag): datasets pulled from the server
+  and pushed back within roles and caps, a shared view, and following one another's cameras.
+  Planned in [ARIROV_SHARED_SCENE.md](ARIROV_SHARED_SCENE.md).
 
 ### 5.4 What arirov leaves out on purpose
 

@@ -20,13 +20,14 @@ namespace gl {
 // from a script, a config file or a replicated peer drives the real object.
 
 // Shadow-map settings for a SceneGraph: "<scene prefix>.shadows".
-// Keys: enabled, resolution, interval.
+// Keys: enabled, resolution, interval, supersample.
 class ShadowSettings : public cvc::state_object<ShadowSettings> {
 public:
   struct Values {
     bool enabled = false;
     int resolution = 1024;
     int interval = 1;
+    bool supersample = false; // SceneGraph::setShadowSupersampling
   };
   ShadowSettings(cvc::app &ctx, const std::string &statePath, std::function<void(Values)> apply);
 

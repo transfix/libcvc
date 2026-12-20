@@ -1023,9 +1023,12 @@ TEST_F(Shell, ItsStateCrossesBothWays) {
 }
 
 // 4.5: past a backlog of 10,000 writes the shell has not applied, the pipe closes and the
-// application stops, with the reason.
+// application stops, with the reason. Its memory is not capped (budget.memory 0): 12,000 new keys
+// take its process past the default 64 MiB, which SH17e's OS limit enforces where it confines
+// the process, and that would stop it first.
 TEST_F(Shell, TheBacklogLimitStopsTheApplication) {
   start();
+  cvc::state::instance(app)("ui.shell.apps.boxed.budget.memory").value("0");
   open_boxed();
   const auto p = process();
   ASSERT_TRUE(p);

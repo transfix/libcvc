@@ -262,6 +262,29 @@ TEST(AriTest, FunctionsImportedAndGranted) {
   EXPECT_TRUE(has(u, "calls (semver-major ...), which this host does not provide")) << u.output;
 }
 
+// A test's calls are checked where the tests run: `ari test` fails a document whose test calls a
+// function the host does not provide, while a host that skips the tests: block (`ari check` here,
+// a relay in cyprty's case, ACV-9) says nothing of them. A program that runs everywhere is still
+// checked everywhere.
+TEST(AriTest, OnlyARunOfTheTestsChecksWhatTheyCall) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path p = dir.write("calls.ari", doc("on_tick: (quit 0)\n"
+                                                "tests:\n"
+                                                "  asks: (acv9-no-such-verb 1)\n"));
+  const AriRun c = ari("check " + quoted(p));
+  EXPECT_EQ(c.status, 0) << c.output;
+  EXPECT_FALSE(has(c, "acv9-no-such-verb")) << c.output;
+  const AriRun t = ari("test " + quoted(p));
+  EXPECT_EQ(t.status, 1) << t.output;
+  EXPECT_TRUE(has(t, "test 'asks' calls (acv9-no-such-verb ...), which this host does not "
+                     "provide"))
+      << t.output;
+  const fs::path q = dir.write("init_calls.ari", doc("init: (acv9-no-such-verb 1)\n"));
+  EXPECT_TRUE(has(ari("check " + quoted(q)), "init: calls (acv9-no-such-verb ...)"))
+      << "init: runs";
+}
+
 // §6.3 a module's on_tick: under ari test: it runs at the mount, so a document testing the module
 // sees it tick, and a failing one fails the document, named by its mount.
 TEST(AriTest, AModulesOnTickRuns) {

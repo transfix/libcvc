@@ -281,6 +281,11 @@ public:
   // Whether the last load()ed document declares an args: block.
   bool has_args_block() const;
 
+  // Whether the last load()'s init: failed: it raised, or a cap or a syntax error ended it. load()
+  // returns that as one of its warnings (a failed init: is not fatal), so a host that must refuse
+  // such a document (arisrvx check) asks here. False before a load, and when load() threw.
+  bool init_failed() const;
+
   // The last load()ed document's tests: block, name -> program in document order (`ari test`
   // runs each with runtime().run_program).
   const std::vector<std::pair<std::string, std::string>> &tests() const;
@@ -592,6 +597,7 @@ private:
   std::string invocation_;
   bool validateArgs_ = true;
   bool hasArgsBlock_ = false;
+  bool initFailed_ = false;                                // init_failed
   std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
   std::map<std::string, InputScript> test_inputs_;         // ... its scripted cases (§13)
   std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order

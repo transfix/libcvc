@@ -18,6 +18,7 @@
 #include <cvc/ariadne/ariadne.h> // Runtime
 #include <cvc/ariadne/conference/room_chat.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
+#include <cvc/ariadne/conference/room_net.h> // write_participant_voice
 #include <cvc/ariadne/conference/room_write_gate.h>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -782,6 +783,32 @@ TEST(RoomChat, ABridgedUserSendsADirectMessage) {
   h.send("alice", conf::make_chat_page(kRoom, "alice", zed, 10));
   h.step();
   EXPECT_EQ(h.wire.pushes.back().second.size(), 1u) << "an empty page: only chat.rev";
+}
+
+// A roster entry says whether its participant talks (the room's voice.talking). A document's
+// program can't read the room's tree itself, which is outside its subtree: a leading / is no way
+// out of it (call.ari's tiles, ARIADNE_CALLS.md §5.1).
+TEST(RoomChat, TheRosterSaysWhoTalksWhereADocumentCannotRead) {
+  cvc::app app;
+  conf::room_join(app, kRoom, "alice", "Alice");
+  conf::room_join(app, kRoom, "bob", "Bob");
+  conf::write_participant_voice(app, kRoom, "alice", true);
+  ASSERT_EQ(leaf(app, "conf.rooms.r.participants.alice.voice.talking"), "1");
+  conf::register_room_intrinsics(app);
+  cvc::ariadne::Runtime rt(app, "ui.docs.t");
+  std::string result = "pending";
+  rt.run_program(
+      "(begin (for p (room-roster \"r\")"
+      "   (state-set (str-concat \"talk.\" (get-attr p \"pid\")) (get-attr p \"talking\")))"
+      " (state-set \"reach\""
+      "   (if (state-exists \"/conf.rooms.r.participants.alice.voice.talking\") \"yes\" \"no\")))",
+      [&](const std::string &r) { result = r; });
+  for (int i = 0; i < 200 && result == "pending"; ++i)
+    rt.drain();
+  EXPECT_EQ(result, "");
+  EXPECT_EQ(leaf(app, "ui.docs.t.talk.alice"), "1");
+  EXPECT_EQ(leaf(app, "ui.docs.t.talk.bob"), "0");
+  EXPECT_EQ(leaf(app, "ui.docs.t.reach"), "no") << "the room's tree is out of a program's reach";
 }
 
 // The verbs: (room-roster ROOM KIND [LIMIT]) lists the bridged users apart or with the

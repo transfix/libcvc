@@ -564,7 +564,13 @@ int scheduler::execute(const std::string &script, const execute_options &opts) {
   proc.signal_handlers = opts.signal_handlers;
   proc.on_complete = opts.on_complete;
   proc.create_time = std::chrono::steady_clock::now();
-  proc.state = evaluator_.create_state(script, opts.env, parse_options_);
+  if (opts.dialect) {
+    parse_options popts = parse_options_;
+    popts.dialect = *opts.dialect;
+    proc.state = evaluator_.create_state(script, opts.env, popts);
+  } else {
+    proc.state = evaluator_.create_state(script, opts.env, parse_options_);
+  }
   proc.state.data_step_nodes = data_options_.step_nodes;
   proc.state.stats.start();
   procs_.insert(std::move(pp));

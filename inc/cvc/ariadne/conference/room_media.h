@@ -121,6 +121,10 @@ public:
   // in a terminal: voices are taken in and never played).
   static void install(cvc::app &app, std::shared_ptr<media_output> out);
   static std::shared_ptr<media_output> for_app(cvc::app &app);
+  // Whether APP's output has a device to play through (one the host installed with set_device):
+  // the `audio.out` capability (requires.h). Asks without making the device-less one.
+  static bool app_has_device(cvc::app &app);
+  bool has_device() const { return static_cast<bool>(_device.open); }
 
 private:
   std::unique_ptr<cvc::voice_mixer> _mixer;

@@ -94,6 +94,7 @@
 #include <cvc/state/state_exec/coverage_report.h> // dsl_shard
 #include <cvc/state/state_exec/exec_coordinator.h>
 #include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/printer.h> // cvc exec --print
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
@@ -3331,7 +3332,10 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "Examples:\n"
       "  cvc exec -e '(+ 1 2 3)'\n"
       "  cvc exec -f script.sx\n"
-      "  cvc exec -e '(state-set! \"scene.camera.x\" 1.5)'\n");
+      "  cvc exec -f script.clew                (a *.clew file is read as clew, docs/CLEW.md)\n"
+      "  cvc exec -e '(state-set! \"scene.camera.x\" 1.5)'\n"
+      "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
+      "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
@@ -3340,7 +3344,14 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "name,n", po::value<std::string>()->default_value("cli"), "process name")(
       "coverage", po::value<std::string>(),
       "DSL coverage: write an ari-coverage/1 shard into DIR (CVC_ARI_COVERAGE=DIR does too); "
-      "cvc coverage report adds shards up");
+      "cvc coverage report adds shards up")(
+      "dialect", po::value<std::string>(),
+      "how the script is written: sexp or clew (docs/CLEW.md); by default a file named *.clew "
+      "is clew and anything else s-expressions")(
+      "print", po::value<std::string>(),
+      "write the script's forms to stdout as sexp or clew (docs/CLEW.md), instead of running it; "
+      "comments are not kept")("width", po::value<std::size_t>()->default_value(96),
+                               "with --print: the columns a line may take before a list breaks");
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
@@ -3369,6 +3380,31 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     script = vm["expression"].as<std::string>();
   }
 
+  // How the script is written: --dialect, else clew for a *.clew file, else s-expressions.
+  const auto dialect_named = [](const std::string &option, const std::string &name) {
+    if (name == "clew")
+      return cvc::state_exec::text_dialect::clew;
+    if (name != "sexp")
+      throw std::runtime_error(option + " takes sexp or clew, not " + name);
+    return cvc::state_exec::text_dialect::sexp;
+  };
+  cvc::state_exec::text_dialect dialect = cvc::state_exec::text_dialect::sexp;
+  if (vm.count("dialect"))
+    dialect = dialect_named("--dialect", vm["dialect"].as<std::string>());
+  else if (vm.count("file") &&
+           std::filesystem::path(vm["file"].as<std::string>()).extension() == ".clew")
+    dialect = cvc::state_exec::text_dialect::clew;
+
+  if (vm.count("print")) {
+    cvc::state_exec::print_options popts;
+    popts.dialect = dialect_named("--print", vm["print"].as<std::string>());
+    popts.width = vm["width"].as<std::size_t>();
+    cvc::state_exec::parse_options read;
+    read.dialect = dialect;
+    std::cout << cvc::state_exec::print_script(cvc::state_exec::parse_all(script, read), popts);
+    return 0;
+  }
+
   // The registry outlives the scheduler, which merges its counts into it as it goes.
   std::unique_ptr<cvc::state_exec::coverage_registry> coverage;
   if (!coverage_dir.empty()) {
@@ -3395,6 +3431,7 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   opts.name = vm["name"].as<std::string>();
   opts.max_steps = vm["max-steps"].as<uint64_t>();
   opts.max_time = vm["max-time"].as<double>();
+  opts.dialect = dialect;
 
   int pid = sched.execute(script, opts);
 

@@ -3959,6 +3959,13 @@ struct Runtime::Impl {
   Processes processes_of(const ProcessesSpec &spec, const std::string &scope) const;
   bool wants_own_process(const MountSlot &slot, const Widget &w) const;
   std::string start_sandbox(MountSlot &slot); // "" started, else why not
+  // SH17d the launcher every sandbox process starts from (an open's, a move's), made at the first.
+  SandboxLauncher &sandbox_launcher();
+  // SH17d `p` was refused as from another build and its launcher now starts its fallback: true
+  // when its start is to be tried once more (the shell says why, once).
+  bool falls_back(const SandboxProcess &p);
+  // SH17d its slot's decode and player routes, made the first time, given its slot's process.
+  void route_decodes(MountSlot &slot);
   // 4.7 its process answered: "not isolated" unless the OS confines that process.
   void note_confinement(const std::string &sub, MountSlot &slot);
   void open_or_start(MountSlot &slot, const Widget &w);
@@ -10099,24 +10106,47 @@ bool Runtime::Impl::icons_apart(const std::string &scope) {
   return own;
 }
 
-std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
+// SH17d-7b (SH17-Q17) the launcher this shell's sandbox processes start from, made at the first,
+// an application's open or a move's (SH17f): a shell that plays media starts ari-sandbox-media
+// where it is installed beside ari-sandbox, so its applications' players decode in their processes;
+// else ari-sandbox, whose players fail, saying it plays no media. One of another build than this
+// libcvc (a stale build, a libcvc published again without it) falls back on ari-sandbox, so its
+// applications start with players that fail as they would without it (falls_back).
+SandboxLauncher &Runtime::Impl::sandbox_launcher() {
   if (!sandboxes_) {
-    // SH17d-7b (SH17-Q17) a shell that plays media starts ari-sandbox-media where it is installed
-    // beside ari-sandbox, so its applications' players decode in their processes; else ari-sandbox,
-    // whose players fail, saying it plays no media.
     SandboxOptions o = sandbox_options_;
-    if (o.binary.empty() && media::have_player_factory(app))
+    if (o.binary.empty() && media::have_player_factory(app)) {
       o.binary = sandbox_binary("ari-sandbox-media");
+      if (!o.binary.empty()) {
+        o.fallback = sandbox_binary();
+        o.fallback_args = o.extra_args;
+      }
+    }
     sandboxes_ = std::make_unique<SandboxLauncher>(o);
   }
-  sandboxes_->set_max_processes(
-      slot.processes ? processes_of(*slot.processes, slot.parent_scope).max : kSandboxMaxDefault);
-  std::string why;
-  slot.process = sandboxes_->start(slot.as, &why);
-  slot.responding = true;
-  // SH17d what it binds is decoded in its process: the store sends its scope's requests there, the
-  // image cache its widgets' pictures, its scene's nodes the files they name (SH17d-6), and its
-  // players their media (SH17d-7b).
+  return *sandboxes_;
+}
+
+// SH17d its process's Hello named another build (kSandboxAnotherBuild), and its launcher has a
+// fallback: the first such refusal switches the launcher to it for good, each start refused so
+// is tried once more (a start from the fallback is never tried again), and the log says why.
+bool Runtime::Impl::falls_back(const SandboxProcess &p) {
+  if (!sandboxes_ || !sandboxes_->fall_back(p))
+    return false;
+  warn_once("ari: " + p.binary().filename().string() + " is from another build (" +
+            p.hello().build_id + "; this shell's libcvc is " + sandbox_build_id() +
+            "): its sandbox processes start from " +
+            sandboxes_->options().fallback.filename().string() + " instead");
+  return true;
+}
+
+// SH17d what an application in a process of its own binds is decoded in that process: the store
+// sends its scope's requests there, the image cache its widgets' pictures, its scene's nodes the
+// files they name (SH17d-6), and its players their media (SH17d-7b). Its slot's routes are made and
+// registered for its scope the first time, at its process's start or its move out (SH17f), and
+// follow the slot's process from then on. A request takes its process when it is bound, so what
+// an application bound before it moved stays decoded here.
+void Runtime::Impl::route_decodes(MountSlot &slot) {
   if (!slot.decodes) {
     slot.decodes = std::make_shared<SandboxDecodeRoute>();
     slot.players = std::make_shared<SandboxPlayerRoute>(slot.decodes);
@@ -10128,6 +10158,16 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   }
   slot.decodes->set_process(slot.process);
   slot.players->set_process(slot.process);
+}
+
+std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
+  SandboxLauncher &launcher = sandbox_launcher();
+  launcher.set_max_processes(slot.processes ? processes_of(*slot.processes, slot.parent_scope).max
+                                            : kSandboxMaxDefault);
+  std::string why;
+  slot.process = launcher.start(slot.as, &why);
+  slot.responding = true;
+  route_decodes(slot);
   // SH17d-7c its scope's state is its process's replica: a stream the shell opens for it, at its
   // calls, keeps no descriptor there.
   if (slot.process)
@@ -10137,7 +10177,8 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
 }
 
 // 4.7 each process it runs in, once that answers (its first, one opened again, the one it moved
-// to): no platform confines a sandbox process until SH17e, so its badge says "not isolated".
+// to): where the OS does not confine it (SH17e: a platform not done yet, or the shell's check at
+// its Hello did not pass), its badge says "not isolated".
 void Runtime::Impl::note_confinement(const std::string &sub, MountSlot &slot) {
   slot.not_isolated = !slot.process || !slot.process->confined();
   if (slot.wrapper)
@@ -10167,6 +10208,11 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     const SandboxState st = slot.process ? slot.process->state() : SandboxState::stopped;
     if (st == SandboxState::starting)
       return;
+    if (st == SandboxState::stopped && slot.process && falls_back(*slot.process)) {
+      if (const std::string why = start_sandbox(slot); !why.empty()) // again, from the fallback
+        return refuse_mount(slot, why);
+      return;
+    }
     slot.awaiting_hello = false;
     if (st == SandboxState::stopped)
       return stop_sandboxed(sub, slot,
@@ -10232,6 +10278,11 @@ void Runtime::Impl::watch_sandboxes() {
     SandboxProcess *p = slot.process.get();
     const SandboxState st = p ? p->state() : SandboxState::stopped;
     if (p && st == SandboxState::stopped && !p->stopped_by_shell()) {
+      if (slot.holding && falls_back(*p)) { // opened again: once more, from the fallback
+        if (const std::string why = start_sandbox(slot); !why.empty())
+          stop_sandboxed(sub, slot, why);
+        continue;
+      }
       stop_sandboxed(sub, slot, p->reason());
       continue;
     }
@@ -10298,6 +10349,9 @@ void Runtime::Impl::sync_replica(const std::string &sub, MountSlot &slot) {
     sync_link(sub, slot); // SH17c its programs' link goes with it
     return;
   }
+  // 4.8 one cap, two sides: the OS's limit, its cap plus its base, backs the replica's (SH17e; a
+  // process the OS does not confine has none). Set again only when the cap changes.
+  slot.process->set_memory_limit(slot.budget.memory);
   if (!(slot.replica && slot.replica->process() == slot.process)) {
     slot.replica = std::make_unique<SandboxReplica>(app, slot.process, sub);
     feed_replica(sub, slot); // its holes before its snapshot
@@ -10993,8 +11047,9 @@ void Runtime::Impl::bind_remote_processes(const cvc::state_exec::environment_ptr
 // is thawed and tried again next frame, and after a second the move is given up, saying why. Once
 // eligible, one snapshot_family goes to the new process with the mount's state, and the family
 // stays frozen here until that process says it restored it, frozen, with the same pids. Then the
-// shell kills its copies, routes the application there and lets it run; on a refusal, or no answer
-// in 5 s, it kills that process and thaws its copies. The family never runs on both sides at once.
+// shell kills its copies, routes the application there (its programs, and what it binds from then
+// on: route_decodes) and lets it run; on a refusal, or no answer in 5 s, it kills that process and
+// thaws its copies. The family never runs on both sides at once.
 
 bool Runtime::Impl::can_move_out(const std::string &sub) const {
   const auto it = mount_slots_.find(sub);
@@ -11026,12 +11081,11 @@ void Runtime::Impl::begin_move(const std::string &sub, MountSlot &slot, bool by_
   for (const auto &[w, scope] : mounts_widgets_) // its slot's processes: setting, for the limit
     if (!w->bind.empty() && w->mounts && resolve_at(scope, w->bind) == slot.slot_key)
       m->processes = w->mounts->processes;
-  if (!sandboxes_)
-    sandboxes_ = std::make_unique<SandboxLauncher>(sandbox_options_);
-  sandboxes_->set_max_processes(m->processes ? processes_of(*m->processes, slot.parent_scope).max
-                                             : kSandboxMaxDefault);
+  SandboxLauncher &launcher = sandbox_launcher(); // the binary an open starts (SH17d)
+  launcher.set_max_processes(m->processes ? processes_of(*m->processes, slot.parent_scope).max
+                                          : kSandboxMaxDefault);
   std::string why;
-  m->process = sandboxes_->start(slot.as, &why);
+  m->process = launcher.start(slot.as, &why);
   slot.move = std::move(m);
   if (!slot.move->process)
     roll_back_move(sub, slot, why);
@@ -11077,6 +11131,14 @@ void Runtime::Impl::step_moves() {
       continue;
     }
     const SandboxState st = m.process->state();
+    if (st == SandboxState::stopped && m.phase == MoveOut::Phase::starting &&
+        falls_back(*m.process)) {
+      std::string why; // once more, from the fallback
+      m.process = sandbox_launcher().start(slot.as, &why);
+      if (!m.process)
+        roll_back_move(sub, slot, why);
+      continue;
+    }
     if (st == SandboxState::stopped) {
       roll_back_move(sub, slot, "its process stopped: " + m.process->reason());
       continue;
@@ -11372,6 +11434,7 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
   slot.link = std::move(m.link);
   slot.own_process = true;
   cvc::ariadne::stream::stream_registry::for_app(app).set_process_scope(sub, true); // SH17d-7c
+  route_decodes(slot); // SH17d what it binds from now on is decoded there
   slot.responding = true;
   note_confinement(sub, slot); // in process it was not badged
   {

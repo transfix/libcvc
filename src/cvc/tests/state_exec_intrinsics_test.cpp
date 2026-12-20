@@ -3082,6 +3082,20 @@ TEST_P(AssignFormsTest, AFormNeedsWhatItCallsBound) {
   EXPECT_EQ(text_of("(begin (<- x 1) x)"), "1") << "a name needs nothing";
 }
 
+// `@path` reads as (ref "path") (STATE_EXEC_GRAMMAR.md, "State references"), so it reads typed
+// and is a place `<-` writes, in both evaluators.
+TEST_P(AssignFormsTest, AnAtPathIsARef) {
+  EXPECT_EQ(text_of("(begin (<- \"t.i\" 5) (+ @t.i 1))"), "6");
+  EXPECT_EQ(text_of("(begin (<- @t.i 7) @t.i)"), "7");
+  EXPECT_EQ(root()("t.i").valueTypeName(), "int");
+  EXPECT_EQ(text_of("@\"t.i\""), "7");
+  EXPECT_EQ(text_of("(begin (<- \"t.row.3\" \"x\") (<- i 3) "
+                    "(= @(string.join (list \"t.row.\" (str i)) \"\") \"x\"))"),
+            "#t");
+  EXPECT_EQ(text_of("(begin (<- \"t.p\" \"t.i\") @@t.p)"), "7") << "t.p holds the path";
+  EXPECT_EQ(text_of("@t.nothing"), "nil");
+}
+
 TEST_P(AssignFormsTest, TheIntrinsicsAreCallableByName) {
   EXPECT_EQ(text_of("(state-put \"t.n\" 12)"), "12");
   EXPECT_EQ(text_of("(state-ref \"t.n\")"), "12");

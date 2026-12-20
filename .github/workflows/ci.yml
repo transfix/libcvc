@@ -27,6 +27,11 @@ env:
   # (ACV-D5): report-only for two weeks of history, then the measured value minus 1 pp, raised
   # monthly. It is a separate figure from COVERAGE_MIN's C++ lines.
   ARI_COVERAGE_MIN: ''
+  # Days an uploaded artifact is kept. Pull requests and ci/full/** keep theirs 3 days, master and
+  # tags longer (14 for diffs and logs, 30 for packages and reports): GitHub bills the account's
+  # artifact storage, and with every lane's upload kept 90 days it reached 472 GiB (2026-12-19).
+  ARTIFACT_DAYS: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) && '14' || '3' }}
+  ARTIFACT_DAYS_LONG: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) && '30' || '3' }}
 
 # Concurrency, workflow level:
 #  * Pull requests: one run per PR (the group names its number). A newer
@@ -1487,6 +1492,7 @@ jobs:
           name: volrover-goldens
           path: ${{ runner.temp }}/volrover-goldens/check
           if-no-files-found: ignore
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # cvc::mol's T1 goldens (tools/texmol-goldens/README.md): build TexMol's PDB parser and GOABlur
   # from transfix/TexMol at the pinned sha, run them on PDB entry 1GRL, and require the committed
@@ -1543,6 +1549,7 @@ jobs:
             ${{ runner.temp }}/texmol-goldens/check-f2d
             ${{ runner.temp }}/texmol-goldens/check-skin
           if-no-files-found: ignore
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # ari in the browser (roadmap §16.4): the FTXUI terminal backend built for single-threaded wasm,
   # the target the gh-pages gallery serves (no COOP/COEP there). Builds the `ari` web target
@@ -1800,6 +1807,7 @@ jobs:
             build-wasm/bin/ari-web.js
             build-wasm/bin/ari-web.css
             build-wasm/bin/xterm/
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # arigl-web, the stock browser host (cvcpkg/recipes/arigl-web): arigl, and ari's terminal page,
   # built to single-threaded wasm with no documents of their own, by the recipe's own script (which
@@ -2006,6 +2014,7 @@ jobs:
         with:
           name: arigl-web
           path: stage-arigl-web/share/arigl-web
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # ariglx-web, the same shell with an embedded Python (cvcpkg/recipes/ariglx-web, roadmap phases
   # W1 and W3): CPython, pycvc, pycvc_gl and numpy linked into one module, the stdlib and the
@@ -2633,7 +2642,7 @@ jobs:
           name: ari-golden-${{ runner.os }}-${{ matrix.name }}
           path: build/src/cvcGL/ari_golden/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
       - name: Generate coverage report
         if: matrix.kind == 'libcvc' && matrix.build_type == 'Debug'
@@ -2687,25 +2696,13 @@ jobs:
           # indistinguishable in the run UI.
           name: coverage-report-${{ matrix.name }}
           path: build/coverage_html/
-          retention-days: 30
-
-      # Flag `cpp`, so the C++ figure stays apart from the Ariadne one (flag `ariadne-dsl`, below);
-      # codecov.yml gives each flag its own statuses.
-      - name: Upload coverage to Codecov
-        if: matrix.kind == 'libcvc' && matrix.build_type == 'Debug'
-        uses: codecov/codecov-action@v4
-        with:
-          files: build/coverage_filtered.info
-          flags: cpp
-          fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
 
       # ── Ariadne document and DSL coverage (ACV-6; docs/ARIADNE.md section 13) ──
-      # The shards "Run tests" wrote, over tools/ari_coverage/code_base.txt: lcov, genhtml's pages
-      # and the Markdown summary (into the job summary), by tools/ari_coverage/ci_lane.sh, which
-      # holds no libcvc path so another repository's CI can run it (ACV-9). The gate is the last
-      # step, as the C++ one is.
+      # The shards "Run tests" wrote, over tools/ari_coverage/code_base.txt: the per-file text
+      # report (ari-coverage.txt, printed here), lcov, genhtml's pages and the Markdown summary
+      # (into the job summary), by tools/ari_coverage/ci_lane.sh, which holds no libcvc path so
+      # another repository's CI can run it (ACV-9). The gate is the last step, as the C++ one is.
       - name: Ariadne document coverage report
         id: aricov
         if: matrix.name == 'libcvc-release'
@@ -2728,23 +2725,7 @@ jobs:
           name: ari-coverage-html
           path: ${{ runner.temp }}/aricov-report/
           if-no-files-found: error
-          retention-days: 30
-
-      # Only the lcov file: no search, no gcov plugin (the C++ upload's gcov pass takes minutes) and
-      # no line fixes, which are for C-like sources.
-      - name: Upload Ariadne document coverage to Codecov
-        if: steps.aricov.outcome == 'success'
-        uses: codecov/codecov-action@v4
-        with:
-          files: ${{ runner.temp }}/aricov-report/ari-coverage.info
-          flags: ariadne-dsl
-          name: ariadne-dsl
-          disable_search: true
-          disable_file_fixes: true
-          plugins: noop
-          fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
 
       - name: Pack libcvc tarball
         if: matrix.kind == 'libcvc'
@@ -2770,7 +2751,7 @@ jobs:
           name: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-linux-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.tar.gz
           path: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-linux-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
 
       # ── the writable-data scan (VOLROVER-LIBRARY-PORTS-ROADMAP.md 1.3, tools/singleton_scan) ──
       # No singletons in libcvc: every writable data symbol (.data, .bss, thread-locals, function
@@ -2803,7 +2784,7 @@ jobs:
         with:
           name: singleton-scan-libcvc
           path: ${{ runner.temp }}/singleton-scan/
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
       # Last step on purpose: a failed gate still leaves the coverage
       # HTML artifact and the packaged tarball uploaded above for
@@ -3076,7 +3057,7 @@ jobs:
         with:
           name: singleton-scan-pycvc
           path: ${{ runner.temp }}/singleton-scan/
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # ── Sanitizers: TSan, and ASan with UBSan, over the threaded state_exec suites ──
   # No lane ran a race detector or an address checker, and the state_exec lock work
@@ -4167,6 +4148,7 @@ jobs:
           name: sanitizers-${{ matrix.name }}-logs
           path: san-logs/
           if-no-files-found: ignore
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   package-macos:
     # Pushes only (master, tags, ci/full/**): pull requests skip the four macOS package lanes.
@@ -4464,7 +4446,7 @@ jobs:
           name: ari-golden-${{ runner.os }}-${{ matrix.name }}
           path: build/src/cvcGL/ari_golden/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
       - name: Pack libcvc zip
         if: matrix.kind == 'libcvc'
@@ -4483,7 +4465,7 @@ jobs:
           name: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-macos-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.zip
           path: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-macos-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.zip
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
 
   # ──────────────────────────── Windows packaging ────────────────────────────
   package-windows:
@@ -4859,7 +4841,7 @@ jobs:
           name: ari-golden-${{ runner.os }}-${{ matrix.name }}
           path: build/src/cvcGL/ari_golden/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
       - name: Pack libcvc zip
         if: matrix.kind == 'libcvc'
@@ -4878,4 +4860,4 @@ jobs:
           name: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-windows-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.zip
           path: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-windows-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.zip
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
