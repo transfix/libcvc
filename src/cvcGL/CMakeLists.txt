@@ -1483,6 +1483,10 @@ if(NOT EMSCRIPTEN)
   add_test(NAME cvcgl_shell_remote_golden
            COMMAND cvcgl_shell_remote_golden ${CMAKE_CURRENT_SOURCE_DIR}/test/golden
                    ${CMAKE_CURRENT_BINARY_DIR}/ari_golden)
+  # Its application runs in ari-sandbox where the platform confines it (SH17g).
+  if(TARGET ari-sandbox)
+    add_dependencies(cvcgl_shell_remote_golden ari-sandbox)
+  endif()
 endif()
 
 # Ariadne `viewport` widgets and node `tags:` (scene_views.h): each widget's mirror viewport, the

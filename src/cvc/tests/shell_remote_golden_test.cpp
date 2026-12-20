@@ -29,11 +29,21 @@
 // whose pixels cvcGL's image golden checks: cvcgl_shell_remote_golden), and `terminal`, FTXUI as
 // `ari` draws it (no scene: the applications open without theirs), clicked where the screen shows
 // the text. src/ari/tests/shell_remote_tmux_test.sh runs the same opening in tmux.
+//
+// With SH17 on (docs/roadmap/ARIADNE_SHELL_SH17.md SH17g): the shell's settings as they ship
+// (processes.own `confined`), so where this platform confines the processes the shell starts, each
+// application a link opens runs in one of its own (ari-sandbox-test here), and each check above
+// holds there too. Two more: its process is confined, and the probes (SH17e's test.probe) are
+// refused what the sandbox forbids; and killing it leaves the shell and the feed, nicotina's
+// stand-in, running. Where the platform confines none, the applications run in the shell's
+// process, as SH15 has them, and those two skip.
 
 #include "shell_remote_fixture.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/aria.h>
 #include <cvc/ariadne/ariadne.h>
@@ -41,12 +51,16 @@
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/principal.h>
+#include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
+#include <cvc/core/process.h>
 #include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/types.h>
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
 #include <optional>
@@ -56,6 +70,19 @@
 
 #ifdef CVC_SH15_HAVE_TLS
 #include "local_https_server.h"
+#endif
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <csignal>
+#include <unistd.h>
 #endif
 
 using namespace cvc::ariadne;
@@ -206,9 +233,39 @@ bool find_cell(const std::string &screen, const std::string &needle, int &x, int
   return false;
 }
 
+fs::path beside_me(const char *name) {
+  fs::path p = cvc::process::self_path().parent_path() / name;
+#if defined(_WIN32)
+  p += ".exe";
+#endif
+  return p;
+}
+
 fs::path source_root() {
   return fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
 }
+
+long long my_pid() {
+#if defined(_WIN32)
+  return static_cast<long long>(GetCurrentProcessId());
+#else
+  return static_cast<long long>(getpid());
+#endif
+}
+
+// Kill OS process `pid` at once, from outside, as the OS or a user would (no word to the shell).
+void os_kill_now(long long pid) {
+#if defined(_WIN32)
+  if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid))) {
+    TerminateProcess(h, 9);
+    CloseHandle(h);
+  }
+#else
+  ::kill(static_cast<pid_t>(pid), SIGKILL);
+#endif
+}
+
+bool starts_with(const std::string &s, const std::string &head) { return s.rfind(head, 0) == 0; }
 
 #ifdef CVC_SH15_HAVE_TLS
 
@@ -264,9 +321,13 @@ public:
     }
     art_->set_document_args({"--catalog", catalog.string(), "--open", "feed"}, "ari run shell.ari",
                             true);
-    // ARIADNE_SHELL_SH17.md SH17e-6: each application in the shell's process, as SH15 checks it
-    // (its probes run programs there); SH17g runs this golden with each in a process of its own.
-    put(app_, "ui.shell.shell.settings.processes.own", "0");
+    // ARIADNE_SHELL_SH17.md SH17g: SH17 on, as the shell's settings have it (processes.own
+    // `confined`): where this platform confines the processes the shell starts, each application
+    // opened from a link runs in one of its own. They are ari-sandbox-test, the same program with
+    // the probes (CVC_SH17_PROBES) the SH17g checks send.
+    SandboxOptions sandbox;
+    sandbox.binary = beside_me("ari-sandbox-test");
+    art_->runtime().set_sandbox_options(sandbox);
     warnings_ = art_->load(
         (source_root() / "src" / "cvc" / "ariadne" / "components" / "shell.ari").string());
   }
@@ -304,7 +365,9 @@ public:
       rt().render();
     rt().drain();
   }
-  template <class Pred> bool until(Pred pred, int ms = 15000) {
+  // Pump until `pred` holds, for at most `ms`. A minute, as the sandbox suites wait for a process:
+  // with SH17 on, each opening starts one, which a loaded machine takes a while to start.
+  template <class Pred> bool until(Pred pred, int ms = 60000) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     while (std::chrono::steady_clock::now() < deadline) {
       frame();
@@ -420,9 +483,54 @@ public:
       return ::testing::AssertionFailure() << "no answer to " << text << "\n" << drawn();
     return ::testing::AssertionSuccess();
   }
-  // Pump until application `id`'s dataset `name` has loaded, as the document reads it (its
-  // data.<name> is a link into the app's one data store): "" when it did, else its last status.
+  // Application `id`'s process of its own (SH17), or null when it runs in the shell's.
+  std::shared_ptr<SandboxProcess> process(const std::string &id) {
+    return rt().sandbox_process("ui.shell.includes." + id);
+  }
+  // What SH17e's probe `what` came to in application `id`'s process: "denied: ...", "allowed:
+  // ...", or "<no answer>" (src/ari-sandbox/confine.h, as ariadne_sandbox_confine_test sends it).
+  std::string probe(const std::string &id, const std::string &what, const std::string &path = {},
+                    long long port = 0, long long pid = 0) {
+    namespace se = cvc::state_exec;
+    const std::shared_ptr<SandboxProcess> p = process(id);
+    if (!p)
+      return "<no process>";
+    const std::optional<se::value_t> got =
+        p->request(se::make_dict({{"k", se::value_t("test.probe")},
+                                  {"what", se::value_t(what)},
+                                  {"path", se::value_t(path)},
+                                  {"port", se::value_t(static_cast<std::int64_t>(port))},
+                                  {"pid", se::value_t(static_cast<std::int64_t>(pid))},
+                                  {"mib", se::value_t(std::int64_t{0})}}),
+                   30.0);
+    if (!got)
+      return "<no answer>";
+    const se::value_t v = sandbox_field(*got, "result");
+    const auto *r = std::get_if<std::string>(&v.v);
+    const std::string result = r ? *r : std::string("<no result>");
+    std::printf("SH17g probe %s in %s (%s): %s\n", what.c_str(), id.c_str(),
+                p->confined() ? "confined" : "not confined", result.c_str());
+    return result;
+  }
+  // The test's own folder, where it wrote the feed: the user's files, as an application sees them.
+  const fs::path &dir() const { return dir_.path; }
+
+  // Pump until application `id`'s dataset `name` has loaded: "" when it did, else its last status.
+  // In the shell's process, as the document reads it (its data.<name> is a link into the app's one
+  // data store). In a process of its own, as the shell reads it: there the store link crosses as
+  // its node's own value (ARIADNE_SHELL_SH17.md 5.5, the link path), so the document's programs
+  // see no status, and the shell, which draws its windows, follows the link.
   std::string dataset(const std::string &id, const std::string &name) {
+    if (process(id)) {
+      const std::string entry = "ui.shell.includes." + id + ".data." + name;
+      std::string node, status;
+      until([&] {
+        node = cvc::state::instance(app_)(entry).linkTarget();
+        status = node.empty() ? std::string() : peek(app_, node + ".status");
+        return status == "ready" || status == "error";
+      });
+      return status == "ready" ? std::string() : status + " " + peek(app_, node + ".error");
+    }
     const std::string program = "(begin (state-set \"probe.status\" (state-get \"data." + name +
                                 ".status\")) (state-set \"probe.error\" (state-get \"data." + name +
                                 ".error\")))";
@@ -648,7 +756,7 @@ TEST_P(ShellRemoteGolden, ABusyLoopKeepsToItsBudgetTheFrameHoldsAndTheShellPosts
   };
   // n frames on the frame clock, a tenth of a second apart: how long each took to draw, and the
   // opened application's steps and time in each.
-  std::vector<double> drawn, times;
+  std::vector<double> before, drawn, times;
   std::uint64_t most_steps = 0;
   const auto run = [&](int n, std::vector<double> &frames) {
     for (int i = 0; i < n; ++i) {
@@ -659,16 +767,26 @@ TEST_P(ShellRemoteGolden, ABusyLoopKeepsToItsBudgetTheFrameHoldsAndTheShellPosts
       frames.push_back(
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
       for (const Runtime::MountState &m : g().rt().mounts())
-        if (m.scope == "ui.shell.includes.orrery" && &frames == &drawn) {
+        if (m.scope == "ui.shell.includes.orrery" && &frames != &before) {
           most_steps = std::max(most_steps, m.steps);
           times.push_back(m.time);
         }
     }
   };
-  std::vector<double> before;
   run(20, before); // the shell's frames with the application idle
   put(g().app(), "ui.shell.includes.orrery.spin", "1");
   run(50, drawn); // five seconds of them spinning: the notice comes after three held
+  // In a process of its own (SH17) its readings come from that process as it sends them, not with
+  // the frame: a host that draws fast (this test's runtime) can pass those five seconds of frame
+  // clock before three held frames' readings have come. On, frame by frame, until they have.
+  std::vector<double> after;
+  for (int i = 0;
+       i < 400 && g().process("orrery") &&
+       (most_steps == 0 || !posted(g().app(), "Orrery is using all the time it is allowed"));
+       ++i) {
+    run(1, after);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
   g().rt().set_frame_clock(std::nullopt);
   EXPECT_GT(most_steps, 0u) << "it ran";
   // Steps are counted, not timed, so they hold on any machine: never a frame past its budget.
@@ -806,6 +924,90 @@ TEST_P(ShellRemoteGolden, CloseTakesItAwayAndASecondClickOpensItFromTheCache) {
   EXPECT_EQ(g().site_server().asked("/apps/orrery.aria"), fetched) << "nothing fetched again";
   g().raise("orrery"); // on a terminal the feed, raised for the click, may be over it
   EXPECT_FALSE(g().title("Orrery [").empty()) << g().drawn();
+}
+
+// ── SH17 on (ARIADNE_SHELL_SH17.md SH17g) ───────────────────────────────────────────────────────
+
+// Opened from the link, it runs in a process of its own, confined, and from inside it the probes
+// are refused what 4.7 forbids: the user's files (the feed the test wrote), a file of its own
+// making, a socket (to its own site, which it reaches only through the shell), a process, the
+// shell's process, the clipboard, memory it could run. The feed, a local application, runs in the
+// shell's process.
+TEST_P(ShellRemoteGolden, ItsProcessIsConfinedAndRefusedWhatTheSandboxForbids) {
+  if (!sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine the processes the shell starts (SH17e): the "
+                    "applications run in the shell's process";
+  ASSERT_TRUE(g().follow("orrery-link"));
+  ASSERT_EQ(g().settle("orrery"), "open") << g().entry("orrery", "error");
+  const std::shared_ptr<SandboxProcess> p = g().process("orrery");
+  ASSERT_TRUE(p) << "a process of its own";
+  EXPECT_EQ(p->state(), SandboxState::running) << p->reason();
+  EXPECT_TRUE(p->confined());
+  EXPECT_EQ(p->binary().filename().stem().string(), "ari-sandbox-test");
+  EXPECT_FALSE(g().process("feed")) << "the feed is local: in the shell's process";
+  EXPECT_FALSE(contains(g().entry("orrery", "badge"), "not isolated"))
+      << g().entry("orrery", "badge");
+
+  const fs::path users = g().dir() / "feed.ari";
+  ASSERT_TRUE(fs::exists(users));
+  const std::string file = g().probe("orrery", "file", users.string());
+  EXPECT_TRUE(starts_with(file, "denied")) << "reading the user's file: " << file;
+  const std::string write = g().probe("orrery", "write", g().dir().string());
+  EXPECT_TRUE(starts_with(write, "denied")) << "making a file: " << write;
+  EXPECT_FALSE(fs::exists(g().dir() / "sh17-probe.txt"));
+  const std::string sock = g().probe("orrery", "socket", {}, g().site_server().port());
+  EXPECT_TRUE(starts_with(sock, "denied")) << "a socket to its own site: " << sock;
+  const std::string proc = g().probe("orrery", "process");
+  EXPECT_TRUE(starts_with(proc, "denied")) << "starting a process: " << proc;
+  const std::string shell = g().probe("orrery", "open_process", {}, 0, my_pid());
+  EXPECT_TRUE(starts_with(shell, "denied")) << "opening the shell's process: " << shell;
+  const std::string clip = g().probe("orrery", "clipboard");
+  EXPECT_TRUE(starts_with(clip, "denied")) << "the clipboard: " << clip;
+  // macOS's sandbox does not govern memory it could run without the hardened runtime (SH17e-4:
+  // MAP_JIT), so there it is printed, not checked.
+  const std::string exec = g().probe("orrery", "exec_memory");
+#if !defined(__APPLE__)
+  EXPECT_TRUE(starts_with(exec, "denied")) << "memory it could run: " << exec;
+#endif
+  // Refused, not stopped: it runs on, and its site still answers it through the shell.
+  EXPECT_TRUE(p->ping(10.0)) << p->reason();
+  EXPECT_EQ(g().entry("orrery", "status"), "open");
+  EXPECT_EQ(g().run_in("orrery", get_plain(g().site_server().url("/about.html"), "own")), "");
+  EXPECT_EQ(g().in("orrery", "own.status"), "200") << g().in("orrery", "own.error");
+}
+
+// Killed from outside, as the OS or a user would, it stops with its reason; the shell draws on,
+// and the feed, nicotina's stand-in, runs on: it answers, its credential works, and a click on
+// another post's link opens that application in a process of its own.
+TEST_P(ShellRemoteGolden, KillingItsProcessLeavesTheShellAndTheFeedRunning) {
+  if (!sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine the processes the shell starts (SH17e): the "
+                    "applications run in the shell's process";
+  ASSERT_TRUE(g().follow("orrery-link"));
+  ASSERT_EQ(g().settle("orrery"), "open") << g().entry("orrery", "error");
+  const std::shared_ptr<SandboxProcess> p = g().process("orrery");
+  ASSERT_TRUE(p);
+  ASSERT_EQ(p->state(), SandboxState::running) << p->reason();
+  os_kill_now(p->os_pid());
+  ASSERT_TRUE(g().until([&] { return g().entry("orrery", "status") == "stopped"; }))
+      << g().entry("orrery", "status") << " " << g().entry("orrery", "error");
+  EXPECT_FALSE(g().entry("orrery", "error").empty()) << "its reason";
+  EXPECT_TRUE(posted(g().app(), "Orrery stopped")) << "the shell says so";
+  EXPECT_FALSE(g().process("orrery")) << "its process is gone";
+  // The shell draws on, and the feed with it.
+  EXPECT_EQ(g().entry("feed", "status"), "open");
+  EXPECT_FALSE(g().process("feed"));
+  EXPECT_TRUE(g().shows("@bob")) << "the feed's posts\n" << g().drawn();
+  EXPECT_EQ(g().run_in("feed", "(state-set \"alive\" \"yes\")"), "");
+  EXPECT_EQ(g().in("feed", "alive"), "yes");
+  EXPECT_EQ(g().run_in("feed", get_with_txwtf(g().site_server().url("/user/me"), "me")), "");
+  EXPECT_EQ(g().in("feed", "me.status"), "200") << g().in("feed", "me.error");
+  // Another post's link opens its application, in a process of its own.
+  ASSERT_TRUE(g().follow("octet-link"));
+  ASSERT_EQ(g().settle("octet"), "open") << g().entry("octet", "error");
+  ASSERT_TRUE(g().process("octet"));
+  EXPECT_TRUE(g().process("octet")->confined());
+  EXPECT_EQ(g().entry("orrery", "status"), "stopped") << "the killed one stays stopped";
 }
 
 INSTANTIATE_TEST_SUITE_P(Hosts, ShellRemoteGolden, ::testing::Values("runtime", "terminal"),
