@@ -1994,6 +1994,44 @@ scene:
       material: { color: [0.2, 0.8, 0.3], opacity: { bind: zone.alpha, default: 0.4 } }
 ```
 
+**Level of detail.** `lod: true` on a geometry node draws its mesh as a LOD ladder
+(`cvc::gl::LodGraphicsNode`): the mesh itself at once, then coarser rungs, built off the frame
+thread, that it switches to as the camera backs away. On screen the error a rung makes is kept
+under a couple of pixels (`cvc::lod`'s `balanced` preset; `aggressive` in a browser), so a far
+mesh draws a fraction of its triangles and a near one draws them all ([LOD_API.md](LOD_API.md)):
+
+```yaml
+scene:
+  nodes:
+    - node: globe
+      source: { file: earth/sphere.ply }
+      lod: true
+      material: { texture: earth/atlas.jpg, uv: { scale: [1, 0.5], offset: [0, 0.5] } }
+      shader: { fragment: [ { at: "//VTK::TCoord::Impl", code: "..." } ] }
+      clip: { planes: [ { normal: [0, 0, 1] } ] }
+```
+
+- **What every rung wears.** Each rung is styled as the node's own mesh would be: its material,
+  its texture through the UVs the ladder keeps (the decimation opens no seams and moves no UV off
+  its point), its `uv:` block, its `shader:` splices or preset, its opacity (bound or not) and
+  `opaque:`, and its `casts_shadow`. The texture is read once; the rungs share one GPU copy of
+  it. The node's `clip:` clips every rung. Its id, transform, `visible:`, `tags:` and `label:`
+  are the ladder's.
+- **What can be one.** A mesh file, a URI or an `assets:` entry. `lod: true` on a primitive, a
+  heightfield, a node with a live texture stream (`texture: { stream }`), a `body:`, a `model:`
+  or `children:` warns and draws it whole, as does one of fewer than 64 triangles.
+- **Where it switches.** By the node's distance from the camera of the view that draws it: the
+  main view, a `scenes:` entry's viewport or a mounted document's. The ladder's errors are
+  scaled by the node's world scale, so a node its transform enlarges stays fine further out.
+  Each ladder says what it draws in its node's keys: `lod.rung` (0 is the full mesh) and
+  `lod.rungs` (`graphics.root.children.globe.lod.rung`).
+- **Who does it.** `arigl` in a window, `arigl --terminal` and the browser build ladder only the
+  nodes that say `lod: true`; `CVC_ARIGL_LOD=0` draws them whole. A relay room (`room_view`)
+  ladders every mesh of 4096 triangles or more that does not say `lod: false`. `ari` draws no
+  scene. LOD is a render proxy: physics, navigation and picking see the full mesh.
+- **Not yet:** coarser rungs of the texture itself (mip levels are the GPU's), streaming finer
+  textures in as a node comes near, and rungs that are a node's children (a quadtree of tiles).
+
 **Physically based materials.** `material: { pbr: ... }` shades a geometry node physically, with
 VTK's PBR, in place of the Phong keys. The scene's `environment:` is the light that reaches it
 from all round:

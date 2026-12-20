@@ -336,7 +336,11 @@ void warn_clip_capability(GraphicsNode &node, const cvc::ariadne::SceneNode &n,
   const int count = node.clipPlaneCount();
   if (count == 0)
     return;
-  const int cap = node.maxClipPlanes();
+  int cap = node.maxClipPlanes();
+  // A ladder draws nothing itself: its rungs, its children, are what its planes clip.
+  if (auto *lod = dynamic_cast<LodGraphicsNode *>(&node))
+    if (const std::shared_ptr<GeometryNode> r = lod->rung(std::max(0, lod->activeRung())))
+      cap = r->maxClipPlanes();
   const bool draws = n.type == "geometry" || n.type == "volume" || n.type == "volren" ||
                      n.type == "volslice" || cap > 0;
   if (!draws)
@@ -777,30 +781,75 @@ bool read_node_geometry_and_field(SceneGraph &sg, const cvc::ariadne::SceneNode 
                                   std::shared_ptr<const cvc::height_field> &field,
                                   std::vector<std::string> *warnings);
 
+void transform_uvs(cvc::geometry::uvs_t &uvs, const cvc::ariadne::SceneNode &n); // below
+
+// A geometry node's `lod:` (§5.4, Level of detail): 1 for `lod: true`, 0 for `lod: false`, -1 when
+// it says neither. The key stays in the node's props, where a custom type (entity_layer,
+// swarm_layer) reads a `lod:` of its own.
+int node_lod_request(const cvc::ariadne::SceneNode &n, std::vector<std::string> *warnings) {
+  const cvc::ariadne::Value *v = n.props.find("lod");
+  if (!v)
+    return -1;
+  if (!v->is_scalar()) {
+    warn(warnings, "ari: scene node '" + n.id + "': lod: takes true or false -- ignored");
+    return -1;
+  }
+  return v->as_bool(false) ? 1 : 0;
+}
+
 // RealizeOptions::lod: whether geometry node `n`, whose mesh is `geom`, realizes as a LOD ladder.
+// A node that asks for one with `lod: true` and cannot be one is told why.
 bool lod_eligible(const cvc::ariadne::SceneNode &n, const cvc::geometry &geom,
-                  const RealizeOptions &options) {
-  if (!options.lod)
+                  const RealizeOptions &options, std::vector<std::string> *warnings) {
+  const int asked = node_lod_request(n, warnings);
+  if (!options.lod || asked == 0 || (asked < 0 && !options.lod_auto))
     return false;
-  // A mesh asset only. A primitive is a handful of triangles, and a heightfield is the terrain
-  // bodies collide with and custom nodes sample (out.height_fields).
-  if (n.has_heightfield || !n.source_primitive.empty() || n.source_file.empty())
+  // A mesh only: a file, a URI or an asset. A primitive is a handful of triangles, and a
+  // heightfield is the terrain bodies collide with and custom nodes sample (out.height_fields).
+  // Nothing a ladder cannot carry: a live texture stream binds to one GeometryNode, a body is made
+  // from the node's own GeometryNode (realize_physics), a `model:` draws in place of the node's own
+  // mesh, and children would nest under a node whose rungs come and go. Its texture, shader and
+  // clip it can: every rung is styled as the node's own GeometryNode would be, and its planes clip
+  // its rungs, its children.
+  const char *why = nullptr;
+  if (n.has_heightfield)
+    why = "a heightfield is not laddered";
+  else if (!n.source_primitive.empty())
+    why = "a primitive is not laddered";
+  else if (n.source_file.empty() && n.source_asset.empty())
+    why = "it draws no mesh";
+  else if (!n.material_texture_stream.empty())
+    why = "its texture is a live stream";
+  else if (n.body.present)
+    why = "it has a body";
+  else if (n.props.find("model"))
+    why = "a model: draws in its place";
+  else if (!n.children.empty())
+    why = "it has children";
+  const std::uint64_t tris = geom.num_tris() + 2 * geom.num_quads();
+  if (!why && asked > 0 && tris < 64)
+    why = "it has fewer than 64 triangles";
+  if (why) {
+    if (asked > 0)
+      warn(warnings, std::string("ari: scene node '") + n.id + "': lod: true, but " + why +
+                         " -- drawn without levels of detail");
     return false;
-  // Nothing a ladder cannot carry: a texture, shader or clip is set up on one GeometryNode, a body
-  // is made from the node's own GeometryNode (realize_physics), and children would nest under a
-  // node whose rungs come and go.
-  if (!n.material_texture.empty() || !n.material_texture_stream.empty() || n.shader.present ||
-      n.clip.present || n.body.present || !n.children.empty())
-    return false;
-  return geom.num_tris() + 2 * geom.num_quads() >= options.lod_min_tris;
+  }
+  return asked > 0 || tris >= options.lod_min_tris;
 }
 
 // A geometry node realized as a LOD ladder, created where its GeometryNode would have been: under
-// `parent`, or at the top level with sg.addGraphics' last-wins registration. Every rung gets the
-// node's material; the cache shows `geom` at once and adds the coarser rungs when they are built.
-std::shared_ptr<LodGraphicsNode>
-realize_lod_geometry(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const cvc::geometry &geom,
-                     GraphicsNode *parent, LodPyramidCache &cache) {
+// `parent`, or at the top level with sg.addGraphics' last-wins registration. Every rung is styled
+// as the node's own GeometryNode would be: its material, its texture, its shader, its opacity and
+// opaque flag. The texture is read once, here; the first rung wears it and the others share its
+// vtkTexture, so the GPU holds one copy. The UV transform is applied to `geom` before its ladder is
+// built, so every rung has it. The cache shows `geom` at once and adds the coarser rungs when they
+// are built.
+std::shared_ptr<LodGraphicsNode> realize_lod_geometry(SceneGraph &sg,
+                                                      const cvc::ariadne::SceneNode &n,
+                                                      cvc::geometry geom, GraphicsNode *parent,
+                                                      LodPyramidCache &cache,
+                                                      std::vector<std::string> *warnings) {
   std::shared_ptr<LodGraphicsNode> lod;
   if (parent) {
     lod = parent->addGraphicsChild<LodGraphicsNode>(n.id);
@@ -810,9 +859,45 @@ realize_lod_geometry(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const cvc
     lod = sg.getGraphicsRoot()->addGraphicsChild<LodGraphicsNode>(n.id);
     sg.registerGraphics(n.id, lod); // name-map parity + grid enclosure for a top-level node
   }
+  std::shared_ptr<const cvc::image> texture;
+  if (!n.material_texture.empty()) {
+    cvc::ariadne::ResolvedFile tex = cvc::ariadne::resolve_node_file(
+        sg.appContext(), n.material_texture, n.base_dir, n.sandbox != nullptr);
+    if (!tex.ok) {
+      warn(warnings, "ari: scene node '" + n.id + "': texture " + tex.error);
+    } else {
+      try {
+        texture = std::make_shared<const cvc::image>(cvc::ariadne::read_scene_source_picture(
+            sg.appContext(), n, "texture", n.material_texture, tex));
+      } catch (const std::exception &e) {
+        warn(warnings,
+             "ari: scene node '" + n.id + "': texture '" + n.material_texture + "': " + e.what());
+      }
+    }
+  }
+  if (n.has_uv_transform && !geom.const_uvs().empty())
+    transform_uvs(geom.uvs(), n); // copy-on-write: only the UVs are new
+  // A shader preset the app lacks is said once, here, not once a rung.
+  if (n.shader.present && !n.shader.preset.empty() &&
+      !has_shader_preset(sg.appContext(), n.shader.preset))
+    warn(warnings,
+         "ari: scene node '" + n.id + "': unknown shader preset '" + n.shader.preset + "'");
   // Set before the first rung exists, so no rung ever draws unstyled. The style lives as long as
   // the node and the Scene may not (a room scene is read into a temporary): it holds a copy.
-  lod->setRungStyle([spec = n](GeometryNode &g) { apply_node_material(g, spec); });
+  const std::weak_ptr<LodGraphicsNode> self = lod;
+  lod->setRungStyle([spec = n, texture, self](GeometryNode &g) {
+    apply_node_material(g, spec);
+    if (texture) {
+      const std::shared_ptr<LodGraphicsNode> ladder = self.lock();
+      const std::shared_ptr<GeometryNode> first =
+          ladder && ladder->rungCount() > 0 ? ladder->rung(0) : nullptr;
+      if (first && first.get() != &g && first->hasTexture())
+        g.shareTexture(first);
+      else
+        g.setTexture(*texture);
+    }
+    apply_mesh_keys(g, spec, nullptr); // shader splices, opacity, opaque, casts_shadow
+  });
   cache.attach(lod, geom);
   return lod;
 }
@@ -949,9 +1034,9 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
     }
     if (field)
       out.height_fields[n.id] = field; // the grid this node draws, for bodies and custom nodes
-    if (lod_eligible(n, geom, options)) {
+    if (lod_eligible(n, geom, options, warnings)) {
       std::shared_ptr<LodGraphicsNode> lod =
-          realize_lod_geometry(sg, n, geom, parent, *options.lod);
+          realize_lod_geometry(sg, n, geom, parent, *options.lod, warnings);
       out.lod_nodes.push_back(lod);
       node = lod;
     } else {
@@ -1166,6 +1251,44 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
   // Children nest UNDER this node, so each child's transform is local to it.
   for (const auto &c : n.children)
     realize_node(sg, c, bind_prefix, out, node.get(), bodies, options, warnings, assets);
+}
+
+// --- level of detail (§5.4) ---------------------------------------------------------------------
+
+// RealizeOptions::lod_select: the scene's ladders, each at the rung its distance from this
+// renderer's camera affords (LodGraphicsNode::select, with its hysteresis), the pyramids that
+// finished building since the last frame attached first. Each ladder's node keys lod.rung and
+// lod.rungs say what it draws. A switch re-bakes the shadow maps, as room_view's pass does.
+void select_scene_lod(RealizedScene &r, vtkRenderer *renderer) {
+  r.lod_cache->poll();
+  if (r.lod_nodes.empty() || !renderer || !renderer->GetActiveCamera())
+    return;
+  const cvc::lod::view_params view =
+      make_view_params(renderer, cvc::lod::preset_view(r.lod_preset));
+  bool changed = false;
+  for (auto it = r.lod_nodes.begin(); it != r.lod_nodes.end();) {
+    const std::shared_ptr<LodGraphicsNode> node = it->lock();
+    if (!node) {
+      r.lod_published.erase(*it);
+      it = r.lod_nodes.erase(it);
+      continue;
+    }
+    const int before = node->selectedRung();
+    const int rung = node->select(view);
+    changed = changed || (before >= 0 && rung != before);
+    std::pair<int, int> &said = r.lod_published.try_emplace(*it, -2, -2).first->second;
+    if (r.app && said != std::make_pair(rung, node->rungCount())) {
+      if (said.first != rung)
+        cvc::ariadne::write<int>(*r.app, node->stateName("lod.rung"), rung);
+      if (said.second != node->rungCount())
+        cvc::ariadne::write<int>(*r.app, node->stateName("lod.rungs"), node->rungCount());
+      said = {rung, node->rungCount()};
+    }
+    ++it;
+  }
+  std::erase_if(r.lod_published, [](const auto &kv) { return kv.first.expired(); }); // copies gone
+  if (changed && r.sg)
+    r.sg->invalidateShadowBake();
 }
 
 // --- repeat: (§5.4) ------------------------------------------------------------------------------
@@ -2360,6 +2483,11 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   out.entity_labels = scene.entity_labels;
   out.data = scene.data;
   out.height_fields = options.height_fields; // the host's grounds, before a node names one
+  if (options.lod_select && options.lod) {   // tick_scene selects the ladders' rungs (§5.4)
+    out.lod_cache = options.lod;
+    out.lod_select = true;
+    out.lod_preset = options.lod_preset;
+  }
   if (!scene.entity_labels.empty()) // the labels' layer now, so it is this scene's (out.created)
     LabelLayerNode::of(sg);
   // The scene's one wind (O14): its keys before any node reads its wind (scene_wind.h).
@@ -2999,6 +3127,9 @@ cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *r
   for (const auto &t : realized.scene_ticks)
     if (t)
       t(renderer, realized, clock_step);
+  // Level of detail last, once everything that moves a node this frame has moved it.
+  if (realized.lod_select && realized.lod_cache)
+    select_scene_lod(realized, renderer);
   return clock_step;
 }
 
