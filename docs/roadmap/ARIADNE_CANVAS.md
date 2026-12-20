@@ -1063,6 +1063,32 @@ becomes the picture, its text form stays. CV8a supersedes CV7's first item.
   - `fuzz_rich_text` checks that the pieces are the runs' text in order, cut only between
     clusters.
 
+*As built, CV9b (2026-12-20): item 4 and the ImGui golden.*
+
+- The faces are the UI font's own family's files, found beside it by their usual names
+  (`ImGuiOverlay::uiFontFace`): Arial's on Windows, DejaVu's, Liberation's or Noto's on Linux. A
+  face is loaded with the UI font's fallbacks merged under it, so an emoji in a bold run is
+  Twemoji's still. A style with no face of its own takes the nearest (bold italic: the bold face,
+  slanted) and synthesizes the rest as before.
+- The bundle gains no faces. Bundling DejaVu Sans Mono's would add about 840 KB to the browser
+  builds' download, and the golden harness's pinned font stays Liberation Sans Regular alone.
+  Liberation's faces beside it would redraw every golden with bold text. So the conformance
+  document's ImGui golden shows the synthesized styles. `cvcgl_imgui_fonts` checks the face
+  lookup with copies of the bundled font under a family's names.
+- A character the face has no glyph for is a box as wide as ImGui's fallback glyph, which it
+  measured. `RichTextEvent::missing_glyph` names the first, and the core warns of one once a
+  document. A mark the font lacks is left out, where ImGui drew its fallback glyph. With the
+  pinned font alone, the golden's CJK, emoji and Devanagari are boxes.
+- ImGui draws glyph by glyph, with no shaping. The golden showed two results of that, both now
+  fixed. Liberation Sans has a visible glyph for ZWJ, which ImGui drew between a family's emoji.
+  And a decomposed é had its accent two pixels right of the e. `cvc::text` gains two generated
+  tables. `default_ignorable` (Default_Ignorable_Code_Point) lists what is never drawn, whatever
+  the font has. `compose` holds 961 canonical composition pairs, checked against Perl's NFC, so
+  the composition exclusions stay out. A letter and the marks after it that compose are drawn as
+  the composed character where the face has it.
+- `cvcgl_ari_golden` draws documents from elsewhere in the tree (`kSharedDocuments`), so the
+  conformance document has one source for every backend.
+
 **CV10, a game** (needs CV1b, CV4 and CV5). An original example,
 `examples/ariadne/documents/canvas_sparks.ari`: a ship steered by the keys collects sparks and
 dodges debris, all of it drawn from one sheet as a `sprites` batch, using the clock and keys of

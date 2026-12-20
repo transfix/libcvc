@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/rich_text.h> // §5.20 layout_rich_text
+#include <cvc/core/text.h>         // §5.20 the characters a face lacks
 #include <cvc/gl/Clipboard.h>    // set_clipboard
 #include <cvc/gl/ImGuiBinding.h> // cvc::gl::ui::*
 #include <cvc/gl/ImGuiOverlay.h>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <mutex> // §10.8 a file dialog's answer, from SDL's thread
 #include <string>
+#include <string_view> // for_each_drawable
 #include <vector>
 #if defined(CVC_ENABLE_SDL) && !defined(__EMSCRIPTEN__)
 #include <SDL3/SDL.h> // §10.8 SDL_ShowOpenFileDialog
@@ -71,6 +73,78 @@ constexpr float kFitFloor = 120.0f; // a fitting window's smallest limit, howeve
 float ui_px(float v) {
   const ImGuiStyle &s = ImGui::GetStyle();
   return v * s.FontScaleMain * s.FontScaleDpi;
+}
+
+// §5.20 a rich text's characters as a face draws them, with no shaping engine:
+//   - one never drawn (cvc::text::default_ignorable: a ZWJ, a variation selector) is left out,
+//     whatever glyph the face has for it;
+//   - a character and the marks after it that compose into one the face has (e and U+0301: é) are
+//     that one, which the font positions better than ImGui does a mark;
+//   - a character the face has no glyph for, which ImGui would draw as its fallback ('?' or
+//     U+FFFD), is a box, as wide as that fallback; one with no width of its own (a mark) that it
+//     lacks is left out.
+// Calls `emit(s, missing)` for each piece in order: `s` to draw as text (missing 0), or the
+// character the face lacks (`missing`, its code point) to draw as a box. `s` lasts the call.
+template <class Emit> void for_each_drawable(ImFont *face, std::string_view t, Emit &&emit) {
+  const auto has = [face](char32_t cp) {
+    return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
+  };
+  std::size_t from = 0, i = 0;
+  const auto flush = [&](std::size_t to) {
+    if (from < to)
+      emit(t.substr(from, to - from), char32_t(0));
+  };
+  constexpr std::size_t kNone = std::string_view::npos;
+  std::size_t base = kNone; // the character drawn as itself before i, which a mark may compose onto
+  char32_t base_cp = 0;
+  while (i < t.size()) {
+    const unsigned char b = static_cast<unsigned char>(t[i]);
+    if (b < 0x80) { // ASCII: every UI font has it
+      base = i++;
+      base_cp = b;
+      continue;
+    }
+    std::size_t j = i;
+    const char32_t cp = cvc::text::decode(t, j);
+    if (cvc::text::default_ignorable(cp)) {
+      flush(i);
+      from = i = j;
+      base = kNone;
+      continue;
+    }
+    if (char32_t c = base != kNone ? cvc::text::compose(base_cp, cp) : 0) {
+      std::size_t k = j; // past the marks composed so far
+      while (k < t.size()) {
+        std::size_t n = k;
+        const char32_t more = cvc::text::compose(c, cvc::text::decode(t, n));
+        if (more == 0)
+          break;
+        c = more;
+        k = n;
+      }
+      if (has(c)) {
+        flush(base);
+        std::string one;
+        cvc::text::encode(c, one);
+        emit(std::string_view(one), char32_t(0));
+        from = i = k;
+        base = kNone;
+        continue;
+      }
+    }
+    if (!has(cp)) {
+      flush(i);
+      if (cvc::text::codepoint_width(cp) != 0)
+        emit(t.substr(i, j - i), cp);
+      from = i = j;
+      base = kNone;
+      continue;
+    }
+    base = i;
+    base_cp = cp;
+    i = j;
+  }
+  flush(t.size());
 }
 
 // A phone's view: under 500 CSS px on its short side, either way up (today's phones are 360-430; a
@@ -2905,9 +2979,11 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
 // fits its content, as wide as its longest line up to the view's edge), size: bounding it. The
 // paragraph is one group, so it is the last item afterwards. Each piece of a link is an item of
 // its own, submitted before the group closes, so it takes the pointer before the paragraph or a
-// clickable card around it; the first piece of each is a stop for keyboard navigation. Styles are
-// drawn with the one UI font: bold twice, a pixel apart; italic slanted (its glyphs' vertices
-// sheared); code on a FrameBg box; a link in TextLink's colour, underlined.
+// clickable card around it; the first piece of each is a stop for keyboard navigation. Bold,
+// italic and both are the UI font's own faces where it has them (ImGuiOverlay::uiFontFace), else
+// synthesized: bold twice, a pixel apart; italic slanted (its glyphs' vertices sheared). Code is
+// on a FrameBg box; a link in TextLink's colour, underlined. A character the face has no glyph for
+// is a box (for_each_drawable), and the event names the first.
 cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::TextRun> &runs,
                                                     const ariadne::RichTextOptions &o) {
 #ifdef CVC_ENABLE_IMGUI
@@ -2934,10 +3010,39 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   if (o.max_width > 0.0f)
     width = std::min(width, ui_px(o.max_width));
   width = std::max(width, fs); // a line holds at least a glyph or two
+  // Each style's face: the UI font's own file for it, else the nearest, what is left synthesized.
+  // Only for the UI font itself: a font a widget pushed has no faces here.
+  struct Face {
+    ImFont *font;
+    bool bold, italic; // drawn as the face's synthesized
+  };
+  ImGuiIO &io = ImGui::GetIO();
+  const ImFont *ui_font =
+      io.FontDefault ? io.FontDefault : (io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
+  constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
+  ImFont *own[4] = {font, nullptr, nullptr, nullptr}; // by bold | italic
+  if (font == ui_font)
+    for (unsigned st = 1; st < 4; ++st)
+      own[st] = ImGuiOverlay::uiFontFace(io, st);
+  const auto face_of = [&](unsigned style) {
+    const unsigned st = style & (kBold | kItalic);
+    if (own[st])
+      return Face{own[st], false, false};
+    if (st == (kBold | kItalic) && own[kBold])
+      return Face{own[kBold], false, true};
+    if (st == (kBold | kItalic) && own[kItalic])
+      return Face{own[kItalic], true, false};
+    return Face{font, (st & kBold) != 0, (st & kItalic) != 0};
+  };
+  const auto width_in = [&](ImFont *f, const char *b, const char *e) {
+    return f->CalcTextSizeA(fs, FLT_MAX, 0.0f, b, e).x;
+  };
   const auto measure = [&](const std::string &t, unsigned st) {
-    float w = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, t.data(), t.data() + t.size()).x;
-    if (st & ariadne::text_style::bold)
-      w += bold_dx;
+    const Face f = face_of(st);
+    float w = f.bold ? bold_dx : 0.0f;
+    for_each_drawable(f.font, t, [&](std::string_view s, char32_t) {
+      w += width_in(f.font, s.data(), s.data() + s.size()); // a box: ImGui's fallback glyph's
+    });
     return w;
   };
   const auto picture = [&](const ariadne::TextRun &r) {
@@ -3012,6 +3117,7 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   const ImU32 link_col = ImGui::GetColorU32(ImGuiCol_TextLink);
   const ImU32 code_bg = ImGui::GetColorU32(ImGuiCol_FrameBg);
   const float ascent = ImGui::GetFontBaked() ? ImGui::GetFontBaked()->Ascent : lh * 0.8f;
+  const float box_line = std::max(1.0f, std::floor(fs / 14.0f));
   for (std::size_t li = 0; li < layout.lines.size(); ++li) {
     const float y = origin.y + lh * static_cast<float>(li);
     for (const ariadne::RichPiece &p : layout.lines[li].pieces) {
@@ -3041,15 +3147,31 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
           continue;
         }
       }
-      const unsigned s = run ? run->style : 0u;
+      const Face f = face_of(run ? run->style : 0u);
       const ImU32 col = link >= 0 ? link_col : text_col;
-      const char *b = p.text.data(), *e = p.text.data() + p.text.size();
       const int vtx0 = dl->VtxBuffer.Size;
-      dl->AddText(font, fs, at, col, b, e);
-      if (s & ariadne::text_style::bold)
-        dl->AddText(font, fs, ImVec2(at.x + bold_dx, at.y), col, b, e);
-      if (s & ariadne::text_style::italic) { // lean the glyphs right about the baseline
-        const float base_y = at.y + ascent;
+      const ImFontBaked *baked = f.font == font ? nullptr : f.font->GetFontBaked(fs);
+      const float f_ascent = baked ? baked->Ascent : ascent; // the face's own baseline
+      float x = at.x;
+      for_each_drawable(f.font, p.text, [&](std::string_view s, char32_t missing) {
+        const char *b = s.data(), *e = s.data() + s.size();
+        const float w = width_in(f.font, b, e);
+        if (missing == 0) {
+          dl->AddText(f.font, fs, ImVec2(x, at.y), col, b, e);
+          if (f.bold)
+            dl->AddText(f.font, fs, ImVec2(x + bold_dx, at.y), col, b, e);
+        } else { // a box from the x-height's top to the baseline, on whole pixels
+          const float in = std::max(1.0f, std::floor(w * 0.15f));
+          dl->AddRect(ImVec2(std::round(x + in), std::round(at.y + f_ascent * 0.3f)),
+                      ImVec2(std::round(x + w - in), std::round(at.y + f_ascent)), col, 0.0f, 0,
+                      box_line);
+          if (ev.missing_glyph == 0)
+            ev.missing_glyph = static_cast<std::uint32_t>(missing);
+        }
+        x += w;
+      });
+      if (f.italic) { // lean the glyphs right about the baseline
+        const float base_y = at.y + f_ascent;
         for (int v = vtx0; v < dl->VtxBuffer.Size; ++v)
           dl->VtxBuffer[v].pos.x += (base_y - dl->VtxBuffer[v].pos.y) * 0.2f;
       }

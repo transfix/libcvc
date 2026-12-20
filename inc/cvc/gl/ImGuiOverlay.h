@@ -8,6 +8,7 @@
 struct ImGuiContext; // Dear ImGui (global namespace) — forward-declared so this
                      // header stays imgui-free for consumers that don't draw UI.
 struct ImGuiIO;
+struct ImFont;
 
 namespace cvc {
 class app;
@@ -117,6 +118,15 @@ public:
   // or to embed one). The buffer must outlive every overlay. Pass compressed=true
   // for data produced by ImGui's binary_to_compressed_c.
   static void setUiFontMemory(cvc::app &app, const void *ttf, int len, bool compressed = false);
+
+  // The UI font's own bold, italic and bold-italic faces, for a rich text's styles (§5.20). When
+  // the UI font is a file, its faces are the files beside it by their usual names (Family-Bold,
+  // -Italic or -Oblique, -BoldItalic or -BoldOblique after Family-Regular or Family; Windows'
+  // arialbd, ariali, arialbi and segoeuib, segoeuii, segoeuiz), each loaded with the UI font's
+  // fallbacks merged under it. `style` is text_style bits (bold 1, italic 2): the face for exactly
+  // those among `io`'s fonts (an io loadUiFonts filled), or null where the UI font has no such file
+  // and a rich text synthesizes it. Without imgui, null.
+  static ImFont *uiFontFace(ImGuiIO &io, unsigned style);
 
   // Your UI. Called once per rendered frame between ImGui::NewFrame() and
   // Render(); just call ImGui::* inside it.

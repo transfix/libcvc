@@ -128,6 +128,15 @@ const GoldenCase kCases[] = {
      {{1, 60.0f, 109.0f, -1, false}, {2, 60.0f, 109.0f, 1, true}, {3, 60.0f, 109.0f, 1, false}}},
 };
 
+// Documents drawn here that live beside their other backends' goldens, by their path from the
+// golden folder; each one's picture is <golden folder>/<name>.png, as any other document's.
+const char *const kSharedDocuments[] = {
+    // CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): rich text as every backend draws it; FTXUI's and
+    // tvision's goldens are beside it. With the pinned font alone, bold and italic are synthesized
+    // and the CJK, emoji and Devanagari are boxes, the font having none of them.
+    "../../../ari/tests/rich_text_conformance.ari",
+};
+
 const GoldenCase *findCase(const std::string &name) {
   for (const GoldenCase &c : kCases)
     if (name == c.name)
@@ -540,6 +549,11 @@ int main(int argc, char **argv) {
       docs.push_back(e.path());
   std::sort(docs.begin(), docs.end());
   check(!docs.empty(), "found .ari documents in " + goldenDir.string());
+  for (const char *shared : kSharedDocuments) {
+    const fs::path doc = (goldenDir / shared).lexically_normal();
+    if (check(fs::exists(doc), "the shared document is present", doc.string()))
+      docs.push_back(doc);
+  }
   for (const GoldenCase &c : kCases) // a pointer script whose document is gone is a stale entry
     check(fs::exists(goldenDir / (std::string(c.name) + ".ari")),
           std::string("the pointer script '") + c.name + "' has its document");
