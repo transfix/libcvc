@@ -61,6 +61,7 @@ class SceneGraph;
 class GraphicsNode;
 class GeometryNode; // ShaderPreset applies to a GeometryNode (forward-decl: used only by reference)
 class LodGraphicsNode;
+class LodGroupNode;
 namespace ariadne {
 class LiveTextureBinding; // stream_texture_binding.h: a node's live texture
 class DataWorldView; // world_nodes.h: a world dataset drawn with the generated world's renderer
@@ -114,6 +115,13 @@ struct SceneOpacityBinding {
   std::weak_ptr<GraphicsNode> node; // the node
   int data = -1;                    // a source: { data } node: its entry in data_nodes
   cvc::state_key key;               // `source`, kept resolved between frames (bind_key)
+};
+
+// A node with lod: { rungs } (§5.4, Level of detail): its LodGroupNode and its spec, whose children
+// marked with a rung (SceneNode::lod_rung) are that rung's nodes, made when it is first chosen.
+struct SceneLodGroupBinding {
+  std::weak_ptr<LodGroupNode> node;
+  std::shared_ptr<const cvc::ariadne::SceneNode> spec;
 };
 
 // Opt-in realize behaviour. The defaults are the four-argument realize_scene, exactly.
@@ -223,9 +231,11 @@ struct RealizedScene {
   LodPyramidCache *lod_cache = nullptr;
   bool lod_select = false;
   cvc::lod::quality_preset lod_preset = cvc::lod::quality_preset::balanced;
+  // The nodes with lod: { rungs }, whose rungs tick_scene chooses (and makes) as lod_nodes' are.
+  std::vector<SceneLodGroupBinding> lod_groups;
   // What each ladder's lod.rung and lod.rungs keys last said, so they are written on a change.
-  std::map<std::weak_ptr<LodGraphicsNode>, std::pair<int, int>,
-           std::owner_less<std::weak_ptr<LodGraphicsNode>>>
+  std::map<std::weak_ptr<GraphicsNode>, std::pair<int, int>,
+           std::owner_less<std::weak_ptr<GraphicsNode>>>
       lod_published;
   // Every realized node, at any depth, with its view tags (`tags:`, §9.5.1): what a viewport
   // widget leaves out when its show: / hide: rule out a node's tags, and what its override:s name

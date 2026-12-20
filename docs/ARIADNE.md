@@ -2044,8 +2044,41 @@ scene:
   nodes that say `lod: true`; `CVC_ARIGL_LOD=0` draws them whole. A relay room (`room_view`)
   ladders every mesh of 4096 triangles or more that does not say `lod: false`. `ari` draws no
   scene. LOD is a render proxy: physics, navigation and picking see the full mesh.
+- **Ladders of subtrees.** `lod: { rungs: [...] }` on a `group` (or a geometry node with no
+  source of its own) makes it a ladder whose rungs are groups of nodes, finest first: a quadtree,
+  where a tile's finer rung is its four quarters, each of which may be a ladder too.
+
+  ```yaml
+  - node: tile
+    type: group
+    lod:
+      bounds: [-1, -1, -1, 1, 1, 1]   # optional: its extent in its own frame, for the distance
+      rungs:
+        - error_m: 0                  # near: its quarters, made the first time they are wanted
+          nodes:
+            - { node: q0, use: quarter, transform: { position: [-0.5, -0.5, 0] } }
+            - ...
+        - error_m: 900                # further: the tile itself, at a quarter of the detail
+          nodes:
+            - { node: whole, source: { file: tile.ply }, material: { texture: tile.jpg } }
+        - error_m: 40000              # past this: nothing (the coarser globe under it shows)
+  ```
+
+  - One rung's nodes are drawn at a time, chosen as a mesh's rung is: by `error_m` (the rung's
+    world error in the node's units, scaled by its world scale) against its distance.
+  - The coarsest rung with nodes is made at realize and drawn until a view chooses; a host that
+    does not choose draws it always. A finer rung's nodes are made, their meshes and textures
+    read, the first time it is chosen: a frame's work, as a `repeat:` copy made later.
+  - A rung that is not drawn has its nodes put away, not destroyed. They keep their own
+    `visible:`, transforms and state, and come back as they were. A rung with no `nodes:` draws
+    nothing.
+  - The node's `children:` belong to no rung and are always drawn. Its `transform:`, `visible:`
+    and `clip:` are the ladder's. A rung's nodes have no `body:` or `world:` (the loader drops
+    them, with a warning).
+  - Its `lod.rung` and `lod.rungs` keys say what it draws, as a mesh's do.
 - **Not yet:** coarser rungs of the texture itself (mip levels are the GPU's), streaming finer
-  textures in as a node comes near, and rungs that are a node's children (a quadtree of tiles).
+  textures in as a node comes near, letting go of rungs not drawn for a while, and rungs whose
+  textures and meshes come from a `cvcpkg://` package.
 
 **Physically based materials.** `material: { pbr: ... }` shades a geometry node physically, with
 VTK's PBR, in place of the Phong keys. The scene's `environment:` is the light that reaches it
