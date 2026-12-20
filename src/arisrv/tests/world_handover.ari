@@ -67,4 +67,4 @@ on_tick: |
     (if (and (= phase "back") (> (int (state-get "t.held")) 10))
         (begin
           (print "world_handover: ok, the user walks the document's world again")
-          (quit 0)))))
+          (quit 0))))
