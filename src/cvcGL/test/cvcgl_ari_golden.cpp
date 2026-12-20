@@ -42,6 +42,7 @@
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/conference/room_media.h> // an output for audio.out
+#include <cvc/ariadne/sandbox_process.h>       // sandbox_processes_confined
 #include <cvc/core/app.h>
 #include <cvc/core/sliced_task.h>
 #include <cvc/gl/CameraController.h>
@@ -445,6 +446,28 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
     check(settledFrames >= 3, name + ": its volren raycasts have finished",
           std::to_string(volrenFrames) + " frames more");
   }
+  // An application in a process of its own (SH17) goes on writing for some frames after it opened:
+  // its replica's last frames, its windows' places and focus. Step on until ImGui draws the same UI
+  // kMinFrames frames running, so the capture and the frame after it see one UI. A slow machine
+  // only takes more frames here; a document whose applications run in its own process takes none.
+  // The ceiling is a hang guard.
+  int quietFrames = 0;
+  if (gc && gc->picture) {
+    const auto start = std::chrono::steady_clock::now();
+    DrawFingerprint last = drawFingerprint(ui);
+    int same = 0;
+    while (same < kMinFrames &&
+           std::chrono::steady_clock::now() - start < std::chrono::seconds(60)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      rt.step(kDt);
+      ++quietFrames;
+      const DrawFingerprint now = drawFingerprint(ui);
+      same = now.sameUi(last) ? same + 1 : 0;
+      last = now;
+    }
+    check(same >= kMinFrames, name + ": its UI has stopped changing",
+          std::to_string(quietFrames) + " frames more");
+  }
   // The capture, then one frame more, which must draw the same pixels. A UI that is still changing
   // fails here. The one other way two frames differ is the rasterizer: ImGui handed GL exactly the
   // same UI (the same fingerprint) and some pixels still moved. macOS CI's Apple Software Renderer
@@ -479,8 +502,9 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
 
   const std::string renderer = glRenderer(view);
   const bool llvmpipe = renderer.find("llvmpipe") != std::string::npos;
-  std::printf("  %d frames at %dx%d on %s\n", frames + workFrames + volrenFrames + 2 + rasterFrames,
-              kWidth, kHeight, renderer.empty() ? "(unknown renderer)" : renderer.c_str());
+  std::printf("  %d frames at %dx%d on %s\n",
+              frames + workFrames + volrenFrames + quietFrames + 2 + rasterFrames, kWidth, kHeight,
+              renderer.empty() ? "(unknown renderer)" : renderer.c_str());
 
   check(!actual.empty() && actual.w == kWidth && actual.h == kHeight,
         name + ": captured a " + std::to_string(kWidth) + "x" + std::to_string(kHeight) + " frame");
@@ -520,6 +544,16 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
   if (update && picture != name) {
     std::printf("  draws %s's golden, which it does not write\n", picture.c_str());
     update = false;
+  }
+  // SH17-Q9: where this platform does not confine the processes the shell starts, an application
+  // in one is badged "not isolated" in its windows' titles, which the picture drawn in the shell's
+  // process is not. All of the above ran; the picture is compared where the platform confines its
+  // processes (SH17e: Windows now, Linux and macOS as their confinement lands).
+  if (picture != name && !cvc::ariadne::sandbox_processes_confined()) {
+    std::printf("  not compared with %s's golden: this platform does not confine the processes the "
+                "shell starts, so their windows' titles say not isolated\n",
+                picture.c_str());
+    return true;
   }
   if (update) {
     if (!variant.empty()) {

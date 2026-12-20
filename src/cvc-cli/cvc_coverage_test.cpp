@@ -198,6 +198,67 @@ TEST(CvcCoverage, ExecWritesOneShardWithTheDslLayer) {
   EXPECT_EQ(dsl_count(sum, "branches.sx", "(set never 1)", "code", "hits"), 0u);
 }
 
+// A clew script (docs/CLEW.md) is keyed where its lines are written: a list made from a line at
+// the line's first item.
+TEST(CvcCoverage, AClewScriptIsKeyedWhereItsLinesAre) {
+  TempDir dir;
+  const fs::path script = dir.path / "sign.clew";
+  {
+    std::ofstream f(script, std::ios::binary);
+    f << "defun sign (x)\n"
+         "  if (> x 0)\n"
+         "    \"positive\"\n"
+         "    \"not positive\"\n"
+         "print (sign 1)\n"
+         "print (sign 2)\n";
+  }
+  const fs::path shards = dir.path / "shards";
+  const RunResult r = run_cvc("exec --coverage " + quoted(shards) + " -f " + quoted(script));
+  ASSERT_EQ(r.status, 0) << r.output;
+  EXPECT_NE(r.output.find("positive"), std::string::npos) << r.output;
+  const std::vector<se::coverage_file> files = shards_in(shards);
+  ASSERT_EQ(files.size(), 1u) << r.output;
+  EXPECT_EQ(files[0].unmapped, 0u);
+  EXPECT_EQ(files[0].anonymous, 0u);
+  const se::coverage_sum sum = sum_of(files);
+  ASSERT_TRUE(sum.has_layer("dsl"));
+  const auto count = [&](std::uint32_t line, std::uint32_t column, const std::string &kind,
+                         const std::string &counter) -> std::uint64_t {
+    for (const auto &[k, c] : sum.get("dsl")) {
+      const std::string f = k.file;
+      if (k.line != line || k.column != column || k.kind != kind || f.size() < 9 ||
+          f.compare(f.size() - 9, 9, "sign.clew") != 0)
+        continue;
+      const auto it = c.find(counter);
+      return it == c.end() ? 0 : it->second;
+    }
+    return 0;
+  };
+  EXPECT_EQ(count(1, 1, "code", "hits"), 1u);      // defun sign (x)
+  EXPECT_EQ(count(1, 1, "function", "calls"), 2u); // ... called twice
+  EXPECT_EQ(count(2, 3, "branch", "0"), 2u);       //   if (> x 0)
+  EXPECT_EQ(count(2, 3, "branch", "1"), 0u) << "never taken";
+  EXPECT_EQ(count(5, 1, "code", "hits"), 1u); // print (sign 1)
+
+  // The report reads a .clew script in a code base as clew: one no run ran is in at 0 %.
+  dir.write("never.clew", "defun unused (x)\n  * x 2\n");
+  const fs::path cb = dir.write("code_base.txt", "gate scripts *.clew\n");
+  const fs::path lcov = dir.path / "out.info", md = dir.path / "out.md";
+  const RunResult report = run_cvc("coverage report --code-base " + quoted(cb) + " --root " +
+                                   quoted(dir.path) + " --shards " + quoted(shards) + " --lcov " +
+                                   quoted(lcov) + " --summary " + quoted(md));
+  ASSERT_EQ(report.status, 0) << report.output;
+  const std::string summary = read_text(md);
+  EXPECT_NE(summary.find("| never.clew | scripts | n/a | n/a | 0.0 % |"), std::string::npos)
+      << summary;
+  const std::size_t row = summary.find("| sign.clew | scripts |");
+  ASSERT_NE(row, std::string::npos) << summary;
+  // All 4 of its lines ran, 1 of the if's 2 arms, and its one function.
+  const std::string sign_row = summary.substr(row, summary.find('\n', row) - row);
+  EXPECT_NE(sign_row.find("| 100.0 % | 4 | 1/2 | 1/1 |"), std::string::npos) << sign_row;
+  EXPECT_EQ(summary.find("not read"), std::string::npos) << summary;
+}
+
 // No flag and no variable: nothing is written. An expression (-e) is written nowhere: anonymous.
 TEST(CvcCoverage, NothingIsWrittenWithoutTheFlagOrTheVariable) {
   TempDir dir;

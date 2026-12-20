@@ -1386,8 +1386,11 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
   for (const auto &[where, script] : lanes)
     if (!script->empty())
       programs.push_back({where, *script, own, declared});
-  for (const auto &[name, script] : lr.tests)
-    programs.push_back({"test '" + name + "'", script, own, declared});
+  // The tests: block only where it runs (§13): every other host skips it, a relay included, whose
+  // rules' tests run in a client (ACV-9: 4.0.19 logged a line at start for each verb they called).
+  if (test_run(app))
+    for (const auto &[name, script] : lr.tests)
+      programs.push_back({"test '" + name + "'", script, own, declared});
   collect_programs(lr.root, nullptr, declared, reqs, programs); // and checks the modules' requires:
   for (std::string &w : reqs.warnings)
     lr.warnings.push_back(std::move(w));
@@ -1728,9 +1731,13 @@ void AppRuntime::set_document_args(std::vector<std::string> argv, std::string in
 
 bool AppRuntime::has_args_block() const { return hasArgsBlock_; }
 
+bool AppRuntime::init_failed() const { return initFailed_; }
+
 const std::vector<std::pair<std::string, std::string>> &AppRuntime::tests() const { return tests_; }
 
 std::vector<std::string> AppRuntime::load(const std::string &requested) {
+  // init_failed() is this load's, not the last one's.
+  initFailed_ = false;
   register_cvc_uri_handler(app_, componentPaths_); // BEFORE load (cvc:// import resolver)
   // A document named by its cvc:// URI (`arigl run cvc://components/shell.ari`, the browser
   // page's ?src=cvc://...): the file the component search list finds, loaded as itself.
@@ -1826,7 +1833,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   const std::string init = lr.init_script.empty() || !lr.root.functions
                                ? lr.init_script
                                : lr.root.functions->prelude + lr.init_script;
-  run_init(
+  initFailed_ = !run_init(
       app_, prefix_, init, &initErrors, [this](const std::string &n) { return rt_.has_in_init(n); },
       rt_.program_intrinsics(), 0, lr.init_script); // counted by its own text (ACV-2)
   for (std::string &e : initErrors) // a failed init: is not fatal, but it must not be silent

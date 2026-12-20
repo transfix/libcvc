@@ -1919,6 +1919,7 @@ class _Program:
         self.buckets = {}  # principal id -> (tokens, at): --call-rate's token buckets
         self.shutdown_asked = False
         self.check_done = None  # arisrvx check: set when the relay has loaded the document
+        self.check_problems = []  # arisrvx check: the document's, which the relay sent (_check)
         self.ready_sent = False
         self.waker = None
         self.codec = None  # pycvc's value conversion (_codec), once the program starts
@@ -1944,6 +1945,8 @@ class _Program:
     def on_event(self, kind: str, ident: int = 0, value=None) -> None:
         if kind == "shutdown":
             self.shutdown_asked = True
+            if isinstance(value, str) and value:  # arisrvx check: the document failed (an init:)
+                self.check_problems.append(value)
             if self.check_done is not None:
                 self.check_done.set()
             if _current is not None:
@@ -2864,7 +2867,7 @@ def _port_free(host: str, port: int) -> str:
 def _check(prog: _Program, host: Host) -> int:
     """arisrvx check: the program ran without serving; report what it would serve and whether the
     ports are free. 0 when all is well."""
-    problems = []
+    problems = list(prog.check_problems)  # the server document's, as the relay found them
     if host is not None and host._read_scope is not None and host._authenticate is None:
         problems.append("host.read_scope needs host.authenticate (a scope is a principal's)")
     listeners = list(prog.ports)
