@@ -23,8 +23,9 @@
 //     read-only or hidden flag; a reset or a delete never of the root itself;
 //   - size: its value (and payload) at most 1 MiB;
 //   - type: a value's type_name is a plain value's ("", std::string, int, double, bool, ...), and
-//     a data payload's one of the buffer codecs listed (set_codecs; none until SH17d writes their
-//     validators, so no codec's decoder runs on the child's bytes);
+//     a data payload's one of the buffer codecs listed (set_codecs) that has a check, inline, its
+//     bytes checked (state_volume_codec.h check_buffer: the header against the bytes, every index,
+//     the caps of set_buffer_caps, strictly) before its decoder runs (SH17d);
 //   - owner: not a key the shell owns under the mount. The shell's alone: tree.*, ariadne.*,
 //     args and argv, and the settings holes (a hole node takes only a value, and only when it is
 //     planted read-write; nothing below it). The world's while a world runs (set_world_running):
@@ -32,11 +33,16 @@
 //     both, and the last write the shell applies wins. A reset or a delete that would take one of
 //     these with it is refused too.
 // On the shell's thread, against its tree, just before the mutation is applied (check_apply):
-//   - links: the path is walked through the tree. A write below a link node is refused. A write
-//     on one lands where the link leads, as a value through a writable transparent link does: it
-//     is taken only when that is inside the mount, or the link is a settings hole planted
-//     read-write (the write then goes through the hole, as in process). A reset or a delete over a
-//     hole is refused;
+//   - links: the path is walked through the tree, and each link node on it is judged by where the
+//     write lands, as in process (state::childThroughLinks, value(v)). Through a writable
+//     transparent link it lands where the link leads: a write below one is refused (the child
+//     writes where it leads), and a value on one is taken only when that is inside the mount, or
+//     the link is a settings hole planted read-write (the write then goes through the hole, as in
+//     process). Through any other link it lands on the link node itself, its own value or its own
+//     children, which are inside the mount wherever the link leads: taken (5.4: a nested load:'s
+//     read-only hole, which the child holds as a link too). A reset or a delete of a link node is
+//     taken when the link leads inside the mount, and refused otherwise; one over a link to
+//     outside it, the link nodes' own children searched too, is refused, and one over a hole too;
 //   - memory: what it would add to the shell's copy of the mount, against the mount's memory cap
 //     (weighed as SH12's sandbox_state_bytes weighs it).
 // A refusal names its reason; SandboxReplica counts it and answers it (sandbox_replica.h).
@@ -48,6 +54,8 @@
 #include <cstdint>
 #include <cvc/state/state_change_journal.h>
 #include <cvc/state/state_inbound_gate.h>
+#include <cvc/state/state_volume_codec.h> // buffer_caps, check_buffer
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -82,16 +90,28 @@ public:
   // Whether a world runs for the mount now: its keys are then the world's.
   void set_world_running(bool running) noexcept { _world.store(running); }
   bool world_running() const noexcept { return _world.load(); }
-  // The buffer codecs a data payload may carry (none by default).
+  // The buffer codecs a data payload may carry, by their type names (none by default; one with no
+  // check_buffer is never admitted). SandboxReplica lists sandbox_codecs(): cvc::volume,
+  // cvc::geometry and cvc::image.
   void set_codecs(std::set<std::string> codecs);
+  static std::set<std::string> sandbox_codecs();
+  // The caps a payload is checked against (sandbox_buffer_caps() by default).
+  void set_buffer_caps(const cvc::buffer_caps &caps);
+
+  // The data payloads the shell's copy holds from the child, by path: what each decoded to
+  // (check_buffer's bytes). The state's own weight (sandbox_state_bytes) counts values only, so
+  // the memory cap adds this. applied() records a mutation the shell applied (the shell's thread).
+  void applied(const cvc::state_mutation &m);
+  std::uint64_t data_bytes() const;
 
   // The mutation alone (any thread): "" when admitted, else why not.
   std::string refusal(const cvc::state_mutation &m) const;
   // Against `app`'s tree, just before it is applied (the shell's thread): "" when it may be
   // applied, else why not.
   std::string check_apply(cvc::app &app, const cvc::state_mutation &m) const;
-  // What applying `m` adds to the weight of the shell's copy of the mount (a value's bytes, and a
-  // node's own weight when it makes one; 0 for what frees). As sandbox_state_bytes weighs a node.
+  // What applying `m` adds to the weight of the shell's copy of the mount (a value's bytes, data's
+  // decoded bytes, and a node's own weight when it makes one; 0 for what frees). As
+  // sandbox_state_bytes weighs a node.
   std::uint64_t added_bytes(cvc::app &app, const cvc::state_mutation &m) const;
 
   // Whether `path` is at or below the root, canonical, and within the depth and length below it.
@@ -118,6 +138,8 @@ private:
   mutable std::mutex _mu;
   std::vector<Hole> _holes;
   std::set<std::string> _codecs;
+  cvc::buffer_caps _caps;
+  std::map<std::string, std::uint64_t> _data; // applied payloads' decoded bytes, by path
 };
 
 } // namespace cvc::ariadne

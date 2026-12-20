@@ -115,6 +115,12 @@ std::optional<NetAccess> net_host_access(cvc::app &app);
 // principal.h; above). Empty when the network is off for `app`. A principal whose own network
 // cannot be built (its policy file stopped loading) gets an access that reaches nothing.
 std::optional<NetAccess> net_host_access(cvc::app &app, const std::string &scope);
+// docs/roadmap/ARIADNE_SHELL.md 4.14: what a link the user typed (the shell's main window source,
+// media::ImageRequest::user_link) is fetched with: past every allowlist, as an address bar's is,
+// with no credential, and off with the network (the host's switch). Empty when the network is off
+// for `app`, or when the host's policy keeps the user's links to its allowlist
+// (`user-links allowlist`): the link is then fetched as any other.
+std::optional<NetAccess> net_user_link_access(cvc::app &app);
 
 } // namespace ariadne
 } // namespace cvc

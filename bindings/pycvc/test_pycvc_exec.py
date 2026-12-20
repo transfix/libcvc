@@ -58,6 +58,33 @@ def test_parse_error_names_the_problem():
     assert "unclosed parenthesis" in _run_error(ex, "(begin (set x")
 
 
+def test_run_reads_clew_when_asked():
+    # dialect="clew" reads the program as clew (docs/CLEW.md): lines and indented blocks.
+    app = pycvc.make_app()
+    ex = pycvc.Exec(app)
+    src = "defun twice (x)\n  * 2 x\nn <- twice 20\n+ n 2\n"
+    assert ex.run(src, dialect="clew") == "42"
+    assert ex.run("+ 1 2", "clew") == "3"
+    assert ex.run("(+ 1 2)", dialect="sexp") == "3"
+    # Read as s-expressions (the default), the same text doesn't run.
+    _run_error(ex, src)
+    # A clew error is a parse error with where it is, read at submit or inside the process.
+    try:
+        ex.run("f\n  g\n h\n", dialect="clew")
+    except pycvc.parse_error as e:
+        assert "matches no open block" in str(e), str(e)
+    else:
+        raise AssertionError("a bad dedent must raise")
+    # A dialect that isn't one raises ValueError, and runs nothing.
+    try:
+        ex.run('(state-set "ran" "yes")', dialect="lisp")
+    except ValueError as e:
+        assert "sexp" in str(e) and "clew" in str(e), str(e)
+    else:
+        raise AssertionError("an unknown dialect must raise ValueError")
+    assert ex.run('(state-get "ran")') == ""
+
+
 def test_parser_settings_come_from_the_app_tree():
     # Exec's scheduler watches the app's state tree, so state_exec.defaults.parser.*
     # configures it exactly as it configures the app's exec scheduler

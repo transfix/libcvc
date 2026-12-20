@@ -7,14 +7,15 @@
 */
 // cvc::mol in the DSL (TexMol plan M0 part 2; docs/roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md §1.6):
 //
-//   (mol.info m)                     a dict: id, title, atoms, models, chains (their ids, a
-//                                    string), residues, helices, sheets, turns, hetero (atoms),
-//                                    bounds (min x y z, max x y z, a list); at once
-//   (mol.torsions m)                 a list, a dict a residue: chain, seq, insertion, residue,
-//                                    kind (amino_acid, nucleotide or other), and its angles
-//                                    (radians; nil where undefined): an amino acid's phi, psi and
-//                                    omega, a nucleotide's alpha .. zeta, nu (a list of five),
-//                                    chi, eta and theta (cvc/mol/torsions.h)
+//   (mol.info m)                     a dict: id, title, atoms, models, chains (a list of their
+//                                    whole names in file order, "" for none), residues, helices,
+//                                    sheets, turns, hetero (atoms), bounds (min x y z, max x y z,
+//                                    a list); at once
+//   (mol.torsions m)                 a list, a dict a residue: chain (its whole name), seq,
+//                                    insertion, residue, kind (amino_acid, nucleotide or other),
+//                                    and its angles (radians; nil where undefined): an amino
+//                                    acid's phi, psi and omega, a nucleotide's alpha .. zeta, nu
+//                                    (a list of five), chi, eta and theta (cvc/mol/torsions.h)
 //   (mol.blur m [params])            its density, a cvc::volume (cvc/mol/blur.h); params
 //                                    blur_params' fields (function: electron_density,
 //                                    atom_hydrophobicity, residue_hydrophobicity or charge; box)
@@ -54,6 +55,34 @@
 //   (mol.view m [params])            a dict: spheres, sticks and cartoon (cvc::geometry, the meshes
 //                                    cvc/mol/view.h builds; spheres only with sphere_mesh), atoms,
 //                                    bonds and residues; params view_params' fields
+//
+// Docking (cvc/mol/dock.h, dock_io.h; TexMol roadmap T4), none of them a job:
+//
+//   (mol.dock-params [params])       dock_params as a dict, the complex type's preset weights
+//                                    applied (antibody, enzyme, generic or unknown)
+//   (mol.dock-input [params [files]]) F2Dock's run input: a dict, input (a cvc::mol::dock_input,
+//                                    which data-save writes as a .inp), text (the file's text, for
+//                                    a service that writes it itself), params and files; files a
+//                                    dict of receptor_f2d, ligand_f2d, receptor_pqr, ligand_pqr,
+//                                    receptor_quad, ligand_quad, rmsd_atoms, rotations_file,
+//                                    grid_file, output and extra (any other engine key)
+//   (mol.dock-read TEXT)             the pose table in TEXT: a dict, poses (a
+//                                    cvc::mol::dock_results), count, reranked and statistics
+//   (mol.dock-read-input TEXT)       a .inp's text: a dict, input, params and files
+//   (mol.dock-results r)             the run: count, reranked, statistics (the header's and the
+//                                    footer's numbers, with the parameters it echoed) and poses
+//   (mol.dock-poses r [start [n]])   its poses, best first, a dict each: rank, score and the
+//                                    score's parts, clashes, conformation, rmsd, transform (twelve
+//                                    numbers, row by row) and, in a reranked table, new_rank,
+//                                    new_score, del_gpol and area_proportion. A column the file
+//                                    did not carry is nil. start and n page the table
+//   (mol.dock-pose r RANK)           the pose of that rank (1 the best), or nil
+//   (mol.apply-pose m POSE)          a dict: molecule (the ligand under the pose: x' = M x + t) and
+//                                    atoms; POSE mol.dock-pose's dict or a list of twelve numbers
+//   (mol.pose-rmsd a b)              the RMSD between two molecules' atoms, atom by atom
+//
+// `r` is a run's results: a data object holding a cvc::mol::dock_results (a document's
+// data.<name>.poses, from a .out) or a state path naming the node whose data channel does.
 //
 // mol.torsions, mol.blur, mol.colored-blur, mol.ses, mol.surface, mol.skin, mol.populate and
 // mol.view are jobs, each in

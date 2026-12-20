@@ -14,6 +14,7 @@ The block is the source alone, or a map::
       modules: [sim]               # imported at load, before init:
       export: [sim.step_world]     # functions to export by name (or {name:, as:, async:})
       console: true                # a Python console in this namespace (ariadne_console.py)
+      optional: true               # a host with no Python skips the block quietly (the loader)
       source: |
         @export
         def histogram(values, bins=16): ...
@@ -34,7 +35,7 @@ import re
 import sys
 import types
 
-KEYS = ("source", "modules", "path", "export", "console")
+KEYS = ("source", "modules", "path", "export", "console", "optional")
 
 MATPLOTLIB_BACKEND = "module://pycvc_gl.ariadne_mpl"
 

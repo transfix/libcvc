@@ -9,6 +9,7 @@
 
 #include <cvc/state/state_exec/types.h>
 #include <string>
+#include <utility>
 
 namespace cvc {
 class state;
@@ -50,6 +51,46 @@ value_t state_info(cvc::state &root, const std::string &path);
 ///   - anything else (std::string, a type with no rule, "") takes `text` as it is.
 /// Throws std::invalid_argument naming the type when `text` is not one.
 std::string typed_value_text(const std::string &type, const std::string &text);
+
+/// The type name a node's new value takes in the DSL's atomic updates (state-cas, state-swap,
+/// state-incr), as cvc::state's type rule: the node's type `old_type` when `text` is already that
+/// type's stored form (typed_value_text gives `text` back), else "std::string". So an int counter
+/// stays an int after (state-incr), and one bumped by 0.5 becomes text, as every atomic update made
+/// it before. A type with no rule keeps its name, as state-set-typed keeps it. A node never written
+/// (type "") or holding text takes "std::string". Never throws std::invalid_argument.
+std::string atomic_value_type(const std::string &old_type, const std::string &text);
+
+/// A node's text as the DSL value its type name `type` says it is, for (state-ref PATH): a bool
+/// type's true/false/1/0 (any case) as a bool, an integer type's digits as an int (one beyond an
+/// int's range stays text), a float type's number as a float, and anything else (std::string, a
+/// char type, a type with no rule, "") as the text itself. Text that isn't of its type comes back
+/// as the text.
+value_t typed_value_of(const std::string &type, const std::string &text);
+
+/// (state-ref PATH) under `root`: the node a read of `path` lands on (through transparent links,
+/// as state-get reads), its value read as typed_value_of reads it; nil when there is no node
+/// there. Text and type are read together (state::valueAndTypeName).
+value_t state_ref(cvc::state &root, const std::string &path);
+
+/// The text and type name (state-put PATH V) writes the DSL value `v` as, to a node whose type
+/// name is now `node_type` ("" for none). The node keeps its type when `v` is of the same kind and
+/// its text fits the type, so a native's declared type survives a DSL write, and a write agrees
+/// with the atomic updates' rule (atomic_value_type):
+///   - an int fits an integer or a float type; a float, a float type; a bool, a bool type; a
+///     one-character string, a char type;
+///   - nil (which #f and false read as) is false ("0") in a bool type.
+/// Otherwise `v`'s own type: an int is "int", or "int64" beyond an int's range; a float "double"
+/// (its shortest round-trip text); a bool "bool" (1 or 0, as a native's value<bool>() stores it);
+/// a string "std::string"; nil "" as "std::string" (state-set's text for nil). Any other value
+/// (a list, a dict, bytes, a function) throws a dsl_error TypeError: a list or dict goes in with
+/// state-set-tree, or whole on the data channel with state-data-set.
+std::pair<std::string, std::string> state_put_text(const std::string &node_type, const value_t &v);
+
+/// (state-put PATH V) under `root`: writes `v` as state_put_text says, to the node a write of
+/// `path` lands on (through a writable transparent link, as state-set writes), text and type
+/// together (state::valueWithType), so a change of type alone is a change. Throws what
+/// state_put_text and state_set_typed throw; nothing is written then.
+void state_put(cvc::state &root, const std::string &path, const value_t &v);
 
 /// (state-set-typed PATH TEXT [TYPE]) under `root`: writes `text` to the node a write of `path`
 /// lands on, as a value of the type the node holds now (typed_value_text), and keeps that type

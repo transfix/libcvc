@@ -1,0 +1,28 @@
+# The ACV-5 runtime fixture (src/ari/ari_coverage_test.cpp, `ari test --coverage`): a widget behind
+# a visible_when its tests make true and one behind a visible_when they never do, an on: that never
+# fires (ari test has no input), a tests: case that waits (parked) and one that raises, and a data:
+# entry that loads. ACV-2's DSL layer: a function a test calls, whose decision takes one arm and
+# never the other, and a function nothing calls.
+meta: { min_libcvc: "0.0.0", name: coverage_runtime }
+functions: |
+  (defun sign (x)
+    (if (> x 0) "positive" "not positive"))
+  (defun never-called ()
+    (state-set "unused" 1))
+data:
+  table: { uri: runtime_table.json }
+init: (state-set "shown" "no")
+root:
+  - window: Main
+    children:
+      - text: Always
+      - text: Shown later
+        visible_when: (= (state-get "shown") "yes")
+      - text: Never shown
+        visible_when: (= (state-get "never") "yes")
+      - button: Never pressed
+        on: (state-set "pressed" "yes")
+tests:
+  shows: (begin (state-set "shown" "yes") (sleep 0.2))
+  raises: (assert (= 1 2) "deliberately")
+  signs: (state-set "sign" (sign 1))

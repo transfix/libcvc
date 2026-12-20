@@ -81,6 +81,82 @@ TEST_F(BuiltinsTest, LessEqual) {
   EXPECT_TRUE(std::get<bool>(call("<=", {int64_t{3}, int64_t{3}}).v));
 }
 
+// The comparisons go by exact values. As doubles, 2^53 and 2^53 + 1 are one number, and so are
+// INT64_MAX and 2^63.0.
+TEST_F(BuiltinsTest, TwoIntsCompareExactlyPast2To53) {
+  auto is = [&](const char *op, int64_t a, int64_t b) {
+    return std::get<bool>(call(op, {a, b}).v);
+  };
+  const int64_t two53 = 9007199254740992, max = std::numeric_limits<int64_t>::max();
+  EXPECT_TRUE(is("<", two53, two53 + 1));
+  EXPECT_FALSE(is(">", two53, two53 + 1));
+  EXPECT_FALSE(is(">=", two53, two53 + 1));
+  EXPECT_TRUE(is("<=", two53, two53 + 1));
+  EXPECT_TRUE(is(">", two53 + 1, two53));
+  EXPECT_TRUE(is("<", max - 1, max));
+  EXPECT_TRUE(is("<=", two53, two53));
+  EXPECT_TRUE(is(">=", two53, two53));
+  EXPECT_FALSE(is("<", two53, two53));
+}
+
+TEST_F(BuiltinsTest, AnIntAndAFloatCompareExactly) {
+  auto is = [&](const char *op, value_t a, value_t b) {
+    return std::get<bool>(call(op, {std::move(a), std::move(b)}).v);
+  };
+  const int64_t two53 = 9007199254740992;
+  const double two53f = 9007199254740992.0, two63f = 9223372036854775808.0;
+  const double inf = std::numeric_limits<double>::infinity();
+  const int64_t max = std::numeric_limits<int64_t>::max(),
+                min = std::numeric_limits<int64_t>::min();
+  // 2^53 + 1 is above 2^53.0, which equals 2^53.
+  EXPECT_TRUE(is(">", two53 + 1, two53f));
+  EXPECT_FALSE(is("<=", two53 + 1, two53f));
+  EXPECT_TRUE(is("<", two53f, two53 + 1));
+  EXPECT_FALSE(is(">=", two53f, two53 + 1));
+  EXPECT_TRUE(is("<=", two53, two53f));
+  EXPECT_TRUE(is(">=", two53, two53f));
+  EXPECT_FALSE(is("<", two53, two53f));
+  EXPECT_FALSE(is(">", two53f, two53));
+  // Every int64 is below 2^63.0; INT64_MIN equals -2^63.0.
+  EXPECT_TRUE(is("<", max, two63f));
+  EXPECT_TRUE(is(">", two63f, max));
+  EXPECT_TRUE(is("<=", min, -two63f));
+  EXPECT_TRUE(is(">=", min, -two63f));
+  EXPECT_FALSE(is("<", -two63f, min));
+  EXPECT_TRUE(is("<", max, inf));
+  EXPECT_TRUE(is(">", min, -inf));
+  // A fraction decides between an int and a float with the same whole part.
+  EXPECT_TRUE(is("<", int64_t{2}, 2.5));
+  EXPECT_TRUE(is(">", int64_t{3}, 2.5));
+  EXPECT_TRUE(is(">", int64_t{-2}, -2.5));
+  EXPECT_TRUE(is("<", int64_t{-3}, -2.5));
+  EXPECT_TRUE(is("<", 1.5, 2.5));
+}
+
+TEST_F(BuiltinsTest, NaNComparesFalseEveryWay) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (const char *op : {"<", ">", "<=", ">="}) {
+    EXPECT_FALSE(std::get<bool>(call(op, {int64_t{1}, nan}).v)) << op;
+    EXPECT_FALSE(std::get<bool>(call(op, {nan, int64_t{1}}).v)) << op;
+    EXPECT_FALSE(std::get<bool>(call(op, {1.0, nan}).v)) << op;
+    EXPECT_FALSE(std::get<bool>(call(op, {nan, nan}).v)) << op;
+  }
+}
+
+TEST_F(BuiltinsTest, ComparingANonNumberIsATypeError) {
+  for (const char *op : {"<", ">", "<=", ">="}) {
+    for (const auto &[a, b] : {std::pair<value_t, value_t>{std::string("a"), int64_t{1}},
+                               std::pair<value_t, value_t>{2.5, std::string("b")}}) {
+      try {
+        call(op, {a, b});
+        ADD_FAILURE() << op << " did not throw";
+      } catch (const dsl_error &e) {
+        EXPECT_EQ(e.class_name(), "TypeError") << op;
+      }
+    }
+  }
+}
+
 TEST_F(BuiltinsTest, Equality) {
   EXPECT_TRUE(std::get<bool>(call("=", {int64_t{42}, int64_t{42}}).v));
   EXPECT_FALSE(std::get<bool>(call("=", {int64_t{1}, int64_t{2}}).v));
@@ -325,7 +401,7 @@ TEST_F(BuiltinsTest, DefaultEnvironmentHasAllBuiltins) {
       "slice",      "del-nth",     "dict",    "get-attr",   "set-attr",   "del-attr", "send",
       "apply",      "is-null",     "is-list", "type-of",    "print",      "not",      "and",
       "or",         "generator",   "next",    "generator?", "gen-done?",  "range",    "collect",
-      "json-parse", "json-encode", "parse",
+      "json-parse", "json-encode", "parse",   "unparse",
   };
   for (auto &name : expected) {
     EXPECT_NE(env->lookup(name), nullptr) << "missing: " << name;
@@ -919,4 +995,75 @@ TEST(ParseBuiltin, ASyntaxErrorIsAParseErrorWithWhereItIs) {
   } catch (const dsl_error &e) {
     EXPECT_EQ(e.class_name(), "TypeError");
   }
+}
+
+// (parse text "clew") reads clew (docs/CLEW.md): the same forms as their s-expressions.
+TEST(ParseBuiltin, ClewIsReadWhenAsked) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto run = [&](const std::string &program) { return ev.evaluate_script(program); };
+  EXPECT_EQ(to_string(run("(parse \"f x (g y)\" \"clew\")")), "(f x (g y))");
+  EXPECT_EQ(to_string(run("(parse \"n <- + n 1\" \"clew\")")), "(<- n (+ n 1))");
+  EXPECT_EQ(to_string(run("(parse \"(f x)\" \"sexp\")")), "(f x)");
+  // Read as s-expressions, the same text is three data.
+  EXPECT_EQ(to_string(run("(parse \"f x (g y)\")")), "(begin f x (g y))");
+  EXPECT_EQ(
+      std::get<int64_t>(run("(eval (parse \"defun twice (x)\n  * 2 x\ntwice 21\" \"clew\"))").v),
+      42);
+  // What unparse writes as clew, parse reads back as clew.
+  EXPECT_EQ(to_string(run("(parse (unparse '(defun f (x) (<- y (+ x 1)) y) \"clew\") \"clew\")")),
+            "(defun f (x) (<- y (+ x 1)) y)");
+  // A clew error is a ParseError with where it is.
+  const value_t got = run("(try (parse \"f\n  g\n h\" \"clew\") (catch (e) (list (get-attr "
+                          "(get-attr e \"__class__\") \"__name__\") (get-attr e \"line\"))))");
+  ASSERT_TRUE(std::holds_alternative<list_ptr>(got.v)) << to_string(got);
+  const auto &l = *std::get<list_ptr>(got.v);
+  ASSERT_EQ(l.size(), 2u) << to_string(got);
+  EXPECT_EQ(std::get<std::string>(l[0].v), "ParseError");
+  EXPECT_EQ(std::get<int64_t>(l[1].v), 3);
+  // A dialect that isn't one is a ValueError; one that isn't a string, or a third argument, a
+  // TypeError.
+  const auto class_of = [&](const std::string &call) {
+    return std::get<std::string>(
+        run("(try " + call + " (catch (e) (get-attr (get-attr e \"__class__\") \"__name__\")))").v);
+  };
+  EXPECT_EQ(class_of("(parse \"x\" \"lisp\")"), "ValueError");
+  EXPECT_EQ(class_of("(parse \"x\" 'clew)"), "TypeError");
+  EXPECT_EQ(class_of("(parse \"x\" \"clew\" 1)"), "TypeError");
+}
+
+// (unparse code [dialect [width]]) writes code as text that parse reads back as it (printer.h):
+// s-expressions, or clew.
+TEST(UnparseBuiltin, CodeIsTextThatParseReadsBack) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  EXPECT_EQ(std::get<std::string>(ev.evaluate_script("(unparse '(+ 1 (* 2 3)))").v),
+            "(+ 1 (* 2 3))");
+  // A string's escapes, a float that stays a float, 'x and @path.
+  EXPECT_EQ(std::get<std::string>(
+                ev.evaluate_script("(unparse (list 'f \"a\\n\\\"b\" 2.0 ''x '@ui.page))").v),
+            "(f \"a\\n\\\"b\" 2.0 'x @ui.page)");
+  EXPECT_EQ(std::get<int64_t>(ev.evaluate_script("(eval (parse (unparse '(+ 40 2))))").v), 42);
+  // Clew, and a width that breaks the form.
+  EXPECT_EQ(std::get<std::string>(
+                ev.evaluate_script("(unparse '(defun f (x) (<- y (+ x 1)) y) \"clew\")").v),
+            "defun f (x)\n  y <- + x 1\n  y");
+  EXPECT_EQ(std::get<std::string>(ev.evaluate_script("(unparse '(f aaa bbb ccc) \"sexp\" 8)").v),
+            "(f aaa\n  bbb\n  ccc)");
+}
+
+TEST(UnparseBuiltin, WhatHasNoTextIsAValueError) {
+  stackless_evaluator ev(builtins::make_default_environment());
+  const auto error_class = [&ev](const std::string &call) {
+    const value_t got = ev.evaluate_script(
+        "(try " + call + " (catch (e) (get-attr (get-attr e \"__class__\") \"__name__\")))");
+    return std::get<std::string>(got.v);
+  };
+  EXPECT_EQ(error_class("(unparse (lambda (x) x))"), "ValueError");          // a closure
+  EXPECT_EQ(error_class("(unparse (list 1 (dict \"a\" 1)))"), "ValueError"); // a dict
+  EXPECT_EQ(error_class("(unparse '(f) \"lisp\")"), "ValueError");           // no such dialect
+  EXPECT_EQ(error_class("(unparse '(f) \"clew\" -1)"), "ValueError");        // a negative width
+  EXPECT_EQ(error_class("(unparse '(f) 'clew)"), "TypeError"); // a dialect not a string
+  EXPECT_EQ(error_class("(unparse '(f) \"clew\" \"80\")"), "TypeError");
+  EXPECT_EQ(error_class("(unparse)"), "TypeError");
+  // A list that contains itself.
+  EXPECT_EQ(error_class("(begin (set l (list 1 2)) (set-nth l 0 l) (unparse l))"), "ValueError");
 }

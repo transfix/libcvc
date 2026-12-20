@@ -1,0 +1,7 @@
+# The RCSB component run headless (mol_rcsb_test.cpp): its keys under pdb, the entry it opens loaded
+# into the dataset mol. The test points pdb.urls.* at its localhost stand-in for RCSB's services.
+meta: { name: RCSB component run, min_libcvc: "0.0.0" }
+import: cvc://components/mol/rcsb.ari
+windows:
+  - include: rcsb
+    args: { job: pdb, data: mol }

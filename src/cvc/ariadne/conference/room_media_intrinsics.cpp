@@ -242,6 +242,7 @@ void register_room_media_intrinsics(cvc::app &app, sx::stream_bridge &bridge,
       [&app, &bridge, local_endpoint, relay_endpoint](std::shared_ptr<se::environment> env,
                                                       se::intrinsics_context &ictx) {
         se::document_scope *doc = ictx.document;
+        const std::string scope = ictx.root_path; // whose a subscribed proxy is (SH17d-7c)
         // The calling program's group, where a subscribed proxy posts its events (td 4.9); null
         // (an inline host): group 0. The host-side bridge and relay streams stay on group 0.
         se::async_scheduler *group = ictx.host ? ictx.host->parking_scheduler() : nullptr;
@@ -285,7 +286,7 @@ void register_room_media_intrinsics(cvc::app &app, sx::stream_bridge &bridge,
         // (room-subscribe ROOM PID KIND) -> { ok token pid kind }.
         se::builtins::register_fn(
             env, "room-subscribe",
-            [&app, &bridge, doc, group](std::span<const se::value_t> args) -> se::value_t {
+            [&app, &bridge, doc, group, scope](std::span<const se::value_t> args) -> se::value_t {
               if (!doc)
                 return err("room-subscribe: no document scope");
               if (args.size() < 3)
@@ -300,7 +301,7 @@ void register_room_media_intrinsics(cvc::app &app, sx::stream_bridge &bridge,
               if (!proxy)
                 return err("room-subscribe: no such published stream (or the pull failed)");
               // Hand the proxy to the document so stream-play-audio / a stream_view can consume it.
-              const std::string token = own_document_stream(doc, std::move(proxy));
+              const std::string token = own_document_stream(doc, std::move(proxy), scope);
               return se::make_dict({
                   {"ok", se::value_t(true)},
                   {"token", se::value_t(token)},

@@ -69,6 +69,9 @@ public:
     // frame with catch_up(). The world is deferred either way, so the host's thread publishes it
     // (SceneWorld::publish_due) the same way in both.
     bool threaded = true;
+    // HUMANOID@1: the host's MuJoCo Menagerie (holon_config::mujoco_menagerie; the hosts pass
+    // their app's kMujocoMenagerieProperty); empty, wherever find_mujoco_menagerie finds one.
+    std::string mujoco_menagerie;
   };
 
   // Throws std::runtime_error (saying why) when the holon cannot take the world: threaded in a

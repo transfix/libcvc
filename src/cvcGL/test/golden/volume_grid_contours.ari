@@ -31,7 +31,7 @@ windows:
   - include: volume_grid
     args: { node: grid, id: vgc, title: Volume grid, view_size: 270 }
     pos: [8, 8]
-    size: [944, 560]
+    size: [700, 690]
 
 scene:
   chrome: false

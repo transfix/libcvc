@@ -23,6 +23,8 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
+#include <cvc/state/state_call_gate.h>  // a call connection's member
+#include <cvc/state/state_identity.h>   // address_group, unmapped_address
 #include <cvc/state/state_link_stats.h> // state_link_report
 #include <iterator>                     // std::next
 #include <random>
@@ -200,9 +202,13 @@ std::string client_registry::client_id(const std::string &device_id,
     append_field(in, "device");
     append_field(in, device_id);
   } else {
+    // The public address by address_group: an IPv6 address's /64, so a host moving within it
+    // keeps its id. The local address stays whole, so two devices behind one IPv6 /64 (one LAN)
+    // stay two clients. An IPv4 address (every id before IPv6) hashes as it always did; an
+    // IPv4-mapped one as its IPv4 address.
     append_field(in, "address");
-    append_field(in, local_address);
-    append_field(in, public_address);
+    append_field(in, unmapped_address(local_address));
+    append_field(in, address_group(public_address));
   }
   // "c" first, so the id is a state name (a letter, then letters and digits) and keys a node.
   return "c" + cvc::sha256_hex(reinterpret_cast<const unsigned char *>(in.data()), in.size())
@@ -259,6 +265,15 @@ void client_registry::update(const std::vector<cvc::state_link_report> &links, d
     record *rec = find_mut(ls.client_id);
     if (!rec)
       continue;
+    // A call connection joins its room after its Hello, so its call can come on a later pass.
+    if (r.call)
+      for (connection &c : rec->connections)
+        if (c.seq == ls.seq && c.call.empty()) {
+          c.call = r.call->call;
+          c.sub = r.call->sub;
+          c.guest = r.call->guest;
+          rec->dirty = rec->log_dirty = _dirty = true;
+        }
     if (!rec->active || rec->last_seen != wall)
       rec->dirty = _dirty = true;
     rec->active = true;
@@ -500,6 +515,10 @@ void client_registry::mirror(cvc::app &app) {
       put(app, join(base, "rcon_failures"), std::to_string(rec.rcon_failures));
       put(app, join(base, "kind"), rec.client.kind);
       put(app, join(base, "capabilities"), comma_list(rec.client.capabilities));
+      const connection *call = call_connection(rec);
+      put(app, join(base, "call"), call ? call->call : std::string());
+      put(app, join(base, "sub"), call ? call->sub : std::string());
+      put(app, join(base, "guest"), call && call->guest ? "1" : "0");
       // Only the limits set, each under limits.<key>.
       const std::string lb = join(base, "limits");
       const client_limits &l = rec.limits;
@@ -546,6 +565,11 @@ void client_registry::mirror(cvc::app &app) {
       put(app, join(cb, "kind"), c.client.kind);
       put(app, join(cb, "version"), c.client.version);
       put(app, join(cb, "capabilities"), comma_list(c.client.capabilities));
+      if (!c.call.empty()) {
+        put(app, join(cb, "call"), c.call);
+        put(app, join(cb, "sub"), c.sub);
+        put(app, join(cb, "guest"), c.guest ? "1" : "0");
+      }
       now.insert(c.seq);
     }
     std::set<std::uint64_t> &had = _mirrored_seqs[id];
@@ -705,7 +729,15 @@ client_registry::limits(const std::string &pid) const {
   return rec->limits;
 }
 
+const client_registry::connection *client_registry::call_connection(const record &rec) {
+  for (auto it = rec.connections.rbegin(); it != rec.connections.rend(); ++it)
+    if (it->active && !it->call.empty())
+      return &*it;
+  return nullptr;
+}
+
 se::value_t client_registry::summary(const record &rec) const {
+  const connection *call = call_connection(rec);
   return se::make_dict({{"client_id", se::value_t(rec.id)},
                         {"username", se::value_t(rec.username)},
                         {"active", se::value_t(rec.active)},
@@ -716,7 +748,10 @@ se::value_t client_registry::summary(const record &rec) const {
                         {"first_seen", se::value_t(rec.first_seen)},
                         {"last_seen", se::value_t(rec.last_seen)},
                         {"kind", se::value_t(rec.client.kind)},
-                        {"capabilities", strings_value(rec.client.capabilities)}});
+                        {"capabilities", strings_value(rec.client.capabilities)},
+                        {"call", se::value_t(call ? call->call : std::string())},
+                        {"sub", se::value_t(call ? call->sub : std::string())},
+                        {"guest", se::value_t(call && call->guest)}});
 }
 
 se::value_t client_registry::list_value() const {
@@ -756,7 +791,10 @@ se::value_t client_registry::record_value(const std::string &id) const {
                                                           {"asn", se::value_t(c.geo.asn)}})},
                                    {"kind", se::value_t(c.client.kind)},
                                    {"version", se::value_t(c.client.version)},
-                                   {"capabilities", strings_value(c.client.capabilities)}}));
+                                   {"capabilities", strings_value(c.client.capabilities)},
+                                   {"call", se::value_t(c.call)},
+                                   {"sub", se::value_t(c.sub)},
+                                   {"guest", se::value_t(c.guest)}}));
   se::dict_ptr *d = std::get_if<se::dict_ptr>(&v.v);
   (*d)->emplace_back("limits", limits_value(rec->limits));
   (*d)->emplace_back("rcon_failures", se::value_t(static_cast<std::int64_t>(rec->rcon_failures)));
@@ -766,7 +804,7 @@ se::value_t client_registry::record_value(const std::string &id) const {
 
 double rcon_guard::wait(const std::string &address, const std::string &client, double now_s) const {
   double w = 0.0;
-  for (const std::string &key : {"a:" + address, "c:" + client}) {
+  for (const std::string &key : {"a:" + address_group(address), "c:" + client}) {
     const auto it = _by.find(key);
     if (it != _by.end() && it->second.locked_until > now_s)
       w = std::max(w, it->second.locked_until - now_s);
@@ -792,13 +830,13 @@ void rcon_guard::fail_one(const std::string &key, double now_s) {
 }
 
 void rcon_guard::failed(const std::string &address, const std::string &client, double now_s) {
-  fail_one("a:" + address, now_s);
+  fail_one("a:" + address_group(address), now_s);
   if (!client.empty())
     fail_one("c:" + client, now_s);
 }
 
 void rcon_guard::succeeded(const std::string &address, const std::string &client) {
-  _by.erase("a:" + address);
+  _by.erase("a:" + address_group(address));
   _by.erase("c:" + client);
 }
 
@@ -1028,12 +1066,12 @@ std::string client_registry::address_host(const std::string &address) {
   }
   if (!s.empty() && s.front() == '[') {
     const std::size_t close = s.find(']');
-    return close == std::string::npos ? s : s.substr(1, close - 1);
+    return close == std::string::npos ? s : unmapped_address(s.substr(1, close - 1));
   }
   // One colon: host:port. More: a bare IPv6 address, with no port to drop.
   if (std::count(s.begin(), s.end(), ':') == 1)
     return s.substr(0, s.find(':'));
-  return s;
+  return unmapped_address(s);
 }
 
 std::string client_registry::utc_iso(std::chrono::system_clock::time_point tp) {

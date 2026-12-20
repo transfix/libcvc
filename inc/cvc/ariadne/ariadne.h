@@ -42,6 +42,12 @@ class Backend;
 struct SandboxOptions; // sandbox_process.h (Runtime::set_sandbox_options)
 class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
 class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
+class SandboxDecodeRoute; // sandbox_readers.h (Runtime::sandbox_decodes)
+class SandboxDecodeOnly;  // sandbox_readers.h (Runtime::sandbox_decode_only)
+class SandboxPlayerRoute; // sandbox_players.h (Runtime::sandbox_players)
+namespace media {
+class ImageCache; // media.h (Runtime::media_cache)
+} // namespace media
 } // namespace ariadne
 namespace state_exec {
 // Runtime::document_scope() return type; full definition in <cvc/state/state_exec/intrinsics.h>.
@@ -148,6 +154,9 @@ public:
   // §5.11: whether the last frame drew a picture that was still loading (a placeholder), so a
   // later frame shows more once media_busy() is false: a snapshot waits, then draws again.
   bool media_stale() const;
+  // §5.11 the cache of pictures by URI, null until the document draws one: its stats() (what it
+  // was asked for, fetched and decoded) for a test, or a host that shows them.
+  const media::ImageCache *media_cache() const;
 
   // Set/replace the widget tree. The swap is applied at the next frame boundary
   // (the top of render(), before any node is emitted), never mid-walk — the P0
@@ -646,6 +655,11 @@ public:
   // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
   // here. None by default.
   void set_app_opening(std::function<void(const KeptApp &)> fn);
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: `value` at `key` (a full state path) is the user's own, as
+  // a text field's committed edit is; AppRuntime says so of what the saved settings (SH16) bring
+  // back. A main window source that still holds the user's value is the user's link
+  // (media::ImageRequest::user_link), fetched past the allowlist; a program's keeps to it.
+  void note_user_value(const std::string &key, const std::string &value);
   // transfix/libcvc#1683: told on the host thread as each mounts: entry opens (a reopen and a
   // reparse too), once its principal is recorded and before its state: seeds and init:, and as it
   // closes. `relay` is its document's relay: block (null for none), which the host's relay pool
@@ -667,6 +681,14 @@ public:
   // this process, its process is not running, or it is quit). Host thread; valid until the next
   // frame.
   SandboxReplica *sandbox_replica(const std::string &scope) const;
+  // SH17d: where its data decodes, in its process (null once it has run in none). Host thread.
+  std::shared_ptr<SandboxDecodeRoute> sandbox_decodes(const std::string &scope) const;
+  // SH17d-7b: where its players' media decodes, in its process (null once it has run in none).
+  // Host thread.
+  std::shared_ptr<SandboxPlayerRoute> sandbox_players(const std::string &scope) const;
+  // SH17d-4b: the decode-only process applications' icons are decoded in (null until the first
+  // icon sent there). Host thread.
+  std::shared_ptr<SandboxDecodeOnly> sandbox_decode_only() const;
 
 private:
   struct Impl;
@@ -731,11 +753,14 @@ bool has_widget_type(cvc::app &app, const std::string &type);
 // when set, binds the document's own intrinsics after the app's providers, in the script's env
 // and its children's (AppRuntime passes Runtime::program_intrinsics). `max_bytes`, when not 0, caps
 // what the script and its children allocate (a sandboxed mount's memory budget, ARIADNE_SHELL.md
-// 4.11/4.12): past it the script is stopped, as its programs would be.
+// 4.11/4.12): past it the script is stopped, as its programs would be. `cov_text`, when not empty,
+// is the script's own text, which document coverage counts the run against when `script` has its
+// scope's functions ahead of it (FunctionScope::prelude).
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors = nullptr,
               const std::function<bool(const std::string &)> &has = {},
-              const ActionIntrinsicProvider &own = {}, std::uint64_t max_bytes = 0);
+              const ActionIntrinsicProvider &own = {}, std::uint64_t max_bytes = 0,
+              const std::string &cov_text = std::string());
 
 // Write a `state:` block's seeds (LoadResult::state_seeds, a mount's Widget::state_seeds; §5.3),
 // each at resolve_bind(prefix, path), in order: the same keys an init: `(state-set path value)`

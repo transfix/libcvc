@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
 #include <cvc/ariadne/conference/room_write_gate.h> // may_write: a client program's writes
 #include <cvc/ariadne/loader.h>                     // load_file, register_ari_block, LoadResult
@@ -164,6 +165,14 @@ std::string parse_server_block(const Value &content, ServerBlock &out,
         return "server: leave_grace_s: expects a whole number of seconds, 0 or more, got '" +
                (v.is_scalar() ? v.scalar : std::string()) + "'";
       out.leave_grace_s = static_cast<long>(n);
+      continue;
+    }
+    if (key == "entity_aoi_m") {
+      const double n = v.is_scalar() ? v.as_double(-1.0) : -1.0;
+      if (!(n >= 0.0) || !std::isfinite(n))
+        return "server: entity_aoi_m: expects a number of metres, 0 or more, got '" +
+               (v.is_scalar() ? v.scalar : std::string()) + "'";
+      out.entity_aoi_m = n;
       continue;
     }
     if (key != "publish") {
@@ -329,6 +338,7 @@ struct ClientWriter {
   cvc::state_mutation_op op;
 };
 constexpr ClientWriter kClientWriters[] = {{"state-set", cvc::state_mutation_op::set_value},
+                                           {"state-put", cvc::state_mutation_op::set_value},
                                            {"state-data-set", cvc::state_mutation_op::set_data},
                                            {"state-incr", cvc::state_mutation_op::set_value},
                                            {"state-cas", cvc::state_mutation_op::set_value},

@@ -16,7 +16,7 @@
  *                       bytes as \xNN (always >= \x80), invisible or control code points as
  *                       \u{X}, everything else verbatim
  *   b"..."              bytes: printable ASCII verbatim, the rest \xNN
- *   foo, |1+|           symbol; |...| (same escapes, plus \|) when the bare text would read
+ *   foo, |1+|, |@x|     symbol; |...| (same escapes, plus \|) when the bare text would read
  *                       as something else
  *   (a b)               list
  *
@@ -106,9 +106,11 @@ inline std::string number(double d) {
   return s;
 }
 
-/// True when a symbol's bare name would read back as something other than that symbol.
+/// True when a symbol's bare name would read back as something other than that symbol. A name
+/// that starts with `@` reads as a state reference, so such a symbol can only be made at run time.
 inline bool needs_bars(std::string_view name) {
-  if (name.empty() || name == "nil" || name == "true" || name == "false" || name[0] == '#')
+  if (name.empty() || name == "nil" || name == "true" || name == "false" || name[0] == '#' ||
+      name[0] == '@')
     return true;
   const char c0 = name[0];
   if (c0 >= '0' && c0 <= '9')
@@ -211,11 +213,11 @@ inline std::string error(const parse_error &e) {
   return "!error " + std::to_string(e.line()) + ":" + std::to_string(e.col());
 }
 
-/// parse_all(src), one dumped value per line.
-inline std::string dump_all(const std::string &src) {
+/// parse_all(src, opts), one dumped value per line.
+inline std::string dump_all(const std::string &src, const parse_options &opts = {}) {
   try {
     std::string out;
-    for (const value_t &v : parse_all(src)) {
+    for (const value_t &v : parse_all(src, opts)) {
       if (!out.empty())
         out += '\n';
       value(v, out);
@@ -226,10 +228,10 @@ inline std::string dump_all(const std::string &src) {
   }
 }
 
-/// parse(src), dumped.
-inline std::string dump_one(const std::string &src) {
+/// parse(src, opts), dumped.
+inline std::string dump_one(const std::string &src, const parse_options &opts = {}) {
   try {
-    return value(parse(src));
+    return value(parse(src, opts));
   } catch (const parse_error &e) {
     return error(e);
   }

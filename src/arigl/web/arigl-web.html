@@ -31,8 +31,12 @@
        }
 
      Placeholders in a flag, a config argument or an env value: {origin} is this page's origin,
-     {ws_origin} the same host as a WebSocket origin (wss:// on an https page, ws:// on http), and
-     {random} five random characters, the same everywhere in one page load.
+     {ws_origin} the same host as a WebSocket origin (wss:// on an https page, ws:// on http),
+     {random} five random characters, the same everywhere in one page load, and {doc_dir} the
+     document's directory where its files land in the module's filesystem (its URL's path, up to
+     the last /): ariglx-web's G1 for humanoid@1 is "env": {"CVC_MUJOCO_MENAGERIE":
+     "{doc_dir}mujoco-menagerie"} with mujoco-menagerie/unitree_g1.preload.json's files in
+     "preload".
 
      A url_env or fragment_env rule is the variable's name, or {"env", "match", "value", "max"}:
      the parameter's value, trimmed and cut to max characters (256), must match the regular

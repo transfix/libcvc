@@ -1,11 +1,20 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
-**Status:** 2026-12-02. Joe accepted every §9 recommendation, then moved PEDetection from "left
+**Status:** 2026-12-11. Joe accepted every §9 recommendation, then moved PEDetection from "left
 behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions, and all five
 have merged: PP1 (#1620), V1 (#1625), M0b (#1622), V0 (#1621) and CC1 (#1619). CC1 (§4.2, ARIADNE.md
 §6.5) came with §7.6's fixes, and lists PP1's `params/` as a collection, V1's `tight_cocone` in
 `mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added per-case FUMPE data
-packages to it (§2.4).
+packages to it (§2.4). V11b, T5b, SDK-4, SDK-7 and DT1 have merged too. **AR1 part 1 is built**
+(§5.3): arirov, its data browser and every tool window master has. On 2026-12-08 Joe moved the
+apps to their legacy repos (§9 item 2): arirov is a thin layer of documents in transfix/volrover
+(transfix/volrover#54), beside the legacy code until parity, and arimol will be in
+transfix/TexMol; libcvc keeps the pieces arirov needed (transfix/libcvc#1755). Part 2 gives
+`arigl` a `test` for its tool runs and mesh_lab and fe_lab a dataset source. V2 (#1757) and V3
+(#1759) have merged. V4, the HLS surface, is built in #1816: one port for VolumeRover's Tools ›
+HLS Surface and TexMol's T2 HLevelSet, which V5 can start on. **AM1 has started** (§6.3): arimol
+v1 has merged in transfix/TexMol#8, with the libcvc pieces it needed beyond arirov's,
+`mol/surface` and `mol/rcsb` (PDB search); its HLS window comes next, on V4's port (#1816).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -161,8 +170,8 @@ SecondaryStructures.
 |---|---|---:|---|---|---|---|
 | TightCocone | A watertight surface from a point cloud (Tight Cocone, optionally Robust Cocone); also boundary points from a volume | about 825 unique, plus 3.3k cocone copies and 1.7k of GVF / segmentation code | UT LGPL-2.1, all 21 files | CGAL Delaunay_triangulation_3 (GPL); Boost | Tools › Tight Cocone | The core, with no public API and no surface extraction |
 | Curation | Tight Cocone, then pockets and tunnels by stable manifolds, then all but N filled | about 4.4k, plus cocone copies | UT LGPL-2.1, all 29 files | As TightCocone | Tools › Surface Curation | Yes (V2, transfix/libcvc#1757): `cvc::surface_curation`, on the stable manifolds it shares with PocketTunnel |
-| SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 | As TightCocone | Tools › SuperSecondary Structures | No |
-| HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | No (TexMol's T2 plans it as `mol.hls`) |
+| SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 (Joe, 2026-11-28: LGPL-2.1 like the rest, §9 item 3) | As TightCocone | Tools › SuperSecondary Structures | Yes (V3, transfix/libcvc#1759): `cvc::super_secondary_structures` |
+| HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | Yes (V4, transfix/libcvc#1816): `cvc::hls_surface`, points and atoms; TexMol's T2 `mol.hls` |
 | MMHLS | Multi-domain meshes with gaps: per-label HLS volumes, partition surfaces, non-intersecting meshes | about 6.8k (plus 2k of case tables) | LGPL-2.1 on 19 files, none on 9 | HLevelSet, FastContouring, Qt | MMHLS › GenerateRawV, GenerateMesh | Part: `cvc::class_surfaces` (no HLS, no gaps) |
 | MSLevelSet, HigherOrderSegmentation, MultiphaseSegmentation | Mumford–Shah (Chan–Vese) level-set segmentation: two-phase, with higher-order terms, and multiphase (n functions, 2^n phases); one inheritance chain | 1,623 + 1,791 + 1,270 | LGPL-2.1, © Technical University of Denmark | CUDA only (legacy cutil, texture references) | MSLevelSet, HOLevelSet and MultiPhase Segmentation | No |
 | SegCapsid, SegMonomer, SegSubunit | Virus maps: capsid layers from icosahedral symmetry, monomers, subunits by local symmetry | 8.7k + 3.8k + 11.7k | The CVC "LGPL" notice with a commercial-licence clause and no version; some Xcode "All rights reserved" stubs | XmlRpc++ for parameters | Tools › Segment Virus Map | Building blocks: gradient vector diffusion, GenSeg's critical points and fast marching |
@@ -283,15 +292,29 @@ continues from that plan's P11.
   keeps neighbours apart (2), a cell that flows into two maxima joins the one that grows first, in
   CGAL's cell order there and tet_complex's here, so a few cells (1%) move between neighbouring
   features, every feature keeping its kind, mouths, maxima and kept flag.
-- **V3 Super-secondary structures (S),** on V1 and the same stable manifolds:
+- **V3 Super-secondary structures (S). Built in transfix/libcvc#1759** (stacked on V2's #1757),
+  on V1 and the same stable manifolds:
   - the segments come back as geometries on the state tree, not as `.off` and `.rawc` files in the
     current directory;
   - the legacy code reads flatness, cocone φ and flat φ but calls `tcocone` with constants
     (`supersecondary_structures.cpp:214-216, 332`). The port uses the parameters, and the A/B runs
     with the constants;
-  - licence: 22 of its files have no header (§9 item 3).
-- **V4 HLS surface (M).** HLevelSet, ported once for VolumeRover's HLS Surface and TexMol's T2
-  (`mol.hls`):
+  - licence: 22 of its files have no header (§9 item 3). Joe's ruling of 2026-11-28 makes them
+    LGPL-2.1 like the rest; recorded in `super_secondary.h` and tools/volrover-goldens/README.md.
+
+  `cvc::super_secondary_structures` (`cvc supersecondary`, `super-secondary.compute`, pycvc, the
+  mesh_lab request `super_secondary`, `mesh/super_secondary.ari`). The merge ratio and segment
+  count default to VolumeRover2's dialog's (1.2 and 10): the legacy Parameters' 0.3², squared
+  again, merges nothing. What #1759 found (tools/volrover-goldens/README.md): given the legacy
+  marking the port is the legacy's segment for segment and facet for facet on the small cases; on
+  1GRL, where the largest segments merge 140 and more maxima, which neighbours merge depends on
+  the order club_segment meets their facets (CGAL's cell order there, tet_complex's here), so the
+  same segmented cells and maxima group into 206 segments to 201. The legacy robust mode ran Robust
+  Cocone before computing the cells' Voronoi vertices (supersecondary_structures.cpp:273, the
+  vertices at 315), measuring its big balls from unset points; the port runs it as TightCocone
+  does.
+- **V4 HLS surface (M). Built in transfix/libcvc#1816.** HLevelSet, ported once for VolumeRover's
+  HLS Surface and TexMol's T2 (`mol.hls`):
   - the Xu–Li surface from points and the atoms' SES, each a stepper over the narrow band, with the
     iteration count a parameter;
   - the file-scope statics (`HLevelSet_Recon2.cpp:139-143`) go into a context, the 12 MB of stack
@@ -300,6 +323,24 @@ continues from that plan's P11.
     starts from a diff of the two and keeps the superset;
   - VolumeRover2's dialog computes the surface and then discards it (`CVCMainWindow.cpp:2027,
     2056-2072`). In arirov the result is a volume on the state tree, with its isosurface in the view.
+
+  As built: `cvc::hls_surface` (`inc/cvc/volume/hls_surface.h`) takes a geometry's points
+  (volrover's `HLevelSet_Recon2.cpp`, with MMHLS's `multi_domain` scheme for V5) or a molecule's
+  atoms (TexMol's `HLevelSet_SES.cpp`, the newer copy: its grid, iterations and weight are
+  parameters; volrover's fixed-65^3 copy was called by nothing). A stepper, the blocking call and a
+  job; `hls_surface_params` and its panel; `hls.surface` and `mol.hls` with `-async` and `-start`;
+  `cvc hls`; `pycvc.hls_surface` and its job; and `cvc://components/volume/hls_surface.ari`, which
+  puts the volume beside its input with `data-put` for a volren's isosurface, which
+  `hls-surface-show` keeps at each run's level; an application opens it from its Tools menu as
+  arirov opens its tools (demo `hls_surface.ari`: a scanned head's points and 1GRL's atoms at once,
+  each in its dialog, checked by `arigl test`). The A/B is bit for bit on four point clouds (both
+  schemes) on every platform, against goldens CI made with GCC on Linux (the legacy's `pow(d, 2)`
+  is written as the square an optimizing GCC or Clang makes of it; MSVC's `powf` moved the
+  sphere 1.8e-5), and on 1GRL's atoms where its golden was made, MSVC, other libms within 1e-4
+  (tools/volrover-goldens, tools/texmol-goldens). The legacy points method wrote its shell list past its output array
+  and its prefilter read past the distance array where the grid's x and z sizes differ; the port
+  bounds each axis by its own size, and keeps the legacy bounds behind `volrover_quirks` for the
+  A/B.
 - **V5 Multi-domain meshes (M),** MMHLS on V4 and `cvc::class_surfaces`:
   - a label volume gives per-label HLS volumes, then non-intersecting meshes with a gap;
   - no manifest files and no `.rawiv`-suffix stripping (`generateRawV/main.cpp:192-194`); inputs and
@@ -458,9 +499,9 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 | T0 decisions | Open | The library list, TexMol#7's relicensing, UT's rulings on `libmol` and `ElementInformation.h` (cyconv's D13) |
 | M0 molecules | Part 1 built (#1427). Part 2 (M0b) built: the molecular scene nodes (#1622), the group tree, torsions, writers, CLI, pycvc, intrinsics and the A/B against TexMol's parser (#1626), and the `mol` collection with its `molecule_view` component (#1624) | Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view builds on part 2 (§6) |
 | T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, merged with #1626: the hydrophobicity and charge densities, an explicit box and colour (#1636); the solvent-excluded surface's field, SkinRegion2 (#1642); F2D generation (#1643). The molecular surface as a job, with its area and enclosed volume from the contour spectrum (#1743); the skin points (SkinGenerator, AtomPopulator, exact against TexMol), in review | **Part 2:** review. The multilevel blur stays behind: broken in TexMol |
-| T2 SES and pockets | Not started | HLevelSet is V4 here, ported once; Pocket on `cvc::sdf` and `cvc::iso` |
+| T2 SES and pockets | HLevelSet built as V4 (#1816): `mol.hls`, `cvc::hls_surface` on a molecule's atoms, bit for bit against TexMol | Pocket on `cvc::sdf` and `cvc::iso`, and `mol/`'s component |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
-| T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
+| T4 docking inputs and results | Built (2026-12-13, in review, #1882): `cvc::mol`'s `dock_params` (a parameter table, the legacy client's four presets), `dock_results` (the pose table best first, with the run's statistics), `apply_pose`; F2Dock's `.inp` and `.out` as the apps' handlers and the data system's `dock_input` / `dock_results` codecs; nine `mol.dock-*` intrinsics, `cvc mol-dock-input` / `mol-dock-results`, pycvc's whole run path, and the `mol/dock_results.ari` component against F2Dock's own files | None; the engine is F1/F4, the service F3 (on the arisrvx side) |
 | T5 tunnels and secondary structure | Cores built (#1439, #1440). T5b built (#1691): `cvc pockets` and `cvc secondary`, `pycvc.pocket_tunnel` and `find_secondary_structures` / `select_secondary_structures`, `pocket-tunnel.compute` and `secondary-structures.compute` / `.select`, mesh_lab's `pocket_tunnel` and `secondary_structures` requests, the components `mesh/pocket_tunnel.ari` and `mesh/secondary_structures.ari`, and the 1GRL demo `protein_features_lab.ari` with its golden, in the gallery as `protein_features_lab_ari`; macOS has its own golden, `protein_features.macos.png` (its arm64 runner finds 30 pockets to llvmpipe's 29) | None |
 | T6 small pieces | Not started | Curvatures, ColorSurfaceByFunction, the DX volume reader |
 | J0, J1 jobs | Not started | `cvc::jobs`, then the server fronts and `jobs.ari` (the job panel, §7.5) |
@@ -471,7 +512,8 @@ The arisrvx stages S0, S1, S2, S3 and S5 are built (ARIADNE_SCRIPTING_HOSTS.md's
 
 This plan adds two things to the TexMol plan:
 - each T phase ends in a component in `mol/` (§1 rule 1), which is arimol's window for it;
-- T2's HLevelSet is V4, shared with arirov.
+- T2's HLevelSet is V4, shared with arirov: built in #1816 (`mol.hls`, and the
+  `volume/hls_surface` component with a molecule's atoms).
 
 The TexMol plan's open decisions (its §9 items 1, 2, 3, 5 and 6, and T0) stay open there.
 
@@ -536,7 +578,7 @@ serves them later; moving them is not part of this plan.
 
 ### 5.1 What it is
 
-- **A document,** `arirov/main.ari` (where it lives is §9 item 2), that:
+- **A document,** `share/arirov/main.ari` in transfix/volrover (§9 item 2), that:
   - opens with an empty main view and the File, View, Tools, Segmentation, Meshing and Help menus;
   - keeps the app's datasets on the state tree under its prefix: volumes, geometries, contour
     stacks, label volumes;
@@ -546,8 +588,9 @@ serves them later; moving them is not part of this plan.
   - opens each tool as a window `include:`d from a collection, bound to the current dataset;
   - runs each tool as a lab request or a `-start` job, with its progress in the window and in a jobs
     window, and its result as a new dataset.
-- **Running it:** `arigl arirov/main.ari`, `ariglx run arirov/main.ari` (with Python), an arigl-web
-  page, and the shell's catalog once SH3 and SH6 are built.
+- **Running it:** `bin/arirov` (a stock `arigl`; `ariglx` with `--python`), `cvcpkg install
+  arirov`, an arigl-web page served beside its documents, and the shell's catalog once SH3 and
+  SH6 are built.
 - **volrover3's dev tools come with it:** the state inspector, the exec console with its process
   table, and the jobs window from `dev/`, and `py_console` where Python runs.
 
@@ -555,11 +598,11 @@ serves them later; moving them is not part of this plan.
 
 | VolumeRover2 | arirov | Status |
 |---|---|---|
-| File › Open, Save, Close | The data browser and `file_dialog` (§7.2), reading through the app's file handlers onto the state tree (§7.4) | Needs SDK-4 and §7.4 |
+| File › Open, Save, Close | The data browser and `file_dialog` (§7.2), reading through the app's file handlers onto the state tree (§7.4) | Built (AR1); Save asks for a name, not a place |
 | File › Save / Load Property Map | Save and load the app's settings subtree | New, small |
 | File › Save Image | "Save image..." in a view's right-click menu (#1533) | Built |
 | File › Options | `viewer_settings`; the shell's Settings once built | Built in part |
-| View › Select Current Volume | The data browser's current volume | Needs SDK-7 |
+| View › Select Current Volume | The data browser's current volume | Built (AR1) |
 | View › Show Volume Grid Rover | `volume/volume_grid` with its Probe, Segmentation and Contours tabs | Built (P8–P10) |
 | View › background colours, geometry view options, wire cube, clip to bounding box | `viewer_settings` (grid, axis, scene bounds), `mesh_tools` | Grid, axis and bounds built; the background colour, wire cube and clipping to the box are small additions |
 | Tools › the four filters | `volume/volume_filters` | Built (V0) |
@@ -573,13 +616,13 @@ serves them later; moving them is not part of this plan.
 | Tools › Tight Cocone | `mesh/tight_cocone` | V1 |
 | Tools › Contour Tiler | `mesh/contour_tiler` and `volume_grid`'s Contours tab | Built (P4, P10) |
 | Tools › LBIE Mesh Generation, Quality Improvement | `mesh/fe_controls` | Built; hex meshes are V9 |
-| Tools › SuperSecondary Structures | `mesh/super_secondary` | V3 |
+| Tools › SuperSecondary Structures | `mesh/super_secondary` | Built (V3) |
 | MMHLS › GenerateRawV, GenerateMesh | `volume/multi_domain_mesh` | V5 |
 | MSLevelSet, HOLevelSet, MultiPhase Segmentation | `volume/level_set` | V6 |
 | GenSeg (VolumeGridRover's segmentation) | `volume_grid`'s Segmentation tab, with paper mode | Built (P5, P6, P9) |
 | ET Reconstruction | — | Left behind (§2.3) |
 | Ray Traced Image, Sync Multi-Tile Server | — | Left behind (§2.3) |
-| Help › About | A window from the app's `meta:` | Small |
+| Help › About | A window from the app's `meta:` | Built (AR1) |
 
 **From volrover3** (cyconv's Appendix B): the grid, axis and bounding box; camera settings and
 rigs (`camera_controls`); SDF and isosurface (the `sdf` data generator, `mesh_tools`); procedural
@@ -596,6 +639,55 @@ settings as a state subtree.
   - the data browser, File › Open and the dev tools;
   - standalone in `arigl`, `ariglx` and arigl-web, with a golden of its main window and a scripted
     run of each tool.
+  *AR1 part 1, built* (ARIADNE.md §6.5, *Applications*):
+  - **Where.** transfix/volrover (transfix/volrover#54), beside the legacy code it replaces (§9
+    item 2, re-decided 2026-12-08), shaped like cy-pca/nicotina: `share/arirov/main.ari` with its
+    icons (`meta.icons`), a launcher `bin/arirov` that runs it in a stock `arigl` (`ariglx` with
+    `--python`), and a documents-only `recipes/arirov` for cvcpkg that depends on `arigl`. Its CI
+    installs the released hosts from cvcpkg.org, so it runs once a libcvc release (4.0.16) has
+    this part's libcvc pieces (`data-new`, `data-close`, the mesh encoder, `cvc://` loads,
+    `python: optional:`, `volume/material_classes`; transfix/libcvc#1755).
+  - **The document.** The File, View, Tools, Segmentation and Meshing menus, and Help through
+    `contributes: menus:` (alone it is the app's own Help; mounted, it joins the shell's, SH9 and
+    SH19). The main view starts empty: it shows the current volume, raycast, and each shown
+    geometry (a node per dataset, `repeat:`), with the lab nodes.
+  - **The data.** Datasets are `data.d<k>` under the app's prefix. File > Open is `file_dialog:`
+    and `data-open`; Save asks for a name in a `message_box:` and writes through the app's encoders
+    (`data-save`); Close is the new `(data-close NAME)`, which frees a picked file's or a made
+    dataset's memory. A tool's result becomes a dataset of its own through the new
+    `(data-new NAME)` and `data-put`. A `mesh` encoder (a geometry by its file's extension) came
+    with it, so surfaces save.
+  - **The data browser.** A `table` (Show, name, kind, status, current) with single selection, a
+    row menu (Make current, Rename, Save, Close) and double-click to make current; combos for the
+    current volume, geometry and contours (#1443's pattern); the selected dataset's outputs in a
+    `tree`.
+  - **The current volume** is `data.volume`, a dataset of the app's own holding the chosen volume's
+    pointer, which the raycast, `volume_grid` (and GenSeg on its Segmentation tab),
+    `volume_filters` and the new `volume/material_classes` component take. `data.geometry` does the
+    same for `tight_cocone`, `pocket_tunnel` and `secondary_structures`, and `data.contours` for the
+    contour tiler's node (`source: { state }`).
+  - **The tools.** Every window is `include:`d from the collections, PP1's skeleton, tiler and
+    GenSeg panels among them. Each data tool's component puts its results in an output dataset of
+    its own (`data.<tool>_out`), and the app takes each into a new dataset named for the tool and
+    its input; a filtered volume is made current in place of its input. A Jobs window lists every
+    tool's progress with Stop; View > Dev tools has `processes` and `py_console` (a
+    `python: { optional: true }` block, new: hosts without Python skip it quietly), and DT1's state
+    inspector and exec console.
+  - **Tests.** In libcvc, host tests for `data-new`, `data-close`, the mesh encoder, a `cvc://`
+    load and an optional `python:` block. In volrover's CI, on the released hosts: `arigl check`
+    (it loads with no warning), its main window as text (`arigl snapshot --terminal`) and against
+    a golden image (`arigl snapshot --png`), and the launcher. Before the move, a libcvc test
+    (`cvcgl_arirov`, in transfix/libcvc#1755's history) opened a volume, a surface and contours
+    through the app and ran each tool on them: the filters, the material classes, Tight Cocone,
+    pockets and tunnels, secondary structures, GenSeg, the contour tiler, the skeleton and LBIE.
+  - **Left for part 2.** The scripted run of each tool on the released hosts: `ari test` has no GL
+    scene and `arigl` no `test`, so libcvc gives `arigl` one (test documents, as `ari test` runs
+    them), and volrover's CI runs arirov's tool tests with it. mesh_lab and fe_lab read a file of
+    their own (their window's File field), so the skeleton and LBIE do not take the current
+    geometry or volume, and their results are not datasets yet: they need a `source: { data }` (a
+    state key, as contour_lab has). Save asks for a name, not a place (SDK-4 has no save dialog).
+    File > Save / Load Property Map (the app's settings subtree, `saved:`) and Help > About's
+    version line.
 - **AR2 arirov v2 (rolling):** each V port adds its window when it lands. The parity table above is
   a test: a scripted run opens each tool on a fixture and checks its result against the core's own
   test.
@@ -605,6 +697,10 @@ settings as a state subtree.
   - once AR2's parity holds, VolumeRover2 and every legacy library with a libcvc port retire from
     volrover's master, with #123's VolUtils leftovers. That is P11's last item. volrover3 retires
     when arirov passes its checklist too.
+- **AR4 a shared scene (M):** arirov's clients in one room on an arisrvx at paladin.sublevels.net,
+  every client a guest with a stable id (its verified device tag): datasets pulled from the server
+  and pushed back within roles and caps, a shared view, and following one another's cameras.
+  Planned in [ARIROV_SHARED_SCENE.md](ARIROV_SHARED_SCENE.md).
 
 ### 5.4 What arirov leaves out on purpose
 
@@ -617,13 +713,15 @@ no meaning without Qt (its two scripts are rewritten against the document, as cy
 
 ### 6.1 What it is
 
-- **A document,** `arimol/main.ari`, built the same way as arirov: the app's molecules, surfaces
+- **A document,** `share/arimol/main.ari` in transfix/TexMol beside TexMol's Qt app (§9 item 2),
+  built the same way as arirov: the app's molecules, surfaces
   and volumes on the state tree, a data browser, a main view, and windows from `mol/`, `volume/`,
   `mesh/` and `dev/`.
 - **Its view needs the molecular scene nodes first** (M0 part 2): ball-and-stick, impostor spheres,
   secondary-structure ribbons and molecular surfaces, as cvcGL node types in libcvc (cyconv's D10
   recommended libcvc; §1 rule 3 makes it necessary).
 - **Its file formats:** molecules (`.pdb`, `.pqr`, `.xyz`, `.xyzr`; `.pdb1` and `.pts` in M0 part 2;
+  `.cif` and `.mmcif`, PDBx/mmCIF, read only, since the PDB's largest entries come only in it;
   `.goa` if T0 keeps it), surfaces (libcvc's geometry formats), volumes (libcvc's, plus `.dx` from
   T6). `.c2c` stays behind (the TexMol plan's §2.4).
 
@@ -634,18 +732,18 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 
 | TexMol | arimol | Status |
 |---|---|---|
-| Molecule rendering: ball-and-stick, impostors, secondary structure, surfaces | `mol/molecule` styles over the molecular nodes | M0 part 2 |
-| Surfaces: blur, SAS, skin, area and volume | `mol/surface` | T1 part 2 |
-| HLS surface (SES) | `volume/hls_surface`, with an atoms input | V4 / T2 |
+| Molecule rendering: ball-and-stick, impostors, secondary structure, surfaces | `mol/molecule` styles over the molecular nodes | M0 part 2; in arimol (AM1) |
+| Surfaces: blur, SAS, skin, area and volume | `mol/surface` | T1 part 2; the window, SES and blur with the area and volume, built for AM1 |
+| HLS surface (SES) | `volume/hls_surface`, with an atoms input | V4 (#1816) / T2; arimol's menu item is there, disabled |
 | Pockets (morphological) | `mol/pockets` | T2 |
-| Pocket-Tunnel | `mesh/pocket_tunnel` | T5's component |
-| Secondary structures | `mesh/secondary_structures` | T5's component |
+| Pocket-Tunnel | `mesh/pocket_tunnel` | T5's component; in arimol (AM1) |
+| Secondary structures | `mesh/secondary_structures` | T5's component; in arimol (AM1) |
 | Molecular characteristics, interfaces, the docking filters | `mol/characteristics` | T3 |
 | Curvatures, Coulomb colouring | `mol/surface` options | T6 |
 | Volumes (`.rawiv`, `.mrc`, `.dx`) | `volume/` | Built, `.dx` is T6 |
 | Lighting, viewing parameters, image and movie save | `stage_lighting`, `viewer_settings`, "Save image" and "Save video" (#1533) | Built |
 | F2Dock (the six dialogs) | aridock's documents, mounted (cyconv D8) | F3, F4 |
-| Download PDB | A fetch into the app's data through the shell's network policy | SH11 |
+| Download PDB | `mol/rcsb`: search the RCSB PDB and open an entry into the app's data, through the host's network allowlist | Built for AM1; opens every entry from its mmCIF file (`.cif`, read by `read_mmcif`) |
 | GB and PB energy | — | Only if rewritten (TexMol plan §2.3) |
 | NURBS | — | Left behind with TexMol's renderers |
 
@@ -654,8 +752,20 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 - **AM1 arimol v1 (M–L):** molecules with their styles, surfaces, HLS, pockets, tunnels and
   secondary structures, volumes, the data browser and the dev tools; standalone first. Needs M0
   part 2, T1 part 2, V4 and T5's components.
+  *Started (2026-12-11):* transfix/TexMol#8, documents only, as arirov is in
+  transfix/volrover#54: `share/arimol/main.ari` with the molecule view, the molecular surface
+  (`mol/surface`, added to libcvc for it: an SES or blur field, then its isosurface, put beside
+  the molecule), Pocket-Tunnel and secondary structures on the surface, volumes, the data browser
+  and the dev tools; `bin/arimol`, `recipes/arimol` (ariglx), and `arigl test` documents on 1GRL
+  in its CI. libcvc needed nothing else beyond arirov's pieces (#1755). Not in it yet: HLS (V4,
+  #1816, a disabled menu item until it merges); pockets (T2), T3, T6 and F2Dock are later phases.
 - **AM2 arimol analysis and docking (M):** T3, T4 and T6's windows; aridock mounted for docking,
-  locally and against the F2Dock service (F3, F4).
+  locally and against the F2Dock service (F3, F4). That service is built on the `arisrvx` side as
+  part of the shared world work (Joe, 2026-12-13; TEXMOL-F2DOCK-ARISRV-ROADMAP.md §3.2 F3).
+  *Ready to mount (2026-12-13):* T4's window is `cvc://components/mol/dock_results.ari`, a run's
+  poses over a dataset the app loaded (a `.out` decoded as `dock_results`), with the ligand under
+  the pose picked put in a dataset of its own for a scene node to draw. It needs a libcvc release
+  carrying T4; the arimol menu item and its scene are a TexMol PR after that.
 - **AM3 arimol in the shell, and the retirement (S–M):** as AR3; then TexMol's Qt app retires from
   its master.
 
@@ -819,7 +929,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | V1 Tight Cocone | S–M | §2.4; built in #1625 (the volume path follows) | — |
 | V2 Curation | S | §2.4 | V1 |
 | V3 Super-secondary structures | S | §2.4 | V1, §9 item 3 |
-| V4 HLS surface | M | §2.4; also TexMol's T2 HLevelSet | — |
+| V4 HLS surface | M | §2.4; also TexMol's T2 HLevelSet. *Built* in #1816 | — |
 | V5 Multi-domain meshes | M | §2.4 | V4, §9 item 3 |
 | V6 Level-set segmentation | L | §2.4, CPU first | — |
 | V7 Virus-map segmentation | L | §2.4 | §9 item 3 |
@@ -833,10 +943,10 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
 | T1b | M–L | T1 part 2 | — |
 | T2–T4, T6, J0, R, F, C | | As the TexMol plan's §8, each ending in its `mol/` component | As there |
-| AR1 arirov v1 | M | §5.3 | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
+| AR1 arirov v1 | M | §5.3; part 1 built (transfix/volrover#54, its libcvc pieces transfix/libcvc#1755), part 2 `arigl test` and the lab nodes' dataset source | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
 | AR2 arirov v2 | rolling | §5.3, a window per V phase | AR1 and each V phase |
 | AR3 arirov in the shell, retirement | M | §5.3 | AR2's parity, SH3, SH6, SH7, SH10 |
-| AM1 arimol v1 | M–L | §6.3 | CC1, M0b, T1b, V4, T5b, AR1's data browser |
+| AM1 arimol v1 | M–L | §6.3; started in transfix/TexMol#8 with libcvc's `mol/surface`, HLS to follow V4 | CC1, M0b, T1b, V4, T5b, AR1's data browser |
 | AM2 arimol analysis and docking | M | §6.3 | AM1, T3, T4, T6, F3 |
 | AM3 arimol in the shell, retirement | S–M | §6.3 | AM2, as AR3 |
 
@@ -876,6 +986,18 @@ nice to get this working if possible/practical". It is V11 (§2.4).
      catalog with no extra package.
 
    **Recommended:** libcvc. The legacy repos keep their legacy code until AR3 and AM3 retire it.
+
+   **Re-decided (Joe, 2026-12-08): the legacy repos.** "arirov can be a thin layer to organize the
+   sub components into a coherent application that replaces the legacy volrover (which we would
+   keep until we reach feature parity and work out the kinks). We want to do the same for the
+   texmol -> arimol application", as nicotina and sublevels already live in repositories of their
+   own on the stock hosts. So:
+   - arirov is `share/arirov/main.ari` in transfix/volrover, and arimol `share/arimol/main.ari` in
+     transfix/TexMol, each with a launcher, a documents-only cvcpkg recipe, and CI on the released
+     `ari` and `arigl` from cvcpkg.org, shaped like cy-pca/nicotina;
+   - libcvc keeps what any application uses (the collections, node types, verbs and hosts), and a
+     feature an app needs ships in a libcvc release before the app uses it;
+   - the legacy code stays beside the app until parity (AR3, AM3).
 3. **The licences of the files with no header.** The precedent is Joe's ruling of 2026-11-21 on
    SecondaryStructures ("It is also LGPL-2.1 like the rest"). The question is whether the same holds
    for:

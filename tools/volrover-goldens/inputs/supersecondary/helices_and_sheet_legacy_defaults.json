@@ -1,0 +1,5 @@
+{
+  "input": "secondary/helices_and_sheet.pts",
+  "about": "the same with the legacy Parameters' defaults: merge ratio 0.09 (squared again, so no merging) and 30 segments",
+  "parameters": {}
+}

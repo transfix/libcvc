@@ -247,6 +247,8 @@ class FetchHttpClient : public HttpClient {
 public:
   // XHR follows redirects itself (see KNOWN DIVERGENCE in fill_attr).
   bool follows_redirects_itself() const override { return true; }
+  // The page's fetch: another origin's reply is readable only with CORS headers.
+  bool keeps_same_origin_rule() const override { return true; }
 
 #ifndef __EMSCRIPTEN_PTHREADS__
   // Without threads the frame loop and every request share the page's main thread: a request must

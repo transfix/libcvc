@@ -8,8 +8,8 @@
 # helices and sheets in the dataset, which the scene draws inside the see-through surface. The
 # document keeps golden.wait at 1 until both are in, so the harness (cvcgl_ari_golden.cpp) steps on
 # until they are shown. Local runs find 20 helices, 2 sheets, 2 tunnels and 29 pockets. macOS CI's
-# arm64 runner blurs a surface with 4 more triangles and finds 30 pockets, so it compares with its
-# own frame, protein_features.macos.png.
+# arm64 runner finds 30 pockets, and the shown features have 7,192 boundary facets to 7,188
+# (pt.info.triangles), so it compares with its own frame, protein_features.macos.png.
 
 meta:
   name: golden protein features

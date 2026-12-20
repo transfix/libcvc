@@ -180,6 +180,13 @@ struct point_class_file_io {
   // The classes in `filename`. Throws point_class_file_error. The default throws "can't read".
   virtual point_classes read(app &ctx, const std::string &filename,
                              const point_class_read_params &p) const;
+  // The classes in `bytes`, a file named `name` (in errors). A reader that may open no file reads
+  // this way (a sandbox process: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6). can_read_from_memory
+  // says whether a handler does; the default doesn't, and throws point_class_file_error.
+  virtual bool can_read_from_memory() const { return false; }
+  virtual point_classes read_from_memory(app &ctx, const std::string &bytes,
+                                         const std::string &name,
+                                         const point_class_read_params &p) const;
   // The default throws "can't write".
   virtual void write(app &ctx, const point_classes &pc, const std::string &filename) const;
 };
@@ -197,6 +204,14 @@ std::vector<std::string> point_class_write_extensions(app &ctx);
 // problems (point_class_problems with p.dims: a point outside the volume, say).
 point_classes read_point_classes(app &ctx, const std::string &filename,
                                  const point_class_read_params &p = {});
+
+// The same, of `bytes`, a file named `name` (its extension picks the format), by the handlers that
+// read from memory. No file is opened. can_read_point_classes_from_memory says whether one of the
+// app's handlers for `name`'s extension does.
+point_classes read_point_classes_from_memory(app &ctx, const std::string &bytes,
+                                             const std::string &name,
+                                             const point_class_read_params &p = {});
+bool can_read_point_classes_from_memory(app &ctx, const std::string &name);
 
 // Write `pc` to `filename` with the app's handler for its extension. Throws std::invalid_argument
 // when point_class_problems(pc) finds anything, and point_class_file_error when the file can't be

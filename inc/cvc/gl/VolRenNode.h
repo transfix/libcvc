@@ -20,10 +20,19 @@
 //    each volume's volume_settings::model_transform before every raycast, so
 //    the volume follows the scene graph like any other node.
 //
-// The raycast itself runs on a worker thread (one frame in flight, latest
-// camera wins) and re-renders when the camera, node transform, or settings
-// change — or every frame with setContinuous(true).  On single-threaded wasm
-// builds the raycast runs synchronously inside tick().
+// The raycast re-renders when the camera, node transform, or settings change —
+// or every frame with setContinuous(true) — and is marched a few pixels at a
+// time (a cvc::volren::render_pass).  Where there are threads it runs on a
+// worker thread (one frame in flight, latest camera wins).  Where there are
+// none (single-threaded wasm, or CVC_SLICED_THREADING=cooperative in the
+// environment) tick() marches it for about volren.slice_ms of each frame, so a
+// slow raycast never holds a frame up.  A raycast expected to take longer than
+// a few of those slices first marches a coarse preview (volren.preview) that
+// shows at once as a stand-in, then fills in the full raster over it; a newer
+// camera stops that fill-in and starts again from a fresh preview.  The
+// raycast's progress is published as job keys under "<node>.raycast" (busy,
+// progress, phase, status, stats.work_ms; cvc/core/job_keys.h), for a progress
+// bar.
 //
 // VIEWS: another renderer that draws the scene from a camera of its own (an
 // Ariadne `viewport` widget, a thumbnail) gets a raycast of its own through
@@ -34,7 +43,8 @@
 // Settings are state-tree-bound: the node owns a cvc::volren::state_settings
 // at "<node state path>.volren" (renderer + per-volume settings; its
 // camera/raster fields are ignored — the LIVE viewer camera drives those),
-// plus "volren.resolution_scale" and "volren.continuous" keys of its own.
+// plus "volren.resolution_scale", "volren.continuous", "volren.preview" and
+// "volren.slice_ms" keys of its own.
 //
 // Usage (once per frame, before SceneRenderer::render()):
 //     auto node = sg.getGraphicsRoot()->addGraphicsChild<cvc::gl::VolRenNode>("vol");
@@ -100,6 +110,7 @@ class vtkRenderer;
 class vtkTextureObject;
 
 namespace cvc {
+class job_keys;
 namespace gl {
 
 class VolRenNode : public GeometryNode {
@@ -278,6 +289,25 @@ public:
   void setContinuous(bool on);
   bool continuous() const;
 
+  // The preview a raycast marches first, as its linear factor: the full
+  // raster divided by it on each side, shown scaled up until the full raster's
+  // pixels replace it.  0 (the default) picks one from the measured cost of
+  // the last raycasts, aiming the preview at about one slice (cooperative) or
+  // 30 ms (threaded), and none when the whole raycast takes less than three
+  // times that; 1 never previews; 2..32 always previews at that factor.
+  // State key: volren.preview.
+  void setPreview(int factor);
+  int preview() const;
+
+  // Cooperative marching only: the wall time tick() gives the raycast each
+  // frame, in ms (default 10, clamped to [1, 100]).  State key: volren.slice_ms.
+  void setSliceMs(double ms);
+  double sliceMs() const;
+
+  // Whether tick() marches the raycast on the owner thread (no worker thread:
+  // single-threaded wasm, or CVC_SLICED_THREADING=cooperative at construction).
+  bool cooperative() const;
+
   // Which raycaster backend to ask for.  Defaults to the raycaster's own
   // default (CPU); backend::automatic uses CUDA when the device and the scene
   // both allow it and silently falls back otherwise.
@@ -388,12 +418,17 @@ private:
   // raycast is for, `view` its id (0 the node's own renderer), `look` a view's restyling.
   bool buildSnapshot(snapshot &out, vtkRenderer *ren, std::uint64_t view,
                      const VolumeLook *look = nullptr);
-  void applyFrame(const cvc::volren::frame &f, const snapshot &snap); // owner thread
-  void applyViewFrame(const cvc::volren::frame &f, const snapshot &snap); // owner thread
+  // Owner thread. `final`: the finished frame (counted), else a raycast's picture so far.
+  void applyFrame(const cvc::volren::frame &f, const snapshot &snap, bool final);
+  void applyViewFrame(const cvc::volren::frame &f, const snapshot &snap, bool final);
   void poseQuad(const snapshot &snap); // owner thread; every tick, hugs the live camera
   void pushDepthUniforms();            // owner thread, every tick
   void ensureQuad();
   void launchOrRun(const snapshot &snap);
+  // A raycast's picture reached the owner thread: `final` the finished frame, else a pass's frame
+  // so far (its preview, filling in). Owner thread.
+  void landFrame(const cvc::volren::frame &f, const snapshot &snap, bool final);
+  void publishJob();           // owner thread, every tick: the raycast job keys
   void pruneViews();           // owner thread: the views whose renderer is gone go
   void updateViewsConverged(); // owner thread: m_viewsConverged from the views
   static void onViewShader(vtkObject *caller, unsigned long, void *clientData, void *callData);
@@ -410,6 +445,12 @@ private:
 
   double m_resolutionScale = 0.5;
   bool m_continuous = false;
+  int m_preview = 0;                        // volren.preview: 0 automatic, 1 never, else the factor
+  double m_sliceMs = 10.0;                  // volren.slice_ms: cooperative marching per frame
+  std::unique_ptr<cvc::job_keys> m_jobKeys; // "<node>.raycast": busy, progress, phase, status
+  bool m_jobShown = false;                  // the keys say busy
+  // The node's own renderer's last submitted raycast, to tell a camera that moved on while it runs.
+  std::unique_ptr<snapshot> m_launched;
   std::atomic<int> m_backendUsed{0}; // cvc::volren::backend ordinal of the last frame
   std::atomic<bool> m_converged{false};
 

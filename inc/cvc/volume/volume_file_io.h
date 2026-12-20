@@ -26,6 +26,7 @@
 #include <boost/regex.hpp>
 #include <boost/shared_ptr.hpp>
 #include <boost/tuple/tuple.hpp>
+#include <cstddef>
 #include <cvc/core/exception.h>
 #include <cvc/core/file_handler_registry.h>
 #include <cvc/volume/volume.h>
@@ -128,6 +129,21 @@ struct volume_file_io {
   virtual void readVolumeFile(app &ctx, volume &vol, const std::string &filename, unsigned int var,
                               unsigned int time, const bounding_box &subvolbox) const;
 
+  // -------------------------------------
+  // volume_file_io::read_volume_from_memory
+  // -------------------------------------
+  // Purpose:
+  //   Variable `var` at timestep `time` of the volume in `size` bytes at `data`: a file of this
+  //   handler's format, `name` naming it in errors. A reader that may open no file reads this way
+  //   (a sandbox process: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6). can_read_from_memory says
+  //   whether a handler does; the default doesn't, and throws read_error.
+  // ---- Change History ----
+  // 12/08/2026 -- Joe R. -- Creation (RawIV and MRC read from memory).
+  virtual bool can_read_from_memory() const { return false; }
+  virtual void read_volume_from_memory(app &ctx, volume &vol, const unsigned char *data,
+                                       std::size_t size, const std::string &name, unsigned int var,
+                                       unsigned int time) const;
+
   // --------------------------------
   // volume_file_io::createVolumeFile
   // --------------------------------
@@ -199,6 +215,15 @@ void readVolumeFile(app &ctx, volume &vol, const std::string &filename, unsigned
                     unsigned int time, const bounding_box &subvolbox);
 
 void readVolumeFile(app &ctx, std::vector<volume> &vols, const std::string &filename);
+
+// The volume in `size` bytes at `data`, a file named `name` (its extension picks the format):
+// variable `var` at timestep `time`, read by the first of ctx's handlers for the extension that
+// reads from memory and succeeds. No file is opened. Throws unsupported_volume_file_type when none
+// can (the message lists each handler's error). can_read_volume_from_memory says whether one of
+// ctx's handlers for `name`'s extension reads from memory.
+void read_volume_from_memory(app &ctx, volume &vol, const void *data, std::size_t size,
+                             const std::string &name, unsigned int var = 0, unsigned int time = 0);
+bool can_read_volume_from_memory(app &ctx, const std::string &name);
 
 void writeVolumeFile(app &ctx, const volume &vol, const std::string &filename, unsigned int var = 0,
                      unsigned int time = 0, uint64 off_x = 0, uint64 off_y = 0, uint64 off_z = 0);

@@ -659,6 +659,7 @@
         "layout": {"$ref": "#/$defs/layout"},
         "size": {"$ref": "#/$defs/size_box"},
         "max_width": {"type": "number", "minimum": 0, "description": "Its children's line is at most this many px wide, the column centred where it has more room (§3.0.2)."},
+        "scroll": {"$ref": "#/$defs/flag", "description": "true: its children in a region as tall as the room left below it in its window, which scrolls them on its own, so the window does not scroll (§3.0.2). In a window that fits its content they are drawn inline. Default false."},
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -678,6 +679,7 @@
         "layout": {"$ref": "#/$defs/layout"},
         "size": {"$ref": "#/$defs/size_box"},
         "max_width": {"type": "number", "minimum": 0, "description": "Its children's line is at most this many px wide, the column centred where it has more room (§3.0.2)."},
+        "scroll": {"$ref": "#/$defs/flag", "description": "true: its children in a region as tall as the room left below it in its window, which scrolls them on its own, so the window does not scroll (§3.0.2). In a window that fits its content they are drawn inline. Default false."},
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -1060,6 +1062,10 @@
         "log_y": {"anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}]},
         "legend": {"enum": ["top", "right", "none"]},
         "x_label": {"$ref": "#/$defs/scalar"},
+        "x_time": {
+          "anyOf": [{"enum": ["utc", "local", "none"]}, {"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
+          "description": "x is Unix seconds, shown as times in UTC or the local zone; or a key or expression read each frame."
+        },
         "cursor": {"$ref": "#/$defs/string"},
         "pick": {"$ref": "#/$defs/string"},
         "height": {"type": "number", "exclusiveMinimum": 0},
@@ -1132,7 +1138,11 @@
             {"$ref": "#/$defs/string"},
             {
               "type": "object",
-              "properties": {"src": {"$ref": "#/$defs/string"}, "fit": {"$ref": "#/$defs/main_window_fit"}},
+              "properties": {
+                "src": {"$ref": "#/$defs/string"},
+                "fit": {"$ref": "#/$defs/main_window_fit"},
+                "auth": {"$ref": "#/$defs/string", "description": "The credential an http(s) src is fetched with, as image:'s auth: (docs/roadmap/ARIADNE_SHELL_SH18b.md 9.2)."}
+              },
               "patternProperties": {"^x-": true},
               "additionalProperties": false
             }
@@ -1146,6 +1156,7 @@
               "properties": {
                 "src": {"$ref": "#/$defs/string"},
                 "fit": {"$ref": "#/$defs/main_window_fit"},
+                "auth": {"$ref": "#/$defs/string", "description": "The credential an http(s) src is fetched with, as video:'s auth:."},
                 "loop": {"$ref": "#/$defs/flag"},
                 "muted": {"$ref": "#/$defs/flag"}
               },
@@ -1249,25 +1260,58 @@
         },
         "borders": {"$ref": "#/$defs/borders"},
         "columns": {
-          "type": "array",
-          "items": {
-            "anyOf": [
-              {"$ref": "#/$defs/scalar"},
-              {
-                "type": "object",
-                "properties": {
-                  "label": {"$ref": "#/$defs/scalar"},
-                  "width": {"$ref": "#/$defs/extent"},
-                  "sort": {"$ref": "#/$defs/string"}
-                },
-                "patternProperties": {"^x-": true},
-                "additionalProperties": false
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"$ref": "#/$defs/scalar"},
+                  {
+                    "type": "object",
+                    "properties": {
+                      "label": {"$ref": "#/$defs/scalar"},
+                      "width": {"$ref": "#/$defs/extent"},
+                      "sort": {"$ref": "#/$defs/string"}
+                    },
+                    "patternProperties": {"^x-": true},
+                    "additionalProperties": false
+                  }
+                ]
               }
-            ]
-          },
-          "description": "One entry per column: its header (label:), its width (px, \"N%\" or auto) and the key a click on its header sorts by (sort:)."
+            },
+            {
+              "type": "object",
+              "properties": {
+                "bind": {
+                  "$ref": "#/$defs/string",
+                  "description": "The state key the columns are read from each frame: column j is <key>.<j> (its label, width and sort children; its own value its label when it has no label), for j = 0, 1, ... while it exists."
+                }
+              },
+              "required": ["bind"],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ],
+          "description": "One entry per column: its header (label:), its width (px, \"N%\" or auto) and the key a click on its header sorts by (sort:); or {bind: key}, the columns from state."
         },
-        "cells": {"$ref": "#/$defs/widget_list", "description": "The row template: one widget per column, {i} the row."},
+        "cells": {
+          "anyOf": [
+            {"$ref": "#/$defs/widget_list"},
+            {
+              "type": "object",
+              "properties": {
+                "bind": {
+                  "$ref": "#/$defs/string",
+                  "description": "The state key the cells are read from: row i's column j is the text at <key>.<i>.<j> (empty where there is none)."
+                }
+              },
+              "required": ["bind"],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ],
+          "description": "The row template: one widget per column, {i} the row; or {bind: key}, each cell the text at <key>.<i>.<j>."
+        },
         "select": {"$ref": "#/$defs/select_mode", "description": "How its rows are selected: none (the default), single or multi."},
         "selection": {
           "$ref": "#/$defs/string",
@@ -2041,6 +2085,14 @@
           "$ref": "#/$defs/string",
           "description": "A state key holding the stream's token, so the view can switch streams at run time."
         },
+        "link": {
+          "$ref": "#/$defs/string",
+          "description": "A relay link the document holds: a handle its relay-open returned, or \"relay\" for its relay: block (ARIADNE_CALLS.md §3.2). With peer:, the view shows that peer's camera on the link; drawn at all, it has the link take in the relay's media. It replaces stream: and bind:."
+        },
+        "peer": {
+          "$ref": "#/$defs/string",
+          "description": "With link:, the participant (its pid) whose camera the view shows."
+        },
         "size": {
           "description": "A width in px (the height follows each frame's aspect), or [w, h] in px, a box each frame is fitted inside with its shape kept. Missing, malformed or not positive: a 256 px width.",
           "anyOf": [
@@ -2300,8 +2352,12 @@
           "description": "The view's width in logical px (unset or 0: the window's width)."
         },
         "fill": {
-          "$ref": "#/$defs/flag",
-          "description": "As wide and as tall as the rest of its window (a mount's scene window has it). Default false."
+          "anyOf": [
+            {"$ref": "#/$defs/flag"},
+            {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            {"type": "string", "pattern": "^\\s*([0-9]+\\.?[0-9]*|\\.[0-9]+)%\\s*$"}
+          ],
+          "description": "true: as wide as the room across and as tall as the room left below it in its window; a share, \"N%\" or a number between 0 and 1: the room across by that share of the room below (views stacked in a window share its height: the first 50%, the last true). In a window that fits its content it is its width by its height. Default false."
         },
         "caption": {
           "$ref": "#/$defs/scalar",
@@ -2448,6 +2504,7 @@
         "access.settings",
         "access.settings.read",
         "request.main_view",
+        "request.main_window",
         "request.open",
         "net.origin"
       ],
@@ -2862,6 +2919,14 @@
         "opacity_cubed": {"$ref": "#/$defs/flag"},
         "resolution": {"type": "integer", "minimum": 2, "maximum": 65536},
         "preset": {"$ref": "#/$defs/string"},
+        "fit_opacity": {
+          "$ref": "#/$defs/flag",
+          "description": "Fit the opacity to each volume's histogram until the model is edited: the background clear, then a cubed ramp (TRANSFER_FUNCTIONS.md section 6)."
+        },
+        "follow": {
+          "$ref": "#/$defs/string",
+          "description": "volume_render and volume_grid: draw through the model of the node with this id beside this one, instead of a model of its own."
+        },
         "vinay": {"$ref": "#/$defs/string", "description": "A Vinay colour table file (a URI)."},
         "color": {
           "type": "array",

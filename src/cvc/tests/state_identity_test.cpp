@@ -124,3 +124,59 @@ TEST(StateIdentity, AGuestPasswordGoesAsAHashThatFitsTheTokenSlot) {
   EXPECT_NE(b, cvc::guest_password_bearer("correct horse battery stapl"));
   EXPECT_EQ(b.find("horse"), std::string::npos);
 }
+
+TEST(StateIdentity, SplitTargetTakesBracketedIpv6) {
+  std::string host, port;
+  ASSERT_TRUE(cvc::split_target("[::]:7702", host, port));
+  EXPECT_EQ(host, "::");
+  EXPECT_EQ(port, "7702");
+  ASSERT_TRUE(cvc::split_target("ws://[2001:db8::1]:7702/room", host, port));
+  EXPECT_EQ(host, "2001:db8::1");
+  EXPECT_EQ(port, "7702");
+  ASSERT_TRUE(cvc::split_target("ipv6:[::1]:50051", host, port));
+  EXPECT_EQ(host, "::1");
+  EXPECT_EQ(port, "50051");
+  ASSERT_TRUE(cvc::split_target("[::1]", host, port));
+  EXPECT_EQ(host, "::1");
+  EXPECT_EQ(port, "");
+  ASSERT_TRUE(cvc::split_target("0.0.0.0:7702", host, port));
+  EXPECT_EQ(host, "0.0.0.0");
+  EXPECT_EQ(port, "7702");
+  ASSERT_TRUE(cvc::split_target("relay.example.org", host, port));
+  EXPECT_EQ(host, "relay.example.org");
+  EXPECT_EQ(port, "");
+  EXPECT_FALSE(cvc::split_target("[::1", host, port));
+  EXPECT_FALSE(cvc::split_target(":7702", host, port));
+  // Only ":port" may follow a bracket, and a port is a number from 0 to 65535.
+  for (const char *bad : {"[::1:7702", "[::1]7702", "[::1]x:7702", "[::1]:70000", "[::1]:x",
+                          "127.0.0.1:65536", "127.0.0.1:12a", "127.0.0.1:-1", "h:000001"})
+    EXPECT_FALSE(cvc::split_target(bad, host, port)) << bad;
+  ASSERT_TRUE(cvc::split_target("127.0.0.1:65535", host, port));
+  EXPECT_EQ(port, "65535");
+  // RFC 6874: a URL's zone id has its "%" as "%25".
+  ASSERT_TRUE(cvc::split_target("ws://[fe80::1%25eth0]:7702/", host, port));
+  EXPECT_EQ(host, "fe80::1%eth0");
+  EXPECT_EQ(port, "7702");
+}
+
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+TEST(StateIdentity, AMappedAddressIsItsIpv4Address) {
+  EXPECT_EQ(cvc::unmapped_address("::ffff:203.0.113.7"), "203.0.113.7");
+  EXPECT_EQ(cvc::unmapped_address("::FFFF:127.0.0.1"), "127.0.0.1");
+  EXPECT_EQ(cvc::unmapped_address("203.0.113.7"), "203.0.113.7");
+  EXPECT_EQ(cvc::unmapped_address("2001:db8::1"), "2001:db8::1");
+  EXPECT_EQ(cvc::unmapped_address("not an address"), "not an address");
+}
+
+TEST(StateIdentity, AnAddressGroupIsIpv4OrAnIpv6Slash64) {
+  EXPECT_EQ(cvc::address_group("203.0.113.7"), "203.0.113.7");
+  EXPECT_EQ(cvc::address_group("2001:db8:1:2::7"), "2001:db8:1:2::/64");
+  EXPECT_EQ(cvc::address_group("2001:DB8:1:2:ffff:ffff:ffff:ffff"), "2001:db8:1:2::/64");
+  EXPECT_NE(cvc::address_group("2001:db8:1:3::7"), cvc::address_group("2001:db8:1:2::7"));
+  EXPECT_EQ(cvc::address_group("::ffff:203.0.113.7"), "203.0.113.7");
+  EXPECT_EQ(cvc::address_group("fe80::1%1"), "fe80::/64");
+  EXPECT_EQ(cvc::address_group("::1"), "::/64");
+  EXPECT_EQ(cvc::address_group(""), "");
+  EXPECT_EQ(cvc::address_group("guest"), "guest");
+}
+#endif

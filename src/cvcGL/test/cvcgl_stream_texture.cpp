@@ -17,11 +17,13 @@
 #include <cvc/ariadne/stream/frame.h>
 #include <cvc/ariadne/stream/stream.h>
 #include <cvc/ariadne/stream/stream_channel.h>
+#include <cvc/ariadne/stream/stream_registry.h>
 #include <cvc/core/app.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/gl/GeometryNode.h>
 #include <cvc/gl/ariadne/stream_texture_binding.h>
 #include <memory>
+#include <new>
 #include <vtkActor.h>
 #include <vtkDataArray.h>
 #include <vtkImageData.h>
@@ -67,6 +69,13 @@ static const void *publish_tagged(cvc::ariadne::stream::stream &s,
   l->data[0] = tag;
   s.channel().publish(*l, l->cap, 0.0);
   return sub.latest()->data; // the slab the freshest frame borrows
+}
+
+static void publish_untagged(cvc::ariadne::stream::stream &s, std::uint8_t tag) {
+  auto l = s.channel().pool().acquire();
+  assert(l.has_value() && "pool exhausted");
+  l->data[0] = tag;
+  s.channel().publish(*l, l->cap, 0.0);
 }
 
 static vtkDataArray *texture_scalars(TestGeomNode &node) {
@@ -133,6 +142,79 @@ int main() {
   assert(s->channel().pool().in_use() == 1 && "expected the last frame still pinned by `sub`");
   sub.reset();
   assert(s->channel().pool().in_use() == 0 && "pool slab not recycled after last ref dropped");
+
+  // 6. LiveTextureBinding follows a stream closed and opened again under its token, whose channel
+  //    may land at the old one's address: a new install (stream_registry::find), whose frames it
+  //    takes on its next tick.
+  {
+    auto live_node = std::make_shared<TestGeomNode>(app);
+    live_node->setUseSingleColor(false);
+    live_node->setGeometry(uv_quad());
+    auto first = cvc::ariadne::stream::stream::open(app, video_params("live", W, H));
+    assert(first && "stream::open failed");
+    const std::string token = first->token();
+    cvc::gl::ariadne::LiveTextureBinding live(app, {token}, live_node);
+    live.tick();
+    assert(live.subscribed() && "the live binding did not subscribe to the open stream");
+    publish_untagged(*first, 0xC1);
+    live.tick();
+    assert(live.stats().frames == 1 && "the live binding did not take the first stream's frame");
+    first.reset(); // closed, and opened again under the same token
+    auto again = cvc::ariadne::stream::stream::open(app, video_params("live", W, H));
+    assert(again && again->token() == token && "the reopened stream has another token");
+    live.tick(); // binds the new install
+    assert(again->channel().subscriber_count() == 1 &&
+           "the live binding kept the closed stream's subscription");
+    publish_untagged(*again, 0xD2);
+    live.tick();
+    assert(live.stats().frames == 2 && "the live binding did not take the reopened stream's frame");
+  } // ~LiveTextureBinding unsubscribes from the live install
+
+  // 7. The same, with the new channel at the old one's address for certain: a channel destroyed and
+  //    another made in its storage, installed under the same token. Compared by address, the
+  //    binding would keep the dead channel's subscription and take nothing more.
+  {
+    namespace sx = cvc::ariadne::stream;
+    auto live_node = std::make_shared<TestGeomNode>(app);
+    live_node->setUseSingleColor(false);
+    live_node->setGeometry(uv_quad());
+    const sx::format_desc fmt = video_params("same", W, H).format;
+    auto pool_a = sx::frame_pool::create(W * H * 4, 6);
+    auto pool_b = sx::frame_pool::create(W * H * 4, 6);
+    alignas(sx::stream_channel) unsigned char storage[sizeof(sx::stream_channel)];
+    auto *a = new (storage) sx::stream_channel(app, "same", fmt, pool_a);
+    sx::stream_registry &reg = sx::stream_registry::for_app(app);
+    const bool installed_a = reg.install("streams.same", a);
+    assert(installed_a && "the first channel's install");
+    cvc::gl::ariadne::LiveTextureBinding live(app, {"streams.same"}, live_node);
+    live.tick();
+    assert(live.subscribed() && "the live binding did not subscribe to the installed channel");
+    {
+      auto l = a->pool().acquire();
+      a->publish(*l, l->cap, 0.0);
+    }
+    live.tick();
+    assert(live.stats().frames == 1 && "the live binding did not take the first channel's frame");
+    reg.uninstall("streams.same", a);
+    a->~stream_channel();
+    auto *b = new (storage) sx::stream_channel(app, "same", fmt, pool_b);
+    assert(static_cast<void *>(b) == static_cast<void *>(a) && "the same address");
+    const bool installed_b = reg.install("streams.same", b);
+    assert(installed_b && "the second channel's install");
+    live.tick(); // a new install at the same address: binds it
+    assert(b->subscriber_count() == 1 && "the live binding kept the dead channel's subscription");
+    {
+      auto l = b->pool().acquire();
+      b->publish(*l, l->cap, 0.0);
+    }
+    live.tick();
+    assert(live.stats().frames == 2 && "the live binding did not take the new channel's frame");
+    live_node.reset();
+    live.tick(); // the node went: it lets the stream go
+    assert(b->subscriber_count() == 0 && "the live binding did not unsubscribe");
+    reg.uninstall("streams.same", b);
+    b->~stream_channel();
+  }
 
   std::printf("cvcgl_stream_texture: OK\n");
   return 0;

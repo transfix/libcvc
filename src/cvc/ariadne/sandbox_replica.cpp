@@ -20,6 +20,7 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_exec/types.h>
+#include <cvc/state/state_sync_adapter.h>
 #include <deque>
 #include <mutex>
 #include <utility>
@@ -49,8 +50,86 @@ std::string shown(const std::string &path) {
 // Never a node id that writes anything else, so the child's seen-set keeps them apart.
 constexpr const char kHoleOrigin[] = "shell#hole";
 constexpr const char kAnswerOrigin[] = "shell#gate";
+constexpr const char kLinkOrigin[] = "shell#link";
+
+// A link that a write goes through: the child's copy of its node's own value would land on its
+// target.
+bool writes_through(const SandboxLink &l) { return l.writable && l.transparent; }
+
+std::string text_at(const cvc::state_exec::value_t &list, std::size_t i) {
+  if (const auto *l = std::get_if<cvc::state_exec::list_ptr>(&list.v); l && *l && i < (*l)->size())
+    if (const auto *s = std::get_if<std::string>(&(**l)[i].v))
+      return *s;
+  return std::string();
+}
 
 } // namespace
+
+cvc::state_exec::value_t encode_sandbox_links(const std::vector<SandboxLink> &set,
+                                              const std::vector<std::string> &clear) {
+  namespace se = cvc::state_exec;
+  std::vector<se::value_t> made, cleared;
+  for (const SandboxLink &l : set)
+    made.push_back(se::make_list({se::value_t(l.path), se::value_t(l.target),
+                                  se::value_t(l.writable), se::value_t(l.transparent)}));
+  for (const std::string &p : clear)
+    cleared.push_back(se::value_t(p));
+  return se::make_dict({{"k", se::value_t("links")},
+                        {"set", se::make_list(std::move(made))},
+                        {"clear", se::make_list(std::move(cleared))}});
+}
+
+bool apply_sandbox_links(cvc::app &app, cvc::state_cluster_shard &shard, const std::string &root,
+                         const cvc::state_exec::value_t &msg, std::string &why) {
+  namespace se = cvc::state_exec;
+  const MountWriteGate inside(root); // its root and canonical paths below it, as the gate's
+  const auto list_of = [&](const char *key) -> const std::vector<se::value_t> * {
+    const se::value_t v = sandbox_field(msg, key);
+    if (const auto *l = std::get_if<se::list_ptr>(&v.v); l && *l)
+      return l->get();
+    return nullptr;
+  };
+  // The whole message is read and checked before anything is changed.
+  std::vector<SandboxLink> set;
+  std::vector<std::string> clear;
+  const std::vector<se::value_t> *made = list_of("set"), *cleared = list_of("clear");
+  if (!made || !cleared) {
+    why = "a links message with no set or clear list";
+    return false;
+  }
+  for (const se::value_t &e : *made) {
+    const auto *row = std::get_if<se::list_ptr>(&e.v);
+    const bool *w = row && *row && (*row)->size() == 4 ? std::get_if<bool>(&(**row)[2].v) : nullptr;
+    const bool *t = w ? std::get_if<bool>(&(**row)[3].v) : nullptr;
+    SandboxLink l{text_at(e, 0), text_at(e, 1), w && *w, !t || *t};
+    if (!w || !t || !inside.inside(l.path) || !inside.inside(l.target) || l.path == root) {
+      why = "a link that is not one inside its mount";
+      return false;
+    }
+    set.push_back(std::move(l));
+  }
+  for (const se::value_t &e : *cleared) {
+    const auto *s = std::get_if<std::string>(&e.v);
+    if (!s || !inside.inside(*s)) {
+      why = "a link to clear that is not inside its mount";
+      return false;
+    }
+    clear.push_back(*s);
+  }
+  // Outside its journal: neither a link nor the node made for one is a write of this process's.
+  cvc::state_sync_adapter::suppression_scope quiet(shard.adapter());
+  cvc::state &tree = cvc::state::instance(app);
+  for (const std::string &p : clear)
+    if (cvc::state *n = tree.findDescendant(p))
+      n->clearLink();
+  for (const SandboxLink &l : set) {
+    cvc::state &n = tree(l.path);
+    n.linkTo(l.target,
+             l.transparent ? cvc::state::link_mode::transparent : cvc::state::link_mode::opaque);
+    n.setLinkWritable(l.writable);
+  }
+  return true;
+}
 
 struct SandboxReplica::Impl {
   cvc::app &app;
@@ -65,6 +144,10 @@ struct SandboxReplica::Impl {
   std::map<std::string, std::uint64_t> hole_sent;
   std::uint64_t restamp = 0; // the child's writes, as the shell sequences them
   std::uint64_t own = 0;     // what the shell sends that is not its journal's
+  // 5.4 the link nodes the Runtime planted under the mount, and the links the child holds (by
+  // node), as they were last sent.
+  std::vector<std::string> link_nodes;
+  std::map<std::string, SandboxLink> sent_links;
 
   struct Refused {
     std::string path, why;
@@ -89,9 +172,26 @@ struct SandboxReplica::Impl {
 
   void answer(const Refused &r);
   // The subtree at `prefix` (at or below the root) as the child may see it: no link followed,
-  // each hole as its value, nothing under a hole.
+  // each hole as its value, nothing under a hole, no node the child holds as a link that writes
+  // through.
   std::vector<cvc::state_transport::snapshot_entry> snapshot_at(const std::string &prefix) const;
   bool send(cvc::state_mutation m);
+  // 5.4 the links the child should hold now, by node: each planted link node inside the mount,
+  // neither a hole nor under one, that is a link whose target lies inside the mount and not below
+  // a hole.
+  std::map<std::string, SandboxLink> wanted_links() const;
+  // A "links" message (or several, kSandboxLinksPerMessage entries each); false when one was not
+  // sent.
+  bool send_links(const std::vector<SandboxLink> &set, const std::vector<std::string> &clear);
+  bool is_hole(const std::string &path) const {
+    return std::any_of(holes.begin(), holes.end(),
+                       [&](const MountWriteGate::Hole &h) { return h.path == path; });
+  }
+  bool below_hole(const std::string &path) const {
+    return std::any_of(holes.begin(), holes.end(), [&](const MountWriteGate::Hole &h) {
+      return path != h.path && at_or_below(path, h.path);
+    });
+  }
 #if defined(CVC_SANDBOX_SPAWNS)
   std::shared_ptr<cvc::state_transport_pipe> pipe() const {
     return process ? process->transport() : nullptr;
@@ -103,6 +203,8 @@ SandboxReplica::SandboxReplica(cvc::app &app, std::shared_ptr<SandboxProcess> pr
                                std::string root)
     : m_(std::make_unique<Impl>(app, std::move(process), std::move(root))) {
   m_->gate = std::make_shared<MountWriteGate>(m_->root);
+  // SH17d the buffer codecs, each checked before its decoder runs (mount_write_gate.h).
+  m_->gate->set_codecs(MountWriteGate::sandbox_codecs());
   m_->shard =
       std::make_unique<cvc::state_cluster_shard>(app, kSandboxCluster, kSandboxShellNode, m_->root);
 }
@@ -145,6 +247,65 @@ void SandboxReplica::set_holes(std::vector<MountWriteGate::Hole> holes) {
 
 void SandboxReplica::set_world_running(bool running) { m_->gate->set_world_running(running); }
 void SandboxReplica::set_memory_cap(std::uint64_t bytes) { m_->cap = bytes; }
+void SandboxReplica::set_links(std::vector<std::string> nodes) {
+  m_->link_nodes = std::move(nodes);
+}
+
+std::vector<SandboxLink> SandboxReplica::links() const {
+  std::vector<SandboxLink> out;
+  for (const auto &[path, l] : m_->sent_links)
+    out.push_back(l);
+  return out;
+}
+
+std::map<std::string, SandboxLink> SandboxReplica::Impl::wanted_links() const {
+  std::map<std::string, SandboxLink> out;
+  cvc::state &tree = cvc::state::instance(app);
+  for (const std::string &path : link_nodes) {
+    if (out.count(path) || path == root || !gate->inside(path) || is_hole(path) || below_hole(path))
+      continue;
+    cvc::state *n = tree.findDescendant(path);
+    if (!n || !n->isLink())
+      continue;
+    SandboxLink l{path, n->linkTarget(), n->linkWritable(),
+                  n->linkMode() == cvc::state::link_mode::transparent};
+    // Its target inside the mount, where the child has it: a hole's own node (its value), never
+    // what lies below one (nothing does there). A link that leads anywhere else crosses as its
+    // node's own value, as before.
+    if (!gate->inside(l.target) || below_hole(l.target))
+      continue;
+    out.emplace(path, std::move(l));
+  }
+  return out;
+}
+
+bool SandboxReplica::Impl::send_links(const std::vector<SandboxLink> &set,
+                                      const std::vector<std::string> &clear) {
+#if defined(CVC_SANDBOX_SPAWNS)
+  const auto t = pipe();
+  if (!t)
+    return false;
+  bool ok = true;
+  for (std::size_t s = 0, c = 0; ok && (s < set.size() || c < clear.size());) {
+    const std::size_t take_c = std::min(clear.size() - c, kSandboxLinksPerMessage);
+    const std::size_t take_s = std::min(set.size() - s, kSandboxLinksPerMessage - take_c);
+    ok = t->send_control(
+        "links",
+        encode_sandbox_control(encode_sandbox_links(
+            std::vector<SandboxLink>(set.begin() + static_cast<std::ptrdiff_t>(s),
+                                     set.begin() + static_cast<std::ptrdiff_t>(s + take_s)),
+            std::vector<std::string>(clear.begin() + static_cast<std::ptrdiff_t>(c),
+                                     clear.begin() + static_cast<std::ptrdiff_t>(c + take_c)))));
+    s += take_s;
+    c += take_c;
+  }
+  return ok;
+#else
+  (void)set;
+  (void)clear;
+  return false;
+#endif
+}
 
 void SandboxReplica::Impl::Book::note(const std::string &path, const std::string &why, bool subtree,
                                       bool queue) {
@@ -182,6 +343,10 @@ SandboxReplica::Impl::snapshot_at(const std::string &prefix) const {
     }
     if (under_hole)
       continue; // what lies under a link is the shell's, never sent
+    // 5.4 the child holds this node as a link that writes through: its own value would land on
+    // the target there. It crosses when the link is cleared (pump).
+    if (const auto l = sent_links.find(e.path); l != sent_links.end() && writes_through(l->second))
+      continue;
     if (hole) { // its value, under its own path: the link is never followed onto its target
       e.string_value.clear();
       e.data_type_name.clear();
@@ -238,9 +403,21 @@ void SandboxReplica::Impl::answer(const Refused &r) {
   if (!t || !gate->inside(r.path))
     return;
   cvc::state *n = cvc::state::instance(app).findDescendant(r.path);
+  const auto linked = sent_links.find(r.path);
   bool sent = false;
   if (r.subtree && n) {
     sent = t->push_snapshot_to(std::string(), snapshot_at(r.path)) > 0;
+    // 5.4 ... and the links in it, which a snapshot does not carry, made again over it.
+    std::vector<SandboxLink> again;
+    for (const auto &[path, l] : sent_links)
+      if (at_or_below(path, r.path))
+        again.push_back(l);
+    if (!again.empty())
+      send_links(again, {});
+  } else if (linked != sent_links.end() && writes_through(linked->second)) {
+    // 5.4 a node the child holds as a link that writes through: what it holds is the link (its
+    // own value there would land on the target), so the link is made again.
+    sent = send_links({linked->second}, {});
   } else if (n) {
     cvc::state_mutation m;
     m.origin_node_id = kAnswerOrigin;
@@ -307,6 +484,15 @@ bool SandboxReplica::open() {
     if (cvc::state *n = cvc::state::instance(m_->app).findDescendant(path))
       if (cvc::state::link_resolution r = n->resolveLink(); r.target)
         rev = r.target->revision();
+  // 5.4 the links inside the mount, after the snapshot: each node's own value went in it as a
+  // plain node's, before the link that would take a write there on to its target.
+  std::map<std::string, SandboxLink> links = m_->wanted_links();
+  std::vector<SandboxLink> set;
+  for (const auto &[path, l] : links)
+    set.push_back(l);
+  if (!set.empty() && !m_->send_links(set, {}))
+    return false;
+  m_->sent_links = std::move(links);
   m_->opened = true;
   return true;
 #else
@@ -329,8 +515,10 @@ std::size_t SandboxReplica::apply(std::size_t max) {
   std::vector<cvc::state_mutation> admitted = t->take_inbound(max);
   if (admitted.empty())
     return 0;
-  // The shell's copy of the mount weighed once (SH12's weight), then each write's share added.
-  std::uint64_t weight = m_->cap ? sandbox_state_bytes(m_->app, m_->root, m_->cap) : 0;
+  // The shell's copy of the mount weighed once (SH12's weight, and the data the child put there),
+  // then each write's share added.
+  std::uint64_t weight =
+      m_->cap ? sandbox_state_bytes(m_->app, m_->root, m_->cap) + m_->gate->data_bytes() : 0;
   std::size_t applied = 0;
   for (cvc::state_mutation &m : admitted) {
     std::string why = m_->gate->check_apply(m_->app, m);
@@ -354,6 +542,7 @@ std::size_t SandboxReplica::apply(std::size_t max) {
     m.cluster_id = kSandboxCluster;
     const cvc::state_cluster_shard::ingest_result r = m_->shard->ingest_remote(m);
     if (r.applied) {
+      m_->gate->applied(m);
       weight += add;
       ++applied;
     }
@@ -373,6 +562,35 @@ std::size_t SandboxReplica::pump() {
   if (!t || !m_->opened)
     return 0;
   std::size_t n = 0, journal = 0;
+  // 5.4 the links that went or changed are cleared before the frame's journal, and the links that
+  // came or changed are made after it, so a write on a node's own value reaches the child's node
+  // while it is plain there too: one made before its node became a link, or after it stopped
+  // being one. A cleared node's own value goes with the clear (the child had none of it while it
+  // held the link).
+  std::map<std::string, SandboxLink> wanted = m_->wanted_links();
+  std::vector<std::string> clear;
+  std::vector<SandboxLink> set;
+  for (const auto &[path, l] : m_->sent_links)
+    if (const auto w = wanted.find(path); w == wanted.end() || !(w->second == l))
+      clear.push_back(path);
+  for (const auto &[path, l] : wanted)
+    if (const auto s = m_->sent_links.find(path); s == m_->sent_links.end() || !(s->second == l))
+      set.push_back(l);
+  if (!clear.empty() && m_->send_links({}, clear)) {
+    for (const std::string &path : clear) {
+      cvc::state *node = cvc::state::instance(m_->app).findDescendant(path);
+      if (!node)
+        continue;
+      cvc::state_mutation m;
+      m.origin_node_id = kLinkOrigin;
+      m.path = path;
+      m.op = cvc::state_mutation_op::set_value;
+      m.string_value = node->value();
+      m.type_name = node->valueTypeName();
+      if (m_->send(std::move(m)))
+        ++n;
+    }
+  }
   for (const cvc::state_mutation &m : m_->shard->drain_local()) {
     // Under a hole the shell's own write lands on the link node: the child sees the hole's value.
     if (std::any_of(m_->holes.begin(), m_->holes.end(),
@@ -381,7 +599,10 @@ std::size_t SandboxReplica::pump() {
     if (t->publish(m).delivered > 0)
       ++journal;
   }
-  n = journal;
+  n += journal;
+  if (!set.empty())
+    m_->send_links(set, {});
+  m_->sent_links = std::move(wanted);
   // 4.5: a hole's value goes under the hole's path whenever its target changes.
   for (const MountWriteGate::Hole &h : m_->holes) {
     cvc::state *node = cvc::state::instance(m_->app).findDescendant(h.path);

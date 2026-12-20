@@ -20,6 +20,18 @@ on:
 # tree (docs/roadmap/COVERAGE_IMPROVEMENT_PLAN.md §4, Option A).
 env:
   COVERAGE_MIN: '80'
+  # Ariadne document coverage gate (percent), enforced by the "Enforce Ariadne document coverage
+  # gate" step in package-linux / libcvc-release (transfix/workstreams ariadne-coverage, ACV-6).
+  # The figure is the gated document % of tools/ari_coverage/code_base.txt's gate areas (the
+  # shipped components), strict (ACV-D3), from `ari coverage report`. Empty: report-only. Policy
+  # (ACV-D5): report-only for two weeks of history, then the measured value minus 1 pp, raised
+  # monthly. It is a separate figure from COVERAGE_MIN's C++ lines.
+  ARI_COVERAGE_MIN: ''
+  # Days an uploaded artifact is kept. Pull requests and ci/full/** keep theirs 3 days, master and
+  # tags longer (14 for diffs and logs, 30 for packages and reports): GitHub bills the account's
+  # artifact storage, and with every lane's upload kept 90 days it reached 472 GiB (2026-12-19).
+  ARTIFACT_DAYS: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) && '14' || '3' }}
+  ARTIFACT_DAYS_LONG: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) && '30' || '3' }}
 
 # Concurrency, workflow level:
 #  * Pull requests: one run per PR (the group names its number). A newer
@@ -585,8 +597,8 @@ jobs:
             # shellcheck disable=SC2086
             if ! git diff --name-only "$base" HEAD -- src/cvc/core inc/cvc/core src/cvc/state \
                    inc/cvc/state src/cvc/volume inc/cvc/volume src/cvc/geometry inc/cvc/geometry \
-                   src/cvc/ariadne inc/cvc/ariadne src/cvc/utility src/cvc/tests/port_tests.cmake \
-                   $sources \
+                   src/cvc/ariadne inc/cvc/ariadne src/cvc/utility src/cvc/mol inc/cvc/mol \
+                   src/cvc/tests/port_tests.cmake $sources \
                    src/cvc/tests/resumable_harness.h \
                    tools/volrover-goldens/inputs src/cvc/tests/data/volrover-goldens \
                    src/cvc/tests/data CMakeLists.txt src/cvc/CMakeLists.txt CMake \
@@ -709,6 +721,7 @@ jobs:
              && git cat-file -e "${base}^{commit}" 2>/dev/null; then
             if ! git diff --name-only "$base" HEAD -- src/ariadne_wasm \
                    src/cvc/tests/ariadne_wasm_browser_test.cpp                    src/cvc/tests/ariadne_saved_settings_web_test.cpp \
+                   src/cvc/tests/relay_stream_e2ee_test.cpp src/cvc/tests/call_frame_test.cpp \
                    src/cvc/ariadne inc/cvc/ariadne src/cvc/state inc/cvc/state \
                    CMakeLists.txt src/cvc/CMakeLists.txt CMake cvcpkg/recipes/libcvc \
                    .github/workflows/ci.yml | grep -q .; then
@@ -734,11 +747,13 @@ jobs:
           test -f "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           echo "CVC_EMSDK_DIR=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
 
-      - name: Install the wasm deps (boost, pegtl, yaml-cpp, the compression libraries)
+      # libsodium and openssl: a relay byte stream's end-to-end encryption, as a page runs it
+      # (relay_stream_e2ee_test below).
+      - name: Install the wasm deps (boost, pegtl, yaml-cpp, the compression libraries, libsodium, openssl)
         if: steps.paths.outputs.run == 'true'
         run: |
           mkdir -p "$WASM_DEPS"
-          for p in zlib bzip2 xz zstd boost pegtl yaml-cpp; do
+          for p in zlib bzip2 xz zstd boost pegtl yaml-cpp libsodium openssl; do
             echo "=== $p ==="
             cvcpkg install "$p" --prefix "$WASM_DEPS" \
               --platform wasm --arch wasm32 --config release --link static \
@@ -767,7 +782,11 @@ jobs:
           # Without yaml-cpp no document loads, and every case that runs a guest skips.
           grep -q "Ariadne: .ari YAML loader ENABLED" configure.log \
             || { echo "::error::the wasm configure did not find yaml-cpp (the .ari loader is a stub)"; exit 1; }
-          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test -j"$(nproc)"
+          grep -q "cvc::net: E2EE with" configure.log \
+            || { echo "::error::the wasm configure did not find libsodium"; exit 1; }
+          grep -q "cvc::state: device keys ENABLED" configure.log \
+            || { echo "::error::the wasm configure did not find OpenSSL (no device keys)"; exit 1; }
+          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test call_frame_test -j"$(nproc)"
 
       - name: Run the guests on the browser backend under node
         if: steps.paths.outputs.run == 'true'
@@ -775,6 +794,35 @@ jobs:
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           "$node" --version
           "$node" build-wasm/bin/ariadne_wasm_browser_test.js --gtest_color=no
+
+      # RELAY_STREAMS.md §2.2 (X9): a stream's handshake and cipher in the browser's build. It must
+      # run, not skip: a page has libsodium and device keys.
+      - name: A relay stream's end-to-end encryption, as a page runs it (under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          out=$("$node" build-wasm/bin/relay_stream_e2ee_test.js --gtest_color=no) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -q "SKIPPED" <<<"$out"; then
+            echo "::error::relay_stream_e2ee_test skipped in the wasm build"
+            exit 1
+          fi
+
+      # ARIADNE_CALLS.md §4 (CR3): a call's frames, as a page seals and opens them. The known
+      # answers (computed apart from libcvc) and a sender key's wrap, through the page's libsodium,
+      # from the first release that carries a call's end-to-end encryption. It must run, not skip.
+      - name: A call's end-to-end encrypted frames, as a page makes them (under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          out=$("$node" build-wasm/bin/call_frame_test.js --gtest_color=no) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -q "SKIPPED" <<<"$out"; then
+            echo "::error::call_frame_test skipped in the wasm build"
+            exit 1
+          fi
 
       # docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): the shell's settings in the page's localStorage,
       # across a reload. A reload is two node processes on one --localstorage-file (node's Web
@@ -905,6 +953,137 @@ jobs:
           n=$(ctest --test-dir build -N -R "$tests" | grep -c 'Test *#' || true)
           [ "$n" -eq 3 ] || { echo "::error::$n of arix's 3 wasm tests reached CTestTestfile.cmake"; exit 1; }
           ctest --test-dir build -R "$tests" --output-on-failure --timeout 600
+
+  # ─────────────── libcvc for wasi (wasm32-wasip1): it compiles, and its smokes run ───────────────
+  #
+  # publish-cvcgl-wasm.yml's libcvc (wasi) lane builds the wasi SDK only on a v* tag or a dispatch,
+  # so a change that does not compile for WASI was found by the next tag's publish run: geteuid
+  # (SH16), then <csignal>/<sys/wait.h> in sandbox_process.cpp (SH17), which failed v4.0.17's lane.
+  # This job runs that lane's build on every PR: wasi-sdk and wasmtime from the catalog, the
+  # recipe's own wasi dep closure (`cvcpkg install-deps`), the lane's configure, build and install
+  # checks, and its two smokes under wasmtime with the exception-handling proposal on
+  # (state_exec_wasm_smoke, image_magick_roundtrip_test). It packs and publishes nothing. Only when
+  # what cvc is built from, its CMake, the recipe or this file changed.
+  wasi-build:
+    name: wasi build (wasm32-wasip1, wasmtime)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    concurrency:
+      group: ci-${{ github.ref }}-wasi-build
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # -eo pipefail: a failed install is not hidden behind `| tail`
+    env:
+      WASI_SDK: ${{ github.workspace }}/wasi-sdk
+      WASI_DEPS: ${{ github.workspace }}/wasi-deps
+      INST: ${{ github.workspace }}/wasi-inst
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The wasi build compiles cvc (src/cvc, inc/cvc) and the two smokes in src/cvc/tests; ari,
+      # cvcGL and the other hosts are off.
+      - name: Did cvc change?
+        id: paths
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          run=true
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] \
+             && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            if ! git diff --name-only "$base" HEAD -- src/cvc inc/cvc src/CMakeLists.txt \
+                   CMakeLists.txt CMake share/cvc cvcpkg/recipes/libcvc \
+                   .github/workflows/ci.yml | grep -q .; then
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "cvc changed: $run"
+
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
+      - name: Install cmake/ninja, wasi-sdk and wasmtime from the catalog
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          # Host tools for the wasi target: wasi-sdk's clang + sysroot, and the wasmtime CLI the
+          # smokes run under. Their own prefix, so wasi-sdk's clang never shadows a host compiler.
+          cvcpkg install wasi-sdk wasmtime --platform linux --prefix "$WASI_SDK" \
+            --config release --link shared --no-fallback-to-source
+          test -f "$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            || { echo "::error::wasi-sdk bundle has no share/cmake/wasi-sdk-p1.cmake"; exit 1; }
+          "$WASI_SDK/bin/wasmtime" --version
+
+      - name: Install the recipe's wasi deps
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          mkdir -p "$WASI_DEPS"
+          cvcpkg install-deps cvcpkg/recipes/libcvc --prefix "$WASI_DEPS" \
+            --platform wasi --arch wasm32 --config release --link static \
+            --no-fallback-to-source \
+            || { echo "::error::failed to install libcvc's wasi deps"; exit 1; }
+          # cvcpkg before 2.5.17 (cy-pca/cvcpkg#646) took pegtl for a host tool on wasi and left it
+          # out, and cvc's configure (find_package(pegtl) REQUIRED) then failed.
+          test -f "$WASI_DEPS/share/pegtl/cmake/pegtl-config.cmake" \
+            || { echo "::error::install-deps left pegtl out of the wasi prefix"; exit 1; }
+
+      - name: Build + install libcvc (wasi)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          # pkg-config must answer from the wasi prefix alone (ImageMagick's Q16/HDRI and its
+          # static codec closure come from MagickCore.pc), never from the runner's /usr.
+          export PKG_CONFIG_LIBDIR="$WASI_DEPS/lib/pkgconfig:$WASI_DEPS/share/pkgconfig"
+          export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
+          cmake -G Ninja -S . -B build-wasi \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$INST" \
+            -DCMAKE_FIND_ROOT_PATH="$WASI_DEPS" -DCMAKE_PREFIX_PATH="$WASI_DEPS" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCVC_ENABLE_CUDA=OFF -DCVC_BUILD_TESTS=OFF -DCVC_BUILD_CLI=OFF \
+            -DCVC_ENABLE_OPENMP=OFF -DDISABLE_CGAL=ON -DCVC_USING_HDF5=OFF \
+            -DCVC_USING_IMOD_MRC=OFF -DCVC_ENABLE_IMAGEMAGICK=ON -DCVC_ENABLE_FFTW=OFF \
+            -DCVC_FFT_PROVIDER=none -DCVC_ENABLE_ASSIMP=OFF -DCVC_ENABLE_MESHER=OFF \
+            -DCVC_BUILD_CVCGL=OFF -DCVC_BUILD_EXAMPLES=OFF \
+            -DCVC_BUILD_ARI=OFF -DCVC_BUILD_ARIGL=OFF -DCVC_BUILD_ARISRV=OFF \
+            -DCVC_BUILD_STATE_EXEC_WASM_SMOKE=ON -DCVC_BUILD_IMAGE_MAGICK_ROUNDTRIP=ON \
+            | tee configure-wasi.log
+          grep -q "ImageMagick found: .*(Q16, HDRI=1)" configure-wasi.log \
+            || { echo "::error::the wasi configure did not find ImageMagick (Q16 HDRI)"; exit 1; }
+          cmake --build build-wasi --target cvc state_exec_wasm_smoke image_magick_roundtrip_test \
+            -j"$(nproc)"
+          cmake --install build-wasi
+          test -f "$INST/lib/libcvc.a" || { echo "::error::wasi build produced no libcvc.a"; exit 1; }
+          grep -q "MAGICKCORE_HDRI_ENABLE=1" "$INST/lib/cmake/cvc/cvcTargets.cmake" \
+            || { echo "::error::libcvc wasi built WITHOUT ImageMagick, or with MAGICKCORE_HDRI_ENABLE not matching the Q16HDRI library"; exit 1; }
+          if grep -nF -e "$GITHUB_WORKSPACE" "$INST"/lib/cmake/cvc/*.cmake; then
+            echo "::error::cvc's installed CMake files name a path on this runner (not relocatable)"; exit 1
+          fi
+
+      - name: Run the smokes under wasmtime
+        if: steps.paths.outputs.run == 'true'
+        # Each takes seconds; a hang fails here instead of holding the job.
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # CMake's WASI platform gives executables no suffix: bin/<name> is the module.
+          run="$WASI_SDK/bin/wasmtime run -W exceptions=y"
+          $run build-wasi/bin/state_exec_wasm_smoke | tee smoke.txt
+          grep -qx STATE_EXEC_WASM_OK smoke.txt \
+            || { echo "::error::state_exec_wasm_smoke failed under wasmtime"; exit 1; }
+          mkdir -p wasi-tmp
+          $run --dir wasi-tmp::/tmp build-wasi/bin/image_magick_roundtrip_test
 
   # The permissive geometry libraries that replace CGAL's GPL packages in the VolumeRover ports
   # (docs/roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md §1.2, §1.8): permissive_libs_test (reentrant
@@ -1313,6 +1492,7 @@ jobs:
           name: volrover-goldens
           path: ${{ runner.temp }}/volrover-goldens/check
           if-no-files-found: ignore
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # cvc::mol's T1 goldens (tools/texmol-goldens/README.md): build TexMol's PDB parser and GOABlur
   # from transfix/TexMol at the pinned sha, run them on PDB entry 1GRL, and require the committed
@@ -1369,6 +1549,7 @@ jobs:
             ${{ runner.temp }}/texmol-goldens/check-f2d
             ${{ runner.temp }}/texmol-goldens/check-skin
           if-no-files-found: ignore
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # ari in the browser (roadmap §16.4): the FTXUI terminal backend built for single-threaded wasm,
   # the target the gh-pages gallery serves (no COOP/COEP there). Builds the `ari` web target
@@ -1626,6 +1807,7 @@ jobs:
             build-wasm/bin/ari-web.js
             build-wasm/bin/ari-web.css
             build-wasm/bin/xterm/
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # arigl-web, the stock browser host (cvcpkg/recipes/arigl-web): arigl, and ari's terminal page,
   # built to single-threaded wasm with no documents of their own, by the recipe's own script (which
@@ -1641,12 +1823,13 @@ jobs:
   # the page's cvc-image-worker.js, turned by EXIF there, and by stb on a page without it
   # (arigl_web_pictures.mjs). Two mounted applications with
   # relays must each join, mirror and call through their own connection (transfix/libcvc#1683),
-  # against the catalog's arisrv. xterm.js for ari's page
-  # comes from the prefix's xterm-js packages when installed, else the pinned npm download. Only
-  # when the pages, their document loader, the clipboard, the overlay's keys, the recipe, how a
-  # viewport widget's view draws (it draws into a WebGL2 framebuffer of its own: the
-  # orthoslicer's and volume_grid's slice views) or this file changed: it builds libcvc and
-  # cvcGL for wasm.
+  # against the catalog's arisrv. Two relay: documents must send the page's mic and camera on
+  # their link, and the voice be heard with either tab hidden (arigl_web_links.mjs, CR2c).
+  # xterm.js for ari's page comes from the prefix's xterm-js packages when installed, else the
+  # pinned npm download. Only when the pages, their document loader, the clipboard, the overlay's
+  # keys, the recipe, how a viewport widget's view draws (it draws into a WebGL2 framebuffer of its
+  # own: the orthoslicer's and volume_grid's slice views), the media on a link or this file
+  # changed: it builds libcvc and cvcGL for wasm.
   arigl-web:
     name: arigl-web shell + ari page (wasm, headless Chrome)
     runs-on: ubuntu-24.04
@@ -1686,6 +1869,12 @@ jobs:
                    inc/cvc/ariadne/conference/relay_session.h \
                    src/cvc/ariadne/conference/relay_session.cpp \
                    inc/cvc/ariadne/conference/room_calls.h src/cvc/ariadne/conference/room_calls.cpp \
+                   inc/cvc/ariadne/conference/room_media.h src/cvc/ariadne/conference/room_media.cpp \
+                   inc/cvc/ariadne/conference/relay_links.h \
+                   src/cvc/ariadne/conference/relay_links.cpp inc/cvc/media/web_audio.h \
+                   src/cvcMedia/web src/cvcMedia/web_audio.cpp src/cvcGL/capture \
+                   src/cvcGL/ariadne/media_verbs.cpp src/cvcGL/ariadne/stream_view_widget.cpp \
+                   inc/cvc/ariadne/stream/stream_view.h src/cvc/ariadne/stream/stream_view.cpp \
                    src/arisrv/tests/mounted_apps_web.ari src/arisrv/tests/mounted_apps_server.ari \
                    src/arisrv/tests/mounted_apps \
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
@@ -1756,8 +1945,9 @@ jobs:
             build-arigl-web/configure.log \
             || { echo "::error::ari's page did not take the Unicode 11 addon from the prefix's xterm-js-addon-unicode11"; exit 1; }
 
-      # A relay for the page's mounted applications' case (transfix/libcvc#1683): the published
-      # arisrv (a stock relay; any libcvc 4.x speaks the page's protocol), not built here.
+      # A relay for the page's mounted applications' case (transfix/libcvc#1683) and its media on a
+      # link (CR2c): the published arisrv (a stock relay; any libcvc 4.x speaks the page's
+      # protocol), not built here.
       - name: Install a relay (arisrv) from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
@@ -1807,12 +1997,24 @@ jobs:
           "$node" src/arigl/web/test/arigl_web_pictures.mjs --web stage-arigl-web/share/arigl-web \
             --chrome "$chrome"
 
+      # Media on a relay: link in the page (ARIADNE_CALLS.md §3.2, CR2c): two relay: documents send
+      # the browser's fake mic and camera with link: "relay" through the catalog's arisrv, and the
+      # voice must be heard 90% of the time with both tabs visible and with either hidden.
+      - name: Media on a relay link in headless Chrome, visible and hidden
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_links.mjs --web stage-arigl-web/share/arigl-web \
+            --arisrv "$RUNNER_TEMP/relay/bin/arisrv" --chrome "$chrome" --expect
+
       - name: Upload the arigl-web shell
         if: steps.paths.outputs.run == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: arigl-web
           path: stage-arigl-web/share/arigl-web
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # ariglx-web, the same shell with an embedded Python (cvcpkg/recipes/ariglx-web, roadmap phases
   # W1 and W3): CPython, pycvc, pycvc_gl and numpy linked into one module, the stdlib and the
@@ -1961,7 +2163,9 @@ jobs:
       matrix:
         # Five lanes on a push (master, tags, ci/full/**), three on a pull request:
         #  * libcvc-debug: every run; its coverage is the gate (COVERAGE_MIN).
-        #  * libcvc-release: every run.
+        #  * libcvc-release: every run. Its tests run with Ariadne document coverage on, and it
+        #    reports and gates that figure (ARI_COVERAGE_MIN; ACV-D5 put it here, not in the Debug
+        #    lane, whose timing-sensitive tests have no room for the overhead).
         #  * libcvc-release-grpc: every run. It is the configuration publish-cvcpkg.yml ships
         #    (CVC_ENABLE_GRPC=ON and CVC_ENABLE_WS=ON, on every platform since 3.7.5+cvc.3), so a
         #    Release-only grpc break is caught before publish, and the lane that runs the
@@ -2034,9 +2238,10 @@ jobs:
       # same), with the cvcpkg perl it runs on. Its own prefix, and not on
       # PATH: that prefix's bin/ holds a perl, which the build has no business
       # finding. Configure hands the paths to the `coverage` target and the
-      # report step calls them directly.
+      # report step calls them directly. libcvc-release takes only its genhtml,
+      # for the Ariadne document coverage pages (ACV-6).
       - name: Install lcov (cvcpkg)
-        if: matrix.kind == 'libcvc' && matrix.build_type == 'Debug'
+        if: matrix.kind == 'libcvc' && (matrix.build_type == 'Debug' || matrix.name == 'libcvc-release')
         run: |
           set -euo pipefail
           lcov_prefix="$RUNNER_TEMP/lcov"
@@ -2346,6 +2551,18 @@ jobs:
           #   BunnySDF_IsoRoundtrip|QualityImproveAllMethods : heavy Debug-only
           #   Integration                              : CLI integration tests (several minutes)
           STRESS_REGEX='(Stress|Convergence|Benchmark|Performance|BunnySDF_IsoRoundtrip|QualityImproveAllMethods|Integration)'
+          # Ariadne document coverage (ACV-6, docs/ARIADNE.md section 13): libcvc-release runs its
+          # tests with CVC_ARI_COVERAGE set, so every app that loads a document (the ari and arigl
+          # document tests, the Ariadne gtests, sandboxed processes) writes an ari-coverage/1
+          # shard there as it ends. The variable is read only where a document is loaded or an
+          # Ariadne runtime made, so other tests run as before; the state_exec tests' DSL counts
+          # join the shards once state_exec writes its layer (ACV-2's follow-up). Not the heavy
+          # suites, whose timings mean something only without it.
+          ari_cov=()
+          if [ "${{ matrix.name }}" = "libcvc-release" ]; then
+            mkdir -p "$RUNNER_TEMP/aricov"
+            ari_cov=(env "CVC_ARI_COVERAGE=$RUNNER_TEMP/aricov")
+          fi
           # Skipped on PRs -- and now on DEBUG pushes too.
           #
           # A Debug push runs the full set with CVC_DISTRIBUTED_STATE_BENCH=1
@@ -2368,7 +2585,7 @@ jobs:
           # push is the Release timings.
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ matrix.build_type }}" != "Debug" ]; then
             # Everything EXCEPT the heavy suites, in parallel.
-            ctest --test-dir build \
+            ${ari_cov[@]+"${ari_cov[@]}"} ctest --test-dir build \
                   --build-config ${{ matrix.build_type }} \
                   --output-on-failure --parallel \
                   --repeat until-pass:3 --timeout 3600 \
@@ -2395,7 +2612,7 @@ jobs:
                   --repeat until-pass:3 --timeout 3600 \
                   -R "${STRESS_REGEX}"
           else
-            ctest --test-dir build \
+            ${ari_cov[@]+"${ari_cov[@]}"} ctest --test-dir build \
                   --build-config ${{ matrix.build_type }} \
                   --output-on-failure --parallel \
                   --repeat until-pass:3 --timeout 300 \
@@ -2425,7 +2642,7 @@ jobs:
           name: ari-golden-${{ runner.os }}-${{ matrix.name }}
           path: build/src/cvcGL/ari_golden/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
       - name: Generate coverage report
         if: matrix.kind == 'libcvc' && matrix.build_type == 'Debug'
@@ -2479,16 +2696,36 @@ jobs:
           # indistinguishable in the run UI.
           name: coverage-report-${{ matrix.name }}
           path: build/coverage_html/
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
 
-      - name: Upload coverage to Codecov
-        if: matrix.kind == 'libcvc' && matrix.build_type == 'Debug'
-        uses: codecov/codecov-action@v4
+      # ── Ariadne document and DSL coverage (ACV-6; docs/ARIADNE.md section 13) ──
+      # The shards "Run tests" wrote, over tools/ari_coverage/code_base.txt: the per-file text
+      # report (ari-coverage.txt, printed here), lcov, genhtml's pages and the Markdown summary
+      # (into the job summary), by tools/ari_coverage/ci_lane.sh, which holds no libcvc path so
+      # another repository's CI can run it (ACV-9). The gate is the last step, as the C++ one is.
+      - name: Ariadne document coverage report
+        id: aricov
+        if: matrix.name == 'libcvc-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/ari_coverage/ci_lane.sh report \
+            --ari build/bin/ari \
+            --code-base tools/ari_coverage/code_base.txt \
+            --shards "$RUNNER_TEMP/aricov" \
+            --root "$GITHUB_WORKSPACE" \
+            --genhtml "$LCOV_PREFIX/bin/genhtml" \
+            --title "libcvc Ariadne document coverage" \
+            --out "$RUNNER_TEMP/aricov-report"
+
+      - name: Upload Ariadne document coverage report
+        if: steps.aricov.outcome == 'success'
+        uses: actions/upload-artifact@v4
         with:
-          files: build/coverage_filtered.info
-          fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+          name: ari-coverage-html
+          path: ${{ runner.temp }}/aricov-report/
+          if-no-files-found: error
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
 
       - name: Pack libcvc tarball
         if: matrix.kind == 'libcvc'
@@ -2514,7 +2751,7 @@ jobs:
           name: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-linux-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.tar.gz
           path: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-linux-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.tar.gz
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
 
       # ── the writable-data scan (VOLROVER-LIBRARY-PORTS-ROADMAP.md 1.3, tools/singleton_scan) ──
       # No singletons in libcvc: every writable data symbol (.data, .bss, thread-locals, function
@@ -2547,7 +2784,7 @@ jobs:
         with:
           name: singleton-scan-libcvc
           path: ${{ runner.temp }}/singleton-scan/
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
       # Last step on purpose: a failed gate still leaves the coverage
       # HTML artifact and the packaged tarball uploaded above for
@@ -2571,6 +2808,14 @@ jobs:
             exit 1
           fi
           echo "Line coverage ${pct}% meets the ${COVERAGE_MIN}% gate."
+
+      # The Ariadne document coverage gate (ARI_COVERAGE_MIN), last for the same reason: a failed
+      # gate still leaves the report, its pages and its upload above. Report-only while the
+      # minimum is empty.
+      - name: Enforce Ariadne document coverage gate
+        if: steps.aricov.outcome == 'success'
+        shell: bash
+        run: bash tools/ari_coverage/ci_lane.sh gate --summary "$RUNNER_TEMP/aricov-report/summary.md"
 
   # ──────────────────────────── macOS packaging ────────────────────────────
   # ── pycvc and pycvc_gl, built and tested on every PR ──
@@ -2688,13 +2933,14 @@ jobs:
       # which ctest hands it in CVC_PHYSICS_PARITY_EXE). Then the scripting hosts
       # (arix, ariglx: ari and arigl with this Python embedded), and stock ari, which
       # their tests compare against, and stock arigl, which joins arisrvx from a document's
-      # relay: block (arisrvx_room_call_arigl_*).
+      # relay: block (arisrvx_room_call_arigl_*). arisrv_calls_e2e is the call-room client
+      # arisrvx_calls_stream_hooks drives.
       - name: Build
         id: build
         run: |
           cmake --build build --parallel --target pycvc pycvc_gl pycvc_gl_pkg physics_parity_test
           cmake --build build --parallel --target ari arix ariglx arix_engine_test arigl
-          cmake --build build --parallel --target arisrv arisrvx arisrvx_server_link_test
+          cmake --build build --parallel --target arisrv arisrvx arisrvx_server_link_test arisrv_calls_e2e
 
       # ── a software GL for the pycvc_gl tests ──
       # cvcpkg's mesa (llvmpipe) and xvfb, as in package-linux: libGLX.so.0 from
@@ -2811,7 +3057,7 @@ jobs:
         with:
           name: singleton-scan-pycvc
           path: ${{ runner.temp }}/singleton-scan/
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   # ── Sanitizers: TSan, and ASan with UBSan, over the threaded state_exec suites ──
   # No lane ran a race detector or an address checker, and the state_exec lock work
@@ -2939,6 +3185,16 @@ jobs:
   # CVC_EXEC_FORCE_PROCESS_MOVE=1; the groups and router suites' sentinels fail a leg that moved
   # nothing) run in the build jobs' ctest, not here: run.sh runs each binary once. Its cases are
   # required in all three legs: SAN_REQUIRED_S3C, appended as SAN_REQUIRED_S1A is.
+  # Threaded execution's Stage 2, S2c (priority across groups, merged ps and inspect, remote
+  # msg-pending, the pool's weights and worker_class, and exec_coordinator on the pool; S2.md
+  # section 5) adds no binary: its cases are in state_exec_locks_test (set-priority and
+  # get-priority across groups, the weights' order: LG-4, LG-5), state_exec_router_test (remote
+  # msg-pending at most a pump stale, and on a pool; ps and inspect merged across groups: MS-11,
+  # S2cPS01, S2cPS02), state_exec_coordinator_test (job groups on the pool: AR-7; jobs from two
+  # threads, controls that kill jobs blocked in msg-recv, ps_all and the cluster stats, the
+  # detach) and exec_pool_test (the weights' larger share, worker_class on the workers only),
+  # which every leg runs already. Its cases are required in all three legs: SAN_REQUIRED_S2C,
+  # appended as SAN_REQUIRED_S1A is.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -2955,7 +3211,8 @@ jobs:
           # longer one. Stage 1a's are SAN_REQUIRED_S1A's, Stage 1b's SAN_REQUIRED_S1B's,
           # Stage 2a's SAN_REQUIRED_S2A's, Stage 2b's SAN_REQUIRED_S2B's, Stage 3a's
           # SAN_REQUIRED_S3A's, Stage 3d's SAN_REQUIRED_S3D's, Stage 3b's
-          # SAN_REQUIRED_S3B's and Stage 3c's SAN_REQUIRED_S3C's, in every leg. A leg
+          # SAN_REQUIRED_S3B's, Stage 3c's SAN_REQUIRED_S3C's and Stage 2c's SAN_REQUIRED_S2C's,
+          # in every leg. A leg
           # may also name its own C and C++ compilers (cc, cxx; the runner's gcc otherwise), C++
           # tests (cxx_tests, for SAN_CXX_TESTS), bench runs (bench, for SAN_BENCH) and how some
           # of its C++ tests run (cxx_runs, run.sh's SAN_CXX_RUNS, with SAN_CXX_RUNS_S2B's lines
@@ -3169,12 +3426,14 @@ jobs:
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test
         secondary_structures_intrinsics_test surface_curation_test surface_curation_intrinsics_test
+        super_secondary_test super_secondary_intrinsics_test
         tiler_test molecule_view_test molecule_groups_test ses_test molecular_surface_test skin_test
-        f2d_test
+        f2d_test mmcif_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
-        volume_grid_contour_intrinsics_test volume_filter_test
+        volume_grid_contour_intrinsics_test volume_filter_test hls_surface_test
+        hls_surface_intrinsics_test
       # pycvc test scripts (bindings/pycvc/<name>).
       SAN_PY_TESTS: >-
         test_pycvc_exec.py test_pycvc_exec_async.py test_pycvc_exec_coro.py
@@ -3724,6 +3983,28 @@ jobs:
         exec_pool_test: OK ] PoolMove.ForcedMovesLeaveResultsAndSteps
         exec_pool_test: OK ] PoolMove.NoForcedMovesInASetOfOneOrWithoutForceMove
       # ^ SAN_REQUIRED_S3C ends here (no comment line inside it).
+      # Stage 2's S2c required lines (the matrix's `required` format), the same in every leg:
+      # set-priority and get-priority across groups and the weights' order (LG-4, LG-5), remote
+      # msg-pending at most a pump stale, ps and inspect merged across groups (MS-11, S2cPS01,
+      # S2cPS02), job groups on the pool (AR-7; S2.md section 4), then the implementers'
+      # cross-thread cases: msg-pending elsewhere on a pool, the coordinator on the pool (jobs
+      # from two threads, controls, ps_all and the stats, the detach), the weights' share and
+      # worker_class (S2c.2-S2c.5). A case added to them adds its line.
+      SAN_REQUIRED_S2C: |
+        state_exec_locks_test: OK ] LocksGroups.LG04_SetPriorityAcrossGroups
+        state_exec_locks_test: OK ] LocksGroups.LG05_WeightsOrderGroups
+        state_exec_router_test: OK ] Router.MS11_RemotePendingIsAtMostAPumpStale
+        state_exec_router_test: OK ] Router.S2cPS01_MergedPsAcrossGroups
+        state_exec_router_test: OK ] Router.S2cPS02_InspectElsewhereHasElapsedAndMemory
+        state_exec_coordinator_test: OK ] Coordinator.AR07_JobsInJobGroups
+        state_exec_router_test: OK ] RouterS2cR.MsgPendingElsewhereOnAPool
+        state_exec_coordinator_test: OK ] CoordinatorPool.JobsFromTwoThreadsRunAndAreReaped
+        state_exec_coordinator_test: OK ] CoordinatorPool.ControlsKillJobsBlockedInMsgRecv
+        state_exec_coordinator_test: OK ] CoordinatorPool.PsAllAndClusterStatsCountTheJobs
+        state_exec_coordinator_test: OK ] CoordinatorPool.DetachPoolLeavesNoJobAndNoGroup
+        exec_pool_test: OK ] ExecPoolS2c.P01_WeightsGiveTheBetterGroupTheLargerShare
+        exec_pool_test: OK ] ExecPoolS2c.P06_WorkerClassReachesTheWorkersOnly
+      # ^ SAN_REQUIRED_S2C ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events
       # back, so its ordering, group, backpressure, stop and fan-out cases (300 receivers under
@@ -3856,6 +4137,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S3D }}
             ${{ env.SAN_REQUIRED_S3B }}
             ${{ env.SAN_REQUIRED_S3C }}
+            ${{ env.SAN_REQUIRED_S2C }}
             ${{ env.SAN_REQUIRED_NET }}
         run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
@@ -3866,6 +4148,7 @@ jobs:
           name: sanitizers-${{ matrix.name }}-logs
           path: san-logs/
           if-no-files-found: ignore
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
   package-macos:
     # Pushes only (master, tags, ci/full/**): pull requests skip the four macOS package lanes.
@@ -4163,7 +4446,7 @@ jobs:
           name: ari-golden-${{ runner.os }}-${{ matrix.name }}
           path: build/src/cvcGL/ari_golden/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
       - name: Pack libcvc zip
         if: matrix.kind == 'libcvc'
@@ -4182,7 +4465,7 @@ jobs:
           name: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-macos-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.zip
           path: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-macos-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.zip
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}
 
   # ──────────────────────────── Windows packaging ────────────────────────────
   package-windows:
@@ -4558,7 +4841,7 @@ jobs:
           name: ari-golden-${{ runner.os }}-${{ matrix.name }}
           path: build/src/cvcGL/ari_golden/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: ${{ env.ARTIFACT_DAYS }}
 
       - name: Pack libcvc zip
         if: matrix.kind == 'libcvc'
@@ -4577,4 +4860,4 @@ jobs:
           name: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-windows-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.zip
           path: libcvc-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.sha }}-windows-${{ steps.meta.outputs.arch }}-${{ steps.meta.outputs.btlc }}.zip
           if-no-files-found: error
-          retention-days: 30
+          retention-days: ${{ env.ARTIFACT_DAYS_LONG }}

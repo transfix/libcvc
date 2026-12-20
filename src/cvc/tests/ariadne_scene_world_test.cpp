@@ -17,9 +17,11 @@
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/bind.h>
+#include <cvc/ariadne/conference/room_avatar.h>
 #include <cvc/ariadne/conference/room_calls.h> // GB5: a joined lab's room_call_client
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
+#include <cvc/ariadne/conference/room_rules.h> // write_room_rules
 #include <cvc/ariadne/conference/room_scene.h> // room_world_source
 #include <cvc/ariadne/conference/room_wakes.h> // C6: the relay's wake record
 #include <cvc/ariadne/holon.h>
@@ -51,6 +53,8 @@
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/geometry_file_io.h> // write_geometry: a node source on disk
 #include <cvc/geometry/height_field.h>
+#include <cvc/model/model.h>         // SH17d-6f a building library, as a process sends it
+#include <cvc/model/model_file_io.h> // can_write_model_to_memory: a bundle test
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h> // training_scene: the trainer's vehicle
 #include <cvc/nav/drive.h>      // OW7i: an entity's drive_telemetry
@@ -60,6 +64,7 @@
 #include <cvc/ocean/shore.h>
 #include <cvc/physics/backend.h>
 #include <cvc/physics/dyn_boat_plant.h> // StepBench: the tactical hull
+#include <cvc/physics/g1_walker.h>
 #include <cvc/physics/nav_plant.h>      // nav_plant_options
 #include <cvc/physics/ocean_surface.h>  // StepBench: the water node's sea
 #include <cvc/physics/wake_replica.h>   // C6: the wake mirror
@@ -67,6 +72,7 @@
 #include <cvc/physics/world_geometry.h> // wet_friction
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h> // GB5: a joined lab's room_call_client
+#include <cvc/volume/volume.h>             // SH17d-6f a DEM, as a process sends it
 #include <cvc/world/city_bundle.h>         // SC1: Austin's joiners, on a real bundle
 #include <cvc/world/model_assets.h>        // a theme's models as catalog entries
 #include <cvc/world/npy.h>                 // a DEM for a world identity test
@@ -10437,6 +10443,108 @@ TEST(AriadneWorldWorker, AParticipantWalksInTheHostsLocalHolon) {
   }
 }
 
+// humanoid@1 in the host's local holon (OW7e/OW7f, ARIADNE_WORLDS.md section 18.12): with no
+// relay, a world whose rules make the person a G1 walks its user as the robot, in MuJoCo, on the
+// worker's holon, driven through server_pump as a local user is; the room tree has the robot's
+// joint block. The scene's ground is a plane at z = 0, as the robot's own floor is.
+TEST(AriadneWorldWorker, AG1WalksInTheHostsLocalHolon) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "a holon's world needs Jolt";
+  if (!cvc::physics::g1_walker::available() || std::string(CVC_MUJOCO_MENAGERIE_DIR).empty())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  // The local holon's config is the worker's own; the robot's model is found through the
+  // environment, as a host without a setting finds it. Put back as it was once the worker (made
+  // after this, so gone before it) has handed its world back.
+  struct menagerie_env {
+    std::string was;
+    bool had = false;
+    menagerie_env() {
+      if (const char *e = std::getenv("CVC_MUJOCO_MENAGERIE")) {
+        was = e;
+        had = true;
+      }
+      set(CVC_MUJOCO_MENAGERIE_DIR);
+    }
+    ~menagerie_env() { set(had ? was.c_str() : nullptr); }
+    static void set(const char *v) {
+#ifdef _WIN32
+      _putenv_s("CVC_MUJOCO_MENAGERIE", v ? v : "");
+#else
+      if (v)
+        setenv("CVC_MUJOCO_MENAGERIE", v, 1);
+      else
+        unsetenv("CVC_MUJOCO_MENAGERIE");
+#endif
+    }
+  } menagerie;
+  LoadResult loaded = fresh_load(R"(
+scene:
+  physics: {}
+  nodes:
+    - node: ground
+      source: { plane: { size: 60 } }
+      body: static
+)");
+  ASSERT_TRUE(loaded.ok) << loaded.error;
+  cvc::app app;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, loaded.scene, "", "physics", nullptr);
+  ASSERT_NE(w, nullptr);
+  cvc::world_clock &wc = app.world_clock();
+  world_worker::options o;
+  o.threaded = false;
+  world_worker ww(*w, wc, o);
+  holon &h = ww.local_holon();
+  const std::string room = "local";
+  world_rules rules = default_world_rules();
+  rules.controllers.push_back(
+      avatar_controller{"humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  rules.archetypes[0].controllers = {"humanoid@1"};
+  rules.archetypes[0].body = avatar_body{35.0, 0.45, 1.32};
+  conference::write_room_rules(app, room, rules);
+  conference::room_join(app, room, "me");
+  avatar_intent walk;
+  walk.move = cvc::physics::vec3{0.6, 0.0, 0.0};
+  write_intent(app, room, "me", walk);
+  cvc::physics::vec3 first{};
+  bool placed = false;
+  const int frames = 90; // 5.25 s, a navigator's tick a frame
+  for (int frame = 0; frame < frames; ++frame) {
+    wc.advance_ticks(cvc::kSimTickQuanta);
+    world_worker::frame_lock held = ww.lock();
+    ww.catch_up();
+    server_pump(h, app, room, -1.0, true, 1.0, /*advance=*/false);
+    w->publish_due();
+    if (!placed && h.has_participant("me")) {
+      first = h.state("me").position;
+      placed = true;
+    }
+  }
+  ASSERT_TRUE(placed);
+  world_worker::frame_lock held = ww.lock();
+  const cvc::physics::g1_walker *g = h.walker("me");
+  ASSERT_NE(g, nullptr) << "the user is a robot";
+  const cvc::physics::body_state now = h.state("me");
+  const double walked = now.position.x - first.x;
+  const double seconds = (frames - 1) * cvc::kSimTickQuanta * wc.fixed_dt();
+  std::printf("humanoid in a local holon: %.3f m in %.2f s at 0.6 m/s asked, %.3f m across, the "
+              "robot at %.3f s\n",
+              walked, seconds, now.position.y - first.y, g->time());
+  EXPECT_GT(walked, 0.75 * 0.6 * seconds);
+  EXPECT_LT(walked, 1.15 * 0.6 * seconds);
+  EXPECT_LT(std::fabs(now.position.y - first.y), 0.3);
+  EXPECT_FALSE(g->fallen());
+  // No relay: its joints are the local holon's own robot's, which the host's view draws from
+  // (holon::humanoid_pose); nothing goes into the local room's tree for them.
+  humanoid_pose joints;
+  ASSERT_TRUE(h.humanoid_pose("me", joints));
+  EXPECT_EQ(joints.tick, h.tick());
+  EXPECT_EQ(joints.joints.size(), 29u);
+  EXPECT_EQ(app.root().findDescendant(conference::room_participant_path(room, "me") + ".joints"),
+            nullptr);
+  EXPECT_EQ(ww.error(), "");
+}
+
 // OW7e's cost: a fleet's world followed by its host, against the same world in a holon on the
 // frame's thread (catch_up and publish_due where follow() was), alternating runs. Prints the mean
 // per frame of each; runs only with CVC_FLEET_BENCH=1 (CVC_FLEET_BENCH_N: the fleet, 200).
@@ -14408,6 +14516,236 @@ TEST(AriadneWorldIdentity, ATerrainFileIsAnInputByItsBytesNotItsPath) {
   fs::remove_all(base);
 }
 
+// ---- SH17d-6f a generated world's files, parsed in its application's process ----
+
+namespace {
+
+// A document in `dir` whose generated_world node `world` has the `terrain` generator and a DEM,
+// dem.npy, as its terrain_file, and `extra` lines of props after.
+fs::path world_files_doc(const fs::path &dir, const std::string &terrain,
+                         const std::string &extra = std::string()) {
+  fs::create_directories(dir);
+  std::vector<float> h;
+  for (int r = 0; r < 9; ++r)
+    for (int c = 0; c < 11; ++c)
+      h.push_back(float(20.0 + 0.8 * c + 0.3 * r + std::sin(0.9 * r * c)));
+  cvc::world::write_npy((dir / "dem.npy").string(), h, 9, 11);
+  const fs::path doc = dir / "world.ari";
+  std::ofstream(doc) << "scene:\n"
+                        "  physics: {}\n"
+                        "  nodes:\n"
+                        "    - node: world\n"
+                        "      type: generated_world\n"
+                        "      seed: 3\n"
+                        "      half: 100\n"
+                        "      trees: 2\n"
+                        "      rocks: 1\n"
+                        "      buildings: 6\n"
+                        "      terrain: "
+                     << terrain << "\n      terrain_file: dem.npy\n"
+                     << extra;
+  return doc;
+}
+
+// A sandbox process's route as a test sees it: what it is asked, answered as the process answers,
+// the bytes read with its readers (dem_from_bytes, scene_model_from_bytes).
+struct RecordingRoute {
+  std::vector<SceneSourceAsk> asks;
+  SceneSourceRoute route() {
+    return [this](cvc::app &a, const SceneSourceAsk &ask) {
+      asks.push_back(ask);
+      SceneSourceDecoded d;
+      if (ask.as == "dem")
+        d.volume = std::make_shared<const cvc::volume>(dem_from_bytes(a, ask.name, *ask.bytes));
+      else if (ask.as == "model")
+        d.model = std::make_shared<const cvc::model>(
+            scene_model_from_bytes(a, ask.name, *ask.bytes, !ask.sandbox.empty()));
+      else
+        throw std::runtime_error("asked for as '" + ask.as + "'");
+      return d;
+    };
+  }
+};
+
+} // namespace
+
+// The DEM of a generated world in an application's process of its own is read there, asked as the
+// node's terrain_file under the name its document gives it, and makes the world the file makes
+// here: the same spec (the same bytes), the same ground.
+TEST(AriadneWorldFiles, AWorldInItsOwnProcessHasItsDemReadThere) {
+  REQUIRE_YAML();
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_dem");
+  const fs::path doc = world_files_doc(dir, "dem");
+  std::string id_here;
+  std::shared_ptr<const cvc::world::generated_world> here;
+  {
+    cvc::app app;
+    LoadResult r = load_file(app, doc.string());
+    ASSERT_TRUE(r.ok) << r.error;
+    std::vector<std::string> warnings;
+    std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+    ASSERT_NE(w, nullptr);
+    here = w->generated_world("world");
+    id_here = w->world_id("world");
+  }
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  stamp_scene_process(r.scene, "ui.p");
+  RecordingRoute rec;
+  set_scene_source_route(app, "ui.p", rec.route());
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_TRUE(warnings.empty()) << ::testing::PrintToString(warnings);
+  ASSERT_EQ(rec.asks.size(), 1u) << val(app, "world.status");
+  EXPECT_EQ(rec.asks[0].as, "dem");
+  EXPECT_EQ(rec.asks[0].key, "terrain_file");
+  EXPECT_EQ(rec.asks[0].uri, "dem.npy");
+  EXPECT_EQ(rec.asks[0].node, "world");
+  EXPECT_EQ(rec.asks[0].name, "dem.npy");
+  ASSERT_TRUE(rec.asks[0].bytes);
+  const std::shared_ptr<const cvc::world::generated_world> there = w->generated_world("world");
+  ASSERT_TRUE(here && there);
+  EXPECT_EQ(there->params.terrain, "dem");
+  EXPECT_FALSE(id_here.empty());
+  EXPECT_EQ(w->world_id("world"), id_here);
+  for (const double x : {-90.0, -20.0, 0.0, 45.0, 95.0})
+    for (const double y : {-80.0, 5.0, 85.0})
+      EXPECT_EQ(there->height(x, y), here->height(x, y)) << x << "," << y;
+  set_scene_source_route(app, "ui.p", {});
+  w.reset();
+  fs::remove_all(dir);
+}
+
+// With no process running, its world is not made from the DEM: it says why, as for any generator
+// that fails, and starts from the default ground. Nothing is read here instead.
+TEST(AriadneWorldFiles, WithNoProcessRunningItsWorldSaysSo) {
+  REQUIRE_YAML();
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_none");
+  const fs::path doc = world_files_doc(dir, "dem");
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  stamp_scene_process(r.scene, "ui.p");
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_TRUE(any_contains(warnings, "terrain_file 'dem.npy': its sandbox process is not running"))
+      << ::testing::PrintToString(warnings);
+  ASSERT_TRUE(w->generated_world("world"));
+  EXPECT_EQ(w->generated_world("world")->params.terrain, "fbm");
+  w.reset();
+  fs::remove_all(dir);
+}
+
+// Another generator's terrain_file is not read in its process: a generator the host registered
+// takes the path, and would parse it here. It is refused by name, and nothing is asked.
+TEST(AriadneWorldFiles, AnotherGeneratorsTerrainFileIsRefusedInItsProcess) {
+  REQUIRE_YAML();
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_fbm");
+  const fs::path doc = world_files_doc(dir, "fbm");
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  stamp_scene_process(r.scene, "ui.p");
+  RecordingRoute rec;
+  set_scene_source_route(app, "ui.p", rec.route());
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_TRUE(
+      any_contains(warnings, "its 'fbm' generator's file is not read in its sandbox process"))
+      << ::testing::PrintToString(warnings);
+  EXPECT_TRUE(rec.asks.empty());
+  set_scene_source_route(app, "ui.p", {});
+  w.reset();
+  fs::remove_all(dir);
+}
+
+// Its building library is parsed in its process too, asked as the node's building_library. One
+// the process cannot read is warned of by name, and the world is made with the libraries every
+// host looks in (this host's own), here none: its spec names no library.
+TEST(AriadneWorldFiles, ItsBuildingLibraryIsParsedInItsProcess) {
+  REQUIRE_YAML();
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_library");
+  const fs::path doc = world_files_doc(dir, "dem", "      building_library: town.glb\n");
+  std::ofstream(dir / "town.glb", std::ios::binary) << "no model at all";
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  stamp_scene_process(r.scene, "ui.p");
+  RecordingRoute rec;
+  set_scene_source_route(app, "ui.p", rec.route());
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  ASSERT_EQ(rec.asks.size(), 2u) << ::testing::PrintToString(warnings);
+  EXPECT_EQ(rec.asks[0].as, "model");
+  EXPECT_EQ(rec.asks[0].key, "building_library");
+  EXPECT_EQ(rec.asks[0].uri, "town.glb");
+  EXPECT_EQ(rec.asks[0].node, "world");
+  EXPECT_EQ(rec.asks[1].as, "dem");
+  EXPECT_TRUE(any_contains(warnings, "generated_world 'world': building_library 'town.glb': "))
+      << ::testing::PrintToString(warnings);
+  EXPECT_EQ(w->world_spec("world").inputs.count(cvc::world::world_input_building_library), 0u);
+  ASSERT_TRUE(w->generated_world("world"));
+  EXPECT_EQ(w->generated_world("world")->params.terrain, "dem");
+  set_scene_source_route(app, "ui.p", {});
+  w.reset();
+  fs::remove_all(dir);
+}
+
+// A world dataset (data: { generate: generated_world }) asked for by an application in a process
+// of its own (DataSpec::process) has its DEM read there too, under its store node, and is the
+// dataset made here. With no process running it fails saying so.
+TEST(AriadneWorldFiles, AWorldDatasetOfAProcessHasItsDemReadThere) {
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_dataset");
+  world_files_doc(dir, "dem");
+  DataSpec spec;
+  spec.name = "w";
+  spec.generate = "generated_world";
+  spec.base = dir.generic_string();
+  spec.params = R"({"seed": 3, "half": 100, "trees": 2, "rocks": 1, "buildings": 0,
+                    "terrain": "dem", "terrain_file": "dem.npy"})";
+  const std::vector<cvc::archive::file> none; // a generator reads no files of its own
+  cvc::app a;
+  DataDecode dh{a, spec, "data.w", none};
+  const std::vector<cvc::archive::file> here = generated_world_dataset(dh);
+
+  spec.process = "ui.p";
+  cvc::app b;
+  RecordingRoute rec;
+  set_scene_source_route(b, "ui.p", rec.route());
+  DataDecode dt{b, spec, "data.w", none};
+  const std::vector<cvc::archive::file> there = generated_world_dataset(dt);
+  ASSERT_EQ(rec.asks.size(), 1u);
+  EXPECT_EQ(rec.asks[0].as, "dem");
+  EXPECT_EQ(rec.asks[0].key, "terrain_file");
+  EXPECT_EQ(rec.asks[0].node, "data.w");
+  EXPECT_EQ(rec.asks[0].uri, "dem.npy");
+  ASSERT_EQ(there.size(), here.size());
+  for (std::size_t i = 0; i < here.size(); ++i) {
+    EXPECT_EQ(there[i].path, here[i].path);
+    ASSERT_TRUE(here[i].bytes && there[i].bytes) << here[i].path;
+    EXPECT_TRUE(*there[i].bytes == *here[i].bytes) << here[i].path;
+  }
+  set_scene_source_route(b, "ui.p", {});
+
+  cvc::app c;
+  DataDecode dn{c, spec, "data.w", none};
+  try {
+    generated_world_dataset(dn);
+    ADD_FAILURE() << "made with no process running";
+  } catch (const std::exception &e) {
+    EXPECT_NE(
+        std::string(e.what()).find("terrain_file 'dem.npy': its sandbox process is not running"),
+        std::string::npos)
+        << e.what();
+  }
+  fs::remove_all(dir);
+}
+
 TEST(AriadneWorldGym, EachEpisodeNamesItsWorldById) {
   REQUIRE_YAML();
   if (!jolt())
@@ -14564,6 +14902,120 @@ TEST(AriadneWorldVehicles, AnArchetypeHasNavigatorSettingsOfItsOwn) {
   EXPECT_LE(h_at, hi.reach + 1e-9);
   EXPECT_LE(s_at, si.reach + 1e-9);
   EXPECT_GT(s_at, hi.reach) << "the scout arrived farther out than a Humvee may: " << s_at;
+}
+
+// OW7k (b): arms on the world (ARIADNE_WORLDS.md section 18.11, "Training arms share one world"):
+// a collision group per arm, each a navigator of its own, recorded each tick the world's navigator
+// ticks as cvc::nav::arms_run records sim_worlds; a retarget starts a leg in every arm on one tick;
+// a despawn ends the run, its log kept.
+TEST(AriadneWorldVehicles, ArmsOnTheWorldRecordEachArmsNavigator) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("world_arms", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto spawn = [&](double x, std::uint32_t group) {
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = "kinematic";
+    s.controller = "nav@1";
+    s.placed = true;
+    s.x = x;
+    s.y = -40.0;
+    s.yaw = 1.5707963267948966; // facing +y
+    s.collision_group = group;
+    std::string why;
+    const std::uint64_t id = v->spawn(s, &why);
+    EXPECT_NE(id, 0u) << why;
+    return id;
+  };
+  // Two arms from the same starts (a collision group each), and a third vehicle alone.
+  const std::uint64_t a0 = spawn(-20.0, 1), a1 = spawn(20.0, 1);
+  const std::uint64_t b0 = spawn(-20.0, 2), b1 = spawn(20.0, 2);
+  const std::uint64_t c0 = spawn(0.0, 3);
+  v->set_wander(false);
+  for (const std::uint64_t id : {a0, a1, b0, b1, c0})
+    ASSERT_TRUE(v->set_goal(id, entity(*v, id).x, 40.0));
+  for (int i = 0; i < 50 && !(entity(*v, a0).placed && entity(*v, b1).placed); ++i)
+    tick();
+  ASSERT_TRUE(entity(*v, a0).placed && entity(*v, a1).placed && entity(*v, b0).placed &&
+              entity(*v, b1).placed);
+
+  const std::vector<cvc::nav::arm> two = {{"a"}, {"b"}};
+  std::string why;
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {b0}}, two, {}, &why));
+  EXPECT_NE(why.find("the same number"), std::string::npos) << why;
+  EXPECT_FALSE(v->begin_arms({{a0}, {b0}}, two, {}, &why));
+  EXPECT_NE(why.find("drives 2 vehicles"), std::string::npos) << why;
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {a0, a1}}, two, {}, &why));
+  EXPECT_NE(why.find("another arm's"), std::string::npos) << why;
+  EXPECT_FALSE(v->begin_arms({{a1, a0}, {b0, b1}}, two, {}, &why));
+  EXPECT_NE(why.find("is agent 1"), std::string::npos) << why;
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {b0, b1}}, {{"a"}}, {}, &why));
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {b0, 999999}}, two, {}, &why));
+  EXPECT_NE(why.find("no entity"), std::string::npos) << why;
+  EXPECT_FALSE(v->arms_on());
+  EXPECT_EQ(v->arms_log(), nullptr) << "no run yet";
+
+  cvc::nav::arms_options o;
+  o.seed = 7;
+  o.scene = "square";
+  ASSERT_TRUE(v->begin_arms({{a0, a1}, {b0, b1}}, two, o, &why)) << why;
+  EXPECT_TRUE(v->arms_on());
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {b0, b1}}, two, o, &why));
+  EXPECT_NE(why.find("a run is on"), std::string::npos) << why;
+  const std::shared_ptr<const cvc::nav::run_log> log = v->arms_log();
+  ASSERT_NE(log, nullptr);
+  EXPECT_EQ(log->arms(), 2);
+  EXPECT_EQ(log->agents(), 2);
+  for (int k = 0; k < 10; ++k)
+    tick();
+  ASSERT_EQ(log->ticks(), 10) << "a tick recorded each time the navigator ticks";
+  // The arms do not meet: from the same starts on the same policy they drive the same paths.
+  for (int i = 0; i < 2; ++i)
+    for (long k = 0; k < 10; ++k) {
+      EXPECT_EQ(log->at(k, 0, i, "x"), log->at(k, 1, i, "x")) << "agent " << i << " tick " << k;
+      EXPECT_EQ(log->at(k, 0, i, "y"), log->at(k, 1, i, "y")) << "agent " << i << " tick " << k;
+    }
+  EXPECT_GT(log->at(9, 0, 0, "y"), log->at(0, 0, 0, "y") + 0.1) << "they drove";
+  EXPECT_NEAR(log->at(9, 0, 0, "y"), entity(*v, a0).y, 5.0) << "the run's poses are the world's";
+
+  // A retarget: every arm's goals, one leg on one tick, each vehicle's goal as set_goal keeps it.
+  EXPECT_FALSE(v->arms_retarget({{0.0, 60.0}})) << "a goal per agent";
+  ASSERT_TRUE(v->arms_retarget({{-10.0, 60.0}, {10.0, 60.0}}));
+  ASSERT_EQ(log->legs().size(), 2u);
+  EXPECT_EQ(log->legs()[1].tick, 10);
+  EXPECT_DOUBLE_EQ(entity(*v, b1).goal_x, 10.0);
+  EXPECT_DOUBLE_EQ(entity(*v, a0).goal_y, 60.0);
+  EXPECT_DOUBLE_EQ(entity(*v, c0).goal_y, 40.0) << "not an arm's: its goal stays";
+  tick();
+  EXPECT_EQ(log->ticks(), 11);
+
+  // The third vehicle's navigator is no arm's: it comes and goes and the run goes on.
+  EXPECT_TRUE(v->despawn(c0));
+  tick();
+  EXPECT_TRUE(v->arms_on());
+  EXPECT_EQ(log->ticks(), 12);
+  // An arm's vehicle leaves: the run ends before its navigator changes, its log kept.
+  EXPECT_TRUE(v->despawn(b1));
+  EXPECT_FALSE(v->arms_on());
+  EXPECT_TRUE(log->finished());
+  EXPECT_EQ(v->arms_log(), log);
+  tick();
+  EXPECT_EQ(log->ticks(), 12);
+  EXPECT_FALSE(v->arms_retarget({{0.0, 0.0}, {1.0, 1.0}})) << "no run on";
+  v->end_arms(); // a no-op
 }
 
 // ── The relay's world by its identity (WORLD_IDENTITY.md section 6, GB5 part 2) ─────────────────
@@ -14778,6 +15230,30 @@ TEST(AriadneOneWorld, AJoinedLabChecksItsWorldAgainstTheRelays) {
   conference::room_call_client::install(app, nullptr);
   lab->sync(&warnings);
   EXPECT_EQ(val(app, "world.verify"), "") << "no longer joined";
+}
+
+// The node's dataset is its world's bundle, whose manifest names the world by its identity.
+TEST(AriadneWorldIdentity, TheNodesBundleNamesItsWorld) {
+  REQUIRE_YAML();
+  if (!cvc::can_write_model_to_memory(".glb"))
+    GTEST_SKIP() << "no glb writer in this build: the dataset is the world as made";
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  // The dataset's generator, through its link (<prefix>.data.world) to the store.
+  const auto gen = [&](const std::string &leaf) {
+    cvc::state *s = cvc::state::instance(app).findThroughLinks(
+        resolve_bind("", std::string(kDataRoot) + ".world.generator." + leaf));
+    return s ? s->value() : std::string();
+  };
+  EXPECT_EQ(gen("version"), std::to_string(cvc::world::generated_world_version));
+  EXPECT_EQ(gen("id"), w->world_id("world"));
+  EXPECT_EQ(gen("digest"), val(app, "world.digest"));
+  EXPECT_EQ(cvc::world::world_id(cvc::world::world_spec_from_json(gen("spec"))),
+            w->world_id("world"));
 }
 
 // OW7j (ARIADNE_WORLDS.md §18.11): a document's world recorded as an input trace and replayed,
@@ -15018,4 +15494,622 @@ TEST(AriadneWorldTrace, AHostsRunReplaysTickForTickAndAChangeDiverges) {
     cvc::app fresh;
     EXPECT_THROW(replay_world_trace(fresh, rec.trace()), std::runtime_error);
   }
+}
+
+// OW7j (b): a world trace's replay that seeks. It keeps a keyframe every 10 navigator ticks as it
+// plays. A seek back with nothing spawned or despawned since the keyframe puts the world back in
+// place; one across a spawn loads the document again and makes the same bodies before putting the
+// keyframe back. From either, the world steps on as the run did: the hashes the trace holds match
+// again, through to the end, and the world at a check's tick has that check's hash. A world that
+// is not anchored can't be kept, and vehicles saved with other entities are not put back.
+TEST(AriadneWorldTrace, ASeekBackTakesUpAKeyframeAndPlaysOnAsTheRunDid) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n"
+                                "world:\n"
+                                "  vehicles:\n"
+                                "    archetypes:\n"
+                                "      humvee: { plant: kinematic, vehicle: humvee, "
+                                "controllers: [nav@1, none] }\n"
+                                "    start:\n"
+                                "      - { archetype: humvee, at: [-30, -20], heading: 0 }\n") +
+                    kGymSquare;
+  doc.replace(doc.find("  physics: {}"), 0, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("world_seek", doc);
+  const auto tick = [](AppRuntime &art, int n = 1) {
+    for (int i = 0; i < n; ++i) {
+      art.step_world(cvc::kSimTickQuanta);
+      art.drain();
+    }
+  };
+  cvc::input_trace_recorder::options quiet;
+  quiet.watch.clear();
+  quiet.ignore.clear();
+
+  // The run: a kinematic and a Jolt Humvee spawned at the start, a third spawned at nav tick 30 and
+  // the first of them despawned at nav tick 50; a check every 5 nav ticks.
+  cvc::input_trace trace;
+  std::uint64_t spawned_at = 0, despawned_at = 0;
+  {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    ASSERT_NE(art.scene_world(), nullptr);
+    EXPECT_THROW(art.scene_world()->save_state(), std::runtime_error) << "not anchored yet";
+    art.drain();
+    WorldVehicles *v = art.scene_world()->vehicles();
+    ASSERT_NE(v, nullptr);
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    const cvc::input_trace_header h = world_trace_header(art);
+    rec.start(h);
+    const auto check = [&] { rec.check(world_state_hash(*art.scene_world())); };
+    entity_spec s;
+    s.archetype = "humvee";
+    s.controller = "nav@1";
+    s.plant = "kinematic";
+    s.placed = true;
+    s.x = -30.0;
+    s.y = 10.0;
+    s.yaw = 0.0;
+    std::string why;
+    const std::uint64_t a = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(a, 0u) << why;
+    s.plant = "jolt";
+    s.y = 30.0;
+    const std::uint64_t j = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(j, 0u) << why;
+    EXPECT_TRUE(trace_set_goal(*v, &rec, h.agents[0].id, 30.0, -20.0));
+    EXPECT_TRUE(trace_set_goal(*v, &rec, a, 30.0, 10.0));
+    entity_intent ahead;
+    ahead.command = entity_intent::mode::replace;
+    ahead.accel = 2.0;
+    EXPECT_TRUE(trace_set_intent(*v, &rec, j, ahead));
+    for (int i = 0; i < 6; ++i) {
+      tick(art, 5);
+      check();
+    }
+    spawned_at = app.world_clock().tick();
+    s.plant = "kinematic";
+    s.x = 20.0;
+    s.y = -10.0;
+    s.yaw = 3.14159;
+    const std::uint64_t late = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(late, 0u) << why;
+    EXPECT_TRUE(trace_set_goal(*v, &rec, late, -30.0, -10.0));
+    for (int i = 0; i < 4; ++i) {
+      tick(art, 5);
+      check();
+    }
+    despawned_at = app.world_clock().tick();
+    EXPECT_TRUE(trace_despawn(*v, &rec, a));
+    EXPECT_TRUE(trace_clear_intent(*v, &rec, j));
+    for (int i = 0; i < 6; ++i) {
+      tick(art, 5);
+      check();
+    }
+    rec.finish(world_state_hash(*art.scene_world()));
+    trace = rec.trace();
+  }
+  ASSERT_TRUE(trace.end.present);
+  // The hash the trace holds for a tick, "" none.
+  const auto held = [&](std::uint64_t at) {
+    for (const cvc::input_trace_record &r : trace.records)
+      if (r.type == cvc::input_trace_record::kind::check && r.tick == at)
+        return r.hash;
+    return std::string();
+  };
+  const std::uint64_t nav = cvc::kSimTickQuanta;
+
+  cvc::app app;
+  world_replay play(app, trace, {}, 10 * nav);
+  EXPECT_EQ(play.tick(), play.start_tick());
+  EXPECT_EQ(play.loads(), 1u);
+  play.run();
+  world_replay_result r = play.result();
+  EXPECT_TRUE(r.matched) << describe(r);
+  EXPECT_EQ(r.hash, trace.end.hash);
+  EXPECT_EQ(play.quanta_played(), trace.end.tick);
+  EXPECT_GE(play.keyframes(), 9u) << "one each 10 nav ticks, the start's among them";
+
+  // Back past the despawn, after it: taken up in place, then played on to the end.
+  const std::uint64_t after = despawned_at + 10 * nav; // a check's tick, after a keyframe's
+  ASSERT_FALSE(held(after).empty());
+  std::uint64_t before = play.quanta_played();
+  play.seek(after);
+  EXPECT_EQ(play.tick(), after);
+  EXPECT_EQ(play.restored_in_place(), 1u);
+  EXPECT_EQ(play.loads(), 1u);
+  EXPECT_LT(play.quanta_played() - before, 10 * nav) << "from a keyframe, not from the start";
+  EXPECT_EQ(world_state_hash(play.world()), held(after));
+  play.run();
+  r = play.result();
+  EXPECT_TRUE(r.matched) << "on from a keyframe in place: " << describe(r);
+  EXPECT_EQ(r.hash, trace.end.hash);
+
+  // Back across the spawn and the despawn: the document again, the events before the keyframe, and
+  // the keyframe put back on it.
+  const std::uint64_t mid = spawned_at - 5 * nav; // a check's tick, before the spawn
+  ASSERT_FALSE(held(mid).empty());
+  before = play.quanta_played();
+  play.seek(mid);
+  EXPECT_EQ(play.tick(), mid);
+  EXPECT_EQ(play.loads(), 2u) << "loaded again: the entities differ from the keyframe's on";
+  EXPECT_EQ(play.restored_in_place(), 1u);
+  EXPECT_LT(play.quanta_played() - before, 10 * nav);
+  EXPECT_EQ(world_state_hash(play.world()), held(mid));
+  play.run();
+  r = play.result();
+  EXPECT_TRUE(r.matched) << "on from a keyframe on the document loaded again: " << describe(r);
+  EXPECT_EQ(r.hash, trace.end.hash);
+
+  // To the start and forward again by seeks.
+  play.seek(0);
+  EXPECT_EQ(play.tick(), play.start_tick());
+  play.seek(spawned_at + 5 * nav);
+  EXPECT_EQ(world_state_hash(play.world()), held(spawned_at + 5 * nav));
+  play.run();
+  EXPECT_TRUE(play.result().matched) << describe(play.result());
+
+  // Vehicles saved with other entities are not put back: the end's (two Humvees and the late
+  // one) on the document as it loads (one).
+  const WorldVehicles::saved_state at_end = play.world().vehicles()->save_state();
+  EXPECT_EQ(at_end.size(), 3u);
+  cvc::app other;
+  AppRuntime fresh(other, "");
+  fresh.load(path.string());
+  fresh.drain();
+  ASSERT_NE(fresh.scene_world(), nullptr);
+  EXPECT_THROW(fresh.scene_world()->vehicles()->restore_state(at_end), std::runtime_error);
+}
+
+// OW7j (c): what a run log reads per entity per tick beyond its pose and drive: a leg of
+// nav_stats on its navigator, as live's arms arm one on each arm's world.
+TEST(AriadneWorldVehicles, AnEntityKeepsALegOfNavStatsOnItsNavigator) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  const std::string allowed = "controllers: [nav@1, none]";
+  ASSERT_NE(doc.find(allowed), std::string::npos);
+  doc.replace(doc.find(allowed), allowed.size(), "controllers: [nav@1, none, pose]");
+  // On a paused clock: the world runs the steps asked for and none on real time.
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("entity_nav_stats", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto of = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  const auto spawn = [&](const std::string &plant, const std::string &controller, double x,
+                         double y, std::uint32_t group) {
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = plant;
+    s.controller = controller;
+    s.placed = true;
+    s.x = x;
+    s.y = y;
+    s.yaw = 1.5707963267948966; // facing +y
+    s.collision_group = group;
+    std::string why;
+    const std::uint64_t id = v->spawn(s, &why);
+    EXPECT_NE(id, 0u) << why;
+    return id;
+  };
+  // Two arms (a navigator each, by their collision groups), two entities sharing a navigator,
+  // and a posed one, on no navigator.
+  const std::uint64_t a = spawn("kinematic", "nav@1", -30.0, -40.0, 1);
+  const std::uint64_t b = spawn("jolt", "nav@1", 0.0, -40.0, 2);
+  const std::uint64_t c = spawn("kinematic", "nav@1", 30.0, -40.0, 3);
+  const std::uint64_t d = spawn("kinematic", "nav@1", 40.0, -40.0, 3);
+  const std::uint64_t posed = spawn("kinematic", "pose", -50.0, 40.0, 4);
+  v->set_wander(false);
+  for (const std::uint64_t id : {a, b, c, d}) {
+    const entity_info e = of(id);
+    ASSERT_TRUE(v->set_goal(id, e.x, 40.0));
+  }
+  for (int i = 0; i < 50 && !(of(a).placed && of(b).placed && of(c).placed && of(d).placed); ++i)
+    tick();
+  ASSERT_TRUE(of(a).placed && of(b).placed && of(c).placed && of(d).placed);
+
+  cvc::nav::episode_nav_stats ep;
+  std::string why;
+  EXPECT_FALSE(v->nav_stats(a, ep)) << "not armed";
+  EXPECT_FALSE(v->begin_nav_stats(999999, {}, {}, "", 0, "", &why));
+  EXPECT_NE(why.find("no entity"), std::string::npos) << why;
+  why.clear();
+  EXPECT_FALSE(v->begin_nav_stats(posed, {}, {}, "", 0, "", &why));
+  EXPECT_NE(why.find("no navigator"), std::string::npos) << why;
+
+  ASSERT_TRUE(v->begin_nav_stats(a, {}, {}, "square", 7, "arm a", &why)) << why;
+  ASSERT_TRUE(v->begin_nav_stats(b, {}, {}, "square", 7, "arm b", &why)) << why;
+  ASSERT_TRUE(v->begin_nav_stats(c, {}, {}, "square", 7, "shared", &why)) << why;
+  double walked = 0.0; // a's path, from its poses tick by tick
+  entity_info last = of(a);
+  for (int k = 0; k < 60; ++k) { // 3.5 s
+    tick();
+    const entity_info now = of(a);
+    walked += std::hypot(now.x - last.x, now.y - last.y);
+    last = now;
+  }
+  ASSERT_GT(walked, 5.0) << "a drove";
+
+  // The navigator ticks on its own phase within a quantum, so 60 quanta hold 60 or 61 of its ticks.
+  ASSERT_TRUE(v->nav_stats(a, ep));
+  const long leg = ep.ticks;
+  EXPECT_TRUE(leg == 60 || leg == 61) << leg;
+  EXPECT_EQ(ep.n_vehicles, 1);
+  EXPECT_EQ(ep.scene_id, "square");
+  EXPECT_EQ(ep.seed, 7u);
+  EXPECT_EQ(ep.checkpoint, "arm a");
+  ASSERT_EQ(ep.per_vehicle.size(), 1u);
+  EXPECT_NEAR(ep.per_vehicle[0].total_path_m, walked, 0.05 * walked + 0.5);
+  EXPECT_GT(ep.per_vehicle[0].speed_max, 0.0);
+  EXPECT_FALSE(ep.per_vehicle[0].arrived) << "80 m off, in 3.5 s";
+  // The JSON a port reads (json.loads(...)["per_vehicle"][0]).
+  const std::string json = ep.to_json();
+  EXPECT_NE(json.find("\"per_vehicle\""), std::string::npos);
+  EXPECT_NE(json.find("\"checkpoint\":\"arm a\""), std::string::npos) << json.substr(0, 200);
+
+  ASSERT_TRUE(v->nav_stats(b, ep));
+  EXPECT_EQ(ep.ticks, leg) << "armed with a";
+  EXPECT_EQ(ep.checkpoint, "arm b") << "a navigator of its own";
+  ASSERT_EQ(ep.per_vehicle.size(), 1u);
+  EXPECT_GT(ep.per_vehicle[0].total_path_m, 1.0);
+
+  // Two entities on one navigator: one leg, with each one's own record.
+  cvc::nav::episode_nav_stats ec, ed;
+  ASSERT_TRUE(v->nav_stats(c, ec));
+  ASSERT_TRUE(v->nav_stats(d, ed)) << "armed with c: one navigator";
+  EXPECT_EQ(ec.n_vehicles, 2);
+  EXPECT_EQ(ed.checkpoint, "shared");
+  ASSERT_EQ(ec.per_vehicle.size(), 1u);
+  ASSERT_EQ(ed.per_vehicle.size(), 1u);
+  EXPECT_NE(ec.per_vehicle[0].veh_index, ed.per_vehicle[0].veh_index);
+
+  // A new leg on a's navigator leaves b's running.
+  ASSERT_TRUE(v->begin_nav_stats(a, {}, {}, "square", 7, "arm a, leg 2", &why)) << why;
+  for (int k = 0; k < 10; ++k)
+    tick();
+  ASSERT_TRUE(v->nav_stats(a, ep));
+  const long leg2 = ep.ticks;
+  EXPECT_TRUE(leg2 == 10 || leg2 == 11) << leg2;
+  EXPECT_EQ(ep.checkpoint, "arm a, leg 2");
+  ASSERT_TRUE(v->nav_stats(b, ep));
+  EXPECT_EQ(ep.ticks, leg + leg2) << "b's leg ran on";
+
+  // Armed, the vehicles can't be saved; a restart makes the navigators again and ends the legs.
+  EXPECT_THROW(v->save_state(), std::logic_error);
+  art.scene_world()->restart();
+  art.drain();
+  v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  for (int i = 0; i < 50 && !of(a).placed; ++i)
+    tick();
+  ASSERT_TRUE(of(a).placed) << "a host's entities outlive a restart";
+  EXPECT_FALSE(v->nav_stats(a, ep)) << "the leg ended with its navigator";
+  EXPECT_TRUE(v->save_state());
+}
+
+// A world trace keeps the navigators' nav scale (set_nav_scale), so a run at another frame than
+// the default 0.05 replays at it: the header holds the scale the world starts at and a change on
+// the way is a world.nav_scale event. A run at 1/300 that changes to 0.01 replays tick for tick,
+// and seeks back across the change; the same trace with the scale taken out (as traces before it
+// were) replays at 0.05 and diverges.
+TEST(AriadneWorldTrace, ARunAtAnotherNavScaleReplaysAtIt) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("world_trace_nav_scale", doc);
+  cvc::input_trace_recorder::options quiet;
+  quiet.watch.clear();
+  quiet.ignore.clear();
+
+  cvc::input_trace trace;
+  std::uint64_t changed_at = 0;
+  {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain();
+    ASSERT_NE(art.scene_world(), nullptr);
+    WorldVehicles *v = art.scene_world()->vehicles();
+    ASSERT_NE(v, nullptr);
+    const auto tick = [&](int n) {
+      for (int i = 0; i < n; ++i) {
+        art.step_world(cvc::kSimTickQuanta);
+        art.drain();
+      }
+    };
+    v->set_nav_scale(1.0 / 300.0); // before recording: the header's
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    const cvc::input_trace_header h = world_trace_header(art);
+    EXPECT_NE(h.world.find("\"nav_scale\":"), std::string::npos) << h.world;
+    rec.start(h);
+    const auto check = [&] { rec.check(world_state_hash(*art.scene_world())); };
+    trace_set_wander(*v, &rec, false);
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = "kinematic";
+    s.controller = "nav@1";
+    s.placed = true;
+    s.x = 0.0;
+    s.y = -50.0;
+    s.yaw = 1.5707963267948966;
+    std::string why;
+    const std::uint64_t id = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(id, 0u) << why;
+    tick(3);
+    EXPECT_TRUE(trace_set_goal(*v, &rec, id, 0.0, 45.0));
+    for (int i = 0; i < 8; ++i) {
+      tick(5);
+      check();
+    }
+    trace_set_nav_scale(*v, &rec, 1.0 / 300.0); // no change: nothing recorded
+    EXPECT_THROW(trace_set_nav_scale(*v, &rec, 0.0), std::invalid_argument);
+    changed_at = app.world_clock().tick();
+    trace_set_nav_scale(*v, &rec, 0.01); // the navigators again, the vehicle back at its start
+    EXPECT_DOUBLE_EQ(v->nav_scale(), 0.01);
+    tick(3);
+    EXPECT_TRUE(trace_set_goal(*v, &rec, id, 0.0, 45.0));
+    for (int i = 0; i < 8; ++i) {
+      tick(5);
+      check();
+    }
+    rec.finish(world_state_hash(*art.scene_world()));
+    trace = rec.trace();
+  }
+  std::size_t scales = 0;
+  for (const cvc::input_trace_record &r : trace.records)
+    if (r.type == cvc::input_trace_record::kind::event && r.name == "world.nav_scale") {
+      ++scales;
+      EXPECT_EQ(r.tick, changed_at);
+    }
+  EXPECT_EQ(scales, 1u) << "the change, and not the call that changed nothing or was refused";
+
+  {
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, cvc::input_trace::parse(trace.str()));
+    EXPECT_TRUE(r.matched) << describe(r);
+    EXPECT_GE(r.compared, 16u) << describe(r);
+  }
+  {
+    cvc::app app;
+    world_replay rp(app, trace, {}, 10 * cvc::kSimTickQuanta);
+    EXPECT_DOUBLE_EQ(rp.world().vehicles()->nav_scale(), 1.0 / 300.0) << "the header's";
+    rp.run();
+    EXPECT_DOUBLE_EQ(rp.world().vehicles()->nav_scale(), 0.01) << "the event's";
+    rp.seek(changed_at - 2 * cvc::kSimTickQuanta);
+    EXPECT_DOUBLE_EQ(rp.world().vehicles()->nav_scale(), 1.0 / 300.0) << "back across it";
+    rp.run();
+    const world_replay_result r = rp.result();
+    EXPECT_TRUE(r.matched) << describe(r);
+    EXPECT_EQ(r.hash, trace.end.hash);
+  }
+
+  // Without the scale, as a trace from before it was recorded: the replay runs at 0.05.
+  {
+    cvc::input_trace bare = trace;
+    const std::size_t at = bare.header.world.find(",\"nav_scale\":");
+    ASSERT_NE(at, std::string::npos) << bare.header.world;
+    bare.header.world.erase(at, bare.header.world.find_first_of(",}", at + 1) - at);
+    bare.records.erase(std::remove_if(bare.records.begin(), bare.records.end(),
+                                      [](const cvc::input_trace_record &r) {
+                                        return r.name == "world.nav_scale";
+                                      }),
+                       bare.records.end());
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, bare);
+    EXPECT_FALSE(r.matched);
+    EXPECT_TRUE(r.diverged) << describe(r);
+  }
+}
+
+// The navigators plan in the world's nav scale (set_nav_scale; nav's normalized units per metre,
+// 0.05 by default): the frame a nav@1 policy sees the world in, which must be the one it was
+// trained in (GRL-SNAM's policy at 1/300; pycvc_gl.cars --nav-scale). A new scale makes the
+// navigators again in it and every vehicle goes back to its start; in metres nothing changes: the
+// navigator's reach, vehicle and settings (<prefix>.nav), and a car's drive to its goal.
+TEST(AriadneWorldVehicles, TheNavigatorsPlanAtTheWorldsNavScale) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("nav_scale", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  v->set_wander(false);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto of = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 0.05) << "libcvc's nav demos' frame by default";
+  EXPECT_THROW(v->set_nav_scale(0.0), std::invalid_argument);
+  EXPECT_THROW(v->set_nav_scale(-1.0), std::invalid_argument);
+  EXPECT_THROW(v->set_nav_scale(std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 0.05) << "a refused scale changes nothing";
+
+  entity_spec s;
+  s.archetype = "humvee";
+  s.plant = "kinematic";
+  s.controller = "nav@1";
+  s.placed = true;
+  s.x = 0.0;
+  s.y = -25.0;
+  s.yaw = 1.5707963267948966; // facing +y, toward its goal
+  std::string why;
+  const std::uint64_t id = v->spawn(s, &why);
+  ASSERT_NE(id, 0u) << why;
+  // Drive it from its start to (0, 15), 40 m ahead: how long it took (s), its top speed (m/s).
+  struct drive {
+    double seconds = -1.0, top = 0.0, start_y = 0.0;
+  };
+  const auto drive_to_goal = [&] {
+    drive out;
+    for (int i = 0; i < 50 && !of(id).placed; ++i)
+      tick();
+    EXPECT_TRUE(of(id).placed);
+    out.start_y = of(id).y;
+    EXPECT_TRUE(v->set_goal(id, 0.0, 15.0));
+    for (int k = 1; k <= 600; ++k) { // 35 s
+      tick();
+      const entity_info e = of(id);
+      out.top = std::max(out.top, std::fabs(e.speed));
+      if (e.reached) {
+        out.seconds = k * cvc::kSimTick; // s: a tick() is one
+        break;
+      }
+    }
+    return out;
+  };
+
+  const drive at_05 = drive_to_goal();
+  const navigator_params n05 = v->navigator();
+  ASSERT_TRUE(n05.ready);
+  EXPECT_DOUBLE_EQ(n05.scale, 0.05);
+  const double reach05 = of(id).reach;
+
+  // GRL-SNAM's policy's frame: the navigators are made again in it, at once.
+  v->set_nav_scale(1.0 / 300.0);
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 1.0 / 300.0);
+  const navigator_params n300 = v->navigator();
+  ASSERT_TRUE(n300.ready);
+  EXPECT_DOUBLE_EQ(n300.scale, 1.0 / 300.0);
+  // The same navigator in metres: its reach, and its vehicle (normalized units over the scale).
+  EXPECT_NEAR(n300.reach, n05.reach, 1e-4);
+  EXPECT_NEAR(n300.vmax / n300.scale, n05.vmax / n05.scale, 1e-3);
+  EXPECT_NEAR(n300.rr / n300.scale, n05.rr / n05.scale, 1e-4);
+  EXPECT_NEAR(n300.L / n300.scale, n05.L / n05.scale, 1e-4);
+  EXPECT_NEAR(n300.a_max / n300.scale, n05.a_max / n05.scale, 1e-3);
+  EXPECT_NEAR(n300.vmax / n05.vmax, 1.0 / 15.0, 1e-5)
+      << "in nav's own units the vehicle is 15 times smaller";
+  // The navigator itself is in the frame: the settings it seeds under <prefix>.nav are in metres,
+  // converted with its own config's scale (sim_world::pull), so they read as at 0.05.
+  v->set_nav_keys(true, "probe");
+  v->pull_nav_keys();
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.reach_tol")), n05.reach, 1e-3);
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.vehicle.vmax")), n05.vmax / n05.scale, 1e-2);
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.vehicle.wheelbase")), n05.L / n05.scale, 1e-3);
+  v->set_nav_keys(false);
+
+  const drive at_300 = drive_to_goal();
+  EXPECT_NEAR(at_300.start_y, at_05.start_y, 0.5) << "it went back to its start";
+  EXPECT_NEAR(of(id).reach, reach05, 1e-6);
+  std::printf("  nav scale: 0.05 reached its goal 40 m off in %.2f s (top %.1f m/s); 1/300 in %.2f "
+              "s (top %.1f m/s)\n",
+              at_05.seconds, at_05.top, at_300.seconds, at_300.top);
+  ASSERT_GT(at_05.seconds, 0.0) << "at 0.05 it got there";
+  ASSERT_GT(at_300.seconds, 0.0) << "at 1/300 it got there too";
+  const double vmax = n05.vmax / n05.scale + 0.5;
+  EXPECT_LE(at_05.top, vmax);
+  EXPECT_LE(at_300.top, vmax) << "no faster in metres: its envelope is the same";
+  EXPECT_GT(at_300.top, 2.0) << "and it drove";
+  // Made the same way, it would drive the same; a frame off by 15 would not (the drive's bicycle
+  // integrates in nav's units, the plant places it in metres).
+  EXPECT_NEAR(at_300.seconds, at_05.seconds, 0.5 * at_05.seconds);
+
+  // A saved state is the navigators' in their frame: it restores only at that scale.
+  const WorldVehicles::saved_state saved = v->save_state();
+  ASSERT_TRUE(saved);
+  v->set_nav_scale(0.05);
+  try {
+    v->restore_state(saved);
+    ADD_FAILURE() << "restored at another scale";
+  } catch (const std::runtime_error &ex) {
+    EXPECT_NE(std::string(ex.what()).find("units per metre"), std::string::npos) << ex.what();
+  }
+}
+
+// A vehicle far from its goal gets there and parks at any nav scale: the carrot FSM judges its
+// progress in metres. At 1/300 a Humvee covers 0.08 normalized units a second, so the FSM's
+// 0.15 units in 40 ticks (45 m there) took it for stalled about 110 ticks in; it followed a wall
+// that was not there and circled its goal ~40 m out. set_goal tracks the vehicle
+// (sim_world::retarget), the branch that test is in. A 40 m drive arrives before it trips.
+TEST(AriadneWorldVehicles, AVehicleFarFromItsGoalParksThereAtAnyNavScale) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("nav_scale_far", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  v->set_wander(false);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto of = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  entity_spec s;
+  s.archetype = "humvee";
+  s.plant = "kinematic";
+  s.controller = "nav@1";
+  s.placed = true;
+  s.x = 0.0;
+  s.y = -50.0;
+  s.yaw = 1.5707963267948966; // facing +y, toward its goal
+  std::string why;
+  const std::uint64_t id = v->spawn(s, &why);
+  ASSERT_NE(id, 0u) << why;
+  const double gx = 0.0, gy = 45.0; // 95 m ahead
+  std::vector<double> seconds;
+  for (const double scale : {0.05, 0.01, 1.0 / 300.0}) {
+    v->set_nav_scale(scale); // a new scale sends it back to its start
+    for (int i = 0; i < 50 && !of(id).placed; ++i)
+      tick();
+    ASSERT_TRUE(of(id).placed);
+    ASSERT_TRUE(v->set_goal(id, gx, gy));
+    double closest = 1e9, t = -1.0;
+    for (int k = 1; k <= 900; ++k) { // 52 s
+      tick();
+      const entity_info e = of(id);
+      closest = std::min(closest, std::hypot(e.x - gx, e.y - gy));
+      if (e.reached && t < 0.0)
+        t = k * cvc::kSimTick;
+    }
+    const entity_info e = of(id);
+    const double off = std::hypot(e.x - gx, e.y - gy);
+    std::printf("  nav scale %.5f: 95 m in %.2f s, closest %.1f m, parked %.1f m off at %.2f m/s\n",
+                scale, t, closest, off, e.speed);
+    EXPECT_GT(t, 0.0) << "at nav scale " << scale << " it got there (closest " << closest << " m)";
+    EXPECT_LT(off, 5.0) << "at nav scale " << scale << " it parked at its goal";
+    EXPECT_LT(std::fabs(e.speed), 0.5) << "at nav scale " << scale;
+    seconds.push_back(t);
+  }
+  // The same drive in metres, whatever frame it plans in.
+  EXPECT_NEAR(seconds[2], seconds[0], 0.5 * seconds[0]);
 }

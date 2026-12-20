@@ -1,0 +1,138 @@
+# Two members of a call send each other a mic and a camera on a call link (ARIADNE_CALLS.md §3.1,
+# §3.2, CR2b), through the call components (§5, CR4): the ctest arisrv_calls_arigl runs it twice at
+# once with `arigl snapshot`, through src/arisrv/tests/calls_e2e.py --arigl, against stock arisrv
+# with --call-keys. Each has a call token naming its own device's key for the URL it dials. One
+# dials gRPC and is in arigl's conference mode on the relay's main room as well; the other dials
+# the WebSocket.
+#
+# Each joins with components/call.ari's (call-join "call" URL TOKEN OPTS), passing TX.WTF's test
+# key set and issuer (--keys, --issuer), and steps it with (call-step "call"), its call_window
+# drawn meanwhile. The component captures a 440 Hz tone as the mic and the synthetic camera
+# (calls_e2e.py sets CVC_ARIADNE_SYNTHETIC_CAM) once the relay has joined it into the call's room.
+# It finds the other among the window's tiles by the name in its verified token, and waits for the
+# other's media on the link:
+#   camera  relays.<H>.media.<pid>.camera holds the stream made for the peer's camera, and the
+#           peer's tile shows it
+#   mic     relays.<H>.media.<pid>.jb.buffered has held some of the peer's voice
+# The media is end-to-end encrypted (§4, CR3): each checks the other's token and hello, and takes
+# its camera and voice only once opened under the other's key (call.e2ee is "on").
+# With --third yes it then waits for a third member to join and leave, and prints the safety code
+# the pair has after (calls_e2e.py checks both print the same one, and that it differs from the
+# code with three).
+# Each prints "call_media_arigl <name>: ok, camera and mic from <peer>", goes on sending for
+# --linger seconds (20) (with --third yes, once the third member has come and gone), hangs up with
+# (call-leave "call") and quits 0. Without the other's media (and the third member's coming and
+# going) by --budget seconds from its load (200), it quits 1, saying what it lacked and how many
+# frames it drew. Both are seconds, not frames: snapshot asks for 20 frames a second, but a slow
+# host draws far fewer (macOS CI's runners draw the conference member's room about once a second),
+# and calls_e2e.py stops a member still running at 240 s. The linger leaves a member that slow time
+# to see the other's media: it takes them in on the link only once it sends there (receiving is
+# opt-in), and needs a few frames after that.
+meta: { name: audio and video on a call link, min_libcvc: 4.0.16 }
+requires: [relay-open, relay-close, room-roster, stream-open, stream-close, stream-capture-audio,
+           stream-capture-camera, stream-set-muted, stream_view,
+           {name: audio-tone, optional: true},
+           {name: audio-tone-stop, optional: true}]
+import: cvc://components/call.ari
+
+args:
+  url: { type: string, default: "", help: "the relay's URL" }
+  token: { type: string, default: "", help: "this member's call token" }
+  name: { type: string, default: "", help: "its token's name" }
+  peer: { type: string, default: "", help: "the other member's token's name" }
+  keys: { type: string, default: "", help: "TX.WTF's call keys (its GET /calls/keys), JSON" }
+  issuer: { type: string, default: "", help: "TX.WTF's base URL" }
+  third: { type: string, default: "no", help: "yes: wait for a third member to come and go" }
+  budget: { type: int, default: 200, help: "seconds from the load to have the other's media" }
+  linger: { type: int, default: 20, help: "seconds it goes on sending once it has them" }
+
+windows:
+  - include: call_window
+
+functions: |
+  (defun t-say (s) (print (str-concat "call_media_arigl " (state-get "args.name") ": " s)))
+  (defun t-phase (p) (state-set "t.phase" p))
+  (defun t-link (leaf) (str-concat "relays." (state-get "call.h") "." leaf))
+  (defun t-has (key) (and (state-exists key) (not (= (state-get key) ""))))
+  ; the peer's tile: its index among the call's tiles, by the name in its verified token (-1 none)
+  (defun t-tile (name)
+    (set found -1)
+    (for i (range 0 (if (state-exists "call.n") (int (state-get "call.n")) 0))
+      (if (= (state-get (str-concat "call.tile." (str i) ".name")) name) (set found i) #f))
+    found)
+  (defun t-camera () (t-has (t-link (str-concat "media." (state-get "t.peer") ".camera"))))
+  (defun t-mic ()
+    (set held #f)
+    (set key (t-link (str-concat "media." (state-get "t.peer") ".jb.buffered")))
+    (if (t-has key)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
+        #f)
+    held)
+
+init: |
+  (state-set "t.frames" 0)
+  (state-set "t.peer" "")
+  (state-set "t.deadline" (+ (int (time-now)) (int (state-get "args.budget"))))
+  (t-phase "open")
+
+on_tick: |
+  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
+  (if (and (not (= (state-get "t.phase") "linger"))
+           (>= (int (time-now)) (int (state-get "t.deadline"))))
+      (begin
+        (t-say (str-concat "gave up after " (str (int (state-get "args.budget"))) " s ("
+                           (str (int (state-get "t.frames"))) " frames) at phase "
+                           (str (state-get "t.phase")) ", call " (str (state-get "call.state"))
+                           " (" (str (state-get "call.status")) "), link "
+                           (str (state-get (t-link "state"))) " " (str (state-get (t-link "error")))
+                           ", peer pid '" (str (state-get "t.peer")) "', camera "
+                           (if (t-camera) "yes" "no") ", mic " (if (t-mic) "yes" "no")
+                           ", media error '" (str (state-get "call.media_error")) "'"))
+        (quit 1)))
+  (if (= (state-get "t.phase") "open")
+      (begin
+        (call-join "call" (state-get "args.url") (state-get "args.token")
+                   (dict "media" "video" "keys" (state-get "args.keys")
+                         "issuer" (state-get "args.issuer")))
+        (t-phase "joining")))
+  (call-step "call")
+  (if (and (= (state-get "t.phase") "joining") (= (state-get "call.state") "ended"))
+      (begin
+        (t-say (str-concat "FAILED: the call ended: " (str (state-get "call.reason"))))
+        (quit 1)))
+  (if (and (= (state-get "t.phase") "joining") (= (state-get "call.state") "live"))
+      (t-phase "find"))
+  (if (= (state-get "t.phase") "find")
+      (begin
+        (set i (t-tile (state-get "args.peer")))
+        (if (>= i 0)
+            (begin
+              (state-set "t.peer" (state-get (str-concat "call.tile." (str i) ".pid")))
+              (state-set "t.tile" (str i))
+              (t-phase "wait"))
+            #f)))
+  (if (and (= (state-get "t.phase") "wait") (t-camera) (t-mic)
+           (= (state-get "call.e2ee") "on")
+           (t-has (str-concat "call.tile." (state-get "t.tile") ".cam")))
+      (begin
+        (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
+        (state-set "t.done" (int (time-now)))
+        (t-phase (if (= (state-get "args.third") "yes") "third" "linger"))))
+  ; --third yes: a third member joins (calls_e2e.cpp's `third`) and leaves. The safety code covers
+  ; three devices while it is there, and the pair's own again once it has gone.
+  (if (and (= (state-get "t.phase") "third") (= (state-get "call.code_n") "3"))
+      (state-set "t.code3" (state-get "call.code"))
+      #f)
+  (if (and (= (state-get "t.phase") "third") (state-exists "t.code3")
+           (= (state-get "call.code_n") "2"))
+      (begin
+        (t-say (str-concat "safety " (state-get "call.code")
+                           " after a third member came and went (with it "
+                           (state-get "t.code3") ")"))
+        (state-set "t.done" (int (time-now)))
+        (t-phase "linger")))
+  (if (and (= (state-get "t.phase") "linger")
+           (>= (- (int (time-now)) (int (state-get "t.done"))) (int (state-get "args.linger"))))
+      (begin
+        (call-leave "call")
+        (quit 0)))

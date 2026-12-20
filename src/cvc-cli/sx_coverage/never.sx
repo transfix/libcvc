@@ -1,0 +1,4 @@
+; Never run by cvc_coverage_test.cpp: in the report at 0 %.
+(defun never (x)
+  (if x 1 2))
+(never t)

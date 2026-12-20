@@ -1,0 +1,15 @@
+# call_window_5.ari — golden: components/call.ari's call window (ARIADNE_CALLS.md §5, CR4) with a
+# call of 5: five, in a 3x2 grid: Cy a guest, Eli not verified (its reason, never a name), and the
+# safety code shown, with its devices. The relay and the media are data/call_fakes.ari's.
+
+meta: { name: "golden call window, 5 members", min_libcvc: 4.0.16 }
+
+import: [cvc://components/call.ari, data/call_fakes.ari]
+
+windows:
+  - include: call_window
+
+on_tick: |
+  (golden-call 5 "audio")
+  (if (state-exists "golden.opened") #f
+      (begin (state-set "golden.opened" "1") (call-code-toggle "call")))

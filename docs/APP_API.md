@@ -998,23 +998,39 @@ says which host and lane runs on which scheduler, and
   pycvc's `Exec`s and every `exec_group` built on the app share. Made at the first call to it, to
   `exec_scheduler()`, to `exec_pool()` asking for threads, or by building an `exec_group` on the
   app, which fixes its mode from `state_exec.locks.threading`.
-- `exec_pool()` and `exec_pool(const pool_options &)` (`<cvc/core/exec_pool.h>`): the app's one
-  pool of execution groups, which pumps `exec_group`s fork-join on persistent workers and the
-  calling thread (Ariadne's frame groups from Stage 1b, pycvc's `ExecPool`, a host's own groups),
-  or, for the groups a host attaches, continuously ([below](#continuous-mode)).
-  It is built at the first call, under its own mutex: from the `pool_options` that call gives, else
-  from the tree's `state_exec.threads` (a whole number or `auto`; the `CVC_EXEC_THREADS`
-  environment variable overrides it), `state_exec.cpu_set` (`performance` or `all`) and
-  `state_exec.deterministic`. Options apply only when the call builds the pool: once it is built, a
-  call keeps it, and one giving different options logs that they were not applied. An
-  `exec_pool(opts)` asking for threads above 0 before anything has made `lock_manager()` makes the
-  manager shared, for this app only. Workers pump only over a shared manager: if the manager is
-  already single (building an `exec_group` on the app makes it, in a C++ host without
-  `state_exec.threads`, and logs so once), the pool is built with 0 threads and a log line says
-  why; and every pool pumps a group on a single manager on its calling thread only. With 0
-  threads, or in a build without threads, every pump runs on the calling thread. The pool's clamps
-  (`hardware_concurrency() - 1`, the affinity mask) and any worker that failed to start are logged
-  once.
+- `exec_pool()` and `exec_pool(const pool_options &)` (`<cvc/core/exec_pool.h>`): the app's one pool
+  of execution groups, which pumps `exec_group`s fork-join on persistent workers and the calling
+  thread (Ariadne's frame groups from Stage 1b, pycvc's `ExecPool`, a host's own groups), or, for
+  the groups a host attaches, continuously ([below](#continuous-mode)). It is built at the first
+  call, under its own mutex: from the `pool_options` that call gives, else from the tree's
+  `state_exec.threads` (a whole number or `auto`; the `CVC_EXEC_THREADS` environment variable
+  overrides it), `state_exec.cpu_set` (`performance` or `all`), `state_exec.deterministic`, and,
+  since threaded execution's S2c, `state_exec.groups.priority_weights` and `state_exec.worker_class`
+  (below). Only `exec_pool()` reads the tree: `exec_pool(opts)`, and pycvc's `ExecPool(threads=N)`,
+  take their options as given, with none of the tree's keys merged in. Options apply only when the
+  call builds the pool: once it is built, a call keeps it, and one giving different options
+  (`threads`, `placement`, `deterministic`, `inline_below`, `priority_weights` or `worker_class`)
+  logs that they were not applied. An `exec_pool(opts)` asking for threads above 0 before anything
+  has made `lock_manager()` makes the manager shared, for this app only. Workers pump only over a
+  shared manager: if the manager is already single (building an `exec_group` on the app makes it, in
+  a C++ host without `state_exec.threads`, and logs so once), the pool is built with 0 threads and a
+  log line says why; and every pool pumps a group on a single manager on its calling thread only.
+  With 0 threads, or in a build without threads, every pump runs on the calling thread. The pool's
+  clamps (`hardware_concurrency() - 1`, the affinity mask) and any worker that failed to start are
+  logged once.
+  - `pool_options::priority_weights` (`state_exec.groups.priority_weights`: `true`, `1`, `on`,
+    `yes`, or `false`, `0`, `off`, `no`; anything else is logged and `false` used; off by default):
+    under a priority policy a pump advances its group's virtual time by its seconds times 1024 over
+    the weight of the group's best runnable priority (Linux's nice weights: 1024 at 0, 110 at 10,
+    9548 at -10), so a group with better work gets the larger share of the workers, and a threaded
+    `pump_all` breaks its ties by the better best runnable priority. Round-robin groups keep 1024.
+    The default stays off until the `prio.groups_weighted` bench gate passes on a quiet machine
+    ([STATE_EXEC_BENCH.md](STATE_EXEC_BENCH.md)).
+  - `pool_options::worker_class` (`state_exec.worker_class`: `background`, `utility` or `normal`;
+    anything else is logged and `normal` used): the thread class
+    ([THREAD_POOL.md](THREAD_POOL.md), "Thread Classes") each worker applies once as it starts,
+    after the process class. The calling thread keeps its own. With a class other than `normal`
+    the build logs once that the workers run at it, or on how many of them the OS refused it.
 - `exec_pool_probe()`: the pool if it has been built, else null. It never builds it.
 - `exec_scheduler_probe()`: group 0 if it has been built, else null. It never builds it (a host
   that drains group 0 only once it exists, as pycvc's `ExecPool.run_all` does).

@@ -27,12 +27,19 @@
 //
 // The inputs (a tiny building library and a tiny DEM) are committed beside the goldens and made
 // by tests/data/world_identity_inputs.py. The theme's model assets are catalog entries made here,
-// with no files: placing them reads only their bounds. A build with no model loader (no Assimp:
-// the single-threaded wasm build) cannot read the building library; it checks every other case
-// and says which it left out.
+// with no files: placing them reads only their bounds. The themed case's spec names them as inputs
+// (theme_asset_inputs, WORLD_IDENTITY.md F8), as every host's spec of a themed world does. A build
+// with no model loader (no Assimp: the single-threaded wasm build) cannot read the building
+// library; it checks every other case and says which it left out.
+//
+// It also checks libcvc's own families (world_family_golden.h, NAV_RUN_COLLECTIONS.md section
+// 6.1): each name's id, its file's bytes and some members' ids, so every host is shown to carry the
+// same families.
 //
 // A plain main(), not googletest: googletest has no wasm build. Exit codes: 0 when every case it
 // can check matches, 1 on a mismatch or a bad file, 2 on a usage error.
+
+#include "world_family_golden.h"
 
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -40,12 +47,15 @@
 #include <cstdio>
 #include <cstring>
 #include <cvc/core/app.h>
+#include <cvc/state/state_blob_store.h> // sha256_hex
 #include <cvc/world/generated_world.h>
 #include <cvc/world/model_assets.h>
+#include <cvc/world/world_family.h>
 #include <cvc/world/world_spec.h>
 #include <exception>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -185,8 +195,8 @@ void add_theme_assets(cvc::app &app) {
   }
 }
 
-world_spec spec_of(const golden_case &c, const std::string &dir) {
-  std::map<std::string, world_input> inputs;
+world_spec spec_of(cvc::app &app, const golden_case &c, const std::string &dir) {
+  std::map<std::string, world_input> inputs = theme_asset_inputs(app, c.p.theme);
   if (c.library)
     inputs[world_input_building_library] = file_input(dir + "/" + kLibrary);
   return world_spec_of(c.p, inputs);
@@ -231,7 +241,7 @@ int record(const std::string &path) {
     if (c.library && !kReadsModels)
       throw std::runtime_error("recording needs a build that reads glb (Assimp): case " + c.name);
     const auto t0 = std::chrono::steady_clock::now();
-    const world_spec s = spec_of(c, dir);
+    const world_spec s = spec_of(app, c, dir);
     const generated_world w = generate_world(app, s);
     const world_digest_result d = world_digest(w);
     // What the world holds, so a reader sees each case makes what its name says (and a case
@@ -265,6 +275,37 @@ int record(const std::string &path) {
     throw std::runtime_error("cannot write " + path);
   std::printf("wrote %s\n", path.c_str());
   return 0;
+}
+
+// libcvc's own families: how many differ from world_family_golden.h.
+int check_families() {
+  const std::vector<std::string> names = world_family_names();
+  const std::vector<golden::golden_family> pinned = golden::families();
+  int failed = 0;
+  if (names.size() != pinned.size()) {
+    std::printf("FAIL families: %zu shipped, %zu pinned\n", names.size(), pinned.size());
+    ++failed;
+  }
+  for (const golden::golden_family &g : pinned) {
+    std::string why;
+    try {
+      const std::optional<std::string> text = world_family_text(g.name);
+      const world_family f = world_family_named(g.name);
+      if (!text || cvc::sha256_hex(reinterpret_cast<const unsigned char *>(text->data()),
+                                   text->size()) != g.file_sha256)
+        why = "its file's bytes";
+      else if (f.id() != g.id)
+        why = "id " + f.id();
+      for (const auto &[i, id] : g.members)
+        if (why.empty() && f.member_id(i) != id)
+          why = "member " + std::to_string(i) + " " + f.member_id(i);
+    } catch (const std::exception &e) {
+      why = e.what();
+    }
+    std::printf("%s family %-16s %s\n", why.empty() ? "ok  " : "FAIL", g.name, why.c_str());
+    failed += why.empty() ? 0 : 1;
+  }
+  return failed;
 }
 
 int check(const std::string &path) {
@@ -303,7 +344,7 @@ int check(const std::string &path) {
       continue;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const world_spec s = spec_of(c, dir);
+    const world_spec s = spec_of(app, c, dir);
     ++checked;
     bool ok = true;
     if (world_spec_canonical(s) != r.get<std::string>("spec")) {
@@ -336,7 +377,8 @@ int check(const std::string &path) {
                 n.c_str());
   std::printf("%d of %d cases checked, %d failed, %zu skipped (generated_world version %d)\n",
               checked, int(recorded.size()), failed, skipped.size(), generated_world_version);
-  return failed ? 1 : 0;
+  const int families_failed = check_families();
+  return failed || families_failed ? 1 : 0;
 }
 
 } // namespace

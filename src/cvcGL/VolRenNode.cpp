@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/core/exception.h>
+#include <cvc/core/job_keys.h>
 #include <cvc/core/thread_pool.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/gl/LowMemoryPolyDataMapper.h> // newPolyDataMapper: a view's quad, as the node's own
@@ -267,17 +269,26 @@ struct VolRenNode::snapshot {
   std::vector<double> clip_key; // the scene clip planes appended to the cut planes, flat
   std::uint64_t view = 0;       // whose raycast: 0 the node's own renderer, else a view's id
   VolumeLook look;              // a view's restyling, already applied to `settings`
+  int preview = 0;              // volren.preview: 0 automatic, 1 never, else the factor
+  double slice_ms = 10.0;       // volren.slice_ms: a cooperative step's share of a frame
 };
 
 // The raycast worker: owns the raycaster (and thus its private thread pool)
-// and a single render thread with a one-slot latest-wins job queue PER
-// RENDERER (the node's own, slot 0, and each view's).  The slots take turns,
-// so a view's camera moving never replaces another renderer's job, and every
-// job shares the one raycaster: one thread pool rather than one per view, the
-// shadow maps it caches (they do not depend on the camera), and the app's
-// CUDA device cache.  On single-threaded wasm builds there is no thread —
-// run() executes inline.
+// and a one-slot latest-wins job queue PER RENDERER (the node's own, slot 0,
+// and each view's).  The slots take turns, so a view's camera moving never
+// replaces another renderer's job, and every job shares the one raycaster: one
+// thread pool rather than one per view, the shadow maps it caches (they do not
+// depend on the camera), and the app's CUDA device cache.
+//
+// A job is a cvc::volren::render_pass, marched a step at a time: by the
+// worker's render thread where there are threads (march()), else by the owner
+// thread from tick(), about a slice of each frame (drive()).  Either way a pass
+// with a preview shows it as soon as it has run and its fill-in as it goes,
+// and gives way to a newer job of its renderer once the preview is showing.
 struct VolRenNode::worker {
+  using clock = std::chrono::steady_clock;
+  static constexpr std::uint64_t kNone = ~0ull;
+
   explicit worker(cvc::app &ctx) : rc(ctx) {
 #if defined(__EMSCRIPTEN_PTHREADS__)
     // Bounded fan-out: demos pre-spawn a small pthread pool; an unbounded
@@ -287,7 +298,12 @@ struct VolRenNode::worker {
     rc.set_thread_pool(pool.get());
 #endif
 #if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
-    thread = std::thread([this] { loop(); });
+    // The sliced tasks' switch (cvc/core/sliced_task.h): a native build run the
+    // way single-threaded wasm runs.
+    const char *mode = std::getenv("CVC_SLICED_THREADING");
+    cooperative = mode != nullptr && std::string(mode) == "cooperative";
+    if (!cooperative)
+      thread = std::thread([this] { loop(); });
 #endif
   }
 
@@ -301,6 +317,7 @@ struct VolRenNode::worker {
     cv.notify_all();
     if (thread.joinable())
       thread.join();
+    cur.reset(); // the pass reads the raycaster: it goes first
   }
 
   // Latest camera wins, per renderer: overwrite that renderer's not-yet-started job.
@@ -336,8 +353,24 @@ struct VolRenNode::worker {
     return it != slots.end() && (it->second.has_job || it->second.in_flight);
   }
 
-  // One raycast; used directly on single-threaded wasm.
-  cvc::volren::frame run(const snapshot &snap, double &seconds) {
+  // Any renderer's job waiting or running.
+  bool any_busy() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const auto &s : slots)
+      if (s.second.has_job || s.second.in_flight)
+        return true;
+    return false;
+  }
+
+  // Whether `view`'s running pass gives way to a newer job of its (its preview is showing, and
+  // the rest of its fill-in would be for a camera that has moved on).
+  bool yields(std::uint64_t view) const {
+    return running_view.load(std::memory_order_acquire) == view &&
+           yielding.load(std::memory_order_acquire);
+  }
+
+  // Re-register `snap`'s volumes and settings and begin its pass.
+  std::unique_ptr<cvc::volren::render_pass> begin(const snapshot &snap) {
     rc.clear_volumes();
     for (std::size_t i = 0; i < snap.volumes.size(); ++i) {
       cvc::volren::volume_settings vs;
@@ -359,49 +392,122 @@ struct VolRenNode::worker {
     // Alpha carries all compositing; the scene provides the background.
     rc.settings().background = {0.f, 0.f, 0.f};
     rc.view() = snap.cam;
-
-    const auto start = std::chrono::steady_clock::now();
-    cvc::volren::frame f = rc.render();
-    seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    used_backend = static_cast<int>(rc.backend_used());
-    return f;
+    cvc::volren::pass_options opt;
+    opt.preview = preview_for(snap);
+    std::unique_ptr<cvc::volren::render_pass> pass = rc.begin_render(opt);
+    used_backend = static_cast<int>(pass->backend_used());
+    progress.store(0.0, std::memory_order_relaxed);
+    phase.store(pass->phase(), std::memory_order_relaxed);
+    return pass;
   }
 
-  cvc::volren::raycaster rc;
-  std::atomic<int> used_backend{0}; // backend ordinal of the last completed render
-  std::unique_ptr<cvc::thread_pool> pool;
-  std::thread thread;
-  mutable std::mutex mutex;
-  std::condition_variable cv;
-  // One renderer's job queue: its latest job not yet started, and whether one is running.
-  struct slot {
-    snapshot job;
-    bool has_job = false;
-    bool in_flight = false;
-    bool dropped = false; // its view went while a job of its was running
-  };
-  std::map<std::uint64_t, slot> slots; // by renderer: 0 the node's own, else a view's id
-  std::uint64_t last_served = 0;
-  bool stopping = false;
-  // Armed by the owner thread (invalidateVolumeData), consumed by whichever
-  // thread runs the raycast; never touches the raycaster off-thread.  The
-  // raycaster is shared, so one consumption serves every renderer.
-  std::atomic<bool> invalidate_pending{false};
+  // The preview for `snap`'s pass: its own setting, else one aimed at about a slice (cooperative)
+  // or 30 ms (threaded) by the measured cost of the last passes, and none for a pass expected to
+  // take less than three times that.
+  int preview_for(const snapshot &snap) const {
+    if (snap.preview >= 1)
+      return std::min(snap.preview, 32);
+    const double cost = pixel_seconds.load(std::memory_order_relaxed);
+    if (!(cost > 0.0))
+      return cooperative ? 8 : 1; // nothing measured yet: a page with one thread is likely slow
+    const double target = cooperative ? std::max(snap.slice_ms, 1.0) * 1e-3 : 0.030;
+    const double whole = double(snap.cam.width) * double(snap.cam.height) * cost;
+    if (whole < 3.0 * target)
+      return 1;
+    return std::clamp(int(std::ceil(std::sqrt(whole / target))), 2, 32);
+  }
 
-  // Set by the node; called from the worker thread with the finished frame.
-  std::function<void(cvc::volren::frame, snapshot, double)> on_frame;
+  // A pass ended: what a pixel cost it (wall time of its steps over its pixels), averaged in.
+  void learn(const cvc::volren::render_pass &pass, double step_seconds) {
+    const std::size_t n = pass.pixels_marched();
+    if (n < 256 || !(step_seconds > 0.0))
+      return;
+    const double c = step_seconds / double(n);
+    const double old = pixel_seconds.load(std::memory_order_relaxed);
+    pixel_seconds.store(old > 0.0 ? 0.5 * (old + c) : c, std::memory_order_relaxed);
+  }
 
-  // The next slot to serve, under the lock: the first one after the last served that has a job,
-  // wrapping around, so every renderer gets its turn however often another one submits.
-  std::map<std::uint64_t, slot>::iterator next_slot() {
-    auto from = slots.upper_bound(last_served);
-    for (auto it = from; it != slots.end(); ++it)
-      if (it->second.has_job)
-        return it;
-    for (auto it = slots.begin(); it != from; ++it)
-      if (it->second.has_job)
-        return it;
-    return slots.end();
+  void note(const cvc::volren::render_pass &pass) {
+    progress.store(pass.progress(), std::memory_order_relaxed);
+    phase.store(pass.phase(), std::memory_order_relaxed);
+    yielding.store(pass.preview_factor() > 1 && pass.preview_shown(), std::memory_order_release);
+  }
+
+  // A newer job of `view`'s is waiting.
+  bool newer(std::uint64_t view) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = slots.find(view);
+    return it != slots.end() && it->second.has_job;
+  }
+
+  // `view`'s job ended: its slot is free again (and goes, if its view went meanwhile).
+  void release(std::uint64_t view) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = slots.find(view);
+    if (it != slots.end()) {
+      it->second.in_flight = false;
+      if (it->second.dropped && !it->second.has_job)
+        slots.erase(it);
+    }
+  }
+
+  static double seconds(clock::duration d) { return std::chrono::duration<double>(d).count(); }
+
+  // A copy of a pass's frame so far that outlives its next step (the render thread writes on).
+  static cvc::volren::frame copy_of(const cvc::volren::frame &f) {
+    cvc::volren::frame c;
+    c.color = cvc::image(f.color.width(), f.color.height(), cvc::image::pixel_format::RGBA,
+                         cvc::image::data_type::u8);
+    std::memcpy(c.color.data(), f.color.data(), f.color.size_bytes());
+    c.depth = cvc::image(f.depth.width(), f.depth.height(), cvc::image::pixel_format::GRAY,
+                         cvc::image::data_type::f32);
+    std::memcpy(c.depth.data(), f.depth.data(), f.depth.size_bytes());
+    return c;
+  }
+
+  // Threaded: one job from its pass's start to its end, on the render thread. A step fans tiles
+  // out to the raycaster's pool, as many as render() fanned out at once.
+  void march(const snapshot &snap, std::uint64_t view) {
+    const auto start = clock::now();
+    std::unique_ptr<cvc::volren::render_pass> pass = begin(snap);
+    running_view.store(view, std::memory_order_release);
+    const std::size_t tile = std::size_t(cvc::volren::defaults::tile_size);
+    const std::size_t budget =
+        std::size_t(std::max(1u, std::thread::hardware_concurrency())) * 4 * tile * tile;
+    double step_s = 0.0;
+    std::uint64_t shown = 0;
+    clock::time_point last = start;
+    for (;;) {
+      const auto s0 = clock::now();
+      const bool fin = pass->step(budget);
+      const auto s1 = clock::now();
+      step_s += seconds(s1 - s0);
+      note(*pass);
+      if (fin)
+        break;
+      const bool previewed = pass->preview_factor() > 1 && pass->preview_shown();
+      bool stop;
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        stop = stopping;
+      }
+      if (stop || (previewed && newer(view))) {
+        pass->cancel();
+        continue;
+      }
+      // The picture so far: the preview at once, then its fill-in at most ten times a second.
+      if (previewed && on_frame && pass->revision() != shown &&
+          (shown == 0 || s1 - last >= std::chrono::milliseconds(100))) {
+        shown = pass->revision();
+        last = s1;
+        on_frame(copy_of(pass->image()), snap, 0.0, false);
+      }
+    }
+    running_view.store(kNone, std::memory_order_release);
+    yielding.store(false, std::memory_order_release);
+    learn(*pass, step_s);
+    if (!pass->cancelled() && !pass->failed() && on_frame)
+      on_frame(pass->take(), snap, seconds(clock::now() - start), true);
   }
 
   void loop() {
@@ -420,30 +526,155 @@ struct VolRenNode::worker {
         view = it->first;
         last_served = view;
       }
-      double seconds = 0.0;
       try {
-        cvc::volren::frame f = run(snap, seconds);
-        if (on_frame)
-          on_frame(std::move(f), std::move(snap), seconds);
+        march(snap, view);
       } catch (...) {
         // A raycast failure (e.g. a setting made degenerate mid-flight) drops
         // the frame; the node keeps showing the previous one.
         //
         // The catch-all is REQUIRED, not lazy: cvc::volren_error comes from
         // CVC_DEF_EXCEPTION, and cvc::exception derives from boost::exception
-        // ALONE -- it is not a std::exception. Every throw out of
-        // raycaster::render() is one, so `catch (const std::exception &)` here
-        // caught nothing and let the exception escape the worker's
-        // std::thread, which is an immediate std::terminate().
+        // ALONE -- it is not a std::exception. begin_render() throws one, so
+        // `catch (const std::exception &)` here would catch nothing and let the
+        // exception escape the worker's std::thread, which is an immediate
+        // std::terminate().
+        running_view.store(kNone, std::memory_order_release);
+        yielding.store(false, std::memory_order_release);
       }
+      release(view);
+    }
+  }
+
+  // Cooperative: march the jobs on the calling (owner) thread for about `slice` seconds, landing
+  // each finished frame through `land`, and the running pass's picture so far once it has a
+  // preview to show. The pass keeps the deadline itself (render_pass::step_until): a ray that hits
+  // costs a hundred times one that misses, so a budget in pixels sized by the last step overruns
+  // the slice as soon as the march reaches the volume.
+  using land_fn =
+      std::function<void(const cvc::volren::frame &, const snapshot &, double seconds, bool final)>;
+  void drive(double slice, const land_fn &land) {
+    const auto deadline = clock::now() + std::chrono::duration_cast<clock::duration>(
+                                             std::chrono::duration<double>(slice));
+    while (clock::now() < deadline) {
+      if (!cur) {
+        if (!start_next())
+          break;
+        if (!cur)
+          continue; // that job could not begin; the next one may
+      }
+      const auto s0 = clock::now();
+      bool fin = cur->pass->step_until(deadline);
+      cur->step_s += seconds(clock::now() - s0);
+      note(*cur->pass);
+      if (!fin && yielding.load(std::memory_order_relaxed) && newer(cur->view)) {
+        cur->pass->cancel();
+        fin = cur->pass->step(1);
+      }
+      if (fin)
+        end_current(land);
+    }
+    if (cur && cur->pass->preview_factor() > 1 && cur->pass->preview_shown() &&
+        cur->pass->revision() != cur->shown) {
+      cur->shown = cur->pass->revision();
+      land(cur->pass->image(), cur->snap, 0.0, false);
+    }
+  }
+
+  struct current {
+    std::unique_ptr<cvc::volren::render_pass> pass;
+    snapshot snap;
+    std::uint64_t view = 0;
+    clock::time_point start;
+    double step_s = 0.0;
+    std::uint64_t shown = 0; // the revision last landed
+  };
+
+  // Cooperative: take the next job, if any, and begin its pass; false when none is waiting.
+  bool start_next() {
+    auto c = std::make_unique<current>();
+    {
       std::lock_guard<std::mutex> lock(mutex);
-      auto it = slots.find(view);
-      if (it != slots.end()) {
-        it->second.in_flight = false;
-        if (it->second.dropped && !it->second.has_job)
-          slots.erase(it);
+      auto it = next_slot();
+      if (it == slots.end())
+        return false;
+      c->snap = std::move(it->second.job);
+      it->second.has_job = false;
+      it->second.in_flight = true;
+      c->view = it->first;
+      last_served = c->view;
+    }
+    c->start = clock::now();
+    try {
+      c->pass = begin(c->snap);
+    } catch (...) {
+      // Catch-all: cvc::volren_error is not a std::exception (see loop()).
+      release(c->view);
+      return true;
+    }
+    running_view.store(c->view, std::memory_order_release);
+    cur = std::move(c);
+    return true;
+  }
+
+  void end_current(const land_fn &land) {
+    std::unique_ptr<current> c = std::move(cur);
+    running_view.store(kNone, std::memory_order_release);
+    yielding.store(false, std::memory_order_release);
+    learn(*c->pass, c->step_s);
+    if (!c->pass->cancelled() && !c->pass->failed()) {
+      try {
+        const cvc::volren::frame f = c->pass->take();
+        land(f, c->snap, seconds(clock::now() - c->start), true);
+      } catch (...) {
       }
     }
+    release(c->view);
+  }
+
+  cvc::volren::raycaster rc;
+  std::atomic<int> used_backend{0}; // backend ordinal of the last begun pass
+  std::unique_ptr<cvc::thread_pool> pool;
+  bool cooperative = true; // no render thread: the owner thread drives the passes
+  std::thread thread;
+  mutable std::mutex mutex;
+  std::condition_variable cv;
+  // One renderer's job queue: its latest job not yet started, and whether one is running.
+  struct slot {
+    snapshot job;
+    bool has_job = false;
+    bool in_flight = false;
+    bool dropped = false; // its view went while a job of its was running
+  };
+  std::map<std::uint64_t, slot> slots; // by renderer: 0 the node's own, else a view's id
+  std::uint64_t last_served = 0;
+  bool stopping = false;
+  // Armed by the owner thread (invalidateVolumeData), consumed by whichever
+  // thread begins a pass; never touches the raycaster off-thread.  The
+  // raycaster is shared, so one consumption serves every renderer.
+  std::atomic<bool> invalidate_pending{false};
+  // The running pass, for the owner thread's job keys and launch policy.
+  std::atomic<double> progress{0.0};
+  std::atomic<const char *> phase{nullptr};
+  std::atomic<std::uint64_t> running_view{kNone};
+  std::atomic<bool> yielding{false};
+  std::atomic<double> pixel_seconds{0.0}; // measured wall time per pixel, 0 before any
+  std::unique_ptr<current> cur;           // cooperative: the pass being driven
+
+  // Set by the node; called from the render thread with a pass's picture: the finished frame
+  // (final) or a copy of its frame so far.
+  std::function<void(cvc::volren::frame, snapshot, double, bool)> on_frame;
+
+  // The next slot to serve, under the lock: the first one after the last served that has a job,
+  // wrapping around, so every renderer gets its turn however often another one submits.
+  std::map<std::uint64_t, slot>::iterator next_slot() {
+    auto from = slots.upper_bound(last_served);
+    for (auto it = from; it != slots.end(); ++it)
+      if (it->second.has_job)
+        return it;
+    for (auto it = slots.begin(); it != from; ++it)
+      if (it->second.has_job)
+        return it;
+    return slots.end();
   }
 };
 
@@ -482,21 +713,19 @@ VolRenNode::VolRenNode(cvc::app &ctx, const std::string &statePath, const std::s
   // a 220 ms raycast makes "a frame in flight at teardown" the normal case
   // rather than a narrow race; lighter scenes finish first and hide it.
   worker *const w = m_worker.get();
-  m_worker->on_frame = [this, w](cvc::volren::frame f, snapshot snap, double seconds) {
-    m_lastRenderSeconds.store(seconds);
-    m_backendUsed.store(w->used_backend.load());
+  m_worker->on_frame = [this, w](cvc::volren::frame f, snapshot snap, double seconds, bool final) {
+    if (final) {
+      m_lastRenderSeconds.store(seconds);
+      m_backendUsed.store(w->used_backend.load());
+    }
     // Marshal to the owner thread; weak-guarded, so a dying node drops it.
     auto shared_f = std::make_shared<cvc::volren::frame>(std::move(f));
     auto shared_s = std::make_shared<snapshot>(std::move(snap));
-    runOnMainThread([this, shared_f, shared_s] {
-      if (shared_s->view == 0)
-        applyFrame(*shared_f, *shared_s);
-      else
-        applyViewFrame(*shared_f, *shared_s);
-      if (SceneGraph *sg = getSceneGraph())
-        sg->requestRender();
-    });
+    runOnMainThread([this, shared_f, shared_s, final] { landFrame(*shared_f, *shared_s, final); });
   };
+  m_jobKeys = std::make_unique<cvc::job_keys>(cvc::state::instance(ctx), stateName("raycast"));
+  m_jobKeys->idle();
+  m_launched = std::make_unique<snapshot>();
 
   // The quad shows the raycast image as-is: unlit (ambient-only, white).
   setUseSingleColor(true);
@@ -532,6 +761,8 @@ VolRenNode::~VolRenNode() { m_worker.reset(); }
 void VolRenNode::seedOwnState() {
   getState("volren.resolution_scale").value(m_resolutionScale);
   getState("volren.continuous").value(m_continuous ? 1 : 0);
+  getState("volren.preview").value(m_preview);
+  getState("volren.slice_ms").value(m_sliceMs);
 }
 
 std::size_t VolRenNode::addVolume(const cvc::volume &vol, cvc::volren::volume_settings vs) {
@@ -775,6 +1006,16 @@ cvc::volren::backend VolRenNode::backendUsed() const {
 
 bool VolRenNode::continuous() const { return m_continuous; }
 
+void VolRenNode::setPreview(int factor) { getState("volren.preview").value(factor); }
+
+int VolRenNode::preview() const { return m_preview; }
+
+void VolRenNode::setSliceMs(double ms) { getState("volren.slice_ms").value(ms); }
+
+double VolRenNode::sliceMs() const { return m_sliceMs; }
+
+bool VolRenNode::cooperative() const { return m_worker->cooperative; }
+
 cvc::bounding_box VolRenNode::getBoundingBox() const {
   std::lock_guard<std::mutex> lock(m_configMutex);
   cvc::bounding_box out(-0.5, -0.5, -0.5, 0.5, 0.5, 0.5);
@@ -866,12 +1107,19 @@ void VolRenNode::applyTransformToVTK() {
 }
 
 void VolRenNode::handleStateChanged(const std::string &childState) {
+  // The raycast's job keys are this node's output (publishJob), nothing to act on.
+  if (childState.rfind("raycast.", 0) == 0)
+    return;
   if (childState.rfind("volren.", 0) == 0) {
-    if (childState == "volren.resolution_scale" || childState == "volren.continuous") {
+    if (childState == "volren.resolution_scale" || childState == "volren.continuous" ||
+        childState == "volren.preview" || childState == "volren.slice_ms") {
       try {
         m_resolutionScale = std::clamp(getState("volren.resolution_scale").value<double>(),
                                        MinResolutionScale, MaxResolutionScale);
         m_continuous = getState("volren.continuous").value<int>() != 0;
+        m_preview = std::clamp(getState("volren.preview").value<int>(), 0, 32);
+        const double slice = getState("volren.slice_ms").value<double>();
+        m_sliceMs = std::isfinite(slice) ? std::clamp(slice, 1.0, 100.0) : 10.0;
       } catch (...) {
         // Partially-initialised state. Catch-all because the state tree throws
         // BOTH boost::bad_lexical_cast (a std::exception) and
@@ -953,6 +1201,8 @@ bool VolRenNode::buildSnapshot(snapshot &out, vtkRenderer *ren, std::uint64_t vi
   out.camera_key = {out.cam.eye[0],   out.cam.eye[1],       out.cam.eye[2],        out.cam.focal[0],
                     out.cam.focal[1], out.cam.focal[2],     out.cam.up[0],         out.cam.up[1],
                     out.cam.up[2],    out.cam.vfov_degrees, out.cam.parallel_scale};
+  out.preview = m_preview;
+  out.slice_ms = m_sliceMs;
   return true;
 }
 
@@ -1052,7 +1302,7 @@ void VolRenNode::poseQuad(const snapshot &snap) {
   updateVertices(quad_corners(snap.cam, volume_center(snap), snap.near_z, snap.far_z));
 }
 
-void VolRenNode::applyFrame(const cvc::volren::frame &f, const snapshot &snap) {
+void VolRenNode::applyFrame(const cvc::volren::frame &f, const snapshot &snap, bool final) {
   const cvc::image &color = f.color;
   const cvc::image &depth = f.depth;
   const int w = color.width();
@@ -1124,14 +1374,16 @@ void VolRenNode::applyFrame(const cvc::volren::frame &f, const snapshot &snap) {
   m_appliedCamera = snap.camera_key;
   m_appliedW = w;
   m_appliedH = h;
-  m_framesRendered.fetch_add(1);
+  if (final)
+    m_framesRendered.fetch_add(1);
   m_frameAppliedSinceTick = true;
 }
 
 // A view's raycast landed: its picture and depth map, as applyFrame's for the node's own quad
 // (RGBA8 premultiplied, sampled linear and un-premultiplied in the shader; eye-space depth as R32F,
-// sampled nearest), in textures of its own on the view's render window.
-void VolRenNode::applyViewFrame(const cvc::volren::frame &f, const snapshot &snap) {
+// sampled nearest), in textures of its own on the view's render window. Not `final`: the picture
+// so far of a raycast still running (its preview, filling in), shown but not counted.
+void VolRenNode::applyViewFrame(const cvc::volren::frame &f, const snapshot &snap, bool final) {
   view_quad *v = nullptr;
   for (auto &q : m_views)
     if (q->id == snap.view)
@@ -1170,7 +1422,8 @@ void VolRenNode::applyViewFrame(const cvc::volren::frame &f, const snapshot &sna
   v->applied_look = snap.look;
   v->applied_w = w;
   v->applied_h = h;
-  ++v->applied;
+  if (final)
+    ++v->applied;
   v->has_frame = true;
   // Whether it shows the view's live camera is for the next viewProp to say (the camera may have
   // moved while it ran).
@@ -1179,25 +1432,41 @@ void VolRenNode::applyViewFrame(const cvc::volren::frame &f, const snapshot &sna
 }
 
 void VolRenNode::launchOrRun(const snapshot &snap) {
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-  // Single-threaded wasm: raycast synchronously at the (reduced) raster.
-  double seconds = 0.0;
-  try {
-    cvc::volren::frame f = m_worker->run(snap, seconds);
-    m_lastRenderSeconds.store(seconds);
-    if (snap.view == 0)
-      applyFrame(f, snap);
-    else
-      applyViewFrame(f, snap);
-    if (SceneGraph *sg = getSceneGraph())
-      sg->requestRender();
-  } catch (...) {
-    // Same contract as the worker thread: drop the frame, keep the last one.
-    // Catch-all because cvc::volren_error is not a std::exception.
+  if (snap.view == 0) {
+    m_launched->camera_key = snap.camera_key;
+    m_launched->cam.width = snap.cam.width;
+    m_launched->cam.height = snap.cam.height;
+    m_launched->node_world = snap.node_world;
+    m_launched->version = snap.version;
+    m_launched->clip_key = snap.clip_key;
   }
-#else
   m_worker->submit(snap);
-#endif
+}
+
+void VolRenNode::landFrame(const cvc::volren::frame &f, const snapshot &snap, bool final) {
+  if (snap.view == 0)
+    applyFrame(f, snap, final);
+  else
+    applyViewFrame(f, snap, final);
+  if (SceneGraph *sg = getSceneGraph())
+    sg->requestRender();
+}
+
+void VolRenNode::publishJob() {
+  if (!m_jobKeys)
+    return;
+  if (m_worker->any_busy()) {
+    if (!m_jobShown) {
+      m_jobShown = true;
+      m_jobKeys->started("raycasting", false); // a raycast is never stopped: it starts again
+    }
+    m_jobKeys->progress(
+        int(std::lround(m_worker->progress.load(std::memory_order_relaxed) * 100.0)),
+        m_worker->phase.load(std::memory_order_relaxed));
+  } else if (m_jobShown) {
+    m_jobShown = false;
+    m_jobKeys->finished("raycast " + std::to_string(m_appliedW) + "x" + std::to_string(m_appliedH));
+  }
 }
 
 bool VolRenNode::tick() {
@@ -1216,33 +1485,51 @@ bool VolRenNode::tick() {
   updateViewsConverged();
 
   snapshot snap;
-  if (!buildSnapshot(snap, m_renderer, 0))
-    return false;
+  if (buildSnapshot(snap, m_renderer, 0)) {
+    // Keep the billboard hugging the LIVE camera every frame, decoupled from
+    // raycast arrival, so motion never shows a skewed/edge-visible quad.
+    poseQuad(snap);
 
-  // Keep the billboard hugging the LIVE camera every frame, decoupled from
-  // raycast arrival, so motion never shows a skewed/edge-visible quad.
-  poseQuad(snap);
+    const bool camera_changed = snap.camera_key != m_appliedCamera ||
+                                snap.cam.width != m_appliedW || snap.cam.height != m_appliedH;
+    const bool matrix_changed = snap.node_world.m != m_appliedMatrix;
+    const bool settings_changed = snap.version != m_appliedVersion;
+    const bool clip_changed = snap.clip_key != m_appliedClip;
+    const bool stale = camera_changed || matrix_changed || settings_changed || clip_changed;
 
-  const bool camera_changed = snap.camera_key != m_appliedCamera || snap.cam.width != m_appliedW ||
-                              snap.cam.height != m_appliedH;
-  const bool matrix_changed = snap.node_world.m != m_appliedMatrix;
-  const bool settings_changed = snap.version != m_appliedVersion;
-  const bool clip_changed = snap.clip_key != m_appliedClip;
-  const bool stale = camera_changed || matrix_changed || settings_changed || clip_changed;
+    // Converged == what is ON SCREEN matches the live camera, transform and
+    // settings, and nothing is still cooking.  "No new frame arrived" is NOT the
+    // same thing: while a raycast is in flight tick() does not relaunch, so a
+    // slow frame looks exactly like a settled one from the outside.  Anything
+    // that waits for a finished image -- an offscreen PNG capture, a screenshot
+    // test -- must poll this, or under load it captures whatever stale frame
+    // happened to be applied first.
+    const bool busy = m_worker->busy(0);
+    m_converged.store(!stale && !busy, std::memory_order_relaxed);
 
-  // Converged == what is ON SCREEN matches the live camera, transform and
-  // settings, and nothing is still cooking.  "No new frame arrived" is NOT the
-  // same thing: while a raycast is in flight tick() deliberately does not
-  // relaunch, so a slow frame looks exactly like a settled one from the
-  // outside.  Anything that waits for a finished image -- an offscreen PNG
-  // capture, a screenshot test -- must poll this, or under load it captures
-  // whatever stale frame happened to be applied first.
-  const bool busy = m_worker->busy(0);
-  m_converged.store(!stale && !busy, std::memory_order_relaxed);
-
-  if ((m_continuous || stale) && !busy) {
-    launchOrRun(snap);
+    // While a raycast runs nothing new is launched, unless it is one whose preview is showing:
+    // the rest of its fill-in is for a camera that has moved on, so a snapshot that differs from
+    // the one last launched replaces the job waiting, and the running pass gives way to it.
+    const bool moved_on =
+        snap.camera_key != m_launched->camera_key || snap.cam.width != m_launched->cam.width ||
+        snap.cam.height != m_launched->cam.height ||
+        snap.node_world.m != m_launched->node_world.m || snap.version != m_launched->version ||
+        snap.clip_key != m_launched->clip_key;
+    if (!busy ? (m_continuous || stale) : (m_worker->yields(0) && moved_on))
+      launchOrRun(snap);
   }
+
+  // Without a render thread the passes are marched here, a slice of each frame.
+  if (m_worker->cooperative)
+    m_worker->drive(m_sliceMs * 1e-3, [this](const cvc::volren::frame &f, const snapshot &s,
+                                             double seconds, bool final) {
+      if (final) {
+        m_lastRenderSeconds.store(seconds);
+        m_backendUsed.store(m_worker->used_backend.load());
+      }
+      landFrame(f, s, final);
+    });
+  publishJob();
   return m_frameAppliedSinceTick;
 }
 
@@ -1344,7 +1631,7 @@ vtkActor *VolRenNode::viewProp(vtkRenderer *view, const VolumeLook *look) {
   bool busy = m_worker->busy(v->id);
   if (shown && (m_continuous || !on_screen()) && !busy) {
     ++v->launched;
-    launchOrRun(snap); // on single-threaded wasm, applied by the time it returns
+    launchOrRun(snap); // marched on the render thread, or by tick() without one
     busy = m_worker->busy(v->id);
   }
   // A hidden view shows nothing, so only a raycast still running keeps it from converging.

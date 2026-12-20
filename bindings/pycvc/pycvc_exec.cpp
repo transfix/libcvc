@@ -1110,7 +1110,14 @@ void Exec::register_async_coro(const std::string &name, PyObject *coro_fn) {
                           });
 }
 
-std::string Exec::run(const std::string &src) {
+std::string Exec::run(const std::string &src, const std::string &dialect) {
+  // How src is written (docs/CLEW.md), checked before anything is started.
+  parse_options read;
+  if (dialect == "clew")
+    read.dialect = text_dialect::clew;
+  else if (dialect != "sexp")
+    throw bad_dialect("Exec.run: unknown dialect \"" + dialect +
+                      "\": expected \"sexp\" or \"clew\"");
   ExecImpl *const impl = impl_.get();
   // One Exec is driven by ONE thread. A registered fn/coro that calls back into run() (or a second
   // thread, or a kernel while this run() quiesces) would corrupt the shared scheduler + asyncio
@@ -1173,6 +1180,7 @@ std::string Exec::run(const std::string &src) {
   execute_options opts;
   opts.name = "pycvc";
   opts.env = impl_->env;
+  opts.dialect = read.dialect;
   // A syntax error is read inside the process (parser.step_tokens) and surfaces below as the
   // killed process's exit error; with step_tokens = 0 on the tree, execute() throws it here
   // instead (nothing to clean up yet). Either way run() raises with the parse error's message.
@@ -1331,7 +1339,9 @@ std::string Exec::run(const std::string &src) {
     // A script read inside its process (parser.step_tokens) reports a syntax error only as the
     // exit error's text. Re-parse it, so a syntax error raises pycvc.parse_error with its position
     // either way, as it does when the script is parsed at submit.
-    (void)parse_all(src, parse_options_from_state(*impl_->root, {}, sched.parser_defaults()));
+    parse_options again = parse_options_from_state(*impl_->root, {}, sched.parser_defaults());
+    again.dialect = read.dialect;
+    (void)parse_all(src, again);
   }
   if (failure)
     std::rethrow_exception(failure);

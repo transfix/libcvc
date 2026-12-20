@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cvc/ariadne/bind.h> // live node params: read_or_seed / read_or / resolve_bind
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_caps.h>
 #include <cvc/ariadne/scene_weather.h> // scene_fronts: the storms' fronts where each pine is (F4)
 #include <cvc/ariadne/scene_wind.h>    // the scene's one wind (O14)
 #include <cvc/ariadne/shown_clock.h> // the time the scene is drawn at (OW5q)
@@ -194,6 +195,9 @@ struct ForestRT {
   cvc::lsys::forest_wind wind;                            // current wind re-pose data
   std::string sig; // last structural signature (regen trigger)
   cvc::app *app = nullptr;
+  // SH17d-6b the most trees, levels and branches its live keys may ask for: an application in a
+  // process of its own has caps on them (scene_cap); one in the shell's process has none.
+  double max_count = 1e9, max_levels = 1e9, max_branches = 1e9;
   // The scene's wind (scene_wind.h, O14): its keys' root, and where the way the trees lean now is
   // published (forest.lean_dir, degrees; empty without a scene wind).
   std::string prefix, leanKey, leanNow;
@@ -205,7 +209,7 @@ struct ForestRT {
 cvc::lsys::forest_params read_live_fp(ForestRT &rt) {
   cvc::lsys::forest_params p = rt.base;
   p.seed = static_cast<std::uint64_t>(read_key(*rt.app, rt.k.seed, double(rt.base.seed)));
-  p.count = static_cast<int>(read_key(*rt.app, rt.k.count, rt.base.count));
+  p.count = static_cast<int>(std::min(read_key(*rt.app, rt.k.count, rt.base.count), rt.max_count));
   p.span = read_key(*rt.app, rt.k.span, rt.base.span);
   p.sea_level = read_key(*rt.app, rt.k.sea_level, rt.base.sea_level);
   const int s = static_cast<int>(read_key(*rt.app, rt.k.species, double(int(rt.base.species))));
@@ -215,8 +219,10 @@ cvc::lsys::forest_params read_live_fp(ForestRT &rt) {
   p.scale = read_key(*rt.app, rt.k.scale, rt.base.scale);
   p.length = read_key(*rt.app, rt.k.length, rt.base.length);
   p.radius = read_key(*rt.app, rt.k.radius, rt.base.radius);
-  p.levels = static_cast<int>(read_key(*rt.app, rt.k.levels, rt.base.levels));
-  p.branches = static_cast<int>(read_key(*rt.app, rt.k.branches, rt.base.branches));
+  p.levels =
+      static_cast<int>(std::min(read_key(*rt.app, rt.k.levels, rt.base.levels), rt.max_levels));
+  p.branches = static_cast<int>(
+      std::min(read_key(*rt.app, rt.k.branches, rt.base.branches), rt.max_branches));
   p.pine_scale = read_key(*rt.app, rt.k.pine_scale, rt.base.pine_scale);
   return p;
 }
@@ -246,6 +252,9 @@ std::shared_ptr<GraphicsNode> realize_forest_trees(SceneGraph &sg, const ari::Sc
   // are `commit: release` → one regen per edit). `wind` is cheap and applied every frame.
   auto rt = std::make_shared<ForestRT>();
   rt->app = &sg.appContext();
+  rt->max_count = ari::scene_cap(n, "count", rt->max_count);
+  rt->max_levels = ari::scene_cap(n, "levels", rt->max_levels);
+  rt->max_branches = ari::scene_cap(n, "branches", rt->max_branches);
   rt->base.seed = static_cast<std::uint64_t>(n.props.num("seed", 1337.0));
   rt->base.count = static_cast<int>(n.props.num("count", 60.0));
   rt->base.span = n.props.num("span", 100.0);

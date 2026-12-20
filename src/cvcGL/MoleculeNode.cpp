@@ -326,7 +326,7 @@ std::vector<std::pair<std::string, std::string>> MoleculeNode::atomFields(int at
           {"element", a.element},
           {"residue", a.residue},
           {"residue_seq", std::to_string(a.residue_seq)},
-          {"chain", std::string(1, a.chain)},
+          {"chain", a.chain},
           {"model", std::to_string(a.model)},
           {"b_factor", b},
           {"hetero", a.hetero ? "1" : "0"},

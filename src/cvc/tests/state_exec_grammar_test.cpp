@@ -5,7 +5,8 @@
 //   P1b  parser settings on the state tree (the nesting limit);
 //   P2   parser built from the grammar, numbers included;
 //   P3   Unicode source rules + strict escapes;
-//   P4   octal escapes, C escapes, raw strings.
+//   P4   octal escapes, C escapes, raw strings;
+//   T1-6 state references (`@path`), in the hand-written parser ahead of P2.
 // Cases for landed phases (kLanded) must hold. Cases for pending phases must still DIFFER, so
 // the table stays an exact list of what each phase changes; add a phase to kLanded in the PR that
 // lands it. The doc's EBNF is checked for closure, and every production must have a case.
@@ -31,7 +32,7 @@ namespace dump = cvc::state_exec::grammar_dump;
 namespace {
 
 // Phases whose cases must hold. Add a phase here in the PR that lands it.
-const std::set<std::string> kLanded = {"P0", "P1b"};
+const std::set<std::string> kLanded = {"P0", "P1b", "T1-6"};
 
 enum class mode { all, one }; // parse_all() or parse()
 
@@ -85,6 +86,15 @@ const std::vector<grammar_case> &cases() {
       {"P0", "symbol", mode::all, "1+ ... #foo", "|1+|\n|...|\n|#foo|"},
       {"P0", "delimiter constituent", mode::all, "a\"b\"(c)'d;e", "a\n\"b\"\n(c)\n(quote d)"},
       {"P0", "raw_text symbol", mode::all, "r#foo", "r#foo"},
+      {"P0", "token constituent", mode::all, "a@b x@", "a@b\nx@"},
+
+      // --- T1-6: state references -----------------------------------------------------------
+      {"T1-6", "state_ref token", mode::all, "@ui.page @a@b @42",
+       "(ref \"ui.page\")\n(ref \"a@b\")\n(ref \"42\")"},
+      {"T1-6", "state_ref text_literal list quoted", mode::all, "@\"a b\" @(f x) @'x @@p",
+       "(ref \"a b\")\n(ref (f x))\n(ref (quote x))\n(ref (ref \"p\"))"},
+      {"T1-6", "state_ref", mode::all, "@ x", "!error 1:1"},
+      {"T1-6", "state_ref", mode::all, "(f @)", "!error 1:4"},
 
       // --- P2: parser built from the grammar, numbers included -----------------------------
       {"P2", "program", mode::all, "a)", "!error"},

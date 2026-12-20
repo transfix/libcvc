@@ -14,6 +14,7 @@
 // (every draw becomes an inert stub, mirroring the cvc::gl::ui:: layer).
 
 #include <cvc/ariadne/backend.h>
+#include <cvc/gl/Clipboard.h>
 #include <cvc/image/image.h> // set_image publishes a cvc::image for the Kind::Image raster viewer
 #include <functional>
 #include <memory>
@@ -148,6 +149,14 @@ public:
   float available_width(float at_least) const override;
   void begin_max_width(float px) override;
   void end_max_width() override;
+  void begin_scroll(const char *id) override; // §3.0.2 a child window of room_below()'s height
+  void end_scroll() override;
+  // The room left below the cursor in the current window, in screen px, down to its content's
+  // bottom: measured on the window's own content rect, which holds in a grid's cell as anywhere (a
+  // cell's own room is not the window's), less the bottom padding of each grid row it sits in
+  // (left in, the window would scroll by that much). < 0 in a window that fits its content, which
+  // has no room of its own to share. A viewport's fill: and a group's scroll: take it.
+  static float room_below();
   bool item_dragged() override; // §4.6 widget on_drag: IsItemActive() && IsMouseDragging() on it
   bool item_drag_started() override; // §4.6 on_drag_start: ImGui::IsItemActivated() (gesture begin)
   bool item_drag_ended() override;   // §4.6 on_drag_end: ImGui::IsItemDeactivated() (gesture end)
@@ -279,6 +288,10 @@ public:
   // §5.11 a document px in framebuffer pixels: the UI's scale (ui_px) times the display's
   // framebuffer scale.
   double display_scale() const override;
+  // §5.11 lazy loading: ImGui::IsRectVisible on the room draw_image would take at the cursor, grown
+  // by the display's size each way; false in a window that skips its items (collapsed).
+  bool image_near_view(float width, float aspect) const override;
+  void reserve_image(float width, float aspect) override; // ImGui::Dummy of that room
   // Free the texture and pixels published as `name` (Runtime::render calls it, GL current).
   void drop_image(const std::string &name) override;
   // §5.12 a container's background: the content between the two goes on a draw-list channel above
@@ -331,6 +344,13 @@ protected:
     (void)label;
     (void)rect;
   }
+  // §5.28 how a field's Paste reads the clipboard: cvc::gl::clipboard's readIsAsync, beginRead
+  // and pollRead. In a browser the read answers later, once the browser has asked the user (its
+  // own Paste button in Firefox and Safari, a permission in Chrome), or is refused. A test stands
+  // in for a browser's here.
+  virtual bool clipboard_read_is_async();
+  virtual int clipboard_begin_read();
+  virtual cvc::gl::clipboard::ReadState clipboard_poll_read(int ticket, std::string &text);
 
 private:
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.
@@ -384,6 +404,12 @@ private:
     float room = 0.0f;
     unsigned int fill_key = 0;
     std::vector<float> row_y;
+    // table mode, in a window that fits its content: whether each column comes after a stretch
+    // one (its left edge moves with the window's width), and the window's ideal right edge (an
+    // ImGui IdealMaxPos.x) as the current cell began, which such a cell leaves as it found it.
+    bool fits = false;
+    std::vector<bool> after_stretch;
+    float ideal_x = 0.0f;
   };
   std::vector<GridState> m_grids;
   // A table that fills its window (Layout::fill), kept across frames under its ImGui id: its px
@@ -450,11 +476,13 @@ private:
   bool m_haveColumns = false;
   std::vector<float> m_lastGridColumns;
 
-  // Windows that came with no place of their own (no authored pos, nothing persisted) flow down
-  // the left of the viewport, one under another, in columns. Each window id maps to where it was
-  // put last frame; one the user drags elsewhere leaves the flow. The cursor restarts each frame.
-  // The windows that stand where they are (authored, persisted or moved) are in the flow's way, as
-  // last frame drew them: a flowing window goes below one it would cover.
+  // Windows that came with no place of their own (no authored pos, nothing persisted) are placed
+  // down the left of the viewport, one under another, in columns: once, when they open. Each window
+  // id maps to where it was put last frame, until it is placed measured (its second frame); then it
+  // leaves the flow and stays where it is, as any other window does. One the user drags before that
+  // leaves it too. The cursor restarts each frame. The windows that stand where they are (every
+  // window not being placed) are in the flow's way, as last frame drew them: a window being placed
+  // goes below one it would cover.
   struct FlowSpot {
     float x = -1.0f, y = -1.0f;
     unsigned int window = 0; // its ImGuiID, to tell it from the windows in the flow's way
@@ -550,6 +578,9 @@ private:
     float right = 0.0f;
   };
   std::vector<MaxWidthFrame> m_maxWidths;
+  // §3.0.2 groups with scroll: open, innermost last: whether each opened a child window (not in a
+  // window that fits its content).
+  std::vector<bool> m_scrolls;
   unsigned int m_groupHitId = 0;
   bool m_groupHit = false;
   // §5.30 the document's context areas open, innermost last (true: an item's, an ImGui group); the

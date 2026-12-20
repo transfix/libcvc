@@ -11,6 +11,7 @@
 #include "heatmap_emit.h"
 
 #include <algorithm>
+#include <atomic> // set_test_run's flag
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cvc/ariadne/ariadne.h> // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
+#include <cvc/ariadne/doc_coverage.h> // ACV-4 what a load read, with coverage on
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
@@ -41,6 +43,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -422,6 +425,23 @@ std::vector<std::string> builtin_widget_types() {
   return std::vector<std::string>(std::begin(kBuiltinWidgetTypes), std::end(kBuiltinWidgetTypes));
 }
 
+namespace {
+// §13 whether the app runs documents' tests: the app's own (app::slot), off until DocumentTest
+// turns it on.
+struct test_run_slot {
+  static constexpr const char *app_slot = "cvc.ariadne.test-run";
+  std::atomic<bool> on{false};
+};
+} // namespace
+
+void set_test_run(cvc::app &app, bool on) {
+  app.slot<test_run_slot>().on.store(on, std::memory_order_release);
+}
+
+bool test_run(cvc::app &app) {
+  return app.slot<test_run_slot>().on.load(std::memory_order_acquire);
+}
+
 #ifdef CVC_ARIADNE_HAVE_YAML
 
 namespace {
@@ -453,6 +473,21 @@ struct Nesting {
   bool refused = false;
   std::string error, source;
   int line = 0, column = 0;
+};
+
+// ACV-4 coverage (doc_coverage.h): what a load with coverage on records into, one for the whole
+// load, which its Ctxs (a load: fragment's too) point at. A clone (an include:'s unit, a use:'s
+// prototype, a slot's widgets) has no positions of its own: `clones` holds each of its nodes with
+// the position of the node it was cloned from (cov_cloned), while the clone is parsed.
+struct CovLoad {
+  doc_coverage *table = nullptr;
+  bool census = false; // census_file's: a required custom the app lacks does not stop the load
+  struct cloned {
+    YAML::Node node;
+    std::string file;
+    std::uint32_t line = 0, column = 0;
+  };
+  std::vector<cloned> clones;
 };
 
 struct Ctx {
@@ -543,6 +578,10 @@ struct Ctx {
   std::shared_ptr<std::vector<SchemaIssue>> schema_issues;
   // The file each unit came from (its library's, or this document's), for its include:s' issues.
   std::map<std::string, std::string> unit_sources;
+
+  // ACV-4 coverage: what the load records, shared by its Ctxs. Null with coverage off: then the
+  // loader records nothing.
+  CovLoad *cov = nullptr;
 };
 
 // §12.5: record a resolved FILE canonical for hot-reload watching — skip a state/http canonical
@@ -569,6 +608,124 @@ UriResult resolve_for(const Ctx &ctx, const std::string &uri, const std::string 
       return r;
     }
   return resolve(*ctx.app, uri, base);
+}
+
+// ---- ACV-4 coverage: what the loader read (doc_coverage.h) ------------------------------------
+// Each hook below runs only with Ctx::cov set: a load with coverage off does none of it.
+
+// A YAML string the corpus counts as DSL: its first character that is not white space or in a `;`
+// comment is `(`. A program may open with comment lines (ACV-9: 4.0.19 left such a program out of
+// the census, so its runs counted for none), as coverage_registry::add_text trims them.
+bool is_dsl_text(const std::string &s) {
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (c == ';')
+      while (i + 1 < s.size() && s[i + 1] != '\n')
+        ++i;
+    else if (!std::isspace(static_cast<unsigned char>(c)))
+      return c == '(';
+  }
+  return false;
+}
+
+// Where `n` is written: its file and 1-based line and column, or no file when it has no position
+// (a node the loader made). A clone's node has the position of the node it was cloned from; any
+// other is at its mark in `file`, the file being parsed.
+struct CovAt {
+  const std::string *file = nullptr;
+  std::uint32_t line = 0, column = 0;
+};
+CovAt cov_at(const Ctx &ctx, const YAML::Node &n, const std::string &file) {
+  if (!n.IsDefined())
+    return {};
+  for (auto it = ctx.cov->clones.rbegin(); it != ctx.cov->clones.rend(); ++it)
+    if (it->node.is(n))
+      return {&it->file, it->line, it->column};
+  // YAML::Clone marks each node of a clone (0, 0, 0); a node the loader made has no mark.
+  const YAML::Mark m = n.Mark();
+  if (file.empty() || m.is_null() || (m.pos == 0 && m.line == 0 && m.column == 0))
+    return {};
+  return {&file, static_cast<std::uint32_t>(m.line) + 1, static_cast<std::uint32_t>(m.column) + 1};
+}
+
+// Count the element `n` (a `kind`) as read, in `file` (null: the file being parsed). Its origin
+// (doc_coverage::parsed), 0 when it has no position.
+std::uint32_t cov_parsed(const Ctx &ctx, const YAML::Node &n, doc_element_kind kind,
+                         const std::string *file = nullptr) {
+  const CovAt at = cov_at(ctx, n, file ? *file : ctx.source);
+  return at.file ? ctx.cov->table->parsed(*at.file, at.line, at.column, kind) : 0;
+}
+
+// The element a widget list item is: an include:, load: or mounts: site, or a widget.
+doc_element_kind cov_widget_kind(const YAML::Node &n) {
+  if (!n.IsMap())
+    return doc_element_kind::widget;
+  if (n["include"].IsDefined())
+    return doc_element_kind::include;
+  if (n["load"].IsDefined())
+    return doc_element_kind::load;
+  return n["mounts"].IsDefined() ? doc_element_kind::mount : doc_element_kind::widget;
+}
+
+// ACV-4/5: the widget list item `n`, just parsed into `w`, is an element. `w` carries its origin.
+// An include: site (or a load: site) whose parse gave `w` its unit's root's origin first is the
+// site: realizing it realizes the root too (doc_coverage::realizes). The predicates `n` has are
+// recorded where they are written, for the runtime's arms.
+void cov_widget(const Ctx &ctx, const YAML::Node &n, Widget &w) {
+  const std::uint32_t origin = cov_parsed(ctx, n, cov_widget_kind(n));
+  if (origin == 0)
+    return;
+  doc_coverage &t = *ctx.cov->table;
+  if (w.origin != 0 && w.origin != origin)
+    t.realizes(origin, w.origin);
+  w.origin = origin;
+  if (!n.IsMap())
+    return;
+  for (const auto &[key, which] : {std::pair{"visible_when", doc_predicate::visible_when},
+                                   std::pair{"enabled_when", doc_predicate::enabled_when},
+                                   std::pair{"disabled_when", doc_predicate::disabled_when}})
+    if (const YAML::Node p = n[key]; p && p.IsScalar())
+      if (const CovAt at = cov_at(ctx, p, ctx.source); at.file)
+        t.predicate_site(origin, which, *at.file, at.line, at.column);
+}
+
+// Note `clone`, just made from `from` (YAML::Clone), node for node: each at the position of its
+// node in `from`, whose own marks are in `file`.
+void cov_cloned(Ctx &ctx, const YAML::Node &clone, const YAML::Node &from,
+                const std::string &file) {
+  if (const CovAt at = cov_at(ctx, from, file); at.file)
+    ctx.cov->clones.push_back({clone, *at.file, at.line, at.column});
+  if (clone.IsMap() && from.IsMap()) {
+    for (auto c = clone.begin(), f = from.begin(); c != clone.end() && f != from.end(); ++c, ++f)
+      cov_cloned(ctx, c->second, f->second, file);
+  } else if (clone.IsSequence() && from.IsSequence()) {
+    for (auto c = clone.begin(), f = from.begin(); c != clone.end() && f != from.end(); ++c, ++f)
+      cov_cloned(ctx, *c, *f, file);
+  }
+}
+
+// A YAML::Clone of `from` (its marks in `file`), noted when coverage is on.
+YAML::Node cov_clone(Ctx &ctx, const YAML::Node &from, const std::string &file) {
+  YAML::Node c = YAML::Clone(from);
+  if (ctx.cov)
+    cov_cloned(ctx, c, from, file);
+  return c;
+}
+
+// Register the DSL scalars of `n`, an instance just made (its args in), each where the template's
+// scalar it was cloned from is written: the text the runtime runs, at the template's origin.
+void cov_scalars(const Ctx &ctx, const YAML::Node &n) {
+  if (n.IsScalar()) {
+    if (is_dsl_text(n.Scalar()))
+      if (const CovAt at = cov_at(ctx, n, ctx.source); at.file)
+        ctx.cov->table->dsl_scalar(*at.file, at.line, at.column, n.Scalar());
+  } else if (n.IsMap()) {
+    for (const auto &kv : n)
+      cov_scalars(ctx, kv.second);
+  } else if (n.IsSequence()) {
+    for (const auto &c : n)
+      cov_scalars(ctx, c);
+  }
 }
 
 // Where the value `tokens` names is in `root` (with `key`, where its last token's key is): null
@@ -1338,9 +1495,9 @@ void parse_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w, const std::str
 // docs/roadmap/ARIADNE_SHELL.md 4.8 `shares: { settings: { name: key } }`: the settings a document
 // lets the mounts holding access.settings reach, each at host.settings.<name> in theirs. A name is
 // one key segment; a key is the document's own (relative: never app-root-absolute, never empty,
-// never an expression). An entry at or above the key the document's main_window: reads `override`
-// from (its bind: + ".override", 4.14) is refused: that is the user's answer to applications, never
-// theirs to change. Null when it shares nothing.
+// never an expression). An entry at or above a key the document's main_window: reads the user's
+// answers to applications from (its bind: + ".override", 4.14, and + ".change", SH18b) is refused:
+// never theirs to change. Null when it shares nothing.
 CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML::Node &n,
                                                             const YAML::Node &main_window,
                                                             const std::string &where) {
@@ -1350,11 +1507,16 @@ CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML
     ctx.warn("ari: " + where + "shares: must be a map (settings:) — ignored");
     return nullptr;
   }
-  std::string guarded; // the override key, without a leading '/'
+  // The override and change keys, without a leading '/': whether applications may take over the
+  // main window, and change its look.
+  std::vector<std::pair<std::string, const char *>> guarded;
   if (main_window && main_window.IsMap())
     if (const YAML::Node b = main_window["bind"];
-        b && b.IsScalar() && !b.Scalar().empty() && b.Scalar().front() != '(')
-      guarded = (b.Scalar().front() == '/' ? b.Scalar().substr(1) : b.Scalar()) + ".override";
+        b && b.IsScalar() && !b.Scalar().empty() && b.Scalar().front() != '(') {
+      const std::string at = b.Scalar().front() == '/' ? b.Scalar().substr(1) : b.Scalar();
+      guarded.emplace_back(at + ".override", "take over the main window");
+      guarded.emplace_back(at + ".change", "change the main window");
+    }
   auto out = std::make_shared<Shares>();
   for (const auto &kv : n) {
     const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
@@ -1385,10 +1547,14 @@ CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML
                  "expression) — refused");
         continue;
       }
-      if (!guarded.empty() && (to == guarded || guarded.rfind(to + ".", 0) == 0)) {
-        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + guarded +
-                 ", which main_window: reads override from — refused: whether applications may "
-                 "take over the main window is the user's answer, never shared");
+      const auto above = std::find_if(guarded.begin(), guarded.end(), [&](const auto &g) {
+        return to == g.first || g.first.rfind(to + ".", 0) == 0;
+      });
+      if (above != guarded.end()) {
+        const std::string leaf = above->first.substr(above->first.rfind('.') + 1);
+        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + above->first +
+                 ", which main_window: reads " + leaf + " from — refused: whether applications " +
+                 "may " + above->second + " is the user's answer, never shared");
         continue;
       }
       if (std::any_of(out->settings.begin(), out->settings.end(),
@@ -1479,36 +1645,11 @@ void parse_pos(const YAML::Node &n, Widget &w) {
 }
 
 // A §3.0.3b size/track value: "50%" (or a bare 0<v<1 fraction) -> percent;
-// "auto"/empty -> auto (fit); any other number -> pixels.
+// "auto"/empty -> auto (fit); any other number -> pixels (extent_from_text).
 Extent parse_extent(const YAML::Node &n) {
-  Extent e;
   if (!n || !n.IsScalar())
-    return e; // Auto
-  const std::string s = n.Scalar();
-  if (s.empty() || s == "auto")
-    return e;
-  if (s.back() == '%') {
-    e.unit = Unit::Percent;
-    try {
-      e.value = std::stof(s.substr(0, s.size() - 1));
-    } catch (const std::exception &) {
-    }
-    return e;
-  }
-  try {
-    const float v = std::stof(s);
-    if (v == 0.0f) {
-      // 0 = auto axis / no constraint (§3.0.3: "0 = auto", "0 = unbounded")
-    } else if (v > 0.0f && v < 1.0f) { // a fraction -> percent
-      e.unit = Unit::Percent;
-      e.value = v * 100.0f;
-    } else {
-      e.unit = Unit::Px;
-      e.value = v;
-    }
-  } catch (const std::exception &) {
-  }
-  return e;
+    return Extent{}; // Auto
+  return extent_from_text(n.Scalar());
 }
 
 // An image:'s or a player's size: (§5.11): W (a width in px; the height follows the picture),
@@ -1794,6 +1935,22 @@ CVC_ARI_NOINLINE void parse_chart(Ctx &ctx, const YAML::Node &n, const std::stri
   else if (legend != "top")
     ctx.warn("ari: chart '" + label + "' legend: '" + legend + "' is not top, right or none — top");
   w.x_label = str(n, "x_label");
+  // x_time: utc or local (x is Unix seconds), a flag (true: utc), or a state path / computed
+  // expression read each frame.
+  if (const YAML::Node v = n["x_time"]; v && v.IsScalar()) {
+    const bool t = flag(n, "x_time", true), f = flag(n, "x_time", false);
+    std::string named = v.Scalar();
+    std::transform(named.begin(), named.end(), named.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (t == f)
+      w.x_time = t ? "utc" : "";
+    else if (named == "utc" || named == "local")
+      w.x_time = named;
+    else if (named != "none")
+      w.x_time = v.Scalar();
+  } else if (v) {
+    ctx.warn("ari: chart '" + label + "' x_time: must be utc, local, a flag or a key — ignored");
+  }
   w.cursor = str(n, "cursor");
   w.pick = str(n, "pick");
   const double height = num(n, "height", 160.0);
@@ -1916,13 +2073,14 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
         continue;
       }
       if (!v.IsMap()) {
-        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit" +
+        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit, auth" +
                  (key == "video" ? ", loop, muted" : "") + " } — ignored");
         continue;
       }
       for (const auto &f : v) {
         const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
-        if (fk == "src" || fk == "fit" || (key == "video" && (fk == "loop" || fk == "muted")))
+        if (fk == "src" || fk == "fit" || fk == "auth" ||
+            (key == "video" && (fk == "loop" || fk == "muted")))
           put(key + "." + fk, f.second);
         else if (!ext(fk))
           ctx.warn("ari: main_window: " + key + ": has no key '" + fk + "' — ignored");
@@ -2700,13 +2858,34 @@ CVC_ARI_NOINLINE void parse_row_select(Ctx &ctx, const YAML::Node &n, const std:
     ctx.warn(name + ": on_select: with select: none never runs");
 }
 
+// A table's `columns:` or `cells:` from state, `{bind: <key>}`: the key. A bind: that is no state
+// key (none, or an expression) is none; another key beside it is ignored. Both warn.
+CVC_ARI_NOINLINE std::string table_state_key(Ctx &ctx, const YAML::Node &m,
+                                             const std::string &where) {
+  for (const auto &kv : m)
+    if (kv.first.IsScalar() && kv.first.Scalar() != "bind" && kv.first.Scalar().rfind("x-", 0) != 0)
+      ctx.warn(where + " " + kv.first.Scalar() + ": is not { bind } — ignored");
+  std::string key = str(m, "bind");
+  const std::size_t at = key.find_first_not_of(" \t\r\n");
+  if (at == std::string::npos) {
+    ctx.warn(where + " has no bind: — none");
+    key.clear();
+  } else if (key[at] == '(') {
+    ctx.warn(where + " {bind} takes a state key, not an expression — none");
+    key.clear();
+  }
+  return key;
+}
+
 // A table's keys besides its cells: the sort's bind and on:, its columns (each a label, a width as
-// a col_widths entry takes it, and a sort key), rows:, and the grid they make (resizable: by
-// default, borders:, the header row); and its rows' selection (parse_row_select) with row_key:.
+// a col_widths entry takes it, and a sort key; or `{bind: key}`, from state each frame), rows:,
+// and the grid they make (resizable: by default, borders:, the header row); and its rows'
+// selection (parse_row_select) with row_key:.
 CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::string &label,
                                  Widget &w) {
   const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
   std::vector<TableColumn> columns;
+  std::string columns_bind;
   if (const YAML::Node cols = n["columns"]; cols && cols.IsSequence()) {
     for (const YAML::Node &c : cols) {
       TableColumn col;
@@ -2723,8 +2902,10 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
       }
       columns.push_back(std::move(col));
     }
+  } else if (cols && cols.IsMap()) {
+    columns_bind = table_state_key(ctx, cols, name + ": columns:");
   }
-  if (columns.empty())
+  if (columns.empty() && columns_bind.empty())
     ctx.warn(name + " has no columns: — it draws nothing");
   w = table(std::string(), std::move(columns), str(n, "rows"), {}, str(n, "bind"), action(n),
             flag(n, "resizable", true));
@@ -2733,13 +2914,17 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
   w.layout.fill = flag(n, "fill"); // the rest of its window, both ways
   if (!has(n, "rows"))
     ctx.warn(name + " has no rows: — it draws its header alone");
-  if (has(n, "select") || has(n, "selection") || has(n, "on_select") || has(n, "on_activate") ||
-      has(n, "row_key")) {
+  const bool selects = has(n, "select") || has(n, "selection") || has(n, "on_select") ||
+                       has(n, "on_activate") || has(n, "row_key");
+  if (selects || !columns_bind.empty()) {
     auto spec = std::make_shared<TableSpec>(*w.table);
-    parse_row_select(ctx, n, name, SelectMode::Off, spec->select);
-    spec->row_key = str(n, "row_key");
-    if (!spec->row_key.empty() && spec->select.mode == SelectMode::Off)
-      ctx.warn(name + ": row_key: names rows for a selection, and it has no select: — unused");
+    spec->columns_bind = std::move(columns_bind);
+    if (selects) {
+      parse_row_select(ctx, n, name, SelectMode::Off, spec->select);
+      spec->row_key = str(n, "row_key");
+      if (!spec->row_key.empty() && spec->select.mode == SelectMode::Off)
+        ctx.warn(name + ": row_key: names rows for a selection, and it has no select: — unused");
+    }
     w.table = std::move(spec);
   }
 }
@@ -2771,18 +2956,37 @@ CVC_ARI_NOINLINE void parse_tree(Ctx &ctx, const YAML::Node &n, const std::strin
     ctx.warn(name + " has no bind: — it has no root, and shows nothing");
 }
 
-// A table: its keys, then its cells (the row template, one per column), as many as it has columns.
+// A table: its keys, then its cells (the row template, one per column), as many as it has columns;
+// or `cells: {bind: key}`, row i's column j the text at <key>.<i>.<j>. Columns and cells from
+// state go together: one from state with the other a list warns, and draws what it can (a list of
+// cells under columns from state: column j the list's cell j, empty past its end; cells from state
+// under a list of columns: those columns, each row's cells from state).
 CVC_ARI_NOINLINE void parse_table(Ctx &ctx, const YAML::Node &n, const std::string &label,
                                   Widget &w) {
   table_keys(ctx, n, label, w);
+  const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
+  const bool columns_bound = !w.table->columns_bind.empty();
+  if (const YAML::Node cells = n["cells"]; cells && cells.IsMap()) {
+    auto spec = std::make_shared<TableSpec>(*w.table);
+    spec->cells_bind = table_state_key(ctx, cells, name + ": cells:");
+    if (!spec->cells_bind.empty() && !columns_bound && !spec->columns.empty())
+      ctx.warn(name + ": cells: {bind} under a columns: list — row i's column j is the text at " +
+               spec->cells_bind + ".<i>.<j>; give columns: {bind} too, or a cell per column");
+    w.table = std::move(spec);
+    return;
+  }
   parse_seq(ctx, n["cells"], w.children);
   const std::size_t cols = w.table->columns.size(), cells = w.children.size();
-  const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
-  if (cells != cols && cols > 0)
+  if (columns_bound && cells > 0)
+    ctx.warn(name + ": columns: {bind} over a cells: list — column j draws the list's cell j, and "
+                    "a column past its end is empty; give cells: {bind} too");
+  else if (columns_bound)
+    ctx.warn(name + " has no cells: — its rows are empty; give cells: {bind}");
+  else if (cells != cols && cols > 0)
     ctx.warn(name + " has " + std::to_string(cells) + " cells: for " + std::to_string(cols) +
              " columns: — " +
              (cells > cols ? "the extra cells are dropped" : "the missing cells are empty"));
-  if (cells > cols)
+  if (cells > cols && !columns_bound)
     w.children.erase(w.children.begin() + static_cast<std::ptrdiff_t>(cols), w.children.end());
   for (Widget &c : w.children)
     if (!c.repeat.empty()) {
@@ -2845,6 +3049,7 @@ CVC_ARI_NOINLINE void group_keys(const YAML::Node &n, Widget &w) {
   w.layout = parse_layout(n["layout"]);
   w.size = parse_size(n["size"]);
   w.max_width = std::max(0.0, num(n, "max_width", 0.0));
+  w.scroll = flag(n, "scroll");
 }
 
 // A group or a panel, or a map with no widget type, `type` empty: a bare `{ children: [...] }` is a
@@ -3257,6 +3462,18 @@ std::string place_text(const Place &p) {
   return p.source.empty() ? "line " + at : p.source + ":" + at;
 }
 
+// A YAML parse error's text. YAML reserves `@` and `` ` `` at the start of a plain value, so a DSL
+// field written as `visible_when: @ui.flag` (STATE_EXEC_GRAMMAR.md, "State references") stops
+// yaml-cpp with "unknown token" before the DSL sees it; the error then says how to write it.
+std::string yaml_error_text(const std::exception &e) {
+  std::string text = e.what();
+  const auto *yaml = dynamic_cast<const YAML::Exception *>(&e);
+  if (yaml && yaml->msg == YAML::ErrorMsg::UNKNOWN_TOKEN)
+    text += " (YAML reserves @ and ` at the start of a plain value: quote a DSL field that starts "
+            "with one, as '@ui.flag', or write (ref \"ui.flag\"))";
+  return text;
+}
+
 // §2.1 a file holds one YAML document: the first of those `all` reads (a YAML::LoadAll), and in
 // `more` whether any follow it, which the reader warns about (warn_more_documents). When a later
 // one does not parse, `first` reads the first alone, and throws if the first is the bad one.
@@ -3396,6 +3613,8 @@ void parse_widget(Ctx &ctx, const YAML::Node &n, Widget &w) {
     ~Leave() { path.pop_back(); }
   } leave{nest.path};
   parse_widget_impl(ctx, n, w);
+  if (ctx.cov) // ACV-4 the element; ACV-5 its predicates, and a site realizes its instance's root
+    cov_widget(ctx, n, w);
   if (nest.refused)
     return;
   if (n.IsMap()) {
@@ -3613,7 +3832,80 @@ std::vector<FunctionDef> grant_functions(Ctx &ctx, const YAML::Node &grant,
   return out;
 }
 
-void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_dir, int depth = 0) {
+// ACV-4: register the DSL scalars of `n`, written in `file` (no clone: its marks are its own).
+void cov_file_scalars(doc_coverage &t, const YAML::Node &n, const std::string &file) {
+  if (n.IsScalar()) {
+    if (const YAML::Mark m = n.Mark(); !m.is_null() && is_dsl_text(n.Scalar()))
+      t.dsl_scalar(file, static_cast<std::uint32_t>(m.line) + 1,
+                   static_cast<std::uint32_t>(m.column) + 1, n.Scalar());
+  } else if (n.IsMap()) {
+    for (const auto &kv : n)
+      cov_file_scalars(t, kv.second, file);
+  } else if (n.IsSequence()) {
+    for (const auto &c : n)
+      cov_file_scalars(t, c, file);
+  }
+}
+
+// ACV-5: whether a top-level block holds only settings, whose keys are config keys (PLAN 2.1,
+// ACV-D6: covered once read): every block but those that hold widgets, scene nodes, data, imports,
+// functions or programs, which are elements or DSL of their own.
+bool cov_config_block(const std::string &key) {
+  const char *const not_config[] = {
+      "root",     "units",      "prototypes",  "scene",  "scenes",  "assets",
+      "data",     "import",     "functions",   "tests",  "init",    "on_tick",
+      "on_key",   "on_pointer", "on_signal",   "keys",   "menubar", "context_menu",
+      "children", "customs",    "contributes", "mounts", "load",    "include"};
+  return std::none_of(std::begin(not_config), std::end(not_config),
+                      [&key](const char *k) { return key == k; });
+}
+
+// ACV-4: a document, a load: fragment or an import:ed library (`library`), written in `file`, as
+// the loader reads it. Each top-level key is a block. Each form its functions: block splits into
+// (split_forms, as parse_functions does) is a function. Its DSL scalars are registered where
+// they are written, but for those of units: and prototypes: (registered as each is instantiated)
+// and, in a library, those of all but its functions: (all an importer takes is its units and its
+// functions).
+void cov_document(Ctx &ctx, const YAML::Node &doc, const std::string &file, bool library) {
+  doc_coverage &t = *ctx.cov->table;
+  if (file.empty() || (!doc.IsMap() && !doc.IsSequence()))
+    return;
+  if (doc.IsSequence()) { // a document that is a list of widgets
+    if (!library)
+      cov_file_scalars(t, doc, file);
+    return;
+  }
+  for (const auto &kv : doc) {
+    if (const YAML::Mark m = kv.first.Mark(); !m.is_null())
+      t.parsed(file, static_cast<std::uint32_t>(m.line) + 1,
+               static_cast<std::uint32_t>(m.column) + 1, doc_element_kind::block);
+    const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    if (kv.second.IsMap() && cov_config_block(key)) // ACV-5 its keys are config keys (ACV-D6)
+      for (const auto &c : kv.second)
+        if (const YAML::Mark m = c.first.Mark(); !m.is_null())
+          t.parsed(file, static_cast<std::uint32_t>(m.line) + 1,
+                   static_cast<std::uint32_t>(m.column) + 1, doc_element_kind::config);
+    if (key == "units" || key == "prototypes" || (library && key != "functions"))
+      continue;
+    if (const YAML::Mark m = kv.second.Mark(); key == "functions" && kv.second.IsScalar()) {
+      const std::string &text = kv.second.Scalar();
+      std::size_t from = 0;
+      for (const std::string &form : split_forms(text)) {
+        const std::size_t at = text.find(form, from);
+        if (at == std::string::npos)
+          continue;
+        from = at + form.size();
+        if (form.front() == '(' && !m.is_null())
+          t.function_form(file, static_cast<std::uint32_t>(m.line) + 1,
+                          static_cast<std::uint32_t>(m.column) + 1, text, at, form);
+      }
+    }
+    cov_file_scalars(t, kv.second, file);
+  }
+}
+
+void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_dir, int depth = 0,
+                     const std::string *file = nullptr) {
   if (!doc.IsMap())
     return;
   if (depth > kMaxImportDepth) {
@@ -3626,6 +3918,8 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
   // component), whose absence is no warning.
   std::vector<std::pair<std::string, bool>> uris;
   const auto entry = [&](const YAML::Node &p) {
+    if (ctx.cov) // ACV-4 each entry is an element of the document (`file`) that has it
+      cov_parsed(ctx, p, doc_element_kind::import, file);
     if (p.IsScalar())
       uris.emplace_back(p.Scalar(), false);
     else if (p.IsMap() && p["uri"] && p["uri"].IsScalar())
@@ -3657,7 +3951,7 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
       sub = first_document([&] { return YAML::LoadAll(res.content); },
                            [&] { return YAML::Load(res.content); }, more);
     } catch (const std::exception &e) {
-      ctx.warn("ari: import '" + uri + "' parse error: " + e.what());
+      ctx.warn("ari: import '" + uri + "' parse error: " + yaml_error_text(e));
       continue;
     }
     warn_more_documents(ctx, more, res.canonical);
@@ -3665,8 +3959,11 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
     // §14 a library is a document too: its structure is checked (its units as they are included).
     check_schema(ctx, sub, schema_root::document, res.canonical, "", sub, YAML::Mark::null_mark(),
                  "");
+    if (ctx.cov)
+      cov_document(ctx, sub, res.canonical, /*library=*/true);
     const std::string sub_base = std::filesystem::path(res.canonical).parent_path().string();
-    process_imports(ctx, sub, sub_base, depth + 1); // the library's own imports, based at its dir
+    process_imports(ctx, sub, sub_base, depth + 1,
+                    &res.canonical); // the library's own imports, based at its dir
     merge_units(ctx, sub["units"], /*warn=*/true,
                 res.canonical); // then its units (warns on a clash)
     if (sub.IsMap()) // and its functions (§6.6), import-vs-import warning like units
@@ -3757,9 +4054,9 @@ void fill_slots(Ctx &ctx, YAML::Node node, const YAML::Node &slots, const std::s
       const YAML::Node given = slots && slots.IsMap() ? slots[name] : YAML::Node();
       if (given && given.IsSequence()) {
         for (const YAML::Node &g : given)
-          out.push_back(YAML::Clone(g));
+          out.push_back(cov_clone(ctx, g, ctx.source));
       } else if (given && given.IsMap()) {
-        out.push_back(YAML::Clone(given));
+        out.push_back(cov_clone(ctx, given, ctx.source));
       } else if (given && !given.IsNull()) {
         ctx.warn("ari: include " + unit + ": slots." + name + " must be a widget list — ignored");
       }
@@ -3792,12 +4089,18 @@ YAML::Node instantiate_unit(Ctx &ctx, const YAML::Node &unit, const YAML::Node &
     collect(unit["args"]);
   collect(site_args);
   YAML::Node inst = YAML::Clone(unit); // never mutate the stored template
+  if (ctx.cov) { // ACV-4 the instance's nodes are the template's, in the unit's file
+    const auto src = ctx.unit_sources.find(name);
+    cov_cloned(ctx, inst, unit, src != ctx.unit_sources.end() ? src->second : ctx.source);
+  }
   if (declares && inst["args"])
     inst.remove("args"); // the declaration, not a widget key
   if (inst.IsMap() && inst["fallback"])
     inst.remove("fallback"); // §6.2 merge_units' marker, not a widget key
   substitute_node(inst, args);
   fill_slots(ctx, inst, slots, name); // after args: the include site's widgets are its own
+  if (ctx.cov)
+    cov_scalars(ctx, inst);
   return inst;
 }
 
@@ -3862,11 +4165,14 @@ CVC_ARI_NOINLINE void include_site_keys(Ctx &ctx, const YAML::Node &n, Widget &w
 // parse it in place of the include: entry, a level below it (§6.7).
 void expand_include(Ctx &ctx, const YAML::Node &n, Widget &w) {
   const std::string name = str(n, "include");
+  const std::size_t noted = ctx.cov ? ctx.cov->clones.size() : 0;
   YAML::Node inst;
   if (!instantiate_include(ctx, n, name, inst))
     return; // an empty group
   parse_widget(ctx, inst, w);
   ctx.expanding.erase(name);
+  if (ctx.cov) // ACV-4 the clone is parsed: its nodes are not looked up again
+    ctx.cov->clones.resize(noted);
   include_site_keys(ctx, n, w);
 }
 
@@ -3976,7 +4282,7 @@ CVC_ARI_NOINLINE bool read_fragment(Ctx &ctx, const YAML::Node &n, std::string &
     frag = first_document([&] { return YAML::LoadAll(res.content); },
                           [&] { return YAML::Load(res.content); }, more);
   } catch (const std::exception &e) {
-    return fail("ari: load '" + uri + "' parse error: " + e.what());
+    return fail("ari: load '" + uri + "' parse error: " + yaml_error_text(e));
   }
   // Every fragment keeps the min_libcvc gate a top-level document has (§3.1a), before anything
   // else is read: a static load: is an empty group, a mounts: entry is refused.
@@ -4165,6 +4471,9 @@ CVC_ARI_NOINLINE void open_mount(Ctx &ctx, const YAML::Node &n, const std::strin
   sub.source = canonical; // §14 its include:s' issues name it, and add to the one list
   sub.schema_issues = ctx.schema_issues;
   sub.sandbox = ctx.sandbox; // ARIADNE_SHELL.md 4.12 what it loads runs as it does
+  sub.cov = ctx.cov;         // ACV-4 the fragment is read, in its own file
+  if (sub.cov)
+    cov_document(sub, frag, canonical, /*library=*/false);
   // ARIADNE_SHELL.md 4.5 what it holds, before its own load:s are parsed (they grant out of it):
   // what the site grants (a mounts: entry's, or its own grants: and deny:), bounded by what this
   // document holds, of what its requires: asks for.
@@ -4582,12 +4891,60 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
   w.mounts = std::move(spec);
 }
 
+// ARIADNE_SHELL.md 4.6 a fragment's datasets whose uri: is { arg: <name> }: the argument of its
+// own command line (`cl`, null when it has neither an args: block nor an argv), as the outermost
+// document's is its own. A relative path resolves where it was written: a value the argv passes in
+// the directory of the document that passes it (ctx's, as that document's own data: does), its
+// args: block's default in the fragment's own. Not declared, or not given and no default: left
+// out, with a warning.
+void resolve_mount_arg_data(Ctx &ctx, const std::string &uri, const MountCommandLine *cl,
+                            std::vector<DataSpec> &data) {
+  const bool declared = cl && cl->has_args_block;
+  std::optional<DocumentArgs> passed; // what the argv gave, without the defaults
+  for (auto d = data.begin(); d != data.end();) {
+    if (d->uri_arg.empty()) {
+      ++d;
+      continue;
+    }
+    std::string value;
+    if (declared)
+      for (const auto &[name, v] : cl->parsed.values)
+        if (name == d->uri_arg)
+          value = v;
+    if (value.empty()) {
+      const bool known =
+          declared && std::any_of(cl->args.begin(), cl->args.end(),
+                                  [&](const ArgSpec &a) { return a.name == d->uri_arg; });
+      ctx.warn("ari: load '" + uri + "': data." + d->name + ": its uri is the argument '" +
+               d->uri_arg + "', which " +
+               (known      ? "was not given"
+                : declared ? "its args: block does not declare"
+                           : "no args: block declares") +
+               " — not loaded");
+      d = data.erase(d);
+      continue;
+    }
+    if (!passed) {
+      std::vector<ArgSpec> bare = cl->args;
+      for (ArgSpec &a : bare)
+        a.has_default = false;
+      passed = parse_document_args(bare, cl->argv);
+    }
+    for (const auto &[name, v] : passed->values)
+      if (name == d->uri_arg)
+        d->base = ctx.base_dir;
+    d->uri = std::move(value);
+    ++d;
+  }
+}
+
 // ARIADNE_SHELL.md 4.3 what fragment `frag` carries besides its widgets, parsed in its own context
 // `sub`: its scene:, scenes:, data: and assets:, and the load: node's view: and in_background:
 // (its keys: are its grants', finish_mount). Null when the fragment has none of them.
 CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const YAML::Node &n,
                                                                const std::string &uri,
-                                                               const YAML::Node &frag, Ctx &sub) {
+                                                               const YAML::Node &frag, Ctx &sub,
+                                                               const MountCommandLine *cl) {
   auto ms = std::make_shared<MountScene>();
   if (frag.IsMap())
     parse_scene_blocks(sub, frag, ms->scene, ms->scenes, ms->data);
@@ -4597,17 +4954,7 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
     ms->has_world = true;
   }
   ms->dir = sub.base_dir;
-  // Only the outermost document takes arguments (doc_args.h), so a dataset whose URI is one has
-  // nothing to load in a mount.
-  for (auto d = ms->data.begin(); d != ms->data.end();) {
-    if (d->uri_arg.empty()) {
-      ++d;
-      continue;
-    }
-    ctx.warn("ari: load '" + uri + "': data." + d->name + ": its uri is the argument '" +
-             d->uri_arg + "', and only the outermost document takes arguments — not loaded");
-    d = ms->data.erase(d);
-  }
+  resolve_mount_arg_data(ctx, uri, cl, ms->data);
   if (const YAML::Node v = n["view"]) {
     // ARIADNE_SHELL.md 4.4: its window, or the main view, which the Runtime gives it once, as the
     // document's front: application (SH6).
@@ -4690,7 +5037,7 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
   // ARIADNE_SHELL.md 4.3 its scene and datasets, in its own context (its warnings go up with the
   // rest in finish_mount), and a window for its scene once the mount has its name. Its keys: are
   // its grants' (4.6, finish_mount), bound when it holds delegate.keys.
-  std::shared_ptr<MountScene> ms = parse_mount_scene(ctx, n, uri, frag, sub);
+  std::shared_ptr<MountScene> ms = parse_mount_scene(ctx, n, uri, frag, sub, w.command_line.get());
   finish_mount(ctx, n, uri, frag, sub, w);
   if (ms) {
     if (ms->scene.any())
@@ -5469,7 +5816,7 @@ CVC_ARI_NOINLINE bool expand_use(Ctx &ctx, const YAML::Node &n, YAML::Node &out,
   };
   collect(it->second["args"]);
   collect(n["args"]);
-  YAML::Node inst = YAML::Clone(it->second);
+  YAML::Node inst = cov_clone(ctx, it->second, ctx.source);
   if (inst["args"])
     inst.remove("args"); // the declaration, not a node key
   substitute_node(inst, args);
@@ -5490,14 +5837,16 @@ CVC_ARI_NOINLINE bool expand_use(Ctx &ctx, const YAML::Node &n, YAML::Node &out,
     YAML::Node mine = inst[key];
     if (key == "material" && kv.second.IsMap() && mine && mine.IsMap()) {
       for (const auto &m : kv.second)
-        mine[m.first.Scalar()] = YAML::Clone(m.second);
+        mine[m.first.Scalar()] = cov_clone(ctx, m.second, ctx.source);
     } else if (key == "children" && kv.second.IsSequence() && mine && mine.IsSequence()) {
       for (const YAML::Node &c : kv.second)
-        mine.push_back(YAML::Clone(c));
+        mine.push_back(cov_clone(ctx, c, ctx.source));
     } else {
-      inst[key] = YAML::Clone(kv.second);
+      inst[key] = cov_clone(ctx, kv.second, ctx.source);
     }
   }
+  if (ctx.cov) // ACV-4 its DSL, at the prototype's (or the using node's) scalars
+    cov_scalars(ctx, inst);
   out = inst;
   return true;
 }
@@ -5924,12 +6273,24 @@ void parse_scene_node(Ctx &ctx, const YAML::Node &n, SceneNode &sn) {
     std::vector<Nesting::Level> &path;
     ~Leave() { path.pop_back(); }
   } leave{nest.path};
+  if (ctx.cov) // ACV-4 the element; ACV-5 a use: site realizes its prototype's node
+    sn.origin = cov_parsed(
+        ctx, n, n.IsMap() && n["use"] ? doc_element_kind::use : doc_element_kind::scene_node);
   if (n.IsMap() && n["use"]) { // a prototype's instance: parsed as the node it stands for
+    const std::size_t noted = ctx.cov ? ctx.cov->clones.size() : 0;
+    const std::uint32_t site = sn.origin;
     YAML::Node inst;
     std::string name;
     if (expand_use(ctx, n, inst, name)) {
       parse_scene_node(ctx, inst, sn);
       ctx.using_protos.erase(name);
+      if (ctx.cov) { // the clone is parsed: its nodes are not looked up again
+        ctx.cov->clones.resize(noted);
+        if (site != 0 && sn.origin != 0 && sn.origin != site)
+          ctx.cov->table->realizes(site, sn.origin);
+        if (site != 0)
+          sn.origin = site;
+      }
       return;
     }
   }
@@ -6888,6 +7249,8 @@ std::vector<DataSpec> parse_data(Ctx &ctx, const YAML::Node &n) {
   }
   for (const auto &kv : n) {
     DataSpec d;
+    if (ctx.cov) // ACV-4 each entry is an element, at its name; ACV-5 its load is realized
+      d.origin = cov_parsed(ctx, kv.first, doc_element_kind::data);
     d.name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
     d.base = ctx.base_dir;
     const YAML::Node e = kv.second;
@@ -7044,12 +7407,21 @@ void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vect
 // the document's directory (relative `import:`s resolve against it; empty = cwd for a string);
 // `self_path` is its canonical identity, seeded into the import cycle-guard so a library that
 // imports back to this document is caught.
+// `census`: census_file's coverage, in place of the app's (exec_coverage).
 LoadResult load_node(cvc::app &app, const YAML::Node &doc,
                      const std::string &base_dir = std::string(),
-                     const std::string &self_path = std::string(), bool more_documents = false) {
+                     const std::string &self_path = std::string(), bool more_documents = false,
+                     CovLoad *census = nullptr) {
   LoadResult r;
   Ctx ctx;
   ctx.app = &app;
+  CovLoad cov; // ACV-4 what the load records, with coverage on
+  if (census) {
+    ctx.cov = census;
+  } else if (coverage_tables *tables = enable_exec_coverage_from_env(app)) { // ACV-5 env, once
+    cov.table = &tables->doc;
+    ctx.cov = &cov;
+  }
   ctx.base_dir = base_dir;
   ctx.sources = std::make_shared<std::vector<std::string>>(); // §12.5 hot-reload watch list
   ctx.source_stamps = std::make_shared<std::map<std::string, std::int64_t>>();
@@ -7078,6 +7450,8 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   // §2.1 one YAML document, and no map repeating a key: what follows reads the first of each.
   warn_more_documents(ctx, more_documents, self_path);
   drop_repeated_keys(ctx, doc, self_path);
+  if (ctx.cov)
+    cov_document(ctx, doc, ctx.source, /*library=*/false);
 
   // §14 the document's structure, before anything below reads it (so a load that fails further
   // on still says what in it breaks the schema). Its imports, fragments and include: expansions
@@ -7110,7 +7484,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
     }
     if (present)
       continue;
-    if (req.required) {
+    if (req.required && !(ctx.cov && ctx.cov->census)) { // a census walks the document anyway
       r.error = std::string("ari: requires custom ") + kind + " '" + req.name +
                 "' which is not registered on this system";
       return r; // fail fast — no tree built (r.ok stays false)
@@ -7274,10 +7648,21 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
       const AriBlockParser parser = find_ari_block(app, key);
       if (parser)
         parser(to_value(kv.second), r);
-      else if (key == "python")
-        r.warnings.push_back("ari: this document's python: block needs a scripting host (arix or "
-                             "ariglx); this host has no Python, so it was ignored");
-      else if (key == "wasm")
+      else if (key == "python") {
+        // `optional: true`: the document runs without its Python too (an app's console, rule 5 of
+        // docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §1), so a host without Python skips the
+        // block without a word.
+        const bool optional = kv.second.IsMap() && kv.second["optional"] &&
+                              kv.second["optional"].IsScalar() &&
+                              kv.second["optional"].Scalar() == "true";
+        if (!optional)
+          r.warnings.push_back("ari: this document's python: block needs a scripting host (arix "
+                               "or ariglx); this host has no Python, so it was ignored");
+        else if (kv.second["console"] && kv.second["console"].IsScalar() &&
+                 kv.second["console"].Scalar() == "true")
+          r.optional_functions.insert(r.optional_functions.end(),
+                                      {"python-console", "python-console-clear"});
+      } else if (key == "wasm")
         r.warnings.push_back("ari: this document's wasm: block needs a scripting host (arix or "
                              "ariglx); this host runs no WebAssembly, so it was ignored");
       else if (key == "server")
@@ -7302,7 +7687,7 @@ LoadResult load_string(cvc::app &app, const std::string &yaml) {
     return load_node(app, doc, std::string(), std::string(), more);
   } catch (const YAML::Exception &e) {
     LoadResult r;
-    r.error = std::string("ari: YAML parse error: ") + e.what();
+    r.error = std::string("ari: YAML parse error: ") + yaml_error_text(e);
     return r;
   } catch (const std::exception &e) {
     LoadResult r;
@@ -7319,6 +7704,11 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     // `args:` would be (expand_load), so its guards, resolver and component paths are the same.
     Ctx ctx;
     ctx.app = &app;
+    CovLoad cov; // ACV-4 what the load records, with coverage on
+    if (coverage_tables *tables = exec_coverage(app)) {
+      cov.table = &tables->doc;
+      ctx.cov = &cov;
+    }
     ctx.base_dir = req.base_dir;
     ctx.sources = std::make_shared<std::vector<std::string>>();
     ctx.source_stamps = std::make_shared<std::map<std::string, std::int64_t>>();
@@ -7389,7 +7779,7 @@ AppInfo read_app_info(cvc::app &app, const std::string &uri, const std::string &
                                           [&] { return YAML::Load(res.content); }, more);
     info.meta = doc.IsMap() ? parse_meta(doc["meta"]) : Meta{};
   } catch (const std::exception &e) {
-    info.error = "ari: app-info '" + uri + "' parse error: " + e.what();
+    info.error = "ari: app-info '" + uri + "' parse error: " + yaml_error_text(e);
     return info;
   }
   // Its icons' files are the document's: relative to its own directory (a URL's is the URL's).
@@ -7425,7 +7815,7 @@ LoadResult load_file(cvc::app &app, const std::string &path) {
     return r;
   } catch (const YAML::Exception &e) {
     LoadResult r;
-    r.error = std::string("ari: YAML parse error in '") + path + "': " + e.what();
+    r.error = std::string("ari: YAML parse error in '") + path + "': " + yaml_error_text(e);
     return r;
   } catch (const std::exception &e) {
     LoadResult r;
@@ -7503,7 +7893,7 @@ ValidationResult validate_string(cvc::app &app, const std::string &yaml) {
     doc = YAML::Load(yaml);
   } catch (const std::exception &e) {
     ValidationResult v;
-    v.error = std::string("ari: YAML parse error: ") + e.what();
+    v.error = std::string("ari: YAML parse error: ") + yaml_error_text(e);
     return v;
   }
   return validate_node(app, doc, std::string());
@@ -7519,7 +7909,7 @@ ValidationResult validate_file(cvc::app &app, const std::string &path) {
     return v;
   } catch (const std::exception &e) {
     ValidationResult v;
-    v.error = std::string("ari: YAML parse error in '") + path + "': " + e.what();
+    v.error = std::string("ari: YAML parse error in '") + path + "': " + yaml_error_text(e);
     return v;
   }
   return validate_node(app, doc, path);
@@ -7537,6 +7927,157 @@ bool parse_value(const std::string &text, Value &out, std::string *why) {
 }
 
 bool have_yaml() { return true; }
+
+// ---- ACV-4 the static walk (doc_coverage.h census_file) ---------------------------------------
+
+namespace {
+
+// Each of a file's units: templates and prototypes: entries, instantiated once with the args they
+// declare, as an include: or use: with none would: the ones nothing includes are walked too.
+// Their imports are read for the includes inside them, as the load does.
+void census_templates(cvc::app &app, const YAML::Node &doc, const std::string &dir,
+                      const std::string &self, CovLoad &cov) {
+  if (!doc.IsMap())
+    return;
+  Ctx ctx;
+  ctx.app = &app;
+  ctx.base_dir = dir;
+  ctx.source = self;
+  ctx.cov = &cov;
+  ctx.sources = std::make_shared<std::vector<std::string>>();
+  ctx.source_stamps = std::make_shared<std::map<std::string, std::int64_t>>();
+  ctx.imported.insert(self);
+  parse_units(ctx, doc);
+  if (const YAML::Node units = doc["units"]; units && units.IsMap())
+    for (const auto &kv : units) {
+      if (!kv.first.IsScalar())
+        continue;
+      const std::string name = kv.first.Scalar();
+      ctx.units[name] = kv.second; // its own, a fallback: one too
+      ctx.unit_sources[name] = self;
+      if (!ctx.expanding.insert(name).second)
+        continue;
+      ctx.nesting = std::make_shared<Nesting>(); // one too deep stops only itself
+      const std::size_t noted = cov.clones.size();
+      Widget w;
+      parse_widget(ctx, instantiate_unit(ctx, kv.second, YAML::Node(), YAML::Node(), name), w);
+      ctx.expanding.erase(name);
+      cov.clones.resize(noted);
+    }
+  if (const YAML::Node ps = doc["prototypes"]; ps && ps.IsMap()) {
+    for (const auto &kv : ps)
+      if (kv.first.IsScalar() && kv.second.IsMap())
+        ctx.prototypes[kv.first.Scalar()] = kv.second;
+    std::vector<std::string> names;
+    for (const auto &kv : ctx.prototypes)
+      names.push_back(kv.first);
+    for (const std::string &name : names) {
+      YAML::Node site(YAML::NodeType::Map); // made here: it has no position, so is no element
+      site["use"] = name;
+      ctx.nesting = std::make_shared<Nesting>();
+      SceneNode sn;
+      parse_scene_node(ctx, site, sn);
+    }
+  }
+}
+
+// Every node of a file's YAML by where it starts, values (sequence items too) and keys apart, each
+// with its key path (`root[3].button`, `units.card`).
+struct CovIndex {
+  using at = std::pair<std::uint32_t, std::uint32_t>;
+  std::map<at, std::pair<std::string, YAML::Node>> values, keys;
+};
+void cov_index(const YAML::Node &n, const std::string &path, CovIndex &ix) {
+  const auto at = [](const YAML::Node &x) {
+    const YAML::Mark m = x.Mark();
+    return CovIndex::at(static_cast<std::uint32_t>(m.line) + 1,
+                        static_cast<std::uint32_t>(m.column) + 1);
+  };
+  if (!n.Mark().is_null())
+    ix.values.emplace(at(n), std::make_pair(path, n));
+  if (n.IsMap()) {
+    for (const auto &kv : n) {
+      const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string("?");
+      const std::string p = path.empty() ? key : path + "." + key;
+      if (!kv.first.Mark().is_null())
+        ix.keys.emplace(at(kv.first), std::make_pair(p, kv.second));
+      cov_index(kv.second, p, ix);
+    }
+  } else if (n.IsSequence()) {
+    std::size_t i = 0;
+    for (const auto &c : n)
+      cov_index(c, path + "[" + std::to_string(i++) + "]", ix);
+  }
+}
+
+} // namespace
+
+doc_census census_file(cvc::app &app, const std::string &path) {
+  doc_census out;
+  doc_coverage table; // the walk's own: apart from any run's counts
+  CovLoad cov;
+  cov.table = &table;
+  cov.census = true;
+  YAML::Node doc;
+  try {
+    const std::string self = resolve_file_path(path, std::string());
+    const std::string dir = std::filesystem::path(self).parent_path().string();
+    bool more = false;
+    doc = first_document([&] { return YAML::LoadAllFromFile(path); },
+                         [&] { return YAML::LoadFile(path); }, more);
+    out.file = doc_coverage::normal_file(self);
+    load_node(app, doc, dir, self, more, &cov);
+    census_templates(app, doc, dir, self, cov);
+  } catch (const std::exception &e) {
+    out.error = "ari: census of '" + path + "': " + e.what();
+    return out;
+  }
+  CovIndex ix;
+  cov_index(doc, std::string(), ix);
+  std::size_t forms = 0;
+  for (doc_element e : table.elements()) {
+    if (e.file != out.file)
+      continue;
+    e.parsed = 0;
+    const bool keyed = e.kind == doc_element_kind::block || e.kind == doc_element_kind::data ||
+                       e.kind == doc_element_kind::config;
+    const auto &where = keyed ? ix.keys : ix.values;
+    if (e.kind == doc_element_kind::function) {
+      e.key_path = "functions[" + std::to_string(forms++) + "]";
+    } else if (const auto it = where.find({e.line, e.column}); it != where.end()) {
+      e.key_path = it->second.first;
+    } else {
+      out.unplaced.push_back(std::string(to_string(e.kind)) + " " + std::to_string(e.line) + ":" +
+                             std::to_string(e.column));
+      continue;
+    }
+    out.elements.push_back(std::move(e));
+  }
+  for (doc_scalar s : table.scalars()) {
+    if (s.file != out.file)
+      continue;
+    const auto it = ix.values.find({s.line, s.column});
+    if (it == ix.values.end() || !it->second.second.IsScalar()) {
+      out.unplaced.push_back("scalar " + std::to_string(s.line) + ":" + std::to_string(s.column));
+      continue;
+    }
+    s.parsed = 0;
+    s.key_path = it->second.first;
+    s.text = it->second.second.Scalar();
+    out.scalars.push_back(std::move(s));
+  }
+  for (doc_coverage::predicate_place p : table.predicate_places()) // ACV-5 its branches
+    if (p.file == out.file)
+      out.predicates.push_back(std::move(p));
+  std::sort(out.elements.begin(), out.elements.end(),
+            [](const doc_element &a, const doc_element &b) {
+              return std::tie(a.line, a.column, a.kind) < std::tie(b.line, b.column, b.kind);
+            });
+  std::sort(out.scalars.begin(), out.scalars.end(), [](const doc_scalar &a, const doc_scalar &b) {
+    return std::tie(a.line, a.column) < std::tie(b.line, b.column);
+  });
+  return out;
+}
 
 #else // !CVC_ARIADNE_HAVE_YAML — stub: the rest of Ariadne still builds/runs.
 
@@ -7577,6 +8118,11 @@ bool parse_value(const std::string &, Value &, std::string *why) {
   return false;
 }
 bool have_yaml() { return false; }
+doc_census census_file(cvc::app &, const std::string &path) {
+  doc_census out;
+  out.error = "ari: census of '" + path + "': " + unavailable().error;
+  return out;
+}
 
 #endif
 

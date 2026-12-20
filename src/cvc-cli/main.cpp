@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cvc/ariadne/doc_coverage.h> // cvc coverage report (ACV-3)
 #include <cvc/ariadne/host_signals.h>
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
@@ -52,6 +53,8 @@
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/super_secondary.h>
+#include <cvc/geometry/super_secondary_params.h>
 #include <cvc/geometry/surface_curation.h>
 #include <cvc/geometry/surface_curation_params.h>
 #include <cvc/geometry/tight_cocone.h>
@@ -59,6 +62,7 @@
 #include <cvc/geometry/tiler.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/f2d_io.h>
 #include <cvc/mol/groups.h>
@@ -71,6 +75,7 @@
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/nav_panels.h>
 #include <cvc/nav/nav_scrub.h>
+#include <cvc/nav/run_collection.h>
 #include <cvc/nav/run_log.h>
 #include <cvc/nav/sim_world_trace.h>
 #include <cvc/ph/compose.h>
@@ -84,12 +89,18 @@
 #include <cvc/state/distributed_state_session.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_distributed_admin.h>
+#include <cvc/state/state_exec/coverage.h>        // cvc exec --coverage (ACV-3)
+#include <cvc/state/state_exec/coverage_file.h>   // its shard
+#include <cvc/state/state_exec/coverage_report.h> // dsl_shard
 #include <cvc/state/state_exec/exec_coordinator.h>
 #include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/printer.h> // cvc exec --print
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
 #include <cvc/volume/dicom.h>
+#include <cvc/volume/hls_surface.h>
+#include <cvc/volume/hls_surface_params.h>
 #include <cvc/volume/mat_file.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
@@ -111,6 +122,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -943,6 +955,96 @@ static int cmd_cocone(cvc::app &app, int argc, char **argv) {
 }
 
 // ---------------------------------------------------------------------------
+// cvc hls: cvc::hls_surface (cvc/volume/hls_surface.h), the HLevelSet port
+// ---------------------------------------------------------------------------
+
+// VolumeRover2's HLS Surface had a dialog, TexMol's T2 a menu item and MMHLS a command line of its
+// own (its multi-domain scheme, here --scheme multi_domain), so there are no legacy flags to take.
+// A molecule's file, read with the read flags (defined with the molecule commands below).
+static cvc::mol::molecule read_molecule_arg(cvc::app &app, const po::variables_map &vm,
+                                            const char *cmd);
+
+static int cmd_hls(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc hls - a higher-order level set's field through a point cloud or a molecule's atoms "
+      "(cvc::hls_surface; the HLevelSet port, VolumeRover2's Tools > HLS Surface and TexMol's "
+      "T2)\n\n"
+      "Writes the level-set function as a volume, larger outside; its isosurface at the printed "
+      "isovalue is the surface (cvc iso OUTPUT surface.off --isovalue X draws it). Points: the "
+      "Xu-Li method, --edge-length their spacing; atoms: each atom's Gaussian at its radius, "
+      "TexMol's SES, --dim the grid's size. --source auto reads a molecule file (PDB, PQR, XYZR) "
+      "as atoms and anything else, a .pts included, as points.\n\n"
+      "Examples:\n"
+      "  cvc hls scan.off scan_hls.rawiv --iterations 2 --edge-length 0.8 --max-dim 64\n"
+      "  cvc hls 1grl.pdb 1grl_hls.rawiv --dim 64 --iterations 2\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (its points) or molecule (its atoms)")(
+      "output,o", po::value<std::string>()->required(),
+      "output volume")("source", po::value<std::string>()->default_value("auto"),
+                       "auto, points or atoms: how the input is read")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::hls_surface_params>(desc);
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::hls_surface_params> pr =
+      cvc::params_from_options<cvc::hls_surface_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc hls: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  std::string source = vm["source"].as<std::string>();
+  if (source == "auto") {
+    std::string ext = std::filesystem::path(input).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    const std::vector<std::string> mol_exts = cvc::mol::molecule_read_extensions(app);
+    const bool molecule =
+        ext != ".pts" && std::find(mol_exts.begin(), mol_exts.end(), ext) != mol_exts.end();
+    source = molecule ? "atoms" : "points";
+  }
+  if (source != "points" && source != "atoms")
+    throw std::runtime_error("cvc hls: --source is auto, points or atoms, not '" + source + "'");
+
+  // The stepper, so a long run can report its progress.
+  std::unique_ptr<cvc::hls_surface_stepper> stepper;
+  if (source == "atoms") {
+    stepper = std::make_unique<cvc::hls_surface_stepper>(app, read_molecule_arg(app, vm, "hls"),
+                                                         pr.value);
+  } else {
+    cvc::geometry in(app, input);
+    if (in.num_points() == 0)
+      throw std::runtime_error("cvc hls: " + input + " has no points");
+    stepper = std::make_unique<cvc::hls_surface_stepper>(app, in, pr.value);
+  }
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper->step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc hls: " << stepper->status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  cvc::hls_surface_result r = stepper->take();
+  r.field.write(output);
+  std::cout << "Wrote a " << r.field.XDim() << "x" << r.field.YDim() << "x" << r.field.ZDim()
+            << " level-set field of " << r.inputs << " " << cvc::to_string(r.source) << " ("
+            << r.iterations << " iterations) to " << output << "; its surface is at isovalue "
+            << std::setprecision(9) << r.isovalue << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // cvc pockets: cvc::pocket_tunnel (cvc/geometry/pocket_tunnel.h), the PocketTunnel port
 // ---------------------------------------------------------------------------
 
@@ -1124,6 +1226,148 @@ static int cmd_curate(cvc::app &app, int argc, char **argv) {
             << " tunnels, " << r.pockets << " pockets, " << r.voids << " voids; " << r.filled_cells
             << " cells); wrote " << r.surface.num_tris() << " triangles over "
             << r.surface.num_points() << " of " << r.points << " points to " << output << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cvc supersecondary: cvc::super_secondary_structures (cvc/geometry/super_secondary.h), the
+// SuperSecondaryStructures port
+// ---------------------------------------------------------------------------
+
+// The legacy flags of SuperSecondaryStructures' command line (its main(), commented out in
+// supersecondary_structures.cpp): -rc (Robust Cocone), -thif and -thff (degrees), -mr (the merge
+// ratio, which the library squares, as the port does), -opc (the segments written), and -L (a
+// longer banner: accepted and ignored). The rest passes through.
+static std::vector<std::string> supersecondary_legacy_flags(int argc, char **argv,
+                                                            std::vector<std::string> &notes) {
+  std::vector<std::string> out;
+  const double deg = 3.14159265358979323846 / 180.0;
+  auto value = [&](int &i, const std::string &flag) -> std::string {
+    if (i + 1 >= argc)
+      throw std::runtime_error("cvc supersecondary: " + flag + " needs a value");
+    return argv[++i];
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "-rc") {
+      out.push_back("--robust");
+    } else if (a == "-thif" || a == "-thff") {
+      const double d = std::stod(value(i, a));
+      out.push_back(std::string(a == "-thif" ? "--theta-if=" : "--theta-ff=") +
+                    boost::lexical_cast<std::string>(d * deg));
+    } else if (a == "-mr") {
+      out.push_back("--merge-ratio=" + value(i, a));
+    } else if (a == "-opc") {
+      out.push_back("--segments=" + value(i, a));
+    } else if (a == "-L") {
+      notes.push_back("-L is accepted and ignored: there is no banner");
+    } else {
+      out.push_back(a);
+    }
+  }
+  return out;
+}
+
+static int cmd_supersecondary(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc supersecondary - a shape's inside split into segments (super-secondary structures; the "
+      "VolumeRover SuperSecondaryStructures port)\n\n"
+      "Reads the input's points (a molecule's surface, or any closed mesh's vertices), runs Tight "
+      "Cocone through them, and splits the inside into the stable manifolds of the distance "
+      "function's maxima, merging two neighbours when each maximum's radius over the circumradius "
+      "of the facet between them is below --merge-ratio. Writes the largest --segments segments to "
+      "the output in one geometry, each in its own colour (.rawc keeps the colours), and with "
+      "--each, each to a file of its own beside the output (out_00.rawc, ...); --surface writes "
+      "Tight Cocone's watertight surface. Prints every segment, the largest first: its volume, "
+      "cells and maxima; --features writes the same lines to a file. The legacy flags -rc -thif "
+      "-thff -mr -opc (and the ignored -L) are accepted.\n\n"
+      "Example:\n"
+      "  cvc supersecondary surface.off -o segments.rawc --segments 5 --each\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (only its points are read)")(
+      "output,o", po::value<std::string>()->required(),
+      "output geometry for the segments, each in its colour")(
+      "each", "also write each segment beside the output, out_NN.<ext>")(
+      "surface", po::value<std::string>(), "an output geometry for the watertight surface")(
+      "features", po::value<std::string>(), "a text file listing every segment, a line each")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::super_secondary_params>(desc);
+
+  std::vector<std::string> notes;
+  const std::vector<std::string> args = supersecondary_legacy_flags(argc, argv, notes);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(args).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  for (const std::string &n : notes)
+    std::cerr << "cvc supersecondary: " << n << "\n";
+  const cvc::param_result<cvc::super_secondary_params> pr =
+      cvc::params_from_options<cvc::super_secondary_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc supersecondary: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  cvc::geometry in(app, input);
+  if (in.num_points() == 0)
+    throw std::runtime_error("cvc supersecondary: " + input + " has no points");
+
+  // The stepper, so a long run can report its progress.
+  cvc::super_secondary_stepper stepper(in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc supersecondary: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const cvc::super_secondary_result r = stepper.take();
+  // The segments in one geometry, each in its colour (as super-secondary.compute's "all").
+  cvc::geometry all;
+  for (const cvc::geometry &g : r.segments) {
+    const auto base = cvc::geometry::index_t(all.points().size());
+    all.points().insert(all.points().end(), g.const_points().begin(), g.const_points().end());
+    all.colors().insert(all.colors().end(), g.const_colors().begin(), g.const_colors().end());
+    for (const cvc::geometry::tri_t &t : g.const_tris())
+      all.tris().push_back(cvc::geometry::tri_t{{t[0] + base, t[1] + base, t[2] + base}});
+  }
+  cvc::write_geometry(app, all, output);
+  if (vm.count("each"))
+    for (std::size_t k = 0; k < r.segments.size(); ++k) {
+      char suffix[16];
+      std::snprintf(suffix, sizeof suffix, "_%02zu", k);
+      cvc::write_geometry(app, r.segments[k], beside_output(output, suffix));
+    }
+  if (vm.count("surface"))
+    cvc::write_geometry(app, r.surface, vm["surface"].as<std::string>());
+
+  std::ostringstream list;
+  list.precision(10);
+  for (std::size_t k = 0; k < r.features.size(); ++k) {
+    const cvc::super_secondary_segment &f = r.features[k];
+    list << k << " volume " << f.volume << " cells " << f.cells << " maxima " << f.maxima
+         << " shown " << f.shown << "\n";
+  }
+  if (vm.count("features")) {
+    const std::string path = vm["features"].as<std::string>();
+    std::ofstream f(path);
+    if (!f)
+      throw std::runtime_error("cvc supersecondary: cannot write " + path);
+    f << "# cvc supersecondary " << input << ": index volume cells maxima shown\n" << list.str();
+  }
+  for (const std::string &w : r.warnings)
+    std::cerr << "cvc supersecondary: warning: " << w << "\n";
+  std::cout << list.str();
+  std::cout << "Wrote " << r.segments.size() << " of " << r.features.size() << " segments ("
+            << all.num_tris() << " triangles) from " << r.points << " points to " << output << "\n";
   return 0;
 }
 
@@ -1394,12 +1638,13 @@ static std::string degrees(double radians) {
 
 static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
-      "cvc mol-info - what a molecule file holds (PDB, PQR, XYZR, PTS)\n\n"
+      "cvc mol-info - what a molecule file holds (PDB, mmCIF, PQR, XYZR, PTS)\n\n"
       "Prints the entry, its atoms, models, chains, residues and secondary structures, and its "
       "bounds. --tree prints TexMol's PDBParser group tree (cvc::mol::build_group_tree); "
       "--torsions each residue's torsion angles in degrees (cvc::mol::torsions).\n\n"
       "Example:\n"
-      "  cvc mol-info 1grl.pdb --torsions\n");
+      "  cvc mol-info 1grl.pdb --torsions\n"
+      "  cvc mol-info 9dyz.cif\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "tree", po::bool_switch(), "print the group tree")("torsions", po::bool_switch(),
@@ -1429,10 +1674,10 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
     sheets += s.type == cvc::mol::secondary_structure::kind::sheet ? 1 : 0;
     turns += s.type == cvc::mol::secondary_structure::kind::turn ? 1 : 0;
   }
+  // Each chain once, in file order, by its whole name (mmCIF's can be longer than one character).
   std::string chains;
-  for (char c : cvc::mol::chain_ids(m))
-    chains += chains.empty() ? std::string(1, c == ' ' ? '_' : c)
-                             : std::string(" ") + (c == ' ' ? '_' : c);
+  for (const std::string &c : cvc::mol::chain_ids(m))
+    chains += (chains.empty() ? "" : " ") + cvc::mol::chain_label(c);
   const std::array<double, 6> b = m.bounds();
   std::cout << "entry:      " << (m.id.empty() ? "-" : m.id) << "\n";
   if (!m.title.empty())
@@ -1453,7 +1698,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
       const char *kind = r.type == cvc::mol::residue_torsions::kind::amino_acid   ? "amino_acid"
                          : r.type == cvc::mol::residue_torsions::kind::nucleotide ? "nucleotide"
                                                                                   : "other";
-      std::cout << (r.chain == ' ' ? '_' : r.chain) << " " << r.residue_seq
+      std::cout << cvc::mol::chain_label(r.chain) << " " << r.residue_seq
                 << (r.insertion == ' ' ? std::string() : std::string(1, r.insertion)) << " "
                 << (r.residue.empty() ? "-" : r.residue) << " " << kind << " ";
       if (r.type == cvc::mol::residue_torsions::kind::nucleotide)
@@ -1471,11 +1716,12 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
 static int cmd_mol_convert(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
       "cvc mol-convert - write a molecule in another format (PDB, PQR, XYZR, PTS), by the "
-      "output's extension\n\n"
+      "output's extension; it reads mmCIF too\n\n"
       "The read flags choose what is read (a model, hetero atoms, water, hydrogens) and the "
       "radii a PDB file lacks (from TexMol's residue-atom table).\n\n"
       "Example:\n"
-      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n");
+      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n"
+      "  cvc mol-convert 9dyz.cif 9dyz.pdb\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "output,o", po::value<std::string>()->required(), "output molecule");
@@ -1839,6 +2085,196 @@ static int cmd_mol_f2d(cvc::app &app, int argc, char **argv) {
   cvc::mol::write_molecule(app, f.atoms, pqr);
   std::cout << "Wrote " << out << " and " << pqr << " (" << f.size() << " records from "
             << m.atoms.size() << " atoms and " << points.points.size() << " points)\n";
+  return 0;
+}
+
+// The file names a docking run gives the engine, as flags.
+static void add_dock_input_options(po::options_description &desc) {
+  desc.add_options()("receptor-f2d", po::value<std::string>(),
+                     "the receptor's .f2d (staticMolecule)")("ligand-f2d", po::value<std::string>(),
+                                                             "the ligand's .f2d (movingMolecule)")(
+      "receptor-pqr", po::value<std::string>(), "the receptor's PQR (staticMoleculePQR)")(
+      "ligand-pqr", po::value<std::string>(), "the ligand's PQR (movingMoleculePQR)")(
+      "receptor-quad", po::value<std::string>(),
+      "the receptor's quadrature points (staticMoleculeQUAD)")(
+      "ligand-quad", po::value<std::string>(),
+      "the ligand's quadrature points")("rmsd-atoms", po::value<std::string>(),
+                                        "the RMSD reference a redocking run measures against")(
+      "rotations-file", po::value<std::string>(),
+      "the rotation set (rotFile; by default deg<rotation-separation>.mtx)")(
+      "grid-file", po::value<std::string>(), "the efficient grid sizes (effGridFile)")(
+      "pose-table", po::value<std::string>(), "where the engine writes its pose table (outFile)");
+}
+
+static void dock_inputs_from_options(const po::variables_map &vm, cvc::mol::dock_inputs &in) {
+  const std::pair<const char *, std::string *> paths[] = {
+      {"receptor-f2d", &in.receptor_f2d},   {"ligand-f2d", &in.ligand_f2d},
+      {"receptor-pqr", &in.receptor_pqr},   {"ligand-pqr", &in.ligand_pqr},
+      {"receptor-quad", &in.receptor_quad}, {"ligand-quad", &in.ligand_quad},
+      {"rmsd-atoms", &in.rmsd_atoms},       {"rotations-file", &in.rotations_file},
+      {"grid-file", &in.grid_file},         {"pose-table", &in.output},
+  };
+  for (const auto &p : paths)
+    if (vm.count(p.first))
+      *p.second = vm[p.first].as<std::string>();
+}
+
+static int cmd_mol_dock_input(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-dock-input - F2Dock's parameter file for a docking run (cvc::mol::dock_params, "
+      "TexMol's F2DockClient)\n\n"
+      "Writes the .inp F2Dock reads: a key and a value a line. The parameter flags are "
+      "dock_params' fields (docs/PORT_PARAMETERS.md); --preset sets the weights and the peak "
+      "count of --complex first, so a flag after it still wins. --from reads an existing .inp and "
+      "writes it again, keeping every key dock_params does not model, which is how a legacy job's "
+      "file is brought up to date. Nothing here runs a docking: the engine is F2Dock's own.\n\n"
+      "Examples:\n"
+      "  cvc mol-dock-input 1ACB.inp --receptor-f2d 1ACB_r.f2d --ligand-f2d 1ACB_l.f2d \\\n"
+      "      --pose-table 1ACB_out.txt --complex enzyme --preset\n"
+      "  cvc mol-dock-input new.inp --from old.inp --threads 8 --rerank\n");
+  desc.add_options()("help,h", "show help")("output,o", po::value<std::string>()->required(),
+                                            "the .inp to write ('-' writes to stdout)")(
+      "from", po::value<std::string>(), "an existing .inp the parameters start from")(
+      "preset", "apply the complex type's preset weights before the other flags");
+  add_dock_input_options(desc);
+  cvc::add_param_options<cvc::mol::dock_params>(desc);
+  po::positional_options_description pos;
+  pos.add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  cvc::mol::dock_input in;
+  if (vm.count("from"))
+    in = cvc::mol::read_dock_input(app, vm["from"].as<std::string>());
+  // --complex first, so --preset knows which preset, then the preset, then every flag over it.
+  const cvc::param_result<cvc::mol::dock_params> named =
+      cvc::params_from_options<cvc::mol::dock_params>(vm, std::string(), in.params);
+  if (!named.ok())
+    throw std::runtime_error("cvc mol-dock-input: " + named.message());
+  cvc::mol::dock_params base = in.params;
+  base.complex = named.value.complex;
+  if (vm.count("preset"))
+    cvc::mol::apply_complex_preset(base, base.complex);
+  const cvc::param_result<cvc::mol::dock_params> p =
+      cvc::params_from_options<cvc::mol::dock_params>(vm, std::string(), base);
+  if (!p.ok())
+    throw std::runtime_error("cvc mol-dock-input: " + p.message());
+  in.params = p.value;
+  dock_inputs_from_options(vm, in.inputs);
+  const std::string out = vm["output"].as<std::string>();
+  if (out == "-") {
+    cvc::mol::write_dock_input(std::cout, in);
+    return 0;
+  }
+  cvc::mol::write_dock_input(app, in, out);
+  std::cout << "Wrote " << out << ": a " << cvc::param_detail::scalar_text(in.params.complex)
+            << " run of " << in.params.rotations << " rotations at " << in.params.grid_spacing
+            << " A, keeping " << in.params.solutions << " poses"
+            << (in.inputs.extra.empty()
+                    ? std::string()
+                    : " (" + std::to_string(in.inputs.extra.size()) + " other engine keys kept)")
+            << "\n";
+  return 0;
+}
+
+static int cmd_mol_dock_results(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-dock-results - F2Dock's pose table: its poses, its statistics, and a pose applied "
+      "to the ligand (cvc::mol::dock_results)\n\n"
+      "Reads the table F2Dock writes (its runs name it <name>_out.txt) and prints the run's "
+      "statistics and the best --top poses, best first; the columns are read by the file's COLNAME "
+      "lines, so the 32-column table, the 29-column one and GB-Rerank's all read. With --ligand "
+      "and --output it writes that ligand under the pose of --rank (x' = M x + t), the file's "
+      "format by its extension, and prints the RMSD against --reference when there is one.\n\n"
+      "Examples:\n"
+      "  cvc mol-dock-results 1ACB_out.txt --top 20\n"
+      "  cvc mol-dock-results 1ACB_out.txt --ligand 1ACB_l.pdb --rank 1 --output pose1.pdb\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "the pose table (F2Dock's .out)")(
+      "top", po::value<int>()->default_value(10), "how many poses to print (0: none, -1: all)")(
+      "csv", "print the poses as CSV, one row a pose")("ligand", po::value<std::string>(),
+                                                       "a ligand molecule to put under a pose")(
+      "rank", po::value<int>()->default_value(1), "which pose --ligand is put under (1 the best)")(
+      "output,o", po::value<std::string>(), "where the posed ligand is written")(
+      "reference", po::value<std::string>(),
+      "a molecule the posed ligand's RMSD is measured against");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const std::string input = vm["input"].as<std::string>();
+  const cvc::mol::dock_results r = cvc::mol::read_dock_results(app, input);
+  const cvc::mol::dock_statistics &s = r.statistics;
+  std::cout << input << ": " << r.poses.size() << " poses in " << s.columns << " columns"
+            << (r.reranked ? ", reranked by GB-Rerank" : "") << "\n";
+  if (!std::isnan(s.grid_spacing))
+    std::cout << "  grid spacing " << s.grid_spacing << " A";
+  if (s.rotations >= 0)
+    std::cout << (std::isnan(s.grid_spacing) ? "  " : ", ") << s.rotations << " rotations";
+  if (!std::isnan(s.compute_seconds))
+    std::cout << ", " << s.compute_seconds << " s of computation";
+  if (!std::isnan(s.total_seconds))
+    std::cout << ", " << s.total_seconds << " s in all";
+  if (!std::isnan(s.grid_spacing) || s.rotations >= 0 || !std::isnan(s.compute_seconds))
+    std::cout << "\n";
+  if (s.best_rank >= 0)
+    std::cout << "  best peak: rank " << s.best_rank << ", RMSD " << s.best_rmsd << " A\n";
+  const int top = vm["top"].as<int>();
+  const std::size_t rows =
+      top < 0 ? r.poses.size() : std::min<std::size_t>(r.poses.size(), std::size_t(top));
+  const bool csv = vm.count("csv") > 0;
+  if (rows > 0 && csv)
+    std::cout << "rank,score,shape,elec,hbond,vdw,clashes,conformation,rmsd\n";
+  else if (rows > 0)
+    std::cout << "    rank            score            shape  clashes      rmsd\n";
+  for (std::size_t i = 0; i < rows; ++i) {
+    const cvc::mol::dock_pose &p = r.poses[i];
+    if (csv) {
+      std::cout << p.rank << "," << p.score << "," << p.shape << "," << p.elec << "," << p.hbond
+                << "," << p.vdw << "," << p.clashes << "," << p.conformation << "," << p.rmsd
+                << "\n";
+      continue;
+    }
+    std::cout << std::setw(8) << p.rank << std::setw(17) << std::fixed << std::setprecision(5)
+              << p.score << std::setw(17) << p.shape << std::setw(9) << p.clashes << std::setw(10)
+              << std::setprecision(2) << p.rmsd << std::defaultfloat << "\n";
+  }
+  if (!vm.count("ligand"))
+    return 0;
+  const cvc::param_result<cvc::mol::molecule_read_params> pr =
+      cvc::params_from_options<cvc::mol::molecule_read_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc mol-dock-results: " + pr.message());
+  const int rank = vm["rank"].as<int>();
+  const cvc::mol::dock_pose *pose = r.pose_of_rank(rank);
+  if (!pose)
+    throw std::runtime_error("cvc mol-dock-results: " + input + " has no pose of rank " +
+                             std::to_string(rank));
+  const cvc::mol::molecule ligand =
+      cvc::mol::read_molecule(app, vm["ligand"].as<std::string>(), pr.value);
+  const cvc::mol::molecule posed = cvc::mol::apply_pose(ligand, *pose);
+  if (vm.count("output")) {
+    const std::string out = vm["output"].as<std::string>();
+    cvc::mol::write_molecule(app, posed, out);
+    std::cout << "Wrote " << out << ": " << posed.atoms.size() << " atoms of "
+              << vm["ligand"].as<std::string>() << " under the pose of rank " << pose->rank << "\n";
+  }
+  if (vm.count("reference")) {
+    const cvc::mol::molecule reference =
+        cvc::mol::read_molecule(app, vm["reference"].as<std::string>(), pr.value);
+    std::cout << "  RMSD against " << vm["reference"].as<std::string>() << ": "
+              << cvc::mol::pose_rmsd(posed, reference) << " A\n";
+  }
   return 0;
 }
 
@@ -2896,13 +3332,26 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "Examples:\n"
       "  cvc exec -e '(+ 1 2 3)'\n"
       "  cvc exec -f script.sx\n"
-      "  cvc exec -e '(state-set! \"scene.camera.x\" 1.5)'\n");
+      "  cvc exec -f script.clew                (a *.clew file is read as clew, docs/CLEW.md)\n"
+      "  cvc exec -e '(state-set! \"scene.camera.x\" 1.5)'\n"
+      "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
+      "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
                                             "expression to evaluate")(
       "file,f", po::value<std::string>(), "script file to execute")(
       "max-steps", po::value<uint64_t>()->default_value(0), "max steps (0 = unlimited)")(
       "max-time", po::value<double>()->default_value(0.0), "max time in seconds (0 = unlimited)")(
-      "name,n", po::value<std::string>()->default_value("cli"), "process name");
+      "name,n", po::value<std::string>()->default_value("cli"), "process name")(
+      "coverage", po::value<std::string>(),
+      "DSL coverage: write an ari-coverage/1 shard into DIR (CVC_ARI_COVERAGE=DIR does too); "
+      "cvc coverage report adds shards up")(
+      "dialect", po::value<std::string>(),
+      "how the script is written: sexp or clew (docs/CLEW.md); by default a file named *.clew "
+      "is clew and anything else s-expressions")(
+      "print", po::value<std::string>(),
+      "write the script's forms to stdout as sexp or clew (docs/CLEW.md), instead of running it; "
+      "comments are not kept")("width", po::value<std::size_t>()->default_value(96),
+                               "with --print: the columns a line may take before a list breaks");
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
@@ -2915,6 +3364,12 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   if (!vm.count("expression") && !vm.count("file"))
     throw std::runtime_error("Either -e <expression> or -f <file> is required");
 
+  // DSL coverage (ACV-3): --coverage DIR, else CVC_ARI_COVERAGE. Off, nothing below is made.
+  std::string coverage_dir = vm.count("coverage") ? vm["coverage"].as<std::string>() : "";
+  if (coverage_dir.empty())
+    if (const char *env = std::getenv(cvc::state_exec::kCoverageEnv))
+      coverage_dir = env;
+
   std::string script;
   if (vm.count("file")) {
     std::ifstream f(vm["file"].as<std::string>());
@@ -2925,15 +3380,58 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     script = vm["expression"].as<std::string>();
   }
 
+  // How the script is written: --dialect, else clew for a *.clew file, else s-expressions.
+  const auto dialect_named = [](const std::string &option, const std::string &name) {
+    if (name == "clew")
+      return cvc::state_exec::text_dialect::clew;
+    if (name != "sexp")
+      throw std::runtime_error(option + " takes sexp or clew, not " + name);
+    return cvc::state_exec::text_dialect::sexp;
+  };
+  cvc::state_exec::text_dialect dialect = cvc::state_exec::text_dialect::sexp;
+  if (vm.count("dialect"))
+    dialect = dialect_named("--dialect", vm["dialect"].as<std::string>());
+  else if (vm.count("file") &&
+           std::filesystem::path(vm["file"].as<std::string>()).extension() == ".clew")
+    dialect = cvc::state_exec::text_dialect::clew;
+
+  if (vm.count("print")) {
+    cvc::state_exec::print_options popts;
+    popts.dialect = dialect_named("--print", vm["print"].as<std::string>());
+    popts.width = vm["width"].as<std::size_t>();
+    cvc::state_exec::parse_options read;
+    read.dialect = dialect;
+    std::cout << cvc::state_exec::print_script(cvc::state_exec::parse_all(script, read), popts);
+    return 0;
+  }
+
+  // The registry outlives the scheduler, which merges its counts into it as it goes.
+  std::unique_ptr<cvc::state_exec::coverage_registry> coverage;
+  if (!coverage_dir.empty()) {
+    coverage = std::make_unique<cvc::state_exec::coverage_registry>();
+    // A script file's forms are keyed by where they are written; an expression is anonymous.
+    if (vm.count("file")) {
+      const std::string file = vm["file"].as<std::string>();
+      std::error_code ec;
+      const std::filesystem::path p =
+          std::filesystem::weakly_canonical(std::filesystem::absolute(file, ec), ec);
+      coverage->add_text(script, coverage->add_origin({ec ? file : p.generic_string(), 1, 1,
+                                                       cvc::state_exec::source_style::none, ""}));
+    }
+  }
+
   cvc::state_exec::scheduler sched;
   sched.set_watch_root(&cvc::state::instance(app));
   sched.set_id("exec");
   sched.load_settings();
+  if (coverage)
+    sched.set_coverage(coverage.get());
 
   cvc::state_exec::execute_options opts;
   opts.name = vm["name"].as<std::string>();
   opts.max_steps = vm["max-steps"].as<uint64_t>();
   opts.max_time = vm["max-time"].as<double>();
+  opts.dialect = dialect;
 
   int pid = sched.execute(script, opts);
 
@@ -2947,9 +3445,26 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   }
 
   auto info = sched.get_process_info(pid);
+  if (coverage) {
+    sched.merge_coverage();
+    cvc::state_exec::coverage_file shard = cvc::state_exec::dsl_shard(*coverage, "cvc");
+    std::string error;
+    if (cvc::state_exec::write_shard(coverage_dir, shard, &error).empty())
+      std::cerr << "cvc exec: coverage: " << error << "\n";
+  }
   if (info && info->status == cvc::state_exec::process_status::killed)
     return 1;
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Coverage — the shards cvc exec --coverage (and Ariadne's hosts) write, reported
+// ---------------------------------------------------------------------------
+
+static int cmd_coverage(cvc::app &, int argc, char **argv) {
+  // argv[0] is the command's own name: the arguments follow it.
+  const std::vector<std::string> args(argv + (argc > 0 ? 1 : 0), argv + argc);
+  return cvc::ariadne::coverage_command(args, "cvc");
 }
 
 // ---------------------------------------------------------------------------
@@ -3723,12 +4238,15 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "                       --registry files\n"
       "  verify <id|spec>     make the world and print its digest and each layer's; exit 1 when\n"
       "                       --digest is given and differs\n"
-      "  family <family.json> its members, \"<index> <world id>\" a line (--range A..B for some;\n"
+      "  family <family>      its members, \"<index> <world id>\" a line (--range A..B for some;\n"
       "                       --specs for one spec a line, a registry file); --id prints the\n"
-      "                       family's id\n"
+      "                       family's id. A family is a family file or cvc:<name>, one of\n"
+      "                       libcvc's own (families)\n"
+      "  families [name]      libcvc's own families: each name, id, seeds, ranges and base\n"
+      "                       (--json: one JSON object a line); with a name, its file\n"
       "  split <split.json>   the split's id and each role's size, or --role R's world ids;\n"
-      "                       --family F.json checks it against its family (needed to list a\n"
-      "                       role of index ranges)\n"
+      "                       --family F checks it against its family (needed to list a role of\n"
+      "                       index ranges, unless the split's family is one of libcvc's own)\n"
       "  seal <manifest.json> write a cvc.world_manifest/1 into --store DIR; prints its digest\n"
       "  open <digest>        print a sealed manifest for --campaign NAME, logged in the store's\n"
       "                       open.log; a campaign's second open is refused unless --again\n\n"
@@ -3737,17 +4255,22 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "  cvc terrain resolve ad2ab8577294 --registry worlds.jsonl\n"
       "  cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>\n"
       "  cvc terrain family family.json --range 1..100 --specs > worlds.jsonl\n"
+      "  cvc terrain family cvc:town --range 100000..100031\n"
+      "  cvc terrain families\n"
       "  cvc terrain split split.json --family family.json --role train\n"
       "  cvc terrain seal test.json --store /campaigns/sealed\n"
       "  cvc terrain open <64 hex> --store /campaigns/sealed --campaign spring-run\n");
   std::string op, what, expect, range, role, family_file, store, campaign;
   std::vector<std::string> registries, inputs;
-  bool params = false, canonical = false, specs = false, family_id = false, again = false;
-  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
-                                            "hash, resolve, verify, family, split, seal or open")(
-      "what", po::value<std::string>(&what)->required(),
-      "a spec, family, split or manifest file, an id or an id prefix, or a sealed digest")(
-      "params", po::bool_switch(&params), "hash/verify: the file is generated_world params JSON")(
+  bool params = false, canonical = false, specs = false, family_id = false, again = false,
+       json = false;
+  desc.add_options()("help,h",
+                     "show help")("op", po::value<std::string>(&op)->required(),
+                                  "hash, resolve, verify, family, families, split, seal or open")(
+      "what", po::value<std::string>(&what),
+      "a spec, family, split or manifest file, cvc:<name>, an id or an id prefix, or a sealed "
+      "digest")("params", po::bool_switch(&params),
+                "hash/verify: the file is generated_world params JSON")(
       "input", po::value<std::vector<std::string>>(&inputs)->composing(),
       "NAME=PATH: an input file (building_library, terrain_file); repeatable")(
       "registry", po::value<std::vector<std::string>>(&registries)->composing(),
@@ -3758,8 +4281,10 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "range", po::value<std::string>(&range), "family: A..B, the members to list")(
       "specs", po::bool_switch(&specs), "family: print each member's spec, one a line")(
       "id", po::bool_switch(&family_id), "family: print the family's id")(
-      "role", po::value<std::string>(&role), "split: list this role's world ids")(
-      "family", po::value<std::string>(&family_file), "split: the split's family file")(
+      "json", po::bool_switch(&json), "families: one JSON object a line")(
+      "role", po::value<std::string>(&role),
+      "split: list this role's world ids")("family", po::value<std::string>(&family_file),
+                                           "split: the split's family (a file or cvc:<name>)")(
       "store", po::value<std::string>(&store), "seal/open: the sealed store's directory")(
       "campaign", po::value<std::string>(&campaign), "open: the campaign opening it")(
       "again", po::bool_switch(&again), "open: open it though the campaign has (logged)");
@@ -3772,6 +4297,8 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
     return 0;
   }
   po::notify(vm);
+  if (what.empty() && op != "families")
+    throw std::invalid_argument("terrain " + op + " needs a file, an id or a digest");
 
   namespace w = cvc::world;
   std::map<std::string, std::string> paths; // name -> path
@@ -3817,8 +4344,17 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
     std::cout << w::world_spec_json(w::resolve_world(app, what)) << "\n";
     return 0;
   }
+  if (op == "families") {
+    if (what.empty()) {
+      std::cout << w::world_families_listing(json);
+      return 0;
+    }
+    w::world_family_named(what); // for a name libcvc does not ship, throws naming the ones it does
+    std::cout << *w::world_family_text(what);
+    return 0;
+  }
   if (op == "family") {
-    const w::world_family f = w::world_family::from_json(read_text(what));
+    const w::world_family f = w::world_family_from_ref(what);
     if (family_id) {
       std::cout << f.id() << "\n";
       if (canonical)
@@ -3853,19 +4389,23 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   }
   if (op == "split") {
     const w::world_split sp = w::world_split_from_json(read_text(what));
-    std::optional<w::world_family> fam;
-    if (!family_file.empty()) {
-      fam = w::world_family::from_json(read_text(family_file));
+    std::optional<w::world_family> fam =
+        family_file.empty() ? w::world_split_family(sp) : w::world_family_from_ref(family_file);
+    if (fam)
       w::world_split_check(sp, *fam);
-    }
     if (!role.empty()) {
       for (const std::string &id : w::world_split_members(sp, role, fam ? &*fam : nullptr))
         std::cout << id << "\n";
       return 0;
     }
     std::cout << "split   " << w::world_split_id(sp) << "\n";
-    if (!sp.family.empty())
-      std::cout << "family  " << sp.family << (fam ? " (checked)" : "") << "\n";
+    if (!sp.family.empty()) {
+      const std::string name = w::world_family_name_of(sp.family);
+      std::cout << "family  " << sp.family;
+      if (!name.empty())
+        std::cout << " (" << w::world_family_name_prefix() << name << ")";
+      std::cout << (fam ? " (checked)" : "") << "\n";
+    }
     for (const auto &[name, r] : sp.roles) {
       std::cout << "  " << name << std::string(name.size() < 12 ? 12 - name.size() : 1, ' ');
       if (!r.sealed.empty())
@@ -3896,7 +4436,8 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   }
   if (op != "verify")
     throw std::runtime_error("Unknown terrain operation: " + op +
-                             " (use hash, resolve, verify, family, split, seal or open)");
+                             " (use hash, resolve, verify, family, families, split, seal or "
+                             "open)");
   const w::world_spec s = looks_like_id(what) && !std::ifstream(what) ? w::resolve_world(app, what)
                                                                       : spec_of_file(what);
   const w::world_input_resolver here = [&](const std::string &name, const w::world_input &in) {
@@ -4343,6 +4884,21 @@ static void print_run_log(const cvc::nav::run_log &log, std::ostream &out) {
     out << "  arm " << a.slot << " " << a.name << ": "
         << (a.uri.empty() ? std::string("the built-in policy") : a.uri)
         << (a.sha256.empty() ? std::string() : " (sha256 " + a.sha256.substr(0, 16) + ")") << "\n";
+  if (!log.pair_columns().empty()) {
+    long with = 0;
+    for (long k = 0; k < log.ticks(); ++k)
+      with += log.has_pair(k);
+    out << "  pair columns:";
+    for (const std::string &c : log.pair_columns())
+      out << " " << c;
+    out << " (" << with << " of " << log.ticks() << " ticks)\n";
+  }
+  if (!log.events().empty()) {
+    out << "  events: " << log.events().size() << ",";
+    for (const std::string &k : log.event_kinds())
+      out << " " << k;
+    out << "\n";
+  }
   const std::vector<cvc::nav::panel_table> t = cvc::nav::arms_tables(log, log.ticks() - 1, 0);
   const cvc::nav::panel_table &stats = t.front();
   out << "  Stats, the last leg:\n   ";
@@ -4359,14 +4915,250 @@ static void print_run_log(const cvc::nav::run_log &log, std::ostream &out) {
     out << "  note: " << n << "\n";
 }
 
+// ── nav runs: run collections (docs/roadmap/NAV_RUN_COLLECTIONS.md) ──
+
+static std::vector<std::string> nav_runs_list(const std::string &csv) {
+  std::vector<std::string> out;
+  std::stringstream ss(csv);
+  std::string item;
+  while (std::getline(ss, item, ','))
+    if (!item.empty())
+      out.push_back(item);
+  return out;
+}
+
+static std::string nav_runs_num(double d) {
+  if (std::isnan(d))
+    return "-";
+  std::ostringstream o;
+  o << std::setprecision(4) << d;
+  return o.str();
+}
+
+static void nav_runs_table(const std::vector<std::string> &head,
+                           const std::vector<std::vector<std::string>> &rows, std::ostream &out) {
+  std::vector<std::size_t> w(head.size());
+  for (std::size_t c = 0; c < head.size(); ++c) {
+    w[c] = head[c].size();
+    for (const auto &r : rows)
+      w[c] = std::max(w[c], r[c].size());
+  }
+  for (std::size_t c = 0; c < head.size(); ++c)
+    out << (c ? "  " : "") << std::left << std::setw(static_cast<int>(w[c])) << head[c];
+  out << std::right << "\n";
+  for (const auto &r : rows) {
+    for (std::size_t c = 0; c < r.size(); ++c)
+      out << (c ? "  " : "") << std::left << std::setw(static_cast<int>(w[c])) << r[c];
+    out << std::right << "\n";
+  }
+}
+
+static int cmd_nav_runs(int argc, char **argv) {
+  po::options_description desc(
+      "cvc nav runs - read many training runs and episodes by world "
+      "(docs/roadmap/NAV_RUN_COLLECTIONS.md)\n\n"
+      "Operations:\n"
+      "  index DIR            write DIR's cvc.nav.runs/1 index from its run logs and histories\n"
+      "  ls RUNS...           the episodes (and trainings), filtered with --where\n"
+      "  agg RUNS...          a metric's mean per group and bin, the interval over worlds\n"
+      "  contrast RUNS...     B - A on a metric, paired on the collection's keys, per bin\n\n"
+      "RUNS are cvc.nav.runs/1 indexes, directories, run logs or histories.\n\n"
+      "  cvc nav runs index runs/b2 --out runs/b2/index.jsonl\n"
+      "  cvc nav runs ls runs/b2 --where \"world.role == 'test'\" --columns "
+      "world.short,policy,metrics.reach\n"
+      "  cvc nav runs agg runs/b2 --metric metrics.reach --group policy --bin world.amp_m --each\n"
+      "  cvc nav runs contrast runs/b2 --metric metrics.reach --a const --b state --bin "
+      "world.buildings "
+      "--quantiles 4 --trend world.buildings\n");
+  std::string op, where, metric, columns, group, bin, edges, a, b, by = "policy", trend, json, out,
+                                                                   cluster = "world";
+  std::vector<std::string> paths;
+  bool each = false;
+  int quantiles = 0, resamples = 2000, limit = 50;
+  std::uint64_t seed = 1;
+  double level = 0.95;
+  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
+                                            "index, ls, agg or contrast")(
+      "paths", po::value<std::vector<std::string>>(&paths)->required(), "the runs")(
+      "where", po::value<std::string>(&where), "keep the episodes for which this holds")(
+      "metric", po::value<std::string>(&metric), "agg, contrast: the column to average")(
+      "columns", po::value<std::string>(&columns), "ls: the columns to print (comma-separated)")(
+      "limit", po::value<int>(&limit)->default_value(50), "ls: at most this many rows (0: all)")(
+      "group", po::value<std::string>(&group), "agg: group by these columns (comma-separated)")(
+      "bin", po::value<std::string>(&bin), "agg, contrast: bin on this column")(
+      "each", po::bool_switch(&each), "each value of --bin its own bin")(
+      "edges", po::value<std::string>(&edges), "the bins' edges (comma-separated)")(
+      "quantiles", po::value<int>(&quantiles)->default_value(0),
+      "bins at this many quantiles of the per-world values")(
+      "a", po::value<std::string>(&a), "contrast: the baseline (a value of --by)")(
+      "b", po::value<std::string>(&b), "contrast: the one compared with it")(
+      "by", po::value<std::string>(&by)->default_value(by), "contrast: the column naming A and B")(
+      "trend", po::value<std::string>(&trend), "contrast: the slope of B - A against this column")(
+      "resamples", po::value<int>(&resamples)->default_value(2000), "bootstrap resamples")(
+      "seed", po::value<std::uint64_t>(&seed)->default_value(1),
+      "bootstrap seed")("level", po::value<double>(&level)->default_value(0.95), "interval level")(
+      "cluster", po::value<std::string>(&cluster)->default_value(cluster),
+      "the column whose values the bootstrap resamples")(
+      "json", po::value<std::string>(&json), "agg, contrast: also write the result here")(
+      "out", po::value<std::string>(&out), "index: the file to write (default: stdout)");
+  po::positional_options_description pos;
+  pos.add("op", 1).add("paths", -1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  if (op == "index") {
+    if (paths.size() != 1)
+      throw std::invalid_argument("index takes one directory");
+    const std::string text = cvc::nav::index_directory(paths[0]);
+    if (out.empty()) {
+      std::cout << text;
+    } else {
+      std::ofstream f(out);
+      if (!f)
+        throw std::runtime_error("cannot write " + out);
+      f << text;
+      std::cerr << "wrote " << out << "\n";
+    }
+    return 0;
+  }
+
+  const cvc::nav::run_collection c = cvc::nav::run_collection::open(paths);
+  const std::vector<std::size_t> rows = c.where(where);
+  for (const std::string &n : c.notes())
+    std::cerr << "note: " << n << "\n";
+  cvc::nav::run_bins bins;
+  bins.column = bin;
+  bins.each = each;
+  bins.quantiles = quantiles;
+  for (const std::string &e : nav_runs_list(edges))
+    bins.edges.push_back(std::stod(e));
+  cvc::nav::run_ci ci;
+  ci.resamples = resamples;
+  ci.seed = seed;
+  ci.level = level;
+  ci.cluster = cluster;
+  auto write_json = [&](const std::string &text) {
+    if (json.empty())
+      return;
+    std::ofstream f(json);
+    if (!f)
+      throw std::runtime_error("cannot write " + json);
+    f << text << "\n";
+  };
+
+  if (op == "ls") {
+    std::vector<std::string> cols = nav_runs_list(columns);
+    if (cols.empty())
+      cols = {"world.short", "world.role", "policy", "seed"};
+    if (columns.empty())
+      for (const cvc::nav::run_metric &m : c.metrics())
+        cols.push_back("metrics." + m.name);
+    std::vector<std::vector<std::string>> table;
+    for (std::size_t i : rows) {
+      if (limit > 0 && static_cast<int>(table.size()) >= limit)
+        break;
+      std::vector<std::string> r;
+      for (const std::string &col : cols) {
+        const cvc::nav::run_value *v = c.episodes()[i].get(col);
+        r.push_back(!v ? "-" : (v->text ? v->str : nav_runs_num(v->num)));
+      }
+      table.push_back(std::move(r));
+    }
+    std::cout << rows.size() << " of " << c.episodes().size() << " episodes, "
+              << c.trainings().size() << " trainings\n";
+    nav_runs_table(cols, table, std::cout);
+    return 0;
+  }
+  if (metric.empty())
+    throw std::invalid_argument(op + " needs --metric");
+  const std::string lvl = nav_runs_num(100.0 * level) + "%";
+  if (op == "agg") {
+    const cvc::nav::run_aggregate g =
+        cvc::nav::aggregate(c, rows, metric, nav_runs_list(group), bins, ci);
+    std::vector<std::string> head = nav_runs_list(group);
+    if (!bin.empty())
+      head.push_back(bin);
+    for (const char *h : {"worlds", "n", "mean"})
+      head.push_back(h);
+    head.push_back(lvl + " interval");
+    std::vector<std::vector<std::string>> table;
+    for (const cvc::nav::run_cell &cell : g.cells) {
+      std::vector<std::string> r = cell.group;
+      if (!bin.empty())
+        r.push_back(cell.bin);
+      r.push_back(std::to_string(cell.clusters));
+      r.push_back(std::to_string(cell.n));
+      r.push_back(nav_runs_num(cell.mean));
+      r.push_back("[" + nav_runs_num(cell.lo) + ", " + nav_runs_num(cell.hi) + "]");
+      table.push_back(std::move(r));
+    }
+    std::cout << metric << " over " << rows.size() << " episodes (" << g.missing
+              << " without it)\n";
+    nav_runs_table(head, table, std::cout);
+    write_json(g.to_json());
+    return 0;
+  }
+  if (op == "contrast") {
+    if (a.empty() || b.empty())
+      throw std::invalid_argument("contrast needs --a and --b");
+    const cvc::nav::run_contrast k = cvc::nav::contrast(c, rows, metric, a, b, bins, ci, trend, by);
+    std::vector<std::string> head;
+    if (!bin.empty())
+      head.push_back(bin);
+    for (const char *h : {"worlds", "pairs", "B - A"})
+      head.push_back(h);
+    head.push_back(lvl + " interval");
+    head.push_back("p");
+    head.push_back("p (Holm)");
+    head.push_back("all bins together");
+    std::vector<std::vector<std::string>> table;
+    for (const cvc::nav::run_cell &cell : k.cells) {
+      std::vector<std::string> r;
+      if (!bin.empty())
+        r.push_back(cell.bin);
+      r.push_back(std::to_string(cell.clusters));
+      r.push_back(std::to_string(cell.n));
+      r.push_back(nav_runs_num(cell.mean));
+      r.push_back("[" + nav_runs_num(cell.lo) + ", " + nav_runs_num(cell.hi) + "]");
+      r.push_back(nav_runs_num(cell.p));
+      r.push_back(nav_runs_num(cell.p_holm));
+      r.push_back("[" + nav_runs_num(cell.lo_all) + ", " + nav_runs_num(cell.hi_all) + "]");
+      table.push_back(std::move(r));
+    }
+    std::cout << metric << ": " << b << " - " << a << " by " << by << ", paired on";
+    for (const std::string &key : k.keys)
+      std::cout << " " << key;
+    std::cout << " (" << k.unpaired_a << " of " << a << " and " << k.unpaired_b << " of " << b
+              << " unpaired, " << k.duplicate << " repeated)\n";
+    nav_runs_table(head, table, std::cout);
+    if (!trend.empty())
+      std::cout << "trend over " << trend << ": slope " << nav_runs_num(k.trend.slope) << " ["
+                << nav_runs_num(k.trend.lo) << ", " << nav_runs_num(k.trend.hi) << "] per unit, "
+                << k.trend.clusters << " worlds, " << k.trend.n << " pairs\n";
+    write_json(k.to_json());
+    return 0;
+  }
+  throw std::runtime_error("Unknown nav runs operation: " + op +
+                           " (use index, ls, agg or contrast)");
+}
+
 static int cmd_nav(cvc::app &, int argc, char **argv) {
+  if (argc >= 2 && std::string(argv[1]) == "runs")
+    return cmd_nav_runs(argc - 1, argv + 1);
   po::options_description desc(
       "cvc nav - cvc::nav's lab: policies side by side, and watching one learn "
       "(docs/NAV_LAB.md)\n\n"
       "Operations:\n"
       "  log <file>        a run log (cvc.nav.run_log/v1): its arms, legs and Stats rows\n"
       "  scrub <history>   deploy every checkpoint a training history names on one scenario\n"
-      "                    (cached at <history>.scrub/), and print each one's metrics\n\n"
+      "                    (cached at <history>.scrub/), and print each one's metrics\n"
+      "  runs <op> ...     many runs and episodes by world: index, ls, agg, contrast\n"
+      "                    (cvc nav runs --help)\n\n"
       "  cvc nav log run.cvcrun\n"
       "  cvc nav scrub run/history.jsonl --agents 8 --ticks 900 --report scrub.json\n"
       "  cvc nav scrub run/history.jsonl --plant kinematic\n");
@@ -5017,8 +5809,10 @@ static const command_entry commands[] = {
 #endif
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
+  {"hls",            "Geometry",        "level-set field through points or a molecule's atoms", cmd_hls},
   {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
   {"curate",         "Geometry",        "fill a surface's small pockets and tunnels",     cmd_curate},
+  {"supersecondary", "Geometry",        "a shape's inside split into segments",            cmd_supersecondary},
   {"secondary",      "Geometry",        "helices and sheets of a map's isosurface",       cmd_secondary},
 
   // ── Molecules ──
@@ -5031,6 +5825,8 @@ static const command_entry commands[] = {
   {"mol-skin",       "Molecules",       "a receptor's skin points from its surface",       cmd_mol_skin},
   {"mol-populate",   "Molecules",       "a receptor's skin points on a grid",              cmd_mol_populate},
   {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
+  {"mol-dock-input", "Molecules",       "F2Dock's parameter file for a docking run", cmd_mol_dock_input},
+  {"mol-dock-results", "Molecules",     "F2Dock's pose table and a posed ligand", cmd_mol_dock_results},
 
   // ── Volume arithmetic ──
   {"add",            "Vol Arithmetic",  "add two volumes element-wise",                   cmd_add},
@@ -5080,6 +5876,7 @@ static const command_entry commands[] = {
   // ── State & Distributed ──
   {"serve",          "State Server",    "run headless CVC state server",                 cmd_serve},
   {"exec",           "State Exec",      "run state_exec script",                         cmd_exec},
+  {"coverage",       "State Exec",      "report DSL coverage (cvc coverage report)",     cmd_coverage},
   {"state",          "State",           "get/set/list state tree values",                cmd_state},
   {"cluster-status", "State Server",    "display cluster health report",                 cmd_cluster_status},
   {"ps",             "State Exec",      "list state_exec processes",                     cmd_ps},

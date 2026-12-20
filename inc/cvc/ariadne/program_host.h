@@ -89,7 +89,18 @@ struct ProgramContext {
   // ARIADNE_SHELL.md 4.12 a sandboxed program's channel policy (ictx.channels points at it), kept
   // as long as the context; null for a local one, which uses its host's.
   std::shared_ptr<const cvc::state_exec::channel_policy> sandbox_channels;
+  // ACV-5 document coverage, set only while it is on: the text its outcome is counted against
+  // (its program as written, without the functions run before it), and whether it has parked.
+  std::string cov_text;
+  bool cov_parked = false;
 };
+
+class doc_coverage;
+// ACV-5 a program's own process (not one it forked), at each sweep while coverage is on: parked
+// once it waits (an await, a msg-recv), and how it ended once it has, counted in `cov` against
+// pc.cov_text (nothing when that is empty). Before the sweep reaps it.
+void count_program(doc_coverage &cov, const cvc::state_exec::scheduler_base &on, int pid,
+                   ProgramContext &pc);
 
 // Bind (has? NAME) into `env`, answering from `has`. A string or a quoted symbol names the thing.
 // Nothing is bound when `has` is empty.
@@ -112,9 +123,10 @@ public:
     // shell keeps current, does, so its has? follows a grant at once (ARIADNE_SHELL_SH17.md 4.3).
     bool has_knows_denied = false;
     // Whether a pid its scheduler does not have is still another's process, which a sandboxed
-    // program's kill, pause and resume refuse as not its own (as one its scheduler has is). Empty:
-    // such a pid is unknown (#f). ari-sandbox's: a pid outside its range, a process of the shell's
-    // or of another application's (ARIADNE_SHELL_SH17.md 4.4).
+    // program's kill, pause, resume, set-priority and get-priority refuse as not its own (as one
+    // its scheduler has is). Empty: such a pid is unknown (#f, or nil for get-priority).
+    // ari-sandbox's: a pid outside its range, a process of the shell's or of another
+    // application's (ARIADNE_SHELL_SH17.md 4.4).
     std::function<bool(std::int64_t pid)> foreign_pid;
   };
 

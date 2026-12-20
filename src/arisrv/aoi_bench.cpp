@@ -1123,7 +1123,8 @@ private:
         [this](std::uint64_t tick, const std::vector<cvc::ariadne::pose_sample> &samples) {
           const double at = now_s();
           for (const cvc::ariadne::pose_sample &smp : samples)
-            tap.note_pose(smp.pid, tick, at);
+            if (!smp.gone) // left the stream: no pose
+              tap.note_pose(smp.pid, tick, at);
           std::lock_guard<std::mutex> lk(_poses_mu);
           _lane_samples.emplace_back(tick, samples);
         });

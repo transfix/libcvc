@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib> // std::getenv (CVC_ARISRV_ROOM_DEBUG, CVC_ARISRV_S7, CVC_ARISRV_AOI)
 #include <cstring>
+#include <cvc/ariadne/conference/call_rooms.h> // call rooms and their tokens (ARIADNE_CALLS.md)
 #include <cvc/ariadne/conference/client_registry.h> // who connected: ids, usernames, the log
 #include <cvc/ariadne/conference/room_aoi.h>        // aoi_params, the presets, write_aoi_params
 #include <cvc/ariadne/conference/room_aoi_relay.h>  // room_aoi_relay, relay_room_step
@@ -57,6 +58,7 @@
 #include <cvc/ariadne/conference/room_rules.h>      // the world's rules (write_room_rules)
 #include <cvc/ariadne/conference/room_rungs.h>      // each viewer's video rung, adapted to its link
 #include <cvc/ariadne/conference/room_scene.h>      // the room's world (write_room_world)
+#include <cvc/ariadne/conference/room_streams.h>    // the stream hooks' tag and handle (X8c)
 #include <cvc/ariadne/conference/room_wakes.h>      // room_wake_relay (its water's wakes, C6)
 #include <cvc/ariadne/conference/room_write_gate.h> // bound writes: a client writes only itself
 #include <cvc/ariadne/holon.h>                      // server-authoritative avatar holon (H1)
@@ -98,6 +100,7 @@
 #include <cvc/state/state_exec/exceptions.h> // set_field: a call's principal
 #include <cvc/state/state_exec/types.h>
 #include <cvc/world/generated_world.h> // server.regenerate's params
+#include <filesystem>                  // --call-keys: the file's time, for a reload
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -114,6 +117,9 @@
 #if defined(__linux__) && defined(__GLIBC__)
 #include <execinfo.h> // backtrace -- a fatal signal logs the relay's stack
 #include <unistd.h>   // write, STDERR_FILENO
+#endif
+#ifndef _WIN32
+#include <pthread.h> // --call-keys: SIGHUP reloads them, taken by a sigwait thread
 #endif
 
 namespace {
@@ -258,7 +264,21 @@ int main(int argc, char **argv) {
   //                              runs its holon at it. Poses still go out at 60, 30 or 20 Hz by
   //                              round trip and the room steps at 60 Hz: a lower rate saves the
   //                              relay's CPU more than bandwidth
+  //   --entity-aoi-m M           each viewer's area of interest for the world's entities
+  //                              (ARIADNE_WORLDS.md section 18.7): only the entities within M
+  //                              metres of it (in plan) are on its pose stream, and one goes off it
+  //                              once past M + max(10, M/10) for the area of interest's downgrade
+  //                              dwell. The ones any participant drives or is are always on every
+  //                              stream. 0 sends every entity to every viewer. Default: the server
+  //                              document's server: entity_aoi_m:, else 250. Needs the area of
+  //                              interest (--aoi off sends them all)
   // Debugging (repeatable, in order):
+  //   --mujoco-menagerie DIR     humanoid@1's robot model (ARIADNE_WORLDS.md section 18.12): the
+  //                              MuJoCo Menagerie (DIR/unitree_g1/scene.xml) the room's holon and
+  //                              its documents' worlds run the G1 from. Default:
+  //                              $CVC_MUJOCO_MENAGERIE, else share/mujoco-menagerie beside arisrv
+  //                              (a cvcpkg install with mujoco-menagerie); without one, avatars
+  //                              walk as boxes
   //   --set KEY=VALUE            write VALUE to the state key KEY (from the app's root, e.g.
   //                              conf.rooms.main.topic) once the room's world and policies are
   //                              written, so it overrides them, and before a server document's
@@ -299,6 +319,23 @@ int main(int argc, char **argv) {
   //   --tls-key PATH             certificate chain and private key in these PEM files (both or
   //                              neither): native clients dial grpcs://host:port. The WebSocket
   //                              listener stays plain: a reverse proxy terminates TLS for browsers
+  // Call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1; not an S7 switch). TX.WTF signs a call
+  // token for each member of a call (an EdDSA JWT, cvc/net/call_token.h); a connection presenting
+  // one (gRPC: authorization: Bearer cvc-call.<jwt>; WebSocket: the cvc-call.<jwt> subprotocol) is
+  // admitted into the room call-<call> beside the main room, and into no other, once its device
+  // proves the token's dk. Media, state and streams stay in it; it has no area of interest and no
+  // rungs (its media is end-to-end encrypted). A refusal closes it with expired, full or refused.
+  // Needs bound writes and device keys. Unset: no call rooms, and a call token is any bad bearer.
+  //   --call-keys PATH           the JWK Set of TX.WTF's Ed25519 call keys (its GET /calls/keys),
+  //                              read again on SIGHUP and when the file changes (checked each 10 s)
+  //   --call-issuer URL          the one `iss` taken: the TX.WTF instance's base URL (required)
+  //   --call-audience URL        the one `aud` taken: this relay's public URL (required)
+  //   --call-max-members N       a call room's members, 2 to 8 (default 8); a token's max may be
+  //                              lower
+  //   --call-rooms-max N         the call rooms at once (default 64)
+  //   --call-grace-s N           a room is dropped N s after its last member left, and a member's
+  //                              subtree removed N s after it left, unless they come back (30)
+  //   --call-kbps-max N          a member's media in, kbit/s (default 1500; 0 = no limit)
   // room-call (§6.5.5): a client calls a function the relay offers, on its own participant path
   // (room_calls.h), and only with bound writes on. arisrvx runs the functions in Python; stock
   // arisrv answers every call `unavailable`.
@@ -433,6 +470,8 @@ int main(int argc, char **argv) {
   std::string laneListen, laneAdvertise, laneMediaArg = "off";
   std::string avatarEnergyArg, avatarEmptyArg; // "": the world's
   std::string simHzArg;                        // --sim-hz ("": the world's)
+  std::string entityAoiArg;                    // --entity-aoi-m ("": the document's, else 250)
+  std::string menagerieArg;                    // --mujoco-menagerie ("": find_mujoco_menagerie's)
   bool sceneFlag = false; // --scene was given (a --doc with a scene: is the world instead)
   bool leaveGraceFlag = false; // --leave-grace-s was given (it overrides the document's)
   std::string docPath;
@@ -446,6 +485,9 @@ int main(int argc, char **argv) {
   std::string streamMaxArg = "8", streamWindowMaxArg = "4194304", streamQueueMaxArg = "16777216",
               streamOpensArg = "60", streamChunkMaxArg = "262144";
   std::string clientsMaxArg = "4096", clientLogMaxArg = "32";
+  std::string callKeysFile, callIssuer, callAudience,
+      callMaxMembersArg = "8", callRoomsMaxArg = "64", callGraceArg = "30", callKbpsArg = "1500";
+  bool callKeysFlag = false; // --call-keys was given (even with no path)
   std::string guestPasswordFile, rconPasswordFile;
   bool guestPasswordFlag = false, rconPasswordFlag = false, rconPlaintext = false;
   bool tlsCertFlag = false, tlsKeyFlag = false; // given (even with no path)
@@ -542,6 +584,10 @@ int main(int argc, char **argv) {
       avatarEmptyArg = next("rest");
     else if (!std::strcmp(a, "--sim-hz"))
       simHzArg = next("");
+    else if (!std::strcmp(a, "--entity-aoi-m"))
+      entityAoiArg = next("");
+    else if (!std::strcmp(a, "--mujoco-menagerie"))
+      menagerieArg = next("");
     else if (!std::strcmp(a, "--doc")) {
       docFlag = true;
       docPath = next("");
@@ -593,6 +639,21 @@ int main(int argc, char **argv) {
       streamOpensArg = next("");
     } else if (!std::strcmp(a, "--stream-chunk-max")) {
       streamChunkMaxArg = next("");
+    } else if (!std::strcmp(a, "--call-keys")) {
+      callKeysFlag = true;
+      callKeysFile = next("");
+    } else if (!std::strcmp(a, "--call-issuer")) {
+      callIssuer = next("");
+    } else if (!std::strcmp(a, "--call-audience")) {
+      callAudience = next("");
+    } else if (!std::strcmp(a, "--call-max-members")) {
+      callMaxMembersArg = next("");
+    } else if (!std::strcmp(a, "--call-rooms-max")) {
+      callRoomsMaxArg = next("");
+    } else if (!std::strcmp(a, "--call-grace-s")) {
+      callGraceArg = next("");
+    } else if (!std::strcmp(a, "--call-kbps-max")) {
+      callKbpsArg = next("");
     } else if (!std::strcmp(a, "--clients-max")) {
       clientsMaxArg = next("");
     } else if (!std::strcmp(a, "--client-log-max")) {
@@ -641,6 +702,76 @@ int main(int argc, char **argv) {
     return 2;
   if (clientsMax < 1 || clientLogMax < 1) {
     std::fprintf(stderr, "arisrv: --clients-max and --client-log-max must be at least 1\n");
+    return 2;
+  }
+  double entityAoiM = -1.0; // < 0: the document's, else the default
+  if (!entityAoiArg.empty()) {
+    char *end = nullptr;
+    entityAoiM = std::strtod(entityAoiArg.c_str(), &end);
+    if (end == entityAoiArg.c_str() || *end != '\0' || !(entityAoiM >= 0.0) ||
+        !std::isfinite(entityAoiM)) {
+      std::fprintf(stderr, "arisrv: --entity-aoi-m must be a number of metres, 0 or more\n");
+      return 2;
+    }
+  }
+  // Call rooms (ARIADNE_CALLS.md §2.2): the keys' file must be one arisrv can read and parse, with
+  // the issuer and audience the tokens must name. Read again on SIGHUP, which a relay with call
+  // rooms blocks now, before any thread starts, so only its sigwait thread (below) takes it.
+  long callMaxMembers = 8, callRoomsMax = 64, callGraceS = 30, callKbps = 1500;
+  if (!check_count("--call-max-members", callMaxMembersArg, callMaxMembers) ||
+      !check_count("--call-rooms-max", callRoomsMaxArg, callRoomsMax) ||
+      !check_count("--call-grace-s", callGraceArg, callGraceS) ||
+      !check_count("--call-kbps-max", callKbpsArg, callKbps))
+    return 2;
+  cvc::net::call_key_set callKeys;
+  if (callKeysFlag) {
+    if (callMaxMembers < 2 || callMaxMembers > 8 || callRoomsMax < 1) {
+      std::fprintf(stderr,
+                   "arisrv: --call-max-members is 2 to 8, and --call-rooms-max at least 1\n");
+      return 2;
+    }
+    if (callIssuer.empty() || callAudience.empty()) {
+      std::fprintf(stderr, "arisrv: --call-keys needs --call-issuer (TX.WTF's base URL) and "
+                           "--call-audience (this relay's public URL)\n");
+      return 2;
+    }
+    if (bindWritesArg != "on") {
+      std::fprintf(stderr, "arisrv: --call-keys needs bound writes (--bind-writes on): a call "
+                           "member writes only its own participant in its room\n");
+      return 2;
+    }
+    if (!cvc::device_keys_available()) {
+      std::fprintf(stderr, "arisrv: --call-keys: this build has no device keys (OpenSSL), which a "
+                           "call member's admission needs\n");
+      return 2;
+    }
+    std::ifstream in(callKeysFile, std::ios::binary);
+    const std::string text = in ? std::string(std::istreambuf_iterator<char>(in), {}) : "";
+    std::string why;
+    std::optional<cvc::net::call_key_set> keys =
+        callKeysFile.empty() || !in ? std::nullopt : cvc::net::parse_call_keys(text, &why);
+    if (!keys) {
+      if (why.empty())
+        std::fprintf(stderr, "arisrv: --call-keys: cannot read '%s'\n", callKeysFile.c_str());
+      else
+        std::fprintf(stderr, "arisrv: --call-keys: '%s' is not a call key set: %s\n",
+                     callKeysFile.c_str(), why.c_str());
+      return 2;
+    }
+    callKeys = std::move(*keys);
+#ifndef _WIN32
+    sigset_t hup;
+    sigemptyset(&hup);
+    sigaddset(&hup, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &hup, nullptr);
+#endif
+  } else if (!callIssuer.empty() || !callAudience.empty()) {
+    std::fprintf(stderr, "arisrv: --call-issuer and --call-audience go with --call-keys\n");
+    return 2;
+  }
+  if (callKeysFlag && room.rfind("call-", 0) == 0) {
+    std::fprintf(stderr, "arisrv: --room %s: with --call-keys, call-* names the call rooms\n",
+                 room.c_str());
     return 2;
   }
   long streamMax = 0, streamWindowMax = 0, streamQueueMax = 0, streamOpens = 0, streamChunkMax = 0;
@@ -722,17 +853,17 @@ int main(int argc, char **argv) {
   cvc::ariadne::conference::room_rung_controller rung_ctl(rungs);
   cvc::fast_lane_server_config laneCfg;
   if (!laneListen.empty()) {
-    const std::size_t colon = laneListen.rfind(':');
+    // ADDR:PORT, an IPv6 address in brackets ("[::]:7703"); the bind address without them.
+    std::string laneHost, lanePort;
     long port = 0;
-    if (colon == std::string::npos ||
-        !check_count("--lane-listen (port)", laneListen.substr(colon + 1), port) || port < 1 ||
-        port > 65535)
+    if (!cvc::split_target(laneListen, laneHost, lanePort) ||
+        !check_count("--lane-listen (port)", lanePort, port) || port < 1 || port > 65535)
       return 2;
     if (!cvc::fast_lane_rtc_available()) {
       std::fprintf(stderr, "arisrv: --lane-listen: this build has no WebRTC (CVC_ENABLE_RTC)\n");
       return 2;
     }
-    laneCfg.bind_address = laneListen.substr(0, colon);
+    laneCfg.bind_address = laneHost;
     laneCfg.port = static_cast<std::uint16_t>(port);
     for (std::size_t at = 0; at < laneAdvertise.size();) {
       const std::size_t comma = laneAdvertise.find(',', at);
@@ -764,6 +895,23 @@ int main(int argc, char **argv) {
   const long stallMs = s7 ? mediaStallMs : 0L;
   // The hold waits for a filter only the area of interest installs.
   const long holdMs = aoiMode != "off" ? (std::min)(admissionHoldMs, 600000L) : 0L;
+  // The call rooms (ARIADNE_CALLS.md §2), one gate for both transports, as the write gate is.
+  std::shared_ptr<cvc::ariadne::conference::call_rooms> callRooms;
+  if (callKeysFlag) {
+    cvc::ariadne::conference::call_rooms::options o;
+    o.issuer = callIssuer;
+    o.audience = callAudience;
+    o.max_members = static_cast<std::size_t>(callMaxMembers);
+    o.rooms_max = static_cast<std::size_t>(callRoomsMax);
+    o.grace_s = static_cast<double>(callGraceS);
+    o.kbps_max = static_cast<double>(callKbps);
+    o.log = [](const std::string &line) {
+      std::printf("[arisrv] %s\n", line.c_str());
+      std::fflush(stdout);
+    };
+    callRooms = std::make_shared<cvc::ariadne::conference::call_rooms>(std::move(o));
+    callRooms->set_keys(callKeys);
+  }
   // One gate for both transports, so a pid held on one cannot be claimed on the other.
   std::shared_ptr<cvc::state_inbound_gate> bindGate;
   // A client's own profile.name write, which the gate refuses (the name is the relay's): queued
@@ -778,6 +926,10 @@ int main(int argc, char **argv) {
       if (nameRequests.size() < 256)
         nameRequests.emplace_back(pid, name);
     });
+    // A call member writes its own participant in its call's room, and nothing else.
+    if (callRooms)
+      gate->set_call_rooms(
+          [calls = callRooms](const std::string &pid) { return calls->room_of(pid); });
     bindGate = gate;
   }
   // The room token: from the file (its first line, trimmed), else the environment. Not taken from
@@ -896,6 +1048,8 @@ int main(int argc, char **argv) {
 #endif
 
   cvc::app app;
+  if (!menagerieArg.empty()) // the documents' worlds take it too (world_worker::options)
+    app.properties(cvc::ariadne::kMujocoMenagerieProperty, menagerieArg);
   // What stops the relay: a SIGINT or SIGTERM once signals are routed here (route_signals, below),
   // a server document that fails or quits, or an arisrvx Python program that ends. The flag is
   // this app's (host_signals.h); the route is what lets a signal handler reach it.
@@ -1160,20 +1314,36 @@ int main(int argc, char **argv) {
              cvc::ariadne::python::ServerLink::Start::waiting) {
       }
     int status = 0;
+    // What fails the check in a document that loads: an init: that failed. Served, that is a
+    // warning and the relay serves the rest; checked, the document does not start as written
+    // (ACV-9: 4.0.19 printed it and exited 0).
+    std::string docProblem;
     if (serverDoc && (!checker.joinable() || !scriptLink.finished())) {
       try {
         for (const std::string &w : serverDoc->load(docPath))
           std::printf("arisrvx check: --doc: %s\n", w.c_str());
+        if (serverDoc->runtime().init_failed())
+          docProblem = "--doc " + docPath + ": its init: failed";
       } catch (const std::exception &e) {
         std::fprintf(stderr, "arisrvx check: --doc: %s\n", e.what());
         status = 1;
       }
     }
+    if (!docProblem.empty())
+      status = 1;
+    std::fflush(stdout);
     int ran = 0;
     if (checker.joinable()) {
-      scriptLink.post("shutdown"); // the program reports, then ends
+      // The program reports, then ends: the document's problem is one of its report's (a str, so
+      // the program needs no pycvc to read it).
+      cvc::ariadne::python::ServerLink::Event shutdown{"shutdown", 0, {}};
+      if (!docProblem.empty())
+        shutdown.value = cvc::state_exec::value_t(docProblem);
+      scriptLink.post(std::move(shutdown));
       checker.join();
       ran = scriptLink.status();
+    } else if (!docProblem.empty()) {
+      std::fprintf(stderr, "arisrvx check: %s\n", docProblem.c_str());
     }
     std::fflush(stdout);
     return status ? status : ran;
@@ -1265,6 +1435,16 @@ int main(int argc, char **argv) {
         why = "unauthenticated: the relay refused this connection";
         return std::string();
       }
+      // "call:" begins the principals the relay binds call members with (call_rooms.h), so a
+      // program's can't share one and take a member's pid over.
+      if (text->rfind("call:", 0) == 0) {
+        std::printf("[arisrvx] authenticate (%s %s): the program's principal id '%s' begins "
+                    "call:, which the relay keeps for call members; refused\n",
+                    c.transport.c_str(), c.peer.c_str(), text->c_str());
+        std::fflush(stdout);
+        why = "unauthenticated: the relay refused this connection";
+        return std::string();
+      }
       std::lock_guard<std::mutex> lk(principalsMu);
       principals[*text] = verdict;
       return *text;
@@ -1324,8 +1504,11 @@ int main(int argc, char **argv) {
     lim.opens_per_minute = static_cast<std::uint32_t>((std::min)(streamOpens, 1000000L));
     lim.chunk_max = static_cast<std::uint32_t>(streamChunkMax);
     streams = std::make_shared<cvc::relay_streams>(lim);
-    streams->set_admit([&room, &streamJoinedMu, &streamJoined](const cvc::relay_stream_request &r,
-                                                               std::string &why) {
+    streams->set_admit([&room, &streamJoinedMu, &streamJoined,
+                        calls = callRooms](const cvc::relay_stream_request &r, std::string &why) {
+      // A call room's (ARIADNE_CALLS.md §2.4): both ends its present members.
+      if (cvc::relay_stream_code code; calls && calls->admit_stream(r, room, code, why))
+        return code;
       if (r.room != room) {
         why = "this relay's room is " + room;
         return cvc::relay_stream_code::refused;
@@ -1338,6 +1521,124 @@ int main(int argc, char **argv) {
       return cvc::relay_stream_code::none;
     });
   }
+#ifdef CVC_ARIADNE_PYTHON
+  // The program's say on streams (RELAY_STREAMS.md §3, X8c). @stream_admit decides each open the
+  // roster let through: the table asks it with its lock let go, and the open waits in the table
+  // for the script thread's answer, which may cap the stream's rate. One unanswered a second past
+  // --auth-timeout is refused. @stream_closed hears each stream's end. Without the hooks the
+  // roster decides, as in stock arisrv. The answers hold the table weakly: one that comes after
+  // the relay has gone is dropped.
+  if (streams && scriptThread.joinable()) {
+    namespace se = cvc::state_exec;
+    cvc::relay_stream_limits lim = streams->limits();
+    lim.admit_timeout =
+        std::chrono::milliseconds(static_cast<long long>(authTimeout * 1000) + 1000);
+    streams->set_limits(lim);
+    const std::weak_ptr<cvc::relay_streams> table = streams;
+    // The answers the script thread owes, by the table's ticket, so a ticket the table gives up on
+    // (out of time, or its opener closed it or went) lets go of its wait.
+    struct admit_waits {
+      std::mutex mu;
+      std::map<std::uint64_t, std::uint64_t> ids; // ticket -> the ServerLink wait's id
+    };
+    const auto waits = std::make_shared<admit_waits>();
+    // A call room's streams are not the program's (ARIADNE_CALLS.md §2.3, CR1). The tokens and the
+    // room decide them (admit_stream, above), as the relay decides a call token before
+    // @host.authenticate, which never sees one; a program's say would be a later @host.call_admit.
+    // So @stream_admit is not asked about them, and @stream_closed doesn't hear them: their pids,
+    // kinds and bytes are the call's.
+    const auto call_room = [calls = callRooms](const std::string &room) {
+      return calls && cvc::state_is_call_room_path("conf.rooms." + room);
+    };
+    streams->set_host_admit(
+        [&scriptLink, table, waits, call_room](std::uint64_t ticket,
+                                               const cvc::relay_stream_request &r) {
+          const std::shared_ptr<cvc::relay_streams> t = table.lock();
+          if (!t)
+            return;
+          cvc::relay_stream_verdict v;
+          if (!scriptLink.admits_streams() || call_room(r.room)) {
+            t->answer_admit(ticket, v);
+            return;
+          }
+          if (scriptLink.finished() || scriptLink.closed()) {
+            v.code = cvc::relay_stream_code::refused;
+            v.reason = "the relay's Python program has stopped";
+            t->answer_admit(ticket, v);
+            return;
+          }
+          std::string meta, tag;
+          if (r.meta)
+            cvc::ariadne::conference::parse_stream_meta(*r.meta, meta, tag);
+          const std::uint64_t id = scriptLink.await_answer(
+              [table, waits, ticket](bool ok, const se::value_t &value, const std::string &error) {
+                {
+                  std::lock_guard<std::mutex> lk(waits->mu);
+                  waits->ids.erase(ticket);
+                }
+                const std::shared_ptr<cvc::relay_streams> t = table.lock();
+                if (!t)
+                  return;
+                // [admit, rate, reason] (_arihost.stream_verdict), or the program's end.
+                cvc::relay_stream_verdict v;
+                const se::list_ptr *l = std::get_if<se::list_ptr>(&value.v);
+                if (!ok || !l || !*l || (*l)->size() != 3) {
+                  v.code = cvc::relay_stream_code::refused;
+                  v.reason = ok ? "the relay's program could not judge it" : error;
+                } else {
+                  const bool *admit = std::get_if<bool>(&(**l)[0].v);
+                  const std::int64_t *rate = std::get_if<std::int64_t>(&(**l)[1].v);
+                  const std::string *why = std::get_if<std::string>(&(**l)[2].v);
+                  if (!admit || !*admit) {
+                    v.code = cvc::relay_stream_code::refused;
+                    v.reason = why && !why->empty() ? *why : "the relay's program refused it";
+                  } else if (rate && *rate > 0) {
+                    v.rate = static_cast<std::uint64_t>(*rate);
+                  }
+                }
+                t->answer_admit(ticket, v);
+              });
+          {
+            std::lock_guard<std::mutex> lk(waits->mu);
+            waits->ids[ticket] = id;
+          }
+          scriptLink.post(cvc::ariadne::python::ServerLink::Event{
+              "stream_admit", id,
+              se::make_list({se::value_t(r.from_principal), se::value_t(r.from_pid),
+                             se::value_t(r.to_pid), se::value_t(std::move(tag))})});
+          // The program may have ended since the check above: its close() answered the waits it
+          // found, and this one, made after, would wait for nothing. (answer() is once: a wait
+          // close() took answers nothing here.)
+          if (scriptLink.closed()) {
+            scriptLink.answer(id, false, se::value_t(), "the relay's Python program has stopped");
+            std::lock_guard<std::mutex> lk(waits->mu);
+            waits->ids.erase(ticket);
+          }
+        },
+        [&scriptLink, waits](std::uint64_t ticket) {
+          std::uint64_t id = 0;
+          {
+            std::lock_guard<std::mutex> lk(waits->mu);
+            const auto it = waits->ids.find(ticket);
+            if (it == waits->ids.end())
+              return;
+            id = it->second;
+            waits->ids.erase(it);
+          }
+          scriptLink.forget(id); // its answer, when it comes, is dropped
+        });
+    streams->set_on_closed([&scriptLink, call_room](const cvc::relay_stream_closed &c) {
+      if (call_room(c.room) || !scriptLink.hears_stream_closes() || scriptLink.finished())
+        return;
+      scriptLink.post(cvc::ariadne::python::ServerLink::Event{
+          "stream_closed", 0,
+          se::make_list({se::value_t(cvc::ariadne::conference::stream_handle(c.stream_id)),
+                         se::value_t(c.from_pid), se::value_t(c.to_pid),
+                         se::value_t(std::to_string(c.bytes)),
+                         se::value_t(std::string(cvc::relay_stream_code_name(c.code)))})});
+    });
+  }
+#endif
 
   // Room-tree (state) plane: serve + RELAY (forward frames between clients). The shard ingests the
   // room tree into app.root() so the media relay below can watch it.
@@ -1363,6 +1664,7 @@ int main(int argc, char **argv) {
     state_tp.set_read_scope(relayReadScope);
 #endif
   state_tp.set_device_pins(devicePins);
+  state_tp.set_call_gate(callRooms);
   state_tp.set_media_shaper(shape);
   state_tp.set_stream_relay(streams);
   if (!tlsCertPem.empty())
@@ -1408,6 +1710,7 @@ int main(int argc, char **argv) {
     ws_tp.set_read_scope(relayReadScope);
 #endif
   ws_tp.set_device_pins(devicePins);
+  ws_tp.set_call_gate(callRooms);
   ws_tp.set_media_shaper(shape);
   ws_tp.set_stream_relay(streams);
   ws_tp.start(wsListen, nodeId, "conf");
@@ -1578,6 +1881,13 @@ int main(int argc, char **argv) {
   else
     std::printf("[arisrv] streams: off%s\n",
                 bindGate ? " (--stream-max 0)" : " (streams need bound writes)");
+  if (callRooms)
+    std::printf("[arisrv] calls: on | %zu key(s) from %s | issuer %s | audience %s | %ld members | "
+                "%ld rooms | grace %ld s | %ld kb/s a member\n",
+                callRooms->key_count(), callKeysFile.c_str(), callIssuer.c_str(),
+                callAudience.c_str(), callMaxMembers, callRoomsMax, callGraceS, callKbps);
+  else
+    std::printf("[arisrv] calls: off (--call-keys)\n");
   if (!cvc::device_keys_available())
     std::printf("[arisrv] device keys: unavailable (no OpenSSL in this build): no device tags\n");
   else if (devicePins->path().empty())
@@ -1610,8 +1920,9 @@ int main(int argc, char **argv) {
   // by its round trip); the tree's copy of the poses is written every kTreePoseSteps steps
   // (1 Hz), for late joiners and the log -- and an avatar standing still is re-stamped there only
   // every kTreePoseHeartbeatS, since the stream's own heartbeat is what keeps clients' clocks.
-  cvc::ariadne::holon server_holon(cvc::ariadne::holon_role::server,
-                                   cvc::ariadne::room_holon_config(simHz));
+  cvc::ariadne::holon_config roomCfg = cvc::ariadne::room_holon_config(simHz);
+  roomCfg.mujoco_menagerie = menagerieArg;
+  cvc::ariadne::holon server_holon(cvc::ariadne::holon_role::server, roomCfg);
   std::printf("[arisrv] avatar physics: %s\n",
               server_holon.physics() ? "Jolt rigid bodies" : "kinematic (no Jolt in this build)");
   constexpr int kRoomSubsteps = 12;
@@ -1631,6 +1942,24 @@ int main(int argc, char **argv) {
   if (aoi_relay) {
     pose_cfg.entity_near_m = aoiParams.inner_enter_m;
     pose_cfg.entity_far_m = aoiParams.middle_enter_m;
+    // Each viewer's area of interest for the entities (section 18.7): --entity-aoi-m, else the
+    // document's server: entity_aoi_m:, else 250 m. Out past the radius plus a margin for the
+    // area of interest's downgrade dwell, so one at the edge does not flicker.
+    constexpr double kEntityAoiDefaultM = 250.0;
+    const double r = entityAoiM >= 0.0 ? entityAoiM
+                     : serverDoc && serverDoc->block().entity_aoi_m >= 0.0
+                         ? serverDoc->block().entity_aoi_m
+                         : kEntityAoiDefaultM;
+    if (r > 0.0) {
+      pose_cfg.entity_enter_m = r;
+      pose_cfg.entity_exit_m = r + std::max(10.0, 0.1 * r);
+      pose_cfg.entity_dwell_ticks = static_cast<std::uint64_t>(std::llround(
+          std::max(0.0, aoiParams.downgrade_dwell_s) / server_holon.clock().fixed_dt()));
+      std::printf("[arisrv] entities: area of interest %.0f m (out past %.0f m)\n", r,
+                  pose_cfg.entity_exit_m);
+    } else {
+      std::printf("[arisrv] entities: every one to every viewer (--entity-aoi-m 0)\n");
+    }
   }
   cvc::ariadne::conference::room_pose_relay pose_relay(pose_cfg);
   pose_relay.add_transport(&state_tp);
@@ -1701,6 +2030,10 @@ int main(int argc, char **argv) {
   const auto room_step = [&] {
     const double now_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - room_start).count();
+    // The call rooms' joins and leaves into the tree, ahead of this step's drain, which sends them
+    // to the room's members (and a newcomer's bootstrap, released in it, has them).
+    if (callRooms)
+      callRooms->step(app);
     // Chat first: its pushes go out now, and the room head it writes rides this step's drain, so
     // a client never sees the head before the message. In arisrvx the program's bridged users'
     // presence and posts go before it.
@@ -1881,6 +2214,18 @@ int main(int argc, char **argv) {
                 : e.empty == cvc::ariadne::avatar_energy_policy::when_empty::stop
                     ? "on; an empty reserve stops"
                     : "on; an empty reserve rests");
+    // The others a participant may pick (the Avatar window's Body picker): another person (a G1
+    // beside the room's person, ARIADNE_WORLDS.md section 18.12) or a vehicle (section 18.6).
+    for (const cvc::ariadne::avatar_archetype &o : rules.archetypes) {
+      if (o.id == a.id)
+        continue;
+      if (!o.vehicle.empty())
+        std::printf("[arisrv] rules: or picked: %s, vehicle %s\n", o.id.c_str(), o.vehicle.c_str());
+      else
+        std::printf("[arisrv] rules: or picked: %s (%.0f kg, %.2f x %.2f x %.2f m) on %s\n",
+                    o.id.c_str(), o.body.mass, o.body.width, o.body.width, o.body.height,
+                    rules.controller_of(o).id.c_str());
+    }
     std::fflush(stdout);
   }
   // The AOI's parameters, once, under conf.rooms.<room>.aoi: clients derive their audio gain from
@@ -2100,10 +2445,10 @@ int main(int argc, char **argv) {
       calls->result(r.pid, r.id, clients.whoami(r.pid));
       return;
     }
-    const bool admin_call = r.fn == "server.clients" || r.fn == "server.client" ||
-                            r.fn == "server.kick" || r.fn == "server.ban" ||
-                            r.fn == "server.unban" || r.fn == "server.rename" ||
-                            r.fn == "server.limits" || r.fn == "server.regenerate";
+    const bool admin_call =
+        r.fn == "server.clients" || r.fn == "server.calls" || r.fn == "server.client" ||
+        r.fn == "server.kick" || r.fn == "server.ban" || r.fn == "server.unban" ||
+        r.fn == "server.rename" || r.fn == "server.limits" || r.fn == "server.regenerate";
     if (admin_call && !clients.is_admin(r.pid)) {
       calls->fail(r, "forbidden", r.fn + " is an admin's: log in with server.rcon first");
       return;
@@ -2204,6 +2549,10 @@ int main(int argc, char **argv) {
     }
     if (r.fn == "server.clients") {
       calls->result(r.pid, r.id, clients.list_value());
+      return;
+    }
+    if (r.fn == "server.calls") { // the live call rooms (ARIADNE_CALLS.md §2.5)
+      calls->result(r.pid, r.id, callRooms ? callRooms->list_value() : se::make_list());
       return;
     }
     if (admin_call && arg_str(0).empty()) {
@@ -2639,7 +2988,61 @@ int main(int argc, char **argv) {
     std::printf("[arisrv] serving room '%s': it steps from now\n", room.c_str());
     std::fflush(stdout);
   }
+  // --call-keys again on SIGHUP, which a thread waits for (it was blocked before any thread
+  // started), and when the file changes, checked each 10 s. A file that does not parse keeps the
+  // keys there were.
+  std::atomic<bool> callKeysAsked{false}, callKeysStop{false};
+  std::thread callKeysHup;
+#ifndef _WIN32
+  if (callRooms)
+    callKeysHup = std::thread([&callKeysAsked, &callKeysStop] {
+      sigset_t hup;
+      sigemptyset(&hup);
+      sigaddset(&hup, SIGHUP);
+      while (!callKeysStop.load()) {
+        int sig = 0;
+        if (sigwait(&hup, &sig) == 0 && !callKeysStop.load())
+          callKeysAsked.store(true);
+      }
+    });
+#endif
+  const auto call_keys_stamp = [&callKeysFile] {
+    std::error_code ec;
+    const auto t = std::filesystem::last_write_time(callKeysFile, ec);
+    const std::uintmax_t n = ec ? 0 : std::filesystem::file_size(callKeysFile, ec);
+    return std::make_pair(ec ? std::filesystem::file_time_type{} : t, n);
+  };
+  auto callKeysSeen = callRooms ? call_keys_stamp() : decltype(call_keys_stamp()){};
+  auto callKeysCheck = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto reload_call_keys = [&](const char *why) {
+    std::ifstream in(callKeysFile, std::ios::binary);
+    std::string error = "cannot read it";
+    std::optional<cvc::net::call_key_set> keys;
+    if (in)
+      keys = cvc::net::parse_call_keys(std::string(std::istreambuf_iterator<char>(in), {}), &error);
+    if (keys) {
+      callRooms->set_keys(std::move(*keys));
+      std::printf("[arisrv] calls: %s: %zu key(s) from %s\n", why, callRooms->key_count(),
+                  callKeysFile.c_str());
+    } else {
+      std::printf("[arisrv] calls: %s: %s not taken (%s); the %zu key(s) there were stay\n", why,
+                  callKeysFile.c_str(), error.c_str(), callRooms->key_count());
+    }
+    std::fflush(stdout);
+  };
   while (relay_running()) {
+    if (callRooms) {
+      if (callKeysAsked.exchange(false)) {
+        callKeysSeen = call_keys_stamp();
+        reload_call_keys("SIGHUP");
+      } else if (const auto t = std::chrono::steady_clock::now(); t >= callKeysCheck) {
+        callKeysCheck = t + std::chrono::seconds(10);
+        if (const auto stamp = call_keys_stamp(); stamp != callKeysSeen) {
+          callKeysSeen = stamp;
+          reload_call_keys("the file changed");
+        }
+      }
+    }
     // Reap ghosts (~every second): a peer gone without closing its connection (a tab that
     // navigated or reloaded away, a crash behind NAT, a suspended phone) sends nothing more, while
     // a live one answers the 2 s probe at least; reap_idle closes such a connection after
@@ -2747,6 +3150,13 @@ int main(int argc, char **argv) {
         total.in_kbps += in_kbps;
         total.out_kbps += out_kbps;
         ++total.links;
+        // A call member's link, in its call's room (a joined one: r.call).
+        if (r.call) {
+          if (publish && r.holds_id && callRooms->in_room(r.call->room, r.remote_node_id))
+            cvc::ariadne::conference::write_relay_net(app, r.call->room, r.remote_node_id,
+                                                      {r.stats.rtt_ms, in_kbps, out_kbps});
+          continue;
+        }
         // A participant's per-link leaves come from the link holding its pid only (bound writes):
         // another connection claiming it is not that participant.
         if (!r.holds_id || !present.count(r.remote_node_id))
@@ -2763,6 +3173,12 @@ int main(int argc, char **argv) {
           if (r.stats.rtt_ms >= 0.0 && present.count(r.remote_node_id))
             pose_relay.set_rtt(r.remote_node_id, r.stats.rtt_ms);
       cvc::ariadne::conference::write_link_devices(app, room, links, present);
+      // And each call room's members' device tags, and its links' bytes for server.calls.
+      if (callRooms) {
+        callRooms->note_links(links);
+        for (const auto &[callRoom, members] : callRooms->present())
+          cvc::ariadne::conference::write_link_devices(app, callRoom, links, members);
+      }
       // Each client's record, each client's own profile.name write as a rename (one that predates
       // server.set), and each present participant's username (ID1).
       clients.update(links, now_s, clients_wall());
@@ -2789,7 +3205,9 @@ int main(int argc, char **argv) {
       // has one, comes first (the controller takes the first report per participant).
       std::vector<cvc::state_link_report> mediaLinks =
           mediaLanes ? mediaLanes->link_reports() : std::vector<cvc::state_link_report>{};
-      mediaLinks.insert(mediaLinks.end(), links.begin(), links.end());
+      // A call member has no rung: its media is sent as it came (ARIADNE_CALLS.md §2.4).
+      std::copy_if(links.begin(), links.end(), std::back_inserter(mediaLinks),
+                   [](const cvc::state_link_report &r) { return !r.call; });
       for (const auto &[pid, s] : rung_ctl.step(mediaLinks, now_s)) {
         shaper.set_rung(pid, s.rung);
         if (present.count(pid))
@@ -2963,10 +3381,11 @@ int main(int argc, char **argv) {
       const auto ps = pose_relay.take_stats();
       std::printf(
           "[arisrv] poses: %llu snapshot(s) (%llu on pose lanes, %llu acks), %llu entries, "
-          "%llu unsent |",
+          "%llu unsent, entities %llu in / %llu out of interest |",
           static_cast<unsigned long long>(ps.snapshots), static_cast<unsigned long long>(ps.lane),
           static_cast<unsigned long long>(ps.acks), static_cast<unsigned long long>(ps.entries),
-          static_cast<unsigned long long>(ps.unsent));
+          static_cast<unsigned long long>(ps.unsent), static_cast<unsigned long long>(ps.entity_in),
+          static_cast<unsigned long long>(ps.entity_out));
       for (const auto &p : cvc::ariadne::conference::room_roster(app, room))
         std::printf(" %s %u Hz", p.pid.c_str(),
                     60u / std::max(1u, pose_relay.interval_steps(p.pid)));
@@ -3017,6 +3436,13 @@ int main(int argc, char **argv) {
     }
     wait_room_step();
   }
+#ifndef _WIN32
+  if (callKeysHup.joinable()) {
+    callKeysStop.store(true);
+    pthread_kill(callKeysHup.native_handle(), SIGHUP); // its sigwait takes it, and it ends
+    callKeysHup.join();
+  }
+#endif
 #ifdef CVC_ARIADNE_PYTHON
   // The program has ended (or is hung): what it wrote last goes out now, while the transports
   // still run.

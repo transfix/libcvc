@@ -268,6 +268,69 @@ std::optional<published_process> exec_router::info(int pid) const {
   return row;
 }
 
+std::vector<published_process> exec_router::owner_rows(const std::string &owner,
+                                                       const async_scheduler *except) const {
+  // S2c (S2-Q8): a merged (ps)'s other groups. Owner "" has no rights across groups (S2-Q7).
+  std::vector<published_process> out;
+  if (owner.empty())
+    return out;
+  // Each row of `owner` found, with the group it came from. A process mid-move between groups
+  // always has a row in one of them: post_adopt writes the target's arriving row (which
+  // published_rows includes, until the target publishes the process) in the source's drain,
+  // before the directory names the target and before the source can publish again without it. A
+  // read of the groups one by one can still miss it (the target read first, then the move and the
+  // source's republish, then the source), so every group is read twice, the second time with
+  // groups_of read again after the first's rows: by then the target has the row and the
+  // directory has the target among the owner's groups. (A process moved twice during one call
+  // can be missed.) A pid the directory places in `except` is the caller's to list (its table,
+  // and its own arriving rows for a process moving into it: intrinsic_ps).
+  // exec_coordinator::pool_rows (exec_coordinator.cpp) repeats this rule for a coordinator's jobs.
+  struct found {
+    published_process row;
+    group_ref group;
+  };
+  std::vector<found> rows;
+  const group_ref self = except ? except->route_self() : group_ref();
+  const auto take = [&](std::vector<published_process> &&got, const group_ref &g) {
+    for (published_process &r : got)
+      if (r.owner == owner)
+        rows.push_back({std::move(r), g});
+  };
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const group_ref &g : directory_.groups_of(owner)) {
+      if (except && g == self)
+        continue;
+      std::vector<published_process> got;
+      g.visit([&](async_scheduler &s) { // under the handle's lock, then pub_mu_: nothing posted
+        got = s.published_rows();
+      });
+      take(std::move(got), g);
+    }
+  }
+  // Outside every visit (the directory's shard mutex is a leaf): one row per pid the directory
+  // still has in a group but `except` (a reaped one is gone, a moved-away one names no group),
+  // from the group it places the pid in, else (mid-move, its target's row not read) from the
+  // lowest group id that has one; of two reads of one group, the second.
+  std::stable_sort(rows.begin(), rows.end(),
+                   [](const found &a, const found &b) { return a.row.pid < b.row.pid; });
+  for (auto at = rows.begin(); at != rows.end();) {
+    const auto end = std::find_if(at, rows.end(),
+                                  [pid = at->row.pid](const found &f) { return f.row.pid != pid; });
+    const std::optional<directory_entry> e = directory_.find(at->row.pid);
+    if (e && e->group && !(except && e->group == self)) {
+      const found *pick = &*at;
+      for (auto f = std::next(at); f != end; ++f) {
+        const bool placed = f->group == e->group, pick_placed = pick->group == e->group;
+        if (placed != pick_placed ? placed : f->group.id() <= pick->group.id())
+          pick = &*f;
+      }
+      out.push_back(pick->row);
+    }
+    at = end;
+  }
+  return out;
+}
+
 // --- async_scheduler: the owner rule (S2b.5) ---
 
 bool async_scheduler::control_as(const std::string &caller_owner, int pid, control_cmd::kind what) {
@@ -378,6 +441,8 @@ published_process async_scheduler::make_row(const process &p, clock::time_point 
   r.effective_priority =
       policy_ == scheduling_policy::round_robin ? p.priority : p.effective_priority();
   r.floor = detail::floor_of(p);
+  r.policy = policy_;
+  r.floor_explicit = p.priority_floor_explicit;
   if (holds_locks(p))
     for (const detail::mhold &h : p.locks->holds)
       for (const detail::lock_node *n : h.keys)
@@ -396,6 +461,13 @@ published_process async_scheduler::make_row(const process &p, clock::time_point 
   r.steps = p.step_count();
   r.run_seconds = p.elapsed_time(now);
   r.memory = mem_tracker_.current_bytes(p.pid);
+  // As make_info reads them (S2c: the coordinator's peers get them, R2b SF-3).
+  r.gid = p.gid;
+  r.peak_memory = mem_tracker_.peak_bytes(p.pid);
+  r.max_memory = p.max_memory;
+  r.max_time = p.max_time;
+  r.message_count = p.message_count;
+  r.max_messages = p.max_messages;
   return r;
 }
 
@@ -456,6 +528,9 @@ void async_scheduler::publish_info() {
           r.steps = p->step_count();
           r.run_seconds = p->elapsed_time(now);
           r.memory = mem_tracker_.current_bytes(r.pid);
+          // A running process's sends and peak move no generation (F1's request (a)).
+          r.peak_memory = mem_tracker_.peak_bytes(r.pid);
+          r.message_count = p->message_count;
         }
       pub_refreshed_ = now;
     }
@@ -464,6 +539,7 @@ void async_scheduler::publish_info() {
     pub_generation_ = ~std::uint64_t{0};
   }
 
+  publish_pending(); // S2c (MS-11)
   pub_runnable_.store(runnable, std::memory_order_relaxed);
   pub_deadline_.store(next.time_since_epoch().count(), std::memory_order_relaxed);
   pub_best_.store(best.value_or(std::numeric_limits<int>::min()), std::memory_order_relaxed);

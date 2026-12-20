@@ -171,7 +171,8 @@ A scenario whose gate could pass without judging anything has an entry in the ru
 `GATE_GUARDS`, for the metrics it names (`mt.ariadne_docs`' `extra.helper_wakes`,
 `extra.wakes_per_frame` and `extra.worker_pumps`; `mt.groups`' `extra.of_ceiling` and
 `extra.speedup`; `mt.groups.move`'s `extra.ns_per_move`; `mt.cross_group_msg`'s
-`extra.wake_p50_ns`; `mt.isolated_spawn`'s `extra.of_groups`):
+`extra.wake_p50_ns`; `mt.isolated_spawn`'s `extra.of_groups`; `prio.groups_weighted`'s
+`extra.share_over_expected` and `extra.share_ratio`):
 
 - **vacuous**: metrics each row must hold at least at one of its params, else the point prints
   `FAIL (vacuous: ...)`. For `mt.ariadne_docs`, `extra.isolated` and `extra.any_groups` at `docs`:
@@ -202,6 +203,13 @@ needs two bounds, else the point fails as vacuous:
 every child in one group, so there was no parallelism to compare) and `extra.child_ns` at least
 10^6 (its children did under 1 ms of work each on one thread, where the gate is stated for
 children of at least 1 ms, whose spawn costs little beside their work).
+`prio.groups_weighted`'s `extra.share_over_expected` and `extra.share_ratio` judge `weights=on`
+only (`weights=off` points print `n/a (weights=off: recorded, not gated)`, so a gate on them alone
+fails as judging nothing) and need `extra.excess_groups` at least 1, else the point fails as
+vacuous (`vacuous: extra.excess_groups 0 below 1`, or `vacuous: no extra.excess_groups` for a
+record without it): with no more runnable groups than threads pumping them, every group is pumped
+whenever it has work, and the weights cannot matter. `mt.groups.locks` (S2c) has no entry: it is
+recorded, by S2c's decision D1.
 
 It exits 1 when a point fails, a matching point has a failed rep or leaves the gate vacuous,
 nothing matches, every point is n/a, or a control fails. Otherwise it exits 2 when a point is
@@ -296,13 +304,13 @@ so the allocation count is a Release number. With a single-config generator it e
   so this holds by itself. Linux gives a new thread its creator's mask, so there the bench builds
   apps, lanes and its threads with the driver's mask widened, and widens every other thread again
   when a measured region begins. Threads the driver starts inside a region (a background kernel's
-  thread) would still inherit the pin, so on Linux the scenarios that start threads
-  (`async.*`, `msg.ingress`, `mt.*`; `spawns_threads` in `--list-json`) run with the driver
-  unpinned, and their records say `pin_cpu: -1`. The pool scenarios (`mt.groups`,
-  `mt.groups.async`, `mt.groups.move`, `mt.groups.flood`, `mt.state_tree`, `mt.ariadne_docs`,
-  `mt.isolated_spawn`, `mt.groups.locks.isolated`) are the exception: their `exec_pool`
-  places its workers, the region leaves them placed, and a pinned driver moves for the point to
-  the CPU the pool keeps for its caller (mt.groups, "Placement").
+  thread) would still inherit the pin, so on Linux the scenarios that start threads (`async.*`,
+  `msg.ingress`, `mt.*`; `spawns_threads` in `--list-json`) run with the driver unpinned, and their
+  records say `pin_cpu: -1`. The pool scenarios (`mt.groups`, `mt.groups.async`, `mt.groups.move`,
+  `mt.groups.flood`, `mt.state_tree`, `mt.ariadne_docs`, `mt.isolated_spawn`,
+  `mt.groups.locks.isolated`, and since S2c `mt.groups.locks` and `prio.groups_weighted`) are the
+  exception: their `exec_pool` places its workers, the region leaves them placed, and a pinned
+  driver moves for the point to the CPU the pool keeps for its caller (mt.groups, "Placement").
 - **Keep the pinned core's SMT sibling idle.** The header and the records (`pin_sibling`) name the
   other logical CPUs on the driver's core. A busy sibling slows the driver by tens of percent and
   is a large part of the rep-to-rep spread. On Windows, keep other work off it (for example
@@ -1336,6 +1344,41 @@ thread; the app's lock manager's `grants`, `waits` and `posts`; `threads_seen`, 
 fails unless the parent's sum is `k * sections`, the manager granted `k * sections` locks with no
 hold or request left, the disjoint keys never waited, and no child ran in the parent's group.
 
+### mt.groups.locks (async)
+
+Threaded execution's Stage 2 (td 6.3's row; S2c, recorded by S2c's decision D1;
+[`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 11.2). `groups` (8) `exec_group`s on the app's
+`exec_pool`, pumped as `mt.groups`' are: `pump=fork_join` in `pump_all` rounds on `t - 1` workers
+and the caller, `pump=continuous` attached to `t` workers (none at t=1, where the caller pumps
+every group). The app's lock manager is shared at every `t`, as `mt.groups.locks.isolated` sets it,
+so t=1 measures the same lock path. Each group has its intrinsics in a context chrooted at
+`bench.gl.g<k>` and a `bench-work` native running `lock.cross_thread`'s calibrated burn (its
+xorshift rounds, calibrated to `section_ns` on the driver thread once a point) on a state of its
+own, and runs `work_ms * 10^6 / section_ns` sections of `(with-lock "k" (bench-work))`: each group
+locks a key of its own (`bench.gl.g<k>.k`), so the keys are disjoint.
+
+Each rep runs the same loops first with `begin` in place of `with-lock` (the same steps on the
+uncontended fast path), then locked, metered, so `ratio_to_nolock` (the no-lock run's time over
+the locked run's) comes from one rep. Sizes: `t` 1, 2, 4, 8; `section_ns` 300, 3000, 30000;
+`work_ms` 20; both pumps (24 points). Smoke: `t` 1 and 2, 2 groups, `section_ns` 3000, `work_ms`
+1.
+
+Records `extra.ratio_to_nolock`, `extra.sections_per_s` (the locked run's) and
+`nolock_sections_per_s`, `ns_per_lock` (the time the locks added, times the pumping threads, over
+the sections), `locked_ns`, `nolock_ns`, `nolock_steps`, `steps_per_lock`, `sections_per_group`,
+`section_rounds`, `burn_ns_per_round`, `section_cal_ns` and `pumping_threads`; the manager's
+`grants`, `fast_grants`, `waits`, `posts`, `mutex_waits`, `mutex_wait_ns` and
+`mutex_wait_ns_per_lock`; `pool_threads`, the pool's `pumps`, `worker_pumps`, `helper_wakes` and
+`effective_threads`, `rounds` and `caller_cpu`. Continuous points add the pool's Stage 2 counters,
+as `mt.groups`' do. `steps_total` is the locked run's. A rep fails unless every section was granted
+once, no request waited, and nothing is left held or queued.
+
+Not built: td 6.3's second half, one shared `/` key, and the cross-group handoff latency
+(`lock.cross_thread`'s and `mt.groups.locks.isolated`'s `keys=hot` time handoffs). Recorded, not
+gated (S2c's decision D1): S2c changes nothing on the lock path, so the ratio measures L1's
+per-lock cost, and td 6.3's 5% gate on disjoint keys moved to the sharding question
+([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 14.2 question 9).
+
 ### mt.groups.flood (async)
 
 `n` (2000) tiny programs, flood.small's (`(+ 1 2)` and a 10-iteration loop, alternating, as
@@ -1663,6 +1706,31 @@ The method is Stage 2a's.
   CTest"); the sanitizer legs run `mt.cross_group_msg --size t=4 --size k=4 --size m=20` in both
   pump modes (12 points) and require its six cross-group points (`SAN_REQUIRED_S2B`;
   docs/TESTING.md, "The Sanitizer Jobs").
+
+### Threaded execution's Stage 2c gates
+
+S2c is priority across groups, merged `ps` and `inspect`, the home's `msg-pending` count, the
+weights, `worker_class` and the coordinator on the pool (td 4.4, 4.5, 4.12; threaded-impl/S2.md
+section 6). The method is Stage 2a's.
+
+- **Weights**: `prio.groups_weighted` at `weights=on`, `extra.share_over_expected` within 20% of 1
+  (`GATE_GUARDS` makes `weights=off` n/a, and fails as vacuous a point with no more runnable groups
+  than threads pumping them). The weights ship off (`pool_options::priority_weights` false) until
+  this passes in a quiet window:
+
+  ```sh
+  python3 $B run --scenario prio.groups_weighted --reps 5 --out s2c_weights.jsonl
+  python3 $B gate s2c_weights.jsonl --scenario prio.groups_weighted \
+      --metric extra.share_over_expected --min 0.8 --max 1.2
+  ```
+
+- **Recorded**: `mt.groups.locks` (disjoint keys only), by thread count and section length (S2c's
+  decision D1: its 5% gate moved to the sharding question); `prio.groups_weighted` at
+  `weights=off`, the unweighted shares beside the weighted ones.
+- **Unchanged**: `pump_all`'s order with the weights off. Its tie-break by `best_runnable` is
+  behind `priority_weights` (td 9.2's S2c decision D0), so `mt.groups` fork-join needs no new gate.
+- **In CTest and CI**: no new pin; `state_exec_bench_smoke` runs both scenarios' smoke points. The
+  sanitizer legs require S2c's cases (`SAN_REQUIRED_S2C`; docs/TESTING.md, "The Sanitizer Jobs").
 
 ### Threaded execution's Stage 3b gates
 
@@ -2110,6 +2178,32 @@ in the run queue. Extras:
 Under `rr` the table has one level, so a change re-levels nothing and the pick never scans levels.
 Gate (design 11.2): `gate RUN --scenario prio.set --where n=1000 --where policy=priority --metric
 extra.ns_per_change --max 500 --max-noise 10`.
+
+#### prio.groups_weighted (async)
+
+Threaded execution's Stage 2 (td 6.3's row, 4.4's weights; S2c, S2-Q13;
+[`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 7.5). `2t` `exec_group`s under the `priority`
+policy, each running one busy process (`(while #t nil)`), `t` of them at priority 0 and `t` at 10,
+attached to the app's pool built with `t` workers and `priority_weights` as `weights` says (`on`,
+`off`), in continuous mode on the pool's own pump budget (20000 steps, 2 ms): at t=1 two groups on
+one worker, at t=2 four (0, 0, 10, 10) on two. Each group's pump hook counts, at each pump's start,
+its steps so far and its pumps, which the driver reads before and after a window of `window_ms`
+(1000; smoke 100), touching no group; every group is pumped twice before the first window. Every
+group runs the same loop, so a step is the same work.
+
+Records `extra.share_ratio` (the 0 groups' steps over the 10 groups'), `extra.expected` (the CFS
+ratio `weight_of(0) / weight_of(10)`, 1024 / 110, about 9.31; the two kinds are as many, so the
+counts cancel), `extra.share_over_expected`, `weight_0`, `weight_10`, `steps_0`, `steps_10`,
+`pumps_0`, `pumps_10`, `steps_per_group`, `pumps_per_group`, `groups`, `runnable_groups` (those
+whose last run loop published a runnable process at their priority), `workers`, `excess_groups`
+(the runnable groups less the threads pumping them: the workers, or the caller with none),
+`pumps`, `worker_pumps`, `effective_threads`, `caller_cpu`, and the pool's Stage 2 counters. It
+records no `steps_total`: a time window's counts vary from run to run. A rep fails if a group's
+pump failed or a group's published `best_runnable` is not its priority at the window's end; 10
+groups starved in the window give a share of 0, which the gate fails.
+
+Gate (S2c): `gate RUN --scenario prio.groups_weighted --metric extra.share_over_expected --min 0.8
+--max 1.2`, `weights=on` only ("Threaded execution's Stage 2c gates").
 
 ## Known pathologies the suite exposes
 

@@ -28,7 +28,10 @@
 #
 # The table is processes.ari's: (processes-step ROWS) writes its rows, here under ID.procs, and
 # names each process's application. Since SDK-9 every process of a document has a name: "action"
-# and the start of its program, "on_tick", "init", or a spawn's own.
+# and the start of its program, "on_tick", "init", or a spawn's own. A click on a header sorts the
+# rows by that column (ID.procs.sort, which processes-step reads: "steps" ascending, "-steps"
+# descending, before its row cap), and polls again at the next step. A row's cpu is its share of
+# the time since the last poll the scheduler ran it, and its steps carry an SI suffix (243k).
 #
 # The functions (any program of the document may call them):
 #   (exec-console-run ID SOURCE)   run SOURCE as console ID's next entry: its pid, or #f when it
@@ -46,7 +49,7 @@
 #   C.n             the last entry's number; C.runs.<n>.{source, pid, status, value, error}
 #                   (status: running, done, error or killed); C.pending the entries still running
 #   C.procs.*       the process table's rows (processes.ari: count, <i>.{pid, app, name, status,
-#                   steps, waits, memory}, total, more, every, max)
+#                   cpu, steps, waits, memory}, total, more, every, max, sort)
 #   C.proc          the selected row's pid
 
 import: cvc://components/dev/processes.ari
@@ -186,21 +189,25 @@ units:
       - separator
       - text: "processes"
         bind: "{id}.procs.total"
+      # Sorted by a header click (processes-step reads {id}.procs.sort), polled again at once.
       - type: table
         id: "{id}_procs"
+        bind: "{id}.procs.sort"
+        on: (state-set "{id}.procs.at" "0")
         rows: "{id}.procs.count"
         select: single
         selection: "{id}.proc"
         row_key: "{id}.procs.{i}.pid"
         borders: { show: inner }
         columns:
-          - { label: pid, width: 44 }
-          - { label: application, width: 100 }
-          - { label: name, width: 150 }
-          - { label: status, width: 64 }
-          - { label: steps, width: 64 }
-          - { label: waits on, width: 100 }
-          - { label: memory, width: 64 }
+          - { label: pid, width: 44, sort: pid }
+          - { label: application, width: 100, sort: app }
+          - { label: name, width: 150, sort: name }
+          - { label: status, width: 64, sort: status }
+          - { label: cpu, width: 48, sort: cpu }
+          - { label: steps, width: 56, sort: steps }
+          - { label: waits on, width: 100, sort: waits }
+          - { label: memory, width: 64, sort: memory }
         cells:
           - text: ""
             bind: "{id}.procs.{i}.pid"
@@ -210,6 +217,8 @@ units:
             bind: "{id}.procs.{i}.name"
           - text: ""
             bind: "{id}.procs.{i}.status"
+          - text: ""
+            bind: "{id}.procs.{i}.cpu"
           - text: ""
             bind: "{id}.procs.{i}.steps"
           - text: ""

@@ -175,6 +175,10 @@ struct LoadResult {
   Meta meta;                              // parsed provenance (may be empty)
   std::vector<CustomRequirement> customs; // declared `customs:` (widget/node/block)
   std::vector<HostRequirement> requirements; // the top-level `requires:` (empty if none)
+  // The functions a `python: { optional: true }` block this host skipped would have given its
+  // programs (its console's natives with `console: true`): calls to them are expected to fail
+  // here, so the load's scan of what programs call does not warn about them.
+  std::vector<std::string> optional_functions;
   // §12 channel scoping: the document's declared `channels:` (empty if none). `has_channels_block`
   // records whether the block was PRESENT (even if empty) — the enforcement gate: enforcement runs
   // only for a document that declares channels:. `lint` is the doc-level `lint:` policy (strictness
@@ -261,6 +265,14 @@ LoadResult load_string(cvc::app &app, const std::string &yaml);
 
 // Parse a .ari document from a file path, against `app`'s registries. Never throws.
 LoadResult load_file(cvc::app &app, const std::string &path);
+
+// docs/ARIADNE.md §13: whether `app` runs documents' tests. DocumentTest (ari test, arigl test)
+// turns it on before it loads a document; a C++ test that loads one to run its tests may too.
+// Only then does a load check what the tests: block's programs call (AppRuntime::load's free-head
+// check): every other host skips the block, so a warning about a program it never runs would be
+// noise (a relay's rules, whose tests run in a client: ACV-9). Off by default.
+void set_test_run(cvc::app &app, bool on);
+bool test_run(cvc::app &app);
 
 // A `mounts:` entry's document (docs/roadmap/ARIADNE_SHELL.md 4.2): mount `uri` as a static
 // `load: <uri>` with `as: <as>` and `args:` would be, its relative URI resolved against `base_dir`

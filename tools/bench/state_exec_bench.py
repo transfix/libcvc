@@ -52,7 +52,8 @@ points must show a worker pumping (the control); mt.groups' speedup gates judge 
 pingpong across groups only (other points are n/a), and its points that timed no receipt fail as
 vacuous; mt.isolated_spawn's gate judges spawn=isolated with even children, no forced moves and
 the slice's pumps only, and its points whose children ran on fewer than two threads, or did under
-1 ms of work each, fail as vacuous.
+1 ms of work each, fail as vacuous; prio.groups_weighted's share gate judges weights=on only, and
+its points whose runnable groups do not outnumber the threads pumping them fail as vacuous.
 
 Standard library only.
 """
@@ -450,6 +451,12 @@ def parse_pair(text):
 # S3c's uneven children and forced moves (shape=uneven, force_process_move=on: S3-Q9's evidence
 # for a rebalancer), and the pumps of N steps forced points take (pump_steps=N, with their unforced
 # twins), are recorded, not gated: they are n/a.
+# prio.groups_weighted's share (S2c: extra.share_over_expected, the 0 groups' steps over the 10
+# groups' against the CFS ratio, from 0.8 to 1.2; S2.md section 6): judged on weights=on
+# (weights=off, the default pool, is recorded, not gated: n/a). The weights order groups only
+# while runnable groups outnumber the threads pumping them (td 6.3), so a point where they do not
+# (extra.excess_groups, the runnable groups less the pumping threads, below 1) fails as vacuous.
+# mt.groups.locks (S2c) is recorded, by S2c's decision D1: its 5% gate moved to L1 sharding's item.
 GATE_GUARDS = {
     "mt.ariadne_docs": {
         "metrics": ("extra.helper_wakes", "extra.wakes_per_frame", "extra.worker_pumps"),
@@ -476,6 +483,11 @@ GATE_GUARDS = {
         "applies": {"spawn": "isolated", "shape": "even", "force_process_move": "off",
                     "pump_steps": "slice"},
         "vacuous": (("extra.threads_seen", 2), ("extra.child_ns", 1000000)),
+    },
+    "prio.groups_weighted": {
+        "metrics": ("extra.share_over_expected", "extra.share_ratio"),
+        "applies": {"weights": "on"},
+        "vacuous": (("extra.excess_groups", 1),),
     },
 }
 
