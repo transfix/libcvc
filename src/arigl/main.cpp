@@ -991,7 +991,9 @@ struct ConferenceSession {
     const char *roomEnv = std::getenv("CVC_ARIADNE_ROOM");
     const char *nameEnv = std::getenv("CVC_ARIADNE_NAME");
     const std::string room = (roomEnv && *roomEnv) ? roomEnv : "standup";
-    const std::string self = (nameEnv && *nameEnv) ? nameEnv : "guest";
+    // No name: room-join asks the relay for none, and the relay names this client (guest-<id>, or
+    // the name it kept for it), which the conference library then shows (conference-name-step).
+    const std::string self = (nameEnv && *nameEnv) ? nameEnv : "";
     // The shard's local_node_id identifies this participant in the replicated room tree and must be
     // a C identifier (letters/digits/underscore, no leading digit). The DISPLAY name (conf.self,
     // shown in the roster) may be any text — e.g. a browser's random "guest-ab12" — and room-join
@@ -1004,7 +1006,7 @@ struct ConferenceSession {
     // write ignored until the relay restarts: it would join a room nobody can see it in. A fresh
     // id per session makes each launch a new participant; the name in the roster is unchanged.
     std::string nodeId;
-    for (char c : self)
+    for (char c : self.empty() ? std::string("guest") : self)
       nodeId += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
     if (nodeId.empty() || std::isdigit(static_cast<unsigned char>(nodeId.front())))
       nodeId.insert(0, "n_");

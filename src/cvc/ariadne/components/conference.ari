@@ -18,7 +18,8 @@
 #   (conference-step)          all of them, in order: what the baseline app calls
 #   (conference-join)          join the room once, as conf.self (sets joined, room.token)
 #   (conference-media-open)    open the mic, then the camera, once joined (conference)
-#   (conference-name-step)     a changed conf.self: refuse one already in the room, else re-join
+#   (conference-name-step)     a changed conf.self: refuse one already in the room, else re-join;
+#                              joined with none, take the name the relay gave us
 #   (conference-devices-step)  re-capture on a newly picked camera or mic
 #   (conference-avatar-step)   the Avatar window's pickers: the relay's catalog and archetypes in,
 #                              a changed pick out
@@ -64,8 +65,8 @@ units:
     size: [360, 560]
     closable: true
     children:
-      # Your display name — the web client launches you in under a random "guest-xxxx"; edit this to
-      # change it. On commit, on_tick checks the name is free and re-asserts your room presence so peers
+      # Your display name — with none set, the relay names you (guest-xxxx, from your client id) and
+      # keeps the name for your browser; edit this to change it. On commit, on_tick checks the name is free and re-asserts your room presence so peers
       # see the new name (your internal id stays fixed, only the shown name changes). If another
       # participant already uses that name, on_tick refuses it and shows the error below instead.
       - type: input_text
@@ -422,6 +423,24 @@ functions: |
   ;    (Best-effort against the replicated roster: a genuine simultaneous tie is resolved server-side
   ;    in a later phase; this catches the ordinary "that name is already here" case.) ──
   (defun conference-name-step ()
+    (begin
+      ; Joined with no name (the host set none: CVC_ARIADNE_NAME unset), we asked the relay for none,
+      ; so it names us: guest-<id> for a new client, the name it kept for a returning one. Once that
+      ; name is in the room, take it as the name we joined with, so the field shows it and no re-join
+      ; follows. A mesh (no relay) never writes one, and the field stays empty until you type a name.
+      (if (and (= (state-get "joined") "1") (= (state-get "joined.name") "")
+               (= (state-get "conf.self") ""))
+          (for p (room-roster (state-get "conf.room"))
+            (if (and (= (get-attr p "pid") (state-get "self.pid"))
+                     (not (= (get-attr p "name") "")))
+                (begin
+                  (state-set "joined.name" (get-attr p "name"))
+                  (state-set "conf.self" (get-attr p "name")))
+                #f))
+          #f)
+      (conference-name-change-step)))
+
+  (defun conference-name-change-step ()
     (if (and (= (state-get "joined") "1")
              (not (= (state-get "conf.self") (state-get "joined.name"))))
       (begin
