@@ -6,6 +6,8 @@
 # policy: key by key, ~ giving one back to the room). Before server.rcon the call is refused, a
 # block that does not hold changes nothing, and vehicles: stay the document's.
 meta: { name: an admin changes the room's rules, min_libcvc: 4.0.21 }
+relay:
+  subscribe: [conf.rooms.ctest] # the room's rules sections
 tests:
   a_it_is_an_admins: |
     (assert (= (try (begin (room-call "server.rules" "avatars: { policy: { max_speed: 3 } }")

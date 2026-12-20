@@ -456,7 +456,7 @@ const Mistake kMistakes[] = {
     // the world: block (world_rules.h): the room's policy and each controller's own
     {"a misspelt key in a controller's own policy",
      "world:\n  controllers:\n    walker@2:\n      policy: {max_sped: 3}\n",
-     "/world/controllers/walker@2/policy", "unknown key 'max_sped'", 4, 15},
+     "/world/controllers/walker@2/policy", "unknown key 'max_sped'", 4, 16},
     {"an energy key that is not a number",
      "world:\n  avatars:\n    policy:\n      energy: {reserve_max: lots}\n",
      "/world/avatars/policy/energy/reserve_max", "'lots' is the wrong type here", 0, 0},
