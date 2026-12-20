@@ -46,7 +46,7 @@ tests:
       (let ((r (room-call "echo" 2)))
         (assert (= (get-attr r "caller") (state-get (str-concat "relays." h ".pid"))) r)
         (assert (string.starts-with (get-attr r "caller") "rov_") r))
-      (assert (= (state-get "relay.status") "joined") (state-get "relay.status"))))
+      (assert (= (state-get "relay.status") "joined") (state-get "relay.status")))
   d_one_link_serves_a_scope: |
     (assert (= (try (begin (relay-open (state-get "link.url") (dict "room" "ctest" "calls" #t))
                            "no error")
