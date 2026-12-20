@@ -1,0 +1,544 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+
+  libcvc is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with this library; if not, write to the Free Software
+  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+*/
+
+// cvcgl_ariadne_lod -- a document's textured, shaded and clipped meshes as LOD ladders
+// (ARIADNE.md 5.4, Level of detail):
+//
+//   1. `lod:` on a geometry node: with RealizeOptions::lod_auto off (arigl's documents) only a
+//      node that says `lod: true` is a ladder, below lod_min_tris too; `lod: false` keeps one
+//      whole whatever the host does; a node that asks and cannot be one is told why.
+//   2. Every rung is styled as the node's own GeometryNode would be: its material, its texture
+//      (one vtkTexture shared by every rung), its shader splices, its opacity, and its clip (the
+//      ladder's planes clip its rungs). Its uv: block reaches every rung.
+//   3. RealizeOptions::lod_select: tick_scene polls the cache and picks each ladder's rung from the
+//      renderer's camera, writing the node's lod.rung and lod.rungs keys on a change.
+//   4. LodGraphicsNode::select scales a ladder's mesh-unit errors by the node's world scale, so a
+//      node its transform scales switches where its size on screen says.
+//   5. Offscreen: the textured, shaded ladder draws the picture the whole mesh draws, at several
+//      distances, coarser as it goes; and a field of them far off draws a fraction of the
+//      triangles (the frame times are printed). Skipped when the build cannot rasterise.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cvc/ariadne/bind.h> // read_or
+#include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/value.h>
+#include <cvc/core/app.h>
+#include <cvc/gl/GeometryNode.h>
+#include <cvc/gl/LodGraphicsNode.h>
+#include <cvc/gl/LodPyramidCache.h>
+#include <cvc/gl/SceneGraph.h>
+#include <cvc/gl/SceneRenderer.h>
+#include <cvc/gl/ariadne/scene_realize.h>
+#include <cvc/image/image.h>
+#include <cvc/state/state.h>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <unistd.h> // getpid
+#include <vector>
+#include <vtkActor.h>
+#include <vtkProperty.h>
+#include <vtkRenderer.h>
+#include <vtkShaderProperty.h>
+#include <vtkTexture.h>
+
+using cvc::ariadne::Scene;
+using cvc::ariadne::SceneNode;
+using cvc::ariadne::Value;
+using cvc::gl::GeometryNode;
+using cvc::gl::LodGraphicsNode;
+using cvc::gl::LodPyramidCache;
+using cvc::gl::SceneGraph;
+using cvc::gl::SceneRenderer;
+namespace gla = cvc::gl::ariadne;
+
+namespace {
+
+int g_failed = 0;
+void chk(bool ok, const std::string &what) {
+  std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what.c_str());
+  if (!ok)
+    ++g_failed;
+}
+
+// A unit UV sphere as an ASCII PLY with its texture coordinates (u east from -180, v north from the
+// south pole), NLON x NLAT segments: 2 * NLON * (NLAT - 1) triangles.
+void write_uv_sphere(const std::string &path, int nlon, int nlat) {
+  std::ofstream f(path);
+  const int nv = (nlon + 1) * (nlat + 1);
+  std::vector<std::array<int, 3>> faces;
+  const int row = nlon + 1;
+  for (int j = 0; j < nlat; ++j)
+    for (int i = 0; i < nlon; ++i) {
+      const int a = j * row + i, b = a + 1, c = a + row, d = c + 1;
+      if (j != 0)
+        faces.push_back({a, c, b});
+      if (j != nlat - 1)
+        faces.push_back({b, c, d});
+    }
+  f << "ply\nformat ascii 1.0\nelement vertex " << nv
+    << "\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\n"
+       "property float ny\nproperty float nz\nproperty float s\nproperty float t\nelement face "
+    << faces.size() << "\nproperty list uchar int vertex_indices\nend_header\n";
+  for (int j = 0; j <= nlat; ++j) {
+    const double lat = M_PI / 2 - M_PI * j / nlat;
+    for (int i = 0; i <= nlon; ++i) {
+      const double lon = -M_PI + 2 * M_PI * i / nlon;
+      const double x = std::cos(lat) * std::cos(lon), y = std::cos(lat) * std::sin(lon),
+                   z = std::sin(lat);
+      f << x << ' ' << y << ' ' << z << ' ' << x << ' ' << y << ' ' << z << ' ' << double(i) / nlon
+        << ' ' << 1.0 - double(j) / nlat << '\n';
+    }
+  }
+  for (const auto &t : faces)
+    f << "3 " << t[0] << ' ' << t[1] << ' ' << t[2] << '\n';
+}
+
+// A checkerboard of two colours, 8 squares a side: a texture whose loss would show.
+cvc::image checker(int n) {
+  cvc::image img(n, n);
+  unsigned char *p = img.data();
+  for (int y = 0; y < n; ++y)
+    for (int x = 0; x < n; ++x) {
+      const bool a = ((x * 8 / n) + (y * 8 / n)) % 2 == 0;
+      unsigned char *q = p + 4 * (y * n + x);
+      q[0] = a ? 230 : 30;
+      q[1] = a ? 180 : 60;
+      q[2] = a ? 40 : 200;
+      q[3] = 255;
+    }
+  return img;
+}
+
+void set_prop(SceneNode &n, const std::string &key, const std::string &value) {
+  n.props.kind = Value::Kind::Map;
+  Value v;
+  v.scalar = value;
+  n.props.entries.emplace_back(key, v);
+}
+
+// The sphere, textured, its material and (with `shaded`) a fragment splice that tints it.
+SceneNode sphere_node(const std::string &id, const std::string &mesh, const std::string &tex,
+                      bool shaded) {
+  SceneNode n;
+  n.id = id;
+  n.type = "geometry";
+  n.source_file = mesh;
+  n.has_material = true;
+  n.color[0] = n.color[1] = n.color[2] = 1.0f;
+  n.ambient = 0.35f;
+  n.diffuse = 0.75f;
+  n.material_texture = tex;
+  if (shaded) {
+    n.shader.present = true;
+    cvc::ariadne::SceneShaderStage st;
+    st.at = "//VTK::Light::Impl";
+    st.code = "//VTK::Light::Impl\n  fragOutput0.rgb *= vec3(1.0, 0.92, 0.85);\n";
+    n.shader.fragment.push_back(st);
+  }
+  return n;
+}
+
+int replacements(const std::shared_ptr<GeometryNode> &g) {
+  vtkActor *a = g ? vtkActor::SafeDownCast(g->prop()) : nullptr;
+  return a && a->GetShaderProperty() ? a->GetShaderProperty()->GetNumberOfShaderReplacements() : 0;
+}
+
+vtkTexture *texture_of(const std::shared_ptr<GeometryNode> &g) {
+  vtkActor *a = g ? vtkActor::SafeDownCast(g->prop()) : nullptr;
+  return a ? a->GetTexture() : nullptr;
+}
+
+// Pump a deferred cache until it has nothing left to build.
+void build_all(LodPyramidCache &cache) {
+  for (int i = 0; i < 16 && cache.in_flight() > 0; ++i)
+    cache.poll();
+}
+
+int read_int(cvc::app &app, const std::string &key, int dflt) {
+  return cvc::ariadne::read_or<int>(app, key, dflt);
+}
+
+struct frame_stats {
+  long lit = 0; // pixels brighter than the background
+  double mean[3] = {0, 0, 0};
+};
+frame_stats stats_of(const std::vector<unsigned char> &px) {
+  frame_stats s;
+  for (std::size_t i = 0; i + 2 < px.size(); i += 3)
+    if (px[i] + px[i + 1] + px[i + 2] > 30) {
+      ++s.lit;
+      for (int k = 0; k < 3; ++k)
+        s.mean[k] += px[i + k];
+    }
+  for (double &m : s.mean)
+    m = s.lit ? m / s.lit : 0.0;
+  return s;
+}
+
+// The share of pixels whose colour differs by more than `tol` (summed over the channels).
+double differing(const std::vector<unsigned char> &a, const std::vector<unsigned char> &b,
+                 int tol) {
+  if (a.size() != b.size() || a.empty())
+    return 1.0;
+  long n = 0, d = 0;
+  for (std::size_t i = 0; i + 2 < a.size(); i += 3, ++n)
+    if (std::abs(a[i] - b[i]) + std::abs(a[i + 1] - b[i + 1]) + std::abs(a[i + 2] - b[i + 2]) > tol)
+      ++d;
+  return n ? double(d) / n : 1.0;
+}
+
+} // namespace
+
+int main() {
+  cvc::app app;
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("cvcgl_ariadne_lod_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const std::string mesh = (dir / "sphere.ply").string();
+  const std::string tex = (dir / "checker.png").string();
+  write_uv_sphere(mesh, 96, 48); // 9024 triangles: under lod_min_tris
+  cvc::write_image(app, checker(256), tex);
+
+  std::printf("== 1. lod: opts a node in (lod_auto off), or out, and says why it cannot ==\n");
+  {
+    LodPyramidCache cache(cvc::lod::pyramid_params(), LodPyramidCache::default_max_build_tris(),
+                          cvc::lane_mode::deferred);
+    gla::RealizeOptions opts;
+    opts.lod = &cache;
+    opts.lod_auto = false;
+    SceneGraph sg(app, "lodopt");
+    Scene scene;
+    scene.nodes.push_back(sphere_node("plain", mesh, tex, true)); // says nothing: whole
+    SceneNode asks = sphere_node("asks", mesh, tex, true);
+    set_prop(asks, "lod", "true");
+    scene.nodes.push_back(asks);
+    SceneNode no = sphere_node("no", mesh, tex, false);
+    set_prop(no, "lod", "false");
+    scene.nodes.push_back(no);
+    SceneNode box; // asks, but a primitive
+    box.id = "box";
+    box.type = "geometry";
+    box.source_primitive = "box";
+    set_prop(box, "lod", "true");
+    scene.nodes.push_back(box);
+    std::vector<std::string> warnings;
+    auto realized = gla::realize_scene(sg, scene, "lodopt", &warnings, opts);
+    auto is_lod = [&](const char *id) {
+      return std::dynamic_pointer_cast<LodGraphicsNode>(sg.getGraphics(id)) != nullptr;
+    };
+    chk(!is_lod("plain") && is_lod("asks") && !is_lod("no") && !is_lod("box"),
+        "with lod_auto off, only lod: true makes a ladder (9024 triangles, under lod_min_tris)");
+    bool told = false;
+    for (const std::string &w : warnings)
+      told = told ||
+             (w.find("'box'") != std::string::npos && w.find("primitive") != std::string::npos);
+    chk(told && warnings.size() == 1, "a primitive that asks is told why it is drawn whole");
+    chk(realized.lod_nodes.size() == 1, "one ladder in lod_nodes");
+
+    // With lod_auto on (a relay room), lod: false still keeps a mesh whole.
+    LodPyramidCache cache2(cvc::lod::pyramid_params(), LodPyramidCache::default_max_build_tris(),
+                           cvc::lane_mode::deferred);
+    gla::RealizeOptions autoOpts;
+    autoOpts.lod = &cache2;
+    autoOpts.lod_min_tris = 1000;
+    SceneGraph sg2(app, "lodauto");
+    Scene s2;
+    s2.nodes.push_back(sphere_node("auto", mesh, tex, true));
+    SceneNode off = sphere_node("off", mesh, tex, true);
+    set_prop(off, "lod", "false");
+    s2.nodes.push_back(off);
+    auto r2 = gla::realize_scene(sg2, s2, "lodauto", nullptr, autoOpts);
+    chk(std::dynamic_pointer_cast<LodGraphicsNode>(sg2.getGraphics("auto")) &&
+            !std::dynamic_pointer_cast<LodGraphicsNode>(sg2.getGraphics("off")),
+        "with lod_auto on, a textured, shaded mesh is a ladder and lod: false keeps one whole");
+    (void)r2;
+  }
+
+  std::printf(
+      "== 2. every rung wears the texture (shared), the shader, the opacity and the clip ==\n");
+  {
+    LodPyramidCache cache(cvc::lod::pyramid_params(), LodPyramidCache::default_max_build_tris(),
+                          cvc::lane_mode::deferred);
+    gla::RealizeOptions opts;
+    opts.lod = &cache;
+    opts.lod_auto = false;
+    SceneGraph sg(app, "lodstyle");
+    Scene scene;
+    SceneNode n = sphere_node("globe", mesh, tex, true);
+    set_prop(n, "lod", "true");
+    n.has_opacity = true;
+    n.opacity = 0.8f;
+    n.clip.present = true;
+    cvc::ariadne::SceneClipPlane cut; // keeps z >= -0.5
+    cut.origin[2] = -0.5;
+    n.clip.planes.push_back(cut);
+    n.has_uv_transform = true;
+    n.uv_flip_u = true;
+    scene.nodes.push_back(n);
+    std::vector<std::string> warnings;
+    auto realized = gla::realize_scene(sg, scene, "lodstyle", &warnings, opts);
+    sg.processEvents();
+    auto lod = std::dynamic_pointer_cast<LodGraphicsNode>(sg.getGraphics("globe"));
+    chk(lod != nullptr && warnings.empty(), "the textured, shaded, clipped node is a ladder");
+    if (lod) {
+      build_all(cache);
+      sg.processEvents();
+      chk(lod->rungCount() > 2, "its coarser rungs are built (" + std::to_string(lod->rungCount()) +
+                                    " rungs, " + std::to_string(lod->rungTriangles(0)) + " to " +
+                                    std::to_string(lod->rungTriangles(lod->rungCount() - 1)) +
+                                    " triangles)");
+      bool textured = true, shared = true, shaded = true, opacity = true, clipped = true,
+           uvs = true;
+      vtkTexture *t0 = texture_of(lod->rung(0));
+      for (int k = 0; k < lod->rungCount(); ++k) {
+        const std::shared_ptr<GeometryNode> g = lod->rung(k);
+        textured = textured && g->hasTexture();
+        shared = shared && t0 && texture_of(g) == t0;
+        shaded = shaded && replacements(g) >= 1;
+        vtkActor *a = vtkActor::SafeDownCast(g->prop());
+        opacity = opacity && a && std::abs(a->GetProperty()->GetOpacity() - 0.8) < 1e-6;
+        clipped = clipped && g->clipPlaneCount() >= 1;
+        // flip_u reached the rung: where the file has u 0.25 (longitude -90, the point
+        // (0, -1, 0)) the rung has 0.75, and none has the file's own
+        if (const cvc::geometry *m = g->getGeometry()) {
+          bool unflipped = false, flipped = false, near = false;
+          for (std::size_t i = 0; i < m->const_points().size() && i < m->const_uvs().size(); ++i) {
+            const auto &p = m->const_points()[i];
+            if (std::abs(p[0]) < 1e-4 && p[1] < -0.9999 && std::abs(p[2]) < 1e-4) {
+              near = true;
+              unflipped = unflipped || std::abs(m->const_uvs()[i][0] - 0.25) < 1e-3;
+              flipped = flipped || std::abs(m->const_uvs()[i][0] - 0.75) < 1e-3;
+            }
+          }
+          uvs = uvs && !unflipped && (flipped || !near);
+        }
+      }
+      chk(textured, "every rung has the texture");
+      chk(shared, "every rung samples one vtkTexture (the GPU holds one copy)");
+      chk(shaded, "every rung has the node's fragment splice");
+      chk(opacity, "every rung has the node's opacity");
+      chk(clipped, "the ladder's clip plane clips every rung");
+      chk(uvs, "the uv: block (flip_u) reached every rung");
+    }
+    (void)realized;
+  }
+
+  std::printf("== 3. tick_scene selects the rungs and says which (lod_select) ==\n");
+  {
+    LodPyramidCache cache(cvc::lod::pyramid_params(), LodPyramidCache::default_max_build_tris(),
+                          cvc::lane_mode::deferred);
+    gla::RealizeOptions opts;
+    opts.lod = &cache;
+    opts.lod_auto = false;
+    opts.lod_select = true;
+    SceneGraph sg(app, "lodsel");
+    sg.setDiagnosticChromeVisible(false);
+    Scene scene;
+    SceneNode n = sphere_node("globe", mesh, tex, true);
+    set_prop(n, "lod", "true");
+    scene.nodes.push_back(n);
+    auto realized = gla::realize_scene(sg, scene, "lodsel", nullptr, opts);
+    SceneRenderer sr(sg, 320, 240, /*offscreen=*/true);
+    auto lod = std::dynamic_pointer_cast<LodGraphicsNode>(sg.getGraphics("globe"));
+    std::vector<int> picked;
+    for (double d : {1.15, 30.0, 300.0}) { // 0.15 radii off the surface, then far
+      sr.setCamera(d, 0, 0, 0, 0, 0, 0, 0, 1, 40.0, 0.05, 2000.0);
+      for (int i = 0; i < 4; ++i) // the build lands on a poll, then the selection settles
+        gla::tick_scene(realized, sr.renderer(), 1.0 / 60);
+      picked.push_back(lod ? lod->selectedRung() : -1);
+    }
+    const std::string key = lod ? lod->stateName("lod.rung") : std::string();
+    chk(lod && lod->rungCount() > 2, "the cache was polled by tick_scene");
+    chk(picked.size() == 3 && picked[0] == 0 && picked[1] > picked[0] && picked[2] >= picked[1],
+        "near, rung 0; further, coarser (" + std::to_string(picked[0]) + ", " +
+            std::to_string(picked[1]) + ", " + std::to_string(picked[2]) + ")");
+    chk(lod && read_int(app, key, -9) == picked[2] &&
+            read_int(app, lod->stateName("lod.rungs"), -9) == lod->rungCount(),
+        "the node's lod.rung and lod.rungs keys say what it draws");
+  }
+
+  std::printf("== 4. a scaled node coarsens where its size on screen says ==\n");
+  {
+    cvc::lod::mesh_pyramid pyr;
+    cvc::geometry g(app);
+    pyr.rungs = {g, g, g};
+    pyr.world_error_m = {0.0, 0.01, 0.05};
+    SceneGraph sg(app, "lodscale");
+    auto unit = sg.getGraphicsRoot()->addGraphicsChild<LodGraphicsNode>("unit");
+    auto big = sg.getGraphicsRoot()->addGraphicsChild<LodGraphicsNode>("big");
+    // the same ladder; one of them ten times the size, both at the origin's distance
+    const cvc::geometry tri = [&] {
+      cvc::geometry t(app);
+      t.points() = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}};
+      t.tris() = {{0, 1, 2}};
+      return t;
+    }();
+    pyr.rungs = {tri, tri, tri};
+    unit->setPyramid(pyr);
+    big->setPyramid(pyr);
+    big->setScale(10.0, 10.0, 10.0);
+    sg.processEvents();
+    chk(std::abs(big->worldScale() - 10.0) < 1e-9 && std::abs(unit->worldScale() - 1.0) < 1e-9,
+        "worldScale is the transform's scale");
+    cvc::lod::view_params v = cvc::lod::preset_view(cvc::lod::quality_preset::balanced);
+    v.viewport_h_px = 800;
+    v.tan_half_fov = std::tan(20.0 * M_PI / 180.0);
+    bool finer = false, never_coarser = true;
+    for (double d = 5.0; d < 5000.0; d *= 1.25) {
+      v.eye[0] = d + 10.0; // outside both
+      unit->setRung(-1);
+      big->setRung(-1);
+      const int a = unit->select(v), b = big->select(v);
+      never_coarser = never_coarser && b <= a;
+      finer = finer || b < a;
+    }
+    chk(never_coarser && finer, "the ten-times node is never coarser than the unit one at a "
+                                "distance, and finer at some");
+  }
+
+  std::printf(
+      "== 5. offscreen: the ladder draws the whole mesh's picture, at several distances ==\n");
+  {
+    // A control first: can this build rasterise at all?
+    SceneGraph csg(app, "lodctl");
+    csg.setDiagnosticChromeVisible(false);
+    Scene cs;
+    cs.nodes.push_back(sphere_node("c", mesh, tex, false));
+    auto cr = gla::realize_scene(csg, cs, "lodctl");
+    SceneRenderer csr(csg, 64, 64, true);
+    csr.setBackground(0, 0, 0);
+    csr.setCamera(4, 0, 0, 0, 0, 0, 0, 0, 1, 40.0, 0.05, 100.0);
+    const bool raster = stats_of(csr.frameRGB()).lit > 0;
+    (void)cr;
+    if (!raster) {
+      std::printf("skip  this build cannot rasterise offscreen\n");
+    } else {
+      auto make = [&](const char *prefix, bool ladder, LodPyramidCache *cache, SceneGraph &sg) {
+        Scene s;
+        SceneNode n = sphere_node("globe", mesh, tex, true);
+        if (ladder)
+          set_prop(n, "lod", "true");
+        s.nodes.push_back(n);
+        gla::RealizeOptions o;
+        o.lod = cache;
+        o.lod_auto = false;
+        o.lod_select = cache != nullptr;
+        return gla::realize_scene(sg, s, prefix, nullptr, o);
+      };
+      LodPyramidCache cache(cvc::lod::pyramid_params(), LodPyramidCache::default_max_build_tris(),
+                            cvc::lane_mode::deferred);
+      SceneGraph lsg(app, "lodpic"), psg(app, "plainpic");
+      lsg.setDiagnosticChromeVisible(false);
+      psg.setDiagnosticChromeVisible(false);
+      auto lr = make("lodpic", true, &cache, lsg);
+      auto pr = make("plainpic", false, nullptr, psg);
+      SceneRenderer lsr(lsg, 256, 256, true), psr(psg, 256, 256, true);
+      lsr.setBackground(0, 0, 0);
+      psr.setBackground(0, 0, 0);
+      auto lod = std::dynamic_pointer_cast<LodGraphicsNode>(lsg.getGraphics("globe"));
+      int last = -1;
+      bool alike = true, coarser = true;
+      for (double d : {2.5, 8.0, 25.0, 80.0}) {
+        for (SceneRenderer *r : {&lsr, &psr})
+          r->setCamera(d * 0.6, -d * 0.8, d * 0.2, 0, 0, 0, 0, 0, 1, 40.0, 0.05, 2000.0);
+        for (int i = 0; i < 4; ++i)
+          gla::tick_scene(lr, lsr.renderer(), 1.0 / 60);
+        gla::tick_scene(pr, psr.renderer(), 1.0 / 60);
+        const std::vector<unsigned char> a = lsr.frameRGB(), b = psr.frameRGB();
+        const int rung = lod ? lod->selectedRung() : -1;
+        const double diff = differing(a, b, 60);
+        const frame_stats sa = stats_of(a);
+        std::printf("      at %5.1f radii: rung %d (%llu triangles), %ld lit px, %.3f differ, "
+                    "mean (%.0f %.0f %.0f)\n",
+                    d, rung, lod ? (unsigned long long)lod->rungTriangles(std::max(0, rung)) : 0ull,
+                    sa.lit, diff, sa.mean[0], sa.mean[1], sa.mean[2]);
+        alike = alike && sa.lit > 0 && diff < 0.02;
+        coarser = coarser && rung >= last;
+        last = rung;
+      }
+      chk(alike, "at every distance the ladder's picture is the whole mesh's (under 2% of pixels "
+                 "differ)");
+      chk(coarser && last > 0, "it draws coarser rungs as the camera backs off");
+
+      // Frame time: 64 of them far off, laddered and whole.
+      auto field = [&](const char *prefix, bool ladder, LodPyramidCache *cache, SceneGraph &sg) {
+        Scene s;
+        for (int i = 0; i < 64; ++i) {
+          SceneNode n = sphere_node("s" + std::to_string(i), mesh, tex, true);
+          if (ladder)
+            set_prop(n, "lod", "true");
+          n.has_transform = true;
+          n.position[0] = float(3 * (i % 8));
+          n.position[1] = float(3 * (i / 8));
+          s.nodes.push_back(n);
+        }
+        gla::RealizeOptions o;
+        o.lod = cache;
+        o.lod_auto = false;
+        o.lod_select = cache != nullptr;
+        return gla::realize_scene(sg, s, prefix, nullptr, o);
+      };
+      SceneGraph fl(app, "lodfield"), fp(app, "plainfield");
+      fl.setDiagnosticChromeVisible(false);
+      fp.setDiagnosticChromeVisible(false);
+      auto flr = field("lodfield", true, &cache, fl);
+      auto fpr = field("plainfield", false, nullptr, fp);
+      SceneRenderer flsr(fl, 480, 270, true), fpsr(fp, 480, 270, true);
+      for (SceneRenderer *r : {&flsr, &fpsr})
+        r->setCamera(10.5, -160, 40, 10.5, 10.5, 0, 0, 0, 1, 40.0, 0.5, 2000.0);
+      auto time_frames = [](SceneRenderer &r, gla::RealizedScene &rs, int n) {
+        for (int i = 0; i < 4; ++i) { // warm: shaders compiled, rungs chosen and uploaded
+          gla::tick_scene(rs, r.renderer(), 1.0 / 60);
+          r.render();
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) {
+          gla::tick_scene(rs, r.renderer(), 1.0 / 60);
+          r.render();
+        }
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                   .count() /
+               n;
+      };
+      const double msL = time_frames(flsr, flr, 30), msP = time_frames(fpsr, fpr, 30);
+      std::uint64_t drawn = 0, full = 0;
+      for (const auto &w : flr.lod_nodes)
+        if (auto l = w.lock()) {
+          drawn += l->rungTriangles(std::max(0, l->selectedRung()));
+          full += l->rungTriangles(0);
+        }
+      std::printf("      64 spheres far off: %.2f ms a frame laddered, %.2f ms whole; %llu of %llu "
+                  "triangles drawn\n",
+                  msL, msP, (unsigned long long)drawn, (unsigned long long)full);
+      chk(full > 0 && drawn * 4 < full, "far off, the ladders draw under a quarter of the "
+                                        "triangles");
+    }
+  }
+
+  std::filesystem::remove_all(dir);
+  std::printf("\n%s: %d failed\n", g_failed ? "FAIL" : "PASS", g_failed);
+  return g_failed ? 1 : 0;
+}
