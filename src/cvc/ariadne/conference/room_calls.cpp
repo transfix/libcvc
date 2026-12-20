@@ -592,7 +592,7 @@ se::value_t value_of(const room_call_client::outcome &o, const std::string &verb
   const char *cls = o.code == "forbidden"           ? "PermissionError"
                     : o.code == "deadline_exceeded" ? "TimeoutError"
                                                     : "RuntimeError";
-  throw se::dsl_error(cls, verb + ": " + o.code + ": " + o.message, verb,
+  throw se::dsl_error(cls, verb + ": " + o.code + ": " + o.message, "builtin",
                       {{"code", se::value_t(o.code)}, {"detail", o.detail}});
 }
 
@@ -675,7 +675,7 @@ se::async_work call_work(cvc::app &app, se::async_host &host, std::string prefix
                           std::string(a.verb()) +
                               ": this document's host has joined no relay (a relay: block, "
                               "or the host's --relay), or lost the one it joined",
-                          a.verb(), {{"code", se::value_t(std::string("unavailable"))}});
+                          "builtin", {{"code", se::value_t(std::string("unavailable"))}});
     std::weak_ptr<se::async_call> wc = c;
     const std::string id = send_one(
         *client, a, key, timeout,
@@ -707,7 +707,7 @@ se::async_work call_work(cvc::app &app, se::async_host &host, std::string prefix
                           std::string(a.verb()) +
                               ": this document's host has joined no relay (a relay: block, "
                               "or the host's --relay), or lost the one it joined",
-                          a.verb(), {{"code", se::value_t(std::string("unavailable"))}});
+                          "builtin", {{"code", se::value_t(std::string("unavailable"))}});
     auto s = std::make_shared<call_state>();
     const std::string id = send_one(
         *client, a, key, timeout,

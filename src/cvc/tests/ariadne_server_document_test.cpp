@@ -861,8 +861,10 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
 
   const auto pose = run_client(doc, "p1", "(state-set \"pose\" \"teleported\")");
   const auto padded = run_client(doc, "p2", "(state-set \"device \" \"x\")");
-  step_until_done(doc, {pose, padded});
-  ASSERT_TRUE(pose->done && padded->done);
+  const auto origin =
+      run_client(doc, "p3", "(try (state-set \"pose\" 1) (catch (e) (get-attr e \"origin\")))");
+  step_until_done(doc, {pose, padded, origin});
+  ASSERT_TRUE(pose->done && padded->done && origin->done);
   EXPECT_FALSE(pose->outcome.ok);
   EXPECT_EQ(pose->outcome.code, "failed");
   EXPECT_NE(pose->outcome.message.find("PermissionError"), std::string::npos)
@@ -870,6 +872,9 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
   EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.pose"), "relay");
   EXPECT_FALSE(padded->outcome.ok) << "a path the tree would trim onto the relay's key";
   EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p2.device"), "<absent>");
+  ASSERT_TRUE(origin->outcome.ok) << origin->outcome.code << ": " << origin->outcome.message;
+  EXPECT_EQ(text(origin->outcome.value), text(cvc::state_exec::value_t(std::string("builtin"))))
+      << "a built-in's exception (ARIADNE_SPEC.md 11.3), not the writer's name";
 }
 
 // T1-1: (<- "path" v) writes through state-put, which the gate wraps as it wraps state-set, and
