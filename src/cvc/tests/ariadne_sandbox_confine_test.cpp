@@ -402,6 +402,37 @@ TEST(SandboxConfine, AnUnconfinedProcessIsAllowedTheSame) {
 #endif
 }
 
+#if defined(__OpenBSD__) || defined(__FreeBSD__)
+// 4.7 SH17e-5: on OpenBSD and FreeBSD the process confines itself all the same (pledge("stdio")
+// with an empty unveil; Capsicum's capability mode), untested until a BSD CI leg runs this. The
+// shell checks nothing there, so it is not confined(). Reading the user's file is refused
+// (FreeBSD: ECAPMODE) or ends the process (OpenBSD: pledge kills it, SIGABRT); with
+// SandboxOptions::confine off the file is read.
+TEST(SandboxConfine, OnOpenBsdAndFreeBsdItConfinesItselfUnchecked) {
+  UsersFiles users;
+  Probed in(true);
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  EXPECT_FALSE(in.p->confined()) << "untested there: the shell checks nothing";
+#if defined(__FreeBSD__)
+  const std::string file = in.probe("file", users.file.string());
+  EXPECT_TRUE(starts_with(file, "denied")) << "reading the user's file: " << file;
+  EXPECT_TRUE(in.p->ping(10.0)) << "refused, not stopped: " << in.p->reason();
+#else
+  ASSERT_TRUE(in.p->send(se::make_dict({{"k", se::value_t("test.probe")},
+                                        {"id", se::value_t(std::int64_t{9})},
+                                        {"what", se::value_t("file")},
+                                        {"path", se::value_t(users.file.string())}})));
+  ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 30.0));
+  std::printf("SH17e probe file (pledged): %s\n", in.p->reason().c_str());
+  EXPECT_TRUE(contains(in.p->reason(), "SIGABRT")) << in.p->reason();
+#endif
+  Probed out(false, "open");
+  ASSERT_TRUE(out.running()) << out.p->reason();
+  const std::string read = out.probe("file", users.file.string());
+  EXPECT_TRUE(starts_with(read, "allowed")) << read;
+}
+#endif
+
 #if defined(__linux__) && defined(__x86_64__)
 // 4.8 SH17e-2: another architecture's call (i386's int 0x80, x32's) ends a confined process
 // (SIGSYS), so neither ABI's setrlimit is a way round the filter. Each in a process of its own.

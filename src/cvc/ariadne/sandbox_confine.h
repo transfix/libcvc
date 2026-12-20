@@ -50,7 +50,13 @@
 //   - its death with the shell rests on its pipe's end of file, which a compromised process can
 //     ignore: each launcher records its children's pids and start times (ChildRecord), and the
 //     next launcher to start kills those a shell that is gone left running.
-// Elsewhere nothing yet: platform_confines() is false.
+// OpenBSD and FreeBSD (SH17e-5), untested until a BSD CI leg runs the probes:
+//   - after its warm-up the process confines itself: on OpenBSD an empty unveil, locked, then
+//     pledge("stdio"); on FreeBSD capability mode (cap_enter);
+//   - the launcher asks it to (platform_confines_untested) but checks nothing at its Hello, and
+//     platform_confines() is false: the process is not confined(), and its application keeps "not
+//     isolated".
+// Elsewhere (NetBSD among them) nothing: both are false.
 #ifndef CVC_ARIADNE_SANDBOX_CONFINE_H
 #define CVC_ARIADNE_SANDBOX_CONFINE_H
 
@@ -87,6 +93,10 @@ namespace cvc::ariadne::sandbox_confine {
 // Sandbox), whose children inherit it and cannot apply their own. The BSDs stay untested, so not
 // confined, until a BSD CI leg runs the probes.
 bool platform_confines();
+// SH17e-5: whether, where platform_confines() is false, the launcher asks a process to confine
+// itself all the same: OpenBSD (pledge, unveil) and FreeBSD (Capsicum), whose confinement no CI
+// leg has tested yet. The launcher checks nothing of it, so the process is not confined().
+bool platform_confines_untested();
 
 #if defined(_WIN32)
 // What a process is created confined with. Its handles close with it.

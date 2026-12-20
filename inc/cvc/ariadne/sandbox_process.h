@@ -63,6 +63,10 @@
 // refuses each (sandbox_check). macOS holds no data limit, so the launcher reads its footprint four
 // times a second and kills it past its cap plus its base.
 //
+// On OpenBSD and FreeBSD (SH17e-5) the process confines itself after its warm-up when asked:
+// pledge("stdio") with an empty unveil; Capsicum's capability mode. No CI leg has run the probes
+// there, so the shell checks nothing at its Hello and confined() stays false.
+//
 // The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
 // then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
 // protobuf Frame (Joe, 2026-12-01: "Keep Frame, need protobuf"), read and written by a
@@ -127,7 +131,8 @@ bool sandbox_processes_available();
 // SH17e: whether the processes this build starts are confined by the OS (4.7) unless
 // SandboxOptions::confine is off: Windows 10 and later (SH17e-1); Linux on x86-64 and aarch64 with
 // seccomp filters and Landlock or usable user namespaces (SH17e-2); macOS, unless the shell is
-// itself in a sandbox (SH17e-4); false where processes are not available.
+// itself in a sandbox (SH17e-4); false where processes are not available, and on OpenBSD and
+// FreeBSD, whose processes confine themselves untested and unchecked (SH17e-5).
 bool sandbox_processes_confined();
 // SH17e-2: in a Hello, a Linux process that confined its files with Landlock, not namespaces, says
 // so; the shell cannot see a Landlock domain from outside. It is sent before the process has read
@@ -190,9 +195,9 @@ struct SandboxOptions {
   std::size_t log_lines = 200; // its log keeps the last lines
   int log_rate = 100;          // lines a second it keeps; the rest are counted (log_dropped)
   int max_processes = kSandboxMaxDefault;
-  // SH17e: start each process confined where the platform can (4.7), and check it at its Hello.
-  // False starts it as SH17a did, unconfined (confined() false): the tests of the "not isolated"
-  // badge use it.
+  // SH17e: start each process confined where the platform can (4.7), and check it at its Hello
+  // (OpenBSD and FreeBSD: confining itself, unchecked, SH17e-5). False starts it as SH17a did,
+  // unconfined (confined() false): the tests of the "not isolated" badge use it.
   bool confine = true;
   // Linux: a confined process gets namespaces of its own where the kernel makes them. False starts
   // it without, so that Landlock and seccomp alone confine it (a kernel or AppArmor policy that
@@ -243,8 +248,9 @@ public:
   // Landlock, the profile, pledge or Capsicum), checked by the shell at its Hello, so final once it
   // is running. True on Windows (SH17e-1), but for ari-sandbox-media, which goes without the win32k
   // lockdown until cvcpkg's ffmpeg-lgpl fix, on Linux (SH17e-2) and on macOS (SH17e-4); false
-  // elsewhere until SH17e confines it there, and with SandboxOptions::confine off. The shell badges
-  // an application whose process is not confined "not isolated".
+  // elsewhere until SH17e confines it there, on OpenBSD and FreeBSD until a CI leg tests what it
+  // applies there (SH17e-5), and with SandboxOptions::confine off. The shell badges an application
+  // whose process is not confined "not isolated".
   bool confined() const;
   // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
   std::string node_id() const;
