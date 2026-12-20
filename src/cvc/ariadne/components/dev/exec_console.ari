@@ -16,9 +16,11 @@
 #     on_tick: (exec-console-step "console")       # the results, and the table twice a second
 #
 # Enter (or Run, under ImGui) runs the entry; Shift+Enter (Alt+Enter or Ctrl+J in a terminal) adds
-# a line to it. An entry that does not parse is reported at once ("[N] ! ParseError: ..." with its
-# line and column). Otherwise entry N runs as a process named "console N", spawned in the
-# document's scope, which reads it with (parse) and runs it with (eval): it has the DSL, the state
+# a line to it. The dialect box says how an entry is read: "sexp", the DSL's s-expressions, or
+# "clew", its lines and indented blocks (docs/CLEW.md). An entry that does not parse is reported at
+# once ("[N] ! ParseError: ..." with its line and column). Otherwise entry N runs as a process named
+# "console N", spawned in the document's scope, which reads it with (parse) in its dialect and runs
+# it with (eval): it has the DSL, the state
 # verbs and the host's verbs, but not the document's functions:, which are defined in each of the
 # document's own programs and not in a spawned one. Its value, printed, comes back as
 # "[N] = value", an exception as "[N] ! Class: message", and a process killed or stopped at a
@@ -34,8 +36,9 @@
 # the time since the last poll the scheduler ran it, and its steps carry an SI suffix (243k).
 #
 # The functions (any program of the document may call them):
-#   (exec-console-run ID SOURCE)   run SOURCE as console ID's next entry: its pid, or #f when it
-#                                  did not start (a syntax error, shown in the scrollback)
+#   (exec-console-run ID SOURCE)   run SOURCE as console ID's next entry, read in ID.dialect: its
+#                                  pid, or #f when it did not start (a syntax error, shown in the
+#                                  scrollback)
 #   (exec-console-step ID)         from on_tick: report the entries that ended, and poll the table
 #   (exec-console-signal ID VERB)  pause, resume or kill the selected process ("pause", "resume",
 #                                  "kill"): what the verb returned, #f with nothing selected. Only
@@ -46,8 +49,10 @@
 #
 # State, with C = the include's id:
 #   C.log           the scrollback; C.draft the entry being written (the input's bind)
-#   C.n             the last entry's number; C.runs.<n>.{source, pid, status, value, error}
-#                   (status: running, done, error or killed); C.pending the entries still running
+#   C.dialect       how entries are read: "clew", or "sexp" (the default, and for any other text)
+#   C.n             the last entry's number; C.runs.<n>.{source, dialect, pid, status, value,
+#                   error} (status: running, done, error or killed); C.pending the entries still
+#                   running
 #   C.procs.*       the process table's rows (processes.ari: count, <i>.{pid, app, name, status,
 #                   cpu, steps, waits, memory}, total, more, every, max, sort)
 #   C.proc          the selected row's pid
@@ -77,16 +82,21 @@ functions: |
   ; SOURCE's lines as the scrollback shows them after "[N] > ": each line after the first indented.
   (defun exec-console-echo (source)
     (string.join (string.split source "\n") "\n      "))
+  ; How console C reads its entries: "clew" when C.dialect says so, else "sexp".
+  (defun exec-console-dialect (c)
+    (if (= (exec-console-text (str-concat c ".dialect")) "clew") "clew" "sexp"))
   ; An exception E as "Class: message".
   (defun exec-console-error (e)
     (str-concat (get-attr (get-attr e "__class__") "__name__") ": " (get-attr e "message")))
-  ; The program entry RUN (its state key) runs as: RUN.source parsed and evaluated, its value
-  ; printed into RUN.value, or its exception into RUN.error, then RUN.status. The entry's text is
-  ; never spliced into the program, so nothing in it can change what the program around it does.
+  ; The program entry RUN (its state key) runs as: RUN.source parsed in RUN.dialect and
+  ; evaluated, its value printed into RUN.value, or its exception into RUN.error, then RUN.status.
+  ; The entry's text is never spliced into the program, so nothing in it can change what the
+  ; program around it does.
   (defun exec-console-program (run)
     (str-concat
       "(try (begin (state-set \"" run ".value\""
-      " (str (eval (parse (state-get \"" run ".source\")))))"
+      " (str (eval (parse (state-get \"" run ".source\")"
+      " (state-get \"" run ".dialect\")))))"
       " (state-set \"" run ".status\" \"done\"))"
       " (catch (e) (state-set \"" run ".error\""
       " (str-concat (get-attr (get-attr e \"__class__\") \"__name__\") \": \""
@@ -100,12 +110,14 @@ functions: |
         (set n (+ 1 (int (exec-console-num (str-concat c ".n") 0))))
         (state-set (str-concat c ".n") (str n))
         (set run (str-concat c ".runs." (str n)))
+        (set dialect (exec-console-dialect c))
         (state-set (str-concat run ".source") src)
+        (state-set (str-concat run ".dialect") dialect)
         (state-set (str-concat run ".status") "running")
         (exec-console-say c (str-concat "[" (str n) "] > " (exec-console-echo src)))
         (try
           (begin
-            (parse src) ; a syntax error is reported now, with where it is
+            (parse src dialect) ; a syntax error is reported now, with where it is
             (set pid (spawn (exec-console-program run) (str-concat "console " (str n))))
             (state-set (str-concat run ".pid") (str pid))
             (set pending (exec-console-text (str-concat c ".pending")))
@@ -186,6 +198,11 @@ units:
         on: (exec-console-run "{id}" (get-attr event "text"))
       - button: Clear
         on: (exec-console-clear "{id}")
+      - combo: dialect
+        bind: "{id}.dialect"
+        options: [sexp, clew]
+        default: sexp
+        tooltip: "how an entry is read: s-expressions, or clew's lines and indented blocks"
       - separator
       - text: "processes"
         bind: "{id}.procs.total"

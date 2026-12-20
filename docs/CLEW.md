@@ -52,6 +52,8 @@ Clew is opt-in, and nothing guesses. Classic text stays classic. What reads clew
   text's. `(eval (parse text "clew"))` runs it.
 - **pycvc's `Exec.run(src, dialect="clew")`.** A dialect that isn't `"sexp"` or `"clew"` raises
   `ValueError`, and runs nothing.
+- **The exec console** (`components/dev/exec_console.ari`) with `clew` picked in its dialect box:
+  each entry after the pick is read as clew. The box is `ID.dialect` in state.
 - **In C++,** `parse_options::dialect = text_dialect::clew` for `parse()`, `parse_all()` and
   `script_reader`, and `execute_options::dialect` for a scheduler's `execute`, either scheduler.
 
