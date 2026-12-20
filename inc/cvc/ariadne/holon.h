@@ -314,6 +314,9 @@ public:
   const spawn_rules &avatar_spawns() const noexcept { return _avatar_spawns; }
   // Where the next avatar starts, or where PID comes back: as above, its feet on the ground.
   cvc::physics::body_state spawn_for(const std::string &pid);
+  // An avatar's start at (X, Y), facing HEADING degrees from +x, its feet on the ground there as
+  // spawn_for's: where a joiner from the same world asked to start (spawn_near, holon_sync.h).
+  cvc::physics::body_state placed(double x, double y, double heading) const;
   // SERVER with physics: the height of the first static surface straight down from (x, y, Z_FROM)
   // -- a terrain, a building, a floor; never a body with mass (an avatar, a dynamic vehicle) or one
   // in motion. A kinematic body standing still counts as ground (the physics world tells static

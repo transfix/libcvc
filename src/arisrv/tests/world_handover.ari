@@ -1,0 +1,70 @@
+# A user who walks a document's world alone handed to a relay running the same document, and back
+# (ARIADNE_WORLDS.md section 18.11). The ctest arisrv_world_handover_arigl_<scheme> runs
+# `arisrv --doc` with this file and `arigl snapshot` with it and --url URL. arigl walks the
+# user in its local holon; this program opens a world link to the relay (relay-open ... world: #t),
+# waits until the relay has the user (relays.<h>.state joined), closes it, and quits 0 once the
+# link says closed; arigl's log says where the relay placed the user and that they walk locally
+# again. On the relay, args.url is "" and the program does nothing.
+meta: { name: the relay hand-over, min_libcvc: 4.0.21 }
+args:
+  url: { type: string, default: "", help: The relay to hand the user to (none on the relay) }
+world:
+  avatars:
+    archetypes:
+      person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
+                controllers: [walker@2] }
+scene:
+  physics: {}
+  nodes:
+    - node: ground
+      source: { box: { size: [80, 80, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+init: |
+  (state-set "t.frames" 0)
+  (state-set "t.held" 0)
+  (state-set "t.phase" (if (= (state-get "args.url") "") "relay" "walking"))
+on_tick: |
+  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
+  (let ((phase (state-get "t.phase"))
+        (h (state-get "t.h")))
+    (if (and (!= phase "relay") (> (int (state-get "t.frames")) 1500))
+        (begin
+          (print (str-concat "world_handover: gave up at phase " (str phase) ", link "
+                             (str (state-get (str-concat "relays." (str h) ".state"))) " "
+                             (str (state-get (str-concat "relays." (str h) ".error")))))
+          (quit 1)))
+    (if (and (= phase "walking") (> (int (state-get "t.frames")) 30))
+        (begin
+          (state-set "t.h" (relay-open (state-get "args.url")
+                                       (dict "room" "ctest" "name" "walker" "world" #t)))
+          (state-set "t.phase" "joining")))
+    (if (and (= phase "joining")
+             (= (state-get (str-concat "relays." h ".state")) "ended"))
+        (begin
+          (print (str-concat "world_handover: the link ended: "
+                             (str (state-get (str-concat "relays." h ".error")))))
+          (quit 1)))
+    (if (and (= phase "joining")
+             (= (state-get (str-concat "relays." h ".state")) "joined"))
+        (begin
+          (print (str-concat "world_handover: the relay has the user, as "
+                             (str (state-get (str-concat "relays." h ".pid"))) " in room "
+                             (str (state-get (str-concat "relays." h ".room")))))
+          (state-set "t.phase" "joined")))
+    (if (= phase "joined")
+        (state-set "t.held" (+ 1 (int (state-get "t.held")))))
+    (if (and (= phase "joined") (> (int (state-get "t.held")) 60))
+        (begin
+          (assert (relay-close h) "relay-close")
+          (state-set "t.phase" "closing")))
+    (if (and (= phase "closing") (= (state-get (str-concat "relays." h ".state")) "closed"))
+        (begin
+          (state-set "t.phase" "back")
+          (state-set "t.held" 0)))
+    (if (= phase "back")
+        (state-set "t.held" (+ 1 (int (state-get "t.held")))))
+    (if (and (= phase "back") (> (int (state-get "t.held")) 10))
+        (begin
+          (print "world_handover: ok, the user walks the document's world again")
+          (quit 0)))))

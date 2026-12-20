@@ -471,6 +471,10 @@ cvc::physics::body_state holon::spawn_for(const std::string &pid) {
     x = kSpawnRadius * std::cos(a);
     y = kSpawnRadius * std::sin(a);
   }
+  return placed(x, y, heading);
+}
+
+cvc::physics::body_state holon::placed(double x, double y, double heading) const {
   cvc::physics::body_state s;
   s.position = {x, y, 0.0};
   const double half = 0.5 * heading * 3.14159265358979323846 / 180.0; // about +z

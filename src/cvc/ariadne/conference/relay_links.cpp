@@ -51,6 +51,10 @@ struct link_entry {
   std::string scope;
   std::string base; // <scope>.relays.<handle>
   bool call = false;
+  // A world link (relay_links.h): the host's conference holds the connection, not `session`
+  // (null); `left` once the user has been handed back (the link ended, or closed).
+  bool world = false;
+  bool left = false;
   std::map<std::string, std::string> shown; // leaf -> value written
 };
 
@@ -73,9 +77,34 @@ struct link_table {
   std::vector<std::shared_ptr<relay_session>> closing;
   std::uint64_t next = 1;
   bool narrowed = false;
+  world_link_host world; // the host's hand-over, if it walks a user (set_world_link_host)
+
+  // A world link's status, from the host; the user handed back once it has ended. Under mu.
+  void show_world(link_entry &e) {
+    world_link_status st{"ended", "the host stopped walking the user"};
+    if (world.status)
+      st = world.status();
+    put(e, "state", st.state);
+    put(e, "error", st.error);
+    put(e, "pid", st.pid);
+    put(e, "room", st.room);
+    if (st.state == "ended")
+      hand_back(e);
+  }
+  void hand_back(link_entry &e) {
+    if (!e.world || e.left)
+      return;
+    e.left = true;
+    if (world.leave)
+      world.leave();
+  }
 
   // Its state, error, pid and room, written where they changed. Under mu.
   void show(link_entry &e) {
+    if (e.world) {
+      show_world(e);
+      return;
+    }
     relay_session &s = *e.session;
     std::string state = "connecting", error;
     if (s.ended()) {
@@ -136,8 +165,10 @@ struct link_table {
 
   // Close link IT (under mu): its state says closed, and the session is let go.
   void close(std::map<std::string, link_entry>::iterator it) {
+    hand_back(it->second);
     put(it->second, "state", "closed");
-    closing.push_back(std::move(it->second.session));
+    if (it->second.session)
+      closing.push_back(std::move(it->second.session));
     links.erase(it);
   }
   // Close every link opened under SCOPE (its document loaded again, or its application closed).
@@ -159,7 +190,8 @@ struct link_table {
     narrow_host();
     narrow_other_host();
     for (auto &[h, e] : links) {
-      e.session->pump();
+      if (e.session)
+        e.session->pump();
       show(e);
     }
     for (auto it = closing.begin(); it != closing.end();) {
@@ -204,6 +236,35 @@ void check_scope(cvc::app &app, const std::string &scope, const char *verb,
     throw se::dsl_error("PermissionError", std::string(verb) + ": " + why);
 }
 
+// (relay-open URL {world: #t ...}): the host's conference takes the user who walks the document's
+// world into J's room (relay_links.h), and the handle stands for it.
+se::value_t open_world_link(link_table &t, const std::string &scope, const relay_join &j,
+                            bool call) {
+  if (call)
+    throw se::dsl_error("ValueError", "relay-open: a call's link carries no world (world: #t goes "
+                                      "with a room's link)");
+  std::lock_guard<std::mutex> lk(t.mu);
+  if (!t.world.join)
+    throw se::dsl_error("RuntimeError",
+                        "relay-open: world: this host walks no user in the document's world to "
+                        "hand over (arigl does, where it walks one alone)");
+  for (const auto &[h, e] : t.links)
+    if (e.world)
+      throw se::dsl_error("RuntimeError", "relay-open: world: link " + h +
+                                              " already holds the user (relay-close it first)");
+  const std::string handle = "rl" + std::to_string(t.next++);
+  if (const std::string why = t.world.join(j); !why.empty())
+    throw se::dsl_error("RuntimeError", "relay-open: world: " + why);
+  link_entry &e = t.links[handle];
+  e.scope = scope;
+  e.world = true;
+  e.base = (scope.empty() ? std::string() : scope + cvc::state::SEPARATOR) + "relays" +
+           cvc::state::SEPARATOR + handle;
+  t.narrow_host(); // the relay: block's session sends only its own participant from now on
+  t.show(e);
+  return se::value_t(handle);
+}
+
 // (relay-open URL OPTS): the handle.
 se::value_t open_link(link_table &t, const std::string &scope, std::span<const se::value_t> args) {
   const std::string url = text_arg(args, 0);
@@ -217,7 +278,7 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
   if (args.size() > 1 && !args[1].is_nil()) {
     if (!std::get_if<se::dict_ptr>(&args[1].v))
       throw se::dsl_error("TypeError", "relay-open: OPTS is a dict (call, call_keys, call_issuer, "
-                                       "token, room, name)");
+                                       "token, room, name, world)");
     const std::string token = dict_text(args[1], "call");
     const std::string room_token = dict_text(args[1], "token");
     const std::string room = dict_text(args[1], "room");
@@ -271,6 +332,13 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
   } else {
     j.name = "link";
   }
+  const se::value_t *world =
+      args.size() > 1 && !args[1].is_nil() ? se::field(args[1], "world") : nullptr;
+  const bool *wants_world = world ? std::get_if<bool>(&world->v) : nullptr;
+  if (world && !world->is_nil() && !wants_world)
+    throw se::dsl_error("TypeError", "relay-open: `world` is #t or #f");
+  if (wants_world && *wants_world)
+    return open_world_link(t, scope, j, call);
   std::string handle;
   {
     std::lock_guard<std::mutex> lk(t.mu);
@@ -358,6 +426,15 @@ std::string relay_link_refusal(cvc::app &app, const std::string &scope, const st
     return who.principal + " may not reach " + url +
            " (a net.origin grant names the origins it may)";
   return std::string();
+}
+
+bool set_world_link_host(cvc::app &app, world_link_host host) {
+  const std::shared_ptr<link_table> t = app.slot<link_slot>().get();
+  if (!t)
+    return false;
+  std::lock_guard<std::mutex> lk(t->mu);
+  t->world = std::move(host);
+  return true;
 }
 
 void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host,

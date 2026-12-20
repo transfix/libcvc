@@ -621,7 +621,7 @@ std::string parse_spawns(const Value &v, spawn_rules &out, std::vector<std::stri
   const std::string where = "world: spawns:";
   if (!v.is_map())
     return where + " expects a map (policy:, scope:, ford_depth:, keel_clearance:, "
-                   "shore_clearance:, points:)";
+                   "shore_clearance:, near:, points:)";
   std::string why;
   for (const auto &[key, val] : v.entries) {
     if (key == "policy") {
@@ -635,6 +635,11 @@ std::string parse_spawns(const Value &v, spawn_rules &out, std::vector<std::stri
       (key == "ford_depth"       ? out.ford_depth
        : key == "keel_clearance" ? out.keel_clearance
                                  : out.shore_clearance) = n;
+    } else if (key == "near") {
+      const bool flag = val.as_bool(true);
+      if (flag != val.as_bool(false)) // neither a yes nor a no
+        return where + " near: expects true or false";
+      out.near_ok = flag;
     } else if (key == "points") {
       if (!val.is_seq())
         return where + " points: expects a list of points";

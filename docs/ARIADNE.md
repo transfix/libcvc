@@ -3389,6 +3389,7 @@ scene:
       ford_depth: 0.3          # m of water a land vehicle may start in
       keel_clearance: 0.3      # m of water a boat needs under its draft
       shore_clearance: 0       # m of open water a boat needs past half its length
+      near: true               # a joiner from this document's world may start where it stood
       points:
         - { at: [-60, -60], heading: 45, team: 0, world: flat }   # heading: degrees from +x
         - { at: [60, 60], heading: -135, team: 1, archetype: humvee }
@@ -3422,6 +3423,10 @@ scene:
     ground changes): the open, dry, gentle spots nearest the middle (the origin, or the grid's
     centre when the origin is off it), 2 m clear of buildings, 4 m apart, each where a ray down
     lands on a ground body (a terrain, not a roof or a tree), taken first free, nearest first.
+    A joiner handed over from this same document's world (a world link, §9.8.10) asks to start
+    where it stood (`participants.<pid>.spawn_near`: x, y, heading and the document's SHA-256);
+    the relay starts it there when its own world comes from the same document and `near:` is
+    true (the default), and otherwise at a point as anyone.
     Only before there is any ground (a city still loading) does the 4 m ring round the origin
     serve. Either way its feet go on the first static surface
     straight down (`holon::ground_at`: a terrain, a building, a floor, never something that
@@ -10987,7 +10992,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 | verb | does |
 |---|---|
 | `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
-| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. `world: #t` makes it a world link (below). |
 | `(relay-close H)` | closes it: `#t` when it was open. |
 | `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
 
@@ -11026,6 +11031,32 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   Even then it never signs with this device's keys or learns them (`device-sign-challenge`,
   `relay-device-key`), and `relay-open` reaches only a relay its own network does (a `net.origin`
   grant), as its `relay:` block does.
+- **A world link** (`world: #t`; ARIADNE_WORLDS.md §18.11) hands the user who walks the document's
+  world alone to the relay's room, and `relay-close` hands them back:
+
+  ```lisp
+  (state-set "t.h" (relay-open "grpc://relay.example:7700" (dict "room" "park" "world" #t)))
+  ...
+  (relay-close (state-get "t.h"))   ; the user walks the document's world again
+  ```
+
+  - **Who has one.** arigl, where it walks the user alone in the document's world (its `world:`
+    has `avatars:`, or `--walk`). Elsewhere, and with no user walking, `relay-open` refuses it.
+    One link holds the user at a time, and never a call's link.
+  - **Joining.** The user leaves the local holon, and arigl joins the room as them (`name`, else
+    `CVC_ARIADNE_NAME`, else `guest`), as its conference mode would. The relay places them at one
+    of its spawns, or where they stood when the relay runs the same document (the room's
+    `world_source` has the document's SHA-256) and its `spawns:` allow it (`near:`, below). The
+    link's `state` is `joined` once the relay has placed them.
+  - **The document's own world.** When the room runs the same document, the document's world
+    pauses (its pause key, as its pause button does) until the user is back. Otherwise it runs on.
+    The room's scene, avatars and vehicles are drawn as a conference draws them.
+  - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
+    in the local holon: where the relay last had them when the room runs the same document, else
+    where they left it. A link the relay has been gone from for 20 s has `ended` (it dials again
+    meanwhile).
+  - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
+    under the room's (paused, so they hold still).
 
 #### 9.8.11 Media on a link: `link:`
 

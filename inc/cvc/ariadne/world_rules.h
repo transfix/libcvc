@@ -277,6 +277,7 @@ struct spawn_point {
 //       ford_depth: 0.3
 //       keel_clearance: 0.3
 //       shore_clearance: 0
+//       near: true
 //       points:
 //         - { at: [10, 5], heading: 90, team: 1, archetype: humvee, world: flat }
 struct spawn_rules {
@@ -286,6 +287,9 @@ struct spawn_rules {
   double ford_depth = 0.3;
   double keel_clearance = 0.3;
   double shore_clearance = 0.0;
+  // An avatar joining from the same document's world may start where it walked there (its
+  // spawn_near, holon_sync.h; ARIADNE_WORLDS.md section 18.11). False: every joiner takes a point.
+  bool near_ok = true; // `near` is a macro in windef.h
   bool operator==(const spawn_rules &) const = default;
 };
 bool spawn_policy_known(const std::string &policy);

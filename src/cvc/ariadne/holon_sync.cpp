@@ -545,6 +545,39 @@ void write_reserve(holon &h, cvc::app &app, const std::string &room, const std::
 
 } // namespace
 
+void write_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                      const spawn_hint &hint) {
+  set_replicated(app, leaf(room, pid, {"spawn_near", "x"}), fmt(hint.x));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "y"}), fmt(hint.y));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "heading"}), fmt(hint.heading));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "sha256"}), hint.sha256);
+}
+
+bool read_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                     spawn_hint &out) {
+  const std::string x = leaf(room, pid, {"spawn_near", "x"});
+  const std::string y = leaf(room, pid, {"spawn_near", "y"});
+  cvc::state *sha = app.root().findDescendant(leaf(room, pid, {"spawn_near", "sha256"}));
+  if (!leaf_valued(app, x) || !leaf_valued(app, y) || !sha || sha->value().empty())
+    return false;
+  out.x = read_double(app, x);
+  out.y = read_double(app, y);
+  out.heading = read_double(app, leaf(room, pid, {"spawn_near", "heading"}));
+  out.sha256 = sha->value();
+  return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.heading);
+}
+
+cvc::physics::body_state join_spawn(holon &h, cvc::app &app, const std::string &room,
+                                    const std::string &pid) {
+  spawn_hint hint;
+  conference::room_world_source src;
+  if (h.avatar_spawns().near_ok && read_spawn_near(app, room, pid, hint) &&
+      conference::read_room_world_source(app, room, src) && !src.sha256.empty() &&
+      src.sha256 == hint.sha256)
+    return h.placed(hint.x, hint.y, hint.heading);
+  return h.spawn_for(pid);
+}
+
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt, bool write_poses,
                  double pose_heartbeat_s, bool advance) {
   sync_statics(h, app, room);
@@ -556,7 +589,7 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
   // one's latest proposed intent to the holon.
   for (const conference::room_participant &p : roster) {
     if (!h.has_participant(p.pid))
-      h.add_participant(p.pid, /*local=*/false, h.spawn_for(p.pid));
+      h.add_participant(p.pid, /*local=*/false, join_spawn(h, app, room, p.pid));
     avatar_intent in;
     std::uint64_t stamp = 0;
     if (read_intent(app, room, p.pid, in, &stamp)) {

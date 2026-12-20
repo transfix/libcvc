@@ -2708,6 +2708,47 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
       - After `relay-close`, the user walks locally again from the last relayed pose.
     - **Size.** M, in cvcGL (AriRuntime and the conference session) and the `relay-open` verb.
       Nothing changes on the relay except honouring `spawn_near`.
+  - **As built (2026-12-19).**
+    - **The verb** (relay_links.h). `relay-open`'s `world: #t` hands the link to the host's
+      `world_link_host` (`set_world_link_host`: join, status, leave). A host with none refuses
+      it, as does a second world link or a call's. The link has no `relay_session`; its status
+      leaves are the host's, and closing it, its document loading again, or its state `ended`
+      hands the user back (once).
+    - **arigl** (main.cpp). The verb only asks: the hand-over runs at the next frame's pump,
+      outside the drain.
+      - Joining: refused unless a user walks alone (`local_walker`). The user's pose in the local
+        room is the `spawn_near` hint. Then `set_local_walk(never)`, and a second
+        `ConferenceSession` starts on the link's URL, room and token (`start(..., world_link)`).
+      - That session keeps its own clock (the document's scene drives the app's), seeds no
+        conference state, and is narrowed to its own room at once. The host joins the room as
+        the user.
+      - `joined` once the relay's pose for the user has come back. `ended` when the first dial
+        fails, or the link has been down 20 s (`kWorldGraceS`).
+      - When the room's `world_source` has the document's SHA-256, the document's world pauses
+        (`pause_world`) until the user is back.
+      - Leaving: `room_leave` sent, the session torn down (its scene draw callback and
+        `walk_controls` let go, its replica of the room removed), the pause undone, and the user
+        made again in the local holon (`set_local_walk_start`): where the relay had them when
+        the worlds match, else where they left it.
+    - **The relay** (holon_sync.h). `write_spawn_near`/`read_spawn_near` under
+      `participants.<pid>.spawn_near`. `join_spawn` is server_pump's first placement: the hint
+      when `spawn_rules::near_ok` (`spawns: near:`, default true) and the room's `world_source`
+      SHA-256 match, else `spawn_for`. `holon::placed` grounds it.
+    - **Tests.**
+      - gtests `AriadneOneWorld.AJoinerFromTheSameWorldStartsWhereItWalked` (the same document's
+        hint honoured; another document's, none, or `near: false` take the spawn point) and
+        `SpawnsNearParses`.
+      - `cvcgl_local_user`: a user made again stands at `set_local_walk_start`'s pose.
+      - ctest `arisrv_world_handover_arigl_<scheme>` (src/arisrv/tests/world_handover.ari, the
+        relay's document and arigl's): walk locally, open the world link, the relay has the user
+        within a metre of where they stood, the document's world pauses, `relay-close` puts them
+        back where the relay had them.
+    - **Not yet.**
+      - With the same document, the document's own scene and vehicles are still drawn under the
+        room's (paused, so they hold still).
+      - The join dials on the frame's thread (up to 8 s for a relay that does not answer).
+      - Returning to another document's room: the user stands where they left the local world,
+        not at a local spawn as settled above.
 
 ### 18.12 Humanoids: a walking G1 as the avatar (humanoid@1, 2026-12-06)
 
