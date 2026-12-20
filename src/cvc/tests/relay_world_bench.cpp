@@ -425,13 +425,18 @@ int main(int argc, char **argv) {
     }
     print(sc, r);
     // Nonsense would be: no steps timed, no snapshots, a vehicle-less stream, no navigator tick.
-    if (r.steps != 60 || r.snap_bytes <= 0.0 || r.entries_per_snapshot < 1.0 || r.nav_ticks == 0 ||
-        !(r.mean > 0.0)) {
+    // A build without the transports' protobuf (CVC_ENABLE_WS and CVC_ENABLE_GRPC off, as CI's
+    // packages) encodes no snapshot (room_lane.h), so its bytes are 0 and only its entries count.
+    const bool wire = !rc::encode_lane_pose_snapshot(cvc::pose_snapshot{}).empty();
+    if (!wire)
+      std::printf("relay_world_bench: no pose wire in this build: snapshot bytes not counted\n");
+    if (r.steps != 60 || (wire && r.snap_bytes <= 0.0) || r.entries_per_snapshot < 1.0 ||
+        r.nav_ticks == 0 || !(r.mean > 0.0)) {
       std::printf("FAIL relay_world_bench --smoke: implausible numbers (steps %zu, nav ticks %llu, "
                   "%zu in the roster, %zu participants, %llu snapshots sent, %llu unsent, %.2f "
                   "entries a snapshot)\n",
-                  r.steps, static_cast<unsigned long long>(r.nav_ticks), r.roster,
-                  r.participants, static_cast<unsigned long long>(r.st_snapshots),
+                  r.steps, static_cast<unsigned long long>(r.nav_ticks), r.roster, r.participants,
+                  static_cast<unsigned long long>(r.st_snapshots),
                   static_cast<unsigned long long>(r.st_unsent), r.entries_per_snapshot);
       return 1;
     }
