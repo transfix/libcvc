@@ -32,8 +32,9 @@ namespace sx = cvc::ariadne::stream;
 namespace {
 
 // The verbs a sandbox process binds itself, sorted.
-constexpr std::string_view kOwnVerbs[] = {"raster-close", "raster-fill", "raster-grid",
-                                          "raster-key",   "raster-open", "raster-publish"};
+constexpr std::string_view kOwnVerbs[] = {"raster-close",  "raster-fill", "raster-grid",
+                                          "raster-key",    "raster-open", "raster-paint",
+                                          "raster-publish"};
 // How many of a raster's frames the sender holds between batches; one that missed more sends a
 // key frame of its pixels instead.
 constexpr std::size_t kRasterRing = 8;

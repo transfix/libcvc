@@ -45,6 +45,30 @@ struct list_span {
   std::uint32_t end = 0;    ///< one past its last character
 };
 
+/// A comment or a run of blank lines that a reader skipped, and where it sits among the data read
+/// (parse_options::trivia). convert_source (printer.h) writes it back there, so a text converted
+/// between s-expressions and clew keeps its comments.
+struct source_trivia {
+  enum kind_t : std::uint8_t {
+    comment, ///< a `;` comment: `text` runs from the `;` to its line's end, end spaces dropped
+    blank,   ///< one or more empty lines (nothing but spaces between two newlines)
+  };
+  kind_t kind = comment;
+  std::string text;
+  std::uint32_t line = 0; ///< where it starts (a blank: its first empty line)
+  std::uint32_t column = 0;
+  /// A comment that follows code on its line. It belongs after element `before - 1` of
+  /// `container`, at the end of that element's last line, rather than on a line of its own
+  /// before element `before`.
+  bool trailing = false;
+  /// The list it sits in, by its element vector's identity (as list_span keys it); null: the top
+  /// level, among the forms of the text.
+  const std::vector<value_t> *container = nullptr;
+  /// The element of `container` it comes before (the form, at the top level). The list's size
+  /// (the number of forms): after the last.
+  std::uint32_t before = 0;
+};
+
 /// Parse error with location information.
 class parse_error : public std::runtime_error {
 public:
@@ -96,6 +120,13 @@ struct parse_options {
   /// (none) lets the registry find the text's origins by the text itself
   /// (coverage_registry::add_text()).
   std::uint32_t origin = 0;
+
+  /// When set, the reader appends each comment and each run of blank lines it skips, in the
+  /// order of the text, with where it sits (source_trivia). The parse then takes the reader's
+  /// coverage path, which records list spans as well; it registers nothing unless `coverage` is
+  /// set too. The caller owns the vector. Null (the default) records nothing. Not a state-tree
+  /// setting.
+  std::vector<source_trivia> *trivia = nullptr;
 
   /// How the text is written. text_dialect::clew reads it with clew_reader: parse(), parse_all()
   /// and script_reader alike. Clew is opt-in per text, so this is not a state-tree setting: a host
@@ -182,13 +213,32 @@ private:
   // each open frame started, beside _frames, and the spans of the lists closed so far.
   std::vector<list_span> _open_at;
   std::vector<list_span> _spans;
+  // Trivia only (parse_options::trivia): what was skipped inside a list that is still open (its
+  // index in the trivia and the depth of that list's frame), placed when the list closes; how
+  // many top-level data read() has returned; and whether a clew_reader owns this parser, which
+  // places what is skipped outside every list itself (the before it is given is kTriviaUnplaced).
+  struct pending_trivia {
+    std::size_t index;
+    std::size_t depth;
+  };
+  std::vector<pending_trivia> _pending_trivia;
+  std::uint32_t _top_read = 0;
+  bool _clew_owned = false;
+  static constexpr std::uint32_t kTriviaUnplaced = 0xffffffffu;
 
   char peek() const;
   char advance();
   void skip_whitespace_and_comments();
+  // skip_whitespace_and_comments, recording each comment and run of blank lines when
+  // parse_options::trivia is set. Only the coverage loop calls it.
+  void skip_trivia();
+  void note_trivia(source_trivia t);
+  // A list is about to close: what was skipped in it belongs to it.
+  void place_trivia(const std::vector<value_t> *list);
   [[noreturn]] void error(const std::string &msg);
-  // read() picks one of two loops by parse_options::coverage, once a call: without coverage the
-  // loop has no coverage code in it at all, so a parse costs what it did before coverage existed.
+  // read() picks one of two loops by parse_options::coverage (or ::trivia), once a call: without
+  // them the loop has no coverage code in it at all, so a parse costs what it did before coverage
+  // existed.
   template <bool Coverage> read_status read_loop(value_t &out, std::size_t &budget);
   template <bool Coverage> void open_frame(frame::kind_t kind);
   void record_span(const value_t &list);
@@ -231,6 +281,15 @@ public:
   std::vector<list_span> take_spans();
 
 private:
+  /// Trivia (parse_options::trivia) a line holds until its value is made: after its item `pos - 1`
+  /// (`block` false: a comment that follows the line's last item), or before its block's line
+  /// `pos` (`block` true; trailing: after the block's line `pos - 1`).
+  struct line_trivia {
+    std::size_t index; ///< in the trivia
+    std::uint32_t pos;
+    bool block;
+    bool trailing; ///< after what precedes `pos`, on its last line
+  };
   /// An open logical line: its items so far and the values of its block's lines.
   struct line {
     std::uint32_t line_no = 0; ///< where its first item starts
@@ -239,6 +298,7 @@ private:
     std::vector<value_t> items;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> item_at; ///< (line, column) per item
     std::vector<value_t> block;
+    std::vector<line_trivia> trivia;
   };
 
   std::string_view _input;
@@ -249,10 +309,20 @@ private:
   std::uint32_t _item_line = 0, _item_column = 0; // where that item starts
   std::size_t _last_end_line = 0; // the line the last item ended on; 0 before the first item
   std::vector<list_span> _spans;  // coverage only: the lists made from lines
+  // Trivia only: how many top-level forms read() has returned, how much of the trivia is placed,
+  // and the blank lines that go before the next line, wherever it starts.
+  std::uint32_t _top_read = 0;
+  std::size_t _trivia_seen = 0;
+  std::vector<std::size_t> _before_next_line;
 
   std::optional<value_t> start_line();
   std::optional<value_t> close_line();
   value_t line_value(line &l);
+  // Place what the parser skipped between items: by the lines open around it.
+  void place_skipped_trivia();
+  // Set trivia `index`'s place: in `container` (null: the top level) before element `before`.
+  void place(std::size_t index, const std::vector<value_t> *container, std::size_t before,
+             bool trailing);
   value_t make_line_list(std::vector<value_t> elements, std::uint32_t line_no,
                          std::uint32_t column);
   [[noreturn]] void error(const std::string &msg, std::size_t line_no, std::size_t column) const;

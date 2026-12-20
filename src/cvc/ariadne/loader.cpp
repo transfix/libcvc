@@ -11,6 +11,7 @@
 #include "heatmap_emit.h"
 
 #include <algorithm>
+#include <atomic> // set_test_run's flag
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -424,6 +425,23 @@ std::vector<std::string> builtin_widget_types() {
   return std::vector<std::string>(std::begin(kBuiltinWidgetTypes), std::end(kBuiltinWidgetTypes));
 }
 
+namespace {
+// §13 whether the app runs documents' tests: the app's own (app::slot), off until DocumentTest
+// turns it on.
+struct test_run_slot {
+  static constexpr const char *app_slot = "cvc.ariadne.test-run";
+  std::atomic<bool> on{false};
+};
+} // namespace
+
+void set_test_run(cvc::app &app, bool on) {
+  app.slot<test_run_slot>().on.store(on, std::memory_order_release);
+}
+
+bool test_run(cvc::app &app) {
+  return app.slot<test_run_slot>().on.load(std::memory_order_acquire);
+}
+
 #ifdef CVC_ARIADNE_HAVE_YAML
 
 namespace {
@@ -595,10 +613,19 @@ UriResult resolve_for(const Ctx &ctx, const std::string &uri, const std::string 
 // ---- ACV-4 coverage: what the loader read (doc_coverage.h) ------------------------------------
 // Each hook below runs only with Ctx::cov set: a load with coverage off does none of it.
 
-// A YAML string the corpus counts as DSL: its first character that is not white space is `(`.
+// A YAML string the corpus counts as DSL: its first character that is not white space or in a `;`
+// comment is `(`. A program may open with comment lines (ACV-9: 4.0.19 left such a program out of
+// the census, so its runs counted for none), as coverage_registry::add_text trims them.
 bool is_dsl_text(const std::string &s) {
-  const std::size_t i = s.find_first_not_of(" \t\r\n\f\v");
-  return i != std::string::npos && s[i] == '(';
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (c == ';')
+      while (i + 1 < s.size() && s[i + 1] != '\n')
+        ++i;
+    else if (!std::isspace(static_cast<unsigned char>(c)))
+      return c == '(';
+  }
+  return false;
 }
 
 // Where `n` is written: its file and 1-based line and column, or no file when it has no position

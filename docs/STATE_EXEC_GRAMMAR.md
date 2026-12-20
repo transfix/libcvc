@@ -488,8 +488,11 @@ values as the classic text it stands for, so a program runs, steps, snapshots an
 the same either way.
 
 `clew_reader` (`parser.h`) reads it. Set `parse_options::dialect` to `text_dialect::clew` to have
-`parse()`, `parse_all()` and `script_reader` use it. Nothing selects clew by default, and nothing
-guesses it from the text.
+`parse()`, `parse_all()` and `script_reader` use it, and `execute_options::dialect` to have a
+scheduler read a script as clew. Nothing selects clew by default, and nothing guesses it from the
+text. The hosts select it explicitly: a `.clew` file in `cvc exec` and `cvc coverage report`,
+`--dialect clew`, `(parse text "clew")` and pycvc's `Exec.run(src, dialect="clew")`
+([CLEW.md](CLEW.md#which-text-is-clew)).
 
 **Items.** A clew text is a sequence of items separated by `atmosphere`. Each item is one
 `datum` of the grammar above, and the classic reader reads it. Inside an item the classic rules
@@ -608,8 +611,9 @@ escapes, and stops at 64 KiB.
 The printer (`printer.h`) writes code as text that the reader reads back as the same values, as
 s-expressions or as clew. `print_source(form, opts)` writes one form, `print_script(forms, opts)`
 a script with each form starting a line, and `to_clew(form, width)` one form as clew. A program
-calls it as `(unparse code [dialect [width]])`, and `cvc exec --print sexp|clew -f FILE` runs it
-on a script.
+calls it as `(unparse code [dialect [width]])`. `convert_source(text, from, opts)` converts a
+whole text and keeps its comments, and `cvc exec --print sexp|clew -f FILE` runs it on a script
+([CLEW.md](CLEW.md#converting-a-file) says where each comment goes).
 
 | Value | Written |
 |---|---|

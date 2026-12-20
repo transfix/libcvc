@@ -2665,6 +2665,33 @@ Now its slot gets the routes an application that opened in a process of its own 
   - a move that starts the shell's first process starts `ari-sandbox-media` where it is built, as
     an open does: its Hello names players.
 
+**SH17d: `ari-sandbox-media` from another build falls back on `ari-sandbox`.** Its Hello names
+the build it was made with, and the shell refuses another build's (*ari-sandbox is from another
+build*). A stale `ari-sandbox-media` (an old dev build, a libcvc published again at a new
+`+cvc.N` without rebuilding ari-media) made every sandboxed application in the shell fail to
+start, not only its players.
+
+- **The launcher holds the fallback.** `SandboxOptions::fallback` (and `fallback_args`) is the
+  binary to start in `binary`'s place; `sandbox_launcher()` sets it to `ari-sandbox` when it picks
+  `ari-sandbox-media`. `SandboxLauncher::fall_back(p)`, for a process refused as from another
+  build and started from the binary, switches the launcher to the fallback for good and says
+  whether `p`'s start is worth trying again. A process started from the fallback never is, so a
+  start is tried once more at most.
+- **The shell tries it once more.** `Runtime::Impl::falls_back` asks the launcher and says why in
+  the log and the feed, once (*ari-sandbox-media is from another build (...; this shell's libcvc
+  is ...): its sandbox processes start from ari-sandbox instead*). Where a start is refused before
+  its Hello, the shell starts it again: an open (`open_or_start`), an application opened again
+  (`watch_sandboxes`), a move's process (`step_moves`, starting phase). Its players then fail as
+  they do with no `ari-sandbox-media`, saying it plays no media.
+- **Tested**:
+  - `ariadne_sandbox_process_test`: with no fallback a refused process is not worth trying again;
+    with one, each process refused from the binary is, later starts are the fallback's and run,
+    and one that runs, or stopped for another reason, is not;
+  - `ariadne_sandbox_move_test`: with `ari-sandbox-test` stamped as another build
+    (`--test-build-id`) and itself as the fallback, an application opened in its own process and
+    one moved there each start from the fallback and run, the feed says why, and the move is not
+    rolled back.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them

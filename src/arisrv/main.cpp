@@ -1069,6 +1069,11 @@ int main(int argc, char **argv) {
   // scoped by it, and a document that does not parse stops arisrv here. It runs once the room is
   // up (below the seeding).
   std::unique_ptr<cvc::ariadne::ServerDocument> serverDoc;
+  // The server document's world held while this thread steps it (the holon's step, the document's
+  // drain) and reads it (its entities, what it has on, its wakes), so arisrvx's Python reaches it
+  // between them (host.entities, a WorldEntities that takes it: AppRuntime::set_world_hold).
+  const std::shared_ptr<cvc::ariadne::world_worker::hold_state> docWorldHold =
+      cvc::ariadne::world_worker::make_hold();
   if (docFlag) {
     if (docPath.empty()) {
       std::fprintf(stderr, "arisrv: --doc expects a path\n");
@@ -1087,6 +1092,7 @@ int main(int argc, char **argv) {
       docPath = found.canonical;
     }
     serverDoc = std::make_unique<cvc::ariadne::ServerDocument>(app, room);
+    serverDoc->runtime().set_world_hold(docWorldHold);
     std::vector<std::string> warnings;
     if (const std::string error = serverDoc->read(docPath, &warnings); !error.empty()) {
       std::fprintf(stderr, "arisrv: --doc: %s\n", error.c_str());
@@ -1314,20 +1320,36 @@ int main(int argc, char **argv) {
              cvc::ariadne::python::ServerLink::Start::waiting) {
       }
     int status = 0;
+    // What fails the check in a document that loads: an init: that failed. Served, that is a
+    // warning and the relay serves the rest; checked, the document does not start as written
+    // (ACV-9: 4.0.19 printed it and exited 0).
+    std::string docProblem;
     if (serverDoc && (!checker.joinable() || !scriptLink.finished())) {
       try {
         for (const std::string &w : serverDoc->load(docPath))
           std::printf("arisrvx check: --doc: %s\n", w.c_str());
+        if (serverDoc->runtime().init_failed())
+          docProblem = "--doc " + docPath + ": its init: failed";
       } catch (const std::exception &e) {
         std::fprintf(stderr, "arisrvx check: --doc: %s\n", e.what());
         status = 1;
       }
     }
+    if (!docProblem.empty())
+      status = 1;
+    std::fflush(stdout);
     int ran = 0;
     if (checker.joinable()) {
-      scriptLink.post("shutdown"); // the program reports, then ends
+      // The program reports, then ends: the document's problem is one of its report's (a str, so
+      // the program needs no pycvc to read it).
+      cvc::ariadne::python::ServerLink::Event shutdown{"shutdown", 0, {}};
+      if (!docProblem.empty())
+        shutdown.value = cvc::state_exec::value_t(docProblem);
+      scriptLink.post(std::move(shutdown));
       checker.join();
       ran = scriptLink.status();
+    } else if (!docProblem.empty()) {
+      std::fprintf(stderr, "arisrvx check: %s\n", docProblem.c_str());
     }
     std::fflush(stdout);
     return status ? status : ran;
@@ -1952,6 +1974,8 @@ int main(int argc, char **argv) {
 #endif
   std::uint64_t room_steps = 0;
   const auto pump_room = [&] {
+    // The holon steps the server document's world (attach_world): held while it does.
+    const cvc::ariadne::world_worker::frame_lock held(docWorldHold);
     cvc::ariadne::server_pump(server_holon, app, room, -1.0, room_steps % kTreePoseSteps == 0,
                               kTreePoseHeartbeatS);
   };
@@ -2026,6 +2050,9 @@ int main(int argc, char **argv) {
       bridge_step();
 #endif
     chat->step(now_s);
+    // The server document's world held while this step reads it (arisrvx's Python reaches it
+    // between steps).
+    cvc::ariadne::world_worker::frame_lock docHeld(docWorldHold);
     const cvc::ariadne::SceneWorld *docWorld =
         serverDoc ? serverDoc->runtime().scene_world() : nullptr;
     const std::vector<cvc::ariadne::pose_subject> &entities =
@@ -2035,6 +2062,7 @@ int main(int argc, char **argv) {
     if (docWorld)
       cvc::ariadne::publish_world_on(app, room, *docWorld);
     wake_relay.step(app, room, docWorld, server_holon);
+    docHeld = {};
     cvc::ariadne::conference::relay_room_step(shard, planes, aoi_relay.get(), server_holon, now_s,
                                               trimJournal);
     const std::shared_ptr<const cvc::ariadne::conference::aoi_snapshot> tiers =
@@ -2249,7 +2277,8 @@ int main(int argc, char **argv) {
                   docPath.c_str(), serverDoc->prefix().c_str(),
                   published.empty() ? "nothing" : (published + " (to every client)").c_str());
       // Its world, run here: the vehicles it starts with go to every client as the room's
-      // entities (room_entities.h).
+      // entities (room_entities.h). Held: arisrvx's program may reach it already.
+      const cvc::ariadne::world_worker::frame_lock held(docWorldHold);
       if (const cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world())
         if (const cvc::ariadne::WorldVehicles *v = w->vehicles())
           std::printf("[arisrv] server document's world: %zu vehicles of %zu archetypes running, "

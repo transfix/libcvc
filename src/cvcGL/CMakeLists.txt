@@ -1823,6 +1823,25 @@ add_executable(cvcgl_shadow_focus_stable test/cvcgl_shadow_focus_stable.cpp)
 target_link_libraries(cvcgl_shadow_focus_stable PRIVATE cvcGL)
 add_test(NAME cvcgl_shadow_focus_stable COMMAND cvcgl_shadow_focus_stable)
 
+# A receiver crossing a shadow's edge shades continuously: each of the lookup's 16 taps blends its
+# 2x2 texels, so no step of a receiver moving a thirty-second of a texel moves the shade by half a
+# tap (one NEAREST texel a tap stepped it a sixteenth at a time). Renders; skips without GL.
+add_executable(cvcgl_shadow_pcf_continuous test/cvcgl_shadow_pcf_continuous.cpp)
+target_link_libraries(cvcgl_shadow_pcf_continuous PRIVATE cvcGL)
+add_test(NAME cvcgl_shadow_pcf_continuous COMMAND cvcgl_shadow_pcf_continuous)
+
+# SceneGraph::setShadowSupersampling: a vtkSSAAPass put around the shadow chain's camera pass and
+# taken off in place (same chain and baker, the frame back as it was), through its setter,
+# cvc::state and CVCGL_SSAA; edges anti-aliased under it; softness still reaching the lookup; no
+# GL objects left behind; and a renderer off the window's origin drawn in its own rectangle.
+# Renders; skips without GL. Desktop GL only (the GL counter swaps glad pointers).
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_shadow_supersample test/cvcgl_shadow_supersample.cpp
+                                          test/gl_call_counter.cpp)
+  target_link_libraries(cvcgl_shadow_supersample PRIVATE cvcGL)
+  add_test(NAME cvcgl_shadow_supersample COMMAND cvcgl_shadow_supersample)
+endif()
+
 # Changing the shadow interval or resolution used to rebuild the whole pass chain
 # (the state echo re-ran setShadowsEnabled(true)), dropping the old baker with its
 # FBO and shadow maps still allocated; switching shadows off dropped it the same

@@ -915,6 +915,7 @@ class Host:
         self._read_scope = None  # host.read_scope's hook
         self._principals: dict[str, dict] = {}  # the latest principal of each id authenticate gave
         self._harness = None  # the ServerHarness testing this program under plain python, if any
+        self._entities = None  # host.entities, made at first use
         # Bridged users (room chat): by room, {(via, user_id): {"pid", "name", "detail"}}, as the
         # program said; and the hooks that hear the room's posts, by room.
         self._bridged: dict[str, dict[tuple[str, str], dict]] = {}
@@ -1165,6 +1166,46 @@ class Host:
             engine.attach_loop(self.loop)
             self._net = engine
         return self._net
+
+    # -- the server document's world (ARIADNE_WORLDS.md section 18.11, OW7) -----------------------
+
+    @property
+    def entities(self):
+        """The server document's world's entities (its ``world: vehicles:``), a
+        ``pycvc.WorldEntities``: ``list()``, ``spawn(archetype, ...)``, ``despawn(id)``,
+        ``set_goal(id, x, y)``, ``set_intent(id, steer=, accel=, force=(fx, fy))`` and the rest,
+        as a drawn host's ``pycvc.ari.Host.entities``. The relay steps that world on its own thread
+        (its holon, the room's clock) and sends its entities to every client; each call here holds
+        it between two steps, so a vehicle spawned or pushed here is the room's at its next step.
+
+        In arisrvx it is the ``--doc`` document's; under plain ``python``, the one
+        ``ServerHarness(document=)`` runs (``harness.step_world`` steps it). Without a server
+        document, a RuntimeError; with one that runs no world with vehicles, ``available()`` is
+        False. A Python function the document calls and waits for (not one it parks on) must not
+        reach it: the document's step holds the world while it waits. Needs pycvc."""
+        if self._entities is None:
+            try:
+                import pycvc
+                make = pycvc.world_entities
+            except (ImportError, AttributeError) as exc:
+                raise ImportError("host.entities needs pycvc with WorldEntities "
+                                  "(pycvc-cp312, libcvc OW7h)") from exc
+            if self._link is not None:
+                try:
+                    runtime = self._link.runtime()
+                except (ValueError, RuntimeError):
+                    runtime = None  # arisrvx lends no runtime without --doc
+                if runtime is None:
+                    raise RuntimeError("host.entities: arisrvx runs no server document (--doc)")
+                app = pycvc.app_from_capsule(self._link.app())
+            elif self._harness is not None and self._harness.document is not None:
+                runtime = self._harness.document.runtime_capsule()
+                app = self.app
+            else:
+                raise RuntimeError("host.entities: no server document: run it in arisrvx --doc, or "
+                                   "under plain python with ServerHarness(document=)")
+            self._entities = make(app, runtime)
+        return self._entities
 
     async def _stop_net(self) -> None:
         """At shutdown: an engine of this Host's own stops (its connections' closes reach their
@@ -1919,6 +1960,7 @@ class _Program:
         self.buckets = {}  # principal id -> (tokens, at): --call-rate's token buckets
         self.shutdown_asked = False
         self.check_done = None  # arisrvx check: set when the relay has loaded the document
+        self.check_problems = []  # arisrvx check: the document's, which the relay sent (_check)
         self.ready_sent = False
         self.waker = None
         self.codec = None  # pycvc's value conversion (_codec), once the program starts
@@ -1944,6 +1986,8 @@ class _Program:
     def on_event(self, kind: str, ident: int = 0, value=None) -> None:
         if kind == "shutdown":
             self.shutdown_asked = True
+            if isinstance(value, str) and value:  # arisrvx check: the document failed (an init:)
+                self.check_problems.append(value)
             if self.check_done is not None:
                 self.check_done.set()
             if _current is not None:
@@ -2415,12 +2459,16 @@ class ServerHarness:
     arrives as a list; a function doesn't cross, a TypeError). ``host.disconnect`` closes that
     principal's clients. A client reads what the relay would send it: ``publish`` names the
     namespaces a server document publishes (everything without it), and the read_scope hook, asked
-    at each connect and on ``host.refresh_scope``, bounds each principal within them. Not modeled:
-    the relay's result cap (``--call-result-max``), and the room's own tree (``conf``, where a
-    participant's own subtree is)."""
+    at each connect and on ``host.refresh_scope``, bounds each principal within them. With
+    ``document`` (the server document's path, arisrvx's ``--doc``) the harness runs it as the relay
+    does (``pycvc.ServerDocumentRuntime``): its init:, its programs and its world, whose entities
+    the program reaches through ``host.entities``; ``publish`` defaults to its ``server: publish:``,
+    and :meth:`step_world` steps it. Not modeled: the relay's result cap (``--call-result-max``),
+    the room's own tree (``conf``, where a participant's own subtree is), and sending the world's
+    entities to the clients."""
 
     def __init__(self, host=None, *, publish=None, call_concurrency=8, call_rate=0.0,
-                 auth_timeout=5.0, slow_ms=50.0, room="standup"):
+                 auth_timeout=5.0, slow_ms=50.0, room="standup", document=None):
         host = host if host is not None else current_host()
         if host is None or host is not _current:
             raise RuntimeError("ServerHarness: make (or import) the program's Host first; it tests "
@@ -2434,6 +2482,18 @@ class ServerHarness:
         if codec is None:
             raise RuntimeError("ServerHarness converts values with pycvc: install pycvc-cp312")
         self.host = host
+        self.document = None  # the server document's runtime (document=)
+        self.document_warnings: list[str] = []
+        if document is not None:
+            import pycvc
+
+            self.document = pycvc.ServerDocumentRuntime(host.app, room)
+            error = self.document.read(str(document))
+            if error:
+                raise ValueError(f"ServerHarness: {error}")
+            self.document_warnings = list(self.document.load(str(document)))
+            if publish is None:
+                publish = list(self.document.publish())
         self.publish = [str(p) for p in publish] if publish is not None else None
         self._link = _HarnessLink(codec)
         self._program = _Program(self._link, "harness", {
@@ -2452,6 +2512,15 @@ class ServerHarness:
         self.room = room
         self._room = _HarnessRoom(self, room)
         host._harness = self
+
+    def step_world(self, n: int = 1) -> int:
+        """Run the server document's world ``n`` quanta (its clock paused, so only these), then one
+        relay step of the document (its programs), as the relay's room step runs it. Returns the
+        world clock's tick. Needs ``document``."""
+        if self.document is None:
+            raise RuntimeError("ServerHarness.step_world: no server document (document=)")
+        self.document.step_world(int(n))
+        return int(self.document.tick())
 
     def _run(self, coro):
         if self.host.loop.is_running():
@@ -2779,7 +2848,10 @@ def _close_loop(loop) -> None:
         if rest:
             loop.run_until_complete(asyncio.wait(rest, timeout=1.0))
         loop.run_until_complete(loop.shutdown_asyncgens())
-        loop.run_until_complete(loop.shutdown_default_executor(timeout=5.0))
+        if sys.version_info >= (3, 12):
+            loop.run_until_complete(loop.shutdown_default_executor(timeout=5.0))
+        else:  # 3.11's takes no timeout
+            loop.run_until_complete(loop.shutdown_default_executor())
     finally:
         loop.close()
 
@@ -2864,7 +2936,7 @@ def _port_free(host: str, port: int) -> str:
 def _check(prog: _Program, host: Host) -> int:
     """arisrvx check: the program ran without serving; report what it would serve and whether the
     ports are free. 0 when all is well."""
-    problems = []
+    problems = list(prog.check_problems)  # the server document's, as the relay found them
     if host is not None and host._read_scope is not None and host._authenticate is None:
         problems.append("host.read_scope needs host.authenticate (a scope is a principal's)")
     listeners = list(prog.ports)

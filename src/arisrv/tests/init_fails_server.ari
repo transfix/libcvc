@@ -1,0 +1,9 @@
+# A server document whose init: raises (ctests arisrvx_check_init_fails and
+# arisrvx_check_program_init_fails). Served, the failure is a warning and the relay serves the rest;
+# `arisrvx check` exits 1 on it, as on a missing module (ACV-9: 4.0.19 printed it and exited 0).
+# With a program beside it (program.py), the program's report names the failure in place of "ok".
+meta: { name: arisrvx check refuses a failed init, min_libcvc: 3.7.13 }
+requires: [relay]
+init: |
+  (state-set "own.seeded" "1")
+  (assert #f "the seed is missing (on purpose)")

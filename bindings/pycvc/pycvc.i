@@ -4901,6 +4901,18 @@ def register_intrinsics(env, ctx):
 %feature("kwargs") pycvc::Exec::Exec;
 // Exec.lock_query(prefix="") too.
 %feature("kwargs") pycvc::Exec::lock_query;
+// Exec.run(src, dialect="sexp") too: one declaration with a default, so compactdefaultargs keeps it
+// from becoming an overload. A dialect that isn't "sexp" or "clew" raises ValueError.
+%feature("compactdefaultargs") pycvc::Exec::run;
+%feature("kwargs") pycvc::Exec::run;
+%exception pycvc::Exec::run {
+  try {
+    $action
+  } catch (const pycvc::bad_dialect &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  }
+  PYCVC_STATE_EXEC_CATCH
+}
 %exception pycvc::Exec::Exec {
   try {
     $action

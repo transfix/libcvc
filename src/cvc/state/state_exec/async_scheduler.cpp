@@ -512,7 +512,13 @@ int async_scheduler::execute(const std::string &script, const execute_options &o
   const submit_settings *set = nullptr;
   process_ptr pp = make_submitted(pid, opts, set);
   process &proc = *pp;
-  proc.state = evaluator_.create_state(script, opts.env, set->parse);
+  if (opts.dialect) {
+    parse_options popts = set->parse;
+    popts.dialect = *opts.dialect;
+    proc.state = evaluator_.create_state(script, opts.env, popts);
+  } else {
+    proc.state = evaluator_.create_state(script, opts.env, set->parse);
+  }
   proc.state.data_step_nodes = set->data_step_nodes;
   proc.state.stats.start();
   procs_.insert(std::move(pp));
