@@ -12178,6 +12178,8 @@ own, so a program only queues and takes. Native hosts have them; a browser has n
     tcp://[::1]:411`. `allow tcp://localhost:411` reaches no local hub, since localhost is
     private.
 
+  A line that names a host never reaches a private address, whatever the name resolves to, so a
+  hub on the LAN is allowed by its address, `allow tcp://192.168.1.5:411`, not by the hub's name.
   So a name can't lead a socket somewhere its line didn't say. A refused address closes the
   socket with `address_refused`, and its message names the line that would allow it.
 - Not sandbox-safe: a sandboxed document needs the verbs granted by name (the shell entry's
