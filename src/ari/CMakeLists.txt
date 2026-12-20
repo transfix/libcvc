@@ -400,6 +400,15 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   # Its fixture's tests: one fails on purpose, and this test checks what that run leaves.
   ari_document_tests_exclude(../cvc/tests/ari_coverage/runtime.ari
                              REASON "a coverage fixture whose test fails on purpose")
+  # The CI lane's plain-text report (tools/ari_coverage/ci_lane_test.sh): ci_lane.sh over that
+  # fixture's shard, whose tests each have an lcov record, must give the summary's lines. Where
+  # bash is; skipped (77) when ari lacks FTXUI or yaml-cpp.
+  if(NOT WIN32)
+    add_test(NAME ari_coverage_ci_lane
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/ari_coverage/ci_lane_test.sh"
+              $<TARGET_FILE:ari>)
+    set_tests_properties(ari_coverage_ci_lane PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   # Sign-in in the hosts as a person runs them (tests/oidc_hosts_test.sh): ari (FTXUI, tvision) and
   # arigl --terminal in tmux, with a device code and through the loopback redirect, and arigl's
   # window snapshot where there is a display. No output may carry a token. Skipped (77) without
