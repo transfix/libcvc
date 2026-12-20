@@ -131,6 +131,11 @@ raster_heightfield sample_terrain(const terrain_source &t, const grid_spec &g);
 // std::runtime_error when the file is missing, malformed or under 2 x 2.
 raster_heightfield load_dem(const std::string &path, double half_m, double relief_m,
                             double floor_m = 0.0);
+// The same relief from samples already read: `h`, rows x cols, row-major as read_npy returns them
+// (`name` names them in errors). Throws std::runtime_error as load_dem does, and when h is not
+// rows x cols long.
+raster_heightfield dem_heightfield(std::vector<float> h, int rows, int cols, double half_m,
+                                   double relief_m, double floor_m, const std::string &name);
 
 } // namespace world
 } // namespace cvc

@@ -187,6 +187,24 @@ if (state::instance(app)("optional.key").initialized()) {
 std::string raw = state::instance(app)("count").value();  // "42"
 ```
 
+**Type names.** Each value carries the name of the type it was written as (`valueTypeName()`).
+- A typed write sets the value and its type name together, under one hold of the node's mutex:
+  `value<T>(v)` (the type is `dataTypeName<T>()`: `int`, `double`, `bool` ...) or
+  `valueWithType(text, type)`. A change of type alone is a change: it fires `valueChanged` and the
+  parent's `childChanged` once, and replication carries the new type to peers.
+- `value(text)` makes the type name `std::string`, and `value(text, false)` keeps the one the node
+  had. For both, an equal text is no change, whatever the type name: nothing is written and
+  nothing fires. A string literal or `const char *` passed to `value<T>` is text, as here.
+- `valueTypeName(type)` alone sets the name without a signal, so watchers and peers never hear of
+  it. Ordinary code uses a typed write instead.
+
+```cpp
+state &n = state::instance(app)("count");
+n.value(42);                          // "42", int
+n.value(std::string("42"));           // equal text: no change, still int
+n.valueWithType("42", "std::string"); // the type alone changes: one valueChanged, peers follow
+```
+
 **Atomic updates.** Three members compare, or compute, and assign under one hold of the node's
 mutex. Another thread's write can't land between the read and the write. They back the DSL's
 `state-cas`, `state-swap` and `state-incr` (docs/STATE_EXEC_LOCKS.md, section 4.4).
@@ -205,13 +223,20 @@ std::string hits = state::instance(app)("stats.hits").updateValue([](const std::
 - **Signals.** A write that changes the value fires `valueChanged` and the parent's `childChanged`
   once, after the lock is released. A new value equal to the old one succeeds without writing and
   fires nothing. A changed value's type name becomes `std::string`.
+- **Type rules.** Each member has an overload that takes a `value_type_rule` as its last
+  argument: a changed value's type name is then `rule(old type name, new value)`, decided under
+  the same hold of the mutex. The DSL passes `state_exec::atomic_value_type`, which keeps a type
+  the new value still fits, so an `int` counter stays an `int` after `state-incr`. The rule runs
+  under the node's mutex, so it must not touch the node, and an exception from it leaves the
+  node unchanged.
 - **Links.** These members write the node a read through a transparent link sees. A writable
-  transparent link writes its target, as `value(v)` does. A transparent link that is not
+  transparent link writes its target, as `value(v)` does, and refuses as it does when a link on
+  its chain does not write through (`resolveWriteLink`). A transparent link that is not
   writable, or that can't be resolved, throws `read_only_error` instead of taking the write on the
   link node (where `value(v)` would write it). An opaque link is its own node.
 - **Read-only nodes** throw `read_only_error`.
-- **pycvc** wraps `compareAndSetValue` and `exchangeValue`. `updateValue` takes a C++ function,
-  so it is not wrapped.
+- **pycvc** wraps `compareAndSetValue` and `exchangeValue`, without a rule. `updateValue` and the
+  overloads with a rule take C++ functions, so they are not wrapped.
 
 ### Data Operations
 
@@ -1712,9 +1737,10 @@ subtree (ARIADNE.md §7.4). Opaque links are never followed.
   walked as the plain node it is. Returns `nullptr` when a segment is absent.
 - `childThroughLinks` is the write view and creates what is missing, like `operator()`. A
   writable transparent link continues at its target (`read_only_error` when it can't be
-  resolved). A read-only one continues at the link node's own children, so the write stays
-  local, or throws `read_only_error` with `refuse_read_only`. The last hop is not followed:
-  `value(v)` and `data(d)` decide for a link node themselves.
+  resolved, or when its chain passes a link that is not itself a writable transparent one, as
+  `value(v)` refuses: `resolveWriteLink`). A read-only one continues at the link node's own
+  children, so the write stays local, or throws `read_only_error` with `refuse_read_only`. The
+  last hop is not followed: `value(v)` and `data(d)` decide for a link node themselves.
 
 ### Pinned Lookups
 

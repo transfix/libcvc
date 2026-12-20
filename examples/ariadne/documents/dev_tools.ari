@@ -1,0 +1,82 @@
+# dev_tools.ari — the dev tools (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): the state
+# inspector and the exec console from cvc://components/dev/, over a small app's state. arirov and
+# arimol include the same two windows.
+#
+# The State window is a tree of the document's state. Click a node to see its record: its value
+# and type, comment, flags, child count, when it last changed, its properties. volume.iso is a
+# double, volume.slices an int and volume.shaded a bool (seeded typed by init:), so Set writes
+# each back as its own type and refuses what is not one: try "abc" on volume.slices. Find lists
+# the nodes whose path holds a text.
+#
+# The Exec window runs each entry as a process of its own, named "console N", and prints its
+# value or its exception under it:
+#     (+ 1 2)
+#     (state-info "volume.iso")
+#     (state-child-names "volume")
+#     (begin (sleep 30) "slept")        ; shows in the table as it sleeps: select it, then Kill
+# The table under it lists the document's processes, the console's among them.
+#
+#   ari run examples/ariadne/documents/dev_tools.ari
+#   arigl run examples/ariadne/documents/dev_tools.ari
+#   arigl run --terminal --backend tvision examples/ariadne/documents/dev_tools.ari
+
+meta:
+  name: dev tools
+  min_libcvc: 4.0.13
+
+requires:
+  - tree                           # the State window
+  - table                          # its property table and the process table
+  - state-info                     # SDK-8
+  - state-set-typed
+  - {name: ui.context_menu, optional: true}   # the menus; without them, the rest still works
+
+import:
+  - cvc://components/dev/state_inspector.ari
+  - cvc://components/dev/exec_console.ari
+
+state:
+  volume:
+    name: head.rawiv
+    dims: "128,128,64"
+    source: { kind: file, path: data/head.rawiv }
+  view:
+    title: Head CT
+    background: "0.1,0.1,0.12"
+
+init: |
+  (state-set-typed "volume.iso" "0.35" "double")
+  (state-set-typed "volume.slices" "64" "int")
+  (state-set-typed "volume.shaded" "true" "bool")
+
+windows:
+  - include: state_inspector
+    args: { id: inspector, title: State }
+    pos: [20, 40]
+    size: [460, 600]
+  - include: exec_console
+    args: { id: console, title: Exec }
+    pos: [500, 40]
+    size: [640, 600]
+
+on_tick: |
+  (state-inspector-step "inspector")
+  (exec-console-step "console")
+
+tests:
+  seeded_typed: |
+    (assert (= (get-attr (state-info "volume.slices") "type") "int") "init seeds an int")
+    (assert (= (get-attr (state-info "volume.shaded") "type") "bool") "and a bool")
+    (assert (= (state-get "volume.shaded") "1") "stored as 1")
+  inspector_shows_a_node: |
+    (assert (state-inspector-show "inspector" "volume.iso") "the node is there")
+    (assert (= (state-get "inspector.type") "double") "its type")
+    (assert (= (state-get "inspector.draft") "0.35") "its value in the edit line")
+  set_refuses_text_for_an_int: |
+    (state-inspector-show "inspector" "volume.slices")
+    (state-set "inspector.draft" "abc")
+    (assert (not (state-inspector-apply "inspector")) "refused")
+    (assert (= (state-get "volume.slices") "64") "unchanged")
+    (state-set "inspector.draft" "96")
+    (assert (state-inspector-apply "inspector") "taken")
+    (assert (= (get-attr (state-info "volume.slices") "type") "int") "still an int")

@@ -15,6 +15,7 @@
 #ifndef CVC_ARIADNE_TABLE_EMIT_H
 #define CVC_ARIADNE_TABLE_EMIT_H
 
+#include <cstddef>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/widget.h>
 #include <functional>
@@ -41,10 +42,33 @@ struct TableHeaderContext {
   std::function<void(const std::string &)> enqueue; // the table's on:, after a change
 };
 
-// The header row of table `w`: a cell per column (Backend::grid_next_cell, then table_header),
-// inside the grid the caller opened. A click on a sortable header writes the next sort to
-// ctx.sort_path (and ctx.sort), then enqueues `w.on`. True when a click changed the sort.
-bool emit_table_header(TableHeaderContext &ctx, const Widget &w);
+// The header row of a table's `columns` (its own, or this frame's from state): a cell per column
+// (Backend::grid_next_cell, then table_header), inside the grid the caller opened. A click on a
+// sortable header writes the next sort to ctx.sort_path (and ctx.sort), then enqueues `on` (the
+// table's on:). True when a click changed the sort.
+bool emit_table_header(TableHeaderContext &ctx, const std::vector<TableColumn> &columns,
+                       const std::string &on);
+
+// ---- columns from state (columns: {bind: key}) -------------------------------------------------
+
+// The most columns a table reads from state; past them, `capped` is set and the rest are dropped.
+constexpr std::size_t kMaxStateColumns = 1024;
+
+// A table's columns from state: column j is the node at `<path>.<j>`, for j = 0, 1, ... while it
+// exists. Its `label`, `width` (as a col_widths entry takes it) and `sort` children are the
+// column's; with no `label` child, its own value is its label. `path` is absolute, as read_node
+// takes it.
+std::vector<TableColumn> table_columns_at(cvc::app &app, const std::string &path, bool &capped);
+
+// The labels of `columns`, one a line: the columns a bound table's persisted widths
+// (tree.<id>.columns) were drawn for, kept at tree.<id>.column_labels.
+std::string table_column_labels(const std::vector<TableColumn> &columns);
+
+// A short text that changes with `columns`' count, labels and widths: a bound table's grid's
+// backend id carries it, so a backend draws another set of columns as a grid of its own, its
+// widths seeded afresh, where the widths it keeps for a grid (ImGui's table, a terminal's
+// dragged seams) would be the old columns'.
+std::string table_column_set_key(const std::vector<TableColumn> &columns);
 
 // ---- selection (a table's rows, a tree's nodes) ------------------------------------------------
 

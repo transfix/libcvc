@@ -41,6 +41,10 @@ namespace detail {
 bool in_pool_callback(const cvc::app *app) noexcept; // below
 } // namespace detail
 
+// Only app::exec_pool() reads the tree's keys into these (state_exec.threads, cpu_set,
+// deterministic, worker_class and groups.priority_weights, td 4.13): a pool built with options
+// given (app::exec_pool(opts), pycvc's ExecPool(threads=N)) takes them as given, with none of the
+// tree's merged in.
 struct pool_options {
   // threads: auto.
   static constexpr unsigned auto_threads = static_cast<unsigned>(-1);
@@ -65,14 +69,23 @@ struct pool_options {
   // seconds, the caller pumps them all and wakes no worker.
   double inline_below = 100e-6;
   cpu_set placement = cpu_set::performance;
-  // Declared for the locks track's L4; not applied in Stage 1.
+  // The workers' thread class (S2c.4; the locks track's L4): each worker applies it once at
+  // start, after the process class (detail::apply_process_class_here), so it is the class the
+  // workers run at. The tree's state_exec.worker_class (pool_options_from_state); normal changes
+  // nothing. The calling thread keeps its own: the pool never changes a host's class. Per-group
+  // classes wait (S2-Q13).
   cvc::thread_class worker_class = cvc::thread_class::normal;
   // Stage 2 (S2a; S2-Q12, S2-Q17): one continuous pump's budget, as a pump_budget: at most
   // pump_steps steps and pump_seconds of the group's own time (deterministic mode: steps only).
   std::uint64_t pump_steps = 20000;
   double pump_seconds = 2e-3;
-  // Virtual time weighted by each group's best_runnable (td 4.4, S2-Q13): declared off; S2c
-  // builds it, and turns it on once prio.groups_weighted passes.
+  // Virtual time weighted by each group's best_runnable (td 4.4, S2-Q13; S2c.3): under a priority
+  // policy a group's weight is detail::weight_of(its best_runnable), round-robin groups keep 1024,
+  // and a pump's seconds advance its virtual time by seconds * 1024 / weight; a threaded
+  // pump_all's order breaks its ties by best_runnable (not at threads 0 or in deterministic mode,
+  // where the caller pumps every group in creation order). Off by default (the tree's
+  // state_exec.groups.priority_weights): a one-line change turns it on once prio.groups_weighted
+  // passes in a quiet window.
   bool priority_weights = false;
   // Give each pump to a thread other than the one that pumped the group last, as
   // CVC_EXEC_FORCE_MOVE=1 does (either turns it on), in both modes: the bench's mt.groups.move

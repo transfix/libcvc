@@ -34,7 +34,7 @@ meta:
 collections:
   - collection: volume
     index: volume/INDEX.ari
-    for: "volumes: VolumeGridRover (volume_grid and its segmentation), the raycaster's and the slicer's settings, the transfer function, and VolumeRover2's filters on a volume the app holds"
+    for: "volumes: VolumeGridRover (volume_grid and its segmentation), the raycaster's and the slicer's settings, the transfer function, VolumeRover2's filters on a volume the app holds, and the HLS surface of a point set or a molecule as a volume"
   - collection: mesh
     index: mesh/INDEX.ari
     for: "meshes: mesh_lab's tools and the skeleton, LBIE finite elements, the contour tiler, Tight Cocone's surface through a point set, and a surface's pockets, tunnels, helices and sheets (PocketTunnel, SecondaryStructures)"
@@ -43,7 +43,7 @@ collections:
     for: "molecules: arimol's windows, starting with the molecule view of a `type: molecule` node (style, colouring, chains, the atom a pick landed on)"
   - collection: dev
     index: dev/INDEX.ari
-    for: "tools for working on a document: the running programs and a Python console"
+    for: "tools for working on a document: the running programs, a Python console, the state inspector and the exec console"
   - collection: params
     index: params/INDEX.ari
     for: "a panel for each cvc::param_table, generated from the table: a port's window starts from one (its INDEX.ari is generated too)"
@@ -132,6 +132,15 @@ catalog:
     binds: "<prefix>.{ledger,arms.names,arms.agents,play}.*"   # cvc::nav::publish_tables / publish_charts
     for: "the same arms: coefficients, terms of U_nav, the books against it, one arm's plant ledger"
     args: { title: Ledger, id: nav_lab_ledger }   # defaults
+    verbs: [arms.seek]
+  - component: nav_lab_events
+    file: nav_lab_events.ari
+    unit: nav_lab_events
+    nodes: []
+    binds: "<prefix>.{replay,arms.on,play}.*"   # cvc::nav::replay_view
+    for: "a replayed run log's events on a timeline, those showing now, and the pair column drawn as links"
+    args: { title: Timeline, id: nav_lab_events }   # defaults
+    note: "the host draws replay_view's frame links and zones on its map (docs/NAV_LAB.md)"
     verbs: [arms.seek]
   - component: nav_lab_scrub
     file: nav_lab_scrub.ari
@@ -326,6 +335,32 @@ catalog:
     args: { id: users, title: Users, rows: peer, chat: chat, self: conf.self }
     verbs: [room-roster]
     note: "call (room-users-step ROWS ROOM CHAT) from on_tick; room_users_compact is the same list without the media columns"
+  - component: call_incoming
+    file: call.ari
+    unit: call_incoming
+    nodes: []
+    binds: "<prefix>.{id}.{open,from,guest,video,group,warn,ring} (the app's), {id}.{choice,line,ringing} (the dialog's)"
+    for: "an incoming call: who is calling, a guest badge, the group's name, a warning the app sets, Accept with audio, Accept with video (a video call), Decline; it rings through the mixer until a choice, unless the app mutes it"
+    args: { id: incoming, title: Incoming call }
+    verbs: [audio-tone, audio-tone-stop]
+    note: "the app writes {id}.from ... and {id}.open \"1\", calls (call-incoming-step ID) from on_tick, and acts on {id}.choice (audio, video or decline); the component knows nothing of how the call was rung"
+  - component: call_window
+    file: call.ari
+    unit: call_window
+    nodes: []
+    binds: "<prefix>.{id}.* (state, reason, status, tiles, the streams sent, the safety code) and relays.<H>.* (the call's link)"
+    for: "a call (ARIADNE_CALLS.md §5): a tile per member, 1 to 8 (their camera, or their name, green and marked talking while they talk; names from the members' verified call tokens), Mute, Camera, Hang up, and the safety code on demand, marked when it changes; a host without audio shows the members, who talks and the code"
+    args: { id: call, title: Call }
+    verbs: [relay-open, relay-close, room-roster, stream-open, stream-close, stream-capture-audio, stream-capture-camera, stream-set-muted]
+    note: "(call-join ID URL TOKEN OPTS) joins, OPTS { media keys issuer } (no keys or issuer: it ends, never joined unencrypted); call (call-step ID) from on_tick; (call-leave ID) hangs up"
+  - component: call_tile
+    file: call.ari
+    unit: call_tile
+    nodes: []
+    binds: "<prefix>.{id}.tile.{i}.{name,note,cam,talking}"
+    for: "one member's tile of a call: their camera, or their name (green and marked talking while they talk), and a note"
+    args: { id: call, i: 0, w: 320, h: 240 }
+    note: "not a window: include it inside a repeat: over {id}.n with i: {i}, as call_window does; (call-step ID) writes the tiles"
   - component: swarm_controls
     file: swarm_controls.ari
     unit: swarm_controls

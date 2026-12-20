@@ -15,13 +15,17 @@
 #include <cvc/ariadne/stream/raster.h>        // (raster-*): a raster as a stream
 #include <cvc/ariadne/stream/stream.h>
 #include <cvc/ariadne/stream/stream_channel.h>
+#include <cvc/ariadne/stream/stream_registry.h> // process_scope_of: SH17d-7c
 #include <cvc/ariadne/stream_intrinsics.h>
-#include <cvc/core/app.h>                    // exec_scheduler warm
+#include <cvc/core/app.h>                    // exec_scheduler warm, slot: the closers
+#include <cvc/state/state.h>                 // SEPARATOR: a scope under another
 #include <cvc/state/state_exec/async_host.h> // ictx.host->parking_scheduler(): the caller's group
 #include <cvc/state/state_exec/builtins.h>   // register_fn
 #include <cvc/state/state_exec/intrinsics.h> // intrinsics_context
 #include <cvc/state/state_exec/types.h>      // value_t, make_dict
+#include <cvc/state/state_volume_codec.h>    // sandbox_buffer_caps: SH17d-7c's picture caps
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -37,6 +41,13 @@ namespace ariadne {
 
 namespace {
 
+// `path` is `scope` or under it.
+bool scope_under(const std::string &path, const std::string &scope) {
+  return path == scope ||
+         (path.size() > scope.size() && path.compare(0, scope.size(), scope) == 0 &&
+          path[scope.size()] == cvc::state::SEPARATOR[0]);
+}
+
 // -------- per-DOCUMENT OWNED stream table (model B: document-lifetime ownership) --------
 // Lives in the calling document's se::document_scope (reached via ictx.document), NOT a
 // process-static table keyed by app* — so ownership follows the document's lifetime: a stream
@@ -51,30 +62,50 @@ struct stream_table {
   // document's groups step at once, so a (stream-info) in one holds its stream while a
   // (stream-close) in another drops it from the table; the last holder destroys it, outside the
   // lock.
-  std::unordered_map<std::string, std::shared_ptr<cvc::ariadne::stream::stream>> by_token;
+  struct held {
+    std::shared_ptr<cvc::ariadne::stream::stream> s;
+    // The scope of the program that opened it, or took it (room-subscribe's proxy, whose token is
+    // its publisher's): its streams go with it (SH17d-7c, close_scope_streams).
+    std::string owner;
+  };
+  std::unordered_map<std::string, held> by_token;
 
-  void own(std::unique_ptr<cvc::ariadne::stream::stream> s) {
+  void own(std::unique_ptr<cvc::ariadne::stream::stream> s, std::string owner) {
     std::lock_guard<std::mutex> lk(mu);
     const std::string token = s->token();
-    by_token[token] = std::move(s); // token is unique in this scope (open() refused a dup)
+    // The token is unique: open() refused a duplicate.
+    by_token[token] = held{std::move(s), std::move(owner)};
   }
   std::shared_ptr<cvc::ariadne::stream::stream> find(const std::string &token) {
     std::lock_guard<std::mutex> lk(mu);
     auto it = by_token.find(token);
-    return it == by_token.end() ? nullptr : it->second;
+    return it == by_token.end() ? nullptr : it->second.s;
+  }
+  // The tokens of the streams it holds for a program at or under `scope`, and their pools' bytes.
+  std::vector<std::string> owned_under(const std::string &scope, std::size_t *bytes = nullptr) {
+    std::lock_guard<std::mutex> lk(mu);
+    std::vector<std::string> tokens;
+    for (const auto &[token, h] : by_token)
+      if (scope_under(h.owner, scope)) {
+        tokens.push_back(token);
+        if (bytes && h.s && h.s->pool())
+          *bytes += h.s->pool()->slab_bytes() * h.s->pool()->slab_count();
+      }
+    std::sort(tokens.begin(), tokens.end());
+    return tokens;
   }
   // Re-point each stream it owns from `from` to `to` (stream::retarget), under the table's lock.
   std::size_t retarget(se::async_scheduler *from, se::async_scheduler *to) {
     std::lock_guard<std::mutex> lk(mu);
     std::size_t moved = 0;
-    for (auto &[token, s] : by_token)
-      if (s && s->retarget(from, to))
+    for (auto &[token, h] : by_token)
+      if (h.s && h.s->retarget(from, to))
         ++moved;
     return moved;
   }
   // Close and drop every stream it owns, each destroyed OUTSIDE the lock (as close() does).
   void close_all() {
-    std::unordered_map<std::string, std::shared_ptr<cvc::ariadne::stream::stream>> victims;
+    std::unordered_map<std::string, held> victims;
     {
       std::lock_guard<std::mutex> lk(mu);
       victims.swap(by_token);
@@ -87,7 +118,7 @@ struct stream_table {
       auto it = by_token.find(token);
       if (it == by_token.end())
         return false;
-      victim = std::move(it->second);
+      victim = std::move(it->second.s);
       by_token.erase(it);
     }
     return true; // victim's ~stream runs here
@@ -159,6 +190,33 @@ double get_num(const se::value_t *v, double def) {
 }
 se::value_t err(const std::string &msg) {
   return se::make_dict({{"ok", se::value_t(false)}, {"error", se::value_t(msg)}});
+}
+
+// SH17d-7c why a stream P may not open for an application running in a process of its own, whose
+// scope is `process`, or "": a picture past the sandbox's caps (as its rasters' are), more than
+// kSandboxStreamsMax streams of its open, or their pools past kSandboxStreamBytes.
+std::string process_stream_refusal(stream_table &tbl, const std::string &process,
+                                   const cvc::ariadne::stream::stream_params &p) {
+  if (p.format.kind == cvc::ariadne::stream::frame_kind::video_raw) {
+    const cvc::buffer_caps caps = cvc::sandbox_buffer_caps();
+    const auto w = static_cast<std::uint64_t>(p.format.w);
+    const auto h = static_cast<std::uint64_t>(p.format.h);
+    if (w > caps.max_side || h > caps.max_side || w * h > caps.max_pixels)
+      return "a " + std::to_string(w) + " x " + std::to_string(h) + " stream is past the " +
+             std::to_string(caps.max_side) + " a side and " + std::to_string(caps.max_pixels) +
+             " pixels an application in its own process may open";
+  }
+  std::size_t bytes = 0;
+  const std::vector<std::string> open = tbl.owned_under(process, &bytes);
+  if (open.size() >= kSandboxStreamsMax)
+    return "its application has " + std::to_string(open.size()) +
+           " streams open, the most one in its own process may";
+  const std::size_t more = cvc::ariadne::stream::stream::pool_bytes(p);
+  if (more > kSandboxStreamBytes || bytes > kSandboxStreamBytes - more)
+    return "its application's streams would hold " + std::to_string((bytes + more) >> 20) +
+           " MiB of frames, past the " + std::to_string(kSandboxStreamBytes >> 20) +
+           " MiB one in its own process may";
+  return std::string();
 }
 // A handle is the open() dict (read "token") or a bare token string.
 std::string handle_token(const se::value_t &v) {
@@ -279,13 +337,20 @@ void register_stream_intrinsics(cvc::app &app) {
             p.format.stride = static_cast<int>(w * ch); // dense
           }
 
+          // SH17d-7c an application in a process of its own opens its streams here, at its calls:
+          // what it opens is bounded, as its rasters are (sandbox_rasters.h).
+          const std::string process =
+              cvc::ariadne::stream::stream_registry::for_app(app).process_scope_of(root);
+          if (!process.empty())
+            if (const std::string why = process_stream_refusal(*tbl, process, p); !why.empty())
+              return err("stream-open: " + why);
           auto s = cvc::ariadne::stream::stream::open(app, p);
           if (!s)
             return err("stream-open: open failed (bad params, or id already open in this scope)");
           const std::string token = s->token();
           const std::string seqc = s->seq_channel();
           const std::string evtc = s->evt_channel();
-          tbl->own(std::move(s)); // owned by THIS document
+          tbl->own(std::move(s), root); // owned by THIS document, for its program's scope
           return se::make_dict({
               {"ok", se::value_t(true)},
               {"id", se::value_t(id)},
@@ -346,11 +411,25 @@ void register_stream_intrinsics(cvc::app &app) {
   // runtime on the app keeps one copy.
   register_action_intrinsics(app, "cvc.ariadne.stream", std::move(provider),
                              se::provider_affinity::any);
+  // The raster verbs (bind_raster_intrinsics). Kind `host_proxied` (S1-Q7): every raster verb is
+  // synchronous; raster-open and raster-publish write the raster's mirrors into the state tree raw
+  // (write_node), and one thread paints and publishes a raster, so in an `any` group they run on
+  // the host thread. Their streams post to group 0 (no stream_params::scheduler), which outlives
+  // every document. The body only reads the context and binds natives, so a spawned child may run
+  // it on a worker.
+  register_action_intrinsics(
+      app, "cvc.ariadne.raster",
+      [&app](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+        bind_raster_intrinsics(app, env, ictx, true);
+      },
+      se::provider_affinity::host_proxied);
+}
 
+void bind_raster_intrinsics(cvc::app &app, const std::shared_ptr<se::environment> &env,
+                            se::intrinsics_context &ictx, bool keep_in_state) {
   // The raster verbs (docs/ARIADNE.md §5.4, "Live textures"): a raster in memory, painted and
   // published as a stream of the rectangles that changed, mirrored into state when asked.
-  const ActionIntrinsicProvider rasters = [&app](std::shared_ptr<se::environment> env,
-                                                 se::intrinsics_context &ictx) {
+  {
     namespace sx = cvc::ariadne::stream;
     const std::string root = ictx.root_path;
     se::document_scope *doc = ictx.document;
@@ -398,7 +477,7 @@ void register_stream_intrinsics(cvc::app &app) {
     // raster already open under that token in this document is handed back as it is.
     se::builtins::register_fn(
         env, "raster-open",
-        [&app, root, doc, handle](std::span<const se::value_t> args) -> se::value_t {
+        [&app, root, doc, handle, keep_in_state](std::span<const se::value_t> args) -> se::value_t {
           raster_table *tbl = doc_rasters(doc);
           if (!tbl)
             return err("raster-open: no document scope (open a raster from an action or resident "
@@ -417,8 +496,13 @@ void register_stream_intrinsics(cvc::app &app) {
           if (subs < 1 || subs > 64)
             return err("raster-open: 'subscribers' must be in [1, 64]");
           p.expected_subscribers = static_cast<std::size_t>(subs);
-          if (const std::string m = get_str(dict_get(d, "mirror")); !m.empty())
+          if (const std::string m = get_str(dict_get(d, "mirror")); !m.empty()) {
+            if (!keep_in_state)
+              return err("raster-open: a raster in a sandbox process keeps no mirror "
+                         "(ARIADNE_SHELL_SH17.md SH17d-5)");
             p.mirror = resolve_bind(root, m); // a path like a bind's: through the document's holes
+          }
+          p.keep_in_state = keep_in_state;
           {
             std::lock_guard<std::mutex> lk(tbl->mu);
             auto it = tbl->by_token.find(sx::stream::registry_key(root, p.id));
@@ -526,14 +610,18 @@ void register_stream_intrinsics(cvc::app &app) {
                                 }
                                 return se::make_dict({{"ok", se::value_t(victim != nullptr)}});
                               });
-  };
-  // Kind `host_proxied` (S1-Q7): every raster verb is synchronous; raster-open and raster-publish
-  // write the raster's mirrors into the state tree raw (write_node), and one thread paints and
-  // publishes a raster, so in an `any` group they run on the host thread. Their streams post to
-  // group 0 (no stream_params::scheduler), which outlives every document. The body only reads the
-  // context and binds natives, so a spawned child may run it on a worker.
-  register_action_intrinsics(app, "cvc.ariadne.raster", rasters,
-                             se::provider_affinity::host_proxied);
+  }
+}
+
+void for_each_document_raster(
+    se::document_scope *doc, const std::function<void(cvc::ariadne::stream::raster_stream &)> &fn) {
+  raster_table *tbl = doc_rasters(doc);
+  if (!tbl)
+    return;
+  std::lock_guard<std::mutex> lk(tbl->mu);
+  for (auto &[token, r] : tbl->by_token)
+    if (r)
+      fn(*r);
 }
 
 // Cross-module accessor onto the document-owned stream table (declared in the header). Reuses the
@@ -560,15 +648,59 @@ void close_document_streams(se::document_scope *doc) {
 // (stream-open) does after stream::open, so the stream is torn down with the document and reachable
 // by the other (stream-*) / media verbs by its token.
 std::string own_document_stream(se::document_scope *doc,
-                                std::unique_ptr<cvc::ariadne::stream::stream> s) {
+                                std::unique_ptr<cvc::ariadne::stream::stream> s,
+                                const std::string &owner) {
   if (!s)
     return std::string();
   stream_table *tbl = doc_streams(doc);
   if (!tbl)
     return std::string(); // s is destroyed here
   const std::string token = s->token();
-  tbl->own(std::move(s));
+  std::string by = owner.empty() ? s->scope() : owner;
+  tbl->own(std::move(s), std::move(by));
   return token;
+}
+
+namespace {
+// SH17d-7c the companions' holds on a document's streams (add_stream_closer), the app's own.
+struct stream_closers {
+  static constexpr const char *app_slot = "cvc.ariadne.stream-closers";
+  std::mutex mu;
+  std::map<std::string, StreamCloser> by_key;
+};
+} // namespace
+
+void add_stream_closer(cvc::app &app, const std::string &key, StreamCloser closer) {
+  stream_closers &c = app.slot<stream_closers>();
+  std::lock_guard<std::mutex> lk(c.mu);
+  c.by_key[key] = std::move(closer);
+}
+
+std::vector<std::string> scope_streams(se::document_scope *doc, const std::string &scope) {
+  stream_table *tbl = doc_streams(doc);
+  return tbl ? tbl->owned_under(scope) : std::vector<std::string>();
+}
+
+std::size_t close_scope_streams(cvc::app &app, se::document_scope *doc, const std::string &scope) {
+  stream_table *tbl = doc_streams(doc);
+  if (!tbl)
+    return 0;
+  const std::vector<std::string> tokens = tbl->owned_under(scope);
+  if (tokens.empty())
+    return 0;
+  std::vector<StreamCloser> closers;
+  {
+    stream_closers &c = app.slot<stream_closers>();
+    std::lock_guard<std::mutex> lk(c.mu);
+    for (const auto &[key, closer] : c.by_key)
+      closers.push_back(closer);
+  }
+  for (const StreamCloser &closer : closers) // their holds go first (a player's pump joined)
+    closer(doc, tokens);
+  std::size_t closed = 0;
+  for (const std::string &token : tokens)
+    closed += tbl->close(token) ? 1 : 0;
+  return closed;
 }
 
 } // namespace ariadne

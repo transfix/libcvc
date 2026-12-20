@@ -1,9 +1,10 @@
 // requires: — see the header. The capability-token table and the free-head scan that derives what a
 // program calls; AppRuntime::load applies both.
 
+#include <cvc/ariadne/conference/room_media.h> // audio.out: an output with a device
 #include <cvc/ariadne/requires.h>
 #include <cvc/ariadne/script_engine.h> // the engines a scripting host registered
-#include <cvc/physics/backend.h> // scene.physics: is there an engine
+#include <cvc/physics/backend.h>       // scene.physics: is there an engine
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/types.h>
@@ -103,6 +104,9 @@ std::span<const TokenRule> rules() {
       {{"group.max_width", "a group takes max_width: (its children's line at most that wide, the "
                            "column centred; where the backend measures the line)"},
        [](const HostFacts &) { return true; }},
+      {{"group.scroll", "a group takes scroll: true (its children in a region as tall as the room "
+                        "left below it, scrolled on their own; inline where the backend has none)"},
+       [](const HostFacts &) { return true; }},
       {{"image.fullscreen", "image: and video: take fullscreen: true: a click on the picture (a "
                             "video's Full screen button) shows it alone, filling the window or the "
                             "terminal, until Esc (not on the tvision desktop)"},
@@ -117,6 +121,9 @@ std::span<const TokenRule> rules() {
       {{"button.selected", "button: takes selected: (true, or an expression): the chosen button "
                            "of a row is drawn pressed in"},
        [](const HostFacts &f) { return f.caps.button_selected; }},
+      {{"button.default", "button: takes default: true: Enter in a one-line text field of its "
+                          "form (§5.10) presses it, as a click would"},
+       [](const HostFacts &) { return true; }},
       {{"menu.icon", "a menu_item: takes icon: (a picture, or an application's icon at several "
                      "sizes), drawn before its label at the size that fits the line; elsewhere "
                      "the label alone"},
@@ -138,6 +145,11 @@ std::span<const TokenRule> rules() {
       {{"media.player",
         "the host has a player for video: and audio: (ari-media, arigl, a browser)"},
        [](const HostFacts &f) { return f.media_player; }},
+      {{"audio.out", "the host plays sound: a call's voices and its ring go to a speaker (arigl's "
+                     "window, a browser; not ari or arigl --terminal)"},
+       [](const HostFacts &f) {
+         return f.app && cvc::ariadne::conference::media_output::app_has_device(*f.app);
+       }},
       {{"oidc", "the host signs in with OAuth 2.0 / OpenID Connect providers (oidc-sign-in)"},
        [](const HostFacts &f) { return f.oidc; }},
       {{"oidc.loopback", "sign-in through the system browser and a loopback redirect (RFC 8252)"},

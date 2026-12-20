@@ -64,6 +64,9 @@ cvc_set_install_rpath(arisrv bin)
 # A server document's load: an 8 MB stack on Windows, as on Linux (CMake/CvcHostStack.cmake).
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(arisrv)
+# The client documents' tests: blocks run against a relay by the tests below, each named for its
+# document with ari_document_tests_cover (docs/ARIADNE.md §13, CMake/AriDocumentTests.cmake).
+include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/AriDocumentTests.cmake")
 install(TARGETS arisrv RUNTIME DESTINATION bin COMPONENT arisrv)
 
 # arisrvx: the same relay with an embedded Python (src/ariadne_python, its SERVER part): the
@@ -288,6 +291,22 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "-DARGS=check@@${_srv_tests}/missing_module.py" -DSTATUS=1
                      "-DEXPECT1=No module named 'arisrvx_no_such_module'"
                      -P "${_srv_tests}/run_arisrv.cmake")
+    # A server document whose init: fails fails the check (ACV-9), alone and beside a program,
+    # whose report then names the failure instead of saying ok.
+    add_test(NAME arisrvx_check_init_fails
+             COMMAND ${CMAKE_COMMAND} ${_x}
+                     "-DARGS=check@@--doc@@${_srv_tests}/init_fails_server.ari@@${_srv_listen}"
+                     -DSTATUS=1
+                     "-DEXPECT1=init: script failed: AssertionError: assertion failed: the seed is missing"
+                     "-DEXPECT2=arisrvx check: --doc [^\n]*init_fails_server\\.ari: its init: failed"
+                     "-DREJECT=relay up" -P "${_srv_tests}/run_arisrv.cmake")
+    add_test(NAME arisrvx_check_program_init_fails
+             COMMAND ${CMAKE_COMMAND} ${_x}
+                     "-DARGS=check@@${_srv_tests}/program.py@@--doc@@${_srv_tests}/init_fails_server.ari@@${_srv_listen}"
+                     -DSTATUS=1
+                     "-DEXPECT1=init: script failed: AssertionError: assertion failed: the seed is missing"
+                     "-DEXPECT2=arisrvx check: --doc [^\n]*init_fails_server\\.ari: its init: failed"
+                     "-DREJECT=relay up|: ok: " -P "${_srv_tests}/run_arisrv.cmake")
     # pycvc from this build, which converts the values (--python-path, as arix's tests name it).
     string(JOIN "@@" _x_path ${CVC_ARIADNE_PYTHON_TEST_PATH})
     add_test(NAME arisrvx_doc_python
@@ -319,7 +338,8 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set_tests_properties(arisrvx_python_interpreter PROPERTIES PASS_REGULAR_EXPRESSION
                          "arisrvx False")
     set(_x_tests arisrvx_serve arisrvx_program arisrvx_http_listen arisrvx_startup_fails arisrvx_check
-                 arisrvx_check_missing_module arisrvx_doc_python arisrvx_check_doc_python
+                 arisrvx_check_missing_module arisrvx_check_init_fails
+                 arisrvx_check_program_init_fails arisrvx_doc_python arisrvx_check_doc_python
                  arisrvx_net arisrvx_python_interpreter)
 
     # room-call (S2, ARIADNE_SCRIPTING_HOSTS.md §6.5.5, §6.5.7): tests/relay_pair.py starts the relay
@@ -424,6 +444,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                          --client-arg=--relay-room --client-arg=ctest
                          "--client-arg=${_srv_tests}/client_guests.ari")
         list(APPEND _call_tests arisrvx_room_call_guest)
+        ari_document_tests_cover(tests/client_guests.ari BY arisrvx_room_call_guest)
       endif()
 
       # The authenticate hook (S5, §6.5.4): tests/auth_service.py admits two test tokens as alice
@@ -502,6 +523,14 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                          "--client-arg=${_srv_tests}/scope_user.ari")
         list(APPEND _call_tests ${_name})
       endforeach()
+      ari_document_tests_cover(tests/call_client.ari BY arisrvx_room_call_grpc)
+      ari_document_tests_cover(tests/call_unavailable.ari BY arisrv_room_call_unavailable)
+      ari_document_tests_cover(tests/client_programs.ari BY arisrv_room_call_program)
+      ari_document_tests_cover(tests/mounted_apps.ari BY arisrvx_mounted_apps_relay_grpc)
+      ari_document_tests_cover(tests/auth_staff.ari BY arisrvx_auth_staff)
+      ari_document_tests_cover(tests/auth_user.ari BY arisrvx_auth_refuses_wrong)
+      ari_document_tests_cover(tests/auth_credential.ari BY arisrvx_auth_credential)
+      ari_document_tests_cover(tests/scope_user.ari BY arisrvx_read_scope)
     endif()
     # The end-to-end test (S7, §6.5.8): tests/echo_service.py is a whole service, an HTTP route
     # and an export over one function, an authenticate hook with a fixed test token, the echo
@@ -528,6 +557,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --client-arg=ctest --client-env=CVC_ARIADNE_ROOM_TOKEN=echo-token-0123456789
                        "--client-arg=${_srv_tests}/echo_client.ari")
       list(APPEND _call_tests arisrvx_echo_service)
+      ari_document_tests_cover(tests/echo_client.ari BY arisrvx_echo_service)
     endif()
     if(TARGET arix AND CVC_ENABLE_WS)
       add_test(NAME arisrvx_room_call_ws_arix
@@ -681,6 +711,60 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                            PROPERTIES
                            SKIP_REGULAR_EXPRESSION "No module named '(fastapi|uvicorn|starlette)';built without yaml-cpp;needs pycvc beside arisrvx;no pycvc to convert"
                            TIMEOUT 120)
+      ari_document_tests_cover(tests/rcon_admin.ari BY arisrvx_rcon_admin_role)
+      ari_document_tests_cover(tests/clients_program.ari BY arisrvx_clients_program)
+      ari_document_tests_cover(tests/guest_hook.ari BY arisrvx_guest_password_hook)
     endif()
+    ari_document_tests_cover(tests/identity_client.ari BY arisrv_identity_grpc)
+    ari_document_tests_cover(tests/guest_client.ari BY arisrv_guest_password)
+    ari_document_tests_cover(tests/rcon_client.ari BY arisrv_rcon)
+    ari_document_tests_cover(tests/client_limits.ari BY arisrv_client_limits)
+    ari_document_tests_cover(tests/world_regen_client.ari BY arisrv_world_regenerate)
+  endif()
+
+  # Call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1) end to end through stock arisrv:
+  # tests/calls_e2e.py has tests/calls_e2e.cpp write a test TX.WTF key set, starts arisrv with
+  # --call-keys on loopback ports, and runs the client against it: two members of one call (one
+  # over gRPC, one over the WebSocket) and one of another, admitted by tokens it mints, and a client
+  # of the main room. Nothing crosses between the rooms; an expired and a forged token are refused;
+  # server.calls and server.clients show the calls; a room is dropped after its grace; SIGHUP
+  # reloads the keys; and the relay never logs a token.
+  if(NOT Python3_EXECUTABLE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+  endif()
+  if(CVC_ENABLE_WS AND Python3_EXECUTABLE)
+    add_executable(arisrv_calls_e2e tests/calls_e2e.cpp)
+    target_link_libraries(arisrv_calls_e2e PRIVATE cvc)
+    # With ari, an ari document then opens call links itself (CR2, ARIADNE_CALLS.md §3.1):
+    # tests/relay_links_client.ari.
+    set(_calls_ari)
+    if(TARGET ari)
+      set(_calls_ari --ari $<TARGET_FILE:ari> --ari-doc "${_srv_tests}/relay_links_client.ari")
+    endif()
+    add_test(NAME arisrv_calls
+             COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
+                     --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>
+                     ${_calls_ari})
+    set_tests_properties(arisrv_calls PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    if(TARGET ari)
+      ari_document_tests_cover(tests/relay_links_client.ari BY arisrv_calls)
+    endif()
+    # Under arisrvx a call room's byte streams are not the program's: tests/call_stream_hooks.py
+    # refuses every stream but one tag, and its hooks hear the main room's streams and never the
+    # one between two members of a call.
+    if(TARGET arisrvx)
+      add_test(NAME arisrvx_calls_stream_hooks
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
+                       --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:arisrv_calls_e2e>
+                       --program "${_srv_tests}/call_stream_hooks.py")
+      set_tests_properties(arisrvx_calls_stream_hooks PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    endif()
+    # With --call-keys, call-* names the call rooms: a main room of that name is refused.
+    # tests/call_keys.json is the test-only key of the TX.WTF interop vector.
+    add_test(NAME arisrv_calls_room_name
+             COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                     "-DARGS=--room@@call-x@@--call-keys@@${_srv_tests}/call_keys.json@@--call-issuer@@https://txwtf.test@@--call-audience@@wss://relay.test"
+                     -DSTATUS=2 "-DEXPECT1=call-[*] names the call rooms"
+                     -P "${_srv_tests}/run_arisrv.cmake")
   endif()
 endif()

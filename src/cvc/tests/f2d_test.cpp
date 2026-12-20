@@ -121,12 +121,12 @@ TEST(MolF2d, ReceptorRecordsInMemory) {
   EXPECT_EQ(n.name, "N");
   EXPECT_EQ(n.residue, "ALA"); // the atom's own; the .f2d writes TexMol's names
   EXPECT_EQ(n.serial, 1);
-  EXPECT_EQ(n.chain, 'A'); // blank in the molecule: TexMol's numbering
+  EXPECT_EQ(n.chain, "A"); // blank in the molecule: TexMol's numbering
   EXPECT_EQ(r.atoms.atoms[1].serial, 1);
   EXPECT_EQ(skin.serial, 4);
   EXPECT_EQ(skin.name, "O");
   EXPECT_EQ(skin.residue, "HOH");
-  EXPECT_EQ(skin.chain, '9');
+  EXPECT_EQ(skin.chain, "9");
   EXPECT_EQ(skin.residue_seq, 4);
   EXPECT_TRUE(skin.hetero);
   EXPECT_EQ(skin.radius, 1.1);
@@ -144,7 +144,7 @@ TEST(MolF2d, LigandAndBadParameters) {
   mol::f2d_params lig;
   lig.role = mol::f2d_role::ligand;
   mol::molecule m = small_molecule();
-  m.atoms[2].chain = 'Q';     // a chain the molecule gives is kept
+  m.atoms[2].chain = "Q";     // a chain the molecule gives is kept
   m.atoms[2].residue_seq = 1; // the numbers fall (2, 2, 1): blank chains after it are B
   m.atoms.push_back(make_atom("C", "ALA", 1, 7, 7, 7, 0.0, 1.7));
   const mol::f2d_molecule l = mol::make_f2d(m, small_points(), lig);
@@ -152,9 +152,9 @@ TEST(MolF2d, LigandAndBadParameters) {
   EXPECT_EQ(l.count(mol::f2d_kind::skin), 0u);
   EXPECT_EQ(l.kinds[2], mol::f2d_kind::exterior);
   EXPECT_EQ(l.atoms.atoms[2].name, "CA");
-  EXPECT_EQ(l.atoms.atoms[0].chain, 'A');
-  EXPECT_EQ(l.atoms.atoms[3].chain, 'Q');
-  EXPECT_EQ(l.atoms.atoms[4].chain, 'B');
+  EXPECT_EQ(l.atoms.atoms[0].chain, "A");
+  EXPECT_EQ(l.atoms.atoms[3].chain, "Q");
+  EXPECT_EQ(l.atoms.atoms[4].chain, "B");
   const std::vector<std::string> ll = lines(f2d_text(l));
   ASSERT_EQ(ll.size(), 5u);
   EXPECT_EQ(ll[3], "ATOM       3 HH22 XXX     1       3.000   2.000   3.000  0.4000 1.0000 E");
@@ -270,7 +270,8 @@ TEST(MolF2dLegacy, TexMolsFiles) {
     for (std::size_t i = 0; i < pqr.size(); ++i) {
       const bool skin = pqr[i].rfind("HETATM", 0) == 0;
       ASSERT_GT(pqr[i].size(), 22u) << i;
-      EXPECT_EQ(got.atoms.atoms[i].chain, pqr[i][skin ? 22 : 21]) << i << ": " << pqr[i];
+      EXPECT_EQ(got.atoms.atoms[i].chain, std::string(1, pqr[i][skin ? 22 : 21]))
+          << i << ": " << pqr[i];
       EXPECT_EQ(got.kinds[i] == mol::f2d_kind::skin, skin) << i;
     }
   }

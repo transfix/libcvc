@@ -14,6 +14,8 @@
 // shows checkpoint k beside step 0 as its controls pick it; a scenario names its plant, which a
 // hook attaches, and the view shows the same checkpoint on each plant it was deployed on.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -62,7 +64,7 @@ struct trained {
 
 trained train_once(const std::string &name) {
   trained t;
-  t.dir = (fs::path(::testing::TempDir()) / ("nav_scrub_" + name)).string();
+  t.dir = cvc_test::process_temp_path("nav_scrub_" + name).string();
   fs::remove_all(t.dir);
   fs::create_directories(t.dir);
   t.cfg = small_cfg(t.dir);
@@ -124,7 +126,8 @@ TEST(NavScrub, AHistoryNamesItsCheckpointsAndCurves) {
 
 TEST(NavScrub, AHistoryOfAnotherTrainerAndSeveralRuns) {
   const trained t = train_here();
-  const std::string dir = (fs::path(::testing::TempDir()) / "nav_scrub_other").string();
+  const cvc_test::TempPath other("nav_scrub_other");
+  const std::string dir = other.string();
   fs::create_directories(dir);
   fs::copy_file(t.dir + "/coef.step000005.cvcnav", dir + "/a.cvcnav",
                 fs::copy_options::overwrite_existing);
@@ -176,7 +179,8 @@ TEST(NavScrub, TheScenarioAndItsHash) {
   EXPECT_EQ(default_scenario(1, 0, 10).name, "blocks, 1 agent, seed 0");
   EXPECT_THROW(default_scenario(0, 0, 10), std::invalid_argument);
   // a recorded trace's world
-  const std::string trace = (fs::path(::testing::TempDir()) / "nav_scrub_scenario.trace").string();
+  cvc_test::TempFiles files;
+  const std::string trace = files.add("nav_scrub_scenario.trace").string();
   {
     cvc::input_trace tr;
     tr.header = s.world;
@@ -253,6 +257,28 @@ TEST(NavScrub, AScenarioOnAWorldGridAtItsRealSize) {
   world_grid shut = flat_grid(20.0, 2.0);
   std::fill(shut.occupancy.begin(), shut.occupancy.end(), std::uint8_t{1});
   EXPECT_THROW(grid_scenario(shut, 2, 0, 10, "shut"), std::runtime_error);
+}
+
+TEST(NavScrub, AScenarioOnAWorldNamedByItsIdNamesItInItsRunLogs) {
+  const world_grid g = flat_grid(80.0, 2.0);
+  const std::string id = "0123456789abcdef" + std::string(48, 'e');
+  const scrub_scenario s = grid_scenario(g, 2, 11, 20, id);
+  EXPECT_EQ(s.world.world_id, id); // a world's id as it is
+  EXPECT_EQ(s.name, "0123456789ab, 2 agents, seed 11");
+  const std::string blob =
+      cvc_test::process_temp_path("nav_scrub_world_id.cvcnav").string(); // the default, saved
+  coef_mlp::default_biased().save(blob);
+  policy_library lib;
+  const run_log log = deploy_checkpoint(s, blob, "default", lib);
+  EXPECT_NE(log.header().world.find("{\"id\":\"" + id + "\""), std::string::npos)
+      << log.header().world;
+  // a label is no world's id: the log names the world by the host's name only
+  const run_log plain = deploy_checkpoint(grid_scenario(g, 2, 11, 20, "plaza"), blob, "d", lib);
+  EXPECT_EQ(plain.header().world.find("\"id\""), std::string::npos);
+  EXPECT_NE(plain.header().world.find("\"world_id\":\"nav-lab:plaza\""), std::string::npos);
+  EXPECT_FALSE(is_world_id(std::string(64, 'E'))); // lowercase hex only
+  EXPECT_FALSE(is_world_id(std::string(63, 'e')));
+  std::filesystem::remove(blob);
 }
 
 TEST(NavScrub, OneBlobDeployedTwiceIsTheSameRun) {

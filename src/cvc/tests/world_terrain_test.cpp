@@ -11,7 +11,10 @@
 
 // The terrain_source seam: the gridded relief, rasterizing any source, the .npy reader and a DEM.
 
+#include "temp_path.h"
+
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cvc/world/grid.h>
 #include <cvc/world/heightfield.h>
@@ -37,9 +40,7 @@ raster_heightfield ramp() {
   return raster_heightfield(3, 4, 0.0, 0.0, 30.0, 20.0, std::move(h));
 }
 
-std::string temp_path(const char *name) {
-  return (std::filesystem::temp_directory_path() / name).string();
-}
+std::string temp_path(const char *name) { return cvc_test::process_temp_path(name).string(); }
 
 } // namespace
 
@@ -125,6 +126,68 @@ TEST(WorldTerrain, NpyRoundTripsAndRejectsBadFiles) {
   std::remove(f.c_str());
   std::remove(u.c_str());
   std::remove(bad.c_str());
+}
+
+namespace {
+
+// A .npy of float32s whose header claims `shape`, followed by `count` samples.
+std::vector<std::uint8_t> npy_claiming(const std::string &shape, std::size_t count) {
+  const std::string h = "{'descr': '<f4', 'fortran_order': False, 'shape': " + shape + ", }\n";
+  const std::string magic = "\x93NUMPY\x01";
+  std::vector<std::uint8_t> b(magic.begin(), magic.end());
+  b.insert(b.end(), {0, static_cast<std::uint8_t>(h.size() & 0xff),
+                     static_cast<std::uint8_t>(h.size() >> 8)});
+  b.insert(b.end(), h.begin(), h.end());
+  b.resize(b.size() + 4 * count, 0);
+  return b;
+}
+
+// What read_npy says of a file holding `b`, or "" when it reads it.
+std::string npy_file_refusal(const std::vector<std::uint8_t> &b) {
+  const std::string f = temp_path("cvc_world_terrain_test_forged.npy");
+  if (std::FILE *fp = std::fopen(f.c_str(), "wb")) {
+    std::fwrite(b.data(), 1, b.size(), fp);
+    std::fclose(fp);
+  }
+  int rows = 0, cols = 0;
+  std::string why;
+  try {
+    (void)read_npy(f, rows, cols);
+  } catch (const std::runtime_error &e) {
+    why = e.what();
+  }
+  std::remove(f.c_str());
+  const std::string::size_type at = why.rfind(": ");
+  return at == std::string::npos ? why : why.substr(0, at); // its words, not the temp path
+}
+
+} // namespace
+
+// A shape's sides are each at most an int, and their product, taken in 64 bits, is checked against
+// the body before anything is sized. 6148914691236517208 x 3 wraps past 2^64 to 8: where a long is
+// 64 bits, read_npy took the product as one, read 8 samples, and named a grid of 1431655768 x 3
+// (each side cast to int) over them, a shape its samples are not.
+TEST(WorldTerrain, ANpysShapeIsCheckedBeforeItIsBelieved) {
+  EXPECT_EQ(npy_file_refusal(npy_claiming("(2, 3)", 6)), "");
+  EXPECT_EQ(npy_file_refusal(npy_claiming("(6148914691236517208, 3)", 8)),
+            ".npy shape (6148914691236517208, 3) is past what a grid holds");
+  EXPECT_EQ(npy_file_refusal(npy_claiming("(60000, 60000)", 8)), "truncated .npy body");
+  EXPECT_EQ(npy_file_refusal(npy_claiming("(2, 3)", 5)), "truncated .npy body");
+
+  // From memory, as a reader with no file reads one, in the same words.
+  const std::vector<std::uint8_t> wraps = npy_claiming("(6148914691236517208, 3)", 8);
+  int rows = 0, cols = 0;
+  EXPECT_THROW((void)read_npy_bytes(wraps.data(), wraps.size(), rows, cols, "forged.npy"),
+               std::runtime_error);
+  const std::vector<std::uint8_t> ok = npy_claiming("(2, 3)", 6);
+  EXPECT_EQ(read_npy_bytes(ok.data(), ok.size(), rows, cols, "ok.npy").size(), 6u);
+  EXPECT_EQ(rows, 2);
+  EXPECT_EQ(cols, 3);
+
+  // A DEM's heights are its grid's, or it is refused (dem_heightfield, as a reader in its own
+  // process hands them over): 8 samples are no 3 x 3.
+  EXPECT_THROW(dem_heightfield(std::vector<float>(8, 1.0f), 3, 3, 200.0, 80.0, 0.0, "d.npy"),
+               std::runtime_error);
 }
 
 // A DEM is laid over the world, its floor anchored at 0 and its relief stretched to the one asked.

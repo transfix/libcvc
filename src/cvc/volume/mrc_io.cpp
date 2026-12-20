@@ -28,6 +28,8 @@
 #include <iimage.h>
 #endif
 
+#include "volume_bytes.h"
+
 #include <boost/format.hpp>
 #include <boost/scoped_array.hpp>
 #include <climits>
@@ -37,11 +39,13 @@
 #include <errno.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <vector>
+
 #ifdef __SOLARIS__
 #include <ieeefp.h>
 #endif
@@ -190,21 +194,27 @@ CVC_DEF_EXCEPTION(unsupported_mrc_file);
 //   Checks MRC header for correctness.
 // ---- Change History ----
 // ??/??/2007 -- Joe R. -- Creation.
-static inline bool checkHeader(mrc_header &header, size_t fileSize) {
-  size_t sizes[] = {1, 2, 4};
+// 12/08/2026 -- Joe R. -- Dimensions must be positive, and their bytes must fit in 64 bits:
+//                         wrapped, a forged header matched a small file with a huge volume.
+static inline bool checkHeader(mrc_header &header, uint64 fileSize) {
+  uint64 sizes[] = {1, 2, 4};
 
   // check for details we dont support
   if (header.mode < 0 || header.mode > 2)
     return false;
+  if (header.nx <= 0 || header.ny <= 0 || header.nz <= 0)
+    return false;
+  const uint64 plane = uint64(header.nx) * uint64(header.ny); // each under 2^31
+  if (plane > std::numeric_limits<uint64>::max() / 8 / uint64(header.nz))
+    return false;
+  const uint64 bytes = sizes[header.mode] * plane * uint64(header.nz);
 
   // check the fileSize
   if (header.nsymbt == 0) {
-    if (sizes[header.mode] * header.nx * header.ny * header.nz + sizeof(mrc_header) != fileSize)
+    if (bytes + sizeof(mrc_header) != fileSize)
       return false;
   } else {
-    if (sizes[header.mode] * header.nx * header.ny * header.nz + sizeof(mrc_header) +
-            sizeof(extended_mrc_header) !=
-        fileSize)
+    if (bytes + sizeof(mrc_header) + sizeof(extended_mrc_header) != fileSize)
       return false;
   }
 
@@ -313,151 +323,14 @@ struct mrc_io : public volume_file_io {
   // ---- Change History ----
   // ??/??/2007 -- Joe R. -- Creation.
   // 11/20/2009 -- Joe R. -- Converted to a volume_file_io class
+  // 12/08/2026 -- Joe R. -- read_header and info_of read it, from a file or from memory.
   virtual void getVolumeFileInfo(app &ctx, volume_file_info::data &d,
                                  const std::string &filename) const {
     thread_info ti(ctx, BOOST_CURRENT_FUNCTION);
-
-    char buf[256];
-    FILE *input;
-    size_t i;
-    data_type mrcTypes[] = {UChar, UShort, Float};
+    const volume_bytes in(filename);
     bool mustSwap = false;
-
-    mrc_header header;
-    extended_mrc_header extheader;
-
-    memset(buf, 0, 256);
-
-    if ((input = fopen(filename.c_str(), "rb")) == NULL) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error opening file '" + filename + "': " + buf;
-      throw read_error(errStr);
-    }
-
-    if (fread(&header, sizeof(mrc_header), 1, input) != 1) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error reading file '" + filename + "': " + buf;
-      fclose(input);
-      throw read_error(errStr);
-    }
-
-    struct stat s;
-    if (stat(filename.c_str(), &s) == -1) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error stat-ing file '" + filename + "': " + buf;
-      fclose(input);
-      throw read_error(errStr);
-    }
-
-    // try to figure out the endianness of the file
-    if (checkHeader(header, s.st_size))
-      mustSwap = false;
-    else {
-      // swap and try again
-      swapHeader(header);
-      if (checkHeader(header, s.st_size))
-        mustSwap = true;
-      else {
-        // we dont support wierd or exotic endianness
-        fclose(input);
-        throw invalid_mrc_file("Cannot determine endianness");
-      }
-    }
-
-    if (!(header.map[0] == 'M' && header.map[1] == 'A' && header.map[2] == 'P')) {
-      // interpret old header style
-      d._dimension = dimension(header.nx, header.ny, header.nz);
-      d._numTimesteps = 1;
-      d._numVariables = 1;
-      d._names.clear();
-      d._names.push_back("No Name");
-      d._voxelTypes.clear();
-
-      if (header.mode > 2)
-        throw invalid_mrc_file("Unsupported datatype");
-      d._voxelTypes.push_back(mrcTypes[header.mode]);
-
-      // we need to double check the meaning of xlength
-      // (plus some extra paranoia)
-      if (header.xlength <= 0.0 || header.ylength <= 0.0 || header.zlength <= 0.0 ||
-          !isfinite(header.xlength) || !isfinite(header.ylength) || !isfinite(header.zlength))
-        d._boundingBox = bounding_box(0.0, 0.0, 0.0, header.nx, header.ny, header.nz);
-      else
-        d._boundingBox =
-            bounding_box(0.0, 0.0, 0.0, header.xlength, header.ylength, header.zlength);
-    } else {
-      double tmpmin[3], tmpmax[3];
-
-      // new MRC file format
-      d._dimension = dimension(header.nx, header.ny, header.nz);
-      d._numTimesteps = 1;
-      d._numVariables = 1;
-      d._names.clear();
-      d._names.push_back("No Name");
-      d._voxelTypes.clear();
-      d._voxelTypes.push_back(mrcTypes[header.mode]);
-
-      // make sure we aren't using garbage values
-      if (!isfinite(header.xorigin) || !isfinite(header.yorigin) || !isfinite(header.zorigin)) {
-        tmpmin[0] = 0.0;
-        tmpmin[1] = 0.0;
-        tmpmin[2] = 0.0;
-      } else {
-        tmpmin[0] = header.xorigin;
-        tmpmin[1] = header.yorigin;
-        tmpmin[2] = header.zorigin;
-      }
-
-      // we need to double check the meaning of xlength
-      // (plus some extra paranoia)
-      // xlength, ylength, zlength means the size of the volume, that means
-      // xlength=boundingbox.xmax()-boundingbox.xmin() similar to ylenght and zlength. So xlength,
-      // ylength, zlength are positive.
-      if (header.xlength <= 0.0 || header.ylength <= 0.0 || header.zlength <= 0.0 ||
-          !isfinite(header.xlength) || !isfinite(header.ylength) || !isfinite(header.zlength)) {
-        // hmm, this is wierd //not necessary.
-        tmpmax[0] = tmpmin[0] + header.nx;
-        tmpmax[1] = tmpmin[1] + header.ny;
-        tmpmax[2] = tmpmin[2] + header.nz;
-      } else {
-        tmpmax[0] = tmpmin[0] + header.xlength;
-        tmpmax[1] = tmpmin[1] + header.ylength;
-        tmpmax[2] = tmpmin[2] + header.zlength;
-      }
-
-      d._boundingBox =
-          bounding_box(tmpmin[0], tmpmin[1], tmpmin[2], tmpmax[0], tmpmax[1], tmpmax[2]);
-    }
-
-    d._tmin = d._tmax = 0.0;
-
-    /* new volume, so min/max is now unset */
-    d._minIsSet.clear();
-    d._minIsSet.resize(d._numVariables);
-    for (i = 0; i < d._minIsSet.size(); i++)
-      d._minIsSet[i].resize(d._numTimesteps);
-    d._min.clear();
-    d._min.resize(d._numVariables);
-    for (i = 0; i < d._min.size(); i++)
-      d._min[i].resize(d._numTimesteps);
-    d._maxIsSet.clear();
-    d._maxIsSet.resize(d._numVariables);
-    for (i = 0; i < d._maxIsSet.size(); i++)
-      d._maxIsSet[i].resize(d._numTimesteps);
-    d._max.clear();
-    d._max.resize(d._numVariables);
-    for (i = 0; i < d._max.size(); i++)
-      d._max[i].resize(d._numTimesteps);
-
-    /* the min and max values are in the header */
-    d._min[0][0] = header.amin;
-    d._max[0][0] = header.amax;
-    d._minIsSet[0][0] = true;
-    d._maxIsSet[0][0] = true;
-
-    d._filename = filename;
-
-    fclose(input);
+    const mrc_header header = read_header(in, mustSwap);
+    info_of(header, filename, d);
   }
 
   // ----------------------
@@ -468,189 +341,43 @@ struct mrc_io : public volume_file_io {
   // ---- Change History ----
   // ??/??/2007 -- Joe R. -- Creation.
   // 11/20/2009 -- Joe R. -- Converted to a volume_file_io class
+  // 12/08/2026 -- Joe R. -- read_header and read_voxels read it, from a file or from memory.
   virtual void readVolumeFile(app &ctx, volume &vol, const std::string &filename, unsigned int var,
                               unsigned int time, uint64 off_x, uint64 off_y, uint64 off_z,
                               const dimension &subvoldim) const {
     thread_info ti(ctx, BOOST_CURRENT_FUNCTION);
-
-    char buf[256];
-
-    FILE *input;
-    size_t i, j, k;
-    bool mustSwap = false;
-    mrc_header header;
-    extended_mrc_header extheader;
-
-    memset(buf, 0, 256);
-
-    if (var > 0)
-      throw index_out_of_bounds("Variable index out of bounds.");
-    if (time > 0)
-      throw index_out_of_bounds("Timestep index out of bounds.");
+    check_indices(var, time);
     if (subvoldim.isNull())
       throw index_out_of_bounds("Specified subvolume dimension is null.");
 
     volume_file_info vfi(ctx, filename);
+    const volume_bytes in(filename);
+    bool mustSwap = false;
+    read_header(in, mustSwap);
+    read_voxels(in, mustSwap, vfi.voxel_dimensions(), vfi.boundingBox(), vfi.voxelType(), vfi.min(),
+                vfi.max(), vol, off_x, off_y, off_z, subvoldim);
+  }
 
-    if ((off_x + subvoldim[0] - 1 >= vfi.XDim()) || (off_y + subvoldim[1] - 1 >= vfi.YDim()) ||
-        (off_z + subvoldim[2] - 1 >= vfi.ZDim())) {
-      throw index_out_of_bounds("Subvolume specified is outside volume dimensions");
-    }
-
-    /** errors checked, now we can start modifying the volume object */
-    vol.voxelType(vfi.voxelType());
-    vol.voxel_dimensions(subvoldim);
-    vol.boundingBox(bounding_box(vfi.XMin() + off_x * vfi.XSpan(), vfi.YMin() + off_y * vfi.YSpan(),
-                                 vfi.ZMin() + off_z * vfi.ZSpan(),
-                                 vfi.XMin() + (off_x + subvoldim[0] - 1) * vfi.XSpan(),
-                                 vfi.YMin() + (off_y + subvoldim[1] - 1) * vfi.YSpan(),
-                                 vfi.ZMin() + (off_z + subvoldim[2] - 1) * vfi.ZSpan()));
-    vol.min(vfi.min());
-    vol.max(vfi.max());
-
-    /*
-      read the volume data
-    */
-    if ((input = fopen(filename.c_str(), "rb")) == NULL) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error opening file '" + filename + "': " + buf;
-      throw read_error(errStr);
-    }
-
-    // #if 0
-    /* determine if we must swap values or not */
-    struct stat s;
-    if (stat(filename.c_str(), &s) == -1) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error stat-ing file '" + filename + "': " + buf;
-      fclose(input);
-      throw read_error(errStr);
-    }
-
-    if (fread(&header, sizeof(mrc_header), 1, input) != 1) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error reading file '" + filename + "': " + buf;
-      fclose(input);
-      throw read_error(errStr);
-    }
-    if (checkHeader(header, s.st_size))
-      mustSwap = false;
-    else {
-      // swap and try again
-      swapHeader(header);
-      if (checkHeader(header, s.st_size))
-        mustSwap = true;
-      else {
-        // we dont support wierd or exotic endianness
-        fclose(input);
-        throw invalid_mrc_file("Cannot determine endianness");
-      }
-    }
-
-    if (header.nsymbt) // if there is extended header info
-    {
-      if (fread(&extheader, sizeof(extended_mrc_header), 1, input) != 1) {
-        geterrstr(errno, buf, 256);
-        std::string errStr = "Error reading file '" + filename + "': " + buf;
-        fclose(input);
-        throw read_error(errStr);
-      }
-
-      // no need to swap the extended header because we're ignoring it...
-    }
-    // #endif
-
-    off_t file_offx, file_offy, file_offz;
-    for (k = off_z; k <= (off_z + subvoldim[2] - 1); k++) {
-      file_offz = 1024 + k * vol.XDim() * vol.YDim() * vol.voxelSize();
-      for (j = off_y; j <= (off_y + subvoldim[1] - 1); j++) {
-        file_offy = j * vol.XDim() * vol.voxelSize();
-        file_offx = off_x * vol.voxelSize();
-        // seek and read a scanline at a time
-        if (FSEEK(input, file_offx + file_offy + file_offz, SEEK_SET) == -1) {
-          geterrstr(errno, buf, 256);
-          std::string errStr = "Error reading volume data in file '" + filename + "': " + buf;
-          fclose(input);
-          throw read_error(errStr);
-        }
-        if (fread(*vol + (k - off_z) * vol.XDim() * vol.YDim() * vol.voxelSize() +
-                      (j - off_y) * vol.XDim() * vol.voxelSize(),
-                  vol.voxelSize(), vol.XDim(), input) != vol.XDim()) {
-          geterrstr(errno, buf, 256);
-          std::string errStr = "Error reading volume data in file '" + filename + "': " + buf;
-          fclose(input);
-          throw read_error(errStr);
-        }
-      }
-    }
-
-    if (mustSwap) {
-      size_t len = vol.XDim() * vol.YDim() * vol.ZDim();
-      switch (vol.voxelType()) {
-      case UShort:
-        for (i = 0; i < len; i++)
-          SWAP_16(*vol + i * vol.voxelSize());
-        break;
-      case Float:
-        for (i = 0; i < len; i++)
-          SWAP_32(*vol + i * vol.voxelSize());
-        break;
-      case Double:
-        for (i = 0; i < len; i++)
-          SWAP_64(*vol + i * vol.voxelSize());
-        break;
-      default:
-        break; /* no swapping needed for unsigned char data, and unsigned int is not defined for mrc
-                */
-      }
-    }
-
-    // convert signed values to unsigned since volmagick doesnt support signed
-    switch (vol.voxelType()) {
-    case UChar: {
-      // arand: hacked this because the shifts were causing problems
-      float shift = 0.0;
-      if (vol.min() < 0) {
-        shift = -1.0 * vol.min();
-      }
-      // vol.min(((vol.min() - SCHAR_MIN)/(SCHAR_MAX - SCHAR_MIN))*UCHAR_MAX);
-      // vol.max(((vol.max() - SCHAR_MIN)/(SCHAR_MAX - SCHAR_MIN))*UCHAR_MAX);
-      size_t len = vol.XDim() * vol.YDim() * vol.ZDim();
-      for (i = 0; i < len; i++) {
-        char c = *((char *)(*vol + i * vol.voxelSize()));
-        //*((unsigned char*)(*vol+i*vol.voxelSize())) = ((float(c) - SCHAR_MIN)/(SCHAR_MAX -
-        // SCHAR_MIN))*UCHAR_MAX;
-        *((unsigned char *)(*vol + i * vol.voxelSize())) = float(c) + shift;
-      }
-    } break;
-    case UShort: {
-
-      // arand: hacked this because I think this is now correct.
-
-      float shift = 0.0;
-      if (vol.min() < 0) {
-        shift = -1.0 * vol.min();
-      }
-      // vol.min(((vol.min() - SHRT_MIN)/(SHRT_MAX - SHRT_MIN))*USHRT_MAX);
-      // vol.max(((vol.max() - SHRT_MIN)/(SHRT_MAX - SHRT_MIN))*USHRT_MAX);
-
-      size_t len = vol.XDim() * vol.YDim() * vol.ZDim();
-      for (i = 0; i < len; i++) {
-        short c = *((short *)(*vol + i * vol.voxelSize()));
-        //*((unsigned short*)(*vol+i*vol.voxelSize())) = ((float(c) - SHRT_MIN)/(SHRT_MAX -
-        // SHRT_MIN))*USHRT_MAX;
-
-        *((unsigned short *)(*vol + i * vol.voxelSize())) = float(c) + shift;
-      }
-      vol.min(vol.min() + shift);
-      vol.max(vol.max() + shift);
-
-    } break;
-    default:
-      break;
-    }
-
-    fclose(input);
+  // -------------------------------
+  // mrc_io::read_volume_from_memory
+  // -------------------------------
+  // Purpose:
+  //   The whole volume in an MRC file's bytes, read as readVolumeFile reads a file.
+  // ---- Change History ----
+  // 12/08/2026 -- Joe R. -- Creation.
+  virtual bool can_read_from_memory() const { return true; }
+  virtual void read_volume_from_memory(app &ctx, volume &vol, const unsigned char *data,
+                                       std::size_t size, const std::string &name, unsigned int var,
+                                       unsigned int time) const {
+    thread_info ti(ctx, BOOST_CURRENT_FUNCTION);
+    check_indices(var, time);
+    const volume_bytes in(data, size, name);
+    bool mustSwap = false;
+    const mrc_header header = read_header(in, mustSwap);
+    volume_file_info::data d;
+    info_of(header, name, d);
+    read_voxels(in, mustSwap, d._dimension, d._boundingBox, d._voxelTypes[0], d._min[0][0],
+                d._max[0][0], vol, 0, 0, 0, d._dimension);
   }
 
   // ------------------------
@@ -1002,6 +729,272 @@ struct mrc_io : public volume_file_io {
     }
 
     fclose(output);
+  }
+
+private:
+  static void check_indices(unsigned int var, unsigned int time) {
+    if (var > 0)
+      throw index_out_of_bounds("Variable index out of bounds.");
+    if (time > 0)
+      throw index_out_of_bounds("Timestep index out of bounds.");
+  }
+
+  // -------------------
+  // mrc_io::read_header
+  // -------------------
+  // Purpose:
+  //   The header at the start of `in`, in this machine's byte order; mustSwap says whether the
+  //   voxels need swapping too. The extended header, when there is one, is read and ignored.
+  // ---- Change History ----
+  // ??/??/2007 -- Joe R. -- Creation (in getVolumeFileInfo and readVolumeFile).
+  // 12/08/2026 -- Joe R. -- One reader for a file and for memory.
+  static mrc_header read_header(const volume_bytes &in, bool &mustSwap) {
+    mrc_header header;
+    in.read(0, &header, sizeof(mrc_header));
+
+    // try to figure out the endianness of the file
+    if (checkHeader(header, in.size()))
+      mustSwap = false;
+    else {
+      // swap and try again
+      swapHeader(header);
+      if (checkHeader(header, in.size()))
+        mustSwap = true;
+      else {
+        // we dont support wierd or exotic endianness
+        throw invalid_mrc_file("Cannot determine endianness");
+      }
+    }
+
+    if (header.nsymbt) // if there is extended header info
+    {
+      extended_mrc_header extheader;
+      in.read(sizeof(mrc_header), &extheader, sizeof(extended_mrc_header));
+      // no need to swap the extended header because we're ignoring it...
+    }
+    return header;
+  }
+
+  // ---------------
+  // mrc_io::info_of
+  // ---------------
+  // Purpose:
+  //   What getVolumeFileInfo says of a volume with this header.
+  // ---- Change History ----
+  // ??/??/2007 -- Joe R. -- Creation (in getVolumeFileInfo).
+  // 12/08/2026 -- Joe R. -- Taken out of getVolumeFileInfo.
+  static void info_of(const mrc_header &header, const std::string &filename,
+                      volume_file_info::data &d) {
+    size_t i;
+    data_type mrcTypes[] = {UChar, UShort, Float};
+
+    if (!(header.map[0] == 'M' && header.map[1] == 'A' && header.map[2] == 'P')) {
+      // interpret old header style
+      d._dimension = dimension(header.nx, header.ny, header.nz);
+      d._numTimesteps = 1;
+      d._numVariables = 1;
+      d._names.clear();
+      d._names.push_back("No Name");
+      d._voxelTypes.clear();
+
+      if (header.mode > 2)
+        throw invalid_mrc_file("Unsupported datatype");
+      d._voxelTypes.push_back(mrcTypes[header.mode]);
+
+      // we need to double check the meaning of xlength
+      // (plus some extra paranoia)
+      if (header.xlength <= 0.0 || header.ylength <= 0.0 || header.zlength <= 0.0 ||
+          !isfinite(header.xlength) || !isfinite(header.ylength) || !isfinite(header.zlength))
+        d._boundingBox = bounding_box(0.0, 0.0, 0.0, header.nx, header.ny, header.nz);
+      else
+        d._boundingBox =
+            bounding_box(0.0, 0.0, 0.0, header.xlength, header.ylength, header.zlength);
+    } else {
+      double tmpmin[3], tmpmax[3];
+
+      // new MRC file format
+      d._dimension = dimension(header.nx, header.ny, header.nz);
+      d._numTimesteps = 1;
+      d._numVariables = 1;
+      d._names.clear();
+      d._names.push_back("No Name");
+      d._voxelTypes.clear();
+      d._voxelTypes.push_back(mrcTypes[header.mode]);
+
+      // make sure we aren't using garbage values
+      if (!isfinite(header.xorigin) || !isfinite(header.yorigin) || !isfinite(header.zorigin)) {
+        tmpmin[0] = 0.0;
+        tmpmin[1] = 0.0;
+        tmpmin[2] = 0.0;
+      } else {
+        tmpmin[0] = header.xorigin;
+        tmpmin[1] = header.yorigin;
+        tmpmin[2] = header.zorigin;
+      }
+
+      // we need to double check the meaning of xlength
+      // (plus some extra paranoia)
+      // xlength, ylength, zlength means the size of the volume, that means
+      // xlength=boundingbox.xmax()-boundingbox.xmin() similar to ylenght and zlength. So xlength,
+      // ylength, zlength are positive.
+      if (header.xlength <= 0.0 || header.ylength <= 0.0 || header.zlength <= 0.0 ||
+          !isfinite(header.xlength) || !isfinite(header.ylength) || !isfinite(header.zlength)) {
+        // hmm, this is wierd //not necessary.
+        tmpmax[0] = tmpmin[0] + header.nx;
+        tmpmax[1] = tmpmin[1] + header.ny;
+        tmpmax[2] = tmpmin[2] + header.nz;
+      } else {
+        tmpmax[0] = tmpmin[0] + header.xlength;
+        tmpmax[1] = tmpmin[1] + header.ylength;
+        tmpmax[2] = tmpmin[2] + header.zlength;
+      }
+
+      d._boundingBox =
+          bounding_box(tmpmin[0], tmpmin[1], tmpmin[2], tmpmax[0], tmpmax[1], tmpmax[2]);
+    }
+
+    d._tmin = d._tmax = 0.0;
+
+    /* new volume, so min/max is now unset */
+    d._minIsSet.clear();
+    d._minIsSet.resize(d._numVariables);
+    for (i = 0; i < d._minIsSet.size(); i++)
+      d._minIsSet[i].resize(d._numTimesteps);
+    d._min.clear();
+    d._min.resize(d._numVariables);
+    for (i = 0; i < d._min.size(); i++)
+      d._min[i].resize(d._numTimesteps);
+    d._maxIsSet.clear();
+    d._maxIsSet.resize(d._numVariables);
+    for (i = 0; i < d._maxIsSet.size(); i++)
+      d._maxIsSet[i].resize(d._numTimesteps);
+    d._max.clear();
+    d._max.resize(d._numVariables);
+    for (i = 0; i < d._max.size(); i++)
+      d._max[i].resize(d._numTimesteps);
+
+    /* the min and max values are in the header */
+    d._min[0][0] = header.amin;
+    d._max[0][0] = header.amax;
+    d._minIsSet[0][0] = true;
+    d._maxIsSet[0][0] = true;
+
+    d._filename = filename;
+  }
+
+  // -------------------
+  // mrc_io::read_voxels
+  // -------------------
+  // Purpose:
+  //   The subvolume of `subvoldim` voxels at (off_x, off_y, off_z), from `in`, a volume of `dim`
+  //   voxels of `type` in `box`, whose values run from `min` to `max`.
+  // ---- Change History ----
+  // ??/??/2007 -- Joe R. -- Creation (in readVolumeFile).
+  // 12/08/2026 -- Joe R. -- One reader for a file and for memory.
+  static void read_voxels(const volume_bytes &in, bool mustSwap, const dimension &dim,
+                          const bounding_box &box, data_type type, double min, double max,
+                          volume &vol, uint64 off_x, uint64 off_y, uint64 off_z,
+                          const dimension &subvoldim) {
+    size_t i, j, k;
+
+    if ((off_x + subvoldim[0] - 1 >= dim[0]) || (off_y + subvoldim[1] - 1 >= dim[1]) ||
+        (off_z + subvoldim[2] - 1 >= dim[2])) {
+      throw index_out_of_bounds("Subvolume specified is outside volume dimensions");
+    }
+    // volume_file_info's XSpan(), YSpan() and ZSpan()
+    const double span[3] = {dim[0] - 1 == 0 ? 1.0 : (box.maxx - box.minx) / (dim[0] - 1),
+                            dim[1] - 1 == 0 ? 1.0 : (box.maxy - box.miny) / (dim[1] - 1),
+                            dim[2] - 1 == 0 ? 1.0 : (box.maxz - box.minz) / (dim[2] - 1)};
+
+    /** errors checked, now we can start modifying the volume object */
+    vol.voxelType(type);
+    vol.voxel_dimensions(subvoldim);
+    vol.boundingBox(bounding_box(box.minx + off_x * span[0], box.miny + off_y * span[1],
+                                 box.minz + off_z * span[2],
+                                 box.minx + (off_x + subvoldim[0] - 1) * span[0],
+                                 box.miny + (off_y + subvoldim[1] - 1) * span[1],
+                                 box.minz + (off_z + subvoldim[2] - 1) * span[2]));
+    vol.min(min);
+    vol.max(max);
+
+    // read a scanline at a time
+    for (k = off_z; k <= (off_z + subvoldim[2] - 1); k++) {
+      const uint64 file_offz = 1024 + uint64(k) * vol.XDim() * vol.YDim() * vol.voxelSize();
+      for (j = off_y; j <= (off_y + subvoldim[1] - 1); j++) {
+        const uint64 file_offy = uint64(j) * vol.XDim() * vol.voxelSize();
+        const uint64 file_offx = off_x * vol.voxelSize();
+        in.read(file_offx + file_offy + file_offz,
+                *vol + (k - off_z) * vol.XDim() * vol.YDim() * vol.voxelSize() +
+                    (j - off_y) * vol.XDim() * vol.voxelSize(),
+                vol.voxelSize() * vol.XDim(), true);
+      }
+    }
+
+    if (mustSwap) {
+      size_t len = vol.XDim() * vol.YDim() * vol.ZDim();
+      switch (vol.voxelType()) {
+      case UShort:
+        for (i = 0; i < len; i++)
+          SWAP_16(*vol + i * vol.voxelSize());
+        break;
+      case Float:
+        for (i = 0; i < len; i++)
+          SWAP_32(*vol + i * vol.voxelSize());
+        break;
+      case Double:
+        for (i = 0; i < len; i++)
+          SWAP_64(*vol + i * vol.voxelSize());
+        break;
+      default:
+        break; /* no swapping needed for unsigned char data, and unsigned int is not defined for mrc
+                */
+      }
+    }
+
+    // convert signed values to unsigned since volmagick doesnt support signed
+    switch (vol.voxelType()) {
+    case UChar: {
+      // arand: hacked this because the shifts were causing problems
+      float shift = 0.0;
+      if (vol.min() < 0) {
+        shift = -1.0 * vol.min();
+      }
+      // vol.min(((vol.min() - SCHAR_MIN)/(SCHAR_MAX - SCHAR_MIN))*UCHAR_MAX);
+      // vol.max(((vol.max() - SCHAR_MIN)/(SCHAR_MAX - SCHAR_MIN))*UCHAR_MAX);
+      size_t len = vol.XDim() * vol.YDim() * vol.ZDim();
+      for (i = 0; i < len; i++) {
+        char c = *((char *)(*vol + i * vol.voxelSize()));
+        //*((unsigned char*)(*vol+i*vol.voxelSize())) = ((float(c) - SCHAR_MIN)/(SCHAR_MAX -
+        // SCHAR_MIN))*UCHAR_MAX;
+        *((unsigned char *)(*vol + i * vol.voxelSize())) = float(c) + shift;
+      }
+    } break;
+    case UShort: {
+
+      // arand: hacked this because I think this is now correct.
+
+      float shift = 0.0;
+      if (vol.min() < 0) {
+        shift = -1.0 * vol.min();
+      }
+      // vol.min(((vol.min() - SHRT_MIN)/(SHRT_MAX - SHRT_MIN))*USHRT_MAX);
+      // vol.max(((vol.max() - SHRT_MIN)/(SHRT_MAX - SHRT_MIN))*USHRT_MAX);
+
+      size_t len = vol.XDim() * vol.YDim() * vol.ZDim();
+      for (i = 0; i < len; i++) {
+        short c = *((short *)(*vol + i * vol.voxelSize()));
+        //*((unsigned short*)(*vol+i*vol.voxelSize())) = ((float(c) - SHRT_MIN)/(SHRT_MAX -
+        // SHRT_MIN))*USHRT_MAX;
+
+        *((unsigned short *)(*vol + i * vol.voxelSize())) = float(c) + shift;
+      }
+      vol.min(vol.min() + shift);
+      vol.max(vol.max() + shift);
+
+    } break;
+    default:
+      break;
+    }
   }
 
 protected:

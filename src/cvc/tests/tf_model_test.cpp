@@ -20,6 +20,8 @@
 // cvc::tf::model (presets, normalize, sampling, bake, the JSON state string, lowering, CSV) and
 // the ColorTable2 .vinay / .ctbl codecs.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <clocale>
 #include <cmath>
@@ -996,6 +998,49 @@ TEST(TfModelLowering, CubedOpacityKeepsNodeFeatures) {
     EXPECT_NEAR(ot[2 * i], 100 * want[i], 1e-12) << i;
 }
 
+TEST(TfModelLowering, CubedOpacityGridGivesWayToANodeBesideIt) {
+  // VTK sizes its opacity texture by the table's closest two positions (range / gap). A histogram
+  // fit's edge at k/256 (cvc::tf::fit_opacity, 256 bins) sits k/65280 from the 256-point grid's
+  // k/255: 1/256 asked VTK for 65536 texels, past the 16384 many GL drivers allow. A grid point
+  // closer than an eighth of the spacing to a node gives way to the node; the ends stay.
+  const double step = 1.0 / 255;
+  for (int k = 1; k < 256; ++k) {
+    SCOPED_TRACE(k);
+    model m;
+    m.alpha = {an(0, 0), an(k / 256.0, 0), an(1, 1)};
+    m.opacity_cubed = true;
+    m.normalize();
+    const std::vector<double> ot = opacity_table(m, 0, 1);
+    ASSERT_GE(ot.size(), 4u);
+    EXPECT_EQ(ot[0], 0.0);
+    EXPECT_EQ(ot[ot.size() - 2], 1.0);
+    double gap = 1.0;
+    for (std::size_t i = 2; i < ot.size(); i += 2)
+      gap = std::min(gap, ot[i] - ot[i - 2]);
+    EXPECT_GE(gap, step / 8 * (1 - 1e-9));
+    EXPECT_LE(1.0 / gap, 8 * 255 + 1); // the texture VTK asks for, under 16384
+    // The node's own position and opacity are in the table, and the cubic is still sampled at
+    // least every 1.125 grid steps (a ramp only a few steps long is linear between its few
+    // samples either way, so its midpoint is checked only on a longer one).
+    EXPECT_NEAR(table_at(ot, k / 256.0), 0.0, 1e-12);
+    if (k <= 192)
+      EXPECT_NEAR(table_at(ot, 0.5 * (1 + k / 256.0)), m.alpha_at(0.5 * (1 + k / 256.0)), 0.01);
+    for (std::size_t i = 2; i < ot.size(); i += 2)
+      EXPECT_LE(ot[i] - ot[i - 2], step * 1.125 * (1 + 1e-9)) << i;
+  }
+  // A node exactly on the grid is written once; a node at a quarter step keeps its grid neighbours.
+  model on;
+  on.alpha = {an(0, 0), an(64 / 255.0, 0), an(1, 1)};
+  on.opacity_cubed = true;
+  on.normalize();
+  EXPECT_EQ(opacity_table(on, 0, 1).size(), 2u * 256);
+  model quarter;
+  quarter.alpha = {an(0, 0), an(63.75 / 255, 0), an(1, 1)};
+  quarter.opacity_cubed = true;
+  quarter.normalize();
+  EXPECT_EQ(opacity_table(quarter, 0, 1).size(), 2u * 257);
+}
+
 TEST(TfModelLowering, TransparentModelLowersToEmptyTables) {
   const model m = model::preset("isolines");
   EXPECT_TRUE(transparent(m));
@@ -1305,7 +1350,8 @@ TEST(TfVinay, WriteReadRoundTripIsExact) {
 
 TEST(TfVinay, FileReadWrite) {
   namespace fs = std::filesystem;
-  const fs::path path = fs::temp_directory_path() / "cvc_tf_model_test_roundtrip.vinay";
+  cvc_test::TempFiles files;
+  const fs::path path = files.add("cvc_tf_model_test_roundtrip.vinay");
   const model m = model::preset("hot");
   write_vinay_file(path.string(), m);
   EXPECT_EQ(read_vinay_file(path.string()), m);
@@ -1314,7 +1360,7 @@ TEST(TfVinay, FileReadWrite) {
   EXPECT_THROW(read_vinay_file((fs::temp_directory_path() / "cvc_tf_no_such_file.vinay").string()),
                vinay_error);
   // A file error names the path as well as the line.
-  const fs::path bad = fs::temp_directory_path() / "cvc_tf_model_test_bad.vinay";
+  const fs::path bad = files.add("cvc_tf_model_test_bad.vinay");
   {
     std::ofstream out(bad.string(), std::ios::binary);
     out << "Anthony and Vinay are Great.\nAlphamap\nNumber of nodes\nx\n";

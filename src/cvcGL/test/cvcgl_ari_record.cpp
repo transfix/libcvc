@@ -9,6 +9,8 @@
 //   5. the same through an ffmpeg program on PATH, where there is one;
 //   6. a bad size or a program that isn't there fails with a reason, never a crash.
 // Without any video encoder (no FFmpeg in cvcMedia and no ffmpeg program) it skips, saying why.
+#include "../../cvc/tests/temp_path.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -225,7 +227,7 @@ int main() {
   }
   std::printf("encoder: %s\n", encoder.c_str());
 
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ari_record";
+  const cvc_test::TempPath dir("cvcgl_ari_record");
   fs::create_directories(dir);
   const fs::path doc = dir / "falling_ball.ari";
   std::ofstream(doc) << kDoc;

@@ -31,6 +31,8 @@
 //
 // Headless: a bare scene graph, nothing rendered. NOT assert() (Release builds drop it).
 
+#include "../../cvc/tests/temp_path.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -119,7 +121,7 @@ void write_box_glb(const fs::path &p, int tris) {
 
 // An asset directory: Box.glb (12 triangles), Box.lod1.glb (2), Box.asset.json.
 fs::path box_asset(const std::string &tag, bool with_lod1 = true) {
-  const fs::path d = fs::temp_directory_path() / ("cvcgl_world_models_" + tag);
+  const fs::path d = cvc_test::process_temp_path("cvcgl_world_models_" + tag);
   std::error_code ec;
   fs::remove_all(d, ec);
   fs::create_directories(d);
@@ -260,7 +262,7 @@ void test_instances(cvc::app &app) {
 // sidecar's errors, the top one too.
 void test_fetched(cvc::app &app) {
   std::printf("fetched\n");
-  const fs::path d = fs::temp_directory_path() / "cvcgl_world_models_web";
+  const cvc_test::TempPath d("cvcgl_world_models_web");
   std::error_code ec;
   fs::remove_all(d, ec);
   fs::create_directories(d);

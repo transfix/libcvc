@@ -2171,8 +2171,9 @@ std::string host_get_refusal(const std::string &auth, const NetAccess &access) {
   return std::string();
 }
 
-// A reply as a host-side GET's result: ok only for a 2xx.
-HostGet host_get_result(Outcome out) {
+// A reply as a host-side GET's result: ok only for a 2xx. `keep_body`: a refusal's body and type
+// too (host_send).
+HostGet host_get_result(Outcome out, bool keep_body = false) {
   HostGet g;
   g.status = out.reply.status;
   if (!out.reply.ok) {
@@ -2181,6 +2182,10 @@ HostGet host_get_result(Outcome out) {
   }
   if (out.reply.status < 200 || out.reply.status >= 300) {
     g.error = "http " + std::to_string(out.reply.status);
+    if (keep_body) {
+      g.body = std::move(out.reply.body);
+      g.content_type = cvc::net::response_header(out.reply.headers, "Content-Type");
+    }
     return g;
   }
   g.ok = true;
@@ -2195,18 +2200,14 @@ HostGet host_get_error(const std::string &message) {
   return g;
 }
 
-} // namespace
-
-HostGet host_get(cvc::app &app, const std::string &url, const std::string &auth,
-                 const NetAccess &access) {
+HostGet host_request(cvc::app &app, cvc::net::HttpRequest req, const std::string &auth,
+                     const NetAccess &access, bool keep_body) {
   try {
     if (const std::string no = host_get_refusal(auth, access); !no.empty())
       return host_get_error(no);
-    cvc::net::HttpRequest req;
-    req.url = url;
     RequestAuth ra;
     ra.use = auth;
-    return host_get_result(perform(app, std::move(req), ra, access));
+    return host_get_result(perform(app, std::move(req), ra, access), keep_body);
   } catch (const std::exception &e) {
     return host_get_error(std::string("http: ") + e.what());
   } catch (...) {
@@ -2214,10 +2215,11 @@ HostGet host_get(cvc::app &app, const std::string &url, const std::string &auth,
   }
 }
 
-void host_get_start(cvc::app &app, const std::string &url, const std::string &auth,
-                    const NetAccess &access, std::function<void(HostGet)> done) {
+void host_request_start(cvc::app &app, cvc::net::HttpRequest req, const std::string &auth,
+                        const NetAccess &access, bool keep_body,
+                        std::function<void(HostGet)> done) {
   if (!cvc::net::http_starts_async(app)) {
-    done(host_get(app, url, auth, access));
+    done(host_request(app, std::move(req), auth, access, keep_body));
     return;
   }
   try {
@@ -2225,20 +2227,18 @@ void host_get_start(cvc::app &app, const std::string &url, const std::string &au
       done(host_get_error(no));
       return;
     }
-    cvc::net::HttpRequest req;
-    req.url = url;
     RequestAuth ra;
     ra.use = auth;
     auto p = std::make_shared<Prepared>(prepare(std::move(req), ra, access));
     if (p->failed) {
-      done(host_get_result(std::move(*p->failed)));
+      done(host_get_result(std::move(*p->failed), keep_body));
       return;
     }
     // The browser's event loop answers; the request's credentials are blanked in complete().
     cvc::net::start(app, p->req, access.policy,
-                    [p, ra, access, done = std::move(done)](cvc::net::HttpResponse r) {
+                    [p, ra, access, keep_body, done = std::move(done)](cvc::net::HttpResponse r) {
                       try {
-                        done(host_get_result(complete(*p, std::move(r), ra, access)));
+                        done(host_get_result(complete(*p, std::move(r), ra, access), keep_body));
                       } catch (const std::exception &e) {
                         done(host_get_error(std::string("http: ") + e.what()));
                       }
@@ -2246,6 +2246,32 @@ void host_get_start(cvc::app &app, const std::string &url, const std::string &au
   } catch (const std::exception &e) {
     done(host_get_error(std::string("http: ") + e.what()));
   }
+}
+
+} // namespace
+
+HostGet host_get(cvc::app &app, const std::string &url, const std::string &auth,
+                 const NetAccess &access) {
+  cvc::net::HttpRequest req;
+  req.url = url;
+  return host_request(app, std::move(req), auth, access, false);
+}
+
+void host_get_start(cvc::app &app, const std::string &url, const std::string &auth,
+                    const NetAccess &access, std::function<void(HostGet)> done) {
+  cvc::net::HttpRequest req;
+  req.url = url;
+  host_request_start(app, std::move(req), auth, access, false, std::move(done));
+}
+
+HostGet host_send(cvc::app &app, cvc::net::HttpRequest req, const std::string &auth,
+                  const NetAccess &access) {
+  return host_request(app, std::move(req), auth, access, true);
+}
+
+void host_send_start(cvc::app &app, cvc::net::HttpRequest req, const std::string &auth,
+                     const NetAccess &access, std::function<void(HostGet)> done) {
+  host_request_start(app, std::move(req), auth, access, true, std::move(done));
 }
 
 void register_net_intrinsics(cvc::app &app) { register_net_intrinsics(app, NetAccess{}); }

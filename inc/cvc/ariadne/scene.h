@@ -8,6 +8,7 @@
 // it. Every realized node is a cvc::state_object, so a node IS a state subtree and
 // each prop a reactive state key (§9.1) — this struct just says what to create.
 
+#include <cstdint>
 #include <cvc/ariadne/principal.h>       // ScopePrincipal: a sandboxed document's node
 #include <cvc/ariadne/scene_animation.h> // SceneAnimation (animations:)
 #include <cvc/ariadne/value.h>
@@ -271,6 +272,9 @@ struct SceneNode {
   // `source_item` one output of it ("buildings"), empty for the whole (a world, a mesh, ...).
   std::string source_data;
   std::string source_item;
+  // Document coverage (doc_coverage.h): the element of the document this node was parsed from, an
+  // index into the app's document table; 0 with coverage off. A use:'s node has its prototype's.
+  std::uint32_t origin = 0;
 
   // A built-in PROCEDURAL primitive as a geometry node's source, instead of source: { file }.
   // Empty = use source_file. "plane" = a flat quad with UP normals, spanning
@@ -394,6 +398,12 @@ struct SceneNode {
   // state keys name as the mount's own files were checked (sandbox_uri_refusal,
   // sandbox_format_refusal).
   std::shared_ptr<const ScopePrincipal> sandbox;
+  // SH17d-6 (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) the scope of the sandbox process that decodes
+  // the files its keys name (its `source:` file, its `sdf:` mesh, its `material:` texture): a mount
+  // whose application runs in a process of its own, stamped by AppRuntime as it realizes the
+  // mount's scene (stamp_scene_process). "" reads them here. The shell still fetches them; the
+  // process parses them (set_scene_source_route).
+  std::string process;
 
   bool has_transform = false;
   float position[3] = {0.0f, 0.0f, 0.0f};
@@ -473,7 +483,7 @@ SceneNode scene_node_instance(const SceneNode &n, int index);
 // A scene light (§9.2). Either an explicit light (kind/pos/target/cone/intensity/
 // color, or azimuth/elevation for a directional sun) or a named StageLighting preset
 // rig. Realized by cvc::gl::ariadne::realize_scene into a cvc::gl::LightNode (or a
-// StageLighting rig). A directional light uses azimuth/elevation (a compass sun),
+// StageLighting rig). A directional light uses azimuth/elevation (SceneGraph's sun),
 // not pos/target — those drive spot/fill.
 struct SceneLight {
   std::string id;
@@ -481,7 +491,7 @@ struct SceneLight {
   float pos[3] = {0.0f, 0.0f, 0.0f};
   float target[3] = {0.0f, 0.0f, 0.0f};
   float cone = 45.0f;      // spot/fill cone angle (degrees)
-  float azimuth = 0.0f;    // directional: compass bearing (0 = +Y toward +X)
+  float azimuth = 0.0f;    // directional: 0 sits toward -Y, shining toward +Y; 90 toward +X
   float elevation = 45.0f; // directional: degrees above the horizon
   float intensity = 1.0f;
   float color[3] = {1.0f, 1.0f, 1.0f}; // light colour (default white)

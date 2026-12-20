@@ -21,6 +21,7 @@
 //     own camera in a view from another camera: its pixels are those the main view draws from
 //     that camera, not the main camera's.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <algorithm>
@@ -77,8 +78,9 @@ constexpr double kDt = 1.0 / 30.0;
 
 // The views: four following the main camera at one size, and the bound one. The GPU volume is
 // white through a thin opacity ramp, so its brightness is its opacity and half of it shows (VTK's
-// opacity is per unit distance, here the diagonal / 100: a dense ramp saturates either way, and a
-// grey ramp's bright core makes up for a thinner front); volren's alpha test needs a dense one.
+// opacity is per voxel, as volren's and volslice's are: the ball's core is some 20 voxels deep, so
+// a dense ramp saturates either way, and a grey ramp's bright core makes up for a thinner front);
+// volren's alpha test needs a dense one.
 const char *kDoc = R"(meta:
   name: volume restyle test
   min_libcvc: 4.0.12
@@ -151,7 +153,7 @@ scene:
       type: volume
       source: { file: VOLFILE }
       transform: { position: [-2.4, 0, 0] }
-      volume: { shaded: false, transfer_function: { color: [[0, 1, 1, 1], [1, 1, 1, 1]], alpha: [[0, 0], [0.3, 0], [1, 0.01]] } }
+      volume: { shaded: false, transfer_function: { color: [[0, 1, 1, 1], [1, 1, 1, 1]], alpha: [[0, 0], [0.3, 0], [1, 0.1]] } }
     - node: slices
       type: volslice
       source: { file: VOLFILE }
@@ -330,7 +332,7 @@ std::pair<vtkMTimeType, const void *> upload_of(vtkSmartVolumeMapper *m) {
 
 int main() {
   const bool require = std::getenv("CVC_REQUIRE_RENDER") != nullptr;
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_volume_restyle";
+  const cvc_test::TempPath dir("cvcgl_ariadne_volume_restyle");
   fs::create_directories(dir);
 
   cvc::app app;

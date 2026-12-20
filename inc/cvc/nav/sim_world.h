@@ -80,6 +80,9 @@ public:
     double fov_rad = 6.283185307179586;
     veh_params veh;         // vehicle + integration params (rr/d_hat/dt/vmax/... /nsub)
     float reach_tol = 0.8f; // normalized "arrived" radius (also drives park)
+    // The carrot FSM's progress thresholds, in units of libcvc's default frame's
+    // (carrot_params::progress_scale: nav scale / 0.05). 1 keeps swarm.py's.
+    float carrot_progress_scale = 1.0f;
     // ARRIVAL (both default false = OFF, byte-identical). `stop_at_goal`: the drive holds each
     // agent's speed toward its goal to the speed from which it stops there (veh_params::stop_at),
     // so it comes to rest at the goal rather than meeting it at the speed the goal's pull leaves
@@ -447,11 +450,11 @@ public:
   // Add an agent and return its id. Its per-agent settings are the world's defaults: the scalar
   // vehicle (a per-agent column gets the scalar), no override, no intent path. With a plant set,
   // the plant adds its vehicle (vehicle_plant::add_vehicle, `vehicle`) at rest at the start, so
-  // `speed` is not used, and the agent reads its pose and limits back from it. Throws
+  // `speed` is not used, and the agent reads its pose and limits back from it. While nav_stats is
+  // armed the agent joins its episode from here (nav_stats_collector::add_agent). Throws
   // std::logic_error with a plant that cannot take vehicles at run time
-  // (vehicle_plant::resizable) or while nav_stats is armed (its episode counts the agents it
-  // began with), and std::invalid_argument for a plane out of range or a start or goal that is
-  // not finite; on a throw nothing has changed.
+  // (vehicle_plant::resizable), and std::invalid_argument for a plane out of range or a start or
+  // goal that is not finite; on a throw nothing has changed.
   std::uint64_t add_agent(const agent_spec &a);
   // Remove the agent with this id; false if there is none. A plant removes its vehicle. When no
   // other agent is in its belief plane and there is more than one, the plane goes too
@@ -601,6 +604,7 @@ public:
     cfg_.veh = c.veh; // all veh_params scalars are step-fresh (drive.h)
     refresh_columns(); // the per-agent columns are the world's own, wherever c's pointed
     cfg_.reach_tol = c.reach_tol;
+    cfg_.carrot_progress_scale = c.carrot_progress_scale;
     cfg_.sense_every = c.sense_every;
     cfg_.freeze_sense = c.freeze_sense;
     cfg_.l_occ = c.l_occ;
@@ -861,7 +865,7 @@ public:
   // Finish + return the base episode record (throws if not armed). Owner-thread
   // only — never call while a sim-thread worker is stepping.
   episode_nav_stats nav_stats() const;
-  bool nav_stats_armed() const { return static_cast<bool>(stats_); }
+  bool nav_stats_armed() const { return static_cast<bool>(stats_.v); }
   // The CoPH ledger's terms of each agent for the next step(), one per agent by index
   // (cvc/nav/coph_driver.h feeds them from apply(); D11 of docs/roadmap/NAV-COPH-ROADMAP.md). That
   // step folds them into the armed nav_stats as nav_samplers::coph; an agent past the end of
@@ -869,7 +873,47 @@ public:
   // untouched.
   void feed_coph(std::span<const coph_sample> samples);
 
+  // ── replay (OW7j, docs/roadmap/ARIADNE_WORLDS.md) ──
+  // The world's whole state, kept in memory: what its steps read and write (the agents and their
+  // columns, the belief planes and fields, the plant's columns, the yielding, the drive's
+  // telemetry, the step count). restore_state(s) puts it back on a world made the same way: the
+  // same config, the same agents added and removed in the same order, and set up alike. What ties
+  // a world to its host stays this world's: its thread pool, plant, external force, intent channel,
+  // step profile and what publish() last wrote. A world restored so steps on as the saved one did,
+  // bit for bit. Neither works while nav_stats is armed (std::logic_error): its record is not
+  // saved. Owner-thread only, between steps.
+  class saved_state {
+  public:
+    saved_state() = default;
+    explicit operator bool() const { return static_cast<bool>(w_); }
+    long step_count() const;
+    int size() const;
+
+  private:
+    friend class sim_world;
+    std::shared_ptr<const sim_world> w_;
+  };
+  saved_state save_state() const;
+  void restore_state(const saved_state &s);
+
+  sim_world(sim_world &&) = default;
+  sim_world &operator=(sim_world &&) = default;
+
 private:
+  // save_state's copy and restore_state's assignment: every member but the ones kept_on_copy
+  // wraps, which are this world's own (restore_state puts the host's wiring back itself).
+  sim_world(const sim_world &) = default;
+  sim_world &operator=(const sim_world &) = default;
+  // A member that is not state: a copy starts empty and an assignment leaves it as it was.
+  template <class T> struct kept_on_copy {
+    T v{};
+    kept_on_copy() = default;
+    kept_on_copy(const kept_on_copy &) {}
+    kept_on_copy &operator=(const kept_on_copy &) { return *this; }
+    kept_on_copy(kept_on_copy &&) noexcept = default;
+    kept_on_copy &operator=(kept_on_copy &&) noexcept = default;
+  };
+
   // step()'s yielding pass (set_yield).
   void yield_tick(const field_stack &fs, int num_threads);
 
@@ -878,7 +922,7 @@ private:
   long gstep_ = 0;
   int field_ver_ = 0;
   cvc::thread_pool *pool_ = nullptr; // borrowed executor for step() (may be null)
-  sense_scratch sense_scratch_;      // step()'s sense buffers, kept from tick to tick
+  kept_on_copy<sense_scratch> sense_scratch_; // step()'s sense buffers, kept from tick to tick
   ext_force ext_{};                  // optional external force channel (null sample = off)
 
   coef_mlp model_; // policy 0
@@ -983,7 +1027,7 @@ private:
 
   // Opt-in base nav_stats collector + its per-tick scratch (members = no per-step
   // allocation). null stats_ = disarmed. See begin_nav_stats / the fold in step().
-  std::unique_ptr<nav_stats_collector> stats_;
+  kept_on_copy<std::unique_ptr<nav_stats_collector>> stats_;
   std::vector<float> st_pos_, st_head_, st_spd_, st_clr_;
   std::vector<int> st_mode_;
   std::vector<std::uint8_t> st_reached_;

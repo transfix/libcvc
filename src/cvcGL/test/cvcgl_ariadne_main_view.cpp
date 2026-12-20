@@ -12,6 +12,7 @@
 //   - giving the main view back draws the document's own main view again;
 //   - closing the application in front lets the main view go.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cmath>
@@ -156,7 +157,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : 0;
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_main_view";
+  const cvc_test::TempPath dir("cvcgl_ariadne_main_view");
   fs::create_directories(dir);
   std::ofstream(dir / "shell.ari") << kShellDoc;
   std::ofstream(dir / "a.ari") << app_doc("Red", "0.8, 0.1, 0.1");

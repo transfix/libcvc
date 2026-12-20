@@ -77,7 +77,7 @@ f2d_molecule make_f2d(const molecule &m, const f2d_points &pts, const f2d_params
   }
 
   // Each atom's chain: the molecule's, or as TexMol's PQR reader numbered them.
-  std::vector<char> chains(m.atoms.size(), 'A');
+  std::vector<std::string> chains(m.atoms.size());
   {
     char next = 'A';
     int last_seq = 0;
@@ -88,7 +88,7 @@ f2d_molecule make_f2d(const molecule &m, const f2d_points &pts, const f2d_params
         ++next;
       first = false;
       last_seq = a.residue_seq;
-      chains[i] = a.chain != ' ' ? a.chain : next;
+      chains[i] = !a.chain.empty() ? a.chain : std::string(1, next);
     }
   }
 
@@ -139,7 +139,7 @@ f2d_molecule make_f2d(const molecule &m, const f2d_points &pts, const f2d_params
       a.serial = static_cast<int>(m.atoms.size() + s) + 1;
       a.name = "O";
       a.residue = "HOH";
-      a.chain = '9';
+      a.chain = "9";
       a.residue_seq = residue;
       a.x = skin[s]->x;
       a.y = skin[s]->y;

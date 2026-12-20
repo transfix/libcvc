@@ -14,6 +14,8 @@
 // runs sandboxed documents in their own process):
 //   - its init: and on_tick: run there, and nothing of it runs in the shell's process;
 //   - every SH12 refusal holds out of process with the same text as in process;
+//   - a load:'s read-write link to a read-only settings hole writes nothing of the shell's, out
+//     of process as in (SH12);
 //   - a granted verb works, and a withdrawn one refuses at its next call; has? follows at once;
 //   - a granted data-load is checked as in process (#1758's URI and format checks, same text);
 //   - each quantity of the call gate refuses its excess;
@@ -21,7 +23,14 @@
 //   - a busy loop leaves the shell's frame time unchanged and posts the notice;
 //   - init:'s windows are held as starting, then shown;
 //   - 4.3's differences: a call where its program cannot park says it needs the shell; Quit kills
-//     its spawned children with it.
+//     its spawned children with it;
+//   - 5.4 a nested load:'s links behave the same out of process as in: its module reads through
+//     them, the shell's writes to their targets reach it, and writes through them land where they
+//     land in process, with nothing refused;
+//   - SH17d-5 its rasters are painted there and shown here, at the token they have in process;
+//   - SH17d-7c its streams are the shell's, opened at its calls: fed and drawn here, read by
+//     stream-info there, with nothing of them in its state; bounded; closed when its process stops
+//     or it quits (in process too, where they keep their descriptors).
 
 #include "temp_path.h"
 
@@ -31,18 +40,29 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
-#include <cvc/ariadne/data.h>  // DataStore: what a granted data-load bound
-#include <cvc/ariadne/files.h> // picked_files: a picked file's handle
+#include <cvc/ariadne/data.h>         // DataStore: what a granted data-load bound
+#include <cvc/ariadne/doc_coverage.h> // ACV-5: its process's own shard
+#include <cvc/ariadne/files.h>        // picked_files: a picked file's handle
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_calls.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/ariadne/sandbox_replica.h>
+#include <cvc/ariadne/stream/raster.h>
+#include <cvc/ariadne/stream/stream.h>
+#include <cvc/ariadne/stream/stream_channel.h>
+#include <cvc/ariadne/stream/stream_registry.h>
+#include <cvc/ariadne/stream/synthetic_source.h> // SH17d-7c a camera's frames, without a camera
+#include <cvc/ariadne/stream_intrinsics.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/builtins.h> // register_fn: test-stream-feed
+#include <cvc/state/state_exec/coverage_file.h>
+#include <cvc/state/state_exec/intrinsics.h> // intrinsics_context, document_scope
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -50,6 +70,7 @@
 #include <optional>
 #include <regex>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -253,6 +274,30 @@ struct Shell {
   }
 };
 
+// SH17d-7c the camera's synthetic path (stream-capture-camera synthetic: #t) without cvcGL: a host
+// verb an application may be granted, which starts a producer here for a stream its document holds.
+void register_feed_verb(cvc::app &app) {
+  namespace sx = cvc::ariadne::stream;
+  ca::register_action_intrinsics(
+      app, "test.stream-feed",
+      [](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+        se::document_scope *doc = ictx.document;
+        se::builtins::register_fn(
+            env, "test-stream-feed", [doc](std::span<const se::value_t> args) -> se::value_t {
+              const auto *token = args.empty() ? nullptr : std::get_if<std::string>(&args[0].v);
+              sx::stream *s = token ? ca::document_stream(doc, *token) : nullptr;
+              if (!s)
+                return se::value_t(false);
+              s->start_producer(
+                  std::make_unique<sx::synthetic_source>(s->format().w, s->format().h, 30.0), 30.0);
+              return se::value_t(true);
+            });
+      });
+}
+
+const std::vector<std::string> kStreamVerbs = {"stream-open", "stream-info", "stream-close",
+                                               "test-stream-feed"};
+
 struct Programs : ::testing::Test {
   fs::path dir;
   void SetUp() override {
@@ -291,6 +336,48 @@ TEST_F(Programs, ItsProgramsRunInItsProcess) {
   EXPECT_EQ(pid >> ca::kSandboxPidShift, s.process()->slot()) << "a pid from its own range";
   // A failure is reported as in process.
   EXPECT_TRUE(contains(s.run("(raise (ValueError \"no\"))"), "failed: ValueError: no"));
+}
+
+// ACV-5: with CVC_ARI_COVERAGE set, the application's process writes a shard of its own as it
+// ends, its programs counted there (the shell counts none of them) where the shell says they are
+// written: its on_tick: resident in apps/boxed.ari, started and parked on its channel.
+TEST_F(Programs, ItsProcessWritesItsOwnCoverageShard) {
+  const fs::path shards = dir / "shards";
+  ca::set_coverage_env(shards.string());
+  {
+    Shell s(dir, true);
+    s.load();
+    ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+    ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }));
+  } // the shell closes it; its process ends, then the shell's app goes
+  ca::set_coverage_env(std::string());
+  // Its process writes its shard as it exits, which may be a moment after the shell has gone.
+  se::coverage_sum sum;
+  const auto end = std::chrono::steady_clock::now() + 20s;
+  for (;;) {
+    sum = se::coverage_sum{};
+    std::vector<std::string> errors;
+    for (const se::coverage_file &f : se::read_shards(shards.string(), &errors))
+      sum.add(f);
+    bool child = false;
+    for (const auto &[host, n] : sum.hosts())
+      child = child || host.rfind("ari-sandbox", 0) == 0;
+    if (child || std::chrono::steady_clock::now() > end)
+      break;
+    std::this_thread::sleep_for(50ms);
+  }
+  std::string hosts;
+  for (const auto &[host, n] : sum.hosts())
+    hosts += host + " ";
+  ASSERT_GE(sum.shards(), 2u) << "the shell's and its process's: " << hosts;
+  std::uint64_t runs = 0, parked = 0;
+  for (const auto &[k, c] : sum.get("runtime"))
+    if (k.kind == "program" && contains(k.file, "apps/boxed.ari")) {
+      runs += c.count("runs") ? c.at("runs") : 0;
+      parked += c.count("parked") ? c.at("parked") : 0;
+    }
+  EXPECT_GE(runs, 2u) << "its init: and its on_tick: ran in its process: " << hosts;
+  EXPECT_GE(parked, 1u) << "its on_tick: waits on its channel between ticks";
 }
 
 // Every SH12 refusal holds out of process, with the same text (rule 1). Each program runs in the
@@ -344,6 +431,73 @@ TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
     EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false]"))
         << "a refusal: " << in[i];
   }
+}
+
+// ariadne_sandbox_test's ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget, out of process: a load:
+// inside the application links what it loads read-write to its read-only settings hole. The writes
+// its process makes through the link are refused where they land, the seed of a widget bound below
+// the link (which the shell draws, from its copy) is refused as in process, and the shell's setting
+// is as it was.
+TEST_F(Programs, ALinkThroughAReadOnlyHoleDoesNotWriteItsTargetOutOfProcess) {
+  const char *const shell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+shares:
+  settings:
+    theme: settings.theme
+state:
+  settings.theme: light
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+    grants: [access.settings.read]
+)";
+  write_doc(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+root:
+  - checkbox: mine
+    bind: own.flag
+    def: true
+  - checkbox: theirs
+    bind: s.flag
+    def: true
+)");
+  Shell s(dir, true);
+  cvc::state &tree = cvc::state::instance(s.app);
+  tree("ui.shell.apps.boxed.grants").value("access.settings.read");
+  s.load(shell);
+  const char *const boxed = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [{name: access.settings.read, optional: true}]
+state: { mine: m }
+root:
+  - load: ./inner.ari
+    as: inner
+    link:
+      s: { to: host.settings.theme, mode: rw }
+      own: mine
+)";
+  ASSERT_TRUE(s.open(boxed)) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.process()) << "in a process of its own";
+  const std::string hole = s.sub + ".host.settings.theme";
+  ASSERT_TRUE(s.pump_until([&] {
+    cvc::state *l = tree.findDescendant(s.sub + ".includes.inner.s");
+    cvc::state *h = tree.findDescendant(hole);
+    return l && l->isLink() && h && h->isLink() && val(s.app, s.sub + ".mine.flag") == "1";
+  })) << "the hole, the load:'s links, and its widgets drawn";
+  const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+  ASSERT_TRUE(r);
+  const std::uint64_t refused0 = r->stats().refused;
+  std::uint64_t writes = 0;
+  for (const std::string program :
+       {"(state-set \"includes.inner.s\" \"dark\")", "(state-set \"includes.inner.s.x\" \"1\")"}) {
+    EXPECT_EQ(s.run(program), "") << program << ": taken in its process";
+    ++writes;
+    EXPECT_TRUE(s.pump_until([&] { return r->stats().refused >= refused0 + writes; }, 30000))
+        << program << ": refused " << r->stats().refused - refused0;
+  }
+  EXPECT_EQ(val(s.app, "ui.shell.settings.theme"), "light") << "the shell's setting is as it was";
+  EXPECT_EQ(tree.findDescendant("ui.shell.settings.theme.x"), nullptr) << "nothing below it";
+  EXPECT_EQ(tree.findDescendant("ui.shell.settings.theme.flag"), nullptr) << "nor its seed";
+  EXPECT_EQ(s.run("(state-set \"includes.inner.own\" \"x\")"), "");
+  EXPECT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".mine") == "x"; }, 30000))
+      << "the read-write link to its own key writes it: " << r->stats().last_refusal;
 }
 
 // A granted verb works; a grant withdrawn while a program runs refuses at its next call, with
@@ -422,6 +576,58 @@ TEST_F(Programs, AGrantedDataLoadIsCheckedOutOfProcessAsInProcess) {
 }
 
 // 4.5 the call gate's checks, each refusing its excess.
+// SH17d-5 its raster is painted in its process, not by calls, and shown here: the shell's registry
+// has it at the token it has in process, with the pixels it painted, and the shell's copy of the
+// application holds nothing of it (a raster the shell painted keeps its frames at its token), with
+// nothing refused. A mirror refuses there. Closed, it goes here too.
+TEST_F(Programs, ARasterIsPaintedInItsProcessAndShownHere) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, true);
+  ca::register_stream_intrinsics(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.process());
+  const std::string token = s.sub + ".streams.board";
+  EXPECT_EQ(s.run("(let ((r (raster-open (dict \"id\" \"board\" \"w\" 64 \"h\" 32))))"
+                  " (raster-fill r (list 0 0 64 32) (list 255 0 0 255))"
+                  " (raster-fill r (list 8 4 2 2) (list 0 0 255 255)) (raster-publish r)"
+                  " (state-set \"token\" (get-attr r \"token\"))"
+                  " (state-set \"mirror\" (get-attr (raster-open (dict \"id\" \"m\" \"w\" 4"
+                  " \"h\" 4 \"mirror\" \"out\")) \"error\")))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".token") == token; }))
+      << val(s.app, s.sub + ".token");
+  EXPECT_TRUE(contains(val(s.app, s.sub + ".mirror"), "keeps no mirror"))
+      << val(s.app, s.sub + ".mirror");
+  sx::stream_channel *ch = nullptr;
+  ASSERT_TRUE(s.pump_until(
+      [&] { return (ch = sx::stream_registry::for_app(s.app).lookup(token)) != nullptr; }));
+  EXPECT_EQ(ch->format().codec, sx::kRasterCodec);
+  std::shared_ptr<sx::subscription> sub = ch->subscribe(sx::deliver_mode::ring, 8);
+  ASSERT_NE(sub, nullptr);
+  sx::raster_canvas c;
+  ASSERT_TRUE(s.pump_until([&] {
+    sx::frame_ptr f;
+    while (sub->try_pop(f)) {
+      sx::raster_frame_view v;
+      if (sx::decode_raster_frame(f->data, f->size, v))
+        c.apply(v);
+    }
+    return c.synced() && c.image().width() == 64;
+  })) << "a key frame of its picture, for a subscriber that joins";
+  const std::uint8_t *px = c.image().data();
+  EXPECT_EQ(px[0], 255);
+  EXPECT_EQ(px[(4 * 64 + 8) * 4 + 2], 255) << "the blue square it painted";
+  const std::vector<std::string> kids = cvc::state::instance(s.app)(s.sub).childNames();
+  EXPECT_EQ(std::count(kids.begin(), kids.end(), "streams"), 0) << "not painted by the shell";
+  const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+  EXPECT_EQ(s.run("(raster-close \"" + token + "\")"), "");
+  EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }));
+  EXPECT_EQ(s.status(), "open");
+}
+
 TEST(SandboxCallGate, EachQuantityRefusesItsExcess) {
   ca::ScopePrincipal who;
   who.principal = "file:/tmp/apps";
@@ -589,10 +795,18 @@ root:
       - text: slow
 )");
   cvc::state::instance(s.app)("ui.shell.apps.boxed.uri").value(p.generic_string());
+  // Its window, whatever its badge adds to the title ("not isolated" where the OS does not confine
+  // its process, 4.7).
+  const auto shown = [&] {
+    for (const std::string &t : s.be.windows)
+      if (t.starts_with("Slow window"))
+        return true;
+    return false;
+  };
   bool held = false;
   ASSERT_TRUE(s.pump_until([&] {
     if (s.process() && s.status() == "starting" && !val(s.app, s.sub + ".ran").size()) {
-      held = held || !s.be.windows.count("Slow window");
+      held = held || !shown();
       s.be.windows.clear();
     }
     return val(s.app, s.sub + ".ran") == "1" && s.status() == "open";
@@ -600,7 +814,7 @@ root:
       << ": " << s.error();
   EXPECT_TRUE(held) << "its window waited while its init: ran";
   s.be.windows.clear();
-  ASSERT_TRUE(s.pump_until([&] { return s.be.windows.count("Slow window") != 0; }));
+  ASSERT_TRUE(s.pump_until(shown));
 }
 
 // 4.3: where its program cannot park (a generator's body), a host verb says it needs the shell.
@@ -862,4 +1076,245 @@ root:
     return val(s.app, s.sub + ".a") == "2";
   })) << "the new functions: reached its process";
   EXPECT_EQ(s.process(), p) << "in the same process";
+}
+
+// 5.4 a nested load:'s links behave the same out of process as in. Its module reads through them
+// (a read-write one to a key, a read-only one to a subtree); the shell's write to a target reaches
+// its read; the application's writes through them land where they land in process (on the target
+// through the read-write one, on the link node's own value and children through the read-only
+// one); and nothing is refused. The same document runs in process and out, and what each run
+// sees, and what it leaves in the shell's tree, are compared.
+TEST_F(Programs, ANestedLoadsLinksBehaveTheSameOutOfProcess) {
+  const char *const nested = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { counter: 1, prefs: { color: red } }
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+  - load: ./inner.ari
+    as: inner
+    link:
+      count: counter
+      cfg: { to: prefs, mode: ro }
+)";
+  write_doc(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+on_tick: |
+  (state-set "seen" (state-get "count"))
+  (state-set "color" (state-get "cfg.color"))
+root:
+  - text: inner
+)");
+  const auto outcomes = [&](bool own) {
+    Shell s(dir, own);
+    s.load();
+    std::vector<std::string> out;
+    EXPECT_TRUE(s.open(nested)) << s.status() << ": " << s.error();
+    EXPECT_EQ(bool(s.process()), own);
+    const std::string in = s.sub + ".includes.inner";
+    const auto seen = [&](const std::string &v) {
+      return s.pump_until([&] { return val(s.app, in + ".seen") == v; }, 30000);
+    };
+    // What the shell has of it, when a step fails: its mounts' warnings and its keys.
+    const auto shown = [&] {
+      std::string out;
+      for (const ca::Runtime::MountState &m : s.rt().mounts())
+        for (const std::string &w : m.warnings)
+          out += "\n  warning (" + m.scope + "): " + w;
+      cvc::state::instance(s.app)(s.sub).traverse(
+          [&](std::string path) { out += "\n  " + path + " = " + val(s.app, path); });
+      return out;
+    };
+    // Its module reads through both links.
+    EXPECT_TRUE(seen("1")) << "seen=" << val(s.app, in + ".seen") << shown();
+    EXPECT_TRUE(s.pump_until([&] { return val(s.app, in + ".color") == "red"; }, 30000));
+    // The shell writes a target (as a widget bound to it would): the read follows.
+    cvc::state::instance(s.app)(s.sub + ".counter").value("7");
+    EXPECT_TRUE(seen("7")) << "seen=" << val(s.app, in + ".seen");
+    // The application writes through them.
+    out.push_back(s.run("(state-set \"includes.inner.count\" 8)"));
+    out.push_back(s.run("(state-set \"includes.inner.cfg.color\" \"blue\")"));
+    out.push_back(s.run("(state-set \"includes.inner.cfg\" \"mine\")"));
+    EXPECT_TRUE(seen("8")) << "seen=" << val(s.app, in + ".seen");
+    // What a program reads there, through them and not.
+    out.push_back(s.run("(raise (ValueError (json-encode (list (state-get \"includes.inner.count\")"
+                        " (state-get \"includes.inner.cfg.color\") (state-get \"counter\")"
+                        " (state-get \"prefs.color\") (state-get \"includes.inner.color\")))))"));
+    // What the shell's tree holds.
+    for (const std::string key :
+         {s.sub + ".counter", s.sub + ".prefs.color", in + ".cfg", in + ".cfg.color", in + ".seen"})
+      out.push_back(key.substr(s.sub.size()) + "=" + val(s.app, key));
+    cvc::state *count = cvc::state::instance(s.app).findDescendant(in + ".count");
+    out.push_back(count && count->isLink() ? count->linkTarget().substr(s.sub.size()) : "no link");
+    if (own) {
+      const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+      EXPECT_TRUE(r);
+      if (r) {
+        EXPECT_EQ(r->links().size(), 2u);
+        EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+      }
+    }
+    EXPECT_FALSE(posted(s.app, "refused")) << "nothing was refused";
+    return out;
+  };
+  const std::vector<std::string> in = outcomes(false), out = outcomes(true);
+  ASSERT_EQ(in.size(), out.size());
+  for (std::size_t i = 0; i < in.size(); ++i)
+    EXPECT_EQ(in[i], out[i]) << i;
+  // And each is what the tree does in process.
+  ASSERT_EQ(in.size(), 10u);
+  EXPECT_EQ(in[0], "");
+  EXPECT_EQ(in[1], "");
+  EXPECT_EQ(in[2], "");
+  EXPECT_TRUE(contains(in[3], "[\"8\",\"red\",\"8\",\"red\",\"red\"]")) << in[3];
+  EXPECT_EQ(in[4], ".counter=8");
+  EXPECT_EQ(in[5], ".prefs.color=red");
+  EXPECT_EQ(in[6], ".includes.inner.cfg=mine") << "the read-only link's own value";
+  EXPECT_EQ(in[7], ".includes.inner.cfg.color=blue") << "its own child";
+  EXPECT_EQ(in[8], ".includes.inner.seen=8");
+  EXPECT_EQ(in[9], ".counter");
+}
+
+// ── SH17d-7c its streams ─────────────────────────────────────────────────────────────────────────
+
+// A stream it opens is the shell's, opened at its call: a producer here feeds it (as a camera's
+// would), a consumer here draws it, and stream-info from its process says so. It keeps no
+// descriptor: nothing of it is in the shell's copy of the application or crosses into its process's
+// tree, and the replica refused nothing. Closed from there, it goes here.
+TEST_F(Programs, ItsStreamsAreTheShellsAndNothingOfThemCrossesIntoItsTree) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, true, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  register_feed_verb(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.process());
+  const std::string token = s.sub + ".streams.cam";
+  const std::string open_and_feed =
+      "(let ((h (stream-open (dict \"id\" \"cam\" \"w\" 64 \"h\" 32))))"
+      " (state-set \"token\" (get-attr h \"token\"))"
+      " (state-set \"fed\" (if (test-stream-feed (get-attr h \"token\")) \"yes\" \"no\")))";
+  EXPECT_EQ(s.run(open_and_feed), "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".token") == token; }))
+      << val(s.app, s.sub + ".token");
+  EXPECT_EQ(val(s.app, s.sub + ".fed"), "yes");
+  sx::stream_channel *ch = sx::stream_registry::for_app(s.app).lookup(token);
+  ASSERT_NE(ch, nullptr) << "the shell's";
+  // At the depth its pool was sized for (stream-open's subscriber_depth, 3).
+  std::shared_ptr<sx::subscription> sub = ch->subscribe(sx::deliver_mode::ring, 3);
+  ASSERT_NE(sub, nullptr);
+  sx::frame_ptr f;
+  ASSERT_TRUE(s.pump_until([&] { return sub->try_pop(f); })) << "its frames, drawn here";
+  EXPECT_EQ(f->size, 64u * 32u * 4u);
+  const std::string info = "(let ((i (stream-info \"" + token + "\")))" +
+                           " (state-set \"live\" (if (get-attr i \"live\") \"yes\" \"no\"))"
+                           " (state-set \"published\" (get-attr i \"published\"))"
+                           " (state-set \"seen\" (if (state-exists \"streams.cam\") \"yes\""
+                           " \"no\")))";
+  EXPECT_EQ(s.run(info), "");
+  ASSERT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".live") == "yes"; }))
+      << val(s.app, s.sub + ".live");
+  EXPECT_GT(std::atoi(val(s.app, s.sub + ".published").c_str()), 0);
+  EXPECT_EQ(val(s.app, s.sub + ".seen"), "no") << "nothing of it in its process's tree";
+  const std::vector<std::string> kids = cvc::state::instance(s.app)(s.sub).childNames();
+  EXPECT_EQ(std::count(kids.begin(), kids.end(), "streams"), 0) << "nor in the shell's copy";
+  const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+  EXPECT_EQ(s.run("(stream-close \"" + token + "\")"), "");
+  EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }));
+}
+
+// Its streams go with its process: when it stops on its own, their producers stop and they close
+// here, and the shell holds none for it.
+TEST_F(Programs, ItsStreamsCloseWhenItsProcessStops) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, true, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  register_feed_verb(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  const std::string token = s.sub + ".streams.cam";
+  EXPECT_EQ(s.run("(test-stream-feed (get-attr (stream-open (dict \"id\" \"cam\" \"w\" 16 \"h\""
+                  " 16)) \"token\"))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return sx::stream_registry::for_app(s.app).lookup(token); }));
+  ASSERT_TRUE(s.process()->send(se::make_dict({{"k", se::value_t(std::string("test.crash"))}})));
+  ASSERT_TRUE(s.pump_until([&] { return s.status() == "stopped"; })) << s.status();
+  EXPECT_EQ(sx::stream_registry::for_app(s.app).lookup(token), nullptr);
+  EXPECT_TRUE(ca::scope_streams(&s.rt().document_scope(), s.sub).empty());
+}
+
+// ... and when it quits, which ends its process.
+TEST_F(Programs, ItsStreamsCloseWhenItQuits) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, true, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  register_feed_verb(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  const auto p = s.process();
+  ASSERT_TRUE(p);
+  const std::string token = s.sub + ".streams.cam";
+  EXPECT_EQ(s.run("(test-stream-feed (get-attr (stream-open (dict \"id\" \"cam\" \"w\" 16 \"h\""
+                  " 16)) \"token\"))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return sx::stream_registry::for_app(s.app).lookup(token); }));
+  s.click_menu("Quit Boxed");
+  EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }));
+  EXPECT_TRUE(ca::scope_streams(&s.rt().document_scope(), s.sub).empty());
+  EXPECT_TRUE(s.pump_until([&] { return p->state() == ca::SandboxState::stopped; }, 30000));
+}
+
+// What it opens is bounded as its rasters are: a picture within the sandbox's caps, at most
+// kSandboxStreamsMax open at once, and their frames within kSandboxStreamBytes. Each refusal says
+// why, and what it opened stays.
+TEST_F(Programs, WhatItOpensIsBounded) {
+  Shell s(dir, true, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  const auto open = [&](const std::string &id, const std::string &opts) {
+    const std::string key = "e_" + id;
+    const std::string how = s.run("(let ((h (stream-open (dict \"id\" \"" + id + "\" " + opts +
+                                  "))))" + " (state-set \"" + key +
+                                  "\" (if (get-attr h \"ok\") \"ok\" (get-attr h \"error\"))))");
+    if (!how.empty())
+      return how;
+    s.pump_until([&] { return !val(s.app, s.sub + "." + key).empty(); });
+    return val(s.app, s.sub + "." + key);
+  };
+  const std::string wide = open("wide", "\"w\" 9000 \"h\" 10");
+  EXPECT_TRUE(contains(wide, "a 9000 x 10 stream is past the 8192 a side")) << wide;
+  // 4096 x 4096 RGBA is 64 MiB a frame; two subscribers' rings and the producer's are 10 frames.
+  const std::string deep = open("deep", "\"w\" 4096 \"h\" 4096 \"expected_subscribers\" 2");
+  EXPECT_TRUE(contains(deep, "would hold 640 MiB of frames, past the 512 MiB")) << deep;
+  for (std::size_t i = 0; i < ca::kSandboxStreamsMax; ++i)
+    EXPECT_EQ(open("s" + std::to_string(i), "\"w\" 16 \"h\" 16"), "ok") << i;
+  const std::string more = open("more", "\"w\" 16 \"h\" 16");
+  EXPECT_TRUE(contains(more, "has 32 streams open, the most one in its own process may")) << more;
+  EXPECT_EQ(ca::scope_streams(&s.rt().document_scope(), s.sub).size(), ca::kSandboxStreamsMax);
+}
+
+// In the shell's process (its own process off) its scope is no process's: its stream keeps its
+// descriptor in its state as before, and is not bounded so; it goes when it quits, its descriptor
+// saying so.
+TEST_F(Programs, InProcessItsStreamsKeepTheirDescriptorAndGoWhenItQuits) {
+  namespace sx = cvc::ariadne::stream;
+  Shell s(dir, false, kStreamVerbs);
+  ca::register_stream_intrinsics(s.app);
+  register_feed_verb(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+  EXPECT_FALSE(s.process());
+  const std::string token = s.sub + ".streams.cam";
+  EXPECT_EQ(s.run("(test-stream-feed (get-attr (stream-open (dict \"id\" \"cam\" \"w\" 9000"
+                  " \"h\" 10)) \"token\"))"),
+            "");
+  ASSERT_TRUE(s.pump_until([&] { return sx::stream_registry::for_app(s.app).lookup(token); }));
+  EXPECT_EQ(val(s.app, token), "live") << "its descriptor";
+  s.click_menu("Quit Boxed");
+  EXPECT_TRUE(s.pump_until([&] { return !sx::stream_registry::for_app(s.app).lookup(token); }))
+      << "closed when it quit";
+  EXPECT_EQ(val(s.app, token), "closed");
 }

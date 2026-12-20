@@ -143,6 +143,7 @@ struct WorldJob {
   bool has_spec = false;
   world::world_spec spec;
   world::world_digest_result digest;
+  bool fetched = false; // a theme's packages came first: the spec names its assets now
 };
 
 struct WorldInstall;
@@ -1015,6 +1016,8 @@ void swap_world(WorldRT &rt) {
   put_underside(rt, rt.w.get());
   if (in.job->has_spec) // the world shown by its identity: world.spec, world.id, world.digest
     rt.identity.shown(*rt.app, rt.k, in.job->spec, in.job->digest);
+  if (in.job->fetched) // the keys ask for this world now that the theme's assets are here
+    rt.sig = rt.identity.request_of(ari::read_generated_world_params(*rt.app, rt.k, rt.base));
   if (rt.publishes) { // the world shown is the node's dataset: its physics, its grid,
     // generated_world(id). The task wrote a rebuild's bundle; the first world's is written here.
     std::vector<std::string> why;
@@ -1141,7 +1144,8 @@ bool put_world_step(WorldRT &rt, double budget_ms) {
 
 // The job's world as its bundle (world::generated_world_bundle), its ground the job's texture when
 // that is the bundle's ground (the material colours at world::world_ground_size_for the world),
-// else painted for it: the same bundle whoever writes it.
+// else painted for it: the same bundle whoever writes it. Its manifest names the world by its
+// spec, id and digest when the job has them.
 world::city_bundle_files generated_world_bundle_of(cvc::app &app, const WorldJob &job, int size) {
   world::world_ground ground;
   if (job.color == int(world::surface_color::material) &&
@@ -1150,8 +1154,9 @@ world::city_bundle_files generated_world_bundle_of(cvc::app &app, const WorldJob
     ground.width = ground.height = size;
     ground.rgb = job.texture;
   }
-  return world::generated_world_bundle(app, *job.world, CVC_VERSION_STRING,
-                                       ground.empty() ? nullptr : &ground);
+  const world::world_ground *g = ground.empty() ? nullptr : &ground;
+  return job.has_spec ? world::generated_world_bundle(app, *job.world, job.spec, job.digest, g)
+                      : world::generated_world_bundle(app, *job.world, CVC_VERSION_STRING, g);
 }
 
 // A WorldJob as a sliced task: a rebuild steps a world_builder, paints the new world's texture,
@@ -1162,18 +1167,21 @@ world::city_bundle_files generated_world_bundle_of(cvc::app &app, const WorldJob
 // phase.
 class WorldTask : public cvc::sliced_job {
 public:
+  // `terrain`: the relief's generator for a node in a process of its own (SH17d-6f: its DEM read
+  // there, as the builder steps on the pool), empty for the app's; it reads `file`, which the task
+  // keeps until the world is made.
   WorldTask(cvc::app &app, std::shared_ptr<WorldJob> job, const world::generated_world_params &p,
             const world::building_library *library, std::shared_ptr<ari::ResolvedFile> file,
-            int texture_size)
+            int texture_size, world::terrain_generator terrain)
       : _app(&app), _job(std::move(job)), _file(std::move(file)), _size(texture_size), _params(p),
-        _library(library) {
+        _library(library), _terrain(std::move(terrain)) {
     // A themed world's packages that are not installed are fetched first (a browser has none),
     // then the builder starts with them in the catalog.
     world::world_theme theme;
     if (_job->rebuild && !p.theme.empty() && world::find_world_theme(app, p.theme, theme))
       _fetch = std::make_unique<ari::model_package_fetch>(app, theme);
     if (_job->rebuild && !_fetch)
-      _builder = std::make_unique<world::world_builder>(app, p, library);
+      _builder = std::make_unique<world::world_builder>(app, p, library, _terrain);
     _bundled = !_job->rebuild;
   }
 
@@ -1188,7 +1196,17 @@ public:
         for (const std::string &e : _fetch->errors())
           _job->model_errors.push_back(e);
         _fetch.reset();
-        _builder = std::make_unique<world::world_builder>(*_app, _params, _library);
+        // The theme's assets now in the catalog are the world's inputs (F8): its spec names them.
+        if (_job->has_spec) {
+          for (auto it = _job->spec.inputs.begin(); it != _job->spec.inputs.end();)
+            it = it->first.rfind(world::world_input_theme_asset, 0) == 0
+                     ? _job->spec.inputs.erase(it)
+                     : std::next(it);
+          for (auto &[name, in] : world::theme_asset_inputs(*_app, _params.theme))
+            _job->spec.inputs[name] = std::move(in);
+          _job->fetched = true;
+        }
+        _builder = std::make_unique<world::world_builder>(*_app, _params, _library, _terrain);
         return done();
       }
       if (_builder) {
@@ -1198,6 +1216,7 @@ public:
           _job->world = std::make_shared<world::generated_world>(_builder->take());
           _builder.reset();
           _file.reset(); // a fetched DEM's temp file is read
+          _terrain = {}; // and so is the relief's, which holds it too
           set("digest", kBuildShare);
           _job->digest = world::world_digest(*_job->world); // its identity's proof, off the frame
         }
@@ -1286,6 +1305,7 @@ private:
   bool _bundled = true, _painted = false;
   world::generated_world_params _params;
   const world::building_library *_library = nullptr;
+  world::terrain_generator _terrain;
   std::unique_ptr<ari::model_package_fetch> _fetch; // a themed rebuild's packages, first
   std::unique_ptr<world::world_builder> _builder;
   std::unique_ptr<world::surface_painter> _painter;
@@ -1324,9 +1344,11 @@ void launch_world_job(WorldRT &rt, bool rebuild, const ari::GeneratedWorldPoll *
   auto file = std::make_shared<ari::ResolvedFile>();
   world::generated_world_params rp;
   const world::building_library *library = nullptr;
+  world::terrain_generator terrain;
   if (rebuild) {
     try { // its inputs found here and checked by their bytes, or it fails by name
       rp = rt.identity.made_from(*poll, job->spec, *file, &library);
+      terrain = rt.identity.terrain_for(job->spec, rp, file);
       job->has_spec = true;
     } catch (const std::exception &e) {
       job->error = e.what();
@@ -1339,9 +1361,11 @@ void launch_world_job(WorldRT &rt, bool rebuild, const ari::GeneratedWorldPoll *
   o.subject = std::string(rebuild ? "generate " : "paint ") + rt.k.request;
   o.owner = "generated_world:" + rt.k.request;
   std::string why;
-  rt.task = cvc::schedule_sliced_job(
-      a, std::make_shared<WorldTask>(a, job, rp, library, std::move(file), rt.texture_size), o,
-      &why);
+  rt.task =
+      cvc::schedule_sliced_job(a,
+                               std::make_shared<WorldTask>(a, job, rp, library, std::move(file),
+                                                           rt.texture_size, std::move(terrain)),
+                               o, &why);
   if (rt.task < 0) {
     job->error = "the job could not start: " + why;
     job->done.store(true, std::memory_order_release);
@@ -1530,6 +1554,9 @@ std::shared_ptr<GraphicsNode> realize_generated_world(SceneGraph &sg, const ari:
     auto first = std::make_shared<WorldJob>();
     first->world = rt->w;
     first->color = rt->color;
+    first->spec = rt->identity.spec(); // its bundle names it
+    first->digest = rt->identity.digest();
+    first->has_spec = !rt->identity.id().empty();
     first->texture = painter.take();
     first->texture_w = first->texture_h = rt->texture_size;
     first->water = painter.take_water();

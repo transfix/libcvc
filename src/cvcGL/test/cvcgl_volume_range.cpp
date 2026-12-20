@@ -453,6 +453,39 @@ void test_tf_change_leaves_the_image_alone() {
   check(img->GetMTime() > afterReload, "updateScalars marks the image data modified");
 }
 
+// opacity_per_voxel: VTK's scalar opacity unit distance is one voxel (the mean of its sides), as
+// volren and volslice apply an opacity; off (the default) it stays the legacy voxel diagonal / 100,
+// which tables tuned under it (the sea's, the clouds') keep. The key says what VTK uses.
+void test_opacity_unit_distance() {
+  cvc::app app;
+  SceneGraph sg(app);
+  // 8 samples over [0, 14] x [0, 7] x [0, 21]: sides 2, 1 and 3, a mean of 2, a diagonal of 14^0.5.
+  std::vector<float> f(static_cast<std::size_t>(N) * N * N, 1.0f);
+  f[0] = 0.0f;
+  cvc::volume v(app, reinterpret_cast<const unsigned char *>(f.data()), cvc::dimension(N, N, N),
+                cvc::Float, cvc::bounding_box(0, 0, 0, 14, 7, 21));
+  auto node = sg.addGraphics("unit", v);
+  auto *vn = dynamic_cast<VolumeNode *>(node.get());
+  assert(vn != nullptr);
+  auto *vol = vtkVolume::SafeDownCast(vn->prop());
+  assert(vol != nullptr);
+  const auto unit = [&] { return vol->GetProperty()->GetScalarOpacityUnitDistance(); };
+  check(!vn->getOpacityPerVoxel() && std::fabs(unit() - std::sqrt(14.0) / 100.0) < 1e-9,
+        "by default the unit is the legacy one, the voxel's diagonal / 100");
+  vn->setOpacityPerVoxel(true);
+  check(std::fabs(unit() - 2.0) < 1e-9, "opacity_per_voxel: one voxel, the mean of its sides");
+  check(std::fabs(vn->getScalarOpacityUnitDistance() - 2.0) < 1e-9 &&
+            std::fabs(state_double(*vn, "scalar_opacity_unit_distance") - 2.0) < 1e-9,
+        "the node and its scalar_opacity_unit_distance key say the same");
+  vn->setVolume(linear_volume(app, 0.0f, 1.0f)); // a box of [0, 1] over 8 samples
+  check(std::fabs(unit() - 1.0 / 7.0) < 1e-9, "a new volume's voxel sets it again");
+  vn->setScalarOpacityUnitDistance(0.5);
+  check(std::fabs(unit() - 0.5) < 1e-9, "a write to the key still reaches VTK");
+  vn->setOpacityPerVoxel(false);
+  check(std::fabs(unit() - std::sqrt(3.0) / 7.0 / 100.0) < 1e-9,
+        "opacity_per_voxel off goes back to the legacy unit");
+}
+
 } // namespace
 
 int main() {
@@ -466,6 +499,7 @@ int main() {
   test_foreign_tf_write_during_own_write();
   test_tf_change_leaves_the_image_alone();
   test_two_component_refresh();
+  test_opacity_unit_distance();
   if (g_failures != 0) {
     std::printf("cvcgl_volume_range: %d check(s) FAILED\n", g_failures);
     return 1;

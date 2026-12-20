@@ -8,8 +8,8 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
-// cvc::mol: molecules read from PDB, PQR and XYZR files, the base of the TexMol library ports
-// (docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2, M0).
+// cvc::mol: molecules read from PDB, PDBx/mmCIF, PQR and XYZR files, the base of the TexMol
+// library ports (docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2, M0).
 //
 //   cvc::mol::molecule m = cvc::mol::read_molecule(app, "1grl.pdb");
 //   for (const cvc::mol::atom &a : m.atoms)
@@ -32,10 +32,20 @@
 //   .pdb, .ent   Protein Data Bank, by its fixed columns (v3.3, and the older files whose columns
 //                73-80 hold the entry and a line number);
 //   .pdb1        a biological assembly the same way, its copies as MODELs (model 0 reads them all);
+//   .cif, .mmcif PDBx/mmCIF, the archive's own format and the only one of its largest entries: the
+//                _atom_site loop, by the author's names and numbers as a PDB file gives them, with
+//                the secondary structures of _struct_conf and _struct_sheet_range (read only);
 //   .pqr         PDB2PQR's: an ATOM line's fields by whitespace, charge and radius last;
 //   .xyzr        one atom a line: x y z radius;
 //   .pts         TexMol's points: their count, then x y z radius a line.
-// Each writes the format back too (write_molecule; write_pdb, write_pqr, write_xyzr).
+// Each but mmCIF writes the format back too (write_molecule; write_pdb, write_pqr, write_xyzr).
+//
+// Chains. `atom::chain` is the chain's whole name, empty for none. A PDB file names a chain by one
+// character; an mmCIF file's author chain (auth_asym_id) can be longer ("AA", "A1": an entry of
+// more than 62 chains has them, 8GLV 1,177). Everything that tells chains apart (the groups,
+// torsions, a view's trace, hidden chains and colours, structure_of) compares the whole names, so
+// every chain stays apart however many there are. Only write_pdb, whose column holds one
+// character, gives a longer name a stand-in.
 //
 // Everything here holds no state of its own: no statics, no globals.
 
@@ -99,7 +109,7 @@ struct atom {
   std::string name;    // without blanks: "CA"
   char alt_loc = ' ';  // the alternate location, ' ' for none
   std::string residue; // without blanks: "GLY"
-  char chain = ' ';
+  std::string chain;   // the chain's whole name ("A", an mmCIF author chain's "AA"); empty for none
   int residue_seq = 0;
   char insertion = ' '; // the residue's insertion code
   double x = 0.0, y = 0.0, z = 0.0;
@@ -111,13 +121,16 @@ struct atom {
   double radius = 0.0; // in Å
   double charge = 0.0;
   int table_row = -1; // its residue-atom table row, -1 when the table has none (or a PQR gave both)
+  // mmCIF's label_asym_id: the archive's own chain, one for each polymer, ligand or water of an
+  // author chain. Empty from the other formats.
+  std::string label_chain;
 };
 
 struct secondary_structure {
   enum class kind { helix, sheet, turn };
   kind type = kind::helix;
-  std::string id; // the helix's, sheet's or turn's identifier
-  char chain = ' ';
+  std::string id;    // the helix's, sheet's or turn's identifier
+  std::string chain; // as atom::chain
   int start_seq = 0;
   char start_insertion = ' ';
   int end_seq = 0;
@@ -127,15 +140,20 @@ struct secondary_structure {
   int sense = 0;       // a sheet: 0 its first strand, 1 parallel to the one before, -1 anti
 
   // Whether the residue `seq` (with its insertion code) of `chain` lies in the range.
-  bool contains(char chain, int seq, char insertion = ' ') const;
+  bool contains(const std::string &chain, int seq, char insertion = ' ') const;
 };
+
+// A chain as a person reads it: its name, '_' for none.
+inline std::string chain_label(const std::string &chain) { return chain.empty() ? "_" : chain; }
 
 struct molecule {
   std::string id;    // the entry's id (HEADER's columns 63-66), when the file has one
   std::string title; // TITLE, its continuation lines joined
   std::vector<atom> atoms;
   std::vector<secondary_structure> structures;
-  int models = 0; // how many MODEL records the file had (whether read or not), 0 when none
+  // How many MODEL records the file had (whether read or not), 0 when none. An mmCIF file's models
+  // (pdbx_PDB_model_num) when it has more than one, else 0, as a PDB file of one model has none.
+  int models = 0;
 
   bool empty() const { return atoms.empty(); }
   // The atoms' bounding box, xmin ymin zmin xmax ymax zmax: of their centres, or with
@@ -214,13 +232,27 @@ molecule read_pdb(std::istream &in, const molecule_read_params &p = {},
                   const std::string &name = "<pdb>");
 molecule read_pqr(std::istream &in, const molecule_read_params &p = {},
                   const std::string &name = "<pqr>");
+// PDBx/mmCIF (cif.h reads its syntax): the first data block's _atom_site, each atom as read_pdb
+// reads its line, by the author's names and numbers (auth_atom_id, auth_comp_id, auth_asym_id,
+// auth_seq_id; the label_ ones where a file has no auth_), and label_asym_id as label_chain;
+// group_PDB's HETATM (without it, an atom of no polymer, label_seq_id '.', is hetero); the models
+// by pdbx_PDB_model_num, counted from 1 in file order (one model reads as a PDB file without MODEL
+// records: model 0, models 0); _entry.id and _struct.title; and the helices and turns of
+// _struct_conf (HELX_*, TURN_*) and the strands of _struct_sheet_range, their senses from
+// _struct_sheet_order, in a PDB file's order (helices, strands, turns). A ? or . is a value the
+// file hasn't: a blank alternate location, chain or insertion code, residue number 0, occupancy 1
+// and B-factor 0, as read_pdb reads blank columns. Throws molecule_file_error (cif_error for the
+// syntax) naming the line.
+molecule read_mmcif(std::istream &in, const molecule_read_params &p = {},
+                    const std::string &name = "<mmcif>");
 molecule read_xyzr(std::istream &in, const std::string &name = "<xyzr>");
 // TexMol's .pts: a count, then x y z radius a line. A count that doesn't match the lines is not an
 // error (TexMol only warned); a malformed line is.
 molecule read_pts(std::istream &in, const std::string &name = "<pts>");
 
 // Write `m` to `filename` with the first of the app's handlers for its extension that can write.
-// Throws molecule_file_error when none can, or the file can't be written.
+// Throws molecule_file_error when none can, or the file can't be written (and then leaves no
+// file).
 void write_molecule(app &ctx, const molecule &m, const std::string &filename);
 
 // The writers themselves, on a stream. Each writes what its reader reads back:
@@ -228,10 +260,16 @@ void write_molecule(app &ctx, const molecule &m, const std::string &filename);
 //               the atoms), then the atoms as ATOM / HETATM in v3.3's columns (coordinates to
 //               0.001 Å, occupancy and B-factor to 0.01, the element in columns 77-78), inside
 //               MODEL / ENDMDL when they come from models, and END. A serial past 99,999 overflows
-//               its columns, as other writers' do;
+//               its columns, as other writers' do. A chain's column holds one character, so a
+//               longer name (an mmCIF author chain's) is written as a stand-in, a character no
+//               other chain of the molecule uses (letters and digits, then punctuation: 90 in
+//               all), in the order the chains come; it reads back as that character. With more
+//               longer names than characters free, it throws molecule_file_error before writing
+//               a line: shared stand-ins would make two chains one;
 //   write_pqr   ATOM / HETATM lines PDB2PQR's way, fields by whitespace: serial, name, residue,
-//               chain (left out for none), residue number (with its insertion code), x y z (to
-//               0.001 Å), charge and radius (to 0.0001), inside MODEL / ENDMDL as above;
+//               chain (its whole name; left out for none), residue number (with its insertion
+//               code), x y z (to 0.001 Å), charge and radius (to 0.0001), inside MODEL / ENDMDL
+//               as above;
 //   write_xyzr  x y z radius a line, each number in its shortest form that reads back exactly;
 //   write_pts   the atoms' count, then the same lines.
 void write_pdb(std::ostream &out, const molecule &m);

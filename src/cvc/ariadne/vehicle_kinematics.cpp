@@ -15,10 +15,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cvc/algo/det_math.h> // the same bits everywhere (section 18.7)
 #include <cvc/ariadne/vehicle_kinematics.h>
 
 namespace cvc {
 namespace ariadne {
+
+namespace det = cvc::algo::det;
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
@@ -32,7 +35,7 @@ int into_tick(const kinematic_drive &k, std::uint64_t tick) {
 
 // The chassis box of the bicycle (WorldVehicles' bicycle_box): its centre ahead of the rear axle.
 std::array<double, 4> box_of(const kinematic_vehicle &v, const kinematic_drive &k) {
-  return {v.rx - k.rear_x * std::cos(v.heading), v.ry - k.rear_x * std::sin(v.heading), v.z,
+  return {v.rx - k.rear_x * det::cos(v.heading), v.ry - k.rear_x * det::sin(v.heading), v.z,
           v.heading};
 }
 } // namespace
@@ -42,7 +45,7 @@ kinematic_vehicle kinematic_vehicle_at(const kinematic_drive &k,
                                        double fixed_dt) {
   kinematic_vehicle v;
   const cvc::physics::quat &q = chassis.rotation;
-  const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  const double yaw = det::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
   v.z = chassis.position.z;
   v.vx = chassis.linear_velocity.x;
   v.vy = chassis.linear_velocity.y;
@@ -67,9 +70,9 @@ kinematic_vehicle kinematic_vehicle_at(const kinematic_drive &k,
   // The bicycle at the tick's end: the box's heading there, its speed along it.
   const double end = v.to[3];
   v.heading = end;
-  v.speed = v.vx * std::cos(end) + v.vy * std::sin(end);
-  v.rx = v.to[0] + k.rear_x * std::cos(end);
-  v.ry = v.to[1] + k.rear_x * std::sin(end);
+  v.speed = v.vx * det::cos(end) + v.vy * det::sin(end);
+  v.rx = v.to[0] + k.rear_x * det::cos(end);
+  v.ry = v.to[1] + k.rear_x * det::sin(end);
   return v;
 }
 
@@ -91,12 +94,12 @@ void kinematic_vehicle_step(kinematic_vehicle &v, const kinematic_drive &k, std:
       a = std::max(a, std::min((-k.vmax - v.speed) / dt, k.a_max));
     const double sp_min = k.allow_reverse ? -0.25 * k.vmax : 0.0;
     const double h = dt / static_cast<double>(k.nsub);
-    const double t = std::tan(steer);
+    const double t = det::tan(steer);
     for (int s = 0; s < k.nsub; ++s) {
       v.speed = std::min(std::max(v.speed + h * a, sp_min), k.vmax);
       v.heading = v.heading + h * (v.speed / k.wheelbase) * t;
-      v.rx = v.rx + h * v.speed * std::cos(v.heading);
-      v.ry = v.ry + h * v.speed * std::sin(v.heading);
+      v.rx = v.rx + h * v.speed * det::cos(v.heading);
+      v.ry = v.ry + h * v.speed * det::sin(v.heading);
     }
     v.to = box_of(v, k);
     v.sub = 0;
@@ -118,7 +121,7 @@ void kinematic_vehicle_step(kinematic_vehicle &v, const kinematic_drive &k, std:
 cvc::physics::body_state kinematic_vehicle_state(const kinematic_vehicle &v) {
   cvc::physics::body_state s;
   s.position = {v.box[0], v.box[1], v.box[2]};
-  s.rotation = {std::cos(0.5 * v.box[3]), 0.0, 0.0, std::sin(0.5 * v.box[3])};
+  s.rotation = {det::cos(0.5 * v.box[3]), 0.0, 0.0, det::sin(0.5 * v.box[3])};
   s.linear_velocity = {v.vx, v.vy, 0.0};
   return s;
 }

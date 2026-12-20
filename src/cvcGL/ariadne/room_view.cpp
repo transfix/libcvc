@@ -9,10 +9,13 @@
 #include <cvc/ariadne/conference/room_scene.h>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h> // entity_playout
+#include <cvc/ariadne/humanoid_pose.h> // humanoid_bones
+#include <cvc/ariadne/humanoid_skin.h> // a humanoid drawn as a character
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_world.h>    // the replica's world: its world on, its grounds
 #include <cvc/ariadne/world_rules.h>    // vehicle_plant_floats
 #include <cvc/ariadne/world_vehicles.h> // find_vehicle_model: a model look, found here
+#include <cvc/gl/GeometryNode.h>        // a skin's mesh
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/LodGraphicsNode.h> // lod_stats, make_view_params
 #include <cvc/gl/LodPyramidCache.h>
@@ -22,9 +25,11 @@
 #include <cvc/gl/ariadne/room_view.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/gl/ariadne/vehicle_view.h> // vehicle_scene_node
+#include <cvc/image/image.h>             // a skin's texture
 #include <cvc/physics/pose_tracker.h>    // pose_matrix
 #include <cvc/world/world_geometry.h>    // a ground's terrain
 #include <initializer_list>
+#include <limits>
 #include <set>
 #include <utility>
 #include <vtkRenderer.h>
@@ -40,12 +45,11 @@ namespace {
 
 namespace rs = cvc::ariadne::conference;
 
-// An avatar marker: a box the size of the avatars' body (the room's archetype, holon::body(); 0.5 x
-// 0.5 x 1.7 m by default) standing on the pose (its base at the pose's z), with what it wears posed
-// around it.
-// Its visor: a dark slab across the front (+X in the avatar's frame) at head height, standing
-// proud of the face so it reads from behind and the side too: its centre kVisorBelowTop under the
-// body's top, on its front face.
+// An avatar marker: a box the size of its body (its person's, holon::avatar_body_of; 0.5 x 0.5
+// x 1.7 m by default) standing on the pose (its base at the pose's z), with what it wears posed
+// around it. Its visor: a dark slab across the front (+X in the avatar's frame) at head height,
+// standing proud of the face so it reads from behind and the side too: its centre kVisorBelowTop
+// under the body's top, on its front face.
 constexpr float kVisorSize[3] = {0.14f, 0.40f, 0.16f};
 constexpr double kVisorBelowTop = 0.32;
 // A label floats this far above the body's top.
@@ -417,23 +421,17 @@ void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
   if (!present.count(_self))
     _have_self = false;
 
-  // The room's archetype changed (its rules sections): every marker is built again on the new body.
-  if (!(h.body() == _body)) {
-    _body = h.body();
-    std::vector<std::string> built;
-    for (const auto &kv : _avatars)
-      built.push_back(kv.first);
-    for (const std::string &pid : built)
-      remove_marker(pid);
-  }
   sync_looks(pids);
   for (const std::string &pid : pids) {
     const bool self = (pid == _self);
     const std::string id = avatar_node_id(pid);
     const rs::avatar_look &look = _looks[pid];
     const bool known = _avatars.count(pid) != 0;
-    if (!known || _avatars[pid].key != look.key)
-      build_marker(pid, look); // new, or it chose something else (or the catalog changed)
+    // Its person's body: the room's archetype (its rules sections), or the one it picked.
+    const cvc::ariadne::avatar_body body = h.avatar_body_of(pid);
+    if (!known || _avatars[pid].key != look.key || !(_bodies[pid] == body))
+      build_marker(pid, look, body); // new, it chose something else (or the catalog changed), or
+                                     // its body changed
     if (!known) {
       if (self) {
         // Its first pose is where it starts, not a correction to ease out: drop the jump from the
@@ -482,10 +480,43 @@ void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
       across = h.intent(pid, in) ? std::sqrt(in.move.x * in.move.x + in.move.y * in.move.y) : 0.0;
     }
     sw.pitch = swim_pitch(sw.pitch, sw.motion, across, wall_dt);
+    // A humanoid: its skeleton on the shown feet, in place of the box.
+    cvc::ariadne::humanoid_pose joints;
+    const bool skeleton = joints_of(h, pid, joints);
+    bool skinned = false; // drawn as its archetype's character, its boxes hidden
+    if (skeleton) {
+      if (avatar_skeleton(pid) != joints.skeleton) {
+        build_skeleton(pid, joints.skeleton, look); // drops the old one's entry first
+        _skeletons[pid] = joints.skeleton;
+      }
+      if (const loaded_skin *skin = skin_of(h, pid); skin && skin->skin)
+        skinned = draw_skin(pid, *skin, joints, p.position, look);
+      else
+        remove_skin(pid);
+      const std::vector<cvc::ariadne::humanoid_bone> bones =
+          skinned ? std::vector<cvc::ariadne::humanoid_bone>{}
+                  : cvc::ariadne::humanoid_bones(joints, p.position);
+      std::vector<std::array<double, 16>> &posed = _bones_posed[pid];
+      for (std::size_t i = 0; i < bones.size() && i < posed.size(); ++i) {
+        const cvc::ariadne::humanoid_bone &b = bones[i];
+        double bm[16];
+        pose_matrix(b.rotation, b.center.x, b.center.y, b.center.z, bm);
+        bool bone_moved = false; // a NaN (never posed) counts as moved
+        for (int k = 0; !bone_moved && k < 16; ++k)
+          bone_moved = !(std::fabs(bm[k] - posed[i][k]) <= kPoseEpsilon);
+        if (!bone_moved)
+          continue;
+        std::copy(bm, bm + 16, posed[i].begin());
+        if (std::shared_ptr<GraphicsNode> g = sg.getGraphics(bone_node_id(pid, i)))
+          g->setPoseMatrix(bm);
+      }
+    } else if (_skeletons.count(pid)) {
+      remove_skeleton(pid); // a robot no longer: the box again
+    }
     double m[16];
     // The box is centred on its origin: lifted by half its height to stand on the pose, or laid
     // forward at the surface while it swims.
-    avatar_marker_matrix(p, _body, sw.pitch, m);
+    avatar_marker_matrix(p, body, sw.pitch, m);
     // The marker, visor and parts move together, or (within kPoseEpsilon of the pose they show)
     // not at all.
     const auto shown = _posed.find(pid);
@@ -508,11 +539,11 @@ void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
           g->setPoseMatrix(pm);
         }
       };
-      const double visor[3] = {0.5 * _body.width, 0.0, 0.5 * _body.height - kVisorBelowTop};
+      const double visor[3] = {0.5 * body.width, 0.0, 0.5 * body.height - kVisorBelowTop};
       place(visor_node_id(pid), visor);
       for (std::size_t i = 0; i < parts.size(); ++i) {
         const double off[3] = {parts[i].pos[0], parts[i].pos[1],
-                               parts[i].pos[2] - 0.5 * _body.height};
+                               parts[i].pos[2] - 0.5 * body.height};
         place(part_node_id(pid, i), off);
       }
     }
@@ -520,19 +551,26 @@ void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
     // rebuilt marker starts shown.
     const bool rider = _riders.count(pid) != 0;
     const bool visible = !rider && (!self || _self_visible);
-    const auto show = [&](const std::string &node_id) {
-      if (std::shared_ptr<GraphicsNode> g = sg.getGraphics(node_id); g && g->isVisible() != visible)
-        g->setVisible(visible);
+    const auto show = [&](const std::string &node_id, bool on) {
+      if (std::shared_ptr<GraphicsNode> g = sg.getGraphics(node_id); g && g->isVisible() != on)
+        g->setVisible(on);
     };
-    show(id);
-    show(visor_node_id(pid));
+    // A humanoid's box, visor and accessories stay hidden under its skeleton.
+    show(id, visible && !skeleton);
+    show(visor_node_id(pid), visible && !skeleton);
     for (std::size_t i = 0; i < parts.size(); ++i)
-      show(part_node_id(pid, i));
+      show(part_node_id(pid, i), visible && !skeleton);
+    if (skeleton) {
+      for (std::size_t i = 0; i < _bones_posed[pid].size(); ++i)
+        show(bone_node_id(pid, i), visible && !skinned);
+      if (skinned)
+        show(skin_node_id(pid), visible);
+    }
     if (rider)
       _heads.erase(pid); // its vehicle carries the label
     else
       _heads[pid] = cvc::physics::vec3{p.position.x, p.position.y,
-                                       p.position.z + _body.height + kLabelAboveTop};
+                                       p.position.z + body.height + kLabelAboveTop};
   }
 }
 
@@ -560,14 +598,16 @@ void room_view::sync_looks(const std::vector<std::string> &pids) {
   _looks.swap(looks);
 }
 
-void room_view::build_marker(const std::string &pid, const rs::avatar_look &look) {
+void room_view::build_marker(const std::string &pid, const rs::avatar_look &look,
+                             const cvc::ariadne::avatar_body &body) {
   remove_marker(pid);
+  _bodies[pid] = body;
   cvc::ariadne::Scene one;
   cvc::ariadne::SceneNode n;
   n.id = avatar_node_id(pid);
   n.source_primitive = "box";
-  n.box_size[0] = n.box_size[1] = static_cast<float>(_body.width);
-  n.box_size[2] = static_cast<float>(_body.height);
+  n.box_size[0] = n.box_size[1] = static_cast<float>(body.width);
+  n.box_size[2] = static_cast<float>(body.height);
   n.has_material = true;
   std::copy(look.body, look.body + 3, n.color);
   n.ambient = 0.3f;
@@ -594,7 +634,199 @@ void room_view::build_marker(const std::string &pid, const rs::avatar_look &look
   _avatars[pid] = look;
 }
 
+bool room_view::joints_of(cvc::ariadne::holon &h, const std::string &pid,
+                          cvc::ariadne::humanoid_pose &out) {
+  // Its robot's, where it runs here (a host's local holon, a predicting client), else the relay's
+  // blocks from the pose stream, played out with its root (eased between blocks every frame).
+  if (!h.shown_humanoid_pose(pid, out))
+    return false;
+  // A block well behind the holon's clock is from before the rules changed: no robot now.
+  constexpr double kStaleS = 2.0;
+  const auto stale = static_cast<std::uint64_t>(std::llround(kStaleS / h.clock().fixed_dt()));
+  return out.tick + stale >= h.tick();
+}
+
+void room_view::build_skeleton(const std::string &pid, const std::string &skeleton,
+                               const rs::avatar_look &look) {
+  remove_skeleton(pid);
+  cvc::ariadne::humanoid_pose rest;
+  rest.skeleton = skeleton;
+  rest.joints.assign(static_cast<std::size_t>(cvc::ariadne::humanoid_joint_count(skeleton)), 0.0);
+  const std::vector<cvc::ariadne::humanoid_bone> bones =
+      cvc::ariadne::humanoid_bones(rest, cvc::physics::vec3{});
+  cvc::ariadne::Scene one;
+  for (std::size_t i = 0; i < bones.size(); ++i) {
+    cvc::ariadne::SceneNode n;
+    n.id = bone_node_id(pid, i);
+    n.source_primitive = "box";
+    n.box_size[0] = static_cast<float>(bones[i].size.x);
+    n.box_size[1] = static_cast<float>(bones[i].size.y);
+    n.box_size[2] = static_cast<float>(bones[i].size.z);
+    n.has_material = true;
+    const float *colour = bones[i].accent ? look.visor : look.body;
+    std::copy(colour, colour + 3, n.color);
+    n.ambient = 0.3f;
+    n.diffuse = 0.8f;
+    one.nodes.push_back(n);
+  }
+  realize_scene(_view.scene(), one, _prefix, &_warnings);
+  // Unposed: each box is placed at the next pose (no shown matrix matches a NaN).
+  _bones_posed[pid].assign(bones.size(), {});
+  for (std::array<double, 16> &m : _bones_posed[pid])
+    m.fill(std::numeric_limits<double>::quiet_NaN());
+}
+
+void room_view::remove_skeleton(const std::string &pid) {
+  remove_skin(pid);
+  const auto it = _bones_posed.find(pid);
+  if (it != _bones_posed.end()) {
+    for (std::size_t i = 0; i < it->second.size(); ++i)
+      _view.scene().removeGraphics(bone_node_id(pid, i));
+    _bones_posed.erase(it);
+  }
+  _skeletons.erase(pid);
+}
+
+const room_view::loaded_skin *room_view::skin_of(cvc::ariadne::holon &h, const std::string &pid) {
+  // PID's person, as holon::avatar_body_of has it: its archetype's, or the room's first.
+  const cvc::ariadne::world_rules &r = h.rules();
+  const cvc::ariadne::avatar_archetype *a = r.find_avatar(h.archetype_of(pid));
+  if (!a || !a->vehicle.empty())
+    a = &r.avatar();
+  if (a->skin.empty())
+    return nullptr;
+  const std::string key = a->skin + '\n' + a->skin_texture;
+  if (const auto it = _skin_files.find(key); it != _skin_files.end())
+    return &it->second;
+  loaded_skin &l = _skin_files[key]; // tried once: one this host has not stays the boxes
+  l.path = cvc::ariadne::find_avatar_skin(a->skin);
+  std::string why;
+  auto skin = std::make_shared<cvc::ariadne::humanoid_skin>();
+  if (l.path.empty()) {
+    _warnings.push_back("skin '" + a->skin + "' (archetype '" + a->id +
+                        "') is not on this host: drawn as its robot");
+  } else if (!cvc::ariadne::load_skn(l.path, *skin, why)) {
+    _warnings.push_back("skin " + why + ": drawn as its robot");
+    l.path.clear();
+  } else {
+    l.skin = std::move(skin);
+  }
+  if (l.skin && !a->skin_texture.empty()) {
+    const std::string tex = cvc::ariadne::find_avatar_skin(a->skin_texture);
+    if (tex.empty()) {
+      _warnings.push_back("skin texture '" + a->skin_texture + "' is not on this host");
+    } else if (l.skin->texcoords.empty()) {
+      _warnings.push_back("skin '" + a->skin + "' has no texcoords for '" + a->skin_texture + "'");
+    } else {
+      try {
+        l.texture = std::make_shared<const cvc::image>(cvc::read_image(_app, tex));
+      } catch (const std::exception &e) {
+        _warnings.push_back("skin texture " + tex + ": " + e.what());
+      }
+    }
+  }
+  return &l;
+}
+
+bool room_view::draw_skin(const std::string &pid, const loaded_skin &skin,
+                          const cvc::ariadne::humanoid_pose &pose, const cvc::physics::vec3 &feet,
+                          const cvc::ariadne::conference::avatar_look &look) {
+  SceneGraph &sg = _view.scene();
+  const auto it = _skins.find(pid);
+  const bool built = it != _skins.end() && it->second.file == &skin;
+  if (built) { // the same pose as shown: nothing to do
+    const shown_skin &s = it->second;
+    const auto same = [](const cvc::physics::vec3 &a, const cvc::physics::vec3 &b) {
+      return std::fabs(a.x - b.x) <= kPoseEpsilon && std::fabs(a.y - b.y) <= kPoseEpsilon &&
+             std::fabs(a.z - b.z) <= kPoseEpsilon;
+    };
+    const cvc::physics::quat &q = s.pose.pelvis_rotation, &q2 = pose.pelvis_rotation;
+    bool moved = !same(s.feet, feet) || !same(s.pose.pelvis, pose.pelvis) ||
+                 std::fabs(q.w - q2.w) > kPoseEpsilon || std::fabs(q.x - q2.x) > kPoseEpsilon ||
+                 std::fabs(q.y - q2.y) > kPoseEpsilon || std::fabs(q.z - q2.z) > kPoseEpsilon ||
+                 s.pose.joints.size() != pose.joints.size();
+    for (std::size_t k = 0; !moved && k < pose.joints.size(); ++k)
+      moved = std::fabs(s.pose.joints[k] - pose.joints[k]) > kPoseEpsilon;
+    if (!moved)
+      return true;
+  }
+  std::vector<double> xyz, normals;
+  std::string why;
+  if (!cvc::ariadne::pose_humanoid_skin(*skin.skin, pose, feet, xyz, normals, &why)) {
+    if (!_skin_refused.count(skin.path)) {
+      _skin_refused.insert(skin.path);
+      _warnings.push_back("skin " + skin.path + ": " + why + ": drawn as its robot");
+    }
+    remove_skin(pid);
+    return false;
+  }
+  if (built) {
+    if (const auto node =
+            std::dynamic_pointer_cast<GeometryNode>(sg.getGraphics(skin_node_id(pid)))) {
+      node->updateVertices(xyz);
+      node->updateNormals(normals);
+    }
+  } else {
+    remove_skin(pid);
+    const cvc::ariadne::humanoid_skin &k = *skin.skin;
+    const std::size_t n = k.vertex_count();
+    cvc::geometry g(_app);
+    auto &pts = g.points();
+    auto &nrm = g.normals();
+    pts.reserve(n);
+    nrm.reserve(n);
+    for (std::size_t v = 0; v < n; ++v) {
+      pts.push_back({xyz[3 * v], xyz[3 * v + 1], xyz[3 * v + 2]});
+      nrm.push_back({normals[3 * v], normals[3 * v + 1], normals[3 * v + 2]});
+    }
+    const bool textured = skin.texture && k.texcoords.size() == 2 * n;
+    if (textured) {
+      g.uvs().reserve(n);
+      for (std::size_t v = 0; v < n; ++v) // the skin's v runs down the image; the mesh's up
+        g.uvs().push_back({k.texcoords[2 * v], 1.0 - k.texcoords[2 * v + 1]});
+    }
+    auto &tris = g.tris();
+    tris.reserve(k.faces.size() / 3);
+    for (std::size_t f = 0; f + 2 < k.faces.size(); f += 3)
+      tris.push_back({static_cast<cvc::geometry::index_t>(k.faces[f]),
+                      static_cast<cvc::geometry::index_t>(k.faces[f + 1]),
+                      static_cast<cvc::geometry::index_t>(k.faces[f + 2])});
+    const auto node = std::dynamic_pointer_cast<GeometryNode>(sg.addGraphics(skin_node_id(pid), g));
+    if (!node) {
+      sg.removeGraphics(skin_node_id(pid));
+      return false;
+    }
+    node->setUseSingleColor(true);
+    node->setColor(look.body[0], look.body[1], look.body[2]);
+    node->setAmbient(0.3);
+    node->setDiffuse(0.8);
+    if (textured)
+      node->setTexture(*skin.texture);
+  }
+  shown_skin &s = _skins[pid];
+  s.file = &skin;
+  s.pose = pose;
+  s.feet = feet;
+  return true;
+}
+
+void room_view::remove_skin(const std::string &pid) {
+  if (_skins.erase(pid))
+    _view.scene().removeGraphics(skin_node_id(pid));
+}
+
+std::string room_view::avatar_skin(const std::string &pid) const {
+  const auto it = _skins.find(pid);
+  return it == _skins.end() || !it->second.file ? std::string() : it->second.file->path;
+}
+
+std::string room_view::avatar_skeleton(const std::string &pid) const {
+  const auto it = _skeletons.find(pid);
+  return it == _skeletons.end() ? std::string() : it->second;
+}
+
 void room_view::remove_marker(const std::string &pid) {
+  remove_skeleton(pid); // built again with the marker's look
   const auto it = _avatars.find(pid);
   if (it == _avatars.end())
     return;
@@ -604,6 +836,7 @@ void room_view::remove_marker(const std::string &pid) {
   for (std::size_t i = 0; i < it->second.parts.size(); ++i)
     sg.removeGraphics(part_node_id(pid, i));
   _avatars.erase(it);
+  _bodies.erase(pid);
   _posed.erase(pid); // a marker built again starts unposed
 }
 

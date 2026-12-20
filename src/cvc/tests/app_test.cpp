@@ -10,6 +10,8 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
+#include "temp_path.h"
+
 #include <atomic> // compute_async: the fan-out accumulator
 #include <chrono> // compute_async: bounded wait for the completion callback
 #include <condition_variable>
@@ -729,8 +731,8 @@ TEST_F(AppTest, ReadDataWithReaders) {
 // ===========================
 
 TEST_F(AppTest, PropertyMapSaveLoad) {
-  std::string temp_file =
-      (std::filesystem::temp_directory_path() / "test_property_map.info").string();
+  cvc_test::TempFiles files;
+  std::string temp_file = files.add("test_property_map.info").string();
 
   // Set up some properties
   ctx.properties("io.test.prop1", "value1");
@@ -3824,4 +3826,97 @@ TEST(AppCounters, DataTypesAreConstants) {
   EXPECT_EQ(cvc::dataType<cvc::uint64>(), cvc::UInt64);
   EXPECT_EQ(cvc::dataTypeName(cvc::Double), "double");
   EXPECT_STREQ(cvc::data_type_strings[cvc::Int64], "int64");
+}
+
+// --- S2c (P) ---
+
+#include <cvc/core/exec_pool.h>
+
+namespace {
+
+// The options app::exec_pool() builds its pool with from the tree's `key` set to `value`, and
+// what the build logged.
+cvc::pool_options s2cp_options(const char *key, const char *value, std::string *logged = nullptr) {
+  app a;
+  const std::string log_key("s2cp_log");
+  a.data(log_key, std::string());
+  a.properties("system.log_output", log_key);
+  if (key)
+    cvc::state::instance(a)(key).value(value);
+  const cvc::pool_options o = a.exec_pool().options();
+  if (logged)
+    *logged = a.data<std::string>(log_key);
+  return o;
+}
+
+} // namespace
+
+// S2c.3 (td 4.13): app::exec_pool() reads state_exec.groups.priority_weights into the pool's
+// options: true, 1, on or yes; false, 0, off or no (as state_exec.deterministic); unset, off. An
+// unknown value is logged and off used.
+TEST(AppExecPool, S2cP_TheTreeSetsTheWeights) {
+  EXPECT_FALSE(s2cp_options(nullptr, nullptr).priority_weights);
+  for (const char *v : {"true", "1", "on", "yes"})
+    EXPECT_TRUE(s2cp_options("state_exec.groups.priority_weights", v).priority_weights) << v;
+  for (const char *v : {"false", "0", "off", "no"})
+    EXPECT_FALSE(s2cp_options("state_exec.groups.priority_weights", v).priority_weights) << v;
+  std::string logged;
+  EXPECT_FALSE(
+      s2cp_options("state_exec.groups.priority_weights", "sometimes", &logged).priority_weights);
+#ifndef USING_LOG4CPLUS_DEFAULT
+  EXPECT_NE(logged.find("state_exec.groups.priority_weights: unknown value 'sometimes'"),
+            std::string::npos)
+      << logged;
+#endif
+}
+
+// S2c.4 (td 4.13): app::exec_pool() reads state_exec.worker_class into the pool's options:
+// background, utility or normal; unset, normal. An unknown value is logged and normal used.
+TEST(AppExecPool, S2cP_TheTreeSetsTheWorkerClass) {
+  EXPECT_EQ(s2cp_options(nullptr, nullptr).worker_class, cvc::thread_class::normal);
+  for (const auto &[v, cls] :
+       {std::pair<const char *, cvc::thread_class>{"background", cvc::thread_class::background},
+        {"utility", cvc::thread_class::utility},
+        {"normal", cvc::thread_class::normal}})
+    EXPECT_EQ(s2cp_options("state_exec.worker_class", v).worker_class, cls) << v;
+  std::string logged;
+  EXPECT_EQ(s2cp_options("state_exec.worker_class", "idle", &logged).worker_class,
+            cvc::thread_class::normal);
+#ifndef USING_LOG4CPLUS_DEFAULT
+  EXPECT_NE(logged.find("state_exec.worker_class: unknown value 'idle'"), std::string::npos)
+      << logged;
+#endif
+}
+
+// --- S2c (F2) ---
+
+// R2b N-5: app::exec_pool(opts) on a pool built already logs that the options given now are not
+// applied when one differs from those it was built with, S2c's priority_weights and worker_class
+// included (before, only threads, placement, deterministic and inline_below were compared). The
+// same options again log nothing.
+TEST(AppExecPool, F2_ABuiltPoolNotesUnappliedWeightsAndClass) {
+  for (const char *field : {"priority_weights", "worker_class"}) {
+    SCOPED_TRACE(field);
+    app a;
+    const std::string log_key("f2_log");
+    a.data(log_key, std::string());
+    a.properties("system.log_output", log_key);
+    const cvc::pool_options built; // no workers: the build changes nothing it is given
+    a.exec_pool(built);
+    const std::string before = a.data<std::string>(log_key);
+    a.exec_pool(built);
+    EXPECT_EQ(a.data<std::string>(log_key), before) << "the same options were noted";
+    cvc::pool_options now = built;
+    if (std::string(field) == "priority_weights")
+      now.priority_weights = !built.priority_weights;
+    else
+      now.worker_class = cvc::thread_class::background;
+    a.exec_pool(now);
+    EXPECT_EQ(a.exec_pool().options().priority_weights, built.priority_weights);
+    EXPECT_EQ(a.exec_pool().options().worker_class, built.worker_class);
+#ifndef USING_LOG4CPLUS_DEFAULT
+    const std::string after = a.data<std::string>(log_key);
+    EXPECT_NE(after.find("exec_pool: built already", before.size()), std::string::npos) << after;
+#endif
+  }
 }

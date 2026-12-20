@@ -161,6 +161,8 @@ const char *to_string(close_reason reason);
 struct conn_info {
   conn_id id = 0;
   listener_id listener = 0;
+  // The peer's address, without brackets or port; an IPv4 peer of a dual-stack "::" listener is
+  // its IPv4 address ("203.0.113.7", not "::ffff:203.0.113.7"). local_address likewise.
   std::string peer_address;
   std::uint16_t peer_port = 0;
   std::string local_address;

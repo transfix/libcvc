@@ -15,6 +15,10 @@ From P2 on, the parser is built from this declaration. Each production below bec
 [PEGTL](https://github.com/taocpp/PEGTL) rule with the same name in
 `src/cvc/state/state_exec/grammar.h`, and `state_exec_grammar_test` checks that the names match.
 
+The same data can also be written as [clew](#clew), with lines and indentation in place of most
+parentheses. [docs/CLEW.md](CLEW.md) is the guide for writing it. The [Clew](#clew) section below
+is its reference.
+
 ## Notation
 
 The grammar uses the [W3C EBNF notation](https://www.w3.org/TR/xml/#sec-notation): `::=` defines
@@ -36,9 +40,10 @@ program        ::= bom? atmosphere* (datum atmosphere*)*
 single_datum   ::= bom? atmosphere* (datum atmosphere*)?
 
 /* Data */
-datum          ::= list | quoted | text_literal | bytes_literal | atom
+datum          ::= list | quoted | state_ref | text_literal | bytes_literal | atom
 list           ::= '(' atmosphere* (datum atmosphere*)* ')'
 quoted         ::= "'" atmosphere* datum
+state_ref      ::= '@' (text_literal | list | quoted | state_ref | token)  /* no atmosphere */
 
 /* Source characters and atmosphere */
 bom            ::= #xFEFF
@@ -54,7 +59,7 @@ line_end       ::= #xA | #xD
 
 /* Atoms: the longest run of constituents, then classified (see "Atoms") */
 atom           ::= boolean | nil | number | symbol
-token          ::= constituent+
+token          ::= (constituent - '@') constituent*
 constituent    ::= source_char - (whitespace | other_space | delimiter | reserved)
 delimiter      ::= #x22 | #x27 | #x28 | #x29 | #x3B                       /* " ' ( ) ; */
 reserved       ::= #x2C | #x5B | #x5C | #x5D | #x60 | #x7B | #x7C | #x7D  /* , [ \ ] ` { | } */
@@ -346,6 +351,7 @@ running process.
 |---|---|
 | `list` | `list_ptr` of the elements; `()` is an empty list |
 | `quoted` | the two-element list `(quote datum)` |
+| `state_ref` | the two-element list `(ref path)`: after a token, the token's text as a string; otherwise the datum ([State references](#state-references)) |
 | `text_string`, `raw_text` | `std::string` holding UTF-8 text |
 | `byte_string`, `raw_bytes` | `bytes_value` |
 | `boolean` | `true` |
@@ -359,7 +365,8 @@ nil for input that holds only atmosphere, and anything after the datum is an err
 
 ## Atoms
 
-An atom is the longest run of constituents (`token`). The whole token is then classified, in this
+An atom is the longest run of constituents (`token`). A token can't start with `@`: there, `@`
+starts a [state reference](#state-references). The whole token is then classified, in this
 order:
 
 1. `#t` and `true` are `boolean`. `#f`, `false` and `nil` are `nil`.
@@ -370,7 +377,8 @@ order:
    `nan`.
 
 **Symbols** may use any character except whitespace, `other_space`, the delimiters `" ' ( ) ;`,
-the reserved characters, controls and bidi controls. So `λ`, `→`, `café`, `日本語` and emoji
+the reserved characters, controls and bidi controls, and can't start with `@` (`a@b` is a
+symbol). So `λ`, `→`, `café`, `日本語` and emoji
 (including ZWJ sequences and variation selectors) are all symbol characters. Symbols are not
 normalized, so a composed and a decomposed `é` are different symbols. That matches the raw-bytes
 policy for strings and keys in UNICODE_SUPPORT_ROADMAP.md (SE-4). The grammar does not check
@@ -429,6 +437,132 @@ touching the quote, or the `#` fence of a raw string. `ab"x"` is the symbol `ab`
 string `x`, and `r#foo` is a symbol. Once a datum starts with `b"`, `r"`, `br"` or a prefix,
 hashes and `"`, it is a string literal, and leaving it unterminated is an error.
 
+## State references
+
+`@` at the start of a datum reads a state node. It is shorthand for `ref`, the typed state read
+(STATE_EXEC_DEVELOPER_GUIDE.md,
+[Places](STATE_EXEC_DEVELOPER_GUIDE.md#places-----and-ref)):
+
+| Text | Reads as |
+|---|---|
+| `@ui.page` | `(ref "ui.page")` |
+| `@"a path"` | `(ref "a path")`, for a path that isn't one token |
+| `@(f x)` | `(ref (f x))`, a computed path |
+| `@'x` | `(ref (quote x))` |
+| `@@p` | `(ref (ref "p"))`: the node whose path is node `p`'s value |
+
+- After `@`, a token is a path: its text, taken verbatim and never classified. `@42` is
+  `(ref "42")`, and `@nil` is `(ref "nil")`. The token ends where any token ends, so `@a(b)` is
+  `(ref "a")` followed by `(b)`.
+- `@` is a constituent inside a token, as it always was: `a@b` is a symbol, and `@a@b` is
+  `(ref "a@b")`. A symbol whose name starts with `@` can now only be made at run time.
+  `state_exec_grammar_dump.h` writes it `|@x|`.
+- `@` takes the datum right after it. Before atmosphere, a `)` or the end of the input, it is a
+  `parse_error` at the `@`: `` @ needs a path after it: @name, @"a path" or @(expr) ``. A quote,
+  by contrast, may be separated from its datum.
+- `(ref seg ...)` is the form under the shorthand, and the way to join segments:
+  `(ref table "offset")`. A path held in a variable is `(ref p)`, since `@p` is the path `"p"`.
+- `@x` is one level of nesting, as `'x` is, so it counts against `max_depth`.
+- With `parse_options::coverage` set, the list `@` makes starts at the `@`.
+- `@x` reads what `ref` reads. A node is typed by its writes: one written by `state-set` is text,
+  so after `(state-set "n" 1)`, `@n` is `"1"`. After `(<- "n" 1)` it is `1`.
+- A host whose reader predates `@` reads `@x` as the symbol `@x`. Nothing binds it, so the
+  script fails when it runs instead of reading another path.
+- Quasiquote is not in the grammar (`` ` `` and `,` are reserved). If it comes, its
+  unquote-splicing is the one token `,@`, as in Scheme. Then `,@x` splices, and `, @x` unquotes a
+  state read.
+
+**In YAML.** YAML reserves `@` at the start of a plain value, so an `.ari` field written
+`visible_when: @ui.flag` stops the YAML parser before the DSL sees it. Quote the value
+(`visible_when: '@ui.flag'`), use a block scalar, or write `(ref "ui.flag")`. Inside a longer
+expression it needs nothing: `visible_when: (= @ui.mode "edit")` loads as it is. The `.ari`
+loader's error says so.
+
+**In Markdown.** Outside a code span, GitHub reads `@name` as a mention. Keep `@path` examples in
+code spans in docs, pull requests and comments.
+
+## Clew
+
+Clew writes the data above in logical lines and indented blocks. A clew text reads into the same
+values as the classic text it stands for, so a program runs, steps, snapshots and reports coverage
+the same either way.
+
+`clew_reader` (`parser.h`) reads it. Set `parse_options::dialect` to `text_dialect::clew` to have
+`parse()`, `parse_all()` and `script_reader` use it, and `execute_options::dialect` to have a
+scheduler read a script as clew. Nothing selects clew by default, and nothing guesses it from the
+text. The hosts select it explicitly: a `.clew` file in `cvc exec` and `cvc coverage report`,
+`--dialect clew`, `(parse text "clew")` and pycvc's `Exec.run(src, dialect="clew")`
+([CLEW.md](CLEW.md#which-text-is-clew)).
+
+**Items.** A clew text is a sequence of items separated by `atmosphere`. Each item is one
+`datum` of the grammar above, and the classic reader reads it. Inside an item the classic rules
+apply unchanged, so newlines and indentation inside parentheses, strings and quotes mean nothing.
+
+**Logical lines.**
+- An item starts a logical line when the item before it ended on an earlier physical line.
+- Otherwise it continues that item's logical line. So the items after a multi-line datum's last
+  `)`, on the same physical line, belong to the line the datum started.
+- A line's column is its first item's column. Columns are 1-based and counted in bytes, as
+  `parse_error` counts them.
+- Blank lines and comment lines start nothing.
+
+**Blocks.**
+- A line's block is the lines after it that start right of its column, up to the next line that
+  starts at or left of it.
+- The block's lines all start at one column, the column of its first line. Each line of the block
+  is one element of the line's value.
+
+**The top level.** Top-level lines may start at any column. A line at or left of the current
+top-level line's column starts the next top-level form, and a line right of it is in its block.
+
+**A line's value:**
+
+| Line | Value |
+|---|---|
+| `\` and nothing else | a list of its block's values, with no head; `()` with no block |
+| second item `<-` or `<<-`: `a <- r…` | `(<- a R)` or `(<<- a R)`. `R` is the rest of the line and its block, read as a line of its own: one item and no block is that item, no item and one block line is that line's value, and anything else is a list of the items and then the block's values |
+| one item, no block | the item |
+| anything else | a list of its items, then one element per line of its block |
+
+`<-`, `<<-` and `\` have this meaning only as items of a line. Inside parentheses they are
+ordinary symbols, so `(x <- y)` is a three-element list.
+
+**Errors.** Each is a `parse_error` with the line and column shown.
+
+| Message | When | Position |
+|---|---|---|
+| `tab in indentation` | a tab before a line's first item | the tab |
+| `dedent to column N matches no open block` | a line left of the block it would join, but right of that block's parent line | the line's first item |
+| `unexpected ')' outside parentheses` | a `)` where an item would start | the `)` |
+| `` `\` (a group) must be alone on its line `` | `\` with other items on its line | the `\` |
+| `<- with no value`, `<<- with no value` | `a <-` with nothing after it and no block | the `<-` |
+| `lines nested deeper than N levels (state_exec setting parser.max_depth)` | blocks nested past `max_depth` | the line's first item |
+
+An item's own errors are the classic ones, at the same positions. `max_depth` bounds how deeply
+lines nest, and separately how deeply each item's lists and quotes nest.
+
+**Positions.** With `parse_options::coverage` set, each list gets a start, as classic lists do:
+- a list made from a line starts at the line's first item;
+- a `<-` line's `R`, when it is a list, starts at its first item after the `<-`, or at the line
+  when `R` is only its block;
+- a `\` group starts at the `\`;
+- a parenthesized list starts at its `(`, as in classic text.
+
+**Reading in slices.** Like `parser`, `clew_reader` is stackless: its open lines are a heap stack.
+It is also resumable: `read(out, budget)` counts only the items' tokens. A top-level form is
+complete when the next line at or left of its column starts, or when the text ends. So a scheduler
+reads a clew script in slices with `parser.step_tokens`, as it reads classic text. A process
+snapshotted while reading keeps the script's dialect (`reading.dialect` in the snapshot).
+
+**Classic text read as clew.** Clew is almost a superset of the classic text:
+- a script with one top-level form per line, whose continuation lines are inside its parentheses,
+  reads the same;
+- several top-level forms on one line read as one list of them;
+- a form followed by a more deeply indented one reads as a list of both.
+
+`state_exec_corpus_test` reads every corpus script both ways and pins the few that differ. Clew
+stays opt-in because of them.
+
 ## Changes from the pre-grammar parser
 
 Phase P1b adds the nesting limit and the parser settings to the hand-written parser. Phase P2
@@ -467,10 +601,57 @@ strings. Every row is a case in `state_exec_grammar_test`.
 | `r"a\nb"`, `br"…"` | the symbol `r` or `br`, then a string | raw string, raw bytes | P4 |
 | `r#"say "hi""#` | a symbol `r#`, strings and symbols | raw string `say "hi"` | P4 |
 
-Printing is not part of the grammar. `to_string` writes a float in its shortest round-trip form
-(`std::to_chars`): `0.30000000000000004`, `1e+21`, a whole float as an integer's digits (`2`),
-and the specials as `inf`, `-inf` and `nan`. The rest of the round trip (escaping strings,
-`+inf.0`, a whole float that reads back as a float) is phase P5.
+## Printing
+
+`to_string` (`types.h`) shows a value, for display. It writes a float in its shortest round-trip
+form (`std::to_chars`): `0.30000000000000004`, `1e+21`, a whole float as an integer's digits
+(`2`), and the specials as `inf`, `-inf` and `nan`. It writes a string's text in quotes with no
+escapes, and stops at 64 KiB.
+
+The printer (`printer.h`) writes code as text that the reader reads back as the same values, as
+s-expressions or as clew. `print_source(form, opts)` writes one form, `print_script(forms, opts)`
+a script with each form starting a line, and `to_clew(form, width)` one form as clew. A program
+calls it as `(unparse code [dialect [width]])`, and `cvc exec --print sexp|clew -f FILE` runs it
+on a script.
+
+| Value | Written |
+|---|---|
+| nil | `nil` |
+| true, false | `#t`, `#f`. The reader reads `#f` as nil. |
+| an int | its digits |
+| a float | its shortest round-trip text, with `.0` added when that is only digits: `2.0`, `-0.0`, `1e+21`, `inf`, `nan` |
+| a string | in quotes, with `\"`, `\\`, `\n`, `\t`, `\r`, `\0`, and `\xNN` for any other byte below 0x20 and for 0x7F. Other bytes are written as they are. |
+| bytes | `b"…"`, with `\"`, `\\` and `\xNN` for each byte that isn't printable ASCII |
+| a symbol | its name |
+| `(quote x)` | `'x` |
+| `(ref "p")` | `@p` when `p` is one token that doesn't start with `@`, else `@"p"` |
+| `(ref x)`, `x` a list of one or more | `@` and `x`: `@(f x)`, `@'x`, `@@p` |
+
+- With `print_options::strict`, the default, a value that wouldn't read back is an error
+  (`std::invalid_argument`):
+  - a closure, dict, native function, generator or data object;
+  - a symbol whose name reads as something else: `12`, `nil`, `a b`, a name that starts with `@`;
+  - a list that contains itself.
+
+  Without it, such a value is written as `to_string` shows it.
+- `print_options::max_bytes` stops a text that would pass it (`std::length_error`). A list shared
+  many times over can be far longer written out than it is in memory. `unparse` stops at 1 MiB.
+- The layout is the same in both spellings. A list goes on one line when it fits in
+  `print_options::width` (96), and otherwise keeps its head and header arguments on the line, with
+  each other argument on a line of its own. Clew writes a list as a line without its parentheses,
+  writes `(<- t v)` infix, and writes a body form whose body holds a call as a block.
+  [CLEW.md](CLEW.md#converting-a-file) has the rules, with an example.
+- Comments aren't values, so printed text has none.
+
+What the printer writes reads back as what it printed:
+- `state_exec_corpus_test` writes every corpus script both ways, at widths 96, 40 and 0, and reads
+  each back. It also writes each `lisp` block in the docs that is paired with a `clew` block as
+  clew and reads that back.
+- `ariadne_doc_coverage_test` does the same for every DSL text of the repository's documents.
+
+Infinity and NaN are written `inf`, `-inf` and `nan`, which today's reader reads as floats. P2 makes
+those symbols and reads `+inf.0`, `-inf.0` and `+nan.0` as the floats. The printer changes with
+it, and these tests show where it must.
 
 ## Not in the grammar
 
@@ -481,7 +662,8 @@ symbols that start with `:`.
 These were considered and left out. Each would need its own decision:
 
 - block comments (`#| … |#`) and datum comments (`#;`);
-- quasiquote, unquote and unquote-splicing (the reserved `` ` `` and `,`);
+- quasiquote, unquote and unquote-splicing (the reserved `` ` `` and `,`; unquote-splicing would
+  be the one token `,@`, see [State references](#state-references));
 - quoted symbols (`|…|`), dict literals (`{…}`) and vector literals (`[…]`);
 - hex byte literals such as `#x"de ad be ef"`;
 - `\N{NAME}` escapes, which need the Unicode name tables;
@@ -501,6 +683,13 @@ These were considered and left out. Each would need its own decision:
   drawn from the `.ari` files, the docs' `lisp` blocks, the C++ test sources and the pycvc tests.
   It compares each parse with `state_exec_corpus/expected.txt`, so a parser change cannot alter
   how an existing script reads without that file changing in the same PR.
+  - It also reads each corpus script as clew and pins the scripts that read differently.
+  - It checks that every `clew` block in the docs reads as the same forms as the `lisp` block
+    before it.
+- `src/cvc/tests/state_exec_parser_test.cpp` has the clew reader's cases (`ClewReader.*`): each
+  rule, each error and its position, the top level, and reading in slices. It has the state
+  references' cases too (`StateRef.*`), and `state_exec_coverage_test` checks where their lists
+  start.
 
 To regenerate the corpus after adding scripts, run the extractor (it needs PyYAML), then rewrite
 the expected parses:

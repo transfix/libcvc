@@ -145,7 +145,7 @@ std::string parse_archetypes(const Value &v, std::vector<avatar_archetype> &out,
     arch.id = id;
     const std::string at = where + " " + id + ":";
     if (!a.is_map())
-      return at + " expects a map (body:, controllers:, or vehicle:)";
+      return at + " expects a map (body:, controllers:, skin:, or vehicle:)";
     for (const auto &[key, val] : a.entries) {
       if (key == "body") {
         if (std::string e = parse_body(val, at + " body:", arch.body, warnings); !e.empty())
@@ -157,6 +157,25 @@ std::string parse_archetypes(const Value &v, std::vector<avatar_archetype> &out,
         if (!val.is_scalar() || val.scalar.empty())
           return at + " vehicle: expects a vehicle archetype's id";
         arch.vehicle = val.scalar;
+      } else if (key == "skin") {
+        if (val.is_scalar() && !val.scalar.empty()) {
+          arch.skin = val.scalar;
+        } else if (val.is_map()) {
+          for (const auto &[k, x] : val.entries) {
+            if ((k == "file" || k == "texture") && (!x.is_scalar() || x.scalar.empty()))
+              return at + " skin: " + k + ": expects a file's name";
+            if (k == "file")
+              arch.skin = x.scalar;
+            else if (k == "texture")
+              arch.skin_texture = x.scalar;
+            else
+              warn(warnings, at + " skin: unknown key '" + k + "', ignored");
+          }
+          if (arch.skin.empty())
+            return at + " skin: names no file:";
+        } else {
+          return at + " skin: expects an SKN file's name, or {file:, texture:}";
+        }
       } else {
         warn(warnings, at + " unknown key '" + key + "', ignored");
       }
@@ -1010,8 +1029,9 @@ const avatar_controller *world_rules::find_controller(const std::string &id) con
   return nullptr;
 }
 
-const avatar_controller &world_rules::controller() const {
-  const avatar_archetype &a = avatar();
+const avatar_controller &world_rules::controller() const { return controller_of(avatar()); }
+
+const avatar_controller &world_rules::controller_of(const avatar_archetype &a) const {
   const avatar_controller *c = a.controllers.empty() ? nullptr : find_controller(a.controllers[0]);
   return c ? *c : fallback_controller;
 }
@@ -1120,7 +1140,8 @@ bool fleet_metric_known(const std::string &metric) {
 world_rules default_world_rules() { return world_rules{}; }
 
 bool controller_kernel_known(const std::string &kernel, int version) {
-  return kernel == "walker" && (version == 1 || version == 2);
+  return (kernel == "walker" && (version == 1 || version == 2)) ||
+         (kernel == "humanoid" && version == 1);
 }
 
 std::string check_world_rules(const world_rules &r) {
@@ -1143,7 +1164,7 @@ std::string check_world_rules(const world_rules &r) {
       return at + " is defined twice";
     if (!controller_kernel_known(c.kernel, c.version))
       return at + ": this build has no kernel " + c.kernel + "@" + std::to_string(c.version) +
-             " (it runs walker@1 and walker@2)";
+             " (it runs walker@1, walker@2 and humanoid@1)";
     for (const auto &[name, v] : c.params) {
       if (!cvc::state::isValidStateName(name))
         return at + ": param '" + name + "' is not a name";
@@ -1162,6 +1183,19 @@ std::string check_world_rules(const world_rules &r) {
       if (!(w.wade_depth < w.swim_depth))
         return at + ": walker@2's wade_depth must be below its swim_depth";
     }
+    if (c.kernel == "humanoid" && c.version == 1) {
+      // Within what the G1's policy tracks (cvc::physics::g1_walk_policy: vx -0.8 to 1, vy +-0.5,
+      // wz +-1).
+      const avatar_humanoid h = avatar_humanoid_of(c.params);
+      if (!(h.max_vx > 0.0 && h.max_vx <= 1.0))
+        return at + ": humanoid@1's max_vx must be above 0 and at most 1 m/s";
+      if (!(h.max_vy >= 0.0 && h.max_vy <= 0.5))
+        return at + ": humanoid@1's max_vy must be from 0 to 0.5 m/s";
+      if (!(h.max_wz >= 0.0 && h.max_wz <= 1.0))
+        return at + ": humanoid@1's max_wz must be from 0 to 1 rad/s";
+      if (!(h.k_yaw > 0.0))
+        return at + ": humanoid@1's k_yaw must be above 0";
+    }
   }
 
   if (r.archetypes.empty())
@@ -1174,6 +1208,8 @@ std::string check_world_rules(const world_rules &r) {
     if (!archetypes.insert(a.id).second)
       return at + " is defined twice";
     if (!a.vehicle.empty()) { // its body is the vehicle's: checked against vehicles: below
+      if (!a.skin.empty())
+        return at + " is a vehicle: skin: is a person's";
       bool offered = false;
       for (const vehicle_archetype &v : r.vehicles)
         offered = offered || v.id == a.vehicle;

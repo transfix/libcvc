@@ -90,6 +90,14 @@ struct training_history {
   std::vector<std::string> missing;             // blobs named that are not there
   std::vector<std::string> skipped;             // blobs of another kind (a .pt needs torch)
   std::vector<training_series> series;
+  // The header record (JSON, "{}" without one) and the world fields a many-world trainer writes
+  // there (cvc.nav.coef_train_history/v1, NAV_TRAINING.md): the split's family id, the split's
+  // id, the role trained on ("" for a list of ids or one scene), and the world ids drawn. A
+  // header whose `worlds` is an object (GRL-SNAM's: split, family, train.role, train.ids) is read
+  // the same way; a field given as a list (several splits) is left empty.
+  std::string header = "{}";
+  std::string family, split, role;
+  std::vector<std::string> worlds;
   // A series by name, or null.
   const training_series *find(const std::string &name) const;
 };
@@ -125,8 +133,9 @@ scrub_scenario default_scenario(int agents = 4, unsigned seed = 0, long ticks = 
 // free ground 4 m clear of anything blocked and 12 m apart, each to a goal drawn the same way (12 m
 // from every start and every other goal) at least 0.3 of the world's span away, all from `seed` the
 // same on every platform; on nav's kinematic bicycle (set `plant` for another). `world` names it
-// (the scenario's name and its world_id, "nav-lab:<world>"). The scenario keeps the grid only: the
-// world's meshes, which a view draws and a plant collides with, stay the host's. Throws
+// (the scenario's name and its world_id, "nav-lab:<world>"; a world's id, 64 hex, is its world_id
+// as it is, and each checkpoint's run log names the world by it). The scenario keeps the grid
+// only: the world's meshes, which a view draws and a plant collides with, stay the host's. Throws
 // std::runtime_error for a grid with too little free ground.
 scrub_scenario grid_scenario(const world_grid &g, int agents, std::uint64_t seed, long ticks,
                              const std::string &world, double scale = 0.05);

@@ -394,6 +394,61 @@ world:
   EXPECT_NE(why.find("vehicle: expects a vehicle archetype's id"), std::string::npos) << why;
 }
 
+// A person may be drawn as a character (section 18.12): skin: names its SKN file, alone or with the
+// image that colours it, and the room's tree carries both to its clients (a skin taken away goes
+// from the tree too). A vehicle is no person: a skin on one is refused.
+TEST(WorldRulesTest, AnAvatarArchetypeMayNameASkin) {
+  if (!ca::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  std::string why;
+  ca::world_rules r = rules_of(R"(
+world:
+  avatars:
+    archetypes:
+      person: { body: { mass: 80 } }
+      g1: { skin: unitree_g1_mannequin.skn }
+      dressed: { skin: { file: unitree_g1_mannequin.skn, texture: mannequin_basecolor.png } }
+)",
+                               why);
+  ASSERT_EQ(why, "");
+  ASSERT_EQ(r.archetypes.size(), 3u);
+  EXPECT_EQ(r.archetypes[0].skin, "");
+  EXPECT_EQ(r.archetypes[1].skin, "unitree_g1_mannequin.skn");
+  EXPECT_EQ(r.archetypes[1].skin_texture, "");
+  EXPECT_EQ(r.archetypes[2].skin, "unitree_g1_mannequin.skn");
+  EXPECT_EQ(r.archetypes[2].skin_texture, "mannequin_basecolor.png");
+
+  cvc::app app;
+  rc::write_avatar_archetypes(app, "r", r.archetypes, 100);
+  std::vector<ca::avatar_archetype> back;
+  ASSERT_TRUE(rc::read_avatar_archetypes(app, "r", back));
+  EXPECT_EQ(back, r.archetypes);
+  r.archetypes[2].skin.clear();
+  r.archetypes[2].skin_texture.clear();
+  rc::write_avatar_archetypes(app, "r", r.archetypes, 200);
+  ASSERT_TRUE(rc::read_avatar_archetypes(app, "r", back));
+  EXPECT_EQ(back[2].skin, "") << "a skin taken away goes";
+  EXPECT_EQ(back[2].skin_texture, "");
+  EXPECT_EQ(back[1].skin, "unitree_g1_mannequin.skn");
+
+  rules_of("world: { avatars: { archetypes: { p: { skin: { texture: a.png } } } } }", why);
+  EXPECT_NE(why.find("skin: names no file:"), std::string::npos) << why;
+  rules_of("world: { avatars: { archetypes: { p: { skin: [a, b] } } } }", why);
+  EXPECT_NE(why.find("skin: expects an SKN file's name"), std::string::npos) << why;
+  rules_of(R"(
+world:
+  vehicles:
+    archetypes:
+      rover: { plant: kinematic, vehicle: { preset: roboracer }, controllers: [nav@1, none] }
+  avatars:
+    archetypes:
+      person: {}
+      racer: { vehicle: rover, skin: a.skn }
+)",
+           why);
+  EXPECT_NE(why.find("is a vehicle: skin: is a person's"), std::string::npos) << why;
+}
+
 // People the world starts with (world: avatars: start:; ARIADNE_WORLDS.md section 18.4, OW3): a
 // person whose driver is a navigator. The relay runs them; they are not one of the room's rules
 // sections.

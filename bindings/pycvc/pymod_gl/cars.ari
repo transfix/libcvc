@@ -3,17 +3,20 @@
 #
 # Everything here is the state tree, so this file can carry a whole configuration in its init:
 #   run.*        the run: the world (data | generated | flat), cars, controller, ticks per frame
-#   nav_plant.*  the plant (libcvc's plant_host): `vehicle` switches it live; latency, margins
-#   nav.*        the navigator and nav's bicycle (sim_world::pull): nav.vehicle.vmax, a_max,
-#                d_hat, rr, k_steer, risk_governor, ... (units and ranges: Settings' tooltips)
+#   nav_plant.*  `vehicle`: the plant the cars drive on (an archetype below and its plant)
+#   nav.*        the world's navigators (sim_world::pull, read before each tick): nav.range_m,
+#                nav.vehicle.d_hat, rr, k_steer, ... (units and ranges: Settings' tooltips)
 #   ctl.*        your controller's parameters (PARAMS in cars.py)
 #   world.*      the terrain generator's (World: generated)
-# The Settings apply on the next tick; Vehicle switches the plant at once (the cars keep their
-# poses); Cars, World and Controller rebuild the run.
+# The Settings apply on the next tick; Vehicle, Cars, World and Controller spawn the cars again.
 #
-# The world: the data: block's city (Austin from cvcpkg.org by default; Run's URI loads another
-# package or a local bundle), a generated world (the World window; Python generates it from the
-# world.* keys and the scene's generated_world node draws the same world), or a flat square.
+# The cars are this document's own world's vehicles (ARIADNE_WORLDS.md section 18.11, OW7k): its
+# world: vehicles: archetypes, in the scene's physics world on its clock, drawn as the world draws
+# its vehicles, your controller's command as each car's intent (pycvc_gl.cars.HostCars). The world
+# is the scene's, one node per world (`world: <name>`), and run.world picks it
+# (scene.world.source): the data: block's city (Austin from cvcpkg.org by default; Run's URI
+# loads another package or a local bundle), a generated world (the World window's world.* keys,
+# which the scene's generated_world node reads), or a flat walled square.
 #
 # Settings, World, Rasters, the coefficient plots and Run's world choice come from the package's
 # cars_panels.ari (cvc://cars_panels.ari: pycvc_gl.cars adds its directory to the component path).
@@ -23,7 +26,21 @@ import: cvc://cars_panels.ari
 
 meta:
   name: Cars (your controller)
-  min_libcvc: 4.0.9
+  min_libcvc: 4.0.16
+
+requires:
+  - scene.physics                   # the world and its vehicles run on every host, headless too
+  - {name: net, optional: true}     # Austin from cvcpkg.org; else a local bundle or another world
+
+world:
+  vehicles:
+    archetypes:
+      humvee:
+        vehicle: humvee
+        controllers: [nav@1, none, external]
+      roboracer:
+        vehicle: roboracer
+        controllers: [nav@1, none, external]
 
 data:
   city:
@@ -85,7 +102,7 @@ windows:
         bind: nav_plant.vehicle
         options: [Kinematic bicycle, Humvees (Jolt), RoboRacers (Jolt), Humvees and RoboRacers, Dynamic Humvees, Dynamic RoboRacers, Dynamic 4-wheel Humvees]
         values: [kinematic, humvee, roboracer, "humvee,roboracer", dynamic, "dynamic:roboracer", dynamic4w]
-        tooltip: "switches the plant at once; the cars keep their poses and start at rest"
+        tooltip: "spawns the cars again on that plant"
       - slider_int: Cars
         bind: run.cars
         lo: 1
@@ -223,6 +240,8 @@ windows:
 scene:
   chrome: false
   background: { top: [0.38, 0.54, 0.78], bottom: [0.78, 0.83, 0.88] }
+  physics: {}
+  world: { source: data, cell: 2 }      # run.world switches it (scene.world.source)
   shadows:
     enabled: true
     resolution: 4096
@@ -242,14 +261,47 @@ scene:
       environment: 0.5
       ambient: 0.32
   nodes:
-    # World: City. The data: block's city (or what Run's Load points data.city at): its terrain with
-    # the aerial image draped, and its buildings.
+    # World: City (data). The data: block's city (or what Run's Load points data.city at): its
+    # terrain with the aerial image draped, and its buildings, 600 m of it.
     - node: city
+      world: data
       source: { data: city }
-      visible: { bind: view.city, default: false }
-    # World: Generated. libcvc's generator, from the world.* keys above (Python makes the same world
-    # for the cars, the navigator and the physics).
+      region: [-300, -300, 300, 300]
+      body: static
+    # World: Generated. libcvc's generator, from the world.* keys above.
     - node: gen
+      world: generated
       type: generated_world
       look: soft
-      visible: { bind: view.generated, default: false }
+      body: {}
+    # World: Flat. An open square 40 Humvee lengths across, walled at its edge.
+    - node: square
+      world: flat
+      source: { box: { size: [193.6, 193.6, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      material: { color: [0.45, 0.50, 0.40] }
+      body: static
+    - node: wall_s
+      world: flat
+      source: { box: { size: [193.6, 2.42, 5.8] } }
+      transform: { position: [0, -95.59, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_n
+      world: flat
+      source: { box: { size: [193.6, 2.42, 5.8] } }
+      transform: { position: [0, 95.59, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_w
+      world: flat
+      source: { box: { size: [2.42, 193.6, 5.8] } }
+      transform: { position: [-95.59, 0, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_e
+      world: flat
+      source: { box: { size: [2.42, 193.6, 5.8] } }
+      transform: { position: [95.59, 0, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static

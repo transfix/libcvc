@@ -1,0 +1,22 @@
+staticMolecule tests/1ACB_R_U_1.7.f2d
+movingMolecule tests/1ACB_L_U.f2d
+staticMoleculePQR tests/1ACB_R_U.pqr
+movingMoleculePQR tests/1ACB_L_U.pqr
+staticMoleculeQUAD tests/1ACB_R_U.quad
+movingMoleculeQUAD tests/1ACB_L_U.quad
+rmsdAtoms tests/1ACB_rmsd_backbone_unbound_10.0.txt
+outFile tests/1ACB_out.txt
+
+rotFile deg15.mtx
+numRot 100000
+effGridFile fftw-rank.txt
+
+complexType E
+numSolutions 20000
+rerank true
+numRerank 2000
+
+breakDownScores true
+
+numThreads 4
+

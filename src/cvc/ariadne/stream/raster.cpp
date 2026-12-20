@@ -298,9 +298,12 @@ std::unique_ptr<raster_stream> raster_stream::open(app &ctx, const raster_params
   };
   if (p.w <= 0 || p.h <= 0 || p.w > kMaxSide || p.h > kMaxSide)
     return fail("a raster is 1 to " + std::to_string(kMaxSide) + " pixels a side");
+  if (!p.keep_in_state && !p.mirror.empty())
+    return fail("a raster that keeps nothing in state has no mirror");
   stream_params sp;
   sp.id = p.id;
   sp.root_path = p.root_path;
+  sp.descriptor = p.keep_in_state;
   sp.format.kind = frame_kind::video_raw;
   sp.format.codec = kRasterCodec;
   sp.format.w = p.w;
@@ -322,8 +325,10 @@ std::unique_ptr<raster_stream> raster_stream::open(app &ctx, const raster_params
       std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(p.w) * p.h * 4, 0);
   r->mirror_ = p.mirror;
   // Its frames are kept in state at its own token (so a consumer that subscribes late catches up
-  // there, raster_catch_up), and at `mirror` too when one is named.
-  r->mirrors_.push_back(r->stream_->token());
+  // there, raster_catch_up), and at `mirror` too when one is named; nowhere when it keeps nothing
+  // in state.
+  if (p.keep_in_state)
+    r->mirrors_.push_back(r->stream_->token());
   if (!r->mirror_.empty() && r->mirror_ != r->stream_->token())
     r->mirrors_.push_back(r->mirror_);
   for (const std::string &path : r->mirrors_) {
@@ -444,6 +449,12 @@ void raster_stream::write_mirror(const std::vector<std::uint8_t> &frame, bool ke
     // Last: a client that sees the number holds the frames up to it.
     write_node(ctx_, child(path, "frame")).value(number);
   }
+}
+
+std::size_t raster_frame_max(int w, int h) noexcept {
+  if (w <= 0 || h <= 0)
+    return kHeader;
+  return kHeader + 64 * 16 + 16 + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4;
 }
 
 // --- the mirror, followed ------------------------------------------------------------------------
@@ -569,6 +580,96 @@ int raster_follower::poll() {
       send(std::make_shared<std::vector<std::uint8_t>>(bytes.begin(), bytes.end()));
   });
   return published;
+}
+
+// --- a raster painted elsewhere ------------------------------------------------------------------
+
+std::unique_ptr<raster_relay> raster_relay::open(app &ctx, const std::string &root_path,
+                                                 const std::string &id, int w, int h,
+                                                 std::string *error) {
+  const auto fail = [&](const std::string &why) -> std::unique_ptr<raster_relay> {
+    if (error)
+      *error = why;
+    return nullptr;
+  };
+  if (w <= 0 || h <= 0 || w > kMaxSide || h > kMaxSide)
+    return fail("a raster is 1 to " + std::to_string(kMaxSide) + " pixels a side");
+  // The stream as raster_stream::open makes it, keeping nothing in state.
+  stream_params sp;
+  sp.id = id;
+  sp.root_path = root_path;
+  sp.descriptor = false;
+  sp.format.kind = frame_kind::video_raw;
+  sp.format.codec = kRasterCodec;
+  sp.format.w = w;
+  sp.format.h = h;
+  sp.format.stride = w * 4;
+  sp.format.bytes = kHeader;
+  sp.expected_subscribers = 4;
+  sp.subscriber_depth = 8;
+  std::unique_ptr<raster_relay> r(new raster_relay(ctx));
+  r->stream_ = stream::open(ctx, sp);
+  if (!r->stream_)
+    return fail("no stream '" + id + "' (an empty or dotted id, or one already live there)");
+  r->w_ = w;
+  r->h_ = h;
+  return r;
+}
+
+raster_relay::raster_relay(app &ctx) : ctx_(ctx) {}
+
+raster_relay::~raster_relay() {
+  if (stream_)
+    stream_->close();
+}
+
+const std::string &raster_relay::token() const { return stream_->token(); }
+
+std::uint64_t raster_relay::bytes() const noexcept {
+  return static_cast<std::uint64_t>(canvas_.image().width()) * canvas_.image().height() * 4;
+}
+
+void raster_relay::send(std::shared_ptr<std::vector<std::uint8_t>> bytes) {
+  const std::uint8_t *data = bytes->data();
+  const std::size_t size = bytes->size();
+  stream_->channel().publish_external(data, size, 0.0, std::shared_ptr<void>(std::move(bytes)));
+  stream_->post_seq(stream_->channel().last_seq());
+}
+
+int raster_relay::key_for_new_subscribers() {
+  const std::size_t subs = stream_->channel().subscriber_count();
+  const bool joined = subs > subscribers_;
+  subscribers_ = subs;
+  if (!joined || !canvas_.synced())
+    return 0;
+  send(std::make_shared<std::vector<std::uint8_t>>(
+      encode_raster_frame(canvas_.image().data(), w_, h_, canvas_.number(), true, {})));
+  return 1;
+}
+
+int raster_relay::poll() { return key_for_new_subscribers(); }
+
+bool raster_relay::push(const std::uint8_t *data, std::size_t size, std::string *error) {
+  const auto fail = [&](const std::string &why) {
+    if (error)
+      *error = why;
+    return false;
+  };
+  if (size > raster_frame_max(w_, h_))
+    return fail("a frame of " + std::to_string(size) + " bytes, more than a key frame of a " +
+                std::to_string(w_) + " x " + std::to_string(h_) + " raster takes");
+  raster_frame_view f;
+  if (!decode_raster_frame(data, size, f))
+    return fail("not a raster frame (rgba8.patch)");
+  if (f.w != w_ || f.h != h_)
+    return fail("a frame of a " + std::to_string(f.w) + " x " + std::to_string(f.h) +
+                " raster, not of this " + std::to_string(w_) + " x " + std::to_string(h_) + " one");
+  key_for_new_subscribers();
+  if (!canvas_.apply(f).applied)
+    return true; // after a gap, until a key frame
+  send(std::make_shared<std::vector<std::uint8_t>>(data, data + size));
+  ++frames_;
+  return true;
 }
 
 } // namespace stream

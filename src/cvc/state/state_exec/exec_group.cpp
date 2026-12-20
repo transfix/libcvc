@@ -203,6 +203,8 @@ exec_group::exec_group(options o) : impl_(std::make_unique<impl>()) {
     m.random.seed = *m.opts.seed;
   m.sched->set_cycle_registry(m.registry.get());
   m.sched->set_random_stream(&m.random);
+  if (m.opts.coverage) // DSL coverage: the group's shard, which its scheduler binds and merges
+    m.sched->set_coverage(m.opts.coverage);
   // Stage S: the group's runs, each setting it gives; the one it doesn't give stays the tree's
   // (else CVC_EXEC_SLICE_STEPS and 1 ms).
   if (m.opts.slice_steps)
@@ -639,6 +641,12 @@ void exec_group::install(const environment_ptr &env, const std::string &name, na
 bool exec_group::failed() const { return impl_->failed.load(std::memory_order_acquire); }
 
 cycle_registry *exec_group::registry() const { return impl_->registry.get(); }
+
+void exec_group::merge_coverage() {
+  impl &m = *impl_;
+  const async_scheduler::pump_owner_scope token(*m.sched); // nothing steps it meanwhile
+  m.sched->merge_coverage();
+}
 
 detail::verify_walk_counts_result detail::verify_walk_counts(const exec_group &group) noexcept {
   return group.impl_->walked;

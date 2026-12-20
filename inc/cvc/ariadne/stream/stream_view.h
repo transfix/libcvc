@@ -82,12 +82,19 @@ public:
   // `out`, when a frame newer than the one this view last drew arrived.
   bool pull(const std::string &key, const std::string &token, cvc::image &out);
 
+  // Seconds since the view `key` last pulled a new frame (one that would not decode too), or -1
+  // before its first since it was bound. A peer's camera that has stopped coming (its page hidden)
+  // is shown as paused from this (ARIADNE_CALLS.md §3.2 CR2c).
+  double since_frame_s(const std::string &key) const;
+
 private:
   struct slot {
     std::string token;                 // the token this slot is subscribed to
-    stream_channel *bound = nullptr;   // the channel it subscribed against (switch / reopen check)
+    stream_channel *bound = nullptr;   // the channel it subscribed against, valid while
+    std::uint64_t install = 0;         // its token's install is this one (switch / reopen check)
     std::shared_ptr<subscription> sub; // null until bound, and after a release
     std::int64_t last_seq = -1;
+    double frame_s = -1.0; // the steady clock's seconds at its last new frame
   };
   cvc::app &app_;
   std::map<std::string, slot> slots_;

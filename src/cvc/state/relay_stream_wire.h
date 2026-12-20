@@ -96,6 +96,7 @@ inline bool decode(pb::Frame &in, relay_stream_frame &out) {
     out.type = relay_stream_frame::kind::credit;
     out.stream_id = std::move(*c->mutable_stream_id());
     out.credit = c->bytes();
+    out.handshake = std::move(*c->mutable_handshake());
     return true;
   }
   case pb::Frame::kStreamData: {
@@ -112,6 +113,7 @@ inline bool decode(pb::Frame &in, relay_stream_frame &out) {
     out.stream_id = std::move(*c->mutable_stream_id());
     out.code = decode_code(c->code());
     out.reason = std::move(*c->mutable_reason());
+    out.by_relay = c->by_relay();
     return true;
   }
   default:
@@ -138,6 +140,8 @@ inline void encode(relay_stream_frame &&in, pb::Frame &out) {
     pb::StreamCredit *c = out.mutable_stream_credit();
     c->set_stream_id(std::move(in.stream_id));
     c->set_bytes(in.credit);
+    if (!in.handshake.empty())
+      c->set_handshake(std::move(in.handshake));
     break;
   }
   case relay_stream_frame::kind::data: {
@@ -153,6 +157,8 @@ inline void encode(relay_stream_frame &&in, pb::Frame &out) {
     c->set_code(encode_code(in.code));
     if (!in.reason.empty())
       c->set_reason(std::move(in.reason));
+    if (in.by_relay)
+      c->set_by_relay(true);
     break;
   }
   }

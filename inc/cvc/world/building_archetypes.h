@@ -40,7 +40,7 @@
 
 namespace cvc {
 class app;
-class model; // cvc::read_model result (inc/cvc/model/model_file_io.h)
+struct model; // cvc::read_model result (inc/cvc/model/model.h: a struct, as MSVC's names say)
 
 namespace world {
 

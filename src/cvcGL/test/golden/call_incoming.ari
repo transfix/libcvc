@@ -1,0 +1,21 @@
+# call_incoming.ari — golden: components/call.ari's incoming-call dialog (ARIADNE_CALLS.md §5,
+# CR4): a video call from a guest in a group, with the warning the app sets (someone the user
+# blocked is in it), Accept with audio, Accept with video and Decline. Its ring is
+# data/call_fakes.ari's audio-tone, which plays nothing.
+
+meta: { name: golden incoming call, min_libcvc: 4.0.16 }
+
+import: [cvc://components/call.ari, data/call_fakes.ari]
+
+init: |
+  (state-set "incoming.from" "Ana Lima")
+  (state-set "incoming.guest" "1")
+  (state-set "incoming.video" "1")
+  (state-set "incoming.group" "Design team")
+  (state-set "incoming.warn" "Someone you blocked is in this call.")
+  (state-set "incoming.open" "1")
+
+windows:
+  - include: call_incoming
+
+on_tick: (call-incoming-step "incoming")

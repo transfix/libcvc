@@ -351,10 +351,15 @@ std::string state::valueTypeName() {
   return _valueTypeName;
 }
 
-// Set the declared value type directly, without touching the value or emitting a change signal.
-// Replication apply/snapshot uses this to preserve a value's source type across a receive-only node
-// (see the header). Deliberately signal-free: the value itself is set separately, under the sync
-// adapter's thread-suppression guard, so this must not re-enter the journal.
+std::pair<std::string, std::string> state::valueAndTypeName() {
+  boost::this_thread::interruption_point();
+  boost::mutex::scoped_lock lock(_mutex);
+  return {_value, _valueTypeName};
+}
+
+// Set the declared value type directly, without touching the value or emitting a change signal
+// (see the header). Replication's apply and snapshot resync write text and type together with
+// valueWithType() instead, so a change of type alone reaches a peer's watchers.
 void state::valueTypeName(const std::string &typeName) {
   boost::this_thread::interruption_point();
   boost::mutex::scoped_lock lock(_mutex);
@@ -577,32 +582,49 @@ std::vector<std::string> state::values(bool unique) {
 // 02/18/2012 -- Joe R. -- Creation.
 // 03/15/2012 -- Joe R. -- Added initialized flag.
 state &state::value(const std::string &v, bool setValueType) {
+  if (!setValueType)
+    return assignValue(v, nullptr, /*typeCounts=*/false);
+  // A local, not a static: libcvc keeps no process-wide state, and the name fits the string's
+  // own buffer, so this allocates nothing.
+  const std::string string_type("std::string");
+  return assignValue(v, &string_type, /*typeCounts=*/false);
+}
+
+// --------------------
+// state::valueWithType
+// --------------------
+// Purpose:
+//   A typed write: the value and its type name together, where a change of type alone is a
+//   change (see the header).
+state &state::valueWithType(const std::string &v, const std::string &typeName) {
+  return assignValue(v, &typeName, /*typeCounts=*/true);
+}
+
+state &state::assignValue(const std::string &v, const std::string *type, bool typeCounts) {
   boost::this_thread::interruption_point();
 
   // One hold of the lock reads all the write depends on: whether it routes through a link, whether
   // the node is read-only, and whether `v` is its value already (a publisher's every-frame write
-  // of an unchanged value then costs one lock and no copy).
+  // of an unchanged value then costs one lock and no copy). For a typed write, the value is the
+  // text and its type name.
   bool route = false, read_only = false, equal = false;
   {
     boost::mutex::scoped_lock lock(_mutex);
     route = !_linkTarget.empty() && _linkMode == link_mode::transparent && _linkWritable;
     if (!route) {
       read_only = _readOnly;
-      equal = _value == v;
+      equal = _value == v && (!typeCounts || _valueTypeName == *type);
     }
   }
 
   // Phase 8: writes through a writable transparent link route to the
-  // resolved target. Opaque links and non-writable transparent links
+  // resolved target, when every link on the chain writes through (resolveWriteLink
+  // throws otherwise). Opaque links and non-writable transparent links
   // accept writes on the link node itself (the historical default).
   if (route) {
-    link_resolution r = resolveLink();
-    if (r.kind == link_resolution_kind::resolved && r.target != nullptr && r.target != this) {
-      r.target->value(v, setValueType);
-      return *this;
-    }
-    throw read_only_error(boost::str(
-        boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+    link_resolution r = resolveWriteLink();
+    r.target->assignValue(v, type, typeCounts);
+    return *this;
   }
 
   // Check if this state is read-only
@@ -621,8 +643,8 @@ state &state::value(const std::string &v, bool setValueType) {
     _initialized = true;
     _revision.fetch_add(1, std::memory_order_release);
 
-    if (setValueType)
-      _valueTypeName = std::string("std::string");
+    if (type)
+      _valueTypeName = *type;
 
     // Notify any threads waiting for value
     _valueCondition.notify_all();
@@ -640,8 +662,9 @@ state &state::value(const std::string &v, bool setValueType) {
 // Purpose:
 //   Atomic single-node updates: the compare (or the computation) and the assignment under one
 //   hold of the node's mutex (docs/STATE_EXEC_LOCKS.md, 4.4). See the header.
-std::string
-state::atomicUpdate(const std::function<bool(const std::string &old, std::string &out)> &next) {
+std::string state::atomicUpdate(
+    const std::function<bool(const std::string &old, std::string &out)> &next,
+    const std::function<std::string(const std::string &, const std::string &)> *rule) {
   boost::this_thread::interruption_point();
 
   // The node a read through a transparent link sees (the DSL's state-get reads through any
@@ -664,10 +687,7 @@ state::atomicUpdate(const std::function<bool(const std::string &old, std::string
         throw read_only_error(
             boost::str(boost::format("Cannot update through non-writable transparent link: %1%") %
                        fullName()));
-      pin = resolveLink();
-      if (pin.kind != link_resolution_kind::resolved || pin.target == nullptr || pin.target == this)
-        throw read_only_error(boost::str(
-            boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+      pin = resolveWriteLink();
       target = pin.target;
     }
   }
@@ -682,11 +702,13 @@ state::atomicUpdate(const std::function<bool(const std::string &old, std::string
     old = target->_value;
     std::string out;
     if (next(old, out) && out != old) { // an exception from next leaves the node as it was
+      // So does one from the rule: the type is decided before anything is written.
+      std::string type = rule ? (*rule)(target->_valueTypeName, out) : std::string("std::string");
       target->_value = std::move(out);
       target->_lastMod = boost::posix_time::microsec_clock::universal_time();
       target->_initialized = true;
       target->_revision.fetch_add(1, std::memory_order_release);
-      target->_valueTypeName = std::string("std::string");
+      target->_valueTypeName = std::move(type);
       target->_valueCondition.notify_all();
       changed = true;
     }
@@ -700,31 +722,52 @@ state::atomicUpdate(const std::function<bool(const std::string &old, std::string
   return old;
 }
 
+// Without a rule, a changed value's type name becomes "std::string" (an empty rule means that).
 bool state::compareAndSetValue(const std::string &expected, const std::string &desired) {
-  bool matched = false;
-  atomicUpdate([&](const std::string &old, std::string &out) {
-    matched = old == expected;
-    if (matched)
-      out = desired;
-    return matched;
-  });
-  return matched;
+  return compareAndSetValue(expected, desired, value_type_rule());
 }
 
 std::string state::exchangeValue(const std::string &desired) {
-  return atomicUpdate([&](const std::string &, std::string &out) {
-    out = desired;
-    return true;
-  });
+  return exchangeValue(desired, value_type_rule());
 }
 
 std::string state::updateValue(const std::function<std::string(const std::string &)> &f) {
+  return updateValue(f, value_type_rule());
+}
+
+bool state::compareAndSetValue(const std::string &expected, const std::string &desired,
+                               const value_type_rule &rule) {
+  bool matched = false;
+  atomicUpdate(
+      [&](const std::string &old, std::string &out) {
+        matched = old == expected;
+        if (matched)
+          out = desired;
+        return matched;
+      },
+      rule ? &rule : nullptr);
+  return matched;
+}
+
+std::string state::exchangeValue(const std::string &desired, const value_type_rule &rule) {
+  return atomicUpdate(
+      [&](const std::string &, std::string &out) {
+        out = desired;
+        return true;
+      },
+      rule ? &rule : nullptr);
+}
+
+std::string state::updateValue(const std::function<std::string(const std::string &)> &f,
+                               const value_type_rule &rule) {
   std::string result;
-  atomicUpdate([&](const std::string &old, std::string &out) {
-    out = f(old);
-    result = out;
-    return true;
-  });
+  atomicUpdate(
+      [&](const std::string &old, std::string &out) {
+        out = f(old);
+        result = out;
+        return true;
+      },
+      rule ? &rule : nullptr);
   return result;
 }
 
@@ -1117,13 +1160,9 @@ state &state::data(const boost::any &d) {
       writable_snapshot = _linkWritable;
     }
     if (is_link_snapshot && mode_snapshot == link_mode::transparent && writable_snapshot) {
-      link_resolution r = resolveLink();
-      if (r.kind == link_resolution_kind::resolved && r.target != nullptr && r.target != this) {
-        r.target->data(d);
-        return *this;
-      }
-      throw read_only_error(boost::str(
-          boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+      link_resolution r = resolveWriteLink();
+      r.target->data(d);
+      return *this;
     }
   }
 
@@ -1640,9 +1679,10 @@ state::state_ptr state::childThroughLinksShared(const std::string &path, bool re
   state *cur = this;
   for_each_state_key(path, [&](const std::string &key) {
     boost::this_thread::interruption_point();
-    // Descending into `cur`: a writable transparent link sends the walk to its target, a read-only
-    // one keeps it on the link node's own children (or refuses). A link node exists, so nothing
-    // was created on the way to one that is refused.
+    // Descending into `cur`: a writable transparent link sends the walk to its target (refused
+    // when its chain passes a link that does not write through), a read-only one keeps it on the
+    // link node's own children (or refuses). A link node exists, so nothing was created on the way
+    // to one that is refused.
     bool transparent, writable;
     {
       boost::mutex::scoped_lock lock(cur->_mutex);
@@ -1650,12 +1690,7 @@ state::state_ptr state::childThroughLinksShared(const std::string &path, bool re
       writable = cur->_linkWritable;
     }
     if (transparent && writable) {
-      link_resolution r = cur->resolveLink(hop_budget);
-      if (r.kind != link_resolution_kind::resolved || !r.target_owned || r.target == cur)
-        throw read_only_error(
-            boost::str(boost::format("Cannot write through unresolvable transparent link: %1%") %
-                       cur->fullName()));
-      cur = holds.link(std::move(r));
+      cur = holds.link(cur->resolveWriteLink(hop_budget));
     } else if (transparent && refuse_read_only) {
       throw read_only_error(boost::str(
           boost::format("Cannot write through read-only transparent link: %1%") % cur->fullName()));
@@ -1712,9 +1747,11 @@ state::link_resolution state::resolveLink(std::size_t hop_budget) {
 
   while (true) {
     std::string target;
+    bool writes_through = false;
     {
       boost::mutex::scoped_lock lock(cur->_mutex);
       target = cur->_linkTarget;
+      writes_through = cur->_linkMode == link_mode::transparent && cur->_linkWritable;
     }
     if (target.empty()) {
       // Terminal node: not a link.
@@ -1725,6 +1762,10 @@ state::link_resolution state::resolveLink(std::size_t hop_budget) {
       // reached it); empty iff the start node was itself the terminal.
       return result;
     }
+
+    // A link a write may not go through (visited.back() is this hop's path).
+    if (!writes_through && result.read_only_hop.empty())
+      result.read_only_hop = result.visited.back();
 
     if (result.hops >= hop_budget) {
       result.kind = link_resolution_kind::budget_exhausted;
@@ -1758,6 +1799,21 @@ state::link_resolution state::resolveLink(std::size_t hop_budget) {
     cur = cur_owned.get();
     result.target_pins = std::move(hop_pins);
   }
+}
+
+// The chain a write routed through this link follows (state.h). A link on it that does not write
+// through refuses the write there: following it would write what it only lets be read (SH12: a
+// read-write hole whose target is a read-only hole wrote the read-only hole's target).
+state::link_resolution state::resolveWriteLink(std::size_t hop_budget) {
+  link_resolution r = resolveLink(hop_budget);
+  if (r.kind != link_resolution_kind::resolved || r.target == nullptr || r.target == this)
+    throw read_only_error(boost::str(
+        boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+  if (!r.read_only_hop.empty())
+    throw read_only_error(boost::str(boost::format("Cannot write through read-only link: %1% "
+                                                   "(from %2%)") %
+                                     r.read_only_hop % fullName()));
+  return r;
 }
 
 // ---------------

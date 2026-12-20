@@ -136,6 +136,62 @@ TEST_F(StacklessEvaluatorTest, LetNested) {
             30);
 }
 
+// A malformed binding raises the TypeError the recursive evaluator's do_let raises, before its
+// value runs, first binding or later; (let ((1 2)) 3) once dereferenced a null symbol here.
+TEST_F(StacklessEvaluatorTest, LetRefusesAMalformedBinding) {
+  const auto type_error = [&](const std::string &script, const std::string &message) {
+    try {
+      eval(script);
+      ADD_FAILURE() << script << ": expected a TypeError";
+    } catch (const std::exception &e) {
+      EXPECT_NE(std::string(e.what()).find(message), std::string::npos)
+          << script << ": " << e.what();
+    }
+  };
+  const std::string shape = "let: each binding must be (name value)";
+  const std::string name = "let: binding name must be symbol";
+  type_error("(let ((1 2)) 3)", name);
+  type_error("(let ((\"a\" 2)) 3)", name);
+  type_error("(let (((a) 2)) 3)", name);
+  type_error("(let ((a)) 1)", shape);
+  type_error("(let ((a 1 2)) 1)", shape);
+  type_error("(let (5) 1)", shape);
+  type_error("(let ((a 1) (2 3)) a)", name);
+  type_error("(let ((a 1) (b)) a)", shape);
+  type_error("(let ((a 1) (b 2 3)) a)", shape);
+  type_error("(let ((a 1) 5) a)", shape);
+  // Checked before the value runs, as there: the bad binding's value is never evaluated.
+  EXPECT_EQ(eval_int("(begin (set n 0) "
+                     "(try (let ((a (<<- n 1)) (2 (<<- n 2))) a) (catch (TypeError e) n)))"),
+            1);
+  // The bindings of an eval'd let are a list the program can change while a value runs.
+  EXPECT_EQ(eval_int("(begin (set bs (list (list 'a 1) (list 'b 2))) "
+                     "(eval (list 'let bs '(+ a b))))"),
+            3);
+  type_error("(begin (set bs (list (list 'a (quote (set-nth bs 0 5))) (list 'b 2))) "
+             "(eval (list 'let bs 'b)))",
+             shape);
+  // Well-formed lets still run.
+  EXPECT_EQ(eval_int("(let ((a 1) (b (+ a 1))) (+ a b))"), 3);
+  EXPECT_EQ(eval_int("(let () 7)"), 7);
+}
+
+// The same on a scheduler, as a document runs it: the process fails with the TypeError, and the
+// host goes on.
+TEST(StacklessLet, AMalformedBindingFailsTheProcessNotTheHost) {
+  scheduler sched;
+  for (const std::string script : {"(let ((1 2)) 3)", "(let ((a 1) (b)) a)", "(let ((a 1) 5) a)"}) {
+    const int pid = sched.execute(script);
+    sched.run(std::uint64_t(100000));
+    const auto info = sched.get_process_info(pid);
+    ASSERT_TRUE(info) << script;
+    EXPECT_EQ(info->status, process_status::failed) << script;
+  }
+  const int ok = sched.execute(std::string("(let ((a 1) (b 2)) (+ a b))"));
+  sched.run(std::uint64_t(100000));
+  EXPECT_EQ(std::get<int64_t>(sched.get_result(ok)->v), 3);
+}
+
 // ─── String / List ─────────────────────────────────────────────────────────
 
 TEST_F(StacklessEvaluatorTest, StrConcat) {

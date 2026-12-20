@@ -1,0 +1,22 @@
+# component_run.ari — super_secondary_intrinsics_test's document: the super_secondary component
+# (cvc://components/mesh/super_secondary.ari) over a dataset the app makes (the test's generator,
+# the committed `dumbbell` input of tools/volrover-goldens), its job under `ss`. The test clicks Run
+# once the points are ready; on_tick puts the segments in the dataset as its outputs `segments`,
+# `segment` and `watertight`.
+
+meta:
+  name: super-secondary structures component test
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/mesh/super_secondary.ari
+
+data:
+  surface:
+    generate: super_secondary_test_case
+
+on_tick: (super-secondary-step "ss" "surface")
+
+windows:
+  - include: super_secondary
+    args: { job: ss, title: Segments }

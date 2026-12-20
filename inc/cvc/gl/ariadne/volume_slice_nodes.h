@@ -55,7 +55,9 @@ struct SceneNode;
 struct Value;
 } // namespace ariadne
 namespace gl {
+class GraphicsNode;
 namespace ariadne {
+struct tf_binding_options;
 
 // Register the "volume_slice" scene node type on `app`. Idempotent; call before realize_scene
 // (register_cvcgl_extensions does).
@@ -72,6 +74,22 @@ cvc::tf::model transfer_function_prop(const cvc::ariadne::SceneNode &n,
 // `where` names it in the warnings.
 cvc::tf::model transfer_function_value(const cvc::ariadne::Value &t, const std::string &where,
                                        std::vector<std::string> *warnings);
+
+// What a node's `transfer_function:` says about its binding, beside the model:
+//   fit_opacity: true  the seed's opacity is fitted to each volume's histogram until someone edits
+//                      the model (tf_binding_options::fit_opacity, cvc::tf::fit_opacity)
+//   follow: <id>       the node draws the model of the scene node <id> beside it (its sibling: for
+//                      a top-level node, another top-level one) instead of one of its own, as a
+//                      follower (tf_binding_options::publish false): two graphics of one volume
+//                      through one model, which every editor bound to it edits. The node's own
+//                      <node>.transfer_function goes unused, and so do the model keys given here.
+// Sets opt.fit_opacity and, for `follow` (allow_follow: volume_render's and volume_grid's; a
+// volume_slice shares a plane's model through volume_of:), opt.model_key and opt.publish. Returns
+// the model key followed, "" for none. `node` is the realized node: its state path names its
+// siblings'. Problems are appended to `warnings`, naming the node.
+std::string apply_transfer_function_options(const cvc::ariadne::SceneNode &n,
+                                            const GraphicsNode &node, tf_binding_options &opt,
+                                            bool allow_follow, std::vector<std::string> *warnings);
 
 } // namespace ariadne
 } // namespace gl

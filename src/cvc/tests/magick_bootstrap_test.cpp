@@ -7,6 +7,8 @@
 // executable of its own because that lookup runs once per process: in a process
 // where Magick is already up, removing the variables proves nothing.
 
+#include "temp_path.h"
+
 #include <cvc/core/app.h>
 #include <cvc/image/image.h>
 #include <gtest/gtest.h>
@@ -88,10 +90,11 @@ TEST(MagickBootstrapTest, PointsMagickAtTheCoderModules) {
 // only a direct Magick++ read shows that Magick's own decoders load.
 TEST(MagickBootstrapTest, RoundTripsPngAndJpegWithoutMagickEnvironment) {
   ASSERT_NO_FATAL_FAILURE(init_without_magick_env());
+  cvc_test::TempFiles files;
   for (const char *fmt : {"PNG", "JPEG"}) {
     Magick::Image cyan(Magick::Geometry(4, 4), Magick::ColorRGB(0.0, 1.0, 1.0));
     cyan.magick(fmt);
-    const std::string path = std::string(::testing::TempDir()) + "/cvc_magick_bootstrap." + fmt;
+    const std::string path = files.add(std::string("cvc_magick_bootstrap.") + fmt).string();
     cyan.write(path);
     Magick::Image back(path);
     EXPECT_EQ(back.magick(), fmt);
@@ -114,7 +117,8 @@ TEST(MagickBootstrapTest, CvcImageRoundTripsTiffWithoutMagickEnvironment) {
   unsigned char *p = a.data();
   for (int i = 0; i < 3 * 2 * 4; ++i)
     p[i] = static_cast<unsigned char>(i % 4 == 3 ? 255 : i * 9); // opaque: no alpha games
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_magick_bootstrap.tif";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_magick_bootstrap.tif").string();
   a.save(app, path);
   cvc::image b = cvc::image::load(app, path);
   ASSERT_EQ(b.width(), 3);

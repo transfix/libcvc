@@ -221,6 +221,28 @@ class Lab:
             self.recolor(name, color)  # single-color material (faithful; see recolor)
         return self
 
+    def add_segments(
+        self,
+        name: str,
+        segments: Iterable[tuple[Sequence[float], Sequence[float]]],
+        color: Color | None = None,
+    ):
+        """Add line segments, each a pair of (x, y, z) points, as one node."""
+        verts: FlatVerts = []
+        n = 0
+        for a, b in segments:
+            verts += [float(a[0]), float(a[1]), float(a[2]), float(b[0]), float(b[1]), float(b[2])]
+            n += 1
+        if n < 1:
+            raise ValueError("add_segments needs at least 1 segment")
+        g = self._pycvc.geometry(self._app)
+        g.add_vertices(verts)
+        g.add_lines(list(range(2 * n)))
+        self._scene.addGraphics(name, g)
+        if color is not None:
+            self.recolor(name, color)  # single-color material (faithful; see recolor)
+        return self
+
     def add_markers(
         self, name: str, positions: Iterable[Sequence[float]], color: Color | None = None
     ):

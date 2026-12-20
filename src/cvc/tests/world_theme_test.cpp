@@ -23,6 +23,8 @@
 // world_theme_test — model assets (sidecars, the catalog, reading an asset's glb), world themes
 // (the building and tree archetype draws, biome rules, JSON), and a themed generated world.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -139,7 +141,7 @@ std::vector<unsigned char> one_triangle_glb() {
 }
 
 fs::path temp_dir(const std::string &tag) {
-  fs::path d = fs::temp_directory_path() / ("cvc_world_theme_test_" + tag);
+  fs::path d = cvc_test::process_temp_path("cvc_world_theme_test_" + tag);
   std::error_code ec;
   fs::remove_all(d, ec);
   fs::create_directories(d);

@@ -99,7 +99,7 @@ emcmake cmake -G Ninja -S "$CVC_SOURCE_DIR" -B "$CVC_BUILD_DIR" \
 # Nor without the terminal backend, for ari's page. Nor, with the WebSocket transport, can it ship
 # without the rest of what an Ariadne conference client needs (arigl's conference mode, which a
 # page config sets up with CVC_ARIADNE_RELAY): the avatars' physics (joltphysics), Opus mics
-# (libopus) and device keys (openssl).
+# (libopus), device keys (openssl) and its streams' end-to-end encryption (libsodium).
 WANT=("Ariadne: .ari YAML loader ENABLED"
       "Ariadne: FTXUI terminal backend ENABLED"
       "cvcGL: Dear ImGui overlay ENABLED"
@@ -108,7 +108,8 @@ if [[ "$WS" == "ON" ]]; then
   WANT+=("cvc::state: WebSocket transport ENABLED"
          "cvc::physics Jolt backend ENABLED"
          "cvc::media: Opus mics with"
-         "cvc::state: device keys ENABLED")
+         "cvc::state: device keys ENABLED"
+         "cvc::net: E2EE with")
 fi
 for want in "${WANT[@]}"; do
   grep -qF "$want" "$CVC_BUILD_DIR/configure.log" \

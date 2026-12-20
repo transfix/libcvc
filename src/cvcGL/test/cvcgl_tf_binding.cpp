@@ -37,6 +37,8 @@
 // wait_overlays() (fe_lab's loads, scheduler tasks too, are pumped while the test waits for them).
 // Plain main, returns non-zero on failure (NDEBUG is defined, so no assert()).
 
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <boost/signals2.hpp>
 #include <chrono>
@@ -222,9 +224,10 @@ int main() {
   cvc::app app;
   app.properties("system.log_verbosity", "0");
   cvc::state &st = cvc::state::instance(app);
-  const std::string ballPath = "cvcgl_tf_binding_ball.rawiv";
+  cvc_test::TempFiles files;
+  const std::string ballPath = files.add("cvcgl_tf_binding_ball.rawiv").string();
   cvc::writeVolumeFile(app, ball(app, 17, 1.0), ballPath);
-  const std::string zeroPath = "cvcgl_tf_binding_zero.rawiv";
+  const std::string zeroPath = files.add("cvcgl_tf_binding_zero.rawiv").string();
   cvc::writeVolumeFile(app, ball(app, 5, 0.0), zeroPath); // every voxel 0: a degenerate range
 
   // ── legacy documents: seeded models, untouched renderer keys ────────────────────────────────

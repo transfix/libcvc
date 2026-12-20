@@ -252,6 +252,12 @@ public:
     /// are made, before any is pumped, and never changes it after, so S3c's forced-move trigger
     /// reads it on any thread without the set. Null: not a spawn group.
     std::shared_ptr<const std::vector<group_ref>> spawn_peers;
+    /// DSL coverage (coverage.h): the registry the scripts it is given to parse register in, and
+    /// its coverage shard merges into, at its teardown and at merge_coverage(). The group's
+    /// scheduler binds the shard (async_scheduler::set_coverage): one per group, so the group's
+    /// pump token gives it its one writer. The host keeps the registry alive past the group. Null
+    /// (the default): no coverage, nothing counted.
+    coverage_registry *coverage = nullptr;
     /// Tests: called inside each pump, holding the token (GR-12 throws from it).
     std::function<void(exec_group &)> pump_hook_for_test;
     /// Tests: called in the teardown between closing the lock port and the kills (GL-2).
@@ -263,7 +269,12 @@ public:
   /// its own registry and random stream, and the app's lock manager (S1.5). That makes the
   /// manager when nothing has yet, in the mode the tree says: a host that wants workers gives
   /// app::exec_pool(opts) first (S1-Q1), else a single manager keeps this group, and every group
-  /// of the app, on the caller of pump_all (logged once).
+  /// of the app, on the caller of pump_all (logged once). Its registration (a prefix, or a group
+  /// that is not an island) may turn the router on: then it tries group 0's pump token for a
+  /// moment on this thread (exec_router::register_prefix, F-E), as pycvc's run_all and
+  /// kill_owner's drain do. A frame trying it in that moment skips group 0 once, and a debug or
+  /// CVC_EXEC_VERIFY host calling group 0 without owning its pump in that moment fails
+  /// verification, as with those.
   explicit exec_group(options opts);
   /// The teardown (td 4.2, S1.5), in order, each step catching and logging what it throws: take
   /// the token (waiting for a pump in progress), close the lock port, kill every process, shut the
@@ -327,6 +338,10 @@ public:
   bool failed() const;
   /// The group's cycle registry, which its scheduler binds.
   cycle_registry *registry() const;
+  /// Merge what its coverage shard counted so far into options::coverage (nothing without one),
+  /// as its teardown does: taking the group's token, so between pumps (a fork-join round's end) or
+  /// inside the caller's own with_group (continuous mode). Another thread pumping it throws.
+  void merge_coverage();
   /// The group whose pump runs the work `ctx` is the context of (a native's
   /// call_args::context()), or null (null `ctx`, or no group's pump).
   static exec_group *current(const exec_context *ctx);

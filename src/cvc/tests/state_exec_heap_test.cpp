@@ -24,6 +24,10 @@
 #include <thread>
 #include <vector>
 
+// clang-format off
+#include "state_exec_alloc_fault.h" // last: on Windows it brings in windows.h
+// clang-format on
+
 using namespace cvc::state_exec;
 
 namespace {
@@ -1586,4 +1590,106 @@ TEST(IsolationWalkTest, AnInlineFuturesOutcomeIsOpaque) {
   EXPECT_EQ(kept.what, verdict::shared) << kept.message();
   EXPECT_STREQ(kept.kind, "list");
   EXPECT_EQ(kept.path, "global_env.g");
+}
+
+// --- No memory: a registry's entries and its index commit together -------------------------------
+// A track or a collection that runs out of memory at any of its allocations (bad_alloc, from the
+// test-only fault hook) leaves the registry as it was: the same entries, each found by its
+// object's address. A stale index (an entry one past the end, or positions from before a
+// compaction) would point a later track at another object's entry, which that track then takes
+// over: the other object is no longer tracked, and a cycle it is in would never be freed.
+
+namespace {
+
+list_ptr oom_list(int64_t i) { return std::get<list_ptr>(make_list({value_t(i)}).v); }
+
+// A registry, a context tracking into it, and what it tracks (held here).
+struct oom_registry {
+  cycle_registry_ptr r;
+  exec_context ctx;
+  std::vector<list_ptr> held;
+  ~oom_registry() { ctx.registry = nullptr; }
+  void reset() {
+    ctx.registry = nullptr;
+    held.clear();
+    r = make_cycle_registry();
+    ctx.registry = r.get();
+  }
+  void track(const list_ptr &l) { track_mutated(&ctx, l); }
+};
+
+} // namespace
+
+TEST(CycleRegistryOom, ATrackThatRunsOutLeavesTheRegistryAsItWas) {
+  // Across the entries' growth points, so that the append's reallocation is among the faults.
+  std::size_t failures = 0;
+  for (std::size_t n = 0; n < 48; ++n) {
+    SCOPED_TRACE("tracked before: " + std::to_string(n));
+    oom_registry f;
+    const auto fill = [&f, n] {
+      f.reset();
+      for (std::size_t i = 0; i < n; ++i) {
+        f.held.push_back(oom_list(static_cast<int64_t>(i)));
+        f.track(f.held.back());
+      }
+    };
+    fill();
+    const list_ptr a = oom_list(-1), b = oom_list(-2);
+    failures += cvc_test::sweep_alloc_faults([&] { f.track(a); },
+                                             [&](std::size_t) {
+                                               EXPECT_EQ(tracked_objects(*f.r), n);
+                                               // An entry left for `a` would be b's place next.
+                                               f.track(b);
+                                               f.track(a);
+                                               EXPECT_EQ(tracked_objects(*f.r), n + 2);
+                                               fill(); // as it was, for the next fault
+                                             });
+    EXPECT_EQ(tracked_objects(*f.r), n + 1);
+    f.track(a);
+    EXPECT_EQ(tracked_objects(*f.r), n + 1); // tracked once
+    if (HasFailure())
+      return;
+  }
+  if (failures == 0)
+    GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
+}
+
+TEST(CycleRegistryOom, ACollectionThatRunsOutLeavesTheRegistryAsItWas) {
+  // A dead entry ahead of two live ones (the compaction moves them), the first holding an
+  // untracked list, so the walk allocates for nodes past the candidates.
+  oom_registry f;
+  std::weak_ptr<std::vector<value_t>> second;
+  const auto fill = [&f, &second] {
+    f.reset();
+    list_ptr dead = oom_list(0);
+    f.track(dead);
+    f.held.push_back(std::get<list_ptr>(make_list({make_list({value_t(1), value_t(2)})}).v));
+    f.held.push_back(oom_list(2));
+    f.track(f.held[0]);
+    f.track(f.held[1]);
+    second = f.held[1];
+    dead.reset(); // dies after the others are made, so neither takes its address
+    ASSERT_EQ(tracked_objects(*f.r), 3u);
+  };
+  fill();
+  const std::size_t failures = cvc_test::sweep_alloc_faults(
+      [&] { collect_cycles(*f.r); },
+      [&](std::size_t) {
+        if (tracked_objects(*f.r) != 3u) {
+          ADD_FAILURE() << "the entries changed: " << tracked_objects(*f.r);
+          return; // (tracking again through a stale index reads past the entries)
+        }
+        f.track(f.held[0]);
+        f.track(f.held[1]);
+        EXPECT_EQ(tracked_objects(*f.r), 3u) << "each live object is found at its entry";
+        // Still tracked: a cycle it makes is freed.
+        f.held[1]->push_back(value_t(f.held[1]));
+        f.held.pop_back();
+        EXPECT_GT(collect_cycles(*f.r).freed, 0u);
+        EXPECT_TRUE(second.expired());
+        fill(); // as it was, for the next fault
+      });
+  EXPECT_EQ(tracked_objects(*f.r), 2u); // the dead entry dropped
+  if (failures == 0)
+    GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
 }

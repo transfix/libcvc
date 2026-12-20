@@ -244,7 +244,8 @@ def test_hz04_state_data_set_refuses_nested_callables():
     # HZ-4's twin (S0.2, S0-Q4): each kind state-data-set can't copy, at the root, in a list and in
     # a dict, is refused with a RuntimeError naming it, and the node keeps what it had. (A lock
     # wait has no DSL form; the C++ case covers it.) A built-in exception is stored, its class
-    # shared, and read back it is stored again.
+    # shared, and read back it is stored again. A user-class instance is stored by its class's
+    # chain of names, and read back as an instance of the reader's class (DI-1..DI-3).
     ex = pycvc.Exec(pycvc.make_app())
     ex.register_async_fn("triple", lambda n: n * 3)
     ex.run('(begin (defclass Box) (state-data-set "k" (list 7)))')
@@ -254,7 +255,6 @@ def test_hz04_state_data_set_refuses_nested_callables():
         ("a generator", "(generator (lambda () (yield 1)))"),
         ("a future", "(triple-async 1)"),
         ("a lock form", "with-lock"),
-        ("an object instance", "(Box)"),
     )
     places = (("{}", ""), ("(list 1 {})", " (nested in a list)"),
               ('(dict "a" 1 "f" {})', " (nested in a dict)"))
@@ -268,6 +268,27 @@ def test_hz04_state_data_set_refuses_nested_callables():
                   '(set got (nth (state-data-get "e") 0)) (state-data-set "e2" got) '
                   '(set again (state-data-get "e2")) '
                   '(list (get-attr again "message") (isinstance again ValueError)))') == '("v" #t)'
+    assert ex.run('(begin (state-data-set "b" (list (Box))) '
+                  '(isinstance (nth (state-data-get "b") 0) Box))') == "#t"
+
+
+def test_two_execs_each_rebuild_an_instance_with_their_own_class():
+    # DI-1..DI-5 across two pycvc Execs on one app (S0-Q4's case): B reads A's stored Point as its
+    # own Point, whose methods run in B's environment; A's other method never reaches B, and B's
+    # change is its copy's. C has no Point and gets a plain dict, the class's names as a list.
+    app = pycvc.make_app()
+    a, b, c = pycvc.Exec(app), pycvc.Exec(app), pycvc.Exec(app)
+    a.run('(begin (defclass Point (init (self x) (set-attr self "x" x) self) '
+          '(describe (self) "a") (secret (self) "only a")) '
+          '(state-data-set "p" (Point 1)))')
+    b.run('(defclass Point (init (self x) (state-set "b.init" "ran") self) (describe (self) "b"))')
+    got = b.run('(begin (set p (state-data-get "p")) (set-attr p "x" 9) '
+                '(list (send p "describe") (get-attr p "x") (isinstance p Point) '
+                '(try (send p "secret") (catch (KeyError e) "no secret")) '
+                '(get-attr (state-data-get "p") "x") (state-exists "b.init")))')
+    assert got == '("b" 9 #t "no secret" 1 #f)', got
+    assert c.run('(state-data-get "p")') == '{"__class__": ("Point"), "x": 1}'
+    assert a.run('(send (state-data-get "p") "describe")') == "a"
 
 
 if __name__ == "__main__":

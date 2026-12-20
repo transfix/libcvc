@@ -8,6 +8,8 @@
   Licensed under the GNU LGPL v2.1 (see cvc/lsys/parse.h for the full header).
 */
 
+#include "temp_path.h"
+
 #include <cvc/lsys/io.h>
 #include <cvc/lsys/parse.h>
 #include <filesystem>
@@ -96,7 +98,8 @@ TEST(LsysParse, FileRoundTrip) {
   parse_result a = parse_lsys(kCanonical);
   ASSERT_TRUE(a.ok);
   namespace fs = std::filesystem;
-  fs::path p = fs::temp_directory_path() / "cvc_lsys_roundtrip.lsys";
+  cvc_test::TempFiles files;
+  fs::path p = files.add("cvc_lsys_roundtrip.lsys");
   write_lsys_file(p.string(), a.rs);
   parse_result b = parse_lsys_file(p.string());
   ASSERT_TRUE(b.ok);

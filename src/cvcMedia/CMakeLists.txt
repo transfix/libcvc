@@ -13,7 +13,8 @@ cmake_minimum_required(VERSION 3.15)
 # never links SDL. Dual-mode:
 #   In-tree    (src/CMakeLists.txt adds it before ari, and cvcGL links it).
 #   Standalone (the ari-media cvcpkg recipe builds it beside src/ari against an installed libcvc,
-#              statically, so bin/ari-media carries it and nothing more is installed).
+#              statically, so bin/ari-media carries it; bin/ari-sandbox-media, below, is installed
+#              beside it).
 # ---------------------------------------------------------------------------
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   project(cvcMedia LANGUAGES C CXX)
@@ -27,8 +28,25 @@ endif()
 get_filename_component(_CVCMEDIA_INC "${CMAKE_CURRENT_SOURCE_DIR}/../../inc" ABSOLUTE)
 
 add_library(cvcMedia playback/audio_output.cpp playback/audio_stream_player.cpp
-                     player/ffmpeg_player.cpp record/video_writer.cpp web_audio.cpp)
+                     player/ffmpeg_player.cpp player/media_decoder.cpp record/video_writer.cpp
+                     web_audio.cpp)
 add_library(cvc::cvcMedia ALIAS cvcMedia)
+# The decoder alone (cvc/media/decoder.h): cvc and FFmpeg, no SDL3 and no sound device, for a
+# process that decodes for another to present (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d-7).
+# The same source cvcMedia carries, so a binary links one or the other, never both. Built in-tree
+# only (no install, no export set): it is linked statically into what uses it.
+set(_cvcmedia_decode OFF)
+if(NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  set(_cvcmedia_decode ON)
+  add_library(cvcMediaDecode STATIC player/media_decoder.cpp)
+  set_target_properties(cvcMediaDecode PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(cvcMediaDecode PUBLIC "${_CVCMEDIA_INC}")
+  if(TARGET cvc::cvc)
+    target_link_libraries(cvcMediaDecode PUBLIC cvc::cvc)
+  else()
+    target_link_libraries(cvcMediaDecode PUBLIC cvc)
+  endif()
+endif()
 # A browser's mic and speaker through AudioWorklets (cvc/media/web_audio.h). The worklets are
 # web/cvc-audio-worklet.js, which a page serves beside itself; web_audio.cpp also carries a copy,
 # for a page that does not.
@@ -102,6 +120,9 @@ if(NOT _ffmpeg_libs AND NOT EMSCRIPTEN AND CVC_MEDIA_WITH_FFMPEG)
   endforeach()
   if(CVC_FFMPEG_INCLUDE_DIR AND _ffmpeg_all)
     target_include_directories(cvcMedia PRIVATE "${CVC_FFMPEG_INCLUDE_DIR}")
+    if(_cvcmedia_decode)
+      target_include_directories(cvcMediaDecode PRIVATE "${CVC_FFMPEG_INCLUDE_DIR}")
+    endif()
     foreach(_lib avformat avcodec swscale swresample avutil)
       list(APPEND _ffmpeg_libs "${CVC_FFMPEG_${_lib}_LIBRARY}")
     endforeach()
@@ -111,10 +132,112 @@ set(CVC_MEDIA_HAVE_FFMPEG OFF CACHE INTERNAL "cvcMedia was built with its FFmpeg
 if(_ffmpeg_libs)
   target_link_libraries(cvcMedia PRIVATE ${_ffmpeg_libs})
   target_compile_definitions(cvcMedia PRIVATE CVC_MEDIA_FFMPEG=1)
+  if(_cvcmedia_decode)
+    target_link_libraries(cvcMediaDecode PRIVATE ${_ffmpeg_libs})
+    target_compile_definitions(cvcMediaDecode PRIVATE CVC_MEDIA_FFMPEG=1)
+  endif()
   set(CVC_MEDIA_HAVE_FFMPEG ON CACHE INTERNAL "cvcMedia was built with its FFmpeg player")
   message(STATUS "cvcMedia: FFmpeg player ENABLED (${_ffmpeg_libs})")
 else()
   message(STATUS "cvcMedia: FFmpeg not found -- no player for video: / audio: (they say unsupported)")
+endif()
+
+# ari-sandbox-media (docs/roadmap/ARIADNE_SHELL_SH17.md SH17-Q17, SH17d-7b): ari-sandbox with
+# players, which decode a sandboxed application's video: and audio: media for the shell to present.
+# The same program as src/ari-sandbox's, with the decoder (cvcMediaDecode: FFmpeg, no SDL3); a
+# shell with a player starts it in place of ari-sandbox where it is installed beside it. On Windows
+# FFmpeg is delay-loaded, as libcvc's own (src/cvc/CMakeLists.txt), and loaded in the process's
+# warm-up (cvc::media::warm_up_media_decoder): once it is confined (SH17e) it can load no library.
+# Built in-tree beside ari-sandbox, or standalone from src/ari against an installed libcvc that has
+# ari-sandbox (the ari-media recipe, ARI_WITH_SANDBOX_MEDIA), which installs it in the component
+# CVC_MEDIA_SANDBOX_COMPONENT names. confine.cpp (SH17e, its side of the OS sandbox) uses system
+# headers alone and nothing of libcvc's, so it builds standalone too.
+if(_cvcmedia_decode AND _ffmpeg_libs AND (TARGET ari-sandbox OR CVC_MEDIA_SANDBOX_COMPONENT))
+  add_executable(ari-sandbox-media ../ari-sandbox/main.cpp ../ari-sandbox/confine.cpp)
+  target_compile_features(ari-sandbox-media PRIVATE cxx_std_20)
+  target_compile_definitions(ari-sandbox-media PRIVATE CVC_SANDBOX_MEDIA=1)
+  cvc_set_install_rpath(ari-sandbox-media bin)
+  # Delay-loading needs MSVC import libraries. An MSVC one names its DLL as a member (lib /LIST)
+  # and is used as it is. A GNU one (cvcpkg's ffmpeg-lgpl: dlltool's, whose members are objects)
+  # cannot be delay-loaded, so one is made from the .def beside it (lib /DEF) and linked right
+  # after cvcMediaDecode, ahead of the GNU one it carries: MSVC's linker resolves what an object
+  # pulled from a library needs from the libraries after that one. With no .def, it loads at start.
+  set(_ffmpeg_delay_libs)
+  set(_ffmpeg_dlls)
+  if(MSVC)
+    set(_ffmpeg_implibs)
+    foreach(_l IN LISTS _ffmpeg_libs)
+      if(TARGET "${_l}")
+        get_target_property(_ll "${_l}" INTERFACE_LINK_LIBRARIES)
+        foreach(_x IN LISTS _ll)
+          if(_x MATCHES "\\.[lL][iI][bB]$")
+            list(APPEND _ffmpeg_implibs "${_x}")
+          endif()
+        endforeach()
+      elseif(_l MATCHES "\\.[lL][iI][bB]$")
+        list(APPEND _ffmpeg_implibs "${_l}")
+      endif()
+    endforeach()
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+      set(_machine ARM64)
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+      set(_machine X64)
+    else()
+      set(_machine X86)
+    endif()
+    foreach(_l IN LISTS _ffmpeg_implibs)
+      execute_process(COMMAND "${CMAKE_AR}" /NOLOGO /LIST "${_l}"
+                      OUTPUT_VARIABLE _members ERROR_QUIET RESULT_VARIABLE _r)
+      string(REGEX MATCH "[^\r\n\\\\/]+\\.[dD][lL][lL]" _dll "${_members}")
+      if(_r EQUAL 0 AND _dll)
+        list(APPEND _ffmpeg_dlls "${_dll}")
+        continue()
+      endif()
+      file(STRINGS "${_l}" _dll REGEX "^[A-Za-z0-9_.+-]+\\.[dD][lL][lL]$" LIMIT_COUNT 1)
+      if(NOT _dll)
+        continue()
+      endif()
+      get_filename_component(_stem "${_dll}" NAME_WE)
+      get_filename_component(_dir "${_l}" DIRECTORY)
+      set(_out "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg-delay/${_stem}.lib")
+      if(EXISTS "${_dir}/${_stem}.def")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg-delay")
+        execute_process(COMMAND "${CMAKE_AR}" /NOLOGO "/DEF:${_dir}/${_stem}.def" "/NAME:${_dll}"
+                                "/OUT:${_out}" "/MACHINE:${_machine}"
+                        OUTPUT_QUIET ERROR_QUIET RESULT_VARIABLE _r)
+        if(_r EQUAL 0 AND EXISTS "${_out}")
+          list(APPEND _ffmpeg_delay_libs "${_out}")
+          list(APPEND _ffmpeg_dlls "${_dll}")
+          continue()
+        endif()
+      endif()
+      message(STATUS "ari-sandbox-media: ${_dll} loads at start (no MSVC import library for it)")
+    endforeach()
+    list(REMOVE_DUPLICATES _ffmpeg_dlls)
+    foreach(_dll IN LISTS _ffmpeg_dlls)
+      target_link_options(ari-sandbox-media PRIVATE "/DELAYLOAD:${_dll}")
+    endforeach()
+    message(STATUS "ari-sandbox-media: FFmpeg delay-loaded: ${_ffmpeg_dlls}")
+  endif()
+  if(TARGET cvc::cvc)
+    set(_cvc_lib cvc::cvc)
+  else()
+    set(_cvc_lib cvc)
+  endif()
+  target_link_libraries(ari-sandbox-media PRIVATE ${_cvc_lib} cvcMediaDecode ${_ffmpeg_delay_libs})
+  if(_ffmpeg_dlls)
+    target_link_libraries(ari-sandbox-media PRIVATE delayimp)
+  endif()
+  if(CVC_MEDIA_SANDBOX_COMPONENT)
+    install(TARGETS ari-sandbox-media RUNTIME DESTINATION bin
+            COMPONENT ${CVC_MEDIA_SANDBOX_COMPONENT})
+  elseif(NOT CVC_MEDIA_NO_INSTALL)
+    install(TARGETS ari-sandbox-media RUNTIME DESTINATION bin)
+  endif()
+  # A move starts it as an open does (SH17d): libcvc's move test runs it, so it is built first.
+  if(TARGET ariadne_sandbox_move_test)
+    add_dependencies(ariadne_sandbox_move_test ari-sandbox-media)
+  endif()
 endif()
 
 include(CMakePackageConfigHelpers)
@@ -128,8 +251,8 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT CVC_MEDIA_NO_I
     RUNTIME DESTINATION bin)
   install(DIRECTORY "${_CVCMEDIA_INC}/cvc/media/playback" DESTINATION include/cvc/media
           FILES_MATCHING PATTERN "*.h")
-  install(FILES "${_CVCMEDIA_INC}/cvc/media/player.h" "${_CVCMEDIA_INC}/cvc/media/video_writer.h"
-                "${_CVCMEDIA_INC}/cvc/media/web_audio.h"
+  install(FILES "${_CVCMEDIA_INC}/cvc/media/player.h" "${_CVCMEDIA_INC}/cvc/media/decoder.h"
+                "${_CVCMEDIA_INC}/cvc/media/video_writer.h" "${_CVCMEDIA_INC}/cvc/media/web_audio.h"
           DESTINATION include/cvc/media)
   install(EXPORT cvcMediaTargets NAMESPACE cvc:: FILE cvcMediaTargets.cmake
           DESTINATION lib/cmake/cvcMedia)
@@ -161,4 +284,28 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
     CVC_MEDIA_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../ari/tests/media")
   add_test(NAME cvcmedia_player COMMAND cvcmedia_player)
   set_tests_properties(cvcmedia_player PROPERTIES TIMEOUT 60)
+  # The presenter on a feed the test scripts (SH17d-7): no FFmpeg and no device needed.
+  add_executable(cvcmedia_feed_player test/cvcmedia_feed_player.cpp)
+  target_link_libraries(cvcmedia_feed_player PRIVATE cvcMedia)
+  add_test(NAME cvcmedia_feed_player COMMAND cvcmedia_feed_player)
+  set_tests_properties(cvcmedia_feed_player PROPERTIES TIMEOUT 60)
+  # The decoder alone, linked without cvcMedia: no SDL3 (SH17d-7).
+  add_executable(cvcmedia_decoder test/cvcmedia_decoder.cpp)
+  target_link_libraries(cvcmedia_decoder PRIVATE cvcMediaDecode)
+  target_compile_definitions(cvcmedia_decoder PRIVATE
+    CVC_MEDIA_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../ari/tests/media")
+  add_test(NAME cvcmedia_decoder COMMAND cvcmedia_decoder)
+  set_tests_properties(cvcmedia_decoder PROPERTIES TIMEOUT 60)
+  # The decoder in ari-sandbox-media, presented here (SH17d-7b): what it decodes there equals what
+  # it decodes here, and a player plays it.
+  if(TARGET ari-sandbox-media)
+    add_executable(cvcmedia_sandbox_player test/cvcmedia_sandbox_player.cpp)
+    target_link_libraries(cvcmedia_sandbox_player PRIVATE cvcMedia)
+    target_compile_features(cvcmedia_sandbox_player PRIVATE cxx_std_20)
+    target_compile_definitions(cvcmedia_sandbox_player PRIVATE
+      CVC_MEDIA_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../ari/tests/media")
+    add_dependencies(cvcmedia_sandbox_player ari-sandbox-media)
+    add_test(NAME cvcmedia_sandbox_player COMMAND cvcmedia_sandbox_player)
+    set_tests_properties(cvcmedia_sandbox_player PROPERTIES TIMEOUT 120)
+  endif()
 endif()
