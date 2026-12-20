@@ -4057,6 +4057,12 @@ The built-in classes:
 - `(print x…)` writes one line to the host's standard output: the arguments' printed forms
   (§11.1), separated by spaces. A string prints quoted. It gives nil. Lines printed by several
   programs at once never interleave.
+- When standard output is a terminal, each control character in the line is written as `\xNN`:
+  the C0 controls but tab and newline (and a carriage return before a newline), DEL, the C1
+  controls, and bytes that are not UTF-8. So a document's text cannot drive the user's terminal
+  (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
+- While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
+  instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";

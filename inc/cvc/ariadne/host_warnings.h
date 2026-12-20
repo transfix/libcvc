@@ -13,6 +13,9 @@
 //   - notice(): the line a full-screen UI shows for a few seconds (FtxuiBackend's RunOptions).
 // At exit, summarize() prints every warning of the run to stderr, or, when they already went there,
 // how many there were.
+//
+// The lines a document's programs print while the screen is the UI's go the same way (print(), the
+// ariadne-stdio design, IO-Q10), escaped, never over the frame.
 #pragma once
 
 #include <chrono>
@@ -63,10 +66,11 @@ public:
 
   // At exit, `rest` being AppRuntime::take_warnings(): each one to stderr as
   // "<runtime>: warning: ...", or, when they went to stderr as they came, one line counting them.
+  // Before them, the lines print() held, and a line counting every line printed.
   void summarize(const std::vector<std::string> &rest) const;
 
 private:
-  void write_log(const std::string &warning);
+  void write_log(const char *kind, const std::string &text); // "<time> <runtime>: <kind>: <text>"
 
   std::string runtime_;
   std::string logPath_;
