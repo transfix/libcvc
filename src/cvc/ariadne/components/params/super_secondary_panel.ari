@@ -1,0 +1,113 @@
+# super_secondary_panel.ari — GENERATED from cvc::param_table<cvc::super_secondary_params> (inc/cvc/geometry/super_secondary_params.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   super_secondary_panel   a window: args keys, title, id; slots before and after the widgets
+#   super_secondary_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default super_secondary)
+#   title  the window's title (default Super-secondary structures)
+#   id     the instance id: the window's geometry persists under tree.<id> (default super_secondary_panel)
+#
+# Use it:
+#     import: cvc://components/params/super_secondary_panel.ari
+#     windows:
+#       - include: super_secondary_panel
+#         args: { keys: super_secondary }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  super_secondary_params:
+    args: { keys: "super_secondary" }
+    type: group
+    children:
+      - checkbox: "Robust"
+        bind: "{keys}.robust"
+        def: false
+        tooltip: "robust: filter a noisy sample with Robust Cocone first"
+      - slider_float: "Big ball ratio"
+        bind: "{keys}.big_ball_ratio"
+        lo: 0
+        hi: 1
+        fmt: "%g"
+        def: 0.0625
+        tooltip: "big_ball_ratio: Robust Cocone: a Delaunay ball is big when its squared radius exceeds this times a corner's mean squared nearest-neighbour distance (0 .. 1e+300); the table sets no other end, so the slider's is a guess"
+      - slider_float: "Theta if"
+        bind: "{keys}.theta_if"
+        lo: 0
+        hi: 1.5707963267948966
+        range: key
+        fmt: "%g"
+        def: 0.08726646259971647
+        tooltip: "theta_if: Robust Cocone: the angle below which a big ball meets the infinite one deeply (rad; 0 .. 1.5707963267948966)"
+      - slider_float: "Theta ff"
+        bind: "{keys}.theta_ff"
+        lo: 0
+        hi: 3.141592653589793
+        range: key
+        fmt: "%g"
+        def: 0.17453292519943295
+        tooltip: "theta_ff: Robust Cocone: the angle below which two big balls meet deeply (rad; 0 .. 3.141592653589793)"
+      - slider_float: "Cocone phi"
+        bind: "{keys}.cocone_phi"
+        lo: 0
+        hi: 1.5707963267948966
+        range: key
+        fmt: "%g"
+        def: 0.39269908169872414
+        tooltip: "cocone_phi: Tight Cocone: half the cocone's opening angle around the surface (rad; 0 .. 1.5707963267948966)"
+      - slider_float: "Sharp phi"
+        bind: "{keys}.sharp_phi"
+        lo: 0
+        hi: 3.141592653589793
+        range: key
+        fmt: "%g"
+        def: 2.0943951023931953
+        tooltip: "sharp_phi: Tight Cocone: facets meeting at more than this dihedral angle make a sharp edge (rad; 0 .. 3.141592653589793)"
+      - slider_float: "Flat phi"
+        bind: "{keys}.flat_phi"
+        lo: 0
+        hi: 1.5707963267948966
+        range: key
+        fmt: "%g"
+        def: 1.0471975511965976
+        tooltip: "flat_phi: Tight Cocone: the normal deviation allowed between cocone neighbours of a flat point (rad; 0 .. 1.5707963267948966)"
+      - slider_float: "Flatness ratio"
+        bind: "{keys}.flatness_ratio"
+        lo: 0
+        hi: 14.4
+        fmt: "%g"
+        def: 1.44
+        tooltip: "flatness_ratio: Tight Cocone: the squared thinness factor of a flat point (0 .. 1e+300); the table sets no other end, so the slider's is a guess"
+      - slider_float: "Merge ratio"
+        bind: "{keys}.merge_ratio"
+        lo: 0
+        hi: 1e+150
+        range: key
+        fmt: "%g"
+        def: 1.2
+        tooltip: "merge_ratio: two neighbouring segments merge when each maximum's radius over the facet's circumradius is below this (0 .. 1e+150)"
+      - input_int: "Segments"
+        bind: "{keys}.segments"
+        lo: 0
+        hi: 1000000000
+        def: 10
+        tooltip: "segments: how many of the largest segments come back as geometries; every segment is listed either way (0 .. 1000000000)"
+
+  super_secondary_panel:
+    args: { keys: "super_secondary", title: "Super-secondary structures", id: super_secondary_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: super_secondary_params
+        args: { keys: "{keys}" }
+      - slot: after

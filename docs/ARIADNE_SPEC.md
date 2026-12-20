@@ -11,7 +11,7 @@ contain, and what a reader does with it. It has two halves.
 [ARIADNE.md](ARIADNE.md) is the guide. It explains, shows examples and names the code; it is
 informative. Where it and this file disagree, this file is right and the guide has a defect.
 
-**Status: describes libcvc 4.0.12.** Part 1 covers the document as a whole: its text (§2), its
+**Status: describes libcvc 4.0.21.** Part 1 covers the document as a whole: its text (§2), its
 version gate (§3), loading (§4), starting (§5), frames (§6), programs and state paths (§7), and
 every top-level block (§8). Part 2 covers what the blocks hold: the scene (§9), the widgets (§10)
 and the built-ins a program calls (§11). Where libcvc does not do what this file says, §12 lists
@@ -32,7 +32,7 @@ for, and §10 one for each widget type it has an entry for, and none for any oth
 9. [The scene](#9-the-scene)
 10. [Widgets](#10-widgets)
 11. [Built-ins](#11-built-ins)
-12. [Where libcvc 4.0.12 differs](#12-where-libcvc-4012-differs)
+12. [Where libcvc 4.0.21 differs](#12-where-libcvc-4021-differs)
 13. [Not yet specified](#13-not-yet-specified)
 
 ## 1. Conformance
@@ -360,6 +360,71 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
     `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
     stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
     opening it again starts another process.
+  - Its programs run in its process: its `init:`, its `on_tick:`, every handler and what they
+    spawn. They reach files, the network and the rest of the reader only through host verbs,
+    which the reader runs for them, checked against the entry's sandbox and its grants as they
+    are at the call. Its writes reach the reader's state only under the entry's own subtree, never
+    a key the reader keeps there (`tree.*`, `ariadne.*`, `args`, `argv`, and a running world's
+    keys), and only within its memory cap.
+  - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
+    each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
+    an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
+    `dem` heightfield's `file:`; a `mesh_lab`'s or `fe_lab`'s source file, one a program writes
+    later included; and a `generated_world`'s `terrain_file` and `building_library`. So is the
+    mesh that a `mesh` or `sdf` data generator's params name, for a request the entry makes. A
+    molecule file named as a mesh (`.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`)
+    has its surface made there, and only the mesh comes back.
+  - The reader resolves and fetches each file as it would to read it, sends the process its bytes,
+    and checks what comes back before it uses it: a mesh of at most 16 Mi vertices and 32 Mi
+    triangles, a volume of at most 1024³ voxels, a picture of at most 8192 pixels a side and 40
+    million pixels, each index in range and each vertex finite, within what is left of the
+    entry's memory cap. What it keeps counts toward that cap. It builds from what came back in its
+    own process: it fits and places a mesh, makes an SDF, a heightfield's ground or a world, and
+    simplifies a generator's mesh. A built-in mesh (a bare path that ends in `.bunny`) has no
+    file, and the reader makes it.
+  - None of these files is parsed in the reader's process instead. One that cannot be
+    parsed in the entry's process, or whose result the reader refuses, is not used, and the
+    reader says why, naming the node (`its sandbox process is not running` while there is none).
+    The node is not built; but a texture's node is drawn without the texture, a clip track does
+    not pose its node, a `generated_world` makes its first world from the default terrain and city
+    (its `world.status` saying why), a `building_library` is looked for where it is when none is
+    named, and a data generator's request fails. A heightfield's or a `generated_world`'s file for
+    a terrain generator other than `dem` is refused, not read.
+  - Its scene's procedural nodes have caps on their parameters, as the table says. A node with a
+    parameter past its cap as the document wrote it is not built, nor are its children, and the
+    reader warns, naming the node, the parameter and the cap. So is each node with a `body:` past
+    the first 1024 of one scene. A parameter written as anything but a number is not checked
+    here. A key a program writes later is read at its cap: `forest_trees`' `forest.count`,
+    `forest.levels` and `forest.branches`; `nav_swarm`'s `swarm.agents`, which a `private` belief
+    also holds to 16 Mi cells; and `generated_world`'s `world.trees`, `world.rocks`,
+    `world.buildings` and `world.tree_gen` (each under the node's `keys:` when it has one, §9.6).
+    An entry opened in the reader's own process has none of these caps, and its files are parsed
+    there.
+
+    | Node type | Parameter | Cap |
+    |---|---|---|
+    | `forest_trees` | `count` | 500 |
+    | `forest_trees` | `levels` | 5 |
+    | `forest_trees` | `branches` | 4 |
+    | `cloud_sky` | `variants` | 8 |
+    | `cloud_sky` | `layers` | 32 |
+    | `nav_swarm` | `agents`, or without it the number of its `vehicles:` | 5000 |
+    | `nav_swarm` | `grid` | 256 |
+    | `nav_swarm` | with `belief: private`, agents × grid × grid | 16,777,216 cells |
+    | `generated_world` | `trees`, after its `preset` | 5000 |
+    | `generated_world` | `rocks`, after its `preset` | 2000 |
+    | `generated_world` | `buildings`, after its `preset` | 1000 |
+    | `generated_world` | `tree_gen`, after its `preset` | 7 |
+    | `entity_layer` | `promote` | 256 |
+    | `entity_layer` | `threshold` | 256 |
+    | `ribbon` | `capacity` | 1,000,000 points |
+    | `ribbon` | `source: {depth}` | 64 |
+    | any node with `source: {sdf}` | its `dim` | 256 a side |
+    | a scene (`scene:`, or a `scenes:` entry) | nodes with a `body:` | 1024 |
+
+  - The reader confines the process where the platform lets it, so that it opens no file, no
+    connection and no process of its own. An entry whose process is not so confined shows *not
+    isolated* on its badge.
   - A reader that cannot start such processes opens the entry in its own process, sandboxed as
     any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
   - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
@@ -596,7 +661,9 @@ Programs run in one of two lanes.
 
 - A read-lane expression MUST NOT write state, send a message, or wait. Only the read-lane
   built-ins (and `has?`) are available, and only these special forms: `if`, `begin`, `and`,
-  `or`, `let`, `while`, `for`, `lambda`, `defun`, `set`, `return`, `quote`, `yield`, `break`.
+  `or`, `let`, `while`, `for`, `lambda`, `defun`, `set`, `return`, `quote`, `yield`, `break`,
+  `<-` and `ref`. `<-` of a state place or an element calls `state-put`, `set-nth` or
+  `set-attr`, which the read lane does not have, so there it assigns a name only (§11.2).
 - Each expression runs under a budget: by default 100,000 steps and 5 ms, and all of a frame's
   together 30 ms.
 - An expression that fails makes its widget fail safe, and the reader warns once per expression:
@@ -757,8 +824,12 @@ A fragment's `data:` is its own. Its URIs resolve against the fragment's directo
 is linked at `data.<name>` in its mount's scope, from the same shared store, before the fragment's
 `state:` and `init:`: a `load:` module's when its mount is first drawn (§5.2), and again after a
 reload of the document; a `mounts:` entry's as it opens, and again when the entry is reloaded. An
-entry whose `uri:` is `{arg: <name>}` warns and is not loaded, even when the fragment has a
-command line of its own (`args:`). **Guide:** §5.17.
+entry whose `uri:` is `{arg: <name>}` takes that argument of the fragment's own command line
+(§8.1, `args:`). A relative value resolves where it was written: one the `argv` passes against the
+directory of the document that passes it, an `args:` default against the fragment's. An argument
+the fragment's `args:` does not declare, or one not given with no default, warns and the entry is
+not loaded. A sandboxed fragment's entry is checked as any URI its `data:` names. **Guide:**
+§5.17.
 
 #### `keys:`
 
@@ -863,13 +934,14 @@ focus, any other signal to every application. A document with one passes signals
 **Schema:** `$defs/document/properties/tests`. **When:** load step 10; run only by `ari test`.
 
 `name: program`. A reader that is not testing ignores them, apart from checking them for the
-channels and host functions they use. Under `ari test`, after the first frame, each test runs as
-an action, one after another. `(quit [code])` ends the run with a code from 0 to 255, and the
-first code stands; `(assert …)` fails the test. A document fails its test run on a load warning
-or error, on any warning in a frame, on a failed test, on a non-zero quit or a quit before every
-test has ended, or on a timeout (30 s unless the host says otherwise). A `mounts:` entry's
-`tests:` are kept, and `ari test --mounted` runs the document as the one entry of a shell made
-for the run, its tests in its mount's scope; a `load:` fragment's are ignored. **Guide:** §13.
+channels they use. A test run also checks the functions they call (§11.9), so a test that calls one
+the host lacks fails the run with that load warning. Under `ari test`, after the first frame, each
+test runs as an action, one after another. `(quit [code])` ends the run with a code from 0 to 255,
+and the first code stands; `(assert …)` fails the test. A document fails its test run on a load
+warning or error, on any warning in a frame, on a failed test, on a non-zero quit or a quit before
+every test has ended, or on a timeout (30 s unless the host says otherwise). A `mounts:` entry's
+`tests:` are kept, and `ari test --mounted` runs the document as the one entry of a shell made for
+the run, its tests in its mount's scope; a `load:` fragment's are ignored. **Guide:** §13.
 
 ### 8.4 The user interface
 
@@ -1114,7 +1186,39 @@ WebAssembly host warns. **Guide:** §9.6.
 **Schema:** `$defs/document/properties/server`. **When:** load step 12, by the relay.
 
 What the relay that runs the document (`arisrv --doc`) provides; a bare `server:` asks for
-nothing. A reader that is not a relay warns. **Guide:** §9.7.
+nothing. A reader that is not a relay warns.
+
+`arisrvx`, the relay with a Python program beside it (guide §9.8), lets its program decide which
+byte streams (§11.7, *Byte streams*) it carries, with two hooks on the program's `Host`:
+
+- **`@host.stream_admit`**, `fn(principal, from_pid, to_pid, tag)`, sync or async, is asked about
+  each open the relay's own checks let through: both ends joined in its room, the opener within
+  its limits. The open waits for the answer. `principal` is the opener's, as `host.authenticate`
+  gave it, or `{"id": from_pid, "roles": []}` without that hook; `tag` is the opener's `tag`, `""`
+  without one.
+- `True`, or a dict with `"allow": True`, admits the stream. The dict's `rate`, an int from 0 to
+  2^40, caps it at that many bytes a second (0, or none: no cap). The relay passes the receiver's
+  credit on to the opener no faster, at most a second's worth at once; the credit that carries
+  the encryption handshake goes whole, and counts against the cap.
+- `False`, `None`, or a dict without `"allow": True` refuses it, with the dict's `reason`, a
+  string, or else `the relay's program refused it`. A dict with another key or a value of the
+  wrong type, any other answer, a raise, or an async hook not done in `--auth-timeout` seconds
+  (5 by default) refuses it with `the relay's program could not judge it`. The relay refuses an
+  open still unanswered a second past `--auth-timeout`.
+- A refusal is the relay's: `refused`, as the open comes, so the opener's one retry asks again.
+  The receiver hears nothing of it. An admitted open is checked against the room again before it
+  is forwarded.
+- Without the hook, the relay's own checks decide. Once the program has stopped, every open is
+  refused. A call room's streams are neither asked about nor reported.
+- **`@host.stream_closed`**, `fn(stream_id, from_pid, to_pid, nbytes, code)`, sync or async, is
+  told once of each stream the relay forwarded, as it ends: its handle, its ends, the data bytes
+  the relay passed to the receiver as they crossed it (an encrypted stream's with their overhead),
+  and how it ended (§11.7, *Byte streams*). Data still queued for the receiver when a stream ends
+  any way but by its opener's close is dropped and not counted. An open refused, or taken back
+  while it waited, is not a stream. The hook's value is ignored, and its raise is logged.
+- A later declaration of either hook replaces the earlier one.
+
+**Guide:** §9.7, §9.8.8.
 
 #### `relay:`
 
@@ -1479,6 +1583,11 @@ left out. `volren:` sets the raycast:
 - `shaded` (default `true`) and `unshaded` (default `false`) turn its two passes on;
   `distance_field`, `steps` (512), `ambient` (0) and `resolution_scale` (0.5) tune it; `backend`
   is `cpu` (the default), `cuda` or `automatic`.
+- The raycast is marched a few pixels at a time: on the node's worker thread, or, where there are
+  no threads (single-threaded wasm), for about `<node>.volren.slice_ms` (10) of each frame, so it
+  never holds a frame up. A slow one shows a coarse preview first and fills in over it
+  (`<node>.volren.preview`: 0 picks the factor, 1 never previews). Its progress is the job keys
+  under `<node>.raycast` (`busy`, `progress`, `phase`, `status`), for a `progress:` widget.
 - `lights:` are the raycaster's own lights, each a `color` and a `direction` toward the light,
   apart from the scene's `lights:`.
 - `isosurfaces:` are surfaces at data values, each with `opacity` (1), `color` (`[1, 1, 1]`) and
@@ -1524,6 +1633,18 @@ through a transfer function (`$defs/transfer_function`). It has two forms.
 
 A key of neither form warns. The node keeps its transfer function, as a model, at
 `<node>.transfer_function`, where a `tf_editor` edits it live.
+
+Two keys sit beside either form and say what the node does with its model:
+
+- **`fit_opacity: true`** fits the opacity to each volume's histogram while the model holds the
+  seed or an earlier fit: the commonest bin at either end of the axis, and the run of bins beside
+  it, is clear; past it a linear ramp to 1, cubed. An edit ends the fit. A value other than a flag
+  warns and is ignored.
+- **`follow: <id>`** (`volume_render` and `volume_grid`) draws through the model of the node `<id>`
+  beside this one, at `<id>.transfer_function`, instead of one of its own: this node seeds, ranges
+  and publishes nothing, and an edit to that model redraws both. An id that names no node beside
+  this one warns and is ignored, and so does `follow:` on a `volume_slice` (it shares a plane's
+  model through `volume_of:`).
 
 **Guide:** §5.4, §5.18.
 
@@ -1758,14 +1879,18 @@ Each entry is one light, or a rig of several.
 
 - **A light** has a `kind`: `directional` (the default), `spot` or `fill`; any other is
   `directional`. A directional light's direction is its `azimuth` (degrees) and `elevation`
-  (degrees above the horizon; 45 by default); `pos` and `target` do not apply. A spot or fill
+  (degrees above the horizon; 45 by default); `pos` and `target` do not apply. Seen from above,
+  the light sits toward (sin a, -cos a): azimuth 0 puts it toward -y, shining toward +y, and 90
+  toward +x, so it grows counter-clockwise. A camera's `azimuth` and a vehicle's heading count
+  from +x instead. A spot or fill
   light shines from `pos` toward `target` in a cone of `cone` degrees (45). `intensity` (1) and
   `color` (`[1, 1, 1]`) apply to each.
 - **A rig** (`rig:` `three_point`, `overhead`, `dramatic` or `flat`; any other is `three_point`) is
   a whole lighting setup. It is aimed at `stage: {center, radius}`, or else framed on what the
   nodes drew. Its tuning keys (`sun`, `key`, `fill`, `back`, `warmth`, `environment`, `ambient`,
   `wash`) each change one part of the preset, and a key left out keeps the preset's. `sun: true`
-  makes the key light a directional sun over the whole scene. `wash: 0` removes the overhead ring.
+  makes the key light a directional sun over the whole scene. The key's `azimuth` places it
+  around the stage as a directional light's places it. `wash: 0` removes the overhead ring.
 
 A light that cannot be created warns. **Guide:** §5.4.
 
@@ -2042,7 +2167,13 @@ A node's rigid body in the scene's physics world: the motion alone (`dynamic`, `
 `static`), or a map.
 
 - **Motion.** `dynamic` (the default; `static` for a heightfield), `kinematic` or `static`. A
-  static body never moves. Another value warns and is `dynamic`.
+  static body never moves. Another value warns and is `dynamic`. A kinematic body moves at its
+  start `velocity` and `angular_velocity`: forces and contacts never change them, and it pushes
+  the dynamic bodies it meets. A kinematic body the world gives poses (a pose entity's chassis,
+  the guide's §5.4) reaches each pose at the end of the next step, at the velocity that takes,
+  so it pushes what it passes, and holds still there until it is given another. A timed pose is
+  reached along a straight line over its span, its angles turning the short way; a pose past the
+  jump distance (20 m) is taken at once and pushes nothing.
 - **Shape.** `auto` (the default) collides with what the node draws: a heightfield as terrain, a box
   or sphere primitive as itself, a plane as a thin slab under it, any other mesh as its convex hull
   (dynamic or kinematic) or itself (static). `box` and `sphere` on another mesh fit its bounds;
@@ -2385,7 +2516,8 @@ not shown; it titles the group as a tab and names it as a grid.
 - `col_widths:` and `row_heights:` size the tracks. Each is an extent: px; `"N%"`, a share; a
   number between 0 and 1, a share of that percent; or `0` or `auto`, the content's size.
   `borders:` draws the seams between cells: `inner`, `outer`, `all` or `none` (the default), in its
-  `color:`.
+  `color:`. In a window that fits its content (no `size:`), a cell right of a share column does
+  not widen the window: a widget there wider than its cell (a tab bar's full titles) is cut to it.
 - With `layout: {resizable: true}` the user drags the seams. With `row_heights:` the grid is a
   stack of panes, whose heights persist at `tree.<id>.tracks`; otherwise its column widths persist
   at `tree.<id>.columns`. Each is comma-separated px, one entry per track, 0 for a track left at
@@ -2393,6 +2525,10 @@ not shown; it titles the group as a tab and names it as a grid.
   tree. The reader seeds the grid from the key before it opens, and writes back what the user
   dragged.
 - `size:` is the least area its `background:` takes. It does not size the children.
+- `scroll: true` draws the children in a region as wide as the line and as tall as the room left
+  below it in its window (in a grid's cell, the window's, less the cell's padding), which scrolls
+  them on its own, so the window does not scroll for them. In a window that fits its content the
+  children are drawn inline. A backend with no such regions draws them inline.
 - `background:`, `context_menu:`, `hover:` and the pointer handlers are §10.2's.
 
 **Guide:** §5.3, §5.12, §5.19, §7.1.
@@ -2483,8 +2619,8 @@ identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window o
 - **Place.** `pos:` is `[x, y]` in px from the work area's top-left, below a main menu bar: where
   the window first opens.
 - **Size.** `size:` is `[w, h]`, or `{hint, min, max}`, each axis an extent; a percent is of the
-  view. A window with no size fits its content each frame, within `min:` and `max:`. Content that
-  does not fit scrolls.
+  view. A window with no size fits its content each frame, within `min:` and `max:`, until the user
+  resizes it: then it keeps the size they gave it. Content that does not fit scrolls.
 - **Geometry.** The window's place and size, as the backend reports them, persist at
   `tree.<id>.geometry`, and seed the window when it is next drawn, so a place the user gives it
   holds. While it is maximized they are not written.
@@ -2560,6 +2696,10 @@ and a play-head.
   0 is a gap.
 - **Markers** are a vertical rule at `x` with its label: `kind` `best`, `elbow`, `plateau` or
   `note` (the default).
+- **`x_time:`** is `utc` or `local` (any case), a flag (`true` is `utc`), `none`, or a key or an
+  expression read each frame whose value is one of those. With it every x is Unix seconds, ticked
+  on a time step in that zone and read out as a time; without it x is plain numbers. A value that
+  is not a scalar warns and is ignored.
 - `legend:` is `top` (the default), `right` or `none`; another value warns and is `top`.
   `x_label:` names the x axis. `cursor:` is a key or an expression whose value is the x of a
   vertical play-head. `height:` is px, 160 by default; one not above 0 warns and is 160.
@@ -2568,9 +2708,9 @@ and a play-head.
 - A chart with neither `bind:` nor `series:` warns, and draws nothing. A `series:` entry with no
   bind warns and is skipped. A series whose x and y, or whose band, differ in length, a style
   word not known, and a marker kind not known each warn once.
-- Without a chart of its own, the backend shows a heading with the x range, a 32-column sparkline
-  per series on the shared axes with its newest value and range, then a line per marker and for
-  the cursor.
+- Without a chart of its own, the backend shows a heading with the x range (the time range, with
+  `x_time:`), a 32-column sparkline per series on the shared axes with its newest value and range,
+  then a line per marker and for the cursor.
 
 **Guide:** §4.
 
@@ -2584,9 +2724,15 @@ An editor for every key under `root:`, a key or a list of them, each drawn from 
 
 - **The editor a key gets:** a read-out for a read-only key or `access: telemetry`; a combo for
   `choices`; for a `type`, a checkbox (`bool`), an integer (`int`), a number (`number`) or a text
-  field (anything else); without a type, a numeric editor, its kind from its unit, for a key with
-  a `unit` or with a `min` and a `max`; otherwise a text field. A number or an integer with a `min` and a `max` is a slider over them,
-  moving by ratio when `scale` is `log` or the range is positive and spans 100 times or more.
+  field (anything else). Without a type, a key with a `unit`, or with a `min` and a `max`, whose
+  value is a number gets: with no unit, a checkbox when its range is 0 to 1 and an integer
+  otherwise; with a unit of `tick`, an integer; with any other unit, a number, its unit after it.
+  Any other key gets a text field. A number or an integer with a `min` and a `max` is a slider
+  over them, moving by ratio when `scale` is `log`, or when it is not `linear` and the range is
+  positive and spans 100 times or more.
+- **The tooltip**, where the backend shows tooltips (§10.5), gives a key's path, its description
+  (its comment), its unit, its range, its default, and when a change applies, from `access`:
+  `knob` at once, `build` when next built, `command` as an input, `telemetry` never (read-only).
 - **Branches** under a root are groups: the keys first, in name order, then the branches.
   `groups:` lists branches to put first among their siblings, each a key, `{key: title}` or
   `{key: {title, help, open}}`. A branch with nothing shown under it is left out.
@@ -2832,9 +2978,15 @@ A button: a click queues `on:`.
 - `selected:` is `true`, `false` or an expression. While it holds, the button is drawn pressed in;
   `false` marks a button of such a row that is never the chosen one. It is a look only.
 - `color:` tints the label (§10.2).
+- `default:` is a flag: the button is its form's default. Enter in a one-line text field
+  (`input_text:`, `input_int:`) of the innermost group or window around the field that holds a
+  default button presses that button, as a click would, after the field's text is committed. A
+  group without one passes the Enter out; a window, a mount and the root stop it, and an Enter no
+  default takes only commits the field. A disabled default takes the Enter and does nothing. A
+  `message_input:` keeps its own Enter.
 - No `on:` warns. An `icon:` with no label warns. A `selected:` that is none of its forms warns.
 
-**Guide:** §5.27.
+**Guide:** §5.10, §5.27.
 
 #### `separator:`
 
@@ -3070,9 +3222,25 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
 - **Columns:** each is a label, or `{label, width, sort}`. `width:` is an extent, as a
   `col_widths:` entry takes. `sort:` is the key a click on the header sorts by; a column without
   one does not sort.
+- **Columns from state:** `columns: {bind: <key>}` reads the columns each frame. Column `j` is
+  the node at `<key>.<j>`, for `j` = 0, 1, ... while it exists (at most 1024): its `label`,
+  `width` and `sort` children are a column's keys, read as the document's are; with no `label`
+  child, its own value is its label. With no `<key>.0` the table draws nothing, and does not warn.
 - **Rows:** `rows:` is a count, as `repeat:` takes one. `cells:` has one widget per column, the
   template of every row, `{i}` the row from 0; each row is drawn under its own identity. A cell
   that `visible_when:` hides is drawn empty and keeps its place.
+- **Cells from state:** `cells: {bind: <key>}` draws row `i`, column `j` as the text at
+  `<key>.<i>.<j>`, as a `text: ""` with that `bind:`; a missing one draws empty.
+- **Another set of columns** from state (another count, a label or a width) is drawn as a grid
+  the backend has not drawn before, so none of the widths it kept for the set before are applied.
+  The labels the persisted widths (`tree.<id>.columns`) were drawn for are kept at
+  `tree.<id>.column_labels`, one a line; when they are not the columns', the widths are dropped,
+  the columns start at their own `width:`, and they persist from there. A change of `sort:` alone
+  keeps the grid. A static table writes no `column_labels`.
+- **One from state, the other a list** warns, and draws what it can: under columns from state, a
+  `cells:` list draws column `j` with its cell `j`, and a column past its end empty; under a
+  `columns:` list, `cells: {bind}` draws those columns with each row's cells from state. A
+  `{bind}` that is no state key (none, or an expression) warns, and is none.
 - **The sort** is text at `bind:`, else at `tree.<id>.sort`: `""` for none, `name` for ascending,
   `-name` for descending. A click on a sortable header makes it that column descending when it was
   that column ascending, and ascending otherwise; it writes the key, then queues `on:`. A write
@@ -3080,6 +3248,13 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
   the document does, in `on:`.
 - `resizable:` (default true) lets the user drag the column seams; the widths persist at
   `tree.<id>.columns`, as a resizable grid's (`group:`). `borders:` is a layout's.
+- `fill: true` makes the table take the rest of its window. Across, its px columns are their
+  widths at the least and share the width past them in proportion to those widths (unless the
+  table has `"N%"` columns, which take the spare width as they do anyway). Down, in a window with a
+  height of its own, its rows' area runs down to what the window draws after it. The reader
+  writes how many rows fit there to `tree.<id>.fit` (an int; 0 in a window that fits its content,
+  which has no room past the table's), so a document can page by it. In a window that fits its
+  content the table is drawn as without `fill:`.
 - `<id>` is its `id:`, else its label, else one made from its place in the tree.
 - Its own `on_click:`, `on_hover:` and `tooltip:` do nothing: they belong on its cells.
 - **Selection:** `select:` is `none` (the default), `single` or `multi` (`multiple` the same; a
@@ -3099,11 +3274,11 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
   selected row, else none.
 - A terminal draws a selected row inverted and the row with the focus marked; Up and Down move
   the focus and the selection a row (Shift extends it).
-- The outer `{i}` of a `repeat:` reaches `selection:`, `on_select:` and `on_activate:`, not
-  `row_key:`, whose `{i}` is the row.
+- The outer `{i}` of a `repeat:` reaches `selection:`, `on_select:`, `on_activate:` and the keys
+  of `columns: {bind}` and `cells: {bind}`, not `row_key:`, whose `{i}` is the row.
 - No `columns:` warns, and it draws nothing. No `rows:` warns, and it draws its header alone.
   Fewer cells than columns warn, and the rest of each row is empty. More warn, and the extra cells
-  are dropped. A cell's `repeat:` warns and is ignored. A `select:` that is not one of its values
+  are dropped. Columns from state with no `cells:` warn, and their rows are empty. A cell's `repeat:` warns and is ignored. A `select:` that is not one of its values
   warns and is ignored; `on_select:` with `select: none` warns (it never runs), and so does a
   `row_key:` with no selection.
 
@@ -3273,6 +3448,12 @@ or a mounted document's (`scene: {mount: <as>}`). cvcGL's GL hosts register it
   `viewers.<view>.pick`), resolved as `bind:` is, then runs `on_pick:` with them in `event`.
   `pointer:` names a key the view writes a hover pick under.
 - Its right-click menu's `event` carries the pick at the click (§10.2, `context_menu:`).
+- Its size: `width:` in logical px (unset or 0: the room across) by `height:` (unset or 0: 3/4 of
+  the width). `fill: true` makes it the room across by the room left below it in its window; a
+  share, `"N%"` or a number between 0 and 1, makes it the room across by that share of the room
+  below, so views stacked in a window share its height. In a grid's cell the room below is still
+  the window's, less the cell's padding. In a window that fits its content (no `size:`, not
+  resized by the user) a filling view is its width by its height.
 - A scene the host has not realized draws a line of text saying so.
 
 **Guide:** §5.18.
@@ -3290,7 +3471,15 @@ inside with its shape kept; missing, malformed or not positive, it is a 256 px w
 ImGui hosts register it (arigl), and so do `ari` and `arigl --terminal` for the terminal
 (`src/cvcGL/ariadne/stream_view_widget.cpp`, `src/cvc/ariadne/stream/stream_view.cpp`).
 
-**Guide:** §4.
+In cvcGL's ImGui hosts, `link:` names a relay link the document holds, as a media verb's `link`
+does (§11.7, *Media and GL streams*), and `peer:` a participant's pid on it. With `link:` the
+stream is that participant's camera, the token at `media.<peer>.camera` under the link's state;
+`bind:` and `stream:` are not read. A link the document does not hold, no `peer:`, or no camera
+for the participant draws a line of text saying so. Drawn at all, the widget has the link take in
+media. Once no new frame has come for 2 s, the last one draws dimmed, marked `paused`. The
+terminal's `stream_view` does not read `link:` or `peer:`.
+
+**Guide:** §4, §9.8.11.
 
 #### `type: status_dot`
 
@@ -3401,6 +3590,10 @@ persisted under one backend holds under another.
 A custom type's handler is a backend's or a host's: where neither has one, the widget is a
 placeholder (§10.4).
 
+Beyond these rules a backend's look is its own: the glyphs, spacing and layout it draws a widget
+with, a settings editor's rows and columns among them. This file does not specify them, and a
+document must not depend on them.
+
 ## 11. Built-ins
 
 This section says what a document's programs (§7) can call: the evaluator's special forms, the
@@ -3484,8 +3677,9 @@ program can catch with `try`.
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
 `or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
-`state-exists`, `state-children`, `state-data-get`, `state-json`, `state-root-path`,
-`state-has-expiry`, `state-is-expired`, `json-parse`, `json-encode`, `time-now`, and every
+`state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
+`state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
+`json-encode`, `time-now`, and every
 standard-library function (§11.4) except `math.random`.
 
 **Async verbs.** An async verb starts work that may take a while (a network request, a job). A
@@ -3531,6 +3725,20 @@ is a binding the state verbs add, and a program may rebind it.
 - `(set name e)`: binds `name` to the value of `e` in the innermost scope (the program's, a
   function call's, a `let`'s or a handler's), and gives the value. It does not change a binding
   of `name` in an outer scope.
+- `(<- place e)`: assigns the value of `e` to `place`, and gives the value.
+  - A name: `(set name e)`.
+  - A path string, or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5).
+  - `(nth xs i)` or `(get-attr d k)`: `(set-nth xs i e)` or `(set-attr d k e)`.
+
+  A place's operands are evaluated, then `e`, as a call's arguments are. A place is checked
+  before anything is evaluated, and these are `TypeError`s: a place whose container is a state
+  read or a quoted literal, or any other list. A state place in an environment that does not
+  bind `state-put` is a `NameError`.
+- `(<<- name e)`: assigns `name` in the nearest scope enclosing the current one that binds it,
+  and gives the value. When none does, it is a `NameError`. A name bound in a read-only scope (the
+  stdlib's) is a `RuntimeError`. The read lane does not have `<<-`.
+- `(ref seg…)`: `(state-ref path)`, where `path` is the segments joined with `.`. A segment is a
+  string or an integer; anything else is a `TypeError`.
 - `(let ((name e)…) body…)`: a new scope. Each `e` is evaluated in order, in the new scope, so a
   binding sees the ones before it. The last body value. A binding that is not `(name e)` is a
   `TypeError`.
@@ -3609,10 +3817,14 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, an int compared with a float by value |
+| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, compared exactly |
 | `(= x y)`, `(!= x y)` | whether the two are, or are not, the same value |
 
 - Each takes exactly two arguments.
+- `<`, `>`, `<=` and `>=` compare two ints, and an int with a float, exactly, without rounding
+  the int to a float: `(< 9007199254740992 9007199254740993)` and
+  `(< 9007199254740992.0 9007199254740993)` are true. Each is false when either side is NaN.
+  Anything but a number is a TypeError.
 - `=` is true when both have the same type and value. An int and a float are never equal:
   `(= 1 1.0)` is false.
 - Strings, bytes, symbols, booleans and numbers compare by value.
@@ -3648,6 +3860,22 @@ keep the built-in.
 
 - An object is a dict in the document's key order, an array a list, a string a string, `true` and
   `false` the booleans, `null` nil.
+
+#### Code
+
+| Call | Result |
+|---|---|
+| `(parse text [dialect])` | DSL `text` as code: one form as it is, several (or none) in a `begin`. `text` is s-expressions, or clew with `"clew"` ([CLEW.md](CLEW.md)) |
+| `(unparse code [dialect [width]])` | `code` as DSL text that `parse` reads back as it: s-expressions, or clew with `"clew"`, lines of `width` columns (96) |
+
+- With `eval`, `parse` runs text: `(eval (parse "(+ 1 2)"))` is 3. It runs nothing itself, and a
+  program could already run text with `spawn`; the exec console runs each entry this way.
+- Text that does not parse is a `ParseError` with its `line` and `col`. The text is read a slice
+  at a time, as a program's text is read inside its process.
+- `unparse` writes `'x` for `(quote x)` and `@p` for `(ref "p")`, and strings with escapes. A
+  value with no text (a closure, a dict, a list that contains itself) is a `ValueError`, and so is
+  text past 1 MiB. Comments aren't part of the code, so they aren't written
+  ([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing)).
 - A number with no fraction and no exponent is an int when it fits in 64 bits, and otherwise a
   float. Any other number is a float. A number too large for a double is an error.
 - A repeated key keeps its first place and takes its last value.
@@ -3906,13 +4134,17 @@ Indices and lengths count code points.
 
 - `map`, `filter` and `reduce` take the list first. `f` is a closure or a native function; a
   closure runs as the program's own steps, under the read lane's rules when called there.
-- `sort` compares numbers by value and strings by their bytes. A list that mixes numbers and
-  strings, or holds other values, sorts in an order this section does not fix.
+- `sort` orders any list, whatever it mixes: nil first; then numbers by value, ints and floats
+  together and exactly (2^53 + 1 after 2^53.0, which equals 2^53), NaN after every other number;
+  then strings by their bytes; then every other value (a bool, a list, a dict, a function), in
+  the order it came. These are the ranks `sort-by` gives its keys.
 - `sort-by`'s `key` is a string, a dict element's field, or an int, a list element's index;
-  anything else is an error. Numbers compare by value and come before strings. Strings compare
-  naturally: a run of digits against a run of digits by its number, so `"1.9"` comes before
-  `"1.10"`; otherwise by bytes. An element without the key, or with a nil one, sorts first
-  ascending and last descending; any other value sorts after the strings.
+  anything else is an error. Numbers compare by value, as `sort` orders them (NaN after every
+  other number), and come before strings. Strings compare naturally: a run of digits against a
+  run of digits by its number, so `"1.9"` comes before `"1.10"`; otherwise by bytes. An element
+  without the key, or with a nil one, sorts first ascending and last descending; any other value
+  sorts after the strings. Descending reverses the whole order, so a NaN key comes first among
+  the numbers.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §11.
 
@@ -3932,8 +4164,11 @@ absent.
 | Call | Result |
 |---|---|
 | `(state-get p)` | the node's text; nil when it is absent |
+| `(state-ref p)` | the node's value as its type says: a `bool` node a bool, an integer node an int, a float node a float, any other its text; nil when it is absent. `(ref seg…)` calls it |
 | `(state-exists p)` | whether the node exists |
 | `(state-children p)` | a list of every node under `p`, its descendants included, in pre-order, each by its full name from the application's root; `()` when `p` is absent |
+| `(state-child-names p)` | the names of `p`'s own children, in name order; `()` when `p` is absent |
+| `(state-info p)` | the node's record, a dict (below); nil when it is absent |
 | `(state-root-path)` | the program's scope, as a path from the application's root; `""` for none |
 | `(state-json p)` | the subtree's values as JSON text, keyed by paths relative to `p` (`""` for `p`'s own); nil when absent |
 | `(state-data-get p)` | a copy of what the node's data channel holds; nil when nothing |
@@ -3941,7 +4176,20 @@ absent.
 - A full name from `state-children` starts with the scope. A program makes it relative by
   removing `(state-root-path)` and the dot after it.
 - `state-data-get` returns a value the program stored as a deep copy, octets stored there as
-  bytes, and any other host value as a data object.
+  bytes, and any other host value as a data object. An instance of a class comes back as an
+  instance of the program's own class of that name, the one the name means where the program
+  calls `state-data-get`, if that class's chain of parent names is the stored one; its fields are
+  the stored ones, and no `init` runs. Without such a class it is a dict of the fields whose
+  `__class__` is the list of class names, most-derived first.
+- `state-info`'s record is what the state inspector shows: `path` (normalized), `name`, `value`,
+  `type` (the value's type name: `"std::string"` for text, `"int"`, `"double"`, `"bool"` and so
+  on for a value the host wrote typed, `""` for a node never written), `data_type` (`""` for
+  none), `comment`, `hidden`, `read_only`, `properties` (a dict of strings: `min`, `max`, `unit`
+  ...), `modified` (seconds since 1970 UTC, 0 for never), `revision` (a count that moves with
+  each change of its value or data), `children` (a count), `link`, `link_mode` and
+  `link_writable` (the last hop's own: `""`, `"transparent"` or `"opaque"`), `expires` (seconds
+  since 1970 UTC, or nil) and `expired`. The value, type and children are those of the node a
+  read lands on, a hole's target.
 
 #### Writing
 
@@ -3952,15 +4200,18 @@ absent.
 | `(state-data-set p x)` | stores `x` on the node's data channel; nil |
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
 | `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
+| `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
+| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- "p" x)` calls it |
 
 - `state-set` writes a string as it is, an int as its digits, a float in its shortest form
   (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.
 - `state-delete` removes the node itself: a hole's node, not its target. An empty or absent path
   does nothing, so a program cannot remove its scope's node.
 - `state-data-set` stores nil, a bool, a number, a string or a symbol as it is, bytes as their
-  octets, and anything else as a deep copy. A closure, a native function, a generator, a future,
-  a lock form or an instance of a class, at any depth, is a `RuntimeError`, and the node is left
-  as it was. An instance of a built-in exception class is copied.
+  octets, and anything else as a deep copy. A closure, a native function, a generator, a future
+  or a lock form, at any depth, is a `RuntimeError`, and the node is left as it was. An instance
+  of a built-in exception class is copied. An instance of any other class is stored as its fields
+  and its class's chain of names, without its methods.
 - `state-set-tree`: a dict's keys and a list's indices name child nodes; a scalar is written as
   `state-set` writes it; a list's node holds its length and a dict's `""`. The subtree is
   replaced: a child the value does not name is removed. A node whose text does not change is not
@@ -3970,6 +4221,20 @@ absent.
   nesting deeper than 512, and an empty path are `ValueError`s.
 - `state-from-json` checks the whole document first; a malformed one changes nothing and is an
   error naming the line.
+- `state-put` keeps the node's type when `x` fits it: an int in an integer or float type, a
+  float in a float type, a bool in `bool`, a one-character string in `char`, and nil, as false,
+  in `bool`. Otherwise the node takes `x`'s own type: an int is `int` (`int64` beyond an `int`),
+  a float `double`, a bool `bool` (stored as `1` or `0`), a string `std::string`, and nil the empty
+  string. A list, dict or other value is a `TypeError`, and nothing is written. A read-only node
+  is a `PermissionError`.
+- `state-set-typed` is the state inspector's write-back. An integer type (`int`, `unsigned int`,
+  `int64` ...) takes an integer in its range, stored as its digits; `float` and `double` a
+  number, in its shortest form; `bool` `true`, `false`, `1` or `0`, stored as `1` or `0`; `char`
+  one character; any other type the text as it is. The node keeps its type, where `state-set`
+  makes it `"std::string"`; with `type`, it takes that one. A write that changes only the type is
+  a change: watches fire, and peers get the new type. An absent node with no `type` is written as
+  `state-set` writes it. A value not of the type is a `ValueError` and a read-only node a
+  `PermissionError`; neither writes anything.
 
 #### Atomic updates
 
@@ -3991,6 +4256,12 @@ Each reads and writes one node with no other write between: not another program,
   always make it.
 - A path through a read-only hole is an error: these verbs never write the hole's own node.
 - A write whose new text equals the old one succeeds without writing.
+- A node keeps its type when the new text is already that type's stored form, as
+  `state-set-typed` would store it: an `int` counter stays an `int` after `state-incr`, and a
+  `bool` stays a `bool` after `(state-swap p "0")`. Otherwise the node becomes text
+  (`"std::string"`), as `state-set` makes it: an `int` bumped by 0.5, or past the type's range.
+  `#t` and `#f` store as `true` and `false`, not a `bool`'s `1` and `0`, so they make a `bool`
+  node text.
 
 #### Watches
 
@@ -4043,6 +4314,9 @@ Each reads and writes one node with no other write between: not another program,
 - `status` is `"delivered"`, or `"error"`; a channel whose home refused the message adds
   `reason`.
 - `msg-recv` of a future waits for it, as `await` does.
+- `msg-pending` of a channel whose home is another execution group (a document channel, from one
+  of an isolated document's action or spawn groups, [ARIADNE.md](ARIADNE.md) 2.5) gives the count
+  that group published at the end of its last pump.
 - A program that is a single `msg-recv` call, standing in no other form, is an error: the call
   needs a form around it to take its value.
 
@@ -4068,15 +4342,20 @@ Each reads and writes one node with no other write between: not another program,
 | `(fork)` | the child's pid in the parent, 0 in the child |
 | `(self-pid)`, `(self-uid)` | the program's pid; its user id |
 | `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
-| `(ps)` | a list of `{pid name status priority uid steps scope}` |
+| `(ps)` | a list of `{pid name status priority uid steps scope owner}`: its own execution group's processes in pid order, then those in its document's other groups, in pid order |
 | `(inspect pid)` | a dict of the process's status, budgets and use, or nil |
-| `(set-priority [pid] p)` | true when applied, false for a pid the program cannot see |
+| `(set-priority [pid] p)` | true when applied, or requested for a process in another execution group; false for a pid the program cannot see |
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
 
 - A program sees and controls only its document's processes, its mounts' included.
-- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native
-  function, a generator, a future, a lock form or an instance of a class (other than a built-in
-  exception class), at any depth, is a `RuntimeError`, and no process starts. Without `args` the
+- A document's processes are named for what runs them: `action` and the start of its program,
+  `on_tick` (`on_key`, `on_pointer`, `on_signal`), `init`, or what `spawn` named.
+  `owner` is the document's owner tag (`"ari#<n>:<prefix>"`), which every process it starts
+  keeps.
+- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value, except that an
+  instance of a class is refused: a closure, a native function, a generator, a future, a lock
+  form or an instance of a class (other than a built-in exception class), at any depth, is a
+  `RuntimeError`, and no process starts. Without `args` the
   child has no `args` binding. Its frame budget is its own, outside its mount's. Where the
   host gives the document spawn groups ([ARIADNE.md](ARIADNE.md) 2.5) it runs in one of them,
   possibly on another thread, and has no document resources there (its `stream-open` and
@@ -4085,8 +4364,17 @@ Each reads and writes one node with no other write between: not another program,
 - `fork` inside `with-lock` is a `LockError`.
 - A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
   its floor or the caller's is a `PermissionError`.
-- A sandboxed program sees only its scope's processes, and has at most 64 live ones. Its
-  `spawn-isolated` is a `PermissionError`, and `(has? "spawn-isolated")` is false.
+- In another execution group, `kill`, `pause`, `resume`, `inspect` and `ps` reach the processes
+  with the program's owner, and `set-priority` and `get-priority` only the live ones that also
+  have its uid. `ps`, `inspect` and `get-priority` give the rows that group last published.
+  `set-priority` raises for a raise past the floors those rows give; the group checks the change
+  again when it applies it, and leaves the priority as it was, silently, when the process cannot
+  take it.
+- A sandboxed program sees only its scope's processes in its own execution group, and has at most 64
+  live ones. Its `kill`, `pause`, `resume`, `set-priority` and `get-priority` of another's process
+  are a `PermissionError`, and of a pid its group does not have give false (nil for `get-priority`),
+  or a `PermissionError` where the host knows the pid is another's. Its `spawn-isolated` is a
+  `PermissionError`, and `(has? "spawn-isolated")` is false.
 
 #### Time and budgets
 
@@ -4274,18 +4562,26 @@ has stopped a call is a `RuntimeError`.
 | Verb | Arguments | Result |
 |---|---|---|
 | `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status. For a sandboxed caller, a URI it may not read or a format off the sandbox's list is a `PermissionError` |
-| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default |
+| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default; a sandboxed caller's request is its own dataset, never a local caller's, and the files its generator makes are not checked against the sandbox's formats |
 | `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
-| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError` |
-| `data-save-files` | name target [exports] | where it wrote |
+| `data-new` | name | the dataset's path: a new, empty dataset held in memory, `ready` at once with `rev` 1, which nothing reloads |
+| `data-close` | name | `#t`, with `data.<name>` gone (and the store's node, for one `data-new` made or a picked file no other entry names); `#f` when `name` named none |
+| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError`; for a sandboxed caller, a `file` outside its own directory a `PermissionError` |
+| `data-save-files` | name target [exports] | where it wrote; for a sandboxed caller, a `target` outside its own directory is a `PermissionError` |
 | `data-status` | name | the dataset's status text, `""` when unknown |
 | `data-files` | name | a list of the dataset's file paths |
 | `data-file` | name path | one file's contents as bytes, or nil |
 
-- `data-load` and `data-generate` resolve a relative path against the directory of the calling
-  program's document (§4.4): for a mounted document's programs, its own.
+- `data-load`, `data-generate`, `data-save` and `data-save-files` resolve a relative path
+  against the directory of the calling program's document (§4.4): for a mounted document's
+  programs, its own. Two `data-generate`
+  calls with the same generator and params share one dataset only from the same directory.
+- A granted `data-generate` runs for a sandboxed caller as for a local document: the generator
+  runs in the reader's own process, reads the files its `params` name and has no bound on its
+  work. Granting it trusts every registered generator that far. For a caller in a process of its
+  own, a `mesh` or `sdf` generator's mesh file is parsed in that process (§4.4).
 - `data-put`'s `item` is one word and not one of the store's own keys; otherwise a `ValueError`.
 - `data-save-files` from a document that is not local is a `RuntimeError`.
 
@@ -4427,10 +4723,10 @@ not raised.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `stream-capture-camera` | token [`{device w h hz synthetic jpeg quality}`] | `{ok token synthetic hz}` |
-| `stream-capture-audio` | token [`{rate ch frames device}`, or a graph of `tone`, `gain`, `mix`] | `{ok token device rate ch frames}` |
+| `stream-capture-camera` | token [`{device w h hz synthetic jpeg quality link}`] | `{ok token synthetic hz link}` |
+| `stream-capture-audio` | token [`{rate ch frames device link}`, or a graph of `tone`, `gain`, `mix`] | `{ok token device rate ch frames link}` |
 | `stream-play-audio` | token [`{rate ch device}`] | `{ok token playing}` |
-| `stream-set-muted` | token on | `{ok token muted}` |
+| `stream-set-muted` | token on [`{link}`] | `{ok token muted link}` |
 | `gl-bind-stream` | node-id token | `{ok node token}` |
 
 - `token` names a stream this document opened with `stream-open`. Failures come back as
@@ -4439,14 +4735,49 @@ not raised.
   without it, the camera's own, and 30 for the test pattern. `quality` is 1 to 100.
 - `gl-bind-stream` shows the stream on a scene node; it needs the GL renderer's sink, so it fails
   on `--terminal`.
+- `link` names a relay link this document holds (*Relay links*): a handle its `relay-open`
+  returned, or `"relay"`, its `relay:` block's link. In `stream-capture-audio`'s dict it stands
+  beside a graph's top key. The result's `link` is the one named, `""` for none.
+- Nothing is sent on a relay link without `link`.
+- A capture with `link` is sent on the link as this member's camera, or its mic. A link sends one
+  of each: a later capture sent as the camera, or as the mic, replaces the one sent before.
+- `stream-set-muted` with `link` mutes on the link too: a muted camera sends no frames, and this
+  member's `video.off` is set in the link's room; a muted mic sends no chunks.
+- A `link` the calling scope does not hold, a stream with no room for another subscriber, or, for
+  `stream-set-muted`, a stream the link does not send gives `{ok: false, error}`: then the capture
+  does not start, or nothing is muted. Each link a stream is sent on, and arigl's conference when
+  it sends it, is one subscriber: open the stream with `expected_subscribers` counting them, and a
+  mic with `subscriber_depth` 8.
+- `"relay"` names the `relay:` block's link only for the scope that holds it alone: the document,
+  once its join has begun, or a mounted application whose connection no other application shares.
+- A link takes in the relay's media from the first time a verb's `link`, or a `stream_view`'s
+  `link:` (§10.4), names it; until then the relay's media for it is dropped. From then on its
+  members' voices play through the application's one audio output, with every other link's and
+  arigl's conference's, and each member's camera is a stream.
+- Its state is under the link's, `relays.<H>`, or `relay` for `"relay"`, in the scope:
+  - `media.<pid>.camera`: the stream token of that member's camera, for a `stream_view`;
+  - `media.<pid>.talking`: `"1"` while that member talks, this one included, else `"0"`;
+  - `media.<pid>.jb.*` and `audio.*`: its voices' jitter buffers;
+  - `publish.camera` and `publish.mic`: the stream tokens it sends, `""` for none.
+
+  A document sets `peer.<pid>.vol` there, a gain (1 when unset; a negative one is 0), and
+  `peer.<pid>.muted` (`"1"` or `"true"` mutes), for this host's own mix of a member that has sent
+  it media.
+- When a capture's stream closes, or is opened again, the link stops sending it: its
+  `publish.<kind>` becomes `""`, and a camera shows as off (`video.off`). Only a capture that names
+  the link sends it again. When the link closes it sends nothing more, its members' voices leave
+  the mix, and its `media`, `publish` and `audio` go.
+
+**Guide:** §9.8.11.
 
 #### Rooms and chat
 
 **Registered:** `register_room_intrinsics` (`conference/room_intrinsics.cpp`), from
-`register_conference`; conference hosts. **Lanes:** action.
+`register_conference` and `attach_relay`; relay hosts and conference hosts. **Lanes:** action.
 
-A handle is the dict `room-join` gives, or its `token`, held by this document. The room's state is
-under `conf.rooms.<room>`. Failures come back as `{ok: false, error}`, not raised.
+A handle is the dict `room-join` gives, or its `token`, held by this document, or a relay link's
+handle (*Relay links*). The room's state is under `conf.rooms.<room>`. Failures come back as
+`{ok: false, error}`, not raised.
 
 | Verb | Arguments | Result |
 |---|---|---|
@@ -4476,6 +4807,91 @@ under `conf.rooms.<room>`. Failures come back as `{ok: false, error}`, not raise
 
 **Guide:** §5.16.
 
+#### Byte streams
+
+**Registered:** `register_room_stream_intrinsics` (`conference/room_streams.cpp`), from
+`register_room_intrinsics` and `attach_relay`; relay hosts and conference hosts. **Lanes:**
+action, and `init:`, where the async verbs block.
+
+A stream carries bytes one way, from the participant that opens it to one other participant of
+its room, through the relay both have joined. The receiver grants credit, and the opener sends no
+more than it was granted. A handle `H` is a string: `rs:` and the stream's id in 32 hex digits,
+the same at both ends. The verbs use the relay the calling program's document joined (§8.6,
+`relay:`), or else the host's.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `room-stream-open` (async) | pid [meta [`{tag max_chunk retry}`]] | the handle, once the receiver accepts |
+| `room-stream-send` | H data | how many bytes of `data` (bytes, or a string's UTF-8) it took; 0 when it has no credit, is not open yet or has ended |
+| `room-stream-writable` (async) | H [seconds] | true once `H` has credit; false once it has ended, or after `seconds` (0 or none: no deadline) |
+| `room-stream-close` | H [code [reason]] | true when `H` was open; false when it had ended or is not this host's |
+| `on-room-stream` | f | `(f H from-pid meta)` for the oldest stream offered to this host; nil when none waits |
+| `room-stream-accept` | H [window] | true |
+| `room-stream-read` (async) | H [max] | the bytes that came, at most `max` (0 or none: all), once some have; nil after a `done` end |
+| `on-room-stream-data` | H f | `(f H bytes)` with all the bytes waiting; `(f H nil)` once, at a `done` end; else nil |
+| `room-stream-file-send` (async) | H file offset length | how many bytes it sent |
+| `room-stream-status` | H | `{handle peer role state code reason sent received credit waiting window unsent tag e2ee}`, or nil |
+| `room-stream-fingerprint` | H | 40 hex digits in groups of 5, or nil |
+| `room-stream-list` | none | the status of each stream this host holds, in the order of their handles |
+
+- **Opening.** `meta` is data: nil, a boolean, a number, a string, bytes, a symbol, or a list or
+  dict of them, nested at most 64 deep; a function or a host value is a `TypeError`. The
+  receiver's `f` gets it as it was. The options: `tag`, a string the relay's program reads (§8.6,
+  `server:`); `max_chunk`, the largest frame this end sends, at most 16 MiB (64 KiB when 0 or left
+  out); `retry`, false to send the open only once. Any other key is a `ValueError`, and so is an
+  empty `pid`.
+- The open carries `tag`, and on a plain stream `meta`, in at most 4096 bytes. An encrypted
+  stream's `meta` goes as its first message instead: it takes at most 4096 bytes, and `max_chunk`
+  must hold it and 41 bytes more. Past either is a `ValueError`.
+- An open the relay answers `refused` as it comes is sent once more, 300 ms later, unless `retry`
+  is false. The receiver's refusal is final, and so is the relay's for want of a first credit.
+- **Accepting.** `window` is the credit first granted: 1 MiB when 0 or left out, and at least 1024
+  bytes on an encrypted stream. The receiver grants more as reads take bytes, once a quarter of
+  the window has been read or all that came. An offer not accepted in 30 s is refused: by the
+  relay, or on an encrypted stream by the receiver, counted from its handshake. A host holds at
+  most 32 offers waiting; one more is refused with `limit`.
+- **Closing.** `code` is `done`, `refused`, `flow`, `gone`, `limit` or `error`; another is a
+  `ValueError`. The opener's default is `done`, sent after its data. A receiver's is `refused`
+  while the stream is offered and `done` once it is accepted. `reason` reaches the other end cut
+  to 200 bytes.
+- **Ends.** `room-stream-read` and `on-room-stream-data` raise at any end but the opener's `done`,
+  each time they are called. On an encrypted stream a `done` that comes without the opener's last
+  message is an `error` end. When the host leaves its relay, every stream ends `gone`.
+- **Status.** `role` is `opener` or `receiver`; `state` is `opening`, `offered`, `open` or
+  `ended`. `credit` is what the opener may send now, or what the receiver granted and has not
+  received; `waiting` is what came and was not read; `unsent` is what the host's transport holds
+  unwritten, for all its streams. An ended stream keeps its status until 64 more have ended on the
+  host.
+- **End to end.** A host with a device key for its relay encrypts each stream it opens, and
+  refuses an offer that is not encrypted. A host without one opens plain streams, and refuses an
+  encrypted offer. Each end checks the other's handshake against the device key the relay
+  publishes at `conf.rooms.<room>.participants.<pid>.device.key`, waiting up to 5 s for it; a key
+  that does not match, or none, ends the stream with `error`. `meta` and the data are encrypted,
+  and `tag` is not; on an encrypted stream both ends sign `tag`. The fingerprint is the same at
+  both ends only when no relay sits between their devices. It is nil for a plain stream, and
+  before the handshake is done.
+- **Files.** `room-stream-file-send`'s `file` is a `file-pick` handle (§11.7, *Files*), a string;
+  `offset` and `length` are counts. A handle the host does not hold, a range past the file's end,
+  or a stream this host did not open is a `ValueError`. It sends as credit comes, posts the
+  fraction sent on the channel `room-stream-file-send.progress` in the program's scope, and
+  raises when the stream ends before the range is sent.
+- **Failures.** A failure is a `RuntimeError` with `code` and `reason` fields. `code` is how the
+  stream ended, when it has; `unknown` for a handle the verb cannot use (one this host does not
+  hold, or not in that role); `unavailable` when the document's host has joined no relay.
+  `room-stream-open` raises with `refused`, `limit`, `gone` or `error` and the reason the
+  receiver or the relay gave. In `init:` an open with no answer in 50 s is a `TimeoutError`. An
+  argument of the wrong type is a `TypeError`.
+- **The relay.** Stock `arisrv` carries streams unless it runs with `--bind-writes off` or
+  `--stream-max 0`. It admits an open only when both ends are joined in its room; the relay's
+  program then decides (§8.6, `server:`). It refuses an open, or ends a stream, with `limit` past
+  8 streams open each way on a connection (`--stream-max`), 60 opens a minute
+  (`--stream-opens-per-minute`), a 256 KiB frame (`--stream-chunk-max`), 4 MiB of credit
+  outstanding on a stream (`--stream-window-max`), or 16 MiB queued for a connection
+  (`--stream-queue-max`), which ends every stream of that connection. When a connection goes, it
+  ends that connection's streams, `gone` to their other ends.
+
+**Guide:** §10.9, §9.8.8; [RELAY_STREAMS.md](roadmap/RELAY_STREAMS.md).
+
 #### Relay calls
 
 **Registered:** `register_room_call_intrinsics` (`conference/room_calls.cpp`), from
@@ -4494,6 +4910,148 @@ block.
 - Progress is written at `<scope>.calls.<fn>.progress` and `.message`.
 
 **Guide:** §9.7.1, §9.8.1.
+
+#### Relay links
+
+**Registered:** `attach_relay_links` (`conference/relay_links.cpp`), from `attach_relay` and, in
+arigl's conference mode, `attach_document_relay` (`src/arigl/main.cpp`); relay hosts and
+conference hosts. **Lanes:** action.
+
+A document opens links to relays while it runs, beside its `relay:` block's (§8.6). A handle names
+one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `relay-open` | url [`{call call_keys call_issuer token room name}`] | the link's handle, at once; the link dials in the background |
+| `relay-close` | handle | `#t` when it named a link of the calling scope not closed yet, which it closes; else `#f` |
+| `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
+| `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
+
+- `url` is `grpc://host:port`, `grpcs://host:port` (TLS, under gRPC's default roots) or
+  `ws://host:port[/path]`; in the browser build, `ws://` or `wss://`. An empty `url`, another
+  scheme, a gRPC URL with a path, or a transport the build lacks is a `ValueError`.
+- The options: `call`, a call token; or `token`, a room token, with `room`, its room (`standup`);
+  and `name`, the start of the participant id (`call` on a call's link, else `link`). The
+  participant id is `name` with each byte that is not an ASCII letter or digit made `_`, with `n_`
+  before it when it is empty or starts with a digit, then `_` and 6 random characters of
+  `[0-9a-z]`.
+- `relay-open` raises a `TypeError` for options that are not a dict, and a `ValueError` for `call`
+  with `token`, a `call` whose payload names no call, a `room` other than its call's, a `token`
+  beginning `cvc-call.`, a `room` beginning `call-` without `call`, or a token that is not one
+  bearer token as sent: 1 to 4096 characters of `[A-Za-z0-9._~-]`, a call's with `cvc-call.`
+  before it.
+- **Where a link stands** is at `relays.<H>` in the scope of the program that opened it, written
+  when it opens and each frame after as it changes:
+  - `state`: `connecting`, `joined`, `ended` or `closed`;
+  - `error`: `""` while the link is dialing or admitted; else why not, such as the relay's
+    refusal or a lost connection;
+  - `pid`, its participant id, and `room`, its room.
+- A dial waits at most 10 s for the relay to admit the link.
+- **A call's link** (`call`) is one connection, to the room `call-<call>`, `<call>` the token's
+  `call` claim, read without checking the token. It is `joined` once the relay has written the
+  member into its room. Refused or lost, it has `ended`, with the relay's reason in `error` when it
+  gave one (`expired`, `full` or `refused`), and it never dials again: another needs a new token.
+- **A room token's link** dials again when it is lost or a dial fails: 1 s later, then twice as
+  long each time, at most 30 s.
+- **A link is its opener's.** Only programs of the scope that opened it can use its handle: here,
+  in the room and chat verbs, and in a media verb's `link` (*Media and GL streams*). Every link
+  closes as the document loads again, and a mounted application's links close as it closes.
+- **The room and chat verbs** (*Rooms and chat*) take a link's handle as a room: the link's room,
+  with the link's participant. `room-join` takes it as `endpoint`, with `room` `""` or the link's
+  room. On a call's link `room-join` writes no presence: the relay joined the member.
+- **More than one relay.** Each link sends only its own participant's subtree and takes only its
+  own room. Once a link is open, the `relay:` block's connection, and arigl's conference, do the
+  same.
+- **The device's keys.** `relay-device-key` and `device-sign-challenge` use the key this device
+  derives for the exact text of `url`, the key a `relay-open` of the same text proves to the
+  relay. A host with no device key (a build without OpenSSL, or no seed) raises a `RuntimeError`.
+  For both, an empty `url`, or a NUL in it, is a `ValueError`.
+- `device-sign-challenge` signs the bytes `txwtf-guest-v1`, a NUL, `url`, a NUL and `challenge` as
+  given, with this device's key for `url`, a TX.WTF instance's base URL. `key` is the public key
+  and `signature` the Ed25519 signature. An empty `challenge`, or a NUL in it, is a `ValueError`.
+- **A sandboxed program.** None of these verbs is sandbox-safe (§11.1). Granted them, a sandboxed
+  program never uses this device's keys: its `relay-device-key` and `device-sign-challenge` are a
+  `PermissionError`. Its `relay-open` is a `PermissionError` unless its own network reaches the
+  relay's origin (`https://host:port` for `grpcs://` and `wss://`, `http://host:port` for
+  `grpc://` and `ws://`): the network on for it, and the origin allowed (`net.origin`, §11.9).
+
+**What a relay requires to admit a call's link.** A relay with call rooms (`arisrv --call-keys`,
+with `--call-issuer` and `--call-audience`) admits a call's link when all of these hold:
+
+- Before anything is sent, it checks the token: its signature under one of the relay's call keys,
+  `iss` the relay's `--call-issuer`, `aud` its `--call-audience`, its times (30 s of skew; at most
+  300 s from `iat` to `exp`), and a `jti` the relay has not taken before. A token whose `exp` has
+  passed is refused as `expired`.
+- Within 10 s of opening, the device proves the key the token's `dk` names.
+- The participant id is an identifier of at most 64 bytes, not beginning with `_`, and not another
+  member's in that call.
+- The room has fewer members present than the token's `max` and `--call-max-members` (8) allow. A
+  call the relay has no room for yet needs fewer than `--call-rooms-max` (64) call rooms there.
+  Either refusal is `full`.
+- From a call's member the relay passes on `mic`, and `camera` only when the token's `media` is
+  `video`, to the room's other members only.
+
+**End-to-end encryption.** A call's media is end-to-end encrypted, and fails closed.
+
+- `relay-open` with `call` needs `call_keys`, TX.WTF's call key set (a JWK Set, as text), and
+  `call_issuer`, TX.WTF's base URL. Without either, or with a `call_keys` that is not a key set
+  (a JSON object whose `keys` holds at most 64 keys, no `kid` twice), it is a `ValueError`.
+- Once the relay admits the link, this member's own token must verify under `call_keys`, with `iss`
+  `call_issuer`, and name this device's key for the relay as its `dk`. Otherwise, or in a build
+  that cannot encrypt, the link sends no media and drops all it takes.
+- A member is verified when its token, as the relay shows it, verifies under `call_keys` with `iss`
+  `call_issuer`, the `aud` of this member's token, this call, and an `exp` at most a day past; that
+  token's `dk` is the device key the relay shows for the member; and the member's hello is signed
+  by that key, for that token. A member wraps its sender key only for members present and
+  verified, and opens only verified members' frames.
+- A frame is sent only sealed under this member's sender key: until it has one, nothing is sent. A
+  frame that does not open is dropped.
+- The state, under `relays.<H>`:
+  - `call.e2ee`: `on` while another member present is verified, else `waiting`; `refused: <why>`
+    when it could not start;
+  - `call.members.<pid>`, for each other member present: `verified` (`"1"` or `"0"`); `name`,
+    `sub` and `guest` from its token once verified; else `why` it is not;
+  - `call.safety`: the safety code, 20 digits in 4 groups of 5, `""` until another member
+    verifies. It changes only when the set of verified members' devices does, this one's
+    included. `call.safety_members` is how many devices it covers;
+  - `media.<pid>.e2ee.ok`, `.failed` and `.nokey`: that member's frames opened, failed, and with
+    no key to open them, written each second.
+
+**Guide:** §9.8.9, §9.8.10; [ARIADNE_CALLS.md](roadmap/ARIADNE_CALLS.md) §2 to §4.
+
+#### Tones
+
+**Registered:** `register_audio_tone_intrinsics` (`conference/audio_tone.cpp`), from
+`register_room_intrinsics`; relay hosts and conference hosts. **Lanes:** action.
+
+A tone plays through the application's one audio output, the one a call's voices play through. It
+only plays: nothing of it is captured or sent.
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `audio-tone` | key [`{hz amp on_ms off_ms}`] | `{ok: true}`; `{ok: false, error}` with no audio output, or with the cap of tones playing |
+| `audio-tone-stop` | key | `{ok: true}`; the tone leaves the mix at once |
+
+- `audio-tone` starts `key`'s tone, or keeps it playing: each call feeds it to 0.12 s past now, so
+  a tone runs dry soon after its calls stop. A program calls it each tick while it should sound.
+- The tone repeats a cadence from its first call: `on_ms` of sound (1000; 1 to 60000), then
+  `off_ms` of silence (2000; 0 to 60000). The sound is the mean of sines at `hz` (440; a number,
+  or a list of 1 to 4, each 20 to 20000), times `amp` (0.15; 0 to 1), ramped in and out over
+  10 ms.
+- A `key` that is not a string is a `TypeError`; an empty one, or one over 64 bytes, a `ValueError`.
+  Options that are not a dict, or a value of the wrong type, are a `TypeError`; a value out of
+  range is a `ValueError`. Other keys are ignored.
+- The tones are the application's: a `key` names one tone for every document.
+- At most N tones play at once. N is the setting `ariadne.limits.audio_tones` at the application's
+  root, read at each new `key`: a decimal integer from 1 to 64. Unset, or set to anything else, 0
+  included, N is 4. A new `key` first drops every tone not fed for 1 s; then, with N playing, it
+  gives `{ok: false, error}`. A `key` already playing is fed whatever the cap.
+- The host sets it, or a document's `state:` with the key `/ariadne.limits.audio_tones` (§8.3);
+  a sandboxed document seeds no key starting with `/`.
+- On a host with no audio output (`audio.out`, §11.9), or whose output device does not open,
+  `audio-tone` gives `{ok: false, error}`.
+
+**Guide:** [ARIADNE_CALLS.md](roadmap/ARIADNE_CALLS.md) §5.1.
 
 #### Geometry and volume jobs
 
@@ -4516,6 +5074,8 @@ An input is a data object or a state path holding one. A path with no such data 
 | Verb | Inputs | Result |
 |---|---|---|
 | `cocone.tight` | geometry | `{surface triangles surface_points points duplicates robust_dropped cells inside_cells warnings}` |
+| `hls.surface` | geometry (its points) or molecule (its atoms) | `{volume isovalue source inputs iterations dims offset min max band time}` |
+| `mol.hls` | molecule | as `hls.surface` |
 | `segment.seeded` | volume, point classes | `{labels classes border class_names class_voxels automatic_seeds classified_seeds t_low_normalized t_high_normalized warnings}` |
 | `segment.critical-points` | volume | a point-classes object |
 | `segment.surfaces` | labels volume | `{labels surfaces voxels warnings}` |
@@ -4538,6 +5098,235 @@ libcvc also has installers that no shipped host calls: `contours.info`; `skeleto
 `tiler.tile`; `point-classes.add`, `.remove`, `.points` and `.info`. A host MAY register them.
 
 **Guide:** §5.4.
+
+#### Molecules
+
+**Registered:** `install_molecule_intrinsics` (`src/cvc/mol/molecule_intrinsics.cpp`), from
+`register_cvcgl_extensions` (`src/cvcGL/ariadne/extensions.cpp`); GL hosts. **Lanes:** action,
+and `init:`, where a job's waiting form blocks.
+
+These verbs read molecules, the fields and surfaces made from them, and F2Dock's docking runs. A
+molecule input is a data object holding a molecule, or a state path naming a node whose data
+channel holds one: a `data:` entry's `data.<name>.molecule`, a `type: molecule` node's
+`<node>.molecule`, or the `molecule` that `mol.apply-pose` or `mol.f2d` gives. Every result is a
+new value, and no input changes. None of the verbs reads or writes a file. `mol.hls` is in
+*Geometry and volume jobs*.
+
+The job verbs have the three forms of *Geometry and volume jobs*, and its rules for inputs, params
+and failures. `params.defaults` and `params.check` know each job verb's params by the verb's
+name; this family binds them, and `job.cancel`, too. A flag param is a bool, 1 or 0, or the text
+`"true"` or `"false"`; nil, which the literal `false` is, is a `ValueError`.
+
+| Verb | Inputs | Result |
+|---|---|---|
+| `mol.torsions` | molecule | a list, a dict a residue in file order: `{chain seq insertion residue kind}` and its angles |
+| `mol.blur` | molecule | a volume: the atoms' Gaussian density |
+| `mol.colored-blur` | molecule | `{density red green blue}` |
+| `mol.ses` | molecule | a volume: the solvent-excluded surface's distance field |
+| `mol.surface` | volume | `{mesh triangles area volume isovalue}` |
+| `mol.skin` | molecule, geometry | `{points interior skin}` |
+| `mol.populate` | molecule | `{points interior skin boundary dims}` |
+| `mol.view` | molecule | `{spheres sticks cartoon atoms bonds residues}` |
+
+- `mol.torsions` has no params, and `params.*` does not know it: a params dict is a `ValueError`.
+  `chain` is the chain's whole name and `insertion` the insertion code, each `""` for none;
+  `residue` is the residue's name; `kind` is `amino_acid`, `nucleotide` or `other`. An amino acid
+  has `phi`, `psi` and `omega`; a nucleotide `alpha`, `beta`, `gamma`, `delta`, `epsilon`,
+  `zeta`, `nu` (a list of five), `chi`, `eta` and `theta`; `other` has none. An angle is in
+  radians, in (-π, π], and nil where no atoms define it.
+- `mol.blur`'s params: `function` (`electron_density`, the default, `atom_hydrophobicity`,
+  `residue_hydrophobicity` or `charge`), `blobbiness` (-2.3442; below 0), `resolution` (1 Å
+  between grid points; above 0), `dims` (three ints, each at least 2, in place of `resolution`),
+  `padding` (4, in largest radii; at least 0), `cutoff` (0.001; above 0 and below 1),
+  `snap_centres` (true), `box` (six numbers, min x y z then max x y z, each max above its min, in
+  place of `padding`), `color_by` (`""`, or `element`, `chain`, `residue`, `b_factor` or
+  `structure`). The volume holds floats, its box the grid's. It is the density alone, with
+  `color_by` or without.
+- `mol.colored-blur` takes `mol.blur`'s params and needs `color_by`: without it the call is a
+  `ValueError`, in every form. `density` is `mol.blur`'s volume; `red`, `green` and `blue` are
+  byte volumes on its grid, each point the colour of the atom whose blob gives it the most there,
+  and 0 where no atom gives it more than 0.
+- `mol.ses`'s params: `probe_radius` (1.4 Å; above 0), `dims` ((64 64 64); three, each at least
+  2), `depth` (3; 1 to 8), `enlarged_radius` (0 Å, added to every atom's radius; at least 0),
+  `box` (as `mol.blur`'s, in place of the padded bounds), `color_by` (as `mol.blur`'s; the result
+  has no colours), `texmol_quirks` (false). The field is -`probe_radius` outside the
+  solvent-accessible surface, 10 `probe_radius` inside an atom's own sphere, and between them the
+  distance to the solvent-accessible surface, at most 10 `probe_radius`. Its isosurface at
+  `probe_radius` is the solvent-excluded surface.
+- `mol.surface`'s input is a volume (`mol.ses`'s, `mol.blur`'s, `mol.colored-blur`'s `density`),
+  inside where it is at least `isovalue`. Params: `isovalue` (1.4; finite), `mesh` (true).
+  `mesh` is a geometry, its triangles facing out, and is empty with `mesh` 0; `triangles` is its
+  triangle count. `area` (Å²) and `volume` (Å³, where the field is at least `isovalue`) are the
+  field's, the same with or without a mesh.
+- `mol.skin`'s surface is a geometry with a normal for each vertex, or faces to make them from
+  (`mol.surface`'s `mesh`). Params: `probe_radius` (1.1 Å; at least 0), `band_width` (0.6 Å; at
+  least 0), `clash_distance` (1.1 Å; above 0). `points` holds the atoms' centres, then each vertex
+  moved out along its normal by `probe_radius` + `band_width`, unless a point already taken lies
+  within `clash_distance` of it; `interior` and `skin` count the two kinds.
+- `mol.populate`'s params: `probe_radius` (1.4 Å; above 0), `dims` ((64 64 64); three, each at
+  least 2), `seed` (1). On a grid of `dims` points, each cell the solvent-accessible surface
+  crosses (`boundary` counts them), taken in an order `seed` fixes, gives a skin point at its
+  centre unless one already taken lies within `probe_radius` of it, in whole cells on each axis.
+  `points`, `interior` and `skin` are as `mol.skin`'s; `dims` is the grid's.
+- `mol.view`'s params: `style` (`ball_and_stick`, the default, `spacefill`, `sticks` or
+  `cartoon`), `color_by` (`element`, the default, `chain`, `residue`, `b_factor` or `structure`),
+  `atoms` (`all`, the default, `polymer` or `hetero`), `hydrogens` (true), `water` (true),
+  `atom_scale` (0.25; 0.01 to 2), `bond_radius` (0.15 Å; 0.01 to 2), `bond_tolerance` (0.45 Å; 0
+  to 2), `helix_width` (2.4 Å; 0.1 to 10), `sheet_width` (2 Å; 0.1 to 10), `ribbon_thickness`
+  (0.5 Å; 0.01 to 5), `coil_radius` (0.3 Å; 0.01 to 5), `subdivisions` (8; 1 to 32), `sides`
+  (12; 4 to 64), `sphere_detail` (1; 0 to 4), `sphere_mesh` (false), `b_range` (none, or two
+  numbers, the first below the second). `spheres`, `sticks` and `cartoon` are geometries;
+  `spheres` is empty without `sphere_mesh`. `atoms`, `bonds` and `residues` count what is drawn.
+- A job fails with a `ValueError` on a molecule with no atoms (`mol.blur`, `mol.colored-blur`,
+  `mol.ses`, `mol.skin`, `mol.populate`), a grid box flat along an axis, a `mol.blur` grid of
+  65536 or more points along an axis from `resolution`, a field with an axis of fewer than 2
+  points (`mol.surface`), or a surface whose normals, faces or vertices `mol.skin` cannot use. It
+  fails with a `RuntimeError` for `mol.surface` with `mesh` on a host built without
+  isosurfacing, and for `mol.populate` when no cell of its grid crosses the solvent-accessible
+  surface.
+
+Plain verbs of the same family:
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `mol.info` | molecule | `{id title atoms models chains residues helices sheets turns hetero bounds}` |
+| `mol.f2d` | molecule points [params] | `{f2d molecule records interior exterior skin}` |
+| `mol.dock-params` | [params] | the run parameters as a dict, `complex`'s preset applied |
+| `mol.dock-input` | [params [files]] | `{input text params files}` |
+| `mol.dock-read-input` | text | `{input params files}` |
+| `mol.dock-read` | text | `{poses count reranked statistics}` |
+| `mol.dock-results` | results | `{poses count reranked statistics}` |
+| `mol.dock-poses` | results [start [count]] | a list of poses, best first |
+| `mol.dock-pose` | results rank | the pose whose `rank` is `rank`, or nil |
+| `mol.apply-pose` | molecule pose | `{molecule atoms}` |
+| `mol.pose-rmsd` | molecule molecule | a float: the root-mean-square distance between their atoms, atom by atom |
+
+- A wrong number of arguments is a `TypeError`, and so is anything but a string for
+  `mol.dock-read` and `mol.dock-read-input`. A molecule argument is as a job's input, with the
+  same failures. So is a results argument: a data object holding a run's results
+  (`mol.dock-read`'s `poses`, a `data:` entry's `data.<name>.poses`) or a state path naming one.
+- `mol.info`: `id` and `title` are the entry's, `""` when it has none; `atoms` counts the atoms;
+  `models` is how many MODEL records the file had, 0 for none; `chains` lists the chains' whole
+  names in file order, `""` for atoms with none; `residues` counts runs of atoms sharing a model,
+  chain, residue number and insertion code; `helices`, `sheets` and `turns` count the secondary
+  structures; `hetero` counts the HETATM atoms; `bounds` is the box of the atoms' centres,
+  `(xmin ymin zmin xmax ymax zmax)`, all 0 with no atoms.
+- `mol.f2d` makes F2Dock's input from a molecule and its points. `points` is a data object holding
+  F2D points (`mol.skin`'s or `mol.populate`'s `points`, a `data:` entry read `as: f2d_points`),
+  a state path naming one, or a list of `("I" x y z)` (an interior atom's centre) and
+  `("E" x y z)` (a skin point). Its params, which `params.*` does not know: `role` (`receptor`,
+  the default, or `ligand`), `skin_radius` (1.1 Å; above 0). An atom is a record once for each
+  `I` point within 0.001 Å of it on every axis. A receptor adds each `E` point as a skin atom of
+  radius `skin_radius` and charge 0, and leaves out the atoms no `I` point marks; a ligand ignores
+  the `E` points and keeps the unmarked atoms as exterior records. `f2d` holds the records with
+  their kinds, `molecule` the records as a molecule; `records`, `interior`, `exterior` and `skin`
+  count them. A row that is not four items, or a coordinate that is not a number, is a
+  `TypeError`; a kind other than `"I"` or `"E"`, a bad param or a molecule with no atoms, a
+  `ValueError`.
+
+`mol.dock-params` and `mol.dock-input` read a run's parameters with these keys, by the rules of
+a job's params; `params.*` does not know them. The last column is what each is in F2Dock's `.inp`
+file.
+
+| Key | Default | Limits | In the `.inp` |
+|---|---|---|---|
+| `complex` | `unknown` | `antibody`, `enzyme`, `generic` or `unknown` | `complexType`: `A`, `E`, `G` or `U` |
+| `bound` | false | | a `# bound true` or `# bound false` comment |
+| `rotation_separation` | 15° | 1 to 180 | `rotFile deg<NN>.mtx`, `NN` of at least two digits |
+| `rotations` | 54000 | at least 1 | `numRot` |
+| `grid_spacing` | 1.2 Å | above 0 | `gridSpacing` |
+| `solutions` | 20000 | at least 1 | `numSolutions` |
+| `peaks_per_rotation` | 1 | 1 to 10 | `peaksPerRotation` |
+| `skin_skin_weight` | 0.7 | | `skinSkinWeight` |
+| `core_core_weight` | 17 | | `coreCoreWeight` |
+| `skin_core_weight` | -0.2 | | `skinCoreWeight` |
+| `elec_weight` | 0.86 | | `elecWeight` |
+| `hbond_weight` | 0 | | `hbondWeight` |
+| `hydrophobicity_weight` | 8.5 | | `hydrophobicityWeight` |
+| `simple_charge_weight` | 2 | | `simpleChargeWeight` |
+| `clash_filter` | true | | `applyClashFilter` |
+| `vdw_filter` | true | | `applyVdWFilter` |
+| `pseudo_gsol_filter` | true | | `applyPseudoGsolFilter` |
+| `dispersion_filter` | false | | `applyDispersionFilter` |
+| `basic_rerank` | false | | `applyBasicRerank` |
+| `threads` | 4 | at least 1 | `numThreads` |
+| `break_down_scores` | false | | `breakDownScores` |
+| `rerank` | false | | `rerank` |
+| `rerank_count` | 2000 | at least 0; above 0 with `rerank` | `numRerank` |
+
+`mol.dock-params` then sets the seven keys of `complex`'s preset, so a value given for one of them
+is replaced. `mol.dock-input` sets no preset.
+
+| `complex` | `peaks_per_rotation` | `skin_skin_weight` | `core_core_weight` | `skin_core_weight` | `elec_weight` | `hydrophobicity_weight` | `simple_charge_weight` |
+|---|---|---|---|---|---|---|---|
+| `antibody` | 3 | 0.73 | 31 | -0.31 | 0.72 | 8.5 | 0.1 |
+| `enzyme` | 2 | 0.78 | 5 | -0.08 | 0.15 | 9 | 5.5 |
+| `generic` | 5 | 0.57 | 5 | -0.23 | 0.72 | 8.5 | 2 |
+| `unknown` | 1 | 0.7 | 17 | -0.2 | 0.86 | 8.5 | 2 |
+
+- `mol.dock-input`'s `files` is a dict of paths in the run's own file system, each a string:
+  `receptor_f2d` (`.inp` key `staticMolecule`), `ligand_f2d` (`movingMolecule`), `receptor_pqr`
+  (`staticMoleculePQR`), `ligand_pqr` (`movingMoleculePQR`), `receptor_quad`
+  (`staticMoleculeQUAD`), `ligand_quad` (`movingMoleculeQUAD`), `rmsd_atoms` (`rmsdAtoms`),
+  `rotations_file` (`rotFile`, in place of `deg<NN>.mtx`), `grid_file` (`effGridFile`;
+  `fftw-rank.txt` by default) and `output` (`outFile`); `extra` is a dict of any other `.inp`
+  key to its value, a string or a number. Another key is a `ValueError`; `files` or `extra` not
+  a dict, or a value of another kind, a `TypeError`.
+- `input` is the run's input as one data object, which `data-save` writes as a `.inp`. `text` is
+  that file's text: `#` comment lines, `# bound` among them, then a `key value` line for each
+  non-empty path, each key of the table and each `extra` entry, `extra` last. A number is the
+  shortest text that reads back as it, a flag `true` or `false`. `params` and `files` are the
+  input's, every key present.
+- `mol.dock-read-input` reads a `.inp`'s text, as a `data:` entry reads a `.inp` file (`as:
+  dock_input`, the default for `.inp`), which puts the input at `data.<name>.input`. Each line is
+  `key value`, the key in any case; a `#` line is a comment, but `# bound` sets `bound`. It sets
+  the table's keys and `files`; `rotFile deg<NN>.mtx` sets `rotation_separation` and leaves
+  `rotations_file` empty; any other key goes to `extra`, as text. The values are not checked
+  against the limits. A key with no value, a `complexType` not starting with `A`, `E`, `G` or `U`
+  in either case, or a number or flag that does not read is a `ValueError`. A flag reads `true`,
+  `false`, `1`, `0`, `yes`, `no`, `on` or `off`.
+- `mol.dock-read` reads F2Dock's pose table from its text, as a `data:` entry reads a `.out` file
+  (`as: dock_results`, the default for `.out`; F2Dock's own `<name>_out.txt` needs the `as:`),
+  which puts the results at `data.<name>.poses`. Its lines are `# OUTPUT FORMAT: <n>`, a
+  `# COLNAME <name> …` line for each column in the rows' order, and the rows, separated by
+  whitespace, between `# START PEAKS` and `# END PEAKS`; other `#` lines carry the statistics.
+  Columns are found by name, so the 29-column table, the 32-column one and GB-Rerank's, with four
+  more, all read. No `# START PEAKS` line, no `# OUTPUT FORMAT` or named column before it, no
+  `rank` column, a row whose count of values is not the count of `COLNAME` lines, or a value that
+  is not a number is a `ValueError`.
+- `poses` is the results as one data object, the poses best first: by `new_rank` in a reranked
+  table, else by `rank`. `count` is how many; `reranked` is whether the table has a `new_rank`
+  column. `data-save` writes results as such a table, its rows worst first.
+- `statistics` holds what the table's comment lines say, nil for a number they lack: `columns`
+  (the `OUTPUT FORMAT` number), `peaks`, `rotations`, `rotation_share` (per cent),
+  `grid_spacing` (Å), `score_scale`, `compute_seconds`, `total_seconds`, `rerank_seconds`,
+  `centers` (a list of `(x y z)`, one a conformation), `best_rmsd`, `best_rank`, `best_score`,
+  `good_peaks`, `good_rmsd_cutoff`, `highest_good_rank`, `hits_in_range` (six counts: the good
+  peaks in the first 1, 10, 100, 1000, 10000 and 100000 ranks) and `parameters` (a dict of each
+  `key = value` line after `INPUT PARAMETERS:` or `RERANKING PARAMETERS:`, its value as text).
+- A pose is a dict of its row: `rank`, `score`, `shape`, `ssr`, `ccr`, `scr`, `ssi`, `cci`,
+  `sci`, `elec`, `hbond`, `hydrophobicity`, `simple_complementarity` (the column `smplcomp`),
+  `vdw`, `clashes`, `pgsol`, `pgsolh`, `del_disp_e` (`deldispe`), `conformation` (`conf`),
+  `rmsd` and `transform` (`mat1` to `mat12`: twelve numbers, row by row, each row three of a
+  rotation M and one of a translation t). A pose with a `new_rank` adds `new_rank`, `new_score`,
+  `del_gpol` (`delgpol`) and `area_proportion` (`areaprop`). A column the table lacks is nil,
+  but then `conformation` is 0 and `transform` keeps the identity's entries.
+- `mol.dock-poses`' `start` counts from 0 (0 by default; below 0 is 0), and `count` is how many
+  (all by default; below 0, or past the end, the rest). A `start` past the end gives `()`.
+  `mol.dock-pose` finds the pose by its `rank`, not its `new_rank`. A `start`, `count` or `rank`
+  that is not a number is a `TypeError`; a float is truncated.
+- `mol.apply-pose`'s pose is `mol.dock-pose`'s dict, whose `transform` it takes, or a list of
+  twelve numbers. `molecule` is the molecule with each atom's position x moved to M x + t, all
+  else as it was; `atoms` is its atom count. A dict with no list `transform`, or a list that is
+  not twelve items, is a `ValueError`; another value, or an item that is not a number, a
+  `TypeError`.
+- `mol.pose-rmsd` of two molecules with different atom counts is a `ValueError`; of two with no
+  atoms, 0.
+- The data objects these verbs make print (§11.1) as `<data_object:cvc::volume>` (volumes),
+  `cvc::geometry` (meshes), `cvc::mol::f2d_points`, `cvc::mol::f2d_molecule` (`mol.f2d`'s `f2d`),
+  `cvc::mol::molecule`, `cvc::mol::dock_input` and `cvc::mol::dock_results`.
+
+**Guide:** §5.4, §5.17.
 
 ### 11.8 What a host may add
 
@@ -4598,9 +5387,10 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `input.keyboard`, `input.on_change`, `raster.bitmap`, `term`, `term.kitty`, `term.sixel`,
   `net`, `net.auth`, `net.auth.persist`, `image.url`, `image.background`, `image.animated`,
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
-  `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`, `media.player`, `oidc`,
-  `oidc.loopback`, `oidc.device`, `oidc.redirect`, `browser`, `relay`, `python`,
-  `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says when each holds.
+  `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
+  `media.player`, `audio.out`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`,
+  `browser`, `relay`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says
+  when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.
@@ -4608,29 +5398,24 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
 A name is tried as a grant token, then as a capability token, then as a function, then as a
 widget type.
 
-At load (§5.1), a required entry the host lacks refuses, and an optional one warns. The reader
-also scans the document's programs for the functions they call, and warns once for each name the
-host lacks that `requires:` does not list. The scan skips special forms, quoted data, names the
-program binds itself and the scope's `functions:`. It cannot see a name built at run time or
-passed to `apply`, so it only warns; `requires:` is the authoritative list. A call behind a
-`(has? …)` guard is still scanned, so a document lists that name as `optional: true`.
+At load (§5.1), a required entry the host lacks refuses, and an optional one warns. The reader also
+scans the document's programs for the functions they call (its `tests:` only in a test run, §8.3),
+and warns once for each name the host lacks that `requires:` does not list. The scan skips special
+forms, quoted data, names the program binds itself and the scope's `functions:`. It cannot see a
+name built at run time or passed to `apply`, so it only warns; `requires:` is the authoritative
+list. A call behind a `(has? …)` guard is still scanned, so a document lists that name as
+`optional: true`.
 
 **Guide:** §5.7.
 
-## 12. Where libcvc 4.0.12 differs
+## 12. Where libcvc 4.0.21 differs
 
-None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
-libcvc to be fixed in the code, until it is fixed.
+A difference found is listed here, as a defect in libcvc to be fixed in the code, until it is
+fixed.
+
+- The exception a byte stream verb raises for how a stream ended (§11.7, *Byte streams*) has the
+  verb's name as its `origin`, not one of the values §11.3 lists (`room_streams.cpp`).
 
 ## 13. Not yet specified
 
-These are normative only through the schema, for now; the guide describes them.
-
-- The look of each backend's widgets (glyphs, spacing, layout), beyond §10.5's rules, and the
-  settings editor's table of fields (the guide's §4).
-- The direction a directional light's azimuth measures from (the guide's §5.4 and the code
-  disagree on it).
-- How a `kinematic` body moves between the poses it is given.
-- Where the programs of a `mounts:` entry with a process of its own (§4.4, `processes:`) run, and
-  what confines that process. libcvc 4.0.12 starts the process, watches it, and keeps a copy of the
-  entry's state in it (the guide's §6.8).
+None. A part of a document found unspecified later is listed here until it is specified.

@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstring>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/coverage.h> // parse_options::coverage
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/scheduler.h> // defaults_prefix / sched_prefix
 #include <cvc/state/state_exec/utf8.h> // SE-2: \u/\x escapes -> UTF-8, and UTF-8 identifier bytes
@@ -15,17 +16,41 @@ namespace cvc::state_exec {
 // -- Free functions ----------------------------------------------------------
 
 value_t parse(const std::string &input, const parse_options &opts) {
+  if (opts.dialect == text_dialect::clew) { // the first top-level form, as for s-expressions
+    clew_reader r(input, opts);
+    std::size_t unlimited = static_cast<std::size_t>(-1);
+    value_t result;
+    if (r.read(result, unlimited) != parser::read_status::datum)
+      result = nil_value();
+    if (opts.coverage)
+      opts.coverage->register_program({result}, input, r.take_spans(), opts.origin);
+    return result;
+  }
   parser p(input, opts);
   auto result = p.parse_expr();
+  if (opts.coverage)
+    opts.coverage->register_program({result}, input, p.take_spans(), opts.origin);
   return result;
 }
 
 std::vector<value_t> parse_all(const std::string &input, const parse_options &opts) {
+  if (opts.dialect == text_dialect::clew) {
+    clew_reader r(input, opts);
+    std::vector<value_t> results;
+    std::size_t unlimited = static_cast<std::size_t>(-1);
+    for (value_t form; r.read(form, unlimited) == parser::read_status::datum;)
+      results.push_back(std::move(form));
+    if (opts.coverage)
+      opts.coverage->register_program(results, input, r.take_spans(), opts.origin);
+    return results;
+  }
   parser p(input, opts);
   std::vector<value_t> results;
   while (!p.at_end()) {
     results.push_back(p.parse_expr());
   }
+  if (opts.coverage)
+    opts.coverage->register_program(results, input, p.take_spans(), opts.origin);
   return results;
 }
 
@@ -124,19 +149,23 @@ void parser::error(const std::string &msg) { throw parse_error(msg, _line, _col)
 
 value_t parser::parse_expr() {
   _frames.clear(); // a datum left half-read by an earlier parse_error is abandoned
+  _open_at.clear();
   std::size_t unlimited = static_cast<std::size_t>(-1);
   value_t out;
   return read(out, unlimited) == read_status::datum ? out : nil_value();
 }
 
-// Push an open list or quote. The depth check comes first, so the error points at the `(` or `'`
-// that would go one level too deep.
-void parser::open_frame(bool quote) {
+// Push an open list, quote or state reference. The depth check comes first, so the error points
+// at the `(`, `'` or `@` that would go one level too deep.
+template <bool Coverage> void parser::open_frame(frame::kind_t kind) {
   if (_frames.size() >= _opts.max_depth)
     error("nesting deeper than " + std::to_string(_opts.max_depth) +
           " levels (state_exec setting parser.max_depth)");
-  frame f{quote, {}};
-  if (!quote) {
+  if constexpr (Coverage) // where the `(`, `'` or `@` (not yet read) is
+    _open_at.push_back({nullptr, static_cast<std::uint32_t>(_line),
+                        static_cast<std::uint32_t>(_col), static_cast<std::uint32_t>(_pos), 0});
+  frame f{kind, {}};
+  if (kind == frame::list) {
     // Collect the elements in a kept vector, or one with room for a typical form's, so that
     // collecting doesn't grow it an element at a time.
     if (!_spare_elements.empty()) {
@@ -149,30 +178,89 @@ void parser::open_frame(bool quote) {
   _frames.push_back(std::move(f));
 }
 
+// Coverage: `list`, just made from the innermost frame, which is about to close, starts where
+// that frame opened and ends here.
+void parser::record_span(const value_t &list) {
+  list_span span = _open_at.back();
+  _open_at.pop_back();
+  span.list = std::get<list_ptr>(list.v).get();
+  span.end = static_cast<std::uint32_t>(_pos);
+  _spans.push_back(span);
+}
+
+static bool is_symbol_char(char c); // with the atoms, below
+
+// `@` at a datum's start (STATE_EXEC_GRAMMAR.md, "State references"). Before a token it makes
+// (ref "text") at once from the token's text, taken verbatim (`@42` is (ref "42")), and returns
+// true with it in `datum`. Before `"`, `(`, `'` or another `@` it opens a prefix frame, which
+// closes as (ref datum) the way a quote's closes, and returns false. Anything else after it
+// (whitespace, a comment, a `)`, the end of the input) is an error at the `@`.
+template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
+  const char next = _pos + 1 < _input.size() ? _input[_pos + 1] : '\0';
+  if (next == '"' || next == '(' || next == '\'' || next == '@') {
+    open_frame<Coverage>(frame::ref);
+    advance();
+    return false;
+  }
+  if (!is_symbol_char(next))
+    error("@ needs a path after it: @name, @\"a path\" or @(expr)");
+  if (_frames.size() >= _opts.max_depth) // (ref "text") is one level, as a quote is
+    error("nesting deeper than " + std::to_string(_opts.max_depth) +
+          " levels (state_exec setting parser.max_depth)");
+  const auto line = static_cast<std::uint32_t>(_line);
+  const auto column = static_cast<std::uint32_t>(_col);
+  const auto offset = static_cast<std::uint32_t>(_pos);
+  // The token after the `@`: symbol characters only, so no newline, and the column moves on by
+  // the token's length. `@` inside it is a symbol character as anywhere in a token.
+  const std::size_t start = _pos + 1;
+  std::size_t end = start;
+  while (end < _input.size() && is_symbol_char(_input[end]))
+    ++end;
+  _col += end - _pos;
+  _pos = end;
+  datum =
+      make_list({value_t(symbol{"ref"}), value_t(std::string(_input.substr(start, end - start)))});
+  if constexpr (Coverage)
+    _spans.push_back({std::get<list_ptr>(datum.v).get(), line, column, offset,
+                      static_cast<std::uint32_t>(_pos)});
+  return true;
+}
+
+// Coverage is decided once a call, not at each list or quote, so a parse without it runs the loop
+// the parser ran before coverage existed, with no coverage code in it.
 parser::read_status parser::read(value_t &out, std::size_t &budget) {
+  return _opts.coverage ? read_loop<true>(out, budget) : read_loop<false>(out, budget);
+}
+
+template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std::size_t &budget) {
   while (budget > 0) {
     skip_whitespace_and_comments();
     value_t datum;
     if (_pos >= _input.size()) {
       if (_frames.empty())
         return read_status::end;
-      if (!_frames.back().quote)
+      if (_frames.back().kind == frame::list)
         error("unclosed parenthesis");
-      datum = nil_value(); // a quote at end of input quotes nil (the pre-grammar behavior)
+      // A quote at end of input quotes nil (the pre-grammar behavior). A state reference's frame
+      // is never innermost here: it opens only before a `"`, `(`, `'` or `@`.
+      datum = nil_value();
     } else {
       --budget;
       const char c = peek();
       if (c == '(') {
-        open_frame(false);
+        open_frame<Coverage>(frame::list);
         advance();
         continue;
       }
       if (c == '\'') { // 'expr -> (quote expr)
-        open_frame(true);
+        open_frame<Coverage>(frame::quote);
         advance();
         continue;
       }
-      if (c == ')' && !_frames.empty() && !_frames.back().quote) {
+      if (c == '@') { // @path -> (ref "path"); @"p", @(e), @'x and @@p -> (ref datum)
+        if (!read_state_ref<Coverage>(datum))
+          continue;
+      } else if (c == ')' && !_frames.empty() && _frames.back().kind == frame::list) {
         advance();
         // A short list gets a vector of its exact size, and the one it was collected in is kept
         // for the next list; a long one takes the vector it was collected in, as it always did,
@@ -187,6 +275,8 @@ parser::read_status parser::read(value_t &out, std::size_t &budget) {
           if (_spare_elements.size() < _frames.capacity())
             _spare_elements.push_back(std::move(elements));
         }
+        if constexpr (Coverage)
+          record_span(datum);
         _frames.pop_back();
       } else if (c == '"') {
         datum = parse_string();
@@ -202,11 +292,14 @@ parser::read_status parser::read(value_t &out, std::size_t &budget) {
       }
     }
 
-    // A complete datum closes every quote waiting on it, then joins the innermost open list, or
-    // is the result when nothing is open.
-    while (!_frames.empty() && _frames.back().quote) {
+    // A complete datum closes every quote and state reference waiting on it, then joins the
+    // innermost open list, or is the result when nothing is open.
+    while (!_frames.empty() && _frames.back().kind != frame::list) {
+      const char *head = _frames.back().kind == frame::quote ? "quote" : "ref";
       _frames.pop_back();
-      datum = make_list({value_t(symbol{"quote"}), std::move(datum)});
+      datum = make_list({value_t(symbol{head}), std::move(datum)});
+      if constexpr (Coverage)
+        record_span(datum);
     }
     if (_frames.empty()) {
       out = std::move(datum);
@@ -220,16 +313,24 @@ parser::read_status parser::read(value_t &out, std::size_t &budget) {
 // -- script_reader -------------------------------------------------------------
 
 script_reader::script_reader(std::string source, const parse_options &opts)
-    : _source(std::move(source)), _opts(opts), _parser(_source, opts) {}
+    : _source(std::move(source)), _opts(opts), _parser(_source, opts) {
+  if (opts.dialect == text_dialect::clew)
+    _clew = std::make_unique<clew_reader>(_source, opts);
+}
 
 bool script_reader::step(std::size_t budget) {
   for (;;) {
     value_t form;
-    switch (_parser.read(form, budget)) {
+    switch (_clew ? _clew->read(form, budget) : _parser.read(form, budget)) {
     case parser::read_status::datum:
       _forms.push_back(std::move(form));
       break;
     case parser::read_status::end:
+      if (_opts.coverage && !_registered) {
+        _registered = true;
+        _opts.coverage->register_program(
+            _forms, _source, _clew ? _clew->take_spans() : _parser.take_spans(), _opts.origin);
+      }
       return true;
     case parser::read_status::more:
       return false;
@@ -462,6 +563,8 @@ static bool may_be_float(std::string_view token) {
 }
 
 namespace detail {
+
+bool token_char(char c) { return cvc::state_exec::is_symbol_char(c); }
 
 std::optional<value_t> read_number_text(std::string_view token) {
   if (token.empty())

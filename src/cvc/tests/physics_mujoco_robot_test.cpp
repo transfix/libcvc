@@ -13,6 +13,8 @@
 // on a model of their own). Without CVC_WITH_MUJOCO only the first test runs (the constructor
 // refuses); the rest skip.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -146,7 +148,8 @@ TEST(MujocoRobot, LoadsTheGo2OnAHeightField) {
 // triangle gives. The other diagonal would be centimetres off on these cells.
 TEST(MujocoRobot, TerrainIsTheHeightFieldsTriangles) {
   NEED_MUJOCO();
-  const std::string xml = ::testing::TempDir() + "/cvc_mujoco_ball.xml";
+  cvc_test::TempFiles files;
+  const std::string xml = files.add("cvc_mujoco_ball.xml").string();
   {
     std::ofstream f(xml);
     f << "<mujoco><option timestep='0.002'/><worldbody>"
@@ -188,6 +191,32 @@ TEST(MujocoRobot, TerrainIsTheHeightFieldsTriangles) {
         ++checked;
       }
   EXPECT_EQ(checked, 18);
+  std::remove(xml.c_str());
+}
+
+// A robot built again copies the model compiled for the last one built from the same MJCF, ground
+// and options; an MJCF rewritten under the same name is another model, compiled again.
+TEST(MujocoRobot, AnMjcfRewrittenUnderItsNameIsCompiledAgain) {
+  NEED_MUJOCO();
+  cvc_test::TempFiles files;
+  const std::string xml = files.add("cvc_mujoco_rewritten.xml").string();
+  const auto write = [&xml](int balls) {
+    std::ofstream f(xml, std::ios::binary | std::ios::trunc);
+    f << "<mujoco><option timestep='0.002'/><worldbody>"
+         "<geom name='floor' type='plane' size='0 0 0.05'/><body name='ball' pos='0 0 0.1'>"
+         "<freejoint/>";
+    for (int i = 0; i < balls; ++i)
+      f << "<geom type='sphere' size='0.01' pos='" << 0.03 * i << " 0 0' mass='0.1'/>";
+    f << "</body></worldbody></mujoco>";
+  };
+  mujoco_robot_options o;
+  o.model = xml;
+  o.keyframe.clear();
+  write(1);
+  const int one = mujoco_robot(o).geoms();
+  EXPECT_EQ(mujoco_robot(o).geoms(), one) << "built again: the same model";
+  write(3);
+  EXPECT_EQ(mujoco_robot(o).geoms(), one + 2) << "rewritten: compiled again";
   std::remove(xml.c_str());
 }
 
@@ -446,11 +475,12 @@ TEST(MujocoRobot, RefusesWhatItCannotBuild) {
 
 namespace {
 
-// Written per test (named after it), so tests run in parallel (ctest -j) never share the file.
+// Written per test (named after it) and per process, so tests run in parallel (ctest -j), and two
+// copies of the binary, never share the file.
 std::string wind_model() {
   const ::testing::TestInfo *info = ::testing::UnitTest::GetInstance()->current_test_info();
-  const std::string p = ::testing::TempDir() + "cvc_mujoco_wind_" +
-                        (info ? std::string(info->name()) : std::string("model")) + ".xml";
+  const std::string name = info ? info->name() : "model";
+  const std::string p = cvc_test::process_temp_path("cvc_mujoco_wind_" + name + ".xml").string();
   {
     std::ofstream f(p, std::ios::binary);
     f << R"(<mujoco model="wind_test">

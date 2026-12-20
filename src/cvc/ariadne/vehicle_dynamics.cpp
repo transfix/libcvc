@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cvc/algo/det_math.h> // the same bits everywhere (section 18.7)
 #include <cvc/ariadne/vehicle_dynamics.h>
 #include <cvc/ariadne/world_rules.h>
 #include <cvc/ariadne/world_vehicles.h>
@@ -23,6 +24,8 @@
 
 namespace cvc {
 namespace ariadne {
+
+namespace det = cvc::algo::det;
 
 namespace ph = cvc::physics;
 
@@ -35,7 +38,7 @@ int into_tick(const dynamic_drive &d, std::uint64_t tick) {
 }
 
 double yaw_of(const ph::quat &q) {
-  return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  return det::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
 }
 
 ph::quat mul(const ph::quat &a, const ph::quat &b) {
@@ -46,9 +49,9 @@ ph::quat mul(const ph::quat &a, const ph::quat &b) {
 
 // Rz(psi) Ry(th) Rx(phi), as the dynamic models measure the body's attitude.
 ph::quat attitude(double psi, double th, double phi) {
-  const ph::quat z{std::cos(0.5 * psi), 0.0, 0.0, std::sin(0.5 * psi)};
-  const ph::quat y{std::cos(0.5 * th), 0.0, std::sin(0.5 * th), 0.0};
-  const ph::quat x{std::cos(0.5 * phi), std::sin(0.5 * phi), 0.0, 0.0};
+  const ph::quat z{det::cos(0.5 * psi), 0.0, 0.0, det::sin(0.5 * psi)};
+  const ph::quat y{det::cos(0.5 * th), 0.0, det::sin(0.5 * th), 0.0};
+  const ph::quat x{det::cos(0.5 * phi), det::sin(0.5 * phi), 0.0, 0.0};
   return mul(mul(z, y), x);
 }
 
@@ -149,7 +152,7 @@ dynamic_vehicle_model::dynamic_vehicle_model(const dynamic_drive &drive, double 
     }
     add_obstacle_room(world);
     _jdesc = desc;
-    _jreach = std::hypot(desc.half_extents.x, desc.half_extents.y);
+    _jreach = det::hypot(desc.half_extents.x, desc.half_extents.y);
     for (const ph::axle_desc &ax : desc.axles) // the rearmost unsteered axle (nav_plant's)
       if (!ax.steered && (_jrear == 0.0 || ax.x < _jrear))
         _jrear = ax.x;
@@ -240,7 +243,7 @@ double dynamic_vehicle_model::speed(const dynamic_vehicle &v) {
     return std::get<ph::dyn_bike_saved>(v.model).body.vx;
   if (std::holds_alternative<ph::dyn_4w_saved>(v.model))
     return std::get<ph::dyn_4w_saved>(v.model).body.vx;
-  return v.vx * std::cos(v.box[3]) + v.vy * std::sin(v.box[3]); // the chassis's, along its yaw
+  return v.vx * det::cos(v.box[3]) + v.vy * det::sin(v.box[3]); // the chassis's, along its yaw
 }
 
 dynamic_vehicle dynamic_vehicle_model::at(const ph::body_state &chassis, std::uint64_t tick,
@@ -425,7 +428,7 @@ bool dynamic_vehicle_model::hold_obstacles(dynamic_vehicle &v,
       const ph::vec3 off = now.position - put_at;
       const ph::vec3 dv = now.linear_velocity - at.linear_velocity;
       const ph::vec3 to = now.position - chassis.position;
-      const double reach = _jreach + std::hypot(b.half.x, b.half.y) + 0.5;
+      const double reach = _jreach + det::hypot(b.half.x, b.half.y) + 0.5;
       const bool in_reach = to.x * to.x + to.y * to.y < reach * reach;
       const bool knocked =
           b.held && b.key == obstacles[i].key && (in_reach || b.loose < most_loose) &&
@@ -501,8 +504,8 @@ void dynamic_vehicle_model::keep_jolt(dynamic_vehicle &v) const {
   const ph::body_state s = w.state(_jchassis);
   const ph::quat &q = s.rotation;
   v.box = {s.position.x, s.position.y, s.position.z, yaw_of(q)};
-  v.pitch = std::asin(std::max(-1.0, std::min(1.0, 2.0 * (q.w * q.y - q.z * q.x))));
-  v.roll = std::atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+  v.pitch = det::asin(std::max(-1.0, std::min(1.0, 2.0 * (q.w * q.y - q.z * q.x))));
+  v.roll = det::atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
   v.vx = s.linear_velocity.x;
   v.vy = s.linear_velocity.y;
   v.wz = s.angular_velocity.z;
@@ -557,8 +560,8 @@ dynamic_vehicle dynamic_vehicle_model::at_jolt(const ph::body_state &chassis, st
   double pitch = 0.0, roll = 0.0;
   if (was) {
     const ph::quat &q = s.rotation;
-    pitch = std::asin(std::max(-1.0, std::min(1.0, 2.0 * (q.w * q.y - q.z * q.x))));
-    roll = std::atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    pitch = det::asin(std::max(-1.0, std::min(1.0, 2.0 * (q.w * q.y - q.z * q.x))));
+    roll = det::atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
   } else {
     s.linear_velocity = {};
     s.angular_velocity = {};
@@ -607,7 +610,7 @@ dynamic_vehicle dynamic_vehicle_model::at_bike(const ph::body_state &chassis,
   // The box's pose and velocity back into the model, as the plant takes a world's (its settle):
   // the rear axle behind the box's centre, the twist at the centre of gravity.
   const double psi = yaw_of(chassis.rotation);
-  const double c = std::cos(psi), s = std::sin(psi);
+  const double c = det::cos(psi), s = det::sin(psi);
   const double rear_x = _bike->rear_axle(0);
   const double off = -rear_x - _bike->params(0).lr;
   m.body.x = chassis.position.x + rear_x * c;
@@ -649,8 +652,8 @@ dynamic_vehicle dynamic_vehicle_model::at_four(const ph::body_state &chassis,
     const double psi = yaw_of(chassis.rotation);
     const double rear_x = _four->rear_axle(0);
     cvc::nav::plant_state start;
-    start.x = static_cast<float>(chassis.position.x + rear_x * std::cos(psi));
-    start.y = static_cast<float>(chassis.position.y + rear_x * std::sin(psi));
+    start.x = static_cast<float>(chassis.position.x + rear_x * det::cos(psi));
+    start.y = static_cast<float>(chassis.position.y + rear_x * det::sin(psi));
     start.heading = static_cast<float>(psi);
     _four->remove_vehicle(0);
     _four->add_vehicle(start);
@@ -677,14 +680,14 @@ dynamic_vehicle dynamic_vehicle_model::at_four(const ph::body_state &chassis,
   const double lr = pl.params(0).lr;
   const double off = -rear_x - lr;
   const double psi = yaw_of(chassis.rotation);
-  const double c = std::cos(psi), s = std::sin(psi);
+  const double c = det::cos(psi), s = det::sin(psi);
   const ph::vec3 to_cg{rear_x + lr, 0.0, pl.desc(0).center_of_mass.z};
   const ph::quat &q = chassis.rotation;
   const double qn = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
   if ((q.x != 0.0 || q.y != 0.0) && qn > 0.0) {
     const ph::quat u{q.w / qn, q.x / qn, q.y / qn, q.z / qn};
-    m.body.th = std::asin(std::max(-1.0, std::min(1.0, 2.0 * (u.w * u.y - u.z * u.x))));
-    m.body.phi = std::atan2(2.0 * (u.w * u.x + u.y * u.z), 1.0 - 2.0 * (u.x * u.x + u.y * u.y));
+    m.body.th = det::asin(std::max(-1.0, std::min(1.0, 2.0 * (u.w * u.y - u.z * u.x))));
+    m.body.phi = det::atan2(2.0 * (u.w * u.x + u.y * u.z), 1.0 - 2.0 * (u.x * u.x + u.y * u.y));
     // The centre of gravity's height over the plant's datum (dyn_4w_plant::box_pose inverted).
     const ph::vec3 lever = rotate(attitude(psi, m.body.th, m.body.phi), to_cg);
     m.body.z = chassis.position.z + lever.z - pl.ground_reference() - pl.params(0).h;
@@ -851,14 +854,14 @@ void dynamic_vehicle_model::step_bike(dynamic_vehicle &v, bool tick) {
   const double rear_x = _bike->rear_axle(0);
   const double off = -rear_x - _bike->params(0).lr;
   const cvc::nav::diff::dyn_state<double> &o = after.body;
-  const double c1 = std::cos(o.psi), s1 = std::sin(o.psi);
+  const double c1 = det::cos(o.psi), s1 = det::sin(o.psi);
   v.vx = c1 * o.vx - s1 * o.vy - o.r * off * s1;
   v.vy = s1 * o.vx + c1 * o.vy + o.r * off * c1;
   v.wz = o.r;
   v.box = {pos.x + v.vx * _dt, pos.y + v.vy * _dt, pos.z, psi0 + o.r * _dt};
   // The ground's pitch and roll under it (Rz(psi) Ry(pitch) Rx(roll)).
-  v.pitch = std::asin(std::max(-1.0, std::min(1.0, 2.0 * (rot.w * rot.y - rot.z * rot.x))));
-  v.roll = std::atan2(2.0 * (rot.w * rot.x + rot.y * rot.z),
+  v.pitch = det::asin(std::max(-1.0, std::min(1.0, 2.0 * (rot.w * rot.y - rot.z * rot.x))));
+  v.roll = det::atan2(2.0 * (rot.w * rot.x + rot.y * rot.z),
                       1.0 - 2.0 * (rot.x * rot.x + rot.y * rot.y));
 }
 
@@ -885,7 +888,7 @@ void dynamic_vehicle_model::step_four(dynamic_vehicle &v, bool tick) {
   const double rear_x = _four->rear_axle(0);
   const double off = -rear_x - _four->params(0).lr;
   const cvc::nav::diff::dyn4_state<double> &o = after.body;
-  const double c1 = std::cos(o.psi), s1 = std::sin(o.psi);
+  const double c1 = det::cos(o.psi), s1 = det::sin(o.psi);
   v.vx = c1 * o.vx - s1 * o.vy - o.r * off * s1;
   v.vy = s1 * o.vx + c1 * o.vy + o.r * off * c1;
   v.wz = o.r;

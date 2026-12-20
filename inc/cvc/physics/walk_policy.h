@@ -56,6 +56,30 @@ using g1_legs = std::array<double, g1_leg_joint_count>;
 // Joint i's name in the Menagerie's G1 ("left_hip_pitch_joint", ...); its actuator has the same
 // name. Null for i out of range.
 const char *g1_joint_name(int i);
+// Joint i's range (rad), as the Menagerie's g1.xml limits it: what a pose's angles are quantized
+// over (cvc/ariadne/humanoid_pose.h). {0, 0} for i out of range.
+struct joint_range {
+  double lo = 0.0, hi = 0.0;
+};
+joint_range g1_joint_range(int i);
+
+// The G1's kinematic tree, as the Menagerie's g1.xml has it: body 0 is the pelvis (on the free
+// joint), and body i + 1 is the one joint i turns (each body has one hinge, at its origin), its
+// parent before it. g1_body_parent(b) is -1 for the pelvis and for b out of range; g1_body_name(b)
+// is the body's name ("pelvis", "left_hip_pitch_link", ..., "torso_link", ...), null out of range.
+constexpr int g1_body_count = g1_joint_count + 1;
+int g1_body_parent(int b);
+const char *g1_body_name(int b);
+// A body's pose in the world.
+struct g1_body_pose {
+  vec3 position;
+  quat rotation;
+};
+// Every body's pose for the pelvis at PELVIS turned PELVIS_ROTATION (its free joint) with the
+// joint angles Q: the forward kinematics MuJoCo's xpos and xquat give, without MuJoCo, so a
+// client draws a G1 from its joint block (cvc/ariadne/humanoid_pose.h).
+std::array<g1_body_pose, g1_body_count>
+g1_body_poses(const vec3 &pelvis, const quat &pelvis_rotation, const g1_joints &q);
 
 // What a walking controller reads from the robot at the start of a control period.
 struct walk_observation {

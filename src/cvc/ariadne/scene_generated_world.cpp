@@ -31,14 +31,18 @@
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/conference/room_calls.h> // GeneratedWorldRelay: server.regenerate
 #include <cvc/ariadne/conference/room_scene.h> // GeneratedWorldRelay: room_world_on
+#include <cvc/ariadne/principal.h>             // SH17d-6f a sandboxed caller's world dataset
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_caps.h>
 #include <cvc/ariadne/scene_generated_world.h>
+#include <cvc/ariadne/scene_geometry.h> // SH17d-6f read_scene_source_model and _dem
 #include <cvc/ariadne/uri.h>
 #include <cvc/ariadne/web_loading.h> // report_loading: the first world's steps
 #include <cvc/core/app.h>
 #include <cvc/core/types.h>          // CVC_VERSION_STRING
 #include <cvc/model/model_file_io.h> // can_write_model_to_memory
 #include <cvc/state/state.h>
+#include <cvc/volume/volume.h> // SH17d-6f a DEM, as its process sends it
 #include <cvc/world/building_archetypes.h>
 #include <cvc/world/city_bundle.h>
 #include <cvc/world/world_geometry.h>
@@ -63,6 +67,49 @@ namespace {
 void warn(std::vector<std::string> *w, const std::string &m) {
   if (w)
     w->push_back(m);
+}
+
+// SH17d-6f the building libraries the app's sandbox processes parsed, one per process, path and
+// bytes, kept as long as the app lives (as world::building_library_at keeps those read here): a
+// world builder holds its library by pointer.
+struct process_libraries {
+  static constexpr const char *app_slot = "cvc.ariadne.generated_world.process_libraries";
+  std::mutex m;
+  std::map<std::string, world::building_library_file> by_key;
+};
+
+// The library in file `f` (`uri` as its owner names it), parsed in origin o's process and made
+// into archetypes here. Its bytes are hashed here, for its input. Empty, with no input, when it
+// holds no buildings, as building_library_at's. Throws the process's reason.
+world::building_library_file process_library(cvc::app &app, const SceneSourceOrigin &o,
+                                             const std::string &uri, const ResolvedFile &f) {
+  world::building_library_file out;
+  out.path = f.path;
+  out.input = world::file_input(app, f.path); // a hash of its bytes: nothing parsed
+  const std::string key = o.process + '\n' + out.input.sha256 + '\n' + f.path;
+  process_libraries &s = app.slot<process_libraries>();
+  {
+    std::lock_guard<std::mutex> lock(s.m);
+    const auto it = s.by_key.find(key);
+    if (it != s.by_key.end())
+      return it->second;
+  }
+  const cvc::model m = read_scene_source_model(app, o, "building_library", uri, f);
+  out.library =
+      std::make_shared<const world::building_library>(world::building_library_from_model(m));
+  if (out.library->empty())
+    out.input = world::world_input();
+  std::lock_guard<std::mutex> lock(s.m);
+  return s.by_key.emplace(key, out).first->second;
+}
+
+// Whether `path` is where every host looks for a library (world::building_library_search): this
+// host's own file, read here.
+bool host_library(const std::string &path) {
+  for (const std::string &q : world::building_library_search(""))
+    if (q == path)
+      return true;
+  return false;
 }
 
 // A bundle's files as a dataset's, in name order.
@@ -181,8 +228,10 @@ world::generated_world_params generated_world_params_from(const SceneNode &n) {
 
 const world::building_library &generated_world_library(cvc::app &app, const SceneNode &n,
                                                        std::vector<std::string> *warnings) {
-  return generated_world_library(app, n.props.str("building_library"), n.base_dir,
-                                 "generated_world '" + n.id + "'", warnings);
+  const SceneSourceOrigin o = scene_source_origin(n);
+  return *generated_world_library_file(app, n.props.str("building_library"), n.base_dir,
+                                       "generated_world '" + n.id + "'", warnings, &o)
+              .library;
 }
 
 const world::building_library &generated_world_library(cvc::app &app, const std::string &uri,
@@ -196,14 +245,26 @@ const world::building_library &generated_world_library(cvc::app &app, const std:
 world::building_library_file generated_world_library_file(cvc::app &app, const std::string &uri,
                                                           const std::string &base_dir,
                                                           const std::string &owner,
-                                                          std::vector<std::string> *warnings) {
+                                                          std::vector<std::string> *warnings,
+                                                          const SceneSourceOrigin *origin) {
   std::string given;
   if (!uri.empty()) {
     ResolvedFile f = resolve_to_file(app, uri, base_dir);
-    if (f.ok)
-      given = f.path;
-    else
+    if (!f.ok) {
       warn(warnings, "ari: " + owner + ": building_library " + f.error);
+    } else if (origin && !origin->process.empty()) {
+      // SH17d-6f a stranger's file, parsed in its process; where every host looks is this host's.
+      try {
+        world::building_library_file L = process_library(app, *origin, uri, f);
+        if (!L.empty())
+          return L;
+        warn(warnings, "ari: " + owner + ": building_library '" + uri + "' holds no buildings");
+      } catch (const std::exception &e) {
+        warn(warnings, "ari: " + owner + ": building_library '" + uri + "': " + e.what());
+      }
+    } else {
+      given = f.path;
+    }
   }
   std::string why;
   world::building_library_file L = world::find_building_library(app, given, &why);
@@ -216,6 +277,10 @@ GeneratedWorldKeys generated_world_keys(cvc::app &app, const SceneNode &n,
                                         const std::string &bind_prefix,
                                         const world::generated_world_params &b, int color) {
   GeneratedWorldKeys k;
+  k.max_trees = scene_cap(n, "trees", k.max_trees);
+  k.max_rocks = scene_cap(n, "rocks", k.max_rocks);
+  k.max_buildings = scene_cap(n, "buildings", k.max_buildings);
+  k.max_tree_gen = scene_cap(n, "tree_gen", k.max_tree_gen);
   auto key = [&](const char *leaf) { return resolve_bind(bind_prefix, node_key(n, leaf)); };
   auto seed_key = [&](const char *leaf, double def) {
     const std::string path = key(leaf);
@@ -298,10 +363,12 @@ world::generated_world_params read_generated_world_params(cvc::app &app,
   world::generated_world_params p = b;
   p.seed = read_seed(app, k.seed, b.seed);
   p.half_m = read_or<double>(app, k.half, b.half_m);
-  p.trees = static_cast<int>(read_or<double>(app, k.trees, b.trees));
-  p.rocks = static_cast<int>(read_or<double>(app, k.rocks, b.rocks));
-  p.buildings = static_cast<int>(read_or<double>(app, k.buildings, b.buildings));
-  p.tree_gen = static_cast<int>(read_or<double>(app, k.tree_gen, b.tree_gen));
+  p.trees = static_cast<int>(std::min(read_or<double>(app, k.trees, b.trees), k.max_trees));
+  p.rocks = static_cast<int>(std::min(read_or<double>(app, k.rocks, b.rocks), k.max_rocks));
+  p.buildings =
+      static_cast<int>(std::min(read_or<double>(app, k.buildings, b.buildings), k.max_buildings));
+  p.tree_gen =
+      static_cast<int>(std::min(read_or<double>(app, k.tree_gen, b.tree_gen), k.max_tree_gen));
   p.amp_m = read_or<double>(app, k.amp, b.amp_m);
   p.water_level_m = read_or<double>(app, k.water_level, b.water_level_m);
   p.preset = static_cast<int>(read_or<double>(app, k.preset, b.preset));
@@ -338,11 +405,36 @@ world::generated_world_params resolve_generated_world_file(cvc::app &app,
   return p;
 }
 
+world::terrain_generator generated_world_terrain(cvc::app &app, const SceneSourceOrigin &origin,
+                                                 const world::generated_world_params &p,
+                                                 const std::string &uri,
+                                                 std::shared_ptr<const ResolvedFile> f) {
+  if (origin.process.empty() || p.terrain_file.empty())
+    return {};
+  if (p.terrain != "dem")
+    throw std::runtime_error("terrain_file: its '" + p.terrain +
+                             "' generator's file is not read in its sandbox process");
+  if (!f || !f->ok)
+    throw std::runtime_error("terrain_file '" + uri + "': not resolved here");
+  // Read as the builder makes the relief: off the frame thread when it steps on the pool.
+  return [a = &app, origin, uri, f](const world::generated_world_params &at) {
+    std::vector<float> h;
+    int rows = 0, cols = 0;
+    try {
+      h = dem_samples(read_scene_source_dem(*a, origin, "terrain_file", uri, *f), rows, cols);
+    } catch (const std::exception &e) {
+      throw std::runtime_error("terrain_file '" + uri + "': " + e.what());
+    }
+    return world::dem_generator(std::move(h), rows, cols, uri)(at);
+  };
+}
+
 // ── A node's world identity (WORLD_IDENTITY.md section 6) ───────────────────────────────────────
 
 struct GeneratedWorldIdentity::impl {
   cvc::app *app = nullptr;
   std::string base_dir;
+  SceneSourceOrigin origin; // SH17d-6f its process, when it has one: its files are parsed there
   // The node's building library; never null (empty: none).
   world::building_library_file library{std::string(), world::world_input(),
                                        std::make_shared<const world::building_library>()};
@@ -365,8 +457,10 @@ GeneratedWorldIdentity::GeneratedWorldIdentity(cvc::app &app, const SceneNode &n
     : _impl(std::make_unique<impl>()) {
   _impl->app = &app;
   _impl->base_dir = n.base_dir;
-  _impl->library = generated_world_library_file(app, n.props.str("building_library"), n.base_dir,
-                                                "generated_world '" + n.id + "'", warnings);
+  _impl->origin = scene_source_origin(n);
+  _impl->library =
+      generated_world_library_file(app, n.props.str("building_library"), n.base_dir,
+                                   "generated_world '" + n.id + "'", warnings, &_impl->origin);
 }
 GeneratedWorldIdentity::~GeneratedWorldIdentity() = default;
 GeneratedWorldIdentity::GeneratedWorldIdentity(GeneratedWorldIdentity &&) noexcept = default;
@@ -407,6 +501,10 @@ world::world_spec GeneratedWorldIdentity::spec_of(const world::generated_world_p
       throw std::runtime_error(it->second.error);
     inputs[world::world_input_terrain_file] = it->second.input;
   }
+  // The theme's catalog assets the app has, by what the generator reads of each (F8).
+  if (d.app)
+    for (auto &[name, in] : world::theme_asset_inputs(*d.app, p.theme))
+      inputs[name] = std::move(in);
   world::generated_world_params q = p;
   q.terrain_file.clear(); // it is the terrain_file input
   return world::world_spec_of(q, std::move(inputs));
@@ -456,7 +554,22 @@ GeneratedWorldIdentity::params_of(const world::world_spec &s, ResolvedFile &file
   if (const auto it = at.find(world::world_input_terrain_file); it != at.end())
     p.terrain_file = it->second;
   if (const auto it = at.find(world::world_input_building_library); it != at.end()) {
-    const world::building_library_file L = world::building_library_at(app, it->second);
+    world::building_library_file L;
+    if (d.origin.process.empty() || host_library(it->second)) {
+      L = world::building_library_at(app, it->second);
+    } else if (!d.library.empty() && it->second == d.library.path) {
+      L = d.library; // the node's own, which its process parsed
+    } else { // SH17d-6f a library the spec names elsewhere: parsed in the node's process too
+      const ResolvedFile f = resolve_to_file(app, it->second, d.base_dir);
+      if (!f.ok)
+        throw std::invalid_argument("input 'building_library' at '" + it->second + "': " + f.error);
+      try {
+        L = process_library(app, d.origin, it->second, f);
+      } catch (const std::exception &e) {
+        throw std::invalid_argument("input 'building_library' at '" + it->second +
+                                    "': " + e.what());
+      }
+    }
     if (L.empty())
       throw std::invalid_argument("input 'building_library' at '" + it->second +
                                   "' holds no buildings");
@@ -486,6 +599,20 @@ GeneratedWorldIdentity::made_from(const GeneratedWorldPoll &poll, world::world_s
 }
 
 const std::string &GeneratedWorldIdentity::note() const { return _impl->note; }
+
+world::terrain_generator
+GeneratedWorldIdentity::terrain_for(const world::world_spec &s,
+                                    const world::generated_world_params &made,
+                                    std::shared_ptr<const ResolvedFile> file) const {
+  const impl &d = *_impl;
+  if (!d.app)
+    return {};
+  std::string uri = made.terrain_file;
+  if (const auto it = s.inputs.find(world::world_input_terrain_file);
+      it != s.inputs.end() && !it->second.uri.empty())
+    uri = it->second.uri; // as the document names it
+  return generated_world_terrain(*d.app, d.origin, made, uri, std::move(file));
+}
 
 void GeneratedWorldIdentity::follow(const world::world_spec &s) { _impl->follow = s; }
 
@@ -554,8 +681,9 @@ namespace {
 // a browser page's loading screen (report_loading): a document's first world is made while it
 // loads, on a browser's one thread for seconds. The same world as generate_world's.
 world::generated_world generate_reported(cvc::app &app, const world::generated_world_params &p,
-                                         const world::building_library *library) {
-  world::world_builder b(app, p, library);
+                                         const world::building_library *library,
+                                         world::terrain_generator terrain) {
+  world::world_builder b(app, p, library, std::move(terrain));
   while (!b.step(std::size_t(1) << 14))
     report_loading(app, std::string("Generating the world: ") + b.phase() + " (" +
                             std::to_string(int(100.0 * b.progress())) + "%)");
@@ -569,10 +697,11 @@ first_generated_world(cvc::app &app, const GeneratedWorldKeys &k, const SceneNod
                       std::vector<std::string> *warnings, const world::world_spec *exact) {
   try {
     const world::world_spec s = exact ? *exact : id.spec_of(p);
-    ResolvedFile f;
+    auto f = std::make_shared<ResolvedFile>();
     const world::building_library *library = nullptr;
-    const world::generated_world_params made = id.params_of(s, f, &library);
-    auto w = std::make_shared<world::generated_world>(generate_reported(app, made, library));
+    const world::generated_world_params made = id.params_of(s, *f, &library);
+    auto w = std::make_shared<world::generated_world>(
+        generate_reported(app, made, library, id.terrain_for(s, made, f)));
     id.shown(app, k, s, world::world_digest(*w));
     return w;
   } catch (const std::exception &e) {
@@ -590,10 +719,11 @@ first_generated_world(cvc::app &app, const GeneratedWorldKeys &k, const SceneNod
   write<std::string>(app, k.city, p.city);
   write<std::string>(app, k.terrain_file, std::string());
   const world::world_spec s = id.spec_of(p);
-  ResolvedFile f;
+  auto f = std::make_shared<ResolvedFile>();
   const world::building_library *library = nullptr;
-  const world::generated_world_params made = id.params_of(s, f, &library);
-  auto w = std::make_shared<world::generated_world>(generate_reported(app, made, library));
+  const world::generated_world_params made = id.params_of(s, *f, &library);
+  auto w = std::make_shared<world::generated_world>(
+      generate_reported(app, made, library, id.terrain_for(s, made, f)));
   id.shown(app, k, s, world::world_digest(*w));
   return w;
 }
@@ -960,14 +1090,44 @@ std::vector<cvc::archive::file> generated_world_dataset(DataDecode &d) {
   }
   // A preset first quick-sets its counts, relief and water level; the fields given then win (F5).
   const world::generated_world_params p = world::effective_world_params(text);
-  const world::building_library &library =
-      generated_world_library(d.app, j.get<std::string>("building_library", ""), d.spec.base,
-                              "data." + d.spec.name, nullptr);
-  ResolvedFile f;
+  // SH17d-6f a request of an application in a process of its own (DataSpec::process) has its
+  // files parsed there; a sandboxed caller's (DataSpec::sandbox) keeps its principal across.
+  SceneSourceOrigin o;
+  o.node = d.node;
+  o.process = d.spec.process;
+  if (!d.spec.sandbox.empty()) {
+    auto who = std::make_shared<ScopePrincipal>();
+    who->principal = d.spec.sandbox;
+    o.sandbox = std::move(who);
+  }
+  const world::building_library_file library =
+      generated_world_library_file(d.app, j.get<std::string>("building_library", ""), d.spec.base,
+                                   "data." + d.spec.name, nullptr, &o);
+  auto f = std::make_shared<ResolvedFile>();
+  const world::generated_world_params here =
+      resolve_generated_world_file(d.app, p, d.spec.base, *f);
+  // Its spec (the library, the DEM and the theme's assets by content), so its bundle names it.
+  std::map<std::string, world::world_input> inputs = world::theme_asset_inputs(d.app, p.theme);
+  if (!library.empty())
+    inputs[world::world_input_building_library] = library.input;
+  if (!here.terrain_file.empty()) {
+    inputs[world::world_input_terrain_file] = world::file_input(d.app, here.terrain_file);
+    inputs[world::world_input_terrain_file].uri = p.terrain_file;
+  }
+  const world::world_spec spec = world::world_spec_of(p, inputs);
+  world::generated_world_params made = world::world_params_of(spec);
+  made.terrain_file = here.terrain_file;
+  world::terrain_generator terrain;
+  try {
+    terrain = generated_world_terrain(d.app, o, made, p.terrain_file, f);
+  } catch (const std::exception &e) {
+    throw std::runtime_error("generate: generated_world: " + std::string(e.what()));
+  }
   auto w = std::make_shared<const world::generated_world>(world::generate_world(
-      d.app, resolve_generated_world_file(d.app, p, d.spec.base, f), &library));
+      d.app, made, library.empty() ? nullptr : library.library.get(), std::move(terrain)));
   put_generated(d, w);
-  return as_files(world::generated_world_bundle(d.app, *w, CVC_VERSION_STRING));
+  world::world_registry_of(d.app).add(spec);
+  return as_files(world::generated_world_bundle(d.app, *w, spec, world::world_digest(*w)));
 }
 
 std::string generated_world_data_name(const SceneNode &n) { return n.props.str("data", n.id); }
@@ -993,13 +1153,17 @@ std::string publish_generated_world(cvc::app &app, const std::string &bind_prefi
   std::shared_ptr<DataStore> store = DataStore::of(app);
   if (bundle ? !bundle->empty() : cvc::can_write_model_to_memory(".glb")) {
     try {
-      return store->put(
-          bind_prefix, spec,
-          as_files(bundle ? *bundle : world::generated_world_bundle(app, *w, CVC_VERSION_STRING)),
-          [w, ident](DataDecode &d) {
-            put_generated(d, w);
-            put_identity(d, ident);
-          });
+      // Written here: by its identity when it has one (its manifest names its spec, id, digest).
+      const auto written = [&] {
+        return identity && !identity->id().empty()
+                   ? world::generated_world_bundle(app, *w, identity->spec(), identity->digest())
+                   : world::generated_world_bundle(app, *w, CVC_VERSION_STRING);
+      };
+      return store->put(bind_prefix, spec, as_files(bundle ? *bundle : written()),
+                        [w, ident](DataDecode &d) {
+                          put_generated(d, w);
+                          put_identity(d, ident);
+                        });
     } catch (const std::exception &e) {
       warn(warnings, "ari: generated_world '" + n.id + "': its world as a bundle: " + e.what() +
                          "; its physics is the world as made");
@@ -1080,11 +1244,12 @@ struct GeneratedWorldRuntime::impl {
     try {
       if (!poll.error.empty())
         throw std::runtime_error(poll.error);
-      ResolvedFile f;
+      auto f = std::make_shared<ResolvedFile>();
       const world::building_library *library = nullptr;
       world::world_spec made;
-      const world::generated_world_params p = identity.made_from(poll, made, f, &library);
-      auto w = std::make_shared<world::generated_world>(world::generate_world(a, p, library));
+      const world::generated_world_params p = identity.made_from(poll, made, *f, &library);
+      auto w = std::make_shared<world::generated_world>(
+          world::generate_world(a, p, library, identity.terrain_for(made, p, f)));
       identity.shown(a, keys, made, world::world_digest(*w));
       take(w, warnings);
       publish_generated_world_stats(a, keys, *w);

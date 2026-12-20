@@ -13,6 +13,8 @@
 // the physics adapter. The renderer's adapter is tested in cvcGL
 // (cvcgl_world_geometry_nodes).
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -159,7 +161,7 @@ void write_glb(const fs::path &path, const std::vector<glb_mesh> &meshes) {
 const std::vector<std::pair<double, double>> kSites = {{-12, 6}, {4, -9}, {18, 11}};
 
 fs::path make_bundle(const std::string &tag, bool north_first = true, bool with_buildings = true) {
-  const fs::path dir = fs::temp_directory_path() / ("cvc_city_bundle_test_" + tag);
+  const fs::path dir = cvc_test::process_temp_path("cvc_city_bundle_test_" + tag);
   fs::remove_all(dir);
   fs::create_directories(dir);
   write_terrain_json(dir, north_first);
@@ -336,7 +338,7 @@ TEST(CityBundle, MissingPiecesAndBadFiles) {
 
   EXPECT_THROW(load_city_bundle(app, (fs::temp_directory_path() / "cvc_no_such_bundle").string()),
                std::runtime_error);
-  const fs::path bad = fs::temp_directory_path() / "cvc_city_bundle_test_bad";
+  const cvc_test::TempPath bad("cvc_city_bundle_test_bad");
   fs::create_directories(bad);
   std::ofstream(bad / "terrain.json") << "{\"bounds\": {\"min_x\": 0}, \"rows\": 2}";
   EXPECT_THROW(load_city_bundle(app, bad.string()), std::runtime_error);

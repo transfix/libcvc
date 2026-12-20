@@ -16,6 +16,7 @@
 //     renderer draws with its own lights (VTK's UpdateLightingUniformsEveryRender, where the VTK
 //     has it; without it this is reported, not checked).
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <algorithm>
@@ -310,7 +311,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : 0;
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_view_stacking";
+  const cvc_test::TempPath dir("cvcgl_ariadne_view_stacking");
   fs::create_directories(dir);
   const fs::path stackDoc = dir / "stack.ari", scrollDoc = dir / "scroll.ari";
   const fs::path lightsDoc = dir / "lights.ari", lightsAloneDoc = dir / "lights_alone.ari";

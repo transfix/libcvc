@@ -12,6 +12,8 @@
 // recorder stamps each watched input with the clock's tick, and the player feeds them back at
 // those ticks, so a run replays exactly and a perturbed trace departs where it was perturbed.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -123,8 +125,8 @@ TEST(InputTrace, TheLinesRoundTripExactly) {
   EXPECT_EQ(o2.last_tick(), 30u);
 
   // And through a file.
-  const std::string path =
-      (std::filesystem::temp_directory_path() / "cvc_input_trace_roundtrip.trace").string();
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_input_trace_roundtrip.trace").string();
   t.save(path);
   EXPECT_EQ(cvc::input_trace::read(path).str(), text);
   std::remove(path.c_str());
@@ -179,8 +181,8 @@ TEST(InputTraceRecorder, StampsWatchedInputsWithTheClocksTick) {
   st("nav.tick").property("access", "telemetry");
   st("other.x").value(std::string("1"));
 
-  const std::string path =
-      (std::filesystem::temp_directory_path() / "cvc_input_trace_recorder.trace").string();
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_input_trace_recorder.trace").string();
   cvc::input_trace_recorder rec(app, clock);
   cvc::input_trace_header h;
   h.seed = 3;

@@ -265,6 +265,15 @@ private:
   value_t do_root();
   value_t do_try(const std::vector<value_t> &args, const environment_ptr &env);
   value_t do_raise(const std::vector<value_t> &args, const environment_ptr &env);
+  // (<- place value), (<<- name value) and (ref seg ...) (assign_forms.h)
+  value_t do_assign(const std::vector<value_t> &args, const environment_ptr &env);
+  value_t do_assign_outer(const std::vector<value_t> &args, const environment_ptr &env);
+  value_t do_ref(const std::vector<value_t> &args, const environment_ptr &env);
+  // A form that stands for a call: `callee` as `env` binds it, applied to `operands` and then
+  // `last` (if given), evaluated in order; the first `segments` values, a state path's, are
+  // joined into one path argument. `form` names the form in errors.
+  value_t call_form(const char *callee, std::span<const value_t> operands, const value_t *last,
+                    std::size_t segments, const char *form, const environment_ptr &env);
 
   // Exceptions (docs/STATE_EXEC_EXCEPTIONS.md). Where one is raised is recorded once, by a
   // raise or by the first trail guard unwinding passes (record_raise_point), and the exception

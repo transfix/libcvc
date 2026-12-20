@@ -19,6 +19,8 @@
 //   - 1GRL, a GroEL subunit, read whole: its atoms, hydrogens, helices and sheets;
 //   - read_molecule by extension through the app's handlers, which are each app's own (T6).
 
+#include "temp_path.h"
+
 #include <cmath>
 #include <cvc/core/app.h>
 #include <cvc/mol/molecule.h>
@@ -81,8 +83,8 @@ template <class F> std::string error_of(F f) {
 
 fs::path temp_dir() {
   const fs::path d =
-      fs::temp_directory_path() / (std::string("cvc_molecule_test_") +
-                                   ::testing::UnitTest::GetInstance()->current_test_info()->name());
+      cvc_test::process_temp_path(std::string("cvc_molecule_test_") +
+                                  ::testing::UnitTest::GetInstance()->current_test_info()->name());
   fs::create_directories(d);
   return d;
 }
@@ -136,7 +138,7 @@ TEST(MolPdb, ReadsTheFirstModelsAtomsAndTheRecords) {
   EXPECT_EQ(n.serial, 1);
   EXPECT_EQ(n.name, "N");
   EXPECT_EQ(n.residue, "ALA");
-  EXPECT_EQ(n.chain, 'A');
+  EXPECT_EQ(n.chain, "A");
   EXPECT_EQ(n.residue_seq, 1);
   EXPECT_DOUBLE_EQ(n.x, 11.104);
   EXPECT_DOUBLE_EQ(n.y, 6.134);
@@ -171,7 +173,7 @@ TEST(MolPdb, ReadsTheSecondaryStructures) {
   const mol::secondary_structure &h = m.structures[0];
   EXPECT_EQ(h.type, kind::helix);
   EXPECT_EQ(h.id, "1");
-  EXPECT_EQ(h.chain, 'A');
+  EXPECT_EQ(h.chain, "A");
   EXPECT_EQ(h.start_seq, 1);
   EXPECT_EQ(h.end_seq, 2);
   EXPECT_EQ(h.helix_class, 1);
@@ -179,7 +181,7 @@ TEST(MolPdb, ReadsTheSecondaryStructures) {
   EXPECT_EQ(s.type, kind::sheet);
   EXPECT_EQ(s.id, "S");
   EXPECT_EQ(s.strand, 1);
-  EXPECT_EQ(s.chain, 'B');
+  EXPECT_EQ(s.chain, "B");
   EXPECT_EQ(s.start_seq, 10);
   EXPECT_EQ(s.end_seq, 11);
   EXPECT_EQ(s.sense, 0);
@@ -194,15 +196,15 @@ TEST(MolPdb, ReadsTheSecondaryStructures) {
   EXPECT_EQ(m.structure_of(m.atoms[6]), -1); // HEM A 100
 
   mol::secondary_structure r;
-  r.chain = 'A';
+  r.chain = "A";
   r.start_seq = 5;
   r.end_seq = 7;
   r.end_insertion = 'B';
-  EXPECT_TRUE(r.contains('A', 7, 'A'));
-  EXPECT_TRUE(r.contains('A', 7, 'B'));
-  EXPECT_FALSE(r.contains('A', 7, 'C'));
-  EXPECT_FALSE(r.contains('A', 4));
-  EXPECT_FALSE(r.contains('B', 6));
+  EXPECT_TRUE(r.contains("A", 7, 'A'));
+  EXPECT_TRUE(r.contains("A", 7, 'B'));
+  EXPECT_FALSE(r.contains("A", 7, 'C'));
+  EXPECT_FALSE(r.contains("A", 4));
+  EXPECT_FALSE(r.contains("B", 6));
 }
 
 TEST(MolPdb, TheFiltersAndRadii) {
@@ -246,7 +248,7 @@ TEST(MolPdb, OlderColumnsAndCrlf) {
   const mol::molecule m = pdb(text);
   ASSERT_EQ(m.atoms.size(), 3u);
   EXPECT_EQ(m.atoms[0].element, "N");
-  EXPECT_EQ(m.atoms[0].chain, ' ');
+  EXPECT_EQ(m.atoms[0].chain, "");
   EXPECT_DOUBLE_EQ(m.atoms[0].z, -15.615);
   EXPECT_EQ(m.atoms[1].name, "1HZ");
   EXPECT_EQ(m.atoms[1].element, "H");
@@ -279,13 +281,13 @@ TEST(MolPqr, ReadsChargeAndRadiusFromTheFile) {
                            "TER\nEND\n";
   const mol::molecule m = pqr(text);
   ASSERT_EQ(m.atoms.size(), 3u);
-  EXPECT_EQ(m.atoms[0].chain, ' ');
+  EXPECT_EQ(m.atoms[0].chain, "");
   EXPECT_EQ(m.atoms[0].residue_seq, 1);
   EXPECT_DOUBLE_EQ(m.atoms[0].charge, -0.3);
   EXPECT_DOUBLE_EQ(m.atoms[0].radius, 1.824);
   EXPECT_EQ(m.atoms[0].table_row, -1);
   EXPECT_EQ(m.atoms[0].element, "N");
-  EXPECT_EQ(m.atoms[1].chain, 'A');
+  EXPECT_EQ(m.atoms[1].chain, "A");
   EXPECT_EQ(m.atoms[1].element, "C");
   EXPECT_TRUE(m.atoms[2].hetero);
   EXPECT_EQ(m.atoms[2].residue_seq, 52);
@@ -329,7 +331,7 @@ TEST(Mol1grl, AGroElSubunit) {
     hydrogens += a.element == "H";
     unknown_heavy += a.element != "H" && a.table_row < 0;
     radius_sum += a.radius;
-    EXPECT_EQ(a.chain, ' ');
+    EXPECT_EQ(a.chain, "");
     EXPECT_EQ(a.model, 0);
   }
   for (const mol::secondary_structure &s : m.structures) {
@@ -369,7 +371,8 @@ TEST(Mol1grl, AGroElSubunit) {
 TEST(MolFiles, ReadsByExtension) {
   cvc::app app;
   const std::vector<std::string> ext = mol::molecule_read_extensions(app);
-  EXPECT_EQ(ext, (std::vector<std::string>{".ent", ".pdb", ".pdb1", ".pqr", ".pts", ".xyzr"}));
+  EXPECT_EQ(ext, (std::vector<std::string>{".cif", ".ent", ".mmcif", ".pdb", ".pdb1", ".pqr",
+                                           ".pts", ".xyzr"}));
   const fs::path d = temp_dir();
   write(d / "a.PQR", "ATOM 1 CA ALA 1 1 2 3 0.5 1.7\n");
   write(d / "a.xyzr", "1 2 3 1.5\n4 5 6 1.5\n");
@@ -415,8 +418,8 @@ TEST(MolFiles, EachAppHasItsOwnHandlers) {
   cvc::app a, b;
   ASSERT_TRUE(
       mol::molecule_handlers(a).insert(boost::shared_ptr<mol::molecule_file_io>(new mol2_stub)));
-  EXPECT_EQ(mol::molecule_read_extensions(a).size(), 7u);
-  EXPECT_EQ(mol::molecule_read_extensions(b).size(), 6u);
+  EXPECT_EQ(mol::molecule_read_extensions(a).size(), 9u);
+  EXPECT_EQ(mol::molecule_read_extensions(b).size(), 8u);
   const fs::path d = temp_dir();
   write(d / "x.mol2", "");
   EXPECT_EQ(mol::read_molecule(a, (d / "x.mol2").string()).atoms.size(), 1u);

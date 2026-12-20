@@ -1,0 +1,43 @@
+{
+  "library": "SuperSecondaryStructures",
+  "volrover": "1cf0fbd72c7539e415a4f0fbc58c6bfce3d3caf8",
+  "case": "1grl",
+  "input": "tools/volrover-goldens/inputs/secondary/1grl.pts",
+  "input_sha256": "bab819cd69024197bb4781d18952945a7bb80051978c8410790bae9f3ce8c532",
+  "parameters": {
+    "merge_ratio": 1.2,
+    "seg_number": 10
+  },
+  "counts": {
+    "segments": 201,
+    "written": 10,
+    "points": 9581,
+    "surface_triangles": 19170,
+    "legacy_files": [
+      "seg.surf",
+      "seg_00_seg.off",
+      "seg_00_seg.rawc",
+      "seg_01_seg.off",
+      "seg_01_seg.rawc",
+      "seg_02_seg.off",
+      "seg_02_seg.rawc",
+      "seg_03_seg.off",
+      "seg_03_seg.rawc",
+      "seg_04_seg.off",
+      "seg_04_seg.rawc",
+      "seg_05_seg.off",
+      "seg_05_seg.rawc",
+      "seg_06_seg.off",
+      "seg_06_seg.rawc",
+      "seg_07_seg.off",
+      "seg_07_seg.rawc",
+      "seg_08_seg.off",
+      "seg_08_seg.rawc",
+      "seg_09_seg.off",
+      "seg_09_seg.rawc"
+    ]
+  },
+  "sss_sha256": "601591e0344f8b71d26f7542d87f12656291026c420803b8df73601775bebb3d",
+  "made_by": "tools/volrover-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-11, Python 3.13.3"
+}

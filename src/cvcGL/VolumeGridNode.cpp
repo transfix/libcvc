@@ -130,10 +130,22 @@ std::shared_ptr<GeometryNode> VolumeGridNode::linesOverlay(cvc::slice_axis a) co
   return m_lines[static_cast<int>(a)];
 }
 
+void VolumeGridNode::setModelKey(const std::string &path) {
+  m_modelKey = path;
+  if (!m_grey) // the grey display keeps colouring the planes through its own model
+    for (const auto &s : m_slices)
+      if (s)
+        s->setModelKey(modelKey());
+}
+
+std::string VolumeGridNode::modelKey() const {
+  return m_modelKey.empty() ? stateName("transfer_function") : m_modelKey;
+}
+
 void VolumeGridNode::ensureChildren() {
   if (m_slices[0])
     return;
-  const std::string tf = stateName("transfer_function");
+  const std::string tf = modelKey();
   for (cvc::slice_axis a : {cvc::slice_axis::z, cvc::slice_axis::y, cvc::slice_axis::x}) {
     const int ax = static_cast<int>(a);
     std::shared_ptr<VolumeSliceNode> s = addGraphicsChild<VolumeSliceNode>(sliceName(a));
@@ -399,7 +411,7 @@ cvc::volume_grid_session VolumeGridNode::session() {
     if (!v.empty())
       s.keys[rel] = v;
   }
-  s.transfer_function = getState("transfer_function").value();
+  s.transfer_function = cvc::state::instance(app())(modelKey()).value();
   s.classes = m_editor.classes();
   s.contours = m_contours->contours();
   return s;
@@ -409,7 +421,7 @@ void VolumeGridNode::applySession(const cvc::volume_grid_session &s, const std::
   for (const auto &kv : s.keys)
     getState(kv.first).value(kv.second);
   if (!s.transfer_function.empty())
-    getState("transfer_function").value(s.transfer_function);
+    cvc::state::instance(app())(modelKey()).value(s.transfer_function);
   m_editor.set_classes(s.classes);
   publishPoints(true);
   m_contours->setContours(s.contours, from);
@@ -419,9 +431,10 @@ void VolumeGridNode::applySession(const cvc::volume_grid_session &s, const std::
 
 // grid.session, rebuilt when what it holds changed: the keys, the classes, the transfer function.
 void VolumeGridNode::publishSession() {
-  const std::string sig =
-      std::to_string(m_editor.version()) + '|' + std::to_string(m_contours->editor().version()) +
-      '|' + std::to_string(m_keysVersion.load()) + '|' + getState("transfer_function").value();
+  const std::string sig = std::to_string(m_editor.version()) + '|' +
+                          std::to_string(m_contours->editor().version()) + '|' +
+                          std::to_string(m_keysVersion.load()) + '|' +
+                          cvc::state::instance(app())(modelKey()).value();
   if (sig == m_sessionSignature)
     return;
   m_sessionSignature = sig;
@@ -499,7 +512,7 @@ void VolumeGridNode::readKeys() {
   // The grey display: every plane colours through the grey model, else the transfer function.
   if (m_display.grey != m_grey) {
     m_grey = m_display.grey;
-    const std::string key = stateName(m_grey ? "grey_transfer_function" : "transfer_function");
+    const std::string key = m_grey ? stateName("grey_transfer_function") : modelKey();
     for (const auto &s : m_slices)
       s->setModelKey(key);
   }

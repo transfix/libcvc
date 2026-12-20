@@ -58,6 +58,7 @@
 #include <cvc/state/state_exec/lock_manager.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
+#include <cvc/state/state_exec/state_inspect.h>
 #include <cvc/state/state_exec/types.h>
 #include <cvc/state/state_message.h>
 #include <cvc/state/state_object.h>
@@ -193,6 +194,31 @@ void action_intrinsics(cvc::app &app, int index, std::ostringstream &t) {
 void state_tree(cvc::app &app, int index, std::ostringstream &t) {
   cvc::state::instance(app)("multi.value").value(std::to_string(index * 7));
   t << "multi.value: " << cvc::state::instance(app)("multi.value").value() << "\n";
+}
+
+// The state inspector's reads and write-back (SDK-8, state_inspect.h): a node written back as its
+// own type keeps it, and its record is its app's.
+void state_inspect(cvc::app &app, int index, std::ostringstream &t) {
+  namespace se = cvc::state_exec;
+  cvc::state &root = cvc::state::instance(app);
+  root("multi.inspect.n").value(index); // an int, as a native writes it
+  const std::string stored =
+      se::state_set_typed(root, "multi.inspect.n", std::to_string(index * 3));
+  bool refused = false;
+  try {
+    se::state_set_typed(root, "multi.inspect.n", "app" + std::to_string(index));
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  const se::value_t info = se::state_info(root, "multi.inspect.n");
+  std::string type, value;
+  for (const auto &[k, v] : *std::get<se::dict_ptr>(info.v)) {
+    if (k == "type")
+      type = std::get<std::string>(v.v);
+    if (k == "value")
+      value = std::get<std::string>(v.v);
+  }
+  t << "inspect: " << stored << " " << type << " " << value << (refused ? " refused" : "") << "\n";
 }
 
 // Sections (this PR): a writer's epoch is its app's, and each app's revisions count on their own.
@@ -696,6 +722,7 @@ std::string whole_workload(cvc::app &app, int index) {
   file_handlers(app, index, t);
   action_intrinsics(app, index, t);
   state_tree(app, index, t);
+  state_inspect(app, index, t);
   sections(app, index, t);
   document_registries(app, index, t);
   media(app, index, t);

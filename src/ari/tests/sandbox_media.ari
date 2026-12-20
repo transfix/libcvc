@@ -1,0 +1,41 @@
+# sandbox_media.ari — a shell whose applications from files run in processes of their own
+# (docs/roadmap/ARIADNE_SHELL_SH17.md 4.2), with one open: sandbox_media_app.ari, whose video: is
+# decoded in its process by ari-sandbox-media's players and presented here (SH17d-7b). Its test
+# passes once that video plays (ready, playing or ended). Without ari-sandbox-media beside the
+# libcvc library the shell starts ari-sandbox instead, and the video fails, saying its process
+# plays no media. Run by ari-media (a host with a player), with the clip on the search path:
+#
+#   CVC_ARIADNE_PATH=src/ari/tests/media ari-media test --media-play always \
+#     src/ari/tests/sandbox_media.ari
+#
+# ctest ari_media_sandboxed_video, and ari-media's package check (publish-cvcpkg.yml).
+
+meta: { name: Sandboxed media, min_libcvc: "4.0.20" }
+
+state:
+  apps:
+    box:
+      uri: sandbox_media_app.ari
+
+root:
+  - mounts: apps
+    processes: { own: true }
+
+tests:
+  # Polled every 0.5 s for up to 20 s, so a process starts and its player opens the clip under
+  # load too (a poll costs some 70 of an action's 5000 steps). A stopped application ends it.
+  its_video_plays_from_its_process: |
+    (set at "includes.box.m.video")
+    (set key (str-concat at ".state"))
+    (set st "")
+    (set n 0)
+    (while (and (< n 40) (not (= (state-get "apps.box.status") "stopped"))
+                (not (or (= st "ready") (= st "playing") (= st "ended") (= st "failed")
+                         (= st "unsupported"))))
+      (sleep 0.5)
+      (set n (+ n 1))
+      (set st (or (state-get key) "")))
+    (assert (or (= st "ready") (= st "playing") (= st "ended"))
+            (str-concat "its video is '" st "': " (or (state-get (str-concat at ".error")) "")
+                        "; the application is " (or (state-get "apps.box.status") "") ": "
+                        (or (state-get "apps.box.error") "")))

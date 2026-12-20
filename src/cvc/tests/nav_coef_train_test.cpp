@@ -17,6 +17,8 @@
 // with no reference to torch's autograd. The rest exercises training end-to-end:
 // the loss falls, a trained policy drives, and it round-trips through .cvcnav.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -971,7 +973,8 @@ TEST(NavCoefTrain, BakedPolicyRoundTripsThroughCvcnav) {
   EXPECT_EQ(baked.in_features(), 5);
   EXPECT_EQ(baked.out_features(), 3);
 
-  const std::string path = std::string(::testing::TempDir()) + "/trained.cvcnav";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("trained.cvcnav").string();
   baked.save(path);
   cvc::nav::coef_mlp reloaded = cvc::nav::coef_mlp::load(path);
 
@@ -1021,7 +1024,8 @@ TEST(NavCoefTrain, TrainThenSaveReloadIntegration) {
 
   // Bake the TRAINED weights -> .cvcnav -> reload; the reloaded policy must reproduce it exactly.
   cvc::nav::coef_mlp baked = tr.to_coef_mlp();
-  const std::string path = std::string(::testing::TempDir()) + "/coef_train_integration.cvcnav";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("coef_train_integration.cvcnav").string();
   baked.save(path);
   cvc::nav::coef_mlp reloaded = cvc::nav::coef_mlp::load(path);
   EXPECT_EQ(baked.in_features(), reloaded.in_features());
@@ -1536,7 +1540,9 @@ TEST(NavCoefTrain, LearningInstrumentsDoNotChangeTraining) {
   const auto fit = [](const cvc::nav::coef_mlp &, int step) {
     return step == 5 ? 1.0 : step == 10 ? 0.5 : step == 0 ? 0.0 : 0.95;
   };
-  const std::string dir = ::testing::TempDir();
+  const cvc_test::TempPath tmp("nav_instr_same");
+  std::filesystem::create_directories(tmp);
+  const std::string dir = tmp.string();
   for (const bool with_fitness : {true, false}) {
     train_config on = cfg;
     on.history_path = dir + "/nav_instr_same.jsonl";
@@ -1572,7 +1578,9 @@ TEST(NavCoefTrain, LearningHistoryRecordsStepsCheckpointsAndBlobs) {
   cfg.lr = 1e-3f;
   cfg.checkpoint_every = 5;
   cfg.rollback_drop = 0.1f;
-  const std::string dir = ::testing::TempDir();
+  const cvc_test::TempPath tmp("nav_instr_hist");
+  std::filesystem::create_directories(tmp);
+  const std::string dir = tmp.string();
   cfg.history_path = dir + "/nav_instr_hist.jsonl";
   cfg.checkpoint_prefix = dir + "/nav_instr_hist";
   const float feat[5] = {0.3f, 3.0f, 0.7f, 0.71f, 0.0f};
@@ -1620,7 +1628,9 @@ TEST(NavCoefTrain, LearningHistoryHeadsMoveOnlyWhenTrained) {
   cfg.horizon = 8;
   cfg.window = 4;
   cfg.checkpoint_every = 5;
-  const std::string dir = ::testing::TempDir();
+  const cvc_test::TempPath tmp("nav_instr_frozen");
+  std::filesystem::create_directories(tmp);
+  const std::string dir = tmp.string();
   cfg.history_path = dir + "/nav_instr_frozen.jsonl";
   train_config frozen = cfg;
   frozen.lr = 0.0f;

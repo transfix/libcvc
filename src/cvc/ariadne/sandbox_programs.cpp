@@ -13,10 +13,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 the replica's coverage
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/program_host.h>
+#include <cvc/ariadne/sandbox_move.h>
 #include <cvc/ariadne/sandbox_process.h> // kSandboxPidShift
 #include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/ariadne/sandbox_rasters.h>   // SH17d-5 its rasters' frames, to the shell
+#include <cvc/ariadne/stream_intrinsics.h> // bind_raster_intrinsics
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_call.h>
@@ -29,6 +33,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -49,9 +54,13 @@ constexpr int kMaxQuickStops = 8;
 constexpr std::uint64_t kRestartMaxDelay = 64;
 constexpr double kPsInterval = 0.5; // 4.4 rows pushed at most twice a second
 
-const char *const kProgramKinds[] = {"scope", "define", "start", "tick",
-                                     "kill",  "budget", "answer"};
-const char *const kShellKinds[] = {"call", "ended", "ack", "ps", "warn"};
+// SH17f adds adopt, thaw and post (sandbox_move.h), and the shell takes adopted.
+const char *const kProgramKinds[] = {"scope",  "define", "start", "tick", "kill",
+                                     "budget", "answer", "adopt", "thaw", "post"};
+const char *const kShellKinds[] = {"call", "ended", "ack", "ps", "warn", "adopted"};
+// Where a moved family's snapshot is decoded in its app's tree: outside the mount's subtree, so
+// the replica never sends it to the shell, and removed once restored.
+const char *const kMoveNode = "__ari_sandbox_move";
 
 se::value_t field(const se::value_t &msg, const char *key) {
   if (const auto *d = std::get_if<se::dict_ptr>(&msg.v); d && *d)
@@ -114,10 +123,12 @@ std::string failure_report(const std::optional<se::value_t> &exc,
 
 bool sandbox_program_kind(const std::string &kind) {
   return std::find(std::begin(kProgramKinds), std::end(kProgramKinds), kind) !=
-         std::end(kProgramKinds);
+             std::end(kProgramKinds) ||
+         kind == kSandboxRasterAck; // SH17d-5 (sandbox_rasters.h)
 }
 bool sandbox_shell_takes_program_kind(const std::string &kind) {
-  return std::find(std::begin(kShellKinds), std::end(kShellKinds), kind) != std::end(kShellKinds);
+  return std::find(std::begin(kShellKinds), std::end(kShellKinds), kind) != std::end(kShellKinds) ||
+         sandbox_raster_kind(kind); // SH17d-5 (sandbox_rasters.h)
 }
 
 struct SandboxPrograms::Impl {
@@ -132,12 +143,16 @@ struct SandboxPrograms::Impl {
   // What a local program's context is given; a sandboxed one gets a copy of the policy (confine).
   se::channel_policy channels;
   se::document_scope document;
+  // SH17d-5 its rasters' frames, sent to the shell (sandbox_rasters.h): made at the first scope
+  // whose verbs include them. Before `document` goes, since it reads the rasters that owns.
+  std::unique_ptr<SandboxRasterSender> rasters;
   std::string owner, root;               // the shell's owner tag and prefix (the first scope's)
   std::unique_ptr<ProgramHost> programs; // made at the first scope
   // Each scope the shell described: who it runs as, the host verbs a program there may name, and
   // what has? says true for, in an action and in init:; its functions: by version.
   struct Scope {
     std::vector<std::string> verbs, init_verbs;
+    bool rasters = false; // SH17d-5 the raster verbs are its own here (the shell's "own")
     std::set<std::string> has, init_has;
     std::map<std::int64_t, std::string> preludes;
   };
@@ -176,10 +191,26 @@ struct SandboxPrograms::Impl {
   std::chrono::steady_clock::time_point rows_at{};
   // While a context is made: whether it is init:'s (its verbs and has? are init's).
   bool filling_init = false;
+  // SH17f a family moved in from the shell (sandbox_move.h): its snapshot's parts as they come, by
+  // move id; the pids it restored, frozen until the shell's thaw; and the pids it kept from the
+  // shell's range, which are this process's own from then on (kill, pause and resume take them).
+  struct MoveIn {
+    std::int64_t parts = 0, next = 0;
+    std::string bytes;
+  };
+  std::map<std::int64_t, MoveIn> moving;
+  std::map<std::int64_t, std::vector<int>> frozen;
+  std::set<int> adopted;
+  // ACV-5 the replica app's document coverage while it is on (CVC_ARI_COVERAGE, which ari-sandbox
+  // reads for it), else null: the programs the shell starts here are counted here, where the shell
+  // says they are written (its start's `cov`), and this process writes its own shard.
+  doc_coverage *cov = nullptr;
 
   Impl(cvc::app &a, Send s, std::shared_ptr<std::atomic<int>> pids)
       : app(a), send(std::move(s)), sched(a.exec_scheduler()), host(a.exec_async_host()),
         range(static_cast<std::int64_t>(pids->load()) >> kSandboxPidShift) {
+    if (coverage_tables *t = exec_coverage(a)) [[unlikely]]
+      cov = &t->doc;
     sched.set_pid_source(std::move(pids));
     sched.set_wake_notifier(&Impl::notified, this);
   }
@@ -250,8 +281,9 @@ struct SandboxPrograms::Impl {
           });
     };
     h.has_knows_denied = true;
-    h.foreign_pid = [range = range](std::int64_t pid) {
-      return pid > 0 && (pid >> kSandboxPidShift) != range;
+    h.foreign_pid = [this](std::int64_t pid) {
+      return pid > 0 && (pid >> kSandboxPidShift) != range &&
+             adopted.count(static_cast<int>(pid)) == 0;
     };
     return h;
   }
@@ -275,6 +307,14 @@ struct SandboxPrograms::Impl {
           [this, on, scope = pc.scope, name, verb, future](se::call_args args) -> se::value_t {
             return call(args, *on, scope, name, verb, future);
           });
+    }
+    // SH17d-5 the raster verbs, the process's own: as in process, init:'s have no document (its
+    // raster-open refuses), and a raster keeps nothing in state here.
+    if (s->rasters) {
+      se::intrinsics_context ictx = pc.ictx;
+      if (filling_init)
+        ictx.document = nullptr;
+      bind_raster_intrinsics(app, pc.env, ictx, false);
     }
   }
 
@@ -345,6 +385,12 @@ struct SandboxPrograms::Impl {
                                    init_has = strings(field(msg, "init_has"));
     s.has = std::set<std::string>(has.begin(), has.end());
     s.init_has = std::set<std::string>(init_has.begin(), init_has.end());
+    // SH17d-5 the verbs bound here, not as calls: the raster verbs, when the shell has them.
+    s.rasters = false;
+    for (const std::string &v : strings(field(msg, "own")))
+      s.rasters = s.rasters || sandbox_own_verb(v);
+    if (s.rasters && !rasters)
+      rasters = std::make_unique<SandboxRasterSender>(document, send);
     return true;
   }
 
@@ -385,6 +431,8 @@ struct SandboxPrograms::Impl {
     const auto p = s->preludes.find(integer(field(msg, "version")));
     const std::string prelude = p == s->preludes.end() ? std::string() : p->second;
     const std::string source = text(field(msg, "source"));
+    if (cov) [[unlikely]]
+      cov->add_origins_text(source, text(field(msg, "cov")));
     if (kind == "tick") {
       Resident &r = residents[scope];
       stop(r);
@@ -429,6 +477,8 @@ struct SandboxPrograms::Impl {
       ended(id, std::string("failed: ") + e.what());
       return true;
     }
+    if (cov) [[unlikely]]
+      cov->program_started(ctx->cov_text = source);
     if (init)
       initing.insert(scope);
     started[pid] = Started{id, kind, scope, std::move(ctx)};
@@ -480,6 +530,8 @@ struct SandboxPrograms::Impl {
       r.pid = sched.execute(r.prelude + "(while t (let ((event (msg-recv \"" + r.channel +
                                 "\"))) " + r.body + "))",
                             opts);
+      if (cov) [[unlikely]]
+        cov->program_started(r.ctx->cov_text = r.body);
       r.started = ticks;
     } catch (const std::exception &e) {
       r.given_up = true; // its text is what failed: starting it again would fail the same way
@@ -498,6 +550,8 @@ struct SandboxPrograms::Impl {
   void retire_if_stopped(const std::string &scope, Resident &r) {
     if (r.pid < 0)
       return;
+    if (cov && r.ctx) [[unlikely]]
+      count_program(*cov, sched, r.pid, *r.ctx);
     const auto info = sched.get_process_info(r.pid);
     if (info && !se::is_finished(info->status))
       return;
@@ -607,6 +661,168 @@ struct SandboxPrograms::Impl {
     return true;
   }
 
+  // SH17f a part of a moved family's snapshot; the last one restores it (adopt), and the shell is
+  // told how that went.
+  bool on_adopt(const se::value_t &msg, std::string &why) {
+    const std::int64_t id = integer(field(msg, "id"));
+    const std::int64_t part = integer(field(msg, "part"), -1), parts = integer(field(msg, "parts"));
+    MoveIn &m = moving[id];
+    const se::value_t b = field(msg, "bytes");
+    const auto *bytes = std::get_if<se::bytes_value>(&b.v);
+    if (parts <= 0 || part != m.next || (m.parts != 0 && parts != m.parts) || !bytes) {
+      moving.erase(id);
+      why = "a move's part out of order";
+      return false;
+    }
+    if (m.bytes.size() + bytes->data.size() > kMoveBytesMax) {
+      moving.erase(id);
+      why = "a move's snapshot past " + std::to_string(kMoveBytesMax >> 20) + " MiB";
+      return false;
+    }
+    m.parts = parts;
+    m.bytes += bytes->data;
+    if (++m.next < m.parts)
+      return true;
+    const std::string all = std::move(m.bytes);
+    moving.erase(id);
+    std::string refused;
+    try {
+      refused = adopt(id, all, field(msg, "manifest"));
+    } catch (const std::exception &e) {
+      refused = e.what();
+    }
+    send(se::make_dict({{"k", se::value_t("adopted")},
+                        {"id", se::value_t(id)},
+                        {"refused", se::value_t(refused)}}));
+    return true;
+  }
+
+  // The family restored frozen, each member with its pid and an environment its program host built
+  // for its scope, as a program started there gets (MC.7), and taken into the bookkeeping as what
+  // the shell says it was: a mount's resident, a started program whose end the shell waits for, or
+  // a child. "" when it was, else why not (nothing restored).
+  std::string adopt(std::int64_t id, const std::string &bytes, const se::value_t &manifest) {
+    if (!programs)
+      return "it was told of no scope";
+    struct Member {
+      std::string kind, scope, channel, body, prelude;
+      std::int64_t start = 0;
+      double max_step_time = 0.0;
+      std::optional<double> lock_timeout;
+    };
+    std::map<int, Member> members;
+    if (const auto *l = std::get_if<se::list_ptr>(&manifest.v); l && *l)
+      for (const se::value_t &e : **l) {
+        Member mm;
+        mm.kind = text(field(e, "kind"));
+        mm.scope = text(field(e, "scope"));
+        mm.channel = text(field(e, "channel"));
+        mm.body = text(field(e, "body"));
+        mm.prelude = text(field(e, "prelude"));
+        mm.start = integer(field(e, "id"));
+        mm.max_step_time = number(field(e, "max_step_time"));
+        if (const se::value_t t = field(e, "lock_timeout"); !t.is_nil())
+          mm.lock_timeout = number(t);
+        if (!scope_of(mm.scope))
+          return "a member at a scope it was not told of (" + mm.scope + ")";
+        members[static_cast<int>(integer(field(e, "pid")))] = std::move(mm);
+      }
+    if (bytes.empty()) { // a family of none: nothing ran in the shell, so nothing is restored
+      if (!members.empty())
+        return "a manifest without its snapshot";
+      frozen[id] = {};
+      return std::string();
+    }
+    cvc::state &tree = cvc::state::instance(app);
+    const std::string at = std::string(kMoveNode) + cvc::state::SEPARATOR + std::to_string(id);
+    struct Remove {
+      cvc::state &tree;
+      const char *name;
+      ~Remove() {
+        try {
+          tree.removeChild(name);
+        } catch (...) {
+        }
+      }
+    } remove{tree, kMoveNode};
+    cvc::state &node = tree(at);
+    decode_move_snapshot(bytes, node);
+    std::map<int, std::shared_ptr<ProgramContext>> contexts; // by each group's first member
+    const se::family_restored back = sched.restore_family(
+        node,
+        [&](const se::process &p) {
+          const auto it = members.find(p.pid);
+          if (it == members.end())
+            throw std::runtime_error("pid " + std::to_string(p.pid) + " is not in its manifest");
+          std::shared_ptr<ProgramContext> ctx =
+              make(it->second.scope, it->second.lock_timeout, false);
+          contexts[p.pid] = ctx;
+          return se::restore_env{ctx->env, ctx, &ctx->ictx, ctx->account};
+        },
+        se::family_pids::keep);
+    if (!back.ok())
+      return back.refused;
+    for (const int pid : back.pids) {
+      adopted.insert(pid);
+      const auto it = members.find(pid);
+      const auto c = contexts.find(pid);
+      std::shared_ptr<ProgramContext> ctx = c == contexts.end() ? nullptr : c->second;
+      if (it == members.end()) {
+        children.push_back(pid);
+        continue;
+      }
+      const Member &mm = it->second;
+      if (mm.kind == "tick") {
+        Resident &r = residents[mm.scope];
+        stop(r);
+        r = Resident{};
+        r.channel = mm.channel;
+        r.body = mm.body;
+        r.prelude = mm.prelude;
+        r.max_step_time = mm.max_step_time;
+        r.ctx = std::move(ctx);
+        r.pid = pid;
+        r.started = ticks;
+      } else if (mm.kind == "action" || mm.kind == "process") {
+        started[pid] = Started{mm.start, mm.kind, mm.scope, std::move(ctx)};
+      } else {
+        children.push_back(pid);
+      }
+    }
+    frozen[id] = back.pids;
+    return std::string();
+  }
+
+  // SH17f the shell killed its copies: the family runs here from now.
+  void on_thaw(const se::value_t &msg) {
+    const auto it = frozen.find(integer(field(msg, "id")));
+    if (it == frozen.end())
+      return;
+    for (const int pid : it->second)
+      sched.thaw(pid);
+    frozen.erase(it);
+  }
+
+  // SH17f a message sent on one of the family's keys since its snapshot, sent on here.
+  bool on_post(const se::value_t &msg, std::string &why) {
+    const std::string key = text(field(msg, "key"));
+    const se::value_t b = field(msg, "value");
+    const auto *bytes = std::get_if<se::bytes_value>(&b.v);
+    if (key.empty() || !bytes) {
+      why = "a post with no key or value";
+      return false;
+    }
+    se::value_t value;
+    try {
+      value = se::decode_cbor(bytes->data, symbols());
+    } catch (const std::exception &e) {
+      why = std::string("a post whose value is not CBOR: ") + e.what();
+      return false;
+    }
+    sched.post_message(key, std::move(value));
+    return true;
+  }
+
   void ended(std::int64_t id, const std::string &how) {
     send(se::make_dict(
         {{"k", se::value_t("ended")}, {"id", se::value_t(id)}, {"how", se::value_t(how)}}));
@@ -621,6 +837,8 @@ struct SandboxPrograms::Impl {
     std::vector<std::string> inited;
     for (auto it = started.begin(); it != started.end();) {
       const int pid = it->first;
+      if (cov && it->second.ctx) [[unlikely]]
+        count_program(*cov, sched, pid, *it->second.ctx);
       const auto info = sched.get_process_info(pid);
       if (info && !se::is_finished(info->status)) {
         ++it;
@@ -740,6 +958,11 @@ SandboxPrograms::~SandboxPrograms() = default;
 bool SandboxPrograms::on_control(const std::string &kind, const se::value_t &msg,
                                  std::string &why) {
   try {
+    if (kind == kSandboxRasterAck) { // SH17d-5 the shell took its rasters' last batch
+      if (m_->rasters)
+        m_->rasters->on_ack();
+      return true;
+    }
     if (kind == "scope")
       return m_->on_scope(msg, why);
     if (kind == "define")
@@ -760,6 +983,14 @@ bool SandboxPrograms::on_control(const std::string &kind, const se::value_t &msg
     }
     if (kind == "answer")
       return m_->on_answer(msg, why);
+    if (kind == "adopt")
+      return m_->on_adopt(msg, why);
+    if (kind == "thaw") {
+      m_->on_thaw(msg);
+      return true;
+    }
+    if (kind == "post")
+      return m_->on_post(msg, why);
   } catch (const std::exception &e) {
     why = kind + ": " + e.what();
     return false;
@@ -775,6 +1006,8 @@ std::chrono::steady_clock::time_point SandboxPrograms::run() {
     m.sched.sync_run_steps(kSliceSteps, kSliceSeconds);
   if (m.flush) // what they wrote goes before what ended
     m.flush();
+  if (m.rasters) // SH17d-5 and what their rasters published
+    m.rasters->send();
   m.sweep();
   if (m.ack_frame) {
     m.send(se::make_dict({{"k", se::value_t("ack")},

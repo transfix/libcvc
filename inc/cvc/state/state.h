@@ -273,14 +273,27 @@ public:
 
   std::string value();
   std::string valueTypeName();
+#ifndef SWIG
+  // The value and its type name, read under one hold of the node's mutex, so a typed write
+  // between them can't pair one write's text with another's type (the DSL's state-ref).
+  std::pair<std::string, std::string> valueAndTypeName();
+#endif
   // Set the value's declared type name directly, WITHOUT changing the value or emitting a change
-  // signal. Replication uses this on apply/snapshot to preserve a value's source type across a node
-  // that only receives the string form (the plain value(const std::string&) setter would stamp
-  // "std::string"). Not for ordinary code, which sets the type by writing a typed value<T>().
+  // signal, so neither watchers nor replication hear of it. Not for ordinary code, which sets the
+  // type with a typed write: value<T>() or valueWithType() (replication's apply uses the latter).
   void valueTypeName(const std::string &typeName);
   std::vector<std::string>
   values(bool unique = false); // shortcut for comma separated values in value()
+  // Set the value. With setValueType its type name becomes "std::string"; without, it keeps the
+  // type it had. An equal value is no change: nothing is written and nothing fires, whatever the
+  // node's type name.
   state &value(const std::string &v, bool setValueType = true);
+  // A typed write: set the value and its type name together, under one hold of the node's mutex.
+  // Unlike value(v), a change of type alone is a change: it fires valueChanged and the parent's
+  // child signal, once, so replication journals the new type. An equal value and type fire
+  // nothing. It routes through links as value(v) does. The DSL's typed writes (state-set-typed)
+  // and replication's live apply use it.
+  state &valueWithType(const std::string &v, const std::string &typeName);
 
   // Atomic single-node updates (docs/STATE_API.md, "Value Operations"), behind the DSL's
   // state-cas, state-swap and state-incr. Each compares or computes and assigns under one hold of
@@ -289,7 +302,8 @@ public:
   // through a transparent link sees: a writable transparent link writes its target, as value(v)
   // does. Unlike value(v), a transparent link that is not writable, or cannot be resolved, throws
   // read_only_error rather than taking the write on the link node, and so does a read-only node. A
-  // changed value's type name becomes "std::string".
+  // changed value's type name becomes "std::string", unless the update is given a type rule (the
+  // overloads below).
   //
   // Set the value to `desired` if it equals `expected`; true when it did (an equal `desired`
   // succeeds without writing).
@@ -299,6 +313,23 @@ public:
   // Set the value to f(old value), and return that. An exception from f leaves the node unchanged
   // and propagates. f runs under the node's mutex, so it must not touch the node.
   std::string updateValue(const std::function<std::string(const std::string &)> &f);
+
+#ifndef SWIG
+  // The type name a changed value takes in an atomic update with a rule: rule(the node's type name
+  // before the update, the new value). It runs under the node's mutex, so it must not touch the
+  // node; an exception from it leaves the node unchanged and propagates. The DSL's state-cas,
+  // state-swap and state-incr pass state_exec::atomic_value_type, which keeps a type the new value
+  // still fits.
+  using value_type_rule =
+      std::function<std::string(const std::string &old_type, const std::string &value)>;
+  // The three updates above, with a changed value's type name from `rule`, under the same hold of
+  // the mutex, instead of "std::string". An unchanged value fires nothing and keeps its type.
+  bool compareAndSetValue(const std::string &expected, const std::string &desired,
+                          const value_type_rule &rule);
+  std::string exchangeValue(const std::string &desired, const value_type_rule &rule);
+  std::string updateValue(const std::function<std::string(const std::string &)> &f,
+                          const value_type_rule &rule);
+#endif
 
   // Get value with optional callback that fires when value changes
   template <class T>
@@ -317,8 +348,13 @@ public:
     return boost::lexical_cast<T>(value());
   }
 
+  // A typed write: the value takes dataTypeName<T>() as its type name, and, as with
+  // valueWithType(), a change of type alone is a change. A string literal or char pointer is text,
+  // not a typed value: as with value(v), equal text is no change.
   template <class T> state &value(const T &v) {
     std::string str_value = boost::lexical_cast<std::string>(v);
+    constexpr bool is_text =
+        std::is_same_v<std::remove_cv_t<std::remove_pointer_t<std::decay_t<T>>>, char>;
 
     // Phase 8: writes through a writable transparent link route to the
     // resolved target, mirroring the string overload
@@ -327,9 +363,11 @@ public:
     // valueTypeName, so a typed write reaches the same target -- with the
     // same recorded type -- that a direct write on the target would.
     // Opaque links and non-writable transparent links accept writes on the
-    // link node itself (the historical default). resolveLink() locks each
+    // link node itself (the historical default). resolveWriteLink() locks each
     // node internally, so snapshot the link record under _mutex and RELEASE
-    // the lock before calling it (never resolveLink() while holding _mutex).
+    // the lock before calling it (never resolveWriteLink() while holding _mutex).
+    // It throws read_only_error when the chain leads nowhere or passes a link
+    // that does not write through.
     {
       link_mode mode_snapshot;
       bool writable_snapshot;
@@ -341,16 +379,13 @@ public:
         writable_snapshot = _linkWritable;
       }
       if (is_link_snapshot && mode_snapshot == link_mode::transparent && writable_snapshot) {
-        link_resolution r = resolveLink();
-        if (r.kind == link_resolution_kind::resolved && r.target != nullptr && r.target != this) {
-          r.target->value(v);
-          return *this;
-        }
-        throw read_only_error(boost::str(
-            boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+        link_resolution r = resolveWriteLink();
+        r.target->value(v);
+        return *this;
       }
     }
 
+    const std::string type_name = _ctx.dataTypeName<T>(); // the app's lock, outside the node's
     {
       boost::mutex::scoped_lock lock(_mutex);
 
@@ -360,10 +395,10 @@ public:
             boost::str(boost::format("Cannot modify read-only state: %1%") % fullName()));
       }
 
-      if (_value == str_value)
+      if (_value == str_value && (is_text || _valueTypeName == type_name))
         return *this; // do nothing if equal
 
-      _valueTypeName = _ctx.dataTypeName<T>();
+      _valueTypeName = type_name;
       _value = str_value;
       _lastMod = boost::posix_time::microsec_clock::universal_time();
       _initialized = true;
@@ -625,6 +660,11 @@ public:
     pin_vector target_pins;
     std::vector<std::string> visited; // ordered absolute paths
     std::size_t hops = 0;
+    // The first link on the walked chain, the start included, that a write may not go through: one
+    // that is not a writable transparent link (a read-only or an opaque one), by its absolute path.
+    // Empty when every link the walk followed writes through. A read follows it all the same; a
+    // write routed through the chain (resolveWriteLink) is refused at it.
+    std::string read_only_hop;
 
     // The target goes before its chain, as each node must die with its ancestors alive: an
     // assignment takes the members in order (target_owned, then target_pins, leaf first), and the
@@ -677,7 +717,9 @@ public:
   // Writable transparent links (Phase 8): when a node is a transparent
   // link AND linkWritable() is true, writes to this node (state::value())
   // are routed to the resolved target with the same cycle/budget
-  // semantics as resolvedValue(). The default is false, in which case
+  // semantics as resolvedValue(), when every link on the chain is a
+  // writable transparent one too, and refused (read_only_error) when one
+  // is not (resolveWriteLink). The default is false, in which case
   // writes land on the link node's own _value (the historical behavior).
   // Opaque links ignore this flag entirely — writes always land on the
   // link node itself. clearLink() resets the flag to false. Changing
@@ -722,6 +764,14 @@ public:
   // a target that does not exist returns kind=broken.
   link_resolution resolveLink(std::size_t hop_budget = 64);
 
+  // The chain a write routed through this writable transparent link follows: resolveLink(),
+  // checked, as value(v), data(d), the atomic updates and childThroughLinks use it. The write lands
+  // on the chain's terminal only when every link on the chain writes through. So it throws
+  // read_only_error when one does not (its read_only_hop: a read-only link on the chain, such as a
+  // read-only hole this link targets, or an opaque one), as when the chain leads nowhere (broken,
+  // a cycle, the budget spent). Otherwise the result is resolved, its target set and held.
+  link_resolution resolveWriteLink(std::size_t hop_budget = 64);
+
   // Resolve a path relative to the app root WITHOUT creating any
   // missing nodes. Returns nullptr when any segment is absent.
   // Useful for link resolution and any other read-only navigation.
@@ -757,8 +807,9 @@ public:
   std::uint64_t revision() const { return _revision.load(std::memory_order_acquire); }
 
   // childThroughLinks is the WRITE view, create-or-get like operator(): an interior hop on a
-  // WRITABLE transparent link continues at its target (a write that cannot be resolved throws
-  // read_only_error, as value(v) does), and one on a non-writable transparent link continues at the
+  // WRITABLE transparent link continues at its target (a write that cannot be resolved, or whose
+  // chain passes a link that does not write through, throws read_only_error, as value(v) does:
+  // resolveWriteLink), and one on a non-writable transparent link continues at the
   // link node's OWN children, so the write stays local and the target is never touched. With
   // `refuse_read_only`, that second case throws read_only_error instead (the atomics' rule: a write
   // must land on the node a read sees). The last hop is not followed: value(v)/data(d) route a
@@ -1008,9 +1059,15 @@ private:
   state(const state &);
 
   // The three atomic updates' common body. `next(old, out)` runs under the written node's mutex
-  // and returns whether to store `out`. Returns the value the node held before.
+  // and returns whether to store `out`. A stored value's type name is (*rule)(the old type name,
+  // out), or "std::string" when `rule` is null. Returns the value the node held before.
   std::string
-  atomicUpdate(const std::function<bool(const std::string &old, std::string &out)> &next);
+  atomicUpdate(const std::function<bool(const std::string &old, std::string &out)> &next,
+               const std::function<std::string(const std::string &, const std::string &)> *rule);
+
+  // value(v) and valueWithType(v, type)'s common body. `type`, when not null, is the type name a
+  // written value takes; with `typeCounts`, a change of type alone is a change.
+  state &assignValue(const std::string &v, const std::string *type, bool typeCounts);
 };
 
 // Template implementations for state_future

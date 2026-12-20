@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/intrinsics.h> // intrinsics_context (MC.7)
@@ -34,6 +35,23 @@ void scheduler::set_cycle_registry(cycle_registry *r) {
 void scheduler::set_random_stream(random_stream *s) {
   random_ = s;
   evaluator_.context().random = s;
+}
+
+void scheduler::set_coverage(coverage_registry *r) {
+  if (!r && !coverage_shard_)
+    return; // never bound: nothing to unbind (and the evaluator's context stays as it is)
+  merge_coverage();
+  coverage_ = r;
+  if (r && !coverage_shard_)
+    coverage_shard_ = std::make_unique<coverage_shard>();
+  coverage_shard_->follow(r ? &r->context_source() : nullptr); // its test, if any (ACV-8)
+  evaluator_.context().coverage = r ? coverage_shard_.get() : nullptr;
+  parse_options_.coverage = r;
+}
+
+void scheduler::merge_coverage() {
+  if (coverage_ && coverage_shard_)
+    coverage_->merge(*coverage_shard_);
 }
 
 scheduler::pump_owner_scope::pump_owner_scope(scheduler &s) : s_(s), outer_() {
@@ -85,6 +103,11 @@ boost::shared_ptr<cvc::state> host_held(cvc::state *node) {
 } // namespace
 
 scheduler::~scheduler() {
+  // What its processes ran, counted for the registry before anything goes; nothing counts after.
+  if (coverage_shard_) {
+    merge_coverage();
+    evaluator_.context().coverage = nullptr;
+  }
   home_.reset();
   // Commands posted and never applied: their done gets false, each counted out first. Taken under
   // the lock, so a post that returned before the destruction began is seen. A done that posts
@@ -364,6 +387,7 @@ void scheduler::load_settings() {
 
   // --- parser.* and data.* (same resolution order; see parse_options_from_state) ---
   parse_options_ = parse_options_from_state(*watch_root_, id_);
+  parse_options_.coverage = coverage_; // set_coverage's, not a tree setting
   data_options_ = data_options_from_state(*watch_root_, id_);
   // --- limits.max_alloc_bytes and limits.heap_check_steps (same resolution order) ---
   max_alloc_bytes_ = max_alloc_bytes_from_state(*watch_root_, id_);
@@ -540,7 +564,13 @@ int scheduler::execute(const std::string &script, const execute_options &opts) {
   proc.signal_handlers = opts.signal_handlers;
   proc.on_complete = opts.on_complete;
   proc.create_time = std::chrono::steady_clock::now();
-  proc.state = evaluator_.create_state(script, opts.env, parse_options_);
+  if (opts.dialect) {
+    parse_options popts = parse_options_;
+    popts.dialect = *opts.dialect;
+    proc.state = evaluator_.create_state(script, opts.env, popts);
+  } else {
+    proc.state = evaluator_.create_state(script, opts.env, parse_options_);
+  }
   proc.state.data_step_nodes = data_options_.step_nodes;
   proc.state.stats.start();
   procs_.insert(std::move(pp));
@@ -1869,6 +1899,8 @@ void scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out) {
       break; // S2b's pool.kill_owner posts only to async schedulers: refused here
     case control_cmd::kind::move:
       break; // Stage 3 (S3-Q7): the sync scheduler's processes never move: refused
+    case control_cmd::kind::set_priority_as:
+      break; // S2c (S2-Q8): a cross-group check posts only to async schedulers: refused here
     }
   } catch (...) {
     // A kill (or a SIGKILL) that throws has still killed its process (kill_process; R0-final), and

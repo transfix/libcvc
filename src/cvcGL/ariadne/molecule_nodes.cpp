@@ -10,7 +10,10 @@
 
 // The `molecule` scene node type (cvc/gl/ariadne/molecule_nodes.h).
 
+#include <atomic>
 #include <boost/any.hpp>
+#include <boost/signals2/connection.hpp>
+#include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/scene.h>
@@ -31,6 +34,7 @@
 #include <cvc/state/state.h>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cvc {
@@ -84,8 +88,17 @@ std::string num(double d) {
   return b;
 }
 
-// A view's parameters as one string: what tells a change.
-std::string signature(const view_params &p) {
+// The hidden chains as one string, each by its length: a name may hold any character.
+std::string hidden_text(const std::vector<std::string> &hidden) {
+  std::string s;
+  for (const std::string &c : hidden)
+    s += std::to_string(c.size()) + ':' + c + ',';
+  return s;
+}
+
+// A view's parameters as one string: what tells a change. `hidden` is the hidden chains as
+// hidden_text gives them, worked out when they change rather than each frame.
+std::string signature(const view_params &p, const std::string &hidden) {
   std::string s;
   cvc::for_each_param<view_params>([&](const auto &f) {
     s += f.name;
@@ -93,7 +106,10 @@ std::string signature(const view_params &p) {
     s += cvc::param_detail::value_text(p.*(f.member));
     s += ';';
   });
-  s += "hidden=" + p.hidden_chains + ";mesh=" + (p.sphere_mesh ? "1" : "0");
+  s += "hidden=";
+  s += hidden;
+  s += ";mesh=";
+  s += p.sphere_mesh ? "1" : "0";
   return s;
 }
 
@@ -104,7 +120,17 @@ struct live {
   std::string scope; // the document's: source.molecule is relative to it
   cvc::followed_key followed;
   std::shared_ptr<const molecule> mol;
-  std::string chain_ids;
+  std::vector<std::string> chain_ids; // the chains.<i> rows' chains, by whole name
+  // The chains hidden, by whole name and as signature() takes them. read_hidden reads the rows'
+  // visible keys again only when something under `chains` changed (rows_touched, set by a slot
+  // on its childChanged on whatever thread wrote) or the tree's shape did, not each frame: 8GLV
+  // has 1,177 rows.
+  std::vector<std::string> hidden;
+  std::string hidden_sig;
+  std::shared_ptr<std::atomic<bool>> rows_touched = std::make_shared<std::atomic<bool>>(true);
+  boost::signals2::scoped_connection rows_watch;
+  const cvc::state *rows_node = nullptr; // the `chains` node rows_watch is on
+  std::uint64_t rows_epoch = 0;          // the tree's shape when they were last read
   std::string status_said;
   bool said = false;
   // The build: the job running (and its task), what it was asked for, and what is drawn.
@@ -129,29 +155,41 @@ struct live {
     put(n.getState("source.status"), s);
   }
 
-  // A new molecule: its chains as a list, a visible key each (kept for a chain the last one had).
+  // A new molecule: its chains as a list, a visible key each (kept for a chain the last one had,
+  // by its whole name).
   void adopt(MoleculeNode &n, std::shared_ptr<const molecule> m) {
     mol = std::move(m);
     n.getState("molecule").data(boost::any(mol));
-    const std::string ids = cvc::mol::chain_ids(*mol);
+    const std::vector<std::string> ids = cvc::mol::chain_ids(*mol);
     cvc::state &chains = n.getState("chains");
+    std::unordered_map<std::string, std::size_t> was, place;
+    for (std::size_t i = 0; i < chain_ids.size(); ++i)
+      was.emplace(chain_ids[i], i);
     std::vector<std::string> visible(ids.size(), "1");
     for (std::size_t i = 0; i < ids.size(); ++i) {
-      const std::size_t old = chain_ids.find(ids[i]);
-      if (old != std::string::npos) {
-        const std::string v = n.getState("chains." + std::to_string(old) + ".visible").value();
+      place.emplace(ids[i], i);
+      const auto old = was.find(ids[i]);
+      if (old != was.end()) {
+        const std::string v =
+            n.getState("chains." + std::to_string(old->second) + ".visible").value();
         if (!v.empty())
           visible[i] = v;
       }
     }
     std::vector<std::size_t> atoms(ids.size(), 0);
-    for (const cvc::mol::atom &a : mol->atoms)
-      ++atoms[ids.find(a.chain)];
+    const std::string *run = nullptr; // a chain's atoms come in runs: a run is looked up once
+    std::size_t run_at = 0;
+    for (const cvc::mol::atom &a : mol->atoms) {
+      if (!run || *run != a.chain) {
+        run = &a.chain;
+        run_at = place.at(a.chain);
+      }
+      ++atoms[run_at];
+    }
     for (std::size_t i = 0; i < ids.size(); ++i) {
       const std::string at = "chains." + std::to_string(i);
-      put(n.getState(at + ".id"), ids[i] == ' ' ? std::string() : std::string(1, ids[i]));
-      put(n.getState(at + ".label"),
-          ids[i] == ' ' ? std::string("(none)") : std::string(1, ids[i]));
+      put(n.getState(at + ".id"), ids[i]);
+      put(n.getState(at + ".label"), ids[i].empty() ? std::string("(none)") : ids[i]);
       put(n.getState(at + ".visible"), visible[i]);
       put(n.getState(at + ".atoms"), std::to_string(atoms[i]));
       const cvc::mol::rgb8 c = cvc::mol::chain_color(i);
@@ -164,6 +202,7 @@ struct live {
         s->reset();
     put(chains, std::to_string(ids.size()));
     chain_ids = ids;
+    rows_touched->store(true); // other rows: read them again
     std::size_t helices = 0, sheets = 0;
     for (const cvc::mol::secondary_structure &s : mol->structures) {
       if (s.type == cvc::mol::secondary_structure::kind::helix)
@@ -204,7 +243,7 @@ struct live {
       status(n, "waiting for a molecule at " + key);
   }
 
-  // The parameters from the node's keys, the chains hidden from their visible keys.
+  // The parameters from the node's keys (the hidden chains are read_hidden's).
   bool read_params(MoleculeNode &n, view_params &p, std::string &mode) {
     cvc::param_result<view_params> r = cvc::params_from_state<view_params>(n.getState());
     std::string err;
@@ -218,16 +257,39 @@ struct live {
     if (!err.empty())
       return false;
     p = r.value;
-    for (std::size_t i = 0; i < chain_ids.size(); ++i) {
-      const std::string v = n.getState("chains." + std::to_string(i) + ".visible").value();
-      if (v == "0" || v == "false" || v == "no" || v == "off")
-        p.hidden_chains.push_back(chain_ids[i]);
-    }
     mode = n.getState("spheres").value();
     if (mode != "impostor" && mode != "mesh")
       mode = "auto";
     p.sphere_mesh = mode == "mesh" || (mode == "auto" && fallback);
     return true;
+  }
+
+  // The hidden chains from the rows' visible keys, when a row may have changed since they were
+  // last read: a key under `chains` written or taken out, the tree's shape changed (a row made
+  // or swept, a link changed), or the `chains` node made again.
+  void read_hidden(MoleculeNode &n) {
+    cvc::state &rows = n.getState("chains");
+    if (&rows != rows_node || !rows_watch.connected()) {
+      const std::shared_ptr<std::atomic<bool>> touched = rows_touched;
+      rows_watch =
+          rows.childChanged.connect([touched](const std::string &) { touched->store(true); });
+      rows_node = &rows;
+      rows_touched->store(true);
+    }
+    const std::uint64_t epoch = rows.structureEpoch();
+    if (epoch != rows_epoch) {
+      rows_epoch = epoch;
+      rows_touched->store(true);
+    }
+    if (!rows_touched->exchange(false)) // cleared first: a write while they are read is seen next
+      return;
+    hidden.clear();
+    for (std::size_t i = 0; i < chain_ids.size(); ++i) {
+      const std::string v = n.getState("chains." + std::to_string(i) + ".visible").value();
+      if (v == "0" || v == "false" || v == "no" || v == "off")
+        hidden.push_back(chain_ids[i]);
+    }
+    hidden_sig = hidden_text(hidden);
   }
 
   void start(MoleculeNode &n, const view_params &p, const std::string &sig) {
@@ -308,10 +370,13 @@ struct live {
       return;
     const bool mesh = p.sphere_mesh;
     n->setSpherePath(mesh ? MoleculeNode::SpherePath::Mesh : MoleculeNode::SpherePath::Impostor);
-    const std::string sig = signature(p);
+    read_hidden(*n);
+    const std::string sig = signature(p, hidden_sig);
     const bool want = sig != drawn_sig || mol != drawn_mol;
-    if (want && !(job && sig == running_sig && mol == running_mol))
+    if (want && !(job && sig == running_sig && mol == running_mol)) {
+      p.hidden_chains = hidden; // copied only for a build
       start(*n, p, sig);
+    }
     const bool spheres = n->view() && !n->view()->radii.empty();
     put(n->getState("info.spheres"), !spheres ? "" : (mesh ? "mesh" : "impostor"));
   }

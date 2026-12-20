@@ -120,6 +120,30 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
     record("image");
     return true;
   }
+  // A browser's clipboard read, when `browser` is set: a field's Paste waits until the test
+  // answers for the browser (its Paste button clicked: Gives, with `read_text`; dismissed:
+  // Refuses).
+  enum class Read { Waiting, Gives, Refuses };
+  bool browser = false;
+  Read read = Read::Waiting;
+  std::string read_text;
+  int reads = 0;
+  bool clipboard_read_is_async() override {
+    return browser || ImGuiBackend::clipboard_read_is_async();
+  }
+  int clipboard_begin_read() override {
+    return browser ? ++reads : ImGuiBackend::clipboard_begin_read();
+  }
+  cvc::gl::clipboard::ReadState clipboard_poll_read(int ticket, std::string &text) override {
+    if (!browser)
+      return ImGuiBackend::clipboard_poll_read(ticket, text);
+    if (read == Read::Waiting)
+      return cvc::gl::clipboard::ReadState::Pending;
+    if (read == Read::Refuses)
+      return cvc::gl::clipboard::ReadState::Failed;
+    text = read_text;
+    return cvc::gl::clipboard::ReadState::Done;
+  }
   ari::SavePathRequest save_req;
   ari::SavePathDone save_done;
   bool ask_save_path(const ari::SavePathRequest &req, ari::SavePathDone done) override {
@@ -171,6 +195,16 @@ struct Session {
   void frames(int n) {
     for (int i = 0; i < n; ++i)
       frame();
+  }
+  // SECONDS go by, in frames half a second apart.
+  void wait(double seconds) {
+    for (double t = 0.0; t < seconds; t += 0.5) {
+      ImGui::GetIO().DeltaTime = 0.5f;
+      ImGui::NewFrame();
+      rt.render();
+      ImGui::Render();
+      rt.drain();
+    }
   }
   void move(ImVec2 p) {
     ImGui::GetIO().AddMousePosEvent(p.x, p.y);
@@ -456,6 +490,58 @@ int main() {
     }
     std::error_code ec;
     fs::remove_all(dir, ec);
+  }
+
+  // ---- a field's Paste in a browser: the read waits for the browser's own question (Firefox's
+  //      and Safari's Paste button, Chrome's permission), and the field says so; answered, the
+  //      text goes in where the cursor was and Enter writes it to state; refused, the field says
+  //      to press Ctrl+V; a read that never answers is given up, and a late answer pastes nothing.
+  {
+    Session s(
+        placed(ari::window("Settings", {ari::input_text("Picture", "src")}), 20, 20, 460, 200));
+    s.be.browser = true;
+    const std::string mod = ImGui::GetIO().ConfigMacOSXBehaviors ? "Cmd+" : "Ctrl+";
+    const std::string asks = "Click the browser's Paste button to paste (or press " + mod + "V)";
+    const std::string refused =
+        "The browser did not give the clipboard: press " + mod + "V to paste";
+    const std::string url = "https://example.com/pictures/a.png";
+
+    s.menu_on("field:Picture");
+    s.pick("Paste");
+    s.frames(30); // half a second: the browser's Paste button is up
+    chk(s.has_item(asks), "while the browser asks, the field says to answer it");
+    s.be.read = RecordingBackend::Read::Gives;
+    s.be.read_text = url;
+    s.frames(3);
+    chk(!s.has_item(asks), "answered, that goes");
+    s.key(ImGuiKey_Enter);
+    s.frames(2);
+    chk(s.val("src") == url, "the text is in the field, and Enter writes it: " + s.val("src"));
+
+    s.be.read = RecordingBackend::Read::Waiting;
+    s.menu_on("field:Picture");
+    s.pick("Paste");
+    s.frames(30);
+    s.be.read = RecordingBackend::Read::Refuses;
+    s.frames(3);
+    chk(s.has_item(refused) && !s.has_item(asks), "refused, the field says to press " + mod + "V");
+    s.key(ImGuiKey_Enter);
+    s.frames(2);
+    chk(s.val("src") == url, "and keeps its text: " + s.val("src"));
+
+    s.wait(6.0); // the refusal's hint goes
+    s.be.read = RecordingBackend::Read::Waiting;
+    s.be.read_text = "too late";
+    s.menu_on("field:Picture");
+    s.pick("Paste");
+    s.wait(61.0);
+    s.frames(2);
+    chk(!s.has_item(asks), "a read that has not answered in a minute is given up");
+    s.be.read = RecordingBackend::Read::Gives;
+    s.frames(40);
+    s.key(ImGuiKey_Enter);
+    s.frames(2);
+    chk(s.val("src") == url, "and its answer, when it comes, pastes nothing: " + s.val("src"));
   }
 
   std::printf("%s (%d failure%s)\n", failures ? "FAILED" : "passed", failures,

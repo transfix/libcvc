@@ -7,6 +7,7 @@
 //   - a text red past a threshold (`color: "(if ...)"`), and in the default colour under it;
 //   - a button coloured from a key, and a radio coloured per option.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <algorithm>
@@ -114,7 +115,7 @@ InBox in_box(const std::vector<unsigned char> &rgb, int w, int r, int g, int b) 
 
 int main() {
   const bool require = std::getenv("CVC_REQUIRE_RENDER") != nullptr;
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_imgui_colors";
+  const cvc_test::TempPath dir("cvcgl_imgui_colors");
   fs::create_directories(dir);
   const fs::path doc = dir / "colors.ari";
   std::ofstream(doc) << kDoc;

@@ -1,0 +1,7 @@
+{"format": "cvc.world_family/1",
+ "generator": {"name": "generated_world", "version": 2},
+ "base": {"city": "districts", "preset": "standard", "edge": "wall", "trees": 300, "rocks": 60},
+ "ranges": {"amp_m": {"step": [10, 60, 5]}, "half_m": {"step": [150, 600, 75]},
+            "buildings": {"int": [20, 160]}, "water_level_m": {"step": [-4, 2, 1]},
+            "ontology": {"choice": ["merged_default", "soft_vegetation"]}},
+ "seeds": [1, 999999]}

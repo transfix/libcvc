@@ -6,6 +6,7 @@
 // nothing happens in it, every frame while it is dragged, and its picks test the scene, not its
 // last pixels. Offscreen; skips where nothing rasterises unless CVC_REQUIRE_RENDER=1.
 
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <chrono>
@@ -127,7 +128,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : 0;
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_pick";
+  const cvc_test::TempPath dir("cvcgl_ariadne_pick");
   fs::create_directories(dir);
   const fs::path doc = dir / "pick.ari";
   std::ofstream(doc) << kDoc;

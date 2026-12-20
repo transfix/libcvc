@@ -13,6 +13,8 @@
 // need, with cell_w == (max_x-min_x)/(cols-1) so the frame can never be guessed
 // wrong (roadmap §7.1/§7.1a), and row_order pinned to min_y_first (§7.6).
 
+#include "temp_path.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <cvc/core/app.h>
@@ -82,7 +84,7 @@ TEST(WorldBundle, WritesLoadableFiles) {
   raster_out o;
   raster(wm, g, o);
   namespace fs = std::filesystem;
-  fs::path dir = fs::temp_directory_path() / "cvcworld_bundle_test";
+  const cvc_test::TempPath dir("cvcworld_bundle_test");
   fs::remove_all(dir);
   bundle_options bo;
   bo.previews = false; // avoid needing a PNG handler in the test
@@ -110,7 +112,7 @@ TEST(WorldBundle, PreviewsWriteAnImageOrPpmFallback) {
   raster_out o;
   raster(wm, g, o);
   namespace fs = std::filesystem;
-  fs::path dir = fs::temp_directory_path() / "cvcworld_preview_test";
+  const cvc_test::TempPath dir("cvcworld_preview_test");
   fs::remove_all(dir);
   bundle_options bo;
   bo.previews = true; // exercise the preview path (PNG, or PPM fallback)

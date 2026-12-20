@@ -17,6 +17,12 @@
 // family's canonical bytes, id and member ids are fixed text (computed outside libcvc, so the same
 // on every platform), a member's spec reads back as itself, ranges are kept and members differ, a
 // split's roles never share a world, and a sealed manifest opens once per campaign, logged.
+//
+// libcvc's own families (docs/roadmap/NAV_RUN_COLLECTIONS.md section 6.1, WF1): each name is
+// pinned to its family's id, its file's bytes and some members' ids (world_family_golden.h), and
+// "cvc:<name>" names one wherever a family is taken.
+
+#include "world_family_golden.h"
 
 #include <cmath>
 #include <cvc/state/state_blob_store.h>
@@ -24,7 +30,10 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <map>
+#include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 
 namespace {
@@ -408,4 +417,138 @@ TEST(SealedStore, AManifestIsChecked) {
                       "\",\"payload\":null}]}")
                 .size(),
             64u);
+}
+
+// ── libcvc's families, by name ──
+
+TEST(WorldFamiliesShipped, EachNameIsPinnedToItsFamily) {
+  const std::vector<golden::golden_family> pinned = golden::families();
+  std::vector<std::string> names;
+  for (const golden::golden_family &g : pinned)
+    names.push_back(g.name);
+  EXPECT_EQ(world_family_names(), names) << "a shipped family with no golden entry, or one gone";
+  for (const golden::golden_family &g : pinned) {
+    SCOPED_TRACE(g.name);
+    const std::optional<std::string> text = world_family_text(g.name);
+    ASSERT_TRUE(text.has_value());
+    EXPECT_EQ(sha256_of(*text), g.file_sha256) << "the file's bytes changed";
+    const world_family f = world_family_named(g.name);
+    EXPECT_EQ(f.id(), g.id);
+    EXPECT_EQ(world_family::from_json(*text).id(), g.id);
+    EXPECT_EQ(world_family_name_of(g.id), g.name);
+    for (const auto &[i, id] : g.members)
+      EXPECT_EQ(f.member_id(i), id) << "member " << i;
+  }
+  // The names that collide between programs are two families.
+  EXPECT_NE(world_family_named("town").id(), world_family_named("town800").id());
+}
+
+TEST(WorldFamiliesShipped, ANameIsTakenWhereAFamilyIs) {
+  const std::string town = world_family_named("town").id();
+  EXPECT_EQ(world_family_named("cvc:town").id(), town);
+  EXPECT_EQ(world_family_from_ref("cvc:town").id(), town);
+  EXPECT_TRUE(is_world_family_name("cvc:town"));
+  EXPECT_FALSE(is_world_family_name("town.family.json"));
+  EXPECT_EQ(world_family_text("cvc:town"), world_family_text("town"));
+  EXPECT_FALSE(world_family_text("nowhere").has_value());
+  EXPECT_EQ(world_family_name_of(kFamilyId), "") << "not shipped";
+  try {
+    world_family_named("cvc:nowhere");
+    ADD_FAILURE() << "a name libcvc does not ship";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_NE(std::string(e.what()).find("nowhere"), std::string::npos) << e.what();
+    EXPECT_NE(std::string(e.what()).find("town800"), std::string::npos)
+        << "names the ones there are";
+  }
+  EXPECT_THROW(world_family_from_ref("cvc:nowhere"), std::invalid_argument);
+
+  // A path is read as a family file.
+  temp_dir dir("ref");
+  const fs::path file = dir.path / "test.family.json";
+  std::ofstream(file, std::ios::binary) << kFamily;
+  EXPECT_EQ(world_family_from_ref(file.string()).id(), kFamilyId);
+  EXPECT_THROW(world_family_from_ref((dir.path / "none.family.json").string()), std::runtime_error);
+}
+
+TEST(WorldFamiliesShipped, ASplitMayNameItsFamily) {
+  const world_family town = world_family_named("town");
+  const std::string by_id =
+      "{\"format\": \"cvc.world_split/1\", \"family\": \"" + town.id() +
+      "\", \"roles\": {\"train\": [[1, 9]], \"validation\": [[10000, 10003]]}}";
+  const std::string by_name = replaced(by_id, town.id(), "cvc:town");
+  const world_split a = world_split_from_json(by_id), b = world_split_from_json(by_name);
+  EXPECT_EQ(b.family, town.id());
+  EXPECT_EQ(world_split_canonical(b), world_split_canonical(a))
+      << "the canonical bytes hold the id";
+  EXPECT_EQ(world_split_id(b), world_split_id(a));
+
+  // A split of a shipped family needs no family file to list its ranges.
+  const std::optional<world_family> f = world_split_family(b);
+  ASSERT_TRUE(f.has_value());
+  EXPECT_EQ(f->id(), town.id());
+  const std::vector<std::string> validation = world_split_members(b, "validation", &*f);
+  ASSERT_EQ(validation.size(), 4u);
+  EXPECT_EQ(validation[0], "3b6aa1410962013f1bdf761f5977a8a499403861a88c1dad1e7530e3d057633d");
+  world_split_check(b, *f);
+
+  EXPECT_FALSE(world_split_family(world_split_from_json(kSplit)).has_value()) << "not shipped";
+  EXPECT_THROW(world_split_from_json(replaced(by_id, town.id(), "cvc:nowhere")),
+               std::invalid_argument);
+}
+
+TEST(WorldFamiliesShipped, TheListingNamesEachFamily) {
+  const world_family f = world_family::from_json(kFamily);
+  EXPECT_EQ(world_param_range_text(f.ranges().at("amp_m")), "10..60 step 2.5");
+  EXPECT_EQ(world_param_range_text(f.ranges().at("buildings")), "0..48");
+  EXPECT_EQ(world_param_range_text(f.ranges().at("preset")), "standard|urban|forest");
+  EXPECT_EQ(world_param_range_text(f.ranges().at("water_level_m")), "-4|0|1.25");
+
+  const std::vector<world_family_entry> entries = world_family_entries();
+  ASSERT_EQ(entries.size(), world_family_names().size());
+  for (const world_family_entry &e : entries)
+    if (e.name == "town") {
+      EXPECT_EQ(e.id, world_family_named("town").id());
+      EXPECT_EQ(e.first, 1u);
+      EXPECT_EQ(e.last, 99999u);
+      EXPECT_EQ(e.ranged, "amp_m 15..35 step 5, buildings 80..160");
+      EXPECT_NE(e.base.find("half_m 300"), std::string::npos) << e.base;
+      EXPECT_EQ(e.base.find("cell_m"), std::string::npos) << "a default is not listed: " << e.base;
+    }
+
+  const std::string table = world_families_listing();
+  for (const std::string &name : world_family_names())
+    EXPECT_NE(table.find(name + " "), std::string::npos) << name;
+  EXPECT_NE(table.find(world_family_named("dense800").id()), std::string::npos);
+
+  // --json: one line a family, the canonical family with its name and id beside it.
+  std::istringstream lines(world_families_listing(true));
+  std::string line;
+  std::size_t n = 0;
+  while (std::getline(lines, line)) {
+    const std::string name = world_family_names().at(n++);
+    const world_family g = world_family_named(name);
+    EXPECT_EQ(line.rfind("{\"base\":", 0), 0u) << line;
+    EXPECT_NE(line.find("\"id\":\"" + g.id() + "\""), std::string::npos) << line;
+    EXPECT_NE(line.find("\"name\":\"" + name + "\""), std::string::npos) << line;
+    const std::string canonical = g.canonical();
+    const std::size_t ranges = canonical.find("\"ranges\":");
+    EXPECT_NE(line.find(canonical.substr(ranges)), std::string::npos)
+        << "ranges and seeds as written";
+  }
+  EXPECT_EQ(n, world_family_names().size());
+}
+
+TEST(WorldSpecParams, AreTheParamsTheCanonicalBytesWrite) {
+  const world_spec s = world_family::from_json(kFamily).member(1);
+  const std::map<std::string, std::string> p = world_spec_params(s);
+  EXPECT_EQ(p.at("amp_m"), "37.5");
+  EXPECT_EQ(p.at("buildings"), "30");
+  EXPECT_EQ(p.at("preset"), "\"standard\"");
+  EXPECT_EQ(p.at("water_level_m"), "-4");
+  EXPECT_EQ(p.count("seed"), 0u);
+  std::string object = "{";
+  for (const auto &[k, v] : p)
+    object += (object.size() > 1 ? ",\"" : "\"") + k + "\":" + v;
+  EXPECT_NE(world_spec_canonical(s).find("\"params\":" + object + "}"), std::string::npos)
+      << "every param, in the canonical bytes' order and form";
 }

@@ -9,6 +9,8 @@
 // asset, kept across a re-realize; the default room has none), the room's entities are drawn
 // from a client's playout of them (built from their identity, posed, rebuilt on a change, gone
 // when dropped), and teardown removes every node room_view made.
+#include "../../cvc/tests/temp_path.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +23,8 @@
 #include <cvc/ariadne/conference/room_scene.h>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h>  // entity_playout, world_replica, show_relay_seas
+#include <cvc/ariadne/humanoid_pose.h> // a G1's joint block
+#include <cvc/ariadne/humanoid_skin.h> // a character over it
 #include <cvc/ariadne/loader.h>      // have_yaml
 #include <cvc/ariadne/scene_water.h> // the drawn sea's keyframe and time
 #include <cvc/ariadne/scene_world.h> // the replica's world
@@ -364,6 +368,19 @@ int main() {
       chk(node_xyz(sga, "avatar_A", body) && near(body[2], 0.5 * 2.2, 1e-3) &&
               sga.getGraphics("avatar_A_part1") != nullptr,
           "a taller archetype stands the marker taller, still wearing its hat");
+      // A participant's own pick (ARIADNE_WORLDS.md section 18.12, as the relay ruled it): its
+      // marker on its person's body, everyone else's on the room's.
+      cvc::ariadne::avatar_archetype small;
+      small.id = "small";
+      small.body.height = 1.32;
+      h.set_archetypes({tall, small}, cvc::ariadne::section_stamp{1, 2, 0});
+      h.take_archetype("B", "small");
+      frames(1);
+      chk(node_xyz(sga, "avatar_B", crown) && near(crown[2], 0.5 * 1.32, 1e-3) &&
+              node_xyz(sgb, "avatar_B", crown) && near(crown[2], 0.5 * 1.32, 1e-3),
+          "B's own pick stands its marker at its person's height, to A and to itself");
+      chk(node_xyz(sga, "avatar_A", body) && near(body[2], 0.5 * 2.2, 1e-3),
+          "and A's stays the room's person's");
 
       rs::write_avatar_choice(app, "looks", "A", rs::avatar_choice{"crimson", "none"});
       frames(20);
@@ -376,6 +393,163 @@ int main() {
     }
     chk(sga.getGraphics("avatar_A") == nullptr && sgb.getGraphics("avatar_A") == nullptr,
         "teardown removes every marker");
+  }
+
+  // ── a humanoid is drawn as its skeleton, from the relay's joint block ────────
+  // B's block (humanoid@1, from the pose stream into the holon) stands a G1 of boxes on B's pose
+  // in place of its box; A, with none, stays a box. A block 2 s behind the clock is a robot no
+  // longer: the box.
+  {
+    SceneGraph sg(app, "room_skeleton");
+    SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
+    holon h(holon_role::client);
+    body_state a0, b0;
+    a0.position = vec3{2.0, 0.0, 0.0};
+    b0.position = vec3{0.0, 2.0, 0.0};
+    h.add_participant("A", /*local=*/true, a0);
+    h.add_participant("B", /*local=*/false, b0);
+    const double dt = h.clock().fixed_dt();
+    const std::size_t bones = cvc::ariadne::humanoid_bone_count("g1");
+    chk(bones == 30, "the G1 is drawn with 30 boxes (23 links, 7 blocks)");
+    {
+      room_view rv(view, app, "skel", "A", sg.getStatePrefix());
+      const auto frames = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+          h.advance(dt);
+          rv.update(h, dt);
+        }
+      };
+      frames(1);
+      chk(rv.avatar_skeleton("B").empty() && sg.getGraphics("avatar_B") != nullptr,
+          "without a block B is its box");
+      cvc::ariadne::humanoid_pose g1;
+      g1.tick = h.tick();
+      g1.pelvis = vec3{0.0, 0.0, 0.793}; // the Menagerie's G1 standing straight, joints at zero
+      g1.joints.assign(29, 0.0);
+      h.apply_humanoid_pose("B", g1); // as a snapshot's block reaches it (apply_pose_samples)
+      frames(1);
+      chk(rv.avatar_skeleton("B") == "g1", "B's block draws it as a G1");
+      chk(rv.avatar_skeleton("A").empty(), "A, with no block, stays a box");
+      bool all = true;
+      for (std::size_t i = 0; i < bones; ++i)
+        all = all && sg.getGraphics(room_view::bone_node_id("B", i)) != nullptr &&
+              sg.getGraphics(room_view::bone_node_id("B", i))->isVisible();
+      chk(all, "every box of B's skeleton is in the graph and shown");
+      chk(!sg.getGraphics("avatar_B")->isVisible() &&
+              !sg.getGraphics("avatar_B_visor")->isVisible(),
+          "its box and visor are hidden under it");
+      double head[3], foot[3];
+      chk(node_xyz(sg, room_view::bone_node_id("B", bones - 5), head) &&
+              near(head[0], 0.004, 2e-3) && near(head[1], 2.0, 2e-3) &&
+              near(head[2], 0.793 + 0.044 + 0.384, 2e-3),
+          "the head stands where the G1's is over B's feet");
+      chk(node_xyz(sg, room_view::bone_node_id("B", bones - 2), foot) && foot[2] > 0.0 &&
+              foot[2] < 0.08,
+          "a foot on the ground");
+      frames(300); // 2.5 s with no new block
+      chk(rv.avatar_skeleton("B").empty() &&
+              sg.getGraphics(room_view::bone_node_id("B", 0)) == nullptr &&
+              sg.getGraphics("avatar_B")->isVisible(),
+          "a stale block: B is its box again");
+    }
+    chk(sg.getGraphics(room_view::bone_node_id("B", 0)) == nullptr, "teardown removes it all");
+  }
+
+  // ── a humanoid whose archetype names a skin is drawn as that character ────
+  // B's archetype names a skin this host has (here by its path): one mesh carried by the G1's
+  // bodies stands in for its boxes, on B's feet. C's names one this host has not: its boxes, and a
+  // warning, once.
+  {
+    namespace fs = std::filesystem;
+    const cvc_test::TempPath dir("cvcgl_room_view_skin");
+    fs::create_directories(dir);
+    cvc::ariadne::humanoid_skin skin; // a triangle on the pelvis, bound standing at the origin
+    skin.vertices = {0.1f, 0.0f, 0.793f, -0.1f, 0.0f, 0.793f, 0.0f, 0.1f, 0.9f};
+    skin.faces = {0, 1, 2};
+    cvc::ariadne::humanoid_skin::bone pelvis;
+    pelvis.body = "pelvis";
+    pelvis.bind_position = vec3{0.0, 0.0, 0.793};
+    pelvis.vertices = {0, 1, 2};
+    pelvis.weights = {1.0f, 1.0f, 1.0f};
+    skin.bones.push_back(pelvis);
+    const fs::path file = dir / "tri.skn";
+    {
+      std::ofstream out(file, std::ios::binary);
+      out << cvc::ariadne::encode_skn(skin);
+    }
+    SceneGraph sg(app, "room_skin");
+    SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
+    holon h(holon_role::client);
+    body_state a0, b0, c0;
+    a0.position = vec3{2.0, 0.0, 0.0};
+    b0.position = vec3{0.0, 2.0, 0.0};
+    c0.position = vec3{0.0, -2.0, 0.0};
+    h.add_participant("A", /*local=*/true, a0);
+    h.add_participant("B", /*local=*/false, b0);
+    h.add_participant("C", /*local=*/false, c0);
+    cvc::ariadne::avatar_archetype person, dressed, missing;
+    dressed.id = "dressed";
+    dressed.skin = file.string();
+    missing.id = "missing";
+    missing.skin = (dir / "absent.skn").string();
+    h.set_archetypes({person, dressed, missing}, cvc::ariadne::section_stamp{1, 1, 0});
+    h.take_archetype("B", "dressed");
+    h.take_archetype("C", "missing");
+    const double dt = h.clock().fixed_dt();
+    {
+      room_view rv(view, app, "skin", "A", sg.getStatePrefix());
+      const auto frames = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+          h.advance(dt);
+          rv.update(h, dt);
+        }
+      };
+      frames(1);
+      cvc::ariadne::humanoid_pose g1;
+      g1.tick = h.tick();
+      g1.pelvis = vec3{0.0, 0.0, 0.793};
+      g1.joints.assign(29, 0.0);
+      h.apply_humanoid_pose("B", g1);
+      h.apply_humanoid_pose("C", g1);
+      frames(1);
+      chk(rv.avatar_skeleton("B") == "g1" && rv.avatar_skin("B") == file.string(),
+          "B's archetype's skin draws it");
+      const auto mesh = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(
+          sg.getGraphics(room_view::skin_node_id("B")));
+      chk(mesh && mesh->isVisible() && mesh->getGeometry() &&
+              mesh->getGeometry()->const_points().size() == 3,
+          "as one mesh of the skin's vertices, shown");
+      if (mesh && mesh->getGeometry() && !mesh->getGeometry()->const_points().empty()) {
+        const auto &p0 = mesh->getGeometry()->const_points()[0];
+        chk(near(p0[0], 0.1, 1e-5) && near(p0[1], 2.0, 1e-5) && near(p0[2], 0.793, 1e-5),
+            "standing on B's feet");
+      }
+      chk(sg.getGraphics(room_view::bone_node_id("B", 0)) &&
+              !sg.getGraphics(room_view::bone_node_id("B", 0))->isVisible() &&
+              !sg.getGraphics("avatar_B")->isVisible(),
+          "its boxes and its marker hidden under it");
+      chk(rv.avatar_skeleton("C") == "g1" && rv.avatar_skin("C").empty() &&
+              sg.getGraphics(room_view::skin_node_id("C")) == nullptr &&
+              sg.getGraphics(room_view::bone_node_id("C", 0))->isVisible(),
+          "C's skin is not on this host: its boxes");
+      std::vector<std::string> w = rv.take_warnings();
+      int said = 0;
+      for (const std::string &x : w)
+        said += x.find("absent.skn") != std::string::npos ? 1 : 0;
+      chk(said == 1, "and a warning says so");
+      frames(5);
+      w = rv.take_warnings();
+      said = 0;
+      for (const std::string &x : w)
+        said += x.find("absent.skn") != std::string::npos ? 1 : 0;
+      chk(said == 0, "once");
+      h.take_archetype("B", "person");
+      frames(1);
+      chk(rv.avatar_skin("B").empty() && sg.getGraphics(room_view::skin_node_id("B")) == nullptr &&
+              sg.getGraphics(room_view::bone_node_id("B", 0))->isVisible(),
+          "the room's person again: the boxes");
+    }
+    chk(sg.getGraphics(room_view::skin_node_id("B")) == nullptr, "teardown removes the skin");
   }
 
   // ── no marker for a peer whose pose is not known yet ──────────────────────
@@ -843,7 +1017,7 @@ int main() {
     if (!h.physics()) {
       printf("  SKIP  the relay's world drawn (no Jolt in this build)\n");
     } else {
-      const fs::path dir = fs::temp_directory_path() / "cvcgl_room_view_ow9e";
+      const cvc_test::TempPath dir("cvcgl_room_view_ow9e");
       fs::create_directories(dir);
       const fs::path doc = dir / "isle.ari";
       {

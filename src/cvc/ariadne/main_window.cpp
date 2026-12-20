@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,18 @@ bool parse_num(std::string_view s, float &out) {
   return true;
 }
 
+// A credential's name as the store takes one (cvc::net::CredentialStore::valid_name): 1-64 of
+// [A-Za-z0-9._-].
+bool credential_name(std::string_view s) {
+  if (s.empty() || s.size() > 64)
+    return false;
+  for (const char c : s)
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' ||
+          c == '_' || c == '-'))
+      return false;
+  return true;
+}
+
 bool parse_flag(std::string_view s, bool &out) {
   const int b = to_bool_int(std::string(s), -1);
   if (b < 0)
@@ -73,10 +86,10 @@ void bad(std::vector<std::string> *warns, std::string_view leaf, std::string_vie
 
 bool MainWindow::operator==(const MainWindow &o) const {
   return show == o.show && image_src == o.image_src && image_fit == o.image_fit &&
-         video_src == o.video_src && video_fit == o.video_fit && video_loop == o.video_loop &&
-         video_muted == o.video_muted && color == o.color && gradient_colors == o.gradient_colors &&
-         gradient_at == o.gradient_at && gradient_angle == o.gradient_angle &&
-         override == o.override;
+         image_auth == o.image_auth && video_src == o.video_src && video_fit == o.video_fit &&
+         video_auth == o.video_auth && video_loop == o.video_loop && video_muted == o.video_muted &&
+         color == o.color && gradient_colors == o.gradient_colors && gradient_at == o.gradient_at &&
+         gradient_angle == o.gradient_angle && override == o.override;
 }
 
 const char *main_window_show_name(MainWindowShow s) {
@@ -181,6 +194,15 @@ MainWindow main_window_from_leaves(const MainWindowLeafFn &get, std::vector<std:
   mw.video_src = get("video.src");
   if (const std::string s = get("video.fit"); !s.empty() && !parse_main_window_fit(s, mw.video_fit))
     bad(warns, "video.fit", s, "cover, contain, fill, tile or center");
+  for (const auto &[leaf, out] :
+       {std::pair<const char *, std::string *>{"image.auth", &mw.image_auth},
+        {"video.auth", &mw.video_auth}})
+    if (const std::string s = get(leaf); !s.empty()) {
+      if (credential_name(s))
+        *out = s;
+      else
+        bad(warns, leaf, s, "a credential's name (1 to 64 of A-Z, a-z, 0-9, '.', '_', '-')");
+    }
   if (const std::string s = get("video.loop"); !s.empty() && !parse_flag(s, mw.video_loop))
     bad(warns, "video.loop", s, "1 or 0");
   if (const std::string s = get("video.muted"); !s.empty() && !parse_flag(s, mw.video_muted))
@@ -230,8 +252,10 @@ std::vector<std::pair<std::string, std::string>> main_window_leaves(const MainWi
   out.emplace_back("override", main_window_override_name(mw.override));
   out.emplace_back("image.src", mw.image_src);
   out.emplace_back("image.fit", main_window_fit_name(mw.image_fit));
+  out.emplace_back("image.auth", mw.image_auth);
   out.emplace_back("video.src", mw.video_src);
   out.emplace_back("video.fit", main_window_fit_name(mw.video_fit));
+  out.emplace_back("video.auth", mw.video_auth);
   out.emplace_back("video.loop", mw.video_loop ? "1" : "0");
   out.emplace_back("video.muted", mw.video_muted ? "1" : "0");
   out.emplace_back("color", color_text(mw.color));
@@ -264,6 +288,86 @@ MainWindow read_main_window(cvc::app &app, const std::string &key,
 void write_main_window(cvc::app &app, const std::string &key, const MainWindow &mw) {
   for (const auto &[leaf, text] : main_window_leaves(mw))
     write<std::string>(app, key + "." + leaf, text);
+}
+
+namespace {
+
+// C:\... or C:/...: a path from a drive's root.
+bool drive_path(std::string_view s) {
+  return s.size() >= 3 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':' &&
+         (s[2] == '\\' || s[2] == '/');
+}
+
+int hex_digit(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+// A URI's path with its %XX escapes decoded; a '%' that starts no escape, and %00, stay as they
+// are.
+std::string percent_decoded(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '%' && i + 2 < s.size()) {
+      const int hi = hex_digit(s[i + 1]), lo = hex_digit(s[i + 2]);
+      if (hi >= 0 && lo >= 0 && (hi | lo) != 0) {
+        out += static_cast<char>(hi * 16 + lo);
+        i += 2;
+        continue;
+      }
+    }
+    out += s[i];
+  }
+  return out;
+}
+
+bool starts_with_nocase(std::string_view s, std::string_view prefix) {
+  if (s.size() < prefix.size())
+    return false;
+  for (std::size_t i = 0; i < prefix.size(); ++i)
+    if (std::tolower(static_cast<unsigned char>(s[i])) != prefix[i])
+      return false;
+  return true;
+}
+
+} // namespace
+
+std::string main_window_source(std::string_view typed) {
+  const auto trim = [](std::string_view s) {
+    const char *ws = " \t\r\n\v\f";
+    const std::size_t a = s.find_first_not_of(ws);
+    if (a == std::string_view::npos)
+      return std::string_view();
+    return s.substr(a, s.find_last_not_of(ws) - a + 1);
+  };
+  std::string_view s = trim(typed);
+  if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front())
+    s = trim(s.substr(1, s.size() - 2));
+  if (s.empty())
+    return std::string();
+  // A file URI (RFC 8089): file:///C:/..., file://localhost/..., file:/..., the path escaped.
+  if (starts_with_nocase(s, "file:")) {
+    std::string_view path = s.substr(5);
+    if (starts_with_nocase(path, "//localhost/"))
+      path.remove_prefix(11);
+    else if (path.substr(0, 2) == "//")
+      path.remove_prefix(2);
+    if (path.size() > 1 && path.front() == '/' && drive_path(path.substr(1)))
+      path.remove_prefix(1); // /C:/... is C:/...
+    if (!drive_path(path) && (path.empty() || path.front() != '/'))
+      return std::string(s); // file://wall.png: beside the document, as §5.11 has it
+    return "file://" + percent_decoded(path);
+  }
+  // A local path from a root: a drive's, a share's (\\host\share), or /.
+  if (drive_path(s) || s.substr(0, 2) == "\\\\" || s.front() == '/')
+    return "file://" + std::string(s);
+  return std::string(s);
 }
 
 GradientStops gradient_stops(const MainWindow &mw) {

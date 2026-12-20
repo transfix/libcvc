@@ -2326,6 +2326,85 @@ bool SceneWorld::deferred() const { return _impl->deferred; }
 
 bool SceneWorld::anchored() const { return _impl->follower.has_value(); }
 
+struct SceneWorld::saved_state::data {
+  WorldVehicles::saved_state vehicles;
+  std::vector<std::uint8_t> physics; // with no vehicles
+  std::uint64_t physics_tick = 0;
+  cvc::clock_follower follower{1, 0, 0};
+  double clock_offset = 0.0, field_time = 0.0;
+  ph::step_report last;
+};
+
+std::uint64_t SceneWorld::saved_state::clock_tick() const {
+  return d_ ? d_->follower.last_tick() : 0;
+}
+std::uint64_t SceneWorld::saved_state::physics_tick() const { return d_ ? d_->physics_tick : 0; }
+
+namespace {
+// Why `d`'s state can't be kept, or "".
+template <class Impl> std::string unkept(const Impl &d) {
+  if (!d.world)
+    return "it has no physics world";
+  if (!d.follower)
+    return "it is not anchored on a clock (follow() has not run)";
+  if (d.deferred)
+    return "it steps on a holon's worker";
+  if (!d.waters.empty())
+    return "its water steps on its own (its sea is not kept)";
+  if (d.wind_applied || !d.weathers.empty())
+    return "its wind and weather step on their own (they are not kept)";
+  if (d.vehicles && !d.vehicles->people().empty())
+    return "people's bodies are in it";
+  return {};
+}
+} // namespace
+
+SceneWorld::saved_state SceneWorld::save_state() const {
+  const impl &d = *_impl;
+  if (const std::string why = unkept(d); !why.empty())
+    throw std::runtime_error("SceneWorld::save_state: " + why);
+  auto x = std::make_shared<saved_state::data>();
+  if (d.vehicles)
+    x->vehicles = d.vehicles->save_state();
+  else
+    x->physics = d.world->save();
+  x->physics_tick = d.world->tick();
+  x->follower = *d.follower;
+  x->clock_offset = d.clock_offset;
+  x->field_time = d.world->field_time();
+  x->last = d.last;
+  saved_state s;
+  s.d_ = std::move(x);
+  return s;
+}
+
+void SceneWorld::restore_state(const saved_state &s) {
+  impl &d = *_impl;
+  if (!s.d_)
+    throw std::runtime_error("SceneWorld::restore_state: no saved state");
+  if (const std::string why = unkept(d); !why.empty())
+    throw std::runtime_error("SceneWorld::restore_state: " + why);
+  const saved_state::data &x = *s.d_;
+  if (static_cast<bool>(d.vehicles) != static_cast<bool>(x.vehicles))
+    throw std::runtime_error(std::string("SceneWorld::restore_state: the saved world ") +
+                             (x.vehicles ? "has" : "has no") + " vehicles, this one " +
+                             (d.vehicles ? "has" : "has none"));
+  if (d.follower->period() != x.follower.period() || d.follower->phase() != x.follower.phase())
+    throw std::runtime_error("SceneWorld::restore_state: the saved world follows its clock "
+                             "with another period or phase");
+  if (d.vehicles)
+    d.vehicles->restore_state(x.vehicles);
+  else
+    d.world->restore(x.physics);
+  d.world->set_field_time(x.field_time);
+  d.follower = x.follower;
+  d.clock_offset = x.clock_offset;
+  d.last = x.last;
+  d.followed_at = std::numeric_limits<double>::quiet_NaN();
+  d.telemetry_tick = std::numeric_limits<std::uint64_t>::max();
+  d.telemetry_period = std::numeric_limits<std::uint64_t>::max();
+}
+
 std::uint64_t SceneWorld::publish_due(std::vector<std::string> *warnings) {
   impl &d = *_impl;
   sync(warnings ? warnings : &d.warnings);

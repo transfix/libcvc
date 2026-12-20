@@ -101,7 +101,8 @@ public:
   // one.
   //
   // DIRECTIONAL — a sun, described the way you actually think about one:
-  // azimuth (compass bearing, 0 = +Y, growing towards +X) and elevation
+  // azimuth (seen from above the sun sits toward (sin a, -cos a): 0 toward -Y,
+  // shining toward +Y, 90 toward +X, growing counter-clockwise) and elevation
   // (degrees above the horizon). Returns an id for later edits.
   //
   // SHADOW COST, and why you may want a spot instead: VTK bakes a directional
@@ -210,7 +211,7 @@ public:
   // UNLIT shader path, so the declaration it references never appeared. With
   // normals present the program builds and the passes draw.
   // Shadow settings are ALSO cvc::state, at "<scene prefix>.shadows"
-  // (enabled/resolution/interval), so they are scriptable like everything
+  // (enabled/resolution/interval/supersample), so they are scriptable like everything
   // else; these setters and the state stay in sync in both directions.
   //
   // Enabling while already on keeps the installed passes. Passes taken down
@@ -287,21 +288,45 @@ public:
 
   // Spend the shadow maps on a sphere around (x, y, z) of `radius` world units instead of the
   // whole scene. VTK fits each light's map to everything there is, so over a city a 4096 map
-  // gives several metres a texel and a vehicle no shadow at all. Focused, each light's map is
-  // aimed from the light at the sphere and just covers it (a spot keeps its own position, a
-  // directional light looks along its direction at it); whatever lies between the light and the
-  // sphere still casts into it. Outside the map the scene is lit, unshadowed, and the shadows
-  // fade out over its last tenth so its edge never shows. A follow camera's subject is the usual
-  // focus: move it every frame, and the maps re-bake when it has moved a fiftieth of the radius.
+  // gives several metres a texel and a vehicle no shadow at all. Focused, each light's map covers
+  // the sphere: the light's view stays the one it has unfocused (a spot's from its position, a
+  // directional light's along its direction) and only its window narrows to the sphere, with
+  // whatever lies between the light and the sphere still casting into it. Outside the map the
+  // scene is lit, unshadowed, and the shadows fade out over its last tenth so its edge never
+  // shows. A follow camera's subject is the usual focus: move it every frame, and the maps
+  // re-bake when it has moved a fiftieth of the radius. The window moves over the scene in whole
+  // texels and takes its size from a fixed ladder (eight steps to a doubling, held a step down),
+  // so a moving focus moves no shadow; the map is up to a step or two wider than the sphere.
   // radius <= 0 is clearShadowFocus().
   void setShadowFocus(double x, double y, double z, double radius);
   void clearShadowFocus();
   bool shadowFocused() const { return m_shadowFocusRadius > 0.0; }
 
   // The shadow edges' softness: the radius, in shadow-map texels, of the disc the lookup filters
-  // over (16 taps; 0 = one hard tap). Default 2.
+  // over (16 taps, each blending the depth tests of the 2x2 texels around it, so the shade is
+  // continuous across an edge; 0 = one tap, an edge a texel wide). Default 2.
   void setShadowSoftness(double texels);
   double shadowSoftness() const { return m_shadowSoftness; }
+
+  // Supersampling over the shadowed picture, off by default: the chain this scene installs on its
+  // renderer draws the picture sqrt(5) times as wide and tall and filters it down (VTK's
+  // vtkSSAAPass around its camera pass), so edges, a shadow's included, no longer step a whole
+  // pixel at a time as the view moves. It shades five times the pixels: a 960 x 600 frame of a
+  // city took about 40% longer on Mesa llvmpipe. It needs shadows on, and the chains
+  // makeShadowPasses and makeShadowReceiverPass make for other renderers do not have it.
+  // Takes effect immediately: the chain, its baker and its maps are kept. The window's depth
+  // buffer is not written under it (VTK 9.5's pass copies colour only). CVCGL_SSAA in the
+  // environment, where set, overrides the setting (1 on, 0 off) for a host that cannot reach it.
+  //
+  // Why a pass: under a pass of its own (the shadow chain) a renderer skips its UseFXAA switch
+  // (VTK runs it only without one). Window multisampling (SetMultiSamples; VTK asks for 8)
+  // anti-aliases only where geometry covers part of a pixel and shades each pixel once, so it
+  // leaves a shadow's edge as it is; supersampling shades every sample. And in cvcdbg's demo3 on
+  // offscreen Mesa EGL, multisampling did not change the frames and vtkOpenGLFXAAPass around this
+  // chain rendered them black (both measured there; neither happens in a SceneRenderer's window,
+  // which is multisampled by default).
+  void setShadowSupersampling(bool on);
+  bool shadowSupersampling() const { return m_shadowSupersample; }
 
   // Shadows in a second renderer that draws this scene's props (a mirror viewport, from its own
   // camera): a pass chain that RECEIVES the maps this scene's renderer bakes and bakes none of its
@@ -587,6 +612,7 @@ private:
   vtkSmartPointer<vtkRenderPass>
   buildShadowPasses(vtkSmartPointer<vtkShadowMapBakerPass> &bakerOut) const;
   void removeShadowPasses();  // free its GL objects, then take it off m_renderer
+  void applyShadowSupersampling(); // put it around the installed chain, or take it off, in place
   std::unique_ptr<cvc::gl::ShadowSettings> m_shadowSettings;
   bool m_applyingShadowState = false; // re-entry guard: state -> setter -> state
   int m_lightBatchDepth = 0;          // >0 defers applyLights()
@@ -597,6 +623,7 @@ private:
   int m_shadowInterval = 1;                             // re-bake every N frames
   int m_shadowResolution = 1024;                        // shadow-map pixels per side
   bool m_shadowStaticCache = true;                      // setShadowStaticCache
+  bool m_shadowSupersample = false;                     // setShadowSupersampling
 
   // setShadowFocus (a radius of 0: the whole scene) and setShadowSoftness (texels).
   double m_shadowFocus[3] = {0.0, 0.0, 0.0};

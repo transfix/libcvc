@@ -205,8 +205,9 @@ std::optional<std::size_t> ref_index(const std::string &ref, std::size_t size) {
 // A decoded dict with exactly the shape of a built-in exception class dict is that class
 // (builtin_class_of_copy). The writer writes the shared, read-only dict as data and its init
 // native decodes as nil, so a restored exception's class would otherwise be a copy: still caught
-// by its chain of names, but not read-only, and refused by state-data-set as an object instance
-// (S0.1, S0.2). A dict's __super__ is decoded, and relinked, before the dict is done.
+// by its chain of names, but not read-only, and stored by state-data-set by its names as a user
+// class's instance, and refused by spawn-isolated (S0.1, S0.2, DI-3). A dict's __super__ is
+// decoded, and relinked, before the dict is done.
 void relink_builtin_class(value_t &v) {
   if (const auto *d = std::get_if<dict_ptr>(&v.v); d && *d)
     if (dict_ptr cls = builtin_class_of_copy(**d))
@@ -1097,6 +1098,8 @@ std::string phase_to_string(eval_phase p) {
     return "and_next";
   case eval_phase::or_next:
     return "or_next";
+  case eval_phase::set_outer_value:
+    return "set_outer_value";
   }
   return "init";
 }
@@ -1154,6 +1157,8 @@ eval_phase string_to_phase(const std::string &s) {
     return eval_phase::and_next;
   if (s == "or_next")
     return eval_phase::or_next;
+  if (s == "set_outer_value")
+    return eval_phase::set_outer_value;
   return eval_phase::init;
 }
 
@@ -1361,6 +1366,8 @@ void encode_state_impl(value_writer &w, cvc::state &node, const evaluator_state 
     r("source").value(es.reading->source());
     r("max_depth").value(std::to_string(es.reading->options().max_depth));
     r("step_tokens").value(std::to_string(es.reading->options().step_tokens));
+    if (es.reading->options().dialect == text_dialect::clew) // absent: s-expressions
+      r("dialect").value("clew");
   }
 
   // Deep-data slicing (data.step_nodes). Work in flight is not kept: after a restore the waiting
@@ -1446,6 +1453,8 @@ evaluator_state decode_state_impl(part_reader &p, cvc::state &node) {
     opts.step_tokens = size_of("step_tokens", 1); // a reading state always has a positive slice
     if (opts.step_tokens == 0)
       opts.step_tokens = 1;
+    if (has_child(r, "dialect") && r("dialect").value() == "clew")
+      opts.dialect = text_dialect::clew;
     es.reading = std::make_shared<script_reader>(r("source").value(), opts);
   }
 

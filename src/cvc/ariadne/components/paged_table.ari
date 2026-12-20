@@ -49,6 +49,10 @@
 # A column sorts by its sort: key in each row's dict, so a row may carry a field to sort by beside
 # the text it shows (size: the bytes, size_text: "4 KB").
 #
+# A table with fill: true takes the rest of its window, and writes how many rows fit it to
+# tree.<id>.fit (0 in a window that fits its content). Its page can follow that: the document's
+# on_tick, or the table's on:, calls (table-fit "builds" (state-get "tree.builds_table.fit") 10).
+#
 # Rows a server sorts and pages, such as a search: the document asks for the page at T.offset
 # sorted by T.sort, writes T.count and T.total from the reply, and keeps the pages it fetched in a
 # page cache, so paging back, or a sort seen before, needs no request:
@@ -70,6 +74,12 @@
 #   (table-resort T)          the first page, shown if T has its rows: a header's on:
 #   (table-turn T DIR)        a page back (DIR -1) or on (1), within the rows, shown if T has its
 #                             rows: the pager's buttons
+#   (table-fit T FIT DEFAULT)  T's page is FIT rows, those that fit a table that fills its window
+#                             (fill: true; FIT is its tree.<id>.fit), or DEFAULT where FIT is 0
+#                             or unset (a window that fits its content). Sets T.page_size and
+#                             shows the page again if T has its rows, when that changes; returns
+#                             whether it did, for a server table to ask for the page again (its
+#                             cache keys want the page size in them then)
 #   (table-sort-key S), (table-sort-desc S)   "size" and #t for "-size"; "" and #f for ""
 #   (table-sort-rows ROWS S)  ROWS in S's order: collections.sort-by's, stable and natural (numbers
 #                             by value, "1.9" before "1.10", nil first ascending and last
@@ -190,6 +200,16 @@ functions: |
     (state-set (str-concat table ".offset") off)
     (if (= (state-get (str-concat table ".held")) "1") (table-show table))
     off)
+
+  (defun table-fit (table fit default)
+    (set want default)
+    (if (not (is-null fit)) (if (!= fit "") (if (> (int fit) 0) (set want (int fit)))))
+    (if (= (table-int (str-concat table ".page_size") 0) want)
+        #f
+        (begin
+          (state-set (str-concat table ".page_size") want)
+          (if (= (state-get (str-concat table ".held")) "1") (table-show table))
+          #t)))
 
   ;; ── The page cache ──
   ;;

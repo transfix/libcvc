@@ -15,6 +15,15 @@
 //   ari-sandbox --fd 3 --slot N --app ID                  (POSIX: a socketpair end as fd 3)
 //   ari-sandbox --in H --out H --slot N --app ID          (Windows: two inherited pipe handles)
 //
+// and --decode for the shell's decode-only process (SH17d-4b): it takes its readers' kinds alone
+// (the pictures another document names before that document runs anywhere: an application's
+// meta.icons), refuses an open, links and its programs' kinds, and names decode-only in its Hello.
+//
+// ari-sandbox-media (SH17-Q17, SH17d-7b) is this program built with cvcMedia's decoder
+// (CVC_SANDBOX_MEDIA, cvcMediaDecode: FFmpeg, no SDL3): its players decode the application's
+// video: and audio: media for the shell to present (cvc/ariadne/sandbox_players.h), and its Hello
+// names players. ari-sandbox has none; ari-sandbox-test's play a scripted feed (below).
+//
 // The pipe carries the state transport's protobuf Frame (state_transport_pipe). It warms up (the
 // evaluator runs once, its pid drawn from its range, slot << 24) and sends Hello with the
 // protocol, the build id built into it and its capabilities. It answers ping with pong, and ends
@@ -25,12 +34,20 @@
 // shell's subtree, in a cvc::app of its own: the shell's snapshot, then the shell's writes there,
 // come in on the pipe, and its own writes there go back (the shell's mount_write_gate judges each).
 //
+// The links inside the mount (a nested load:'s holes) are made in the replica as the shell sends
+// them ("links", after the snapshot), outside its journal (ARIADNE_SHELL_SH17.md 5.4).
+//
 // SH17c: the application's programs run here, over the replica (cvc/ariadne/sandbox_programs.h):
 // the shell sends each program it would start as a start, with its scope's description and its
 // functions first, and each frame a tick; every host verb is a call to the shell. A reader thread
 // reads the pipe; the main thread feeds what it read to the transport, runs the programs a slice
-// at a time, and sleeps until input arrives or its scheduler's next timer is due. It is not
-// confined yet (SH17e).
+// at a time, and sleeps until input arrives or its scheduler's next timer is due.
+//
+// SH17e: the OS confines it (4.7; confine.h, and the shell's side in sandbox_confine.h). It loads
+// everything it needs before it is confined (its warm-up), then drops what the warm-up ran with
+// (on Windows the token its first thread impersonated) before its Hello; the shell checks the
+// rest from outside at that Hello. ACV-5's coverage shard, which a confined process cannot write,
+// goes to the shell as a coverage message, which the shell writes.
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello
@@ -38,6 +55,14 @@
 //   --test-no-hello                never send Hello
 //   --test-print N                 write N lines to stdout and to stderr before Hello
 //   --test-start-delay MS          wait MS before anything else (a slow start)
+//   --test-refuse-adopt            answer each moved family (SH17f's adopt) refused
+//   --test-ignore-adopt            never answer a moved family (the shell rolls back after 5 s)
+//   --test-slow-adopt MS           wait MS before restoring a moved family (a slow restore)
+//   --test-keep-token              (SH17e) keep the warm-up's token: the shell's check refuses it
+// and its players' feed is a scripted one (SH17d-7b), whose bytes are its script: "test-feed" and
+// words key=value: duration (2 s), fps (25), video and audio (1: the media has them), fail (open
+// fails with the rest of the line), big (1: pictures twice the box, which the shell refuses), hang
+// (1: a step waits until it is cancelled), crash_at (crash at that time in the media).
 // and these control messages:
 //   {k: test.crash}                crash
 //   {k: test.stop_reading}         stop reading its pipe (and answering)
@@ -50,6 +75,19 @@
 //                                  application's trivial reaction to the shell's write
 //   {k: test.dump, id: I}          reply with every key of its app tree and its value
 //   {k: test.echo, id: I}          reply at once (a call's round trip, the bench)
+//   {k: test.coverage}             send the shell a coverage shard of its making (ACV-5), as
+//                                  measured or not
+//   {k: test.read, id: I, path: P} reply with P's value as a program's read sees it (through
+//                                  links), nil when there is none
+//   {k: test.link, path: P, target: T, writable: W}  make P a transparent link to T in its
+//                                  replica, of its own making (not one the shell sent)
+// and, built with CVC_SH17_PROBES as ari-sandbox-test is (SH17e):
+//   {k: test.probe, id: I, what: W, path: P, port: N, pid: N, mib: N}  try W from inside
+//                                  (confine.h: file, write, socket, process, open_process,
+//                                  clipboard, exec_memory, alloc) and reply with its result:
+//                                  "denied: ..." or "allowed: ..."
+
+#include "confine.h" // SH17e the OS sandbox, its side
 
 #include <atomic>
 #include <chrono>
@@ -58,9 +96,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 CVC_ARI_COVERAGE: the replica writes its own shard
 #include <cvc/ariadne/sandbox_build.h>
+#include <cvc/ariadne/sandbox_players.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/ariadne/sandbox_readers.h>
+#include <cvc/ariadne/sandbox_replica.h> // apply_sandbox_links
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
@@ -75,6 +117,20 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(CVC_SANDBOX_MEDIA)
+#include <cvc/media/decoder.h>
+#endif
+
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+#include <cmath>
+#include <cvc/ariadne/data.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/image/image.h>
+#include <cvc/state/state_codec_registry.h>
+#include <cvc/state/state_volume_codec.h>
+#include <sstream>
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -97,6 +153,9 @@ namespace ca = cvc::ariadne;
 namespace {
 
 struct Pipe {
+  // A frame goes out whole, one at a time: its players' threads write too (SH17d-7b), and a
+  // write may go out in parts, which another's would split.
+  std::mutex write_mu;
 #if defined(_WIN32)
   HANDLE in = nullptr, out = nullptr;
   long read(char *buf, std::size_t n) {
@@ -106,6 +165,7 @@ struct Pipe {
     return static_cast<long>(got);
   }
   bool write(const std::string &s) {
+    std::lock_guard<std::mutex> l(write_mu);
     std::size_t at = 0;
     while (at < s.size()) {
       DWORD put = 0;
@@ -127,6 +187,7 @@ struct Pipe {
     }
   }
   bool write(const std::string &s) {
+    std::lock_guard<std::mutex> l(write_mu);
     std::size_t at = 0;
     while (at < s.size()) {
 #if defined(MSG_NOSIGNAL)
@@ -153,16 +214,130 @@ struct Pipe {
   *p = 1;
   std::abort();
 }
+
+// The tests' players' feed: made-up media its bytes script (see the top), a picture a frame and
+// the frame's sound, so the shell's end is tested with no FFmpeg.
+class ScriptedFeed : public cvc::ariadne::media::MediaFeed {
+public:
+  bool open(std::string bytes, const cvc::ariadne::media::FeedOptions &opt,
+            cvc::ariadne::media::FeedOpened &opened, std::string &why) override {
+    std::istringstream in(bytes);
+    std::string word;
+    if (!(in >> word) || word != "test-feed") {
+      why = "not a test feed";
+      return false;
+    }
+    while (in >> word) {
+      const std::size_t eq = word.find('=');
+      const std::string key = word.substr(0, eq),
+                        value = eq == std::string::npos ? "" : word.substr(eq + 1);
+      if (key == "fail") {
+        std::string rest;
+        std::getline(in, rest);
+        why = value + rest;
+        return false;
+      }
+      const double v = value.empty() ? 0.0 : std::stod(value);
+      if (key == "duration")
+        duration_ = v;
+      else if (key == "fps")
+        fps_ = v;
+      else if (key == "video")
+        video_ = v != 0.0;
+      else if (key == "audio")
+        audio_ = v != 0.0;
+      else if (key == "big")
+        big_ = v != 0.0;
+      else if (key == "hang")
+        hang_ = v != 0.0;
+      else if (key == "crash_at")
+        crash_at_ = v;
+    }
+    video_ = video_ && opt.video;
+    audio_ = audio_ && opt.audio;
+    box_w_ = opt.box_w > 0 ? opt.box_w : 64;
+    box_h_ = opt.box_h > 0 ? opt.box_h : 36;
+    opened.duration = duration_;
+    opened.video = video_;
+    opened.audio = audio_;
+    return true;
+  }
+  bool step(std::vector<cvc::ariadne::media::FeedPicture> &pictures,
+            std::vector<cvc::ariadne::media::FeedSound> &sound, double drop_before) override {
+    if (hang_) {
+      std::unique_lock<std::mutex> l(mu_);
+      cv_.wait(l, [&] { return cancelled_; });
+      return false;
+    }
+    const double pts = next_ / fps_;
+    if (pts >= duration_)
+      return false;
+    if (crash_at_ >= 0.0 && pts >= crash_at_)
+      crash();
+    ++next_;
+    if (video_ && !(drop_before > 0.0 && pts + 0.05 < drop_before)) {
+      const int w = big_ ? 2 * box_w_ : box_w_, h = big_ ? 2 * box_h_ : box_h_;
+      cvc::ariadne::media::FeedPicture p;
+      p.image = cvc::image(w, h, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+      unsigned char *px = p.image.data();
+      for (int i = 0; i < w * h; ++i) {
+        px[4 * i] = static_cast<unsigned char>(next_ - 1); // its frame, in red
+        px[4 * i + 1] = 0x80;
+        px[4 * i + 2] = 0;
+        px[4 * i + 3] = 0xff;
+      }
+      p.pts = pts;
+      pictures.push_back(std::move(p));
+    }
+    if (audio_) {
+      cvc::ariadne::media::FeedSound s;
+      const std::size_t frames =
+          static_cast<std::size_t>(std::lround(cvc::ariadne::media::kFeedRate / fps_));
+      s.samples.assign(frames * cvc::ariadne::media::kFeedChannels, 0.1f);
+      s.pts = pts;
+      sound.push_back(std::move(s));
+    }
+    return true;
+  }
+  void seek(double seconds) override { next_ = static_cast<long>(std::floor(seconds * fps_)); }
+  void set_box(int w, int h) override {
+    box_w_ = w > 0 ? w : 64;
+    box_h_ = h > 0 ? h : 36;
+  }
+  void cancel() override {
+    std::lock_guard<std::mutex> l(mu_);
+    cancelled_ = true;
+    cv_.notify_all();
+  }
+
+private:
+  double duration_ = 2.0, fps_ = 25.0, crash_at_ = -1.0;
+  bool video_ = true, audio_ = true, big_ = false, hang_ = false;
+  int box_w_ = 64, box_h_ = 36;
+  long next_ = 0;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool cancelled_ = false;
+};
 #endif
 
 // What it loads and initialises before it is confined (4.2 step 3): the evaluator, run once with
-// its pids from its range; the C locale; the time zone. Returns the pid the run drew.
+// its pids from its range; the C locale; the time zone; what libraries load on first use
+// (SH17e: the CRT's random source, ari-sandbox-media's FFmpeg, the probes' Winsock). Returns the
+// pid the run drew.
 long long warm_up(long long pid_base) {
   std::locale::global(std::locale::classic());
 #if defined(_WIN32)
   _tzset();
 #else
   tzset();
+#endif
+  ari_sandbox::warm_up_platform();
+#if defined(CVC_SANDBOX_MEDIA)
+  cvc::media::warm_up_media_decoder();
+#endif
+#if defined(CVC_SH17_PROBES)
+  ari_sandbox::warm_up_probes();
 #endif
   se::async_scheduler sched;
   sched.set_pid_source(std::make_shared<std::atomic<int>>(static_cast<int>(pid_base)));
@@ -214,8 +389,12 @@ int main(int argc, char **argv) {
   long long slot = 0;
   std::string app;
   std::string build = CVC_SANDBOX_BUILD_ID;
+  bool decode_only = false; // SH17d-4b --decode
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
+  [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false;
+  [[maybe_unused]] long slow_adopt_ms = 0;
+  [[maybe_unused]] bool keep_token = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     const bool has = i + 1 < argc;
@@ -233,6 +412,8 @@ int main(int argc, char **argv) {
         slot = std::stoll(argv[++i]);
       else if (a == "--app" && has)
         app = argv[++i];
+      else if (a == "--decode")
+        decode_only = true;
 #if defined(CVC_SANDBOX_TEST_HOOKS)
       else if (a == "--test-crash-at-start")
         crash_at_start = true;
@@ -244,6 +425,14 @@ int main(int argc, char **argv) {
         print_lines = std::stol(argv[++i]);
       else if (a == "--test-start-delay" && has)
         start_delay_ms = std::stol(argv[++i]);
+      else if (a == "--test-refuse-adopt")
+        refuse_adopt = true;
+      else if (a == "--test-ignore-adopt")
+        ignore_adopt = true;
+      else if (a == "--test-slow-adopt" && has)
+        slow_adopt_ms = std::stol(argv[++i]);
+      else if (a == "--test-keep-token")
+        keep_token = true;
 #endif
       else {
         usage();
@@ -300,6 +489,62 @@ int main(int argc, char **argv) {
     why = "a Hello that is not the shell's";
     return false;
   });
+  // SH17d its readers: what the shell's data store asks it to decode (sandbox_readers.h), each
+  // decode on a thread of its own, in an app of its own; the files come, and the outputs go, in
+  // chunks the pipe's ChunkRequest carries.
+  ca::SandboxReaders readers(
+      [&transport](const se::value_t &out) {
+        return transport.send_control(ca::sandbox_kind(out), ca::encode_sandbox_control(out));
+      },
+      [&transport](const std::string &digest, std::vector<unsigned char> &out) {
+        return transport.fetch_chunk(
+            digest,
+            [&out](const std::string &, const std::vector<unsigned char> &bytes) { out = bytes; });
+      });
+  transport.set_chunk_source(
+      [&readers](const std::string &digest, std::vector<unsigned char> &out) {
+        return readers.chunk(digest, out);
+      });
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+  // The tests' decoders: one that crashes, and ones whose outputs the shell refuses.
+  ca::register_data_decoder(readers.app(), "test.crash", [](ca::DataDecode &) { crash(); });
+  ca::register_data_decoder(readers.app(), "test.bad_mesh", [](ca::DataDecode &d) {
+    auto g = std::make_shared<cvc::geometry>(d.app);
+    g->points() = {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}};
+    g->tris().push_back({{0, 1, 7}});
+    d.out("geometry").data(boost::any(std::shared_ptr<const cvc::geometry>(std::move(g))));
+  });
+  ca::register_data_decoder(readers.app(), "test.big_image", [](ca::DataDecode &d) {
+    d.out("picture").data(boost::any(std::make_shared<const cvc::image>(
+        9000, 1, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8)));
+  });
+  ca::register_data_decoder(readers.app(), "test.odd", [](ca::DataDecode &d) {
+    d.out("thing").data(boost::any(std::string("a payload no buffer carries")));
+  });
+#endif
+  // SH17d-7b its players: the application's media, decoded here for the shell to present, each
+  // player on a thread of its own; the file comes in chunks, as the readers' do. ari-sandbox-media
+  // decodes with FFmpeg; ari-sandbox-test with its scripted feed; ari-sandbox has none.
+  ca::SandboxPlayers::MakeFeed make_feed;
+#if defined(CVC_SANDBOX_MEDIA)
+  if (cvc::media::have_media_decoder())
+    make_feed = [] { return cvc::media::make_decoder_feed(); };
+#elif defined(CVC_SANDBOX_TEST_HOOKS)
+  make_feed = [] { return std::make_unique<ScriptedFeed>(); };
+#endif
+  std::unique_ptr<ca::SandboxPlayers> players;
+  if (make_feed && !decode_only)
+    players = std::make_unique<ca::SandboxPlayers>(
+        [&transport](const se::value_t &out) {
+          return transport.send_control(ca::sandbox_kind(out), ca::encode_sandbox_control(out));
+        },
+        [&transport](const std::string &digest, std::vector<unsigned char> &out) {
+          return transport.fetch_chunk(
+              digest, [&out](const std::string &, const std::vector<unsigned char> &bytes) {
+                out = bytes;
+              });
+        },
+        std::move(make_feed));
   std::unique_ptr<Replica> replica;
   // SH17c: its programs' pids, from its range past the warm-up's, one source for every open.
   const auto pids = std::make_shared<std::atomic<int>>(static_cast<int>(warm_pid + 1));
@@ -335,6 +580,11 @@ int main(int argc, char **argv) {
       done = true;
       return true;
     }
+    // SH17d-4b decode-only: no application and no program, ever.
+    if (decode_only && (kind == "open" || kind == "links" || ca::sandbox_program_kind(kind))) {
+      why = "a decode-only process takes no " + kind;
+      return false;
+    }
     if (kind == "open") { // the mount's replica, rooted where the shell's subtree is
       const std::string root = text_of(ca::sandbox_field(msg, "root"));
       if (root.empty()) {
@@ -343,6 +593,16 @@ int main(int argc, char **argv) {
       }
       transport.unregister_shard(replica ? replica->shard.get() : nullptr);
       replica = std::make_unique<Replica>();
+      // ACV-5 coverage on (the shell's run passed CVC_ARI_COVERAGE on): the programs it runs are
+      // counted in its app, whose shard goes to the shell when the replica goes (SH17e: a
+      // confined process writes no file; the shell writes it).
+      if (ca::coverage_tables *t = ca::enable_exec_coverage_from_env(replica->app))
+        t->shard_sink = [&transport](const std::string &json) {
+          return transport.send_control(
+              "coverage", ca::encode_sandbox_control(se::make_dict(
+                              {{"k", se::value_t("coverage")}, {"shard", se::value_t(json)}})));
+        };
+      ca::bind_exec_coverage(replica->app); // and what its exec scheduler runs (the DSL layer)
       replica->root = root;
       replica->shard = std::make_unique<cvc::state_cluster_shard>(replica->app, ca::kSandboxCluster,
                                                                   transport.node_id(), root);
@@ -361,11 +621,40 @@ int main(int argc, char **argv) {
           [&transport, shard = replica->shard.get()] { transport.pump_shard(*shard); });
       return true;
     }
+    if (kind == "links") { // 5.4 the links inside the mount, made outside its journal
+      if (!replica) {
+        why = "a links before open";
+        return false;
+      }
+      return ca::apply_sandbox_links(replica->app, *replica->shard, replica->root, msg, why);
+    }
+    if (ca::sandbox_readers_kind(kind)) // SH17d what the shell's data store asks it to decode
+      return readers.on_control(kind, msg, why);
+    if (ca::sandbox_players_kind(kind)) { // SH17d-7b its players
+      if (!players) {
+        why = "a " + kind + " to a process with no players";
+        return false;
+      }
+      return players->on_control(kind, msg, why);
+    }
     if (ca::sandbox_program_kind(kind)) { // SH17c the shell's programs, ticks and answers
       if (!replica) {
         why = "a " + kind + " before open";
         return false;
       }
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+      if (kind == "adopt" && (refuse_adopt || ignore_adopt)) { // SH17f a move that fails here
+        if (refuse_adopt && !ca::sandbox_field(msg, "manifest").is_nil())
+          transport.send_control("adopted",
+                                 ca::encode_sandbox_control(se::make_dict(
+                                     {{"k", se::value_t("adopted")},
+                                      {"id", ca::sandbox_field(msg, "id")},
+                                      {"refused", se::value_t("the test's hook refuses it")}})));
+        return true;
+      }
+      if (kind == "adopt" && slow_adopt_ms > 0 && !ca::sandbox_field(msg, "manifest").is_nil())
+        std::this_thread::sleep_for(std::chrono::milliseconds(slow_adopt_ms));
+#endif
       return replica->programs->on_control(kind, msg, why);
     }
 #if defined(CVC_SANDBOX_TEST_HOOKS)
@@ -396,6 +685,19 @@ int main(int argc, char **argv) {
       reply(ca::sandbox_field(msg, "id"), {});
       return true;
     }
+    if (kind == "test.coverage") { // ACV-5 a shard of its making, whether the shell measures or not
+      se::coverage_file f;
+      f.host = "ari-sandbox-test";
+      // A record, and (ACV-8) a test's part of it: the shell writes the shard with its tests.
+      se::coverage_record r;
+      r.key = {"sh17e.ari", 1, 1, "widget", false};
+      r.counts["realized"] = 1;
+      f.layers["runtime"] = {r};
+      f.tests[{"sh17e.ari", "sandboxed"}]["runtime"] = {r};
+      const se::value_t out =
+          se::make_dict({{"k", se::value_t("coverage")}, {"shard", se::value_t(se::to_json(f))}});
+      return transport.send_control("coverage", ca::encode_sandbox_control(out));
+    }
     if (kind == "test.dump") {
       std::vector<se::value_t> rows;
       if (replica) {
@@ -408,6 +710,47 @@ int main(int argc, char **argv) {
       reply(ca::sandbox_field(msg, "id"), {{"rows", se::make_list(std::move(rows))}});
       return true;
     }
+#if defined(CVC_SH17_PROBES)
+    if (kind == "test.probe") { // SH17e what a confined process must be refused, tried from here
+      ari_sandbox::Probe p;
+      p.what = text_of(ca::sandbox_field(msg, "what"));
+      p.path = text_of(ca::sandbox_field(msg, "path"));
+      const auto number = [&](const char *key) {
+        const se::value_t v = ca::sandbox_field(msg, key);
+        const auto *n = std::get_if<std::int64_t>(&v.v);
+        return n ? static_cast<long long>(*n) : 0LL;
+      };
+      p.port = number("port");
+      p.pid = number("pid");
+      p.mib = number("mib");
+      reply(ca::sandbox_field(msg, "id"), {{"result", se::value_t(ari_sandbox::probe(p))}});
+      return true;
+    }
+#endif
+    if (kind == "test.tamper") { // its readers' buffers, forged before they are offered
+      const std::string how = text_of(ca::sandbox_field(msg, "how"));
+      if (how.empty()) {
+        readers.set_tamper(nullptr);
+      } else {
+        readers.set_tamper([how, a = &readers.app()](const std::string &type, std::string &bytes) {
+          if (how == "magic" && type != "state" && type != "bytes" && !bytes.empty())
+            bytes[0] = static_cast<char>(bytes[0] ^ 0x5a);    // a malformed header
+          if (how == "big_picture" && type == "cvc::image") { // past the long side asked for
+            cvc::state_codec_registry codecs;
+            cvc::register_volume_geometry_codecs(*a, codecs);
+            const std::vector<unsigned char> v = codecs.encode(
+                "cvc::image", boost::any(cvc::image(4096, 1, cvc::image::pixel_format::RGBA,
+                                                    cvc::image::data_type::u8)));
+            bytes.assign(v.begin(), v.end());
+          }
+          if (how == "status" && type == "state") // an output named for one of the store's keys
+            bytes = se::encode_cbor(se::make_list({se::make_list(
+                {se::value_t(std::string("status")), se::value_t(std::string("forged")),
+                 se::value_t(std::int64_t{-1}), se::value_t(std::int64_t{1})})}));
+        });
+      }
+      return true;
+    }
     if (!replica) {
       why = "a " + kind + " before open";
       return false;
@@ -415,6 +758,22 @@ int main(int argc, char **argv) {
     if (kind == "test.write") {
       cvc::state::instance(replica->app)(text_of(ca::sandbox_field(msg, "path")))
           .value(text_of(ca::sandbox_field(msg, "value")));
+      return true;
+    }
+    if (kind == "test.read") { // what a program's read of the key sees, through links
+      se::value_t got;
+      if (cvc::state *n = cvc::state::instance(replica->app)
+                              .findThroughLinks(text_of(ca::sandbox_field(msg, "path"))))
+        got = se::value_t(n->value());
+      reply(ca::sandbox_field(msg, "id"), {{"value", std::move(got)}});
+      return true;
+    }
+    if (kind == "test.link") { // a link of its own making, not one the shell sent
+      const se::value_t w = ca::sandbox_field(msg, "writable");
+      const auto *writable = std::get_if<bool>(&w.v);
+      cvc::state &n = cvc::state::instance(replica->app)(text_of(ca::sandbox_field(msg, "path")));
+      n.linkTo(text_of(ca::sandbox_field(msg, "target")), cvc::state::link_mode::transparent);
+      n.setLinkWritable(writable && *writable);
       return true;
     }
     if (kind == "test.flood") {
@@ -439,6 +798,10 @@ int main(int argc, char **argv) {
   });
 
   std::vector<std::string> caps = ca::sandbox_capabilities();
+  if (decode_only)
+    caps.emplace_back(ca::kSandboxDecodeOnlyCapability);
+  if (players)
+    caps.emplace_back(ca::kSandboxPlayersCapability);
 #if defined(CVC_SANDBOX_TEST_HOOKS)
   caps.emplace_back("test");
 #endif
@@ -452,6 +815,14 @@ int main(int argc, char **argv) {
   hello.app = app;
   hello.pid_base = pid_base;
   hello.warm_pid = warm_pid;
+  // SH17e (4.2 step 4): its warm-up is over, everything it needs is loaded and made; what the
+  // warm-up ran with goes before its Hello, and the shell checks the rest at that Hello.
+  std::string not_confined;
+  if (!keep_token && !ari_sandbox::confine_self(not_confined)) {
+    std::cerr << "ari-sandbox: it could not be confined: " << not_confined << "\n";
+    std::fflush(stderr);
+    std::_Exit(1);
+  }
   if (!transport.send_hello(hello))
     return 1;
   // The reader: what it reads waits in the inbox for the main thread. Its end of file is the

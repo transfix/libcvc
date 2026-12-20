@@ -2,6 +2,7 @@
 // stream_view uses, and the terminal widget registered on an FtxuiBackend. Frames are published by
 // hand (publish_external), so every case is deterministic; no producer thread, no GL.
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cvc/ariadne/ariadne.h>
@@ -17,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -90,6 +92,31 @@ TEST(AriadneStreamView, PullsOnlyFramesNewerThanTheLastDrawn) {
   s->close();
 }
 
+// How long since a view's last new frame: what shows a peer's camera as paused.
+TEST(AriadneStreamView, KnowsHowLongSinceItsLastNewFrame) {
+  cvc::app app;
+  auto a = open_video(app, "a"), b = open_video(app, "b");
+  sx::stream_view_puller puller(app);
+  cvc::image img;
+  EXPECT_LT(puller.since_frame_s("view"), 0.0); // no such view
+  EXPECT_FALSE(puller.pull("view", a->token(), img));
+  EXPECT_LT(puller.since_frame_s("view"), 0.0); // bound, no frame yet
+  publish(*a, 10, 0, 0);
+  ASSERT_TRUE(puller.pull("view", a->token(), img));
+  const double fresh = puller.since_frame_s("view");
+  EXPECT_GE(fresh, 0.0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_FALSE(puller.pull("view", a->token(), img)); // the same frame: not new
+  EXPECT_GE(puller.since_frame_s("view"), fresh + 0.025);
+  publish(*a, 20, 0, 0);
+  ASSERT_TRUE(puller.pull("view", a->token(), img));
+  EXPECT_LT(puller.since_frame_s("view"), 0.025);
+  EXPECT_FALSE(puller.pull("view", b->token(), img)); // switched: none from b yet
+  EXPECT_LT(puller.since_frame_s("view"), 0.0);
+  a->close();
+  b->close();
+}
+
 TEST(AriadneStreamView, FollowsATokenSwitchAndAReopenUnderTheSameToken) {
   cvc::app app;
   auto a = open_video(app, "a"), b = open_video(app, "b");
@@ -117,6 +144,31 @@ TEST(AriadneStreamView, FollowsATokenSwitchAndAReopenUnderTheSameToken) {
   ASSERT_TRUE(puller.pull("view", token, img));
   EXPECT_EQ(red_at_origin(img), 30);
   a->close();
+  again->close();
+}
+
+// Closed and opened again under the same token with no pull between: the view's subscription
+// was the old stream's (whose channel the new one may reuse the address of), and it binds the new.
+TEST(AriadneStreamView, FollowsAReopenUnderTheSameTokenWithNoPullBetween) {
+  cvc::app app;
+  auto s = open_video(app, "cam");
+  ASSERT_TRUE(s);
+  const std::string token = s->token();
+  sx::stream_view_puller puller(app);
+  cvc::image img;
+  EXPECT_FALSE(puller.pull("view", token, img));
+  publish(*s, 10, 0, 0);
+  ASSERT_TRUE(puller.pull("view", token, img));
+  s->close();
+  s.reset();
+  auto again = open_video(app, "cam");
+  ASSERT_TRUE(again);
+  ASSERT_EQ(again->token(), token);
+  EXPECT_FALSE(puller.pull("view", token, img)); // binds the new stream
+  EXPECT_EQ(again->channel().subscriber_count(), 1u);
+  publish(*again, 30, 0, 0);
+  ASSERT_TRUE(puller.pull("view", token, img));
+  EXPECT_EQ(red_at_origin(img), 30);
   again->close();
 }
 

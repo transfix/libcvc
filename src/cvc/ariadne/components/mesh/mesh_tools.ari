@@ -14,11 +14,12 @@
 # inside the surface, drawn in the node's <node>_strands / <node>_sheets children) from the
 # mesh_ops.skeleton.* parameters, a slice at a time on the app's scheduler: its bar shows the
 # stage, and Stop ends it. Find pockets (cvc::pocket_tunnel), Find structures
-# (cvc::find_secondary_structures) and Curate (cvc::surface_curation) run the same way on the mesh's
-# vertices, into the node's <node>_pockets, <node>_helices / <node>_beta_sheets and <node>_curated
-# children (mesh_ops.pocket_tunnel.*, mesh_ops.secondary_structures.* and mesh_ops.curation.*).
+# (cvc::find_secondary_structures), Curate (cvc::surface_curation) and Segment
+# (cvc::super_secondary_structures) run the same way on the mesh's vertices, into the node's
+# <node>_pockets, <node>_helices / <node>_beta_sheets, <node>_curated and <node>_segments children
+# (mesh_ops.pocket_tunnel.*, .secondary_structures.*, .curation.* and .super_secondary.*).
 # Needs a libcvc built with CVC_ENABLE_LIBIGL (the mesh_lab node type is registered only there);
-# the skeleton, pockets, structures and curation also need Shewchuk's predicates
+# the skeleton, pockets, structures, curation and segments also need Shewchuk's predicates
 # (CVC_WITH_SHEWCHUK), else their status says so.
 #
 # Args (every one has a default, so a bare include works):
@@ -342,3 +343,38 @@ units:
         bind: graphics.root.children.{node}.mesh_ops.curation.info.kept
       - checkbox: Show curated surface
         bind: graphics.root.children.{node}.mesh_ops.curation.view.show
+      - separator
+      # Super-secondary structures (cvc::super_secondary_structures): the mesh's inside split into
+      # the stable manifolds of the distance function's maxima, the largest a colour each in the
+      # node's <node>_segments child; every parameter is under mesh_ops.super_secondary.* (PP1's
+      # super_secondary_panel.ari shows them all).
+      - text: "Super-secondary structures"
+      - slider_int: Segments shown
+        bind: graphics.root.children.{node}.mesh_ops.super_secondary.segments
+        lo: 0
+        hi: 40
+        tooltip: "how many of the largest segments show; every segment is counted either way"
+      - slider_float: Merge ratio
+        bind: graphics.root.children.{node}.mesh_ops.super_secondary.merge_ratio
+        lo: 0.0
+        hi: 4.0
+        fmt: "%.2f"
+        tooltip: "two neighbouring segments merge when each maximum's radius over the facet's circumradius is below this"
+      - button: Segment
+        on: (state-set "graphics.root.children.{node}.mesh_ops.request" "super_secondary")
+        disabled_when: (= (state-get "graphics.root.children.{node}.mesh_ops.busy") "1")
+        tooltip: "the mesh's inside split into segments, as VolumeRover's SuperSecondary Structures found them"
+      - button: Stop segments
+        on: (state-set "graphics.root.children.{node}.mesh_ops.request" "stop")
+        enabled_when: (= (state-get "graphics.root.children.{node}.mesh_ops.super_secondary.stoppable") "1")
+        tooltip: "ends the run at its next step; the last segments stay"
+      - progress: progress
+        bind: graphics.root.children.{node}.mesh_ops.super_secondary.progress
+        hi: 100
+        overlay: graphics.root.children.{node}.mesh_ops.super_secondary.phase
+      - text: "segments"
+        bind: graphics.root.children.{node}.mesh_ops.super_secondary.status
+      - text: "count"
+        bind: graphics.root.children.{node}.mesh_ops.super_secondary.info.segments
+      - checkbox: Show segments
+        bind: graphics.root.children.{node}.mesh_ops.super_secondary.view.show

@@ -8,6 +8,8 @@
 // For probing, CVC_STATE_DEEP_DEPTH overrides the depth and CVC_STATE_DEEP_STACK_KIB the stack
 // (0 runs the body on the calling thread). CVC_STATE_BENCH=1 runs the write benchmark.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <boost/chrono.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -288,8 +290,8 @@ TEST_F(StateDeepTree, JsonRoundTripsADeepTree) {
   }
   const std::vector<std::string> expected = chain_values(root("saved"));
   ASSERT_EQ(expected.size(), n + 1);
-  const std::string file =
-      (std::filesystem::temp_directory_path() / "state_deep_tree_save.json").string();
+  cvc_test::TempFiles files;
+  const std::string file = files.add("state_deep_tree_save.json").string();
   std::string j;
   on_small_stack([&] {
     j = root("saved").json();

@@ -27,6 +27,7 @@ void ShadowSettings::seedState() {
   getState("enabled").value(m_v.enabled ? 1 : 0);
   getState("resolution").value(m_v.resolution);
   getState("interval").value(m_v.interval);
+  getState("supersample").value(m_v.supersample ? 1 : 0);
 }
 
 void ShadowSettings::set(Values v) {
@@ -47,6 +48,7 @@ void ShadowSettings::handleStateChanged(const std::string &) {
     m_v.enabled = getState("enabled").value<int>() != 0;
     m_v.resolution = getState("resolution").value<int>();
     m_v.interval = getState("interval").value<int>();
+    m_v.supersample = getState("supersample").value<int>() != 0;
   } catch (const std::exception &) {
     return; // partially-initialised state: leave the object alone
   }

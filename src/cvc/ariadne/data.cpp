@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cvc/ariadne/bind.h> // read_or
 #include <cvc/ariadne/data.h>
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 a data: entry, realized as its load ends
 #include <cvc/ariadne/files.h> // a picked file (DataSpec::file)
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/sandbox.h> // a sandboxed request: what it fetched, checked again
@@ -33,8 +34,10 @@
 #include <cvc/image/image_decode.h> // a city's satellite.png, from its bytes
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h> // read_model_from_memory
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d_io.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/nav/run_collection.h>
 #include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
@@ -51,6 +54,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -61,6 +65,7 @@
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#include <emscripten/threading.h> // emscripten_is_main_browser_thread (DataStore::wait)
 
 // A saved file, in a browser: the page downloads it under its name (data_save).
 // clang-format off
@@ -156,9 +161,17 @@ std::string read_file(const fs::path &p, std::uint64_t cap) {
 
 // ── decoders ─────────────────────────────────────────────────────────────────────────────────────
 
+// How many times a decoder spilled its files to a temp_dir (data_decode_spills).
+struct decode_spills {
+  static constexpr const char *app_slot = "cvc.ariadne.data-decode-spills";
+  std::atomic<std::uint64_t> count{0};
+};
+
 // Files a path-based reader opens, written to a fresh temporary directory removed afterwards.
 class temp_dir {
 public:
+  // A decoder's: counted in data_decode_spills.
+  explicit temp_dir(cvc::app &app) : temp_dir() { ++app.slot<decode_spills>().count; }
   temp_dir() {
     std::random_device rd;
     std::error_code ec;
@@ -260,17 +273,33 @@ void decode_json(DataDecode &d) {
 void decode_mesh(DataDecode &d) {
   const auto &f = only_file(d);
   const std::string ext = extension(f.path);
-  std::shared_ptr<cvc::geometry> geom;
-  if (ext != ".off" && cvc::can_read_model_from_memory(ext)) { // .off: libcvc's own reader
+  const std::string name = basename(f.path);
+  const auto model = [&] {
     cvc::model_read_options options;
     options.untrusted = !d.spec.sandbox.empty(); // a sandboxed document's: a stranger's textures
-    geom = std::make_shared<cvc::geometry>(
+    return std::make_shared<cvc::geometry>(
         cvc::read_model_from_memory(d.app, f.bytes->data(), f.bytes->size(), ext, options)
             .merged());
-  } else { // a format only a path-based reader reads (.off, .raw*): the file, briefly
-    temp_dir tmp;
-    geom = std::make_shared<cvc::geometry>(
-        cvc::read_geometry(d.app, tmp.put(basename(f.path), *f.bytes)));
+  };
+  std::shared_ptr<cvc::geometry> geom;
+  if (ext != ".off" && cvc::can_read_model_from_memory(ext)) { // .off: libcvc's own reader
+    geom = model();
+  } else if (cvc::can_read_geometry_from_memory(d.app, name)) { // .off, .raw*: libcvc's readers
+    try {
+      geom = std::make_shared<cvc::geometry>(
+          cvc::read_geometry_from_memory(d.app, f.bytes->data(), f.bytes->size(), name));
+    } catch (const std::exception &e) { // read_geometry's next reader for .off is Assimp's
+      if (!cvc::can_read_model_from_memory(ext))
+        throw;
+      try {
+        geom = model();
+      } catch (const std::exception &m) {
+        fail(std::string(e.what()) + " :: " + m.what());
+      }
+    }
+  } else { // a format only a path-based reader reads: the file, briefly
+    temp_dir tmp(d.app);
+    geom = std::make_shared<cvc::geometry>(cvc::read_geometry(d.app, tmp.put(name, *f.bytes)));
   }
   d.out("geometry").data(boost::any(std::shared_ptr<const cvc::geometry>(std::move(geom))));
   d.out("geometry").value(std::string("geometry"));
@@ -278,8 +307,16 @@ void decode_mesh(DataDecode &d) {
 
 void decode_volume(DataDecode &d) {
   const auto &f = only_file(d);
-  temp_dir tmp;
-  auto vol = std::make_shared<cvc::volume>(d.app, tmp.put(basename(f.path), *f.bytes));
+  const std::string name = basename(f.path);
+  std::shared_ptr<cvc::volume> vol;
+  if (cvc::can_read_volume_from_memory(d.app, name)) { // RawIV, MRC
+    vol = std::make_shared<cvc::volume>(d.app);
+    cvc::read_volume_from_memory(d.app, *vol, f.bytes->data(), f.bytes->size(), name);
+    vol->desc(std::string()); // as a volume read from a path has it
+  } else { // a format only a path-based reader reads (.rawv, .vtk, ...): the file, briefly
+    temp_dir tmp(d.app);
+    vol = std::make_shared<cvc::volume>(d.app, tmp.put(name, *f.bytes));
+  }
   d.out("volume").data(boost::any(std::shared_ptr<const cvc::volume>(std::move(vol))));
   d.out("volume").value(std::string("volume"));
 }
@@ -288,11 +325,49 @@ void decode_volume(DataDecode &d) {
 // has its coordinates rounded to voxel indices: the decoder doesn't know the volume's frame.
 void decode_point_classes(DataDecode &d) {
   const auto &f = only_file(d);
-  temp_dir tmp;
-  auto pc = std::make_shared<const cvc::point_classes>(
-      cvc::read_point_classes(d.app, tmp.put(basename(f.path), *f.bytes)));
+  const std::string name = basename(f.path);
+  std::shared_ptr<const cvc::point_classes> pc;
+  if (cvc::can_read_point_classes_from_memory(d.app, name)) { // .vgr, .pts
+    pc = std::make_shared<const cvc::point_classes>(
+        cvc::read_point_classes_from_memory(d.app, *f.bytes, name));
+  } else {
+    temp_dir tmp(d.app);
+    pc = std::make_shared<const cvc::point_classes>(
+        cvc::read_point_classes(d.app, tmp.put(name, *f.bytes)));
+  }
   d.out("classes").value(std::to_string(pc->point_count()));
   d.out("classes").data(boost::any(std::shared_ptr<const cvc::point_classes>(std::move(pc))));
+}
+
+// A run collection (cvc/nav/run_collection.h, docs/roadmap/NAV_RUN_COLLECTIONS.md): its
+// cvc.nav.runs/1 index (index.jsonl, else the first *.runs.jsonl), and the family files and spec
+// registry the index names, read from the dataset's files; at `runs` (its value the episodes'
+// count) a cvc::nav::run_collection, and `trainings` (their count). An episode's log path is a
+// path among the dataset's files.
+void decode_nav_runs(DataDecode &d) {
+  const cvc::archive::file *idx = d.find("index.jsonl");
+  if (!idx)
+    for (const auto &f : d.files)
+      if (f.path.size() > 11 && f.path.compare(f.path.size() - 11, 11, ".runs.jsonl") == 0) {
+        idx = &f;
+        break;
+      }
+  if (!idx)
+    throw std::runtime_error("nav_runs: no index.jsonl or *.runs.jsonl among the dataset's files");
+  const std::size_t slash = idx->path.rfind('/');
+  const std::string dir = slash == std::string::npos ? std::string() : idx->path.substr(0, slash);
+  auto c = std::make_shared<cvc::nav::run_collection>();
+  c->add_index(*idx->bytes, dir, idx->path, [&d](const std::string &path) {
+    std::string p = path;
+    std::replace(p.begin(), p.end(), '\\', '/');
+    const DataBytes b = d.file(p);
+    if (!b)
+      throw std::runtime_error("nav_runs: " + p + " is not among the dataset's files");
+    return *b;
+  });
+  d.out("runs").value(std::to_string(c->episodes().size()));
+  d.out("trainings").value(std::to_string(c->trainings().size()));
+  d.out("runs").data(boost::any(std::shared_ptr<const cvc::nav::run_collection>(std::move(c))));
 }
 
 // A contour stack (cvc/geometry/contours.h: any format the app reads, by extension), at `contours`.
@@ -301,42 +376,63 @@ void decode_point_classes(DataDecode &d) {
 void decode_contours(DataDecode &d) {
   if (d.files.empty())
     fail("as: contours: " + d.spec.uri + " has no file");
-  temp_dir tmp;
+  cvc::contour_files_in_memory files; // by name, side by side, as in a directory
   std::string main;
   const std::vector<std::string> readable = cvc::contour_read_extensions(d.app);
   for (const auto &f : d.files) {
-    const std::string at = tmp.put(basename(f.path), *f.bytes);
+    const std::string name = basename(f.path);
+    files[name] = *f.bytes;
     const std::string ext = extension(f.path);
     if (ext == ".ser" ||
         (main.empty() && std::find(readable.begin(), readable.end(), ext) != readable.end() &&
          extension(main) != ".ser"))
-      main = at;
+      main = name;
   }
   if (main.empty())
-    main = tmp.path() + "/" + basename(d.files.front().path);
-  auto stack = std::make_shared<const cvc::contour_stack>(cvc::read_contours(d.app, main));
+    main = basename(d.files.front().path);
+  std::shared_ptr<const cvc::contour_stack> stack;
+  if (cvc::can_read_contours_from_memory(d.app, main)) { // .ser, .config, .contour, .cvcc
+    stack = std::make_shared<const cvc::contour_stack>(
+        cvc::read_contours_from_memory(d.app, files, main));
+  } else {
+    temp_dir tmp(d.app);
+    for (const auto &f : d.files)
+      tmp.put(basename(f.path), *f.bytes);
+    stack = std::make_shared<const cvc::contour_stack>(
+        cvc::read_contours(d.app, tmp.path() + "/" + main));
+  }
   d.out("contours").value(std::to_string(stack->polygon_count()));
   d.out("contours").data(boost::any(std::shared_ptr<const cvc::contour_stack>(std::move(stack))));
 }
 
-// A molecule (cvc/mol/molecule.h), at `molecule`: a .pdb, .ent, .pqr or .xyzr file read from its
-// bytes, any other through the app's molecule handlers (molecule_handlers), with the readers'
-// defaults (the first model, hetero atoms, water and hydrogens all kept). Its value is the atom
-// count.
+// The molecule formats read from a file's bytes, and decoded `as: molecule` by default.
+bool is_molecule_extension(const std::string &ext) {
+  for (const char *e : {".pdb", ".ent", ".pdb1", ".cif", ".mmcif", ".pqr", ".xyzr"})
+    if (ext == e)
+      return true;
+  return false;
+}
+
+// A molecule (cvc/mol/molecule.h), at `molecule`: a .pdb, .ent, .pdb1, .cif, .mmcif, .pqr or .xyzr
+// file read from its bytes, any other through the app's molecule handlers (molecule_handlers), with
+// the readers' defaults (the first model, hetero atoms, water and hydrogens all kept). Its value is
+// the atom count.
 void decode_molecule(DataDecode &d) {
   const auto &f = only_file(d);
   const std::string ext = extension(f.path);
   cvc::mol::molecule m;
-  if (ext == ".pdb" || ext == ".ent" || ext == ".pdb1" || ext == ".pqr" || ext == ".xyzr") {
+  if (is_molecule_extension(ext)) {
     std::istringstream in(*f.bytes);
     if (ext == ".pqr")
       m = cvc::mol::read_pqr(in, {}, f.path);
+    else if (ext == ".cif" || ext == ".mmcif")
+      m = cvc::mol::read_mmcif(in, {}, f.path);
     else if (ext == ".xyzr")
       m = cvc::mol::read_xyzr(in, f.path);
     else
       m = cvc::mol::read_pdb(in, {}, f.path);
   } else {
-    temp_dir tmp;
+    temp_dir tmp(d.app);
     m = cvc::mol::read_molecule(d.app, tmp.put(basename(f.path), *f.bytes));
   }
   if (m.empty())
@@ -354,13 +450,33 @@ void decode_f2d(DataDecode &d) {
     std::istringstream in(*f.bytes);
     r = cvc::mol::read_f2d(in, f.path);
   } else {
-    temp_dir tmp;
+    temp_dir tmp(d.app);
     r = cvc::mol::read_f2d(d.app, tmp.put(basename(f.path), *f.bytes));
   }
   if (r.size() == 0)
     fail(f.path + " holds no F2D records");
   d.out("f2d").value(std::to_string(r.size()));
   d.out("f2d").data(boost::any(std::make_shared<const cvc::mol::f2d_molecule>(std::move(r))));
+}
+
+// A docking run's results (cvc/mol/dock.h, dock_io.h), at `poses`: F2Dock's pose table read from
+// its bytes, best pose first. Its value is the pose count.
+void decode_dock_results(DataDecode &d) {
+  const auto &f = only_file(d);
+  std::istringstream in(*f.bytes);
+  cvc::mol::dock_results r = cvc::mol::read_dock_results(in, f.path);
+  d.out("poses").value(std::to_string(r.poses.size()));
+  d.out("poses").data(boost::any(std::make_shared<const cvc::mol::dock_results>(std::move(r))));
+}
+
+// A docking run's parameters and the files it names (cvc/mol/dock.h, dock_io.h), at `input`:
+// F2Dock's .inp read from its bytes. Its value is the complex type the file names.
+void decode_dock_input(DataDecode &d) {
+  const auto &f = only_file(d);
+  std::istringstream in(*f.bytes);
+  cvc::mol::dock_input i = cvc::mol::read_dock_input(in, f.path);
+  d.out("input").value(cvc::param_detail::scalar_text(i.params.complex));
+  d.out("input").data(boost::any(std::make_shared<const cvc::mol::dock_input>(std::move(i))));
 }
 
 // TexMol's points (cvc/mol/f2d_io.h), at `points`: the file read from its bytes as TexMol's points
@@ -447,6 +563,10 @@ void decode_city_bundle(DataDecode &d) {
   gen("version").value(city.generator.version);
   gen("seed").value(std::to_string(city.generator.seed));
   gen("params").value(city.generator.params);
+  // The world by its identity (WORLD_IDENTITY.md section 6), "" for a bundle without.
+  gen("spec").value(city.generator.spec);
+  gen("id").value(city.generator.id);
+  gen("digest").value(city.generator.digest);
   // The aerial image, decoded here off the frame thread: the scene drapes it over the terrain.
   cvc::state &satellite = d.out("satellite");
   satellite.value(std::string());
@@ -496,11 +616,14 @@ struct decoder_table {
       {"heightfield", decode_heightfield},
       {"city_bundle", decode_city_bundle},
       {"point_classes", decode_point_classes},
+      {"nav_runs", decode_nav_runs},
       {"volume_grid_session", decode_volume_grid_session},
       {"contours", decode_contours},
       {"molecule", decode_molecule},
       {"f2d", decode_f2d},
       {"f2d_points", decode_f2d_points},
+      {"dock_results", decode_dock_results},
+      {"dock_input", decode_dock_input},
   };
 };
 
@@ -556,12 +679,18 @@ std::string default_decoder(bool many, const std::string &name) {
       return "volume";
   if (ext == ".vgr")
     return "point_classes";
-  if (ext == ".pdb" || ext == ".ent" || ext == ".pdb1" || ext == ".pqr" || ext == ".xyzr")
+  if (is_molecule_extension(ext))
     return "molecule";
   if (ext == ".ser" || ext == ".contour" || ext == ".cvcc")
     return "contours";
   if (ext == ".f2d")
     return "f2d";
+  // F2Dock's own runs name their pose table <name>_out.txt, which is `text` above: that one needs
+  // as: dock_results.
+  if (ext == ".out")
+    return "dock_results";
+  if (ext == ".inp")
+    return "dock_input";
   return "bytes";
 }
 
@@ -622,6 +751,18 @@ std::string encode_point_classes(const DataEncode &e) {
   return read_whole(p);
 }
 
+// A geometry in the format the file's extension names (.off, .ply, .raw, ...: the app's geometry
+// writers, cvc/geometry/geometry_file_io.h), as the mesh decoder reads it back.
+std::string encode_mesh(const DataEncode &e) {
+  const std::shared_ptr<const cvc::geometry> g = held<cvc::geometry>(e.payload);
+  if (!g)
+    fail("mesh: the data are not a geometry");
+  temp_dir tmp;
+  const std::string p = tmp.path() + "/" + basename(e.file);
+  cvc::write_geometry(e.app, *g, p);
+  return read_whole(p);
+}
+
 // A contour stack in a one-file format, by the file's extension (.cvcc, .contour, .pcd): a format
 // that writes files beside it (Reconstruct's .ser, Tiling's .config) can't go out as one download.
 std::string encode_contours(const DataEncode &e) {
@@ -664,6 +805,26 @@ std::string encode_f2d(const DataEncode &e) {
   return read_whole(p);
 }
 
+// A docking run's results as F2Dock's pose table, whatever the file's extension.
+std::string encode_dock_results(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::dock_results> r = held<cvc::mol::dock_results>(e.payload);
+  if (!r)
+    fail("dock_results: the data are not docking results");
+  std::ostringstream out;
+  cvc::mol::write_dock_results(out, *r);
+  return out.str();
+}
+
+// A docking run's parameters as F2Dock's .inp, whatever the file's extension.
+std::string encode_dock_input(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::dock_input> i = held<cvc::mol::dock_input>(e.payload);
+  if (!i)
+    fail("dock_input: the data are not a docking run's input");
+  std::ostringstream out;
+  cvc::mol::write_dock_input(out, *i);
+  return out.str();
+}
+
 // Points as TexMol's points file, whatever the file's extension.
 std::string encode_f2d_points(const DataEncode &e) {
   const std::shared_ptr<const cvc::mol::f2d_points> p = held<cvc::mol::f2d_points>(e.payload);
@@ -689,12 +850,15 @@ struct encoder_table {
   std::map<std::string, DataEncoder> encoders = {
       {"bytes", encode_bytes},
       {"volume", encode_volume},
+      {"mesh", encode_mesh},
       {"point_classes", encode_point_classes},
       {"volume_grid_session", encode_volume_grid_session},
       {"contours", encode_contours},
       {"molecule", encode_molecule},
       {"f2d", encode_f2d},
       {"f2d_points", encode_f2d_points},
+      {"dock_results", encode_dock_results},
+      {"dock_input", encode_dock_input},
   };
 };
 
@@ -1075,14 +1239,33 @@ std::string slug(const std::string &uri) {
   return out.empty() ? std::string("data") : out;
 }
 
+// A made dataset's directory, one spelling per directory: a local one resolved as a fetched file's
+// path is (its `..`, links and, where names ignore it, letter case), a URL's as written. The
+// loader and a host work a document's directory out each its own way.
+std::string canonical_base(const std::string &base) {
+  if (base.empty())
+    return base;
+  const Uri u = parse_uri(base);
+  if (u.scheme != "file")
+    return base;
+  fs::path p(resolve_file_path(u.path, std::string()));
+  if (!p.has_filename() && p.has_relative_path()) // "dir/": the directory, not an empty name in it
+    p = p.parent_path();
+  return p.string();
+}
+
 std::string canonical_request(const DataSpec &spec) {
-  if (!spec.generate.empty()) // a made dataset: named by its uri when it has one, else its params
+  // Who asks, for a made dataset as for a fetched one: a sandbox, a process that decodes.
+  const std::string who = (spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox) +
+                          (spec.process.empty() ? std::string() : "\nprocess " + spec.process);
+  // A made dataset: named by its uri when it has one, else its params; and by the directory its
+  // generator resolves their relative paths in, so callers in two directories get one each.
+  if (!spec.generate.empty())
     return "generate\n" + spec.generate + "\n" + (spec.uri.empty() ? spec.params : spec.uri) +
-           "\n" + spec.as;
+           "\n" + spec.as + "\nbase " + canonical_base(spec.base) + who;
   const Uri u = parse_uri(spec.uri);
   const std::string source = u.scheme == "file" ? resolve_file_path(u.path, spec.base) : spec.uri;
-  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as +
-         (spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox);
+  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as + who;
 }
 
 } // namespace
@@ -1110,6 +1293,8 @@ cvc::state &DataDecode::out(const std::string &child) const {
   return cvc::state::instance(app)(join(node, child));
 }
 
+std::uint64_t data_decode_spills(cvc::app &app) { return app.slot<decode_spills>().count.load(); }
+
 void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder decoder) {
   decoder_table &t = app.slot<decoder_table>();
   std::lock_guard<std::mutex> lock(t.m);
@@ -1117,6 +1302,10 @@ void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder dec
     t.decoders[as] = std::move(decoder);
   else
     t.decoders.erase(as);
+}
+
+bool data_decoder_parses(const std::string &as) {
+  return as != "files" && as != "bytes" && as != "text";
 }
 
 bool has_data_decoder(cvc::app &app, const std::string &as) {
@@ -1179,6 +1368,8 @@ std::vector<std::string> data_encoders(cvc::app &app) {
 std::string default_data_encoder(const boost::any &payload) {
   if (held<cvc::volume>(payload) || held<std::vector<cvc::volume>>(payload))
     return "volume";
+  if (held<cvc::geometry>(payload))
+    return "mesh";
   if (held<cvc::point_classes>(payload))
     return "point_classes";
   if (held<cvc::volume_grid_session>(payload))
@@ -1191,6 +1382,10 @@ std::string default_data_encoder(const boost::any &payload) {
     return "f2d";
   if (held<cvc::mol::f2d_points>(payload))
     return "f2d_points";
+  if (held<cvc::mol::dock_results>(payload))
+    return "dock_results";
+  if (held<cvc::mol::dock_input>(payload))
+    return "dock_input";
   if (boost::any_cast<DataBytes>(&payload) || boost::any_cast<std::string>(&payload))
     return "bytes";
   return std::string();
@@ -1327,6 +1522,27 @@ std::string data_cache_dir() {
 struct DataStoreLife {
   std::mutex mu;
   cvc::app *app = nullptr; // null once the store has stopped
+  // SH17d the decode routes, by a mount's scope (DataStore::set_decode_route), under a lock of
+  // their own: a load asks for its route while another holds `mu` to decode.
+  std::mutex routes_mu;
+  std::map<std::string, DataDecodeRoute> routes;
+
+  DataDecodeRoute route(const std::string &scope) {
+    std::lock_guard<std::mutex> l(routes_mu);
+    const auto at = routes.find(scope);
+    return at == routes.end() ? DataDecodeRoute() : at->second;
+  }
+  // The innermost routed scope that `prefix` is, or is under; "" for none.
+  std::string routed_scope(const std::string &prefix) {
+    std::lock_guard<std::mutex> l(routes_mu);
+    std::string best;
+    for (const auto &[scope, r] : routes)
+      if ((prefix == scope || (starts_with(prefix, scope) && prefix.size() > scope.size() &&
+                               prefix[scope.size()] == '.')) &&
+          scope.size() > best.size())
+        best = scope;
+    return best;
+  }
 };
 
 struct DataStore::Impl {
@@ -1343,11 +1559,24 @@ struct DataStore::Impl {
   std::map<std::string, DataSpec> lazy;  // store key -> its request, bound but not loaded
   std::map<std::string, DataSpec> specs; // store key -> its request, every one seen
   std::map<std::string, std::string> bases; // a mount's scope -> its document's directory
+  unsigned long long made = 0;              // the datasets make() has made, which name them
+  std::set<std::string> made_nodes;         // their store nodes, "data.new-<name>-<n>"
+  std::map<std::string, std::string> links; // a document's entry -> the store node it links to
   bool network_set = false;
   std::shared_ptr<const cvc::net::NetPolicy> policy;
   bool stopped = false;
 
   cvc::state &root() { return cvc::state::instance(app); }
+
+  // A document's entry (<prefix>.data.<name>) made a transparent link to the store node `node`,
+  // and remembered, so close() knows what else links to a node.
+  void link(const std::string &entry, const std::string &node) {
+    cvc::state &l = root()(entry);
+    if (l.linkTarget() != node)
+      l.linkTo(node, cvc::state::link_mode::transparent);
+    std::lock_guard<std::mutex> lock(mu);
+    links[entry] = node;
+  }
 
   void reap() { // join the workers that have finished (caller holds mu)
     for (auto it = jobs.begin(); it != jobs.end();) {
@@ -1384,6 +1613,19 @@ template <class F> void with_app(const std::shared_ptr<DataStoreLife> &life, F &
   if (!life->app)
     throw stopped_error{};
   f(*life->app);
+}
+
+// ACV-5 (PLAN 2.2) a data: entry is realized when its load ends, ready or failed. Only an entry the
+// loader marked (DataSpec::origin, set while coverage is on) comes here.
+void cov_data_ended(cvc::app &app, std::uint32_t origin) {
+  if (coverage_tables *t = exec_coverage(app))
+    t->doc.realized(origin);
+}
+void cov_data_ended(const std::shared_ptr<DataStoreLife> &life, std::uint32_t origin) {
+  try {
+    with_app(life, [&](cvc::app &a) { cov_data_ended(a, origin); });
+  } catch (const stopped_error &) {
+  }
 }
 
 void set_status(cvc::app &app, const std::string &node, const std::string &status,
@@ -1482,8 +1724,9 @@ void decode_loaded(const std::shared_ptr<DataStoreLife> &life, const DataSpec &s
   const bool made_outputs = !spec.generate.empty() && l.files.empty() && spec.as.empty();
   decoded.as = made_outputs ? std::string() : decoder_name(spec, l.many, l.files);
   // ... and each file by the name it arrived under (a redirect's, a directory's), which the
-  // decoders pick their readers by.
-  if (!spec.sandbox.empty())
+  // decoders pick their readers by. A generator's files were made here by native code, not
+  // fetched: they are not checked.
+  if (!spec.sandbox.empty() && spec.generate.empty())
     for (const cvc::archive::file &file : l.files)
       if (std::string why = sandbox_fetched_name_refusal(spec.uri, file.path, decoded.as);
           !why.empty())
@@ -1492,9 +1735,22 @@ void decode_loaded(const std::shared_ptr<DataStoreLife> &life, const DataSpec &s
     publish_files(a, node, l.files);
     set_status(a, node, "decoding", 0.8);
   });
+  // SH17d a request its mount's process decodes: decoded there, while this holds nothing of the
+  // store's; what comes back is written as a decoder's outputs are.
+  const bool routed = !made_outputs && !spec.process.empty() && data_decoder_parses(decoded.as);
+  DataDecoder outputs;
+  if (routed) {
+    const DataDecodeRoute route = life->route(spec.process);
+    if (!route)
+      fail("its sandbox process is not running");
+    outputs = route(decoded, l.files);
+    if (!outputs)
+      fail("its sandbox process sent no outputs");
+  }
   with_app(life, [&](cvc::app &a) {
-    const DataDecoder decoder = made_outputs ? DataDecoder() : need_decoder(a, decoded.as);
-    finish_decode(a, decoded, node, l.files, nullptr, decoder, l.canonical, l.sha256, l.size);
+    const DataDecoder decoder =
+        made_outputs || routed ? DataDecoder() : need_decoder(a, decoded.as);
+    finish_decode(a, decoded, node, l.files, outputs, decoder, l.canonical, l.sha256, l.size);
   });
 }
 
@@ -1540,9 +1796,13 @@ void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string no
                          fetch(spec, registry, net, lim, root, with_app_resolve));
     }
     decode_loaded(life, spec, node, l);
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(life, spec.origin);
   } catch (const stopped_error &) {
   } catch (const std::exception &e) {
     fail_load(life, node, e.what());
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(life, spec.origin);
   }
 }
 
@@ -1676,8 +1936,11 @@ std::string DataStore::load(const DataSpec &spec, bool reload) {
     return node; // loading
   cvc::state &n = im.root()(node);
   const std::string status = n(std::string("status")).value();
-  if (!reload && status == "ready")
+  if (!reload && status == "ready") {
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(im.app, spec.origin); // ACV-5 loaded already, for another entry
     return node;
+  }
   n(std::string("uri")).value(spec.uri);
   set_status(im.app, node, "fetching", 0.0);
   Limits lim;
@@ -1710,7 +1973,10 @@ std::string DataStore::load(const DataSpec &spec, bool reload) {
   return node;
 }
 
-std::string DataStore::bind(const std::string &prefix, const DataSpec &spec) {
+std::string DataStore::bind(const std::string &prefix, const DataSpec &given) {
+  DataSpec spec = given;
+  if (spec.process.empty()) // SH17d under a mount whose process decodes for it
+    spec.process = impl_->life->routed_scope(prefix);
   std::string node;
   if (spec.lazy) {
     const std::string key = data_key(spec);
@@ -1726,10 +1992,7 @@ std::string DataStore::bind(const std::string &prefix, const DataSpec &spec) {
   } else {
     node = load(spec);
   }
-  const std::string entry = resolve_bind(prefix, join(kDataRoot, spec.name));
-  cvc::state &link = impl_->root()(entry);
-  if (link.linkTarget() != node)
-    link.linkTo(node, cvc::state::link_mode::transparent);
+  impl_->link(resolve_bind(prefix, join(kDataRoot, spec.name)), node);
   return node;
 }
 
@@ -1765,11 +2028,96 @@ std::string DataStore::put(const std::string &prefix, const DataSpec &spec,
       throw;
     }
   }
-  const std::string entry = resolve_bind(prefix, join(kDataRoot, spec.name));
-  cvc::state &link = im.root()(entry);
-  if (link.linkTarget() != node)
-    link.linkTo(node, cvc::state::link_mode::transparent);
+  im.link(resolve_bind(prefix, join(kDataRoot, spec.name)), node);
   return node;
+}
+
+void DataStore::set_decode_route(const std::string &scope, DataDecodeRoute route) {
+  std::lock_guard<std::mutex> l(impl_->life->routes_mu);
+  if (route)
+    impl_->life->routes[scope] = std::move(route);
+  else
+    impl_->life->routes.erase(scope);
+}
+
+std::string DataStore::make(const std::string &prefix, const std::string &name) {
+  if (name.empty() || name.find(cvc::state::SEPARATOR) != std::string::npos)
+    throw std::invalid_argument("data-new: '" + name +
+                                "' is not a dataset name (one word, no '.')");
+  Impl &im = *impl_;
+  std::string node;
+  {
+    std::lock_guard<std::mutex> lock(im.mu);
+    if (im.stopped)
+      return std::string();
+    // A key no request makes: a request's (data_key) is a slug and its hash, letters, digits and
+    // '_' only, so the '-' keeps a load from ever landing on it.
+    node = join(kDataRoot, "new-" + slug(name) + "-" + std::to_string(++im.made));
+  }
+  {
+    std::lock_guard<std::mutex> lock(im.life->mu); // as a load's decode holds it
+    if (!im.life->app)
+      return node;
+    cvc::app &a = *im.life->app;
+    cvc::state &n = cvc::state::instance(a)(node);
+    n(std::string("uri")).value(std::string());
+    n(std::string("error")).value(std::string());
+    n(std::string("rev")).value(1);
+    set_status(a, node, "ready", 1.0);
+  }
+  {
+    std::lock_guard<std::mutex> lock(im.mu);
+    im.made_nodes.insert(node);
+  }
+  im.link(resolve_bind(prefix, join(kDataRoot, name)), node);
+  return node;
+}
+
+bool DataStore::close(const std::string &prefix, const std::string &name) {
+  if (name.empty() || name.find(cvc::state::SEPARATOR) != std::string::npos)
+    throw std::invalid_argument("data-close: '" + name +
+                                "' is not a dataset name (one word, no '.')");
+  Impl &im = *impl_;
+  const std::string entry = resolve_bind(prefix, join(kDataRoot, name));
+  const std::string node = resolve(entry);
+  if (node.empty())
+    return false;
+  const std::string key = node.substr(std::string(kDataRoot).size() + 1);
+  bool drop = false;
+  {
+    std::lock_guard<std::mutex> lock(im.mu);
+    im.links.erase(entry);
+    bool linked = false;
+    for (const auto &[other, to] : im.links)
+      linked = linked || to == node;
+    const auto spec = im.specs.find(key);
+    const bool own = im.made_nodes.count(node) > 0 || (spec != im.specs.end() && spec->second.file);
+    const auto job = im.jobs.find(key);
+    const bool loading = job != im.jobs.end() && !job->second.done->load();
+    // A page's picked file still reading its slices has no worker job, and is not ready yet.
+    const std::string status = read_or<std::string>(im.app, join(node, "status"), "");
+    drop = own && !linked && !loading && (status == "ready" || status == "error");
+    if (drop) {
+      im.made_nodes.erase(node);
+      im.specs.erase(key);
+      im.lazy.erase(key);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(im.life->mu); // as a load's decode holds it
+    if (!im.life->app)
+      return true;
+    cvc::state &root = cvc::state::instance(*im.life->app);
+    const std::size_t dot = entry.rfind(cvc::state::SEPARATOR[0]);
+    if (dot == std::string::npos)
+      root.removeChild(entry);
+    else if (const cvc::state::state_ptr parent = root.findDescendantShared(entry.substr(0, dot)))
+      parent->removeChild(entry.substr(dot + 1));
+    if (drop)
+      if (const cvc::state::state_ptr store = root.findDescendantShared(kDataRoot))
+        store->removeChild(key);
+  }
+  return true;
 }
 
 void DataStore::set_base(const std::string &scope, std::string dir) {
@@ -1871,8 +2219,16 @@ bool DataStore::loading() const {
   return false;
 }
 
-bool DataStore::wait(const std::string &path, double timeout_seconds) {
+bool DataStore::wait(const std::string &path, double timeout_seconds, DataWait how) {
   const auto start = std::chrono::steady_clock::now();
+  // Whether the page runs between looks (data.h): asked for, on a browser's main thread, in a
+  // module that can yield there (emscripten_sleep aborts in one that cannot).
+#if defined(__EMSCRIPTEN__)
+  const bool yield =
+      how == DataWait::yield && emscripten_is_main_browser_thread() && emscripten_has_asyncify();
+#else
+  (void)how;
+#endif
   touch(path);
   for (;;) {
     const std::string s = data_status(impl_->app, path);
@@ -1884,6 +2240,12 @@ bool DataStore::wait(const std::string &path, double timeout_seconds) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >=
             timeout_seconds)
       return false;
+#if defined(__EMSCRIPTEN__)
+    if (yield) {
+      emscripten_sleep(10); // a load's new Worker starts, a picked file is read
+      continue;
+    }
+#endif
 #if defined(CVC_DATA_INLINE)
     return false; // nothing else can make progress while this waits
 #else
@@ -1955,6 +2317,14 @@ std::vector<std::string> data_files(cvc::app &app, const std::string &path) {
 std::string data_status(cvc::app &app, const std::string &path) {
   cvc::state *n = cvc::state::instance(app).findThroughLinks(join(path, "status"));
   return n ? n->value() : std::string();
+}
+
+void run_data_decoder(cvc::app &app, const DataSpec &spec, const std::string &node,
+                      const std::vector<cvc::archive::file> &files) {
+  const DataDecoder decoder = need_decoder(app, spec.as);
+  cvc::state::instance(app)(node);
+  DataDecode d{app, spec, node, files};
+  decoder(d);
 }
 
 } // namespace ariadne

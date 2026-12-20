@@ -12,6 +12,7 @@
 //   - picking it from the Apps menu again opens it again, its scene realized anew;
 //   - each catalog entry is drawn with an icon or its letter (menu.icon on ImGui).
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <chrono>
@@ -109,7 +110,7 @@ int main() {
     std::printf("SKIP: the sources are not at %s\n", src.string().c_str());
     return 0;
   }
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_shell_apps";
+  const cvc_test::TempPath dir("cvcgl_ariadne_shell_apps");
   fs::create_directories(dir);
   {
     std::ofstream cat(dir / "catalog.json");

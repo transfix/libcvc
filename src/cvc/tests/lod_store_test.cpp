@@ -18,6 +18,8 @@
 // The blob tests open their blobs both ways -- open_verified, hashing the bytes
 // they just built, and the trusted-source constructor -- on every HDF5.
 
+#include "temp_path.h"
+
 #include <H5Cpp.h>
 #include <atomic>
 #include <cctype>
@@ -84,12 +86,14 @@ geometry bumpy_grid(cvc::app &ctx, int n) {
   return g;
 }
 
-// Per-test, because ctest runs each discovered test in its own process in
-// parallel: a name shared by every test lets one test's file clobber another's.
+// Per-test and per-process, because ctest runs each discovered test in its own process in
+// parallel, and two copies of the binary run the same test at once: a name shared by every test
+// lets one test's file clobber another's.
 std::string tmp_h5() {
-  return std::string(::testing::TempDir()) + "/lod_store_test_" +
-         ::testing::UnitTest::GetInstance()->current_test_info()->name() + "_" +
-         std::to_string(::testing::UnitTest::GetInstance()->random_seed()) + ".cvch5";
+  return cvc_test::process_temp_path(
+             std::string("lod_store_test_") +
+             ::testing::UnitTest::GetInstance()->current_test_info()->name() + ".cvch5")
+      .string();
 }
 
 bool file_exists(const std::string &path) { return std::ifstream(path.c_str()).good(); }

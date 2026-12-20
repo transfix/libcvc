@@ -34,6 +34,8 @@
 // and the rest is skipped. Without CVC_ENABLE_LIBIGL there is no mesh_lab: the test skips (rc 0).
 // Plain main, non-zero on failure (NDEBUG is defined in Release, so no assert()).
 
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <boost/any.hpp>
@@ -255,8 +257,7 @@ int main() {
   std::printf("== mesh_lab skeleton (%s) ==\n", cooperative ? "cooperative" : "automatic");
 
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) /
-                       (cooperative ? "cvcgl_mesh_skeleton_coop" : "cvcgl_mesh_skeleton");
+  const cvc_test::TempPath dir(cooperative ? "cvcgl_mesh_skeleton_coop" : "cvcgl_mesh_skeleton");
   fs::create_directories(dir, ec);
   cvc::write_geometry(app, torus_mesh(48, 16, 4.0, 1.0, 7), (dir / "torus.off").string());
   cvc::write_geometry(app, torus_mesh(40, 14, 3.0, 0.8, 11), (dir / "torus2.off").string());

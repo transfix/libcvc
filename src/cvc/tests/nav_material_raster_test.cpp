@@ -1,6 +1,8 @@
 // cvc::nav material_raster — the pure-C++ satellite/mask -> material palette segmenter. Mirrors the
 // grl_snam.tools.material_raster tests (same classifier, same mask priority, same orientation).
 
+#include "temp_path.h"
+
 #include <cstdint>
 #include <cvc/core/app.h>
 #include <cvc/image/image.h>
@@ -56,7 +58,7 @@ static void save_rgba(cvc::app &app, const fs::path &p, int w, int h,
 
 TEST(NavMaterialRaster, SegmentPrefersMasksWithPriorityAndFlip) {
   cvc::app app;
-  const fs::path dir = fs::temp_directory_path() / "cvc_matraster_masks_test";
+  const cvc_test::TempPath dir("cvc_matraster_masks_test");
   fs::create_directories(dir);
   std::ofstream(dir / "terrain.json")
       << R"({"rows":2,"cols":2,"bounds":{"min_x":-8,"min_y":-8,"max_x":8,"max_y":8}})";
@@ -87,7 +89,7 @@ TEST(NavMaterialRaster, SegmentPrefersMasksWithPriorityAndFlip) {
 
 TEST(NavMaterialRaster, SegmentFallsBackToSatelliteWithoutMasks) {
   cvc::app app;
-  const fs::path dir = fs::temp_directory_path() / "cvc_matraster_sat_test";
+  const cvc_test::TempPath dir("cvc_matraster_sat_test");
   fs::create_directories(dir);
   std::ofstream(dir / "terrain.json")
       << R"({"rows":2,"cols":2,"bounds":{"min_x":-8,"min_y":-8,"max_x":8,"max_y":8}})";

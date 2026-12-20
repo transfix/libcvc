@@ -566,6 +566,46 @@ TEST_F(EvaluatorStateCodecTest, StateStillReadingItsScript) {
   EXPECT_EQ(std::get<int64_t>(ev->run(restored).v), 42);
 }
 
+TEST_F(EvaluatorStateCodecTest, AClewScriptStillBeingReadIsReadAsClewAfterARestore) {
+  // A snapshot taken mid-read keeps the script's dialect: read again as s-expressions, this
+  // script would be the four forms x, <-, 20 and (+ x 22)... and fail on the unbound x.
+  parse_options popts;
+  popts.step_tokens = 2;
+  popts.dialect = text_dialect::clew;
+  const std::string script = "x <- 20\n+ x 22\n";
+  auto state = ev->create_state(script, nullptr, popts);
+  ev->step(state); // part way through reading
+  ASSERT_TRUE(state.reading);
+
+  auto &node = ctx.root()("__es_reading_clew__");
+  encode_evaluator_state(node, state);
+  EXPECT_EQ(node("reading")("dialect").value(), "clew");
+  auto restored = decode_evaluator_state(node);
+  ASSERT_TRUE(restored.reading);
+  EXPECT_EQ(restored.reading->source(), script);
+  EXPECT_EQ(restored.reading->options().dialect, text_dialect::clew);
+
+  ASSERT_TRUE(restored.global_env);
+  environment_ptr root_env = restored.global_env;
+  while (root_env->outer)
+    root_env = root_env->outer;
+  const auto builtins_env = builtins::make_default_environment(); // must outlive the loop
+  for (auto &[name, val] : builtins_env->bindings)
+    root_env->set(name, val);
+  EXPECT_EQ(std::get<int64_t>(ev->run(restored).v), 42);
+
+  // An s-expression script's snapshot has no dialect, as before clew.
+  parse_options classic;
+  classic.step_tokens = 2;
+  auto other = ev->create_state(std::string("(set x 20) (+ x 22)"), nullptr, classic);
+  ev->step(other);
+  ASSERT_TRUE(other.reading);
+  auto &other_node = ctx.root()("__es_reading_sexp__");
+  encode_evaluator_state(other_node, other);
+  EXPECT_EQ(other_node.findDescendant("reading.dialect"), nullptr);
+  EXPECT_EQ(decode_evaluator_state(other_node).reading->options().dialect, text_dialect::sexp);
+}
+
 TEST_F(EvaluatorStateCodecTest, PausedState) {
   // Run a program partially (10 steps of a loop)
   auto state =
@@ -688,6 +728,49 @@ TEST_F(EvaluatorStateCodecTest, AnAndRestoredMidWayGoesOnFromItsNextArgument) {
   ev2->run(restored);
   ASSERT_TRUE(restored.done);
   EXPECT_EQ(to_string(restored.result), "#f");
+}
+
+TEST_F(EvaluatorStateCodecTest, AnOuterAssignmentRestoredMidWayWritesTheEnclosingScope) {
+  // Stopped inside (<<- n ...) in a function, its value still being evaluated: the frame's phase
+  // (set_outer_value) round-trips, and the restored run assigns the global n the caller reads.
+  auto state = ev->create_state(
+      std::string("(begin (set n 1) (defun bump () (<<- n (+ n (begin 1)))) (bump) n)"));
+  bool inside = false;
+  while (!inside && !ev->step(state))
+    for (const eval_frame &f : state.stack)
+      inside = inside || f.phase == eval_phase::set_outer_value;
+  ASSERT_TRUE(inside);
+  ASSERT_FALSE(state.done);
+  auto &node = ctx.root()("__es_assign_outer__");
+  encode_evaluator_state(node, state);
+  // The decoded global scope binds bump, whose closure captures that scope: decode in a context
+  // whose registry frees the cycle once `restored` is gone (made before it, so it outlives it).
+  cycle_registry_ptr registry = make_cycle_registry();
+  exec_context decode_ctx;
+  decode_ctx.registry = registry.get();
+  auto restored = decode_evaluator_state(node, &decode_ctx);
+  bool phase_kept = false;
+  for (const eval_frame &f : restored.stack)
+    phase_kept = phase_kept || f.phase == eval_phase::set_outer_value;
+  EXPECT_TRUE(phase_kept);
+  auto builtins_env = builtins::make_default_environment();
+  auto patch_env = [&](environment_ptr env) {
+    if (!env)
+      return;
+    while (env->outer)
+      env = env->outer;
+    for (auto &[name, val] : builtins_env->bindings)
+      env->set(name, val);
+  };
+  patch_env(restored.global_env);
+  for (auto &frame : restored.stack) {
+    patch_env(frame.env);
+    patch_env(frame.extra_env);
+  }
+  auto ev2 = std::make_unique<stackless_evaluator>(builtins::make_default_environment());
+  ev2->run(restored);
+  ASSERT_TRUE(restored.done);
+  EXPECT_EQ(to_string(restored.result), "2");
 }
 
 TEST_F(EvaluatorStateCodecTest, WithMacros) {
@@ -3784,6 +3867,92 @@ TEST(RestoreEnv, OneMembersNativesDontReachAnother) {
   EXPECT_EQ(to_string(*to.sched.get_result(one)), "\"unbound\"");
 }
 
+// SH17f: restore_env::account charges a restored member to that frame account, as
+// execute_options::account charges a new process: held at its limit until the next frame. A member
+// restored without one runs unbudgeted, as before. Killed and reaped, the held member leaves
+// nothing of the account in the scheduler.
+TEST(RestoreEnv, AMemberIsChargedToTheAccountGivenAndOneWithoutRunsOn) {
+  cvc::app app;
+  async_world from(app);
+  const int held =
+      from.submit("(begin (msg-recv \"fam.go0\") (set x 0) (while #t (set x (+ x 1))))");
+  const int unbudgeted =
+      from.submit("(begin (msg-recv \"fam.go1\") (set i 0) (while (< i 2000) (set i (+ i 1))) i)");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(held) && from.waiting(unbudgeted); }));
+  cvc::state &node = from.tree("snap");
+  const family_check check =
+      from.sched.snapshot_family(std::vector<int>{held, unbudgeted}, node, {});
+  ASSERT_TRUE(check.ok()) << check.message;
+
+  async_world to(app);
+  auto account = std::make_shared<frame_account>();
+  account->max_steps = 300;
+  int calls = 0;
+  const family_restored back = to.sched.restore_family(node, [&](const process &p) {
+    ++calls;
+    return restore_env{to.env, nullptr, nullptr, p.pid == held ? account : nullptr};
+  });
+  ASSERT_TRUE(back.ok()) << back.refused;
+  ASSERT_EQ(calls, 2) << "one environment each: the account is only the held member's";
+  EXPECT_EQ(to.sched.accounts_seen(), 1u);
+  for (int p : back.pids)
+    ASSERT_TRUE(to.sched.thaw(p));
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.go0", value_t(std::string("go"))), 1);
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.go1", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return account->held.load() && to.ended(unbudgeted); }))
+      << to.describe(held) << "; " << to.describe(unbudgeted);
+  EXPECT_TRUE(to.waiting(held)) << "held for the next frame";
+  EXPECT_GE(account->steps.load(), 300u);
+  ASSERT_TRUE(to.sched.get_result(unbudgeted)) << to.describe(unbudgeted);
+  EXPECT_EQ(to_string(*to.sched.get_result(unbudgeted)), "2000") << "not held: no account";
+  // The next frame runs the held member again, to the limit again.
+  EXPECT_EQ(to.sched.wake_awaiting(), 1);
+  ASSERT_TRUE(to.pump_until([&] { return account->held.load(); })) << to.describe(held);
+  EXPECT_GE(account->steps.load(), 300u);
+  // Killed and reaped, as an executed process is: the account is the test's alone again (the
+  // scheduler notes it weakly), and once the test lets it go the next frame drops that note.
+  ASSERT_TRUE(to.sched.kill(held));
+  to.sched.reap(held);
+  to.sched.reap(unbudgeted);
+  EXPECT_EQ(account.use_count(), 1);
+  const std::weak_ptr<frame_account> gone = account;
+  account.reset();
+  EXPECT_TRUE(gone.expired());
+  to.sched.wake_awaiting();
+  EXPECT_EQ(to.sched.accounts_seen(), 0u);
+  EXPECT_TRUE(to.sched.check_tables());
+}
+
+// SH17f: restore_with charges its process to the account given, and the process ending releases it
+// as it does a new process's.
+TEST(RestoreEnv, RestoreWithChargesTheAccountGivenUntilItsProcessEnds) {
+  cvc::app app;
+  async_world from(app);
+  const int pid =
+      from.submit("(begin (msg-recv \"fam.go\") (set i 0) (while (< i 500) (set i (+ i 1))) i)");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); }));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  auto account = std::make_shared<frame_account>(); // counted, with no limit
+  const int back = to.sched.restore_with(
+      node, [&](const process &) { return restore_env{to.env, nullptr, nullptr, account}; });
+  EXPECT_EQ(to.sched.accounts_seen(), 1u);
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "500");
+  EXPECT_GE(account->steps.load(), 500u) << "its steps charged to the account";
+  to.sched.reap(back);
+  EXPECT_EQ(account.use_count(), 1);
+  const std::weak_ptr<frame_account> gone = account;
+  account.reset();
+  EXPECT_TRUE(gone.expired());
+  to.sched.wake_awaiting();
+  EXPECT_EQ(to.sched.accounts_seen(), 0u);
+}
+
 // ===========================================================================
 // Moved-away pids (MC.8).
 // ===========================================================================
@@ -3924,5 +4093,63 @@ TEST(MovedAway, OnlyOwnEntriesAndForwardableControls) {
   EXPECT_EQ(dir.forget_moved_away_to("sandbox:3"), 1u);
   EXPECT_FALSE(dir.find(p));
   EXPECT_TRUE(dir.find(q)); // sandbox:4's
+  app.exec_router().set_moved_away_forwarder(nullptr);
+}
+
+// --- S2c (F2) ---
+
+// R2b N-1: a set_priority_as (S2c, S2-Q8: a program's set-priority of a pid in another group) for
+// a pid whose family moved away is not the forwarder's (it takes kill, pause, resume, signal and
+// set_priority) and is settled false: counted in priority_refused, as its target's refusals are,
+// never in control_refused. Before, it was counted nowhere. A forwardable control is not counted.
+TEST(MovedAway, F2_ASetPriorityAsForAMovedPidIsCountedRefused) {
+  cvc::app app;
+  exec_group::options o;
+  o.name = "src";
+  o.app = &app;
+  exec_group g(o);
+  async_scheduler &s = g.sched();
+  execute_options opts;
+  opts.owner = "doc";
+  const int moved = s.execute(std::string("1"), opts);
+  ASSERT_TRUE(s.kill(moved));
+  ASSERT_EQ(s.moved_away(std::vector<int>{moved}, "sandbox:3", {{moved, moved + 100}}), 1u);
+  ASSERT_TRUE(s.reap(moved));
+  std::vector<control_cmd::kind> forwarded;
+  app.exec_router().set_moved_away_forwarder([&](const directory_entry &, const control_cmd &cmd) {
+    forwarded.push_back(cmd.what);
+    return true;
+  });
+  const async_scheduler::ingress_stats before = s.ingress_counters();
+  std::optional<bool> done;
+  control_cmd set;
+  set.what = control_cmd::kind::set_priority_as;
+  set.value = 5;
+  auto caller = std::make_shared<caller_identity>();
+  caller->pid = moved + 1;
+  caller->owner = "doc";
+  set.caller = std::move(caller);
+  set.done = [&](bool r) { done = r; };
+  ASSERT_TRUE(s.post_control(moved, std::move(set)));
+  s.drain_ingress();
+  EXPECT_EQ(done, std::optional<bool>(false));
+  EXPECT_TRUE(forwarded.empty()) << "a set_priority_as was forwarded";
+  async_scheduler::ingress_stats after = s.ingress_counters();
+  EXPECT_EQ(after.priority_refused, before.priority_refused + 1);
+  EXPECT_EQ(after.control_refused, before.control_refused);
+
+  std::optional<bool> paused;
+  control_cmd pause;
+  pause.what = control_cmd::kind::pause;
+  pause.done = [&](bool r) { paused = r; };
+  ASSERT_TRUE(s.post_control(moved, std::move(pause)));
+  s.drain_ingress();
+  EXPECT_EQ(paused, std::optional<bool>(true));
+  EXPECT_EQ(forwarded, std::vector<control_cmd::kind>{control_cmd::kind::pause});
+  after = s.ingress_counters();
+  EXPECT_EQ(after.priority_refused, before.priority_refused + 1);
+  EXPECT_EQ(after.control_refused, before.control_refused);
+
+  app.exec_router().directory().forget_moved_away(moved);
   app.exec_router().set_moved_away_forwarder(nullptr);
 }

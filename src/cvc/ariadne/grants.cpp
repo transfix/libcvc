@@ -34,6 +34,10 @@ constexpr GrantToken kTokens[] = {
     {"access.settings.read", "it reads the settings the parent shares",
      "read the shell's settings"},
     {"request.main_view", "it may ask to be shown in the main view", "ask to fill the main view"},
+    {"request.main_window",
+     "it may ask the user to change the main window's look (a picture, a video, a colour, a "
+     "gradient, or back to the scene)",
+     "change the picture, video or colour behind your windows"},
     {"request.open", "it may ask its shell to open a document as the shell's own application",
      "ask the shell to open other documents"},
     {"net.origin",

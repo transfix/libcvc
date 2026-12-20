@@ -41,6 +41,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/surface_curation.h
   ../../inc/cvc/geometry/surface_curation_params.h
   ../../inc/cvc/geometry/surface_curation_intrinsics.h
+  ../../inc/cvc/geometry/super_secondary.h
+  ../../inc/cvc/geometry/super_secondary_params.h
+  ../../inc/cvc/geometry/super_secondary_intrinsics.h
   ../../inc/cvc/geometry/tiler.h
   ../../inc/cvc/geometry/tiler_params.h
   ../../inc/cvc/geometry/tiler_intrinsics.h
@@ -64,6 +67,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_link_stats.h
   ../../inc/cvc/state/state_write_policy.h
   ../../inc/cvc/state/state_inbound_gate.h
+  ../../inc/cvc/state/state_call_gate.h
   ../../inc/cvc/state/relay_streams.h
   ../../inc/cvc/state/state_identity.h
   ../../inc/cvc/state/state_device_key.h
@@ -142,6 +146,10 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_memory_manager.h
   ../../inc/cvc/state/state_exec/types.h
   ../../inc/cvc/state/state_exec/parser.h
+  ../../inc/cvc/state/state_exec/printer.h
+  ../../inc/cvc/state/state_exec/coverage.h
+  ../../inc/cvc/state/state_exec/coverage_file.h
+  ../../inc/cvc/state/state_exec/coverage_report.h
   ../../inc/cvc/state/state_exec/builtins.h
   ../../inc/cvc/state/state_exec/evaluator.h
   ../../inc/cvc/state/state_exec/stackless_evaluator.h
@@ -197,6 +205,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/contours.h
   ../../inc/cvc/geometry/contour_intrinsics.h
   ../../inc/cvc/mol/blur.h
+  ../../inc/cvc/mol/cif.h
   ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
@@ -210,6 +219,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/volume/segmentation_params.h
   ../../inc/cvc/volume/gradient_vector_diffusion.h
   ../../inc/cvc/volume/gradient_vector_diffusion_params.h
+  ../../inc/cvc/volume/hls_surface.h
+  ../../inc/cvc/volume/hls_surface_params.h
+  ../../inc/cvc/volume/hls_surface_intrinsics.h
   ../../inc/cvc/volume/seed_generators.h
   ../../inc/cvc/volume/seed_generators_params.h
   ../../inc/cvc/volume/segmentation_intrinsics.h
@@ -395,6 +407,8 @@ set(SOURCE_FILES
   geometry/tight_cocone/tight_cocone_intrinsics.cpp
   geometry/curation/surface_curation.cpp
   geometry/curation/surface_curation_intrinsics.cpp
+  geometry/super_secondary/super_secondary.cpp
+  geometry/super_secondary/super_secondary_intrinsics.cpp
   geometry/tiler/tile_contours.cpp
   geometry/tiler/tiler_intrinsics.cpp
   geometry/sliced_ldlt.cpp
@@ -404,6 +418,9 @@ set(SOURCE_FILES
   geometry/contour_intrinsics.cpp
   utility/xml_lite.cpp
   mol/blur.cpp
+  mol/cif.cpp
+  mol/dock.cpp
+  mol/dock_io.cpp
   mol/f2d.cpp
   mol/f2d_io.cpp
   mol/groups.cpp
@@ -421,6 +438,10 @@ set(SOURCE_FILES
   volume/segmentation/seed_generators.cpp
   volume/segmentation/segmentation.cpp
   volume/gradient_vector_diffusion.cpp
+  volume/hls/hls_surface.cpp
+  volume/hls/points_kernels.cpp
+  volume/hls/ses_kernels.cpp
+  volume/hls/hls_surface_intrinsics.cpp
   volume/segmentation/segmentation_intrinsics.cpp
   volume/volume_filter.cpp
   volume/volume_filter_intrinsics.cpp
@@ -448,6 +469,14 @@ set(SOURCE_FILES
   state/state_memory_manager.cpp
   state/state_exec/types.cpp
   state/state_exec/parser.cpp
+  state/state_exec/clew_reader.cpp
+  state/state_exec/coverage.cpp
+  state/state_exec/coverage_file.cpp
+  state/state_exec/coverage_report.cpp
+  state/state_exec/form_class.cpp
+  state/state_exec/form_class.h
+  state/state_exec/assign_forms.cpp
+  state/state_exec/assign_forms.h
   state/state_exec/builtins.cpp
   state/state_exec/exceptions.cpp
   state/state_exec/evaluator.cpp
@@ -458,11 +487,14 @@ set(SOURCE_FILES
   state/state_exec/value_cbor.cpp
   state/state_exec/data_job.cpp
   state/state_exec/json.cpp
+  state/state_exec/parse_text.cpp
+  state/state_exec/printer.cpp
   state/state_exec/native_stack.cpp
   state/state_exec/native_stack.h
   state/state_exec/heap.cpp
   state/state_exec/closure_natives.h
   state/state_exec/builtin_class.h
+  state/state_exec/number_compare.h
   state/state_exec/process.cpp
   state/state_exec/memory_tracker.cpp
   state/state_exec/scheduler.cpp
@@ -473,6 +505,7 @@ set(SOURCE_FILES
   state/state_exec/exec_router.cpp
   state/state_exec/exec_control.cpp
   state/state_exec/intrinsics.cpp
+  state/state_exec/state_inspect.cpp
   state/state_exec/resource_policy.cpp
   state/state_exec/stdlib.cpp
   state/state_exec/exec_coordinator.cpp
@@ -548,7 +581,9 @@ set(SOURCE_FILES
   state/state_link_stats.cpp
   state/state_write_policy.cpp
   state/state_inbound_gate.cpp
+  state/state_call_gate.cpp
   state/relay_streams.cpp
+  state/relay_stream_e2ee.cpp
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
@@ -639,6 +674,8 @@ set(SOURCE_FILES
   nav/nav_panels.cpp
   nav/nav_scrub.cpp
   nav/run_log.cpp
+  nav/run_collection.cpp
+  nav/runs_view.cpp
   nav/rollout_plant.cpp
   nav/dyn4_ledger.cpp
   ph/compose.cpp
@@ -744,9 +781,12 @@ endforeach()
 # sea into its state_hash (OCEAN-AND-WEATHER-ROADMAP.md B5), which a native run and a wasm run
 # must agree on. They call det_math, never libm's transcendentals, and are built without FMA
 # contraction, as for cvc::physics below.
+# So do the models a client predicts its vehicle with (vehicle_kinematics, vehicle_dynamics;
+# ARIADNE_WORLDS.md section 18.7's plant_gate_test holds their kernels to the bit).
 set(_cvc_exact_math_sources algo/det_math.cpp algo/wind_field.cpp ocean/spectrum.cpp ocean/h0.cpp ocean/shore.cpp
                             ocean/fft.cpp ocean/sea_surface.cpp ocean/ewave.cpp
-                            ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp)
+                            ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp
+                            ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp)
 if(NOT MSVC)
   set_source_files_properties(${_cvc_exact_math_sources}
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
@@ -927,6 +967,20 @@ if(NOT MSVC)
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 else()
   set_source_files_properties(${_cvc_filter_exact_sources}
+                              PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+
+# The HLS surface (volume/hls/, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md V4) keeps HLevelSet's
+# float expressions, and its flow tests float thresholds (the narrow band, the shell's distance):
+# a contracted multiply-add would move a voxel across one, so it is built without contraction, as
+# tools/volrover-goldens and tools/texmol-goldens build the legacy code.
+set(_cvc_hls_exact_sources volume/hls/hls_surface.cpp volume/hls/points_kernels.cpp
+                           volume/hls/ses_kernels.cpp)
+if(NOT MSVC)
+  set_source_files_properties(${_cvc_hls_exact_sources}
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(${_cvc_hls_exact_sources}
                               PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 
@@ -1884,6 +1938,9 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/http_client.h ../../inc/cvc/net/net_
 # and the Ariadne host that runs the flows for documents.
 list(APPEND SOURCE_FILES net/json_lite.cpp net/oidc.cpp net/loopback_redirect.cpp net/browser.cpp
   ariadne/oidc_host.cpp)
+# Call tokens (cvc/net/call_token.h, docs/roadmap/ARIADNE_CALLS.md §2.1): the EdDSA JWT TX.WTF signs
+# for each member of a call, checked by arisrv (--call-keys) and, later, by the members.
+list(APPEND SOURCE_FILES net/call_token.cpp)
 # Files that hold a user's secrets (the credential and E2EE stores), and end-to-end encrypted DMs
 # with the keys in the host (cvc/net/e2ee.h, docs/E2EE.md): always compiled; without libsodium
 # (CVC_HAVE_SODIUM, below) every E2EE operation fails saying so.
@@ -1895,17 +1952,26 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/e2ee.h ../../inc/cvc/ariadne/e2ee_in
 list(APPEND SOURCE_FILES net/net_engine.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/net/net_engine.h)
 list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_redirect.h
-  ../../inc/cvc/net/browser.h ../../inc/cvc/ariadne/oidc_host.h)
+  ../../inc/cvc/net/browser.h ../../inc/cvc/ariadne/oidc_host.h ../../inc/cvc/net/call_token.h)
 
 # Ariadne — the context-agnostic UI/scene DSL core (cvc::ariadne). Pure libcvc:
 # the retained Widget tree, the Runtime + reconcile boundary, and direct
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
-list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
+list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_media.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/conference/call_rooms.cpp ariadne/conference/relay_links.cpp ariadne/conference/call_frame.cpp ariadne/conference/call_e2ee.cpp ariadne/conference/audio_tone.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/humanoid_pose.cpp ariadne/humanoid_skin.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
+# SH17d-6b procedural nodes' parameter caps for an application in a process of its own
+list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
+# Document coverage (doc_coverage.h): what a load parsed, the .ari census and its lcov.
+list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
+# ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).
+list(APPEND SOURCE_FILES ariadne/doc_coverage_report.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/doc_coverage.h)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
 # A browser page's loading screen while a runtime loads a document (every runtime: no async JS).
 list(APPEND SOURCE_FILES ariadne/web_loading.cpp)
+# A chart's time x axis (x_time:): its ticks, readouts and ranges (chart_emit.cpp, chart_imgui.cpp).
+list(APPEND SOURCE_FILES ariadne/chart_time.cpp)
 # Documents from links, into the shell: link kinds, pins, the cache per principal and hash, .aria
 # archives and their signatures (docs/roadmap/ARIADNE_SHELL.md 4.12, SH13).
 list(APPEND SOURCE_FILES ariadne/doc_link.cpp ariadne/aria.cpp)
@@ -1934,6 +2000,8 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/saved_settings.h)
 # the binary is src/ari-sandbox. A browser build has the stubs (it starts no process).
 list(APPEND SOURCE_FILES ariadne/sandbox_process.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_process.h)
+# SH17e: the OS sandbox, the shell's side (its token, job and mitigations; its check at Hello).
+list(APPEND SOURCE_FILES ariadne/sandbox_confine.cpp ariadne/sandbox_confine.h)
 # SH17b: the mount's state across the pipe (the replica, which needs the pipe, and the write gate,
 # which does not). Without sandbox processes the replica opens nothing.
 list(APPEND SOURCE_FILES ariadne/sandbox_replica.cpp ariadne/mount_write_gate.cpp)
@@ -1946,6 +2014,26 @@ list(APPEND SOURCE_FILES ariadne/program_host.cpp ariadne/sandbox_programs.cpp
      ariadne/sandbox_calls.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h
      ../../inc/cvc/ariadne/sandbox_programs.h ../../inc/cvc/ariadne/sandbox_calls.h)
+# SH17d: buffers a sandbox process and the shell hand each other in chunks (4.6); the pipe's
+# chunk requests carry them, but the class does not need the pipe.
+list(APPEND SOURCE_FILES ariadne/sandbox_buffers.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_buffers.h)
+# SH17d-5: a sandboxed application's rasters, painted in its process and shown in the shell (4.6):
+# the process's sender and the shell's relays. Neither needs the pipe.
+list(APPEND SOURCE_FILES ariadne/sandbox_rasters.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_rasters.h)
+# SH17d: a sandboxed mount's data decoded in its process: the shell's route and the process's
+# readers (4.6). Without sandbox processes the route has no process and every decode fails.
+list(APPEND SOURCE_FILES ariadne/sandbox_readers.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_readers.h)
+# SH17d-7b: a sandboxed application's players, decoded in its process and presented in the shell
+# (4.6): the shell's feed and route, and the process's players. Neither needs the pipe.
+list(APPEND SOURCE_FILES ariadne/sandbox_players.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_players.h)
+# SH17f: moving a running application out (4.14): the snapshot's bytes and the moved pids'
+# forwarder. It needs no pipe of its own.
+list(APPEND SOURCE_FILES ariadne/sandbox_move.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_move.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
@@ -1957,6 +2045,8 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/ariadne.h
   ../../inc/cvc/ariadne/avatar_sim.h
   ../../inc/cvc/ariadne/avatar_physics.h
+  ../../inc/cvc/ariadne/humanoid_pose.h
+  ../../inc/cvc/ariadne/humanoid_skin.h
   ../../inc/cvc/ariadne/holon.h
   ../../inc/cvc/ariadne/vehicle_kinematics.h
   ../../inc/cvc/ariadne/vehicle_drive.h
@@ -1977,6 +2067,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/host_cli.h
   ../../inc/cvc/ariadne/host_signals.h
   ../../inc/cvc/ariadne/host_warnings.h
+  ../../inc/cvc/ariadne/host_test.h
   ../../inc/cvc/ariadne/scene_adapter.h
   ../../inc/cvc/ariadne/bind.h
   ../../inc/cvc/ariadne/loader.h
@@ -1991,6 +2082,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/world_model_packages.h
   ../../inc/cvc/ariadne/media.h
   ../../inc/cvc/ariadne/media_player.h
+  ../../inc/cvc/ariadne/media_feed.h
   ../../inc/cvc/ariadne/stream_intrinsics.h
   ../../inc/cvc/ariadne/conference/room_intrinsics.h
   ../../inc/cvc/ariadne/conference/room_media_intrinsics.h
@@ -2250,6 +2342,22 @@ target_sources(cvc PRIVATE ${_cvc_ari_schema_cpp})
 install(FILES ${CVC_ARI_SCHEMA_FILE}
         DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne/schema
         COMPONENT libcvc)
+
+# libcvc's world families (docs/roadmap/NAV_RUN_COLLECTIONS.md section 6.1, WF1): every
+# world/families/*.family.json compiled into the library byte for byte and found by name
+# (world_family_named, "cvc:<name>"), never searched for on disk, so every host (native, wasm,
+# pycvc) has the same bytes (WORLD_IDENTITY.md F4). world_family_test pins each name to its id.
+file(GLOB CVC_WORLD_FAMILY_FILES CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_SOURCE_DIR}/world/families/*.family.json)
+set(_cvc_world_families_cpp ${CMAKE_CURRENT_BINARY_DIR}/world/world_families_text.cpp)
+add_custom_command(
+  OUTPUT ${_cvc_world_families_cpp}
+  COMMAND ${CMAKE_COMMAND} -DDIR=${CMAKE_CURRENT_SOURCE_DIR}/world/families
+          -DOUTPUT=${_cvc_world_families_cpp} -P ${PROJECT_SOURCE_DIR}/CMake/CvcEmbedFamilies.cmake
+  DEPENDS ${CVC_WORLD_FAMILY_FILES} ${PROJECT_SOURCE_DIR}/CMake/CvcEmbedFamilies.cmake
+  COMMENT "Embedding the world families"
+  VERBATIM)
+target_sources(cvc PRIVATE ${_cvc_world_families_cpp})
 
 # cvc::net HTTP backend selection (roadmap §13.x). Pick the transport for cvc::net at configure time:
 # Emscripten fetch on wasm, libcurl on native. CVC_ARIADNE_HAVE_HTTP stays defined whenever a real
@@ -3653,6 +3761,9 @@ endif()
 # (`node physics_replay_test.js <trace>`, ci.yml's physics-wasm job).
 option(CVC_BUILD_PHYSICS_REPLAY "Build physics_replay_test even with CVC_BUILD_TESTS off (the wasm replay gate)" OFF)
 set(CVC_PHYSICS_REPLAY_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/physics_replay_trace.json")
+# plant_gate_test, the determinism gate per vehicle plant as a client runs it (ARIADNE_WORLDS.md
+# sections 5 and 18.7), built and run beside it: its trace, recorded once.
+set(CVC_PLANT_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/plant_gate_trace.json")
 function(cvc_setup_physics_replay target)
   target_link_libraries(${target} PRIVATE cvc)
   target_compile_features(${target} PRIVATE cxx_std_17)
@@ -3743,6 +3854,8 @@ else()
   if(CVC_BUILD_PHYSICS_REPLAY)
     add_executable(physics_replay_test tests/physics_replay.cpp)
     cvc_setup_physics_replay(physics_replay_test)
+    add_executable(plant_gate_test tests/plant_gate.cpp)
+    cvc_setup_physics_replay(plant_gate_test)
   endif()
   if(CVC_BUILD_WORLD_GOLDEN)
     add_executable(world_identity_golden_test tests/world_identity_golden_test.cpp)
@@ -3781,6 +3894,20 @@ else()
     target_compile_features(ariadne_saved_settings_web_test PRIVATE cxx_std_20)
     target_link_options(ariadne_saved_settings_web_test PRIVATE -sEXIT_RUNTIME=1
       -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4mb -sFETCH=1)
+    # A relay byte stream's end-to-end encryption (RELAY_STREAMS.md §2.2, X9) as a page runs it:
+    # libsodium's key exchange and secretstream, and the device keys' signatures (OpenSSL).
+    add_executable(relay_stream_e2ee_test tests/relay_stream_e2ee_test.cpp)
+    target_link_libraries(relay_stream_e2ee_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    target_compile_features(relay_stream_e2ee_test PRIVATE cxx_std_20)
+    target_link_options(relay_stream_e2ee_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+      -sSTACK_SIZE=4mb -sFETCH=1)
+    # A call's frames (ARIADNE_CALLS.md §4, CR3) as a page seals and opens them: the known answers
+    # (computed apart from libcvc) and a sender key's wrap, through the page's libsodium.
+    add_executable(call_frame_test tests/call_frame_test.cpp)
+    target_link_libraries(call_frame_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    target_compile_features(call_frame_test PRIVATE cxx_std_20)
+    target_link_options(call_frame_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+      -sSTACK_SIZE=4mb -sFETCH=1)
   endif()
 endif()
 

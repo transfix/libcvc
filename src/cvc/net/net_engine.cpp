@@ -166,6 +166,14 @@ constexpr std::size_t kTlsRecord = 16384;   // the most one TLS record holds
 constexpr std::size_t kTlsPass = 64 * 1024; // the output one write's turn encrypts
 constexpr std::size_t kTlsKeep = 4096;      // a TLS buffer past this is freed once it empties
 
+// ADDRESS as text; an IPv4-mapped one (an IPv4 peer of a dual-stack "::" listener) as its IPv4
+// address, so one client reads the same on either kind of listener.
+std::string address_text(const asio::ip::address &address) {
+  if (address.is_v6() && address.to_v6().is_v4_mapped())
+    return asio::ip::make_address_v4(asio::ip::v4_mapped, address.to_v6()).to_string();
+  return address.to_string();
+}
+
 using counter = std::atomic<std::uint64_t>;
 
 // One thread's counters, for the engine or for one listener. Only the thread that owns the block
@@ -1708,9 +1716,9 @@ void net_engine::impl::adopt(worker &w, tcp::socket socket,
   conn_info &info = conn->info;
   info.id = id;
   info.listener = l->id;
-  info.peer_address = peer.address().to_string();
+  info.peer_address = address_text(peer.address());
   info.peer_port = peer.port();
-  info.local_address = local.address().to_string();
+  info.local_address = address_text(local.address());
   info.local_port = local.port();
 
   // `accepted` waits for TLS's handshake, or for the detection's first byte.

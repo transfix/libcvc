@@ -169,6 +169,11 @@ void ServerLink::close() {
     done(false, cvc::state_exec::value_t(), "the Python program has ended");
 }
 
+bool ServerLink::closed() const {
+  std::lock_guard<std::mutex> lk(event_mu_);
+  return closed_;
+}
+
 bool ServerLink::next(Event &event) {
   std::unique_lock<std::mutex> lk(event_mu_);
   event_cv_.wait(lk, [this] { return closed_ || !events_.empty(); });

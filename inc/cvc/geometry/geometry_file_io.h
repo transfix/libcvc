@@ -2,6 +2,7 @@
 #define __CVC_GEOMETRY_FILE_IO__
 
 #include <boost/shared_ptr.hpp>
+#include <cstddef>
 #include <cvc/core/exception.h>
 #include <cvc/core/file_handler_registry.h>
 #include <cvc/geometry/geometry.h>
@@ -53,6 +54,20 @@ struct geometry_file_io {
   // 11/09/2026 -- Joe R. -- Takes the app, as volume_file_io's readers do.
   virtual geometry read(app &ctx, const std::string &filename) const = 0;
 
+  // ----------------------------------
+  // geometry_file_io::read_from_memory
+  // ----------------------------------
+  // Purpose:
+  //   The geometry in `size` bytes at `data`: a file of this handler's format, `name` naming it
+  //   (its extension, and in errors). A reader that may open no file reads this way (a sandbox
+  //   process: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6). can_read_from_memory says whether a
+  //   handler does; the default doesn't, and throws read_error.
+  // ---- Change History ----
+  // 12/08/2026 -- Joe R. -- Creation (OFF and cvc-raw read from memory).
+  virtual bool can_read_from_memory() const { return false; }
+  virtual geometry read_from_memory(app &ctx, const void *data, std::size_t size,
+                                    const std::string &name) const;
+
   // -----------------------
   // geometry_file_io::write
   // -----------------------
@@ -94,6 +109,21 @@ struct geometry_file_io {
 // 01/11/2014 -- Joe R. -- Creation.
 // 11/09/2026 -- Joe R. -- Takes the app whose handlers it uses; there was one process-wide map.
 geometry read_geometry(app &ctx, const std::string &filename);
+
+// -------------------------
+// read_geometry_from_memory
+// -------------------------
+// Purpose:
+//   The geometry in `size` bytes at `data`, a file named `name` (its extension picks the format),
+//   read by the first of ctx's handlers for the extension that reads from memory and succeeds. No
+//   file is opened. Throws unsupported_geometry_file_type when none can (the message lists each
+//   handler's error). can_read_geometry_from_memory says whether one of ctx's handlers for
+//   `name`'s extension reads from memory.
+// ---- Change History ----
+// 12/08/2026 -- Joe R. -- Creation.
+geometry read_geometry_from_memory(app &ctx, const void *data, std::size_t size,
+                                   const std::string &name);
+bool can_read_geometry_from_memory(app &ctx, const std::string &name);
 
 // --------------
 // write_geometry

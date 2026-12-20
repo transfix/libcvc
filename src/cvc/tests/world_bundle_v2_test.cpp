@@ -12,6 +12,8 @@
 // as a bundle and read back is the same world, a generated world included, and writing what was
 // read gives the same bytes, so its hash is the world's.
 
+#include "temp_path.h"
+
 #include <boost/property_tree/json_parser.hpp>
 #include <cmath>
 #include <cvc/core/app.h>
@@ -270,7 +272,7 @@ TEST(CityBundleV2, ADirectoryReadsAsMemoryDoes) {
   if (!have_glb())
     GTEST_SKIP() << "no glb writer (Assimp off)";
   const city_bundle_files files = city_bundle_bytes(app, small_world_geometry());
-  const auto dir = std::filesystem::temp_directory_path() / "cvc_city_bundle_v2_dir";
+  const cvc_test::TempPath dir("cvc_city_bundle_v2_dir");
   std::filesystem::remove_all(dir);
   write_city_bundle(dir.string(), files);
   const city_bundle b = load_city_bundle(app, dir.string());
@@ -566,7 +568,7 @@ TEST(CityBundleV2, ASmallWorldsGroundIsSizedToIt) {
 // no water (it has no level), and the satellite image as its ground.
 TEST(CityBundleV2, AVersionOneCityIsAWorldToDraw) {
   cvc::app app;
-  const fs::path dir = fs::temp_directory_path() / "cvc_gb3_v1_city";
+  const cvc_test::TempPath dir("cvc_gb3_v1_city");
   fs::remove_all(dir);
   fs::create_directories(dir);
   {
@@ -736,7 +738,7 @@ TEST(CityBundleV2, AWorldsExportsAreItsTerrainForOtherSoftware) {
   for (const auto &[name, bytes] : ex)
     files[name] = bytes;
   EXPECT_EQ(city_bundle_hash(files), hash);
-  const auto dir = fs::temp_directory_path() / "cvc_city_bundle_v2_exports";
+  const cvc_test::TempPath dir("cvc_city_bundle_v2_exports");
   fs::remove_all(dir);
   write_city_bundle(dir.string(), files);
   EXPECT_TRUE(fs::is_regular_file(dir / "export" / "heightmap.png"));

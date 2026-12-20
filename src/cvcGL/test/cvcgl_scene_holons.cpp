@@ -13,6 +13,8 @@
 //   4. one scene drives the document's clock (the main scene, else the first scenes: entry on it)
 //      and the others follow it: the clock runs once a frame, and a scenes: entry's animation at
 //      its rate.
+#include "../../cvc/tests/temp_path.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -70,7 +72,7 @@ static std::string entry_body(const std::string &s) {
 }
 
 static fs::path write_docs() {
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_scene_holons";
+  const fs::path dir = cvc_test::process_temp_path("cvcgl_scene_holons");
   fs::create_directories(dir);
   std::ofstream(dir / "fall.ari", std::ios::binary)
       << "meta: { name: Fall, min_libcvc: \"0.0.0\" }\nscene:\n"
@@ -253,7 +255,7 @@ static void test_scenes_follow_clock(const std::string &doc, const std::string &
 }
 
 static std::string write_follow_doc(const std::string &name, bool with_scene) {
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_scene_holons";
+  const fs::path dir = cvc_test::process_temp_path("cvcgl_scene_holons");
   fs::create_directories(dir);
   std::ofstream out(dir / name, std::ios::binary);
   out << "meta: { name: Follow, min_libcvc: \"0.0.0\" }\nroot:\n  - window: Main\n";

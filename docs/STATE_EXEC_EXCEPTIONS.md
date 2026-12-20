@@ -312,6 +312,12 @@ itself, so a restored exception's built-in class is the shared, read-only one (2
 class, which always has an `init` or `finalize` of its own, is never relinked. pycvc's
 converter applies the same rule (`builtin_class_of_copy`, `exceptions.h`).
 
+The data channel uses the same match. `state-data-set` stores a user-class instance (a user
+exception included) as its fields and its class's chain of names, and `state-data-get` rebuilds
+it with the reader's class of that name only when that class's chain of names is the stored one
+(DI-2; docs/STATE_EXEC_DEVELOPER_GUIDE.md, "The data channel"). A rebuilt `MyErr < ValueError` is
+raised and caught as the reader's own.
+
 A process inside a `with-lock` section can't be snapshotted: the snapshot is refused, naming its
 keys (docs/STATE_EXEC_LOCKS.md 5.8). A process waiting for a lock can: restored, it asks again, at
 the back of the queue, with what was left of its timeout.

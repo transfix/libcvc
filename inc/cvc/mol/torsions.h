@@ -57,7 +57,7 @@ struct residue_torsions {
   kind type = kind::other;
   std::size_t first_atom = 0; // the residue's first atom, an index into the molecule's
   int model = 0;
-  char chain = ' ';
+  std::string chain; // its whole name (atom::chain), empty for none
   int residue_seq = 0;
   char insertion = ' ';
   std::string residue;

@@ -98,9 +98,9 @@ struct view_params {
   int sphere_detail = 1;         // tessellated spheres: an icosahedron subdivided this often
   bool sphere_mesh = false;      // make tessellated spheres (`spheres`) as well as the impostors'
   std::vector<double> b_range;   // b_factor colours: [blue, red]; empty for the drawn atoms' range
-  // Chains not drawn, each a character of the string (' ' for atoms with none). Not a state key:
+  // Chains not drawn, by their whole names (atom::chain; "" for atoms with none). Not a state key:
   // cvcGL's node keeps a visible key per chain and fills this from them.
-  std::string hidden_chains;
+  std::vector<std::string> hidden_chains;
 };
 
 } // namespace mol
@@ -168,8 +168,9 @@ bool is_metal(const std::string &element);
 std::vector<rgb8> atom_colors(const molecule &m, color_scheme scheme,
                               const std::vector<double> &b_range = {});
 
-// The molecule's chains, each once, in the order the file first gives them.
-std::string chain_ids(const molecule &m);
+// The molecule's chains by their whole names, each once, in the order the file first gives them
+// ("" for atoms with none).
+std::vector<std::string> chain_ids(const molecule &m);
 
 struct bond {
   int a = 0, b = 0; // atom indices, a < b
@@ -214,7 +215,7 @@ struct molecule_view {
   std::array<double, 6> bounds{}; // of everything drawn, radii included; zero for nothing
   std::size_t atoms_drawn = 0;
   std::size_t residues = 0; // the trace's residues (cartoon) or the drawn atoms' residues
-  std::string chains;       // every chain of the molecule, as chain_ids gives them
+  std::vector<std::string> chains; // every chain of the molecule, as chain_ids gives them
   std::vector<std::string> warnings;
 };
 

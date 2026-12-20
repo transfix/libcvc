@@ -16,6 +16,7 @@
 // (reasons, eligibility, handoffs, routes, step counts, accept or reject) exactly.
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -23,6 +24,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cvc/nav/coph_learner.h>
+#include <cvc/nav/coph_model.h>
+#include <cvc/nav/detail/coph_math.h>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <string>
@@ -588,4 +591,227 @@ TEST(CophMazeRoute, TheMiddleRowUntilTheDoorCloses) {
   EXPECT_EQ(r.blocked, (std::vector<int>{2}));
   EXPECT_EQ(r.nodes, (std::vector<int>{1, 2, 5, 4}));
   EXPECT_EQ(r.target, (coph_vec2{73 * 0.1, 40 * 0.1}));
+}
+
+namespace {
+
+// GRL-SNAM's demo 2c floors (grl_snam.coph.floor): the 8 x 6 lattice of 1 m blocks, node
+// y * 8 + x at (x, y), its rows' edges and then its columns', less those a wall cuts.
+template <class Keep> coph_network demo_2c_floor(Keep keep) {
+  coph_network net;
+  for (int i = 0; i < 48; ++i)
+    net.nodes.push_back({static_cast<double>(i % 8), static_cast<double>(i / 8)});
+  for (int y = 0; y < 6; ++y)
+    for (int x = 0; x < 7; ++x)
+      if (keep(y * 8 + x, y * 8 + x + 1))
+        net.edges.push_back({y * 8 + x, y * 8 + x + 1});
+  for (int y = 0; y < 5; ++y)
+    for (int x = 0; x < 8; ++x)
+      if (keep(y * 8 + x, (y + 1) * 8 + x))
+        net.edges.push_back({y * 8 + x, (y + 1) * 8 + x});
+  return net;
+}
+
+} // namespace
+
+// Three stalls of GRL-SNAM's topology ladder (docs/coph-ladder/, CVC-Lab/GRL-SNAM#236): a robot
+// beside a wall's end. The dense route's waypoint is clear, but snapped to the 0.1 m grid the
+// line to it falls within the 0.17 m clearance of the wall, so the router says there is no way on,
+// and says it again at every step. With route_snap_fallback set it takes the nearest clear corner
+// of the waypoint's grid cell. The waypoints and routes are maze_learning.maze_route's own
+// (tests/test_coph_coverage_ladder.py's STALLS), with and without the key.
+TEST(CophMazeRoute, BesideAWallsEndTheSnapFallbackFindsAWayOn) {
+  const coph_network aisles =
+      demo_2c_floor([](int a, int b) { return b == a + 1 || a % 8 <= 1; }); // six dead ends
+  const std::vector<std::array<int, 2>> doors_and_walls{{3, 4},   {11, 12}, {19, 20}, {27, 28},
+                                                        {43, 44}, {20, 28}, {21, 29}, {23, 31}};
+  const coph_network rooms = demo_2c_floor([&](int a, int b) {
+    return std::find(doors_and_walls.begin(), doors_and_walls.end(), std::array<int, 2>{a, b}) ==
+           doors_and_walls.end();
+  });
+  ASSERT_EQ(aisles.edges.size(), 52u);
+  ASSERT_EQ(rooms.edges.size(), 74u);
+  // The walls, 0.1 m thick at their drawn size: floor.FLOORS' slabs (x, y, r, hx, hy).
+  std::vector<coph_shape> aisle_walls;
+  for (double y : {0.5, 1.5, 2.5, 3.5, 4.5})
+    aisle_walls.push_back(coph_shape::segment(4.5, y, 0.05, 3.0, 0.0));
+  const std::vector<coph_shape> room_walls{
+      coph_shape::segment(3.5, 1.5, 0.05, 0.0, 2.0), coph_shape::segment(3.5, 5.0, 0.05, 0.0, 0.5),
+      coph_shape::segment(4.5, 2.5, 0.05, 1.0, 0.0), coph_shape::segment(7.0, 2.5, 0.05, 0.5, 0.0)};
+  struct stall {
+    const char *name;
+    const coph_network &net;
+    const std::vector<coph_shape> &walls;
+    coph_vec2 q, goal;
+    std::vector<int> nodes;
+    coph_vec2 way_on;
+  };
+  const stall stalls[] = {
+      {"81001 aisles",
+       aisles,
+       aisle_walls,
+       {1.297, 0.347},
+       {4.0, 0.0},
+       {2, 3, 4},
+       {0x1.e666666666667p+0, 0.0}},
+      {"81004 aisles",
+       aisles,
+       aisle_walls,
+       {1.259, 0.629},
+       {3.0, 1.0},
+       {10, 11},
+       {0x1.e666666666667p+0, 1.0}},
+      {"81005 rooms",
+       rooms,
+       room_walls,
+       {5.711, 2.351},
+       {4.0, 2.0},
+       {21, 20},
+       {0x1.4666666666667p+2, 2.0}},
+  };
+  for (const stall &s : stalls) {
+    // As CoPH-Stagewise routes: no way on, the context untouched.
+    coph_route_context vendored;
+    vendored.reported_geometry = s.walls;
+    coph_route r = coph_maze_route(s.q, s.goal, s.net, vendored, 0);
+    EXPECT_EQ(r.reason, "unsafe_connector") << s.name;
+    EXPECT_TRUE(r.no_route) << s.name;
+    EXPECT_EQ(r.target, s.q) << s.name;
+    EXPECT_EQ(r.nodes, s.nodes) << s.name;
+    EXPECT_FALSE(vendored.target) << s.name;
+
+    coph_route_context ctx;
+    ctx.reported_geometry = s.walls;
+    ctx.route_snap_fallback = true;
+    r = coph_maze_route(s.q, s.goal, s.net, ctx, 0);
+    EXPECT_EQ(r.reason, "maze_graph") << s.name;
+    EXPECT_FALSE(r.no_route) << s.name;
+    EXPECT_EQ(r.nodes, s.nodes) << s.name;
+    EXPECT_EQ(r.target, s.way_on) << s.name; // a corner of the grid cell, bit for bit
+    ASSERT_TRUE(ctx.target) << s.name;
+    EXPECT_EQ(*ctx.target, s.way_on) << s.name;
+    EXPECT_GT(std::hypot(r.target[0] - s.q[0], r.target[1] - s.q[1]), 0.3) << s.name;
+  }
+}
+
+// Stalls of GRL-SNAM's topology ladder after the snap fallback (CVC-Lab/GRL-SNAM#250): a robot,
+// pushed by the other to a wall's 0.17 m clearance, braked at every step until the horizon (on the
+// aisles, seed 81006, 0.1702 m from the wall between aisles 1 and 2). As CoPH-Stagewise guards, the
+// step's end must clear a wall by the clearance plus the stopping distance all round, so from the
+// clearance no step along the wall passes. With guard_brake_path set the wall need only clear the
+// straight braking path, as GRL-SNAM's moving discs do (its local change 12): the agent goes on
+// along the wall, and its step keeps the clearance.
+TEST(CophControl, AtAWallsClearanceTheBrakePathGuardLetsTheAgentSlideAlong) {
+  const coph_network aisles =
+      demo_2c_floor([](int a, int b) { return b == a + 1 || a % 8 <= 1; }); // six dead ends
+  std::vector<coph_shape> walls;
+  for (double y : {0.5, 1.5, 2.5, 3.5, 4.5})
+    walls.push_back(coph_shape::segment(4.5, y, 0.05, 3.0, 0.0));
+  const coph_config cfg = coph_profile();
+  coph_atlas atlas;
+  atlas.cfg = &cfg;
+  atlas.network = &aisles;
+  atlas.geometry = walls;
+  atlas.goal = {7.0, 1.0}; // down aisle 1
+  coph_frozen_stage stage;
+  stage.center = {2.3, 1.3};
+  stage.support = {{2.3, 1.3}};
+  atlas.stages.push_back(stage);
+  const coph_state x{2.2971914459762854, 1.279828057331391, 0.3, 0.0}; // 0.1702 m from y = 1.45
+  ASSERT_NEAR(detail::coph_slab_distance({x[0], x[1]}, walls[1]), 0.1702, 1e-4);
+  const coph_vec2 policy{1.0, 2.0};
+  coph_route_context vendored, ctx;
+  ctx.guard_brake_path = true;
+  const coph_control_of<double> held = coph_control<double>(atlas, x, 0, policy, 0.85, vendored, 0);
+  const coph_control_of<double> on = coph_control<double>(atlas, x, 0, policy, 0.85, ctx, 0);
+  EXPECT_EQ(held.meta.reason, "brake");
+  EXPECT_NE(on.meta.reason, "brake");
+  const coph_state y = coph_flow<double>(x, on.applied, 0.85, cfg.dt);
+  EXPECT_GT(y[0] - x[0], 0.01); // on along the wall
+  for (const coph_shape &w : walls)
+    EXPECT_GE(detail::coph_slab_distance({y[0], y[1]}, w), 0.17 - 1e-9);
+}
+
+// A stall of GRL-SNAM's topology ladder after changes 11 and 12 (CVC-Lab/GRL-SNAM#250): on the
+// islands floor (seed 81004, learning off) the other robot pushed the cleaner 0.17 m past the
+// floor's top edge, 0.67 m from the nearest lane. As CoPH-Stagewise routes, the virtual start
+// links only to nodes the whole line to which stays within the corridor less the 0.17 m
+// clearance, so there is no route, and the agent braked for its last 225 s. With route_rejoin set
+// (GRL-SNAM's local change 13) the router allows the agent's own distance from the network: it
+// returns the Python router's route and waypoint, bit for bit, back towards the lanes.
+TEST(CophMazeRoute, PushedPastTheCorridorsEdgeTheRejoinRoutesBackIn) {
+  // Demo 2c's islands floor (floor.layout("islands")): the blocks (2, 1), (2, 2), (5, 3) and (5, 4)
+  // left out, nodes row by row, then the lanes between neighbours, east-west first.
+  const auto blocked = [](int x, int y) {
+    return (x == 2 && (y == 1 || y == 2)) || (x == 5 && (y == 3 || y == 4));
+  };
+  coph_network net;
+  std::array<std::array<int, 8>, 6> index{};
+  for (int y = 0; y < 6; ++y)
+    for (int x = 0; x < 8; ++x) {
+      index[y][x] = blocked(x, y) ? -1 : static_cast<int>(net.nodes.size());
+      if (!blocked(x, y))
+        net.nodes.push_back({static_cast<double>(x), static_cast<double>(y)});
+    }
+  for (int y = 0; y < 6; ++y)
+    for (int x = 0; x < 7; ++x)
+      if (index[y][x] >= 0 && index[y][x + 1] >= 0)
+        net.edges.push_back({index[y][x], index[y][x + 1]});
+  for (int y = 0; y < 5; ++y)
+    for (int x = 0; x < 8; ++x)
+      if (index[y][x] >= 0 && index[y + 1][x] >= 0)
+        net.edges.push_back({index[y][x], index[y + 1][x]});
+  ASSERT_EQ(net.nodes.size(), 44u);
+  ASSERT_EQ(net.edges.size(), 68u);
+  const std::vector<coph_shape> walls{
+      coph_shape::segment(1.5, 1.5, 0.05, 0.0, 1.0), coph_shape::segment(2.5, 1.5, 0.05, 0.0, 1.0),
+      coph_shape::segment(4.5, 3.5, 0.05, 0.0, 1.0), coph_shape::segment(5.5, 3.5, 0.05, 0.0, 1.0),
+      coph_shape::segment(2.0, 0.5, 0.05, 0.5, 0.0), coph_shape::segment(2.0, 2.5, 0.05, 0.5, 0.0),
+      coph_shape::segment(5.0, 2.5, 0.05, 0.5, 0.0), coph_shape::segment(5.0, 4.5, 0.05, 0.5, 0.0)};
+  const coph_vec2 q{0x1.cb1ac83ce86c3p+1, 0x1.6aa2080db6a64p+2}; // (3.5868, 5.6661)
+  const coph_vec2 goal{2.0, 4.0};
+
+  // As CoPH-Stagewise routes: no route, the context untouched.
+  coph_route_context vendored;
+  vendored.reported_geometry = walls;
+  coph_route r = coph_maze_route(q, goal, net, vendored, 0);
+  EXPECT_EQ(r.reason, "maze_no_route");
+  EXPECT_TRUE(r.no_route);
+  EXPECT_EQ(r.target, q);
+
+  coph_route_context ctx;
+  ctx.reported_geometry = walls;
+  ctx.route_rejoin = true;
+  r = coph_maze_route(q, goal, net, ctx, 0);
+  EXPECT_EQ(r.reason, "maze_graph");
+  EXPECT_FALSE(r.no_route);
+  EXPECT_EQ(r.nodes, (std::vector<int>{39, 32, 31})); // (3, 5), (3, 4), the goal (2, 4)
+  const coph_vec2 way_on{0x1.8cccccccccccdp+1, 0x1.4666666666667p+2}; // (3.1, 5.1)
+  EXPECT_EQ(r.target, way_on);
+  ASSERT_TRUE(ctx.target);
+  EXPECT_EQ(*ctx.target, way_on);
+}
+
+TEST(CophMazeRoute, TheRejoinLeavesAnAgentInsideTheCorridorAlone) {
+  // Inside the corridor the key changes nothing: the crossing's middle row.
+  coph_network net = coph_crossing_network();
+  coph_route_context vendored, ctx;
+  ctx.route_rejoin = true;
+  const coph_route a = coph_maze_route({3.02, 4.01}, {12.0, 4.0}, net, vendored, 0);
+  const coph_route b = coph_maze_route({3.02, 4.01}, {12.0, 4.0}, net, ctx, 0);
+  EXPECT_EQ(a.reason, b.reason);
+  EXPECT_EQ(a.nodes, b.nodes);
+  EXPECT_EQ(a.target, b.target);
+}
+
+TEST(CophMazeRoute, TheSnapFallbackLeavesAClearSnapAlone) {
+  // Where the snapped waypoint is clear, the key changes nothing: the crossing's middle row.
+  coph_network net = coph_crossing_network();
+  coph_route_context vendored, ctx;
+  ctx.route_snap_fallback = true;
+  const coph_route a = coph_maze_route({3.02, 4.01}, {12.0, 4.0}, net, vendored, 0);
+  const coph_route b = coph_maze_route({3.02, 4.01}, {12.0, 4.0}, net, ctx, 0);
+  EXPECT_EQ(a.reason, b.reason);
+  EXPECT_EQ(a.nodes, b.nodes);
+  EXPECT_EQ(a.target, b.target);
 }

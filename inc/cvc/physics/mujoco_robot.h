@@ -93,6 +93,9 @@ struct mujoco_robot_options {
   // floor. A field with holes (NaN) is refused: MuJoCo's height fields have none.
   std::shared_ptr<const cvc::height_field> terrain;
   std::string floor = "floor";
+  // Without a terrain, the floor raised to this height (m), for a flat ground that is not at
+  // z = 0: the start is taken from the ground there. Ignored with a terrain.
+  double floor_height = 0.0;
   double timestep = 0.0; // s; 0 keeps the model's (the Go2's is 0.002)
   // MuJoCo's energies (mjENBL_ENERGY), for energy() and books().
   bool energy = true;
@@ -176,6 +179,10 @@ public:
   // Whether this build has MuJoCo, and which: e.g. "MuJoCo 4.0.0" ("" without it).
   static bool available();
   static std::string version();
+  // How many models this process has compiled. A robot built from the MJCF, ground and options
+  // one of the last few was built from copies that one's compiled model and compiles none (0
+  // without MuJoCo).
+  static std::uint64_t models_compiled();
 
   // Loads options.model, puts the terrain in, places the robot. Throws cvc::physics_error when
   // the model does not load or compile, the floor is missing, the keyframe is unknown, or an
@@ -210,6 +217,9 @@ public:
   // Actuator i's force range (N m), from the model's forcerange, else a motor's ctrlrange.
   double force_min(int i) const;
   double force_max(int i) const;
+  // Actuator i's joint's range (rad, or m on a slide); -inf and +inf for a joint without limits.
+  double joint_min(int i) const;
+  double joint_max(int i) const;
   double mass() const;     // kg, every body
   double timestep() const; // s
   double time() const;     // s since the start
@@ -304,10 +314,16 @@ public:
   // places its start (the options' align_to_terrain and rest_on_terrain), its books begun again.
   // Throws cvc::physics_error for a start off the terrain or not finite.
   void reset(double x, double y, double yaw);
+  // The robot moved rigidly, mid-motion: its floating base translated by BY and turned by TURN
+  // (rad) about +Z through the base, its joints and their speeds kept, its linear velocity turned
+  // with it (the angular is in body axes, and stays). The books take the move as no work: the
+  // energy it starts from moves with the robot's. Without a free joint, nothing.
+  void move_base(const vec3 &by, double turn);
 
 private:
   std::unique_ptr<detail::mujoco_engine> _e;
   std::shared_ptr<const cvc::height_field> _terrain; // for reset(x, y, yaw)
+  double _floor_height = 0.0;                        // ... without one
 };
 
 // A standing trial, as the tests and `cvc mujoco stand` run it: a robot on a plane that rises

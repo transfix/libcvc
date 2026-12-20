@@ -185,6 +185,7 @@ public:
   std::vector<float> grid_tracks() const override;
   void seed_grid_columns(const std::vector<float> &widths) override;
   std::vector<float> grid_columns() const override;
+  int grid_fit_rows() const override;
 
   void begin_disabled() override;
   void end_disabled() override;

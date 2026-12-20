@@ -14,7 +14,9 @@
 #include <cvc/core/app.h>
 #include <cvc/core/exception.h>
 #include <cvc/state/state.h>
+#include <functional>
 #include <gtest/gtest.h>
+#include <string>
 
 TEST(StateWritableLinkTest, DefaultLinkIsNotWritable) {
   cvc::app a;
@@ -259,4 +261,74 @@ TEST(StateWritableLinkTest, DataWriteThroughChainResolvesToTerminalTarget) {
   cvc::state::instance(a)("a").setLinkWritable(true);
   cvc::state::instance(a)("a").data(boost::any(int(42)));
   EXPECT_EQ(cvc::state::instance(a)("c").data<int>(), 42);
+}
+
+// A write through a chain of links lands on its terminal only when every link on the chain writes
+// through (transparent and writable). One that does not (a read-only or an opaque link), anywhere
+// on the chain, refuses it with read_only_error naming that link: following it would write what it
+// only lets be read (SH12: a read-write hole whose target is a read-only hole wrote the read-only
+// hole's target; ariadne_sandbox_test's ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget). Each
+// write form is refused (value, a typed value, data, an atomic update, a path below the link) and
+// the terminal is left as it was. Reads still see through, and a write on the read-only link itself
+// stays on it.
+namespace {
+void expect_refused_through(cvc::app &a, const std::string &hop) {
+  cvc::state &root = cvc::state::instance(a);
+  const auto refused = [&](const std::function<void()> &write, const char *what) {
+    try {
+      write();
+      ADD_FAILURE() << what << " was not refused";
+    } catch (const cvc::read_only_error &e) {
+      EXPECT_NE(std::string(e.what()).find("Cannot write through read-only link: " + hop),
+                std::string::npos)
+          << what << ": " << e.what();
+    }
+  };
+  refused([&] { root("a").value(std::string("w")); }, "value");
+  refused([&] { root("a").value<int>(1); }, "a typed value");
+  refused([&] { root("a").data(boost::any(int(1))); }, "data");
+  refused([&] { root("a").exchangeValue("w"); }, "an atomic update");
+  refused([&] { root.childThroughLinks("a.x").value(std::string("w")); }, "a path below it");
+  EXPECT_EQ(root("c").value(), "c-val");
+  EXPECT_TRUE(root("c").data().empty());
+  EXPECT_EQ(root.findDescendant("c.x"), nullptr);
+}
+} // namespace
+
+TEST(StateWritableLinkTest, WriteThroughChainPastAReadOnlyLinkIsRefused) {
+  cvc::app a;
+  cvc::state &root = cvc::state::instance(a);
+  root("c").value(std::string("c-val"));
+  root("b").linkTo("c", cvc::state::link_mode::transparent); // read-only
+  root("a").linkTo("b", cvc::state::link_mode::transparent);
+  root("a").setLinkWritable(true);
+  expect_refused_through(a, "b");
+  EXPECT_EQ(root("a").resolvedValue(), "c-val") << "a read sees through";
+  root("b").value(std::string("own")); // straight on the read-only link: stays on it
+  EXPECT_EQ(root("c").value(), "c-val");
+}
+
+TEST(StateWritableLinkTest, WriteThroughChainPastAnOpaqueLinkIsRefused) {
+  cvc::app a;
+  cvc::state &root = cvc::state::instance(a);
+  root("c").value(std::string("c-val"));
+  root("b").linkTo("c", cvc::state::link_mode::opaque);
+  root("b").setLinkWritable(true); // ignored for opaque
+  root("a").linkTo("b", cvc::state::link_mode::transparent);
+  root("a").setLinkWritable(true);
+  expect_refused_through(a, "b");
+}
+
+TEST(StateWritableLinkTest, WriteThroughLongerChainNamesTheFirstReadOnlyLink) {
+  cvc::app a;
+  cvc::state &root = cvc::state::instance(a);
+  root("c").value(std::string("c-val"));
+  // r1 and r2 are read-only.
+  root("r2").linkTo("c", cvc::state::link_mode::transparent);
+  root("r1").linkTo("r2", cvc::state::link_mode::transparent);
+  root("w").linkTo("r1", cvc::state::link_mode::transparent);
+  root("w").setLinkWritable(true);
+  root("a").linkTo("w", cvc::state::link_mode::transparent);
+  root("a").setLinkWritable(true);
+  expect_refused_through(a, "r1");
 }

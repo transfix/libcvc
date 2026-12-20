@@ -18,6 +18,8 @@
 // The dynamics need Jolt and YAML; without either, those checks are skipped.
 //
 // NOT assert(): built Release, where NDEBUG makes assert() a no-op.
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1064,7 +1066,7 @@ void test_vehicle_pose_model_base() {
   }
   namespace fs = std::filesystem;
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ariadne_pose_model";
+  const cvc_test::TempPath dir("cvcgl_ariadne_pose_model");
   fs::create_directories(dir, ec);
   const fs::path obj = dir / "block.obj";
   { // a block on its ground plane, longest along x: a model the look fits to the chassis
@@ -1593,7 +1595,7 @@ void test_boat_models_drawn() {
   }
   namespace fs = std::filesystem;
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ariadne_boat_models";
+  const cvc_test::TempPath dir("cvcgl_ariadne_boat_models");
   fs::create_directories(dir, ec);
   const fs::path obj = dir / "y_up_boat.obj";
   {
@@ -1739,7 +1741,7 @@ void test_boat_model_from_data() {
   }
   namespace fs = std::filesystem;
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ariadne_boat_data";
+  const cvc_test::TempPath dir("cvcgl_ariadne_boat_data");
   const fs::path shared = dir / "pkg" / "share" / "cvc-scenes" / "shared";
   fs::create_directories(shared, ec);
   {
@@ -1872,7 +1874,7 @@ void test_node_model_from_data() {
   }
   namespace fs = std::filesystem;
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ariadne_node_model";
+  const cvc_test::TempPath dir("cvcgl_ariadne_node_model");
   const fs::path shared = dir / "pkg" / "share" / "cvc-scenes" / "shared";
   fs::create_directories(shared, ec);
   {

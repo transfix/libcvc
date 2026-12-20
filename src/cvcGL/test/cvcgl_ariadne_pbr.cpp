@@ -11,6 +11,7 @@
 //      nothing on.
 // Offscreen; part A skips where nothing rasterises unless CVC_REQUIRE_RENDER=1.
 
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cmath>
@@ -146,7 +147,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : cvcgl_test::finish("cvcgl_ariadne_pbr");
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_pbr";
+  const cvc_test::TempPath dir("cvcgl_ariadne_pbr");
   fs::create_directories(dir);
   const fs::path doc = dir / "pbr.ari";
   std::ofstream(doc) << kDoc;

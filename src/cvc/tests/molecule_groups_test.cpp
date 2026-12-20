@@ -73,8 +73,8 @@ std::vector<std::string> split(const std::string &s) {
   return t;
 }
 
-mol::atom make_atom(const std::string &name, double x, double y, double z, char chain, int seq,
-                    const std::string &residue = "ALA", int model = 0) {
+mol::atom make_atom(const std::string &name, double x, double y, double z, const std::string &chain,
+                    int seq, const std::string &residue = "ALA", int model = 0) {
   mol::atom a;
   a.name = name;
   a.residue = residue;
@@ -89,15 +89,15 @@ mol::atom make_atom(const std::string &name, double x, double y, double z, char 
 }
 
 // One residue a seq, each its own CA, along x.
-mol::molecule residues(char chain, int from, int to, int model = 0) {
+mol::molecule residues(const std::string &chain, int from, int to, int model = 0) {
   mol::molecule m;
   for (int s = from; s <= to; ++s)
     m.atoms.push_back(make_atom("CA", 3.8 * s, 0, 0, chain, s, "ALA", model));
   return m;
 }
 
-mol::secondary_structure record(mol::secondary_structure::kind k, char chain, int from, int to,
-                                int strand = 0) {
+mol::secondary_structure record(mol::secondary_structure::kind k, const std::string &chain,
+                                int from, int to, int strand = 0) {
   mol::secondary_structure s;
   s.type = k;
   s.chain = chain;
@@ -177,12 +177,13 @@ TEST(MolGroupsLegacy, PhiAndPsiAreTexMolsWhereItsNeighboursAreReal) {
   const mol::molecule m = grl();
   const mol::group_tree t = mol::build_group_tree(m);
   const std::vector<mol::residue_torsions> ours = mol::torsions(m);
-  std::map<std::tuple<char, int, char>, const mol::residue_torsions *> by_key;
+  std::map<std::tuple<std::string, int, char>, const mol::residue_torsions *> by_key;
   for (const mol::residue_torsions &r : ours)
     by_key[{r.chain, r.residue_seq, r.insertion}] = &r;
   // The residues in TexMol's tree order, with its angles.
   struct legacy_residue {
-    char chain, insertion;
+    std::string chain; // "" for none
+    char insertion;
     int seq;
     double phi, psi;
   };
@@ -192,10 +193,11 @@ TEST(MolGroupsLegacy, PhiAndPsiAreTexMolsWhereItsNeighboursAreReal) {
     if (tk.empty() || tk[0] != "residue")
       continue;
     const auto ch = [](const std::string &s) { return s == "_" ? ' ' : s[0]; };
-    legacy.push_back({ch(tk[1]), ch(tk[3]), std::stoi(tk[2]), std::stod(tk[5]), std::stod(tk[6])});
+    legacy.push_back({tk[1] == "_" ? std::string() : tk[1], ch(tk[3]), std::stoi(tk[2]),
+                      std::stod(tk[5]), std::stod(tk[6])});
   }
   // The residue groups by key, to measure TexMol's angle to its own neighbour.
-  std::map<std::tuple<char, int, char>, const mol::group *> group_of;
+  std::map<std::tuple<std::string, int, char>, const mol::group *> group_of;
   for (const mol::group &g : t.groups)
     if (g.type == mol::group::kind::residue)
       group_of[{g.chain, g.residue_seq, g.insertion}] = &g;
@@ -258,13 +260,13 @@ TEST(MolGroupsLegacy, PhiAndPsiAreTexMolsWhereItsNeighboursAreReal) {
 // ---- the tree's rules ----
 
 TEST(MolGroups, HelicesTurnsAndSheets) {
-  mol::molecule m = residues('A', 1, 14);
+  mol::molecule m = residues("A", 1, 14);
   using K = mol::secondary_structure::kind;
-  m.structures.push_back(record(K::helix, 'A', 2, 4));
-  m.structures.push_back(record(K::turn, 'A', 6, 6));
+  m.structures.push_back(record(K::helix, "A", 2, 4));
+  m.structures.push_back(record(K::turn, "A", 6, 6));
   // A sheet of two strands: 8-9 and 12-13. Strand 2 joins strand 1's sheet.
-  m.structures.push_back(record(K::sheet, 'A', 8, 9, 1));
-  m.structures.push_back(record(K::sheet, 'A', 12, 13, 2));
+  m.structures.push_back(record(K::sheet, "A", 8, 9, 1));
+  m.structures.push_back(record(K::sheet, "A", 12, 13, 2));
   const mol::group_tree t = mol::build_group_tree(m);
   EXPECT_EQ(structures_of(t), (structures{{"none", {1}},
                                           {"helix", {2, 3, 4}},
@@ -283,36 +285,36 @@ TEST(MolGroups, HelicesTurnsAndSheets) {
 
 TEST(MolGroups, AHelixWinsOverASheetAndRecordsGoInOrder) {
   using K = mol::secondary_structure::kind;
-  mol::molecule m = residues('A', 1, 8);
-  m.structures.push_back(record(K::helix, 'A', 2, 4));
-  m.structures.push_back(record(K::sheet, 'A', 3, 6, 1)); // overlaps the helix
+  mol::molecule m = residues("A", 1, 8);
+  m.structures.push_back(record(K::helix, "A", 2, 4));
+  m.structures.push_back(record(K::sheet, "A", 3, 6, 1)); // overlaps the helix
   const mol::group_tree t = mol::build_group_tree(m);
   EXPECT_EQ(structures_of(t),
             (structures{{"none", {1}}, {"helix", {2, 3, 4}}, {"sheet", {5, 6}}, {"none", {7, 8}}}));
   // A helix listed before one that comes earlier in the chain: PDBParser matched them in file
   // order, so the first listed is seen and the other never is.
-  mol::molecule n = residues('A', 1, 8);
-  n.structures.push_back(record(K::helix, 'A', 6, 7));
-  n.structures.push_back(record(K::helix, 'A', 2, 3));
+  mol::molecule n = residues("A", 1, 8);
+  n.structures.push_back(record(K::helix, "A", 6, 7));
+  n.structures.push_back(record(K::helix, "A", 2, 3));
   EXPECT_EQ(structures_of(mol::build_group_tree(n)),
             (structures{{"none", {1, 2, 3, 4, 5}}, {"helix", {6, 7}}, {"none", {8}}}));
 }
 
 TEST(MolGroups, ChainsModelsAndNucleicAcids) {
   using K = mol::secondary_structure::kind;
-  mol::molecule m = residues('A', 1, 3, 1);
-  for (const mol::atom &a : residues('B', 1, 2, 1).atoms)
+  mol::molecule m = residues("A", 1, 3, 1);
+  for (const mol::atom &a : residues("B", 1, 2, 1).atoms)
     m.atoms.push_back(a);
-  for (const mol::atom &a : residues('A', 1, 3, 2).atoms)
+  for (const mol::atom &a : residues("A", 1, 3, 2).atoms)
     m.atoms.push_back(a);
-  m.structures.push_back(record(K::helix, 'A', 1, 2));
-  m.atoms.push_back(make_atom("P", 0, 5, 0, 'R', 1, "U", 2));
+  m.structures.push_back(record(K::helix, "A", 1, 2));
+  m.atoms.push_back(make_atom("P", 0, 5, 0, "R", 1, "U", 2));
   const mol::group_tree t = mol::build_group_tree(m);
   ASSERT_EQ(t.groups[0].children.size(), 2u); // two models
   const mol::group &m1 = t.groups[t.groups[0].children[0]];
   const mol::group &m2 = t.groups[t.groups[0].children[1]];
   ASSERT_EQ(m1.children.size(), 2u);
-  EXPECT_EQ(t.groups[m1.children[1]].chain, 'B');
+  EXPECT_EQ(t.groups[m1.children[1]].chain, "B");
   EXPECT_EQ(structures_of(t, 0, 0), (structures{{"helix", {1, 2}}, {"none", {3}}}));
   // Model 2: no structures (PDBParser forgot them), and a nucleic chain.
   ASSERT_EQ(m2.children.size(), 2u);
@@ -322,9 +324,9 @@ TEST(MolGroups, ChainsModelsAndNucleicAcids) {
   // The walk is of the first model only.
   EXPECT_EQ(mol::flatten_atoms(t).size(), 5u);
   // A chain id that comes back starts another chain.
-  mol::molecule back = residues('A', 1, 1);
-  back.atoms.push_back(make_atom("CA", 0, 0, 0, 'B', 1));
-  back.atoms.push_back(make_atom("CA", 0, 0, 0, 'A', 2));
+  mol::molecule back = residues("A", 1, 1);
+  back.atoms.push_back(make_atom("CA", 0, 0, 0, "B", 1));
+  back.atoms.push_back(make_atom("CA", 0, 0, 0, "A", 2));
   EXPECT_EQ(t.groups.empty(), false);
   EXPECT_EQ(mol::build_group_tree(back).groups[1].children.size(), 3u);
   // No atoms: an empty tree.
@@ -353,15 +355,15 @@ TEST(MolTorsions, AminoAcidsEndsAndGaps) {
   // no C (unmeasured).
   mol::molecule m;
   const auto add = [&](int seq, double x0) {
-    m.atoms.push_back(make_atom("N", x0, 0.5, 0, 'A', seq));
-    m.atoms.push_back(make_atom("CA", x0 + 1.2, 0, 0.3, 'A', seq));
-    m.atoms.push_back(make_atom("C", x0 + 2.4, 0.6, -0.2, 'A', seq));
+    m.atoms.push_back(make_atom("N", x0, 0.5, 0, "A", seq));
+    m.atoms.push_back(make_atom("CA", x0 + 1.2, 0, 0.3, "A", seq));
+    m.atoms.push_back(make_atom("C", x0 + 2.4, 0.6, -0.2, "A", seq));
   };
   add(1, 0);
   add(2, 3.7);
   add(3, 7.4);
   add(4, 40);
-  m.atoms.push_back(make_atom("N", 50, 0, 0, 'A', 5));
+  m.atoms.push_back(make_atom("N", 50, 0, 0, "A", 5));
   const std::vector<mol::residue_torsions> t = mol::torsions(m);
   ASSERT_EQ(t.size(), 5u);
   using K = mol::residue_torsions::kind;
@@ -401,7 +403,7 @@ TEST(MolTorsions, Nucleotides) {
                                                                       {"C2'", 4.5, 3, 2},
                                                                       {"N1", 6, 2, 1.5},
                                                                       {"C2", 6.5, 3, 1}})
-      m.atoms.push_back(make_atom(name, x0 + x, y, z, 'R', seq, "U"));
+      m.atoms.push_back(make_atom(name, x0 + x, y, z, "R", seq, "U"));
   };
   add(1, 0, "O3*");
   add(2, 4.6, "O3'"); // its P lies 0.6 Å along x from the first's O3*, at (4.6, 0, 0) vs (4, 4, 2)

@@ -55,10 +55,13 @@
 #include <cvc/geometry/secondary_structures.h>        // mesh_lab's secondary_structures request
 #include <cvc/geometry/secondary_structures_params.h> // ... its parameters as keys
 #include <cvc/geometry/simplify.h>
-#include <cvc/geometry/skeleton.h>                // mesh_lab's skeleton request
-#include <cvc/geometry/skeleton_params.h>         // ... its parameters as keys
-#include <cvc/geometry/surface_curation.h>        // mesh_lab's curation request
-#include <cvc/geometry/surface_curation_params.h> // ... its parameters as keys
+#include <cvc/geometry/skeleton.h>                   // mesh_lab's skeleton request
+#include <cvc/geometry/skeleton_params.h>            // ... its parameters as keys
+#include <cvc/geometry/super_secondary.h>            // mesh_lab's super_secondary request
+#include <cvc/geometry/super_secondary_intrinsics.h> // ... its segments in one geometry
+#include <cvc/geometry/super_secondary_params.h>     // ... its parameters as keys
+#include <cvc/geometry/surface_curation.h>           // mesh_lab's curation request
+#include <cvc/geometry/surface_curation_params.h>    // ... its parameters as keys
 #include <cvc/gl/GeometryNode.h>
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
@@ -255,29 +258,15 @@ bool is_molecule_path(cvc::app &app, const std::string &path) {
 cvc::geometry molecule_mesh(cvc::app &app, const std::string &path,
                             const molecule_surface_spec &spec) {
 #ifdef CVC_ENABLE_MESHER
+  // SH17d-6c the core's (molecule_blur_surface), which a sandbox process makes too.
+  cvc::ariadne::MoleculeSurfaceParams p;
+  p.blobbiness = spec.blobbiness;
+  p.resolution = spec.resolution;
+  p.isovalue = spec.isovalue;
+  p.hydrogens = spec.hydrogens;
   cvc::mol::molecule_read_params rp;
   rp.hydrogens = spec.hydrogens;
-  const cvc::mol::molecule m = cvc::mol::read_molecule(app, path, rp);
-  cvc::mol::blur_params bp;
-  bp.blobbiness = spec.blobbiness;
-  bp.resolution = spec.resolution;
-  const cvc::volume v = cvc::mol::blur(app, m, bp);
-  cvc::geometry g = cvc::iso(v, spec.isovalue);
-  if (g.const_tris().empty()) {
-    double peak = 0.0;
-    for (std::uint64_t z = 0; z < v.ZDim(); ++z)
-      for (std::uint64_t y = 0; y < v.YDim(); ++y)
-        for (std::uint64_t x = 0; x < v.XDim(); ++x)
-          peak = std::max(peak, v(x, y, z));
-    const auto text = [](double x) {
-      char b[32];
-      std::snprintf(b, sizeof b, "%.6g", x);
-      return std::string(b);
-    };
-    throw std::runtime_error("the molecule's surface at isovalue " + text(spec.isovalue) +
-                             " is empty: its density peaks at " + text(peak));
-  }
-  return g;
+  return cvc::ariadne::molecule_blur_surface(app, cvc::mol::read_molecule(app, path, rp), p);
 #else
   (void)app;
   (void)path;
@@ -742,6 +731,9 @@ struct SourceSpec {
   // trusted one. Its file, which its source.* keys name and its programs may write, is checked as
   // it is read (check_source_file), and a model read as a stranger's.
   std::shared_ptr<const ari::ScopePrincipal> sandbox;
+  // SH17d-6c the node it is for (its id), and the scope whose process parses its file
+  // (SceneNode::process; scene_geometry.h's SceneSourceOrigin): "" reads it here.
+  std::string node, process;
   // mesh_lab, a molecule file (.pdb, .ent, .pqr): its surface is the isosurface at `isovalue` of
   // its blur map (cvc::mol::blur, TexMol's GOABlur) with this blobbiness and grid spacing, of its
   // heavy atoms unless `hydrogens`. The defaults are TexMol's: near the van der Waals surface.
@@ -753,9 +745,17 @@ struct SourceSpec {
     return type + "|" + file + "|" + std::to_string(dim) + "|" + algorithm + "|" + up + "|" +
            (flip ? "1" : "0") + "|" + std::to_string(height) + "|" + base_dir + "|" +
            std::to_string(blobbiness) + "|" + std::to_string(resolution) + "|" +
-           std::to_string(isovalue) + "|" + (hydrogens ? "1" : "0");
+           std::to_string(isovalue) + "|" + (hydrogens ? "1" : "0") + "|" + process;
   }
 };
+
+ari::SceneSourceOrigin origin_of(const SourceSpec &s) {
+  ari::SceneSourceOrigin o;
+  o.node = s.node;
+  o.process = s.process;
+  o.sandbox = s.sandbox;
+  return o;
+}
 
 char up_axis(const std::string &s) {
   const char c =
@@ -808,27 +808,31 @@ bool is_molecule_file(cvc::app &app, const std::string &path) {
   return is_molecule_path(app, path);
 }
 
-// A molecule's surface: the isosurface of its blur map (SourceSpec says which).
-cvc::geometry molecule_surface(cvc::app &app, const std::string &path, const SourceSpec &s) {
-  molecule_surface_spec m;
-  m.blobbiness = s.blobbiness;
-  m.resolution = s.resolution;
-  m.isovalue = s.isovalue;
-  m.hydrogens = s.hydrogens;
-  return molecule_mesh(app, path, m);
+// A molecule's surface params (SourceSpec says which).
+ari::MoleculeSurfaceParams surface_params_of(const SourceSpec &s) {
+  ari::MoleculeSurfaceParams p;
+  p.blobbiness = s.blobbiness;
+  p.resolution = s.resolution;
+  p.isovalue = s.isovalue;
+  p.hydrogens = s.hydrogens;
+  return p;
 }
 
 // A source's mesh, read with app's geometry handlers (or, for a molecule file, its blur map's
-// isosurface) and placed: turned to z-up (and flipped), then fitted when height > 0.
+// isosurface) and placed: turned to z-up (and flipped), then fitted when height > 0. SH17d-6c the
+// file of a node in a process of its own (SourceSpec::process) is parsed there, the molecule's
+// surface made there too (read_scene_source_mesh, _molecule); placed here.
 cvc::geometry load_source_mesh(cvc::app &app, const SourceSpec &s) {
   if (s.file.empty())
     throw std::runtime_error("source.file is empty");
   const ari::ResolvedFile f = resolve_spec_file(app, s);
   if (!f.ok)
     throw std::runtime_error(f.error);
-  cvc::geometry g = is_molecule_file(app, f.path)
-                        ? molecule_surface(app, f.path, s)
-                        : ari::read_scene_mesh_file(app, f.path, s.sandbox != nullptr);
+  const ari::SceneSourceOrigin o = origin_of(s);
+  cvc::geometry g =
+      is_molecule_file(app, f.path)
+          ? ari::read_scene_source_molecule(app, o, "source", s.file, f, surface_params_of(s))
+          : ari::read_scene_source_mesh(app, o, "source", s.file, f);
   g = s.height > 0.0 ? fit_to_ground(g, s.up, s.flip, static_cast<float>(s.height))
                      : turn_up(g, s.up, s.flip);
   if (g.const_normals().size() != g.const_points().size())
@@ -1032,6 +1036,10 @@ struct SkeletonKeys {
 //     surface, a new mesh beside the shown one (which stays), in the child <id>_curated (tag
 //     `curated`, view.show); info.{points, tunnels, pockets, voids, filled, kept, triangles}; data
 //     <node>.curation.surface.
+//   super_secondary (cvc::super_secondary_structures, V3): the largest segments of the mesh's
+//     inside in one geometry, a colour each, in the child <id>_segments (tag `segments`,
+//     view.show); info.{points, segments, shown, segmented_cells, inside_cells}; data
+//     <node>.super_secondary.{segments, surface} (the watertight surface).
 template <class R> struct ToolRun {
   std::shared_ptr<cvc::result_job<R>> job;
   int pid = -1;           // its sliced task
@@ -1071,6 +1079,12 @@ struct CurationTool : LabTool<cvc::surface_curation_params, cvc::surface_curatio
   std::string show;
 };
 
+struct SuperSecondaryTool : LabTool<cvc::super_secondary_params, cvc::super_secondary_result> {
+  std::weak_ptr<GeometryNode> child;
+  std::string show;
+  cvc::geometry segments; // the shown segments in one geometry (super_secondary_all)
+};
+
 struct MeshKeys {
   std::string request, busy, status, nv, nf;
   std::string smooth_method, smooth_iterations, smooth_lambda, smooth_fix_boundary;
@@ -1087,6 +1101,7 @@ struct MeshLabRT {
   std::string base_dir;
   std::shared_ptr<const ari::ScopePrincipal>
       sandbox;              // SceneNode::sandbox: its source.file, checked
+  std::string id, process;  // SH17d-6c the node's id and SceneNode::process (SourceSpec's)
   bool single_color = true; // the material's use_single_color, restored when no field shows
   std::shared_ptr<const cvc::geometry> source, current; // immutable snapshots
   std::string source_sig;    // the source keys `source` was read from ("" for a primitive)
@@ -1115,6 +1130,7 @@ struct MeshLabRT {
   PocketTool pt;
   SecondaryTool ss;
   CurationTool cu;
+  SuperSecondaryTool sg;
   std::unique_ptr<cvc::async_lane> lane; // last: destroyed (drained, joined) before the rest
 
   ~MeshLabRT() {
@@ -1132,7 +1148,9 @@ struct MeshLabRT {
 };
 
 // Whether a skeleton, pockets or secondary structures run: the mesh they read stays the one shown.
-bool tool_running(const MeshLabRT &rt) { return rt.skel || rt.pt.run || rt.ss.run || rt.cu.run; }
+bool tool_running(const MeshLabRT &rt) {
+  return rt.skel || rt.pt.run || rt.ss.run || rt.cu.run || rt.sg.run;
+}
 
 SourceSpec mesh_source_from_keys(const MeshLabRT &rt) {
   cvc::app &a = *rt.app;
@@ -1145,6 +1163,8 @@ SourceSpec mesh_source_from_keys(const MeshLabRT &rt) {
   s.height = std::isfinite(h) && h > 0.0 ? h : 0.0;
   s.base_dir = rt.base_dir;
   s.sandbox = rt.sandbox;
+  s.node = rt.id;
+  s.process = rt.process;
   s.blobbiness = ari::read_or<double>(a, rt.k.source_blobbiness, s.blobbiness);
   s.resolution = ari::read_or<double>(a, rt.k.source_resolution, s.resolution);
   s.isovalue = ari::read_or<double>(a, rt.k.source_isovalue, s.isovalue);
@@ -1923,6 +1943,76 @@ void follow_curation(MeshLabRT &rt) {
   }
 }
 
+// ... super_secondary ...
+
+void publish_super_secondary_info(MeshLabRT &rt, const cvc::super_secondary_result *r,
+                                  std::size_t points) {
+  cvc::app &a = *rt.app;
+  const std::string &b = rt.sg.base;
+  publish_count(a, b, "info.points", r != nullptr, double(points));
+  publish_count(a, b, "info.segments", r != nullptr, r ? double(r->features.size()) : 0.0);
+  publish_count(a, b, "info.shown", r != nullptr, r ? double(r->segments.size()) : 0.0);
+  publish_count(a, b, "info.segmented_cells", r != nullptr, r ? double(r->segmented_cells) : 0.0);
+  publish_count(a, b, "info.inside_cells", r != nullptr, r ? double(r->inside_cells) : 0.0);
+  publish_warnings(a, b, r ? &r->warnings : nullptr);
+  publish_parts(
+      a, rt.sg.data,
+      {{"segments", r ? &rt.sg.segments : nullptr}, {"surface", r ? &r->surface : nullptr}});
+}
+
+void follow_super_secondary_view(MeshLabRT &rt) {
+  cvc::app &a = *rt.app;
+  show_child(a, rt.sg.child.lock().get(), rt.sg.have && ari::read_bool_or(a, rt.sg.show, 1) != 0);
+}
+
+// The mesh changed under the segments: they are not this mesh's any more.
+void clear_super_secondary(MeshLabRT &rt) {
+  if (!rt.sg.have)
+    return;
+  rt.sg.have = false;
+  rt.sg.segments = cvc::geometry();
+  if (std::shared_ptr<GeometryNode> c = rt.sg.child.lock())
+    swap_geometry(*c, cvc::geometry());
+  follow_super_secondary_view(rt);
+  publish_super_secondary_info(rt, nullptr, 0);
+  ari::write<std::string>(*rt.app, rt.sg.keys->path("status"),
+                          "cleared: the mesh changed (run it again)");
+}
+
+bool launch_super_secondary(MeshLabRT &rt) {
+  const std::shared_ptr<const cvc::geometry> mesh = rt.current;
+  return launch_tool(
+      rt, rt.sg,
+      [mesh](const cvc::super_secondary_params &p) { return cvc::super_secondary_job(*mesh, p); },
+      "super-secondary structures");
+}
+
+void apply_super_secondary(MeshLabRT &rt, ToolRun<cvc::super_secondary_result> &run) {
+  if (!run.ok) {
+    rt.sg.keys->finished(run.status.empty() ? std::string("stopped") : run.status);
+    return;
+  }
+  const cvc::super_secondary_result &r = run.result;
+  rt.sg.segments = cvc::super_secondary_all(r.segments);
+  if (std::shared_ptr<GeometryNode> c = rt.sg.child.lock())
+    swap_geometry(*c, rt.sg.segments);
+  rt.sg.have = true;
+  follow_super_secondary_view(rt);
+  publish_super_secondary_info(rt, &r, run.points);
+  rt.sg.keys->finished(finished_status(rt, rt.sg,
+                                       "done: " + std::to_string(r.features.size()) +
+                                           " segments (" + std::to_string(r.segments.size()) +
+                                           " shown) from " + std::to_string(run.points) + " points",
+                                       r.warnings.size(), run.params));
+}
+
+void follow_super_secondary(MeshLabRT &rt) {
+  if (const auto done = follow_tool(rt, rt.sg)) {
+    apply_super_secondary(rt, *done);
+    publish_mesh_busy(rt);
+  }
+}
+
 void publish_mesh_stats(MeshLabRT &rt) {
   ari::write<double>(*rt.app, rt.k.nv, static_cast<double>(rt.current->const_points().size()));
   ari::write<double>(*rt.app, rt.k.nf, static_cast<double>(tri_count(*rt.current)));
@@ -1948,6 +2038,7 @@ void set_mesh(MeshLabRT &rt, GeometryNode &node, std::shared_ptr<const cvc::geom
   clear_pockets(rt);
   clear_secondary(rt);
   clear_curation(rt);
+  clear_super_secondary(rt);
 }
 
 void apply_mesh_job(MeshLabRT &rt, GeometryNode &node, MeshJob &j) {
@@ -2069,6 +2160,8 @@ bool run_mesh_request(MeshLabRT &rt, GeometryNode &node, const std::string &req)
     return launch_secondary(rt);
   } else if (req == "curation") {
     return launch_curation(rt);
+  } else if (req == "super_secondary") {
+    return launch_super_secondary(rt);
   } else if (req == "stop") {
     ari::write<std::string>(a, rt.k.status, "nothing to stop");
   } else {
@@ -2093,6 +2186,8 @@ void tick_mesh_lab(MeshLabRT &rt) {
   follow_secondary_view(rt);
   follow_curation(rt);
   follow_curation_view(rt);
+  follow_super_secondary(rt);
+  follow_super_secondary_view(rt);
   if (rt.job) {
     if (!rt.job->done.load(std::memory_order_acquire))
       return; // one job at a time; a request waits in its key
@@ -2141,6 +2236,8 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   spec.height = n.has_fit ? n.fit_height : 0.0;
   spec.base_dir = n.base_dir;
   spec.sandbox = n.sandbox;
+  spec.node = n.id;
+  spec.process = n.process;
   spec.blobbiness = n.props.num("blobbiness", spec.blobbiness);
   spec.resolution = n.props.num("resolution", spec.resolution);
   spec.isovalue = n.props.num("isovalue", spec.isovalue);
@@ -2175,6 +2272,8 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   rt->node = g;
   rt->base_dir = n.base_dir;
   rt->sandbox = n.sandbox;
+  rt->id = n.id;
+  rt->process = n.process;
   rt->single_color = g->getUseSingleColor();
 
   cvc::app &a = *rt->app;
@@ -2327,6 +2426,24 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   if (curated)
     curated->setVisible(false);
   cu.child = curated;
+  // Super-secondary structures: `super_secondary: { ... }` seeds its keys; the segments, a colour
+  // each, show in their own child.
+  SuperSecondaryTool &st = rt->sg;
+  st.request = "super_secondary";
+  st.base = ari::resolve_bind(base, st.request);
+  st.data = g->stateName(st.request);
+  seed_tool(st, pr, "super_secondary", warn_fn);
+  st.keys = std::make_unique<cvc::job_keys>(cvc::state::instance(a), st.base);
+  st.show = seed_bool(a, st.base, "view.show", true);
+  std::shared_ptr<GeometryNode> segments =
+      g->createChild<GeometryNode>(n.id + "_segments", cvc::geometry());
+  if (segments) {
+    segments->setUseSingleColor(false);
+    segments->setAmbient(0.35);
+    segments->setDiffuse(0.75);
+    segments->setVisible(false);
+  }
+  st.child = segments;
 
   auto snapshot = std::make_shared<cvc::geometry>();
   snapshot->copy(geom, true);
@@ -2346,16 +2463,18 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   // The parameter keys now, with their properties (a component labels and bounds its widgets by
   // them), not at the first run. A value that does not parse is reported then.
   read_skeleton_params(*rt);
-  for (cvc::job_keys *keys : {pt.keys.get(), ss.keys.get(), cu.keys.get()}) {
+  for (cvc::job_keys *keys : {pt.keys.get(), ss.keys.get(), cu.keys.get(), st.keys.get()}) {
     keys->idle();
     ari::write<std::string>(a, keys->path("status"), "idle");
   }
   publish_pocket_info(*rt, nullptr, 0);
   publish_secondary_info(*rt, nullptr, 0);
   publish_curation_info(*rt, nullptr, 0);
+  publish_super_secondary_info(*rt, nullptr, 0);
   read_tool_params(*rt, pt);
   read_tool_params(*rt, ss);
   read_tool_params(*rt, cu);
+  read_tool_params(*rt, st);
   // Keys written before the scene was realized (an init: program) name another source: read it
   // first; a request waiting (an init:'s "skeleton") runs after it.
   if (from_file && mesh_source_from_keys(*rt).sig() != rt->source_sig) {
@@ -2394,6 +2513,11 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   curated_tags.push_back("curated");
   if (curated)
     out.nodes.push_back({n.id + "_curated", curated_tags, curated});
+  // ... and the segments `segments`.
+  std::vector<std::string> segment_tags = n.tags;
+  segment_tags.push_back("segments");
+  if (segments)
+    out.nodes.push_back({n.id + "_segments", segment_tags, segments});
 
   out.custom_ticks.push_back([rt](vtkRenderer *) { tick_mesh_lab(*rt); });
   const std::weak_ptr<MeshLabRT> wrt = rt;
@@ -2742,7 +2866,8 @@ struct FeLabRT {
   FeKeys k;
   std::string base_dir;
   std::shared_ptr<const ari::ScopePrincipal>
-      sandbox; // SceneNode::sandbox: its source.file, checked
+      sandbox;             // SceneNode::sandbox: its source.file, checked
+  std::string id, process; // SH17d-6c the node's id and SceneNode::process (SourceSpec's)
   bool single_color = true;
   cvc::volume volume;
   // `volume`'s shared owner, a new one per load: the transfer-function binding follows it.
@@ -2808,7 +2933,8 @@ cvc::volume read_fe_volume(cvc::app &app, const SourceSpec &s) {
   const ari::ResolvedFile f = resolve_spec_file(app, s);
   if (!f.ok)
     throw std::runtime_error(f.error);
-  return cvc::volume(app, f.path);
+  // SH17d-6c a node in a process of its own has its volume parsed there.
+  return ari::read_scene_source_volume(app, origin_of(s), "source", s.file, f);
 }
 
 // A volume source, loaded: its volume, where its elements go (fitted as they are made), and the
@@ -3461,6 +3587,8 @@ SourceSpec fe_source_from_keys(const FeLabRT &rt) {
   s.height = std::isfinite(h) && h > 0.0 ? h : 0.0;
   s.base_dir = rt.base_dir;
   s.sandbox = rt.sandbox;
+  s.node = rt.id;
+  s.process = rt.process;
   return s;
 }
 
@@ -4152,6 +4280,8 @@ SourceSpec fe_source_from_node(const ari::SceneNode &n) {
   s.height = n.has_fit ? n.fit_height : 0.0;
   s.base_dir = n.base_dir;
   s.sandbox = n.sandbox;
+  s.node = n.id;
+  s.process = n.process;
   return s;
 }
 
@@ -4194,6 +4324,8 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   }
   rt->base_dir = n.base_dir;
   rt->sandbox = n.sandbox;
+  rt->id = n.id;
+  rt->process = n.process;
   std::shared_ptr<GeometryNode> g = make_geometry_node(sg, parent, n.id, rt->placeholder);
   if (!g)
     return nullptr;

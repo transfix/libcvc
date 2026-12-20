@@ -455,6 +455,7 @@ shares:
     theme: shell.settings.theme
     kind: shell.settings.main_window.kind
     override: shell.settings.main_window.override
+    change: shell.settings.main_window.change
     window: shell.settings.main_window
     everything: shell.settings
     bad.name: shell.x
@@ -472,9 +473,12 @@ root:
   EXPECT_EQ(names, (std::vector<std::string>{"theme", "kind", "theme_again"}))
       << "beside override, kind is not above it";
   EXPECT_EQ(r.root.shares->settings[0].second, "shell.settings.theme");
-  for (const char *refused : {"'override'", "'window'", "'everything'"})
+  for (const char *refused : {"'override'", "'change'", "'window'", "'everything'"})
     EXPECT_TRUE(warned(r.warnings, std::string("shares: settings: ") + refused + " (")) << refused;
   EXPECT_TRUE(warned(r.warnings, "which main_window: reads override from"));
+  // ARIADNE_SHELL_SH18b.md test 11: change, the user's answer to applications that ask to change
+  // the main window's look, is guarded as override is.
+  EXPECT_TRUE(warned(r.warnings, "which main_window: reads change from"));
   EXPECT_TRUE(warned(r.warnings, "'bad.name' is not a name"));
   EXPECT_TRUE(warned(r.warnings, "'absolute' needs a key of the document's own"));
   EXPECT_TRUE(warned(r.warnings, "'computed' needs a key of the document's own"));

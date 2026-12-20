@@ -936,6 +936,63 @@ class Gate(unittest.TestCase):
                               "extra.ns_per_msg", "--max", "1000000")
         self.assertEqual(code, 0, out)
 
+    # prio.groups_weighted: the 0 groups' share over the 10 groups' within 20% of the CFS ratio
+    # (S2c), judged on weights=on where the runnable groups outnumber the threads pumping them
+    # (extra.excess_groups at least 1).
+    @staticmethod
+    def weighted_point(values, t=1, weights="on", excess=1):
+        out = []
+        for i, v in enumerate(values):
+            r = rec("prio.groups_weighted", {"t": t, "weights": weights, "window_ms": 1000},
+                    rep=i, wall_ns=1)
+            r["extra"] = {"share_over_expected": v, "share_ratio": 9.3 * v, "expected": 9.3}
+            if excess is not None:
+                r["extra"]["excess_groups"] = excess
+            out.append(r)
+        return out
+
+    WEIGHTED_GATE = ["--scenario", "prio.groups_weighted", "--metric",
+                     "extra.share_over_expected", "--min", "0.8", "--max", "1.2"]
+
+    def test_groups_weighted_gate_needs_more_runnable_groups_than_workers(self):
+        p = self.weighted_point
+        run = p([0.95, 1.02, 0.98]) + p([1.1, 1.05, 1.08], t=2)
+        code, out = self.gate(run, *self.WEIGHTED_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("PASS"), 2, out)
+        # Outside 20% either way fails.
+        self.assertEqual(self.gate(run + p([0.7, 0.72, 0.71], t=3), *self.WEIGHTED_GATE)[0], 1)
+        self.assertEqual(self.gate(run + p([1.3, 1.25, 1.28], t=3), *self.WEIGHTED_GATE)[0], 1)
+        # weights=off (the default pool) is recorded, not gated, whatever its share.
+        off = p([0.11, 0.1, 0.11], weights="off") + p([0.1, 0.1, 0.1], t=2, weights="off")
+        code, out = self.gate(run + off, *self.WEIGHTED_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("n/a (weights=off: recorded, not gated)"), 2, out)
+        # A gate on weights=off alone judged nothing: it fails.
+        code, out = self.gate(off, *self.WEIGHTED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("every point is n/a", out)
+        # No more runnable groups than pumping threads: the weights cannot order them, so the
+        # point fails as vacuous, even with a share that would pass.
+        code, out = self.gate(run + p([1.0, 1.0, 1.0], t=3, excess=0), *self.WEIGHTED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("vacuous: extra.excess_groups 0 below 1", out)
+        code, out = self.gate(run + p([1.0, 1.0], t=3, excess=None), *self.WEIGHTED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("vacuous: no extra.excess_groups", out)
+        # A point whose rep failed (a group's pump threw, say) fails the gate.
+        bad = p([1.0, 1.0], t=3)
+        bad[0]["ok"] = False
+        self.assertEqual(self.gate(run + bad, *self.WEIGHTED_GATE)[0], 1)
+        # extra.share_ratio takes the same guard; the scenario's other metrics take none.
+        code, out = self.gate(p([1.0, 1.0], excess=0), "--scenario", "prio.groups_weighted",
+                              "--metric", "extra.share_ratio", "--min", "7.4")
+        self.assertEqual(code, 1, out)
+        self.assertIn("vacuous: extra.excess_groups 0 below 1", out)
+        code, out = self.gate(p([1.0, 1.0], excess=0), "--scenario", "prio.groups_weighted",
+                              "--metric", "extra.expected", "--min", "9")
+        self.assertEqual(code, 0, out)
+
     # Stage 1b's gate: mt.ariadne_docs' small frames wake no helper (GATE_GUARDS). A point's
     # records, as the bench writes them: extra.isolated and extra.any_groups default to every
     # document in an `any` group of its own, extra.wakeable to what exec_pool's wake allows

@@ -5,6 +5,7 @@
 // sits in a load:ed module; and the view's own on_pick: runs too, at the module's prefix.
 // Offscreen; skips where nothing rasterises unless CVC_REQUIRE_RENDER=1.
 
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cstdio>
@@ -108,7 +109,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : 0;
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_node_pick";
+  const cvc_test::TempPath dir("cvcgl_ariadne_node_pick");
   fs::create_directories(dir);
   const fs::path doc = dir / "node_pick.ari";
   std::ofstream(doc) << kDoc;

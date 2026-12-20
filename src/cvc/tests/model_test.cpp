@@ -5,6 +5,9 @@
 // (model::nodes, instances(), placed()): meshes placed and repeated by their
 // nodes, a mirror rewound, and glTF, glb and Collada files read with theirs.
 
+#include "model_gltf_fixtures.h"
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cvc/core/app.h>
@@ -24,6 +27,10 @@
 
 using cvc::geometry;
 using cvc::model;
+using cvc_test::base64;
+using cvc_test::clip_gltf;
+using cvc_test::kHalf;
+using cvc_test::skin_gltf;
 
 namespace {
 
@@ -436,12 +443,13 @@ namespace {
 // Returns "" (with a skip flag set) if the PNG could not be written (no image
 // delegate) — the caller GTEST_SKIP()s in that case.
 std::string write_obj_fixture(cvc::app &app, bool &texture_ok) {
-  // A directory per test case: ctest runs the cases as parallel processes, and two cases writing
-  // the same fixture files raced (one read the PNG while the other was rewriting it, "unknown
-  // image type"). The file names inside stay the same, so the .mtl/.obj references do too.
+  // A directory per test case and process: ctest runs the cases as parallel processes, and two
+  // cases writing the same fixture files raced (one read the PNG while the other was rewriting it,
+  // "unknown image type"); two copies of the binary run the same case at once. The file names
+  // inside stay the same, so the .mtl/.obj references do too.
   const ::testing::TestInfo *test = ::testing::UnitTest::GetInstance()->current_test_info();
-  const std::string dir =
-      ::testing::TempDir() + "cvc_model_test_" + (test ? test->name() : "fixture") + "/";
+  const std::string name = test ? test->name() : "fixture";
+  const std::string dir = cvc_test::process_temp_path("cvc_model_test_" + name).string() + "/";
   std::filesystem::create_directories(dir);
   const std::string obj = dir + "cvc_model_test_mesh.obj";
   const std::string mtl = dir + "cvc_model_test_mesh.mtl";
@@ -567,8 +575,8 @@ TEST(ModelTest, ReadGeometryObjFlatten) {
 
 TEST(ModelTest, StlNoUvs) {
   cvc::app app;
-  const std::string dir = ::testing::TempDir();
-  const std::string stl = dir + "cvc_model_test_tri.stl";
+  cvc_test::TempFiles files;
+  const std::string stl = files.add("cvc_model_test_tri.stl").string();
   {
     std::ofstream os(stl.c_str());
     os << "solid cvc\n";
@@ -593,35 +601,6 @@ TEST(ModelTest, StlNoUvs) {
 // ── files with a node tree ───────────────────────────────────────────────────
 
 namespace {
-
-std::string base64(const std::string &in) {
-  static const char *k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  const auto byte = [&](std::size_t i) {
-    return static_cast<unsigned int>(static_cast<unsigned char>(in[i]));
-  };
-  std::string out;
-  std::size_t i = 0;
-  for (; i + 2 < in.size(); i += 3) {
-    const unsigned int v = (byte(i) << 16) | (byte(i + 1) << 8) | byte(i + 2);
-    out += k[(v >> 18) & 63];
-    out += k[(v >> 12) & 63];
-    out += k[(v >> 6) & 63];
-    out += k[v & 63];
-  }
-  if (i + 1 == in.size()) {
-    const unsigned int v = byte(i) << 16;
-    out += k[(v >> 18) & 63];
-    out += k[(v >> 12) & 63];
-    out += "==";
-  } else if (i + 2 == in.size()) {
-    const unsigned int v = (byte(i) << 16) | (byte(i + 1) << 8);
-    out += k[(v >> 18) & 63];
-    out += k[(v >> 12) & 63];
-    out += k[(v >> 6) & 63];
-    out += '=';
-  }
-  return out;
-}
 
 // A glTF 2.0 file with one triangle mesh, (0,0,0) (1,0,0) (0,1,0), drawn by three nodes under a
 // root moved 10 along x: `left` moved 5 along y; `right` doubled and turned a quarter about z (a
@@ -682,7 +661,8 @@ TEST(ModelNodes, AGltfFilesNodesPlaceItsMeshes) {
 
   // read_geometry (the flattening handler) draws the same, through the default import.
   const ::testing::TestInfo *test = ::testing::UnitTest::GetInstance()->current_test_info();
-  const std::string dir = ::testing::TempDir() + "cvc_model_test_" + test->name() + "/";
+  const std::string dir =
+      cvc_test::process_temp_path(std::string("cvc_model_test_") + test->name()).string() + "/";
   std::filesystem::create_directories(dir);
   const std::string path = dir + "three_nodes.gltf";
   std::ofstream(path, std::ios::binary) << text;
@@ -756,148 +736,6 @@ TEST(ModelNodes, AZUpColladaFileKeepsItsAxesAndUnits) {
 // ── clips, skins and morph targets (posed) ──────────────────────────────────
 
 namespace {
-
-// A glTF buffer built view by view: each add() pads to 4 bytes, appends the bytes, and makes a
-// bufferView and an accessor over them (`meta`: the accessor's other keys).
-struct gltf_bin {
-  std::string bin, views, accessors;
-  int n = 0;
-  int add(const void *p, std::size_t bytes, const std::string &meta) {
-    while (bin.size() % 4)
-      bin.push_back('\0');
-    const std::size_t off = bin.size();
-    bin.append(static_cast<const char *>(p), bytes);
-    views += std::string(n ? "," : "") + "{\"buffer\": 0, \"byteOffset\": " + std::to_string(off) +
-             ", \"byteLength\": " + std::to_string(bytes) + "}";
-    accessors +=
-        std::string(n ? "," : "") + "{\"bufferView\": " + std::to_string(n) + ", " + meta + "}";
-    return n++;
-  }
-  std::string tail() {
-    while (bin.size() % 4)
-      bin.push_back('\0');
-    return "\"bufferViews\": [" + views + "], \"accessors\": [" + accessors +
-           "], \"buffers\": [{\"byteLength\": " + std::to_string(bin.size()) +
-           ", \"uri\": \"data:application/octet-stream;base64," + base64(bin) + "\"}]";
-  }
-};
-
-const double kHalf = 0.70710678118654752; // sin and cos of 45 degrees
-
-// One clip, "act", over four nodes under a root, each drawing a triangle (0,0,0) (1,0,0) (0,1,0):
-// `mover` slides from 0 to (4,0,0) over 2 s; `spinner` turns a quarter about z over 1 s; `stepper`
-// (authored at (0,10,0)) jumps to (0,0,5) at 1 s (STEP); `blobber` draws a mesh whose one morph
-// target lifts its third point 1 along z, at rest weight 0.25, its weight going 0 to 1 over 1 s.
-std::string clip_gltf() {
-  gltf_bin b;
-  const float pos[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
-  const unsigned short idx[3] = {0, 1, 2};
-  const float lift[9] = {0, 0, 0, 0, 0, 0, 0, 0, 1};
-  const float t2[2] = {0, 2}, t1[2] = {0, 1};
-  const float slide[6] = {0, 0, 0, 4, 0, 0};
-  const float turn[8] = {0, 0, 0, 1, 0, 0, static_cast<float>(kHalf), static_cast<float>(kHalf)};
-  const float jump[6] = {0, 0, 0, 0, 0, 5};
-  const float weights[2] = {0, 1};
-  const int a_pos = b.add(
-      pos, sizeof pos,
-      R"("componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0])");
-  const int a_idx =
-      b.add(idx, sizeof idx, R"("componentType": 5123, "count": 3, "type": "SCALAR")");
-  const int a_lift = b.add(
-      lift, sizeof lift,
-      R"("componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 1])");
-  const int a_t2 =
-      b.add(t2, sizeof t2,
-            R"("componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [2])");
-  const int a_slide =
-      b.add(slide, sizeof slide, R"("componentType": 5126, "count": 2, "type": "VEC3")");
-  const int a_t1 =
-      b.add(t1, sizeof t1,
-            R"("componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1])");
-  const int a_turn =
-      b.add(turn, sizeof turn, R"("componentType": 5126, "count": 2, "type": "VEC4")");
-  const int a_jump =
-      b.add(jump, sizeof jump, R"("componentType": 5126, "count": 2, "type": "VEC3")");
-  const int a_w =
-      b.add(weights, sizeof weights, R"("componentType": 5126, "count": 2, "type": "SCALAR")");
-  const auto s = [](int v) { return std::to_string(v); };
-  return R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
- "nodes": [
-  {"name": "root", "children": [1, 2, 3, 4]},
-  {"name": "mover", "mesh": 0},
-  {"name": "spinner", "mesh": 0},
-  {"name": "stepper", "translation": [0, 10, 0], "mesh": 0},
-  {"name": "blobber", "mesh": 1}],
- "meshes": [
-  {"name": "tri", "primitives": [{"attributes": {"POSITION": )" +
-         s(a_pos) + R"(}, "indices": )" + s(a_idx) + R"(}]},
-  {"name": "blob", "weights": [0.25], "primitives": [{"attributes": {"POSITION": )" +
-         s(a_pos) + R"(}, "indices": )" + s(a_idx) + R"(, "targets": [{"POSITION": )" + s(a_lift) +
-         R"(}]}]}],
- "animations": [{"name": "act",
-  "channels": [{"sampler": 0, "target": {"node": 1, "path": "translation"}},
-               {"sampler": 1, "target": {"node": 2, "path": "rotation"}},
-               {"sampler": 2, "target": {"node": 3, "path": "translation"}},
-               {"sampler": 3, "target": {"node": 4, "path": "weights"}}],
-  "samplers": [{"input": )" +
-         s(a_t2) + R"(, "output": )" + s(a_slide) + R"(},
-               {"input": )" +
-         s(a_t1) + R"(, "output": )" + s(a_turn) + R"(},
-               {"input": )" +
-         s(a_t1) + R"(, "output": )" + s(a_jump) + R"(, "interpolation": "STEP"},
-               {"input": )" +
-         s(a_t1) + R"(, "output": )" + s(a_w) + R"(}]}],
- )" + b.tail() +
-         "}";
-}
-
-// A bar of two triangles, (0,0,0) (1,0,0) at its foot on joint j0 and (0,2,0) (1,2,0) at its head
-// on joint j1, j1 one up j0. The clip "bend" turns j1 a quarter about z over 1 s, so the head
-// swings about (0,1,0).
-std::string skin_gltf() {
-  gltf_bin b;
-  const float pos[12] = {0, 0, 0, 1, 0, 0, 0, 2, 0, 1, 2, 0};
-  const unsigned short idx[6] = {0, 1, 2, 1, 3, 2};
-  const unsigned char joints[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
-  const float weights[16] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
-  const float ibm[32] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0,  0, 1,  // j0 at the origin
-                         1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1}; // j1 one up
-  const float t1[2] = {0, 1};
-  const float turn[8] = {0, 0, 0, 1, 0, 0, static_cast<float>(kHalf), static_cast<float>(kHalf)};
-  const int a_pos = b.add(
-      pos, sizeof pos,
-      R"("componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 2, 0])");
-  const int a_idx =
-      b.add(idx, sizeof idx, R"("componentType": 5123, "count": 6, "type": "SCALAR")");
-  const int a_j =
-      b.add(joints, sizeof joints, R"("componentType": 5121, "count": 4, "type": "VEC4")");
-  const int a_w =
-      b.add(weights, sizeof weights, R"("componentType": 5126, "count": 4, "type": "VEC4")");
-  const int a_ibm = b.add(ibm, sizeof ibm, R"("componentType": 5126, "count": 2, "type": "MAT4")");
-  const int a_t1 =
-      b.add(t1, sizeof t1,
-            R"("componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1])");
-  const int a_turn =
-      b.add(turn, sizeof turn, R"("componentType": 5126, "count": 2, "type": "VEC4")");
-  const auto s = [](int v) { return std::to_string(v); };
-  return R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
- "nodes": [
-  {"name": "root", "children": [1, 3]},
-  {"name": "j0", "children": [2]},
-  {"name": "j1", "translation": [0, 1, 0]},
-  {"name": "bar", "mesh": 0, "skin": 0}],
- "skins": [{"joints": [1, 2], "inverseBindMatrices": )" +
-         s(a_ibm) + R"(, "skeleton": 1}],
- "meshes": [{"name": "bar", "primitives": [{"attributes": {"POSITION": )" +
-         s(a_pos) + R"(, "JOINTS_0": )" + s(a_j) + R"(, "WEIGHTS_0": )" + s(a_w) +
-         R"(}, "indices": )" + s(a_idx) + R"(}]}],
- "animations": [{"name": "bend",
-  "channels": [{"sampler": 0, "target": {"node": 2, "path": "rotation"}}],
-  "samplers": [{"input": )" +
-         s(a_t1) + R"(, "output": )" + s(a_turn) + R"(}]}],
- )" + b.tail() +
-         "}";
-}
 
 model read_exact(cvc::app &app, const std::string &text) {
   cvc::model_read_options exact;

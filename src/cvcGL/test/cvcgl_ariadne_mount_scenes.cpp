@@ -15,6 +15,7 @@
 //     when it is opened again;
 //   - closing an application takes its scene, its viewports and its clock down.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cmath>
@@ -116,7 +117,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : 0;
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_mount_scenes";
+  const cvc_test::TempPath dir("cvcgl_ariadne_mount_scenes");
   fs::create_directories(dir);
   std::ofstream(dir / "shell.ari") << kShellDoc;
   std::ofstream(dir / "a.ari") << app_doc("Thirty", "box_a", 30);

@@ -1,6 +1,6 @@
 # mol/INDEX.ari — the molecule collection of the Ariadne component library (docs/ARIADNE.md §6.5):
-# arimol's windows (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6), starting with the molecule
-# view. TexMol's later phases add their windows here (surfaces, pockets, characteristics, docking).
+# arimol's windows (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6): the molecule view and the
+# molecular surface. TexMol's later phases add theirs here (pockets, characteristics, docking).
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -25,5 +25,29 @@ catalog:
     binds: "<prefix>.graphics.root.children.{node}.{style,color_by,atoms,hydrogens,water,spheres,atom_scale,bond_radius,helix_width,sheet_width,ribbon_thickness,coil_radius,subdivisions,b_range,chains.<i>.visible} and the read-only info.*, chains.<i>.{id,atoms}, status, progress, phase; {pick}.* (a viewport's pick: key)"
     for: "a `type: molecule` node: its style (ball-and-stick, space filling, sticks, cartoon), colouring (element, chain, residue, B-factor, structure), atoms, sizes, chains, and the atom a pick landed on"
     args: { node: molecule, title: Molecule, id: molecule_view, pick: molecule_pick }   # defaults
-    note: "never loads a file: the document loads the molecule as app data (data: entries decode .pdb, .ent, .pqr and .xyzr as: molecule)"
+    note: "never loads a file: the document loads the molecule as app data (data: entries decode .pdb, .ent, .cif, .mmcif, .pqr and .xyzr as: molecule)"
     demos: [molecule_view.ari]
+  - component: surface
+    file: surface.ari
+    unit: surface
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, stoppable, status, progress, phase, pid, result, field, stage, ses.*, blur.*, params.*, info.*) and the dataset data.{result}'s outputs surface and field"
+    for: "a molecule's surface (TexMol's, T1 part 2): the field of a molecule the app holds (data.{source}.{item}), its solvent-excluded surface's (mol.ses) or a Gaussian blur (mol.blur), then its isosurface (mol.surface) with the area and the enclosed volume, run as two -start jobs beside the frame, with PP1's parameter panels, Run, Stop and Defaults"
+    args: { source: molecule, item: molecule, result: molecule, job: mol_surface, title: Molecular surface, id: mol_surface }   # defaults
+    note: "no node: call (mol-surface-step JOB RESULT) from on_tick, which starts the surface once the field is done and puts it in the dataset RESULT as its outputs `surface` (the mesh) and `field` (data-put), beside the molecule by default, where a scene node draws it (source: { data: mol, item: surface }); never loads a file"
+  - component: rcsb
+    file: rcsb.ari
+    unit: rcsb
+    nodes: []
+    binds: "<prefix>.{job}.* (query, status, busy, total, start, page, hits.<i>.* as RCSB's data service has them, selected, open.{id,title,url,n}, urls.{search,data,files}, error) and, with data, the dataset data.{data}"
+    for: "the Protein Data Bank at the RCSB (rcsb.org): look a PDB ID up or search the archive's text, a page of entries at a time (ID, title, method, resolution, atoms, year); Open loads the selected entry's mmCIF file (.cif, which every entry has)"
+    args: { job: rcsb, data: "", title: Protein Data Bank, id: rcsb }   # defaults
+    note: "no node; needs the host to allow https://search.rcsb.org, https://data.rcsb.org and https://files.rcsb.org (--net-allow, or a page config's flags): with the network off it says so. Open writes {job}.open.* and bumps open.n for an app with datasets of its own to follow, and with data loads the file into data.{data} (data-load)"
+  - component: dock_results
+    file: dock_results.ari
+    unit: dock_results
+    nodes: []
+    binds: "<prefix>.{job}.* (count, reranked, status, start, page, poses, poses.<i>.* as mol.dock-poses gives them, selected, stats.*, shown.{rank,atoms,n}, source, error) and, with result, the dataset data.{result}'s output molecule"
+    for: "a docking run's poses (F2Dock's pose table, T4): the table the app loaded as data (data.{data}.poses, a .out decoded as: dock_results), a page of rows at a time with the run's statistics; Show, or a double-click on a row, puts the ligand under that pose in the result dataset, where a scene's molecule node draws it beside the receptor"
+    args: { job: dock_results, data: poses, ligand: ligand, result: pose, title: Docking poses, id: dock_results }   # defaults
+    note: "no node: call (dock-results-step JOB DATA) from on_tick, which fills the page again when the dataset's table changes; it never loads a file and holds no copy of the table (mol.dock-poses reads the dataset's own data), and Show is (mol.apply-pose): the posed ligand goes into the dataset RESULT as its output `molecule` (data-put), where a scene node draws it (source: { data: pose, item: molecule })"

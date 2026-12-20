@@ -18,6 +18,8 @@
 // yielding), so each agent drives on its own: a world that adds or removes an agent must then
 // drive every other agent exactly as a world built without it.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -644,7 +646,7 @@ TEST(NavSimWorldAgents, ANewPlaneGetsItsBeliefMaterial) {
 
 TEST(NavPolicyLibrary, LoadsOncePerHash) {
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "cvc_nav_policy_library_test";
+  const cvc_test::TempPath dir("cvc_nav_policy_library_test");
   fs::create_directories(dir);
   const fs::path a = dir / "a.cvcnav", b = dir / "b.cvcnav";
   other_policy().save(a.string());

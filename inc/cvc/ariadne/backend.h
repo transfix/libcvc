@@ -83,6 +83,9 @@ struct StringEdit {
   bool changed = false;
   bool committed = false;
   std::string value;
+  // The commit was the Enter key (or keypad Enter), not focus leaving: the field's window or group
+  // presses its `default: true` button (§5.10).
+  bool entered = false;
 };
 // A message field's edit (Kind::MessageInput). `submitted`: the user sent it (Enter), and `value`
 // is the message; the backend has cleared its field and keeps focus there. `committed` without
@@ -194,6 +197,9 @@ struct TfEdit {
 // marker's kind from its `kind` (chart_marker_kind).
 enum class ChartLine { Solid, Dashed, Dotted, Points };
 enum class ChartMarkerKind { Best, Elbow, Plateau, Note };
+// A time x axis (`x_time:`): every x (the series', the markers', the cursor's) is Unix seconds,
+// shown as a time in UTC or in the local zone. None: plain numbers.
+enum class ChartTime { None, Utc, Local };
 struct ChartSeries {
   std::string label;
   std::vector<double> x, y;   // one x for each y; a y that is not finite is a gap in the line
@@ -216,6 +222,7 @@ struct ChartSpec {
   bool log_y = false;
   ChartLegend legend = ChartLegend::Top;
   std::string x_label;
+  ChartTime x_time = ChartTime::None; // x is Unix seconds, ticked and read out as times
   double cursor = 0.0; // the play-head's x, when has_cursor
   bool has_cursor = false;
   bool pick = false;     // a click picks the nearest x of a shown series (ChartEvent)
@@ -237,6 +244,27 @@ struct ChartBounds {
   double x0 = 0.0, x1 = 0.0, y0 = 0.0, y1 = 0.0;
 };
 ChartBounds chart_bounds(const ChartSpec &spec, const std::vector<char> &shown = {});
+// A time axis' ticks over [lo, hi] (Unix seconds), at most about `max_ticks` of them, on a nice
+// step in the axis' zone: 1, 5, 10, 15 or 30 seconds or minutes; 1, 2, 3, 6 or 12 hours; a day
+// (midnight); a week (Monday); 1, 2, 3 or 6 months; whole years. Under a day a tick reads "14:30"
+// ("14:30:15" under a minute), and one at midnight the date ("Dec 08"); a day reads "Mon 08" over
+// ten days or less, else "Dec 08"; a week "Dec 08"; a month "Dec 2026"; a year "2026". Month and
+// day names are English, whatever the locale.
+struct ChartTick {
+  double at = 0.0;
+  std::string text;
+};
+std::vector<ChartTick> chart_time_ticks(double lo, double hi, ChartTime zone, int max_ticks);
+// One instant for a readout: "Dec 08 14:32 UTC" ("Dec 08 14:32:05 UTC" when `span`, the axis'
+// width in seconds, is under ten minutes). The local zone is named by its abbreviation, or as
+// "UTC+05:30" where the system gives none.
+std::string chart_time_text(double t, ChartTime zone, double span);
+// A range for a heading: "14:00..15:00 UTC" within one day, "Dec 07 15:00..Dec 08 15:00 UTC" over
+// two days or less, "Nov 09..Dec 08 UTC" over 180 days or less, else with the years
+// ("Jan 01 2000..Dec 08 2026 UTC"); seconds too under ten minutes.
+std::string chart_time_range(double lo, double hi, ChartTime zone);
+// What an `x_time:` value says: "utc" (or a true flag) Utc, "local" Local, anything else None.
+ChartTime chart_time_named(const std::string &text);
 // A marker kind's name (best, elbow, plateau, note), and the kind a name says (else Note).
 const char *chart_marker_kind_name(ChartMarkerKind kind);
 ChartMarkerKind chart_marker_kind(const std::string &name);
@@ -768,6 +796,14 @@ public:
   virtual void seed_grid_columns(const std::vector<float> &widths) { (void)widths; }
   virtual std::vector<float> grid_columns() const { return {}; }
 
+  // A table that fills its window (Layout::fill): how many of its rows, after the header, fit in
+  // the height it was given, for the core to write to tree.<id>.fit after the grid closes. The
+  // backend measures it as a text view's fill is measured: the window's height, less where the
+  // rows start and what the window drew after the grid the frame before. 0 where the window fits
+  // its content (it has no height of its own to fill); -1, the default, where the backend does not
+  // measure it (the core writes nothing). Like grid_columns(), it is the last grid's.
+  virtual int grid_fit_rows() const { return -1; }
+
   // Disabled scope (§4 read-lane enabled_when/disabled_when). The core wraps a widget
   // (and its subtree) that a reactive predicate has disabled in begin_disabled()/
   // end_disabled(): it is still drawn but non-interactive (greyed). Balanced like the
@@ -1061,6 +1097,14 @@ public:
   // after its widgets are drawn, so the line's room is its own).
   virtual void begin_max_width(float px) { (void)px; }
   virtual void end_max_width() {}
+  // §3.0.2 a group's `scroll: true`: between begin_scroll and end_scroll (balanced, nested like
+  // begin_max_width, and outside it) the children are drawn in a region as tall as the room left
+  // below it in its window, which scrolls them on its own: a column of tools taller than the window
+  // scrolls beside the views, and the window does not. `id` names the region (the group's). In a
+  // window that fits its content the children are drawn inline, as the window fits them. Default:
+  // inline (a terminal's window scrolls its own lines).
+  virtual void begin_scroll(const char *id) { (void)id; }
+  virtual void end_scroll() {}
 
   // §4.6 widget-level on_drag_start / on_drag_end: one-shot EDGES for the LAST item drawn.
   // item_drag_started(): the item just became active this frame (a press/drag gesture began).
@@ -1127,10 +1171,10 @@ public:
   // A single-line text field bound to a string state key (Kind::InputText; Kind::InputInt reuses it
   // with the core coercing to/from an int). `key` is the stable per-widget id (the resolved state
   // path), like the sliders, so the backend can hold the in-progress text across frames; `current`
-  // is the value in state at frame start. Returns {changed, committed, value}, where committed is
-  // the write edge (Enter or focus-leave). A backend with no text entry still implements it — a
-  // terminal renders the field read-only and reports no edit. `masked` (`password: true`) shows a
-  // mask in place of the text, never the text itself.
+  // is the value in state at frame start. Returns {changed, committed, value, entered}, where
+  // committed is the write edge (Enter or focus-leave) and entered says it was Enter. A backend
+  // with no text entry still implements it — a terminal renders the field read-only and reports no
+  // edit. `masked` (`password: true`) shows a mask in place of the text, never the text itself.
   virtual StringEdit input_text(const char *label, const char *key, const std::string &current,
                                 bool masked) = 0;
 
@@ -1178,6 +1222,24 @@ public:
     (void)name;
     (void)width;
     return false;
+  }
+  // §5.11 lazy loading, as a browser's loading="lazy": whether a picture draw_image(name, width)
+  // would draw at the cursor, `aspect` (height / width) its shape, is in its window's view or
+  // within about a screen of it. The core neither asks the cache for a picture by URI that isn't
+  // (no fetch, no decode, not kept as one the screen shows) nor draws it, and reserve_image keeps
+  // its room. Default true: a backend that lays out after the walk (the terminals) can't tell, and
+  // every picture loads.
+  virtual bool image_near_view(float width, float aspect) const {
+    (void)width;
+    (void)aspect;
+    return true;
+  }
+  // The room draw_image(name, width) takes for a picture of shape `aspect`, taken with nothing
+  // drawn: a picture image_near_view says is far from the view. Default: nothing (a backend whose
+  // image_near_view is always true is never asked).
+  virtual void reserve_image(float width, float aspect) {
+    (void)width;
+    (void)aspect;
   }
 
   // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:

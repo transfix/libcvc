@@ -89,6 +89,19 @@ std::string check_bindings(const cvc::net::NetPolicy &policy, const std::string 
         return what + ": credential " + name + " is bound to " + o.str() +
                ", which is not allowed (add an allow line or --net-allow " + o.str() + ")";
   }
+  // docs/roadmap/ARIADNE_SHELL_SH18b.md 8.3: the media relay's origin allowed, and its credential
+  // bound there, so its ticket request carries the token and the link it answers loads.
+  if (const cvc::net::MediaRelay &r = policy.media_relay(); !r.empty()) {
+    const std::optional<cvc::net::Origin> o = cvc::net::parse_origin(r.url);
+    if (!o || !policy.allows(*o))
+      return what + ": the media relay " + r.url + " is on an origin that is not allowed (add an " +
+             "allow line for " + (o ? o->str() : r.url) + ")";
+    const auto b = policy.credential_bindings().find(r.credential);
+    if (b == policy.credential_bindings().end() ||
+        std::find(b->second.begin(), b->second.end(), *o) == b->second.end())
+      return what + ": the media relay's credential " + r.credential + " is not bound to " +
+             o->str() + " (add a credential line)";
+  }
   return std::string();
 }
 
@@ -359,6 +372,15 @@ std::optional<NetAccess> net_host_access(cvc::app &app) {
   if (!h.live)
     return std::nullopt;
   return h.access;
+}
+
+std::optional<NetAccess> net_user_link_access(cvc::app &app) {
+  const std::optional<NetAccess> host = net_host_access(app);
+  if (!host || (host->policy && host->policy->user_links_kept_to_allowlist()))
+    return std::nullopt;
+  NetAccess a; // no policy (any origin, its redirects too) and no credentials
+  a.live = host->live;
+  return a;
 }
 
 std::optional<NetAccess> net_host_access(cvc::app &app, const std::string &scope) {

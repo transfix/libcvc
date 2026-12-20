@@ -155,6 +155,11 @@
 %ignore cvc::volren::raycaster::view() const;               // keep the mutable overload
 %ignore cvc::volren::raycaster::settings() const;
 %ignore cvc::volren::raycaster::volume_config(std::size_t) const;
+// The stepped raycast is a C++ sliced job (a unique_ptr owning a pass over this raycaster); Python
+// renders whole frames with render().
+%ignore cvc::volren::raycaster::begin_render;
+%ignore cvc::volren::render_pass;
+%ignore cvc::volren::pass_options;
 %include "cvc/volren/raycaster.h"
 %pythonappend cvc::volren::raycaster::raycaster(std::shared_ptr<cvc::app>) %{
     self._pycvc_app = _keepalive(app)

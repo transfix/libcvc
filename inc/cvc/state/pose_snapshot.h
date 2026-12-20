@@ -35,6 +35,9 @@ struct pose_entry {
   std::int32_t qw = 0, qx = 0, qy = 0, qz = 0;
   std::int32_t wx = 0, wy = 0, wz = 0; // with pose_snapshot::kCarriesMotion
   std::int32_t steer = 0;
+  // A humanoid's joint block (ariadne/humanoid_pose.h), absolute, not a difference; empty: none in
+  // this entry (with pose_snapshot::kCarriesJoints). A reader that does not know it reads the rest.
+  std::string joints;
 };
 
 struct pose_snapshot {
@@ -46,6 +49,9 @@ struct pose_snapshot {
   // What the entries carry beyond the pose: kCarriesMotion, their angular velocity and steering
   // angle (OW5n). A relay before it sends neither, which reads as 0 here: not carried.
   static constexpr std::uint32_t kCarriesMotion = 1;
+  // ... kCarriesJoints: a humanoid's entries may carry its joint block (humanoid@1). A relay before
+  // it sends none.
+  static constexpr std::uint32_t kCarriesJoints = 2;
   std::uint32_t carries = 0;
 };
 

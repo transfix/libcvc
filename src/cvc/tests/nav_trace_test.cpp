@@ -14,6 +14,8 @@
 // and one trace replayed on another policy departs only for the agent on that policy, from the
 // first step its coefficients differ (the GRL-SNAM Laboratory's acceptance test 6).
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -158,9 +160,7 @@ trace_options default_options() {
   return o;
 }
 
-std::string temp_path(const char *name) {
-  return (std::filesystem::temp_directory_path() / name).string();
-}
+std::string temp_path(const char *name) { return cvc_test::process_temp_path(name).string(); }
 
 // A policy whose alpha rises near a wall: one SiLU unit on the clearance feature (phi), far below
 // zero (so exactly nothing) more than a few metres out. `gain` is the second build's difference:

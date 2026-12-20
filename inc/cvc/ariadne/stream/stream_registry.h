@@ -12,7 +12,9 @@
 #define __CVC_ARIADNE_STREAM_STREAM_REGISTRY_H__
 
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -53,12 +55,31 @@ public:
   void uninstall(const std::string &token, stream_channel *ch);
   // The live channel for `token`, or nullptr.
   stream_channel *lookup(const std::string &token) const;
+  // The live channel for `token` and its install: every install is numbered anew in this
+  // registry, so a stream closed and opened again under its token (a token is the stream's scope
+  // and id) is told from the one before, even when its channel lands at the same address. A
+  // consumer keeps the install it subscribed against, and compares it. {nullptr, 0} for none.
+  struct live {
+    stream_channel *channel = nullptr;
+    std::uint64_t install = 0;
+  };
+  live find(const std::string &token) const;
   std::size_t size() const;
+
+  // ARIADNE_SHELL_SH17.md SH17d-7c: the scopes whose state is a sandbox process's replica, an
+  // application that runs in a process of its own (the shell marks its mount's scope while it
+  // does). A stream opened at or under one keeps no descriptor (stream_params::descriptor), so
+  // nothing of it crosses into that process's tree, and (stream-open) bounds what it opens there.
+  void set_process_scope(const std::string &scope, bool on);
+  // The marked scope that `root_path` is or is under (the innermost), or "".
+  std::string process_scope_of(const std::string &root_path) const;
 
 private:
   stream_registry() = default;
   mutable std::mutex mu_;
-  std::unordered_map<std::string, stream_channel *> by_token_;
+  std::unordered_map<std::string, live> by_token_;
+  std::uint64_t installs_ = 0;
+  std::set<std::string> process_scopes_;
 };
 
 } // namespace stream
