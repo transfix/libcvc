@@ -18,7 +18,7 @@
 // icons). SH17d-5: an application's rasters, painted in its process and shown here: what its
 // process sends of them, and what the shell takes. SH17d-6: the files a mounted scene's nodes
 // name (a mesh, a volume, a texture), parsed in its process. SH17d-6b: procedural nodes' parameter
-// caps, for such an application.
+// caps, for such an application. And contour_lab's contours, with the files beside its file.
 
 #include "model_gltf_fixtures.h"
 #include "temp_path.h"
@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <boost/any.hpp>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cvc/ariadne/data.h>
@@ -1600,4 +1601,164 @@ TEST_F(Readers, AGeneratedWorldsFilesAreReadThereAsTheyAreReadHere) {
       EXPECT_EQ(mt.world->height(x, y), mh.world->height(x, y)) << x << "," << y;
   EXPECT_EQ(route->stats().decoded, 2u); // the library and the DEM
   EXPECT_EQ(route->stats().failed, 0u);
+}
+
+// ---- contour_lab's contours ----
+
+namespace {
+
+// Two components traced on three slices: "axon" on 0-2, "dendrite" on 1-2.
+cvc::contour_stack traced_stack() {
+  cvc::contour_stack s;
+  s.z_spacing = 0.5;
+  s.add(0, "axon", {0, 0, 1, 0, 1, 1, 0, 1});
+  s.add(1, "axon", {0, 0, 2, 0, 1, 1});
+  s.add(2, "axon", {0, 0, 2, 0, 2, 2, 0, 2});
+  s.add(1, "dendrite", {5, 5, 6, 5, 5, 6});
+  s.add(2, "dendrite", {5, 5, 7, 5, 6, 7});
+  return s;
+}
+
+// contour_lab node "lab", whose file the process of scope `process` reads ("": here).
+ca::SceneSourceOrigin lab_origin(const std::string &process) {
+  ca::SceneSourceOrigin o;
+  o.node = "lab";
+  o.process = process;
+  return o;
+}
+
+template <class Read> std::string words_of(Read &&read) {
+  try {
+    read();
+    return std::string();
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+}
+
+} // namespace
+
+// Read params cross as JSON and come back as they were; a field not given keeps its default; what
+// is not such an object, an unknown field and params that are not valid are refused.
+TEST(AriContourSource, ItsReadParamsCrossAsJson) {
+  cvc::contour_read_params p;
+  p.first = 2;
+  p.last = 9;
+  p.include = {"ax.*", "den\"drite"};
+  p.exclude = {"glia"};
+  p.min_points = 4;
+  p.z_spacing = 0.125;
+  p.apply_transforms = false;
+  p.keep_open = true;
+  const cvc::contour_read_params q =
+      ca::contour_read_params_from_json(ca::contour_read_params_json(p));
+  EXPECT_EQ(q.first, p.first);
+  EXPECT_EQ(q.last, p.last);
+  EXPECT_EQ(q.include, p.include);
+  EXPECT_EQ(q.exclude, p.exclude);
+  EXPECT_EQ(q.min_points, p.min_points);
+  EXPECT_EQ(q.z_spacing, p.z_spacing);
+  EXPECT_EQ(q.apply_transforms, p.apply_transforms);
+  EXPECT_EQ(q.keep_open, p.keep_open);
+  EXPECT_EQ(ca::contour_read_params_from_json("{\"first\": \"3\"}").last, -1);
+  EXPECT_EQ(ca::contour_read_params_from_json("").min_points, 3);
+  for (const char *bad : {"[1, 2]", "{\"nope\": \"1\"}", "{\"first\": \"5\", \"last\": \"2\"}",
+                          "{\"include\": \"[\\\"(\\\"]\"}", "{\"first\": {\"a\": 1}}", "{"})
+    EXPECT_THROW(ca::contour_read_params_from_json(bad), std::runtime_error) << bad;
+}
+
+// contour_lab's contours, read in its process with its read params, are the stack read here: a
+// Reconstruct series with the section files beside it, a .cvcc and a .contour, each with the
+// default params and with params that keep some slices and one component. What the shell holds
+// of them counts for the mount.
+TEST_F(Readers, ContourLabsContoursAreReadThereAsTheyAreReadHere) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  for (const char *name : {"s.ser", "s.cvcc", "s.contour"})
+    cvc::write_contours(here, traced_stack(), (dir / name).generic_string());
+  EXPECT_EQ(cvc::contour_files_beside(here, (dir / "s.ser").generic_string()).size(), 3u)
+      << "its sections s.0, s.1 and s.2";
+  EXPECT_TRUE(cvc::contour_files_beside(here, (dir / "s.cvcc").generic_string()).empty());
+
+  // Slices 1 on, and the dendrite alone: a .contour names it by its material, the second.
+  cvc::contour_read_params some;
+  some.first = 1;
+  some.include = {"dend.*", "material_2"};
+  const cvc::contour_read_params params[] = {cvc::contour_read_params{}, some};
+  for (const char *name : {"s.ser", "s.cvcc", "s.contour"}) {
+    SCOPED_TRACE(name);
+    const ca::ResolvedFile f = ca::resolve_node_file(here, name, dir.generic_string());
+    ASSERT_TRUE(f.ok) << f.error;
+    for (std::size_t i = 0; i < std::size(params); ++i) {
+      const cvc::contour_read_params &p = params[i];
+      const cvc::contour_stack sh =
+          ca::read_scene_source_contours(here, lab_origin(""), "source", name, f, p);
+      const cvc::contour_stack st =
+          ca::read_scene_source_contours(shell, lab_origin("m"), "source", name, f, p);
+      EXPECT_EQ(sh.polygon_count(), i == 0 ? 5u : 2u) << "what the params keep, here";
+      EXPECT_TRUE(st == sh) << "there: " << st.polygon_count() << " polygons on "
+                            << st.indices().size() << " slices";
+    }
+  }
+  EXPECT_EQ(route->stats().decoded, 6u);
+  EXPECT_EQ(route->stats().failed, 0u);
+  EXPECT_GT(route->held_bytes(), 0u);
+}
+
+// What the shell refuses of contour_lab's contours, by name: the reader's own words (as it says
+// them here, from memory), a stack past what the mount may still take, and a sandboxed document's
+// file beside its own that is outside its own directory, which is not fetched. In its own
+// directory it is read there, asked for with its principal. Each app has its own routes: in an app
+// with none for its scope the node's file is read nowhere.
+TEST_F(Readers, WhatTheShellRefusesOfContourLabsContoursIsRefusedByName) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  const std::string base = dir.generic_string();
+  const cvc::contour_read_params p;
+
+  const std::string junk = "{ not contours";
+  std::ofstream(dir / "bad.cvcc", std::ios::binary) << junk;
+  const ca::ResolvedFile bf = ca::resolve_node_file(shell, "bad.cvcc", base);
+  const std::string own =
+      words_of([&] { cvc::read_contours_from_memory(here, {{"bad.cvcc", junk}}, "bad.cvcc"); });
+  ASSERT_FALSE(own.empty());
+  EXPECT_EQ(words_of([&] {
+              ca::read_scene_source_contours(shell, lab_origin("m"), "source", "bad.cvcc", bf, p);
+            }),
+            own);
+
+  cvc::contour_stack big;
+  std::vector<double> ring;
+  for (int i = 0; i < 4096; ++i)
+    ring.insert(ring.end(), {std::cos(i * 0.00153398), std::sin(i * 0.00153398)});
+  big.add(0, "ring", ring);
+  cvc::write_contours(here, big, (dir / "big.cvcc").generic_string());
+  const ca::ResolvedFile gf = ca::resolve_node_file(shell, "big.cvcc", base);
+  route->set_room(8 << 10);
+  const std::string why = words_of(
+      [&] { ca::read_scene_source_contours(shell, lab_origin("m"), "source", "big.cvcc", gf, p); });
+  EXPECT_EQ(why.rfind("a buffer of ", 0), 0u) << why;
+  EXPECT_TRUE(contains(why, "bytes that may be taken")) << why;
+  route->set_room(~std::uint64_t{0});
+
+  cvc::write_contours(here, traced_stack(), (dir / "s.ser").generic_string());
+  const ca::ResolvedFile sf = ca::resolve_node_file(shell, "s.ser", base);
+  fs::create_directories(dir / "own");
+  auto elsewhere = std::make_shared<ca::ScopePrincipal>();
+  elsewhere->principal = "file:" + (dir / "own").generic_string();
+  ca::SceneSourceOrigin stranger = lab_origin("m");
+  stranger.sandbox = elsewhere;
+  const std::uint64_t asked = route->stats().asked;
+  const std::string outside =
+      words_of([&] { ca::read_scene_source_contours(shell, stranger, "source", "s.ser", sf, p); });
+  EXPECT_TRUE(contains(outside, "'s.0' is outside its own directory")) << outside;
+  EXPECT_EQ(route->stats().asked, asked) << "nothing asked of it";
+  auto at_home_dir = std::make_shared<ca::ScopePrincipal>();
+  at_home_dir->principal = "file:" + base;
+  stranger.sandbox = at_home_dir;
+  EXPECT_TRUE(ca::read_scene_source_contours(shell, stranger, "source", "s.ser", sf, p) ==
+              cvc::read_contours(here, sf.path, p));
+
+  EXPECT_EQ(words_of([&] {
+              ca::read_scene_source_contours(here, lab_origin("m"), "source", "s.ser", sf, p);
+            }),
+            "its sandbox process is not running");
 }

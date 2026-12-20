@@ -570,6 +570,34 @@ TEST_F(ContourFiles, EachFormatReadsFromMemoryAsFromTheDisk) {
   }
 }
 
+// The files a format reads beside its file on the disk, by path: a series' sections (not a file
+// below it, another series' or a name with no section number), and none for a one-file format, a
+// Tiling configuration (it names its slice files inside it) or an extension no handler reads from
+// memory. Read from memory with them, a series is the one read from the disk.
+TEST_F(ContourFiles, AFormatListsTheFilesItReadsBesideItsFile) {
+  scratch_dir dir("beside");
+  cvc::write_contours(app, sample_stack(), dir.file("series.ser"));
+  cvc::write_contours(app, sample_stack(), dir.file("other.ser"));
+  cvc::write_contours(app, sample_stack(), dir.file("s.cvcc"));
+  fs::create_directories(dir.path / "sub");
+  spit(dir.path / "sub" / "series.4", "below it");
+  spit(dir.path / "series.4x", "no section number");
+  std::vector<std::string> names;
+  std::map<std::string, std::string> bytes{{"series.ser", slurp(dir.path / "series.ser")}};
+  for (const std::string &p : cvc::contour_files_beside(app, dir.file("series.ser"))) {
+    names.push_back(fs::path(p).filename().string());
+    bytes[names.back()] = slurp(p);
+  }
+  EXPECT_EQ(names, (std::vector<std::string>{"series.2", "series.3", "series.5"}));
+  const cvc::contour_files_in_memory files(bytes.begin(), bytes.end());
+  EXPECT_EQ(cvc::read_contours_from_memory(app, files, "series.ser"),
+            cvc::read_contours(app, dir.file("series.ser")));
+  for (const std::string &one :
+       {dir.file("s.cvcc"), (data_dir() / "tiling" / "slices.config").generic_string(),
+        dir.file("s.pcd"), dir.file("s.nope")})
+    EXPECT_TRUE(cvc::contour_files_beside(app, one).empty()) << one;
+}
+
 struct bad_file {
   std::string name, text, says;
 };

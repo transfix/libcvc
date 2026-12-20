@@ -8919,7 +8919,9 @@ processes.max    the most such processes at once (16); past it, a document is re
   - Quit ends its spawned children too, with its process.
 - **The files its scene names** (SH17d-6a). The meshes, volumes and textures its `scene:` nodes
   name (`source: { file }`, an SDF's `mesh:`, `material: { texture }`, its assets' meshes) are
-  parsed in its process. The shell fetches each file as before, sends its bytes, and draws what
+  parsed in its process. So is a `contour_lab`'s contour file, even one a program names later,
+  with the files its format reads beside it (a Reconstruct series' section files); the shell tiles
+  what comes back. The shell fetches each file as before, sends its bytes, and draws what
   comes back once it has checked it; what it holds of them counts toward the application's memory.
   A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
   in the shell's process instead: one that cannot be parsed there, or whose result the shell

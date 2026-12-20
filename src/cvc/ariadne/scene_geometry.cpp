@@ -26,6 +26,8 @@
 #include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/uri.h> // a node's source: URI to a local path (temp-file bridge)
 #include <cvc/core/app.h>
+#include <cvc/core/param_table.h>
+#include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
@@ -48,6 +50,8 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace cvc {
 namespace ariadne {
@@ -76,11 +80,11 @@ std::shared_ptr<const std::string> file_bytes(const std::string &path) {
 }
 
 // Origin o's file `f`, which its `key` names (`uri` as written), decoded `as` in its process
-// (molecule_surface's `params`, as JSON).
-SceneSourceDecoded decode_in_process(cvc::app &app, const SceneSourceOrigin &o,
-                                     const std::string &key, const std::string &as,
-                                     const std::string &uri, const ResolvedFile &f,
-                                     const std::string &params = std::string()) {
+// (molecule_surface's or contour_stack's `params`, as JSON; contour_stack's files `beside` it).
+SceneSourceDecoded decode_in_process(
+    cvc::app &app, const SceneSourceOrigin &o, const std::string &key, const std::string &as,
+    const std::string &uri, const ResolvedFile &f, const std::string &params = std::string(),
+    std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> beside = {}) {
   SceneSourceRoute route;
   {
     scene_source_routes &r = app.slot<scene_source_routes>();
@@ -100,6 +104,7 @@ SceneSourceDecoded decode_in_process(cvc::app &app, const SceneSourceOrigin &o,
   ask.bytes = file_bytes(f.path);
   ask.sandbox = o.sandbox ? o.sandbox->principal : std::string();
   ask.params = params;
+  ask.beside = std::move(beside);
   return route(app, ask);
 }
 
@@ -950,6 +955,66 @@ std::vector<float> dem_samples(const cvc::volume &dem, int &rows, int &cols) {
   std::vector<float> samples(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
   std::memcpy(samples.data(), *dem, samples.size() * sizeof(float));
   return samples;
+}
+
+std::string contour_read_params_json(const cvc::contour_read_params &p) {
+  namespace pt = boost::property_tree;
+  pt::ptree j;
+  for (const std::string &name : cvc::param_names<cvc::contour_read_params>()) {
+    std::string text;
+    cvc::param_get_text(p, name, text);
+    j.put(pt::ptree::path_type(name, '\0'), text); // a name is one key, whatever it holds
+  }
+  std::ostringstream out;
+  pt::write_json(out, j, false);
+  return out.str();
+}
+
+cvc::contour_read_params contour_read_params_from_json(const std::string &json) {
+  namespace pt = boost::property_tree;
+  pt::ptree j;
+  try {
+    std::istringstream in(json.empty() ? std::string("{}") : json);
+    pt::read_json(in, j);
+  } catch (const std::exception &e) {
+    throw std::runtime_error(std::string("contours' read params are not a JSON object: ") +
+                             e.what());
+  }
+  std::map<std::string, std::string> values;
+  for (const auto &[name, v] : j) {
+    if (!v.empty())
+      throw std::runtime_error("contours' read param '" + name + "' is not a value");
+    values[name] = v.data();
+  }
+  const cvc::param_result<cvc::contour_read_params> r =
+      cvc::params_from_strings<cvc::contour_read_params>(values);
+  if (!r.ok())
+    throw std::runtime_error("contours' read params: " + r.message());
+  return r.value;
+}
+
+cvc::contour_stack read_scene_source_contours(cvc::app &app, const SceneSourceOrigin &o,
+                                              const std::string &key, const std::string &uri,
+                                              const ResolvedFile &f,
+                                              const cvc::contour_read_params &p) {
+  if (o.process.empty())
+    return cvc::read_contours(app, f.path, p);
+  // The files its format reads beside it (a Reconstruct series' sections), each fetched as `f` was:
+  // a sandboxed document's in its own directory.
+  const std::string dir = std::filesystem::path(f.path).parent_path().generic_string();
+  std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> beside;
+  for (const std::string &path : cvc::contour_files_beside(app, f.path)) {
+    const std::string name = std::filesystem::path(path).filename().string();
+    const std::string why = o.sandbox ? sandbox_uri_refusal(*o.sandbox, name, dir) : std::string();
+    if (!why.empty())
+      throw std::runtime_error(why);
+    beside.emplace_back(name, file_bytes(path));
+  }
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "contour_stack", uri, f,
+                                                 contour_read_params_json(p), std::move(beside));
+  if (!d.contours)
+    throw std::runtime_error("its sandbox process sent no contours");
+  return *d.contours;
 }
 
 cvc::volume read_scene_source_dem(cvc::app &app, const SceneSourceOrigin &o, const std::string &key,

@@ -276,6 +276,10 @@ contour_stack contour_file_io::read_from_memory(app &, const contour_files_in_me
   throw contour_file_error(id() + ": can't read '" + main + "' from memory");
 }
 
+std::vector<std::string> contour_file_io::files_beside(app &, const std::string &) const {
+  return {};
+}
+
 void contour_file_io::write(app &, const contour_stack &, const std::string &filename) const {
   throw contour_file_error(id() + ": can't write '" + filename + "'");
 }
@@ -350,6 +354,17 @@ bool can_read_contours_from_memory(app &ctx, const std::string &main) {
     if (h->can_read() && h->can_read_from_memory())
       return true;
   return false;
+}
+
+std::vector<std::string> contour_files_beside(app &ctx, const std::string &filename) {
+  std::vector<std::string> out;
+  std::set<std::string> seen;
+  for (const auto &h : contour_handlers(ctx).for_extension(contour_formats::extension_of(filename)))
+    if (h->can_read() && h->can_read_from_memory())
+      for (std::string &f : h->files_beside(ctx, filename))
+        if (seen.insert(f).second)
+          out.push_back(std::move(f));
+  return out;
 }
 
 void write_contours(app &ctx, const contour_stack &s, const std::string &filename) {

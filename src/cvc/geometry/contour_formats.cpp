@@ -323,6 +323,13 @@ public:
                                  const contour_read_params &p) const override {
     return read_from(file_source(files), main, p);
   }
+  // Its section files, name.<n> beside name.ser, by n.
+  std::vector<std::string> files_beside(app &, const std::string &filename) const override {
+    std::vector<std::string> out;
+    for (const auto &kv : section_files(fs::path(filename)))
+      out.push_back(kv.second.generic_string());
+    return out;
+  }
   contour_stack read_from(const file_source &src, const std::string &filename,
                           const contour_read_params &p) const {
     const std::string who = "Reconstruct series '" + filename + "'";

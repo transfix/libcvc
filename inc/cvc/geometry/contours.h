@@ -221,6 +221,9 @@ struct contour_file_io {
   virtual contour_stack read_from_memory(app &ctx, const contour_files_in_memory &files,
                                          const std::string &main,
                                          const contour_read_params &p) const;
+  // The files read() reads beside `filename` on disk, by path, as it finds them: what goes into
+  // read_from_memory's `files` with it. None by default: a one-file format. No file is read.
+  virtual std::vector<std::string> files_beside(app &ctx, const std::string &filename) const;
   // Write `s` to `filename` (and the files that go with it). Throws contour_file_error. The
   // default throws "can't write".
   virtual void write(app &ctx, const contour_stack &s, const std::string &filename) const;
@@ -246,6 +249,11 @@ contour_stack read_contours(app &ctx, const std::string &filename,
 contour_stack read_contours_from_memory(app &ctx, const contour_files_in_memory &files,
                                         const std::string &main, const contour_read_params &p = {});
 bool can_read_contours_from_memory(app &ctx, const std::string &main);
+// The files beside `filename` on disk that its format reads with it (contour_file_io::files_beside
+// of the app's handlers for its extension that read from memory), by path: a Reconstruct series'
+// section files. Empty for a one-file format, a Tiling configuration (it names its slice files
+// inside it), or an extension no such handler reads.
+std::vector<std::string> contour_files_beside(app &ctx, const std::string &filename);
 
 // Write `s` to `filename` with the app's handler for its extension. Throws std::invalid_argument
 // when contour_problems(s) finds anything, and contour_file_error when the file can't be written.
