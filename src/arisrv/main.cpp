@@ -2463,11 +2463,11 @@ int main(int argc, char **argv) {
       calls->result(r.pid, r.id, clients.whoami(r.pid));
       return;
     }
-    const bool admin_call =
-        r.fn == "server.clients" || r.fn == "server.calls" || r.fn == "server.client" ||
-        r.fn == "server.kick" || r.fn == "server.ban" || r.fn == "server.unban" ||
-        r.fn == "server.rename" || r.fn == "server.limits" || r.fn == "server.regenerate" ||
-        r.fn == "server.sim-hz";
+    const bool admin_call = r.fn == "server.clients" || r.fn == "server.calls" ||
+                            r.fn == "server.client" || r.fn == "server.kick" ||
+                            r.fn == "server.ban" || r.fn == "server.unban" ||
+                            r.fn == "server.rename" || r.fn == "server.limits" ||
+                            r.fn == "server.regenerate" || r.fn == "server.sim-hz";
     if (admin_call && !clients.is_admin(r.pid)) {
       calls->fail(r, "forbidden", r.fn + " is an admin's: log in with server.rcon first");
       return;
