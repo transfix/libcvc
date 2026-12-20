@@ -36,11 +36,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/bind.h> // read_or
+#include <cvc/ariadne/data.h> // DataStore: a rung's cvcpkg:// package
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
@@ -52,11 +54,16 @@
 #include <cvc/gl/SceneRenderer.h>
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/image/image.h>
+#include <cvc/net/http_client.h> // a registry in memory (section 7)
 #include <cvc/state/state.h>
+#include <cvc/state/state_blob_store.h> // sha256_hex
+#include <cvc/utility/archive.h>        // pack_tar, gzip
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h> // getpid
 #include <vector>
 #include <vtkActor.h>
@@ -210,6 +217,41 @@ double differing(const std::vector<unsigned char> &a, const std::vector<unsigned
       ++d;
   return n ? double(d) / n : 1.0;
 }
+
+// A registry and download server in memory for cvcpkg://cy-pca/scene-tiny (as ariadne_data_test's),
+// whose download waits until the test lets it go, so a fetch in flight can be seen.
+class GatedRegistry : public cvc::net::HttpClient {
+public:
+  std::string archive, sha;
+  std::atomic<bool> open{false};
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
+    cvc::net::HttpResponse r;
+    r.ok = true;
+    if (req.url.find("/v1/packages/scene-tiny/latest") != std::string::npos) {
+      r.status = 200;
+      r.body =
+          std::string(R"({"name": "scene-tiny", "version": "1.0.0+cvc.1", "sha256": ")") + sha +
+          R"(", "size_bytes": )" + std::to_string(archive.size()) +
+          R"(, "archive_url": "/v1/download/scene-tiny-1.0.0+cvc.1-any-noarch-none-none.tar.zst"})";
+    } else if (req.url.find("/v1/download/scene-tiny-") != std::string::npos) {
+      for (int i = 0; i < 1000 && !open; ++i) // at most 10 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      r.status = 200;
+      r.body = archive;
+    } else {
+      r.status = 404;
+    }
+    return r;
+  }
+};
+class ToGated : public cvc::net::HttpClient {
+public:
+  explicit ToGated(GatedRegistry &r) : r_(r) {}
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override { return r_.send(req); }
+
+private:
+  GatedRegistry &r_;
+};
 
 } // namespace
 
@@ -660,6 +702,65 @@ int main() {
     }
   }
 
+  std::printf(
+      "== 7. a rung's cvcpkg:// texture: it waits for its package, then draws with it ==\n");
+  {
+    const std::string cache = (dir / "cache").string();
+    ::setenv("CVC_DATA_CACHE", cache.c_str(), 1);
+    ::setenv("CVCPKG_URL", "https://registry.test/", 1);
+    std::ifstream png(tex, std::ios::binary);
+    const std::string png_bytes((std::istreambuf_iterator<char>(png)),
+                                std::istreambuf_iterator<char>());
+    auto registry = std::make_unique<GatedRegistry>(); // outlives the app and its loads
+    registry->archive =
+        cvc::archive::gzip(cvc::archive::pack_tar({{"share/tiles/fine.png", png_bytes}}));
+    registry->sha =
+        cvc::sha256_hex(reinterpret_cast<const unsigned char *>(registry->archive.data()),
+                        registry->archive.size());
+    {
+      cvc::app app2;
+      cvc::net::set_http_client(app2, std::make_unique<ToGated>(*registry));
+      cvc::ariadne::DataStore::of(app2)->set_network(nullptr);
+      SceneNode tile;
+      tile.id = "tile";
+      tile.type = "group";
+      tile.lod_errors = {0.0, 0.05};
+      SceneNode fine =
+          sphere_node("fine", mesh, "cvcpkg://cy-pca/scene-tiny/share/tiles/fine.png", false);
+      fine.lod_rung = 0;
+      tile.children.push_back(fine);
+      SceneNode coarse = sphere_node("coarse", mesh, tex, false);
+      coarse.lod_rung = 1;
+      tile.children.push_back(coarse);
+      gla::RealizeOptions opts;
+      opts.lod_select = true;
+      SceneGraph sg(app2, "lodpkg");
+      sg.setDiagnosticChromeVisible(false);
+      Scene scene;
+      scene.nodes.push_back(tile);
+      auto realized = gla::realize_scene(sg, scene, "lodpkg", nullptr, opts);
+      auto g = std::dynamic_pointer_cast<cvc::gl::LodGroupNode>(sg.getGraphics("tile"));
+      SceneRenderer sr(sg, 320, 240, /*offscreen=*/true);
+      sr.setCamera(1.6, 0, 0, 0, 0, 0, 0, 0, 1, 40.0, 0.01, 2000.0);
+      for (int i = 0; i < 5; ++i)
+        gla::tick_scene(realized, sr.renderer(), 1.0 / 60);
+      chk(g && g->selectedRung() == 1 && !g->rungRealized(0),
+          "near, while its package is being fetched, the finer rung waits and the coarser draws");
+      registry->open = true;
+      for (int i = 0; i < 500 && g && g->selectedRung() != 0; ++i) {
+        gla::tick_scene(realized, sr.renderer(), 1.0 / 60);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      std::shared_ptr<GeometryNode> f;
+      if (g)
+        for (const auto &c : g->getGraphicsChildren())
+          if (c->getName() == "fine")
+            f = std::dynamic_pointer_cast<GeometryNode>(c);
+      chk(g && g->selectedRung() == 0 && f && f->hasTexture(),
+          "once it is in, the finer rung is made and drawn, wearing the package's texture");
+    }
+    ::unsetenv("CVC_DATA_CACHE");
+    ::unsetenv("CVCPKG_URL");
   std::printf("== 8. a ladder's distance in its own frame; a hidden or put-away one is not chosen "
               "for ==\n");
   {

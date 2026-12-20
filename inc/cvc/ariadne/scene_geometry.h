@@ -96,6 +96,19 @@ char fit_up_axis(const SceneNode &node);
 ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
                                bool sandboxed = false);
 
+// cvcpkg://ORG/NAME[@VERSION]/PATH (ARIADNE.md 5.4, Files in packages): a file in a cvcpkg data
+// package, fetched through the data store as a data: entry's package is (its registry, its sha256
+// checked, its archive cached by that hash). `package` is cvcpkg://ORG/NAME[@VERSION], `path` the
+// file's path in the archive. False for any other uri.
+bool scene_package_ref(const std::string &uri, std::string &package, std::string &path);
+// Whether a node's cvcpkg:// file can be read now (in, or failed), starting its package's fetch if
+// it was not started. True for any other uri.
+bool scene_package_ready(cvc::app &app, const std::string &uri);
+// The file, written once under the data cache by the package's hash: `wait` waits for the package
+// (natively; a browser's frame cannot), else a package still being fetched is an error that says
+// so. resolve_node_file calls it for a cvcpkg:// uri.
+ResolvedFile scene_package_file(cvc::app &app, const std::string &uri, bool wait);
+
 // The mesh a node's `source:` declares (a heightfield, a primitive, or a file / URI read and
 // fitted), and for a heightfield its grid in `field` (left empty otherwise). A file is read with
 // ctx's geometry handlers. Warns, naming the node, and returns false when there is no usable

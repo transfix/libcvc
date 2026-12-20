@@ -1324,6 +1324,30 @@ void realize_lod_rung(SceneGraph &sg, RealizedScene &out, const cvc::ariadne::Sc
 
 // --- level of detail (§5.4) ---------------------------------------------------------------------
 
+// Whether rung k's cvcpkg:// files are in, each package's fetch started if it was not: a rung is
+// made only once they are, so it never draws without them and no frame waits for a fetch (a
+// browser's cannot). What it would make now: its nodes and theirs, but of a ladder among them only
+// the coarsest rung it makes at once.
+bool rung_packages_ready(cvc::app &app, const cvc::ariadne::SceneNode &spec, int k) {
+  bool ready = true;
+  std::function<void(const cvc::ariadne::SceneNode &)> walk =
+      [&](const cvc::ariadne::SceneNode &n) {
+        for (const std::string *uri : {&n.source_file, &n.material_texture})
+          if (!uri->empty() && !cvc::ariadne::scene_package_ready(app, *uri))
+            ready = false;
+        int coarsest = -1;
+        for (const auto &c : n.children)
+          coarsest = std::max(coarsest, c.lod_rung);
+        for (const auto &c : n.children)
+          if (c.lod_rung < 0 || c.lod_rung == coarsest)
+            walk(c);
+      };
+  for (const auto &c : spec.children)
+    if (c.lod_rung == k)
+      walk(c);
+  return ready;
+}
+
 // A ladder's node keys: lod.rung (0 the finest) and lod.rungs, written when they change.
 void publish_lod(RealizedScene &r, const std::shared_ptr<GraphicsNode> &node, int rung, int rungs) {
   std::pair<int, int> &said =
@@ -1376,7 +1400,11 @@ void select_scene_lod(RealizedScene &r, vtkRenderer *renderer) {
       continue;
     }
     const int before = node->selectedRung();
-    const int rung = node->want(view);
+    int rung = node->want(view);
+    // A rung whose packages are still being fetched waits; the one drawn now stays meanwhile.
+    if (rung >= 0 && !node->rungRealized(rung) && r.app &&
+        !rung_packages_ready(*r.app, *r.lod_groups[i].spec, rung))
+      rung = before;
     if (rung >= 0 && !node->rungRealized(rung)) {
       std::vector<std::string> warns;
       const std::shared_ptr<const cvc::ariadne::SceneNode> spec = r.lod_groups[i].spec;
