@@ -94,3 +94,9 @@ endif()
 # A deep document parses on the hosts' stack (CMake/CvcHostStack.cmake), and so it does here.
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(${CVC_FUZZERS})
+
+# 9. A rich text's layout (docs/roadmap/ARIADNE_CANVAS.md 13.3, CV9): the runs a stranger's
+# document or feed hands a `text:`, laid out by grapheme cluster at random widths, with its
+# malformed UTF-8, its caps and max_lines. Its layout runs on no deep stack, so it is after the
+# list above.
+cvc_add_fuzzer(fuzz_rich_text)

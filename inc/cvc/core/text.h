@@ -30,13 +30,38 @@ char32_t decode(std::string_view s, std::size_t &pos);
 // scalar (> U+10FFFF or a surrogate) is encoded as kReplacement.
 void encode(char32_t cp, std::string &out);
 
-// Display width, in terminal columns, of one codepoint: 0 for a combining mark /
-// zero-width / format / control char, 2 for East-Asian wide & fullwidth and most
-// emoji, 1 otherwise (§17.3).
+// Display width, in terminal columns, of one codepoint: 0 for a control, a combining mark (Mn,
+// Me), a format character (Cf, but not the soft hyphen) or a Hangul medial vowel or final; 2 for
+// East Asian Wide and Fullwidth (most emoji among them); 1 otherwise (§17.3). The tables are
+// Unicode's (src/cvc/core/text_tables.inc, from tools/unicode/gen_text_tables.pl).
 int codepoint_width(char32_t cp);
 
-// Display width of a UTF-8 string = sum of its codepoints' widths.
+// Display width of a UTF-8 string: the sum of its grapheme clusters' (grapheme_width).
 std::size_t display_width(std::string_view s);
+
+// Grapheme clusters (UAX #29's extended clusters: what a reader takes for one character, such as
+// e and a combining accent, a flag's two regional indicators, or emoji joined by ZWJ). Text is
+// measured and cut by cluster, never between the code points of one.
+//
+// next_grapheme: the byte just past the cluster that starts at `pos` (s.size() at the end). A
+// malformed byte is a cluster of its own (U+FFFD's), so a loop over it always ends.
+std::size_t next_grapheme(std::string_view s, std::size_t pos);
+// prev_grapheme: the start of the cluster that ends at or holds the byte before `pos` (0 at the
+// start). It reads `s` from its start, so a loop that walks back over a long text should collect
+// the boundaries once instead.
+std::size_t prev_grapheme(std::string_view s, std::size_t pos);
+// grapheme_width: the cells one cluster takes in a terminal. The sum of its code points' widths,
+// which is what a terminal that knows nothing of clusters moves past, except an emoji sequence
+// (one with U+FE0F, emoji joined by ZWJ or given a skin tone, a flag's pair), which is 2.
+int grapheme_width(std::string_view cluster);
+// joins_previous: `cluster` starts with a code point UAX #29 never breaks before (a combining mark,
+// ZWJ, a spacing vowel sign): an accent cut from its letter, which a terminal draws with the cell
+// before it. Not a control or format character (a ZWSP, a bidi override): those start their own.
+bool joins_previous(std::string_view cluster);
+
+// `s` with each malformed byte replaced by U+FFFD (its UTF-8, three bytes); `s` itself when it is
+// well formed.
+std::string to_valid_utf8(std::string_view s);
 
 // Number of codepoints in a UTF-8 string (a malformed byte counts as one).
 std::size_t codepoint_count(std::string_view s);
@@ -52,8 +77,8 @@ std::size_t prev_codepoint(std::string_view s, std::size_t pos);
 // delete). Returns s.size() at the end.
 std::size_t next_codepoint(std::string_view s, std::size_t pos);
 
-// Truncate `s` to at most `max_cols` display columns on a codepoint boundary
-// (never mid-codepoint, never splitting a wide glyph). When truncation happens
+// Truncate `s` to at most `max_cols` display columns on a grapheme cluster boundary
+// (never mid-cluster, never splitting a wide glyph). When truncation happens
 // and `ellipsis` fits within `max_cols`, it is appended and counted toward the
 // width. Returns `s` unchanged when it already fits.
 std::string truncate_to_width(std::string_view s, std::size_t max_cols,
