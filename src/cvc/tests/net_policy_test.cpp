@@ -1,6 +1,7 @@
 // cvc::net's network policy and credential store (docs/ARIADNE.md §10.3), none of it needing the
 // external network:
 //   - origins and the policy file: what parses, what is refused, and the errors;
+//   - sockets' origins (tcp, tcps, their wildcards) and the public addresses they may reach;
 //   - send(req, policy): a refused origin is never dispatched, and redirects are followed here,
 //     each hop checked (a fake transport for the rules, two localhost servers end to end);
 //   - start(req[, policy]): the same without blocking, on a transport that answers later (the
@@ -284,6 +285,129 @@ TEST(NetPolicyFile, LoadsAFile) {
   std::string why;
   ASSERT_TRUE(cvc::net::load_net_policy_file(file.string(), p, &why)) << why;
   EXPECT_TRUE(p.allows(origin("https://tx.wtf")));
+}
+
+// --- sockets' origins (the net-* verbs, ARIADNE_NET_ENGINE.md N5) ------------------------------
+
+TEST(NetSocketOrigin, TcpAndTcpsAlwaysNameTheirPortAndHaveAWildcard) {
+  const std::optional<Origin> a = cvc::net::parse_socket_url("TCP://Hub.Example:411");
+  ASSERT_TRUE(a);
+  EXPECT_EQ(a->scheme, "tcp");
+  EXPECT_EQ(a->host, "hub.example");
+  EXPECT_EQ(a->port, 411);
+  EXPECT_TRUE(a->socket());
+  EXPECT_EQ(a->str(), "tcp://hub.example:411");
+  EXPECT_EQ(cvc::net::parse_socket_url("tcps://[::1]:4111/")->str(), "tcps://[::1]:4111");
+  std::string why;
+  for (const char *bad : {"tcp://hub.example", "tcp://hub.example/x", "tcp://*", "https://tx.wtf",
+                          "tcp://user@hub.example:411", "udp://hub.example:411"}) {
+    why.clear();
+    EXPECT_FALSE(cvc::net::parse_socket_url(bad, &why)) << bad;
+    EXPECT_FALSE(why.empty()) << bad;
+  }
+  EXPECT_NE((cvc::net::parse_socket_url("tcp://hub.example", &why), why).find("no port"),
+            std::string::npos)
+      << why;
+  // An http(s) request never takes a socket's URL, nor a socket an http one.
+  EXPECT_FALSE(cvc::net::parse_origin("tcp://hub.example:411"));
+  EXPECT_FALSE(cvc::net::parse_socket_url("http://hub.example:411"));
+  // In a policy: an origin, or a wildcard (with no port).
+  const std::optional<Origin> any = cvc::net::parse_origin_spec("tcps://*");
+  ASSERT_TRUE(any);
+  EXPECT_TRUE(any->wildcard());
+  EXPECT_EQ(any->str(), "tcps://*");
+  EXPECT_FALSE(cvc::net::parse_origin_spec("tcp://*:411"));
+  EXPECT_FALSE(cvc::net::parse_origin_spec("https://*"));
+  EXPECT_FALSE(cvc::net::parse_origin_spec("tcp://hub.example"));
+}
+
+TEST(NetSocketOrigin, PublicAddressesAreTheGloballyRoutableOnes) {
+  for (const char *pub : {"8.8.8.8", "1.1.1.1", "93.184.215.14", "2606:4700:4700::1111",
+                          "[2001:4860:4860::8888]", "::ffff:8.8.8.8"})
+    EXPECT_TRUE(cvc::net::public_address(pub)) << pub;
+  for (const char *not_pub : {"0.0.0.0",
+                              "127.0.0.1",
+                              "127.8.9.10",
+                              "10.0.0.1",
+                              "172.16.0.1",
+                              "172.31.255.255",
+                              "192.168.1.5",
+                              "100.64.0.1",
+                              "100.127.255.254",
+                              "169.254.169.254",
+                              "169.254.1.1",
+                              "192.0.2.7",
+                              "198.51.100.7",
+                              "203.0.113.7",
+                              "198.18.0.1",
+                              "224.0.0.251",
+                              "255.255.255.255",
+                              "240.0.0.1",
+                              "::",
+                              "::1",
+                              "[::1]",
+                              "fc00::1",
+                              "fd00:ec2::254",
+                              "fe80::1",
+                              "ff02::1",
+                              "2001:db8::1",
+                              "::ffff:127.0.0.1",
+                              "::ffff:10.1.2.3",
+                              "64:ff9b::a00:1",
+                              "not an address",
+                              "",
+                              "hub.example"})
+    EXPECT_FALSE(cvc::net::public_address(not_pub)) << not_pub;
+  // The edges of the private blocks.
+  EXPECT_TRUE(cvc::net::public_address("172.15.255.255"));
+  EXPECT_TRUE(cvc::net::public_address("172.32.0.0"));
+  EXPECT_TRUE(cvc::net::public_address("100.63.255.255"));
+  EXPECT_TRUE(cvc::net::public_address("100.128.0.0"));
+  EXPECT_TRUE(cvc::net::public_address("11.0.0.0"));
+}
+
+TEST(NetSocketPolicy, AWildcardReachesPublicAddressesAndAPrivateOneOnlyByItsOwnLine) {
+  NetPolicy p;
+  std::string why;
+  ASSERT_TRUE(cvc::net::parse_net_policy("allow tcp://*\n"
+                                         "allow tcp://192.168.1.5:411\n"
+                                         "allow tcp://hub.lan:411\n"
+                                         "allow tcps://[::1]:4111\n",
+                                         p, &why))
+      << why;
+  const auto sock = [](const char *url) { return *cvc::net::parse_socket_url(url); };
+  // The wildcard: any name and port, but only to a public address.
+  EXPECT_TRUE(p.allows_socket(sock("tcp://hub.example:411")));
+  EXPECT_TRUE(p.allows_socket_address(sock("tcp://hub.example:411"), "93.184.215.14"));
+  why.clear();
+  EXPECT_FALSE(p.allows_socket_address(sock("tcp://hub.example:411"), "10.0.0.1", &why))
+      << "a public name that resolves to a private address";
+  EXPECT_NE(why.find("10.0.0.1 is not a public address"), std::string::npos) << why;
+  EXPECT_NE(why.find("allow tcp://10.0.0.1:411"), std::string::npos) << why;
+  EXPECT_FALSE(p.allows_socket_address(sock("tcp://127.0.0.1:411"), "127.0.0.1"))
+      << "the wildcard never reaches loopback";
+  EXPECT_FALSE(p.allows_socket_address(sock("tcp://10.0.0.1:411"), "10.0.0.1"));
+  // A private address named by its own line, at that port only.
+  EXPECT_TRUE(p.allows_socket_address(sock("tcp://192.168.1.5:411"), "192.168.1.5"));
+  EXPECT_FALSE(p.allows_socket_address(sock("tcp://192.168.1.5:412"), "192.168.1.5"));
+  // A line naming a host reaches what it resolves to only when that is public.
+  EXPECT_TRUE(p.allows_socket_address(sock("tcp://hub.lan:411"), "93.184.215.14"));
+  EXPECT_FALSE(p.allows_socket_address(sock("tcp://hub.lan:411"), "192.168.1.5"));
+  // tcps has no wildcard here: only its own line, an IPv6 loopback named by it.
+  EXPECT_FALSE(p.allows_socket(sock("tcps://hub.example:4111")));
+  EXPECT_TRUE(p.allows_socket_address(sock("tcps://[::1]:4111"), "::1"));
+  why.clear();
+  EXPECT_FALSE(p.allows_socket_address(sock("tcps://[::1]:4112"), "::1", &why));
+  EXPECT_NE(why.find("not an origin this host allows"), std::string::npos) << why;
+  // A socket's wildcard is not an http origin, and an http line allows no socket.
+  EXPECT_FALSE(p.allows_url("http://hub.example:411/"));
+  NetPolicy http_only;
+  ASSERT_TRUE(cvc::net::parse_net_policy("allow http://127.0.0.1:411\n", http_only, &why));
+  EXPECT_FALSE(http_only.allows_socket(sock("tcp://127.0.0.1:411")));
+  // Credentials and issuers stay on http(s) origins.
+  NetPolicy bad;
+  EXPECT_FALSE(cvc::net::parse_net_policy("credential hub tcp://hub.example:411\n", bad, &why));
+  EXPECT_NE(why.find("http(s) origins"), std::string::npos) << why;
 }
 
 TEST(NetPolicy, DefaultAllowsNothing) {

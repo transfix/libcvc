@@ -4,6 +4,8 @@
 // request on the worker that sends it and taken out of the reply there, so no value_t (and so no
 // program variable, state node or log line) ever holds one.
 
+#include "net_sockets.h" // the net-* verbs (TCP and TLS sockets)
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2319,8 +2321,11 @@ void register_net_intrinsics(cvc::app &app, NetAccess base, NetAccessFor for_sco
   // that runs on a worker (a spawned child's) asks the app for nothing.
   WsTable &ws_table = app.slot<WsTable>();
   OpenUrlLimit &open_limit = app.slot<OpenUrlLimit>();
+  // The app's TCP and TLS sockets (net_socket_intrinsics.cpp), where the build has them.
+  const bool have_sockets = have_socket_verbs();
+  SocketTable *sockets = have_sockets ? &socket_table(app) : nullptr;
   // The handlers keep the app by reference: its providers and its pool go before it does.
-  auto requests = [&app, &ws_table, have_http, have_ws, base, access_for,
+  auto requests = [&app, &ws_table, sockets, have_http, have_ws, base, access_for,
                    io](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
     if (!is_live(base))
       return; // the host turned the network off: later programs do not get the verbs
@@ -2400,6 +2405,10 @@ void register_net_intrinsics(cvc::app &app, NetAccess base, NetAccessFor for_sco
     // (ws-*) — WebSocket clients, where this build has a backend (libcurl with ws, a browser).
     if (have_ws)
       register_ws_verbs(env, *host, ws_table, access, io);
+
+    // (net-*) — TCP and TLS sockets, natively (not in a browser, which has no sockets).
+    if (sockets)
+      register_socket_verbs(env, *host, *sockets, app, access, ictx.root_path, io);
 
     register_net_verbs(env, access);
   };
