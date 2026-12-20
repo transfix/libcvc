@@ -15,7 +15,9 @@
 
 #include "http_backends.h"
 
+#include <cctype>
 #include <cstddef>
+#include <cstdlib>
 #include <curl/curl.h>
 #include <memory>
 #if defined(_WIN32)
@@ -46,38 +48,76 @@ void ensure_curl_global() {
 }
 
 // The response accumulator plus its per-request cap (write_cb has no other way to see max_bytes).
+// libcurl hands it the body decoded (CURLOPT_ACCEPT_ENCODING), so the cap counts what the caller
+// gets.
 struct WriteCtx {
   std::string *out;
   std::size_t cap;
+  bool too_long = false;
 };
 
 // Accumulate the body, refusing to grow past the cap (returning < the offered size makes libcurl
-// abort the transfer with CURLE_WRITE_ERROR — surfaced as a transport error).
+// abort the transfer with CURLE_WRITE_ERROR; send() then says the body was too long).
 std::size_t write_cb(char *ptr, std::size_t size, std::size_t nmemb, void *userdata) {
   auto *w = static_cast<WriteCtx *>(userdata);
   const std::size_t n = size * nmemb;
-  if (w->out->size() + n > w->cap)
+  if (w->out->size() + n > w->cap) {
+    w->too_long = true;
     return 0;
+  }
   w->out->append(ptr, n);
   return n;
 }
 
+// Whether `line` starts with `prefix`, ignoring case.
+bool starts_ieq(const std::string &line, const char *prefix) {
+  for (std::size_t i = 0; prefix[i]; ++i)
+    if (i >= line.size() || std::tolower(static_cast<unsigned char>(line[i])) !=
+                                std::tolower(static_cast<unsigned char>(prefix[i])))
+      return false;
+  return true;
+}
+
+// The header lines' destination, and what a Content-Length is checked against.
+struct HeaderCtx {
+  std::vector<std::string> *out;
+  std::size_t cap;
+  bool head = false;     // a HEAD: its Content-Length promises no body
+  long status = 0;       // the response's, from its status line
+  bool too_long = false; // its Content-Length passed `cap`
+};
+
 // Capture response header lines. libcurl calls this once per header line per hop (including the
 // "HTTP/…" status line and the terminating blank line). Clearing on each status line leaves only
 // the FINAL response's headers after all redirects; the status/blank lines themselves are dropped,
-// so the vector matches parse_response_header_blob's "Name: value" form.
+// so the vector matches parse_response_header_blob's "Name: value" form. A Content-Length past the
+// cap, on a response whose body the caller would get, ends the transfer before the body is read
+// (a short return: CURLE_WRITE_ERROR).
 std::size_t header_cb(char *buf, std::size_t size, std::size_t nitems, void *userdata) {
-  auto *out = static_cast<std::vector<std::string> *>(userdata);
+  auto *h = static_cast<HeaderCtx *>(userdata);
   const std::size_t n = size * nitems;
   std::string line(buf, n);
   while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
     line.pop_back();
   if (line.rfind("HTTP/", 0) == 0) {
-    out->clear(); // a new (final) response begins — drop the earlier hop's headers
+    h->out->clear(); // a new (final) response begins — drop the earlier hop's headers
+    const std::size_t sp = line.find(' ');
+    h->status = sp == std::string::npos ? 0 : std::strtol(line.c_str() + sp + 1, nullptr, 10);
     return n;
   }
-  if (!line.empty())
-    out->push_back(std::move(line));
+  if (line.empty())
+    return n;
+  const long st = h->status;
+  const bool has_body = !h->head && st >= 200 && st != 204 && st != 304 && (st < 300 || st >= 400);
+  if (has_body && starts_ieq(line, "Content-Length:")) {
+    const unsigned long long length = std::strtoull(line.c_str() + 15, nullptr, 10);
+    if (length > h->cap) {
+      h->out->push_back(std::move(line));
+      h->too_long = true;
+      return 0;
+    }
+  }
+  h->out->push_back(std::move(line));
   return n;
 }
 
@@ -215,11 +255,16 @@ public:
     }
 
     WriteCtx wc{&resp.body, req.max_bytes};
+    HeaderCtx hc{&resp.headers, req.max_bytes};
+    hc.head = method_ieq(req.method, "HEAD");
     curl_easy_setopt(h.get(), CURLOPT_URL, req.url.c_str());
     curl_easy_setopt(h.get(), CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(h.get(), CURLOPT_WRITEDATA, &wc);
     curl_easy_setopt(h.get(), CURLOPT_HEADERFUNCTION, header_cb);
-    curl_easy_setopt(h.get(), CURLOPT_HEADERDATA, &resp.headers);
+    curl_easy_setopt(h.get(), CURLOPT_HEADERDATA, &hc);
+    // Ask for, and decode, every encoding this libcurl has (gzip, deflate, ...), as a browser
+    // does: the body is the same natively and in the browser, and max_bytes counts it decoded.
+    curl_easy_setopt(h.get(), CURLOPT_ACCEPT_ENCODING, "");
 
     curl_easy_setopt(h.get(), CURLOPT_MAXREDIRS, req.max_redirects);
     curl_easy_setopt(h.get(), CURLOPT_CONNECTTIMEOUT, req.connect_timeout_secs);
@@ -327,6 +372,12 @@ public:
       resp.canonical_url = eff;
     if (rc == CURLE_ABORTED_BY_CALLBACK)
       return cancelled_response(req);
+    if (wc.too_long || hc.too_long) { // status and headers as they came; no partial body
+      resp.ok = false;
+      resp.body.clear();
+      resp.error = detail::body_too_long(req.max_bytes);
+      return resp;
+    }
     if (rc != CURLE_OK) {
       resp.ok = false;
       resp.error = !check.why.empty() && rc == CURLE_COULDNT_CONNECT

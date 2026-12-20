@@ -277,6 +277,12 @@ std::shared_ptr<HttpTransfer> HttpClient::start(const HttpRequest &req, HttpDone
 
 std::shared_ptr<HttpClient> http_client(cvc::app &app) { return current_client(app); }
 
+namespace detail {
+std::string body_too_long(std::size_t max_bytes) {
+  return "cvc::net: the body is longer than max_bytes (" + std::to_string(max_bytes) + " bytes)";
+}
+} // namespace detail
+
 HttpResponse send(HttpClient &client, const HttpRequest &in) {
   HttpRequest req = in; // a working copy we may normalize
   HttpResponse err;

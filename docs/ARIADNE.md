@@ -11145,6 +11145,19 @@ In an Ariadne document's action lane, the network verbs are (from
   `url-decode` core builtins if you need them directly. `auth`, `capture_auth` and credential
   values (`(dict "credential" NAME)` in a form or headers dict) use the host's credentials
   (§10.3).
+- **`max_bytes`** (an int of 1 or more) caps the reply's body, for a document that wants a small
+  file from a server it doesn't know (a `.well-known` JSON):
+  - A body longer than it fails the reply: `ok` is `#f`, `error` says the body is longer than
+    `max_bytes`, `status` and the headers are as they came, and `body` is empty.
+  - The host stops reading there and drops the connection. A `Content-Length` past it is
+    refused before any of the body is read.
+  - The count is of the body as the document gets it. Natively the host asks for gzip and
+    deflate and decodes them, as a browser does, so a small compressed reply that inflates past
+    the cap is refused too.
+  - In the browser the host stops reading the fetch's stream at the cap; what had come in stays
+    the browser's.
+  - It is never above the host's own cap of 64 MiB, which holds without it. `http-upload` takes
+    it for its reply.
 - The reply is a dict with every key present:
 
   | key | what |

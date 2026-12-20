@@ -299,7 +299,9 @@ void parse_capture(const se::value_t &v, RequestAuth &auth) {
 
 // Apply an options dict onto `req`: "query" (dict -> percent-encoded query string appended to the
 // URL), "headers" (dict or list), "body" (string or bytes -> raw body), "form" (dict ->
-// x-www-form-urlencoded body + a default Content-Type unless the caller set one). Unknown keys are
+// x-www-form-urlencoded body + a default Content-Type unless the caller set one), "max_bytes" (an
+// int of 1 or more: a reply whose body, decoded, is longer fails, ok false; at most the host's own
+// cap, HttpRequest's 64 MiB). Unknown keys are
 // ignored (forward-compatible: json/timeout/... may come later); "auth", "capture_auth" and
 // credential values go to `auth`. A misuse (options not a dict, a wrong value type, or both "body"
 // and "form") throws a clear error; the verb runs on the scheduler thread, so this surfaces as an
@@ -322,6 +324,19 @@ void apply_http_options(cvc::net::HttpRequest &req, const se::value_t &opts, Req
       auth.use = credential_name(kv.second, "auth");
     else if (kv.first == "capture_auth")
       parse_capture(kv.second, auth);
+    else if (kv.first == "max_bytes") {
+      std::int64_t n = 0;
+      if (const std::int64_t *i = std::get_if<std::int64_t>(&kv.second.v))
+        n = *i;
+      else if (const double *d = std::get_if<double>(&kv.second.v);
+               d && *d == static_cast<double>(static_cast<std::int64_t>(*d)))
+        n = static_cast<std::int64_t>(*d);
+      else
+        throw std::runtime_error("http request 'max_bytes' option must be an integer");
+      if (n < 1)
+        throw std::runtime_error("http request 'max_bytes' option must be 1 or more");
+      req.max_bytes = std::min<std::size_t>(req.max_bytes, static_cast<std::uint64_t>(n));
+    }
   }
   if (headers)
     collect_headers(*headers, req.headers, auth);
@@ -919,8 +934,8 @@ UploadPlan build_upload(std::span<const se::value_t> args, cvc::app &app, const 
     if (!dp)
       throw std::runtime_error("http-upload: the options are a dict");
     for (const auto &[key, v] : **dp) {
-      if (key == "query" || key == "headers" || key == "auth") {
-        http_opts.emplace_back(key, v);
+      if (key == "query" || key == "headers" || key == "auth" || key == "max_bytes") {
+        http_opts.emplace_back(key, v); // max_bytes: the reply's body
       } else if (key == "method") {
         method = upload_text(v, "method");
       } else if (key == "as") {

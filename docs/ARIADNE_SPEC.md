@@ -4636,6 +4636,11 @@ which a network host always has; the socket verbs (`net-connect` to `net-open?`,
   as the host connects there, at every redirect hop too, and a request with `auth` or
   `capture_auth` needs the origin's own line. `net-allowed?` answers for the wildcard too. In a
   browser the wildcard admits nothing.
+- `max_bytes` (an int, 1 or more, at most the host's 64 MiB) caps a reply's body as the document
+  gets it, decoded (natively the host asks for and decodes gzip and deflate): past it the reply
+  has `ok` `#f`, an `error` saying so, its `status` and headers, and no `body`. A `Content-Length`
+  past it is refused before the body is read. `http-get`, `http-request`, and `http-upload`'s
+  reply.
 - `opts` for the http verbs: `query` (a dict), `headers` (a dict, or a list of `"Name: value"`),
   `body` (a string or bytes), `form` (a dict), `auth` (a credential's name), `capture_auth`.
   `body` and `form` together, an option of the wrong type, or `auth` with an `Authorization`
