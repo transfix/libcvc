@@ -4164,22 +4164,24 @@ scene:
   (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
   what `mol.f2d` takes. The docking intrinsics
   ([`dock.h`](../inc/cvc/mol/dock.h), [`dock_io.h`](../inc/cvc/mol/dock_io.h)) go with them:
-  `(mol.dock-params [params])` `dock_params` as a dict with the complex type's preset weights
-  applied; `(mol.dock-input [params [files]])` a run's input, a dict of `input` (a `dock_input`,
-  which `data-save` writes as a `.inp`), `text` (the file's text, for a service that writes it
-  itself), `params` and `files` (`receptor_f2d`, `ligand_f2d`, `receptor_pqr`, `ligand_pqr`,
-  `receptor_quad`, `ligand_quad`, `rmsd_atoms`, `rotations_file`, `grid_file`, `output`, `extra`);
+  `(mol.dock-params [params])` `dock_params` as a dict with the `complex` type's preset applied: its
+  seven keys (`peaks_per_rotation` and six weights) take the preset's values, replacing any given;
+  `(mol.dock-input [params [files]])` a run's input, a dict of `input` (a `dock_input`, which
+  `data-save` writes as a `.inp`), `text` (the file's text, for a service that writes it itself),
+  `params` and `files` (`receptor_f2d`, `ligand_f2d`, `receptor_pqr`, `ligand_pqr`, `receptor_quad`,
+  `ligand_quad`, `rmsd_atoms`, `rotations_file`, `grid_file`, `output`, `extra`);
   `(mol.dock-read TEXT)` and `(mol.dock-read-input TEXT)` the same from a file's text, which a
   document may already hold (`as: text`); `(mol.dock-results r)` the run's `count`, `reranked`,
-  `statistics` and `poses`; `(mol.dock-poses r [start [n]])` its poses, best first, a dict each
-  (`rank`, `score` and the score's parts, `clashes`, `conformation`, `rmsd`, `transform`, twelve
-  numbers row by row, and a reranked table's `new_rank`, `new_score`, `del_gpol`,
-  `area_proportion`; a column the file did not carry is nil), `start` and `n` paging the table;
-  `(mol.dock-pose r RANK)` one pose, 1 the best; `(mol.apply-pose m POSE)` the ligand under it
-  (`molecule`, `atoms`); `(mol.pose-rmsd a b)` two molecules' RMSD, atom by atom. `r` is a
-  `dock_results` — a data object or the state path of one (`data.run.poses`). All but `mol.info`,
-  `mol.f2d` and the docking intrinsics are jobs with
-  the `-async` and `-start` forms. `m` is a data object or the state path of one:
+  `statistics` and `poses`; `(mol.dock-poses r [start [n]])` its poses, best first (by `new_rank` in
+  a reranked table), a dict each (`rank`, `score` and the score's parts, `clashes`, `conformation`,
+  `rmsd`, `transform`, twelve numbers row by row, and a reranked table's `new_rank`, `new_score`,
+  `del_gpol`, `area_proportion`; a column the file did not carry is nil), `start` and `n` paging the
+  table; `(mol.dock-pose r RANK)` the pose whose `rank` is RANK, or nil: F2Dock's rank, not
+  `new_rank`, so in a reranked table rank 1 need not be the best; `(mol.apply-pose m POSE)` the
+  ligand under it (`molecule`, `atoms`); `(mol.pose-rmsd a b)` two molecules' RMSD, atom by atom.
+  `r` is a `dock_results` — a data object or the state path of one (`data.run.poses`). All but
+  `mol.info`, `mol.f2d` and the docking intrinsics are jobs with the `-async` and `-start` forms.
+  `m` is a data object or the state path of one:
   `data.grl.molecule`, or a molecule node's `molecule`. `(mol.hls m [params])`, installed with
   `hls.surface` ([`hls_surface_intrinsics.h`](../inc/cvc/volume/hls_surface_intrinsics.h)), is
   TexMol's HLS molecular surface (its T2; `cvc::hls_surface`, the HLevelSet port): a dict of
@@ -8832,20 +8834,25 @@ processes.max    the most such processes at once (16); past it, a document is re
   parsed in its process. The shell fetches each file as before, sends its bytes, and draws what
   comes back once it has checked it; what it holds of them counts toward the application's memory.
   A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
-  in the shell's process instead: one that cannot be parsed there is not drawn, and
-  says why. A mesh's texture coordinates come back with it. (`ARIADNE_SHELL_SH17.md` 5.5,
-  SH17d-6a.)
+  in the shell's process instead: one that cannot be parsed there, or whose result the shell
+  refuses, is not used, and the shell says why. Its node is not drawn, but a texture's node is:
+  it is drawn without the texture. A mesh's texture coordinates come back with it.
+  (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)
 - **Its clips and DEMs** (SH17d-6d). The model a clip track poses (its clips, skins and morph
   targets) is read in its process too, and checked whole before the shell decodes it: every index
-  in range, its nodes one tree, what it draws within the caps. A `dem` heightfield's `.npy` is
-  read there and only its samples come back; the shell builds the ground from them. Another
-  generator's `file:` is not read, and says so. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6d.)
+  in range, its nodes one tree, what it draws within the caps. A model that does not come back,
+  or fails the check, is not used: the clip track does not pose its node, and says why. A `dem`
+  heightfield's `.npy` is read there and only its samples come back; the shell builds the ground
+  from them. Another generator's `file:` is not read, and says so. (`ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-6d.)
 - **Its procedural nodes** (SH17d-6b). What the shell computes for a scene's procedural nodes has
   caps: a `forest_trees`' 500 trees of at most 5 levels and 4 branches, a `nav_swarm`'s 5000
   agents on a grid of at most 256, a `generated_world`'s 5000 trees, 2000 rocks, 1000 buildings and
   7 generations, a `cloud_sky`'s 8 variants and 32 layers, an `entity_layer`'s 256, a `ribbon`'s
   million points, an SDF's 256 a side, and 1024 bodies a scene. A node past one, as written, is not
-  built and says why; a live key past one is read at it. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
+  built and says why. A live key a program writes later is read at its cap only for `forest.*`
+  (`count`, `levels`, `branches`), `swarm.agents` and `world.*` (`trees`, `rocks`, `buildings`,
+  `tree_gen`). (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
 - **mesh_lab's and fe_lab's files** (SH17d-6c). The meshes and volumes their `source.*` keys name,
   even ones a program writes later, are parsed in its process too; a molecule file's surface is
   made there, and only its mesh comes back. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6c.)
@@ -8855,9 +8862,11 @@ processes.max    the most such processes at once (16); past it, a document is re
 - **Its generated worlds** (SH17d-6f). A `generated_world` node's `terrain_file` (the `dem`
   generator's `.npy`) and `building_library` are parsed in its process too, and a world dataset's
   (`data: { generate: generated_world }`); the world is built in the shell from what comes back.
-  Another generator's `terrain_file` is refused. A library where every host looks
-  (`$CVC_NAV_BUNDLE`) is the host's own, read in the shell. (`ARIADNE_SHELL_SH17.md` 5.5,
-  SH17d-6f.)
+  Another generator's `terrain_file` is refused. A node whose `terrain_file` does not come back
+  makes its first world from the default terrain and city, and its `world.status` says why; one
+  whose `building_library` does not come back warns, and looks for a library as it does when none
+  is named. A library where every host looks (`$CVC_NAV_BUNDLE`) is the host's own, read in the
+  shell. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6f.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
@@ -10940,9 +10949,9 @@ def closed(stream_id, from_pid, to_pid, nbytes, code):
 - **`stream_closed`** hears each stream the relay carried as it ends:
   - `stream_id`: its handle, `rs:` and its id in hex, as both ends name it;
   - `nbytes`: the bytes the relay passed on to the receiver, encrypted and so a little more than
-    the plaintext. When a stream ends any way but the opener's `done`, what was still queued for
-    the receiver is dropped and not counted. After a `done` the queued bytes follow the close and
-    are counted;
+    the plaintext. When the opener closes the stream, with any code, what was still queued for the
+    receiver follows the close and is counted. When it ends any other way (the receiver's close,
+    the relay's, or a connection gone), the queued bytes are dropped and not counted;
   - `code`: `done`, `refused` (the receiver's, or no first credit in 30 s), `flow`, `gone`,
     `limit` or `error`.
   - An open that was refused, or that its opener took back while it waited, is not a stream.
