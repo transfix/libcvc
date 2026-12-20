@@ -1554,8 +1554,8 @@ void stdlib_registry::register_bytes_module() {
 
   // bytes.decode — binary->text. In utf-8 (the default) the bytes MUST be valid UTF-8 (strict,
   // like Python's bytes.decode default) or it errors rather than yielding an invalid string. A
-  // single-byte code page (code_pages.h) decodes every byte; one the page leaves undefined is
-  // U+FFFD.
+  // single-byte code page (code_pages.h) decodes every byte, one the page leaves undefined to the
+  // C1 control of the same value, so the bytes encode back to themselves.
   register_function("bytes", "bytes.decode", [](call_args args) -> value_t {
     expect_min(args, 1, "bytes.decode");
     auto &b = as_bytes(args[0], "bytes.decode");

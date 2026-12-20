@@ -4140,7 +4140,8 @@ Indices and lengths count code points, not bytes (`UNICODE_SUPPORT_ROADMAP.md` S
 single-byte code pages `latin-1` (`latin1`, `iso-8859-1`), `cp1250` (`windows-1250`), `cp1251`
 (`windows-1251`) and `cp1252` (`windows-1252`), the case ignored; any other is a `ValueError`. In a
 code page each byte is one code point: `bytes.decode` never fails, and a byte the page leaves
-undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D, for one) decodes to U+FFFD. `string.encode`
+undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D, for one) decodes to the C1 control of the
+same value (U+0081 …), as browsers do, so any bytes decode and encode back. `string.encode`
 writes a byte a code point; a code point the page has none for is a `ValueError`, or with the
 options `{"errors" "replace"}` a `?`. In `latin-1` each byte is the code point of the same value,
 so it is also the way between bytes and text that holds any byte.

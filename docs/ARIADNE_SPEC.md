@@ -4121,8 +4121,9 @@ Indices and lengths count code points.
   single-byte code pages `latin-1` (`latin1`, `iso-8859-1`), `cp1250` (`windows-1250`), `cp1251`
   (`windows-1251`) and `cp1252` (`windows-1252`), the case ignored. Any other is a `ValueError`.
 - In a code page each byte is one code point. `bytes.decode` never fails there: a byte the page
-  leaves undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D) decodes to U+FFFD. `string.encode`
-  writes one byte a code point, and a code point the page has no byte for is a `ValueError`, or
+  leaves undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D) decodes to the C1 control of the
+  same value (U+0081 …), as the WHATWG Encoding Standard has it, so any bytes decode and encode
+  back to themselves. `string.encode` writes one byte a code point, and a code point the page has no byte for is a `ValueError`, or
   `?` with the options `{"errors" "replace"}` (`errors` is `strict`, the default, or `replace`).
 - In `latin-1` each byte is the code point of the same value, so any bytes go to text and back.
 - `bytes.from-list`: an element that is not an int is a `TypeError`, and one outside 0 to 255 a
