@@ -107,6 +107,9 @@ Write a clew field of more than one line as a literal block (`|`). A folded bloc
 plain text over several lines joins its lines into one, and clew's lines are its structure. YAML's
 rule on `@` holds after the tag too: `!clew '@ui.flag'`, quoted, or `!clew ref "ui.flag"`.
 
+`ari fmt --to clew doc.ari` converts a document's program blocks to clew, and `--to sexp` converts
+them back ([Converting a file](#converting-a-file)).
+
 ## The six rules
 
 1. **Inside parentheses, nothing changes.** Newlines and indentation mean nothing there. Quotes,
@@ -323,7 +326,43 @@ with the same comments in the same order. If it doesn't, the converter fails rat
 comment. That happens only for a comment more than 64 blocks deep, where the printer writes lists
 on one line. Converting the result back gives the same text, once blank lines are counted as one.
 
-`ari fmt`, which converts an `.ari` document's DSL fields in place, comes next (T1-5b).
+`ari fmt` does the same for `.ari` documents, in place:
+
+- `ari fmt doc.ari` writes each of the document's programs again, in the dialect it is in. Its
+  programs are the texts of its program blocks (`functions:`, `init:`, `on_tick:`, `on_key:`,
+  `on_pointer:`, `on_signal:`, and each test of `tests:`) and each text tagged `!clew`. A widget's
+  fields are left alone unless one is tagged `!clew`.
+- `ari fmt --to clew doc.ari` writes the program blocks in clew and adds `dsl: clew` after
+  `meta:`, or before the first key if there is no `meta:`. A `dsl: sexp` line becomes
+  `dsl: clew`.
+- `ari fmt --to sexp doc.ari` writes every program as s-expressions. It removes the `dsl: clew`
+  line, or sets it to `sexp` when the line has a comment, and drops each `!clew` tag.
+- `--check` writes nothing: it names each file that would change and exits 1 if any would.
+  `--stdout` writes one file's result to standard output. `--width N` counts the file's columns
+  (100): a text indented 4 columns is written 96 wide.
+
+Only the programs change, and the `dsl:` line. YAML comments, key order, quoting and every other
+field stay as they are, byte for byte:
+
+- A literal block (`|`) keeps its header and its indentation, so `|-` stays `|-`.
+- A one-line text stays on one line when it fits, quoted as it was. A plain one is single-quoted
+  when YAML would read it as something else: `init: (- 5 3)` becomes `init: '- 5 3'`, since a
+  plain `- 5 3` is a list's item. A text that no longer fits on one line becomes a literal block,
+  2 columns in from its key.
+- A text fmt can't place is left as written, and fmt names it: a folded block (`>`), a plain or
+  quoted text over several lines, a block with an explicit indentation indicator, or a text that
+  doesn't read in its dialect. Converting, fmt leaves the whole file as written instead, since a
+  text left as it was would be read in the new dialect.
+
+fmt checks a file before it writes it. YAML must read the result as the same document: every
+node, key, tag and text as before, but the `dsl:` line, the dropped tags and the programs, each of
+which must read as what fmt wrote. Each program also passes the converter's own check.
+
+Converted to clew and back, a document is its original formatted, but for two things. A one-line
+program that clew writes over several lines stays a literal block, and a comment after a form that
+clew writes over several lines comes back inside it (above). One conversion each way settles the
+text: converting it again gives the same clew. Every `.ari` file in this repository converts both
+ways and loads as the same programs each way (`ariadne_fmt_test`).
 
 The printer lays a form out the same way in both spellings:
 

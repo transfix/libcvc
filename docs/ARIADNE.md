@@ -1133,6 +1133,8 @@ notifications  context_menu  main_window  front  contributes  dsl
 
 `dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
+`ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
+writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
 `tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).

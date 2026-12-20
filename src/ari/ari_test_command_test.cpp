@@ -436,3 +436,35 @@ TEST(AriPack, PacksPinsSignsAndChecks) {
   EXPECT_EQ(ari("pack --bogus x").status, 2);
   EXPECT_EQ(ari("pack " + quoted(dir.path / "missing")).status, 1);
 }
+
+// ari fmt (docs/CLEW.md, "Converting a file") end to end: --stdout, --check and writing in place,
+// and a bad command line. ariadne_fmt_test has the cases.
+TEST(AriFmt, ConvertsADocumentInPlace) {
+  if (!has(ari("info"), ".ari loader (yaml-cpp)        yes"))
+    GTEST_SKIP() << "ari lacks yaml-cpp";
+  TempDir dir;
+  const fs::path path = dir.path / "doc.ari";
+  const std::string sexp = "meta: { name: t }\ninit: (state-set \"a\" 1)\n";
+  const std::string clew = "meta: { name: t }\ndsl: clew\ninit: state-set \"a\" 1\n";
+  std::ofstream(path, std::ios::binary) << sexp;
+  const auto text = [&path] {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  AriRun r = ari("fmt --to clew --stdout " + quoted(path));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_EQ(r.output, clew);
+  r = ari("fmt --check --to clew " + quoted(path));
+  EXPECT_EQ(r.status, 1) << r.output;
+  EXPECT_TRUE(has(r, "would change")) << r.output;
+  EXPECT_EQ(text(), sexp);
+  r = ari("fmt --to clew " + quoted(path));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_EQ(text(), clew);
+  r = ari("fmt --to sexp " + quoted(path));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_EQ(text(), sexp);
+  EXPECT_EQ(ari("fmt --to lisp " + quoted(path)).status, 2);
+  EXPECT_EQ(ari("fmt").status, 2);
+  EXPECT_TRUE(has(ari("fmt --help"), "usage: ari fmt"));
+}
