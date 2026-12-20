@@ -563,6 +563,9 @@ snapshotted while reading keeps the script's dialect (`reading.dialect` in the s
 `state_exec_corpus_test` reads every corpus script both ways and pins the few that differ. Clew
 stays opt-in because of them.
 
+[CLEW_GRAMMAR.md](CLEW_GRAMMAR.md) works through these rules' fine points, with examples that
+`state_exec_corpus_test` reads.
+
 ## Changes from the pre-grammar parser
 
 Phase P1b adds the nesting limit and the parser settings to the hand-written parser. Phase P2
