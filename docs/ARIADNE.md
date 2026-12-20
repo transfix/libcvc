@@ -8879,12 +8879,16 @@ processes.max    the most such processes at once (16); past it, a document is re
   token that opens no file, socket or other process, a job that holds one process and no
   clipboard, and no code made at run time; an application whose process plays media
   (`ari-sandbox-media`) keeps the badge there until that process can also run without win32k's
-  system calls. It checks that before the application's first byte reaches the process, so
-  entries there have no badge; a process that fails the check stops the
+  system calls. On Linux (x86-64 and aarch64) a seccomp filter lets it read and write what it was
+  given, allocate memory it cannot run, make threads and signal itself, and nothing more; it
+  starts in namespaces of its own with an empty root where the kernel makes them, and otherwise
+  Landlock refuses it every file. The shell checks that before the application's first byte
+  reaches the process, so entries there have no badge; a process that fails the check stops the
   application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
   application's memory cap beyond what it used as it started; past that it stops, *killed: out of
-  memory (past its N MiB)*. Elsewhere no platform confines the process yet, so every entry with a
-  process of its own says so: from its first process, from each one it gets when opened again,
+  memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
+  Linux. Elsewhere no platform confines the process yet, so every entry with a process of its own
+  says so: from its first process, from each one it gets when opened again,
   and, for one moved out, from its move. `own` stays off by default until then.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
