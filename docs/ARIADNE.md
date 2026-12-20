@@ -2065,7 +2065,11 @@ scene:
   ```
 
   - One rung's nodes are drawn at a time, chosen as a mesh's rung is: by `error_m` (the rung's
-    world error in the node's units, scaled by its world scale) against its distance.
+    world error in the node's units, scaled by its world scale) against its distance. The distance
+    is from the eye to its `bounds:` box (else to what it draws) in its own frame, so a tile turned
+    with a globe is as near as its own patch, not as its turned box's corners.
+  - A ladder that cannot be seen (hidden by its own `visible:` or an ancestor's, or inside a rung
+    that is put away) is not chosen for: it keeps its rung, and makes and fetches nothing.
   - The coarsest rung with nodes is made at realize and drawn until a view chooses; a host that
     does not choose draws it always. A finer rung's nodes are made, their meshes and textures
     read, the first time it is chosen: a frame's work, as a `repeat:` copy made later.

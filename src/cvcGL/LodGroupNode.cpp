@@ -107,19 +107,39 @@ int LodGroupNode::want(const cvc::lod::view_params &view) const {
   const int n = rungCount();
   if (n == 0)
     return -1;
-  const cvc::bounding_box bb = m_hasBounds ? getWorldBoundingBox() : getCombinedWorldBoundingBox();
+  // The distance from the eye to the node's box, in the node's own frame (the eye taken into it):
+  // a tile's box hugs its patch of a globe, where a sphere round its world box (rotated with the
+  // globe, and so much larger) would bring far tiles near.
+  const cvc::bounding_box bb = m_hasBounds ? m_bounds : getCombinedBoundingBox();
   if (bb.isNull())
     return m_current;
-  const double centre[3] = {0.5 * (bb.minx + bb.maxx), 0.5 * (bb.miny + bb.maxy),
-                            0.5 * (bb.minz + bb.maxz)};
-  const double dx = bb.maxx - bb.minx, dy = bb.maxy - bb.miny, dz = bb.maxz - bb.minz;
-  const double radius = 0.5 * std::sqrt(dx * dx + dy * dy + dz * dz);
-  const double dist = cvc::lod::bound_distance_m(centre, radius, view);
+  double eye[3];
+  worldToLocal(view.eye, eye);
+  const double lo[3] = {bb.minx, bb.miny, bb.minz}, hi[3] = {bb.maxx, bb.maxy, bb.maxz};
+  double d2 = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    const double o = eye[i] < lo[i] ? lo[i] - eye[i] : (eye[i] > hi[i] ? eye[i] - hi[i] : 0.0);
+    d2 += o * o;
+  }
   const double s = worldScale();
+  const double scale = std::isfinite(s) && s > 0.0 ? s : 1.0;
+  const double dist = std::max(view.z_near, std::sqrt(d2) * scale);
   m_scaled.resize(m_error.size());
   for (std::size_t k = 0; k < m_error.size(); ++k)
-    m_scaled[k] = m_error[k] * (std::isfinite(s) && s > 0.0 ? s : 1.0);
+    m_scaled[k] = m_error[k] * scale;
   return cvc::lod::select_rung(dist, m_scaled.data(), n, m_current, view);
+}
+
+bool LodGroupNode::drawn() const {
+  // Shown, and in the graph: a ladder inside a rung that is put away has no parent up the chain.
+  const GraphicsNode *top = this;
+  for (const GraphicsNode *p = this; p; p = p->getParentNode()) {
+    if (!p->isVisible())
+      return false;
+    top = p;
+  }
+  SceneGraph *sg = getSceneGraph();
+  return sg && top == sg->getGraphicsRoot().get();
 }
 
 int LodGroupNode::activate(int k) {

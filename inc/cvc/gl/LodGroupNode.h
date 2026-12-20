@@ -31,10 +31,10 @@
 // owns the node (Ariadne's tick_scene) makes them when want() first asks for that rung, then
 // activates it. Until then the rung it showed stays.
 //
-// Selection is LodGraphicsNode's: the bound-nearest distance from the eye to the node's world
-// bounds, then cvc::lod::select_rung's hysteresis over the ladder's errors. The bounds are
-// setBounds()'s, in the node's own frame, or else what is attached (its active rung and its other
-// children). The errors are in the node's units and are scaled by its world scale.
+// Selection: the distance from the eye to the node's bounds box in its own frame (times its world
+// scale), then cvc::lod::select_rung's hysteresis over the ladder's errors, as LodGraphicsNode's.
+// The bounds are setBounds()'s, in the node's own frame, or else what is attached (its active rung
+// and its other children). The errors are in the node's units and are scaled by its world scale.
 //
 // Threading: as every scene node, on the scene's owner thread.
 
@@ -73,8 +73,12 @@ public:
   void setBounds(const cvc::bounding_box &b);
   cvc::bounding_box getBoundingBox() const override;
 
-  // The rung `view` wants now, from the active one's hysteresis, without switching (-1: none).
+  // The rung `view` wants now, from the active one's hysteresis, without switching (-1: none). The
+  // distance is from the eye to the node's box in its own frame, times its world scale.
   int want(const cvc::lod::view_params &view) const;
+  // Whether it can be seen: it and every node above it shown, and the top of that chain the scene
+  // graph's root (a ladder in a rung that is put away is not). One that cannot is not chosen for.
+  bool drawn() const;
   // Draw rung k (clamped into the ladder): its nodes attached, the other rungs' detached. Returns
   // the rung, or -1 for an empty ladder.
   int activate(int k);

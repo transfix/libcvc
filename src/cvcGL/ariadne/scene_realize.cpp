@@ -1369,6 +1369,12 @@ void select_scene_lod(RealizedScene &r, vtkRenderer *renderer) {
       r.lod_groups.erase(r.lod_groups.begin() + static_cast<std::ptrdiff_t>(i));
       continue;
     }
+    // One that cannot be seen (hidden, or in a rung put away) is not chosen for, so it makes and
+    // fetches nothing; it keeps the rung it had.
+    if (!node->drawn()) {
+      ++i;
+      continue;
+    }
     const int before = node->selectedRung();
     const int rung = node->want(view);
     if (rung >= 0 && !node->rungRealized(rung)) {

@@ -660,6 +660,65 @@ int main() {
     }
   }
 
+  std::printf("== 8. a ladder's distance in its own frame; a hidden or put-away one is not chosen "
+              "for ==\n");
+  {
+    SceneGraph sg(app, "lodframe");
+    auto g = sg.getGraphicsRoot()->addGraphicsChild<cvc::gl::LodGroupNode>("thin");
+    g->setRungErrors({0.0, 0.01});
+    g->setBounds(cvc::bounding_box(-10, -0.1, -0.1, 10, 0.1, 0.1)); // a thin box ...
+    g->setRotation(0, 0, 45); // ... turned: its world box is wide
+    sg.processEvents();
+    cvc::lod::view_params v = cvc::lod::preset_view(cvc::lod::quality_preset::balanced);
+    v.viewport_h_px = 800;
+    v.tan_half_fov = std::tan(20.0 * M_PI / 180.0);
+    const double c = std::cos(M_PI / 4), sn = std::sin(M_PI / 4);
+    auto at = [&](double x, double y) { // a point of the box's own frame, in the world
+      v.eye[0] = c * x - sn * y;
+      v.eye[1] = sn * x + c * y;
+      v.eye[2] = 0.0;
+    };
+    at(0.0, 8.0); // 8 off its side: inside a sphere round its world box, far from the box itself
+    chk(g->want(v) == 1, "8 units off a thin box's side it wants its coarse rung");
+    at(9.5, 0.3);
+    chk(g->want(v) == 0, "just off its end it wants its finest");
+    chk(g->drawn(), "shown and in the graph: drawn");
+    g->setVisible(false);
+    chk(!g->drawn(), "hidden: not drawn, so not chosen for");
+    g->setVisible(true);
+    auto inner = g->addGraphicsChild<cvc::gl::LodGroupNode>("inner");
+    chk(inner->drawn(), "a ladder under it: drawn");
+    g->removeGraphicsChild(inner); // as a rung put away
+    chk(!inner->drawn(), "put away (no parent up to the root): not drawn");
+
+    // In a realized scene: a hidden ladder makes nothing when the camera comes near.
+    SceneNode tile;
+    tile.id = "hid";
+    tile.type = "group";
+    tile.visible_default = false;
+    tile.lod_errors = {0.0, 0.05};
+    SceneNode fine = sphere_node("fine", mesh, tex, false);
+    fine.lod_rung = 0;
+    tile.children.push_back(fine);
+    SceneNode coarse = sphere_node("coarse", mesh, tex, false);
+    coarse.lod_rung = 1;
+    tile.children.push_back(coarse);
+    gla::RealizeOptions opts;
+    opts.lod_select = true;
+    SceneGraph sg2(app, "lodhidden");
+    Scene scene;
+    scene.nodes.push_back(tile);
+    auto realized = gla::realize_scene(sg2, scene, "lodhidden", nullptr, opts);
+    sg2.processEvents();
+    auto h = std::dynamic_pointer_cast<cvc::gl::LodGroupNode>(sg2.getGraphics("hid"));
+    SceneRenderer sr(sg2, 160, 120, /*offscreen=*/true);
+    sr.setCamera(1.3, 0, 0, 0, 0, 0, 0, 0, 1, 40.0, 0.01, 100.0);
+    for (int i = 0; i < 3; ++i)
+      gla::tick_scene(realized, sr.renderer(), 1.0 / 60);
+    chk(h && h->selectedRung() == 1 && !h->rungRealized(0),
+        "a hidden ladder, the camera near: its finer rung is not made");
+  }
+
   std::filesystem::remove_all(dir);
   std::printf("\n%s: %d failed\n", g_failed ? "FAIL" : "PASS", g_failed);
   return g_failed ? 1 : 0;
