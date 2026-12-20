@@ -1556,6 +1556,7 @@ protected:
   // spot) leaves VTK's view.
   static constexpr int kFocusSteps = 8;
   static constexpr int kNoStep = std::numeric_limits<int>::min();
+  static constexpr double kParallelSnap = 4.0; // texels; see the centre below
   void aimAtFocus(vtkCamera *cam, std::size_t light) {
     if (m_focusSteps.size() <= light)
       m_focusSteps.resize(light + 1, kNoStep);
@@ -1596,10 +1597,17 @@ protected:
     const double half = std::exp2(static_cast<double>(step) / kFocusSteps);
     if (!(half < full))
       return;
-    // A texel is 2 / Resolution of the window's half-size, the unit of its centre.
+    // A texel is 2 / Resolution of the window's half-size, the unit of its centre. A parallel
+    // view's centre moves in steps of kParallelSnap texels. On Apple's software renderer (macOS
+    // CI) a directional light's map moved by 11 texels across moved its shadows (about 15,500
+    // px of 230k a step in cvcgl_shadow_focus_stable), and by 12 moved next to none (0, 127
+    // and 0 px); a spot's moved by 13 changed 1 px there. VTK fits a directional light's view
+    // to every prop's bounds, so its window can lie hundreds of half-widths off the axis
+    // (about 780 in that test); a spot's lies near its axis.
     const double texels = 0.5 * std::max(1u, this->Resolution);
-    const double cx = std::round(0.5 * (lo[0] + hi[0]) / half * texels) / texels;
-    const double cy = std::round(0.5 * (lo[1] + hi[1]) / half * texels) / texels;
+    const double snap = cam->GetParallelProjection() ? kParallelSnap : 1.0;
+    const double cx = snap * std::round(0.5 * (lo[0] + hi[0]) / half * texels / snap) / texels;
+    const double cy = snap * std::round(0.5 * (lo[1] + hi[1]) / half * texels / snap) / texels;
     if (cam->GetParallelProjection())
       cam->SetParallelScale(half);
     else
