@@ -221,7 +221,14 @@ revision, written last, exactly as `avatars.policy` does today.
   the rules in force at its tick. A client that learns of a change late re-runs its prediction from
   that tick; the relay's samples correct it until then, as its reconcile always has. A change while
   the room runs takes effect half a second ahead (`rules_activation_tick`), so clients that hear of
-  it in time switch with the relay. Cosmetic sections (lights, looks) apply on arrival.
+  it in time switch with the relay. Cosmetic sections (lights, looks) apply on arrival. An admin
+  changes a running room's rules with `server.rules` (ARISRV_IDENTITY.md ID3): a `world:` block
+  that amends the rules in force (one controller's params or own policy, say), until the relay
+  restarts.
+- **Each controller may set its own policy** (`controllers: <id>: policy:`): its avatars' speed
+  cap, and their energy budget, rest power and ledger, over the room's `avatars: policy:` key by
+  key (`world_rules::policy_of`). A person and a robot in one room each move and spend under their
+  own; the controllers section carries only the keys a controller sets.
 - **Each section carries its writer's epoch** (`section.h`), beside its revision. A restarted relay
   writes its sections again at revision 1, which a client that outlived the old relay already holds;
   the epoch tells them apart, and a new one replaces the old run's schedule. The room scene is

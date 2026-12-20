@@ -1,0 +1,114 @@
+# The client for ctest arisrv_rules (ARIADNE_WORLDS.md §3, WD2; ARISRV_IDENTITY.md ID3): an admin
+# changes the room's rules while it runs. (room-call "server.rules" TEXT) amends the rules in
+# force with a world: block's text, checks it as a document's rules are checked, and publishes the
+# four sections at an activation tick half a second ahead; every holon switches on that tick, and
+# this client's tree shows the new rules. A controller named is amended (its params and its own
+# policy: key by key, ~ giving one back to the room). Before server.rcon the call is refused, a
+# block that does not hold changes nothing, and vehicles: stay the document's.
+meta: { name: an admin changes the room's rules, min_libcvc: 4.0.21 }
+tests:
+  a_it_is_an_admins: |
+    (assert (= (try (begin (room-call "server.rules" "avatars: { policy: { max_speed: 3 } }")
+                           "no error")
+                    (catch (PermissionError e) (get-attr e "code")))
+               "forbidden"))
+    (assert (get-attr (room-call "server.rcon" "rcon test password") "admin"))
+
+  b_rules_that_do_not_hold_change_nothing: |
+    (set before (state-get "conf.rooms.ctest.avatars.policy.max_speed"))
+    (assert (!= before nil) "the relay wrote the room's rules at its start")
+    (assert (= (try (begin (room-call "server.rules" "avatars: { policy: { max_speed: -1 } }")
+                           "no error")
+                    (catch (RuntimeError e) (get-attr e "code")))
+               "invalid"))
+    (assert (= (try (begin (room-call "server.rules" "vehicles: { archetypes: {} }") "no error")
+                    (catch (RuntimeError e) (get-attr e "code")))
+               "invalid"))
+    (assert (= (try (begin (room-call "server.rules" "") "no error")
+                    (catch (RuntimeError e) (get-attr e "code")))
+               "invalid"))
+    (assert (= (try (begin (room-call "server.rules" "avatars: [") "no error")
+                    (catch (RuntimeError e) (get-attr e "code")))
+               "invalid"))
+    (sleep 1)
+    (assert (= (state-get "conf.rooms.ctest.avatars.policy.max_speed") before))
+
+  c_an_admin_changes_the_running_rules: |
+    (set r (room-call "server.rules"
+                      (str-concat "{ avatars: { policy: { max_speed: 3,"
+                                  "    energy: { run_cost: 0.5 } } },"
+                                  "  controllers: { walker@2: { kernel: walker, version: 2,"
+                                  "    params: { walk_speed: 1.5, run_speed: 2.5 } } } }")))
+    (assert (> (get-attr r "at") 0) r)
+    (assert (= (length (get-attr r "warnings")) 0) r)
+    (set p "conf.rooms.ctest.avatars.policy.")
+    (set n 0)
+    (while (and (< n 100) (!= (state-get (str-concat p "energy.run_cost")) "0.5"))
+      (sleep 0.1)
+      (set n (+ n 1)))
+    (assert (= (state-get (str-concat p "energy.run_cost")) "0.5")
+            (state-get (str-concat p "energy.run_cost")))
+    (assert (= (state-get (str-concat p "max_speed")) "3") (state-get (str-concat p "max_speed")))
+    (set c "conf.rooms.ctest.controllers.")
+    (set i 0)
+    (set found nil)
+    (while (< i (int (state-get (str-concat c "count"))))
+      (if (= (state-get (str-concat c (str i) ".id")) "walker@2") (set found i))
+      (set i (+ i 1)))
+    (assert (!= found nil) "walker@2 is still a controller")
+    (assert (= (state-get (str-concat c (str found) ".params.run_speed")) "2.5"))
+    (assert (= (state-get (str-concat c (str found) ".params.walk_speed")) "1.5"))
+
+  d_a_change_stacks_on_the_last: |
+    (set r (room-call "server.rules" "avatars: { policy: { energy: { run_cost: 0.75 } } }"))
+    (set p "conf.rooms.ctest.avatars.policy.")
+    (set n 0)
+    (while (and (< n 100) (!= (state-get (str-concat p "energy.run_cost")) "0.75"))
+      (sleep 0.1)
+      (set n (+ n 1)))
+    (assert (= (state-get (str-concat p "energy.run_cost")) "0.75")
+            (state-get (str-concat p "energy.run_cost")))
+    (assert (= (state-get (str-concat p "max_speed")) "3") "the last change's max_speed stands")
+
+  e_one_controllers_policy_is_amended: |
+    (set r (room-call "server.rules"
+                      (str-concat "controllers: { walker@2: { policy: { max_speed: 1.25,"
+                                  "  energy: { reserve_max: 9000, power_rest: 0 } } } }")))
+    (assert (= (length (get-attr r "warnings")) 0) r)
+    (set c "conf.rooms.ctest.controllers.")
+    (set i 0)
+    (set found nil)
+    (while (< i (int (state-get (str-concat c "count"))))
+      (if (= (state-get (str-concat c (str i) ".id")) "walker@2") (set found i))
+      (set i (+ i 1)))
+    (assert (!= found nil) "walker@2 is still a controller")
+    (set w (str-concat c (str found) "."))
+    (set n 0)
+    (while (and (< n 100) (!= (state-get (str-concat w "policy.max_speed")) "1.25"))
+      (sleep 0.1)
+      (set n (+ n 1)))
+    (assert (= (state-get (str-concat w "policy.max_speed")) "1.25")
+            (state-get (str-concat w "policy.max_speed")))
+    (assert (= (state-get (str-concat w "policy.energy.reserve_max")) "9000"))
+    (assert (= (state-get (str-concat w "policy.energy.power_rest")) "0"))
+    (assert (= (state-get (str-concat w "params.walk_speed")) "1.5")
+            "its params, not named, are kept")
+    (assert (= (state-get "conf.rooms.ctest.avatars.policy.max_speed") "3")
+            "the room's policy is the room's")
+    (assert (= (state-get (str-concat w "policy.names")) "max_speed"))
+    (room-call "server.rules" "controllers: { walker@2: { policy: { max_speed: ~ } } }")
+    (set n 0)
+    (while (and (< n 100) (!= (state-get (str-concat w "policy.names")) ""))
+      (sleep 0.1)
+      (set n (+ n 1)))
+    (assert (= (state-get (str-concat w "policy.names")) "") "~ gives max_speed back to the room")
+    (assert (= (state-get (str-concat w "policy.energy.names")) "power_rest,reserve_max")
+            "its energy keys are kept")
+    (assert (= (state-get (str-concat w "policy.energy.reserve_max")) "9000"))
+
+  f_logout_takes_it_back: |
+    (assert (not (get-attr (room-call "server.rcon-logout") "admin")))
+    (assert (= (try (begin (room-call "server.rules" "avatars: { policy: { max_speed: 2 } }")
+                           "no error")
+                    (catch (PermissionError e) (get-attr e "code")))
+               "forbidden"))

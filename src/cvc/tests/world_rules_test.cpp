@@ -626,3 +626,173 @@ scene:
   bad.physics.wind_speed = -1.0;
   EXPECT_NE(ca::check_world_rules(bad), "");
 }
+
+namespace {
+// A world: block's content as server.rules takes it: amended onto R, or "" and the error in WHY.
+ca::world_rules amended(const ca::world_rules &r, const std::string &yaml, std::string &why,
+                        std::vector<std::string> *warnings = nullptr) {
+  ca::Value block;
+  ca::world_rules out = r;
+  if (!ca::parse_value(yaml, block, &why))
+    return out;
+  why = ca::amend_world_block(block, out, warnings);
+  return out;
+}
+} // namespace
+
+// Each controller may set its own policy (movement and energy), over the room's: a person and a
+// robot in one room each move and spend under their own. A key it leaves out is the room's.
+TEST(WorldRulesTest, AControllerMaySetItsOwnPolicy) {
+  if (!ca::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  std::string why;
+  std::vector<std::string> warnings;
+  const ca::world_rules r = rules_of(R"(
+world:
+  avatars:
+    archetypes:
+      person: { body: { mass: 70 }, controllers: [walker@2] }
+      g1: { body: { mass: 35 }, controllers: [humanoid@1] }
+    policy:
+      max_speed: 5
+      energy: { reserve_max: 30000, power_rest: 300 }
+  controllers:
+    humanoid@1:
+      kernel: humanoid
+      params: { max_vx: 1.0 }
+      policy:
+        max_speed: 1.2
+        energy: { reserve_max: 500000, power_rest: 0, empty: stop, recover_fraction: 0.5 }
+)",
+                                     why, &warnings);
+  ASSERT_EQ(why, "");
+  EXPECT_TRUE(warnings.empty()) << warnings.front();
+  const ca::avatar_controller *g1 = r.find_controller("humanoid@1");
+  ASSERT_NE(g1, nullptr);
+  EXPECT_TRUE(g1->policy.any());
+  const ca::avatar_policy robot = r.policy_of(*g1);
+  EXPECT_EQ(robot.max_speed, 1.2);
+  EXPECT_EQ(robot.energy.reserve_max, 500000.0);
+  EXPECT_EQ(robot.energy.power_rest, 0.0);
+  EXPECT_EQ(robot.energy.empty, ca::avatar_energy_policy::when_empty::stop);
+  EXPECT_EQ(robot.energy.recover_fraction, 0.5);
+  EXPECT_EQ(robot.energy.power_max, r.policy.energy.power_max) << "a key left out: the room's";
+  EXPECT_EQ(robot.allow_vertical, r.policy.allow_vertical);
+  const ca::avatar_policy person = r.policy_of(r.avatar());
+  EXPECT_EQ(person, r.policy) << "a controller with no policy: the room's";
+  EXPECT_EQ(person.max_speed, 5.0);
+  EXPECT_EQ(r.policy_of(r.archetypes[1]), robot) << "an archetype's: its controller's";
+  EXPECT_EQ(ca::check_world_rules(r), "");
+
+  // A controller's own policy is checked as the room's is, and says whose it is.
+  ca::world_rules bad = r;
+  for (ca::avatar_controller &c : bad.controllers)
+    if (c.id == "humanoid@1")
+      c.policy.reserve_max = -1.0;
+  const std::string e = ca::check_world_rules(bad);
+  EXPECT_NE(e.find("controller 'humanoid@1': policy: energy: reserve_max"), std::string::npos) << e;
+  // And a key it does not know is a warning, not an error.
+  warnings.clear();
+  rules_of("world:\n  controllers:\n    walker@2: { policy: { max_sped: 3 } }\n", why, &warnings);
+  EXPECT_EQ(why, "");
+  EXPECT_TRUE(any_warning(warnings, "max_sped")) << "a misspelt key is said";
+}
+
+// server.rules amends the rules in force: a controller named keeps what the block leaves out, its
+// params and policy keys one by one; ~ gives a policy key back to the room; a room policy key
+// replaces that key alone. A document's world: block, by contrast, gives a controller whole.
+TEST(WorldRulesTest, AnAmendChangesOnlyWhatItNames) {
+  if (!ca::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  ca::world_rules r = ca::default_world_rules();
+  r.controllers.push_back(
+      ca::avatar_controller{"humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  r.policy.max_speed = 5.0;
+  std::string why;
+  std::vector<std::string> warnings;
+  ca::world_rules a = amended(r, R"(
+avatars: { policy: { energy: { run_cost: 0.5 } } }
+controllers:
+  humanoid@1:
+    params: { walk_speed: 0.7 }
+    policy: { max_speed: 1.1, energy: { reserve_max: 400000, power_rest: 0 } }
+)",
+                              why, &warnings);
+  ASSERT_EQ(why, "");
+  EXPECT_TRUE(warnings.empty()) << warnings.front();
+  const ca::avatar_controller *g1 = a.find_controller("humanoid@1");
+  ASSERT_NE(g1, nullptr);
+  EXPECT_EQ(g1->kernel, "humanoid") << "kept";
+  EXPECT_EQ(g1->param("max_vx", 0.0), 1.0) << "a param it leaves out is kept";
+  EXPECT_EQ(g1->param("walk_speed", 0.0), 0.7);
+  EXPECT_EQ(a.policy_of(*g1).max_speed, 1.1);
+  EXPECT_EQ(a.policy_of(*g1).energy.reserve_max, 400000.0);
+  EXPECT_EQ(a.policy.max_speed, 5.0) << "the room's max_speed, not named, is kept";
+  EXPECT_EQ(a.policy.energy.run_cost, 0.5);
+  EXPECT_EQ(a.policy_of(*g1).energy.run_cost, 0.5) << "the robot leaves it to the room";
+
+  // Another amend stacks on the last; ~ gives one key back.
+  ca::world_rules b = amended(
+      a, "controllers: { humanoid@1: { policy: { max_speed: ~, energy: { power_rest: 50 } } } }",
+      why);
+  ASSERT_EQ(why, "");
+  const ca::avatar_controller *g1b = b.find_controller("humanoid@1");
+  ASSERT_NE(g1b, nullptr);
+  EXPECT_FALSE(g1b->policy.max_speed.has_value());
+  EXPECT_EQ(b.policy_of(*g1b).max_speed, 5.0) << "the room's again";
+  EXPECT_EQ(b.policy_of(*g1b).energy.reserve_max, 400000.0) << "kept";
+  EXPECT_EQ(b.policy_of(*g1b).energy.power_rest, 50.0);
+  // energy: ~ gives all of its energy keys back.
+  ca::world_rules c = amended(b, "controllers: { humanoid@1: { policy: { energy: ~ } } }", why);
+  ASSERT_EQ(why, "");
+  EXPECT_EQ(c.policy_of(*c.find_controller("humanoid@1")).energy, c.policy.energy);
+  // policy: ~ all of it.
+  ca::world_rules c2 = amended(b, "controllers: { humanoid@1: { policy: ~ } }", why);
+  ASSERT_EQ(why, "");
+  EXPECT_FALSE(c2.find_controller("humanoid@1")->policy.any());
+  EXPECT_EQ(c2.find_controller("humanoid@1")->param("walk_speed", 0.0), 0.7) << "params kept";
+
+  // A controller amend may add one; it needs its kernel then.
+  ca::world_rules d = amended(r, "controllers: { stroll@1: { kernel: walker } }", why);
+  ASSERT_EQ(why, "");
+  EXPECT_NE(d.find_controller("stroll@1"), nullptr);
+  // The document's parser gives the controller whole: params left out are gone.
+  ca::Value block;
+  ASSERT_TRUE(
+      ca::parse_value("controllers: { humanoid@1: { kernel: humanoid, params: {} } }", block, &why))
+      << why;
+  ca::world_rules whole = r;
+  ASSERT_EQ(ca::parse_world_block(block, whole), "");
+  EXPECT_EQ(whole.find_controller("humanoid@1")->param("max_vx", -1.0), -1.0);
+}
+
+// A controller's own policy rides in the controllers section: only the keys it sets, so a reader
+// gives it no more than the writer had.
+TEST(RoomRulesTest, AControllersPolicyRoundTrips) {
+  cvc::app app;
+  ca::world_rules r = ca::default_world_rules();
+  ca::avatar_controller g1{"humanoid@1", "humanoid", 1, {{"max_vx", 1.0}}};
+  g1.policy.max_speed = 1.2;
+  g1.policy.allow_vertical = false;
+  g1.policy.reserve_max = 500000.0;
+  g1.policy.power_rest = 0.0;
+  g1.policy.empty = ca::avatar_energy_policy::when_empty::stop;
+  r.controllers.push_back(g1);
+  rc::write_room_rules(app, "r", r, 60);
+  const ca::world_rules back = rc::read_room_rules(app, "r");
+  EXPECT_TRUE(back == r);
+  const ca::avatar_controller *g = back.find_controller("humanoid@1");
+  ASSERT_NE(g, nullptr);
+  EXPECT_EQ(g->policy, g1.policy);
+  EXPECT_FALSE(g->policy.power_max.has_value()) << "not written, not read";
+  const ca::avatar_controller *w = back.find_controller("walker@2");
+  ASSERT_NE(w, nullptr);
+  EXPECT_FALSE(w->policy.any()) << "a controller with none has none";
+  // A shorter policy leaves nothing behind.
+  r.controllers.back().policy = {};
+  r.controllers.back().policy.max_speed = 0.9;
+  rc::write_room_rules(app, "r", r, 120);
+  const ca::avatar_controller *g2 = rc::read_room_rules(app, "r").find_controller("humanoid@1");
+  ASSERT_NE(g2, nullptr);
+  EXPECT_EQ(g2->policy, r.controllers.back().policy);
+}

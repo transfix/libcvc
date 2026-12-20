@@ -228,6 +228,19 @@ arisrv.clients.<client_id>.
     stay the world's), at the document's next sync, and published to every client through
     `world_on` (ARIADNE_WORLDS section 18.8, GB5). Answers `{node, asked, seed}`; `asked` is false
     when it is already that world. A joined terrain lab's Regenerate sends it.
+  - `server.rules` TEXT: the room's rules changed while it runs (ARIADNE_WORLDS section 3).
+    - TEXT is a `world:` block's content, YAML as a document writes it. The relay amends the rules
+      in force with it: a room policy key given replaces that key; a controller named keeps what
+      the block leaves out, each param and each key of its own `policy:` given replacing that one
+      (`~` gives a policy key back to the room); `archetypes:` replaces the list, `spawns:` the
+      spawns. `vehicles:` stay the document's. So an admin can change one controller's speed or
+      energy (`controllers: { humanoid@1: { policy: { energy: { reserve_max: 500000 } } } }`)
+      without sending the rest.
+    - It is checked as the document's rules are, and a block that doesn't hold changes nothing
+      (`invalid`, and why).
+    - The four sections go out at `rules_activation_tick`, half a second on, and every holon
+      switches on that tick. Answers `{at, warnings}`.
+    - A change lasts until the relay restarts, when the document's rules are in force again.
   - Rotating the guest password at run time waits on the transports (2.4).
 - The rate limit is `rcon_guard`, beside `client_registry` in `client_registry.h`. Its lock
   starts at 30 s and doubles, up to an hour. A right password clears it.
