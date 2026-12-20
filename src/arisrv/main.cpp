@@ -110,6 +110,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -366,13 +367,19 @@ int main(int argc, char **argv) {
   // Clients (docs/roadmap/ARISRV_IDENTITY.md, ID1). The relay keeps a record of each client it
   // has seen, under a client id: a salted hash of its device id, or of its addresses when it sends
   // none. A record holds its username, its device tag and a log of its connections (addresses,
-  // opened, closed, active). They are kept under arisrv.clients, which no client is sent, for this
-  // run only. A participant's profile.name is the relay's: a client asks for a name with
-  // (room-call "server.set" (dict "username" N)), which room-join does, and (room-call
-  // "server.whoami") answers its own record.
+  // opened, closed, active). They are kept under arisrv.clients, which no client is sent. A
+  // participant's profile.name is the relay's: a client asks for a name with (room-call
+  // "server.set" (dict "username" N)), which room-join does, and (room-call "server.whoami")
+  // answers its own record. Without the two files below, ids and names are this run's only.
   //   --clients-max N            the records kept (default 4096); past it, the client that left
   //                              longest ago is forgotten
   //   --client-log-max N         the connections kept in each record's log (default 32)
+  //   --identity-salt-file PATH  the salt client ids are hashed with, made at first start (owner-
+  //                              only), so a device keeps its client id across a restart
+  //   --clients-file PATH        keep each client's id, username, first and last seen and ban in
+  //                              PATH (owner-only), saved as they change and at exit, read at
+  //                              start, so a returning client keeps its name across a restart.
+  //                              Needs --identity-salt-file
   // Per-viewer video (§5j; not an S7 switch). The relay sends each viewer every camera at a rung --
   // full (as sent), half or quarter (re-encoded smaller here, media_rungs.h), thumb (quarter at
   // 2 fps) or off -- adapted to that viewer's link (room_rung_controller). Audio is always sent.
@@ -485,6 +492,8 @@ int main(int argc, char **argv) {
   std::string streamMaxArg = "8", streamWindowMaxArg = "4194304", streamQueueMaxArg = "16777216",
               streamOpensArg = "60", streamChunkMaxArg = "262144";
   std::string clientsMaxArg = "4096", clientLogMaxArg = "32";
+  std::string identitySaltFile, clientsFile;
+  bool identitySaltFlag = false, clientsFileFlag = false; // given, even with no path
   std::string callKeysFile, callIssuer, callAudience,
       callMaxMembersArg = "8", callRoomsMaxArg = "64", callGraceArg = "30", callKbpsArg = "1500";
   bool callKeysFlag = false; // --call-keys was given (even with no path)
@@ -658,6 +667,12 @@ int main(int argc, char **argv) {
       clientsMaxArg = next("");
     } else if (!std::strcmp(a, "--client-log-max")) {
       clientLogMaxArg = next("");
+    } else if (!std::strcmp(a, "--identity-salt-file")) {
+      identitySaltFlag = true;
+      identitySaltFile = next("");
+    } else if (!std::strcmp(a, "--clients-file")) {
+      clientsFileFlag = true;
+      clientsFile = next("");
     } else if (!std::strcmp(a, "--set")) {
       std::pair<std::string, std::string> kv;
       const char *v = next("");
@@ -700,6 +715,15 @@ int main(int argc, char **argv) {
       !check_count("--clients-max", clientsMaxArg, clientsMax) ||
       !check_count("--client-log-max", clientLogMaxArg, clientLogMax))
     return 2;
+  if ((identitySaltFlag && identitySaltFile.empty()) || (clientsFileFlag && clientsFile.empty())) {
+    std::fprintf(stderr, "arisrv: --identity-salt-file and --clients-file need a path\n");
+    return 2;
+  }
+  if (clientsFileFlag && !identitySaltFlag) {
+    // Under a new salt every id is new: the saved records would never match a client.
+    std::fprintf(stderr, "arisrv: --clients-file needs --identity-salt-file\n");
+    return 2;
+  }
   if (clientsMax < 1 || clientLogMax < 1) {
     std::fprintf(stderr, "arisrv: --clients-max and --client-log-max must be at least 1\n");
     return 2;
@@ -2083,7 +2107,50 @@ int main(int argc, char **argv) {
   clientOpts.room = room;
   clientOpts.max_clients = static_cast<std::size_t>(clientsMax);
   clientOpts.max_connections = static_cast<std::size_t>(clientLogMax);
+  if (identitySaltFlag) {
+    std::string why;
+    if (!client_registry::salt_file(identitySaltFile, clientOpts.salt, why)) {
+      std::fprintf(stderr, "arisrv: --identity-salt-file: %s\n", why.c_str());
+      return 2;
+    }
+  }
   client_registry clients(clientOpts);
+  // The clients a previous run saved, then the file rewritten at once: a file arisrv cannot write
+  // stops it here, not at the first client.
+  std::uint64_t clientsSaved = 0;
+  double clientsSavedAt = 0.0;
+  bool clientsSaveFailed = false;
+  if (clientsFileFlag) {
+    std::error_code ec;
+    if (std::filesystem::exists(std::filesystem::path(clientsFile), ec)) {
+      std::ifstream in(std::filesystem::path(clientsFile), std::ios::binary);
+      std::stringstream text;
+      text << in.rdbuf();
+      const std::size_t n = clients.restore(text.str());
+      std::printf("[arisrv] clients: %zu restored from %s\n", n, clientsFile.c_str());
+    }
+    if (!client_registry::write_file(clientsFile, clients.saved())) {
+      std::fprintf(stderr, "arisrv: --clients-file: cannot write '%s'\n", clientsFile.c_str());
+      return 2;
+    }
+    clientsSaved = clients.saved_changes();
+  }
+  // Save the clients when they changed, at most every kClientsSaveS, and with FORCE (at exit).
+  constexpr double kClientsSaveS = 5.0;
+  const auto save_clients = [&](double now_s, bool force) {
+    if (!clientsFileFlag || clients.saved_changes() == clientsSaved ||
+        (!force && now_s - clientsSavedAt < kClientsSaveS))
+      return;
+    const std::uint64_t at = clients.saved_changes();
+    if (client_registry::write_file(clientsFile, clients.saved())) {
+      clientsSaved = at;
+      clientsSaveFailed = false;
+    } else if (!clientsSaveFailed) {
+      std::fprintf(stderr, "[arisrv] clients: cannot write %s; will retry\n", clientsFile.c_str());
+      clientsSaveFailed = true;
+    }
+    clientsSavedAt = now_s;
+  };
   const auto client_links = [&] {
     std::vector<cvc::state_link_report> links = state_tp.link_reports();
 #if CVC_ENABLE_WS
@@ -3126,6 +3193,7 @@ int main(int argc, char **argv) {
       clients.update(links, now_s, clients_wall());
       for (const client_registry::link_ref &l : clients.take_banned_links())
         kick_link(l, "banned", "ban");
+      save_clients(now_s, false);
       // Where each new native connection is: the program's @host.geolocate, off this loop.
       {
         std::vector<client_registry::to_locate> asked = clients.take_to_locate();
@@ -3407,6 +3475,7 @@ int main(int argc, char **argv) {
 
   std::printf("[arisrv] shutting down (relayed %zu stream(s), %llu frames forwarded)\n",
               relay.stream_count(), static_cast<unsigned long long>(relay.frames_forwarded()));
+  save_clients(clients_now(), true); // the names and last seen as of now
   // The AOI first, while the transports still run: it clears the media gates and the registry
   // filters it installed. Chat too: it unsubscribes from the shard's message bus.
   aoi_relay.reset();
