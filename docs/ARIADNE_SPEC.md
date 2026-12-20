@@ -3676,7 +3676,8 @@ program can catch with `try`.
 
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
-`or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
+`or`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shift-left`, `shift-right`),
+`list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
@@ -3812,6 +3813,19 @@ keep the built-in.
 - `+` and `*` also take a list of numbers in place of a number, and add or multiply its elements.
 - Division by zero, with `/` or `%`, is an `ArithmeticError`.
 - An int result that does not fit in 64 bits is not specified.
+
+#### Bits
+
+| Call | Result |
+|---|---|
+| `(bit-and x y…)`, `(bit-or x y…)`, `(bit-xor x y…)` | the ints combined bit by bit, from the left |
+| `(bit-not x)` | every bit of `x` flipped: `(bit-not 0)` is -1 |
+| `(shift-left x n)` | `x` shifted `n` bits up, the bits past 64 dropped |
+| `(shift-right x n)` | `x` shifted `n` bits down, the sign kept: `x` divided by 2^`n`, rounded down |
+
+- Ints are 64-bit two's complement. An argument that is not an int is a `TypeError`; `bit-and`,
+  `bit-or` and `bit-xor` take at least two.
+- `n` is 0 to 63; another is a `ValueError`.
 
 #### Comparison
 
@@ -4089,7 +4103,7 @@ Indices and lengths count code points.
 | `string.split` | s [delim] | a list of the parts between each `delim` (a space by default); `""` splits into code points |
 | `string.join` | list sep | the list's strings joined by `sep`; an element that is not a string is an error |
 | `string.replace` | s from to | every `from` replaced by `to`; an empty `from` gives `s` |
-| `string.encode` | s ["utf-8"] | `s` as bytes; any other encoding is an error |
+| `string.encode` | s [encoding [`{errors}`]] | `s` as bytes: its UTF-8, or a byte a code point in a code page (below) |
 
 #### `bytes`
 
@@ -4099,7 +4113,20 @@ Indices and lengths count code points.
 | `bytes.byte-at` | b i | octet `i`, an int 0 to 255; out of range is an error |
 | `bytes.slice` | b start [len] | `len` octets from `start`, or to the end; past the end empty |
 | `bytes.concat` | b… | the arguments joined |
-| `bytes.decode` | b ["utf-8"] | a string; bytes that are not valid UTF-8, or another encoding, are an error |
+| `bytes.decode` | b [encoding] | a string: in UTF-8 (the default), bytes that are not valid UTF-8 are an error; in a code page every byte decodes |
+| `bytes.from-list` | list | bytes, one for each element, an int 0 to 255 |
+| `bytes.to-list` | b | a list of its octets, each an int 0 to 255 |
+
+- **Encodings** (`string.encode`, `bytes.decode`): `utf-8` (`utf8`, the default), and the
+  single-byte code pages `latin-1` (`latin1`, `iso-8859-1`), `cp1250` (`windows-1250`), `cp1251`
+  (`windows-1251`) and `cp1252` (`windows-1252`), the case ignored. Any other is a `ValueError`.
+- In a code page each byte is one code point. `bytes.decode` never fails there: a byte the page
+  leaves undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D) decodes to U+FFFD. `string.encode`
+  writes one byte a code point, and a code point the page has no byte for is a `ValueError`, or
+  `?` with the options `{"errors" "replace"}` (`errors` is `strict`, the default, or `replace`).
+- In `latin-1` each byte is the code point of the same value, so any bytes go to text and back.
+- `bytes.from-list`: an element that is not an int is a `TypeError`, and one outside 0 to 255 a
+  `ValueError`.
 
 #### `math`
 

@@ -66,6 +66,58 @@ TEST_F(BuiltinsTest, ModIntegers) {
   EXPECT_EQ(std::get<int64_t>(call("%", {int64_t{10}, int64_t{3}}).v), 1);
 }
 
+// ─── Bits ──────────────────────────────────────────────────────────────────
+
+TEST_F(BuiltinsTest, BitAndOrXorFoldFromTheLeft) {
+  EXPECT_EQ(std::get<int64_t>(call("bit-and", {int64_t{0b1100}, int64_t{0b1010}}).v), 0b1000);
+  EXPECT_EQ(std::get<int64_t>(call("bit-or", {int64_t{0b1100}, int64_t{0b1010}}).v), 0b1110);
+  EXPECT_EQ(std::get<int64_t>(call("bit-xor", {int64_t{0b1100}, int64_t{0b1010}}).v), 0b0110);
+  EXPECT_EQ(std::get<int64_t>(call("bit-xor", {int64_t{0xFF}, int64_t{0x0F}, int64_t{0x01}}).v),
+            0xF1);
+  // ints are 64-bit two's complement
+  EXPECT_EQ(std::get<int64_t>(call("bit-and", {int64_t{-1}, int64_t{0xFF}}).v), 0xFF);
+  EXPECT_EQ(std::get<int64_t>(call("bit-not", {int64_t{0}}).v), -1);
+}
+
+TEST_F(BuiltinsTest, BitOpsTakeIntsOnly) {
+  try {
+    call("bit-xor", {int64_t{1}, 1.5});
+    FAIL() << "a float was taken";
+  } catch (const dsl_error &e) {
+    EXPECT_EQ(e.class_name(), "TypeError");
+  }
+  EXPECT_THROW(call("bit-and", {int64_t{1}}), std::runtime_error); // two or more
+  EXPECT_THROW(call("bit-not", {value_t{std::string("1")}}), std::runtime_error);
+}
+
+TEST_F(BuiltinsTest, Shifts) {
+  EXPECT_EQ(std::get<int64_t>(call("shift-left", {int64_t{1}, int64_t{4}}).v), 16);
+  EXPECT_EQ(std::get<int64_t>(call("shift-right", {int64_t{0xF0}, int64_t{4}}).v), 0x0F);
+  // the bits past 64 dropped; the sign kept going down (rounded toward minus infinity)
+  EXPECT_EQ(std::get<int64_t>(call("shift-left", {int64_t{3}, int64_t{63}}).v), INT64_MIN);
+  EXPECT_EQ(std::get<int64_t>(call("shift-right", {int64_t{-1}, int64_t{63}}).v), -1);
+  EXPECT_EQ(std::get<int64_t>(call("shift-right", {int64_t{-5}, int64_t{1}}).v), -3);
+  for (int64_t n : {int64_t{-1}, int64_t{64}}) {
+    try {
+      call("shift-left", {int64_t{1}, n});
+      FAIL() << "shift " << n << " was taken";
+    } catch (const dsl_error &e) {
+      EXPECT_EQ(e.class_name(), "ValueError");
+    }
+  }
+}
+
+// The NMDC $Lock -> $Key step these were added for: XOR with the byte before, then the nibbles
+// swapped.
+TEST_F(BuiltinsTest, BitsComputeANibbleSwappedXor) {
+  const int64_t a = 0x45, b = 0x58; // 'E', 'X'
+  const int64_t x = std::get<int64_t>(call("bit-xor", {a, b}).v);
+  const int64_t hi = std::get<int64_t>(
+      call("bit-and", {std::get<int64_t>(call("shift-left", {x, int64_t{4}}).v), int64_t{0xF0}}).v);
+  const int64_t lo = std::get<int64_t>(call("shift-right", {x, int64_t{4}}).v);
+  EXPECT_EQ(std::get<int64_t>(call("bit-or", {hi, lo}).v), 0xD1); // 0x1D, its nibbles swapped
+}
+
 // ─── Comparison ────────────────────────────────────────────────────────────
 
 TEST_F(BuiltinsTest, LessThan) {
