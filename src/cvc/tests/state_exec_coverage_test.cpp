@@ -775,8 +775,9 @@ namespace {
 
 // Run `src` on a fresh evaluator whose context counts into a shard, the program parsed into
 // `reg`, and merge the shard. Returns the program's value.
-se::value_t run_covered(se::coverage_registry &reg, const std::string &src) {
-  se::stackless_evaluator ev(se::builtins::make_default_environment());
+se::value_t run_covered(se::coverage_registry &reg, const std::string &src,
+                        se::environment_ptr env = nullptr) {
+  se::stackless_evaluator ev(env ? std::move(env) : se::builtins::make_default_environment());
   se::coverage_shard shard;
   ev.context().coverage = &shard;
   se::evaluator_state st = ev.create_state(src, nullptr, with(reg));
@@ -902,6 +903,69 @@ TEST(StateExecCoverage, BothArmsOfEveryDecisionAreCounted) {
   // The program's (begin ...), and the for loop's (%generator-next %generator) each time it
   // advances a DSL generator: g twice, h once.
   EXPECT_EQ(reg.evaluator_hits(), 4u);
+}
+
+// T1-1's forms count as forms like any other: (<- place value), (<<- name value) and
+// (ref seg ...), and @path, which reads as (ref "path") with its span at the @. A place form
+// under <- ((nth ...), (get-attr ...), (ref ...)) is syntax, never run as itself; its operands
+// are code, counted when they run. None of the three runs a list of the evaluator's own: they
+// evaluate their operands in place, so nothing is unmapped.
+TEST(StateExecCoverage, TheAssignmentFormsAreCounted) {
+  cvc::app app;
+  se::intrinsics_context ctx;
+  ctx.root = &cvc::state::instance(app);
+  ctx.proc = se::make_process();
+  se::environment_ptr env = se::builtins::make_default_environment();
+  se::register_intrinsics(env, &ctx);
+  se::coverage_registry reg;
+  const std::string src = R"((set L (list 1 2 3)) (set d (dict)) (set n 0)
+(defun bump () (<<- n (+ n 1)))
+(<- (nth L (- 2 1)) (* 2 5)) (<- (get-attr d "k") (+ 3 4)) (<- m (+ 1 1))
+(<- "cov.a" (+ 2 3)) (<- (ref "cov" (+ 0 1)) 7) (bump) (bump)
+(list (nth L 1) (get-attr d "k") m (ref "cov.a") @cov.1 n))";
+  EXPECT_EQ(se::to_string(run_covered(reg, src, env)), "(10 7 2 5 7 2)");
+  const strings runs = counted(reg, 0, src);
+  EXPECT_EQ(runs,
+            (strings{"(set L (list 1 2 3)) 1",
+                     "(list 1 2 3) 1",
+                     "(set d (dict)) 1",
+                     "(dict) 1",
+                     "(set n 0) 1",
+                     "(defun bump () (<<- n (+ n 1))) 1",
+                     "() 0",
+                     "(<<- n (+ n 1)) 2",
+                     "(+ n 1) 2",
+                     "(<- (nth L (- 2 1)) (* 2 5)) 1",
+                     "(nth L (- 2 1)) 0",
+                     "(- 2 1) 1",
+                     "(* 2 5) 1",
+                     "(<- (get-attr d \"k\") (+ 3 4)) 1",
+                     "(get-attr d \"k\") 0",
+                     "(+ 3 4) 1",
+                     "(<- m (+ 1 1)) 1",
+                     "(+ 1 1) 1",
+                     "(<- \"cov.a\" (+ 2 3)) 1",
+                     "(+ 2 3) 1",
+                     "(<- (ref \"cov\" (+ 0 1)) 7) 1",
+                     "(ref \"cov\" (+ 0 1)) 0",
+                     "(+ 0 1) 1",
+                     "(bump) 1",
+                     "(bump) 1",
+                     "(list (nth L 1) (get-attr d \"k\") m (ref \"cov.a\") (ref \"cov.1\") n) 1",
+                     "(nth L 1) 1",
+                     "(get-attr d \"k\") 1",
+                     "(ref \"cov.a\") 1",
+                     "(ref \"cov.1\") 1",
+                     "fn bump 2",
+                     "unmapped 0",
+                     "evaluator 1"}));
+  // The classifier and the evaluator agree: here every list labelled code runs, and no other.
+  const strings kinds = labels(src);
+  ASSERT_LE(kinds.size(), runs.size());
+  for (std::size_t i = 0; i < kinds.size(); ++i)
+    EXPECT_EQ(kinds[i].find(" => code") != std::string::npos,
+              runs[i].substr(runs[i].rfind(' ') + 1) != "0")
+        << kinds[i] << " / " << runs[i];
 }
 
 // What a program builds as it runs is no program's: a list eval runs, a macro's expansion. The

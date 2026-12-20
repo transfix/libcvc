@@ -12587,7 +12587,9 @@ loaded them from. A shard has three layers:
 - `dsl`: what the state_exec code ran, where it is written: each code form (`hits`), each arm a
   decision took (`branch`, counters `0`, `1`, ...: `if`'s then and else, `and`/`or`'s deciding
   operand, `while`/`for`/`try`/`with-lock`'s), and each function called (`function`, `calls`, at
-  its `defun` or `lambda`). It counts every lane: the app's exec scheduler, each document's group
+  its `defun` or `lambda`). `<-`, `<<-` and `ref` (and `@path`, at its `@`) are forms like any
+  other; a place under `<-` (`(nth ...)`, `(get-attr ...)`, `(ref ...)`) is never run as itself,
+  so it is no form, but its operands are. It counts every lane: the app's exec scheduler, each document's group
   with its action and spawn groups, `init:`, and the predicates' read lane. A program the runtime
   joins of several texts (its scope's `functions:` ahead of it, a resident's body inside its loop)
   is credited text by text, each where it is written; a form it built itself is anonymous (the
