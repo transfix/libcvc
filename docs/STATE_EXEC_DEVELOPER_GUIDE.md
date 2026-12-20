@@ -4142,7 +4142,7 @@ text and bytes.
 (bytes.decode b"caf\xc3\xa9")        ;; => "café"  invalid UTF-8 is an error
 ```
 
-### Module: `math` (16 functions)
+### Module: `math` (20 functions)
 
 ```lisp
 (math.sqrt 16)       ;; => 4
@@ -4155,6 +4155,10 @@ text and bytes.
 (math.sin 0)         ;; => 0
 (math.cos 0)         ;; => 1
 (math.tan 0)         ;; => 0
+(math.asin 1)        ;; => 1.5708  pi/2; NaN outside -1..1
+(math.acos 1)        ;; => 0       NaN outside -1..1
+(math.atan 1)        ;; => 0.785398
+(math.atan2 1 -1)    ;; => 2.35619 y first, as in C: the angle of (-1, 1)
 (math.min 3 7 1 5)   ;; => 1       a float
 (math.max 3 7 1 5)   ;; => 7       a float
 (math.clamp 15 0 10) ;; => 10      a float

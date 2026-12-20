@@ -970,11 +970,11 @@ constexpr const char *kReadLaneBuiltins[] = {
     "string.split", "string.join", "string.replace", "string.encode", "bytes.length",
     "bytes.byte-at", "bytes.slice", "bytes.concat", "bytes.decode", "math.sqrt", "math.abs",
     "math.floor", "math.ceil", "math.round", "math.pow", "math.log", "math.sin", "math.cos",
-    "math.tan", "math.min", "math.max", "math.clamp", "math.pi", "math.e", "collections.map",
-    "collections.filter", "collections.reduce", "collections.zip", "collections.flatten",
-    "collections.sort", "collections.sort-by", "collections.reverse", "collections.range",
-    "collections.unique", "collections.dict-keys", "collections.dict-values",
-    "collections.dict-merge"};
+    "math.tan", "math.asin", "math.acos", "math.atan", "math.atan2", "math.min", "math.max",
+    "math.clamp", "math.pi", "math.e", "collections.map", "collections.filter",
+    "collections.reduce", "collections.zip", "collections.flatten", "collections.sort",
+    "collections.sort-by", "collections.reverse", "collections.range", "collections.unique",
+    "collections.dict-keys", "collections.dict-values", "collections.dict-merge"};
 } // namespace
 
 std::span<const char *const> read_lane_builtins() { return kReadLaneBuiltins; }

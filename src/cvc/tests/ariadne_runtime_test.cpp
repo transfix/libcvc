@@ -63,6 +63,7 @@
 #include <cvc/state/state_exec/intrinsics.h>      // intrinsics_context.root_path (pool-task test)
 #include <cvc/state/state_exec/lock_manager.h>    // the app lock manager (Locks.*)
 #include <cvc/state/state_exec/state_value_codec.h>
+#include <cvc/state/state_exec/stdlib.h> // stdlib_registry: the read lane has its functions
 #include <cvc/state/state_exec/types.h> // value_t
 #include <cvc/tf/model.h>               // §10 tf_editor: the model the widget edits
 #include <cvc/tf/overlays.h>            // §10 tf_editor: the layers published beside it
@@ -4558,13 +4559,30 @@ TEST(AriadneStdlib, PredicateGetsThePureBoundedSubset) {
   math.visible_when = "(= (math.floor (math.sqrt 17)) 4)";
   Widget bytes = text("bytes");
   bytes.visible_when = "(= (bytes.byte-at b\"\\x01\\xff\" 1) 255)";
-  rt.set_root(group({len, up, math, bytes}));
+  Widget up_angle = text("atan2"); // (atan2 y x): straight up is asin 1
+  up_angle.visible_when = "(< (math.abs (- (math.atan2 1 0) (math.asin 1))) 0.000001)";
+  Widget half_turn = text("acos");
+  half_turn.visible_when = "(< (math.abs (- (* 4 (math.atan 1)) (math.acos -1))) 0.000001)";
+  rt.set_root(group({len, up, math, bytes, up_angle, half_turn}));
   rt.render();
   EXPECT_TRUE(mb.saw("text_line:len"));
   EXPECT_TRUE(mb.saw("text_line:up"));
   EXPECT_TRUE(mb.saw("text_line:math"));
   EXPECT_TRUE(mb.saw("text_line:bytes"));
+  EXPECT_TRUE(mb.saw("text_line:atan2"));
+  EXPECT_TRUE(mb.saw("text_line:acos"));
   EXPECT_TRUE(rt.take_reactive_warnings().empty());
+}
+
+// The read lane has every stdlib function but math.random (ARIADNE_SPEC.md 11.4), so a function
+// added to the stdlib has to be added to read_lane_builtins() too.
+TEST(AriadneStdlib, TheReadLaneHasEveryStdlibFunctionButRandom) {
+  const auto lane = read_lane_builtins();
+  const std::set<std::string> on_lane(lane.begin(), lane.end());
+  const cvc::state_exec::stdlib_registry registry;
+  for (const std::string &module : registry.list_modules())
+    for (const std::string &fn : registry.list_functions(module))
+      EXPECT_EQ(on_lane.count(fn), fn == "math.random" ? 0u : 1u) << fn;
 }
 
 // The materializers run in a predicate as sliced data steps, and collections.map/filter/reduce

@@ -4107,6 +4107,8 @@ Indices and lengths count code points.
 |---|---|---|
 | `math.sqrt`, `math.log` | x | the square root; the natural logarithm; a float |
 | `math.sin`, `math.cos`, `math.tan` | x (radians) | a float |
+| `math.asin`, `math.acos`, `math.atan` | x | the angle in radians, a float: `asin` and `atan` in -π/2..π/2, `acos` in 0..π; outside -1..1 `asin` and `acos` give NaN |
+| `math.atan2` | y x | the angle of the point (x, y) in radians, -π..π, a float; `y` comes first, as in C; 0 at (0, 0) |
 | `math.pow` | x y | `x` to the power `y`, a float |
 | `math.abs` | x | an int for an int, else a float |
 | `math.floor`, `math.ceil`, `math.round` | x | an int; `round` takes a half away from zero |
