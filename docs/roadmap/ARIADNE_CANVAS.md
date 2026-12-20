@@ -3,8 +3,8 @@
 *Design, 2026-12-19, at master 7f36b8ddf. Nothing here is built. Joe settled each question in
 section 10 as its recommended answer, (a), on 2026-12-19, and the design is written to those
 answers. Section 13 (2026-12-20) amends it on Joe's word: the chart widgets move onto the canvas
-(reopening Q8), rich text, and speed for games and sprites; its questions Q13 to Q20 wait on his
-answers. Appendix A drafts the specification's text and appendix B the
+(reopening Q8), rich text, and speed for games and sprites. Joe settled its questions, Q13 to Q20,
+as (a) on 2026-12-20. Appendix A drafts the specification's text and appendix B the
 schema's: each phase moves its part into [ARIADNE_SPEC.md](../ARIADNE_SPEC.md) and
 [`ari.v1.schema.json`](../../src/cvc/ariadne/schema/ari.v1.schema.json) as it builds it, not
 before (section 8 says why). Citations: spec §N is ARIADNE_SPEC.md, guide §N is
@@ -818,7 +818,8 @@ canvas is fast and that it can support fast paced 2D gaming type graphics and sp
 This reopens Q8 (the fixed widgets were not to be rebuilt) and section 12's first item (no rich
 text in a shape), and adds two goals the design did not have: a frame budget, and sprites. CV1
 (transfix/libcvc#1995) stands: its shape model is extended here, not replaced. Q13 to Q20 (13.7)
-wait on Joe's answers; each has a recommendation, (a), and the design below is written to it.
+each had a recommendation, (a); Joe settled all eight as (a) on 2026-12-20 ("Take all
+recommended"), and the design below is written to them.
 
 ### 13.1 What exists (checked at 87b9e8087)
 
@@ -953,7 +954,7 @@ The reader writes, before each frame's `on_tick:`, `ariadne.frame.index`, `ariad
 loses focus. `on_tick:`'s event stays `"tick"`, so documents that compare it keep working. A
 sandboxed mount reads the same keys through its scope.
 
-### 13.7 Questions
+### 13.7 Questions, settled
 
 - **Q13. How the chart widgets move onto the canvas** (replaces Q8). (a) Their cores build
   canvas primitives in C++ and draw through `Backend::canvas`; specification, state and tests
@@ -961,40 +962,40 @@ sandboxed mount reads the same keys through its scope.
   (b) Rewrite them as documents: `.ari` components drawing display lists in state, losing the
   read lane's speed and the C++ tests. (c) Only their terminal forms through the canvas's picture
   (Q8 (a), CV7).
-  *Waits on Joe.*
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q14. Which widgets.** (a) `plot:`, `chart:`, `heatmap:` and `tf_editor:`, the four that draw
   graphics; `progress:` and `spinner:` stay the backends' own controls; matplotlib's figures stay
   pictures, with a matplotlib backend that draws canvas shapes (vectors, hit testing) later on
   request. (b) Also `progress:` and `spinner:`. (c) Also the matplotlib backend now.
-  *Waits on Joe.*
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q15. Rich text in a shape.** (a) `text:`'s runs from a key, plus `color` and `size` a run,
   `wrap`, `max_lines`, `align` and `line_height`, laid out by `rich_text.h` (13.3). (b) A markup
   string (a Markdown subset) in `text`, parsed by the core: shorter to write, but a second rich
   text language beside `runs:`. (c) Plain one-line text (section 12 as it was).
-  *Waits on Joe.*
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q16. Rotated text** (reopens Q3 in part). (a) A text turns with its `rotate` and its groups'
   where the backend draws vectors, upright in a terminal; size stays px. A chart's vertical axis
   title needs it. (b) Upright everywhere, as Q3 (a) settled.
-  *Waits on Joe.*
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q17. Sprites.** (a) `clip`, `sheet`, `frame` and `sampling` on images, the `sprites` kind
   with its instance lists, and the picture cap counting distinct pictures (13.5). (b) Image shapes
   only: a shape and its leaves a sprite, so 2000 moving sprites meet the write budgets. (c) (a)
   with the instances in a published float buffer (SH17's buffers) in place of number lists: less
   parsing, but a program writes buffers, not keys.
-  *Waits on Joe.*
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q18. Speed targets.** (a) 13.4's: work counts asserted in tests, times recorded and not
   asserted, the 10,000-instance and 2000-sprite numbers held by `canvas_bench` and CV10. (b) Frame
   times asserted in CI, which vary with the runner and fail at random. (c) No targets until a game
   needs them.
-  *Waits on Joe.*
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q19. A game's clock and keys.** (a) The keys of 13.6, `on_tick:`'s event unchanged. (b)
   `on_tick:`'s event becomes `{kind: tick, index, time, dt}`, which breaks a document comparing it
   to `"tick"`. (c) Left to documents: count ticks, and follow `on_key:` to know what is held.
-  *Waits on Joe.*
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q20. Scripts that need shaping.** (a) Drawn unshaped, in logical order, and said so in the
   specification. (b) HarfBuzz shaping and the Unicode bidirectional algorithm in every backend,
   two new cvcpkg dependencies and a font per script.
-  *Waits on Joe.*
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 
 ### 13.8 Phases
 
