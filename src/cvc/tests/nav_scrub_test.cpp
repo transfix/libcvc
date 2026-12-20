@@ -259,6 +259,28 @@ TEST(NavScrub, AScenarioOnAWorldGridAtItsRealSize) {
   EXPECT_THROW(grid_scenario(shut, 2, 0, 10, "shut"), std::runtime_error);
 }
 
+TEST(NavScrub, AScenarioOnAWorldNamedByItsIdNamesItInItsRunLogs) {
+  const world_grid g = flat_grid(80.0, 2.0);
+  const std::string id = "0123456789abcdef" + std::string(48, 'e');
+  const scrub_scenario s = grid_scenario(g, 2, 11, 20, id);
+  EXPECT_EQ(s.world.world_id, id); // a world's id as it is
+  EXPECT_EQ(s.name, "0123456789ab, 2 agents, seed 11");
+  const std::string blob =
+      cvc_test::process_temp_path("nav_scrub_world_id.cvcnav").string(); // the default, saved
+  coef_mlp::default_biased().save(blob);
+  policy_library lib;
+  const run_log log = deploy_checkpoint(s, blob, "default", lib);
+  EXPECT_NE(log.header().world.find("{\"id\":\"" + id + "\""), std::string::npos)
+      << log.header().world;
+  // a label is no world's id: the log names the world by the host's name only
+  const run_log plain = deploy_checkpoint(grid_scenario(g, 2, 11, 20, "plaza"), blob, "d", lib);
+  EXPECT_EQ(plain.header().world.find("\"id\""), std::string::npos);
+  EXPECT_NE(plain.header().world.find("\"world_id\":\"nav-lab:plaza\""), std::string::npos);
+  EXPECT_FALSE(is_world_id(std::string(64, 'E'))); // lowercase hex only
+  EXPECT_FALSE(is_world_id(std::string(63, 'e')));
+  std::filesystem::remove(blob);
+}
+
 TEST(NavScrub, OneBlobDeployedTwiceIsTheSameRun) {
   const trained t = train_here();
   const scrub_scenario s = default_scenario(2, 0, 150);

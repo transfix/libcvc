@@ -1,0 +1,155 @@
+# material_classes.ari — a REUSABLE Ariadne component: V11b's material classification of a volume
+# (cvc::classify_materials, docs/MATERIAL_CLASSES.md; docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md
+# §2.4, V11b): an expectation-maximisation fit of the volume's histogram into materials, each named
+# by its role when the values look like a CT's Hounsfield units (air, lung, fat, soft tissue,
+# contrast-filled vessels, bone).
+#
+# It views a volume the app put on the state tree (a dataset's volume, data.<data>.volume) and never
+# loads a file: opening one is the app's job. Run starts volume.materials-start on it, a sliced job
+# beside the frame (on single-threaded wasm too), its progress in the window; Stop ends it at its
+# next step. When the job is done, (material-classes-step) puts the labels on the same tree as new
+# volumes, outputs of the result dataset (data-put), where a scene node draws them:
+#     - node: roles                                    # each voxel's role index, 0 air .. 6 bone
+#       type: volume_slice
+#       source: { data: ct, item: roles }
+# `labels` is each voxel's class (0 the darkest), `roles` each voxel's role index (only when the
+# classes have roles). Each run replaces them (the dataset's rev goes up, so every node viewing it
+# redraws). examples/ariadne/documents/material_classes.ari draws both over a chest CT.
+#
+# The parameters are material_params' (cvc/volume/material_classes.h), under <job>.params.*, in
+# PP1's generated panel (cvc://components/params/material_classes_panel.ari), seeded from the op's
+# table (params.defaults "volume.materials") the first time. A CT stored as DICOM stored values
+# needs hu_intercept -1024 for its roles.
+#
+# Import the file for its unit and its functions:
+#   material_classes   the window
+#       args: data (volume)     the dataset whose volume is classified (data.<data>.volume)
+#             result (volume)   the dataset the labels go in, as its outputs `labels` and `roles`
+#             job (material_classes)  the state prefix of the job's keys: busy, stoppable, status,
+#                               progress, phase, pid, result (cvc/core/job_keys.h), params.*,
+#                               info.*
+#             title (Material classes), id (material_classes)
+#   (material-classes-step JOB RESULT)   call from on_tick: seeds JOB.params once, and once a run
+#                               is done puts its labels in the dataset RESULT and its counts under
+#                               JOB.info.{classes, iterations, converged, seeds, init, list}
+#                               (info.list: a line per class, darkest first)
+#   (material-classes-run JOB DATA)   the Run button: starts a run on data.DATA.volume with
+#                               JOB.params; returns the task's pid
+#   (material-classes-defaults JOB)  the Defaults button: the table's defaults back in JOB.params
+#
+# Use it:
+#     import: cvc://components/volume/material_classes.ari
+#     data:
+#       ct: chest.rawiv
+#     on_tick: (material-classes-step "material_classes" "ct")
+#     windows:
+#       - include: material_classes
+#         args: { data: ct, result: ct }
+
+import: cvc://components/params/material_classes_panel.ari
+
+functions: |
+  ; The table's fields, in its order (material_params).
+  (defun material-classes-fields ()
+    (list "classes" "max_classes" "init" "mixing" "bins" "initial_sigma" "iterations" "tolerance"
+          "membership" "separation" "seed_stride" "seed_fraction" "roles" "hu_slope"
+          "hu_intercept"))
+  ; The table's defaults in JOB.params.*: a number as its shortest text, a name as it is.
+  (defun material-classes-defaults (job)
+    (set d (params.defaults "volume.materials"))
+    (for k (material-classes-fields)
+      (state-set (str-concat job ".params." k) (str-concat (get-attr d k)))))
+  ; JOB.params.* seeded from the table the first time.
+  (defun material-classes-seed (job)
+    (set v (state-get (str-concat job ".params.max_classes")))
+    (if (or (is-null v) (= v "")) (material-classes-defaults job) #f))
+  ; Start a run on data.DATA.volume with JOB.params: its keys under JOB, its pid returned.
+  (defun material-classes-run (job data)
+    (material-classes-seed job)
+    (set p (dict))
+    (for k (material-classes-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    (volume.materials-start (str-concat "data." data ".volume") p job))
+  ; One class as a line: "2. soft tissue, mean 1063.2, 41.5% of the voxels".
+  (defun material-classes-line (i c total)
+    (set role (get-attr c "role"))
+    (str-concat (str (+ i 1)) ". " (if (= role "") "class" (string.replace role "_" " "))
+                ", mean " (str (/ (math.round (* 10 (get-attr c "mean"))) 10.0))
+                ", " (str (/ (math.round (/ (* 1000 (get-attr c "voxels")) (math.max total 1))) 10.0))
+                "% of the voxels"))
+  ; From on_tick: once the run JOB last started is done, its labels as RESULT's outputs `labels`
+  ; and `roles` (when the classes have roles), and its counts under JOB.info.*. JOB.stored names
+  ; the last run taken in.
+  (defun material-classes-step (job result)
+    (material-classes-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if r
+          (begin
+            (data-put result "labels" (get-attr r "labels"))
+            (set roles (get-attr r "role_labels"))
+            (if (not (is-null roles)) (data-put result "roles" roles) #f)
+            (set classes (get-attr r "classes"))
+            (set total 0)
+            (for c classes (set total (+ total (get-attr c "voxels"))))
+            (set lines "")
+            (for i (range (length classes))
+              (set line (material-classes-line i (nth classes i) total))
+              (set lines (if (= lines "") line (str-concat lines "\n" line))))
+            (state-set (str-concat job ".info.classes") (str (length classes)))
+            (state-set (str-concat job ".info.iterations") (str (get-attr r "iterations")))
+            (state-set (str-concat job ".info.converged") (if (get-attr r "converged") "yes" "no"))
+            (state-set (str-concat job ".info.seeds") (str (get-attr r "seeds")))
+            (state-set (str-concat job ".info.init") (str-concat (get-attr r "init")))
+            (state-set (str-concat job ".info.list") lines))
+          #f))
+      #f))
+
+units:
+  material_classes:
+    args: { data: volume, result: volume, job: material_classes, title: Material classes, id: material_classes }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "volume"
+        bind: data.{data}.status
+        tooltip: "the dataset classified (data.{data}.volume): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "classes"
+        bind: "{job}.info.classes"
+      - text: "iterations"
+        bind: "{job}.info.iterations"
+        tooltip: "the EM steps run, and whether the fit converged"
+      - text: "converged"
+        bind: "{job}.info.converged"
+      - text: "materials"
+        bind: "{job}.info.list"
+        tooltip: "each class, darkest first: its role (when the values look like HU), its mean and its share of the voxels"
+      - separator
+      - include: material_classes_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (material-classes-run "{job}" "{data}")
+            disabled_when: (or (= (state-get "{job}.busy") "1") (!= (state-get "data.{data}.status") "ready"))
+            tooltip: "classify the volume's values into materials, with these parameters, as a job beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the run at its next step; the labels from the last run stay"
+          - button: Defaults
+            on: (material-classes-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults (PEDetection's)"

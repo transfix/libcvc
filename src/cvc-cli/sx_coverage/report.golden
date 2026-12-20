@@ -1,0 +1,41 @@
+# lcov, each count read as hit or not
+TN:sx
+SF:branches.sx
+FN:3,sign
+FN:5,unused
+FNDA:1,sign
+FNDA:0,unused
+FNF:2
+FNH:1
+BRDA:4,0,0,1
+BRDA:4,0,1,0
+BRF:2
+BRH:1
+DA:3,1
+DA:4,1
+DA:5,1
+DA:6,0
+DA:7,1
+DA:8,1
+LF:6
+LH:5
+end_of_record
+TN:sx
+SF:never.sx
+FN:2,never
+FNDA:0,never
+FNF:1
+FNH:0
+BRDA:3,0,0,-
+BRDA:3,0,1,-
+BRF:2
+BRH:0
+DA:2,0
+DA:3,0
+DA:4,0
+LF:3
+LH:0
+end_of_record
+# the summary's lines
+| branches.sx | scripts | n/a | n/a | 83.3 % | 6 | 1/2 | 1/2 | 0/0 | 0 | 0 | 0 |
+| never.sx | scripts | n/a | n/a | 0.0 % | 3 | 0/2 | 0/1 | 0/0 | 0 | 0 | 0 |

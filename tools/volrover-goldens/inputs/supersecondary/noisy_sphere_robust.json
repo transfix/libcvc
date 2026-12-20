@@ -1,0 +1,10 @@
+{
+  "input": "tightcocone/noisy_sphere.pts",
+  "about": "a noisy sphere with Robust Cocone first (big ball ratio 1/16)",
+  "parameters": {
+    "robust": 1,
+    "bb_ratio": 0.0625,
+    "merge_ratio": 1.2,
+    "seg_number": 10
+  }
+}

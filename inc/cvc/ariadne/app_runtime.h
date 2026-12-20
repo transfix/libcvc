@@ -274,11 +274,17 @@ public:
   // std::runtime_error on a fatal load (min_libcvc gate, parse error, no yaml support), and
   // document_args_error when its arguments do not match its args: block or ask for --help. It
   // decides where the document's programs run (Runtime::isolated_group). Host thread, outside a
-  // pump.
+  // pump. `path` may be a document's cvc:// URI (cvc://components/shell.ari): the file the
+  // component search list finds is loaded, as if named by its path.
   std::vector<std::string> load(const std::string &path);
 
   // Whether the last load()ed document declares an args: block.
   bool has_args_block() const;
+
+  // Whether the last load()'s init: failed: it raised, or a cap or a syntax error ended it. load()
+  // returns that as one of its warnings (a failed init: is not fatal), so a host that must refuse
+  // such a document (arisrvx check) asks here. False before a load, and when load() threw.
+  bool init_failed() const;
 
   // The last load()ed document's tests: block, name -> program in document order (`ari test`
   // runs each with runtime().run_program).
@@ -497,6 +503,9 @@ private:
     std::shared_ptr<const MountScene> scene;
     // Its scene as realized: with its world: block's vehicles (mount_world_scene).
     std::shared_ptr<const Scene> realized;
+    // SH17d-6 its scenes:, stamped with its process (stamp_scene_process), when its application
+    // runs in one; empty otherwise (scene->scenes are realized as they are).
+    std::vector<Scene> scenes;
     bool hold = false;
     bool drawn = false; // the adapter realized it (else no adapter draws it)
     // Not drawn, its world runs here (ARIADNE_WORLDS.md section 14, "Headless first"), as the
@@ -591,6 +600,7 @@ private:
   std::string invocation_;
   bool validateArgs_ = true;
   bool hasArgsBlock_ = false;
+  bool initFailed_ = false;                                // init_failed
   std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
   std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order
   std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order

@@ -7,23 +7,34 @@
     python -m pycvc_gl.nav_lab replay run.cvcrun --at 12 --offscreen --frames 1 --png at12.png
     python -m pycvc_gl.nav_lab scrub run/history.jsonl --agents 8 --ticks 900
 
-**arms** runs several policies side by side: one libcvc sim_world per arm, each on the plant
-``nav_plant.vehicle`` names (``--plant``: kinematic, humvee, roboracer, dynamic:humvee, ...), all
-from the same starts to the same goals on the same world with the same seed, stepped tick for tick
-together (``cvc::nav::arms_run``). Each arm is a ghost in its own colour. A Retarget (the button, or
-``--retarget-at``) moves every arm's goals on the same tick and starts a leg. The Stats and Ledger
-windows (libcvc's ``nav_lab_stats`` and ``nav_lab_ledger`` components) show what each arm did, from the run's log at its
-last tick; ``--log`` writes that log (``cvc.nav.run_log/v1``) as the run goes.
+**arms** runs several policies side by side in one world, the document's (OW7k (b),
+ARIADNE_WORLDS.md §18.11: "Training arms share one world"): each arm's cars are the world's own
+vehicles on the plant ``nav_plant.vehicle`` names (``--plant``: kinematic, humvee, roboracer,
+dynamic:humvee, ...), all from the same starts to the same goals with the same seed, a collision
+group per arm, so the arms drive through one another, each on a navigator of its own. The world
+records every arm's navigator each tick it steps (``WorldEntities.begin_arms``, as
+``cvc::nav::arms_run`` records sim_worlds). Each arm's cars are boxes in its own colour. A
+Retarget (the button, or ``--retarget-at``) moves every arm's goals on the same tick and starts a
+leg. The Stats and Ledger windows (libcvc's ``nav_lab_stats`` and ``nav_lab_ledger`` components)
+show what each arm did, from the run's log at its last tick; ``--log`` writes that log
+(``cvc.nav.run_log/v1``) as the run goes. Headless, the world runs a navigator tick a frame on a
+paused clock; drawn, on its clock (Paused, Speed; Step runs one tick).
 
 An arm is ``default`` (libcvc's built-in policy: constant coefficients, alpha 1, beta 3, gamma 4) or
 ``NAME=PATH.cvcnav`` (a policy coef_trainer saved, a checkpoint, or GRL-SNAM's exported one).
-``--scale`` is the frame the policies were trained in (normalized units per metre).
+``--scale`` is the frame the policies were trained in (normalized units per metre; GRL-SNAM's at
+1/300): the world's navigators plan in it (``WorldEntities.set_nav_scale``), and the log's header
+keeps it.
 
-**replay** plays a run log back: it rebuilds the recorded world from the log's world keys, draws
+**replay** plays a run log back: it turns on the recorded world from the log's world keys, draws
 each arm's ghost and track where it was at the play head, and writes the Stats and Ledger windows as
 the live run showed them at that tick, through the same library code, so they are the same cells.
 The transport is libcvc's sim_transport (Paused, Speed, Step, Restart), with a Position slider that
-scrubs; a click on a chart seeks there. Headless, nothing is drawn and no world is built.
+scrubs; a click on a chart seeks there. A log with events or pair columns (a host's, under its own
+prefix) also gets the Timeline window (libcvc's ``nav_lab_events``): the events on a timeline, a
+circle at each showing event's place, and a pair column (``--links``, default the log's first) as
+a line between the Ledger arm's agents, coloured by ``--ramp``. Headless, nothing is drawn and no
+world is built.
 
 **scrub** watches a policy learn: every checkpoint a training history names (cvc::nav's coef_trainer
 ``history_path``, or GRL-SNAM's) deployed on one scenario (the built-in blocks, or ``--scenario
@@ -53,6 +64,7 @@ import numpy as np
 import pycvc
 
 from pycvc_gl import cars as C
+from pycvc_gl.meshes import box, car_mesh, merge
 
 HERE = Path(__file__).resolve().parent
 ARMS_DOC = HERE / "nav_lab_arms.ari"
@@ -62,6 +74,8 @@ SCRUB_DOC = HERE / "nav_lab_scrub.ari"
 SLOTS = (0x2A78D6, 0xEB6834, 0x1BAF7A, 0xEDA100, 0xE87BA4, 0x008300, 0x6250D6, 0xE34948)
 #: How often a live run's charts are rewritten (frames).
 CHART_EVERY = 6
+#: A Humvee's length (m): how far apart the starts and goals are drawn.
+LENGTH = 4.84
 
 
 def slot_rgb(j: int) -> tuple[float, float, float]:
@@ -111,31 +125,42 @@ def parse_arms(text: str | None, extra=()) -> list[dict]:
     return out
 
 
-def make_fleet(world, plant, arms, starts, goals, *, seed=0, scale=C.SCALE, app=None, prefix=""):
-    """One ``pycvc_gl.cars.Cars`` per arm (a libcvc sim_world on ``plant``), every one from
-    ``starts`` to ``goals`` ((n, 2) world metres) on ``world``, each agent driven by its arm's
-    policy, loaded once through one policy library. With ``app`` the settings come from its state
-    tree, as the template's cars read them."""
-    library = pycvc.nav_policy_library_create()
-    fleet = []
-    n = len(starts)
-    for a in arms:
-        cars = C.Cars(world, n, plant, navigator=True, scale=scale, seed=seed, app=app,
-                      prefix=prefix, starts=starts, goals=goals)  # fmt: skip
-        for i in range(n):
-            pycvc.nav_sim_world_set_policy(cars.sim, i, library, a["uri"], a["sha256"])
-        fleet.append(cars)
-    return fleet
+def make_fleet(host, plant, arms, starts, goals, *, seed=0, prefix=None, scale=None):
+    """One :class:`pycvc_gl.cars.HostCars` per arm in the host's document's world: ``len(starts)``
+    cars on ``plant`` (``nav_plant.vehicle``'s names over the document's archetypes) from
+    ``starts`` to ``goals`` ((n, 2) world metres), each driven by its arm's policy. Arm j's are in
+    collision group j + 1 (the arms drive through one another, each on a navigator of its own) and
+    drawn in its colour. With ``prefix`` the world's navigators read the settings under
+    ``<prefix>.nav``, as the template's cars do. ``scale`` is the frame every arm's navigator
+    plans in (one for the world: :class:`pycvc_gl.cars.HostCars`'s ``scale``); None keeps the
+    world's."""
+    return [C.HostCars(host, len(starts), plant, seed=seed, navigator=True, starts=starts,
+                       goals=goals, nav_weights=a["uri"], sha256=a["sha256"],
+                       collision_group=j + 1, prefix=prefix, color=slot_rgb(j), scale=scale)
+            for j, a in enumerate(arms)]  # fmt: skip
 
 
 def starts_and_goals(world, n, seed):
     """``n`` free starts, and goals at least 0.3 of the world's span away, from ``seed``."""
     rng = np.random.default_rng(seed)
-    clear = 0.8 * C._BICYCLE["length"]
-    starts = world.free_points(rng, n, clear, 2.5 * C._BICYCLE["length"])
-    goals = world.free_points(rng, n, clear, 4.0 * C._BICYCLE["length"], avoid=starts,
+    clear = 0.8 * LENGTH
+    starts = world.free_points(rng, n, clear, 2.5 * LENGTH)
+    goals = world.free_points(rng, n, clear, 4.0 * LENGTH, avoid=starts,
                               avoid_dist=0.3 * world.span)  # fmt: skip
     return np.asarray(starts, float), np.asarray(goals, float)
+
+
+def open_world(host, kind, overrides=()):
+    """Turn on the host's document's world ``kind`` (run.world: data, generated, flat) as the
+    ``run.*`` and ``world.*`` keys say (a city of another ``run.uri``; a generated world from the
+    ``world.*`` keys, made again when ``overrides`` or the keys set any), and return it as a
+    :class:`pycvc_gl.cars.World` over its grid."""
+    uri = host.get("run.uri") or ""
+    if kind == "data" and uri and uri != C.AUSTIN:
+        C.load_data_world(host, uri, host.get("run.data_path") or "")
+    regen = kind == "generated" and any(str(k).startswith("world.") for k in overrides)
+    C.bring_up_world(host, kind, regenerate=regen)
+    return C.host_world(host)
 
 
 def world_keys(host) -> dict:
@@ -146,6 +171,26 @@ def world_keys(host) -> dict:
     if run.get("world") == "generated":
         out["world"] = {k: host.get(f"world.{k}") for k in C.WORLD_KEYS
                         if host.get(f"world.{k}") not in (None, "")}  # fmt: skip
+    return out
+
+
+def world_identity(host) -> dict:
+    """The world on by its identity (docs/roadmap/WORLD_IDENTITY.md), for the top of a log header's
+    ``world`` object (docs/NAV_LAB.md, "The run log"): a generated world's ``id`` (64 hex),
+    ``digest`` and ``spec`` as its node shows them (``world.id``, ``world.digest``,
+    ``world.spec``); {} for a world without one."""
+    if host.get("run.world") != "generated":
+        return {}
+    wid = host.get("world.id") or ""
+    if len(wid) != 64 or any(c not in "0123456789abcdef" for c in wid):
+        return {}
+    out = {"id": wid}
+    if host.get("world.digest"):
+        out["digest"] = host.get("world.digest")
+    try:
+        out["spec"] = json.loads(host.get("world.spec") or "")
+    except ValueError:
+        pass
     return out
 
 
@@ -184,10 +229,12 @@ def check_goal(world, x: float, y: float, radius: float) -> str:
 
 class Ghosts:
     """Each arm's agents drawn where they are: a box their size in the arm's colour, see-through,
-    a tag above, a track, and each goal's post. Live and replay both draw with it."""
+    a tag above, a track, and each goal's post. Replay and scrub draw with it; a live run without
+    ``bodies``, its cars being the world's own vehicles in their arm's colour."""
 
-    def __init__(self, host, world, arms: int, agents: int):
+    def __init__(self, host, world, arms: int, agents: int, bodies: bool = True):
         self.host, self.world = host, world
+        self.bodies = bool(bodies)
         self.arms, self.agents = arms, agents
         self.nodes: list[str] = []
         self.tracks = [[[] for _ in range(agents)] for _ in range(arms)]
@@ -205,16 +252,16 @@ class Ghosts:
             for i in range(self.agents):
                 length, width, _ = sizes[j][i]
                 name = f"arm{j}_{i}"
-                host.lab.add_mesh(name, *C._car_mesh(length, width, 0.4 * length), color=col)
-                gn = host.scene.geometry_node(name)
-                gn.setOpacity(0.6)
-                host.lab.add_mesh(f"{name}_tag", *C._box(-0.35, -0.35, 0.35, 0.35, 0, 0.5),
-                                  color=col)  # fmt: skip
-                self.nodes += [name, f"{name}_tag"]
+                if self.bodies:
+                    host.lab.add_mesh(name, *car_mesh(length, width, 0.4 * length), color=col)
+                    host.scene.geometry_node(name).setOpacity(0.6)
+                    self.nodes.append(name)
+                host.lab.add_mesh(f"{name}_tag", *box(-0.35, -0.35, 0.35, 0.35, 0, 0.5), color=col)
+                self.nodes.append(f"{name}_tag")
         u = float(max(s[0] for arm in sizes for s in arm))
         for i in range(self.agents):
-            host.lab.add_mesh(f"goal_{i}", *C._box(-0.08 * u, -0.08 * u, 0.08 * u, 0.08 * u, 0,
-                                                   2 * u), color=(0.95, 0.80, 0.10))  # fmt: skip
+            host.lab.add_mesh(f"goal_{i}", *box(-0.08 * u, -0.08 * u, 0.08 * u, 0.08 * u, 0, 2 * u),
+                              color=(0.95, 0.80, 0.10))  # fmt: skip
             self.nodes.append(f"goal_{i}")
         self.sized = sizes
 
@@ -238,8 +285,10 @@ class Ghosts:
                 x, y, h, _, _, wb = (float(v) for v in poses[j][i])
                 cx, cy = x + 0.5 * wb * math.cos(h), y + 0.5 * wb * math.sin(h)
                 centers.append((cx, cy))
-                host.scene.getGraphics(f"arm{j}_{i}").setTransform(seat_transform(cx, cy, h,
-                                                                                  sampler))
+                if self.bodies:
+                    host.scene.getGraphics(f"arm{j}_{i}").setTransform(
+                        seat_transform(cx, cy, h, sampler)
+                    )
                 host.scene.getGraphics(f"arm{j}_{i}_tag").setTransform(
                     seat_transform(cx, cy, h, sampler, lift=2.3 + 0.6 * j)
                 )
@@ -281,6 +330,55 @@ class Ghosts:
         self.camera = mode
 
 
+class Overlays:
+    """What a replay draws from a log's pairs and events (cvc::nav's replay_view frame): each link
+    as a line from its first agent half way to the other, in its ramp colour (a line of each
+    colour one node), and a circle at each showing event's place in its kind's colour."""
+
+    def __init__(self, host, world):
+        self.host, self.world = host, world
+        self.nodes: list[str] = []
+        self.shown = None
+
+    def update(self, f):
+        """Redraw for frame ``f`` (nav_replay_view_update's) when its tick, links or zones change."""
+        import pycvc_gl
+
+        links, zones = f.get("links") or [], f.get("zones") or []
+        key = (f["k"], f.get("pair_column"), f.get("pair_tick"), len(links),
+               tuple(z["event"] for z in zones))  # fmt: skip
+        if key == self.shown:
+            return
+        self.shown = key
+        host, w = self.host, self.world
+        for name in self.nodes:
+            if host.scene.hasGraphics(name):
+                host.scene.removeGraphics(name)
+        self.nodes = []
+        by_colour: dict[str, list] = {}
+        for ln in links:
+            a = (ln["x0"], ln["y0"], w.z(ln["x0"], ln["y0"]) + 0.6)
+            b = (ln["x1"], ln["y1"], w.z(ln["x1"], ln["y1"]) + 0.6)
+            by_colour.setdefault(ln["colour"], [ln["rgb"]]).append((a, b))
+        for j, (rgb, *segs) in enumerate(by_colour.values()):
+            name = f"links_{j}"
+            host.lab.add_segments(name, segs, tuple(rgb))
+            g = host.scene.geometry_node(name)
+            g.setRenderMode(pycvc_gl.GeometryRenderMode_LINES)
+            g.setLineWidth(3.0)
+            self.nodes.append(name)
+        for j, z in enumerate(zones):
+            r = z["r"] if z["r"] > 0 else 0.6 * LENGTH
+            pts = [(z["x"] + r * math.cos(2 * math.pi * s / 48),
+                    z["y"] + r * math.sin(2 * math.pi * s / 48)) for s in range(49)]  # fmt: skip
+            name = f"zone_{j}"
+            host.lab.add_path(name, [(x, y, w.z(x, y) + 0.5) for x, y in pts], slot_rgb(z["slot"]))
+            g = host.scene.geometry_node(name)
+            g.setRenderMode(pycvc_gl.GeometryRenderMode_LINES)
+            g.setLineWidth(2.5)
+            self.nodes.append(name)
+
+
 def _follow(host, names) -> int:
     v = host.get("view.arm", "")
     return names.index(v) if v in names else 0
@@ -310,7 +408,8 @@ def run_arms(argv) -> int:
     p.add_argument("--cars", type=int, default=1, help="agents per arm (default 1)")
     p.add_argument("--seed", type=int, default=0, help="the starts and goals")
     p.add_argument("--scale", type=float, default=C.SCALE,
-                   help="the policies' frame, normalized units per metre (default 0.05)")
+                   help="the policies' frame, normalized units per metre (default 0.05, "
+                        "GRL-SNAM's 0.00333): the world's navigators plan in it")  # fmt: skip
     p.add_argument("--retarget-at", type=float, action="append", default=[],
                    help="retarget every arm at this time (s; to arms.goal, else a drawn point)")
     C.add_args(p)
@@ -322,25 +421,48 @@ def run_arms(argv) -> int:
         arms = parse_arms(args.arms, args.arm)
     except ValueError as e:
         return _refuse("arms", e)
+    if not (np.isfinite(args.scale) and args.scale > 0.0):
+        return _refuse("arms", f"--scale {args.scale:g}: a scale is finite and > 0")
+    if not hasattr(getattr(pycvc, "WorldEntities", None), "begin_arms"):
+        return _refuse("arms", "this pycvc has no WorldEntities.begin_arms (libcvc after 4.0.16)")
     host = _host(args, ARMS_DOC, "nav_lab")
-    C.apply_settings(host, args, {"nav_plant.vehicle": args.plant})
+    overrides = C.apply_settings(host, args, {"nav_plant.vehicle": args.plant})
     plant = host.get("nav_plant.vehicle", "kinematic") or "kinematic"
     kind = host.get("run.world", "flat") or "flat"
     keys = world_keys(host)
-    world = C.make_world(host, kind)
     drawn = host.mode != "headless"
-    if drawn:
-        C.show_world(host, kind, str(ARMS_DOC))
-        C.draw_world(host, {"world": world})
-    starts, goals = starts_and_goals(world, max(1, args.cars), args.seed)
-    fleet = make_fleet(world, plant, arms, starts, goals, seed=args.seed, scale=args.scale,
-                       app=host.app, prefix=host.prefix)  # fmt: skip
-    run = pycvc.nav_arms_create([c.sim for c in fleet], arms, seed=args.seed, scene=world.kind,
-                                plant=fleet[0].driving, world=json.dumps(keys),
-                                settings=json.dumps(settings_of(host)),
-                                meta=json.dumps({"scale": args.scale, "host": "pycvc_gl.nav_lab"}),
-                                log_path=args.log or "")  # fmt: skip
-    log = pycvc.nav_arms_log(run)
+    ents = host.entities
+    quanta = max(1, int(round(C.DT / C.QUANTUM)))  # a navigator tick of the world's clock
+    if not drawn:  # lockstep: the world runs the ticks asked for, a tick a frame, none on real time
+        host.set("sim.paused", "1")
+    try:
+        world = open_world(host, kind, overrides)
+        keys.update(world_identity(host))  # a generated world by its id, once it is up
+        starts, goals = starts_and_goals(world, max(1, args.cars), args.seed)
+        fleet = make_fleet(host, plant, arms, starts, goals, seed=args.seed, prefix=host.prefix,
+                           scale=args.scale)  # fmt: skip
+        # The run begins once every arm's cars are placed (the world's next tick places them),
+        # its log keeping the settings they drive with (the navigators seed nav.* first).
+        for _ in range(60):
+            ents.pull_nav_keys()
+            if ents.begin_arms([c.ids for c in fleet], arms, seed=args.seed, scene=world.kind,
+                               plant=fleet[0].driving, world=json.dumps(keys),
+                               settings=json.dumps(settings_of(host)),
+                               meta=json.dumps({"scale": fleet[0].scale,
+                                                "host": "pycvc_gl.nav_lab"}),
+                               log_path=args.log or ""):  # fmt: skip
+                break
+            if "not placed" not in ents.why():
+                break
+            if host.get_bool("sim.paused"):
+                host.runtime.step_world(quanta)
+            host.step(1.0 / 30.0)
+        if not ents.arms_on():
+            raise RuntimeError(f"the arms did not begin: {ents.why()}")
+    except Exception as e:  # noqa: BLE001 - the world or the arms: the run ends with its reason
+        host.close()
+        return _refuse("arms", e)
+    log = ents.arms_log()
     names = [a["name"] for a in arms]
     host.set_many({"on": "1", "live": "1", "status": "", "names": "\n".join(names)},
                   prefix="arms")  # fmt: skip
@@ -350,9 +472,8 @@ def run_arms(argv) -> int:
     host.set("demo.title", f"{len(arms)} arms on {plant}: {', '.join(names)}")
     rng = np.random.default_rng(args.seed + 1)
     radius = 0.5 * float(fleet[0].width[0])
-    st = {"pending": None, "due": sorted(args.retarget_at), "error": None, "frame": 0,
-          "acc": 0.0}  # fmt: skip
-    ghosts = Ghosts(host, world, len(arms), len(starts)) if drawn else None
+    st = {"pending": None, "due": sorted(args.retarget_at), "error": None, "frame": 0}
+    ghosts = Ghosts(host, world, len(arms), len(starts), bodies=False) if drawn else None
 
     def retarget(to=None):
         """Every arm's goals move before the next tick: agent 0's to ``to``, else fresh ones."""
@@ -365,52 +486,39 @@ def run_arms(argv) -> int:
                 return
             g[0] = to
         else:
-            pos = np.stack([fleet[0].state().x, fleet[0].state().y], 1)
-            g = world.free_points(rng, n, 0.8 * C._BICYCLE["length"], 4.0 * C._BICYCLE["length"],
-                                  avoid=pos, avoid_dist=0.3 * world.span)  # fmt: skip
-        for cars in fleet:
-            cars.goals = np.asarray(g, float).copy()
-        pycvc.nav_arms_retarget(run, np.asarray(g, np.float32))
+            g = world.free_points(rng, n, 0.8 * LENGTH, 4.0 * LENGTH, avoid=fleet[0].state().pos,
+                                  avoid_dist=0.3 * world.span)  # fmt: skip
+        if not ents.arms_retarget(np.asarray(g, float).tolist()):
+            host.set("arms.status", "the run has ended (the world changed under it)")
+            return
         legs = len(pycvc.nav_run_log_legs(log))
         host.set("arms.status", f"leg {legs}: every arm to new goals from tick "
-                                f"{pycvc.nav_arms_tick(run)}")  # fmt: skip
+                                f"{pycvc.nav_run_log_ticks(log)}")  # fmt: skip
+
+    def step():  # a navigator tick of the world, run by the next frame
+        host.runtime.step_world(quanta)
 
     host.on("arms.retarget", lambda: st.update(pending=parse_point(host.get("arms.goal")) or "draw"))
     host.on("arms.seek", lambda: None)  # a live run has no play head to move
-    host.on("sim.step", lambda: st.update(step=True))
+    host.on("sim.step", step)  # paused: Step runs one navigator tick
     host.on("sim.restart", lambda: host.set("arms.status", "a live run does not restart"))
 
     @host.on_frame
     def tick(dt):
+        # The world steps itself before this: on its clock drawn (Paused, Speed), else the tick
+        # the last frame asked for. Between its ticks the goals may move.
         try:
-            if st["pending"] is not None:  # between ticks: every arm's goals move at once
+            k = pycvc.nav_run_log_ticks(log)
+            if st["pending"] is not None:
                 to, st["pending"] = st["pending"], None
                 retarget(None if to == "draw" else to)
-            for cars in fleet:
-                cars.pull()
-            n = 0  # ticks this frame: one a frame headless, else as the clock and Speed say
-            if host.get_bool("sim.paused"):
-                n = int(st.pop("step", False))
-            elif not drawn:
-                n = 1
-            else:
-                st["acc"] += dt * max(host.get_float("sim.speed", 1.0), 0.0)
-                n = min(int(st["acc"] / C.DT), 8)
-                st["acc"] = 0.0 if n == 8 else st["acc"] - n * C.DT
-            for _ in range(n):
-                if st["due"] and pycvc.nav_arms_tick(run) * C.DT >= st["due"][0] - 1e-9:
-                    st["due"].pop(0)
-                    retarget(parse_point(host.get("arms.goal")))
-                for j, cars in enumerate(fleet):
-                    pycvc.nav_arms_set_size(run, j, *(np.asarray(v, np.float32) for v in
-                                                      (cars.length, cars.width, cars.wheelbase)))
-                pycvc.nav_arms_step(run)
-                for cars in fleet:
-                    cars.stepped()
-            fleet[0].publish()
+            if st["due"] and k * C.DT >= st["due"][0] - 1e-9:
+                st["due"].pop(0)
+                retarget(parse_point(host.get("arms.goal")))
+            if not drawn and ents.arms_on():
+                step()
             charts = hasattr(host, "set_plot") and (st["frame"] % CHART_EVERY == 0)
             pycvc.nav_run_log_publish(host.app, host.prefix, log, -1, charts=charts)
-            k = pycvc.nav_run_log_ticks(log)
             legs = len(pycvc.nav_run_log_legs(log))
             host.set("arms.time", f"t = {k * C.DT:.1f} s, tick {k}, leg {legs}")
             st["frame"] += 1
@@ -424,8 +532,10 @@ def run_arms(argv) -> int:
             st["error"] = str(e)
             host.request_close()
 
+    if not drawn:
+        step()  # the first frame's tick
     host.run(fps=30, frames=args.frames or None)
-    pycvc.nav_arms_finish(run)
+    ents.end_arms()
     if args.png and drawn:
         host.snapshot(args.png)
     if args.log:
@@ -455,6 +565,14 @@ def run_replay(argv) -> int:
     p.add_argument("--loop", action="store_true", help="play it again from the start at the end")
     p.add_argument("--paused", action="store_true", help="start paused (at --at)")
     p.add_argument("--camera", choices=("follow", "orbit"), default=None)
+    p.add_argument("--links", default=None,
+                   help="the pair column drawn between the agents (default the log's first; "
+                        "none for none)")  # fmt: skip
+    p.add_argument("--ramp", default=None,
+                   help='the links\' colours, "v colour, ..." (#rrggbb, #rgb or c0..c7; default '
+                        "red to green over the column's range)")  # fmt: skip
+    p.add_argument("--hold", type=float, default=None,
+                   help="how long a marker shows after its tick (s, default 2)")
     args = p.parse_args(ns.rest)
     for k, v in vars(ns).items():
         if k != "rest":
@@ -482,6 +600,12 @@ def run_replay(argv) -> int:
         host.set("sim.paused", "1")
     if args.camera:
         host.set("view.camera", args.camera)
+    pair_columns = (head.get("columns") or {}).get("pair") or []
+    host.set("replay.pair.column", args.links or (pair_columns[0] if pair_columns else "none"))
+    if args.ramp is not None:
+        host.set("replay.pair.ramp", args.ramp)
+    if args.hold is not None:
+        host.set("replay.hold", f"{args.hold:g}")
     host.set("replay.title", f"{head.get('scene', '?')} on {head.get('plant', '?')}: "
                              f"{len(names)} arms, {', '.join(names)}; seed {head.get('seed')}")  # fmt: skip
     ticks = pycvc.nav_run_log_ticks(log)
@@ -493,14 +617,17 @@ def run_replay(argv) -> int:
     host.on("arms.seek", lambda: pycvc.nav_replay_view_seek(view, host.app, host.prefix))
     host.on("arms.retarget", lambda: None)
     drawn = host.mode != "headless"
-    ghosts = None
+    ghosts, overlays = None, None
     a = pycvc.nav_run_log_arrays(log) if drawn else None
     if drawn:
         kind = (keys.get("run") or {}).get("world", "flat")
-        world = C.make_world(host, kind)
-        C.show_world(host, kind, str(REPLAY_DOC))
-        C.draw_world(host, {"world": world})
+        try:
+            world = open_world(host, kind, [f"world.{k}" for k in keys.get("world") or {}])
+        except Exception as e:  # noqa: BLE001 - the recorded world is not to be had here
+            host.close()
+            return _refuse("replay", e)
         ghosts = Ghosts(host, world, len(names), int(head.get("agents", 1)))
+        overlays = Overlays(host, world)
     charts = hasattr(host, "set_plot")
     every = max(1, ticks // 600)
 
@@ -514,6 +641,8 @@ def run_replay(argv) -> int:
                        for i in range(a["x"].shape[2])] for j in range(a["x"].shape[1])]  # fmt: skip
             goals = np.stack([a["goal_x"][k, 0], a["goal_y"][k, 0]], 1)
             ghosts.update(f["poses"], goals, _follow(host, names), track_upto=tracks)
+            if overlays is not None:
+                overlays.update(f)
 
     host.run(fps=30, frames=args.frames or None)
     if args.png and drawn:
@@ -523,9 +652,25 @@ def run_replay(argv) -> int:
     return code
 
 
+def draw_grid(host, world):
+    """A grid world (:func:`grid_world`) drawn: flat ground over its bounds and its blocked cells'
+    boxes (its ``info["boxes"]``)."""
+    for name in ("ground", "walls"):
+        if host.scene.hasGraphics(name):
+            host.scene.removeGraphics(name)
+    mnx, mny, mxx, mxy = world.bounds
+    host.lab.add_mesh("ground", [mnx, mny, 0, mxx, mny, 0, mxx, mxy, 0, mnx, mxy, 0],
+                      [0, 1, 2, 0, 2, 3], color=(0.45, 0.50, 0.40))  # fmt: skip
+    boxes = world.info.get("boxes") or []
+    if boxes:
+        host.lab.add_mesh("walls", *merge([box(*b[:4], 0.0, b[4]) for b in boxes]),
+                          color=(0.80, 0.78, 0.74))  # fmt: skip
+
+
 def grid_world(occ, bounds, kind="grid", height=1.5) -> C.World:
     """A ``pycvc_gl.cars.World`` from an occupancy grid over ``bounds``, its blocked cells drawn
-    as boxes ``height`` m tall (each row's runs merged), on flat ground."""
+    as boxes ``height`` m tall (each row's runs merged, in its ``info["boxes"]``), on flat
+    ground."""
     occ = np.ascontiguousarray(np.asarray(occ, np.uint8))
     rows, cols = occ.shape
     mnx, mny, mxx, mxy = bounds
@@ -542,7 +687,8 @@ def grid_world(occ, bounds, kind="grid", height=1.5) -> C.World:
                 c += 1
             boxes.append((mnx + (c0 - 0.5) * cx, mny + (r - 0.5) * cy, mnx + (c - 0.5) * cx,
                           mny + (r + 0.5) * cy, height))  # fmt: skip
-    w = C.World("flat", occ, tuple(float(b) for b in bounds), None, None, {"source": kind}, boxes)
+    w = C.World("flat", occ, tuple(float(b) for b in bounds), None,
+                {"source": kind, "boxes": boxes})
     return w
 
 
@@ -600,8 +746,7 @@ def run_scrub(argv) -> int:
     if drawn:
         occ, bounds = pycvc.nav_scrub_world(s)
         world = grid_world(occ, bounds)
-        C.show_world(host, "flat", str(SCRUB_DOC))
-        C.draw_world(host, {"world": world})
+        draw_grid(host, world)
     charts = hasattr(host, "set_plot")
     st = {"shown": None, "log": None, "a": None}
 

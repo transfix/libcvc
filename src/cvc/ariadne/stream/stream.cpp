@@ -54,6 +54,20 @@ stream::~stream() {
   descriptor_pins_.clear();
 }
 
+namespace {
+// The slabs a stream's pool holds: each subscriber's ring and the one it drains, and the
+// producer's.
+std::size_t pool_slabs(const stream_params &p) {
+  const std::size_t n = p.expected_subscribers * (p.subscriber_depth + p.in_flight_per_subscriber) +
+                        p.producer_working_set;
+  return n == 0 ? 1 : n;
+}
+} // namespace
+
+std::size_t stream::pool_bytes(const stream_params &p) {
+  return p.format.frame_bytes() * pool_slabs(p);
+}
+
 std::unique_ptr<stream> stream::open(app &ctx, const stream_params &p) {
   const std::size_t slab_bytes = p.format.frame_bytes();
   if (slab_bytes == 0 || p.id.empty())
@@ -81,12 +95,7 @@ std::unique_ptr<stream> stream::open(app &ctx, const stream_params &p) {
   s->evt_channel_ = cvc::state_exec::resolve_channel_key(p.root_path, "streams." + p.id + ".evt");
   s->heartbeat_ns_ = p.heartbeat_hz > 0.0 ? static_cast<std::int64_t>(1.0e9 / p.heartbeat_hz) : 0;
 
-  std::size_t slab_count =
-      p.expected_subscribers * (p.subscriber_depth + p.in_flight_per_subscriber) +
-      p.producer_working_set;
-  if (slab_count == 0)
-    slab_count = 1;
-  s->pool_ = frame_pool::create(slab_bytes, slab_count);
+  s->pool_ = frame_pool::create(slab_bytes, pool_slabs(p));
   s->channel_ = std::make_unique<stream_channel>(
       ctx, p.id, p.format, s->pool_, p.producer_working_set, p.in_flight_per_subscriber);
 
@@ -103,25 +112,29 @@ std::unique_ptr<stream> stream::open(app &ctx, const stream_params &p) {
   // (an unregistered type would fall back to the compiler-mangled typeid name). Idempotent.
   register_stream_data_types(ctx);
 
-  try {
-    state &root = state::instance(ctx);
-    state::state_ptr node = root.sharedChild(s->token_, &s->descriptor_pins_);
-    // Materialize the freshly created descriptor node so a distributed-state observer attaches to
-    // it BEFORE the first real write. A state setter emits its value/dataChanged signal before the
-    // childChanged that makes the node observable (state.cpp), so without this the first write
-    // (data() below) would land unobserved and never replicate — a remote peer would see the
-    // lifecycle but not the format_desc. touch() fires childChanged with no content of its own, so
-    // the descriptor writes that follow are all captured. (A node a peer only learns about via a
-    // later snapshot still gets the descriptor through PR4's snapshot data() path.)
-    node->touch();
-    node->data(boost::any(p.format));
-    node->value("live");
-    state::state_ptr stats = node->sharedChild("stats", &s->descriptor_pins_);
-    s->descriptor_ = state::handle(node);
-    s->stats_node_ = state::handle(stats);
-  } catch (...) {
-    stream_registry::for_app(ctx).uninstall(s->token_, s->channel_.get());
-    return nullptr;
+  // Its descriptor node, unless it keeps none (stream_params::descriptor): none in a sandbox
+  // process's scope either, whose tree is that process's replica (SH17d-7c).
+  if (p.descriptor && stream_registry::for_app(ctx).process_scope_of(p.root_path).empty()) {
+    try {
+      state &root = state::instance(ctx);
+      state::state_ptr node = root.sharedChild(s->token_, &s->descriptor_pins_);
+      // Materialize the freshly created descriptor node so a distributed-state observer attaches to
+      // it BEFORE the first real write. A state setter emits its value/dataChanged signal before
+      // the childChanged that makes the node observable (state.cpp), so without this the first
+      // write (data() below) would land unobserved and never replicate — a remote peer would see
+      // the lifecycle but not the format_desc. touch() fires childChanged with no content of its
+      // own, so the descriptor writes that follow are all captured. (A node a peer only learns
+      // about via a later snapshot still gets the descriptor through PR4's snapshot data() path.)
+      node->touch();
+      node->data(boost::any(p.format));
+      node->value("live");
+      state::state_ptr stats = node->sharedChild("stats", &s->descriptor_pins_);
+      s->descriptor_ = state::handle(node);
+      s->stats_node_ = state::handle(stats);
+    } catch (...) {
+      stream_registry::for_app(ctx).uninstall(s->token_, s->channel_.get());
+      return nullptr;
+    }
   }
 
   s->update_stats();

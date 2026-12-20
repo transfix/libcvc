@@ -231,13 +231,38 @@ private:
   void regrow(const process_ptr *add = nullptr);
   // The tree size regrow gives `live` slots.
   static std::uint32_t cap_for(std::uint32_t live);
-  void enqueue(process &p, int key);
+  // Into `l`, a level found or made before (update's plan), so this allocates nothing.
+  void enqueue(process &p, level &l);
   void dequeue(process &p);
-  // What update(p) may allocate, so that it then allocates nothing: room among the frame waiters,
-  // the timers and the watchers it enters, its level, its channel's bucket (made, empty, if the
-  // channel has none) with room for it. Returns that bucket, or none (it enters no channel). A
-  // bad_alloc leaves every index as it was, but for an empty level or bucket made.
-  std::uint32_t make_room(const process &p);
+  // What update(p) reads from p's fields, read once, and what it enters (plan).
+  struct planned {
+    bool finished = false;
+    bool waiting = false;
+    bool want = false;     // queued in the run queue: runnable, not frozen
+    int key = 0;           // its level there (level_key)
+    level *into = nullptr; // that level, when it is to be enqueued there (made, empty, if new)
+    bool leaves_channel = false;    // out of its channel's bucket: it receives on none, or another
+    std::uint32_t recv_into = none; // the bucket it enters, or none
+    bool receiving = false;         // waiting on a channel (recv_path)
+    bool awaiting = false;
+    std::optional<clock::time_point> deadline; // its timer's (deadline_of)
+    bool watching = false;
+    bool enter_level = false; // enqueued at a level it is not queued at (found, or made, first)
+    bool room = false;        // room or a bucket is to be made first (make_room, the level too)
+  };
+  // What update(p) reads from p's fields, the level it enters, and whether make_room has room or
+  // a bucket to make. It allocates nothing; process.cpp forces it inline into update.
+  planned read_plan(const process &p) const;
+  // What update(p) may allocate, by r's reads, so that it then allocates nothing: room among the
+  // frame waiters, the timers and the watchers it enters, its level, its channel's bucket (made,
+  // empty, if the channel has none) with room for it. A bad_alloc leaves every index as it was,
+  // but for an empty level or bucket made.
+  void make_room(const process &p, planned &r);
+  // read_plan, then make_room when it has room or a bucket to make, else level_for when there is a
+  // level alone to enter (update does the same inline). insert and insert_ordered call it
+  // for the room alone, before they change anything (update then plans again, finding it); a plan
+  // is good only until the table next changes.
+  planned plan(const process &p);
   // The bucket of channel `path`, made (empty) if it has none, with room for one more receiver;
   // a bad_alloc leaves the buckets as they were.
   std::uint32_t receiver_bucket(const std::string &path);

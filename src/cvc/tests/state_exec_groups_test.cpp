@@ -18,6 +18,7 @@
 #include <cvc/state/state_exec/async_host.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/detail/spawn_targets.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/exec_group.h>
@@ -2388,6 +2389,179 @@ TEST(Groups, CT01_ContinuousEqualsSolo) {
       EXPECT_GT(stats.worker_pumps, 0u) << "no worker pumped a group";
     }
   }
+}
+
+namespace {
+
+// ACV-2's programs (DSL coverage): GR-1's for group k, and one of mt.groups' three at their smoke
+// sizes (state_exec_bench.cpp's mt_program: fib, a loop of caught raises, closure cycles).
+std::vector<std::string> coverage_programs(int k) {
+  static const char *const mt[] = {
+      "(begin (defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))) (fib 10))",
+      "(begin (set c 0) (set i 0) (while (< i 50) (begin (set c (+ c (try (raise (ValueError "
+      "\"boom\")) (catch (ValueError e) 1)))) (set i (+ i 1)))) c)",
+      "(begin (set c 0) (set i 0) (while (< i 50) (begin (set c (+ c (let ((h nil)) (set h "
+      "(lambda () i)) (h)))) (set i (+ i 1)))) c)",
+  };
+  std::vector<std::string> p = oracle_programs(k);
+  p.push_back(mt[k % 3]);
+  return p;
+}
+
+// Give every text the groups parse (coverage_programs, and the spawned child's) an origin of its
+// own in `reg`, named for it, so each group's copy of a program counts under one name.
+void name_coverage_texts(coverage_registry &reg, int groups) {
+  std::set<std::string> texts{"(msg-send \"sp\" \"from-child\")"};
+  for (int k = 0; k < groups; ++k)
+    for (const std::string &t : coverage_programs(k))
+      texts.insert(t);
+  int i = 0;
+  for (const std::string &t : texts) {
+    source_origin o;
+    o.file = "text" + std::to_string(i++);
+    reg.add_text(t, reg.add_origin(o));
+  }
+}
+
+// What `reg` merged, by the origin of each program (summed over the programs of one text), list
+// index, arm and function, with its unmapped and evaluator's counts: the same whatever order the
+// programs registered and merged in.
+std::map<std::string, std::uint64_t> coverage_counts(const coverage_registry &reg) {
+  std::map<std::string, std::uint64_t> out;
+  for (std::size_t p = 0; p < reg.programs(); ++p) {
+    const coverage_registry::program_info info = reg.program(p);
+    const std::string who =
+        info.origins.empty() ? std::string("<anonymous>") : reg.origin(info.origins[0]).file;
+    const coverage_registry::program_counts c = reg.counts(p);
+    ++out[who + " programs"];
+    for (std::size_t i = 0; i < c.forms.size(); ++i) {
+      if (c.forms[i] != 0)
+        out[who + " form " + std::to_string(i)] += c.forms[i];
+      for (std::size_t a = 0; a < c.arms[i].size(); ++a)
+        if (c.arms[i][a] != 0)
+          out[who + " arm " + std::to_string(i) + "." + std::to_string(a)] += c.arms[i][a];
+    }
+    for (std::size_t f = 0; f < c.functions.size(); ++f)
+      if (c.functions[f] != 0)
+        out[who + " function " + std::to_string(f)] += c.functions[f];
+  }
+  out["unmapped"] = reg.unmapped();
+  out["evaluator"] = reg.evaluator_hits();
+  return out;
+}
+
+// The keys whose counts differ, at most 20.
+std::string count_differences(const std::map<std::string, std::uint64_t> &got,
+                              const std::map<std::string, std::uint64_t> &want) {
+  std::set<std::string> keys;
+  for (const auto &[k, v] : got)
+    keys.insert(k);
+  for (const auto &[k, v] : want)
+    keys.insert(k);
+  std::string out;
+  int n = 0;
+  for (const std::string &k : keys) {
+    const auto g = got.find(k);
+    const auto w = want.find(k);
+    const std::uint64_t gv = g == got.end() ? 0 : g->second;
+    const std::uint64_t wv = w == want.end() ? 0 : w->second;
+    if (gv != wv && n++ < 20)
+      out += "\n  " + k + ": " + std::to_string(gv) + ", first run " + std::to_string(wv);
+  }
+  return out;
+}
+
+} // namespace
+
+// CV-1 (ACV-2, DSL coverage; transfix/workstreams ariadne-coverage PLAN.md 3.4): what groups count
+// does not depend on the threads that pump them or on the slice. The same groups, each running
+// GR-1's programs and one of mt.groups' with options::coverage on one registry, are run fork-join
+// (pump_all, 97 steps a pump) and continuous (attached, the host loop), at threads 0, 2 and 8 and
+// slice_steps 1 and 256. Each run's merged counts (every program's forms, arms and functions by
+// its text, the unmapped and the evaluator's own) equal the first run's, and the first counts its
+// programs' forms, arms and functions.
+TEST(Groups, CV01_CoverageCountsAreTheSameOnAnyThreadsAndSlices) {
+  const int groups = under_sanitizer() ? 3 : 6;
+  const std::vector<unsigned> thread_counts =
+      under_sanitizer() ? std::vector<unsigned>{0, 2} : std::vector<unsigned>{0, 2, 8};
+  const budget_fn budget = [](std::size_t) { return steps_only(97); };
+  std::optional<std::map<std::string, std::uint64_t>> first;
+  for (const bool continuous : {false, true})
+    for (const unsigned threads : thread_counts)
+      for (const std::uint64_t slice : {std::uint64_t(1), std::uint64_t(256)}) {
+        const std::string label = std::string(continuous ? "continuous" : "fork-join") +
+                                  " at threads " + std::to_string(threads) + ", slice_steps " +
+                                  std::to_string(slice);
+        SCOPED_TRACE(label);
+        coverage_registry reg; // outlives the groups, whose teardowns merge into it
+        name_coverage_texts(reg, groups);
+        const auto tweak = [&](exec_group::options &o) {
+          o.coverage = &reg;
+          o.slice_steps = slice;
+        };
+        if (!continuous) {
+          pool_app w(threads);
+          std::vector<std::unique_ptr<group_world>> worlds;
+          std::vector<group_world *> raw;
+          for (int k = 0; k < groups; ++k) {
+            worlds.push_back(std::make_unique<group_world>(w, "g" + std::to_string(k),
+                                                           group_affinity::any, tweak));
+            raw.push_back(worlds.back().get());
+            for (const std::string &p : coverage_programs(k))
+              worlds.back()->submit(p);
+          }
+          pump_pooled(w, raw, budget);
+          for (int k = 0; k < groups; ++k)
+            EXPECT_TRUE(worlds[k]->done()) << "group " << k << " never ended";
+        } else {
+          s2a_app w(threads, 97);
+          std::vector<std::unique_ptr<s2a_group>> worlds;
+          for (int k = 0; k < groups; ++k) {
+            worlds.push_back(std::make_unique<s2a_group>(w.app, w.tree, "g" + std::to_string(k),
+                                                         group_affinity::any, tweak));
+            for (const std::string &p : coverage_programs(k))
+              worlds.back()->submit(p);
+          }
+          s2a_attached att(w.pool);
+          for (auto &gw : worlds)
+            att.attach(gw->g());
+          std::vector<char> done(groups, 0);
+          const bool drove = s2a_drive(w.pool, [&] {
+            bool all = true;
+            for (int k = 0; k < groups; ++k) {
+              if (!done[k])
+                w.pool.with_group(worlds[k]->g(), [&] { done[k] = worlds[k]->done(); });
+              all = all && done[k];
+            }
+            return all;
+          });
+          EXPECT_TRUE(drove);
+          att.detach_all();
+        }
+        const std::map<std::string, std::uint64_t> got = coverage_counts(reg);
+        if (!first) {
+          first = got;
+          std::uint64_t forms = 0, arms = 0, functions = 0;
+          for (const auto &[k, v] : got) {
+            forms += k.find(" form ") != std::string::npos ? v : 0;
+            arms += k.find(" arm ") != std::string::npos ? v : 0;
+            functions += k.find(" function ") != std::string::npos ? v : 0;
+          }
+          std::printf("CV-1: %zu counts; %llu form hits, %llu arm hits, %llu function hits, "
+                      "%llu unmapped, %llu the evaluator's\n",
+                      got.size(), static_cast<unsigned long long>(forms),
+                      static_cast<unsigned long long>(arms),
+                      static_cast<unsigned long long>(functions),
+                      static_cast<unsigned long long>(got.at("unmapped")),
+                      static_cast<unsigned long long>(got.at("evaluator")));
+          std::fflush(stdout);
+          EXPECT_GT(forms, 0u);
+          EXPECT_GT(arms, 0u);
+          EXPECT_GT(functions, 0u);
+        } else {
+          EXPECT_TRUE(got == *first) << label << ":" << count_differences(got, *first);
+        }
+      }
 }
 
 // CT-2 (S2.md section 4; S2-Q4): attached groups destroyed while workers re-pump them, under

@@ -18,6 +18,7 @@
 #include <cvc/state/state_exec/exec_router.h>
 #include <cvc/state/state_exec/group_scheduler_ref.h>
 #include <cvc/state/state_exec/intrinsics.h>
+#include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler_base.h>
 #include <cvc/state/state_exec/types.h>
@@ -64,7 +65,8 @@ std::string what_of(std::exception_ptr e) {
 struct ended_ring {
   static constexpr std::size_t kRows = 1024;
 
-  void record(const se::process &p) {
+  // `memory`: its group's tracker's count for it at its end (ring_hook's).
+  void record(const se::process &p, std::size_t memory) {
     se::published_process r;
     r.pid = p.pid;
     r.name = p.name;
@@ -78,6 +80,7 @@ struct ended_ring {
     r.floor = se::detail::floor_of(p);
     r.steps = p.step_count();
     r.run_seconds = p.elapsed_time();
+    r.memory = memory;
     std::lock_guard<std::mutex> lock(mu_);
     if (rows_.size() < kRows) {
       rows_.push_back(std::move(r));
@@ -99,6 +102,35 @@ private:
   mutable std::mutex mu_;
   std::vector<se::published_process> rows_; // grows to kRows, then the oldest at next_ goes
   std::size_t next_ = 0;
+};
+
+// A child's on_end: its row in the ring, with its memory as its group's last row would give it
+// (R2b N-6: the count of the tracker of the group it ends in), then the request's own hook. The
+// tracker is the group's it was placed in, or a movable child's context's, which a move's rebind
+// repoints at the adopting group's (S3-Q5). It is read, on the thread ending the child (the
+// group's), only while the directory has the child: then that group's table has it. A refused
+// spawn entry and an adopt that was not taken end after their entry went (async_scheduler's
+// refuse_spawn and end_untabled), and a movable one's tracker may then be another group's: 0.
+struct ring_hook {
+  std::shared_ptr<ended_ring> ring;
+  se::exec_router *router = nullptr;
+  const se::memory_tracker *placed_in = nullptr; // set for each group tried (place)
+  se::memory_tracker *const *follows = nullptr;  // a movable child's context's tracker
+  std::function<void(const se::process &)> also;
+
+  void operator()(const se::process &p) const {
+    std::size_t memory = 0;
+    try {
+      if (const std::optional<se::directory_entry> e = router->directory().find(p.pid);
+          e && !e->moved)
+        if (const se::memory_tracker *t = follows ? *follows : placed_in)
+          memory = t->current_bytes(p.pid);
+    } catch (...) { // no memory for the lookup: the row has 0
+    }
+    ring->record(p, memory);
+    if (also)
+      also(p);
+  }
 };
 
 } // namespace
@@ -229,11 +261,7 @@ int spawn_set::impl::place(se::detail::spawn_request &&req) {
   if (req.parent)
     pp->opts.root_path = req.parent->root_path;
   pp->opts.account = nullptr; // its own (S3-Q4)
-  pp->opts.on_end = [ring = ring_, also = std::move(pp->opts.on_end)](const se::process &p) {
-    ring->record(p);
-    if (also)
-      also(p);
-  };
+  pp->opts.on_end = ring_hook{ring_, router_, nullptr, nullptr, std::move(pp->opts.on_end)};
 
   // The fewest live processes first, ties by creation order (S3-Q4 step 1); a group that refuses
   // the post gives way to the next.
@@ -255,6 +283,13 @@ int spawn_set::impl::place(se::detail::spawn_request &&req) {
       throw refusal(owner_, "can't place a child: its owner is being torn down");
     attempt.entered = true;
     se::spawn_setup setup = make_setup(req.parent, pp->opts, target);
+    // The tracker its end reads (ring_hook): a movable child's context is its intrinsics_context
+    // (spawn_setup::movable), held by the process across moves.
+    ring_hook &hook = *pp->opts.on_end.target<ring_hook>();
+    hook.placed_in = &target.sched().mem_tracker();
+    hook.follows = setup.movable && setup.context
+                       ? &static_cast<se::intrinsics_context *>(setup.context.get())->tracker
+                       : nullptr;
     // A movable child's forwarder follows it from this group (S3-Q5); make_movable wraps the
     // context, so it goes first.
     pp->opts.rebind = setup.movable ? se::make_movable(setup, target) : nullptr;
@@ -377,6 +412,7 @@ spawn_set::spawn_set(cvc::app &app, std::string owner, options opts) {
       o.app = &app;
       o.island = false; // a key no prefix covers goes to group 0 (S3d.0)
       o.host_family = opts.host_family;
+      o.pump_hook_for_test = opts.pump_hook_for_test;
       o.spawn_peers = peers;
       m->groups_.push_back(std::make_unique<se::exec_group>(std::move(o)));
     }

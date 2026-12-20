@@ -1,8 +1,8 @@
 # Ariadne shell SH17: sandboxed applications in processes of their own
 
 *Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
-2026-11-30, as recommended. SH17a, SH17b and SH17c are built (5.1, 5.2, 5.3; SH17c in three PRs,
-with links inside the mount left for a follow-up). The rest is not. It is the
+2026-11-30, as recommended. SH17a, SH17b and SH17c are built (5.1, 5.2, 5.3; SH17c in three PRs),
+and so are the links inside the mount that they left (5.4). The rest is not. It is the
 "design of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell
 doc" below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the
 guide = [STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
@@ -619,8 +619,7 @@ trip.
 - the DSL and its stdlib;
 - the state verbs, on the replica;
 - `msg-*` on its own channels, and timers;
-- `raster-*` painting and the granted `stream-*` verbs (their frames cross as pictures; see part 4
-  below);
+- `raster-*` painting (its frames cross to the shell; see part 4 below);
 - `data-*`, when granted. The data store for a sandboxed mount lives in the sandbox process;
 - wasm guests;
 - the decoders.
@@ -632,7 +631,9 @@ trip.
 - `open-url`, which the shell accepts for `https:` alone, and for `http:` to localhost in tests;
 - `file-pick`, `save-url` and `data-save`;
 - the mount verbs (`app-open` as `request.open`, `app-request-view`, ...);
-- the network verbs (4.9).
+- the network verbs (4.9);
+- the granted `stream-*` verbs, whose producers and consumers are the shell's devices and links
+  (as built, SH17d-7c).
 
 **Files the user picks.** A file the user picks (`file-pick`) is a capability, not a path. The
 child gets a handle, and reads the file's bytes through the shell. When the child names a file for
@@ -669,7 +670,8 @@ process stops.
 - **Procedural nodes.** Nodes whose parameters make the shell compute (L-systems, swarms, water,
   weather, vehicles, physics bodies) get caps on those parameters for an out-of-process mount, in
   SH17d. Examples: an L-system's iterations, a swarm's count, a body count. Past a cap, the node is
-  refused by name, not built.
+  refused by name, not built. (As built in SH17d-6b, 5.5: the caps' table is `scene_caps.h`, and a
+  live key a program writes later is read at its cap.)
 - **Heavy parts.** Meshes, textures, volumes, decoded datasets, pictures, rasters and video frames
   are decoded in the sandbox process (4.6), then cross as typed buffers.
 - **The world clock and physics** (SH3) stay in the shell, fed by the scene's state and the
@@ -704,11 +706,19 @@ process stops.
     frame due at each moment.
 
   So the child needs no audio device (SH17-Q18).
-- **Rasters and streams**: `raster-*` painting and granted `stream-*` verbs run in the sandbox
-  process. Each published frame crosses as a picture.
-- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets.
-- **mesh_lab's PDB surface.**
-- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`).
+- **Rasters**: `raster-*` painting runs in the sandbox process. Each published frame crosses as a
+  picture. (As built, a raster's frames cross as the `rgba8.patch` frames they are in process,
+  checked in the shell; 5.5, SH17d-5.) The granted `stream-*` verbs are calls instead: what
+  produces into a stream or consumes one is a camera, a microphone, a speaker or a call's link,
+  which the child may not open (SH17-Q18, SH17e), so its streams are the shell's (5.5, SH17d-7c).
+- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets. (As built,
+  each file the shell fetched crosses as bytes, and the shell builds its nodes from what comes
+  back; 5.5, SH17d-6a.)
+- **mesh_lab's PDB surface.** (As built, the molecule's surface is made in the process from the
+  file's bytes and crosses as a mesh, as mesh_lab's and fe_lab's other source files do; 5.5,
+  SH17d-6c.)
+- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`). (As built,
+  they are the scene's nodes' meshes, so they come from the process too; SH17d-6a.)
 
 **In the shell:**
 
@@ -880,6 +890,14 @@ then the badge says *not isolated* there. NetBSD and Haiku have no equivalent.
 **Where no OS confinement exists** (SH17-Q9): NetBSD, Haiku, an untested BSD, or a Linux with none
 of user namespaces, seccomp or Landlock. The application runs in process under SH12, and its badge
 says *not isolated*. A setting refuses such documents instead.
+
+**Until SH17e confines it** (Joe, 2026-12-13): the badge comes before SH17e, not with it. An entry
+whose sandbox process the OS does not confine says *not isolated* on its badge.
+`SandboxProcess::confined()` answers that, and was false on every platform until SH17e. The shell
+reads `confined()` each time one of its processes answers (its first, one opened again after Quit,
+the one it moved out to, 4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes
+`confined()` true on a platform once the confinement above is applied and checked before `Hello`,
+and the badge goes there: Windows first (5.7).
 
 **arigl-web** (SH17-Q15).
 
@@ -1182,7 +1200,7 @@ programs or drawing, as section 1 of the shell doc requires.
 | SH17b | `state_transport_pipe` on the `Frame` wire; the replicating shard; the `mount_write_gate` with links, types, owners, HLC stamping, rates and the memory cap; the read scope and the holes' values; the subtree's snapshot on open; `fuzz_sh17_pipe`; the bench point `sh17.roundtrip`; the frame-count latency test. Needs SH17-Q14's escape fixes merged | writes under the mount cross both ways; each is refused and counted: a write outside the mount, one through a link to outside, one to a shell-owned key, a delegation, an unlisted `type_name`, an oversize frame, an oversize value, a write past the memory cap; a refused write outside the mount gets no value back; a far-future HLC is restamped; a write through a granted read-write hole lands, and one through a read-only hole does not; a hole's target change reaches the child; the backlog limit stops the application; a reopened mount's state arrives, with no key from outside the mount; every unlisted `Frame` kind closes the pipe; the transport passes the suite the gRPC and WS transports pass (`state_transport_*_test`); the fuzz smoke pass; the click's write by frame N+1; the bench is recorded |
 | SH17c | Programs in the sandbox process: the program host factored out of `Runtime::Impl`; `define` and `start` (init with windows held as *starting*, the resident, actions, and every other started program by the rule of 4.3); spawned and forked children; host verbs as calls through the call gate, with its quantities; the `has?` table; handles and file capabilities; notifications; ticks and the accounts; pushed `ps` rows and `kill`; signals and shutdown; Quit kills spawned children | every SH12 refusal in `ariadne_sandbox_test` holds out of process, with the same text; each of 4.3's differences, as stated there; a granted verb works, and a withdrawn one refuses at its next call; each quantity of the call gate refuses its excess; `(ps)` is confined and merged; a busy loop leaves the shell's frame time unchanged and posts the notice; Kill from `processes.ari`; hot reload sends a new `define` and keeps an unchanged resident; Restart; SIGTERM reaches a handler, then the child is killed after 2 s; the tmux runs on FTXUI and tvision; `init:`'s windows are held, then shown; a request.open with no input before it is dropped |
 | SH17d | Readers in the sandbox process, each reading from memory (OFF, RawIV, MRC, Assimp's embedded textures, scene sources and SDF meshes made to take bytes): data entries, routed pictures and players (decode there, present here, sound as PCM), rasters and streams as pictures, scene sources (the `realize_scene` split), mesh_lab, SceneWorld meshes, the decode-only process for icons; brokered file reads and proxied fetches; the validators and caps of 4.6, each against the memory cap; the write gate's buffer codecs (4.5's Type rule, staged in SH17b: SH17b's gate refuses every `set_data`; SH17d admits each codec with its validator, `MountWriteGate::set_codecs`, 5.2); procedural nodes' parameter caps; the mount's memory counting its buffers; shared memory only if measured | each format is decoded out of process and drawn as in process (the SH3 and SH12 goldens); a video plays in sync with its sound; each is refused, by name: a malformed buffer header, an index out of range, an oversize image, a buffer codec's `set_data` whose header claims more than its bytes hold (refused before any allocation), a buffer past the remaining memory cap, a procedural parameter past its cap; a crash injected in a decoder (a test-only format) stops only that application; the memory cap counts a loaded volume; SH1's shipped-examples check passes with SH17 on; `ari` shows a picture |
-| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`; the *not isolated* badge and the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
+| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`, which makes `SandboxProcess::confined()` true there and takes off the *not isolated* badge that every entry with a process of its own has until then (4.7); the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
 | SH17f | Moving a running application out (4.14), on section 6's commits | a family moved mid-run ends as an unmoved one does (results, step counts); scopes that forks share stay shared; parked receivers get their messages; a move is refused while a call is in flight, a lock is held, or an object is shared with the shell, then made once it is free; a failure leaves the in-process family running |
 | SH17g | The golden: `shell_remote_golden` (SH15) run with SH17 on | its own checks, and: the remote document's process is confined (the probes are refused); killing it leaves the feed and nicotina's stand-in running |
 
@@ -1470,6 +1488,7 @@ chunks by digest, link reports, the read scope, the inbound gate), it has what t
   header allocate in the shell. **The buffer codecs arrive in SH17d**, each added to the list
   (`MountWriteGate::set_codecs`) in the same commit as the validator that checks its header
   against the bytes before anything is allocated (4.6). The SH17d row in section 5 says so.
+  (They did, in SH17d-1: 5.5.)
 - **Owner**: `tree`, `ariadne`, `args`, `argv`; while a world runs (in SH17b: the mount carries a
   scene or a world block) `scene.world`, `physics`, `vehicles`, `entities`, `spawns`; a reset or
   delete that would take one of these with it. `viewers.main.camera.*` is admitted.
@@ -1513,7 +1532,7 @@ test prints and records which. 4.5's numbers stay as proposed: 2000 writes a fra
 - A value under the mount larger than a frame (4 MiB) is not sent, and counted
   (`frames_unsent`): the replica lacks it. SH17d's chunks carry large buffers.
 - Links inside the mount (a nested `load:`'s holes) cross as their nodes' own values. SH17c, whose
-  programs read through them, reproduces them in the child.
+  programs read through them, reproduces them in the child. (Built after SH17c: 5.4.)
 - The `Frame` codec is now in three files (gRPC, WS, the pipe), byte for byte. Extracting it is
   the WS plan's step 1.
 
@@ -1723,6 +1742,1206 @@ SH17c is three PRs, each reviewable alone and each leaving the shell working:
     them. A link operation is one the write gate refuses (and posts), so the replica needs a way
     to apply a link outside its journal. That is a change to `state_cluster_shard` or the
     replica, and it is a follow-up of its own.
+  - Built in a PR of its own after SH17c: 5.4. A link turned out not to be journaled at all.
+
+### 5.4 As built: links inside the mount
+
+One PR after SH17c, for what SH17b and SH17c left. A nested `load:`'s holes that lead inside the
+mount crossed to the process as their nodes' own values. So in the process:
+
+- a read through one saw the node's own value (most often empty), not its target's;
+- a write through a read-write one landed on a plain node. The shell took it on to the target,
+  but the child's copy of the target never had it;
+- a write on a read-only one, or below it, which lands on the link node in process, was refused
+  and posted.
+
+**What the code says** (it corrects 5.3's note). A link is not journaled. `state_sync_adapter`
+connects no slot to `linkChanged`, and `state_mutation_op` has no link operation, so the wire has
+none. A link made in the child's replica crosses back as nothing, not as an operation the gate
+refuses. What crosses are the writes made through it, each at the path where it lands. So the work
+is two things: send the child the links, and judge the writes it makes through them where they
+land.
+
+**The link path.**
+
+- **Which links.** Each frame the Runtime gives the replica the hole nodes it planted under the
+  mount (`planted_holes`; `feed_replica`, `SandboxReplica::set_links`). The replica makes in the
+  child each one that:
+  - is a link now;
+  - is neither a settings hole nor under one;
+  - has its target inside the mount (a settings hole's own node may be the target, nothing below
+    one may).
+
+  A link that leads anywhere else crosses as its node's own value, as before. A data store link
+  (`<scope>.data.<name>` to `data.<key>` at the app root) is one of those.
+- **How they cross.** As a control message on the pipe's own path, `@sandbox.links`:
+  `{k: links, set: [[path, target, writable, transparent] ...], clear: [path ...]}`, at most 256
+  entries a message. Not as state: a link is the shell's record, not a write of the application's,
+  and the write gate never sees it. It is SH17c's choice for calls and ticks (5.3).
+- **Order.**
+  - At open: the snapshot, then every link.
+  - Each frame, in pump, three steps:
+    1. the links that went or changed are cleared, each cleared node's own value sent after its
+       clear;
+    2. the frame's journal;
+    3. the links that came or changed are made.
+
+  So a write of a node's own value reaches the child while the node is plain there too: one made
+  before it became a link, or after it stopped being one. Through a writable link that value
+  would land on the target.
+- **A node the child holds as a link that writes through** keeps its own value out of later
+  snapshots. A refused reset or delete is answered with the subtree, and the links in it are sent
+  again after it. A refused write on such a node is answered with its link, not its value.
+- **In the child**, ari-sandbox makes them with `apply_sandbox_links`, under its shard adapter's
+  suppression scope, so nothing of a link, or of the node made for one, is journaled. It checks the
+  whole message first: each path and target canonical and inside its root, no link at the root
+  itself. Anything else closes its pipe ("the shell sent ...").
+- **From the child**, the shell takes no `links`. It is a control kind the shell does not take, so
+  it stops the process ("a control message the shell does not take (links)").
+
+**The gate judges a write where it lands**, as in process (`state::childThroughLinks`,
+`value(v)`):
+
+- **Through a writable transparent link**, it lands on the target.
+  - A value on one is taken only when the target is inside the mount, or the link is a settings
+    hole planted read-write, as SH17b built.
+  - A write below one is refused. A child that holds the link writes where it leads.
+- **Through any other link** (read-only or opaque), it lands on the link node itself, on its own
+  value or its own children. That is inside the mount wherever the link leads, so it is taken.
+  SH17b refused it.
+- **A reset or a delete** of a link node is taken when the link leads inside the mount, and refused
+  otherwise. A settings hole keeps SH17b's rule. The search for links to outside in what a reset
+  or delete takes now looks under link nodes' own children too.
+
+This is 4.5's rule ("a write that would land outside the mount is admitted only through a settings
+hole planted read-write"), where SH17b refused more than it. It changes none of SH17-Q1 to Q19.
+
+**What a link the child makes of its own reaches.** Only the child's own tree.
+
+- A read through it sees the child's tree, never the shell's.
+- A write through it is journaled where it lands. Outside the mount nothing crosses, since the
+  shard is rooted at the mount. Inside the mount it crosses at that key, and the gate judges it as
+  any other write there.
+- The link node itself never reaches the shell.
+
+**Tested.**
+
+- `ariadne_sandbox_replica_test`, against a real ari-sandbox-test (two new hooks: `test.read` reads
+  through links, `test.link` makes a link of the child's own):
+  - `Replicated.ALinkInsideTheMountIsMadeInTheProcess`;
+  - `Replicated.ALinkClearedChangedOrPlantedAgainFollowsInTheProcess`, including a refused reset
+    whose answer lands no node's own value on a target;
+  - `Replicated.ALinkTheChildMakesOfItsOwnIsRefused`: to outside the mount, to `args`, below the
+    read-write link the shell gave, and a links message of the child's own;
+  - `SandboxLinks.TheChildMakesThemOutsideItsJournalAndOnlyInsideItsMount`;
+  - `MountWriteGateLinks.AWriteIsJudgedWhereItLands`.
+- `ariadne_sandbox_programs_test`: `Programs.ANestedLoadsLinksBehaveTheSameOutOfProcess`. The same
+  document, with a nested `load:` that has a read-write link to a key and a read-only one to a
+  subtree, runs in process and out. The two runs are compared on: what its module reads; the
+  shell's write to a target reaching it; writes through both links; what a program reads; and the
+  shell's tree afterwards. Nothing is refused.
+- Each piece was turned off in turn: sending the links, the gate's new rules, and the snapshot's
+  filter. Each time, one or more of these tests failed.
+
+**Found here, fixed in transfix/libcvc#1802 (an SH12 gap).** `state::value(v)` and
+`childThroughLinks` followed a writable transparent link with `resolveLink`, which walks the whole
+chain whatever each hop's mode and writability. So in process, a nested `load:`'s read-write link
+whose target is the parent's read-only settings hole (`link: {s: {to: host.settings.theme, mode:
+rw}}`) wrote the hole's target, the shell's setting. Out of process the gate refused the writes
+the application's process made, but the seed of a widget bound below the link, which the shell
+draws from its copy, wrote the setting too. #1802 refuses a write through a chain at its first
+link that does not write through, a read-only or an opaque one (`state::resolveWriteLink`), and
+the gate refuses one whose chain passes a read-only link and ends inside the mount ("a write
+through a read-only link"). Tests: `ariadne_sandbox_test`'s
+`ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget` and its out-of-process twin,
+`Programs.ALinkThroughAReadOnlyHoleDoesNotWriteItsTargetOutOfProcess`. `ARIADNE_SHELL.md`'s SH12
+follow-up, *A link through a read-only hole*, has the rest.
+
+### 5.5 As built in SH17d
+
+SH17d lands in eight PRs, SH17d-1 to SH17d-8, each with its tests, and each adds its part here.
+
+**SH17d-1: the buffer codecs, checked, and the write gate admits them.**
+
+- **A check before each decoder.** `check_buffer(type_name, bytes, size, caps)`
+  (`state_volume_codec.h`) reads a `cvc::volume`, `cvc::geometry` or `cvc::image` buffer's header
+  and walks its body without allocating:
+  - every count against the bytes left, in order, through no product that can overflow. A
+    100-byte mesh whose header claims 2^40 points is refused as "a header that claims more than
+    its bytes hold (1099511627776 points in 28 bytes)";
+  - a known voxel type, mesh type and pixel format;
+  - every index of every triangle, quad, tetrahedron, hexahedron and line below the vertex count;
+  - the face-material trailer's count against the faces.
+
+  The three decoders call it first, without caps, so a forged header throws before any array is
+  sized. Before SH17d-1, `decode_geometry` sized each array before it compared the counts with the
+  bytes, and took any index. Where 4.6's table says the codec checks only truncation, it describes
+  master before SH17d-1.
+- **The sandbox's caps** (`sandbox_buffer_caps()`) are 4.6's, settled as proposed:
+  - 16 Mi vertices;
+  - 32 Mi triangles, a quad counting two;
+  - 1024³ voxels;
+  - 8192 px a side and 40 MP.
+
+  The sandbox's check is also strict; the decoders' stays lenient, for files already saved. Strict
+  means normals and colours none or one per vertex, finite vertices and bounds, no minimum past its
+  maximum (`decode_volume`'s `bounding_box` throws on one), no dimension of 0, no empty picture,
+  and no byte after the body.
+- **Pictures get a codec**: `cvc.image.v1` for `cvc::image` (its format, channel type, width and
+  height, then the dense pixels), registered with the other two. `cvc::app` registers `cvc::image`
+  as a data type, so a picture node's `dataTypeName()` names it. Any pixel format crosses, not only
+  4.6's RGBA8: the bytes are checked against channels × channel width × width × height.
+- **The write gate** lists the three (`MountWriteGate::sandbox_codecs()`) and the replica sets
+  them. The list holds the registry's type names (`cvc::geometry`), not codec ids
+  (`cvc.geometry.v1`), because the shard's adapter decodes by type name. A `set_data` is admitted
+  when:
+  - its type is listed;
+  - its payload is inline, so at most 1 MiB with its value and type name (the gate's size rule);
+  - its bytes pass the strict check with the sandbox's caps.
+
+  Each refusal names why, for example "data of type 'cvc::geometry' (an index out of range
+  (triangle 0 names vertex 9 of 3))" and "data of type 'cvc::volume' that is not inline". A blob
+  reference is refused because the hydrator waits for its chunks on the shell's thread. Larger
+  buffers arrive by 4.6's announce and pull, in SH17d-3.
+- **The memory cap counts buffers.** SH12's weight counts names and values, not data, so the gate
+  keeps a ledger: the decoded bytes of each `set_data` it saw applied, by path. A delete or reset
+  that takes the path drops its entry.
+  - The replica adds the ledger to the mount's weight once a batch.
+  - `added_bytes` counts a buffer's decoded bytes past what its path already held, so a replaced
+    buffer is not counted twice.
+  - `measure_mounts` (`ariadne.cpp`) adds the ledger to the mount's memory account.
+- **Fuzzing.** `fuzz_sh17_buffers`, built on every platform, runs each kind through both checks
+  and its decoder. It holds three things:
+  - what the strict check admits, the lenient check admits;
+  - the decoder throws `std::runtime_error` for what the lenient check refuses, and never for what
+    the strict check admits;
+  - what the decoder returns, encoded again, passes the strict check.
+
+  `fuzz_sh17_pipe`'s gate now lists the codecs. Its seeds carry a buffer of each kind, a replaced
+  one, a forged one and a delete.
+- **Tested**:
+  - in `state_volume_codec_test`: `ImageCodec`, `ChecksAdmitWhatTheCodecsWrite`,
+    `AHeaderThatClaimsMoreThanItsBytesIsRefused`, `TruncatedBuffersAreRefused`,
+    `AnIndexOutOfRangeIsRefused`, `StrictChecks` and `CapsRefuseByName`;
+  - in `ariadne_sandbox_replica_test`: `ACheckedBufferIsDecodedInTheShell`,
+    `AForgedBufferIsRefusedByName` and `BuffersCountAgainstTheMemoryCap`.
+- **Left for later: the shell's own deletes.** The ledger forgets a buffer when the child's delete
+  or reset takes it. A delete the shell makes under the mount leaves the buffer counted until the
+  mount closes: an overcount, never an undercount.
+
+**SH17d-2: readers read from memory.**
+
+- **Each reader a sandboxed document reaches takes bytes.** The volume, geometry, point-class and
+  contour handler interfaces gain `can_read_from_memory` and `read_from_memory` (a default that
+  refuses), with free `read_*_from_memory` and `can_read_*_from_memory`:
+  - RawIV and MRC share a bounds-checked reader of a file or of memory (`volume_bytes.h`). RawIV's
+    dimension product that wraps to 0 and MRC's negative or wrapped dimensions are now refused;
+  - OFF and cvc-raw meshes;
+  - contours (`.contour`, `.ser` and its sections, `.cvcc`), the sections found by name among the
+    files in memory;
+  - `.vgr` and `.pts` point classes;
+  - Assimp's embedded PNG, JPEG, GIF, BMP and WebP textures through `decode_image`, with no
+    temporary file. Other embedded formats (TGA) still spill.
+- **The data store's decoders use them** (`decode_mesh`, `decode_volume`, `decode_point_classes`,
+  `decode_contours`). A format only a path-based reader reads still goes through a temporary
+  directory, and `data_decode_spills(app)` counts each time it does.
+- **Tested**: each format read from memory equals it read from its path; the sandboxed formats
+  never reach a temporary directory (`data_decode_spills` stays 0), while `.rawv` does once.
+
+**SH17d-3: data entries decoded in the sandbox process.** In two PRs: 3a, the buffers and their
+channel; 3b, the routing.
+
+- **Buffers cross in chunks, both ways** (3a, `sandbox_buffers.h`). One `SandboxBuffers` at each
+  end of the pipe:
+  - `offer` keeps a buffer as 1 MiB chunks, each named by its sha256, as views of its bytes (no
+    copy), and names it in a `SandboxBufferRef`: an id, the codec's type name (or `bytes`), its
+    size and its digests. A control message carries the ref as a map;
+  - `pull` refuses a ref past what may be taken, or of a type `check_buffer` does not know, before
+    it asks for any chunk. It then asks for each chunk with the pipe's `ChunkRequest`, one at a
+    time on the caller's thread, checks each against its digest and size, and checks a typed
+    buffer whole, with the caller's caps;
+  - at most 64 MiB waits on offer at the sandbox process's end. The shell's end offers the store's
+    own bytes, so it has no bound;
+  - `stop()` ends a pull at its next chunk and drops what was on offer.
+
+  `state_transport_pipe::set_chunk_source` answers a `ChunkRequest` from the end's offers before
+  the shard's blob store, so no new frame kind was needed.
+- **Three more codecs**, on SH17d-1's pattern (a walk that checks the counts against the bytes
+  before anything is allocated, strict for a sandbox process): `cvc.point_classes.v1`,
+  `cvc.contours.v1` and `cvc.height_field.v1`. Strict means: three finite colour components,
+  named classes and components, no negative voxel index, variable or timestep, finite vertices and
+  spacing, slices and their components in order, and a height field's materials one per cell or
+  none. `max_vertices` also bounds point classes' points, contours' vertices and a height field's
+  samples, and `max_triangles` its two triangles per cell. Every encoder now takes the object or a
+  `shared_ptr` to it, as the data store keeps one. The write gate's list is `check_buffer`'s, so a
+  sandbox process's inline `set_data` of these kinds is admitted and checked too.
+- **The routing** (3b, `sandbox_readers.h`). The shell fetches, the sandbox process decodes, the
+  shell checks and keeps:
+  - `start_sandbox` gives the mount a `SandboxDecodeRoute` and registers it with the data store
+    for the mount's scope (`DataStore::set_decode_route`). `bind` sets `DataSpec::process` to that
+    scope for every request bound under it (a `data:` block, `data-load`, `data-open`). The
+    process is part of the request's key, so a mount's decoded data is its own and is shared with
+    no request decoded in the shell;
+  - the store fetches and unpacks as before, then hands the files to the route on the load's
+    worker thread, holding nothing of the store's. The decoders that parse nothing (`files`,
+    `bytes`, `text`) still run in the shell;
+  - the route offers the files and asks the process: `{k: decode, job, as, uri, sandbox, files}`.
+    `ari-sandbox` runs the same decoder (`run_data_decoder`) on a thread of its own, in an app of
+    its own (not the replica's), into a scratch node. It offers each output's data as a typed
+    buffer and the outputs' names and values as one CBOR list, `[path, value, buffer, held]`
+    entries. It replies `{state, buffers}`, or `{error}` in the decoder's own words;
+  - the route pulls the list (at most 16 MiB), then each buffer, with `sandbox_buffer_caps()` and
+    what is left of the mount's memory cap. It refuses by name: an output named for one of the
+    store's own keys, an empty word in a name, past 20000 outputs, a buffer named twice or by
+    none, and bytes held other than as the store holds them. Then it writes the outputs as the
+    decoder would have, each payload held as the decoder held it (`shared_ptr<const T>` for the
+    built-ins), and sends `decode.done` so the process drops its offers. A decode the shell gave up
+    on is dropped when it ends, unanswered;
+  - `stop_sandboxed` takes the route's process away: a decode in progress fails, and a request
+    whose mount has no running process fails with "its sandbox process is not running";
+  - the process names a `readers` capability in its Hello, and the route asks only one that does.
+- **Memory.** The route keeps a ledger of each store node's last decode (its buffers' bytes).
+  `measure_mounts` adds it to the mount's memory account, and gives the route what is left of the
+  cap, which a pull refuses past.
+- **Tested**:
+  - in `ariadne_sandbox_buffers_test` (3a): every size up to 2.5 MiB arrives the same, each of the
+    six kinds crosses and passes its check, size and type are refused before any chunk is asked
+    for, a tampered, short or withdrawn chunk is refused naming it, and both directions work
+    across two pipe transports;
+  - in `state_volume_codec_test` (3a): the three codecs round trip, are checked before they
+    allocate, and are refused truncated, forged, or past the caps;
+  - in `ariadne_sandbox_readers_test` (3b, against a real `ari-sandbox-test`): each format on the
+    sandbox's list (OFF, RawIV, MRC, `.vgr`, `.cvcc`, `.contour`, JSON and a heightfield) lands as
+    it lands decoded in the shell, the same outputs, values and payloads. A decoder's error comes
+    back in its own words. The shell refuses by name an index out of range, a 9000-px picture, a
+    malformed buffer header, an output named `status`, a payload no buffer carries, and a buffer
+    past the memory cap's rest. A crash in a decoder stops only its process. The store sends what
+    is bound under the scope to the process, and decodes what is bound elsewhere, and `text`, in
+    the shell;
+  - in `ariadne_sandbox_replica_test`: a mount's `data:` volume opens through its process, lands
+    as decoded in the shell, and counts against the mount's memory. A crash stops it, and a reload
+    then fails saying so.
+- **Left for later.** A typed buffer is copied once more as it is decoded in the shell (the
+  registry decodes from a `std::vector`). Generators (`data-generate`) and `DataStore::put` still
+  run in the shell: they are the host's code, not a reader of a stranger's bytes. (Corrected in
+  SH17d-6c: two generators do read one. `mesh` and `sdf` (`register_mesh_data_generator` and
+  `register_sdf_data_generator`, `scene_realize.cpp`) parse a mesh file the document's params
+  name. For an application in a process of its own they move there in SH17d-6e.)
+
+**SH17d-4a: a mount's pictures decoded in its process.** 4.6's second reader: the image cache's
+decode, for every `ImageRequest` whose scope is a mount's that runs in a process of its own.
+
+- **Routing.** `ImageCache::set_decode_route(scope, route)` (`media.h`). `start_sandbox` registers
+  the mount's `SandboxDecodeRoute` for its scope (`picture_route_of`), beside the data store's
+  route; `image_cache()` is unchanged. A request whose scope is the mount's or under it (the
+  innermost route's) is still fetched in the shell, through the sandbox's checks (4.12: its own
+  directory, PNG, JPEG), then its bytes go to the route instead of the decoder. The picture keys
+  apart: its base and boxes carry "decoded by <scope>" as an owner, so the same URI shown by the
+  shell or another mount is fetched and decoded on its own, and never shares a raster with it.
+  The browser page never decodes a routed picture.
+- **One decoder, both sides.** `media::decode_picture(bytes, ask)` is what the cache ran before
+  (`decode_image_animation`, each frame downscaled with a box filter to the cache's long side,
+  2048 px), moved out of the cache. The shell runs it for its own pictures, and `ari-sandbox` for
+  a mount's, so a routed picture is the same pixels as one decoded here.
+- **What crosses.** The route offers the bytes and asks
+  `{k: picture, job, buffer, max_px, max_side, max_pixels, max_bytes}` (the cache's long side and
+  decoder caps). The process replies `{frames, delays}`, each frame a `cvc.image.v1` buffer and
+  the delays only for an animation, or `{error}` in the decoder's own words. The route refuses past
+  1 to 512 frames, delays that don't match them, and a frame of another type. It pulls each frame
+  with `sandbox_buffer_caps()` narrowed to the long side asked for and the decoder's pixel cap, and
+  what is left of the mount's memory cap. Bytes past the decoder's byte cap are refused before they
+  are offered, in `decode_image`'s words. The cache checks the answer again before it keeps it
+  (`routed_refusal`: frames present, RGBA8, within the long side and the pixel cap, delays
+  matching), so it takes no route's word for its pictures. Then it fits the boxes as for any
+  picture.
+- **Memory.** `ImageCache::routed_bytes(scope)` is what the cache keeps of the scope's pictures,
+  decoded and fitted. `measure_mounts` adds it to the mount's weighed state. With its process
+  stopped, a picture fails with "its sandbox process is not running", and is asked for again
+  after the cache's retry (30 s).
+- **Capability.** The process names `pictures` in its Hello; the route asks only one that does.
+  `decode.done` ends a picture's job as it ends a decode's.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a PNG and an animated GIF decoded in the process come back
+    as `decode_picture` gives them here, frame for frame and delay for delay. The shell refuses
+    by name bytes no decoder takes (the decoder's words), bytes past its cap, a frame past the
+    long side asked for, a malformed header, and a frame past the memory cap's rest. The cache
+    sends a mount's scope's pictures to its process, fits them to the same raster as here, keeps
+    them apart from the same picture elsewhere, and counts them for the scope. With the process
+    gone, a picture of it fails saying so;
+  - in `ariadne_sandbox_replica_test`: a mount's `image:` widget shows a picture its process
+    decoded, and the mount's memory counts it.
+- **Left for later.** Icons decoded before any sandbox process exists, and `ari` showing a picture
+  (SH17d-4b, below). SH17f's move-out gave a moved application no route; it has one since *SH17d:
+  a moved application's decodes* (below).
+
+**SH17d-4b: icons in a decode-only process, and `ari` showing a picture.** 4.6's icons: the
+pictures another document names, which the shell shows before that document runs anywhere.
+
+- **Which.** An application's icon in a menu item's `icon: { bind: KEY }` set: one a program wrote
+  there. `shell.ari` writes each entry's `meta.icons` there from `(app-info)`, for the Launcher and
+  the Apps menu. `menu_look` asks the image cache for it with `ImageRequest::decode_apart` when the
+  document showing it is one of the shell's own (a local scope), with a `mounts:` slot of its scope
+  whose `processes:` has `own` on, in a shell that starts processes (`icons_apart`). An icon a
+  document lists itself (`icon:` as a list) is its own picture, and a mount's pictures go to its
+  own process (SH17d-4a).
+- **The cache.** `ImageCache::set_apart_route(route)`. A picture asked for apart goes to that
+  route, unless its scope has a route of its own (a mount's comes first), and is keyed apart
+  ("decoded by (the decode-only process)"): it never shares a raster with the same picture decoded
+  here. With no apart route it decodes here, as before: with the setting off, or in a build without
+  sandbox processes (SH17-Q9).
+- **The process.** `SandboxDecodeOnly` (`sandbox_readers.h`), made at the first icon sent apart,
+  is the cache's apart route. At its first picture it starts `ari-sandbox --decode` and waits for
+  its Hello. Its launcher is its own (the shell's options with `--decode`, two at once: one closing
+  and the next starting), so it takes none of the slots the user's limit counts. Each picture then
+  goes as a mount's does (SH17d-4a's `picture`: its frames pulled past no cap, checked again by
+  the cache). Once no picture has been asked for 10 s, and none is in progress, the shell closes it
+  (`close_idle`, each frame from `watch_sandboxes`). One that stopped on its own is started again
+  at the next picture: a crash costs that picture alone.
+- **Decode-only.** `--decode` takes the readers' kinds alone: an `open`, `links` or a program's
+  kind closes its pipe ("a decode-only process takes no open"), so it never holds an application
+  or runs a program. Its Hello names `decode-only`, and the shell refuses one that does not.
+- **`ari`.** A picture decoded in a process reaches the terminal through `Backend::set_image`, as
+  one decoded here (4.12): FTXUI and tvision draw it in half-block cells.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: the decode-only process starts at the first picture, decodes
+    it as `decode_picture` does here and names `decode-only`; an open closes it; idle past its time
+    it is closed, and the next picture starts another. The cache sends a picture asked for apart to
+    its apart route, keeps it apart from the same picture decoded here, still sends a mount's to its
+    process, and decodes one not asked for apart here;
+  - in `ariadne_sandbox_replica_test`: an application's icon in the shell's Apps menu is decoded in
+    the decode-only process, before any application's process exists, and drawn here; with the
+    setting off it is decoded here. On FTXUI and tvision, an application's `image:` decoded in its
+    process shows in half-block cells;
+  - `src/ari/tests/shell_sandbox_tmux_test.sh` (Linux, tmux): `ari run` on FTXUI and tvision shows
+    a sandboxed application's picture, decoded in its process.
+- **Left for later.** SH17e confines the decode-only process with the others. (The data entries and
+  pictures of an application SH17f moved out have their route since *SH17d: a moved application's
+  decodes*, below.)
+
+**SH17d-5: rasters painted in the sandbox process.** 4.6's rasters: an application's `raster-*`
+verbs run in its process, and the shell shows what they paint, at the token the raster has in
+process (`<root>.streams.<id>`), so cvcGL's live textures and `stream-*` consumers find it as
+before.
+
+- **Which verbs.** The six `raster-*` verbs are the process's own (`sandbox_own_verb`,
+  `sandbox_rasters.h`): `describe_scope` lists them in the scope's `own`, not its `names`, so the
+  process binds them itself (`bind_raster_intrinsics`, no document in `init:`, as in process) and
+  never calls the shell for them. Only verbs its principal may use are its own. The granted
+  `stream-*` verbs stay host calls: a stream's producers (cvcGL's media verbs, a room's publish)
+  run in the shell. SH17d-7 moved the players' decoding, not any device, so they stay there
+  (SH17d-7c).
+- **Nothing in state.** A raster in the process keeps no descriptor and no frames at its token
+  (`raster_params::keep_in_state`, `stream_params::descriptor`): those writes would reach the
+  shell through the replica, whose gate admits no stream data. Its stream is in the process's
+  registry alone. A raster with a `mirror` is refused there ("keeps no mirror"), and is left for
+  later.
+- **The frames.** Its frames are the in-process frames (`rgba8.patch`), not pictures: a delta
+  carries only what was painted. Each frame of the program loop, after its writes are flushed,
+  `SandboxRasterSender` sends one batch: `raster {token, w, h}` for each raster opened, `raster-
+  closed` for each closed or replaced, its frames as `raster-frame` in parts of at most 1 MiB, and
+  `raster-end`. The next batch waits for the shell's `raster-ack`, so at most one batch (16 MiB, or
+  one larger key frame alone) is in the pipe. Each raster is read through a ring of 8 frames; one
+  that missed frames, or whose next frame would not fit the batch, sends a key frame of its pixels
+  as they are instead. Rasters take turns being first in a batch.
+- **The shell's copy.** `SandboxRasterRelays`, made at a program link's first raster message once a
+  scope offered it the verbs (under the slot that reads its messages), holds a `raster_relay` per
+  raster: a stream at the same token in the shell's registry that
+  keeps nothing in state either (the replica would send it back down), with a canvas of the
+  raster's pixels. Each frame is checked as one from the network before it is published:
+  - the token is the application's own (`<scope>.streams.<id>`, a mount's inside it too);
+  - its size is within the picture caps (8192 a side, 40 megapixels), at most 64 rasters at once,
+    and its canvas within the mount's remaining memory; the canvases count toward the mount's memory
+    (`measure_mounts`);
+  - its parts add up to at most a key frame of it (`raster_frame_max`), and it decodes as a frame
+    of that raster (`decode_raster_frame`), or it is refused and the next one is taken.
+  A subscriber that joins gets a key frame of the canvas at the next frame. A refused message drops
+  that raster or frame alone; the first refusal is said, the rest counted. The relays go with the
+  link, and their streams with them.
+- **Tested**:
+  - in `stream_raster_test`: a raster that keeps nothing in state publishes on its stream and writes
+    no node, and refuses a mirror; a relay publishes what is pushed as it came, keys a subscriber
+    that joins once, and refuses bytes that are no frame of it (not a frame, another size, more than
+    a key frame);
+  - in `ariadne_sandbox_readers_test`: the sender's batches (open, frames, close, a key frame for a
+    raster first seen after it published, one batch until answered, a key frame after more frames
+    than its ring holds, a 2.4 MB frame in three parts) reach the shell's relays and draw there,
+    with nothing in state on either side; the shell refuses a token outside its application, a
+    size past the caps or the memory left, a 65th raster, parts past a frame's size, and bytes
+    that are no frame;
+  - in `ariadne_sandbox_programs_test`: a program in a sandboxed application paints a raster in its
+    process; the shell's registry has it at the in-process token with the pixels painted, the
+    shell's copy of the application holds nothing of it, the replica refused nothing, a mirror is
+    refused, and a close removes it here;
+  - in `ariadne_sandbox_move_test`: an application SH17f moved out paints there too. Its `on_tick:`
+    resident, restored in the process, and a program started after the move each paint a raster,
+    which the shell shows at its in-process token, holding nothing of it in state. (A raster
+    painted in the shell keeps its descriptor and frames as data at its token, under the mount,
+    and `move_state_refusal` refuses a move while there is data there.)
+- **Left for later.** A raster's `mirror` in the sandbox process. A player's frames (SH17d-7b) and
+  the `stream-*` verbs (SH17d-7c).
+
+**SH17d-6a: a mounted scene's sources, parsed in the sandbox process.** 4.6's scene sources: the
+files an application's `scene:` nodes name, when the application runs in a process of its own, are
+parsed there. The shell still resolves and fetches each one as before (`resolve_node_file`, with
+the sandbox's checks); what it sends is the file's bytes, and what it builds its nodes from is what
+came back, checked. `realize_scene` is not split: each place that read a file reads it through one
+call that asks the node's process when it has one.
+
+- **Which nodes.** `SceneNode::process`, the scope of the process that parses the node's files.
+  `AppRuntime::sync_mount_scenes` stamps every node of a mount's scene with it
+  (`stamp_scene_process`: the nodes, their children, the assets' sources) when the mount's
+  application has a decode route (`Runtime::sandbox_decodes`), its `scenes:` too, before the
+  adapter realizes them. A mount's scene enters the plan only once its process answered, after
+  `start_sandbox` set its route, so no node of it is realized here first. A node with no process
+  reads here, as before. A built-in mesh (`sandbox_builtin_mesh`: `stanford.bunny`, which the mesh
+  readers make whatever its name) has no file and nothing to parse, so it is made here either way.
+- **Which files** (`scene_geometry.h`): `read_scene_source_mesh`, `read_scene_source_volume` and
+  `read_scene_source_picture`, for:
+  - a `geometry` node's `source: { file }` (`read_scene_node_geometry`), and with it an asset's
+    mesh and SceneWorld's body meshes, on a host with GL or without;
+  - a `volume`, `volren` or `volslice` node's `source: { file }` (`load_node_volume`, cvcGL). A
+    routed `volslice` takes the whole volume rather than the regions it reads here;
+  - an SDF's `mesh:` file: the mesh is parsed there and its SDF made here, from it;
+  - a `material: { texture }`.
+- **The route.** `set_scene_source_route(app, scope, route)`, a per-app table (an `app.slot`), set
+  by `start_sandbox` with the slot's decode route (`SandboxDecodeRoute::scene_route_of`, which holds
+  it weakly). `SandboxDecodeRoute::scene_source` sends a mesh or a volume as a `decode` of one file
+  (SH17d-3's request, its reply pulled and checked the same way, past no more than the mount's
+  memory left), and a picture as SH17d-4a's `picture`, at the full size the caps allow. What it
+  holds counts toward the mount's memory, once per node and key (`scene.<node>.<key>`; SH17d-6d
+  adds the kind, `.<as>`, since a node's mesh and its clips' model are both held).
+- **Never here instead.** A node whose scope has no route, or whose process stopped, is not drawn
+  and warns *its sandbox process is not running*. A reply refused (the reader's own error, a buffer
+  past the memory left, one that is not the kind asked for) is said in the same way, naming the
+  node. Two reads did not cross in 6a, and were refused rather than read here: a model's clips,
+  skins and morph targets, and a DEM heightfield's `file:`. SH17d-6d reads both in the process.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a mesh, a volume and a texture parsed in a real
+    `ari-sandbox-test` come back as they read here (points and triangles, voxels, pixels) and count
+    for the mount; a node of a scope with no route, or whose route went with its slot, says its
+    process is not running; the reader's error comes back in its own words, and a buffer past the
+    room left is refused; stamping reaches every node, child and asset;
+  - in `ariadne_sandbox_process_test`: a shell whose applications run in their own processes draws
+    a mounted scene's mesh from its process (its node stamped, one decode counted); with the
+    setting off the same mesh is read here;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a node's mesh, its
+    texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
+    file's bytes by node and key, nothing of them read here; a built-in bunny is made here and not
+    asked for; a node whose process has no route is not drawn and says why.
+- **Left for later**: a model's clips and a DEM's file (SH17d-6d, below); the `mesh` and `sdf` data
+  generators' mesh files, which they parse in the shell (SH17d-6e). Procedural nodes' parameter
+  caps are SH17d-6b's; mesh_lab's and fe_lab's sources and the PDB surface, SH17d-6c's. An
+  application SH17f moved out has a route since *SH17d: a moved application's decodes* (below),
+  but its scene, realized when it opened, keeps its files read here.
+
+**SH17d-6b: procedural nodes' parameter caps.** 4.4's procedural nodes: the shell computes what
+their parameters ask for, so for an application in a process of its own each such parameter has a
+cap. Past one, as the document wrote it, the node is refused by name and not built; a live key a
+program writes later is read at its cap.
+
+- **The caps** (`scene_caps.h`, `scene_param_caps`). Each is well above what the shipped examples
+  ask (80 trees of 4 levels and 3 branches, a 500-tree world, 800 agents on a 120 grid, an SDF of
+  96 a side, 34 bodies in one scene) and well below what would hold the shell's frames:
+
+  | Node type | Parameter | Cap |
+  |---|---|---|
+  | `forest_trees` | `count`, `levels`, `branches` | 500 trees, 5, 4 (its mesh grows as count x (branches + 0.4)^levels) |
+  | `cloud_sky` | `variants`, `layers` | 8, 32 |
+  | `nav_swarm` | `agents` (or its `vehicles:` list's length), `grid` | 5000, 256 a side; a `private` belief at most 16 M cells (agents x grid x grid) |
+  | `generated_world` | `trees`, `rocks`, `buildings`, `tree_gen` (after its preset) | 5000, 2000, 1000, 7 |
+  | `entity_layer` | `promote`, `threshold` | 256, 256 |
+  | `ribbon` | `capacity`, `source: { depth }` | 1,000,000 points, 64 |
+  | any node | an SDF's `dim` | 256 a side |
+  | a scene | nodes with a `body:` | 1024 |
+
+  The types whose work no parameter grows past their realizers' own clamps (`water`'s cells and
+  spray, `weather`'s rain, `swarm_layer`'s segments, `draped_link`'s stations, `wave_sea`,
+  `vehicle_preview`) have none here.
+- **As written.** `refuse_scene_past_caps`, in `AppRuntime::sync_mount_scenes` right after the
+  scene is stamped with its process (SH17d-6a), removes each node past a cap, with its children,
+  and warns *ari: scene node 'forest' (forest_trees): its count 100000 is past its cap of 500
+  trees for an application in a process of its own; it is not built*. Past 1024 nodes with a
+  body, each one more goes the same way. A value that is not a number (a bound one) is left to
+  its realizer, which reads it at its cap.
+- **Live keys.** `scene_cap(n, prop, otherwise)`, the lesser of the cap and the realizer's own:
+  `forest_trees`' `forest.count`, `.levels` and `.branches`; `nav_swarm`'s agents key, and its
+  private belief's cells (`swarm_spec::max_agents`, `max_private_cells`); `generated_world`'s
+  `world.trees`, `.rocks`, `.buildings` and `.tree_gen` (`GeneratedWorldKeys`). A node in the
+  shell's process has no caps here: its realizers' own clamps apply, as before.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: each cap refuses by name past it and not at it, as written
+    (a nav_swarm's grid as written, not as clamped; a generated world's preset within them; a
+    ribbon's `source.depth`; an SDF's `dim` only with an SDF), and a private belief by its cells;
+    nothing is capped in the shell's process; a scene loses the nodes past a cap with their
+    children and keeps the rest, and past 1024 bodies each one more; a generated world's live
+    keys are read at their caps;
+  - in `ariadne_sandbox_process_test`: a mounted scene's forest of 100000 trees is refused by name
+    and never reaches the adapter when its application runs in a process of its own, and is
+    built in the shell's process.
+
+**SH17d-6c: mesh_lab's and fe_lab's sources, and a molecule's surface, made in the process.** The
+two labs read their sources from `source.*` keys their programs may rewrite after the node is
+built, so they read through no SceneNode: a `SourceSpec` now carries the node's id and its
+`SceneNode::process`, and every source file they read goes through the node's process when it has
+one.
+
+- **Which files.** mesh_lab's `source.file` (`load_source_mesh`), fe_lab's volume file
+  (`read_fe_volume`) and its SDF's mesh (`load_source_mesh` again): through
+  `read_scene_source_mesh` and `read_scene_source_volume` for a `SceneSourceOrigin` (`node`,
+  `process`, `sandbox`), the SceneNode overloads' new form. They are placed (turned, flipped,
+  fitted) here, from what came back.
+- **A molecule's surface** (`.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr`, `.xyzr`):
+  `read_scene_source_molecule` asks for `molecule_surface`, a decode kind of the process's own (its
+  `SandboxReaders` app registers it; documents get no new `as:`), with the surface's
+  `blobbiness`, `resolution`, `isovalue` and `hydrogens` as JSON (`MoleculeSurfaceParams`). A
+  decode now carries `params`, a string of at most 4096 bytes (`kSandboxDecodeParams`); a shell
+  from before sends none. There the molecule is read from the bytes
+  (`molecule_surface_from_bytes`: no other molecule format, and no temporary file) and blurred
+  and contoured (`molecule_blur_surface`, which mesh_lab's `molecule_mesh` here now calls too).
+  Only the mesh crosses, checked as a mesh is; the blur's volume never does.
+- **Unchanged.** `sandbox_programs.cpp` and the sandbox's format list: a sandboxed document's
+  mesh_lab reads the formats it read before.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a molecule's surface made in a real `ari-sandbox-test` from
+    the bytes fetched here has the points and triangles of the one made here, with its hydrogens
+    and without; an empty surface's words come back as they are said here; the params cross as
+    JSON and anything else is refused; a decode's params are a string of at most 4096 bytes or
+    none, else a malformed decode; a `.mol2` is refused by name;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a mesh_lab's mesh, a
+    mesh_lab's molecule (asked as `molecule_surface` with its params) and an fe_lab's volume are
+    drawn from what the route sent, each asked with its file's bytes, nothing of them read here.
+- **Left for later** (SH17d-6e, below): the `mesh` and `sdf` data generators (`data: { generate:
+  mesh }` and `{ generate: sdf }`) parse the mesh file their params name in the shell, for an
+  application in a process of its own too: SH17d-3b counted generators as the host's code, and
+  these two read a stranger's bytes.
+
+**SH17d-6d: a model's clips and a DEM's samples, read in the process.** The two reads SH17d-6a
+refused for a node of an application in a process of its own now cross: an `animations:` clip
+track's model, and a `dem` heightfield's `.npy`.
+
+- **A model.** `read_scene_node_model` reads through `read_scene_source_model`, which asks the
+  node's process for `model`, a decode kind of the process's own (`scene_model_from_bytes`: a
+  format that reads from memory, `.glb`, read so, untrusted for a sandboxed document's; `.off` as
+  one mesh; any other refused by name). It crosses as `cvc.model.v1`, a new codec in
+  `state_volume_codec`: its materials (their names, numbers and texture paths, never a picture),
+  its meshes (each a `cvc.geometry.v1` buffer), their skins and morph targets, its nodes and its
+  clips. `bind_clip` poses the node with it as before. The node draws its mesh as 6a asks for it
+  (`mesh`); the model's own pictures do not cross.
+- **What the shell checks of a model** (`check_buffer`, before the decoder sizes anything):
+  every count against the bytes left; each mesh's buffer as a mesh is checked, against what the
+  caps leave of the vertices and triangles; every index in range (a mesh's material, a node's mesh,
+  a bone's node or none, an influence's bone, a channel's node); a skin's firsts rising from 0 to
+  its influences, one per vertex and one more; morph deltas one per vertex; the nodes one tree,
+  each child numbered after its parent and under one parent alone. That last is what
+  `model::instances()` needs: it guards a cycle, but a node under two parents is drawn once for
+  each path to it, so a chain of them is 2^n meshes. What the model draws (each node's meshes,
+  or each mesh once with no nodes) is counted against the vertex and triangle caps. Strict, every
+  number is finite, the unit is above 0, a clip's length is 0 or more, and a key's step flag is 0
+  or 1.
+- **A mesh's texture coordinates.** `cvc.geometry.v1` carried none, so a mesh from a process
+  wore a texture as one texel. It gains a trailer after its face materials: `UV01`, a count (one
+  per vertex) and the coordinates, checked as the rest are. A mesh with none writes what it wrote
+  before. Tangents do not cross: only `LodPyramidCache` reads them, here.
+- **A DEM.** A `dem` heightfield's `file:` (`read_scene_source_dem`, as `dem`) is read there as
+  its samples (`dem_from_bytes`, `cvc::world::read_npy_bytes`: the shape checked against the bytes
+  before anything is sized, at least 2 x 2, each sample finite) and crosses as a one-slice float
+  volume, columns x rows, row 0 first. `make_height_field` builds the dem generator's ground from
+  it (`cvc::world::dem_terrain`, the built-in generator's own relief, shore and water line). A
+  `cvc::height_field` would cross with its mesh, about 70 bytes a sample, so the samples cross
+  instead. Another generator's file is refused (*its 'fbm' generator's file is not read in its
+  sandbox process*): a registered generator takes a path and would read it here. With no
+  generator the file is read by nothing, as before.
+- **Reading .npy.** The process reads a DEM's bytes with master's `read_npy_bytes` (#1891: each
+  side at most an `int`, their product compared with the bytes in 64 bits). `dem_heightfield`
+  takes samples already read, so it checks that they are rows x columns and names the DEM when
+  they are not; `raster_heightfield`'s constructor refused such a grid before too, unnamed.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp` and the sandbox's format list: a sandboxed
+  document's `.npy` is still refused at mount unless a `cvcpkg://` URI names it, and its models
+  are the `.glb` and `.off` the list had.
+- **Tested**:
+  - in `state_volume_codec_test`: a model crosses with what its clips pose (the same points at
+    every time, through each clip), its pictures left behind; its indices and node tree are
+    checked lenient and strict, and the decoder throws the same words; a node under two parents is
+    refused; strict checks and caps refuse by name, what it draws counted once per node; a forged
+    count is refused before anything is sized; every truncation is refused; model_test's clip and
+    skin files pose the same through the codec; a mesh's texture coordinates cross after its face
+    materials and are checked;
+  - in `ariadne_sandbox_readers_test`: a node's model read in a real `ari-sandbox-test` poses as
+    the one read here (its clips, skin and morph targets, at every time); a textured mesh's
+    coordinates cross with it; a DEM's samples come back row by row and make the ground the file
+    makes here; a DEM it cannot read is refused in its reader's words, and one with a NaN as here;
+    a file that is no model, and another generator's file, are refused by name;
+  - in `world_terrain_test`: a DEM's samples must be rows x columns (the shape checks are
+    #1891's);
+  - in `cvcgl_ariadne_clip`: a node of a process asks it for its mesh and its model, each crossing
+    as its codec writes it, and its clip track poses it as the node read here;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a `dem`
+    heightfield is drawn from the samples the route sent, asked as `dem` with its file's bytes.
+- **Left for later** (SH17d-6f, below): a `generated_world` node's `terrain_file` and its
+  building library (`scene_generated_world.cpp`: `resolve_to_file`, then the world builder's
+  `read_npy`) were still read in the shell for a node in a process. They are a stranger's files
+  parsed in the shell for an application in a process of its own, as 6e's generators' were.
+
+**SH17d-6e: the mesh and sdf data generators' files, parsed in the process.** `data: { generate:
+mesh }` and `{ generate: sdf }` (cvcGL's `register_mesh_data_generator` and
+`register_sdf_data_generator`) read the mesh file their params name. They run in the shell, as
+every generator does (SH17d-3b), so for an application in a process of its own that file was a
+stranger's bytes parsed in the shell. A sandboxed document may use no generator at all (the
+sandbox refuses one at mount); this is a local document's, run in its own process.
+
+- **Which requests.** One with `DataSpec::process` set, which `DataStore::bind` gives every
+  request made under a routed mount, generated ones too. With none, the generators read here, as
+  before.
+- **How.** The params' `mesh` is resolved here as a scene node's file is (`resolve_node_file`,
+  against the document's directory, then the working directory) and asked of the process through
+  the scene-source route of the request's scope: `read_scene_source_mesh`, or for a molecule file
+  `read_scene_source_molecule` with its `blobbiness`, `resolution`, `isovalue` and `hydrogens`
+  (6c's `molecule_surface`). The origin is the dataset's store node (`data.<key>`). What the
+  generator does with the mesh after, decimating to `triangles`, fitting, the SDF, is done here,
+  as 6a does an SDF node's. A built-in mesh (`stanford.bunny`) is made here, as 6a makes one.
+- **Never here instead.** With no route for its scope the load fails, *generate: mesh: its sandbox
+  process is not running*; a reply refused fails it in the route's words, prefixed the same way.
+- **A sandboxed caller's request.** A granted `data-generate` records its caller's principal
+  (`DataSpec::sandbox`, #1883), which makes it a dataset of its own; `bind` still gives it its
+  scope's route. Both hold: its file is resolved in its document's directory only, and the ask
+  carries the principal, so the process reads the file as a stranger's (`untrusted`), as it reads
+  a sandboxed document's scene sources.
+- **The app is held while it waits.** A generator runs holding the store's app, as a decoder does
+  (`with_app`), so the round trip to the process holds it too, as the generator's own work did
+  before. The reply comes on the process's pipe thread, never the frame thread, so the wait cannot
+  close on itself; the frame's `data-put` waits for it, as it waited for a generated world.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp` and the sandbox's format list.
+- **Tested** in `cvcgl_ariadne_realize` (`test_generators_from_a_process`): through a route that
+  records what it is asked, `generate: mesh` draws the mesh the route sent, fitted here to the
+  height asked; `generate: sdf` makes the SDF of it here; a molecule is asked for as
+  `molecule_surface` with its params; each file went with its bytes under its dataset's store
+  node; `stanford.bunny` is made here with nothing asked; a sandboxed caller's same request is a
+  dataset of its own, asked for with its principal; a request whose scope has no route fails
+  saying so.
+
+**SH17d-6f: a generated world's DEM and building library, parsed in the process.** A
+`generated_world` node reads two files its document names: its `terrain_file`, the `dem`
+generator's `.npy`, read by the world builder (`read_npy`), and its `building_library`, a glTF
+model made into building archetypes (`load_building_library`, `cvc::read_model`). For a node of
+an application in a process of its own (`SceneNode::process`) both were parsed in the shell.
+
+- **Where a world is made.** Four places, all now the same: the node's first world
+  (`first_generated_world`), a rebuild in the core runtime (`GeneratedWorldRuntime`) and in
+  cvcGL's node (`WorldTask`, stepped on the pool), and a world dataset (`data: { generate:
+  generated_world }`, `generated_world_dataset`, for a request with `DataSpec::process`).
+- **The DEM.** The world's spec and id still take the file's bytes, hashed here; nothing is parsed
+  to hash it. The relief is made from samples the process read: `generated_world_terrain` gives
+  the builder a terrain generator (`world_builder`'s and `generate_world`'s new `terrain`, which
+  takes the place of the app's `p.terrain` one) that asks the scope's route for the file as
+  `dem` (`read_scene_source_dem`, key `terrain_file`, under the name the document gives it) and
+  lays its samples out as the built-in `dem` generator does (`cvc::world::dem_generator`, which
+  `dem_terrain` now uses too). It reads as the builder makes the relief, so cvcGL's node asks on
+  the pool, not the frame thread. Another generator's `terrain_file` is refused, as 6d refuses a
+  heightfield's (*its 'fbm' generator's file is not read in its sandbox process*): a generator
+  the host registers takes the path, and would parse the file here.
+- **The building library.** The node's own is resolved here and asked of the process as a
+  `model` (`read_scene_source_model`, key `building_library`); its archetypes are made here from
+  the checked model that comes back (`building_library_from_model`, which reads its meshes' names
+  and geometry, both of which cvc.model.v1 carries). Each is read once per process and bytes,
+  kept in an app slot for as long as the app, as `building_library_at` keeps those read here. One
+  the process cannot read, or that holds no buildings, is warned of and the search goes on where
+  every host looks (`building_library_search`: $CVC_NAV_BUNDLE, the wasm mount), which are this
+  host's own files and read here, as before. A spec that names a library anywhere else (a
+  followed world's) has it parsed in the process too.
+- **Never here instead.** With no route for its scope the relief fails, *terrain_file 'dem.npy':
+  its sandbox process is not running*, and the node starts from the default ground saying so, as
+  for any generator that fails; a world dataset's request fails.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp`, the sandbox's format list and the
+  process's readers: the `dem` and `model` asks are 6d's. A node's `world: { spec, registry }`
+  files are JSON the shell reads, as it reads the document.
+- **Tested**:
+  - in `world_generated_test`: a DEM given through `dem_generator` makes the world its file
+    makes, its city and ground, stepped or not, and the app's own `dem` is not asked;
+  - in `ariadne_scene_world_test`, through a route that records what it is asked and answers as
+    the process does: a world in a process asks for its DEM as `terrain_file` and makes the world
+    the file makes here (the same id and ground); with no process running it says so and starts
+    from the default ground; an `fbm` world's `terrain_file` is refused and nothing asked; its
+    library is asked as `building_library`, and one the process cannot read is warned of and left
+    out of the spec; a world dataset's DEM is asked under its store node, the dataset's files
+    equal those made here, and with no process running it fails saying so;
+  - in `ariadne_sandbox_readers_test`, in a real `ari-sandbox-test`: a world's DEM and building
+    library (a glTF of two buildings, three meshes) read there make the world they make here, the
+    same spec id, archetypes, buildings and ground.
+
+**SH17d-7a: the player in two parts, a presenter and a feed.** 4.6's players decode in the
+sandbox process and present in the shell. This first step splits cvcMedia's FFmpeg player along
+that line, in one process; nothing yet crosses a pipe, and nothing a user sees changes.
+
+- **The feed** (`cvc/ariadne/media_feed.h`, in libcvc so the shell's side of a pipe can be one):
+  `MediaFeed` opens a whole media file from bytes and, step by step, gives timed RGBA pictures fit
+  to a box and timed 48 kHz stereo float sound; it seeks, takes a new box, and can be cancelled
+  from another thread while a call waits.
+- **The decoder** (`cvc/media/decoder.h`, `media_decoder.cpp`): the FFmpeg demuxing, decoding,
+  scaling and resampling that were the player's, unchanged, with no sound device and no thread of
+  its own. `make_decoder_feed` is it as a feed. The new `cvcMediaDecode` static library is this
+  file with cvc and FFmpeg alone, no SDL3, for 7b's `ari-sandbox-media`.
+- **The presenter** (`ffmpeg_player.cpp`, `make_feed_player`): the clock on the sound device, the
+  pictures queued six ahead and the one due shown, a quarter second of sound ahead, the states,
+  play, pause, seek, loop and the end, as before; it fetches the source as the widget's principal
+  and hands the feed the bytes. `make_ffmpeg_player` is the presenter on the decoder feed, so
+  ari-media and arigl play as they did.
+- **Tested**:
+  - `cvcmedia_player` (the FFmpeg player on the 2 s clip and the tone), unchanged, passes;
+  - `cvcmedia_decoder`, linked to `cvcMediaDecode` alone: the clip's pictures fit the box in time
+    order with about 2 s of sound, a new box takes effect, a seek drops what comes before it, an
+    `audio:` widget's ask takes no pictures, the tone is sound only, and bytes that are no media
+    fail saying why; without FFmpeg it says the decoder is absent;
+  - `cvcmedia_feed_player`, on a feed the test scripts (no FFmpeg, no device): the presenter
+    hands the feed the fetched bytes and the box, opens to its first picture, plays, passes on a
+    new box, seeks, pauses, ends, loops and starts over; a feed that cannot open fails the player
+    in its words, no feed fails it, and a player whose feed is waiting goes at once, the feed
+    cancelled.
+- **Left for later** (SH17d-7b): `ari-sandbox-media`, the feed across a sandbox process's pipe,
+  and players routed to it by scope; then (SH17d-7c) the `stream-*` verbs.
+
+**SH17d-7b: a sandboxed application's players decode in its process.** A `video:` or `audio:`
+widget of an application in a process of its own plays what that process decodes; the shell
+fetches the file, keeps the clock on its own sound device and shows the picture due, as 7a's
+presenter does in process.
+
+- **`ari-sandbox-media`** (SH17-Q17's variant with players): `src/ari-sandbox/main.cpp` built with
+  `CVC_SANDBOX_MEDIA` and linked to 7a's `cvcMediaDecode` (FFmpeg, no SDL3). Its Hello names
+  `players`. cvcMedia builds it where it is built beside ari-sandbox with FFmpeg. On Windows FFmpeg
+  is delay-loaded, so a process that plays nothing loads none of it; cvcpkg's FFmpeg has GNU
+  import libraries, which cannot be delay-loaded, so MSVC ones are made from its `.def` files. A
+  shell with a player starts it in place of `ari-sandbox` where it is installed beside it
+  (`start_sandbox`); `ari-sandbox` has no players.
+- **Across the pipe** (`cvc/ariadne/sandbox_players.h`). The shell's feed offers the fetched file
+  as a buffer, which the process pulls in chunks as its readers do, and sends `player.open` with
+  the box. The process opens the file on a thread of the player's own, answers `player.opened`
+  (or the decoder's own words), and decodes ahead within its credit:
+  - at most 6 pictures and 1 s of sound not yet taken by the shell, 4.6's caps; each step the
+    shell takes what came and returns that much credit;
+  - pictures of at most the box, 60 a second, each in parts of at most 1 MiB; sound as 48 kHz
+    stereo float32 in pieces of at most 0.1 s; and an end.
+
+  A seek starts a new epoch: what was on its way is dropped, and the credit starts again. A new
+  box reaches the process, and the old box's pictures still on their way are taken. At most 16
+  players run in one process.
+- **What the shell refuses**: a picture larger than the largest box asked since the last seek,
+  past the credit or past 60 a second; sound that is not whole frames or past the credit;
+  parts that disagree; anything of an epoch the shell did not start or after the end. That
+  player fails, saying what came (*its sandbox process sent a 128x72 picture for a box of
+  64x36*), and is closed there. The process and its other players go on.
+- **Routed by scope**: `start_sandbox` sets a route for the mount's scope beside its data's, and
+  `make_player` gives a widget's `PlayerSource::feed` the route of the innermost scope it is or is
+  under. `make_ffmpeg_player` presents that feed.
+- **Never here instead.** With no process running, its players fail, *its sandbox process
+  stopped*, and one opened then fails, *its sandbox process is not running*; a process that names
+  no players fails it, saying so. The file is never decoded in the shell. `stop_sandboxed` fails
+  the mount's players.
+- **Left for later**:
+  - this FFmpeg (cvcpkg's `ffmpeg-lgpl`) imports `user32` and `gdi32` once loaded: `avutil` for
+    DXVA2 and `avcodec` through `ole32` for Media Foundation. A player's process therefore loads
+    them, which SH17e's win32k lockdown forbids. cvcMedia's recorder uses neither, so a recipe
+    built without `dxva2`, `d3d11va` and `mediafoundation` (or a decode-only variant for
+    `ari-sandbox-media`) would remove them; a cvcpkg change;
+  - cvcpkg's `ari-media` recipe builds cvcMedia on its own, without `ari-sandbox`, so its
+    sandboxed applications' videos say their process plays no media until it builds and ships
+    `ari-sandbox-media`;
+  - (SH17d-7c) the `stream-*` verbs, below.
+- **Tested**:
+  - `ariadne_sandbox_players_test`, in a real `ari-sandbox-test`, whose players play a feed the
+    test scripts (no FFmpeg):
+    - a feed plays all of what the process decodes, in order, fit to the box, with its sound;
+    - no more than its credit comes until the shell takes some;
+    - a seek drops what came before it, and seeking again starts over;
+    - a new box reaches the process;
+    - an open that fails says the decoder's words;
+    - a picture larger than its box fails that player only, at play though the shell may refuse
+      it before the open returns (a player's open goes by its `player.opened` alone);
+    - its players fail when its process crashes and when the shell lets it go;
+    - a player that goes while its decoder waits returns at once, and the process answers on;
+    - at most 16 at once, and an `audio:` widget's feed has no pictures;
+    - eight players stepped at once all play whole: the process writes a frame at a time (its
+      pipe's write holds a lock, since a write may go out in parts);
+    - a message for a player it does not have is dropped, and one naming none refused;
+    - with no process, or `ari-sandbox` (no players), the open says so;
+    - `make_player` gives a widget the route of its innermost scope;
+  - `ariadne_sandbox_replica_test`, through a shell running an application in its own process: its
+    `video:` widget's player gets the mount's route, and a feed from it opens in that process; the
+    shell's own scope has none;
+  - `cvcmedia_sandbox_player`, in `ari-sandbox-media`:
+    - the clip decoded there equals the clip decoded here: the same pictures pixel for pixel, at
+      the same times, and the same sound sample for sample; the tone is sound only; bytes that
+      are no media fail there;
+    - a player made with its route opens, plays, seeks and ends; when the process goes it fails,
+      saying so;
+    - on Windows the process has no FFmpeg loaded at start.
+
+**SH17d-7c: the `stream-*` verbs of an application in its own process are the shell's.** 4.6
+listed the granted `stream-*` verbs among what runs in the process. They do not, as built.
+`stream-open`, `stream-info` and `stream-close` only open, describe and close a stream. What
+produces into a stream or consumes one, besides a raster, is a cvcGL media verb that needs a
+device or a call's link in the shell (`stream-capture-camera`, `stream-capture-audio`,
+`stream-play-audio`, `stream-set-muted`, `link:`) or a room's (`room-publish`, `room-subscribe`).
+The child may open neither (SH17-Q18, SH17e), and SH17d-7b moved decoding, not devices. So the
+verbs stay granted host calls (`run_call`): each runs in the shell at the caller's scope, its stream
+in the shell's document's table, where the media verbs find it. SH17d-7c makes that path whole.
+
+- **Nothing of them in its state.** The shell marks an application's scope while its state is its
+  process's replica (`stream_registry::set_process_scope`: `start_sandbox`, a finished move;
+  cleared when its mount closes). A stream opened at or under it keeps no descriptor
+  (`stream::open`), so neither its value nor its stats cross into the process's tree; the shell's
+  consumers find it by its token in the registry, as they find a raster's.
+- **Bounded.** `stream-open` there refuses, saying why:
+  - a picture past the sandbox's caps (8192 a side, 40 megapixels), as its rasters are;
+  - more than 32 streams of its open at once (`kSandboxStreamsMax`);
+  - frame pools past 512 MiB in all (`kSandboxStreamBytes`; a pool is its frame's bytes by the
+    slabs its subscribers' rings and its producer need, `stream::pool_bytes`).
+- **Owned by the application.** The document's stream table records the scope each stream is for:
+  the one that opened it, or that took it (`room-subscribe`'s proxy, whose token is its
+  publisher's). `quit_app` closes them (`close_scope_streams`): when it quits, its process stops,
+  it restarts or its mount closes. Each companion's hold goes first (`add_stream_closer`: cvcGL's
+  audio players, their pumps joined and their sound devices closed), then each stream, its producer
+  joined. Before, they lasted until the shell's Runtime went. The same holds in process, where an
+  application's streams keep their descriptors.
+- **A move.** A stream an application holds in process keeps its descriptor in its state and its
+  producer in the shell, so a move is refused while it has one, naming it (*it has 1 stream open
+  (...), which a move does not carry yet*). Once moved, its streams are opened as above.
+- **Left for later**:
+  - a stream's `seq` and `evt` events go to the shell's scheduler, so an application in its own
+    process reads its stream with `stream-info`, not by waiting on those channels;
+  - a closed stream's descriptor keeps its stats as data, which holds a move (5.6) until the
+    application deletes it;
+  - the frame pools are bounded by the 512 MiB above, not counted in the mount's memory.
+- **Tested**:
+  - `stream_test`: a stream opened under a marked scope keeps no descriptor and installs its token,
+    the innermost marked scope is named, another app's registry has none, and unmarked one keeps
+    its descriptor again;
+  - `ariadne_sandbox_programs_test`, through a real `ari-sandbox-test`:
+    - a stream it opens is fed here by a producer (as a camera's would be, through a granted test
+      verb), drawn by a consumer here, and live with frames by `stream-info` from its process; it
+      is in neither tree and the replica refused nothing; `stream-close` there closes it here;
+    - its streams close when its process stops and when it quits;
+    - a picture past the caps, pools past 512 MiB and a 33rd stream are refused, saying why;
+    - in process its stream keeps its descriptor, opens unbounded by those caps, and goes when it
+      quits, its descriptor saying *closed*;
+  - `ariadne_sandbox_move_test`: a stream it holds refuses a move, naming it; closed, it moves, and
+    a stream it opens there keeps nothing in state.
+
+**SH17d: a moved application's decodes.** The route 5.6 left for later: an application SH17f
+moves out had no decode route, so what it bound after the move was still decoded in the shell.
+Now its slot gets the routes an application that opened in a process of its own gets, at the hook
+5.6 named, and its process is started as an open's is.
+
+- **Two helpers in `ariadne.cpp`**, each the one copy of what it does:
+  - `Runtime::Impl::sandbox_launcher()` makes the shell's `SandboxLauncher` at its first process
+    and returns it. `start_sandbox` and `begin_move` both start their processes from it, so a move
+    that starts the shell's first process picks the binary an open would: `ari-sandbox-media` in a
+    shell that plays media (SH17d-7b). Before, `begin_move` made it with the plain options, and a
+    shell whose first process was a move's started `ari-sandbox` for every application after it,
+    whose players fail.
+  - `Runtime::Impl::route_decodes(MountSlot &)` makes the slot's `SandboxDecodeRoute` and
+    `SandboxPlayerRoute` the first time and registers them for its scope (with the data store, the
+    image cache, its scene's sources and its players), then gives both the slot's process.
+    `start_sandbox` calls it as before. `finish_move` calls it after the slot takes the process,
+    replica and link and is marked as its own process, and before `thaw`.
+- **What crosses and what stays.** A request takes its process when it is bound
+  (`DataStore::bind`), a picture when the cache is asked for it, a player when it is made, and a
+  scene's nodes when the scene is first realized. So what the application bound before the move
+  stays decoded in the shell, a reload too, and what it binds after goes to its process. Its scene,
+  realized when it opened, keeps its files read here. While it moves (the sent phase) it has no
+  buffers on offer: they are its route's (`SandboxDecodeRoute::set_process` attaches a
+  `SandboxBuffers` and the pipe's chunk source to the process), and the move's own parts are
+  control messages, not chunk requests.
+- **Tested** in `ariadne_sandbox_move_test`:
+  - once moved, its slot has both routes, given its new process, and its widgets a player route;
+    a data entry it loads after the move is decoded there, and one it loaded before is reloaded
+    here;
+  - a move that starts the shell's first process starts `ari-sandbox-media` where it is built, as
+    an open does: its Hello names players.
+
+**SH17d: `ari-sandbox-media` from another build falls back on `ari-sandbox`.** Its Hello names
+the build it was made with, and the shell refuses another build's (*ari-sandbox is from another
+build*). A stale `ari-sandbox-media` (an old dev build, a libcvc published again at a new
+`+cvc.N` without rebuilding ari-media) made every sandboxed application in the shell fail to
+start, not only its players.
+
+- **The launcher holds the fallback.** `SandboxOptions::fallback` (and `fallback_args`) is the
+  binary to start in `binary`'s place; `sandbox_launcher()` sets it to `ari-sandbox` when it picks
+  `ari-sandbox-media`. `SandboxLauncher::fall_back(p)`, for a process refused as from another
+  build and started from the binary, switches the launcher to the fallback for good and says
+  whether `p`'s start is worth trying again. A process started from the fallback never is, so a
+  start is tried once more at most.
+- **The shell tries it once more.** `Runtime::Impl::falls_back` asks the launcher and says why in
+  the log and the feed, once (*ari-sandbox-media is from another build (...; this shell's libcvc
+  is ...): its sandbox processes start from ari-sandbox instead*). Where a start is refused before
+  its Hello, the shell starts it again: an open (`open_or_start`), an application opened again
+  (`watch_sandboxes`), a move's process (`step_moves`, starting phase). Its players then fail as
+  they do with no `ari-sandbox-media`, saying it plays no media.
+- **Tested**:
+  - `ariadne_sandbox_process_test`: with no fallback a refused process is not worth trying again;
+    with one, each process refused from the binary is, later starts are the fallback's and run,
+    and one that runs, or stopped for another reason, is not;
+  - `ariadne_sandbox_move_test`: with `ari-sandbox-test` stamped as another build
+    (`--test-build-id`) and itself as the fallback, an application opened in its own process and
+    one moved there each start from the fallback and run, the feed says why, and the move is not
+    rolled back.
+
+### 5.6 As built in SH17f
+
+SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
+(#1767 changed none of them), and adds one field to `restore_env`.
+
+**Where it is.**
+
+- The shell's side is in `ariadne.cpp`: `MoveOut`, a move under way, which a `MountSlot` holds
+  until it ends; `can_move_out`, `begin_move`, `move_if_wanted`, `step_moves`, `try_move`,
+  `finish_move`, `restart_move`, `roll_back_move` and `move_holds`. Each frame's step runs first in
+  `watch_sandboxes`.
+- The child's side is in `SandboxPrograms` (`sandbox_programs.cpp`): `adopt`, `thaw` and `post`
+  from the shell, `adopted` back.
+- `inc/cvc/ariadne/sandbox_move.h` holds the protocol, its constants (`kMoveTrySeconds` 1,
+  `kMoveAckSeconds` 5, parts of 1 MiB, at most 64 MiB), the subtree codec, and the per-app
+  forwarder for moved pids.
+
+**The move.**
+
+1. **Started** from the application's menu (*Move to its own process*, `builtin_event`'s
+   `move-out`), or by `reconcile_mounts_once` when the slot's `processes.own` is on while the
+   application runs in process (`move_if_wanted`). It is offered for a top-level application from
+   a file or the network, running in the shell's process, in a shell whose `SandboxOptions` can
+   start processes, under a local parent. The new process starts at once (`starting`); the
+   application runs on in process until it answers.
+2. **Tried** each frame (`trying`, `try_move`), on the host thread between pumps, under the
+   document scheduler's `pump_owner_scope`:
+   - the family is every live process with the Runtime's owner whose scope is under the mount, as
+     `quit_app` finds them;
+   - a member in an action or spawn group (S3b, S3d) refuses the try: one scheduler must hold the
+     whole family;
+   - each member is frozen (MC.3a), then one `snapshot_family` writes them all with the mount's
+     subtree and its residents' tick channels as the key roots. Any refusal (MC.6's checks: a
+     call in flight, data work, a lock held or waited for, an outsider sharing an object) thaws
+     them all, and the reason is kept. (A program's `msg-send` carries text or bytes in a new
+     envelope, so a family shares an object with an outsider only through the host: a value the
+     shell posted both on the family's key and on another, where it waits.)
+   - before the snapshot, the mount's subtree is walked (`move_state_refusal`, links not
+     followed): a node holding data refuses the try, naming the node. The mount's state crosses
+     as values through the replica, which carries no node's data, so what the application stored
+     with `state-data-set` (bytes, a value, an object instance as DI-3 stores it) or a host put
+     there would be lost in the process. The family runs on here with it. A data entry is not
+     under the mount (the data store's root), so it does not hold a move;
+   - after `kMoveTrySeconds` from the first try, the move is given up with the last reason.
+3. **Sent.** The snapshot is a state subtree, which the move carries as CBOR
+   (`encode_move_snapshot`: a flat pre-order list, so depth costs no stack). A node holding a host
+   object (`data()`) refuses it. The shell opens the new process's replica, so the mount's state
+   goes first, then a link with the budgets and each member's scope. Then `adopt` goes in parts,
+   the last one carrying the manifest: each member's pid and what the shell kept it as (a mount's
+   resident with its channel, body and functions; a started program with the id its end is
+   reported under, whose `done` the link's pending table now holds; or a child). The family stays
+   frozen in the shell (`sent`). An action started under the application meanwhile is held, and its
+   resident is neither restarted nor woken (`move_holds`). Until the move finishes, the new
+   process's replica is the move's (`MoveOut::replica`), not the slot's. Each frame
+   `feed_move_replica` lends it to the slot for one `feed_replica`, so whatever that function gives
+   a replica (the holes, 5.4's links, the world's keys) reaches it as it reaches a slot's. The
+   move's replica is made as a slot's is, so it checks SH17d-1's buffer codecs (5.5) from the
+   start. `measure_mounts` weighs a replica's buffers through `slot.replica` only, so it does not
+   weigh the move's until the move finishes; there is nothing to weigh before then, since the
+   child restores the family frozen until `thaw`.
+4. **Restored** in the child: `restore_family(..., family_pids::keep)`, each member in a context
+   its program host builds for the member's scope, as a started program's (MC.7), charged to that
+   scope's frame account (`restore_env::account`, which `restore_with` and `restore_family` now
+   apply). The kept pids join `foreign_pid`'s own set, so the child's `ps`, `kill`, `pause` and
+   `resume` take them. Then it answers `adopted`.
+5. **Finished** on an empty refusal (`finish_move`):
+   - `set_moved_place` points the router's forwarder for `sandbox:<sub>` at the process, so the
+     shell's `(kill PID)` for a moved pid reaches it there (MC.8; only a kill is forwarded);
+   - `moved_away`, then the copies are killed and reaped, and the bookkeeping that named them goes
+     (`live_actions_`, the residents, now the process's, `spawned_children_`);
+   - `take_pending_messages` gives what was sent on the family's keys since the snapshot, which go
+     on as `post`;
+   - the process, replica and link become the slot's, the slot is marked as its own process, and
+     `thaw` lets the family run there. The held actions are submitted again, now to the process.
+6. **Rolled back** on a refusal, when the process stops, after `kMoveAckSeconds` with no answer,
+   when the application closes, or on Quit: the family is thawed in the shell, the process is
+   killed, held actions are started in process, and the feed says *&lt;name&gt; was not moved to
+   its own process: &lt;why&gt;*. A move the setting began and gave up on is not tried again until
+   the setting goes off and on (`move_given_up`).
+
+**A delivery while the snapshot crosses.** A frozen receiver still takes a delivery (MC.3a), and its
+copy in the child, restored from the snapshot, still waits for it. So the shell records what each
+member parked on a channel waited for at the snapshot. If, at the answer, one no longer waits for
+it, the try is void (`restart_move`): the family is thawed and runs on here with the message, the
+process is killed, and a new one takes the next try within the same second. The shell's own posts
+on the family's keys are only its tick wakes, which `move_holds` stops while it is frozen; this
+covers a post from the host and a send from one of the shell's programs.
+
+**Tested** in `ariadne_sandbox_move_test`, against a real `ari-sandbox-test`, through the shell:
+
+- `AFamilyMovedMidRunEndsAsAnUnmovedOneDoes`: 400 frames of work moved part way; the same result
+  and the same step count as an unmoved run, and nothing of it left in the shell's process;
+- `ScopesThatForksShareStayShared`: a fork's child and its parent, moved while both wait, still
+  share a list and a closure's scope;
+- `ParkedReceiversGetTheirMessages`: a receiver moved while parked gets, in order, the messages
+  that waited on its key and those sent after; `AMessageTakenWhileItCrossesIsNotLost`, with
+  `--test-slow-adopt`, a message the shell posts while the snapshot crosses;
+- `RefusedWhileACallIsInFlightThenMadeOnceItEnds`, `RefusedWhileALockIsHeldThenMadeOnceItIsLetGo`
+  and `RefusedWhileAnObjectIsSharedWithTheShellThenMadeOnceItIsNot` (a list the shell posted to
+  the application and to a channel of its own: moved once a program of the shell's took the
+  other message);
+- `GivenUpAfterASecondWithTheReason`;
+- `AFailureLeavesTheInProcessFamilyRunning` (`--test-refuse-adopt`) and `NoAnswerIn5sRollsItBack`
+  (`--test-ignore-adopt`);
+- `TurningTheSettingOnMovesARunningApplication`: the resident moves with its pid, `init:` does not
+  run again, and the shell's `(kill PID)` for the moved pid reaches it, after which the process
+  restarts the resident with a pid of its own range;
+- `AnObjectInstanceKeepsItsClassAndIsRebuiltWithTheReadersThere` (DI-1 to DI-7, #1764): an
+  instance in the family's heap keeps its class and methods in the process, and one stored there
+  after the move is rebuilt with the class its name means in a frame the move restored, as in an
+  unmoved run;
+- `DataItStoredHoldsTheMoveUntilItIsDeleted`: an instance stored with `state-data-set` before the
+  move gives it up, naming the node; once deleted, the application moves;
+- `MoveSnapshot.ASubtreeCrossesAndAHostObjectDoesNot` and
+  `MoveSnapshot.DataUnderTheMountRefusesAMoveAndALinkIsNotFollowed`.
+
+**Left for later.**
+
+- Data stored under the mount holds the move rather than crossing with it. Carrying it means
+  sending each node's data with the state (a stored value through the value codec, bytes as
+  they are) and admitting it on the process's side.
+- A family with a member in an action or spawn group is refused rather than gathered from its
+  groups first.
+- Of the controls the router forwards for a moved pid, only a kill reaches the process: the
+  protocol has no pause, resume, signal or priority for one pid, so the forwarder refuses those.
+- SH17d's decode route (3b, #1797) is given since *SH17d: a moved application's decodes* (5.5):
+  `finish_move` calls `route_decodes` before `thaw`. In the sent phase, per-replica work keyed by
+  `slot.replica` in `pump_sandboxes` does not reach the move's replica; work added to
+  `feed_replica` does.
+
+### 5.7 As built in SH17e
+
+**The split.** One PR per platform, Windows first:
+
+1. **SH17e-1, Windows** (this section, below): the token, the job, the mitigations, the shell's
+   check at `Hello`, the memory limit, the probes. `confined()` is true on Windows.
+2. **SH17e-2, Linux:** `PR_SET_NO_NEW_PRIVS`; seccomp-bpf always (`clone3` returns `ENOSYS`); the
+   user, mount, PID, network, IPC and UTS namespaces where they work, tested by use, with a pivot
+   into an empty tmpfs; Landlock with no file access where they do not; the rlimits; the shell's
+   check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock domain); the probes, on a
+   leg with namespaces and one with seccomp and Landlock alone.
+3. **SH17e-3, Linux's delegated cgroup:** a systemd transient scope with `Delegate=yes`, and per
+   process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read from
+   `memory.events`.
+4. **SH17e-4, macOS:** `sandbox_init` with a deny-default profile; the footprint watch four times
+   a second; the shell's check; 5.1's record of the children's pids, killed at the next start;
+   the probes on the macOS leg.
+5. **SH17e-5, OpenBSD and FreeBSD:** `pledge("stdio")` with an empty `unveil`, and
+   `cap_enter()`. Code only: `confined()` stays false there until a BSD leg runs the probes.
+6. **SH17e-6, the settings:** the setting that refuses a sandboxed document where its process
+   cannot be confined, then `processes.own` on by default where confinement exists, after
+   SH17d-8.
+
+**SH17e-1, Windows.** `src/cvc/ariadne/sandbox_confine.{h,cpp}` is the shell's side and
+`src/ari-sandbox/confine.{h,cpp}` the process's.
+
+- **The tokens** (Chromium's `LowerToken`).
+  - The process is created suspended (`CreateProcessAsUserW`) with the lockdown token as its
+    primary token: every SID of the shell's token deny-only, the NULL SID as its one restricting
+    SID, and no privileges. Such a token opens no file, key, socket or process.
+  - Its first thread impersonates, from before it runs, a restricted token whose restricting SIDs
+    are the shell's own enabled ones, with no privileges, so the loader and the warm-up read the
+    package's DLLs wherever it lives (a cvcpkg prefix in the user's directory).
+  - Both are created at low integrity. Once the warm-up is over, the process stops impersonating
+    (`RevertToSelf`) and closes the registry keys cached while it did, then sends `Hello`. At
+    that `Hello` the shell lowers its token to untrusted integrity (`TOKEN_ADJUST_DEFAULT` on the
+    child's token), as Chromium's delayed integrity level does, and then checks it.
+- **The process kind.** It is started with `DETACHED_PROCESS`, not `CREATE_NO_WINDOW`: a console
+  host started for it under the lockdown token in a one-process job fails its initialisation, and
+  the process with it (`0xC0000142`). Its output goes to the log pipe as before.
+- **The job.** Besides kill on close and die on an unhandled exception (SH17a): one active process;
+  the UI restrictions (desktop, display settings, exit Windows, global atoms, USER handles, the
+  clipboard, system parameters); the process memory limit; and the launcher's completion port. The
+  CPU rate cap is not set (optional in 4.7).
+- **The mitigations, at creation:** win32k system calls off, no child processes (the child process
+  policy), no images from remote or low-label files, strict handle checks, extension points off,
+  dynamic code prohibited. `ari-sandbox-media` starts with win32k calls on until cvcpkg's
+  ffmpeg-lgpl stops importing `user32` and `gdi32`. Everything else is applied and checked for
+  it, but it is not `confined()` (coordinator's ruling: confined means every part of 4.7, win32k
+  included), so a media application keeps *not isolated* until the follow-up that turns win32k
+  off for it. It loads FFmpeg in its warm-up (`cvc::media::warm_up_media_decoder`), since a
+  confined process can load no library, so one that plays nothing now loads it too (5.5 had it
+  load at the first decode); `ari-sandbox` has no FFmpeg.
+- **The shell's check**, at `Hello`, before the application's first byte: its integrity is
+  untrusted; its token's only restricting SID is the NULL SID; its user and groups are deny-only;
+  it holds no privilege; none of its threads impersonates; each mitigation above is set; its job
+  holds it, with its limits. Any that fails stops it: *ari-sandbox could not be confined
+  (&lt;what&gt;)*, and the application stops with that reason.
+- **`confined()`** is that check's result, and false for `ari-sandbox-media` while it goes without
+  the win32k lockdown. `sandbox_processes_confined()` says whether this build
+  confines the processes it starts: Windows 10 or later, whose child process policy it needs. The
+  build declares Windows 7's API (`_WIN32_WINNT` 0x0601), so `sandbox_confine.cpp` declares
+  Windows 10's for itself and finds `GetProcessMitigationPolicy` at run time; on an older Windows
+  the process runs unconfined, badged. `SandboxOptions::confine` off starts SH17a's unconfined
+  process: the *not isolated* badge's tests use it.
+- **Memory** (4.8). `SandboxProcess::set_memory_limit(cap)` sets the job's limit at the cap plus
+  the process's private memory at its `Hello`. `sync_replica` passes the mount's
+  `budget.memory` each frame while the application runs; the job is set again only when it
+  changes. Past it an allocation fails; the job's port says so, and the launcher stops it:
+  *killed: out of memory (past its N MiB)*. The decode-only process has no limit yet.
+- **Coverage** (ACV-5). A confined process cannot write its shard. Its replica's coverage tables
+  have a sink (`coverage_tables::shard_sink`) that sends the shard to the shell as a `coverage`
+  message; the shell checks it (`from_json`), names its host `ari-sandbox...`, sets its pid, and
+  writes it into the directory `CVC_ARI_COVERAGE` named as the process started; frames are 4 MiB
+  at most and a process sends 64 shards at most. The shard crosses in ACV-8's format, its
+  `tests` list (each test's part of its counts) with it, and the shell writes what it read, so
+  the report reads a process's tests as it reads the shell's. The process puts no test in force
+  itself: ACV-8 credits what it runs outside every test. A shell started unmeasured drops the
+  shard and the process runs on (`AriSandbox.AShellNotMeasuredDropsTheShardsItsProcessSends`,
+  with ari-sandbox-test's `test.coverage`, whose shard has a test the written one keeps).
+- **ImageMagick.** Its formats (TIFF, AVIF, HEIC, WebP without libwebp) cannot be decoded in a
+  confined process: libcvc delay-loads ImageMagick, which imports `user32` and `gdi32`, and the
+  process can load no library. `magick_decode_memory` refuses them by name there rather than let
+  the loader's exception end the process.
+- **The probes.** ari-sandbox-test is built with `CVC_SH17_PROBES`: a `test.probe` message tries
+  one thing from inside and replies `denied: ...` or `allowed: ...`. `--test-keep-token` skips the
+  revert, so the shell's check fails.
+
+**Tests** (`ariadne_sandbox_confine_test`, on every Windows CI job):
+
+- `AProcessIsConfinedWhereThePlatformConfinesIt`: `confined()` matches the platform, and is false
+  with `confine` off;
+- `AConfinedProcessIsRefusedWhatTheSandboxForbids`: reading the user's file, making a file, a
+  socket to the test's listener on 127.0.0.1, starting a process, opening the shell's process,
+  the clipboard and executable memory are each denied; it still answers, and memory under its cap
+  is allowed;
+- `AnUnconfinedProcessIsAllowedTheSame`: the control, with `confine` off;
+- `MemoryPastItsCapStopsItOutOfMemory`: its limit is its cap plus its base, and past it it stops,
+  "out of memory";
+- `AProcessThatKeepsItsWarmUpsTokenIsStopped`: the check refuses it, "could not be confined".
+
+Each probe prints what it came to. On Windows 11 (MSVC Release) the confined process got: the
+user's file, a new file, a process and the shell's process, access denied (5); a socket,
+`WSAEACCES` (10013); the clipboard, `user32` could not load (5); executable memory,
+`ERROR_DYNAMIC_CODE_BLOCKED` (1655). The unconfined control opened, made, connected, started and
+mapped each.
+
+`OwnProcessShell.ItsBadgeGoesWhereTheOSConfinesItsProcess` checks the badge is gone from the
+entry and the title, also after a Quit and open; the *not isolated* test now starts its process
+with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is not confined
+(no win32k lockdown) and loaded FFmpeg in its warm-up (it checked that it had not). The other
+sandbox suites run confined on Windows as they are.
+
+**Found.** The state accounting counts a key at 256 bytes plus its name and value
+(`kSandboxStateNodeBytes`), but a key costs the process several times that. In
+`Shell.TheBacklogLimitStopsTheApplication` a flood of 12,000 keys took the process past its OS
+limit (the 64 MiB default cap plus its base, 68 MiB) before the shell's 10,000-change backlog
+limit stopped it; that test now runs with no memory cap. So a mount with many keys reaches the OS
+limit before its own accounting parks it.
+
+**Left for later.**
+
+- The accounting's cost of a key against the process's own, or headroom in the OS limit over the
+  cap: a decision for 4.8.
+- The CPU rate cap, and a memory limit for the decode-only process.
+- Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`
+  (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
+- An AppContainer, the stronger step 4.7 names.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

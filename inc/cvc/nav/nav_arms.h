@@ -125,7 +125,7 @@ struct arm {
 };
 
 struct arms_options {
-  unsigned seed = 0;
+  std::uint64_t seed = 0; // the log's, exactly (nav_stats takes its low 32 bits)
   std::string scene; // the host's name for the world (nav_stats' scene_id, the log's)
   std::string plant; // what the arms drive, for the log ("" = "kinematic", or the world's plant)
   nav_stats_params stats;
@@ -133,6 +133,9 @@ struct arms_options {
   std::string settings = "{}"; // JSON object: the settings, kept in the log
   std::string meta = "{}";     // JSON object: the host's own, kept in the log
   std::string log_path;        // stream the run log to this file as it runs ("" = memory only)
+  // The log's pair columns (columns.pair: "<prefix>.<name>"), for a host that gives a tick's
+  // values for each ordered pair of agents (set_pair).
+  std::vector<std::string> pair_columns;
 };
 
 class arms_run {
@@ -174,6 +177,13 @@ public:
   // Agent sizes (m, [agents] each) of arm a from the next tick on, for a host that knows its
   // vehicles (a plant's); by default each world's vehicle dims, else its footprint disc.
   void set_size(int a, const float *length, const float *width, const float *wheelbase);
+  // The tick being recorded's pair values, [arms][agents][agents][pair columns] (NaN for none),
+  // kept by the next end_tick (a tick given none has none). Throws std::invalid_argument for the
+  // wrong size, or a run without pair columns.
+  void set_pair(std::vector<double> values);
+  // An event (run_log_event), kept in the log after the ticks run so far and streamed. Throws as
+  // run_log::add_event does.
+  void add_event(run_log_event e);
 
   // The run log so far, live (each tick appended as it is recorded).
   const run_log &log() const { return *log_; }
@@ -195,6 +205,7 @@ private:
   std::unique_ptr<run_log_writer> writer_;
   long tick_ = 0;
   bool finished_ = false;
+  std::vector<double> pair_; // the tick being recorded's (set_pair), empty for none
   // per arm: recorded this tick, its values this tick, its leg's accumulators
   struct arm_state {
     bool recorded = false;

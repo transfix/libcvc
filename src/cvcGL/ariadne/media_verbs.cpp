@@ -10,6 +10,8 @@
 
 #include <cstdint>
 #include <cvc/ariadne/ariadne.h>              // register_action_intrinsics
+#include <cvc/ariadne/conference/relay_links.h> // relay_link_media: OPTS' link:
+#include <cvc/ariadne/conference/room_media.h>  // what a link sends
 #include <cvc/ariadne/stream/audio_sources.h> // tone_source / gain_source / mix_source (the pure graph)
 #include <cvc/ariadne/stream/muted_source.h> // muted_source (mic/cam on-off blanks frames at source)
 #include <cvc/ariadne/stream/stream.h>
@@ -94,6 +96,19 @@ double as_num(const se::value_t *v, double def) {
   }
   return def;
 }
+// OPTS' `link:` H (ARIADNE_CALLS.md §3.2): a handle SCOPE's relay-open returned, or "relay" for
+// its relay: block. Its media, which the verb sends or mutes on; null, with WHY, for a link SCOPE
+// does not hold. With no `link:`, LINK is "" and the media null: the verb works as it always has,
+// and sends nothing.
+std::shared_ptr<cvc::ariadne::conference::room_media_client>
+link_media(cvc::app &app, const std::string &scope, const se::value_t *opts, std::string &link,
+           std::string &why) {
+  const se::value_t *l = opts ? dict_get(*opts, "link") : nullptr;
+  link = l ? as_str(*l) : std::string();
+  if (link.empty())
+    return nullptr;
+  return cvc::ariadne::conference::relay_link_media(app, scope, link, why);
+}
 bool as_bool(const se::value_t *v, bool def) {
   if (v)
     if (const bool *b = std::get_if<bool>(&v->v))
@@ -172,11 +187,14 @@ double camera_capture_hz(double asked, double device_fps) {
 void register_media_intrinsics(cvc::app &app) {
   // A STATELESS provider under a key (see stream_verbs.cpp): it captures only each lane's
   // ictx.document and routes to that document's own stream table.
-  const cvc::ariadne::ActionIntrinsicProvider provider = [](std::shared_ptr<se::environment> env,
-                                                            se::intrinsics_context &ictx) {
+  const cvc::ariadne::ActionIntrinsicProvider provider = [&app](
+                                                             std::shared_ptr<se::environment> env,
+                                                             se::intrinsics_context &ictx) {
     se::document_scope *doc = ictx.document; // per-document owner; null on the init: lane
+    const std::string scope = ictx.root_path; // whose links `link:` names
     se::builtins::register_fn(
-        env, "stream-capture-camera", [doc](std::span<const se::value_t> args) -> se::value_t {
+        env, "stream-capture-camera",
+        [doc, &app, scope](std::span<const se::value_t> args) -> se::value_t {
           if (!doc)
             return err("stream-capture-camera: no document scope (call from an action or resident "
                        "lane, not the load-time init: lane)");
@@ -190,6 +208,12 @@ void register_media_intrinsics(cvc::app &app) {
           if (!s)
             return err("stream-capture-camera: no open stream named '" + token +
                        "' in this document — call (stream-open) first");
+          // `link: H`: the capture is sent on H as this member's camera (and nowhere without it).
+          std::string link, why;
+          const auto media =
+              link_media(app, scope, args.size() >= 2 ? &args[1] : nullptr, link, why);
+          if (!link.empty() && !media)
+            return err("stream-capture-camera: link " + link + ": " + why);
 
           // OPTS (all optional): device index (<0 or absent -> synthetic), synthetic frame size
           // w/h, cadence hz, an explicit synthetic:#t override (used by headless tests), and the
@@ -260,6 +284,10 @@ void register_media_intrinsics(cvc::app &app) {
                 std::move(source), static_cast<int>(w), static_cast<int>(h),
                 static_cast<int>(quality));
 
+          // Sent on the link first: a stream that takes no more subscribers is refused before it
+          // starts.
+          if (media && !media->publish("camera", token, &why))
+            return err("stream-capture-camera: link " + link + ": " + why);
           // Attach + start the producer thread on this (owner) thread. start_producer replaces any
           // existing producer (old stopped+joined first) and is a no-op if the source is unsized or
           // its frame_bytes exceed the stream's slab (a w/h mismatch with the open) — a bad source
@@ -268,11 +296,13 @@ void register_media_intrinsics(cvc::app &app) {
           return se::make_dict({{"ok", se::value_t(true)},
                                 {"token", se::value_t(token)},
                                 {"synthetic", se::value_t(is_synth)},
-                                {"hz", se::value_t(used_hz)}});
+                                {"hz", se::value_t(used_hz)},
+                                {"link", se::value_t(link)}});
         });
 
     se::builtins::register_fn(
-        env, "stream-capture-audio", [doc](std::span<const se::value_t> args) -> se::value_t {
+        env, "stream-capture-audio",
+        [doc, &app, scope](std::span<const se::value_t> args) -> se::value_t {
           if (!doc)
             return err("stream-capture-audio: no document scope (call from an action or resident "
                        "lane, not the load-time init: lane)");
@@ -286,6 +316,12 @@ void register_media_intrinsics(cvc::app &app) {
           if (!s)
             return err("stream-capture-audio: no open stream named '" + token +
                        "' in this document — call (stream-open) first");
+          // `link: H`: the capture is sent on H as this member's mic (and nowhere without it).
+          std::string link, why;
+          const auto media =
+              link_media(app, scope, args.size() >= 2 ? &args[1] : nullptr, link, why);
+          if (!link.empty() && !media)
+            return err("stream-capture-audio: link " + link + ": " + why);
 
           // SPEC (optional dict): the audio format rate/ch/frames (match the stream's open) plus a
           // SOURCE selector — a top-level device index (an SDL mic), else a pure tone/gain/mix
@@ -343,9 +379,13 @@ void register_media_intrinsics(cvc::app &app) {
           // Mute gate (stream-set-muted): blank the f32 chunks while muted = silence.
           source = std::make_unique<sx::muted_source>(std::move(source), s->mute_flag());
           const double hz = static_cast<double>(rate) / static_cast<double>(frames);
+          // Sent on the link first, as the camera is.
+          if (media && !media->publish("mic", token, &why))
+            return err("stream-capture-audio: link " + link + ": " + why);
           s->start_producer(std::move(source), hz);
           return se::make_dict({{"ok", se::value_t(true)},
                                 {"token", se::value_t(token)},
+                                {"link", se::value_t(link)},
                                 {"device", se::value_t(is_device)},
                                 {"rate", se::value_t(static_cast<std::int64_t>(rate))},
                                 {"ch", se::value_t(static_cast<std::int64_t>(chn))},
@@ -401,12 +441,13 @@ void register_media_intrinsics(cvc::app &app) {
     // audio, a black JPEG for mjpeg video) — peers stay subscribed and the cadence is unchanged.
     // The UX mic/cam on-off toggles call this; unknown/closed tokens return { ok #f error }.
     se::builtins::register_fn(
-        env, "stream-set-muted", [doc](std::span<const se::value_t> args) -> se::value_t {
+        env, "stream-set-muted",
+        [doc, &app, scope](std::span<const se::value_t> args) -> se::value_t {
           if (!doc)
             return err(
                 "stream-set-muted: no document scope (call from an action or resident lane)");
           if (args.size() < 2)
-            return err("stream-set-muted: expects (stream-set-muted TOKEN BOOL)");
+            return err("stream-set-muted: expects (stream-set-muted TOKEN BOOL [OPTS])");
           const std::string token = handle_token(args[0]);
           if (token.empty())
             return err(
@@ -416,13 +457,32 @@ void register_media_intrinsics(cvc::app &app) {
             return err("stream-set-muted: no open stream named '" + token +
                        "' in this document — call (stream-open) first");
           const bool m = as_bool(&args[1], false);
+          // `link: H`: on H too, the camera's video.off, or the mic's chunks not sent.
+          std::string link, why;
+          const auto media =
+              link_media(app, scope, args.size() >= 3 ? &args[2] : nullptr, link, why);
+          if (!link.empty() && !media)
+            return err("stream-set-muted: link " + link + ": " + why);
+          if (media && !media->mute(token, m))
+            return err("stream-set-muted: '" + token + "' is not sent on link " + link);
           s->set_muted(m);
           return se::make_dict({{"ok", se::value_t(true)},
                                 {"token", se::value_t(token)},
-                                {"muted", se::value_t(m)}});
+                                {"muted", se::value_t(m)},
+                                {"link", se::value_t(link)}});
         });
   };
   cvc::ariadne::register_action_intrinsics(app, "cvc.gl.media-verbs", provider);
+  // ARIADNE_SHELL_SH17.md SH17d-7c: the streams of an application that quit, whose process stopped
+  // or whose mount closed, go (close_scope_streams); each one's player first, its pump joined and
+  // its sound device closed, before the stream it drains. The host thread, as these verbs run.
+  cvc::ariadne::add_stream_closer(
+      app, kAudioPlayerSlot, [](se::document_scope *doc, const std::vector<std::string> &tokens) {
+        if (audio_player_table *pt =
+                doc ? doc->slot<audio_player_table>(kAudioPlayerSlot) : nullptr)
+          for (const std::string &token : tokens)
+            pt->by_token.erase(token);
+      });
 }
 
 } // namespace ariadne

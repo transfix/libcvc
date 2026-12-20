@@ -289,6 +289,42 @@ struct shadow_context {
 
 } // namespace
 
+// One raster's march, resolved once by prepare_pass() and walked by run_pass(): everything the
+// rays read besides the raycaster's own settings, the frame they fill, and how far they got. The
+// pixels go in tile order (row-major within a tile), so a step may stop anywhere.
+struct raycaster::pass_state {
+  pass_state(const camera &cam, int supersample)
+      : rays(cam), width(cam.width), height(cam.height), ss(supersample) {}
+
+  ray_generator rays;
+  int width, height;
+  int ss; // rays per pixel per axis
+  std::vector<prepared_volume> prep;
+  cvc::bounding_box scene;
+  double unit_step = 0.0;
+  int ao_samples = 0;
+  bool ambient_shaped = false;
+  std::array<float, 3> flat_ambient{};
+  float gain = 1.f;
+  shadow_context shadows;
+  std::size_t nlights = 0;
+  int prof_slices = 0;
+  double prof_z0 = 0.0, prof_dz = 0.0;
+  std::size_t prof_plane = 0;
+  float *prof_px = nullptr;
+  frame out;
+  unsigned char *color_px = nullptr; // out's buffers, taken once (data() would detach a copy)
+  float *depth_px = nullptr;
+  bool gpu = false; // the CUDA path rendered `out` whole
+  std::size_t nvol = 0;
+  bool any_tf = false;
+  int tiles_x = 0, tiles_y = 0;
+  std::size_t pixels = 0;      // width * height
+  std::size_t rendered = 0;    // pixels done
+  int next_tile = 0;           // the first tile not finished
+  std::size_t tile_offset = 0; // pixels of next_tile done (a step stopped inside it)
+};
+
 raycast_cuda_cache &raycast_cuda_cache_of(cvc::app &app) { return app.slot<raycast_cuda_cache>(); }
 
 // The handle is the same with and without CUDA; only cuda_device_caches differs
@@ -674,6 +710,16 @@ void raycaster::ensure_shadow_maps(const cvc::bounding_box &scene) {
 }
 
 frame raycaster::render() {
+  cvc::app::thread_info ti(_ctx, BOOST_CURRENT_FUNCTION);
+  std::unique_ptr<pass_state> P = prepare_pass(_camera, _settings.supersample, false);
+  if (!P->gpu)
+    run_pass(*P, 0, true, nullptr);
+  _ctx.threadProgress(1.0);
+  return std::move(P->out);
+}
+
+std::unique_ptr<raycaster::pass_state> raycaster::prepare_pass(const camera &cam, int supersample,
+                                                               bool clear) {
   if (_volumes.empty())
     throw volren_error("no volumes registered");
   if (_settings.steps < 1)
@@ -708,14 +754,13 @@ frame raycaster::render() {
       throw volren_error("render_settings::shadows.strength must be in [0, 1]");
   }
 
-  cvc::app::thread_info ti(_ctx, BOOST_CURRENT_FUNCTION);
-
-  const ray_generator rays(_camera);
-  const int width = _camera.width;
-  const int height = _camera.height;
+  auto P = std::make_unique<pass_state>(cam, supersample);
+  const int width = cam.width;
+  const int height = cam.height;
 
   // Resolve volumes once: raw buffer + pin, geometry, baked TF.
-  std::vector<prepared_volume> prep(_volumes.size());
+  std::vector<prepared_volume> &prep = P->prep;
+  prep.resize(_volumes.size());
   for (std::size_t i = 0; i < _volumes.size(); ++i) {
     const cvc::volume &vol = _volumes[i];
     prepared_volume &p = prep[i];
@@ -913,7 +958,7 @@ frame raycaster::render() {
         throw volren_error(std::string("render(): backend::cuda unusable -- ") + reason);
     } else {
       raycast_cuda_request req;
-      req.cam = _camera;
+      req.cam = cam;
       req.volume_count = int(prep.size());
 
       // The request holds raw pointers into the baked LUTs, so they must
@@ -1050,7 +1095,7 @@ frame raycaster::render() {
       req.background[1] = rs.background[1];
       req.background[2] = rs.background[2];
       req.tf_shininess = defaults::shininess;
-      req.supersample = rs.supersample;
+      req.supersample = supersample;
 
       // Deep-shadow profile capture: the device writes the same host image the
       // CPU marcher would have.  Only ever set on the light-view pass.
@@ -1112,10 +1157,10 @@ frame raycaster::render() {
       }
 
       try {
-        frame gpu = raycast_cuda(raycast_cuda_cache_of(_ctx), req);
+        P->out = raycast_cuda(raycast_cuda_cache_of(_ctx), req);
         _backend_used = backend::cuda;
-        _ctx.threadProgress(1.0);
-        return gpu;
+        P->gpu = true;
+        return P;
       } catch (const cvc::cuda_error &) {
         // A device-side failure is recoverable: fall through to the CPU march
         // (voxels.cpp uses the same catch-and-degrade contract).
@@ -1141,11 +1186,18 @@ frame raycaster::render() {
     std::fill(prof_px + prof_plane, prof_px + prof_plane * std::size_t(prof_slices + 1), 0.f);
   }
 
-  frame out;
+  frame &out = P->out;
   out.color = cvc::image(width, height, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
   out.depth = cvc::image(width, height, cvc::image::pixel_format::GRAY, cvc::image::data_type::f32);
-  unsigned char *color_px = out.color.data();
-  float *depth_px = reinterpret_cast<float *>(out.depth.data());
+  P->color_px = out.color.data();
+  P->depth_px = reinterpret_cast<float *>(out.depth.data());
+  P->pixels = std::size_t(width) * std::size_t(height);
+  // A pass shows its frame before every ray has run: what is not rendered yet is clear (no
+  // colour, no coverage, no depth) rather than whatever the allocation held.
+  if (clear) {
+    std::memset(P->color_px, 0, P->pixels * 4);
+    std::fill(P->depth_px, P->depth_px + P->pixels, std::numeric_limits<float>::infinity());
+  }
 
   const std::size_t nvol = prep.size();
 
@@ -1155,6 +1207,53 @@ frame raycaster::render() {
   bool any_tf = false;
   for (const prepared_volume &p : prep)
     any_tf = any_tf || p.vs->shaded || p.vs->unshaded;
+
+  P->scene = scene;
+  P->unit_step = unit_step;
+  P->ao_samples = ao_samples;
+  P->ambient_shaped = ambient_shaped;
+  P->flat_ambient = flat_ambient;
+  P->gain = gain;
+  P->shadows = std::move(shadows);
+  P->nlights = nlights;
+  P->prof_slices = prof_slices;
+  P->prof_z0 = prof_z0;
+  P->prof_dz = prof_dz;
+  P->prof_plane = prof_plane;
+  P->prof_px = prof_px;
+  P->nvol = nvol;
+  P->any_tf = any_tf;
+  P->tiles_x = (width + defaults::tile_size - 1) / defaults::tile_size;
+  P->tiles_y = (height + defaults::tile_size - 1) / defaults::tile_size;
+  return P;
+}
+
+std::size_t raycaster::run_pass(pass_state &P, std::size_t budget, bool report,
+                                const std::atomic<bool> *stop,
+                                const std::chrono::steady_clock::time_point *deadline) {
+  // The pass's resolved inputs, under the names the march below reads them by.
+  const ray_generator &rays = P.rays;
+  const int width = P.width;
+  const int height = P.height;
+  const std::vector<prepared_volume> &prep = P.prep;
+  const cvc::bounding_box &scene = P.scene;
+  const render_settings &rs = _settings;
+  const double unit_step = P.unit_step;
+  const int ao_samples = P.ao_samples;
+  const bool ambient_shaped = P.ambient_shaped;
+  const std::array<float, 3> &flat_ambient = P.flat_ambient;
+  const float gain = P.gain;
+  const shadow_context &shadows = P.shadows;
+  const std::size_t nlights = P.nlights;
+  const int prof_slices = P.prof_slices;
+  const double prof_z0 = P.prof_z0;
+  const double prof_dz = P.prof_dz;
+  const std::size_t prof_plane = P.prof_plane;
+  float *const prof_px = P.prof_px;
+  unsigned char *const color_px = P.color_px;
+  float *const depth_px = P.depth_px;
+  const std::size_t nvol = P.nvol;
+  const bool any_tf = P.any_tf;
 
   // Per-tile scratch, reused across the tile's rays: the spline-gradient
   // neighborhood cache (valid across rays -- it is keyed on the cell index)
@@ -1662,7 +1761,7 @@ frame raycaster::render() {
   // conservative one: a pixel with any foreground coverage occludes at the
   // foreground's depth.  min is also order-independent, so the resolve cannot
   // become a determinism hazard.
-  const int ss = rs.supersample;
+  const int ss = P.ss;
   // Reciprocal taken in DOUBLE so the CUDA mirror can match it exactly:
   // raycast.cu is compiled with --use_fast_math, which routes float division
   // to an approximate reciprocal but leaves double division correctly rounded.
@@ -1707,18 +1806,24 @@ frame raycaster::render() {
 
   // Tile decomposition: disjoint pixel regions, so any scheduling order and
   // thread count produce byte-identical output.
+  // Tile decomposition: disjoint pixel regions, so any scheduling order, thread count and step
+  // budget produce byte-identical output.
   const int tile = defaults::tile_size;
-  const int tiles_x = (width + tile - 1) / tile;
-  const int tiles_y = (height + tile - 1) / tile;
-  const int ntiles = tiles_x * tiles_y;
+  const int tiles_x = P.tiles_x;
+  const int ntiles = P.tiles_x * P.tiles_y;
 
-  const auto render_tile = [&](int tid, tile_scratch &scratch) {
+  struct rect {
+    int x, y, w, h;
+  };
+  const auto tile_rect = [&](int tid) {
     const int tx = (tid % tiles_x) * tile;
     const int ty = (tid / tiles_x) * tile;
-    const int xend = std::min(tx + tile, width);
-    const int yend = std::min(ty + tile, height);
-    for (int py = ty; py < yend; ++py)
-      for (int px = tx; px < xend; ++px)
+    return rect{tx, ty, std::min(tile, width - tx), std::min(tile, height - ty)};
+  };
+  const auto render_tile = [&](int tid, tile_scratch &scratch) {
+    const rect r = tile_rect(tid);
+    for (int py = r.y; py < r.y + r.h; ++py)
+      for (int px = r.x; px < r.x + r.w; ++px)
         render_ray(px, py, scratch);
   };
 
@@ -1731,57 +1836,307 @@ frame raycaster::render() {
     return s;
   };
 
-  if (_settings.threads == 1) {
+  const auto stopped = [stop] { return stop != nullptr && stop->load(std::memory_order_relaxed); };
+  const auto late = [deadline] {
+    return deadline != nullptr && std::chrono::steady_clock::now() >= *deadline;
+  };
+  std::size_t left = budget == 0 ? std::numeric_limits<std::size_t>::max() : budget;
+  const std::size_t before = P.rendered;
+
+  // A pixel at a time from the cursor, finishing tiles as it goes: the whole march where there are
+  // no threads to fan out to (or threads == 1), else only a tile an earlier step left part done.
+  const auto serial = [&](bool finish_only) {
     tile_scratch scratch = make_scratch();
-    for (int tid = 0; tid < ntiles; ++tid) {
-      boost::this_thread::interruption_point();
-      render_tile(tid, scratch);
-      _ctx.threadProgress(double(tid + 1) / double(ntiles));
+    while (left > 0 && P.next_tile < ntiles && !stopped()) {
+      if (finish_only && P.tile_offset == 0)
+        return;
+      if (report)
+        boost::this_thread::interruption_point();
+      const rect r = tile_rect(P.next_tile);
+      const std::size_t n = std::size_t(r.w) * std::size_t(r.h);
+      while (P.tile_offset < n && left > 0) {
+        render_ray(r.x + int(P.tile_offset % std::size_t(r.w)),
+                   r.y + int(P.tile_offset / std::size_t(r.w)), scratch);
+        ++P.tile_offset;
+        ++P.rendered;
+        --left;
+        // A cancel or the deadline lands within a few rays, not a whole tile.
+        if ((P.tile_offset & 15u) == 0 && (stopped() || late()))
+          return;
+      }
+      if (P.tile_offset == n) {
+        ++P.next_tile;
+        P.tile_offset = 0;
+        if (report)
+          _ctx.threadProgress(double(P.next_tile) / double(ntiles));
+      }
     }
-  } else {
-    // Default to a raycaster-owned pool, so a render doesn't share the
-    // app-wide computePool()'s workers with other subsystems' fan-outs
-    // (concurrent fan-outs on one pool run side by side and share them).
-    if (!_pool && !_own_pool)
-      _own_pool = std::make_unique<cvc::thread_pool>();
-    cvc::thread_pool &pool = _pool ? *_pool : *_own_pool;
-    const int max_par = int(_settings.threads); // 0 => whole pool
-    // Slabs keep interruption + progress responsive without throwing from
-    // inside pool tasks.  A throwing tile (e.g. bad_alloc in make_scratch)
-    // records the first exception and turns the remaining tiles into no-ops;
-    // the orchestrator rethrows it -- an exception must never escape a pool
-    // worker (std::terminate) or unwind a live fan-out.
-    std::atomic<bool> failed{false};
-    std::exception_ptr first_error;
-    std::mutex error_mutex;
-    const int slab = std::max(1, int(pool.concurrency()) * 4);
-    for (int base = 0; base < ntiles && !failed.load(std::memory_order_relaxed); base += slab) {
+  };
+
+  if (_settings.threads == 1 || !cvc::threads_available()) {
+    serial(false);
+    return P.rendered - before;
+  }
+
+  serial(true);
+  if (left == 0 || P.next_tile >= ntiles || stopped())
+    return P.rendered - before;
+
+  // Whole tiles across the pool: as many as the budget covers, at least one.
+  const std::size_t tile_px = std::size_t(tile) * std::size_t(tile);
+  const int want = budget == 0 ? ntiles - P.next_tile
+                               : int(std::min<std::size_t>(std::max<std::size_t>(left / tile_px, 1),
+                                                           std::size_t(ntiles - P.next_tile)));
+  const int last = P.next_tile + want;
+  if (!_pool && !_own_pool)
+    _own_pool = std::make_unique<cvc::thread_pool>();
+  cvc::thread_pool &pool = _pool ? *_pool : *_own_pool;
+  const int max_par = int(_settings.threads); // 0 => whole pool
+  std::atomic<bool> failed{false};
+  std::exception_ptr first_error;
+  std::mutex error_mutex;
+  // Slabs keep interruption + progress responsive without throwing from
+  // inside pool tasks.  A throwing tile (e.g. bad_alloc in make_scratch)
+  // records the first exception and turns the remaining tiles into no-ops;
+  // the orchestrator rethrows it -- an exception must never escape a pool
+  // task.
+  const int slab = std::max(1, int(pool.concurrency()) * 4);
+  const int first = P.next_tile;
+  for (int base = P.next_tile; base < last && !failed.load(std::memory_order_relaxed);
+       base += slab) {
+    if (report)
       boost::this_thread::interruption_point();
-      const int count = std::min(slab, ntiles - base);
-      pool.parallel_for(
-          count,
-          [&](int i) {
-            if (failed.load(std::memory_order_relaxed))
-              return;
-            try {
-              tile_scratch scratch = make_scratch();
-              render_tile(base + i, scratch);
-            } catch (...) {
-              std::lock_guard<std::mutex> lock(error_mutex);
-              if (!first_error)
-                first_error = std::current_exception();
-              failed.store(true, std::memory_order_relaxed);
-            }
-          },
-          max_par);
-      _ctx.threadProgress(double(std::min(base + slab, ntiles)) / double(ntiles));
-    }
+    if (stopped() || (base != first && late()))
+      break;
+    const int count = std::min(slab, last - base);
+    pool.parallel_for(
+        count,
+        [&](int i) {
+          if (failed.load(std::memory_order_relaxed))
+            return;
+          try {
+            tile_scratch scratch = make_scratch();
+            render_tile(base + i, scratch);
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!first_error)
+              first_error = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+          }
+        },
+        max_par);
     if (first_error)
       std::rethrow_exception(first_error);
+    for (int t = base; t < base + count; ++t) {
+      const rect r = tile_rect(t);
+      P.rendered += std::size_t(r.w) * std::size_t(r.h);
+    }
+    P.next_tile = base + count;
+    if (report)
+      _ctx.threadProgress(double(P.next_tile) / double(ntiles));
   }
-  _ctx.threadProgress(1.0);
+  return P.rendered - before;
+}
 
-  return out;
+// ---- render_pass --------------------------------------------------------------------------------
+
+namespace {
+
+const char *const kPhasePreview = "preview";
+const char *const kPhaseRaycast = "raycast";
+const char *const kPhaseDone = "done";
+const char *const kPhaseCancelled = "cancelled";
+const char *const kPhaseFailed = "failed";
+
+// Lay a preview raster into the full one, both seeing the same frustum through pixel centres:
+// colour bilinear (the RGBA is premultiplied, so it interpolates correctly), depth nearest (a depth
+// interpolated across a silhouette is a depth nothing in the scene has).
+void lay_preview(const frame &from, unsigned char *color, float *depth, int w, int h) {
+  const int fw = from.color.width();
+  const int fh = from.color.height();
+  const unsigned char *src = from.color.data();
+  const float *src_depth = reinterpret_cast<const float *>(from.depth.data());
+  const double sx = double(fw) / double(w);
+  const double sy = double(fh) / double(h);
+  for (int y = 0; y < h; ++y) {
+    const double v = (double(y) + 0.5) * sy - 0.5;
+    const int vy = int(std::floor(v));
+    const float fy = float(v - double(vy));
+    const int y0 = std::clamp(vy, 0, fh - 1);
+    const int y1 = std::clamp(vy + 1, 0, fh - 1);
+    const int yn = std::clamp(int((double(y) + 0.5) * sy), 0, fh - 1);
+    for (int x = 0; x < w; ++x) {
+      const double u = (double(x) + 0.5) * sx - 0.5;
+      const int ux = int(std::floor(u));
+      const float fx = float(u - double(ux));
+      const int x0 = std::clamp(ux, 0, fw - 1);
+      const int x1 = std::clamp(ux + 1, 0, fw - 1);
+      const unsigned char *a = src + (std::size_t(y0) * fw + x0) * 4;
+      const unsigned char *b = src + (std::size_t(y0) * fw + x1) * 4;
+      const unsigned char *c = src + (std::size_t(y1) * fw + x0) * 4;
+      const unsigned char *d = src + (std::size_t(y1) * fw + x1) * 4;
+      unsigned char *o = color + (std::size_t(y) * w + x) * 4;
+      for (int k = 0; k < 4; ++k) {
+        const float top = float(a[k]) + (float(b[k]) - float(a[k])) * fx;
+        const float bottom = float(c[k]) + (float(d[k]) - float(c[k])) * fx;
+        o[k] = static_cast<unsigned char>(
+            std::lround(std::clamp(top + (bottom - top) * fy, 0.f, 255.f)));
+      }
+      const int xn = std::clamp(int((double(x) + 0.5) * sx), 0, fw - 1);
+      depth[std::size_t(y) * w + x] = src_depth[std::size_t(yn) * fw + xn];
+    }
+  }
+}
+
+} // namespace
+
+std::unique_ptr<render_pass> raycaster::begin_render(const pass_options &opt) {
+  return std::unique_ptr<render_pass>(new render_pass(*this, opt));
+}
+
+render_pass::render_pass(raycaster &rc, const pass_options &opt) : _rc(rc) {
+  _full = rc.prepare_pass(rc._camera, rc._settings.supersample, true);
+  _backend = rc._backend_used;
+  if (_full->gpu) {
+    _preview_shown.store(true);
+    _revision.store(1);
+    finish(kPhaseDone);
+    return;
+  }
+  const int k = std::clamp(opt.preview, 1, 64);
+  if (k > 1) {
+    // (Not `small`: windows.h defines that as `char`.)
+    camera coarse = rc._camera;
+    coarse.width = std::max(1, int(std::lround(double(coarse.width) / double(k))));
+    coarse.height = std::max(1, int(std::lround(double(coarse.height) / double(k))));
+    if (std::size_t(coarse.width) * std::size_t(coarse.height) < _full->pixels) {
+      // The coarse look is for showing, not for measuring: one ray per pixel.
+      _preview = rc.prepare_pass(coarse, 1, false);
+      _factor = k;
+    }
+  }
+  _total = _full->pixels + (_preview ? _preview->pixels : 0);
+  if (!_preview)
+    _preview_shown.store(true);
+  _phase.store(_preview ? kPhasePreview : kPhaseRaycast);
+  if (_total == 0)
+    finish(kPhaseDone);
+}
+
+render_pass::~render_pass() = default;
+
+void render_pass::finish(const char *phase) {
+  _phase.store(phase);
+  _done.store(true, std::memory_order_release);
+}
+
+bool render_pass::step(std::size_t budget) { return advance(budget, nullptr); }
+
+bool render_pass::step_until(std::chrono::steady_clock::time_point deadline) {
+  return advance(0, &deadline);
+}
+
+bool render_pass::advance(std::size_t budget,
+                          const std::chrono::steady_clock::time_point *deadline) {
+  if (_done.load(std::memory_order_acquire))
+    return true;
+  if (_stop.load(std::memory_order_relaxed)) {
+    _cancelled.store(true);
+    finish(kPhaseCancelled);
+    return true;
+  }
+  try {
+    std::size_t left = budget;
+    std::size_t ran = 0; // this call's rays: a late call still marches at least one
+    if (_preview) {
+      const std::size_t n = _rc.run_pass(*_preview, left, false, &_stop, deadline);
+      ran += n;
+      _marched.fetch_add(n, std::memory_order_relaxed);
+      if (_preview->rendered == _preview->pixels) {
+        lay_preview(_preview->out, _full->color_px, _full->depth_px, _full->width, _full->height);
+        _preview.reset();
+        _preview_shown.store(true);
+        _phase.store(kPhaseRaycast);
+        _revision.fetch_add(1, std::memory_order_release);
+      }
+      if (budget != 0)
+        left = left > n ? left - n : 0;
+    }
+    const bool late =
+        ran > 0 && deadline != nullptr && std::chrono::steady_clock::now() >= *deadline;
+    if (!_preview && (budget == 0 || left > 0) && !late && !_stop.load(std::memory_order_relaxed)) {
+      const std::size_t n = _rc.run_pass(*_full, left, false, &_stop, deadline);
+      _marched.fetch_add(n, std::memory_order_relaxed);
+      if (n > 0)
+        _revision.fetch_add(1, std::memory_order_release);
+    }
+  } catch (const std::exception &e) {
+    _error = e.what();
+    _failed.store(true);
+    finish(kPhaseFailed);
+    return true;
+  } catch (...) {
+    // cvc::volren_error is a boost::exception, not a std::exception.
+    _error = "the raycast threw";
+    _failed.store(true);
+    finish(kPhaseFailed);
+    return true;
+  }
+  if (_stop.load(std::memory_order_relaxed)) {
+    _cancelled.store(true);
+    finish(kPhaseCancelled);
+    return true;
+  }
+  if (!_preview && _full->rendered == _full->pixels) {
+    finish(kPhaseDone);
+    return true;
+  }
+  return false;
+}
+
+bool render_pass::done() const { return _done.load(std::memory_order_acquire); }
+
+void render_pass::cancel() { _stop.store(true, std::memory_order_relaxed); }
+
+bool render_pass::cancelled() const { return _cancelled.load(); }
+
+bool render_pass::failed() const { return _failed.load(); }
+
+const char *render_pass::phase() const { return _phase.load(); }
+
+double render_pass::progress() const {
+  if (_done.load(std::memory_order_acquire))
+    return 1.0;
+  if (_total == 0)
+    return 0.0;
+  return std::min(1.0, double(_marched.load(std::memory_order_relaxed)) / double(_total));
+}
+
+std::string render_pass::status() const {
+  if (_failed.load())
+    return "raycast failed: " + _error;
+  if (_cancelled.load())
+    return "cancelled";
+  if (_done.load(std::memory_order_acquire))
+    return "raycast " + std::to_string(width()) + "x" + std::to_string(height());
+  const int pct = int(progress() * 100.0);
+  return std::string(phase()) + " " + std::to_string(pct) + "%";
+}
+
+const frame &render_pass::image() const { return _full->out; }
+
+std::uint64_t render_pass::revision() const { return _revision.load(std::memory_order_acquire); }
+
+bool render_pass::preview_shown() const { return _preview_shown.load(); }
+
+int render_pass::width() const { return _full->width; }
+
+int render_pass::height() const { return _full->height; }
+
+frame render_pass::take() {
+  if (!_done.load(std::memory_order_acquire) || _cancelled.load() || _failed.load())
+    throw volren_error("render_pass::take(): the pass has not finished");
+  return std::move(_full->out);
 }
 
 } // namespace volren

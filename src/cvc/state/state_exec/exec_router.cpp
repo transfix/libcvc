@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <shared_mutex>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -255,21 +256,62 @@ void exec_router::register_prefix(const group_ref &group, std::string prefix) {
     return;
   }
   impl &m = *impl_;
+  group_ref wake; // group 0, when this registration turns the router on
   {
     std::unique_lock<std::shared_mutex> lock(m.mu);
     if (non_island) {
       if (std::find(m.non_islands.begin(), m.non_islands.end(), group) == m.non_islands.end()) {
         m.non_islands.push_back(group);
-        others_.fetch_add(1, std::memory_order_relaxed); // the router is on while it is registered
+        // the router is on while it is registered
+        if (others_.fetch_add(1, std::memory_order_relaxed) == 0)
+          wake = m.group0;
       }
     } else if (prefix.empty() && group.is_group0()) {
       m.group0 = group;
     } else {
       m.regs.push_back({std::move(prefix), group});
-      if (!group.is_group0())
-        others_.fetch_add(1, std::memory_order_relaxed);
+      if (!group.is_group0() && others_.fetch_add(1, std::memory_order_relaxed) == 0)
+        wake = m.group0;
     }
     m.epoch.fetch_add(1, std::memory_order_release);
+  }
+  // The router turned on (R2b SF-2): group 0's FIFOs changed unrecorded while it was off, and its
+  // next run loop's end publishes every key (MS-11, async_scheduler::publish_pending), but an idle
+  // group 0 is pumped by nothing (exec_pump_frame and Ariadne's drain skip it until something is
+  // posted there). So when it holds a message, or a count it published before the router went off
+  // is still there (a run loop that sees the router off drops them, but a FIFO emptied outside
+  // one, as a mount move's take_pending_messages empties it, leaves them: the skeptic's F-D), a
+  // no-op is posted to it, outside the router's lock, and its driver pumps it once: a `taken` of
+  // no broadcast (ids are never 0), which applies as nothing. Whether it does is read under its
+  // token, tried and never waited for; held by another thread, the no-op is posted all the same
+  // (the holder may not publish). The try holds the token for the read, on this thread, as
+  // pycvc's run_all and kill_owner's drain_group0 hold it from other threads (F-E): a frame that
+  // tries it then skips group 0 once (exec_pump_frame, Ariadne's drain), and a debug or
+  // CVC_EXEC_VERIFY host calling group 0 unowned then fails verification (kPumpedElsewhereError),
+  // as with those: a host's race. A group 0 holding no message and publishing no count needs no
+  // pump: its next publish would change nothing. None for a registration with the router on
+  // already: group 0 recorded its changes meanwhile. No memory for it: no wake, and the counts
+  // wait for group 0's next run loop, as before.
+  if (wake && !wake.closed()) {
+    bool holds = true;
+    try {
+      wake.visit([&holds](async_scheduler &s) {
+        try {
+          async_scheduler::pump_owner_scope token(s); // throws if another thread holds it
+          holds = s.total_pending_messages() > 0 || s.has_published_pending();
+        } catch (const std::runtime_error &) { // kPumpedElsewhereError
+        }
+      });
+    } catch (...) {
+    }
+    if (holds) {
+      try {
+        detail::route_entry e;
+        e.what = detail::route_entry::kind::taken;
+        wake.post(std::move(e));
+      } catch (...) {
+      }
+    }
   }
 }
 
@@ -528,6 +570,15 @@ bool exec_router::post_message(const std::string &key, const value_t &value) {
   detail::route_entry e = make_entry(detail::route_entry::kind::send, key);
   e.value = value;
   return post_with_rehome(this, home_of(key), std::move(e), impl_->fuzz.get(), nullptr, false) > 0;
+}
+
+std::size_t exec_router::published_pending(const std::string &key) const {
+  // MS-11: off, no home publishes and nothing is looked up (RT-1); a '#' key is never routed.
+  if (!active() || never_routed(key))
+    return 0;
+  std::size_t n = 0;
+  home_of(key).visit([&](async_scheduler &s) { n = s.published_pending(key); });
+  return n;
 }
 
 // --- async_scheduler's ends of the protocol (S2b.4; exec_router.h, as amended in S2b.0a) ---
@@ -793,7 +844,10 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
     if (given)
       return;
   }
-  pending_messages_[key].push_front(std::move(msg)); // past the cap
+  std::deque<value_t> &q = pending_messages_[key];
+  q.push_front(std::move(msg)); // past the cap
+  if (routing_on())
+    pending_changed_.note(key, q.size()); // MS-11
 }
 
 void async_scheduler::apply_requeue(const std::string &key, value_t msg, std::uint64_t broadcast) {
@@ -832,10 +886,16 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
     if (pit != pending_messages_.end() && !pit->second.empty()) {
       value_t msg = std::move(pit->second.front());
       pit->second.pop_front();
-      if (!deliver_to(e.pid, e.seq, e.key, msg))
+      const bool noted = routing_on(); // MS-11: before the deliver, which may throw
+      if (noted)
+        pending_changed_.note(e.key, pit->second.size());
+      if (!deliver_to(e.pid, e.seq, e.key, msg)) {
         pit->second.push_front(std::move(msg)); // it waits no more: the message stays first
-      else if (pit->second.empty())
+        if (noted)
+          pending_changed_.note(e.key, pit->second.size());
+      } else if (pit->second.empty()) {
         pending_messages_.erase(pit);
+      }
     }
     return;
   }
@@ -848,6 +908,8 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
   if (pit != pending_messages_.end() && !pit->second.empty()) {
     value_t msg = std::move(pit->second.front());
     pit->second.pop_front();
+    if (routing_on())
+      pending_changed_.note(e.key, pit->second.size()); // MS-11
     if (pit->second.empty())
       pending_messages_.erase(pit);
     detail::route_entry d = make_entry(detail::route_entry::kind::deliver, e.key);
@@ -1090,6 +1152,7 @@ void async_scheduler::leave_router() {
   for (const auto &[key, q] : pending_messages_)
     dying += q.size();
   pending_messages_.clear();
+  pending_changed_.all = true; // MS-11: a later publish has none (closed, it is read as 0)
   ingress_counts_.destroy_dropped.fetch_add(dying, std::memory_order_relaxed);
   // (2b) Its remote-waiter records, as subscribes with the same seq, in subscription order; counted
   // out of the router as they leave it (the new home counts each in as it records it; this group's

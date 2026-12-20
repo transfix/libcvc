@@ -38,7 +38,7 @@ bool is_nucleotide(const std::string &residue) {
 
 // A residue as a structure record names its ends.
 struct residue_key {
-  char chain = ' ';
+  std::string chain;
   int seq = 0;
   char insertion = ' ';
   bool operator==(const residue_key &o) const {
@@ -90,7 +90,7 @@ struct group_tree_stepper::impl {
   int model_value = 0;
   std::size_t model = 0, chain = 0, residue = 0;
   bool have_chain = false, have_residue = false;
-  char chain_id = ' ';
+  std::string chain_id;
   int seq = 0;
   char insertion = ' ';
   bool first_model = true;
@@ -373,15 +373,15 @@ std::string describe(const group_tree &t) {
       std::snprintf(b, sizeof b, "model %zu", grp.children.size());
       break;
     case group::kind::chain:
-      std::snprintf(b, sizeof b, "chain %c %s %zu", show(grp.chain),
+      std::snprintf(b, sizeof b, "chain %s %s %zu", chain_label(grp.chain).c_str(),
                     grp.nucleic ? "nucleic" : "protein", grp.children.size());
       break;
     case group::kind::structure:
       std::snprintf(b, sizeof b, "%s %zu", kind_name(grp.structure), grp.children.size());
       break;
     case group::kind::residue:
-      std::snprintf(b, sizeof b, "residue %c %d %c %zu", show(grp.chain), grp.residue_seq,
-                    show(grp.insertion), grp.atoms.size());
+      std::snprintf(b, sizeof b, "residue %s %d %c %zu", chain_label(grp.chain).c_str(),
+                    grp.residue_seq, show(grp.insertion), grp.atoms.size());
       break;
     }
     out += pad + b + "\n";

@@ -326,6 +326,65 @@ TEST(ServerDocumentTest, QuitAsksTheRelayToStop) {
   EXPECT_EQ(doc.exit_code(), 3);
 }
 
+// A failed init: is one of the load's warnings, not an error: the relay serves the rest. The
+// runtime says so apart (AppRuntime::init_failed), for arisrvx check, which fails on it (ACV-9).
+TEST(ServerDocumentTest, AFailedInitIsAWarningTheHostCanAskAbout) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string bad = dir.write("bad.ari", "meta: { name: bad init, min_libcvc: 3.7.5 }\n"
+                                               "init: (assert (= 1 2) \"no seed\")\n");
+  const std::string good = dir.write("good.ari", "meta: { name: good init, min_libcvc: 3.7.5 }\n"
+                                                 "init: (state-set \"own.seeded\" 1)\n");
+  cvc::app app;
+  ari::ServerDocument doc(app, kRoom);
+  EXPECT_FALSE(doc.runtime().init_failed()) << "nothing loaded yet";
+  ASSERT_EQ(doc.read(bad), "");
+  const std::vector<std::string> warnings = doc.load(bad);
+  EXPECT_TRUE(std::any_of(warnings.begin(), warnings.end(), [](const std::string &w) {
+    return w.find("init: script failed: AssertionError: assertion failed: no seed") !=
+           std::string::npos;
+  })) << ::testing::PrintToString(warnings);
+  EXPECT_TRUE(doc.runtime().init_failed());
+  EXPECT_TRUE(doc.load(good).empty());
+  EXPECT_FALSE(doc.runtime().init_failed()) << "the last load's, not an earlier one's";
+}
+
+// A relay never runs a document's tests: block (its tests run in a client, ari test --relay), so
+// it does not check what they call: 4.0.19 logged a line at start for each room verb they called,
+// which a relay has none of (cyprty's room rules, ACV-9). A run that runs them (set_test_run, as
+// ari test's DocumentTest does) still checks.
+TEST(ServerDocumentTest, TheRelayDoesNotCheckTheCallsOfTestsItNeverRuns) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("rules.ari", "meta: { name: rules, min_libcvc: 3.7.5 }\n"
+                                                  "init: (state-set \"own.up\" 1)\n"
+                                                  "tests:\n"
+                                                  "  joins: |\n"
+                                                  "    (room-join \"\" \"r\" (dict))\n"
+                                                  "  picks: (room-set-archetype nil \"g1\")\n");
+  const auto calls = [](const std::vector<std::string> &warnings) {
+    return std::count_if(warnings.begin(), warnings.end(), [](const std::string &w) {
+      return w.find("which this host does not provide") != std::string::npos;
+    });
+  };
+  {
+    cvc::app app;
+    ari::ServerDocument doc(app, kRoom);
+    ASSERT_EQ(doc.read(path), "");
+    const std::vector<std::string> warnings = doc.load(path);
+    EXPECT_EQ(calls(warnings), 0) << ::testing::PrintToString(warnings);
+    EXPECT_EQ(doc.runtime().tests().size(), 2u) << "the block is still read";
+  }
+  cvc::app app;
+  ari::set_test_run(app, true);
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  const std::vector<std::string> warnings = doc.load(path);
+  EXPECT_EQ(calls(warnings), 2) << ::testing::PrintToString(warnings);
+}
+
 // The relay publishes a document's scene as the room's world (WD1) from the copy read() keeps,
 // and the load runs that world headless (ARIADNE_WORLDS.md §14): its physics world and bodies,
 // and its vehicles (the ones it starts with, and more on request), driven by nav@1 on the world
@@ -813,6 +872,37 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
   EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p2.device"), "<absent>");
 }
 
+// T1-1: (<- "path" v) writes through state-put, which the gate wraps as it wraps state-set, and
+// (ref ...) reads through state-ref, a read-lane builtin.
+TEST(ServerDocumentTest, AClientProgramsAssignmentIsGatedAsItsWrites) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("server.ari", kClientProgramsDoc);
+  cvc::app app;
+  cvc::state::instance(app)("conf.rooms.standup.participants.p1.pose").value(std::string("relay"));
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  doc.load(path);
+
+  const auto own = run_client(doc, "p1", "(<- \"score\" 5) (+ (ref \"score\") 1)");
+  step_until_done(doc, {own});
+  ASSERT_TRUE(own->done);
+  ASSERT_TRUE(own->outcome.ok) << own->outcome.code << ": " << own->outcome.message;
+  EXPECT_EQ(text(own->outcome.value), "6");
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.score"), "5");
+  EXPECT_EQ(cvc::state::instance(app)("conf.rooms.standup.participants.p1.score").valueTypeName(),
+            "int");
+
+  const auto pose = run_client(doc, "p1", "(<- \"pose\" \"teleported\")");
+  step_until_done(doc, {pose});
+  ASSERT_TRUE(pose->done);
+  EXPECT_FALSE(pose->outcome.ok);
+  EXPECT_NE(pose->outcome.message.find("PermissionError"), std::string::npos)
+      << pose->outcome.message;
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.pose"), "relay");
+}
+
 // Its environment is default-deny: nothing that spawns, messages, watches or stops the relay.
 TEST(ServerDocumentTest, AClientProgramHasNoWayOut) {
   if (!ari::AppRuntime::have_yaml())
@@ -937,6 +1027,22 @@ TEST(ServerBlockTest, LeaveGraceTakesWholeSeconds) {
     EXPECT_NE(why.find("leave_grace_s"), std::string::npos) << bad << ": " << why;
   }
   EXPECT_NE(ari::parse_server_block(map({{"leave_grace_s", seq({"1"})}}), b), "");
+}
+
+// entity_aoi_m: a number of metres, 0 or more; -1 when the block has none (ARIADNE_WORLDS.md
+// section 18.7: each viewer's area of interest for the world's entities).
+TEST(ServerBlockTest, EntityAoiTakesMetres) {
+  ari::ServerBlock b;
+  EXPECT_EQ(ari::parse_server_block(map({{"publish", scalar("cyprov")}}), b), "");
+  EXPECT_EQ(b.entity_aoi_m, -1.0) << "not given";
+  EXPECT_EQ(ari::parse_server_block(map({{"entity_aoi_m", scalar("120.5")}}), b), "");
+  EXPECT_EQ(b.entity_aoi_m, 120.5);
+  EXPECT_EQ(ari::parse_server_block(map({{"entity_aoi_m", scalar("0")}}), b), "");
+  EXPECT_EQ(b.entity_aoi_m, 0.0) << "0: every entity to every viewer";
+  for (const char *bad : {"-1", "far", "", "inf"}) {
+    const std::string why = ari::parse_server_block(map({{"entity_aoi_m", scalar(bad)}}), b);
+    EXPECT_NE(why.find("entity_aoi_m"), std::string::npos) << bad << ": " << why;
+  }
 }
 
 namespace {

@@ -5,7 +5,9 @@
 # in a process of its own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.12, SH17c): `ari run --backend
 # BACKEND` in a 160x40 tmux pane, its "Run sandboxed documents in their own process" setting on,
 # and a document from a file (not a catalog's, so it runs as file:<dir>) opened as an entry.
-#   1. The application works: its window draws, with what its on_tick:, run in its process, wrote.
+#   1. The application works: its window draws, with what its on_tick:, run in its process, wrote;
+#      and (SH17d-4b) `ari` shows a picture: its image:, decoded in its process, is on the screen in
+#      half-block cells.
 #   2. What its process prints leaves the screen intact: its stdout and stderr are the shell's log.
 #   3. A Ctrl-C closes the shell, and the shell closes the application's process.
 # Exits 77 (skipped) without tmux, without the backend in this ari, or without an ari-sandbox
@@ -36,21 +38,31 @@ cat >"$dir/boxed.ari" <<'EOF'
 meta: { name: Boxed, min_libcvc: "0.0.0" }
 on_tick: |
   (state-set "mark" "written-in-its-process")
+  (state-set "said" (str-concat "picture-" (state-get "pic")))
   (print "printed-by-its-process")
 root:
   - window: Boxed out of process
     children:
       - text: "mark"
         bind: mark
+      - text: "said"
+        bind: said
+      - image: pic
+        src: cvc://checker.png
+        size: [160, 96]
+        status: pic
 EOF
 printf '{"demos": []}\n' >"$dir/apps.json" # the shell's --catalog is required; none listed
 mkdir -p "$dir/cache"
 # ari's flags (--set among them) go before the document; what follows it is the shell's own
 # arguments. Its caches, its saved settings and its warnings (--log) in the test's own directory;
 # its stderr stays the terminal's, so step 2 sees anything that reaches the screen.
+# A sandboxed document reads no file:// URI (4.12): its picture is a cvc:// one, on the search path.
+media=$(cd "$(dirname "$0")/media" && pwd)
 tmux -L "$sock" -f /dev/null new-session -d -s ari -x 160 -y 40 \
-  "TERM=xterm-256color XDG_CACHE_HOME='$dir/cache' '$ari' run --no-saved-settings \
-     --backend $backend --component-path '$components' --log '$dir/ari.log' \
+  "TERM=xterm-256color XDG_CACHE_HOME='$dir/cache' CVC_ARIADNE_PATH='$media' '$ari' run \
+     --no-saved-settings --backend $backend --graphics color --component-path '$components' \
+     --log '$dir/ari.log' \
      --set shell.settings.processes.own=1 --set 'shell.apps.$as.uri=$dir/boxed.ari' \
      '$shell' --catalog '$dir/apps.json'; \
    echo ari-exited; sleep 30"
@@ -85,6 +97,10 @@ if command -v pgrep >/dev/null; then
   [ -n "$pid" ] || fail "no ari-sandbox process runs the application"
 fi
 echo "ari run --backend $backend: the sandboxed application works in its own process ${pid:+($pid)}"
+wait_for "picture-ready" || fail "its picture never came ready"
+blocks=$(screen | grep -o '[▀▄]' | wc -l)
+[ "$blocks" -ge 20 ] || fail "only $blocks half-block cells: its picture is not on the screen"
+echo "ari run --backend $backend: its picture, decoded in its process, shows ($blocks cells)"
 
 # 2. What its process printed is not on the screen.
 sleep 1

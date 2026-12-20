@@ -4699,3 +4699,68 @@ TEST(ProcessTableOom, AHandOverOfWaitersThatRunsOutLeavesThemWaiting) {
   if (failures == 0)
     GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
 }
+
+// --- S2c (F2) ---
+
+#include <cstddef>
+#include <cstdint>
+#include <cvc/state/state_exec/exec_group.h>
+#include <cvc/state/state_exec/exec_router.h>
+
+// R2a N-3: the publish at a run loop's end with the router turned off drops the pending counts
+// published while it was on (MS-11). Its swap's empty map allocates on MSVC; out of memory there,
+// the drop must not throw out of the run loop (publish_info's contract): the counts go, cleared
+// under the lock. Before, the bad_alloc left sync_run_steps. A build whose drop allocates nothing
+// (libstdc++'s empty map) or whose fault hook reaches nothing skips.
+TEST(PublishPendingF2, TheRouterOffDropNeverThrows) {
+  cvc::app app;
+  async_scheduler &g0 = app.exec_scheduler();
+  ASSERT_TRUE(g0.post_message("q.k", value_t(std::string("a"))));
+  ASSERT_TRUE(g0.post_message("q.k", value_t(std::string("b"))));
+  exec_group::options o;
+  o.name = "p";
+  o.app = &app;
+  o.channel_prefixes = {"p"};
+  auto p = std::make_unique<exec_group>(std::move(o)); // the router on
+  ASSERT_TRUE(app.exec_router().active());
+  g0.drain_ingress();
+  g0.sync_run_steps(0); // a run loop's end: published
+  ASSERT_EQ(g0.published_pending("q.k"), 2u);
+  p.reset(); // off
+  ASSERT_FALSE(app.exec_router().active());
+  g0.drain_ingress();
+
+  bool threw = false;
+  cvc_test::alloc_fault::arm(0); // every allocation fails
+  try {
+    g0.sync_run_steps(0);
+  } catch (const std::bad_alloc &) {
+    threw = true;
+  }
+  const std::size_t failed = cvc_test::alloc_fault::disarm();
+  EXPECT_FALSE(threw) << "the drop's bad_alloc left the run loop";
+  if (failed == 0 && !threw)
+    GTEST_SKIP() << "no allocation failed: the drop allocates nothing here, or the fault hook "
+                    "does not reach this build";
+  EXPECT_EQ(g0.published_pending("q.k"), 0u) << "kept with the router off";
+  EXPECT_EQ(g0.pending_message_count("q.k"), 2u);
+  g0.sync_run_steps(0); // and the next run loop is as any
+  EXPECT_EQ(g0.published_pending("q.k"), 0u);
+}
+
+// R2b N-4: ingress_stats' fields are appended (S2.md section 8), so a positional aggregate or a
+// structured binding of the older ones stays as it was: S2c's priority_refused, the newest, is
+// the last, and ingress_counters() fills it. Before, it sat between control_refused and
+// throw_dropped (a build of this test fails).
+static_assert(offsetof(async_scheduler::ingress_stats, priority_refused) + sizeof(std::uint64_t) ==
+                  sizeof(async_scheduler::ingress_stats),
+              "ingress_stats::priority_refused is not its last field");
+static_assert(offsetof(async_scheduler::ingress_stats, destroy_dropped) <
+                  offsetof(async_scheduler::ingress_stats, priority_refused),
+              "ingress_stats::priority_refused is not after destroy_dropped");
+TEST(IngressStatsF2, PriorityRefusedIsTheLastField) {
+  async_scheduler s;
+  const async_scheduler::ingress_stats c = s.ingress_counters();
+  EXPECT_EQ(c.priority_refused, 0u);
+  EXPECT_EQ(c.destroy_dropped, 0u);
+}

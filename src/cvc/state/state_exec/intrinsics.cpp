@@ -14,11 +14,13 @@
 #include <cvc/core/exception.h> // read_only_error, for state-set-typed
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h> // async calls' futures, for await/await-all
+#include <cvc/state/state_exec/async_scheduler.h> // ps: the caller's group, left out of its merge
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/detail/spawn_targets.h>
+#include <cvc/state/state_exec/exceptions.h> // class_named
 #include <cvc/state/state_exec/exec_router.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
@@ -280,6 +282,8 @@ state_ptr atomic_node(intrinsics_context *ctx, const std::string &path, chain_pi
 // (state-cas path expected new): #t when the value equalled `expected` and is now `new` (an equal
 // `new` succeeds without writing), else #f. An absent node matches only a nil (or "") expected, and
 // is made only then.
+// Like state-swap and state-incr, a changed node keeps a type the new value still fits
+// (atomic_value_type); otherwise it becomes text.
 value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 3, "state-cas");
   require_root(ctx, "state-cas");
@@ -289,17 +293,19 @@ value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> ar
   if (!read_node(ctx, path) && !expected.empty())
     return value_t(false);
   chain_pins pins(ctx->pin_scratch);
-  return value_t(atomic_node(ctx, path, pins)->compareAndSetValue(expected, desired));
+  return value_t(
+      atomic_node(ctx, path, pins)->compareAndSetValue(expected, desired, atomic_value_type));
 }
 
 // (state-swap path new): the value it replaced, nil when the node was absent or "".
+// The node keeps a type the new value still fits (atomic_value_type); otherwise it becomes text.
 value_t intrinsic_state_swap(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 2, "state-swap");
   require_root(ctx, "state-swap");
   const auto &path = as_string(args[0], "state-swap");
   const std::string desired = atomic_scalar(args[1], "state-swap");
   chain_pins pins(ctx->pin_scratch);
-  std::string old = atomic_node(ctx, path, pins)->exchangeValue(desired);
+  std::string old = atomic_node(ctx, path, pins)->exchangeValue(desired, atomic_value_type);
   return old.empty() ? nil_value() : value_t(std::move(old));
 }
 
@@ -307,7 +313,8 @@ value_t intrinsic_state_swap(intrinsics_context *ctx, std::span<const value_t> a
 // An absent or empty node counts as 0. The node's text is read as a DSL number token
 // (detail::read_number_text); anything else is a ValueError and the node is left as it was. An int
 // plus an int stays an int (an overflow is an ArithmeticError); otherwise the sum is a float,
-// stored in its shortest round-trip form.
+// stored in its shortest round-trip form. The node keeps a type the sum still fits
+// (atomic_value_type): an int counter stays an int, and one bumped by 0.5 becomes text.
 value_t intrinsic_state_incr(intrinsics_context *ctx, std::span<const value_t> args) {
   if (args.empty() || args.size() > 2)
     throw std::runtime_error("state-incr: expected 1 or 2 argument(s), got " +
@@ -323,7 +330,7 @@ value_t intrinsic_state_incr(intrinsics_context *ctx, std::span<const value_t> a
   }
   value_t result;
   chain_pins pins(ctx->pin_scratch);
-  atomic_node(ctx, path, pins)->updateValue([&](const std::string &old) {
+  const auto add = [&](const std::string &old) {
     value_t cur(int64_t(0));
     if (!old.empty()) {
       std::optional<value_t> number = detail::read_number_text(old);
@@ -344,7 +351,8 @@ value_t intrinsic_state_incr(intrinsics_context *ctx, std::span<const value_t> a
     const double sum = as_number(cur, "state-incr") + as_number(delta, "state-incr");
     result = value_t(sum);
     return format_number_shortest(sum);
-  });
+  };
+  atomic_node(ctx, path, pins)->updateValue(add, atomic_value_type);
   return result;
 }
 
@@ -418,6 +426,32 @@ value_t intrinsic_state_set_typed(intrinsics_context *ctx, std::span<const value
   }
 }
 
+// (state-ref path): the node's value as its type says it is (a bool, an int, a float, else its
+// text; state_inspect.h state_ref), nil when it is absent. What (ref seg ...) calls.
+value_t intrinsic_state_ref(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 1, "state-ref");
+  require_root(ctx, "state-ref");
+  return state_ref(pinned_root(ctx), as_string(args[0], "state-ref"));
+}
+
+// (state-put path value): writes `value` typed (state_inspect.h state_put_text: the node's type
+// when the value fits it, else the value's own) and returns it. What (<- "a.b" value) and
+// (<- (ref seg ...) value) call. A list or dict is a TypeError, a read-only node a
+// PermissionError, and neither writes.
+value_t intrinsic_state_put(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 2, "state-put");
+  require_root(ctx, "state-put");
+  auto &path = as_string(args[0], "state-put");
+  try {
+    state_put(pinned_root(ctx), path, args[1]);
+  } catch (const cvc::read_only_error &e) {
+    throw dsl_error("PermissionError", std::string("state-put: ") + e.what());
+  } catch (const std::invalid_argument &e) {
+    throw dsl_error("ValueError", "state-put: " + path + ": " + e.what());
+  }
+  return args[1];
+}
+
 value_t intrinsic_state_delete(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 1, "state-delete");
   require_root(ctx, "state-delete");
@@ -439,6 +473,26 @@ value_t intrinsic_state_delete(intrinsics_context *ctx, std::span<const value_t>
   return nil_value();
 }
 
+namespace {
+// state-data-get's lookup of the reader's classes (DI-1): the class a name means in the
+// environment of the frame that calls it, else (a call no frame makes) in the process's global
+// environment. Held weakly: the frame waiting on the copy holds its environment, and the process
+// its global one. The lookup runs in the job, in the reader's own steps.
+class_lookup reader_classes(intrinsics_context *ctx, exec_context *cx) {
+  environment_ptr env;
+  if (cx && cx->call_env)
+    env = *cx->call_env;
+  else if (ctx && ctx->proc)
+    env = ctx->proc->state.global_env;
+  if (!env)
+    return nullptr;
+  return [weak = std::weak_ptr<environment>(env)](const std::string &name) -> dict_ptr {
+    const environment_ptr at = weak.lock();
+    return at ? class_named(at, name) : nullptr;
+  };
+}
+} // namespace
+
 value_t intrinsic_state_data_get(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 1, "state-data-get");
   require_root(ctx, "state-data-get");
@@ -454,9 +508,11 @@ value_t intrinsic_state_data_get(intrinsics_context *ctx, call_args args) {
   // (state-data-get "k") yields (1 2 3) — WITHOUT aliasing the node's stored storage (a
   // returned list_ptr/dict_ptr would otherwise let a caller mutate persistent state in
   // place via append/set-nth, defeating the read-only contract). Genuine host data (any
-  // other C++ type parked on the node) still comes back as a data_object.
+  // other C++ type parked on the node) still comes back as a data_object. An object instance is
+  // rebuilt with the reader's own class of its name, or is a plain dict (DI-1..DI-6).
   if (auto *v = boost::any_cast<value_t>(&d))
-    return run_data_job(args.context(), make_copy_job(*v));
+    return run_data_job(args.context(),
+                        make_read_copy_job(*v, reader_classes(ctx, args.context())));
   // A RAW std::string blob on the data channel reads back as the DSL `bytes` type (opaque octets),
   // NOT an opaque data_object. That raw representation is what state-data-set stores for a `bytes`
   // value, what the `?data` URI channel writes (uri_state.cpp), and what the §13.9 HTTP cache parks
@@ -502,14 +558,15 @@ value_t intrinsic_state_data_set(intrinsics_context *ctx, call_args args) {
   }
   // Anything else is stored as an isolating copy (td 4.3, 5 item 2): a list changed after it was
   // stored no longer changes what state-data-get returns, and nothing that runs code or holds a
-  // process's state is stored, at any depth. A closure, native, generator, future, lock form, lock
-  // wait or object instance is refused ("state-data-set: cannot store a closure (nested in a
-  // list)"): a stored callable can outlive what it captures, and is an invocation channel around
-  // an allowlist. The copy is deep-data work charged to the writer, a slice per step on a host;
-  // the node is written once, when the whole copy is made, so a refusal leaves it as it was. The
-  // copy is the tree's and is never tracked by this thread's cycle registry.
+  // process's state is stored, at any depth. A closure, native, generator, future, lock form or
+  // lock wait is refused ("state-data-set: cannot store a closure (nested in a list)"): a stored
+  // callable can outlive what it captures, and is an invocation channel around an allowlist. An
+  // object instance is stored as its fields and its class's chain of names, never its methods
+  // (copy_mode::store, DI-3). The copy is deep-data work charged to the writer, a slice per step
+  // on a host; the node is written once, when the whole copy is made, so a refusal leaves it as it
+  // was. The copy is the tree's and is never tracked by this thread's cycle registry.
   return run_data_job(
-      args.context(), make_copy_job(args[1], copy_mode::isolate, "state-data-set"),
+      args.context(), make_copy_job(args[1], copy_mode::store, "state-data-set"),
       [roots = root_chain(ctx), path = path](value_t copy) {
         std::vector<state_ptr> stack;
         chain_pins pins(stack);
@@ -531,12 +588,15 @@ value_t intrinsic_state_data_set(intrinsics_context *ctx, call_args args) {
 namespace {
 
 // A writable transparent link routes a write to its target, as state-set's value() does: the
-// target, its chain added to `pins`.
+// target, its chain added to `pins`. A chain that passes a link a write may not go through is
+// refused, as value() refuses it (read_only_error, naming that link).
 state_ptr write_through_link(state_ptr node, std::vector<state_ptr> &pins) {
   if (node && node->isLink() && node->linkMode() == cvc::state::link_mode::transparent &&
       node->linkWritable()) {
     cvc::state::link_resolution lr = node->resolveLink();
     if (lr.kind == cvc::state::link_resolution_kind::resolved && lr.target_owned) {
+      if (!lr.read_only_hop.empty())
+        lr = node->resolveWriteLink(); // throws, unless the chain writes through by now
       for (state_ptr &p : lr.target_pins)
         pins.push_back(std::move(p));
       return std::move(lr.target_owned);
@@ -1381,23 +1441,67 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
   const std::string owner = acting_owner(ctx);
   std::vector<value_t> result;
   result.reserve(procs.size());
+  // One row's dict: the same keys for a local row and another group's.
+  const auto row = [](int pid, const std::string &name, process_status status, int priority,
+                      const std::string &uid, std::uint64_t steps, const std::string &scope,
+                      const std::string &row_owner) {
+    std::vector<std::pair<std::string, value_t>> entries;
+    entries.emplace_back("pid", value_t(static_cast<int64_t>(pid)));
+    entries.emplace_back("name", value_t(name));
+    entries.emplace_back("status", value_t(std::string(to_string(status))));
+    entries.emplace_back("priority", value_t(static_cast<int64_t>(priority)));
+    entries.emplace_back("uid", value_t(uid));
+    entries.emplace_back("steps", value_t(static_cast<int64_t>(steps)));
+    // Whose it is: its chroot relative to its owner's root (docs/roadmap/ARIADNE_SHELL.md 4.10).
+    entries.emplace_back("scope", value_t(scope));
+    // Its owner tag ("ari#<n>:<prefix>" for an Ariadne document's; "" unowned; SDK-9).
+    entries.emplace_back("owner", value_t(row_owner));
+    return make_dict(std::move(entries));
+  };
+  std::vector<int> listed;
   for (auto &pi : procs) {
     if (!owner.empty() && pi.owner != owner)
       continue;
-    // Each process → dict with key fields
-    std::vector<std::pair<std::string, value_t>> entries;
-    entries.emplace_back("pid", value_t(static_cast<int64_t>(pi.pid)));
-    entries.emplace_back("name", value_t(pi.name));
-    entries.emplace_back("status", value_t(std::string(to_string(pi.status))));
-    entries.emplace_back("priority", value_t(static_cast<int64_t>(pi.priority)));
-    entries.emplace_back("uid", value_t(pi.uid));
-    entries.emplace_back("steps", value_t(static_cast<int64_t>(pi.step_count)));
-    // Whose it is: its chroot relative to its owner's root (docs/roadmap/ARIADNE_SHELL.md 4.10).
-    entries.emplace_back("scope", value_t(pi.scope));
-    // Its owner tag ("ari#<n>:<prefix>" for an Ariadne document's; "" unowned; SDK-9).
-    entries.emplace_back("owner", value_t(pi.owner));
-    result.push_back(make_dict(std::move(entries)));
+    result.push_back(
+        row(pi.pid, pi.name, pi.status, pi.priority, pi.uid, pi.step_count, pi.scope, pi.owner));
+    listed.push_back(pi.pid);
   }
+  // S2c (S2-Q8): an owned caller's processes in other groups, and those moving into this one, as
+  // each last published them, after the local rows, in pid order (exec_router::owner_rows: one row
+  // per pid, mid-move too; a pid listed here is not repeated). An unowned caller's ps stays local
+  // (S2-Q7).
+  exec_router *const router = owner.empty() ? nullptr : ctx->sched->app_router();
+  if (!router)
+    return make_list(std::move(result));
+  std::sort(listed.begin(), listed.end());
+  const auto *here = dynamic_cast<const async_scheduler *>(&ctx->sched->resolved());
+  std::vector<published_process> merged = router->owner_rows(owner, here);
+  if (here && here->route_self()) {
+    // A process moving into this group: the directory places it here, this table has no row of it
+    // yet, and this group's arriving row has it (published_rows: pub_mu_ alone, then the
+    // directory's shard mutex alone; nothing posted). Read after owner_rows: a move whose source
+    // republished before owner_rows read it wrote this row first. A pid both list (the directory
+    // turned to here between the two reads) is listed once.
+    for (published_process &r : here->published_rows()) {
+      if (r.owner != owner || std::binary_search(listed.begin(), listed.end(), r.pid))
+        continue;
+      const std::optional<directory_entry> e = router->directory().find(r.pid);
+      if (e && e->group == here->route_self())
+        merged.push_back(std::move(r));
+    }
+    std::stable_sort(
+        merged.begin(), merged.end(),
+        [](const published_process &x, const published_process &y) { return x.pid < y.pid; });
+    merged.erase(std::unique(merged.begin(), merged.end(),
+                             [](const published_process &x, const published_process &y) {
+                               return x.pid == y.pid;
+                             }),
+                 merged.end());
+  }
+  for (const published_process &r : merged)
+    if (!std::binary_search(listed.begin(), listed.end(), r.pid))
+      result.push_back(
+          row(r.pid, r.name, r.status, r.base_priority, r.uid, r.steps, r.scope, r.owner));
   return make_list(std::move(result));
 }
 
@@ -1454,6 +1558,9 @@ value_t inspect_elsewhere(const intrinsics_context *ctx, int pid) {
   entries.emplace_back("scope", value_t(row->scope));
   entries.emplace_back("owner", value_t(row->owner));
   entries.emplace_back("steps", value_t(static_cast<int64_t>(row->steps)));
+  // S2c: local inspect's names for the row's counters (S2-Q9: they may lag up to 100 ms).
+  entries.emplace_back("elapsed_time", value_t(row->run_seconds));
+  entries.emplace_back("memory", value_t(static_cast<int64_t>(row->memory)));
   entries.emplace_back("parent_pid", value_t(static_cast<int64_t>(row->parent_pid)));
   entries.emplace_back("locks_held", value_t(static_cast<int64_t>(row->locks_held.size())));
   entries.emplace_back("effective_priority",
@@ -1909,6 +2016,8 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   reg("state-child-names", intrinsic_state_child_names);
   reg("state-info", intrinsic_state_info);
   reg("state-set-typed", intrinsic_state_set_typed);
+  reg("state-ref", intrinsic_state_ref);
+  reg("state-put", intrinsic_state_put);
   reg("state-delete", intrinsic_state_delete);
   reg("state-data-get", intrinsic_state_data_get);
   reg("state-data-set", intrinsic_state_data_set);

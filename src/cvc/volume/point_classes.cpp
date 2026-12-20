@@ -180,9 +180,37 @@ public:
   point_classes read(app &, const std::string &filename,
                      const point_class_read_params &) const override {
     const std::string who = "point classes '" + filename + "'";
+    return parse(who, read_text(who, fs::path(filename)));
+  }
+  bool can_read_from_memory() const override { return true; }
+  point_classes read_from_memory(app &, const std::string &bytes, const std::string &name,
+                                 const point_class_read_params &) const override {
+    return parse("point classes '" + name + "'", bytes);
+  }
+
+  void write(app &, const point_classes &pc, const std::string &filename) const override {
+    std::string out = "<!DOCTYPE pointclassdoc>\n<pointclassdoc>\n";
+    for (const point_class &c : pc.classes) {
+      out += " <pointclass name=\"" + xml_lite::escape(c.name) + "\" color=\"" +
+             color_name(c.color) + "\" variable=\"" + std::to_string(c.variable) +
+             "\" timestep=\"" + std::to_string(c.timestep) + "\" radius=\"" +
+             param_detail::format_double(c.radius) + "\">\n";
+      for (std::size_t i = 0; i < c.size(); ++i)
+        out += "  <point>" + std::to_string(c.points[3 * i]) + " " +
+               std::to_string(c.points[3 * i + 1]) + " " + std::to_string(c.points[3 * i + 2]) +
+               "</point>\n";
+      out += " </pointclass>\n";
+    }
+    out += "</pointclassdoc>\n";
+    write_text("point classes '" + filename + "'", fs::path(filename), out);
+  }
+
+private:
+  // The classes in `text`, a .vgr file's (`who` names it in errors).
+  static point_classes parse(const std::string &who, const std::string &text) {
     xml_lite::element doc;
     try {
-      doc = xml_lite::parse(read_text(who, fs::path(filename)));
+      doc = xml_lite::parse(text);
     } catch (const xml_lite::parse_error &e) {
       throw point_class_file_error(who + ": not XML (" + e.what() + ")");
     }
@@ -235,24 +263,6 @@ public:
     return pc;
   }
 
-  void write(app &, const point_classes &pc, const std::string &filename) const override {
-    std::string out = "<!DOCTYPE pointclassdoc>\n<pointclassdoc>\n";
-    for (const point_class &c : pc.classes) {
-      out += " <pointclass name=\"" + xml_lite::escape(c.name) + "\" color=\"" +
-             color_name(c.color) + "\" variable=\"" + std::to_string(c.variable) +
-             "\" timestep=\"" + std::to_string(c.timestep) + "\" radius=\"" +
-             param_detail::format_double(c.radius) + "\">\n";
-      for (std::size_t i = 0; i < c.size(); ++i)
-        out += "  <point>" + std::to_string(c.points[3 * i]) + " " +
-               std::to_string(c.points[3 * i + 1]) + " " + std::to_string(c.points[3 * i + 2]) +
-               "</point>\n";
-      out += " </pointclass>\n";
-    }
-    out += "</pointclassdoc>\n";
-    write_text("point classes '" + filename + "'", fs::path(filename), out);
-  }
-
-private:
   std::string _id = "vgr_point_classes : v1";
   std::vector<std::string> _ext{".vgr"};
 };
@@ -274,7 +284,19 @@ public:
   point_classes read(app &, const std::string &filename,
                      const point_class_read_params &p) const override {
     const std::string who = "point list '" + filename + "'";
-    const std::vector<std::string> t = tokens(read_text(who, fs::path(filename)));
+    return parse(who, read_text(who, fs::path(filename)), p);
+  }
+  bool can_read_from_memory() const override { return true; }
+  point_classes read_from_memory(app &, const std::string &bytes, const std::string &name,
+                                 const point_class_read_params &p) const override {
+    return parse("point list '" + name + "'", bytes, p);
+  }
+
+private:
+  // The classes in `text`, a .pts file's (`who` names it in errors).
+  static point_classes parse(const std::string &who, const std::string &text,
+                             const point_class_read_params &p) {
+    const std::vector<std::string> t = tokens(text);
     const bool grid = p.dims.size() == 3 && p.bbox.size() == 6;
     point_classes pc;
     std::size_t i = 0;
@@ -324,7 +346,6 @@ public:
     return pc;
   }
 
-private:
   std::string _id = "vgr_point_list : v1";
   std::vector<std::string> _ext{".pts"};
 };
@@ -499,6 +520,12 @@ point_classes point_class_file_io::read(app &, const std::string &filename,
   throw point_class_file_error(id() + ": can't read '" + filename + "'");
 }
 
+point_classes point_class_file_io::read_from_memory(app &, const std::string &,
+                                                    const std::string &name,
+                                                    const point_class_read_params &) const {
+  throw point_class_file_error(id() + ": can't read '" + name + "' from memory");
+}
+
 void point_class_file_io::write(app &, const point_classes &, const std::string &filename) const {
   throw point_class_file_error(id() + ": can't write '" + filename + "'");
 }
@@ -515,34 +542,59 @@ std::vector<std::string> point_class_write_extensions(app &ctx) {
   return extensions_where(ctx, &point_class_file_io::can_write);
 }
 
-point_classes read_point_classes(app &ctx, const std::string &filename,
-                                 const point_class_read_params &p) {
+namespace {
+
+// The classes in `filename` (a file, or with `bytes`, a file's bytes in memory), by the first of
+// the app's handlers for its extension that reads it and succeeds.
+point_classes read_classes(app &ctx, const std::string &filename, const std::string *bytes,
+                           const point_class_read_params &p) {
+  const std::string fn = bytes ? "read_point_classes_from_memory" : "read_point_classes";
   const std::vector<std::string> bad = params_validate(p);
   if (!bad.empty())
-    throw std::invalid_argument("read_point_classes: " + join(bad, "; "));
+    throw std::invalid_argument(fn + ": " + join(bad, "; "));
   const std::string ext = extension_of(filename);
   std::vector<std::string> errors;
   bool any = false;
   for (const auto &h : point_class_handlers(ctx).for_extension(ext)) {
-    if (!h->can_read())
+    if (!h->can_read() || (bytes && !h->can_read_from_memory()))
       continue;
     any = true;
     try {
-      point_classes pc = h->read(ctx, filename, p);
+      point_classes pc =
+          bytes ? h->read_from_memory(ctx, *bytes, filename, p) : h->read(ctx, filename, p);
       const std::vector<std::string> problems = point_class_problems(pc, p.dims);
       if (!problems.empty())
-        throw point_class_file_error("read_point_classes: '" + filename +
-                                     "': " + join(problems, "; "));
+        throw point_class_file_error(fn + ": '" + filename + "': " + join(problems, "; "));
       return pc;
     } catch (const std::exception &e) {
       errors.push_back(e.what());
     }
   }
   if (!any)
-    throw point_class_file_error("read_point_classes: '" + filename + "': no reader for '" + ext +
-                                 "' (this app reads " +
+    throw point_class_file_error(fn + ": '" + filename + "': no reader for '" + ext +
+                                 (bytes ? "' that reads from memory" : "'") + " (this app reads " +
                                  join(point_class_read_extensions(ctx), ", ") + ")");
   throw point_class_file_error(errors.size() == 1 ? errors.front() : join(errors, "; "));
+}
+
+} // namespace
+
+point_classes read_point_classes(app &ctx, const std::string &filename,
+                                 const point_class_read_params &p) {
+  return read_classes(ctx, filename, nullptr, p);
+}
+
+point_classes read_point_classes_from_memory(app &ctx, const std::string &bytes,
+                                             const std::string &name,
+                                             const point_class_read_params &p) {
+  return read_classes(ctx, name, &bytes, p);
+}
+
+bool can_read_point_classes_from_memory(app &ctx, const std::string &name) {
+  for (const auto &h : point_class_handlers(ctx).for_extension(extension_of(name)))
+    if (h->can_read() && h->can_read_from_memory())
+      return true;
+  return false;
 }
 
 void write_point_classes(app &ctx, const point_classes &pc, const std::string &filename) {

@@ -4,7 +4,10 @@
 //   - it follows a molecule on the state tree (no copy: it publishes the very pointer) and builds
 //     its view as a sliced job (busy, progress, the RealizedScene::pending_work probe), drawing
 //     1GRL as impostor spheres and sticks, then as a cartoon, then as tessellated spheres;
-//   - per-chain visibility, a new molecule at the key, a parameter that does not parse;
+//   - per-chain visibility, a new molecule at the key, a parameter that does not parse; 120 chains
+//     with names longer than one character (data/mmcif/long_chains.cif), each its own row, and
+//     hiding one row hides that chain alone; a row written on another thread, or whose key is
+//     taken out, is seen at the next tick; 2,000 chains tick idle without a build;
 //   - picking: a world ray meets the atom it should, through the node's transform, with its fields;
 //   - two apps in one process, each with its own node and molecule (T6);
 //   - drawn: impostor spheres depth-test as spheres (where two overlap, the nearer surface shows),
@@ -66,7 +69,7 @@ std::shared_ptr<const cvc::mol::molecule> grl() {
 }
 
 cvc::mol::atom atom_at(const std::string &element, double x, double y, double z, double r,
-                       char chain) {
+                       const std::string &chain) {
   cvc::mol::atom a;
   a.name = element;
   a.element = element;
@@ -291,8 +294,8 @@ int main() {
 
     // A new molecule at the key: two chains, and the node follows.
     cvc::mol::molecule two;
-    two.atoms.push_back(atom_at("O", 0.0, 0.0, 0.0, 3.0, 'A'));
-    two.atoms.push_back(atom_at("N", 10.0, 0.0, 0.0, 3.0, 'B'));
+    two.atoms.push_back(atom_at("O", 0.0, 0.0, 0.0, 3.0, "A"));
+    two.atoms.push_back(atom_at("N", 10.0, 0.0, 0.0, 3.0, "B"));
     cvc::state::instance(app)("mol.grl").data(
         boost::any(std::make_shared<const cvc::mol::molecule>(two)));
     check(lab.settle(), "the new molecule builds");
@@ -302,6 +305,92 @@ int main() {
     cvc::state::instance(app)("mol.grl").data(boost::any(m));
     check(lab.settle(), "and back");
     check(lab.get("chains") == "1", "one chain again", lab.get("chains"));
+    check(lab.get("chains.0.id").empty() && lab.get("chains.0.label") == "(none)",
+          "1GRL's chain is blank", lab.get("chains.0.label"));
+  }
+
+  // ── 120 long chains ────────────────────────────────────────────────────────────────────────
+  std::printf("== 120 chains named past one character ==\n");
+  {
+    const std::string f = kRepo + "/src/cvc/tests/data/mmcif/long_chains.cif";
+    std::ifstream in(f, std::ios::binary);
+    cvc::state::instance(app)("mol.long")
+        .data(boost::any(
+            std::make_shared<const cvc::mol::molecule>(cvc::mol::read_mmcif(in, {}, f))));
+    Lab lab(app, "m4", "{ source: { state: /mol.long }, style: spacefill, color_by: chain }");
+    check(lab.settle(), "the 120 chains build");
+    check(lab.get("info.atoms") == "360" && lab.get("info.drawn") == "360", "every atom drawn",
+          lab.get("info.drawn"));
+    check(lab.get("chains") == "120", "a row a chain", lab.get("chains"));
+    bool named = true;
+    for (int i = 0; i < 120; ++i) {
+      const std::string at = "chains." + std::to_string(i), want = "C" + std::to_string(i);
+      named = named && lab.get(at + ".id") == want && lab.get(at + ".label") == want &&
+              lab.get(at + ".atoms") == "3";
+    }
+    check(named, "each row its chain's whole name and its three atoms");
+    lab.set("chains.95.visible", "0");
+    lab.set("chains.100.visible", "0");
+    check(lab.settle(), "hiding two rows rebuilds");
+    check(lab.get("info.drawn") == "354", "their six atoms alone are hidden",
+          lab.get("info.drawn"));
+    bool apart = lab.node->view() != nullptr;
+    if (apart)
+      for (int a : lab.node->view()->sphere_atoms) {
+        const std::string &c = lab.node->molecule()->atoms[static_cast<std::size_t>(a)].chain;
+        apart = apart && c != "C95" && c != "C100";
+      }
+    check(apart, "and none of C95's or C100's is drawn");
+    // The same molecule again: the rows keep their visibility by name.
+    cvc::mol::molecule copy = *lab.node->molecule();
+    cvc::state::instance(app)("mol.long")
+        .data(boost::any(std::make_shared<const cvc::mol::molecule>(std::move(copy))));
+    check(lab.settle(), "a copy builds");
+    check(lab.get("chains.95.visible") == "0" && lab.get("chains.9.visible") == "1" &&
+              lab.get("info.drawn") == "354",
+          "its rows keep their visibility", lab.get("info.drawn"));
+    // A row written on another thread is seen at the next tick.
+    std::thread([&app, path = lab.base + ".chains.7.visible"] {
+      cvc::state::instance(app)(path).value("0");
+    }).join();
+    check(lab.settle(), "a row hidden from another thread rebuilds");
+    check(lab.get("info.drawn") == "351", "and C7's atoms go too", lab.get("info.drawn"));
+    // A row's key taken out: its chain is drawn again.
+    cvc::state::instance(app)(lab.base + ".chains.95").removeChild("visible");
+    check(lab.settle(), "a row whose key is taken out rebuilds");
+    check(lab.get("info.drawn") == "354", "and C95 is drawn again", lab.get("info.drawn"));
+  }
+
+  // ── 2,000 chains, idle ──────────────────────────────────────────────────────────────────────
+  std::printf("== 2,000 chains: idle ticks ==\n");
+  {
+    cvc::mol::molecule many;
+    for (int i = 0; i < 2000; ++i)
+      many.atoms.push_back(
+          atom_at("C", 3.0 * (i % 50), 3.0 * (i / 50), 0.0, 1.7, "K" + std::to_string(i)));
+    cvc::state::instance(app)("mol.many")
+        .data(boost::any(std::make_shared<const cvc::mol::molecule>(std::move(many))));
+    Lab lab(app, "m5", "{ source: { state: /mol.many }, style: spacefill }");
+    check(lab.settle(), "the 2,000 chains build");
+    check(lab.get("chains") == "2000", "a row a chain", lab.get("chains"));
+    for (int i = 0; i < 2000; i += 2)
+      lab.set("chains." + std::to_string(i) + ".visible", "0");
+    check(lab.settle(), "hiding every other row rebuilds");
+    check(lab.get("info.drawn") == "1000", "half the chains drawn", lab.get("info.drawn"));
+    // Nothing changed: a tick starts no build (the time a tick takes is printed, not checked).
+    const auto t0 = std::chrono::steady_clock::now();
+    bool idle = true;
+    for (int i = 0; i < 500; ++i) {
+      lab.tick();
+      idle = idle && !lab.settling();
+    }
+    const double us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+        500.0;
+    check(idle, "500 idle ticks start no build", std::to_string(us) + " us a tick");
+    lab.set("chains.1.visible", "0");
+    check(lab.settle(), "one more row hidden rebuilds");
+    check(lab.get("info.drawn") == "999", "and its atom goes", lab.get("info.drawn"));
   }
 
   // ── two apps ────────────────────────────────────────────────────────────────────────────────
@@ -310,7 +399,7 @@ int main() {
     cvc::app other;
     cvc::gl::ariadne::register_cvcgl_extensions(other);
     cvc::mol::molecule one;
-    one.atoms.push_back(atom_at("C", 0.0, 0.0, 0.0, 1.7, 'Z'));
+    one.atoms.push_back(atom_at("C", 0.0, 0.0, 0.0, 1.7, "Z"));
     cvc::state::instance(other)("mol.grl").data(
         boost::any(std::make_shared<const cvc::mol::molecule>(one)));
     Lab a(app, "m3", "{ source: { state: /mol.grl }, style: cartoon }");
@@ -334,8 +423,8 @@ int main() {
     // Two spheres seen from above: red (oxygen) at the origin, radius 3; blue (nitrogen) at
     // (2, 0, -1), radius 3. Along y = 0 the red surface is the higher until x ~ 2.4, then blue.
     cvc::mol::molecule pair;
-    pair.atoms.push_back(atom_at("O", 0.0, 0.0, 0.0, 3.0, 'A'));
-    pair.atoms.push_back(atom_at("N", 2.0, 0.0, -1.0, 3.0, 'A'));
+    pair.atoms.push_back(atom_at("O", 0.0, 0.0, 0.0, 3.0, "A"));
+    pair.atoms.push_back(atom_at("N", 2.0, 0.0, -1.0, 3.0, "A"));
     cvc::state::instance(app)("mol.pair")
         .data(boost::any(std::make_shared<const cvc::mol::molecule>(pair)));
     cvcgl_test::Frame frames[2];

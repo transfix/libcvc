@@ -578,26 +578,36 @@ def _lit(src):
     return '"' + src.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _ps_has(pid):
-    """DSL: 1 when the caller's own scheduler's (ps) lists the pid `pid` evaluates to, else 0."""
-    return (f'(begin (set seen 0) (for r (ps) (if (= (get-attr r "pid") {pid}) (set seen 1) nil)) '
-            "seen)")
+def _here_has(key):
+    """DSL: 1 when the caller's own scheduler holds a message on the `#` key `key`, else 0. A `#`
+    key is never routed (docs/STATE_EXEC_THREADED.md 4.6): its message stays in the scheduler that
+    sent it, so this tells whether the sender runs in the caller's scheduler. ((ps) can't: since
+    S2c it lists the caller's owner's processes in its other groups too.)"""
+    return f'(if (> (msg-pending "{key}") 0) 1 0)'
+
+
+def _ps_others(pid):
+    """DSL: the number of rows the caller's (ps) lists, other than the pid `pid` evaluates to."""
+    return (f'(begin (set n 0) (for r (ps) (if (= (get-attr r "pid") {pid}) nil (set n (+ n 1)))) '
+            "n)")
 
 
 def _y_parent(key, where=None):
     """A program that spawn-isolates one child with args (list <its pid> 21) and returns
-    "<same|diff>|<parent lists child>|<child's report>|<where>|<child pid>|<parent pid>". The child
-    reports its ready (its pid) on "<key>.ready", waits for "<key>.go", then sends "<pid> <it lists
-    its parent> go 42" on "<key>.out". `where`, a registered function, is called with the child's
-    pid once it is ready."""
-    child = (f'(begin (msg-send "{key}.ready" (str (self-pid))) '
+    "<same|diff>|<parent holds child's>|<child's report>|<where>|<child pid>|<parent pid>". The
+    parent first sends on the `#` key "<key>#p", the child on "<key>#c" (each kept by the
+    sender's scheduler: _here_has). The child reports its ready (its pid) on "<key>.ready", waits
+    for "<key>.go", then sends "<pid> <it holds the parent's> go 42" on "<key>.out". `where`, a
+    registered function, is called with the child's pid once it is ready."""
+    child = (f'(begin (msg-send "{key}#c" "c") (msg-send "{key}.ready" (str (self-pid))) '
              f'(set go (get-attr (msg-recv "{key}.go") "payload")) '
              f'(msg-send "{key}.out" (str-concat (str (self-pid)) " " '
-             f'(str {_ps_has("(nth args 0)")}) " " go " " (str (* 2 (nth args 1))))) "child")')
+             f'(str {_here_has(key + "#p")}) " " go " " (str (* 2 (nth args 1))))) "child")')
     w = f"({where} c)" if where else '""'
-    return (f"(begin (set me (self-pid)) (set c (spawn-isolated {_lit(child)} \"{key}c\" 0 "
+    return (f'(begin (set me (self-pid)) (msg-send "{key}#p" "p") '
+            f"(set c (spawn-isolated {_lit(child)} \"{key}c\" 0 "
             f'(list me 21))) (set ready (get-attr (msg-recv "{key}.ready") "payload")) '
-            f'(set w {w}) (set mine {_ps_has("c")}) (msg-send "{key}.go" "go") '
+            f'(set w {w}) (set mine {_here_has(key + "#c")}) (msg-send "{key}.go" "go") '
             f'(set out (get-attr (msg-recv "{key}.out") "payload")) '
             '(str-concat (if (= ready (str c)) "same" "diff") "|" (str mine) "|" out "|" w "|" '
             '(str c) "|" (str me)))')
@@ -605,9 +615,9 @@ def _y_parent(key, where=None):
 
 def _y_check(res, isolated, owner=None):
     """_y_parent's result: the child's pid is the one spawn-isolated returned and it got its args
-    and the go; isolated, neither scheduler's (ps) lists the other (the child ran in a spawn group),
-    else both do (it ran in the caller's); `owner`: the child's published row has that owner and the
-    parent as its parent."""
+    and the go; isolated, neither scheduler holds the other's `#` message (the child ran in a spawn
+    group), else both do (it ran in the caller's); `owner`: the child's published row has that
+    owner and the parent as its parent."""
     ready, mine, out, w, c, me = res.split("|")
     child, child_sees_parent, go, v = out.split(" ")
     assert ready == "same" and child == c and go == "go" and v == "42", res
@@ -629,11 +639,11 @@ def _y_where(pool, pid):
 
 def test_s3by_isolated_children_run_in_the_spawn_groups():
     # ExecPool(app, threads=t, size=1, spawn_groups=2), t 0 and 2: a program's spawn-isolated child
-    # runs in one of its pooled Exec's spawn groups, not in the Exec's own group (neither's (ps)
-    # lists the other; ExecPool.info has its row, owned by the Exec's tag, parented by the
-    # program), reports by message, and ExecPool.run returns the parent's result; run_all too. An
-    # ExecPool of two, each pooled Exec with its own set (2 x 2 groups), runs one such program on
-    # each in one run_all.
+    # runs in one of its pooled Exec's spawn groups, not in the Exec's own group (neither's
+    # scheduler holds the other's `#` message; ExecPool.info has its row, owned by the Exec's tag,
+    # parented by the program), reports by message, and ExecPool.run returns the parent's result;
+    # run_all too. An ExecPool of two, each pooled Exec with its own set (2 x 2 groups), runs one
+    # such program on each in one run_all.
     for threads in (0, 2):
         app = pycvc.make_app()
         pool = pycvc.ExecPool(app, threads=threads, size=1, spawn_groups=2, prefix="y1pool")
@@ -787,12 +797,14 @@ def test_s3by_ended_children_are_reaped():
     # a program whose 100 children each send a message and end, then a second run (whose round
     # pumps a child that had not quite ended), leaves none of them in the spawn groups: every one's
     # ExecPool.info is None (its directory entry goes with its reap), and a child placed afterwards
-    # finds only itself in its group's (ps). Kept, each would hold its env (the intrinsics and the
+    # finds only itself in (ps), with its parent left out (since S2c, (ps) lists the owner's
+    # processes in its other groups too: the parent, and any ended child not reaped). Kept, each
+    # would hold its env (the intrinsics and the
     # pool's functions), its context, a directory entry and a published row until close().
     child = _lit('(msg-send "y7.done" (str (self-pid)))')
     prog = (f'(begin (set acc "") (for i (range 100) (set acc (str-concat acc (str (spawn-isolated '
             f'{child})) " "))) (for i (range 100) (msg-recv "y7.done")) acc)')
-    reporter = _lit('(msg-send "y7.n" (str (length (ps))))')
+    reporter = _lit(f'(msg-send "y7.n" (str {_ps_others("(nth args 0)")}))')
     app = pycvc.make_app()
     pool = pycvc.ExecPool(app, threads=2, size=1, spawn_groups=2, prefix="y7pool")
     try:
@@ -801,7 +813,7 @@ def test_s3by_ended_children_are_reaped():
         assert pool.run("(+ 1 1)") == "2"
         kept = [p for p in pids if pool.info(p) is not None]
         assert not kept, f"{len(kept)} of the 100 ended children are still in the spawn groups"
-        assert pool.run(f'(begin (spawn-isolated {reporter}) '
+        assert pool.run(f'(begin (spawn-isolated {reporter} "rep" 0 (list (self-pid))) '
                         '(get-attr (msg-recv "y7.n") "payload"))') == "1"
     finally:
         pool.close()
@@ -1224,8 +1236,9 @@ def test_cm09_spawn_groups_in_continuous_mode():
     # Exec's tag and parented by the program, and reports by message, through run and run_all, on
     # one pooled Exec and on two. Busy children keep their parent alive past idle_timeout 0.2; a
     # child parked with nothing pending does not. Ended children are reaped: each one's
-    # ExecPool.info is None after the next batch, and a child placed then finds only itself in its
-    # group's (ps).
+    # ExecPool.info is None after the next batch, and a child placed then finds only itself in
+    # (ps), with its parent left out (since S2c, (ps) lists the owner's processes in its other
+    # groups too).
     busy = ('(begin (set t0 (now)) (set n 0) '
             "(while (< (- (now) t0) 1.0) (for i (range 200) (set n (+ n 1)))) "
             '(msg-send "cm09.done" (if (> n 0) "ok" "no")))')
@@ -1237,7 +1250,7 @@ def test_cm09_spawn_groups_in_continuous_mode():
     ender = _lit('(msg-send "cm09.e" (str (self-pid)))')
     many = (f'(begin (set acc "") (for i (range 100) (set acc (str-concat acc (str (spawn-isolated '
             f'{ender})) " "))) (for i (range 100) (msg-recv "cm09.e")) acc)')
-    reporter = _lit('(msg-send "cm09.n" (str (length (ps))))')
+    reporter = _lit(f'(msg-send "cm09.n" (str {_ps_others("(nth args 0)")}))')
     for threads in (0, 2):
         app = pycvc.make_app()
         pool = pycvc.ExecPool(app, threads=threads, size=1, spawn_groups=2, prefix="cm09pool",
@@ -1256,8 +1269,8 @@ def test_cm09_spawn_groups_in_continuous_mode():
             assert pool.run("(+ 1 1)") == "2"
             kept = [p for p in pids if pool.info(p) is not None]
             assert not kept, f"{len(kept)} of the 100 ended children are still in the spawn groups"
-            assert _ar06_call(pool.run, f'(begin (spawn-isolated {reporter}) '
-                              '(get-attr (msg-recv "cm09.n") "payload"))') == "1"
+            assert _ar06_call(pool.run, f'(begin (spawn-isolated {reporter} "rep" 0 '
+                              '(list (self-pid))) (get-attr (msg-recv "cm09.n") "payload"))') == "1"
         finally:
             pool.close()
         two = pycvc.ExecPool(app, threads=threads, size=2, spawn_groups=2, prefix="cm09two",

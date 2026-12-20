@@ -40,9 +40,10 @@
 #include <cstdlib>
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/image/image.h>
-#include <cvc/image/image_decode.h> // an untrusted model's embedded textures, from memory
+#include <cvc/image/image_decode.h> // embedded textures, from memory
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -142,10 +143,21 @@ struct embedded_texture_names {
 };
 
 // Decode an embedded, compressed texture blob (mHeight == 0: pcData is `mWidth`
-// bytes of e.g. PNG/JPEG). cvc's image reader only reads from a path, so spill
-// the blob to a temp file with the format-hint extension and read_image() it
-// with ctx's image handlers.
+// bytes of e.g. PNG/JPEG). What decode_image knows (PNG, JPEG, GIF, BMP, WebP) it
+// decodes from memory, RGBA u8 as the image handlers read a file, with no limits of
+// its own (a trusted model's). The rest (TGA, say) only ctx's image handlers read,
+// from a path: spill the blob to a temp file with the format-hint extension and
+// read_image() it.
 image decode_embedded_compressed(app &ctx, const aiTexture *tex) {
+  if (!sniff_image_format(tex->pcData, tex->mWidth).empty()) {
+    image_decode_limits trusted;
+    trusted.max_side = std::numeric_limits<int>::max();
+    trusted.max_pixels = std::numeric_limits<std::size_t>::max();
+    trusted.max_bytes = std::numeric_limits<std::size_t>::max();
+    image out = decode_image(tex->pcData, tex->mWidth, trusted);
+    if (!out.empty())
+      return out;
+  }
   std::string hint(tex->achFormatHint);
   std::string ext = hint.empty() ? std::string("bin") : hint;
   // Unique temp name: the app's counter (its threads) and random tag (other apps of this

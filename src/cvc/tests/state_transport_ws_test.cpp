@@ -260,6 +260,125 @@ TEST(StateTransportWsTest, StartStopBindsEphemeralPort) {
   t.stop();
 }
 
+// Whether this host can bind IPv6 loopback (a CI container may have IPv6 off).
+static bool have_ipv6_loopback() {
+  boost::asio::io_context io;
+  boost::asio::ip::tcp::acceptor a(io);
+  boost::system::error_code ec;
+  a.open(boost::asio::ip::tcp::v6(), ec);
+  if (!ec)
+    a.bind({boost::asio::ip::address_v6::loopback(), 0}, ec);
+  return !ec;
+}
+
+// "[::1]:0" binds IPv6 loopback (its brackets were once taken for part of the host), the native
+// client dials ws://[::1]:port, a write crosses, and stop() returns: it wakes its accept thread on
+// the bound family's loopback, where 127.0.0.1 would find nothing listening and hang.
+TEST(StateTransportWsTest, Ipv6LoopbackListenDialAndStop) {
+  if (!have_ipv6_loopback())
+    GTEST_SKIP() << "no IPv6 loopback";
+  cvc::app aA, aB;
+  cvc::state_transport_ws tA, tB;
+  ASSERT_NO_THROW(tA.start("[::1]:0", "A", "C"));
+  EXPECT_EQ(tA.listen_address().rfind("[::1]:", 0), 0u) << tA.listen_address();
+  cvc::state_cluster_shard sA(aA, "C", "A");
+  cvc::state_cluster_shard sB(aB, "C", "B");
+  sA.attach();
+  sB.attach();
+  tA.register_shard(&sA);
+  tB.register_shard(&sB);
+  ASSERT_TRUE(tB.connect_to_peer(ws(tA.listen_address()), std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(wait_connected(tA, tB, std::chrono::milliseconds(2000)));
+  cvc::state::instance(aA)("v6.k").value(std::string("v1"));
+  EXPECT_GT(tA.pump_all(), 0u);
+  tA.flush();
+  EXPECT_TRUE(wait_until([&] { return cvc::state::instance(aB)("v6.k").value() == "v1"; },
+                         std::chrono::milliseconds(3000)));
+  tB.stop();
+  const auto t0 = std::chrono::steady_clock::now();
+  tA.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
+
+  cvc::state_transport_ws bare; // the unbracketed form, as before
+  ASSERT_NO_THROW(bare.start("::1:0", "A", "C"));
+  bare.stop();
+}
+
+// A malformed listen address is refused, not bound somewhere else: an unclosed bracket, anything
+// but ":port" after one, a port that is not 0-65535. And the client refuses such a URL.
+TEST(StateTransportWsTest, AMalformedListenAddressThrows) {
+  for (const char *bad :
+       {"[::1:7702", "[::1]7702", "[::1]x:7702", "127.0.0.1:65536", "127.0.0.1:x", ":7702"}) {
+    cvc::state_transport_ws t;
+    EXPECT_THROW(t.start(bad, "A", "C"), std::runtime_error) << bad;
+    EXPECT_TRUE(t.listen_address().empty()) << bad;
+  }
+  cvc::state_transport_ws c;
+  EXPECT_FALSE(c.connect_to_peer("ws://[::1]x:7702/", std::chrono::milliseconds(300)));
+  EXPECT_FALSE(c.connect_to_peer("ws://127.0.0.1:70000/", std::chrono::milliseconds(300)));
+  c.stop();
+}
+
+// stop()'s wake goes to the first address that takes a connection: where one refuses (::1 on a
+// host with IPv6 turned off, or nothing listening there), the next is tried. A dual-stack "::"
+// is woken through 127.0.0.1 first, so it can't hang where ::1 is missing. Runs everywhere.
+TEST(StateTransportWsTest, TheWakeTriesEachAddressInTurn) {
+  boost::asio::io_context io;
+  boost::asio::ip::tcp::acceptor a(
+      io, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+  const unsigned short port = a.local_endpoint().port();
+  EXPECT_TRUE(cvc::state_transport_ws::wake_listener({"::1", "not an address", "127.0.0.1"}, port));
+  boost::asio::ip::tcp::socket woken(io);
+  a.accept(woken); // the wake arrived
+  EXPECT_FALSE(cvc::state_transport_ws::wake_listener({"::1", "not an address"}, port));
+  EXPECT_FALSE(cvc::state_transport_ws::wake_listener({}, port));
+}
+
+// "[::]:0" is both families on one port. The authenticate hook's peer for an IPv4 client is its
+// IPv4 address, not the dual-stack socket's ::ffff: form.
+TEST(StateTransportWsTest, ADualStackListenTakesBothFamilies) {
+  if (!have_ipv6_loopback())
+    GTEST_SKIP() << "no IPv6 loopback";
+  cvc::app aS;
+  cvc::state_transport_ws S;
+  std::mutex mu;
+  std::vector<std::string> peers;
+  S.set_authenticator([&](const cvc::state_credential &c, std::string &) -> std::string {
+    std::lock_guard<std::mutex> lk(mu);
+    peers.push_back(c.peer);
+    return c.bearer == "token-v4" ? "v4" : "v6";
+  });
+  ASSERT_NO_THROW(S.start("[::]:0", "S", "C"));
+  const std::string listen = S.listen_address();
+  ASSERT_EQ(listen.rfind("[::]:", 0), 0u) << listen;
+  const std::string port = listen.substr(listen.rfind(':') + 1);
+  cvc::state_cluster_shard sS(aS, "C", "S");
+  sS.attach();
+  S.register_shard(&sS);
+  cvc::state_transport_ws c4, c6;
+  c4.set_auth_config({"", "token-v4"});
+  c6.set_auth_config({"", "token-v6"});
+  ASSERT_TRUE(c4.connect_to_peer(ws("127.0.0.1:" + port), std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(c6.connect_to_peer(ws("[::1]:" + port), std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(wait_until(
+      [&] {
+        std::lock_guard<std::mutex> lk(mu);
+        return peers.size() == 2;
+      },
+      std::chrono::milliseconds(3000)));
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    std::sort(peers.begin(), peers.end());
+    EXPECT_EQ(peers[0].rfind("127.0.0.1:", 0), 0u) << peers[0];
+    EXPECT_EQ(peers[1].rfind("[::1]:", 0), 0u) << peers[1];
+  }
+  c4.stop();
+  c6.stop();
+  const auto t0 = std::chrono::steady_clock::now();
+  S.stop(); // woken through 127.0.0.1
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
+}
+
 TEST(StateTransportWsTest, ConnectFailsWhenPeerMissing) {
   cvc::state_transport_ws t;
   // A pure client needs no prior start(); dialing an unbound port must fail fast.

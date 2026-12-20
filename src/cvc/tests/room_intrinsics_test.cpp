@@ -772,7 +772,8 @@ TEST(RoomNet, ADeviceTagIsPerRoom) {
 }
 
 // write_link_devices tags a present participant from the accepted link that holds its pid and
-// proved its device key, and from no other.
+// proved its device key, and from no other, and publishes the key it proved beside the tag
+// (device.key, for the participants' end-to-end streams).
 TEST(RoomNet, LinkDevicesTagOnlyVerifiedHolders) {
   const auto link = [](const std::string &pid, bool verified) {
     cvc::state_link_report r;
@@ -782,6 +783,8 @@ TEST(RoomNet, LinkDevicesTagOnlyVerifiedHolders) {
     r.accepted = true;
     r.holds_id = true;
     r.device_verified = verified;
+    if (verified)
+      r.remote_device_key = std::string(32, static_cast<char>(pid[0] + 1));
     return r;
   };
   std::vector<cvc::state_link_report> links = {link("alice", true), link("bob", false),
@@ -795,6 +798,15 @@ TEST(RoomNet, LinkDevicesTagOnlyVerifiedHolders) {
   EXPECT_EQ(conf::read_participant_device(app, "standup", "bob"), "") << "unverified";
   EXPECT_EQ(conf::read_participant_device(app, "standup", "carol"), "") << "not its holder";
   EXPECT_EQ(conf::read_participant_device(app, "standup", "dave"), "") << "not accepted";
+  EXPECT_EQ(conf::read_participant_device_key(app, "standup", "alice"), std::string(32, 'b'));
+  EXPECT_EQ(cvc::state::instance(app)("conf.rooms.standup.participants.alice.device.key").value(),
+            "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=")
+      << "in base64";
+  EXPECT_EQ(conf::read_participant_device_key(app, "standup", "bob"), "") << "unverified";
+  EXPECT_EQ(conf::read_participant_device_key(app, "standup", "carol"), "") << "not its holder";
+  EXPECT_EQ(conf::read_participant_device(app, "standup", "alice"),
+            conf::room_device_tag("standup", links[0].remote_device_id))
+      << "the tag stays the device node's own value";
 
   cvc::app absent;
   conf::write_link_devices(absent, "standup", links, {"bob"});
@@ -805,6 +817,7 @@ TEST(RoomNet, LinkDevicesTagOnlyVerifiedHolders) {
   taken[0].remote_device_id = std::string(32, 'z');
   conf::write_link_devices(app, "standup", taken, {"alice"});
   EXPECT_EQ(conf::read_participant_device(app, "standup", "alice"), "") << "taken over";
+  EXPECT_EQ(conf::read_participant_device_key(app, "standup", "alice"), "") << "its key too";
   conf::write_link_devices(app, "standup", links, {"alice"});
   EXPECT_EQ(conf::read_participant_device(app, "standup", "alice"),
             conf::room_device_tag("standup", links[0].remote_device_id))

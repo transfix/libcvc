@@ -254,6 +254,7 @@ void arms_run::init(std::vector<arm> arms, arms_options o) {
   h.meta = opt_.meta;
   h.agent_columns = agent_columns();
   h.arm_columns = arm_columns();
+  h.pair_columns = opt_.pair_columns;
   std::vector<float> pos(static_cast<std::size_t>(2) * n), head(n), goals(2 * n);
   worlds_[0]->snapshot(pos.data(), head.data(), nullptr, nullptr, nullptr);
   worlds_[0]->goals_world(goals.data());
@@ -291,7 +292,8 @@ void arms_run::init(std::vector<arm> arms, arms_options o) {
 
 void arms_run::begin_stats() {
   for (std::size_t a = 0; a < worlds_.size(); ++a)
-    worlds_[a]->begin_nav_stats(opt_.stats, {}, opt_.scene, opt_.seed, log_->header().arms[a].name);
+    worlds_[a]->begin_nav_stats(opt_.stats, {}, opt_.scene, static_cast<unsigned>(opt_.seed),
+                                log_->header().arms[a].name);
   for (arm_state &s : st_) {
     s.clear_min = std::numeric_limits<double>::infinity();
     s.clear_sum = s.ms_sum = 0.0;
@@ -406,10 +408,30 @@ void arms_run::end_tick() {
     arm_values.insert(arm_values.end(), st_[a].arm_values.begin(), st_[a].arm_values.end());
   }
   ++tick_;
-  log_->add_tick(static_cast<double>(tick_) * dt(), agent_values, arm_values);
+  log_->add_tick(static_cast<double>(tick_) * dt(), agent_values, arm_values, pair_);
+  pair_.clear();
   for (arm_state &s : st_)
     s.recorded = false;
   stream(log_->tick_json(log_->ticks() - 1));
+}
+
+void arms_run::set_pair(std::vector<double> values) {
+  if (finished_)
+    throw std::logic_error(std::string(kWho) + "the run is finished");
+  const std::size_t n = static_cast<std::size_t>(agents());
+  const std::size_t want = st_.size() * n * n * log_->pair_columns().size();
+  if (want == 0 || values.size() != want)
+    throw std::invalid_argument(std::string(kWho) + "set_pair: a value per arm, ordered pair of " +
+                                "agents and pair column (" + std::to_string(want) + "), not " +
+                                std::to_string(values.size()));
+  pair_ = std::move(values);
+}
+
+void arms_run::add_event(run_log_event e) {
+  if (finished_)
+    throw std::logic_error(std::string(kWho) + "the run is finished");
+  log_->add_event(std::move(e));
+  stream(log_->event_json(log_->events().size() - 1));
 }
 
 void arms_run::retarget(const float *goals_world, int n) {

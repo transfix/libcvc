@@ -505,6 +505,7 @@ struct state_transport_pipe::impl {
   control_fn on_control;
   refused_fn on_refused;
   snapshot_source snap_source;
+  chunk_source chunk_src;
   state_cluster_shard *shard = nullptr;
   std::shared_ptr<state_inbound_gate> gate;
   bool bound = false; // the peer holds its node id at the gate
@@ -893,9 +894,11 @@ bool state_transport_pipe::handle(std::string_view body) {
   }
   case pb::Frame::kChunkRequest: {
     state_cluster_shard *shard = nullptr;
+    chunk_source source;
     {
       std::lock_guard<std::mutex> l(_m->mu);
       shard = _m->shard;
+      source = _m->chunk_src;
     }
     pb::Frame frame;
     pb::ChunkResponse *rsp = frame.mutable_chunk_response();
@@ -903,8 +906,9 @@ bool state_transport_pipe::handle(std::string_view body) {
     rsp->set_request_id(f.request_id);
     std::vector<unsigned char> bytes;
     state_blob_store *store = shard ? shard->blob_store() : nullptr;
-    if (store && !f.digest.empty() && store->get(f.digest, bytes) &&
-        bytes.size() + 256 <= kFrameMax) {
+    const bool have = !f.digest.empty() && ((source && source(f.digest, bytes)) ||
+                                            (store && store->get(f.digest, bytes)));
+    if (have && bytes.size() + 256 <= kFrameMax) {
       rsp->set_found(true);
       rsp->set_data(std::string(bytes.begin(), bytes.end()));
     }
@@ -1014,6 +1018,11 @@ void state_transport_pipe::set_on_refused(refused_fn fn) {
 void state_transport_pipe::set_snapshot_source(snapshot_source fn) {
   std::lock_guard<std::mutex> l(_m->mu);
   _m->snap_source = std::move(fn);
+}
+
+void state_transport_pipe::set_chunk_source(chunk_source fn) {
+  std::lock_guard<std::mutex> l(_m->mu);
+  _m->chunk_src = std::move(fn);
 }
 
 void state_transport_pipe::register_shard(state_cluster_shard *shard) {

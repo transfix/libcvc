@@ -202,6 +202,29 @@ training_history read_training_history(const std::string &path, int run) {
     const std::string kind = rec.get("kind") ? str_member(rec, "kind") : "record";
     if (kind == "header") {
       h.schema = str_member(rec, "schema");
+      h.header = rec.dump();
+      h.family = str_member(rec, "family");
+      h.split = str_member(rec, "split");
+      h.role = str_member(rec, "role");
+      if (const tj::value *w = rec.get("worlds"); w && w->is_array()) {
+        for (const tj::value &id : w->a)
+          if (id.is_string())
+            h.worlds.push_back(id.s);
+      } else if (w && w->is_object()) {
+        // GRL-SNAM's form: {"split": ..., "family": ..., "train": {"role", "ids", ...}, ...}
+        if (h.split.empty())
+          h.split = str_member(*w, "split");
+        if (h.family.empty())
+          h.family = str_member(*w, "family");
+        if (const tj::value *train = w->get("train"); train && train->is_object()) {
+          if (h.role.empty())
+            h.role = str_member(*train, "role");
+          if (const tj::value *ids = train->get("ids"); ids && ids->is_array())
+            for (const tj::value &id : ids->a)
+              if (id.is_string())
+                h.worlds.push_back(id.s);
+        }
+      }
       continue;
     }
     std::string axis = "step";
@@ -412,8 +435,12 @@ scrub_scenario grid_scenario(const world_grid &g, int agents, std::uint64_t seed
   cvc::trace_json::append_string(meta, world);
   meta += ",\"agents\":" + std::to_string(agents) +
           ",\"cell_m\":" + cvc::trace_json::number(g.cell()) + "}";
-  return make_scenario(c, g.occupancy, start, goal, seed, "nav-lab:" + world, meta, ticks,
-                       world + ", " + agents_text(agents) + ", seed " + std::to_string(seed));
+  // a world's id names it as it is (its run logs then name the world by it), a label as nav-lab's
+  const bool id = is_world_id(world);
+  return make_scenario(c, g.occupancy, start, goal, seed, id ? world : "nav-lab:" + world, meta,
+                       ticks,
+                       (id ? world.substr(0, 12) : world) + ", " + agents_text(agents) + ", seed " +
+                           std::to_string(seed));
 }
 
 scrub_scenario scenario_from_trace(const std::string &trace_path, long ticks) {
@@ -492,10 +519,17 @@ run_log deploy_checkpoint(const scrub_scenario &s, const std::string &blob, cons
   a.sha256 = blob.empty() ? std::string() : file_sha256(blob);
   a.meta = meta;
   arms_options o;
-  o.seed = static_cast<unsigned>(s.world.seed);
+  o.seed = s.world.seed;
   o.scene = s.name;
   o.plant = on.driving.empty() ? std::string(kScrubKinematic) : on.driving;
-  std::string wj = "{\"world_id\":";
+  // the world by its id when the scenario's is one (WORLD_IDENTITY.md), else by the host's name
+  std::string wj = "{";
+  if (is_world_id(s.world.world_id)) {
+    wj += "\"id\":";
+    tj::append_string(wj, s.world.world_id);
+    wj += ',';
+  }
+  wj += "\"world_id\":";
   tj::append_string(wj, s.world.world_id);
   wj += ",\"scenario\":";
   tj::append_string(wj, s.name);

@@ -1583,3 +1583,49 @@ TEST_F(CvcrawGeometryTest, ReadErrors) {
   // unknown geometry extension
   EXPECT_THROW(read_geometry(ctx, path("mesh.unknowngeo")), cvc::exception);
 }
+
+// From memory (a sandbox process may open no file: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d):
+// OFF and cvc-raw read a file's bytes as they read the file, its extension saying what a line
+// holds, and a bad one is refused by its name.
+TEST_F(CvcrawGeometryTest, OffAndCvcRawReadFromMemoryAsFromTheFile) {
+  const auto same = [](const geometry &a, const geometry &b) {
+    EXPECT_EQ(a.points(), b.points());
+    EXPECT_EQ(a.boundary(), b.boundary());
+    EXPECT_EQ(a.normals(), b.normals());
+    EXPECT_EQ(a.colors(), b.colors());
+    EXPECT_EQ(a.lines(), b.lines());
+    EXPECT_EQ(a.tris(), b.tris());
+    EXPECT_EQ(a.quads(), b.quads());
+    EXPECT_EQ(a.tets(), b.tets());
+  };
+  const std::vector<std::pair<std::string, std::string>> files = {
+      {"tri.off", "OFF\n4 2 0\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n3 0 1 2\n4 0 1 2 3\n"},
+      {"coloured.off",
+       "COFF\r\n3 1 0\r\n0 0 0 1 0 0\r\n1 0 0 0 1 0 1\r\n0 1 0 0 0 1\r\n3 0 1 2\r\n"},
+      {"tris.raw", "4 2\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n0 1 2\n0 2 3\n"},
+      {"tet.raw", "4 1\n0 0 0 1\n1 0 0 1\n0 1 0 1\n0 0 1 1\n0 1 2 3\n"},
+      {"norms.rawn", "3 1\n0 0 0 0 0 1\n1 0 0 0 0 1\n0 1 0 0 0 1\n0 1 2\n"},
+      {"cols.rawc", "3 1\n0 0 0 1 0 0\n1 0 0 0 1 0\n0 1 0 0 0 1\n0 1 2\n"},
+      {"both.rawnc", "3 1\n0 0 0 0 0 1 1 0 0\n1 0 0 0 0 1 0 1 0\n0 1 0 0 0 1 0 0 1\n0 1 2\n"},
+  };
+  for (const auto &[name, text] : files) {
+    SCOPED_TRACE(name);
+    const std::string p = path(name);
+    std::ofstream(p, std::ios::binary) << text;
+    const geometry from_file = read_geometry(ctx, p);
+    std::filesystem::remove(p); // the memory read has no file to open
+    ASSERT_TRUE(can_read_geometry_from_memory(ctx, p));
+    const geometry from_memory = read_geometry_from_memory(ctx, text.data(), text.size(), p);
+    same(from_file, from_memory);
+  }
+  EXPECT_FALSE(can_read_geometry_from_memory(ctx, "a.bunny")); // a path reader only
+  EXPECT_FALSE(can_read_geometry_from_memory(ctx, "a.unknowngeo"));
+  try {
+    const std::string bad = "1 0\nx y z\n";
+    read_geometry_from_memory(ctx, bad.data(), bad.size(), "nan.raw");
+    ADD_FAILURE() << "read";
+  } catch (const cvc::exception &e) {
+    EXPECT_NE(std::string(e.what()).find("nan.raw"), std::string::npos) << e.what();
+  }
+  EXPECT_THROW(read_geometry_from_memory(ctx, "", 0, "mesh.unknowngeo"), cvc::exception);
+}

@@ -10,16 +10,24 @@
 //   - a picture (red left half, green right half) in each fit: fill, contain (the colour around
 //     it), cover (the middle), tile (at its own size, repeated), center (its own size);
 //   - a video's newest frame, from a player registered on the app;
+//   - a picture by URI, as the Settings page leaves one: a file URI as a browser writes it, and a
+//     link on the host's network; and a video from a file's path, its player reading the file;
 //   - back to `scene`, the main view draws again;
 //   - a window still draws over the main window.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
 #include "../../cvc/tests/temp_path.h"
+#include "local_http_server.h"
 #include "streaming_test_util.h"
 
+#include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cvc/ariadne/main_window.h>
+#include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h>
+#include <cvc/ariadne/net_host.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/ImGuiOverlay.h>
@@ -31,8 +39,11 @@
 #include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vtkRenderer.h>
 
 namespace fs = std::filesystem;
@@ -72,7 +83,7 @@ const unsigned char *px(const cvcgl_test::Frame &f, int x, int ydown) {
   return f.at(x, f.h - 1 - ydown);
 }
 
-bool near(const unsigned char *p, int r, int g, int b, int tol = 14) {
+bool near_rgb(const unsigned char *p, int r, int g, int b, int tol = 14) {
   return std::abs(p[0] - r) <= tol && std::abs(p[1] - g) <= tol && std::abs(p[2] - b) <= tol;
 }
 
@@ -123,6 +134,81 @@ private:
   ari::media::PlayerState state_ = ari::media::PlayerState::Ready;
 };
 
+// A player that reads its source as cvcMedia's FFmpeg player does (fetch_bytes, as the widget's
+// principal), and shows one orange frame once the bytes are `want`; otherwise it fails.
+class FetchingPlayer : public ari::media::Player {
+public:
+  FetchingPlayer(ari::media::PlayerSource src, std::string want)
+      : src_(std::move(src)), want_(std::move(want)) {}
+  void play() override {
+    if (!failed())
+      state_ = ari::media::PlayerState::Playing;
+  }
+  void pause() override {
+    if (!failed())
+      state_ = ari::media::PlayerState::Paused;
+  }
+  void seek(double) override {}
+  void set_muted(bool) override {}
+  ari::media::PlayerState state() const override {
+    return failed() ? ari::media::PlayerState::Failed : state_;
+  }
+  double position() const override { return 0.0; }
+  double duration() const override { return 10.0; }
+  std::string error() const override { return error_; }
+  bool frame(cvc::image &out, long &gen) override {
+    if (failed() || gen >= 1)
+      return false;
+    out = cvc::image(32, 16, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+    unsigned char *d = out.data();
+    for (int i = 0; i < 32 * 16; ++i) {
+      d[4 * i] = 240;
+      d[4 * i + 1] = 140;
+      d[4 * i + 2] = 20;
+      d[4 * i + 3] = 255;
+    }
+    gen = 1;
+    return true;
+  }
+
+private:
+  bool failed() const {
+    if (!fetched_) {
+      fetched_ = true;
+      const ari::media::FetchResult r = ari::media::fetch_bytes(
+          *src_.app, src_.uri, src_.auth, src_.base, src_.scope, src_.user_link);
+      if (!r.ok || r.bytes != want_)
+        error_ = r.ok ? "not the video's bytes" : r.error;
+    }
+    return !error_.empty();
+  }
+  ari::media::PlayerSource src_;
+  std::string want_;
+  mutable bool fetched_ = false;
+  mutable std::string error_;
+  ari::media::PlayerState state_ = ari::media::PlayerState::Ready;
+};
+
+// A file URI as a browser or a file manager writes one: file:/// and the path with forward
+// slashes (file:///C:/Users/... on Windows), a space and other bytes percent-encoded.
+std::string file_uri(const fs::path &p) {
+  std::string path = p.generic_string();
+  if (path.empty() || path.front() != '/')
+    path.insert(path.begin(), '/');
+  std::string out = "file://";
+  constexpr char hex[] = "0123456789ABCDEF";
+  for (unsigned char c : path) {
+    if (std::isalnum(c) || std::strchr("/:-._~", c) != nullptr)
+      out += static_cast<char>(c);
+    else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
+
 // An offscreen host, as the other Ariadne view tests make one.
 struct Host {
   cvc::app app;
@@ -170,7 +256,21 @@ int main() {
   }
   ari::media::register_player_factory(
       h.app, [](const ari::media::PlayerSource &) { return std::make_unique<BluePlayer>(); });
+  // A picture on the host's network: a link the main window's Settings page may be given.
+  std::string wall_png;
+  cvc_test::LocalHttpServer srv(
+      [&](const cvc_test::LocalHttpServer::Request &req) -> cvc_test::LocalHttpServer::Reply {
+        if (req.target == "/wall.png")
+          return {200, {"Content-Type: image/png"}, wall_png};
+        return {404, {}, "missing"};
+      });
   cvc::gl::ariadne::AriRuntime rt(*h.view, *h.cam, *h.ui);
+  {
+    cvc::ariadne::NetHostConfig net;
+    net.enabled = true;
+    net.allow = {srv.origin()};
+    check(rt.enable_net(net).empty(), "the network is on, to the test's server");
+  }
   for (const std::string &w : rt.load(doc.string()))
     check(false, "the document loads without warnings", w);
   cvc::state &tree = cvc::state::instance(h.app);
@@ -198,14 +298,14 @@ int main() {
   set("show", "color");
   set("color", "0.2,0.6,0.3");
   f = frames(3);
-  check(near(px(f, cx, cy), 51, 153, 77), "color: the middle is the colour",
+  check(near_rgb(px(f, cx, cy), 51, 153, 77), "color: the middle is the colour",
         rgb_text(px(f, cx, cy)));
-  check(near(px(f, kWidth - 3, kHeight - 3), 51, 153, 77), "color: and a corner",
+  check(near_rgb(px(f, kWidth - 3, kHeight - 3), 51, 153, 77), "color: and a corner",
         rgb_text(px(f, kWidth - 3, kHeight - 3)));
   check(red_pixels(f) == 0, "color: the box is nowhere", std::to_string(red_pixels(f)));
   check(h.view->renderer()->GetDraw() == 0, "color: the main view's renderer does not draw");
   check(!h.cam->pointerEnabled(), "color: the camera takes no pointer");
-  check(!near(px(f, 60, 90), 51, 153, 77, 4), "a window draws over the main window",
+  check(!near_rgb(px(f, 60, 90), 51, 153, 77, 4), "a window draws over the main window",
         rgb_text(px(f, 60, 90)));
 
   // A gradient, red to blue. Each sample is the blend at the place it falls on CSS's gradient line
@@ -216,7 +316,7 @@ int main() {
   const auto blend_at = [&](const cvcgl_test::Frame &fr, float angle, int x, int y) {
     const float t = ari::gradient_param(angle, kWidth, kHeight, x + 0.5f, y + 0.5f);
     const int r = static_cast<int>(255.0f * (1.0f - t) + 0.5f), b = 255 - r;
-    return near(px(fr, x, y), r, 0, b, 6);
+    return near_rgb(px(fr, x, y), r, 0, b, 6);
   };
   const auto gradient_ok = [&](const cvcgl_test::Frame &fr, float angle, std::string &where) {
     for (const auto &[x, y] : {std::pair<int, int>{1, 30},
@@ -235,19 +335,19 @@ int main() {
   std::string where;
   set("gradient.angle", "90");
   f = frames(2);
-  check(near(px(f, 1, cy), 255, 0, 0) && near(px(f, kWidth - 2, cy), 0, 0, 255),
+  check(near_rgb(px(f, 1, cy), 255, 0, 0) && near_rgb(px(f, kWidth - 2, cy), 0, 0, 255),
         "gradient 90: red at the left, blue at the right",
         rgb_text(px(f, 1, cy)) + " / " + rgb_text(px(f, kWidth - 2, cy)));
   check(gradient_ok(f, 90.0f, where), "gradient 90: each pixel its place's blend", where);
   set("gradient.angle", "0");
   f = frames(2);
-  check(near(px(f, cx, kHeight - 2), 255, 0, 0), "gradient 0: red at the bottom",
+  check(near_rgb(px(f, cx, kHeight - 2), 255, 0, 0), "gradient 0: red at the bottom",
         rgb_text(px(f, cx, kHeight - 2)));
   check(gradient_ok(f, 0.0f, where), "gradient 0: each pixel its place's blend", where);
   set("gradient.angle", "135");
   f = frames(2);
-  check(near(px(f, kWidth - 2, kHeight - 2), 0, 0, 255), "gradient 135: blue at the bottom right",
-        rgb_text(px(f, kWidth - 2, kHeight - 2)));
+  check(near_rgb(px(f, kWidth - 2, kHeight - 2), 0, 0, 255),
+        "gradient 135: blue at the bottom right", rgb_text(px(f, kWidth - 2, kHeight - 2)));
   check(gradient_ok(f, 135.0f, where), "gradient 135: each pixel its place's blend", where);
 
   // A picture: 64 x 32, its left half red and its right half green, published by name.
@@ -266,7 +366,7 @@ int main() {
   }
   const int red[3] = {230, 30, 30}, green[3] = {30, 200, 30}, colour[3] = {51, 153, 77};
   const auto is = [&](const cvcgl_test::Frame &fr, int x, int y, const int c[3]) {
-    return near(px(fr, x, y), c[0], c[1], c[2], 24);
+    return near_rgb(px(fr, x, y), c[0], c[1], c[2], 24);
   };
   set("show", "image");
   set("image.src", "wall");
@@ -301,14 +401,78 @@ int main() {
         rgb_text(px(f, 460, cy)) + " / " + rgb_text(px(f, 500, cy)));
   check(is(f, 400, cy, colour) && is(f, cx, 330, colour), "image center: the colour around it");
 
+  // A picture by URI, as the Settings page leaves one (Joe, 2026-12-08: neither showed): a file URI
+  // as a browser writes it, of a file in a folder with a space in its name, then a link. Each loads
+  // through the picture cache on its own thread, so frames until it is in.
+  const auto frames_until = [&](const std::function<bool(const cvcgl_test::Frame &)> &pred) {
+    cvcgl_test::Frame fr = frames(1);
+    for (int i = 0; i < 300 && !pred(fr); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      fr = frames(1);
+    }
+    return fr;
+  };
+  {
+    const fs::path pics = dir / "My Pictures";
+    fs::create_directories(pics);
+    cvc::image img(64, 32, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+    unsigned char *d = img.data();
+    for (int i = 0; i < 64 * 32; ++i) {
+      const bool left = (i % 64) < 32;
+      d[4 * i] = left ? 230 : 30;
+      d[4 * i + 1] = left ? 30 : 200;
+      d[4 * i + 2] = left ? 30 : 30;
+      d[4 * i + 3] = 255;
+    }
+    cvc::write_image(h.app, img, (pics / "wall.png").string(), 95);
+    std::ifstream in(pics / "wall.png", std::ios::binary);
+    wall_png.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  const auto halves = [&](const cvcgl_test::Frame &fr) {
+    return is(fr, kWidth / 4, cy, red) && is(fr, 3 * kWidth / 4, cy, green) &&
+           is(fr, kWidth / 4, 600, red) && is(fr, 3 * kWidth / 4, 600, green);
+  };
+  set("image.fit", "fill");
+  set("image.src", "wall-gone"); // nothing: the colour, so the next picture is seen arriving
+  f = frames(2);
+  check(is(f, kWidth / 4, cy, colour), "image: an unknown picture leaves the colour",
+        rgb_text(px(f, kWidth / 4, cy)));
+  set("image.src", file_uri(dir / "My Pictures" / "wall.png"));
+  f = frames_until(halves);
+  check(halves(f), "image by a file URI: the file's picture over the window",
+        rgb_text(px(f, kWidth / 4, cy)) + " / " + rgb_text(px(f, 3 * kWidth / 4, cy)));
+  set("image.src", "wall-gone");
+  f = frames(2);
+  set("image.src", srv.url("/wall.png"));
+  f = frames_until(halves);
+  check(halves(f), "image by a link: the link's picture over the window",
+        rgb_text(px(f, kWidth / 4, cy)) + " / " + rgb_text(px(f, 3 * kWidth / 4, cy)));
+
   // A video: its newest frame, as a picture.
   set("show", "video");
   set("video.src", "file:///nowhere/sea.webm");
   set("video.fit", "fill");
   f = frames(4);
-  check(near(px(f, cx, cy), 20, 40, 230, 24) && near(px(f, 700, 600), 20, 40, 230, 24),
+  check(near_rgb(px(f, cx, cy), 20, 40, 230, 24) && near_rgb(px(f, 700, 600), 20, 40, 230, 24),
         "video: its frame fills the window", rgb_text(px(f, cx, cy)));
   check(h.view->renderer()->GetDraw() == 0, "video: the main view's renderer does not draw");
+  // From a file's path, pasted as it is: its player reads the file.
+  {
+    const std::string bytes = "the video's own bytes";
+    const fs::path clip = dir / "My Videos" / "sea.mp4";
+    fs::create_directories(clip.parent_path());
+    std::ofstream(clip, std::ios::binary) << bytes;
+    ari::media::register_player_factory(h.app, [bytes](const ari::media::PlayerSource &src) {
+      return std::make_unique<FetchingPlayer>(src, bytes);
+    });
+    set("video.src", clip.string());
+    const auto orange = [&](const cvcgl_test::Frame &fr) {
+      return near_rgb(px(fr, cx, cy), 240, 140, 20, 24) &&
+             near_rgb(px(fr, 700, 600), 240, 140, 20, 24);
+    };
+    f = frames_until(orange);
+    check(orange(f), "video by a file's path: its frame fills the window", rgb_text(px(f, cx, cy)));
+  }
 
   // Back to the scene.
   set("show", "scene");

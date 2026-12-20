@@ -349,6 +349,60 @@ TEST(PointClassFiles, TruncatedAndGarbageFilesRaise) {
   EXPECT_THROW(cvc::read_point_classes(app, dir.file("good.vgr"), p), std::invalid_argument);
 }
 
+// From memory (a sandbox process may open no file: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d):
+// each format reads a file's bytes as it reads the file, and a bad one is refused by its name.
+TEST(PointClassFiles, EachFormatReadsFromMemoryAsFromTheFile) {
+  cvc::app app;
+  cvc::point_class_read_params grid;
+  grid.dims = {11, 11, 11};
+  grid.bbox = {0, 0, 0, 10, 10, 10};
+  grid.timestep = 4;
+  struct example {
+    const char *name;
+    cvc::point_class_read_params p;
+  };
+  for (const example &e :
+       {example{"legacy.vgr", {}}, example{"legacy.pts", {}}, example{"legacy.pts", grid}}) {
+    SCOPED_TRACE(e.name);
+    const fs::path file = data_dir() / e.name;
+    EXPECT_EQ(cvc::read_point_classes_from_memory(app, slurp(file), e.name, e.p),
+              cvc::read_point_classes(app, file.generic_string(), e.p));
+    EXPECT_TRUE(cvc::can_read_point_classes_from_memory(app, e.name));
+  }
+  EXPECT_FALSE(cvc::can_read_point_classes_from_memory(app, "x.xyz"));
+  try {
+    cvc::read_point_classes_from_memory(app, "1\n0 zero 0\n", "letters.pts");
+    ADD_FAILURE() << "read";
+  } catch (const cvc::point_class_file_error &e) {
+    EXPECT_NE(std::string(e.what()).find("point list 'letters.pts'"), std::string::npos)
+        << e.what();
+  }
+  try {
+    cvc::read_point_classes_from_memory(app, "", "x.xyz");
+    ADD_FAILURE() << "read";
+  } catch (const cvc::point_class_file_error &e) {
+    EXPECT_NE(std::string(e.what()).find("no reader for '.xyz' that reads from memory"),
+              std::string::npos)
+        << e.what();
+  }
+  // A handler an application adds reads from a path unless it says otherwise.
+  struct path_only : cvc::point_class_file_io {
+    const std::string &id() const override { return _id; }
+    const std::vector<std::string> &extensions() const override { return _ext; }
+    bool can_read() const override { return true; }
+    bool can_write() const override { return false; }
+    cvc::point_classes read(cvc::app &, const std::string &,
+                            const cvc::point_class_read_params &) const override {
+      return {};
+    }
+    std::string _id = "path_only";
+    std::vector<std::string> _ext{".po"};
+  };
+  cvc::point_class_handlers(app).insert(boost::shared_ptr<cvc::point_class_file_io>(new path_only));
+  EXPECT_FALSE(cvc::can_read_point_classes_from_memory(app, "a.po"));
+  EXPECT_THROW(cvc::read_point_classes_from_memory(app, "", "a.po"), cvc::point_class_file_error);
+}
+
 // ---- T6: no singletons ----
 
 struct fake_io : cvc::point_class_file_io {

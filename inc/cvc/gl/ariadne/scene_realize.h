@@ -535,6 +535,10 @@ cvc::volume sdf_volume_of_mesh(cvc::app &app, const cvc::geometry &mesh, int dim
 // igl; igl falls back to v2 without CVC_ENABLE_LIBIGL) and fit (height, up x | y | z, flip), as
 // a node's source: { sdf } and fit: take them. The volume is the dataset's `volume`. Needs a
 // CVC_ENABLE_SDF build (the load fails saying so without one). register_cvcgl_extensions calls it.
+// SH17d-6e for a request of an application in a process of its own (DataSpec::process) the mesh
+// is resolved here as a scene node's file is (resolve_node_file) and parsed in that process
+// (read_scene_source_mesh); it is fitted and its SDF made here. With no route for its scope the
+// load fails saying its process is not running; nothing is read here instead.
 void register_sdf_data_generator(cvc::app &app);
 
 // The data generator `mesh` on `app`: a mesh made as a dataset, so a document has a mesh (or its
@@ -553,7 +557,9 @@ void register_sdf_data_generator(cvc::app &app);
 //     grl:
 //       generate: mesh
 //       params: { mesh: 1grl.pdb, blobbiness: -0.2, resolution: 2, isovalue: 10 }
-// The mesh is the dataset's `geometry`. register_cvcgl_extensions calls it.
+// The mesh is the dataset's `geometry`. register_cvcgl_extensions calls it. SH17d-6e for a
+// request with a process, as sdf's: the file is parsed in the process (a molecule's surface made
+// there, read_scene_source_molecule), and decimated and fitted here.
 void register_mesh_data_generator(cvc::app &app);
 
 // The volume a node's `source:` declares: `{ file }`, or `{ sdf: { mesh, dim, algorithm } }`

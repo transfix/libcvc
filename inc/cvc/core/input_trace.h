@@ -239,8 +239,8 @@ private:
 //     if (!play.expected_hash().empty()) play.verify(cvc::nav::state_hash(world));
 //   }
 //
-// There is no going back: a simulation without save and restore (sim_world) seeks backwards by
-// being rebuilt and replayed from the start (rewind()).
+// A simulation without save and restore seeks backwards by being rebuilt and replayed from the
+// start (rewind()); one that keeps keyframes puts one back and stands there (reposition()).
 class input_trace_player {
 public:
   input_trace_player(cvc::app &app, cvc::world_clock &clock, input_trace trace);
@@ -252,6 +252,12 @@ public:
   // clock of another quantum is configured to it, which restarts it), the header's settings
   // written to the tree, and nothing applied or compared yet.
   void rewind();
+
+  // Stand at `tick` with nothing applied there yet, for a host that put its world back as it was
+  // on that tick, before that tick's records (a keyframe, ariadne's world_replay): the clock to it
+  // in replay mode, the records stamped at or after it still to come, and its hash to be compared
+  // again. What verify() counted stays counted. std::logic_error outside the trace's ticks.
+  void reposition(std::uint64_t tick);
 
   // Apply every record stamped at or before the clock's tick not yet applied: a set is written to
   // the state tree; an event goes to on_event's handler. Returns the events (not the sets).

@@ -34,6 +34,8 @@
 %ignore cvc::point_class_file_io;
 %ignore cvc::point_class_handlers;
 %ignore cvc::read_point_classes;
+%ignore cvc::read_point_classes_from_memory;
+%ignore cvc::can_read_point_classes_from_memory;
 %ignore cvc::write_point_classes;
 %ignore cvc::point_class_read_extensions;
 %ignore cvc::point_class_write_extensions;

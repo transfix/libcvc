@@ -24,6 +24,12 @@
 // reader feeds it what the pipe brings; it writes through the process's send queue. Its hooks are
 // the process's Hello, pongs and control messages; the mount's state on it is SandboxReplica's.
 // A build without protobuf has no such transport, and starts no process (SH17-Q9).
+//
+// SH17e: the OS confines each process where the platform can (sandbox_confine.h): it is started
+// confined, and at its Hello the shell seals and checks it (os_seal) before it is running. On
+// Windows the launcher reads its job's port for the memory limit's message (drain_port).
+
+#include "sandbox_confine.h"
 
 #include <algorithm>
 #include <atomic>
@@ -34,9 +40,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/sandbox_build.h>
+#include <cvc/ariadne/sandbox_players.h> // SH17d-7b: the kinds its players send
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h> // SH17c: the kinds its programs send
 #include <cvc/core/process.h>
+#include <cvc/state/state_exec/coverage_file.h> // ACV-5: a confined process's shard, written here
 #include <cvc/state/state_exec/value_cbor.h>
 #include <deque>
 #include <fstream>
@@ -49,8 +57,14 @@
 #include <stdexcept>
 #include <thread>
 
-// A build that starts sandbox processes: it has the pipe (protobuf) and is not a browser.
-#if defined(CVC_SANDBOX_PROCESSES) && !defined(__EMSCRIPTEN__)
+// A host that cannot start processes: the browser (Emscripten), and a WASI command (wasip1 has
+// no fork, exec, signals or socketpair).
+#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+#define CVC_SANDBOX_NO_PROCESSES 1
+#endif
+
+// A build that starts sandbox processes: it has the pipe (protobuf) and can start processes.
+#if defined(CVC_SANDBOX_PROCESSES) && !defined(CVC_SANDBOX_NO_PROCESSES)
 #define CVC_SANDBOX_SPAWNS 1
 #include <cvc/state/state_transport_pipe.h>
 #endif
@@ -66,7 +80,7 @@
 #include <windows.h>
 #include <psapi.h>
 // clang-format on
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(CVC_SANDBOX_NO_PROCESSES)
 #include <cerrno>
 #include <csignal>
 #include <dlfcn.h>
@@ -97,8 +111,8 @@ std::string sandbox_build_id() { return CVC_SANDBOX_BUILD_ID; }
 
 std::vector<std::string> sandbox_capabilities() {
   // SH17a's process runs the evaluator for its warm-up and answers the shell; SH17c adds the
-  // program host and SH17d the readers, each with a capability of its own.
-  return {"state_exec"};
+  // program host and SH17d the readers and their pictures, each with a capability of its own.
+  return {"state_exec", "readers", "pictures"};
 }
 
 bool sandbox_processes_available() {
@@ -109,11 +123,15 @@ bool sandbox_processes_available() {
 #endif
 }
 
+bool sandbox_processes_confined() {
+  return sandbox_processes_available() && sandbox_confine::platform_confines();
+}
+
 std::string sandbox_node_id(int slot) { return "sandbox_" + std::to_string(slot); }
 
 namespace {
 [[maybe_unused]] std::string sandbox_unavailable_reason() {
-#if defined(__EMSCRIPTEN__)
+#if defined(CVC_SANDBOX_NO_PROCESSES)
   return "this host cannot start processes";
 #else
   return "this build runs no sandbox processes (built without protobuf)";
@@ -176,7 +194,8 @@ se::value_t decode_sandbox_control(const std::vector<unsigned char> &bytes) {
 }
 
 bool sandbox_control_taken(const std::string &kind) {
-  return kind == "close" || kind == "reply" || sandbox_shell_takes_program_kind(kind);
+  return kind == "close" || kind == "reply" || kind == "coverage" ||
+         sandbox_shell_takes_program_kind(kind) || sandbox_shell_takes_player_kind(kind);
 }
 
 se::value_t sandbox_field(const se::value_t &msg, const std::string &key) {
@@ -231,13 +250,14 @@ const char *sandbox_state_name(SandboxState s) {
 
 // ---- where the binary is -------------------------------------------------------------------
 
-std::filesystem::path sandbox_binary() {
-#if defined(__EMSCRIPTEN__)
+std::filesystem::path sandbox_binary(std::string_view variant) {
+#if defined(CVC_SANDBOX_NO_PROCESSES)
+  (void)variant;
   return {};
 #else
   std::filesystem::path lib;
 #if defined(_WIN32)
-  const wchar_t *name = L"ari-sandbox.exe";
+  const std::string name = std::string(variant) + ".exe";
   HMODULE h = nullptr;
   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -248,7 +268,7 @@ std::filesystem::path sandbox_binary() {
       lib = std::filesystem::path(buf.substr(0, n));
   }
 #else
-  const char *name = "ari-sandbox";
+  const std::string name(variant);
   Dl_info info{};
   if (dladdr(reinterpret_cast<void *>(&sandbox_binary), &info) && info.dli_fname) {
     std::error_code ec;
@@ -300,6 +320,7 @@ struct SandboxProcess::Impl {
   std::string stop_reason; // a kill decided, kept as the reason
   bool by_shell = false;
   bool responding = true;
+  bool from_fallback = false; // SH17d started from its launcher's fallback
   SandboxHello hello;
   long long os_pid = 0;
   bool spawned = false;
@@ -331,7 +352,7 @@ struct SandboxProcess::Impl {
 #if defined(_WIN32)
   HANDLE process = nullptr, job = nullptr, to_child = nullptr, from_child = nullptr,
          log_pipe = nullptr;
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(CVC_SANDBOX_NO_PROCESSES)
   pid_t pid = -1;
   int sock = -1, log_fd = -1;
   bool waited = false;
@@ -346,6 +367,20 @@ struct SandboxProcess::Impl {
   std::map<std::int64_t, se::value_t> replies;
   // SH17c what its programs sent (call, ended, ack, ps, warn), until the shell's thread takes it.
   std::deque<se::value_t> messages;
+  // SH17d-7b where its players' messages go, as they come.
+  SandboxProcess::PlayerSink player_sink;
+  // SH17e its confinement (4.7): started confined (opt.confine, where the platform can), and
+  // whether the shell's check at its Hello found it so; win32k lockdown, which ari-sandbox-media
+  // goes without (sandbox_confine.h).
+  bool confining = false, confined = false, win32k = false;
+  // SH17e its memory limit (4.8): the cap asked for, its base (its private memory at its Hello),
+  // and what the OS holds it to now (cap plus base; 0 for none).
+  std::uint64_t mem_cap = 0, mem_base = 0, mem_limit = 0;
+  bool hello_seen = false;
+  // ACV-5 where its coverage shards are written (CVC_ARI_COVERAGE as it started; empty: dropped),
+  // and how many it sent.
+  std::string coverage_dir;
+  int coverage_shards = 0;
 #if defined(CVC_SANDBOX_SPAWNS)
   // The shell's end of its pipe (SH17b), made with it, before it starts.
   std::shared_ptr<cvc::state_transport_pipe> transport;
@@ -408,18 +443,54 @@ struct SandboxProcess::Impl {
   bool on_hello(const SandboxHello &h, std::string &why);
   void on_pong(std::uint64_t seq);
   bool on_control(const std::string &kind, const se::value_t &msg, std::string &why);
+  bool take_coverage(const se::value_t &msg, std::string &why);
 };
 
+namespace {
+using Proc = SandboxProcess::Impl;
+// The platforms' (below). Its private memory now, under its mutex; 0 when it cannot be read.
+std::uint64_t memory_locked(const Proc &p);
+// SH17e at its Hello: seals its confinement (Windows: lowers it to untrusted integrity) and
+// checks it from outside; false, naming what does not hold.
+bool os_seal(Proc &p, std::string &why);
+// SH17e under its mutex: its memory limit, cap plus base, once its Hello has set its base.
+void apply_memory_limit(Proc &p);
+} // namespace
+
 bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
-  bool ok = false;
+  bool ours = false, check = false;
   {
     std::lock_guard<std::mutex> l(mu);
     hello = h;
-    if (h.protocol != kSandboxProtocol || h.build_id != sandbox_build_id()) {
-      ask_kill("ari-sandbox is from another build");
-    } else if (h.app != app) {
+    if (h.protocol != kSandboxProtocol || h.build_id != sandbox_build_id())
+      ask_kill(kSandboxAnotherBuild);
+    else if (h.app != app)
       ask_kill("killed: its Hello names another application");
-    } else {
+    else
+      ours = true;
+    check = ours && confining;
+  }
+  // SH17e (4.2 step 4, 4.7): before the shell sends it anything of the application's, its
+  // confinement is sealed and checked from outside. One that does not hold stops it.
+  std::string not_confined;
+  const bool sealed = check && os_seal(*this, not_confined);
+  bool ok = false;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    if (check && !sealed) {
+      ask_kill("ari-sandbox could not be confined (" + not_confined + ")");
+    } else if (ours) {
+#if defined(_WIN32)
+      // 4.7: confined only when every part held, win32k lockdown included. ari-sandbox-media goes
+      // without it until cvcpkg's ffmpeg-lgpl imports neither user32 nor gdi32: it runs with the
+      // rest applied and checked, and its application keeps "not isolated".
+      confined = sealed && win32k;
+#else
+      confined = sealed;
+#endif
+      hello_seen = true;
+      mem_base = memory_locked(*this);
+      apply_memory_limit(*this); // a cap set before its Hello holds from here
       state = SandboxState::running;
       next_ping = sclock::now() + std::chrono::duration_cast<sclock::duration>(
                                       std::chrono::duration<double>(opt.ping_interval));
@@ -448,6 +519,8 @@ bool SandboxProcess::Impl::on_control(const std::string &kind, const se::value_t
                                       std::string &why) {
   if (kind == "close")
     return true; // it is ending on its own: its exit, which follows, says why
+  if (kind == "coverage")
+    return take_coverage(msg, why);
   if (kind == "reply") {
     const se::value_t id = sandbox_field(msg, "id");
     const auto *n = std::get_if<std::int64_t>(&id.v);
@@ -458,6 +531,14 @@ bool SandboxProcess::Impl::on_control(const std::string &kind, const se::value_t
     }
     cv.notify_all();
     return true;
+  }
+  if (sandbox_shell_takes_player_kind(kind)) { // SH17d-7b: to its players' route, as they come
+    SandboxProcess::PlayerSink sink;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      sink = player_sink;
+    }
+    return !sink || sink(kind, msg, why);
   }
   if (sandbox_shell_takes_program_kind(kind)) { // SH17c: for the shell's thread (take_messages)
     {
@@ -473,6 +554,51 @@ bool SandboxProcess::Impl::on_control(const std::string &kind, const se::value_t
   }
   why = "a control message the shell does not take (" + kind + ")";
   return false;
+}
+
+namespace {
+// ACV-5: the host a shard names, as ari-sandbox names itself (ari-sandbox, ari-sandbox-test, ...).
+bool sandbox_host_name(const std::string &host) {
+  if (host.rfind("ari-sandbox", 0) != 0 || host.size() > 64)
+    return false;
+  return std::all_of(host.begin(), host.end(),
+                     [](unsigned char c) { return std::isalnum(c) != 0 || c == '-' || c == '_'; });
+}
+constexpr int kSandboxCoverageShardsMax = 64;
+} // namespace
+
+// ACV-5 its coverage shard, which a confined process cannot write itself (it may open no file):
+// the shell checks it is a shard, names it (its host, its pid as the shell knows it) and writes it
+// where CVC_ARI_COVERAGE said as the process started. Not measured: dropped.
+bool SandboxProcess::Impl::take_coverage(const se::value_t &msg, std::string &why) {
+  std::string dir;
+  long long pid = 0;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    if (++coverage_shards > kSandboxCoverageShardsMax) {
+      why = "more than " + std::to_string(kSandboxCoverageShardsMax) + " coverage shards";
+      return false;
+    }
+    dir = coverage_dir;
+    pid = os_pid;
+  }
+  if (dir.empty())
+    return true;
+  const se::value_t text = sandbox_field(msg, "shard");
+  const auto *json = std::get_if<std::string>(&text.v);
+  se::coverage_file f;
+  std::string error;
+  if (!json || !se::from_json(*json, f, &error)) {
+    why = "a coverage shard that is not one" + (error.empty() ? std::string() : ": " + error);
+    return false;
+  }
+  if (!sandbox_host_name(f.host))
+    f.host = "ari-sandbox";
+  f.pid = pid;
+  f.seq = 0;
+  if (se::write_shard(dir, f, &error).empty())
+    add_log_line("ari-sandbox: its coverage shard was not written: " + error);
+  return true;
 }
 
 #if defined(CVC_SANDBOX_SPAWNS)
@@ -519,6 +645,13 @@ SandboxHello SandboxProcess::hello() const {
 long long SandboxProcess::os_pid() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return m_->os_pid;
+}
+std::filesystem::path SandboxProcess::binary() const { // fixed at its start
+  return m_->opt.binary.empty() ? sandbox_binary() : m_->opt.binary;
+}
+bool SandboxProcess::confined() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->confined;
 }
 std::string SandboxProcess::node_id() const { return sandbox_node_id(m_->slot); }
 bool SandboxProcess::send(const se::value_t &msg) {
@@ -569,8 +702,6 @@ std::size_t SandboxProcess::queued_bytes() const {
 }
 
 namespace {
-using Proc = SandboxProcess::Impl;
-
 // close: the message, then a kill once close_grace has passed (the launcher's thread makes it).
 void begin_close(Proc &p) {
   {
@@ -627,6 +758,11 @@ std::vector<std::string> SandboxProcess::log() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return {m_->log.begin(), m_->log.end()};
 }
+void SandboxProcess::set_player_sink(PlayerSink sink) {
+  std::lock_guard<std::mutex> l(m_->mu);
+  m_->player_sink = std::move(sink);
+}
+
 std::vector<se::value_t> SandboxProcess::take_messages() {
   std::lock_guard<std::mutex> l(m_->mu);
   std::vector<se::value_t> out(std::make_move_iterator(m_->messages.begin()),
@@ -642,14 +778,29 @@ std::uint64_t SandboxProcess::log_dropped() const {
 
 std::uint64_t SandboxProcess::memory() const {
   std::lock_guard<std::mutex> l(m_->mu);
-  if (m_->reaped || !m_->spawned)
+  return memory_locked(*m_);
+}
+
+void SandboxProcess::set_memory_limit(std::uint64_t cap) {
+  std::lock_guard<std::mutex> l(m_->mu);
+  m_->mem_cap = cap;
+  apply_memory_limit(*m_);
+}
+
+std::uint64_t SandboxProcess::memory_limit() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->mem_limit;
+}
+
+namespace {
+std::uint64_t memory_locked(const Proc &p) {
+  if (p.reaped || !p.spawned)
     return 0;
 #if defined(_WIN32)
   PROCESS_MEMORY_COUNTERS_EX pmc{};
   pmc.cb = sizeof(pmc);
-  if (m_->process &&
-      K32GetProcessMemoryInfo(m_->process, reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
-                              sizeof(pmc)))
+  if (p.process && K32GetProcessMemoryInfo(
+                       p.process, reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc)))
     return pmc.PrivateUsage;
   return 0;
 #elif defined(__linux__) && !defined(__EMSCRIPTEN__)
@@ -668,19 +819,38 @@ std::uint64_t SandboxProcess::memory() const {
       }
     return any ? kb * 1024 : std::uint64_t{0};
   };
-  const std::string at = "/proc/" + std::to_string(m_->pid) + "/";
+  const std::string at = "/proc/" + std::to_string(p.pid) + "/";
   if (const std::uint64_t b = sum_kb(at + "smaps_rollup", {"Private_Clean:", "Private_Dirty:"}))
     return b;
   return sum_kb(at + "status", {"RssAnon:"});
 #elif defined(__APPLE__)
   rusage_info_v2 ri{};
-  if (proc_pid_rusage(m_->pid, RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t *>(&ri)) == 0)
+  if (proc_pid_rusage(p.pid, RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t *>(&ri)) == 0)
     return ri.ri_phys_footprint;
   return 0;
 #else
   return 0;
 #endif
 }
+
+void apply_memory_limit(Proc &p) {
+  if (!p.hello_seen || !p.confining || p.reaped)
+    return; // at its Hello; and only a confined process's job holds a limit (4.7)
+  const std::uint64_t want = p.mem_cap ? p.mem_cap + p.mem_base : 0;
+  if (want == p.mem_limit)
+    return;
+#if defined(_WIN32) && defined(CVC_SANDBOX_SPAWNS)
+  std::string why;
+  if (p.job && sandbox_confine::set_job_memory(p.job, want, why))
+    p.mem_limit = want;
+  else {
+    p.log.push_back("ari-sandbox: its memory limit was not set: " + why);
+    while (p.log.size() > p.opt.log_lines)
+      p.log.pop_front();
+  }
+#endif
+}
+} // namespace
 
 std::vector<std::string> SandboxProcess::modules() const {
   std::vector<std::string> out;
@@ -777,8 +947,19 @@ void close_handle(HANDLE &h) {
   h = nullptr;
 }
 
+// `port`: the launcher's, where a confined process's job sends its messages (drain_port).
 bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::path &cwd,
-           std::string &err) {
+           HANDLE port, std::string &err) {
+  // SH17e confined (4.7): its tokens and mitigations, planned before anything is made.
+  const bool confining = p.opt.confine && sandbox_confine::platform_confines();
+  sandbox_confine::WinPlan plan;
+  if (confining) {
+    std::string why;
+    if (!sandbox_confine::plan(binary.stem().wstring(), plan, why)) {
+      err = "ari-sandbox could not be confined (" + why + ")";
+      return false;
+    }
+  }
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
   HANDLE child_in = nullptr, shell_out = nullptr, shell_in = nullptr, child_out = nullptr,
          shell_log = nullptr, child_log = nullptr, nul = nullptr, job = nullptr;
@@ -812,18 +993,36 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
     cleanup();
     return false;
   }
+  // SH17e confined, the job also holds it to one process (no grandchildren), takes the USER
+  // objects of other processes, the clipboard and the desktop from it, and tells the launcher when
+  // it reaches its memory limit (set at its Hello, apply_memory_limit).
+  if (confining) {
+    std::string why;
+    if (!sandbox_confine::limit_job(job, port, static_cast<ULONG_PTR>(p.slot), why)) {
+      err = "ari-sandbox could not be confined (" + why + ")";
+      cleanup();
+      return false;
+    }
+  }
   // Only its own ends are inheritable, and only these are handed to it.
   HANDLE handles[] = {child_in, child_out, child_log, nul};
   for (HANDLE h : handles)
     SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+  const DWORD attr_count = confining ? 3 : 1;
   SIZE_T attr_size = 0;
-  InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+  InitializeProcThreadAttributeList(nullptr, attr_count, 0, &attr_size);
   std::vector<unsigned char> attr_buf(attr_size);
   auto *attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
-  if (!InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) ||
+  if (!InitializeProcThreadAttributeList(attrs, attr_count, 0, &attr_size) ||
       !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
                                  sizeof(handles), nullptr, nullptr)) {
     err = "ari-sandbox could not be started: " + win_error(GetLastError());
+    cleanup();
+    return false;
+  }
+  if (std::string why; confining && !sandbox_confine::set_attributes(attrs, plan, why)) {
+    err = "ari-sandbox could not be confined (" + why + ")";
+    DeleteProcThreadAttributeList(attrs);
     cleanup();
     return false;
   }
@@ -843,22 +1042,32 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   for (const std::string &a : p.opt.extra_args)
     cmd += L" " + quote_arg(widen(a));
   // An empty environment but for what its loader needs: SystemRoot, and PATH, where libcvc's own
-  // DLLs are found when they are not beside it (a build tree, a deps prefix). Sorted, as Windows
-  // keeps a block.
+  // DLLs are found when they are not beside it (a build tree, a deps prefix); and CVC_ARI_COVERAGE,
+  // where it writes its coverage shard when the shell's run is measured (ACV-5). Sorted, as
+  // Windows keeps a block.
   std::wstring env;
-  for (const wchar_t *name : {L"PATH", L"SystemRoot"}) {
+  for (const wchar_t *name : {L"CVC_ARI_COVERAGE", L"PATH", L"SystemRoot"}) {
     const std::wstring v = env_var(name);
     if (!v.empty())
       env += std::wstring(name) + L"=" + v + L'\0';
   }
   env += L'\0';
   PROCESS_INFORMATION pi{};
-  const DWORD flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW |
+  // No console at all (DETACHED_PROCESS, SH17e), rather than a hidden one: a console process gets
+  // a conhost.exe started for it, which its one-process job and its low integrity refuse, and its
+  // DLLs then fail to initialise (0xC0000142).
+  const DWORD flags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS |
                       EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
   const std::wstring dir = cwd.wstring();
+  // Confined, its primary token is the lockdown token (a restricted copy of the shell's, so no
+  // privilege is needed to assign it).
   const BOOL ok =
-      CreateProcessW(binary.wstring().c_str(), cmd.data(), nullptr, nullptr, TRUE, flags,
-                     env.data(), dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
+      confining
+          ? CreateProcessAsUserW(plan.lockdown, binary.wstring().c_str(), cmd.data(), nullptr,
+                                 nullptr, TRUE, flags, env.data(),
+                                 dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi)
+          : CreateProcessW(binary.wstring().c_str(), cmd.data(), nullptr, nullptr, TRUE, flags,
+                           env.data(), dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
   const DWORD create_error = ok ? 0 : GetLastError();
   DeleteProcThreadAttributeList(attrs);
   for (HANDLE *h : {&child_in, &child_out, &child_log, &nul})
@@ -868,8 +1077,15 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
     cleanup();
     return false;
   }
-  if (!AssignProcessToJobObject(job, pi.hProcess)) {
-    err = "ari-sandbox could not be started: its job object: " + win_error(GetLastError());
+  // Its first thread, the one its loader and warm-up run on, impersonates the warm-up's token
+  // until it reverts, before its Hello (src/ari-sandbox/confine.cpp).
+  const bool held = AssignProcessToJobObject(job, pi.hProcess) &&
+                    (!confining || SetThreadToken(&pi.hThread, plan.impersonation));
+  if (!held) {
+    err = confining
+              ? "ari-sandbox could not be confined (its job or its warm-up's token: " +
+                    win_error(GetLastError()) + ")"
+              : "ari-sandbox could not be started: its job object: " + win_error(GetLastError());
     TerminateProcess(pi.hProcess, 1);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -879,6 +1095,8 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   ResumeThread(pi.hThread);
   CloseHandle(pi.hThread);
   std::lock_guard<std::mutex> l(p.mu);
+  p.confining = confining;
+  p.win32k = confining && plan.win32k;
   p.process = pi.hProcess;
   p.job = job;
   p.to_child = shell_out;
@@ -963,6 +1181,20 @@ void os_close(Proc &p) {
     close_handle(*h);
 }
 
+bool os_seal(Proc &p, std::string &why) {
+  HANDLE process = nullptr, job = nullptr;
+  DWORD pid = 0;
+  bool win32k = false;
+  {
+    std::lock_guard<std::mutex> l(p.mu);
+    process = p.process;
+    job = p.job;
+    pid = static_cast<DWORD>(p.os_pid);
+    win32k = p.win32k;
+  }
+  return sandbox_confine::seal_and_check(process, pid, job, win32k, why);
+}
+
 #elif defined(CVC_SANDBOX_SPAWNS)
 
 // An fd at 10 or above, close-on-exec (the old one closed), so the child's dup2 onto 0-3 always
@@ -1041,9 +1273,10 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   for (std::string &a : args)
     argv.push_back(a.data());
   argv.push_back(nullptr);
-  // An empty environment, but for where the loader finds libcvc's libraries when it is told.
+  // An empty environment, but for where the loader finds libcvc's libraries when it is told, and
+  // where it writes its coverage shard when the shell's run is measured (ACV-5).
   std::vector<std::string> envs;
-  for (const char *name : {"LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"})
+  for (const char *name : {"CVC_ARI_COVERAGE", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"})
     if (const char *v = std::getenv(name); v && *v)
       envs.push_back(std::string(name) + "=" + v);
   std::vector<char *> envp;
@@ -1178,6 +1411,19 @@ void os_close(Proc &p) {
       *fd = -1;
     }
 }
+
+// SH17e: confined only on Windows so far (sandbox_confine.h); a process here is never confining.
+bool os_seal(Proc &, std::string &why) {
+  why = "this platform does not confine it yet";
+  return false;
+}
+#endif
+
+#if !defined(CVC_SANDBOX_SPAWNS)
+bool os_seal(Proc &, std::string &why) {
+  why = "this build starts no process";
+  return false;
+}
 #endif
 
 #if defined(CVC_SANDBOX_SPAWNS)
@@ -1281,6 +1527,8 @@ struct SandboxLauncher::Impl {
   std::condition_variable cv;
   bool woken = false;
   bool quit = false;
+  // SH17d its starts are its fallback's (fall_back).
+  bool fell_back = false;
   std::vector<std::shared_ptr<Proc>> live;     // started, not reaped
   std::vector<std::shared_ptr<Proc>> to_spawn; // for the thread
   std::vector<bool> slots = std::vector<bool>(kSandboxSlotsMax + 1, false);
@@ -1288,6 +1536,9 @@ struct SandboxLauncher::Impl {
   std::thread thread;
 #if defined(_WIN32)
   HANDLE event = nullptr;
+  // SH17e the port its confined processes' jobs send their messages to, keyed by slot: the
+  // launcher's thread reads it (drain_port).
+  HANDLE port = nullptr;
 #endif
 
   void wake() {
@@ -1308,7 +1559,31 @@ struct SandboxLauncher::Impl {
   // One process's checks; the time of its next deadline lowers `next`.
   void step(const std::shared_ptr<Proc> &p, sclock::time_point now, sclock::time_point &next);
   void make_cwd();
+  // SH17e Windows: a process its job says reached its memory limit is killed, "out of memory".
+  // On the launcher's thread, which wakes at least once a second, and before it reads an exit, so
+  // an exit the limit caused says so.
+  void drain_port();
 };
+
+void SandboxLauncher::Impl::drain_port() {
+#if defined(_WIN32) && defined(CVC_SANDBOX_SPAWNS)
+  DWORD message = 0;
+  ULONG_PTR key = 0;
+  LPOVERLAPPED ov = nullptr;
+  while (port && GetQueuedCompletionStatus(port, &message, &key, &ov, 0)) {
+    if (message != JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT)
+      continue;
+    const auto pid = static_cast<long long>(reinterpret_cast<ULONG_PTR>(ov));
+    std::lock_guard<std::mutex> l(mu);
+    for (const std::shared_ptr<Proc> &p : live) {
+      std::lock_guard<std::mutex> pl(p->mu);
+      if (static_cast<ULONG_PTR>(p->slot) == key && p->os_pid == pid)
+        p->ask_kill("killed: out of memory (past its " +
+                    std::to_string((p->mem_limit + (std::uint64_t{1} << 20) - 1) >> 20) + " MiB)");
+    }
+  }
+#endif
+}
 
 void SandboxLauncher::Impl::make_cwd() {
   if (!cwd.empty())
@@ -1335,14 +1610,18 @@ void SandboxLauncher::Impl::start_one(const std::shared_ptr<Proc> &p) {
 #if !defined(CVC_SANDBOX_SPAWNS)
   err = sandbox_unavailable_reason();
 #else
-  const std::filesystem::path binary = opt.binary.empty() ? sandbox_binary() : opt.binary;
+  const std::filesystem::path binary = p->opt.binary.empty() ? sandbox_binary() : p->opt.binary;
   std::error_code ec;
   if (binary.empty() || !std::filesystem::is_regular_file(binary, ec)) {
     err = binary.empty() ? "ari-sandbox was not found next to the libcvc library"
                          : "ari-sandbox was not found (" + binary.string() + ")";
   } else {
     make_cwd();
+#if defined(_WIN32)
+    ok = spawn(*p, binary, cwd, port, err);
+#else
     ok = spawn(*p, binary, cwd, err);
+#endif
   }
   if (ok) {
     p->reader = std::thread(reader_loop, p);
@@ -1483,6 +1762,7 @@ void SandboxLauncher::Impl::run() {
       for (const std::shared_ptr<Proc> &p : all)
         begin_close(*p);
     }
+    drain_port(); // SH17e before their exits are read: a limit that caused one says so
     const sclock::time_point now = sclock::now();
     sclock::time_point next = now + std::chrono::seconds(1);
     for (const std::shared_ptr<Proc> &p : all)
@@ -1531,6 +1811,7 @@ SandboxLauncher::SandboxLauncher(SandboxOptions options) : m_(std::make_unique<I
   m_->max = std::clamp(m_->opt.max_processes, 0, kSandboxSlotsMax);
 #if defined(_WIN32)
   m_->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  m_->port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
 #endif
   Impl *impl = m_.get();
   {
@@ -1563,6 +1844,8 @@ SandboxLauncher::~SandboxLauncher() {
 #if defined(_WIN32)
   if (m_->event)
     CloseHandle(m_->event);
+  if (m_->port)
+    CloseHandle(m_->port);
 #endif
   if (!m_->cwd.empty()) {
     std::error_code ec;
@@ -1667,6 +1950,9 @@ std::shared_ptr<SandboxProcess> SandboxLauncher::start(const std::string &app, s
   p->app = app;
   p->opt = m_->opt;
   p->waker = m_->waker;
+  // ACV-5 where its coverage shard goes, as the shell's run is measured now (take_coverage).
+  if (const char *dir = std::getenv(se::kCoverageEnv); dir && *dir)
+    p->coverage_dir = dir;
   {
     std::lock_guard<std::mutex> l(m_->mu);
     const int max = m_->max.load();
@@ -1684,6 +1970,11 @@ std::shared_ptr<SandboxProcess> SandboxLauncher::start(const std::string &app, s
     }
     m_->slots[static_cast<std::size_t>(slot)] = true;
     p->slot = slot;
+    if (m_->fell_back) { // SH17d its binary proved to be from another build
+      p->opt.binary = m_->opt.fallback;
+      p->opt.extra_args = m_->opt.fallback_args;
+      p->from_fallback = true;
+    }
     p->started = sclock::now();
     make_transport(p); // before its threads start: they feed it and write its frames
     m_->live.push_back(p);
@@ -1704,5 +1995,19 @@ int SandboxLauncher::max_processes() const { return m_->max.load(); }
 void SandboxLauncher::set_max_processes(int n) { m_->max = std::clamp(n, 0, kSandboxSlotsMax); }
 
 const SandboxOptions &SandboxLauncher::options() const { return m_->opt; }
+
+bool SandboxLauncher::fall_back(const SandboxProcess &p) {
+  {
+    std::lock_guard<std::mutex> l(p.m_->mu);
+    if (p.m_->from_fallback || p.m_->state != SandboxState::stopped ||
+        p.m_->reason != kSandboxAnotherBuild)
+      return false;
+  }
+  std::lock_guard<std::mutex> l(m_->mu);
+  if (m_->opt.fallback.empty())
+    return false;
+  m_->fell_back = true;
+  return true;
+}
 
 } // namespace cvc::ariadne

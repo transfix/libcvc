@@ -20,6 +20,18 @@ bounding_box geometry_file_io::extents(app &ctx, const std::string &filename) {
   return read(ctx, filename).extents();
 }
 
+// ----------------------------------
+// geometry_file_io::read_from_memory
+// ----------------------------------
+// Purpose:
+//   The default: this handler doesn't read from memory.
+// ---- Change History ----
+// 12/08/2026 -- Joe R. -- Creation.
+geometry geometry_file_io::read_from_memory(app &, const void *, std::size_t,
+                                            const std::string &name) const {
+  throw read_error(id() + ": can't read '" + name + "' from memory");
+}
+
 // -------------
 // read_geometry
 // -------------
@@ -51,6 +63,45 @@ geometry read_geometry(app &ctx, const std::string &filename) {
   }
   throw unsupported_geometry_file_type(str(boost::format("%1% : Cannot read '%2%'%3%") %
                                            BOOST_CURRENT_FUNCTION % filename % errors));
+}
+
+// -------------------------
+// read_geometry_from_memory
+// -------------------------
+// Purpose:
+//   The geometry in bytes in memory, by the first of ctx's handlers for the name's extension that
+//   reads from memory and succeeds.
+// ---- Change History ----
+// 12/08/2026 -- Joe R. -- Creation.
+namespace {
+geometry_file_io::handlers memory_readers(app &ctx, const std::string &name) {
+  geometry_file_io::handlers out;
+  boost::smatch what;
+  const boost::regex file_extension(geometry_file_io::FILE_EXTENSION_EXPR);
+  if (boost::regex_match(name, what, file_extension))
+    for (const geometry_file_io::ptr &h : ctx.geometry_handlers().for_extension(what[2].str()))
+      if (h && h->can_read_from_memory())
+        out.push_back(h);
+  return out;
+}
+} // namespace
+
+geometry read_geometry_from_memory(app &ctx, const void *data, std::size_t size,
+                                   const std::string &name) {
+  std::string errors;
+  for (const geometry_file_io::ptr &h : memory_readers(ctx, name))
+    try {
+      return h->read_from_memory(ctx, data, size, name);
+    } catch (std::exception &e) {
+      errors += std::string(" :: ") + e.what();
+    }
+  throw unsupported_geometry_file_type(
+      boost::str(boost::format("%1% : Cannot read '%2%' from memory%3%") % BOOST_CURRENT_FUNCTION %
+                 name % errors));
+}
+
+bool can_read_geometry_from_memory(app &ctx, const std::string &name) {
+  return !memory_readers(ctx, name).empty();
 }
 
 // --------------

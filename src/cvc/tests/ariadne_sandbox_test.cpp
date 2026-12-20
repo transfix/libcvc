@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
@@ -19,12 +20,12 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h> // make_browser_player: arigl-web's video, its checks
 #include <cvc/ariadne/mount_scene.h>  // a mount's scene, as the realizer reads it
-#include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
+#include <cvc/ariadne/net_host.h>     // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/program_host.h> // SH17c: a program's context with no Runtime
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_process.h> // SH17-Q9: no sandbox process, "not isolated"
-#include <cvc/ariadne/scene_geometry.h> // read_scene_node_geometry: a scene's model, read
+#include <cvc/ariadne/scene_geometry.h>  // read_scene_node_geometry: a scene's model, read
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/image/image.h>
@@ -37,6 +38,7 @@
 #include <cvc/state/state_exec/builtins.h>        // register_fn: a host's verbs, as a hook binds
 #include <cvc/state/state_exec/exceptions.h>      // exception_summary: how a program failed
 #include <cvc/utility/archive.h>                  // pack_zip: an archive named as a model
+#include <cvc/volume/point_classes.h>             // data-save's point_classes
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -201,9 +203,10 @@ bool posted(cvc::app &app, const std::string &part) {
 // ---- the lists ------------------------------------------------------------------------------
 
 TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
-  for (const char *ok : {"a.ari", "a.aria", "p.png", "p.JPG", "p.jpeg", "m.glb", "m.off", "v.rawiv",
-                         "v.mrc", "c.contour", "c.ser", "c.cvcc", "g.vgr", "t.json", "mol.pdb",
-                         "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
+  for (const char *ok :
+       {"a.ari", "a.aria", "p.png", "p.JPG", "p.jpeg", "m.glb", "m.off", "v.rawiv", "v.mrc",
+        "c.contour", "c.ser", "c.cvcc", "g.vgr", "t.json", "mol.pdb", "mol.cif", "mol.mmcif",
+        "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
     EXPECT_EQ(sandbox_format_refusal(ok), "") << ok;
   for (const char *off : {"m.obj", "m.vtk", "m.ply", "m.stl", "m.fbx", "v.raw", "p.gif", "p.tiff",
                           "a.zip", "a.yaml", "s.svg", "clip.webm"}) {
@@ -212,6 +215,9 @@ TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
   }
   EXPECT_EQ(sandbox_format_refusal("v.rawiv", "volume"), "");
   EXPECT_EQ(sandbox_format_refusal("t.json", "heightfield"), "");
+  EXPECT_EQ(sandbox_format_refusal("mol.cif", "bytes"), "");
+  EXPECT_TRUE(contains(sandbox_format_refusal("mol.mmcif", "volume"),
+                       "is a PDBx/mmCIF molecule, which is not read as volume"));
   EXPECT_TRUE(contains(sandbox_format_refusal("v.rawiv", "city_bundle"), "not read as city_bundle"))
       << "a decoder that does not read it";
   EXPECT_EQ(sandbox_format_refusal("cvcpkg://cvc/phantom@1", "volume"), "") << "the registry's";
@@ -240,6 +246,10 @@ TEST(AriadneSandbox, TheSafeVerbsAreSortedAndNamed) {
   EXPECT_TRUE(sandbox_safe_verb("http-get")) << "SH11 binds it to its own origin";
   EXPECT_TRUE(sandbox_safe_verb("app-request-view")) << "its own gate: request.main_view (4.14)";
   EXPECT_TRUE(sandbox_safe_verb("app-view")) << "the document's own; a mount's call raises";
+  EXPECT_TRUE(sandbox_safe_verb("app-set-main-window"))
+      << "its own gate: request.main_window and the user (ARIADNE_SHELL_SH18b.md)";
+  EXPECT_TRUE(sandbox_safe_verb("app-put-back-main-window"))
+      << "the document's own; a mount's call raises";
   EXPECT_TRUE(sandbox_safe_verb("app-open")) << "its shell answers it, under request.open (SH14)";
   EXPECT_TRUE(sandbox_safe_verb("app-info")) << "its shell answers it, under request.open (SH14)";
   for (const char *grant : {"clipboard-set", "open-url", "file-pick", "http-upload", "quit",
@@ -581,12 +591,13 @@ struct MountFixture : ::testing::Test {
   cvc::app app;
   std::unique_ptr<AppRuntime> art;
   NullBackend be;
+  const char *shell_doc = kShellDoc; // the shell's document: a derived fixture's, set before SetUp
   void SetUp() override {
     dir = cvc_test::own_temp_path(
         "ariadne_sandbox_" +
         std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
-    const fs::path shell = write_file(dir, "shell.ari", kShellDoc);
+    const fs::path shell = write_file(dir, "shell.ari", shell_doc);
     art = std::make_unique<AppRuntime>(app, "ui.shell");
     art->set_backend(be);
     art->load(shell.string());
@@ -611,6 +622,18 @@ struct MountFixture : ::testing::Test {
     return val(app, "ui.shell.apps." + as + ".status");
   }
   std::string error(const std::string &as) { return val(app, "ui.shell.apps." + as + ".error"); }
+  // Run `program` in mount `as`, as a host's program, to its end: "" or how it failed.
+  std::string run(const std::string &as, const std::string &program) {
+    bool ended = false;
+    std::string how = "unset";
+    if (!rt().run_program_in_mount(as, program, [&](const std::string &h) {
+          ended = true;
+          how = h;
+        }))
+      return "not running";
+    pump_until(rt(), [&] { return ended; }, 20000);
+    return ended ? how : "timed out";
+  }
 };
 
 TEST_F(MountFixture, APythonBlockRefusesASandboxedMount) {
@@ -703,6 +726,36 @@ root:
              val(app, "ui.shell.includes.ok.data.t.error");
 }
 
+// ARIADNE_SHELL.md 4.6 a dataset whose uri: is its command line's argument is checked as one its
+// data: block names: the argv (relative to the slot's document) cannot take a sandboxed document
+// outside its own directory, and one inside it, or its args: default, loads.
+TEST_F(MountFixture, AnArgDatasetIsCheckedAsItsDataBlocksAre) {
+  write_file(dir, "secret.json", "{}");
+  write_file(dir, "apps/t.json", "{\"a\": 1}");
+  const fs::path doc = write_file(dir, "apps/arg.ari", R"(meta: { name: Arg, min_libcvc: "0.0.0" }
+args:
+  model: { type: string, default: t.json }
+data:
+  m: { uri: { arg: model }, as: json }
+root:
+  - text: hi
+)");
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.out.argv").value("--model secret.json");
+  EXPECT_EQ(open("out", doc), "refused");
+  EXPECT_TRUE(contains(error("out"), "data.m: 'secret.json' is outside its own directory"))
+      << error("out");
+  tree("ui.shell.apps.in.argv").value("--model apps/t.json");
+  EXPECT_EQ(open("in", doc), "open") << error("in");
+  EXPECT_TRUE(DataStore::of(app)->wait("ui.shell.includes.in.data.m", 10))
+      << val(app, "ui.shell.includes.in.data.m.status") + " " +
+             val(app, "ui.shell.includes.in.data.m.error");
+  EXPECT_EQ(open("dflt", doc), "open") << error("dflt");
+  EXPECT_TRUE(DataStore::of(app)->wait("ui.shell.includes.dflt.data.m", 10))
+      << val(app, "ui.shell.includes.dflt.data.m.status") + " " +
+             val(app, "ui.shell.includes.dflt.data.m.error");
+}
+
 // A mount granted (data-load) loads what its data: block may: a URI outside its directory or a
 // format off the list is refused at the call, and what it fetches is checked as a stranger's (an
 // archive named as a model is not unpacked). An empty URI, which closes a dataset, is not refused.
@@ -748,6 +801,68 @@ root:
       << val(app, at + "data.t.status") + " " + val(app, at + "data.t.error");
 }
 
+// A mounts: entry's data: is bound once, as it opens, before its init:. What that init: does to a
+// dataset stays: the frames that draw the entry afterwards do not bind its data: block again.
+TEST_F(MountFixture, AnEntrysDataIsBoundOnceAsItOpens) {
+  write_file(dir, "apps/a.json", "{\"from\": \"data\"}");
+  write_file(dir, "apps/b.json", "{\"from\": \"init\"}");
+  const fs::path doc = write_file(dir, "apps/re.ari", R"(meta: { name: Re, min_libcvc: "0.0.0" }
+data:
+  m: { uri: a.json, as: json }
+init: (begin (data-load "m" "b.json") (state-set "loaded" "yes"))
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.re.verbs").value("data-load");
+  ASSERT_EQ(open("re", doc), "open") << error("re");
+  const std::string at = "ui.shell.includes.re.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return val(app, at + "loaded") == "yes"; })) << "its init ran";
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  for (int frame = 0; frame < 5; ++frame) {
+    rt().render();
+    rt().drain();
+  }
+  const std::string node = store->resolve(at + "data.m");
+  EXPECT_TRUE(contains(val(app, node + ".uri"), "b.json"))
+      << "data.m is " << node << ", uri '" << val(app, node + ".uri") << "'";
+  EXPECT_TRUE(store->wait(at + "data.m", 10)) << val(app, node + ".status");
+}
+
+// A mount granted (data-generate) gets a dataset of its own, apart from a local caller's same
+// request, and the files its generator makes are decoded, not checked by name as fetched ones are
+// (a .f32 is off the list).
+TEST_F(MountFixture, AGrantedDataGenerateIsTheMountsOwn) {
+  register_data_generator(app, "files_test", [](DataDecode &) {
+    const auto bytes = [](const char *s) { return std::make_shared<const std::string>(s); };
+    return std::vector<cvc::archive::file>{{"terrain.f32", bytes("0000")},
+                                           {"world.json", bytes("{}")}};
+  });
+  register_data_decoder(app, "city_bundle", [](DataDecode &d) {
+    d.out("decoded").value(std::to_string(d.files.size()));
+  });
+  const fs::path doc = write_file(dir, "apps/gn.ari", R"(meta: { name: Gn, min_libcvc: "0.0.0" }
+init: (begin (data-generate "g" "files_test") (state-set "made" "yes"))
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.gn.verbs").value("data-generate");
+  ASSERT_EQ(open("gn", doc), "open") << error("gn");
+  const std::string at = "ui.shell.includes.gn.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return val(app, at + "made") == "yes"; })) << "its init ran";
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  ASSERT_TRUE(store->wait(at + "data.g", 10))
+      << val(app, at + "data.g.status") << " " << val(app, at + "data.g.error");
+  const std::string mounts = store->resolve(at + "data.g");
+  EXPECT_EQ(val(app, mounts + ".decoded"), "2") << "decoded, not refused by name";
+  DataSpec local;
+  local.name = "g";
+  local.generate = "files_test";
+  local.params = "{}";
+  local.base = store->base_of("ui.shell.includes.gn");
+  const std::string trusted = store->bind("ui.local", local);
+  EXPECT_NE(trusted, mounts) << "the mount's request is a stranger's, its own dataset";
+}
+
 TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {
   rt().set_scene_capable(true); // a host that draws scenes (arigl's), so the scene is not refused
   write_file(dir, "apps/m.obj", "v 0 0 0\n");
@@ -765,6 +880,34 @@ root:
   EXPECT_EQ(status, "refused");
   EXPECT_TRUE(contains(error("obj"), "its scene's 'model': 'm.obj' is a .obj file"))
       << error("obj");
+}
+
+// A mount granted (data-save) and (data-save-files) saves in its own directory: a relative FILE
+// lands there, not beside the shell's document, and a FILE or TARGET that leaves it is refused
+// (a PermissionError) with nothing written.
+TEST_F(MountFixture, AGrantedDataSaveWritesOnlyInItsOwnDirectory) {
+  const fs::path doc = write_file(dir, "apps/sv.ari", R"(meta: { name: Sv, min_libcvc: "0.0.0" }
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.sv.verbs").value("data-save, data-save-files");
+  ASSERT_EQ(open("sv", doc), "open") << error("sv");
+  cvc::point_classes pc;
+  pc.add("seeds", 1, 2, 3);
+  cvc::state::instance(app)("ui.shell.includes.sv.pts")
+      .data(boost::any(std::make_shared<const cvc::point_classes>(pc)));
+  EXPECT_EQ(run("sv", R"((data-save "pts" "own.vgr"))"), "");
+  EXPECT_TRUE(fs::exists(dir / "apps" / "own.vgr")) << "in its own directory";
+  EXPECT_FALSE(fs::exists(dir / "own.vgr")) << "not beside the shell's document";
+  for (const std::string &file : {std::string("../out.vgr"), (dir / "abs.vgr").generic_string()}) {
+    const std::string how = run("sv", "(data-save \"pts\" \"" + file + "\")");
+    EXPECT_TRUE(contains(how, "outside its own directory")) << file << ": " << how;
+  }
+  EXPECT_FALSE(fs::exists(dir / "out.vgr"));
+  EXPECT_FALSE(fs::exists(dir / "abs.vgr"));
+  const std::string how = run("sv", R"((data-save-files "t" "../bundle"))");
+  EXPECT_TRUE(contains(how, "outside its own directory")) << how;
+  EXPECT_FALSE(fs::exists(dir / "bundle"));
 }
 
 // The built-in Stanford bunny (`<any name>.bunny`) is a mesh compiled into libcvc: its reader opens
@@ -1197,6 +1340,94 @@ root:
   EXPECT_TRUE(named) << "the link is skipped, named";
 }
 
+// ---- a link through a read-only hole --------------------------------------------------------
+
+// A shell that shares its theme, for reading only: each application it opens may hold
+// access.settings.read, and reaches the theme at host.settings.theme, read-only.
+const char *const kReadOnlySettingsShellDoc = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+shares:
+  settings:
+    theme: settings.theme
+state:
+  settings.theme: light
+root:
+  - mounts: apps
+    grants: [access.settings.read]
+)";
+
+struct ReadOnlySettingsFixture : MountFixture {
+  ReadOnlySettingsFixture() { shell_doc = kReadOnlySettingsShellDoc; }
+};
+
+// A sandboxed document's own load: links what it loads read-write to its read-only settings hole.
+// The link reads the shell's setting through the hole, but a write through it is refused at the
+// hole, with the hole named: from a program (on the link, below it, atomically, as data) or a
+// widget's seed, it never reaches the shell's key. It did in process: the write followed the
+// whole chain, whatever each link on it allowed (found by reading the code for #1789). A
+// read-write link to the document's own key still writes it, and a write straight to the
+// read-only hole still stays on the hole.
+TEST_F(ReadOnlySettingsFixture, ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget) {
+  write_file(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+root:
+  - checkbox: mine
+    bind: own.flag
+    def: true
+  - checkbox: theirs
+    bind: s.flag
+    def: true
+)");
+  const char *const outer = R"(meta: { name: Outer, min_libcvc: "0.0.0" }
+requires: [{name: access.settings.read, optional: true}]
+state: { mine: m }
+root:
+  - load: ./inner.ari
+    as: inner
+    link:
+      s: { to: host.settings.theme, mode: rw }
+      own: mine
+)";
+  const fs::path doc = write_file(dir, "apps/outer.ari", outer);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.outer.grants").value("access.settings.read");
+  ASSERT_EQ(open("outer", doc), "open") << error("outer");
+  const std::string sub = "ui.shell.includes.outer";
+  const std::string hole = sub + ".host.settings.theme";
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    cvc::state *s = tree.findDescendant(sub + ".includes.inner.s");
+    cvc::state *h = tree.findDescendant(hole);
+    return s && s->isLink() && h && h->isLink() && val(app, sub + ".mine.flag") == "1";
+  })) << "the hole, the load:'s links, and its widgets drawn";
+  ASSERT_FALSE(tree.findDescendant(hole)->linkWritable()) << "the settings hole is read-only";
+  // The shell's setting as it was: its value, no keys below it, no data.
+  cvc::state &theme = tree("ui.shell.settings.theme");
+  const auto untouched = [&](const std::string &what) {
+    EXPECT_EQ(theme.value(), "light") << what;
+    EXPECT_TRUE(theme.childNames().empty()) << what;
+    EXPECT_TRUE(theme.data().empty()) << what;
+  };
+  untouched("a widget's seed below the link");
+  EXPECT_EQ(run("outer", "(state-set \"seen\" (state-get \"includes.inner.s\"))"), "");
+  EXPECT_EQ(val(app, sub + ".seen"), "light") << "it reads the shell's setting through the hole";
+  // The writes through the link to the read-only hole.
+  const std::vector<std::string> writes = {
+      "(state-set \"includes.inner.s\" \"dark\")",
+      "(state-set \"includes.inner.s.x\" \"1\")",
+      "(state-swap \"includes.inner.s\" \"dark\")",
+      "(state-data-set \"includes.inner.s\" \"dark\")",
+      "(state-set-tree \"includes.inner.s\" (dict \"k\" 1))",
+  };
+  for (const std::string &program : writes) {
+    const std::string how = run("outer", program);
+    EXPECT_TRUE(contains(how, "Cannot write through read-only link: " + hole)) << program << how;
+    untouched(program);
+  }
+  // The read-write link to its own key writes it; a write straight to the hole stays on it.
+  EXPECT_EQ(run("outer", "(state-set \"includes.inner.own\" \"x\")"), "");
+  EXPECT_EQ(val(app, sub + ".mine"), "x");
+  EXPECT_EQ(run("outer", "(state-set \"host.settings.theme\" \"dark\")"), "");
+  EXPECT_EQ(val(app, "ui.shell.settings.theme"), "light");
+}
+
 // A scene node's bind at the app root refuses the mount, named, as its files off the list do.
 TEST_F(MountFixture, ASceneBindAtTheAppRootRefusesTheMount) {
   rt().set_scene_capable(true);
@@ -1463,6 +1694,49 @@ TEST(AriadneSandbox, AnEmbeddedTextureIsReadByItsBytes) {
   EXPECT_FALSE(textured(lying, stranger));
 }
 
+// A trusted model's embedded PNG, JPEG, GIF, BMP or WebP texture is decoded from its bytes, with no
+// temporary file (a sandbox process may open none: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d):
+// with nowhere to write one, it still decodes, its pixels as the file's.
+TEST(AriadneSandbox, ATrustedModelsEmbeddedTextureNeedsNoTemporaryFile) {
+  if (!cvc::can_read_model_from_memory(".glb"))
+    GTEST_SKIP() << "libcvc built without Assimp";
+  const TempPath dir("ariadne_sandbox_no_temp");
+  write_file(dir, "a_file", "x");
+  const std::string nowhere = (dir / "a_file" / "tmp").string(); // under a file: nothing goes there
+  std::map<std::string, std::string> saved; // the variables decode_embedded_compressed reads
+  const auto set = [](const char *k, const std::string &v) {
+#ifdef _WIN32
+    _putenv_s(k, v.c_str());
+#else
+    if (v.empty())
+      unsetenv(k);
+    else
+      setenv(k, v.c_str(), 1);
+#endif
+  };
+  for (const char *k : {"TMPDIR", "TMP", "TEMP"}) {
+    const char *v = std::getenv(k);
+    saved[k] = v ? v : "";
+    set(k, nowhere);
+  }
+  cvc::app app;
+  for (const std::string &pic : {png_1x1(), kGif1x1}) {
+    const std::string bytes = glb(R"({"bufferView":3,"mimeType":"image/png"})", pic);
+    const cvc::model m = cvc::read_model_from_memory(app, bytes.data(), bytes.size(), "glb");
+    const cvc::material *mat = drawn_with(m);
+    EXPECT_TRUE(mat && mat->has_base_color_texture()); // not ASSERT: the variables go back
+    if (!mat || !mat->has_base_color_texture())
+      continue;
+    const cvc::image &tex = mat->base_color_texture;
+    EXPECT_EQ(tex.format(), cvc::image::pixel_format::RGBA);
+    EXPECT_EQ(tex.type(), cvc::image::data_type::u8);
+    if (pic == png_1x1())
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(tex.data()), 4), "\xc8\x64\x32\xff");
+  }
+  for (const auto &[k, v] : saved)
+    set(k.c_str(), v);
+}
+
 // An AVIF or HEIC picture has an ftyp box as an MP4 does; neither is a video, so neither passes
 // (ImageMagick decodes both).
 TEST(AriadneSandbox, AnAvifOrHeicPictureIsNotAnMp4) {
@@ -1650,6 +1924,117 @@ root:
     EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), own ? "not isolated" : "");
   }
   fs::remove_all(dir);
+}
+
+// --- S2c (F2) ---
+
+// R2b SF-1, ItSeesAndStopsOnlyItsOwnProcesses' for the priority verbs (S3d.2): since S2c the core
+// set-priority and get-priority reach a pid the caller's owner may see. A sandboxed program's
+// (set-priority pid p) and (get-priority pid) of another's process raise PermissionError, as its
+// kill does, and the shell's process keeps its priority; its own it may change and read. Before,
+// the box lowered the shell's process and read its priority.
+TEST(AriadneSandbox, F2_ItSetsAndGetsOnlyItsOwnProcessesPriorities) {
+  cvc::app app;
+  Loaded doc(app, "shell", "priorities");
+  AppRuntime &art = doc.art;
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("remote:https://apps.example.org")), "");
+  LaneProcess shell;
+  shell.program = "(begin (state-set \"pid\" (self-pid)) (while t (sleep 0.01)))";
+  shell.name = "shell-loop";
+  shell.scope = "shell";
+  art.runtime().start_process(std::move(shell));
+  LaneProcess own;
+  own.program = "(begin (state-set \"pid\" (self-pid)) (while t (sleep 0.01)))";
+  own.name = "box-loop";
+  own.scope = box;
+  art.runtime().start_process(std::move(own));
+  for (int i = 0; i < 50 && (val(app, "shell.pid").empty() || val(app, box + ".pid").empty()); ++i)
+    art.drain();
+  const std::string theirs = val(app, "shell.pid"), mine = val(app, box + ".pid");
+  ASSERT_FALSE(theirs.empty());
+  ASSERT_FALSE(mine.empty());
+  const auto base_of = [&](const std::string &pid) {
+    EXPECT_EQ(
+        run_in(art, "shell", "(state-set \"base\" (get-attr (get-priority " + pid + ") \"base\"))"),
+        "");
+    return val(app, "shell.base");
+  };
+  const std::string before = base_of(theirs);
+  ASSERT_NE(before, "");
+  ASSERT_NE(before, "19");
+  for (const std::string &call :
+       {"(set-priority " + theirs + " 19)", "(get-priority " + theirs + ")"}) {
+    const std::string verb = call.substr(1, call.find(' ') - 1);
+    const std::string how = run_in(art, box, call);
+    EXPECT_TRUE(contains(how, "PermissionError: " + verb + ": process " + theirs +
+                                  " is not this sandboxed document's"))
+        << call << " -> " << how;
+  }
+  for (int i = 0; i < 3; ++i)
+    art.drain();
+  EXPECT_EQ(base_of(theirs), before) << "the box changed the shell's process's priority";
+  ASSERT_EQ(run_in(art, box,
+                   "(begin (state-set \"set\" (set-priority " + mine +
+                       " 19)) (state-set \"base\" (get-attr (get-priority " + mine +
+                       ") \"base\")))"),
+            "");
+  EXPECT_EQ(val(app, box + ".set"), "true") << "its own it may";
+  EXPECT_EQ(val(app, box + ".base"), "19");
+}
+
+// R2b SF-1 with a host's foreign_pid (ari-sandbox's, sandbox_programs.cpp): a pid the program's
+// scheduler does not have, which the host calls another's, raises PermissionError for a
+// sandboxed program's set-priority and get-priority, as for its kill; one it does not is unknown,
+// #f and nil, as before. Before, the foreign pid was unknown too.
+TEST(AriadneSandbox, F2_AForeignPidsPriorityIsRefused) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  ASSERT_EQ(set_scope_principal(app, "doc.includes.box", as("file:/tmp/apps")), "");
+  se::channel_policy channels;
+  se::document_scope document;
+  constexpr std::int64_t kForeign = 900001, kUnknown = 900002;
+  ProgramHost::Hooks hooks;
+  hooks.foreign_pid = [](std::int64_t pid) { return pid == kForeign; };
+  ProgramHost host(app, "doc", "owner#1", &channels, &document, std::move(hooks));
+  se::async_scheduler &sched = app.exec_scheduler();
+  const std::string box = "doc.includes.box";
+  // Runs `program` at the box to its end: "" or how it failed.
+  const auto run = [&](const std::string &program) {
+    // The context outlives the program: its natives point into it.
+    const std::shared_ptr<ProgramContext> pc =
+        host.make_context(box, sched, app.exec_async_host(), std::nullopt,
+                          std::make_shared<const NotifyScope>(), nullptr, nullptr, nullptr);
+    se::execute_options opts;
+    opts.env = pc->env;
+    opts.owner = host.owner();
+    opts.owner_root = host.root();
+    opts.root_path = box;
+    const int pid = sched.execute(program, opts);
+    sched.sync_run(100000, 5.0);
+    const std::optional<se::process_info> info = sched.get_process_info(pid);
+    std::string how;
+    if (info && info->status == se::process_status::failed)
+      how = se::exception_summary(sched.get_exit_exception(pid).value_or(se::value_t()));
+    else if (!info || info->status != se::process_status::terminated)
+      how = "did not end: " + sched.get_exit_error(pid).value_or("?");
+    sched.reap(pid);
+    return how;
+  };
+  const std::string foreign = std::to_string(kForeign), unknown = std::to_string(kUnknown);
+  for (const std::string &call :
+       {"(set-priority " + foreign + " 19)", "(get-priority " + foreign + ")"}) {
+    const std::string verb = call.substr(1, call.find(' ') - 1);
+    const std::string how = run(call);
+    EXPECT_TRUE(contains(how, "PermissionError: " + verb + ": process " + foreign +
+                                  " is not this sandboxed document's"))
+        << call << " -> " << how;
+  }
+  ASSERT_EQ(run("(begin (state-set \"set\" (set-priority " + unknown +
+                " 19)) (state-set \"get\" (is-null (get-priority " + unknown + "))))"),
+            "");
+  EXPECT_EQ(val(app, box + ".set"), "false");
+  EXPECT_EQ(val(app, box + ".get"), "true");
 }
 
 } // namespace

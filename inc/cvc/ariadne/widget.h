@@ -14,9 +14,11 @@
 // Widget tree from a .ari document; the state-tree layout, expressions, and the
 // full widget vocabulary follow the roadmap (docs/roadmap/CVCGL-UI-DSL-ROADMAP.md).
 
+#include <cstdint>
 #include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
+#include <exception>
 #include <memory>
 #include <string>
 #include <utility>
@@ -188,6 +190,37 @@ struct Extent {
   bool is_set() const { return unit != Unit::Auto; }
 };
 
+// A §3.0.3b size or track value as text: "50%" (or a bare 0<v<1 fraction) a percent, "", "auto"
+// or 0 auto (fit), any other number px. Text that is no number is auto. The loader reads a
+// document's sizes with it, and a table its columns' widths from state (columns: {bind}).
+inline Extent extent_from_text(const std::string &s) {
+  Extent e;
+  if (s.empty() || s == "auto")
+    return e;
+  if (s.back() == '%') {
+    e.unit = Unit::Percent;
+    try {
+      e.value = std::stof(s.substr(0, s.size() - 1));
+    } catch (const std::exception &) {
+    }
+    return e;
+  }
+  try {
+    const float v = std::stof(s);
+    if (v == 0.0f) {
+      // 0 = auto axis / no constraint (§3.0.3: "0 = auto", "0 = unbounded")
+    } else if (v > 0.0f && v < 1.0f) { // a fraction -> percent
+      e.unit = Unit::Percent;
+      e.value = v * 100.0f;
+    } else {
+      e.unit = Unit::Px;
+      e.value = v;
+    }
+  } catch (const std::exception &) {
+  }
+  return e;
+}
+
 // A widget's sizing within its parent's layout (§3.0.3): a hint plus optional
 // min/max floors/ceilings, per axis. All-Auto = let the backend/toolkit size it.
 struct Size {
@@ -342,6 +375,12 @@ struct RowSelect {
 struct TableSpec {
   std::vector<TableColumn> columns;
   std::string rows;
+  // Columns and cells from state (`columns: {bind: key}`, `cells: {bind: key}`), read each frame:
+  // column j is <columns_bind>.<j>'s label, width and sort, for j = 0, 1, ... while it exists (in
+  // place of `columns` and the layout's col_widths); row i's cell j is the text at
+  // <cells_bind>.<i>.<j> (in place of the children). "" : the document's.
+  std::string columns_bind;
+  std::string cells_bind;
   // The rows' selection (`select:`, `selection:`, `on_select:`, `on_activate:`), and `row_key`,
   // what names row {i} in it: a state path or an expression, `{i}` the row, as a cell's bind is
   // ("" : the row's index).
@@ -381,6 +420,10 @@ using StateSeeds = std::vector<std::pair<std::string, std::string>>;
 // a repeat: each frame, and freed, on a small stack).
 struct WidgetNode {
   Kind kind = Kind::Group;
+  // Document coverage (doc_coverage.h): the element of the document this widget was parsed from,
+  // an index into the app's document table; 0 with coverage off. An include:'s widget has its
+  // unit's. A repeat: copy carries it.
+  std::uint32_t origin = 0;
 
   std::string id;    // stable widget id suffix; defaults to `label`
   std::string label; // display text / window title / menu name
@@ -543,6 +586,9 @@ struct WidgetNode {
   // §3.0.2 a group's `max_width:` (document px, > 0): its children's line is at most this wide,
   // the column centred in a wider room (Backend::begin_max_width). 0: the room it has.
   double max_width = 0.0;
+  // §3.0.2 a group's `scroll: true`: its children in a region as tall as the room left below it in
+  // its window, scrolled on their own (Backend::begin_scroll).
+  bool scroll = false;
   float frame_border = -1.0f; // §3.0.3b: widget/window border width in px; <0 = backend default
 
   // Window `closable:` (default true): a close (X) button in its title bar; its open state persists
@@ -679,10 +725,13 @@ struct WidgetNode {
   // drawn after the subtree's. `log_y` is "1" / "0", or a state path or computed expression read
   // each frame (a checkbox can switch it). `cursor` names the x of a play-head line and `pick` the
   // path a click writes the nearest x to (each a state path; the cursor may be an expression).
+  // `x_time` is "" (plain numbers), "utc" or "local" (x is Unix seconds, shown as times), or a
+  // state path or computed expression read each frame whose value says which.
   std::vector<ChartSeriesBind> chart_series;
   std::string log_y = "0";
   ChartLegend legend = ChartLegend::Top;
   std::string x_label;
+  std::string x_time;
   std::string cursor;
   std::string pick;
 
@@ -1170,7 +1219,7 @@ inline Widget plot(std::string label, std::string bind, double lo = 0.0, double 
 
 // Read-only curves (Kind::Chart): the plot subtree at `bind` (host.set_plot's), and/or `series`
 // entries, `height` pixels tall where the backend has pixels. Set log_y / legend / x_label /
-// cursor / pick on the result.
+// x_time / cursor / pick on the result.
 inline Widget chart(std::string label, std::string bind, std::vector<ChartSeriesBind> series = {},
                     double height = 160.0) {
   Widget w;

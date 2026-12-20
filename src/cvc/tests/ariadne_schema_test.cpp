@@ -425,9 +425,15 @@ const Mistake kMistakes[] = {
      "windows:\n  - window: W\n    children:\n      - type: table\n        columns:\n          "
      "- {label: a, wdth: 9}\n",
      "/windows/0/children/0/columns/0", "unknown key 'wdth'", 0, 0},
-    {"a table's cells: that is not a list",
+    {"a table's cells: that is neither a list nor {bind}",
+     "windows:\n  - window: W\n    children:\n      - type: table\n        cells: 3\n",
+     "/windows/0/children/0/cells", "is not any of the forms this key takes", 5, 16},
+    {"a table's cells: map that is not {bind}",
      "windows:\n  - window: W\n    children:\n      - type: table\n        cells: {text: a}\n",
-     "/windows/0/children/0/cells", "a map is the wrong type here", 5, 16},
+     "/windows/0/children/0/cells", "unknown key 'text'", 5, 17},
+    {"a table's columns: map that is not {bind}",
+     "windows:\n  - window: W\n    children:\n      - type: table\n        columns: {bnd: c}\n",
+     "/windows/0/children/0/columns", "unknown key 'bnd'", 5, 19},
     // §14.5 the custom types libcvc bundles have their entries
     {"a misspelt key on a bundled node type",
      "scene:\n  nodes:\n    - node: w\n      type: water\n      swell_heigth: 2\n",
@@ -500,6 +506,10 @@ const char *const kValid[] = {
     "            bind: search.res.packages.{i}.name\n          - text: x\n          - text: y\n",
     "root:\n  - table: T\n    rows: 3\n    columns: [a, b]\n    cells: [{text: \"{i}\"}, {text: "
     "b}]\n",
+    // ... its columns and cells from state
+    "windows:\n  - window: W\n    children:\n      - type: table\n        id: runs\n"
+    "        rows: runs.rows\n        columns: {bind: runs.columns}\n"
+    "        cells: {bind: runs.cells}\n        select: single\n        row_key: runs.keys.{i}\n",
     // state: (§5.3): nested and dotted keys, an app-root one, a list, nothing, a flag
     "state:\n  run: {crop: 600, paused: 0, name: x}\n  view.camera: follow\n  /app.theme: dark\n"
     "  pos: [1, 2, 3]\n  empty:\n  ready: true\n",

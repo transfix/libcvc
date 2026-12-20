@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cvc/ariadne/conference/room_aoi.h>
+#include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_pose_relay.h>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/pose_stream.h>
@@ -48,8 +49,31 @@ struct viewer {
   std::uint64_t key_tick = 0; // its stream's last restart that was written (0: none yet)
   double rtt_ms = -1.0;
   bool on_lane = false; // its stream is the acked one on its pose lane
+  std::map<std::string, entity_interest> interest; // by entity pid (entity_enter_m > 0)
 };
 } // namespace
+
+bool step_entity_interest(entity_interest &s, double d, double enter_m, double exit_m,
+                          std::uint64_t tick, std::uint64_t dwell_ticks) noexcept {
+  exit_m = std::max(exit_m, enter_m);
+  if (d <= enter_m || (s.in && d <= exit_m)) {
+    s.in = true;
+    s.beyond = false;
+    return true;
+  }
+  if (!s.in)
+    return false;
+  // In, and past the exit radius: out once it has stayed there long enough.
+  if (!s.beyond) {
+    s.beyond = true;
+    s.beyond_since = tick;
+  }
+  if (tick >= s.beyond_since + dwell_ticks) {
+    s.in = false;
+    s.beyond = false;
+  }
+  return s.in;
+}
 
 struct room_pose_relay::impl {
   config cfg;
@@ -130,13 +154,30 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
   struct pose_of {
     std::string pid;
     cvc::physics::body_state state;
-    double steer; // a driver's vehicle's (OW5n)
+    double steer;       // a driver's vehicle's (OW5n)
+    std::string joints; // a humanoid's joint block (humanoid@1)
   };
   std::vector<pose_of> poses;
   poses.reserve(pids.size());
-  for (const std::string &pid : pids)
-    poses.push_back(pose_of{pid, server.state(pid), server.steer(pid)});
+  for (const std::string &pid : pids) {
+    pose_of p{pid, server.state(pid), server.steer(pid), std::string()};
+    humanoid_pose joints;
+    if (server.humanoid_pose(pid, joints))
+      p.joints = encode_humanoid_pose(joints);
+    poses.push_back(std::move(p));
+  }
   const std::uint64_t tick = server.tick();
+  // The entities a participant drives or is: in every viewer's area of interest (or its own).
+  const bool aoi_on = entities && m.cfg.entity_enter_m > 0.0;
+  std::set<std::string> ridden;
+  std::map<std::string, std::set<std::string>> own; // viewer -> the entities it drives or is
+  if (aoi_on)
+    for (const std::string &pid : pids)
+      for (const std::uint64_t id : {server.drives(pid), server.embodies(pid)})
+        if (id != 0) {
+          ridden.insert(entity_pid(id));
+          own[pid].insert(entity_pid(id));
+        }
 
   std::vector<pose_subject> subjects;
   for (const std::string &pid : pids) {
@@ -147,6 +188,7 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
       v.rtt_ms = r == m.rtts.end() ? -1.0 : r->second;
       v.interval = pose_send_interval_steps(v.rtt_ms);
       v.phase = m.next_phase++;
+      v.enc.set_joints_interval(m.cfg.joints_interval_ticks);
     }
     // On its lane or on its connection: a switch restarts the stream (a keyframe on the new path).
     const bool lane_now = m.lane && m.lane->carries(pid);
@@ -167,6 +209,7 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
       s.pid = subject;
       s.state = each.state;
       s.steer = each.steer;
+      s.joints = each.joints;
       const aoi_tier tier = aoi ? aoi->tier(pid, subject) : aoi_tier::inner;
       if (!key && tier != aoi_tier::inner) {
         const std::uint64_t last = v.enc.last_sent_tick(subject);
@@ -177,12 +220,35 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
     if (entities) {
       // Where this viewer stands, for the entities' distances.
       const cvc::physics::vec3 at = server.state(pid).position;
+      if (aoi_on) { // forget the interest in entities that went
+        std::set<std::string> listed;
+        for (const pose_subject &e : *entities)
+          listed.insert(e.pid);
+        for (auto it = v.interest.begin(); it != v.interest.end();)
+          it = listed.count(it->first) ? std::next(it) : v.interest.erase(it);
+      }
+      const auto mine = own.find(pid);
       for (const pose_subject &e : *entities) {
+        const double d = std::hypot(e.state.position.x - at.x, e.state.position.y - at.y);
+        if (aoi_on) {
+          entity_interest &in = v.interest[e.pid];
+          const bool was = in.in;
+          bool now = step_entity_interest(in, d, m.cfg.entity_enter_m, m.cfg.entity_exit_m, tick,
+                                          m.cfg.entity_dwell_ticks);
+          if (!now && ((mine != own.end() && mine->second.count(e.pid)) ||
+                       (m.cfg.entity_ridden_for_all && ridden.count(e.pid)))) {
+            in.in = now = true; // always in: one it, or anyone, rides
+            in.beyond = false;
+          }
+          if (now != was)
+            ++(now ? m.st.entity_in : m.st.entity_out);
+          if (!now)
+            continue; // out of its interest: in the next snapshot's gone, if it was sent
+        }
         pose_subject s = e;
         if (!key) {
           std::uint64_t every = m.cfg.entity_interval_ticks;
           if (m.cfg.entity_near_m > 0.0) {
-            const double d = std::hypot(e.state.position.x - at.x, e.state.position.y - at.y);
             if (d > m.cfg.entity_near_m)
               every = d <= std::max(m.cfg.entity_far_m, m.cfg.entity_near_m)
                           ? m.cfg.push_interval_ticks

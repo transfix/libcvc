@@ -8,8 +8,11 @@
 #include <cvc/ariadne/conference/room_pose_relay.h>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h>
+#include <cvc/ariadne/humanoid_pose.h> // humanoid@1's joint block
 #include <cvc/ariadne/pose_stream.h>
+#include <cvc/ariadne/world_rules.h>
 #include <cvc/core/app.h>
+#include <cvc/physics/g1_walker.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_transport.h>
 #include <gtest/gtest.h>
@@ -128,7 +131,7 @@ TEST(PoseStream, AVehiclesSpinAndSteeringRideTheStream) {
   s.steer = 0.123456;
   const cvc::pose_snapshot s1 = enc.encode(50, {s}, 120);
   enc.commit();
-  EXPECT_EQ(s1.carries, cvc::pose_snapshot::kCarriesMotion);
+  EXPECT_NE(s1.carries & cvc::pose_snapshot::kCarriesMotion, 0u);
   ASSERT_EQ(s1.entries.size(), 1u);
   EXPECT_EQ(s1.entries[0].wx, 100) << "mrad/s";
   EXPECT_EQ(s1.entries[0].wy, -200);
@@ -234,6 +237,60 @@ TEST(PoseStream, GoneSlotsAndOutOfStepSnapshots) {
   EXPECT_EQ(s5.entries[0].pid, "a");
   ASSERT_TRUE(dec.decode(s5, out));
   EXPECT_NEAR(out[0].state.position.x, 1.6, 1e-9);
+}
+
+// The decoder reports what the stream stopped carrying: a slot in a snapshot's gone, and one a
+// keyframe leaves out, each as a gone sample with no state -- once, on the reliable stream and the
+// acked one alike.
+TEST(PoseStream, TheDecoderReportsWhatTheStreamNoLongerCarries) {
+  const auto gone_of = [](const std::vector<cvc::ariadne::pose_sample> &out) {
+    std::vector<std::string> g;
+    for (const auto &smp : out)
+      if (smp.gone)
+        g.push_back(smp.pid);
+    return g;
+  };
+  for (const bool acked : {false, true}) {
+    pose_stream_encoder enc;
+    pose_stream_decoder dec;
+    enc.set_acked(acked);
+    dec.set_bases(acked ? 8 : 1);
+    const auto send = [&](std::uint64_t tick, const std::vector<pose_subject> &subjects) {
+      const cvc::pose_snapshot snap = enc.encode(tick, subjects, 120);
+      if (acked)
+        enc.ack(snap.seq);
+      else
+        enc.commit();
+      std::vector<cvc::ariadne::pose_sample> out;
+      EXPECT_TRUE(dec.decode(snap, out));
+      return out;
+    };
+    std::vector<cvc::ariadne::pose_sample> out =
+        send(1, {subject("a", walking(1, 0, 0, 0)), subject("~e1", walking(2, 0, 1, 0)),
+                 subject("~e2", walking(3, 0, 1, 0))});
+    EXPECT_TRUE(gone_of(out).empty());
+    out = send(3, {subject("a", walking(1, 0, 0, 0)), subject("~e2", walking(3.1, 0, 1, 0))});
+    EXPECT_EQ(gone_of(out), (std::vector<std::string>{"~e1"})) << "acked " << acked;
+    for (const auto &smp : out)
+      if (smp.gone)
+        EXPECT_EQ(smp.state.position.x, 0.0) << "a gone sample has no state";
+    out = send(5, {subject("a", walking(1, 0, 0, 0)), subject("~e2", walking(3.2, 0, 1, 0))});
+    EXPECT_TRUE(gone_of(out).empty()) << "once";
+    // A keyframe that leaves one out.
+    enc.reset();
+    out = send(7, {subject("a", walking(1, 0, 0, 0))});
+    EXPECT_EQ(gone_of(out), (std::vector<std::string>{"~e2"})) << "acked " << acked;
+    // Back again: named, where it is.
+    out = send(9, {subject("a", walking(1, 0, 0, 0)), subject("~e1", walking(40, 0, 1, 0))});
+    EXPECT_TRUE(gone_of(out).empty());
+    bool named = false;
+    for (const auto &smp : out)
+      if (smp.pid == "~e1") {
+        named = true;
+        EXPECT_NEAR(smp.state.position.x, 40.0, 1e-3);
+      }
+    EXPECT_TRUE(named);
+  }
 }
 
 // A participant not due this step stays known (no gone), and gets no entry.
@@ -460,6 +517,113 @@ TEST(RoomEntities, AFarEntityComesLessOften) {
   EXPECT_GE(got["~e3"], 1) << "beyond, but still";
 }
 
+// An entity comes into a viewer's interest at once within the enter radius, stays in while inside
+// the exit radius, and goes out only after the dwell past it, a return inside restarting the count.
+TEST(RoomEntities, EntityInterestEntersAtOnceAndLeavesAfterItsDwell) {
+  rc::entity_interest s;
+  EXPECT_FALSE(rc::step_entity_interest(s, 80.0, 50.0, 60.0, 0, 10)) << "outside: never was in";
+  EXPECT_FALSE(rc::step_entity_interest(s, 55.0, 50.0, 60.0, 1, 10)) << "between: not in yet";
+  EXPECT_TRUE(rc::step_entity_interest(s, 49.0, 50.0, 60.0, 2, 10)) << "inside: in at once";
+  EXPECT_TRUE(rc::step_entity_interest(s, 58.0, 50.0, 60.0, 3, 10)) << "between: stays in";
+  EXPECT_TRUE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 4, 10))
+      << "past exit: the dwell starts";
+  EXPECT_TRUE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 13, 10));
+  EXPECT_TRUE(rc::step_entity_interest(s, 59.0, 50.0, 60.0, 14, 10)) << "back inside exit";
+  EXPECT_TRUE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 20, 10)) << "the dwell starts again";
+  EXPECT_TRUE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 29, 10));
+  EXPECT_FALSE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 30, 10)) << "out after the dwell";
+  EXPECT_FALSE(rc::step_entity_interest(s, 55.0, 50.0, 60.0, 31, 10)) << "between: stays out";
+  rc::entity_interest t;
+  EXPECT_TRUE(rc::step_entity_interest(t, 50.0, 50.0, 0.0, 0, 0)) << "exit below enter: enter";
+  EXPECT_FALSE(rc::step_entity_interest(t, 50.5, 50.0, 0.0, 1, 0)) << "no dwell: out at once";
+}
+
+// With entity_enter_m, a viewer gets only the entities in its area of interest: a far one never
+// comes; one that drives away goes into the viewer's gone after the dwell, and its client lets it
+// go (not shown, not held); driving back, it comes again, named where it is.
+TEST(RoomEntities, AViewerGetsOnlyTheEntitiesInItsInterest) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon server(holon_role::server);
+  server.add_participant("viewer", false, walking(0, 0, 0, 0));
+  capture_transport tp;
+  tp.connected = {"viewer"};
+  rc::room_pose_relay::config cfg;
+  cfg.entity_enter_m = 50.0;
+  cfg.entity_exit_m = 60.0;
+  cfg.entity_dwell_ticks = 24;
+  rc::room_pose_relay relay(cfg);
+  relay.add_transport(&tp);
+  relay.set_rtt("viewer", 20.0); // a snapshot every step
+  cvc::app app;
+  rc::write_room_entities(app, "r", {entity(1, "lead"), entity(2, "far")});
+  holon client(holon_role::client);
+  cvc::ariadne::entity_playout playout;
+  pose_stream_decoder dec;
+  const double dt = server.clock().fixed_dt();
+  std::map<std::string, int> got;
+  int gone_lead = 0;
+  double x1 = 10.0;
+  std::uint64_t step = 0;
+  const auto run = [&](int steps, double v1) {
+    for (int i = 0; i < steps; ++i, ++step) {
+      server.advance(2 * dt);
+      x1 += 2 * dt * v1;
+      const std::vector<pose_subject> ents = {subject("~e1", walking(x1, 0, v1, 0)),
+                                              subject("~e2", walking(300.0, 0, 0, 0))};
+      tp.sent.clear();
+      relay.step(server, step, nullptr, &ents);
+      for (const auto &[viewer, snap] : tp.sent) {
+        std::vector<cvc::ariadne::pose_sample> out;
+        ASSERT_TRUE(dec.decode(snap, out));
+        for (const auto &smp : out) {
+          if (smp.gone)
+            gone_lead += smp.pid == "~e1" ? 1 : 0;
+          else
+            ++got[smp.pid];
+        }
+        cvc::ariadne::apply_pose_samples(client, out, snap.server_tick, &playout);
+      }
+      playout.pump(app, "r", 2 * dt);
+    }
+  };
+  run(30, 0.0);
+  EXPECT_GT(got["~e1"], 0);
+  EXPECT_EQ(got["~e2"], 0) << "300 m away: never sent";
+  EXPECT_EQ(playout.shown(), (std::vector<std::uint64_t>{1}));
+  const rc::room_pose_relay::stats st = relay.take_stats();
+  EXPECT_EQ(st.entity_in, 1u);
+  // The lead drives away at 30 m/s: out past 60 m, then gone after the dwell.
+  run(150, 30.0);
+  EXPECT_GT(x1, 60.0);
+  EXPECT_EQ(gone_lead, 1);
+  EXPECT_TRUE(playout.shown().empty()) << "let go";
+  EXPECT_EQ(relay.take_stats().entity_out, 1u);
+  // It comes back fast, and is named again, where it is.
+  got.clear();
+  x1 = 30.0;
+  run(20, 0.0);
+  EXPECT_GT(got["~e1"], 0);
+  EXPECT_EQ(playout.shown(), (std::vector<std::uint64_t>{1}));
+  cvc::physics::pose p1;
+  ASSERT_TRUE(playout.pose(1, p1));
+  EXPECT_LT(std::fabs(p1.position.x - 30.0), 1.0) << "where it is, not where it left";
+}
+
+// A gone sample never moves a participant: the roster says who is in the room.
+TEST(RoomEntities, AGoneSampleLeavesAParticipantBe) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon client(holon_role::client);
+  client.add_participant("peer", false, walking(5, 0, 0, 0), true);
+  cvc::ariadne::pose_sample g;
+  g.pid = "peer";
+  g.gone = true;
+  EXPECT_EQ(cvc::ariadne::apply_pose_samples(client, {g}, 10), 0u);
+  EXPECT_TRUE(client.has_participant("peer"));
+  EXPECT_NEAR(client.state("peer").position.x, 5.0, 1e-9);
+}
+
 TEST(RoomEntities, TheirPidsAreNoParticipants) {
   EXPECT_EQ(rc::entity_pid(7), "~e7");
   EXPECT_EQ(rc::entity_key(7), "e7");
@@ -552,4 +716,265 @@ TEST(RoomEntities, TheRelaySendsThemAndAClientPlaysThemOut) {
   run(10, false);
   EXPECT_EQ(playout.shown(), (std::vector<std::uint64_t>{1}));
   EXPECT_EQ(playout.entities().size(), 1u);
+}
+
+// ---------------------------------------------------------------------------------------------
+// humanoid@1's joint block (humanoid_pose.h) in the stream: an optional block in a participant's
+// entries (pose_entry::joints, the wire's PoseEntry.joints), absolute, at most every
+// joints_interval ticks to each viewer.
+
+namespace {
+std::string g1_block(double knee) {
+  cvc::ariadne::humanoid_pose p;
+  p.pelvis = vec3{0.0, 0.0, 0.75};
+  p.joints.assign(29, 0.0);
+  p.joints[3] = knee;
+  return cvc::ariadne::encode_humanoid_pose(p);
+}
+pose_subject g1_subject(const body_state &s, double knee) {
+  pose_subject p = subject("g1", s);
+  p.joints = g1_block(knee);
+  return p;
+}
+
+// What a pose snapshot costs on the wire (the PoseSnapshot protobuf, which proto3 writes field by
+// field: a tag, then a varint, a zigzag varint or a length and bytes; a zero is not written).
+std::size_t varint_size(std::uint64_t v) {
+  std::size_t n = 1;
+  while (v >= 0x80) {
+    v >>= 7;
+    ++n;
+  }
+  return n;
+}
+std::size_t sint_field(std::uint32_t field, std::int32_t v) {
+  if (v == 0)
+    return 0;
+  const auto z = static_cast<std::uint32_t>((static_cast<std::uint32_t>(v) << 1) ^
+                                            static_cast<std::uint32_t>(v >> 31));
+  return varint_size(field << 3) + varint_size(z);
+}
+std::size_t uint_field(std::uint32_t field, std::uint64_t v) {
+  return v == 0 ? 0 : varint_size(field << 3) + varint_size(v);
+}
+std::size_t bytes_field(std::uint32_t field, const std::string &s) {
+  return s.empty() ? 0 : varint_size(field << 3) + varint_size(s.size()) + s.size();
+}
+std::size_t wire_size(const cvc::pose_entry &e) {
+  return uint_field(1, e.slot) + bytes_field(2, e.pid) + sint_field(3, e.x) + sint_field(4, e.y) +
+         sint_field(5, e.z) + sint_field(6, e.vx) + sint_field(7, e.vy) + sint_field(8, e.vz) +
+         sint_field(9, e.qw) + sint_field(10, e.qx) + sint_field(11, e.qy) + sint_field(12, e.qz) +
+         sint_field(13, e.wx) + sint_field(14, e.wy) + sint_field(15, e.wz) +
+         sint_field(16, e.steer) + bytes_field(17, e.joints);
+}
+} // namespace
+
+// The block comes with a participant's first entry, then when it changed and joints_interval
+// ticks have passed (in an entry of its own when the pose did not move), and with a keyframe; an
+// entry carries none otherwise. The decoder hands each one back on its sample.
+TEST(PoseStream, AHumanoidsJointsRideItsEntries) {
+  pose_stream_encoder enc;
+  enc.set_joints_interval(4);
+  pose_stream_decoder dec;
+  std::vector<cvc::ariadne::pose_sample> out;
+  cvc::pose_snapshot s = enc.encode(10, {g1_subject(walking(0, 0, 0, 0), 0.3)}, 120);
+  enc.commit();
+  EXPECT_NE(s.carries & cvc::pose_snapshot::kCarriesJoints, 0u);
+  ASSERT_EQ(s.entries.size(), 1u);
+  EXPECT_EQ(s.entries[0].joints, g1_block(0.3)) << "named, with its block";
+  ASSERT_TRUE(dec.decode(s, out));
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(out[0].joints, g1_block(0.3));
+
+  s = enc.encode(12, {g1_subject(walking(0, 0, 0, 0), 0.4)}, 120);
+  enc.commit(); // the relay sends no empty snapshot; here it is applied, to keep the seqs in step
+  EXPECT_TRUE(s.entries.empty()) << "changed, but 2 ticks after the last: not yet";
+  ASSERT_TRUE(dec.decode(s, out));
+  s = enc.encode(14, {g1_subject(walking(0, 0, 0, 0), 0.4)}, 120);
+  enc.commit();
+  ASSERT_EQ(s.entries.size(), 1u) << "4 ticks: an entry for the block alone";
+  EXPECT_EQ(s.entries[0].joints, g1_block(0.4));
+  EXPECT_EQ(s.entries[0].x, 0) << "the pose did not move";
+  out.clear();
+  ASSERT_TRUE(dec.decode(s, out));
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(out[0].joints, g1_block(0.4));
+  EXPECT_NEAR(out[0].state.position.x, 0.0, 1e-9);
+
+  s = enc.encode(20, {g1_subject(walking(0, 0, 0, 0), 0.4)}, 120);
+  enc.commit();
+  EXPECT_TRUE(s.entries.empty()) << "the same block: nothing";
+  ASSERT_TRUE(dec.decode(s, out));
+  s = enc.encode(21, {g1_subject(walking(0.5, 0, 1, 0), 0.4)}, 120);
+  enc.commit();
+  ASSERT_EQ(s.entries.size(), 1u);
+  EXPECT_TRUE(s.entries[0].joints.empty()) << "it moved; its block did not change";
+  out.clear();
+  ASSERT_TRUE(dec.decode(s, out));
+  EXPECT_TRUE(out[0].joints.empty()) << "none in this entry: the last one holds";
+
+  enc.reset();
+  s = enc.encode(30, {g1_subject(walking(0.5, 0, 1, 0), 0.4)}, 120);
+  ASSERT_EQ(s.entries.size(), 1u);
+  EXPECT_EQ(s.entries[0].joints, g1_block(0.4)) << "a keyframe names it again, with its block";
+}
+
+// A reader that does not know the block (an older client: the wire field is unknown to it, and
+// protobuf skips it) reads every pose exactly as from a stream without blocks; and a client of
+// this build reading an older relay (no kCarriesJoints, no blocks) gets the poses and no joints.
+TEST(PoseStream, AReaderWithoutTheBlockReadsThePoseAsBefore) {
+  pose_stream_encoder with, without;
+  with.set_joints_interval(4);
+  pose_stream_decoder stripped_dec, plain_dec;
+  std::map<std::string, body_state> stripped_seen, plain_seen;
+  for (std::uint64_t tick = 1; tick <= 60; ++tick) {
+    const double t = 0.01 * static_cast<double>(tick);
+    const body_state g = walking(0.6 * t, 0.1 * t, 0.6, 0.1, 0.2 * t);
+    const body_state w = walking(3.0 - t, 1.0, -1.0, 0.0);
+    pose_subject plain_g1 = subject("g1", g);
+    std::vector<pose_subject> joints_subjects{g1_subject(g, 0.3 + 0.5 * t), subject("w", w)};
+    cvc::pose_snapshot a = with.encode(tick, joints_subjects, 120);
+    with.commit();
+    cvc::pose_snapshot b = without.encode(tick, {plain_g1, subject("w", w)}, 120);
+    without.commit();
+    for (cvc::pose_entry &e : a.entries)
+      e.joints.clear(); // what a reader that skips the field has
+    a.carries &= ~cvc::pose_snapshot::kCarriesJoints;
+    std::vector<cvc::ariadne::pose_sample> sa, sb;
+    ASSERT_TRUE(stripped_dec.decode(a, sa)) << tick;
+    ASSERT_TRUE(plain_dec.decode(b, sb)) << tick;
+    for (const auto &x : sa)
+      stripped_seen[x.pid] = x.state;
+    for (const auto &x : sb)
+      plain_seen[x.pid] = x.state;
+    ASSERT_EQ(stripped_seen.size(), plain_seen.size());
+    for (const auto &[pid, st] : plain_seen) {
+      EXPECT_EQ(stripped_seen[pid].position.x, st.position.x) << pid << " at " << tick;
+      EXPECT_EQ(stripped_seen[pid].position.y, st.position.y) << pid << " at " << tick;
+      EXPECT_EQ(stripped_seen[pid].rotation.z, st.rotation.z) << pid << " at " << tick;
+    }
+  }
+  // An older relay's snapshot: poses, no blocks.
+  cvc::ariadne::holon client(cvc::ariadne::holon_role::client);
+  client.add_participant("me", true, walking(0, 0, 0, 0));
+  client.add_participant("g1", false, walking(5, 0, 0, 0), /*pose_known=*/false);
+  pose_stream_encoder old_relay;
+  pose_stream_decoder dec;
+  cvc::pose_snapshot old = old_relay.encode(50, {subject("g1", walking(5.2, 0, 1, 0))}, 120);
+  old.carries = cvc::pose_snapshot::kCarriesMotion;
+  EXPECT_EQ(cvc::ariadne::apply_pose_snapshot(client, dec, old), 1u);
+  EXPECT_NEAR(client.state("g1").position.x, 5.2, 1e-9);
+  cvc::ariadne::humanoid_pose none;
+  EXPECT_FALSE(client.humanoid_pose("g1", none)) << "no block: drawn as its box";
+}
+
+// A client takes a peer's block from its stream into its holon (holon::humanoid_pose), at the
+// snapshot's tick; an older one arriving late (the fast lane) does not replace a newer one.
+TEST(PoseStream, AClientTakesAHumanoidsJointsFromItsStream) {
+  cvc::ariadne::holon client(cvc::ariadne::holon_role::client);
+  client.add_participant("me", true, walking(0, 0, 0, 0));
+  client.add_participant("g1", false, walking(5, 0, 0, 0), /*pose_known=*/false);
+  pose_stream_encoder enc;
+  pose_stream_decoder dec;
+  const cvc::pose_snapshot s = enc.encode(50, {g1_subject(walking(5.2, 0, 1, 0), 0.7)}, 120);
+  EXPECT_EQ(cvc::ariadne::apply_pose_snapshot(client, dec, s), 1u);
+  cvc::ariadne::humanoid_pose j;
+  ASSERT_TRUE(client.humanoid_pose("g1", j));
+  EXPECT_EQ(j.tick, 50u);
+  ASSERT_EQ(j.joints.size(), 29u);
+  EXPECT_NEAR(j.joints[3], 0.7, 1e-4);
+  EXPECT_NEAR(j.pelvis.z, 0.75, 6e-4);
+  cvc::ariadne::humanoid_pose older = j;
+  older.tick = 40;
+  older.joints[3] = 0.1;
+  client.apply_humanoid_pose("g1", older);
+  ASSERT_TRUE(client.humanoid_pose("g1", j));
+  EXPECT_EQ(j.tick, 50u) << "a late, older block is ignored";
+  client.apply_humanoid_pose("stranger", older); // not a participant here: ignored
+}
+
+// A G1 in the relay's server holon reaches a viewer's client through room_pose_relay: its block
+// about 30 times a second (joints_interval_ticks 4 at 120 Hz, the room stepping every 2 ticks), the
+// client's copy matching the robot to the block's steps. The wire cost of an entry with and
+// without one, against the room-tree key the block used to be (a "g1 <tick> <base64>" leaf written
+// to every client at 30 Hz, whatever it could see).
+TEST(PoseStream, TheRelaySendsAG1sJointsToItsViewers) {
+  if (!cvc::physics::g1_walker::available() || std::string(CVC_MUJOCO_MENAGERIE_DIR).empty())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  cvc::ariadne::holon_config cfg;
+  cfg.physics = true;
+  cfg.mujoco_menagerie = CVC_MUJOCO_MENAGERIE_DIR;
+  cvc::ariadne::world_rules &r = cfg.rules;
+  r.controllers.push_back(cvc::ariadne::avatar_controller{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  r.archetypes.front().controllers = {"humanoid@1"};
+  r.archetypes.front().body = cvc::ariadne::avatar_body{35.0, 0.45, 1.32};
+  cvc::ariadne::holon server(cvc::ariadne::holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_static ground;
+  ground.center = vec3{0.0, 0.0, -0.1};
+  ground.half_extents = vec3{20.0, 20.0, 0.1};
+  ground.ground = true;
+  server.set_statics({ground}, 1);
+  body_state a, b;
+  a.position = vec3{0.0, 0.0, 0.0};
+  b.position = vec3{3.0, 3.0, 0.0};
+  server.add_participant("A", false, a);
+  server.add_participant("B", false, b);
+  ASSERT_NE(server.walker("A"), nullptr);
+  server.set_intent("A", cvc::ariadne::avatar_intent{vec3{0.6, 0.0, 0.0}});
+  capture_transport tp;
+  tp.connected = {"A", "B"};
+  cvc::ariadne::conference::room_pose_relay relay;
+  relay.add_transport(&tp);
+  relay.set_rtt("B", 20.0); // every room step
+  cvc::ariadne::holon viewer(cvc::ariadne::holon_role::client);
+  viewer.add_participant("B", true, b);
+  viewer.add_participant("A", false, a, /*pose_known=*/false);
+  pose_stream_decoder dec;
+  const double dt = server.clock().fixed_dt();
+  int blocks = 0;
+  std::size_t with_bytes = 0, without_bytes = 0;
+  int with_n = 0, without_n = 0;
+  for (std::uint64_t step = 0; step < 120; ++step) { // 2 s: the room steps every 2 ticks
+    server.advance(2 * dt);
+    tp.sent.clear();
+    relay.step(server, step, nullptr);
+    for (const auto &[to, snap] : tp.sent) {
+      if (to != "B")
+        continue;
+      for (std::size_t i = 0; i < snap.entries.size(); ++i) {
+        const cvc::pose_entry &e = snap.entries[i];
+        if (!e.pid.empty())
+          continue; // a slot's first, absolute entry: not what an update costs
+        if (!e.joints.empty()) {
+          with_bytes += wire_size(e);
+          ++with_n;
+        } else if (e.x != 0 || e.y != 0) {
+          without_bytes += wire_size(e);
+          ++without_n;
+        }
+      }
+      for (const cvc::pose_entry &e : snap.entries)
+        blocks += e.joints.empty() ? 0 : 1;
+      ASSERT_GT(cvc::ariadne::apply_pose_snapshot(viewer, dec, snap), 0u);
+    }
+  }
+  cvc::ariadne::humanoid_pose there, here;
+  ASSERT_TRUE(server.humanoid_pose("A", there));
+  ASSERT_TRUE(viewer.humanoid_pose("A", here));
+  EXPECT_LE(there.tick - here.tick, 4u) << "B's copy is at most one block behind";
+  ASSERT_EQ(here.joints.size(), 29u);
+  // Blocks to B: A's and its own (B is a robot too, standing), each about 30 a second.
+  std::printf("humanoid joints in the stream: %d blocks to one viewer in 2 s; an update entry %.1f "
+              "bytes with a block, %.1f without; the block %zu bytes; the old tree leaf's value "
+              "%zu characters\n",
+              blocks, with_n ? static_cast<double>(with_bytes) / with_n : 0.0,
+              without_n ? static_cast<double>(without_bytes) / without_n : 0.0,
+              cvc::ariadne::encode_humanoid_pose(there).size(),
+              std::string("g1 ").size() + std::to_string(there.tick).size() + 1 + 96);
+  EXPECT_GE(blocks, 2 * 58);
+  EXPECT_LE(blocks, 2 * 62);
+  EXPECT_GT(with_n, 0);
 }

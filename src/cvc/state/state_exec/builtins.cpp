@@ -3,6 +3,7 @@
 #endif
 #include "builtin_class.h"
 #include "closure_body.h"
+#include "number_compare.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,7 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/data_job.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/generator.h>
@@ -18,6 +20,7 @@
 #include <cvc/state/state_exec/utf8.h> // SE-1: (length "...") counts codepoints for a string
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #if defined(_WIN32)
@@ -292,24 +295,47 @@ value_t builtin_mod(std::span<const value_t> args) {
 // Comparison
 // ---------------------------------------------------------------------------
 
+/// How two numbers compare, by their exact values: -1, 0 or 1 as `a` is below, at or above `b`,
+/// or nothing when either is NaN (which compares false every way). An int against a float goes
+/// by compare_int_float, not a cast: as doubles, 2^53 and 2^53 + 1 are equal.
+std::optional<int> compare_numbers(const value_t &a, const value_t &b) {
+  const auto *ai = std::get_if<int64_t>(&a.v);
+  const double ad = ai ? 0.0 : as_double(a); // a TypeError for a non-number
+  const auto *bi = std::get_if<int64_t>(&b.v);
+  const double bd = bi ? 0.0 : as_double(b);
+  if (ai && bi)
+    return *ai < *bi ? -1 : (*ai > *bi ? 1 : 0);
+  if ((!ai && std::isnan(ad)) || (!bi && std::isnan(bd)))
+    return std::nullopt;
+  if (ai)
+    return detail::compare_int_float(*ai, bd);
+  if (bi)
+    return -detail::compare_int_float(*bi, ad);
+  return ad < bd ? -1 : (ad > bd ? 1 : 0);
+}
+
 value_t builtin_lt(std::span<const value_t> args) {
   expect_exact(args, 2, "<");
-  return value_t{as_double(args[0]) < as_double(args[1])};
+  const std::optional<int> c = compare_numbers(args[0], args[1]);
+  return value_t{c && *c < 0};
 }
 
 value_t builtin_gt(std::span<const value_t> args) {
   expect_exact(args, 2, ">");
-  return value_t{as_double(args[0]) > as_double(args[1])};
+  const std::optional<int> c = compare_numbers(args[0], args[1]);
+  return value_t{c && *c > 0};
 }
 
 value_t builtin_le(std::span<const value_t> args) {
   expect_exact(args, 2, "<=");
-  return value_t{as_double(args[0]) <= as_double(args[1])};
+  const std::optional<int> c = compare_numbers(args[0], args[1]);
+  return value_t{c && *c <= 0};
 }
 
 value_t builtin_ge(std::span<const value_t> args) {
   expect_exact(args, 2, ">=");
-  return value_t{as_double(args[0]) >= as_double(args[1])};
+  const std::optional<int> c = compare_numbers(args[0], args[1]);
+  return value_t{c && *c >= 0};
 }
 
 value_t builtin_eq(call_args args) {
@@ -918,6 +944,8 @@ value_t builtin_generator(call_args args) {
   if (!cp || !*cp)
     throw dsl_error("TypeError", "generator: expected closure");
   auto &cls = **cp;
+  if (exec_context *cx = args.context(); cx && cx->coverage) [[unlikely]]
+    cx->coverage->call(cls); // DSL coverage: its body runs from here, as a call's would
 
   auto gen = std::make_shared<generator>(cls.env_snapshot ? cls.env_snapshot
                                                           : std::make_shared<environment>());
@@ -1076,6 +1104,7 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "json-parse", builtin_json_parse);
   register_fn(env, "json-encode", builtin_json_encode);
   register_fn(env, "parse", builtin_parse); // DSL text as code (parse_text.cpp)
+  register_fn(env, "unparse", builtin_unparse); // code as DSL text (printer.cpp)
   register_fn(env, "int", builtin_int);
   register_fn(env, "float", builtin_float);
   register_fn(env, "is-int", builtin_is_int);

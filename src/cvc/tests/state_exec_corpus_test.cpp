@@ -4,21 +4,35 @@
 // script reads, so a change to that is visible in the same PR as an expected.txt diff.
 //
 // Regenerate expected.txt after an intended change:  CVC_UPDATE_GOLDENS=1 state_exec_corpus_test
+//
+// It also reads the corpus as clew (docs/CLEW.md) and checks which scripts read differently, and
+// checks that each `clew` block in the docs reads as the `lisp` block it is paired with.
+//
+// And the printer (printer.h): every corpus script, and each docs `lisp` block, written as
+// s-expressions and as clew reads back as it was; and the printer's layout, its escapes and what
+// it refuses.
 
 #include "state_exec_grammar_dump.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cvc/state/state_exec/printer.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
 namespace dump = cvc::state_exec::grammar_dump;
+namespace se = cvc::state_exec;
 
 namespace {
 
@@ -99,4 +113,379 @@ TEST(StateExecCorpus, EveryScriptParsesAsRecorded) {
                     << actual[i];
   }
   EXPECT_EQ(shown, 0) << shown << " scripts parse differently from " << expected_path;
+}
+
+namespace {
+
+cvc::state_exec::parse_options clew_options() {
+  cvc::state_exec::parse_options opts;
+  opts.dialect = cvc::state_exec::text_dialect::clew;
+  return opts;
+}
+
+// A fenced code block of a Markdown file: its info string ("lisp", "clew", "clew printed") and
+// its text.
+struct code_block {
+  std::string lang;
+  std::string text;
+  std::size_t line = 0; // the line of its opening fence
+
+  // The info string's first word, the block's language.
+  std::string language() const { return lang.substr(0, lang.find(' ')); }
+  // Whether the info string has `word` after the language.
+  bool has(const std::string &word) const {
+    std::istringstream in(lang);
+    std::string w;
+    in >> w;
+    while (in >> w)
+      if (w == word)
+        return true;
+    return false;
+  }
+};
+
+// The fenced (```) code blocks of `md`. A fence may be indented, as in a list item; its block's
+// lines lose up to that much indentation.
+std::vector<code_block> code_blocks(const std::string &md) {
+  std::vector<code_block> out;
+  std::istringstream in(md);
+  std::string line;
+  std::size_t line_no = 0;
+  bool open = false;
+  std::size_t indent = 0;
+  while (std::getline(in, line)) {
+    ++line_no;
+    const std::size_t lead = line.find_first_not_of(' ');
+    const bool fence = lead != std::string::npos && line.compare(lead, 3, "```") == 0;
+    if (!open && fence) {
+      open = true;
+      indent = lead;
+      out.push_back({line.substr(lead + 3), "", line_no});
+    } else if (open && fence) {
+      open = false;
+    } else if (open) {
+      const std::size_t strip = std::min(indent, lead == std::string::npos ? line.size() : lead);
+      out.back().text += line.substr(strip) + "\n";
+    }
+  }
+  return out;
+}
+
+} // namespace
+
+// Clew is opt-in because it is almost, not quite, a superset of the classic text (the
+// state-exec-lang workstream's SCOPING.md, section 2.4). Read as clew, every script the repo
+// carries reads the same except these, each of which has several top-level forms on one line, so
+// clew reads them as one list of those forms.
+TEST(StateExecCorpus, ClewReadsEveryScriptAsTheClassicTextButTheKnownFew) {
+  const auto scripts = read_entries(corpus_dir() / "scripts.txt");
+  ASSERT_GT(scripts.size(), 100u);
+  const std::vector<std::string> known = {
+      "docs/STATE_EXEC_DEVELOPER_GUIDE.md:448",     // (memory-usage)   (memory-limit), and two more
+      "src/cvc/tests/state_exec_gaps_test.cpp:145", // (set a 1) (set b 2) (+ a b)
+      "src/cvc/tests/state_exec_gaps_test.cpp:286", // (set a 4) (set b 5) (+ a b)
+      "src/cvc/tests/state_exec_gaps_test.cpp:629", // (set c 1) (+ c 1)
+      "src/cvc/tests/state_exec_parser_test.cpp:152", // (defun f (x) x) (f 42)
+  };
+  std::vector<std::string> differ;
+  for (const auto &[source, script] : scripts) {
+    const std::string classic = dump::dump_all(script);
+    const std::string clew = dump::dump_all(script, clew_options());
+    if (clew != classic) {
+      differ.push_back(source);
+      if (std::find(known.begin(), known.end(), source) == known.end())
+        ADD_FAILURE() << source << " reads differently as clew\n--- script\n"
+                      << script << "\n--- classic\n"
+                      << classic << "\n--- clew\n"
+                      << clew;
+    }
+  }
+  EXPECT_EQ(differ, known);
+}
+
+// docs/CLEW.md shows each example twice, a `lisp` block and then the same in a `clew` block: the
+// two must read as the same forms, so the guide can't drift from the reader. Any other `clew`
+// block must read without error. The printer writes each `lisp` block as clew that reads back as
+// it, and a block marked `clew printed` is exactly what it writes, so the guide shows the
+// printer's output where it says so.
+TEST(StateExecCorpus, EveryClewBlockInTheDocsReadsAsItsLispBlock) {
+  const fs::path docs =
+      corpus_dir().parent_path().parent_path().parent_path().parent_path() / "docs";
+  ASSERT_TRUE(fs::is_directory(docs)) << docs;
+  std::size_t pairs = 0, printed = 0;
+  for (const auto &entry : fs::recursive_directory_iterator(docs)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".md")
+      continue;
+    const std::vector<code_block> blocks = code_blocks(read_file(entry.path()));
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+      if (blocks[i].language() != "clew")
+        continue;
+      const std::string where =
+          entry.path().filename().string() + ":" + std::to_string(blocks[i].line);
+      const std::string clew = dump::dump_all(blocks[i].text, clew_options());
+      EXPECT_NE(clew.rfind("!error", 0), 0u) << where << ": " << clew << "\n" << blocks[i].text;
+      if (i == 0 || blocks[i - 1].language() != "lisp")
+        continue;
+      ++pairs;
+      const std::string lisp = dump::dump_all(blocks[i - 1].text);
+      EXPECT_EQ(clew, lisp)
+          << where << ": the clew block reads differently from the lisp block before it\n--- lisp\n"
+          << blocks[i - 1].text << "--- clew\n"
+          << blocks[i].text;
+      se::print_options opts;
+      opts.dialect = se::text_dialect::clew;
+      const std::string written = se::print_script(se::parse_all(blocks[i - 1].text), opts);
+      EXPECT_EQ(dump::dump_all(written, clew_options()), lisp)
+          << where << ": the printer's clew for the lisp block reads differently\n"
+          << written;
+      if (blocks[i].has("printed")) {
+        ++printed;
+        EXPECT_EQ(written, blocks[i].text)
+            << where << ": the block is marked `clew printed`, but the printer writes\n"
+            << written;
+      }
+    }
+  }
+  EXPECT_GE(pairs, 6u);   // docs/CLEW.md's
+  EXPECT_GE(printed, 3u); // its examples of the printer's layout
+}
+
+// ---- The printer (printer.h) ----------------------------------------------------------------
+
+namespace {
+
+se::print_options print_opts(se::text_dialect dialect, std::size_t width = 96) {
+  se::print_options opts;
+  opts.dialect = dialect;
+  opts.width = width;
+  return opts;
+}
+
+se::parse_options read_opts(se::text_dialect dialect) {
+  se::parse_options opts;
+  opts.dialect = dialect;
+  return opts;
+}
+
+const char *name_of(se::text_dialect dialect) {
+  return dialect == se::text_dialect::clew ? "clew" : "sexp";
+}
+
+constexpr se::text_dialect kDialects[] = {se::text_dialect::sexp, se::text_dialect::clew};
+
+} // namespace
+
+// E2 of the state-exec-lang workstream: every corpus script that reads, written as s-expressions
+// and as clew, at the default width, a narrow one and none at all (every list breaks), reads back
+// as the forms it was. Strict printing refuses only what the reader can't read back, and no
+// corpus script holds such a thing.
+TEST(StateExecPrinter, EveryCorpusScriptReadsBackInBothSpellings) {
+  const auto scripts = read_entries(corpus_dir() / "scripts.txt");
+  ASSERT_GT(scripts.size(), 100u);
+  std::size_t printed = 0;
+  for (const auto &[source, script] : scripts) {
+    const std::string classic = dump::dump_all(script);
+    if (classic.rfind("!error", 0) == 0)
+      continue; // a script that doesn't read (expected.txt pins it)
+    const std::vector<se::value_t> forms = se::parse_all(script);
+    ++printed;
+    for (se::text_dialect dialect : kDialects)
+      for (std::size_t width : {std::size_t{96}, std::size_t{40}, std::size_t{0}}) {
+        std::string text;
+        try {
+          text = se::print_script(forms, print_opts(dialect, width));
+        } catch (const std::exception &e) {
+          ADD_FAILURE() << source << ": " << name_of(dialect) << " at width " << width << ": "
+                        << e.what() << "\n--- script\n"
+                        << script;
+          continue;
+        }
+        EXPECT_EQ(dump::dump_all(text, read_opts(dialect)), classic)
+            << source << ": written as " << name_of(dialect) << " at width " << width
+            << ", it reads differently\n--- script\n"
+            << script << "\n--- written\n"
+            << text;
+      }
+  }
+  EXPECT_GT(printed, 500u);
+}
+
+// A list goes on one line when it fits; else its head and header arguments stay on the line and
+// the rest go below. Clew writes a list as a line, without its parentheses, writes (<- t v) infix,
+// and breaks a body form whose body holds a call.
+TEST(StateExecPrinter, ALineWhenItFitsElseABlock) {
+  const auto clew = [](const std::string &src, std::size_t width = 96) {
+    return se::print_source(se::parse(src), print_opts(se::text_dialect::clew, width));
+  };
+  const auto sexp = [](const std::string &src, std::size_t width = 96) {
+    return se::print_source(se::parse(src), print_opts(se::text_dialect::sexp, width));
+  };
+  EXPECT_EQ(clew("(f a (g b))"), "f a (g b)");
+  EXPECT_EQ(clew("(<- x (+ x 1))"), "x <- + x 1");
+  EXPECT_EQ(clew("(<<- n 0)"), "n <<- 0");
+  EXPECT_EQ(clew("(<- x (f))"), "x <- (f)");
+  EXPECT_EQ(clew("(<- (nth xs 0) 1)"), "(nth xs 0) <- 1");
+  EXPECT_EQ(clew("(<- @a.b (+ @a.b 1))"), "@a.b <- + @a.b 1");
+  EXPECT_EQ(clew("(if (> n 10) 10 n)"), "if (> n 10) 10 n");
+  EXPECT_EQ(clew("(if (> n 10) (print n))"), "if (> n 10)\n  print n");
+  EXPECT_EQ(clew("(begin (a b) (c d))"), "begin\n  a b\n  c d");
+  EXPECT_EQ(clew("(<- f (lambda (x) (+ x 1)))"), "f <- lambda (x)\n  + x 1");
+  EXPECT_EQ(clew("(defun f (x) (<- y (g x)) y)"), "defun f (x)\n  y <- g x\n  y");
+  EXPECT_EQ(clew("(f aaaa bbbb cccc)", 10), "f aaaa\n  bbbb\n  cccc");
+  EXPECT_EQ(clew("(f (g aaaa bbbb) cccc)", 12), "f (g aaaa bbbb)\n  cccc");
+  EXPECT_EQ(clew("(f (g aaaa bbbb cccc dddd))", 12), "f\n  g aaaa\n    bbbb\n    cccc\n    dddd");
+  EXPECT_EQ(sexp("(f (g aaaa bbbb cccc dddd))", 12),
+            "(f\n  (g aaaa\n    bbbb\n    cccc\n    dddd))");
+  EXPECT_EQ(sexp("(defun f (x) (<- y (g x)) y)"), "(defun f (x) (<- y (g x)) y)");
+  EXPECT_EQ(sexp("(defun f (x) (<- y (g x)) y)", 20), "(defun f (x)\n  (<- y (g x))\n  y)");
+  EXPECT_EQ(sexp("'(aaaa bbbb cccc)", 10), "'(aaaa bbbb\n   cccc)");
+  EXPECT_EQ(clew("(print (str-concat aaaa bbbb))", 12), "print\n  str-concat aaaa\n    bbbb");
+  // A script: each top-level form at column 1.
+  EXPECT_EQ(se::print_script(se::parse_all("(<- n 0) (f n) x"), print_opts(se::text_dialect::clew)),
+            "n <- 0\nf n\nx\n");
+  EXPECT_EQ(se::print_script({}, print_opts(se::text_dialect::clew)), "");
+  EXPECT_EQ(se::to_clew(se::parse("(f a)")), "f a");
+}
+
+// Shapes a clew line can't stand for keep their parentheses: (), (x), 'x, @x, and a list whose
+// second item is <- or <<- (as a line it would be an assignment). (ref name) is a line, since
+// @name would read the node "name". Each reads back.
+TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"()", "()"},
+      {"(f)", "(f)"},
+      {"'x", "'x"},
+      {"'(a b)", "'(a b)"},
+      {"(x <- y)", "(x <- y)"},
+      {"(x <<- y)", "(x <<- y)"},
+      {"(<- x (y <- z))", "x <- (y <- z)"},
+      {"(<- x (<- y z))", "x <- (<- y z)"},
+      {"(<- a b c)", "<- a b c"},
+      {"(ref name)", "ref name"},
+      {"(ref \"a.b\")", "@a.b"},
+      {"(ref \"a b\")", "@\"a b\""},
+      {"(ref \"@p\")", "@\"@p\""},
+      {"(ref (f x))", "@(f x)"},
+      {"(ref (ref \"p\"))", "@@p"},
+      {"(ref 'x)", "@'x"},
+      {"(ref ())", "ref ()"},
+      {"(f (x <- y))", "f (x <- y)"},
+      {"((f x) y)", "(f x) y"},
+  };
+  for (const auto &[src, want] : cases) {
+    const se::value_t v = se::parse(src);
+    EXPECT_EQ(se::to_clew(v), want) << src;
+    for (se::text_dialect dialect : kDialects) {
+      const std::string text = se::print_source(v, print_opts(dialect));
+      EXPECT_EQ(dump::dump_all(text, read_opts(dialect)), dump::dump_all(src))
+          << src << " written as " << name_of(dialect) << ": " << text;
+    }
+  }
+}
+
+// Each atom is written so it reads back as itself: a string with escapes, a float as a float.
+TEST(StateExecPrinter, EachAtomReadsBackAsItself) {
+  const std::vector<std::pair<se::value_t, std::string>> atoms = {
+      {se::value_t(), "nil"},
+      {se::value_t(true), "#t"},
+      {se::value_t(int64_t{-42}), "-42"},
+      {se::value_t(std::numeric_limits<int64_t>::min()), "-9223372036854775808"},
+      {se::value_t(2.0), "2.0"},
+      {se::value_t(-0.0), "-0.0"},
+      {se::value_t(0.1 + 0.2), "0.30000000000000004"},
+      {se::value_t(1e21), "1e+21"},
+      {se::value_t(std::numeric_limits<double>::infinity()), "inf"},
+      {se::value_t(std::string("q\"b\\s\nn\tt\rr")), "\"q\\\"b\\\\s\\nn\\tt\\rr\""},
+      {se::value_t(std::string("a\0b", 3)), "\"a\\0b\""},
+      {se::value_t(std::string("\x01\x1f\x7f")), "\"\\x01\\x1f\\x7f\""},
+      {se::value_t(std::string("caf\xC3\xA9")), "\"caf\xC3\xA9\""},
+      {se::value_t(se::bytes_value{std::string("\0\xff\"\\a", 5)}), "b\"\\x00\\xff\\\"\\\\a\""},
+      {se::value_t(se::symbol{"a-b?"}), "a-b?"},
+      {se::value_t(se::symbol{"a@b"}), "a@b"},
+      {se::value_t(se::symbol{"caf\xC3\xA9"}), "caf\xC3\xA9"},
+  };
+  for (const auto &[atom, want] : atoms) {
+    for (se::text_dialect dialect : kDialects) {
+      const std::string text = se::print_source(atom, print_opts(dialect));
+      EXPECT_EQ(text, want);
+      const se::value_t back = se::parse(text, read_opts(dialect));
+      EXPECT_EQ(back.v.index(), atom.v.index()) << text << " read back as another type";
+      EXPECT_TRUE(se::values_equal(back, atom)) << text;
+    }
+  }
+  const std::string nan = se::print_source(se::value_t(std::nan("")));
+  EXPECT_TRUE(std::isnan(std::get<double>(se::parse(nan).v))) << nan;
+  // #f reads as nil, as the reader reads every #f.
+  EXPECT_EQ(se::print_source(se::value_t(false)), "#f");
+}
+
+// Strict, the printer refuses what wouldn't read back as itself. Not strict, it writes it as
+// to_string shows it.
+TEST(StateExecPrinter, StrictRefusesWhatCannotReadBack) {
+  for (const char *name :
+       {"", "a b", "12", "1.5", "inf", "nil", "true", "#f", "(x", "'q", "@p", ";c", "x)y"}) {
+    const se::value_t sym(se::symbol{name});
+    EXPECT_THROW(se::print_source(sym), std::invalid_argument) << name;
+    se::print_options loose;
+    loose.strict = false;
+    EXPECT_EQ(se::print_source(sym, loose), name);
+  }
+  const se::value_t dict(std::make_shared<std::vector<std::pair<std::string, se::value_t>>>());
+  EXPECT_THROW(se::print_source(se::make_list({se::value_t(1), dict})), std::invalid_argument);
+
+  // A list that contains itself.
+  auto cycle = std::make_shared<std::vector<se::value_t>>();
+  cycle->push_back(se::value_t(se::symbol{"f"}));
+  cycle->push_back(se::value_t(cycle));
+  const se::value_t looped(cycle);
+  for (se::text_dialect dialect : kDialects) {
+    EXPECT_THROW(se::print_source(looped, print_opts(dialect)), std::invalid_argument);
+    se::print_options loose = print_opts(dialect, 4);
+    loose.strict = false;
+    EXPECT_NE(se::print_source(looped, loose).find("\xE2\x80\xA6"), std::string::npos);
+  }
+  cycle->clear(); // break the cycle, so the list is freed
+}
+
+// Depth alone overflows nothing: 50,000 nested lists or quotes are written as they read. Past 64
+// levels of blocks, the rest of a form goes on one line, and still reads back.
+TEST(StateExecPrinter, DeepNestingIsWrittenWhole) {
+  const std::size_t n = 50000;
+  const std::string lists = std::string(n, '(') + "x" + std::string(n, ')');
+  const std::string quotes = std::string(n, '\'') + "x";
+  for (const std::string &src : {lists, quotes}) {
+    const se::value_t v = se::parse(src);
+    for (se::text_dialect dialect : kDialects)
+      EXPECT_EQ(se::print_source(v, print_opts(dialect)), src) << name_of(dialect);
+  }
+  // (f (f (f ... x))), 200 deep, at width 10: blocks to the cap, then one line each.
+  std::string deep = "x";
+  for (int i = 0; i < 200; ++i)
+    deep = "(f " + deep + ")";
+  const se::value_t v = se::parse(deep);
+  for (se::text_dialect dialect : kDialects) {
+    const std::string text = se::print_source(v, print_opts(dialect, 10));
+    EXPECT_GT(std::count(text.begin(), text.end(), '\n'), 60) << name_of(dialect);
+    EXPECT_EQ(se::print_source(
+                  se::parse(text, read_opts(dialect)),
+                  print_opts(se::text_dialect::sexp, std::numeric_limits<std::size_t>::max())),
+              deep)
+        << name_of(dialect);
+  }
+}
+
+// max_bytes stops the text: a list shared down 40 levels would be 2^40 leaves written out.
+TEST(StateExecPrinter, MaxBytesStopsTheText) {
+  se::value_t v = se::value_t(se::symbol{"x"});
+  for (int i = 0; i < 40; ++i)
+    v = se::make_list({v, v});
+  for (se::text_dialect dialect : kDialects) {
+    se::print_options opts = print_opts(dialect);
+    opts.max_bytes = 1 << 20;
+    EXPECT_THROW(se::print_source(v, opts), std::length_error) << name_of(dialect);
+    opts.max_bytes = 10;
+    EXPECT_EQ(se::print_source(se::parse("(a b)"), opts),
+              dialect == se::text_dialect::clew ? "a b" : "(a b)");
+    EXPECT_THROW(se::print_source(se::parse("(a b c d e f g)"), opts), std::length_error);
+  }
 }
