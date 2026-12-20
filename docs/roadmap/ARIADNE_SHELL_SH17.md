@@ -3188,9 +3188,11 @@ the shell's process: largest channel difference 4, and 14866 pixels differing at
 ways.
 
 **Found.** In a process of its own, a document's programs read `data.<name>` as the link node's own
-value. So `(state-get "data.sun.status")` returns nothing there, though the document's windows show
-the status, since the shell draws them. Making a data store's status cross as a read-only copy is
-left for later.
+value. So `(state-get "data.sun.status")` returned nothing there, though the document's windows
+showed the status, since the shell draws them. It is no longer left for later: SH17d-9
+(transfix/libcvc#2027, 5.5) sends a dataset's status, error and progress to its process,
+read-only. The golden reads the status through the shell's link, which works either way; once both
+are in, its probe can read it in the process too.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
