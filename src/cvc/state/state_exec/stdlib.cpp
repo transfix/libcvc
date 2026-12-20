@@ -1443,6 +1443,27 @@ void stdlib_registry::register_math_module() {
     return value_t(std::tan(as_number(args[0], "math.tan")));
   });
 
+  register_function("math", "math.asin", [](std::span<const value_t> args) -> value_t {
+    expect_exact(args, 1, "math.asin");
+    return value_t(std::asin(as_number(args[0], "math.asin")));
+  });
+
+  register_function("math", "math.acos", [](std::span<const value_t> args) -> value_t {
+    expect_exact(args, 1, "math.acos");
+    return value_t(std::acos(as_number(args[0], "math.acos")));
+  });
+
+  register_function("math", "math.atan", [](std::span<const value_t> args) -> value_t {
+    expect_exact(args, 1, "math.atan");
+    return value_t(std::atan(as_number(args[0], "math.atan")));
+  });
+
+  // (math.atan2 y x), in C's order: the angle of the point (x, y), in -pi..pi.
+  register_function("math", "math.atan2", [](std::span<const value_t> args) -> value_t {
+    expect_exact(args, 2, "math.atan2");
+    return value_t(std::atan2(as_number(args[0], "math.atan2"), as_number(args[1], "math.atan2")));
+  });
+
   register_function("math", "math.min", [](std::span<const value_t> args) -> value_t {
     expect_min(args, 2, "math.min");
     double result = as_number(args[0], "math.min");

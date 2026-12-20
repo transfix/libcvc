@@ -1908,6 +1908,52 @@ TEST_F(StdlibMathTest, Trig) {
   EXPECT_NEAR(std::get<double>(t.v), 0.0, 1e-10);
 }
 
+// (math.atan2 y x) takes y first, as C's does: the angle of the point (x, y), one in each
+// quadrant (x and y of different sizes, so swapping them gives another angle), and 0 at the origin.
+TEST_F(StdlibMathTest, Atan2) {
+  const double pi = 3.14159265358979323846;
+  const double r3 = std::sqrt(3.0);
+  auto at = [&](value_t y, value_t x) { return std::get<double>(call("math.atan2", {y, x}).v); };
+  EXPECT_NEAR(at(1.0, r3), pi / 6, 1e-12);
+  EXPECT_NEAR(at(1.0, -r3), 5 * pi / 6, 1e-12);
+  EXPECT_NEAR(at(-1.0, -r3), -5 * pi / 6, 1e-12);
+  EXPECT_NEAR(at(-1.0, r3), -pi / 6, 1e-12);
+  EXPECT_EQ(at(0.0, 0.0), 0.0);
+  EXPECT_NEAR(at(int64_t(1), int64_t(0)), pi / 2, 1e-12); // ints are numbers
+  EXPECT_THROW(call("math.atan2", {1.0}), std::runtime_error);
+  EXPECT_THROW(call("math.atan2", {std::string("1"), 1.0}), std::runtime_error);
+}
+
+// Outside [-1, 1] asin and acos give NaN, not an error, as math.sqrt and math.log do outside
+// theirs.
+TEST_F(StdlibMathTest, AsinAcos) {
+  const double pi = 3.14159265358979323846;
+  auto f = [&](const char *name, value_t x) { return std::get<double>(call(name, {x}).v); };
+  EXPECT_NEAR(f("math.asin", -1.0), -pi / 2, 1e-12);
+  EXPECT_EQ(f("math.asin", 0.0), 0.0);
+  EXPECT_NEAR(f("math.asin", 1.0), pi / 2, 1e-12);
+  EXPECT_NEAR(f("math.acos", -1.0), pi, 1e-12);
+  EXPECT_NEAR(f("math.acos", 0.0), pi / 2, 1e-12);
+  EXPECT_EQ(f("math.acos", 1.0), 0.0);
+  EXPECT_NEAR(f("math.asin", int64_t(1)), pi / 2, 1e-12);
+  EXPECT_TRUE(std::isnan(f("math.asin", 1.5)));
+  EXPECT_TRUE(std::isnan(f("math.asin", -1.5)));
+  EXPECT_TRUE(std::isnan(f("math.acos", 1.5)));
+  EXPECT_TRUE(std::isnan(f("math.acos", -1.5)));
+  EXPECT_THROW(call("math.asin", {}), std::runtime_error);
+  EXPECT_THROW(call("math.acos", {0.0, 0.0}), std::runtime_error);
+  EXPECT_THROW(call("math.acos", {std::string("0")}), std::runtime_error);
+}
+
+TEST_F(StdlibMathTest, Atan) {
+  const double pi = 3.14159265358979323846;
+  auto f = [&](value_t x) { return std::get<double>(call("math.atan", {x}).v); };
+  EXPECT_NEAR(f(-1.0), -pi / 4, 1e-12);
+  EXPECT_EQ(f(0.0), 0.0);
+  EXPECT_NEAR(f(int64_t(1)), pi / 4, 1e-12);
+  EXPECT_THROW(call("math.atan", {1.0, 1.0}), std::runtime_error);
+}
+
 TEST_F(StdlibMathTest, MinMax) {
   auto mn = call("math.min", {3.0, 1.0, 2.0});
   auto mx = call("math.max", {3.0, 1.0, 2.0});
