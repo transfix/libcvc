@@ -309,9 +309,12 @@ Converting a text keeps its comments where they were among the forms:
 - A comment at the end of a line stays at the end of the line of the item it followed. In clew, a
   comment after a line's last item follows the whole line, so as s-expressions it goes after the
   line's `)`: `f a ; why` becomes `(f a) ; why`.
+- A comment after a form that clew writes over several lines goes at the end of the form's last
+  line. That line is the last of its block, so converted back the comment follows the block's
+  last form, inside the form it followed, before its `)`.
 - A comment between a list's `(` and its head goes before the list.
-- A run of blank lines between two lines is kept as one blank line. Blank lines at the end of a
-  block are dropped.
+- A run of blank lines between two lines is kept as one blank line, a comment's line included.
+  Blank lines at the end of a block, with no comment after them, are dropped.
 - A list with a comment in it is never written on one line, and an assignment with one in it is
   written `t <-` with the value on the next line.
 
