@@ -188,6 +188,8 @@ struct avatar_robot_energy {
   double distance = 0.0; // m it walked
   double time = 0.0;     // s
   double mass = 0.0;     // kg, its model's
+  double ran = 0.0;      // J of what it drew while running (avatar_ledger::ran)...
+  double ran_distance = 0.0; // ...and the metres it ran
   double drawn() const { return motors + copper + idle; }
 };
 // A robot's figures from its avatar's energy (robot_mass 0: none, all 0).

@@ -1542,7 +1542,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 
   | Scheme | Actions (default keys) | Gamepad |
   |---|---|---|
-  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, jump A, mouse look on/off the right stick pressed, get in X (held) |
+  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, run Left Shift (held), jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, run LB (held), jump A, mouse look on/off the right stick pressed, get in X (held) |
   | car | throttle W/Up, reverse S/Down, brake Space, steer left A/Left, steer right D/Right (each ramps to the lock over 0.25 s), get out E (held) | steer on the left stick, throttle RT, brake LT, reverse LB, look around on the right stick, get out X (held) |
   | boat | the car's, with no brake | the car's, with reverse on LT |
 
@@ -2787,6 +2787,9 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     Whether a robot should draw on the room's shared budget or on a battery of its own is open.
   - With nothing asked, it stands still: the stand mode (`walk_stand`, docs/MUJOCO.md) stops the
     policy, which would otherwise march in place.
+  - The run key asks its `run_speed`, its `max_vx` when left out (1 m/s). Its policy tracks
+    forward speeds up to 1 m/s, so that is its fastest walk, not a run. What it draws while asked
+    to run is its run line (`avatar_ledger::ran`), as a person's run is.
   - A robot that falls stands up again where it fell, since the policy cannot get up. A teleport
     or respawn (`place`) stands the robot afresh.
 - **Where it runs** (`holon_config`).

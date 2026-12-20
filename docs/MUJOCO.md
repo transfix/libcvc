@@ -384,6 +384,11 @@ and `robot_mass` is the model's mass, not the rules' body mass.
   (`robot_charged`, in the books' residual) and resting power refills it as for a person. A
   charged robot whose reserve runs out stands until `recover_fraction` of it has refilled,
   whatever the policy's `empty`. A robot cannot walk slower on less power the way a box does.
+- **Its run is a fast walk.** The run key (Left Shift, LB) asks a controller's `run_speed`, which
+  for humanoid@1 defaults to its `max_vx`, 1 m/s against a 0.8 m/s walk. The G1's policy was
+  trained on forward speeds up to 1 m/s, so that is its fastest walk, not a run: a G1 that runs
+  needs a policy trained to run. What its motors draw while it is asked to run goes on the run
+  line (`ran`, `ran_distance`), which the relay publishes with its other figures.
 - **Which budget, undecided.** Should a robot draw on the room's budget, shared with its people
   (by default a 30 kJ reserve, refilled at 300 W, more than a G1 draws standing), or on a
   battery of its own? That is open.

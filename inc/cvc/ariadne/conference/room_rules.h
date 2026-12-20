@@ -36,7 +36,7 @@ namespace conference {
 //   conf.rooms.<room>.avatars.archetypes.{count, <i>.{id, body.{mass, width, height},
 //       controllers.{count, <j>}}}
 //   conf.rooms.<room>.avatars.policy.{max_speed, allow_vertical, energy.{enabled, force_max,
-//       power_max, power_rest, reserve_max, transport_cost, empty ("rest" | "stop"),
+//       power_max, power_rest, reserve_max, transport_cost, run_cost, empty ("rest" | "stop"),
 //       recover_fraction}}
 //   conf.rooms.<room>.controllers.{count, <i>.{id, kernel, version, params.{names, <name>}}}
 //

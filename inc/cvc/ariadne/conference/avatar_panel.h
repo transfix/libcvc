@@ -107,6 +107,7 @@ private:
   avatar_energy_policy _policy;
   avatar_body _body;
   std::string _controller;   // the avatar's controller id (world_rules.h)
+  double _walk_speed = 2.0, _run_speed = 4.0;     // what its keys ask walking and running (m/s)
   avatar_motion _motion = avatar_motion::walking; // its last drive's (holon::motion)
   double _gravity = 9.80665; // m/s^2: the world's, what carrying a body along is priced by
   double _speed = 0.0;

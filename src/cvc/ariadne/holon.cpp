@@ -178,6 +178,8 @@ avatar_kind kind_of(const avatar_archetype &a, const world_rules &r, const holon
   avatar_kind k;
   k.body = a.body;
   k.jump_speed = jump_speed_of(c);
+  k.walk_speed = controller_walk_speed(c);
+  k.run_speed = controller_run_speed(c);
   k.swim = swim_of(c);
   k.humanoid = humanoid_of(c, cfg, role, terrain, why);
   // A robot this holon does not run: its box stands in, and books none of the robot's energy.
@@ -209,6 +211,7 @@ void holon::apply_kinds(avatar_world &w, const world_rules &r, SceneWorld *scene
   const avatar_kind room = kind_of(r.avatar(), r, _cfg, _role, terrain, why);
   w.set_body(room.body);
   w.set_jump_speed(room.jump_speed);
+  w.set_gait(room.walk_speed, room.run_speed);
   w.set_swim(room.swim);
   w.set_robot_stand_in(room.robot_stand_in);
   try {
