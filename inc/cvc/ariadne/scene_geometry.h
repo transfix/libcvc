@@ -101,8 +101,13 @@ ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std:
 // checked, its archive cached by that hash). `package` is cvcpkg://ORG/NAME[@VERSION], `path` the
 // file's path in the archive. False for any other uri.
 bool scene_package_ref(const std::string &uri, std::string &package, std::string &path);
-// Whether a node's cvcpkg:// file can be read now (in, or failed), starting its package's fetch if
-// it was not started. True for any other uri.
+// Where a node's cvcpkg:// file's package stands, its fetch started if it never was: in (or not a
+// cvcpkg:// uri), still being fetched, or failed (`error` says why). A failed package stays failed
+// for the run: it is not fetched again until DataStore::reload.
+enum class ScenePackageState { in, fetching, failed };
+ScenePackageState scene_package_state(cvc::app &app, const std::string &uri,
+                                      std::string *error = nullptr);
+// Whether a node's cvcpkg:// file can be read now (in, or failed). True for any other uri.
 bool scene_package_ready(cvc::app &app, const std::string &uri);
 // The file, written once under the data cache by the package's hash: `wait` waits for the package
 // (natively; a browser's frame cannot), else a package still being fetched is an error that says

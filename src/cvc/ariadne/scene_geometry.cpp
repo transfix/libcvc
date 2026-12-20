@@ -168,11 +168,18 @@ bool scene_package_ref(const std::string &uri, std::string &package, std::string
 
 namespace {
 // A cvcpkg:// file's package as a data: entry: its files, fetched, checked and cached by its hash.
+// Its fetch is started only when its store node has never been loaded: DataStore::load starts one
+// that failed again, and a failed package (a 404, a bad sum) asked for every frame would be fetched
+// every frame. It stays failed for the run (DataStore::reload fetches it again).
 std::string package_node(cvc::app &app, const std::string &package) {
   DataSpec spec;
   spec.uri = package;
   spec.as = "files";
-  return DataStore::of(app)->load(spec); // started once; later calls find it loading or loaded
+  const std::string node = std::string(kDataRoot) + "." + data_key(spec);
+  const std::string status = data_status(app, node);
+  if (status.empty() || status == "idle")
+    return DataStore::of(app)->load(spec);
+  return node;
 }
 std::string node_value(cvc::app &app, const std::string &key) {
   try {
@@ -183,12 +190,24 @@ std::string node_value(cvc::app &app, const std::string &key) {
 }
 } // namespace
 
-bool scene_package_ready(cvc::app &app, const std::string &uri) {
+ScenePackageState scene_package_state(cvc::app &app, const std::string &uri, std::string *error) {
   std::string package, path;
   if (!scene_package_ref(uri, package, path))
-    return true;
-  const std::string status = data_status(app, package_node(app, package));
-  return status == "ready" || status == "error";
+    return ScenePackageState::in;
+  const std::string node = package_node(app, package);
+  const std::string status = data_status(app, node);
+  if (status == "ready")
+    return ScenePackageState::in;
+  if (status == "error") {
+    if (error)
+      *error = package + ": " + node_value(app, node + ".error");
+    return ScenePackageState::failed;
+  }
+  return ScenePackageState::fetching;
+}
+
+bool scene_package_ready(cvc::app &app, const std::string &uri) {
+  return scene_package_state(app, uri) != ScenePackageState::fetching;
 }
 
 ResolvedFile scene_package_file(cvc::app &app, const std::string &uri, bool wait) {

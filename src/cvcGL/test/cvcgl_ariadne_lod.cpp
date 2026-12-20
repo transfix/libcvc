@@ -224,6 +224,7 @@ class GatedRegistry : public cvc::net::HttpClient {
 public:
   std::string archive, sha;
   std::atomic<bool> open{false};
+  std::atomic<int> missing{0}; // asks for a package it does not have
   cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
     cvc::net::HttpResponse r;
     r.ok = true;
@@ -239,6 +240,8 @@ public:
       r.status = 200;
       r.body = archive;
     } else {
+      if (req.url.find("/v1/packages/missing-pkg/") != std::string::npos)
+        ++missing;
       r.status = 404;
     }
     return r;
@@ -758,9 +761,48 @@ int main() {
             f = std::dynamic_pointer_cast<GeometryNode>(c);
       chk(g && g->selectedRung() == 0 && f && f->hasTexture(),
           "once it is in, the finer rung is made and drawn, wearing the package's texture");
+
+      // A package the registry does not have: asked for once, not every frame, and its rung gives
+      // way to the finest coarser one that can be drawn (here its own tile, not the empty group
+      // made at first).
+      SceneNode lad;
+      lad.id = "lad";
+      lad.type = "group";
+      lad.lod_errors = {0.0, 0.05, 50.0};
+      SceneNode gone =
+          sphere_node("gone", mesh, "cvcpkg://cy-pca/missing-pkg/share/x/fine.png", false);
+      gone.lod_rung = 0;
+      lad.children.push_back(gone);
+      SceneNode own = sphere_node("own", mesh, tex, false);
+      own.lod_rung = 1;
+      lad.children.push_back(own);
+      SceneNode none;
+      none.id = "none";
+      none.type = "group";
+      none.lod_rung = 2;
+      lad.children.push_back(none);
+      SceneGraph sg3(app2, "lodgone");
+      Scene s3;
+      s3.nodes.push_back(lad);
+      auto r3 = gla::realize_scene(sg3, s3, "lodgone", nullptr, opts);
+      auto l = std::dynamic_pointer_cast<cvc::gl::LodGroupNode>(sg3.getGraphics("lad"));
+      SceneRenderer sr3(sg3, 320, 240, /*offscreen=*/true);
+      sr3.setCamera(1.6, 0, 0, 0, 0, 0, 0, 0, 1, 40.0, 0.01, 2000.0);
+      for (int i = 0; i < 60; ++i) {
+        gla::tick_scene(r3, sr3.renderer(), 1.0 / 60);
+        if (i % 10 == 0)
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      chk(l && l->selectedRung() == 1 && l->rungRealized(1) && !l->rungRealized(0),
+          "its package failed: the ladder draws its own tile, the finest rung it can");
+      chk(registry->missing.load() >= 1 && registry->missing.load() <= 2,
+          "the missing package was asked for " + std::to_string(registry->missing.load()) +
+              " time(s) in 60 frames, not every frame");
     }
     ::unsetenv("CVC_DATA_CACHE");
     ::unsetenv("CVCPKG_URL");
+  }
+
   std::printf("== 8. a ladder's distance in its own frame; a hidden or put-away one is not chosen "
               "for ==\n");
   {

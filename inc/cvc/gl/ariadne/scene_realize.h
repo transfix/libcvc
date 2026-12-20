@@ -233,6 +233,8 @@ struct RealizedScene {
   cvc::lod::quality_preset lod_preset = cvc::lod::quality_preset::balanced;
   // The nodes with lod: { rungs }, whose rungs tick_scene chooses (and makes) as lod_nodes' are.
   std::vector<SceneLodGroupBinding> lod_groups;
+  // "<node id>#<rung>" of each rung not drawn because its cvcpkg:// package failed, said once.
+  std::set<std::string> lod_package_failures;
   // What each ladder's lod.rung and lod.rungs keys last said, so they are written on a change.
   std::map<std::weak_ptr<GraphicsNode>, std::pair<int, int>,
            std::owner_less<std::weak_ptr<GraphicsNode>>>

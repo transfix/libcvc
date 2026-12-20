@@ -1324,17 +1324,27 @@ void realize_lod_rung(SceneGraph &sg, RealizedScene &out, const cvc::ariadne::Sc
 
 // --- level of detail (§5.4) ---------------------------------------------------------------------
 
-// Whether rung k's cvcpkg:// files are in, each package's fetch started if it was not: a rung is
-// made only once they are, so it never draws without them and no frame waits for a fetch (a
-// browser's cannot). What it would make now: its nodes and theirs, but of a ladder among them only
-// the coarsest rung it makes at once.
-bool rung_packages_ready(cvc::app &app, const cvc::ariadne::SceneNode &spec, int k) {
-  bool ready = true;
+// Where rung k's cvcpkg:// files stand, each package's fetch started if it never was: the worst of
+// them (failed, then fetching, then in), the first failure's reason in `error`. What it would make
+// now: its nodes and theirs, but of a ladder among them only the coarsest rung it makes at once.
+cvc::ariadne::ScenePackageState rung_packages(cvc::app &app, const cvc::ariadne::SceneNode &spec,
+                                              int k, std::string &error) {
+  using St = cvc::ariadne::ScenePackageState;
+  St worst = St::in;
   std::function<void(const cvc::ariadne::SceneNode &)> walk =
       [&](const cvc::ariadne::SceneNode &n) {
-        for (const std::string *uri : {&n.source_file, &n.material_texture})
-          if (!uri->empty() && !cvc::ariadne::scene_package_ready(app, *uri))
-            ready = false;
+        for (const std::string *uri : {&n.source_file, &n.material_texture}) {
+          if (uri->empty())
+            continue;
+          std::string why;
+          const St st = cvc::ariadne::scene_package_state(app, *uri, &why);
+          if (st == St::failed && worst != St::failed) {
+            worst = St::failed;
+            error = why;
+          } else if (st == St::fetching && worst == St::in) {
+            worst = St::fetching;
+          }
+        }
         int coarsest = -1;
         for (const auto &c : n.children)
           coarsest = std::max(coarsest, c.lod_rung);
@@ -1345,7 +1355,29 @@ bool rung_packages_ready(cvc::app &app, const cvc::ariadne::SceneNode &spec, int
   for (const auto &c : spec.children)
     if (c.lod_rung == k)
       walk(c);
-  return ready;
+  return worst;
+}
+
+// The rung a ladder draws when `want` is not made yet: `want` once its packages are in; while one
+// is still being fetched, the one drawn now; and past a rung whose package failed, the finest
+// coarser one that is made or whose packages are in (each failure said once).
+int rung_to_draw(RealizedScene &r, const cvc::ariadne::SceneNode &spec, LodGroupNode &node,
+                 int want, int drawn) {
+  using St = cvc::ariadne::ScenePackageState;
+  for (int k = want; k < node.rungCount(); ++k) {
+    if (node.rungRealized(k))
+      return k;
+    std::string error;
+    const St st = rung_packages(*r.app, spec, k, error);
+    if (st == St::in)
+      return k;
+    if (st == St::fetching)
+      return drawn;
+    if (r.lod_package_failures.insert(spec.id + "#" + std::to_string(k)).second)
+      r.app->log(1, "ari: scene node '" + spec.id + "': lod: rung " + std::to_string(k) +
+                        " is not drawn: its package failed (" + error + ")\n");
+  }
+  return drawn;
 }
 
 // A ladder's node keys: lod.rung (0 the finest) and lod.rungs, written when they change.
@@ -1401,10 +1433,10 @@ void select_scene_lod(RealizedScene &r, vtkRenderer *renderer) {
     }
     const int before = node->selectedRung();
     int rung = node->want(view);
-    // A rung whose packages are still being fetched waits; the one drawn now stays meanwhile.
-    if (rung >= 0 && !node->rungRealized(rung) && r.app &&
-        !rung_packages_ready(*r.app, *r.lod_groups[i].spec, rung))
-      rung = before;
+    // A rung whose packages are still being fetched waits (the one drawn now stays meanwhile); one
+    // whose package failed gives way to the finest coarser rung that can be drawn.
+    if (rung >= 0 && !node->rungRealized(rung) && r.app)
+      rung = rung_to_draw(r, *r.lod_groups[i].spec, *node, rung, before);
     if (rung >= 0 && !node->rungRealized(rung)) {
       std::vector<std::string> warns;
       const std::shared_ptr<const cvc::ariadne::SceneNode> spec = r.lod_groups[i].spec;

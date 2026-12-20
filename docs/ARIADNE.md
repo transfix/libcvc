@@ -2087,7 +2087,9 @@ scene:
     sha256 checked, its archive cached by that hash. The file is written once under the data
     cache, by that hash, for the renderer to open. Its other files come from the same fetch.
   - A rung waits for its packages: the rung it is replacing draws until they are in, and no frame
-    waits for a fetch. Elsewhere, at realize, a native host waits for the package as it waits for
+    waits for a fetch. A package that fails (the registry has no such build, a bad sum) stays failed
+    for the run, fetched once, not every frame. Its rung is not drawn, with one warning. The ladder
+    draws the finest coarser rung that is made or whose packages are in. Elsewhere, at realize, a native host waits for the package as it waits for
     an `https://` file. A browser cannot wait in a frame, so a node there whose package is still
     being fetched is drawn without it, with a warning. Put such files in a rung.
   - It needs the host's network for the registry (`--net-allow https://cvcpkg.org`), and the
