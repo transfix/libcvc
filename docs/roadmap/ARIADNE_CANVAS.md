@@ -1,8 +1,8 @@
 # Ariadne canvas: 2D drawing for documents, in a window and as the main window
 
-*Design, 2026-12-19, at master 7f36b8ddf. Nothing here is built. The design is written to the
-recommended answer, (a), of each open question in section 10; each answer Joe gives that is not
-(a) changes the sections it names. Appendix A drafts the specification's text and appendix B the
+*Design, 2026-12-19, at master 7f36b8ddf. Nothing here is built. Joe settled each question in
+section 10 as its recommended answer, (a), on 2026-12-19, and the design is written to those
+answers. Appendix A drafts the specification's text and appendix B the
 schema's: each phase moves its part into [ARIADNE_SPEC.md](../ARIADNE_SPEC.md) and
 [`ari.v1.schema.json`](../../src/cvc/ariadne/schema/ari.v1.schema.json) as it builds it, not
 before (section 8 says why). Citations: spec §N is ARIADNE_SPEC.md, guide §N is
@@ -624,9 +624,11 @@ same raster and backend paths:
 The ImGui forms stay as they are in every case: moving them onto the canvas's primitives would
 churn three goldens for no visible change.
 
-## 10. Open questions for Joe
+## 10. Questions, settled
 
-Each has a recommendation, (a); the design above is written to it.
+Each question had a recommendation, (a). Joe settled all twelve as (a) on 2026-12-19 ("Take all
+recommended"), and the design above is written to them. The other options stay as the record of
+what was weighed.
 
 - **Q1. Where the list lives.** (a) A state subtree, one named child per shape, flat, groups by a
   `parent` leaf: short paths under SH17's gate, one write re-parents a shape. (b) Groups as nested
@@ -634,41 +636,53 @@ Each has a recommendation, (a); the design above is written to it.
   16-segment gate. (c) One value holding the whole list (JSON or SVG text), parsed when written:
   one mutation a change, but every change reparses and resends the whole list, and a program edits
   text, not keys.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q2. Drawing order.** (a) `z`, then the name, whole numbers numerically. (b) The name only. (c)
   An explicit `order` leaf listing the names.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q3. Text size.** (a) Px, upright, never scaled by `view:` or transforms (its anchor moves), as
   a scene label. (b) Canvas units, scaled and rotated as SVG text, which ImGui and terminals draw
   poorly.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q4. What a terminal draws.** (a) The core's picture (half-blocks, or kitty and Sixel pixels),
   texts as cells; `terminal: text` for the text form. (b) Also `terminal: braille`: strokes as
   braille dots (2 by 4 a cell, one colour a cell) for line art on any terminal, a later phase. (c)
   The text form only.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q5. Dragging latency.** (a) Programs move shapes (a frame behind in process, a pipe round trip
   out of it); add `drag: move` only once that lag is measured and felt. (b) `drag: move` now: the
   core writes the shape's `translate` during the drag, a second writer of the list.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q6. `main_window: show: canvas`.** (a) Yes: the outermost document's list, with the block's
   handlers and events as the widget's (5.1). (b) Yes, but decorative only, no input. (c) No.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q7. An application's canvas behind every window.** (a) Only by taking over the main view: a
   mounted document's `main_window: show: canvas` is what it shows in front, and SH6's gate admits
   it; SH18b's LOOK refuses `show: canvas` (5.2). (b) Also let LOOK set a canvas, the shell copying
   the list into the user's settings (a snapshot that no longer moves). (c) Neither.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q8. The fixed widgets.** (a) Not rebuilt; later draw `chart:`'s terminal form through the
   canvas's picture (CV7); `heatmap:` and `tf_editor:` stay (section 9). (b) Port all three's
   drawing onto the canvas's primitives. (c) Leave all three, terminal forms included.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q9. Tessellation.** (a) libcvc's own scanline sweep and coverage rasterizer (4.3), no new
   dependency. (b) mapbox's earcut (header-only, ISC), which handles holes but not self-crossing
   paths or `evenodd`. (c) libtess2 (SGI Free B), which handles all of it, as a new cvcpkg recipe.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q10. Gradients.** (a) Linear only (CSS's `linear-gradient`) in CV1; radial later on request.
   (b) Linear and radial now.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q11. Pan and zoom.** (a) Left to documents for now: a drag handler or buttons write the key
   `view:` names. No widget gets the wheel today (spec §10.2's handlers have none), so a wheel zoom
   waits for a built-in `pan_zoom: true` (the view kept at `tree.<id>.view`, as the
   transfer-function editor keeps its zoom), added once documents ask for it. (b) `pan_zoom:` now,
   wheel included. (c) A general `on_wheel:` handler for every widget, and pan and zoom left to
   documents.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 - **Q12. A capability token.** (a) None: every backend draws a canvas (natively, as a picture or
   as text), `requires: [canvas]` names the widget, and `raster.bitmap`, `term` and `ui.color`
   already say how. (b) Add `ui.canvas` for the native vector form.
+  **Settled: (a), Joe 2026-12-19: 'Take all recommended'.**
 
 ## 11. Phases
 
@@ -772,7 +786,7 @@ front on a host without `gl.scene` (FTXUI) and draws there; Escape held puts it 
 token it is refused; in `ariadne_sandbox_canvas_test.cpp`, the same application out of process,
 its canvas drawn from the shell's copy and its click run in the sandbox.
 
-**CV7 and later, each on Joe's answer.** `chart:`'s terminal picture through the canvas (Q8);
+**CV7 and later, each when asked for.** `chart:`'s terminal picture through the canvas (Q8);
 `terminal: braille` (Q4 (b)); `drag: move` (Q5 (b)); `pan_zoom:` (Q11 (b)); radial gradients
 (Q10 (b)); clipping a group to a shape (not designed here).
 
