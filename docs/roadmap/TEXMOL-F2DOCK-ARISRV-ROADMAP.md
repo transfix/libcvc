@@ -210,9 +210,10 @@ twins in different rooms with different scenes, in the conference mode cyprty us
       the adaptive cutoff's accumulators) into a per-job `DOCK_CONTEXT` on `PARAMS_IN` (§3.1).
     - It called `exit()` on a malformed input, so one bad job killed the host: 53 calls
       reachable from the engine, mostly in the filter libraries rather than `src/f2dock`
-      (§3.1). *Overtaken, bar two:* transfix/F2Dock#46 (2026-12-19, `c2b150a1`) made all 53
-      throw `f2dock::error`, and a re-count of those libraries reads 0. Two more `exit(0)`s,
-      which the 53 never counted, remain in PG-range, which the engine links (§3.1).
+      (§3.1). *Overtaken:* transfix/F2Dock#46 (2026-12-19, `c2b150a1`) made all 53 counted calls
+      throw `f2dock::error`, and #48 (2026-12-20, `04da4cba`) made PG-range's two, which that
+      count never reached. A count over all 15 libraries of the default link closure on
+      `04da4cba`, with a counter that reads `.cc` as well, reads 0 (§3.1).
     - It mutates its own inputs. The multi-state goldens bake that in.
   - **The XML-RPC "server" never calls the engine.** It writes a shell script that runs the
     F2Dock, GB-Rerank, MolSurf and PDB2PQR executables, and runs it inside `Submit`, blocking.
@@ -530,14 +531,23 @@ What F1 has since changed is marked on each item.
   `main()`s hold 6 that nothing in the engine reaches. **All 53 counted calls are throws of
   `f2dock::error` as of transfix/F2Dock#46 (2026-12-19, `c2b150a1`): a re-count of those six
   places on master reads 0, the bundled test `main()`s included.**
-  - **Not in the 53, and still there:** PG-range, which the engine links, was never counted. Its
+  - **Not in the 53, and fixed separately in transfix/F2Dock#48** (2026-12-20, `04da4cba`, 10/10
+    green): PG-range, which the engine links, was never counted. Its
     cuckoo hash calls `exit(0)` when a `calloc` fails (`alloc_dict`, `src/PG-range/cuckoo.cc:48`
     and `:52`), and every `PG` constructs `IntegerRange`s that reach it; `pseudoGsol` and the
     clustering both build `PG`s. The same count over every library `libf2dock` links in the
-    default configuration, made on `c2b150a1` (2026-12-19), reads 2, not 0, so a failed
-    allocation there ends the host, with status 0. The other `exit()`s in the tree are outside
-    the closure: `libmol` is off, `f3dock-icp`'s 16 need `F2DOCK_ENABLE_GPL_COMPONENTS`, and
-    `f3dock-loop-closure`'s one is linked only by its own test.
+    default configuration, made on `c2b150a1` (2026-12-19), read 2, not 0, so a failed allocation
+    there ended the host, with status 0. #48 made all three of that function's allocation paths
+    throw -- the dict's own `calloc` was unchecked too, so a failure there dereferenced null
+    before either `exit()` was reached. **The count now reads 0** over all 15 libraries of the
+    default closure on `04da4cba`, taken with a counter that reads `.c .cc .cpp .cxx .h .hh .hpp
+    .hxx .inl` and prints what each library scanned, so a library it cannot read says so instead
+    of reporting zero. The closure was taken from `F2DOCK_LINK_LIBS` in
+    `src/f2dock/CMakeLists.txt` plus the two `f3dock` targets that exist by default, not from a
+    guess at the directory names: guessing is what hid PG-range. The other `exit()`s in the tree
+    are outside the closure: `libmol` is off, `f3dock-icp`'s 16 need
+    `F2DOCK_ENABLE_GPL_COMPONENTS`, and `f3dock-loop-closure`'s one is linked only by its own
+    test.
   - **Console writes, recounted** (master `c2b150a1`, 2026-12-19; `src/` of the same
     libraries, PG-range's `.cc` files included, comments and string literals stripped, files that
     define `main()` and header-inline code left out). The 588 recorded here before (393 `printf`,
@@ -648,13 +658,16 @@ VolumeRover plan's §1.4 shape:
   side by side on the pool, each worker on its own rotation. In cooperative mode one rotation at
   a time is sliced as above. Both feed the same pose queue, so with the deterministic cutoff
   (below) the results don't depend on the mode.
-- **No exits:** **done for the 53 `exit()` calls counted, in transfix/F2Dock#46** (2026-12-19,
+- **No exits: done** (transfix/F2Dock#46, 2026-12-19,
   `c2b150a1`, 10/10 green): all 53 throw `f2dock::error`, a type deriving from
   `std::runtime_error`, so a host catching `std::exception` needs no F2Dock header; a re-count
   of them on master reads 0. Sixteen of them were conditional, fatal only before the octree
   exists, and kept that distinction. **Two more were never counted** -- the `exit(0)`s on a
-  failed `calloc` in PG-range's cuckoo hash (§3.1) -- so the item stays open until they throw
-  too. The console writes remain: 599 over the link closure (§3.1 has the kinds), and 188
+  failed `calloc` in PG-range's cuckoo hash (§3.1) -- and transfix/F2Dock#48 (2026-12-20,
+  `04da4cba`, 10/10 green) made those throw as well, three allocation paths rather than two. The
+  count over the closure now reads 0, so **a failure in the library no longer ends its host**.
+  The console writes remain: 599 over the link closure (§3.1 has the
+  kinds), and 188
   `fprintf`s to files, mostly the pose table, that stay as they are. The engine's own four
   translation units hold 214 of the 599 (183 `printf`, 12 `f_printf`, 12 `std::cout`, 7
   `std::cerr`) and 174 of the 188; 164 of the 599 go through `printError` and `f_printf`, so the
@@ -985,7 +998,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | T5 Tunnels and secondary structure | M | PocketTunnel and SecondaryStructures on the cocone core (both cores, their tests and legacy A/Bs built); T5b: their CLI, pycvc, DSL, mesh_lab requests and components (built) | VolumeRover P1 (SecondaryStructures' licence settled 2026-11-21: LGPL-2.1) |
 | T6 Small pieces | S | Curvatures, ColorSurfaceByFunction, the DX volume reader | T1 |
 | F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock. **Done, all five merged 2026-12-15/16, each on its own green run:** #43 configure accepts libcvc 3.3 through 4.x (`e45a1fa`; it has since taken 4.0.18 with no change, where `SameMajorVersion` would have broken again), #39 auto-detect and parser (`579d7bb`), #40 one output per state from uncentred coordinates (`357fbf9`), #41 `deg15.mtx` / `f2dock::fft` / NFFT3 opt-in (`2bd6ad6`), #42 PocketFFT goldens and four-thread runs (`01a6bad`). The package lanes' qhull blocker is cleared: qhull entered F2Dock's bundles with libcvc 4.x and its package carried no licence texts, so F2Dock's own licence gate stopped there until cy-pca/cvcpkg#673 shipped them as `8.0.2+cvc.4` — nothing in F2Dock changed for it. `GetOutput` dropped: the server is retired on the arisrvx side (F3) | — |
-| F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included). **Started 2026-12-16 in transfix/F2Dock, roughly ten increments:** #44 moved the engine's eleven pieces of per-process state into a per-job `DOCK_CONTEXT` (`62ee3631`, 10/10 green), which is the no-singletons scan F3 is gated on; #45 builds the engine's four non-`main` translation units as `libf2dock` (target `f2dock-engine`, `a24215eb` on a 10/10 green run, with `lib/libf2dock.a` and the F2Dock executable linked against it confirmed in the Linux lane's log), so the engine is now something a host can link. #46 made every `exit()` reachable from the library a throw of `f2dock::error` (`c2b150a1` on a 10/10 green run), taking the count over the link closure from 53 to **0** and so clearing what F3's in-process service is gated on: the executable keeps its message and exit code 1 through a top-level catch in `main`, two allocation failures and `pseudoGsol::processQPoints` now clean up before throwing where `exit()` had made that moot, and `tests/unit/test_no_exit.cpp` shows a host surviving three bad jobs in a row (209/209 local, the seven integration cases included). Next are the 588 console writes to the warnings sink and `app.log()`, which arrive with `dock_params` and `dock_context` because a warning needs somewhere to go, then the stepper. | F0 |
+| F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included). **Started 2026-12-16 in transfix/F2Dock, roughly ten increments:** #44 moved the engine's eleven pieces of per-process state into a per-job `DOCK_CONTEXT` (`62ee3631`, 10/10 green), which is the no-singletons scan F3 is gated on; #45 builds the engine's four non-`main` translation units as `libf2dock` (target `f2dock-engine`, `a24215eb` on a 10/10 green run, with `lib/libf2dock.a` and the F2Dock executable linked against it confirmed in the Linux lane's log), so the engine is now something a host can link. #46 made all 53 counted `exit()` calls throws of `f2dock::error` (`c2b150a1` on a 10/10 green run): the executable keeps its message and exit code 1 through a top-level catch in `main`, two allocation failures and `pseudoGsol::processQPoints` clean up before throwing where `exit()` had made that moot, and `tests/unit/test_no_exit.cpp` shows a host surviving three bad jobs in a row. That count was wrong, and #48 (`04da4cba`, 10/10 green) closed the gap: the counter behind #46 read only `.cpp`, `.c`, `.h` and `.hpp`, so PG-range's `.cc` sources were never scanned and its two `exit(0)`s on a failed `calloc` went unseen (§3.1; #1970 found this, after #1933 and #1964 had recorded 0). #48 made those throw, three allocation paths rather than two, since `alloc_dict`'s own `calloc` was unchecked and a failure there dereferenced null before either `exit()` was reached. **The count now reads 0 across all 15 libraries of the default link closure**, taken on `04da4cba` with a counter that reads `.cc` and prints what it scanned per library, over a closure read from `F2DOCK_LINK_LIBS` rather than guessed -- so **F3's in-process service is clear of exits**, which with #44's per-job state is both of the things it was gated on. #47 is increment 4: the engine's 149 console writes go to a `message_sink` the job's `DOCK_CONTEXT` carries, a null sink still writing to the console so the command line is unchanged (`e6f9546`, 10/10 green). Master's tree after both, `c0baa266`, was built and run locally before #48 merged -- 218/218, the seven integration cases included, with both new test targets registered -- because a squash lands a tree no CI round has tested. Next are the console writes the filter libraries still make, which need a sink on each filter object; §3.1 has the kinds and the counts, and a fresh count belongs with that increment rather than here, because the one I took over the closure on `04da4cba` does not reconcile with §3.1's and the method, not the tree, is what differs. Then `dock_params`, results by value and the stepper. | F0 |
 | F2 F2Dock A/B | S | §3.2 F2 | F1 |
 | M0 Molecular types | M | Molecules, F2D / PQR / PDB / QUAD readers on the app, molecule scene nodes (cyconv's SDK-15) | VolumeRover P0a |
 | J0 `cvc::jobs` core | M | Kinds, specs from parameter tables, in-process executor running each kind's stepper as a sliced task (`result_job`), the published `jobs.*` layout, the store; works in a local app and the CLI with no server | VolumeRover P0b |

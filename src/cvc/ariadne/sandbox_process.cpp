@@ -357,6 +357,9 @@ struct SandboxProcess::Impl {
   int sock = -1, log_fd = -1;
   bool waited = false;
   int wait_status = 0;
+  // Linux (SH17e-2): started in namespaces of its own. `pid` is then its PID namespace's init, and
+  // os_pid the process that runs, from its Hello.
+  bool ns = false;
 #endif
   std::thread reader, writer, logger;
   std::atomic<bool> reader_done{false}, writer_done{false}, logger_done{false};
@@ -454,6 +457,15 @@ std::uint64_t memory_locked(const Proc &p);
 bool os_seal(Proc &p, std::string &why);
 // SH17e under its mutex: its memory limit, cap plus base, once its Hello has set its base.
 void apply_memory_limit(Proc &p);
+// SH17e at its Hello, under its mutex: the base its limit adds to its cap, as the OS's limit counts
+// it (Linux's RLIMIT_DATA counts VmData; elsewhere its private memory).
+std::uint64_t limit_base(const Proc &p);
+// 4.8 a process past its memory limit, in the same words on every platform (SH17e): Windows's job
+// says so and the shell kills it; on Linux an allocation fails and the process says so.
+std::string past_memory_limit(std::uint64_t limit) {
+  const std::uint64_t mib = (limit + (std::uint64_t{1} << 20) - 1) >> 20; // rounded up
+  return "out of memory (past its " + std::to_string(mib) + " MiB)";
+}
 } // namespace
 
 bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
@@ -481,7 +493,7 @@ bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
     } else if (ours) {
       confined = sealed;
       hello_seen = true;
-      mem_base = memory_locked(*this);
+      mem_base = limit_base(*this);
       apply_memory_limit(*this); // a cap set before its Hello holds from here
       state = SandboxState::running;
       next_ping = sclock::now() + std::chrono::duration_cast<sclock::duration>(
@@ -811,9 +823,14 @@ std::uint64_t memory_locked(const Proc &p) {
       }
     return any ? kb * 1024 : std::uint64_t{0};
   };
-  const std::string at = "/proc/" + std::to_string(p.pid) + "/";
-  if (const std::uint64_t b = sum_kb(at + "smaps_rollup", {"Private_Clean:", "Private_Dirty:"}))
-    return b;
+  const std::string at = "/proc/" + std::to_string(p.os_pid) + "/";
+  // In its namespaces (SH17e-2) its init forked it once the loader had run, and shares with it
+  // every page it has not written since (copy-on-write): none of those is private, though only
+  // the two map them. Its anonymous memory, those pages included, is read there instead.
+  if (!p.ns) {
+    if (const std::uint64_t b = sum_kb(at + "smaps_rollup", {"Private_Clean:", "Private_Dirty:"}))
+      return b;
+  }
   return sum_kb(at + "status", {"RssAnon:"});
 #elif defined(__APPLE__)
   rusage_info_v2 ri{};
@@ -825,22 +842,36 @@ std::uint64_t memory_locked(const Proc &p) {
 #endif
 }
 
+std::uint64_t limit_base(const Proc &p) {
+#if defined(CVC_SANDBOX_CONFINE_LINUX) && defined(CVC_SANDBOX_SPAWNS)
+  if (p.confining && !p.reaped && p.spawned)
+    return sandbox_confine::data_bytes(static_cast<pid_t>(p.os_pid));
+#endif
+  return memory_locked(p);
+}
+
 void apply_memory_limit(Proc &p) {
   if (!p.hello_seen || !p.confining || p.reaped)
     return; // at its Hello; and only a confined process's job holds a limit (4.7)
   const std::uint64_t want = p.mem_cap ? p.mem_cap + p.mem_base : 0;
   if (want == p.mem_limit)
     return;
-#if defined(_WIN32) && defined(CVC_SANDBOX_SPAWNS)
   std::string why;
-  if (p.job && sandbox_confine::set_job_memory(p.job, want, why))
+  bool set = false;
+#if defined(_WIN32) && defined(CVC_SANDBOX_SPAWNS)
+  set = p.job && sandbox_confine::set_job_memory(p.job, want, why);
+#elif defined(CVC_SANDBOX_CONFINE_LINUX) && defined(CVC_SANDBOX_SPAWNS)
+  set = sandbox_confine::set_data_limit(static_cast<pid_t>(p.os_pid), want, why);
+#else
+  why = "this platform sets none";
+#endif
+  if (set) {
     p.mem_limit = want;
-  else {
+  } else {
     p.log.push_back("ari-sandbox: its memory limit was not set: " + why);
     while (p.log.size() > p.opt.log_lines)
       p.log.pop_front();
   }
-#endif
 }
 } // namespace
 
@@ -1254,14 +1285,26 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   int one = 1;
   setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+  // SH17e: confined where the platform confines its processes (Linux, SH17e-2): told so, and on
+  // Linux started in namespaces of its own where the kernel makes them.
+  const bool confining = p.opt.confine && sandbox_confine::platform_confines();
   // Everything the child needs, made before the fork: after it, only async-signal-safe calls.
   std::vector<std::string> args = {binary.string(),        "--fd",  "3",  "--slot",
                                    std::to_string(p.slot), "--app", p.app};
-  args.insert(args.end(), p.opt.extra_args.begin(), p.opt.extra_args.end());
-  std::vector<char *> argv;
-  for (std::string &a : args)
-    argv.push_back(a.data());
-  argv.push_back(nullptr);
+  if (confining)
+    args.emplace_back("--confine");
+  std::vector<std::string> ns_args = args; // the namespaces' child is told it has them
+  ns_args.emplace_back("--ns");
+  for (std::vector<std::string> *v : {&args, &ns_args})
+    v->insert(v->end(), p.opt.extra_args.begin(), p.opt.extra_args.end());
+  const auto pointers = [](std::vector<std::string> &from) {
+    std::vector<char *> out;
+    for (std::string &a : from)
+      out.push_back(a.data());
+    out.push_back(nullptr);
+    return out;
+  };
+  std::vector<char *> argv = pointers(args), ns_argv = pointers(ns_args);
   // An empty environment, but for where the loader finds libcvc's libraries when it is told, and
   // where it writes its coverage shard when the shell's run is measured (ACV-5).
   std::vector<std::string> envs;
@@ -1277,12 +1320,12 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   if (max_fd < 0 || max_fd > 65536)
     max_fd = 65536;
   const pid_t parent = getpid();
-  const pid_t pid = fork();
-  if (pid == 0) {
+  const auto child = [&](char *const *av, [[maybe_unused]] bool in_namespaces) {
 #if defined(__linux__)
     // It dies with the thread that forked it, the launcher's own, which lives as long as the shell.
+    // In its namespaces it sees no parent: the shell is in another PID namespace.
     prctl(PR_SET_PDEATHSIG, SIGKILL);
-    if (getppid() != parent)
+    if (!in_namespaces && getppid() != parent)
       _exit(127);
 #else
     (void)parent;
@@ -1304,8 +1347,34 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
         ::close(static_cast<int>(fd));
     if (!dir.empty() && chdir(dir.c_str()) != 0)
       _exit(127);
-    execve(argv[0], argv.data(), envp.data());
+    execve(av[0], av, envp.data());
     _exit(127);
+  };
+  pid_t pid = -1;
+  bool in_namespaces = false;
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+  sandbox_confine::LinuxPlan maps;
+  sandbox_confine::plan(maps);
+  if (confining && p.opt.namespaces) {
+    const long r =
+        syscall(SYS_clone, static_cast<unsigned long>(sandbox_confine::namespace_flags()) | SIGCHLD,
+                nullptr, nullptr, nullptr, nullptr);
+    if (r == 0) {
+      sandbox_confine::write_maps(maps.uid_map.c_str(), maps.gid_map.c_str());
+      child(ns_argv.data(), true);
+    }
+    // Below 0 the kernel or its policy makes no such namespaces for this user: a plain fork, which
+    // Landlock and seccomp confine (4.7).
+    if (r > 0) {
+      pid = static_cast<pid_t>(r);
+      in_namespaces = true;
+    }
+  }
+#endif
+  if (!in_namespaces) {
+    pid = fork();
+    if (pid == 0)
+      child(argv.data(), false);
   }
   const int fork_errno = errno;
   ::close(child_sock);
@@ -1324,6 +1393,8 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   p.log_fd = lp[0];
   p.os_pid = pid;
   p.spawned = true;
+  p.confining = confining;
+  p.ns = in_namespaces;
   return true;
 }
 
@@ -1373,10 +1444,18 @@ bool os_exited(Proc &p, std::string &why) {
     p.wait_status = st;
   }
   const int st = p.wait_status;
-  if (WIFEXITED(st)) {
-    why = "it exited (code " + std::to_string(WEXITSTATUS(st)) + ")";
-  } else if (WIFSIGNALED(st)) {
-    const int s = WTERMSIG(st);
+  // In its namespaces its init exits as the process did, 128 plus the signal that ended it: an init
+  // cannot die of the signal its own process raised (SH17e-2).
+  const int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+  const bool by_signal = WIFSIGNALED(st) || (p.ns && code > 128 && code <= 128 + 64);
+  if (WIFEXITED(st) && !by_signal && p.confining && code == kSandboxExitOutOfMemory) {
+    // SH17e-2: an allocation failed past its data limit, and it said so (4.7, 4.8).
+    why = (p.mem_limit ? past_memory_limit(p.mem_limit) : std::string("out of memory")) +
+          ": an allocation failed";
+  } else if (WIFEXITED(st) && !by_signal) {
+    why = "it exited (code " + std::to_string(code) + ")";
+  } else if (by_signal) {
+    const int s = WIFSIGNALED(st) ? WTERMSIG(st) : code - 128;
     const std::string name = signal_name(s);
     const bool killed = s == SIGKILL || s == SIGTERM;
     why = std::string(killed ? "it was killed (signal " : "it crashed (signal ") +
@@ -1401,10 +1480,36 @@ void os_close(Proc &p) {
     }
 }
 
-// SH17e: confined only on Windows so far (sandbox_confine.h); a process here is never confining.
-bool os_seal(Proc &, std::string &why) {
+// SH17e-2: on Linux the running process's confinement is checked from outside
+// (sandbox_confine::check); elsewhere on POSIX a process is never confining yet.
+bool os_seal(Proc &p, std::string &why) {
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+  pid_t init = -1;
+  bool ns = false, landlock = false;
+  {
+    std::lock_guard<std::mutex> l(p.mu);
+    init = p.pid;
+    ns = p.ns;
+    const std::vector<std::string> &caps = p.hello.capabilities;
+    landlock = std::find(caps.begin(), caps.end(), kSandboxLandlockCapability) != caps.end();
+  }
+  // In its namespaces the process that runs is its init's child: from here on os_pid() names it,
+  // and its memory and its limit are that process's.
+  const pid_t pid = ns ? sandbox_confine::namespace_child(init) : init;
+  if (pid <= 0) {
+    why = "its process in its namespaces was not found";
+    return false;
+  }
+  if (!sandbox_confine::check(pid, ns, landlock, why))
+    return false;
+  std::lock_guard<std::mutex> l(p.mu);
+  p.os_pid = pid;
+  return true;
+#else
+  (void)p;
   why = "this platform does not confine it yet";
   return false;
+#endif
 }
 #endif
 
@@ -1567,8 +1672,7 @@ void SandboxLauncher::Impl::drain_port() {
     for (const std::shared_ptr<Proc> &p : live) {
       std::lock_guard<std::mutex> pl(p->mu);
       if (static_cast<ULONG_PTR>(p->slot) == key && p->os_pid == pid)
-        p->ask_kill("killed: out of memory (past its " +
-                    std::to_string((p->mem_limit + (std::uint64_t{1} << 20) - 1) >> 20) + " MiB)");
+        p->ask_kill("killed: " + past_memory_limit(p->mem_limit));
     }
   }
 #endif

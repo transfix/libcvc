@@ -2658,6 +2658,25 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
     changes to 0.01 replays tick for tick, seeks back across the change, and diverges with the
     scale taken out. `test_pycvc_gl_nav_lab`: the trained arm at `--scale` 1/300 drives otherwise
     and its log says 1/300; `--scale 0` is refused.
+- **As built (for grl-snam-dbg's port: arisrvx's world from Python, 2026-12-19).** The ports row's
+  last item puts grl-snam-dbg's convoy in arisrvx's own holon through `WorldEntities`. arisrv
+  already ran a server document's vehicles (its holon steps the document's world, `attach_world`)
+  and sent them to clients, but arisrvx's program had no way to reach them. Now it does:
+  - **`host.entities`** on pycvc.ariadne's Host (ARIADNE.md §9.8.12) is a `WorldEntities` over the
+    server document's runtime (`_arihost.runtime()`).
+  - **The world's hold.** `world_worker::make_hold` is the lock a frame_lock takes, with no worker
+    behind it. arisrv makes one with the server document, gives it to the document's runtime
+    (`AppRuntime::set_world_hold`, which `lock_world()` and each drain take), and holds it while
+    its holon steps the world (`server_pump`), while the document's load attaches it, and while
+    the room step reads it (the entity relay, `publish_world_on`, the wake relay). Each
+    `WorldEntities` call from the script thread lands between two steps.
+  - **Testing.** `ServerHarness(document=)` runs the document in-process
+    (`pycvc.ServerDocumentRuntime`, the relay's `ServerDocument`, its world in a frame holon), and
+    `step_world(n)` runs it exactly `n` quanta.
+  - **Tests.** `test_pycvc_ariadne_harness_world` covers four things: a client's call spawns a
+    vehicle and nav@1 drives it; a force intent pushes it off its line; a second thread lists the
+    entities while the world steps; and `host.entities` is refused with no document. ctest
+    `arisrvx_entities` does the same in a real arisrvx, the relay's holon driving the vehicle.
 
 **Open:**
 

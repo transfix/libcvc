@@ -26,6 +26,17 @@
 //     cvcpkg's ffmpeg-lgpl 7.1.2+cvc.4 and its libraries import neither user32, gdi32 nor ole32),
 //     no child processes, no images from remote or low-label files, strict handle checks, no
 //     extension points, no dynamic code.
+// Linux (SH17e-2):
+//   - it is started (clone) in user, mount, PID, network, IPC and UTS namespaces of its own where
+//     the kernel makes them, mapped as root to the shell's user and group; ari-sandbox is its PID
+//     namespace's init and forks the process that runs, then waits for it and exits as it did
+//     (128 + its signal when a signal ended it: an init cannot die of its own signal);
+//   - where the kernel or its policy (Ubuntu 24.04's AppArmor) refuses them, a plain fork;
+//   - after its warm-up the process pivots into an empty tmpfs root where it has namespaces that
+//     work, or restricts itself with a Landlock ruleset that grants no file access; then
+//     no_new_privs, RLIMIT_NOFILE 16, RLIMIT_CORE and RLIMIT_FSIZE 0, and a seccomp filter
+//     (src/ari-sandbox/confine.cpp);
+//   - at its Hello the shell checks them from outside (check) and sets its RLIMIT_DATA.
 // Elsewhere nothing yet: platform_confines() is false.
 #ifndef CVC_ARIADNE_SANDBOX_CONFINE_H
 #define CVC_ARIADNE_SANDBOX_CONFINE_H
@@ -41,13 +52,17 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+#define CVC_SANDBOX_CONFINE_LINUX 1
+#include <sys/types.h>
 #endif
 
 namespace cvc::ariadne::sandbox_confine {
 
 // Whether this platform confines a sandbox process (4.7): Windows 10 or later (the child process
-// policy is Windows 10's). Linux and macOS come in their own SH17e PRs; the BSDs stay untested, so
-// not confined, until a BSD CI leg runs the probes.
+// policy is Windows 10's); Linux on x86-64 or aarch64 with seccomp filters, and Landlock or user
+// namespaces in which a process can mount. macOS comes in its own SH17e PR; the BSDs stay
+// untested, so not confined, until a BSD CI leg runs the probes.
 bool platform_confines();
 
 #if defined(_WIN32)
@@ -80,6 +95,33 @@ bool set_job_memory(HANDLE job, std::uint64_t bytes, std::string &why);
 // it still impersonates, its mitigation policies and its job. False, naming the first part that
 // does not hold.
 bool seal_and_check(HANDLE process, DWORD pid, HANDLE job, std::string &why);
+#elif defined(CVC_SANDBOX_CONFINE_LINUX)
+// The namespaces a confined process is started in (clone's flags).
+int namespace_flags();
+// What its new user namespace's maps say, made before the clone (its child may only make
+// async-signal-safe calls): the shell's user and group, as root.
+struct LinuxPlan {
+  std::string uid_map, gid_map;
+};
+void plan(LinuxPlan &out);
+// In the child of a clone(namespace_flags()), before it runs anything else: denies setgroups and
+// writes the maps. Async-signal-safe. False when a write is refused (AppArmor's restriction): the
+// process then finds at its warm-up's end that it cannot mount, and uses Landlock.
+bool write_maps(const char *uid_map, const char *gid_map);
+// The process that runs in the PID namespace whose init is `init`: its one child. 0 when none.
+pid_t namespace_child(pid_t init);
+// At its Hello, from outside, before the shell sends it anything of the application's: no_new_privs
+// and its seccomp filter; its rlimits; with `namespaces`, that it shares none of the shell's
+// namespaces and its root is empty, unless `landlock` (its Hello says it used Landlock, the
+// namespaces' mount having been refused); without, `landlock`. False, naming what does not hold.
+bool check(pid_t pid, bool namespaces, bool landlock, std::string &why);
+// What RLIMIT_DATA counts of `pid` now (VmData: its heap and private writable mappings), bytes; 0
+// when it cannot be read. Its base, taken at its Hello.
+std::uint64_t data_bytes(pid_t pid);
+// Its RLIMIT_DATA: the soft limit `bytes`, or none for 0. The hard limit stays as it was: the
+// process's seccomp filter refuses it setrlimit and prlimit, so it cannot raise the soft limit,
+// which Allow more raises at run time (4.8).
+bool set_data_limit(pid_t pid, std::uint64_t bytes, std::string &why);
 #endif
 
 } // namespace cvc::ariadne::sandbox_confine

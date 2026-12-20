@@ -253,16 +253,34 @@ holding the last element.
 
 The printer writes code as clew, or as s-expressions, so that it reads back as the same forms:
 
-- `cvc exec --print clew -f script.sx` writes a script's forms as clew, and runs nothing.
-  `--print sexp` writes them as s-expressions, and `--width N` sets the line width (96). The
-  script is read in its own dialect, so `cvc exec --print sexp -f job.clew` turns a clew file
+- `cvc exec --print clew -f script.sx` writes a script as clew, with its comments, and runs
+  nothing. `--print sexp` writes it as s-expressions, and `--width N` sets the line width (96).
+  The script is read in its own dialect, so `cvc exec --print sexp -f job.clew` turns a clew file
   back into s-expressions.
-- `(unparse code "clew")` in a program, and `print_source` or `to_clew` in C++
-  (`printer.h`), write one form.
+- `convert_source(text, from, opts)` in C++ (`printer.h`) does the same for any text.
+- `(unparse code "clew")` in a program, and `print_source` or `to_clew` in C++, write one form.
+  A form holds no comments, so these write none.
 
-A printed text keeps no comments, since comments aren't part of the forms. A converter that keeps
-them is planned (T1-5). `ari fmt`, which converts an `.ari` document's fields, comes with the
-`.ari` hosting (T1-4b).
+Converting a text keeps its comments where they were among the forms:
+
+- A comment on a line of its own stays on a line of its own, before the same form, element or
+  block line, at its indent. One after a list's last element stays after it, before the `)` in
+  s-expressions.
+- A comment at the end of a line stays at the end of the line of the item it followed. In clew, a
+  comment after a line's last item follows the whole line, so as s-expressions it goes after the
+  line's `)`: `f a ; why` becomes `(f a) ; why`.
+- A comment between a list's `(` and its head goes before the list.
+- A run of blank lines between two lines is kept as one blank line. Blank lines at the end of a
+  block are dropped.
+- A list with a comment in it is never written on one line, and an assignment with one in it is
+  written `t <-` with the value on the next line.
+
+The converter checks what it writes: the result must read back, in its dialect, as the same forms
+with the same comments in the same order. If it doesn't, the converter fails rather than drop a
+comment. That happens only for a comment more than 64 blocks deep, where the printer writes lists
+on one line. Converting the result back gives the same text, once blank lines are counted as one.
+
+`ari fmt`, which converts an `.ari` document's DSL fields in place, comes next (T1-5b).
 
 The printer lays a form out the same way in both spellings:
 

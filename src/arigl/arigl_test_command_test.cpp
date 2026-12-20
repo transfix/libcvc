@@ -184,6 +184,19 @@ TEST(AriglTest, UsageAndFlags) {
   EXPECT_TRUE(has(help, "test runs each document's tests: block as ari test does")) << help.output;
 }
 
+// An init: that fails fails `arigl check`, as it does `ari check` (ACV-9).
+TEST(AriglTest, CheckFailsADocumentWhoseInitFailed) {
+  REQUIRE_ARIGL();
+  TempDir dir;
+  const fs::path bad = dir.write("bad.ari", scene_doc("init: (assert (= 1 2) \"no seed\")\n"));
+  const AriRun c = arigl("check " + quoted(bad));
+  EXPECT_EQ(c.status, 1) << c.output;
+  EXPECT_TRUE(has(c, "arigl check: " + bad.string() + ": its init: failed")) << c.output;
+  const fs::path good = dir.write("good.ari", scene_doc("init: (state-set \"x\" \"1\")\n"));
+  const AriRun g = arigl("check " + quoted(good));
+  EXPECT_EQ(g.status, 0) << g.output;
+}
+
 // A test that starts a volume_grid's segmentation and waits for its result, as arirov's scripted
 // run of GenSeg does: a ball's density (24^3, up to 200 inside, 0 outside) and seeds, one point
 // inside it and two outside, which the test writes; the document loads them as datasets.

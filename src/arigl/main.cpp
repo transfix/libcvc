@@ -2212,8 +2212,14 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         std::fprintf(stderr, "arigl: %s\n", e.what());
       }
     };
-    if (o.command == "check")
+    if (o.command == "check") {
+      // An init: that failed fails the check, as ari check does (ACV-9).
+      if (rt.app_runtime().init_failed()) {
+        std::fprintf(stderr, "arigl check: %s: its init: failed\n", o.doc.c_str());
+        return rt.app_runtime().exit_code() != 0 ? rt.app_runtime().exit_code() : 1;
+      }
       return rt.app_runtime().exit_code(); // an init: that called (quit code)
+    }
 
     if (o.command == "snapshot" && o.seconds > 0) { // the scene on its clock, maybe recorded
       gla::RecordOptions rec = record_options(o);
