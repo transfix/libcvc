@@ -1938,10 +1938,25 @@ The same producer, three ways:
   | `(raster-open (dict "id" "tint" "w" 256 "h" 256 "mirror" "fog.tint" "key_every" 30))` | opens it, or hands back the one already open under that token; the mirror path resolves as a bind does, through the document's holes |
   | `(raster-fill R (list x y w h) (list r g b a))` | paints a rectangle one colour (0–255) |
   | `(raster-grid R (list x y w h) values (dict "colormap" "turbo" "lo" 0 "hi" 1 "alpha" 160))` | paints `w × h` numbers through a colour map |
+  | `(raster-paint R picture (list x y) (dict "over" #t))` | paints a picture from its encoded bytes (below) with its top-left at x y; returns `{ok w h}`, its size |
   | `(raster-publish R)` | sends what was painted, as a frame; returns its number (0: nothing) |
   | `(raster-key R)` | sends a key frame now |
   | `(raster-close R)` | closes it |
 
+- **A picture's bytes.** `raster-paint` takes the bytes of a PNG or a JPEG, as a reply's `body`
+  brings them: `(http-get URL)` of a map server's picture, for one. The format comes from the
+  bytes' signature, not a name, so a URL with no picture's extension
+  (`.../wms.cgi?...&FORMAT=image/png`) is no different; only these two, as a sandboxed
+  document's pictures are. A picture is refused before it is decoded past 8192 pixels a side, 40
+  million in all or 64 MiB (`cvc::decode_image`), and a refused or corrupt one paints nothing:
+  the reply is `{ok #f error}`.
+  - Left out, x y is 0 0. A picture that runs past the raster's edge is clipped to it.
+  - Without `over` the picture's pixels replace the raster's, alpha and all. With `"over" #t` each
+    goes over the raster's by its alpha: an opaque one replaces it and a transparent one leaves
+    it, so two pictures painted in turn give the newer one's pixels where it has any, the older
+    one's elsewhere.
+  - It decodes on the thread that runs the verb, as the other raster verbs paint there: a large
+    picture takes a frame's time or more, once.
 - **In a sandboxed application's own process** (a shell's `processes: { own }`), the raster verbs
   run there, and the shell shows the raster at the same token, where a texture finds it as before.
   Its frames cross the pipe and the shell checks each one. Such a raster keeps nothing in state,
