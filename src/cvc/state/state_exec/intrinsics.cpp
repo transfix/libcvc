@@ -1841,7 +1841,13 @@ value_t intrinsic_state_sweep(intrinsics_context *ctx, std::span<const value_t> 
 // following — a §12 mount plants a transparent link at <root_path>.channels.<name> (wire_holes), so
 // a sender and a granted receiver resolve to ONE absolute key via the SAME resolveLink() state uses
 // (no parallel registry, no async_scheduler change). Every msg-* intrinsic resolves once at entry.
-std::string resolve_channel(intrinsics_context *ctx, const std::string &channel) {
+// `granted_read_only`, when given, says whether the key came through a grant the mount made
+// read-only (`mode: ro`, the map form's default, so the link is not writable): the document may
+// receive on such a channel, never send on it (msg-send refuses).
+std::string resolve_channel(intrinsics_context *ctx, const std::string &channel,
+                            bool *granted_read_only = nullptr) {
+  if (granted_read_only)
+    *granted_read_only = false;
   const std::string key = resolve_channel_key(ctx ? ctx->root_path : std::string(), channel);
   // Only a private-by-prefix channel (not a '#'-runtime channel, not a '/'-global, non-empty root)
   // can carry a planted grant link; if one is planted, follow it to the granted target's key.
@@ -1856,8 +1862,11 @@ std::string resolve_channel(intrinsics_context *ctx, const std::string &channel)
       // receiver and the sender agree on one key. Single hop (the §12 mount-grant model).
       if (n->isLink() && n->linkMode() == cvc::state::link_mode::transparent) {
         const std::string tgt = n->linkTarget();
-        if (!tgt.empty())
+        if (!tgt.empty()) {
+          if (granted_read_only)
+            *granted_read_only = !n->linkWritable(); // wire_holes: setLinkWritable(rw)
           return tgt; // granted: resolve to the parent/shared channel key
+        }
       }
     }
   }
@@ -1903,6 +1912,14 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
   auto &path = as_string(args[0], "msg-send");
   // §12 runtime enforcement (strict policy → throw if undeclared)
   enforce_channel_policy(ctx, path, "msg-send");
+  // A channel the mount granted read-only is the document's to receive on, not to send on: refused
+  // before anything is sent on either bus or counted (ARIADNE.md §8).
+  bool granted_read_only = false;
+  const std::string key = resolve_channel(ctx, path, &granted_read_only);
+  if (granted_read_only)
+    throw dsl_error("PermissionError", "msg-send: the channel '" + path +
+                                           "' was granted read-only (mode: ro): this document "
+                                           "may receive on it, not send on it");
   auto &payload = as_string_or_bytes(args[1], "msg-send"); // text OR binary
   const bool binary = is_bytes_value(args[1]);
   std::string content_type = binary ? "application/octet-stream" : "text/plain";
@@ -1943,8 +1960,7 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
     env_entries.emplace_back("content_type", value_t(content_type));
     env_entries.emplace_back("payload", args[1]); // original value_t — binary preserved
     // -1: the key's home, in another group, refused it at its ingress cap (S2-Q10).
-    refused = ctx->sched->deliver_to_receivers(resolve_channel(ctx, path),
-                                               make_dict(std::move(env_entries))) == -1;
+    refused = ctx->sched->deliver_to_receivers(key, make_dict(std::move(env_entries))) == -1;
   }
 
   // Return value to the SENDER: {status, path} — unchanged contract (callers/tests rely on this),

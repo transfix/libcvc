@@ -10381,3 +10381,176 @@ windows:
   ASSERT_FALSE(other.ok);
   EXPECT_EQ(other.error.find("YAML reserves"), std::string::npos) << other.error;
 }
+
+// docs/CLEW.md: a document whose dsl: is clew writes its program blocks in clew, and the loader
+// reads each as the s-expressions it reads into, so every host runs them as it runs any other.
+TEST(AriadneLoader, ADslClewDocumentReadsItsProgramBlocksAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: "0.0.0" }
+dsl: clew
+functions: |
+  defun double (x)
+    * x 2
+  defun triple (x)
+    * x 3
+init: |
+  state-set "n" (double 21)
+on_tick: |
+  if (state-get "go")
+    state-set "t" (+ (state-get "t") 1)
+tests:
+  doubles: |
+    assert (= (double 2) 4) "double"
+windows:
+  - window: W
+    children:
+      - text: (state-get "n")
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  ASSERT_EQ(r.functions.size(), 2u);
+  EXPECT_EQ(r.functions[0].name, "double");
+  EXPECT_EQ(r.functions[0].source, "(defun double (x) (* x 2))");
+  EXPECT_EQ(r.functions[1].name, "triple");
+  EXPECT_EQ(r.init_script, "(state-set \"n\" (double 21))\n");
+  EXPECT_EQ(r.on_tick_script,
+            "(if (state-get \"go\") (state-set \"t\" (+ (state-get \"t\") 1)))\n");
+  ASSERT_EQ(r.tests.size(), 1u);
+  EXPECT_EQ(r.tests[0].first, "doubles");
+  EXPECT_EQ(r.tests[0].second, "(assert (= (double 2) 4) \"double\")\n");
+
+  // dsl: sexp, the default, reads them as written.
+  const LoadResult plain = fresh_load("dsl: sexp\ninit: (state-set \"n\" 1)\n");
+  ASSERT_TRUE(plain.ok) << plain.error;
+  EXPECT_EQ(plain.init_script, "(state-set \"n\" 1)");
+
+  // Any other dsl: fails the load, at its place.
+  const LoadResult lisp = fresh_load("meta: { name: T }\ndsl: lisp\n");
+  ASSERT_FALSE(lisp.ok);
+  EXPECT_NE(lisp.error.find("<string>:2:6: dsl: is sexp or clew, not 'lisp'"), std::string::npos)
+      << lisp.error;
+}
+
+// A text tagged !clew is clew in any document, wherever it is: a widget's field as well as a
+// program block. On a map or a list the tag warns and is ignored.
+TEST(AriadneLoader, ATextTaggedClewIsReadAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T }
+init: !clew |
+  state-set "a" 1
+  state-set "b" 2
+windows:
+  - window: W
+    children:
+      - text: shown
+        visible_when: !clew = (state-get "mode") "edit"
+      - text: plain
+        visible_when: (= 1 1)
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.init_script, "(state-set \"a\" 1)\n(state-set \"b\" 2)\n");
+  const Widget *shown = find(r.root, Kind::Text, "shown");
+  const Widget *plain = find(r.root, Kind::Text, "plain");
+  ASSERT_NE(shown, nullptr);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(shown->visible_when, "(= (state-get \"mode\") \"edit\")"); // one line, no newline
+  EXPECT_EQ(plain->visible_when, "(= 1 1)");
+
+  const LoadResult on_map = fresh_load("meta: { name: T }\nstate: !clew { a: 1 }\n");
+  ASSERT_TRUE(on_map.ok) << on_map.error;
+  bool warned = false;
+  for (const std::string &w : on_map.warnings)
+    warned = warned || w.find("<string>:2:8: !clew tags a map, not a text") != std::string::npos;
+  EXPECT_TRUE(warned);
+}
+
+// A clew error fails the load like a YAML error: at its place in the file, read through the
+// field's style; from a string, at the field and its place in the field's text.
+TEST(AriadneLoader, AClewErrorFailsTheLoadAtItsPlace) {
+  SKIP_WITHOUT_YAML();
+  const std::string doc = "meta: { name: T }\n"
+                          "dsl: clew\n"
+                          "init: |\n"
+                          "  if (state-get \"x\")\n"
+                          "  \t  state-set \"y\" 1\n";
+  const LoadResult from_file = fresh_load_file(write_temp_ari("clew_tab.ari", doc));
+  ASSERT_FALSE(from_file.ok);
+  EXPECT_NE(from_file.error.find("clew_tab.ari:5:3: clew: tab in indentation"), std::string::npos)
+      << from_file.error;
+  // Its place, where ari validate reports it.
+  EXPECT_NE(from_file.error_source.find("clew_tab.ari"), std::string::npos);
+  EXPECT_EQ(from_file.error_line, 5);
+  EXPECT_EQ(from_file.error_column, 3);
+
+  const LoadResult from_string = fresh_load(doc);
+  ASSERT_FALSE(from_string.ok);
+  EXPECT_NE(from_string.error.find(
+                "<string>:3:7: clew, at line 2, column 1 of the field: tab in indentation"),
+            std::string::npos)
+      << from_string.error;
+  EXPECT_EQ(from_string.error_line, 0); // no file to read the field's style from
+
+  // A tagged one-line field: its error's column, past the tag.
+  const LoadResult tagged = fresh_load_file(
+      write_temp_ari("clew_paren.ari", "meta: { name: T }\ninit: !clew state-set \"a\" 1)\n"));
+  ASSERT_FALSE(tagged.ok);
+  EXPECT_NE(tagged.error.find("clew_paren.ari:2:"), std::string::npos) << tagged.error;
+  EXPECT_NE(tagged.error.find(": clew: unexpected ')' outside parentheses"), std::string::npos)
+      << tagged.error;
+}
+
+// An import:ed library and a load: fragment are documents: each one's own dsl: and !clew say how
+// its fields are written. A library with a clew error is not imported, with a warning; a fragment
+// with one is not mounted.
+TEST(AriadneLoader, ImportsAndFragmentsReadTheirOwnClewFields) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("clew_lib.ari", R"(
+dsl: clew
+functions: |
+  defun twice (x)
+    * x 2
+)");
+  write_temp_ari("clew_bad_lib.ari", "dsl: clew\nfunctions: |\n  defun f (x)\n  \t* x 2\n");
+  write_temp_ari("clew_frag.ari", R"(
+root:
+  - text: framed
+    visible_when: !clew state-get "{flag}"
+)");
+  write_temp_ari("clew_bad_frag.ari", "root:\n  - text: never\n    visible_when: !clew + 1 2)\n");
+  const std::string main = write_temp_ari("clew_main.ari", R"(
+meta: { name: T }
+import: [clew_lib.ari, clew_bad_lib.ari]
+init: (state-set "n" (twice 2))
+windows:
+  - window: W
+    children:
+      - load: clew_frag.ari
+        args: { flag: ui.on }
+      - load: clew_bad_frag.ari
+)");
+  const LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.functions.size(), 1u);
+  EXPECT_EQ(r.functions[0].name, "twice");
+  EXPECT_EQ(r.functions[0].source, "(defun twice (x) (* x 2))");
+  // The main document's dsl: is sexp: its init: is read as written.
+  EXPECT_EQ(r.init_script, "(state-set \"n\" (twice 2))");
+  const Widget *framed = find(r.root, Kind::Text, "framed");
+  ASSERT_NE(framed, nullptr);
+  EXPECT_EQ(framed->visible_when, "(state-get \"ui.on\")"); // its args, then clew
+  EXPECT_EQ(find(r.root, Kind::Text, "never"), nullptr);
+  bool lib_warned = false, frag_warned = false;
+  for (const std::string &w : r.warnings) {
+    lib_warned = lib_warned ||
+                 (w.find("import 'clew_bad_lib.ari': ") != std::string::npos &&
+                  w.find("clew_bad_lib.ari:4:3: clew: tab in indentation") != std::string::npos);
+    frag_warned =
+        frag_warned || (w.find("load 'clew_bad_frag.ari': ") != std::string::npos &&
+                        w.find("clew: unexpected ')' outside parentheses") != std::string::npos);
+  }
+  EXPECT_TRUE(lib_warned);
+  EXPECT_TRUE(frag_warned);
+}
