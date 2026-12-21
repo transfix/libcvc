@@ -193,6 +193,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/core/server_clock.h
   ../../inc/cvc/core/job_intrinsics.h
   ../../inc/cvc/core/process.h
+  ../../inc/cvc/core/proc_policy.h
   ../../inc/cvc/core/text.h
   ../../inc/cvc/core/thread_pool.h
   ../../inc/cvc/core/thread_class.h
@@ -367,6 +368,7 @@ set(SOURCE_FILES
   core/notify.cpp
   core/job_intrinsics.cpp
   core/process.cpp
+  core/proc_policy.cpp
   core/text.cpp
   core/thread_pool.cpp
   core/thread_class.cpp
