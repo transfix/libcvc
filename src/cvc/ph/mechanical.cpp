@@ -712,6 +712,35 @@ law_ptr go2_leg_law(go2_leg leg, const go2_leg_options &o) {
   return std::make_shared<canonical_law>(std::move(s));
 }
 
+floating_spec go2_body_spec(const go2_body_options &o) {
+  floating_spec s;
+  // go2.xml's base.
+  s.body.mass = 6.921;
+  s.body.com = {0.021112, 0.0, -0.005366};
+  s.body.quat = {-0.000543471, 0.713435, -0.00173769, 0.700719};
+  s.body.diag = {0.107027, 0.0980771, 0.0244531};
+  for (go2_leg leg :
+       {go2_leg::front_left, go2_leg::front_right, go2_leg::rear_left, go2_leg::rear_right}) {
+    limb_spec l;
+    l.name = to_string(leg);
+    l.chain = go2_foot(leg);
+    for (const body_inertial &b : leg_inertials(leg))
+      l.links.push_back({b.mass, b.com, b.quat, b.diag});
+    l.armature.assign(3, o.armature);
+    l.damping.assign(3, o.damping);
+    s.limbs.push_back(std::move(l));
+  }
+  s.gravity = o.gravity;
+  s.body_wrench = o.body_wrench;
+  s.point_forces = o.point_forces;
+  s.generalized = o.generalized;
+  return s;
+}
+
+std::shared_ptr<const floating_law> go2_body_law(const go2_body_options &o) {
+  return std::make_shared<floating_law>(go2_body_spec(o));
+}
+
 // ── contact ─────────────────────────────────────────────────────────────────────────────────────
 
 int attach_contact(composite &s, int block, int port, double stiffness, double damping,

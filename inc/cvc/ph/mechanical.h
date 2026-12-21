@@ -38,6 +38,7 @@
 
 #include <cstdint>
 #include <cvc/ph/compose.h>
+#include <cvc/ph/floating.h>
 #include <string>
 #include <vector>
 
@@ -202,6 +203,19 @@ struct go2_leg_options {
   double damping = 2.0;
 };
 law_ptr go2_leg_law(go2_leg leg, const go2_leg_options &o = {});
+
+// The Go2 as one floating base (floating.h): its base from go2.xml, the four legs (FL, FR, RL, RR,
+// MuJoCo's body order) mounted at their hips, each leg's three links (hip, thigh, calf) and its
+// joints' armature and damping (go2.xml's 0.01 kg m^2 and 2 N m s / rad), the feet's centres as
+// the ports (x, y, z each, world axes). State and inputs as floating.h lays them out; MuJoCo's
+// qpos and qvel for the Go2 map onto it with floating_state.
+struct go2_body_options {
+  double damping = 2.0, armature = 0.01;
+  double gravity = 9.81;
+  bool body_wrench = true, point_forces = true, generalized = false;
+};
+floating_spec go2_body_spec(const go2_body_options &o = {});
+std::shared_ptr<const floating_law> go2_body_law(const go2_body_options &o = {});
 
 // ── contact ─────────────────────────────────────────────────────────────────────────────────────
 

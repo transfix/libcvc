@@ -1,0 +1,483 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// cvc::ph floating base (inc/cvc/ph/floating.h): the free body with its limbs as one exact
+// port-Hamiltonian block, here the Go2 (mechanical.h's go2_body_law). Its effort is its energy's
+// gradient, its structure is skew and its books balance, free flight keeps momentum and energy,
+// and its accelerations are its field's. With CVC_WITH_MUJOCO, its joint-space inertia,
+// accelerations and short rollouts are checked against MuJoCo's own free-joint Go2 (the CI's
+// MuJoCo lane runs these and fails on a skip).
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cvc/ph/compose.h>
+#include <cvc/ph/floating.h>
+#include <cvc/ph/mechanical.h>
+#include <cvc/ph/rng.h>
+#include <cvc/physics/mujoco_robot.h>
+#include <gtest/gtest.h>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace cvc::ph;
+
+std::string sci(double v) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.3e", v);
+  return b;
+}
+
+double uniform(rng &g, double lo, double hi) { return lo + (hi - lo) * g.uniform(); }
+
+// A state of the Go2 near its stance: the base anywhere and turned anyhow (the quaternion at any
+// scale), the joints about the home keyframe's, every velocity random.
+vecd random_state(const floating_law &L, rng &g, double speed = 1.0) {
+  const vecd home = {0.0, 0.9, -1.8};
+  vecd qpos(7 + L.joints()), qvel(L.dofs());
+  for (int k = 0; k < 3; ++k)
+    qpos[k] = g.normal();
+  for (int k = 0; k < 4; ++k)
+    qpos[3 + k] = 0.7 * g.normal();
+  for (int j = 0; j < L.joints(); ++j)
+    qpos[7 + j] = home[j % 3] + 0.4 * (2 * g.uniform() - 1);
+  for (double &v : qvel)
+    v = speed * g.normal();
+  return floating_state(L, qpos, qvel);
+}
+
+double rel(double a, double b) { return std::fabs(a - b) / (1.0 + std::fabs(b)); }
+
+// ── the law ─────────────────────────────────────────────────────────────────────────────────────
+
+TEST(PhFloating, TheGo2sBodyAndLegs) {
+  // go2.xml's masses; the feet and the legs' inertia where the fixed legs (Phase 5) have them.
+  const auto L = go2_body_law();
+  EXPECT_EQ(L->joints(), 12);
+  EXPECT_EQ(L->dofs(), 18);
+  EXPECT_EQ(L->state_dim(), 37);
+  EXPECT_EQ(L->port_dim(), 12);
+  EXPECT_EQ(L->input_dim(), 12 + 6 + 12);
+  EXPECT_NEAR(L->total_mass(), 6.921 + 4 * (0.678 + 1.152 + 0.241352), 1e-12);
+  rng g(3);
+  double worst_foot = 0, worst_m = 0;
+  for (int k = 0; k < 20; ++k) {
+    vecd qpos(19, 0.0), qvel(18, 0.0);
+    qpos[3] = 1.0; // the base at the origin, unturned: its frame is the legs' base frame
+    for (int j = 0; j < 12; ++j)
+      qpos[7 + j] = (j % 3 == 1 ? 0.9 : j % 3 == 2 ? -1.8 : 0.0) + 0.5 * g.normal();
+    const vecd x = floating_state(*L, qpos, qvel);
+    vecd M(18 * 18);
+    L->mass_matrix(x.data(), M.data());
+    for (int l = 0; l < 4; ++l) {
+      const go2_leg leg = static_cast<go2_leg>(l);
+      double r[3];
+      go2_foot(leg).eval(&qpos[7 + 3 * l], r);
+      const auto p = L->point(x.data(), l);
+      for (int c = 0; c < 3; ++c)
+        worst_foot = std::max(worst_foot, std::fabs(p[c] - r[c]));
+      const vecd d = go2_leg_inertia(leg, {qpos[7 + 3 * l], qpos[8 + 3 * l], qpos[9 + 3 * l]});
+      for (int j = 0; j < 3; ++j)
+        worst_m = std::max(worst_m, rel(M[(6 + 3 * l + j) * 18 + 6 + 3 * l + j], d[j]));
+    }
+  }
+  std::cout << "Go2 body: feet against go2_foot " << sci(worst_foot)
+            << " m, joint diagonal against go2_leg_inertia " << sci(worst_m) << "\n";
+  EXPECT_LT(worst_foot, 1e-15);
+  EXPECT_LT(worst_m, 1e-14);
+}
+
+TEST(PhFloating, EffortIsTheEnergysGradient) {
+  const auto L = go2_body_law();
+  rng g(5);
+  double worst = 0;
+  for (int k = 0; k < 10; ++k) {
+    vecd x = random_state(*L, g, 2.0);
+    vecd e(L->state_dim());
+    L->effort(x.data(), e.data());
+    for (int i = 0; i < L->state_dim(); ++i) {
+      const double h = 1e-6 * (1 + std::fabs(x[i])), x0 = x[i];
+      x[i] = x0 + h;
+      const double hp = L->energy(x.data());
+      x[i] = x0 - h;
+      const double hm = L->energy(x.data());
+      x[i] = x0;
+      worst = std::max(worst, std::fabs(e[i] - (hp - hm) / (2 * h)) / (1 + std::fabs(e[i])));
+    }
+  }
+  std::cout << "dH/dx against central differences: " << sci(worst) << " (relative)\n";
+  EXPECT_LT(worst, 1e-6);
+}
+
+TEST(PhFloating, StructureIsSkewAndThePowerBalances) {
+  const auto L = go2_body_law();
+  const int N = L->state_dim();
+  rng g(7);
+  double skew = 0, asym = 0;
+  for (int k = 0; k < 10; ++k) {
+    const vecd x = random_state(*L, g);
+    vecd J(size_t(N) * N), R(J.size());
+    L->structure(x.data(), J.data(), R.data());
+    for (int a = 0; a < N; ++a)
+      for (int b = 0; b < N; ++b) {
+        skew = std::max(skew, std::fabs(J[a * N + b] + J[b * N + a]));
+        asym = std::max(asym, std::fabs(R[a * N + b] - R[b * N + a]));
+      }
+  }
+  EXPECT_EQ(skew, 0.0);
+  EXPECT_EQ(asym, 0.0);
+  // Theorem 3.1's balance at random states and inputs (pushes, foot forces and torques), and with
+  // the feet's ports paired to contacts.
+  composite s;
+  const int go2 = s.add_block(L, "go2");
+  const balance_summary b = check_balance_random(s, 50, 11);
+  for (int l = 0; l < 4; ++l)
+    attach_contact(s, go2, 3 * l + 2, 2e4, 300.0);
+  const balance_summary c = check_balance_random(s, 50, 13);
+  std::cout << "power balance: " << sci(b.worst.rate_error) << " alone, " << sci(c.worst.rate_error)
+            << " on four contacts\n";
+  EXPECT_LT(b.worst.rate_error, 1e-12);
+  EXPECT_LT(c.worst.rate_error, 1e-12);
+  EXPECT_LT(c.worst.internal_error, 1e-12);
+}
+
+TEST(PhFloating, PortsAreTheFeetsVelocities) {
+  // Eq. 49 on the floating base: a foot port's output is the foot's world velocity (which moves
+  // with the body as well as the leg), and a force input at a foot uses the same columns.
+  const auto L = go2_body_law();
+  const int N = L->state_dim(), P = L->port_dim(), K = L->input_dim();
+  composite s;
+  s.add_block(L, "go2");
+  rng g(9);
+  double worst = 0, same = 0;
+  for (int k = 0; k < 5; ++k) {
+    const vecd x = random_state(*L, g);
+    vecd y(P), f(N), B(size_t(N) * P), G(size_t(N) * K);
+    s.outputs(x.data(), y.data());
+    const vecd none(K, 0.0);
+    s.field(x.data(), none.data(), f.data());
+    L->port_map(x.data(), B.data());
+    L->input_map(x.data(), G.data());
+    const double h = 1e-6;
+    vecd xp = x, xm = x;
+    for (int i = 0; i < N; ++i) {
+      xp[i] += h * f[i];
+      xm[i] -= h * f[i];
+    }
+    for (int l = 0; l < 4; ++l) {
+      const auto a = L->point(xp.data(), l), b = L->point(xm.data(), l);
+      for (int c = 0; c < 3; ++c) {
+        worst = std::max(worst, std::fabs(y[3 * l + c] - (a[c] - b[c]) / (2 * h)));
+        for (int r = 0; r < N; ++r)
+          same = std::max(same, std::fabs(B[size_t(r) * P + 3 * l + c] -
+                                          G[size_t(r) * K + L->point_inputs() + 3 * l + c]));
+      }
+    }
+  }
+  std::cout << "foot ports against the feet's motion: " << sci(worst) << " m/s\n";
+  EXPECT_LT(worst, 1e-7);
+  EXPECT_EQ(same, 0.0);
+}
+
+TEST(PhFloating, FreeFlightKeepsMomentumAndEnergy) {
+  // Without gravity or damping, nothing outside acts: the world-frame momentum and angular
+  // momentum stay, and so does the energy, to the step's own error (second order).
+  go2_body_options o;
+  o.gravity = 0;
+  o.damping = 0;
+  const auto L = go2_body_law(o);
+  composite s;
+  s.add_block(L, "go2");
+  rng g(21);
+  const vecd x0 = random_state(*L, g, 1.5);
+  auto momentum = [&](const vecd &x) {
+    // R P, and r x R P + R L about the world's origin.
+    const double *q = x.data() + 3;
+    const double w = q[0], a = q[1], b = q[2], c = q[3], n = w * w + a * a + b * b + c * c;
+    const double R[9] = {(w * w + a * a - b * b - c * c) / n,
+                         2 * (a * b - w * c) / n,
+                         2 * (a * c + w * b) / n,
+                         2 * (a * b + w * c) / n,
+                         (w * w - a * a + b * b - c * c) / n,
+                         2 * (b * c - w * a) / n,
+                         2 * (a * c - w * b) / n,
+                         2 * (b * c + w * a) / n,
+                         (w * w - a * a - b * b + c * c) / n};
+    const double *P = x.data() + L->momenta(), *Lb = P + 3;
+    std::array<double, 6> h{};
+    for (int i = 0; i < 3; ++i)
+      for (int k = 0; k < 3; ++k) {
+        h[i] += R[i * 3 + k] * P[k];
+        h[3 + i] += R[i * 3 + k] * Lb[k];
+      }
+    const double *r = x.data();
+    h[3] += r[1] * h[2] - r[2] * h[1];
+    h[4] += r[2] * h[0] - r[0] * h[2];
+    h[5] += r[0] * h[1] - r[1] * h[0];
+    return h;
+  };
+  const auto h0 = momentum(x0);
+  const double E0 = L->energy(x0.data());
+  double drift[2] = {0, 0}, edrift[2] = {0, 0}, unit = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    transition_opts t;
+    t.dt = pass == 0 ? 2e-3 : 1e-3;
+    t.substeps = 1;
+    t.solve.tol = 1e-13;
+    t.solve.max_iter = 60;
+    vecd x = x0;
+    const vecd u(L->input_dim(), 0.0);
+    for (int k = 0; k < static_cast<int>(std::lround(0.4 / t.dt)); ++k) {
+      step(s, t, u.data(), x.data());
+      const auto h = momentum(x);
+      for (int i = 0; i < 6; ++i)
+        drift[pass] = std::max(drift[pass], std::fabs(h[i] - h0[i]));
+      edrift[pass] = std::max(edrift[pass], std::fabs(L->energy(x.data()) - E0));
+      const double *q = x.data() + 3;
+      unit = std::max(unit,
+                      std::fabs(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] -
+                                (x0[3] * x0[3] + x0[4] * x0[4] + x0[5] * x0[5] + x0[6] * x0[6])));
+    }
+  }
+  std::cout << "free flight over 0.4 s (E = " << E0 << " J): momentum drift " << sci(drift[0])
+            << " / " << sci(drift[1]) << ", energy " << sci(edrift[0]) << " / " << sci(edrift[1])
+            << " J at dt 2e-3 / 1e-3; |quat|^2 " << sci(unit) << "\n";
+  EXPECT_LT(drift[1], 1e-6 * (1 + std::fabs(E0)));
+  EXPECT_LT(edrift[1], 1e-4 * E0);
+  EXPECT_GT(edrift[0] / edrift[1], 3.0); // second order
+  EXPECT_LT(unit, 1e-12);
+}
+
+TEST(PhFloating, AccelerationsAreTheFields) {
+  // acceleration() (M^-1 (dmu/dt - dM/dt v), dM/dt by forward-mode) against the velocities of a
+  // fine RK4 rollout of the field, central in time, under torques, a push and foot forces.
+  const auto L = go2_body_law();
+  composite s;
+  s.add_block(L, "go2");
+  rng g(17);
+  double worst = 0;
+  for (int k = 0; k < 5; ++k) {
+    const vecd x = random_state(*L, g);
+    vecd u(L->input_dim());
+    for (double &v : u)
+      v = 5 * g.normal();
+    vecd a(L->dofs()), vp(L->dofs()), vm(L->dofs());
+    L->acceleration(x.data(), u.data(), a.data());
+    const double h = 2e-6;
+    vecd xp = x, xm = x;
+    step_rk4(s, h, u.data(), xp.data());
+    step_rk4(s, -h, u.data(), xm.data());
+    L->velocity(xp.data(), vp.data());
+    L->velocity(xm.data(), vm.data());
+    for (int i = 0; i < L->dofs(); ++i)
+      worst = std::max(worst, rel(a[i], (vp[i] - vm[i]) / (2 * h)));
+  }
+  std::cout << "accelerations against the field's rollout: " << sci(worst) << "\n";
+  EXPECT_LT(worst, 1e-6);
+}
+
+TEST(PhFloating, RefusesABadSpec) {
+  floating_spec s = go2_body_spec();
+  s.body.mass = 0;
+  EXPECT_THROW(floating_law{s}, std::invalid_argument);
+  s = go2_body_spec();
+  s.limbs[0].links.pop_back();
+  EXPECT_THROW(floating_law{s}, std::invalid_argument);
+  s = go2_body_spec();
+  s.limbs[1].chain.axis[0] = {1.0, 1.0, 0.0};
+  EXPECT_THROW(floating_law{s}, std::invalid_argument);
+  s = go2_body_spec();
+  s.limbs[2].damping = {1.0};
+  EXPECT_THROW(floating_law{s}, std::invalid_argument);
+}
+
+// ── against MuJoCo ──────────────────────────────────────────────────────────────────────────────
+
+using cvc::physics::mujoco_robot;
+using cvc::physics::mujoco_robot_options;
+
+std::string go2_scene() { return std::string(CVC_MUJOCO_MENAGERIE_DIR) + "/unitree_go2/scene.xml"; }
+
+// The Go2 in torque mode, with its joints' dry friction off (a constraint MuJoCo solves, which
+// the floating base does not model) and the free dynamics alone: high above the floor, no joint
+// at a limit.
+mujoco_robot free_go2(const std::string &integrator = {}, double timestep = 0.0) {
+  mujoco_robot_options o;
+  o.model = go2_scene();
+  o.mode = cvc::physics::actuator_mode::torque;
+  o.integrator = integrator;
+  o.timestep = timestep;
+  for (const char *leg : {"FL", "FR", "RL", "RR"})
+    for (const char *j : {"_hip_joint", "_thigh_joint", "_calf_joint"}) {
+      cvc::physics::mujoco_joint_setting s;
+      s.joint = std::string(leg) + j;
+      s.frictionloss = 0.0;
+      o.joints.push_back(s);
+    }
+  return mujoco_robot(o);
+}
+
+// A MuJoCo state well inside the joints' ranges, above the floor: anywhere in them, or (near)
+// within 0.3 rad of the home keyframe's.
+void random_mujoco_state(const mujoco_robot &go2, rng &g, vecd &qpos, vecd &qvel, double speed,
+                         bool near = false) {
+  qpos.assign(go2.nq(), 0.0);
+  qvel.assign(go2.nv(), 0.0);
+  qpos[0] = g.normal();
+  qpos[1] = g.normal();
+  qpos[2] = 3.0 + g.uniform();
+  double n = 0;
+  for (int k = 0; k < 4; ++k) {
+    qpos[3 + k] = g.normal();
+    n += qpos[3 + k] * qpos[3 + k];
+  }
+  for (int k = 0; k < 4; ++k)
+    qpos[3 + k] /= std::sqrt(n);
+  for (int a = 0; a < go2.actuators(); ++a) {
+    const double lo = go2.joint_min(a), hi = go2.joint_max(a), pad = 0.05 * (hi - lo);
+    const double home = a % 3 == 0 ? 0.0 : a % 3 == 1 ? 0.9 : -1.8;
+    qpos[go2.actuator_qpos(a)] =
+        near ? home + uniform(g, -0.3, 0.3) : uniform(g, lo + pad, hi - pad);
+  }
+  for (int i = 0; i < go2.nv(); ++i)
+    qvel[i] = (i < 6 ? 1.0 : 3.0) * speed * g.normal();
+}
+
+TEST(PhFloating, Go2MatchesMujocoAtRandomPoses) {
+  // MuJoCo's joint-space inertia (mj_fullM) and free-flight accelerations (mj_forward's
+  // qacc_smooth: no contacts, limits or dry friction, as poses anywhere in the joints' ranges fold
+  // legs into the body) at random poses, velocities and torques, against the floating base's M(q)
+  // and acceleration() in MuJoCo's coordinates (qvel's linear part in world axes:
+  // M_mujoco = T^T M T, T = diag(R^T, I)).
+  if (!mujoco_robot::available())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  mujoco_robot go2 = free_go2();
+  const auto L = go2_body_law();
+  ASSERT_EQ(go2.nq(), 7 + L->joints());
+  ASSERT_EQ(go2.nv(), L->dofs());
+  for (int a = 0; a < go2.actuators(); ++a)
+    ASSERT_EQ(go2.actuator_qvel(a), 6 + a); // the legs in floating.h's order
+  EXPECT_NEAR(go2.mass(), L->total_mass(), 1e-12);
+  const int nv = L->dofs();
+  rng g(41);
+  double worst_m = 0, worst_a = 0, largest_a = 0, worst_e = 0;
+  for (int k = 0; k < 100; ++k) {
+    vecd qpos, qvel;
+    random_mujoco_state(go2, g, qpos, qvel, 1.0);
+    go2.set_state(qpos, qvel);
+    vecd u(L->input_dim(), 0.0);
+    for (int a = 0; a < go2.actuators(); ++a) {
+      u[a] = uniform(g, -20, 20);
+      go2.command(a, u[a]);
+    }
+    const vecd x = floating_state(*L, qpos, qvel);
+    vecd M(size_t(nv) * nv);
+    L->mass_matrix(x.data(), M.data());
+    const std::vector<double> Mj = go2.mass_matrix();
+    const cvc::physics::quat q = go2.base_rotation();
+    const double w = q.w, a = q.x, b = q.y, c = q.z;
+    const double R[9] = {1 - 2 * (b * b + c * c), 2 * (a * b - w * c),     2 * (a * c + w * b),
+                         2 * (a * b + w * c),     1 - 2 * (a * a + c * c), 2 * (b * c - w * a),
+                         2 * (a * c - w * b),     2 * (b * c + w * a),     1 - 2 * (a * a + b * b)};
+    auto T = [&](int r, int col) { // v_ours = T v_mujoco
+      if (r < 3 && col < 3)
+        return R[col * 3 + r];
+      return r == col && r >= 3 ? 1.0 : 0.0;
+    };
+    for (int i = 0; i < nv; ++i)
+      for (int j = 0; j < nv; ++j) {
+        double m = 0;
+        for (int r = 0; r < nv; ++r)
+          for (int s = 0; s < nv; ++s) {
+            const double tr = T(r, i), ts = T(s, j);
+            if (tr != 0.0 && ts != 0.0)
+              m += tr * M[size_t(r) * nv + s] * ts;
+          }
+        worst_m = std::max(worst_m, rel(m, Mj[size_t(i) * nv + j]));
+      }
+    const vecd mine = floating_qacc(*L, x.data(), u.data());
+    const std::vector<double> theirs = go2.accelerations(false);
+    for (int i = 0; i < nv; ++i) {
+      worst_a = std::max(worst_a, std::fabs(mine[i] - theirs[i]));
+      largest_a = std::max(largest_a, std::fabs(theirs[i]));
+    }
+    worst_e = std::max(worst_e, std::fabs(go2.energy().total() - L->energy(x.data())));
+  }
+  std::cout << "Go2 against MuJoCo " << mujoco_robot::version() << " at 100 random poses: M "
+            << sci(worst_m) << " (relative), qacc " << sci(worst_a) << " (largest "
+            << sci(largest_a) << "), energy " << sci(worst_e) << " J\n";
+  EXPECT_LT(worst_m, 1e-12);
+  EXPECT_LT(worst_a, 1e-10 * largest_a);
+  EXPECT_LT(worst_e, 1e-10);
+}
+
+TEST(PhFloating, Go2RolloutsMatchMujoco) {
+  // 0.2 s from random states near the stance under held torques, against MuJoCo's RK4 at 50 us
+  // (its own error below 1e-13 rad here): RK4 on the floating base's field agrees to its
+  // fourth-order error, and Algorithm 2's split step to its second-order one. No joint may reach
+  // its limit (a constraint MuJoCo would add), which the rollouts check.
+  if (!mujoco_robot::available())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  mujoco_robot go2 = free_go2("rk4", 5e-5);
+  const auto L = go2_body_law();
+  composite s;
+  s.add_block(L, "go2");
+  rng g(43);
+  double rk4_err = 0, split_err[2] = {0, 0};
+  for (int k = 0; k < 3; ++k) {
+    vecd qpos, qvel;
+    random_mujoco_state(go2, g, qpos, qvel, 0.4, true);
+    go2.set_state(qpos, qvel);
+    vecd u(L->input_dim(), 0.0);
+    for (int a = 0; a < go2.actuators(); ++a) {
+      u[a] = uniform(g, -3, 3);
+      go2.command(a, u[a]);
+    }
+    go2.step(4000);
+    const std::vector<double> truth = go2.qpos();
+    auto run = [&](step_scheme scheme, double dt) {
+      transition_opts o;
+      o.dt = dt;
+      o.substeps = 1;
+      o.scheme = scheme;
+      o.solve.tol = 1e-13;
+      o.solve.max_iter = 60;
+      vecd x = floating_state(*L, qpos, qvel);
+      for (int i = 0; i < static_cast<int>(std::lround(0.2 / dt)); ++i) {
+        step(s, o, u.data(), x.data());
+        for (int a = 0; a < go2.actuators(); ++a) {
+          const double qa = x[floating_law::angles + a];
+          EXPECT_TRUE(qa > go2.joint_min(a) && qa < go2.joint_max(a)) << "joint " << a;
+        }
+      }
+      double e = 0;
+      for (int j = 0; j < 7 + L->joints(); ++j)
+        if (j < 3 || j >= 7)
+          e = std::max(e, std::fabs(x[j] - truth[j]));
+      return e;
+    };
+    rk4_err = std::max(rk4_err, run(step_scheme::rk4, 1e-3));
+    split_err[0] = std::max(split_err[0], run(step_scheme::split, 2e-3));
+    split_err[1] = std::max(split_err[1], run(step_scheme::split, 1e-3));
+  }
+  std::cout << "Go2 rollouts against MuJoCo RK4: RK4 at 1 ms " << sci(rk4_err)
+            << ", the split step at 2 / 1 ms " << sci(split_err[0]) << " / " << sci(split_err[1])
+            << " (rad and m)\n";
+  EXPECT_LT(rk4_err, 1e-8);
+  EXPECT_LT(split_err[1], 1e-3);
+  EXPECT_GT(split_err[0] / split_err[1], 3.5);
+  EXPECT_LT(split_err[0] / split_err[1], 4.5);
+}
+
+} // namespace

@@ -1324,6 +1324,7 @@ jobs:
                    src/cvc/tests/physics_g1_walk_test.cpp \
                    src/cvc/tests/data/g1_rlgym_walk_trace.json \
                    src/cvc/ph inc/cvc/ph src/cvc/tests/ph_mech_test.cpp \
+                   src/cvc/tests/ph_floating_test.cpp \
                    src/cvc-cli CMakeLists.txt src/cvc/CMakeLists.txt CMake \
                    bindings/pycvc/pycvc_mujoco.i bindings/pycvc/pycvc.i \
                    bindings/pycvc/test_pycvc_mujoco.py bindings/pycvc/CMakeLists.txt \
@@ -1373,6 +1374,7 @@ jobs:
           grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's MuJoCo"; exit 1; }
           cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
+            ph_floating_test \
             cvc-cli pycvc -j"$(nproc)"
 
       - name: Run the Go2's tests, cvc mujoco and the pycvc binding
@@ -1396,6 +1398,12 @@ jobs:
           if grep -q '^\[  SKIPPED \]' ph_mech_test.txt; then
             echo "::error::ph_mech_test's MuJoCo check skipped in the lane that builds MuJoCo"; exit 1
           fi
+          # cvc::ph's floating Go2 against MuJoCo's free-joint Go2: M(q), accelerations, rollouts.
+          build-mj/bin/ph_floating_test 2>&1 | tee ph_floating_test.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          if grep -q '^\[  SKIPPED \]' ph_floating_test.txt; then
+            echo "::error::ph_floating_test's MuJoCo checks skipped in the lane that builds MuJoCo"; exit 1
+          fi
           go2="$MJ_DEPS/share/mujoco-menagerie/unitree_go2/scene.xml"
           build-mj/bin/cvc mujoco info "$go2"
           build-mj/bin/cvc mujoco stand "$go2" --slope 10 --push 0,60,0 | tee stand.json
@@ -1417,6 +1425,9 @@ jobs:
             echo
             echo "### G1 walking"
             grep -E '^g1 ' g1_walk_test.txt || true
+            echo
+            echo "### cvc::ph floating Go2"
+            grep -E '^Go2 ' ph_floating_test.txt || true
             echo
             cat stand.json
             echo

@@ -115,8 +115,13 @@ public:
   virtual vec3 body_position(int b) = 0;
   virtual quat body_rotation(int b) = 0;
 
+  virtual void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) = 0;
+  virtual std::vector<double> accelerations(bool constraints) = 0;
+  virtual std::vector<double> mass_matrix() = 0;
+
   virtual std::vector<double> actuator_forces() const = 0;
   virtual std::vector<mujoco_contact> contacts() const = 0;
+  virtual std::vector<double> constraint_forces() const = 0;
 
   virtual bool energy_on() const = 0;
   virtual mujoco_energy energy() = 0;
