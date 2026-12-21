@@ -1,9 +1,9 @@
 # Ariadne themes: colours, style, fonts and the main window's look, chosen in Settings
 
-*Design, 2026-12-20, at master 7fd49aabd. Nothing here is built. Section 12 asks Joe thirteen
-questions, each with options and a recommended answer, (a); the design is written to the
-recommended answers and changes with his. Appendix A drafts the theme file's format and appendix B
-maps each colour role onto each backend. Citations: spec §N is
+*Design, 2026-12-20, at master 7fd49aabd. Nothing here is built. Joe settled each question in
+section 12 as its recommended answer, (a), on 2026-12-20 ("Take all recommended"), and the design
+is written to those answers. Appendix A drafts the theme file's format and appendix B maps each
+colour role onto each backend. Citations: spec §N is
 [ARIADNE_SPEC.md](../ARIADNE_SPEC.md), guide §N is [ARIADNE.md](../ARIADNE.md), shell 4.N is
 [ARIADNE_SHELL.md](ARIADNE_SHELL.md), SH17 4.N is [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md),
 SH18b N is [ARIADNE_SHELL_SH18b.md](ARIADNE_SHELL_SH18b.md) and canvas N is
@@ -245,19 +245,19 @@ A metric a theme leaves out keeps ImGui's default, which is today's value.
 
 Two roles, `ui` (everything) and `mono` (code runs, and later a code view), each with `family`,
 `size` (px at UI size 100 %; today 16) and `weight` (100 to 900), and optionally `files` (`regular`,
-`bold`, `italic`, `bold_italic`) inside the theme's own directory. Where a family may come from is
-Q5; with (a), from the bundled faces and the fonts in installed theme packages, plus a font file
-the user picks as an override. A family that cannot be found keeps today's chain, and the
-Appearance section says which family was missing. CV9's bold and italic faces (canvas 13.3, item
-4) come from the same family's files. A terminal always draws in its own font, so the terminals
-report `fonts: no` (5.1).
+`bold`, `italic`, `bold_italic`) inside the theme's own directory. A family comes from the bundled
+faces and the fonts in installed theme packages, or from a font file the user picks as an override
+(Q5); system fonts are not looked up by family. A family that cannot be found keeps today's
+chain, and the Appearance section says which family was missing. CV9's bold and italic faces
+(canvas 13.3, item 4) come from the same family's files. A terminal always draws in its own font,
+so the terminals report `fonts: no` (5.1).
 
 ### 3.6 Dark, light and the system
 
 `mode` is `dark`, `light` or `system`. A theme with both variants shows the one the mode asks for;
 a theme with one variant always shows that one. `system` follows the host's setting (4.4) and,
-when the host cannot tell, shows the theme's `default_variant`. The default mode is Q2; with (a) it
-is `dark`, today's look, until the user chooses.
+when the host cannot tell, shows the theme's `default_variant`. The default mode is `dark`, today's
+look, until the user chooses (Q2).
 
 ### 3.7 The main window's look
 
@@ -266,9 +266,9 @@ A variant may carry `main_window`: the leaves of `shell.settings.main_window` th
 `video.fit`, `video.loop`, `video.muted`; `color`; `gradient.*`), never `override`, `change` or
 `set_by`. A picture's or a video's source is a path inside the theme's directory (section 10).
 
-With Q4 (a), `main_window` gains a kind, `show: theme` (beside the canvas's `show: canvas`,
-canvas 5), meaning "the theme's look": the
-current variant's `main_window`, or its `background` colour when it has none. It is drawn exactly
+`main_window` gains a kind (Q4), `show: theme` (beside the canvas's `show: canvas`, canvas 5),
+meaning "the theme's look": the current variant's `main_window`, or its `background` colour when
+it has none. It is drawn exactly
 as the same look written in the user's own leaves would be (SH18's drawing, fallbacks and mirror),
 and it follows the theme live: switching between dark and light, or picking another theme,
 changes the picture at the next frame. The user's own picture, video, colour and gradient stay in
@@ -349,7 +349,7 @@ appearance:
 - **Only the outermost document's.** The look is the shell's; a mounted document's `appearance:`
   warns and is ignored (Q11).
 - **Literal.** A document without settings writes the fields in the block and leaves out `bind:`;
-  run alone, that is its look. With Q12 (a) the user's own choice still wins over it (11).
+  run alone, that is its look. The user's own choice still wins over it (Q12, section 11).
 - **Read when it changes.** The runtime resolves the look again only when the read lane's write
   generation moves under the bound subtree (`written(path)`, as `emit_heatmap` does, canvas 2), when
   the system's mode changes, or when the theme catalogue changes; not every frame.
@@ -486,7 +486,7 @@ terminal (5.4). `ari-web.css` gets the same variables as `arigl-web.css`.
 The backend keeps a `TermLook`, the roles as `fx::Color` at the terminal's depth, built in
 `apply_ui_look`; the fixed colours of section 2 read it.
 
-- **`terminal: own`** (Q3 (a), the default) is today's look: the terminal's foreground and
+- **`terminal: own`** (Q3, the default) is today's look: the terminal's foreground and
   background, focus and selection inverted, and the few fixed colours (links, code runs, the tray's
   tones, the failure notice, a lit card) from the variant's `ansi`. For `default` those are
   today's colours, so its output is today's, byte for byte.
@@ -522,16 +522,16 @@ backend draws:
 - **Theme.** One row per installed theme, from the mirror's `themes.*`: its name, a strip of
   swatches (`background`, `surface`, `text`, `accent`, `warning`, `error`, each a small group with
   a `background: { color: }`), and a thumbnail of its background picture when it has one. Picking
-  a row writes `theme`, and the whole UI takes it at the next frame (Q6 (a)). *Revert* returns to
+  a row writes `theme`, and the whole UI takes it at the next frame (Q6). *Revert* returns to
   the theme the section showed when it was opened (kept in `shell.appearance_before`, outside
   `shell.settings`, so it is not saved). A package not yet installed shows *Get* (7.2).
 - **Mode.** *Dark*, *Light*, *Follow the system*, shown when the theme has both variants, with "The
   system is dark" (or light) beneath it from the mirror, or "This host cannot tell".
-- **UI size** (Q1 (a)). A slider from 50 % to 300 %, on hosts that have one (`visible_when` the
+- **UI size** (Q1). A slider from 50 % to 300 %, on hosts that have one (`visible_when` the
   host draws in pixels).
 - **In a terminal.** *Use the terminal's colours* or *Use the theme's colours* (`terminal`). It is
   offered on every host, since `ari` and `arigl` share these settings.
-- **Use the theme's background** (Q4 (a)), shown when the theme has a main-window look and the main
+- **Use the theme's background** (Q4), shown when the theme has a main-window look and the main
   window does not already show it: it sets `main_window.show` to `theme`.
 - **Customise** (a collapsing section). A colour picker for each role a user is likely to change
   (`background`, `surface`, `raised`, `text`, `muted`, `accent`, `selection`, `focus`, `link`,
@@ -542,7 +542,7 @@ backend draws:
 - **What this host shows.** From `honours`: "This terminal shows 16 colours: the theme's nearest
   ones are used." "A terminal uses its own font: the font settings apply in the graphical shell."
   "This host draws no colour."
-- **Applications** (Q9 (a)). The running applications that hold `access.settings` for the
+- **Applications** (Q9). The running applications that hold `access.settings` for the
   appearance, listed by name from `ariadne.apps.<key>.grants`; *Reset all* puts back the theme's
   own values whoever changed them.
 - **Install a theme from a file...** A path field and *Install*, using the file dialog where the
@@ -582,8 +582,7 @@ roles and a small thumbnail), so the Appearance section lists it as *available* 
 installed. Picking one applies its colours at once and its background when the package arrives,
 as a generated world shows what is installed while its packages are fetched.
 
-The first three are Q7's; with (a), media that libcvc renders itself, so their licence is
-libcvc's own:
+The first three have media that libcvc renders itself (Q7), so their licence is libcvc's own:
 
 - `coast`: a generated world's harbour at dusk (dark) and at noon (light), pictures;
 - `molecule`: a TexMol surface of a protein, dark and light, pictures;
@@ -592,14 +591,14 @@ libcvc's own:
 
 ### 7.3 Installing more
 
-With Q8 (a):
+Three ways (Q8):
 
 - **A file.** *Install a theme from a file...* (6) checks it (section 10) and copies the file, or
   its directory, into `<config>/cvc/themes/<id>/`. A theme from a loose file carries no fonts
-  (Q5 (a)); its fonts are left out and the section says so.
+  (Q5); its fonts are left out and the section says so.
 - **A package.** `cvcpkg install ui-theme-<id>`, or *Get* on the section; found under the prefix's
   `share/cvc-themes/`.
-- **An application** changes the look only through `shares:` (Q9 (a), section 10): it writes
+- **An application** changes the look only through `shares:` (Q9, section 10): it writes
   overrides, not whole themes. An application offering complete themes (`contributes: themes:`)
   is later.
 
@@ -609,7 +608,7 @@ other may take.
 
 ## 8. Documents: semantic colours
 
-With Q10 (a), every colour a document writes accepts a role's name: `color: accent`,
+Every colour a document writes accepts a role's name (Q10): `color: accent`,
 `background: { color: surface }`, a layout's `border_color: border`, a chart series'
 `style: warning dashed`, a scene label's colours, and, once they exist, a canvas shape's `fill` and
 `stroke` (canvas 3.2) and a run's `color` (canvas 13.3). A role is resolved against the current
@@ -627,11 +626,11 @@ A colour written out (`#d04040`, `c3`, `[1, 0, 0]`) stays as written.
   mounted document needs no more than role names in its colours, and a function to read a role
   from any scope waits for a use.
 
-**Whether a document may ask for a theme** (Q11). With (a), only the outermost document's
-`appearance:` sets a look, and its literal fields are defaults that the user's settings win over
-(4.1, 11). A mounted document's block warns and is ignored; its windows are drawn in the user's
-theme and follow it through roles. Letting an application style its own windows, or ask to change
-the whole theme as SH18b's LOOK does, are later steps (Q11 (b), (c)).
+**Whether a document may ask for a theme** (Q11). Only the outermost document's `appearance:`
+sets a look, and its literal fields are defaults that the user's settings win over (4.1, 11). A
+mounted document's block warns and is ignored; its windows are drawn in the user's theme and
+follow it through roles. Letting an application style its own windows, or ask to change the whole
+theme as SH18b's LOOK does, were weighed and left for later (Q11 (b), (c)).
 
 ## 9. Accessibility: contrast as tests
 
@@ -659,8 +658,9 @@ its colours at truecolour, 256, 16 and mono, and tvision snapshots.
 **Today's look falls short in places**, worked out by hand from the constants and to be measured
 by TH1: ImGui's dark `FrameBg` (`0.16, 0.29, 0.48` at 54 % over `WindowBg` `0.06`) is about 1.4:1
 against a window's body, with no frame border, so an input's field barely shows; and the chart's
-light yellow slot, `#eda100`, is about 2.2:1 on white. Q13 decides whether `default` keeps them as
-recorded exceptions or changes (and its goldens with it).
+light yellow slot, `#eda100`, is about 2.2:1 on white. `default` keeps them (Q13): TH1's test
+records each as an exception for `default` alone, so its colours and every golden that shows them
+stay as they are.
 
 **A user's overrides** are the user's: the section shows their ratios and marks those under
 threshold, and refuses nothing, except under the floor of 4.2: a `text`, `muted` or `link` under
@@ -692,11 +692,11 @@ later (13).
   No application supplies media or fonts: through Q9's `shares:` one writes colours, metrics and
   the mode only, and an out-of-process one's writes cross SH17's gate as any write does (SH17 4.5).
 - **Fonts are the risky part.** A font file is parsed in the shell's process by stb_truetype or
-  FreeType, and stb_truetype's own header says it is not for untrusted fonts. With Q5 (a), fonts
+  FreeType, and stb_truetype's own header says it is not for untrusted fonts. So fonts (Q5)
   load only from the bundle, an installed cvcpkg package (whose hash cvcpkg checks), or a file the
   user picked as an override; never from a theme installed from a loose file, and never from an
   application.
-- **Applications** (Q9 (a)). `shell.ari` gains `shares:` entries for colours, metrics and mode
+- **Applications** (Q9). `shell.ari` gains `shares:` entries for colours, metrics and mode
   only:
 
   ```yaml
@@ -713,7 +713,7 @@ later (13).
   SH9's `ask:` takes bare tokens, an application allowed `access.settings` would reach any setting
   the shell shares later; TH5 either builds a named ask (`{access.settings: [appearance_colors]}`)
   or keeps `shares:` to these three names, and says which.
-- **No document sets the look but the outermost** (Q11 (a)).
+- **No document sets the look but the outermost** (Q11).
 
 ## 11. Persistence and scope
 
@@ -724,70 +724,84 @@ later (13).
 - **One choice for every host.** `ari` and `arigl` read the same `Shell.settings`, so the theme
   chosen in one shows in the other; `terminal: own` keeps a terminal's colours unless the user
   asks otherwise.
-- **Scope** (Q12). With (a), the look is the user's everywhere: an `Appearance.settings` record
-  beside the shell's, in SH16's store (`<config>/cvc/appearance/`, a browser's localStorage), that
-  every host reads at start for every outermost document. The shell's Appearance section edits it;
-  a document run alone follows it, its own `appearance:` literal filling only what the user never
-  set. With (b), the look is the shell's, and a document run alone takes its own block or
-  `default`.
+- **Scope** (Q12). The look is the user's everywhere: an `Appearance.settings` record beside the
+  shell's, in SH16's store (`<config>/cvc/appearance/`, a browser's localStorage), that every host
+  reads at start for every outermost document. The shell's Appearance section edits it; a document
+  run alone follows it, its own `appearance:` literal filling only what the user never set. Until
+  TH9 builds the record, the choice is the shell's, saved with `shell.settings`.
 
-## 12. Questions for Joe
+## 12. Questions, settled
 
-Each has a recommendation, (a), and the design above is written to it.
+Each question had a recommendation, (a). Joe settled all thirteen as (a) on 2026-12-20 ("Take all
+recommended"), and the design above is written to them. The other options stay as the record
+of what was weighed.
 
 - **Q1. The UI's size.** (a) The user's alone: the Appearance section's slider on hosts that have
   one, the `scale` leaf saved with the rest; themes carry font sizes and metrics, not a scale, so a
   theme never fights touch mode. (b) A theme may carry a scale too, multiplied by the user's.
   (c) Leave the size where it is: cvcGL's `ui.scale` key, no shell setting.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q2. The default mode.** (a) `dark`: today's look until the user chooses; *Follow the system* is
   one click away. (b) `system` from the start: a user on a light desktop sees the light variant on
   the first run after the update.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q3. Terminals.** (a) `terminal: own` by default: the terminal's own colours, the theme reaching
   a terminal only through its `ansi` accents; *Use the theme's colours* paints with the theme.
   (b) The theme's colours by default wherever the terminal has truecolour or 256 colours.
   (c) Terminals never themed.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q4. The main window.** (a) A new kind, `show: theme`, drawing the theme's look live
   (following the variant), offered as *Use its background* when the theme has one; the user's own
   picture and colour stay underneath. (b) Picking a theme copies its look into
   `shell.settings.main_window`, as an accepted SH18b LOOK is, with *Put back*; switching dark and
   light then rewrites it. (c) Themes carry no main-window look.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q5. Fonts.** (a) Families from the bundled faces and from installed theme packages, plus a
   font file the user picks as an override; a theme from a loose file carries no fonts; no lookup
   of system fonts by family. (b) Also the system's fonts by family (fontconfig on Linux, the Fonts
   registry key on Windows, CoreText on macOS): more choice, a lookup per platform, and a look
   that differs between machines. (c) No font family in themes, only sizes.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q6. Preview.** (a) Picking a theme applies it to the whole UI at once, with *Revert*; each row
   shows swatches and a thumbnail. (b) A preview pane drawn in the candidate theme, applied with
   *Apply*: every backend would have to draw a subtree in a theme of its own.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q7. The full looks' media.** (a) Rendered by libcvc itself (a generated coast, a TexMol
   surface, a flyover of generated terrain), shipped as `ui-theme-*` cvcpkg packages, so the
   licence is libcvc's. (b) CC0 photography and video from elsewhere, with credits in each package.
   (c) No full looks in the first phases.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q8. Installing more.** (a) From a file (checked and copied into the user's themes folder) and
   as cvcpkg packages (`ui-theme-*`, fetched as world model packages are). (b) Also from a link,
   fetched, checked and installed. (c) Packages only.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q9. Theme applications.** (a) Through `shares:` (colours, metrics and mode, never fonts or
   media) under `access.settings`, which the slot asks the user for; *Reset all* puts the theme's
   values back. (b) An SH18b-style verb, `(app-set-appearance CHANGES)` under a new
   `request.appearance`, each change answered by the user, with *Set by ... Put back*. (c) No
   application access for now.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q10. Documents.** (a) Bare role names (`accent`, `warning`) in every colour a document writes,
   resolved when drawn; written colours stay. (b) Prefixed names (`ui.accent`), never mistaken for
   a future colour word. (c) No roles: `c0` to `c7` stay the only names.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q11. A document asking for a theme.** (a) Only the outermost document's `appearance:` sets a
   look, its literal fields being defaults under the user's choice; a mounted document follows the
   theme through roles. (b) Also let an application style its own windows (`appearance:` on its
   windows), which the user may turn off. (c) Also let one ask to change the whole theme, as SH18b's
   LOOK does.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q12. Scope.** (a) User-wide: an `Appearance.settings` record read by every host for every
   outermost document, edited by the shell's section; a document run alone follows it. (b) The
   shell's only, saved with `shell.settings`.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 - **Q13. Contrast rules.** (a) Every premade theme passes WCAG 2.2 AA (4.5:1 text, 3:1 non-text)
   and `high_contrast` AAA (7:1 text, 4.5:1 non-text), in every variant and at every terminal
   depth; `default` keeps today's colours, its shortfalls (section 9) recorded as exceptions;
   overrides are shown with their ratios and refused only under the 3:1 floor. (b) As (a), but
   `default` is changed to pass, and every golden that shows an input field or a chart moves with
   it. (c) As (a), without the floor.
+  **Settled: (a), Joe 2026-12-20: 'Take all recommended'.**
 
 ## 13. Phases
 
@@ -795,7 +809,8 @@ Each phase is one PR from master. TH1 stands alone; TH2 needs TH1; TH3, TH4 and 
 not each other; TH5 needs TH2 (and shows more once TH3 and TH4 are in); TH7 needs TH3; TH8 needs
 TH5; TH9 needs TH5. Every phase runs its tests in two `cvc::app`s with different themes (both
 orders, on threads) where it adds state of its own. The spec's and schema's entries move in with
-the code that reads them, as canvas 8 explains.
+the code that reads them, as canvas 8 explains. The phases follow the settled answers (section 12)
+and offer no choice among them; TH1 starts only when Joe says to.
 
 **TH1, the theme model** (GL-free; no UI). `inc/cvc/ariadne/ui_theme.h`,
 `src/cvc/ariadne/ui_theme.cpp`: the reader within its caps; roles and their derivation in OKLab;
@@ -811,7 +826,7 @@ theme file's JSON schema. Tests, `ariadne_ui_theme_test.cpp`:
 3. Contrast: known ratios (black on white 21:1, `#767676` on white 4.54:1, `#777777` on white
    4.48:1).
 4. Section 9's table for every built-in, variant and depth (truecolour, 256, 16), with `default`'s
-   exceptions as Q13 settles them.
+   shortfalls recorded as exceptions for `default` alone (Q13), each with its measured ratio.
 5. Resolving: the variant, then the overrides, then derivation, then the floor; a `text` override
    under 3:1 is dropped with a warning.
 6. Terminals: nearest-of-256 picks; `ansi` derivation; a pair that collapses at 16 colours falls
@@ -895,7 +910,7 @@ once and its picture when it arrives (a local package server, as the world model
 use); an application's LOOK naming `theme` is refused. The golden `appearance_main_window.ari` and
 its picture.
 
-**TH9, user-wide** (Q12 (a)). The `Appearance.settings` record in SH16's store, read by every host
+**TH9, user-wide** (Q12). The `Appearance.settings` record in SH16's store, read by every host
 for every outermost document and written by the shell's section. Tests: two documents run in turn
 share the look; a document's literal `appearance:` fills only what the user never set;
 `--no-saved-settings` keeps nothing.
