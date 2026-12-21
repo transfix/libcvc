@@ -282,6 +282,19 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                                  ../../examples/ariadne/documents/hls_surface.ari
                          ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                          OUT_VAR _ari_doc_tests)
+  # The host-verb stub library (cvc://testing/stubs.ari, room.ari; docs/ARIADNE.md §13): the
+  # pattern above runs tests/stubs_library.ari as ari_stubs_library; here it runs mounted too, and
+  # `ari check`, which runs no tests, skips the test-only import.
+  add_test(NAME ari_stubs_library_mounted
+           COMMAND ari test --mounted --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/stubs_library.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME ari_stubs_refused
+           COMMAND ari check --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/stubs_library.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(ari_stubs_refused PROPERTIES
+                       PASS_REGULAR_EXPRESSION "is a test-only library \\(meta: test_only\\)")
   # Rich text (docs/ARIADNE.md §5.20): a post's runs from state wrapped inside a clickable card, a
   # list with a run's own on_click:, and max_lines: cutting a paragraph (tests/rich_text.ari).
   add_test(NAME ari_rich_text
@@ -348,6 +361,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
     list(APPEND _sh19_bars ari_snapshot_shell_bar_${_backend} ari_snapshot_apps_demo_bar_${_backend})
   endforeach()
   set_tests_properties(ari_docset ari_url_document ${_ari_doc_tests}
+                       ari_stubs_library_mounted ari_stubs_refused
                        ari_rich_text ari_snapshot_click ari_grants_alone ari_grants_mounted
                        ari_sandbox_mounted ${_sh19_bars} PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
@@ -400,6 +414,15 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   # Its fixture's tests: one fails on purpose, and this test checks what that run leaves.
   ari_document_tests_exclude(../cvc/tests/ari_coverage/runtime.ari
                              REASON "a coverage fixture whose test fails on purpose")
+  # The CI lane's plain-text report (tools/ari_coverage/ci_lane_test.sh): ci_lane.sh over that
+  # fixture's shard, whose tests each have an lcov record, must give the summary's lines. Where
+  # bash is; skipped (77) when ari lacks FTXUI or yaml-cpp.
+  if(NOT WIN32)
+    add_test(NAME ari_coverage_ci_lane
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/ari_coverage/ci_lane_test.sh"
+              $<TARGET_FILE:ari>)
+    set_tests_properties(ari_coverage_ci_lane PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   # Sign-in in the hosts as a person runs them (tests/oidc_hosts_test.sh): ari (FTXUI, tvision) and
   # arigl --terminal in tmux, with a device code and through the loopback redirect, and arigl's
   # window snapshot where there is a display. No output may carry a token. Skipped (77) without

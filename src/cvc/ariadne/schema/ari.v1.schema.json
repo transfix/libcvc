@@ -44,6 +44,10 @@
               "type": ["string", "number"],
               "pattern": "^\\s*[vV]?[0-9]+(\\.[0-9]+){0,2}([-+].*)?$",
               "description": "The oldest libcvc that may load the document: an older one refuses it."
+            },
+            "test_only": {
+              "$ref": "#/$defs/flag",
+              "description": "A library only a test run (ari test, arigl test) imports, such as cvc://testing/stubs.ari: anywhere else an import: of it is skipped with a warning (docs/ARIADNE.md §13)."
             }
           },
           "required": ["min_libcvc"],
@@ -3508,6 +3512,32 @@
         "body": {"$ref": "#/$defs/body"},
         "children": {"type": "array", "items": {"$ref": "#/$defs/node"}},
         "repeat": {"$ref": "#/$defs/repeat"},
+        "lod": {
+          "anyOf": [
+            {"$ref": "#/$defs/flag"},
+            {
+              "type": "object",
+              "properties": {
+                "rungs": {
+                  "type": "array",
+                  "minItems": 2,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "error_m": {"type": "number", "description": "This rung's world error, in the node's units: it is drawn from where that error is a couple of pixels on screen."},
+                      "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}, "description": "The rung's nodes, made when it is first chosen. None: past this rung nothing is drawn."}
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "bounds": {"type": "array", "items": {"type": "number"}, "minItems": 6, "maxItems": 6, "description": "min x, y, z, max x, y, z in the node's frame, for the distance; else what is drawn."}
+              },
+              "required": ["rungs"],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Levels of detail (ARIADNE.md 5.4). true draws a geometry node's mesh as a LOD ladder, coarser with distance, its texture, shader and clip on every rung; false never. Unset: what the host does (arigl: none; a relay room: a mesh of 4096 triangles or more). { rungs } makes the node a ladder of subtrees, finest first: one rung's nodes drawn at a time, a rung made when first chosen (a quadtree of tiles)."
+        },
         "label": {"description": "A label drawn over the node (scene_labels)."},
         "model": {"description": "A geometry node's model, drawn in place of its own geometry."},
         "tint": {

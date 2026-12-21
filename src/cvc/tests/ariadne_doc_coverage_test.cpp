@@ -521,7 +521,9 @@ TEST(AriadneDocCoverage, WalkerAndLoaderAgreeOnEveryDocument) {
 // The printer (printer.h, the state-exec-lang workstream's T1-3) writes every DSL text in the
 // repository's documents so that it reads back as it was, as s-expressions and as clew: each DSL
 // scalar census_file lists, and each document's functions, init: and resident handlers, and
-// tests. A scalar that starts with `(` but isn't DSL (a label) is skipped.
+// tests. A scalar that starts with `(` but isn't DSL (a label) is skipped. The converter that
+// keeps comments (T1-5, convert_source) turns each text into clew and back; it checks each result
+// reads back with the same forms and comments, and the clew converted back is unchanged.
 TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
   SKIP_WITHOUT_YAML();
   const std::vector<fs::path> docs = repo_documents();
@@ -531,7 +533,7 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
   for (cvc::app *a : {&walker, &loader})
     register_cvc_uri_handler(*a, {components});
 
-  std::size_t texts = 0, failures = 0;
+  std::size_t texts = 0, failures = 0, with_comments = 0;
   const auto check = [&](const std::string &where, const std::string &text) {
     std::vector<se::value_t> forms;
     try {
@@ -566,6 +568,25 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
                       << text << "\n--- written\n"
                       << written;
     }
+    std::string clew;
+    try {
+      se::print_options to_clew, to_sexp;
+      to_clew.dialect = se::text_dialect::clew;
+      clew = se::convert_source(text, se::text_dialect::sexp, to_clew);
+      const std::string sexp = se::convert_source(clew, se::text_dialect::clew, to_sexp);
+      if (se::convert_source(sexp, se::text_dialect::sexp, to_clew) != clew && ++failures <= 10)
+        ADD_FAILURE() << where
+                      << ": converted to clew and back, it converts differently\n--- text\n"
+                      << text << "\n--- clew\n"
+                      << clew << "\n--- sexp\n"
+                      << sexp;
+    } catch (const std::exception &e) {
+      if (++failures <= 10)
+        ADD_FAILURE() << where << ": converting: " << e.what() << "\n--- text\n"
+                      << text << "\n--- clew\n"
+                      << clew;
+    }
+    with_comments += text.find(';') != std::string::npos;
   };
   for (const fs::path &p : docs) {
     const doc_census c = census_file(walker, p.string());
@@ -590,7 +611,8 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
   }
   EXPECT_EQ(failures, 0u);
   EXPECT_GT(texts, 1000u);
-  std::cout << texts << " DSL texts written both ways and read back\n";
+  std::cout << texts << " DSL texts written both ways and read back, and converted ("
+            << with_comments << " with a ';')\n";
 }
 
 // -- ACV-5: the runtime layer, its shard and the report ---------------------------------------

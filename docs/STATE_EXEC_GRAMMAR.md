@@ -611,8 +611,9 @@ escapes, and stops at 64 KiB.
 The printer (`printer.h`) writes code as text that the reader reads back as the same values, as
 s-expressions or as clew. `print_source(form, opts)` writes one form, `print_script(forms, opts)`
 a script with each form starting a line, and `to_clew(form, width)` one form as clew. A program
-calls it as `(unparse code [dialect [width]])`, and `cvc exec --print sexp|clew -f FILE` runs it
-on a script.
+calls it as `(unparse code [dialect [width]])`. `convert_source(text, from, opts)` converts a
+whole text and keeps its comments, and `cvc exec --print sexp|clew -f FILE` runs it on a script
+([CLEW.md](CLEW.md#converting-a-file) says where each comment goes).
 
 | Value | Written |
 |---|---|

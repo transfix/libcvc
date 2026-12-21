@@ -1131,8 +1131,28 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   world (feet and reserve kept), its intent's drive axes (`avatar_intent::steer`, `throttle`,
   `brake`, on the wire as `intent.steer` / `.throttle` / `.brake`; §18.6) replace the vehicle's
   command, and it is where the vehicle is; out, the person stands beside it and the vehicle goes
-  back to its controller. The room's entities carry `driver`. Not yet: avatars that are vehicles,
-  a person driven by a navigator.
+  back to its controller. The room's entities carry `driver`. Not yet: avatars that are vehicles.
+- **Built (2026-12-06): a person driven by a navigator.** A world document's people
+  (`world: avatars: start:`, `person_start`: archetype, name, count, team, color, driver
+  `nav@1` or `none`, policy, speed, at/heading, and a goal, a route with loop, or neither, which
+  wanders) are bodies the server owns. `WorldPeople` (world_people.h), which `SceneWorld` runs
+  beside its vehicles, is their navigator and nothing else: one `sim_world` on the kinematic arm
+  over the world's grid (water deeper than walker@2's swim_depth blocked), a person a small, slow
+  vehicle that turns about in place (0.35 m round, its own pace, 1.5 m/s^2, never backing up),
+  sized into the trained policy's regime (0.4 normalized units per metre). Each person walks a
+  grid A* route (grid_nav's `astar` and `simplify`), corner to corner, its navigator driving
+  between them and steering round the others, the participants and the cars; the step's
+  displacement over the navigator's tick is the velocity it wants, which `walker_velocity` holds
+  clear of the cars' boxes. Their bodies are the holon's, under pid `world_person_pid(id)`
+  (`~n<id>`), run as its participants are (the walker, the energy books, a respawn at its start
+  when one falls off, the cars' braking and contacts), with the intents their navigator gives;
+  `holon::people()` lists them and `participants()` no longer does. A program steers one by
+  writing `people.<name or n<id>>.goal` ("x, y"). The relay sends them as the room's people
+  (room_people.h: `conf.rooms.<room>.people.n<id>.{name, archetype, team, color, driver,
+  policy}`, which only the relay writes; their poses beside the vehicles' on the pose stream), and
+  `client_pump` registers each one as a peer: played out, a body its walker meets, never
+  predicted. traffic.ari has six of its own: over a minute no car touches one while moving, every
+  car drives, and they walk 79 m (median) round the blocks (`ServerDocumentTest`).
 - **Navigators avoid everything they don't drive.** `nav@1` takes every other entity as a foreign
   agent (position, velocity, radius), avatars included, and passes on the right
   (`sim_world::set_foreign_agents`, `WorldVehicles::set_avoid`). **As built (OW4):**
@@ -1542,7 +1562,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 
   | Scheme | Actions (default keys) | Gamepad |
   |---|---|---|
-  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, jump A, mouse look on/off the right stick pressed, get in X (held) |
+  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, run Left Shift (held), jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, run LB (held), jump A, mouse look on/off the right stick pressed, get in X (held) |
   | car | throttle W/Up, reverse S/Down, brake Space, steer left A/Left, steer right D/Right (each ramps to the lock over 0.25 s), get out E (held) | steer on the left stick, throttle RT, brake LT, reverse LB, look around on the right stick, get out X (held) |
   | boat | the car's, with no brake | the car's, with reverse on LT |
 
@@ -1589,7 +1609,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 | OW0 | This section. | S |
 | OW1 | **Built** (2026-11-19). **The clock.** 1/120 s quanta everywhere, the navigator's tick 7 quanta; the trained policies checked at it (§18.1: they hold). | M |
 | OW2 | **Built** (2026-11-19, server side). **The holon runs the document's world.** `SceneWorld` on the holon's clock; avatars as bodies in it; `room_statics` replaced by the scene's bodies; vehicles beside the avatars, colliding. A test: a car shoves an avatar, an avatar stops a car. | L |
-| OW3 | **Started** (2026-11-19: the table and drivers, server side). **Generic entities.** One table; controller, driver and owner per entity; controller-shaped intents; participants own entities; one pose stream. | L |
+| OW3 | **Started** (2026-11-19: the table and drivers, server side; 2026-12-06: people a navigator drives, on the relay and in its clients, §18.4). **Generic entities.** One table; controller, driver and owner per entity; controller-shaped intents; participants own entities; one pose stream. | L |
 | OW4 | **Built** (2026-11-19). **Navigators avoid avatars.** Every entity a navigator doesn't drive is a foreign agent to it. | S |
 | OW5 | **Started** (2026-11-21, OW5a: the room's vehicles as kinematic boxes in the client's world; OW5b: the vehicle it drives predicted, on the kinematic plant; OW5c: the statics from the world document; OW5d: the dynamic plant predicted; OW5e: the dynamic4w plant predicted; OW5f: the relay's world switch and generated worlds followed; OW5g: the prediction on the world's ground; OW5h: the relay's surfaces; OW5i: the jolt plant predicted; OW5j: boats predicted; OW5k: the relay's document from a world pack; OW5l: a sea's waves under a predicted boat; OW5m: a vehicle's attitude in its pose; OW5n: a vehicle's spin and steering in its pose; OW5o: the room's vehicles in the car a client drives; OW5p: the room's avatars in it, and the room in a dynamic plant's car; OW5q: a sea the relay's storms grow; OW5r: a sample corrects all of a vehicle's motion). **Clients build the same world,** others kinematic at their playout, their own entity predicted by its controller. | L |
 | OW6 | **Started** (2026-11-20, OW6a: keyboard and mouse; OW6b: gamepads; OW6c: avatars that are vehicles). **Getting in and out of vehicles,** and avatars that are vehicles. OW6a: control schemes per kind (walk, car, boat), the drive axes as shares, brake and reverse apart, the jump, the ask and the rule, the client's prompt and chase camera. OW6b: gamepads (sticks, triggers, buttons per scheme), and their bindings in the Controls window. OW6c: an avatar archetype may be a vehicle, picked beside the look; a first-person walk under mouse look. | M |
@@ -2007,8 +2027,8 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
   avatar world and a boat's model alike. Given the relay's own poses, the mirror is the relay's
   wake to the bit over 240 wave steps; from a client's playout it is 3.3 mm off waves up to
   8.8 cm, 3 ticks behind (`AriadneOneWorld`, `PhysicsWakeReplica`; quantized as the stream sends
-  poses, 0.78 mm at worst). Not yet: the world's people as wave-makers by pid (with OW3's
-  merge); a body only the relay knows (a scene's boat node, a crate) is missing from a client's
+  poses, 0.78 mm at worst). The world's people (§18.4) are wave-makers by their pids too.
+  Not yet: a body only the relay knows (a scene's boat node, a crate) is missing from a client's
   mirror; the last 0.1-0.25 s of other bodies' waves, which the playout has not shown yet; a
   late joiner's mirror starts empty (the relay's older waves are missing until they leave through
   the sponge); not run live.
@@ -2658,6 +2678,25 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
     changes to 0.01 replays tick for tick, seeks back across the change, and diverges with the
     scale taken out. `test_pycvc_gl_nav_lab`: the trained arm at `--scale` 1/300 drives otherwise
     and its log says 1/300; `--scale 0` is refused.
+- **As built (for grl-snam-dbg's port: arisrvx's world from Python, 2026-12-19).** The ports row's
+  last item puts grl-snam-dbg's convoy in arisrvx's own holon through `WorldEntities`. arisrv
+  already ran a server document's vehicles (its holon steps the document's world, `attach_world`)
+  and sent them to clients, but arisrvx's program had no way to reach them. Now it does:
+  - **`host.entities`** on pycvc.ariadne's Host (ARIADNE.md §9.8.12) is a `WorldEntities` over the
+    server document's runtime (`_arihost.runtime()`).
+  - **The world's hold.** `world_worker::make_hold` is the lock a frame_lock takes, with no worker
+    behind it. arisrv makes one with the server document, gives it to the document's runtime
+    (`AppRuntime::set_world_hold`, which `lock_world()` and each drain take), and holds it while
+    its holon steps the world (`server_pump`), while the document's load attaches it, and while
+    the room step reads it (the entity relay, `publish_world_on`, the wake relay). Each
+    `WorldEntities` call from the script thread lands between two steps.
+  - **Testing.** `ServerHarness(document=)` runs the document in-process
+    (`pycvc.ServerDocumentRuntime`, the relay's `ServerDocument`, its world in a frame holon), and
+    `step_world(n)` runs it exactly `n` quanta.
+  - **Tests.** `test_pycvc_ariadne_harness_world` covers four things: a client's call spawns a
+    vehicle and nav@1 drives it; a force intent pushes it off its line; a second thread lists the
+    entities while the world steps; and `host.entities` is refused with no document. ctest
+    `arisrvx_entities` does the same in a real arisrvx, the relay's holon driving the vehicle.
 
 **Open:**
 
@@ -2760,14 +2799,27 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - The robot then takes the 2 ms MuJoCo steps the holon's time has reached: floor(k dt / 2 ms)
     after k drives, 25 every 6 ticks at 120 Hz, by `g1_walker::advance`. So the policy keeps its
     trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
-  - The reserve is not spent. A robot that falls stands up again where it fell, since the policy
-    cannot get up. A teleport or respawn (`place`) stands the robot afresh.
+  - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
+    MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
+    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
+    0.8 m/s. It is shown, not charged: the reserve is not spent unless the controller's `charge`
+    param is set. Then the reserve pays the draw, and a robot whose reserve runs out stands.
+    Whether a robot should draw on the room's shared budget or on a battery of its own is open.
+  - With nothing asked, it stands still: the stand mode (`walk_stand`, docs/MUJOCO.md) stops the
+    policy, which would otherwise march in place.
+  - The run key asks its `run_speed`, its `max_vx` when left out (1 m/s). Its policy tracks
+    forward speeds up to 1 m/s, so that is its fastest walk, not a run. What it draws while asked
+    to run is its run line (`avatar_ledger::ran`), as a person's run is.
+  - A robot that falls stands up again where it fell, since the policy cannot get up. A teleport
+    or respawn (`place`) stands the robot afresh.
 - **Where it runs** (`holon_config`).
   - A server holon, and so a host's local holon (OW7e's worker holon is a server-role holon),
     runs it for each avatar whose person's controller is humanoid@1: the room's person's, or a
     participant's own pick (below).
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
-    with the walker's box.
+    with the walker's box. That box books no energy (`avatar_kind::robot_stand_in`). The relay
+    publishes the robot's draw every half second (`participants.<pid>.energy.robot`), and the
+    Avatar window's Robot section shows it.
   - A client that predicts with it logs its robot's whole state (`avatar_world::save_humanoid`:
     the walker's snapshot and its drives) after each predicted step. A reconcile then takes the
     server's root without starting the stride over: the robot goes back as it was predicted at the

@@ -945,6 +945,8 @@ constexpr const char *kReadLaneBuiltins[] = {
     // arithmetic / comparison / coercion / type predicates / logic
     "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "=", "!=", "int", "float", "str", "is-int",
     "is-float", "is-string", "is-null", "is-list", "type-of", "not", "and", "or",
+    // bits on ints: pure scalars
+    "bit-and", "bit-or", "bit-xor", "bit-not", "shift-left", "shift-right",
     // bounded compound construction (by-reference; not the doubling materializers) + access
     "list", "cons", "car", "cdr", "nth", "length", "dict", "get-attr",
     // side-effect-free state readers (state-data-get deep-copies; no aliasing, no callables;
@@ -968,12 +970,12 @@ constexpr const char *kReadLaneBuiltins[] = {
     "string.length", "string.byte-length", "string.char-at", "string.substring", "string.upper",
     "string.lower", "string.trim", "string.starts-with", "string.ends-with", "string.contains",
     "string.split", "string.join", "string.replace", "string.encode", "bytes.length",
-    "bytes.byte-at", "bytes.slice", "bytes.concat", "bytes.decode", "math.sqrt", "math.abs",
-    "math.floor", "math.ceil", "math.round", "math.pow", "math.log", "math.sin", "math.cos",
-    "math.tan", "math.min", "math.max", "math.clamp", "math.pi", "math.e", "collections.map",
-    "collections.filter", "collections.reduce", "collections.zip", "collections.flatten",
-    "collections.sort", "collections.sort-by", "collections.reverse", "collections.range",
-    "collections.unique", "collections.dict-keys", "collections.dict-values",
+    "bytes.byte-at", "bytes.slice", "bytes.concat", "bytes.decode", "bytes.from-list",
+    "bytes.to-list", "math.sqrt", "math.abs", "math.floor", "math.ceil", "math.round", "math.pow",
+    "math.log", "math.sin", "math.cos", "math.tan", "math.min", "math.max", "math.clamp", "math.pi",
+    "math.e", "collections.map", "collections.filter", "collections.reduce", "collections.zip",
+    "collections.flatten", "collections.sort", "collections.sort-by", "collections.reverse",
+    "collections.range", "collections.unique", "collections.dict-keys", "collections.dict-values",
     "collections.dict-merge"};
 } // namespace
 

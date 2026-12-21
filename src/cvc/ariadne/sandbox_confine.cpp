@@ -28,6 +28,26 @@
 // clang-format off: tlhelp32.h needs windows.h before it
 #include <tlhelp32.h>
 // clang-format on
+#elif defined(CVC_SANDBOX_CONFINE_LINUX)
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fstream>
+#include <sched.h>
+#include <signal.h>
+#include <sstream>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if __has_include(<linux/seccomp.h>)
+#include <linux/seccomp.h>
+#endif
 #endif
 
 namespace cvc::ariadne::sandbox_confine {
@@ -48,6 +68,133 @@ template <class Policy> bool policy_of(HANDLE process, PROCESS_MITIGATION_POLICY
 }
 
 } // namespace
+#elif defined(CVC_SANDBOX_CONFINE_LINUX)
+namespace {
+
+// Landlock's first system call (Linux 5.13), numbered alike on every architecture, and its flag
+// that asks for the ABI version.
+constexpr long kLandlockCreateRuleset = 444;
+constexpr unsigned kLandlockVersion = 1u;
+
+long landlock_abi() { return syscall(kLandlockCreateRuleset, nullptr, 0, kLandlockVersion); }
+
+// Whether the kernel takes the filter ari-sandbox installs (src/ari-sandbox/confine.cpp, written
+// for x86-64 and aarch64) with each action it uses.
+bool seccomp_filters() {
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(SECCOMP_GET_ACTION_AVAIL) &&          \
+    defined(SECCOMP_RET_KILL_PROCESS)
+  if (prctl(PR_GET_SECCOMP, 0, 0, 0, 0) < 0)
+    return false; // a kernel without seccomp
+  for (std::uint32_t action : {static_cast<std::uint32_t>(SECCOMP_RET_KILL_PROCESS),
+                               static_cast<std::uint32_t>(SECCOMP_RET_TRAP),
+                               static_cast<std::uint32_t>(SECCOMP_RET_ERRNO)})
+    if (syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) != 0)
+      return false;
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool write_proc(const char *path, const char *text) {
+  const int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  const std::size_t n = std::strlen(text);
+  const bool ok = write(fd, text, n) == static_cast<ssize_t>(n);
+  close(fd);
+  return ok;
+}
+
+// In the namespaces' child: what ari-sandbox does at its warm-up's end, short of the pivot. The
+// first directory of these that exists takes the tmpfs (confine.cpp tries them in this order).
+bool mounts_here() {
+  if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0)
+    return false;
+  for (const char *dir : {"/tmp", "/mnt", "/proc"})
+    if (mount("ari-sandbox", dir, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k") == 0)
+      return true;
+  return false;
+}
+
+// Whether a process in namespaces of its own may mount there ("tested by use", 4.7: Ubuntu 24.04's
+// AppArmor lets the clone succeed and strips its capabilities).
+bool user_namespaces_work() {
+  LinuxPlan maps;
+  plan(maps);
+  const long pid = syscall(SYS_clone, static_cast<unsigned long>(namespace_flags()) | SIGCHLD,
+                           nullptr, nullptr, nullptr, nullptr);
+  if (pid < 0)
+    return false;
+  if (pid == 0)
+    _exit(write_maps(maps.uid_map.c_str(), maps.gid_map.c_str()) && mounts_here() ? 0 : 1);
+  int st = 0;
+  while (waitpid(static_cast<pid_t>(pid), &st, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+std::string read_text(const std::string &path) {
+  std::ifstream in(path);
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
+}
+
+// The value of a "Name:\tvalue" line of /proc/<pid>/status, trimmed.
+std::string status_field(const std::string &status, const std::string &name) {
+  std::istringstream in(status);
+  std::string line;
+  while (std::getline(in, line))
+    if (line.size() > name.size() && line.compare(0, name.size(), name) == 0 &&
+        line[name.size()] == ':') {
+      std::size_t a = name.size() + 1;
+      while (a < line.size() && std::isspace(static_cast<unsigned char>(line[a])))
+        ++a;
+      std::size_t b = line.size();
+      while (b > a && std::isspace(static_cast<unsigned char>(line[b - 1])))
+        --b;
+      return line.substr(a, b - a);
+    }
+  return {};
+}
+
+// The soft limit of the row `name` of /proc/<pid>/limits ("Max open files"): -1 for unlimited, -2
+// when there is no such row.
+long long soft_limit(const std::string &limits, const std::string &name) {
+  std::istringstream in(limits);
+  std::string line;
+  while (std::getline(in, line))
+    if (line.compare(0, name.size(), name) == 0) {
+      std::istringstream rest(line.substr(name.size()));
+      std::string soft;
+      rest >> soft;
+      return soft == "unlimited" ? -1 : std::atoll(soft.c_str());
+    }
+  return -2;
+}
+
+std::string link_of(const std::string &path) {
+  char buf[256];
+  const ssize_t n = readlink(path.c_str(), buf, sizeof(buf));
+  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string();
+}
+
+bool empty_dir(const std::string &path) {
+  DIR *d = opendir(path.c_str());
+  if (!d)
+    return false;
+  int entries = 0;
+  while (const dirent *e = readdir(d))
+    if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0)
+      ++entries;
+  closedir(d);
+  return entries == 0;
+}
+
+std::string errno_text() { return std::strerror(errno); }
+
+} // namespace
 #endif
 
 bool platform_confines() {
@@ -55,10 +202,138 @@ bool platform_confines() {
   // Windows 10's: a system that knows the child process policy.
   PROCESS_MITIGATION_CHILD_PROCESS_POLICY children{};
   return policy_of(GetCurrentProcess(), ProcessChildProcessPolicy, children);
+#elif defined(CVC_SANDBOX_CONFINE_LINUX)
+  // seccomp always; for files, Landlock (one system call to ask) or, without it, namespaces in
+  // which a process can mount (a child to try).
+  return seccomp_filters() && (landlock_abi() >= 1 || user_namespaces_work());
 #else
   return false;
 #endif
 }
+
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+int namespace_flags() {
+  return CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
+}
+
+void plan(LinuxPlan &out) {
+  out.uid_map = "0 " + std::to_string(geteuid()) + " 1";
+  out.gid_map = "0 " + std::to_string(getegid()) + " 1";
+}
+
+bool write_maps(const char *uid_map, const char *gid_map) {
+  write_proc("/proc/self/setgroups", "deny"); // absent before Linux 3.19, which needs no deny
+  return write_proc("/proc/self/uid_map", uid_map) && write_proc("/proc/self/gid_map", gid_map);
+}
+
+pid_t namespace_child(pid_t init) {
+  const std::string id = std::to_string(init);
+  {
+    std::ifstream in("/proc/" + id + "/task/" + id + "/children");
+    long long child = 0;
+    if (in >> child && child > 0)
+      return static_cast<pid_t>(child);
+  }
+  // A kernel without CONFIG_PROC_CHILDREN: the process whose parent is `init`.
+  DIR *d = opendir("/proc");
+  if (!d)
+    return 0;
+  pid_t found = 0;
+  while (const dirent *e = readdir(d)) {
+    if (!std::isdigit(static_cast<unsigned char>(e->d_name[0])))
+      continue;
+    std::ifstream stat(std::string("/proc/") + e->d_name + "/stat");
+    std::string line;
+    if (!std::getline(stat, line))
+      continue;
+    const std::size_t close = line.rfind(')');
+    if (close == std::string::npos || close + 2 > line.size())
+      continue;
+    std::istringstream rest(line.substr(close + 2));
+    char state = 0;
+    long long ppid = 0;
+    if (rest >> state >> ppid && ppid == init) {
+      found = static_cast<pid_t>(std::atoll(e->d_name));
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+bool check(pid_t pid, bool namespaces, bool landlock, std::string &why) {
+  const std::string at = "/proc/" + std::to_string(pid) + "/";
+  const std::string status = read_text(at + "status");
+  if (status.empty()) {
+    why = "its status could not be read";
+    return false;
+  }
+  if (status_field(status, "NoNewPrivs") != "1") {
+    why = "it may gain privileges (no_new_privs is off)";
+    return false;
+  }
+  if (status_field(status, "Seccomp") != "2") {
+    why = "its system calls are not filtered";
+    return false;
+  }
+  const std::string limits = read_text(at + "limits");
+  const long long files = soft_limit(limits, "Max open files");
+  if (files < 0 || files > 16 || soft_limit(limits, "Max core file size") != 0 ||
+      soft_limit(limits, "Max file size") != 0) {
+    why = "its rlimits are not set";
+    return false;
+  }
+  if (namespaces) {
+    for (const char *ns : {"user", "mnt", "pid", "net", "ipc", "uts"}) {
+      const std::string its = link_of(at + "ns/" + ns);
+      const std::string ours = link_of(std::string("/proc/self/ns/") + ns);
+      if (its.empty() || ours.empty()) {
+        why = std::string("its ") + ns + " namespace could not be read";
+        return false;
+      }
+      if (its == ours) {
+        why = std::string("it shares the shell's ") + ns + " namespace";
+        return false;
+      }
+    }
+    if (!landlock && !empty_dir(at + "root/")) {
+      why = "its root is not an empty file system";
+      return false;
+    }
+    return true;
+  }
+  if (!landlock) {
+    why = "it has no file sandbox (no namespaces and no Landlock)";
+    return false;
+  }
+  return true;
+}
+
+std::uint64_t data_bytes(pid_t pid) {
+  const std::string v =
+      status_field(read_text("/proc/" + std::to_string(pid) + "/status"), "VmData");
+  return v.empty() ? 0 : std::strtoull(v.c_str(), nullptr, 10) * 1024; // "1234 kB"
+}
+
+bool set_data_limit(pid_t pid, std::uint64_t bytes, std::string &why) {
+  rlimit was{};
+  if (prlimit(pid, RLIMIT_DATA, nullptr, &was) != 0) {
+    why = "its data limit could not be read: " + errno_text();
+    return false;
+  }
+  rlimit now = was;
+  now.rlim_cur = bytes ? static_cast<rlim_t>(bytes) : was.rlim_max;
+  if (was.rlim_max != RLIM_INFINITY && now.rlim_cur > was.rlim_max) {
+    why = "its hard data limit is below " + std::to_string(bytes >> 20) + " MiB";
+    return false;
+  }
+  if (prlimit(pid, RLIMIT_DATA, &now, nullptr) != 0) {
+    why = "its data limit could not be set: " + errno_text();
+    return false;
+  }
+  return true;
+}
+#endif
 
 #if defined(_WIN32)
 namespace {

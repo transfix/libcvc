@@ -989,8 +989,15 @@ int main(int argc, char **argv) {
   // What follows the load: check's status, snapshot's frames, or run's loop. A Python
   // program's host.run() runs it too.
   const auto after_load = [&]() -> int {
-    if (cmd == "check")
+    if (cmd == "check") {
+      // An init: that failed fails the check, as `arisrvx check --doc` does: the document does not
+      // start as written (its error is the load's warning above; ACV-9: 4.0.19 exited 0 on it).
+      if (rt.init_failed()) {
+        std::fprintf(stderr, "ari check: %s: its init: failed\n", o.doc.c_str());
+        return rt.exit_code() != 0 ? rt.exit_code() : 1;
+      }
       return rt.exit_code(); // an init: that called (quit code)
+    }
     ari::report_running();   // the browser page: the document is loaded
 
     if (cmd == "snapshot") {

@@ -316,6 +316,17 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "-DEXPECT2=\"doc_python: later\" \"int\" \"float\" 4\\.5 \"float score:\" \"float\""
                      "-DEXPECT3=\"doc_python: caught\" \"PythonError\" \"ok\""
                      -P "${_srv_tests}/run_arisrv.cmake")
+    # host.entities (ARIADNE_WORLDS.md section 18.11): the program spawns a vehicle in the server
+    # document's world, which the relay's holon drives on the relay's thread, pushes it with a
+    # force, and reads the world from a second thread; each call holds the world between steps.
+    add_test(NAME arisrvx_entities
+             COMMAND ${CMAKE_COMMAND} ${_x}
+                     "-DARGS=--python@@${_srv_tests}/entities_program.py@@--doc@@${_srv_tests}/entities_server.ari@@${_x_path}@@${_srv_listen}"
+                     -DSTATUS=0
+                     "-DEXPECT1=entities: the relay drove [0-9]+ from x -[56][0-9.]+ to"
+                     "-DEXPECT2=entities: the force pushed it from y"
+                     "-DEXPECT3=entities: another thread read the world [1-9][0-9]* times, errors \\[\\]"
+                     -P "${_srv_tests}/run_arisrv.cmake")
     add_test(NAME arisrvx_check_doc_python
              COMMAND ${CMAKE_COMMAND} ${_x}
                      "-DARGS=check@@--doc@@${_srv_tests}/doc_python.ari@@${_x_path}@@${_srv_listen}"
@@ -618,6 +629,33 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "--client-env=CVC_ARIADNE_GUEST_PASSWORD=wrong horse battery staple"
                      --client-arg=--relay-room --client-arg=ctest
                      "--client-arg=${_srv_tests}/guest_client.ari")
+    # Ids and names across a restart (2.10, D9): a relay given --identity-salt-file and
+    # --clients-file saves a client's name; a second relay with the same files restores it. Three
+    # tests in order: clear the files, the first run, the second.
+    set(_id_kept "${CMAKE_CURRENT_BINARY_DIR}/identity_kept")
+    set(_id_kept_files "--relay-arg=--identity-salt-file" "--relay-arg=${_id_kept}/salt"
+                       "--relay-arg=--clients-file" "--relay-arg=${_id_kept}/clients")
+    add_test(NAME arisrv_identity_kept_clear COMMAND ${CMAKE_COMMAND} -E rm -rf "${_id_kept}")
+    set_tests_properties(arisrv_identity_kept_clear PROPERTIES
+                         FIXTURES_SETUP arisrv_identity_kept_clear)
+    add_test(NAME arisrv_identity_kept_save
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} ${_id_kept_files} --client-only
+                     --client-arg=--relay-room --client-arg=ctest
+                     "--client-arg=${_srv_tests}/identity_kept_save.ari")
+    set_tests_properties(arisrv_identity_kept_save PROPERTIES
+                         FIXTURES_REQUIRED arisrv_identity_kept_clear
+                         FIXTURES_SETUP arisrv_identity_kept
+                         ENVIRONMENT "PYTHONIOENCODING=utf-8" TIMEOUT 120)
+    add_test(NAME arisrv_identity_kept_restore
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} ${_id_kept_files} --relay-arg=--rcon-password-file
+                     "--relay-arg=${_srv_tests}/rcon_password.txt" --client-only
+                     "--expect=clients: 1 restored from" --client-arg=--relay-room
+                     --client-arg=ctest "--client-arg=${_srv_tests}/identity_kept_restore.ari")
+    set_tests_properties(arisrv_identity_kept_restore PROPERTIES
+                         FIXTURES_REQUIRED arisrv_identity_kept
+                         ENVIRONMENT "PYTHONIOENCODING=utf-8" TIMEOUT 120)
     # rcon (ID3): server.rcon makes the caller's connection an admin (on the loopback, without
     # TLS), and only then do the admin's server.* calls answer.
     add_test(NAME arisrv_rcon
@@ -716,6 +754,8 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       ari_document_tests_cover(tests/guest_hook.ari BY arisrvx_guest_password_hook)
     endif()
     ari_document_tests_cover(tests/identity_client.ari BY arisrv_identity_grpc)
+    ari_document_tests_cover(tests/identity_kept_save.ari BY arisrv_identity_kept_save)
+    ari_document_tests_cover(tests/identity_kept_restore.ari BY arisrv_identity_kept_restore)
     ari_document_tests_cover(tests/guest_client.ari BY arisrv_guest_password)
     ari_document_tests_cover(tests/rcon_client.ari BY arisrv_rcon)
     ari_document_tests_cover(tests/client_limits.ari BY arisrv_client_limits)

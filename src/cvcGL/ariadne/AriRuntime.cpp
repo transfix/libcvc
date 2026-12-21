@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>                              // std::getenv: CVC_ARIGL_LOD
 #include <cvc/ariadne/ariadne.h>                // Runtime::document_scope()
 #include <cvc/ariadne/bind.h>                   // sync_scene_visibility
 #include <cvc/ariadne/holon.h>                  // kMujocoMenagerieProperty
@@ -20,6 +21,7 @@
 #include <cvc/gl/CameraController.h> // cam.update / frameBounds
 #include <cvc/gl/GeometryNode.h>     // GeometryNode (gl-bind-stream target)
 #include <cvc/gl/ImGuiOverlay.h>     // overlay draw callback
+#include <cvc/gl/LodPyramidCache.h>  // a document's lod: true meshes' ladders
 #include <cvc/gl/SceneGraph.h>       // scene().computeGraphicsBounds()/appContext()/prefix
 #include <cvc/gl/SceneRenderer.h>    // view.render()/processUIEvents()/renderer()/windowClosed()
 #include <cvc/gl/Viewport.h>         // a scenes: entry's own viewport
@@ -241,6 +243,7 @@ public:
     RealizeOptions options;
     options.assets = &m->assets;
     options.count = [this](const std::string &expr) { return count(expr); };
+    lod_options(options);
     m->realized = realize_scene(*m->sg, scene, sub_prefix, warns, options);
     m->realized.clock.present = true; // every mounted scene has a world clock (4.4)
     // Its camera framed on its scene, and on its cameras: main, as the main view is for a
@@ -274,6 +277,7 @@ public:
       o.assets = &m->assets;
       o.count = [this](const std::string &expr) { return count(expr); };
       o.physics_key = "scenes." + sc.id + ".physics";
+      lod_options(o);
       s->realized = realize_scene(*s->sg, sc, sub_prefix, warns, o);
       s->realized.follow_clock = true; // the mount's scene drives the clock they share
       m->scenes.push_back(std::move(s));
@@ -334,6 +338,26 @@ public:
   void set_count_fn(CountFn count) override { count_ = std::move(count); }
   int count(const std::string &expr) const { return count_ ? count_(expr) : 0; }
 
+  // ARIADNE.md 5.4, Level of detail: a mesh node that says `lod: true` is a LodGraphicsNode
+  // ladder, its rungs styled as the node is (texture, shader and clip included), and tick_scene
+  // picks each frame the rung each one's distance from its scene's camera affords: the main view's,
+  // a scenes: entry's or a mount's viewport. One cache builds the ladders for all of them, so a
+  // mesh two scenes draw is built once. CVC_ARIGL_LOD=0 draws them whole.
+  void lod_options(RealizeOptions &o) {
+    if (const char *e = std::getenv("CVC_ARIGL_LOD"); e && std::string(e) == "0")
+      return;
+    if (!lod_cache_)
+      lod_cache_ = std::make_unique<LodPyramidCache>();
+    o.lod = lod_cache_.get();
+    o.lod_auto = false;
+    o.lod_select = true;
+#ifdef __EMSCRIPTEN__
+    o.lod_preset = cvc::lod::quality_preset::aggressive;
+#else
+    o.lod_preset = cvc::lod::quality_preset::balanced;
+#endif
+  }
+
   void realize(const ari::Scene &scene, const std::string &prefix,
                std::vector<std::string> *warns) override {
     stop_world_thread(); // the old world's worker goes before the world does
@@ -347,6 +371,7 @@ public:
     RealizeOptions options;
     options.assets = &assets_; // each asset read once, for this scene and the document's scenes:
     options.count = [this](const std::string &expr) { return count(expr); };
+    lod_options(options);
     realized_ = realize_scene(sg, scene, prefix, warns, options);
     haveScene_ = true;
     for (const ari::SceneLight &l : scene.lights)
@@ -397,6 +422,7 @@ public:
       options.assets = &assets_;
       options.count = [this](const std::string &expr) { return count(expr); };
       options.physics_key = "scenes." + scene.id + ".physics"; // beside its nodes' state
+      lod_options(options);
       s->realized = realize_scene(*s->sg, scene, prefix, warns, options);
       scenes_.push_back(std::move(s));
     }
@@ -786,6 +812,9 @@ private:
 
   SceneRenderer *view_;
   CameraController *cam_;
+  // The ladders of every scene's `lod: true` meshes (lod_options), declared before the scenes so
+  // it outlives their builds.
+  std::unique_ptr<LodPyramidCache> lod_cache_;
   RealizedScene
       realized_; // owns StageLighting rigs; outlives the render loop (adapter outlives use)
   bool haveScene_ = false;
