@@ -2233,6 +2233,10 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/stream/audio_sources.h
 )
 
+# Speech (docs/roadmap/ARIADNE_SPEECH.md): the speech service, its providers and its DSL forms.
+list(APPEND SOURCE_FILES ariadne/speech/speech.cpp ariadne/speech/fake_provider.cpp
+                         ariadne/speech/speech_intrinsics.cpp)
+
 # libigl + Eigen (header-only; only libigl's MPL-2.0 core module) behind
 # mesh_ops.h / fem.h. Option, find, and switch off when missing (as for Assimp):
 # mesh_ops.cpp / fem.cpp always compile and then throw mesh_ops_unavailable.
