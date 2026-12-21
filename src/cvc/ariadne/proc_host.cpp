@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cvc/ariadne/grants.h> // proc_entry_covers: a mount's proc.run grant
 #include <cvc/ariadne/proc_host.h>
 #include <cvc/core/app.h>
 #include <cvc/core/process.h>
@@ -204,7 +205,39 @@ void emit(const std::shared_ptr<ProcHost> &h, const ProcEvent &e) {
   raise(cls, program + ": " + reason);
 }
 
+// The line of the host's that allows the call, of those a mount's grant covers (ProcGrant); `why`
+// as ProcPolicy::match says it, or that the grant does not reach the program.
+const pr::ProcLine *granted_match(const pr::ProcPolicy &policy, const ProcGrant &g,
+                                  const std::string &program, const std::vector<std::string> &args,
+                                  std::string *why) {
+  if (g.every)
+    return policy.match(program, args, why);
+  std::string first_why;
+  bool named = false, granted = false;
+  for (const pr::ProcLine &l : policy.lines()) {
+    if (l.program != program)
+      continue;
+    named = true;
+    if (std::none_of(g.entries.begin(), g.entries.end(),
+                     [&](const std::string &e) { return proc_entry_covers(e, l.text); }))
+      continue;
+    granted = true;
+    std::string w;
+    if (l.matches(args, &w))
+      return &l;
+    if (first_why.empty())
+      first_why = w;
+  }
+  if (why)
+    *why = !named     ? program + " is not a program this host allows"
+           : !granted ? "its proc.run grant does not reach " + program
+                      : "no line it was granted for " + program + " takes these arguments (" +
+                            first_why + ")";
+  return nullptr;
+}
+
 se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::string &scope,
+                             const std::shared_ptr<const ProcGrant> &grant,
                              std::span<const se::value_t> args) {
   if (!h->on->load())
     raise("RuntimeError", "the host has turned programs off");
@@ -219,7 +252,8 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
 
   // Which line allows it, or --proc-allow-any.
   std::string why;
-  const pr::ProcLine *line = h->policy.match(program, argv, &why);
+  const pr::ProcLine *line = grant ? granted_match(h->policy, *grant, program, argv, &why)
+                                   : h->policy.match(program, argv, &why);
   fs::path path;
   std::string line_text;
   bool unbounded = false;
@@ -227,7 +261,7 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
     path = line->path;
     line_text = line->text;
     unbounded = line->any;
-  } else if (h->any) {
+  } else if (h->any && !grant) { // the outermost document's alone
     path = pr::find_program(program, host_path());
     if (path.empty())
       refuse(h, scope, program, argv.size(), "PermissionError",
@@ -629,7 +663,7 @@ std::shared_ptr<void> log_proc_events(cvc::app &app, std::function<void(const st
 }
 
 void bind_proc_verbs(cvc::app &app, const se::environment_ptr &env, se::async_host &host,
-                     const std::string &scope) {
+                     const std::string &scope, std::shared_ptr<const ProcGrant> grant) {
   const std::shared_ptr<ProcHost> h = current(app);
   if (!h)
     return;
@@ -637,8 +671,8 @@ void bind_proc_verbs(cvc::app &app, const se::environment_ptr &env, se::async_ho
   io.io = true;
   se::register_async_fn(
       env, host, "proc-run",
-      [h, scope](std::span<const se::value_t> args) -> se::async_work {
-        return proc_run_work(h, scope, args);
+      [h, scope, grant](std::span<const se::value_t> args) -> se::async_work {
+        return proc_run_work(h, scope, grant, args);
       },
       io);
 }

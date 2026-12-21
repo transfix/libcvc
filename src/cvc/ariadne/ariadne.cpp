@@ -10602,8 +10602,11 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   std::vector<std::string> yes, init_yes;
   for (const std::string &n : universe) {
     // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
-    const bool denied = sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
-                                      n == "spawn-isolated");
+    const bool denied =
+        (sandboxed &&
+         ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) || n == "spawn-isolated")) ||
+        // ARIADNE_STDIO.md 5.10 proc-*: only with a proc.run grant, as fill binds it
+        (is_proc_verb(n) && !(held && held->count("proc.run")));
     if (!denied && has(n))
       yes.push_back(n);
     // init:'s, as run_mount_init answers it.
@@ -15925,21 +15928,35 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     bind_own_intrinsics(ac.env, ac.ictx, group);
     install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
     // ARIADNE_STDIO.md 5.10 (IO-9a) proc-run, where the host turned programs on: the outermost
-    // document's own programs only (`held` is null for them: no mount's), and only a local one's,
-    // its own scope's principal checked too, so a sandboxed scope never has it (SH17's calls from
-    // a sandbox child run in such a context). A mount gets it from its parent's proc.run grant (a
-    // later part of IO-9a).
-    if (!ac.held && scope_principal(app, prefix).local() && scope_principal(app, ac.scope).local())
-      bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
+    // document's own programs (`held` is null for them: no mount's) with every line the host
+    // allows; a mount's, only the lines its proc.run grant covers. Only a local document's, its
+    // own scope's principal checked too, so a sandboxed scope never has it (SH17's calls from a
+    // sandbox child run in such a context; a sandbox's grant of lines is IO-9c).
+    if (scope_principal(app, prefix).local() && scope_principal(app, ac.scope).local()) {
+      if (!ac.held)
+        bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
+      else if (ac.held->count("proc.run"))
+        if (const MountGrants *g = grants_of(app_of(ac.scope)); g && g->holds("proc.run"))
+          bind_proc_verbs(
+              app, ac.env, *ac.ictx.host, ac.ictx.root_path,
+              std::make_shared<const ProcGrant>(ProcGrant{g->every_program, g->proc_programs}));
+    }
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
   hooks.has = [this](const ProgramContext &ac, cvc::state_exec::exec_group *group) {
     std::function<bool(const std::string &)> has = program_has(group, ac.held);
     // The document's names include proc-run when the host allows programs (load_names probes the
-    // outermost document's env); a mount's programs have none of it, nor proc.any.
-    if (ac.held)
-      return std::function<bool(const std::string &)>(
-          [has](const std::string &n) { return !is_proc_verb(n) && n != kProcAnyToken && has(n); });
+    // outermost document's env); a mount's programs have it only with a proc.run grant, as
+    // program_hooks' fill binds it, and never proc.any.
+    if (ac.held) {
+      const bool runs = ac.held->count("proc.run") && scope_principal(app, prefix).local() &&
+                        scope_principal(app, ac.scope).local();
+      return std::function<bool(const std::string &)>([has, runs](const std::string &n) {
+        if (is_proc_verb(n))
+          return runs && has(n);
+        return n != kProcAnyToken && has(n);
+      });
+    }
     return has;
   };
   return hooks;

@@ -4603,6 +4603,7 @@ entry warns. An entry is one of:
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
   | `request.main_window` | may ask the user to change the main window's look: a picture, a video, a colour, a gradient, or back to the scene (§5.31; ARIADNE_SHELL_SH18b.md) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
+  | `proc.run` | runs the programs it names, `{name: proc.run, programs: [git, "convert {path} -resize {int}x{int} {path}"]}`, of the host's `--proc-*` lines (§10.10); an entry is a program (every line the host has for it) or one line as the host writes it; `{proc.run: [git]}` in `grants:` limits which |
 
   A token holds when the document asked for it and the loading document granted it (`grants:`
   on its `load:` or `mounts:` slot, §6.3, §6.8); `(has? NAME)` answers per mount, in programs, in
@@ -4610,8 +4611,9 @@ entry warns. An entry is one of:
   `mounts:` entry, naming it ("it requires what it is not granted: delegate.keys"); an optional
   one leaves `(has? ...)` false, without a warning. A token the document did not ask for is not
   given, except the two every mount has had, `extend.tray` and `extend.settings`, granted by
-  default. Alone, the outermost document holds every `delegate.*` and `extend.*` token and
-  `net.origin` (the launcher's allowlist decides), and no `access.*` or `request.*` token. It
+  default. Alone, the outermost document holds every `delegate.*` and `extend.*` token,
+  `net.origin` (the launcher's allowlist decides) and `proc.run` (the host's `--proc-*` lines
+  decide), and no `access.*` or `request.*` token. It
   still grants those to its own mounts: it is the document that answers them (its main view, what
   it opens, the settings it shares). Below it, a mount grants only what it holds.
 
@@ -8119,8 +8121,8 @@ root:
     argv: [--preset, bone]                                           # its command line (§5.6)
 ```
 
-- `grants:` lists tokens, or `{delegate.signals: [...]}` and `{net.origin: [...]}` to grant only
-  those signals or origins. With none, the module is granted `extend.tray` and `extend.settings`,
+- `grants:` lists tokens, or `{delegate.signals: [...]}`, `{net.origin: [...]}` and
+  `{proc.run: [...]}` to grant only those signals, origins or programs. With none, the module is granted `extend.tray` and `extend.settings`,
   as every loaded application has had; `grants: []` gives nothing; `deny:` takes tokens away.
   A module grants its own loads only what it holds, so a grant never widens down the tree. An
   unknown token warns.
@@ -12344,8 +12346,28 @@ max-live 4
 A flag overrides a policy line. Without `--proc-allow`, `--proc-policy` or `--proc-allow-any`,
 there is no `proc-run` and `(has? "proc-run")` is false.
 
-**The verb.** The outermost local document's programs get it; a mounted or sandboxed document's
-do not (its grant comes later in IO-9a and in IO-9c), and neither do a relay's client programs.
+**The verb.** The outermost local document's programs get it, with every line the host allows.
+A document it loads gets it only by asking and being granted:
+
+```yaml
+# tool.ari, the mounted document
+requires:
+  - {name: proc.run, programs: ["git status --short", convert]}
+# the document that loads it
+root:
+  - load: tool.ari
+    grants: [{proc.run: [git, "convert {path} -resize {int}x{int} {path}"]}]
+```
+
+- The mount runs only the host's lines that both its ask and its grant cover. An entry is a
+  program, which covers every line the host has for it, or one line as the host writes it.
+  Here it runs `git status --short` and the `convert` line, and nothing else.
+- A grant never widens down the tree: a mount passes on only the lines it may run itself.
+- `--proc-allow-any` stays the outermost document's: a mount never runs a program no line
+  allows, and its `(has? "proc.any")` is false.
+- A required `proc.run` that is not granted refuses the mount, naming the entries
+  (`proc.run git status --short`).
+- A sandboxed document never gets the verb (IO-9c), and neither do a relay's client programs.
 
 ```lisp
 (proc-run "git" (list "log" "--oneline" "-n" "5") (dict "timeout" 10))
@@ -12395,7 +12417,7 @@ ari: doc.ari: 3 programs run, 1 through unbounded lines
 
 `ariadne_proc_test` runs the helper and the lines against `proc_echo`, a program built beside it.
 `ariadne_proc_host_test` covers the flags, the words and the verb, from a script and from a
-document. `ari_proc_run`, `ari_proc_run_off` and the `cvc_exec_proc_*` ctests run the built hosts.
+document, and a mount's grant; `ariadne_grants_test` covers the `proc.run` grant itself. `ari_proc_run`, `ari_proc_run_off` and the `cvc_exec_proc_*` ctests run the built hosts.
 
 ---
 

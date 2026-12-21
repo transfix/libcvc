@@ -171,6 +171,10 @@
                   "origins": {
                     "$ref": "#/$defs/strings",
                     "description": "net.origin's: the network origins (https://host[:port]) it asks to reach beyond its own (docs/roadmap/ARIADNE_SHELL.md 4.12)."
+                  },
+                  "programs": {
+                    "$ref": "#/$defs/strings",
+                    "description": "proc.run's: the programs, or the host's lines as written, it asks to run (docs/roadmap/ARIADNE_STDIO.md 5.10)."
                   }
                 },
                 "required": ["name"],
@@ -2514,7 +2518,8 @@
         "request.main_view",
         "request.main_window",
         "request.open",
-        "net.origin"
+        "net.origin",
+        "proc.run"
       ],
       "description": "A grant token (docs/roadmap/ARIADNE_SHELL.md 4.5)."
     },
@@ -2524,7 +2529,7 @@
     },
     "grants": {
       "type": "array",
-      "description": "What the mounted document may reach beyond its scope, of what it asks for in its requires: (docs/roadmap/ARIADNE_SHELL.md 4.5): grant tokens, or {delegate.signals: [SIGTERM, ...]}, {net.origin: [https://..., ...]}, {access.settings: [name, ...]} and {access.settings.read: [name, ...]} to grant only those signals, origins or shared settings. Absent: extend.tray and extend.settings; []: nothing.",
+      "description": "What the mounted document may reach beyond its scope, of what it asks for in its requires: (docs/roadmap/ARIADNE_SHELL.md 4.5): grant tokens, or {delegate.signals: [SIGTERM, ...]}, {net.origin: [https://..., ...]}, {proc.run: [git, ...]}, {access.settings: [name, ...]} and {access.settings.read: [name, ...]} to grant only those signals, origins, programs or shared settings. Absent: extend.tray and extend.settings; []: nothing.",
       "items": {"$ref": "#/$defs/grant_item"}
     },
     "grant_item": {
@@ -2535,6 +2540,7 @@
           "properties": {
             "delegate.signals": {"$ref": "#/$defs/strings"},
             "net.origin": {"$ref": "#/$defs/strings"},
+            "proc.run": {"$ref": "#/$defs/strings"},
             "access.settings": {"$ref": "#/$defs/strings"},
             "access.settings.read": {"$ref": "#/$defs/strings"}
           },

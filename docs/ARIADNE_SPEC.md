@@ -294,9 +294,10 @@ entries may get (below).
 
 - Without `grants:`, the defaults are granted: `extend.tray` and `extend.settings`. `grants: []`,
   or `grants:` with no value, grants nothing. Otherwise `grants:` is a list of grant tokens. An
-  item `{delegate.signals: [...]}`, `{net.origin: [...]}`, `{access.settings: [...]}` or
-  `{access.settings.read: [...]}` grants that token for only the signals, origins or shared
-  settings it lists, unless the list also holds the token bare.
+  item `{delegate.signals: [...]}`, `{net.origin: [...]}`, `{proc.run: [...]}`,
+  `{access.settings: [...]}` or `{access.settings.read: [...]}` grants that token for only the
+  signals, origins, programs or shared settings it lists, unless the list also holds the token
+  bare.
 - `deny:`, a token or a list of them, takes those tokens away from what `grants:` grants, or from
   the defaults.
 - An item that is not a grant token, a list on any other token, an origin that cannot be read, or
@@ -304,12 +305,16 @@ entries may get (below).
   list nor a map warns, and the defaults are granted.
 - What a document grants is bounded by what it holds itself: a module grants its own mounts only
   the tokens it holds, only the signals it takes and only the origins it holds by `net.origin`, so
-  a grant never widens down the tree. The outermost document is not bounded. It grants `access.*`
+  a grant never widens down the tree; `proc.run` passes on only the host's lines it may run,
+  a program narrowed to those lines of it. The outermost document is not bounded. It grants `access.*`
   and `request.*` tokens though it holds none of them itself, since it is the one that answers
   them.
 - A mount holds a granted token only when its `requires:` asks for it, except the defaults, which
   it holds whenever they are granted. `access.settings` grants `access.settings.read` too. A
-  `net.origin` entry that lists origins holds those of them that the grant covers.
+  `net.origin` entry that lists origins holds those of them that the grant covers. A `proc.run`
+  entry that lists `programs:` holds those the grant covers: the same line, or one line of a
+  program the grant names bare; a program it names bare, against a grant that lists only some
+  of that program's lines, holds those lines. A bare `proc.run` ask holds what the grant covers.
 - A required grant token, or a required origin, that is not granted refuses as a missing required
   entry does (§5.1): a `load:` module's refuses the document, and a `mounts:` entry's refuses that
   entry. An optional one warns.
@@ -4606,15 +4611,16 @@ action, not `init:`.
 #### Programs
 
 **Registered:** `bind_proc_verbs` (`proc_host.cpp`), where the host's `--proc-*` flags allow a
-program (`enable_proc`); `ari`, `arigl` and `cvc exec`. The outermost local document only.
+program (`enable_proc`); `ari`, `arigl` and `cvc exec`. The outermost local document, with every
+line; a local mount that holds `proc.run`, with the lines its grant covers (§4.4, *Grants*).
 **Lanes:** action, not `init:`.
 
 | Verb | Arguments | Result | Errors |
 |---|---|---|---|
-| `proc-run` (async) | program [args [`{stdin timeout env cwd binary}`]] | `{code stdout stderr truncated signal timed_out ms}` | `TypeError`, `ValueError`: args not a list of strings, past 256 or 32 KiB, a NUL, a bad option; `PermissionError`: no line allows it, a `cwd` or `{path}` outside the working folder; `RuntimeError`: past `--proc-max-live` or `--proc-rate`, or it did not start |
+| `proc-run` (async) | program [args [`{stdin timeout env cwd binary}`]] | `{code stdout stderr truncated signal timed_out ms}` | `TypeError`, `ValueError`: args not a list of strings, past 256 or 32 KiB, a NUL, a bad option; `PermissionError`: no line allows it (in a mount, none its grant covers), a `cwd` or `{path}` outside the working folder; `RuntimeError`: past `--proc-max-live` or `--proc-rate`, or it did not start |
 
-- `(has? "proc-run")` is whether the host allows programs; `(has? "proc.any")` whether it
-  passed `--proc-allow-any`.
+- `(has? "proc-run")` is whether the host allows programs, and in a mount whether it holds
+  `proc.run` too; `(has? "proc.any")` whether it passed `--proc-allow-any`, and false in a mount.
 - `code` is nil when a signal ended the program; `signal` names it.
 
 **Guide:** §10.10.
@@ -5451,10 +5457,11 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
 - **A grant token**, what a mounted document asks of the document that loads it: `delegate.keys`,
   `delegate.pointer`, `delegate.signals`, `extend.menubar`, `extend.context_menu`,
   `extend.settings`, `extend.tray`, `access.settings`, `access.settings.read`,
-  `request.main_view`, `request.open`, `net.origin`. A mount holds a token when it asked for it
-  and its slot granted it (§4.4, *Grants*); `request.open` holds only while a document around the
+  `request.main_view`, `request.open`, `net.origin`, `proc.run`. A mount holds a token when it
+  asked for it and its slot granted it (§4.4, *Grants*); `request.open` holds only while a document around the
   mount has a `mounts:` slot to open a document in. The outermost document holds every
-  `delegate.*` and `extend.*` token and `net.origin`, and no `access.*` or `request.*` token.
+  `delegate.*` and `extend.*` token, `net.origin` and `proc.run`, and no `access.*` or
+  `request.*` token.
 - **A capability token**, a fact about the host: `gl.scene`, `gl.scene.shaders`, `scene.physics`,
   `gl.ui.shaders`, `gl.shaders`, `gl.view`, `ui.windows`, `ui.menubar`, `ui.color`,
   `ui.group_click`, `ui.fullscreen`, `ui.maximize`, `ui.context_menu`, `input.mouse`,

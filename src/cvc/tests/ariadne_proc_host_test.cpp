@@ -615,6 +615,36 @@ TEST(ProcRunDocument, AMountGrantedALineRunsThatLineAlone) {
   EXPECT_TRUE(has(logged[0], "via " + line)) << logged[0];
 }
 
+// A mount that requires a line its grant does not cover is refused, naming the line.
+TEST(ProcRunDocument, AMountRequiringALineItIsNotGrantedIsRefused) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  ASSERT_EQ(ari::enable_proc(app, allowing({echo() + " print {word}", echo() + " exit {int}"})),
+            "");
+  const std::string asked = echo() + " exit {int}";
+  write_doc("refused_sub.ari", "meta: {min_libcvc: 3.4.0}\n"
+                               "requires:\n  - {name: proc.run, programs: [\"" +
+                                   asked +
+                                   "\"]}\n"
+                                   "root:\n  - text: sub\n");
+  const fs::path doc = write_doc("refused_parent.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                                       "root:\n"
+                                                       "  - load: refused_sub.ari\n"
+                                                       "    as: sub\n"
+                                                       "    grants: [{proc.run: [\"" +
+                                                           echo() + " print {word}\"]}]\n");
+  ari::FtxuiBackend be;
+  ari::AppRuntime art(app, "ui.docs.r");
+  art.set_backend(be);
+  try {
+    art.load(doc.string());
+    ADD_FAILURE() << "the load went through";
+  } catch (const std::exception &e) {
+    EXPECT_TRUE(has(e.what(), "it requires what it is not granted: proc.run " + asked)) << e.what();
+  }
+}
+
 // A sandboxed principal is never let through to proc-* by name, even when a shell entry's verbs:
 // names it (5.10: a grant by name alone grants nothing); a local one is.
 TEST(ProcRunDocument, ASandboxIsNeverGrantedItByName) {

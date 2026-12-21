@@ -54,9 +54,11 @@
 // any program, a name looked up on the host's PATH at the call; everything else above still holds.
 // It, and each `*` line, is a warning the host shows at start and again at exit (proc_warnings).
 //
-// Who gets the verbs: the outermost local document, in every host that takes the flags. A mounted
-// or sandboxed document gets none here (its grant is IO-9a's next part and IO-9c), and neither do a
-// relay's client programs. The registrations are the app's, as net_host's are.
+// Who gets the verbs: the outermost local document, in every host that takes the flags, with every
+// line. A local document it loads gets them only by asking for proc.run in its requires: and
+// being granted it (grants.h): then only the host's lines its grant covers, and never through
+// --proc-allow-any. A sandboxed document gets none (its grant from the user is IO-9c), and
+// neither do a relay's client programs. The registrations are the app's, as net_host's are.
 
 #include <cstdint>
 #include <cvc/core/proc_policy.h>
@@ -180,11 +182,21 @@ void set_proc_event_sink(cvc::app &app, std::function<void(const ProcEvent &)> s
 std::shared_ptr<void> log_proc_events(cvc::app &app, std::function<void(const std::string &)> write,
                                       bool with_args = false);
 
+// What a mounted document may run, from its proc.run grant (grants.h, MountGrants): with
+// `every`, whatever the host's lines allow; otherwise the host's lines its `entries` cover
+// (proc_entry_covers). Never --proc-allow-any, which is the outermost document's alone.
+struct ProcGrant {
+  bool every = false;
+  std::vector<std::string> entries;
+};
+
 // Bind the proc-* verbs into `env` for a program whose scope is `scope`, parking on `host`, when
 // `app`'s programs are on. The outermost document's runtime calls it (Runtime::Impl::
-// install_host_verbs); cvc exec calls it for its one program.
+// install_host_verbs); cvc exec calls it for its one program. With `grant`, a mount's: a call
+// runs only through a line the grant covers.
 void bind_proc_verbs(cvc::app &app, const cvc::state_exec::environment_ptr &env,
-                     cvc::state_exec::async_host &host, const std::string &scope);
+                     cvc::state_exec::async_host &host, const std::string &scope,
+                     std::shared_ptr<const ProcGrant> grant = nullptr);
 
 // Whether `name` is one of the proc-* verbs (proc-run, and IO-9b's proc-spawn and proc-kill), with
 // or without "-async": a relay's client environments refuse them outright.

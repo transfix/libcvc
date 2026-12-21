@@ -1253,8 +1253,9 @@ struct ScannedProgram {
 
 // ARIADNE_SHELL.md 4.5 what of a grant token a requires: entry asks for is not granted: to the
 // module `mount` (its grants, or the defaults on a wrapper built without them), or with no mount
-// to the outermost document, which alone holds every delegate.* and extend.* token and
-// net.origin. "" when all of it is; else the token, and for net.origin the origins not granted.
+// to the outermost document, which alone holds every delegate.* and extend.* token, net.origin
+// and proc.run. "" when all of it is; else the token, and for net.origin the origins not granted,
+// for proc.run the programs (ARIADNE_STDIO.md 5.10).
 std::string grant_missing(const HostRequirement &req, const Widget *mount) {
   if (!mount)
     return held_alone(req.name) ? std::string() : req.name;
@@ -1274,6 +1275,18 @@ std::string grant_missing(const HostRequirement &req, const Widget *mount) {
         missing += " " + o + " (" + bad + ")";
       else if (std::find(g.net_origins.begin(), g.net_origins.end(), p) == g.net_origins.end())
         missing += " " + p;
+    }
+    return missing.empty() ? std::string() : req.name + missing;
+  }
+  if (req.name == "proc.run") { // what hold_grants refused it, of what it asked for
+    if (req.optional)
+      return {};
+    std::string missing;
+    for (const std::string &r : g.refused) {
+      if (r == "proc.run")
+        return req.name;
+      if (r.rfind("proc.run ", 0) == 0)
+        missing += r.substr(8); // " <entry>"
     }
     return missing.empty() ? std::string() : req.name + missing;
   }
