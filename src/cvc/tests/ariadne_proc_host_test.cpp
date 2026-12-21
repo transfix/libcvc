@@ -18,6 +18,7 @@
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/proc_host.h>
+#include <cvc/ariadne/sandbox.h> // sandbox_verb_allowed
 #include <cvc/core/app.h>
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
@@ -544,6 +545,18 @@ TEST(ProcRunDocument, AMountedDocumentHasNone) {
   ASSERT_TRUE(done) << "warnings:\n" << warned;
   EXPECT_EQ(tree(key).value(), "none refused");
   EXPECT_EQ(ari::proc_host_status(app).starts, 0u);
+}
+
+// A sandboxed principal is never let through to proc-* by name, even when a shell entry's verbs:
+// names it (5.10: a grant by name alone grants nothing); a local one is.
+TEST(ProcRunDocument, ASandboxIsNeverGrantedItByName) {
+  ari::ScopePrincipal who;
+  who.principal = "file:/apps/x";
+  who.host_verbs = {"proc-run", "proc-spawn", "proc-kill", "clipboard-set"};
+  for (const char *v : {"proc-run", "proc-run-async", "proc-spawn", "proc-kill"})
+    EXPECT_FALSE(ari::sandbox_verb_allowed(who, v)) << v;
+  EXPECT_TRUE(ari::sandbox_verb_allowed(who, "clipboard-set")) << "other verbs still by name";
+  EXPECT_TRUE(ari::sandbox_verb_allowed(ari::ScopePrincipal{}, "proc-run")) << "local";
 }
 
 TEST(ProcRunDocument, WithoutAFlagThereIsNoProcRun) {
