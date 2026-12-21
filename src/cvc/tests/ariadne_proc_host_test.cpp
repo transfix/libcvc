@@ -547,6 +547,74 @@ TEST(ProcRunDocument, AMountedDocumentHasNone) {
   EXPECT_EQ(ari::proc_host_status(app).starts, 0u);
 }
 
+// A document it loads that asks for proc.run and is granted a line runs that line, and nothing
+// else: not another of the host's lines, not through --proc-allow-any, which is the outermost
+// document's alone. Its start is logged with its own scope.
+TEST(ProcRunDocument, AMountGrantedALineRunsThatLineAlone) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  ari::ProcHostConfig c = allowing({echo() + " print {word}", echo() + " exit {int}"});
+  c.allow_any = true;
+  ASSERT_EQ(ari::enable_proc(app, c), "");
+  std::vector<std::string> logged;
+  std::mutex logged_m;
+  const std::shared_ptr<void> log = ari::log_proc_events(app, [&](const std::string &line) {
+    std::lock_guard<std::mutex> lock(logged_m);
+    logged.push_back(line);
+  });
+  const std::string line = echo() + " print {word}";
+  write_doc("granted_sub.ari",
+            "meta: {min_libcvc: 3.4.0}\n"
+            "requires:\n  - {name: proc.run, programs: [\"" +
+                line +
+                "\"]}\n"
+                "root:\n  - text: sub\n"
+                "init: (state-set \"t.out\" \"\")\n"
+                "on_tick: |\n"
+                "  (if (= (state-get \"t.out\") \"\")\n"
+                "    (state-set \"t.out\" (str-concat (if (has? \"proc-run\") \"has \" \"none \")\n"
+                "      (if (has? \"proc.run\") \"granted \" \"\") (if (has? \"proc.any\") \"any \" "
+                "\"\")\n"
+                "      (try (get-attr (proc-run " +
+                q(echo()) +
+                " (list \"print\" \"ran\")) \"stdout\")\n"
+                "        (catch (Exception e) \"refused \"))\n"
+                "      (try (begin (proc-run " +
+                q(echo()) +
+                " (list \"exit\" \"3\")) \"exited\")\n"
+                "        (catch (PermissionError e) \"refused\")))))\n");
+  const fs::path doc = write_doc("granted_parent.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                                       "root:\n"
+                                                       "  - load: granted_sub.ari\n"
+                                                       "    as: sub\n"
+                                                       "    grants: [{proc.run: [\"" +
+                                                           line + "\"]}]\n");
+  ari::FtxuiBackend be;
+  ari::AppRuntime art(app, "ui.docs.g");
+  art.set_backend(be);
+  art.load(doc.string());
+  cvc::state &tree = cvc::state::instance(app);
+  const std::string key = "ui.docs.g.includes.sub.t.out";
+  const bool done = drain_until(art, [&] {
+    art.runtime().render(); // a module's on_tick: starts when its mount is first drawn
+    return !tree(key).value().empty();
+  });
+  std::string warned;
+  for (const std::string &w : art.take_warnings())
+    warned += w + "\n";
+  ASSERT_TRUE(done) << "warnings:\n" << warned;
+  EXPECT_EQ(tree(key).value(), "has granted ran\nrefused");
+  EXPECT_EQ(ari::proc_host_status(app).starts, 1u);
+  ASSERT_TRUE(drain_until(art, [&] {
+    std::lock_guard<std::mutex> lock(logged_m);
+    return logged.size() >= 2;
+  }));
+  std::lock_guard<std::mutex> lock(logged_m);
+  EXPECT_TRUE(has(logged[0], "by ui.docs.g.includes.sub")) << logged[0];
+  EXPECT_TRUE(has(logged[0], "via " + line)) << logged[0];
+}
+
 // A sandboxed principal is never let through to proc-* by name, even when a shell entry's verbs:
 // names it (5.10: a grant by name alone grants nothing); a local one is.
 TEST(ProcRunDocument, ASandboxIsNeverGrantedItByName) {
