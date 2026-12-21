@@ -1042,5 +1042,8 @@ nice to get this working if possible/practical". It is V11 (§2.4).
       4. FoldHub's fixes go back to arimol (transfix/TexMol#10 took the Outputs tree fix), and
          then FoldHub shrinks to the composition.
     - For arimol, that means its windows become includable documents with arguments, or move
-      into `mol/`. arimol and aridock share one state contract: datasets, the current molecule,
-      receptor, ligand, poses and docking jobs, aligned with F3's `dock.jobs.<id>.*`.
+      into `mol/`.
+    - arimol and aridock share one state contract,
+      [MOL-APPS-CONTRACT.md](MOL-APPS-CONTRACT.md): the datasets, the current molecule, the
+      receptor, the ligand, the poses, and the docking jobs as `cvc::jobs` records (§5 of the
+      F2Dock roadmap).
