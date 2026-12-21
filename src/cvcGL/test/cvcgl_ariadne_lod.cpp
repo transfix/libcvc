@@ -64,13 +64,20 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <unistd.h> // getpid
 #include <vector>
 #include <vtkActor.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkShaderProperty.h>
 #include <vtkTexture.h>
+
+#if defined(_WIN32)
+#include <process.h>
+#define CVC_GETPID() ::_getpid()
+#else
+#include <unistd.h>
+#define CVC_GETPID() ::getpid()
+#endif
 
 using cvc::ariadne::Scene;
 using cvc::ariadne::SceneNode;
@@ -260,8 +267,9 @@ private:
 
 int main() {
   cvc::app app;
+  const std::string tag = std::to_string(CVC_GETPID());
   const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / ("cvcgl_ariadne_lod_" + std::to_string(::getpid()));
+      std::filesystem::temp_directory_path() / ("cvcgl_ariadne_lod_" + tag);
   std::filesystem::create_directories(dir);
   const std::string mesh = (dir / "sphere.ply").string();
   const std::string tex = (dir / "checker.png").string();
