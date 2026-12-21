@@ -79,6 +79,20 @@
 #define CVC_GETPID() ::getpid()
 #endif
 
+namespace {
+// An environment variable set for the test (unset when null).
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value)
+    ::setenv(name, value, 1);
+  else
+    ::unsetenv(name);
+#endif
+}
+} // namespace
+
 using cvc::ariadne::Scene;
 using cvc::ariadne::SceneNode;
 using cvc::ariadne::Value;
@@ -717,8 +731,8 @@ int main() {
       "== 7. a rung's cvcpkg:// texture: it waits for its package, then draws with it ==\n");
   {
     const std::string cache = (dir / "cache").string();
-    ::setenv("CVC_DATA_CACHE", cache.c_str(), 1);
-    ::setenv("CVCPKG_URL", "https://registry.test/", 1);
+    set_env("CVC_DATA_CACHE", cache.c_str());
+    set_env("CVCPKG_URL", "https://registry.test/");
     std::ifstream png(tex, std::ios::binary);
     const std::string png_bytes((std::istreambuf_iterator<char>(png)),
                                 std::istreambuf_iterator<char>());
@@ -807,8 +821,8 @@ int main() {
           "the missing package was asked for " + std::to_string(registry->missing.load()) +
               " time(s) in 60 frames, not every frame");
     }
-    ::unsetenv("CVC_DATA_CACHE");
-    ::unsetenv("CVCPKG_URL");
+    set_env("CVC_DATA_CACHE", nullptr);
+    set_env("CVCPKG_URL", nullptr);
   }
 
   std::printf("== 8. a ladder's distance in its own frame; a hidden or put-away one is not chosen "
