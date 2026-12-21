@@ -15313,6 +15313,66 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   EXPECT_EQ(log(), "");
 }
 
+// The exec console's dialect box: "sexp" at first, and a pick of "clew" reads the next entries as
+// clew's lines and indented blocks (docs/CLEW.md). Each entry keeps the dialect it was read in, a
+// clew syntax error is reported at once, and "sexp" again reads s-expressions.
+TEST(AriadneComponents, ExecConsoleReadsEntriesInItsDialect) {
+  namespace fs = std::filesystem;
+  const fs::path ariadne = ariadne_source_dir();
+  if (!fs::exists(ariadne / "components" / "dev" / "exec_console.ari"))
+    GTEST_SKIP() << "component sources not found under " << ariadne.string();
+  cvc::app app;
+  register_cvc_uri_handler(app, {ariadne.string()});
+  Runtime rt(app, "ui.doc");
+  MockBackend be;
+  rt.set_backend(&be);
+  LoadResult r = load_string(app, "meta: { name: Lab, min_libcvc: \"0.0.0\" }\n"
+                                  "import: cvc://components/dev/exec_console.ari\n"
+                                  "windows:\n  - include: exec_console\n    args: { id: con }\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  rt.set_tick_program("(exec-console-step \"con\")");
+  rt.set_root(std::move(r.root));
+  rt.render();
+  rt.drain();
+  EXPECT_NE(std::find(be.log.begin(), be.log.end(), "combo:dialect=0"), be.log.end())
+      << "the dialect box shows sexp";
+  const auto log = [&] { return sval(app, "ui.doc.con.log"); };
+  const auto logged = [&](const std::string &text) {
+    return pump_until(rt, [&] { return log().find(text) != std::string::npos; });
+  };
+  // s-expressions at first.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1 2)\")"), "");
+  EXPECT_TRUE(logged("[1] = 3")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.1.dialect"), "sexp");
+  // Pick clew in the box.
+  be.combo_ret = IndexEdit{/*changed*/ true, /*committed*/ true, /*index*/ 1};
+  rt.render();
+  be.combo_ret = IndexEdit{};
+  EXPECT_EQ(sval(app, "ui.doc.con.dialect"), "clew");
+  // Lines, an infix <-, and an indented block.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"x <- 2\nif (> x 1)\n  + x 3\n  0\")"), "");
+  EXPECT_TRUE(logged("[2] = 5")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.2.dialect"), "clew");
+  EXPECT_NE(log().find("[2] > x <- 2\n      if (> x 1)\n        + x 3"), std::string::npos)
+      << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"state-set \\\"y\\\" \\\"hi\\\"\n"
+                           "state-get \\\"y\\\" ; the value\")"),
+            "");
+  EXPECT_TRUE(logged("[3] = \"hi\"")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.y"), "hi");
+  // A clew syntax error at once, with no process: a dedent to a column no open block uses.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"list 1\n    2\n  3\")"), "");
+  EXPECT_TRUE(logged("[4] ! ParseError")) << log();
+  EXPECT_NE(log().find("matches no open block"), std::string::npos) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.4.pid"), "");
+  // sexp again.
+  cvc::state::instance(app)("ui.doc.con.dialect").value("sexp");
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(* 2 (+ 1 2))\")"), "");
+  EXPECT_TRUE(logged("[5] = 6")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.5.dialect"), "sexp");
+  EXPECT_EQ(sval(app, "ui.doc.con.pending"), "");
+}
+
 // The conference's Audio window (components/audio_buffers.ari): a name, a graph and a line per
 // person in room_users' rows, each reading that person's own media.<pid>.jb.* keys (the host's
 // voice_monitor). The graphs are repeated charts, so their series take the row's index.
