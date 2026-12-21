@@ -9261,6 +9261,13 @@ a transparent link under the reserved `channels.` subtree, and `resolve_channel`
 the link's **target string** — a channel key is a redirect, so the target node need not
 exist (`resolve_channel`, [`intrinsics.cpp`](../src/cvc/state/state_exec/intrinsics.cpp)).
 
+The grant's mode fails closed, as `link:`'s does (§7.4): the scalar form `local: parent` is
+read-write; the map form `local: {to: parent, mode: ro|rw}` is read-only unless the mode is
+exactly `rw` (any case), a missing mode included. On a channel, read-only means **receive
+only**: `msg-recv` and `msg-pending` work, and `msg-send` raises a `PermissionError` before
+anything is sent on either bus or counted (`intrinsic_msg_send`). `resolve_channel` reports the
+planted link's writability, which `wire_holes` set from the mode.
+
 ### 8.1 Authoring surface
 
 ```yaml
