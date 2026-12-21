@@ -10475,7 +10475,15 @@ on_tick: |
                   wade_depth: 0.3, swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0,
                   swim_sprint: 1.8, swim_force: 300, dive_speed: 0.8, climb_height: 0.6,
                   swim_cost: 0.8 } }
+      # humanoid@1: { kernel: humanoid, params: { max_vx: 1.0 },
+      #               policy: { max_speed: 1.2, energy: { reserve_max: 500000, power_rest: 0 } } }
   ```
+
+  - **A controller's own policy.** `policy:` on a controller sets its avatars' `max_speed`,
+    `allow_vertical` and any `energy:` key, over the room's `avatars: policy:` key by key; a key
+    it leaves out (or gives as `~`) is the room's. So a robot can carry a battery's reserve and no
+    rest power while people in the same room keep theirs, and each avatar's ledger books what it
+    spent under its own. The Avatar window shows the policy of the avatar's controller.
 
   - **Each key left out keeps the default**, which is the block above. Archetypes, when given,
     replace the default list; controllers join it, or replace one by id.
@@ -10489,6 +10497,10 @@ on_tick: |
   - **When they take effect.** At start-up, from the start. A section the relay rewrites while the
     room runs names a world tick a little ahead, and every holon switches on it; a client that hears
     of it late re-runs its prediction from that tick.
+  - **An admin changes them live** with `(room-call "server.rules" TEXT)` after `server.rcon`
+    (`--rcon-password-file`): TEXT is a `world:` block that amends the rules in force, a controller
+    named keeping what it leaves out. It lasts until the relay restarts; the document is what a
+    restart runs.
 - **Other hosts** ignore a `server:` block, with a warning, and a `world:` block silently.
 - **Not yet:** a reload when the file changes, the network (`--net`), `on_signal:` for arisrv's
   own SIGTERM, and a `python:` block in the server document itself (arisrvx runs the operator's
