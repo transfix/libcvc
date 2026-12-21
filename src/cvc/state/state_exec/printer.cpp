@@ -206,6 +206,15 @@ const char *no_text_kind(const value_t &v) {
   return nullptr;
 }
 
+// What a datum may not be written with where it stands: x[...] where a prefix before it would
+// take x alone ('x[0] is (at 'x 0)), ~x where it is indexed or after an @ (~x[0] is (~ (at x 0));
+// @~x is the path "~x"). At namespace scope, not in flat_writer: GCC and Clang can't use a nested
+// class's member initializers in a default argument of the class that encloses it.
+struct no_sugar {
+  bool index = false;
+  bool tilde = false;
+};
+
 // Writes a value on one line, iteratively.
 class flat_writer {
 public:
@@ -236,13 +245,6 @@ private:
     prefix, // 'x, @x or ~x: one datum after the prefix
     index,  // x[i, j]
     path,   // @a.{i}.b
-  };
-  // What a datum may not be written with where it stands: x[...] where a prefix before it
-  // would take x alone ('x[0] is (at 'x 0)), ~x where it is indexed or after an @ (~x[0] is
-  // (~ (at x 0)); @~x is the path "~x").
-  struct no_sugar {
-    bool index = false;
-    bool tilde = false;
   };
   struct frame {
     const list_t *list;
