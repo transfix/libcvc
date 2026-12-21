@@ -318,16 +318,16 @@ TEST_F(SandboxCanvas, TheGateAndTheCapsHoldAndItRunsOn) {
   ASSERT_TRUE(r);
   EXPECT_TRUE(s.pump_until([&] { return r->stats().refused > 0; })) << "the 2 MiB value";
   EXPECT_EQ(val(s.app, s.sub + ".plan.shapes.p.points"), "0,0 10,10");
-  // 4 points of 16 bytes, 16 times, 16 times, 16 times, and one more: 16385 points, 256 KiB.
+  // 4 points of 16 bytes, 16 times, 16 times, 16 times, and one more: 16385 points, 64 KiB.
   EXPECT_EQ(s.run(R"((let ((a "1,1 2,2 3,3 4,4 "))
   (let ((b (str-concat a a a a a a a a a a a a a a a a)))
     (let ((c (str-concat b b b b b b b b b b b b b b b b)))
       (let ((d (str-concat c c c c c c c c c c c c c c c c)))
         (begin (state-set "plan.shapes.q.kind" "polyline")
-               (state-set "plan.shapes.q.points" (str-concat d "5,5")))))))"),
+               (state-set "plan.shapes.q.points" (str-concat d "5,5"))))))))"),
             "");
   ASSERT_TRUE(s.pump_until([&] {
-    return val(s.app, s.sub + ".plan.shapes.q.points").size() > 200000 && has(s.be.names, "a");
+    return val(s.app, s.sub + ".plan.shapes.q.points").size() > 65536 && has(s.be.names, "a");
   }));
   for (int i = 0; i < 5; ++i)
     s.frame();
