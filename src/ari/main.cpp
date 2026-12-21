@@ -92,6 +92,7 @@
 #include <cvc/ariadne/host_test.h> // ari test: DocumentTest
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/loader.h> // ari validate, ari schema
+#include <cvc/ariadne/speech/speech.h> // speech.* for every document
 #include <cvc/ariadne/stream/stream_view.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/uri.h>          // ari validate: the cvc:// component library
@@ -371,6 +372,7 @@ int print_info(const cvc::ariadne::HostOptions &o) {
   std::unique_ptr<ari::FtxuiBackend> backend = tvision ? std::make_unique<ari::TvisionBackend>(look)
                                                        : std::make_unique<ari::FtxuiBackend>(look);
   ari::register_stream_view_widget(*backend, app);
+  ari::speech::register_speech_intrinsics(app); // speech.* (ARIADNE_SPEECH.md)
   ari::AppRuntime rt(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix);
   rt.set_backend(*backend);
   if (const std::string error = rt.enable_net(o.net); !error.empty()) {
@@ -425,6 +427,7 @@ cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
     }
   }
   ari::register_stream_view_widget(backend, app);
+  ari::speech::register_speech_intrinsics(app); // speech.* (ARIADNE_SPEECH.md)
   ari::AppRuntime rt(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix);
   rt.set_backend(backend);
   if (const std::string error = rt.enable_net(o.net); !error.empty()) {
@@ -955,6 +958,7 @@ int main(int argc, char **argv) {
   }
   // stream_view: a live stream's frames, or a still image published under its name (--image).
   ari::register_stream_view_widget(*backend, app);
+  ari::speech::register_speech_intrinsics(app); // speech.* (ARIADNE_SPEECH.md)
   ari::AppRuntime rt(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix);
   rt.set_backend(*backend);
   if (const std::string error = rt.enable_net(o.net); !error.empty()) {

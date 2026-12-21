@@ -5823,6 +5823,86 @@ only plays: nothing of it is captured or sent.
 
 **Guide:** [ARIADNE_CALLS.md](roadmap/ARIADNE_CALLS.md) §5.1.
 
+#### Speech
+
+**Registered:** `register_speech_intrinsics` (`speech/speech_intrinsics.cpp`); `ari`, and the
+hosts built on cvcGL (`arigl`, `arigl-web`, `ariglx`, pycvc_gl). **Lanes:** action, on the host
+thread: a document whose programs run in a worker group does not get these forms (a call is a
+`NameError`).
+
+Speech to text and text to speech, through the providers the host has: an engine on this device,
+in the browser, or on the room's server. In SP0 the only provider is a fake one for tests. A host
+gets it when its environment has `CVC_SPEECH_FAKE=1`: it hears each sound in a recording as
+"sound N", and speaks each piece of text as a tone, 0.06 s per character. Engines come with SP1 and
+SP2. **Guide:** [ARIADNE_SPEECH.md](roadmap/ARIADNE_SPEECH.md).
+
+| Verb | Arguments | Result |
+|---|---|---|
+| `speech.transcribe` | SOURCE [`{model language placement options}`] | `{text segments language duration model provider where why}` |
+| `speech.say` | TEXT [`{model voice language speed placement to options}`] | `{voice pieces duration to [uri] model provider where why}` |
+| `speech.text-of` | FILE [`{max_bytes}`] | `{text type name chars pages title}` |
+| `speech-listen` | SOURCE TARGET [`{model language placement options}`] | the job's pid |
+| `speech-stop` | TARGET | `#t` when a listener was asked to stop; `#f` when none is running |
+| `speech.models` | [TASK] | a list of `{id task family provider where tier licence bytes languages voices streams installed params}` |
+| `speech.voices` | MODEL | a list of `{id name language}` |
+| `speech.caps` | | `{providers asr tts live output <provider>: {...}}` |
+| `speech.prefs` | | `{asr_model tts_model voice language placement server_audio}` |
+| `speech.prefs-set` | a dict of choices | the choices after the change |
+| `speech.forget` | a clip's URI | `#t` when the clip was kept |
+
+- `speech.transcribe`, `speech.say` and `speech.text-of` are jobs: each has the waiting form, an
+  `-async` form and a `-start` form that publishes its keys at a target, as the other job verbs do
+  (§ Geometry and volume jobs). `job.cancel` cancels one.
+- A recording's SOURCE is `(dict "file" H)` with H a handle from `file-pick` (`"file:N"`, or its
+  dict), a `file-pick` dict itself, `(dict "bytes" B "type" T "name" N)` with B bytes (an
+  `http-request` body), or `(dict "uri" U)`. A `speech://` URI is a clip `speech.say` kept; an
+  `http:` or `https:` URI is refused: fetch it with `http-request` and pass its body. In SP0 the
+  recording must be a WAV file (8-, 16-, 24- or 32-bit PCM, or 32-bit float; its channels are
+  averaged); other formats come with SP1's decoder.
+- Live audio is a stream: `(dict "stream" TOKEN)`, TOKEN as `stream-open` gave it, an f32 audio
+  stream such as the conference component's `mic_token`. `speech-listen` takes one of the stream's
+  subscriber places, so the stream must be opened with one more `expected_subscribers` than its
+  other readers; when it has none free, the call raises a `RuntimeError` that says so.
+- `speech-listen` writes at TARGET the job's keys (`busy`, `status`, `progress`, `pid`, `result`)
+  and `partial` (what is being said, as heard so far), `final` (every final text, one a
+  line), `finals` (how many), `heard` (seconds), `segments` (data: `{start end text}`),
+  and the choice's `provider`, `where`, `model` and `why`. A second `speech-listen` at the same
+  TARGET replaces the first. It stops when `speech-stop` asks, when the stream closes, or when the
+  job is cancelled; what it was hearing then is kept as final, and the stream's place is given back.
+- `speech.say` splits TEXT (at most 4 MiB) into sentences and lines, at most 400 characters each,
+  and speaks them in order. `to` is where the audio goes: `"local"` (the default) plays it through
+  the application's audio output, in time, and the call returns once it has played; `"clip"` keeps
+  it, and the result's `uri` (`speech://clip/N`) names it; `(dict "stream" TOKEN)` publishes it
+  into an f32 audio stream, resampled to the stream's rate, in its frame size. With no audio output,
+  `"local"` raises a `ValueError`. Cancelled, it goes quiet at once. `speed` is 0.25 to 4 (1).
+- The application keeps at most 64 clips, 256 MiB in all; `speech.forget` lets one go. A clip
+  resolves as a WAV file at its URI.
+- `speech.text-of` reads a picked file, a `file-pick` dict, `(dict "file" H)` or
+  `(dict "bytes" B "type" T "name" N)`, at most `max_bytes` (8 MiB; 1 to 64 MiB). In SP0 it reads
+  plain text and Markdown (as text), in UTF-8 or UTF-16 with a byte-order mark; line ends become
+  newlines. A file with a NUL, or not valid UTF-8, is a `ValueError`; PDF, HTML, DOCX, ODT and EPUB
+  come with SP11. `pages` is 1 and `title` is nil until then.
+- The model is `model`, else the user's choice (`asr_model` or `tts_model`), else the first a
+  provider here has. A model no provider has is a `ValueError` that says how to install one: it is
+  never swapped for another. The voice is `voice`, else the user's voice when no `model` is given,
+  else the model's first; a voice the model lacks is a `ValueError`.
+- Each job writes the choice at the document's root: `speech.provider`, `speech.where`,
+  `speech.model` and `speech.why`. Providers on this device are tried first. A provider off the
+  device is used only when `speech.room.server` is set at the document's root; it takes audio only
+  when the user's `server_audio` is `allow`, and never when `speech.room.call` is set (a call
+  room's audio is end-to-end encrypted). `placement` (the parameter, else the user's, else `auto`)
+  is `local`, `server`, or a provider's name.
+- `speech.models`, `speech.caps` and `speech.prefs` mirror what they return at the document's root
+  for widgets: `speech.models.<asr|tts|all>` (data) and its `.count`; `speech.caps.*` (true and
+  false as 1 and 0; `speech.caps.providers` as names joined by commas); `speech.prefs.*`.
+  `speech.caps`'s `output` says whether the host has an audio device; asking does not open it.
+- The user's choices are the application's, for every document, and are kept across runs in the
+  host's settings store under the name `speech`. Each value is at most 256 bytes, with no control
+  characters; `server_audio` is `allow`, `ask` or `deny`. A key the form does not know, or a value
+  it refuses, is a `ValueError`. When the store cannot save them, they hold for this run and
+  `speech.prefs.saved` says why.
+- `options` are passed to the engine; a provider refuses options it does not know.
+
 #### Geometry and volume jobs
 
 **Registered:** `register_cvcgl_extensions` (`src/cvcGL/ariadne/extensions.cpp`); GL hosts.

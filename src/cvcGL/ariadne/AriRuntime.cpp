@@ -11,6 +11,7 @@
 #include <cvc/ariadne/bind.h>                   // sync_scene_visibility
 #include <cvc/ariadne/holon.h>                  // kMujocoMenagerieProperty
 #include <cvc/ariadne/scene_quality.h>          // AdaptiveQuality (O21)
+#include <cvc/ariadne/speech/speech.h>          // register_speech_intrinsics
 #include <cvc/ariadne/stream/stream_channel.h>  // subscribe / deliver_mode
 #include <cvc/ariadne/stream/stream_registry.h> // stream_registry::for_app / lookup
 #include <cvc/ariadne/stream_intrinsics.h>      // register_stream_intrinsics: streams by default
@@ -989,6 +990,9 @@ AriRuntime::AriRuntime(SceneRenderer &view, CameraController &cam, ImGuiOverlay 
   // material: { texture: { stream } } needs nothing registered. Idempotent.
   cvc::ariadne::register_stream_intrinsics(app_);
   register_stream_node_type(app_);
+  // Speech (docs/roadmap/ARIADNE_SPEECH.md): the speech.* forms, on every host built on this,
+  // whatever providers it has (none answers that it has none). Idempotent.
+  cvc::ariadne::speech::register_speech_intrinsics(app_);
   if (auto *sink = dynamic_cast<StreamBindingSink *>(scene_.get()))
     app_rt_.runtime().document_scope().slot<GlStreamSinkHandle>(kGlStreamSinkSlot)->sink = sink;
 }
