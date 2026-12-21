@@ -2356,6 +2356,14 @@ does. It sets every non-empty string, number, `true`, `false` and `null` at its 
 nil. It checks the whole document before it sets anything, so a malformed document changes
 nothing. Its errors name the line, as in `state-from-json: line 3: expected ':'`.
 
+A typed value keeps its type through the document. `state-json` lists each value with a type
+name (one written by `state-put`, `(<- "path" v)` or a C++ typed write) in a last `".types"`
+entry, by type: `".types": {"int": {"n": ""}}`. `state-from-json` writes those values with their
+types, so `(state-ref "copy.n")` gives an int again. A document without the entry loads as
+text. Readers that don't know the entry (older libcvc versions, boost's `read_json`) skip it,
+since all its values are empty, and load every value as text. `cvc::state::save()` and
+`restore()`, and Ariadne's `save_state` and `restore_state`, write and read the same document.
+
 `state-set-tree` writes a value as the subtree at its path, so Ariadne's binds and `repeat:` can
 show it (docs/ARIADNE.md §10.4):
 
