@@ -162,8 +162,14 @@ public:
   // the rung index (0 = finest), or -1 when the ladder is empty. The choice is
   // made whether or not the node is visible -- the hysteresis history stays
   // continuous, so re-showing it draws the right rung at once -- but a hidden
-  // node's rungs stay hidden.
+  // node's rungs stay hidden. The ladder's errors, in the mesh's units, are
+  // scaled by worldScale() before they meet the world distance, so a node its
+  // transforms scale switches where its size on screen says.
   int select(const cvc::lod::view_params &view);
+
+  // The largest of the node's world axes' lengths (getWorldTransform's
+  // columns): how many world units one of the mesh's units is.
+  double worldScale() const;
 
   // Pin the active rung to `k` (clamped into the ladder), bypassing the
   // selection -- what SceneGraph::setLODEnabled(false) uses to force rung 0, and
@@ -201,6 +207,7 @@ private:
 
   std::vector<std::shared_ptr<GeometryNode>> m_rungs;
   std::vector<double> m_worldError;  // monotone; matches m_rungs
+  std::vector<double> m_scaledError; // m_worldError * worldScale(), reused by select()
   std::vector<std::uint64_t> m_tris; // per-rung triangle counts
   // rung 0's mesh, shared (copy-on-write) with its node -- appendRungs compares
   // an incoming pyramid's rung 0 against it.

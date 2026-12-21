@@ -971,8 +971,8 @@ void state::ptree(const boost::property_tree::ptree &pt) { apply_state_ptree(*th
 //  Returns a json string version of the property map.
 // ---- Change History ----
 // 01/12/2014 -- Joe R. -- Creation.
-// The text write_json(ptree()) writes, from state_json_writer (state_exec's state-json runs the
-// same writer a slice at a time).
+// The text write_json(ptree()) writes, then the typed values' type names (state_json.h), from
+// state_json_writer (state_exec's state-json runs the same writer a slice at a time).
 std::string state::json() {
   state_json_writer w(*this);
   w.step(0);

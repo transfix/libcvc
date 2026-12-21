@@ -78,13 +78,14 @@ A document is a [YAML 1.2](https://yaml.org/spec/1.2.2/) file, read by yaml-cpp.
   no anchor is a YAML error.
 - Merge keys are not part of the format: `<<` is an ordinary key, so the schema reports it as an
   unknown key in every closed map.
-- Tags are not part of the format. A reader ignores them.
+- One tag is part of the format: `!clew` on a text says the text is written in clew (§2.2). A
+  reader ignores any other tag, and warns about `!clew` on a map or a list.
 - A map MUST NOT repeat a key. A reader SHOULD warn about a repeated key, and reads the first of
   them wherever it reads the map: by looking a key up, by going through its keys, or in the
   schema check.
 - A YAML error in the document refuses the load. A YAML error in a library it imports warns and
   the import is skipped. A YAML error in a fragment it `load:`s warns and the mount is an empty
-  group.
+  group. A clew error (§2.2) is treated the same way in each.
 
 ### 2.2 Scalars
 
@@ -96,6 +97,12 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
 - **A number** is a scalar that is wholly a finite number.
 - **A program** (`$defs/program`) is a string holding a state_exec program, whose syntax is
   [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md), or a bare name that a host handles (§7.5).
+- **Clew** ([CLEW.md](CLEW.md)) is the program syntax's other spelling. A text tagged `!clew` is
+  clew, and so are the program blocks of a document whose top-level `dsl:` is `clew`:
+  `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:` and each test of
+  `tests:`. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the load. A reader
+  reads each clew text as the s-expressions it reads into, in place, before the schema check
+  (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
 ### 2.3 The root, and the three uses of a file
 
@@ -107,7 +114,7 @@ The same file shape serves three uses, and each reads a different part of it.
 
 - **Run as the document.** Every block in §8 applies.
 - **Imported as a library** (`import:`, §8). Only its `import:`, `units:` and `functions:` are
-  read; a reader MUST ignore its other blocks.
+  read, and its `meta:`'s `test_only`; a reader MUST ignore its other blocks.
 - **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets (`menubar:`,
   `menu_collapse:`, `windows:`, `overlays:`, `root:` or `children:`, `windows_menu:`, `clock:`
   and `notifications:`) and its `meta:`, `requires:`, `args:`, `import:`, `units:`,
@@ -161,7 +168,8 @@ A reader loads a document in these steps. A refused step ends the load.
 1. **Read and parse** the file (§2.1). A YAML error refuses.
 2. **The version gate** (§3). A document too new, or written to a schema version the reader
    does not have, refuses.
-3. **The schema check** of the document (§4.2).
+3. **The clew texts** (§2.2) are read as s-expressions, then **the schema check** of the
+   document (§4.2). A clew error refuses, at its line and column in the file.
 4. **`customs:`.** A required custom type or block the reader lacks refuses; an optional one warns.
 5. **`channels:`, `lint:` and `args:`.** A malformed `args:` refuses.
 6. **Composition** (§4.4): the document's imports, recursively, then its own `units:` and
@@ -641,8 +649,11 @@ A mounted module sees nothing of its parent's state unless the mount grants it a
 - Holes are planted when the mount is first drawn and torn down when its tree is replaced.
 
 A mount's `channels:` does for message channels what `link:` does for state: it names the
-channels outside its own that the module may use. A mount's `functions:` names the document's
-functions the module may call.
+channels outside its own that the module may use. Its modes are `link:`'s: `name: target` lets
+the module send and receive on `target`; `name: {to: target, mode: ro|rw}` lets it only receive
+unless the mode is `rw`, and a missing mode is `ro`. A `msg-send` on a receive-only grant fails
+with a `PermissionError` and sends nothing. A mount's `functions:` names the document's functions
+the module may call.
 
 ### 7.4 Isolation
 
@@ -717,7 +728,20 @@ Provenance and the version gate. `name` names the document: as an application (t
 §5.25) and in process views, and the host writes it to `ariadne.name`. `author`, `description`
 and `version` are provenance only; a reader MUST NOT change behaviour by them. `min_libcvc` is
 the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
-gates the fragment. **Guide:** §5.2.
+gates the fragment. `test_only`, a flag, marks a library only a test run imports (`import:`).
+**Guide:** §5.2, §13.
+
+#### `dsl:`
+
+**Schema:** `$defs/document/properties/dsl`. **When:** load step 3, before the schema check.
+
+How the file's program blocks are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)).
+With `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`,
+`on_signal:` and each test of `tests:` are clew; a text tagged `!clew` is clew in any file. A
+reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
+check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
+governs only that file: a library it imports and a fragment it mounts say their own.
+**Guide:** §5.1.
 
 #### `customs:`
 
@@ -790,7 +814,11 @@ A document with no `channels:` is not checked. **Guide:** §8.
 
 Libraries whose `units:` and `functions:` the document uses: each a URI, or a map with `uri:` and
 `optional:`, a flag. A library that cannot be found warns, unless it is optional; one that does
-not parse warns either way. **Guide:** §6.2.
+not parse warns either way. A library whose `meta:` says `test_only: true` is imported only when
+the host runs the document's tests (`ari test`, `arigl test`) or by a library that is test-only
+too; elsewhere a reader MUST skip it, with a warning, so its functions never replace a host's
+verbs in a running document.
+**Guide:** §6.2, §13.
 
 #### `units:`
 
@@ -3676,7 +3704,8 @@ program can catch with `try`.
 
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
-`or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
+`or`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shift-left`, `shift-right`),
+`list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
@@ -3812,6 +3841,19 @@ keep the built-in.
 - `+` and `*` also take a list of numbers in place of a number, and add or multiply its elements.
 - Division by zero, with `/` or `%`, is an `ArithmeticError`.
 - An int result that does not fit in 64 bits is not specified.
+
+#### Bits
+
+| Call | Result |
+|---|---|
+| `(bit-and x y…)`, `(bit-or x y…)`, `(bit-xor x y…)` | the ints combined bit by bit, from the left |
+| `(bit-not x)` | every bit of `x` flipped: `(bit-not 0)` is -1 |
+| `(shift-left x n)` | `x` shifted `n` bits up, the bits past 64 dropped |
+| `(shift-right x n)` | `x` shifted `n` bits down, the sign kept: `x` divided by 2^`n`, rounded down |
+
+- Ints are 64-bit two's complement. An argument that is not an int is a `TypeError`; `bit-and`,
+  `bit-or` and `bit-xor` take at least two.
+- `n` is 0 to 63; another is a `ValueError`.
 
 #### Comparison
 
@@ -4057,6 +4099,12 @@ The built-in classes:
 - `(print x…)` writes one line to the host's standard output: the arguments' printed forms
   (§11.1), separated by spaces. A string prints quoted. It gives nil. Lines printed by several
   programs at once never interleave.
+- When standard output is a terminal, each control character in the line is written as `\xNN`:
+  the C0 controls but tab and newline (and a carriage return before a newline), DEL, the C1
+  controls, and bytes that are not UTF-8. So a document's text cannot drive the user's terminal
+  (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
+- While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
+  instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";
@@ -4089,7 +4137,7 @@ Indices and lengths count code points.
 | `string.split` | s [delim] | a list of the parts between each `delim` (a space by default); `""` splits into code points |
 | `string.join` | list sep | the list's strings joined by `sep`; an element that is not a string is an error |
 | `string.replace` | s from to | every `from` replaced by `to`; an empty `from` gives `s` |
-| `string.encode` | s ["utf-8"] | `s` as bytes; any other encoding is an error |
+| `string.encode` | s [encoding [`{errors}`]] | `s` as bytes: its UTF-8, or a byte a code point in a code page (below) |
 
 #### `bytes`
 
@@ -4099,7 +4147,21 @@ Indices and lengths count code points.
 | `bytes.byte-at` | b i | octet `i`, an int 0 to 255; out of range is an error |
 | `bytes.slice` | b start [len] | `len` octets from `start`, or to the end; past the end empty |
 | `bytes.concat` | b… | the arguments joined |
-| `bytes.decode` | b ["utf-8"] | a string; bytes that are not valid UTF-8, or another encoding, are an error |
+| `bytes.decode` | b [encoding] | a string: in UTF-8 (the default), bytes that are not valid UTF-8 are an error; in a code page every byte decodes |
+| `bytes.from-list` | list | bytes, one for each element, an int 0 to 255 |
+| `bytes.to-list` | b | a list of its octets, each an int 0 to 255 |
+
+- **Encodings** (`string.encode`, `bytes.decode`): `utf-8` (`utf8`, the default), and the
+  single-byte code pages `latin-1` (`latin1`, `iso-8859-1`), `cp1250` (`windows-1250`), `cp1251`
+  (`windows-1251`) and `cp1252` (`windows-1252`), the case ignored. Any other is a `ValueError`.
+- In a code page each byte is one code point. `bytes.decode` never fails there: a byte the page
+  leaves undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D) decodes to the C1 control of the
+  same value (U+0081 …), as the WHATWG Encoding Standard has it, so any bytes decode and encode
+  back to themselves. `string.encode` writes one byte a code point, and a code point the page has no byte for is a `ValueError`, or
+  `?` with the options `{"errors" "replace"}` (`errors` is `strict`, the default, or `replace`).
+- In `latin-1` each byte is the code point of the same value, so any bytes go to text and back.
+- `bytes.from-list`: an element that is not an int is a `TypeError`, and one outside 0 to 255 a
+  `ValueError`.
 
 #### `math`
 
@@ -4307,7 +4369,8 @@ Each reads and writes one node with no other write between: not another program,
 - A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
   with a leading `/` is the application's (a declared global); any other is private to the
   program's scope, unless a mount granted it. An undeclared channel under a `channels:` policy
-  fails (§8.1).
+  fails (§8.1). A `msg-send` on a channel a mount granted read-only fails with a
+  `PermissionError`, and nothing is sent (§7.3).
 - A receiver gets `{status path content_type payload}`. The payload is the value sent: a string
   stays a string and bytes stay bytes. The content type defaults to `text/plain` for a string and
   `application/octet-stream` for bytes.
@@ -4704,6 +4767,7 @@ not raised.
 | `raster-open` | `{id w h [key_every] [subscribers] [mirror]}` | `{ok id token mirror w h}`; one already open is given as it is | sandbox-safe |
 | `raster-fill` | handle [x y w h] [r g b a] | true | sandbox-safe |
 | `raster-grid` | handle [x y w h] values [`{colormap lo hi alpha}`] | true | sandbox-safe |
+| `raster-paint` | handle picture [x y] [`{over}`] | `{ok w h}`, the picture's size | sandbox-safe |
 | `raster-publish` | handle | the frame's number, 0 when nothing was painted | sandbox-safe |
 | `raster-key` | handle | the key frame's number | sandbox-safe |
 | `raster-close` | handle | `{ok}` | sandbox-safe |
@@ -4712,6 +4776,10 @@ not raised.
   codec needs `w` and `h` (1 to 65536); `f32` takes `rate` (48000), `ch` (1) and
   `frames_per_chunk` (1024). A value out of range or an unknown codec fails the open.
 - A raster's `subscribers` is 1 to 64 (4); a key frame comes every `key_every` frames (30).
+- `raster-paint`'s picture is an encoded picture's bytes (or a string holding them): a PNG or a
+  JPEG by its signature, refused past 8192 pixels a side, 40 million in all or 64 MiB. It is painted with its top-left at x y (0 0), clipped to the raster; `over` puts each
+  pixel over the raster's by its alpha instead of replacing it. One that does not decode paints
+  nothing.
 
 **Guide:** [STREAMING.md](STREAMING.md).
 
