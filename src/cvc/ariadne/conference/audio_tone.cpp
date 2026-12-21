@@ -142,10 +142,11 @@ tone_spec parse_opts(std::span<const se::value_t> args) {
 // The tones an app plays at once: the tree setting ariadne.limits.audio_tones, 1 to
 // kTonesSettingMax (anything else, 0 and unreadable values included, keeps kTonesMax), read on
 // every new tone, as the action caps are. It is app-wide, outside
-// any document's prefix: the host sets it, or the parent document's state: block (a leading / is
-// the app root there), and a mounted document, whose seeds and writes stay in its own subtree,
-// can't raise it. There is no "no limit": dead tones are reaped as a new one starts, but a
-// bounded registry is what keeps a runaway document from growing the mixer.
+// any document's prefix: the host sets it, or a document's state: block (a leading / is the app
+// root there), a local mount's too. A program's writes stay in its own subtree, and a sandboxed
+// document seeds nothing at the app root, so neither can raise it. There is no "no limit": dead
+// tones are reaped as a new one starts, but a bounded registry is what keeps a runaway document
+// from growing the mixer.
 std::size_t tones_max(cvc::app &app) {
   cvc::state *node = app.root().findDescendant("ariadne.limits.audio_tones");
   if (!node)

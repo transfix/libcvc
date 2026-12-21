@@ -4593,7 +4593,11 @@ TEST(AriadneStdlib, PredicateRunsTheMaterializersButNotRandom) {
       {"dicts", "(= (collections.dict-keys (collections.dict-merge (dict \"a\" 1) (dict \"b\" 2))) "
                 "(list \"a\" \"b\"))"},
       {"shape", "(= (collections.flatten (collections.zip (list 1 2) (collections.reverse (list 3 "
-                "4)))) (list 1 4 2 3))"}};
+                "4)))) (list 1 4 2 3))"},
+      {"codepage", "(= (bytes.decode (string.encode \"caf\xC3\xA9\" \"cp1252\") \"cp1252\") "
+                   "\"caf\xC3\xA9\")"},
+      {"from-list", "(= (bytes.to-list (bytes.from-list (list 1 255))) (list 1 255))"},
+      {"bits", "(= (bit-or (shift-left (bit-and 29 15) 4) (shift-right 29 4)) 209)"}};
   std::vector<Widget> widgets;
   for (const auto &[name, pred] : shown) {
     widgets.push_back(text(name));

@@ -1,11 +1,12 @@
 #ifndef CVC_NET_NET_ENGINE_H
 #define CVC_NET_NET_ENGINE_H
 
-// cvc::net — the native connection engine (docs/roadmap/ARIADNE_NET_ENGINE.md, parts N1 and N3).
+// cvc::net — the native connection engine (docs/roadmap/ARIADNE_NET_ENGINE.md, parts N1, N3 and
+// N4).
 //
 // A caller-owned engine that holds raw TCP and TLS connections on I/O threads of its own: it
-// accepts them, splits their input into frames, queues their output with a bound, and sends one
-// buffer to a group of connections without a copy per receiver. It knows no protocol.
+// accepts them and makes them, splits their input into frames, queues their output with a bound,
+// and sends one buffer to a group of connections without a copy per receiver. It knows no protocol.
 //
 //   - Threads. `io_threads` Asio io_contexts, each run by one thread. A connection lives on one of
 //     them for its whole life (its id says which), so nothing inside a connection takes a lock.
@@ -26,9 +27,13 @@
 //     before `accepted` is posted, so the program's first send goes out on the right layer. Output
 //     stays one refcounted buffer a message; each TLS connection encrypts its own copy as it
 //     writes. reload_tls() takes new files for new connections; open ones keep theirs.
+//   - Clients (N4). connect() makes a connection to a host and port: the name is resolved and the
+//     socket connected on an I/O thread, and with TLS the handshake, the certificate's verification
+//     and a pin are done there too, all before `connected` is posted. From then on it is a
+//     connection like an accepted one: the same framing, output, groups and closes.
 //
-// The pycvc binding is N2 (bindings/pycvc/pycvc_net.i). Client connections, with client TLS, and
-// UDP are N4. Not available in a browser build: listen() fails there.
+// The pycvc binding is N2 (bindings/pycvc/pycvc_net.i); it has no connect() yet. UDP is still to
+// come. Not available in a browser build: listen() and connect() fail there.
 
 #include <array>
 #include <chrono>
@@ -119,6 +124,29 @@ struct tls_options {
   bool enabled() const { return !certificate_file.empty(); }
 };
 
+// How a client connection checks the server's certificate (N4).
+enum class tls_verify : std::uint8_t {
+  none,    // not at all (a pin may still be asked for: the usual way with a self-signed server)
+  system,  // against the system's roots, and the host name
+  ca_file, // against the roots in client_tls_options::ca_file, and the host name
+};
+
+// A client connection's TLS (N4).
+struct client_tls_options {
+  bool enabled = false;
+  // The server name sent (SNI) and checked against the certificate. Empty: the host connected to,
+  // when it is a name (an address is checked as one, and sends no SNI).
+  std::string sni;
+  tls_verify verify = tls_verify::system;
+  std::string ca_file; // tls_verify::ca_file: PEM certificates to trust
+  // A keyprint the server's certificate must have ("SHA256/" and 52 base32 digits, as
+  // tls_keyprint() writes a listener's): checked as well as `verify`. Empty: none.
+  std::string pin;
+  tls_protocol min_version = tls_protocol::tls1_2;
+  // A handshake not done by then closes the connection (close_reason::tls_handshake).
+  std::chrono::milliseconds handshake_timeout{10000};
+};
+
 struct listener_options {
   std::string address = "0.0.0.0"; // an IPv4 or IPv6 literal ("::" listens on both where the
                                    // system allows it)
@@ -141,6 +169,26 @@ struct listener_options {
   // The registry tie-in (§2.6) adds register_clients.
 };
 
+// A client connection's options (N4): those it shares with an accepted one mean the same.
+struct client_options {
+  std::string name; // for the program's own use; the engine keeps it in conn_info
+  framing frames;   // its first framing
+  std::size_t max_frame = 65536;
+  std::size_t max_queued = 4 * 1024 * 1024;
+  inbound_limits limits; // first_frame_timeout counts from `connected`
+  bool no_delay = true;
+  std::chrono::milliseconds flush_timeout{10000};
+  // The name's resolution and the TCP connect, together; past it the connection closes
+  // (close_reason::connect_timeout). 0: no limit but the system's.
+  std::chrono::milliseconds connect_timeout{10000};
+  client_tls_options tls;
+  // Called on an I/O thread with each address the host resolved to (as conn_info writes one),
+  // before connecting to it: false skips it. A connection whose every address is skipped closes
+  // (close_reason::address_refused). This is where a host checks the address it really connects
+  // to, which a second answer for the same name cannot move. It must not call the engine.
+  std::function<bool(const std::string &address)> address_filter;
+};
+
 enum class close_reason : std::uint8_t {
   program,             // close() or stop_listening's owner closed it
   peer_closed,         // the peer ended its side
@@ -151,16 +199,25 @@ enum class close_reason : std::uint8_t {
   frames_limit,        // inbound_limits::frames_per_window
   first_frame_timeout, // inbound_limits::first_frame_timeout
   engine_stopped,      // stop() or the engine's destruction
-  // The TLS handshake failed (the event's `message` says how) or timed out. Only counted: the
-  // program never heard of the connection, so no `closed` event is posted for it.
+  // The TLS handshake failed (the event's `message` says how) or timed out. On an accepted
+  // connection only counted: the program never heard of it, so no `closed` event is posted for it.
+  // A client connection's is posted.
   tls_handshake,
+  // A client connection's, before it connected (N4); each is posted, with a `message`.
+  resolve_failed,  // the host's name did not resolve
+  connect_failed,  // no address it resolved to took the connection (the last one's error)
+  connect_timeout, // client_options::connect_timeout passed first
+  tls_verify,      // the server's certificate failed `verify` (the message says why)
+  pin_mismatch,    // its keyprint is not the pin (the message gives the one it has)
+  address_refused, // client_options::address_filter skipped every address
 };
-constexpr std::size_t kCloseReasons = 10;
+constexpr std::size_t kCloseReasons = 16;
 const char *to_string(close_reason reason);
 
 struct conn_info {
   conn_id id = 0;
-  listener_id listener = 0;
+  listener_id listener = 0; // 0 for a client connection
+  std::string name;         // a client connection's client_options::name
   // The peer's address, without brackets or port; an IPv4 peer of a dual-stack "::" listener is
   // its IPv4 address ("203.0.113.7", not "::ffff:203.0.113.7"). local_address likewise.
   std::string peer_address;
@@ -170,9 +227,10 @@ struct conn_info {
   // TLS, as the handshake left it; all empty on a plain connection.
   std::string tls_version; // "TLSv1.2", "TLSv1.3"
   std::string tls_cipher; // OpenSSL's name: "TLS_AES_256_GCM_SHA384", "ECDHE-RSA-AES128-GCM-SHA256"
-  std::string tls_sni;    // the server name the client asked for, if it did
-  // The client's certificate, if it sent one: the SHA-256 of its DER, as 64 lowercase hex digits,
-  // and the same as a keyprint ("SHA256/" and 52 base32 digits; tls_keyprint below).
+  std::string tls_sni;    // the server name the client asked for, if it did (or a client sent)
+  // The peer's certificate, if it sent one (a server always does): the SHA-256 of its DER, as 64
+  // lowercase hex digits, and the same as a keyprint ("SHA256/" and 52 base32 digits;
+  // tls_keyprint below).
   std::string tls_peer_sha256;
   std::string tls_peer_keyprint;
 
@@ -188,6 +246,7 @@ struct net_event {
     error,        // a listener's: `message` (an accept failed, and the listener keeps trying; or a
                   // watched TLS reload failed, and the certificate in use stays)
     tls_reloaded, // a listener's TLS was reloaded: `message` is its new keyprint
+    connected,    // a client connection is ready (N4): `info`; its sends start going out
   };
   type kind = type::frames;
   conn_id conn = 0;
@@ -226,6 +285,7 @@ struct net_counters {
   std::uint64_t queued_bytes = 0;        // output queued now (before TLS: the program's bytes)
   std::uint64_t max_queued_bytes = 0;    // the most one connection has had queued
   std::uint64_t tls_accepted = 0;        // connections whose TLS handshake completed
+  std::uint64_t connected = 0;           // client connections that posted `connected`
   std::uint64_t slow_reader() const {
     return closed[static_cast<std::size_t>(close_reason::slow_reader)];
   }
@@ -240,6 +300,7 @@ struct net_stats {
     net_counters counters;
   };
   std::vector<listener_stats> listeners;
+  net_counters clients; // the client connections', as a listener's block is its connections'
   struct thread_stats {
     std::uint64_t busy_ns = 0; // time in the engine's handlers
     std::uint64_t handlers = 0;
@@ -283,6 +344,17 @@ public:
   // The listener's certificate as a keyprint, [ADC-EXT] KEYP's form: "SHA256/" and the unpadded
   // base32 of the SHA-256 of its DER. Empty without TLS.
   std::string tls_keyprint(listener_id listener) const;
+
+  // ── client connections (N4) ──────────────────────────────────────────────────────────────────
+  // Connect to `host` (a name, or an IPv4 or IPv6 address, brackets allowed) at `port`. Returns
+  // the connection's id at once; the resolution, the connect and any TLS handshake happen on an I/O
+  // thread, and then `connected` is posted, or `closed` with why it never was. Sends and joins may
+  // be issued at once: the sends go out after `connected`. A close before it closes at once, flush
+  // or not, sending nothing. 0, with `error` saying why, only for what is wrong before any I/O:
+  // the engine has stopped, TLS without libssl, a pin that is not a keyprint, a CA file that does
+  // not load.
+  conn_id connect(const std::string &host, std::uint16_t port, const client_options &options,
+                  std::string *error = nullptr);
 
   // ── commands (any thread; each queues and returns) ──────────────────────────────────────────
   using payload = std::shared_ptr<const std::string>;

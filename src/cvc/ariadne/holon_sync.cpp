@@ -543,6 +543,19 @@ void write_reserve(holon &h, cvc::app &app, const std::string &room, const std::
     conference::write_avatar_reserve(app, room, pid, e.reserve, h.tick());
 }
 
+// What the robot the relay runs for PID draws (humanoid@1), every PERIOD ticks: for its owner's
+// Avatar window, whose own world may run only a box in its place.
+void write_robot_energy(holon &h, cvc::app &app, const std::string &room, const std::string &pid,
+                        std::uint64_t period) {
+  avatar_energy e;
+  if (!h.energy(pid, e) || !(e.robot_mass > 0.0))
+    return;
+  conference::avatar_robot_energy last;
+  if (h.tick() % period != 0 && conference::read_avatar_robot_energy(app, room, pid, last))
+    return;
+  conference::write_avatar_robot_energy(app, room, pid, conference::avatar_robot_energy_of(e));
+}
+
 } // namespace
 
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt, bool write_poses,
@@ -595,10 +608,14 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
     for (const conference::room_participant &p : roster)
       write_pose(app, room, p.pid, h.state(p.pid), h.tick(), pose_heartbeat);
   // And each one's reserve, every step: no snapshot carries it, and write_reserve thins it by its
-  // own rule, not the poses'. And its motion (walker@2), when it changes. (A humanoid's joint block
+  // own rule, not the poses'. A robot's draw, every half second. And its motion (walker@2), when
+  // it changes. (A humanoid's joint block
   // rides the pose stream: room_pose_relay.)
+  const auto robot_period = std::max<std::uint64_t>(
+      1, static_cast<std::uint64_t>(std::llround(0.5 / h.clock().fixed_dt())));
   for (const conference::room_participant &p : roster) {
     write_reserve(h, app, room, p.pid, 5 * heartbeat);
+    write_robot_energy(h, app, room, p.pid, robot_period);
     avatar_motion m;
     if (h.motion(p.pid, m))
       conference::write_avatar_motion(app, room, p.pid, m);
