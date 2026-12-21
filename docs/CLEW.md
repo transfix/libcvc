@@ -174,6 +174,10 @@ let
   * w h
 ```
 
+[CLEW_GRAMMAR.md](CLEW_GRAMMAR.md) works through each rule's fine points, with examples: which
+line an item belongs to, when a block closes, what an assignment's value is, and what the printer
+keeps in parentheses.
+
 ## Errors
 
 The reader stops at the first error and reports its line and column:
