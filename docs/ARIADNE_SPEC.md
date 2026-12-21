@@ -896,7 +896,14 @@ Restart (§5.2, §5.3). **Guide:** §5.3.
 **Schema:** `$defs/program`. **When:** started in start step 7; one tick each frame (§6).
 
 The tick resident (§7.5). A fragment's `on_tick:` runs in its mount's scope, while the mount is
-drawn; it keeps running across a reload when its scope and program are unchanged. **Guide:** §2.3.
+drawn; it keeps running across a reload when its scope and program are unchanged.
+
+- Before each frame's tick the reader writes, in the scope of each document or mount that ticks,
+  `ariadne.frame.index` (the frames that ticked, from 1), `ariadne.frame.time` (seconds since the
+  first) and `ariadne.frame.dt` (seconds since the last; 0 on the first). The tick's message is
+  still `"tick"`.
+
+**Guide:** §2.3.
 
 #### `on_key:`
 
@@ -905,7 +912,15 @@ drawn; it keeps running across a reload when its scope and program are unchanged
 The key resident (§7.5). A fragment's is read only when its mount holds `delegate.keys`. It then
 runs in its mount's scope, as an action rather than a resident, once for each key event its
 application gets (`keys:` says which key-downs; a key-up goes where its key-down went). Without
-the token it warns and is ignored. **Guide:** §2.3, §6.3.
+the token it warns and is ignored.
+
+- `ariadne.input.keys` holds the keys held now, by the names `on_key:` gets, in the order they went
+  down, as a JSON list (`["Left","Space"]`, `[]` for none) that `(json-parse ...)` reads. It is
+  written in the document's scope and each ticking mount's, when it changes, whether or not there
+  is an `on_key:`. A key the host's UI took is not held; a repeat is not a second key; the host
+  saying its window lost the focus lets every key go.
+
+**Guide:** §2.3, §6.3.
 
 #### `on_pointer:`
 
@@ -2326,7 +2341,7 @@ Text the backend shows while the pointer rests on the widget, where the backend 
 Text that starts with `(` is an expression on the read lane, computed each frame. An expression
 that fails to evaluate is shown as written, and the reader does not warn: a tooltip that starts
 with `(` is more likely text than a broken expression. An empty tooltip is none. A heatmap's
-tooltip is per cell, and a table's does nothing (§10.3).
+tooltip is per cell, a canvas's is the hovered shape's, and a table's does nothing (§10.3).
 
 #### `autofocus:`
 
@@ -2359,7 +2374,8 @@ instance.
   under a count its index again. The reader replaces both, in the instance and in its children
   and its context menu's items, in: `id`, the label, `bind`, `on`, `visible_when`,
   `enabled_when`, `disabled_when`, `tooltip` and the pointer handlers; a chart's `series:` binds
-  and labels, `cursor:`, `log_y:` and `pick:`; a heatmap's `pick:`; a `text_view:`'s `on_top:`; a
+  and labels, `cursor:`, `log_y:` and `pick:`; a heatmap's `pick:`; a canvas's `pick:`, `pointer:`,
+  `status:` and `view:`; a `text_view:`'s `on_top:`; a
   `message_input:`'s `hint:`, `send:` and `on_change:`; a list's `current:`, `on_add:` and
   `on_remove:`; a tab bar's titles; a settings editor's `root:` and `filter:`; computed
   `options:`; a progress bar's or a plot's `overlay:`; `src:`, `status:`, `poster:`, `badge:` and
@@ -2388,12 +2404,14 @@ actions (§7.5) the reader queues when the backend reports the pointer on the wi
   `on_hover_end:` gets no `event`, and neither does a bare name, which is handed to the host.
 - A disabled widget fires none of them.
 - A click is the innermost taker's. A widget that takes clicks of its own (a button, a field, a
-  picture that opens full screen, a heatmap's cell, a table's header, a link, a widget with an
-  `on_click:` of its own) keeps a click on it, and a group around it does not get that click.
+  picture that opens full screen, a heatmap's cell, a canvas with a handler or a `pick:`, a
+  table's header, a link, a widget with an `on_click:` of its own) keeps a click on it, and a
+  group around it does not get that click.
 - On a group with `on_click:`, `on_hover:`, `on_hover_end:` or `hover: highlight`, the item is the
   whole group, where the backend can make a group one item; elsewhere it is the group's last
   widget.
-- A heatmap's `on_click:` and `on_hover:` are per cell; a table's do nothing (§10.3).
+- A heatmap's `on_click:` and `on_hover:` are per cell; a canvas's carry its own fields as well,
+  and its drag handlers name the shape the press began on (§10.3); a table's do nothing.
 
 #### `hover:`
 
@@ -2442,9 +2460,9 @@ are given, the reader reads the one it prefers and ignores the other.
 **Schema:** `$defs/context_menu`.
 
 The menu a right-click, a long press, the Menu key or Shift+F10 opens over a window, an overlay, a
-group, a panel, a table, a tree or a custom widget (a viewport). Its items are a menu's `items:`;
-written as `{id, items}`, its `id` names it for other documents' `contributes: context_menus:`
-(§8.4). On any other type the reader warns and ignores it.
+group, a panel, a table, a tree, a canvas or a custom widget (a viewport). Its items are a menu's
+`items:`; written as `{id, items}`, its `id` names it for other documents' `contributes:
+context_menus:` (§8.4). On any other type the reader warns and ignores it.
 
 - Of the menus around the widget under the pointer (or with the focus), the innermost opens. Over a
   widget with entries of its own (a field's Cut, Copy and Paste, a text's Copy, a picture's Save
@@ -2452,20 +2470,21 @@ written as `{id, items}`, its `id` names it for other documents' `contributes: c
   are the menu. The document's menu does not reach into a window: a window without a menu of its
   own adds none over its widgets.
 - Its items' programs and predicates see an `event` dict, taken when the menu opens: `on` (`group`,
-  `window`, `main`, `table`, `tree`, or a custom widget's type), `id`, `menu`, `via` (`pointer`,
-  `touch` or `key`), `px` and `py`, and over a scene view the pick at that point (`node`, `hit`,
-  `x`, `y`, `z`, `i`, `j`, `k`, `value`, `axis`, `view`, `mods` as strings, and `tags` as a list).
+  `window`, `main`, `table`, `tree`, `canvas`, or a custom widget's type), `id`, `menu`, `via`
+  (`pointer`, `touch` or `key`), `px` and `py`, and over a scene view the pick at that point
+  (`node`, `hit`, `x`, `y`, `z`, `i`, `j`, `k`, `value`, `axis`, `view`, `mods` as strings, and
+  `tags` as a list).
   Every field is always there; over a widget that is no scene view, `hit` is `"0"` and the others
   empty. A table's adds its row (`row`, `key`), a tree's its node (`key`, `path`, `name`,
-  `depth`).
+  `depth`), a canvas's the shape under the pointer and its point (`shape`, `cx`, `cy`).
 - In a `repeat:`, `{i}` reaches its items. A menu opens only when it has items, its own or added.
 
 #### `background:`
 
 **Schema:** `$defs/background`.
 
-What a window, an overlay, a group or a panel draws behind its content. On any other type the
-reader warns and ignores it.
+What a window, an overlay, a group, a panel or a canvas draws behind its content. On any other
+type the reader warns and ignores it.
 
 - A scalar is a picture: a URI, loaded as an `image:`'s is, or the name of a published image. A
   list `[r, g, b]` is a fill. A map takes `src:`, or `bind:` (a key or an expression naming one),
@@ -2473,7 +2492,8 @@ reader warns and ignores it.
 - `fit:` is `cover` (the default), `contain` or `fill`; another value warns and is `cover`.
   `opacity:` is 0 to 1 (1). Until the picture has loaded, or when it failed, no picture is drawn.
 - A window's background fills its inner area. A group that is a grid's cell fills its cell.
-  Another group's fills the area the group takes, at least its `size:`.
+  Another group's fills the area the group takes, at least its `size:`. A canvas's fills its box,
+  under its shapes.
 - `terminal:` says what a terminal draws: `behind` (the default; the picture dimmed under the
   content), `banner` (the picture as a row `banner_rows:` tall, 1 to 60, default 6, above the
   content) or `none`. Another value warns.
@@ -3213,6 +3233,85 @@ A grid of cells from the subtree at `bind:`, each filled by its value from a col
 
 **Guide:** §4.
 
+#### `canvas:`
+
+**Schema:** `$defs/w_canvas`.
+
+A drawing of the shapes in the subtree at `bind:`, in a box of its own, with the pointer reported
+in the drawing's own units and the shape under it.
+
+- **The shapes** are the children of `<bind>.shapes`, one each, named; a shape's fields are its
+  leaves. `kind` is `rect` (`x`, `y`, `w`, `h`, `r`), `circle` (`cx`, `cy`, `r`), `ellipse`
+  (`cx`, `cy`, `rx`, `ry`), `line` (`x1`, `y1`, `x2`, `y2`), `polyline` or `polygon` (`points`,
+  comma-separated x, y pairs), `path` (`d`, SVG path data), `text`, `image`, `sprites` or `group`.
+  A shape belongs to the group its `parent` names.
+- **A text** (`x`, `y`, `size` in px, `anchor` `start`, `middle` or `end`, `baseline` `top`,
+  `middle` or `bottom`) is `text`, or `runs`: a list whose elements are a value or a dict of
+  `text`, `style`, `href`, `tooltip`, `color` and `size`, as a `text:`'s runs (§5.20). `wrap` (px)
+  breaks its lines, at most `max_lines` (the last ends in an ellipsis), placed by `align`
+  (`start`, `middle`, `end`) with lines `line_height` (1.2 by default) times their largest size
+  apart. It is drawn at its size in px, turned with its `rotate` and its groups'.
+- **A picture** (`image`: `x`, `y`, `w`, `h`, `src` and `auth` as `image:`'s, `fit` `contain`,
+  `cover` or `fill`) draws the part of the picture `clip` (`x, y, w, h` in its px) names, or the
+  cell `frame` (from 0, row by row, wrapping) of a `sheet` (`cols, rows`), sampled `nearest` or
+  `linear` (`sampling`). **A sprites batch** (`sprites`: `w`, `h`, `src`, `clip`, `sheet`,
+  `sampling`) draws that picture once for each point of `at` (`x, y, x, y, ...`), centred there,
+  with its own `frames`, `angles` (degrees), `scales` and `alphas`; a list shorter than `at`
+  repeats its last entry. A batch is moved by one write to `at`.
+- **Every shape** takes `fill` (a colour, `none`, or `linear-gradient(<angle>deg, <colour>
+  [<at>%], ...)` with two to 16 colours over its bounding box), `stroke`, `width` (canvas units,
+  `0` a hairline), `dash`, `cap`, `join`, `rule` (`nonzero`, `evenodd`), `opacity`, `z`,
+  `visible`, `hit` (`auto`, `box`, `none`; on a group also `whole`), `tip`, and a transform:
+  `matrix`, then `scale` and `rotate` (degrees) about `origin`, then `translate`. A group's
+  transform, `opacity`, `visible` and `hit: none` apply to its members. A colour is one of
+  §10.2's forms, or `#rrggbbaa`, or `r,g,b,a`. A closed shape with neither `fill` nor `stroke`
+  is filled, and an open one with no `stroke` stroked, in the text colour. A leaf the reader
+  does not know is the document's own, and is ignored without a warning. A list leaf (`runs`,
+  `points`, `at`, `frames`, `angles`, `scales`, `alphas`) is a value, or a list's elements
+  (`<leaf>.0`, `<leaf>.1`, ...) up to the first missing one, as `state-set-tree` writes it.
+- **Order.** Top-level shapes by `z`, then by name (a whole number as a number, first), each
+  group's members after the group's place, sorted the same way. A `parent` that names no group,
+  a loop, or a chain deeper than 16 leaves the shape out.
+- **Units.** `view:` (`[x, y, w, h]`, or a key or an expression read each frame giving
+  `"x,y,w,h"`; the box in px by default) is what the box shows, mapped by `fit:` (`contain`, the
+  default; `cover`; `fill`); `y_up: true` makes y grow upward.
+- **`size:`** is `[W, H]` px or a width (the height then follows `view:`'s shape; `[320, 240]`
+  by default); `fill:` (`true`, or a share, `"N%"` or 0 to 1) makes it fill its window's room as a
+  viewport's does. `background:` (§10.2) draws behind the shapes.
+- **It reads** the subtree again only where it was written since the last frame it was drawn,
+  and every frame the shapes that follow a link. It keeps no copy of the shapes beyond the
+  geometry it draws, and writes nothing under `bind:`.
+- **The pointer.** Its handlers' `event` adds `cx` and `cy` (the pointer in canvas units),
+  `dcx` and `dcy` (the drag), `shape` (the topmost shape under the pointer, by its fill, its
+  stroke within half its width or 3 px, whichever is more, a text's box, a picture's quad or a
+  batch's instance, named as the outermost group around it with `hit: whole` when there is one;
+  for a drag the shape it began on, for the whole gesture; `""` for none), `lx` and `ly` (in that
+  shape's own units), `parents` (its groups, innermost first), `index` (the batch's instance,
+  the last drawn first; -1 for none), and `link` and `href` (a text's link under the pointer, by
+  its runs' order; -1 and `""` for none). `on_drag_start:`, `on_drag:` and `on_drag_end:` are the
+  press, the move and the release. `pick:` on a click writes `<pick>.x`, `<pick>.y`,
+  `<pick>.index` and `<pick>.href`, then the shape's name (`""` off every shape) to `<pick>`,
+  then queues `on:`; without `pick:`, `on:` never runs. `pointer:` keeps `<pointer>` (the shape),
+  `.x`, `.y` and `.index` while the pointer is over it, written only when they change, and
+  empties them when it leaves. Its `tooltip:` fills in `{shape}`, `{cx}`, `{cy}` and `{tip}`;
+  without one, the hovered shape's `tip` (else its group's, else a link's tooltip) is the
+  tooltip. Its `context_menu:` opens with `on` `canvas`, and `shape`, `cx` and `cy` where it was
+  opened.
+- `status:` names a key kept `loading`, `ready` or `failed` for its pictures, with the reason
+  at `<key>.error`.
+- **Limits.** 4096 shapes, 16384 points or path commands a shape, 262144 vertices after
+  flattening, 1024 bytes a text and 4096 runs, 16384 instances a batch, 64 pictures, numbers
+  finite and at most 10⁹ in size; past one, the rest is left out, and the reader warns once.
+- No `bind:` warns, and the widget draws a line saying so. A `fit:`, `terminal:`, `size:`,
+  `fill:` or `view:` not known warns, and the default applies. A leaf that does not parse warns
+  once and takes its default; a geometry leaf that does not parse leaves its shape out.
+- `terminal:` is `picture` (the default) or `text`. Without a canvas of its own, the backend
+  draws its text form: the label, `canvas WxH, N shapes`, then a line per shape with a `tip` or a
+  `text`, at most 32, then `... and N more`; with a handler, `pick:` or `pointer:`, each line is a
+  button that picks its shape.
+
+**Guide:** §5.33.
+
 #### `table:`
 
 **Schema:** `$defs/w_table`.
@@ -3556,7 +3655,8 @@ FTXUI.
   gives. A backend without a type's own form gets a form made of the widgets it has: a radio as a
   combo, a tab bar as a row of radio buttons, a list as radio buttons and two buttons, a settings
   editor as a flat list of fields, a transfer-function editor of sliders, pickers and buttons, a
-  message field as a text field.
+  message field as a text field, a canvas as a picture where the backend shows pictures, else as
+  its text form.
 - Keep every widget's state behaviour the same: what it reads, seeds and writes, when it commits,
   and which handlers it queues. A form made of other widgets writes what the type's own would.
 - Not substitute one widget for another on its own. A document that needs something only some

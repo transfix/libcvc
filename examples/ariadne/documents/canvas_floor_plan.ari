@@ -1,0 +1,72 @@
+# canvas_floor_plan.ari — a floor plan drawn on a canvas (docs/ARIADNE.md §5.33), its furniture
+# dragged with the pointer.
+#
+# The plan is state: each shape is a child of plan.shapes, its fields its leaves. Each piece of
+# furniture is a group drawn about its own origin, placed by its `translate` and hit as a whole
+# (`hit: whole`), so writing the pointer's point there drags the piece with its centre under the
+# pointer. The floor, the door and the room's name have `hit: none`: a press on them names no
+# shape, and dragging them moves nothing.
+#
+#   arigl run examples/ariadne/documents/canvas_floor_plan.ari
+#   ari run examples/ariadne/documents/canvas_floor_plan.ari    (the text form until CV3)
+
+meta:
+  name: Floor plan
+  min_libcvc: 4.0.21
+
+requires:
+  - canvas
+
+state:
+  plan:
+    selected: ""
+    shapes:
+      floor: { kind: rect, x: 0, y: 0, w: 16, h: 10, fill: "#1d2430", stroke: "#56627a",
+               width: 0.08, hit: none, z: -10 }
+      wall: { kind: line, x1: 9, y1: 0, x2: 9, y2: 6.5, stroke: "#56627a", width: 0.15,
+              cap: round, hit: none, z: -9 }
+      door: { kind: path, d: "M 9 6.5 A 1.5 1.5 0 0 1 10.5 8", stroke: "#8a96ad", width: 0.05,
+              dash: "0.2, 0.15", fill: none, hit: none, z: -9 }
+      room: { kind: text, x: 0.4, y: 0.4, text: Living room, size: 14, fill: "#8a96ad",
+              hit: none, z: -8 }
+      kitchen: { kind: text, x: 9.4, y: 0.4, text: Kitchen, size: 14, fill: "#8a96ad",
+                 hit: none, z: -8 }
+      sofa: { kind: group, translate: "3, 7.5", hit: whole, tip: "Sofa — drag it" }
+      sofa_seat: { kind: rect, parent: sofa, x: -2, y: -0.6, w: 4, h: 1.2, r: 0.2,
+                   fill: "#4f7cac" }
+      sofa_back: { kind: rect, parent: sofa, x: -2, y: 0.3, w: 4, h: 0.4, r: 0.1,
+                   fill: "#3d6390" }
+      table: { kind: group, translate: "4, 3.5", hit: whole, tip: "Table — drag it" }
+      table_top: { kind: ellipse, parent: table, cx: 0, cy: 0, rx: 1.4, ry: 0.9,
+                   fill: "#b08850", stroke: "#7d5f37", width: 0.06 }
+      stove: { kind: group, translate: "12.5, 1.5", hit: whole, tip: "Stove — drag it" }
+      stove_body: { kind: rect, parent: stove, x: -0.8, y: -0.6, w: 1.6, h: 1.2,
+                    fill: "#c9ccd1" }
+      stove_rings: { kind: path, parent: stove,
+                     d: "M -0.35 0 a 0.25 0.25 0 1 0 0.001 0 M 0.35 0 a 0.25 0.25 0 1 0 0.001 0",
+                     stroke: "#33373d", width: 0.06, fill: none }
+
+windows:
+  - window: Floor plan
+    size: [520, 420]
+    children:
+      - canvas: Plan
+        id: plan
+        bind: plan                  # the display list: plan.shapes.<name>.*
+        size: [480, 300]            # px
+        view: [0, 0, 16, 10]        # its own units: x, y, width, height (metres, here)
+        background: { color: "#11151c" }
+        pick: plan.selected         # a click writes the shape's name here
+        pointer: plan.hover         # the shape and point under the pointer, while over it
+        on_drag: |
+          (if (!= (get-attr event "shape") "")
+            (state-set (str-concat "plan.shapes." (get-attr event "shape") ".translate")
+                       (str-concat (get-attr event "cx") "," (get-attr event "cy"))))
+      - text: ""
+        bind: (string.join (list "Selected:" (if (= (state-get "plan.selected") "") "nothing"
+                                                (state-get "plan.selected"))) " ")
+      - text: ""
+        bind: (if (= (state-get "plan.hover") "") ""
+                (string.join (list "Under the pointer:" (state-get "plan.hover") "at"
+                                   (string.join (list (state-get "plan.hover.x")
+                                                      (state-get "plan.hover.y")) ", ")) " "))

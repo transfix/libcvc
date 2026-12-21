@@ -765,6 +765,37 @@ recording backend as `ariadne_heatmap_test.cpp` uses:
    past the caps is drawn up to them and the application keeps running; a list animated by one
    group `translate` a frame stays inside the gate's 2000 a frame.
 
+*As built (CV2, 2026-12-20).* The widget's options are `CanvasOptions` on the `Widget`; the
+backend gets a `CanvasSpec` and returns a `CanvasEvent`, whose default (`Backend::canvas`) is the
+text form, and `Backend::measure_text`, `canvas_text_size` and `text_rgb` give the builder the
+backend's text. `canvas_emit.cpp` keeps a `CanvasCache` an instance (its `id:`, else the walk's
+place), swept after 300 frames as the heatmap's: the names are read again on a write under
+`<bind>.shapes`, a shape only when a leaf of its own was written (or it follows a link: every
+frame), and the geometry is built again only when the list moved, the scale went past 2 either
+way, or the text style changed; a frame with none of these hands the backend the last geometry.
+The handlers' `event` carries what 3.7 lists, `parents` as a list, through `enqueue_fields` plus
+values, which an out-of-process handler gets across the pipe as it gets a table's row. A canvas
+takes its own `on_drag*:` (the generic ones are not also fired) and its tooltip; it takes
+`background:` (behind the shapes) and `context_menu:`, whose event is `on: canvas` with `shape`,
+`cx` and `cy` where it opened. `pick:` writes `.x`, `.y`, `.index` and `.href`, then the name;
+`pointer:` writes `.x`, `.y` and `.index`, then the name. A click on a text-form line picks its
+shape (at the box's middle in its units) and is not a hover. The schema's `view:` list is four
+numbers (its validator has no `prefixItems`); the loader checks that w and h are above 0.
+
+13.6 is in the Runtime. Before a drain's ticks, `ariadne.frame.index`, `.time` and `.dt` are
+written in the scope of the document and of each mount with an `on_tick:`; the first ticking
+frame is index 1 with time and dt 0, a document with no tick gets no clock, and a scope whose
+subtree was deleted gets nothing (the clock does not make it again).
+`ariadne.input.keys` is a JSON list text (`["Left","Space"]`) a program reads with `json-parse`,
+written in the same scopes when it changes, from `post_input`'s key-downs (not a repeat, not a
+key the host's UI took) and key-ups, at most 64. `Runtime::post_focus_lost()` lets every key go;
+no host calls it yet (arigl's `SdlInput` reports no window focus, the terminals see none), so a
+key released in another window stays held there until it is pressed and released again.
+
+Tests: `ariadne_canvas_test.cpp` (the widget, the loader, the text form, two apps on two threads,
+a `repeat:`, a mounted fragment, the context menu, and the clock and keys) and
+`ariadne_sandbox_canvas_test.cpp` (8), which builds only with sandbox processes.
+
 **CV3, terminals.** FTXUI and tvision draw the core's picture (section 6), its texts as cells, and
 map presses from cells. `ari.html` gets it with FTXUI. Tests: FTXUI's `render_to_string` with ANSI
 colours for a small canvas (a rectangle, a circle, a line and a text) against expected text, as
