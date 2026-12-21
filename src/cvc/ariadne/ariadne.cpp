@@ -15925,9 +15925,11 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     bind_own_intrinsics(ac.env, ac.ictx, group);
     install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
     // ARIADNE_STDIO.md 5.10 (IO-9a) proc-run, where the host turned programs on: the outermost
-    // document's own programs only (`held` is null for them: no mount's), and only a local one's.
-    // A mount gets it from its parent's proc.run grant (a later part of IO-9a).
-    if (!ac.held && scope_principal(app, prefix).local())
+    // document's own programs only (`held` is null for them: no mount's), and only a local one's,
+    // its own scope's principal checked too, so a sandboxed scope never has it (SH17's calls from
+    // a sandbox child run in such a context). A mount gets it from its parent's proc.run grant (a
+    // later part of IO-9a).
+    if (!ac.held && scope_principal(app, prefix).local() && scope_principal(app, ac.scope).local())
       bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };

@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cvc/ariadne/grants.h>      // policy_origin
 #include <cvc/ariadne/mount_scene.h> // MountScene: a mount's datasets and scene
+#include <cvc/ariadne/proc_host.h>   // is_proc_verb: never granted by name (ARIADNE_STDIO.md 5.10)
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/uri.h> // parse_uri, resolve_file_path
 #include <cvc/core/app.h>
@@ -184,6 +185,10 @@ bool sandbox_verb_allowed(const ScopePrincipal &who, std::string_view name) {
   if (who.local() || sandbox_safe_verb(name))
     return true;
   const std::string_view plain = plain_form(name);
+  // ARIADNE_STDIO.md 5.10: a grant by name alone (a shell entry's verbs:, a bare answer) never
+  // lets a sandboxed document run programs. Its user's grant of lines comes with IO-9c.
+  if (is_proc_verb(std::string(plain)))
+    return false;
   return std::find(who.host_verbs.begin(), who.host_verbs.end(), plain) != who.host_verbs.end();
 }
 
