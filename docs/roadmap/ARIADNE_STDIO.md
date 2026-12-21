@@ -79,7 +79,7 @@ The questions, then:
 - **Descriptors in general** (files, sockets) come later. They will be capability handles bound to
   the same verbs, never fd numbers.
 - **Two security gaps found while surveying** (section 2.11, F1 and F2). Both are worth fixing
-  before any of this, as phase IO-0 (in review: transfix/libcvc#1987, #1988):
+  before any of this, as phase IO-0 (merged 2026-12-21: transfix/libcvc#1987, #1988):
   - Any document's `print` writes raw control characters to the user's terminal, under `ari`'s
     full-screen UI too, and a sandboxed remote document can do it.
   - A read-only channel grant is not enforced.
@@ -1478,9 +1478,14 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
 
   Of IO-9a's 11-15, his IO-P answers added 4-5: the patterns and their fuzzer, the limit flags,
   `--proc-allow-any`, and arisrv.
-- **IO-0 is in review** (transfix/libcvc#1987, #1988).
-- **IO-9a is ready to schedule after IO-0.** Nothing about it is open, and it starts only on
-  Joe's go.
+- **IO-0 merged 2026-12-21** (transfix/libcvc#1987, #1988).
+- **IO-9a is in review** (Joe's go, 2026-12-20), in four PRs that stack in this order:
+  - #2050: the spawn helper and the host's lines;
+  - #2053: the `proc-run` verb, its `--proc-*` flags and the hosts;
+  - #2057: a local mount's `proc.run` grant;
+  - #2060: arisrv's warnings, its `programs=` field and log lines, and a client's
+    refusal.
+  - A downstream relay probe gains the same client cases; that is tracked elsewhere.
   - It touches no channel code.
   - On 2026-12-19 no open PR edited `cvc/core/process.*`, `sandbox.cpp` or `grants.*`.
     `host_cli.*` is in #1939, and `sandbox_programs.cpp` (IO-9c's) is in #1959.
@@ -1498,7 +1503,8 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
     PRs today. Check again when starting.
   - IO-9a copies SH17a's launcher instead of editing `sandbox_process.cpp`, which six open PRs
     edit (5.10). It does edit `sandbox.cpp`'s `sandbox_verb_allowed`: the `proc-*` verbs pass
-    only for a principal holding `proc.run` lines. No open PR touched that file on 2026-12-19.
+    for no principal but a local one (#2053), and IO-9c lets through one holding `proc.run`
+    lines. No open PR touched that file on 2026-12-19.
 - **state-exec-lang.**
   - T1-4b (#1956) changes `loader.cpp`, the `.ari` schema and `ARIADNE_SPEC.md` §8; T1-5a (#1962)
     changes `printer.*`.
