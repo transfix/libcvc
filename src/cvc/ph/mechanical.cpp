@@ -728,6 +728,7 @@ floating_spec go2_body_spec(const go2_body_options &o) {
       l.links.push_back({b.mass, b.com, b.quat, b.diag});
     l.armature.assign(3, o.armature);
     l.damping.assign(3, o.damping);
+    l.radius = o.foot_radius;
     s.limbs.push_back(std::move(l));
   }
   s.gravity = o.gravity;
@@ -749,6 +750,101 @@ int attach_contact(composite &s, int block, int port, double stiffness, double d
   s.connect(block, port, c, 0, -1.0);
   s.connect_damper(block, port, damping, c);
   return c;
+}
+
+soft_contact_law::soft_contact_law(soft_contact_spec s) : s_(s) {
+  if (!(s_.stiffness > 0) || !std::isfinite(s_.stiffness) || !std::isfinite(s_.offset))
+    bad("a soft contact needs a stiffness > 0 and a finite offset");
+  if (!(s_.dmin > 0) || !(s_.dmax >= s_.dmin) || !(s_.dmax <= 1) || !(s_.width > 0) ||
+      !(s_.midpoint > 0) || !(s_.midpoint < 1) || !(s_.power >= 1))
+    bad("a soft contact needs 0 < dmin <= dmax <= 1, width > 0, 0 < midpoint < 1, power >= 1");
+}
+
+double soft_contact_law::impedance(double r) const {
+  // MuJoCo's mju_impedance-like curve: x = |r| / width, y rising from 0 to 1 by two power pieces
+  // meeting at the midpoint, d = dmin + y (dmax - dmin).
+  const double x = std::min(std::fabs(r) / s_.width, 1.0), m = s_.midpoint, p = s_.power;
+  const double y = x <= m ? std::pow(x, p) / std::pow(m, p - 1)
+                          : 1 - std::pow(1 - x, p) / std::pow(1 - m, p - 1);
+  return std::min(std::max(s_.dmin + y * (s_.dmax - s_.dmin), 1e-4), 0.9999);
+}
+
+double soft_contact_law::gate(const double *x) const {
+  const double r = x[0] - s_.offset;
+  if (!(r > 0))
+    return 0.0;
+  const double d = impedance(r);
+  return d / (1 - d);
+}
+
+double soft_contact_law::force(double s) const {
+  const double r = s - s_.offset;
+  return r > 0 ? s_.stiffness * r * gate(&s) : 0.0;
+}
+
+double soft_contact_law::energy(const double *x) const {
+  // The integral of f from the offset, piece by piece, by 8-point Gauss-Legendre: below the
+  // midpoint in r, then above it in u = 1 / (1 - r / width), where the impedance's approach to
+  // its cap (f ~ 1 / (1 - r / width)^power) is smooth, then exactly where d is held constant (past
+  // the cap, or past the width).
+  const double r = x[0] - s_.offset;
+  if (!(r > 0))
+    return 0.0;
+  static constexpr double t[4] = {0.1834346424956498, 0.5255324099163290, 0.7966664774136267,
+                                  0.9602898564975363};
+  static constexpr double w[4] = {0.3626837833783620, 0.3137066458778873, 0.2223810344533745,
+                                  0.1012285362903763};
+  // The integral of g over [a, b] in n equal parts.
+  auto gauss = [&](double a, double b, int n, const auto &g) {
+    double sum = 0;
+    const double hw = 0.5 * (b - a) / n;
+    for (int k = 0; k < n; ++k) {
+      const double c = a + (2 * k + 1) * hw;
+      for (int i = 0; i < 4; ++i)
+        sum += w[i] * (g(c - hw * t[i]) + g(c + hw * t[i]));
+    }
+    return hw * sum;
+  };
+  const double W = s_.width, m = s_.midpoint * W;
+  auto f = [&](double rr) { return force(rr + s_.offset); };
+  // Where d stops rising: at the width, or sooner where it reaches MuJoCo's 0.9999.
+  double held = W;
+  if (s_.dmin + (s_.dmax - s_.dmin) > 0.9999) {
+    const double yc = (0.9999 - s_.dmin) / (s_.dmax - s_.dmin);
+    held = W * (1 - std::pow((1 - yc) * std::pow(1 - s_.midpoint, s_.power - 1), 1 / s_.power));
+  }
+  double H = gauss(0.0, std::min(r, m), 4, f);
+  if (r > m) {
+    const double top = std::min(r, held);
+    H += gauss(1 / (1 - m / W), 1 / (1 - top / W), 8, [&](double u) {
+      return f(W * (1 - 1 / u)) * W / (u * u); // dr = W du / u^2
+    });
+  }
+  if (r > held) // f = k r g, g constant
+    H += 0.5 * s_.stiffness * gate(x) * (r * r - held * held);
+  return H;
+}
+
+int attach_foot(composite &s, int block, int first_port, const foot_contact_options &o,
+                std::string name) {
+  const int c = s.add_block(std::make_shared<soft_contact_law>(o.contact), std::move(name));
+  s.connect(block, first_port + 2, c, 0, -1.0);
+  s.connect_damper(block, first_port + 2, o.damping, c);
+  s.connect_damper(block, first_port, o.friction, c);
+  s.connect_damper(block, first_port + 1, o.friction, c);
+  return c;
+}
+
+foot_contact_options go2_foot_contact() {
+  foot_contact_options o;
+  o.contact.stiffness = 4216.0;
+  o.contact.offset = 0.002;
+  o.contact.dmin = 0.015;
+  o.contact.dmax = 1.0;
+  o.contact.width = 0.022;
+  o.damping = 0.04 * o.contact.stiffness;
+  o.friction = 10.0 * o.damping;
+  return o;
 }
 
 } // namespace ph

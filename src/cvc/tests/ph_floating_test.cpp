@@ -62,8 +62,12 @@ double rel(double a, double b) { return std::fabs(a - b) / (1.0 + std::fabs(b));
 // ── the law ─────────────────────────────────────────────────────────────────────────────────────
 
 TEST(PhFloating, TheGo2sBodyAndLegs) {
-  // go2.xml's masses; the feet and the legs' inertia where the fixed legs (Phase 5) have them.
-  const auto L = go2_body_law();
+  // go2.xml's masses; the feet (their centres) and the legs' inertia where the fixed legs (Phase
+  // 5) have them; the feet's ports 0.022 m below the centres.
+  go2_body_options centres;
+  centres.foot_radius = 0;
+  const auto L = go2_body_law(centres);
+  const auto F = go2_body_law();
   EXPECT_EQ(L->joints(), 12);
   EXPECT_EQ(L->dofs(), 18);
   EXPECT_EQ(L->state_dim(), 37);
@@ -84,9 +88,10 @@ TEST(PhFloating, TheGo2sBodyAndLegs) {
       const go2_leg leg = static_cast<go2_leg>(l);
       double r[3];
       go2_foot(leg).eval(&qpos[7 + 3 * l], r);
-      const auto p = L->point(x.data(), l);
+      const auto p = L->point(x.data(), l), b = F->point(x.data(), l);
       for (int c = 0; c < 3; ++c)
-        worst_foot = std::max(worst_foot, std::fabs(p[c] - r[c]));
+        worst_foot = std::max(worst_foot, std::fabs(p[c] - r[c]) +
+                                              std::fabs(b[c] - (r[c] - (c == 2 ? 0.022 : 0.0))));
       const vecd d = go2_leg_inertia(leg, {qpos[7 + 3 * l], qpos[8 + 3 * l], qpos[9 + 3 * l]});
       for (int j = 0; j < 3; ++j)
         worst_m = std::max(worst_m, rel(M[(6 + 3 * l + j) * 18 + 6 + 3 * l + j], d[j]));
@@ -153,22 +158,55 @@ TEST(PhFloating, StructureIsSkewAndThePowerBalances) {
 }
 
 TEST(PhFloating, PortsAreTheFeetsVelocities) {
-  // Eq. 49 on the floating base: a foot port's output is the foot's world velocity (which moves
-  // with the body as well as the leg), and a force input at a foot uses the same columns.
-  const auto L = go2_body_law();
-  const int N = L->state_dim(), P = L->port_dim(), K = L->input_dim();
-  composite s;
-  s.add_block(L, "go2");
+  // Eq. 49 on the floating base: a foot port's output is the velocity of the foot's point (which
+  // moves with the body as well as the leg), and a force input at a foot uses the same columns.
+  // With the foot's sphere, the point is the calf's material point now at its bottom: the same
+  // velocity as a limb whose end point is that point, fixed in the calf.
+  const auto F = go2_body_law();
   rng g(9);
   double worst = 0, same = 0;
+  auto rot = [](int axis, double t) { // about x (0) or y (1), row-major
+    const double c = std::cos(t), s = std::sin(t);
+    return axis == 0 ? std::array<double, 9>{1, 0, 0, 0, c, -s, 0, s, c}
+                     : std::array<double, 9>{c, 0, s, 0, 1, 0, -s, 0, c};
+  };
+  auto mul = [](const std::array<double, 9> &A, const std::array<double, 9> &B) {
+    std::array<double, 9> C{};
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        for (int k = 0; k < 3; ++k)
+          C[i * 3 + j] += A[i * 3 + k] * B[k * 3 + j];
+    return C;
+  };
   for (int k = 0; k < 5; ++k) {
-    const vecd x = random_state(*L, g);
-    vecd y(P), f(N), B(size_t(N) * P), G(size_t(N) * K);
-    s.outputs(x.data(), y.data());
-    const vecd none(K, 0.0);
-    s.field(x.data(), none.data(), f.data());
-    L->port_map(x.data(), B.data());
-    L->input_map(x.data(), G.data());
+    const vecd x = random_state(*F, g);
+    const int N = F->state_dim(), P = F->port_dim(), K = F->input_dim();
+    vecd y(P), B(size_t(N) * P), G(size_t(N) * K);
+    composite sf;
+    sf.add_block(F, "go2");
+    sf.outputs(x.data(), y.data());
+    F->port_map(x.data(), B.data());
+    F->input_map(x.data(), G.data());
+    // The material points: each foot's bottom in its calf's frame, R_calf^T R^T (0, 0, -r).
+    const double *q = x.data() + 3;
+    const double w = q[0], a = q[1], b = q[2], c = q[3], n = w * w + a * a + b * b + c * c;
+    const std::array<double, 3> down{-0.022 * 2 * (a * c - w * b) / n,
+                                     -0.022 * 2 * (b * c + w * a) / n,
+                                     -0.022 * (w * w - a * a - b * b + c * c) / n};
+    floating_spec fixed = go2_body_spec();
+    for (int l = 0; l < 4; ++l) {
+      const double *ql = x.data() + floating_law::angles + 3 * l;
+      const auto Rl = mul(mul(rot(0, ql[0]), rot(1, ql[1])), rot(1, ql[2]));
+      limb_spec &lm = fixed.limbs[l];
+      lm.radius = 0;
+      for (int i = 0; i < 3; ++i)
+        lm.chain.point[i] += Rl[0 + i] * down[0] + Rl[3 + i] * down[1] + Rl[6 + i] * down[2];
+    }
+    const floating_law M(fixed);
+    vecd f(N);
+    composite sm;
+    sm.add_block(std::make_shared<floating_law>(fixed), "go2");
+    sm.field(x.data(), vecd(K, 0.0).data(), f.data());
     const double h = 1e-6;
     vecd xp = x, xm = x;
     for (int i = 0; i < N; ++i) {
@@ -176,12 +214,14 @@ TEST(PhFloating, PortsAreTheFeetsVelocities) {
       xm[i] -= h * f[i];
     }
     for (int l = 0; l < 4; ++l) {
-      const auto a = L->point(xp.data(), l), b = L->point(xm.data(), l);
+      const auto here = F->point(x.data(), l), there = M.point(x.data(), l);
+      const auto pa = M.point(xp.data(), l), pb = M.point(xm.data(), l);
       for (int c = 0; c < 3; ++c) {
-        worst = std::max(worst, std::fabs(y[3 * l + c] - (a[c] - b[c]) / (2 * h)));
+        EXPECT_NEAR(here[c], there[c], 1e-15);
+        worst = std::max(worst, std::fabs(y[3 * l + c] - (pa[c] - pb[c]) / (2 * h)));
         for (int r = 0; r < N; ++r)
           same = std::max(same, std::fabs(B[size_t(r) * P + 3 * l + c] -
-                                          G[size_t(r) * K + L->point_inputs() + 3 * l + c]));
+                                          G[size_t(r) * K + F->point_inputs() + 3 * l + c]));
       }
     }
   }

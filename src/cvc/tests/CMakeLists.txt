@@ -320,6 +320,7 @@ else()
 endif()
 add_executable(ph_mech_test ph_mech_test.cpp)
 add_executable(ph_floating_test ph_floating_test.cpp)
+add_executable(ph_go2_push_test ph_go2_push_test.cpp)
 add_executable(ph_convoy_test ph_convoy_test.cpp)
 add_executable(ph_se2_test ph_se2_test.cpp)
 add_executable(ph_se2_train_test ph_se2_train_test.cpp)
@@ -394,6 +395,8 @@ target_compile_definitions(ariadne_scene_world_test
 target_compile_definitions(ph_mech_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # ph_floating_test checks the floating Go2 against MuJoCo's free-joint Go2 when it has it.
 target_compile_definitions(ph_floating_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# ph_go2_push_test runs the Go2 push study on MuJoCo's Go2 when it has it.
+target_compile_definitions(ph_go2_push_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 add_executable(geometry_height_field_test geometry_height_field_test.cpp)
 add_executable(world_geometry_test world_geometry_test.cpp)
 add_executable(nav_world_planes_test nav_world_planes_test.cpp)
@@ -713,6 +716,7 @@ set(TEST_TARGETS
   ph_train_test
   ph_mech_test
   ph_floating_test
+  ph_go2_push_test
   ph_convoy_test
   ph_se2_test
   ph_se2_train_test
@@ -3085,6 +3089,12 @@ target_link_libraries(ph_floating_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(ph_go2_push_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(ph_se2_test
   PRIVATE
@@ -3631,6 +3641,7 @@ target_compile_features(ph_query_test PRIVATE cxx_std_17)
 target_compile_features(ph_train_test PRIVATE cxx_std_17)
 target_compile_features(ph_mech_test PRIVATE cxx_std_17)
 target_compile_features(ph_floating_test PRIVATE cxx_std_17)
+target_compile_features(ph_go2_push_test PRIVATE cxx_std_17)
 target_compile_features(ph_convoy_test PRIVATE cxx_std_17)
 target_compile_features(ph_se2_test PRIVATE cxx_std_17)
 target_compile_features(ph_se2_train_test PRIVATE cxx_std_17)
@@ -4372,6 +4383,8 @@ cvc_discover_tests(ph_train_test PROPERTIES TIMEOUT 1200)
 cvc_discover_tests(ph_mech_test PROPERTIES TIMEOUT 1200)
 # The MuJoCo rollouts are RK4 at 50 us (a few seconds in Release).
 cvc_discover_tests(ph_floating_test PROPERTIES TIMEOUT 1200)
+# Two pushes, each 0.48 s of forecast at 0.5 ms (about 8 s in Release), and the standing Go2.
+cvc_discover_tests(ph_go2_push_test PROPERTIES TIMEOUT 1200)
 # The convoy's two full runs (the composite against the formation; the follow laws on a step and
 # a stop) take ~95 s each in a Debug build, and a PR's Debug ctest gives a test without a TIMEOUT
 # of its own 300 s (ci.yml), which a busy runner misses: both timed out on #1288's run on

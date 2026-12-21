@@ -135,6 +135,20 @@ to the same bits as one without. `wind_force()` and `wind_torque()` give the las
 - `energy` returns MuJoCo's own energies of the current state (`mjENBL_ENERGY`): potential
   (gravity and springs) and kinetic.
 
+**The state as a model sees it.** For checking a model of the robot against MuJoCo (cvc::ph's
+floating base, `docs/PH_COMPOSE.md`, "Floating base"):
+
+- `set_state(qpos, qvel)` puts a state in, the commands and pushes kept, and begins the books again
+  there;
+- `accelerations()` is MuJoCo's `qacc` at the current state and commands (`mj_forward`, nothing
+  steps), and `accelerations(false)` its `qacc_smooth`, the bodies and joints alone (no contacts,
+  limits or dry friction);
+- `mass_matrix()` is the joint-space inertia (`mj_fullM`, nv x nv) in MuJoCo's coordinates;
+- `constraint_forces()` is the last step's `qfrc_constraint`: what contacts, limits and dry
+  friction applied, as a generalized force;
+- the options' `integrator` picks MuJoCo's (`euler`, `rk4`, `implicit`, `implicitfast`; empty
+  keeps the model's).
+
 **Books.** `books()` adds up the work each kind of force did since the robot was built. A step
 of h adds `h f . (v0 + v1) / 2`: the force that acted, against the mean of the step's start and
 end velocities. The kinds are:

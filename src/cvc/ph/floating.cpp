@@ -286,30 +286,19 @@ struct floating_eval {
   m3<double> R;
 };
 
-// The body's own inertia and every link's rotational inertia about its centre (in its joint's
-// frame), the masses and moments, fixed by the spec.
-struct floating_constants {
-  m6<double> I0{};
-  std::vector<m3<double>> Ic;
-};
-
-floating_constants constants_of(const floating_spec &s) {
-  floating_constants c;
-  c.I0 = spatial<double>(s.body.mass, lift<double>(s.body.com), inertia_of(s.body));
-  for (const limb_spec &l : s.limbs)
-    for (const rigid_inertial &b : l.links)
-      c.Ic.push_back(inertia_of(b));
-  return c;
-}
+// What evaluate() computes besides the frames: M, then its factor and v = M^-1 mu.
+enum need { frames_only, with_mass, with_velocity };
 
 floating_eval evaluate(const floating_spec &s, const std::vector<int> &first, int nj,
-                       const double *x, bool solve) {
-  const floating_constants k = constants_of(s);
+                       const m6<double> &I0, const std::vector<m3<double>> &Ic, const double *x,
+                       need what) {
   floating_eval ev;
-  ev.f = kinematics<double>(s, k.Ic, x + floating_law::angles);
-  assemble<double>(s, first, k.I0, ev.f, ev.M);
+  ev.f = kinematics<double>(s, Ic, x + floating_law::angles);
   ev.R = of_quat(x + floating_law::rotation);
-  if (solve) {
+  if (what == frames_only)
+    return ev;
+  assemble<double>(s, first, I0, ev.f, ev.M);
+  if (what == with_velocity) {
     const int nv = 6 + nj;
     ev.L = ev.M;
     cholesky(nv, ev.L);
@@ -357,11 +346,11 @@ floating_law::floating_law(floating_spec s) : s_(std::move(s)) {
     for (int c : L.chain.components)
       if (c < 0 || c > 2)
         bad(what + "has a port component outside 0..2");
+    if (!(L.radius >= 0) || !std::isfinite(L.radius))
+      bad(what + "needs a finite radius >= 0");
     for (const rigid_inertial &b : L.links)
       mass_ += b.mass;
     first_.push_back(nj_);
-    for (int i = 0; i < n; ++i)
-      limb_of_.push_back(static_cast<int>(l));
     nj_ += n;
     ports_ += static_cast<int>(L.chain.components.size());
   }
@@ -378,20 +367,25 @@ floating_law::floating_law(floating_spec s) : s_(std::move(s)) {
     general_in_ = inputs_;
     inputs_ += 6 + nj_;
   }
+  body_inertia_ = spatial<double>(s_.body.mass, lift<double>(s_.body.com), inertia_of(s_.body));
+  for (const limb_spec &l : s_.limbs)
+    for (const rigid_inertial &b : l.links)
+      link_inertia_.push_back(inertia_of(b));
 }
 
 void floating_law::mass_matrix(const double *x, double *M) const {
-  const floating_eval ev = evaluate(s_, first_, nj_, x, false);
+  const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_mass);
   std::copy(ev.M.begin(), ev.M.end(), M);
 }
 
 void floating_law::velocity(const double *x, double *v) const {
-  const floating_eval ev = evaluate(s_, first_, nj_, x, true);
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
   std::copy(ev.v.begin(), ev.v.end(), v);
 }
 
 void floating_law::set_velocity(double *x, const double *v) const {
-  const floating_eval ev = evaluate(s_, first_, nj_, x, false);
+  const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_mass);
   const int nv = dofs();
   for (int i = 0; i < nv; ++i) {
     double m = 0;
@@ -402,7 +396,8 @@ void floating_law::set_velocity(double *x, const double *v) const {
 }
 
 double floating_law::kinetic(const double *x) const {
-  const floating_eval ev = evaluate(s_, first_, nj_, x, true);
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
   double t = 0;
   for (int i = 0; i < dofs(); ++i)
     t += x[momenta() + i] * ev.v[i];
@@ -410,8 +405,7 @@ double floating_law::kinetic(const double *x) const {
 }
 
 double floating_law::potential(const double *x) const {
-  const floating_constants k = constants_of(s_);
-  const frames<double> f = kinematics<double>(s_, k.Ic, x + angles);
+  const frames<double> f = kinematics<double>(s_, link_inertia_, x + angles);
   const m3<double> R = of_quat(x + rotation);
   v3<double> mc{s_.body.mass * s_.body.com[0], s_.body.mass * s_.body.com[1],
                 s_.body.mass * s_.body.com[2]};
@@ -522,7 +516,8 @@ void lossless_field(int nj, const double *x, const m3<double> &R, const double *
 } // namespace
 
 void floating_law::effort(const double *x, double *e) const {
-  const floating_eval ev = evaluate(s_, first_, nj_, x, true);
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
   effort_of(s_, first_, nj_, mass_, x, ev, e);
 }
 
@@ -565,6 +560,13 @@ void floating_law::structure(const double *x, double *J, double *R) const {
 
 namespace {
 
+// Limb l's port point in body axes: its end point, less its radius along world z.
+v3<double> port_point(const floating_spec &s, const floating_eval &ev, size_t l) {
+  const double r = s.limbs[l].radius;
+  const v3<double> &e = ev.f.end[l];
+  return {e[0] - r * ev.R[6], e[1] - r * ev.R[7], e[2] - r * ev.R[8]}; // R^T e_z = row 2 of R
+}
+
 // A force f (world) at the point p (body axes) on the links of one limb (joints [a, a + n)) as a
 // generalized force in the momentum rows: (R^T f, p x R^T f, w_j x (p - p_j) . R^T f).
 void point_column(const floating_eval &ev, int nj, int a, int n, const v3<double> &p,
@@ -587,13 +589,13 @@ void point_column(const floating_eval &ev, int nj, int a, int n, const v3<double
 void floating_law::port_map(const double *x, double *B) const {
   const int N = state_dim();
   std::fill(B, B + size_t(N) * ports_, 0.0);
-  const floating_eval ev = evaluate(s_, first_, nj_, x, false);
+  const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, frames_only);
   int col = 0;
   for (size_t l = 0; l < s_.limbs.size(); ++l)
     for (int c : s_.limbs[l].chain.components) {
       const v3<double> fb{ev.R[c * 3], ev.R[c * 3 + 1], ev.R[c * 3 + 2]}; // R^T e_c
-      point_column(ev, nj_, first_[l], s_.limbs[l].chain.joints(), ev.f.end[l], fb, col++, ports_,
-                   B);
+      point_column(ev, nj_, first_[l], s_.limbs[l].chain.joints(), port_point(s_, ev, l), fb, col++,
+                   ports_, B);
     }
 }
 
@@ -604,7 +606,7 @@ void floating_law::input_map(const double *x, double *G) const {
     G[size_t(m + 6 + j) * K + j] = 1.0;
   if (wrench_in_ < 0 && point_in_ < 0 && general_in_ < 0)
     return;
-  const floating_eval ev = evaluate(s_, first_, nj_, x, false);
+  const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, frames_only);
   if (wrench_in_ >= 0)
     for (int k = 0; k < 3; ++k) {
       const v3<double> fb{ev.R[k * 3], ev.R[k * 3 + 1], ev.R[k * 3 + 2]};
@@ -619,7 +621,7 @@ void floating_law::input_map(const double *x, double *G) const {
     for (size_t l = 0; l < s_.limbs.size(); ++l)
       for (int k = 0; k < 3; ++k) {
         const v3<double> fb{ev.R[k * 3], ev.R[k * 3 + 1], ev.R[k * 3 + 2]};
-        point_column(ev, nj_, first_[l], s_.limbs[l].chain.joints(), ev.f.end[l], fb,
+        point_column(ev, nj_, first_[l], s_.limbs[l].chain.joints(), port_point(s_, ev, l), fb,
                      point_in_ + 3 * static_cast<int>(l) + k, K, G);
       }
   if (general_in_ >= 0) {
@@ -640,7 +642,8 @@ void floating_law::damp(double tau, double *x) const {
     return;
   // (M + c D) v+ = mu - c D v, mu+ = M v+ (c = tau / 2, q frozen): the trapezoid step of
   // dmu/dt = -D M^-1 mu.
-  const floating_eval ev = evaluate(s_, first_, nj_, x, true);
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
   const int nv = dofs();
   vecd D(nv, 0.0);
   for (size_t l = 0; l < s_.limbs.size(); ++l)
@@ -667,7 +670,8 @@ int floating_law::conserve(double tau, double *x, const solve_opts &o) const {
   const int N = state_dim();
   vecd e(N), f(N), x1(N), x2(N), mid(N);
   auto field = [&](const double *at, double *out) {
-    const floating_eval ev = evaluate(s_, first_, nj_, at, true);
+    const floating_eval ev =
+        evaluate(s_, first_, nj_, body_inertia_, link_inertia_, at, with_velocity);
     effort_of(s_, first_, nj_, mass_, at, ev, e.data());
     lossless_field(nj_, at, ev.R, e.data(), out);
   };
@@ -695,7 +699,8 @@ int floating_law::conserve(double tau, double *x, const solve_opts &o) const {
 
 void floating_law::acceleration(const double *x, const double *u, double *a) const {
   const int N = state_dim(), nv = dofs(), m = momenta();
-  const floating_eval ev = evaluate(s_, first_, nj_, x, true);
+  const floating_eval ev =
+      evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, with_velocity);
   vecd e(N), f(N);
   effort_of(s_, first_, nj_, mass_, x, ev, e.data());
   lossless_field(nj_, x, ev.R, e.data(), f.data());
@@ -713,13 +718,12 @@ void floating_law::acceleration(const double *x, const double *u, double *a) con
         f[r] += G[size_t(r) * inputs_ + k] * u[k];
   }
   // dM/dt v, forward-mode along qdot.
-  const floating_constants k = constants_of(s_);
   std::vector<dual> qd(nj_);
   for (int j = 0; j < nj_; ++j)
     qd[j] = dual(x[angles + j], ev.v[6 + j]);
-  const frames<dual> fd = kinematics<dual>(s_, k.Ic, qd.data());
+  const frames<dual> fd = kinematics<dual>(s_, link_inertia_, qd.data());
   std::vector<dual> Md;
-  assemble<dual>(s_, first_, k.I0, fd, Md);
+  assemble<dual>(s_, first_, body_inertia_, fd, Md);
   for (int i = 0; i < nv; ++i) {
     double s = 0;
     for (int j = 0; j < nv; ++j)
@@ -730,13 +734,13 @@ void floating_law::acceleration(const double *x, const double *u, double *a) con
 }
 
 std::array<double, 3> floating_law::point(const double *x, int limb) const {
-  const floating_eval ev = evaluate(s_, first_, nj_, x, false);
-  const v3<double> p = mv(ev.R, ev.f.end.at(limb));
+  const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, frames_only);
+  const v3<double> p = mv(ev.R, port_point(s_, ev, static_cast<size_t>(limb)));
   return {x[0] + p[0], x[1] + p[1], x[2] + p[2]};
 }
 
 std::array<double, 3> floating_law::centre_of_mass(const double *x) const {
-  const floating_eval ev = evaluate(s_, first_, nj_, x, false);
+  const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, frames_only);
   v3<double> mc{s_.body.mass * s_.body.com[0], s_.body.mass * s_.body.com[1],
                 s_.body.mass * s_.body.com[2]};
   int j = 0;
@@ -751,7 +755,7 @@ std::array<double, 3> floating_law::centre_of_mass(const double *x) const {
 }
 
 std::vector<std::array<double, 3>> floating_law::joint_positions(const double *x) const {
-  const floating_eval ev = evaluate(s_, first_, nj_, x, false);
+  const floating_eval ev = evaluate(s_, first_, nj_, body_inertia_, link_inertia_, x, frames_only);
   std::vector<std::array<double, 3>> out;
   for (const v3<double> &o : ev.f.origin) {
     const v3<double> p = mv(ev.R, o);

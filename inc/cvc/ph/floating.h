@@ -44,7 +44,8 @@
 // the same motion as MuJoCo's free joint (ph_floating_test checks M(q), the accelerations and
 // rollouts against MuJoCo's own for the Go2).
 //
-// Ports: each limb's end point (its chain's `point`), the chain's components of it in world axes:
+// Ports: each limb's end point (its chain's `point`, or the lowest point of a foot of the limb's
+// radius about it), the chain's components of it in world axes:
 // force in, velocity out, collocated (B = [0; J_point^T], zero in the configuration rows, so
 // Algorithm 2's Cayley coupling and attach_contact work on it as on a fixed leg's foot).
 //
@@ -80,12 +81,17 @@ struct rigid_inertial {
 
 // A limb: a serial_chain of revolute joints on the body (its first offset is the mount in the body
 // frame; compose.h), each joint carrying one link whose inertial is in that joint's frame. Its end
-// point (chain.point, in the last joint's frame) is its port.
+// point (chain.point, in the last joint's frame) carries its port. With a radius, the end point is
+// a sphere's centre (a foot) and the port is the sphere's lowest point, `radius` below the centre
+// along world -z: the point of the last link that touches flat ground, whose velocity is the
+// centre's plus the link's spin crossed into it. A foot that rolls then moves its port only as far
+// as it slides, as a contact on that point should see it.
 struct limb_spec {
   std::string name;
   serial_chain chain;
   std::vector<rigid_inertial> links; // one per joint
   vecd armature, damping;            // one per joint (kg m^2, N m s / rad); empty: zeros
+  double radius = 0.0;               // m
 };
 
 struct floating_spec {
@@ -137,7 +143,8 @@ public:
   // dv/dt (dofs(), body axes for the body's part) under the block's own field and inputs u (no
   // ports): M^-1 (dmu/dt - dM/dt v), dM/dt exact (forward-mode).
   void acceleration(const double *x, const double *u, double *a) const;
-  // Limb l's end point (world) and the system's centre of mass (world).
+  // Limb l's port point (world: its end point, or its foot's lowest point) and the system's
+  // centre of mass (world).
   std::array<double, 3> point(const double *x, int limb) const;
   std::array<double, 3> centre_of_mass(const double *x) const;
   // The joint origins (world), one per joint: for drawing.
@@ -149,7 +156,10 @@ private:
   int wrench_in_ = -1, point_in_ = -1, general_in_ = -1;
   double mass_ = 0.0;
   std::vector<int> first_; // each limb's first joint
-  std::vector<int> limb_of_;
+  // The body's spatial inertia about its origin and each link's rotational inertia about its
+  // centre in its joint's frame (row-major), from the spec.
+  std::array<double, 36> body_inertia_{};
+  std::vector<std::array<double, 9>> link_inertia_;
 };
 
 // ── MuJoCo's free-joint coordinates ─────────────────────────────────────────────────────────────

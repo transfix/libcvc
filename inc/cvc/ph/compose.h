@@ -104,6 +104,10 @@ public:
 
   // LocalStep over dt in nsub substeps; returns the largest Picard count.
   int local_step(double dt, int nsub, const double *u, double *x, const solve_opts &o) const;
+
+  // How far a damper this block gates is engaged at x (composite::connect_damper): its coefficient
+  // is c gate(x). [x_0]_+ by default, a contact's compression (Hunt-Crossley damping).
+  virtual double gate(const double *x) const;
 };
 
 using law_ptr = std::shared_ptr<const block_law>;
@@ -296,7 +300,7 @@ struct power_terms {
 struct port_damper {
   int port = 0;  // the composite's port index
   double c = 0;  // >= 0
-  int gate = -1; // a block whose first coordinate s gates it (c [s]_+), or -1
+  int gate = -1; // a block that gates it (c times the block's gate(): c [s]_+ for a contact), or -1
 };
 
 class composite {
@@ -316,8 +320,9 @@ public:
   // the same port of blocks[b] by (C - C^T)/2, the skew part of the matrix given.
   void connect_skew(const std::vector<int> &blocks, int port, const vecd &C);
   // A damper on port a of block i, a resistive termination: u_hat_i[a] -= c(x) y_hat_i[a], which
-  // dissipates c(x) y_hat_i[a]^2. c(x) = c, or c [s]_+ when `gate` names a block whose first
-  // coordinate is s (a contact_law's compression: Hunt-Crossley damping, zero at touchdown).
+  // dissipates c(x) y_hat_i[a]^2. c(x) = c, or c times the gate's block_law::gate() when `gate`
+  // names a block: c [s]_+ for a contact_law of compression s (Hunt-Crossley damping, zero at
+  // touchdown).
   void connect_damper(int i, int a, double c, int gate = -1);
   const std::vector<port_damper> &dampers() const { return dampers_; }
 

@@ -1324,7 +1324,7 @@ jobs:
                    src/cvc/tests/physics_g1_walk_test.cpp \
                    src/cvc/tests/data/g1_rlgym_walk_trace.json \
                    src/cvc/ph inc/cvc/ph src/cvc/tests/ph_mech_test.cpp \
-                   src/cvc/tests/ph_floating_test.cpp \
+                   src/cvc/tests/ph_floating_test.cpp src/cvc/tests/ph_go2_push_test.cpp \
                    src/cvc-cli CMakeLists.txt src/cvc/CMakeLists.txt CMake \
                    bindings/pycvc/pycvc_mujoco.i bindings/pycvc/pycvc.i \
                    bindings/pycvc/test_pycvc_mujoco.py bindings/pycvc/CMakeLists.txt \
@@ -1374,7 +1374,7 @@ jobs:
           grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's MuJoCo"; exit 1; }
           cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
-            ph_floating_test \
+            ph_floating_test ph_go2_push_test \
             cvc-cli pycvc -j"$(nproc)"
 
       - name: Run the Go2's tests, cvc mujoco and the pycvc binding
@@ -1404,9 +1404,18 @@ jobs:
           if grep -q '^\[  SKIPPED \]' ph_floating_test.txt; then
             echo "::error::ph_floating_test's MuJoCo checks skipped in the lane that builds MuJoCo"; exit 1
           fi
+          # The Go2 push study (C-PHAST Fig. 6, native): MuJoCo the truth, the floating Go2 forecasts.
+          build-mj/bin/ph_go2_push_test 2>&1 | tee ph_go2_push_test.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          if grep -q '^\[  SKIPPED \]' ph_go2_push_test.txt; then
+            echo "::error::ph_go2_push_test skipped in the lane that builds MuJoCo"; exit 1
+          fi
           go2="$MJ_DEPS/share/mujoco-menagerie/unitree_go2/scene.xml"
           build-mj/bin/cvc mujoco info "$go2"
           build-mj/bin/cvc mujoco stand "$go2" --slope 10 --push 0,60,0 | tee stand.json
+          build-mj/bin/cvc ph go2-push "$go2" --pushes 1 --forecast 0.16 | tee go2_push.json
+          grep -q '"fell": false' go2_push.json \
+            || { echo "::error::cvc ph go2-push: the Go2 did not recover from a 1 m/s push"; exit 1; }
           grep -q '"recovered": true' stand.json \
             || { echo "::error::cvc mujoco stand: the Go2 did not recover from a 60 N push"; exit 1; }
           # -V: the test's own lines, which the checks below read, print on success too.
@@ -1428,6 +1437,7 @@ jobs:
             echo
             echo "### cvc::ph floating Go2"
             grep -E '^Go2 ' ph_floating_test.txt || true
+            grep -E '^(Go2|soft)' ph_go2_push_test.txt || true
             echo
             cat stand.json
             echo
