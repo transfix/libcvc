@@ -292,6 +292,64 @@ value_t builtin_mod(std::span<const value_t> args) {
 }
 
 // ---------------------------------------------------------------------------
+// Bits: ints as 64-bit two's complement (a key or a checksum computed byte by byte)
+// ---------------------------------------------------------------------------
+
+int64_t bit_operand(const value_t &v, const char *name) {
+  if (const auto *i = std::get_if<int64_t>(&v.v))
+    return *i;
+  throw dsl_error("TypeError", std::string(name) + ": expected an int, got " + v.type_name());
+}
+
+// bit-and, bit-or and bit-xor: two or more ints, folded from the left.
+template <typename Op> value_t bit_fold(std::span<const value_t> args, const char *name, Op op) {
+  expect_min(args, 2, name);
+  auto r = static_cast<uint64_t>(bit_operand(args[0], name));
+  for (std::size_t i = 1; i < args.size(); ++i)
+    r = op(r, static_cast<uint64_t>(bit_operand(args[i], name)));
+  return value_t{static_cast<int64_t>(r)};
+}
+
+value_t builtin_bit_and(std::span<const value_t> args) {
+  return bit_fold(args, "bit-and", [](uint64_t a, uint64_t b) { return a & b; });
+}
+
+value_t builtin_bit_or(std::span<const value_t> args) {
+  return bit_fold(args, "bit-or", [](uint64_t a, uint64_t b) { return a | b; });
+}
+
+value_t builtin_bit_xor(std::span<const value_t> args) {
+  return bit_fold(args, "bit-xor", [](uint64_t a, uint64_t b) { return a ^ b; });
+}
+
+value_t builtin_bit_not(std::span<const value_t> args) {
+  expect_exact(args, 1, "bit-not");
+  return value_t{~bit_operand(args[0], "bit-not")};
+}
+
+// The shift count: 0 to 63.
+int shift_count(const value_t &v, const char *name) {
+  const int64_t n = bit_operand(v, name);
+  if (n < 0 || n > 63)
+    throw dsl_error("ValueError",
+                    std::string(name) + ": a shift is 0 to 63, not " + std::to_string(n));
+  return static_cast<int>(n);
+}
+
+// (shift-left x n): x times 2^n, the bits past 64 dropped.
+value_t builtin_shift_left(std::span<const value_t> args) {
+  expect_exact(args, 2, "shift-left");
+  const auto x = static_cast<uint64_t>(bit_operand(args[0], "shift-left"));
+  return value_t{static_cast<int64_t>(x << shift_count(args[1], "shift-left"))};
+}
+
+// (shift-right x n): x divided by 2^n, rounded down (the sign kept: -1 stays -1).
+value_t builtin_shift_right(std::span<const value_t> args) {
+  expect_exact(args, 2, "shift-right");
+  return value_t{bit_operand(args[0], "shift-right") >> shift_count(args[1], "shift-right")};
+}
+
+// ---------------------------------------------------------------------------
 // Comparison
 // ---------------------------------------------------------------------------
 
@@ -1087,6 +1145,14 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "*", builtin_mul);
   register_fn(env, "/", builtin_div);
   register_fn(env, "%", builtin_mod);
+
+  // Bits
+  register_fn(env, "bit-and", builtin_bit_and);
+  register_fn(env, "bit-or", builtin_bit_or);
+  register_fn(env, "bit-xor", builtin_bit_xor);
+  register_fn(env, "bit-not", builtin_bit_not);
+  register_fn(env, "shift-left", builtin_shift_left);
+  register_fn(env, "shift-right", builtin_shift_right);
 
   // Comparison
   register_fn(env, "<", builtin_lt);

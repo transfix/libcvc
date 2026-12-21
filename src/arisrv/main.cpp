@@ -54,6 +54,7 @@
 #include <cvc/ariadne/conference/room_lane.h>       // the pose lane + lane signaling
 #include <cvc/ariadne/conference/room_media_intrinsics.h> // room_relay_tick
 #include <cvc/ariadne/conference/room_net.h>        // per-participant + room link-quality stats
+#include <cvc/ariadne/conference/room_people.h>     // room_people_relay (the document's people)
 #include <cvc/ariadne/conference/room_pose_relay.h> // room_pose_relay (avatar pose snapshots)
 #include <cvc/ariadne/conference/room_rules.h>      // the world's rules (write_room_rules)
 #include <cvc/ariadne/conference/room_rungs.h>      // each viewer's video rung, adapted to its link
@@ -71,6 +72,7 @@
 #include <cvc/ariadne/stream/stream_relay.h>
 #include <cvc/ariadne/stream_intrinsics.h> // a server document's streams and rasters
 #include <cvc/ariadne/uri.h>               // cvc://worlds/... (register_cvc_uri_handler)
+#include <cvc/ariadne/world_people.h>      // WorldPeople: their count at the start
 #include <cvc/ariadne/world_rules.h>       // the world: block (world_rules_from)
 #include <cvc/ariadne/world_vehicles.h>    // ... and how many it runs
 #include <cvc/core/app.h>
@@ -110,6 +112,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -366,13 +369,19 @@ int main(int argc, char **argv) {
   // Clients (docs/roadmap/ARISRV_IDENTITY.md, ID1). The relay keeps a record of each client it
   // has seen, under a client id: a salted hash of its device id, or of its addresses when it sends
   // none. A record holds its username, its device tag and a log of its connections (addresses,
-  // opened, closed, active). They are kept under arisrv.clients, which no client is sent, for this
-  // run only. A participant's profile.name is the relay's: a client asks for a name with
-  // (room-call "server.set" (dict "username" N)), which room-join does, and (room-call
-  // "server.whoami") answers its own record.
+  // opened, closed, active). They are kept under arisrv.clients, which no client is sent. A
+  // participant's profile.name is the relay's: a client asks for a name with (room-call
+  // "server.set" (dict "username" N)), which room-join does, and (room-call "server.whoami")
+  // answers its own record. Without the two files below, ids and names are this run's only.
   //   --clients-max N            the records kept (default 4096); past it, the client that left
   //                              longest ago is forgotten
   //   --client-log-max N         the connections kept in each record's log (default 32)
+  //   --identity-salt-file PATH  the salt client ids are hashed with, made at first start (owner-
+  //                              only), so a device keeps its client id across a restart
+  //   --clients-file PATH        keep each client's id, username, first and last seen and ban in
+  //                              PATH (owner-only), saved as they change and at exit, read at
+  //                              start, so a returning client keeps its name across a restart.
+  //                              Needs --identity-salt-file
   // Per-viewer video (§5j; not an S7 switch). The relay sends each viewer every camera at a rung --
   // full (as sent), half or quarter (re-encoded smaller here, media_rungs.h), thumb (quarter at
   // 2 fps) or off -- adapted to that viewer's link (room_rung_controller). Audio is always sent.
@@ -485,6 +494,8 @@ int main(int argc, char **argv) {
   std::string streamMaxArg = "8", streamWindowMaxArg = "4194304", streamQueueMaxArg = "16777216",
               streamOpensArg = "60", streamChunkMaxArg = "262144";
   std::string clientsMaxArg = "4096", clientLogMaxArg = "32";
+  std::string identitySaltFile, clientsFile;
+  bool identitySaltFlag = false, clientsFileFlag = false; // given, even with no path
   std::string callKeysFile, callIssuer, callAudience,
       callMaxMembersArg = "8", callRoomsMaxArg = "64", callGraceArg = "30", callKbpsArg = "1500";
   bool callKeysFlag = false; // --call-keys was given (even with no path)
@@ -658,6 +669,12 @@ int main(int argc, char **argv) {
       clientsMaxArg = next("");
     } else if (!std::strcmp(a, "--client-log-max")) {
       clientLogMaxArg = next("");
+    } else if (!std::strcmp(a, "--identity-salt-file")) {
+      identitySaltFlag = true;
+      identitySaltFile = next("");
+    } else if (!std::strcmp(a, "--clients-file")) {
+      clientsFileFlag = true;
+      clientsFile = next("");
     } else if (!std::strcmp(a, "--set")) {
       std::pair<std::string, std::string> kv;
       const char *v = next("");
@@ -700,6 +717,15 @@ int main(int argc, char **argv) {
       !check_count("--clients-max", clientsMaxArg, clientsMax) ||
       !check_count("--client-log-max", clientLogMaxArg, clientLogMax))
     return 2;
+  if ((identitySaltFlag && identitySaltFile.empty()) || (clientsFileFlag && clientsFile.empty())) {
+    std::fprintf(stderr, "arisrv: --identity-salt-file and --clients-file need a path\n");
+    return 2;
+  }
+  if (clientsFileFlag && !identitySaltFlag) {
+    // Under a new salt every id is new: the saved records would never match a client.
+    std::fprintf(stderr, "arisrv: --clients-file needs --identity-salt-file\n");
+    return 2;
+  }
   if (clientsMax < 1 || clientLogMax < 1) {
     std::fprintf(stderr, "arisrv: --clients-max and --client-log-max must be at least 1\n");
     return 2;
@@ -2045,6 +2071,9 @@ int main(int argc, char **argv) {
   // into the room tree when they change, before this step's drain publishes it, and their poses
   // ride the viewers' pose snapshots.
   cvc::ariadne::conference::room_entity_relay entity_relay;
+  // And its people (OW3: world: avatars: start:), bodies in the server holon: who they are in the
+  // room's people section, their poses beside the vehicles'.
+  cvc::ariadne::conference::room_people_relay people_relay;
   const auto room_step = [&] {
     const double now_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - room_start).count();
@@ -2065,8 +2094,17 @@ int main(int argc, char **argv) {
     cvc::ariadne::world_worker::frame_lock docHeld(docWorldHold);
     const cvc::ariadne::SceneWorld *docWorld =
         serverDoc ? serverDoc->runtime().scene_world() : nullptr;
-    const std::vector<cvc::ariadne::pose_subject> &entities =
+    const std::vector<cvc::ariadne::pose_subject> &vehicles =
         entity_relay.step(app, room, docWorld ? docWorld->vehicles() : nullptr);
+    const std::vector<cvc::ariadne::pose_subject> &people =
+        people_relay.step(app, room, docWorld ? docWorld->people() : nullptr, server_holon);
+    std::vector<cvc::ariadne::pose_subject> both;
+    if (!people.empty()) {
+      both.reserve(vehicles.size() + people.size());
+      both = vehicles;
+      both.insert(both.end(), people.begin(), people.end());
+    }
+    const std::vector<cvc::ariadne::pose_subject> &entities = people.empty() ? vehicles : both;
     // What the document's world has on (its world, its generated worlds' params), for clients
     // that build the same document (ARIADNE_WORLDS.md section 18.5, OW5f).
     if (docWorld)
@@ -2105,7 +2143,50 @@ int main(int argc, char **argv) {
   clientOpts.room = room;
   clientOpts.max_clients = static_cast<std::size_t>(clientsMax);
   clientOpts.max_connections = static_cast<std::size_t>(clientLogMax);
+  if (identitySaltFlag) {
+    std::string why;
+    if (!client_registry::salt_file(identitySaltFile, clientOpts.salt, why)) {
+      std::fprintf(stderr, "arisrv: --identity-salt-file: %s\n", why.c_str());
+      return 2;
+    }
+  }
   client_registry clients(clientOpts);
+  // The clients a previous run saved, then the file rewritten at once: a file arisrv cannot write
+  // stops it here, not at the first client.
+  std::uint64_t clientsSaved = 0;
+  double clientsSavedAt = 0.0;
+  bool clientsSaveFailed = false;
+  if (clientsFileFlag) {
+    std::error_code ec;
+    if (std::filesystem::exists(std::filesystem::path(clientsFile), ec)) {
+      std::ifstream in(std::filesystem::path(clientsFile), std::ios::binary);
+      std::stringstream text;
+      text << in.rdbuf();
+      const std::size_t n = clients.restore(text.str());
+      std::printf("[arisrv] clients: %zu restored from %s\n", n, clientsFile.c_str());
+    }
+    if (!client_registry::write_file(clientsFile, clients.saved())) {
+      std::fprintf(stderr, "arisrv: --clients-file: cannot write '%s'\n", clientsFile.c_str());
+      return 2;
+    }
+    clientsSaved = clients.saved_changes();
+  }
+  // Save the clients when they changed, at most every kClientsSaveS, and with FORCE (at exit).
+  constexpr double kClientsSaveS = 5.0;
+  const auto save_clients = [&](double now_s, bool force) {
+    if (!clientsFileFlag || clients.saved_changes() == clientsSaved ||
+        (!force && now_s - clientsSavedAt < kClientsSaveS))
+      return;
+    const std::uint64_t at = clients.saved_changes();
+    if (client_registry::write_file(clientsFile, clients.saved())) {
+      clientsSaved = at;
+      clientsSaveFailed = false;
+    } else if (!clientsSaveFailed) {
+      std::fprintf(stderr, "[arisrv] clients: cannot write %s; will retry\n", clientsFile.c_str());
+      clientsSaveFailed = true;
+    }
+    clientsSavedAt = now_s;
+  };
   const auto client_links = [&] {
     std::vector<cvc::state_link_report> links = state_tp.link_reports();
 #if CVC_ENABLE_WS
@@ -2294,6 +2375,11 @@ int main(int argc, char **argv) {
           std::printf("[arisrv] server document's world: %zu vehicles of %zu archetypes running, "
                       "sent to every client as the room's entities\n",
                       v->size(), v->archetypes().size());
+      if (const cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world())
+        if (const cvc::ariadne::WorldPeople *p = w->people())
+          std::printf("[arisrv] server document's world: %zu people of its own walking (their "
+                      "driver nav@1), sent to every client as the room's people\n",
+                      p->size());
       // One world (ARIADNE_WORLDS.md section 18.2): the holon runs the document's world on its
       // clock, and the avatars are bodies in it beside the vehicles, so they meet.
       if (cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world()) {
@@ -3234,6 +3320,7 @@ int main(int argc, char **argv) {
       clients.update(links, now_s, clients_wall());
       for (const client_registry::link_ref &l : clients.take_banned_links())
         kick_link(l, "banned", "ban");
+      save_clients(now_s, false);
       // Where each new native connection is: the program's @host.geolocate, off this loop.
       {
         std::vector<client_registry::to_locate> asked = clients.take_to_locate();
@@ -3516,6 +3603,7 @@ int main(int argc, char **argv) {
 
   std::printf("[arisrv] shutting down (relayed %zu stream(s), %llu frames forwarded)\n",
               relay.stream_count(), static_cast<unsigned long long>(relay.frames_forwarded()));
+  save_clients(clients_now(), true); // the names and last seen as of now
   // The AOI first, while the transports still run: it clears the media gates and the registry
   // filters it installed. Chat too: it unsubscribes from the shard's message bus.
   aoi_relay.reset();
