@@ -23,6 +23,7 @@
 #include <cvc/ariadne/conference/room_avatar.h>
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
+#include <cvc/ariadne/conference/room_people.h>
 #include <cvc/ariadne/conference/room_rules.h>
 #include <cvc/ariadne/conference/room_scene.h>
 #include <cvc/ariadne/controls.h>
@@ -1347,6 +1348,18 @@ TEST(ControlSchemes, EachSchemeHasItsOwnBindings) {
   ASSERT_NE(walk.find("dive"), nullptr) << "a swimmer dives on the walk scheme (OW9d)";
   EXPECT_EQ(walk.find("dive")->binding.keys, (std::vector<std::string>{"C", "Left Ctrl"}));
   EXPECT_EQ(walk.find("dive")->binding.pad, (std::vector<std::string>{"LeftStick"}));
+  ASSERT_NE(walk.find("run"), nullptr) << "held, the walk asks the controller's run_speed";
+  EXPECT_EQ(walk.find("run")->binding.keys, (std::vector<std::string>{"Left Shift"}));
+  EXPECT_EQ(walk.find("run")->binding.pad, (std::vector<std::string>{"LB"}));
+  EXPECT_EQ(car.find("run"), nullptr) << "a car has no run";
+  for (const cvc::ariadne::control_action &a : walk.actions)
+    if (a.id != "run")
+      for (const std::string &k : a.binding.keys)
+        EXPECT_NE(k, "Left Shift") << a.id << " shares the run key";
+  for (const cvc::ariadne::control_action &a : walk.actions)
+    if (a.id != "run")
+      for (const std::string &k : a.binding.pad)
+        EXPECT_NE(k, "LB") << a.id << " shares the run button";
   EXPECT_EQ(walk.find("strafe_left")->binding.keys, (std::vector<std::string>{"A", "Left"}));
   EXPECT_EQ(car.find("throttle")->binding.keys, (std::vector<std::string>{"W", "Up"}));
   EXPECT_EQ(car.find("reverse")->binding.keys, (std::vector<std::string>{"S", "Down"}));
@@ -1619,6 +1632,63 @@ TEST(HolonSyncTest, TheClientPumpHoldsTheVehiclesWeShow) {
   playout.pump(app, room, 1.0 / 60.0);
   cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
   EXPECT_TRUE(client.held_entities().empty()) << "gone from the room, let go";
+}
+
+// The room's people (OW3): a person the people section lists is a peer the client registers under
+// its pid, played out from its samples; it is no participant, so neither roster loop drops it,
+// and it goes when the section drops it.
+TEST(HolonSyncTest, TheClientPumpShowsTheRoomsPeople) {
+  namespace conf = cvc::ariadne::conference;
+  cvc::app app;
+  const std::string room = "plaza";
+  conf::seed_default_scene(app, room);
+  conf::room_join(app, room, "ann");
+  body_state feet;
+  feet.position = vec3{-6.0, 5.0, 0.0};
+  cvc::ariadne::write_pose(app, room, "ann", feet, 100);
+  conf::room_person walker;
+  walker.id = 4;
+  walker.name = "walker";
+  walker.driver = "nav@1";
+  walker.color = {1.0f, 0.5f, 0.25f};
+  conf::write_room_people(app, room, {walker});
+  const std::vector<conf::room_person> back = conf::read_room_people(app, room);
+  ASSERT_EQ(back.size(), 1u);
+  EXPECT_TRUE(back.front() == walker) << "the section round-trips";
+
+  cvc::ariadne::entity_playout playout;
+  holon client(holon_role::client, cvc::ariadne::room_holon_config());
+  playout.pump(app, room, 1.0 / 60.0);
+  ASSERT_TRUE(playout.people_known());
+  cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
+  const std::string pid = cvc::ariadne::world_person_pid(4);
+  EXPECT_EQ(pid, "~n4");
+  ASSERT_TRUE(client.has_participant(pid));
+  EXPECT_FALSE(client.pose_known(pid)) << "no sample yet: nowhere to show it";
+  EXPECT_EQ(client.participants(), std::vector<std::string>{"ann"}) << "no participant";
+  EXPECT_EQ(client.people(), std::vector<std::string>{pid});
+
+  // Its sample places it, as a peer's does.
+  body_state at;
+  at.position = vec3{3.0, 1.0, 0.0};
+  at.linear_velocity = vec3{1.2, 0.0, 0.0};
+  cvc::ariadne::pose_sample s;
+  s.pid = pid;
+  s.state = at;
+  EXPECT_EQ(cvc::ariadne::apply_pose_samples(client, {s}, 120, &playout), 1u);
+  EXPECT_TRUE(client.pose_known(pid));
+  EXPECT_FALSE(client.is_local(pid)) << "never predicted";
+  for (int i = 0; i < 3; ++i)
+    cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
+  EXPECT_TRUE(client.has_participant(pid)) << "the roster loop leaves it be";
+
+  // Dropped from the section: gone.
+  conf::write_room_people(app, room, {});
+  playout.pump(app, room, 1.0 / 60.0);
+  cvc::ariadne::client_pump(client, app, room, "ann", 1.0 / 60.0, &playout);
+  EXPECT_FALSE(client.has_participant(pid));
+  EXPECT_TRUE(client.people().empty());
+  EXPECT_TRUE(client.has_participant("ann"));
 }
 
 // The room's avatars for the car we drive (OW5p): client_pump marks a peer aboard when a vehicle
@@ -2048,6 +2118,18 @@ TEST(HolonSyncTest, TheRoomTreeCarriesNoJointBlock) {
   EXPECT_EQ(now.tick, server.tick());
   EXPECT_EQ(server_app.root().findDescendant(rc::room_participant_path(room, "A") + ".joints"),
             nullptr);
+  // Its draw is there for its owner's Avatar window (a client may run a box in its place), as of
+  // the last half second: what the robot drew, its distance and its model's mass.
+  rc::avatar_robot_energy r;
+  ASSERT_TRUE(rc::read_avatar_robot_energy(server_app, room, "A", r));
+  cvc::ariadne::avatar_energy e;
+  ASSERT_TRUE(server.energy("A", e));
+  EXPECT_NEAR(r.mass, e.robot_mass, 0.05);
+  EXPECT_NEAR(r.time, 2.0, 0.51);
+  EXPECT_GT(r.drawn(), 100.0 * r.time) << "a G1 draws over 100 W";
+  EXPECT_LE(r.drawn(), e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle + 2.0);
+  EXPECT_GT(r.distance, 0.3);
+  EXPECT_EQ(r.charged, 0.0) << "shown, not charged";
 }
 
 // A participant's pick of another person (ARIADNE_WORLDS.md section 18.12) goes through the room

@@ -7,7 +7,7 @@
 #include <cvc/ariadne/grants.h>       // --mounted: the tokens a document alone holds
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_test.h>
-#include <cvc/ariadne/loader.h> // set_test_run: a test run checks what its tests call
+#include <cvc/ariadne/loader.h> // set_test_run: what the tests call, test-only imports
 #include <cvc/state/state.h>    // the run's action time backstop; --mounted's document
 #include <exception>
 #include <fstream>
@@ -87,7 +87,7 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
     cvc::state::instance(rt.app())(rt.prefix() + ".ari_test.apps.doc.uri")
         .value((ec ? std::filesystem::path(path_) : doc).generic_string());
   }
-  set_test_run(rt.app(), true); // §13 the load checks what its tests call
+  set_test_run(rt.app(), true); // §13 the load checks what its tests call; stubs.ari imports
   try {
     for (const std::string &w : host.load(load_path))
       fail("load warning: " + trim_ari(w));

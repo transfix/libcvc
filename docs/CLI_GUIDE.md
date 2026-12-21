@@ -494,7 +494,8 @@ cvc exec -f pipeline.sx          # → 78.53975
 
 A `.clew` file is read as clew, the DSL written with lines and indented blocks
 ([CLEW.md](CLEW.md)). `--dialect sexp|clew` says how any script is written, `-e` included.
-`--print sexp|clew` writes a script's forms in either spelling instead of running it.
+`--print sexp|clew` writes a script in either spelling, with its comments, instead of running
+it ([CLEW.md](CLEW.md#converting-a-file)).
 
 ```bash
 cat > pipeline.clew << 'EOF'

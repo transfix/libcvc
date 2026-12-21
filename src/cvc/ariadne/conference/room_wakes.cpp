@@ -157,9 +157,10 @@ void room_wake_relay::step(cvc::app &app, const std::string &room, const SceneWo
       for (const entity_info &e : v->entities())
         if (e.placed && e.chassis.valid())
           who[e.chassis.value] = entity_pid(e.id);
-    for (const std::string &pid : server.participants())
-      if (const physics::body_id b = server.body_of(pid); b.valid())
-        who[b.value] = pid;
+    for (const std::vector<std::string> &pids : {server.participants(), server.people()})
+      for (const std::string &pid : pids) // participants' avatars and the world's people (OW3)
+        if (const physics::body_id b = server.body_of(pid); b.valid())
+          who[b.value] = pid;
     const std::int64_t tick = static_cast<std::int64_t>(server.tick());
     for (const auto &[node, id] : world->node_fields()) {
       const physics::field f = world->world().get_field(id);

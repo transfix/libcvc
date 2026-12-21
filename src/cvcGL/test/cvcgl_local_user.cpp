@@ -185,6 +185,19 @@ static void test_walks(const std::string &doc) {
           0.05,
       "W up: they stand");
 
+  // Left Shift held with W: the run key asks the controller's run_speed, not its walk_speed.
+  h.cam.keyDown("Shift_L");
+  h.cam.keyDown("w");
+  h.frames(3);
+  const double asked = std::hypot(u->intent().move.x, u->intent().move.y);
+  const double run_speed = ari::controller_run_speed(w.local_holon().controller());
+  std::printf("  run held: asks %.2f m/s (run speed %.2f m/s)\n", asked, run_speed);
+  chk(std::fabs(asked - run_speed) < 1e-9 && run_speed > speed, "Left Shift with W runs");
+  h.cam.keyUp("w");
+  h.cam.keyUp("Shift_L");
+  h.frames(3);
+  chk(std::hypot(u->intent().move.x, u->intent().move.y) == 0.0, "both up: no move asked");
+
   h.rt.set_local_walk(gla::AriRuntime::local_walk::never);
   h.frames(2);
   chk(h.rt.local_walker() == nullptr, "local_walk::never: no user");

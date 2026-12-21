@@ -33,12 +33,8 @@
 namespace cvc {
 namespace ariadne {
 
-struct world_worker::impl {
-  SceneWorld &world;
-  const cvc::world_clock &leader;
-  options opt;
-  std::unique_ptr<holon> h;
-
+// The world's lock: a worker's (its impl is one), or a host's own (make_hold).
+struct world_worker::hold_state {
   // The world: one step on the worker, or the host's frame_lock.
   std::mutex mu;
   // A host waiting for `mu` goes first: the worker takes it only while none waits.
@@ -50,6 +46,17 @@ struct world_worker::impl {
   // goes on at once. The worker never sets it: it takes `mu` without a frame_lock.
   std::atomic<std::thread::id> owner{};
   int depth = 0; // under `mu`, by the owner
+};
+
+std::shared_ptr<world_worker::hold_state> world_worker::make_hold() {
+  return std::make_shared<hold_state>();
+}
+
+struct world_worker::impl : world_worker::hold_state {
+  SceneWorld &world;
+  const cvc::world_clock &leader;
+  options opt;
+  std::unique_ptr<holon> h;
 
   std::atomic<bool> run{true};
   std::atomic<std::uint64_t> steps{0};
@@ -218,10 +225,10 @@ world_worker::~world_worker() {
   d.h.reset();
 }
 
-// What a frame_lock holds: the worker's state, kept alive while it holds it.
+// What a frame_lock holds: the lock's state (a worker's whole state), kept alive while it holds it.
 struct world_worker::frame_lock::impl {
-  std::shared_ptr<world_worker::impl> w;
-  explicit impl(std::shared_ptr<world_worker::impl> p) : w(std::move(p)) {
+  std::shared_ptr<world_worker::hold_state> w;
+  explicit impl(std::shared_ptr<world_worker::hold_state> p) : w(std::move(p)) {
     if (w->owner.load() == std::this_thread::get_id()) {
       ++w->depth; // this thread holds it already
       return;
@@ -245,6 +252,9 @@ struct world_worker::frame_lock::impl {
 };
 
 world_worker::frame_lock::frame_lock(world_worker &w) : _d(std::make_shared<impl>(w._impl)) {}
+
+world_worker::frame_lock::frame_lock(std::shared_ptr<hold_state> hold)
+    : _d(hold ? std::make_shared<impl>(std::move(hold)) : nullptr) {}
 
 world_worker::frame_lock::~frame_lock() = default;
 
