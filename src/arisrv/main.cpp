@@ -2097,7 +2097,7 @@ int main(int argc, char **argv) {
     const std::vector<cvc::ariadne::pose_subject> &vehicles =
         entity_relay.step(app, room, docWorld ? docWorld->vehicles() : nullptr);
     const std::vector<cvc::ariadne::pose_subject> &people =
-        people_relay.step(app, room, docWorld ? docWorld->people() : nullptr, server_holon);
+        people_relay.step(app, room, docWorld ? docWorld->people() : nullptr, *server_holon);
     std::vector<cvc::ariadne::pose_subject> both;
     if (!people.empty()) {
       both.reserve(vehicles.size() + people.size());
