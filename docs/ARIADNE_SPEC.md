@@ -1225,10 +1225,52 @@ byte streams (§11.7, *Byte streams*) it carries, with two hooks on the program'
 **Schema:** `$defs/document/properties/relay`. **When:** load step 12, by a host that joins a
 relay.
 
-The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns. A
-document mounted as an application (a `mounts:` entry) has its own joined as it opens, before its
-`init:`, through a connection its principal may share, and left as it closes; a `load:` module's
-is not joined, and the reader warns. **Guide:** §9.8.3.
+The relay to join: its URL, or a map of `url`, `room`, `token` or `password`, `ca`, `subscribe`
+and `optional`. Any other key, or both `token` and `password`, is an error. A reader that does not
+join relays warns. A document mounted as an application (a `mounts:` entry) has its own joined as
+it opens, before its `init:`, through a connection its principal may share, and left as it
+closes; a `load:` module's is not joined, and the reader warns.
+
+- **The URL** is the block's `url:`, or the host's own (`--relay URL`) over it. A block may name
+  none and leave it to the host.
+- **The join** is made at the load, before `init:` runs, except when it waits for a credential's
+  token (`token: credential:NAME` or `oidc:NAME`), or the host cannot wait (a browser page): those
+  are begun at the load and made from the frames.
+- **`optional`** is a flag (§2.2), false when left out. It says whether the document can run
+  without its relay:
+  - Not optional: no URL from the block or the host, or a join made at the load that fails (the
+    relay does not answer, turns the host away, or admits no such room in time), is an error, and
+    the document does not run.
+  - Optional, and no URL: the host warns once (`relay: no URL given: running without a relay`)
+    and runs the document without a relay.
+  - Optional, and a join that fails: the host warns and runs the document, and dials the relay
+    again from the frames, after 1 s and then twice as long each time up to 30 s, until it joins.
+  - A malformed block (an unknown key, a URL of no scheme the host dials, a token it cannot read)
+    is an error either way.
+- **While no relay is joined**, the room verbs raise as they do once a joined relay is lost:
+  `room-call` and `room-run` (§11.7, *Relay calls*) and the stream verbs with `unavailable`.
+- **`relay.status`**, under the document's root (`<scope>.relay.status` for a mounted
+  application), says where the join stands. It is set at the load, before `init:` runs, and then
+  as it changes. Its values:
+  - `joined`: the relay admitted the host, and the room verbs reach it. A join made at the load
+    (with a token or with no token) is `joined` before `init:`. If it fails, the document does
+    not run, unless its block is optional (`unreachable: …`).
+  - `dialing`: a join is under way. A join begun at the load (a credential's, or any in a
+    browser page) is `dialing` before `init:`: a relay is coming.
+  - `waiting for credential NAME (…)`: the join waits for credential NAME to hold a token (a
+    sign-in the document starts), and dials once it does: a relay is coming.
+  - `none`: an optional block with no URL. Nothing is dialed: no relay is coming.
+  - `unreachable: <why>`: an optional block whose join failed and has not been made since, as
+    in `unreachable: could not reach grpc://127.0.0.1:9`. The host dials it again, after 1 s and
+    then twice as long each time up to 30 s; whether a relay comes is not known.
+  - `lost; dialing again (<why>)`: a joined relay was lost, and is dialed again the same way.
+
+  A document sees `joined`, `dialing`, `none` or `unreachable: …` before its `init:`. A mounted
+  application that shares a connection already open sees where that connection stands, which
+  may be any of these. `relay.joins` counts the joins: 0 before the first, 1 after it, 2 after
+  a reconnect.
+
+**Guide:** §9.8.3.
 
 #### `world:`
 

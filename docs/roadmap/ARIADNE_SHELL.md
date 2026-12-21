@@ -1322,6 +1322,12 @@ shell hosts nicotina beside any other application, remote or not.
   credentials and allowlist, never the host's flags or `env:`/`file:` secrets. Each
   application's mirrors are linked under its own scope, its `relay.status` is its own, and
   `room-call` finds its connection by the caller's scope (`room_call_client::for_scope`).
+  - An application whose block says `relay: { optional: true }` (transfix/libcvc#2031) opens
+    whether its relay is there or not. With no URL (and, for a `local` one, no `--relay`), its
+    `relay.status` is `none` and nothing is dialed. A relay its join could not reach is dialed
+    again from the frames, with `unreachable: …` in its status until it joins. Without the key,
+    either one refuses the mount, as before. Its `relay.status` is written as it opens, before
+    its `init:`.
 - **Left for later**: `data:` entries still read over the launcher's allowlist into the one shared
   store (with SH12/SH13's fetching). Keeping a sandboxed program off the other global `#` channels
   is SH12's.

@@ -10713,10 +10713,11 @@ relay:
   token: env:OPS_ROOM_TOKEN           # env:NAME, file:PATH, or credential:NAME / oidc:NAME
   ca: certs/ops-ca.pem                # grpcs://: the CA (default: gRPC's roots)
   subscribe: [cyprov]                 # the published namespaces to mirror
+  optional: true                      # runs without the relay too (default false)
 ```
 
 - **With a token** (`env:NAME`, `file:PATH`), the host joins at the document's load, before its
-  `init:` runs, and the load fails if it can't. `--relay URL`, `--relay-room NAME` and
+  `init:` runs, and the load fails if it can't (unless the block is optional, below). `--relay URL`, `--relay-room NAME` and
   `--relay-ca FILE` set those over the block (whose `subscribe:` stays); with `--relay` the token
   is `CVC_ARIADNE_ROOM_TOKEN`, never the command line.
 - **With a credential** (`credential:NAME`, or `oidc:NAME` for the credential an
@@ -10733,9 +10734,32 @@ relay:
     OIDC sign-in does with its refresh token.
   - Meanwhile `room-call` answers `unavailable`.
   - The host keeps its participant id, so its bound writes are its own again.
+- **Optional relays** (transfix/libcvc#2031). A document that uses its relay for some things and
+  works without it says `optional: true`, and runs either way:
+  - With no URL (the block names none and the host was given no `--relay`), the host warns
+    once, `relay: no URL given: running without a relay`, and `relay.status` is `none`.
+  - With a relay that can't be joined at the load (nothing answers, or it turns the host away),
+    the host warns (`relay: could not reach grpc://127.0.0.1:9: running without a relay; dialing
+    again`), `relay.status` says why (`unreachable: could not reach grpc://127.0.0.1:9`), and the
+    relay is dialed again after 1 s, then twice as long each time up to 30 s, until it joins.
+  - Meanwhile `room-call`, `room-run` and the stream verbs raise `unavailable`, as after a lost
+    relay.
+  - Without `optional:`, a block that names no URL and a relay that can't be joined fail the
+    load, as before: that is right for a document that can do nothing without its relay.
+
+  ```yaml
+  relay: { room: standup, optional: true }
+  root:
+    - text: '(str-concat "relay: " (str (state-get "relay.status")))'
+  ```
 - **Where it stands.** The session writes `relay.status` (`joined`, `dialing`, `waiting for
-  credential NAME (…)`, `lost; dialing again (…)`) and `relay.joins` (1, then 2 after a
-  reconnect, …) under the document's root, for a status line or a test to wait on.
+  credential NAME (…)`, `lost; dialing again (…)`, and an optional block's `none` or
+  `unreachable: …`) and `relay.joins` (1, then 2 after a reconnect, …) under the document's
+  root, for a status line or a test to wait on. It is written at the load, before `init:` runs,
+  so a document's first tick never takes a join under way for no relay: `init:` sees `joined`
+  (a token's join, made at the load), `dialing` (a credential's, or any in a browser page: a
+  relay is coming), `none` or `unreachable: …` (ARIADNE_SPEC.md §8.6, `relay:`, says what each
+  means).
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
 - **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
@@ -10753,8 +10777,9 @@ relay:
     `oidc:NAME`) or none, and `env:`, `file:` or `password:` refuses the mount, as does a relay
     whose origin its principal's network does not reach (a `net.origin` grant names it).
   - Its subscriptions are linked read-only under its scope (`includes.<as>.svc`), and no other
-    application's are; its `relay.status` and `relay.joins` are at `includes.<as>.relay` (`not
-    joined` once it closes); its programs' `room-call` goes through its connection, with progress
+    application's are; its `relay.status` and `relay.joins` are at `includes.<as>.relay`
+    (written before its `init:`; `none` for an optional block with no URL; `not joined` once it
+    closes); its programs' `room-call` goes through its connection, with progress
     in its own `calls.<fn>`, and answers `unavailable` while that is not joined, never through the
     host's. An application with no `relay:` block calls through the document's relay, as before.
   - A shared connection that is joined and does not mirror a namespace an application asks for
