@@ -52,12 +52,15 @@
 #include <cvc/image/image_encode.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h>
+#include <cvc/net/http_client.h> // a package registry in memory
 #include <cvc/state/state.h>
+#include <cvc/state/state_blob_store.h> // sha256_hex: a package's sum
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/evaluator.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_volume_codec.h>
+#include <cvc/utility/archive.h> // pack_tar, gzip: a package's archive
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 #include <cvc/world/building_archetypes.h>
@@ -1636,6 +1639,50 @@ template <class Read> std::string words_of(Read &&read) {
   }
 }
 
+// A registry and download server in memory for cvcpkg://cy-pca/scene-tiny, whose archive is
+// `archive` (as ariadne_data_test's).
+class PackageRegistry : public cvc::net::HttpClient {
+public:
+  std::string archive, sha;
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
+    cvc::net::HttpResponse r;
+    r.ok = true;
+    if (req.url.find("/v1/packages/scene-tiny/latest") != std::string::npos) {
+      r.status = 200;
+      r.body =
+          std::string(R"({"name": "scene-tiny", "version": "1.0.0+cvc.1", "sha256": ")") + sha +
+          R"(", "size_bytes": )" + std::to_string(archive.size()) +
+          R"(, "archive_url": "/v1/download/scene-tiny-1.0.0+cvc.1-any-noarch-none-none.tar.zst"})";
+    } else if (req.url.find("/v1/download/scene-tiny-") != std::string::npos) {
+      r.status = 200;
+      r.body = archive;
+    } else {
+      r.status = 404;
+    }
+    return r;
+  }
+};
+// An app's client that sends to a PackageRegistry the test keeps.
+class ToPackageRegistry : public cvc::net::HttpClient {
+public:
+  explicit ToPackageRegistry(PackageRegistry &r) : r_(r) {}
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override { return r_.send(req); }
+
+private:
+  PackageRegistry &r_;
+};
+
+void set_env(const char *name, const std::string &value) {
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  if (value.empty())
+    unsetenv(name);
+  else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
 } // namespace
 
 // Read params cross as JSON and come back as they were; a field not given keeps its default; what
@@ -1761,4 +1808,65 @@ TEST_F(Readers, WhatTheShellRefusesOfContourLabsContoursIsRefusedByName) {
               ca::read_scene_source_contours(here, lab_origin("m"), "source", "s.ser", sf, p);
             }),
             "its sandbox process is not running");
+}
+
+// A contour_lab's file in a package (cvcpkg://) is read with its package's other files, not the
+// files beside its one copy in the data cache: a Reconstruct series with its sections, here and in
+// its process, a sandboxed document's too (they are the package's files, not its directory's),
+// whichever of the package's files were fetched before; a Tiling configuration with its slices,
+// here.
+TEST_F(Readers, ContourLabsFileInAPackageIsReadWithThePackagesFiles) {
+  const fs::path src = dir / "src";
+  fs::create_directories(src);
+  cvc::write_contours(here, traced_stack(), (src / "series.ser").generic_string());
+  std::vector<std::pair<std::string, std::string>> packed;
+  for (const auto &e : fs::directory_iterator(src))
+    packed.emplace_back("share/s/" + e.path().filename().string(), slurp(e.path()));
+  const fs::path tiling = fs::path(__FILE__).parent_path() / "data" / "contours" / "tiling";
+  for (const char *n : {"slices.config", "slice1.pts", "slice2.pts", "slice3.pts"})
+    packed.emplace_back(std::string("share/t/") + n, slurp(tiling / n));
+  PackageRegistry registry;
+  registry.archive = cvc::archive::gzip(cvc::archive::pack_tar(packed));
+  registry.sha = cvc::sha256_hex(reinterpret_cast<const unsigned char *>(registry.archive.data()),
+                                 registry.archive.size());
+  set_env("CVC_DATA_CACHE", (dir / "cache").string());
+  set_env("CVCPKG_URL", "https://registry.test/");
+  cvc::net::set_http_client(shell, std::make_unique<ToPackageRegistry>(registry));
+  ca::DataStore::of(shell)->set_network(nullptr);
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  fs::create_directories(dir / "doc");
+  auto doc = std::make_shared<ca::ScopePrincipal>();
+  doc->principal = "file:" + (dir / "doc").generic_string();
+  const cvc::contour_read_params p;
+  const cvc::contour_stack series = cvc::read_contours(here, (src / "series.ser").generic_string());
+  const cvc::contour_stack slices =
+      cvc::read_contours(here, (tiling / "slices.config").generic_string());
+  ASSERT_EQ(series.polygon_count(), 5u);
+
+  const std::string ser = "cvcpkg://cy-pca/scene-tiny/share/s/series.ser";
+  const auto read = [&](const std::string &uri, const ca::SceneSourceOrigin &o) {
+    const ca::ResolvedFile f = ca::resolve_node_file(shell, uri, (dir / "doc").generic_string());
+    EXPECT_TRUE(f.ok) << f.error;
+    return ca::read_scene_source_contours(shell, o, "source", uri, f, p);
+  };
+  ca::SceneSourceOrigin sandboxed = lab_origin("m");
+  sandboxed.sandbox = doc;
+  for (int pass = 0; pass < 2; ++pass) {
+    SCOPED_TRACE(pass ? "a section fetched by its own uri before" : "the series alone");
+    EXPECT_TRUE(read(ser, lab_origin("")) == series);
+    const std::uint64_t asked = route->stats().asked;
+    EXPECT_TRUE(read(ser, lab_origin("m")) == series);
+    EXPECT_TRUE(read(ser, sandboxed) == series);
+    EXPECT_EQ(route->stats().asked, asked + 2);
+    ASSERT_TRUE(ca::resolve_node_file(shell, "cvcpkg://cy-pca/scene-tiny/share/s/series.1", "").ok);
+  }
+  cvc::contour_read_params some;
+  some.first = 1;
+  some.include = {"dend.*"};
+  const ca::ResolvedFile sf = ca::resolve_node_file(shell, ser, "");
+  EXPECT_TRUE(ca::read_scene_source_contours(shell, lab_origin("m"), "source", ser, sf, some) ==
+              cvc::read_contours(here, (src / "series.ser").generic_string(), some));
+  EXPECT_TRUE(read("cvcpkg://cy-pca/scene-tiny/share/t/slices.config", lab_origin("")) == slices);
+  set_env("CVC_DATA_CACHE", "");
+  set_env("CVCPKG_URL", "");
 }

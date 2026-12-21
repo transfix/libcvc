@@ -288,11 +288,13 @@ std::vector<float> dem_samples(const cvc::volume &dem, int &rows, int &cols);
 // unknown field, or params that are not valid (params_validate).
 std::string contour_read_params_json(const cvc::contour_read_params &p);
 cvc::contour_read_params contour_read_params_from_json(const std::string &json);
-// The contours in the file `f` that origin `o`'s `key` names, read with `p`: here with app's
-// contour handlers (cvc::read_contours) when o has no process, else read in o's process
-// ("contour_stack") from its bytes and those of the files its format reads beside it
+// The contours in the file `f` that origin `o`'s `key` names (`uri` as written), read with `p`:
+// here with app's contour handlers (cvc::read_contours) when o has no process, else read in o's
+// process ("contour_stack") from its bytes and those of the files its format reads beside it
 // (cvc::contour_files_beside, each in its directory, as `f` is), and checked whole
-// (cvc.contours.v1). Throws as read_scene_source_mesh does.
+// (cvc.contours.v1). A cvcpkg:// file's other files (a Reconstruct series' sections, here a Tiling
+// configuration's slices too) are its package's, not those beside its copy in the data cache.
+// Throws as read_scene_source_mesh does.
 cvc::contour_stack read_scene_source_contours(cvc::app &app, const SceneSourceOrigin &o,
                                               const std::string &key, const std::string &uri,
                                               const ResolvedFile &f,

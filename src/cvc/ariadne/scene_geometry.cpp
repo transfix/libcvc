@@ -193,6 +193,32 @@ std::string node_value(cvc::app &app, const std::string &key) {
     return std::string();
   }
 }
+// The files of package node `node` (data_files), each by its path in the archive with its bytes
+// (data_file; null where it holds none), in one pass rather than a search per file.
+std::vector<std::pair<std::string, DataBytes>> package_files(cvc::app &app,
+                                                             const std::string &node) {
+  std::vector<std::pair<std::string, DataBytes>> out;
+  cvc::state *files =
+      cvc::state::instance(app).findThroughLinks(node + cvc::state::SEPARATOR + "files");
+  if (!files)
+    return out;
+  int count = 0;
+  try {
+    count = std::stoi(files->value());
+  } catch (const std::exception &) {
+    return out;
+  }
+  for (int i = 0; i < count; ++i) {
+    cvc::state &e = (*files)(std::to_string(i));
+    DataBytes bytes;
+    try {
+      bytes = boost::any_cast<DataBytes>(e.data());
+    } catch (const boost::bad_any_cast &) {
+    }
+    out.emplace_back(e.value(), std::move(bytes));
+  }
+  return out;
+}
 } // namespace
 
 ScenePackageState scene_package_state(cvc::app &app, const std::string &uri, std::string *error) {
@@ -997,18 +1023,46 @@ cvc::contour_stack read_scene_source_contours(cvc::app &app, const SceneSourceOr
                                               const std::string &key, const std::string &uri,
                                               const ResolvedFile &f,
                                               const cvc::contour_read_params &p) {
-  if (o.process.empty())
-    return cvc::read_contours(app, f.path, p);
-  // The files its format reads beside it (a Reconstruct series' sections), each fetched as `f` was:
-  // a sandboxed document's in its own directory.
-  const std::string dir = std::filesystem::path(f.path).parent_path().generic_string();
+  // A file in a package (cvcpkg://): its format's other files are the package's, not the files
+  // beside its one copy in the data cache (scene_package_file writes only the file asked for).
+  std::string package, inside;
+  const bool packaged = scene_package_ref(uri, package, inside);
+  const std::string main = std::filesystem::path(inside).lexically_normal().generic_string();
+  std::vector<std::pair<std::string, DataBytes>> files; // a package's, by path in its archive
+  if (packaged)
+    files = package_files(app, package_node(app, package));
+  if (o.process.empty()) {
+    if (!packaged || !cvc::can_read_contours_from_memory(app, main))
+      return cvc::read_contours(app, f.path, p);
+    cvc::contour_files_in_memory in_memory;
+    for (const auto &[name, bytes] : files)
+      if (bytes)
+        in_memory.emplace(name, *bytes);
+    return cvc::read_contours_from_memory(app, in_memory, main, p);
+  }
+  // The files its format reads beside it (a Reconstruct series' sections): a package's from the
+  // package, its sha256 checked as the file's was; else each fetched as `f` was, a sandboxed
+  // document's in its own directory.
   std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> beside;
-  for (const std::string &path : cvc::contour_files_beside(app, f.path)) {
-    const std::string name = std::filesystem::path(path).filename().string();
-    const std::string why = o.sandbox ? sandbox_uri_refusal(*o.sandbox, name, dir) : std::string();
-    if (!why.empty())
-      throw std::runtime_error(why);
-    beside.emplace_back(name, file_bytes(path));
+  if (packaged) {
+    std::vector<std::string> names;
+    for (const auto &kv : files)
+      names.push_back(kv.first);
+    for (const std::string &path : cvc::contour_files_beside(app, main, names)) {
+      const auto it = std::find_if(files.begin(), files.end(),
+                                   [&path](const auto &kv) { return kv.first == path; });
+      beside.emplace_back(std::filesystem::path(path).filename().string(), it->second);
+    }
+  } else {
+    const std::string dir = std::filesystem::path(f.path).parent_path().generic_string();
+    for (const std::string &path : cvc::contour_files_beside(app, f.path)) {
+      const std::string name = std::filesystem::path(path).filename().string();
+      const std::string why =
+          o.sandbox ? sandbox_uri_refusal(*o.sandbox, name, dir) : std::string();
+      if (!why.empty())
+        throw std::runtime_error(why);
+      beside.emplace_back(name, file_bytes(path));
+    }
   }
   const SceneSourceDecoded d = decode_in_process(app, o, key, "contour_stack", uri, f,
                                                  contour_read_params_json(p), std::move(beside));

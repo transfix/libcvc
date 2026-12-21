@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cvc/core/app.h>
 #include <cvc/geometry/contours.h>
+#include <filesystem>
 #include <set>
 #include <sstream>
 #include <utility>
@@ -276,7 +277,8 @@ contour_stack contour_file_io::read_from_memory(app &, const contour_files_in_me
   throw contour_file_error(id() + ": can't read '" + main + "' from memory");
 }
 
-std::vector<std::string> contour_file_io::files_beside(app &, const std::string &) const {
+std::vector<std::string> contour_file_io::files_beside(app &, const std::string &,
+                                                       const std::vector<std::string> &) const {
   return {};
 }
 
@@ -357,11 +359,27 @@ bool can_read_contours_from_memory(app &ctx, const std::string &main) {
 }
 
 std::vector<std::string> contour_files_beside(app &ctx, const std::string &filename) {
+  // The regular files in its directory, by path as `filename` names that directory.
+  namespace fs = std::filesystem;
+  const fs::path parent = fs::path(filename).parent_path();
+  std::vector<std::string> names;
+  std::error_code ec;
+  for (fs::directory_iterator it(parent.empty() ? fs::path(".") : parent, ec), end;
+       !ec && it != end; it.increment(ec)) {
+    std::error_code fe;
+    if (it->is_regular_file(fe))
+      names.push_back((parent / it->path().filename()).generic_string());
+  }
+  return contour_files_beside(ctx, filename, names);
+}
+
+std::vector<std::string> contour_files_beside(app &ctx, const std::string &main,
+                                              const std::vector<std::string> &names) {
   std::vector<std::string> out;
   std::set<std::string> seen;
-  for (const auto &h : contour_handlers(ctx).for_extension(contour_formats::extension_of(filename)))
+  for (const auto &h : contour_handlers(ctx).for_extension(contour_formats::extension_of(main)))
     if (h->can_read() && h->can_read_from_memory())
-      for (std::string &f : h->files_beside(ctx, filename))
+      for (std::string &f : h->files_beside(ctx, main, names))
         if (seen.insert(f).second)
           out.push_back(std::move(f));
   return out;

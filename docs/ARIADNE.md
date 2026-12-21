@@ -2086,6 +2086,8 @@ scene:
   - The package is fetched as a `data:` entry's is (§5.17): from the registry, its size and
     sha256 checked, its archive cached by that hash. The file is written once under the data
     cache, by that hash, for the renderer to open. Its other files come from the same fetch.
+  - A `contour_lab`'s contour file reads the files its format reads with it (a Reconstruct
+    series' section files, a Tiling configuration's slices) from the same package.
   - A rung waits for its packages: the rung it is replacing draws until they are in, and no frame
     waits for a fetch. A package that fails (the registry has no such build, a bad sum) stays failed
     for the run, fetched once, not every frame. Its rung is not drawn, with one warning. The ladder
