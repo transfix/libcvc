@@ -769,6 +769,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     ari_document_tests_cover(tests/rcon_client.ari BY arisrv_rcon)
     ari_document_tests_cover(tests/client_limits.ari BY arisrv_client_limits)
     ari_document_tests_cover(tests/world_regen_client.ari BY arisrv_world_regenerate)
+    ari_document_tests_cover(tests/rules_client.ari BY arisrv_rules)
   endif()
 
   # Call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1) end to end through stock arisrv:

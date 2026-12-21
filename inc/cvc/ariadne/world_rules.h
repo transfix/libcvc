@@ -427,9 +427,9 @@ constexpr int kMaxFleetRally = 64;
 // (at most its controller's max_speed, world_rules::policy_of). At (`x`, `y`) facing `heading`
 // (degrees from +x) when `placed`, else at a free point drawn from `seed`. Where it walks: to
 // `goal` and stays there, along `route` (back to its first point and round again with `loop`),
-// or, with neither, from one free point to the next (wander). A point counts as reached within `reach` m. Its navigator is
-// nav@1 on the person's own size and pace, steering by `policy`: "" or builtin (the built-in net),
-// or a .cvcnav's path (as a vehicle's policy:).
+// or, with neither, from one free point to the next (wander). A point counts as reached within
+// `reach` m. Its navigator is nav@1 on the person's own size and pace, steering by `policy`: "" or
+// builtin (the built-in net), or a .cvcnav's path (as a vehicle's policy:).
 //
 //   world:
 //     avatars:
