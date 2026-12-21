@@ -2368,7 +2368,10 @@ TEST(AriadneLivePrints, TheListenerTakesEveryLineAndStdoutNone) {
 }
 
 // The queue between two drains keeps the newest Runtime::kPrintLines lines: a program that prints
-// more loses the oldest, and the drain says how many in a warning.
+// more loses the oldest, and the drain says how many in a warning. The Runtime captures the lines
+// with no listener on the AppRuntime, so its drains hand nothing over, until the program is done:
+// a slow (Debug) build slices the loop across frames, and a drain with a listener at each would
+// take the lines a few hundred at a time.
 TEST(AriadneLivePrints, AFloodKeepsTheNewestAndCountsTheRest) {
   REQUIRE_YAML();
   const std::size_t extra = 5, total = Runtime::kPrintLines + extra;
@@ -2380,17 +2383,20 @@ TEST(AriadneLivePrints, AFloodKeepsTheNewestAndCountsTheRest) {
                              "             (while (< i " +
                                  std::to_string(total) +
                                  ") (begin (print i) (set i (+ i 1))))\n"
-                                 "             (state-set \"done\" 1)))\n"
+                                 "             (state-set \"done\" 1) (state-set \"flooded\" 1)))\n"
                                  "root:\n  - text: f\n");
   cvc::app app;
   FtxuiBackend be;
   AppRuntime art(app, "ui.docs.pf");
   art.set_backend(be);
   std::vector<std::string> heard, warned;
-  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
   art.set_warning_listener([&](const std::string &w) { warned.push_back(w); });
+  art.runtime().set_print_capture(true);
   art.load(doc.string());
-  ASSERT_TRUE(drain_until(art, [&] { return !heard.empty(); }));
+  // `flooded`, not `done`: reading a key makes it, and the program's guard tests that it exists.
+  ASSERT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.pf.flooded") == "1"; }));
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.drain();
   ASSERT_EQ(heard.size(), Runtime::kPrintLines);
   EXPECT_EQ(heard.front(), std::to_string(extra));
   EXPECT_EQ(heard.back(), std::to_string(total - 1));
