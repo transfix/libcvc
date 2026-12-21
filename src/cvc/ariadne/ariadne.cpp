@@ -45,6 +45,7 @@
 #include <cvc/ariadne/net_host.h>      // net_host_status (the net capability tokens)
 #include <cvc/ariadne/oidc_host.h>     // pump_oidc
 #include <cvc/ariadne/principal.h>     // set_scope_principal: what a mount runs as (SH11)
+#include <cvc/ariadne/proc_host.h>     // ARIADNE_STDIO.md 5.10 (IO-9a): proc-run
 #include <cvc/ariadne/program_host.h>  // ARIADNE_SHELL_SH17.md 4.3: programs' contexts (SH17c)
 #include <cvc/ariadne/requires.h>      // free_heads: the isolation rules' oidc check
 #include <cvc/ariadne/rich_text.h>     // §5.20 parse_text_style
@@ -2601,6 +2602,8 @@ struct Runtime::Impl {
       return held_alone(name);
     if (is_capability_token(name))
       return capability_holds(name, facts());
+    if (name == kProcAnyToken) // ARIADNE_STDIO.md 5.10: the host passed --proc-allow-any
+      return proc_allows_any(app) && scope_principal(app, prefix).local();
     return has_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
   }
   // `name` as (has? ...) answers it in init:, whose env has no runtime verbs
@@ -2610,6 +2613,8 @@ struct Runtime::Impl {
       return held_alone(name);
     if (is_capability_token(name))
       return capability_holds(name, facts());
+    if (name == kProcAnyToken)
+      return proc_allows_any(app) && scope_principal(app, prefix).local();
     return has_init_function(name) || is_builtin_widget_type(name) || has_widget_type(app, name);
   }
 
@@ -15862,6 +15867,8 @@ bool Runtime::Impl::has_snapshot(const std::string &name) const {
     std::lock_guard<std::mutex> lock(names_mutex);
     return capability_holds(name, facts_snapshot_);
   }
+  if (name == kProcAnyToken) // the app's slot, behind its own lock: safe on any thread
+    return proc_allows_any(app) && scope_principal(app, prefix).local();
   if (cvc::state_exec::stackless_evaluator::all_special_forms().count(name))
     return true;
   {
@@ -15917,10 +15924,21 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     install_providers(app, ac.env, ac.ictx, group);
     bind_own_intrinsics(ac.env, ac.ictx, group);
     install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+    // ARIADNE_STDIO.md 5.10 (IO-9a) proc-run, where the host turned programs on: the outermost
+    // document's own programs only (`held` is null for them: no mount's), and only a local one's.
+    // A mount gets it from its parent's proc.run grant (a later part of IO-9a).
+    if (!ac.held && scope_principal(app, prefix).local())
+      bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
   hooks.has = [this](const ProgramContext &ac, cvc::state_exec::exec_group *group) {
-    return program_has(group, ac.held);
+    std::function<bool(const std::string &)> has = program_has(group, ac.held);
+    // The document's names include proc-run when the host allows programs (load_names probes the
+    // outermost document's env); a mount's programs have none of it, nor proc.any.
+    if (ac.held)
+      return std::function<bool(const std::string &)>(
+          [has](const std::string &n) { return !is_proc_verb(n) && n != kProcAnyToken && has(n); });
+    return has;
   };
   return hooks;
 }
@@ -17633,6 +17651,8 @@ void Runtime::Impl::load_names() const {
     bind_own_intrinsics(env, ictx, group_.get());
     collect(env, init_found);
     install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+    if (scope_principal(app, prefix).local()) // as program_hooks' fill binds it for the document
+      bind_proc_verbs(app, env, *ictx.host, ictx.root_path);
     collect(env, found);
   });
   found.insert("has?"); // bound per program (bind_has), not by a provider

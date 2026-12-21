@@ -4603,6 +4603,22 @@ action, not `init:`.
 
 **Guide:** §10.8, §5.29, §5.32.
 
+#### Programs
+
+**Registered:** `bind_proc_verbs` (`proc_host.cpp`), where the host's `--proc-*` flags allow a
+program (`enable_proc`); `ari`, `arigl` and `cvc exec`. The outermost local document only.
+**Lanes:** action, not `init:`.
+
+| Verb | Arguments | Result | Errors |
+|---|---|---|---|
+| `proc-run` (async) | program [args [`{stdin timeout env cwd binary}`]] | `{code stdout stderr truncated signal timed_out ms}` | `TypeError`, `ValueError`: args not a list of strings, past 256 or 32 KiB, a NUL, a bad option; `PermissionError`: no line allows it, a `cwd` or `{path}` outside the working folder; `RuntimeError`: past `--proc-max-live` or `--proc-rate`, or it did not start |
+
+- `(has? "proc-run")` is whether the host allows programs; `(has? "proc.any")` whether it
+  passed `--proc-allow-any`.
+- `code` is nil when a signal ended the program; `signal` names it.
+
+**Guide:** §10.10.
+
 #### Data
 
 **Registered:** `AppRuntime::ensure_intrinsics` (`app_runtime.cpp`, implemented in `data.cpp`);

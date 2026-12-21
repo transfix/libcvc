@@ -12287,6 +12287,116 @@ last message or a chunk, or strips the handshake. `relay_stream_e2ee_test` runs 
 the cipher natively and, as a page would, in a wasm build under node. The ctests `arisrv_stream_arigl_grpc` and `arisrv_stream_arigl_ws` run
 two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
 
+### 10.10 Running programs: `proc-run`
+
+A document runs an OS program only when its host says which, the way it reaches the network only
+where its host says (§10.3). The design is
+[ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.10; the code is
+[`proc_host.h`](../inc/cvc/ariadne/proc_host.h) and, below it,
+[`cvc/core/proc_policy.h`](../inc/cvc/core/proc_policy.h) and
+[`cvc/core/process.h`](../inc/cvc/core/process.h).
+
+**The host's lines.** `ari`, `arigl` and `cvc exec` take the flags. Each `--proc-allow` line is a
+program and the arguments it may take:
+
+```sh
+ari run --proc-allow 'git status --short' --proc-allow 'git log --oneline -n {int}' doc.ari
+ari run --proc-policy tools.policy doc.ari
+```
+
+```
+# tools.policy
+allow git status --short
+allow git log --oneline -n {int}
+allow convert {path} -resize {int}x{int} {path}
+env LANG
+max-live 4
+```
+
+- The program is found on `PATH` when the host starts, or is an absolute path, and is fixed to
+  its absolute path then. A document names it as the line writes it.
+- Each later word is a literal, or holds placeholders:
+  - `{int}`: 1-18 digits, with a `-` only after a literal (`--level={int}`);
+  - `{word}`: letters, digits, `.`, `_` and `-`;
+  - `{path}`: a relative path under the working folder, with no `..`; checked again once
+    resolved;
+  - `{text}`: any text without control characters;
+  - `{text}...` as the last word takes any number of further arguments.
+- No word that starts with a placeholder takes an argument starting with `-`, so a document
+  can't slip in an option the line didn't write.
+- `PROGRAM *` takes any arguments, and a bare name takes none.
+- A call is allowed when one line matches it, word for word. The matcher walks each argument
+  once, in linear time, and is fuzzed (`fuzz_proc_pattern`).
+
+| Flag | Policy line | Default | What it does |
+|---|---|---|---|
+| `--proc-allow LINE` | `allow LINE` | none | a program and its arguments (repeatable) |
+| `--proc-policy FILE` | | none | FILE's lines (repeatable) |
+| `--proc-env NAME[=VALUE]` | `env NAME[=VALUE]` | none | programs also get NAME, from the host's environment or set to VALUE |
+| `--proc-allow-any` | (never a line) | off | the outermost document may run any program, with any arguments |
+| `--proc-max-live N` | `max-live N` | 8 | its programs at once |
+| `--proc-timeout S` | `timeout S` | 30 | a run's longest; a call may ask for less |
+| `--proc-max-output B` | `max-output B` | 1MiB | each captured stream; `truncated` says when one was cut |
+| `--proc-channel-capacity B` | `channel-capacity B` | 64KiB | each streaming channel (IO-9b) |
+| `--proc-kill-grace S` | `kill-grace S` | 2 | from SIGTERM to SIGKILL on POSIX |
+| `--proc-rate N` | `rate N` | 60 | starts a minute |
+
+A flag overrides a policy line. Without `--proc-allow`, `--proc-policy` or `--proc-allow-any`,
+there is no `proc-run` and `(has? "proc-run")` is false.
+
+**The verb.** The outermost local document's programs get it; a mounted or sandboxed document's
+do not (its grant comes later in IO-9a and in IO-9c), and neither do a relay's client programs.
+
+```lisp
+(proc-run "git" (list "log" "--oneline" "-n" "5") (dict "timeout" 10))
+;; => {code 0 stdout "..." stderr "" truncated #f signal nil timed_out #f ms 41}
+```
+
+- It is async: the program parks until the run ends, and the loop goes on meanwhile. It runs
+  in actions, not in `init:`.
+- OPTS:
+  - `stdin`: a string or bytes, written and then closed;
+  - `timeout`: seconds, at most the host's;
+  - `env`: a list of the host's names, which the program gets alone;
+  - `cwd`: a relative folder under the host's working folder;
+  - `binary`: `#t` for bytes; otherwise strings, with what is not UTF-8 replaced.
+- `code` is nil when a signal ended it, and `signal` names it. On Windows a program the host
+  stopped reads `SIGKILL`.
+- Refusals are exceptions the document can catch:
+  - a bad call (`TypeError`, `ValueError`): ARGS not a list of strings, more than 256 arguments
+    or 32 KiB, a NUL, an unknown option;
+  - a call no line allows, a `cwd` or `{path}` outside the working folder (`PermissionError`);
+  - past `--proc-max-live` or `--proc-rate` (`RuntimeError`).
+- What a program gets:
+  - no shell, and on Windows no batch file;
+  - its stdin, stdout and stderr, and no other descriptor;
+  - a process group (a job on Windows) that is stopped with it, when the run ends, the timeout
+    passes or its caller is killed;
+  - a clean environment: `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` and `TZ` on POSIX (`PATH`,
+    `PATHEXT`, `SystemRoot`, `SystemDrive`, `windir`, `TEMP`, `TMP`, `USERPROFILE` and `LANG`
+    on Windows), where the host has them, and the `--proc-env` names. A document never sets a
+    value.
+
+**What the host says.** `--proc-allow-any` and each `*` line are warnings at start, before any
+screen opens. At exit the host repeats them and says how many programs ran (not for `check`):
+
+```
+ari: --proc-allow-any: doc.ari may run any program on this computer, with any arguments
+ari: --proc-allow 'tool *': doc.ari may run tool with any arguments
+ari: doc.ari: 3 programs run, 1 through unbounded lines
+```
+
+- While the document runs, `ari`'s notice line and arigl's window title end with
+  `(runs any program)`, and `(has? "proc.any")` is true.
+- `--log FILE` gets one line for each start and each exit: the program's path, the line it
+  matched and its argument count, never the arguments themselves.
+- A test stubs the verb with `cvc://testing/stubs.ari` (§13):
+  `(defun proc-run (&rest a) (stub-call "proc-run" a))`.
+
+`ariadne_proc_test` runs the helper and the lines against `proc_echo`, a program built beside it.
+`ariadne_proc_host_test` covers the flags, the words and the verb, from a script and from a
+document. `ari_proc_run`, `ari_proc_run_off` and the `cvc_exec_proc_*` ctests run the built hosts.
+
 ---
 
 ## 11. Caveats — what is not yet wired
