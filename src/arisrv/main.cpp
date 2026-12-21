@@ -3014,6 +3014,66 @@ int main(int argc, char **argv) {
       signals.request_stop();
     }
   };
+  // Each room step's cost -- the document's step (its world at the room's rate, the navigators),
+  // the server pump (the holon) and the room step (entities, the room tree, the pose stream) --
+  // for the minute's line (ARIADNE_WORLDS.md section 18.7: what 120 Hz costs on the relay).
+  struct room_step_cost {
+    std::vector<double> total, doc, pump, room;        // ms, since the last line
+    cvc::ariadne::WorldVehicles::navigator_timing nav; // at the last line
+  } stepCost;
+  const auto timed_room_step = [&] {
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    doc_step();
+    const auto t1 = clk::now();
+    pump_room();
+    const auto t2 = clk::now();
+    room_step();
+    const auto t3 = clk::now();
+    const auto ms = [](clk::time_point a, clk::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    if (stepCost.total.size() < 8192) { // a minute is 3600
+      stepCost.total.push_back(ms(t0, t3));
+      stepCost.doc.push_back(ms(t0, t1));
+      stepCost.pump.push_back(ms(t1, t2));
+      stepCost.room.push_back(ms(t2, t3));
+    }
+  };
+  const auto log_room_step_cost = [&] {
+    if (stepCost.total.empty())
+      return;
+    std::vector<double> sorted = stepCost.total;
+    std::sort(sorted.begin(), sorted.end());
+    const auto at = [&](double q) {
+      return sorted[std::min(sorted.size() - 1, static_cast<std::size_t>(q * sorted.size()))];
+    };
+    const auto mean = [](const std::vector<double> &v) {
+      double sum = 0.0;
+      for (double x : v)
+        sum += x;
+      return v.empty() ? 0.0 : sum / static_cast<double>(v.size());
+    };
+    std::printf("[arisrv] room step: %zu, p50 %.2f p99 %.2f max %.2f ms (of 16.67) | doc %.2f "
+                "pump %.2f room %.2f ms mean",
+                sorted.size(), at(0.5), at(0.99), sorted.back(), mean(stepCost.doc),
+                mean(stepCost.pump), mean(stepCost.room));
+    const cvc::ariadne::SceneWorld *w = serverDoc ? serverDoc->runtime().scene_world() : nullptr;
+    if (const cvc::ariadne::WorldVehicles *v = w ? w->vehicles() : nullptr) {
+      const cvc::ariadne::WorldVehicles::navigator_timing now = v->navigator_time();
+      const std::uint64_t ticks = now.ticks - std::min(now.ticks, stepCost.nav.ticks);
+      const double secs = now.seconds - std::min(now.seconds, stepCost.nav.seconds);
+      std::printf(" | navigator %llu tick(s), %.2f ms mean", static_cast<unsigned long long>(ticks),
+                  ticks ? 1000.0 * secs / static_cast<double>(ticks) : 0.0);
+      stepCost.nav = now;
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+    stepCost.total.clear();
+    stepCost.doc.clear();
+    stepCost.pump.clear();
+    stepCost.room.clear();
+  };
   // server.sim-hz: the world's rate changed while the relay runs (ARIADNE_WORLDS.md section 18.9).
   // The holon's rate is fixed when it is built, so it is built again: every avatar carried on
   // where it stands (drivers on foot), the document's world restarted at the new rate (its bodies
@@ -3048,6 +3108,9 @@ int main(int argc, char **argv) {
                     why.c_str());
     }
     cvc::ariadne::restore_participants(*server_holon, carried);
+    // The minute's room-step line counts the navigators' ticks from the restarted world's count.
+    if (const cvc::ariadne::WorldVehicles *v = w ? w->vehicles() : nullptr)
+      stepCost.nav = v->navigator_time();
     pose_relay.restart(pose_config_at(server_holon->clock().fixed_dt()));
     rconf::write_room_clock(app, room, hz);
     const double ms =
@@ -3257,9 +3320,7 @@ int main(int argc, char **argv) {
       restart_rate(pendingHz);
       pendingHz = 0.0;
     }
-    doc_step();
-    pump_room();
-    room_step();
+    timed_room_step();
     // CVC_ARISRV_ROOM_DEBUG=1: every ~5 s, log the room as the server holds it -- each present
     // participant's authoritative position and its proposed intent -- so replication across the
     // gRPC and WebSocket planes can be checked from the relay without a client.
@@ -3404,6 +3465,7 @@ int main(int argc, char **argv) {
       if (detail || (publish && net_ticks % 300 < netPublishTicks)) {
         std::printf("[arisrv] net: %d link(s) | in %.1f kb/s | out %.1f kb/s\n", total.links,
                     total.in_kbps, total.out_kbps);
+        log_room_step_cost();
         if (detail)
           for (const cvc::state_link_report &r : links) {
             const auto it = rates.find(cvc::state_link_rate_meter::key_of(r));
@@ -3569,9 +3631,7 @@ int main(int argc, char **argv) {
     // poses between the loop's slower housekeeping.
     for (int i = 1; i < kRoomSubsteps && relay_running(); ++i) {
       wait_room_step();
-      doc_step();
-      pump_room();
-      room_step();
+      timed_room_step();
     }
     wait_room_step();
   }
