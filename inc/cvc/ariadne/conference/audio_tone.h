@@ -24,9 +24,9 @@
 //                            already playing (an existing KEY always tops up; a tone not fed for a
 //                            second gives up its place). The cap is the tree setting
 //                            ariadne.limits.audio_tones, 1 to kTonesSettingMax (anything else keeps
-//                            kTonesMax): the host sets it, or the parent document's state: block
-//                            (/ariadne.limits.audio_tones: 8), and a mounted document can't
-//                            raise it. KEY is at most
+//                            kTonesMax): the host sets it, or a document's state: block
+//                            (/ariadne.limits.audio_tones: 8), a local mount's too; a sandboxed
+//                            document seeds nothing at the app root, so it can't. KEY is at most
 //                            kToneKeyMax bytes (a ValueError past it): a document cannot grow the
 //                            app's tones, or the mixer, without bound.
 //   (audio-tone-stop KEY)    stops it at once. Returns { ok #t }.

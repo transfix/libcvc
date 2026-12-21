@@ -81,7 +81,7 @@ void register_cvcgl_extensions(cvc::app &app) {
   register_swarm_node_types(app);       // "nav_swarm", "swarm_layer"
   register_entity_node_types(app);      // "entity_layer"
   register_molecule_node_type(app);     // "molecule" (cvc::mol views: spheres, sticks, cartoon)
-  cvc::install_molecule_intrinsics(app); // mol.info, .torsions, .blur, .view in its documents
+  cvc::install_molecule_intrinsics(app); // mol.info, .f2d, the jobs and .dock-* in its documents
 }
 
 } // namespace ariadne

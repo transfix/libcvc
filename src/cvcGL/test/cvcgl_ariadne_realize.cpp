@@ -4366,7 +4366,8 @@ int main() {
       (void)realized2;
     }
 
-    printf("== LOD: ineligible nodes stay GeometryNodes ==\n");
+    printf(
+        "== LOD: ineligible nodes stay GeometryNodes; textured, shaded, clipped ones do not ==\n");
     {
       LodPyramidCache cache(cvc::lod::pyramid_params(), LodPyramidCache::default_max_build_tris(),
                             cvc::lane_mode::deferred);
@@ -4387,7 +4388,8 @@ int main() {
           cube.tris().push_back({std::uint64_t(f[0]), std::uint64_t(f[1]), std::uint64_t(f[2])});
         cvc::write_geometry(app, cube, smallPath);
       }
-      // (The texture makes the node ineligible whether or not the image is readable.)
+      // A textured, a shaded and a clipped bunny are ladders now (cvcgl_ariadne_lod checks what
+      // their rungs wear); the image need not be readable for that.
       const std::string texPath = files.add("ari_realize_lod_tex.png").string();
       try {
         cvc::write_image(app, cvc::image(4, 4), texPath);
@@ -4442,16 +4444,19 @@ int main() {
       std::remove(texPath.c_str());
 
       bool allPlain = true;
-      for (const char *id : {"box", "hf", "tex", "shd", "clip", "body", "parent", "small"}) {
+      for (const char *id : {"box", "hf", "body", "parent", "small"}) {
         const bool plain = is_geometry(sg, id) && !is_lod(sg, id);
         if (!plain)
           printf("     '%s' is not a plain GeometryNode\n", id);
         allPlain = allPlain && plain;
       }
-      chk(allPlain, "LOD: a primitive, a heightfield, a textured, shaded, clipped, bodied or "
-                    "parent mesh, and one under lod_min_tris, all stay GeometryNodes");
-      chk(realized.lod_nodes.empty() && cache.builds() == 0, "LOD: ... and none is built");
-      chk(material_matches(std::dynamic_pointer_cast<GeometryNode>(sg.getGraphics("shd"))),
+      chk(allPlain, "LOD: a primitive, a heightfield, a bodied or parent mesh, and one under "
+                    "lod_min_tris, all stay GeometryNodes");
+      chk(is_lod(sg, "tex") && is_lod(sg, "shd") && is_lod(sg, "clip"),
+          "LOD: a textured, a shaded and a clipped mesh are ladders");
+      chk(realized.lod_nodes.size() == 3 && cache.builds() == 1,
+          "LOD: ... the three, one bunny, one build");
+      chk(material_matches(std::dynamic_pointer_cast<GeometryNode>(sg.getGraphics("parent"))),
           "LOD: the plain path still applies the material (apply_node_material)");
       chk(realized.body("body").valid(), "LOD: the bodied mesh still gets its body");
     }
