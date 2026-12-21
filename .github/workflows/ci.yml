@@ -4044,12 +4044,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The dependency prefix: fetch-cvcpkg's default, $HOME/libcvc-deps, on a hosted runner, which
+      # starts each job with an empty home; $RUNNER_TEMP's on a self-hosted one, whose home outlives
+      # the job (the runner empties $RUNNER_TEMP before each), so no job builds against what an
+      # earlier one installed.
       - name: Fetch cvcpkg
         id: libcvc-deps
         uses: ./.github/actions/fetch-cvcpkg
         with:
           build_type: Release
           link: shared
+          prefix: ${{ runner.environment == 'self-hosted' && format('{0}/libcvc-deps', runner.temp) || '' }}
 
       - name: Install build tools (cvcpkg)
         uses: ./.github/actions/cvcpkg-build-tools
@@ -4060,9 +4065,12 @@ jobs:
       # names in LIBCVC_CCACHE_DIR (/ccache, a volume both sanitizer runners mount). A hosted runner
       # has none and builds without one, as before. The build took 37-56 of these lanes' 49-107
       # minutes on hosted runners (2026-12-20). Each lane's flags differ, so the three share the
-      # directory but not entries.
-      #   CCACHE_BASEDIR: the runner's work directory, which holds the checkout and $RUNNER_TEMP
-      #     (the dependency prefixes), so paths under it hash as relative ones.
+      # directory but not entries. Both runners build in the same paths (the checkout, and
+      # $RUNNER_TEMP's dependency prefixes), so each hits what the other compiled.
+      #   No CCACHE_BASEDIR: ccache would rewrite the absolute paths under it to relative ones,
+      #     __FILE__ among them, and the tests that find their data beside their source
+      #     (path(__FILE__).parent_path(), e.g. LocksModel.PythonTraces) would look for it relative
+      #     to the repository root that run.sh runs them from.
       #   CCACHE_COMPILERCHECK=content: the compiler's contents, not its mtime, so a reinstalled
       #     gcc or clang of the same build keeps the cache.
       #   CCACHE_STATSLOG: this job's hits and misses alone (the directory's own counters are
@@ -4078,7 +4086,6 @@ jobs:
           fi
           {
             echo "CCACHE_DIR=$LIBCVC_CCACHE_DIR"
-            echo "CCACHE_BASEDIR=$(dirname "$(realpath "$RUNNER_TEMP")")"
             echo "CCACHE_NOHASHDIR=1"
             echo "CCACHE_COMPILERCHECK=content"
             echo "CCACHE_MAXSIZE=${LIBCVC_CCACHE_MAXSIZE:-50G}"
