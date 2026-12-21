@@ -175,6 +175,7 @@ section_stamp write_avatar_policy(cvc::app &app, const std::string &room_id, con
   w.set_double({"energy", "power_rest"}, e.power_rest);
   w.set_double({"energy", "reserve_max"}, e.reserve_max);
   w.set_double({"energy", "transport_cost"}, e.transport_cost);
+  w.set_double({"energy", "run_cost"}, e.run_cost);
   w.set({"energy", "empty"}, e.empty == avatar_energy_policy::when_empty::stop ? "stop" : "rest");
   w.set_double({"energy", "recover_fraction"}, e.recover_fraction);
   return w.commit(at, epoch);
@@ -198,6 +199,7 @@ bool read_avatar_policy(cvc::app &app, const std::string &room_id, avatar_policy
   e.power_rest = r.number({"energy", "power_rest"}, e.power_rest);
   e.reserve_max = r.number({"energy", "reserve_max"}, e.reserve_max);
   e.transport_cost = r.number({"energy", "transport_cost"}, e.transport_cost);
+  e.run_cost = r.number({"energy", "run_cost"}, e.run_cost); // an older relay's: the default
   e.empty = r.text({"energy", "empty"}) == "stop" ? avatar_energy_policy::when_empty::stop
                                                   : avatar_energy_policy::when_empty::rest;
   e.recover_fraction = r.number({"energy", "recover_fraction"}, e.recover_fraction);
