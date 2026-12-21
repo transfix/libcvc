@@ -578,6 +578,33 @@ world:
   EXPECT_NE(error_of("{ route: [] }").find("route: expects a list of points"), std::string::npos);
 }
 
+// A person the world starts walks under its own controller's policy (world_rules::policy_of), so
+// its speed: is capped by that controller's max_speed, not the room's.
+TEST(WorldRulesTest, APersonStartIsCappedByItsControllersMaxSpeed) {
+  if (!ca::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  const auto error_of = [&](const std::string &start) {
+    std::string e;
+    rules_of(R"(world:
+  controllers:
+    jog@2: { kernel: walker, version: 2, policy: { max_speed: 1.0 } }
+  avatars:
+    policy: { max_speed: 4.0 }
+    archetypes:
+      person: {}
+      stroller: { controllers: [jog@2] }
+    start:
+      - )" + start +
+                 "\n",
+             e);
+    return e;
+  };
+  EXPECT_EQ(error_of("{ speed: 3 }"), "") << "the first person's controller has the room's 4 m/s";
+  EXPECT_EQ(error_of("{ archetype: stroller, speed: 1 }"), "");
+  const std::string e = error_of("{ archetype: stroller, speed: 1.5 }");
+  EXPECT_NE(e.find("at most the policy's max_speed (1 m/s)"), std::string::npos) << e;
+}
+
 // A list is read by its count, so a shorter version leaves nothing of the longer one behind.
 TEST(RoomRulesTest, AShorterListLeavesNothingBehind) {
   cvc::app app;
