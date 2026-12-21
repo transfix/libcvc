@@ -761,6 +761,11 @@ public:
   // one-shot raise request at tree.<id>.raise (e.g. "click a user -> bring their camera window
   // forward"). Default no-op — a backend with no window z-order ignores it.
   virtual void focus_next_window() {}
+  // Raise the NEXT window to the front WITHOUT the focus: the keys stay with the window that has
+  // them. The core calls it in place of focus_next_window to bring an application forward behind a
+  // sheet or prompt that is showing (ARIADNE_SHELL.md 4.12), then raises that sheet again. Default
+  // no-op: a backend with no raise of its own short of the focus leaves the window where it is.
+  virtual void raise_next_window() {}
 
   virtual void push_id(const char *id) = 0;
   virtual void pop_id() = 0;

@@ -1616,6 +1616,10 @@ void ImGuiBackend::focus_next_window() {
 #endif
 }
 
+// To the front of the display order after its Begin, and nothing more: ImGui's focus (NavWindow,
+// the active field) stays with the window that had it.
+void ImGuiBackend::raise_next_window() { m_lift = true; }
+
 bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne::Size &size,
                                 float border, bool *p_open) {
   int pushes = 0;
@@ -1627,6 +1631,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_dragAnywhere = false;
   const bool modal = m_modal; // §5.32 over the shade next_window_modal drew
   m_modal = false;
+  const bool lift = m_lift; // raise_next_window
+  m_lift = false;
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
   std::string name = title;
   name += "###";
@@ -2012,7 +2018,7 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // a `drag_anywhere:` one from its body too: ImGui keeps that per window, reset by each Begin.
   if (drag_anywhere)
     ui::DragWindowAnywhere();
-  if (modal) // over the shade, and over every window drawn before it
+  if (modal || lift) // over the shade, and over every window drawn before it
     ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
   if (maximized) {
     // Begin put it at the work area's place and size, and then applied the user's drag of an edge
@@ -2046,6 +2052,7 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   (void)maximize;
   (void)resizable;
   (void)drag_anywhere;
+  (void)lift;
   m_haveSeed = false; // consume the seed even in the inert (no-ImGui) build
   vis = ui::Begin(name.c_str(), p_open);
 #endif
