@@ -41,6 +41,13 @@ add_executable(ariadne_grants_test ariadne_grants_test.cpp)
 add_executable(ariadne_contributes_test ariadne_contributes_test.cpp)
 add_executable(ariadne_chart_test ariadne_chart_test.cpp)
 add_executable(ariadne_heatmap_test ariadne_heatmap_test.cpp)
+# The canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1), with its raster goldens:
+# built without FMA contraction, as the library's canvas sources are.
+add_executable(ariadne_canvas_geometry_test ariadne_canvas_geometry_test.cpp)
+if(NOT MSVC)
+  set_source_files_properties(ariadne_canvas_geometry_test.cpp
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
 add_executable(ariadne_term_graphics_test ariadne_term_graphics_test.cpp)
 add_executable(ariadne_media_test ariadne_media_test.cpp)
@@ -587,6 +594,7 @@ set(TEST_TARGETS
   ariadne_contributes_test
   ariadne_chart_test
   ariadne_heatmap_test
+  ariadne_canvas_geometry_test
   ariadne_settings_test
   ariadne_term_graphics_test
   ariadne_media_test
@@ -1181,6 +1189,16 @@ target_link_libraries(ariadne_heatmap_test
     GTest::gtest
     GTest::gtest_main
 )
+
+target_link_libraries(ariadne_canvas_geometry_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+# It reads and (with CVC_UPDATE_GOLDEN=1) writes its goldens in src/cvc/tests/data/canvas-goldens.
+target_compile_definitions(ariadne_canvas_geometry_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
 target_link_libraries(ariadne_settings_test
   PRIVATE
@@ -3843,6 +3861,7 @@ cvc_discover_tests(ariadne_grants_test)
 cvc_discover_tests(ariadne_contributes_test)
 cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
+cvc_discover_tests(ariadne_canvas_geometry_test)
 cvc_discover_tests(ariadne_settings_test)
 cvc_discover_tests(ariadne_term_graphics_test)
 cvc_discover_tests(ariadne_media_test)
