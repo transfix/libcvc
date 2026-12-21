@@ -78,13 +78,14 @@ A document is a [YAML 1.2](https://yaml.org/spec/1.2.2/) file, read by yaml-cpp.
   no anchor is a YAML error.
 - Merge keys are not part of the format: `<<` is an ordinary key, so the schema reports it as an
   unknown key in every closed map.
-- Tags are not part of the format. A reader ignores them.
+- One tag is part of the format: `!clew` on a text says the text is written in clew (§2.2). A
+  reader ignores any other tag, and warns about `!clew` on a map or a list.
 - A map MUST NOT repeat a key. A reader SHOULD warn about a repeated key, and reads the first of
   them wherever it reads the map: by looking a key up, by going through its keys, or in the
   schema check.
 - A YAML error in the document refuses the load. A YAML error in a library it imports warns and
   the import is skipped. A YAML error in a fragment it `load:`s warns and the mount is an empty
-  group.
+  group. A clew error (§2.2) is treated the same way in each.
 
 ### 2.2 Scalars
 
@@ -96,6 +97,12 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
 - **A number** is a scalar that is wholly a finite number.
 - **A program** (`$defs/program`) is a string holding a state_exec program, whose syntax is
   [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md), or a bare name that a host handles (§7.5).
+- **Clew** ([CLEW.md](CLEW.md)) is the program syntax's other spelling. A text tagged `!clew` is
+  clew, and so are the program blocks of a document whose top-level `dsl:` is `clew`:
+  `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:` and each test of
+  `tests:`. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the load. A reader
+  reads each clew text as the s-expressions it reads into, in place, before the schema check
+  (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
 ### 2.3 The root, and the three uses of a file
 
@@ -107,7 +114,7 @@ The same file shape serves three uses, and each reads a different part of it.
 
 - **Run as the document.** Every block in §8 applies.
 - **Imported as a library** (`import:`, §8). Only its `import:`, `units:` and `functions:` are
-  read; a reader MUST ignore its other blocks.
+  read, and its `meta:`'s `test_only`; a reader MUST ignore its other blocks.
 - **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets (`menubar:`,
   `menu_collapse:`, `windows:`, `overlays:`, `root:` or `children:`, `windows_menu:`, `clock:`
   and `notifications:`) and its `meta:`, `requires:`, `args:`, `import:`, `units:`,
@@ -161,7 +168,8 @@ A reader loads a document in these steps. A refused step ends the load.
 1. **Read and parse** the file (§2.1). A YAML error refuses.
 2. **The version gate** (§3). A document too new, or written to a schema version the reader
    does not have, refuses.
-3. **The schema check** of the document (§4.2).
+3. **The clew texts** (§2.2) are read as s-expressions, then **the schema check** of the
+   document (§4.2). A clew error refuses, at its line and column in the file.
 4. **`customs:`.** A required custom type or block the reader lacks refuses; an optional one warns.
 5. **`channels:`, `lint:` and `args:`.** A malformed `args:` refuses.
 6. **Composition** (§4.4): the document's imports, recursively, then its own `units:` and
@@ -717,7 +725,20 @@ Provenance and the version gate. `name` names the document: as an application (t
 §5.25) and in process views, and the host writes it to `ariadne.name`. `author`, `description`
 and `version` are provenance only; a reader MUST NOT change behaviour by them. `min_libcvc` is
 the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
-gates the fragment. **Guide:** §5.2.
+gates the fragment. `test_only`, a flag, marks a library only a test run imports (`import:`).
+**Guide:** §5.2, §13.
+
+#### `dsl:`
+
+**Schema:** `$defs/document/properties/dsl`. **When:** load step 3, before the schema check.
+
+How the file's program blocks are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)).
+With `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`,
+`on_signal:` and each test of `tests:` are clew; a text tagged `!clew` is clew in any file. A
+reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
+check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
+governs only that file: a library it imports and a fragment it mounts say their own.
+**Guide:** §5.1.
 
 #### `customs:`
 
@@ -790,7 +811,11 @@ A document with no `channels:` is not checked. **Guide:** §8.
 
 Libraries whose `units:` and `functions:` the document uses: each a URI, or a map with `uri:` and
 `optional:`, a flag. A library that cannot be found warns, unless it is optional; one that does
-not parse warns either way. **Guide:** §6.2.
+not parse warns either way. A library whose `meta:` says `test_only: true` is imported only when
+the host runs the document's tests (`ari test`, `arigl test`) or by a library that is test-only
+too; elsewhere a reader MUST skip it, with a warning, so its functions never replace a host's
+verbs in a running document.
+**Guide:** §6.2, §13.
 
 #### `units:`
 
