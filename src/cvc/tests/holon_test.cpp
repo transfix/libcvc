@@ -3061,6 +3061,97 @@ TEST(HolonHumanoidTest, TwoServersWalkTheSameG1ToTheBit) {
   EXPECT_EQ(std::memcmp(&sa.position, &sb.position, sizeof sa.position), 0);
 }
 
+// What a G1's motors draw is its avatar's energy (docs/MUJOCO.md "Energy"): its own ledger lines,
+// its power that draw and its distance the pelvis's, shown but not charged by default (the reserve
+// stays where it was); with the controller's `charge` the reserve pays it, refilled at resting
+// power, and the books balance; a charged robot whose reserve runs out stands. A client whose box
+// stands in for the robot books nothing.
+TEST(HolonHumanoidTest, AG1sMotorsDrawIntoItsLedger) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  using cvc::ariadne::avatar_energy;
+  const auto drawn = [](const avatar_energy &e) {
+    return e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle;
+  };
+  holon server(holon_role::server, humanoid_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  server.set_statics(room_statics(), 1);
+  server.add_participant("A", false, at(4.0, 0.0));
+  avatar_energy e0, e1, e2;
+  ASSERT_TRUE(server.energy("A", e0));
+  run(server, 240); // 2 s standing
+  ASSERT_TRUE(server.energy("A", e1));
+  EXPECT_NEAR(e1.ledger.time, 2.0, 1e-9);
+  EXPECT_NEAR(drawn(e1) / e1.ledger.time, 135.0, 5.0) << "a G1 standing";
+  EXPECT_NEAR(e1.power, 135.0, 5.0);
+  EXPECT_NEAR(e1.robot_mass, server.walker("A")->robot().mass(), 1e-12);
+  EXPECT_EQ(e1.reserve, e0.reserve) << "shown, not charged";
+  EXPECT_EQ(e1.ledger.robot_charged, 0.0);
+  EXPECT_NEAR(e1.ledger.residual(e1.reserve), 0.0, 1e-6);
+  avatar_intent walk;
+  walk.move = vec3{0.8, 0.0, 0.0};
+  walk.yaw = 0.0;
+  server.set_intent("A", walk);
+  run(server, 600); // 5 s at 0.8 m/s
+  ASSERT_TRUE(server.energy("A", e2));
+  const double t = e2.ledger.time - e1.ledger.time, d = e2.ledger.distance - e1.ledger.distance;
+  const double w = (drawn(e2) - drawn(e1)) / t;
+  std::printf("humanoid: standing %.1f W; walking 0.8 m/s %.1f W (motors %.1f, copper %.1f, idle "
+              "%.1f), %.2f m in 5 s, peak %.0f W, cost of transport %.2f (%.1f kg)\n",
+              drawn(e1) / e1.ledger.time, w, (e2.ledger.robot_motors - e1.ledger.robot_motors) / t,
+              (e2.ledger.robot_copper - e1.ledger.robot_copper) / t,
+              (e2.ledger.robot_idle - e1.ledger.robot_idle) / t, d, e2.ledger.peak_power,
+              (drawn(e2) - drawn(e1)) / (e2.robot_mass * 9.80665 * d), e2.robot_mass);
+  EXPECT_GT(w, 250.0);
+  EXPECT_GT(d, 3.0);
+  EXPECT_GE(e2.ledger.peak_power, w);
+  EXPECT_EQ(e2.reserve, e0.reserve);
+
+  // Charged: the reserve pays the draw, and resting power refills it.
+  holon_config cfg = humanoid_config();
+  cfg.rules.controllers.back().params["charge"] = 1.0;
+  cfg.rules.policy.energy.reserve_max = 1000.0;
+  cfg.rules.policy.energy.power_rest = 50.0; // less than it draws standing: it runs down
+  holon paid(holon_role::server, cfg);
+  paid.set_statics(room_statics(), 1);
+  paid.add_participant("A", false, at(4.0, 0.0));
+  paid.set_intent("A", walk);
+  run(paid, 120);
+  avatar_energy c;
+  ASSERT_TRUE(paid.energy("A", c));
+  EXPECT_NEAR(c.ledger.robot_charged, drawn(c), 1e-9);
+  EXPECT_NEAR(c.reserve, 1000.0 + c.ledger.refilled - drawn(c), 1e-6);
+  EXPECT_NEAR(c.ledger.residual(c.reserve), 0.0, 1e-6);
+  EXPECT_FALSE(paid.walker("A")->standing()) << "walking on its reserve";
+  // Its reserve runs out about 3 s on (1000 J at some 270 W net), and a stop finds a calm moment
+  // to stand within 5 s: 10 s on it stands, and stays standing (it draws more than the refill).
+  run(paid, 1200);
+  ASSERT_TRUE(paid.energy("A", c));
+  EXPECT_TRUE(c.exhausted);
+  EXPECT_EQ(c.reserve, 0.0);
+  EXPECT_GT(c.ledger.unpaid, 0.0);
+  EXPECT_NEAR(c.ledger.residual(c.reserve), 0.0, 1e-6);
+  EXPECT_TRUE(paid.walker("A")->standing()) << "out of reserve, a robot stands";
+  EXPECT_FALSE(paid.walker("A")->fallen());
+
+  // A client whose box stands in for the robot: no draw, no spending, the reserve as it was.
+  holon client(holon_role::client, humanoid_config());
+  client.set_statics(room_statics(), 1);
+  client.add_participant("A", true, at(4.0, 0.0));
+  ASSERT_EQ(client.walker("A"), nullptr);
+  avatar_energy b0, b1;
+  ASSERT_TRUE(client.energy("A", b0));
+  client.set_intent("A", walk);
+  run(client, 360);
+  ASSERT_TRUE(client.energy("A", b1));
+  EXPECT_EQ(b1.reserve, b0.reserve);
+  EXPECT_EQ(b1.power, 0.0);
+  EXPECT_EQ(b1.robot_mass, 0.0);
+  EXPECT_EQ(b1.ledger.work + b1.ledger.carried, 0.0);
+  EXPECT_GT(b1.ledger.distance, 1.0) << "the box still walks";
+}
+
 // A client predicts its humanoid with the walker's box unless it asks for the full model.
 TEST(HolonHumanoidTest, AClientPredictsWithTheWalkerUnlessAsked) {
   if (!humanoid_runs())

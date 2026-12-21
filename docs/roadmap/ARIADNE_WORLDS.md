@@ -2779,14 +2779,24 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - The robot then takes the 2 ms MuJoCo steps the holon's time has reached: floor(k dt / 2 ms)
     after k drives, 25 every 6 ticks at 120 Hz, by `g1_walker::advance`. So the policy keeps its
     trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
-  - The reserve is not spent. A robot that falls stands up again where it fell, since the policy
-    cannot get up. A teleport or respawn (`place`) stands the robot afresh.
+  - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
+    MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
+    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
+    0.8 m/s. It is shown, not charged: the reserve is not spent unless the controller's `charge`
+    param is set. Then the reserve pays the draw, and a robot whose reserve runs out stands.
+    Whether a robot should draw on the room's shared budget or on a battery of its own is open.
+  - With nothing asked, it stands still: the stand mode (`walk_stand`, docs/MUJOCO.md) stops the
+    policy, which would otherwise march in place.
+  - A robot that falls stands up again where it fell, since the policy cannot get up. A teleport
+    or respawn (`place`) stands the robot afresh.
 - **Where it runs** (`holon_config`).
   - A server holon, and so a host's local holon (OW7e's worker holon is a server-role holon),
     runs it for each avatar whose person's controller is humanoid@1: the room's person's, or a
     participant's own pick (below).
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
-    with the walker's box.
+    with the walker's box. That box books no energy (`avatar_kind::robot_stand_in`). The relay
+    publishes the robot's draw every half second (`participants.<pid>.energy.robot`), and the
+    Avatar window's Robot section shows it.
   - A client that predicts with it logs its robot's whole state (`avatar_world::save_humanoid`:
     the walker's snapshot and its drives) after each predicted step. A reconcile then takes the
     server's root without starting the stride over: the robot goes back as it was predicted at the
