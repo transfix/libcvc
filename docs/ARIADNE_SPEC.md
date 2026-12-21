@@ -649,8 +649,11 @@ A mounted module sees nothing of its parent's state unless the mount grants it a
 - Holes are planted when the mount is first drawn and torn down when its tree is replaced.
 
 A mount's `channels:` does for message channels what `link:` does for state: it names the
-channels outside its own that the module may use. A mount's `functions:` names the document's
-functions the module may call.
+channels outside its own that the module may use. Its modes are `link:`'s: `name: target` lets
+the module send and receive on `target`; `name: {to: target, mode: ro|rw}` lets it only receive
+unless the mode is `rw`, and a missing mode is `ro`. A `msg-send` on a receive-only grant fails
+with a `PermissionError` and sends nothing. A mount's `functions:` names the document's functions
+the module may call.
 
 ### 7.4 Isolation
 
@@ -4129,6 +4132,12 @@ The built-in classes:
 - `(print x…)` writes one line to the host's standard output: the arguments' printed forms
   (§11.1), separated by spaces. A string prints quoted. It gives nil. Lines printed by several
   programs at once never interleave.
+- When standard output is a terminal, each control character in the line is written as `\xNN`:
+  the C0 controls but tab and newline (and a carriage return before a newline), DEL, the C1
+  controls, and bytes that are not UTF-8. So a document's text cannot drive the user's terminal
+  (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
+- While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
+  instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";
@@ -4393,7 +4402,8 @@ Each reads and writes one node with no other write between: not another program,
 - A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
   with a leading `/` is the application's (a declared global); any other is private to the
   program's scope, unless a mount granted it. An undeclared channel under a `channels:` policy
-  fails (§8.1).
+  fails (§8.1). A `msg-send` on a channel a mount granted read-only fails with a
+  `PermissionError`, and nothing is sent (§7.3).
 - A receiver gets `{status path content_type payload}`. The payload is the value sent: a string
   stays a string and bytes stay bytes. The content type defaults to `text/plain` for a string and
   `application/octet-stream` for bytes.

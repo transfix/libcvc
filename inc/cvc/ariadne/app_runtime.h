@@ -360,6 +360,12 @@ public:
   // `listener` once per new warning, on the drain's thread; take_warnings() still returns every
   // one, so a host can both report them live and summarize them at exit. Null stops it.
   void set_warning_listener(std::function<void(const std::string &)> listener);
+  // Hear each line a program prints, while the host's full-screen UI owns stdout (the
+  // ariadne-stdio design, IO-Q10). With a listener, every program's print goes to the Runtime's
+  // queue in place of stdout (Runtime::set_print_capture), and drain() calls `listener` once per
+  // line, oldest first, on the drain's thread; lines the queue dropped are counted in a warning.
+  // Null: print writes to stdout again, once the lines still queued have gone to the old one.
+  void set_print_listener(std::function<void(const std::string &)> listener);
   // A host extension's warning (a scripting engine's), reported as the runtime's own are: to the
   // listener now, and in the next take_warnings().
   void add_warning(std::string warning);
@@ -600,6 +606,8 @@ private:
   std::function<void(const std::string &)> warningListener_; // set_warning_listener
   void post_warning(const std::string &warning);             // §5.24 to the app's feed
   void collect_warnings(); // the Runtime's new warnings -> pendingWarnings_, each to the listener
+  std::function<void(const std::string &)> printListener_; // set_print_listener
+  void collect_prints(); // the Runtime's queued print lines, each to printListener_
   std::vector<Widget> hostMenus_;            // set_host_menus: put in every mounted tree
   UiSizeControl hostUiSize_;                 // set_host_ui_size: the Controls window's first row
   // The Controls window's Display rows (hostUiSize_), ahead of everything else in it.
