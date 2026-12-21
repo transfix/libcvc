@@ -4343,8 +4343,9 @@ struct Runtime::Impl {
   std::string focused_app_;
   // ARIADNE_SHELL.md 4.9 (SH19) application `scope` to the front, as its Bring to front does: the
   // keys go to it (when it takes input), and its open windows are raised. `behind` (4.12): without
-  // the keys, behind the sheet or prompt showing, which the same frame raises again over them.
-  void bring_to_front(const std::string &scope, bool behind);
+  // the keys, behind the sheet or prompt showing, which the same frame raises again over them (a
+  // backend with Capabilities::raise_behind). How many of its windows it raised.
+  int bring_to_front(const std::string &scope, bool behind);
   std::optional<std::string> last_focus_window_; // the scope of the window focused last frame
   // This frame's, as the walk meets them, and the last whole frame's: the scope of the focused
   // window, of the window the pointer is over, of the text field that holds the keyboard.
@@ -12846,12 +12847,22 @@ void Runtime::Impl::pump_open_requests() {
             write<std::string>(app, entry + "uri", q.uri); // last: the entry is whole
           } else {
             // transfix/libcvc#2029 ... and, while its application runs, it comes to the front, as
-            // its Bring to front does; behind a sheet or prompt showing, without the keys.
+            // its Bring to front does; behind a sheet or prompt showing, without the keys, where
+            // the host raises a window without the focus. `front` only when its windows were.
             for (const auto &[sub, slot] : mount_slots_)
               if (slot.slot_key == slot_key && slot.as == as && slot.wrapper && is_app_scope(sub) &&
                   app_running(sub)) {
-                bring_to_front(sub, prompt_showing());
-                front = true;
+                const Capabilities caps = backend ? backend->capabilities() : Capabilities{};
+                const bool behind = prompt_showing();
+                if (!caps.windows)
+                  error = "not raised: this host draws no windows";
+                else if (behind && !caps.raise_behind)
+                  error = "not raised: a sheet or prompt is showing, and this host cannot raise a "
+                          "window behind one";
+                else if (bring_to_front(sub, behind) > 0)
+                  front = true;
+                else
+                  error = "not raised: none of its windows is open";
                 break;
               }
           }
@@ -14660,7 +14671,7 @@ bool Runtime::Impl::bare_event_allowed(const QueuedAction &a) {
   return false;
 }
 
-void Runtime::Impl::bring_to_front(const std::string &scope, bool behind) {
+int Runtime::Impl::bring_to_front(const std::string &scope, bool behind) {
   if (!behind && grants_of(scope))
     focused_app_ = scope;
   const auto raise = [&](const std::string &at) {
@@ -14668,19 +14679,25 @@ void Runtime::Impl::bring_to_front(const std::string &scope, bool behind) {
     if (behind)
       raise_behind_.insert(at);
   };
+  int raised = 0;
   for (const WindowsMenuPlan::Item &it : windows_menu.items)
     if (path_under(it.open_path, scope) && windows_menu_listed(it) &&
-        read_bool_or(app, it.open_path, 1) != 0)
+        read_bool_or(app, it.open_path, 1) != 0) {
       raise(it.raise_path);
+      ++raised;
+    }
   for (const RepeatedWindow &r : repeated_windows())
-    if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0)
+    if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0) {
       raise(r.raise_path);
+      ++raised;
+    }
   // Then the sheet or the ask showing, which the frame draws after every document's window: over
   // them again. A §5.32 dialog, the file picker and a modal window go over the rest every frame.
-  if (behind && !sheet_shown_.empty())
+  if (behind && raised > 0 && !sheet_shown_.empty())
     raise(resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise"));
-  if (behind && ask_shown_)
+  if (behind && raised > 0 && ask_shown_)
     raise(resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise"));
+  return raised;
 }
 
 bool Runtime::Impl::prompt_showing() const {

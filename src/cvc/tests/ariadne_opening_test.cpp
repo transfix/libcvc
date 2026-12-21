@@ -49,15 +49,17 @@ namespace {
 // "button:<label>", "item:<label>", "name:<label>" for a disabled item). `click` is a button's
 // label to click once, as drawn. `raised` keeps, across frames, each window the walk brought to
 // the front, as "<frame>:<how>:<title>": `focus` with the keys (focus_next_window), `lift`
-// without them (raise_next_window).
+// without them (raise_next_window, which it says it has while `lifts`).
 struct LogBackend : Backend {
   std::vector<std::string> log, raised;
   std::string click, raise_next;
   int disabled = 0, frame = 0;
+  bool lifts = true;
   Capabilities capabilities() const override {
     Capabilities c;
     c.windows = true;
     c.menubar = true;
+    c.raise_behind = lifts;
     return c;
   }
   void begin_frame() override {
@@ -755,6 +757,18 @@ TEST(AriadneOpeningRequest, AnApplicationAlreadyOpenComesToTheFrontAndTheAnswerS
     entries += peek(s.app, "ui.shell.apps." + c + ".uri") == s.uri("plain.ari") ? 1 : 0;
   EXPECT_EQ(entries, 1) << "the entry open on it is the answer";
   EXPECT_EQ(s.entry("plain", "requested_by"), "") << "and it is left as it was";
+  // With every window of it closed, nothing is raised, and the answer says so.
+  put(s.app, "ui.shell.includes.plain.tree.Plain.open", "0");
+  put(s.app, "ui.shell.includes.feed.front", "");
+  pump(s.rt(), 2);
+  const std::size_t closed = s.be.raised.size();
+  s.click("Open the link");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }));
+  EXPECT_EQ(s.in("feed", "opened"), "yes");
+  EXPECT_EQ(s.in("feed", "front"), "no");
+  EXPECT_TRUE(contains(s.in("feed", "why"), "none of its windows is open")) << s.in("feed", "why");
+  pump(s.rt(), 3);
+  EXPECT_EQ(s.be.raised_since(closed), "");
 }
 
 // The input rule holds as for any request: one with no input of the requester's in the last
@@ -829,6 +843,29 @@ TEST(AriadneOpeningRequest, WithTheSheetShowingTheMatchIsRaisedBehindIt) {
   EXPECT_EQ(focus_of(s), focus) << "the keys stay";
   EXPECT_TRUE(s.sheet_up());
   EXPECT_EQ(s.entry("keys", "status"), "asking");
+}
+
+// A host that cannot raise a window without the focus (tvision's hosted mode) raises nothing
+// behind the sheet: the answer has front #f and says why, and the keys stay where they were.
+TEST(AriadneOpeningRequest, WhereTheHostCannotRaiseBehindTheSheetTheAnswerSaysSo) {
+  Opening s("sh14_front_no_lift");
+  s.be.lifts = false;
+  ASSERT_EQ(s.open("feed", s.uri("feed.ari"), true), "open");
+  ASSERT_EQ(s.open("plain", s.uri("plain.ari"), true), "open");
+  ASSERT_EQ(s.open("keys", s.uri("keys.ari")), "asking") << s.entry("keys", "error");
+  ASSERT_TRUE(s.sheet_up());
+  const std::string focus = focus_of(s);
+  put(s.app, "ui.shell.includes.feed.link", s.uri("plain.ari"));
+  const std::size_t mark = s.be.raised.size();
+  s.click("Open the link");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }));
+  EXPECT_EQ(s.in("feed", "opened"), "yes") << "the entry open on it is still the answer";
+  EXPECT_EQ(s.in("feed", "front"), "no");
+  EXPECT_TRUE(contains(s.in("feed", "why"), "a sheet or prompt is showing")) << s.in("feed", "why");
+  pump(s.rt(), 3);
+  EXPECT_EQ(s.be.raised_since(mark), "") << "nothing raised";
+  EXPECT_EQ(focus_of(s), focus) << "the keys stay";
+  EXPECT_TRUE(s.sheet_up());
 }
 
 // With a prompt showing (a §5.32 message box, over every window), the match is raised behind it,
@@ -1169,4 +1206,183 @@ TEST(AriadneOpeningTerminal, TheSheetIsAWindowTvisionFrames) {
   EXPECT_EQ(peek(app, "ui.shell.apps.keys.status"), "open")
       << peek(app, "ui.shell.apps.keys.error") << "\n"
       << body;
+}
+
+// transfix/libcvc#2029 on the terminals: the feed asks for the other application while the sheet
+// is showing. Both are the catalog's, at the same place and size; the feed is clicked (in front,
+// with the focus), then the sheet, and the feed's request comes 0.3 s after its click.
+namespace {
+std::string placed(const char *doc, const char *window) {
+  std::string s = doc;
+  const std::string at = std::string("  - window: ") + window + "\n";
+  const std::size_t i = s.find(at);
+  if (i != std::string::npos)
+    s.insert(i + at.size(), "    pos: [960, 320]\n    size: [256, 160]\n");
+  return s;
+}
+
+// FTXUI, noting the title of the window each walk found with the focus.
+struct FocusFtxui : FtxuiBackend {
+  using FtxuiBackend::FtxuiBackend;
+  std::string focused;
+  void begin_frame() override {
+    focused.clear();
+    FtxuiBackend::begin_frame();
+  }
+  bool begin_window(const char *title, const char *id, const Size &size, float border,
+                    bool *p_open) override {
+    const bool shown = FtxuiBackend::begin_window(title, id, size, border, p_open);
+    if (window_focused())
+      focused = title;
+    return shown;
+  }
+};
+
+template <class Pred> bool term_until(Runtime &rt, Pred pred, const std::function<void()> &draw) {
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + seconds(10);
+  while (steady_clock::now() < deadline && !pred()) {
+    draw();
+    rt.drain();
+  }
+  draw();
+  return pred();
+}
+
+struct TermFront {
+  TempDir dir;
+  cvc::app app;
+  AppRuntime art{app, "ui.shell"};
+  explicit TermFront(const std::string &name, Backend &be) : dir(name) {
+    write_doc(dir.path, "feed.ari", placed(kFeed, "Feed"));
+    write_doc(dir.path, "plain.ari", placed(kPlain, "Plain"));
+    write_doc(dir.path, "keys.ari", kKeys);
+    art.set_backend(be);
+    art.load(write_doc(dir.path, "shell.ari", kShell).string());
+    cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
+  }
+  // The plain application, then the feed: the feed's window comes over it. Then the sheet, for a
+  // document that asks for keys.
+  bool open_all(const std::function<void()> &draw) {
+    Runtime &rt = art.runtime();
+    for (const char *as : {"plain", "feed"}) {
+      put(app, std::string("ui.shell.apps.") + as + ".catalog", "1");
+      put(app, std::string("ui.shell.apps.") + as + ".uri",
+          (dir.path / (std::string(as) + ".ari")).generic_string());
+      if (!term_until(rt, [&] { return open(as); }, draw))
+        return false;
+      draw();
+    }
+    put(app, "ui.shell.includes.feed.link", (dir.path / "plain.ari").generic_string());
+    put(app, "ui.shell.apps.keys.uri", (dir.path / "keys.ari").generic_string());
+    return term_until(rt, [&] { return peek(app, "ui.shell.apps.keys.status") == "asking"; }, draw);
+  }
+  std::string in(const std::string &key) { return peek(app, "ui.shell.includes.feed." + key); }
+  bool open(const char *as) {
+    return peek(app, std::string("ui.shell.apps.") + as + ".status") == "open";
+  }
+};
+} // namespace
+
+// FTXUI: the match is raised behind the sheet, over the feed, and the sheet keeps the focus.
+TEST(AriadneOpeningTerminal, InFtxuiTheMatchIsRaisedBehindTheSheetWhichKeepsTheFocus) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  FocusFtxui be{FtxuiBackend::Options{}};
+  TermFront t("sh14_front_ftxui", be);
+  Runtime &rt = t.art.runtime();
+  std::string screen;
+  const auto draw = [&] { screen = be.render_to_string(rt, 160, 40); };
+  ASSERT_TRUE(t.open_all(draw)) << screen;
+  ASSERT_TRUE(term_until(
+      rt, [&] { return screen.find("Open Keys?") != std::string::npos; }, draw))
+      << screen;
+  const auto press = [&](const std::string &label) {
+    int x = 0, y = 0;
+    if (!find_cell(screen, label, x, y))
+      return false;
+    be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, x, y));
+    be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, x, y));
+    draw();
+    return true;
+  };
+  // The feed's window, opened last, is over the plain one's.
+  ASSERT_EQ(screen.find("plain body"), std::string::npos) << screen;
+  ASSERT_TRUE(press("Open it soon")) << screen;
+  ASSERT_NE(screen.find("Open it soon"), std::string::npos) << "the feed in front\n" << screen;
+  ASSERT_TRUE(press("In its own words")) << screen;
+  ASSERT_EQ(be.focused, "Open Keys?") << "the sheet has the focus\n" << screen;
+  ASSERT_TRUE(term_until(rt, [&] { return !t.in("front").empty(); }, draw)) << screen;
+  EXPECT_EQ(t.in("opened"), "yes") << t.in("why");
+  EXPECT_EQ(t.in("front"), "yes") << t.in("why");
+  draw();
+  EXPECT_NE(screen.find("plain body"), std::string::npos) << "raised over the feed\n" << screen;
+  EXPECT_EQ(screen.find("Open it soon"), std::string::npos) << screen;
+  EXPECT_NE(screen.find("Open Keys?"), std::string::npos) << "the sheet still showing\n" << screen;
+  EXPECT_EQ(be.focused, "Open Keys?") << "and it keeps the focus";
+  // With the focus in the feed when the request comes, it stays there: nothing behind the sheet
+  // takes it, the sheet included.
+  put(t.app, "ui.shell.includes.feed.tree.Feed.raise", "1"); // the feed in front, with the focus
+  put(t.app, "ui.shell.includes.feed.front", "");
+  draw();
+  draw();
+  ASSERT_EQ(be.focused, "Feed") << screen;
+  ASSERT_TRUE(press("Open it soon")) << screen;
+  ASSERT_TRUE(term_until(rt, [&] { return !t.in("front").empty(); }, draw)) << screen;
+  EXPECT_EQ(t.in("front"), "yes") << t.in("why");
+  draw();
+  EXPECT_NE(screen.find("plain body"), std::string::npos) << "raised over the feed\n" << screen;
+  EXPECT_EQ(be.focused, "Feed") << "the focus stays where it was";
+}
+
+// tvision (FTXUI hosted) raises a window only by selecting it, which would take the focus from
+// the sheet: the match is not raised, and the answer has front #f and says why.
+TEST(AriadneOpeningTerminal, InTvisionTheMatchIsNotRaisedBehindTheSheetAndTheAnswerSaysSo) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  FtxuiBackend::Options o;
+  o.hosted = true;
+  FtxuiBackend be(o);
+  TermFront t("sh14_front_hosted", be);
+  Runtime &rt = t.art.runtime();
+  bool plain_raised = false;
+  const auto draw = [&] {
+    be.render_to_string(rt, 100, 40);
+    for (const FtxuiBackend::HostedWindow &w : be.hosted_windows())
+      plain_raised = plain_raised || (w.title == "Plain" && w.raise);
+  };
+  const auto window_id = [&](const std::string &title) {
+    for (const FtxuiBackend::HostedWindow &w : be.hosted_windows())
+      if (w.title == title)
+        return w.id;
+    return std::string();
+  };
+  ASSERT_TRUE(t.open_all(draw));
+  ASSERT_TRUE(term_until(rt, [&] { return !window_id("Open Keys?").empty(); }, draw));
+  const std::string feed = window_id("Feed");
+  ASSERT_FALSE(feed.empty());
+  const TermRows rows = be.render_window(feed, 40, 12);
+  int bx = -1, by = -1;
+  for (std::size_t r = 0; r < rows.size() && bx < 0; ++r) {
+    const std::string line = row_text(rows, r);
+    if (const std::size_t at = line.find("Open it soon"); at != std::string::npos) {
+      bx = 0;
+      for (std::size_t i = 0; i < at; ++i)
+        if ((static_cast<unsigned char>(line[i]) & 0xC0) != 0x80)
+          ++bx;
+      by = static_cast<int>(r);
+    }
+  }
+  ASSERT_GE(bx, 0);
+  be.feed_window(rt, feed, TermEvent::mouse_event(TermEvent::Mouse::Press, bx, by));
+  be.feed_window(rt, feed, TermEvent::mouse_event(TermEvent::Mouse::Release, bx, by));
+  plain_raised = false;
+  ASSERT_TRUE(term_until(rt, [&] { return !t.in("front").empty(); }, draw));
+  EXPECT_EQ(t.in("opened"), "yes") << t.in("why");
+  EXPECT_EQ(t.in("front"), "no");
+  EXPECT_TRUE(contains(t.in("why"), "a sheet or prompt is showing")) << t.in("why");
+  draw();
+  draw();
+  EXPECT_FALSE(plain_raised) << "the host was never told to raise it";
+  EXPECT_FALSE(window_id("Open Keys?").empty()) << "the sheet still showing";
 }

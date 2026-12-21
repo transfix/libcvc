@@ -542,6 +542,7 @@ struct Capabilities {
   bool button_selected = false; // button_with draws a chosen button pressed in: button.selected
   bool context_menu = false;    // begin_context_menu opens right-click menus: ui.context_menu
   bool menu_icon = false;       // menu_item_with draws MenuItemLook's icon or letter: menu.icon
+  bool raise_behind = false;    // raise_next_window raises a window without the focus (4.12)
 };
 
 // §5.30 what a right-click menu (`context_menu:`) is over: an item (a group, a viewport), a

@@ -2904,6 +2904,7 @@ Capabilities FtxuiBackend::capabilities() const {
   c.rich_text = true;                  // a paragraph; Tab reaches each link, Enter activates it
   c.button_selected = true;            // [>label<], bold
   c.context_menu = true;               // §5.30 the Menu key, Shift+F10, a right-click
+  c.raise_behind = !m_->opt.hosted;    // up the stack, focus_win kept (tvision's raise selects)
   return c;
 }
 

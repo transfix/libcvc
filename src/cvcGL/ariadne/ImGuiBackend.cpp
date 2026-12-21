@@ -1162,6 +1162,7 @@ ariadne::Capabilities ImGuiBackend::capabilities() const {
   c.button_selected = true;
   c.context_menu = true;
   c.menu_icon = true;
+  c.raise_behind = true; // to the display front with no SetNextWindowFocus
   return c;
 }
 

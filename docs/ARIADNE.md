@@ -8814,10 +8814,14 @@ false:
 (app-open URI [OPTS])  open URI as the shell's own application, beside this one: an entry in the
                        first mounts: slot of the nearest document around it that has one, with
                        requested_by (this application's name) and from (OPTS's "from", text).
-                       {opened kind error}: kind is ari, aria or other (the media type, then the
-                       extension); for other, or an error, nothing opens. Taken only within a
-                       second of this application's own input (a click, a key, a link in its
-                       window), counted to the call; otherwise {opened #f, error "dropped: ..."}
+                       {opened kind error front}: kind is ari, aria or other (the media type, then
+                       the extension); for other, or an error, nothing opens. An entry of that
+                       slot already open on URI is the answer: while it runs it comes to the
+                       front, as its Bring to front does. front is #t when its windows were
+                       raised; #f for a new entry, or with error "not raised: ..." when none was.
+                       Taken only within a second of this application's own input (a click, a
+                       key, a link in its window), counted to the call; otherwise {opened #f,
+                       front #f, error "dropped: ..."}
 (app-info URI)         a document's meta:, fetched and read without running any of it: {ok kind
                        name description icons origin pinned publisher signature size error}
 ```
@@ -8825,6 +8829,15 @@ false:
 A URI that is not a link must be one the requester may read itself (a `file:` one's directory, a
 `remote:` one nothing local); a relative one resolves against its own document. A document with
 no slot gets a `RuntimeError` from its own `(app-open)` (`app-info` needs none).
+
+An application brought to the front by `(app-open)` gets the focus and has its open windows
+raised, as *Bring to front* in its menu does. While a sheet or prompt is showing (the opening
+sheet, an ask, a dialog or a modal window), its windows are raised behind it, and the focus stays
+where it was. arigl (ImGui) and `ari` (FTXUI) can do that; in tvision nothing is raised behind a
+sheet, and the answer has `front #f` and an `error` saying so. Every window of it closed is
+`front #f` too. So a "go there" button can use one call whether the other application is open or
+not, and show its own directions when `front` is false. An older libcvc's answer has no `front`,
+so a document that reads it with `get-attr` should allow for it being missing.
 
 **Opening documents from files and the network** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md)
 4.12, 4.13, SH14). A slot with `opening:` opens a document whose principal is `file:` or
