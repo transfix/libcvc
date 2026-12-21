@@ -3,7 +3,7 @@
 # (FFmpeg, where it is found), the image decoders, the glTF and mesh readers, the volume readers,
 # the YAML parser with the .ari loader, and the archive reader; then what the shell parses from a
 # sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate, and the
-# buffers it sends).
+# buffers it sends); and a UI theme document (ARIADNE_THEMES.md 10).
 #
 # Without libFuzzer each harness links the standalone driver (fuzz_driver.cpp) and ctest runs a
 # short smoke pass of it, fuzz_<name>_smoke (label `fuzz`): its own seeds, then
@@ -90,6 +90,13 @@ cvc_add_fuzzer(fuzz_sh17_buffers)
 if(CVC_SANDBOX_PROCESSES_ENABLED)
   cvc_add_fuzzer(fuzz_sh17_pipe)
 endif()
+
+# 8. A UI theme document (docs/roadmap/ARIADNE_THEMES.md 10): the YAML parser and read_ui_theme's
+# caps, its bases among the built-ins, the look resolved, its contrast, its terminal colours.
+# Seeded with the built-in themes, read from the source tree.
+cvc_add_fuzzer(fuzz_ui_theme)
+target_compile_definitions(
+  fuzz_ui_theme PRIVATE CVC_FUZZ_ARIADNE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../ariadne")
 
 # A deep document parses on the hosts' stack (CMake/CvcHostStack.cmake), and so it does here.
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../CMake/CvcHostStack.cmake")

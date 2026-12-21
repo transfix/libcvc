@@ -563,15 +563,15 @@ TEST(AriSchema, ABadYamlIsAnError) {
 TEST(AriSchema, ARegisteredOrDeclaredBlockIsAllowed) {
   SKIP_WITHOUT_VALIDATOR();
   cvc::app app;
-  const std::string doc = "theme: {name: midnight}\nwindows: []\n";
+  const std::string doc = "mood: {name: midnight}\nwindows: []\n";
   EXPECT_FALSE(validate_string(app, doc).ok()) << "an unknown block";
-  register_ari_block(app, "theme", [](const Value &, LoadResult &) {});
+  register_ari_block(app, "mood", [](const Value &, LoadResult &) {});
   const ValidationResult registered = validate_string(app, doc);
   EXPECT_TRUE(registered.ok()) << all_issues(registered.issues);
   cvc::app other; // registered on `app` only
   EXPECT_FALSE(validate_string(other, doc).ok());
   const ValidationResult declared =
-      validate_string(other, "customs:\n  - block: theme\ntheme: {name: midnight}\n");
+      validate_string(other, "customs:\n  - block: mood\nmood: {name: midnight}\n");
   EXPECT_TRUE(declared.ok()) << all_issues(declared.issues);
 }
 

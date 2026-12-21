@@ -117,7 +117,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "requires",     "keys",      "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",    "clock",        "menu_collapse", "notifications", "prototypes",
     "context_menu", "state",     "main_window",  "front",         "contributes",   "shares",
-    "saved",        "app_menus", "dsl"};
+    "saved",        "app_menus", "dsl",          "theme"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -7765,6 +7765,19 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   if (doc.IsMap()) { // ARIADNE_SHELL.md 4.14 its main window, its front key, its own pages
     if (doc["main_window"])
       r.root.main_window = parse_main_window(ctx, doc["main_window"]);
+    // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15): theme: is a theme document's block, a document
+    // that holds only meta: and theme:, which read_ui_theme reads and nothing loads. In any other
+    // document the block is ignored.
+    if (doc["theme"])
+      for (const auto &kv : doc) {
+        const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (k != "meta" && k != "theme" && k.rfind("x-", 0) != 0) {
+          ctx.warn("ari: this document has a " + k +
+                   ": block, so it is no theme document (which holds only meta: and theme:): its "
+                   "theme: was ignored (docs/roadmap/ARIADNE_THEMES.md 3.1)");
+          break;
+        }
+      }
     if (const YAML::Node fr = doc["front"]) {
       r.root.front = fr.IsScalar() ? fr.Scalar() : std::string();
       if (r.root.front.empty() || r.root.front.front() == '(') {

@@ -5067,28 +5067,28 @@ TEST(AriadneLoader, CustomTopLevelBlockRegistered) {
   SKIP_WITHOUT_YAML();
   cvc::app app;
   // Capture-free parser (the registry is process-global and outlives this test).
-  register_ari_block(app, "theme", [](const Value &content, LoadResult &out) {
-    out.extras.emplace_back("theme", content);
-    out.warnings.push_back("theme applied: " + content.str("name"));
+  register_ari_block(app, "mood", [](const Value &content, LoadResult &out) {
+    out.extras.emplace_back("mood", content);
+    out.warnings.push_back("mood applied: " + content.str("name"));
   });
-  EXPECT_TRUE(has_ari_block(app, "theme"));
+  EXPECT_TRUE(has_ari_block(app, "mood"));
   LoadResult r = load_string(app, R"(
 meta: { min_libcvc: "0.0.0" }
-theme:
+mood:
   name: midnight
   accent: [0.1, 0.2, 0.3]
 windows: [ { window: W, children: [ { text: "x" } ] } ]
 )");
   ASSERT_TRUE(r.ok) << r.error;
   ASSERT_EQ(r.extras.size(), 1u);
-  EXPECT_EQ(r.extras[0].first, "theme");
+  EXPECT_EQ(r.extras[0].first, "mood");
   EXPECT_EQ(r.extras[0].second.str("name"), "midnight");
   const Value *accent = r.extras[0].second.find("accent");
   ASSERT_NE(accent, nullptr);
   EXPECT_TRUE(accent->is_seq());
   bool warned = false;
   for (const std::string &w : r.warnings)
-    if (w.find("theme applied: midnight") != std::string::npos)
+    if (w.find("mood applied: midnight") != std::string::npos)
       warned = true;
   EXPECT_TRUE(warned);
   EXPECT_NE(find(r.root, Kind::Window), nullptr); // the built-in windows block still parsed
