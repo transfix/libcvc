@@ -1076,6 +1076,29 @@ sync `scheduler` has no runs.
 Sliced data work ([Sliced work](#sliced-work), `data.step_nodes`) is another thing again: deep-data
 work split into data steps.
 
+**How a slice ends** (`cvc/state/state_exec/activation.h`, W-1). Three things run a slice at a time,
+and each reports the end in the same words, a `poll_result`:
+- a pick on the async scheduler, for its process: `async_scheduler::last_poll()` and
+  `last_poll_pid()`, read after `sync_step()` or a run;
+- an engine's activation: `ScriptActivation::poll(slice)`, which is `step(slice)` and then
+  `ScriptSlice::outcome()`;
+- a guest's export call: `Call::poll(gas)` (`src/ariadne_wasm/guest_runtime.h`), whose `Call::State`
+  is `poll_state`.
+
+| `poll_state` | A pick's process | An engine's slice | A guest's call |
+|---|---|---|---|
+| `sliced` | ready or running: more to do | none of finish, yield, await or call | its gas ran out |
+| `waiting` | waiting or paused | yield_frame, await or call | an async import is pending |
+| `done` | terminated | finish | it returned |
+| `trapped` | failed or killed | `step()` threw | it trapped |
+
+A waiting end carries what it waits on (`poll_wait`): `frame` (a yield, `(await #f)`), `future`
+(an engine's await), `call` (an engine's call), `message` (`msg-recv`), `timer` (`sleep`), `lock`
+(`with-lock`), or `other`. `steps` is what the slice charged, in DSL steps: a pick's is what
+`run()` counts for it, a run's whole length. A guest's poll counts gas instead, and the engine
+converts at `wasm_gas_per_step`. Reporting changes nothing about how any of them runs: an Ariadne
+lane still runs a DSL process a step a pick.
+
 ### Execution Groups and the Pool
 
 Threaded execution's Stage 1a (STATE_EXEC_THREADED.md 4.1, 4.2, 4.9, 4.12) runs programs on
