@@ -43,6 +43,7 @@
 #include <cvc/state/state_exec/types.h>           // value_t
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -1750,6 +1751,10 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
                                (found.error.empty() ? "no such document" : found.error));
     path = found.canonical;
   }
+  // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15) a theme document opened on its own: the appearance
+  // gallery, drawn in it for this run. Nothing of the theme's is mounted, and nothing is saved.
+  if (const std::string gallery = theme_gallery_for(path); !gallery.empty())
+    path = gallery;
   LoadResult lr = load_file(app_, path);
   if (!lr.ok)
     throw std::runtime_error(lr.error.empty() ? ("AppRuntime.load: failed to load " + path)
@@ -2172,6 +2177,42 @@ bool under_root(const std::string &key, const std::vector<std::string> &roots) {
   return false;
 }
 } // namespace
+
+void AppRuntime::set_system_appearance(const std::string &mode) { rt_.set_system_appearance(mode); }
+
+void AppRuntime::set_appearance(const std::string &theme) {
+  std::string t = theme;
+  // A path is the working directory's, where the command line was typed.
+  if (is_ui_theme_uri(t) && t.find("://") == std::string::npos) {
+    std::error_code ec;
+    const std::filesystem::path abs = std::filesystem::absolute(t, ec);
+    if (!ec)
+      t = abs.lexically_normal().string();
+  }
+  rt_.set_appearance_override(t);
+}
+
+std::string AppRuntime::theme_gallery_for(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return std::string();
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  // Cheap first: a theme document has a theme: block at the start of a line.
+  if (!(text.rfind("theme:", 0) == 0 || text.find("\ntheme:") != std::string::npos) ||
+      !is_ui_theme_document_text(text))
+    return std::string();
+  const UriResult g = resolve(app_, "cvc://components/appearance_gallery.ari");
+  std::error_code ec;
+  if (!g.ok || !std::filesystem::is_regular_file(g.canonical, ec))
+    throw std::runtime_error("AppRuntime.load: " + path +
+                             " is a theme document, drawn in the appearance gallery, and "
+                             "cvc://components/appearance_gallery.ari was not found: " +
+                             (g.error.empty() ? "no such document" : g.error));
+  std::error_code aec;
+  const std::filesystem::path abs = std::filesystem::absolute(path, aec);
+  rt_.set_appearance_override(aec ? path : abs.lexically_normal().string());
+  return g.canonical;
+}
 
 void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
   if (!kept_)

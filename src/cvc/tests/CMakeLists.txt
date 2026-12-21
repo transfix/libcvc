@@ -12,6 +12,8 @@ add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
 # UI themes, the model (docs/roadmap/ARIADNE_THEMES.md, TH1).
 add_executable(ariadne_ui_theme_test ariadne_ui_theme_test.cpp)
+# The look in the core (ARIADNE_THEMES.md section 4, TH2).
+add_executable(ariadne_appearance_test ariadne_appearance_test.cpp)
 # ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
 add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
 add_executable(ariadne_doc_fetch_test ariadne_doc_fetch_test.cpp)
@@ -569,6 +571,7 @@ set(TEST_TARGETS
   ariadne_loader_test
   ariadne_schema_test
   ariadne_ui_theme_test
+  ariadne_appearance_test
   ariadne_doc_coverage_test
   ariadne_doc_fetch_test
   ariadne_scene_tf_test
@@ -1073,6 +1076,14 @@ target_link_libraries(ariadne_ui_theme_test
 )
 target_compile_definitions(ariadne_ui_theme_test
   PRIVATE CVC_UI_THEME_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(ariadne_appearance_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_definitions(ariadne_appearance_test
+  PRIVATE CVC_APPEARANCE_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 target_link_libraries(ariadne_doc_fetch_test
   PRIVATE
@@ -3814,6 +3825,7 @@ cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
 cvc_discover_tests(ariadne_ui_theme_test)
+cvc_discover_tests(ariadne_appearance_test)
 cvc_discover_tests(ariadne_doc_coverage_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
 cvc_discover_tests(ariadne_scene_tf_test)

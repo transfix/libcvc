@@ -47,6 +47,7 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--credential-env",
                                        "--e2ee-store",
                                        "--settings-dir",
+                                       "--appearance",
                                        "--settle",
                                        "--click",
                                        "--timeout",
@@ -205,6 +206,13 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.settings_dir = value;
+  } else if (a == "--appearance") {
+    if (value.empty()) {
+      o.error = "--appearance needs a theme: default, an installed theme's id, or a theme "
+                "document's path";
+      return false;
+    }
+    o.appearance = value;
   } else if (a == "--graphics") {
     if (value != "auto" && value != "kitty" && value != "sixel" && value != "iterm" &&
         value != "color" && value != "mono") {
@@ -443,6 +451,9 @@ std::string host_flags_help() {
          "  --no-saved-settings    run: keep nothing across runs (a document's saved: block)\n"
          "  --settings-dir DIR     run: keep a document's saved: settings in DIR, not in the\n"
          "                         user's config dir (cvc/shell)\n"
+         "  --appearance THEME     draw in THEME this run (default, an installed theme's id, or a\n"
+         "                         theme document's path), without the user's overrides; saves\n"
+         "                         nothing\n"
          "  --oidc-issuer ISSUER   documents may sign in (oidc-sign-in) with ISSUER only; allows\n"
          "                         its origin (repeatable)\n"
          "  --oidc-client I=ID     sign in to issuer I as client ID, the launcher's registration\n"

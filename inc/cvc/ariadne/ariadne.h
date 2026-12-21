@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cvc/ariadne/appearance.h> // UiLook, UiThemeFolders (ARIADNE_THEMES.md section 4)
 #include <cvc/ariadne/input.h> // InputEvent — Runtime::post_input feeds on_key/on_pointer (§4.6)
 #include <cvc/ariadne/keys.h>  // KeyBinding — set_key_bindings
 #include <cvc/ariadne/requires.h> // HostFacts — what this host provides (requires:, has?)
@@ -477,6 +478,23 @@ public:
   // called, so a host asks before it draws the frame (AppRuntime tells its SceneAdapter, which
   // stops drawing a main view nothing would see).
   bool main_window_shows_scene();
+
+  // ---- the look (docs/roadmap/ARIADNE_THEMES.md section 4) ----
+  // The system's mode as the host can tell it (4.4): "dark", "light", or "" when it cannot.
+  // Mirrored to ariadne.appearance.system; under mode: system the look follows it.
+  void set_system_appearance(const std::string &mode);
+  // The host's --appearance: `default`, an installed theme's id, or a theme document's absolute
+  // path or URI, drawn this run in place of the user's theme and without their overrides; their
+  // settings are left as they are. "" (the default) draws theirs.
+  void set_appearance_override(const std::string &theme);
+  // Where the theme catalogue is read from; default_ui_theme_folders() until this is called.
+  // Read again at the next frame that needs it.
+  void set_ui_theme_folders(UiThemeFolders folders);
+  // Read the catalogue again at the next frame: a theme was installed or removed (7.3).
+  void refresh_ui_themes();
+  // The look last resolved and handed to the backend (Backend::apply_ui_look); `default`'s dark
+  // variant before the first frame.
+  UiLook ui_look() const;
   // docs/roadmap/ARIADNE_SHELL.md 4.4 (SH6): the front application, the one the document's front:
   // key names, as its sub-prefix, while it is open and has a scene this host can show (gl.scene);
   // "" otherwise. AppRuntime has its scene adapter draw that scene in the main view
