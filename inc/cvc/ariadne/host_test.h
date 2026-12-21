@@ -26,7 +26,10 @@ inline constexpr double kDefaultTestTimeoutSeconds = 30.0;
 // How one document's test run went.
 struct TestOutcome {
   std::vector<std::string> failures; // each: what failed, and in which program
-  std::size_t tests = 0;             // tests: cases that ran to an end
+  // What the report says beside them, and that fails nothing: each optional requires: entry the
+  // host lacks (is_optional_requirement_warning), which the document said it copes without.
+  std::vector<std::string> notes;
+  std::size_t tests = 0; // tests: cases that ran to an end
   double seconds = 0;
   bool passed() const { return failures.empty(); }
 };
@@ -59,8 +62,9 @@ public:
   // On the host's fresh app: a test checks what a document does, not how fast. A program's time
   // backstop (ariadne.limits.action_max_time, 0.1 s in a running app) becomes --action-time, else
   // the run's timeout, so a Debug build or a slow CI runner does not kill one that is merely slow.
-  // The step cap still stops a runaway.
-  void limit_action_time(cvc::app &app) const;
+  // The step cap (ariadne.limits.action_max_steps, 5000) still stops a runaway; --max-steps N
+  // sets it for the run, and a tests: case's own max_steps: for that case.
+  void limit_actions(cvc::app &app) const;
   // Load the document (with --mounted, as the one application of a shell document made for the
   // run), then run frames until it quits, its tests: have all ended, --frames N frames have run,
   // or the timeout. Its tests start after the first frame, one at a time, in document order. The
@@ -70,6 +74,10 @@ public:
   TestOutcome finish();
 
 private:
+  // A warning the document's load (or, --mounted, its mount) gave: a note when it says only that
+  // an optional requires: entry is absent, else a failure.
+  void load_warning(const std::string &w);
+
   const HostOptions &o_;
   std::string path_;
   double timeout_;
