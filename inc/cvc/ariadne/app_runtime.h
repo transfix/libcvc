@@ -251,16 +251,18 @@ public:
 
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): keep what the document's saved: block names across
   // runs in `store` (saved_settings.h), under its meta.name: the leaves under those keys, and its
-  // applications' remembered answers, budgets and settings pages, each under its principal and its
-  // document. Off (null, the default) unless called, and nothing is kept for a document without a
-  // saved: block; ari run and arigl call it unless --no-saved-settings. Call before load().
+  // applications' remembered answers, budgets, settings pages and own saved: keys
+  // (transfix/libcvc#2030), each under its principal and its document. Off (null, the default)
+  // unless called, and nothing is kept for a document without a saved: block; ari run and arigl
+  // call it unless --no-saved-settings. Call before load().
   //
   // load() writes the kept leaves back after the document's state: and before its init:, and each
-  // application's record goes back as it opens (its answers before they are read, its budget and
-  // values before its init:). What changes is written back, the whole text in one step, at most
-  // four times a second from drain(), and when this runtime goes. What the store refuses (a file
-  // another user owns, or others can write) is posted to the feed, and nothing is read from it or
-  // written over it.
+  // application's record goes back as it opens (its answers before they are read, its budget,
+  // values and saved: keys' leaves before its init:). While a document's settings are kept, the
+  // saved.mounted capability holds. What changes is written back, the whole text in one step, at
+  // most four times a second from drain(), and when this runtime goes. What the store refuses (a
+  // file another user owns, or others can write) is posted to the feed, and nothing is read from it
+  // or written over it.
   void set_settings_store(std::shared_ptr<SettingsStore> store);
   // Write what changed since the last write now. "" or what went wrong (also posted).
   std::string save_settings();

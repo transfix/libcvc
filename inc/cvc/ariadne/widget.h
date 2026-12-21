@@ -841,6 +841,11 @@ struct WidgetNode {
   // host's relay pool joins as the application opens (Runtime::set_mount_hook). Null otherwise.
   std::shared_ptr<const Value> relay;
 
+  // transfix/libcvc#2030: a mounts: entry's fragment's saved: keys, relative to its scope, whose
+  // leaves the host keeps across runs in the application's record (Runtime::KeptApp::saved). Out
+  // of line, as `relay` is. Null for a load: module, and for a fragment that keeps none.
+  std::shared_ptr<const std::vector<std::string>> saved;
+
   // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounted fragment's scene:, scenes:, data:,
   // assets: and keys:, and the load:'s view: and background: (mount_scene.h). The Runtime binds its
   // datasets at the sub-prefix as it opens, and a host with a scene realizes its scene there. Only

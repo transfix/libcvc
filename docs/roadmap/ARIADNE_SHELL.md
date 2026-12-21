@@ -1877,7 +1877,8 @@ Saving them across runs (SH16):
 [`saved_settings.h`](../../inc/cvc/ariadne/saved_settings.h)).
 
 - **What a document keeps.** A top-level `saved:` names the keys whose leaves outlive the run (a
-  key or a list; only the outermost document's counts, a fragment's warns). `shell.ari` has
+  key or a list; the outermost document's names its own file's, a `mounts:` entry's its record's,
+  below, and a `load:` module's warns). `shell.ari` has
   `saved: [shell.settings]`, so every setting under it is kept: the main window and the override
   (SH18), *Pause applications whose scene is not shown* (SH3), and SH14's settings and trusted
   publishers, which SH14 keeps under `shell.settings` too (see *The split with SH14* below). With
@@ -1886,14 +1887,33 @@ Saving them across runs (SH16):
   the same id gets nothing). The record holds its answers while *Remember* is ticked
   (every leaf under `<prefix>.ariadne.grants.<key>`: allowed, denied, remember, and SH14's
   `consent` beside them), its budget
-  (`shell.apps.<as>.budget.*`, 4.11), and the values its `contributes: settings:` pages bind or edit
-  (4.14), relative to its scope. *Permissions...* gained the same *Remember* box as the asking
-  dialog, writing the same key, so a withdrawal is kept the same way.
+  (`shell.apps.<as>.budget.*`, 4.11), the values its `contributes: settings:` pages bind or edit
+  (4.14), relative to its scope, and the leaves under its own `saved:` keys (below).
+  *Permissions...* gained the same *Remember* box as the asking dialog, writing the same key, so a
+  withdrawal is kept the same way.
+- **An application's own keys** (transfix/libcvc#2030). A `mounts:` entry's document may have a
+  `saved:` of its own, as it would run alone: the loader carries it on the entry's wrapper
+  (`Widget::saved`, a `load:` module's warns as before), the Runtime hands it to AppRuntime with
+  the record's other keys (`Runtime::KeptApp::saved`, under its scope), and its leaves are kept in
+  the record's `leaves`, relative to its scope. They go back only in the call made the first time
+  it opens in a run, after its `state:` seeds and before its `init:` (made now for an application
+  with neither, when it has `saved:` keys), over its seeds, and only under the keys its `saved:`
+  names then, whatever the record says. The outermost document's leaves never hold them, so the
+  shell's own settings stay its own, and they are kept up to `kSavedAppMax` (256 KB, keys and
+  values together; past it the last that fit stay, with a warning once), so a mounted application,
+  a sandboxed one included, cannot grow the file past `kSavedTextMax` and stop the shell's own
+  from being written. `(has? "saved.mounted")` holds while the outermost document's
+  settings are kept (a store, and a `saved:` block it could read), so an application can tell its
+  user whether what it keeps will last (the sublevels hub client's favorites, which it said lasted
+  only until it closed).
 - **The format.** One JSON text per document (`cvc-saved-settings/1`): `leaves` (relative key to
-  value) and `apps` (principal, uri, answers, budget, values), keys sorted, so the same settings
-  write the same text. Reading it back takes only keys that are plain state paths and string
-  values, and the runtime writes back only leaves under the document's `saved:` keys, and an
-  application's values only under its own scope, whatever the file says.
+  value) and `apps` (principal, uri, answers, budget, values, leaves), keys sorted, so the same
+  settings write the same text. Reading it back takes only keys that are plain state paths and
+  string values, and the runtime writes back only leaves under the document's `saved:` keys, an
+  application's values only under its own scope, and an application's own leaves only under its
+  `saved:` keys, whatever the file says. A record's `leaves` came in #2030 in the same format: a
+  file without them reads as before, and a libcvc before #2030 reads a file with them, leaving them
+  out.
 - **Natively**, `file_settings_store`: `<config dir>/shell/<meta.name>.settings`, the config dir
   being the credential store's (`%LOCALAPPDATA%\cvc` on Windows, else `$XDG_CONFIG_HOME/cvc` or
   `~/.config/cvc`). It is written through the credential store's own writer
@@ -1943,11 +1963,19 @@ Saving them across runs (SH16):
   writing what changed; nothing kept without `saved:`; an application's answers, budget and values
   coming back as it opens (it opens holding the remembered token), not for another document at
   the same id, its own coming back when it takes an id from another document in a slot with
-  `opening:` (after SH14's clear), and its answers dropped when *Remember* is unticked; two apps
-  keeping apart; the
+  `opening:` (after SH14's clear), and its answers dropped when *Remember* is unticked; an
+  application's own `saved:` keys (#2030) kept in its record and back over its seeds before its
+  `init:`, a key outside them (or a tampered record's) not written back and dropped, the cap
+  keeping what fit last while the shell's own are still written, another
+  document at its id getting none, the outer document's leaves holding none and the tree holding
+  each only under its scope, an application with neither `state:` nor `init:`, `saved.mounted`
+  with and without a store and a `saved:` block, and the same document alone keeping its keys in
+  its own leaves as before; two apps keeping apart; the
   real `shell.ari`'s settings across a restart; the flags. `ariadne_saved_settings_web_test`
   (Emscripten, ci.yml's wasm-guests job): the store is `localStorage`, and a second node process on
-  the same `--localstorage-file` reads back what the first kept, before `init:`.
+  the same `--localstorage-file` reads back what the first kept, before `init:`, a mounted
+  application's own keys too. `ari_run_saved_mounted` (Linux, tmux): the issue's `child.ari` run
+  alone and mounted under `outer.ari`, each `ari run --settings-dir` twice.
 
 ### 4.14 Application settings: the main window, taking it over, and applications' own pages
 

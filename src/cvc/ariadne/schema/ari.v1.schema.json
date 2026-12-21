@@ -74,7 +74,7 @@
             {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"}},
             {"type": "null"}
           ],
-          "description": "The state keys whose leaves are kept across runs, with the applications' records (docs/roadmap/ARIADNE_SHELL.md 4.13): the outermost document's only."
+          "description": "The state keys whose leaves are kept across runs, with the applications' records (docs/roadmap/ARIADNE_SHELL.md 4.13): the outermost document's in its own file, a mounts: entry's in its application's record (transfix/libcvc#2030); a load: module's is ignored."
         },
         "windows_menu": {
           "anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
