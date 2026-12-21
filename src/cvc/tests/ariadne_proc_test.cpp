@@ -1,0 +1,659 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// OS programs run to completion (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a): the spawn helper
+// (cvc::process::run) and the host's lines (cvc::process::ProcPolicy). They run proc_echo, built
+// beside this test, instead of cat or sh, so they run the same on every platform.
+
+#include <chrono>
+#include <cstdio>
+#include <cvc/core/proc_policy.h>
+#include <cvc/core/process.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// After windows.h, which it needs.
+#include <shellapi.h>
+#endif
+
+namespace fs = std::filesystem;
+namespace pr = cvc::process;
+
+namespace {
+
+fs::path proc_echo() {
+#if defined(_WIN32)
+  return pr::self_path().parent_path() / "proc_echo.exe";
+#else
+  return pr::self_path().parent_path() / "proc_echo";
+#endif
+}
+
+pr::RunRequest request(std::vector<std::string> args) {
+  pr::RunRequest r;
+  r.program = proc_echo();
+  r.args = std::move(args);
+  r.timeout = 60;
+  return r;
+}
+
+std::vector<std::string> split_nul(const std::string &s) {
+  std::vector<std::string> out;
+  std::size_t at = 0;
+  while (at < s.size()) {
+    const std::size_t z = s.find('\0', at);
+    if (z == std::string::npos)
+      break;
+    out.push_back(s.substr(at, z - at));
+    at = z + 1;
+  }
+  return out;
+}
+
+// Arguments that quoting gets wrong when it is careless.
+const std::vector<std::string> &tricky_args() {
+  static const std::vector<std::string> args = {
+      "plain",
+      "",
+      "two words",
+      "tab\there",
+      "\"quoted\"",
+      "a\"b",
+      "back\\slash",
+      "trailing\\",
+      "trailing two\\\\",
+      "\\\"",
+      "\\\\\"x",
+      "ends with space ",
+      " starts with space",
+      "\"",
+      "\"\"",
+      "\\",
+      "caf\xc3\xa9 \xe2\x9c\x93",
+      "%PATH%",
+      "a&b|c<d>e^f",
+      "--opt=\"x y\"",
+  };
+  return args;
+}
+
+std::string path_list(const fs::path &dir) { return dir.string(); }
+
+} // namespace
+
+// ---- Windows command lines ----------------------------------------------------------------------
+
+TEST(ProcCmdline, QuotedArgumentsSplitBackExactly) {
+  const std::string line = pr::windows_command_line("C:\\Program Files\\x.exe", tricky_args());
+  const std::vector<std::string> back = pr::split_windows_command_line(line);
+  ASSERT_EQ(back.size(), tricky_args().size() + 1) << line;
+  EXPECT_EQ(back[0], "C:\\Program Files\\x.exe");
+  for (std::size_t i = 0; i < tricky_args().size(); ++i)
+    EXPECT_EQ(back[i + 1], tricky_args()[i]) << "argument " << i << " in " << line;
+}
+
+TEST(ProcCmdline, OnlyWhatNeedsQuotesIsQuoted) {
+  EXPECT_EQ(pr::quote_windows_arg("plain"), "plain");
+  EXPECT_EQ(pr::quote_windows_arg("back\\slash"), "back\\slash");
+  EXPECT_EQ(pr::quote_windows_arg(""), "\"\"");
+  EXPECT_EQ(pr::quote_windows_arg("a b"), "\"a b\"");
+  EXPECT_EQ(pr::quote_windows_arg("a\"b"), "\"a\\\"b\"");
+  EXPECT_EQ(pr::quote_windows_arg("x y\\"), "\"x y\\\\\"");
+}
+
+TEST(ProcCmdline, ANulOrAQuoteInThePathIsRefused) {
+  EXPECT_THROW(pr::windows_command_line("C:\\a\"b.exe", {}), std::invalid_argument);
+  EXPECT_THROW(pr::windows_command_line("C:\\a.exe", {std::string("a\0b", 3)}),
+               std::invalid_argument);
+}
+
+namespace {
+// Raw lines, and how Windows splits them.
+const std::vector<std::pair<std::string, std::vector<std::string>>> &raw_lines() {
+  static const std::vector<std::pair<std::string, std::vector<std::string>>> lines = {
+      {R"("C:\a b\x.exe" one "two three")", {R"(C:\a b\x.exe)", "one", "two three"}},
+      {R"(prog "a""b" c)", {"prog", R"(a"b c)"}},
+      {R"(prog """x""")", {"prog", R"("x")"}},
+      {R"("a"b c)", {"a", "b", "c"}},
+      {R"(prog a\\\"b c\\d)", {"prog", R"(a\"b)", R"(c\\d)"}},
+      {R"(prog "unterminated arg)", {"prog", "unterminated arg"}},
+      {"prog  \t", {"prog"}},
+      {R"(prog "")", {"prog", ""}},
+      {R"(a"b c" d)", {R"(a"b)", "c d"}},
+      // A control character ends an unquoted argv[0], and is dropped; in the arguments it is text.
+      {"plain\x01two words\x01\x01tab\there", {"plain", "two", "words\x01\x01tab", "here"}},
+      {"a\001\001b", {"a", "\001b"}}, // octal: "\x01b" would be one byte
+      {"a b\nc", {"a", "b\nc"}},
+      {"\"x\"\x01y z", {"x", "\x01y", "z"}},
+  };
+  return lines;
+}
+
+#if defined(_WIN32)
+std::vector<std::string> windows_split(const std::string &line) {
+  const int n =
+      MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+  std::wstring w(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), w.data(), n);
+  int argc = 0;
+  LPWSTR *argv = CommandLineToArgvW(w.c_str(), &argc);
+  std::vector<std::string> out;
+  for (int i = 0; argv && i < argc; ++i) {
+    const std::wstring a = argv[i];
+    const int m = WideCharToMultiByte(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), nullptr, 0,
+                                      nullptr, nullptr);
+    std::string u(static_cast<std::size_t>(m), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), u.data(), m, nullptr,
+                        nullptr);
+    out.push_back(u);
+  }
+  if (argv)
+    LocalFree(argv);
+  return out;
+}
+#endif
+} // namespace
+
+TEST(ProcCmdline, ARawLineSplitsAsWindowsSplitsIt) {
+  for (const auto &[line, want] : raw_lines()) {
+    EXPECT_EQ(pr::split_windows_command_line(line), want) << line;
+#if defined(_WIN32)
+    EXPECT_EQ(windows_split(line), want) << line << " (CommandLineToArgvW)";
+#endif
+  }
+}
+
+#if defined(_WIN32)
+// The same command lines through Windows' own parser.
+TEST(ProcCmdline, CommandLineToArgvWAgrees) {
+  const std::string line = pr::windows_command_line("C:\\Program Files\\x.exe", tricky_args());
+  const int n =
+      MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+  std::wstring w(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), w.data(), n);
+  int argc = 0;
+  LPWSTR *argv = CommandLineToArgvW(w.c_str(), &argc);
+  ASSERT_NE(argv, nullptr);
+  ASSERT_EQ(static_cast<std::size_t>(argc), tricky_args().size() + 1);
+  for (int i = 1; i < argc; ++i) {
+    const std::wstring a = argv[i];
+    const int m = WideCharToMultiByte(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), nullptr, 0,
+                                      nullptr, nullptr);
+    std::string u(static_cast<std::size_t>(m), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, a.data(), static_cast<int>(a.size()), u.data(), m, nullptr,
+                        nullptr);
+    EXPECT_EQ(u, tricky_args()[static_cast<std::size_t>(i - 1)]) << "argument " << i;
+  }
+  LocalFree(argv);
+}
+#endif
+
+TEST(ProcCmdline, BatchFilesAreKnownWhateverTheirCase) {
+  EXPECT_TRUE(pr::is_windows_batch_file("C:\\x\\run.bat"));
+  EXPECT_TRUE(pr::is_windows_batch_file("C:\\x\\RUN.CMD"));
+  EXPECT_TRUE(pr::is_windows_batch_file("C:\\x\\run.bat. . "));
+  EXPECT_FALSE(pr::is_windows_batch_file("C:\\x\\run.exe"));
+  EXPECT_FALSE(pr::is_windows_batch_file("C:\\x\\batch"));
+}
+
+// ---- running a program --------------------------------------------------------------------------
+
+TEST(ProcRun, ItsStdinComesBackOnStdoutAndItReadsTheEnd) {
+  ASSERT_TRUE(fs::exists(proc_echo())) << proc_echo();
+  pr::RunRequest req = request({"echo"});
+  req.input = "hello\nworld\n";
+  long long seen = 0;
+  const pr::RunResult r = pr::run(req, {}, [&seen](long long pid) { seen = pid; });
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, "hello\nworld\n");
+  EXPECT_EQ(r.err, "");
+  EXPECT_EQ(r.code, 0);
+  EXPECT_EQ(r.signal, "");
+  EXPECT_FALSE(r.timed_out);
+  EXPECT_GT(r.pid, 0);
+  EXPECT_EQ(seen, r.pid);
+}
+
+TEST(ProcRun, AnEmptyStdinIsAnEndAtOnce) {
+  const pr::RunResult r = pr::run(request({"count"}));
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, "0\n");
+}
+
+TEST(ProcRun, ItsExitCodeAndStderrAreItsOwn) {
+  const pr::RunResult r = pr::run(request({"err", "10", "out", "5", "exit", "3"}));
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.code, 3);
+  EXPECT_EQ(r.out, std::string(5, 'x'));
+  EXPECT_EQ(r.err, std::string(10, 'x'));
+}
+
+TEST(ProcRun, EachArgumentArrivesAsGiven) {
+  std::vector<std::string> args = {"argv"};
+  args.insert(args.end(), tricky_args().begin(), tricky_args().end());
+  const pr::RunResult r = pr::run(request(args));
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(split_nul(r.out), tricky_args());
+}
+
+TEST(ProcRun, OutputPastTheCapIsDrainedAndCut) {
+  pr::RunRequest req = request({"out", "3000000", "err", "70000", "print", "done"});
+  req.max_output = 1u << 20;
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.code, 0); // it never blocked on a full pipe
+  EXPECT_EQ(r.out.size(), 1u << 20);
+  EXPECT_TRUE(r.out_truncated);
+  EXPECT_EQ(r.err.size(), 70000u);
+  EXPECT_FALSE(r.err_truncated);
+}
+
+TEST(ProcRun, ALargeStdinIsWrittenWhileItReads) {
+  pr::RunRequest req = request({"count"});
+  req.input.assign(3u << 20, 'y');
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, std::to_string(3u << 20) + "\n");
+}
+
+TEST(ProcRun, AStdinItNeverReadsDoesNotHang) {
+  pr::RunRequest req = request({"close-stdin", "print", "ok"});
+  req.input.assign(4u << 20, 'y');
+  req.timeout = 20;
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, "ok\n");
+  EXPECT_EQ(r.code, 0);
+  EXPECT_FALSE(r.timed_out);
+}
+
+TEST(ProcRun, ItsTimeoutStopsIt) {
+  pr::RunRequest req = request({"print", "started", "sleep", "30000"});
+  req.timeout = 0.5;
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_TRUE(r.timed_out);
+  EXPECT_FALSE(r.stopped);
+  EXPECT_EQ(r.code, -1);
+#if defined(_WIN32)
+  EXPECT_EQ(r.signal, "SIGKILL");
+#else
+  EXPECT_EQ(r.signal, "SIGTERM");
+#endif
+  EXPECT_EQ(r.out, "started\n");
+  EXPECT_LT(r.ms, 10000);
+}
+
+#if !defined(_WIN32)
+TEST(ProcRun, OneThatIgnoresSigtermGetsSigkillAfterTheGrace) {
+  pr::RunRequest req = request({"ignore-term", "sleep", "30000"});
+  req.timeout = 0.3;
+  req.kill_grace = 0.3;
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_TRUE(r.timed_out);
+  EXPECT_EQ(r.signal, "SIGKILL");
+  EXPECT_LT(r.ms, 10000);
+}
+
+TEST(ProcRun, ASignalThatEndsItIsNamed) {
+  const pr::RunResult r = pr::run(request({"crash"}));
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.code, -1);
+  EXPECT_EQ(r.signal, "SIGABRT");
+}
+
+TEST(ProcRun, ItInheritsNoDescriptorButItsThree) {
+  // A descriptor of ours, not close-on-exec, which it must not see.
+  std::FILE *f = std::tmpfile();
+  ASSERT_NE(f, nullptr);
+  const pr::RunResult r = pr::run(request({"fds"}));
+  std::fclose(f);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, "0\n");
+}
+#endif
+
+TEST(ProcRun, StopEndsIt) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const pr::RunResult r = pr::run(request({"sleep", "30000"}), [t0] {
+    return std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(200);
+  });
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_TRUE(r.stopped);
+  EXPECT_FALSE(r.timed_out);
+  EXPECT_LT(r.ms, 10000);
+}
+
+TEST(ProcRun, WhatItStartedEndsWithIt) {
+  // The sleeper keeps its stdout; without the group's stop the run would wait the 20 s for it.
+  pr::RunRequest req = request({"spawn-sleeper", "20000", "print", "parent"});
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.code, 0);
+  EXPECT_EQ(r.out, "parent\n");
+  EXPECT_LT(r.ms, 10000);
+}
+
+TEST(ProcRun, ItsEnvironmentIsOnlyWhatIsGiven) {
+  pr::RunRequest req = request({"envall", "env", "PROC_TEST_VAR"});
+  req.env = {{"PROC_TEST_VAR", "seen"}};
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, "PROC_TEST_VAR\nseen\n");
+}
+
+TEST(ProcRun, ItRunsInTheFolderGiven) {
+  const fs::path dir = fs::temp_directory_path() / "cvc_proc_test_cwd";
+  fs::create_directories(dir);
+  pr::RunRequest req = request({"cwd"});
+  req.cwd = dir;
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(fs::canonical(fs::path(r.out.substr(0, r.out.find('\n')))), fs::canonical(dir));
+  fs::remove_all(dir);
+}
+
+TEST(ProcRun, AProgramThatIsNotThereDoesNotStart) {
+  pr::RunRequest req = request({});
+  req.program = fs::temp_directory_path() / "no_such_program_cvc";
+  const pr::RunResult r = pr::run(req);
+  EXPECT_FALSE(r.started);
+  EXPECT_FALSE(r.error.empty());
+  req.program = "relative/prog";
+  EXPECT_FALSE(pr::run(req).started);
+}
+
+#if defined(_WIN32)
+TEST(ProcRun, ABatchFileIsRefused) {
+  const fs::path bat = fs::temp_directory_path() / "cvc_proc_test.bat";
+  std::ofstream(bat) << "@echo hi\r\n";
+  pr::RunRequest req = request({"x"});
+  req.program = bat;
+  const pr::RunResult r = pr::run(req);
+  EXPECT_FALSE(r.started);
+  EXPECT_NE(r.error.find("batch"), std::string::npos) << r.error;
+  fs::remove(bat);
+}
+#endif
+
+// ---- finding a program ------------------------------------------------------------------------
+
+TEST(ProcFind, ANameIsFoundOnThePathAndAPathAsItIs) {
+  const fs::path dir = proc_echo().parent_path();
+  EXPECT_EQ(fs::canonical(pr::find_program("proc_echo", path_list(dir))),
+            fs::canonical(proc_echo()));
+  EXPECT_EQ(fs::canonical(pr::find_program(proc_echo().string(), "")), fs::canonical(proc_echo()));
+  EXPECT_TRUE(pr::find_program("proc_echo", "").empty());
+  EXPECT_TRUE(pr::find_program("no_such_program_cvc", path_list(dir)).empty());
+  EXPECT_TRUE(pr::find_program("bin/proc_echo", path_list(dir)).empty()); // relative, with a folder
+  EXPECT_TRUE(pr::find_program("proc_echo", "relative-dir").empty());     // a relative PATH entry
+}
+
+// ---- the matcher --------------------------------------------------------------------------------
+
+namespace {
+bool word_matches(const std::string &word, const std::string &arg) {
+  pr::ArgPattern p;
+  const std::string why = pr::ArgPattern::compile(word, p);
+  EXPECT_EQ(why, "") << word;
+  return why.empty() && p.matches(arg);
+}
+std::string word_error(const std::string &word) {
+  pr::ArgPattern p;
+  return pr::ArgPattern::compile(word, p);
+}
+} // namespace
+
+TEST(ProcPattern, IntTakesDigitsAndASignOnlyAfterALiteral) {
+  EXPECT_TRUE(word_matches("{int}", "42"));
+  EXPECT_TRUE(word_matches("{int}", "123456789012345678"));
+  EXPECT_FALSE(word_matches("{int}", "1234567890123456789")); // 19 digits
+  EXPECT_FALSE(word_matches("{int}", "-5"));                  // an option, alone
+  EXPECT_FALSE(word_matches("{int}", ""));
+  EXPECT_FALSE(word_matches("{int}", "4a"));
+  EXPECT_TRUE(word_matches("--level={int}", "--level=-3"));
+  EXPECT_TRUE(word_matches("-n{int}", "-n5"));
+  EXPECT_TRUE(word_matches("{int}x{int}", "640x480"));
+  EXPECT_FALSE(word_matches("{int}x{int}", "640x"));
+  EXPECT_FALSE(word_matches("{int}x{int}", "640x480x2"));
+}
+
+TEST(ProcPattern, WordTakesNamesNotOptionsOrSpaces) {
+  EXPECT_TRUE(word_matches("{word}", "v1.2_rc-3"));
+  EXPECT_FALSE(word_matches("{word}", "-rf"));
+  EXPECT_FALSE(word_matches("{word}", "a b"));
+  EXPECT_FALSE(word_matches("{word}", "a/b"));
+  EXPECT_TRUE(word_matches("refs/heads/{word}", "refs/heads/main"));
+}
+
+TEST(ProcPattern, PathStaysRelativeAndUnder) {
+  EXPECT_TRUE(word_matches("{path}", "a/b.txt"));
+  EXPECT_TRUE(word_matches("{path}", "a\\b.txt"));
+  EXPECT_TRUE(word_matches("{path}", "."));
+  EXPECT_TRUE(word_matches("{path}", "dir/"));
+  EXPECT_TRUE(word_matches("{path}", "...")); // a name, not a parent
+  EXPECT_TRUE(word_matches("{path}", "a/..b"));
+  EXPECT_FALSE(word_matches("{path}", ".."));
+  EXPECT_FALSE(word_matches("{path}", "../x"));
+  EXPECT_FALSE(word_matches("{path}", "a/../b"));
+  EXPECT_FALSE(word_matches("{path}", "a\\..\\b"));
+  EXPECT_FALSE(word_matches("{path}", "a/.."));
+  EXPECT_FALSE(word_matches("{path}", ".. /x")); // Windows drops the space: '..'
+  EXPECT_FALSE(word_matches("{path}", "a/. "));
+  EXPECT_TRUE(word_matches("{path}", "a/x. y"));
+  EXPECT_FALSE(word_matches("{path}", "/etc/passwd"));
+  EXPECT_FALSE(word_matches("{path}", "\\\\server\\share"));
+  EXPECT_FALSE(word_matches("{path}", "C:x"));
+  EXPECT_FALSE(word_matches("{path}", "-rf"));
+  EXPECT_TRUE(word_matches("--out={path}", "--out=build/x"));
+  EXPECT_FALSE(word_matches("--out={path}", "--out=../x"));
+}
+
+TEST(ProcPattern, TextTakesAnyTextButControlsAndOptions) {
+  EXPECT_TRUE(word_matches("{text}", "a commit message, with spaces"));
+  EXPECT_TRUE(word_matches("{text}", "caf\xc3\xa9"));
+  EXPECT_FALSE(word_matches("{text}", "-x"));
+  EXPECT_FALSE(word_matches("{text}", "a\x1b]2;x\x07"));
+  EXPECT_FALSE(word_matches("{text}", "line\nbreak"));
+  EXPECT_FALSE(word_matches("{text}", "\xc2\x9b")); // C1 CSI
+  EXPECT_FALSE(word_matches("{text}", "\xff"));     // not UTF-8
+  EXPECT_TRUE(word_matches("--msg={text}", "--msg=hi"));
+}
+
+TEST(ProcPattern, LiteralsAreExact) {
+  EXPECT_TRUE(word_matches("--short", "--short"));
+  EXPECT_FALSE(word_matches("--short", "--shor"));
+  EXPECT_FALSE(word_matches("--short", "--shortx"));
+  EXPECT_TRUE(word_matches("{{x}}", "{x}"));
+}
+
+TEST(ProcPattern, ABadWordSaysWhy) {
+  EXPECT_NE(word_error("{bogus}"), "");
+  EXPECT_NE(word_error("{int"), "");
+  EXPECT_NE(word_error("a}b"), "");
+  EXPECT_NE(word_error("{int}{int}"), "");
+  EXPECT_NE(word_error("{path}x"), "");
+  EXPECT_NE(word_error("{int}{path}"), "");
+  EXPECT_NE(word_error(std::string(2000, 'a')), "");
+  EXPECT_NE(word_error("a\tb"), "");
+}
+
+TEST(ProcPattern, ALongArgumentIsWalkedInLinearTime) {
+  std::string word;
+  for (int i = 0; i < 8; ++i)
+    word += (i ? "x" : "") + std::string("{text}");
+  pr::ArgPattern p;
+  ASSERT_EQ(pr::ArgPattern::compile(word, p), "");
+  const std::string arg(32 * 1024, 'x');
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_TRUE(p.matches(arg));
+  EXPECT_FALSE(p.matches(arg + "\x01"));
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2));
+}
+
+// ---- lines and policies -------------------------------------------------------------------------
+
+TEST(ProcPolicy, ALineTakesItsArgumentsAndNoMore) {
+  pr::ProcPolicy pol;
+  const std::string path = path_list(proc_echo().parent_path());
+  ASSERT_EQ(pol.allow("proc_echo log --oneline -n {int}", path), "");
+  ASSERT_EQ(pol.allow("proc_echo print {text}...", path), "");
+  ASSERT_EQ(pol.allow("proc_echo", path), "");
+  EXPECT_NE(pol.match("proc_echo", {"log", "--oneline", "-n", "5"}), nullptr);
+  EXPECT_EQ(pol.match("proc_echo", {"log", "--oneline", "-n", "-5"}), nullptr);
+  EXPECT_EQ(pol.match("proc_echo", {"log", "--oneline", "-n", "5", "--all"}), nullptr);
+  EXPECT_NE(pol.match("proc_echo", {"print"}), nullptr);
+  EXPECT_NE(pol.match("proc_echo", {"print", "a", "b c"}), nullptr);
+  EXPECT_EQ(pol.match("proc_echo", {"print", "a", "--exec"}), nullptr);
+  EXPECT_NE(pol.match("proc_echo", {}), nullptr); // the bare name
+  std::string why;
+  EXPECT_EQ(pol.match("git", {"status"}, &why), nullptr);
+  EXPECT_NE(why.find("not a program this host allows"), std::string::npos) << why;
+  EXPECT_EQ(pol.match("proc_echo", {"rm", "-rf"}, &why), nullptr);
+  EXPECT_NE(why.find("takes these arguments"), std::string::npos) << why;
+  EXPECT_EQ(pol.unbounded(), 0u);
+  EXPECT_EQ(fs::canonical(pol.lines()[0].path), fs::canonical(proc_echo()));
+}
+
+TEST(ProcPolicy, AStarTakesAnything) {
+  pr::ProcPolicy pol;
+  const std::string path = path_list(proc_echo().parent_path());
+  ASSERT_EQ(pol.allow("proc_echo *", path), "");
+  EXPECT_EQ(pol.unbounded(), 1u);
+  EXPECT_NE(pol.match("proc_echo", {"-rf", "/", "\x1b"}), nullptr);
+  EXPECT_NE(pol.allow("proc_echo * x", path), "");
+  EXPECT_NE(pol.allow("proc_echo a *", path), "");
+  EXPECT_NE(pol.allow("proc_echo {text}... x", path), "");
+}
+
+TEST(ProcPolicy, AProgramMustBeFound) {
+  pr::ProcPolicy pol;
+  const std::string path = path_list(proc_echo().parent_path());
+  EXPECT_NE(pol.allow("no_such_program_cvc x", path).find("not found on PATH"), std::string::npos);
+  EXPECT_NE(pol.allow("bin/proc_echo", path).find("absolute path"), std::string::npos);
+  EXPECT_NE(pol.allow("{word}", path), "");
+  EXPECT_NE(pol.allow("", path), "");
+  EXPECT_EQ(pol.allow(proc_echo().string() + " x", path), "");
+  EXPECT_TRUE(pol.lines().back().path.is_absolute());
+}
+
+TEST(ProcPolicy, AFileHoldsLinesEnvironmentAndLimits) {
+  pr::ProcPolicy pol;
+  const std::string path = path_list(proc_echo().parent_path());
+  const std::string text = "# tools\n"
+                           "allow proc_echo status --short\r\n"
+                           "\n"
+                           "env LANG\n"
+                           "env TOOL_MODE=fast\n"
+                           "max-live 4\n"
+                           "timeout 10\n"
+                           "max-output 64KiB\n"
+                           "channel-capacity 1MiB\n"
+                           "kill-grace 0.5\n"
+                           "rate 30\n";
+  ASSERT_EQ(pol.load_text(text, "tools.policy", path), "");
+  ASSERT_EQ(pol.lines().size(), 1u);
+  EXPECT_EQ(pol.lines()[0].text, "proc_echo status --short");
+  EXPECT_EQ(pol.limit_lines().max_live, 4);
+  EXPECT_EQ(pol.limit_lines().timeout, 10.0);
+  EXPECT_EQ(pol.limit_lines().max_output, 64u * 1024);
+  EXPECT_EQ(pol.limit_lines().channel_capacity, 1u << 20);
+  EXPECT_EQ(pol.limit_lines().kill_grace, 0.5);
+  EXPECT_EQ(pol.limit_lines().rate, 30);
+  ASSERT_EQ(pol.env().size(), 2u);
+  EXPECT_EQ(pol.env()[1].second, std::optional<std::string>("fast"));
+
+  pr::ProcPolicy bad;
+  const std::string err = bad.load_text("allow proc_echo x\nfrobnicate 3\n", "t.policy", path);
+  EXPECT_NE(err.find("t.policy:2:"), std::string::npos) << err;
+  EXPECT_TRUE(bad.lines().empty()); // nothing of a bad file is kept
+  EXPECT_NE(bad.load_text("max-live 0\n", "t", path), "");
+  EXPECT_NE(bad.load_text("max-output lots\n", "t", path), "");
+  EXPECT_NE(bad.load_text("env 1BAD\n", "t", path), "");
+}
+
+TEST(ProcPolicy, SizesTakeTheirSuffixes) {
+  std::uint64_t n = 0;
+  EXPECT_TRUE(pr::parse_byte_size("512", n));
+  EXPECT_EQ(n, 512u);
+  EXPECT_TRUE(pr::parse_byte_size("64KiB", n));
+  EXPECT_EQ(n, 65536u);
+  EXPECT_TRUE(pr::parse_byte_size("1MiB", n));
+  EXPECT_EQ(n, 1u << 20);
+  EXPECT_FALSE(pr::parse_byte_size("1MB", n));
+  EXPECT_FALSE(pr::parse_byte_size("", n));
+  EXPECT_FALSE(pr::parse_byte_size("99999999999999999999", n));
+}
+
+TEST(ProcPolicy, ACallsShapeIsBoundedFirst) {
+  EXPECT_EQ(pr::check_arg_shape({"a", "b"}), "");
+  EXPECT_NE(pr::check_arg_shape(std::vector<std::string>(257, "a")), "");
+  EXPECT_NE(pr::check_arg_shape({std::string(33 * 1024, 'a')}), "");
+  EXPECT_NE(pr::check_arg_shape({std::string("a\0b", 3)}), "");
+}
+
+TEST(ProcPolicy, TheEnvironmentIsTheCleanListAndTheHostsNames) {
+  pr::ProcPolicy pol;
+  ASSERT_EQ(pol.add_env("TOOL_MODE=fast"), "");
+  ASSERT_EQ(pol.add_env("FROM_HOST"), "");
+  ASSERT_EQ(pol.add_env("MISSING"), "");
+  const auto host = [](const std::string &n) -> std::optional<std::string> {
+    if (n == "PATH")
+      return std::string("/bin");
+    if (n == "FROM_HOST")
+      return std::string("h");
+    if (n == "SECRET_TOKEN")
+      return std::string("nope");
+    return std::nullopt;
+  };
+  const auto env = pol.environment(host);
+  const std::vector<std::pair<std::string, std::string>> want = {
+      {"PATH", "/bin"}, {"TOOL_MODE", "fast"}, {"FROM_HOST", "h"}};
+  EXPECT_EQ(env, want);
+  std::string why;
+  const std::vector<std::string> only = {"TOOL_MODE"};
+  EXPECT_EQ(pr::choose_env(env, &only, why),
+            (std::vector<std::pair<std::string, std::string>>{{"TOOL_MODE", "fast"}}));
+  EXPECT_EQ(why, "");
+  const std::vector<std::string> secret = {"SECRET_TOKEN"};
+  EXPECT_TRUE(pr::choose_env(env, &secret, why).empty());
+  EXPECT_NE(why, "");
+  EXPECT_EQ(pr::choose_env(env, nullptr, why), env);
+}
+
+TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
+  const fs::path root = fs::temp_directory_path() / "cvc_proc_test_root";
+  fs::remove_all(root);
+  fs::create_directories(root / "sub");
+  EXPECT_EQ(pr::check_path_under(root, "sub/file.txt"), "");
+  EXPECT_EQ(pr::check_path_under(root, "."), "");
+  EXPECT_NE(pr::check_path_under(root, "../x"), "");
+  EXPECT_NE(pr::check_path_under(root, (root / "sub").string()), "");
+#if !defined(_WIN32)
+  std::error_code ec;
+  fs::create_directory_symlink(fs::temp_directory_path(), root / "out", ec);
+  if (!ec) {
+    EXPECT_NE(pr::check_path_under(root, "out/escaped"), "");
+  }
+#endif
+  fs::remove_all(root);
+}

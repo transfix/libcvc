@@ -3783,6 +3783,30 @@ function(cvc_discover_tests target)
   set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS ${target})
 endfunction()
 
+# docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a: OS programs run to completion (cvc/core/process.h,
+# cvc/core/proc_policy.h). The test runs proc_echo, built beside it, instead of cat or sh, so it runs
+# the same on every platform; proc_echo needs nothing but the C library at run time, since the
+# programs it is run as get a clean environment (no LD_LIBRARY_PATH).
+if(NOT EMSCRIPTEN)
+  add_executable(proc_echo proc_echo.cpp)
+  target_compile_features(proc_echo PRIVATE cxx_std_17)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT APPLE)
+    target_link_options(proc_echo PRIVATE -static-libstdc++ -static-libgcc)
+  endif()
+  if(WIN32)
+    target_link_libraries(proc_echo PRIVATE shell32) # CommandLineToArgvW
+  endif()
+  add_executable(ariadne_proc_test ariadne_proc_test.cpp)
+  target_link_libraries(ariadne_proc_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  if(WIN32)
+    target_link_libraries(ariadne_proc_test PRIVATE shell32) # CommandLineToArgvW
+  endif()
+  target_compile_features(ariadne_proc_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_proc_test proc_echo)
+  list(APPEND TEST_TARGETS ariadne_proc_test)
+  cvc_discover_tests(ariadne_proc_test)
+endif()
+
 cvc_discover_tests(app_test)
 foreach(_cvc_port_test IN LISTS CVC_PORT_TESTS)
   if(_cvc_port_test STREQUAL "segmentation_intrinsics_test" OR
@@ -4540,6 +4564,9 @@ set(TEST_TARGETS_INTENTIONALLY_EXCLUDED
   # test guests runs (cvc_ariadne_wasm_transform), not a test. The tests whose guests it meters
   # depend on it, so `check` builds it anyway.
   ari_wasm_meter
+  # The program ariadne_proc_test runs (proc_echo.cpp), not a test. ariadne_proc_test depends on
+  # it, so `check` builds it anyway.
+  proc_echo
 )
 
 get_property(_cvc_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

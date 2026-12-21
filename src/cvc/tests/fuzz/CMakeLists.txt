@@ -91,6 +91,15 @@ if(CVC_SANDBOX_PROCESSES_ENABLED)
   cvc_add_fuzzer(fuzz_sh17_pipe)
 endif()
 
+# 8. What proc-run checks before a program starts (docs/roadmap/ARIADNE_STDIO.md 5.10, S16): the
+# host's program lines and the arguments a document (under arisrv, a client) sends against them,
+# and the command line a Windows program is given.
+cvc_add_fuzzer(fuzz_proc_pattern)
+cvc_add_fuzzer(fuzz_win_cmdline)
+if(WIN32)
+  target_link_libraries(fuzz_win_cmdline PRIVATE shell32) # CommandLineToArgvW
+endif()
+
 # A deep document parses on the hosts' stack (CMake/CvcHostStack.cmake), and so it does here.
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(${CVC_FUZZERS})
