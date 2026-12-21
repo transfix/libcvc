@@ -40,10 +40,16 @@ program        ::= bom? atmosphere* (datum atmosphere*)*
 single_datum   ::= bom? atmosphere* (datum atmosphere*)?
 
 /* Data */
-datum          ::= list | quoted | state_ref | text_literal | bytes_literal | atom
+datum          ::= primary index* | tilde
+primary        ::= list | group | quoted | state_ref | text_literal | bytes_literal | atom
 list           ::= '(' atmosphere* (datum atmosphere*)* ')'
-quoted         ::= "'" atmosphere* datum
-state_ref      ::= '@' (text_literal | list | quoted | state_ref | token)  /* no atmosphere */
+quoted         ::= "'" atmosphere* (primary | tilde)
+state_ref      ::= '@' (text_literal | list | quoted | state_ref | path)  /* no atmosphere */
+path           ::= token | (token '.')? group ('.' (group | token))*  /* no atmosphere; see below */
+tilde          ::= '~' datum                     /* no atmosphere: `~ x` is the symbol ~, then x */
+index          ::= '[' part (',' part)* ']'      /* no atmosphere before the `[` */
+group          ::= '{' part '}'
+part           ::= atmosphere* datum (atmosphere* datum)* atmosphere*
 
 /* Source characters and atmosphere */
 bom            ::= #xFEFF
@@ -61,12 +67,14 @@ line_end       ::= #xA | #xD
 atom           ::= boolean | nil | number | symbol
 token          ::= (constituent - '@') constituent*
 constituent    ::= source_char - (whitespace | other_space | delimiter | reserved)
-delimiter      ::= #x22 | #x27 | #x28 | #x29 | #x3B                       /* " ' ( ) ; */
-reserved       ::= #x2C | #x5B | #x5C | #x5D | #x60 | #x7B | #x7C | #x7D  /* , [ \ ] ` { | } */
+delimiter      ::= #x22 | #x27 | #x28 | #x29 | #x2C | #x3B | #x5B | #x5D | #x7B | #x7D
+                   /* " ' ( ) , ; [ ] { } */
+reserved       ::= #x5C | #x60                                           /* \ ` */
 boolean        ::= '#t' | 'true'
 nil            ::= '#f' | 'false' | 'nil'
 number         ::= integer | decimal_float | float_special
-integer        ::= sign? (dec_digits | radix_integer)
+integer        ::= sign? (dec_integer | radix_integer)
+dec_integer    ::= '0' | [1-9] ('_'? [0-9])*
 radix_integer  ::= ('0x' | '0X' | '#x' | '#X') hex_digits
                  | ('0o' | '0O' | '#o' | '#O') oct_digits
                  | ('0b' | '0B' | '#b' | '#B') bin_digits
@@ -82,7 +90,8 @@ decimal_float  ::= sign? ( dec_digits '.' dec_digits? exponent?
 exponent       ::= [eE] sign? dec_digits
 float_special  ::= '+inf.0' | '-inf.0' | '+nan.0' | '-nan.0'
 radix_prefixed ::= sign? [0#] [xXoObB] constituent*
-symbol         ::= token - (boolean | nil | number | radix_prefixed)
+leading_zero   ::= sign? '0' [0-9]+
+symbol         ::= token - (boolean | nil | number | radix_prefixed | leading_zero)
 
 /* Text strings */
 text_literal   ::= text_string | raw_text
@@ -351,7 +360,10 @@ running process.
 |---|---|
 | `list` | `list_ptr` of the elements; `()` is an empty list |
 | `quoted` | the two-element list `(quote datum)` |
-| `state_ref` | the two-element list `(ref path)`: after a token, the token's text as a string; otherwise the datum ([State references](#state-references)) |
+| `state_ref` | the list `(ref path)`: after a token, the token's text as a string; with `{ }` segments, `(ref seg ...)`; otherwise the datum ([State references](#state-references)) |
+| `index` | `(at x i ...)`: the datum it follows, then each `part` ([Indexing](#indexing-and-groups)) |
+| `group`, `part` | one datum is that datum; several are a list of them, a call ([Indexing](#indexing-and-groups)) |
+| `tilde` | the two-element list `(~ datum)` |
 | `text_string`, `raw_text` | `std::string` holding UTF-8 text |
 | `byte_string`, `raw_bytes` | `bytes_value` |
 | `boolean` | `true` |
@@ -366,41 +378,50 @@ nil for input that holds only atmosphere, and anything after the datum is an err
 ## Atoms
 
 An atom is the longest run of constituents (`token`). A token can't start with `@`: there, `@`
-starts a [state reference](#state-references). The whole token is then classified, in this
-order:
+starts a [state reference](#state-references). Nor with a `~` that touches what follows it:
+`~x` is [`(~ x)`](#indexing-and-groups), while a lone `~` is a symbol. The whole token is then
+classified, in this order:
 
 1. `#t` and `true` are `boolean`. `#f`, `false` and `nil` are `nil`.
 2. A token that matches `number` exactly is a number.
 3. A token that matches `radix_prefixed` but is not a valid `integer` is an error, for example
    `0x1G`, `0b102`, `#xyz` or `0x`. A typo in a hex literal is reported, not read as a symbol.
-4. Every other token is a `symbol`. That includes `+`, `-`, `...`, `->`, `1+`, `#foo`, `inf` and
-   `nan`.
+   So is a `leading_zero` token such as `017` or `00`: C reads `017` as octal, so it is refused
+   rather than read as 17.
+4. Every other token is a `symbol`. That includes `+`, `-`, `...`, `->`, `1+`, `#foo`, `inf`,
+   `nan`, and C's operators `<<`, `>>`, `&`, `|`, `^`, `~`, `==`, `&&` and `||`.
 
-**Symbols** may use any character except whitespace, `other_space`, the delimiters `" ' ( ) ;`,
-the reserved characters, controls and bidi controls, and can't start with `@` (`a@b` is a
-symbol). So `λ`, `→`, `café`, `日本語` and emoji
+**Symbols** may use any character except whitespace, `other_space`, the delimiters
+`" ' ( ) , ; [ ] { }`, the reserved characters, controls and bidi controls, and can't start with
+`@` (`a@b` is a symbol) or with `~` and more (`a~b` is a symbol, `~b` is `(~ b)`). So `λ`, `→`, `café`, `日本語` and emoji
 (including ZWJ sequences and variation selectors) are all symbol characters. Symbols are not
 normalized, so a composed and a decomposed `é` are different symbols. That matches the raw-bytes
 policy for strings and keys in UNICODE_SUPPORT_ROADMAP.md (SE-4). The grammar does not check
 confusable or default-ignorable characters (U+200B and the like) in symbols.
 
-**Reserved characters** `` , [ \ ] ` { | } `` are errors outside strings and comments. They are
-kept free for quasiquote (`` ` ``, `,`), dict and vector literals (`{}` and `[]`; a dict literal is
-sketched in roadmap/STATE_BINARY_STREAMING.md) and quoted symbols (`|…|`).
+**Reserved characters** `` \ ` `` are errors outside strings and comments. They are kept free
+for quasiquote (`` ` ``). `[ ]`, `{ }` and `,` were reserved too, for vector and dict literals
+and unquote; `|` was, for quoted symbols (`|…|`). Joe gave them to indexing, groups and C's
+operators on 2026-12-20 ([Indexing](#indexing-and-groups)). `,` is still an error outside `[ ]`.
 
 **Numbers.**
 
 | Form | Examples | Value |
 |---|---|---|
-| decimal integer | `42`, `-7`, `+5`, `007`, `1_000_000` | `int64_t` |
+| decimal integer | `42`, `-7`, `+5`, `0`, `1_000_000` | `int64_t` |
 | hex, octal, binary integer | `0x1F`, `#x1f`, `-0x10`, `0o17`, `#o17`, `0b1011`, `#b1011`, `0xFFFF_FFFF` | `int64_t` |
 | float | `1.5`, `1.`, `.5`, `1e3`, `-2.5E-3`, `6.022_140e23` | `double` |
 | special float | `+inf.0`, `-inf.0`, `+nan.0`, `-nan.0` | `double` |
 
 - `_` may separate digits, one at a time, never at the start or end of a digit run.
 - The sign goes before any radix prefix: `-0x10`, not `0x-10`.
-- An integer must fit in `int64_t`, from -9223372036854775808 to 9223372036854775807. Overflow is
-  an error, not a silent conversion to `double`.
+- A decimal integer doesn't start with `0`, other than `0` itself: `017` is an error. Octal is
+  `0o17` (Joe, 2026-12-20), so C's `017` (fifteen) can't be read as seventeen by mistake.
+- A decimal integer must fit in `int64_t`, from -9223372036854775808 to 9223372036854775807.
+  Overflow is an error, not a silent conversion to `double`.
+- A hex, octal or binary integer is a 64-bit pattern, as in Java: `0xFFFFFFFFFFFFFFFF` is -1 and
+  `0x8000000000000000` is the smallest int, so a mask for the bit operators can be written as one.
+  With a `-` the digits are at most 2^63. More than 64 bits is an error.
 - Floats are read locale-independently and correctly rounded. A float too large for a `double`
   (`1e999`) is an error. One too small rounds to zero or to a subnormal.
 - There are no hex floats, rationals or complex numbers.
@@ -446,6 +467,9 @@ hashes and `"`, it is a string literal, and leaving it unterminated is an error.
 | Text | Reads as |
 |---|---|
 | `@ui.page` | `(ref "ui.page")` |
+| `@t.row.{i}` | `(ref "t.row" i)`: a segment in braces is a value, a variable or any expression |
+| `@t.{@cur.k}.v` | `(ref "t" (ref "cur.k") "v")`: segments nest, and text after `}` is a segment too |
+| `@{p}` | `(ref p)`: the node whose path is the variable `p` |
 | `@"a path"` | `(ref "a path")`, for a path that isn't one token |
 | `@(f x)` | `(ref (f x))`, a computed path |
 | `@'x` | `(ref (quote x))` |
@@ -461,16 +485,27 @@ hashes and `"`, it is a string literal, and leaving it unterminated is an error.
   `parse_error` at the `@`: `` @ needs a path after it: @name, @"a path" or @(expr) ``. A quote,
   by contrast, may be separated from its datum.
 - `(ref seg ...)` is the form under the shorthand, and the way to join segments:
-  `(ref table "offset")`. A path held in a variable is `(ref p)`, since `@p` is the path `"p"`.
+  `(ref table "offset")`. A path held in a variable is `@{p}` or `(ref p)`, since `@p` is the
+  path `"p"`.
+- **Segments in braces** (Joe, 2026-12-20). A `{` right after the `@`, or after a `.` in the
+  path, holds one segment: what is in it reads as a [part](#indexing-and-groups), so `{i}` is
+  `i` and `{+ i 1}` is `(+ i 1)`. It may span lines, and nest. The text between braces is one
+  string segment each, its own dots kept and the `.` before or after a brace dropped: `@a.b.{i}.c.d`
+  is `(ref "a.b" i "c.d")`. `ref` joins the evaluated segments with `.`, a string as it is and an
+  int as its digits. A `{` that follows a token without a `.` (`@a{i}`), a path that ends with
+  `.` after a brace, and a `{` after `.` outside an `@` path are errors.
 - `@x` is one level of nesting, as `'x` is, so it counts against `max_depth`.
 - With `parse_options::coverage` set, the list `@` makes starts at the `@`.
 - `@x` reads what `ref` reads. A node is typed by its writes: one written by `state-set` is text,
-  so after `(state-set "n" 1)`, `@n` is `"1"`. After `(<- "n" 1)` it is `1`.
+  so after `(state-set "n" 1)`, `@n` is `"1"`. After `(<- @n 1)` it is `1`.
 - A host whose reader predates `@` reads `@x` as the symbol `@x`. Nothing binds it, so the
   script fails when it runs instead of reading another path.
 - Quasiquote is not in the grammar (`` ` `` and `,` are reserved). If it comes, its
   unquote-splicing is the one token `,@`, as in Scheme. Then `,@x` splices, and `, @x` unquotes a
   state read.
+
+- A `[` right after a path indexes the node's value: `@t.rows[0]` is `(at (ref "t.rows") 0)`
+  ([Indexing](#indexing-and-groups)).
 
 **In YAML.** YAML reserves `@` at the start of a plain value, so an `.ari` field written
 `visible_when: @ui.flag` stops the YAML parser before the DSL sees it. Quote the value
@@ -480,6 +515,45 @@ loader's error says so.
 
 **In Markdown.** Outside a code span, GitHub reads `@name` as a mention. Keep `@path` examples in
 code spans in docs, pull requests and comments.
+
+## Indexing and groups
+
+Joe asked for these on 2026-12-20, for both dialects; the clew reader reads its items with this
+parser, so they work in clew too, inside parentheses or not.
+
+| Text | Reads as |
+|---|---|
+| `row[0]` | `(at row 0)` |
+| `cfg["w"]` | `(at cfg "w")` |
+| `raster[x, y]` | `(at raster x y)`, which is `raster[x][y]` |
+| `m[i][j]` | `(at (at m i) j)` |
+| `row[+ i 1]`, `row[(+ i 1)]` | `(at row (+ i 1))` |
+| `{f x}` | `(f x)` |
+| `{x}` | `x` |
+| `~x`, `~(f a)` | `(~ x)`, `(~ (f a))` |
+
+- **`[ ]` indexes the datum right before it**, with no space between: `row [0]` is an error, as is
+  a `[` that follows nothing. It takes the whole datum, its `'` or `@` prefix included, so `'x[0]`
+  is `(at (quote x) 0)` and `@t.rows[0]` is `(at (ref "t.rows") 0)`. A `~` is looser:
+  `~x[0]` is `(~ (at x 0))`, as in C.
+- **Parts.** Inside `[ ]`, `,` separates the parts, and each part, like the inside of `{ }`, is
+  read as a clew line is: one datum is that datum, several are a call. So `row[+ i 1]` is
+  `(at row (+ i 1))`, and `(f)` is needed for a call of no arguments. A part may span lines:
+  newlines inside `[ ]` and `{ }` are spaces, as inside parentheses. An empty part is an error.
+- **`at`** picks by the container at run time, since the reader can't tell a list from a dict: a
+  list's element at an int index, as `nth` reads it, or a dict's entry at a string key, as
+  `get-attr` reads it. `(at x i j)` takes `j` in what `i` gave. `(<- (at x i ... k) v)` writes
+  the last one: `(set-at x i ... k v)`, which is `set-nth` on a list and `set-attr` on a dict.
+- **`~x`** is `(~ x)`: C's bit-not. `~` touching a datum's first character makes it; a lone `~`
+  is the symbol `~`, the function. `a~b` is still one symbol.
+- `,` outside `[ ]`, and `]` or `}` with no `[` or `{` open, are errors. So is a `)` inside
+  `[ ]` or `{ }` before they close.
+- **Comments.** A comment inside `[ ]` or `{ }` reads as usual, but a conversion that keeps
+  comments (`convert_source`, `ari fmt`) refuses it: the printer writes these on one line.
+- **The C operators.** `<<`, `>>`, `&`, `|`, `^` and `~` are names for `shift-left`,
+  `shift-right`, `bit-and`, `bit-or`, `bit-xor` and `bit-not`; `==` for `=`; `&&` and `||` for the
+  special forms `and` and `or`. In parentheses they are prefix calls, as any call is:
+  `(<< x 4)`, `(&& a b)`.
 
 ## Clew
 
@@ -570,22 +644,31 @@ stays opt-in because of them.
 
 ## Changes from the pre-grammar parser
 
-Phase P1b adds the nesting limit and the parser settings to the hand-written parser. Phase P2
-replaces the hand-written lexer with the grammar, including the number syntax. P3 adds
+Phase P1b adds the nesting limit and the parser settings to the hand-written parser. Phase S1
+(the clew sugar, Joe, 2026-12-20) adds indexing, groups, `~x`, `{ }` path segments and the
+`0x`/`0o`/`0b` integers to it, ahead of P2. Phase P2 replaces the hand-written lexer with the
+grammar, including the rest of the number syntax. P3 adds
 the Unicode source rules and strict escapes. P4 adds octal escapes, the extra C escapes and raw
 strings. Every row is a case in `state_exec_grammar_test`.
 
 | Input | Pre-grammar parser | Grammar | Phase |
 |---|---|---|---|
 | `a)` (a stray `)`) | the symbols `a` and `)` | error | P2 |
-| `[a]`, `a,b`, `` `a ``, `{}`, `a\|b`, `a\b` | odd one-character or glued symbols | error (reserved) | P2 |
+| `` `a ``, `a\b` | odd one-character or glued symbols | error (reserved) | P2 |
+| `[a]`, `a,b`, `{}` | odd one-character or glued symbols | error (a `[` with nothing before it, `,` outside `[ ]`, an empty group) | S1 |
+| `a[0]`, `{f x}`, `@a.{i}` | glued symbols | `(at a 0)`, `(f x)`, `(ref "a" i)` | S1 |
+| `a\|b`, `~x` | `a` and `\|b`; the symbol `~x` | the symbol `a\|b`; `(~ x)` | S1 |
 | `parse("1 2")` | `1`; the rest is ignored | error | P2 |
 | `'` at end of input | `(quote nil)` | error | P2 |
 | 100001 nested lists | parsed (no limit) | error at the default `max_depth` | P1b |
 | `; c` CR `1` | comment runs to LF, so no datum | `1` | P2 |
-| `0x1F` | `31.0`, a double (via `strtod`) | `31` | P2 |
-| `#x1F`, `0o17`, `0b101`, `1_000` | symbols | integers | P2 |
-| `0xZZ`, `#bar`, `0x` | symbols | error | P2 |
+| `0x1F` | `31.0`, a double (via `strtod`) | `31` | S1 |
+| `0o17`, `0b101` | symbols | integers | S1 |
+| `0xFFFFFFFFFFFFFFFF` | a double | `-1`, a 64-bit pattern | S1 |
+| `#x1F`, `1_000` | symbols | integers | P2 |
+| `0xZZ`, `0x` | symbols | error | S1 |
+| `#bar` | a symbol | error | P2 |
+| `007` | `7` | error | S1 |
 | `+5` | `5.0`, a double | `5` | P2 |
 | `9223372036854775808` | `9.2233720368547758e18`, a double | error | P2 |
 | `inf`, `nan`, `-INF` | doubles | symbols | P2 |
@@ -632,6 +715,14 @@ whole text and keeps its comments, and `cvc exec --print sexp|clew -f FILE` runs
 | `(quote x)` | `'x` |
 | `(ref "p")` | `@p` when `p` is one token that doesn't start with `@`, else `@"p"` |
 | `(ref x)`, `x` a list of one or more | `@` and `x`: `@(f x)`, `@'x`, `@@p` |
+| `(ref seg ...)`, any other | an @path with `{ }` segments: `@t.row.{i}`, `@{p}`; a string segment is written as text when it is a token with no `.` at either end and doesn't follow another |
+| `(at x i ...)`, two or more after `at` | `x[i, ...]` |
+| `(~ x)` | `~x` |
+
+- Where a prefix would split them, these keep their parentheses: `(quote (at x 0))` is
+  `'(at x 0)`, not `'x[0]`, and `(ref (~ x))` is `@(~ x)`. An `x` written `~y` inside `x[...]`
+  keeps its parentheses too: `(~ y)[0]`.
+- A hex, octal or binary integer is written in decimal, so a conversion turns `0xFF` into `255`.
 
 - With `print_options::strict`, the default, a value that wouldn't read back is an error
   (`std::invalid_argument`):
@@ -670,7 +761,9 @@ These were considered and left out. Each would need its own decision:
 - block comments (`#| … |#`) and datum comments (`#;`);
 - quasiquote, unquote and unquote-splicing (the reserved `` ` `` and `,`; unquote-splicing would
   be the one token `,@`, see [State references](#state-references));
-- quoted symbols (`|…|`), dict literals (`{…}`) and vector literals (`[…]`);
+- quoted symbols, dict literals and vector literals: `|…|`, `{…}` and `[…]` were kept for them
+  until 2026-12-20, when Joe gave `[ ]`, `{ }` and `|` to indexing, groups and C's `|`, so each
+  would need another spelling;
 - hex byte literals such as `#x"de ad be ef"`;
 - `\N{NAME}` escapes, which need the Unicode name tables;
 - line continuations inside strings;

@@ -26,7 +26,8 @@ defun total (rows)
 > dialect="clew")`, and an `.ari` document's `dsl: clew` and `!clew` fields. Every `clew` block in
 > this guide is paired with the `lisp` block before it, and `state_exec_corpus_test` checks that
 > the two read as the same forms. A block marked `clew printed` is also exactly what the printer
-> writes for its `lisp` block. `@path` (T1-6) is in the classic reader, so clew has it too. The exact rules, errors and positions are
+> writes for its `lisp` block. `@path` (T1-6), and indexing, groups, `@a.{i}` segments and
+> `0x`/`0o`/`0b` numbers (S1), are in the classic reader, so clew has them too. The exact rules, errors and positions are
 > in [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew). The design and its evidence are in the
 > state-exec-lang workstream's `SCOPING.md` §2.2.
 
@@ -36,6 +37,7 @@ Contents:
 - [The six rules](#the-six-rules)
 - [Errors](#errors)
 - [State and places](#state-and-places)
+- [Indexing, groups, numbers and bits](#indexing-groups-numbers-and-bits)
 - [Scope: `<-` and `<<-`](#scope---and--)
 - [Surprises](#surprises)
 - [Converting a file](#converting-a-file)
@@ -82,9 +84,9 @@ meta: { name: Counter }
 dsl: clew
 functions: |
   defun bump (n)
-    "count" <- + n 1
+    @count <- + n 1
 init: |
-  "count" <- 0
+  @count <- 0
 root:
   - button: Add
     on: !clew bump @count
@@ -200,24 +202,28 @@ The text inside an item has the classic errors: an unclosed `(` or string, for i
 | Place | Clew | Classic | Writes |
 |-------|------|---------|--------|
 | a name | `x <- 5` | `(<- x 5)` | the name, in this scope (`set`) |
-| a state path | `"ui.page" <- 2` | `(<- "ui.page" 2)` | the node, typed (`state-put`) |
-| `(ref seg ...)` | `(ref "t" "row" i) <- 0` | `(<- (ref "t" "row" i) 0)` | the node at the joined path |
-| `@path` | `@t.row.3 <- 0` | `(<- @t.row.3 0)` | the node at that path: `@t.row.3` is `(ref "t.row.3")` |
-| `(nth xs i)` | `(nth row 0) <- 1` | `(<- (nth row 0) 1)` | the list element (`set-nth`) |
-| `(get-attr d k)` | `(get-attr cfg "w") <- 640` | `(<- (get-attr cfg "w") 640)` | the dict entry (`set-attr`) |
+| a state node | `@ui.page <- 2` | `(<- @ui.page 2)` | the node, typed (`state-put`): `@ui.page` is `(ref "ui.page")` |
+| a node at a computed path | `@t.row.{i} <- 0` | `(<- @t.row.{i} 0)` | the node at the joined path: `@t.row.{i}` is `(ref "t.row" i)` |
+| a list element | `row[0] <- 1` | `(<- row[0] 1)` | the element (`set-nth`): `row[0]` is `(at row 0)` |
+| a dict entry | `cfg["w"] <- 640` | `(<- cfg["w"] 640)` | the entry (`set-attr`) |
+| a cell of a list of lists | `raster[x, y] <- 0xFF` | `(<- raster[x, y] 0xFF)` | `raster[x][y]`: `(at raster x y)` |
+| `(nth xs i)`, `(get-attr d k)` | `(nth row 0) <- 1` | `(<- (nth row 0) 1)` | the same, by its long name |
+
+A string is a value, not a place: `"ui.page" <- 2` is a `TypeError` that names `@ui.page`
+(Joe, 2026-12-20). `(state-put "ui.page" 2)` is the call, when a function is wanted.
 
 `(ref seg ...)` reads a node. Its segments join with `.`, so `(ref "t" "row" 3)` reads `t.row.3`.
 It reads the node's value as its type says, so an `int` node is an int and needs no `(int ...)`:
 
 ```lisp
-(<- "app.count" 0)
-(<- "app.count" (+ (ref "app.count") 1))
+(<- (ref "app.count") 0)
+(<- (ref "app.count") (+ (ref "app.count") 1))
 (if (> (ref "app.count") 10) (print "busy"))
 ```
 
 ```clew
-"app.count" <- 0
-"app.count" <- + (ref "app.count") 1
+(ref "app.count") <- 0
+(ref "app.count") <- + (ref "app.count") 1
 if (> (ref "app.count") 10)
   print "busy"
 ```
@@ -242,15 +248,62 @@ if (> @app.count 10)
 ```
 
 - The token after `@` is the path, as written: `@42` is `(ref "42")`.
+- A segment in braces is a value: `@t.row.{i}` is `(ref "t.row" i)`, and a path held in a
+  variable is `@{p}` (`@p` would read the node named `p`). Braces nest and may span lines:
+  `@t.{@cur.key}.v`. What is inside reads as a clew line does, so `@t.row.{+ i 1}` adds.
 - A path that isn't one token is a string, `@"a b"`, and a computed one is a list, `@(f x)`.
-- To join segments, or to read a path held in a variable, use `ref`: `(ref "t" "row" i)`,
-  `(ref p)`. `@p` would read the node named `p`.
 - `@` must touch what follows it: `@ x` is an error.
 - In an `.ari` field, YAML refuses a plain value that starts with `@`. Quote it, as in
   `visible_when: '@ui.flag'`. A value that starts with `(` needs nothing.
 
 The grammar's [State references](STATE_EXEC_GRAMMAR.md#state-references) section has the exact
 rules.
+
+## Indexing, groups, numbers and bits
+
+Joe asked for these on 2026-12-20. They are in the reader both dialects share, so they work
+inside parentheses as well:
+
+```lisp
+(<- (at raster x y) 255)
+(<- (at cfg "w") 640)
+(<- (ref "t.row" i) (at row 0))
+```
+
+```clew printed
+raster[x, y] <- 255
+cfg["w"] <- 640
+@t.row.{i} <- row[0]
+```
+
+The same reader takes the sugar in classic text, and numbers in hex, octal or binary:
+
+```lisp
+(<- raster[x, y] 0xFF)
+(<- mask (~ (<< 1 0o4)))
+```
+
+```clew
+raster[x, y] <- 0xFF
+mask <- ~(<< 1 0o4)
+```
+
+- `x[i]` is `(at x i)`: a list's element at an int index or a dict's entry at a string key,
+  whichever `x` turns out to be. `x[i, j]` is `x[i][j]`. The `[` touches what it indexes:
+  `row [0]` is an error.
+- Each index, and the inside of `{ }`, reads as a clew line: one item is that item, several are
+  a call. So `row[+ i 1]` is `(at row (+ i 1))`, and `{f x}` is `(f x)` wherever a value goes.
+- `0xFF`, `0o17` and `0b1010` are integers; a hex one is a 64-bit pattern, so
+  `0xFFFFFFFFFFFFFFFF` is -1. `017` is an error: octal is `0o17`. The printer writes integers in
+  decimal, so converting a file turns `0xFF` into `255`.
+- C's operators are names: `<<`, `>>`, `&`, `|`, `^` and `~` for `shift-left`, `shift-right`,
+  `bit-and`, `bit-or`, `bit-xor` and `bit-not`; `==` for `=`; `&&` and `||` for `and` and `or`.
+  As calls they are prefix, like every call: `<< x 4`, `(| a b)`. `~x` is `(~ x)`. Infix
+  (`x << 4 | m`, with Rust's precedence) is the next step.
+- A comment inside `[ ]` or `{ }` is read, but converting the file refuses it: move it out.
+
+The grammar's [Indexing and groups](STATE_EXEC_GRAMMAR.md#indexing-and-groups) section has the
+exact rules.
 
 ## Scope: `<-` and `<<-`
 
@@ -281,11 +334,12 @@ holding the last element.
 ## Surprises
 
 - `(ref ...)` returns a value, not the node. Changing what it returned changes nothing in the
-  tree, so `(nth (ref "t.l") 0) <- 1` is refused. Read the value into a name, change it, and
-  write it back.
+  tree, so `@t.l[0] <- 1` and `(nth (ref "t.l") 0) <- 1` are refused. Read the value into a
+  name, change it, and write it back. To write a node under `t.l`, put the index in the path:
+  `@t.l.{i} <- 1`.
 - `state-get` returns a node's text and `ref` its typed value. A node written by `state-set` is a
   text node, so `ref` returns its text: `(state-set "n" 10)` then `(ref "n")` is `"10"`. After
-  `"n" <- 10`, `(ref "n")` is `10`.
+  `@n <- 10`, `(ref "n")` is `10`.
 - A quoted list is the program's own data, so `(nth '(1 2) 0) <- 9` is refused. Build the value
   with `list` or `dict`.
 

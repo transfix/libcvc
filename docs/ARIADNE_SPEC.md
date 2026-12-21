@@ -3707,8 +3707,9 @@ program can catch with `try`.
 
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
-`or`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shift-left`, `shift-right`),
-`list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
+`or`, C's `==`, `&&` and `||`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`,
+`shift-left`, `shift-right`, and C's `&`, `|`, `^`, `~`, `<<`, `>>`), `list`, `cons`, `car`, `cdr`,
+`nth`, `length`, `dict`, `get-attr`, `at` (so `x[i]`), `state-get`,
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
@@ -3759,7 +3760,10 @@ is a binding the state verbs add, and a program may rebind it.
   of `name` in an outer scope.
 - `(<- place e)`: assigns the value of `e` to `place`, and gives the value.
   - A name: `(set name e)`.
-  - A path string, or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5).
+  - `@path`, `@a.{i}` or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5). A string is
+    not a place: `(<- "a.b" e)` is a `TypeError` that says to write `@a.b` (2026-12-20).
+  - `x[i…]`, which reads as `(at x i…)`: `(set-at x i… e)`, which is `set-nth` on a list and
+    `set-attr` on a dict.
   - `(nth xs i)` or `(get-attr d k)`: `(set-nth xs i e)` or `(set-attr d k e)`.
 
   A place's operands are evaluated, then `e`, as a call's arguments are. A place is checked
@@ -3853,6 +3857,7 @@ keep the built-in.
 | `(bit-not x)` | every bit of `x` flipped: `(bit-not 0)` is -1 |
 | `(shift-left x n)` | `x` shifted `n` bits up, the bits past 64 dropped |
 | `(shift-right x n)` | `x` shifted `n` bits down, the sign kept: `x` divided by 2^`n`, rounded down |
+| `(& x y…)`, `(\| x y…)`, `(^ x y…)`, `(~ x)` or `~x`, `(<< x n)`, `(>> x n)` | C's names for the same six (Joe, 2026-12-20) |
 
 - Ints are 64-bit two's complement. An argument that is not an int is a `TypeError`; `bit-and`,
   `bit-or` and `bit-xor` take at least two.
@@ -3863,7 +3868,7 @@ keep the built-in.
 | Call | Result |
 |---|---|
 | `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, compared exactly |
-| `(= x y)`, `(!= x y)` | whether the two are, or are not, the same value |
+| `(= x y)` or `(== x y)`, `(!= x y)` | whether the two are, or are not, the same value |
 
 - Each takes exactly two arguments.
 - `<`, `>`, `<=` and `>=` compare two ints, and an int with a float, exactly, without rounding
@@ -3882,7 +3887,8 @@ keep the built-in.
 #### Logic
 
 - `(not x)`: true when `x` is falsy, else false.
-- `and`, `or`: special forms (§11.2), and functions when passed as values.
+- `and`, `or`: special forms (§11.2), and functions when passed as values. `&&` and `||` are
+  the same forms under C's names.
 
 #### Strings
 
@@ -3958,6 +3964,16 @@ keep the built-in.
 | `(get-attr d k)` | the value of key `k`; a missing key is a `KeyError` |
 | `(set-attr d k v)` | sets `k` to `v` in place, adding the key at the end if it is new; gives `v` |
 | `(del-attr d k)` | removes `k` in place; gives its value; a missing key is a `KeyError` |
+
+#### Indexing
+
+| Call | Result |
+|---|---|
+| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`) |
+| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does; gives `v`. `(<- x[i… k] v)` calls it |
+
+- An index out of range is an `IndexError`, a missing key a `KeyError`, and anything else
+  (an int key in a dict, a string index in a list, indexing a number) a `TypeError`.
 
 - A key given twice to `dict` is kept twice; `get-attr`, `set-attr` and `del-attr` act on the
   first.
@@ -4266,7 +4282,7 @@ absent.
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
 | `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
 | `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
-| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- "p" x)` calls it |
+| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- @p x)` calls it |
 
 - `state-set` writes a string as it is, an int as its digits, a float in its shortest form
   (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.

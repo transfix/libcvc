@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/coverage.h> // text_remap, coverage_registry
 #include <cvc/state/state_exec/exceptions.h>
@@ -52,22 +53,22 @@ bool is_symbol(const value_t &v, std::string_view name) {
 bool is_assign_symbol(const value_t &v) { return is_symbol(v, "<-") || is_symbol(v, "<<-"); }
 
 // Whether `name` read as a token is that symbol: not empty; a first character the reader starts
-// a token with (not a space or control byte, `(`, `)`, `'`, `"`, `;` or `@`); every other
-// character a token character; and not a word the reader reads as something else (nil, a boolean
-// or a number).
+// a token with (not a space or control byte, a bracket, `'`, `"`, `;`, `,` or `@`, nor a `~`
+// with more after it, which would be (~ rest)); every other character a token character; and
+// not a word the reader reads as something else (nil, a boolean, a number) or refuses (017).
 bool symbol_reads_back(std::string_view name) {
   if (name.empty())
     return false;
   const unsigned char first = static_cast<unsigned char>(name[0]);
-  if (first <= ' ' || first == 0x7F || first == '(' || first == ')' || first == '\'' ||
-      first == '"' || first == ';' || first == '@')
+  if (first <= ' ' || first == 0x7F || std::strchr("()[]{}'\";,@", first) ||
+      (first == '~' && name.size() > 1))
     return false;
   for (std::size_t i = 1; i < name.size(); ++i)
     if (!detail::token_char(name[i]))
       return false;
   if (name == "nil" || name == "#t" || name == "#f" || name == "true" || name == "false")
     return false;
-  return !detail::read_number_text(name).has_value();
+  return detail::read_token(name, nullptr, nullptr) == detail::token_reading::symbol;
 }
 
 // Whether `@` and then `path` reads as (ref "path"): a token after the `@`, which doesn't start
@@ -94,6 +95,37 @@ bool ref_sugar(const list_t &l) {
     return true;
   const list_t *inner = as_list(l[1]);
   return inner && !inner->empty();
+}
+
+// `(at x i ...)`, written x[i, ...].
+bool index_sugar(const list_t &l) { return l.size() >= 3 && is_symbol(l[0], "at"); }
+
+// `(~ x)`, written ~x.
+bool tilde_sugar(const list_t &l) { return l.size() == 2 && is_symbol(l[0], "~"); }
+
+// `(ref seg ...)` that ref_sugar doesn't write, written as an @path with `{}` segments:
+// (ref "a" i) is @a.{i}, (ref i) is @{i}.
+bool path_sugar(const list_t &l) {
+  return l.size() >= 2 && is_symbol(l[0], "ref") && !ref_sugar(l);
+}
+
+// Whether segment `s` of a path is written as its text: a string that is a token, with no `.` at
+// either end, after a segment written in braces (two texts in a row would read as one).
+bool text_segment(const value_t &s, bool after_text) {
+  const auto *text = std::get_if<std::string>(&s.v);
+  return text && !after_text && path_token(*text) && text->front() != '.' && text->back() != '.';
+}
+
+// Whether 'x or @x can't be written with its prefix because x is written with sugar the prefix
+// would split: 'x[0] reads as (at 'x 0), and @~x as the path "~x".
+bool prefix_splits(const list_t &l) {
+  const list_t *x = as_list(l[1]);
+  return x && (index_sugar(*x) || (is_symbol(l[0], "ref") && tilde_sugar(*x)));
+}
+
+// Lists written with sugar that the reader rebuilds whole, so never as a clew line.
+bool item_sugar(const list_t &l) {
+  return quote_sugar(l) || ref_sugar(l) || index_sugar(l) || tilde_sugar(l) || path_sugar(l);
 }
 
 void write_hex_byte(std::string &out, unsigned char b) {
@@ -192,17 +224,32 @@ public:
   bool write_items(std::string &out, const list_t &l, std::size_t limit) {
     _stack.clear();
     _open.clear();
-    _stack.push_back({&l, 0, false, true});
+    _stack.push_back({&l, 0, mode::bare});
     _open.insert(&l);
     return run(out, limit);
   }
 
 private:
+  enum class mode : std::uint8_t {
+    paren,  // (a b c)
+    bare,   // a line's items: no ")" after them
+    prefix, // 'x, @x or ~x: one datum after the prefix
+    index,  // x[i, j]
+    path,   // @a.{i}.b
+  };
+  // What a datum may not be written with where it stands: x[...] where a prefix before it
+  // would take x alone ('x[0] is (at 'x 0)), ~x where it is indexed or after an @ (~x[0] is
+  // (~ (at x 0)); @~x is the path "~x").
+  struct no_sugar {
+    bool index = false;
+    bool tilde = false;
+  };
   struct frame {
     const list_t *list;
     std::size_t next;
-    bool prefix; // 'x or @x: one datum after the prefix
-    bool bare;   // a line's items: no ")" after them
+    mode kind;
+    bool after_text = false; // a path: the last segment was written as text
+    bool brace_open = false; // a path: a segment's `{` is written, its `}` not yet
   };
 
   bool run(std::string &out, std::size_t limit) {
@@ -212,17 +259,58 @@ private:
       if (out.size() > cap)
         break;
       frame &f = _stack.back();
-      if (f.prefix) { // 'x or @x: the one datum after the prefix, then done
+      if (f.kind == mode::prefix) { // 'x, @x or ~x: the one datum after the prefix, then done
         if (f.next == 1) {
           f.next = 2;
-          visit(out, (*f.list)[1]); // may push, invalidating f
+          const bool at = is_symbol((*f.list)[0], "ref");
+          const no_sugar ns{!is_symbol((*f.list)[0], "~"), at};
+          visit(out, (*f.list)[1], ns); // may push, invalidating f
         } else {
           close();
         }
         continue;
       }
+      if (f.kind == mode::index) { // x[i, j]
+        if (f.next >= f.list->size()) {
+          out += ']';
+          close();
+          continue;
+        }
+        const std::size_t i = f.next++;
+        if (i == 2)
+          out += '[';
+        else if (i > 2)
+          out += ", ";
+        visit(out, (*f.list)[i], i == 1 ? no_sugar{false, true} : no_sugar{}); // may push
+        continue;
+      }
+      if (f.kind == mode::path) { // @a.{i}.b
+        if (f.brace_open) {       // the segment's value is written
+          out += '}';
+          f.brace_open = false;
+          continue;
+        }
+        if (f.next >= f.list->size()) {
+          close();
+          continue;
+        }
+        const std::size_t i = f.next++;
+        if (i > 1)
+          out += '.';
+        const value_t &seg = (*f.list)[i];
+        if (text_segment(seg, f.after_text)) {
+          out += std::get<std::string>(seg.v);
+          f.after_text = true;
+        } else {
+          f.after_text = false;
+          f.brace_open = true;
+          out += '{';
+          visit(out, seg); // may push, invalidating f
+        }
+        continue;
+      }
       if (f.next >= f.list->size()) {
-        if (!f.bare)
+        if (f.kind == mode::paren)
           out += ')';
         close();
         continue;
@@ -240,8 +328,8 @@ private:
     return false;
   }
 
-  void open(const list_t *l, std::size_t next, bool prefix) {
-    _stack.push_back({l, next, prefix, false});
+  void open(const list_t *l, std::size_t next, mode kind) {
+    _stack.push_back({l, next, kind});
     _open.insert(l);
   }
 
@@ -250,7 +338,7 @@ private:
     _stack.pop_back();
   }
 
-  void visit(std::string &out, const value_t &v) {
+  void visit(std::string &out, const value_t &v, no_sugar ns = {}) {
     if (const list_t *l = as_list(v)) {
       if (_open.count(l)) {
         if (_opts.strict)
@@ -262,7 +350,15 @@ private:
         out += "()";
       } else if (quote_sugar(*l)) {
         out += '\'';
-        open(l, 1, true);
+        open(l, 1, mode::prefix);
+      } else if (index_sugar(*l) && !ns.index) {
+        open(l, 1, mode::index);
+      } else if (tilde_sugar(*l) && !ns.tilde) {
+        out += '~';
+        open(l, 1, mode::prefix);
+      } else if (path_sugar(*l)) {
+        out += '@';
+        open(l, 1, mode::path);
       } else if (ref_sugar(*l)) {
         out += '@';
         if (const auto *path = std::get_if<std::string>(&(*l)[1].v)) {
@@ -271,11 +367,11 @@ private:
           else
             write_string(out, *path);
         } else {
-          open(l, 1, true);
+          open(l, 1, mode::prefix);
         }
       } else {
         out += '(';
-        open(l, 0, false);
+        open(l, 0, mode::paren);
       }
       return;
     }
@@ -329,8 +425,8 @@ std::size_t header_count(const list_t &l) {
     std::size_t count;
   };
   static constexpr entry kHeader[] = {
-      {"defun", 2}, {"defmacro", 2}, {"for", 2}, {"begin", 0},
-      {"try", 0},   {"finally", 0},  {"and", 0}, {"or", 0},
+      {"defun", 2},   {"defmacro", 2}, {"for", 2}, {"begin", 0}, {"try", 0},
+      {"finally", 0}, {"and", 0},      {"or", 0},  {"&&", 0},    {"||", 0},
   };
   for (const entry &e : kHeader)
     if (e.name == *head)
@@ -525,7 +621,8 @@ private:
   // lines, each comment where it was.
   void kept_sexp_form(const list_t &l, std::size_t column) {
     const auto *tv = trivia_in(&l);
-    if (!tv && l.size() == 2 && (quote_sugar(l) || ref_sugar(l))) { // trivia in the datum only
+    if (!tv && l.size() == 2 && (quote_sugar(l) || ref_sugar(l)) &&
+        !prefix_splits(l)) { // trivia in the datum only
       _out += quote_sugar(l) ? '\'' : '@';
       ++_depth;
       sexp_form(l[1], column + 1);
@@ -603,11 +700,11 @@ private:
   }
 
   // Whether `l` can be written as a clew line, without its parentheses, and read back as itself.
-  // `()` and `(x)` can't: a line of one item is that item. Nor can 'x and @x, which are written
-  // as they are, nor a list whose second item is <- or <<- (it would read as an assignment)
-  // unless it is the assignment, which is written infix.
+  // `()` and `(x)` can't: a line of one item is that item. Nor can 'x, @x, ~x, x[i] and @a.{i},
+  // which are written as they are, nor a list whose second item is <- or <<- (it would read as an
+  // assignment) unless it is the assignment, which is written infix.
   static bool line_able(const list_t &l) {
-    if (l.size() < 2 || quote_sugar(l) || ref_sugar(l))
+    if (l.size() < 2 || item_sugar(l))
       return false;
     if (is_assign_symbol(l[1]))
       return infix(l);
@@ -644,7 +741,7 @@ private:
       _out += flat_text(v);
       return;
     }
-    if (quote_sugar(*l) || ref_sugar(*l)) {
+    if ((quote_sugar(*l) || ref_sugar(*l)) && !prefix_splits(*l)) {
       _out += quote_sugar(*l) ? '\'' : '@';
       ++_depth;
       sexp_form((*l)[1], column + 1);
