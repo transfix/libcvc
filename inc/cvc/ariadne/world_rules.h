@@ -86,19 +86,29 @@ struct avatar_controller {
   std::string id = "walker@2";
   std::string kernel = "walker";
   int version = 2;
-  // The kernel's knobs. The walker's walk_speed (m/s) is what a client's walk keys ask for; the
-  // run a client may add is capped by the policy's max_speed. walker@2's swimming knobs
+  // The kernel's knobs. The walker's walk_speed (m/s) is what a client's walk keys ask for, and
+  // its run_speed what they ask with the run key held (controller_run_speed, below); the policy's
+  // max_speed caps both. walker@2's swimming knobs
   // (avatar_swim, avatar_physics.h; ARIADNE_WORLDS.md section 18.10.2) are walker@1's walker in
   // the water; walker@1 has only walk_speed (and jump_speed, 4 when left out). humanoid@1's
   // (avatar_humanoid, avatar_physics.h; section 18.12): max_vx, max_vy, max_wz, k_yaw, and the
   // walk_speed a client's walk keys ask for (within max_vx).
   std::map<std::string, double> params{
-      {"walk_speed", 2.0},   {"wade_depth", 0.3},  {"swim_depth", 1.2},   {"wade_slow", 0.6},
-      {"swim_speed", 1.0},   {"swim_sprint", 1.8}, {"swim_force", 300.0}, {"dive_speed", 0.8},
-      {"climb_height", 0.6}, {"swim_cost", 0.8}};
+      {"walk_speed", 2.0}, {"run_speed", 4.0},    {"wade_depth", 0.3},  {"swim_depth", 1.2},
+      {"wade_slow", 0.6},  {"swim_speed", 1.0},   {"swim_sprint", 1.8}, {"swim_force", 300.0},
+      {"dive_speed", 0.8}, {"climb_height", 0.6}, {"swim_cost", 0.8}};
   double param(const std::string &name, double def) const;
   bool operator==(const avatar_controller &) const = default;
 };
+
+// What a controller's keys ask (section 18.6), in m/s. Walking: its walk_speed, 2 when left out.
+// With the run key held: its run_speed. Left out, that is the walker's 4 (twice its walk), or
+// humanoid@1's max_vx (1 when left out, the fastest the G1's policy tracks: a fast walk, not a
+// run). The policy's max_speed caps both. An intent asking faster than walk_speed is a run: it
+// pays running's price (avatar_energy_policy::run_cost) and is booked on the run line
+// (avatar_ledger::ran).
+double controller_walk_speed(const avatar_controller &c);
+double controller_run_speed(const avatar_controller &c);
 
 struct avatar_policy {
   avatar_energy_policy energy;
@@ -388,6 +398,47 @@ constexpr int kMaxVehicleStartCount = 256;
 constexpr int kMaxFleetCount = 4096;
 constexpr int kMaxFleetRally = 64;
 
+// People the world starts with (world: avatars: start:; ARIADNE_WORLDS.md section 18.4, OW3): a
+// person the server owns, a body like a participant's, whose driver is a navigator (nav@1) or
+// nothing (none: it stands where it starts). `count` (1 to 256) of avatar archetype `archetype`
+// ("" the first person), named `name` (with " 1", " 2", ... when count is more than one), on
+// `team`, coloured `color` (rgb in [0, 1]; none: the team's), walking at up to `speed` m/s
+// (at most the policy's max_speed). At (`x`, `y`) facing `heading` (degrees from +x) when
+// `placed`, else at a free point drawn from `seed`. Where it walks: to `goal` and stays there,
+// along `route` (back to its first point and round again with `loop`), or, with neither, from one
+// free point to the next (wander). A point counts as reached within `reach` m. Its navigator is
+// nav@1 on the person's own size and pace, steering by `policy`: "" or builtin (the built-in net),
+// or a .cvcnav's path (as a vehicle's policy:).
+//
+//   world:
+//     avatars:
+//       start:
+//         - { count: 6, team: 1 }                                  # wanderers
+//         - { name: guard, at: [10, 4], route: [[10, 4], [40, 4]], loop: true, speed: 1.2 }
+//         - { name: waiter, at: [0, 0], driver: none }
+struct person_start {
+  std::string archetype, name;
+  int count = 1;
+  int team = 0;
+  bool has_color = false;
+  std::array<double, 3> color{0.8, 0.8, 0.8};
+  std::string driver = "nav@1"; // nav@1 | none
+  std::string policy;           // "" (builtin) or a .cvcnav's path
+  double speed = 1.4;
+  bool placed = false;
+  double x = 0.0, y = 0.0;
+  bool has_heading = false;
+  double heading = 0.0;
+  bool has_goal = false;
+  double gx = 0.0, gy = 0.0;
+  std::vector<std::array<double, 2>> route;
+  bool loop = false;
+  double reach = 1.0;
+  unsigned long long seed = 0;
+  bool operator==(const person_start &) const = default;
+};
+constexpr int kMaxPersonStartCount = 256;
+
 struct world_rules {
   world_physics physics;
   std::vector<avatar_archetype> archetypes{avatar_archetype{}};
@@ -408,6 +459,9 @@ struct world_rules {
   std::string vehicle_poses;
   // The vehicles the world starts with (world: vehicles: start:), in order; none by default.
   std::vector<vehicle_start> vehicle_starts;
+  // The people it starts with (world: avatars: start:), in order; none by default. Not one of the
+  // room's rules sections: the relay runs them, and clients see them as it shows them.
+  std::vector<person_start> person_starts;
   // Where they start (world: spawns:).
   spawn_rules spawns;
   // What avatar() and controller() give when the lists above are empty: the default person and
@@ -455,13 +509,17 @@ std::string check_world_rules(const world_rules &rules);
 //                                   # avatar's until its participant picks another
 //         person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
 //                   controllers: [walker@2] }
+//       start:                      # people the world starts with (person_start)
+//         - { count: 6, team: 1, speed: 1.4 }
 //       policy:                     # each key given replaces the default
 //         max_speed: 4.0
 //         allow_vertical: false
 //         energy: { enabled: true, force_max: 840, power_max: 1200, power_rest: 300,
-//                   reserve_max: 30000, transport_cost: 0.2, empty: rest, recover_fraction: 0.25 }
+//                   reserve_max: 30000, transport_cost: 0.2, run_cost: 0.4, empty: rest,
+//                   recover_fraction: 0.25 }
 //     controllers:                  # added to (or replacing, by id) the defaults walker@1, @2
-//       walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, wade_depth: 0.3,
+//       walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, run_speed: 4.0,
+//                   wade_depth: 0.3,
 //                   swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0, swim_sprint: 1.8,
 //                   swim_force: 300, dive_speed: 0.8, climb_height: 0.6, swim_cost: 0.8 } }
 //     vehicles:

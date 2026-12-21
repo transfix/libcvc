@@ -229,6 +229,33 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
   per leg, the waist held at kp 200 and the arms at kp 40, armature 0.01, no joint friction,
   targets not clamped to the joints' ranges, a 2 ms step. It starts standing at rest in the stand
   pose, its feet on the ground (`rest_on_terrain`), upright on any slope.
+- **The stand mode** (`walk_stand`, in `g1_walker_options::stand`, on by default). The policy was
+  trained to step all the time: its 0.8 s gait clock never stops, so at a zero command it marches
+  in place (and creeps: 0.14 m in 3 s). With the stand mode the controller stops the policy when
+  nothing is asked, and the servos hold the legs still:
+  - A robot starts standing (`reset()`): still, at the stand pose.
+  - It stops after 0.4 s with nothing asked (the command and the ramp within 0.05 m/s and
+    0.1 rad/s, the low-passed speed under 0.15 m/s), at the next calm moment in double support:
+    both feet down (each ankle-roll link within 8 mm of its standing height, by the joints'
+    kinematics), and the pelvis's speed and spin over the last two control periods under 0.1 m/s
+    and 1 rad/s. The pair matters: the policy's steps chatter at 25 Hz, pitching the pelvis at 2
+    to 3 rad/s one way and then the other. After a walk that moment comes within 1.4 to 4.7 s of
+    the stop (12 stops measured).
+  - Stopped, the gait clock pauses and the policy is not run. Over 0.3 s the legs ease
+    (smoothstep) from the policy's last targets to the stance they stopped in, each foot turned
+    flat by its ankle, and their gains from the policy's to the stand gains (kp 300 at the hips,
+    400 at the knee, 600 at the ankles; kd 40, 60, 80). Not the stand pose itself: a march leaves
+    the feet a few cm off it, and servos aiming the legs at the pose with the feet planted push
+    the body over. Not the policy's gains either: about the ankles the body's weight topples it
+    with m g h, some 240 N m per rad, against the policy's two ankles' 80; softer stand gains, or
+    less damping, leave it rocking on its ankles.
+  - A command past 0.1 m/s or 0.25 rad/s wakes it (wider than the quiet band: hysteresis), and so
+    does a push that moves the pelvis faster than 0.2 m/s or turns it faster than 1 rad/s, once it
+    has stood 0.4 s past the ease. Awake, the policy starts from a fresh memory with its clock at
+    zero, as from a reset, and the legs get the policy's gains back. The integral term holds still
+    while it stands.
+  - All of it is controller state (in `digest()` and the walker's snapshot) and the gains are the
+    robot's, so a run through stops and wakes replays to the bit, in pieces too.
 - **State.** The policy's memory and the controller's are plain members, so copying a
   `g1_walk_controller` is a snapshot. `g1_walker::save()` and `restore()` hold the robot's and the
   controller's state together and replay a run to the bit; `digest()` hashes that state, for a
@@ -278,9 +305,10 @@ policy's range and get clipped. For each period it records what the controller r
 command, the pelvis's rotation and velocity, the leg angles and speeds) and what it wrote (the
 measured velocity, the command the policy got, the 12 targets) in
 `src/cvc/tests/data/g1_rlgym_walk_trace.json`. `G1WalkPolicy.ReplaysMjcharsTrace` feeds each
-period's inputs to `g1_walk_controller`, and the outputs must match. They do: over the 300
-periods the measured velocity and the policy's command are the same doubles, and the targets
-are within 9.4e-16 rad (the test allows 1e-12 and 1e-9 rad).
+period's inputs to `g1_walk_controller` (with the stand mode off: mjchar's walker has none, and the
+trace starts with a second of marching at a zero command), and the outputs must match. They do:
+over the 300 periods the measured velocity and the policy's command are the same doubles, and the
+targets are within 9.4e-16 rad (the test allows 1e-12 and 1e-9 rad).
 
 **Walking in libcvc's MuJoCo.** Windows x86_64, MSVC 19.44 Release, MuJoCo 4.0.0 from cvcpkg, on
 the Menagerie's floor plane, as mjchar's bench runs (mujoco-characters
@@ -289,10 +317,11 @@ same bits as mjchar's, since the two MuJoCo builds differ, but they come out ali
 
 | Test | `physics_g1_walk_test` | mjchar |
 |---|---|---|
-| Standing at a zero command, 3 s from the start | moves 0.139 m while the integral term takes out the drift, turns to −0.065 rad | 0.144 m, −0.063 rad |
+| Standing at a zero command, 3 s from the start | stands (the stand mode): moves 0.015 m as it settles in the first second, then not at all; no turn. Without the stand mode it marches: 0.139 m, −0.065 rad | marches: 0.144 m, −0.063 rad |
+| Walking off from standing and stopping again (forward, turning, back and sideways, 3 s each) | no fall; standing again 2.6 to 4.2 s after each stop | |
 | 11 steady commands, 10 s each, the last 6 s averaged | within 0.025 m/s and 0.031 rad/s | within 0.023 m/s and 0.014 rad/s |
 | Random commands for 10 min (`CVC_G1_RANDOM_MINUTES=10`; the test runs 2) | 0 falls; 192 commands; per-command RMS error 0.164, 0.084 m/s, 0.072 rad/s; 318 m walked | 0 falls; 200 commands; 0.175, 0.092, 0.074; 320 m |
-| 10 N s pushes on the torso (0.1 s), 8 directions | survived from all of them, standing and walking at 0.5 m/s | the same |
+| 10 N s pushes on the torso (0.1 s), 8 directions | survived from all of them, standing (in the stand mode: the push wakes it) and walking at 0.5 m/s | the same |
 | Cost | 10 min of walking in 32 s (19 times real time): 1.07 ms per 20 ms control period | |
 
 **On a height field** (`WalksOnAHeightField`, a flat field in place of the floor) it tracks as on
@@ -308,6 +337,75 @@ A flat field's elevation range in MuJoCo (its hfield `size[2]`) is now 1 mm inst
 surface is the same, but the field's bounding box no longer reaches a metre up, so only the geoms
 at the ground are tested against its cells: the G1 walked 3.6 times slower with the 1 m range, to
 the same bits.
+
+### Energy: what the G1's motors draw
+
+`g1_walker` keeps energy books (`g1_energy`, `energy()`, in its snapshot but not its digest) from a
+power model (`g1_power_model`, `g1_walker_options::power`). Each 2 ms MuJoCo step books, per joint,
+three things:
+
+- **Motors:** the positive mechanical power, the force the step applied times the joint's mean
+  speed over the step (as `mujoco_books` prices work). There is no regeneration: a joint braking
+  draws nothing and gives nothing back.
+- **Copper:** the windings' loss b τ², which is I²R with τ = Kt I, so b = R / Kt². It is paid
+  whether the joint moves or holds.
+- **Idle:** the draw of everything else (computers, sensors, the drives' electronics).
+
+Unitree publishes no winding resistance or torque constant for the G1's motors. The numbers
+(`g1_power_unitree()`) come from three places:
+
+| Part | Copper b, W/(N m)² | Where from |
+|---|---|---|
+| Shoulder pitch, roll, yaw; elbow; wrist pitch | 0.4184, 0.3563, 0.2799, 0.3942, 0.3768 | Deniz, Vega, Parsons, Auat Cheein, *Identification of a Physics-Based Electrical Power Consumption Model for the Unitree G1 Humanoid Arm*, arXiv 2606.15915 (2026). They fitted P = a τq̇ + b τ² + c\|q̇\| + d q̇² per arm joint, with a = 1 |
+| Wrist roll, wrist yaw | 0.362, 0.3768 | They found no b for these. Wrist roll takes the mean of the 25 N m arm motors; wrist yaw takes wrist pitch's |
+| Legs and waist | 0.362 (25 / τ_max)²: hip pitch and yaw, waist yaw 0.0292; hip roll and knee 0.0117; ankles, waist roll and pitch 0.0905 | A fit, not a measurement: the same copper loss at each motor's peak torque (the Menagerie's force range) as the 25 N m arm motors have at theirs |
+| Idle | 106.7 W | Fitted so that the robot standing in the stand mode draws 135 W, the battery reading the same paper reports for a G1 standing under Unitree's locomotion controller. Of that, 28.3 W is copper (`G1Walker.DrawsWhatAG1Draws`) |
+
+What it draws (`DrawsWhatAG1Draws`, the Menagerie's floor, 5 s after 2 s of settling). The model's
+mass is 33.3 kg. Unitree gives "up to about 2 h" on the G1's 9000 mAh, 46.8 V battery (421 Wh), or
+some 210 W on average:
+
+| | Draw | Motors | Copper | Idle | Peak | On 421 Wh |
+|---|---|---|---|---|---|---|
+| Standing (stand mode) | 135.0 W | 0.0 | 28.3 | 106.7 | 135 W | 3.1 h |
+| Marching in place at a zero command (no stand mode, as before it) | 263.0 W | 66.2 | 90.1 | 106.7 | 424 W | 1.6 h |
+| Walking at 0.8 m/s (4.48 m in 5 s; cost of transport 1.14) | 336.7 W | 108.5 | 121.5 | 106.7 | 582 W | 1.25 h |
+
+So the stand mode halves what a G1 draws at rest. An hour split between walking at 0.8 m/s and
+standing comes to Unitree's 2 h.
+
+**As an avatar** (humanoid@1, `avatar_physics.h`). Each drive books its robot's steps into the
+avatar's ledger as lines of their own: `robot_motors`, `robot_copper` and `robot_idle`. The
+avatar's `power` is that draw and its peak the most a drive drew. Its distance is the pelvis's,
+and `robot_mass` is the model's mass, not the rules' body mass.
+
+- **Charging the reserve.** By default the draw is shown, not charged: the reserve is not spent.
+  With the controller's `charge` param set (not 0), the reserve pays the draw
+  (`robot_charged`, in the books' residual) and resting power refills it as for a person. A
+  charged robot whose reserve runs out stands until `recover_fraction` of it has refilled,
+  whatever the policy's `empty`. A robot cannot walk slower on less power the way a box does.
+- **Its run is a fast walk.** The run key (Left Shift, LB) asks a controller's `run_speed`, which
+  for humanoid@1 defaults to its `max_vx`, 1 m/s against a 0.8 m/s walk. The G1's policy was
+  trained on forward speeds up to 1 m/s, so that is its fastest walk, not a run: a G1 that runs
+  needs a policy trained to run. What its motors draw while it is asked to run goes on the run
+  line (`ran`, `ran_distance`), which the relay publishes with its other figures.
+- **Which budget, undecided.** Should a robot draw on the room's budget, shared with its people
+  (by default a 30 kJ reserve, refilled at 300 W, more than a G1 draws standing), or on a
+  battery of its own? That is open.
+- **A client that doesn't run the robot.** Such a client (no `humanoid_prediction`) has a box
+  standing in for it (`avatar_kind::robot_stand_in`), and the box books nothing. Its reserve is
+  left as the relay has it, and its power is 0. The relay publishes the robot's figures every half
+  second under `participants.<pid>.energy.robot` (`room_avatar.h`, `write_avatar_robot_energy`).
+- **The Avatar window.** Its "Robot" section (`avatar_panel`, `self.avatar.robot.*`) shows the
+  window's own figures when its client runs the robot, and the relay's otherwise. It shows:
+  - the draw now and its peak;
+  - the three lines and their means;
+  - whether it is charged;
+  - the mass;
+  - the cost of transport;
+  - how long a G1's battery would last at the mean draw.
+
+  Its power plot follows the robot, not the box.
 
 ## Python (`pycvc.mujoco_robot`)
 
