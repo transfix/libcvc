@@ -242,6 +242,9 @@ In the clew dialect, `x <- v` on a line reads as `(<- x v)`
 ### Built-in Functions
 
 **Arithmetic:** `+`, `-`, `*`, `/`, `%`
+**Bits:** `bit-and`, `bit-or`, `bit-xor` (two or more ints), `bit-not`, `shift-left`, `shift-right`
+(an int and a shift of 0 to 63), on ints as 64-bit two's complement. `shift-right` keeps the sign
+(it rounds down); `shift-left` drops the bits past 64. A float is a `TypeError`
 **Comparison:** `<`, `>`, `<=`, `>=`, `=`, `!=` (`<` and the rest by exact value, an int against a
 float too, and false with NaN)
 **Logic:** `not`, `and`, `or`
@@ -1072,6 +1075,29 @@ sync `scheduler` has no runs.
 
 Sliced data work ([Sliced work](#sliced-work), `data.step_nodes`) is another thing again: deep-data
 work split into data steps.
+
+**How a slice ends** (`cvc/state/state_exec/activation.h`, W-1). Three things run a slice at a time,
+and each reports the end in the same words, a `poll_result`:
+- a pick on the async scheduler, for its process: `async_scheduler::last_poll()` and
+  `last_poll_pid()`, read after `sync_step()` or a run;
+- an engine's activation: `ScriptActivation::poll(slice)`, which is `step(slice)` and then
+  `ScriptSlice::outcome()`;
+- a guest's export call: `Call::poll(gas)` (`src/ariadne_wasm/guest_runtime.h`), whose `Call::State`
+  is `poll_state`.
+
+| `poll_state` | A pick's process | An engine's slice | A guest's call |
+|---|---|---|---|
+| `sliced` | ready or running: more to do | none of finish, yield, await or call | its gas ran out |
+| `waiting` | waiting or paused | yield_frame, await or call | an async import is pending |
+| `done` | terminated | finish | it returned |
+| `trapped` | failed or killed | `step()` threw | it trapped |
+
+A waiting end carries what it waits on (`poll_wait`): `frame` (a yield, `(await #f)`), `future`
+(an engine's await), `call` (an engine's call), `message` (`msg-recv`), `timer` (`sleep`), `lock`
+(`with-lock`), or `other`. `steps` is what the slice charged, in DSL steps: a pick's is what
+`run()` counts for it, a run's whole length. A guest's poll counts gas instead, and the engine
+converts at `wasm_gas_per_step`. Reporting changes nothing about how any of them runs: an Ariadne
+lane still runs a DSL process a step a pick.
 
 ### Execution Groups and the Pool
 
@@ -2329,6 +2355,14 @@ another thread that is reading it keeps it alive until it is done.
 does. It sets every non-empty string, number, `true`, `false` and `null` at its key, and returns
 nil. It checks the whole document before it sets anything, so a malformed document changes
 nothing. Its errors name the line, as in `state-from-json: line 3: expected ':'`.
+
+A typed value keeps its type through the document. `state-json` lists each value with a type
+name (one written by `state-put`, `(<- "path" v)` or a C++ typed write) in a last `".types"`
+entry, by type: `".types": {"int": {"n": ""}}`. `state-from-json` writes those values with their
+types, so `(state-ref "copy.n")` gives an int again. A document without the entry loads as
+text. Readers that don't know the entry (older libcvc versions, boost's `read_json`) skip it,
+since all its values are empty, and load every value as text. `cvc::state::save()` and
+`restore()`, and Ariadne's `save_state` and `restore_state`, write and read the same document.
 
 `state-set-tree` writes a value as the subtree at its path, so Ariadne's binds and `repeat:` can
 show it (docs/ARIADNE.md §10.4):
@@ -4048,7 +4082,8 @@ process with it as the exit error; the sync scheduler's `run()` throws it:
 
 These functions do their work as a data job (`data_job.h`; "Deep data on the executor" in
 `docs/STATE_EXEC_GRAMMAR.md`): `string.split`, `string.join`, `string.replace`,
-`string.encode`, `bytes.slice`, `bytes.concat`, `bytes.decode`, every `collections.*`
+`string.encode`, `bytes.slice`, `bytes.concat`, `bytes.decode`, `bytes.from-list`,
+`bytes.to-list`, every `collections.*`
 function, and the intrinsics `state-json` and `state-from-json`.
 
 `state-json` and `state-from-json` run `cvc::state`'s own writer and reader
@@ -4126,10 +4161,23 @@ Indices and lengths count code points, not bytes (`UNICODE_SUPPORT_ROADMAP.md` S
 (string.char-at "café" 3)            ;; => "é"
 (string.length "café")               ;; => 4
 (string.byte-length "café")          ;; => 5
-(string.encode "café")               ;; => b"caf\xc3\xa9"   utf-8 only
+(string.encode "café")               ;; => b"caf\xc3\xa9"   utf-8 by default
+(string.encode "café" "cp1252")      ;; => b"caf\xe9"
+(string.encode "€5" "latin-1")       ;; error: U+20AC has no byte in this code page
+(string.encode "€5" "latin-1" (dict "errors" "replace"))  ;; => b"?5"
 ```
 
-### Module: `bytes` (5 functions)
+**Encodings** for `string.encode` and `bytes.decode`: `utf-8` (`utf8`, the default), and the
+single-byte code pages `latin-1` (`latin1`, `iso-8859-1`), `cp1250` (`windows-1250`), `cp1251`
+(`windows-1251`) and `cp1252` (`windows-1252`), the case ignored; any other is a `ValueError`. In a
+code page each byte is one code point: `bytes.decode` never fails, and a byte the page leaves
+undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D, for one) decodes to the C1 control of the
+same value (U+0081 …), as browsers do, so any bytes decode and encode back. `string.encode`
+writes a byte a code point; a code point the page has none for is a `ValueError`, or with the
+options `{"errors" "replace"}` a `?`. In `latin-1` each byte is the code point of the same value,
+so it is also the way between bytes and text that holds any byte.
+
+### Module: `bytes` (7 functions)
 
 Byte semantics throughout; `string.encode` and `bytes.decode` are the only crossings between
 text and bytes.
@@ -4140,6 +4188,9 @@ text and bytes.
 (bytes.slice b"abcd" 1 2)            ;; => b"bc"   (start, length)
 (bytes.concat b"ab" b"cd")           ;; => b"abcd"
 (bytes.decode b"caf\xc3\xa9")        ;; => "café"  invalid UTF-8 is an error
+(bytes.decode b"caf\xe9" "cp1252")   ;; => "café"
+(bytes.from-list (list 36 75 101))  ;; => b"$Ke"   ints 0-255; another value is an error
+(bytes.to-list b"\x01\xff")          ;; => (1 255)
 ```
 
 ### Module: `math` (16 functions)

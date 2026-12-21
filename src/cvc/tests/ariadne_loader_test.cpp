@@ -3025,6 +3025,74 @@ scene:
   EXPECT_FALSE(c->props.has("source"));            // ... which the built-in parser consumed
 }
 
+// §5.4 Level of detail. `lod: true` / `false` stays a scalar in props (the realizer reads it).
+// `lod: { rungs }` on a built-in node puts each rung's nodes into its children, marked with their
+// rung. Its errors are made monotone, and a rung node's body: is dropped. A custom type's lod: map
+// stays its own, in props.
+TEST(AriadneScene, LodRungs) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - node: mesh
+      source: { file: m.ply }
+      lod: true
+    - node: tile
+      type: group
+      children:
+        - { node: always, type: group }
+      lod:
+        bounds: [-1, -1, -1, 1, 1, 1]
+        rungs:
+          - error_m: 0
+            nodes:
+              - { node: q0, source: { file: q0.ply }, material: { texture: q0.jpg } }
+              - { node: q1, source: { file: q1.ply }, body: { motion: static, shape: box } }
+          - error_m: 500
+            nodes:
+              - { node: whole, source: { file: tile.ply } }
+          - error_m: 100
+    - node: layer
+      type: entity_layer
+      lod: { near_cap: 4 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const SceneNode *mesh = find_scene_node(r.scene.nodes, "mesh");
+  ASSERT_NE(mesh, nullptr);
+  EXPECT_TRUE(mesh->props.flag("lod", false));
+  EXPECT_TRUE(mesh->lod_errors.empty());
+  const SceneNode *tile = find_scene_node(r.scene.nodes, "tile");
+  ASSERT_NE(tile, nullptr);
+  EXPECT_EQ(tile->lod_errors, (std::vector<double>{0.0, 500.0, 500.0})); // 100 raised to 500
+  EXPECT_TRUE(tile->lod_has_bounds);
+  EXPECT_DOUBLE_EQ(tile->lod_bounds[0], -1.0);
+  EXPECT_DOUBLE_EQ(tile->lod_bounds[5], 1.0);
+  ASSERT_EQ(tile->children.size(), 4u);
+  EXPECT_EQ(tile->children[0].id, "always");
+  EXPECT_EQ(tile->children[0].lod_rung, -1);
+  EXPECT_EQ(tile->children[1].id, "q0");
+  EXPECT_EQ(tile->children[1].lod_rung, 0);
+  EXPECT_EQ(tile->children[1].material_texture, "q0.jpg");
+  EXPECT_EQ(tile->children[2].id, "q1");
+  EXPECT_EQ(tile->children[2].lod_rung, 0);
+  EXPECT_FALSE(tile->children[2].body.present); // no physics in a rung
+  EXPECT_EQ(tile->children[3].id, "whole");
+  EXPECT_EQ(tile->children[3].lod_rung, 1);
+  bool below = false, body = false;
+  for (const std::string &w : r.warnings) {
+    below = below || w.find("error_m is below") != std::string::npos;
+    body = body || w.find("not supported in a lod: rung") != std::string::npos;
+  }
+  EXPECT_TRUE(below);
+  EXPECT_TRUE(body);
+  const SceneNode *layer = find_scene_node(r.scene.nodes, "layer");
+  ASSERT_NE(layer, nullptr);
+  EXPECT_TRUE(layer->lod_errors.empty());
+  ASSERT_NE(layer->props.find("lod"), nullptr);
+  EXPECT_TRUE(layer->props.find("lod")->is_map());
+}
+
 // material: { texture: <uri> } — an image sampled through the mesh UVs.
 TEST(AriadneScene, MaterialTexture) {
   SKIP_WITHOUT_YAML();
@@ -9361,6 +9429,77 @@ TEST(AriadneFunctions, ImportMergesAndOwnWins) {
   EXPECT_FALSE(has_warning(r, "'one'"));
 }
 
+// §13 a test-only library (meta: test_only) is imported only while the app runs tests
+// (set_test_run, as ari test's DocumentTest does): elsewhere the import is skipped with a warning,
+// its units and functions with it, so a stub never replaces a host's verb in a running app.
+// Loaded as the document itself, it loads either way.
+TEST(AriadneFunctions, ATestOnlyLibraryIsImportedOnlyIntoATestRun) {
+  SKIP_WITHOUT_YAML();
+  const std::string lib =
+      write_temp_ari("fn_test_only_lib.ari", "meta: { min_libcvc: \"0.0.0\", test_only: true }\n"
+                                             "functions: |\n  (defun http-get (url) \"stubbed\")\n"
+                                             "units:\n  stub_panel: { text: stub }\n");
+  const std::string doc = write_temp_ari("fn_test_only_user.ari",
+                                         "meta: { min_libcvc: \"0.0.0\" }\n"
+                                         "import: [fn_test_only_lib.ari, fn_test_only_other.ari]\n"
+                                         "root: [ { text: hi } ]\n");
+  write_temp_ari("fn_test_only_other.ari", "functions: |\n  (defun two () 2)\n");
+  cvc::app app;
+  EXPECT_FALSE(test_run(app)) << "off by default";
+  LoadResult r = load_file(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(names_of(r.functions), (std::vector<std::string>{"two"})) << "the other import's";
+  EXPECT_TRUE(has_warning(r, "import 'fn_test_only_lib.ari' is a test-only library (meta: "
+                             "test_only), which only a test run (ari test, arigl test) imports"));
+  const LoadResult alone = load_file(app, lib);
+  ASSERT_TRUE(alone.ok) << alone.error;
+  EXPECT_EQ(names_of(alone.functions), (std::vector<std::string>{"http-get"}));
+
+  set_test_run(app, true);
+  EXPECT_TRUE(test_run(app));
+  r = load_file(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(names_of(r.functions), (std::vector<std::string>{"http-get", "two"}));
+  EXPECT_FALSE(has_warning(r, "test-only"));
+  cvc::app other;
+  EXPECT_FALSE(test_run(other)) << "an app's own";
+}
+
+// The shipped stubs (src/cvc/ariadne/testing): cvc://testing/stubs.ari and room.ari import clean
+// into a test run, room.ari bringing stubs.ari, and neither imports into anything else.
+TEST(AriadneFunctions, TheShippedStubsImportIntoATestRunOnly) {
+  SKIP_WITHOUT_YAML();
+  cvc::app app;
+  if (!register_source_components(app))
+    GTEST_SKIP() << "component sources not found";
+  const std::string doc = "meta: { min_libcvc: \"0.0.0\" }\n"
+                          "import: [cvc://testing/room.ari]\n"
+                          "root: [ { text: hi } ]\n";
+  LoadResult r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.functions.empty());
+  EXPECT_TRUE(has_warning(r, "is a test-only library"));
+  // Loaded as the document itself, room.ari imports stubs.ari: a test-only library may import
+  // another.
+  const UriResult room = resolve(app, "cvc://testing/room.ari");
+  ASSERT_TRUE(room.ok) << room.error;
+  const LoadResult direct = load_file(app, room.canonical);
+  ASSERT_TRUE(direct.ok) << direct.error;
+  EXPECT_FALSE(has_warning(direct, "test-only"));
+  const std::vector<std::string> own = names_of(direct.functions);
+  EXPECT_NE(std::find(own.begin(), own.end(), "stub-call-or"), own.end());
+  set_test_run(app, true);
+  r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  const std::vector<std::string> names = names_of(r.functions);
+  for (const char *f : {"stub-call", "stub-call-or", "stub-reply", "stub-replies", "stub-raise",
+                        "stub-count", "stub-calls", "stub-last", "stub-reset", "room-fake-message",
+                        "room-fake-join", "chat-rev", "chat-post", "room-roster"})
+    EXPECT_NE(std::find(names.begin(), names.end(), f), names.end()) << f;
+}
+
 TEST(AriadneFunctions, AMountGetsOnlyWhatItIsGranted) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("fn_mod.ari", "functions: |\n  (defun own () 0)\n"
@@ -10241,4 +10380,177 @@ windows:
   const LoadResult other = fresh_load("windows: [\n");
   ASSERT_FALSE(other.ok);
   EXPECT_EQ(other.error.find("YAML reserves"), std::string::npos) << other.error;
+}
+
+// docs/CLEW.md: a document whose dsl: is clew writes its program blocks in clew, and the loader
+// reads each as the s-expressions it reads into, so every host runs them as it runs any other.
+TEST(AriadneLoader, ADslClewDocumentReadsItsProgramBlocksAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: "0.0.0" }
+dsl: clew
+functions: |
+  defun double (x)
+    * x 2
+  defun triple (x)
+    * x 3
+init: |
+  state-set "n" (double 21)
+on_tick: |
+  if (state-get "go")
+    state-set "t" (+ (state-get "t") 1)
+tests:
+  doubles: |
+    assert (= (double 2) 4) "double"
+windows:
+  - window: W
+    children:
+      - text: (state-get "n")
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  ASSERT_EQ(r.functions.size(), 2u);
+  EXPECT_EQ(r.functions[0].name, "double");
+  EXPECT_EQ(r.functions[0].source, "(defun double (x) (* x 2))");
+  EXPECT_EQ(r.functions[1].name, "triple");
+  EXPECT_EQ(r.init_script, "(state-set \"n\" (double 21))\n");
+  EXPECT_EQ(r.on_tick_script,
+            "(if (state-get \"go\") (state-set \"t\" (+ (state-get \"t\") 1)))\n");
+  ASSERT_EQ(r.tests.size(), 1u);
+  EXPECT_EQ(r.tests[0].first, "doubles");
+  EXPECT_EQ(r.tests[0].second, "(assert (= (double 2) 4) \"double\")\n");
+
+  // dsl: sexp, the default, reads them as written.
+  const LoadResult plain = fresh_load("dsl: sexp\ninit: (state-set \"n\" 1)\n");
+  ASSERT_TRUE(plain.ok) << plain.error;
+  EXPECT_EQ(plain.init_script, "(state-set \"n\" 1)");
+
+  // Any other dsl: fails the load, at its place.
+  const LoadResult lisp = fresh_load("meta: { name: T }\ndsl: lisp\n");
+  ASSERT_FALSE(lisp.ok);
+  EXPECT_NE(lisp.error.find("<string>:2:6: dsl: is sexp or clew, not 'lisp'"), std::string::npos)
+      << lisp.error;
+}
+
+// A text tagged !clew is clew in any document, wherever it is: a widget's field as well as a
+// program block. On a map or a list the tag warns and is ignored.
+TEST(AriadneLoader, ATextTaggedClewIsReadAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T }
+init: !clew |
+  state-set "a" 1
+  state-set "b" 2
+windows:
+  - window: W
+    children:
+      - text: shown
+        visible_when: !clew = (state-get "mode") "edit"
+      - text: plain
+        visible_when: (= 1 1)
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.init_script, "(state-set \"a\" 1)\n(state-set \"b\" 2)\n");
+  const Widget *shown = find(r.root, Kind::Text, "shown");
+  const Widget *plain = find(r.root, Kind::Text, "plain");
+  ASSERT_NE(shown, nullptr);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(shown->visible_when, "(= (state-get \"mode\") \"edit\")"); // one line, no newline
+  EXPECT_EQ(plain->visible_when, "(= 1 1)");
+
+  const LoadResult on_map = fresh_load("meta: { name: T }\nstate: !clew { a: 1 }\n");
+  ASSERT_TRUE(on_map.ok) << on_map.error;
+  bool warned = false;
+  for (const std::string &w : on_map.warnings)
+    warned = warned || w.find("<string>:2:8: !clew tags a map, not a text") != std::string::npos;
+  EXPECT_TRUE(warned);
+}
+
+// A clew error fails the load like a YAML error: at its place in the file, read through the
+// field's style; from a string, at the field and its place in the field's text.
+TEST(AriadneLoader, AClewErrorFailsTheLoadAtItsPlace) {
+  SKIP_WITHOUT_YAML();
+  const std::string doc = "meta: { name: T }\n"
+                          "dsl: clew\n"
+                          "init: |\n"
+                          "  if (state-get \"x\")\n"
+                          "  \t  state-set \"y\" 1\n";
+  const LoadResult from_file = fresh_load_file(write_temp_ari("clew_tab.ari", doc));
+  ASSERT_FALSE(from_file.ok);
+  EXPECT_NE(from_file.error.find("clew_tab.ari:5:3: clew: tab in indentation"), std::string::npos)
+      << from_file.error;
+  // Its place, where ari validate reports it.
+  EXPECT_NE(from_file.error_source.find("clew_tab.ari"), std::string::npos);
+  EXPECT_EQ(from_file.error_line, 5);
+  EXPECT_EQ(from_file.error_column, 3);
+
+  const LoadResult from_string = fresh_load(doc);
+  ASSERT_FALSE(from_string.ok);
+  EXPECT_NE(from_string.error.find(
+                "<string>:3:7: clew, at line 2, column 1 of the field: tab in indentation"),
+            std::string::npos)
+      << from_string.error;
+  EXPECT_EQ(from_string.error_line, 0); // no file to read the field's style from
+
+  // A tagged one-line field: its error's column, past the tag.
+  const LoadResult tagged = fresh_load_file(
+      write_temp_ari("clew_paren.ari", "meta: { name: T }\ninit: !clew state-set \"a\" 1)\n"));
+  ASSERT_FALSE(tagged.ok);
+  EXPECT_NE(tagged.error.find("clew_paren.ari:2:"), std::string::npos) << tagged.error;
+  EXPECT_NE(tagged.error.find(": clew: unexpected ')' outside parentheses"), std::string::npos)
+      << tagged.error;
+}
+
+// An import:ed library and a load: fragment are documents: each one's own dsl: and !clew say how
+// its fields are written. A library with a clew error is not imported, with a warning; a fragment
+// with one is not mounted.
+TEST(AriadneLoader, ImportsAndFragmentsReadTheirOwnClewFields) {
+  SKIP_WITHOUT_YAML();
+  write_temp_ari("clew_lib.ari", R"(
+dsl: clew
+functions: |
+  defun twice (x)
+    * x 2
+)");
+  write_temp_ari("clew_bad_lib.ari", "dsl: clew\nfunctions: |\n  defun f (x)\n  \t* x 2\n");
+  write_temp_ari("clew_frag.ari", R"(
+root:
+  - text: framed
+    visible_when: !clew state-get "{flag}"
+)");
+  write_temp_ari("clew_bad_frag.ari", "root:\n  - text: never\n    visible_when: !clew + 1 2)\n");
+  const std::string main = write_temp_ari("clew_main.ari", R"(
+meta: { name: T }
+import: [clew_lib.ari, clew_bad_lib.ari]
+init: (state-set "n" (twice 2))
+windows:
+  - window: W
+    children:
+      - load: clew_frag.ari
+        args: { flag: ui.on }
+      - load: clew_bad_frag.ari
+)");
+  const LoadResult r = fresh_load_file(main);
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.functions.size(), 1u);
+  EXPECT_EQ(r.functions[0].name, "twice");
+  EXPECT_EQ(r.functions[0].source, "(defun twice (x) (* x 2))");
+  // The main document's dsl: is sexp: its init: is read as written.
+  EXPECT_EQ(r.init_script, "(state-set \"n\" (twice 2))");
+  const Widget *framed = find(r.root, Kind::Text, "framed");
+  ASSERT_NE(framed, nullptr);
+  EXPECT_EQ(framed->visible_when, "(state-get \"ui.on\")"); // its args, then clew
+  EXPECT_EQ(find(r.root, Kind::Text, "never"), nullptr);
+  bool lib_warned = false, frag_warned = false;
+  for (const std::string &w : r.warnings) {
+    lib_warned = lib_warned ||
+                 (w.find("import 'clew_bad_lib.ari': ") != std::string::npos &&
+                  w.find("clew_bad_lib.ari:4:3: clew: tab in indentation") != std::string::npos);
+    frag_warned =
+        frag_warned || (w.find("load 'clew_bad_frag.ari': ") != std::string::npos &&
+                        w.find("clew: unexpected ')' outside parentheses") != std::string::npos);
+  }
+  EXPECT_TRUE(lib_warned);
+  EXPECT_TRUE(frag_warned);
 }
