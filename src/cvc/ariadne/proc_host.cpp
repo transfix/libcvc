@@ -622,6 +622,33 @@ std::string proc_event_line(const ProcEvent &e, bool with_args) {
   return std::string();
 }
 
+std::vector<std::string> proc_server_warnings(const ProcHostStatus &status,
+                                              const std::string &document) {
+  std::vector<std::string> out;
+  if (!status.enabled)
+    return out;
+  const char *const unchecked = "; text that clients send can reach them unchecked";
+  if (status.any)
+    out.push_back("WARNING: --proc-allow-any: the server document " + document +
+                  " may run any program on this host, with any arguments" + unchecked);
+  for (const std::string &p : status.unbounded_programs)
+    out.push_back("WARNING: --proc-allow '" + p + " *': the server document " + document +
+                  " may run " + p + " with any arguments" + unchecked);
+  return out;
+}
+
+std::string proc_relay_field(const ProcHostStatus &status) {
+  if (!status.enabled)
+    return "programs=off";
+  if (status.any)
+    return "programs=any";
+  const std::size_t n = status.lines.size();
+  std::string f = "programs=" + std::to_string(n) + (n == 1 ? " line" : " lines");
+  if (status.unbounded)
+    f += ", " + std::to_string(status.unbounded) + " unbounded";
+  return f;
+}
+
 std::string proc_starts_line(const ProcHostStatus &status) {
   return std::to_string(status.starts) + (status.starts == 1 ? " program" : " programs") +
          " run, " + std::to_string(status.unbounded_starts) + " through unbounded lines";
@@ -643,21 +670,51 @@ void set_proc_event_sink(cvc::app &app, std::function<void(const ProcEvent &)> s
 }
 
 std::shared_ptr<void> log_proc_events(cvc::app &app, std::function<void(const std::string &)> write,
-                                      bool with_args) {
+                                      bool with_args, unsigned refusals_per_second) {
   struct Gate {
     std::mutex m;
     std::function<void(const std::string &)> write;
+    // refusals_per_second: the second the refusal lines are counted in, how many it has had, and
+    // how many were not written.
+    unsigned cap = 0;
+    bool counting = false;
+    std::chrono::steady_clock::time_point second;
+    unsigned in_second = 0;
+    std::uint64_t dropped = 0;
+    void say_dropped() { // under m
+      if (dropped && write)
+        write("proc refused: " + std::to_string(dropped) + " more not logged (at most " +
+              std::to_string(cap) + " a second)");
+      dropped = 0;
+    }
   };
   auto gate = std::make_shared<Gate>();
   gate->write = std::move(write);
+  gate->cap = refusals_per_second;
   set_proc_event_sink(app, [gate, with_args](const ProcEvent &e) {
     const std::string line = proc_event_line(e, with_args);
     std::lock_guard<std::mutex> lock(gate->m);
-    if (gate->write)
-      gate->write(line);
+    if (!gate->write)
+      return;
+    if (gate->cap && e.kind == ProcEvent::Kind::refused) {
+      const auto now = std::chrono::steady_clock::now();
+      if (!gate->counting || now - gate->second >= std::chrono::seconds(1)) {
+        gate->counting = true;
+        gate->second = now;
+        gate->in_second = 0;
+      }
+      if (gate->in_second >= gate->cap) {
+        ++gate->dropped;
+        return;
+      }
+      ++gate->in_second;
+      gate->say_dropped();
+    }
+    gate->write(line);
   });
   return std::shared_ptr<void>(nullptr, [gate](void *) {
     std::lock_guard<std::mutex> lock(gate->m);
+    gate->say_dropped();
     gate->write = nullptr;
   });
 }

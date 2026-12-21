@@ -67,6 +67,7 @@
 #include <cvc/ariadne/host_cli.h>        // --set KEY=VALUE, as ari and arigl take it
 #include <cvc/ariadne/host_signals.h>    // SIGINT and SIGTERM stop this app's relay
 #include <cvc/ariadne/loader.h>          // load_file: the stock world documents
+#include <cvc/ariadne/proc_host.h>       // --proc-*: the programs the server document may run
 #include <cvc/ariadne/scene_world.h>     // the server document's world (its vehicles)
 #include <cvc/ariadne/server_document.h> // --doc: the server document and what it publishes
 #include <cvc/ariadne/stream/stream_relay.h>
@@ -424,6 +425,16 @@ int main(int argc, char **argv) {
   //                              stops the relay with that exit status; requires: [relay] holds
   //                              only there. --set is applied before the seeds and the document
   //                              (WD0 in ARIADNE_WORLDS.md moves it last). Unset: no document
+  //   --proc-allow LINE, --proc-policy FILE, --proc-env NAME[=VALUE], --proc-allow-any, and the
+  //   limits --proc-max-live, --proc-timeout, --proc-max-output, --proc-channel-capacity,
+  //   --proc-kill-grace, --proc-rate
+  //                              the OS programs the server document may run with proc-run, as
+  //                              ari takes them (docs/ARIADNE.md 10.10; ARIADNE_STDIO.md 5.10).
+  //                              Only with --doc; a client's own program never has proc-run.
+  //                              --proc-allow-any and each `*` line are warnings on stderr before
+  //                              the relay up line, which says programs=, and again at shutdown;
+  //                              each start, exit and refusal is a line on stderr (an unbounded
+  //                              start's with its arguments; at most 10 refusals a second)
   // Python (arisrvx only; docs/roadmap/ARIADNE_SCRIPTING_HOSTS.md §6.5; stock arisrv refuses them):
   //   --python PATH              run the Python program at PATH beside the relay, on a script
   //                              thread of its own with an asyncio loop (pycvc.ariadne). It starts
@@ -485,6 +496,8 @@ int main(int argc, char **argv) {
   bool leaveGraceFlag = false; // --leave-grace-s was given (it overrides the document's)
   std::string docPath;
   std::string docUri; // --doc as given (a cvc:// URI before it resolves to a file)
+  cvc::ariadne::ProcHostConfig procConfig; // --proc-* (ARIADNE_STDIO.md 5.10)
+  std::vector<std::string> procFlags;      // the --proc-* flags given, for a mistake's message
   bool docFlag = false;                                       // --doc was given (even with no path)
   std::vector<std::pair<std::string, std::string>> stateSets; // --set KEY=VALUE
   std::string pythonScript, httpListen, shutdownTimeoutArg = "10", writeBudgetArg = "65536";
@@ -675,6 +688,25 @@ int main(int argc, char **argv) {
     } else if (!std::strcmp(a, "--clients-file")) {
       clientsFileFlag = true;
       clientsFile = next("");
+    } else if (!std::strcmp(a, cvc::ariadne::kProcAllowAnyFlag)) {
+      procConfig.allow_any = true;
+      procFlags.push_back(a);
+    } else if (const char *const *pf = std::find_if(std::begin(cvc::ariadne::kProcValueFlags),
+                                                    std::end(cvc::ariadne::kProcValueFlags),
+                                                    [a](const char *f) {
+                                                      const std::size_t n = std::strlen(f);
+                                                      return !std::strncmp(a, f, n) &&
+                                                             (a[n] == '\0' || a[n] == '=');
+                                                    });
+               pf != std::end(cvc::ariadne::kProcValueFlags)) {
+      const std::size_t n = std::strlen(*pf);
+      const std::string value = a[n] == '=' ? std::string(a + n + 1) : std::string(next(""));
+      if (const std::string why = cvc::ariadne::apply_proc_flag(procConfig, *pf, value);
+          !why.empty()) {
+        std::fprintf(stderr, "arisrv: %s\n", why.c_str());
+        return 2;
+      }
+      procFlags.push_back(*pf);
     } else if (!std::strcmp(a, "--set")) {
       std::pair<std::string, std::string> kv;
       const char *v = next("");
@@ -684,6 +716,12 @@ int main(int argc, char **argv) {
       }
       stateSets.push_back(std::move(kv));
     }
+  }
+  // A program runs only from the server document: without one, a --proc-* flag is a mistake.
+  if (!procFlags.empty() && !docFlag) {
+    std::fprintf(stderr, "arisrv: %s: programs run only from a server document (--doc)\n",
+                 procFlags.front().c_str());
+    return 2;
   }
   if (aoiMode.empty())
     aoiMode = scene == "large" ? "hall" : "conference";
@@ -1091,6 +1129,10 @@ int main(int argc, char **argv) {
   python.register_on(app);
 #endif
 
+  // --proc-*: what the server document may run, its start warnings and its log (made before the
+  // document, so the log outlives it).
+  std::vector<std::string> procWarnings;
+  std::shared_ptr<void> procLog;
   // The server document's server: block, read now, before anything listens: the shard below is
   // scoped by it, and a document that does not parse stops arisrv here. It runs once the room is
   // up (below the seeding).
@@ -1126,6 +1168,18 @@ int main(int argc, char **argv) {
     }
     for (const std::string &w : warnings)
       std::fprintf(stderr, "arisrv: --doc: %s\n", w.c_str());
+    // ARIADNE_STDIO.md 5.10 (IO-9a): the programs it may run, said before anything listens.
+    if (const std::string why = cvc::ariadne::enable_proc(app, procConfig); !why.empty()) {
+      std::fprintf(stderr, "arisrv: --proc-*: %s\n", why.c_str());
+      return 2;
+    }
+    procWarnings = cvc::ariadne::proc_server_warnings(cvc::ariadne::proc_host_status(app), docPath);
+    for (const std::string &w : procWarnings)
+      std::fprintf(stderr, "[arisrv] %s\n", w.c_str());
+    if (cvc::ariadne::proc_host_status(app).enabled)
+      procLog = cvc::ariadne::log_proc_events(
+          app, [](const std::string &line) { std::fprintf(stderr, "[arisrv] %s\n", line.c_str()); },
+          /*with_args=*/true, /*refusals_per_second=*/10);
     // A published namespace is the server's alone because bound writes refuse every client write
     // outside its own participant. Without them a client could write it.
     if (!serverDoc->block().publish.empty() && bindWritesArg != "on") {
@@ -1883,8 +1937,9 @@ int main(int argc, char **argv) {
 
   install_crash_trace();
   route_signals();
-  std::printf("[arisrv] relay up | room='%s' node='%s' | state=%s | media=%s\n", room.c_str(),
-              nodeId.c_str(), state_tp.listen_address().c_str(), media_tp.listen_address().c_str());
+  std::printf("[arisrv] relay up | room='%s' node='%s' | state=%s | media=%s | %s\n", room.c_str(),
+              nodeId.c_str(), state_tp.listen_address().c_str(), media_tp.listen_address().c_str(),
+              cvc::ariadne::proc_relay_field(cvc::ariadne::proc_host_status(app)).c_str());
 #if CVC_ENABLE_WS
   std::printf("[arisrv] websocket (browser) clients: ws=%s (bridged to the gRPC room)\n",
               ws_tp.listen_address().c_str());
@@ -3562,8 +3617,17 @@ int main(int argc, char **argv) {
   }
 #endif
 
-  std::printf("[arisrv] shutting down (relayed %zu stream(s), %llu frames forwarded)\n",
-              relay.stream_count(), static_cast<unsigned long long>(relay.frames_forwarded()));
+  {
+    const cvc::ariadne::ProcHostStatus procStatus = cvc::ariadne::proc_host_status(app);
+    const std::string ran =
+        procStatus.enabled ? ", " + cvc::ariadne::proc_starts_line(procStatus) : std::string();
+    std::printf("[arisrv] shutting down (relayed %zu stream(s), %llu frames forwarded%s)\n",
+                relay.stream_count(), static_cast<unsigned long long>(relay.frames_forwarded()),
+                ran.c_str());
+    std::fflush(stdout);
+    for (const std::string &w : procWarnings) // once more, where an operator reads last
+      std::fprintf(stderr, "[arisrv] %s\n", w.c_str());
+  }
   save_clients(clients_now(), true); // the names and last seen as of now
   // The AOI first, while the transports still run: it clears the media gates and the registry
   // filters it installed. Chat too: it unsubscribes from the shard's message bus.

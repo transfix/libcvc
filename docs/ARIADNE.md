@@ -12319,7 +12319,7 @@ where its host says (§10.3). The design is
 [`cvc/core/proc_policy.h`](../inc/cvc/core/proc_policy.h) and
 [`cvc/core/process.h`](../inc/cvc/core/process.h).
 
-**The host's lines.** `ari`, `arigl` and `cvc exec` take the flags. Each `--proc-allow` line is a
+**The host's lines.** `ari`, `arigl`, `cvc exec` and `arisrv --doc` take the flags. Each `--proc-allow` line is a
 program and the arguments it may take:
 
 ```sh
@@ -12435,6 +12435,27 @@ ari: doc.ari: 3 programs run, 1 through unbounded lines
   matched and its argument count, never the arguments themselves.
 - A test stubs the verb with `cvc://testing/stubs.ari` (§13):
   `(defun proc-run (&rest a) (stub-call "proc-run" a))`.
+
+**On a relay.** `arisrv --doc` takes the same flags, for its server document alone. Anything
+that document holds may have come from a client, so:
+
+- A client's own program (`client_programs:`, `client_guests:`) never has `proc-*`: its
+  environment's builder drops them, by name, through `apply` or as a string.
+- Every argument is checked against the operator's lines at the call, so a client's text
+  reaches a program only through a placeholder the operator wrote.
+- `--proc-allow-any` and each `*` line let it through unchecked, so arisrv says so on stderr
+  before its `relay up` line, and again at shutdown:
+
+  ```
+  [arisrv] WARNING: --proc-allow-any: the server document doc.ari may run any program on this host, with any arguments; text that clients send can reach them unchecked
+  ```
+
+- The `relay up` line ends `programs=off`, `programs=<N> lines`, `programs=<N> lines, <M>
+  unbounded` or `programs=any`.
+- The shutdown line adds `<K> programs run, <U> through unbounded lines`.
+- Each start, exit and refusal is a `[arisrv] proc:...` line on stderr. An unbounded start's
+  line carries its arguments, escaped and cut, as the only record of unchecked text that reached
+  a program. At most 10 refusal lines a second are written; the rest are counted.
 
 `ariadne_proc_test` runs the helper and the lines against `proc_echo`, a program built beside it.
 `ariadne_proc_host_test` covers the flags, the words and the verb, from a script and from a
