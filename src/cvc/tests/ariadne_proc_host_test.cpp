@@ -1,0 +1,575 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// The host side of proc-run (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a; cvc/ariadne/proc_host.h):
+// the --proc-* flags as the hosts parse them, what enable_proc turns on or refuses, the warnings
+// and log lines in their exact words, and the verb itself, called from a script as cvc exec binds
+// it and from a document's programs. The programs it runs are proc_echo, built beside it.
+
+#include <chrono>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/host_cli.h>
+#include <cvc/ariadne/proc_host.h>
+#include <cvc/core/app.h>
+#include <cvc/core/process.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_host.h>
+#include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/scheduler.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+namespace ari = cvc::ariadne;
+namespace se = cvc::state_exec;
+namespace pr = cvc::process;
+namespace fs = std::filesystem;
+
+// proc_echo, built beside this test, by the path a line names it with (forward slashes, so a DSL
+// string holds it as it is).
+std::string echo() {
+#if defined(_WIN32)
+  return (pr::self_path().parent_path() / "proc_echo.exe").generic_string();
+#else
+  return (pr::self_path().parent_path() / "proc_echo").generic_string();
+#endif
+}
+
+// A script's string for `s` (no quote or backslash in what these tests pass).
+std::string q(const std::string &s) { return "\"" + s + "\""; }
+
+// A host that turned programs on as `config` says, and a script env with proc-run bound, as cvc
+// exec binds it: a scheduler whose async calls run inline.
+struct Host {
+  cvc::app app;
+  se::scheduler sched;
+  se::async_host host{&sched};
+  se::environment_ptr env;
+  std::string error;
+  std::mutex m;
+  std::vector<std::string> lines; // the event lines, with arguments
+  std::shared_ptr<void> log;
+
+  explicit Host(const ari::ProcHostConfig &config) {
+    error = ari::enable_proc(app, config);
+    env = se::environment::extend(se::builtins::make_default_environment());
+    ari::bind_proc_verbs(app, env, host, "doc");
+    log = ari::log_proc_events(
+        app,
+        [this](const std::string &l) {
+          std::lock_guard<std::mutex> lock(m);
+          lines.push_back(l);
+        },
+        /*with_args=*/true);
+  }
+  ~Host() { log.reset(); }
+
+  // The script's value, or its error as "error: ...".
+  std::string run(const std::string &script) {
+    se::execute_options o;
+    o.env = env;
+    o.name = "t";
+    const int pid = sched.execute(script, o);
+    sched.run();
+    if (const std::optional<se::value_t> r = sched.get_result(pid))
+      return se::to_string(*r);
+    return "error: " + sched.get_exit_error(pid).value_or("no result");
+  }
+  std::vector<std::string> taken() {
+    std::lock_guard<std::mutex> lock(m);
+    return lines;
+  }
+};
+
+ari::ProcHostConfig allowing(std::vector<std::string> lines) {
+  ari::ProcHostConfig c;
+  c.allow = std::move(lines);
+  return c;
+}
+
+// (proc-run ...) with what it raises caught: "<class>: <message>" or "ok".
+std::string refusal(Host &h, const std::string &call) {
+  return h.run("(try (begin " + call +
+               " \"ok\")"
+               " (catch (PermissionError e) (str-concat \"PermissionError: \" (get-attr e "
+               "\"message\")))"
+               " (catch (TypeError e) (str-concat \"TypeError: \" (get-attr e \"message\")))"
+               " (catch (ValueError e) (str-concat \"ValueError: \" (get-attr e \"message\")))"
+               " (catch (RuntimeError e) (str-concat \"RuntimeError: \" (get-attr e "
+               "\"message\"))))");
+}
+
+bool has(const std::string &text, const std::string &part) {
+  return text.find(part) != std::string::npos;
+}
+
+// ── the flags ──────────────────────────────────────────────────────────────────────────────────
+
+TEST(ProcFlags, TheHostsTakeEveryProcFlag) {
+  const char *argv[] = {"ari",
+                        "run",
+                        "--proc-allow",
+                        "git status --short",
+                        "--proc-allow=git log -n {int}",
+                        "--proc-policy",
+                        "tools.policy",
+                        "--proc-env",
+                        "LANG",
+                        "--proc-env",
+                        "TOOL_MODE=fast",
+                        "--proc-allow-any",
+                        "--proc-max-live",
+                        "3",
+                        "--proc-timeout",
+                        "2.5",
+                        "--proc-max-output",
+                        "64KiB",
+                        "--proc-channel-capacity",
+                        "4KiB",
+                        "--proc-kill-grace",
+                        "1",
+                        "--proc-rate",
+                        "10",
+                        "doc.ari",
+                        "--proc-allow",
+                        "theirs"};
+  const ari::HostOptions o = ari::parse_host_args(static_cast<int>(std::size(argv)), argv);
+  ASSERT_EQ(o.error, "");
+  EXPECT_EQ(o.proc.allow, (std::vector<std::string>{"git status --short", "git log -n {int}"}));
+  EXPECT_EQ(o.proc.policy_files, std::vector<std::string>{"tools.policy"});
+  EXPECT_EQ(o.proc.env, (std::vector<std::string>{"LANG", "TOOL_MODE=fast"}));
+  EXPECT_TRUE(o.proc.allow_any);
+  EXPECT_TRUE(o.proc.enabled());
+  EXPECT_EQ(o.proc.limits.max_live, 3);
+  EXPECT_EQ(o.proc.limits.timeout, 2.5);
+  EXPECT_EQ(o.proc.limits.max_output, 64u << 10);
+  EXPECT_EQ(o.proc.limits.channel_capacity, 4u << 10);
+  EXPECT_EQ(o.proc.limits.kill_grace, 1.0);
+  EXPECT_EQ(o.proc.limits.rate, 10);
+  // After the document, a flag is the document's.
+  EXPECT_EQ(o.doc, "doc.ari");
+  EXPECT_EQ(o.doc_args, (std::vector<std::string>{"--proc-allow", "theirs"}));
+}
+
+TEST(ProcFlags, ABadValueIsAUsageError) {
+  const auto error = [](std::vector<const char *> args) {
+    args.insert(args.begin(), {"ari", "run"});
+    args.push_back("doc.ari");
+    return ari::parse_host_args(static_cast<int>(args.size()), args.data()).error;
+  };
+  EXPECT_TRUE(has(error({"--proc-max-live", "many"}), "--proc-max-live: max-live takes"));
+  EXPECT_TRUE(has(error({"--proc-max-live", "2.5"}), "whole number"));
+  EXPECT_TRUE(has(error({"--proc-timeout", "0"}), "--proc-timeout"));
+  EXPECT_TRUE(has(error({"--proc-max-output", "lots"}), "a size (512, 64KiB, 1MiB)"));
+  EXPECT_TRUE(has(error({"--proc-env", "1BAD"}), "--proc-env is NAME or NAME=VALUE"));
+  // An empty line: the parser refuses `--proc-allow=` itself, and apply_proc_flag "" for a caller
+  // with its own parser (cvc exec).
+  EXPECT_TRUE(has(error({"--proc-allow="}), "--proc-allow"));
+  ari::ProcHostConfig c;
+  EXPECT_TRUE(has(ari::apply_proc_flag(c, "--proc-allow", ""), "--proc-allow needs a line"));
+  EXPECT_TRUE(c.allow.empty());
+  EXPECT_EQ(error({"--proc-kill-grace", "0"}), "");
+}
+
+TEST(ProcFlags, OnlyAnAllowingFlagTurnsProgramsOn) {
+  ari::ProcHostConfig c;
+  c.env.push_back("LANG");
+  c.limits.max_live = 2;
+  EXPECT_FALSE(c.enabled());
+  Host h(c);
+  EXPECT_EQ(h.error, "");
+  EXPECT_FALSE(ari::proc_host_status(h.app).enabled);
+  EXPECT_EQ(h.env->bindings.count("proc-run"), 0u) << "nothing bound";
+  EXPECT_TRUE(ari::proc_warnings(ari::proc_host_status(h.app), "ari", "d.ari").empty());
+}
+
+TEST(ProcFlags, EnableRefusesALineItCannotFix) {
+  Host h(allowing({"no-such-program-cvc-proc-test --x"}));
+  EXPECT_EQ(h.error.rfind("--proc-allow 'no-such-program-cvc-proc-test --x': ", 0), 0u) << h.error;
+  EXPECT_FALSE(ari::proc_host_status(h.app).enabled) << "nothing is turned on";
+  EXPECT_EQ(h.env->bindings.count("proc-run"), 0u);
+
+  ari::ProcHostConfig c;
+  c.policy_files.push_back((fs::temp_directory_path() / "no-such-cvc-proc.policy").string());
+  cvc::app app;
+  EXPECT_EQ(ari::enable_proc(app, c).rfind("--proc-policy: ", 0), 0u);
+}
+
+// ── the warnings and the log lines, in their exact words ──────────────────────────────────────
+
+TEST(ProcWords, TheStartWarnings) {
+  ari::ProcHostConfig c = allowing({echo() + " *", echo() + " print {word}"});
+  c.allow_any = true;
+  Host h(c);
+  ASSERT_EQ(h.error, "");
+  const ari::ProcHostStatus st = ari::proc_host_status(h.app);
+  EXPECT_TRUE(st.enabled);
+  EXPECT_TRUE(st.any);
+  EXPECT_EQ(st.unbounded, 1u);
+  EXPECT_EQ(ari::proc_warnings(st, "ari", "doc.ari"),
+            (std::vector<std::string>{
+                "ari: --proc-allow-any: doc.ari may run any program on this computer, with any "
+                "arguments",
+                "ari: --proc-allow '" + echo() + " *': doc.ari may run " + echo() +
+                    " with any arguments"}));
+  EXPECT_TRUE(ari::proc_allows_any(h.app));
+  EXPECT_EQ(ari::proc_starts_line(st), "0 programs run, 0 through unbounded lines");
+}
+
+TEST(ProcWords, TheEventLines) {
+  ari::ProcEvent e;
+  e.kind = ari::ProcEvent::Kind::start;
+  e.n = 3;
+  e.path = "/usr/bin/git";
+  e.scope = "ui.docs.ari";
+  e.line = "git log -n {int}";
+  e.args = {"log", "-n", "5"};
+  e.pid = 4242;
+  EXPECT_EQ(ari::proc_event_line(e, true),
+            "proc:3 start /usr/bin/git (3 args) by ui.docs.ari pid 4242 via git log -n {int}")
+      << "a bounded line's arguments are never logged";
+  e.unbounded = true;
+  e.line = "git *";
+  e.args = {"a\x1b]2;x\x07", std::string(300, 'y')};
+  const std::string line = ari::proc_event_line(e, true);
+  EXPECT_EQ(line.rfind("proc:3 start /usr/bin/git (2 args) by ui.docs.ari pid 4242 via git * "
+                       "args: \"a\\x1b]2;x\\x07\" \"",
+                       0),
+            0u)
+      << line;
+  EXPECT_TRUE(has(line, std::string(256, 'y') + "...\"")) << "cut at 256 bytes";
+  EXPECT_EQ(ari::proc_event_line(e, false).find("args:"), std::string::npos) << "a local host";
+
+  ari::ProcEvent x;
+  x.kind = ari::ProcEvent::Kind::exit;
+  x.n = 3;
+  x.code = 0;
+  x.ms = 41.4;
+  x.out_bytes = 120;
+  x.err_bytes = 0;
+  EXPECT_EQ(ari::proc_event_line(x, false), "proc:3 exit 0 after 41 ms (120 out, 0 err)");
+  x.signal = "SIGKILL";
+  x.timed_out = true;
+  EXPECT_EQ(ari::proc_event_line(x, false),
+            "proc:3 exit SIGKILL after 41 ms (120 out, 0 err, timed out)");
+
+  ari::ProcEvent r;
+  r.kind = ari::ProcEvent::Kind::refused;
+  r.program = "rm\n";
+  r.args.resize(2);
+  r.scope = "ui.docs.ari";
+  r.reason = "no line allows rm";
+  EXPECT_EQ(ari::proc_event_line(r, true),
+            "proc refused: rm\\x0a (2 args) by ui.docs.ari: no line allows rm");
+}
+
+TEST(ProcWords, TheVerbsARelayRefuses) {
+  for (const char *n : {"proc-run", "proc-run-async", "proc-spawn", "proc-kill"})
+    EXPECT_TRUE(ari::is_proc_verb(n)) << n;
+  for (const char *n : {"proc", "proc-runner", "run-proc", "-async"})
+    EXPECT_FALSE(ari::is_proc_verb(n)) << n;
+}
+
+// ── the verb ───────────────────────────────────────────────────────────────────────────────────
+
+TEST(ProcRunVerb, AMatchingCallRunsAndAnswers) {
+  Host h(allowing({echo() + " print {word}", echo() + " echo", echo() + " exit {int}"}));
+  ASSERT_EQ(h.error, "");
+  ASSERT_EQ(h.env->bindings.count("proc-run"), 1u);
+  EXPECT_EQ(
+      h.run("(let ((r (proc-run " + q(echo()) +
+            " (list \"print\" \"hello\")))) (list (get-attr r \"code\") (get-attr r "
+            "\"stdout\") (get-attr r \"stderr\") (get-attr r \"truncated\") (get-attr r "
+            "\"signal\") (get-attr r \"timed_out\")))"),
+      se::to_string(se::make_list({se::value_t(int64_t{0}), se::value_t("hello\n"), se::value_t(""),
+                                   se::value_t(false), se::value_t(), se::value_t(false)})));
+  EXPECT_EQ(h.run("(get-attr (proc-run " + q(echo()) +
+                  " (list \"echo\") (dict \"stdin\" \"abc\")) \"stdout\")"),
+            "\"abc\"");
+  EXPECT_EQ(h.run("(get-attr (proc-run " + q(echo()) + " (list \"exit\" \"3\")) \"code\")"), "3");
+  // The log: each start (its line, not its arguments) and each exit.
+  const std::vector<std::string> lines = h.taken();
+  ASSERT_EQ(lines.size(), 6u);
+  EXPECT_EQ(lines[0].rfind("proc:1 start ", 0), 0u) << lines[0];
+  EXPECT_TRUE(has(lines[0], "(2 args) by doc pid ")) << lines[0];
+  EXPECT_TRUE(has(lines[0], " via " + echo() + " print {word}")) << lines[0];
+  EXPECT_FALSE(has(lines[0], "hello")) << "a bounded start's arguments stay out of the log";
+  EXPECT_EQ(lines[1].rfind("proc:1 exit 0 after ", 0), 0u) << lines[1];
+  EXPECT_TRUE(has(lines[1], "(6 out, 0 err)")) << lines[1];
+  EXPECT_EQ(lines[5].rfind("proc:3 exit 3 after ", 0), 0u) << lines[5];
+  const ari::ProcHostStatus st = ari::proc_host_status(h.app);
+  EXPECT_EQ(st.starts, 3u);
+  EXPECT_EQ(st.unbounded_starts, 0u);
+}
+
+TEST(ProcRunVerb, WhatNoLineAllowsIsRefusedBeforeAnythingStarts) {
+  Host h(allowing({echo() + " print {word}"}));
+  ASSERT_EQ(h.error, "");
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + q(echo()) + " (list \"print\" \"-x\"))"),
+                  "PermissionError: proc-run: "));
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + q(echo()) + " (list \"print\" \"a\" \"b\"))"),
+                  "PermissionError: "));
+  EXPECT_TRUE(
+      has(refusal(h, "(proc-run \"proc_echo\" (list \"print\" \"a\"))"), "PermissionError: "))
+      << "named as the line writes it, or not at all";
+  EXPECT_TRUE(has(refusal(h, "(proc-run \"sh\" (list \"-c\" \"echo hi\"))"), "PermissionError: "));
+  EXPECT_EQ(ari::proc_host_status(h.app).starts, 0u);
+  const std::vector<std::string> lines = h.taken();
+  ASSERT_EQ(lines.size(), 4u);
+  EXPECT_EQ(lines[3].rfind("proc refused: sh (2 args) by doc: ", 0), 0u) << lines[3];
+}
+
+TEST(ProcRunVerb, ArgumentsAndOptionsAreChecked) {
+  Host h(allowing({echo() + " print {word}"}));
+  ASSERT_EQ(h.error, "");
+  const std::string p = q(echo());
+  EXPECT_TRUE(has(refusal(h, "(proc-run)"), "TypeError: "));
+  EXPECT_TRUE(has(refusal(h, "(proc-run 5)"), "TypeError: "));
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " \"print hi\")"), "TypeError: proc-run: ARGS"));
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"print\" 7))"),
+                  "TypeError: proc-run: argument 2 is"));
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"print\" \"a\") (dict \"shell\" #t))"),
+                  "ValueError: proc-run: 'shell' is not an option"));
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"print\" \"a\") (dict \"timeout\" -1))"),
+                  "ValueError: "));
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"print\" \"a\") (dict \"env\" 3))"),
+                  "TypeError: "));
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"print\" \"a\") (dict \"cwd\" \"../x\"))"),
+                  "PermissionError: proc-run: " + echo() + ": cwd: "));
+  // 257 arguments, past the bound, before any line is read.
+  std::string many = "(list";
+  for (int i = 0; i < 257; ++i)
+    many += " \"a\"";
+  EXPECT_TRUE(
+      has(refusal(h, "(proc-run " + p + " " + many + "))"), "ValueError: proc-run: 257 arguments"));
+  EXPECT_EQ(ari::proc_host_status(h.app).starts, 0u);
+}
+
+TEST(ProcRunVerb, BinaryOutputIsBytesAndTextIsMadeUtf8) {
+  Host h(allowing({echo() + " print {text}"}));
+  ASSERT_EQ(h.error, "");
+  EXPECT_EQ(h.run("(is-string (get-attr (proc-run " + q(echo()) +
+                  " (list \"print\" \"x\") (dict \"binary\" #t)) \"stdout\"))"),
+            "#f");
+  EXPECT_EQ(h.run("(get-attr (proc-run " + q(echo()) +
+                  " (list \"print\" \"\xC3\xA9t\xC3\xA9\")) "
+                  "\"stdout\")"),
+            "\"\xC3\xA9t\xC3\xA9\n\"");
+}
+
+TEST(ProcRunVerb, ATimeoutStopsTheProgram) {
+  ari::ProcHostConfig c = allowing({echo() + " sleep {int}"});
+  c.limits.timeout = 10;
+  Host h(c);
+  ASSERT_EQ(h.error, "");
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_EQ(h.run("(let ((r (proc-run " + q(echo()) +
+                  " (list \"sleep\" \"20000\") (dict \"timeout\" 0.3)))) (list (get-attr r "
+                  "\"timed_out\") (get-attr r \"code\") (is-null (get-attr r \"signal\"))))"),
+            "(#t nil #f)");
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(8));
+  // A call asks for less than the host's timeout, never more.
+  ari::ProcHostConfig short_one = allowing({echo() + " sleep {int}"});
+  short_one.limits.timeout = 0.3;
+  Host s(short_one);
+  ASSERT_EQ(s.error, "");
+  EXPECT_EQ(s.run("(get-attr (proc-run " + q(echo()) +
+                  " (list \"sleep\" \"20000\") (dict \"timeout\" 60)) \"timed_out\")"),
+            "#t");
+}
+
+TEST(ProcRunVerb, TheEnvironmentIsTheHostsAndACallOnlyNarrowsIt) {
+  ari::ProcHostConfig c = allowing({echo() + " env {word}"});
+  c.env = {"CVC_PROC_HOST_TEST=from-the-host"};
+  Host h(c);
+  ASSERT_EQ(h.error, "");
+  const std::string p = q(echo());
+  EXPECT_EQ(
+      h.run("(get-attr (proc-run " + p + " (list \"env\" \"CVC_PROC_HOST_TEST\")) \"stdout\")"),
+      "\"from-the-host\n\"");
+  EXPECT_EQ(h.run("(get-attr (proc-run " + p +
+                  " (list \"env\" \"CVC_PROC_HOST_TEST\") (dict \"env\" (list \"PATH\"))) "
+                  "\"stdout\")"),
+            "\"<unset>\n\"");
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + p +
+                                 " (list \"env\" \"PATH\") (dict \"env\" (list \"NOT_PASSED\")))"),
+                  "ValueError: proc-run: env: "));
+}
+
+TEST(ProcRunVerb, TheRateBoundsHowManyStart) {
+  ari::ProcHostConfig c = allowing({echo() + " print {word}"});
+  c.limits.rate = 2;
+  Host h(c);
+  ASSERT_EQ(h.error, "");
+  const std::string call = "(proc-run " + q(echo()) + " (list \"print\" \"a\"))";
+  EXPECT_EQ(refusal(h, call), "\"ok\"");
+  EXPECT_EQ(refusal(h, call), "\"ok\"");
+  EXPECT_TRUE(has(refusal(h, call), "RuntimeError: proc-run: " + echo() +
+                                        ": 2 programs started for this document in the last "
+                                        "minute (--proc-rate)"));
+  EXPECT_EQ(ari::proc_host_status(h.app).starts, 2u);
+}
+
+TEST(ProcRunVerb, AllowAnyRunsAnyProgramAndCountsIt) {
+  ari::ProcHostConfig c;
+  c.allow_any = true;
+  Host h(c);
+  ASSERT_EQ(h.error, "");
+  EXPECT_EQ(h.run("(get-attr (proc-run " + q(echo()) +
+                  " (list \"print\" \"-anything\")) "
+                  "\"stdout\")"),
+            "\"-anything\n\"");
+  EXPECT_TRUE(has(refusal(h, "(proc-run \"no-such-program-cvc-proc-test\" (list))"),
+                  "PermissionError: proc-run: no-such-program-cvc-proc-test: not found on PATH"));
+  const ari::ProcHostStatus st = ari::proc_host_status(h.app);
+  EXPECT_EQ(st.starts, 1u);
+  EXPECT_EQ(st.unbounded_starts, 1u);
+  EXPECT_EQ(ari::proc_starts_line(st), "1 program run, 1 through unbounded lines");
+  const std::vector<std::string> lines = h.taken();
+  ASSERT_FALSE(lines.empty());
+  EXPECT_TRUE(has(lines[0], " via --proc-allow-any args: \"print\" \"-anything\"")) << lines[0];
+}
+
+TEST(ProcRunVerb, DisablingRefusesWhatWasBound) {
+  Host h(allowing({echo() + " print {word}"}));
+  ASSERT_EQ(h.error, "");
+  ari::disable_proc(h.app);
+  EXPECT_TRUE(has(refusal(h, "(proc-run " + q(echo()) + " (list \"print\" \"a\"))"),
+                  "RuntimeError: proc-run: the host has turned programs off"));
+}
+
+// ── a document's programs ──────────────────────────────────────────────────────────────────────
+
+fs::path write_doc(const std::string &name, const std::string &text) {
+  const fs::path dir = fs::temp_directory_path() / "cvc_proc_host_test";
+  fs::create_directories(dir);
+  const fs::path p = dir / name;
+  std::ofstream(p) << text;
+  return p;
+}
+
+// Drain `art` until `done` holds or 10 s pass.
+template <class F> bool drain_until(ari::AppRuntime &art, F done) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < until) {
+    art.drain();
+    if (done())
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return false;
+}
+
+TEST(ProcRunDocument, TheOutermostDocumentHasProcRunAndRunsIt) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  ari::ProcHostConfig c = allowing({echo() + " print {word}"});
+  ASSERT_EQ(ari::enable_proc(app, c), "");
+  ari::FtxuiBackend be;
+  ari::AppRuntime art(app, "ui.docs.p");
+  art.set_backend(be);
+  EXPECT_TRUE(art.runtime().has("proc-run"));
+  EXPECT_FALSE(art.runtime().has("proc.any"));
+  const fs::path doc = write_doc(
+      "outermost.ari", "meta: {min_libcvc: 3.4.0}\n"
+                       "root:\n  - text: hi\n"
+                       "init: (state-set \"t.out\" \"\")\n"
+                       "on_tick: |\n"
+                       "  (if (= (state-get \"t.out\") \"\")\n"
+                       "    (state-set \"t.out\" (str-concat (if (has? \"proc-run\") \"has \" "
+                       "\"none \") (get-attr (proc-run " +
+                           q(echo()) + " (list \"print\" \"ran\")) \"stdout\"))))\n");
+  art.load(doc.string());
+  cvc::state &tree = cvc::state::instance(app);
+  ASSERT_TRUE(drain_until(art, [&] { return !tree("ui.docs.p.t.out").value().empty(); }))
+      << "warnings: " << (art.take_warnings().empty() ? "none" : "some");
+  EXPECT_EQ(tree("ui.docs.p.t.out").value(), "has ran\n");
+}
+
+// A document it loads (load:) has none, even from a host that allows programs: a mount's grant is
+// IO-9a's next part. Its (has? "proc-run") is false and a call is an unbound name.
+TEST(ProcRunDocument, AMountedDocumentHasNone) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  ari::ProcHostConfig c = allowing({echo() + " print {word}"});
+  c.allow_any = true;
+  ASSERT_EQ(ari::enable_proc(app, c), "");
+  write_doc("mounted_sub.ari",
+            "meta: {min_libcvc: 3.4.0}\n"
+            "root:\n  - text: sub\n"
+            "init: (state-set \"t.out\" \"\")\n"
+            "on_tick: |\n"
+            "  (if (= (state-get \"t.out\") \"\")\n"
+            "    (state-set \"t.out\" (str-concat (if (has? \"proc-run\") \"has \" \"none \")\n"
+            "      (if (has? \"proc.any\") \"any \" \"\")\n"
+            "      (try (begin (proc-run " +
+                q(echo()) +
+                " (list \"print\" \"ran\")) \"ran\") (catch (Exception e) \"refused\")))))\n");
+  const fs::path doc = write_doc("mounted_parent.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                                       "root:\n"
+                                                       "  - load: mounted_sub.ari\n"
+                                                       "    as: sub\n");
+  ari::FtxuiBackend be;
+  ari::AppRuntime art(app, "ui.docs.m");
+  art.set_backend(be);
+  art.load(doc.string());
+  EXPECT_TRUE(art.runtime().has("proc-run")) << "the outermost document has it";
+  cvc::state &tree = cvc::state::instance(app);
+  const std::string key = "ui.docs.m.includes.sub.t.out";
+  // A module's on_tick: starts the first frame its mount is drawn (ARIADNE.md §2.3): render too.
+  const bool done = drain_until(art, [&] {
+    art.runtime().render();
+    return !tree(key).value().empty();
+  });
+  std::string warned;
+  for (const std::string &w : art.take_warnings())
+    warned += w + "\n";
+  ASSERT_TRUE(done) << "warnings:\n" << warned;
+  EXPECT_EQ(tree(key).value(), "none refused");
+  EXPECT_EQ(ari::proc_host_status(app).starts, 0u);
+}
+
+TEST(ProcRunDocument, WithoutAFlagThereIsNoProcRun) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  ari::FtxuiBackend be;
+  ari::AppRuntime art(app, "ui.docs.n");
+  art.set_backend(be);
+  EXPECT_FALSE(art.runtime().has("proc-run"));
+  EXPECT_FALSE(art.runtime().has("proc.any"));
+}
+
+TEST(ProcRunDocument, AllowAnyIsAToken) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  ari::ProcHostConfig c;
+  c.allow_any = true;
+  ASSERT_EQ(ari::enable_proc(app, c), "");
+  ari::FtxuiBackend be;
+  ari::AppRuntime art(app, "ui.docs.a");
+  art.set_backend(be);
+  EXPECT_TRUE(art.runtime().has("proc-run"));
+  EXPECT_TRUE(art.runtime().has("proc.any"));
+  EXPECT_TRUE(art.runtime().has_in_init("proc.any"));
+}
+
+} // namespace

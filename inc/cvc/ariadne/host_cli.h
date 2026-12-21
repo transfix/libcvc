@@ -44,6 +44,14 @@
 //   --oidc-client I=ID    sign in to issuer I as client ID (repeatable; implies --net)
 //   --oidc-redirect-uri U a browser page's OAuth redirect URI
 //   --no-browser          never open the user's browser (sign-in shows a device code instead)
+//   --proc-allow LINE     let the outermost document run a program with the arguments LINE
+//                         allows (proc_host.h, cvc/core/proc_policy.h; repeatable)
+//   --proc-policy FILE    ... FILE's allow, env and limit lines (repeatable)
+//   --proc-env NAME[=V]   programs also get NAME, from this environment or set to V (repeatable)
+//   --proc-allow-any      the outermost document may run any program, with any arguments
+//   --proc-max-live N, --proc-timeout S, --proc-max-output B, --proc-channel-capacity B,
+//   --proc-kill-grace S, --proc-rate N
+//                         its programs' limits (cvc::process::ProcLimits)
 //   --python-path DIR     a scripting host (arix, ariglx): DIR on its Python's sys.path
 //   (repeatable)
 //   --relay URL           join the relay at URL, as a document's relay: block does (ari and the
@@ -59,6 +67,7 @@
 #pragma once
 
 #include <cvc/ariadne/net_host.h> // NetHostConfig
+#include <cvc/ariadne/proc_host.h> // ProcHostConfig
 #include <string>
 #include <utility>
 #include <vector>
@@ -110,6 +119,7 @@ struct HostOptions {
   bool saved_settings = true;
   std::string settings_dir;
   NetHostConfig net;                    // --net, --net-allow, --net-policy, --credential-store
+  ProcHostConfig proc; // --proc-allow, --proc-policy, --proc-env, --proc-allow-any, the limits
   std::string media_play;               // --media-play auto|always|never; "" = auto (§5.13)
   std::string exec_policy; // --exec-policy round_robin|priority|priority_rr; "" = the app's
   std::vector<std::string> python_path; // --python-path DIR: a scripting host's sys.path entries

@@ -111,4 +111,28 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   gtest_discover_tests(cvc_coverage_test
     PROPERTIES ENVIRONMENT "CVC_BINARY=$<TARGET_FILE:cvc-cli>"
   )
+
+  # cvc exec's programs (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a): a script runs proc_echo
+  # (src/cvc/tests) through a --proc-allow line and gets its output; with no such flag it has no
+  # proc-run; --proc-allow-any is said on stderr, before and after. What each expects is built by
+  # str-concat, so an error that quotes the script cannot pass for it.
+  if(NOT EMSCRIPTEN) # proc_echo is built wherever the tests are, but in a browser build
+    set(_echo "$<TARGET_FILE:proc_echo>")
+    add_test(NAME cvc_exec_proc_run
+             COMMAND cvc-cli exec --proc-allow "${_echo} print {word}"
+                     -e "(str-concat \"got:\" (get-attr (proc-run \"${_echo}\" (list \"print\" \"from-proc-echo\")) \"stdout\"))")
+    set_tests_properties(cvc_exec_proc_run PROPERTIES PASS_REGULAR_EXPRESSION "got:from-proc-echo")
+    add_test(NAME cvc_exec_proc_run_refused
+             COMMAND cvc-cli exec --proc-allow "${_echo} print {word}"
+                     -e "(try (proc-run \"${_echo}\" (list \"print\" \"-x\")) (catch (PermissionError e) (str-concat \"re\" \"fused\")))")
+    set_tests_properties(cvc_exec_proc_run_refused PROPERTIES PASS_REGULAR_EXPRESSION "refused")
+    add_test(NAME cvc_exec_proc_run_off
+             COMMAND cvc-cli exec -e "(try (proc-run \"x\") (catch (Exception e) (str-concat \"un\" \"bound\")))")
+    set_tests_properties(cvc_exec_proc_run_off PROPERTIES PASS_REGULAR_EXPRESSION "unbound")
+    add_test(NAME cvc_exec_proc_allow_any_warns
+             COMMAND cvc-cli exec --proc-allow-any -e "(get-attr (proc-run \"${_echo}\" (list \"print\" \"x\")) \"code\")")
+    set_tests_properties(cvc_exec_proc_allow_any_warns PROPERTIES PASS_REGULAR_EXPRESSION
+      "cvc exec: --proc-allow-any: the script may run any program on this computer, with any arguments.*cvc exec: the script: 1 program run, 1 through unbounded lines")
+    add_dependencies(cvc_cli_test proc_echo) # so `check` builds what these run
+  endif()
 endif()

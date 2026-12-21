@@ -3805,6 +3805,14 @@ if(NOT EMSCRIPTEN)
   add_dependencies(ariadne_proc_test proc_echo)
   list(APPEND TEST_TARGETS ariadne_proc_test)
   cvc_discover_tests(ariadne_proc_test)
+  # ... and the host side, proc-run itself (cvc/ariadne/proc_host.h): the --proc-* flags, the
+  # warnings and log lines, the verb from a script and from a document's programs.
+  add_executable(ariadne_proc_host_test ariadne_proc_host_test.cpp)
+  target_link_libraries(ariadne_proc_host_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_proc_host_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_proc_host_test proc_echo)
+  list(APPEND TEST_TARGETS ariadne_proc_host_test)
+  cvc_discover_tests(ariadne_proc_host_test)
 endif()
 
 cvc_discover_tests(app_test)
