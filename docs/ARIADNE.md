@@ -377,6 +377,20 @@ ari run --log /tmp/ari.log app.ari     # or: ARIADNE_LOG=/tmp/ari.log ari run ap
 tail -f /tmp/ari.log                   # in another terminal
 ```
 
+**What a program prints, while the screen is the UI's.** Under `ari run` standard output is the
+screen, so a program's `(print ...)` never writes there. `AppRuntime::set_print_listener` takes
+every program's print in place of stdout (`Runtime::set_print_capture`), and hears each line at the
+drain, oldest first. Between two drains the runtime keeps the newest 1000 lines; a program that
+prints more loses the oldest, and the drain says how many in a warning. `ari run` and
+`arigl run --terminal` hand each line
+to its `LiveWarnings`, which escapes its control characters (`\xNN`, as `print` does on a
+terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3) and sends it where a warning goes: to the log
+as `ari: print: ...`, and to stderr as it comes when stderr is not the terminal. Otherwise it keeps
+the newest 200 lines and lists them when the screen closes. Either way it counts them at exit. An
+`init:` program's lines go out before the screen starts, to stdout, escaped when that is a
+terminal. `snapshot`, `check`, `test` and arigl's window, which does not own the terminal, print
+to stdout as before.
+
 **Keeping a resident running.** An exception a resident doesn't catch ends its process. The
 runtime restarts it (§2.3), but the activation that raised is lost, and so is any request it had
 in flight. One that raises every time is given up after 8 quick restarts. Catch inside the body to
