@@ -3954,6 +3954,19 @@ void process_imports(Ctx &ctx, const YAML::Node &doc, const std::string &base_di
       ctx.warn("ari: import '" + uri + "' parse error: " + yaml_error_text(e));
       continue;
     }
+    // §13 a test-only library (its meta: says test_only, as cvc://testing/stubs.ari does) is
+    // imported only into a test run, so a stub never stands in for a real host verb in an app; or
+    // by a test-only library, which was itself imported only so (or is the document).
+    const auto test_only = [](const YAML::Node &d) {
+      const YAML::Node meta = d.IsMap() ? d["meta"] : YAML::Node();
+      return meta && meta.IsMap() && flag(meta, "test_only");
+    };
+    if (test_only(sub) && !test_only(doc) && !(ctx.app && test_run(*ctx.app))) {
+      ctx.warn("ari: import '" + uri +
+               "' is a test-only library (meta: test_only), which only a test run (ari test, "
+               "arigl test) imports: skipped");
+      continue;
+    }
     warn_more_documents(ctx, more, res.canonical);
     drop_repeated_keys(ctx, sub, res.canonical);
     // §14 a library is a document too: its structure is checked (its units as they are included).

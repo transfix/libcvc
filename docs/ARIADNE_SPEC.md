@@ -107,7 +107,7 @@ The same file shape serves three uses, and each reads a different part of it.
 
 - **Run as the document.** Every block in §8 applies.
 - **Imported as a library** (`import:`, §8). Only its `import:`, `units:` and `functions:` are
-  read; a reader MUST ignore its other blocks.
+  read, and its `meta:`'s `test_only`; a reader MUST ignore its other blocks.
 - **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets (`menubar:`,
   `menu_collapse:`, `windows:`, `overlays:`, `root:` or `children:`, `windows_menu:`, `clock:`
   and `notifications:`) and its `meta:`, `requires:`, `args:`, `import:`, `units:`,
@@ -717,7 +717,8 @@ Provenance and the version gate. `name` names the document: as an application (t
 §5.25) and in process views, and the host writes it to `ariadne.name`. `author`, `description`
 and `version` are provenance only; a reader MUST NOT change behaviour by them. `min_libcvc` is
 the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
-gates the fragment. **Guide:** §5.2.
+gates the fragment. `test_only`, a flag, marks a library only a test run imports (`import:`).
+**Guide:** §5.2, §13.
 
 #### `customs:`
 
@@ -790,7 +791,11 @@ A document with no `channels:` is not checked. **Guide:** §8.
 
 Libraries whose `units:` and `functions:` the document uses: each a URI, or a map with `uri:` and
 `optional:`, a flag. A library that cannot be found warns, unless it is optional; one that does
-not parse warns either way. **Guide:** §6.2.
+not parse warns either way. A library whose `meta:` says `test_only: true` is imported only when
+the host runs the document's tests (`ari test`, `arigl test`) or by a library that is test-only
+too; elsewhere a reader MUST skip it, with a warning, so its functions never replace a host's
+verbs in a running document.
+**Guide:** §6.2, §13.
 
 #### `units:`
 
