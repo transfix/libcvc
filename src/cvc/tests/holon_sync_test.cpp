@@ -1347,6 +1347,18 @@ TEST(ControlSchemes, EachSchemeHasItsOwnBindings) {
   ASSERT_NE(walk.find("dive"), nullptr) << "a swimmer dives on the walk scheme (OW9d)";
   EXPECT_EQ(walk.find("dive")->binding.keys, (std::vector<std::string>{"C", "Left Ctrl"}));
   EXPECT_EQ(walk.find("dive")->binding.pad, (std::vector<std::string>{"LeftStick"}));
+  ASSERT_NE(walk.find("run"), nullptr) << "held, the walk asks the controller's run_speed";
+  EXPECT_EQ(walk.find("run")->binding.keys, (std::vector<std::string>{"Left Shift"}));
+  EXPECT_EQ(walk.find("run")->binding.pad, (std::vector<std::string>{"LB"}));
+  EXPECT_EQ(car.find("run"), nullptr) << "a car has no run";
+  for (const cvc::ariadne::control_action &a : walk.actions)
+    if (a.id != "run")
+      for (const std::string &k : a.binding.keys)
+        EXPECT_NE(k, "Left Shift") << a.id << " shares the run key";
+  for (const cvc::ariadne::control_action &a : walk.actions)
+    if (a.id != "run")
+      for (const std::string &k : a.binding.pad)
+        EXPECT_NE(k, "LB") << a.id << " shares the run button";
   EXPECT_EQ(walk.find("strafe_left")->binding.keys, (std::vector<std::string>{"A", "Left"}));
   EXPECT_EQ(car.find("throttle")->binding.keys, (std::vector<std::string>{"W", "Up"}));
   EXPECT_EQ(car.find("reverse")->binding.keys, (std::vector<std::string>{"S", "Down"}));

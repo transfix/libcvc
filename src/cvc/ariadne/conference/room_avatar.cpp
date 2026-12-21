@@ -461,6 +461,8 @@ avatar_robot_energy avatar_robot_energy_of(const avatar_energy &e) {
   r.distance = b.distance;
   r.time = b.time;
   r.mass = e.robot_mass;
+  r.ran = b.ran;
+  r.ran_distance = b.ran_distance;
   return r;
 }
 
@@ -470,16 +472,20 @@ struct robot_leaf {
   const char *name;
   double avatar_robot_energy::*field;
   const char *format;
+  bool optional = false; // a relay from before it publishes none: 0
 };
-const robot_leaf kRobotLeaves[] = {{"power", &avatar_robot_energy::power, "%.0f"},
-                                   {"peak", &avatar_robot_energy::peak, "%.0f"},
-                                   {"motors", &avatar_robot_energy::motors, "%.0f"},
-                                   {"copper", &avatar_robot_energy::copper, "%.0f"},
-                                   {"idle", &avatar_robot_energy::idle, "%.0f"},
-                                   {"charged", &avatar_robot_energy::charged, "%.0f"},
-                                   {"distance", &avatar_robot_energy::distance, "%.2f"},
-                                   {"time", &avatar_robot_energy::time, "%.1f"},
-                                   {"mass", &avatar_robot_energy::mass, "%.1f"}};
+const robot_leaf kRobotLeaves[] = {
+    {"power", &avatar_robot_energy::power, "%.0f"},
+    {"peak", &avatar_robot_energy::peak, "%.0f"},
+    {"motors", &avatar_robot_energy::motors, "%.0f"},
+    {"copper", &avatar_robot_energy::copper, "%.0f"},
+    {"idle", &avatar_robot_energy::idle, "%.0f"},
+    {"charged", &avatar_robot_energy::charged, "%.0f"},
+    {"distance", &avatar_robot_energy::distance, "%.2f"},
+    {"time", &avatar_robot_energy::time, "%.1f"},
+    {"mass", &avatar_robot_energy::mass, "%.1f"},
+    {"ran", &avatar_robot_energy::ran, "%.0f", true},
+    {"ran_distance", &avatar_robot_energy::ran_distance, "%.2f", true}};
 } // namespace
 
 void write_avatar_robot_energy(cvc::app &app, const std::string &room_id, const std::string &pid,
@@ -498,6 +504,8 @@ bool read_avatar_robot_energy(cvc::app &app, const std::string &room_id, const s
   avatar_robot_energy r;
   for (const robot_leaf &l : kRobotLeaves) {
     const std::string v = get_s(app, sub(base, {l.name}));
+    if (v.empty() && l.optional)
+      continue;
     if (v.empty())
       return false;
     r.*l.field = std::strtod(v.c_str(), nullptr);

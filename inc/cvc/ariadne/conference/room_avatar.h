@@ -179,15 +179,17 @@ bool read_avatar_reserve(cvc::app &app, const std::string &room_id, const std::s
 // books nothing. Written every half second of the world's time, never for a person.
 
 struct avatar_robot_energy {
-  double power = 0.0;    // W over the last drive
-  double peak = 0.0;     // W, the most over a drive
-  double motors = 0.0;   // J: the joints' positive mechanical work since it joined...
-  double copper = 0.0;   // ...their windings' loss...
-  double idle = 0.0;     // ...and the idle draw (avatar_ledger's robot_* lines)
-  double charged = 0.0;  // J of that the reserve paid (0: shown, not charged)
-  double distance = 0.0; // m it walked
-  double time = 0.0;     // s
-  double mass = 0.0;     // kg, its model's
+  double power = 0.0;        // W over the last drive
+  double peak = 0.0;         // W, the most over a drive
+  double motors = 0.0;       // J: the joints' positive mechanical work since it joined...
+  double copper = 0.0;       // ...their windings' loss...
+  double idle = 0.0;         // ...and the idle draw (avatar_ledger's robot_* lines)
+  double charged = 0.0;      // J of that the reserve paid (0: shown, not charged)
+  double distance = 0.0;     // m it walked
+  double time = 0.0;         // s
+  double mass = 0.0;         // kg, its model's
+  double ran = 0.0;          // J of what it drew while running (avatar_ledger::ran)...
+  double ran_distance = 0.0; // ...and the metres it ran
   double drawn() const { return motors + copper + idle; }
 };
 // A robot's figures from its avatar's energy (robot_mass 0: none, all 0).

@@ -110,10 +110,14 @@ struct avatar_energy_policy {
   double power_max = 1200.0;    // W: the most it spends in a step
   double power_rest = 300.0;    // W: what refills the reserve, and all an empty one leaves
   double reserve_max = 30000.0; // J
-  // Carrying the body along costs transport_cost x m g |v| (horizontal), a walking human's cost
-  // of transport, so a steady walk on the frictionless floor is not free: a 70 kg walker
-  // sustains about 2.2 m/s on resting power.
+  // Carrying the body along costs c x m g |v| (horizontal), so a steady walk on the frictionless
+  // floor is not free. c is its cost of transport: transport_cost (a walking human's) up to the
+  // controller's walk_speed, rising in a straight line to run_cost (a running human's, about
+  // 1 kcal/kg/km) at its run_speed, and run_cost beyond. A run_cost below transport_cost is
+  // taken as transport_cost: running never costs less per metre than walking. A 70 kg walker
+  // sustains about 2.1 m/s on resting power, and pays 1100 W to run at 4 m/s.
   double transport_cost = 0.2;
+  double run_cost = 0.4;
   // When the reserve runs out: `rest` leaves resting power (it slows to what that sustains);
   // `stop` stops it speeding up at all until recover_fraction of the reserve has refilled.
   enum class when_empty { rest, stop };
@@ -129,7 +133,7 @@ struct avatar_ledger {
   double start = 0.0;       // the reserve it was added with
   double refilled = 0.0;    // power_rest over every drive
   double work = 0.0;        // positive work on the body: speeding up, pushing
-  double carried = 0.0;     // carrying the body along (transport_cost x m g |v|)
+  double carried = 0.0;     // carrying the body along (transport_cost to run_cost x m g |v|)
   double overflow = 0.0;    // refill a full reserve could not hold
   double unpaid = 0.0;      // spending an empty reserve could not cover (a `stop` coming to rest)
   double corrections = 0.0; // set_reserve's changes: the server correcting a client's prediction
@@ -150,12 +154,32 @@ struct avatar_ledger {
   // swimming, in J, and the metres it swam. In `work` and `carried` already, so not in residual().
   double swam = 0.0;
   double swam_distance = 0.0;
+  // Running's share (the run key; an intent asking faster than the controller's walk_speed, on
+  // foot): the work and carrying it paid for while running, in J, and the metres it ran. A
+  // robot's: what its motors drew while running (humanoid@1's run is a fast walk up to its
+  // max_vx). In the lines above already, so not in residual().
+  double ran = 0.0;
+  double ran_distance = 0.0;
   // The books' own error: what the lines do not account for (0 up to rounding).
   double residual(double reserve) const {
     return reserve -
            (start + refilled - work - carried - overflow + unpaid + corrections - robot_charged);
   }
 };
+
+// What carrying a body along costs per m g |v| at speed v (its cost of transport): c0 up to v0,
+// rising in a straight line to c1 at v1, c1 beyond; c0 throughout when v1 <= v0.
+struct avatar_carry_price {
+  double c0 = 0.0, v0 = 0.0, c1 = 0.0, v1 = 0.0;
+  double at(double v) const;
+  // The speed whose carrying costs X per m g (at(v) v = X): the fastest X pays for. Infinite when
+  // carrying is free.
+  double speed_for(double x) const;
+  bool free() const { return c0 <= 0.0 && c1 <= 0.0; }
+};
+// On foot under P, for a controller walking at WALK and running at RUN (m/s): transport_cost up
+// to WALK, rising to run_cost (at least transport_cost) at RUN.
+avatar_carry_price avatar_foot_price(const avatar_energy_policy &p, double walk, double run);
 
 // An avatar's energy now.
 struct avatar_energy {
@@ -245,14 +269,18 @@ avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params);
 cvc::physics::vec3 humanoid_command(const avatar_intent &in, double heading,
                                     const avatar_humanoid &h);
 
-// AN AVATAR'S KIND: what it is in the world -- its body, the walker's jump and swimming, and
-// whether it is a robot (humanoid@1). The world has one (set_body, set_jump_speed, set_swim,
-// set_humanoid), which every avatar is until it is given one of its own (avatar_world::set_kind):
-// a participant who picked another person than the room's (ARIADNE_WORLDS.md section 18.12), a G1
-// among people or a person among G1s.
+// AN AVATAR'S KIND: what it is in the world -- its body, the walker's jump and swimming, its walk
+// and run, and whether it is a robot (humanoid@1). The world has one (set_body, set_jump_speed,
+// set_gait, set_swim, set_humanoid), which every avatar is until it is given one of its own
+// (avatar_world::set_kind): a participant who picked another person than the room's
+// (ARIADNE_WORLDS.md section 18.12), a G1 among people or a person among G1s.
 struct avatar_kind {
   avatar_body body;
   double jump_speed = 4.0;
+  // What its controller's keys ask walking and running (controller_walk_speed and
+  // controller_run_speed, world_rules.h), m/s: an intent faster than walk_speed is a run, and the
+  // price of carrying the body rises from walking's to running's between the two.
+  double walk_speed = 2.0, run_speed = 4.0;
   avatar_swim swim;
   avatar_humanoid humanoid;
   // A robot (humanoid@1) this world does not run, its box standing in for it (a client that does
@@ -362,6 +390,12 @@ public:
   // The world's (an avatar of its own kind jumps as its kind does).
   void set_jump_speed(double v) { _kind.jump_speed = v; }
   double jump_speed() const { return _kind.jump_speed; }
+  // What the world's avatars' keys ask walking and running (m/s; avatar_kind::walk_speed): a
+  // drive asking faster than WALK is a run, and carrying the body costs more between the two.
+  void set_gait(double walk, double run) {
+    _kind.walk_speed = walk;
+    _kind.run_speed = run;
+  }
   // WALKER@2 (OW9c, ARIADNE_WORLDS.md section 18.10.2): with SWIM on, each drive reads the water
   // at the avatar's feet (physics::world::water_at, less its own wake) and the ground under them,
   // and is in one of three motions:
@@ -407,7 +441,7 @@ public:
   // std::out_of_range for an unknown pid.
   bool has_own_kind(const std::string &pid) const;
   const avatar_kind &kind_of(const std::string &pid) const;
-  // The world's kind (set_body, set_jump_speed, set_swim, set_humanoid).
+  // The world's kind (set_body, set_jump_speed, set_gait, set_swim, set_humanoid).
   const avatar_kind &kind() const { return _kind; }
   // The energy policy every avatar spends under. An avatar added later starts with a full reserve;
   // one already here keeps its reserve, cut to the new reserve_max.
@@ -514,10 +548,12 @@ private:
   // Remove every avatar's body and create it again (statics untouched, so the order stays
   // statics-then-avatars), each from its feet state.
   void recreate_avatars(const std::map<std::string, cvc::physics::body_state> &feet);
+  // On foot (A's walk_speed and run_speed): avatar_foot_price.
+  avatar_carry_price foot_price(const avatar &a) const;
   // The walker controller: ease the horizontal velocity of S toward (TX, TY) within FORCE (N) and
-  // what A can pay for, carrying the body at COST m g |v|, and charge A for it.
+  // what A can pay for, carrying the body at PRICE, and charge A for it.
   void drive_walker(avatar &a, cvc::physics::body_state &s, double tx, double ty, double force,
-                    double cost) const;
+                    const avatar_carry_price &price) const;
   // walker@2 (set_swim): the motion the water gives it, then that motion's drive.
   void drive_walker2(avatar &a, cvc::physics::body_state &s, const avatar_intent &in) const;
   // A swimmer's push up or down toward VZ (m/s) within swim_force, paying its work; false when A
