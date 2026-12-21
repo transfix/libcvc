@@ -1,0 +1,20 @@
+# arisrv --doc with --proc-* (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a): the server document runs
+# proc_echo through a bounded line ("print {word}") and through a `*` line (a word {word} does not
+# take), is refused a program no line allows, and stops the relay. arisrv's warnings, its relay up
+# field and its log lines are what the ctests read (CMakeLists.txt beside this directory).
+# state proc_echo: proc_echo's path (--set ui.docs.arisrv.proc_echo=PATH).
+meta: { name: arisrv proc-run, min_libcvc: 4.0.19 }
+on_tick: |
+  (if (is-null (state-get "ran"))
+      (begin
+        (state-set "ran" "1")
+        (set echo (state-get "proc_echo"))
+        (print (str-concat "proc_server: "
+                           (get-attr (proc-run echo (list "print" "bounded")) "stdout")))
+        (print (str-concat "proc_server: "
+                           (get-attr (proc-run echo (list "print" "two words")) "stdout")))
+        (print (str-concat "proc_server: "
+                           (try (begin (proc-run "no-such-tool" (list)) "ran")
+                                (catch (PermissionError e) "refused"))))
+        (quit 0))
+      #f)

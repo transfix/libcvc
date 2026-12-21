@@ -683,4 +683,80 @@ TEST(ProcRunDocument, AllowAnyIsAToken) {
   EXPECT_TRUE(art.runtime().has_in_init("proc.any"));
 }
 
+// ── arisrv's forms (ARIADNE_STDIO.md 5.10, IO-P3) ───────────────────────────────────────────────
+
+TEST(ProcServer, TheStartWarningsInArisrvsWords) {
+  ari::ProcHostStatus s;
+  EXPECT_TRUE(ari::proc_server_warnings(s, "/srv/doc.ari").empty()) << "programs off";
+  s.enabled = true;
+  s.lines = {"git status --short"};
+  EXPECT_TRUE(ari::proc_server_warnings(s, "/srv/doc.ari").empty()) << "bounded lines alone";
+  s.any = true;
+  s.lines.push_back("tool *");
+  s.unbounded = 1;
+  s.unbounded_programs = {"tool"};
+  EXPECT_EQ(ari::proc_server_warnings(s, "/srv/doc.ari"),
+            (std::vector<std::string>{
+                "WARNING: --proc-allow-any: the server document /srv/doc.ari may run any program "
+                "on this host, with any arguments; text that clients send can reach them unchecked",
+                "WARNING: --proc-allow 'tool *': the server document /srv/doc.ari may run tool "
+                "with any arguments; text that clients send can reach them unchecked"}));
+}
+
+TEST(ProcServer, TheRelayUpField) {
+  ari::ProcHostStatus s;
+  EXPECT_EQ(ari::proc_relay_field(s), "programs=off");
+  s.enabled = true;
+  s.lines = {"git status --short"};
+  EXPECT_EQ(ari::proc_relay_field(s), "programs=1 line");
+  s.lines.push_back("git log -n {int}");
+  EXPECT_EQ(ari::proc_relay_field(s), "programs=2 lines");
+  s.lines.push_back("tool *");
+  s.unbounded = 1;
+  EXPECT_EQ(ari::proc_relay_field(s), "programs=3 lines, 1 unbounded");
+  s.any = true;
+  EXPECT_EQ(ari::proc_relay_field(s), "programs=any");
+}
+
+// At most N refusal lines a second; the rest are counted, and the count is said before the next
+// refusal line or when the log ends. The calls here all fall in one second unless the machine
+// stalls, which the count still adds up across.
+TEST(ProcServer, RefusalLinesAreCappedEachSecond) {
+  Host h(allowing({echo() + " print {word}"}));
+  ASSERT_EQ(h.error, "");
+  std::vector<std::string> lines;
+  std::mutex m;
+  h.log.reset();
+  h.log = ari::log_proc_events(
+      h.app,
+      [&](const std::string &l) {
+        std::lock_guard<std::mutex> lock(m);
+        lines.push_back(l);
+      },
+      /*with_args=*/true, /*refusals_per_second=*/2);
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 5; ++i)
+    EXPECT_TRUE(
+        has(refusal(h, "(proc-run " + q(echo()) + " (list \"exit\" \"1\"))"), "PermissionError"));
+  const bool one_second = std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(900);
+  h.log.reset(); // the count still owed is written now
+  std::size_t logged = 0, counted = 0;
+  for (const std::string &l : lines) {
+    unsigned n = 0;
+    if (std::sscanf(l.c_str(), "proc refused: %u more not logged (at most 2 a second)", &n) == 1)
+      counted += n;
+    else if (has(l, "proc refused: "))
+      ++logged;
+  }
+  EXPECT_EQ(logged + counted, 5u);
+  if (one_second) {
+    EXPECT_EQ(logged, 2u);
+    ASSERT_FALSE(lines.empty());
+    EXPECT_EQ(lines.back(), "proc refused: 3 more not logged (at most 2 a second)");
+  }
+  const std::size_t before = lines.size();
+  EXPECT_TRUE(has(refusal(h, "(proc-run \"no-such-tool\" (list))"), "PermissionError"));
+  EXPECT_EQ(lines.size(), before) << "nothing after the handle went";
+}
+
 } // namespace

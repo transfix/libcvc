@@ -169,6 +169,20 @@ std::string proc_event_line(const ProcEvent &event, bool with_args);
 // What ran, for an exit summary: "<K> programs run, <U> through unbounded lines".
 std::string proc_starts_line(const ProcHostStatus &status);
 
+// arisrv's forms (ARIADNE_STDIO.md 5.10, IO-P3), without its "[arisrv] " prefix. A server
+// document's arguments may come from clients, so where a `*` line or --proc-allow-any lets them
+// through unchecked the operator is told so, in their words:
+//   WARNING: --proc-allow-any: the server document <path> may run any program on this host, with
+//     any arguments; text that clients send can reach them unchecked
+//   WARNING: --proc-allow 'tool *': the server document <path> may run tool with any arguments;
+//     text that clients send can reach them unchecked
+// Empty when there is nothing to warn of.
+std::vector<std::string> proc_server_warnings(const ProcHostStatus &status,
+                                              const std::string &document);
+// The `relay up` line's field: "programs=off", "programs=<N> lines", "programs=<N> lines, <M>
+// unbounded" or "programs=any".
+std::string proc_relay_field(const ProcHostStatus &status);
+
 // Whether `app`'s host passed --proc-allow-any: (has? "proc.any") for its outermost document.
 bool proc_allows_any(cvc::app &app);
 inline constexpr const char *kProcAnyToken = "proc.any";
@@ -178,9 +192,12 @@ inline constexpr const char *kProcAnyToken = "proc.any";
 void set_proc_event_sink(cvc::app &app, std::function<void(const ProcEvent &)> sink);
 
 // `app`'s events as lines (proc_event_line) to `write`, one at a time, until the handle it returns
-// is destroyed; never after. A host keeps the handle no longer than what `write` writes to.
+// is destroyed; never after. A host keeps the handle no longer than what `write` writes to. With
+// `refusals_per_second`, at most that many refusal lines are written in any second; the rest are
+// counted, and the count is written as "proc refused: <n> more not logged (at most <N> a
+// second)" before the next refusal line or when the handle goes (arisrv: 10).
 std::shared_ptr<void> log_proc_events(cvc::app &app, std::function<void(const std::string &)> write,
-                                      bool with_args = false);
+                                      bool with_args = false, unsigned refusals_per_second = 0);
 
 // What a mounted document may run, from its proc.run grant (grants.h, MountGrants): with
 // `every`, whatever the host's lines allow; otherwise the host's lines its `entries` cover
