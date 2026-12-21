@@ -112,7 +112,7 @@ world:
     policy:
       max_speed: 6
       allow_vertical: yes
-      energy: { reserve_max: 5000, empty: stop }
+      energy: { reserve_max: 5000, empty: stop, run_cost: 0.5 }
   controllers:
     stroll@1: { kernel: walker, params: { walk_speed: 1.2 } }
 )",
@@ -139,8 +139,33 @@ world:
   EXPECT_TRUE(r.policy.allow_vertical);
   EXPECT_EQ(r.policy.energy.reserve_max, 5000.0);
   EXPECT_EQ(r.policy.energy.empty, ca::avatar_energy_policy::when_empty::stop);
+  EXPECT_EQ(r.policy.energy.run_cost, 0.5);
   EXPECT_EQ(r.policy.energy.force_max, ca::avatar_energy_policy{}.force_max)
       << "an energy key left out keeps the default";
+  EXPECT_EQ(ca::controller_run_speed(r.controller()), 4.0) << "a walker's run, left out";
+}
+
+// What a controller's keys ask: walking its walk_speed, running (the run key held) its run_speed;
+// left out, a walker runs at 4 m/s and humanoid@1 at its max_vx, the fastest the G1's policy
+// tracks.
+TEST(WorldRulesTest, ARunAsksTheControllersRunSpeed) {
+  const ca::world_rules d = ca::default_world_rules();
+  EXPECT_EQ(d.controller().id, "walker@2");
+  EXPECT_EQ(ca::controller_walk_speed(d.controller()), 2.0);
+  EXPECT_EQ(ca::controller_run_speed(d.controller()), 4.0);
+  EXPECT_EQ(d.policy.energy.run_cost, 0.4) << "a running human's 1 kcal/kg/km";
+  ca::avatar_controller w1{"walker@1", "walker", 1, {{"walk_speed", 1.5}}};
+  EXPECT_EQ(ca::controller_walk_speed(w1), 1.5);
+  EXPECT_EQ(ca::controller_run_speed(w1), 4.0) << "left out: a walker's";
+  w1.params["run_speed"] = 3.0;
+  EXPECT_EQ(ca::controller_run_speed(w1), 3.0);
+  const ca::avatar_controller g1{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 0.9}, {"walk_speed", 0.7}}};
+  EXPECT_EQ(ca::controller_walk_speed(g1), 0.7);
+  EXPECT_EQ(ca::controller_run_speed(g1), 0.9) << "its max_vx: a fast walk, not a run";
+  const ca::avatar_controller bare{"humanoid@1", "humanoid", 1, {}};
+  EXPECT_EQ(ca::controller_run_speed(bare), 1.0) << "max_vx's default";
+  EXPECT_EQ(ca::controller_walk_speed(bare), 2.0) << "as a client always asked (cut to max_vx)";
 }
 
 // Avatar spawns (ARISRV_SCENES SC1): a spawn point may be tagged `avatar` or an avatar
@@ -209,6 +234,10 @@ world:
        "walker@2's wade_depth must be below its swim_depth"},
       {"world: { controllers: { walker@2: { params: { swim_force: -1 } } } }",
        "walker@2's knobs must be >= 0"},
+      {"world: { controllers: { walker@2: { params: { run_speed: -1 } } } }",
+       "walk_speed and run_speed must be >= 0"},
+      {"world: { avatars: { policy: { energy: { run_cost: -0.1 } } } }",
+       "run_cost must be zero or more"},
       {"world: { avatars: { archetypes: { a: { body: { mass: -1 } } } } }",
        "body mass, width, height and density must be positive"},
       {"world: { avatars: { archetypes: { a: { body: { density: 0 } } } } }",
@@ -333,6 +362,7 @@ TEST(RoomRulesTest, EachSectionRoundTrips) {
   r.policy.energy.enabled = false;
   r.policy.energy.empty = ca::avatar_energy_policy::when_empty::stop;
   r.policy.energy.transport_cost = 0.125;
+  r.policy.energy.run_cost = 0.375;
 
   ca::world_rules none;
   EXPECT_FALSE(rc::read_room_physics(app, "r", none.physics)) << "none written yet";

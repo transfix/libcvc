@@ -691,6 +691,7 @@ std::string parse_energy(const Value &v, avatar_energy_policy &e,
                     : key == "power_rest"       ? &e.power_rest
                     : key == "reserve_max"      ? &e.reserve_max
                     : key == "transport_cost"   ? &e.transport_cost
+                    : key == "run_cost"         ? &e.run_cost
                     : key == "recover_fraction" ? &e.recover_fraction
                                                 : nullptr;
     if (field) {
@@ -910,6 +911,14 @@ double avatar_controller::param(const std::string &name, double def) const {
   return it == params.end() ? def : it->second;
 }
 
+double controller_walk_speed(const avatar_controller &c) { return c.param("walk_speed", 2.0); }
+
+double controller_run_speed(const avatar_controller &c) {
+  if (c.kernel == "humanoid" && c.version == 1)
+    return c.param("run_speed", c.param("max_vx", avatar_humanoid{}.max_vx));
+  return c.param("run_speed", 4.0);
+}
+
 const avatar_archetype *world_rules::find_avatar(const std::string &id) const {
   for (const avatar_archetype &a : archetypes)
     if (a.id == id)
@@ -1073,6 +1082,8 @@ std::string check_world_rules(const world_rules &r) {
       if (!std::isfinite(v))
         return at + ": param '" + name + "' must be finite";
     }
+    if (!(controller_walk_speed(c) >= 0.0 && controller_run_speed(c) >= 0.0))
+      return at + ": walk_speed and run_speed must be >= 0";
     if (c.kernel == "walker" && c.version == 2) {
       const avatar_swim w = avatar_swim_of(c.params);
       for (const double v :
@@ -1196,7 +1207,8 @@ std::string check_world_rules(const world_rules &r) {
                                                               {"power_max", e.power_max},
                                                               {"power_rest", e.power_rest},
                                                               {"reserve_max", e.reserve_max},
-                                                              {"transport_cost", e.transport_cost}})
+                                                              {"transport_cost", e.transport_cost},
+                                                              {"run_cost", e.run_cost}})
     if (!finite_nonnegative(v))
       return std::string("policy: energy: ") + name + " must be zero or more";
   if (!(e.recover_fraction >= 0.0 && e.recover_fraction <= 1.0))

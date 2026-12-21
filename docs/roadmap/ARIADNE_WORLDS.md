@@ -1542,7 +1542,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 
   | Scheme | Actions (default keys) | Gamepad |
   |---|---|---|
-  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, jump A, mouse look on/off the right stick pressed, get in X (held) |
+  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, run Left Shift (held), jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, run LB (held), jump A, mouse look on/off the right stick pressed, get in X (held) |
   | car | throttle W/Up, reverse S/Down, brake Space, steer left A/Left, steer right D/Right (each ramps to the lock over 0.25 s), get out E (held) | steer on the left stick, throttle RT, brake LT, reverse LB, look around on the right stick, get out X (held) |
   | boat | the car's, with no brake | the car's, with reverse on LT |
 
@@ -2779,14 +2779,27 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - The robot then takes the 2 ms MuJoCo steps the holon's time has reached: floor(k dt / 2 ms)
     after k drives, 25 every 6 ticks at 120 Hz, by `g1_walker::advance`. So the policy keeps its
     trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
-  - The reserve is not spent. A robot that falls stands up again where it fell, since the policy
-    cannot get up. A teleport or respawn (`place`) stands the robot afresh.
+  - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
+    MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
+    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
+    0.8 m/s. It is shown, not charged: the reserve is not spent unless the controller's `charge`
+    param is set. Then the reserve pays the draw, and a robot whose reserve runs out stands.
+    Whether a robot should draw on the room's shared budget or on a battery of its own is open.
+  - With nothing asked, it stands still: the stand mode (`walk_stand`, docs/MUJOCO.md) stops the
+    policy, which would otherwise march in place.
+  - The run key asks its `run_speed`, its `max_vx` when left out (1 m/s). Its policy tracks
+    forward speeds up to 1 m/s, so that is its fastest walk, not a run. What it draws while asked
+    to run is its run line (`avatar_ledger::ran`), as a person's run is.
+  - A robot that falls stands up again where it fell, since the policy cannot get up. A teleport
+    or respawn (`place`) stands the robot afresh.
 - **Where it runs** (`holon_config`).
   - A server holon, and so a host's local holon (OW7e's worker holon is a server-role holon),
     runs it for each avatar whose person's controller is humanoid@1: the room's person's, or a
     participant's own pick (below).
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
-    with the walker's box.
+    with the walker's box. That box books no energy (`avatar_kind::robot_stand_in`). The relay
+    publishes the robot's draw every half second (`participants.<pid>.energy.robot`), and the
+    Avatar window's Robot section shows it.
   - A client that predicts with it logs its robot's whole state (`avatar_world::save_humanoid`:
     the walker's snapshot and its drives) after each predicted step. A reconcile then takes the
     server's root without starting the stride over: the robot goes back as it was predicted at the
