@@ -182,6 +182,8 @@ std::string pushes(g1_walker &g1, double vx, int settle) {
     g1.reset(0.0, 0.0, 0.0);
     g1.set_command(vx, 0.0, 0.0);
     g1.step(settle);
+    if (vx == 0.0 && settle >= 100)
+      EXPECT_TRUE(g1.standing()) << "pushed while standing";
     const double a = g1.heading() + 2.0 * kPi * i / 8;
     g1.robot().apply_wrench(torso, {f * std::cos(a), f * std::sin(a), 0.0});
     g1.step(static_cast<int>(std::lround(duration / g1_walk_policy::control_period)));
@@ -286,6 +288,141 @@ TEST(G1WalkPolicy, CommandsAreClippedAndRamped) {
   EXPECT_THROW(c.set_command(std::nan(""), 0.0, 0.0), cvc::physics_error);
 }
 
+// The stand mode on its own (walk_stand): quiet for `after`, then it stands only in double
+// support; standing, the policy and its clock rest and the legs ease to the stand pose; a command
+// inside the hysteresis band neither wakes it nor counts as quiet; a command or a push past the
+// wake thresholds starts the policy afresh, its clock at zero.
+TEST(G1WalkPolicy, StandsWhenQuietAndWakesOnACommandOrAPush) {
+  if (!g1_walk_policy::available())
+    GTEST_SKIP() << "built without the policy's weights (CVC_WITH_MUJOCO)";
+  const walk_servo &servo = g1_walk_policy::servo();
+  walk_observation o;
+  for (int i = 0; i < g1_joint_count; ++i)
+    o.q[i] = servo.pose[i];
+  g1_walk_controller c; // the integral term on, the stand mode on (after 0.4 s, ease 0.3 s)
+  const walk_stand &k = c.stand_options();
+  const int quiet_periods = static_cast<int>(std::ceil(k.after / g1_walk_policy::control_period));
+  // It starts standing, settled, the legs at the stand pose, the policy not yet run.
+  EXPECT_TRUE(c.standing());
+  EXPECT_EQ(c.stand_blend(), 1.0);
+  o.feet_down = {true, true};
+  g1_joints t0 = c.control(o);
+  EXPECT_TRUE(c.standing());
+  EXPECT_EQ(c.gait_periods(), 0);
+  for (int i = 0; i < g1_joint_count; ++i)
+    EXPECT_EQ(t0[i], servo.pose[i]) << g1_joint_name(i);
+  // A step asked for wakes it; asked to stop, it walks on until it has been quiet.
+  c.reset();
+  c.set_command(0.3, 0.0, 0.0);
+  c.control(o);
+  EXPECT_FALSE(c.standing());
+  EXPECT_EQ(c.gait_periods(), 1);
+  c.set_command(0.0, 0.0, 0.0);
+  for (int i = 0; i < 15; ++i)
+    c.control(o);
+  ASSERT_FALSE(c.standing());
+  // A foot in the air: quiet, but it never stands.
+  o.feet_down = {true, false};
+  for (int i = 0; i < 3 * quiet_periods; ++i)
+    c.control(o);
+  EXPECT_FALSE(c.standing());
+  EXPECT_EQ(c.gait_periods(), c.periods()) << "the clock ran from the wake on";
+  EXPECT_GE(c.quiet(), k.after);
+  // Both feet down: it stands at once, quiet long enough already.
+  o.feet_down = {true, true};
+  const std::int64_t gait = c.gait_periods();
+  const std::uint64_t walking = c.digest();
+  g1_joints t = c.control(o);
+  EXPECT_TRUE(c.standing());
+  EXPECT_NE(c.digest(), walking);
+  for (int i = 0; i < 40; ++i)
+    t = c.control(o);
+  EXPECT_EQ(c.gait_periods(), gait) << "the gait clock paused";
+  EXPECT_EQ(c.periods(), gait + 41);
+  for (int i = 0; i < g1_joint_count; ++i) // the stance it stopped in, its feet flat: the pose here
+    EXPECT_NEAR(t[i], servo.pose[i], 1e-12) << "eased all the way: " << g1_joint_name(i);
+  const vec3 held = c.correction();
+  // Inside the hysteresis band (past `command`, short of `wake_command`): it keeps standing...
+  c.set_command(0.07, 0.0, 0.0);
+  for (int i = 0; i < 20; ++i)
+    c.control(o);
+  EXPECT_TRUE(c.standing());
+  EXPECT_EQ(c.correction().x, held.x) << "standing, the integral term holds";
+  // ...and back to zero it is still standing (it never left).
+  c.set_command(0.0, 0.0, 0.0);
+  for (int i = 0; i < 20; ++i)
+    c.control(o);
+  EXPECT_TRUE(c.standing());
+  // A command wakes it: the policy starts afresh, its clock from zero.
+  c.set_command(0.5, 0.0, 0.0);
+  c.control(o);
+  EXPECT_FALSE(c.standing());
+  EXPECT_EQ(c.gait_periods(), 1);
+  EXPECT_EQ(c.quiet(), 0.0);
+  for (int i = 0; i < 30; ++i)
+    c.control(o);
+  // Told to stop, the ramp comes down first (1/3 s at 1.5 m/s^2), and only then is it quiet.
+  c.set_command(0.0, 0.0, 0.0);
+  for (int i = 0; i < quiet_periods; ++i)
+    c.control(o);
+  EXPECT_FALSE(c.standing());
+  for (int i = 0; i < 2 * quiet_periods && !c.standing(); ++i)
+    c.control(o);
+  EXPECT_TRUE(c.standing());
+  // Settled (past the ease and `settle`), a push wakes it: the pelvis moving faster than
+  // wake_speed...
+  const int settled =
+      static_cast<int>(std::ceil((k.ease + k.settle) / g1_walk_policy::control_period));
+  for (int i = 0; i < settled; ++i)
+    c.control(o);
+  ASSERT_TRUE(c.standing());
+  o.pelvis_velocity = {k.wake_speed + 0.05, 0.0, 0.0};
+  c.control(o);
+  EXPECT_FALSE(c.standing());
+  EXPECT_EQ(c.gait_periods(), 1);
+  // ...and turning faster than wake_spin.
+  o.pelvis_velocity = {};
+  c.reset(); // standing, settled
+  c.control(o);
+  ASSERT_TRUE(c.standing());
+  o.pelvis_spin = {0.0, k.wake_spin + 0.1, 0.0};
+  c.control(o);
+  EXPECT_FALSE(c.standing());
+  // Just stood, the march's sway does not wake it: a push wakes it only once it has settled.
+  o.pelvis_spin = {};
+  c.reset();
+  c.set_command(0.3, 0.0, 0.0);
+  c.control(o);
+  c.set_command(0.0, 0.0, 0.0);
+  for (int i = 0; i < 6 * quiet_periods && !c.standing(); ++i)
+    c.control(o);
+  ASSERT_TRUE(c.standing());
+  o.pelvis_spin = {0.0, 3.0, 0.0};
+  const int settling = static_cast<int>((k.ease + k.settle) / g1_walk_policy::control_period) - 2;
+  for (int i = 0; i < settling; ++i)
+    c.control(o);
+  EXPECT_TRUE(c.standing()) << "swaying while it settles";
+  for (int i = 0; i < 4 && c.standing(); ++i)
+    c.control(o);
+  EXPECT_FALSE(c.standing()) << "settled, the sway wakes it";
+  // Off, it never stands.
+  walk_stand off;
+  off.enabled = false;
+  g1_walk_controller d({}, {}, off);
+  EXPECT_FALSE(d.standing());
+  o.pelvis_spin = {};
+  for (int i = 0; i < 3 * quiet_periods; ++i)
+    d.control(o);
+  EXPECT_FALSE(d.standing());
+  EXPECT_EQ(d.gait_periods(), d.periods());
+  walk_stand bad;
+  bad.after = -1.0;
+  EXPECT_THROW(g1_walk_controller({}, {}, bad), cvc::physics_error);
+  bad = {};
+  bad.wake_speed = std::nan("");
+  EXPECT_THROW(g1_walk_controller({}, {}, bad), cvc::physics_error);
+}
+
 // The parity check against mjchar's numpy walker.
 TEST(G1WalkPolicy, ReplaysMjcharsTrace) {
   if (!g1_walk_policy::available())
@@ -295,7 +432,9 @@ TEST(G1WalkPolicy, ReplaysMjcharsTrace) {
   ASSERT_EQ(trace.get<std::string>("policy"), "g1-rlgym");
   ASSERT_DOUBLE_EQ(trace.get<double>("ctrl_dt"), g1_walk_policy::control_period);
 
-  g1_walk_controller c; // the integral term on, as the trace's walker had it
+  walk_stand no_stand; // mjchar's walker has no stand mode: at a zero command it marches
+  no_stand.enabled = false;
+  g1_walk_controller c({}, {}, no_stand); // the integral term on, as the trace's walker had it
   const walk_servo &servo = g1_walk_policy::servo();
   double max_measured = 0.0, max_command = 0.0, max_target = 0.0;
   int n = 0, walking = 0;
@@ -454,28 +593,91 @@ TEST(MujocoRobotSettings, RefusesBadSettings) {
 
 // --- the walker ---------------------------------------------------------------------------------
 
-// At a zero command for 3 s from the start. The integral term takes a gait cycle or two to take
-// out g1-rlgym's forward drift, so it creeps at first: mjchar's numpy walker moves 0.144 m in the
-// same 3 s (and turns to -0.063 rad).
+// At a zero command for 3 s from the start. It starts in the stand mode, so the policy never runs
+// and its gait clock stays at zero: the servos hold the stand pose at the stand gains, and it
+// settles within the first second and then stands still. (mjchar's numpy walker, which has no
+// stand mode, marches in place and creeps 0.144 m in the same 3 s.)
 TEST(G1Walker, StandsAtRest) {
   NEED_WALKER();
   g1_walker g1(g1_on(nullptr));
   const vec3 p0 = g1.pelvis_position();
   EXPECT_FALSE(g1.fallen());
-  g1.step(150); // 3 s at a zero command
+  g1.step(100); // 2 s at a zero command
+  EXPECT_TRUE(g1.standing());
+  const std::int64_t gait = g1.controller().gait_periods();
+  const vec3 p2 = g1.pelvis_position();
+  g1.step(50); // and another second
   const vec3 p1 = g1.pelvis_position();
   const double moved = std::hypot(p1.x - p0.x, p1.y - p0.y);
+  const double last = std::hypot(p1.x - p2.x, p1.y - p2.y);
   const vec3 v = g1.velocity();
-  std::printf("g1 stand: pelvis %.4f m -> %.4f m, moved %.4f m in 3 s, speed %.3f m/s, heading "
-              "%.4f\n",
-              p0.z, p1.z, moved, std::hypot(v.x, v.y), g1.heading());
+  std::printf("g1 stand: pelvis %.4f m -> %.4f m, moved %.4f m in 3 s (%.4f m in the last 1 s), "
+              "speed %.3f m/s, heading %.4f, stood after %lld periods\n",
+              p0.z, p1.z, moved, last, std::hypot(v.x, v.y), g1.heading(),
+              static_cast<long long>(gait));
   EXPECT_FALSE(g1.fallen());
+  EXPECT_TRUE(g1.standing());
+  EXPECT_EQ(g1.controller().gait_periods(), 0) << "the policy never ran";
+  EXPECT_EQ(g1.controller().gait_periods(), gait);
   EXPECT_GT(p1.z, 0.70);
-  EXPECT_LT(moved, 0.25);
+  EXPECT_LT(moved, 0.05);
+  EXPECT_LT(last, 0.005);
+  EXPECT_LT(std::abs(g1.heading()), 0.05);
   EXPECT_NEAR(g1.time(), 3.0, 1e-9);
   const g1_joints a = g1.joint_angles();
-  for (int i = g1_leg_joint_count; i < g1_joint_count; ++i) // the waist and arms held
+  for (int i = 0; i < g1_joint_count; ++i) // all held at the stand pose
     EXPECT_NEAR(a[i], g1_walk_policy::servo().pose[i], 0.1) << g1_joint_name(i);
+  // At the stand gains.
+  const walk_stand &st = g1.controller().stand_options();
+  for (int i = 0; i < g1_leg_joint_count; ++i)
+    EXPECT_EQ(g1.robot().kp(g1.robot().actuator(g1_joint_name(i))), st.kp[i % 6])
+        << g1_joint_name(i);
+}
+
+// From standing it walks off when told, without falling, and stands again when told to stop:
+// three times, forward, turning, and back and sideways. A stop waits for a calm moment in double
+// support (the march chatters at 25 Hz), which comes within seconds; then it holds the stance, its
+// feet flat.
+TEST(G1Walker, WalksOffFromStandingAndStandsAgain) {
+  NEED_WALKER();
+  g1_walker g1(g1_on(nullptr));
+  g1.step(150);
+  ASSERT_TRUE(g1.standing());
+  for (const vec3 &c : {vec3{0.5, 0.0, 0.0}, vec3{0.3, 0.0, 0.6}, vec3{-0.3, 0.2, 0.0}}) {
+    const vec3 p0 = g1.pelvis_position();
+    const double h0 = g1.heading();
+    g1.set_command(c.x, c.y, c.z);
+    g1.step(1);
+    EXPECT_FALSE(g1.standing()) << "a command wakes it at the next period";
+    g1.step(149); // 3 s
+    ASSERT_FALSE(g1.fallen()) << "walking off at (" << c.x << ", " << c.y << ", " << c.z << ")";
+    const vec3 p1 = g1.pelvis_position();
+    const double went = std::hypot(p1.x - p0.x, p1.y - p0.y);
+    const double turned = std::remainder(g1.heading() - h0, 2.0 * kPi);
+    EXPECT_GT(went, 1.2 * std::hypot(c.x, c.y));
+    if (c.z != 0.0)
+      EXPECT_GT(turned * c.z, 0.0);
+    g1.set_command(0.0, 0.0, 0.0);
+    int periods = 0;
+    while (!g1.standing() && periods < 300) {
+      g1.step();
+      ++periods;
+      ASSERT_FALSE(g1.fallen()) << "stopping after (" << c.x << ", " << c.y << ", " << c.z << ")";
+    }
+    std::printf("g1 walk off (%+.1f, %+.1f, %+.1f): %.2f m and %+.2f rad in 3 s, standing again "
+                "%.2f s after the stop\n",
+                c.x, c.y, c.z, went, turned, periods * g1_walk_policy::control_period);
+    EXPECT_TRUE(g1.standing()) << "within 6 s of the stop";
+    for (int k = 0; k < 100; ++k) { // and 2 s on, still up
+      g1.step();
+      ASSERT_FALSE(g1.fallen());
+    }
+    // Its feet flat on the floor: each ankle's last link level within 3 degrees.
+    for (const char *foot : {"left_ankle_roll_link", "right_ankle_roll_link"}) {
+      const quat r = g1.robot().body_rotation(g1.robot().body(foot));
+      EXPECT_GT(1.0 - 2.0 * (r.x * r.x + r.y * r.y), std::cos(3.0 * kPi / 180.0)) << foot;
+    }
+  }
 }
 
 // mjchar's tracking grid: 10 s each, the heading-frame velocity averaged over the last 6 s.
@@ -520,7 +722,8 @@ TEST(G1Walker, WalksRandomCommandsWithoutFalling) {
 
 // mjchar's "torso" push: a force on the torso's centre of mass for 0.1 s, from eight directions
 // around the robot, after 3 s at the command; it must still stand 4 s later. 10 N s is what the
-// numpy walker survives from every direction, standing and walking at 0.5 m/s.
+// numpy walker survives from every direction, standing and walking at 0.5 m/s. At a zero command
+// the walker is in its stand mode when pushed: the push wakes it, and the policy catches it.
 TEST(G1Walker, SurvivesTorsoPushes) {
   NEED_WALKER();
   g1_walker g1(g1_on(nullptr));
@@ -609,6 +812,72 @@ TEST(G1Walker, SnapshotsAndResetsReplayToTheBit) {
   EXPECT_FALSE(g1.fallen());
 }
 
+// The stand mode replays to the bit as walking does: a snapshot taken while standing, one taken
+// mid-ease, and one taken walking just before a stop each give the same robot again, and a
+// standing walker's snapshot restored into another walker stands on as it was.
+TEST(G1Walker, StandingSnapshotsReplayToTheBit) {
+  NEED_WALKER();
+  g1_walker g1(g1_on(flat()));
+  g1.set_command(0.4, 0.0, 0.0);
+  g1.step(100);
+  g1.set_command(0.0, 0.0, 0.0);
+  std::vector<g1_walker::snapshot> saves;
+  // Walking at the stop, quiet, easing, standing; then woken and walking.
+  int k = 0;
+  for (; k < 200 && !g1.standing(); ++k) {
+    if (k % 7 == 0)
+      saves.push_back(g1.save());
+    g1.step();
+  }
+  ASSERT_TRUE(g1.standing());
+  saves.push_back(g1.save()); // easing
+  g1.step(5);
+  saves.push_back(g1.save()); // easing still
+  g1.step(40);
+  saves.push_back(g1.save()); // standing
+  const auto run = [&](g1_walker &g) {
+    g.step(30);
+    g.set_command(0.5, 0.0, 0.2);
+    g.step(60);
+    return g.digest();
+  };
+  for (std::size_t i = 0; i < saves.size(); ++i) {
+    g1.restore(saves[i]);
+    const std::uint64_t a = run(g1);
+    g1.restore(saves[i]);
+    EXPECT_EQ(run(g1), a) << "snapshot " << i;
+    g1_walker other(g1_on(flat()));
+    other.restore(saves[i]);
+    EXPECT_EQ(run(other), a) << "snapshot " << i << " in another walker";
+  }
+}
+
+// AdvanceInPieces through a stop, the stand and a wake: a 120 Hz holon's pieces take the walker
+// through each to the bit.
+TEST(G1Walker, AdvanceInPiecesThroughAStandIsStepToTheBit) {
+  NEED_WALKER();
+  g1_walker a(g1_on(nullptr)), b(g1_on(nullptr));
+  const auto both = [&](double vx, double wz, int periods) {
+    a.set_command(vx, 0.0, wz);
+    b.set_command(vx, 0.0, wz);
+    a.step(periods);
+    for (int left = 10 * periods, i = 0; left > 0; ++i) {
+      const int n = std::min(left, i % 6 == 5 ? 5 : 4);
+      b.advance(n);
+      left -= n;
+    }
+  };
+  both(0.5, 0.0, 60);
+  both(0.0, 0.0, 300); // it stops at a calm moment, within seconds
+  EXPECT_TRUE(a.standing());
+  EXPECT_TRUE(b.standing());
+  EXPECT_EQ(a.digest(), b.digest());
+  both(0.0, 0.5, 50);
+  EXPECT_FALSE(b.standing());
+  EXPECT_EQ(a.digest(), b.digest());
+  EXPECT_EQ(a.steps(), b.steps());
+}
+
 // move_to (a predicting client's reconcile): a walker carried mid-stride walks on as it was
 // walking, only elsewhere. Moved 1.5 m and turned 0.4 rad, it keeps its joints to the bit; a second
 // later its joints are still its unmoved twin's, and its pelvis has gone the twin's way, turned.
@@ -648,6 +917,32 @@ TEST(G1Walker, AWalkerCarriedMidStrideWalksOnAsItWas) {
   EXPECT_NEAR(da.x, c * db.x - s * db.y, 0.03);
   EXPECT_NEAR(da.y, s * db.x + c * db.y, 0.03);
   EXPECT_GT(std::hypot(db.x, db.y), 0.3) << "the twin walked";
+  EXPECT_FALSE(a.fallen());
+}
+
+// move_to on a standing walker (a reconcile while it stands): it stands on where it was put, as
+// its unmoved twin does.
+TEST(G1Walker, AStandingWalkerCarriedStandsOn) {
+  NEED_WALKER();
+  g1_walker a(g1_on(flat())), b(g1_on(flat()));
+  for (g1_walker *g : {&a, &b})
+    g->step(120);
+  ASSERT_TRUE(a.standing());
+  const vec3 p0 = a.pelvis_position();
+  a.move_to(p0.x + 2.0, p0.y + 0.5, a.heading() + 1.0);
+  EXPECT_TRUE(a.standing());
+  const vec3 p1 = a.pelvis_position();
+  a.step(100);
+  b.step(100);
+  EXPECT_TRUE(a.standing());
+  EXPECT_TRUE(b.standing());
+  const vec3 p2 = a.pelvis_position();
+  EXPECT_LT(std::hypot(p2.x - p1.x, p2.y - p1.y), 0.01);
+  double worst = 0.0;
+  const g1_joints ja = a.joint_angles(), jb = b.joint_angles();
+  for (std::size_t i = 0; i < ja.size(); ++i)
+    worst = std::max(worst, std::fabs(ja[i] - jb[i]));
+  EXPECT_LT(worst, 0.01);
   EXPECT_FALSE(a.fallen());
 }
 

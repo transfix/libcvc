@@ -31,6 +31,10 @@ constexpr double kPi = 3.14159265358979323846;
 // MuJoCo steps per control period: 10 of 2 ms.
 constexpr int kSubsteps =
     static_cast<int>(g1_walk_policy::control_period / g1_walk_policy::physics_step + 0.5);
+// The feet: the left and right ankle-roll links (bodies 6 and 12, after the ankle-roll joints 5
+// and 11), and how far above their standing height over the ground a foot still counts as down.
+constexpr int kFoot[2] = {6, 12};
+constexpr double kFootDown = 0.008;
 
 mujoco_robot_options robot_options(const g1_walker_options &o) {
   if (!g1_walker::available())
@@ -70,7 +74,7 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
 bool g1_walker::available() { return mujoco_robot::available() && g1_walk_policy::available(); }
 
 g1_walker::g1_walker(const g1_walker_options &o)
-    : _robot(robot_options(o)), _ctl(o.limits, o.correction), _terrain(o.terrain),
+    : _robot(robot_options(o)), _ctl(o.limits, o.correction, o.stand), _terrain(o.terrain),
       _floor_height(o.terrain ? 0.0 : o.floor_height) {
   for (int i = 0; i < g1_joint_count; ++i) {
     const int a = _robot.actuator(g1_joint_name(i));
@@ -89,6 +93,13 @@ g1_walker::g1_walker(const g1_walker_options &o)
   if (std::sqrt(dot(d, d)) > 1e-9)
     throw cvc::physics_error("g1_walker: " + o.model + ": the G1's pelvis needs the free joint");
   _ctl.reset();
+  // The feet's standing height over the ground, from the start's pose.
+  const auto poses = g1_body_poses(_robot.base_position(), _robot.base_rotation(), joint_angles());
+  for (int f = 0; f < 2; ++f) {
+    const vec3 &p = poses[static_cast<std::size_t>(kFoot[f])].position;
+    const double ground = ground_at(p.x, p.y);
+    _foot_rest[static_cast<std::size_t>(f)] = std::isfinite(ground) ? p.z - ground : 0.0;
+  }
 }
 
 void g1_walker::reset(double x, double y, double yaw) {
@@ -116,9 +127,26 @@ void g1_walker::advance(int steps) {
       const g1_joints targets = _ctl.control(observe());
       for (int j = 0; j < g1_joint_count; ++j)
         _robot.command(_act[j], targets[j]);
+      stand_gains();
     }
     _robot.step();
     ++_steps;
+  }
+}
+
+void g1_walker::stand_gains() {
+  // The legs' gains, from the policy's to walk_stand's as standing eases in, and the policy's
+  // again at a wake. Held in the robot (its snapshot keeps them), set only when they change.
+  const walk_stand &st = _ctl.stand_options();
+  if (!st.enabled)
+    return;
+  const walk_servo &servo = g1_walk_policy::servo();
+  const double s = _ctl.stand_blend();
+  for (int j = 0; j < g1_leg_joint_count; ++j) {
+    const double kp = (1.0 - s) * servo.kp[j] + s * st.kp[static_cast<std::size_t>(j % 6)];
+    const double kd = (1.0 - s) * servo.kd[j] + s * st.kd[static_cast<std::size_t>(j % 6)];
+    if (_robot.kp(_act[j]) != kp || _robot.kd(_act[j]) != kd)
+      _robot.set_gains(_act[j], kp, kd);
   }
 }
 
@@ -140,6 +168,14 @@ walk_observation g1_walker::observe() const {
   for (int i = 0; i < g1_joint_count; ++i) {
     o.q[i] = q[static_cast<std::size_t>(_qpos[i])];
     o.dq[i] = v[static_cast<std::size_t>(_qvel[i])];
+  }
+  // The feet, from the joints' forward kinematics: down within kFootDown of their standing height.
+  const auto poses = g1_body_poses(_robot.base_position(), _robot.base_rotation(), o.q);
+  for (int f = 0; f < 2; ++f) {
+    const vec3 &p = poses[static_cast<std::size_t>(kFoot[f])].position;
+    const double ground = ground_at(p.x, p.y);
+    o.feet_down[static_cast<std::size_t>(f)] =
+        std::isfinite(ground) && p.z - ground < _foot_rest[static_cast<std::size_t>(f)] + kFootDown;
   }
   return o;
 }

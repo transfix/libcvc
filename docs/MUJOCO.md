@@ -229,6 +229,33 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
   per leg, the waist held at kp 200 and the arms at kp 40, armature 0.01, no joint friction,
   targets not clamped to the joints' ranges, a 2 ms step. It starts standing at rest in the stand
   pose, its feet on the ground (`rest_on_terrain`), upright on any slope.
+- **The stand mode** (`walk_stand`, in `g1_walker_options::stand`, on by default). The policy was
+  trained to step all the time: its 0.8 s gait clock never stops, so at a zero command it marches
+  in place (and creeps: 0.14 m in 3 s). With the stand mode the controller stops the policy when
+  nothing is asked, and the servos hold the legs still:
+  - A robot starts standing (`reset()`): still, at the stand pose.
+  - It stops after 0.4 s with nothing asked (the command and the ramp within 0.05 m/s and
+    0.1 rad/s, the low-passed speed under 0.15 m/s), at the next calm moment in double support:
+    both feet down (each ankle-roll link within 8 mm of its standing height, by the joints'
+    kinematics), and the pelvis's speed and spin over the last two control periods under 0.1 m/s
+    and 1 rad/s. The pair matters: the policy's steps chatter at 25 Hz, pitching the pelvis at 2
+    to 3 rad/s one way and then the other. After a walk that moment comes within 1.4 to 4.7 s of
+    the stop (12 stops measured).
+  - Stopped, the gait clock pauses and the policy is not run. Over 0.3 s the legs ease
+    (smoothstep) from the policy's last targets to the stance they stopped in, each foot turned
+    flat by its ankle, and their gains from the policy's to the stand gains (kp 300 at the hips,
+    400 at the knee, 600 at the ankles; kd 40, 60, 80). Not the stand pose itself: a march leaves
+    the feet a few cm off it, and servos aiming the legs at the pose with the feet planted push
+    the body over. Not the policy's gains either: about the ankles the body's weight topples it
+    with m g h, some 240 N m per rad, against the policy's two ankles' 80; softer stand gains, or
+    less damping, leave it rocking on its ankles.
+  - A command past 0.1 m/s or 0.25 rad/s wakes it (wider than the quiet band: hysteresis), and so
+    does a push that moves the pelvis faster than 0.2 m/s or turns it faster than 1 rad/s, once it
+    has stood 0.4 s past the ease. Awake, the policy starts from a fresh memory with its clock at
+    zero, as from a reset, and the legs get the policy's gains back. The integral term holds still
+    while it stands.
+  - All of it is controller state (in `digest()` and the walker's snapshot) and the gains are the
+    robot's, so a run through stops and wakes replays to the bit, in pieces too.
 - **State.** The policy's memory and the controller's are plain members, so copying a
   `g1_walk_controller` is a snapshot. `g1_walker::save()` and `restore()` hold the robot's and the
   controller's state together and replay a run to the bit; `digest()` hashes that state, for a
@@ -278,7 +305,8 @@ policy's range and get clipped. For each period it records what the controller r
 command, the pelvis's rotation and velocity, the leg angles and speeds) and what it wrote (the
 measured velocity, the command the policy got, the 12 targets) in
 `src/cvc/tests/data/g1_rlgym_walk_trace.json`. `G1WalkPolicy.ReplaysMjcharsTrace` feeds each
-period's inputs to `g1_walk_controller`, and the outputs must match. They do: over the 300
+period's inputs to `g1_walk_controller` (with the stand mode off: mjchar's walker has none, and the
+trace starts with a second of marching at a zero command), and the outputs must match. They do: over the 300
 periods the measured velocity and the policy's command are the same doubles, and the targets
 are within 9.4e-16 rad (the test allows 1e-12 and 1e-9 rad).
 
@@ -289,10 +317,11 @@ same bits as mjchar's, since the two MuJoCo builds differ, but they come out ali
 
 | Test | `physics_g1_walk_test` | mjchar |
 |---|---|---|
-| Standing at a zero command, 3 s from the start | moves 0.139 m while the integral term takes out the drift, turns to −0.065 rad | 0.144 m, −0.063 rad |
+| Standing at a zero command, 3 s from the start | stands (the stand mode): moves 0.015 m as it settles in the first second, then not at all; no turn. Without the stand mode it marches: 0.139 m, −0.065 rad | marches: 0.144 m, −0.063 rad |
+| Walking off from standing and stopping again (forward, turning, back and sideways, 3 s each) | no fall; standing again 2.6 to 4.2 s after each stop | |
 | 11 steady commands, 10 s each, the last 6 s averaged | within 0.025 m/s and 0.031 rad/s | within 0.023 m/s and 0.014 rad/s |
 | Random commands for 10 min (`CVC_G1_RANDOM_MINUTES=10`; the test runs 2) | 0 falls; 192 commands; per-command RMS error 0.164, 0.084 m/s, 0.072 rad/s; 318 m walked | 0 falls; 200 commands; 0.175, 0.092, 0.074; 320 m |
-| 10 N s pushes on the torso (0.1 s), 8 directions | survived from all of them, standing and walking at 0.5 m/s | the same |
+| 10 N s pushes on the torso (0.1 s), 8 directions | survived from all of them, standing (in the stand mode: the push wakes it) and walking at 0.5 m/s | the same |
 | Cost | 10 min of walking in 32 s (19 times real time): 1.07 ms per 20 ms control period | |
 
 **On a height field** (`WalksOnAHeightField`, a flat field in place of the floor) it tracks as on
