@@ -6255,6 +6255,61 @@ CVC_ARI_NOINLINE void scene_node_repeat(Ctx &ctx, const YAML::Node &n, SceneNode
     check_scene_repeat(ctx, sn);
 }
 
+void parse_scene_node(Ctx &ctx, const YAML::Node &n, SceneNode &sn); // below
+
+// A rung's nodes may have no physics: the scene's world is built once, from the nodes the document
+// declares, and a rung's nodes come and go.
+void drop_lod_rung_bodies(Ctx &ctx, SceneNode &n) {
+  if (n.body.present || !n.world.empty()) {
+    ctx.warn("ari: scene node '" + n.id +
+             "': body: and world: are not supported in a lod: rung; it has neither");
+    n.body = SceneBody{};
+    n.world.clear();
+  }
+  for (SceneNode &c : n.children)
+    drop_lod_rung_bodies(ctx, c);
+}
+
+// lod: { rungs: [ { error_m, nodes: [...] } ...], bounds: [...] } on a built-in node (§5.4, Level
+// of detail): its rungs' nodes go into its children, each marked with its rung
+// (SceneNode::lod_rung). A custom type's lod: (entity_layer's, swarm_layer's) is its own, and stays
+// in its props.
+CVC_ARI_NOINLINE void scene_node_lod_rungs(Ctx &ctx, const YAML::Node &n, SceneNode &sn) {
+  const YAML::Node lod = n["lod"];
+  if (!lod || !lod.IsMap() || !lod["rungs"] || (sn.type != "geometry" && sn.type != "group"))
+    return;
+  const YAML::Node rungs = lod["rungs"];
+  if (!rungs.IsSequence() || rungs.size() < 2) {
+    ctx.warn("ari: scene node '" + sn.id + "': lod: rungs: is a list of two or more; ignored");
+    return;
+  }
+  double last = 0.0;
+  for (std::size_t k = 0; k < rungs.size(); ++k) {
+    const YAML::Node r = rungs[k];
+    double e = r.IsMap() ? num(r, "error_m", 0.0) : 0.0;
+    if (!(e >= last)) { // a ladder coarsens rung by rung (and NaN is not an error)
+      ctx.warn("ari: scene node '" + sn.id + "': lod: rung " + std::to_string(k) +
+               "'s error_m is below the rung before it's; it is that one's");
+      e = last;
+    }
+    last = e;
+    sn.lod_errors.push_back(e);
+    const YAML::Node nodes = r.IsMap() ? r["nodes"] : YAML::Node();
+    if (nodes && nodes.IsSequence())
+      for (const YAML::Node &c : nodes) {
+        sn.children.emplace_back();
+        parse_scene_node(ctx, c, sn.children.back());
+        sn.children.back().lod_rung = static_cast<int>(k);
+        drop_lod_rung_bodies(ctx, sn.children.back());
+      }
+  }
+  if (const YAML::Node b = lod["bounds"]; b && b.IsSequence() && b.size() == 6) {
+    for (std::size_t i = 0; i < 6; ++i)
+      sn.lod_bounds[i] = b[i].as<double>(0.0);
+    sn.lod_has_bounds = true;
+  }
+}
+
 // One scene node, built in `sn`: its keys, then its children, each a level below it. A level of
 // the document (§6.7), and so is a use: (the prototype's node goes on a level below it): past the
 // limit it is refused, and the parse stops. Its frame holds only what it needs on the way down.
@@ -6303,6 +6358,9 @@ void parse_scene_node(Ctx &ctx, const YAML::Node &n, SceneNode &sn) {
       parse_scene_node(ctx, c, sn.children.back());
     }
   }
+  if (nest.refused)
+    return;
+  scene_node_lod_rungs(ctx, n, sn);
   if (nest.refused)
     return;
   scene_node_repeat(ctx, n, sn);

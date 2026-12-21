@@ -630,6 +630,15 @@ add_executable(cvcgl_lod_cache test/cvcgl_lod_cache.cpp)
 target_link_libraries(cvcgl_lod_cache PRIVATE cvcGL)
 add_test(NAME cvcgl_lod_cache COMMAND cvcgl_lod_cache)
 
+# Ariadne §5.4 Level of detail: a document's textured, shaded and clipped mesh as a LOD ladder
+# (`lod: true`), each rung styled as the node is (one shared texture, its splices, its opacity, its
+# clip, its uv: block); tick_scene's selection (RealizeOptions::lod_select) and the node's lod.rung
+# keys; the world-scale fix in LodGraphicsNode::select; and offscreen, the ladder's picture against
+# the whole mesh's at four distances and a far field's triangles and frame time.
+add_executable(cvcgl_ariadne_lod test/cvcgl_ariadne_lod.cpp)
+target_link_libraries(cvcgl_ariadne_lod PRIVATE cvcGL)
+add_test(NAME cvcgl_ariadne_lod COMMAND cvcgl_ariadne_lod)
+
 # GraphicsNode::setMetadata's read-only state mirror: it follows the node (it
 # used to keep the first value forever, each later write throwing a swallowed
 # read_only_error), stays locked to other writers, costs nothing for an
@@ -1822,6 +1831,25 @@ add_test(NAME cvcgl_city_sun_shadows COMMAND cvcgl_city_sun_shadows)
 add_executable(cvcgl_shadow_focus_stable test/cvcgl_shadow_focus_stable.cpp)
 target_link_libraries(cvcgl_shadow_focus_stable PRIVATE cvcGL)
 add_test(NAME cvcgl_shadow_focus_stable COMMAND cvcgl_shadow_focus_stable)
+
+# A receiver crossing a shadow's edge shades continuously: each of the lookup's 16 taps blends its
+# 2x2 texels, so no step of a receiver moving a thirty-second of a texel moves the shade by half a
+# tap (one NEAREST texel a tap stepped it a sixteenth at a time). Renders; skips without GL.
+add_executable(cvcgl_shadow_pcf_continuous test/cvcgl_shadow_pcf_continuous.cpp)
+target_link_libraries(cvcgl_shadow_pcf_continuous PRIVATE cvcGL)
+add_test(NAME cvcgl_shadow_pcf_continuous COMMAND cvcgl_shadow_pcf_continuous)
+
+# SceneGraph::setShadowSupersampling: a vtkSSAAPass put around the shadow chain's camera pass and
+# taken off in place (same chain and baker, the frame back as it was), through its setter,
+# cvc::state and CVCGL_SSAA; edges anti-aliased under it; softness still reaching the lookup; no
+# GL objects left behind; and a renderer off the window's origin drawn in its own rectangle.
+# Renders; skips without GL. Desktop GL only (the GL counter swaps glad pointers).
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_shadow_supersample test/cvcgl_shadow_supersample.cpp
+                                          test/gl_call_counter.cpp)
+  target_link_libraries(cvcgl_shadow_supersample PRIVATE cvcGL)
+  add_test(NAME cvcgl_shadow_supersample COMMAND cvcgl_shadow_supersample)
+endif()
 
 # Changing the shadow interval or resolution used to rebuild the whole pass chain
 # (the state echo re-ran setShadowsEnabled(true)), dropping the old baker with its

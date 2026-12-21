@@ -3025,6 +3025,74 @@ scene:
   EXPECT_FALSE(c->props.has("source"));            // ... which the built-in parser consumed
 }
 
+// §5.4 Level of detail. `lod: true` / `false` stays a scalar in props (the realizer reads it).
+// `lod: { rungs }` on a built-in node puts each rung's nodes into its children, marked with their
+// rung. Its errors are made monotone, and a rung node's body: is dropped. A custom type's lod: map
+// stays its own, in props.
+TEST(AriadneScene, LodRungs) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - node: mesh
+      source: { file: m.ply }
+      lod: true
+    - node: tile
+      type: group
+      children:
+        - { node: always, type: group }
+      lod:
+        bounds: [-1, -1, -1, 1, 1, 1]
+        rungs:
+          - error_m: 0
+            nodes:
+              - { node: q0, source: { file: q0.ply }, material: { texture: q0.jpg } }
+              - { node: q1, source: { file: q1.ply }, body: { motion: static, shape: box } }
+          - error_m: 500
+            nodes:
+              - { node: whole, source: { file: tile.ply } }
+          - error_m: 100
+    - node: layer
+      type: entity_layer
+      lod: { near_cap: 4 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const SceneNode *mesh = find_scene_node(r.scene.nodes, "mesh");
+  ASSERT_NE(mesh, nullptr);
+  EXPECT_TRUE(mesh->props.flag("lod", false));
+  EXPECT_TRUE(mesh->lod_errors.empty());
+  const SceneNode *tile = find_scene_node(r.scene.nodes, "tile");
+  ASSERT_NE(tile, nullptr);
+  EXPECT_EQ(tile->lod_errors, (std::vector<double>{0.0, 500.0, 500.0})); // 100 raised to 500
+  EXPECT_TRUE(tile->lod_has_bounds);
+  EXPECT_DOUBLE_EQ(tile->lod_bounds[0], -1.0);
+  EXPECT_DOUBLE_EQ(tile->lod_bounds[5], 1.0);
+  ASSERT_EQ(tile->children.size(), 4u);
+  EXPECT_EQ(tile->children[0].id, "always");
+  EXPECT_EQ(tile->children[0].lod_rung, -1);
+  EXPECT_EQ(tile->children[1].id, "q0");
+  EXPECT_EQ(tile->children[1].lod_rung, 0);
+  EXPECT_EQ(tile->children[1].material_texture, "q0.jpg");
+  EXPECT_EQ(tile->children[2].id, "q1");
+  EXPECT_EQ(tile->children[2].lod_rung, 0);
+  EXPECT_FALSE(tile->children[2].body.present); // no physics in a rung
+  EXPECT_EQ(tile->children[3].id, "whole");
+  EXPECT_EQ(tile->children[3].lod_rung, 1);
+  bool below = false, body = false;
+  for (const std::string &w : r.warnings) {
+    below = below || w.find("error_m is below") != std::string::npos;
+    body = body || w.find("not supported in a lod: rung") != std::string::npos;
+  }
+  EXPECT_TRUE(below);
+  EXPECT_TRUE(body);
+  const SceneNode *layer = find_scene_node(r.scene.nodes, "layer");
+  ASSERT_NE(layer, nullptr);
+  EXPECT_TRUE(layer->lod_errors.empty());
+  ASSERT_NE(layer->props.find("lod"), nullptr);
+  EXPECT_TRUE(layer->props.find("lod")->is_map());
+}
+
 // material: { texture: <uri> } — an image sampled through the mesh UVs.
 TEST(AriadneScene, MaterialTexture) {
   SKIP_WITHOUT_YAML();

@@ -89,6 +89,10 @@ struct walk_observation {
   vec3 pelvis_spin;     // pelvis axes, rad/s (a free joint's angular velocity)
   g1_joints q{};        // joint angles, rad
   g1_joints dq{};       // joint speeds, rad/s
+  // Whether each foot (left, right) is down on the ground: what the stand mode waits for, both
+  // down, before it stops the policy and holds the legs (walk_stand). The policy does not read
+  // them; g1_walker::observe fills them, and false (the default) never stands.
+  std::array<bool, 2> feet_down{false, false};
 };
 
 // The pelvis's heading: the yaw of its x axis about +z, from +x (rad).
@@ -174,12 +178,54 @@ struct walk_correction {
   vec3 error_clip{0.25, 0.25, 0.3};
 };
 
+// The stand mode. The policy was trained to step all the time: its gait clock never stops, so at a
+// zero command it marches in place. With this on, a robot starts standing (reset(): it is still, at
+// the stand pose), and once nothing has been asked for a while (the command asked and the ramp's
+// both within `command` and `turn`, the robot's low-passed speed under `speed`, for `after`
+// seconds), it stops at the next calm moment in double support: both feet down, and the pelvis's
+// speed and spin over the last two control periods (the policy's steps chatter at 25 Hz, which the
+// pair cancels) under `calm_speed` and `calm_spin`. Then the controller stops running the policy
+// and eases the legs from its last targets to the stance they stopped in, each foot turned flat by
+// its ankle, over `ease` seconds, its gait clock paused, and the servos hold that stance. (The
+// stance, not the stand pose: a march leaves the feet a few cm off the pose, and servos aiming the
+// legs at it with the feet planted push the body over.) A command past `wake_command` or
+// `wake_turn` (wider than the quiet band: hysteresis) wakes it, and so does a push that moves the
+// pelvis faster than `wake_speed` or turns it faster than `wake_spin` once it has stood `settle`
+// past the ease (the march's own sway, 2 to 3 rad/s of pelvis pitch, dies out first). Awake, the
+// policy starts again from a fresh memory with its clock at zero, as it starts after reset() from
+// the stand pose, and it steps. The integral term keeps what it had (it holds still while
+// standing).
+struct walk_stand {
+  bool enabled = true;
+  double after = 0.4;        // s of quiet before it stands
+  double ease = 0.3;         // s from the policy's last targets to the stance (0: at once)
+  double settle = 0.4;       // s after the ease before a push can wake it
+  double command = 0.05;     // m/s, forward and sideways: within this nothing is asked...
+  double turn = 0.1;         // rad/s: ...nor a turn
+  double speed = 0.15;       // m/s: the robot's low-passed speed under this counts as at rest
+  double calm_speed = 0.1;   // m/s: the pelvis's speed over two periods under this...
+  double calm_spin = 1.0;    // rad/s: ...and its spin under this is a calm moment to stop in
+  double wake_command = 0.1; // m/s: a command past this wakes it...
+  double wake_turn = 0.25;   // rad/s: ...or a turn past this
+  double wake_speed = 0.2;   // m/s: the pelvis pushed faster than this wakes it...
+  double wake_spin = 1.0;    // rad/s: ...or turned faster than this
+  // The legs' servo gains while standing, for each leg's hip pitch, roll and yaw, knee, and ankle
+  // pitch and roll (N m / rad, N m s / rad), eased in from the policy's with the pose and back to
+  // the policy's at a wake (g1_walker sets them). The policy's own cannot hold the body up without
+  // it: about the ankles the body's weight topples it with m g h, some 240 N m per rad, against
+  // the two ankles' 80. Softer gains, or less damping, leave the body rocking on its ankles
+  // (docs/MUJOCO.md, "The stand mode").
+  std::array<double, 6> kp{300.0, 300.0, 300.0, 400.0, 600.0, 600.0};
+  std::array<double, 6> kd{40.0, 40.0, 40.0, 60.0, 80.0, 80.0};
+};
+
 // The policy with mjchar's controller around it, for 29 servos.
 class g1_walk_controller {
 public:
-  // Throws cvc::unsupported_exception without the weights.
+  // Throws cvc::unsupported_exception without the weights, cvc::physics_error for a stand mode's
+  // times or thresholds that are negative or not finite.
   explicit g1_walk_controller(const walk_limits &limits = {},
-                              const walk_correction &correction = {});
+                              const walk_correction &correction = {}, const walk_stand &stand = {});
   // Back to the start: the policy's memory, the commands, the integral term and the clock.
   void reset();
   // Ask for a velocity (heading frame), clipped to the policy's range; returns what was kept.
@@ -193,20 +239,42 @@ public:
   vec3 policy_command() const { return _fed; }      // what the policy got last period
   vec3 correction() const { return _bias; }         // the integral term now
   std::int64_t periods() const { return _periods; } // control periods since reset
+  // The gait clock: control periods the policy has run since it last started (reset, or a wake
+  // from standing). periods() while it never stood.
+  std::int64_t gait_periods() const { return _gait; }
+  // Standing (walk_stand): the policy stopped, the legs held at (or easing to) their stance.
+  bool standing() const { return _standing; }
+  // Seconds nothing has been asked for (walk_stand's quiet), 0 while standing.
+  double quiet() const { return _quiet; }
+  // Seconds it has stood (since the stand mode stopped the policy), 0 walking.
+  double stood() const { return _stood; }
+  // How far standing has eased the legs from the policy's last targets and gains to the stance
+  // and walk_stand's gains: 0 walking, rising to 1 over walk_stand::ease (smoothstep).
+  double stand_blend() const;
   const g1_walk_policy &policy() const { return _policy; }
   const walk_limits &limits() const { return _limits; }
   const walk_correction &correction_options() const { return _correction; }
-  // A digest of its state (the policy's memory, the commands, the integral term, the clock), as
-  // g1_walk_policy::digest: what a snapshot of a world holding it can hash.
+  const walk_stand &stand_options() const { return _stand; }
+  // A digest of its state (the policy's memory, the commands, the integral term, the clocks, the
+  // stand mode's), as g1_walk_policy::digest: what a snapshot of a world holding it can hash.
   std::uint64_t digest(std::uint64_t seed = 14695981039346656037ull) const;
 
 private:
   g1_walk_policy _policy;
   walk_limits _limits;
   walk_correction _correction;
+  walk_stand _stand;
   vec3 _target, _command, _fed, _bias, _filtered;
   bool _have_filtered = false;
   std::int64_t _periods = 0;
+  // The stand mode: the gait clock (periods the policy has run since it started), whether it
+  // stands, the quiet so far, how long it has stood, the legs' targets it eases from and the
+  // stance it holds, and the policy's last leg targets.
+  std::int64_t _gait = 0;
+  bool _standing = false;
+  double _quiet = 0.0, _stood = 0.0;
+  g1_legs _from{}, _hold{}, _legs{};
+  vec3 _last_v, _last_w; // the pelvis's velocity (heading frame) and spin a period ago
 };
 
 } // namespace physics

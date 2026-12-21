@@ -23,6 +23,7 @@
 #include <cvc/gl/LodGraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
 #include <vtkCamera.h>
+#include <vtkMatrix4x4.h>
 #include <vtkProp.h>
 #include <vtkRenderer.h>
 
@@ -236,10 +237,33 @@ int LodGraphicsNode::select(const cvc::lod::view_params &view) {
   const double dx = bb.maxx - bb.minx, dy = bb.maxy - bb.miny, dz = bb.maxz - bb.minz;
   const double radius = 0.5 * std::sqrt(dx * dx + dy * dy + dz * dz);
   const double dist = cvc::lod::bound_distance_m(centre, radius, view);
+  // The ladder's errors are in the mesh's own units and the distance is in the world's: a node
+  // its transforms scale (a fitted model, a globe drawn at its radius) has its errors scaled
+  // by the largest of its world axes' lengths, so it coarsens where its size on screen says.
+  const double *errors = m_worldError.data();
+  const double s = worldScale();
+  if (std::isfinite(s) && s > 0.0 && std::abs(s - 1.0) > 1e-9) {
+    m_scaledError.resize(m_worldError.size());
+    for (std::size_t k = 0; k < m_worldError.size(); ++k)
+      m_scaledError[k] = m_worldError[k] * s;
+    errors = m_scaledError.data();
+  }
   // m_current < 0 is "no history": the first choice is made without hysteresis.
-  m_current = cvc::lod::select_rung(dist, m_worldError.data(), n, m_current, view);
+  m_current = cvc::lod::select_rung(dist, errors, n, m_current, view);
   applyRungVisibility();
   return m_current;
+}
+
+double LodGraphicsNode::worldScale() const {
+  const vtkSmartPointer<vtkMatrix4x4> m = getWorldTransform();
+  if (!m)
+    return 1.0;
+  double s = 0.0;
+  for (int c = 0; c < 3; ++c) {
+    const double x = m->GetElement(0, c), y = m->GetElement(1, c), z = m->GetElement(2, c);
+    s = std::max(s, std::sqrt(x * x + y * y + z * z));
+  }
+  return s;
 }
 
 int LodGraphicsNode::setRung(int k) {

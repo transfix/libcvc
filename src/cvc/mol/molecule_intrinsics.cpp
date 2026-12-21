@@ -519,7 +519,7 @@ static void register_dock_intrinsics(const se::environment_ptr &env, se::intrins
                                      cvc::app &app) {
   cvc::app *const a = &app;
   se::intrinsics_context *const c = &ictx;
-  // (mol.dock-params [params]) -> the parameters, the complex type's preset weights applied.
+  // (mol.dock-params [params]) -> the parameters, the complex type's preset set over any given.
   se::builtins::register_fn(env, "mol.dock-params", [](std::span<const se::value_t> args) {
     if (args.size() > 1)
       throw se::dsl_error("TypeError", "mol.dock-params: takes params", "native");
@@ -531,7 +531,7 @@ static void register_dock_intrinsics(const se::environment_ptr &env, se::intrins
     mol::apply_complex_preset(p, p.complex);
     return params_to_dict(p);
   });
-  // (mol.dock-input params [files]) -> a dict: input (a cvc::mol::dock_input, which data-save
+  // (mol.dock-input [params [files]]) -> a dict: input (a cvc::mol::dock_input, which data-save
   // writes as a .inp), text (the file's text, for a service that writes it itself), params and
   // files.
   se::builtins::register_fn(env, "mol.dock-input", [](std::span<const se::value_t> args) {
@@ -615,7 +615,7 @@ static void register_dock_intrinsics(const se::environment_ptr &env, se::intrins
       out.push_back(pose_value(r->poses[static_cast<std::size_t>(i)]));
     return se::make_list(std::move(out));
   });
-  // (mol.dock-pose r RANK) -> the pose of that rank (1 the best), or nil.
+  // (mol.dock-pose r RANK) -> the pose whose rank (F2Dock's, not new_rank) is RANK, or nil.
   se::builtins::register_fn(env, "mol.dock-pose", [a, c](std::span<const se::value_t> args) {
     if (args.size() != 2)
       throw se::dsl_error("TypeError", "mol.dock-pose: takes a run's results and a rank", "native");

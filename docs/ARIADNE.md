@@ -1938,10 +1938,25 @@ The same producer, three ways:
   | `(raster-open (dict "id" "tint" "w" 256 "h" 256 "mirror" "fog.tint" "key_every" 30))` | opens it, or hands back the one already open under that token; the mirror path resolves as a bind does, through the document's holes |
   | `(raster-fill R (list x y w h) (list r g b a))` | paints a rectangle one colour (0–255) |
   | `(raster-grid R (list x y w h) values (dict "colormap" "turbo" "lo" 0 "hi" 1 "alpha" 160))` | paints `w × h` numbers through a colour map |
+  | `(raster-paint R picture (list x y) (dict "over" #t))` | paints a picture from its encoded bytes (below) with its top-left at x y; returns `{ok w h}`, its size |
   | `(raster-publish R)` | sends what was painted, as a frame; returns its number (0: nothing) |
   | `(raster-key R)` | sends a key frame now |
   | `(raster-close R)` | closes it |
 
+- **A picture's bytes.** `raster-paint` takes the bytes of a PNG or a JPEG, as a reply's `body`
+  brings them: `(http-get URL)` of a map server's picture, for one. The format comes from the
+  bytes' signature, not a name, so a URL with no picture's extension
+  (`.../wms.cgi?...&FORMAT=image/png`) is no different; only these two, as a sandboxed
+  document's pictures are. A picture is refused before it is decoded past 8192 pixels a side, 40
+  million in all or 64 MiB (`cvc::decode_image`), and a refused or corrupt one paints nothing:
+  the reply is `{ok #f error}`.
+  - Left out, x y is 0 0. A picture that runs past the raster's edge is clipped to it.
+  - Without `over` the picture's pixels replace the raster's, alpha and all. With `"over" #t` each
+    goes over the raster's by its alpha: an opaque one replaces it and a transparent one leaves
+    it, so two pictures painted in turn give the newer one's pixels where it has any, the older
+    one's elsewhere.
+  - It decodes on the thread that runs the verb, as the other raster verbs paint there: a large
+    picture takes a frame's time or more, once.
 - **In a sandboxed application's own process** (a shell's `processes: { own }`), the raster verbs
   run there, and the shell shows the raster at the same token, where a texture finds it as before.
   Its frames cross the pipe and the shell checks each one. Such a raster keeps nothing in state,
@@ -1993,6 +2008,94 @@ scene:
       source: { box: { size: [50, 30, 10] } }
       material: { color: [0.2, 0.8, 0.3], opacity: { bind: zone.alpha, default: 0.4 } }
 ```
+
+**Level of detail.** `lod: true` on a geometry node draws its mesh as a LOD ladder
+(`cvc::gl::LodGraphicsNode`): the mesh itself at once, then coarser rungs, built off the frame
+thread, that it switches to as the camera backs away. On screen the error a rung makes is kept
+under a couple of pixels (`cvc::lod`'s `balanced` preset; `aggressive` in a browser), so a far
+mesh draws a fraction of its triangles and a near one draws them all ([LOD_API.md](LOD_API.md)):
+
+```yaml
+scene:
+  nodes:
+    - node: globe
+      source: { file: earth/sphere.ply }
+      lod: true
+      material: { texture: earth/atlas.jpg, uv: { scale: [1, 0.5], offset: [0, 0.5] } }
+      shader: { fragment: [ { at: "//VTK::TCoord::Impl", code: "..." } ] }
+      clip: { planes: [ { normal: [0, 0, 1] } ] }
+```
+
+- **What every rung wears.** Each rung is styled as the node's own mesh would be: its material,
+  its texture through the UVs the ladder keeps (the decimation opens no seams and moves no UV off
+  its point), its `uv:` block, its `shader:` splices or preset, its opacity (bound or not) and
+  `opaque:`, and its `casts_shadow`. The texture is read once; the rungs share one GPU copy of
+  it. The node's `clip:` clips every rung. Its id, transform, `visible:`, `tags:` and `label:`
+  are the ladder's.
+- **What can be one.** A mesh file, a URI or an `assets:` entry. `lod: true` on a primitive, a
+  heightfield, a node with a live texture stream (`texture: { stream }`), a `body:`, a `model:`
+  or `children:` warns and draws it whole, as does one of fewer than 64 triangles.
+- **Where it switches.** By the node's distance from the camera of the view that draws it: the
+  main view, a `scenes:` entry's viewport or a mounted document's. The ladder's errors are
+  scaled by the node's world scale, so a node its transform enlarges stays fine further out.
+  Each ladder says what it draws in its node's keys: `lod.rung` (0 is the full mesh) and
+  `lod.rungs` (`graphics.root.children.globe.lod.rung`).
+- **Who does it.** `arigl` in a window, `arigl --terminal` and the browser build ladder only the
+  nodes that say `lod: true`; `CVC_ARIGL_LOD=0` draws them whole. A relay room (`room_view`)
+  ladders every mesh of 4096 triangles or more that does not say `lod: false`. `ari` draws no
+  scene. LOD is a render proxy: physics, navigation and picking see the full mesh.
+- **Ladders of subtrees.** `lod: { rungs: [...] }` on a `group` (or a geometry node with no
+  source of its own) makes it a ladder whose rungs are groups of nodes, finest first: a quadtree,
+  where a tile's finer rung is its four quarters, each of which may be a ladder too.
+
+  ```yaml
+  - node: tile
+    type: group
+    lod:
+      bounds: [-1, -1, -1, 1, 1, 1]   # optional: its extent in its own frame, for the distance
+      rungs:
+        - error_m: 0                  # near: its quarters, made the first time they are wanted
+          nodes:
+            - { node: q0, use: quarter, transform: { position: [-0.5, -0.5, 0] } }
+            - ...
+        - error_m: 900                # further: the tile itself, at a quarter of the detail
+          nodes:
+            - { node: whole, source: { file: tile.ply }, material: { texture: tile.jpg } }
+        - error_m: 40000              # past this: nothing (the coarser globe under it shows)
+  ```
+
+  - One rung's nodes are drawn at a time, chosen as a mesh's rung is: by `error_m` (the rung's
+    world error in the node's units, scaled by its world scale) against its distance. The distance
+    is from the eye to its `bounds:` box (else to what it draws) in its own frame, so a tile turned
+    with a globe is as near as its own patch, not as its turned box's corners.
+  - A ladder that cannot be seen (hidden by its own `visible:` or an ancestor's, or inside a rung
+    that is put away) is not chosen for: it keeps its rung, and makes and fetches nothing.
+  - The coarsest rung with nodes is made at realize and drawn until a view chooses; a host that
+    does not choose draws it always. A finer rung's nodes are made, their meshes and textures
+    read, the first time it is chosen: a frame's work, as a `repeat:` copy made later.
+  - A rung that is not drawn has its nodes put away, not destroyed. They keep their own
+    `visible:`, transforms and state, and come back as they were. A rung with no `nodes:` draws
+    nothing.
+  - The node's `children:` belong to no rung and are always drawn. Its `transform:`, `visible:`
+    and `clip:` are the ladder's. A rung's nodes have no `body:` or `world:` (the loader drops
+    them, with a warning).
+  - Its `lod.rung` and `lod.rungs` keys say what it draws, as a mesh's do.
+- **Files in packages.** A node's `source: { file }` or `material: { texture }` may be
+  `cvcpkg://ORG/NAME[@VERSION]/PATH`: the file at PATH in a cvcpkg data package's archive
+  (`share/...`), so a ladder's finer tiers can ship as packages and come only when wanted.
+  - The package is fetched as a `data:` entry's is (§5.17): from the registry, its size and
+    sha256 checked, its archive cached by that hash. The file is written once under the data
+    cache, by that hash, for the renderer to open. Its other files come from the same fetch.
+  - A rung waits for its packages: the rung it is replacing draws until they are in, and no frame
+    waits for a fetch. A package that fails (the registry has no such build, a bad sum) stays failed
+    for the run, fetched once, not every frame. Its rung is not drawn, with one warning. The ladder
+    draws the finest coarser rung that is made or whose packages are in. Elsewhere, at realize, a native host waits for the package as it waits for
+    an `https://` file. A browser cannot wait in a frame, so a node there whose package is still
+    being fetched is drawn without it, with a warning. Put such files in a rung.
+  - It needs the host's network for the registry (`--net-allow https://cvcpkg.org`), and the
+    document lists `net` in `requires:`. A PATH that climbs out of the archive is refused.
+- **Not yet:** coarser rungs of the texture itself (mip levels are the GPU's), and letting go of
+  rungs not drawn for a while.
 
 **Physically based materials.** `material: { pbr: ... }` shades a geometry node physically, with
 VTK's PBR, in place of the Phong keys. The scene's `environment:` is the light that reaches it
@@ -4154,22 +4257,24 @@ scene:
   (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
   what `mol.f2d` takes. The docking intrinsics
   ([`dock.h`](../inc/cvc/mol/dock.h), [`dock_io.h`](../inc/cvc/mol/dock_io.h)) go with them:
-  `(mol.dock-params [params])` `dock_params` as a dict with the complex type's preset weights
-  applied; `(mol.dock-input [params [files]])` a run's input, a dict of `input` (a `dock_input`,
-  which `data-save` writes as a `.inp`), `text` (the file's text, for a service that writes it
-  itself), `params` and `files` (`receptor_f2d`, `ligand_f2d`, `receptor_pqr`, `ligand_pqr`,
-  `receptor_quad`, `ligand_quad`, `rmsd_atoms`, `rotations_file`, `grid_file`, `output`, `extra`);
+  `(mol.dock-params [params])` `dock_params` as a dict with the `complex` type's preset applied: its
+  seven keys (`peaks_per_rotation` and six weights) take the preset's values, replacing any given;
+  `(mol.dock-input [params [files]])` a run's input, a dict of `input` (a `dock_input`, which
+  `data-save` writes as a `.inp`), `text` (the file's text, for a service that writes it itself),
+  `params` and `files` (`receptor_f2d`, `ligand_f2d`, `receptor_pqr`, `ligand_pqr`, `receptor_quad`,
+  `ligand_quad`, `rmsd_atoms`, `rotations_file`, `grid_file`, `output`, `extra`);
   `(mol.dock-read TEXT)` and `(mol.dock-read-input TEXT)` the same from a file's text, which a
   document may already hold (`as: text`); `(mol.dock-results r)` the run's `count`, `reranked`,
-  `statistics` and `poses`; `(mol.dock-poses r [start [n]])` its poses, best first, a dict each
-  (`rank`, `score` and the score's parts, `clashes`, `conformation`, `rmsd`, `transform`, twelve
-  numbers row by row, and a reranked table's `new_rank`, `new_score`, `del_gpol`,
-  `area_proportion`; a column the file did not carry is nil), `start` and `n` paging the table;
-  `(mol.dock-pose r RANK)` one pose, 1 the best; `(mol.apply-pose m POSE)` the ligand under it
-  (`molecule`, `atoms`); `(mol.pose-rmsd a b)` two molecules' RMSD, atom by atom. `r` is a
-  `dock_results` — a data object or the state path of one (`data.run.poses`). All but `mol.info`,
-  `mol.f2d` and the docking intrinsics are jobs with
-  the `-async` and `-start` forms. `m` is a data object or the state path of one:
+  `statistics` and `poses`; `(mol.dock-poses r [start [n]])` its poses, best first (by `new_rank` in
+  a reranked table), a dict each (`rank`, `score` and the score's parts, `clashes`, `conformation`,
+  `rmsd`, `transform`, twelve numbers row by row, and a reranked table's `new_rank`, `new_score`,
+  `del_gpol`, `area_proportion`; a column the file did not carry is nil), `start` and `n` paging the
+  table; `(mol.dock-pose r RANK)` the pose whose `rank` is RANK, or nil: F2Dock's rank, not
+  `new_rank`, so in a reranked table rank 1 need not be the best; `(mol.apply-pose m POSE)` the
+  ligand under it (`molecule`, `atoms`); `(mol.pose-rmsd a b)` two molecules' RMSD, atom by atom.
+  `r` is a `dock_results` — a data object or the state path of one (`data.run.poses`). All but
+  `mol.info`, `mol.f2d` and the docking intrinsics are jobs with the `-async` and `-start` forms.
+  `m` is a data object or the state path of one:
   `data.grl.molecule`, or a molecule node's `molecule`. `(mol.hls m [params])`, installed with
   `hls.surface` ([`hls_surface_intrinsics.h`](../inc/cvc/volume/hls_surface_intrinsics.h)), is
   TexMol's HLS molecular surface (its T2; `cvc::hls_surface`, the HLevelSet port): a dict of
@@ -8273,7 +8378,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
-| `call_incoming`, `call_window`, `call_tile` | a call's windows (`call.ari`, ARIADNE_CALLS.md §5). The incoming-call dialog (the app writes `ID.from`, `guest`, `video`, `group`, `warn` and `ID.open`; Accept with audio or video, or Decline, writes `ID.choice`; `(call-incoming-step ID)` rings through the mixer meanwhile). The call window: a tile per member, 1 to 8, named from their verified call tokens, Mute, Camera, Hang up and the safety code on demand. `(call-join ID URL TOKEN OPTS)` with OPTS `{media, keys, issuer}`, `(call-step ID)` from `on_tick`, `(call-leave ID)`; `ID.state` is `connecting`, `live` or `ended`, with `ID.reason`. A host without audio (`(has? "audio.out")` false) joins without sending media and shows who is in the call, who talks and the code. No signalling: the app rings and accepts, the component only joins |
+| `call_incoming`, `call_window`, `call_tile` | a call's windows (`call.ari`, ARIADNE_CALLS.md §5). The incoming-call dialog (the app writes `ID.from`, `guest`, `video`, `group`, `warn` and `ID.open`; Accept with audio or video, or Decline, writes `ID.choice`; `(call-incoming-step ID)` rings through the mixer meanwhile). The call window: a tile per member, 1 to 8, named from their verified call tokens, Mute, Camera, Hang up and the safety code on demand. `(call-join ID URL TOKEN OPTS)` with OPTS `{media, keys, issuer}`, `(call-step ID)` from `on_tick`, `(call-leave ID)`; `ID.state` is `connecting`, `live` or `ended`, with `ID.reason`. Each window shows `ID.title` when the app writes one ("Call with Ada"), else its `title` arg. A host without audio (`(has? "audio.out")` false) joins without sending media and shows who is in the call, who talks and the code. No signalling: the app rings and accepts, the component only joins |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
 | `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
 | `dock_results` (`mol/`) | no node: a docking run's poses (F2Dock's pose table, T4). The table is the app's data (`data.{data}.poses`, a `.out` decoded `as: dock_results`): the window reads it through `mol.dock-poses`, a page of rows at a time (rank, score, shape, elec, hydrophobicity, vdw, clashes, RMSD, conformation) with the run's statistics under `{job}.stats.*`, and holds no copy. Show, or a double-click on a row, puts the ligand (`data.{ligand}.molecule`) under that pose (`mol.apply-pose`) in the dataset `result` as its output `molecule`, where a scene's molecule node draws it beside the receptor; it also writes `{job}.shown.*`, which an app with slots of its own follows. Args `job` (default `dock_results`), `data` (`poses`), `ligand` (`ligand`), `result` (`pose`, `""` for none), `title` and `id`. Call `(dock-results-step JOB DATA)` from `on_tick:` so a table loaded later is picked up. `dock_test` and `molecule_intrinsics_test` cover what it reads |
@@ -8822,20 +8927,25 @@ processes.max    the most such processes at once (16); past it, a document is re
   parsed in its process. The shell fetches each file as before, sends its bytes, and draws what
   comes back once it has checked it; what it holds of them counts toward the application's memory.
   A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
-  in the shell's process instead: one that cannot be parsed there is not drawn, and
-  says why. A mesh's texture coordinates come back with it. (`ARIADNE_SHELL_SH17.md` 5.5,
-  SH17d-6a.)
+  in the shell's process instead: one that cannot be parsed there, or whose result the shell
+  refuses, is not used, and the shell says why. Its node is not drawn, but a texture's node is:
+  it is drawn without the texture. A mesh's texture coordinates come back with it.
+  (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)
 - **Its clips and DEMs** (SH17d-6d). The model a clip track poses (its clips, skins and morph
   targets) is read in its process too, and checked whole before the shell decodes it: every index
-  in range, its nodes one tree, what it draws within the caps. A `dem` heightfield's `.npy` is
-  read there and only its samples come back; the shell builds the ground from them. Another
-  generator's `file:` is not read, and says so. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6d.)
+  in range, its nodes one tree, what it draws within the caps. A model that does not come back,
+  or fails the check, is not used: the clip track does not pose its node, and says why. A `dem`
+  heightfield's `.npy` is read there and only its samples come back; the shell builds the ground
+  from them. Another generator's `file:` is not read, and says so. (`ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-6d.)
 - **Its procedural nodes** (SH17d-6b). What the shell computes for a scene's procedural nodes has
   caps: a `forest_trees`' 500 trees of at most 5 levels and 4 branches, a `nav_swarm`'s 5000
   agents on a grid of at most 256, a `generated_world`'s 5000 trees, 2000 rocks, 1000 buildings and
   7 generations, a `cloud_sky`'s 8 variants and 32 layers, an `entity_layer`'s 256, a `ribbon`'s
   million points, an SDF's 256 a side, and 1024 bodies a scene. A node past one, as written, is not
-  built and says why; a live key past one is read at it. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
+  built and says why. A live key a program writes later is read at its cap only for `forest.*`
+  (`count`, `levels`, `branches`), `swarm.agents` and `world.*` (`trees`, `rocks`, `buildings`,
+  `tree_gen`). (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
 - **mesh_lab's and fe_lab's files** (SH17d-6c). The meshes and volumes their `source.*` keys name,
   even ones a program writes later, are parsed in its process too; a molecule file's surface is
   made there, and only its mesh comes back. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6c.)
@@ -8845,9 +8955,11 @@ processes.max    the most such processes at once (16); past it, a document is re
 - **Its generated worlds** (SH17d-6f). A `generated_world` node's `terrain_file` (the `dem`
   generator's `.npy`) and `building_library` are parsed in its process too, and a world dataset's
   (`data: { generate: generated_world }`); the world is built in the shell from what comes back.
-  Another generator's `terrain_file` is refused. A library where every host looks
-  (`$CVC_NAV_BUNDLE`) is the host's own, read in the shell. (`ARIADNE_SHELL_SH17.md` 5.5,
-  SH17d-6f.)
+  Another generator's `terrain_file` is refused. A node whose `terrain_file` does not come back
+  makes its first world from the default terrain and city, and its `world.status` says why; one
+  whose `building_library` does not come back warns, and looks for a library as it does when none
+  is named. A library where every host looks (`$CVC_NAV_BUNDLE`) is the host's own, read in the
+  shell. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6f.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
@@ -8869,12 +8981,16 @@ processes.max    the most such processes at once (16); past it, a document is re
   token that opens no file, socket or other process, a job that holds one process and no
   clipboard, and no code made at run time; an application whose process plays media
   (`ari-sandbox-media`) keeps the badge there until that process can also run without win32k's
-  system calls. It checks that before the application's first byte reaches the process, so
-  entries there have no badge; a process that fails the check stops the
+  system calls. On Linux (x86-64 and aarch64) a seccomp filter lets it read and write what it was
+  given, allocate memory it cannot run, make threads and signal itself, and nothing more; it
+  starts in namespaces of its own with an empty root where the kernel makes them, and otherwise
+  Landlock refuses it every file. The shell checks that before the application's first byte
+  reaches the process, so entries there have no badge; a process that fails the check stops the
   application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
   application's memory cap beyond what it used as it started; past that it stops, *killed: out of
-  memory (past its N MiB)*. Elsewhere no platform confines the process yet, so every entry with a
-  process of its own says so: from its first process, from each one it gets when opened again,
+  memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
+  Linux. Elsewhere no platform confines the process yet, so every entry with a process of its own
+  says so: from its first process, from each one it gets when opened again,
   and, for one moved out, from its move. `own` stays off by default until then.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
@@ -10329,11 +10445,13 @@ on_tick: |
         max_speed: 4.0             # the veto: the fastest an intent may ask for (m/s)
         allow_vertical: false
         energy: { enabled: true, force_max: 840, power_max: 1200, power_rest: 300,
-                  reserve_max: 30000, transport_cost: 0.2, empty: rest, recover_fraction: 0.25 }
+                  reserve_max: 30000, transport_cost: 0.2, run_cost: 0.4, empty: rest,
+                  recover_fraction: 0.25 }
     controllers:                   # walker@2: walker@1 on land, wading and swimming in water
-      walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, wade_depth: 0.3,
-                  swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0, swim_sprint: 1.8,
-                  swim_force: 300, dive_speed: 0.8, climb_height: 0.6, swim_cost: 0.8 } }
+      walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, run_speed: 4.0,
+                  wade_depth: 0.3, swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0,
+                  swim_sprint: 1.8, swim_force: 300, dive_speed: 0.8, climb_height: 0.6,
+                  swim_cost: 0.8 } }
   ```
 
   - **Each key left out keeps the default**, which is the block above. Archetypes, when given,
@@ -10811,6 +10929,11 @@ assert alice.get("cyprov.public.status") == "up"     # what the relay would send
   - The room's own tree (`conf`), where each participant's own subtree is, and the chat's rate limit
     and pages.
   - Byte streams, and so the `stream_admit` and `stream_closed` hooks (§9.8.8).
+- **The server document** (§9.8.12). `ServerHarness(document="server.ari")` runs it as the relay
+  does (`pycvc.ServerDocumentRuntime`: its `init:`, its programs, its world in a holon), and
+  `publish` defaults to its `server: publish:`. `host.entities` reaches its world, and
+  `harness.step_world(n)` runs that world exactly `n` quanta, then one step of the document, and
+  returns the world clock's tick. The world's entities are not sent to the harness's clients.
 
 #### 9.8.7 Another chat system in the room: bridged users
 
@@ -10921,9 +11044,9 @@ def closed(stream_id, from_pid, to_pid, nbytes, code):
 - **`stream_closed`** hears each stream the relay carried as it ends:
   - `stream_id`: its handle, `rs:` and its id in hex, as both ends name it;
   - `nbytes`: the bytes the relay passed on to the receiver, encrypted and so a little more than
-    the plaintext. When a stream ends any way but the opener's `done`, what was still queued for
-    the receiver is dropped and not counted. After a `done` the queued bytes follow the close and
-    are counted;
+    the plaintext. When the opener closes the stream, with any code, what was still queued for the
+    receiver follows the close and is counted. When it ends any other way (the receiver's close,
+    the relay's, or a connection gone), the queued bytes are dropped and not counted;
   - `code`: `done`, `refused` (the receiver's, or no first credit in 30 s), `flow`, `gone`,
     `limit` or `error`.
   - An open that was refused, or that its opener took back while it waited, is not a stream.
@@ -11112,6 +11235,40 @@ it, by naming the link (ARIADNE_CALLS.md §3.2). H is a handle its `relay-open` 
   distance fade (a link's members play at their volume).
 
 ---
+
+#### 9.8.12 The server document's world: `host.entities`
+
+A server document with a `world: vehicles:` block (§14) has its world run by the relay. The relay's
+holon steps it on the relay's thread, at the room's clock, and sends its entities to every client.
+arisrvx's program reaches that world through `host.entities`, a `pycvc.WorldEntities`, the same
+object a drawn host's `pycvc.ari.Host.entities` is:
+
+```python
+from pycvc.ariadne import Host
+
+host = Host()
+
+async def convoy():
+    ents = host.entities
+    i = ents.spawn("humvee", name="ALPHA 1", controller="nav@1", team=1, at=(-300.0, 0.0, 0.0))
+    ents.set_goal(i, 400.0, 0.0)
+    ents.set_intent(i, force=(0.0, 1.5))     # a push (m/s^2, world frame) the navigator adds
+    for d in ents.list():                    # each entity's pose, speed, goal, body, ...
+        ...
+```
+
+- **Holding the world.** Each call holds the world between two of the relay's steps. Arisrv holds
+  it while its holon steps the world, while the document's step runs, and while it reads the world
+  to send its entities. A vehicle spawned or pushed here is the room's at the next step, and a
+  `list()` is one step's.
+- **From any thread.** Calls work from `host.loop` and from a worker thread (`asyncio.to_thread`).
+- **No server document.** Without `--doc`, `host.entities` raises a RuntimeError. With a document
+  that runs no world with vehicles, `available()` is False.
+- **Waiting functions.** The document's step holds the world while it runs. A Python function the
+  document calls and waits for, rather than parks on, must not reach `host.entities`: the call
+  would wait for that step, and the step for it.
+- **Testing.** Under plain `python`, `ServerHarness(document=)` runs the document and its world
+  (§9.8.6).
 
 ## 10. Async and networking
 
@@ -12427,7 +12584,10 @@ commands exit with that code. The first request's code stands, a later `(quit)` 
 it, and the program that called it keeps running to its end. A code that is not an integer is a
 `TypeError`, and one outside 0..255 a `ValueError`; neither closes anything. A menu item's
 `on: quit` is the same request with code 0. `(quit 3)` in `init:` makes `ari check` exit 3,
-since `check` runs `init:`. `snapshot` stops at the frame in which the document quit.
+since `check` runs `init:`. An `init:` that fails (an uncaught error, or a cap it ran into)
+makes `ari check` and `arigl check` exit 1, or with its `(quit code)` if it quit with one first,
+and say `its init: failed` after the error, as `arisrvx check --doc` does: the document does not
+start as written. `snapshot` stops at the frame in which the document quit.
 
 **`(assert cond [message [data]])`.** A state_exec builtin, in every lane that has the builtins
 (not the read lane's reduced environment). It returns nil when `cond` is truthy and otherwise
@@ -12618,7 +12778,9 @@ loaded them from. A shard has three layers:
 - `dsl`: what the state_exec code ran, where it is written: each code form (`hits`), each arm a
   decision took (`branch`, counters `0`, `1`, ...: `if`'s then and else, `and`/`or`'s deciding
   operand, `while`/`for`/`try`/`with-lock`'s), and each function called (`function`, `calls`, at
-  its `defun` or `lambda`). It counts every lane: the app's exec scheduler, each document's group
+  its `defun` or `lambda`). `<-`, `<<-` and `ref` (and `@path`, at its `@`) are forms like any
+  other; a place under `<-` (`(nth ...)`, `(get-attr ...)`, `(ref ...)`) is never run as itself,
+  so it is no form, but its operands are. It counts every lane: the app's exec scheduler, each document's group
   with its action and spawn groups, `init:`, and the predicates' read lane. A program the runtime
   joins of several texts (its scope's `functions:` ahead of it, a resident's body inside its loop)
   is credited text by text, each where it is written; a form it built itself is anonymous (the

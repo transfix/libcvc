@@ -1542,7 +1542,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 
   | Scheme | Actions (default keys) | Gamepad |
   |---|---|---|
-  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, jump A, mouse look on/off the right stick pressed, get in X (held) |
+  | walk | forward W/Up, backward S/Down, strafe left A/Left, strafe right D/Right, run Left Shift (held), jump Space, mouse look on/off V, get in E (held 0.4 s) | walk on the left stick (as fast as it is pushed), look around on the right, run LB (held), jump A, mouse look on/off the right stick pressed, get in X (held) |
   | car | throttle W/Up, reverse S/Down, brake Space, steer left A/Left, steer right D/Right (each ramps to the lock over 0.25 s), get out E (held) | steer on the left stick, throttle RT, brake LT, reverse LB, look around on the right stick, get out X (held) |
   | boat | the car's, with no brake | the car's, with reverse on LT |
 
@@ -2658,6 +2658,25 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
     changes to 0.01 replays tick for tick, seeks back across the change, and diverges with the
     scale taken out. `test_pycvc_gl_nav_lab`: the trained arm at `--scale` 1/300 drives otherwise
     and its log says 1/300; `--scale 0` is refused.
+- **As built (for grl-snam-dbg's port: arisrvx's world from Python, 2026-12-19).** The ports row's
+  last item puts grl-snam-dbg's convoy in arisrvx's own holon through `WorldEntities`. arisrv
+  already ran a server document's vehicles (its holon steps the document's world, `attach_world`)
+  and sent them to clients, but arisrvx's program had no way to reach them. Now it does:
+  - **`host.entities`** on pycvc.ariadne's Host (ARIADNE.md §9.8.12) is a `WorldEntities` over the
+    server document's runtime (`_arihost.runtime()`).
+  - **The world's hold.** `world_worker::make_hold` is the lock a frame_lock takes, with no worker
+    behind it. arisrv makes one with the server document, gives it to the document's runtime
+    (`AppRuntime::set_world_hold`, which `lock_world()` and each drain take), and holds it while
+    its holon steps the world (`server_pump`), while the document's load attaches it, and while
+    the room step reads it (the entity relay, `publish_world_on`, the wake relay). Each
+    `WorldEntities` call from the script thread lands between two steps.
+  - **Testing.** `ServerHarness(document=)` runs the document in-process
+    (`pycvc.ServerDocumentRuntime`, the relay's `ServerDocument`, its world in a frame holon), and
+    `step_world(n)` runs it exactly `n` quanta.
+  - **Tests.** `test_pycvc_ariadne_harness_world` covers four things: a client's call spawns a
+    vehicle and nav@1 drives it; a force intent pushes it off its line; a second thread lists the
+    entities while the world steps; and `host.entities` is refused with no document. ctest
+    `arisrvx_entities` does the same in a real arisrvx, the relay's holon driving the vehicle.
 
 **Open:**
 
@@ -2801,14 +2820,27 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - The robot then takes the 2 ms MuJoCo steps the holon's time has reached: floor(k dt / 2 ms)
     after k drives, 25 every 6 ticks at 120 Hz, by `g1_walker::advance`. So the policy keeps its
     trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
-  - The reserve is not spent. A robot that falls stands up again where it fell, since the policy
-    cannot get up. A teleport or respawn (`place`) stands the robot afresh.
+  - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
+    MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
+    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
+    0.8 m/s. It is shown, not charged: the reserve is not spent unless the controller's `charge`
+    param is set. Then the reserve pays the draw, and a robot whose reserve runs out stands.
+    Whether a robot should draw on the room's shared budget or on a battery of its own is open.
+  - With nothing asked, it stands still: the stand mode (`walk_stand`, docs/MUJOCO.md) stops the
+    policy, which would otherwise march in place.
+  - The run key asks its `run_speed`, its `max_vx` when left out (1 m/s). Its policy tracks
+    forward speeds up to 1 m/s, so that is its fastest walk, not a run. What it draws while asked
+    to run is its run line (`avatar_ledger::ran`), as a person's run is.
+  - A robot that falls stands up again where it fell, since the policy cannot get up. A teleport
+    or respawn (`place`) stands the robot afresh.
 - **Where it runs** (`holon_config`).
   - A server holon, and so a host's local holon (OW7e's worker holon is a server-role holon),
     runs it for each avatar whose person's controller is humanoid@1: the room's person's, or a
     participant's own pick (below).
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
-    with the walker's box.
+    with the walker's box. That box books no energy (`avatar_kind::robot_stand_in`). The relay
+    publishes the robot's draw every half second (`participants.<pid>.energy.robot`), and the
+    Avatar window's Robot section shows it.
   - A client that predicts with it logs its robot's whole state (`avatar_world::save_humanoid`:
     the walker's snapshot and its drives) after each predicted step. A reconcile then takes the
     server's root without starting the stride over: the robot goes back as it was predicted at the
