@@ -112,7 +112,7 @@ world:
     policy:
       max_speed: 6
       allow_vertical: yes
-      energy: { reserve_max: 5000, empty: stop }
+      energy: { reserve_max: 5000, empty: stop, run_cost: 0.5 }
   controllers:
     stroll@1: { kernel: walker, params: { walk_speed: 1.2 } }
 )",
@@ -139,8 +139,33 @@ world:
   EXPECT_TRUE(r.policy.allow_vertical);
   EXPECT_EQ(r.policy.energy.reserve_max, 5000.0);
   EXPECT_EQ(r.policy.energy.empty, ca::avatar_energy_policy::when_empty::stop);
+  EXPECT_EQ(r.policy.energy.run_cost, 0.5);
   EXPECT_EQ(r.policy.energy.force_max, ca::avatar_energy_policy{}.force_max)
       << "an energy key left out keeps the default";
+  EXPECT_EQ(ca::controller_run_speed(r.controller()), 4.0) << "a walker's run, left out";
+}
+
+// What a controller's keys ask: walking its walk_speed, running (the run key held) its run_speed;
+// left out, a walker runs at 4 m/s and humanoid@1 at its max_vx, the fastest the G1's policy
+// tracks.
+TEST(WorldRulesTest, ARunAsksTheControllersRunSpeed) {
+  const ca::world_rules d = ca::default_world_rules();
+  EXPECT_EQ(d.controller().id, "walker@2");
+  EXPECT_EQ(ca::controller_walk_speed(d.controller()), 2.0);
+  EXPECT_EQ(ca::controller_run_speed(d.controller()), 4.0);
+  EXPECT_EQ(d.policy.energy.run_cost, 0.4) << "a running human's 1 kcal/kg/km";
+  ca::avatar_controller w1{"walker@1", "walker", 1, {{"walk_speed", 1.5}}};
+  EXPECT_EQ(ca::controller_walk_speed(w1), 1.5);
+  EXPECT_EQ(ca::controller_run_speed(w1), 4.0) << "left out: a walker's";
+  w1.params["run_speed"] = 3.0;
+  EXPECT_EQ(ca::controller_run_speed(w1), 3.0);
+  const ca::avatar_controller g1{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 0.9}, {"walk_speed", 0.7}}};
+  EXPECT_EQ(ca::controller_walk_speed(g1), 0.7);
+  EXPECT_EQ(ca::controller_run_speed(g1), 0.9) << "its max_vx: a fast walk, not a run";
+  const ca::avatar_controller bare{"humanoid@1", "humanoid", 1, {}};
+  EXPECT_EQ(ca::controller_run_speed(bare), 1.0) << "max_vx's default";
+  EXPECT_EQ(ca::controller_walk_speed(bare), 2.0) << "as a client always asked (cut to max_vx)";
 }
 
 // Avatar spawns (ARISRV_SCENES SC1): a spawn point may be tagged `avatar` or an avatar
@@ -209,6 +234,10 @@ world:
        "walker@2's wade_depth must be below its swim_depth"},
       {"world: { controllers: { walker@2: { params: { swim_force: -1 } } } }",
        "walker@2's knobs must be >= 0"},
+      {"world: { controllers: { walker@2: { params: { run_speed: -1 } } } }",
+       "walk_speed and run_speed must be >= 0"},
+      {"world: { avatars: { policy: { energy: { run_cost: -0.1 } } } }",
+       "run_cost must be zero or more"},
       {"world: { avatars: { archetypes: { a: { body: { mass: -1 } } } } }",
        "body mass, width, height and density must be positive"},
       {"world: { avatars: { archetypes: { a: { body: { density: 0 } } } } }",
@@ -333,6 +362,7 @@ TEST(RoomRulesTest, EachSectionRoundTrips) {
   r.policy.energy.enabled = false;
   r.policy.energy.empty = ca::avatar_energy_policy::when_empty::stop;
   r.policy.energy.transport_cost = 0.125;
+  r.policy.energy.run_cost = 0.375;
 
   ca::world_rules none;
   EXPECT_FALSE(rc::read_room_physics(app, "r", none.physics)) << "none written yet";
@@ -447,6 +477,105 @@ world:
 )",
            why);
   EXPECT_NE(why.find("is a vehicle: skin: is a person's"), std::string::npos) << why;
+}
+
+// People the world starts with (world: avatars: start:; ARIADNE_WORLDS.md section 18.4, OW3): a
+// person whose driver is a navigator. The relay runs them; they are not one of the room's rules
+// sections.
+TEST(WorldRulesTest, AvatarsStartDeclaresNavigatedPeople) {
+  if (!ca::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  std::string why;
+  std::vector<std::string> warnings;
+  const ca::world_rules r = rules_of(R"(
+world:
+  avatars:
+    archetypes:
+      person: { body: { mass: 70 } }
+      guard: { body: { mass: 90, height: 1.9 } }
+    start:
+      - { count: 6, team: 1 }
+      - { name: sentry, archetype: guard, at: [10, 4], heading: 90, route: [[10, 4], [40, 4]],
+          loop: true, speed: 1.2, color: [1, 0, 0], reach: 0.5, seed: 9, policy: builtin }
+      - { name: waiter, at: [0, 0], driver: none, goal: [3, 3], hat: red }
+)",
+                                     why, &warnings);
+  ASSERT_EQ(why, "");
+  ASSERT_EQ(r.person_starts.size(), 3u);
+  const ca::person_start &a = r.person_starts[0];
+  EXPECT_EQ(a.count, 6);
+  EXPECT_EQ(a.team, 1);
+  EXPECT_EQ(a.archetype, "") << "the first person";
+  EXPECT_EQ(a.driver, "nav@1") << "a navigator by default";
+  EXPECT_EQ(a.speed, 1.4) << "a walk";
+  EXPECT_EQ(a.reach, 1.0);
+  EXPECT_FALSE(a.placed);
+  EXPECT_FALSE(a.has_goal);
+  EXPECT_TRUE(a.route.empty()) << "neither: it wanders";
+  EXPECT_FALSE(a.has_color);
+  const ca::person_start &b = r.person_starts[1];
+  EXPECT_EQ(b.name, "sentry");
+  EXPECT_EQ(b.archetype, "guard");
+  EXPECT_TRUE(b.placed);
+  EXPECT_EQ(b.x, 10.0);
+  EXPECT_EQ(b.y, 4.0);
+  EXPECT_TRUE(b.has_heading);
+  EXPECT_EQ(b.heading, 90.0);
+  ASSERT_EQ(b.route.size(), 2u);
+  EXPECT_EQ(b.route[1][0], 40.0);
+  EXPECT_TRUE(b.loop);
+  EXPECT_EQ(b.speed, 1.2);
+  EXPECT_TRUE(b.has_color);
+  EXPECT_EQ(b.color[0], 1.0);
+  EXPECT_EQ(b.reach, 0.5);
+  EXPECT_EQ(b.seed, 9u);
+  EXPECT_EQ(b.policy, "builtin");
+  const ca::person_start &c = r.person_starts[2];
+  EXPECT_EQ(c.driver, "none");
+  EXPECT_TRUE(c.has_goal);
+  EXPECT_EQ(c.gx, 3.0);
+  EXPECT_TRUE(any_warning(warnings, "unknown key 'hat'")) << "a key it does not know warns";
+
+  // Not a room rules section: the room's rules carry none of them.
+  cvc::app app;
+  rc::write_room_rules(app, "r", r, 1);
+  EXPECT_TRUE(rc::read_room_rules(app, "r").person_starts.empty());
+
+  // What cannot run is an error.
+  const auto error_of = [&](const std::string &start) {
+    std::string e;
+    rules_of(R"(world:
+  vehicles:
+    archetypes:
+      rover: { plant: kinematic, vehicle: roboracer }
+  avatars:
+    archetypes:
+      person: {}
+      kart: { vehicle: rover }
+    start:
+      - )" + start +
+                 "\n",
+             e);
+    return e;
+  };
+  EXPECT_EQ(error_of("{ count: 2 }"), "");
+  EXPECT_NE(error_of("{ archetype: kart }").find("which is a vehicle; a person walks"),
+            std::string::npos);
+  EXPECT_NE(error_of("{ archetype: dragon }").find("which archetypes: does not define"),
+            std::string::npos);
+  EXPECT_NE(error_of("{ count: 0 }").find("count: expects a whole number from 1 to 256"),
+            std::string::npos);
+  EXPECT_NE(error_of("{ count: 300 }").find("count: expects a whole number from 1 to 256"),
+            std::string::npos);
+  EXPECT_NE(error_of("{ goal: [1, 2], route: [[0, 0]] }").find("a goal: and a route:"),
+            std::string::npos);
+  EXPECT_NE(error_of("{ driver: nav@2 }").find("driver: 'nav@2' is not one (nav@1, none)"),
+            std::string::npos);
+  EXPECT_NE(error_of("{ speed: 0 }").find("speed: must be above 0"), std::string::npos);
+  EXPECT_NE(error_of("{ speed: 9 }").find("at most the policy's max_speed"), std::string::npos)
+      << "the veto would cap it anyway";
+  EXPECT_NE(error_of("{ color: [2, 0, 0] }").find("color: expects [r, g, b]"), std::string::npos);
+  EXPECT_NE(error_of("{ route: [] }").find("route: expects a list of points"), std::string::npos);
 }
 
 // A list is read by its count, so a shorter version leaves nothing of the longer one behind.

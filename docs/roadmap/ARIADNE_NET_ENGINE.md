@@ -2,9 +2,10 @@
 
 Status: N1 (the C++ engine) is built: `inc/cvc/net/net_engine.h`, `src/cvc/net/net_engine.cpp`,
 `net_engine_test`. N2 (pycvc and arisrvx) is built: `bindings/pycvc/pycvc_net.i`, `host.net`,
-`test_pycvc_net.py`, `bench_pycvc_net.py`. N3 (TLS) is built, in the same files and tests. N4-N6
-and the registry tie-in are designs. What building N1, N2 and N3 changed in this design is marked
-*(N1)*, *(N2)* and *(N3)* below.
+`test_pycvc_net.py`, `bench_pycvc_net.py`. N3 (TLS) is built, in the same files and tests. N4's
+client connections, plain and TLS, are built in C++ (#1981), in the same files and tests; their
+pycvc binding, N4's UDP, N5, N6 and the registry tie-in are designs. What building N1-N4 changed in
+this design is marked *(N1)*, *(N2)*, *(N3)* and *(N4)* below.
 
 This adds one native component to libcvc: a **connection engine** that owns raw TCP and TLS
 connections on I/O threads of its own. It accepts connections and makes them, splits their bytes
@@ -207,6 +208,56 @@ it (NMDC's `$ADCSND` and the file's bytes come in one write). So:
   `net_engine.tls_available()`, `reload_tls(listener, tls=None)`, `tls_keyprint(listener)`;
   `net_listener.keyprint`, `.reload_tls()` and `.on_tls_reload(keyprint)` on the loop.
 
+*(N4)* Client connections, as built (#1981):
+
+- **`connect(host, port, client_options, &error)`** returns the connection's id at once. The
+  host is a name or an IPv4 or IPv6 address (brackets allowed). On the connection's I/O thread:
+  - the name is resolved, A and AAAA, by Asio's resolver, whose lookups run on a thread of its own;
+  - the program's `address_filter`, if any, is asked about each address before the engine
+    connects to it. It is where a host checks the address really connected to (N5's policy), which
+    a second DNS answer for the same name can't move;
+  - the socket connects to the first allowed address that takes it, with `connect_timeout` (10 s)
+    covering the resolution and the connect together.
+
+  `connect` is a command like the others, so a `send`, `join` or `close` issued right after it
+  reaches the worker after the connection exists. Sends wait in its queue (`max_queued` holds) and
+  go out after `connected`. A close before `connected` ends it at once, flush or not, with
+  nothing sent. `connect` returns 0, with the error, only for what is wrong before any I/O: no host
+  or port, a stopped engine, TLS without libssl, a pin that is not a keyprint, or a CA file that
+  does not load.
+- **`client_options`** has a listener's `frames`, `max_frame`, `max_queued`, `limits` (the first
+  frame counted from `connected`), `no_delay` and `flush_timeout`, plus `name` (kept in
+  `conn_info.name`), `connect_timeout`, `tls` and `address_filter`.
+- **Client TLS** (`client_tls_options`) is N3's layer started as a client
+  (`SSL_set_connect_state`), from a context made on the caller's thread for each connect.
+  - `sni` is sent, else the host when it is a name; an address sends none.
+  - `verify` is `none`, `system` (OpenSSL's default roots, which cvcpkg's OpenSSL finds under
+    /etc/ssl, and on Windows the system's store) or `ca_file`. Either of the last two also checks
+    the host name, or the address, against the certificate.
+  - `pin` is a keyprint (`SHA256/` and 52 base32 digits, any case), which the server's
+    certificate must have as well as passing `verify`. `pin` with `verify none` is the usual way to
+    trust a self-signed server.
+  - `min_version` and `handshake_timeout` (10 s) are as a listener's.
+  - The handshake verifies nothing itself (`SSL_VERIFY_NONE`). Once it is done, and before
+    `connected` is posted, the engine reads its verdict (`SSL_get_verify_result`), then compares
+    the pin. So a bad certificate closes as `tls_verify` with X509's reason, not as a failed
+    handshake.
+- **Events.** `connected(conn, info)`, with `listener` 0, the addresses, and the TLS version,
+  cipher, the SNI it sent and the server's certificate as SHA-256 and keyprint. Then `frames`,
+  `writable` and `closed`, as for an accepted connection. A client connection's id came from
+  `connect()`, so its `closed` is always posted, `tls_handshake` included, with or without a
+  `connected` before it.
+- **The new close reasons**, each with a message: `resolve_failed`, `connect_failed` (the last
+  address's error), `connect_timeout`, `tls_verify`, `pin_mismatch` (giving the server's
+  keyprint) and `address_refused` (listing the addresses).
+- **Counters.** `net_counters.connected` counts `connected` events. `net_stats.clients` is the
+  client connections' block, as a listener's is its connections'.
+- **Everything after `connected` is shared:** framing and its pauses, limits, output and
+  backpressure, groups and broadcasts, the lingering close, and `stop()`, which ends the
+  connections that are still connecting as `engine_stopped`.
+- **Python** has no `connect` yet: pycvc leaves it and its options out until the binding follows.
+  It has `net_stats.clients` and the new reasons.
+
 ### 2.6 Identity: the client registry
 
 - Connections from the engine have no `Hello`, and so no device id. With a listener's
@@ -338,7 +389,7 @@ failed or timed out. On TLS, `bytes_in` is decrypted bytes and `bytes_out` recor
 | N1 | The engine in C++: I/O threads, listeners, framing, output queues, groups, broadcast, limits, counters; ctest with TSan | `inc/cvc/net/net_engine.h`, `src/cvc/net/net_engine.cpp` (new) |
 | N2 | pycvc binding and arisrvx wiring: `host.net`, batches through a ServerLink-shaped queue, plain-python mode | `src/ariadne_python/*`, `ariadne_server.py` |
 | N3 | TLS: listener certificates, reload, detection on a plain port | `net_engine.*`; `pycvc_net.i`; libssl (optional) |
-| N4 | Client connections and UDP: connect with SNI, verification and pins; UDP bind and send | `net_engine.*` |
+| N4 | Client connections and UDP: connect with SNI, verification and pins (built, #1981; pycvc to follow); UDP bind and send | `net_engine.*` |
 | N5 | Document verbs and `--net-allow` for `ari` and `arigl` | the verb tables, host flags |
 | N6 | Stream-channel binding and guest imports | `net_engine.*`, `src/ariadne_wasm/*` |
 | — | Registry tie-in (§2.6), after ID1 lands | `net_engine.*`, `client_registry.*` (with paws) |
