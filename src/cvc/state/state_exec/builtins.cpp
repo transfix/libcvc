@@ -24,11 +24,13 @@
 #include <sstream>
 #include <stdexcept>
 #if defined(_WIN32)
+#include <io.h>     // _isatty, _fileno: print's terminal check
 #include <stdlib.h> // rand_s
 #elif defined(__APPLE__)
 #include <sys/random.h> // getentropy
+#include <unistd.h>     // isatty
 #else
-#include <unistd.h> // getentropy (glibc 2.25+, musl, Emscripten: crypto.getRandomValues)
+#include <unistd.h> // getentropy (glibc 2.25+, musl, Emscripten: crypto.getRandomValues), isatty
 #endif
 
 namespace cvc::state_exec {
@@ -289,6 +291,64 @@ value_t builtin_mod(std::span<const value_t> args) {
   if (b == 0.0)
     throw dsl_error("ArithmeticError", "%: division by zero");
   return value_t{std::fmod(as_double(args[0]), b)};
+}
+
+// ---------------------------------------------------------------------------
+// Bits: ints as 64-bit two's complement (a key or a checksum computed byte by byte)
+// ---------------------------------------------------------------------------
+
+int64_t bit_operand(const value_t &v, const char *name) {
+  if (const auto *i = std::get_if<int64_t>(&v.v))
+    return *i;
+  throw dsl_error("TypeError", std::string(name) + ": expected an int, got " + v.type_name());
+}
+
+// bit-and, bit-or and bit-xor: two or more ints, folded from the left.
+template <typename Op> value_t bit_fold(std::span<const value_t> args, const char *name, Op op) {
+  expect_min(args, 2, name);
+  auto r = static_cast<uint64_t>(bit_operand(args[0], name));
+  for (std::size_t i = 1; i < args.size(); ++i)
+    r = op(r, static_cast<uint64_t>(bit_operand(args[i], name)));
+  return value_t{static_cast<int64_t>(r)};
+}
+
+value_t builtin_bit_and(std::span<const value_t> args) {
+  return bit_fold(args, "bit-and", [](uint64_t a, uint64_t b) { return a & b; });
+}
+
+value_t builtin_bit_or(std::span<const value_t> args) {
+  return bit_fold(args, "bit-or", [](uint64_t a, uint64_t b) { return a | b; });
+}
+
+value_t builtin_bit_xor(std::span<const value_t> args) {
+  return bit_fold(args, "bit-xor", [](uint64_t a, uint64_t b) { return a ^ b; });
+}
+
+value_t builtin_bit_not(std::span<const value_t> args) {
+  expect_exact(args, 1, "bit-not");
+  return value_t{~bit_operand(args[0], "bit-not")};
+}
+
+// The shift count: 0 to 63.
+int shift_count(const value_t &v, const char *name) {
+  const int64_t n = bit_operand(v, name);
+  if (n < 0 || n > 63)
+    throw dsl_error("ValueError",
+                    std::string(name) + ": a shift is 0 to 63, not " + std::to_string(n));
+  return static_cast<int>(n);
+}
+
+// (shift-left x n): x times 2^n, the bits past 64 dropped.
+value_t builtin_shift_left(std::span<const value_t> args) {
+  expect_exact(args, 2, "shift-left");
+  const auto x = static_cast<uint64_t>(bit_operand(args[0], "shift-left"));
+  return value_t{static_cast<int64_t>(x << shift_count(args[1], "shift-left"))};
+}
+
+// (shift-right x n): x divided by 2^n, rounded down (the sign kept: -1 stays -1).
+value_t builtin_shift_right(std::span<const value_t> args) {
+  expect_exact(args, 2, "shift-right");
+  return value_t{bit_operand(args[0], "shift-right") >> shift_count(args[1], "shift-right")};
 }
 
 // ---------------------------------------------------------------------------
@@ -903,14 +963,29 @@ struct stdout_lock {
   stdout_lock &operator=(const stdout_lock &) = delete;
 };
 
-void write_print_line(std::string line) {
-  line += '\n';
-  stdout_lock lock;
-  std::cout.write(line.data(), static_cast<std::streamsize>(line.size()));
+// Whether stdout is a terminal, asked at each line that needs it: a host may redirect stdout while
+// it runs, and nothing is kept between calls.
+bool stdout_is_terminal() {
+#ifdef _WIN32
+  return _isatty(_fileno(stdout)) != 0;
+#else
+  return isatty(fileno(stdout)) != 0;
+#endif
 }
-} // namespace
 
-value_t builtin_print(call_args args) {
+// Whether escape_controls would change `line`: a byte below 0x20 or DEL, or any byte of a
+// multi-byte sequence (a C1 control or a malformed one may be among them). Plain ASCII text, the
+// common line, asks nothing of the OS.
+bool may_need_escape(std::string_view line) {
+  return std::any_of(line.begin(), line.end(), [](char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return (c < 0x20 && c != '\n' && c != '\t') || c >= 0x7f;
+  });
+}
+
+// print's line from its arguments, handed to `sink` once it is whole. A compound argument is
+// printed by the concat data job, so a deep one is sliced a node a step.
+value_t print_line(call_args args, print_sink sink) {
   if (std::any_of(args.begin(), args.end(), is_compound)) {
     // The line goes out once all of it is printed. A string prints quoted here, as to_string
     // prints it, so it goes in already printed.
@@ -919,8 +994,8 @@ value_t builtin_print(call_args args) {
     for (auto &a : args)
       parts.push_back(std::holds_alternative<std::string>(a.v) ? value_t{to_string(a)} : a);
     return run_data_job(args.context(), make_concat_job(std::move(parts), " ", "print"),
-                        [](value_t line) {
-                          write_print_line(std::move(std::get<std::string>(line.v)));
+                        [sink = std::move(sink)](value_t line) {
+                          sink(std::move(std::get<std::string>(line.v)));
                           return nil_value();
                         });
   }
@@ -930,8 +1005,53 @@ value_t builtin_print(call_args args) {
       line += ' ';
     line += to_string(args[i]);
   }
-  write_print_line(std::move(line));
+  sink(std::move(line));
   return nil_value();
+}
+} // namespace
+
+std::string escape_controls(std::string_view text) {
+  constexpr char hex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(text.size());
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    char32_t cp = 0;
+    std::size_t len = 1;
+    const bool well_formed = utf8::decode(text, pos, cp, len);
+    const bool control = cp < 0x20
+                             ? !(cp == '\n' || cp == '\t' ||
+                                 (cp == '\r' && pos + 1 < text.size() && text[pos + 1] == '\n'))
+                             : cp >= 0x7f && cp <= 0x9f;
+    if (!well_formed || control) {
+      for (std::size_t i = pos; i < pos + len; ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        out += "\\x";
+        out += hex[c >> 4];
+        out += hex[c & 0xf];
+      }
+    } else {
+      out.append(text.substr(pos, len));
+    }
+    pos += len;
+  }
+  return out;
+}
+
+void print_to_stdout(std::string line, bool raw) {
+  if (!raw && may_need_escape(line) && stdout_is_terminal())
+    line = escape_controls(line);
+  line += '\n';
+  stdout_lock lock;
+  std::cout.write(line.data(), static_cast<std::streamsize>(line.size()));
+}
+
+native_fn make_print(print_sink sink) {
+  return [sink = std::move(sink)](call_args args) { return print_line(args, sink); };
+}
+
+value_t builtin_print(call_args args) {
+  return print_line(args, [](std::string line) { print_to_stdout(std::move(line)); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1087,6 +1207,14 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "*", builtin_mul);
   register_fn(env, "/", builtin_div);
   register_fn(env, "%", builtin_mod);
+
+  // Bits
+  register_fn(env, "bit-and", builtin_bit_and);
+  register_fn(env, "bit-or", builtin_bit_or);
+  register_fn(env, "bit-xor", builtin_bit_xor);
+  register_fn(env, "bit-not", builtin_bit_not);
+  register_fn(env, "shift-left", builtin_shift_left);
+  register_fn(env, "shift-right", builtin_shift_right);
 
   // Comparison
   register_fn(env, "<", builtin_lt);
