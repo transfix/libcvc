@@ -4022,6 +4022,44 @@ TEST(AriadneMountScope, ReadOnlyLinkHoleDoesNotWriteParent) {
   EXPECT_EQ(cvc::state::instance(app)("ui.demo.globals.level").value(), "3"); // parent untouched
 }
 
+// A channels: grant is read-only with mode ro, and with a map that names no mode (§8): the module
+// receives on it but may not send on it. One with mode rw, or the scalar form, takes its sends.
+TEST(AriadneMountScope, ReadOnlyChannelGrantTakesNoSendFromTheModule) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  namespace fs = std::filesystem;
+  const TempPath dir("ariadne_channel_ro_e2e");
+  fs::create_directories(dir);
+  const fs::path frag = dir / "panel.ari";
+  // Each send's outcome, kept in the module's own state.
+  std::ofstream(frag) << "init: |\n"
+                         "  (defun try-send (ch)\n"
+                         "    (try (begin (msg-send ch \"x\") \"sent\")\n"
+                         "         (catch (PermissionError e) \"refused\")))\n"
+                         "  (state-set \"ro\" (try-send \"risk\"))\n"
+                         "  (state-set \"nomode\" (try-send \"feed\"))\n"
+                         "  (state-set \"rw\" (try-send \"done\"))\n"
+                         "root:\n  - text: panel\n";
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  LoadResult lr =
+      load_string(app, "windows:\n  - window: W\n    children:\n      - load: " + frag.string() +
+                           "\n        as: rf\n        channels:\n"
+                           "          risk: { to: risk, mode: ro }\n"
+                           "          feed: { to: feed }\n"
+                           "          done: nav.done\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  rt.set_root(std::move(lr.root));
+  rt.render();
+  rt.render();
+  cvc::state &root = cvc::state::instance(app);
+  EXPECT_EQ(root("ui.demo.includes.rf.ro").value(), "refused");
+  EXPECT_EQ(root("ui.demo.includes.rf.nomode").value(), "refused");
+  EXPECT_EQ(root("ui.demo.includes.rf.rw").value(), "sent");
+}
+
 TEST(AriadneMountScope, ReconcileTearsDownStaleHoles) {
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
