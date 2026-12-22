@@ -363,8 +363,8 @@ work serves SH17f and Stage M.
   2. It starts `ari-sandbox` from a long-lived thread of its own (`PR_SET_PDEATHSIG` fires when the
      thread that started the child exits).
      - The child runs in a session of its own: `setsid` on POSIX; on Windows,
-       `CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`. So a Ctrl-C at the terminal reaches the
-       shell alone.
+       `CREATE_NEW_PROCESS_GROUP` and `DETACHED_PROCESS` (no console at all; 5.7 says why not
+       `CREATE_NO_WINDOW`). So a Ctrl-C at the terminal reaches the shell alone.
      - Only its pipe ends are inherited:
        - on Windows, through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`;
        - on POSIX, with close-on-exec on everything else and the pipe as fd 3.
@@ -1308,8 +1308,8 @@ process has three threads of its own: its reader, its writer and its log.
 - **Windows:**
   - two anonymous pipes and a log pipe, handed over by `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, with
     stdin from `NUL`;
-  - `CREATE_SUSPENDED`, `CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`, then assigned to a job
-    object of its own, then resumed;
+  - `CREATE_SUSPENDED`, `CREATE_NEW_PROCESS_GROUP` and `DETACHED_PROCESS` (5.7), then assigned to a
+    job object of its own, then resumed;
   - the job kills on close and on an unhandled exception;
   - the environment is `SystemRoot` and `PATH`. `PATH` is a deviation from 4.2's "empty except
     `SystemRoot`": libcvc's dependencies are found on it when they are not beside the binary (a

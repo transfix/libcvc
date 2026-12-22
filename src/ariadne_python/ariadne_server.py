@@ -1344,7 +1344,7 @@ class Host:
         stream the relay carried as it closes: its handle (``rs:`` and its id in hex, as both ends
         name it), its ends, the bytes the relay passed on to the receiver (as they crossed the
         relay: encrypted, with their overhead; what was still queued for the receiver when the
-        stream ended any way but the opener's ``done`` was dropped and is not counted) and how it
+        stream ended any way but the opener's own close was dropped and is not counted) and how it
         ended (``done``, ``refused``, ``flow``, ``gone``, ``limit`` or ``error``). One that raises
         is logged. One per program, declared before it serves."""
         if not callable(fn):
