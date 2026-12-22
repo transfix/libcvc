@@ -5090,7 +5090,7 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `relay-open` | url [`{call call_keys call_issuer token room name}`] | the link's handle, at once; the link dials in the background |
+| `relay-open` | url [`{call call_keys call_issuer token room name calls subscribe}`] | the link's handle, at once; the link dials in the background |
 | `relay-close` | handle | `#t` when it named a link of the calling scope not closed yet, which it closes; else `#f` |
 | `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
 | `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
@@ -5121,6 +5121,18 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
   gave one (`expired`, `full` or `refused`), and it never dials again: another needs a new token.
 - **A room token's link** dials again when it is lost or a dial fails: 1 s later, then twice as
   long each time, at most 30 s.
+- **A link that serves its opener** (`calls`, `subscribe`; libcvc 4.0.22). A room's link opened
+  with `calls` `#t`, or with `subscribe`, serves the scope that opened it, as a mounted
+  application's `relay:` block (§8.6) serves it: while it is open, that scope's `room-call`
+  and `room-run` go through it, answering `unavailable` until it is joined, and the scope's
+  `relay.status` is its. `subscribe` names published namespaces, a name or a list, each linked
+  read-only at the same name under the scope. Each is letters, digits and `_`, not starting with
+  a digit, and not `relay`, `relays`, `calls` or `conf`, or `relay-open` raises a `ValueError`;
+  a `subscribe` that is not text or a list of text, or a `calls` that is not a boolean, is a
+  `TypeError`. `subscribe` implies `calls`. Either one with `call`, or in a program whose scope
+  is the app's root, is a `ValueError`, as is either one while another of the scope's links
+  serves it. Closed, the link serves the scope no longer: its calls go through its `relay:`
+  block again, or through none. The namespaces it linked stay, with what they last held.
 - **A link is its opener's.** Only programs of the scope that opened it can use its handle: here,
   in the room and chat verbs, and in a media verb's `link` (*Media and GL streams*). Every link
   closes as the document loads again, and a mounted application's links close as it closes.
