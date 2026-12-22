@@ -7,8 +7,10 @@
 // iterative: depth alone can't overflow the stack. The layout recurses once per block level, up
 // to kMaxBlockDepth, and writes anything deeper on one line.
 
+#include <algorithm>
 #include <cstdint>
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/coverage.h> // text_remap, coverage_registry
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/printer.h>
 #include <limits>
@@ -756,6 +758,53 @@ std::string to_clew(const value_t &form, std::size_t width) {
   opts.dialect = text_dialect::clew;
   opts.width = width;
   return print_source(form, opts);
+}
+
+std::string clew_to_sexp(const std::string &clew, std::vector<text_remap> *remap) {
+  parse_options read;
+  read.dialect = text_dialect::clew;
+  if (!remap)
+    return print_script(parse_all(clew, read), print_options{});
+  // Both texts read as the same forms (the printer's round trip), so their lists, as a coverage
+  // registry lists them in the order the classifier walks the forms, pair up one for one.
+  coverage_registry written;
+  read.coverage = &written;
+  std::string text = print_script(parse_all(clew, read), print_options{});
+  coverage_registry ran;
+  parse_options again;
+  again.coverage = &ran;
+  (void)parse_all(text, again);
+  remap->clear();
+  if (written.programs() == 0 || ran.programs() == 0)
+    return text;
+  const std::vector<coverage_registry::list_info> from = written.lists(written.programs() - 1);
+  const std::vector<coverage_registry::list_info> to = ran.lists(ran.programs() - 1);
+  for (std::size_t i = 0; i < from.size() && i < to.size(); ++i)
+    if (from[i].line != 0 && to[i].line != 0)
+      remap->push_back({to[i].line, to[i].column, from[i].line, from[i].column});
+  // The result's start, when its first form is no list (an atom): where the clew text's is.
+  if (std::none_of(remap->begin(), remap->end(),
+                   [](const text_remap &r) { return r.run_line == 1 && r.run_column == 1; })) {
+    std::uint32_t line = 1, column = 1;
+    for (std::size_t i = 0; i < clew.size(); ++i) {
+      if (clew[i] == ';') {
+        while (i + 1 < clew.size() && clew[i + 1] != '\n')
+          ++i;
+      } else if (clew[i] == '\n') {
+        ++line;
+        column = 1;
+      } else if (clew[i] == ' ' || clew[i] == '\t' || clew[i] == '\r') {
+        ++column;
+      } else {
+        remap->push_back({1, 1, line, column});
+        break;
+      }
+    }
+  }
+  std::sort(remap->begin(), remap->end(), [](const text_remap &a, const text_remap &b) {
+    return std::pair{a.run_line, a.run_column} < std::pair{b.run_line, b.run_column};
+  });
+  return text;
 }
 
 namespace {

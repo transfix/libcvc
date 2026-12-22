@@ -1991,6 +1991,10 @@ back.
 - A slice is charged to the process as that many steps. The drain's pump budget counts those
   steps, not one per pick, so guests can't stretch a drain. That's a small scheduler change, made
   in G1's fifth part (§8.3).
+- A guest's poll, an engine activation's slice and a scheduler's pick end in the same four ways
+  (`cvc/state/state_exec/activation.h`, state-exec-lang's W-1): done, sliced, waiting (with what
+  it waits on) and trapped, with the steps the slice charged. "How a slice ends" in
+  `docs/STATE_EXEC_DEVELOPER_GUIDE.md` has the table.
 
 **Gas.**
 

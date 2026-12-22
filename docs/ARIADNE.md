@@ -377,6 +377,20 @@ ari run --log /tmp/ari.log app.ari     # or: ARIADNE_LOG=/tmp/ari.log ari run ap
 tail -f /tmp/ari.log                   # in another terminal
 ```
 
+**What a program prints, while the screen is the UI's.** Under `ari run` standard output is the
+screen, so a program's `(print ...)` never writes there. `AppRuntime::set_print_listener` takes
+every program's print in place of stdout (`Runtime::set_print_capture`), and hears each line at the
+drain, oldest first. Between two drains the runtime keeps the newest 1000 lines; a program that
+prints more loses the oldest, and the drain says how many in a warning. `ari run` and
+`arigl run --terminal` hand each line
+to its `LiveWarnings`, which escapes its control characters (`\xNN`, as `print` does on a
+terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3) and sends it where a warning goes: to the log
+as `ari: print: ...`, and to stderr as it comes when stderr is not the terminal. Otherwise it keeps
+the newest 200 lines and lists them when the screen closes. Either way it counts them at exit. An
+`init:` program's lines go out before the screen starts, to stdout, escaped when that is a
+terminal. `snapshot`, `check`, `test` and arigl's window, which does not own the terminal, print
+to stdout as before.
+
 **Keeping a resident running.** An exception a resident doesn't catch ends its process. The
 runtime restarts it (§2.3), but the activation that raised is lost, and so is any request it had
 in flight. One that raises every time is given up after 8 quick restarts. Catch inside the body to
@@ -1114,8 +1128,11 @@ The built-in top-level keys (`is_builtin_block`,
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
 state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
 args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
-notifications  context_menu  main_window  front  contributes
+notifications  context_menu  main_window  front  contributes  dsl
 ```
+
+`dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
+([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
 `tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).
@@ -8375,7 +8392,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
 | `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5). For an isolated document it lists, since threaded execution's S2c, those in the document's action and spawn groups too, after its own group's, as each group last published them |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
-| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
@@ -9259,6 +9276,13 @@ Cross-scope sharing reuses the §7 hole mechanism: a mount's `channels:` grant l
 a transparent link under the reserved `channels.` subtree, and `resolve_channel` follows
 the link's **target string** — a channel key is a redirect, so the target node need not
 exist (`resolve_channel`, [`intrinsics.cpp`](../src/cvc/state/state_exec/intrinsics.cpp)).
+
+The grant's mode fails closed, as `link:`'s does (§7.4): the scalar form `local: parent` is
+read-write; the map form `local: {to: parent, mode: ro|rw}` is read-only unless the mode is
+exactly `rw` (any case), a missing mode included. On a channel, read-only means **receive
+only**: `msg-recv` and `msg-pending` work, and `msg-send` raises a `PermissionError` before
+anything is sent on either bus or counted (`intrinsic_msg_send`). `resolve_channel` reports the
+planted link's writability, which `wire_holes` set from the mode.
 
 ### 8.1 Authoring surface
 

@@ -78,13 +78,14 @@ A document is a [YAML 1.2](https://yaml.org/spec/1.2.2/) file, read by yaml-cpp.
   no anchor is a YAML error.
 - Merge keys are not part of the format: `<<` is an ordinary key, so the schema reports it as an
   unknown key in every closed map.
-- Tags are not part of the format. A reader ignores them.
+- One tag is part of the format: `!clew` on a text says the text is written in clew (§2.2). A
+  reader ignores any other tag, and warns about `!clew` on a map or a list.
 - A map MUST NOT repeat a key. A reader SHOULD warn about a repeated key, and reads the first of
   them wherever it reads the map: by looking a key up, by going through its keys, or in the
   schema check.
 - A YAML error in the document refuses the load. A YAML error in a library it imports warns and
   the import is skipped. A YAML error in a fragment it `load:`s warns and the mount is an empty
-  group.
+  group. A clew error (§2.2) is treated the same way in each.
 
 ### 2.2 Scalars
 
@@ -96,6 +97,12 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
 - **A number** is a scalar that is wholly a finite number.
 - **A program** (`$defs/program`) is a string holding a state_exec program, whose syntax is
   [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md), or a bare name that a host handles (§7.5).
+- **Clew** ([CLEW.md](CLEW.md)) is the program syntax's other spelling. A text tagged `!clew` is
+  clew, and so are the program blocks of a document whose top-level `dsl:` is `clew`:
+  `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:` and each test of
+  `tests:`. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the load. A reader
+  reads each clew text as the s-expressions it reads into, in place, before the schema check
+  (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
 ### 2.3 The root, and the three uses of a file
 
@@ -161,7 +168,8 @@ A reader loads a document in these steps. A refused step ends the load.
 1. **Read and parse** the file (§2.1). A YAML error refuses.
 2. **The version gate** (§3). A document too new, or written to a schema version the reader
    does not have, refuses.
-3. **The schema check** of the document (§4.2).
+3. **The clew texts** (§2.2) are read as s-expressions, then **the schema check** of the
+   document (§4.2). A clew error refuses, at its line and column in the file.
 4. **`customs:`.** A required custom type or block the reader lacks refuses; an optional one warns.
 5. **`channels:`, `lint:` and `args:`.** A malformed `args:` refuses.
 6. **Composition** (§4.4): the document's imports, recursively, then its own `units:` and
@@ -641,8 +649,11 @@ A mounted module sees nothing of its parent's state unless the mount grants it a
 - Holes are planted when the mount is first drawn and torn down when its tree is replaced.
 
 A mount's `channels:` does for message channels what `link:` does for state: it names the
-channels outside its own that the module may use. A mount's `functions:` names the document's
-functions the module may call.
+channels outside its own that the module may use. Its modes are `link:`'s: `name: target` lets
+the module send and receive on `target`; `name: {to: target, mode: ro|rw}` lets it only receive
+unless the mode is `rw`, and a missing mode is `ro`. A `msg-send` on a receive-only grant fails
+with a `PermissionError` and sends nothing. A mount's `functions:` names the document's functions
+the module may call.
 
 ### 7.4 Isolation
 
@@ -719,6 +730,18 @@ and `version` are provenance only; a reader MUST NOT change behaviour by them. `
 the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
 gates the fragment. `test_only`, a flag, marks a library only a test run imports (`import:`).
 **Guide:** §5.2, §13.
+
+#### `dsl:`
+
+**Schema:** `$defs/document/properties/dsl`. **When:** load step 3, before the schema check.
+
+How the file's program blocks are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)).
+With `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`,
+`on_signal:` and each test of `tests:` are clew; a text tagged `!clew` is clew in any file. A
+reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
+check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
+governs only that file: a library it imports and a fragment it mounts say their own.
+**Guide:** §5.1.
 
 #### `customs:`
 
@@ -4076,6 +4099,12 @@ The built-in classes:
 - `(print x…)` writes one line to the host's standard output: the arguments' printed forms
   (§11.1), separated by spaces. A string prints quoted. It gives nil. Lines printed by several
   programs at once never interleave.
+- When standard output is a terminal, each control character in the line is written as `\xNN`:
+  the C0 controls but tab and newline (and a carriage return before a newline), DEL, the C1
+  controls, and bytes that are not UTF-8. So a document's text cannot drive the user's terminal
+  (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
+- While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
+  instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";
@@ -4340,7 +4369,8 @@ Each reads and writes one node with no other write between: not another program,
 - A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
   with a leading `/` is the application's (a declared global); any other is private to the
   program's scope, unless a mount granted it. An undeclared channel under a `channels:` policy
-  fails (§8.1).
+  fails (§8.1). A `msg-send` on a channel a mount granted read-only fails with a
+  `PermissionError`, and nothing is sent (§7.3).
 - A receiver gets `{status path content_type payload}`. The payload is the value sent: a string
   stays a string and bytes stay bytes. The content type defaults to `text/plain` for a string and
   `application/octet-stream` for bytes.
