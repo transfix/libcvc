@@ -667,6 +667,99 @@ ca::world_rules amended(const ca::world_rules &r, const std::string &yaml, std::
 }
 } // namespace
 
+// What refills each battery, by what its avatar is doing, and the room's shared reserve it refills
+// from (ARIADNE_WORLDS.md section 18.13) are rules: the room's, each controller's own over them,
+// and an admin's server.rules changes them. power_rest, the one refill before them, sets each
+// state's refill the same map leaves out.
+TEST(WorldRulesTest, TheSharedReserveAndRefillsAreRules) {
+  if (!ca::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  const ca::world_rules d = ca::default_world_rules();
+  EXPECT_EQ(d.policy.energy.refill_rest, 400.0);
+  EXPECT_EQ(d.policy.energy.refill_walk, 300.0);
+  EXPECT_EQ(d.policy.energy.refill_run, 100.0);
+  EXPECT_EQ(d.policy.energy.refill_exhausted, 300.0);
+  EXPECT_TRUE(d.shared_reserve.enabled) << "a room has one by default";
+  EXPECT_EQ(d.shared_reserve.capacity, 600000.0);
+  EXPECT_EQ(d.shared_reserve.regen, 1500.0);
+  EXPECT_EQ(d.shared_reserve.start, 600000.0);
+
+  std::string why;
+  std::vector<std::string> warnings;
+  const ca::world_rules r = rules_of(R"(
+world:
+  avatars:
+    archetypes:
+      person: { body: { mass: 70 }, controllers: [walker@2] }
+      g1: { body: { mass: 35 }, controllers: [humanoid@1] }
+    policy:
+      energy: { refill_run: 50, power_rest: 250 }
+    shared_reserve: { regen: 800, capacity: 200000, start: 100000 }
+  controllers:
+    humanoid@1:
+      kernel: humanoid
+      params: { max_vx: 1.0 }
+      policy:
+        energy: { power_rest: 0, refill_rest: 500 }
+)",
+                                     why, &warnings);
+  ASSERT_EQ(why, "");
+  EXPECT_TRUE(warnings.empty()) << warnings.front();
+  const ca::avatar_energy_policy &e = r.policy.energy;
+  EXPECT_EQ(e.refill_rest, 250.0) << "power_rest: each refill the map leaves out";
+  EXPECT_EQ(e.refill_walk, 250.0);
+  EXPECT_EQ(e.refill_run, 50.0) << "the one it sets, before or after power_rest";
+  EXPECT_EQ(e.refill_exhausted, 250.0);
+  EXPECT_TRUE(r.shared_reserve.enabled) << "left on";
+  EXPECT_EQ(r.shared_reserve.regen, 800.0);
+  EXPECT_EQ(r.shared_reserve.capacity, 200000.0);
+  EXPECT_EQ(r.shared_reserve.start, 100000.0);
+  const ca::avatar_controller *g1 = r.find_controller("humanoid@1");
+  ASSERT_NE(g1, nullptr);
+  const ca::avatar_energy_policy robot = r.policy_of(*g1).energy;
+  EXPECT_EQ(robot.refill_rest, 500.0);
+  EXPECT_EQ(robot.refill_walk, 0.0);
+  EXPECT_EQ(robot.refill_run, 0.0);
+  EXPECT_EQ(robot.refill_exhausted, 0.0);
+
+  // An admin's server.rules: the shared reserve key by key, a controller's refill key by key.
+  ca::world_rules b = amended(r,
+                              "{ avatars: { shared_reserve: { enabled: false } },"
+                              "  controllers: { humanoid@1: { policy: { energy: { refill_walk: "
+                              "200, refill_rest: ~ } } } } }",
+                              why);
+  ASSERT_EQ(why, "");
+  EXPECT_FALSE(b.shared_reserve.enabled);
+  EXPECT_EQ(b.shared_reserve.regen, 800.0) << "the keys not named are kept";
+  const ca::avatar_energy_policy robot_b = b.policy_of(*b.find_controller("humanoid@1")).energy;
+  EXPECT_EQ(robot_b.refill_walk, 200.0);
+  EXPECT_EQ(robot_b.refill_rest, 250.0) << "~ gives it back to the room";
+  EXPECT_EQ(robot_b.refill_run, 0.0) << "kept";
+
+  // What does not hold.
+  amended(r, "avatars: { shared_reserve: { start: 300000 } }", why);
+  EXPECT_EQ(why, "world: avatars: shared_reserve: start must be from 0 to its capacity");
+  amended(r, "avatars: { shared_reserve: { regen: -1 } }", why);
+  EXPECT_EQ(why, "world: avatars: shared_reserve: capacity and regen must be zero or more");
+  amended(r, "avatars: { policy: { energy: { refill_walk: -5 } } }", why);
+  EXPECT_EQ(why, "world: policy: energy: refill_walk must be zero or more");
+  amended(r, "controllers: { humanoid@1: { policy: { energy: { refill_run: -1 } } } }", why);
+  EXPECT_EQ(why, "world: controller 'humanoid@1': policy: energy: refill_run must be zero or more");
+  amended(r, "avatars: { shared_reserve: { size: 3 } }", why, &warnings);
+  EXPECT_EQ(why, "");
+  EXPECT_EQ(warnings.back(), "world: avatars: shared_reserve: unknown key 'size', ignored");
+
+  // The room's wire carries them all (room_rules.h), and a relay from before them reads as one.
+  cvc::app app;
+  rc::write_room_rules(app, "r", r, 30);
+  const ca::world_rules back = rc::read_room_rules(app, "r");
+  EXPECT_TRUE(back.policy == r.policy);
+  EXPECT_TRUE(back.controllers == r.controllers);
+  ca::avatar_shared_policy sr;
+  ASSERT_TRUE(rc::read_avatar_shared_policy(app, "r", sr));
+  EXPECT_TRUE(sr == r.shared_reserve);
+}
+
 // Each controller may set its own policy (movement and energy), over the room's: a person and a
 // robot in one room each move and spend under their own. A key it leaves out is the room's.
 TEST(WorldRulesTest, AControllerMaySetItsOwnPolicy) {
@@ -700,7 +793,10 @@ world:
   const ca::avatar_policy robot = r.policy_of(*g1);
   EXPECT_EQ(robot.max_speed, 1.2);
   EXPECT_EQ(robot.energy.reserve_max, 500000.0);
-  EXPECT_EQ(robot.energy.power_rest, 0.0);
+  EXPECT_EQ(robot.energy.refill_rest, 0.0) << "power_rest: every state's refill";
+  EXPECT_EQ(robot.energy.refill_walk, 0.0);
+  EXPECT_EQ(robot.energy.refill_run, 0.0);
+  EXPECT_EQ(robot.energy.refill_exhausted, 0.0);
   EXPECT_EQ(robot.energy.empty, ca::avatar_energy_policy::when_empty::stop);
   EXPECT_EQ(robot.energy.recover_fraction, 0.5);
   EXPECT_EQ(robot.energy.power_max, r.policy.energy.power_max) << "a key left out: the room's";
@@ -768,7 +864,8 @@ controllers:
   EXPECT_FALSE(g1b->policy.max_speed.has_value());
   EXPECT_EQ(b.policy_of(*g1b).max_speed, 5.0) << "the room's again";
   EXPECT_EQ(b.policy_of(*g1b).energy.reserve_max, 400000.0) << "kept";
-  EXPECT_EQ(b.policy_of(*g1b).energy.power_rest, 50.0);
+  EXPECT_EQ(b.policy_of(*g1b).energy.refill_walk, 50.0);
+  EXPECT_EQ(b.policy_of(*g1b).energy.refill_exhausted, 50.0);
   // energy: ~ gives all of its energy keys back.
   ca::world_rules c = amended(b, "controllers: { humanoid@1: { policy: { energy: ~ } } }", why);
   ASSERT_EQ(why, "");
@@ -802,7 +899,8 @@ TEST(RoomRulesTest, AControllersPolicyRoundTrips) {
   g1.policy.max_speed = 1.2;
   g1.policy.allow_vertical = false;
   g1.policy.reserve_max = 500000.0;
-  g1.policy.power_rest = 0.0;
+  g1.policy.refill_rest = 600.0;
+  g1.policy.refill_walk = 0.0;
   g1.policy.empty = ca::avatar_energy_policy::when_empty::stop;
   r.controllers.push_back(g1);
   rc::write_room_rules(app, "r", r, 60);

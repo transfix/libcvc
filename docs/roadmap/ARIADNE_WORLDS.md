@@ -226,8 +226,9 @@ revision, written last, exactly as `avatars.policy` does today.
   that amends the rules in force (one controller's params or own policy, say), until the relay
   restarts.
 - **Each controller may set its own policy** (`controllers: <id>: policy:`): its avatars' speed
-  cap, and their energy budget, rest power and ledger, over the room's `avatars: policy:` key by
-  key (`world_rules::policy_of`). A person and a robot in one room each move and spend under their
+  cap, and their energy budget, battery, refill rates and ledger, over the room's `avatars:
+  policy:` key by key (`world_rules::policy_of`). The room's shared reserve, which every battery
+  refills from, is the room's alone (`avatars: shared_reserve:`, section 18.13). A person and a robot in one room each move and spend under their
   own; the controllers section carries only the keys a controller sets.
 - **Each section carries its writer's epoch** (`section.h`), beside its revision. A restarted relay
   writes its sections again at revision 1, which a client that outlived the old relay already holds;
@@ -2890,9 +2891,9 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
     MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
     `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
-    0.8 m/s. It is shown, not charged: the reserve is not spent unless the controller's `charge`
-    param is set. Then the reserve pays the draw, and a robot whose reserve runs out stands.
-    Whether a robot should draw on the room's shared budget or on a battery of its own is open.
+    0.8 m/s. Its battery (the reserve) pays the draw, and refills from the room's shared reserve
+    as a person's does (section 18.13): the draw comes off both. A robot whose battery runs out
+    stands. The controller's `charge: 0` only shows the draw.
   - With nothing asked, it stands still: the stand mode (`walk_stand`, docs/MUJOCO.md) stops the
     policy, which would otherwise march in place.
   - The run key asks its `run_speed`, its `max_vx` when left out (1 m/s). Its policy tracks
@@ -3117,3 +3118,77 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - A ground that is neither a height field nor flat (a mesh) is the floor at the feet.
   - wasm: MuJoCo in ariglx-web waits on a cvcpkg `mujoco` wasm bundle without a clashing miniz
     (In a browser, above).
+
+### 18.13 The room's shared reserve: what every battery refills from (2026-12-22)
+
+Every avatar, a person or a robot, has a battery of its own: its reserve (`reserve_max`, 30 kJ by
+default), which its moving spends and a robot's motors draw on. Before this, a battery refilled
+from nowhere at one rate (`power_rest`, 300 W) whatever its avatar was doing. Now it refills from
+the room's shared reserve, at a rate set by what the avatar is doing.
+
+- **The refill, by state** (`avatar_energy_policy::refill_*`, each controller's own over the
+  room's). Once a tick, before the drives, each battery asks for its state's refill:
+
+  | State | When | Default |
+  |---|---|---|
+  | `rest` | moving under 0.1 m/s across the ground | 400 W |
+  | `walk` | up to 5% past its controller's walk_speed | 300 W |
+  | `run` | faster than that | 100 W |
+  | `exhausted` | the battery ran out and has not refilled `recover_fraction` (a quarter) since | 300 W |
+
+  The state comes from the body's velocity before the drive, not the intent, so a client's
+  replay after a reconcile reads the same state the server did. A document's `power_rest: W`
+  still reads, as every state's rate (each `refill_*` the same map leaves out).
+- **The shared reserve** (`avatar_shared_policy`; `world: avatars: shared_reserve:`). It holds
+  up to `capacity`, starts at `start` and regains `regen` of its own. Each tick it regains its
+  regen, then grants each battery what it asked while it holds that much. When it holds less, each
+  gets the same share of what it asked. What a battery could not hold (it was full) goes straight
+  back, so a room standing about draws nothing. Off (`enabled: false`), each battery refills from
+  nowhere at its state's rate. Its books balance to the joule: `level = start + regenerated -
+  spilled - given - lent + corrections` (`avatar_shared_reserve::residual`). Each battery's
+  ledger keeps its own (`refilled`, `overflow`; what it drew is `refilled - overflow`).
+- **The defaults, for an average room of several people** (4 to 8, mostly standing and talking,
+  sometimes walking, now and then a run):
+
+  | Key | Default | Why |
+  |---|---|---|
+  | `capacity` | 600 kJ | twenty full batteries |
+  | `start` | 600 kJ | a room opens full |
+  | `regen` | 1500 W | five people walking at 2 m/s (275 W each) forever |
+  | `refill_rest` | 400 W | an empty battery is back in 75 s standing (100 s before) |
+  | `refill_walk` | 300 W | as before: a walk at 2 m/s keeps its battery full, and an empty one walks at 2.09 m/s |
+  | `refill_run` | 100 W | a full battery runs 30 s at 4 m/s (37.5 s before) |
+  | `refill_exhausted` | 300 W | as before: an empty `rest` avatar slows to 2.09 m/s, an empty `stop` one waits 25 s for a quarter |
+
+  What they come to (a 70 kg person, the default walker@2):
+  - Standing about, a room draws nothing: every battery is full, and what it is granted goes back.
+  - Five people walking without a break draw what it regains. Six draw 148 W more, and empty it
+    in 68 minutes.
+  - Eight people running until empty and resting until full, over and over, draw some 2.5 kW
+    between them (33 kJ each per 105 s). That empties it in about ten minutes. After that each
+    gets an eighth of 1.5 kW, about 190 W, and slows to the walk that buys.
+  - A G1 under the same defaults: see docs/MUJOCO.md, "Energy".
+- **An admin changes it live.** Every key is in the room's rules, so `server.rules` (section 3,
+  ARISRV_IDENTITY.md ID3) changes it while the room runs, as it does the rest. Examples:
+  `avatars: { shared_reserve: { regen: 3000 } }`,
+  `avatars: { policy: { energy: { refill_run: 0 } } }` (no refill while running),
+  `controllers: { humanoid@1: { policy: { energy: { reserve_max: 120000 } } } }`.
+  A new capacity keeps the level (cut to fit); turning it on fills it to `start`.
+- **On the wire** (`room_rules.h`, `room_avatar.h`). The policy section carries the refills and
+  the shared reserve's policy (and `power_rest`, the walking refill, for a client from before
+  it). The relay publishes the reserve's level and the share its last refill gave under
+  `conf.rooms.<room>.avatars.shared_reserve`, when the share changes or the level moves by half a
+  percent. A client predicting its own avatar follows it (`avatar_world::set_shared_follower`):
+  its refills get the relay's share of what they ask, so its prediction refills as the relay's
+  does. A client from before this predicts every state at `power_rest`, and the relay's
+  published battery corrects it as before.
+- **The Avatar window** shows the battery and its refill now ("300 W walking, from the room's
+  reserve"), the room's reserve as a bar with what it regains, what the batteries ask and the
+  share they get, and in the ledger what the battery drew from the room.
+- **Tests.**
+  - `AvatarWorldSharedReserve.*` (holon_test.cpp): the refill by state, a full battery that
+    returns its grant, a short reserve shared evenly, the books balancing to the joule.
+  - `HolonEnergyTest.TheClientRefillsAsTheRelaysSharedReserveDoes`: a client's prediction
+    follows the relay's share.
+  - `WorldRulesTest.TheSharedReserveAndRefillsAreRules`, `RoomAvatarTest.*`, and
+    `arisrv_rules` (`e2_the_shared_reserve_and_refills_by_state`: an admin changes them live).
