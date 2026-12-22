@@ -292,7 +292,7 @@ struct prefs {
   bool operator==(const prefs &) const = default;
 };
 // The keys prefs has, in order.
-const std::vector<std::string> &prefs_keys();
+std::vector<std::string> prefs_keys();
 
 // ---- the service ----
 
