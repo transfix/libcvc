@@ -562,10 +562,10 @@ choice choose(const std::vector<std::shared_ptr<provider>> &providers, const std
 
 // ---- prefs ----
 
-const std::vector<std::string> &prefs_keys() {
-  static const std::vector<std::string> keys{"asr_model", "tts_model", "voice",
-                                             "language",  "placement", "server_audio"};
-  return keys;
+// Made each call: libcvc keeps no process-wide state, a function-local static table included
+// (tools/singleton_scan).
+std::vector<std::string> prefs_keys() {
+  return {"asr_model", "tts_model", "voice", "language", "placement", "server_audio"};
 }
 
 namespace {
