@@ -47,8 +47,8 @@ std::string pad_path(const SceneRenderer &view, const std::string &scheme);
 
 class walk_controls {
 public:
-  // Our walk keys ask for the controller's walk_speed (the room's rules: walker@1's params), this
-  // until the rules say.
+  // Our walk keys ask for the controller's walk_speed (the room's rules: its params), this until
+  // the rules say; with run held, its run_speed (controller_run_speed, world_rules.h).
   static constexpr double kWalkSpeed = 2.0; // m/s
 
   walk_controls();
@@ -74,6 +74,7 @@ public:
     bool pad_looking = false; // the gamepad's look stick turned the camera
     bool steering = false;    // a drag on the floor steers
     bool walking = false;     // walking keys or stick held
+    bool running = false;     // run held: the walk asks the controller's run_speed
     bool driving = false;     // the user drives a vehicle
     // No facing of the user's own yet: it followed the camera's heading this frame, a default
     // rather than an ask (a host that proposes on change proposes nothing for it).

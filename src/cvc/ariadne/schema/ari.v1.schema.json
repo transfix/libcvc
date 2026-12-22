@@ -44,6 +44,10 @@
               "type": ["string", "number"],
               "pattern": "^\\s*[vV]?[0-9]+(\\.[0-9]+){0,2}([-+].*)?$",
               "description": "The oldest libcvc that may load the document: an older one refuses it."
+            },
+            "test_only": {
+              "$ref": "#/$defs/flag",
+              "description": "A library only a test run (ari test, arigl test) imports, such as cvc://testing/stubs.ari: anywhere else an import: of it is skipped with a warning (docs/ARIADNE.md §13)."
             }
           },
           "required": ["min_libcvc"],
@@ -250,6 +254,10 @@
         "functions": {
           "$ref": "#/$defs/program",
           "description": "(defun name (params) body...) forms every program in the document can call."
+        },
+        "dsl": {
+          "enum": ["sexp", "clew"],
+          "description": "How the document's program blocks (functions:, init:, on_tick:, on_key:, on_pointer:, on_signal:, tests:) are written: s-expressions (the default) or clew (docs/CLEW.md). A text tagged !clew is clew in either."
         },
         "channels": {
           "type": "array",
