@@ -2741,6 +2741,9 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
       ari::log_proc_events(app, [&live](const std::string &line) { live.log(line); });
   const bool proc_any = ari::proc_allows_any(app);
   rt.set_warning_listener([&live](const std::string &w) { live(w); });
+  // A program's print while the screen is the UI's: to the log, held for the exit and counted,
+  // never over the frame, as ari's (the ariadne-stdio design, IO-Q10).
+  rt.set_print_listener([&live](const std::string &line) { live.print(line); });
   ari::FtxuiBackend::RunOptions run;
   if (o.fps > 0)
     run.fps = o.fps;
@@ -2765,6 +2768,7 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
     how = static_cast<ari::TvisionBackend &>(*backend).run(rt, run);
   else
     how = backend->run(rt, run);
+  rt.set_print_listener(nullptr); // the screen is gone: print writes to stdout again
   live.summarize(rt.take_warnings());
   if (how.from_os) // an OS signal the document didn't handle: report it the way a shell expects
     return 128 + ari::signal_number(how.signal);

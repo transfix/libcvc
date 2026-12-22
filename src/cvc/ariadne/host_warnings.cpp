@@ -6,6 +6,7 @@
 #include <ctime>
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/web_document.h>
+#include <cvc/state/state_exec/builtins.h> // escape_controls
 #include <utility>
 
 #ifdef _WIN32
@@ -49,30 +50,45 @@ LiveWarnings::~LiveWarnings() {
     std::fclose(log_);
 }
 
-void LiveWarnings::write_log(const std::string &warning) {
+void LiveWarnings::write_log(const char *kind, const std::string &text) {
   if (!log_)
     return;
   char when[32] = "";
   const std::time_t now = std::time(nullptr);
   if (const std::tm *t = std::localtime(&now))
     std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", t);
-  std::fprintf(log_, "%s %s: warning: %s\n", when, runtime_.c_str(),
-               trimmed(runtime_, warning).c_str());
+  std::fprintf(log_, "%s %s: %s: %s\n", when, runtime_.c_str(), kind, text.c_str());
   std::fflush(log_);
 }
 
-void LiveWarnings::log(const std::string &warning) { write_log(warning); }
+void LiveWarnings::log(const std::string &warning) {
+  write_log("warning", trimmed(runtime_, warning));
+}
 
 void LiveWarnings::operator()(const std::string &warning) {
   ++count_;
   latest_ = trimmed(runtime_, warning);
   latestAt_ = std::chrono::steady_clock::now();
-  write_log(warning);
+  write_log("warning", latest_);
   if (toStderr_) {
     std::fprintf(stderr, "%s: warning: %s\n", runtime_.c_str(), latest_.c_str());
     std::fflush(stderr);
   }
   report_warning(warning);
+}
+
+void LiveWarnings::print(const std::string &line) {
+  ++prints_;
+  const std::string shown = cvc::state_exec::escape_controls(line);
+  write_log("print", shown);
+  if (toStderr_) {
+    std::fprintf(stderr, "%s: print: %s\n", runtime_.c_str(), shown.c_str());
+    std::fflush(stderr);
+    return;
+  }
+  heldPrints_.push_back(shown);
+  if (heldPrints_.size() > kHeldPrints)
+    heldPrints_.pop_front();
 }
 
 std::string LiveWarnings::notice(double seconds) const {
@@ -95,6 +111,18 @@ std::string LiveWarnings::notice(double seconds) const {
 }
 
 void LiveWarnings::summarize(const std::vector<std::string> &rest) const {
+  // What the programs printed while the screen was the UI's (print()): each line held, then how
+  // many there were and where they all are.
+  if (!toStderr_) {
+    if (prints_ > heldPrints_.size())
+      std::fprintf(stderr, "%s: print: (the first %zu not kept; the last %zu follow)\n",
+                   runtime_.c_str(), prints_ - heldPrints_.size(), heldPrints_.size());
+    for (const std::string &line : heldPrints_)
+      std::fprintf(stderr, "%s: print: %s\n", runtime_.c_str(), line.c_str());
+  }
+  if (prints_)
+    std::fprintf(stderr, "%s: %zu line%s printed while the document ran (%s)\n", runtime_.c_str(),
+                 prints_, prints_ == 1 ? "" : "s", log_ ? ("all in " + logPath_).c_str() : "above");
   if (!toStderr_) {
     for (const std::string &w : rest)
       std::fprintf(stderr, "%s: warning: %s\n", runtime_.c_str(), trimmed(runtime_, w).c_str());

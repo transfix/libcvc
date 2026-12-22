@@ -377,6 +377,20 @@ ari run --log /tmp/ari.log app.ari     # or: ARIADNE_LOG=/tmp/ari.log ari run ap
 tail -f /tmp/ari.log                   # in another terminal
 ```
 
+**What a program prints, while the screen is the UI's.** Under `ari run` standard output is the
+screen, so a program's `(print ...)` never writes there. `AppRuntime::set_print_listener` takes
+every program's print in place of stdout (`Runtime::set_print_capture`), and hears each line at the
+drain, oldest first. Between two drains the runtime keeps the newest 1000 lines; a program that
+prints more loses the oldest, and the drain says how many in a warning. `ari run` and
+`arigl run --terminal` hand each line
+to its `LiveWarnings`, which escapes its control characters (`\xNN`, as `print` does on a
+terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3) and sends it where a warning goes: to the log
+as `ari: print: ...`, and to stderr as it comes when stderr is not the terminal. Otherwise it keeps
+the newest 200 lines and lists them when the screen closes. Either way it counts them at exit. An
+`init:` program's lines go out before the screen starts, to stdout, escaped when that is a
+terminal. `snapshot`, `check`, `test` and arigl's window, which does not own the terminal, print
+to stdout as before.
+
 **Keeping a resident running.** An exception a resident doesn't catch ends its process. The
 runtime restarts it (§2.3), but the activation that raised is lost, and so is any request it had
 in flight. One that raises every time is given up after 8 quick restarts. Catch inside the body to
@@ -9263,6 +9277,13 @@ a transparent link under the reserved `channels.` subtree, and `resolve_channel`
 the link's **target string** — a channel key is a redirect, so the target node need not
 exist (`resolve_channel`, [`intrinsics.cpp`](../src/cvc/state/state_exec/intrinsics.cpp)).
 
+The grant's mode fails closed, as `link:`'s does (§7.4): the scalar form `local: parent` is
+read-write; the map form `local: {to: parent, mode: ro|rw}` is read-only unless the mode is
+exactly `rw` (any case), a missing mode included. On a channel, read-only means **receive
+only**: `msg-recv` and `msg-pending` work, and `msg-send` raises a `PermissionError` before
+anything is sent on either bus or counted (`intrinsic_msg_send`). `resolve_channel` reports the
+planted link's writability, which `wire_holes` set from the mode.
+
 ### 8.1 Authoring surface
 
 ```yaml
@@ -11119,13 +11140,30 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 | verb | does |
 |---|---|
 | `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
-| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. A room's link also takes `calls` and `subscribe`, to serve the opener (below). |
 | `(relay-close H)` | closes it: `#t` when it was open. |
 | `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
 
 - **Where it stands** is under the document's root, at `relays.<H>`: `state` (`connecting`,
   `joined`, `ended` or `closed`), `error`, `pid` and `room`. A call's link is `joined` once the
   relay has written it into its room, which it does after the device proves the token's `dk`.
+- **A link that serves its opener** (libcvc 4.0.22). A document that joins a relay when the user
+  asks, rather than as it loads, opens a room's link with `calls` or `subscribe`:
+
+  ```lisp
+  (relay-open "grpcs://relay.example.com:7710"
+              (dict "room" "rooms" "name" "app" "subscribe" (list "svc")))
+  ```
+
+  - `calls` `#t`: while the link is open, the opener's `room-call` and `room-run` go through it,
+    not through its `relay:` block or the host's `--relay`. They answer `unavailable` until it
+    joins. Its `relay.status` (§9.8.3) is the link's.
+  - `subscribe`: published namespaces to mirror, a name or a list, linked read-only under the
+    opener's root as a `relay:` block's are (§9.8.3). It implies `calls`.
+  - One link serves a scope at a time: another `relay-open` with either option raises a
+    `ValueError` until it is closed. A call's link takes neither.
+  - `(relay-close H)` gives the calls back to the `relay:` block, or to none. A namespace it
+    mirrored stays linked, with what it last held.
 - **A call's link is one connection.** Its token is good for one, so once the relay refuses it or
   it is lost it has `ended`, with the relay's reason in `error` (`expired`, `full` or `refused`),
   and a new one takes a new token. A room token's link dials again as a `relay:` block's does.

@@ -4,8 +4,9 @@
 section 12 as its recommended answer, (a), on 2026-12-20 ("Take all recommended"), and the design
 is written to those answers. Section 15 (2026-12-20) amends it on Joe's word: a theme is an Ariadne
 document, read and never run, in place of a JSON format of its own. The sections it touches are
-rewritten to it in place (15.1 lists them), and its questions, Q14 to Q18, wait for Joe. Appendix A
-drafts a theme document's `theme:` block and appendix B maps each colour role onto each backend.
+rewritten to it in place (15.1 lists them). Joe settled its questions, Q14 to Q18 (15.3), as their
+recommended answers, (a), on 2026-12-21 ("Take all recommended"). Appendix A drafts a theme
+document's `theme:` block and appendix B maps each colour role onto each backend.
 Citations: spec §N is [ARIADNE_SPEC.md](../ARIADNE_SPEC.md), guide §N is
 [ARIADNE.md](../ARIADNE.md), shell 4.N is [ARIADNE_SHELL.md](ARIADNE_SHELL.md), SH17 4.N is
 [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md), SH18b N is
@@ -822,7 +823,7 @@ later (13).
 Each question had a recommendation, (a). Joe settled all thirteen as (a) on 2026-12-20 ("Take all
 recommended"), and the design above is written to them. The other options stay as the record
 of what was weighed. Section 15 makes a theme an Ariadne document without changing any of these
-answers; its own questions, Q14 to Q18, are in 15.3.
+answers; its own questions, Q14 to Q18, are in 15.3, which Joe settled the same way on 2026-12-21.
 
 - **Q1. The UI's size.** (a) The user's alone: the Appearance section's slider on hosts that have
   one, the `scale` leaf saved with the rest; themes carry font sizes and metrics, not a scale, so a
@@ -897,10 +898,8 @@ Each phase is one PR from master. TH1 stands alone; TH2 needs TH1; TH3, TH4 and 
 not each other; TH5 needs TH2 (and shows more once TH3 and TH4 are in); TH7 needs TH3; TH8 needs
 TH5; TH9 needs TH5. Every phase runs its tests in two `cvc::app`s with different themes (both
 orders, on threads) where it adds state of its own. The spec's and schema's entries move in with
-the code that reads them, as canvas 8 explains. The phases follow the settled answers (section 12)
-and offer no choice among them. Where they rest on Q14 to Q18 (15.3) they are written to those
-questions' recommendations, and the PR that records Joe's answers rewrites what an answer changes.
-TH1 starts only when Joe says to.
+the code that reads them, as canvas 8 explains. The phases follow the settled answers (section 12,
+and 15.3 for Q14 to Q18) and offer no choice among them. TH1 starts only when Joe says to.
 
 **TH1, the theme model** (GL-free; no UI). `inc/cvc/ariadne/ui_theme.h`,
 `src/cvc/ariadne/ui_theme.cpp`: `read_ui_theme`, which reads a theme document within its caps
@@ -1078,9 +1077,11 @@ What it does not bring is a theme that runs. A theme document is read as `app-in
 never run (Q14): the security of section 10 is the JSON format's, with YAML's own hazard (aliases
 that multiply) capped.
 
-### 15.3 Questions
+### 15.3 Questions, settled
 
-Each has a recommendation, (a), and the sections above are written to it. They wait for Joe.
+Each question had a recommendation, (a). Joe settled all five as (a) on 2026-12-21 ("Take all
+recommended"), and the sections above are written to them. The other options stay as the record
+of what was weighed.
 
 - **Q14. How a theme document is read.** (a) Read, never run: parsed as `read_app_info` parses a
   document, then the version gate and the schema check, then `meta:` and `theme:` as literal
@@ -1089,6 +1090,7 @@ Each has a recommendation, (a), and the sections above are written to it. They w
   the time of day, by what is open): a running program and its grants for every theme, and a look
   its author keeps changing. A theme application writing through `shares:` (Q9) already does that,
   under the user's grant.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
 - **Q15. What else a theme document holds.** (a) Nothing: `meta:` and `theme:` only. A document
   with any other top-level block is no theme (the catalogue skips it with a warning, *Install*
   refuses it, the loader ignores a `theme:` block in it with a warning). Opened on its own, a host
@@ -1098,11 +1100,13 @@ Each has a recommendation, (a), and the sections above are written to it. They w
   folders then hold programs that run when a theme is opened. (c) Any application's document may
   carry a `theme:` block, listed as a theme while the application is installed: section 13's
   `contributes: themes:`, now rather than later.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
 - **Q16. A document's default look by URI.** (a) An outermost document's literal
   `appearance: theme:` may name a theme document by URI (relative to the document, or `cvc://`;
   never `http(s)`), so an application ships its look beside it; it applies only where the user has
   chosen no theme (Q11, Q12), and the user's saved leaf stays an installed id. (b) Ids only: an
   application's look must be installed before a document can name it.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
 - **Q17. Building on another theme.** (a) `base:`, an installed theme's id: the base's values lie
   under the document's, key by key, and derivation runs on the result; chains of up to 4; a cycle
   refused; a missing base warns, and the theme resolves without it if it gives the four required
@@ -1110,10 +1114,12 @@ Each has a recommendation, (a), and the sections above are written to it. They w
   overrides as a document on the theme they chose. (b) None: each theme stands alone; derivation
   (3.3) already keeps a small theme short. (c) `import:` of the base document: `import:` brings
   units and functions (spec §8.2), and would take on data for every document.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
 - **Q18. The block's name.** (a) `theme:`, the word the Appearance section shows. A world's
   `theme:` is a key of a generated world's node inside `scene:` (2), never a top-level block, and
   the C++ keeps `ui_theme`. (b) `ui_theme:`, never confused with a world theme in a search, at the
   cost of a word the user never sees.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
 
 ## Appendix A. The `theme:` block (draft)
 

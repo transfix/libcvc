@@ -1109,6 +1109,9 @@ int main(int argc, char **argv) {
     }
 
     rt.set_warning_listener([&live](const std::string &w) { live(w); });
+    // A program's print while the screen is the UI's: to the log, held for the exit and counted,
+    // never over the frame (the ariadne-stdio design, IO-Q10). init:'s went out before the screen.
+    rt.set_print_listener([&live](const std::string &line) { live.print(line); });
     ari::FtxuiBackend::RunOptions run;
     if (o.fps > 0)
       run.fps = o.fps;
@@ -1133,7 +1136,9 @@ int main(int argc, char **argv) {
     } else {
       how = backend->run(rt, run);
     }
-    // The fullscreen screen is gone: every warning of the run, or how many went to stderr live.
+    // The fullscreen screen is gone: print writes to stdout again, and every warning of the run, or
+    // how many went to stderr live, with what the programs printed.
+    rt.set_print_listener(nullptr);
     live.summarize(rt.take_warnings());
     if (how.from_os) { // an OS signal the document didn't handle: report it the way a shell expects
       // ARIADNE_SHELL_SH17.md 4.8: the applications in processes of their own run the handlers it
