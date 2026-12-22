@@ -28,7 +28,17 @@
 //                                                  new token).
 //                                           token  a room token, and room its room (standup).
 //                                           name   the start of its participant id (call, link).
-//   (relay-close H)                       closes the link; #t when it was open.
+//                                           calls  #t: the link serves its opener's scope, as a
+//                                                  relay: block does. The scope's room-call and
+//                                                  room-run go through it while it is open
+//                                                  (unavailable until it joins), and its relay
+//                                                  status is at <scope>.relay. One link serves a
+//                                                  scope at a time. Not on a call's link.
+//                                           subscribe  published namespaces to mirror (a name or
+//                                                  a list), linked read-only under the opener's
+//                                                  scope; it implies calls.
+//   (relay-close H)                       closes the link; #t when it was open. A scope it served
+//                                         calls through its relay: block's again, or none.
 //   (device-sign-challenge URL CHALLENGE) signs a TX.WTF instance's guest challenge with this
 //                                         device's key for URL, the instance's base URL, and
 //                                         returns {key, signature} in base64url. The signed
