@@ -32,7 +32,19 @@
 //                                                  document's world alone into the room, where
 //                                                  the relay's world holds them; relay-close
 //                                                  hands them back (a world link, below).
-//   (relay-close H)                       closes the link; #t when it was open.
+//                                           calls  #t: the link serves its opener's scope, as a
+//                                                  relay: block does. The scope's room-call and
+//                                                  room-run go through it while it is open
+//                                                  (unavailable until it joins), and its relay
+//                                                  status is at <scope>.relay. One link serves a
+//                                                  scope at a time. Not on a call's link or a world
+//                                                  link.
+//                                           subscribe  published namespaces to mirror (a name or
+//                                                  a list), linked read-only under the opener's
+//                                                  scope; it implies calls.
+//   (relay-close H)                       closes the link; #t when it was open. A scope it served
+//                                         calls through its relay: block's again, or none; a
+//                                         world link's user is handed back.
 //   (device-sign-challenge URL CHALLENGE) signs a TX.WTF instance's guest challenge with this
 //                                         device's key for URL, the instance's base URL, and
 //                                         returns {key, signature} in base64url. The signed

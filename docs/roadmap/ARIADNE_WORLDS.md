@@ -1131,8 +1131,28 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   world (feet and reserve kept), its intent's drive axes (`avatar_intent::steer`, `throttle`,
   `brake`, on the wire as `intent.steer` / `.throttle` / `.brake`; §18.6) replace the vehicle's
   command, and it is where the vehicle is; out, the person stands beside it and the vehicle goes
-  back to its controller. The room's entities carry `driver`. Not yet: avatars that are vehicles,
-  a person driven by a navigator.
+  back to its controller. The room's entities carry `driver`. Not yet: avatars that are vehicles.
+- **Built (2026-12-06): a person driven by a navigator.** A world document's people
+  (`world: avatars: start:`, `person_start`: archetype, name, count, team, color, driver
+  `nav@1` or `none`, policy, speed, at/heading, and a goal, a route with loop, or neither, which
+  wanders) are bodies the server owns. `WorldPeople` (world_people.h), which `SceneWorld` runs
+  beside its vehicles, is their navigator and nothing else: one `sim_world` on the kinematic arm
+  over the world's grid (water deeper than walker@2's swim_depth blocked), a person a small, slow
+  vehicle that turns about in place (0.35 m round, its own pace, 1.5 m/s^2, never backing up),
+  sized into the trained policy's regime (0.4 normalized units per metre). Each person walks a
+  grid A* route (grid_nav's `astar` and `simplify`), corner to corner, its navigator driving
+  between them and steering round the others, the participants and the cars; the step's
+  displacement over the navigator's tick is the velocity it wants, which `walker_velocity` holds
+  clear of the cars' boxes. Their bodies are the holon's, under pid `world_person_pid(id)`
+  (`~n<id>`), run as its participants are (the walker, the energy books, a respawn at its start
+  when one falls off, the cars' braking and contacts), with the intents their navigator gives;
+  `holon::people()` lists them and `participants()` no longer does. A program steers one by
+  writing `people.<name or n<id>>.goal` ("x, y"). The relay sends them as the room's people
+  (room_people.h: `conf.rooms.<room>.people.n<id>.{name, archetype, team, color, driver,
+  policy}`, which only the relay writes; their poses beside the vehicles' on the pose stream), and
+  `client_pump` registers each one as a peer: played out, a body its walker meets, never
+  predicted. traffic.ari has six of its own: over a minute no car touches one while moving, every
+  car drives, and they walk 79 m (median) round the blocks (`ServerDocumentTest`).
 - **Navigators avoid everything they don't drive.** `nav@1` takes every other entity as a foreign
   agent (position, velocity, radius), avatars included, and passes on the right
   (`sim_world::set_foreign_agents`, `WorldVehicles::set_avoid`). **As built (OW4):**
@@ -1589,7 +1609,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 | OW0 | This section. | S |
 | OW1 | **Built** (2026-11-19). **The clock.** 1/120 s quanta everywhere, the navigator's tick 7 quanta; the trained policies checked at it (§18.1: they hold). | M |
 | OW2 | **Built** (2026-11-19, server side). **The holon runs the document's world.** `SceneWorld` on the holon's clock; avatars as bodies in it; `room_statics` replaced by the scene's bodies; vehicles beside the avatars, colliding. A test: a car shoves an avatar, an avatar stops a car. | L |
-| OW3 | **Started** (2026-11-19: the table and drivers, server side). **Generic entities.** One table; controller, driver and owner per entity; controller-shaped intents; participants own entities; one pose stream. | L |
+| OW3 | **Started** (2026-11-19: the table and drivers, server side; 2026-12-06: people a navigator drives, on the relay and in its clients, §18.4). **Generic entities.** One table; controller, driver and owner per entity; controller-shaped intents; participants own entities; one pose stream. | L |
 | OW4 | **Built** (2026-11-19). **Navigators avoid avatars.** Every entity a navigator doesn't drive is a foreign agent to it. | S |
 | OW5 | **Started** (2026-11-21, OW5a: the room's vehicles as kinematic boxes in the client's world; OW5b: the vehicle it drives predicted, on the kinematic plant; OW5c: the statics from the world document; OW5d: the dynamic plant predicted; OW5e: the dynamic4w plant predicted; OW5f: the relay's world switch and generated worlds followed; OW5g: the prediction on the world's ground; OW5h: the relay's surfaces; OW5i: the jolt plant predicted; OW5j: boats predicted; OW5k: the relay's document from a world pack; OW5l: a sea's waves under a predicted boat; OW5m: a vehicle's attitude in its pose; OW5n: a vehicle's spin and steering in its pose; OW5o: the room's vehicles in the car a client drives; OW5p: the room's avatars in it, and the room in a dynamic plant's car; OW5q: a sea the relay's storms grow; OW5r: a sample corrects all of a vehicle's motion). **Clients build the same world,** others kinematic at their playout, their own entity predicted by its controller. | L |
 | OW6 | **Started** (2026-11-20, OW6a: keyboard and mouse; OW6b: gamepads; OW6c: avatars that are vehicles). **Getting in and out of vehicles,** and avatars that are vehicles. OW6a: control schemes per kind (walk, car, boat), the drive axes as shares, brake and reverse apart, the jump, the ask and the rule, the client's prompt and chase camera. OW6b: gamepads (sticks, triggers, buttons per scheme), and their bindings in the Controls window. OW6c: an avatar archetype may be a vehicle, picked beside the look; a first-person walk under mouse look. | M |
@@ -1620,8 +1640,48 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   9 s): their remaining libm calls are nav's shared model's (nav/detail/dyn_bike.h, dyn_4w.h),
   whose `det::` would move the relay's trajectories at the last bit and wants the nav and GRL-SNAM
   parity owners' OK.
-- The cost of 120 Hz with many vehicles, measured on the relay before the stock worlds grow. A
-  world that does not need 120 Hz can run at 60 or less (§18.9).
+- **Measured (2026-12-04): the cost of 120 Hz with many vehicles, on the relay.** `relay_world_bench`
+  (src/cvc/tests/relay_world_bench.cpp; `relay_world_bench_smoke` keeps it from rotting) runs
+  arisrv's room step with no network, in its order: the server document's step, the server pump
+  (the holon, which steps the document's world: physics and the navigators' tick), then the
+  entities and the pose stream to every person as a viewer (20 ms round trip: a snapshot every
+  room step), each snapshot encoded as the transports send it. A fleet of Humvees on one plant
+  drives between rally points on a flat square; P people walk in it. The holon runs lockstep at the
+  room's 60 Hz (two quanta a room step at 120 Hz). arisrv logs the same split once a minute
+  (`[arisrv] room step: p50 p99 max | doc pump room | navigator`), and `WorldVehicles::
+  navigator_time()` counts the navigators' ticks.
+
+  Windows, Release, 20 hardware threads, 10 s measured after 2 s; the room step's mean and p99 in
+  ms against its 16.67 (the `room` column is the entities and the pose stream):
+
+  | plant, vehicles | people | 120 Hz mean / p99 | room | 60 Hz mean / p99 |
+  |---|---|---|---|---|
+  | kinematic 50 | 0 | 0.54 / 0.97 | 0.12 | 0.38 / 0.81 |
+  | kinematic 200 | 0 | 1.54 / 3.90 | 0.45 | 1.12 / 2.82 |
+  | kinematic 500 | 0 | 3.49 / 8.68 | 1.19 | 2.54 / 6.45 |
+  | kinematic 1000 | 0 | 7.11 / 18.05 | 2.52 | 4.54 / 10.55 |
+  | kinematic 50 | 64 | 10.46 / 15.97 | 4.87 | 8.41 / 13.20 |
+  | kinematic 200 | 64 | 16.82 / 25.40 | 11.06 | 14.04 / 21.64 |
+  | kinematic 500 | 64 | 35.49 / 50.31 | 28.24 | 37.84 / 70.57 |
+  | dynamic 50 / 200 / 500 | 0 | 1.24 / 3.90 / 7.76 | 0.1-0.8 | 1.71 / 5.85 / 16.46 |
+  | dynamic4w 50 | 0 | 3.97 / 6.08 | 0.32 | 7.78 / 42.45 |
+  | jolt 50 / 120 / 240 | 0 | 12.40 / 26.65 / 45.81 | 0.4-3.3 | 5.77 / 8.10 / 28.85 |
+
+  The kinematic rows ran at a core or more of the process's CPU; the box was shared with other
+  builds during the dynamic, dynamic4w and Jolt rows (0.3-0.8 cores), so those are upper bounds,
+  and the 60 Hz ones that read above 120 Hz's are that noise. What it shows:
+  - **Vehicles alone keep up:** 1000 kinematic vehicles are 43% of the room step at 120 Hz, 27% at
+    60 Hz; their navigators' tick, 7.5 ms at 1000, is the p99. Dynamic bicycles keep up to about
+    500. Jolt vehicles are the dearest (the FLEETS_AND_NIGHT_ROADMAP FL0 numbers: about 6 ms a
+    step at 240), so a world of them runs at 60 Hz (§18.9).
+  - **The viewers are the wall, not the vehicles:** 64 people add about 5 ms to the pump (their
+    avatars and intents) and, with 200 vehicles, 11 ms to the room step, nearly all of it the pose
+    stream's per-viewer encoding (each viewer's snapshot built from every entity: viewers times
+    entities, each step). 64 people and 200 kinematic vehicles fill the room step at 120 Hz.
+    The levers, in order: each viewer's area of interest for entities (built since: the next item,
+    which cuts the entities each viewer is sent), encoding each entity's quantized pose once a step rather than
+    once a viewer (pose_stream.cpp's per-viewer copies), and 60 Hz for a world that does not need
+    120.
 - **Built (2026-12-04): an area of interest for entities.** Each viewer is sent only the entities
   near it (`room_pose_relay::config::entity_enter_m`, `step_entity_interest`): one comes in at once
   within the radius, measured in plan from where the viewer is (its vehicle while it drives one),
@@ -2007,8 +2067,8 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
   avatar world and a boat's model alike. Given the relay's own poses, the mirror is the relay's
   wake to the bit over 240 wave steps; from a client's playout it is 3.3 mm off waves up to
   8.8 cm, 3 ticks behind (`AriadneOneWorld`, `PhysicsWakeReplica`; quantized as the stream sends
-  poses, 0.78 mm at worst). Not yet: the world's people as wave-makers by pid (with OW3's
-  merge); a body only the relay knows (a scene's boat node, a crate) is missing from a client's
+  poses, 0.78 mm at worst). The world's people (§18.4) are wave-makers by their pids too.
+  Not yet: a body only the relay knows (a scene's boat node, a crate) is missing from a client's
   mirror; the last 0.1-0.25 s of other bodies' waves, which the playout has not shown yet; a
   late joiner's mirror starts empty (the relay's older waves are missing until they leave through
   the sponge); not run live.
