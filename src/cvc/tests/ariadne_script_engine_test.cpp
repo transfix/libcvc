@@ -342,6 +342,53 @@ TEST_F(ScriptEngineTest, AReloadUnloadsTheLastDocumentFirst) {
   (void)lane;
 }
 
+// W-1 (cvc/state/state_exec/activation.h): a slice says how it ended as a guest's poll and a
+// scheduler's pick do, and an activation's poll() is its step() and that. Its steps are what it
+// charged; a throw is the trapped end, and goes on up as from step().
+TEST(ScriptSliceOutcome, ASliceEndsInOneOfThePollStates) {
+  using se::poll_state;
+  using se::poll_wait;
+  const auto poll = [](const std::function<void(ScriptSlice &)> &body) {
+    ScriptedActivation a([&](ScriptSlice &s, int) { body(s); });
+    ScriptSlice s;
+    const se::poll_result r = a.poll(s);
+    EXPECT_EQ(a.steps, 1);
+    const se::poll_result again = s.outcome();
+    EXPECT_EQ(again.state, r.state);
+    EXPECT_EQ(again.steps, r.steps);
+    return r;
+  };
+  se::poll_result r = poll([](ScriptSlice &s) { s.charge(3); });
+  EXPECT_EQ(r.state, poll_state::sliced);
+  EXPECT_EQ(r.wait, poll_wait::none);
+  EXPECT_EQ(r.steps, 3u);
+  r = poll([](ScriptSlice &s) {
+    s.charge(2);
+    s.charge(5);
+    s.finish(se::value_t(std::int64_t(7)));
+  });
+  EXPECT_EQ(r.state, poll_state::done);
+  EXPECT_EQ(r.wait, poll_wait::none);
+  EXPECT_EQ(r.steps, 7u);
+  r = poll([](ScriptSlice &s) { s.yield_frame(); });
+  EXPECT_EQ(r.state, poll_state::waiting);
+  EXPECT_EQ(r.wait, poll_wait::frame);
+  EXPECT_EQ(r.steps, 0u);
+  r = poll([](ScriptSlice &s) { s.await(se::value_t()); });
+  EXPECT_EQ(r.state, poll_state::waiting);
+  EXPECT_EQ(r.wait, poll_wait::future);
+  r = poll([](ScriptSlice &s) {
+    s.charge(1);
+    s.call("state-get", {se::value_t(std::string("x"))});
+  });
+  EXPECT_EQ(r.state, poll_state::waiting);
+  EXPECT_EQ(r.wait, poll_wait::call);
+  EXPECT_EQ(r.steps, 1u);
+  ScriptedActivation throws([](ScriptSlice &, int) { throw std::runtime_error("trapped"); });
+  ScriptSlice s;
+  EXPECT_THROW(throws.poll(s), std::runtime_error);
+}
+
 // An activation runs as a process of the document's program lane, named as (ps) shows it, a
 // slice at a time; slices that need no frame run in the drain that starts them, and its result
 // reaches on_done.
