@@ -50,6 +50,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -156,7 +157,7 @@ std::optional<cvc::model> read_untrusted_model(cvc::app &app, const std::string 
 } // namespace
 
 bool scene_package_ref(const std::string &uri, std::string &package, std::string &path) {
-  static const std::string kScheme = "cvcpkg://";
+  constexpr std::string_view kScheme = "cvcpkg://"; // read-only: no static string to build
   if (uri.compare(0, kScheme.size(), kScheme) != 0)
     return false;
   const std::string rest = uri.substr(kScheme.size());
@@ -166,7 +167,7 @@ bool scene_package_ref(const std::string &uri, std::string &package, std::string
   const std::size_t name = rest.find('/', org + 1);
   if (name == std::string::npos || name == org + 1 || name + 1 >= rest.size())
     return false;
-  package = kScheme + rest.substr(0, name);
+  package = std::string(kScheme) + rest.substr(0, name);
   path = rest.substr(name + 1);
   return true;
 }

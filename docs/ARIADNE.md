@@ -377,6 +377,20 @@ ari run --log /tmp/ari.log app.ari     # or: ARIADNE_LOG=/tmp/ari.log ari run ap
 tail -f /tmp/ari.log                   # in another terminal
 ```
 
+**What a program prints, while the screen is the UI's.** Under `ari run` standard output is the
+screen, so a program's `(print ...)` never writes there. `AppRuntime::set_print_listener` takes
+every program's print in place of stdout (`Runtime::set_print_capture`), and hears each line at the
+drain, oldest first. Between two drains the runtime keeps the newest 1000 lines; a program that
+prints more loses the oldest, and the drain says how many in a warning. `ari run` and
+`arigl run --terminal` hand each line
+to its `LiveWarnings`, which escapes its control characters (`\xNN`, as `print` does on a
+terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3) and sends it where a warning goes: to the log
+as `ari: print: ...`, and to stderr as it comes when stderr is not the terminal. Otherwise it keeps
+the newest 200 lines and lists them when the screen closes. Either way it counts them at exit. An
+`init:` program's lines go out before the screen starts, to stdout, escaped when that is a
+terminal. `snapshot`, `check`, `test` and arigl's window, which does not own the terminal, print
+to stdout as before.
+
 **Keeping a resident running.** An exception a resident doesn't catch ends its process. The
 runtime restarts it (§2.3), but the activation that raised is lost, and so is any request it had
 in flight. One that raises every time is given up after 8 quick restarts. Catch inside the body to
@@ -1114,8 +1128,11 @@ The built-in top-level keys (`is_builtin_block`,
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
 state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
 args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
-notifications  context_menu  main_window  front  contributes
+notifications  context_menu  main_window  front  contributes  dsl
 ```
+
+`dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
+([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
 `tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).
@@ -1147,7 +1164,7 @@ fragment pulled in by `load:` carries its own `meta` and is gated independently
 new for this build warns and is an empty group, and a `mounts:` entry is refused when it opens.
 `schema` is the `.ari` schema version the document is written to (default 1,
 `kAriSchemaVersion`); one this build does not have is refused at the same point, the same way
-(§14.1).
+(§14.1). `test_only: true` marks a library only a test run imports (§6.2, §13).
 
 ```yaml
 meta:
@@ -5654,8 +5671,9 @@ on_tick: |
     (chat-ui-step "chat" (state-get "room.token")))
 ```
 
-`src/ari/tests/chat_component.ari` tests the components' logic under `ari test`. It stands in for
-the room verbs with functions. `src/arigl/tests/chat_driver.ari` and `chat_two_clients.sh` run
+`src/ari/tests/chat_component.ari` tests the components' logic under `ari test`. The room verbs are
+played by the fake room, `cvc://testing/room.ari` (§13, "Stubbing host verbs"), which a document's
+own tests can import too. `src/arigl/tests/chat_driver.ari` and `chat_two_clients.sh` run
 scripted arigl clients through a local arisrv: one posts, a late joiner pages back through
 everything, the two exchange direct messages, and a third checks it was pushed none of them.
 
@@ -8065,7 +8083,10 @@ list) through the shared resolver relative to the document's `base_dir`, merges 
 and cycle-guards on the resolved `canonical` identity (in `process_imports`,
 [`loader.cpp`](../src/cvc/ariadne/loader.cpp)), capped at `kMaxImportDepth = 32` /
 `kMaxImports = 4096` (`loader.cpp`'s constants). Local units
-override imported ones. This is how a document composes a library of shipped panels.
+override imported ones. This is how a document composes a library of shipped panels. A library
+whose `meta:` says `test_only: true`, such as `cvc://testing/stubs.ari`, is imported only by a test
+run (`ari test`, `arigl test`) and skipped with a warning anywhere else (§13, "Stubbing host
+verbs").
 
 An entry may be `{uri: URI, optional: true}`: a library the host may not have (a component
 newer than it), whose absence is no warning, so `ari test` does not fail on it. A document's
@@ -8371,7 +8392,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
 | `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5). For an isolated document it lists, since threaded execution's S2c, those in the document's action and spawn groups too, after its own group's, as each group last published them |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
-| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
@@ -9257,6 +9278,13 @@ Cross-scope sharing reuses the §7 hole mechanism: a mount's `channels:` grant l
 a transparent link under the reserved `channels.` subtree, and `resolve_channel` follows
 the link's **target string** — a channel key is a redirect, so the target node need not
 exist (`resolve_channel`, [`intrinsics.cpp`](../src/cvc/state/state_exec/intrinsics.cpp)).
+
+The grant's mode fails closed, as `link:`'s does (§7.4): the scalar form `local: parent` is
+read-write; the map form `local: {to: parent, mode: ro|rw}` is read-only unless the mode is
+exactly `rw` (any case), a missing mode included. On a channel, read-only means **receive
+only**: `msg-recv` and `msg-pending` work, and `msg-send` raises a `PermissionError` before
+anything is sent on either bus or counted (`intrinsic_msg_send`). `resolve_channel` reports the
+planted link's writability, which `wire_holes` set from the mode.
 
 ### 8.1 Authoring surface
 
@@ -10444,11 +10472,13 @@ on_tick: |
         max_speed: 4.0             # the veto: the fastest an intent may ask for (m/s)
         allow_vertical: false
         energy: { enabled: true, force_max: 840, power_max: 1200, power_rest: 300,
-                  reserve_max: 30000, transport_cost: 0.2, empty: rest, recover_fraction: 0.25 }
+                  reserve_max: 30000, transport_cost: 0.2, run_cost: 0.4, empty: rest,
+                  recover_fraction: 0.25 }
     controllers:                   # walker@2: walker@1 on land, wading and swimming in water
-      walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, wade_depth: 0.3,
-                  swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0, swim_sprint: 1.8,
-                  swim_force: 300, dive_speed: 0.8, climb_height: 0.6, swim_cost: 0.8 } }
+      walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, run_speed: 4.0,
+                  wade_depth: 0.3, swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0,
+                  swim_sprint: 1.8, swim_force: 300, dive_speed: 0.8, climb_height: 0.6,
+                  swim_cost: 0.8 } }
   ```
 
   - **Each key left out keeps the default**, which is the block above. Archetypes, when given,
@@ -11112,13 +11142,30 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 | verb | does |
 |---|---|
 | `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
-| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. A room's link also takes `calls` and `subscribe`, to serve the opener (below). |
 | `(relay-close H)` | closes it: `#t` when it was open. |
 | `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
 
 - **Where it stands** is under the document's root, at `relays.<H>`: `state` (`connecting`,
   `joined`, `ended` or `closed`), `error`, `pid` and `room`. A call's link is `joined` once the
   relay has written it into its room, which it does after the device proves the token's `dk`.
+- **A link that serves its opener** (libcvc 4.0.22). A document that joins a relay when the user
+  asks, rather than as it loads, opens a room's link with `calls` or `subscribe`:
+
+  ```lisp
+  (relay-open "grpcs://relay.example.com:7710"
+              (dict "room" "rooms" "name" "app" "subscribe" (list "svc")))
+  ```
+
+  - `calls` `#t`: while the link is open, the opener's `room-call` and `room-run` go through it,
+    not through its `relay:` block or the host's `--relay`. They answer `unavailable` until it
+    joins. Its `relay.status` (§9.8.3) is the link's.
+  - `subscribe`: published namespaces to mirror, a name or a list, linked read-only under the
+    opener's root as a `relay:` block's are (§9.8.3). It implies `calls`.
+  - One link serves a scope at a time: another `relay-open` with either option raises a
+    `ValueError` until it is closed. A call's link takes neither.
+  - `(relay-close H)` gives the calls back to the `relay:` block, or to none. A namespace it
+    mirrored stays linked, with what it last held.
 - **A call's link is one connection.** Its token is good for one, so once the relay refuses it or
   it is lost it has `ended`, with the relay's reason in `error` (`expired`, `full` or `refused`),
   and a new one takes a new token. A room token's link dials again as a `relay:` block's does.
@@ -12657,6 +12704,87 @@ TAP version 13 instead: the plan, `ok N - doc # detail` or `not ok N - doc # det
 failure as a `# ` line, with no summary. A document's own `(print ...)` output goes to stdout
 between the lines. `ari test` exits 0 when every document passed, 1 when any failed, and 2 on a
 usage error.
+
+**Stubbing host verbs: `cvc://testing/stubs.ari`.** A document's code calls host verbs that a test
+cannot use as they are: `ari` has no relay for the room and chat verbs, and a test of what a
+document does with a reply must choose the reply. A test plays such a verb with a function of its
+name (§6.6), and the stub library, which it imports, does the rest: the function's body is
+`(stub-call VERB ARGS)`, which records the call and answers what the test said.
+
+```yaml
+meta: { min_libcvc: 4.0.19 }
+import: cvc://testing/stubs.ari
+functions: |
+  (defun http-get (&rest a) (stub-call "http-get" a))   ; (&rest a): all the arguments, a list
+  (defun check-version ()
+    (state-set "latest" (get-attr (http-get "https://example.org/version") "body")))
+tests:
+  reads_the_version: |
+    (stub-reply "http-get" (dict "status" 200 "body" "4.0.19"))
+    (check-version)
+    (assert (= (state-get "latest") "4.0.19"))
+    (assert (= (stub-count "http-get") 1))
+    (assert (= (stub-last "http-get") (list "https://example.org/version")))
+  offline: |
+    (stub-raise "http-get" "network is off")
+    (assert (= (try (check-version) (catch (RuntimeError e) (get-attr e "message")))
+               "network is off"))
+```
+
+A function the document defines replaces a host verb of the same name in its programs, so the stub
+plays the verb for every program of the document: its actions, its residents and its imported
+components' functions, as well as its tests. What a stub answers, at each call, is the first of:
+
+| set by | answer |
+|---|---|
+| `(stub-replies VERB LIST)` | `LIST`'s values, one per call, for the calls made after it is set |
+| `(stub-raise VERB MESSAGE)` | a `RuntimeError` with `MESSAGE` |
+| `(stub-reply VERB VALUE)` | `VALUE`, every call |
+| `(stub-call-or VERB ARGS DEFAULT)` in place of `stub-call` | `DEFAULT`: a fake that answers from a model of its own |
+
+and with none of them, `stub-call` raises a `RuntimeError` that says no reply is set.
+`stub-reply` and `stub-raise` replace each other. A reply goes through `json-encode` (§10.4): it is
+nil, a bool, a number, a string, a list or a dict, never bytes or a function. The calls are
+recorded whatever the stub answers: `(stub-count VERB)` is how many there were, `(stub-calls VERB)`
+their argument lists, oldest first (the last 100), and `(stub-last VERB)` the last one's, or nil.
+An argument JSON cannot hold is recorded as its printed form. `(stub-reset VERB...)` forgets what
+the verbs answer and were asked, and with no verb, every stub.
+
+A document's programs are processes that share no values, so the stubs keep what they are told and
+asked in the state tree, under `stubs.<verb>` below the program's prefix: a test, the document's
+actions and its residents share it, and a call takes its number with `state-incr`, so two programs
+that call at once each record their own. The library's forms count toward the calling program's
+step cap (an action's is 5000, §2.2). Measured under `ari test`, a call costs about 110 steps when
+the default answers it and 200 when a test set the reply; `stub-reply` costs about 140,
+`stub-count` 60, and `stub-calls` 35 per call it returns, so a test that reads a full window of 100
+spends most of its steps on it. The read lane (`bind:`, `visible_when:`) has no functions, so a stub
+cannot play a verb a reactive expression calls.
+
+**Only a test run imports it.** `stubs.ari` is a test-only library: its `meta:` says
+`test_only: true`. `ari test` and `arigl test` import such a library; any other run (`ari run`,
+`snapshot`, `check`, an app that loads the document) skips the import with a warning, its functions
+and units with it, so a stub never plays a verb in an application. A repository's own fake can say
+`test_only: true` too, and a test-only library may import another (`room.ari` imports
+`stubs.ari`). A C++ test that loads a document to run its tests turns the same switch on
+with `set_test_run(app, true)` ([`loader.h`](../inc/cvc/ariadne/loader.h)).
+
+**The fake room: `cvc://testing/room.ari`.** The chat and roster verbs of §5.16 as stubs over a
+room the test builds, with no relay. `(room-fake-message CH NAME TEXT)` posts NAME's message on a
+channel (`""` the room, or a peer's pid), `(room-fake-held-from CH SEQ)` makes the client hold a
+channel's messages from SEQ on (and with 0, the older page `chat-more` asked for arrives),
+`(room-fake-dm PEER NAME)` makes a conversation, and `(room-fake-join ENTRY)`, `room-fake-leave`,
+`(room-fake-bridge ENTRY)` and `room-fake-unbridge` fill the roster. The verbs answer from that
+room, and each is a stub: `stub-reply` and the others replace the room's answer, as
+`(stub-reply "room-bridged-rev" 7)` holds the bridged users' rev while the room changes.
+`chat-post` and `chat-more` record every call (`(stub-last "chat-post")` is what the document
+posted). The reads (`chat-rev`, `chat-info`, `chat-messages`, `chat-conversations`, `room-roster`,
+`room-bridged-count`, `room-bridged-rev`), which a document calls every frame, record theirs only
+once a test sets their answer or calls `(stub-watch VERB)`: unset, a read costs about 35 steps more
+than the room's answer, where a recorded call costs about 85. A library of fakes of its own does the
+same with `stub-at` and `stub-read-at` (see `stubs.ari`).
+[`src/ari/tests/chat_component.ari`](../src/ari/tests/chat_component.ari) tests the chat and users
+components on it, and [`src/ari/tests/stubs_library.ari`](../src/ari/tests/stubs_library.ari) tests
+the library. Both libraries are installed beside the components (`share/libcvc/ariadne/testing`).
 
 **`arigl test [flags] doc.ari...`.** The same run on the GL runtime, for a document whose tests
 need its scene: a `volume_grid`'s segmentation, a `mesh_lab` or `fe_lab` request, a `contour_lab`

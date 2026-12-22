@@ -1618,6 +1618,25 @@ TEST_F(DataStepsStateJson, StateFromJsonLoadsWhatJsonLoadsASliceAStep) {
   EXPECT_EQ(root("deep").json(), doc);
 }
 
+// A typed value keeps its type through state-json and state-from-json: the document lists its
+// type name (state_json.h's ".types"), so state-ref reads the copy as the type state-put wrote.
+TEST_F(DataStepsStateJson, TypedValuesKeepTheirTypes) {
+  const int pid =
+      submit("(begin (state-put \"src.n\" 5) (state-put \"src.f\" 2.5)"
+             " (state-put \"src.b\" #t) (state-set \"src.s\" \"hi\")"
+             " (state-from-json \"dst\" (state-json \"src\"))"
+             " (str-concat (+ (state-ref \"dst.n\") 1) \" \" (state-ref \"dst.f\")"
+             " \" \" (if (state-ref \"dst.b\") \"yes\" \"no\") \" \" (state-ref \"dst.s\")))");
+  sched.sync_run();
+  ASSERT_EQ(sched.get_process_info(pid)->status, process_status::terminated) << error(pid);
+  EXPECT_EQ(std::get<std::string>(sched.get_result(pid)->v), "6 2.5 yes hi");
+  EXPECT_EQ(root("dst.n").valueTypeName(), "int");
+  EXPECT_EQ(root("dst.f").valueTypeName(), "double");
+  EXPECT_EQ(root("dst.b").valueTypeName(), "bool");
+  EXPECT_EQ(root("dst.s").valueTypeName(), "std::string");
+  EXPECT_NE(root("src").json().find("\".types\""), std::string::npos);
+}
+
 TEST_F(DataStepsStateJson, OtherProcessesRunBetweenSlices) {
   root("state_exec.defaults.data.step_nodes").value("4");
   const int slow = submit("(state-json \"wide\")");
