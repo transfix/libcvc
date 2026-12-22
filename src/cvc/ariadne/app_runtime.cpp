@@ -2120,6 +2120,7 @@ void AppRuntime::drain_end() {
   }
   drive_mount_worlds();
   collect_warnings();
+  collect_prints();
   for (EngineUse &e : engines_) // the engines' frame and watch hooks
     e.lane->frame();
   for (std::size_t i = 0; i < frameHooks_.size(); ++i) {
@@ -2674,6 +2675,29 @@ std::vector<std::string> AppRuntime::take_warnings() {
 
 void AppRuntime::set_warning_listener(std::function<void(const std::string &)> listener) {
   warningListener_ = std::move(listener);
+}
+
+void AppRuntime::set_print_listener(std::function<void(const std::string &)> listener) {
+  if (!listener) {
+    rt_.set_print_capture(false);
+    collect_prints(); // what is still queued goes to the listener it was printed for
+  }
+  printListener_ = std::move(listener);
+  if (printListener_)
+    rt_.set_print_capture(true);
+}
+
+void AppRuntime::collect_prints() {
+  if (!printListener_)
+    return;
+  std::size_t dropped = 0;
+  std::vector<std::string> lines = rt_.take_print_lines(&dropped);
+  if (dropped) // the oldest went: said before the lines that came after them
+    add_warning("ari: print: " + std::to_string(dropped) +
+                " print lines dropped: a program printed more than " +
+                std::to_string(Runtime::kPrintLines) + " between two frames");
+  for (const std::string &line : lines)
+    printListener_(line);
 }
 
 // §5.24 a warning of the AppRuntime's own (the Runtime posts its own) to the app's feed.
