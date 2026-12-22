@@ -388,6 +388,14 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --client-arg=--relay-room --client-arg=ctest --client-arg=--relay-ca
                        "--client-arg=${_srv_tests}/tls/ca.pem"
                        "--client-arg=${_srv_tests}/call_client.ari")
+      # A link a document opens at run time serves its scope (relay-open's calls and subscribe):
+      # tests/call_link_client.ari, joined by --relay with no relay: block, against the same
+      # program.
+      add_test(NAME arisrvx_room_call_link
+               COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                       --scheme grpc ${_call_relay} --client-arg=--relay-room --client-arg=ctest
+                       --client-arg=--set "--client-arg=link.url={url}"
+                       "--client-arg=${_srv_tests}/call_link_client.ari")
       add_test(NAME arisrvx_room_call_tls_needs_its_ca
                COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
                        --scheme grpcs --host localhost ${_call_relay} ${_tls} --client-only
@@ -412,7 +420,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--relay-arg=${_srv_tests}/client_programs_server.ari" --client-only
                        --client-arg=--relay-room --client-arg=ctest
                        "--client-arg=${_srv_tests}/client_programs.ari")
-      list(APPEND _call_tests arisrvx_room_call_grpc arisrvx_room_call_grpcs
+      list(APPEND _call_tests arisrvx_room_call_grpc arisrvx_room_call_grpcs arisrvx_room_call_link
            arisrvx_room_call_tls_needs_its_ca arisrv_room_call_unavailable
            arisrv_room_call_program)
       # Mounted applications' relays (transfix/libcvc#1683, ARIADNE.md §9.8.3): two catalog
@@ -535,6 +543,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
         list(APPEND _call_tests ${_name})
       endforeach()
       ari_document_tests_cover(tests/call_client.ari BY arisrvx_room_call_grpc)
+      ari_document_tests_cover(tests/call_link_client.ari BY arisrvx_room_call_link)
       ari_document_tests_cover(tests/call_unavailable.ari BY arisrv_room_call_unavailable)
       ari_document_tests_cover(tests/client_programs.ari BY arisrv_room_call_program)
       ari_document_tests_cover(tests/mounted_apps.ari BY arisrvx_mounted_apps_relay_grpc)
