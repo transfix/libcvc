@@ -1990,6 +1990,16 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
 # What the main window shows (ARIADNE_SHELL.md 4.14, main_window:): its leaves and its geometry.
 list(APPEND SOURCE_FILES ariadne/main_window.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
+# A canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1): the display list in state,
+# its shapes' geometry, hit testing and a coverage rasterizer. GL-free.
+list(APPEND SOURCE_FILES ariadne/canvas.cpp ariadne/canvas_path.cpp ariadne/canvas_raster.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/canvas.h)
+# Its raster goldens (src/cvc/tests/data/canvas-goldens) hold on every platform within 1 a
+# channel: no FMA contraction (clang's default on the aarch64 macOS lanes).
+if(NOT MSVC)
+  set_source_files_properties(ariadne/canvas.cpp ariadne/canvas_path.cpp ariadne/canvas_raster.cpp
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 # A document's settings kept across runs (ARIADNE_SHELL.md 4.13, saved:): the format, the
 # owner-only file natively and localStorage in the browser.
 list(APPEND SOURCE_FILES ariadne/saved_settings.cpp)
