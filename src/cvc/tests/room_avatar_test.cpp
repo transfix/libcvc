@@ -238,6 +238,7 @@ TEST(RoomAvatar, ThePolicyAndAReserveRoundTrip) {
   p.power_rest = 150.0;
   p.reserve_max = 12000.0;
   p.transport_cost = 0.25;
+  p.run_cost = 0.5;
   p.empty = cvc::ariadne::avatar_energy_policy::when_empty::stop;
   p.recover_fraction = 0.5;
   conf::write_avatar_policy(app, "r", policy);
@@ -250,6 +251,7 @@ TEST(RoomAvatar, ThePolicyAndAReserveRoundTrip) {
   EXPECT_DOUBLE_EQ(q.power_rest, 150.0);
   EXPECT_DOUBLE_EQ(q.reserve_max, 12000.0);
   EXPECT_FLOAT_EQ(static_cast<float>(q.transport_cost), 0.25f);
+  EXPECT_FLOAT_EQ(static_cast<float>(q.run_cost), 0.5f);
   EXPECT_EQ(q.empty, cvc::ariadne::avatar_energy_policy::when_empty::stop);
   EXPECT_DOUBLE_EQ(q.recover_fraction, 0.5);
   p.enabled = false;
@@ -373,7 +375,7 @@ TEST(RoomAvatar, ThePanelPublishesTheBudgetLedgerAndHistory) {
   }
   ASSERT_TRUE(panel.ready());
   EXPECT_EQ(panel.reserve_history().size(), 8u) << "capped at its capacity";
-  EXPECT_GT(panel.power_history().back(), 500.0) << "walking at 4 m/s spends ~549 W";
+  EXPECT_GT(panel.power_history().back(), 1000.0) << "running at 4 m/s spends ~1.1 kW";
   panel.publish(app, "ui.docs.conf");
   const auto get = [&](const std::string &k) {
     cvc::state *n = app.root().findDescendant("ui.docs.conf.self.avatar." + k);
@@ -388,7 +390,19 @@ TEST(RoomAvatar, ThePanelPublishesTheBudgetLedgerAndHistory) {
   EXPECT_EQ(get("ledger.swam"), "none") << "not a stroke yet";
   EXPECT_EQ(get("body"), "0.50 x 0.50 x 1.70 m box, 70 kg");
   EXPECT_EQ(get("policy.reserve"), "30.0 kJ");
-  EXPECT_EQ(get("policy.sustains"), "2.2 m/s");
+  // Past its 2 m/s walk carrying costs more (rising to running's price at its 4 m/s run): 300 W
+  // carries it at 2.09 m/s.
+  EXPECT_EQ(get("policy.sustains"), "2.1 m/s");
+  EXPECT_EQ(get("policy.running"), "1.10 kW at 4.0 m/s");
+  EXPECT_EQ(get("policy.running_tip"),
+            "Run held, you ask 4.0 m/s for 2.0 walking. Above a walk, carrying costs more, up to "
+            "0.40 x m g |v| at 4.0 m/s: 275 J a metre against 137.");
+  EXPECT_EQ(get("policy.carrying_tip"),
+            "Walking, carrying your weight along costs 0.20 x m g |v|: 137 J a metre.");
+  // It asks 4 m/s, its run_speed: a run, at running's price, on its own line.
+  const std::string ran = get("ledger.ran");
+  EXPECT_NE(ran.find(" m for "), std::string::npos) << ran;
+  EXPECT_NE(ran.find(" J/m"), std::string::npos) << ran;
   EXPECT_EQ(get("policy.sustains_tip"),
             "The speed resting power keeps up for as long as you like.");
   EXPECT_EQ(get("policy.push"), "840 N") << "a short value; what it means is its tip";
@@ -402,6 +416,126 @@ TEST(RoomAvatar, ThePanelPublishesTheBudgetLedgerAndHistory) {
   const std::string reserve = get("history.reserve");
   EXPECT_EQ(std::count(reserve.begin(), reserve.end(), ','), 7) << "eight samples";
   EXPECT_EQ(get("history.window"), "the last 2 s");
+}
+
+// A robot's draw (humanoid@1) round-trips through the tree, rounded as written; a person has none.
+TEST(RoomAvatar, ARobotsDrawRoundTrips) {
+  cvc::app app;
+  conf::avatar_robot_energy r;
+  EXPECT_FALSE(conf::read_avatar_robot_energy(app, "r", "A", r)) << "none written yet";
+  cvc::ariadne::avatar_energy e;
+  EXPECT_EQ(conf::avatar_robot_energy_of(e).drawn(), 0.0) << "a person: no robot";
+  e.robot_mass = 33.34;
+  e.power = 263.4;
+  e.ledger.peak_power = 423.6;
+  e.ledger.robot_motors = 331.2;
+  e.ledger.robot_copper = 450.6;
+  e.ledger.robot_idle = 533.5;
+  e.ledger.robot_charged = 12.0;
+  e.ledger.distance = 4.4831;
+  e.ledger.time = 5.04;
+  e.ledger.ran = 512.4;
+  e.ledger.ran_distance = 1.2049;
+  conf::write_avatar_robot_energy(app, "r", "A", conf::avatar_robot_energy_of(e));
+  ASSERT_TRUE(conf::read_avatar_robot_energy(app, "r", "A", r));
+  EXPECT_EQ(r.power, 263.0);
+  EXPECT_EQ(r.peak, 424.0);
+  EXPECT_EQ(r.motors, 331.0);
+  EXPECT_EQ(r.copper, 451.0);
+  EXPECT_EQ(r.idle, 534.0);
+  EXPECT_EQ(r.charged, 12.0);
+  EXPECT_DOUBLE_EQ(r.distance, 4.48);
+  EXPECT_DOUBLE_EQ(r.time, 5.0);
+  EXPECT_DOUBLE_EQ(r.mass, 33.3);
+  EXPECT_EQ(r.drawn(), 331.0 + 451.0 + 534.0);
+  EXPECT_EQ(r.ran, 512.0);
+  EXPECT_DOUBLE_EQ(r.ran_distance, 1.20);
+  // A relay from before the run line publishes none of it: read as 0, the rest as written.
+  cvc::state *ran = app.root().findDescendant(
+      conf::room_participant_path("r", "A") + cvc::state::SEPARATOR + "energy" +
+      cvc::state::SEPARATOR + "robot" + cvc::state::SEPARATOR + "ran");
+  ASSERT_NE(ran, nullptr);
+  ran->value(std::string());
+  conf::avatar_robot_energy older;
+  ASSERT_TRUE(conf::read_avatar_robot_energy(app, "r", "A", older));
+  EXPECT_EQ(older.ran, 0.0);
+  EXPECT_EQ(older.motors, 331.0);
+}
+
+// A G1's owner whose client runs a box in its place (it does not predict robots) sees the robot's
+// draw in the Avatar window, the relay's figures, not the box's: the box spends nothing, its power
+// is the robot's, and its reserve stays where it was (not charged).
+TEST(RoomAvatar, ThePanelShowsTheRelaysRobotForAStandIn) {
+  cvc::app app;
+  cvc::ariadne::holon_config cfg;
+  cfg.physics = true;
+  cvc::ariadne::world_rules &rules = cfg.rules;
+  rules.controllers.push_back(cvc::ariadne::avatar_controller{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  rules.archetypes.front().controllers = {"humanoid@1"};
+  rules.archetypes.front().body = cvc::ariadne::avatar_body{35.0, 0.45, 1.32};
+  cvc::ariadne::holon client(cvc::ariadne::holon_role::client, cfg);
+  if (!client.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_static floor;
+  floor.center = cvc::physics::vec3{0.0, 0.0, -0.1};
+  floor.half_extents = cvc::physics::vec3{200.0, 200.0, 0.1};
+  client.set_statics({floor}, 1);
+  client.add_participant("A", /*local=*/true);
+  ASSERT_EQ(client.walker("A"), nullptr) << "a box stands in for the robot";
+  conf::avatar_panel panel(/*period=*/0.25, /*capacity=*/8);
+  const auto get = [&](const std::string &k) {
+    cvc::state *n = app.root().findDescendant("ui.docs.conf.self.avatar." + k);
+    return n ? n->value() : std::string("<missing>");
+  };
+  client.set_intent("A", cvc::ariadne::avatar_intent{cvc::physics::vec3{0.8, 0.0, 0.0}});
+  const double dt = client.clock().fixed_dt();
+  client.advance(dt);
+  panel.update(client, app, "room", "A", dt);
+  panel.publish(app, "ui.docs.conf");
+  EXPECT_TRUE(panel.robot());
+  EXPECT_FALSE(panel.robot_figures());
+  EXPECT_EQ(get("robot.on"), "1");
+  EXPECT_EQ(get("robot.source"), "waiting for the relay");
+
+  conf::avatar_robot_energy r;
+  r.power = 337.0;
+  r.peak = 582.0;
+  r.motors = 540.0;
+  r.copper = 610.0;
+  r.idle = 1067.0;
+  r.distance = 12.0;
+  r.time = 10.0;
+  r.mass = 33.3;
+  r.ran = 2100.0;
+  r.ran_distance = 5.0;
+  conf::write_avatar_robot_energy(app, "room", "A", r);
+  cvc::ariadne::avatar_energy before;
+  ASSERT_TRUE(client.energy("A", before));
+  for (int i = 0; i < 120; ++i) { // 1 s of the box walking
+    client.advance(dt);
+    panel.update(client, app, "room", "A", dt);
+  }
+  panel.publish(app, "ui.docs.conf");
+  cvc::ariadne::avatar_energy after;
+  ASSERT_TRUE(client.energy("A", after));
+  EXPECT_EQ(after.reserve, before.reserve) << "the box spends nothing";
+  EXPECT_EQ(after.ledger.work + after.ledger.carried, 0.0);
+  EXPECT_TRUE(panel.robot_figures());
+  EXPECT_FALSE(panel.robot_here());
+  EXPECT_EQ(panel.power_history().back(), 337.0) << "the robot's draw, not the box's 0";
+  EXPECT_EQ(get("robot.source"), "the relay runs the robot");
+  EXPECT_EQ(get("robot.power"), "337 W");
+  EXPECT_EQ(get("energy.power"), "337 W");
+  EXPECT_EQ(get("energy.state"), "robot, not charged");
+  EXPECT_EQ(get("robot.peak"), "582 W");
+  EXPECT_EQ(get("robot.drawn"), "2.2 kJ (222 W)");
+  EXPECT_EQ(get("robot.charged"), "shown, not charged");
+  EXPECT_EQ(get("robot.mass"), "33.3 kg (its model's)");
+  EXPECT_EQ(get("robot.cost"), "0.57 over 12 m");
+  EXPECT_EQ(get("robot.battery"), "1.9 h on a G1's 421 Wh at this mean");
+  EXPECT_EQ(get("robot.ran"), "5 m for 2.1 kJ, 420 J/m");
+  EXPECT_EQ(after.ledger.ran, 0.0) << "the box books no run either";
 }
 
 // The panel's look follows the room tree without re-reading the catalog every frame: it reads the

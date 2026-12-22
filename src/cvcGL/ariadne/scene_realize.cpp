@@ -18,6 +18,7 @@
 #include <cvc/ariadne/scene_wind.h>     // the scene's one wind (O14)
 #include <cvc/ariadne/scene_world.h>    // the scene's world: physics and bodies (core)
 #include <cvc/ariadne/uri.h> // §13.4 resolve a node source: URI to a local path (temp-file bridge)
+#include <cvc/ariadne/world_people.h>   // its people: their goal keys
 #include <cvc/ariadne/world_vehicles.h> // its vehicles: their intents key
 #include <cvc/core/app.h>
 #include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
@@ -32,6 +33,7 @@
 #include <cvc/gl/LabelLayer.h> // label: and entity_labels: (scene_labels.h)
 #include <cvc/gl/LightNode.h>
 #include <cvc/gl/LodGraphicsNode.h> // RealizeOptions::lod: a mesh node as a LOD ladder
+#include <cvc/gl/LodGroupNode.h>    // lod: { rungs }: a ladder of subtrees
 #include <cvc/gl/LodPyramidCache.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/StageLighting.h>
@@ -336,7 +338,11 @@ void warn_clip_capability(GraphicsNode &node, const cvc::ariadne::SceneNode &n,
   const int count = node.clipPlaneCount();
   if (count == 0)
     return;
-  const int cap = node.maxClipPlanes();
+  int cap = node.maxClipPlanes();
+  // A ladder draws nothing itself: its rungs, its children, are what its planes clip.
+  if (auto *lod = dynamic_cast<LodGraphicsNode *>(&node))
+    if (const std::shared_ptr<GeometryNode> r = lod->rung(std::max(0, lod->activeRung())))
+      cap = r->maxClipPlanes();
   const bool draws = n.type == "geometry" || n.type == "volume" || n.type == "volren" ||
                      n.type == "volslice" || cap > 0;
   if (!draws)
@@ -777,30 +783,77 @@ bool read_node_geometry_and_field(SceneGraph &sg, const cvc::ariadne::SceneNode 
                                   std::shared_ptr<const cvc::height_field> &field,
                                   std::vector<std::string> *warnings);
 
+void transform_uvs(cvc::geometry::uvs_t &uvs, const cvc::ariadne::SceneNode &n); // below
+
+// A geometry node's `lod:` (§5.4, Level of detail): 1 for `lod: true`, 0 for `lod: false`, -1 when
+// it says neither. The key stays in the node's props, where a custom type (entity_layer,
+// swarm_layer) reads a `lod:` of its own.
+int node_lod_request(const cvc::ariadne::SceneNode &n, std::vector<std::string> *warnings) {
+  const cvc::ariadne::Value *v = n.props.find("lod");
+  if (!v)
+    return -1;
+  if (!v->is_scalar()) { // lod: { rungs } is a ladder of subtrees (n.lod_errors), made elsewhere
+    if (n.lod_errors.empty())
+      warn(warnings,
+           "ari: scene node '" + n.id + "': lod: takes true, false or { rungs } -- ignored");
+    return -1;
+  }
+  return v->as_bool(false) ? 1 : 0;
+}
+
 // RealizeOptions::lod: whether geometry node `n`, whose mesh is `geom`, realizes as a LOD ladder.
+// A node that asks for one with `lod: true` and cannot be one is told why.
 bool lod_eligible(const cvc::ariadne::SceneNode &n, const cvc::geometry &geom,
-                  const RealizeOptions &options) {
-  if (!options.lod)
+                  const RealizeOptions &options, std::vector<std::string> *warnings) {
+  const int asked = node_lod_request(n, warnings);
+  if (!options.lod || asked == 0 || (asked < 0 && !options.lod_auto))
     return false;
-  // A mesh asset only. A primitive is a handful of triangles, and a heightfield is the terrain
-  // bodies collide with and custom nodes sample (out.height_fields).
-  if (n.has_heightfield || !n.source_primitive.empty() || n.source_file.empty())
+  // A mesh only: a file, a URI or an asset. A primitive is a handful of triangles, and a
+  // heightfield is the terrain bodies collide with and custom nodes sample (out.height_fields).
+  // Nothing a ladder cannot carry: a live texture stream binds to one GeometryNode, a body is made
+  // from the node's own GeometryNode (realize_physics), a `model:` draws in place of the node's own
+  // mesh, and children would nest under a node whose rungs come and go. Its texture, shader and
+  // clip it can: every rung is styled as the node's own GeometryNode would be, and its planes clip
+  // its rungs, its children.
+  const char *why = nullptr;
+  if (n.has_heightfield)
+    why = "a heightfield is not laddered";
+  else if (!n.source_primitive.empty())
+    why = "a primitive is not laddered";
+  else if (n.source_file.empty() && n.source_asset.empty())
+    why = "it draws no mesh";
+  else if (!n.material_texture_stream.empty())
+    why = "its texture is a live stream";
+  else if (n.body.present)
+    why = "it has a body";
+  else if (n.props.find("model"))
+    why = "a model: draws in its place";
+  else if (!n.children.empty())
+    why = "it has children";
+  const std::uint64_t tris = geom.num_tris() + 2 * geom.num_quads();
+  if (!why && asked > 0 && tris < 64)
+    why = "it has fewer than 64 triangles";
+  if (why) {
+    if (asked > 0)
+      warn(warnings, std::string("ari: scene node '") + n.id + "': lod: true, but " + why +
+                         " -- drawn without levels of detail");
     return false;
-  // Nothing a ladder cannot carry: a texture, shader or clip is set up on one GeometryNode, a body
-  // is made from the node's own GeometryNode (realize_physics), and children would nest under a
-  // node whose rungs come and go.
-  if (!n.material_texture.empty() || !n.material_texture_stream.empty() || n.shader.present ||
-      n.clip.present || n.body.present || !n.children.empty())
-    return false;
-  return geom.num_tris() + 2 * geom.num_quads() >= options.lod_min_tris;
+  }
+  return asked > 0 || tris >= options.lod_min_tris;
 }
 
 // A geometry node realized as a LOD ladder, created where its GeometryNode would have been: under
-// `parent`, or at the top level with sg.addGraphics' last-wins registration. Every rung gets the
-// node's material; the cache shows `geom` at once and adds the coarser rungs when they are built.
-std::shared_ptr<LodGraphicsNode>
-realize_lod_geometry(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const cvc::geometry &geom,
-                     GraphicsNode *parent, LodPyramidCache &cache) {
+// `parent`, or at the top level with sg.addGraphics' last-wins registration. Every rung is styled
+// as the node's own GeometryNode would be: its material, its texture, its shader, its opacity and
+// opaque flag. The texture is read once, here; the first rung wears it and the others share its
+// vtkTexture, so the GPU holds one copy. The UV transform is applied to `geom` before its ladder is
+// built, so every rung has it. The cache shows `geom` at once and adds the coarser rungs when they
+// are built.
+std::shared_ptr<LodGraphicsNode> realize_lod_geometry(SceneGraph &sg,
+                                                      const cvc::ariadne::SceneNode &n,
+                                                      cvc::geometry geom, GraphicsNode *parent,
+                                                      LodPyramidCache &cache,
+                                                      std::vector<std::string> *warnings) {
   std::shared_ptr<LodGraphicsNode> lod;
   if (parent) {
     lod = parent->addGraphicsChild<LodGraphicsNode>(n.id);
@@ -810,11 +863,76 @@ realize_lod_geometry(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const cvc
     lod = sg.getGraphicsRoot()->addGraphicsChild<LodGraphicsNode>(n.id);
     sg.registerGraphics(n.id, lod); // name-map parity + grid enclosure for a top-level node
   }
+  std::shared_ptr<const cvc::image> texture;
+  if (!n.material_texture.empty()) {
+    cvc::ariadne::ResolvedFile tex = cvc::ariadne::resolve_node_file(
+        sg.appContext(), n.material_texture, n.base_dir, n.sandbox != nullptr);
+    if (!tex.ok) {
+      warn(warnings, "ari: scene node '" + n.id + "': texture " + tex.error);
+    } else {
+      try {
+        texture = std::make_shared<const cvc::image>(cvc::ariadne::read_scene_source_picture(
+            sg.appContext(), n, "texture", n.material_texture, tex));
+      } catch (const std::exception &e) {
+        warn(warnings,
+             "ari: scene node '" + n.id + "': texture '" + n.material_texture + "': " + e.what());
+      }
+    }
+  }
+  if (n.has_uv_transform && !geom.const_uvs().empty())
+    transform_uvs(geom.uvs(), n); // copy-on-write: only the UVs are new
+  // A shader preset the app lacks is said once, here, not once a rung.
+  if (n.shader.present && !n.shader.preset.empty() &&
+      !has_shader_preset(sg.appContext(), n.shader.preset))
+    warn(warnings,
+         "ari: scene node '" + n.id + "': unknown shader preset '" + n.shader.preset + "'");
   // Set before the first rung exists, so no rung ever draws unstyled. The style lives as long as
   // the node and the Scene may not (a room scene is read into a temporary): it holds a copy.
-  lod->setRungStyle([spec = n](GeometryNode &g) { apply_node_material(g, spec); });
+  const std::weak_ptr<LodGraphicsNode> self = lod;
+  lod->setRungStyle([spec = n, texture, self](GeometryNode &g) {
+    apply_node_material(g, spec);
+    if (texture) {
+      const std::shared_ptr<LodGraphicsNode> ladder = self.lock();
+      const std::shared_ptr<GeometryNode> first =
+          ladder && ladder->rungCount() > 0 ? ladder->rung(0) : nullptr;
+      if (first && first.get() != &g && first->hasTexture())
+        g.shareTexture(first);
+      else
+        g.setTexture(*texture);
+    }
+    apply_mesh_keys(g, spec, nullptr); // shader splices, opacity, opaque, casts_shadow
+  });
   cache.attach(lod, geom);
   return lod;
+}
+
+// A node with lod: { rungs } (§5.4, Level of detail): a LodGroupNode where its group would be, its
+// ladder and bounds set; its rungs' nodes are made by realize_lod_rung.
+std::shared_ptr<LodGroupNode> realize_lod_group(SceneGraph &sg, const cvc::ariadne::SceneNode &n,
+                                                GraphicsNode *parent,
+                                                std::vector<std::string> *warnings) {
+  if (!n.source_file.empty() || !n.source_asset.empty() || !n.source_primitive.empty() ||
+      n.has_heightfield)
+    warn(warnings, "ari: scene node '" + n.id +
+                       "': a node with lod: rungs draws its rungs, not a source of its own (put "
+                       "that in a rung)");
+  if (n.body.present)
+    warn(warnings, "ari: scene node '" + n.id + "': a node with lod: rungs has no body");
+  std::shared_ptr<LodGroupNode> g;
+  if (parent) {
+    g = parent->addGraphicsChild<LodGroupNode>(n.id);
+  } else {
+    if (sg.hasGraphics(n.id)) // last-wins parity with sg.addGraphics
+      sg.removeGraphics(n.id);
+    g = sg.getGraphicsRoot()->addGraphicsChild<LodGroupNode>(n.id);
+    sg.registerGraphics(n.id, g);
+  }
+  g->setRungErrors(n.lod_errors);
+  if (n.lod_has_bounds) {
+    const double *b = n.lod_bounds;
+    g->setBounds(cvc::bounding_box(b[0], b[1], b[2], b[3], b[4], b[5]));
+  }
+  return g;
 }
 
 // The geometry of a `source: { asset: <id> }` node: the asset's, read and fitted the first time a
@@ -900,6 +1018,11 @@ void draw_node_model(SceneGraph &sg, const cvc::ariadne::SceneNode &n,
   });
 }
 
+void realize_lod_rung(SceneGraph &sg, RealizedScene &out, const cvc::ariadne::SceneNode &spec,
+                      LodGroupNode &g, int k, const std::string &bind_prefix,
+                      const RealizeOptions &options, std::vector<std::string> *warnings,
+                      const std::vector<cvc::ariadne::SceneAsset> &assets); // below
+
 void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::string &bind_prefix,
                   RealizedScene &out, GraphicsNode *parent, std::vector<pending_body> &bodies,
                   const RealizeOptions &options, std::vector<std::string> *warnings,
@@ -914,7 +1037,9 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
   const NodeDataSource followed =
       n.type == "volren" ? volume_data_source(sg, out, n) : NodeDataSource{};
 
-  if (!n.source_data.empty() && !followed && !type_reads_data(sg.appContext(), n.type)) {
+  if (!n.lod_errors.empty()) { // lod: { rungs }: a ladder of subtrees, its rungs made below
+    node = realize_lod_group(sg, n, parent, warnings);
+  } else if (!n.source_data.empty() && !followed && !type_reads_data(sg.appContext(), n.type)) {
     // source: { data: <name> } — an empty group now; sync_scene_data draws the dataset into it
     // once it is loaded, and again each time it changes.
     node = parent ? parent->createChild(n.id) : sg.addGraphics(n.id);
@@ -949,9 +1074,9 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
     }
     if (field)
       out.height_fields[n.id] = field; // the grid this node draws, for bodies and custom nodes
-    if (lod_eligible(n, geom, options)) {
+    if (lod_eligible(n, geom, options, warnings)) {
       std::shared_ptr<LodGraphicsNode> lod =
-          realize_lod_geometry(sg, n, geom, parent, *options.lod);
+          realize_lod_geometry(sg, n, geom, parent, *options.lod, warnings);
       out.lod_nodes.push_back(lod);
       node = lod;
     } else {
@@ -1163,9 +1288,172 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
       t->doc.realized(n.origin);
   out.nodes.push_back({n.id, n.tags, node, true, n.on_pick});
 
-  // Children nest UNDER this node, so each child's transform is local to it.
+  // Children nest UNDER this node, so each child's transform is local to it. A rung's are made
+  // with their rung: the coarsest with nodes now, drawn until a view chooses (always, on a host
+  // that does not choose); the finer ones when tick_scene first chooses them.
   for (const auto &c : n.children)
-    realize_node(sg, c, bind_prefix, out, node.get(), bodies, options, warnings, assets);
+    if (c.lod_rung < 0)
+      realize_node(sg, c, bind_prefix, out, node.get(), bodies, options, warnings, assets);
+  if (const auto g = std::dynamic_pointer_cast<LodGroupNode>(node)) {
+    int coarsest = -1;
+    for (const auto &c : n.children)
+      coarsest = std::max(coarsest, c.lod_rung);
+    if (coarsest >= 0) {
+      realize_lod_rung(sg, out, n, *g, coarsest, bind_prefix, options, warnings, assets);
+      g->activate(coarsest);
+    }
+    out.lod_groups.push_back({g, std::make_shared<const cvc::ariadne::SceneNode>(n)});
+  }
+}
+
+// Rung k of a lod: { rungs } node: its nodes made under the node, then held in the rung (attached
+// only while it is the one drawn). A repeat: among them draws its copies as ever, beside the rung.
+void realize_lod_rung(SceneGraph &sg, RealizedScene &out, const cvc::ariadne::SceneNode &spec,
+                      LodGroupNode &g, int k, const std::string &bind_prefix,
+                      const RealizeOptions &options, std::vector<std::string> *warnings,
+                      const std::vector<cvc::ariadne::SceneAsset> &assets) {
+  const std::vector<std::shared_ptr<GraphicsNode>> before = g.getGraphicsChildren();
+  std::vector<pending_body> bodies; // the loader leaves a rung's nodes none
+  for (const auto &c : spec.children)
+    if (c.lod_rung == k)
+      realize_node(sg, c, bind_prefix, out, &g, bodies, options, warnings, assets);
+  for (const std::shared_ptr<GraphicsNode> &child : g.getGraphicsChildren())
+    if (std::find(before.begin(), before.end(), child) == before.end())
+      g.addToRung(k, child);
+  g.markRealized(k);
+}
+
+// --- level of detail (§5.4) ---------------------------------------------------------------------
+
+// Where rung k's cvcpkg:// files stand, each package's fetch started if it never was: the worst of
+// them (failed, then fetching, then in), the first failure's reason in `error`. What it would make
+// now: its nodes and theirs, but of a ladder among them only the coarsest rung it makes at once.
+cvc::ariadne::ScenePackageState rung_packages(cvc::app &app, const cvc::ariadne::SceneNode &spec,
+                                              int k, std::string &error) {
+  using St = cvc::ariadne::ScenePackageState;
+  St worst = St::in;
+  std::function<void(const cvc::ariadne::SceneNode &)> walk =
+      [&](const cvc::ariadne::SceneNode &n) {
+        for (const std::string *uri : {&n.source_file, &n.material_texture}) {
+          if (uri->empty())
+            continue;
+          std::string why;
+          const St st = cvc::ariadne::scene_package_state(app, *uri, &why);
+          if (st == St::failed && worst != St::failed) {
+            worst = St::failed;
+            error = why;
+          } else if (st == St::fetching && worst == St::in) {
+            worst = St::fetching;
+          }
+        }
+        int coarsest = -1;
+        for (const auto &c : n.children)
+          coarsest = std::max(coarsest, c.lod_rung);
+        for (const auto &c : n.children)
+          if (c.lod_rung < 0 || c.lod_rung == coarsest)
+            walk(c);
+      };
+  for (const auto &c : spec.children)
+    if (c.lod_rung == k)
+      walk(c);
+  return worst;
+}
+
+// The rung a ladder draws when `want` is not made yet: `want` once its packages are in; while one
+// is still being fetched, the one drawn now; and past a rung whose package failed, the finest
+// coarser one that is made or whose packages are in (each failure said once).
+int rung_to_draw(RealizedScene &r, const cvc::ariadne::SceneNode &spec, LodGroupNode &node,
+                 int want, int drawn) {
+  using St = cvc::ariadne::ScenePackageState;
+  for (int k = want; k < node.rungCount(); ++k) {
+    if (node.rungRealized(k))
+      return k;
+    std::string error;
+    const St st = rung_packages(*r.app, spec, k, error);
+    if (st == St::in)
+      return k;
+    if (st == St::fetching)
+      return drawn;
+    if (r.lod_package_failures.insert(spec.id + "#" + std::to_string(k)).second)
+      r.app->log(1, "ari: scene node '" + spec.id + "': lod: rung " + std::to_string(k) +
+                        " is not drawn: its package failed (" + error + ")\n");
+  }
+  return drawn;
+}
+
+// A ladder's node keys: lod.rung (0 the finest) and lod.rungs, written when they change.
+void publish_lod(RealizedScene &r, const std::shared_ptr<GraphicsNode> &node, int rung, int rungs) {
+  std::pair<int, int> &said =
+      r.lod_published.try_emplace(std::weak_ptr<GraphicsNode>(node), -2, -2).first->second;
+  if (!r.app || said == std::make_pair(rung, rungs))
+    return;
+  if (said.first != rung)
+    cvc::ariadne::write<int>(*r.app, node->stateName("lod.rung"), rung);
+  if (said.second != rungs)
+    cvc::ariadne::write<int>(*r.app, node->stateName("lod.rungs"), rungs);
+  said = {rung, rungs};
+}
+
+// RealizeOptions::lod_select: the scene's ladders, each at the rung its distance from this
+// renderer's camera affords (LodGraphicsNode::select, with its hysteresis), the pyramids that
+// finished building since the last frame attached first. Each ladder's node keys lod.rung and
+// lod.rungs say what it draws. A switch re-bakes the shadow maps, as room_view's pass does.
+void select_scene_lod(RealizedScene &r, vtkRenderer *renderer) {
+  if (r.lod_cache)
+    r.lod_cache->poll();
+  if ((r.lod_nodes.empty() && r.lod_groups.empty()) || !renderer || !renderer->GetActiveCamera())
+    return;
+  const cvc::lod::view_params view =
+      make_view_params(renderer, cvc::lod::preset_view(r.lod_preset));
+  bool changed = false;
+  for (auto it = r.lod_nodes.begin(); it != r.lod_nodes.end();) {
+    const std::shared_ptr<LodGraphicsNode> node = it->lock();
+    if (!node) {
+      it = r.lod_nodes.erase(it);
+      continue;
+    }
+    const int before = node->selectedRung();
+    const int rung = node->select(view);
+    changed = changed || (before >= 0 && rung != before);
+    publish_lod(r, node, rung, node->rungCount());
+    ++it;
+  }
+  // lod: { rungs }: the rung each one wants, made the first time it is wanted (a frame's work, as a
+  // repeat: copy's), then drawn in place of the one before.
+  for (std::size_t i = 0; i < r.lod_groups.size();) {
+    const std::shared_ptr<LodGroupNode> node = r.lod_groups[i].node.lock();
+    if (!node || !r.sg) {
+      r.lod_groups.erase(r.lod_groups.begin() + static_cast<std::ptrdiff_t>(i));
+      continue;
+    }
+    // One that cannot be seen (hidden, or in a rung put away) is not chosen for, so it makes and
+    // fetches nothing; it keeps the rung it had.
+    if (!node->drawn()) {
+      ++i;
+      continue;
+    }
+    const int before = node->selectedRung();
+    int rung = node->want(view);
+    // A rung whose packages are still being fetched waits (the one drawn now stays meanwhile); one
+    // whose package failed gives way to the finest coarser rung that can be drawn.
+    if (rung >= 0 && !node->rungRealized(rung) && r.app)
+      rung = rung_to_draw(r, *r.lod_groups[i].spec, *node, rung, before);
+    if (rung >= 0 && !node->rungRealized(rung)) {
+      std::vector<std::string> warns;
+      const std::shared_ptr<const cvc::ariadne::SceneNode> spec = r.lod_groups[i].spec;
+      realize_lod_rung(*r.sg, r, *spec, *node, rung, r.bind_prefix, r.options, &warns, r.assets);
+      if (r.app)
+        for (const std::string &w : warns)
+          r.app->log(1, w + "\n");
+    }
+    const int now = rung >= 0 ? node->activate(rung) : before;
+    changed = changed || (before >= 0 && now != before);
+    publish_lod(r, node, now, node->rungCount());
+    ++i;
+  }
+  std::erase_if(r.lod_published, [](const auto &kv) { return kv.first.expired(); }); // copies gone
+  if (changed && r.sg)
+    r.sg->invalidateShadowBake();
 }
 
 // --- repeat: (§5.4) ------------------------------------------------------------------------------
@@ -2360,6 +2648,11 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   out.entity_labels = scene.entity_labels;
   out.data = scene.data;
   out.height_fields = options.height_fields; // the host's grounds, before a node names one
+  if (options.lod_select) {                  // tick_scene selects the ladders' rungs (§5.4)
+    out.lod_cache = options.lod;
+    out.lod_select = true;
+    out.lod_preset = options.lod_preset;
+  }
   if (!scene.entity_labels.empty()) // the labels' layer now, so it is this scene's (out.created)
     LabelLayerNode::of(sg);
   // The scene's one wind (O14): its keys before any node reads its wind (scene_wind.h).
@@ -2380,6 +2673,8 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
     out.own_assets = std::make_shared<SceneAssetCache>();
     opts.assets = out.own_assets.get();
   }
+  out.options = opts; // what a repeat: copy or a lod: rung made later is realized with
+  out.assets = scene.assets;
   std::set<std::string> present; // the top-level graphics before this scene's
   for (const auto &kv : sg.getAllGraphics())
     present.insert(kv.first);
@@ -2421,6 +2716,10 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
         v->set_poses_key(cvc::ariadne::resolve_bind(bind_prefix, scene.vehicle_poses));
         v->spawn_starts(scene.vehicle_starts, warnings);
       }
+      // Its people (world: avatars: start:, OW3), whom a holon that runs this world walks.
+      out.world->bind_people(scene.person_starts, cvc::ariadne::avatar_swim{}.swim_depth, warnings);
+      if (cvc::ariadne::WorldPeople *people = out.world->people())
+        people->set_keys(&sg.appContext(), cvc::ariadne::resolve_bind(bind_prefix, "people"));
       out.world->bind_wind(scene, bind_prefix); // the scene's wind pushes its bodies (O14)
       out.world->bind_weather(scene, bind_prefix); // the rain's friction, in the steps (O20)
     }
@@ -2999,6 +3298,9 @@ cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *r
   for (const auto &t : realized.scene_ticks)
     if (t)
       t(renderer, realized, clock_step);
+  // Level of detail last, once everything that moves a node this frame has moved it.
+  if (realized.lod_select)
+    select_scene_lod(realized, renderer);
   return clock_step;
 }
 

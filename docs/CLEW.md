@@ -21,13 +21,12 @@ defun total (rows)
   sum
 ```
 
-> **Status (T1-4a).** The clew reader and the printer are built, and clew runs: a `.clew` script
-> file, `cvc exec --dialect clew`, `(parse text "clew")` and pycvc's `Exec.run(src,
-> dialect="clew")`. Every `clew` block in this guide is paired with the `lisp` block before it, and
-> `state_exec_corpus_test` checks that the two read as the same forms. A block marked
-> `clew printed` is also exactly what the printer writes for its `lisp` block. `.ari` documents
-> can't hold clew yet: `dsl: clew` and `!clew` are planned for T1-4b. `@path` (T1-6) is in the
-> classic reader, so clew has it too. The exact rules, errors and positions are
+> **Status (T1-4b).** The clew reader and the printer are built, and clew runs: a `.clew` script
+> file, `cvc exec --dialect clew`, `(parse text "clew")`, pycvc's `Exec.run(src,
+> dialect="clew")`, and an `.ari` document's `dsl: clew` and `!clew` fields. Every `clew` block in
+> this guide is paired with the `lisp` block before it, and `state_exec_corpus_test` checks that
+> the two read as the same forms. A block marked `clew printed` is also exactly what the printer
+> writes for its `lisp` block. `@path` (T1-6) is in the classic reader, so clew has it too. The exact rules, errors and positions are
 > in [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew). The design and its evidence are in the
 > state-exec-lang workstream's `SCOPING.md` §2.2.
 
@@ -52,6 +51,8 @@ Clew is opt-in, and nothing guesses. Classic text stays classic. What reads clew
   text's. `(eval (parse text "clew"))` runs it.
 - **pycvc's `Exec.run(src, dialect="clew")`.** A dialect that isn't `"sexp"` or `"clew"` raises
   `ValueError`, and runs nothing.
+- **The exec console** (`components/dev/exec_console.ari`) with `clew` picked in its dialect box:
+  each entry after the pick is read as clew. The box is `ID.dialect` in state.
 - **In C++,** `parse_options::dialect = text_dialect::clew` for `parse()`, `parse_all()` and
   `script_reader`, and `execute_options::dialect` for a scheduler's `execute`, either scheduler.
 
@@ -67,10 +68,44 @@ time inside the process (`parser.step_tokens`). A syntax error is a parse error 
 column either way. Coverage keys a clew script's lists where its lines are written: a list made
 from a line at the line's first item.
 
-Planned for `.ari` documents (T1-4b): `dsl: clew` for the whole document, or the YAML tag `!clew`
-on one field (`functions: !clew |`). A one-line field such as `on:` or `visible_when:` gains little
-from clew. It can stay classic in a clew document, because a line that starts with `(` reads the
-same either way.
+### In an `.ari` document
+
+- **`dsl: clew`** at the top of a document makes its program blocks clew: `functions:`, `init:`,
+  `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, and each test of `tests:`. `dsl: sexp` is
+  the default. Any other value refuses the load.
+- **The YAML tag `!clew`** makes one text clew, in any document and in any field:
+  `functions: !clew |`, or `on: !clew state-set "go" 1`. On a map or a list it warns and does
+  nothing.
+
+```yaml
+meta: { name: Counter }
+dsl: clew
+functions: |
+  defun bump (n)
+    "count" <- + n 1
+init: |
+  "count" <- 0
+root:
+  - button: Add
+    on: !clew bump @count
+  - text: ""
+    bind: (str @count)
+```
+
+A widget's fields stay classic in a `dsl: clew` document, unless one is tagged `!clew`: a one-line
+field such as `on:` or `visible_when:` gains little from clew. Each file says for itself: an
+`import:`ed library or a `load:` fragment is read by its own `dsl:` and tags, not by the
+document's.
+
+The loader reads each clew field as the s-expressions it reads into, before anything else reads
+the document. So every host runs it as it runs any other program, the schema check and
+`ari validate` see it, and coverage keys its lists where its lines are written. A clew error
+refuses the load, at its line and column in the file. In an import it warns and the library isn't
+imported, and in a `load:` fragment it warns and the fragment isn't mounted.
+
+Write a clew field of more than one line as a literal block (`|`). A folded block (`>`) or a
+plain text over several lines joins its lines into one, and clew's lines are its structure. YAML's
+rule on `@` holds after the tag too: `!clew '@ui.flag'`, quoted, or `!clew ref "ui.flag"`.
 
 ## The six rules
 
@@ -139,6 +174,10 @@ let
   * w h
 ```
 
+[CLEW_GRAMMAR.md](CLEW_GRAMMAR.md) works through each rule's fine points, with examples: which
+line an item belongs to, when a block closes, what an assignment's value is, and what the printer
+keeps in parentheses.
+
 ## Errors
 
 The reader stops at the first error and reports its line and column:
@@ -151,7 +190,8 @@ The reader stops at the first error and reports its line and column:
 | `\` with other items on its line | `let \` |
 | `<-` or `<<-` with no value | `x <-` with no block under it |
 
-The text inside an item has the classic errors: an unclosed `(` or string, for instance.
+The text inside an item has the classic errors: an unclosed `(` or string, for instance. In an
+`.ari` document, the error is reported at its line and column in the file.
 
 ## State and places
 

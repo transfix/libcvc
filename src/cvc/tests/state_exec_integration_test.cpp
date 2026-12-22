@@ -2839,6 +2839,39 @@ TEST_F(ChannelScopeIntegrationTest, LinkGrantedChannelCrossesScope) {
   EXPECT_EQ(sched.pending_message_count("ui.docs.a.channels.sig"), 0u); // consumed via the grant
 }
 
+// A grant with mode ro (or a map with no mode) is planted as above but not writable
+// (wire_holes' setLinkWritable(false), the link's default): B may receive on it, as above, but a
+// send through it raises a PermissionError and reaches neither A's key nor B's own.
+TEST_F(ChannelScopeIntegrationTest, ReadOnlyGrantedChannelRefusesASend) {
+  root()("ui.docs.b.channels.sig")
+      .linkTo("ui.docs.a.channels.sig", cvc::state::link_mode::transparent);
+  ASSERT_FALSE(root()("ui.docs.b.channels.sig").linkWritable());
+  int bs = exec_under("ui.docs.b", R"(
+    (try (begin (msg-send "sig" "forged") "sent")
+         (catch (PermissionError e) (get-attr e "message"))))");
+  sched.run();
+  const auto result = sched.get_result(bs);
+  ASSERT_TRUE(result.has_value());
+  const std::string *got = std::get_if<std::string>(&result->v);
+  ASSERT_NE(got, nullptr);
+  EXPECT_NE(got->find("read-only"), std::string::npos) << *got;
+  EXPECT_EQ(sched.pending_message_count("ui.docs.a.channels.sig"), 0u); // the parent got nothing
+  EXPECT_EQ(sched.pending_message_count("ui.docs.b.channels.sig"), 0u); // nor B's own key
+}
+
+// A grant with mode rw (the scalar form) is writable: B's send lands on A's key.
+TEST_F(ChannelScopeIntegrationTest, ReadWriteGrantedChannelTakesASend) {
+  root()("ui.docs.b.channels.sig")
+      .linkTo("ui.docs.a.channels.sig", cvc::state::link_mode::transparent)
+      .setLinkWritable(true);
+  int bs = exec_under("ui.docs.b", R"((begin (msg-send "sig" "up") "sent"))");
+  sched.run();
+  ASSERT_TRUE(sched.get_result(bs).has_value());
+  EXPECT_EQ(std::get<std::string>(sched.get_result(bs)->v), "sent");
+  EXPECT_EQ(sched.pending_message_count("ui.docs.a.channels.sig"), 1u);
+  EXPECT_EQ(sched.pending_message_count("ui.docs.b.channels.sig"), 0u);
+}
+
 TEST_F(ChannelScopeIntegrationTest, RootScopeKeepsRawKeys) {
   // A root-scope program (empty chroot) uses raw keys — the backward-compat identity path.
   exec_under("", R"((msg-send "raw.chan" "x"))");

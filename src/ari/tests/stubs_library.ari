@@ -1,0 +1,187 @@
+# stubs_library.ari — `ari test` for the host-verb stub library (docs/ARIADNE.md §13, "Stubbing host
+# verbs"): cvc://testing/stubs.ari's replies, scripts, raises and recorded calls, and
+# cvc://testing/room.ari's fake room. Its functions play three verbs: http-get (a host verb ari has
+# with --net), weather and tide (ones no host has). on_tick calls tide every tick and, while
+# burst_on is "1", weather 20 times a tick, so a resident records calls from its own process.
+# ctest: ari_stubs_library, ari_stubs_library_mounted, and ari_stubs_refused (`ari check` is no
+# test run, so it skips the import).
+#
+#   ari test --component-path src/cvc/ariadne src/ari/tests/stubs_library.ari
+
+meta: { name: stub library test, min_libcvc: 4.0.19 }
+
+import: [cvc://testing/stubs.ari, cvc://testing/room.ari]
+
+functions: |
+  (defun http-get (&rest a) (stub-call "http-get" a))
+  (defun weather (&rest a) (stub-call-or "weather" a "sunny"))
+  (defun tide (&rest a) (stub-call-or "tide" a "low"))
+  ; The message of what THUNK raises, or "no error".
+  (defun raised (thunk)
+    (try (begin (thunk) "no error") (catch (RuntimeError e) (get-attr e "message"))))
+  ; PRED, called again every 0.05 s until it holds or 3 s have passed.
+  (defun wait-until (pred)
+    (set tries 0)
+    (while (and (< tries 60) (not (pred)))
+      (sleep 0.05)
+      (set tries (+ tries 1)))
+    (pred))
+
+on_tick: |
+  (tide "tick")
+  (if (= (state-get "burst_on") "1")
+    (for i (range 0 20) (weather (state-incr "burst_i")))
+    #f)
+
+tests:
+  with_no_reply_set_a_stub_raises: |
+    (set m (raised (lambda () (http-get "https://example.org/v"))))
+    (assert (string.contains m "(http-get ...) was called, but no reply is set") m)
+    (assert (= (stub-count "http-get") 1) "the call is recorded all the same")
+    (assert (= (stub-last "http-get") (list "https://example.org/v")) (str (stub-last "http-get")))
+  a_reply_answers_every_call: |
+    (stub-reset "http-get")
+    (stub-reply "http-get" (dict "status" 200 "body" "4.0.19" "ok" #t "headers" (dict)))
+    (set r (http-get "https://example.org/v"))
+    (assert (= (get-attr r "status") 200) (str r))
+    (assert (= (get-attr r "body") "4.0.19"))
+    (assert (= (get-attr r "ok") #t) "a bool comes back a bool")
+    (assert (= (get-attr (http-get "https://example.org/w") "status") 200) "every call")
+    (assert (= (stub-count "http-get") 2) (str (stub-count "http-get")))
+  replies_go_in_order_then_the_reply_stands: |
+    (stub-reset "http-get")
+    (stub-reply "http-get" "fixed")
+    (assert (= (stub-replies "http-get" (list "one" 2 nil)) 3))
+    (assert (= (http-get "a") "one"))
+    (assert (= (http-get "b") 2))
+    (assert (is-null (http-get "c")) "nil is a reply")
+    (assert (= (http-get "d") "fixed") "after the script, the reply")
+    (assert (= (stub-calls "http-get") (list (list "a") (list "b") (list "c") (list "d")))
+            (str (stub-calls "http-get")))
+  a_script_starts_at_the_next_call: |
+    (stub-replies "http-get" (list "late"))
+    (assert (= (http-get "e") "late") "the calls before it did not use it up")
+    (assert (= (http-get "f") "fixed"))
+  a_raise_and_a_reply_replace_each_other: |
+    (stub-raise "http-get" "refused: offline")
+    (assert (= (raised (lambda () (http-get "g"))) "refused: offline"))
+    (stub-reply "http-get" "back")
+    (assert (= (http-get "h") "back"))
+    (stub-raise "http-get" "again")
+    (assert (= (raised (lambda () (http-get "i"))) "again"))
+  a_default_answers_until_a_reply_is_set: |
+    (stub-reset "weather")
+    (assert (= (weather "Austin") "sunny"))
+    (stub-reply "weather" "rain")
+    (assert (= (weather "Austin") "rain"))
+    (stub-reset "weather")
+    (assert (= (weather "Austin") "sunny") "reset: the default again")
+    (assert (= (stub-count "weather") 1) "and the calls before it forgotten")
+  arguments_json_cannot_hold_are_recorded_printed: |
+    (stub-reply "http-get" 0)
+    (http-get b"\x00\x01" 1.5 (dict "k" (list 1 #f)))
+    (set got (stub-last "http-get"))
+    (assert (= (length got) 3) (str got))
+    (assert (= (nth got 0) (str b"\x00\x01")) (str got))
+    (assert (= (nth got 1) 1.5) (str got))
+    (assert (= (nth got 2) (dict "k" (list 1 #f))) (str got))
+  a_dotted_name_has_a_record_of_its_own: |
+    (stub-reply "net.fetch" "dotted")
+    (assert (= (stub-call "net.fetch" (list 1)) "dotted"))
+    (assert (= (stub-count "net.fetch") 1))
+    (assert (= (stub-count "net_fetch") 1) "a dot is an underscore in the state key")
+  a_resident_records_its_calls_too: |
+    (assert (wait-until (lambda () (> (stub-count "tide") 2)))
+            "on_tick's calls, from its own process")
+    (assert (= (stub-last "tide") (list "tick")) (str (stub-last "tide")))
+  the_last_100_calls_are_kept: |
+    (stub-reset "weather")
+    (state-set "burst_i" "0")
+    (state-set "burst_on" "1")
+    (assert (wait-until (lambda () (>= (stub-count "weather") 105))) (str (stub-count "weather")))
+    (state-set "burst_on" "0")
+    (sleep 0.2)
+    (set n (stub-count "weather"))
+    (set calls (stub-calls "weather"))
+    (assert (= (length calls) 100) (str (length calls)))
+    (assert (= (nth calls 99) (stub-last "weather")))
+    (assert (= (nth (nth calls 99) 0) n) (str (list n (nth calls 99))))
+    (assert (= (nth (nth calls 0) 0) (- n 99)) (str (list n (nth calls 0))))
+  the_fake_room_holds_what_the_test_built: |
+    (assert (= (chat-rev "r") 0))
+    (assert (= (room-fake-message "" "alice" "hi") 0) "the first seq")
+    (room-fake-message "" "bob" "yo")
+    (assert (= (chat-rev "r") 2))
+    (set info (chat-info "r" ""))
+    (assert (= (get-attr info "count") 2) (str info))
+    (assert (= (get-attr info "head") 2))
+    (assert (= (get-attr info "newest") 1))
+    (assert (not (get-attr info "more")))
+    (assert (= (length (chat-messages "r" "")) 2))
+    (assert (= (get-attr (nth (chat-messages "r" "" 0) 0) "text") "yo") "after seq 0")
+    (assert (= (get-attr (nth (chat-messages "r") 0) "name") "alice") "no channel: the room's")
+  older_pages_arrive_when_the_test_says: |
+    (room-fake-held-from "" 1)
+    (assert (get-attr (chat-info "r" "") "more"))
+    (assert (= (length (chat-messages "r" "")) 1))
+    (assert (= (get-attr (chat-more "r" "") "ok") #t))
+    (assert (= (stub-last "chat-more") (list "r" "")))
+    (assert (= (length (chat-messages "r" "")) 1) "no page until the test says")
+    (room-fake-held-from "" 0)
+    (assert (= (length (chat-messages "r" "")) 2))
+  conversations: |
+    (room-fake-dm "bob" "Bob")
+    (room-fake-message "bob" "Bob" "psst")
+    (set c (chat-conversations "r"))
+    (assert (= (length c) 1) (str c))
+    (assert (= (get-attr (nth c 0) "peer") "bob"))
+    (assert (= (get-attr (nth c 0) "head") 1))
+    (room-fake-dm "bob" "Robert")
+    (assert (= (length (chat-conversations "r")) 1) "again: renamed, not twice")
+    (assert (= (get-attr (nth (chat-conversations "r") 0) "name") "Robert"))
+  a_post_is_recorded_not_shown: |
+    (assert (get-attr (chat-post "r" "hello" "bob") "ok"))
+    (assert (= (stub-last "chat-post") (list "r" "hello" "bob")))
+    (stub-reply "chat-post" (dict "ok" #f "error" "rate limited"))
+    (assert (= (get-attr (chat-post "r" "again") "error") "rate limited") "a reply over the room's")
+    (assert (= (length (chat-messages "r" "bob")) 1) "a post is not added to the room")
+  the_roster: |
+    (room-fake-join (dict "pid" "me" "name" "Me"))
+    (room-fake-join (dict "pid" "bob" "name" "Bob" "video" "half"))
+    (room-fake-join (dict "pid" "bob" "name" "Bobby"))
+    (set ps (room-roster "r"))
+    (assert (= (length ps) 2) "bob joined again: replaced in place")
+    (assert (= (get-attr (nth ps 1) "name") "Bobby"))
+    (assert (= (get-attr (nth ps 1) "bridged") "0"))
+    (room-fake-bridge (dict "pid" "_nmdc_zed" "name" "Zed" "via" "nmdc"))
+    (room-fake-bridge (dict "pid" "_nmdc_ann" "name" "Ann" "via" "nmdc"))
+    (assert (= (room-bridged-count "r") 2))
+    (assert (= (room-bridged-rev "r") 2))
+    (assert (= (length (room-roster "r" "all")) 4))
+    (assert (= (length (room-roster "r" "bridged" 1)) 1) "at most LIMIT")
+    (assert (= (get-attr (nth (room-roster "r" "bridged") 0) "bridged") "1"))
+    (stub-reply "room-bridged-rev" 2)
+    (room-fake-unbridge "_nmdc_ann")
+    (assert (= (room-bridged-rev "r") 2) "held by the reply")
+    (stub-reset "room-bridged-rev")
+    (assert (= (room-bridged-rev "r") 3) "and moved once it is let go")
+    (room-fake-leave "bob")
+    (assert (= (length (room-roster "r")) 1))
+  a_read_is_recorded_once_watched: |
+    (stub-reset)
+    (chat-rev "r")
+    (assert (= (stub-count "chat-rev") 0) "unset, the room's reads are not recorded")
+    (stub-watch "chat-rev")
+    (room-fake-message "" "alice" "hi")
+    (assert (= (chat-rev "r") 1) "watched, it still answers the room's")
+    (assert (= (stub-last "chat-rev") (list "r")) (str (stub-last "chat-rev")))
+    (stub-reset "chat-rev")
+    (chat-rev "r")
+    (assert (= (stub-count "chat-rev") 0) "reset: not watched")
+  reset_forgets_every_stub: |
+    (stub-reset)
+    (assert (= (stub-count "http-get") 0))
+    (assert (is-null (stub-last "http-get")))
+    (assert (= (stub-calls "http-get") (list)))
+    (assert (= (room-bridged-count "r") 0) "the fake room too")
+    (assert (= (chat-rev "r") 0))

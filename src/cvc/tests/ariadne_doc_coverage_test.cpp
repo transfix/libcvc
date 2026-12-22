@@ -860,6 +860,73 @@ TEST(AriadneDocCoverage, RuntimeCountsByWhereTheyAreWritten) {
   EXPECT_EQ(child.doc.anonymous(), 0u);
 }
 
+// docs/CLEW.md: a field written in clew runs as the s-expressions it reads into, and coverage keys
+// each of their lists where its clew line is written: a function form, the program a run joins
+// it to, and a tagged field, also after the sandbox hand-off.
+TEST(AriadneDocCoverage, AClewFieldIsKeyedWhereItsLinesAre) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("t14b_clew");
+  fs::create_directories(dir);
+  const fs::path doc = dir / "clew.ari";
+  write_text(doc, "meta: { min_libcvc: \"0.0.0\" }\n"          // 1
+                  "dsl: clew\n"                                // 2
+                  "functions: |\n"                             // 3
+                  "  defun twice (x)\n"                        // 4
+                  "    * 2 x\n"                                // 5
+                  "init: |\n"                                  // 6
+                  "  state-set \"a\"\n"                        // 7
+                  "    twice 1\n"                              // 8
+                  "root:\n"                                    // 9
+                  "  - button: Go\n"                           // 10
+                  "    on: !clew state-set \"go\" (+ 1 2)\n"); // 11
+  cvc::app app;
+  coverage_tables &cov = enable_exec_coverage(app);
+  const LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::string init_text = "(state-set \"a\" (twice 1))\n";
+  ASSERT_EQ(r.init_script, init_text);
+  ASSERT_EQ(r.functions.size(), 1u);
+  ASSERT_EQ(r.functions[0].source, "(defun twice (x) (* 2 x))");
+
+  const auto at = [](const se::coverage_registry &reg, const se::value_t &list) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+    for (const se::coverage_key &k : reg.keys_of(std::get<se::list_ptr>(list.v).get()))
+      out.emplace_back(k.line, k.column);
+    return out;
+  };
+  using lc = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+  // The function and init: parsed together, as the init lane does (FunctionScope::prelude).
+  se::parse_options po;
+  po.coverage = &cov.dsl;
+  const std::vector<se::value_t> joined =
+      se::parse_all(r.functions[0].source + "\n" + init_text, po);
+  ASSERT_EQ(joined.size(), 2u);
+  const se::list_ptr defun = std::get<se::list_ptr>(joined[0].v);
+  ASSERT_EQ(defun->size(), 4u);
+  EXPECT_EQ(at(cov.dsl, joined[0]), (lc{{4, 3}}));   // defun twice (x)
+  EXPECT_EQ(at(cov.dsl, (*defun)[3]), (lc{{5, 5}})); // * 2 x, its block
+  const se::list_ptr script = std::get<se::list_ptr>(joined[1].v);
+  ASSERT_EQ(script->size(), 3u);
+  EXPECT_EQ(at(cov.dsl, joined[1]), (lc{{7, 3}}));    // state-set "a"
+  EXPECT_EQ(at(cov.dsl, (*script)[2]), (lc{{8, 5}})); // twice 1, its block
+
+  // The tagged field, as a sandbox's table records it from the hand-off: at its clew text, past
+  // the tag.
+  const std::string on_text = "(state-set \"go\" (+ 1 2))";
+  const std::string where = cov.doc.origins_text(on_text);
+  EXPECT_NE(where.find("clew.ari\t11\t15\t"), std::string::npos) << where;
+  coverage_tables child;
+  child.doc.add_origins_text(on_text, where);
+  se::parse_options cpo;
+  cpo.coverage = &child.dsl;
+  const std::vector<se::value_t> on = se::parse_all(on_text, cpo);
+  ASSERT_EQ(on.size(), 1u);
+  const se::list_ptr call = std::get<se::list_ptr>(on[0].v);
+  ASSERT_EQ(call->size(), 3u);
+  EXPECT_EQ(at(child.dsl, on[0]), (lc{{11, 15}}));
+  EXPECT_EQ(at(child.dsl, (*call)[2]), (lc{{11, 30}})); // (+ 1 2): where it is in the clew
+}
+
 // ACV-8: what the runtime layer counts while a context is in force (a document test) is that
 // test's too; what it counts in none is in the totals alone.
 TEST(AriadneDocCoverage, RuntimeCountsByTest) {

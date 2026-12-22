@@ -2011,6 +2011,9 @@ main_window:
   sixth kind, `show: canvas`, a display list the outermost document keeps in its state and draws
   behind every window, with pointer handlers of its own; SH18b's LOOK refuses it, and an
   application shows one only by taking over the main view.
+- **Themes** (*designed, not built*): [ARIADNE_THEMES.md](ARIADNE_THEMES.md) adds an *Appearance*
+  section above this one (a theme's colours, style and fonts, dark, light or following the system)
+  and `show: theme`, the chosen theme's own look for the main window; SH18b's LOOK refuses it too.
 
 **How each kind is drawn.** The Runtime reads the block once a frame, before the menu bar, into a
 pure description (`MainWindow`, in a new `main_window.h`), resolves its picture, and hands the

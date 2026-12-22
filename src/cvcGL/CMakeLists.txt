@@ -630,6 +630,15 @@ add_executable(cvcgl_lod_cache test/cvcgl_lod_cache.cpp)
 target_link_libraries(cvcgl_lod_cache PRIVATE cvcGL)
 add_test(NAME cvcgl_lod_cache COMMAND cvcgl_lod_cache)
 
+# Ariadne §5.4 Level of detail: a document's textured, shaded and clipped mesh as a LOD ladder
+# (`lod: true`), each rung styled as the node is (one shared texture, its splices, its opacity, its
+# clip, its uv: block); tick_scene's selection (RealizeOptions::lod_select) and the node's lod.rung
+# keys; the world-scale fix in LodGraphicsNode::select; and offscreen, the ladder's picture against
+# the whole mesh's at four distances and a far field's triangles and frame time.
+add_executable(cvcgl_ariadne_lod test/cvcgl_ariadne_lod.cpp)
+target_link_libraries(cvcgl_ariadne_lod PRIVATE cvcGL)
+add_test(NAME cvcgl_ariadne_lod COMMAND cvcgl_ariadne_lod)
+
 # GraphicsNode::setMetadata's read-only state mirror: it follows the node (it
 # used to keep the first value forever, each later write throwing a swallowed
 # read_only_error), stays locked to other writers, costs nothing for an
