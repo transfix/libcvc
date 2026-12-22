@@ -3,7 +3,7 @@
 # (FFmpeg, where it is found), the image decoders, the glTF and mesh readers, the volume readers,
 # the YAML parser with the .ari loader, and the archive reader; then what the shell parses from a
 # sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate, and the
-# buffers it sends).
+# buffers it sends), and a canvas's display list (ARIADNE_CANVAS.md section 7).
 #
 # Without libFuzzer each harness links the standalone driver (fuzz_driver.cpp) and ctest runs a
 # short smoke pass of it, fuzz_<name>_smoke (label `fuzz`): its own seeds, then
@@ -91,7 +91,12 @@ if(CVC_SANDBOX_PROCESSES_ENABLED)
   cvc_add_fuzzer(fuzz_sh17_pipe)
 endif()
 
-# 8. What proc-run checks before a program starts (docs/roadmap/ARIADNE_STDIO.md 5.10, S16): the
+# 8. A canvas's display list (docs/roadmap/ARIADNE_CANVAS.md section 7, CV1): a stranger's
+# shapes, which the shell reads, flattens, fills, hit tests and rasterizes on its frame thread.
+# Its seeds are the raster goldens' lists (../canvas_cases.h).
+cvc_add_fuzzer(fuzz_canvas_list)
+
+# 9. What proc-run checks before a program starts (docs/roadmap/ARIADNE_STDIO.md 5.10, S16): the
 # host's program lines and the arguments a document (under arisrv, a client) sends against them,
 # and the command line a Windows program is given.
 cvc_add_fuzzer(fuzz_proc_pattern)
