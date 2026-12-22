@@ -8,6 +8,7 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
+#include <algorithm>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h> // register_action_intrinsics, Runtime::MountEvent
@@ -51,6 +52,9 @@ struct link_entry {
   std::string scope;
   std::string base; // <scope>.relays.<handle>
   bool call = false;
+  // It serves its scope (calls, subscribe): the scope's room-call goes through it, and its
+  // subscriptions are linked under the scope, as an application's relay: block's are.
+  bool serves = false;
   std::map<std::string, std::string> shown; // leaf -> value written
 };
 
@@ -134,11 +138,21 @@ struct link_table {
     narrowed_other = true;
   }
 
-  // Close link IT (under mu): its state says closed, and the session is let go.
+  // Close link IT (under mu): its state says closed, a scope it served calls through none of
+  // its own again, and the session is let go.
   void close(std::map<std::string, link_entry>::iterator it) {
     put(it->second, "state", "closed");
+    if (it->second.serves)
+      it->second.session->remove_scope(it->second.scope);
     closing.push_back(std::move(it->second.session));
     links.erase(it);
+  }
+  // The open link serving SCOPE's calls, "" for none. Under mu.
+  std::string serving(const std::string &scope) const {
+    for (const auto &[h, e] : links)
+      if (e.serves && e.scope == scope)
+        return h;
+    return std::string();
   }
   // Close every link opened under SCOPE (its document loaded again, or its application closed).
   void close_scope(const std::string &scope) {
@@ -197,6 +211,42 @@ std::string dict_text(const se::value_t &d, const char *key) {
   return s ? *s : std::string();
 }
 
+// OPTS' subscribe: a published namespace's name, or a list of them. Each is one state key segment
+// that is not one of the keys the link and its calls write under the scope.
+std::vector<std::string> subscribe_list(const se::value_t &d) {
+  std::vector<std::string> out;
+  const se::value_t *v = se::field(d, "subscribe");
+  if (!v || v->is_nil())
+    return out;
+  const auto add = [&out](const se::value_t &item) {
+    const std::string *s = std::get_if<std::string>(&item.v);
+    if (!s)
+      throw se::dsl_error("TypeError", "relay-open: subscribe is a namespace's name or a list of "
+                                       "them");
+    bool ok = !s->empty() && !(s->front() >= '0' && s->front() <= '9');
+    for (const char c : *s)
+      ok = ok &&
+           ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_');
+    if (!ok)
+      throw se::dsl_error("ValueError", "relay-open: subscribe: '" + *s +
+                                            "' is not a namespace's name (letters, digits and _, "
+                                            "not starting with a digit)");
+    if (*s == "relay" || *s == "relays" || *s == "calls" || *s == "conf")
+      throw se::dsl_error("ValueError", "relay-open: subscribe: '" + *s +
+                                            "' is a key the relay writes itself, not a namespace");
+    if (std::find(out.begin(), out.end(), *s) == out.end())
+      out.push_back(*s);
+  };
+  if (const se::list_ptr *l = std::get_if<se::list_ptr>(&v->v)) {
+    if (*l)
+      for (const se::value_t &item : **l)
+        add(item);
+  } else {
+    add(*v);
+  }
+  return out;
+}
+
 // relay_link_refusal, raised.
 void check_scope(cvc::app &app, const std::string &scope, const char *verb,
                  const std::string &url) {
@@ -212,18 +262,33 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
   check_scope(t.app, scope, "relay-open", url);
   relay_join j;
   j.url = url;
-  bool call = false;
+  bool call = false, serves = false;
   call_e2ee::options e2ee;
   if (args.size() > 1 && !args[1].is_nil()) {
     if (!std::get_if<se::dict_ptr>(&args[1].v))
       throw se::dsl_error("TypeError", "relay-open: OPTS is a dict (call, call_keys, call_issuer, "
-                                       "token, room, name)");
+                                       "token, room, name, calls, subscribe)");
+    j.subscribe = subscribe_list(args[1]);
+    if (const se::value_t *c = se::field(args[1], "calls"); c && !c->is_nil()) {
+      const bool *b = std::get_if<bool>(&c->v);
+      if (!b)
+        throw se::dsl_error("TypeError", "relay-open: calls is #t or #f");
+      serves = *b;
+    }
+    serves = serves || !j.subscribe.empty();
     const std::string token = dict_text(args[1], "call");
     const std::string room_token = dict_text(args[1], "token");
     const std::string room = dict_text(args[1], "room");
     const std::string name = dict_text(args[1], "name");
     if (!token.empty() && !room_token.empty())
       throw se::dsl_error("ValueError", "relay-open: a link takes a call token or a room token");
+    if (!token.empty() && serves)
+      throw se::dsl_error("ValueError", "relay-open: a call's link carries its call alone: calls "
+                                        "and subscribe are for a room's link");
+    if (serves && scope.empty())
+      throw se::dsl_error("ValueError",
+                          "relay-open: calls and subscribe serve a document's or an "
+                          "application's scope, and this program's is the app's root");
     if (!token.empty()) {
       const std::string id = cvc::net::call_token_call(token);
       if (id.empty())
@@ -274,6 +339,11 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
   std::string handle;
   {
     std::lock_guard<std::mutex> lk(t.mu);
+    if (serves)
+      if (const std::string other = t.serving(scope); !other.empty())
+        throw se::dsl_error("ValueError", "relay-open: " + other +
+                                              " serves this scope's calls already: close it "
+                                              "first");
     handle = "rl" + std::to_string(t.next++);
   }
   const std::string base = (scope.empty() ? std::string() : scope + cvc::state::SEPARATOR) +
@@ -292,10 +362,22 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
   if (const std::string e = s->begin(j); !e.empty())
     throw se::dsl_error("ValueError", "relay-open: " + e);
   std::lock_guard<std::mutex> lk(t.mu);
+  if (serves) {
+    // Another relay-open of this scope's may have won while this one began.
+    if (const std::string other = t.serving(scope); !other.empty()) {
+      t.closing.push_back(std::move(s));
+      throw se::dsl_error("ValueError", "relay-open: " + other +
+                                            " serves this scope's calls already: close it first");
+    }
+    // The scope's room-call and room-run go through it (unavailable until it joins), its
+    // relay.status is at <scope>.relay, and its subscriptions are linked under the scope.
+    s->add_scope(scope, j.subscribe);
+  }
   link_entry &e = t.links[handle];
   e.session = std::move(s);
   e.scope = scope;
   e.call = call;
+  e.serves = serves;
   e.base = base;
   t.narrow_host();
   t.show(e);

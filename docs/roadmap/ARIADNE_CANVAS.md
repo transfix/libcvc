@@ -727,6 +727,19 @@ rasterizer to RGBA8. Tests, `ariadne_canvas_geometry_test.cpp`:
    leaf never makes the reader take more than its caps allow.
 8. Two apps reading their own lists on two threads.
 
+*As built.* The primitives live in `canvas.h`, in canvas units (`canvas_prims_in_box` maps them
+to a box's px); CV2 puts them under `CanvasSpec`. They differ from 3.5's sketch in three ways. A
+`CanvasFill` keeps its outlines and rule, and a flat colour or a gradient whose `t` is affine in
+position, for the rasterizer, in place of `outline` and `edge_rgba`. Every stroke wider than 0 is
+outlined into a fill, so a `CanvasStroke` is a hairline, one px at any scale. A `CanvasImage`'s
+quad is its box; `canvas_image_placed` fits the picture into it once its size is known. The
+rasterizer leaves texts to its caller (a terminal draws them as cells), so no golden has a text.
+A gradient past 16 colours is a style leaf that does not parse: the fill keeps its default, with a
+warning. The goldens' lists are in `src/cvc/tests/canvas_cases.h`, which also seeds
+`fuzz_canvas_list`; the canvas sources build with `-ffp-contract=off` off MSVC, so a fused
+multiply-add cannot move a golden's pixel. 4.4's caps are as its table gives them: measuring them
+on llvmpipe and in the browser needs a backend that draws, so it moves to CV3 and CV4.
+
 **CV2, the widget in the core.** `Kind::Canvas` in the loader (after `heatmap` in
 `kBuiltinWidgetTypes`), `$defs/w_canvas` (appendix B), the spec's entry and §10.2's additions
 (appendix A), the guide's section with an example; `canvas_emit.cpp` (the cache of 4.1 and 4.2,
@@ -1010,6 +1023,37 @@ whose transform alone changed re-placed with no vertex built again (a counter); 
 with `clip`, frames and `nearest`. `canvas_bench`, an executable that prints each case's work and
 time: 4096 still shapes, 2000 moved shapes, a 10,000-instance batch, a 1000-run paragraph.
 `fuzz_canvas_list` seeds the new leaves.
+
+*As built (CV1b, 2026-12-20).* A text's `runs` and the number lists (`points`, `at`, `frames`,
+`angles`, `scales`, `alphas`) are read as a value or as a list's elements, state-set-tree's form
+(the node's own value, its count, is then ignored); a list ends at its first missing element.
+`read_canvas_shape` hands a list over as the dotted leaves `parse_canvas_shape` reads
+(`runs.0.text`, `at.3`), so the two read the same, which `fuzz_canvas_list` checks. A paragraph is
+measured by `CanvasBuildOptions::measure_styled` (text, size, style) where given, else by
+`measure`; a line is `line_height` times its largest size tall, and its pieces sit on one
+baseline 0.8 of that size below its half-leading. `CanvasText` carries its pieces, its box from
+its anchor, its links with their tooltips (the href where a run has none) and its angle, which
+`canvas_prims_in_box` turns into the box's px (a quarter turn in a `y_up` view reads upward).
+`canvas_hit` hits a text by the paragraph its build laid out, so its options are now only the
+build's; CV1's test that hit a text with another measure builds with that measure. A missing or
+empty `at` is a batch of none, drawn as nothing and without a warning, where 13.5 said required:
+a program empties a batch so. A clip is held to its picture; a frame past the cells, or below 0,
+wraps. The rasterizer samples the nearest texel whatever `sampling` says, and never one outside
+the part drawn, so a sheet's cells do not bleed. The picture cap counts distinct `src` names,
+images' and batches' together.
+
+The incremental builder is `CanvasBuilder`, an object its caller owns (CV2 keeps one a drawn
+canvas on the Runtime), with `CanvasBuildStats` its counts. Every build, `build_canvas`'s too,
+makes each shape in its own units and places it, fills and outlined strokes triangulated in the
+shape's units (an affine map keeps triangles triangles), and every CV1 golden is unchanged. A
+kept shape, by name, is placed when its drawing (every leaf but `transform`, `parent`, `z`, `hit`
+and `tip`), its resolved opacity and visibility are as last time and, for a flattened kind, its
+scale is within 2 of the one it was flattened at; a change of the text size, the text colour or
+`y_up` clears what it keeps. `canvas_bench` on the workstation (Windows 11, MSVC Release, median
+of 100 frames): 4096 still shapes 45 ms built, 9.7 ms placed; 2000 moved shapes 4.6 ms; the
+10,000-instance batch 0.78 ms a frame (the write 0.01, the read 0.35, the build 0.35, into px
+0.08), under 13.4's 1 ms; the 1000-run paragraph 0.28 ms. Placing an unchanged list is mostly
+copying into a fresh `CanvasGeometry`; CV2 does not build an unchanged canvas at all (4.1).
 
 **CV2 to CV6** as section 11, with these additions. CV2 reads the new leaves and keeps the clock
 and keys of 13.6. CV3 draws a shape's runs as cells. CV4 batches draws by picture, samples per
