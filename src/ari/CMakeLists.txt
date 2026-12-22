@@ -535,6 +535,13 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu_test.sh" $<TARGET_FILE:ari>
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu.ari" ${_backend})
       set_tests_properties(ari_run_context_menu_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # A document's print of an OSC 2 title (tests/print_escape.ari) from init: and from on_tick:
+      # leaves the terminal's title alone: escaped before the screen, to the log while it runs, and
+      # listed escaped at exit (the ariadne-stdio design, F1).
+      add_test(NAME ari_run_print_escape_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/print_escape_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/print_escape.ari" ${_backend})
+      set_tests_properties(ari_run_print_escape_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
       # The Ariadne shell (cvc://components/shell.ari, ARIADNE.md §6.8) on the SH1 catalog with
       # two applications opened at start: their menus join the shell's bar and their windows draw.
       add_test(NAME ari_run_shell_${_backend}
