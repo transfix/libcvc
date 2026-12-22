@@ -88,7 +88,9 @@ void register_segmentation_intrinsics(state_exec::environment_ptr env,
                                       state_exec::intrinsics_context &ictx, cvc::app &app);
 
 // The same for every program lane of `app`'s Ariadne documents: a provider registered on the app
-// under the key "cvc.segment" (registering again replaces it), so no other app sees them.
+// under the key "cvc.segment" (registering again replaces it), so no other app sees them. Its kind
+// is host_only, so an isolated document of that app is placed in a host group
+// (STATE_EXEC_THREADED.md 4.9 says why).
 void install_segmentation_intrinsics(cvc::app &app);
 
 } // namespace cvc
