@@ -2817,17 +2817,6 @@ jobs:
         shell: bash
         run: bash tools/ari_coverage/ci_lane.sh gate --summary "$RUNNER_TEMP/aricov-report/summary.md"
 
-      # TEMPORARY (transfix/libcvc#2052, removed before merge): the restart test 50 times in a row
-      # in the Linux Debug lanes, where its 60 s hang showed.
-      - name: Restart test, 50 times (temporary)
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.kind == 'libcvc' && matrix.build_type == 'Debug' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          ctest --test-dir build --build-config ${{ matrix.build_type }} --output-on-failure \
-                --no-tests=error --repeat until-fail:50 --timeout 300 \
-                -R '^Programs\.ARestartRunsItAgainInANewProcessAndNeverHere$'
-
   # ──────────────────────────── macOS packaging ────────────────────────────
   # ── pycvc and pycvc_gl, built and tested on every PR ──
   # The libcvc recipe builds with CVC_BUILD_PYCVC=OFF (the C++ SDK carries no
