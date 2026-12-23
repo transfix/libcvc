@@ -5493,11 +5493,8 @@ list. A call behind a `(has? …)` guard is still scanned, so a document lists t
 
 ## 12. Where libcvc 4.0.21 differs
 
-A difference found is listed here, as a defect in libcvc to be fixed in the code, until it is
-fixed.
-
-- The exception a byte stream verb raises for how a stream ended (§11.7, *Byte streams*) has the
-  verb's name as its `origin`, not one of the values §11.3 lists (`room_streams.cpp`).
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 
