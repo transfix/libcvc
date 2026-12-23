@@ -3,7 +3,12 @@
 # ctest runs it twice (src/ari/CMakeLists.txt):
 #   ari_proc_run      --set proc_echo=PATH and lines for PATH (print {word}, echo, exit {int},
 #                     sleep {int}, env {word}), --proc-env CVC_PROC_RUN_TEST=yes
-#   ari_proc_run_off  no --proc-* flag: proc-run is unbound and (has? "proc-run") is false
+#   ari_proc_run_off  no --proc-* flag: the host has no proc-run, so `ari test` refuses this
+#                     document, whose tests call it, and says so (the ctest checks that line).
+#                     ProcRunDocument.WithoutAFlagThereIsNoProcRun checks (has? "proc-run") is
+#                     false there.
+# A boolean false comes back as #f, but #f in a program reads as nil, so (= x #f) is never true:
+# the tests check (not x).
 #
 #   ari test --set proc_echo=build/bin/proc_echo --proc-allow 'build/bin/proc_echo print {word}' ...
 
@@ -24,11 +29,6 @@ tests:
   has_answers_what_the_host_allows: |
     (assert (= (has? "proc-run") (on)) "proc-run is there exactly when a line allows a program")
     (assert (not (has? "proc.any")) "no --proc-allow-any here")
-  without_a_flag_there_is_no_proc_run: |
-    (if (on) #t
-      (assert (string.contains (raised (lambda () (proc-run "proc_echo" (list "print" "x"))))
-                               "Exception: ")
-              "unbound: a NameError"))
   a_matching_call_runs: |
     (if (on)
       (begin
@@ -36,8 +36,8 @@ tests:
         (assert (= (get-attr r "code") 0) (str r))
         (assert (= (get-attr r "stdout") "hello\n") (str r))
         (assert (= (get-attr r "stderr") "") (str r))
-        (assert (= (get-attr r "truncated") #f) (str r))
-        (assert (= (get-attr r "timed_out") #f) (str r))
+        (assert (not (get-attr r "truncated")) (str r))
+        (assert (not (get-attr r "timed_out")) (str r))
         (assert (is-null (get-attr r "signal")) (str r)))
       #t)
   stdin_reaches_it_and_its_exit_code_comes_back: |
