@@ -3678,6 +3678,42 @@ TEST(AriadneInit, RunsAScriptThatLeavesCycles) {
   EXPECT_EQ(cvc::state::instance(app)("ui.cycles.made").value(), "64");
 }
 
+// docs/CLEW.md's document written in clew: the loader reads its clew as s-expressions, so it runs
+// as any other does: init:, then the button's on:, each with the document's functions ahead of it.
+TEST(AriadneInit, ADocumentWrittenInClewRuns) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  const LoadResult r = load_string(app, R"(
+meta: { name: Counter, min_libcvc: "0.0.0" }
+dsl: clew
+functions: |
+  defun bump (n)
+    "count" <- + n 1
+init: |
+  "count" <- 0
+root:
+  - button: Add
+    on: !clew bump @count
+  - text: ""
+    bind: (str @count)
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_NE(r.root.functions, nullptr);
+  ASSERT_EQ(r.root.children.size(), 2u);
+  const std::string &on = r.root.children[0].on;
+  EXPECT_EQ(on, "(bump @count)");
+  const std::string prelude = r.root.functions->prelude;
+  std::vector<std::string> errs;
+  ASSERT_TRUE(run_init(app, "ui.counter", prelude + r.init_script, &errs))
+      << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(cvc::state::instance(app)("ui.counter.count").value(), "0");
+  for (int i = 0; i < 2; ++i)
+    ASSERT_TRUE(run_init(app, "ui.counter", prelude + on, &errs))
+        << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(cvc::state::instance(app)("ui.counter.count").value(), "2");
+}
+
 // --- custom widget: the backend novel-primitive escape (Backend::custom_widget) ---
 
 TEST(AriadneRuntime, CustomWidgetBackendEscapeBindsState) {
@@ -3985,6 +4021,44 @@ TEST(AriadneMountScope, ReadOnlyLinkHoleDoesNotWriteParent) {
   mb.slider_int_ret.value = 8;
   rt.render();
   EXPECT_EQ(cvc::state::instance(app)("ui.demo.globals.level").value(), "3"); // parent untouched
+}
+
+// A channels: grant is read-only with mode ro, and with a map that names no mode (§8): the module
+// receives on it but may not send on it. One with mode rw, or the scalar form, takes its sends.
+TEST(AriadneMountScope, ReadOnlyChannelGrantTakesNoSendFromTheModule) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  namespace fs = std::filesystem;
+  const TempPath dir("ariadne_channel_ro_e2e");
+  fs::create_directories(dir);
+  const fs::path frag = dir / "panel.ari";
+  // Each send's outcome, kept in the module's own state.
+  std::ofstream(frag) << "init: |\n"
+                         "  (defun try-send (ch)\n"
+                         "    (try (begin (msg-send ch \"x\") \"sent\")\n"
+                         "         (catch (PermissionError e) \"refused\")))\n"
+                         "  (state-set \"ro\" (try-send \"risk\"))\n"
+                         "  (state-set \"nomode\" (try-send \"feed\"))\n"
+                         "  (state-set \"rw\" (try-send \"done\"))\n"
+                         "root:\n  - text: panel\n";
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  LoadResult lr =
+      load_string(app, "windows:\n  - window: W\n    children:\n      - load: " + frag.string() +
+                           "\n        as: rf\n        channels:\n"
+                           "          risk: { to: risk, mode: ro }\n"
+                           "          feed: { to: feed }\n"
+                           "          done: nav.done\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  rt.set_root(std::move(lr.root));
+  rt.render();
+  rt.render();
+  cvc::state &root = cvc::state::instance(app);
+  EXPECT_EQ(root("ui.demo.includes.rf.ro").value(), "refused");
+  EXPECT_EQ(root("ui.demo.includes.rf.nomode").value(), "refused");
+  EXPECT_EQ(root("ui.demo.includes.rf.rw").value(), "sent");
 }
 
 TEST(AriadneMountScope, ReconcileTearsDownStaleHoles) {
@@ -15351,6 +15425,66 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   // Clear empties the scrollback.
   ASSERT_EQ(run_to_end(rt, "(exec-console-clear \"con\")"), "");
   EXPECT_EQ(log(), "");
+}
+
+// The exec console's dialect box: "sexp" at first, and a pick of "clew" reads the next entries as
+// clew's lines and indented blocks (docs/CLEW.md). Each entry keeps the dialect it was read in, a
+// clew syntax error is reported at once, and "sexp" again reads s-expressions.
+TEST(AriadneComponents, ExecConsoleReadsEntriesInItsDialect) {
+  namespace fs = std::filesystem;
+  const fs::path ariadne = ariadne_source_dir();
+  if (!fs::exists(ariadne / "components" / "dev" / "exec_console.ari"))
+    GTEST_SKIP() << "component sources not found under " << ariadne.string();
+  cvc::app app;
+  register_cvc_uri_handler(app, {ariadne.string()});
+  Runtime rt(app, "ui.doc");
+  MockBackend be;
+  rt.set_backend(&be);
+  LoadResult r = load_string(app, "meta: { name: Lab, min_libcvc: \"0.0.0\" }\n"
+                                  "import: cvc://components/dev/exec_console.ari\n"
+                                  "windows:\n  - include: exec_console\n    args: { id: con }\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  rt.set_tick_program("(exec-console-step \"con\")");
+  rt.set_root(std::move(r.root));
+  rt.render();
+  rt.drain();
+  EXPECT_NE(std::find(be.log.begin(), be.log.end(), "combo:dialect=0"), be.log.end())
+      << "the dialect box shows sexp";
+  const auto log = [&] { return sval(app, "ui.doc.con.log"); };
+  const auto logged = [&](const std::string &text) {
+    return pump_until(rt, [&] { return log().find(text) != std::string::npos; });
+  };
+  // s-expressions at first.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1 2)\")"), "");
+  EXPECT_TRUE(logged("[1] = 3")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.1.dialect"), "sexp");
+  // Pick clew in the box.
+  be.combo_ret = IndexEdit{/*changed*/ true, /*committed*/ true, /*index*/ 1};
+  rt.render();
+  be.combo_ret = IndexEdit{};
+  EXPECT_EQ(sval(app, "ui.doc.con.dialect"), "clew");
+  // Lines, an infix <-, and an indented block.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"x <- 2\nif (> x 1)\n  + x 3\n  0\")"), "");
+  EXPECT_TRUE(logged("[2] = 5")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.2.dialect"), "clew");
+  EXPECT_NE(log().find("[2] > x <- 2\n      if (> x 1)\n        + x 3"), std::string::npos)
+      << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"state-set \\\"y\\\" \\\"hi\\\"\n"
+                           "state-get \\\"y\\\" ; the value\")"),
+            "");
+  EXPECT_TRUE(logged("[3] = \"hi\"")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.y"), "hi");
+  // A clew syntax error at once, with no process: a dedent to a column no open block uses.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"list 1\n    2\n  3\")"), "");
+  EXPECT_TRUE(logged("[4] ! ParseError")) << log();
+  EXPECT_NE(log().find("matches no open block"), std::string::npos) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.4.pid"), "");
+  // sexp again.
+  cvc::state::instance(app)("ui.doc.con.dialect").value("sexp");
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(* 2 (+ 1 2))\")"), "");
+  EXPECT_TRUE(logged("[5] = 6")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.5.dialect"), "sexp");
+  EXPECT_EQ(sval(app, "ui.doc.con.pending"), "");
 }
 
 // The conference's Audio window (components/audio_buffers.ari): a name, a graph and a line per

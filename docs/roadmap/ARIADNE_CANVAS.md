@@ -727,6 +727,19 @@ rasterizer to RGBA8. Tests, `ariadne_canvas_geometry_test.cpp`:
    leaf never makes the reader take more than its caps allow.
 8. Two apps reading their own lists on two threads.
 
+*As built.* The primitives live in `canvas.h`, in canvas units (`canvas_prims_in_box` maps them
+to a box's px); CV2 puts them under `CanvasSpec`. They differ from 3.5's sketch in three ways. A
+`CanvasFill` keeps its outlines and rule, and a flat colour or a gradient whose `t` is affine in
+position, for the rasterizer, in place of `outline` and `edge_rgba`. Every stroke wider than 0 is
+outlined into a fill, so a `CanvasStroke` is a hairline, one px at any scale. A `CanvasImage`'s
+quad is its box; `canvas_image_placed` fits the picture into it once its size is known. The
+rasterizer leaves texts to its caller (a terminal draws them as cells), so no golden has a text.
+A gradient past 16 colours is a style leaf that does not parse: the fill keeps its default, with a
+warning. The goldens' lists are in `src/cvc/tests/canvas_cases.h`, which also seeds
+`fuzz_canvas_list`; the canvas sources build with `-ffp-contract=off` off MSVC, so a fused
+multiply-add cannot move a golden's pixel. 4.4's caps are as its table gives them: measuring them
+on llvmpipe and in the browser needs a backend that draws, so it moves to CV3 and CV4.
+
 **CV2, the widget in the core.** `Kind::Canvas` in the loader (after `heatmap` in
 `kBuiltinWidgetTypes`), `$defs/w_canvas` (appendix B), the spec's entry and §10.2's additions
 (appendix A), the guide's section with an example; `canvas_emit.cpp` (the cache of 4.1 and 4.2,
