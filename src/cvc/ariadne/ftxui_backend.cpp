@@ -39,6 +39,7 @@
 #include <cvc/ariadne/input.h> // InputEvent::Kind, for forwarding pointer events
 #include <cvc/ariadne/media.h> // §5.12 fit a backdrop to its cells
 #include <cvc/image/image.h>
+#include <functional> // ftxui_cells' search
 #include <iostream>
 #include <map>
 #include <memory>
@@ -52,6 +53,7 @@
 
 #ifdef CVC_ARIADNE_FTXUI
 #include <cvc/ariadne/rich_text.h>       // §5.20 layout_rich_text
+#include <cvc/core/text.h>               // §5.20 a rich text's cells, by grapheme cluster
 #include <ftxui/component/component.hpp> // Renderer, CatchEvent
 #include <ftxui/component/event.hpp>
 #include <ftxui/component/loop.hpp>
@@ -274,17 +276,100 @@ struct RichHits {
   std::vector<std::pair<int, fx::Box>> pieces; // the link, and its cells
 };
 
-// §5.20 how many cells `t` takes in a rich text's line (a tab one, a control none), whatever its
-// style: layout_rich_text's measure in a terminal.
+// §5.20 how many cells `t` takes in a rich text's line, whatever its style: layout_rich_text's
+// measure in a terminal. By grapheme cluster (cvc::text::grapheme_width): e and its accent are
+// one cell, an emoji sequence joined by ZWJ two, a tab one, a control none.
 float rich_cells(const std::string &t, unsigned) {
   int n = 0;
   for (std::size_t i = 0; i < t.size();) {
-    const std::size_t j = utf8_next(t, i);
-    const std::string g = t.substr(i, j - i);
-    n += g == "\t" ? 1 : std::max(0, fx::string_width(g));
+    const std::size_t j = cvc::text::next_grapheme(t, i);
+    n += t.compare(i, j - i, "\t") == 0 ? 1 : cvc::text::grapheme_width(t.substr(i, j - i));
     i = j;
   }
   return static_cast<float>(n);
+}
+
+// The cells a grapheme cluster `g`, `w` cells wide (grapheme_width), is put in, from its first
+// ("" for a cell left empty), so that FTXUI prints g's bytes and nothing else for them.
+// Screen::ToString, what a terminal is sent and `ari snapshot` prints, writes each cell's text,
+// a space for an empty cell, and skips the cell after one its own tables make exactly 2 wide.
+// Those tables know no clusters and are older than ours: a family joined by ZWJ is 8 to them,
+// a heart with its emoji selector 1, and "a" with a ZWJ after it 2. Put whole in one cell, such a
+// cluster would print a space for each cell it spills into, or hide the cell after it. So its
+// code points are spread over its cells: a piece FTXUI takes as 2 wide covers its cell and the
+// empty one after it, any other piece one cell.
+std::vector<std::string> ftxui_cells(const std::string &g, int w) {
+  std::vector<std::string> out;
+  if (w <= 0)
+    return out;
+  const auto cover = [](const std::string &s) { return fx::string_width(s) == 2 ? 2 : 1; };
+  if (g.size() == 1 || cover(g) == w) { // one cell, or a glyph FTXUI also takes as wide
+    out.push_back(g);
+    out.resize(static_cast<std::size_t>(w));
+    return out;
+  }
+  std::vector<std::size_t> at; // where each code point starts, and the end
+  for (std::size_t i = 0; i < g.size();) {
+    at.push_back(i);
+    cvc::text::decode(g, i);
+  }
+  at.push_back(g.size());
+  const std::size_t n = at.size() - 1;
+  const std::size_t cols = static_cast<std::size_t>(w) + 1;
+  if (n <= 16 && static_cast<std::size_t>(w) <= 2 * n) {
+    // fit(i, left): code points i.. fill `left` cells exactly; cut[i, left] where its piece ends.
+    std::vector<signed char> memo((n + 1) * cols, -1);
+    std::vector<std::size_t> cut((n + 1) * cols, 0);
+    const std::function<bool(std::size_t, int)> fit = [&](std::size_t i, int left) -> bool {
+      if (i == n || left <= 0)
+        return i == n && left == 0;
+      signed char &m = memo[i * cols + static_cast<std::size_t>(left)];
+      if (m < 0) {
+        m = 0;
+        for (std::size_t j = i + 1; j <= n && m == 0; ++j) {
+          const int c = cover(g.substr(at[i], at[j] - at[i]));
+          if (c <= left && fit(j, left - c)) {
+            cut[i * cols + static_cast<std::size_t>(left)] = j;
+            m = 1;
+          }
+        }
+      }
+      return m == 1;
+    };
+    if (fit(0, w)) {
+      int left = w;
+      for (std::size_t i = 0; i < n;) {
+        const std::size_t j = cut[i * cols + static_cast<std::size_t>(left)];
+        std::string piece = g.substr(at[i], at[j] - at[i]);
+        const int c = cover(piece);
+        out.push_back(std::move(piece));
+        if (c == 2)
+          out.emplace_back();
+        left -= c;
+        i = j;
+      }
+      return out;
+    }
+  }
+  // No such spread: a lone code point FTXUI takes as narrower or wider than we do, or a cluster of
+  // more than 16. The code points FTXUI counts and we don't (a ZWJ, a zero-width space) are left
+  // out, as a terminal draws nothing for them; and what is still wider to FTXUI than its cells is
+  // U+FFFD, since it would hide the cell after it.
+  std::string s;
+  for (std::size_t k = 0; k < n; ++k) {
+    std::size_t pos = at[k];
+    const char32_t cp = cvc::text::decode(g, pos);
+    const std::string one = g.substr(at[k], at[k + 1] - at[k]);
+    if (k == 0 || cvc::text::codepoint_width(cp) != 0 || fx::string_width(one) == 0)
+      s += one;
+  }
+  if (cover(s) > w)
+    s = "\xEF\xBF\xBD";
+  out.push_back(s);
+  if (cover(s) == 2)
+    out.emplace_back();
+  out.resize(static_cast<std::size_t>(w));
+  return out;
 }
 
 // How a rich text's cells look, from the walk's focus and pointer.
@@ -344,33 +429,39 @@ public:
     for (const RichLine &line : layout_.lines) {
       if (y > box_.y_max || y >= screen.dimy())
         break;
+      int last = -1; // the cell the line's last cluster went in
       for (const RichPiece &p : line.pieces) {
         const TextRun *run = p.run < runs_.size() ? &runs_[p.run] : nullptr;
         const int x0 = box_.x_min + static_cast<int>(std::lround(p.x));
-        int x = x0, last = -1; // the cell the last glyph went in
+        int x = x0;
+        // A cell a grapheme cluster: its code points together, as many cells wide as it measures
+        // (rich_cells), and the cells a wide one spills into cleared.
         for (std::size_t i = 0; i < p.text.size();) {
-          const std::size_t j = utf8_next(p.text, i);
+          const std::size_t j = cvc::text::next_grapheme(p.text, i);
           std::string g = p.text.substr(i, j - i);
           i = j;
           if (g == "\t")
             g = " ";
-          const int gw = fx::string_width(g);
-          if (gw <= 0) { // a combining mark (or a control): with the glyph before it
-            if (last >= 0 && gw == 0)
-              screen.CellAt(last, y).character += g;
+          const int gw = cvc::text::grapheme_width(g);
+          if (gw <= 0) { // a lone mark: with the cluster before it; a control or format: nothing
+            if (last >= 0 && last < screen.dimx() && cvc::text::joins_previous(g)) {
+              std::string &prev = screen.CellAt(last, y).character;
+              // Unless it makes that cell wide to FTXUI, which would hide the next (ftxui_cells).
+              if ((fx::string_width(prev + g) == 2) == (fx::string_width(prev) == 2))
+                prev += g;
+            }
             continue;
           }
           if (x + gw - 1 > right || x < 0)
             break;
-          fx::Cell &c = screen.CellAt(x, y);
-          c.character = g;
-          style(c, run);
-          for (int k = 1; k < gw; ++k) { // the cell a wide glyph spills into
-            fx::Cell &d = screen.CellAt(x + k, y);
-            d.character.clear();
-            style(d, run);
+          const std::vector<std::string> cells = ftxui_cells(g, gw);
+          for (int k = 0; k < gw; ++k) { // its first cell, and the cells it spills into
+            fx::Cell &c = screen.CellAt(x + k, y);
+            c.character = cells[static_cast<std::size_t>(k)];
+            style(c, run);
+            if (!c.character.empty())
+              last = x + k;
           }
-          last = x;
           x += gw;
         }
         if (run && run->link >= 0 && x > x0) {
@@ -5887,6 +5978,29 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
       t.italic = c.italic;
       t.underlined = c.underlined;
       t.inverted = c.inverted;
+    }
+    // A cluster a rich text spread over its cells for FTXUI's printing (ftxui_cells) is one cell
+    // again here, with the cells after it empty, as a wide glyph's are: the host draws it whole.
+    std::size_t prev = row.size(); // the last cell with text
+    for (std::size_t x = 0; x < row.size(); ++x) {
+      std::string &ch = row[x].ch;
+      if (ch.empty())
+        continue;
+      if (prev < row.size()) {
+        std::string &p = row[prev].ch;
+        const bool ascii =
+            static_cast<unsigned char>(ch[0]) < 0x80 && static_cast<unsigned char>(p.back()) < 0x80;
+        if (!ascii) {
+          const std::size_t start = cvc::text::prev_grapheme(p, p.size());
+          const std::string joined = p + ch;
+          if (cvc::text::next_grapheme(joined, start) > p.size()) {
+            p = joined;
+            ch.clear();
+            continue;
+          }
+        }
+      }
+      prev = x;
     }
   }
   return rows;
