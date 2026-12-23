@@ -386,6 +386,9 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(ari_proc_run ari_proc_run_off PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
+  # Without a flag `ari test` fails the document, whose tests call proc-run: the load warns.
+  set_tests_properties(ari_proc_run_off PROPERTIES PASS_REGULAR_EXPRESSION
+                       "calls \\(proc-run \\.\\.\\.\\), which this host does not provide")
   ari_document_tests_cover(tests/proc_run.ari BY ari_proc_run ari_proc_run_off)
   add_executable(ari_net_test ari_net_test.cpp)
   target_link_libraries(ari_net_test PRIVATE cvc GTest::gtest GTest::gtest_main)
