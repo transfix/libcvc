@@ -115,6 +115,7 @@ public:
   // What the gate holds the child to, as the shell has it now.
   void set_holes(std::vector<MountWriteGate::Hole> holes);
   void set_world_running(bool running);
+  void set_own_windows(std::vector<std::string> windows, std::vector<std::string> tabs);
   void set_memory_cap(std::uint64_t bytes); // 0: none
   // The link nodes the shell planted under the mount (a nested load:'s holes). Each one that is a
   // link now, is no settings hole and lies under none, and whose target lies inside the mount (a

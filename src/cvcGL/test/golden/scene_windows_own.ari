@@ -1,0 +1,31 @@
+# scene_windows_own.ari — golden: scene_windows.ari with each application in a process of its
+# own (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d-8). The same documents and state; the
+# slot's `processes: { own: true }` runs each, a document from a file, in an ari-sandbox
+# process, which reads its scene's sources and decodes its data there. The shell draws it as
+# it does in its own process: the runner compares it with scene_windows.png (cvcgl_ari_golden's
+# kCases), and no pixel may change.
+#
+# scene_windows.ari's own words:
+# scene_windows.ari — golden: two applications' scene windows overlapping (docs/roadmap/
+# ARIADNE_SHELL.md 4.4, SH3). A shell-like document opens two documents in a `mounts:` slot; each
+# has a scene, drawn by its own renderer (its lights, its background) into its scene window's
+# texture. The window opened second is in front and covers part of the first; its scene has a
+# volren node, raycast for that window's camera and size. The shell itself has no scene, so the
+# main view shows the host's background. Each window's place is seeded through its geometry key
+# (<sub-prefix>.tree.ariadne_scene.geometry), as a user's last placement would be.
+
+meta:
+  name: golden scene windows, each in its own process
+  min_libcvc: 4.0.6
+
+state:
+  apps:
+    shapes: { uri: data/scene_windows_shapes.ari }
+    volume: { uri: data/scene_windows_volume.ari }
+  includes:
+    shapes: { tree: { ariadne_scene: { geometry: "24,40,460,360" } } }
+    volume: { tree: { ariadne_scene: { geometry: "300,250,460,360" } } }
+
+root:
+  - mounts: apps
+    processes: { own: true }

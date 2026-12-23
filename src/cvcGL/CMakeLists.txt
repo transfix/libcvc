@@ -1469,6 +1469,10 @@ if(NOT EMSCRIPTEN)
   # libcvc-debug jobs, 2026-12-02). Its own budget, as cvcgl_ariadne_volume_restyle's, so only a
   # real hang fails.
   set_tests_properties(cvcgl_ari_golden PROPERTIES TIMEOUT 1200)
+  # scene_windows_own and main_view_own run their applications in ari-sandbox (SH17d-8).
+  if(TARGET ari-sandbox)
+    add_dependencies(cvcgl_ari_golden ari-sandbox)
+  endif()
 endif()
 
 # The nicotina golden's picture (docs/roadmap/ARIADNE_SHELL.md 4.12, SH15): the real shell, offscreen
