@@ -234,6 +234,33 @@ TEST(AriadneHostCli, ActionTimeIsSecondsFromZero) {
   }
 }
 
+// ari test's --max-steps: a program's step cap, 0 for none; unset (below 0) means the app's
+// default (ariadne.limits.action_max_steps, 5000).
+TEST(AriadneHostCli, MaxStepsIsAWholeNumberFromZero) {
+  const char *none[] = {"ari", "test", "a.ari"};
+  EXPECT_LT(parse_host_args(3, none).max_steps, 0); // the app's default
+  for (const auto &[text, steps] : {std::pair<const char *, std::int64_t>{"50000", 50000},
+                                    {"0", 0},
+                                    {"5000000000", 5000000000LL}}) {
+    const char *argv[] = {"ari", "test", "--max-steps", text, "a.ari"};
+    const HostOptions o = parse_host_args(5, argv);
+    EXPECT_TRUE(o.error.empty()) << o.error;
+    EXPECT_EQ(o.max_steps, steps) << text;
+    EXPECT_EQ(o.doc, "a.ari");
+  }
+  const char *joined[] = {"ari", "test", "--max-steps=7", "a.ari"};
+  EXPECT_EQ(parse_host_args(4, joined).max_steps, 7);
+  for (const char *bad : {"-1", "lots", "1e5", "2.5"}) {
+    const char *argv[] = {"ari", "test", "--max-steps", bad, "a.ari"};
+    EXPECT_NE(
+        parse_host_args(5, argv).error.find("--max-steps needs a whole number of steps, 0 or more"),
+        std::string::npos)
+        << bad;
+  }
+  const char *empty[] = {"ari", "test", "--max-steps", "", "a.ari"};
+  EXPECT_FALSE(parse_host_args(5, empty).error.empty()); // the option parser's own refusal
+}
+
 TEST(AriadneHostCli, InfoTakesNoDocument) {
   const char *info[] = {"ari", "info", "--json"};
   const HostOptions o = parse_host_args(3, info, {"--json"});
@@ -1600,7 +1627,7 @@ TEST(AriadneTests, AppRuntimeKeepsTheTestsBlock) {
   set_test_run(app, true); // §13 in a test run, the free-head preflight covers a test's program too
   const std::vector<std::string> warnings = art.load(doc.string());
   ASSERT_EQ(art.tests().size(), 2u);
-  EXPECT_EQ(art.tests()[1].first, "two");
+  EXPECT_EQ(art.tests()[1].name, "two");
   bool named = false;
   for (const std::string &w : warnings)
     named = named || w.find("test 'two' calls (nope ...)") != std::string::npos;
@@ -2320,6 +2347,133 @@ TEST(AriadneLiveWarnings, LogFileAndNotice) {
 
   LiveWarnings nowhere("ari", (dir / "no" / "such" / "dir.log").string(), false);
   EXPECT_NE(nowhere.error().find("--log "), std::string::npos);
+}
+
+// ── a program's print under a full-screen UI (the ariadne-stdio design, F1, IO-Q10) ─────────────
+
+// With a print listener, a resident's print goes to the listener at the drain, in order, the
+// line as print makes it, and nothing of it to stdout: under `ari run` stdout is the screen, and
+// an OSC 2 there retitles the user's terminal. With the listener taken away, an action's print
+// writes to stdout again.
+TEST(AriadneLivePrints, TheListenerTakesEveryLineAndStdoutNone) {
+  REQUIRE_YAML();
+  const fs::path doc =
+      write(test_dir("live_print"), "p.ari",
+            "meta: {min_libcvc: 3.4.0}\n"
+            "on_tick: |\n"
+            "  (if (not (state-exists \"done\"))\n"
+            "      (begin (print \"\\x1b]2;pwned\\x07\") (print \"two\" (list 1 2))\n"
+            "             (state-set \"done\" 1)))\n"
+            "root:\n  - text: p\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.lp");
+  art.set_backend(be);
+  std::vector<std::string> heard;
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.load(doc.string());
+  testing::internal::CaptureStdout();
+  const bool both = drain_until(art, [&] { return heard.size() >= 2; });
+  const std::string out = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(out.find("pwned"), std::string::npos) << out;
+  ASSERT_TRUE(both) << heard.size() << " line(s); stdout: " << out;
+  EXPECT_NE(heard[0].find("\x1b]2;pwned\x07"), std::string::npos) << heard[0]; // raw: the host
+  EXPECT_NE(heard[1].find("(1 2)"), std::string::npos) << heard[1];            // decides
+  EXPECT_EQ(heard.size(), 2u);
+
+  art.set_print_listener(nullptr);
+  testing::internal::CaptureStdout();
+  art.run_program("(begin (print \"back\") (state-set \"done2\" 1))");
+  const bool back = drain_until(art, [&] { return val(app, "ui.docs.lp.done2") == "1"; });
+  const std::string after = testing::internal::GetCapturedStdout();
+  std::string warned;
+  for (const std::string &w : art.take_warnings())
+    warned += w + "\n";
+  ASSERT_TRUE(back) << "stdout: " << after << "; warnings: " << warned;
+  EXPECT_NE(after.find("back"), std::string::npos) << after;
+  EXPECT_EQ(heard.size(), 2u);
+}
+
+// The queue between two drains keeps the newest Runtime::kPrintLines lines: a program that prints
+// more loses the oldest, and the drain says how many in a warning. The Runtime captures the lines
+// with no listener on the AppRuntime, so its drains hand nothing over, until the program is done:
+// a slow (Debug) build slices the loop across frames, and a drain with a listener at each would
+// take the lines a few hundred at a time.
+TEST(AriadneLivePrints, AFloodKeepsTheNewestAndCountsTheRest) {
+  REQUIRE_YAML();
+  const std::size_t extra = 5, total = Runtime::kPrintLines + extra;
+  const fs::path doc = write(test_dir("live_print_flood"), "f.ari",
+                             "meta: {min_libcvc: 3.4.0}\n"
+                             "on_tick: |\n"
+                             "  (if (not (state-exists \"done\"))\n"
+                             "      (begin (set i 0)\n"
+                             "             (while (< i " +
+                                 std::to_string(total) +
+                                 ") (begin (print i) (set i (+ i 1))))\n"
+                                 "             (state-set \"done\" 1) (state-set \"flooded\" 1)))\n"
+                                 "root:\n  - text: f\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.pf");
+  art.set_backend(be);
+  std::vector<std::string> heard, warned;
+  art.set_warning_listener([&](const std::string &w) { warned.push_back(w); });
+  art.runtime().set_print_capture(true);
+  art.load(doc.string());
+  // `flooded`, not `done`: reading a key makes it, and the program's guard tests that it exists.
+  ASSERT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.pf.flooded") == "1"; }));
+  art.set_print_listener([&](const std::string &line) { heard.push_back(line); });
+  art.drain();
+  ASSERT_EQ(heard.size(), Runtime::kPrintLines);
+  EXPECT_EQ(heard.front(), std::to_string(extra));
+  EXPECT_EQ(heard.back(), std::to_string(total - 1));
+  EXPECT_TRUE(any_has(warned, std::to_string(extra) + " print lines dropped")) << warned.size();
+  art.set_print_listener(nullptr);
+  art.set_warning_listener(nullptr);
+}
+
+// A host's LiveWarnings takes the lines: escaped and labelled in the log, counted, and, where
+// they went to neither the log alone nor stderr live, the newest held for the exit's summary.
+TEST(AriadneLivePrints, LiveWarningsLogsHoldsAndCountsThem) {
+  const fs::path dir = test_dir("live_print_log");
+  const fs::path log = dir / "run.log";
+  {
+    LiveWarnings live("ari", log.string(), /*stderr_when_not_a_terminal=*/false);
+    ASSERT_EQ(live.error(), "");
+    live.print("\"\x1b]2;pwned\x07\"");
+    live.print("plain");
+    EXPECT_EQ(live.prints(), 2u);
+    EXPECT_EQ(live.count(), 0u); // a line printed is not a warning
+    testing::internal::CaptureStderr();
+    live.summarize({});
+    std::string err = testing::internal::GetCapturedStderr();
+    err.erase(std::remove(err.begin(), err.end(), '\r'), err.end());
+    EXPECT_EQ(err.find('\x1b'), std::string::npos) << err;
+    EXPECT_NE(err.find("ari: print: \"\\x1b]2;pwned\\x07\""), std::string::npos) << err;
+    EXPECT_NE(err.find("ari: print: plain"), std::string::npos) << err;
+    EXPECT_NE(err.find("2 lines printed while the document ran"), std::string::npos) << err;
+  }
+  std::ifstream in(log);
+  std::vector<std::string> lines;
+  for (std::string line; std::getline(in, line);)
+    lines.push_back(line);
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_NE(lines[0].find(" ari: print: \"\\x1b]2;pwned\\x07\""), std::string::npos) << lines[0];
+  EXPECT_NE(lines[1].find(" ari: print: plain"), std::string::npos) << lines[1];
+
+  // Held: the newest kHeldPrints, and the summary says how many it no longer has.
+  LiveWarnings held("ari", "", false);
+  for (std::size_t i = 0; i < LiveWarnings::kHeldPrints + 3; ++i)
+    held.print(std::to_string(i));
+  testing::internal::CaptureStderr();
+  held.summarize({});
+  std::string err = testing::internal::GetCapturedStderr();
+  err.erase(std::remove(err.begin(), err.end(), '\r'), err.end());
+  EXPECT_EQ(err.find("ari: print: 2\n"), std::string::npos) << err;
+  EXPECT_NE(err.find("ari: print: 3\n"), std::string::npos) << err;
+  EXPECT_NE(err.find("ari: print: " + std::to_string(LiveWarnings::kHeldPrints + 2) + "\n"),
+            std::string::npos);
+  EXPECT_NE(err.find("the first 3 not kept"), std::string::npos) << err;
 }
 
 // ── §7.6 a module's own requires: ───────────────────────────────────────────────────────────────

@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -45,6 +46,13 @@ struct LoadResult;  // the loaded document (loader.h)
 class ScriptEngine; // a scripting host's language engine (script_engine.h)
 class ScriptLane;
 struct world_rules; // what a world's avatars move under (world_rules.h)
+
+// docs/ARIADNE.md §13: whether a load warning says only that this host lacks an entry the
+// document (or one of its modules) listed as optional in requires: ("optional requirement NAME
+// is not available on this host"; a leading "ari: " is allowed). `ari test` and `arigl test`
+// report such a warning as a note and do not fail the document on it: the document said it copes,
+// and (has? NAME) tells its programs.
+bool is_optional_requirement_warning(std::string_view warning);
 
 class AppRuntime {
 public:
@@ -286,9 +294,9 @@ public:
   // such a document (arisrvx check) asks here. False before a load, and when load() threw.
   bool init_failed() const;
 
-  // The last load()ed document's tests: block, name -> program in document order (`ari test`
-  // runs each with runtime().run_program).
-  const std::vector<std::pair<std::string, std::string>> &tests() const;
+  // The last load()ed document's tests: block, in document order (`ari test` runs each with
+  // runtime().run_program, under its own step cap when it has one).
+  const std::vector<TestSpec> &tests() const;
 
   // Mount a programmatically-built widget tree instead of a file. Applied next frame. Host thread,
   // outside a pump (Runtime::set_root).
@@ -349,6 +357,12 @@ public:
   // `listener` once per new warning, on the drain's thread; take_warnings() still returns every
   // one, so a host can both report them live and summarize them at exit. Null stops it.
   void set_warning_listener(std::function<void(const std::string &)> listener);
+  // Hear each line a program prints, while the host's full-screen UI owns stdout (the
+  // ariadne-stdio design, IO-Q10). With a listener, every program's print goes to the Runtime's
+  // queue in place of stdout (Runtime::set_print_capture), and drain() calls `listener` once per
+  // line, oldest first, on the drain's thread; lines the queue dropped are counted in a warning.
+  // Null: print writes to stdout again, once the lines still queued have gone to the old one.
+  void set_print_listener(std::function<void(const std::string &)> listener);
   // A host extension's warning (a scripting engine's), reported as the runtime's own are: to the
   // listener now, and in the next take_warnings().
   void add_warning(std::string warning);
@@ -586,6 +600,8 @@ private:
   std::function<void(const std::string &)> warningListener_; // set_warning_listener
   void post_warning(const std::string &warning);             // §5.24 to the app's feed
   void collect_warnings(); // the Runtime's new warnings -> pendingWarnings_, each to the listener
+  std::function<void(const std::string &)> printListener_; // set_print_listener
+  void collect_prints(); // the Runtime's queued print lines, each to printListener_
   std::vector<Widget> hostMenus_;            // set_host_menus: put in every mounted tree
   UiSizeControl hostUiSize_;                 // set_host_ui_size: the Controls window's first row
   // The Controls window's Display rows (hostUiSize_), ahead of everything else in it.
@@ -606,11 +622,11 @@ private:
   std::string invocation_;
   bool validateArgs_ = true;
   bool hasArgsBlock_ = false;
-  bool initFailed_ = false;                                // init_failed
-  std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
-  std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order
-  std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order
-  std::vector<MountHook> mountHooks_;                      // add_mount_hook, in order
+  bool initFailed_ = false;                       // init_failed
+  std::vector<TestSpec> tests_;                   // the document's tests: block
+  std::vector<LoadHook> loadHooks_;               // add_load_hook, in order
+  std::vector<std::function<void()>> frameHooks_; // add_frame_hook, in order
+  std::vector<MountHook> mountHooks_;             // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16) what this runtime keeps across runs

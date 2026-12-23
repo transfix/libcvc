@@ -44,6 +44,15 @@ file_position map_to_file(const source_origin &origin, std::uint32_t text_line,
                           std::uint32_t text_column) {
   if (text_line == 0 || text_column == 0)
     return {};
+  if (!origin.remap.empty()) { // where the list is written, in the text it was made from
+    const auto at = std::lower_bound(
+        origin.remap.begin(), origin.remap.end(), std::pair{text_line, text_column},
+        [](const text_remap &r, const auto &p) { return std::pair{r.run_line, r.run_column} < p; });
+    if (at == origin.remap.end() || at->run_line != text_line || at->run_column != text_column)
+      return {};
+    text_line = at->line;
+    text_column = at->column;
+  }
   const std::uint32_t line = origin.line + (text_line - 1);
   switch (origin.style) {
   case source_style::literal:
@@ -171,6 +180,11 @@ std::string origin_text(const source_origin &o) {
   k += std::to_string(static_cast<int>(o.style));
   k += '\0';
   k += o.key_path;
+  for (const text_remap &r : o.remap) {
+    k += '\0';
+    k += std::to_string(r.run_line) + ',' + std::to_string(r.run_column) + ',' +
+         std::to_string(r.line) + ',' + std::to_string(r.column);
+  }
   return k;
 }
 

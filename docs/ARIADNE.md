@@ -377,6 +377,20 @@ ari run --log /tmp/ari.log app.ari     # or: ARIADNE_LOG=/tmp/ari.log ari run ap
 tail -f /tmp/ari.log                   # in another terminal
 ```
 
+**What a program prints, while the screen is the UI's.** Under `ari run` standard output is the
+screen, so a program's `(print ...)` never writes there. `AppRuntime::set_print_listener` takes
+every program's print in place of stdout (`Runtime::set_print_capture`), and hears each line at the
+drain, oldest first. Between two drains the runtime keeps the newest 1000 lines; a program that
+prints more loses the oldest, and the drain says how many in a warning. `ari run` and
+`arigl run --terminal` hand each line
+to its `LiveWarnings`, which escapes its control characters (`\xNN`, as `print` does on a
+terminal, [ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.3) and sends it where a warning goes: to the log
+as `ari: print: ...`, and to stderr as it comes when stderr is not the terminal. Otherwise it keeps
+the newest 200 lines and lists them when the screen closes. Either way it counts them at exit. An
+`init:` program's lines go out before the screen starts, to stdout, escaped when that is a
+terminal. `snapshot`, `check`, `test` and arigl's window, which does not own the terminal, print
+to stdout as before.
+
 **Keeping a resident running.** An exception a resident doesn't catch ends its process. The
 runtime restarts it (§2.3), but the activation that raised is lost, and so is any request it had
 in flight. One that raises every time is given up after 8 quick restarts. Catch inside the body to
@@ -1114,8 +1128,11 @@ The built-in top-level keys (`is_builtin_block`,
 meta  menubar  windows  overlays  root (alias: children)  scene  customs  requires
 state  init  on_tick  on_key  on_pointer  on_signal  keys  units  import  channels  lint
 args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  menu_collapse
-notifications  context_menu  main_window  front  contributes
+notifications  context_menu  main_window  front  contributes  dsl
 ```
+
+`dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
+([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
 `tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).
@@ -1147,7 +1164,7 @@ fragment pulled in by `load:` carries its own `meta` and is gated independently
 new for this build warns and is an empty group, and a `mounts:` entry is refused when it opens.
 `schema` is the `.ari` schema version the document is written to (default 1,
 `kAriSchemaVersion`); one this build does not have is refused at the same point, the same way
-(§14.1).
+(§14.1). `test_only: true` marks a library only a test run imports (§6.2, §13).
 
 ```yaml
 meta:
@@ -2008,6 +2025,96 @@ scene:
       source: { box: { size: [50, 30, 10] } }
       material: { color: [0.2, 0.8, 0.3], opacity: { bind: zone.alpha, default: 0.4 } }
 ```
+
+**Level of detail.** `lod: true` on a geometry node draws its mesh as a LOD ladder
+(`cvc::gl::LodGraphicsNode`): the mesh itself at once, then coarser rungs, built off the frame
+thread, that it switches to as the camera backs away. On screen the error a rung makes is kept
+under a couple of pixels (`cvc::lod`'s `balanced` preset; `aggressive` in a browser), so a far
+mesh draws a fraction of its triangles and a near one draws them all ([LOD_API.md](LOD_API.md)):
+
+```yaml
+scene:
+  nodes:
+    - node: globe
+      source: { file: earth/sphere.ply }
+      lod: true
+      material: { texture: earth/atlas.jpg, uv: { scale: [1, 0.5], offset: [0, 0.5] } }
+      shader: { fragment: [ { at: "//VTK::TCoord::Impl", code: "..." } ] }
+      clip: { planes: [ { normal: [0, 0, 1] } ] }
+```
+
+- **What every rung wears.** Each rung is styled as the node's own mesh would be: its material,
+  its texture through the UVs the ladder keeps (the decimation opens no seams and moves no UV off
+  its point), its `uv:` block, its `shader:` splices or preset, its opacity (bound or not) and
+  `opaque:`, and its `casts_shadow`. The texture is read once; the rungs share one GPU copy of
+  it. The node's `clip:` clips every rung. Its id, transform, `visible:`, `tags:` and `label:`
+  are the ladder's.
+- **What can be one.** A mesh file, a URI or an `assets:` entry. `lod: true` on a primitive, a
+  heightfield, a node with a live texture stream (`texture: { stream }`), a `body:`, a `model:`
+  or `children:` warns and draws it whole, as does one of fewer than 64 triangles.
+- **Where it switches.** By the node's distance from the camera of the view that draws it: the
+  main view, a `scenes:` entry's viewport or a mounted document's. The ladder's errors are
+  scaled by the node's world scale, so a node its transform enlarges stays fine further out.
+  Each ladder says what it draws in its node's keys: `lod.rung` (0 is the full mesh) and
+  `lod.rungs` (`graphics.root.children.globe.lod.rung`).
+- **Who does it.** `arigl` in a window, `arigl --terminal` and the browser build ladder only the
+  nodes that say `lod: true`; `CVC_ARIGL_LOD=0` draws them whole. A relay room (`room_view`)
+  ladders every mesh of 4096 triangles or more that does not say `lod: false`. `ari` draws no
+  scene. LOD is a render proxy: physics, navigation and picking see the full mesh.
+- **Ladders of subtrees.** `lod: { rungs: [...] }` on a `group` (or a geometry node with no
+  source of its own) makes it a ladder whose rungs are groups of nodes, finest first: a quadtree,
+  where a tile's finer rung is its four quarters, each of which may be a ladder too.
+
+  ```yaml
+  - node: tile
+    type: group
+    lod:
+      bounds: [-1, -1, -1, 1, 1, 1]   # optional: its extent in its own frame, for the distance
+      rungs:
+        - error_m: 0                  # near: its quarters, made the first time they are wanted
+          nodes:
+            - { node: q0, use: quarter, transform: { position: [-0.5, -0.5, 0] } }
+            - ...
+        - error_m: 900                # further: the tile itself, at a quarter of the detail
+          nodes:
+            - { node: whole, source: { file: tile.ply }, material: { texture: tile.jpg } }
+        - error_m: 40000              # past this: nothing (the coarser globe under it shows)
+  ```
+
+  - One rung's nodes are drawn at a time, chosen as a mesh's rung is: by `error_m` (the rung's
+    world error in the node's units, scaled by its world scale) against its distance. The distance
+    is from the eye to its `bounds:` box (else to what it draws) in its own frame, so a tile turned
+    with a globe is as near as its own patch, not as its turned box's corners.
+  - A ladder that cannot be seen (hidden by its own `visible:` or an ancestor's, or inside a rung
+    that is put away) is not chosen for: it keeps its rung, and makes and fetches nothing.
+  - The coarsest rung with nodes is made at realize and drawn until a view chooses; a host that
+    does not choose draws it always. A finer rung's nodes are made, their meshes and textures
+    read, the first time it is chosen: a frame's work, as a `repeat:` copy made later.
+  - A rung that is not drawn has its nodes put away, not destroyed. They keep their own
+    `visible:`, transforms and state, and come back as they were. A rung with no `nodes:` draws
+    nothing.
+  - The node's `children:` belong to no rung and are always drawn. Its `transform:`, `visible:`
+    and `clip:` are the ladder's. A rung's nodes have no `body:` or `world:` (the loader drops
+    them, with a warning).
+  - Its `lod.rung` and `lod.rungs` keys say what it draws, as a mesh's do.
+- **Files in packages.** A node's `source: { file }` or `material: { texture }` may be
+  `cvcpkg://ORG/NAME[@VERSION]/PATH`: the file at PATH in a cvcpkg data package's archive
+  (`share/...`), so a ladder's finer tiers can ship as packages and come only when wanted.
+  - The package is fetched as a `data:` entry's is (§5.17): from the registry, its size and
+    sha256 checked, its archive cached by that hash. The file is written once under the data
+    cache, by that hash, for the renderer to open. Its other files come from the same fetch.
+  - A `contour_lab`'s contour file reads the files its format reads with it (a Reconstruct
+    series' section files, a Tiling configuration's slices) from the same package.
+  - A rung waits for its packages: the rung it is replacing draws until they are in, and no frame
+    waits for a fetch. A package that fails (the registry has no such build, a bad sum) stays failed
+    for the run, fetched once, not every frame. Its rung is not drawn, with one warning. The ladder
+    draws the finest coarser rung that is made or whose packages are in. Elsewhere, at realize, a native host waits for the package as it waits for
+    an `https://` file. A browser cannot wait in a frame, so a node there whose package is still
+    being fetched is drawn without it, with a warning. Put such files in a rung.
+  - It needs the host's network for the registry (`--net-allow https://cvcpkg.org`), and the
+    document lists `net` in `requires:`. A PATH that climbs out of the archive is refused.
+- **Not yet:** coarser rungs of the texture itself (mip levels are the GPU's), and letting go of
+  rungs not drawn for a while.
 
 **Physically based materials.** `material: { pbr: ... }` shades a geometry node physically, with
 VTK's PBR, in place of the Phong keys. The scene's `environment:` is the light that reaches it
@@ -3404,6 +3511,7 @@ scene:
       ford_depth: 0.3          # m of water a land vehicle may start in
       keel_clearance: 0.3      # m of water a boat needs under its draft
       shore_clearance: 0       # m of open water a boat needs past half its length
+      near: true               # a joiner from this document's world may start where it stood
       points:
         - { at: [-60, -60], heading: 45, team: 0, world: flat }   # heading: degrees from +x
         - { at: [60, 60], heading: -135, team: 1, archetype: humvee }
@@ -3437,6 +3545,10 @@ scene:
     ground changes): the open, dry, gentle spots nearest the middle (the origin, or the grid's
     centre when the origin is off it), 2 m clear of buildings, 4 m apart, each where a ray down
     lands on a ground body (a terrain, not a roof or a tree), taken first free, nearest first.
+    A joiner handed over from this same document's world (a world link, §9.8.10) asks to start
+    where it stood (`participants.<pid>.spawn_near`: x, y, heading and the document's SHA-256);
+    the relay starts it there when its own world comes from the same document and `near:` is
+    true (the default), and otherwise at a point as anyone.
     Only before there is any ground (a city still loading) does the 4 m ring round the origin
     serve. Either way its feet go on the first static surface
     straight down (`holon::ground_at`: a terrain, a building, a floor, never something that
@@ -4164,22 +4276,24 @@ scene:
   (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
   what `mol.f2d` takes. The docking intrinsics
   ([`dock.h`](../inc/cvc/mol/dock.h), [`dock_io.h`](../inc/cvc/mol/dock_io.h)) go with them:
-  `(mol.dock-params [params])` `dock_params` as a dict with the complex type's preset weights
-  applied; `(mol.dock-input [params [files]])` a run's input, a dict of `input` (a `dock_input`,
-  which `data-save` writes as a `.inp`), `text` (the file's text, for a service that writes it
-  itself), `params` and `files` (`receptor_f2d`, `ligand_f2d`, `receptor_pqr`, `ligand_pqr`,
-  `receptor_quad`, `ligand_quad`, `rmsd_atoms`, `rotations_file`, `grid_file`, `output`, `extra`);
+  `(mol.dock-params [params])` `dock_params` as a dict with the `complex` type's preset applied: its
+  seven keys (`peaks_per_rotation` and six weights) take the preset's values, replacing any given;
+  `(mol.dock-input [params [files]])` a run's input, a dict of `input` (a `dock_input`, which
+  `data-save` writes as a `.inp`), `text` (the file's text, for a service that writes it itself),
+  `params` and `files` (`receptor_f2d`, `ligand_f2d`, `receptor_pqr`, `ligand_pqr`, `receptor_quad`,
+  `ligand_quad`, `rmsd_atoms`, `rotations_file`, `grid_file`, `output`, `extra`);
   `(mol.dock-read TEXT)` and `(mol.dock-read-input TEXT)` the same from a file's text, which a
   document may already hold (`as: text`); `(mol.dock-results r)` the run's `count`, `reranked`,
-  `statistics` and `poses`; `(mol.dock-poses r [start [n]])` its poses, best first, a dict each
-  (`rank`, `score` and the score's parts, `clashes`, `conformation`, `rmsd`, `transform`, twelve
-  numbers row by row, and a reranked table's `new_rank`, `new_score`, `del_gpol`,
-  `area_proportion`; a column the file did not carry is nil), `start` and `n` paging the table;
-  `(mol.dock-pose r RANK)` one pose, 1 the best; `(mol.apply-pose m POSE)` the ligand under it
-  (`molecule`, `atoms`); `(mol.pose-rmsd a b)` two molecules' RMSD, atom by atom. `r` is a
-  `dock_results` — a data object or the state path of one (`data.run.poses`). All but `mol.info`,
-  `mol.f2d` and the docking intrinsics are jobs with
-  the `-async` and `-start` forms. `m` is a data object or the state path of one:
+  `statistics` and `poses`; `(mol.dock-poses r [start [n]])` its poses, best first (by `new_rank` in
+  a reranked table), a dict each (`rank`, `score` and the score's parts, `clashes`, `conformation`,
+  `rmsd`, `transform`, twelve numbers row by row, and a reranked table's `new_rank`, `new_score`,
+  `del_gpol`, `area_proportion`; a column the file did not carry is nil), `start` and `n` paging the
+  table; `(mol.dock-pose r RANK)` the pose whose `rank` is RANK, or nil: F2Dock's rank, not
+  `new_rank`, so in a reranked table rank 1 need not be the best; `(mol.apply-pose m POSE)` the
+  ligand under it (`molecule`, `atoms`); `(mol.pose-rmsd a b)` two molecules' RMSD, atom by atom.
+  `r` is a `dock_results` — a data object or the state path of one (`data.run.poses`). All but
+  `mol.info`, `mol.f2d` and the docking intrinsics are jobs with the `-async` and `-start` forms.
+  `m` is a data object or the state path of one:
   `data.grl.molecule`, or a molecule node's `molecule`. `(mol.hls m [params])`, installed with
   `hls.surface` ([`hls_surface_intrinsics.h`](../inc/cvc/volume/hls_surface_intrinsics.h)), is
   TexMol's HLS molecular surface (its T2; `cvc::hls_surface`, the HLevelSet port): a dict of
@@ -4453,7 +4567,10 @@ requires:
 
 `AppRuntime::load` checks every entry before `init:` runs. If any required entry is
 missing, the load fails with one error that names them all. A missing `optional: true`
-entry warns. An entry is one of:
+entry warns (`optional requirement NAME is not available on this host`), which `ari test`
+reports as a note and does not fail a document on (§13). A `scene:` on a host with no scene
+adapter warns that the scene is ignored, unless `requires:` lists `gl.scene` as optional: that
+entry's warning already says so. An entry is one of:
 
 - a **capability token**, answered by the backend's `Capabilities` and the host:
 
@@ -5562,8 +5679,9 @@ on_tick: |
     (chat-ui-step "chat" (state-get "room.token")))
 ```
 
-`src/ari/tests/chat_component.ari` tests the components' logic under `ari test`. It stands in for
-the room verbs with functions. `src/arigl/tests/chat_driver.ari` and `chat_two_clients.sh` run
+`src/ari/tests/chat_component.ari` tests the components' logic under `ari test`. The room verbs are
+played by the fake room, `cvc://testing/room.ari` (§13, "Stubbing host verbs"), which a document's
+own tests can import too. `src/arigl/tests/chat_driver.ari` and `chat_two_clients.sh` run
 scripted arigl clients through a local arisrv: one posts, a late joiner pages back through
 everything, the two exchange direct messages, and a third checks it was pushed none of them.
 
@@ -6503,6 +6621,13 @@ made for:
   as its longest line, up to the edge of the view. `size: N` (px; a terminal's 8 px a column) is the widest it wraps
   at. `wrap: false` breaks only at `\n`. `max_lines: N` keeps N lines and ends the last in `…`
   (`...` without that glyph), its last words cut back to make room.
+- **Characters.** A paragraph is measured and cut by grapheme cluster (UAX #29), what a reader
+  takes for one character: an e and its combining accent, a flag's two letters, emoji joined by
+  ZWJ or given a skin tone are each cut whole, never split between lines or before an ellipsis. A
+  cluster whose characters are in two runs belongs to the first, so it is drawn in that run's
+  style. A malformed UTF-8 byte is drawn as U+FFFD. `\r\n` ends a line once, and a lone `\r` ends
+  one too. Scripts that need shaping or reordering (Arabic, Hebrew in a line of Latin, the Indic
+  scripts) are drawn unshaped, in logical order.
 - **`label`.** The text's own text, when it isn't empty, comes first, as `Label: ` before the runs
   (as a bound text's does). `color:` tints the runs that aren't links.
 - **`emoji:`** works as on a plain text (§5.11): a `:name:` in a run is that picture, one line
@@ -6520,7 +6645,11 @@ made for:
   links); while it has focus it is inverted and its tooltip (or `href`) is on the tooltip line
   (tvision's status line), and Enter or Space activates it. A left click on any of its cells
   activates it, on each line a wrapped link takes. A terminal draws no picture in a line: a
-  picture's `:name:` stays text, as for a plain text.
+  picture's `:name:` stays text, as for a plain text. A cell holds one cluster: an East Asian wide
+  character or an emoji sequence takes two cells, an accent sits in its letter's cell, and a control
+  or format character (a bidi override, a zero-width space) takes none and is not drawn. The
+  widths are Unicode's (`cvc::text`, generated from Unicode 17 by
+  `tools/unicode/gen_text_tables.pl`), and the same in both terminal backends.
 - `(has? "text.runs")` holds where a backend does this (ImGui, FTXUI, tvision). Another backend
   shows the runs' text on one line, and its links do nothing. A document for older hosts gates
   its runs with `(has? "text.runs")` or `requires: [{name: text.runs, optional: true}]` and draws
@@ -6531,6 +6660,10 @@ made for:
   that run, `ariadne_ftxui_test`'s `RichText*` drive links by mouse and keyboard in both terminal
   backends' paths, `cvcgl_imgui_rich_text` taps, drags and tabs through ImGui's own input, and
   `ari_rich_text` checks `ari snapshot`'s lines of `src/ari/tests/rich_text.ari`.
+  `src/ari/tests/rich_text_conformance.ari` is what every backend is held to, each with a golden:
+  `ari_rich_text_conformance` compares FTXUI's `ari snapshot` of it whole, and
+  `AriadneTvision.RichTextConformance` the tvision window's cells and their styles; `fuzz_rich_text`
+  lays out runs from a fuzzer's bytes at random widths.
 
 ### 5.21 Labels: `label:` and `entity_labels:`
 
@@ -7193,19 +7326,33 @@ How each host does it:
   NSPasteboard, or an X11 selection. Ctrl+X, Ctrl+C, Ctrl+V and Ctrl+A work in a field as they
   always did (Cmd on a Mac), and Ctrl+C and Ctrl+A on a text selected in place. The menu edits
   through the field's own callback, so ImGui's undo (Ctrl+Z) takes back a Cut or a Paste.
-- **The arigl-web page**: the browser's own menu stays off the canvas.
-  - Copy is `navigator.clipboard.writeText`, from the menu and from Ctrl+C on a field or on a text
-    selected in place.
+- **The arigl-web page**: the browser's own menu stays off the canvas, except over a field.
+  - A right-click of the mouse on a field opens the browser's own menu: Cut, Copy, Paste, Select
+    all, and whatever else the browser offers there. Its Paste is the browser's paste, which asks
+    nothing: in Firefox and Safari there is no second Paste button to click (below). On the right
+    press the page puts a transparent editor of its own under the pointer, a textarea (a password
+    input for a `password:` field) holding the field's text and selection, and the browser opens
+    its menu over that. Whatever the menu changes there (Cut, Paste, Select all, Delete, an undo)
+    the field takes, text and selection, and Enter or leaving the field writes it to state as a
+    typed edit does. Copy copies the editor's selection. A Paste drops line breaks in a one-line
+    field, as below.
+  - The editor goes after the menu's item, at the next press, or at the next key that is not its
+    own. Ctrl+C, X, V and A (Cmd on a Mac) while it has the focus, the menu closed with Escape,
+    are its own and do as the menu's items do. The field's own menu (below) is still there from
+    the keys (Shift+F10, the Menu key) and a long press on a touch screen.
+  - Copy is `navigator.clipboard.writeText`, from our menu and from Ctrl+C on a field or on a
+    text selected in place.
   - Ctrl+V is the browser's own paste: its `paste` event carries the text, which the field takes.
     SDL cancels the keydown of every Ctrl chord, and a cancelled Ctrl+V pastes nothing, so the
     page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
-  - Paste is `navigator.clipboard.readText()`, which answers later; the text goes into the field
-    when it does. Chrome asks the user once for the permission. Firefox and Safari show their own
-    Paste button by the pointer each time, which the user clicks: for a text copied from another
-    page or program, no page can skip that button (Firefox's `document.execCommand("paste")`
-    shows it too). While the browser asks, a note under the field says "Click the browser's Paste
-    button to paste (or press Ctrl+V)". A read that has not answered in a minute is given up, and
-    its answer, should it come later, pastes nothing.
+  - Our menu's Paste (from the keys or a long press) is `navigator.clipboard.readText()`, which
+    answers later; the text goes into the field when it does. Chrome asks the user once for the
+    permission. Firefox and Safari show their own Paste button by the pointer each time, which the
+    user clicks: for a text copied from another page or program, no page can skip that button
+    (Firefox's `document.execCommand("paste")` shows it too), which is why a right-click on a
+    field opens the browser's menu instead. While the browser asks, a note under the field says
+    "Click the browser's Paste button to paste (or press Ctrl+V)". A read that has not answered in
+    a minute is given up, and its answer, should it come later, pastes nothing.
   - Safari allows these calls only inside the click itself, and ImGui sees a click a frame after
     the browser does. So the page makes the call in the pointer release over the menu item
     (`cvc::gl::clipboard::arm`).
@@ -7250,10 +7397,16 @@ The tests:
   `APasteWithNoTerminalToAskSaysHowToPaste`.
 - `ariadne_term_graphics_test`'s `Osc52ReadsAndItsAnswer`.
 - `ariadne_runtime_test`'s `ANotificationsEntryCopiesItsWholeMessage`.
+- `cvcgl_imgui_context_menu` also stands in for a browser's page: the field under the mouse it is
+  told of, a right press its editor took (no menu of ours), and what the browser's menu did there,
+  which the field takes.
 - In a browser: `src/arigl/web/test/arigl_web_clipboard.mjs` runs arigl-web in headless Chrome,
-  grants it the clipboard, and right-clicks through the page's own input. It covers Copy, Paste,
-  Cut, and a refused read followed by Ctrl+V. On ari.html it uses Shift+F10 and Paste through the
-  OSC 52 read. `arigl_web_mac_keys.mjs` tells Chrome it runs on a Mac and checks Cmd+Z and Cmd+V
+  grants it the clipboard, and right-clicks through the page's own input. On a field it checks the
+  editor under the pointer, its text, selection and focus, then the browser's Paste, Cut, Select
+  all and Copy there (Ctrl+V, X, A and C with their editing commands, which the menu's items run;
+  a headless Chrome shows no menu). It covers our menu's Copy, and from Shift+F10 its Paste, Cut,
+  and a refused read followed by Ctrl+V. On ari.html it uses Shift+F10 and Paste through the OSC
+  52 read. `arigl_web_mac_keys.mjs` tells Chrome it runs on a Mac and checks Cmd+Z and Cmd+V
   there, and Ctrl again under `?mackeys=0`.
 - `cvcgl_imgui_overlay_keys`: ImGuiOverlay's keys from VTK's window with ImGui's Mac behaviours
   on and off, a Mac's missing key-up under Cmd included.
@@ -7973,7 +8126,10 @@ list) through the shared resolver relative to the document's `base_dir`, merges 
 and cycle-guards on the resolved `canonical` identity (in `process_imports`,
 [`loader.cpp`](../src/cvc/ariadne/loader.cpp)), capped at `kMaxImportDepth = 32` /
 `kMaxImports = 4096` (`loader.cpp`'s constants). Local units
-override imported ones. This is how a document composes a library of shipped panels.
+override imported ones. This is how a document composes a library of shipped panels. A library
+whose `meta:` says `test_only: true`, such as `cvc://testing/stubs.ari`, is imported only by a test
+run (`ari test`, `arigl test`) and skipped with a warning anywhere else (§13, "Stubbing host
+verbs").
 
 An entry may be `{uri: URI, optional: true}`: a library the host may not have (a component
 newer than it), whose absence is no warning, so `ari test` does not fail on it. A document's
@@ -8279,11 +8435,11 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
 | `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5). For an isolated document it lists, since threaded execution's S2c, those in the document's action and spawn groups too, after its own group's, as each group last published them |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
-| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` in the console's dialect and run with `(eval)` (an entry that does not parse is reported at once, with where; the dialect box, `ID.dialect`, picks `sexp` or `clew`), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
-| `call_incoming`, `call_window`, `call_tile` | a call's windows (`call.ari`, ARIADNE_CALLS.md §5). The incoming-call dialog (the app writes `ID.from`, `guest`, `video`, `group`, `warn` and `ID.open`; Accept with audio or video, or Decline, writes `ID.choice`; `(call-incoming-step ID)` rings through the mixer meanwhile). The call window: a tile per member, 1 to 8, named from their verified call tokens, Mute, Camera, Hang up and the safety code on demand. `(call-join ID URL TOKEN OPTS)` with OPTS `{media, keys, issuer}`, `(call-step ID)` from `on_tick`, `(call-leave ID)`; `ID.state` is `connecting`, `live` or `ended`, with `ID.reason`. A host without audio (`(has? "audio.out")` false) joins without sending media and shows who is in the call, who talks and the code. No signalling: the app rings and accepts, the component only joins |
+| `call_incoming`, `call_window`, `call_tile` | a call's windows (`call.ari`, ARIADNE_CALLS.md §5). The incoming-call dialog (the app writes `ID.from`, `guest`, `video`, `group`, `warn` and `ID.open`; Accept with audio or video, or Decline, writes `ID.choice`; `(call-incoming-step ID)` rings through the mixer meanwhile). The call window: a tile per member, 1 to 8, named from their verified call tokens, Mute, Camera, Hang up and the safety code on demand. `(call-join ID URL TOKEN OPTS)` with OPTS `{media, keys, issuer}`, `(call-step ID)` from `on_tick`, `(call-leave ID)`; `ID.state` is `connecting`, `live` or `ended`, with `ID.reason`. Each window shows `ID.title` when the app writes one ("Call with Ada"), else its `title` arg. A host without audio (`(has? "audio.out")` false) joins without sending media and shows who is in the call, who talks and the code. No signalling: the app rings and accepts, the component only joins |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
 | `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
 | `dock_results` (`mol/`) | no node: a docking run's poses (F2Dock's pose table, T4). The table is the app's data (`data.{data}.poses`, a `.out` decoded `as: dock_results`): the window reads it through `mol.dock-poses`, a page of rows at a time (rank, score, shape, elec, hydrophobicity, vdw, clashes, RMSD, conformation) with the run's statistics under `{job}.stats.*`, and holds no copy. Show, or a double-click on a row, puts the ligand (`data.{ligand}.molecule`) under that pose (`mol.apply-pose`) in the dataset `result` as its output `molecule`, where a scene's molecule node draws it beside the receptor; it also writes `{job}.shown.*`, which an app with slots of its own follows. Args `job` (default `dock_results`), `data` (`poses`), `ligand` (`ligand`), `result` (`pose`, `""` for none), `title` and `id`. Call `(dock-results-step JOB DATA)` from `on_tick:` so a table loaded later is picked up. `dock_test` and `molecule_intrinsics_test` cover what it reads |
@@ -8829,23 +8985,30 @@ processes.max    the most such processes at once (16); past it, a document is re
   - Quit ends its spawned children too, with its process.
 - **The files its scene names** (SH17d-6a). The meshes, volumes and textures its `scene:` nodes
   name (`source: { file }`, an SDF's `mesh:`, `material: { texture }`, its assets' meshes) are
-  parsed in its process. The shell fetches each file as before, sends its bytes, and draws what
+  parsed in its process. So is a `contour_lab`'s contour file, even one a program names later,
+  with the files its format reads beside it (a Reconstruct series' section files); the shell tiles
+  what comes back. The shell fetches each file as before, sends its bytes, and draws what
   comes back once it has checked it; what it holds of them counts toward the application's memory.
   A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
-  in the shell's process instead: one that cannot be parsed there is not drawn, and
-  says why. A mesh's texture coordinates come back with it. (`ARIADNE_SHELL_SH17.md` 5.5,
-  SH17d-6a.)
+  in the shell's process instead: one that cannot be parsed there, or whose result the shell
+  refuses, is not used, and the shell says why. Its node is not drawn, but a texture's node is:
+  it is drawn without the texture. A mesh's texture coordinates come back with it.
+  (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)
 - **Its clips and DEMs** (SH17d-6d). The model a clip track poses (its clips, skins and morph
   targets) is read in its process too, and checked whole before the shell decodes it: every index
-  in range, its nodes one tree, what it draws within the caps. A `dem` heightfield's `.npy` is
-  read there and only its samples come back; the shell builds the ground from them. Another
-  generator's `file:` is not read, and says so. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6d.)
+  in range, its nodes one tree, what it draws within the caps. A model that does not come back,
+  or fails the check, is not used: the clip track does not pose its node, and says why. A `dem`
+  heightfield's `.npy` is read there and only its samples come back; the shell builds the ground
+  from them. Another generator's `file:` is not read, and says so. (`ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-6d.)
 - **Its procedural nodes** (SH17d-6b). What the shell computes for a scene's procedural nodes has
   caps: a `forest_trees`' 500 trees of at most 5 levels and 4 branches, a `nav_swarm`'s 5000
   agents on a grid of at most 256, a `generated_world`'s 5000 trees, 2000 rocks, 1000 buildings and
   7 generations, a `cloud_sky`'s 8 variants and 32 layers, an `entity_layer`'s 256, a `ribbon`'s
   million points, an SDF's 256 a side, and 1024 bodies a scene. A node past one, as written, is not
-  built and says why; a live key past one is read at it. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
+  built and says why. A live key a program writes later is read at its cap only for `forest.*`
+  (`count`, `levels`, `branches`), `swarm.agents` and `world.*` (`trees`, `rocks`, `buildings`,
+  `tree_gen`). (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
 - **mesh_lab's and fe_lab's files** (SH17d-6c). The meshes and volumes their `source.*` keys name,
   even ones a program writes later, are parsed in its process too; a molecule file's surface is
   made there, and only its mesh comes back. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6c.)
@@ -8855,9 +9018,11 @@ processes.max    the most such processes at once (16); past it, a document is re
 - **Its generated worlds** (SH17d-6f). A `generated_world` node's `terrain_file` (the `dem`
   generator's `.npy`) and `building_library` are parsed in its process too, and a world dataset's
   (`data: { generate: generated_world }`); the world is built in the shell from what comes back.
-  Another generator's `terrain_file` is refused. A library where every host looks
-  (`$CVC_NAV_BUNDLE`) is the host's own, read in the shell. (`ARIADNE_SHELL_SH17.md` 5.5,
-  SH17d-6f.)
+  Another generator's `terrain_file` is refused. A node whose `terrain_file` does not come back
+  makes its first world from the default terrain and city, and its `world.status` says why; one
+  whose `building_library` does not come back warns, and looks for a library as it does when none
+  is named. A library where every host looks (`$CVC_NAV_BUNDLE`) is the host's own, read in the
+  shell. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6f.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
@@ -9164,6 +9329,13 @@ Cross-scope sharing reuses the §7 hole mechanism: a mount's `channels:` grant l
 a transparent link under the reserved `channels.` subtree, and `resolve_channel` follows
 the link's **target string** — a channel key is a redirect, so the target node need not
 exist (`resolve_channel`, [`intrinsics.cpp`](../src/cvc/state/state_exec/intrinsics.cpp)).
+
+The grant's mode fails closed, as `link:`'s does (§7.4): the scalar form `local: parent` is
+read-write; the map form `local: {to: parent, mode: ro|rw}` is read-only unless the mode is
+exactly `rw` (any case), a missing mode included. On a channel, read-only means **receive
+only**: `msg-recv` and `msg-pending` work, and `msg-send` raises a `PermissionError` before
+anything is sent on either bus or counted (`intrinsic_msg_send`). `resolve_channel` reports the
+planted link's writability, which `wire_holes` set from the mode.
 
 ### 8.1 Authoring surface
 
@@ -10351,11 +10523,13 @@ on_tick: |
         max_speed: 4.0             # the veto: the fastest an intent may ask for (m/s)
         allow_vertical: false
         energy: { enabled: true, force_max: 840, power_max: 1200, power_rest: 300,
-                  reserve_max: 30000, transport_cost: 0.2, empty: rest, recover_fraction: 0.25 }
+                  reserve_max: 30000, transport_cost: 0.2, run_cost: 0.4, empty: rest,
+                  recover_fraction: 0.25 }
     controllers:                   # walker@2: walker@1 on land, wading and swimming in water
-      walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, wade_depth: 0.3,
-                  swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0, swim_sprint: 1.8,
-                  swim_force: 300, dive_speed: 0.8, climb_height: 0.6, swim_cost: 0.8 } }
+      walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, run_speed: 4.0,
+                  wade_depth: 0.3, swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0,
+                  swim_sprint: 1.8, swim_force: 300, dive_speed: 0.8, climb_height: 0.6,
+                  swim_cost: 0.8 } }
   ```
 
   - **Each key left out keeps the default**, which is the block above. Archetypes, when given,
@@ -10948,9 +11122,9 @@ def closed(stream_id, from_pid, to_pid, nbytes, code):
 - **`stream_closed`** hears each stream the relay carried as it ends:
   - `stream_id`: its handle, `rs:` and its id in hex, as both ends name it;
   - `nbytes`: the bytes the relay passed on to the receiver, encrypted and so a little more than
-    the plaintext. When a stream ends any way but the opener's `done`, what was still queued for
-    the receiver is dropped and not counted. After a `done` the queued bytes follow the close and
-    are counted;
+    the plaintext. When the opener closes the stream, with any code, what was still queued for the
+    receiver follows the close and is counted. When it ends any other way (the receiver's close,
+    the relay's, or a connection gone), the queued bytes are dropped and not counted;
   - `code`: `done`, `refused` (the receiver's, or no first credit in 30 s), `flow`, `gone`,
     `limit` or `error`.
   - An open that was refused, or that its opener took back while it waited, is not a stream.
@@ -11019,13 +11193,30 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 | verb | does |
 |---|---|
 | `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
-| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. A room's link also takes `calls` and `subscribe`, to serve the opener (below). `world: #t` makes it a world link (below), which takes neither. |
 | `(relay-close H)` | closes it: `#t` when it was open. |
 | `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
 
 - **Where it stands** is under the document's root, at `relays.<H>`: `state` (`connecting`,
   `joined`, `ended` or `closed`), `error`, `pid` and `room`. A call's link is `joined` once the
   relay has written it into its room, which it does after the device proves the token's `dk`.
+- **A link that serves its opener** (libcvc 4.0.22). A document that joins a relay when the user
+  asks, rather than as it loads, opens a room's link with `calls` or `subscribe`:
+
+  ```lisp
+  (relay-open "grpcs://relay.example.com:7710"
+              (dict "room" "rooms" "name" "app" "subscribe" (list "svc")))
+  ```
+
+  - `calls` `#t`: while the link is open, the opener's `room-call` and `room-run` go through it,
+    not through its `relay:` block or the host's `--relay`. They answer `unavailable` until it
+    joins. Its `relay.status` (§9.8.3) is the link's.
+  - `subscribe`: published namespaces to mirror, a name or a list, linked read-only under the
+    opener's root as a `relay:` block's are (§9.8.3). It implies `calls`.
+  - One link serves a scope at a time: another `relay-open` with either option raises a
+    `ValueError` until it is closed. A call's link takes neither.
+  - `(relay-close H)` gives the calls back to the `relay:` block, or to none. A namespace it
+    mirrored stays linked, with what it last held.
 - **A call's link is one connection.** Its token is good for one, so once the relay refuses it or
   it is lost it has `ended`, with the relay's reason in `error` (`expired`, `full` or `refused`),
   and a new one takes a new token. A room token's link dials again as a `relay:` block's does.
@@ -11058,6 +11249,32 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   Even then it never signs with this device's keys or learns them (`device-sign-challenge`,
   `relay-device-key`), and `relay-open` reaches only a relay its own network does (a `net.origin`
   grant), as its `relay:` block does.
+- **A world link** (`world: #t`; ARIADNE_WORLDS.md §18.11) hands the user who walks the document's
+  world alone to the relay's room, and `relay-close` hands them back:
+
+  ```lisp
+  (state-set "t.h" (relay-open "grpc://relay.example:7700" (dict "room" "park" "world" #t)))
+  ...
+  (relay-close (state-get "t.h"))   ; the user walks the document's world again
+  ```
+
+  - **Who has one.** arigl, where it walks the user alone in the document's world (its `world:`
+    has `avatars:`, or `--walk`). Elsewhere, and with no user walking, `relay-open` refuses it.
+    One link holds the user at a time, and never a call's link.
+  - **Joining.** The user leaves the local holon, and arigl joins the room as them (`name`, else
+    `CVC_ARIADNE_NAME`, else `guest`), as its conference mode would. The relay places them at one
+    of its spawns, or where they stood when the relay runs the same document (the room's
+    `world_source` has the document's SHA-256) and its `spawns:` allow it (`near:`, below). The
+    link's `state` is `joined` once the relay has placed them.
+  - **The document's own world.** When the room runs the same document, the document's world
+    pauses (its pause key, as its pause button does) until the user is back. Otherwise it runs on.
+    The room's scene, avatars and vehicles are drawn as a conference draws them.
+  - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
+    in the local holon: where the relay last had them when the room runs the same document, else
+    where they left it. A link the relay has been gone from for 20 s has `ended` (it dials again
+    meanwhile).
+  - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
+    under the room's (paused, so they hold still).
 
 #### 9.8.11 Media on a link: `link:`
 
@@ -11441,9 +11658,11 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   `load:`s and `import:`s, a colour table, a nested mount's document, its `data:` entries, its
   scene's files and its pictures and videos.
 - **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
-  and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
-  `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
-  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  and JPEG pictures, `.glb`, `.ply`, `.stl` and `.off` models (none of which names another file:
+  not an `.obj`, whose `.mtl` a read from its bytes would still open from the disk, nor a
+  `.gltf`), RawIV and MRC volumes, `.contour`, `.ser` and `.cvcc` contours, `.vgr` point
+  classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages, which the registry's SHA-256
+  checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
   A `data:` entry that names a generator refuses the mount (native code over its parameters); a
   granted `(data-generate)` runs, as it does for a local document: granting it trusts every
@@ -12500,7 +12719,32 @@ document's host verbs, functions (§6.6) and limits, save time. A running app gi
 (`ariadne.limits.action_max_time`). Under `ari test` every program may run as long as the run's
 `--timeout`, so a Debug build or a slow CI runner doesn't kill one that is merely slow, while the
 step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a document to what an app
-allows, and `0` lifts it. The tests run one at a time, in document order, starting
+allows, and `0` lifts it.
+
+The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §7.4), which a
+document cannot raise for its actions. A test that needs more (a long computation checked in one
+go, where an app would spread it over its ticks) says so itself, with the map form of its entry:
+its program in `run:` and its cap in `max_steps:` (a whole number, `0` for none):
+
+```yaml
+functions: |
+  (defun basel (n)
+    (set s 0.0)
+    (for k (range 1 (+ n 1)) (set s (+ s (/ 1.0 (* k k)))))
+    s)
+tests:
+  the_basel_sum:
+    max_steps: 100000          # 2000 terms: more than an action's 5000 steps
+    run: |
+      (assert (< (math.abs (- (basel 2000) 1.6444)) 1e-3))
+  ten_terms: (assert (< (math.abs (- (basel 10) 1.5498)) 1e-3))   # the run's cap
+```
+
+A test's own `max_steps:` replaces the run's cap for that test, a lower one too, so the other
+tests are still held to an app's. `--max-steps N` sets the run's cap (every program the run
+starts: its tests, actions and `init:`'s children), and `0` lifts it. Neither changes what an
+application allows: a document that does as much in an `on:` action fails there as it would
+have. The tests run one at a time, in document order, starting
 after `init:` and the first frame, and each starts once the one before has ended. A test fails
 when it raises an exception it doesn't catch, or is killed (a step or time cap, a syntax error).
 The rest still run. The loader's free-head check (§5.7) covers test programs too, in a run of the
@@ -12523,7 +12767,9 @@ program it starts, or runs a fixed number of frames with `--frames`.
 A document **fails** when:
 
 - its load fails, or warns (an unknown widget, no `meta.min_libcvc`, a failed `init:`, a free
-  head the host lacks, ...);
+  head the host lacks, ...). An `optional: true` entry of its `requires:` (or a module's) that the
+  host lacks is not a failure: the document said it copes, and `(has? NAME)` tells its programs.
+  The report lists each one as a `note:` line under the document's;
 - a program raises an exception nothing catches (an `assert` included) or is killed: an `on:`
   action, a resident (`on_tick:`, ...), or a read-lane expression that fails. The run stops at
   the first such warning;
@@ -12543,13 +12789,16 @@ before the first document.
 `--mounted` runs each document as an application instead: the one entry of a shell document made
 for the run, whose `mounts:` slot grants it what it would hold alone (every `delegate.*` and
 `extend.*` token and `net.origin`, §5.7). Its tests run in its scope, once it has opened; a
-refusal, or a warning its load posts, fails it. A document that passes both ways runs the same in
+refusal, or a warning its load posts (other than an optional requirement's), fails it. A document that passes both ways runs the same in
 a shell as on its own (ARIADNE_SHELL.md 4.5, `src/ari/tests/grants_component.ari`).
 
-The output is one line per document, then what failed, one line each, and a summary:
+The output is one line per document, then what failed, one line each, then its notes, and a
+summary:
 
 ```
 ok   tests/semver.ari (3 tests, 0.02 s)
+ok   tests/globe.ari (5 tests, 0.31 s)
+     note: optional requirement gl.scene (scene: blocks are realized (a scene adapter is present)) is not available on this host
 FAIL tests/search.ari (4 tests, 0.11 s)
      test 'bad' failed: AssertionError: assertion failed: one and one (at (assert (= (+ 1 1) 3) "one and one"))
      test 'raises' failed: RuntimeError: boom (at (error "boom"))
@@ -12561,9 +12810,97 @@ ari test: 3 documents, 2 failed
 Each failure line names its program: `test '<name>'`, `init:`, `on_tick:` (or another
 resident's lane), or for an `on:` action its text in brackets at the end (§2.4). `--tap` prints
 TAP version 13 instead: the plan, `ok N - doc # detail` or `not ok N - doc # detail`, and each
-failure as a `# ` line, with no summary. A document's own `(print ...)` output goes to stdout
-between the lines. `ari test` exits 0 when every document passed, 1 when any failed, and 2 on a
-usage error.
+failure as a `# ` line and each note as a `# note: ` line, with no summary.
+
+There is no skipped test. A test that needs what the host may lack checks `(has? NAME)` and
+checks what it can without it, as the document's own programs do (the earth's tests read the
+scene's matrices only `(if (has? "gl.scene") ...)`), and the notes say what the host lacked. The
+report has a line per document, not per test, so a skip would only be a count, and a test the
+host cannot run at all belongs in a run on a host that can (`arigl test`).
+
+A document's own `(print ...)` output goes to stdout between the lines. `ari test` exits 0 when
+every document passed, 1 when any failed, and 2 on a usage error.
+
+**Stubbing host verbs: `cvc://testing/stubs.ari`.** A document's code calls host verbs that a test
+cannot use as they are: `ari` has no relay for the room and chat verbs, and a test of what a
+document does with a reply must choose the reply. A test plays such a verb with a function of its
+name (§6.6), and the stub library, which it imports, does the rest: the function's body is
+`(stub-call VERB ARGS)`, which records the call and answers what the test said.
+
+```yaml
+meta: { min_libcvc: 4.0.19 }
+import: cvc://testing/stubs.ari
+functions: |
+  (defun http-get (&rest a) (stub-call "http-get" a))   ; (&rest a): all the arguments, a list
+  (defun check-version ()
+    (state-set "latest" (get-attr (http-get "https://example.org/version") "body")))
+tests:
+  reads_the_version: |
+    (stub-reply "http-get" (dict "status" 200 "body" "4.0.19"))
+    (check-version)
+    (assert (= (state-get "latest") "4.0.19"))
+    (assert (= (stub-count "http-get") 1))
+    (assert (= (stub-last "http-get") (list "https://example.org/version")))
+  offline: |
+    (stub-raise "http-get" "network is off")
+    (assert (= (try (check-version) (catch (RuntimeError e) (get-attr e "message")))
+               "network is off"))
+```
+
+A function the document defines replaces a host verb of the same name in its programs, so the stub
+plays the verb for every program of the document: its actions, its residents and its imported
+components' functions, as well as its tests. What a stub answers, at each call, is the first of:
+
+| set by | answer |
+|---|---|
+| `(stub-replies VERB LIST)` | `LIST`'s values, one per call, for the calls made after it is set |
+| `(stub-raise VERB MESSAGE)` | a `RuntimeError` with `MESSAGE` |
+| `(stub-reply VERB VALUE)` | `VALUE`, every call |
+| `(stub-call-or VERB ARGS DEFAULT)` in place of `stub-call` | `DEFAULT`: a fake that answers from a model of its own |
+
+and with none of them, `stub-call` raises a `RuntimeError` that says no reply is set.
+`stub-reply` and `stub-raise` replace each other. A reply goes through `json-encode` (§10.4): it is
+nil, a bool, a number, a string, a list or a dict, never bytes or a function. The calls are
+recorded whatever the stub answers: `(stub-count VERB)` is how many there were, `(stub-calls VERB)`
+their argument lists, oldest first (the last 100), and `(stub-last VERB)` the last one's, or nil.
+An argument JSON cannot hold is recorded as its printed form. `(stub-reset VERB...)` forgets what
+the verbs answer and were asked, and with no verb, every stub.
+
+A document's programs are processes that share no values, so the stubs keep what they are told and
+asked in the state tree, under `stubs.<verb>` below the program's prefix: a test, the document's
+actions and its residents share it, and a call takes its number with `state-incr`, so two programs
+that call at once each record their own. The library's forms count toward the calling program's
+step cap (an action's is 5000, §2.2). Measured under `ari test`, a call costs about 110 steps when
+the default answers it and 200 when a test set the reply; `stub-reply` costs about 140,
+`stub-count` 60, and `stub-calls` 35 per call it returns, so a test that reads a full window of 100
+spends most of its steps on it. The read lane (`bind:`, `visible_when:`) has no functions, so a stub
+cannot play a verb a reactive expression calls.
+
+**Only a test run imports it.** `stubs.ari` is a test-only library: its `meta:` says
+`test_only: true`. `ari test` and `arigl test` import such a library; any other run (`ari run`,
+`snapshot`, `check`, an app that loads the document) skips the import with a warning, its functions
+and units with it, so a stub never plays a verb in an application. A repository's own fake can say
+`test_only: true` too, and a test-only library may import another (`room.ari` imports
+`stubs.ari`). A C++ test that loads a document to run its tests turns the same switch on
+with `set_test_run(app, true)` ([`loader.h`](../inc/cvc/ariadne/loader.h)).
+
+**The fake room: `cvc://testing/room.ari`.** The chat and roster verbs of §5.16 as stubs over a
+room the test builds, with no relay. `(room-fake-message CH NAME TEXT)` posts NAME's message on a
+channel (`""` the room, or a peer's pid), `(room-fake-held-from CH SEQ)` makes the client hold a
+channel's messages from SEQ on (and with 0, the older page `chat-more` asked for arrives),
+`(room-fake-dm PEER NAME)` makes a conversation, and `(room-fake-join ENTRY)`, `room-fake-leave`,
+`(room-fake-bridge ENTRY)` and `room-fake-unbridge` fill the roster. The verbs answer from that
+room, and each is a stub: `stub-reply` and the others replace the room's answer, as
+`(stub-reply "room-bridged-rev" 7)` holds the bridged users' rev while the room changes.
+`chat-post` and `chat-more` record every call (`(stub-last "chat-post")` is what the document
+posted). The reads (`chat-rev`, `chat-info`, `chat-messages`, `chat-conversations`, `room-roster`,
+`room-bridged-count`, `room-bridged-rev`), which a document calls every frame, record theirs only
+once a test sets their answer or calls `(stub-watch VERB)`: unset, a read costs about 35 steps more
+than the room's answer, where a recorded call costs about 85. A library of fakes of its own does the
+same with `stub-at` and `stub-read-at` (see `stubs.ari`).
+[`src/ari/tests/chat_component.ari`](../src/ari/tests/chat_component.ari) tests the chat and users
+components on it, and [`src/ari/tests/stubs_library.ari`](../src/ari/tests/stubs_library.ari) tests
+the library. Both libraries are installed beside the components (`share/libcvc/ariadne/testing`).
 
 **`arigl test [flags] doc.ari...`.** The same run on the GL runtime, for a document whose tests
 need its scene: a `volume_grid`'s segmentation, a `mesh_lab` or `fe_lab` request, a `contour_lab`
@@ -12598,11 +12935,11 @@ tests:
 ```
 
 What a test is, when a document fails, the flags (`--tap`, `--mounted`, `--timeout`, `--frames`,
-`--action-time`, `--net`...) and the report are `ari test`'s: both hosts run a document through
-[`host_test.h`](../inc/cvc/ariadne/host_test.h)'s `DocumentTest`, and the report's summary names
-the host (`arigl test: 2 documents, 0 failed`). `--terminal`, `--png`, `--mp4` and `--shell` are
-refused with `test`. A job that takes longer than 30 s wants a longer `--timeout`. The released
-`arigl` package runs it, so an application that lives in its own repository (arirov in
+`--action-time`, `--max-steps`, `--net`...) and the report are `ari test`'s: both hosts run a
+document through [`host_test.h`](../inc/cvc/ariadne/host_test.h)'s `DocumentTest`, and the report's
+summary names the host (`arigl test: 2 documents, 0 failed`). `--terminal`, `--png`, `--mp4` and
+`--shell` are refused with `test`. A job that takes longer than 30 s wants a longer `--timeout`. The
+released `arigl` package runs it, so an application that lives in its own repository (arirov in
 transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
 (llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 

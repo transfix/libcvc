@@ -198,6 +198,122 @@ TEST(AriTest, AProgramMayRunAsLongAsTheTimeout) {
       << bad.output;
 }
 
+// A program's step cap under `ari test` is a running app's, 5000 (ariadne.limits.action_max_steps):
+// --max-steps N sets it for the run, 0 for none, and a test's own max_steps: (the map form,
+// {run, max_steps}) sets it for that test, in place of the run's.
+TEST(AriTest, AStepCapForTheRunOrForOneTest) {
+  REQUIRE_ARI();
+  TempDir dir;
+  // Ten thousand turns of a loop: more than 5000 steps, whatever a turn costs; indented `in`.
+  const auto work = [](const std::string &in) {
+    return in + "(set n 0)\n" + in + "(for i (range 10000) (set n (+ n i)))\n" + in +
+           "(assert (= n 49995000))\n";
+  };
+  const fs::path run_cap = dir.write("run_cap.ari", doc("tests:\n  heavy: |\n" + work("    ")));
+  const AriRun capped = ari("test " + quoted(run_cap));
+  EXPECT_EQ(capped.status, 1) << capped.output;
+  EXPECT_TRUE(has(capped, "test 'heavy' did not complete: max_steps_exceeded")) << capped.output;
+  for (const char *n : {"10000000", "0"}) {
+    const AriRun raised = ari(std::string("test --max-steps ") + n + " " + quoted(run_cap));
+    EXPECT_EQ(raised.status, 0) << n << ": " << raised.output;
+  }
+  const AriRun bad = ari("test --max-steps lots " + quoted(run_cap));
+  EXPECT_NE(bad.status, 0) << bad.output;
+  EXPECT_TRUE(has(bad, "--max-steps needs a whole number of steps, 0 or more, not 'lots'"))
+      << bad.output;
+
+  // A test's own cap: the heavy one passes under it, the same work beside it is held to the run's.
+  const fs::path own = dir.write("own.ari", doc("tests:\n"
+                                                "  heavy:\n"
+                                                "    max_steps: 10000000\n"
+                                                "    run: |\n" +
+                                                work("      ") + "  light: |\n" + work("    ")));
+  const AriRun mixed = ari("test " + quoted(own));
+  EXPECT_EQ(mixed.status, 1) << mixed.output;
+  EXPECT_TRUE(has(mixed, "FAIL " + own.string() + " (2 tests, ")) << mixed.output;
+  EXPECT_TRUE(has(mixed, "test 'light' did not complete: max_steps_exceeded")) << mixed.output;
+  EXPECT_FALSE(has(mixed, "test 'heavy'")) << mixed.output;
+  EXPECT_EQ(ari("test --max-steps 0 " + quoted(own)).status, 0);
+  // ... and wins over the run's, a lower one too.
+  const fs::path tight =
+      dir.write("tight.ari", doc("tests:\n"
+                                 "  tight:\n"
+                                 "    max_steps: 50\n"
+                                 "    run: |\n"
+                                 "      (set n 0)\n"
+                                 "      (for i (range 10000) (set n (+ n i)))\n"));
+  const AriRun lower = ari("test --max-steps 0 " + quoted(tight));
+  EXPECT_EQ(lower.status, 1) << lower.output;
+  EXPECT_TRUE(has(lower, "test 'tight' did not complete: max_steps_exceeded")) << lower.output;
+}
+
+// An optional requires: entry the host lacks is the document's to cope with ((has? NAME) tells its
+// programs), so `ari test` reports it as a note and does not fail the document, alone or mounted.
+// So for the scene a host without one does not draw, when gl.scene is that entry. A required entry
+// still fails the load, and any other load warning still fails the document.
+TEST(AriTest, AnOptionalRequirementTheHostLacksIsANote) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const std::string scene = "scene:\n"
+                            "  nodes:\n"
+                            "    - node: board\n"
+                            "      source: { plane: { size: 1 } }\n";
+  const fs::path copes =
+      dir.write("copes.ari", doc("requires:\n"
+                                 "  - { name: gl.scene, optional: true }\n"
+                                 "  - { name: no-such-verb, optional: true }\n" +
+                                 scene +
+                                 "tests:\n"
+                                 "  without_it: |\n"
+                                 "    (assert (not (has? \"gl.scene\")))\n"
+                                 "    (assert (not (has? \"no-such-verb\")))\n"));
+  for (const char *how : {"", "--mounted "}) {
+    SCOPED_TRACE(how);
+    const AriRun r = ari(std::string("test ") + how + quoted(copes));
+    EXPECT_EQ(r.status, 0) << r.output;
+    EXPECT_TRUE(has(r, "ok   " + copes.string() + " (1 test, ")) << r.output;
+    EXPECT_TRUE(has(r, "\n     note: optional requirement gl.scene (")) << r.output;
+    // Mounted, a note names the module: "no-such-verb (module 'includes.doc') is not ...".
+    EXPECT_TRUE(has(r, "\n     note: optional requirement no-such-verb ")) << r.output;
+    EXPECT_TRUE(has(r, " is not available on this host\n")) << r.output;
+    EXPECT_FALSE(has(r, "declares a scene")) << r.output; // the gl.scene note says it
+    EXPECT_FALSE(has(r, "draws no scene")) << r.output;
+    EXPECT_TRUE(has(r, "ari test: 1 document, 0 failed")) << r.output;
+  }
+  const AriRun tap = ari("test --tap " + quoted(copes));
+  EXPECT_EQ(tap.status, 0) << tap.output;
+  EXPECT_TRUE(has(tap, "ok 1 - " + copes.string() + " # 1 test, ")) << tap.output;
+  EXPECT_TRUE(has(tap, "\n# note: optional requirement no-such-verb is not available on this host"))
+      << tap.output;
+
+  // A scene it does not say it copes without is still a warning.
+  const fs::path silent = dir.write("silent.ari", doc(scene + "tests:\n  t: (assert true)\n"));
+  const AriRun s = ari("test " + quoted(silent));
+  EXPECT_EQ(s.status, 1) << s.output;
+  EXPECT_TRUE(has(s, "load warning: AppRuntime.load: ")) << s.output;
+  EXPECT_TRUE(has(s, "declares a scene but no SceneAdapter is set; scene ignored")) << s.output;
+  // A required entry the host lacks fails the load.
+  const fs::path needs = dir.write(
+      "needs.ari", doc("requires: [gl.scene]\n" + scene + "tests:\n  t: (assert true)\n"));
+  const AriRun n = ari("test " + quoted(needs));
+  EXPECT_EQ(n.status, 1) << n.output;
+  EXPECT_TRUE(has(n, "load failed: this host does not provide what the document requires: "
+                     "gl.scene"))
+      << n.output;
+  // An optional entry beside a real warning: the warning fails it, and the note is still said.
+  const fs::path both = dir.write("both.ari", "root:\n"
+                                              "  - text: hi\n"
+                                              "requires:\n"
+                                              "  - { name: no-such-verb, optional: true }\n"
+                                              "tests:\n"
+                                              "  t: (assert true)\n");
+  const AriRun b = ari("test " + quoted(both));
+  EXPECT_EQ(b.status, 1) << b.output;
+  EXPECT_TRUE(has(b, "FAIL " + both.string())) << b.output;
+  EXPECT_TRUE(has(b, "load warning: no meta.min_libcvc")) << b.output;
+  EXPECT_TRUE(has(b, "note: optional requirement no-such-verb")) << b.output;
+}
+
 TEST(AriTest, TapAndUsage) {
   REQUIRE_ARI();
   TempDir dir;

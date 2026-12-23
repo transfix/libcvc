@@ -6,7 +6,10 @@
 # vehicles), and every client that joins the room sees its vehicles drive (the room's entities:
 # their identities in conf.rooms.<room>.entities, their poses on the pose stream). The ground is a
 # 160 m square with twelve blocks on a grid of streets; eighteen vehicles start at free points and
-# drive under nav@1 between goals they draw, avoiding the blocks.
+# drive under nav@1 between goals they draw, avoiding the blocks. Six people of the world's own
+# (world: avatars: start:, ARIADNE_WORLDS.md section 18.4) walk the streets among them under nav@1,
+# from one free point to the next, round the blocks and the cars; the cars brake for them. A client
+# sees them as the room's people (conf.rooms.<room>.people, their poses on the pose stream).
 #
 # The blocks are plain boxes, so the room publishes them too (room_world_from_scene) and a client
 # draws them; the ground's box carries the physics.
@@ -35,6 +38,8 @@ world:
     archetypes:
       person: { controllers: [walker@2] }
       rover: { vehicle: rover }
+    start: # people the world runs (OW3)
+      - { count: 6, seed: 3 }
   spawns:
     policy: random
 

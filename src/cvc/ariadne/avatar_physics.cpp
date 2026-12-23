@@ -23,6 +23,7 @@
 #include <cvc/physics/g1_walker.h>
 #include <cvc/physics/world.h>
 #include <cvc/physics/world_geometry.h> // add_world_geometry
+#include <limits>
 #include <stdexcept>
 
 namespace cvc {
@@ -419,21 +420,38 @@ void avatar_world::drive(const std::string &pid, const avatar_intent &in) {
   avatar &a = _avatars.at(pid);
   if (!a.dynamic)
     return;
+  // A run asks faster than the controller's walk_speed (a hair over it: the keys ask exactly
+  // walk_speed, which the wire's text may round). Its share of what this drive pays goes on the
+  // run line, unless it swims (a swimmer's sprint is swimming's) or is a stand-in (it pays
+  // nothing).
+  const avatar_kind &k = kind_of(a);
+  const double asked = std::hypot(in.move.x, in.move.y);
+  const bool running =
+      !k.robot_stand_in && std::isfinite(asked) && asked > k.walk_speed * (1.0 + 1e-9) + 1e-12;
+  avatar_ledger &book = a.energy.ledger;
+  const auto paid = [&book] {
+    return book.work + book.carried + book.robot_motors + book.robot_copper + book.robot_idle;
+  };
+  const double paid_before = paid(), moved_before = book.distance;
   if (a.g1) {
     drive_humanoid(a, in);
-    return;
-  }
-  ph::body_state s = _world->state(bid(a.id));
-  if (kind_of(a).swim.on) {
-    drive_walker2(a, s, in);
   } else {
-    drive_walker(a, s, in.move.x, in.move.y, _energy.force_max, _energy.transport_cost);
-    jump(a, s, in);
+    ph::body_state s = _world->state(bid(a.id));
+    if (k.swim.on) {
+      drive_walker2(a, s, in);
+    } else {
+      drive_walker(a, s, in.move.x, in.move.y, _energy.force_max, foot_price(a));
+      jump(a, s, in);
+    }
+    // Upright, facing the intent: a pushed box must not tip over.
+    s.rotation = yaw_quat(in.yaw);
+    s.angular_velocity = ph::vec3{0.0, 0.0, 0.0};
+    _world->set_state(bid(a.id), s);
   }
-  // Upright, facing the intent: a pushed box must not tip over.
-  s.rotation = yaw_quat(in.yaw);
-  s.angular_velocity = ph::vec3{0.0, 0.0, 0.0};
-  _world->set_state(bid(a.id), s);
+  if (running && a.motion != avatar_motion::swimming) {
+    book.ran += paid() - paid_before;
+    book.ran_distance += book.distance - moved_before;
+  }
 }
 
 void avatar_world::jump(avatar &a, ph::body_state &s, const avatar_intent &in) const {
@@ -460,7 +478,7 @@ bool avatar_world::standing(const avatar &a, const ph::body_state &s) const {
 }
 
 bool avatar_world::pay_work(avatar &a, double cost) const {
-  if (!_energy.enabled)
+  if (!_energy.enabled || kind_of(a).robot_stand_in)
     return true;
   const bool stopped =
       _energy.empty == avatar_energy_policy::when_empty::stop && a.energy.exhausted;
@@ -497,7 +515,7 @@ void avatar_world::drive_walker2(avatar &a, ph::body_state &s, const avatar_inte
   a.motion = m;
 
   if (m == avatar_motion::walking) {
-    drive_walker(a, s, in.move.x, in.move.y, _energy.force_max, _energy.transport_cost);
+    drive_walker(a, s, in.move.x, in.move.y, _energy.force_max, foot_price(a));
     jump(a, s, in);
     return;
   }
@@ -505,7 +523,7 @@ void avatar_world::drive_walker2(avatar &a, ph::body_state &s, const avatar_inte
     const double span = w.swim_depth - w.wade_depth;
     const double into = span > 0.0 ? std::clamp((depth - w.wade_depth) / span, 0.0, 1.0) : 1.0;
     const double k = 1.0 - w.wade_slow * into;
-    drive_walker(a, s, k * in.move.x, k * in.move.y, _energy.force_max, _energy.transport_cost);
+    drive_walker(a, s, k * in.move.x, k * in.move.y, _energy.force_max, foot_price(a));
     if (depth <= 0.5 * w.swim_depth)
       jump(a, s, in);
     return;
@@ -526,7 +544,7 @@ void avatar_world::drive_walker2(avatar &a, ph::body_state &s, const avatar_inte
   }
   avatar_ledger &book = a.energy.ledger;
   const double paid_before = book.work + book.carried, swum_before = book.distance;
-  drive_walker(a, rel, tx, ty, w.swim_force, cost);
+  drive_walker(a, rel, tx, ty, w.swim_force, avatar_carry_price{cost, 0.0, cost, 0.0});
   s.linear_velocity.x = rel.linear_velocity.x + cx;
   s.linear_velocity.y = rel.linear_velocity.y + cy;
   const double surface = feet + depth;
@@ -586,8 +604,43 @@ bool avatar_world::climb_out(avatar &a, ph::body_state &s, const avatar_intent &
   return true;
 }
 
+double avatar_carry_price::at(double v) const {
+  if (!(v1 > v0) || v <= v0)
+    return c0;
+  if (v >= v1)
+    return c1;
+  return c0 + (c1 - c0) * (v - v0) / (v1 - v0);
+}
+
+double avatar_carry_price::speed_for(double x) const {
+  constexpr double kFree = std::numeric_limits<double>::infinity();
+  if (free())
+    return kFree;
+  if (!(v1 > v0) || c1 == c0)
+    return c0 > 0.0 ? x / c0 : kFree;
+  if (c0 * v0 >= x) // walking pays for it
+    return c0 > 0.0 ? x / c0 : v0;
+  if (c1 * v1 <= x) // past the run's speed
+    return c1 > 0.0 ? x / c1 : kFree;
+  // On the rise between them: at(v) v = s v^2 + b v, with s its slope (above 0: c1 > c0 here, as
+  // foot_price makes it).
+  const double s = (c1 - c0) / (v1 - v0), b = c0 - s * v0;
+  if (!(s > 0.0))
+    return c0 > 0.0 ? x / c0 : kFree;
+  return (-b + std::sqrt(std::max(0.0, b * b + 4.0 * s * x))) / (2.0 * s);
+}
+
+avatar_carry_price avatar_foot_price(const avatar_energy_policy &p, double walk, double run) {
+  return avatar_carry_price{p.transport_cost, walk, std::max(p.transport_cost, p.run_cost), run};
+}
+
+avatar_carry_price avatar_world::foot_price(const avatar &a) const {
+  const avatar_kind &k = kind_of(a);
+  return avatar_foot_price(_energy, k.walk_speed, k.run_speed);
+}
+
 void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double ty0, double force,
-                                double cost) const {
+                                const avatar_carry_price &price) const {
   // Horizontal only: gravity (and whatever the solver does) keeps the vertical.
   const double m = a.mass, dt = _dt;
   const double v0x = s.linear_velocity.x, v0y = s.linear_velocity.y;
@@ -601,12 +654,16 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   double dvx = 0.0, dvy = 0.0;
   avatar_energy &e = a.energy;
   avatar_ledger &book = e.ledger;
-  if (!_energy.enabled) {
+  const bool stand_in = kind_of(a).robot_stand_in;
+  if (!_energy.enabled || stand_in) {
     capped_change(tx0, ty0, dvx, dvy);
     s.linear_velocity.x += dvx, s.linear_velocity.y += dvy;
-    // No budget: nothing is spent, and the reserve stays full (any change booked as a correction).
-    book.corrections += _energy.reserve_max - e.reserve;
-    e.reserve = _energy.reserve_max, e.power = 0.0, e.exhausted = false;
+    if (stand_in) { // a robot's stand-in: its draw is booked where the robot runs
+      e.power = 0.0;
+    } else { // no budget: nothing is spent, and the reserve stays full (a change is a correction)
+      book.corrections += _energy.reserve_max - e.reserve;
+      e.reserve = _energy.reserve_max, e.power = 0.0, e.exhausted = false;
+    }
     book.distance += std::sqrt(s.linear_velocity.x * s.linear_velocity.x +
                                s.linear_velocity.y * s.linear_velocity.y) *
                      dt;
@@ -622,10 +679,11 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   const bool stopped = _energy.empty == avatar_energy_policy::when_empty::stop && e.exhausted;
   const double spend = stopped ? refill : std::min(_energy.power_max * dt, e.reserve + refill);
   // The fastest it can afford to carry itself along (no limit without a transport cost).
-  const double carry = cost * m * g;
+  const double mg = m * g;
+  const auto carry_at = [&](double v) { return price.at(v) * mg; }; // N: carrying at speed v
   double tx = tx0, ty = ty0;
-  if (carry > 0.0) {
-    const double v_afford = stopped ? 0.0 : spend / (carry * dt);
+  if (!price.free() && mg > 0.0) {
+    const double v_afford = stopped ? 0.0 : price.speed_for(spend / (mg * dt));
     const double t = std::sqrt(tx * tx + ty * ty);
     if (t > v_afford && t > 0.0)
       tx *= v_afford / t, ty *= v_afford / t;
@@ -637,8 +695,8 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   const double a2 = 0.5 * m * (dvx * dvx + dvy * dvy);
   const double b = m * (v0x * dvx + v0y * dvy);
   double v1x = v0x + dvx, v1y = v0y + dvy;
-  const double for_work =
-      stopped ? 0.0 : std::max(0.0, spend - carry * std::sqrt(v1x * v1x + v1y * v1y) * dt);
+  const double v1 = std::sqrt(v1x * v1x + v1y * v1y);
+  const double for_work = stopped ? 0.0 : std::max(0.0, spend - carry_at(v1) * v1 * dt);
   double k = 1.0;
   if (a2 > 0.0 && a2 + b > for_work) {
     const double disc = b * b + 4.0 * a2 * for_work;
@@ -648,7 +706,7 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   s.linear_velocity.x = v1x, s.linear_velocity.y = v1y;
   const double speed = std::sqrt(v1x * v1x + v1y * v1y);
   const double work = std::max(0.0, a2 * k * k + b * k);
-  const double carried = carry * speed * dt;
+  const double carried = carry_at(speed) * speed * dt;
   const double spent = work + carried;
   const double unclamped = e.reserve + refill - spent;
   e.reserve = std::clamp(unclamped, 0.0, _energy.reserve_max);
@@ -872,6 +930,9 @@ avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params) 
   get("max_vy", h.max_vy);
   get("max_wz", h.max_wz);
   get("k_yaw", h.k_yaw);
+  double charge = 0.0;
+  get("charge", charge);
+  h.charge = charge != 0.0;
   return h;
 }
 
@@ -918,7 +979,9 @@ ph::body_state avatar_world::walker_feet(const ph::g1_walker &g) const {
 void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   ph::g1_walker &g = *a.g1;
   const avatar_humanoid &hk = kind_of(a).humanoid;
-  const ph::vec3 c = humanoid_command(in, g.heading(), hk);
+  // A robot whose reserve pays its draw and ran out stands (its stand mode) until it refills.
+  const bool out = hk.charge && _energy.enabled && a.energy.exhausted;
+  const ph::vec3 c = out ? ph::vec3{} : humanoid_command(in, g.heading(), hk);
   g.set_command(c.x, c.y, c.z);
   // The MuJoCo steps this drive's time reaches: drive k of a robot standing since its last reset
   // ends at k dt, which is floor(k dt / h) of its steps (a hair of slack for k dt / h landing just
@@ -934,10 +997,14 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   const bool pushed = n > 0 && (push.x != 0.0 || push.y != 0.0 || push.z != 0.0);
   if (pushed)
     g.robot().apply_wrench(g.robot().body("torso_link"), push * (1.0 / (n * h)));
+  const ph::g1_energy before = g.energy();
+  const ph::vec3 from = g.pelvis_position();
   if (n > 0)
     g.advance(n);
   if (pushed)
     g.robot().clear_wrenches();
+  const ph::vec3 to = g.pelvis_position();
+  book_robot(a, before, g.energy(), std::hypot(to.x - from.x, to.y - from.y));
   if (g.fallen()) { // it cannot get up: it stands again where it fell
     const ph::vec3 p = g.pelvis_position();
     const ph::vec3 at = on_terrain(hk.terrain.get(), p.x, p.y);
@@ -945,6 +1012,39 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
     a.drives = 0;
   }
   set_proxy(a);
+}
+
+void avatar_world::book_robot(avatar &a, const ph::g1_energy &before, const ph::g1_energy &after,
+                              double moved) const {
+  avatar_energy &e = a.energy;
+  avatar_ledger &book = e.ledger;
+  const double motors = after.motors - before.motors, copper = after.copper - before.copper,
+               idle = after.idle - before.idle, t = after.time - before.time;
+  const double drawn = motors + copper + idle;
+  book.robot_motors += motors;
+  book.robot_copper += copper;
+  book.robot_idle += idle;
+  e.robot_mass = a.g1->robot().mass();
+  if (t > 0.0) // a drive that reached no MuJoCo step keeps the last one's power
+    e.power = drawn / t;
+  book.peak_power = std::max(book.peak_power, e.power);
+  book.distance += moved;
+  book.time += _dt;
+  if (!kind_of(a).humanoid.charge || !_energy.enabled)
+    return; // shown, not charged
+  const double refill = _energy.power_rest * _dt;
+  const double unclamped = e.reserve + refill - drawn;
+  e.reserve = std::clamp(unclamped, 0.0, _energy.reserve_max);
+  book.refilled += refill;
+  book.robot_charged += drawn;
+  book.overflow += std::max(0.0, unclamped - _energy.reserve_max);
+  book.unpaid += std::max(0.0, -unclamped);
+  if (e.exhausted)
+    book.exhausted_time += _dt;
+  if (e.reserve <= 0.0)
+    e.exhausted = true;
+  else if (e.exhausted && e.reserve >= _energy.recover_fraction * _energy.reserve_max)
+    e.exhausted = false;
 }
 
 void avatar_world::set_proxy(avatar &a) {

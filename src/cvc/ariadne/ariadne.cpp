@@ -945,6 +945,8 @@ constexpr const char *kReadLaneBuiltins[] = {
     // arithmetic / comparison / coercion / type predicates / logic
     "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "=", "!=", "int", "float", "str", "is-int",
     "is-float", "is-string", "is-null", "is-list", "type-of", "not", "and", "or",
+    // bits on ints: pure scalars
+    "bit-and", "bit-or", "bit-xor", "bit-not", "shift-left", "shift-right",
     // bounded compound construction (by-reference; not the doubling materializers) + access
     "list", "cons", "car", "cdr", "nth", "length", "dict", "get-attr",
     // side-effect-free state readers (state-data-get deep-copies; no aliasing, no callables;
@@ -968,12 +970,12 @@ constexpr const char *kReadLaneBuiltins[] = {
     "string.length", "string.byte-length", "string.char-at", "string.substring", "string.upper",
     "string.lower", "string.trim", "string.starts-with", "string.ends-with", "string.contains",
     "string.split", "string.join", "string.replace", "string.encode", "bytes.length",
-    "bytes.byte-at", "bytes.slice", "bytes.concat", "bytes.decode", "math.sqrt", "math.abs",
-    "math.floor", "math.ceil", "math.round", "math.pow", "math.log", "math.sin", "math.cos",
-    "math.tan", "math.min", "math.max", "math.clamp", "math.pi", "math.e", "collections.map",
-    "collections.filter", "collections.reduce", "collections.zip", "collections.flatten",
-    "collections.sort", "collections.sort-by", "collections.reverse", "collections.range",
-    "collections.unique", "collections.dict-keys", "collections.dict-values",
+    "bytes.byte-at", "bytes.slice", "bytes.concat", "bytes.decode", "bytes.from-list",
+    "bytes.to-list", "math.sqrt", "math.abs", "math.floor", "math.ceil", "math.round", "math.pow",
+    "math.log", "math.sin", "math.cos", "math.tan", "math.min", "math.max", "math.clamp", "math.pi",
+    "math.e", "collections.map", "collections.filter", "collections.reduce", "collections.zip",
+    "collections.flatten", "collections.sort", "collections.sort-by", "collections.reverse",
+    "collections.range", "collections.unique", "collections.dict-keys", "collections.dict-values",
     "collections.dict-merge"};
 } // namespace
 
@@ -2393,6 +2395,16 @@ struct Runtime::Impl {
     ComposedFilePicker composed;
   };
   std::shared_ptr<FilePickHub> file_pick = std::make_shared<FilePickHub>();
+  // A program's print lines while the host captures them (set_print_capture; the ariadne-stdio
+  // design, IO-Q10): the newest kPrintLines, and how many the bound dropped. Shared with the print
+  // each program env binds (install_host_verbs), as a program may outlive this Runtime.
+  struct PrintQueue {
+    std::atomic<bool> on{false};
+    std::mutex m;
+    std::deque<std::string> lines;
+    std::size_t dropped = 0;
+  };
+  std::shared_ptr<PrintQueue> print_queue = std::make_shared<PrintQueue>();
   // §5.32 the Runtime's own dialogs: (message-box), (file-dialog), and the message_box: and
   // file_dialog: widgets. A stack drawn after the document (emit_dialogs), the top one taking the
   // input and every other window drawn disabled. Only the host thread opens, draws and answers
@@ -2657,6 +2669,9 @@ struct Runtime::Impl {
     // ARIADNE_SHELL.md 4.12 (SH14) the user's own input (a click, a key, a field's edit): false
     // for what the pointer leaving starts and for what a host or a test runs.
     bool input = true;
+    // Runtime::run_program's step cap, in place of ariadne.limits.action_max_steps (0: none).
+    // Empty: the tree setting's, as every other action's.
+    std::optional<std::uint64_t> max_steps;
   };
   std::vector<QueuedAction> queued_events;
 
@@ -3883,8 +3898,8 @@ struct Runtime::Impl {
     std::vector<std::string> argv;
     // 4.12 the network origins it holds beyond its principal's (SH11's net_origins).
     std::vector<std::string> net_origins;
-    std::vector<std::pair<std::string, std::string>> tests; // its tests: (ari test --mounted)
-    std::vector<std::string> warnings;                      // what its last parse warned
+    std::vector<TestSpec> tests;       // its tests: (ari test --mounted)
+    std::vector<std::string> warnings; // what its last parse warned
     // 4.5 asking the user: what its slot puts to the user (picked by the entry, as it opened) and
     // what of it the user had allowed then; what it asks for that has no answer yet, and the
     // required ones among those, which hold it back (status asking, no wrapper) until answered.
@@ -15966,6 +15981,21 @@ void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &e
                                        cvc::state_exec::async_host &host, const NotifyScope &notify,
                                        const std::string &scope) const {
   namespace se = cvc::state_exec;
+  // print (the ariadne-stdio design, IO-Q10): to the Runtime's print queue while the host captures
+  // it, its full-screen UI owning stdout, else to stdout as the builtin writes it. Thread-safe, so
+  // it binds as it is in every group; it is a core name, so a sandboxed program keeps it.
+  se::builtins::register_fn(env, "print", se::make_print([q = print_queue](std::string line) {
+                              if (!q->on.load(std::memory_order_relaxed)) {
+                                se::print_to_stdout(std::move(line));
+                                return;
+                              }
+                              const std::lock_guard<std::mutex> lock(q->m);
+                              q->lines.push_back(std::move(line));
+                              if (q->lines.size() > Runtime::kPrintLines) {
+                                q->lines.pop_front();
+                                ++q->dropped;
+                              }
+                            }));
   // The file verbs bind into the env as they are, in every group (bind_file_verbs): (file-info)
   // and (file-forget) are thread-safe, and (file-pick) is async, which a host_proxied wrapper
   // could not park; it opens its picker on the host thread itself.
@@ -17023,7 +17053,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   if (l) {
     cvc::state &root = cvc::state::instance(app);
     std::vector<std::pair<std::string, se::value_t>> fields{
-        {"max_steps", se::value_t(static_cast<std::int64_t>(action_max_steps(root)))},
+        {"max_steps", se::value_t(static_cast<std::int64_t>(
+                          action.max_steps ? *action.max_steps : action_max_steps(root)))},
         {"max_time", se::value_t(action_max_time(root))},
         {"max_memory", se::value_t(static_cast<std::int64_t>(action_max_memory(root)))},
         {"lock_timeout", se::value_t(action_lock_timeout(root))}};
@@ -17100,7 +17131,7 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
     opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
-    opts.max_steps = action_max_steps(root);
+    opts.max_steps = action.max_steps ? *action.max_steps : action_max_steps(root);
     opts.max_time = action_max_time(root);
     opts.max_memory = max_bytes;
     // §6.6 its scope's functions first. Throws se::parse_error on a syntax error.
@@ -18048,17 +18079,20 @@ void Runtime::set_reactive_frame_budget(double seconds) {
   m_->reactive_budget = seconds > 0.0 ? seconds : 0.0;
 }
 
-void Runtime::run_program(std::string script, std::function<void(const std::string &)> done) {
+void Runtime::run_program(std::string script, std::function<void(const std::string &)> done,
+                          std::optional<std::uint64_t> max_steps) {
   Impl::QueuedAction a;
   a.event = std::move(script);
   a.prefix = m_->prefix;
   a.done = std::move(done);
   a.functions = m_->doc_functions;
+  a.max_steps = max_steps;
   m_->queued_events.push_back(std::move(a));
 }
 
 bool Runtime::run_program_in_mount(const std::string &as, std::string script,
-                                   std::function<void(const std::string &)> done) {
+                                   std::function<void(const std::string &)> done,
+                                   std::optional<std::uint64_t> max_steps) {
   for (const auto &[sub, slot] : m_->mount_slots_) {
     if (slot.as != as || !slot.wrapper)
       continue;
@@ -18067,6 +18101,7 @@ bool Runtime::run_program_in_mount(const std::string &as, std::string script,
     a.prefix = sub;
     a.done = std::move(done);
     a.input = false; // a host's program, not the user's input (ARIADNE_SHELL.md 4.12)
+    a.max_steps = max_steps;
     if (slot.wrapper->functions)
       a.functions = slot.wrapper->functions->prelude;
     m_->queued_events.push_back(std::move(a));
@@ -18383,6 +18418,22 @@ void Runtime::set_document_programs(std::vector<std::string> programs) {
 std::vector<std::string> Runtime::take_reactive_warnings() {
   std::vector<std::string> out;
   out.swap(m_->reactive_warnings); // reactive_warned stays -> still deduped across drains
+  return out;
+}
+
+void Runtime::set_print_capture(bool on) {
+  m_->print_queue->on.store(on, std::memory_order_relaxed);
+}
+
+std::vector<std::string> Runtime::take_print_lines(std::size_t *dropped) {
+  Impl::PrintQueue &q = *m_->print_queue;
+  const std::lock_guard<std::mutex> lock(q.m);
+  std::vector<std::string> out(std::make_move_iterator(q.lines.begin()),
+                               std::make_move_iterator(q.lines.end()));
+  q.lines.clear();
+  if (dropped)
+    *dropped = q.dropped;
+  q.dropped = 0;
   return out;
 }
 

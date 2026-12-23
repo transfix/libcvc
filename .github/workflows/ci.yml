@@ -4031,11 +4031,12 @@ jobs:
         exec_pool_test: OK ] ExecPoolS2c.P01_WeightsGiveTheBetterGroupTheLargerShare
         exec_pool_test: OK ] ExecPoolS2c.P06_WorkerClassReachesTheWorkersOnly
       # ^ SAN_REQUIRED_S2C ends here (no comment line inside it).
-      # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
+      # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3, N4) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events
       # back, so its ordering, group, backpressure, stop and fan-out cases (300 receivers under
       # TSan) run under each sanitizer, and its TLS cases (handshakes, reloads with open
-      # connections, detection, backpressure and a broadcast mixing TLS and plain) with them.
+      # connections, detection, backpressure and a broadcast mixing TLS and plain) with them, and
+      # its client connections (connects, the failures before one, client TLS and its pins).
       SAN_REQUIRED_NET: |
         net_engine_test: OK ] NetEngineFraming.APausedConnectionSwitchesFramingExactlyAtTheFrame
         net_engine_test: OK ] NetEngineOutput.SendsAndBroadcastsKeepTheirOrderOnEveryConnection
@@ -4051,6 +4052,10 @@ jobs:
         net_engine_test: OK ] NetEngineTlsDetect.TlsPlainSlowAndSilentClientsOnOnePort
         net_engine_test: OK ] NetEngineTlsBackpressure.ASlowTlsReaderClosesPastMaxQueued
         net_engine_test: OK ] NetEngineTls.ABroadcastReachesAGroupOfTlsAndPlainConnections
+        net_engine_test: OK ] NetEngineClient.ConnectsSendsAtOnceAndSplitsItsInputAsAnAcceptedOneDoes
+        net_engine_test: OK ] NetEngineClient.ARefusedPortAndANameThatDoesNotResolveCloseWithTheirReasons
+        net_engine_test: OK ] NetEngineClientTls.VerifiesTheServerAgainstACaFileByNameAndByAddress
+        net_engine_test: OK ] NetEngineClientTls.APinAloneTrustsASelfSignedServerAndAnotherKeyprintIsRefused
       # The lock tests read this and run their smaller sanitizer sizes.
       CVC_LOCKS_SANITIZER: '1'
     steps:

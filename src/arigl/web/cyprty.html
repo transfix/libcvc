@@ -101,14 +101,14 @@
   // The relay URL is derived from the PAGE ORIGIN — a wss:// upgrade of this https page's host, at
   // /cyprty-ws (Apache reverse-proxies that to the relay). So the deployed client connects to its
   // own server automatically. ?relay=ws://host:port (or wss://) points the page at another relay —
-  // a staging or local arisrv — and ?name= presets the display name (otherwise a random guest-xxxxx).
+  // a staging or local arisrv — and ?name= presets the display name. Without one the relay names you
+  // (guest-xxxx, from your client id) and keeps that name, or the one you pick, for this browser.
   const PARAMS = new URLSearchParams(location.search);
   const RELAY_PARAM = PARAMS.get('relay');
   const RELAY = (RELAY_PARAM && /^wss?:\/\/[^\s]+$/.test(RELAY_PARAM))
       ? RELAY_PARAM
       : (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/cyprty-ws';
-  const NAME = (PARAMS.get('name') || '').trim().slice(0, 32) ||
-               'guest-' + Math.random().toString(36).slice(2, 7);
+  const NAME = (PARAMS.get('name') || '').trim().slice(0, 32);
   // ?synthetic=1 drives the self-cam from a hardware-free MJPEG test pattern instead of the real
   // camera, so the conference (peer video included) can be tried in a browser with no camera.
   const SYNTH = PARAMS.get('synthetic');
@@ -180,7 +180,7 @@
     preRun: [function () {
       try {
         ENV.CVC_ARIADNE_RELAY = RELAY;
-        ENV.CVC_ARIADNE_NAME = NAME;
+        if (NAME) ENV.CVC_ARIADNE_NAME = NAME;
         if (SYNTH && SYNTH !== '0') ENV.CVC_ARIADNE_SYNTHETIC_CAM = '1';
         if (LOOK === 'mouse' || LOOK === 'drag') ENV.CVC_ARIGL_LOOK = LOOK;
         if (YIELD === 'timeout') ENV.CVC_ARIGL_YIELD = 'timeout';

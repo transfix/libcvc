@@ -185,10 +185,40 @@ static void test_walks(const std::string &doc) {
           0.05,
       "W up: they stand");
 
+  // Left Shift held with W: the run key asks the controller's run_speed, not its walk_speed.
+  h.cam.keyDown("Shift_L");
+  h.cam.keyDown("w");
+  h.frames(3);
+  const double asked = std::hypot(u->intent().move.x, u->intent().move.y);
+  const double run_speed = ari::controller_run_speed(w.local_holon().controller());
+  std::printf("  run held: asks %.2f m/s (run speed %.2f m/s)\n", asked, run_speed);
+  chk(std::fabs(asked - run_speed) < 1e-9 && run_speed > speed, "Left Shift with W runs");
+  h.cam.keyUp("w");
+  h.cam.keyUp("Shift_L");
+  h.frames(3);
+  chk(std::hypot(u->intent().move.x, u->intent().move.y) == 0.0, "both up: no move asked");
+
   h.rt.set_local_walk(gla::AriRuntime::local_walk::never);
   h.frames(2);
   chk(h.rt.local_walker() == nullptr, "local_walk::never: no user");
   chk(h.sg.getGraphics(gla::room_view::avatar_node_id("you")) == nullptr, "and no marker");
+
+  // Back from a relay (ARIADNE_WORLDS.md section 18.11): the user made again stands where the
+  // relay had them, not where they left the local holon.
+  cvc::physics::body_state there;
+  there.position = {12.0, -7.0, 0.0};
+  h.rt.set_local_walk_start(there);
+  h.rt.set_local_walk(gla::AriRuntime::local_walk::document);
+  h.frames(10);
+  const gla::local_user *back = h.rt.local_walker();
+  chk(back != nullptr, "walking again: a user");
+  if (back) {
+    const cvc::physics::body_state at = feet_of(*back);
+    std::printf("  made again at (%.2f, %.2f), where the relay had them (12, -7)\n", at.position.x,
+                at.position.y);
+    chk(std::hypot(at.position.x - 12.0, at.position.y + 7.0) < 0.2,
+        "set_local_walk_start: they stand where they were put");
+  }
 }
 static void test_bare(const std::string &bare) {
   std::printf("== a world with no avatars: has none, unless asked ==\n");

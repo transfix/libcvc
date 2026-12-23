@@ -192,7 +192,7 @@ struct dock_results {
   bool reranked = false; // the table carries GB-Rerank's four columns
 
   std::size_t size() const { return poses.size(); }
-  // The pose of rank `rank` (1 the best), or null when there is none.
+  // The pose whose `rank` (F2Dock's, not new_rank) is `rank`, or null when there is none.
   const dock_pose *pose_of_rank(int rank) const;
 };
 

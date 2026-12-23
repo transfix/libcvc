@@ -282,6 +282,19 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                                  ../../examples/ariadne/documents/hls_surface.ari
                          ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                          OUT_VAR _ari_doc_tests)
+  # The host-verb stub library (cvc://testing/stubs.ari, room.ari; docs/ARIADNE.md §13): the
+  # pattern above runs tests/stubs_library.ari as ari_stubs_library; here it runs mounted too, and
+  # `ari check`, which runs no tests, skips the test-only import.
+  add_test(NAME ari_stubs_library_mounted
+           COMMAND ari test --mounted --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/stubs_library.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME ari_stubs_refused
+           COMMAND ari check --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/stubs_library.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(ari_stubs_refused PROPERTIES
+                       PASS_REGULAR_EXPRESSION "is a test-only library \\(meta: test_only\\)")
   # Rich text (docs/ARIADNE.md §5.20): a post's runs from state wrapped inside a clickable card, a
   # list with a run's own on_click:, and max_lines: cutting a paragraph (tests/rich_text.ari).
   add_test(NAME ari_rich_text
@@ -295,6 +308,17 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                    "-DEXPECT6=opened: nothing"
                    "-DREJECT1=last words here"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  # CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3) the rich text conformance document, as FTXUI draws
+  # it, compared whole with its golden (CVC_UPDATE_GOLDEN=1 rewrites it), after a click on a link
+  # (tests/rich_text_conformance.ari; tvision's golden is ariadne_ftxui_test's). TERM is pinned:
+  # "dumb" or "linux" would draw "..." for the ellipsis character.
+  add_test(NAME ari_rich_text_conformance
+           COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                   "-DARGS=snapshot@@--width@@64@@--height@@44@@--click@@#mill@@${CMAKE_CURRENT_SOURCE_DIR}/tests/rich_text_conformance.ari"
+                   "-DGOLDEN=${CMAKE_CURRENT_SOURCE_DIR}/tests/rich_text_conformance.ftxui.txt"
+                   "-DREJECT1=OVER" "-DREJECT2=gone"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  set_tests_properties(ari_rich_text_conformance PROPERTIES ENVIRONMENT "TERM=xterm-256color")
   # snapshot --click TEXT (host_cli.h): a link followed, then a button pressed, each where it is
   # drawn, as the mouse does (tests/snapshot_click.ari); a TEXT no frame shows fails the snapshot.
   add_test(NAME ari_snapshot_click
@@ -348,7 +372,9 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
     list(APPEND _sh19_bars ari_snapshot_shell_bar_${_backend} ari_snapshot_apps_demo_bar_${_backend})
   endforeach()
   set_tests_properties(ari_docset ari_url_document ${_ari_doc_tests}
-                       ari_rich_text ari_snapshot_click ari_grants_alone ari_grants_mounted
+                       ari_stubs_library_mounted ari_stubs_refused
+                       ari_rich_text ari_rich_text_conformance ari_snapshot_click
+                       ari_grants_alone ari_grants_mounted
                        ari_sandbox_mounted ${_sh19_bars} PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 endif()
@@ -400,6 +426,15 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   # Its fixture's tests: one fails on purpose, and this test checks what that run leaves.
   ari_document_tests_exclude(../cvc/tests/ari_coverage/runtime.ari
                              REASON "a coverage fixture whose test fails on purpose")
+  # The CI lane's plain-text report (tools/ari_coverage/ci_lane_test.sh): ci_lane.sh over that
+  # fixture's shard, whose tests each have an lcov record, must give the summary's lines. Where
+  # bash is; skipped (77) when ari lacks FTXUI or yaml-cpp.
+  if(NOT WIN32)
+    add_test(NAME ari_coverage_ci_lane
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/ari_coverage/ci_lane_test.sh"
+              $<TARGET_FILE:ari>)
+    set_tests_properties(ari_coverage_ci_lane PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   # Sign-in in the hosts as a person runs them (tests/oidc_hosts_test.sh): ari (FTXUI, tvision) and
   # arigl --terminal in tmux, with a device code and through the loopback redirect, and arigl's
   # window snapshot where there is a display. No output may carry a token. Skipped (77) without
@@ -495,6 +530,13 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu_test.sh" $<TARGET_FILE:ari>
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu.ari" ${_backend})
       set_tests_properties(ari_run_context_menu_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # A document's print of an OSC 2 title (tests/print_escape.ari) from init: and from on_tick:
+      # leaves the terminal's title alone: escaped before the screen, to the log while it runs, and
+      # listed escaped at exit (the ariadne-stdio design, F1).
+      add_test(NAME ari_run_print_escape_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/print_escape_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/print_escape.ari" ${_backend})
+      set_tests_properties(ari_run_print_escape_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
       # The Ariadne shell (cvc://components/shell.ari, ARIADNE.md §6.8) on the SH1 catalog with
       # two applications opened at start: their menus join the shell's bar and their windows draw.
       add_test(NAME ari_run_shell_${_backend}

@@ -20,6 +20,7 @@
 #include <cvc/ariadne/avatar_physics.h> // avatar_static
 #include <cvc/ariadne/avatar_sim.h>
 #include <cvc/ariadne/conference/room_entities.h> // room_entity
+#include <cvc/ariadne/conference/room_people.h>   // room_person
 #include <cvc/ariadne/conference/room_scene.h>    // room_world_on
 #include <cvc/ariadne/conference/room_wakes.h>    // room_wake
 #include <cvc/ariadne/holon.h>                    // holon_config
@@ -225,6 +226,25 @@ std::vector<avatar_static> room_statics(cvc::app &app, const std::string &room);
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt = -1.0,
                  bool write_poses = true, double pose_heartbeat_s = 1.0, bool advance = true);
 
+// THE HAND-OVER (ARIADNE_WORLDS.md section 18.11). CLIENT: where PID would like to start as it
+// joins: (x, y), facing `heading` degrees from +x, in the world it walked in alone, which was
+// built from the document whose SHA-256 is `sha256` (conference::file_sha256). Written before
+// room_join: server_pump places a joiner once, as it first sees it. The relay honours it only when
+// its own world comes from that document (the room's world_source) and its spawns allow it
+// (spawn_rules::near_ok, `near:`); otherwise the joiner takes a spawn as anyone does.
+struct spawn_hint {
+  double x = 0.0, y = 0.0, heading = 0.0;
+  std::string sha256;
+};
+void write_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                      const spawn_hint &hint);
+bool read_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                     spawn_hint &out);
+// SERVER: where the newcomer PID starts: its spawn_near where the relay honours it, else
+// holon::spawn_for. server_pump calls it.
+cvc::physics::body_state join_spawn(holon &h, cvc::app &app, const std::string &room,
+                                    const std::string &pid);
+
 // Drive one frame of a CLIENT holon against the replicated room tree (H1 slice 6), the mirror of
 // server_pump: register every present participant (room_roster) -- SELF_PID as the local,
 // predicted avatar, everyone else as an interpolated peer, each starting at its replicated pose
@@ -239,6 +259,10 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
 // walker is predicted. With physics, both pumps (re)load the holon's
 // statics from the room scene whenever its revision changes, and both take each of the room's rules
 // sections (room_rules.h) whenever its stamp moves (holon::set_physics and the rest).
+//
+// With ENTITIES, the room's people (room_people.h, OW3) are peers too: each one the people section
+// lists is registered under its pid (world_person_pid), pose-less until its first sample, and one
+// it no longer lists is dropped. They are no participants (holon::people()).
 //
 // With ENTITIES (the room's entities, pumped this frame first) and physics, every entity it shows
 // that SELF_PID neither drives nor is (section 18.5, OW5) is held in the holon's world as a
@@ -302,6 +326,11 @@ public:
 
   // The entities the section lists as present, by id; and the one with `id` (null for none).
   const std::vector<conference::room_entity> &entities() const { return _entities; }
+  // The room's people (room_people.h; section 18.4, OW3), as its people section lists them, read
+  // again when its revision moves; and whether the section has been written (until then a client
+  // keeps whatever people it has).
+  const std::vector<conference::room_person> &people() const { return _people; }
+  bool people_known() const { return _people_stamp.written(); }
   const conference::room_entity *find(std::uint64_t id) const;
   // The ids being played out (a sample has arrived), in id order.
   std::vector<std::uint64_t> shown() const;
@@ -323,6 +352,8 @@ private:
   std::unique_ptr<holon> _holon;
   section_stamp _stamp;
   std::vector<conference::room_entity> _entities;
+  section_stamp _people_stamp;
+  std::vector<conference::room_person> _people;
   std::uint64_t _rev = 0;
   std::uint64_t _predicted = 0; // show_predicted's entity (0: none), and where
   cvc::physics::pose _predicted_at;

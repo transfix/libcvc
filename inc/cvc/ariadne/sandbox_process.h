@@ -15,8 +15,8 @@
 // or remote:, when its slot's processes: setting says so. What SH17a builds:
 //   - the binary, found next to the libcvc library the shell loaded (or in ../bin beside it), never
 //     on PATH;
-//   - a session of its own: setsid on POSIX; CREATE_NEW_PROCESS_GROUP and CREATE_NO_WINDOW on
-//     Windows. A Ctrl-C at the terminal reaches the shell alone;
+//   - a session of its own: setsid on POSIX; CREATE_NEW_PROCESS_GROUP and DETACHED_PROCESS (no
+//     console at all, SH17e) on Windows. A Ctrl-C at the terminal reaches the shell alone;
 //   - only its pipe inherited: a socketpair as fd 3 on POSIX, two anonymous pipes through
 //     PROC_THREAD_ATTRIBUTE_HANDLE_LIST on Windows. Its stdout and stderr are a log pipe that the
 //     launcher reads, rate-limited, into the process's own log (log()), never the terminal. Its
