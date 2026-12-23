@@ -264,6 +264,14 @@ std::map<int, fs::path> section_files(const fs::path &ser) {
   return out;
 }
 
+// Whether the file `name` (by path, as files in memory are named) is a section file of the series
+// `ser`: name.<n> in its directory, `n` its number.
+bool is_section_of(const fs::path &ser, const std::string &name, int &n) {
+  const fs::path f(name);
+  return dir_of(f).lexically_normal() == dir_of(ser).lexically_normal() &&
+         section_number(ser.stem().string() + ".", f, n);
+}
+
 // Where a reader's files come from: the file system, or files in memory by name (no file is
 // opened; a file the format names beside the main one is looked for among them, so an absolute
 // name finds nothing).
@@ -290,15 +298,10 @@ public:
   std::map<int, fs::path> sections(const fs::path &ser) const {
     if (!_files)
       return section_files(ser);
-    const std::string stem = ser.stem().string() + ".";
-    const fs::path dir = dir_of(ser).lexically_normal();
     std::map<int, fs::path> out;
-    for (const auto &kv : *_files) {
-      const fs::path f(kv.first);
-      int n = 0;
-      if (dir_of(f).lexically_normal() == dir && section_number(stem, f, n))
-        out[n] = f;
-    }
+    for (const auto &kv : *_files)
+      if (int n = 0; is_section_of(ser, kv.first, n))
+        out[n] = fs::path(kv.first);
     return out;
   }
 
@@ -322,6 +325,18 @@ public:
                                  const std::string &main,
                                  const contour_read_params &p) const override {
     return read_from(file_source(files), main, p);
+  }
+  // Its section files among `names`, name.<n> beside name.ser, by n.
+  std::vector<std::string> files_beside(app &, const std::string &main,
+                                        const std::vector<std::string> &names) const override {
+    std::map<int, std::string> sections;
+    for (const std::string &name : names)
+      if (int n = 0; is_section_of(fs::path(main), name, n))
+        sections[n] = name;
+    std::vector<std::string> out;
+    for (auto &kv : sections)
+      out.push_back(std::move(kv.second));
+    return out;
   }
   contour_stack read_from(const file_source &src, const std::string &filename,
                           const contour_read_params &p) const {

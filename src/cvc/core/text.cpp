@@ -1,12 +1,9 @@
 // cvc::text — UTF-8 utilities (see the header). Roadmap §17 phase 1.
 //
-// The width classification is wcwidth-style: a curated set of zero-width
-// (combining/format) ranges and East-Asian-wide / emoji ranges, everything else
-// width 1. The ranges cover the common real cases (Latin + diacritics, CJK,
-// Hangul, kana, the main emoji planes, variation selectors, zero-width/format
-// controls); the roadmap's goal (§17.3) is to GENERATE the full table from the
-// Unicode UCD (EastAsianWidth + the combining set) — a data refresh, not a code
-// change. The lookup is a binary search over sorted, non-overlapping ranges.
+// The width classification is wcwidth-style, and the grapheme clusters are UAX #29's. Both read
+// Unicode's tables, generated (text_tables.inc, by tools/unicode/gen_text_tables.pl): a new
+// Unicode is a data refresh, not a code change (§17.3). Each lookup is a binary search over
+// sorted, non-overlapping ranges.
 
 #include <algorithm>
 #include <charconv>
@@ -26,9 +23,38 @@ struct Range {
   char32_t lo, hi;
 };
 
-// True if `cp` falls in one of the sorted, non-overlapping ranges.
-bool in_ranges(char32_t cp, const Range *table, std::size_t n) {
-  std::size_t lo = 0, hi = n;
+// UAX #29's Grapheme_Cluster_Break values, and the Indic_Conjunct_Break ones its rule GB9c reads.
+enum class Gcb : unsigned char {
+  Other,
+  CR,
+  LF,
+  Control,
+  Extend,
+  ZWJ,
+  RegionalIndicator,
+  Prepend,
+  SpacingMark,
+  L,
+  V,
+  T,
+  LV,
+  LVT
+};
+enum class Incb : unsigned char { None, Consonant, Linker, Extend };
+struct GcbRange {
+  char32_t lo, hi;
+  Gcb v;
+};
+struct IncbRange {
+  char32_t lo, hi;
+  Incb v;
+};
+
+#include "text_tables.inc"
+
+// The range of `table` (sorted, non-overlapping) holding `cp`, or null.
+template <class R, std::size_t N> const R *find_range(const R (&table)[N], char32_t cp) {
+  std::size_t lo = 0, hi = N;
   while (lo < hi) {
     const std::size_t mid = lo + (hi - lo) / 2;
     if (cp < table[mid].lo)
@@ -36,61 +62,23 @@ bool in_ranges(char32_t cp, const Range *table, std::size_t n) {
     else if (cp > table[mid].hi)
       lo = mid + 1;
     else
-      return true;
+      return &table[mid];
   }
-  return false;
+  return nullptr;
 }
 
-// Zero-width: combining marks, format/zero-width chars, variation selectors.
-// Curated (not the full UCD set) — the common blocks that actually appear.
-const Range kZeroWidth[] = {
-    {0x0300, 0x036F}, // Combining Diacritical Marks
-    {0x0483, 0x0489}, // Cyrillic combining
-    {0x0591, 0x05BD},   {0x05BF, 0x05BF}, {0x05C1, 0x05C2}, {0x05C4, 0x05C5},
-    {0x05C7, 0x05C7}, // Hebrew points
-    {0x0610, 0x061A},   {0x064B, 0x065F}, {0x0670, 0x0670}, {0x06D6, 0x06DC},
-    {0x06DF, 0x06E4},   {0x06E7, 0x06E8}, {0x06EA, 0x06ED}, // Arabic marks
-    {0x0711, 0x0711},   {0x0730, 0x074A},                   // Syriac
-    {0x07A6, 0x07B0},   {0x07EB, 0x07F3},                   // Thaana / NKo
-    {0x0900, 0x0902},   {0x093A, 0x093A}, {0x093C, 0x093C}, {0x0941, 0x0948},
-    {0x094D, 0x094D},   {0x0951, 0x0957}, {0x0962, 0x0963},                   // Devanagari
-    {0x0981, 0x0981},   {0x09BC, 0x09BC}, {0x09C1, 0x09C4}, {0x09CD, 0x09CD}, // Bengali
-    {0x0E31, 0x0E31},   {0x0E34, 0x0E3A}, {0x0E47, 0x0E4E},                   // Thai
-    {0x0EB1, 0x0EB1},   {0x0EB4, 0x0EBC}, {0x0EC8, 0x0ECD},                   // Lao
-    {0x1AB0, 0x1AFF},                     // Combining Diacriticals Ext
-    {0x1DC0, 0x1DFF},                     // Combining Diacriticals Supplement
-    {0x200B, 0x200F},                     // ZWSP, ZWNJ, ZWJ, LRM, RLM
-    {0x202A, 0x202E},   {0x2060, 0x2064}, // bidi / word joiner
-    {0x20D0, 0x20F0},                     // Combining Marks for Symbols
-    {0xFE00, 0xFE0F},                     // Variation Selectors
-    {0xFE20, 0xFE2F},                     // Combining Half Marks
-    {0xE0100, 0xE01EF},                   // Variation Selectors Supplement
-};
-
-// East-Asian wide & fullwidth, plus the emoji/pictograph planes (width 2).
-const Range kWide[] = {
-    {0x1100, 0x115F},   // Hangul Jamo
-    {0x2329, 0x232A},   // angle brackets
-    {0x2E80, 0x303E},   // CJK Radicals, Kangxi, CJK Symbols
-    {0x3041, 0x33FF},   // Hiragana .. CJK Compat
-    {0x3400, 0x4DBF},   // CJK Ext A
-    {0x4E00, 0x9FFF},   // CJK Unified Ideographs
-    {0xA000, 0xA4CF},   // Yi
-    {0xA960, 0xA97F},   // Hangul Jamo Extended-A
-    {0xAC00, 0xD7A3},   // Hangul Syllables
-    {0xF900, 0xFAFF},   // CJK Compat Ideographs
-    {0xFE10, 0xFE19},   // Vertical Forms
-    {0xFE30, 0xFE6F},   // CJK Compat Forms / Small Form Variants
-    {0xFF00, 0xFF60},   // Fullwidth Forms
-    {0xFFE0, 0xFFE6},   // Fullwidth Signs
-    {0x1F004, 0x1F004}, // MAHJONG TILE RED DRAGON
-    {0x1F0CF, 0x1F0CF}, // PLAYING CARD BLACK JOKER
-    {0x1F1E6, 0x1F1FF}, // Regional Indicator Symbols (flags)
-    {0x1F300, 0x1F64F}, // Misc Symbols & Pictographs, Emoticons
-    {0x1F900, 0x1F9FF}, // Supplemental Symbols & Pictographs
-    {0x1FA00, 0x1FAFF}, // Symbols & Pictographs Ext-A
-    {0x20000, 0x3FFFD}, // CJK Ext B..F + supplement
-};
+Gcb gcb_of(char32_t cp) {
+  if (cp >= 0xAC00 && cp <= 0xD7A3) // a Hangul syllable: LV every 28th, LVT between
+    return (cp - 0xAC00) % 28 == 0 ? Gcb::LV : Gcb::LVT;
+  const GcbRange *r = find_range(kGcb, cp);
+  return r ? r->v : Gcb::Other;
+}
+Incb incb_of(char32_t cp) {
+  const IncbRange *r = find_range(kIncb, cp);
+  return r ? r->v : Incb::None;
+}
+bool pictographic(char32_t cp) { return find_range(kPictographic, cp) != nullptr; }
+bool skin_tone(char32_t cp) { return cp >= 0x1F3FB && cp <= 0x1F3FF; } // emoji modifiers
 
 } // namespace
 
@@ -170,18 +158,133 @@ int codepoint_width(char32_t cp) {
     return 0;
   if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0))
     return 0; // C0 / DEL / C1 control chars
-  if (in_ranges(cp, kZeroWidth, sizeof(kZeroWidth) / sizeof(Range)))
+  if (find_range(kZeroWidth, cp))
     return 0;
-  if (in_ranges(cp, kWide, sizeof(kWide) / sizeof(Range)))
+  if (find_range(kWide, cp))
     return 2;
   return 1;
 }
 
 std::size_t display_width(std::string_view s) {
-  std::size_t w = 0, pos = 0;
-  while (pos < s.size())
-    w += static_cast<std::size_t>(codepoint_width(decode(s, pos)));
+  std::size_t w = 0;
+  for (std::size_t pos = 0; pos < s.size();) {
+    const std::size_t end = next_grapheme(s, pos);
+    w += static_cast<std::size_t>(grapheme_width(s.substr(pos, end - pos)));
+    pos = end;
+  }
   return w;
+}
+
+std::size_t next_grapheme(std::string_view s, std::size_t pos) {
+  if (pos >= s.size())
+    return s.size();
+  std::size_t p = pos;
+  char32_t cp = decode(s, p);
+  Gcb prev = gcb_of(cp);
+  int ri = prev == Gcb::RegionalIndicator ? 1 : 0; // regional indicators ending here (GB12, GB13)
+  int pict = pictographic(cp) ? 1 : 0;             // GB11: 1 after ExtPict Extend*, 2 after its ZWJ
+  int conj = incb_of(cp) == Incb::Consonant ? 1 : 0; // GB9c: 1 after a consonant, 2 after a linker
+  const auto control = [](Gcb g) { return g == Gcb::Control || g == Gcb::CR || g == Gcb::LF; };
+  while (p < s.size()) {
+    std::size_t q = p;
+    cp = decode(s, q);
+    const Gcb next = gcb_of(cp);
+    const Incb nc = incb_of(cp);
+    bool join;
+    if (prev == Gcb::CR && next == Gcb::LF) // GB3
+      join = true;
+    else if (control(prev) || control(next)) // GB4, GB5
+      join = false;
+    else if (prev == Gcb::L &&
+             (next == Gcb::L || next == Gcb::V || next == Gcb::LV || next == Gcb::LVT)) // GB6
+      join = true;
+    else if ((prev == Gcb::LV || prev == Gcb::V) && (next == Gcb::V || next == Gcb::T)) // GB7
+      join = true;
+    else if ((prev == Gcb::LVT || prev == Gcb::T) && next == Gcb::T) // GB8
+      join = true;
+    else if (next == Gcb::Extend || next == Gcb::ZWJ || next == Gcb::SpacingMark) // GB9, GB9a
+      join = true;
+    else if (prev == Gcb::Prepend) // GB9b
+      join = true;
+    else if (conj == 2 && nc == Incb::Consonant) // GB9c
+      join = true;
+    else if (pict == 2 && pictographic(cp)) // GB11
+      join = true;
+    else // GB12, GB13: a flag is a pair
+      join = prev == Gcb::RegionalIndicator && next == Gcb::RegionalIndicator && ri % 2 == 1;
+    if (!join)
+      return p;
+    if (nc == Incb::Consonant)
+      conj = 1;
+    else if (conj != 0 && nc == Incb::Linker)
+      conj = 2;
+    else if (conj == 0 || nc != Incb::Extend)
+      conj = 0;
+    if (pictographic(cp))
+      pict = 1;
+    else if (pict == 1 && next == Gcb::ZWJ)
+      pict = 2;
+    else if (pict != 1 || next != Gcb::Extend)
+      pict = 0;
+    ri = next == Gcb::RegionalIndicator ? ri + 1 : 0;
+    prev = next;
+    p = q;
+  }
+  return p;
+}
+
+std::size_t prev_grapheme(std::string_view s, std::size_t pos) {
+  if (pos > s.size())
+    pos = s.size();
+  std::size_t start = 0;
+  while (start < pos) {
+    const std::size_t end = next_grapheme(s, start);
+    if (end >= pos)
+      break;
+    start = end;
+  }
+  return start;
+}
+
+int grapheme_width(std::string_view g) {
+  std::size_t pos = 0;
+  if (g.empty())
+    return 0;
+  const char32_t first = decode(g, pos);
+  int sum = codepoint_width(first);
+  bool vs15 = false, vs16 = false, zwj = false, tone = false;
+  int flags = first >= 0x1F1E6 && first <= 0x1F1FF ? 1 : 0;
+  while (pos < g.size()) {
+    const char32_t cp = decode(g, pos);
+    sum += codepoint_width(cp);
+    vs15 = vs15 || cp == 0xFE0E;
+    vs16 = vs16 || cp == 0xFE0F;
+    zwj = zwj || cp == 0x200D;
+    tone = tone || skin_tone(cp);
+    flags += cp >= 0x1F1E6 && cp <= 0x1F1FF ? 1 : 0;
+  }
+  if (skin_tone(first)) // a skin tone alone: its swatch
+    return 2;
+  const bool emoji = vs16 || (pictographic(first) && (zwj || tone)) || flags >= 2;
+  return emoji && !vs15 ? 2 : sum;
+}
+
+bool joins_previous(std::string_view g) {
+  std::size_t pos = 0;
+  if (g.empty())
+    return false;
+  const Gcb first = gcb_of(decode(g, pos));
+  return first == Gcb::Extend || first == Gcb::ZWJ || first == Gcb::SpacingMark;
+}
+
+std::string to_valid_utf8(std::string_view s) {
+  if (is_valid_utf8(s))
+    return std::string(s);
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (std::size_t pos = 0; pos < s.size();)
+    encode(decode(s, pos), out);
+  return out;
 }
 
 std::size_t codepoint_count(std::string_view s) {
@@ -233,15 +336,15 @@ std::string truncate_to_width(std::string_view s, std::size_t max_cols, std::str
   // Room for content once the ellipsis is reserved (if it fits at all).
   const std::size_t budget = (ell_w <= max_cols) ? max_cols - ell_w : max_cols;
   std::string out;
-  std::size_t w = 0, pos = 0;
-  while (pos < s.size()) {
-    const std::size_t start = pos;
-    const char32_t cp = decode(s, pos);
-    const std::size_t cw = static_cast<std::size_t>(codepoint_width(cp));
+  std::size_t w = 0;
+  for (std::size_t pos = 0; pos < s.size();) {
+    const std::size_t end = next_grapheme(s, pos);
+    const std::size_t cw = static_cast<std::size_t>(grapheme_width(s.substr(pos, end - pos)));
     if (w + cw > budget)
       break;
-    out.append(s.substr(start, pos - start));
+    out.append(s.substr(pos, end - pos));
     w += cw;
+    pos = end;
   }
   if (ell_w <= max_cols)
     out.append(ellipsis);
