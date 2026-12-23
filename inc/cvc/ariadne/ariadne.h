@@ -26,7 +26,8 @@
 #include <cstdint>
 #include <cvc/ariadne/input.h> // InputEvent — Runtime::post_input feeds on_key/on_pointer (§4.6)
 #include <cvc/ariadne/keys.h>  // KeyBinding — set_key_bindings
-#include <cvc/ariadne/requires.h> // HostFacts — what this host provides (requires:, has?)
+#include <cvc/ariadne/requires.h>  // HostFacts — what this host provides (requires:, has?)
+#include <cvc/ariadne/test_spec.h> // TestSpec — a mount's tests: (MountState)
 #include <cvc/ariadne/widget.h>
 #include <functional>
 #include <memory>
@@ -286,13 +287,16 @@ public:
   // drain() calls `done` with "" for a normal finish, else why it did not finish ("failed: " an
   // uncaught exception and where it was raised, "did not complete: " a limit or a kill). Its
   // ending is reported only to `done`, never as a warning. `ari test` runs a tests: case this way.
-  // Host thread, outside a pump.
-  void run_program(std::string script, std::function<void(const std::string &)> done);
+  // `max_steps`, when given, is its step cap in place of ariadne.limits.action_max_steps (0: none;
+  // a tests: case's own max_steps:). Host thread, outside a pump.
+  void run_program(std::string script, std::function<void(const std::string &)> done,
+                   std::optional<std::uint64_t> max_steps = std::nullopt);
   // The same in the open mounts: entry `as` (docs/roadmap/ARIADNE_SHELL.md 4.2): chrooted to its
   // sub-prefix, with its functions, its budget and what it holds. False, and nothing run, when no
   // entry by that id is open. `ari test --mounted` runs a mounted document's tests: this way.
   bool run_program_in_mount(const std::string &as, std::string script,
-                            std::function<void(const std::string &)> done);
+                            std::function<void(const std::string &)> done,
+                            std::optional<std::uint64_t> max_steps = std::nullopt);
 
   // Start `p` now as a process of the document's program lane on the document's scheduler (its
   // isolated group's, else app.exec_scheduler()), as an action or a resident is: in an environment
@@ -454,6 +458,18 @@ public:
   // degraded fail-safe. Not part of render()'s hot path beyond a moved-out vector.
   std::vector<std::string> take_reactive_warnings();
 
+  // ---- a program's print (the ariadne-stdio design, IO-Q10) ----
+  // Where a program's print goes. Off, the default: to stdout, as the builtin writes it (escaped
+  // on a terminal, cvc::state_exec::print_to_stdout). On: to this Runtime's print queue, which
+  // keeps the newest kPrintLines lines and counts those it drops, for take_print_lines(). Every
+  // program's env binds its `print` to it, and that reads the switch at each call, so a resident
+  // already running follows a change. Any thread, as print is.
+  static constexpr std::size_t kPrintLines = 1000;
+  void set_print_capture(bool on);
+  // The lines queued since the last call, oldest first, and in `dropped` (when given) how many
+  // the bound pushed out since then. Any thread.
+  std::vector<std::string> take_print_lines(std::size_t *dropped = nullptr);
+
   // ---- what this host provides (requires:, has?; cvc/ariadne/requires.h) ----
   // Whether a program could call `name` here: it resolves in the env this Runtime's programs run
   // in (the builtins, the stdlib, the state intrinsics and every register_action_intrinsics
@@ -608,7 +624,7 @@ public:
     std::uint64_t holds = 0;
     std::vector<std::string> grants;
     std::vector<std::string> net_origins;
-    std::vector<std::pair<std::string, std::string>> tests;
+    std::vector<TestSpec> tests;
     std::vector<std::string> warnings;
   };
   std::vector<MountState> mounts() const;

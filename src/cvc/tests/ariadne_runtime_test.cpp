@@ -44,6 +44,7 @@
 #include <cvc/core/scene_clocks.h>  // SH3: a mounted scene's own clock
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
 #include <cvc/core/sim_tick.h>      // OW7g: kSimTickQuanta, a tick's quanta
+#include <cvc/core/text.h>          // CV9 a terminal's cells, by grapheme cluster
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
 #include <cvc/image/image_encode.h> // ... written as PNG files
@@ -3677,6 +3678,42 @@ TEST(AriadneInit, RunsAScriptThatLeavesCycles) {
   EXPECT_EQ(cvc::state::instance(app)("ui.cycles.made").value(), "64");
 }
 
+// docs/CLEW.md's document written in clew: the loader reads its clew as s-expressions, so it runs
+// as any other does: init:, then the button's on:, each with the document's functions ahead of it.
+TEST(AriadneInit, ADocumentWrittenInClewRuns) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  cvc::app app;
+  const LoadResult r = load_string(app, R"(
+meta: { name: Counter, min_libcvc: "0.0.0" }
+dsl: clew
+functions: |
+  defun bump (n)
+    "count" <- + n 1
+init: |
+  "count" <- 0
+root:
+  - button: Add
+    on: !clew bump @count
+  - text: ""
+    bind: (str @count)
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_NE(r.root.functions, nullptr);
+  ASSERT_EQ(r.root.children.size(), 2u);
+  const std::string &on = r.root.children[0].on;
+  EXPECT_EQ(on, "(bump @count)");
+  const std::string prelude = r.root.functions->prelude;
+  std::vector<std::string> errs;
+  ASSERT_TRUE(run_init(app, "ui.counter", prelude + r.init_script, &errs))
+      << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(cvc::state::instance(app)("ui.counter.count").value(), "0");
+  for (int i = 0; i < 2; ++i)
+    ASSERT_TRUE(run_init(app, "ui.counter", prelude + on, &errs))
+        << (errs.empty() ? std::string("(no error)") : errs[0]);
+  EXPECT_EQ(cvc::state::instance(app)("ui.counter.count").value(), "2");
+}
+
 // --- custom widget: the backend novel-primitive escape (Backend::custom_widget) ---
 
 TEST(AriadneRuntime, CustomWidgetBackendEscapeBindsState) {
@@ -3984,6 +4021,44 @@ TEST(AriadneMountScope, ReadOnlyLinkHoleDoesNotWriteParent) {
   mb.slider_int_ret.value = 8;
   rt.render();
   EXPECT_EQ(cvc::state::instance(app)("ui.demo.globals.level").value(), "3"); // parent untouched
+}
+
+// A channels: grant is read-only with mode ro, and with a map that names no mode (§8): the module
+// receives on it but may not send on it. One with mode rw, or the scalar form, takes its sends.
+TEST(AriadneMountScope, ReadOnlyChannelGrantTakesNoSendFromTheModule) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  namespace fs = std::filesystem;
+  const TempPath dir("ariadne_channel_ro_e2e");
+  fs::create_directories(dir);
+  const fs::path frag = dir / "panel.ari";
+  // Each send's outcome, kept in the module's own state.
+  std::ofstream(frag) << "init: |\n"
+                         "  (defun try-send (ch)\n"
+                         "    (try (begin (msg-send ch \"x\") \"sent\")\n"
+                         "         (catch (PermissionError e) \"refused\")))\n"
+                         "  (state-set \"ro\" (try-send \"risk\"))\n"
+                         "  (state-set \"nomode\" (try-send \"feed\"))\n"
+                         "  (state-set \"rw\" (try-send \"done\"))\n"
+                         "root:\n  - text: panel\n";
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  LoadResult lr =
+      load_string(app, "windows:\n  - window: W\n    children:\n      - load: " + frag.string() +
+                           "\n        as: rf\n        channels:\n"
+                           "          risk: { to: risk, mode: ro }\n"
+                           "          feed: { to: feed }\n"
+                           "          done: nav.done\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  rt.set_root(std::move(lr.root));
+  rt.render();
+  rt.render();
+  cvc::state &root = cvc::state::instance(app);
+  EXPECT_EQ(root("ui.demo.includes.rf.ro").value(), "refused");
+  EXPECT_EQ(root("ui.demo.includes.rf.nomode").value(), "refused");
+  EXPECT_EQ(root("ui.demo.includes.rf.rw").value(), "sent");
 }
 
 TEST(AriadneMountScope, ReconcileTearsDownStaleHoles) {
@@ -4592,7 +4667,11 @@ TEST(AriadneStdlib, PredicateRunsTheMaterializersButNotRandom) {
       {"dicts", "(= (collections.dict-keys (collections.dict-merge (dict \"a\" 1) (dict \"b\" 2))) "
                 "(list \"a\" \"b\"))"},
       {"shape", "(= (collections.flatten (collections.zip (list 1 2) (collections.reverse (list 3 "
-                "4)))) (list 1 4 2 3))"}};
+                "4)))) (list 1 4 2 3))"},
+      {"codepage", "(= (bytes.decode (string.encode \"caf\xC3\xA9\" \"cp1252\") \"cp1252\") "
+                   "\"caf\xC3\xA9\")"},
+      {"from-list", "(= (bytes.to-list (bytes.from-list (list 1 255))) (list 1 255))"},
+      {"bits", "(= (bit-or (shift-left (bit-and 29 15) 4) (shift-right 29 4)) 209)"}};
   std::vector<Widget> widgets;
   for (const auto &[name, pred] : shown) {
     widgets.push_back(text(name));
@@ -14571,6 +14650,81 @@ TEST(AriadneRichTextLayout, APictureIsOnePieceAndTheStylesParse) {
   EXPECT_EQ(parse_text_style("sparkly bold"), text_style::bold); // an unknown word is skipped
 }
 
+// ---- CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): by grapheme cluster, whatever the bytes ----
+
+namespace {
+// A terminal's measure: cells by cluster, as the FTXUI backend's.
+float term_cells(const std::string &t, unsigned) {
+  int n = 0;
+  for (std::size_t a = 0; a < t.size();) {
+    const std::size_t b = cvc::text::next_grapheme(t, a);
+    n += cvc::text::grapheme_width(t.substr(a, b - a));
+    a = b;
+  }
+  return static_cast<float>(n);
+}
+const std::string kFamily = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D"
+                            "\xF0\x9F\x91\xA7"; // man ZWJ woman ZWJ girl: one emoji
+const std::string kAcute = "\xCC\x81";          // U+0301
+} // namespace
+
+TEST(AriadneRichTextLayout, AClusterIsMeasuredAndCutWhole) {
+  // Three families, no space between: each two cells, so a line three cells wide holds one.
+  const RichLayout l =
+      layout_rich_text({rich_run(kFamily + kFamily + kFamily)}, 3.0f, 0, term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{kFamily, kFamily, kFamily}));
+  EXPECT_FLOAT_EQ(l.width, 2.0f);
+  // An accented e is one cell, its accent never on a line without it.
+  const std::string e = "e" + kAcute;
+  const RichLayout acc = layout_rich_text({rich_run(e + e + e)}, 2.0f, 0, term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(acc), (std::vector<std::string>{e + e, e}));
+  // max_lines' ellipsis takes whole clusters off too.
+  const RichLayout cut = layout_rich_text({rich_run(kFamily + kFamily + " more")}, 4.0f, 1,
+                                          term_cells, rich_picture, "~");
+  EXPECT_EQ(rich_lines(cut), (std::vector<std::string>{kFamily + "|~"}));
+}
+
+TEST(AriadneRichTextLayout, AClusterSplitBetweenRunsStaysWithItsFirstRun) {
+  // The accent in a bold run of its own, and an emoji sequence whose second half is italic: each
+  // is one cluster, so it is measured once and drawn in the style its first character has.
+  const std::string man_zwj = "\xF0\x9F\x91\xA8\xE2\x80\x8D", woman = "\xF0\x9F\x91\xA9";
+  const RichLayout l =
+      layout_rich_text({rich_run("cafe"), rich_run(kAcute + " ok", text_style::bold),
+                        rich_run(" " + man_zwj), rich_run(woman + "!", text_style::italic)},
+                       0.0f, 0, term_cells, rich_picture);
+  ASSERT_EQ(l.lines.size(), 1u);
+  const std::vector<RichPiece> &p = l.lines[0].pieces;
+  ASSERT_EQ(p.size(), 4u);
+  EXPECT_EQ(p[0].text, "cafe" + kAcute);
+  EXPECT_EQ(p[0].run, 0u);
+  EXPECT_FLOAT_EQ(p[0].w, 4.0f);
+  EXPECT_EQ(p[1].text, " ok");
+  EXPECT_EQ(p[2].text, " " + man_zwj + woman);
+  EXPECT_FLOAT_EQ(p[2].w, 3.0f); // a space, then one emoji
+  EXPECT_EQ(p[3].text, "!");
+  EXPECT_EQ(p[3].run, 3u);
+  EXPECT_FLOAT_EQ(l.width, 11.0f);
+}
+
+TEST(AriadneRichTextLayout, MalformedBytesAreReplacementCharactersAndALoneCrBreaks) {
+  const std::string bad = "\xFF", replacement = "\xEF\xBF\xBD"; // U+FFFD
+  const RichLayout l = layout_rich_text({rich_run("a" + bad + "b one\rtwo\r\nthree")}, 0.0f, 0,
+                                        term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{"a" + replacement + "b one", "two", "three"}));
+}
+
+TEST(AriadneRichTextLayout, ZeroWidthClustersBeforeAnEllipsisAreTakenOffInOnePass) {
+  // 50,000 zero-width spaces after "abcde" fill no cell; the ellipsis has to take them all off,
+  // then the e. Found one at a time from the piece's start, that was quadratic.
+  std::string zw;
+  for (int i = 0; i < 50000; ++i)
+    zw += "\xE2\x80\x8B";
+  const RichLayout l =
+      layout_rich_text({rich_run("abcde" + zw + " more")}, 5.0f, 1, term_cells, rich_picture, "~");
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{"abcd|~"}));
+  EXPECT_TRUE(l.cut);
+}
+
 TEST(AriadneRichText, LiteralRunsReachTheBackendStyledWithTheirLinks) {
   if (!have_yaml())
     GTEST_SKIP() << "libcvc built without yaml-cpp";
@@ -15271,6 +15425,66 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   // Clear empties the scrollback.
   ASSERT_EQ(run_to_end(rt, "(exec-console-clear \"con\")"), "");
   EXPECT_EQ(log(), "");
+}
+
+// The exec console's dialect box: "sexp" at first, and a pick of "clew" reads the next entries as
+// clew's lines and indented blocks (docs/CLEW.md). Each entry keeps the dialect it was read in, a
+// clew syntax error is reported at once, and "sexp" again reads s-expressions.
+TEST(AriadneComponents, ExecConsoleReadsEntriesInItsDialect) {
+  namespace fs = std::filesystem;
+  const fs::path ariadne = ariadne_source_dir();
+  if (!fs::exists(ariadne / "components" / "dev" / "exec_console.ari"))
+    GTEST_SKIP() << "component sources not found under " << ariadne.string();
+  cvc::app app;
+  register_cvc_uri_handler(app, {ariadne.string()});
+  Runtime rt(app, "ui.doc");
+  MockBackend be;
+  rt.set_backend(&be);
+  LoadResult r = load_string(app, "meta: { name: Lab, min_libcvc: \"0.0.0\" }\n"
+                                  "import: cvc://components/dev/exec_console.ari\n"
+                                  "windows:\n  - include: exec_console\n    args: { id: con }\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  rt.set_tick_program("(exec-console-step \"con\")");
+  rt.set_root(std::move(r.root));
+  rt.render();
+  rt.drain();
+  EXPECT_NE(std::find(be.log.begin(), be.log.end(), "combo:dialect=0"), be.log.end())
+      << "the dialect box shows sexp";
+  const auto log = [&] { return sval(app, "ui.doc.con.log"); };
+  const auto logged = [&](const std::string &text) {
+    return pump_until(rt, [&] { return log().find(text) != std::string::npos; });
+  };
+  // s-expressions at first.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1 2)\")"), "");
+  EXPECT_TRUE(logged("[1] = 3")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.1.dialect"), "sexp");
+  // Pick clew in the box.
+  be.combo_ret = IndexEdit{/*changed*/ true, /*committed*/ true, /*index*/ 1};
+  rt.render();
+  be.combo_ret = IndexEdit{};
+  EXPECT_EQ(sval(app, "ui.doc.con.dialect"), "clew");
+  // Lines, an infix <-, and an indented block.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"x <- 2\nif (> x 1)\n  + x 3\n  0\")"), "");
+  EXPECT_TRUE(logged("[2] = 5")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.2.dialect"), "clew");
+  EXPECT_NE(log().find("[2] > x <- 2\n      if (> x 1)\n        + x 3"), std::string::npos)
+      << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"state-set \\\"y\\\" \\\"hi\\\"\n"
+                           "state-get \\\"y\\\" ; the value\")"),
+            "");
+  EXPECT_TRUE(logged("[3] = \"hi\"")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.y"), "hi");
+  // A clew syntax error at once, with no process: a dedent to a column no open block uses.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"list 1\n    2\n  3\")"), "");
+  EXPECT_TRUE(logged("[4] ! ParseError")) << log();
+  EXPECT_NE(log().find("matches no open block"), std::string::npos) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.4.pid"), "");
+  // sexp again.
+  cvc::state::instance(app)("ui.doc.con.dialect").value("sexp");
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(* 2 (+ 1 2))\")"), "");
+  EXPECT_TRUE(logged("[5] = 6")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.con.runs.5.dialect"), "sexp");
+  EXPECT_EQ(sval(app, "ui.doc.con.pending"), "");
 }
 
 // The conference's Audio window (components/audio_buffers.ari): a name, a graph and a line per

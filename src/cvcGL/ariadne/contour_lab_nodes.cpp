@@ -24,7 +24,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
+#include <cvc/ariadne/sandbox.h> // a sandboxed document's source file, checked as it is read
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_geometry.h> // its file, parsed in its process when it has one
 #include <cvc/ariadne/uri.h>
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
@@ -44,7 +46,6 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/types.h>
 #include <exception>
-#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -287,6 +288,11 @@ struct ContourLabRT {
   cvc::app *app = nullptr;
   SceneGraph *sg = nullptr;
   std::string id, base, base_dir, bind_prefix;
+  // Who a sandboxed document's node runs as (SceneNode::sandbox); null for a trusted one. Its file,
+  // which source.file names and its programs may write, is checked as it is read.
+  std::shared_ptr<const ari::ScopePrincipal> sandbox;
+  // SH17d-6 the scope whose process parses its file (SceneNode::process): "" reads it here.
+  std::string process;
   std::weak_ptr<GraphicsNode> node, contours_group, tiles_group;
   std::map<std::string, ari::Value> component_props; // components: from the document, by name
 
@@ -498,6 +504,24 @@ void take_stack(ContourLabRT &rt, std::shared_ptr<const cvc::contour_stack> stac
   }
 }
 
+// The file source.file names, resolved as mesh_lab's is: a relative path against the document's
+// directory, else the working directory. A sandboxed document's (ContourLabRT::sandbox) may be only
+// what the mount's own files may be, a contour file in its own directory, and is checked each time
+// it is read. Not ok, saying why, when it may not.
+ari::ResolvedFile resolve_source_file(const ContourLabRT &rt, const std::string &file) {
+  if (rt.sandbox) {
+    std::string why = ari::sandbox_uri_refusal(*rt.sandbox, file, rt.base_dir);
+    if (why.empty())
+      why = ari::sandbox_format_refusal(file, "contours");
+    if (!why.empty()) {
+      ari::ResolvedFile refused;
+      refused.error = std::move(why);
+      return refused;
+    }
+  }
+  return ari::resolve_node_file(*rt.app, file, rt.base_dir, rt.sandbox != nullptr);
+}
+
 // Read the source the source.* keys name. True with the stack taken; false with the status saying
 // why (the node keeps what it had).
 bool load_source(ContourLabRT &rt) {
@@ -520,20 +544,20 @@ bool load_source(ContourLabRT &rt) {
       rt.status("error: read." + rp.message());
       return false;
     }
-    // A relative path resolves against the document's directory, else the working directory.
-    ari::ResolvedFile f = ari::resolve_to_file(a, file, rt.base_dir);
-    std::error_code ec;
-    if (f.ok && !rt.base_dir.empty() && !std::filesystem::exists(f.path, ec)) {
-      ari::ResolvedFile cwd = ari::resolve_to_file(a, file, std::string());
-      if (cwd.ok && std::filesystem::exists(cwd.path, ec))
-        f = std::move(cwd);
-    }
+    const ari::ResolvedFile f = resolve_source_file(rt, file);
     if (!f.ok) {
       rt.status("error: " + f.error);
       return false;
     }
+    // SH17d-6 a node in a process of its own has its file (and the files its format reads beside
+    // it) parsed there, and the stack that comes back checked; never read here instead.
+    ari::SceneSourceOrigin o;
+    o.node = rt.id;
+    o.process = rt.process;
+    o.sandbox = rt.sandbox;
     try {
-      stack = std::make_shared<const cvc::contour_stack>(cvc::read_contours(a, f.path, rp.value));
+      stack = std::make_shared<const cvc::contour_stack>(
+          ari::read_scene_source_contours(a, o, "source", file, f, rp.value));
     } catch (const std::exception &e) {
       rt.status(std::string("error: ") + e.what());
       return false;
@@ -812,6 +836,8 @@ std::shared_ptr<GraphicsNode> realize_contour_lab(SceneGraph &sg, const ari::Sce
   rt->id = n.id;
   rt->base = g->stateName("tiler");
   rt->base_dir = n.base_dir;
+  rt->sandbox = n.sandbox;
+  rt->process = n.process;
   rt->bind_prefix = out.bind_prefix;
   rt->node = g;
   rt->contours_group = cg;

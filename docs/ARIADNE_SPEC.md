@@ -78,13 +78,14 @@ A document is a [YAML 1.2](https://yaml.org/spec/1.2.2/) file, read by yaml-cpp.
   no anchor is a YAML error.
 - Merge keys are not part of the format: `<<` is an ordinary key, so the schema reports it as an
   unknown key in every closed map.
-- Tags are not part of the format. A reader ignores them.
+- One tag is part of the format: `!clew` on a text says the text is written in clew (§2.2). A
+  reader ignores any other tag, and warns about `!clew` on a map or a list.
 - A map MUST NOT repeat a key. A reader SHOULD warn about a repeated key, and reads the first of
   them wherever it reads the map: by looking a key up, by going through its keys, or in the
   schema check.
 - A YAML error in the document refuses the load. A YAML error in a library it imports warns and
   the import is skipped. A YAML error in a fragment it `load:`s warns and the mount is an empty
-  group.
+  group. A clew error (§2.2) is treated the same way in each.
 
 ### 2.2 Scalars
 
@@ -96,6 +97,12 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
 - **A number** is a scalar that is wholly a finite number.
 - **A program** (`$defs/program`) is a string holding a state_exec program, whose syntax is
   [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md), or a bare name that a host handles (§7.5).
+- **Clew** ([CLEW.md](CLEW.md)) is the program syntax's other spelling. A text tagged `!clew` is
+  clew, and so are the program blocks of a document whose top-level `dsl:` is `clew`:
+  `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:` and each test of
+  `tests:`. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the load. A reader
+  reads each clew text as the s-expressions it reads into, in place, before the schema check
+  (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
 ### 2.3 The root, and the three uses of a file
 
@@ -107,7 +114,7 @@ The same file shape serves three uses, and each reads a different part of it.
 
 - **Run as the document.** Every block in §8 applies.
 - **Imported as a library** (`import:`, §8). Only its `import:`, `units:` and `functions:` are
-  read; a reader MUST ignore its other blocks.
+  read, and its `meta:`'s `test_only`; a reader MUST ignore its other blocks.
 - **Mounted as a fragment** (`load:` or a `mounts:` entry, §4.4). Its widgets (`menubar:`,
   `menu_collapse:`, `windows:`, `overlays:`, `root:` or `children:`, `windows_menu:`, `clock:`
   and `notifications:`) and its `meta:`, `requires:`, `args:`, `import:`, `units:`,
@@ -161,7 +168,8 @@ A reader loads a document in these steps. A refused step ends the load.
 1. **Read and parse** the file (§2.1). A YAML error refuses.
 2. **The version gate** (§3). A document too new, or written to a schema version the reader
    does not have, refuses.
-3. **The schema check** of the document (§4.2).
+3. **The clew texts** (§2.2) are read as s-expressions, then **the schema check** of the
+   document (§4.2). A clew error refuses, at its line and column in the file.
 4. **`customs:`.** A required custom type or block the reader lacks refuses; an optional one warns.
 5. **`channels:`, `lint:` and `args:`.** A malformed `args:` refuses.
 6. **Composition** (§4.4): the document's imports, recursively, then its own `units:` and
@@ -369,27 +377,30 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
   - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
     each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
     an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
-    `dem` heightfield's `file:`; a `mesh_lab`'s or `fe_lab`'s source file, one a program writes
-    later included; and a `generated_world`'s `terrain_file` and `building_library`. So is the
-    mesh that a `mesh` or `sdf` data generator's params name, for a request the entry makes. A
-    molecule file named as a mesh (`.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`)
-    has its surface made there, and only the mesh comes back.
+    `dem` heightfield's `file:`; a `mesh_lab`'s, `fe_lab`'s or `contour_lab`'s source file, one a
+    program writes later included, a `contour_lab`'s with the files its format reads beside it (a
+    Reconstruct series' section files) and with its `read` params; and a `generated_world`'s
+    `terrain_file` and `building_library`. So is the mesh that a `mesh` or `sdf` data generator's
+    params name, for a request the entry makes. A molecule file named as a mesh (`.pdb`, `.ent`,
+    `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`) has its surface made there, and only the mesh
+    comes back.
   - The reader resolves and fetches each file as it would to read it, sends the process its bytes,
     and checks what comes back before it uses it: a mesh of at most 16 Mi vertices and 32 Mi
-    triangles, a volume of at most 1024³ voxels, a picture of at most 8192 pixels a side and 40
-    million pixels, each index in range and each vertex finite, within what is left of the
-    entry's memory cap. What it keeps counts toward that cap. It builds from what came back in its
-    own process: it fits and places a mesh, makes an SDF, a heightfield's ground or a world, and
-    simplifies a generator's mesh. A built-in mesh (a bare path that ends in `.bunny`) has no
-    file, and the reader makes it.
+    triangles, contours of at most 16 Mi vertices, a volume of at most 1024³ voxels, a picture of
+    at most 8192 pixels a side and 40 million pixels, each index in range and each vertex finite,
+    within what is left of the entry's memory cap. What it keeps counts toward that cap. It builds
+    from what came back in its own process: it fits and places a mesh, makes an SDF, a
+    heightfield's ground or a world, simplifies a generator's mesh, and tiles contours. A built-in
+    mesh (a bare path that ends in `.bunny`) has no file, and the reader makes it.
   - None of these files is parsed in the reader's process instead. One that cannot be
     parsed in the entry's process, or whose result the reader refuses, is not used, and the
     reader says why, naming the node (`its sandbox process is not running` while there is none).
     The node is not built; but a texture's node is drawn without the texture, a clip track does
     not pose its node, a `generated_world` makes its first world from the default terrain and city
     (its `world.status` saying why), a `building_library` is looked for where it is when none is
-    named, and a data generator's request fails. A heightfield's or a `generated_world`'s file for
-    a terrain generator other than `dem` is refused, not read.
+    named, a `contour_lab` is built with no contours (a later load keeps the ones it has), its
+    `status` saying why, and a data generator's request fails. A heightfield's or a
+    `generated_world`'s file for a terrain generator other than `dem` is refused, not read.
   - Its scene's procedural nodes have caps on their parameters, as the table says. A node with a
     parameter past its cap as the document wrote it is not built, nor are its children, and the
     reader warns, naming the node, the parameter and the cap. So is each node with a `body:` past
@@ -641,8 +652,11 @@ A mounted module sees nothing of its parent's state unless the mount grants it a
 - Holes are planted when the mount is first drawn and torn down when its tree is replaced.
 
 A mount's `channels:` does for message channels what `link:` does for state: it names the
-channels outside its own that the module may use. A mount's `functions:` names the document's
-functions the module may call.
+channels outside its own that the module may use. Its modes are `link:`'s: `name: target` lets
+the module send and receive on `target`; `name: {to: target, mode: ro|rw}` lets it only receive
+unless the mode is `rw`, and a missing mode is `ro`. A `msg-send` on a receive-only grant fails
+with a `PermissionError` and sends nothing. A mount's `functions:` names the document's functions
+the module may call.
 
 ### 7.4 Isolation
 
@@ -717,7 +731,20 @@ Provenance and the version gate. `name` names the document: as an application (t
 §5.25) and in process views, and the host writes it to `ariadne.name`. `author`, `description`
 and `version` are provenance only; a reader MUST NOT change behaviour by them. `min_libcvc` is
 the gate, and `schema` the schema version the document is written to (§3). A fragment's `meta:`
-gates the fragment. **Guide:** §5.2.
+gates the fragment. `test_only`, a flag, marks a library only a test run imports (`import:`).
+**Guide:** §5.2, §13.
+
+#### `dsl:`
+
+**Schema:** `$defs/document/properties/dsl`. **When:** load step 3, before the schema check.
+
+How the file's program blocks are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)).
+With `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`,
+`on_signal:` and each test of `tests:` are clew; a text tagged `!clew` is clew in any file. A
+reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
+check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
+governs only that file: a library it imports and a fragment it mounts say their own.
+**Guide:** §5.1.
 
 #### `customs:`
 
@@ -790,7 +817,11 @@ A document with no `channels:` is not checked. **Guide:** §8.
 
 Libraries whose `units:` and `functions:` the document uses: each a URI, or a map with `uri:` and
 `optional:`, a flag. A library that cannot be found warns, unless it is optional; one that does
-not parse warns either way. **Guide:** §6.2.
+not parse warns either way. A library whose `meta:` says `test_only: true` is imported only when
+the host runs the document's tests (`ari test`, `arigl test`) or by a library that is test-only
+too; elsewhere a reader MUST skip it, with a warning, so its functions never replace a host's
+verbs in a running document.
+**Guide:** §6.2, §13.
 
 #### `units:`
 
@@ -3676,7 +3707,8 @@ program can catch with `try`.
 
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
-`or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
+`or`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shift-left`, `shift-right`),
+`list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
@@ -3812,6 +3844,19 @@ keep the built-in.
 - `+` and `*` also take a list of numbers in place of a number, and add or multiply its elements.
 - Division by zero, with `/` or `%`, is an `ArithmeticError`.
 - An int result that does not fit in 64 bits is not specified.
+
+#### Bits
+
+| Call | Result |
+|---|---|
+| `(bit-and x y…)`, `(bit-or x y…)`, `(bit-xor x y…)` | the ints combined bit by bit, from the left |
+| `(bit-not x)` | every bit of `x` flipped: `(bit-not 0)` is -1 |
+| `(shift-left x n)` | `x` shifted `n` bits up, the bits past 64 dropped |
+| `(shift-right x n)` | `x` shifted `n` bits down, the sign kept: `x` divided by 2^`n`, rounded down |
+
+- Ints are 64-bit two's complement. An argument that is not an int is a `TypeError`; `bit-and`,
+  `bit-or` and `bit-xor` take at least two.
+- `n` is 0 to 63; another is a `ValueError`.
 
 #### Comparison
 
@@ -4057,6 +4102,12 @@ The built-in classes:
 - `(print x…)` writes one line to the host's standard output: the arguments' printed forms
   (§11.1), separated by spaces. A string prints quoted. It gives nil. Lines printed by several
   programs at once never interleave.
+- When standard output is a terminal, each control character in the line is written as `\xNN`:
+  the C0 controls but tab and newline (and a carriage return before a newline), DEL, the C1
+  controls, and bytes that are not UTF-8. So a document's text cannot drive the user's terminal
+  (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
+- While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
+  instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";
@@ -4089,7 +4140,7 @@ Indices and lengths count code points.
 | `string.split` | s [delim] | a list of the parts between each `delim` (a space by default); `""` splits into code points |
 | `string.join` | list sep | the list's strings joined by `sep`; an element that is not a string is an error |
 | `string.replace` | s from to | every `from` replaced by `to`; an empty `from` gives `s` |
-| `string.encode` | s ["utf-8"] | `s` as bytes; any other encoding is an error |
+| `string.encode` | s [encoding [`{errors}`]] | `s` as bytes: its UTF-8, or a byte a code point in a code page (below) |
 
 #### `bytes`
 
@@ -4099,7 +4150,21 @@ Indices and lengths count code points.
 | `bytes.byte-at` | b i | octet `i`, an int 0 to 255; out of range is an error |
 | `bytes.slice` | b start [len] | `len` octets from `start`, or to the end; past the end empty |
 | `bytes.concat` | b… | the arguments joined |
-| `bytes.decode` | b ["utf-8"] | a string; bytes that are not valid UTF-8, or another encoding, are an error |
+| `bytes.decode` | b [encoding] | a string: in UTF-8 (the default), bytes that are not valid UTF-8 are an error; in a code page every byte decodes |
+| `bytes.from-list` | list | bytes, one for each element, an int 0 to 255 |
+| `bytes.to-list` | b | a list of its octets, each an int 0 to 255 |
+
+- **Encodings** (`string.encode`, `bytes.decode`): `utf-8` (`utf8`, the default), and the
+  single-byte code pages `latin-1` (`latin1`, `iso-8859-1`), `cp1250` (`windows-1250`), `cp1251`
+  (`windows-1251`) and `cp1252` (`windows-1252`), the case ignored. Any other is a `ValueError`.
+- In a code page each byte is one code point. `bytes.decode` never fails there: a byte the page
+  leaves undefined (cp1252's 0x81, 0x8D, 0x8F, 0x90 and 0x9D) decodes to the C1 control of the
+  same value (U+0081 …), as the WHATWG Encoding Standard has it, so any bytes decode and encode
+  back to themselves. `string.encode` writes one byte a code point, and a code point the page has no byte for is a `ValueError`, or
+  `?` with the options `{"errors" "replace"}` (`errors` is `strict`, the default, or `replace`).
+- In `latin-1` each byte is the code point of the same value, so any bytes go to text and back.
+- `bytes.from-list`: an element that is not an int is a `TypeError`, and one outside 0 to 255 a
+  `ValueError`.
 
 #### `math`
 
@@ -4307,7 +4372,8 @@ Each reads and writes one node with no other write between: not another program,
 - A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
   with a leading `/` is the application's (a declared global); any other is private to the
   program's scope, unless a mount granted it. An undeclared channel under a `channels:` policy
-  fails (§8.1).
+  fails (§8.1). A `msg-send` on a channel a mount granted read-only fails with a
+  `PermissionError`, and nothing is sent (§7.3).
 - A receiver gets `{status path content_type payload}`. The payload is the value sent: a string
   stays a string and bytes stay bytes. The content type defaults to `text/plain` for a string and
   `application/octet-stream` for bytes.
@@ -4927,7 +4993,7 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `relay-open` | url [`{call call_keys call_issuer token room name}`] | the link's handle, at once; the link dials in the background |
+| `relay-open` | url [`{call call_keys call_issuer token room name calls subscribe}`] | the link's handle, at once; the link dials in the background |
 | `relay-close` | handle | `#t` when it named a link of the calling scope not closed yet, which it closes; else `#f` |
 | `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
 | `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
@@ -4958,6 +5024,18 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
   gave one (`expired`, `full` or `refused`), and it never dials again: another needs a new token.
 - **A room token's link** dials again when it is lost or a dial fails: 1 s later, then twice as
   long each time, at most 30 s.
+- **A link that serves its opener** (`calls`, `subscribe`; libcvc 4.0.22). A room's link opened
+  with `calls` `#t`, or with `subscribe`, serves the scope that opened it, as a mounted
+  application's `relay:` block (§8.6) serves it: while it is open, that scope's `room-call`
+  and `room-run` go through it, answering `unavailable` until it is joined, and the scope's
+  `relay.status` is its. `subscribe` names published namespaces, a name or a list, each linked
+  read-only at the same name under the scope. Each is letters, digits and `_`, not starting with
+  a digit, and not `relay`, `relays`, `calls` or `conf`, or `relay-open` raises a `ValueError`;
+  a `subscribe` that is not text or a list of text, or a `calls` that is not a boolean, is a
+  `TypeError`. `subscribe` implies `calls`. Either one with `call`, or in a program whose scope
+  is the app's root, is a `ValueError`, as is either one while another of the scope's links
+  serves it. Closed, the link serves the scope no longer: its calls go through its `relay:`
+  block again, or through none. The namespaces it linked stay, with what they last held.
 - **A link is its opener's.** Only programs of the scope that opened it can use its handle: here,
   in the room and chat verbs, and in a media verb's `link` (*Media and GL streams*). Every link
   closes as the document loads again, and a mounted application's links close as it closes.
@@ -5415,11 +5493,8 @@ list. A call behind a `(has? …)` guard is still scanned, so a document lists t
 
 ## 12. Where libcvc 4.0.21 differs
 
-A difference found is listed here, as a defect in libcvc to be fixed in the code, until it is
-fixed.
-
-- The exception a byte stream verb raises for how a stream ended (§11.7, *Byte streams*) has the
-  verb's name as its `origin`, not one of the values §11.3 lists (`room_streams.cpp`).
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 

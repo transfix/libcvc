@@ -51,6 +51,7 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--click",
                                        "--timeout",
                                        "--action-time",
+                                       "--max-steps",
                                        "--log",
                                        "--coverage",
                                        "--oidc-issuer",
@@ -179,6 +180,14 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.action_time = t;
+  } else if (a == "--max-steps") {
+    std::int64_t n = 0;
+    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+    if (value.empty() || ec != std::errc() || end != value.data() + value.size() || n < 0) {
+      o.error = "--max-steps needs a whole number of steps, 0 or more, not '" + value + "'";
+      return false;
+    }
+    o.max_steps = n;
   } else if (a == "--prefix") {
     o.prefix = value;
   } else if (a == "--component-path") {
@@ -402,6 +411,8 @@ std::string host_flags_help() {
          "  --timeout S            test: fail a document still running after S seconds\n"
          "  --action-time S        test: how long one program may run (default: the --timeout;\n"
          "                         0.1 is a running app's, 0 no limit)\n"
+         "  --max-steps N          test: how many steps one program may take (default 5000,\n"
+         "                         a running app's; 0 no cap; a test's max_steps: wins)\n"
          "  --coverage DIR         write the run's document coverage (ari-coverage/1 shards)\n"
          "                         into DIR, as CVC_ARI_COVERAGE=DIR does\n"
          "  --ansi                 snapshot: keep colour escapes\n"

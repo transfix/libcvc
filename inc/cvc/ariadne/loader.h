@@ -43,6 +43,7 @@
 #include <cvc/ariadne/grants.h>
 #include <cvc/ariadne/keys.h>
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/test_spec.h> // TestSpec: a tests: case
 #include <cvc/ariadne/value.h>
 #include <cvc/ariadne/widget.h>
 #include <functional>
@@ -205,10 +206,10 @@ struct LoadResult {
   std::string on_key_script;
   std::string on_pointer_script;
   std::string on_signal_script;
-  // The `tests:` block (docs/ARIADNE.md "Testing a document"): name -> program, in document
-  // order. Only `ari test` runs them, one at a time on the action lane, after init: and the first
-  // frame; every other host ignores them.
-  std::vector<std::pair<std::string, std::string>> tests;
+  // The `tests:` block (docs/ARIADNE.md "Testing a document"): each case's name, program and step
+  // cap, in document order. Only `ari test` runs them, one at a time on the action lane, after
+  // init: and the first frame; every other host ignores them.
+  std::vector<TestSpec> tests;
   // The document's functions (docs/ARIADNE.md §6.6): the ones its imports declare, then its own
   // `functions:` block's (defun ...) forms, a later one of the same name replacing an earlier one.
   // root.functions holds the same as a FunctionScope; a mount's are on its wrapper widget.
@@ -268,9 +269,14 @@ LoadResult load_file(cvc::app &app, const std::string &path);
 
 // docs/ARIADNE.md §13: whether `app` runs documents' tests. DocumentTest (ari test, arigl test)
 // turns it on before it loads a document; a C++ test that loads one to run its tests may too.
-// Only then does a load check what the tests: block's programs call (AppRuntime::load's free-head
-// check): every other host skips the block, so a warning about a program it never runs would be
-// noise (a relay's rules, whose tests run in a client: ACV-9). Off by default.
+// Only then:
+//  - does a load check what the tests: block's programs call (AppRuntime::load's free-head
+//    check): every other host skips the block, so a warning about a program it never runs would
+//    be noise (a relay's rules, whose tests run in a client: ACV-9);
+//  - does an import: take a test-only library (its meta: says test_only: true, as
+//    cvc://testing/stubs.ari does; "Stubbing host verbs"). Anywhere else that import is skipped
+//    with a warning, so a stub never stands in for a real host verb in a running app.
+// Off by default.
 void set_test_run(cvc::app &app, bool on);
 bool test_run(cvc::app &app);
 
@@ -325,7 +331,7 @@ struct MountResult {
   std::vector<std::string> sources;
   std::map<std::string, std::int64_t> source_stamps;
   // Its `tests:` block, as LoadResult::tests: `ari test --mounted` runs them in its scope.
-  std::vector<std::pair<std::string, std::string>> tests;
+  std::vector<TestSpec> tests;
   // ARIADNE_SHELL.md 4.12 (SH13) a document a link names. `pending`: it is being fetched (not ok,
   // no error): the Runtime shows the entry as fetching and asks again at the next frame.
   bool pending = false;
