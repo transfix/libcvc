@@ -9052,7 +9052,10 @@ processes.max    the most such processes at once (16); past it, a document is re
   application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
   application's memory cap beyond what it used as it started; past that it stops, *killed: out of
   memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
-  Linux. Elsewhere no platform confines the process yet, so every entry with a process of its own
+  Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
+  each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
+  the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
+  its N MiB)*. Elsewhere no platform confines the process yet, so every entry with a process of its own
   says so: from its first process, from each one it gets when opened again,
   and, for one moved out, from its move. `own` stays off by default until then.
 
