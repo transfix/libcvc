@@ -106,8 +106,9 @@ public:
   static void setUiFontPath(cvc::app &app, const std::string &ttfPath);
 
   // Whether the overlay draws with FreeType and merges the fallback fonts (default on). Off:
-  // ImGui's own stb_truetype and the UI font alone, as before colour emoji, which a golden-image
-  // test that pins its pixels wants. Call it before constructing an overlay.
+  // ImGui's own stb_truetype and the UI font alone (with its own faces, uiFontFace, which are not
+  // fallbacks), as before colour emoji, which a golden-image test that pins its pixels wants. Call
+  // it before constructing an overlay.
   static void setUiFontFallbacks(cvc::app &app, bool on);
 
   // Load `app`'s UI font and its fallbacks into `io.Fonts`, as an overlay does when it builds its
