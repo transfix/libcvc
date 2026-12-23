@@ -36,13 +36,17 @@
 //     work, or restricts itself with a Landlock ruleset that grants no file access; then
 //     no_new_privs, RLIMIT_NOFILE 16, RLIMIT_CORE and RLIMIT_FSIZE 0, and a seccomp filter
 //     (src/ari-sandbox/confine.cpp);
-//   - at its Hello the shell checks them from outside (check) and sets its RLIMIT_DATA.
+//   - at its Hello the shell checks them from outside (check) and sets its RLIMIT_DATA;
+//   - SH17e-3: where the user's systemd makes the launcher a delegated scope (CgroupScope), it
+//     runs in a cgroup of its own there, entered before its execve, whose memory.max is then its
+//     memory limit in place of RLIMIT_DATA.
 // Elsewhere nothing yet: platform_confines() is false.
 #ifndef CVC_ARIADNE_SANDBOX_CONFINE_H
 #define CVC_ARIADNE_SANDBOX_CONFINE_H
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -122,6 +126,66 @@ std::uint64_t data_bytes(pid_t pid);
 // process's seccomp filter refuses it setrlimit and prlimit, so it cannot raise the soft limit,
 // which Allow more raises at run time (4.8).
 bool set_data_limit(pid_t pid, std::uint64_t bytes, std::string &why);
+
+// SH17e-3 (4.7, 4.8) the launcher's delegated cgroup. Where cgroup v2 is mounted and the user's
+// systemd makes one, a launcher gets a transient scope of its own (systemd-run --user --scope with
+// Delegate=yes). A process that only holds the scope founds it (sleep, killed with the launcher's
+// thread) and moves to its child cgroup `hold`: cgroup v2 lets no process sit beside child cgroups
+// with controllers, so no process stays in the scope itself, the shell's least of all. Each
+// confined process gets a child cgroup of the scope, which it enters before its execve, so that
+// its namespace's init's child is born there too.
+struct CgroupLimits {
+  std::uint64_t tasks = 1024; // pids.max: its threads (a filtered process starts no process)
+  double cpus = 0.0;          // cpu.max, in CPUs; 0 for none
+};
+
+class CgroupScope {
+public:
+  CgroupScope() = default;
+  // Kills its holder: the scope empties, and its systemd removes it with what is left in it.
+  ~CgroupScope();
+  CgroupScope(const CgroupScope &) = delete;
+  CgroupScope &operator=(const CgroupScope &) = delete;
+
+  // Makes the scope, the first time it is asked (on the launcher's thread: the holder dies with
+  // the thread that started it); later calls answer as the first did. False, with why, where this
+  // host makes none: no cgroup v2, no systemd-run, no user manager or bus, or a scope with no
+  // memory controller.
+  bool open(std::string &why);
+  // A child cgroup of the scope for one process, named from `prefix`, with memory.swap.max 0,
+  // memory.oom.group 1 (the kernel kills all of it at its memory.max), and `limits`; its memory.max
+  // stays "max" until set_cgroup_memory. Its directory, or empty, with why.
+  std::string make(const std::string &prefix, const CgroupLimits &limits, std::string &why);
+  // Moves `pid` into `cgroup`, one this scope made: directly where the shell may, else by asking
+  // the user's systemd (AttachProcessesToUnit), which asks PID 1 where it must. Moving a process
+  // needs write access to the cgroup both sit under, which an ssh session's or a service's cgroup
+  // and the user's manager do not share.
+  bool enter(const std::string &cgroup, pid_t pid, std::string &why);
+
+private:
+  bool open_now(std::string &why);
+  void stop();
+  bool tried_ = false, ok_ = false;
+  bool pids_ = false, cpu_ = false; // the controllers its children have, past memory
+  std::string why_, unit_, path_, busctl_;
+  std::vector<std::string> env_; // the helpers' environment (helper_env)
+  pid_t holder_ = -1;
+  std::uint64_t made_ = 0;
+};
+
+// Its memory.max: `bytes`, or none ("max") for 0. Raised or lowered in place.
+bool set_cgroup_memory(const std::string &cgroup, std::uint64_t bytes, std::string &why);
+// Its memory.current: what is charged to it (its processes' memory, the page cache they read in
+// included), bytes; 0 when it cannot be read. Its base, taken at its Hello.
+std::uint64_t cgroup_memory(const std::string &cgroup);
+// Whether the kernel killed a process of it for want of memory (memory.events: oom_kill, and
+// oom_group_kill where the kernel counts it), and whether that was at its memory.max (oom) rather
+// than the machine's running out.
+bool cgroup_oom_killed(const std::string &cgroup, bool *at_its_limit = nullptr);
+// Whether `pid` is in `cgroup` now (/proc/<pid>/cgroup).
+bool in_cgroup(pid_t pid, const std::string &cgroup);
+// Removes it, once its processes are gone (a cgroup left behind goes with the scope).
+void remove_cgroup(const std::string &cgroup);
 #endif
 
 } // namespace cvc::ariadne::sandbox_confine

@@ -316,9 +316,14 @@
         "tests": {
           "anyOf": [
             {"type": "null"},
-            {"type": "object", "patternProperties": {"^.*$": {"type": "string", "minLength": 1}}}
+            {"type": "object", "patternProperties": {"^.*$": {"anyOf": [
+              {"type": "string", "minLength": 1},
+              {"type": "object", "required": ["run"], "additionalProperties": false,
+               "properties": {"run": {"type": "string", "minLength": 1},
+                              "max_steps": {"type": "integer", "minimum": 0}}}
+            ]}}}
           ],
-          "description": "name: program; ari test runs each."
+          "description": "name: program, or name: {run: program, max_steps: N}; ari test runs each."
         },
         "needs": {
           "$ref": "#/$defs/strings",

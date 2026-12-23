@@ -5,6 +5,7 @@
 #include <cvc/core/text.h>
 #include <gtest/gtest.h>
 #include <string>
+#include <vector>
 
 using namespace cvc;
 
@@ -135,4 +136,109 @@ TEST(CvcText, PadToWidth) {
   EXPECT_EQ(text::pad_to_width("hello", 3), "hello"); // already wider
   // Padding accounts for display width, not bytes: kCafe is 5 bytes / 4 columns.
   EXPECT_EQ(text::display_width(text::pad_to_width(kCafe, 6)), 6u);
+}
+
+// ---- grapheme clusters (UAX #29) and their widths (docs/roadmap/ARIADNE_CANVAS.md 13.3, CV9) ----
+
+namespace {
+const std::string kAcute = "\xCC\x81";                                        // U+0301
+const std::string kZwj = "\xE2\x80\x8D";                                      // U+200D
+const std::string kMan = "\xF0\x9F\x91\xA8", kWoman = "\xF0\x9F\x91\xA9";     // U+1F468, U+1F469
+const std::string kGirl = "\xF0\x9F\x91\xA7";                                 // U+1F467
+const std::string kFamily = kMan + kZwj + kWoman + kZwj + kGirl;              // one emoji
+const std::string kUs = "\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8";                   // a flag: U, S
+const std::string kRiF = "\xF0\x9F\x87\xAB", kRiR = "\xF0\x9F\x87\xB7";       // F, R
+const std::string kThumb = "\xF0\x9F\x91\x8D", kTone = "\xF0\x9F\x8F\xBD";    // U+1F44D, U+1F3FD
+const std::string kHeart = "\xE2\x9D\xA4";                                    // U+2764
+const std::string kVs16 = "\xEF\xB8\x8F", kVs15 = "\xEF\xB8\x8E";             // U+FE0F, U+FE0E
+const std::string kKsha = "\xE0\xA4\x95\xE0\xA5\x8D\xE0\xA4\xB7\xE0\xA4\xBF"; // ka virama ssa i
+const std::string kJamo = "\xE1\x84\x80\xE1\x85\xA1\xE1\x86\xA8";             // L V T: one syllable
+const std::string kZwsp = "\xE2\x80\x8B";                                     // U+200B
+const std::string kPrepend = "\xD8\x80";                                      // U+0600
+const std::string kBad = "\xFF", kReplacement = "\xEF\xBF\xBD";               // U+FFFD
+
+// `s` split into its clusters.
+std::vector<std::string> clusters(const std::string &s) {
+  std::vector<std::string> out;
+  for (std::size_t a = 0; a < s.size();) {
+    const std::size_t b = text::next_grapheme(s, a);
+    EXPECT_GT(b, a);
+    out.push_back(s.substr(a, b - a));
+    a = b;
+  }
+  return out;
+}
+} // namespace
+
+TEST(CvcText, GraphemeClustersAreWhatAReaderCallsACharacter) {
+  // Each split as Perl's \X splits it (Unicode 17).
+  using V = std::vector<std::string>;
+  EXPECT_EQ(clusters("e" + kAcute + "x"), (V{"e" + kAcute, "x"}));
+  EXPECT_EQ(clusters("a\r\nb"), (V{"a", "\r\n", "b"}));          // GB3
+  EXPECT_EQ(clusters(kFamily), (V{kFamily}));                    // GB11
+  EXPECT_EQ(clusters(kUs + kRiF + kRiR), (V{kUs, kRiF + kRiR})); // GB12, GB13: pairs
+  EXPECT_EQ(clusters(kUs + kRiF), (V{kUs, kRiF}));               // an odd one alone
+  EXPECT_EQ(clusters(kThumb + kTone), (V{kThumb + kTone}));      // a skin tone extends
+  EXPECT_EQ(clusters(kJamo), (V{kJamo}));                        // GB6, GB8
+  EXPECT_EQ(clusters("\xEA\xB0\x80\xE1\x86\xA8"), (V{"\xEA\xB0\x80\xE1\x86\xA8"})); // LV T
+  EXPECT_EQ(clusters(kKsha), (V{kKsha}));                                           // GB9c, GB9a
+  EXPECT_EQ(clusters(kPrepend + "1"), (V{kPrepend + "1"}));                         // GB9b
+  EXPECT_EQ(clusters("1" + kVs16 + "\xE2\x83\xA3"), (V{"1" + kVs16 + "\xE2\x83\xA3"})); // keycap
+  EXPECT_EQ(clusters("a" + kZwsp + "b"), (V{"a", kZwsp, "b"})); // a format char: alone
+  // Malformed bytes are clusters of their own (U+FFFD's), and a loop over them ends.
+  EXPECT_EQ(clusters("\xFF\x80z"), (V{"\xFF", "\x80", "z"}));
+  // Back from the end: the start of the cluster before.
+  const std::string s = kFamily + "x" + kUs;
+  EXPECT_EQ(text::prev_grapheme(s, s.size()), kFamily.size() + 1);
+  EXPECT_EQ(text::prev_grapheme(s, kFamily.size() + 1), kFamily.size());
+  EXPECT_EQ(text::prev_grapheme(s, kFamily.size()), 0u);
+  EXPECT_EQ(text::prev_grapheme(s, 3), 0u); // inside the family: its start
+  EXPECT_EQ(text::prev_grapheme(s, 0), 0u);
+  EXPECT_EQ(text::next_grapheme(s, s.size()), s.size());
+}
+
+TEST(CvcText, AClusterTakesTheCellsATerminalMovesPast) {
+  EXPECT_EQ(text::grapheme_width("e" + kAcute), 1);
+  EXPECT_EQ(text::grapheme_width(kNihongo.substr(0, 3)), 2);
+  EXPECT_EQ(text::grapheme_width(kFamily), 2); // not 6: one emoji
+  EXPECT_EQ(text::grapheme_width(kUs), 2);     // a flag
+  EXPECT_EQ(text::grapheme_width(kRiF), 1);    // a lone regional indicator is a letter
+  EXPECT_EQ(text::grapheme_width(kThumb + kTone), 2);
+  EXPECT_EQ(text::grapheme_width(kTone), 2); // a skin tone alone: its swatch
+  EXPECT_EQ(text::grapheme_width(kHeart), 1);
+  EXPECT_EQ(text::grapheme_width(kHeart + kVs16), 2); // emoji presentation
+  EXPECT_EQ(text::grapheme_width(kHeart + kVs15), 1); // text presentation
+  EXPECT_EQ(text::grapheme_width("1" + kVs16 + "\xE2\x83\xA3"), 2);
+  EXPECT_EQ(text::grapheme_width(kKsha), 3); // ka, ssa and the i's sign: unshaped, as a terminal
+  EXPECT_EQ(text::grapheme_width(kJamo), 2); // the vowel and the final join the initial
+  EXPECT_EQ(text::grapheme_width(kZwsp), 0);
+  EXPECT_EQ(text::grapheme_width("\t"), 0);
+  EXPECT_EQ(text::grapheme_width(""), 0);
+  // The soft hyphen shows; the halfwidth kana sound mark moves the cursor (UAX #29 extends with
+  // it, but a terminal does not).
+  EXPECT_EQ(text::codepoint_width(0x00AD), 1);
+  EXPECT_EQ(text::codepoint_width(0xFF9E), 1);
+  EXPECT_EQ(text::codepoint_width(0x1F3FD), 2); // a skin tone alone is wide
+  // A string's width is its clusters', and a cut never splits one.
+  EXPECT_EQ(text::display_width(kFamily + "a"), 3u);
+  EXPECT_EQ(text::truncate_to_width(kFamily + kFamily, 3), kFamily);
+  EXPECT_EQ(text::truncate_to_width("e" + kAcute + "e" + kAcute, 1), "e" + kAcute);
+}
+
+TEST(CvcText, OnlyAMarkJoinsTheCellBefore) {
+  EXPECT_TRUE(text::joins_previous(kAcute));
+  EXPECT_TRUE(text::joins_previous(kZwj));
+  EXPECT_TRUE(text::joins_previous("\xE0\xA4\xBF")); // a spacing vowel sign (U+093F)
+  EXPECT_FALSE(text::joins_previous(kZwsp));
+  EXPECT_FALSE(text::joins_previous("\xE2\x80\xAE")); // RIGHT-TO-LEFT OVERRIDE: a control
+  EXPECT_FALSE(text::joins_previous("a"));
+  EXPECT_FALSE(text::joins_previous(""));
+}
+
+TEST(CvcText, MalformedBytesBecomeReplacementCharacters) {
+  EXPECT_EQ(text::to_valid_utf8(kCafe), kCafe);
+  EXPECT_EQ(text::to_valid_utf8("a" + kBad + "b"), "a" + kReplacement + "b");
+  EXPECT_EQ(text::to_valid_utf8("\xE6\x97"), "\xEF\xBF\xBD\xEF\xBF\xBD"); // a cut-off sequence
+  EXPECT_EQ(text::to_valid_utf8("\xC0\x80"), "\xEF\xBF\xBD\xEF\xBF\xBD"); // an overlong NUL
+  EXPECT_TRUE(text::is_valid_utf8(text::to_valid_utf8("\xED\xA0\x80 \xF4\x90\x80\x80")));
 }

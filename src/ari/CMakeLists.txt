@@ -308,6 +308,17 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                    "-DEXPECT6=opened: nothing"
                    "-DREJECT1=last words here"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  # CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3) the rich text conformance document, as FTXUI draws
+  # it, compared whole with its golden (CVC_UPDATE_GOLDEN=1 rewrites it), after a click on a link
+  # (tests/rich_text_conformance.ari; tvision's golden is ariadne_ftxui_test's). TERM is pinned:
+  # "dumb" or "linux" would draw "..." for the ellipsis character.
+  add_test(NAME ari_rich_text_conformance
+           COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                   "-DARGS=snapshot@@--width@@64@@--height@@44@@--click@@#mill@@${CMAKE_CURRENT_SOURCE_DIR}/tests/rich_text_conformance.ari"
+                   "-DGOLDEN=${CMAKE_CURRENT_SOURCE_DIR}/tests/rich_text_conformance.ftxui.txt"
+                   "-DREJECT1=OVER" "-DREJECT2=gone"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  set_tests_properties(ari_rich_text_conformance PROPERTIES ENVIRONMENT "TERM=xterm-256color")
   # snapshot --click TEXT (host_cli.h): a link followed, then a button pressed, each where it is
   # drawn, as the mouse does (tests/snapshot_click.ari); a TEXT no frame shows fails the snapshot.
   add_test(NAME ari_snapshot_click
@@ -362,7 +373,8 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   endforeach()
   set_tests_properties(ari_docset ari_url_document ${_ari_doc_tests}
                        ari_stubs_library_mounted ari_stubs_refused
-                       ari_rich_text ari_snapshot_click ari_grants_alone ari_grants_mounted
+                       ari_rich_text ari_rich_text_conformance ari_snapshot_click
+                       ari_grants_alone ari_grants_mounted
                        ari_sandbox_mounted ${_sh19_bars} PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 endif()

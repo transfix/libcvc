@@ -198,6 +198,15 @@ struct SandboxOptions {
   // it without, so that Landlock and seccomp alone confine it (a kernel or AppArmor policy that
   // refuses unprivileged user namespaces; the tests use it to run that path anywhere).
   bool namespaces = true;
+  // SH17e-3 Linux: a confined process runs in a cgroup of its own, under a scope the user's
+  // systemd delegates to its launcher, where it makes one (SandboxProcess::cgroup): its memory
+  // limit is then memory.max, and it has no swap, pids.max and cpu.max. False, or no such scope,
+  // leaves the rlimits alone to hold it (SH17e-2).
+  bool cgroup = true;
+  // Its cpu.max there, in CPUs: 0 for all of the machine's but one (at least one); below 0, none.
+  double cpus = 0.0;
+  // Its pids.max there: its threads (its filter lets it start no process); 0 for none.
+  std::uint64_t tasks = 1024;
   // false: this shell starts no sandbox process, and runs sandboxed documents in its own process,
   // "not isolated" (SH17-Q9). A build without protobuf has it false; a test sets it to see that.
   bool available = sandbox_processes_available();
@@ -271,9 +280,16 @@ public:
   // its private memory at its Hello; 0 for none. Set before its Hello it applies there, before the
   // shell sends anything of the application's; set after, at once. Windows: the job's process
   // memory limit, past which an allocation fails and the launcher kills it, "killed: out of memory
-  // (past its N MiB)". Elsewhere it does nothing yet. memory_limit() is what holds it now.
+  // (past its N MiB)". Linux: its cgroup's memory.max (SH17e-3), past which the kernel kills it
+  // and the shell reads why, its base what its cgroup was charged at its Hello; without a cgroup,
+  // its soft RLIMIT_DATA (SH17e-2), past which an allocation fails. Elsewhere it does nothing yet.
+  // memory_limit() is what holds it now.
   void set_memory_limit(std::uint64_t cap);
   std::uint64_t memory_limit() const;
+  // SH17e-3 Linux: its cgroup's directory under its launcher's delegated scope; empty for none,
+  // and then `why` (when given) says why not: this host makes no scope (no cgroup v2, no user
+  // systemd), SandboxOptions::cgroup is off, or it is not confined.
+  std::string cgroup(std::string *why = nullptr) const;
   // The lines it wrote to stdout and stderr (the last log_lines), and how many past log_rate.
   std::vector<std::string> log() const;
   std::uint64_t log_dropped() const;

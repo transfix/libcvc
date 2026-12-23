@@ -2833,9 +2833,9 @@ covers a post from the host and a send from one of the shell's programs.
    use, with a pivot into an empty tmpfs; Landlock with no file access where they do not; the
    rlimits; the shell's check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock
    domain); the probes, with namespaces and with seccomp and Landlock alone.
-3. **SH17e-3, Linux's delegated cgroup:** a systemd transient scope with `Delegate=yes`, and per
-   process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read from
-   `memory.events`.
+3. **SH17e-3, Linux's delegated cgroup** (below): a systemd transient scope with `Delegate=yes`,
+   and per process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read
+   from `memory.events`.
 4. **SH17e-4, macOS:** `sandbox_init` with a deny-default profile; the footprint watch four times
    a second; the shell's check; 5.1's record of the children's pids, killed at the next start;
    the probes on the macOS leg.
@@ -3064,14 +3064,87 @@ those of SH17e-1, and
 
 **Left for later.**
 
-- The delegated cgroup (SH17e-3): a kill at `memory.max` that counts what the process touches,
-  and `pids.max` and `cpu.max`.
+- The delegated cgroup: SH17e-3, below.
 - A filter that tests the common calls first or as a tree; it is a list of about 200 checks.
 - A process that exits with a code from 129 to 192 of its own is reported as a signal.
 - Only C++ allocations say *out of memory*: a C library's failed `malloc` (FFmpeg, ImageMagick)
   ends the process by its own signal, which the shell reports with no memory hint. SH17e-3's
-  cgroup, whose kill `memory.events` records, covers both.
+  cgroup, whose kill `memory.events` records, covers both where the user's systemd makes it.
 - Thread priorities in the sandbox, should a program's thread class need them there.
+
+**SH17e-3, Linux's delegated cgroup.** `CgroupScope` in `src/cvc/ariadne/sandbox_confine.{h,cpp}`,
+used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
+
+- **The scope.** At its first confined start a launcher asks the user's systemd for a transient
+  scope: `systemd-run --user --scope --collect -p Delegate=yes
+  --unit=ari-sandbox-<pid>-<random>.scope -- sleep infinity`. It does so from its own thread, so
+  the process that holds the scope (systemd-run, then `sleep`) dies with that thread
+  (`PR_SET_PDEATHSIG`). The launcher also kills it as it goes; the scope empties, and systemd
+  removes it with whatever is left under it.
+  - The holder moves to the scope's child cgroup `hold`. The shell then enables `memory`, and
+    `pids` and `cpu` where the scope has them, in the scope's `cgroup.subtree_control`. cgroup v2
+    lets no process sit beside child cgroups that have controllers, and the shell itself never
+    enters the scope.
+  - A shell started outside a login session (cron, a CI runner) has no `XDG_RUNTIME_DIR`. Where
+    the user's systemd runs anyway (the user lingers), the shell names `/run/user/<uid>` to
+    systemd-run.
+- **Its cgroup.** Each confined process gets a child cgroup of the scope, `p<slot>-<n>`, with:
+  - `memory.swap.max` 0;
+  - `memory.oom.group` 1, so the kernel kills its namespace's init with its child;
+  - `pids.max` from `SandboxOptions::tasks`, 1024 by default;
+  - `cpu.max` from `SandboxOptions::cpus`, by default all of the machine's CPUs but one; on a
+    one-CPU machine, the whole CPU.
+- **The chosen values** (coordinator, 2026-12-19; Joe can say no). 4.7 names the limits but no
+  values.
+  - 1024 tasks. Its filter lets the process start no process, so every task in its cgroup is its
+    namespace's init, the process, or one of its threads. The limit is meant to sit far above what
+    a program's threads reach in use. A program that makes threads without end stops there, long
+    before the user's limit or the kernel's (`threads-max`), which would stop the shell and the
+    user's other processes too.
+  - All CPUs but one. A busy application cannot take all of the machine's time: one CPU's worth is
+    always left for the shell's frame and the rest of the desktop, the OS cap 4.8 puts behind the
+    budget. Each process has its own cap, so two busy applications together can still fill the
+    machine; the cap holds back one runaway, not all of them. A one-CPU machine has no CPU to
+    leave, so the cap is the whole CPU, in effect none, and the scheduler's fairness between the
+    shell and the process is all that is left.
+- **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
+  pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
+  - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
+    the scope share none the user may write (an ssh session's, a system service's), the user's
+    systemd moves it (`AttachProcessesToUnit`, through `busctl --user`), and asks PID 1 to where
+    it must.
+  - The shell's check at `Hello` adds that the process is in its cgroup.
+  - The cgroup is removed when the process is reaped.
+- **Memory.** In its cgroup, `set_memory_limit(cap)` sets `memory.max` to the cap plus what the
+  cgroup was charged at its `Hello` (`memory.current`), and *Allow more* raises it in place.
+  `RLIMIT_DATA` is left alone.
+  - `memory.max` counts what the process touches, not what it reserves: a thread's stack
+    reservation no longer counts, as it did in `VmData`. It covers a C library's allocations as
+    well as C++'s.
+  - Past it the kernel reclaims what it can, then kills the cgroup. `memory.events` counts the
+    kill, and the shell reports *killed: out of memory (past its N MiB)*, Windows's words.
+- **Without a scope** the process runs as in SH17e-2, with `RLIMIT_DATA` holding it, and
+  `SandboxProcess::cgroup(&why)` says why. That happens with no cgroup v2 at `/sys/fs/cgroup`, no
+  `systemd-run`, no user manager or bus, a scope without the memory controller, or a process that
+  could not be moved. `SandboxOptions::cgroup` off does the same on purpose.
+
+**Tests** (`ariadne_sandbox_confine_test`):
+
+- `ItRunsInACgroupOfItsOwn`: the running process is in its cgroup and the shell is outside the
+  scope. It has no swap, `pids.max` 1024 and a `cpu.max`. Its `memory.max` is `max` until a cap,
+  then the cap plus its base, and *Allow more* raises it. The cgroup is gone once the process is.
+  On a host that makes no scope the test skips and says why.
+- `AProcessWithoutACgroupSaysWhy`: an unconfined process, one with `cgroup` off, and every
+  process on Windows.
+- `MemoryPastItsCapStopsItOutOfMemory` in a cgroup: *killed: out of memory (past its*.
+- CI: package-linux lets the runner's user linger, so the user's systemd runs and the scope can
+  be made; the step says whether it can.
+
+**Left for later.**
+
+- `cpu.max` and `pids.max` changed at run time (*Permissions...*), and the CPU cap on Windows
+  (the job's rate control).
+- A host with cgroup v1 or the hybrid hierarchy keeps the rlimits.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
