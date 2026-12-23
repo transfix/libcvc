@@ -7318,19 +7318,33 @@ How each host does it:
   NSPasteboard, or an X11 selection. Ctrl+X, Ctrl+C, Ctrl+V and Ctrl+A work in a field as they
   always did (Cmd on a Mac), and Ctrl+C and Ctrl+A on a text selected in place. The menu edits
   through the field's own callback, so ImGui's undo (Ctrl+Z) takes back a Cut or a Paste.
-- **The arigl-web page**: the browser's own menu stays off the canvas.
-  - Copy is `navigator.clipboard.writeText`, from the menu and from Ctrl+C on a field or on a text
-    selected in place.
+- **The arigl-web page**: the browser's own menu stays off the canvas, except over a field.
+  - A right-click of the mouse on a field opens the browser's own menu: Cut, Copy, Paste, Select
+    all, and whatever else the browser offers there. Its Paste is the browser's paste, which asks
+    nothing: in Firefox and Safari there is no second Paste button to click (below). On the right
+    press the page puts a transparent editor of its own under the pointer, a textarea (a password
+    input for a `password:` field) holding the field's text and selection, and the browser opens
+    its menu over that. Whatever the menu changes there (Cut, Paste, Select all, Delete, an undo)
+    the field takes, text and selection, and Enter or leaving the field writes it to state as a
+    typed edit does. Copy copies the editor's selection. A Paste drops line breaks in a one-line
+    field, as below.
+  - The editor goes after the menu's item, at the next press, or at the next key that is not its
+    own. Ctrl+C, X, V and A (Cmd on a Mac) while it has the focus, the menu closed with Escape,
+    are its own and do as the menu's items do. The field's own menu (below) is still there from
+    the keys (Shift+F10, the Menu key) and a long press on a touch screen.
+  - Copy is `navigator.clipboard.writeText`, from our menu and from Ctrl+C on a field or on a
+    text selected in place.
   - Ctrl+V is the browser's own paste: its `paste` event carries the text, which the field takes.
     SDL cancels the keydown of every Ctrl chord, and a cancelled Ctrl+V pastes nothing, so the
     page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
-  - Paste is `navigator.clipboard.readText()`, which answers later; the text goes into the field
-    when it does. Chrome asks the user once for the permission. Firefox and Safari show their own
-    Paste button by the pointer each time, which the user clicks: for a text copied from another
-    page or program, no page can skip that button (Firefox's `document.execCommand("paste")`
-    shows it too). While the browser asks, a note under the field says "Click the browser's Paste
-    button to paste (or press Ctrl+V)". A read that has not answered in a minute is given up, and
-    its answer, should it come later, pastes nothing.
+  - Our menu's Paste (from the keys or a long press) is `navigator.clipboard.readText()`, which
+    answers later; the text goes into the field when it does. Chrome asks the user once for the
+    permission. Firefox and Safari show their own Paste button by the pointer each time, which the
+    user clicks: for a text copied from another page or program, no page can skip that button
+    (Firefox's `document.execCommand("paste")` shows it too), which is why a right-click on a
+    field opens the browser's menu instead. While the browser asks, a note under the field says
+    "Click the browser's Paste button to paste (or press Ctrl+V)". A read that has not answered in
+    a minute is given up, and its answer, should it come later, pastes nothing.
   - Safari allows these calls only inside the click itself, and ImGui sees a click a frame after
     the browser does. So the page makes the call in the pointer release over the menu item
     (`cvc::gl::clipboard::arm`).
@@ -7375,10 +7389,16 @@ The tests:
   `APasteWithNoTerminalToAskSaysHowToPaste`.
 - `ariadne_term_graphics_test`'s `Osc52ReadsAndItsAnswer`.
 - `ariadne_runtime_test`'s `ANotificationsEntryCopiesItsWholeMessage`.
+- `cvcgl_imgui_context_menu` also stands in for a browser's page: the field under the mouse it is
+  told of, a right press its editor took (no menu of ours), and what the browser's menu did there,
+  which the field takes.
 - In a browser: `src/arigl/web/test/arigl_web_clipboard.mjs` runs arigl-web in headless Chrome,
-  grants it the clipboard, and right-clicks through the page's own input. It covers Copy, Paste,
-  Cut, and a refused read followed by Ctrl+V. On ari.html it uses Shift+F10 and Paste through the
-  OSC 52 read. `arigl_web_mac_keys.mjs` tells Chrome it runs on a Mac and checks Cmd+Z and Cmd+V
+  grants it the clipboard, and right-clicks through the page's own input. On a field it checks the
+  editor under the pointer, its text, selection and focus, then the browser's Paste, Cut, Select
+  all and Copy there (Ctrl+V, X, A and C with their editing commands, which the menu's items run;
+  a headless Chrome shows no menu). It covers our menu's Copy, and from Shift+F10 its Paste, Cut,
+  and a refused read followed by Ctrl+V. On ari.html it uses Shift+F10 and Paste through the OSC
+  52 read. `arigl_web_mac_keys.mjs` tells Chrome it runs on a Mac and checks Cmd+Z and Cmd+V
   there, and Ctrl again under `?mackeys=0`.
 - `cvcgl_imgui_overlay_keys`: ImGuiOverlay's keys from VTK's window with ImGui's Mac behaviours
   on and off, a Mac's missing key-up under Cmd included.
