@@ -2103,6 +2103,8 @@ scene:
   - The package is fetched as a `data:` entry's is (§5.17): from the registry, its size and
     sha256 checked, its archive cached by that hash. The file is written once under the data
     cache, by that hash, for the renderer to open. Its other files come from the same fetch.
+  - A `contour_lab`'s contour file reads the files its format reads with it (a Reconstruct
+    series' section files, a Tiling configuration's slices) from the same package.
   - A rung waits for its packages: the rung it is replacing draws until they are in, and no frame
     waits for a fetch. A package that fails (the registry has no such build, a bad sum) stays failed
     for the run, fetched once, not every frame. Its rung is not drawn, with one warning. The ladder
@@ -6613,6 +6615,13 @@ made for:
   as its longest line, up to the edge of the view. `size: N` (px; a terminal's 8 px a column) is the widest it wraps
   at. `wrap: false` breaks only at `\n`. `max_lines: N` keeps N lines and ends the last in `…`
   (`...` without that glyph), its last words cut back to make room.
+- **Characters.** A paragraph is measured and cut by grapheme cluster (UAX #29), what a reader
+  takes for one character: an e and its combining accent, a flag's two letters, emoji joined by
+  ZWJ or given a skin tone are each cut whole, never split between lines or before an ellipsis. A
+  cluster whose characters are in two runs belongs to the first, so it is drawn in that run's
+  style. A malformed UTF-8 byte is drawn as U+FFFD. `\r\n` ends a line once, and a lone `\r` ends
+  one too. Scripts that need shaping or reordering (Arabic, Hebrew in a line of Latin, the Indic
+  scripts) are drawn unshaped, in logical order.
 - **`label`.** The text's own text, when it isn't empty, comes first, as `Label: ` before the runs
   (as a bound text's does). `color:` tints the runs that aren't links.
 - **`emoji:`** works as on a plain text (§5.11): a `:name:` in a run is that picture, one line
@@ -6630,7 +6639,11 @@ made for:
   links); while it has focus it is inverted and its tooltip (or `href`) is on the tooltip line
   (tvision's status line), and Enter or Space activates it. A left click on any of its cells
   activates it, on each line a wrapped link takes. A terminal draws no picture in a line: a
-  picture's `:name:` stays text, as for a plain text.
+  picture's `:name:` stays text, as for a plain text. A cell holds one cluster: an East Asian wide
+  character or an emoji sequence takes two cells, an accent sits in its letter's cell, and a control
+  or format character (a bidi override, a zero-width space) takes none and is not drawn. The
+  widths are Unicode's (`cvc::text`, generated from Unicode 17 by
+  `tools/unicode/gen_text_tables.pl`), and the same in both terminal backends.
 - `(has? "text.runs")` holds where a backend does this (ImGui, FTXUI, tvision). Another backend
   shows the runs' text on one line, and its links do nothing. A document for older hosts gates
   its runs with `(has? "text.runs")` or `requires: [{name: text.runs, optional: true}]` and draws
@@ -6641,6 +6654,10 @@ made for:
   that run, `ariadne_ftxui_test`'s `RichText*` drive links by mouse and keyboard in both terminal
   backends' paths, `cvcgl_imgui_rich_text` taps, drags and tabs through ImGui's own input, and
   `ari_rich_text` checks `ari snapshot`'s lines of `src/ari/tests/rich_text.ari`.
+  `src/ari/tests/rich_text_conformance.ari` is what every backend is held to, each with a golden:
+  `ari_rich_text_conformance` compares FTXUI's `ari snapshot` of it whole, and
+  `AriadneTvision.RichTextConformance` the tvision window's cells and their styles; `fuzz_rich_text`
+  lays out runs from a fuzzer's bytes at random widths.
 
 ### 5.21 Labels: `label:` and `entity_labels:`
 
@@ -7303,19 +7320,33 @@ How each host does it:
   NSPasteboard, or an X11 selection. Ctrl+X, Ctrl+C, Ctrl+V and Ctrl+A work in a field as they
   always did (Cmd on a Mac), and Ctrl+C and Ctrl+A on a text selected in place. The menu edits
   through the field's own callback, so ImGui's undo (Ctrl+Z) takes back a Cut or a Paste.
-- **The arigl-web page**: the browser's own menu stays off the canvas.
-  - Copy is `navigator.clipboard.writeText`, from the menu and from Ctrl+C on a field or on a text
-    selected in place.
+- **The arigl-web page**: the browser's own menu stays off the canvas, except over a field.
+  - A right-click of the mouse on a field opens the browser's own menu: Cut, Copy, Paste, Select
+    all, and whatever else the browser offers there. Its Paste is the browser's paste, which asks
+    nothing: in Firefox and Safari there is no second Paste button to click (below). On the right
+    press the page puts a transparent editor of its own under the pointer, a textarea (a password
+    input for a `password:` field) holding the field's text and selection, and the browser opens
+    its menu over that. Whatever the menu changes there (Cut, Paste, Select all, Delete, an undo)
+    the field takes, text and selection, and Enter or leaving the field writes it to state as a
+    typed edit does. Copy copies the editor's selection. A Paste drops line breaks in a one-line
+    field, as below.
+  - The editor goes after the menu's item, at the next press, or at the next key that is not its
+    own. Ctrl+C, X, V and A (Cmd on a Mac) while it has the focus, the menu closed with Escape,
+    are its own and do as the menu's items do. The field's own menu (below) is still there from
+    the keys (Shift+F10, the Menu key) and a long press on a touch screen.
+  - Copy is `navigator.clipboard.writeText`, from our menu and from Ctrl+C on a field or on a
+    text selected in place.
   - Ctrl+V is the browser's own paste: its `paste` event carries the text, which the field takes.
     SDL cancels the keydown of every Ctrl chord, and a cancelled Ctrl+V pastes nothing, so the
     page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
-  - Paste is `navigator.clipboard.readText()`, which answers later; the text goes into the field
-    when it does. Chrome asks the user once for the permission. Firefox and Safari show their own
-    Paste button by the pointer each time, which the user clicks: for a text copied from another
-    page or program, no page can skip that button (Firefox's `document.execCommand("paste")`
-    shows it too). While the browser asks, a note under the field says "Click the browser's Paste
-    button to paste (or press Ctrl+V)". A read that has not answered in a minute is given up, and
-    its answer, should it come later, pastes nothing.
+  - Our menu's Paste (from the keys or a long press) is `navigator.clipboard.readText()`, which
+    answers later; the text goes into the field when it does. Chrome asks the user once for the
+    permission. Firefox and Safari show their own Paste button by the pointer each time, which the
+    user clicks: for a text copied from another page or program, no page can skip that button
+    (Firefox's `document.execCommand("paste")` shows it too), which is why a right-click on a
+    field opens the browser's menu instead. While the browser asks, a note under the field says
+    "Click the browser's Paste button to paste (or press Ctrl+V)". A read that has not answered in
+    a minute is given up, and its answer, should it come later, pastes nothing.
   - Safari allows these calls only inside the click itself, and ImGui sees a click a frame after
     the browser does. So the page makes the call in the pointer release over the menu item
     (`cvc::gl::clipboard::arm`).
@@ -7360,10 +7391,16 @@ The tests:
   `APasteWithNoTerminalToAskSaysHowToPaste`.
 - `ariadne_term_graphics_test`'s `Osc52ReadsAndItsAnswer`.
 - `ariadne_runtime_test`'s `ANotificationsEntryCopiesItsWholeMessage`.
+- `cvcgl_imgui_context_menu` also stands in for a browser's page: the field under the mouse it is
+  told of, a right press its editor took (no menu of ours), and what the browser's menu did there,
+  which the field takes.
 - In a browser: `src/arigl/web/test/arigl_web_clipboard.mjs` runs arigl-web in headless Chrome,
-  grants it the clipboard, and right-clicks through the page's own input. It covers Copy, Paste,
-  Cut, and a refused read followed by Ctrl+V. On ari.html it uses Shift+F10 and Paste through the
-  OSC 52 read. `arigl_web_mac_keys.mjs` tells Chrome it runs on a Mac and checks Cmd+Z and Cmd+V
+  grants it the clipboard, and right-clicks through the page's own input. On a field it checks the
+  editor under the pointer, its text, selection and focus, then the browser's Paste, Cut, Select
+  all and Copy there (Ctrl+V, X, A and C with their editing commands, which the menu's items run;
+  a headless Chrome shows no menu). It covers our menu's Copy, and from Shift+F10 its Paste, Cut,
+  and a refused read followed by Ctrl+V. On ari.html it uses Shift+F10 and Paste through the OSC
+  52 read. `arigl_web_mac_keys.mjs` tells Chrome it runs on a Mac and checks Cmd+Z and Cmd+V
   there, and Ctrl again under `?mackeys=0`.
 - `cvcgl_imgui_overlay_keys`: ImGuiOverlay's keys from VTK's window with ImGui's Mac behaviours
   on and off, a Mac's missing key-up under Cmd included.
@@ -8942,7 +8979,9 @@ processes.max    the most such processes at once (16); past it, a document is re
   - Quit ends its spawned children too, with its process.
 - **The files its scene names** (SH17d-6a). The meshes, volumes and textures its `scene:` nodes
   name (`source: { file }`, an SDF's `mesh:`, `material: { texture }`, its assets' meshes) are
-  parsed in its process. The shell fetches each file as before, sends its bytes, and draws what
+  parsed in its process. So is a `contour_lab`'s contour file, even one a program names later,
+  with the files its format reads beside it (a Reconstruct series' section files); the shell tiles
+  what comes back. The shell fetches each file as before, sends its bytes, and draws what
   comes back once it has checked it; what it holds of them counts toward the application's memory.
   A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
   in the shell's process instead: one that cannot be parsed there, or whose result the shell
