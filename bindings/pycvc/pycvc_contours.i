@@ -41,6 +41,7 @@
 %ignore cvc::read_contours;
 %ignore cvc::read_contours_from_memory;
 %ignore cvc::can_read_contours_from_memory;
+%ignore cvc::contour_files_beside;
 %ignore cvc::write_contours;
 %ignore cvc::contour_read_extensions;
 %ignore cvc::contour_write_extensions;

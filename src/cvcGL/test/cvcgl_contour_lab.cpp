@@ -28,6 +28,10 @@
 //     same document at once get the same surfaces under their own keys.
 //   - cooperative mode (CVC_SLICED_THREADING=cooperative, as single-threaded wasm runs): a tile
 //     spans many frames, each frame returns, and its progress rises.
+//   - a node in a process of its own (SceneNode::process): its file and the section files beside
+//     it go to its scope's route with its read params, what came back is drawn and nothing is read
+//     here; a load reads them there again; with no route it says why, naming the node; two apps
+//     keep their routes apart.
 
 #include "streaming_test_util.h"
 
@@ -37,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/scene_geometry.h>
 #include <cvc/core/app.h>
 #include <cvc/core/async_lane.h>
 #include <cvc/geometry/contours.h>
@@ -48,9 +53,11 @@
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/state/state.h>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -103,12 +110,17 @@ struct realized_doc {
   cvc::gl::SceneGraph sg;
   cvc::gl::ariadne::RealizedScene rs;
   std::vector<std::string> warnings;
-  realized_doc(cvc::app &a, const std::string &name, const std::string &text)
+  // `process`: the scope whose process parses its nodes' files, as AppRuntime stamps a mount's
+  // scene when its application runs in one ("": here).
+  realized_doc(cvc::app &a, const std::string &name, const std::string &text,
+               const std::string &process = std::string())
       : app(a), sg(a, name) {
     sg.setDiagnosticChromeVisible(false);
     cvc::ariadne::LoadResult lr = cvc::ariadne::load_string(a, text);
     for (const std::string &w : lr.warnings)
       warnings.push_back(w);
+    if (!process.empty())
+      cvc::ariadne::stamp_scene_process(lr.scene, process);
     rs = cvc::gl::ariadne::realize_scene(sg, lr.scene, sg.getStatePrefix(), &warnings);
   }
   // The node ticks alone (no scheduler pump: a job launched here has not stepped yet).
@@ -478,6 +490,86 @@ void cooperative(const fs::path &dir) {
   check(rising > 2, "its progress rising as it goes", std::to_string(rising));
 }
 
+// A contour_lab in a process of its own (SceneNode::process, as AppRuntime stamps a mount's scene):
+// its Reconstruct series and the section files beside it go to its scope's route as the bytes
+// fetched here, with its read params, and the stack the route sent is drawn. The files hold bytes
+// no reader takes, so none was read here. A load reads them there again, a file a program names
+// included. Another app with no route for the scope reads the same document's file nowhere, and
+// its node says why, naming it.
+void from_a_process(const fs::path &dir) {
+  namespace ca = cvc::ariadne;
+  const fs::path sub = dir / "routed";
+  fs::create_directories(sub);
+  const auto junk = [](const std::string &name) {
+    return "not " + name + ", for the route to parse";
+  };
+  for (const char *name : {"r.ser", "r.0", "r.1", "other.cvcc"})
+    std::ofstream(sub / name, std::ios::binary) << junk(name);
+  const std::string doc = lab_doc((sub / "r.ser").generic_string(), "      read: { first: 1 }\n");
+
+  cvc::app app, other;
+  for (cvc::app *a : {&app, &other}) {
+    a->properties("system.log_verbosity", "0");
+    cvc::gl::ariadne::register_cvcgl_extensions(*a);
+  }
+  std::vector<ca::SceneSourceAsk> asks;
+  ca::set_scene_source_route(app, "ui.c", [&asks](cvc::app &, const ca::SceneSourceAsk &ask) {
+    asks.push_back(ask);
+    ca::SceneSourceDecoded d;
+    d.contours = std::make_shared<const cvc::contour_stack>(two_components());
+    return d;
+  });
+  {
+    realized_doc d(app, "routed", doc, "ui.c");
+    for (const std::string &w : d.warnings)
+      check(false, "a routed contour_lab realizes without a warning (nothing read here)", w);
+    auto lab = d.sg.getGraphics("lab");
+    check(lab != nullptr, "a routed contour_lab is realized");
+    if (!lab)
+      return;
+    const std::string k = lab->stateName("tiler");
+    check(val(app, k + ".components") == "2" && val(app, k + ".info.contours") == "8",
+          "it takes the stack its process sent", val(app, k + ".status"));
+    check(geom(child(lab, "lab_contours"), "tube") != nullptr, "and draws its polylines");
+
+    cvc::contour_read_params first;
+    first.first = 1;
+    std::vector<std::string> seen;
+    for (const ca::SceneSourceAsk &a : asks) {
+      std::string line = a.node + " " + a.key + " " + a.as + " " + a.name + " " +
+                         (a.bytes ? *a.bytes : std::string("(none)"));
+      for (const auto &[name, bytes] : a.beside)
+        line += " | " + name + " " + (bytes ? *bytes : std::string("(none)"));
+      seen.push_back(line);
+    }
+    const std::string want = "lab source contour_stack r.ser " + junk("r.ser") + " | r.0 " +
+                             junk("r.0") + " | r.1 " + junk("r.1");
+    check(seen == std::vector<std::string>{want},
+          "its file and the section files beside it went to its process as their bytes",
+          seen.empty() ? std::string("(nothing asked)") : seen.front());
+    check(asks.size() == 1 && asks[0].params == ca::contour_read_params_json(first),
+          "asked for with its read params", asks.empty() ? "" : asks[0].params);
+
+    set(app, k + ".source.file", (sub / "other.cvcc").generic_string());
+    set(app, k + ".request", "load");
+    d.tick_only();
+    check(asks.size() == 2 && asks[1].name == "other.cvcc" && asks[1].bytes &&
+              *asks[1].bytes == junk("other.cvcc") && asks[1].beside.empty(),
+          "a load reads the file a program named there too, nothing beside a .cvcc",
+          val(app, k + ".status"));
+  }
+
+  realized_doc lost(other, "routed", doc, "ui.c");
+  const std::string lk = lost.sg.getGraphics("lab")->stateName("tiler");
+  check(val(other, lk + ".components") == "0", "an app with no route for its scope reads nothing");
+  const std::string said = "ari: scene node 'lab' (contour_lab): error: its sandbox process is not "
+                           "running";
+  check(std::count(lost.warnings.begin(), lost.warnings.end(), said) == 1,
+        "and says why, naming the node", lost.warnings.empty() ? "" : lost.warnings.back());
+  check(asks.size() == 2, "while the first app's route was asked nothing for it");
+  ca::set_scene_source_route(app, "ui.c", {});
+}
+
 } // namespace
 
 int main() {
@@ -488,6 +580,7 @@ int main() {
   fs::create_directories(dir);
   headless(dir);
   cooperative(dir);
+  from_a_process(dir);
   std::error_code ec;
   fs::remove_all(dir, ec);
   return cvcgl_test::finish("cvcgl_contour_lab");
