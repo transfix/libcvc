@@ -350,10 +350,22 @@ TEST(AriFmt, TheCommand) {
 // document need not be the original formatted: a one-line program clew writes over several lines
 // stays a literal block, and a comment after a form clew writes over several lines comes back at
 // the end of its last line, inside it (CLEW.md, "Converting a file").
-TEST(AriFmt, EveryRepositoryDocumentConvertsBothWays) {
+//
+// In kRoundTripParts parts, each its own test taking every kRoundTripParts-th document of the
+// sorted list, so each fits ctest's 300 s on a debug build: whole, it took 76 s on Linux release
+// CI and ran past 300 s on debug, where its 361 documents (seven formats and three loads each) run
+// about ten times slower.
+constexpr int kRoundTripParts = 8;
+
+class AriFmtRoundTrip : public ::testing::TestWithParam<int> {};
+
+TEST_P(AriFmtRoundTrip, EveryRepositoryDocumentConvertsBothWays) {
   SKIP_WITHOUT_YAML();
-  const std::vector<fs::path> docs = repo_documents();
-  ASSERT_GT(docs.size(), 100u);
+  const std::vector<fs::path> all = repo_documents();
+  ASSERT_GT(all.size(), 100u);
+  std::vector<fs::path> docs;
+  for (std::size_t i = static_cast<std::size_t>(GetParam()); i < all.size(); i += kRoundTripParts)
+    docs.push_back(all[i]);
   const std::string components = (repo_root() / "src" / "cvc" / "ariadne").string();
   std::size_t converted = 0, as_formatted = 0, loaded = 0, failures = 0;
   const auto fail = [&](const fs::path &p, const std::string &what) {
@@ -414,8 +426,10 @@ TEST(AriFmt, EveryRepositoryDocumentConvertsBothWays) {
                   " warnings, not " + std::to_string(was.warnings.size()));
   }
   EXPECT_EQ(failures, 0u);
-  EXPECT_GT(loaded, 100u);
-  std::cout << converted << " of " << docs.size() << " documents converted both ways ("
-            << as_formatted << " back as the original formatted), " << loaded
-            << " loaded as the same programs\n";
+  EXPECT_GT(loaded, 100u / kRoundTripParts);
+  std::cout << "part " << GetParam() << ": " << converted << " of " << docs.size()
+            << " documents converted both ways (" << as_formatted
+            << " back as the original formatted), " << loaded << " loaded as the same programs\n";
 }
+
+INSTANTIATE_TEST_SUITE_P(Parts, AriFmtRoundTrip, ::testing::Range(0, kRoundTripParts));
