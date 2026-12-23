@@ -201,9 +201,9 @@ task<value_t> async_evaluator::eval_internal(const value_t &expr, environment_pt
     co_return co_await do_if(args, env);
   if (name == "begin")
     co_return co_await do_begin(args, env);
-  if (name == "and")
+  if (name == "and" || name == "&&")
     co_return co_await do_and(args, env);
-  if (name == "or")
+  if (name == "or" || name == "||")
     co_return co_await do_or(args, env);
   if (name == "while")
     co_return co_await do_while(args, env);

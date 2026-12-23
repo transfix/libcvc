@@ -15,8 +15,8 @@
 //   4. with ?mackeys=0 on the same Mac, Ctrl is the shortcut key again: Ctrl+Z undoes, Cmd+Z does
 //      not.
 //
-// The field is found as arigl_web_clipboard.mjs finds it: a right-click walks the pointer down its
-// menu until the page's clipboard glue says Paste is under it (window.__cvcglClip.arm). What the
+// The field is found as arigl_web_clipboard.mjs finds it: the first row whose right-click puts the
+// page's editor under the pointer, for the browser's own menu (window.__cvcglClip.ed). What the
 // document prints (Module.print) is captured from the console. Exit status 0 when every step
 // passes.
 
@@ -221,8 +221,8 @@ const chord = async (mod, c, extra = {}) => {
   await up(m.key, m.code, m.vk);
   await sleep(250);
 };
-const armed = () => evaluate('JSON.stringify(window.__cvcglClip ? window.__cvcglClip.arm : null)')
-                        .then(s => JSON.parse(s || 'null'));
+// Whether the page's editor is up (cvc::gl::clipboard::Field), as a right-click on a field puts it.
+const editorUp = () => evaluate('!!(window.__cvcglClip && window.__cvcglClip.ed)');
 const printed = () => evaluate('JSON.stringify(window.__out)')
                           .then(s => JSON.parse(s).map(l => l.replace(/^"(.*)"$/, '$1')));
 // What the field holds: Enter commits it, and the document prints it.
@@ -234,23 +234,18 @@ const committed = async () => {
   return line === null ? null : line.slice(5);
 };
 
-// The field: the first row whose right-click menu has Paste. Its menu is closed again, and a click
-// there gives the field the keyboard (Enter takes it away, and ImGui's undo with it).
+// The field: the first row whose right-click puts the page's editor there. Escape takes it away
+// again, and a click there gives the field the keyboard (Enter takes it away, and ImGui's undo
+// with it).
 const X = 60;
 let row = 0;
 const refocus = () => click(X + 120, row);
 async function focusField() {
   for (let y = 62; y < 220; y += 8) {
     await click(X, y, 'right');
-    let paste = false;
-    for (let dy = 4; dy < 160 && !paste; dy += 3) {
-      await move(X + 24, y + dy);
-      await sleep(60);
-      const a = await armed();
-      paste = !!(a && a.paste === true);
-    }
+    const up = await editorUp();
     await key('Escape', 'Escape', 27);
-    if (paste) {
+    if (up) {
       row = y;
       await refocus();
       return true;

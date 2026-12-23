@@ -377,27 +377,30 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
   - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
     each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
     an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
-    `dem` heightfield's `file:`; a `mesh_lab`'s or `fe_lab`'s source file, one a program writes
-    later included; and a `generated_world`'s `terrain_file` and `building_library`. So is the
-    mesh that a `mesh` or `sdf` data generator's params name, for a request the entry makes. A
-    molecule file named as a mesh (`.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`)
-    has its surface made there, and only the mesh comes back.
+    `dem` heightfield's `file:`; a `mesh_lab`'s, `fe_lab`'s or `contour_lab`'s source file, one a
+    program writes later included, a `contour_lab`'s with the files its format reads beside it (a
+    Reconstruct series' section files) and with its `read` params; and a `generated_world`'s
+    `terrain_file` and `building_library`. So is the mesh that a `mesh` or `sdf` data generator's
+    params name, for a request the entry makes. A molecule file named as a mesh (`.pdb`, `.ent`,
+    `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`) has its surface made there, and only the mesh
+    comes back.
   - The reader resolves and fetches each file as it would to read it, sends the process its bytes,
     and checks what comes back before it uses it: a mesh of at most 16 Mi vertices and 32 Mi
-    triangles, a volume of at most 1024³ voxels, a picture of at most 8192 pixels a side and 40
-    million pixels, each index in range and each vertex finite, within what is left of the
-    entry's memory cap. What it keeps counts toward that cap. It builds from what came back in its
-    own process: it fits and places a mesh, makes an SDF, a heightfield's ground or a world, and
-    simplifies a generator's mesh. A built-in mesh (a bare path that ends in `.bunny`) has no
-    file, and the reader makes it.
+    triangles, contours of at most 16 Mi vertices, a volume of at most 1024³ voxels, a picture of
+    at most 8192 pixels a side and 40 million pixels, each index in range and each vertex finite,
+    within what is left of the entry's memory cap. What it keeps counts toward that cap. It builds
+    from what came back in its own process: it fits and places a mesh, makes an SDF, a
+    heightfield's ground or a world, simplifies a generator's mesh, and tiles contours. A built-in
+    mesh (a bare path that ends in `.bunny`) has no file, and the reader makes it.
   - None of these files is parsed in the reader's process instead. One that cannot be
     parsed in the entry's process, or whose result the reader refuses, is not used, and the
     reader says why, naming the node (`its sandbox process is not running` while there is none).
     The node is not built; but a texture's node is drawn without the texture, a clip track does
     not pose its node, a `generated_world` makes its first world from the default terrain and city
     (its `world.status` saying why), a `building_library` is looked for where it is when none is
-    named, and a data generator's request fails. A heightfield's or a `generated_world`'s file for
-    a terrain generator other than `dem` is refused, not read.
+    named, a `contour_lab` is built with no contours (a later load keeps the ones it has), its
+    `status` saying why, and a data generator's request fails. A heightfield's or a
+    `generated_world`'s file for a terrain generator other than `dem` is refused, not read.
   - Its scene's procedural nodes have caps on their parameters, as the table says. A node with a
     parameter past its cap as the document wrote it is not built, nor are its children, and the
     reader warns, naming the node, the parameter and the cap. So is each node with a `body:` past
@@ -3804,8 +3807,9 @@ program can catch with `try`.
 
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
-`or`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shift-left`, `shift-right`),
-`list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
+`or`, C's `==`, `&&` and `||`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`,
+`shift-left`, `shift-right`, and C's `&`, `|`, `^`, `~`, `<<`, `>>`), `list`, `cons`, `car`, `cdr`,
+`nth`, `length`, `dict`, `get-attr`, `at` (so `x[i]`), `state-get`,
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
@@ -3856,7 +3860,10 @@ is a binding the state verbs add, and a program may rebind it.
   of `name` in an outer scope.
 - `(<- place e)`: assigns the value of `e` to `place`, and gives the value.
   - A name: `(set name e)`.
-  - A path string, or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5).
+  - `@path`, `@a.{i}` or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5). A string is
+    not a place: `(<- "a.b" e)` is a `TypeError` that says to write `@a.b` (2026-12-20).
+  - `x[i…]`, which reads as `(at x i…)`: `(set-at x i… e)`, which is `set-nth` on a list and
+    `set-attr` on a dict.
   - `(nth xs i)` or `(get-attr d k)`: `(set-nth xs i e)` or `(set-attr d k e)`.
 
   A place's operands are evaluated, then `e`, as a call's arguments are. A place is checked
@@ -3950,6 +3957,7 @@ keep the built-in.
 | `(bit-not x)` | every bit of `x` flipped: `(bit-not 0)` is -1 |
 | `(shift-left x n)` | `x` shifted `n` bits up, the bits past 64 dropped |
 | `(shift-right x n)` | `x` shifted `n` bits down, the sign kept: `x` divided by 2^`n`, rounded down |
+| `(& x y…)`, `(\| x y…)`, `(^ x y…)`, `(~ x)` or `~x`, `(<< x n)`, `(>> x n)` | C's names for the same six (Joe, 2026-12-20) |
 
 - Ints are 64-bit two's complement. An argument that is not an int is a `TypeError`; `bit-and`,
   `bit-or` and `bit-xor` take at least two.
@@ -3960,7 +3968,7 @@ keep the built-in.
 | Call | Result |
 |---|---|
 | `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, compared exactly |
-| `(= x y)`, `(!= x y)` | whether the two are, or are not, the same value |
+| `(= x y)` or `(== x y)`, `(!= x y)` | whether the two are, or are not, the same value |
 
 - Each takes exactly two arguments.
 - `<`, `>`, `<=` and `>=` compare two ints, and an int with a float, exactly, without rounding
@@ -3979,7 +3987,8 @@ keep the built-in.
 #### Logic
 
 - `(not x)`: true when `x` is falsy, else false.
-- `and`, `or`: special forms (§11.2), and functions when passed as values.
+- `and`, `or`: special forms (§11.2), and functions when passed as values. `&&` and `||` are
+  the same forms under C's names.
 
 #### Strings
 
@@ -4055,6 +4064,16 @@ keep the built-in.
 | `(get-attr d k)` | the value of key `k`; a missing key is a `KeyError` |
 | `(set-attr d k v)` | sets `k` to `v` in place, adding the key at the end if it is new; gives `v` |
 | `(del-attr d k)` | removes `k` in place; gives its value; a missing key is a `KeyError` |
+
+#### Indexing
+
+| Call | Result |
+|---|---|
+| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`) |
+| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does; gives `v`. `(<- x[i… k] v)` calls it |
+
+- An index out of range is an `IndexError`, a missing key a `KeyError`, and anything else
+  (an int key in a dict, a string index in a list, indexing a number) a `TypeError`.
 
 - A key given twice to `dict` is kept twice; `get-attr`, `set-attr` and `del-attr` act on the
   first.
@@ -4363,7 +4382,7 @@ absent.
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
 | `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
 | `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
-| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- "p" x)` calls it |
+| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- @p x)` calls it |
 
 - `state-set` writes a string as it is, an int as its digits, a float in its shortest form
   (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.
@@ -5590,11 +5609,8 @@ list. A call behind a `(has? …)` guard is still scanned, so a document lists t
 
 ## 12. Where libcvc 4.0.21 differs
 
-A difference found is listed here, as a defect in libcvc to be fixed in the code, until it is
-fixed.
-
-- The exception a byte stream verb raises for how a stream ended (§11.7, *Byte streams*) has the
-  verb's name as its `origin`, not one of the values §11.3 lists (`room_streams.cpp`).
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 

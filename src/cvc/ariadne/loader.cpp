@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic> // set_test_run's flag
 #include <cctype>
+#include <charconv> // from_chars: a test's max_steps:
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1274,7 +1275,7 @@ struct LoadOutcome {
   std::string error;
   std::string canonical;
   bool has_scene = false;
-  std::vector<std::pair<std::string, std::string>> tests; // the fragment's tests:
+  std::vector<TestSpec> tests; // the fragment's tests:
 };
 void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w,
                  LoadOutcome *outcome = nullptr);            // §12 load: an isolated fragment
@@ -1284,8 +1285,7 @@ std::string schema_version_refusal(const Meta &meta, const std::string &what); /
 std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
                                             const std::string &where = ""); // §7.6
 std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &error); // §5.6
-void parse_tests(Ctx &ctx, const YAML::Node &t,
-                 std::vector<std::pair<std::string, std::string>> &out);              // §13 tests:
+void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out);        // §13 tests:
 StateSeeds parse_state(Ctx &ctx, const YAML::Node &n, const std::string &where = ""); // §5.3
 void parse_document(Ctx &ctx, const YAML::Node &doc, Widget &w); // §12 a document, or a fragment
 // §9 a document's (or a fragment's) prototypes:, scene:, data:, assets: and scenes:.
@@ -5314,6 +5314,9 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
   std::shared_ptr<MountScene> ms = parse_mount_scene(ctx, n, uri, frag, sub, w.command_line.get());
   finish_mount(ctx, n, uri, frag, sub, w);
   if (ms) {
+    ms->scene_optional =
+        std::any_of(w.requirements.begin(), w.requirements.end(),
+                    [](const HostRequirement &r) { return r.name == "gl.scene" && r.optional; });
     if (ms->scene.any())
       w.children.back().children.push_back(scene_window(w.app_name));
     w.mount_scene = std::move(ms);
@@ -7119,9 +7122,9 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
 }
 
 // §13 a document's `tests:` block: a map of name -> program that `ari test` runs (the loader only
-// captures them), into `out`. `tests:` alone holds none.
-void parse_tests(Ctx &ctx, const YAML::Node &t,
-                 std::vector<std::pair<std::string, std::string>> &out) {
+// captures them), into `out`. A test is a program, or {run: program, max_steps: N}, N the step
+// cap it runs under in place of the run's (0: none). `tests:` alone holds none.
+void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out) {
   if (!t || t.IsNull())
     return;
   if (!t.IsMap()) {
@@ -7129,12 +7132,36 @@ void parse_tests(Ctx &ctx, const YAML::Node &t,
     return;
   }
   for (const auto &kv : t) {
-    const std::string name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
-    if (name.empty() || !kv.second.IsScalar() || kv.second.Scalar().empty())
-      ctx.warn("ari: tests: '" + name +
-               "' must be a non-empty scalar state_exec program — ignored");
+    TestSpec spec;
+    spec.name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    const YAML::Node &v = kv.second;
+    if (v.IsScalar()) {
+      spec.program = v.Scalar();
+    } else if (v.IsMap()) {
+      for (const auto &e : v) {
+        const std::string key = e.first.IsScalar() ? e.first.Scalar() : std::string();
+        if (key == "run" && e.second.IsScalar()) {
+          spec.program = e.second.Scalar();
+        } else if (key == "max_steps") {
+          const std::string n = e.second.IsScalar() ? e.second.Scalar() : std::string();
+          std::uint64_t steps = 0;
+          const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), steps);
+          if (n.empty() || ec != std::errc() || end != n.data() + n.size())
+            ctx.warn("ari: tests: '" + spec.name + "': max_steps: is a whole number of steps, 0 " +
+                     "for no cap, not '" + n + "' — the run's cap");
+          else
+            spec.max_steps = steps;
+        } else if (key != "run") {
+          ctx.warn("ari: tests: '" + spec.name + "': '" + key +
+                   "' is not one of run, max_steps — ignored");
+        }
+      }
+    }
+    if (spec.name.empty() || spec.program.empty())
+      ctx.warn("ari: tests: '" + spec.name +
+               "' must be a non-empty state_exec program, or a map whose run: is one — ignored");
     else
-      out.emplace_back(name, kv.second.Scalar());
+      out.push_back(std::move(spec));
   }
 }
 
@@ -7502,8 +7529,8 @@ void lint_channels(Ctx &ctx, LoadResult &r) {
   refs_from_script(r.on_key_script, refs);
   refs_from_script(r.on_pointer_script, refs);
   refs_from_script(r.on_signal_script, refs);
-  for (const auto &t : r.tests)
-    refs_from_script(t.second, refs);
+  for (const TestSpec &t : r.tests)
+    refs_from_script(t.program, refs);
   for (const FunctionDef &f : r.functions)
     refs_from_script(f.source, refs);
   for (const KeyBinding &k : r.keys)
