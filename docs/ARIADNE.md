@@ -6613,6 +6613,13 @@ made for:
   as its longest line, up to the edge of the view. `size: N` (px; a terminal's 8 px a column) is the widest it wraps
   at. `wrap: false` breaks only at `\n`. `max_lines: N` keeps N lines and ends the last in `…`
   (`...` without that glyph), its last words cut back to make room.
+- **Characters.** A paragraph is measured and cut by grapheme cluster (UAX #29), what a reader
+  takes for one character: an e and its combining accent, a flag's two letters, emoji joined by
+  ZWJ or given a skin tone are each cut whole, never split between lines or before an ellipsis. A
+  cluster whose characters are in two runs belongs to the first, so it is drawn in that run's
+  style. A malformed UTF-8 byte is drawn as U+FFFD. `\r\n` ends a line once, and a lone `\r` ends
+  one too. Scripts that need shaping or reordering (Arabic, Hebrew in a line of Latin, the Indic
+  scripts) are drawn unshaped, in logical order.
 - **`label`.** The text's own text, when it isn't empty, comes first, as `Label: ` before the runs
   (as a bound text's does). `color:` tints the runs that aren't links.
 - **`emoji:`** works as on a plain text (§5.11): a `:name:` in a run is that picture, one line
@@ -6630,7 +6637,11 @@ made for:
   links); while it has focus it is inverted and its tooltip (or `href`) is on the tooltip line
   (tvision's status line), and Enter or Space activates it. A left click on any of its cells
   activates it, on each line a wrapped link takes. A terminal draws no picture in a line: a
-  picture's `:name:` stays text, as for a plain text.
+  picture's `:name:` stays text, as for a plain text. A cell holds one cluster: an East Asian wide
+  character or an emoji sequence takes two cells, an accent sits in its letter's cell, and a control
+  or format character (a bidi override, a zero-width space) takes none and is not drawn. The
+  widths are Unicode's (`cvc::text`, generated from Unicode 17 by
+  `tools/unicode/gen_text_tables.pl`), and the same in both terminal backends.
 - `(has? "text.runs")` holds where a backend does this (ImGui, FTXUI, tvision). Another backend
   shows the runs' text on one line, and its links do nothing. A document for older hosts gates
   its runs with `(has? "text.runs")` or `requires: [{name: text.runs, optional: true}]` and draws
@@ -6641,6 +6652,10 @@ made for:
   that run, `ariadne_ftxui_test`'s `RichText*` drive links by mouse and keyboard in both terminal
   backends' paths, `cvcgl_imgui_rich_text` taps, drags and tabs through ImGui's own input, and
   `ari_rich_text` checks `ari snapshot`'s lines of `src/ari/tests/rich_text.ari`.
+  `src/ari/tests/rich_text_conformance.ari` is what every backend is held to, each with a golden:
+  `ari_rich_text_conformance` compares FTXUI's `ari snapshot` of it whole, and
+  `AriadneTvision.RichTextConformance` the tvision window's cells and their styles; `fuzz_rich_text`
+  lays out runs from a fuzzer's bytes at random widths.
 
 ### 5.21 Labels: `label:` and `entity_labels:`
 
