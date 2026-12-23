@@ -2843,6 +2843,8 @@ struct Runtime::Impl {
   void emit_rich_text(const Widget &w, const char *label, bool &inner_click);
   std::vector<TextRunSpec> eval_runs(const std::string &expr);
   std::unordered_map<std::string, std::vector<TextRunSpec>> last_good_runs;
+  // §5.20 the documents (their prefixes) already warned of a character the font has no glyph for.
+  std::set<std::string> glyph_warned;
   // §5.11: publish a ready picture once per raster generation; keep a status: key current.
   void publish_media(const media::ImageView &v);
   void write_media_status(const std::string &status_path, const media::ImageView &v);
@@ -7450,6 +7452,13 @@ void Runtime::Impl::emit_rich_text(const Widget &w, const char *label, bool &inn
     o.max_width = w.size.w.value; // size: N
   o.links = static_cast<int>(link_spec.size());
   const RichTextEvent ev = backend->rich_text(runs, o);
+  if (ev.missing_glyph != 0 && glyph_warned.insert(current_prefix()).second) {
+    char cp[16];
+    std::snprintf(cp, sizeof cp, "U+%04X", static_cast<unsigned>(ev.missing_glyph));
+    const std::string which = w.label.empty() ? "a text" : "text '" + w.label + "'";
+    warn_once("ari: " + which + ": the UI font has no glyph for " + cp +
+              ", drawn as a box (said once a document; a font that has it draws it: CVC_UI_FONT)");
+  }
   if (ev.clicked < 0 || ev.clicked >= o.links)
     return;
   // The link's: a run's own on_click (the document's list), else the text's on_link, with what
