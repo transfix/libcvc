@@ -102,10 +102,12 @@ int *cache_int(const char *key, int seed, bool active) {
 
 // §5.28 what a field's context menu asked of it, done once the field has the focus again, in its
 // own callback, so ImGui's undo has it: Cut deletes [a, b) (the whole text when it is empty), Paste
-// puts `text` there, Select all selects it all, Focus only puts the cursor back at b. A Paste in a
-// browser waits for the clipboard's answer first (`ticket`), since `waiting` (ImGui's time).
+// puts `text` there, Select all selects it all, Focus only puts the cursor back at b, Set takes
+// `text` and selects [a, b) (what the browser's own menu did to the page's editor,
+// clipboard::Field). A Paste in a browser waits for the clipboard's answer first (`ticket`), since
+// `waiting` (ImGui's time).
 struct FieldAction {
-  enum class Op { None, Focus, Cut, Paste, SelectAll };
+  enum class Op { None, Focus, Cut, Paste, SelectAll, Set };
   Op op = Op::None;
   ImGuiID field = 0; // the field's id
   int a = 0, b = 0;
@@ -151,6 +153,18 @@ int input_text_resize(ImGuiInputTextCallbackData *data) {
   } else if (data->EventFlag == ImGuiInputTextFlags_CallbackAlways && u.act &&
              u.act->op != FieldAction::Op::None) {
     FieldAction &f = *u.act;
+    if (f.op == FieldAction::Op::Set) {
+      const std::string t = paste_text(f.text, u.one_line);
+      data->DeleteChars(0, data->BufTextLen);
+      data->InsertChars(0, t.c_str(), t.c_str() + t.size());
+      int a = ImClamp(f.a, 0, data->BufTextLen), b = ImClamp(f.b, 0, data->BufTextLen);
+      if (a > b)
+        std::swap(a, b);
+      data->SelectionStart = a;
+      data->SelectionEnd = data->CursorPos = b;
+      f.op = FieldAction::Op::None;
+      return 0;
+    }
     const int len = data->BufTextLen;
     int a = ImClamp(f.a, 0, len), b = ImClamp(f.b, 0, len);
     if (a > b)
@@ -687,6 +701,11 @@ struct ImGuiBackend::ContextMenus {
   std::string arm_copy;
   bool arm_has_copy = false, arm_paste = false;
 
+  // In a browser a field's right-click opens the browser's own menu (clipboard::Field): the field
+  // under the mouse this frame, and the one the page was last told of.
+  cvc::gl::clipboard::Field over_now, over_told;
+  bool has_over_now = false, has_over_told = false;
+
   // The texts drawn this frame, per id-stack key: each one's place among them (text_id).
   int frame = -1;
   std::unordered_map<ImGuiID, int> seen;
@@ -862,29 +881,69 @@ struct ImGuiBackend::ContextMenus {
     }
   }
 
-  // A field's menu, after the field (id ID, in state under KEY, showing T).
-  void field_menu(ImGuiID id, const std::string &t, bool pw) {
+  // Field ID's selection [lo, hi) in its text T, in bytes: ImGui's while it is being edited, else
+  // the cursor after its text.
+  static void selection_of(ImGuiID id, const std::string &t, int &lo, int &hi) {
+    lo = hi = static_cast<int>(t.size());
+    ImGuiInputTextState *st = ImGui::GetActiveID() == id ? ImGui::GetInputTextState(id) : nullptr;
+    if (!st)
+      return;
+    lo = st->HasSelection() ? st->GetSelectionStart() : st->GetCursorPos();
+    hi = st->HasSelection() ? st->GetSelectionEnd() : lo;
+    if (lo > hi)
+      std::swap(lo, hi);
+    lo = ImClamp(lo, 0, static_cast<int>(t.size()));
+    hi = ImClamp(hi, lo, static_cast<int>(t.size()));
+  }
+  static bool same(const cvc::gl::clipboard::Field &x, const cvc::gl::clipboard::Field &y) {
+    for (int i = 0; i < 4; ++i)
+      if (x.rect[i] != y.rect[i])
+        return false;
+    return x.id == y.id && x.a == y.a && x.b == y.b && x.masked == y.masked &&
+           x.multiline == y.multiline && x.view[0] == y.view[0] && x.view[1] == y.view[1] &&
+           x.text == y.text;
+  }
+
+  // A field's menu, after the field (id ID, showing T; a password's: PW; one that keeps line
+  // breaks: MULTILINE). In a browser a right-click of the mouse opens the browser's own menu
+  // instead (clipboard::Field): the page is told of the field under the mouse (end_frame), and
+  // when its press put the page's editor there, no menu of ours opens.
+  void field_menu(ImGuiID id, const std::string &t, bool pw, bool multiline) {
     const ImGuiID menu = ImHashStr("##cvc.menu", 0, id);
     const ImGuiIO &io = ImGui::GetIO();
     const bool active = ImGui::GetActiveID() == id;
     const bool keyboard = active && (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
                                      (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)));
-    if (requested(false) || keyboard) {
+    const bool browsers = be->field_menu_is_browsers();
+    const ImGuiHoveredFlags over =
+        ImGuiHoveredFlags_AllowWhenBlockedByPopup | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem;
+    if (browsers && io.MouseSource == ImGuiMouseSource_Mouse && ImGui::IsItemHovered(over)) {
+      cvc::gl::clipboard::Field &f = over_now;
+      f.id = id;
+      f.text = t;
+      selection_of(id, t, f.a, f.b);
+      f.masked = pw;
+      f.multiline = multiline;
+      const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+      f.rect[0] = lo.x;
+      f.rect[1] = lo.y;
+      f.rect[2] = hi.x;
+      f.rect[3] = hi.y;
+      f.view[0] = io.DisplaySize.x;
+      f.view[1] = io.DisplaySize.y;
+      has_over_now = true;
+    }
+    const bool browser_menu = browsers && !long_press &&
+                              ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+                              be->field_menu_taken(id);
+    if ((requested(false) && !browser_menu) || keyboard) {
       kind = Kind::Field;
       field = id;
       text = t;
       masked = pw;
       field_min = ImGui::GetItemRectMin();
       field_max = ImGui::GetItemRectMax();
-      a = b = static_cast<int>(t.size()); // not being edited: after its text
-      if (ImGuiInputTextState *st = active ? ImGui::GetInputTextState(id) : nullptr) {
-        a = st->HasSelection() ? st->GetSelectionStart() : st->GetCursorPos();
-        b = st->HasSelection() ? st->GetSelectionEnd() : a;
-        if (a > b)
-          std::swap(a, b);
-        a = ImClamp(a, 0, static_cast<int>(t.size()));
-        b = ImClamp(b, a, static_cast<int>(t.size()));
-      }
+      selection_of(id, t, a, b);
       open(menu);
     }
     if (begin(menu)) {
@@ -966,6 +1025,18 @@ struct ImGuiBackend::ContextMenus {
                  io.MouseDownDuration[ImGuiMouseButton_Left] >= kLongPress &&
                  io.MouseDownDurationPrev[ImGuiMouseButton_Left] < kLongPress &&
                  !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left);
+    // What the browser's own menu did to a field (clipboard::Field): the field takes it, once it
+    // has the focus again (field_action).
+    cvc::gl::clipboard::Field f;
+    if (be->field_menu_is_browsers() && be->field_menu_poll(f)) {
+      action = FieldAction{};
+      action.op = FieldAction::Op::Set;
+      action.field = f.id;
+      action.text = std::move(f.text);
+      action.a = f.a;
+      action.b = f.b;
+      hint_until = -1.0;
+    }
   }
 
   // The Select text window: the text in a read-only field, word-wrapped, with Copy (the selection,
@@ -1052,6 +1123,13 @@ struct ImGuiBackend::ContextMenus {
       armed = arm_now;
     }
     arm_now = 0;
+    // The field under the mouse, for the page's right press (clipboard::Field).
+    if (has_over_now != has_over_told || (has_over_now && !same(over_now, over_told))) {
+      be->field_menu_arm(has_over_now ? &over_now : nullptr);
+      over_told = over_now;
+      has_over_told = has_over_now;
+    }
+    has_over_now = false;
 #ifdef __EMSCRIPTEN__
     if (save_arm_now != save_armed) { // §5.29 so does it over a Save item
       const std::string key = cvc::ariadne::media_save_key(save);
@@ -4011,7 +4089,7 @@ ariadne::StringEdit ImGuiBackend::input_text(const char *label, const char *key,
                            (act ? ImGuiInputTextFlags_CallbackAlways : 0),
                        input_text_resize, &ud);
   m_fieldKeyboard = ImGui::IsItemActive(); // being typed into (ARIADNE_SHELL.md 4.6)
-  cm.field_menu(id, buf, masked);
+  cm.field_menu(id, buf, masked, false);
   const bool committed = entered || ImGui::IsItemDeactivatedAfterEdit();
   // Enter or keypad Enter (ImGui takes both): §5.10 the form's default button presses
   return {buf != current, committed, buf, entered};
@@ -4097,7 +4175,7 @@ ariadne::MessageEdit ImGuiBackend::message_input(const char *label, const char *
                                    ImGuiInputTextFlags_CallbackResize | menu_flags,
                                input_text_resize, &ud);
   }
-  cm.field_menu(id, f.text, false);
+  cm.field_menu(id, f.text, false, o.multiline);
   const bool active = ImGui::IsItemActive();
   const bool left = ImGui::IsItemDeactivatedAfterEdit();
   m_fieldKeyboard = active; // being typed into (ARIADNE_SHELL.md 4.6)
@@ -4522,6 +4600,18 @@ int ImGuiBackend::clipboard_begin_read() { return cvc::gl::clipboard::beginRead(
 
 cvc::gl::clipboard::ReadState ImGuiBackend::clipboard_poll_read(int ticket, std::string &text) {
   return cvc::gl::clipboard::pollRead(ticket, text);
+}
+
+bool ImGuiBackend::field_menu_is_browsers() { return cvc::gl::clipboard::fieldMenuIsBrowsers(); }
+
+void ImGuiBackend::field_menu_arm(const cvc::gl::clipboard::Field *field) {
+  cvc::gl::clipboard::armField(field);
+}
+
+bool ImGuiBackend::field_menu_taken(unsigned id) { return cvc::gl::clipboard::fieldMenuTaken(id); }
+
+bool ImGuiBackend::field_menu_poll(cvc::gl::clipboard::Field &out) {
+  return cvc::gl::clipboard::pollField(out);
 }
 
 // §10.8 the file dialog: what SDL answers (on its thread, under `m`), and what it needs until then
