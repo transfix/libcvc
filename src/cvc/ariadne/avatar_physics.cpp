@@ -388,7 +388,7 @@ void avatar_world::add_avatar(const std::string &pid, const ph::body_state &feet
   avatar a;
   a.dynamic = dynamic;
   a.mass = _kind.body.mass;
-  a.energy.reserve = _energy.reserve_max; // rested
+  a.energy.reserve = energy_of(a).reserve_max; // rested
   a.energy.ledger.start = a.energy.reserve;
   if (_kind.humanoid.on && dynamic) {
     try {
@@ -440,7 +440,7 @@ void avatar_world::drive(const std::string &pid, const avatar_intent &in) {
     if (k.swim.on) {
       drive_walker2(a, s, in);
     } else {
-      drive_walker(a, s, in.move.x, in.move.y, _energy.force_max, foot_price(a));
+      drive_walker(a, s, in.move.x, in.move.y, energy_of(a).force_max, foot_price(a));
       jump(a, s, in);
     }
     // Upright, facing the intent: a pushed box must not tip over.
@@ -478,10 +478,10 @@ bool avatar_world::standing(const avatar &a, const ph::body_state &s) const {
 }
 
 bool avatar_world::pay_work(avatar &a, double cost) const {
-  if (!_energy.enabled || kind_of(a).robot_stand_in)
+  if (!energy_of(a).enabled || kind_of(a).robot_stand_in)
     return true;
   const bool stopped =
-      _energy.empty == avatar_energy_policy::when_empty::stop && a.energy.exhausted;
+      energy_of(a).empty == avatar_energy_policy::when_empty::stop && a.energy.exhausted;
   if (stopped || cost > a.energy.reserve)
     return false;
   a.energy.reserve -= cost;
@@ -515,7 +515,7 @@ void avatar_world::drive_walker2(avatar &a, ph::body_state &s, const avatar_inte
   a.motion = m;
 
   if (m == avatar_motion::walking) {
-    drive_walker(a, s, in.move.x, in.move.y, _energy.force_max, foot_price(a));
+    drive_walker(a, s, in.move.x, in.move.y, energy_of(a).force_max, foot_price(a));
     jump(a, s, in);
     return;
   }
@@ -523,7 +523,7 @@ void avatar_world::drive_walker2(avatar &a, ph::body_state &s, const avatar_inte
     const double span = w.swim_depth - w.wade_depth;
     const double into = span > 0.0 ? std::clamp((depth - w.wade_depth) / span, 0.0, 1.0) : 1.0;
     const double k = 1.0 - w.wade_slow * into;
-    drive_walker(a, s, k * in.move.x, k * in.move.y, _energy.force_max, foot_price(a));
+    drive_walker(a, s, k * in.move.x, k * in.move.y, energy_of(a).force_max, foot_price(a));
     if (depth <= 0.5 * w.swim_depth)
       jump(a, s, in);
     return;
@@ -655,14 +655,14 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   avatar_energy &e = a.energy;
   avatar_ledger &book = e.ledger;
   const bool stand_in = kind_of(a).robot_stand_in;
-  if (!_energy.enabled || stand_in) {
+  if (!energy_of(a).enabled || stand_in) {
     capped_change(tx0, ty0, dvx, dvy);
     s.linear_velocity.x += dvx, s.linear_velocity.y += dvy;
     if (stand_in) { // a robot's stand-in: its draw is booked where the robot runs
       e.power = 0.0;
     } else { // no budget: nothing is spent, and the reserve stays full (a change is a correction)
-      book.corrections += _energy.reserve_max - e.reserve;
-      e.reserve = _energy.reserve_max, e.power = 0.0, e.exhausted = false;
+      book.corrections += energy_of(a).reserve_max - e.reserve;
+      e.reserve = energy_of(a).reserve_max, e.power = 0.0, e.exhausted = false;
     }
     book.distance += std::sqrt(s.linear_velocity.x * s.linear_velocity.x +
                                s.linear_velocity.y * s.linear_velocity.y) *
@@ -673,11 +673,11 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
 
   // The body's weight under the world's gravity (what carrying it along is priced by).
   const double g = std::sqrt(ph::dot(_gravity, _gravity));
-  const double refill = _energy.power_rest * dt;
+  const double refill = energy_of(a).power_rest * dt;
   // What this step may spend: the reserve plus its refill, at most power_max's worth; an
   // exhausted `stop` avatar only its refill, and none of it on speeding up.
-  const bool stopped = _energy.empty == avatar_energy_policy::when_empty::stop && e.exhausted;
-  const double spend = stopped ? refill : std::min(_energy.power_max * dt, e.reserve + refill);
+  const bool stopped = energy_of(a).empty == avatar_energy_policy::when_empty::stop && e.exhausted;
+  const double spend = stopped ? refill : std::min(energy_of(a).power_max * dt, e.reserve + refill);
   // The fastest it can afford to carry itself along (no limit without a transport cost).
   const double mg = m * g;
   const auto carry_at = [&](double v) { return price.at(v) * mg; }; // N: carrying at speed v
@@ -709,12 +709,12 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
   const double carried = carry_at(speed) * speed * dt;
   const double spent = work + carried;
   const double unclamped = e.reserve + refill - spent;
-  e.reserve = std::clamp(unclamped, 0.0, _energy.reserve_max);
+  e.reserve = std::clamp(unclamped, 0.0, energy_of(a).reserve_max);
   e.power = spent / dt;
   book.refilled += refill;
   book.work += work;
   book.carried += carried;
-  book.overflow += std::max(0.0, unclamped - _energy.reserve_max);
+  book.overflow += std::max(0.0, unclamped - energy_of(a).reserve_max);
   book.unpaid += std::max(0.0, -unclamped);
   book.distance += speed * dt;
   book.time += dt;
@@ -723,20 +723,33 @@ void avatar_world::drive_walker(avatar &a, ph::body_state &s, double tx0, double
     book.exhausted_time += dt;
   if (e.reserve <= 0.0)
     e.exhausted = true;
-  else if (e.exhausted && e.reserve >= _energy.recover_fraction * _energy.reserve_max)
+  else if (e.exhausted && e.reserve >= energy_of(a).recover_fraction * energy_of(a).reserve_max)
+    e.exhausted = false;
+}
+
+void avatar_world::retune(avatar &a, const avatar_energy_policy &before,
+                          const avatar_energy_policy &p) {
+  if (before == p)
+    return;
+  avatar_energy &e = a.energy;
+  const double was = e.reserve;
+  const bool full = !before.enabled || e.reserve >= before.reserve_max;
+  e.reserve = !p.enabled || full ? p.reserve_max : std::min(e.reserve, p.reserve_max);
+  e.ledger.corrections += e.reserve - was; // a new policy's cut or fill
+  if (!p.enabled || p.empty != avatar_energy_policy::when_empty::stop)
     e.exhausted = false;
 }
 
 void avatar_world::set_energy_policy(const avatar_energy_policy &p) {
+  const avatar_energy_policy before = _energy;
   _energy = p;
-  for (auto &kv : _avatars) {
-    avatar_energy &e = kv.second.energy;
-    const double before = e.reserve;
-    e.reserve = p.enabled ? std::min(e.reserve, p.reserve_max) : p.reserve_max;
-    e.ledger.corrections += e.reserve - before; // a new policy's cut or fill
-    if (!p.enabled || p.empty != avatar_energy_policy::when_empty::stop)
-      e.exhausted = false;
-  }
+  for (auto &kv : _avatars)
+    if (!kind_of(kv.second).energy) // one of its own kind's keeps that
+      retune(kv.second, before, p);
+}
+
+const avatar_energy_policy &avatar_world::energy_policy(const std::string &pid) const {
+  return energy_of(_avatars.at(pid));
 }
 
 avatar_energy avatar_world::energy(const std::string &pid) const { return _avatars.at(pid).energy; }
@@ -787,7 +800,7 @@ void avatar_world::set_reserve(const std::string &pid, double joules) {
   if (!a.dynamic || !std::isfinite(joules))
     return;
   const double before = a.energy.reserve;
-  a.energy.reserve = std::clamp(joules, 0.0, _energy.reserve_max);
+  a.energy.reserve = std::clamp(joules, 0.0, energy_of(a).reserve_max);
   a.energy.ledger.corrections += a.energy.reserve - before;
 }
 
@@ -980,7 +993,7 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   ph::g1_walker &g = *a.g1;
   const avatar_humanoid &hk = kind_of(a).humanoid;
   // A robot whose reserve pays its draw and ran out stands (its stand mode) until it refills.
-  const bool out = hk.charge && _energy.enabled && a.energy.exhausted;
+  const bool out = hk.charge && energy_of(a).enabled && a.energy.exhausted;
   const ph::vec3 c = out ? ph::vec3{} : humanoid_command(in, g.heading(), hk);
   g.set_command(c.x, c.y, c.z);
   // The MuJoCo steps this drive's time reaches: drive k of a robot standing since its last reset
@@ -1030,20 +1043,20 @@ void avatar_world::book_robot(avatar &a, const ph::g1_energy &before, const ph::
   book.peak_power = std::max(book.peak_power, e.power);
   book.distance += moved;
   book.time += _dt;
-  if (!kind_of(a).humanoid.charge || !_energy.enabled)
+  if (!kind_of(a).humanoid.charge || !energy_of(a).enabled)
     return; // shown, not charged
-  const double refill = _energy.power_rest * _dt;
+  const double refill = energy_of(a).power_rest * _dt;
   const double unclamped = e.reserve + refill - drawn;
-  e.reserve = std::clamp(unclamped, 0.0, _energy.reserve_max);
+  e.reserve = std::clamp(unclamped, 0.0, energy_of(a).reserve_max);
   book.refilled += refill;
   book.robot_charged += drawn;
-  book.overflow += std::max(0.0, unclamped - _energy.reserve_max);
+  book.overflow += std::max(0.0, unclamped - energy_of(a).reserve_max);
   book.unpaid += std::max(0.0, -unclamped);
   if (e.exhausted)
     book.exhausted_time += _dt;
   if (e.reserve <= 0.0)
     e.exhausted = true;
-  else if (e.exhausted && e.reserve >= _energy.recover_fraction * _energy.reserve_max)
+  else if (e.exhausted && e.reserve >= energy_of(a).recover_fraction * energy_of(a).reserve_max)
     e.exhausted = false;
 }
 
@@ -1183,15 +1196,28 @@ void avatar_world::rekind(const std::string &pid, std::shared_ptr<const avatar_k
 }
 
 void avatar_world::set_kind(const std::string &pid, const avatar_kind &k) {
-  const avatar &a = _avatars.at(pid);
+  avatar &a = _avatars.at(pid);
   if (a.own && *a.own == k)
     return;
-  rekind(pid, std::make_shared<const avatar_kind>(k));
+  const avatar_energy_policy before = energy_of(a);
+  avatar_kind same = kind_of(a);
+  same.energy = k.energy;
+  if (a.own && same == k) // its energy policy alone: nothing to build again
+    a.own = std::make_shared<const avatar_kind>(k);
+  else
+    rekind(pid, std::make_shared<const avatar_kind>(k));
+  avatar &now = _avatars.at(pid);
+  retune(now, before, energy_of(now));
 }
 
 void avatar_world::clear_kind(const std::string &pid) {
-  if (_avatars.at(pid).own)
-    rekind(pid, nullptr);
+  avatar &a = _avatars.at(pid);
+  if (!a.own)
+    return;
+  const avatar_energy_policy before = energy_of(a);
+  rekind(pid, nullptr);
+  avatar &now = _avatars.at(pid);
+  retune(now, before, energy_of(now));
 }
 
 bool avatar_world::has_own_kind(const std::string &pid) const {

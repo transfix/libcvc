@@ -81,7 +81,7 @@ avatar_panel::avatar_panel(double period, std::size_t capacity)
 
 void avatar_panel::update(const holon &h, cvc::app &app, const std::string &room,
                           const std::string &pid, double wall_dt) {
-  _policy = h.energy_policy();
+  _policy = h.energy_policy(pid); // its controller's, over the room's
   _body = h.avatar_body_of(pid); // its own person's (a G1 among people, section 18.12)
   const avatar_controller &ctl = h.controller_of(pid);
   _controller = ctl.id;
@@ -180,7 +180,7 @@ void avatar_panel::publish(cvc::app &app, const std::string &prefix) const {
   // window shows the tip on hover, where a sentence beside the value would be cut off.
   const bool stop = p.empty == avatar_energy_policy::when_empty::stop;
   put("policy.budget", p.enabled ? "on" : "off");
-  put("policy.budget_tip", p.enabled ? "The relay's, the same for everyone."
+  put("policy.budget_tip", p.enabled ? "The relay's, for every avatar on " + _controller + "."
                                      : "The relay sets none: moving costs nothing.");
   put("policy.push", printf_str("%.0f N", p.force_max));
   put("policy.push_tip",
