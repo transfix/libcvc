@@ -58,6 +58,7 @@
 // or one missing its value is an error.
 #pragma once
 
+#include <cstdint>
 #include <cvc/ariadne/net_host.h> // NetHostConfig
 #include <string>
 #include <utility>
@@ -93,6 +94,10 @@ struct HostOptions {
   // --action-time SECONDS (ari test): how long one program may run
   // (ariadne.limits.action_max_time); below 0 = the run's timeout, 0 = no limit.
   double action_time = -1;
+  // --max-steps N (ari test): how many steps one program may take
+  // (ariadne.limits.action_max_steps, 5000 in a running app); below 0 = that default, 0 = no cap.
+  // A tests: case's own max_steps: replaces it for that case.
+  std::int64_t max_steps = -1;
   bool ansi = false;
   std::string png;
   std::string mp4;      // --mp4 FILE: snapshot records its --seconds of frames as a video

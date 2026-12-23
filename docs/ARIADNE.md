@@ -4567,7 +4567,10 @@ requires:
 
 `AppRuntime::load` checks every entry before `init:` runs. If any required entry is
 missing, the load fails with one error that names them all. A missing `optional: true`
-entry warns. An entry is one of:
+entry warns (`optional requirement NAME is not available on this host`), which `ari test`
+reports as a note and does not fail a document on (§13). A `scene:` on a host with no scene
+adapter warns that the scene is ignored, unless `requires:` lists `gl.scene` as optional: that
+entry's warning already says so. An entry is one of:
 
 - a **capability token**, answered by the backend's `Capabilities` and the host:
 
@@ -11647,9 +11650,11 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   `load:`s and `import:`s, a colour table, a nested mount's document, its `data:` entries, its
   scene's files and its pictures and videos.
 - **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
-  and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
-  `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
-  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  and JPEG pictures, `.glb`, `.ply`, `.stl` and `.off` models (none of which names another file:
+  not an `.obj`, whose `.mtl` a read from its bytes would still open from the disk, nor a
+  `.gltf`), RawIV and MRC volumes, `.contour`, `.ser` and `.cvcc` contours, `.vgr` point
+  classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages, which the registry's SHA-256
+  checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
   A `data:` entry that names a generator refuses the mount (native code over its parameters); a
   granted `(data-generate)` runs, as it does for a local document: granting it trusts every
@@ -12706,7 +12711,32 @@ document's host verbs, functions (§6.6) and limits, save time. A running app gi
 (`ariadne.limits.action_max_time`). Under `ari test` every program may run as long as the run's
 `--timeout`, so a Debug build or a slow CI runner doesn't kill one that is merely slow, while the
 step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a document to what an app
-allows, and `0` lifts it. The tests run one at a time, in document order, starting
+allows, and `0` lifts it.
+
+The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §7.4), which a
+document cannot raise for its actions. A test that needs more (a long computation checked in one
+go, where an app would spread it over its ticks) says so itself, with the map form of its entry:
+its program in `run:` and its cap in `max_steps:` (a whole number, `0` for none):
+
+```yaml
+functions: |
+  (defun basel (n)
+    (set s 0.0)
+    (for k (range 1 (+ n 1)) (set s (+ s (/ 1.0 (* k k)))))
+    s)
+tests:
+  the_basel_sum:
+    max_steps: 100000          # 2000 terms: more than an action's 5000 steps
+    run: |
+      (assert (< (math.abs (- (basel 2000) 1.6444)) 1e-3))
+  ten_terms: (assert (< (math.abs (- (basel 10) 1.5498)) 1e-3))   # the run's cap
+```
+
+A test's own `max_steps:` replaces the run's cap for that test, a lower one too, so the other
+tests are still held to an app's. `--max-steps N` sets the run's cap (every program the run
+starts: its tests, actions and `init:`'s children), and `0` lifts it. Neither changes what an
+application allows: a document that does as much in an `on:` action fails there as it would
+have. The tests run one at a time, in document order, starting
 after `init:` and the first frame, and each starts once the one before has ended. A test fails
 when it raises an exception it doesn't catch, or is killed (a step or time cap, a syntax error).
 The rest still run. The loader's free-head check (§5.7) covers test programs too, in a run of the
@@ -12729,7 +12759,9 @@ program it starts, or runs a fixed number of frames with `--frames`.
 A document **fails** when:
 
 - its load fails, or warns (an unknown widget, no `meta.min_libcvc`, a failed `init:`, a free
-  head the host lacks, ...);
+  head the host lacks, ...). An `optional: true` entry of its `requires:` (or a module's) that the
+  host lacks is not a failure: the document said it copes, and `(has? NAME)` tells its programs.
+  The report lists each one as a `note:` line under the document's;
 - a program raises an exception nothing catches (an `assert` included) or is killed: an `on:`
   action, a resident (`on_tick:`, ...), or a read-lane expression that fails. The run stops at
   the first such warning;
@@ -12749,13 +12781,16 @@ before the first document.
 `--mounted` runs each document as an application instead: the one entry of a shell document made
 for the run, whose `mounts:` slot grants it what it would hold alone (every `delegate.*` and
 `extend.*` token and `net.origin`, §5.7). Its tests run in its scope, once it has opened; a
-refusal, or a warning its load posts, fails it. A document that passes both ways runs the same in
+refusal, or a warning its load posts (other than an optional requirement's), fails it. A document that passes both ways runs the same in
 a shell as on its own (ARIADNE_SHELL.md 4.5, `src/ari/tests/grants_component.ari`).
 
-The output is one line per document, then what failed, one line each, and a summary:
+The output is one line per document, then what failed, one line each, then its notes, and a
+summary:
 
 ```
 ok   tests/semver.ari (3 tests, 0.02 s)
+ok   tests/globe.ari (5 tests, 0.31 s)
+     note: optional requirement gl.scene (scene: blocks are realized (a scene adapter is present)) is not available on this host
 FAIL tests/search.ari (4 tests, 0.11 s)
      test 'bad' failed: AssertionError: assertion failed: one and one (at (assert (= (+ 1 1) 3) "one and one"))
      test 'raises' failed: RuntimeError: boom (at (error "boom"))
@@ -12767,9 +12802,16 @@ ari test: 3 documents, 2 failed
 Each failure line names its program: `test '<name>'`, `init:`, `on_tick:` (or another
 resident's lane), or for an `on:` action its text in brackets at the end (§2.4). `--tap` prints
 TAP version 13 instead: the plan, `ok N - doc # detail` or `not ok N - doc # detail`, and each
-failure as a `# ` line, with no summary. A document's own `(print ...)` output goes to stdout
-between the lines. `ari test` exits 0 when every document passed, 1 when any failed, and 2 on a
-usage error.
+failure as a `# ` line and each note as a `# note: ` line, with no summary.
+
+There is no skipped test. A test that needs what the host may lack checks `(has? NAME)` and
+checks what it can without it, as the document's own programs do (the earth's tests read the
+scene's matrices only `(if (has? "gl.scene") ...)`), and the notes say what the host lacked. The
+report has a line per document, not per test, so a skip would only be a count, and a test the
+host cannot run at all belongs in a run on a host that can (`arigl test`).
+
+A document's own `(print ...)` output goes to stdout between the lines. `ari test` exits 0 when
+every document passed, 1 when any failed, and 2 on a usage error.
 
 **Stubbing host verbs: `cvc://testing/stubs.ari`.** A document's code calls host verbs that a test
 cannot use as they are: `ari` has no relay for the room and chat verbs, and a test of what a
@@ -12885,11 +12927,11 @@ tests:
 ```
 
 What a test is, when a document fails, the flags (`--tap`, `--mounted`, `--timeout`, `--frames`,
-`--action-time`, `--net`...) and the report are `ari test`'s: both hosts run a document through
-[`host_test.h`](../inc/cvc/ariadne/host_test.h)'s `DocumentTest`, and the report's summary names
-the host (`arigl test: 2 documents, 0 failed`). `--terminal`, `--png`, `--mp4` and `--shell` are
-refused with `test`. A job that takes longer than 30 s wants a longer `--timeout`. The released
-`arigl` package runs it, so an application that lives in its own repository (arirov in
+`--action-time`, `--max-steps`, `--net`...) and the report are `ari test`'s: both hosts run a
+document through [`host_test.h`](../inc/cvc/ariadne/host_test.h)'s `DocumentTest`, and the report's
+summary names the host (`arigl test: 2 documents, 0 failed`). `--terminal`, `--png`, `--mp4` and
+`--shell` are refused with `test`. A job that takes longer than 30 s wants a longer `--timeout`. The
+released `arigl` package runs it, so an application that lives in its own repository (arirov in
 transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
 (llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 

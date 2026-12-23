@@ -430,7 +430,7 @@ int usage(int code) {
   std::fprintf(code ? stderr : stdout,
                "usage: arigl run|snapshot|check [flags] doc.ari [document args...]\n"
                "       arigl test [flags] [--tap] [--mounted] [--timeout S] [--frames N]\n"
-               "                  [--action-time S] doc.ari...\n"
+               "                  [--action-time S] [--max-steps N] doc.ari...\n"
                "       arigl info [--terminal] [--json] [--functions] [--backend B]\n"
                "\n"
                "flags (before the document):\n"
@@ -462,9 +462,11 @@ int usage(int code) {
                "result. A document runs until it calls (quit code), its tests: have run,\n"
                "--frames N frames, or --timeout S seconds (default 30). It fails when it quits\n"
                "non-zero, a program raises an error nothing catches (an assert, say), its load\n"
-               "fails or warns, or it times out. One line per document, with what failed and in\n"
-               "which program; --tap prints TAP. Exits 1 if any failed. A program may run as\n"
-               "long as the timeout, or --action-time S.\n"
+               "fails or warns, or it times out; an optional requires: entry this host lacks is\n"
+               "a note, not a failure. One line per document, with what failed and in which\n"
+               "program; --tap prints TAP. Exits 1 if any failed. A program may run as long as\n"
+               "the timeout, or --action-time S, and take 5000 steps, or --max-steps N (a\n"
+               "test's own max_steps: wins).\n"
                "\n"
                "info prints what this host provides, in a window or with --terminal: the GL it\n"
                "renders with, the terminal (size, colours, kitty / Sixel), what libcvc was built\n"
@@ -2718,7 +2720,7 @@ ari::TestOutcome run_test_window(const ari::HostOptions &o, const std::string &p
   ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
   setup_media(app, o);
   set_log_verbosity(app);
-  test.limit_action_time(app);
+  test.limit_actions(app);
   cvc::gl::SceneGraph sg(app, o.prefix.empty() ? kDefaultPrefix : o.prefix);
   cvc::gl::SceneRenderer view(sg, width, height, /*offscreen=*/true, "main");
   view.setBackground(0.09, 0.10, 0.12);

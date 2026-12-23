@@ -2075,6 +2075,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/host_signals.h
   ../../inc/cvc/ariadne/host_warnings.h
   ../../inc/cvc/ariadne/host_test.h
+  ../../inc/cvc/ariadne/test_spec.h
   ../../inc/cvc/ariadne/scene_adapter.h
   ../../inc/cvc/ariadne/bind.h
   ../../inc/cvc/ariadne/loader.h
