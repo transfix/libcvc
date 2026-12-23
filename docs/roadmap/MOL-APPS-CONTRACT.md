@@ -11,7 +11,8 @@ Joe decided this on 2026-12-20: cyconv's D15–D18, and
 
 | Piece | Status |
 |---|---|
-| arimol's library (`share/arimol/arimol.ari`) | In review: transfix/TexMol#13 |
+| arimol's library (`share/arimol/arimol.ari`) | Merged: transfix/TexMol#13 |
+| The kinds and results tables (§2) | In review: transfix/TexMol#14 |
 | aridock | Not started (transfix/F2Dock) |
 | The dataset model as a libcvc component | Not started |
 | FoldHub on the two libraries | Not started. FoldHub is a copy of arimol with the Docking poses window |
@@ -61,6 +62,8 @@ An app's datasets are slots on the state tree. Today arimol's library (`arimol-*
 | `app.status`, `app.ui.*` | the status line, and the dataset dialogs' keys | the model |
 | `app.outputs`, `app.outputs_of` | the Outputs tree of the selected dataset | the model |
 | `app.jobs.count`, `app.jobs.<i>.{name, keys, request}` | the Jobs window's rows, one per tool | each app's `state:` seeds |
+| `app.kinds.count`, `app.kinds.<i>.{kind, label, ext}` | the kinds a dataset can be current of | each library's init |
+| `app.results.count`, `app.results.<n>.{out, item, kind, label, from, shown, current, also}` | the tools' results | each library's init |
 
 **Rules:**
 - Only the model writes `app.sets`, `app.current.*` and `data.<kind>`. Tools read `data.<kind>`.
@@ -68,10 +71,21 @@ An app's datasets are slots on the state tree. Today arimol's library (`arimol-*
   each new result into a new slot.
 - **Kinds** are `molecule`, `volume` and `geometry` (arimol, arirov) and `poses` (aridock). A kind
   is also the item its data is under: `data.<slot>.<kind>`.
-- **Proposed, for when the model moves to libcvc:** today the kinds, their save extensions and the
-  tools' outputs are lists in arimol's functions (`arimol-kinds`, `arimol-save-name`,
-  `arimol-outputs`). They become tables that each app adds rows to in its init:
-  `app.kinds.<kind>.{label, ext}` and `app.results.<n>.{out, item, kind, label, from}`.
+- **Kinds and results are tables** each app adds rows to in its init, after the libraries' inits
+  (step 2, transfix/TexMol#14):
+  - `app.kinds.<i>`: `kind`; `label`, what the status line calls it (`poses`: "docking run");
+    `ext`, the extension Save starts from. A dataset's kind is the first kind in the table whose
+    item it has. `(arimol-def-kind KIND LABEL EXT)` adds a row, or changes KIND's.
+  - `app.results.<n>`: `out`, the output dataset `data.<out>` a tool puts results in; `item`, the
+    output there; `kind`, the new dataset's; `label`, its name before the input's (the current
+    dataset of kind `from`); `shown` (`1` drawn, `0` not); `current` (`yes`, `first` when none of
+    its kind is current, `no`); `also`, a dataset the result is put in as well, its slot at
+    `app.<also>.slot` (`hls`), or "". `(arimol-def-result OUT ITEM KIND LABEL FROM SHOWN CURRENT
+    ALSO)` adds a row, or changes OUT and ITEM's, and makes `data.<out>` the first time OUT is named.
+  - They are indexed rows, as `app.sets` and `app.jobs` are, rather than keyed by kind: the order
+    decides a dataset's kind, and `state-children` lists every descendant, not a node's rows.
+  - The Data window's combos are a unit, `arimol_current_combo` (args `kind`, `label`, `tooltip`),
+    and the window has a slot, `more`, for an includer's combos for its kinds.
 
 ## 3. Roles: receptor, ligand, docking run, pose
 
@@ -94,21 +108,23 @@ An app's datasets are slots on the state tree. Today arimol's library (`arimol-*
 ### arimol
 
 - **Units:**
-  - `arimol_data_browser` (args `id`, `title`);
+  - `arimol_data_browser` (args `id`, `title`; slot `more`);
+  - `arimol_current_combo` (args `kind`, `label`, `tooltip`);
   - the dataset dialogs: `arimol_open_dialog`, `arimol_alert`, `arimol_rename_dialog`,
     `arimol_save_dialog`;
   - `arimol_jobs` (args `id`, `title`);
   - its menus: `arimol_file_menu`, `arimol_view_menu`, `arimol_surfaces_menu`,
     `arimol_tools_menu`, `arimol_docking_menu`.
-- **Functions an includer calls:** `arimol-init` once; `arimol-tick` and `arimol-take-pdb` each
-  frame. The library's header lists the rest.
+- **Functions an includer calls:** `arimol-init` once, then `arimol-def-kind` and
+  `arimol-def-result` for its own rows (§2); `arimol-tick` and `arimol-take-pdb` each frame. The
+  library's header lists the rest.
 - **Keys of its own:**
   - `app.view.{molecule, render, hls}`;
   - `app.hls.slot`, `app.reframe`, `app.framed`;
   - `app.pdb.*`, the RCSB window's;
   - `app.seen.<out>`, `app.taken.<out>`.
 - **Its tools:**
-  - output datasets `su_out`, `hl_out`, `pt_out` and `ss_out`;
+  - output datasets `su_out`, `hl_out`, `pt_out` and `ss_out`, rows of `app.results`;
   - their components' `job` args: `mol_surface`, `hls_surface`, `pocket_tunnel` and
     `secondary_structures`.
 - **Scene nodes its functions drive:**
@@ -172,8 +188,8 @@ An app's datasets are slots on the state tree. Today arimol's library (`arimol-*
 
 ## 7. Steps
 
-1. **arimol's library:** transfix/TexMol#13 (in review).
-2. **The tables:** §2's proposed tables in arimol's library, in place of its lists.
+1. **arimol's library:** transfix/TexMol#13, merged 2026-12-21.
+2. **The tables:** §2's tables in arimol's library, in place of its lists: transfix/TexMol#14.
 3. **aridock,** in transfix/F2Dock:
    - its library and `main.ari`;
    - the docking part of arimol's library (the ligand, the pose and the Docking menu) moves there.
