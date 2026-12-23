@@ -956,7 +956,7 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
       << "a built-in's exception (ARIADNE_SPEC.md 11.3), not the writer's name";
 }
 
-// T1-1: (<- "path" v) writes through state-put, which the gate wraps as it wraps state-set, and
+// T1-1: (<- @path v) writes through state-put, which the gate wraps as it wraps state-set, and
 // (ref ...) reads through state-ref, a read-lane builtin.
 TEST(ServerDocumentTest, AClientProgramsAssignmentIsGatedAsItsWrites) {
   if (!ari::AppRuntime::have_yaml())
@@ -969,7 +969,7 @@ TEST(ServerDocumentTest, AClientProgramsAssignmentIsGatedAsItsWrites) {
   ASSERT_EQ(doc.read(path), "");
   doc.load(path);
 
-  const auto own = run_client(doc, "p1", "(<- \"score\" 5) (+ (ref \"score\") 1)");
+  const auto own = run_client(doc, "p1", "(<- @score 5) (+ (ref \"score\") 1)");
   step_until_done(doc, {own});
   ASSERT_TRUE(own->done);
   ASSERT_TRUE(own->outcome.ok) << own->outcome.code << ": " << own->outcome.message;
@@ -978,7 +978,7 @@ TEST(ServerDocumentTest, AClientProgramsAssignmentIsGatedAsItsWrites) {
   EXPECT_EQ(cvc::state::instance(app)("conf.rooms.standup.participants.p1.score").valueTypeName(),
             "int");
 
-  const auto pose = run_client(doc, "p1", "(<- \"pose\" \"teleported\")");
+  const auto pose = run_client(doc, "p1", "(<- @pose \"teleported\")");
   step_until_done(doc, {pose});
   ASSERT_TRUE(pose->done);
   EXPECT_FALSE(pose->outcome.ok);

@@ -31,8 +31,8 @@ enum class special_form : std::uint8_t {
   defclass,
   try_,
   raise,
-  and_,         // (and a b ...): stops at the first falsy argument
-  or_,          // (or a b ...): stops at the first truthy argument
+  and_,         // (and a b ...) or (&& a b ...): stops at the first falsy argument
+  or_,          // (or a b ...) or (|| a b ...): stops at the first truthy argument
   assign,       // (<- place value): set, a state write, or set-nth / set-attr, by the place
   assign_outer, // (<<- name value): the nearest enclosing scope that binds the name
   ref,          // (ref seg ...): the state node at the joined path
@@ -51,6 +51,10 @@ inline special_form special_form_of(std::string_view name) {
       candidate = sf::or_, spelled = "or";
     else if (name[0] == '<')
       candidate = sf::assign, spelled = "<-";
+    else if (name[0] == '&')
+      candidate = sf::and_, spelled = "&&"; // C's spelling of and
+    else if (name[0] == '|')
+      candidate = sf::or_, spelled = "||"; // C's spelling of or
     else
       candidate = sf::if_, spelled = "if";
     break;

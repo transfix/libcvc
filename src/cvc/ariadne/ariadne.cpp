@@ -944,11 +944,12 @@ namespace {
 constexpr const char *kReadLaneBuiltins[] = {
     // arithmetic / comparison / coercion / type predicates / logic
     "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "=", "!=", "int", "float", "str", "is-int",
-    "is-float", "is-string", "is-null", "is-list", "type-of", "not", "and", "or",
-    // bits on ints: pure scalars
-    "bit-and", "bit-or", "bit-xor", "bit-not", "shift-left", "shift-right",
+    "is-float", "is-string", "is-null", "is-list", "type-of", "not", "and", "or", "==", "&&", "||",
+    // bits on ints: pure scalars, under their names and C's
+    "bit-and", "bit-or", "bit-xor", "bit-not", "shift-left", "shift-right", "&", "|", "^", "~",
+    "<<", ">>",
     // bounded compound construction (by-reference; not the doubling materializers) + access
-    "list", "cons", "car", "cdr", "nth", "length", "dict", "get-attr",
+    "list", "cons", "car", "cdr", "nth", "length", "dict", "get-attr", "at",
     // side-effect-free state readers (state-data-get deep-copies; no aliasing, no callables;
     // state-json writes its document as sliced data steps, under the allocation limit)
     "state-get", "state-exists", "state-children", "state-data-get", "state-json",
@@ -1064,9 +1065,9 @@ public:
     // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
     // call the lane's builtins govern (a write finds no state-put here), and ref reads through
     // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
-    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
-        std::set<std::string>{"if", "begin", "and", "or", "let", "while", "for", "lambda", "defun",
-                              "set", "return", "quote", "yield", "break", "<-", "ref"}));
+    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(std::set<std::string>{
+        "if", "begin", "and", "or", "&&", "||", "let", "while", "for", "lambda", "defun", "set",
+        "return", "quote", "yield", "break", "<-", "ref"}));
     resolve_data_settings();
     // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
     // evaluator counts into a shard of its own, which this thread alone writes and which merges as
