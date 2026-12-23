@@ -38,6 +38,7 @@
 #include <cvc/state/state.h>                 // cvc::state::instance: <prefix>.ariadne.scene
 #include <cvc/state/state_exec/intrinsics.h> // document_scope::slot
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -597,8 +598,10 @@ public:
       return;
     local_user_tried_ = true;
     try {
+      const std::optional<cvc::physics::body_state> start = std::exchange(local_start_, {});
       local_user_ =
-          std::make_unique<local_user>(*realized_.app, *view_, *cam_, *world_worker_, *rules);
+          std::make_unique<local_user>(*realized_.app, *view_, *cam_, *world_worker_, *rules, "you",
+                                       std::string(), start ? &*start : nullptr);
       local_user_->set_gamepad(pad_);
       realized_.app->log(1, "ari: you walk in the scene's world, a participant of its local "
                             "holon\n");
@@ -616,6 +619,7 @@ public:
     local_user_tried_ = false;
   }
   const local_user *local_walker() const { return local_user_.get(); }
+  std::optional<cvc::physics::body_state> local_start_; // set_local_walk_start's, once
   void set_gamepad(SdlGamepad *pad) {
     pad_ = pad;
     if (local_user_)
@@ -1181,6 +1185,10 @@ void AriRuntime::set_local_walk(local_walk walk) {
     return;
   localWalk_ = walk;
   static_cast<GlSceneAdapter *>(scene_.get())->stop_local_user(); // made again at the next frame
+}
+
+void AriRuntime::set_local_walk_start(const cvc::physics::body_state &start) {
+  static_cast<GlSceneAdapter *>(scene_.get())->local_start_ = start;
 }
 
 const local_user *AriRuntime::local_walker() const {

@@ -3511,6 +3511,7 @@ scene:
       ford_depth: 0.3          # m of water a land vehicle may start in
       keel_clearance: 0.3      # m of water a boat needs under its draft
       shore_clearance: 0       # m of open water a boat needs past half its length
+      near: true               # a joiner from this document's world may start where it stood
       points:
         - { at: [-60, -60], heading: 45, team: 0, world: flat }   # heading: degrees from +x
         - { at: [60, 60], heading: -135, team: 1, archetype: humvee }
@@ -3544,6 +3545,10 @@ scene:
     ground changes): the open, dry, gentle spots nearest the middle (the origin, or the grid's
     centre when the origin is off it), 2 m clear of buildings, 4 m apart, each where a ray down
     lands on a ground body (a terrain, not a roof or a tree), taken first free, nearest first.
+    A joiner handed over from this same document's world (a world link, §9.8.10) asks to start
+    where it stood (`participants.<pid>.spawn_near`: x, y, heading and the document's SHA-256);
+    the relay starts it there when its own world comes from the same document and `near:` is
+    true (the default), and otherwise at a point as anyone.
     Only before there is any ground (a city still loading) does the 4 m ring round the origin
     serve. Either way its feet go on the first static surface
     straight down (`holon::ground_at`: a terrain, a building, a floor, never something that
@@ -4562,7 +4567,10 @@ requires:
 
 `AppRuntime::load` checks every entry before `init:` runs. If any required entry is
 missing, the load fails with one error that names them all. A missing `optional: true`
-entry warns. An entry is one of:
+entry warns (`optional requirement NAME is not available on this host`), which `ari test`
+reports as a note and does not fail a document on (§13). A `scene:` on a host with no scene
+adapter warns that the scene is ignored, unless `requires:` lists `gl.scene` as optional: that
+entry's warning already says so. An entry is one of:
 
 - a **capability token**, answered by the backend's `Capabilities` and the host:
 
@@ -9044,7 +9052,10 @@ processes.max    the most such processes at once (16); past it, a document is re
   application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
   application's memory cap beyond what it used as it started; past that it stops, *killed: out of
   memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
-  Linux. Elsewhere no platform confines the process yet, so every entry with a process of its own
+  Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
+  each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
+  the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
+  its N MiB)*. Elsewhere no platform confines the process yet, so every entry with a process of its own
   says so: from its first process, from each one it gets when opened again,
   and, for one moved out, from its move. `own` stays off by default until then.
 
@@ -11177,7 +11188,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 | verb | does |
 |---|---|
 | `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
-| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. A room's link also takes `calls` and `subscribe`, to serve the opener (below). |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. A room's link also takes `calls` and `subscribe`, to serve the opener (below). `world: #t` makes it a world link (below), which takes neither. |
 | `(relay-close H)` | closes it: `#t` when it was open. |
 | `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
 
@@ -11233,6 +11244,32 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   Even then it never signs with this device's keys or learns them (`device-sign-challenge`,
   `relay-device-key`), and `relay-open` reaches only a relay its own network does (a `net.origin`
   grant), as its `relay:` block does.
+- **A world link** (`world: #t`; ARIADNE_WORLDS.md §18.11) hands the user who walks the document's
+  world alone to the relay's room, and `relay-close` hands them back:
+
+  ```lisp
+  (state-set "t.h" (relay-open "grpc://relay.example:7700" (dict "room" "park" "world" #t)))
+  ...
+  (relay-close (state-get "t.h"))   ; the user walks the document's world again
+  ```
+
+  - **Who has one.** arigl, where it walks the user alone in the document's world (its `world:`
+    has `avatars:`, or `--walk`). Elsewhere, and with no user walking, `relay-open` refuses it.
+    One link holds the user at a time, and never a call's link.
+  - **Joining.** The user leaves the local holon, and arigl joins the room as them (`name`, else
+    `CVC_ARIADNE_NAME`, else `guest`), as its conference mode would. The relay places them at one
+    of its spawns, or where they stood when the relay runs the same document (the room's
+    `world_source` has the document's SHA-256) and its `spawns:` allow it (`near:`, below). The
+    link's `state` is `joined` once the relay has placed them.
+  - **The document's own world.** When the room runs the same document, the document's world
+    pauses (its pause key, as its pause button does) until the user is back. Otherwise it runs on.
+    The room's scene, avatars and vehicles are drawn as a conference draws them.
+  - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
+    in the local holon: where the relay last had them when the room runs the same document, else
+    where they left it. A link the relay has been gone from for 20 s has `ended` (it dials again
+    meanwhile).
+  - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
+    under the room's (paused, so they hold still).
 
 #### 9.8.11 Media on a link: `link:`
 
@@ -11616,9 +11653,11 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   `load:`s and `import:`s, a colour table, a nested mount's document, its `data:` entries, its
   scene's files and its pictures and videos.
 - **Formats.** It loads only what the shipped documents load: `.ari` and `.aria` documents, PNG
-  and JPEG pictures, `.glb` and `.off` models, RawIV and MRC volumes, `.contour`, `.ser` and
-  `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
-  which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
+  and JPEG pictures, `.glb`, `.ply`, `.stl` and `.off` models (none of which names another file:
+  not an `.obj`, whose `.mtl` a read from its bytes would still open from the disk, nor a
+  `.gltf`), RawIV and MRC volumes, `.contour`, `.ser` and `.cvcc` contours, `.vgr` point
+  classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages, which the registry's SHA-256
+  checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
   A `data:` entry that names a generator refuses the mount (native code over its parameters); a
   granted `(data-generate)` runs, as it does for a local document: granting it trusts every
@@ -12675,7 +12714,32 @@ document's host verbs, functions (§6.6) and limits, save time. A running app gi
 (`ariadne.limits.action_max_time`). Under `ari test` every program may run as long as the run's
 `--timeout`, so a Debug build or a slow CI runner doesn't kill one that is merely slow, while the
 step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a document to what an app
-allows, and `0` lifts it. The tests run one at a time, in document order, starting
+allows, and `0` lifts it.
+
+The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §7.4), which a
+document cannot raise for its actions. A test that needs more (a long computation checked in one
+go, where an app would spread it over its ticks) says so itself, with the map form of its entry:
+its program in `run:` and its cap in `max_steps:` (a whole number, `0` for none):
+
+```yaml
+functions: |
+  (defun basel (n)
+    (set s 0.0)
+    (for k (range 1 (+ n 1)) (set s (+ s (/ 1.0 (* k k)))))
+    s)
+tests:
+  the_basel_sum:
+    max_steps: 100000          # 2000 terms: more than an action's 5000 steps
+    run: |
+      (assert (< (math.abs (- (basel 2000) 1.6444)) 1e-3))
+  ten_terms: (assert (< (math.abs (- (basel 10) 1.5498)) 1e-3))   # the run's cap
+```
+
+A test's own `max_steps:` replaces the run's cap for that test, a lower one too, so the other
+tests are still held to an app's. `--max-steps N` sets the run's cap (every program the run
+starts: its tests, actions and `init:`'s children), and `0` lifts it. Neither changes what an
+application allows: a document that does as much in an `on:` action fails there as it would
+have. The tests run one at a time, in document order, starting
 after `init:` and the first frame, and each starts once the one before has ended. A test fails
 when it raises an exception it doesn't catch, or is killed (a step or time cap, a syntax error).
 The rest still run. The loader's free-head check (§5.7) covers test programs too, in a run of the
@@ -12699,7 +12763,9 @@ program it starts, or runs a fixed number of frames with `--frames`.
 A document **fails** when:
 
 - its load fails, or warns (an unknown widget, no `meta.min_libcvc`, a failed `init:`, a free
-  head the host lacks, ...);
+  head the host lacks, ...). An `optional: true` entry of its `requires:` (or a module's) that the
+  host lacks is not a failure: the document said it copes, and `(has? NAME)` tells its programs.
+  The report lists each one as a `note:` line under the document's;
 - a program raises an exception nothing catches (an `assert` included) or is killed: an `on:`
   action, a resident (`on_tick:`, ...), or a read-lane expression that fails. The run stops at
   the first such warning;
@@ -12719,13 +12785,16 @@ before the first document.
 `--mounted` runs each document as an application instead: the one entry of a shell document made
 for the run, whose `mounts:` slot grants it what it would hold alone (every `delegate.*` and
 `extend.*` token and `net.origin`, §5.7). Its tests run in its scope, once it has opened; a
-refusal, or a warning its load posts, fails it. A document that passes both ways runs the same in
+refusal, or a warning its load posts (other than an optional requirement's), fails it. A document that passes both ways runs the same in
 a shell as on its own (ARIADNE_SHELL.md 4.5, `src/ari/tests/grants_component.ari`).
 
-The output is one line per document, then what failed, one line each, and a summary:
+The output is one line per document, then what failed, one line each, then its notes, and a
+summary:
 
 ```
 ok   tests/semver.ari (3 tests, 0.02 s)
+ok   tests/globe.ari (5 tests, 0.31 s)
+     note: optional requirement gl.scene (scene: blocks are realized (a scene adapter is present)) is not available on this host
 FAIL tests/search.ari (4 tests, 0.11 s)
      test 'bad' failed: AssertionError: assertion failed: one and one (at (assert (= (+ 1 1) 3) "one and one"))
      test 'raises' failed: RuntimeError: boom (at (error "boom"))
@@ -12737,9 +12806,16 @@ ari test: 3 documents, 2 failed
 Each failure line names its program: `test '<name>'`, `init:`, `on_tick:` (or another
 resident's lane), or for an `on:` action its text in brackets at the end (§2.4). `--tap` prints
 TAP version 13 instead: the plan, `ok N - doc # detail` or `not ok N - doc # detail`, and each
-failure as a `# ` line, with no summary. A document's own `(print ...)` output goes to stdout
-between the lines. `ari test` exits 0 when every document passed, 1 when any failed, and 2 on a
-usage error.
+failure as a `# ` line and each note as a `# note: ` line, with no summary.
+
+There is no skipped test. A test that needs what the host may lack checks `(has? NAME)` and
+checks what it can without it, as the document's own programs do (the earth's tests read the
+scene's matrices only `(if (has? "gl.scene") ...)`), and the notes say what the host lacked. The
+report has a line per document, not per test, so a skip would only be a count, and a test the
+host cannot run at all belongs in a run on a host that can (`arigl test`).
+
+A document's own `(print ...)` output goes to stdout between the lines. `ari test` exits 0 when
+every document passed, 1 when any failed, and 2 on a usage error.
 
 **Stubbing host verbs: `cvc://testing/stubs.ari`.** A document's code calls host verbs that a test
 cannot use as they are: `ari` has no relay for the room and chat verbs, and a test of what a
@@ -12855,11 +12931,11 @@ tests:
 ```
 
 What a test is, when a document fails, the flags (`--tap`, `--mounted`, `--timeout`, `--frames`,
-`--action-time`, `--net`...) and the report are `ari test`'s: both hosts run a document through
-[`host_test.h`](../inc/cvc/ariadne/host_test.h)'s `DocumentTest`, and the report's summary names
-the host (`arigl test: 2 documents, 0 failed`). `--terminal`, `--png`, `--mp4` and `--shell` are
-refused with `test`. A job that takes longer than 30 s wants a longer `--timeout`. The released
-`arigl` package runs it, so an application that lives in its own repository (arirov in
+`--action-time`, `--max-steps`, `--net`...) and the report are `ari test`'s: both hosts run a
+document through [`host_test.h`](../inc/cvc/ariadne/host_test.h)'s `DocumentTest`, and the report's
+summary names the host (`arigl test: 2 documents, 0 failed`). `--terminal`, `--png`, `--mp4` and
+`--shell` are refused with `test`. A job that takes longer than 30 s wants a longer `--timeout`. The
+released `arigl` package runs it, so an application that lives in its own repository (arirov in
 transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
 (llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 
@@ -12947,7 +13023,8 @@ calls). The steps run after each frame's drain and layout, so a step sees the sc
 out, and what it did shows in the next frame. A wait that is met lets the next step go in the
 same frame. `Ctrl+C` in a script is a key, not an interrupt. The case runs in its turn among the
 document's tests, which share one state tree, so a later test sees what an earlier one typed.
-Under `--mounted`, waits read the application's scope and `run:` runs in it.
+Under `--mounted`, waits read the application's scope and `run:` runs in it. A script has no map
+form, so no `max_steps:` of its own: its `run:` steps run under the run's cap (`--max-steps`).
 
 A step that does not happen fails its test. The report gives the step (its number, and the step
 as written; a `run:` step by its kind alone), why, and the screen as it was last laid out:

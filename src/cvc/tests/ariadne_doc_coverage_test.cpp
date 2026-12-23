@@ -431,8 +431,8 @@ std::string fingerprint(const LoadResult &r) {
     for (const SceneNode &n : s.nodes)
       fingerprint(n, out);
   out << r.init_script << '\n' << r.on_tick_script << '\n';
-  for (const auto &t : r.tests)
-    out << t.first << '=' << t.second << '\n';
+  for (const TestSpec &t : r.tests)
+    out << t.name << '=' << t.program << '\n';
   for (const FunctionDef &f : r.functions)
     out << f.name << '=' << f.source << '\n';
   for (const DataSpec &d : r.data)
@@ -606,8 +606,8 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
           {"on_signal", &r.on_signal_script}})
       if (!script->empty())
         check(file + " " + what, *script);
-    for (const auto &[name, program] : r.tests)
-      check(file + " test " + name, program);
+    for (const TestSpec &t : r.tests)
+      check(file + " test " + t.name, t.program);
   }
   EXPECT_EQ(failures, 0u);
   EXPECT_GT(texts, 1000u);
@@ -1175,7 +1175,7 @@ TEST(AriadneDocCoverage, AProgramThatOpensWithACommentIsAProgram) {
     ASSERT_TRUE(r.ok) << r.error;
     ASSERT_EQ(r.tests.size(), 2u);
     // Each program counted by its own text, as the runtime does (run_init's cov_text, run_program).
-    for (const std::string *text : {&r.init_script, &r.tests[1].second, &r.tests[1].second}) {
+    for (const std::string *text : {&r.init_script, &r.tests[1].program, &r.tests[1].program}) {
       cov.doc.program_started(*text);
       cov.doc.program_ended(*text, program_end::ok);
     }

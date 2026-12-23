@@ -223,7 +223,7 @@ int usage(int code) {
   std::fprintf(code ? stderr : stdout,
                "usage: ari run|snapshot|check [flags] doc.ari [document args...]\n"
                "       ari test [flags] [--tap] [--mounted] [--timeout S] [--frames N]\n"
-               "                [--action-time S] doc.ari...\n"
+               "                [--action-time S] [--max-steps N] doc.ari...\n"
                "       ari validate [--structural-only] [--strict] [--json] doc.ari|-...\n"
                "       ari schema\n"
                "       ari info [--json] [--functions] [--backend B] [--graphics MODE]\n"
@@ -245,10 +245,12 @@ int usage(int code) {
                "test runs each document headless until it calls (quit code), its tests: block\n"
                "has run, --frames N frames, or --timeout S seconds (default 30). A document\n"
                "fails when it quits non-zero, a program raises an error nothing catches (an\n"
-               "assert, say), its load fails or warns, or it times out. One line per document,\n"
-               "with what failed and in which program; --tap prints TAP. Exits 1 if any failed.\n"
+               "assert, say), its load fails or warns, or it times out. An optional requires:\n"
+               "entry this host lacks is a note, not a failure. One line per document, with\n"
+               "what failed and in which program; --tap prints TAP. Exits 1 if any failed.\n"
                "A program may run as long as the timeout (a running app allows 0.1 s), or\n"
-               "--action-time S.\n"
+               "--action-time S, and take 5000 steps, or --max-steps N (a test's own\n"
+               "max_steps: wins).\n"
                "run, snapshot and check exit with the code a document passed to (quit code).\n"
                "\n"
                "validate checks each document against the .ari schema (ari schema prints it):\n"
@@ -409,7 +411,7 @@ cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
   cvc::app app;
   ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
   setup_media(app, o);
-  test.limit_action_time(app);
+  test.limit_actions(app);
   ari::FtxuiBackend backend{ari::FtxuiBackend::Options{}};
   for (const auto &[name, file] : o.images) {
     try {

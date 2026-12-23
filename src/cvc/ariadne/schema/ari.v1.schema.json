@@ -316,14 +316,15 @@
         "tests": {
           "anyOf": [
             {"type": "null"},
-            {
-              "type": "object",
-              "patternProperties": {
-                "^.*$": {"anyOf": [{"type": "string", "minLength": 1}, {"$ref": "#/$defs/input_script"}]}
-              }
-            }
+            {"type": "object", "patternProperties": {"^.*$": {"anyOf": [
+              {"type": "string", "minLength": 1},
+              {"type": "object", "required": ["run"], "additionalProperties": false,
+               "properties": {"run": {"type": "string", "minLength": 1},
+                              "max_steps": {"type": "integer", "minimum": 0}}},
+              {"$ref": "#/$defs/input_script"}
+            ]}}}
           ],
-          "description": "name: program, or a list of input steps (docs/ARIADNE.md §13, scripted input); ari test runs each."
+          "description": "name: program, name: {run: program, max_steps: N}, or a list of input steps (docs/ARIADNE.md §13, scripted input); ari test runs each."
         },
         "needs": {
           "$ref": "#/$defs/strings",

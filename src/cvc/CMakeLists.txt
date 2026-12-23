@@ -2079,6 +2079,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/host_test.h
   ../../inc/cvc/ariadne/input_script.h
   ../../inc/cvc/ariadne/term_event.h
+  ../../inc/cvc/ariadne/test_spec.h
   ../../inc/cvc/ariadne/scene_adapter.h
   ../../inc/cvc/ariadne/bind.h
   ../../inc/cvc/ariadne/loader.h

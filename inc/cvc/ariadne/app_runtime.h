@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -45,6 +46,13 @@ struct LoadResult;  // the loaded document (loader.h)
 class ScriptEngine; // a scripting host's language engine (script_engine.h)
 class ScriptLane;
 struct world_rules; // what a world's avatars move under (world_rules.h)
+
+// docs/ARIADNE.md §13: whether a load warning says only that this host lacks an entry the
+// document (or one of its modules) listed as optional in requires: ("optional requirement NAME
+// is not available on this host"; a leading "ari: " is allowed). `ari test` and `arigl test`
+// report such a warning as a note and do not fail the document on it: the document said it copes,
+// and (has? NAME) tells its programs.
+bool is_optional_requirement_warning(std::string_view warning);
 
 class AppRuntime {
 public:
@@ -286,9 +294,9 @@ public:
   // such a document (arisrvx check) asks here. False before a load, and when load() threw.
   bool init_failed() const;
 
-  // The last load()ed document's tests: block, name -> program in document order (`ari test`
-  // runs each with runtime().run_program).
-  const std::vector<std::pair<std::string, std::string>> &tests() const;
+  // The last load()ed document's tests: block, in document order (`ari test` runs each with
+  // runtime().run_program, under its own step cap when it has one).
+  const std::vector<TestSpec> &tests() const;
   // Its tests: cases written as a list of input steps (docs/ARIADNE.md §13), by name. Each has an
   // empty program in tests(): `ari test` plays the script in its place.
   const std::map<std::string, InputScript> &test_inputs() const;
@@ -617,12 +625,12 @@ private:
   std::string invocation_;
   bool validateArgs_ = true;
   bool hasArgsBlock_ = false;
-  bool initFailed_ = false;                                // init_failed
-  std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
-  std::map<std::string, InputScript> test_inputs_;         // ... its scripted cases (§13)
-  std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order
-  std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order
-  std::vector<MountHook> mountHooks_;                      // add_mount_hook, in order
+  bool initFailed_ = false;                        // init_failed
+  std::vector<TestSpec> tests_;                    // the document's tests: block
+  std::map<std::string, InputScript> test_inputs_; // ... its scripted cases (§13)
+  std::vector<LoadHook> loadHooks_;                // add_load_hook, in order
+  std::vector<std::function<void()>> frameHooks_;  // add_frame_hook, in order
+  std::vector<MountHook> mountHooks_;              // add_mount_hook, in order
   // load()'s part for them: unload what the last document loaded, then hand each its block.
   void run_script_blocks(LoadResult &lr, const std::string &path);
   // docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16) what this runtime keeps across runs
