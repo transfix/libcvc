@@ -502,10 +502,12 @@ struct RichTextOptions {
 };
 // What the user did to a rich text's links this frame: `clicked` is the link activated (a click,
 // a tap, or Enter / Space on the one with keyboard focus), -1 none; `hovered` the one under the
-// pointer, -1 none.
+// pointer, -1 none. `missing_glyph`: a character the backend's font has no glyph for, which it
+// drew as a box (the first it met), 0 none; the core warns of one once a document.
 struct RichTextEvent {
   int clicked = -1;
   int hovered = -1;
+  std::uint32_t missing_glyph = 0;
 };
 
 // What a surface can and cannot do. AppRuntime::load checks a document's

@@ -234,6 +234,33 @@ TEST(AriadneHostCli, ActionTimeIsSecondsFromZero) {
   }
 }
 
+// ari test's --max-steps: a program's step cap, 0 for none; unset (below 0) means the app's
+// default (ariadne.limits.action_max_steps, 5000).
+TEST(AriadneHostCli, MaxStepsIsAWholeNumberFromZero) {
+  const char *none[] = {"ari", "test", "a.ari"};
+  EXPECT_LT(parse_host_args(3, none).max_steps, 0); // the app's default
+  for (const auto &[text, steps] : {std::pair<const char *, std::int64_t>{"50000", 50000},
+                                    {"0", 0},
+                                    {"5000000000", 5000000000LL}}) {
+    const char *argv[] = {"ari", "test", "--max-steps", text, "a.ari"};
+    const HostOptions o = parse_host_args(5, argv);
+    EXPECT_TRUE(o.error.empty()) << o.error;
+    EXPECT_EQ(o.max_steps, steps) << text;
+    EXPECT_EQ(o.doc, "a.ari");
+  }
+  const char *joined[] = {"ari", "test", "--max-steps=7", "a.ari"};
+  EXPECT_EQ(parse_host_args(4, joined).max_steps, 7);
+  for (const char *bad : {"-1", "lots", "1e5", "2.5"}) {
+    const char *argv[] = {"ari", "test", "--max-steps", bad, "a.ari"};
+    EXPECT_NE(
+        parse_host_args(5, argv).error.find("--max-steps needs a whole number of steps, 0 or more"),
+        std::string::npos)
+        << bad;
+  }
+  const char *empty[] = {"ari", "test", "--max-steps", "", "a.ari"};
+  EXPECT_FALSE(parse_host_args(5, empty).error.empty()); // the option parser's own refusal
+}
+
 TEST(AriadneHostCli, InfoTakesNoDocument) {
   const char *info[] = {"ari", "info", "--json"};
   const HostOptions o = parse_host_args(3, info, {"--json"});
@@ -1600,7 +1627,7 @@ TEST(AriadneTests, AppRuntimeKeepsTheTestsBlock) {
   set_test_run(app, true); // §13 in a test run, the free-head preflight covers a test's program too
   const std::vector<std::string> warnings = art.load(doc.string());
   ASSERT_EQ(art.tests().size(), 2u);
-  EXPECT_EQ(art.tests()[1].first, "two");
+  EXPECT_EQ(art.tests()[1].name, "two");
   bool named = false;
   for (const std::string &w : warnings)
     named = named || w.find("test 'two' calls (nope ...)") != std::string::npos;

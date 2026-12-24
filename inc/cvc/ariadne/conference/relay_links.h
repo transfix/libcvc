@@ -28,17 +28,23 @@
 //                                                  new token).
 //                                           token  a room token, and room its room (standup).
 //                                           name   the start of its participant id (call, link).
+//                                           world  #t: the link carries the user who walks the
+//                                                  document's world alone into the room, where
+//                                                  the relay's world holds them; relay-close
+//                                                  hands them back (a world link, below).
 //                                           calls  #t: the link serves its opener's scope, as a
 //                                                  relay: block does. The scope's room-call and
 //                                                  room-run go through it while it is open
 //                                                  (unavailable until it joins), and its relay
 //                                                  status is at <scope>.relay. One link serves a
-//                                                  scope at a time. Not on a call's link.
+//                                                  scope at a time. Not on a call's link or a world
+//                                                  link.
 //                                           subscribe  published namespaces to mirror (a name or
 //                                                  a list), linked read-only under the opener's
 //                                                  scope; it implies calls.
 //   (relay-close H)                       closes the link; #t when it was open. A scope it served
-//                                         calls through its relay: block's again, or none.
+//                                         calls through its relay: block's again, or none; a
+//                                         world link's user is handed back.
 //   (device-sign-challenge URL CHALLENGE) signs a TX.WTF instance's guest challenge with this
 //                                         device's key for URL, the instance's base URL, and
 //                                         returns {key, signature} in base64url. The signed
@@ -58,6 +64,14 @@
 // uses it (relay-close, and a room verb given its handle), and it closes as that document loads
 // again or that application closes. With more than one relay in the app, each link, and the
 // relay: block's, sends only its own participant's subtree and takes only its own room's.
+//
+// A world link (ARIADNE_WORLDS.md section 18.11) is the host's: a host that walks a user in the
+// document's world (arigl's local holon) gives its hand-over (set_world_link_host), and a host with
+// none refuses world: #t. One link holds the user at a time, and never a call's. Opened, the host
+// takes the user out of its local holon and into the relay's room, at the relay's spawn, or
+// where they were when the relay runs the same document (spawn_near, holon_sync.h). Closed, or
+// ended (refused, or lost past the host's grace), the user walks locally again. Its status leaves
+// are the host's conference's.
 //
 // A sandboxed application (file:, remote:) calls these only where its shell entry grants them by
 // name (sandbox.h, SH12). Even then it never signs with this device's keys or learns them
@@ -84,6 +98,23 @@ class room_media_client;
 // opens. The links close as `rt` goes.
 void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host,
                         std::function<void()> narrow_host = {});
+
+// A host's hand-over of its walking user (a world link, above). All three are called on the
+// frame's thread, under the links' lock: they must not call the verbs. JOIN starts the hand-over
+// to J's relay (it may finish at a later frame): "" or why not. STATUS is where it stands:
+// connecting, joined or ended, the error, the user's pid and the room. LEAVE hands the user back
+// to the local holon (once per link).
+struct relay_join;
+struct world_link_status {
+  std::string state, error, pid, room;
+};
+struct world_link_host {
+  std::function<std::string(const relay_join &)> join;
+  std::function<world_link_status()> status;
+  std::function<void()> leave;
+};
+// Give APP's links (attach_relay_links) the host's hand-over; false when the app has no links.
+bool set_world_link_host(cvc::app &app, world_link_host host);
 
 // What `link:` names for the relay: block a document holds (the media verbs, stream_view).
 constexpr const char *kRelayBlockLink = "relay";

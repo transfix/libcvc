@@ -11,12 +11,17 @@
 //   plan.shapes.top.kind = rect     plan.shapes.top.parent = table     plan.shapes.top.x = -1 ...
 //
 // read_canvas reads it from an app's state tree; parse_canvas_shape reads one shape's leaves from
-// anywhere. build_canvas turns the shapes into geometry; canvas_prims_in_box maps it into a box's
-// pixels; canvas_hit finds the shape under a point; rasterize_canvas draws primitives into pixels.
+// anywhere. build_canvas turns the shapes into geometry (CanvasBuilder keeps each shape's between
+// builds, CV1b); canvas_prims_in_box maps it into a box's pixels; canvas_hit finds the shape under
+// a point; rasterize_canvas draws primitives into pixels.
+//
+// CV1b (section 13) adds a text's paragraph (runs, wrap, alignment, rotation), the image leaves for
+// sprite sheets (clip, sheet, frame, sampling), the `sprites` kind and the incremental builder.
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -38,8 +43,12 @@ inline constexpr std::size_t kCanvasMaxVertices = 262144; // in a canvas, after 
 inline constexpr int kCanvasMaxDepth = 16;                // groups around a shape
 inline constexpr std::size_t kCanvasMaxText = 1024;       // bytes of a text
 inline constexpr std::size_t kCanvasMaxStops = 16;        // colours of a gradient
-inline constexpr std::size_t kCanvasMaxImages = 64;       // pictures in a canvas
+inline constexpr std::size_t kCanvasMaxImages = 64;       // distinct pictures in a canvas
 inline constexpr double kCanvasMaxNumber = 1e9;           // a number's size; finite
+inline constexpr std::size_t kCanvasMaxRuns = 4096;       // runs of a text (CV1b)
+inline constexpr std::size_t kCanvasMaxRunsText = 65536;  // bytes of a text's runs together
+inline constexpr std::size_t kCanvasMaxInstances = 16384; // instances of a sprites batch
+inline constexpr int kCanvasMaxSheet = 1024;              // cells of a sheet across or down
 
 // ── colours and paints ──────────────────────────────────────────────────────────────────────────
 
@@ -113,7 +122,19 @@ CanvasAffine canvas_view_map(double box_w, double box_h, const CanvasView &view,
 
 // ── the shape model (section 3.2) ───────────────────────────────────────────────────────────────
 
-enum class CanvasKind { Rect, Circle, Ellipse, Line, Polyline, Polygon, Path, Text, Image, Group };
+enum class CanvasKind {
+  Rect,
+  Circle,
+  Ellipse,
+  Line,
+  Polyline,
+  Polygon,
+  Path,
+  Text,
+  Image,
+  Group,
+  Sprites
+};
 enum class CanvasCap { Butt, Round, Square };
 enum class CanvasJoin { Miter, Round, Bevel };
 enum class CanvasRule { NonZero, EvenOdd };
@@ -131,6 +152,20 @@ struct CanvasPathSeg {
 // the commands before it are kept and `*why` says where it stopped (empty when all of it read).
 // Past kCanvasMaxCommands commands or kCanvasMaxPoints points it stops too, and returns false.
 bool parse_canvas_path(std::string_view d, std::vector<CanvasPathSeg> &out, std::string *why);
+
+// One run of a text's paragraph (CV1b, section 13.3): what a `text:`'s run has (its text, its
+// style, a link's href and tooltip), plus a colour and a size of its own.
+struct CanvasRun {
+  std::string text, href, tooltip;
+  unsigned style = 0; // text_style bits: bold 1, italic 2, code 4
+  bool color_given = false;
+  CanvasColor color;
+  float size = 0.0f; // px; 0 takes the shape's
+  bool operator==(const CanvasRun &o) const {
+    return text == o.text && href == o.href && tooltip == o.tooltip && style == o.style &&
+           color_given == o.color_given && color == o.color && size == o.size;
+  }
+};
 
 struct CanvasShape {
   std::string name;
@@ -152,6 +187,27 @@ struct CanvasShape {
   CanvasBaseline baseline = CanvasBaseline::Top;
   std::string src, auth;
   CanvasFit fit = CanvasFit::Contain;
+
+  // text (CV1b): its runs (a plain `text` is one run when there are none); the width its lines
+  // wrap at (px; 0 breaks only at '\n'); at most max_lines lines (0: any), the last one ending in
+  // an ellipsis; each line placed within the paragraph's box by `align`; lines line_height sizes
+  // apart.
+  std::vector<CanvasRun> runs;
+  double wrap = 0.0;
+  int max_lines = 0;
+  CanvasAnchor align = CanvasAnchor::Start;
+  float line_height = 1.2f;
+  // image and sprites (CV1b, section 13.5): the part of the picture drawn (`clip`, picture px), a
+  // sheet of cols x rows equal cells within it and the cell drawn (`frame`, counted along the
+  // rows), and nearest sampling for pixel art.
+  bool clip_given = false;
+  double clip[4] = {0, 0, 0, 0};
+  int cols = 0, rows = 0; // 0: no sheet
+  int frame = 0;
+  bool nearest = false;
+  // sprites: each instance's centre (x y pairs) and, in lists that repeat their last entry when
+  // shorter, its frame, angle (degrees), scale and alpha. Each is w x h about its centre.
+  std::vector<double> at, frames, angles, scales, alphas;
 
   // What every shape takes.
   CanvasPaint fill, stroke;
@@ -197,6 +253,9 @@ std::vector<CanvasShape> read_canvas(app &ctx, const std::string &bind,
 
 // How long a text is and how tall a line of it, in px, at size_px.
 using CanvasMeasure = std::function<std::array<float, 2>(const std::string &text, float size_px)>;
+// The same in a style (text_style bits), for a backend whose bold or code is wider (CV1b).
+using CanvasStyledMeasure =
+    std::function<std::array<float, 2>(const std::string &text, float size_px, unsigned style)>;
 // 0.6 em a character (UTF-8 code points) by 1.2 em: what the core assumes without a backend's.
 std::array<float, 2> canvas_measure_default(const std::string &text, float size_px);
 
@@ -220,13 +279,33 @@ struct CanvasStroke {
   float width_px = 1.0f;
   std::uint32_t rgba = 0;
 };
-// One line of text, upright, at its anchor, never scaled or rotated (section 3.4).
-struct CanvasText {
-  float x = 0, y = 0, size_px = 0;
+// A piece of a paragraph's line: some of one run's text, drawn in its style, colour and size.
+// Its y is the top of its em box, set so the pieces of a line share a baseline (0.8 em down).
+struct CanvasTextPiece {
+  std::string text;
+  float x = 0, y = 0; // its top left from the paragraph's box's, px, before the turn
+  float w = 0;        // as measured
+  float size_px = 0;
+  float line_y = 0, line_h = 0; // its line's top (from the box's) and height
   std::uint32_t rgba = 0;
+  unsigned style = 0; // text_style bits
+  int link = -1;      // into CanvasText::links; -1 none
+};
+// A text's paragraph (section 3.4; CV1b, 13.3): its lines laid out by rich_text.h, never scaled,
+// turned about its anchor by `angle` where a backend draws vectors (upright in a terminal).
+struct CanvasText {
+  float x = 0, y = 0, size_px = 0; // its anchor; its own size
+  std::uint32_t rgba = 0;          // its own colour (a run's may differ)
   CanvasAnchor anchor = CanvasAnchor::Start;
   CanvasBaseline baseline = CanvasBaseline::Top;
-  std::string text;
+  std::string text;   // all its runs' text, one after another
+  float angle = 0.0f; // radians, from the box's x axis toward its y axis
+  // Its box (as wide as its widest line, as tall as its lines), from the anchor, px, before the
+  // turn; its pieces are placed from the box's top left.
+  float box_x = 0, box_y = 0, box_w = 0, box_h = 0;
+  std::vector<CanvasTextPiece> pieces;
+  std::vector<std::string> links;     // each link's href, in the order its runs come
+  std::vector<std::string> link_tips; // each link's tooltip (its href when it has none)
 };
 // A picture on a quad (a parallelogram: its box under the shape's transform), corners in the
 // order top left, top right, bottom right, bottom left of the box; `fit` places the picture in
@@ -237,16 +316,36 @@ struct CanvasImage {
   float uv[8] = {0, 0, 1, 0, 1, 1, 0, 1};
   float opacity = 1.0f;
   CanvasFit fit = CanvasFit::Contain;
+  // CV1b: the part of the picture drawn (picture px), the sheet within it and its cell, and
+  // whether it is sampled at the nearest texel (pixel art) or blended (linear).
+  bool clip_given = false;
+  float clip[4] = {0, 0, 0, 0};
+  int cols = 0, rows = 0, frame = 0;
+  bool nearest = false;
+};
+// A sprites batch (CV1b, section 13.5): one picture drawn on many quads, in their order.
+struct CanvasSprites {
+  std::string image;
+  std::vector<float> quads;         // 8 floats an instance, its corners as a CanvasImage's
+  std::vector<std::int32_t> frames; // one an instance: its cell of the sheet
+  std::vector<float> alphas;        // one an instance, the shape's opacity in it
+  bool clip_given = false;
+  float clip[4] = {0, 0, 0, 0};
+  int cols = 0, rows = 0;
+  bool nearest = false;
 };
 struct CanvasPrim {
   int shape = -1; // index into the geometry's shapes
-  std::variant<CanvasFill, CanvasStroke, CanvasText, CanvasImage> what;
+  std::variant<CanvasFill, CanvasStroke, CanvasText, CanvasImage, CanvasSprites> what;
 };
 
 // The picture's quad and texture coordinates once the picture's size (img_w x img_h px) is known:
-// contain shrinks the quad to keep the aspect (centred), cover keeps the quad and crops the
-// picture, fill stretches it.
+// its clip and its sheet's frame pick the part drawn; then contain shrinks the quad to keep that
+// part's aspect (centred), cover keeps the quad and crops it, fill stretches it.
 CanvasImage canvas_image_placed(const CanvasImage &im, int img_w, int img_h);
+// Instance i's texture coordinates (as a CanvasImage's uv) once the picture's size is known: its
+// frame's cell, stretched over its quad. False when that part of the picture is empty.
+bool canvas_sprite_uv(const CanvasSprites &s, std::size_t i, int img_w, int img_h, float uv[8]);
 
 struct CanvasBuildOptions {
   // The box's px per canvas unit (the view map's max_scale): curves are flattened to 0.25 px.
@@ -255,6 +354,7 @@ struct CanvasBuildOptions {
   float text_size = 13.0f;                        // a text's size when it gives none
   CanvasColor text_color{1.0f, 1.0f, 1.0f, 1.0f}; // the default fill and stroke
   CanvasMeasure measure;                          // canvas_measure_default when empty
+  CanvasStyledMeasure measure_styled;             // when given, used in place of measure
 };
 
 // What one shape became, for hit testing, in canvas units.
@@ -271,6 +371,8 @@ struct CanvasShapeGeometry {
   std::vector<std::vector<double>> fill; // filled outlines, canvas units, closed, x y ...
   std::vector<std::pair<std::vector<double>, bool>> strokes; // centre lines and closed flags
   double stroke_width = 0.0;                                 // in its own units; 0 a hairline
+  std::vector<double> quads; // a sprites batch's instances, 8 numbers each, canvas units
+  int text = -1;             // a text's paragraph: its index in the prims
 };
 
 struct CanvasGeometry {
@@ -284,14 +386,44 @@ struct CanvasGeometry {
 // The geometry of the list: its order (section 3.3: `z`, then the name, a whole-number name as a
 // number; each group's members right after it), each shape's transform composed with its groups',
 // curves flattened, strokes outlined, fills triangulated under their rule, gradients split at their
-// stops. A `parent` that names no group, a loop or a chain deeper than kCanvasMaxDepth leaves the
-// shape out; past kCanvasMaxVertices or kCanvasMaxImages the rest is left out. Each with one
-// warning.
+// stops, texts laid out. A `parent` that names no group, a loop or a chain deeper than
+// kCanvasMaxDepth leaves the shape out; past kCanvasMaxVertices the rest is left out, and a shape
+// whose picture would be the (kCanvasMaxImages + 1)th distinct one. Each with one warning.
 CanvasGeometry build_canvas(std::vector<CanvasShape> shapes, const CanvasBuildOptions &opt,
                             std::vector<std::string> &warns);
 
+// What a build did (section 13.4): counts a test asserts, as they do not vary with the machine.
+struct CanvasBuildStats {
+  std::size_t shapes_built = 0;    // made anew: flattened, outlined, triangulated, laid out
+  std::size_t shapes_placed = 0;   // their kept geometry re-placed by their transform
+  std::size_t vertices_built = 0;  // flattened anew
+  std::size_t vertices_placed = 0; // moved by one affine each
+};
+
+// build_canvas that keeps each shape's geometry in its own units between builds, by name. A shape
+// whose drawing (every leaf but its place: transform, parent, z, hit, tip) and effective opacity
+// are as last time is re-placed by its transform, one affine a vertex, unless its scale in px
+// changed by more than 2 since it was flattened (section 4.3's rule, per shape). The options'
+// measure is taken to be the same from build to build: clear() when it changes.
+class CanvasBuilder {
+public:
+  CanvasBuilder();
+  ~CanvasBuilder();
+  CanvasBuilder(const CanvasBuilder &) = delete;
+  CanvasBuilder &operator=(const CanvasBuilder &) = delete;
+
+  CanvasGeometry build(std::vector<CanvasShape> shapes, const CanvasBuildOptions &opt,
+                       std::vector<std::string> &warns);
+  const CanvasBuildStats &stats() const; // the last build's
+  void clear();
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // The primitives mapped into a box by `view_map` (canvas_view_map): px, y down. Text keeps its
-// size; a hairline stays one px.
+// size and turns as the map turns its x axis; a hairline stays one px.
 std::vector<CanvasPrim> canvas_prims_in_box(const std::vector<CanvasPrim> &prims,
                                             const CanvasAffine &view_map);
 
@@ -303,13 +435,18 @@ struct CanvasHit {
   double cx = 0, cy = 0;            // the point in canvas units
   double lx = 0, ly = 0;            // in the named shape's own units (cx, cy for none)
   std::vector<std::string> parents; // the named shape's groups, innermost first
+  int index = -1;                   // a sprites batch's instance hit (the last drawn first)
+  int link = -1;                    // a text's link hit (its runs' order); -1 none
+  std::string href;                 // that link's href
 };
 // The topmost shape at the box point (px, py): by its fill under its rule, else within
-// max(width / 2, 3 px) of its stroke; a text by its measured box; a picture by its quad; `hit:
-// box` by its bounding box. `hit: none` passes through (a group's, its members too); a member of a
-// `hit: whole` group names the outermost such group.
+// max(width / 2, 3 px) of its stroke; a text by its paragraph's box (turned with it), and a link by
+// its pieces; a picture by its quad; a sprites batch by its instances' quads; `hit: box` by its
+// bounding box. `hit: none` passes through (a group's, its members too); a member of a `hit: whole`
+// group names the outermost such group. `opt` is the build's (a text is hit by the paragraph the
+// build laid out).
 CanvasHit canvas_hit(const CanvasGeometry &g, const CanvasAffine &view_map, double px, double py,
-                     const CanvasBuildOptions &opt);
+                     const CanvasBuildOptions &opt = {});
 
 // ── the coverage rasterizer (section 4.3) ───────────────────────────────────────────────────────
 

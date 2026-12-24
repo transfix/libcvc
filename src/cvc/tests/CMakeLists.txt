@@ -12,6 +12,8 @@ add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
 # ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
 add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
+# ari fmt (fmt.h, docs/CLEW.md): a document's programs written again, or converted to or from clew.
+add_executable(ariadne_fmt_test ariadne_fmt_test.cpp)
 add_executable(ariadne_doc_fetch_test ariadne_doc_fetch_test.cpp)
 add_executable(ariadne_scene_tf_test ariadne_scene_tf_test.cpp)
 add_executable(ariadne_runtime_test ariadne_runtime_test.cpp)
@@ -44,6 +46,9 @@ if(NOT MSVC)
   set_source_files_properties(ariadne_canvas_geometry_test.cpp
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
+# canvas_bench (plain main()): the canvas builder's work and time a frame (ARIADNE_CANVAS.md 13.4,
+# CV1b): times printed, never asserted.
+add_executable(canvas_bench canvas_bench.cpp)
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
 add_executable(ariadne_term_graphics_test ariadne_term_graphics_test.cpp)
 add_executable(ariadne_media_test ariadne_media_test.cpp)
@@ -576,6 +581,7 @@ set(TEST_TARGETS
   ariadne_loader_test
   ariadne_schema_test
   ariadne_doc_coverage_test
+  ariadne_fmt_test
   ariadne_doc_fetch_test
   ariadne_scene_tf_test
   ariadne_runtime_test
@@ -591,6 +597,7 @@ set(TEST_TARGETS
   ariadne_chart_test
   ariadne_heatmap_test
   ariadne_canvas_geometry_test
+  canvas_bench
   ariadne_settings_test
   ariadne_term_graphics_test
   ariadne_media_test
@@ -1048,6 +1055,13 @@ target_link_libraries(ariadne_doc_coverage_test
     GTest::gtest_main
 )
 
+target_link_libraries(ariadne_fmt_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(ariadne_loader_test
   PRIVATE
     cvc
@@ -1175,6 +1189,7 @@ target_link_libraries(ariadne_canvas_geometry_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(canvas_bench PRIVATE cvc)
 # It reads and (with CVC_UPDATE_GOLDEN=1) writes its goldens in src/cvc/tests/data/canvas-goldens.
 target_compile_definitions(ariadne_canvas_geometry_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
@@ -3825,6 +3840,7 @@ cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
 cvc_discover_tests(ariadne_doc_coverage_test)
+cvc_discover_tests(ariadne_fmt_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
 cvc_discover_tests(ariadne_scene_tf_test)
 cvc_discover_tests(ariadne_runtime_test)
@@ -4493,6 +4509,10 @@ if(TARGET state_exec_bench)
   add_test(NAME state_exec_bench_smoke COMMAND state_exec_bench --smoke)
   set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS state_exec_bench)
 endif()
+# canvas_bench (plain main()): --smoke runs each case for 2 frames at a tenth of its size and fails
+# on a build that did not do what its case expects (ARIADNE_CANVAS.md 13.4, CV1b).
+add_test(NAME canvas_bench_smoke COMMAND canvas_bench --smoke)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS canvas_bench)
 # relay_world_bench: --smoke runs one small scenario (20 kinematic vehicles, 2 people, 1 s) and
 # fails on implausible numbers, so the bench can't rot between real runs; 77 without yaml-cpp.
 if(TARGET relay_world_bench)

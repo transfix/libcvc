@@ -1966,6 +1966,9 @@ list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
 # ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).
 list(APPEND SOURCE_FILES ariadne/doc_coverage_report.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/doc_coverage.h)
+# ari fmt (fmt.h, docs/CLEW.md): a document's programs written again, or converted to or from clew.
+list(APPEND SOURCE_FILES ariadne/fmt.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/fmt.h)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
 # A chart's time x axis (x_time:): its ticks, readouts and ranges (chart_emit.cpp, chart_imgui.cpp).
@@ -2075,6 +2078,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/host_signals.h
   ../../inc/cvc/ariadne/host_warnings.h
   ../../inc/cvc/ariadne/host_test.h
+  ../../inc/cvc/ariadne/test_spec.h
   ../../inc/cvc/ariadne/scene_adapter.h
   ../../inc/cvc/ariadne/bind.h
   ../../inc/cvc/ariadne/loader.h

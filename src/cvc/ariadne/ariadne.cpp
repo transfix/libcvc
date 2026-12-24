@@ -944,11 +944,12 @@ namespace {
 constexpr const char *kReadLaneBuiltins[] = {
     // arithmetic / comparison / coercion / type predicates / logic
     "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "=", "!=", "int", "float", "str", "is-int",
-    "is-float", "is-string", "is-null", "is-list", "type-of", "not", "and", "or",
-    // bits on ints: pure scalars
-    "bit-and", "bit-or", "bit-xor", "bit-not", "shift-left", "shift-right",
+    "is-float", "is-string", "is-null", "is-list", "type-of", "not", "and", "or", "==", "&&", "||",
+    // bits on ints: pure scalars, under their names and C's
+    "bit-and", "bit-or", "bit-xor", "bit-not", "shift-left", "shift-right", "&", "|", "^", "~",
+    "<<", ">>",
     // bounded compound construction (by-reference; not the doubling materializers) + access
-    "list", "cons", "car", "cdr", "nth", "length", "dict", "get-attr",
+    "list", "cons", "car", "cdr", "nth", "length", "dict", "get-attr", "at",
     // side-effect-free state readers (state-data-get deep-copies; no aliasing, no callables;
     // state-json writes its document as sliced data steps, under the allocation limit)
     "state-get", "state-exists", "state-children", "state-data-get", "state-json",
@@ -1064,9 +1065,9 @@ public:
     // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
     // call the lane's builtins govern (a write finds no state-put here), and ref reads through
     // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
-    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
-        std::set<std::string>{"if", "begin", "and", "or", "let", "while", "for", "lambda", "defun",
-                              "set", "return", "quote", "yield", "break", "<-", "ref"}));
+    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(std::set<std::string>{
+        "if", "begin", "and", "or", "&&", "||", "let", "while", "for", "lambda", "defun", "set",
+        "return", "quote", "yield", "break", "<-", "ref"}));
     resolve_data_settings();
     // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
     // evaluator counts into a shard of its own, which this thread alone writes and which merges as
@@ -2669,6 +2670,9 @@ struct Runtime::Impl {
     // ARIADNE_SHELL.md 4.12 (SH14) the user's own input (a click, a key, a field's edit): false
     // for what the pointer leaving starts and for what a host or a test runs.
     bool input = true;
+    // Runtime::run_program's step cap, in place of ariadne.limits.action_max_steps (0: none).
+    // Empty: the tree setting's, as every other action's.
+    std::optional<std::uint64_t> max_steps;
   };
   std::vector<QueuedAction> queued_events;
 
@@ -2839,6 +2843,8 @@ struct Runtime::Impl {
   void emit_rich_text(const Widget &w, const char *label, bool &inner_click);
   std::vector<TextRunSpec> eval_runs(const std::string &expr);
   std::unordered_map<std::string, std::vector<TextRunSpec>> last_good_runs;
+  // §5.20 the documents (their prefixes) already warned of a character the font has no glyph for.
+  std::set<std::string> glyph_warned;
   // §5.11: publish a ready picture once per raster generation; keep a status: key current.
   void publish_media(const media::ImageView &v);
   void write_media_status(const std::string &status_path, const media::ImageView &v);
@@ -3895,8 +3901,8 @@ struct Runtime::Impl {
     std::vector<std::string> argv;
     // 4.12 the network origins it holds beyond its principal's (SH11's net_origins).
     std::vector<std::string> net_origins;
-    std::vector<std::pair<std::string, std::string>> tests; // its tests: (ari test --mounted)
-    std::vector<std::string> warnings;                      // what its last parse warned
+    std::vector<TestSpec> tests;       // its tests: (ari test --mounted)
+    std::vector<std::string> warnings; // what its last parse warned
     // 4.5 asking the user: what its slot puts to the user (picked by the entry, as it opened) and
     // what of it the user had allowed then; what it asks for that has no answer yet, and the
     // required ones among those, which hold it back (status asking, no wrapper) until answered.
@@ -7446,6 +7452,13 @@ void Runtime::Impl::emit_rich_text(const Widget &w, const char *label, bool &inn
     o.max_width = w.size.w.value; // size: N
   o.links = static_cast<int>(link_spec.size());
   const RichTextEvent ev = backend->rich_text(runs, o);
+  if (ev.missing_glyph != 0 && glyph_warned.insert(current_prefix()).second) {
+    char cp[16];
+    std::snprintf(cp, sizeof cp, "U+%04X", static_cast<unsigned>(ev.missing_glyph));
+    const std::string which = w.label.empty() ? "a text" : "text '" + w.label + "'";
+    warn_once("ari: " + which + ": the UI font has no glyph for " + cp +
+              ", drawn as a box (said once a document; a font that has it draws it: CVC_UI_FONT)");
+  }
   if (ev.clicked < 0 || ev.clicked >= o.links)
     return;
   // The link's: a run's own on_click (the document's list), else the text's on_link, with what
@@ -17073,7 +17086,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   if (l) {
     cvc::state &root = cvc::state::instance(app);
     std::vector<std::pair<std::string, se::value_t>> fields{
-        {"max_steps", se::value_t(static_cast<std::int64_t>(action_max_steps(root)))},
+        {"max_steps", se::value_t(static_cast<std::int64_t>(
+                          action.max_steps ? *action.max_steps : action_max_steps(root)))},
         {"max_time", se::value_t(action_max_time(root))},
         {"max_memory", se::value_t(static_cast<std::int64_t>(action_max_memory(root)))},
         {"lock_timeout", se::value_t(action_lock_timeout(root))}};
@@ -17150,7 +17164,7 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
     opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
-    opts.max_steps = action_max_steps(root);
+    opts.max_steps = action.max_steps ? *action.max_steps : action_max_steps(root);
     opts.max_time = action_max_time(root);
     opts.max_memory = max_bytes;
     // §6.6 its scope's functions first. Throws se::parse_error on a syntax error.
@@ -18098,17 +18112,20 @@ void Runtime::set_reactive_frame_budget(double seconds) {
   m_->reactive_budget = seconds > 0.0 ? seconds : 0.0;
 }
 
-void Runtime::run_program(std::string script, std::function<void(const std::string &)> done) {
+void Runtime::run_program(std::string script, std::function<void(const std::string &)> done,
+                          std::optional<std::uint64_t> max_steps) {
   Impl::QueuedAction a;
   a.event = std::move(script);
   a.prefix = m_->prefix;
   a.done = std::move(done);
   a.functions = m_->doc_functions;
+  a.max_steps = max_steps;
   m_->queued_events.push_back(std::move(a));
 }
 
 bool Runtime::run_program_in_mount(const std::string &as, std::string script,
-                                   std::function<void(const std::string &)> done) {
+                                   std::function<void(const std::string &)> done,
+                                   std::optional<std::uint64_t> max_steps) {
   for (const auto &[sub, slot] : m_->mount_slots_) {
     if (slot.as != as || !slot.wrapper)
       continue;
@@ -18117,6 +18134,7 @@ bool Runtime::run_program_in_mount(const std::string &as, std::string script,
     a.prefix = sub;
     a.done = std::move(done);
     a.input = false; // a host's program, not the user's input (ARIADNE_SHELL.md 4.12)
+    a.max_steps = max_steps;
     if (slot.wrapper->functions)
       a.functions = slot.wrapper->functions->prelude;
     m_->queued_events.push_back(std::move(a));

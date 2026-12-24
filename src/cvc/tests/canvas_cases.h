@@ -6,7 +6,8 @@
 // fuzz harness (fuzz/fuzz_canvas_list.cpp) takes them as its seeds.
 //
 // Every list draws over #11151c. The picture `checker` is the 8 x 8 checkerboard canvas_checker()
-// gives (red and white squares of 2 x 2 texels).
+// gives (red and white squares of 2 x 2 texels); `sheet` is canvas_sheet()'s 16 x 8 sprite sheet
+// (CV1b): 4 x 2 cells of 4 x 4 texels, each its own colour with a white top-left texel.
 #include <cstdint>
 #include <cvc/ariadne/canvas.h>
 #include <string>
@@ -343,6 +344,71 @@ up.kind=polygon
 up.points=8,1 9,1 8.5,2
 up.fill=linear-gradient(0deg, #2a78d6, #ffffff)
 )"},
+    // CV1b (section 13.5): a sheet's parts on images, by clip, by frame (one past the cells
+    // wraps, so does one below 0), and the two together; nearest sampling throughout.
+    {"image_sheet", 64, 64, "0,0,64,64", false, R"(a.kind=image
+a.x=2
+a.y=2
+a.w=28
+a.h=28
+a.src=sheet
+a.clip=4,0,8,8
+a.fit=fill
+a.sampling=nearest
+b.kind=image
+b.x=34
+b.y=2
+b.w=28
+b.h=28
+b.src=sheet
+b.sheet=4,2
+b.frame=6
+b.sampling=nearest
+c.kind=image
+c.x=2
+c.y=34
+c.w=28
+c.h=14
+c.src=sheet
+c.clip=0,4,16,4
+c.sheet=2,1
+c.frame=3
+c.fit=contain
+c.sampling=nearest
+d.kind=image
+d.x=36
+d.y=36
+d.w=24
+d.h=24
+d.src=sheet
+d.sheet=4,2
+d.frame=-1
+d.rotate=20
+d.origin=48,48
+d.sampling=nearest
+)"},
+    // A sprites batch: every frame of the sheet in a row, then three instances with a frame for
+    // all (a list of one), turned, scaled and faded by lists shorter than the batch.
+    {"sprites_batch", 64, 64, "0,0,64,64", false, R"(s.kind=sprites
+s.src=sheet
+s.sheet=4,2
+s.w=10
+s.h=10
+s.at=8,8 24,8 40,8 56,8 8,24 24,24 40,24 56,24
+s.frames=0 1 2 3 4 5 6 7
+s.sampling=nearest
+t.kind=sprites
+t.src=sheet
+t.sheet=4,2
+t.w=8
+t.h=8
+t.at=12,46 30,46 50,46
+t.frames=2
+t.angles=0 30 45
+t.scales=1 1.5 2
+t.alphas=1 0.5
+t.sampling=nearest
+)"},
 };
 
 // The list's lines as each shape's leaves, shapes in the order first named. A line with no '.'
@@ -389,6 +455,44 @@ inline std::vector<std::uint8_t> canvas_checker() {
     }
   return px;
 }
+
+// The 16 x 8 picture `sheet`, RGBA8: 4 x 2 cells of 4 x 4 texels, cell n (along the rows) in
+// colour n of a palette of 8, its top-left texel white, so a cell's part and its turn show.
+inline std::vector<std::uint8_t> canvas_sheet() {
+  static constexpr std::uint8_t kPalette[8][3] = {
+      {0xe3, 0x49, 0x48}, {0xed, 0xa1, 0x00}, {0x4c, 0xaf, 0x50}, {0x21, 0x96, 0xf3},
+      {0x9c, 0x27, 0xb0}, {0x00, 0xbc, 0xd4}, {0xff, 0xeb, 0x3b}, {0x79, 0x55, 0x48}};
+  std::vector<std::uint8_t> px(16 * 8 * 4);
+  for (int y = 0; y < 8; ++y)
+    for (int x = 0; x < 16; ++x) {
+      std::uint8_t *p = &px[(static_cast<std::size_t>(y) * 16 + x) * 4];
+      const int cell = (y / 4) * 4 + x / 4;
+      const bool corner = x % 4 == 0 && y % 4 == 0;
+      for (int c = 0; c < 3; ++c)
+        p[c] = corner ? 0xff : kPalette[cell][c];
+      p[3] = 0xff;
+    }
+  return px;
+}
+
+// The goldens' pictures, `checker` and `sheet`, as a CanvasImageLookup takes them, by name.
+struct Pictures {
+  std::vector<std::uint8_t> checker = canvas_checker(), sheet = canvas_sheet();
+  bool operator()(const std::string &name, int &w, int &h, const std::uint8_t *&px) const {
+    if (name == "checker") {
+      w = h = 8;
+      px = checker.data();
+      return true;
+    }
+    if (name == "sheet") {
+      w = 16;
+      h = 8;
+      px = sheet.data();
+      return true;
+    }
+    return false;
+  }
+};
 
 // The background every list draws over: #11151c.
 inline cvc::ariadne::CanvasColor background() {
