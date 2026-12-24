@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cvc/ariadne/data.h>    // a cvcpkg:// file: its package through the data store
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a built-in mesh is made here
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h>
@@ -32,6 +33,7 @@
 #include <cvc/model/model_file_io.h>
 #include <cvc/mol/blur.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/state/state.h>       // a package's store node: its status, sha256 and error
 #include <cvc/utility/algorithm.h> // cvc::iso: a molecule's surface
 #include <cvc/volume/volume.h>
 #include <cvc/world/generated_world.h> // source.heightfield.generator: a cvc::world terrain
@@ -39,12 +41,14 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional> // std::hash: a package with no sha256 yet
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace cvc {
 namespace ariadne {
@@ -147,8 +151,142 @@ std::optional<cvc::model> read_untrusted_model(cvc::app &app, const std::string 
 
 } // namespace
 
+bool scene_package_ref(const std::string &uri, std::string &package, std::string &path) {
+  constexpr std::string_view kScheme = "cvcpkg://"; // read-only: no static string to build
+  if (uri.compare(0, kScheme.size(), kScheme) != 0)
+    return false;
+  const std::string rest = uri.substr(kScheme.size());
+  const std::size_t org = rest.find('/');
+  if (org == std::string::npos || org == 0)
+    return false;
+  const std::size_t name = rest.find('/', org + 1);
+  if (name == std::string::npos || name == org + 1 || name + 1 >= rest.size())
+    return false;
+  package = std::string(kScheme) + rest.substr(0, name);
+  path = rest.substr(name + 1);
+  return true;
+}
+
+namespace {
+// A cvcpkg:// file's package as a data: entry: its files, fetched, checked and cached by its hash.
+// Its fetch is started only when its store node has never been loaded: DataStore::load starts one
+// that failed again, and a failed package (a 404, a bad sum) asked for every frame would be fetched
+// every frame. It stays failed for the run (DataStore::reload fetches it again).
+std::string package_node(cvc::app &app, const std::string &package) {
+  DataSpec spec;
+  spec.uri = package;
+  spec.as = "files";
+  const std::string node = std::string(kDataRoot) + "." + data_key(spec);
+  const std::string status = data_status(app, node);
+  if (status.empty() || status == "idle")
+    return DataStore::of(app)->load(spec);
+  return node;
+}
+std::string node_value(cvc::app &app, const std::string &key) {
+  try {
+    return cvc::state::instance(app)(key).value();
+  } catch (const std::exception &) {
+    return std::string();
+  }
+}
+} // namespace
+
+ScenePackageState scene_package_state(cvc::app &app, const std::string &uri, std::string *error) {
+  std::string package, path;
+  if (!scene_package_ref(uri, package, path))
+    return ScenePackageState::in;
+  const std::string node = package_node(app, package);
+  const std::string status = data_status(app, node);
+  if (status == "ready")
+    return ScenePackageState::in;
+  if (status == "error") {
+    if (error)
+      *error = package + ": " + node_value(app, node + ".error");
+    return ScenePackageState::failed;
+  }
+  return ScenePackageState::fetching;
+}
+
+bool scene_package_ready(cvc::app &app, const std::string &uri) {
+  return scene_package_state(app, uri) != ScenePackageState::fetching;
+}
+
+ResolvedFile scene_package_file(cvc::app &app, const std::string &uri, bool wait) {
+  namespace fs = std::filesystem;
+  ResolvedFile rf;
+  std::string package, path;
+  if (!scene_package_ref(uri, package, path)) {
+    rf.error = "'" + uri + "' is not cvcpkg://ORG/NAME[@VERSION]/PATH";
+    return rf;
+  }
+  const fs::path rel = fs::path(path).lexically_normal();
+  if (rel.is_absolute() || rel.empty() || *rel.begin() == "..") {
+    rf.error = "'" + uri + "': the path inside the package climbs out of it";
+    return rf;
+  }
+  const std::string node = package_node(app, package);
+  std::string status = data_status(app, node);
+  if (wait && status != "ready" && status != "error") {
+    DataStore::of(app)->wait(node, 120.0);
+    status = data_status(app, node);
+  }
+  if (status == "error") {
+    rf.error = "'" + uri + "': " + node_value(app, node + ".error");
+    return rf;
+  }
+  if (status != "ready") {
+    rf.error = "'" + uri + "': its package is still being fetched";
+    return rf;
+  }
+  const DataBytes bytes = data_file(app, node, path);
+  if (!bytes) {
+    rf.error = "'" + uri + "': " + package + " has no " + path;
+    return rf;
+  }
+  // The file, written once beside the package's cache (or under the temp directory where there is
+  // none, as in a browser), by the archive's hash: the same package version is the same file.
+  std::string sha = node_value(app, node + ".sha256");
+  if (sha.empty())
+    sha = std::to_string(std::hash<std::string>()(package));
+  std::error_code ec;
+  const std::string cache = data_cache_dir();
+  const fs::path dir =
+      (cache.empty() ? fs::temp_directory_path(ec) / "cvc-data" : fs::path(cache)) / "files" / sha;
+  const fs::path out = dir / rel;
+  if (!fs::exists(out, ec) || fs::file_size(out, ec) != bytes->size()) {
+    fs::create_directories(out.parent_path(), ec);
+    const fs::path tmp = out.string() + ".part";
+    {
+      std::ofstream f(tmp, std::ios::binary);
+      f.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+      if (!f) {
+        rf.error = "'" + uri + "': cannot write " + out.string();
+        return rf;
+      }
+    }
+    fs::rename(tmp, out, ec);
+    if (ec) {
+      rf.error = "'" + uri + "': cannot write " + out.string() + ": " + ec.message();
+      return rf;
+    }
+  }
+  rf.ok = true;
+  rf.path = out.string();
+  return rf;
+}
+
 ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
                                bool sandboxed) {
+  // cvcpkg://ORG/NAME[@VERSION]/PATH: a file in a data package. Natively the realize waits for its
+  // package as an https:// file's does; in a browser a frame cannot wait, so one still being
+  // fetched is not drawn yet (a lod: rung holds until its packages are in: scene_package_ready).
+  if (std::string package, path; scene_package_ref(uri, package, path)) {
+#ifdef __EMSCRIPTEN__
+    return scene_package_file(app, uri, /*wait=*/false);
+#else
+    return scene_package_file(app, uri, /*wait=*/true);
+#endif
+  }
   ResolvedFile rf = resolve_to_file(app, uri, base_dir);
   // ARIADNE_SHELL.md 4.12 a sandboxed document's file is in its own directory or nowhere: the
   // sandbox checked the path there, not the working directory's.

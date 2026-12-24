@@ -975,8 +975,15 @@ int main(int argc, char **argv) {
   // What follows the load: check's status, snapshot's frames, or run's loop. A Python
   // program's host.run() runs it too.
   const auto after_load = [&]() -> int {
-    if (cmd == "check")
+    if (cmd == "check") {
+      // An init: that failed fails the check, as `arisrvx check --doc` does: the document does not
+      // start as written (its error is the load's warning above; ACV-9: 4.0.19 exited 0 on it).
+      if (rt.init_failed()) {
+        std::fprintf(stderr, "ari check: %s: its init: failed\n", o.doc.c_str());
+        return rt.exit_code() != 0 ? rt.exit_code() : 1;
+      }
       return rt.exit_code(); // an init: that called (quit code)
+    }
     ari::report_running();   // the browser page: the document is loaded
 
     if (cmd == "snapshot") {
@@ -1068,6 +1075,9 @@ int main(int argc, char **argv) {
     }
 
     rt.set_warning_listener([&live](const std::string &w) { live(w); });
+    // A program's print while the screen is the UI's: to the log, held for the exit and counted,
+    // never over the frame (the ariadne-stdio design, IO-Q10). init:'s went out before the screen.
+    rt.set_print_listener([&live](const std::string &line) { live.print(line); });
     ari::FtxuiBackend::RunOptions run;
     if (o.fps > 0)
       run.fps = o.fps;
@@ -1087,7 +1097,9 @@ int main(int argc, char **argv) {
     } else {
       how = backend->run(rt, run);
     }
-    // The fullscreen screen is gone: every warning of the run, or how many went to stderr live.
+    // The fullscreen screen is gone: print writes to stdout again, and every warning of the run, or
+    // how many went to stderr live, with what the programs printed.
+    rt.set_print_listener(nullptr);
     live.summarize(rt.take_warnings());
     if (how.from_os) { // an OS signal the document didn't handle: report it the way a shell expects
       // ARIADNE_SHELL_SH17.md 4.8: the applications in processes of their own run the handlers it

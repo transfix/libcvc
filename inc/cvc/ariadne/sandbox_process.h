@@ -15,8 +15,8 @@
 // or remote:, when its slot's processes: setting says so. What SH17a builds:
 //   - the binary, found next to the libcvc library the shell loaded (or in ../bin beside it), never
 //     on PATH;
-//   - a session of its own: setsid on POSIX; CREATE_NEW_PROCESS_GROUP and CREATE_NO_WINDOW on
-//     Windows. A Ctrl-C at the terminal reaches the shell alone;
+//   - a session of its own: setsid on POSIX; CREATE_NEW_PROCESS_GROUP and DETACHED_PROCESS (no
+//     console at all, SH17e) on Windows. A Ctrl-C at the terminal reaches the shell alone;
 //   - only its pipe inherited: a socketpair as fd 3 on POSIX, two anonymous pipes through
 //     PROC_THREAD_ATTRIBUTE_HANDLE_LIST on Windows. Its stdout and stderr are a log pipe that the
 //     launcher reads, rate-limited, into the process's own log (log()), never the terminal. Its
@@ -43,9 +43,18 @@
 // Hello the shell lowers it to untrusted integrity and checks each part from outside before it
 // sends anything of the application's: one that does not hold stops it, "ari-sandbox could not be
 // confined (<what>)". confined() is then true, and the shell badges the application "not
-// isolated" only where it is false: every platform but Windows until their own SH17e parts, and
-// ari-sandbox-media on Windows, which runs without the win32k lockdown (its FFmpeg imports user32
-// and gdi32) until cvcpkg's ffmpeg-lgpl fix: everything else is applied and checked there.
+// isolated" only where it is false: every platform but Windows and Linux until their own SH17e
+// parts, and ari-sandbox-media on Windows, which runs without the win32k lockdown (its FFmpeg
+// imports user32 and gdi32) until cvcpkg's ffmpeg-lgpl fix: everything else is applied and checked
+// there.
+//
+// On Linux (SH17e-2) it is started in user, mount, PID, network, IPC and UTS namespaces of its own
+// where the kernel makes them; ari-sandbox is then its PID namespace's init, and forks the process
+// that runs (os_pid() names it from its Hello on). After its warm-up that process pivots into an
+// empty tmpfs root, or, where it cannot, restricts itself with a Landlock ruleset that grants no
+// file access; then no_new_privs, its rlimits and a seccomp filter of the system calls it may make.
+// The shell checks them at its Hello and sets its data limit (RLIMIT_DATA) at its cap plus its
+// base.
 //
 // The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
 // then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
@@ -109,9 +118,19 @@ std::vector<std::string> sandbox_capabilities();
 // (not a browser).
 bool sandbox_processes_available();
 // SH17e: whether the processes this build starts are confined by the OS (4.7) unless
-// SandboxOptions::confine is off: Windows so far (SH17e-1); false where processes are not
+// SandboxOptions::confine is off: Windows 10 and later (SH17e-1); Linux on x86-64 and aarch64 with
+// seccomp filters and Landlock or usable user namespaces (SH17e-2); false where processes are not
 // available.
 bool sandbox_processes_confined();
+// SH17e-2: in a Hello, a Linux process that confined its files with Landlock, not namespaces, says
+// so; the shell cannot see a Landlock domain from outside. It is sent before the process has read
+// anything of the application's, so it is ari-sandbox's own word.
+inline constexpr const char *kSandboxLandlockCapability = "landlock";
+// SH17e-2: what a confined Linux process exits with when an allocation fails past its data limit
+// (RLIMIT_DATA; its new_handler), which the shell reports as out of memory, in Windows's words. No
+// other exit of ari-sandbox's means it, on any platform (3 would be Windows's abort()), and it is
+// below 129, which a process in namespaces of its own reports a signal with.
+constexpr int kSandboxExitOutOfMemory = 113;
 
 // The pipe's cluster, the shell's node id on it, and a child's (sandbox_<slot>).
 constexpr const char *kSandboxCluster = "sandbox";
@@ -176,6 +195,10 @@ struct SandboxOptions {
   // False starts it as SH17a did, unconfined (confined() false): the tests of the "not isolated"
   // badge use it.
   bool confine = true;
+  // Linux: a confined process gets namespaces of its own where the kernel makes them. False starts
+  // it without, so that Landlock and seccomp alone confine it (a kernel or AppArmor policy that
+  // refuses unprivileged user namespaces; the tests use it to run that path anywhere).
+  bool namespaces = true;
   // false: this shell starts no sandbox process, and runs sandboxed documents in its own process,
   // "not isolated" (SH17-Q9). A build without protobuf has it false; a test sets it to see that.
   bool available = sandbox_processes_available();
@@ -209,9 +232,9 @@ public:
   // Whether the OS confines it (4.7: SH17e's token, job and mitigations, seccomp with namespaces or
   // Landlock, the profile, pledge or Capsicum), checked by the shell at its Hello, so final once it
   // is running. True on Windows (SH17e-1), but for ari-sandbox-media, which goes without the win32k
-  // lockdown until cvcpkg's ffmpeg-lgpl fix; false elsewhere until SH17e confines it there, and
-  // with SandboxOptions::confine off. The shell badges an application whose process is not
-  // confined "not isolated".
+  // lockdown until cvcpkg's ffmpeg-lgpl fix, and on Linux (SH17e-2); false elsewhere until SH17e
+  // confines it there, and with SandboxOptions::confine off. The shell badges an application whose
+  // process is not confined "not isolated".
   bool confined() const;
   // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
   std::string node_id() const;

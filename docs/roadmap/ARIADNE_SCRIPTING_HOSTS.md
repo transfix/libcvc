@@ -1497,6 +1497,12 @@ so a graphics client never received a published namespace and could not present 
     the origin the program logs.
   - The out-of-scope read is S6's read scope (`echo.private`).
 
+**After S7: the server document's world** (2026-12-19; ARIADNE.md §9.8.12). A program reaches its
+server document's world through `host.entities`, a `pycvc.WorldEntities` that holds the world
+between the relay's steps (ARIADNE_WORLDS.md §18.11). `ServerHarness(document=)` runs that document
+in-process (`pycvc.ServerDocumentRuntime`), and `step_world(n)` steps its world. ctest:
+`arisrvx_entities`.
+
 #### 6.5.9 Operating it
 
 - **Checking before starting.** `arisrvx check main.py` imports the script without serving.
@@ -1985,6 +1991,10 @@ back.
 - A slice is charged to the process as that many steps. The drain's pump budget counts those
   steps, not one per pick, so guests can't stretch a drain. That's a small scheduler change, made
   in G1's fifth part (§8.3).
+- A guest's poll, an engine activation's slice and a scheduler's pick end in the same four ways
+  (`cvc/state/state_exec/activation.h`, state-exec-lang's W-1): done, sliced, waiting (with what
+  it waits on) and trapped, with the steps the slice charged. "How a slice ends" in
+  `docs/STATE_EXEC_DEVELOPER_GUIDE.md` has the table.
 
 **Gas.**
 

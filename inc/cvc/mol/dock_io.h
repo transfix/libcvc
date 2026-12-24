@@ -21,8 +21,9 @@
 //          F2DockClient's DockingParams::prepareInputFile wrote, in its order, with the input
 //          files first (as its dockControl copied them in) and the keys the engine reads for
 //          every value of dock_params. The reader takes those keys back, case ignored, as
-//          F2Dock's own parser does (a key it does not know is a warning, not an error, as
-//          F2Dock's parser warns), and gives the parameters and the inputs it found.
+//          F2Dock's own parser does. A key it does not know goes to the inputs' extra, as it
+//          is, and the writer writes it last, so a file read and written again keeps it. The
+//          reader gives the parameters and the inputs it found.
 //   .out   F2Dock's pose table, as src/f2dock/Docking.cpp's printInputParamters and
 //          printIntermediateStats wrote it: the echoed parameters, "# OUTPUT FORMAT: <n>" and one
 //          "# COLNAME <name> <type> <doc>" a column, then the rows between "# START PEAKS" and

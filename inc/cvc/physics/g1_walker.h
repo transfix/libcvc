@@ -36,10 +36,43 @@
 #include <cvc/physics/walk_policy.h>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace cvc {
 class height_field;
 namespace physics {
+
+// What the G1's motors draw from its battery (docs/MUJOCO.md, "Energy"), booked each MuJoCo step:
+// each joint's positive mechanical power, the force the step applied times the joint's mean speed
+// over the step (as mujoco_books prices work; no regeneration, so a joint braking draws nothing
+// and gives nothing back); its windings' copper loss b tau^2 (I^2 R, with tau = Kt I, so
+// b = R / Kt^2, paid whether the joint moves or holds); and the idle draw of everything else
+// (computers, sensors, the drives' own electronics).
+struct g1_power_model {
+  double idle = 0.0;  // W
+  g1_joints copper{}; // W / (N m)^2: each joint's b, in g1 order
+  bool operator==(const g1_power_model &) const = default;
+};
+// The G1's, from what is published (docs/MUJOCO.md, "Energy", has the sources):
+// - the arms' copper b from Deniz et al. 2026 (arXiv 2606.15915), who identified a G1 arm's
+//   electrical power per joint; where they found none (wrist roll and yaw), the mean of the 25 N m
+//   motors and the wrist pitch's;
+// - the legs' and the waist's, which nobody has published, a fit: the copper loss at a motor's peak
+//   torque (the Menagerie's force range) the same as the arm's 25 N m motors' at theirs,
+//   b = 0.362 (25 / tau_max)^2;
+// - the idle draw fitted so that the robot standing (the stand mode) draws the 135 W they measured
+//   at the battery of a G1 standing under Unitree's locomotion controller.
+g1_power_model g1_power_unitree();
+
+// A walker's energy books since it was built (or last reset): J drawn, by line, and the seconds of
+// MuJoCo steps they cover.
+struct g1_energy {
+  double motors = 0.0; // the joints' positive mechanical work
+  double copper = 0.0; // the windings' loss
+  double idle = 0.0;   // the idle draw
+  double time = 0.0;   // s
+  double total() const { return motors + copper + idle; }
+};
 
 struct g1_walker_options {
   // The MJCF: the Menagerie's unitree_g1/scene.xml, or any scene with its G1 (joints and actuators
@@ -57,6 +90,13 @@ struct g1_walker_options {
   bool energy = false;
   walk_limits limits;
   walk_correction correction;
+  // The stand mode (walk_stand): on by default, so a zero command stands still rather than
+  // marching in place. A foot is down when its ankle-roll link is within 8 mm of the height over
+  // the ground it had standing at the start (the joint angles' forward kinematics, g1_body_poses,
+  // so a restored snapshot reads the same).
+  walk_stand stand;
+  // What its motors draw (g1_energy, energy()): the G1's by default.
+  g1_power_model power = g1_power_unitree();
 };
 
 class g1_walker {
@@ -88,8 +128,11 @@ public:
   // MuJoCo steps since the start (or the last reset).
   std::int64_t steps() const { return _steps; }
 
-  // What the controller reads: the pelvis and the 29 joints now.
+  // What the controller reads: the pelvis and the 29 joints now, and whether each foot is down.
   walk_observation observe() const;
+  // Standing still (the stand mode, walk_stand): the policy stopped, the legs held at the stance
+  // it stopped in (the stand pose, from a reset).
+  bool standing() const { return _ctl.standing(); }
   // The pelvis's heading (rad) and velocity in its heading frame (forward, left m/s; yaw rate).
   double heading() const;
   vec3 velocity() const;
@@ -103,22 +146,31 @@ public:
   quat pelvis_rotation() const;
   // Seconds since the start (MuJoCo's clock).
   double time() const;
+  // What its motors have drawn since the start (or the last reset), by line (g1_power_model), and
+  // the draw over the last MuJoCo step (W; 0 before the first).
+  const g1_energy &energy() const { return _energy; }
+  double power() const { return _power; }
+  const g1_power_model &power_model() const { return _power_model; }
 
   const g1_walk_controller &controller() const { return _ctl; }
   mujoco_robot &robot() { return _robot; }
   const mujoco_robot &robot() const { return _robot; }
 
-  // The whole state: the robot's and the controller's. Restoring replays the run to the bit.
+  // The whole state: the robot's and the controller's, and the energy books. Restoring replays the
+  // run to the bit.
   struct snapshot {
     mujoco_snapshot robot;
     g1_walk_controller controller;
     std::int64_t steps = 0;
+    g1_energy energy;
+    double power = 0.0;
   };
   snapshot save() const;
   void restore(const snapshot &s);
   // A 64-bit digest of that state: MuJoCo's integration state (time, qpos, qvel, controls, applied
-  // forces, the solver's warm start), the servos' modes and gains, and the controller's. Equal
-  // states give equal digests; a world's snapshot can hash a walker through it.
+  // forces, the solver's warm start), the servos' modes and gains, and the controller's; not the
+  // energy books, which tally the past (as mujoco_robot's are not in it). Equal states give equal
+  // digests; a world's snapshot can hash a walker through it.
   std::uint64_t digest() const;
 
 private:
@@ -130,6 +182,15 @@ private:
   std::array<int, g1_joint_count> _qpos{}, _qvel{};
   int _pelvis = -1, _torso = -1;
   std::int64_t _steps = 0; // MuJoCo steps since the start: the control periods' phase
+  // Each foot's ankle-roll link's height over the ground, standing at the start (m).
+  std::array<double, 2> _foot_rest{};
+  g1_power_model _power_model;
+  g1_energy _energy;
+  double _power = 0.0;
+  void stand_gains(); // the legs' gains for the stand mode's blend now
+  // The MuJoCo step just taken, from the speeds V0 at its start, into the energy books; V0 becomes
+  // the speeds at its end.
+  void book_step(std::vector<double> &v0);
 };
 
 } // namespace physics

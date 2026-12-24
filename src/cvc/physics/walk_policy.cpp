@@ -354,14 +354,27 @@ std::uint64_t g1_walk_policy::digest(std::uint64_t h) const {
 
 // --- g1_walk_controller --------------------------------------------------------------------------
 
-g1_walk_controller::g1_walk_controller(const walk_limits &limits, const walk_correction &correction)
-    : _limits(limits), _correction(correction) {
+g1_walk_controller::g1_walk_controller(const walk_limits &limits, const walk_correction &correction,
+                                       const walk_stand &stand)
+    : _limits(limits), _correction(correction), _stand(stand) {
   if (!std::isfinite(limits.accel.x) || !std::isfinite(limits.accel.y) ||
       !std::isfinite(limits.accel.z) || limits.accel.x < 0.0 || limits.accel.y < 0.0 ||
       limits.accel.z < 0.0)
     throw cvc::physics_error("g1_walk_controller: the command's rates must be finite and >= 0");
   if (correction.enabled && !(correction.tau > 0.0 && std::isfinite(correction.tau)))
     throw cvc::physics_error("g1_walk_controller: the correction's tau must be finite and > 0");
+  for (const double v : {stand.after, stand.ease, stand.settle, stand.command, stand.turn,
+                         stand.speed, stand.calm_speed, stand.calm_spin, stand.wake_command,
+                         stand.wake_turn, stand.wake_speed, stand.wake_spin})
+    if (!(v >= 0.0 && std::isfinite(v)))
+      throw cvc::physics_error("g1_walk_controller: the stand mode's times and thresholds must be "
+                               "finite and >= 0");
+  for (int j = 0; j < 6; ++j)
+    if (!(stand.kp[j] >= 0.0 && std::isfinite(stand.kp[j]) && stand.kd[j] >= 0.0 &&
+          std::isfinite(stand.kd[j])))
+      throw cvc::physics_error(
+          "g1_walk_controller: the stand mode's gains must be finite and >= 0");
+  reset();
 }
 
 void g1_walk_controller::reset() {
@@ -369,6 +382,22 @@ void g1_walk_controller::reset() {
   _target = _command = _fed = _bias = _filtered = vec3{};
   _have_filtered = false;
   _periods = 0;
+  _gait = 0;
+  // A robot starts still at the stand pose: standing, settled, when the stand mode is on.
+  _standing = _stand.enabled;
+  _quiet = 0.0;
+  _stood = _standing ? _stand.ease + _stand.settle : 0.0;
+  // The policy's last leg targets: the stand pose until it runs.
+  std::copy(kServo.pose.begin(), kServo.pose.begin() + g1_leg_joint_count, _legs.begin());
+  _from = _hold = _legs;
+  _last_v = _last_w = vec3{};
+}
+
+double g1_walk_controller::stand_blend() const {
+  if (!_standing)
+    return 0.0;
+  const double u = _stand.ease > 0.0 ? std::min(_stood, _stand.ease) / _stand.ease : 1.0;
+  return u * u * (3.0 - 2.0 * u); // smoothstep: no jolt at either end
 }
 
 vec3 g1_walk_controller::set_command(double vx, double vy, double wz) {
@@ -387,7 +416,19 @@ std::uint64_t g1_walk_controller::digest(std::uint64_t h) const {
     h = fnv(h, v->z);
   }
   h = fnv(h, static_cast<std::uint8_t>(_have_filtered));
-  return fnv(h, _periods);
+  h = fnv(h, _periods);
+  h = fnv(h, _gait);
+  h = fnv(h, static_cast<std::uint8_t>(_standing));
+  h = fnv(h, _quiet);
+  h = fnv(h, _stood);
+  h = fnv(h, _from);
+  h = fnv(h, _hold);
+  for (const vec3 *v : {&_last_v, &_last_w}) {
+    h = fnv(h, v->x);
+    h = fnv(h, v->y);
+    h = fnv(h, v->z);
+  }
+  return fnv(h, _legs);
 }
 
 g1_joints g1_walk_controller::control(const walk_observation &o) {
@@ -398,6 +439,27 @@ g1_joints g1_walk_controller::control(const walk_observation &o) {
   _command.x += clip(_target.x - _command.x, -sx, sx);
   _command.y += clip(_target.y - _command.y, -sy, sy);
   _command.z += clip(_target.z - _command.z, -sz, sz);
+
+  // The stand mode (walk_stand above): a standing robot wakes on a command, or on a push that
+  // moves it.
+  const walk_stand &st = _stand;
+  const auto within = [](const vec3 &c, double v, double w) {
+    return std::abs(c.x) <= v && std::abs(c.y) <= v && std::abs(c.z) <= w;
+  };
+  if (_standing) {
+    const vec3 m = walk_velocity(o);
+    const bool asked = !within(_target, st.wake_command, st.wake_turn) ||
+                       !within(_command, st.wake_command, st.wake_turn);
+    const bool settled = _stood >= st.ease + st.settle;
+    const bool pushed = settled && (std::hypot(m.x, m.y) > st.wake_speed ||
+                                    std::sqrt(dot(o.pelvis_spin, o.pelvis_spin)) > st.wake_spin);
+    if (asked || pushed) { // awake: the policy starts afresh, as after reset()
+      _standing = false;
+      _quiet = _stood = 0.0;
+      _policy.reset();
+      _gait = 0;
+    }
+  }
 
   vec3 cmd = _command;
   if (_correction.enabled) {
@@ -411,12 +473,14 @@ g1_joints g1_walk_controller::control(const walk_observation &o) {
       _filtered = {_filtered.x + a * (m.x - _filtered.x), _filtered.y + a * (m.y - _filtered.y),
                    _filtered.z + a * (m.z - _filtered.z)};
     }
-    const vec3 e{clip(cmd.x - _filtered.x, -k.error_clip.x, k.error_clip.x),
-                 clip(cmd.y - _filtered.y, -k.error_clip.y, k.error_clip.y),
-                 clip(cmd.z - _filtered.z, -k.error_clip.z, k.error_clip.z)};
-    _bias = {clip(_bias.x + k.ki.x * e.x * dt, -k.clamp.x, k.clamp.x),
-             clip(_bias.y + k.ki.y * e.y * dt, -k.clamp.y, k.clamp.y),
-             clip(_bias.z + k.ki.z * e.z * dt, -k.clamp.z, k.clamp.z)};
+    if (!_standing) { // standing, the integral term holds what it had
+      const vec3 e{clip(cmd.x - _filtered.x, -k.error_clip.x, k.error_clip.x),
+                   clip(cmd.y - _filtered.y, -k.error_clip.y, k.error_clip.y),
+                   clip(cmd.z - _filtered.z, -k.error_clip.z, k.error_clip.z)};
+      _bias = {clip(_bias.x + k.ki.x * e.x * dt, -k.clamp.x, k.clamp.x),
+               clip(_bias.y + k.ki.y * e.y * dt, -k.clamp.y, k.clamp.y),
+               clip(_bias.z + k.ki.z * e.z * dt, -k.clamp.z, k.clamp.z)};
+    }
     const vec3 lo = g1_walk_policy::command_min(), hi = g1_walk_policy::command_max();
     cmd = {clip(cmd.x + _bias.x, lo.x - k.clamp.x, hi.x + k.clamp.x),
            clip(cmd.y + _bias.y, lo.y - k.clamp.y, hi.y + k.clamp.y),
@@ -424,10 +488,57 @@ g1_joints g1_walk_controller::control(const walk_observation &o) {
   }
   _fed = cmd;
 
+  // The pelvis's speed and spin over this period and the last (the 25 Hz chatter cancelled).
+  const vec3 now_v = walk_velocity(o), now_w = o.pelvis_spin;
+  const vec3 pair_v = (now_v + _last_v) * 0.5, pair_w = (now_w + _last_w) * 0.5;
+  _last_v = now_v;
+  _last_w = now_w;
+  if (st.enabled && !_standing) {
+    // Quiet: nothing asked, the ramp at rest, and the robot slow (low-passed when the integral
+    // term filters its speed, else as measured now). Past `after` of it, at a calm moment in
+    // double support, it stands.
+    const vec3 m = _have_filtered ? _filtered : now_v;
+    const bool quiet = within(_target, st.command, st.turn) &&
+                       within(_command, st.command, st.turn) && std::hypot(m.x, m.y) < st.speed;
+    _quiet = quiet ? _quiet + dt : 0.0;
+    const bool calm = std::hypot(pair_v.x, pair_v.y) < st.calm_speed &&
+                      std::sqrt(dot(pair_w, pair_w)) < st.calm_spin;
+    if (quiet && _quiet >= st.after && calm && o.feet_down[0] && o.feet_down[1]) {
+      _standing = true;
+      _quiet = _stood = 0.0;
+      _from = _legs;
+      // The stance it stopped in: the legs' angles now (not the policy's targets, nor the torques
+      // they pushed with: mid-step those carry the step on, and the body with it), each foot turned
+      // flat on the ground by its ankle (a foot caught on its edge rocks the body).
+      for (int j = 0; j < g1_leg_joint_count; ++j)
+        _hold[j] = o.q[j];
+      const auto poses = g1_body_poses(vec3{}, quat{}, o.q); // the bodies in the pelvis's axes
+      const vec3 up{o.pelvis_rotation[6], o.pelvis_rotation[7], o.pelvis_rotation[8]};
+      for (int f = 0; f < 2; ++f) {
+        const quat &r = poses[static_cast<std::size_t>(6 + 6 * f)].rotation; // ankle-roll link
+        const vec3 u =
+            qrotate(quat{r.w, -r.x, -r.y, -r.z}, up); // the world's up in the foot's axes
+        _hold[6 * f + 4] += std::atan2(u.x, u.z);     // pitch, about the foot's y
+        _hold[6 * f + 5] -= std::atan2(u.y, u.z);     // roll, about its x
+      }
+    }
+  }
+  if (_standing) { // the policy rests, and its clock with it; the legs ease to the stance
+    _stood += dt;
+    const double s = stand_blend();
+    g1_joints targets = kServo.pose;
+    for (int j = 0; j < g1_leg_joint_count; ++j)
+      targets[j] = (1.0 - s) * _from[j] + s * _hold[j]; // the stance itself at the end
+    ++_periods;
+    return targets;
+  }
+
   g1_joints targets = kServo.pose;
-  const double t = static_cast<double>(_periods + 1) * dt;
+  const double t = static_cast<double>(_gait + 1) * dt;
   const g1_legs legs = _policy.act(o, cmd, t);
   std::copy(legs.begin(), legs.end(), targets.begin());
+  _legs = legs;
+  ++_gait;
   ++_periods;
   return targets;
 }

@@ -697,6 +697,10 @@ settings as a state subtree.
   - once AR2's parity holds, VolumeRover2 and every legacy library with a libcvc port retire from
     volrover's master, with #123's VolUtils leftovers. That is P11's last item. volrover3 retires
     when arirov passes its checklist too.
+- **AR4 a shared scene (M):** arirov's clients in one room on an arisrvx at paladin.sublevels.net,
+  every client a guest with a stable id (its verified device tag): datasets pulled from the server
+  and pushed back within roles and caps, a shared view, and following one another's cameras.
+  Planned in [ARIROV_SHARED_SCENE.md](ARIROV_SHARED_SCENE.md).
 
 ### 5.4 What arirov leaves out on purpose
 
@@ -738,7 +742,7 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 | Curvatures, Coulomb colouring | `mol/surface` options | T6 |
 | Volumes (`.rawiv`, `.mrc`, `.dx`) | `volume/` | Built, `.dx` is T6 |
 | Lighting, viewing parameters, image and movie save | `stage_lighting`, `viewer_settings`, "Save image" and "Save video" (#1533) | Built |
-| F2Dock (the six dialogs) | aridock's documents, mounted (cyconv D8) | F3, F4 |
+| F2Dock (the six dialogs) | aridock's documents, written over `mol/` components in transfix/F2Dock and included (cyconv D8, D15–D17; §9 item 10) | F3, F4 |
 | Download PDB | `mol/rcsb`: search the RCSB PDB and open an entry into the app's data, through the host's network allowlist | Built for AM1; opens every entry from its mmCIF file (`.cif`, read by `read_mmcif`) |
 | GB and PB energy | — | Only if rewritten (TexMol plan §2.3) |
 | NURBS | — | Left behind with TexMol's renderers |
@@ -1020,3 +1024,26 @@ nice to get this working if possible/practical". It is V11 (§2.4).
    AM1–AM3.
 9. **Where to start.** **Recommended:** CC1, PP1, V0, V1 and M0b first, in parallel sessions, then
    AR1 as soon as CC1, PP1 and the two widget phases land.
+10. **FoldHub: arimol and aridock combined (Joe, 2026-12-20).** "We are building out arimol and
+    aridock per the https://github.com/cy-pca/cyconv plan. I want foldhub to be the combination of
+    both. arimol and aridock should be modular and compatible such that their functionality can be
+    combined in a coherent foldhub app."
+    - FoldHub is Anchor Discovery's app (Anchor-Discovery/foldhub, private). It started as a copy
+      of arimol at transfix/TexMol `d02608cc`. Its `docs/plan.md` has the plan, and a table of where
+      each piece of F2Dock lands: the engine in libcvc as `cvc::dock`, and none of it in TexMol or
+      arimol.
+    - Joe accepted its four recommendations ("Yes, all four"). They are cyconv's D15–D18
+      (cy-pca/cyconv#2):
+      1. aridock lives in transfix/F2Dock, beside `libf2dock`;
+      2. aridock is written as documents over libcvc's components, as arimol is, not converted
+         from TexMol's six F2Dock forms (item 1's route, extended to aridock);
+      3. windows any molecular app can use go to this plan's `mol/` collection, and arimol,
+         aridock and FoldHub are thin documents over it;
+      4. FoldHub's fixes go back to arimol (transfix/TexMol#10 took the Outputs tree fix), and
+         then FoldHub shrinks to the composition.
+    - For arimol, that means its windows become includable documents with arguments, or move
+      into `mol/`.
+    - arimol and aridock share one state contract,
+      [MOL-APPS-CONTRACT.md](MOL-APPS-CONTRACT.md): the datasets, the current molecule, the
+      receptor, the ligand, the poses, and the docking jobs as `cvc::jobs` records (§5 of the
+      F2Dock roadmap).

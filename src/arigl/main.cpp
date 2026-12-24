@@ -991,7 +991,9 @@ struct ConferenceSession {
     const char *roomEnv = std::getenv("CVC_ARIADNE_ROOM");
     const char *nameEnv = std::getenv("CVC_ARIADNE_NAME");
     const std::string room = (roomEnv && *roomEnv) ? roomEnv : "standup";
-    const std::string self = (nameEnv && *nameEnv) ? nameEnv : "guest";
+    // No name: room-join asks the relay for none, and the relay names this client (guest-<id>, or
+    // the name it kept for it), which the conference library then shows (conference-name-step).
+    const std::string self = (nameEnv && *nameEnv) ? nameEnv : "";
     // The shard's local_node_id identifies this participant in the replicated room tree and must be
     // a C identifier (letters/digits/underscore, no leading digit). The DISPLAY name (conf.self,
     // shown in the roster) may be any text — e.g. a browser's random "guest-ab12" — and room-join
@@ -1004,7 +1006,7 @@ struct ConferenceSession {
     // write ignored until the relay restarts: it would join a room nobody can see it in. A fresh
     // id per session makes each launch a new participant; the name in the roster is unchanged.
     std::string nodeId;
-    for (char c : self)
+    for (char c : self.empty() ? std::string("guest") : self)
       nodeId += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
     if (nodeId.empty() || std::isdigit(static_cast<unsigned char>(nodeId.front())))
       nodeId.insert(0, "n_");
@@ -2212,8 +2214,14 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         std::fprintf(stderr, "arigl: %s\n", e.what());
       }
     };
-    if (o.command == "check")
+    if (o.command == "check") {
+      // An init: that failed fails the check, as ari check does (ACV-9).
+      if (rt.app_runtime().init_failed()) {
+        std::fprintf(stderr, "arigl check: %s: its init: failed\n", o.doc.c_str());
+        return rt.app_runtime().exit_code() != 0 ? rt.app_runtime().exit_code() : 1;
+      }
       return rt.app_runtime().exit_code(); // an init: that called (quit code)
+    }
 
     if (o.command == "snapshot" && o.seconds > 0) { // the scene on its clock, maybe recorded
       gla::RecordOptions rec = record_options(o);
@@ -2675,6 +2683,9 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
     return 2;
   }
   rt.set_warning_listener([&live](const std::string &w) { live(w); });
+  // A program's print while the screen is the UI's: to the log, held for the exit and counted,
+  // never over the frame, as ari's (the ariadne-stdio design, IO-Q10).
+  rt.set_print_listener([&live](const std::string &line) { live.print(line); });
   ari::FtxuiBackend::RunOptions run;
   if (o.fps > 0)
     run.fps = o.fps;
@@ -2694,6 +2705,7 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
     how = static_cast<ari::TvisionBackend &>(*backend).run(rt, run);
   else
     how = backend->run(rt, run);
+  rt.set_print_listener(nullptr); // the screen is gone: print writes to stdout again
   live.summarize(rt.take_warnings());
   if (how.from_os) // an OS signal the document didn't handle: report it the way a shell expects
     return 128 + ari::signal_number(how.signal);

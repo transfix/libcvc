@@ -349,6 +349,12 @@ public:
   // `listener` once per new warning, on the drain's thread; take_warnings() still returns every
   // one, so a host can both report them live and summarize them at exit. Null stops it.
   void set_warning_listener(std::function<void(const std::string &)> listener);
+  // Hear each line a program prints, while the host's full-screen UI owns stdout (the
+  // ariadne-stdio design, IO-Q10). With a listener, every program's print goes to the Runtime's
+  // queue in place of stdout (Runtime::set_print_capture), and drain() calls `listener` once per
+  // line, oldest first, on the drain's thread; lines the queue dropped are counted in a warning.
+  // Null: print writes to stdout again, once the lines still queued have gone to the old one.
+  void set_print_listener(std::function<void(const std::string &)> listener);
   // A host extension's warning (a scripting engine's), reported as the runtime's own are: to the
   // listener now, and in the next take_warnings().
   void add_warning(std::string warning);
@@ -394,11 +400,22 @@ public:
   }
   // The world held, for a host that reaches into it (its vehicles, its holon) between frames, until
   // the lock goes; an empty lock when no holon steps it (nothing else does then). A thread that
-  // holds it (a host function inside the frame) takes it again at once.
+  // holds it (a host function inside the frame) takes it again at once. A world stepped outside
+  // this runtime (set_world_external) is held by the hold its stepper gave (set_world_hold).
   world_worker::frame_lock lock_world() {
-    world_worker *w = running_worker();
-    return w ? w->lock() : world_worker::frame_lock{};
+    if (world_worker *w = running_worker())
+      return w->lock();
+    return world_worker::frame_lock(worldHold_);
   }
+  // The lock of a world whose host steps it itself on one thread while others reach into it
+  // (world_worker::make_hold: arisrv, whose holon steps its server document's world, held around
+  // each step): lock_world() takes it when no worker of this runtime steps the world, and so does
+  // each drain. Set it before other threads reach in; null: none.
+  void set_world_hold(std::shared_ptr<world_worker::hold_state> hold) {
+    worldHold_ = std::move(hold);
+  }
+  // Whether lock_world() holds anything: a worker steps the world, or a host gave its hold.
+  bool world_held() const { return running_worker() != nullptr || worldHold_ != nullptr; }
   // OW7g: the world of the mounted scene at sub-prefix `sub` that this runtime runs (no adapter
   // draws it), and the holon it steps in (set_world_holon). Null when it runs none there.
   SceneWorld *mount_world(const std::string &sub) const;
@@ -450,6 +467,7 @@ private:
   bool workerTried_ = false;
   double worldMaxLag_ = 0.0;
   world_worker::frame_lock drainLock_;
+  std::shared_ptr<world_worker::hold_state> worldHold_; // set_world_hold
   void start_world_holon(); // drain_end: the holon, once the world has been followed once
   void stop_world_holon();  // before the world goes
   std::shared_ptr<const world_rules> avatarRules_; // avatar_rules
@@ -574,6 +592,8 @@ private:
   std::function<void(const std::string &)> warningListener_; // set_warning_listener
   void post_warning(const std::string &warning);             // §5.24 to the app's feed
   void collect_warnings(); // the Runtime's new warnings -> pendingWarnings_, each to the listener
+  std::function<void(const std::string &)> printListener_; // set_print_listener
+  void collect_prints(); // the Runtime's queued print lines, each to printListener_
   std::vector<Widget> hostMenus_;            // set_host_menus: put in every mounted tree
   UiSizeControl hostUiSize_;                 // set_host_ui_size: the Controls window's first row
   // The Controls window's Display rows (hostUiSize_), ahead of everything else in it.
