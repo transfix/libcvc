@@ -1276,7 +1276,8 @@ struct LoadOutcome {
   std::string error;
   std::string canonical;
   bool has_scene = false;
-  std::vector<TestSpec> tests; // the fragment's tests:
+  std::vector<TestSpec> tests;                    // the fragment's tests:
+  std::map<std::string, InputScript> test_inputs; // ... and their scripts (§13)
 };
 void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w,
                  LoadOutcome *outcome = nullptr);            // §12 load: an isolated fragment
@@ -1286,7 +1287,8 @@ std::string schema_version_refusal(const Meta &meta, const std::string &what); /
 std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
                                             const std::string &where = ""); // §7.6
 std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &error); // §5.6
-void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out);        // §13 tests:
+void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out,
+                 std::map<std::string, InputScript> &inputs);                         // §13 tests:
 StateSeeds parse_state(Ctx &ctx, const YAML::Node &n, const std::string &where = ""); // §5.3
 void parse_document(Ctx &ctx, const YAML::Node &doc, Widget &w); // §12 a document, or a fragment
 // §9 a document's (or a fragment's) prototypes:, scene:, data:, assets: and scenes:.
@@ -5319,7 +5321,7 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
     w.mount_scene = std::move(ms);
   }
   if (outcome && frag.IsMap()) // `ari test --mounted` runs them in the mount's scope
-    parse_tests(ctx, frag["tests"], outcome->tests);
+    parse_tests(ctx, frag["tests"], outcome->tests, outcome->test_inputs);
 }
 
 // A document's settings that are widgets in its group, after its own widgets: the Windows menu's,
@@ -7120,8 +7122,11 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
 
 // §13 a document's `tests:` block: a map of name -> program that `ari test` runs (the loader only
 // captures them), into `out`. A test is a program, or {run: program, max_steps: N}, N the step
-// cap it runs under in place of the run's (0: none). `tests:` alone holds none.
-void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out) {
+// cap it runs under in place of the run's (0: none), or a list of input steps: a scripted input
+// (input_script.h), whose program is empty in `out` and whose script goes to `inputs`. `tests:`
+// alone holds none.
+void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out,
+                 std::map<std::string, InputScript> &inputs) {
   if (!t || t.IsNull())
     return;
   if (!t.IsMap()) {
@@ -7132,6 +7137,17 @@ void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out) {
     TestSpec spec;
     spec.name = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
     const YAML::Node &v = kv.second;
+    if (!spec.name.empty() && v.IsSequence()) {
+      InputScript script;
+      std::string error;
+      if (!parse_input_script(v, script, error)) {
+        ctx.warn("ari: tests: '" + spec.name + "' " + error + " — ignored");
+        continue;
+      }
+      inputs[spec.name] = std::move(script); // its program stays empty: the script plays instead
+      out.push_back(std::move(spec));
+      continue;
+    }
     if (v.IsScalar()) {
       spec.program = v.Scalar();
     } else if (v.IsMap()) {
@@ -7156,7 +7172,8 @@ void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out) {
     }
     if (spec.name.empty() || spec.program.empty())
       ctx.warn("ari: tests: '" + spec.name +
-               "' must be a non-empty state_exec program, or a map whose run: is one — ignored");
+               "' must be a non-empty state_exec program, or a map whose run: is one, or a list "
+               "of input steps — ignored");
     else
       out.push_back(std::move(spec));
   }
@@ -7980,7 +7997,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
       ctx.warn("ari: on_signal: must be a scalar state_exec script string — ignored");
     r.keys = parse_keys(ctx, doc["keys"]);
     // tests: a map of name -> program that `ari test` runs (the loader only captures them).
-    parse_tests(ctx, doc["tests"], r.tests);
+    parse_tests(ctx, doc["tests"], r.tests, r.test_inputs);
   }
   // §12 channel lint (A): now that root + all scripts are populated, scan static msg-* refs
   // (only if the doc declared channels:). A strict violation fails the load (r.error set).
@@ -8110,6 +8127,7 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     r.canonical = outcome.canonical;
     r.has_scene = outcome.has_scene;
     r.tests = std::move(outcome.tests);
+    r.test_inputs = std::move(outcome.test_inputs);
     r.warnings = std::move(ctx.warnings);
     if (ctx.schema_issues)
       r.schema_issues = *ctx.schema_issues;
