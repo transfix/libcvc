@@ -398,7 +398,8 @@ and `robot_mass` is the model's mass, not the rules' body mass.
   135 W standing) until a quarter is back. A room sets the robot's own battery and refills
   (`controllers: humanoid@1: policy: energy:`). For example, `{ reserve_max: 120000,
   refill_run: 300 }` gives a G1 54 minutes of walking, and the walking refill for its run, which
-  is only a fast walk (past 1.05 times its walk_speed it counts as running).
+  is only a fast walk (told past 1.05 times its walk_speed, it counts as running). Its state
+  follows its command, not its pelvis, which surges past its walk speed within each stride.
 - **A client that doesn't run the robot.** Such a client (no `humanoid_prediction`) has a box
   standing in for it (`avatar_kind::robot_stand_in`), and the box books nothing. Its reserve is
   left as the relay has it, and its power is 0. The relay publishes the robot's figures every half

@@ -3137,7 +3137,10 @@ the room's shared reserve, at a rate set by what the avatar is doing.
   | `exhausted` | the battery ran out and has not refilled `recover_fraction` (a quarter) since | 300 W |
 
   The state comes from the body's velocity before the drive, not the intent, so a client's
-  replay after a reconcile reads the same state the server did. A document's `power_rest: W`
+  replay after a reconcile reads the same state the server did. A robot (humanoid@1) is the
+  exception: its speed is its last command's, as the walker kept it. Its pelvis surges past its
+  walk speed within each stride, and only the relay runs one (a client's stand-in asks no
+  refill), so there is no replay to agree with. A document's `power_rest: W`
   still reads, as every state's rate (each `refill_*` the same map leaves out).
 - **The shared reserve** (`avatar_shared_policy`; `world: avatars: shared_reserve:`). It holds
   up to `capacity`, starts at `start` and regains `regen` of its own. Each tick it regains its

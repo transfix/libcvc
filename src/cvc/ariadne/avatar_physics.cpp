@@ -491,8 +491,12 @@ double avatar_energy_policy::refill(avatar_refill_state s) const {
 avatar_refill_state avatar_world::refill_state(const avatar &a) const {
   if (a.energy.exhausted)
     return avatar_refill_state::exhausted;
-  const ph::vec3 v = _world->state(bid(a.id)).linear_velocity;
-  const double speed = std::hypot(v.x, v.y);
+  // A robot walks or runs as it is told: its pelvis surges past its walk speed within each stride.
+  double speed = a.commanded;
+  if (!a.g1) {
+    const ph::vec3 v = _world->state(bid(a.id)).linear_velocity;
+    speed = std::hypot(v.x, v.y);
+  }
   if (!(speed >= 0.1))
     return avatar_refill_state::rest;
   return speed > 1.05 * kind_of(a).walk_speed ? avatar_refill_state::run
@@ -1145,7 +1149,8 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   // A robot whose reserve pays its draw and ran out stands (its stand mode) until it refills.
   const bool out = hk.charge && energy_of(a).enabled && a.energy.exhausted;
   const ph::vec3 c = out ? ph::vec3{} : humanoid_command(in, g.heading(), hk);
-  g.set_command(c.x, c.y, c.z);
+  const ph::vec3 kept = g.set_command(c.x, c.y, c.z);
+  a.commanded = std::hypot(kept.x, kept.y);
   // The MuJoCo steps this drive's time reaches: drive k of a robot standing since its last reset
   // ends at k dt, which is floor(k dt / h) of its steps (a hair of slack for k dt / h landing just
   // under a whole number). Integer drives, so no time drifts on any rate.

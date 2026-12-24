@@ -103,7 +103,9 @@ double avatar_displacement(const avatar_body &body, double mass);
 // What an avatar is doing when its battery is refilled, which sets how fast
 // (avatar_energy_policy::refill_*): exhausted (its battery ran out and has not refilled
 // recover_fraction of itself since), else by how fast it moves across the ground before its drive:
-// under 0.1 m/s resting, more than 5% past its controller's walk_speed running, else walking.
+// under 0.1 m/s resting, more than 5% past its controller's walk_speed running, else walking. A
+// robot's speed is its last command's: its pelvis surges past its walk speed within each stride,
+// and only the relay runs one (a client's stand-in asks no refill).
 enum class avatar_refill_state : std::uint8_t { rest, walk, run, exhausted };
 // "rest", "walk", "run", "exhausted".
 const char *avatar_refill_state_name(avatar_refill_state s);
@@ -596,6 +598,9 @@ private:
     // ones that time reaches). Shared only so that an avatar stays copyable; never aliased.
     std::shared_ptr<cvc::physics::g1_walker> g1;
     std::int64_t drives = 0;
+    // A robot's last command across the ground (m/s, as the walker kept it): its refill state's
+    // speed (refill_state).
+    double commanded = 0.0;
     // Its Jolt proxy (two-way contact): the velocity the last drive gave it, the bodies touching
     // it, and whether the last step touched it at all.
     cvc::physics::vec3 proxy_velocity;

@@ -3410,6 +3410,19 @@ TEST(HolonHumanoidTest, AG1sMotorsDrawIntoItsLedger) {
   ASSERT_TRUE(server.shared_reserve(room));
   EXPECT_GT(room.ledger.given, 0.0) << "its battery drew on the room's shared reserve";
   EXPECT_NEAR(room.residual(), 0.0, 1e-6);
+  // Its state is what it is told: its pelvis surges past 1.05 x its 0.8 m/s within each stride,
+  // but it walks on every tick; told 1.0 m/s, it runs.
+  for (int i = 0; i < 60; ++i) {
+    run(server, 1);
+    ASSERT_TRUE(server.energy("A", e2));
+    ASSERT_EQ(e2.state, cvc::ariadne::avatar_refill_state::walk) << "tick " << i;
+  }
+  avatar_intent fast = walk;
+  fast.move = vec3{1.0, 0.0, 0.0};
+  server.set_intent("A", fast);
+  run(server, 2);
+  ASSERT_TRUE(server.energy("A", e2));
+  EXPECT_EQ(e2.state, cvc::ariadne::avatar_refill_state::run);
 
   // charge: 0 only shows the draw: the battery is not spent.
   holon_config shown = humanoid_config();
