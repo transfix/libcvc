@@ -461,7 +461,8 @@ on one line. Converting the result back gives the same text, once blank lines ar
   fields are left alone unless one is tagged `!clew`.
 - `ari fmt --to clew doc.ari` writes the program blocks in clew and adds `dsl: clew` after
   `meta:`, or before the first key if there is no `meta:`. A `dsl: sexp` line becomes
-  `dsl: clew`.
+  `dsl: clew`. A theme document, which holds only `meta:` and `theme:`, has no programs and gets
+  no `dsl:` line: with one it would be no theme document.
 - `ari fmt --to sexp doc.ari` writes every program as s-expressions. It removes the `dsl: clew`
   line, or sets it to `sexp` when the line has a comment, and drops each `!clew` tag.
 - `--check` writes nothing: it names each file that would change and exits 1 if any would.

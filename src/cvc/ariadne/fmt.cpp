@@ -274,6 +274,17 @@ fmt_result format_yaml(const std::string &text, const fmt_options &opts, const s
     }
   }
   const bool doc_clew = how == "clew";
+  // A theme document holds only meta: and theme: (and x- keys; docs/roadmap/ARIADNE_THEMES.md 3.1):
+  // it has no programs, and a dsl: line would make it no theme document, so it gets none.
+  bool has_theme = false, only_theme_keys = true;
+  for (const YAML::Node &k : keys) {
+    const std::string s = k.IsScalar() ? k.Scalar() : std::string();
+    if (s == "theme")
+      has_theme = true;
+    else if (s != "meta" && s.rfind("x-", 0) != 0)
+      only_theme_keys = false;
+  }
+  const bool theme_document = has_theme && only_theme_keys;
 
   // The texts: each program block's (the loader's read_clew_fields), then each tagged !clew.
   std::vector<field> fields;
@@ -587,7 +598,7 @@ fmt_result format_yaml(const std::string &text, const fmt_options &opts, const s
     e = b + s.size() + 2 * quote;
     return true;
   };
-  if (opts.to == fmt_to::clew && how != "clew") {
+  if (opts.to == fmt_to::clew && how != "clew" && !theme_document) {
     if (has_dsl) {
       std::size_t b, e;
       if (!value_span(dsl_value, b, e)) {
@@ -676,7 +687,7 @@ fmt_result format_yaml(const std::string &text, const fmt_options &opts, const s
   const YAML::Node &back_root = back;
   const YAML::Node dsl_after = back_root["dsl"];
   const std::string now_how = dsl_after && dsl_after.IsScalar() ? dsl_after.Scalar() : "";
-  const bool dsl_ok = opts.to == fmt_to::clew   ? now_how == "clew"
+  const bool dsl_ok = opts.to == fmt_to::clew   ? now_how == (theme_document ? "" : "clew")
                       : opts.to == fmt_to::sexp ? (now_how.empty() || now_how == "sexp")
                                                 : now_how == (has_dsl ? how : std::string());
   if (!dsl_ok) {

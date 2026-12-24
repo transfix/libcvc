@@ -52,10 +52,12 @@ struct fmt_result {
 /// and indentation; a one-line text stays one line when it fits, quoted as it was (a plain one
 /// single-quoted when YAML would read it as something else), and otherwise becomes a literal block
 /// (`|`). With fmt_to::clew, dsl: clew goes after meta: (before the first key without one), or
-/// replaces dsl: sexp; with fmt_to::sexp, a `dsl: clew` line goes (or its value becomes sexp when
-/// it has a comment) and each !clew tag is dropped. The result is checked before it is returned:
-/// YAML must read it as the same document, every node, key, tag and text as before but the dsl:
-/// line, the dropped tags and the texts written again, each of which must read as intended.
+/// replaces dsl: sexp, except in a theme document (only meta:, theme: and x- keys), which holds no
+/// programs and would be no theme document with a dsl: line; with fmt_to::sexp, a `dsl: clew` line
+/// goes (or its value becomes sexp when it has a comment) and each !clew tag is dropped. The result
+/// is checked before it is returned: YAML must read it as the same document, every node, key, tag
+/// and text as before but the dsl: line, the dropped tags and the texts written again, each of
+/// which must read as intended.
 fmt_result format_document(const std::string &text, const fmt_options &opts = {},
                            const std::string &name = "<string>");
 

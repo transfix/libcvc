@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cvc/ariadne/fmt.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/ui_theme.h> // read_ui_theme_text: a theme document stays one
 #include <cvc/ariadne/uri.h> // register_cvc_uri_handler: cvc://components for the repo's documents
 #include <cvc/core/app.h>
 #include <cvc/state/state_exec/parser.h>
@@ -223,6 +224,27 @@ TEST(AriFmt, TheDslLine) {
   // A dsl: that is neither.
   const fmt_result bad = fmt("dsl: lisp\ninit: (state-set \"a\" 1)\n");
   EXPECT_NE(bad.error.find("dsl: is sexp or clew, not 'lisp'"), std::string::npos) << bad.error;
+}
+
+// A theme document (only meta:, theme: and x- keys) holds no programs, and a dsl: line would make
+// it no theme document (docs/roadmap/ARIADNE_THEMES.md 3.1): --to clew leaves it as it is.
+TEST(AriFmt, AThemeDocumentGetsNoDslLine) {
+  SKIP_WITHOUT_YAML();
+  const std::string theme = "meta:\n  name: Slate\n  version: 1\n\ntheme:\n  id: slate\n"
+                            "  variants:\n    dark:\n      colors:\n        accent: \"#3b82f6\"\n"
+                            "x-note: kept\n";
+  const fmt_result r = fmt(theme, fmt_to::clew);
+  EXPECT_EQ(r.error, "");
+  EXPECT_FALSE(r.changed) << r.text;
+  EXPECT_FALSE(fmt(theme, fmt_to::sexp).changed);
+  cvc::app app;
+  const cvc::ariadne::UiThemeRead read = read_ui_theme_text(app, r.text, "slate");
+  EXPECT_EQ(read.error.find("no theme"), std::string::npos) << read.error;
+  for (const std::string &w : read.warnings)
+    EXPECT_EQ(w.find("no theme"), std::string::npos) << w;
+  // A document with theme: and anything else is no theme document, so it gets its dsl: line.
+  EXPECT_EQ(formatted("theme:\n  id: t\ninit: (state-set \"a\" 1)\n", fmt_to::clew),
+            "dsl: clew\ntheme:\n  id: t\ninit: state-set \"a\" 1\n");
 }
 
 // A one-line text stays one line, quoted as it was, or single-quoted when YAML would read it
