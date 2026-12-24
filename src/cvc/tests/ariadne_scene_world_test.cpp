@@ -11502,6 +11502,80 @@ TEST(AriadneOneWorld, AJoinerStandsOnAGeneratedWorldsGround) {
   EXPECT_NEAR(at.y, py, 0.5);
 }
 
+// The hand-over (ARIADNE_WORLDS.md section 18.11): a user who walked in the document's world
+// alone and then joins a relay running the same document starts where they walked (spawn_near),
+// facing the same way, and stands there. A hint from another document, one with no document, or
+// a relay whose spawns say near: false gets a spawn point as anyone does.
+TEST(AriadneOneWorld, AJoinerFromTheSameWorldStartsWhereItWalked) {
+  cvc::app app;
+  holon h(holon_role::server, one_world_holon());
+  spawn_rules spawns;
+  spawns.policy = "fixed";
+  spawns.points.push_back({30.0, -20.0, 0.0, -1, "", ""});
+  h.set_avatar_spawns(spawns);
+  const std::string room = "handover";
+  const std::string sha(64, 'a');
+  conference::write_room_world_source(app, room, {"worlds/park.ari", sha});
+  const auto heading_of = [](const cvc::physics::body_state &s) {
+    return 2.0 * std::atan2(s.rotation.z, s.rotation.w) * 180.0 / 3.14159265358979323846;
+  };
+
+  write_spawn_near(app, room, "same", {5.0, 7.0, 90.0, sha});
+  write_spawn_near(app, room, "other", {5.0, 7.0, 90.0, std::string(64, 'b')});
+  conference::room_join(app, room, "same");
+  conference::room_join(app, room, "other");
+  conference::room_join(app, room, "plain");
+  server_pump(h, app, room, 1.0 / 60.0);
+  ASSERT_TRUE(h.has_participant("same"));
+  const cvc::physics::body_state same = h.state("same");
+  std::printf("  the same document's walker joins at (%.2f, %.2f) facing %.0f; another document's "
+              "at (%.0f, %.0f); a plain joiner at (%.0f, %.0f)\n",
+              same.position.x, same.position.y, heading_of(same), h.state("other").position.x,
+              h.state("other").position.y, h.state("plain").position.x,
+              h.state("plain").position.y);
+  EXPECT_NEAR(same.position.x, 5.0, 0.05);
+  EXPECT_NEAR(same.position.y, 7.0, 0.05);
+  EXPECT_NEAR(heading_of(same), 90.0, 1.0);
+  for (const char *pid : {"other", "plain"}) {
+    EXPECT_NEAR(h.state(pid).position.x, 30.0, 0.05) << pid << " takes the spawn point";
+    EXPECT_NEAR(h.state(pid).position.y, -20.0, 0.05) << pid;
+  }
+
+  spawn_hint read;
+  ASSERT_TRUE(read_spawn_near(app, room, "same", read));
+  EXPECT_EQ(read.sha256, sha);
+  EXPECT_FALSE(read_spawn_near(app, room, "plain", read));
+
+  // near: false: the relay places everyone.
+  spawns.near_ok = false;
+  h.set_avatar_spawns(spawns);
+  EXPECT_NEAR(join_spawn(h, app, room, "same").position.x, 30.0, 0.05);
+  // No world_source (a relay with no document): the hint can't be matched.
+  cvc::app bare;
+  write_spawn_near(bare, room, "same", {5.0, 7.0, 90.0, sha});
+  spawns.near_ok = true;
+  h.set_avatar_spawns(spawns);
+  EXPECT_NEAR(join_spawn(h, bare, room, "same").position.x, 30.0, 0.05);
+}
+
+// The spawns: near: flag parses, and anything but a yes or a no is refused.
+TEST(AriadneOneWorld, SpawnsNearParses) {
+  REQUIRE_YAML();
+  const auto parse = [](const std::string &block, world_rules &out) {
+    cvc::app app;
+    register_world_block(app);
+    LoadResult lr = load_string(app, block + "\nscene:\n  nodes: []\n");
+    const Value *b = find_world_block(lr);
+    out = default_world_rules();
+    return b ? parse_world_block(*b, out) : std::string("no world: block");
+  };
+  world_rules rules;
+  EXPECT_TRUE(rules.spawns.near_ok) << "on by default";
+  EXPECT_EQ(parse("world:\n  spawns: { near: false }", rules), "");
+  EXPECT_FALSE(rules.spawns.near_ok);
+  EXPECT_NE(parse("world:\n  spawns: { near: maybe }", rules).find("near:"), std::string::npos);
+}
+
 // Everyone respawns on a world change (ARISRV_SCENES SC1): a Regenerate under a walker who has
 // walked away from the spawn point puts it back there, on the new world's ground, at the next
 // step. Without it the walker would stay where it was (or fall onto the new ground there).

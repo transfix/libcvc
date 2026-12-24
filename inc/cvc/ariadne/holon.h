@@ -265,9 +265,11 @@ public:
   // reconcile. The holon keeps an intent with only its non-finite parts fixed and applies the
   // policy's parts at each step, under the policy in force at that step's tick: an intent proposed
   // before a policy change and stepped after it is held to the new one, on the relay and in a
-  // client's prediction and replay alike.
+  // client's prediction and replay alike. The policy is the avatar's controller's
+  // (world_rules::policy_of): this one is the room's person's; each participant's intent is held
+  // to its own person's.
   avatar_intent sanitize_intent(const avatar_intent &in) const;
-  // SERVER: how many intents the veto has changed.
+  // SERVER: how many intents the veto has changed (each under its participant's policy).
   std::uint64_t vetoes() const noexcept { return _vetoes; }
 
   // SERVER OVERRIDES (§5h): the authority acts on an avatar at will, and the result
@@ -325,6 +327,9 @@ public:
   const spawn_rules &avatar_spawns() const noexcept { return _avatar_spawns; }
   // Where the next avatar starts, or where PID comes back: as above, its feet on the ground.
   cvc::physics::body_state spawn_for(const std::string &pid);
+  // An avatar's start at (X, Y), facing HEADING degrees from +x, its feet on the ground there as
+  // spawn_for's: where a joiner from the same world asked to start (spawn_near, holon_sync.h).
+  cvc::physics::body_state placed(double x, double y, double heading) const;
   // SERVER with physics: the height of the first static surface straight down from (x, y, Z_FROM)
   // -- a terrain, a building, a floor; never a body with mass (an avatar, a dynamic vehicle) or one
   // in motion. A kinematic body standing still counts as ground (the physics world tells static
@@ -452,8 +457,9 @@ public:
   // The rules in force at TICK, and now (at the holon's tick).
   const world_rules &rules_at(std::uint64_t tick) const;
   const world_rules &rules() const { return rules_at(_clock.tick()); }
-  // In force now: the energy policy every avatar spends under, and the room's person's body and
+  // In force now: the room's energy policy (avatars: policy:), and the room's person's body and
   // controller (world_rules::avatar), every avatar's until its participant picks another person.
+  // An avatar spends under its controller's (energy_policy(pid)).
   const avatar_energy_policy &energy_policy() const { return rules().policy.energy; }
   const avatar_body &body() const { return rules().avatar().body; }
   const avatar_controller &controller() const { return rules().controller(); }
@@ -461,6 +467,10 @@ public:
   // server, take_archetype on a client), else the room's person's (body(), controller()).
   const avatar_body &avatar_body_of(const std::string &pid) const;
   const avatar_controller &controller_of(const std::string &pid) const;
+  // And the policy it moves and spends under: its controller's, over the room's
+  // (world_rules::policy_of).
+  avatar_policy policy_of(const std::string &pid) const;
+  avatar_energy_policy energy_policy(const std::string &pid) const { return policy_of(pid).energy; }
   // The policy section with only its energy budget replaced, at once (a host with no room tree).
   void set_energy_policy(const avatar_energy_policy &p, std::uint64_t revision = 0);
   std::uint64_t energy_policy_revision() const noexcept {
@@ -856,11 +866,12 @@ private:
   // dive or rise, kept from -1 to 1 rather than dropped.
   static avatar_intent finite_intent(const avatar_intent &in);
   static avatar_intent veto(const avatar_intent &in, const avatar_policy &p, bool dives = false);
-  // Without physics: an avatar with BODY standing at `feet` under the rules at `tick` moves as `in`
-  // asks plus its drift in the rules' wind (avatar_wind_drift), the same on the server and in a
-  // client's prediction, at the tick's time.
-  avatar_intent blown(const avatar_intent &in, const avatar_body &body,
-                      const cvc::physics::vec3 &feet, std::uint64_t tick);
+  // Without physics: P's avatar standing at `feet` under the rules at `tick` moves as `in` asks
+  // plus its drift in the rules' wind (avatar_wind_drift, on its person's body against its
+  // controller's force_max), the same on the server and in a client's prediction, at the tick's
+  // time.
+  avatar_intent blown(const avatar_intent &in, const participant &p, const cvc::physics::vec3 &feet,
+                      std::uint64_t tick);
 
   // CLIENT: a clock reading (apply_authoritative): slew or seek the replica toward SERVER_TICK.
   void read_clock(std::uint64_t server_tick);
@@ -954,6 +965,10 @@ private:
   static const avatar_archetype &person_of(const participant &p, const world_rules &r);
   // Whether P's intent may dive under R (veto's DIVES): with physics, a walker@2 person's.
   bool dives(const participant &p, const world_rules &r) const;
+  // The policy P moves and spends under in R: its person's controller's (world_rules::policy_of).
+  static avatar_policy policy_of(const participant &p, const world_rules &r) {
+    return r.policy_of(r.controller_of(person_of(p, r)));
+  }
   std::vector<const spawn_point *> avatar_points(); // the spawns that serve avatars now
   // The points read off the attached world's ground when the document gives none for the world on
   // (made again when ground_rev or the world on changes).

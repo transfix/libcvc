@@ -4084,3 +4084,75 @@ TEST(HumanoidSkinTest, ASkinMovesWithTheBodiesCarryingIt) {
   EXPECT_FALSE(cvc::ariadne::pose_humanoid_skin(s, h2, feet1, xyz, nrm, &why));
   EXPECT_EQ(xyz, kept);
 }
+
+// Each controller may have its own policy (world_rules::policy_of): an avatar on it moves no
+// faster than its max_speed and spends from its own reserve, while one on the room's person
+// moves and spends under the room's. A change to its policy, at once or at its tick, retunes its
+// reserve: a full one stays full, any other is cut to the new reserve_max.
+TEST(HolonEnergyTest, EachControllerMovesAndSpendsUnderItsOwnPolicy) {
+  holon_config cfg = physics_config();
+  cvc::ariadne::world_rules &r = cfg.rules;
+  cvc::ariadne::avatar_controller jog{"jog@2", "walker", 2, {{"walk_speed", 1.0}}};
+  jog.policy.max_speed = 1.0;
+  jog.policy.reserve_max = 800.0;
+  jog.policy.power_rest = 0.0;
+  r.controllers.push_back(jog);
+  cvc::ariadne::avatar_archetype jogger;
+  jogger.id = "jogger";
+  jogger.controllers = {"jog@2"};
+  r.archetypes.push_back(jogger);
+  holon server(holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  ASSERT_EQ(cvc::ariadne::check_world_rules(server.rules()), "");
+  server.set_statics(open_floor(), 1);
+  server.add_participant("A", false, at(-190.0, 5.0));
+  server.add_participant("B", false, at(-190.0, -5.0));
+  std::string why;
+  ASSERT_TRUE(server.set_archetype("B", "jogger", &why)) << why;
+  run(server, 12);
+  EXPECT_EQ(server.policy_of("A").max_speed, server.rules().policy.max_speed);
+  EXPECT_EQ(server.policy_of("B").max_speed, 1.0);
+  EXPECT_EQ(server.energy_policy("A").reserve_max, server.rules().policy.energy.reserve_max);
+  EXPECT_EQ(server.energy_policy("B").reserve_max, 800.0);
+  EXPECT_DOUBLE_EQ(reserve(server, "A"), server.rules().policy.energy.reserve_max) << "rested";
+  EXPECT_DOUBLE_EQ(reserve(server, "B"), 800.0) << "a full reserve, its controller's";
+
+  const std::uint64_t vetoes = server.vetoes();
+  server.set_intent("A", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  server.set_intent("B", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  EXPECT_EQ(server.vetoes(), vetoes + 1) << "B's 3 m/s is over its controller's max_speed";
+  run(server, 240); // 2 s
+  std::printf("policy: 2 s at 3 m/s asked: the room's person %.2f m/s, the jogger %.2f m/s, "
+              "reserves %.0f J and %.0f J\n",
+              speed(server, "A"), speed(server, "B"), reserve(server, "A"), reserve(server, "B"));
+  EXPECT_GT(speed(server, "A"), 2.5) << "the room's 5 m/s lets A go 3";
+  EXPECT_LT(speed(server, "B"), 1.1) << "B goes no faster than its 1 m/s";
+  EXPECT_GT(speed(server, "B"), 0.8);
+  cvc::ariadne::avatar_energy b;
+  ASSERT_TRUE(server.energy("B", b));
+  EXPECT_LT(b.reserve, 800.0) << "B spends from its own reserve, with no rest power";
+  EXPECT_NEAR(b.ledger.residual(b.reserve), 0.0, 1e-6) << "and its books balance";
+
+  // Its policy changed while it runs: the cut is booked.
+  std::vector<cvc::ariadne::avatar_controller> cs = server.rules().controllers;
+  for (cvc::ariadne::avatar_controller &c : cs)
+    if (c.id == "jog@2")
+      c.policy.reserve_max = 100.0;
+  server.set_controllers(cs);
+  run(server, 1);
+  EXPECT_EQ(server.energy_policy("B").reserve_max, 100.0);
+  ASSERT_TRUE(server.energy("B", b));
+  EXPECT_LE(b.reserve, 100.0);
+  EXPECT_NEAR(b.ledger.residual(b.reserve), 0.0, 1e-6) << "a cut is a correction";
+  EXPECT_EQ(server.energy_policy("A").reserve_max, server.rules().policy.energy.reserve_max)
+      << "A's is the room's still";
+  // Its own policy dropped: B spends under the room's again, its reserve cut to it (no more than
+  // the room's full one).
+  for (cvc::ariadne::avatar_controller &c : cs)
+    if (c.id == "jog@2")
+      c.policy = {};
+  server.set_controllers(cs);
+  run(server, 1);
+  EXPECT_EQ(server.energy_policy("B"), server.rules().policy.energy);
+}

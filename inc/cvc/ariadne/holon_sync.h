@@ -241,6 +241,25 @@ std::vector<avatar_static> room_statics(cvc::app &app, const std::string &room);
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt = -1.0,
                  bool write_poses = true, double pose_heartbeat_s = 1.0, bool advance = true);
 
+// THE HAND-OVER (ARIADNE_WORLDS.md section 18.11). CLIENT: where PID would like to start as it
+// joins: (x, y), facing `heading` degrees from +x, in the world it walked in alone, which was
+// built from the document whose SHA-256 is `sha256` (conference::file_sha256). Written before
+// room_join: server_pump places a joiner once, as it first sees it. The relay honours it only when
+// its own world comes from that document (the room's world_source) and its spawns allow it
+// (spawn_rules::near_ok, `near:`); otherwise the joiner takes a spawn as anyone does.
+struct spawn_hint {
+  double x = 0.0, y = 0.0, heading = 0.0;
+  std::string sha256;
+};
+void write_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                      const spawn_hint &hint);
+bool read_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                     spawn_hint &out);
+// SERVER: where the newcomer PID starts: its spawn_near where the relay honours it, else
+// holon::spawn_for. server_pump calls it.
+cvc::physics::body_state join_spawn(holon &h, cvc::app &app, const std::string &room,
+                                    const std::string &pid);
+
 // Drive one frame of a CLIENT holon against the replicated room tree (H1 slice 6), the mirror of
 // server_pump: register every present participant (room_roster) -- SELF_PID as the local,
 // predicted avatar, everyone else as an interpolated peer, each starting at its replicated pose
