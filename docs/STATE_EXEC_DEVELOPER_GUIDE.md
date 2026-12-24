@@ -2720,6 +2720,39 @@ blocking:
     (print "no messages yet"))
 ```
 
+### A Channel's End, Capacity and Full Policy
+
+A channel keeps no state of its own until a host declares a policy for it
+(`scheduler_base::declare_channel`, which an Ariadne document's `channels:` entry with `capacity:`
+or `full:` does) or a program closes it. Until then it keeps 1024 messages and drops one past
+that, as before. The rules are in
+[`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h) and
+[ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6; in short:
+
+```lisp
+;; A producer ends its channel; receivers drain it, then msg-recv gives nil.
+(msg-send "jobs" "last")
+(msg-close "jobs")                       ; #t: it was open
+(msg-recv "jobs")                        ; the envelope of "last"
+(msg-recv "jobs")                        ; nil: done and drained
+
+;; Any other code makes the drained receive raise, with the code and reason.
+(msg-close "feed" "gone" "the upstream left")
+(try (msg-recv "feed")
+  (catch (RuntimeError e) (get-attr e "code")))  ; "gone"
+
+;; What a channel holds and has done.
+(msg-stats "jobs")  ; {queued bytes capacity unit full declared closed code reason ...}
+```
+
+With a policy, a send that finds no room is dropped and counted (`drop`), refused with
+`{status "error" reason "full"}` (`refuse`), or waits (`wait`): the sender parks on the key
+`<channel>#send`, which `(ps)` shows as `send <channel>`, until a receive makes room or the
+channel closes. A process with `max_time` waits at most what is left of it, then its `msg-send`
+raises `TimeoutError`. Both schedulers do this: `cvc exec` and the coordinator's `scheduler`, and
+`async_scheduler`. Neither a snapshot nor a migration carries channel state yet, so both refuse a
+process that has some (`move_refusal::channel_flow`, `scheduler::channel_move_refusal`).
+
 ### Sleeping
 
 `sleep` suspends the current process for a given number of seconds.

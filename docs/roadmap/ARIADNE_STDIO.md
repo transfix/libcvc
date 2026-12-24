@@ -10,7 +10,11 @@ the facts were gathered.*
 `proc-run`'s IO-P1 to IO-P7 (8.1) and IO-P8 to IO-P10 (8.2). Two answers went past the
 recommendations: a DSL `tee:` (IO-Q9, designed in 5.5.1) and an OS `proc-run` now (IO-Q15, 5.10).
 Section 9 adds their phases. Nothing about `proc-run` is open. IO-0 is #1987 and #1988, and this
-document is IO-0c; nothing else is built. The prior-art survey is
+document is IO-0c. On 2026-12-24 Joe chose IO-Q14 (b): IO-1's scheduler part now, its codec part
+after MC.9-MC.11. The scheduler part (`msg-close`, `capacity:` and `full:`, the parked sender,
+`msg-stats`) is built ([ARIADNE.md](../ARIADNE.md) §8.3,
+[`channel_flow.h`](../../inc/cvc/state/state_exec/channel_flow.h)); until the codec part, a move
+refuses a process or family with channel state. The prior-art survey is
 [ARIADNE_STDIO_CATALOGUE.md](ARIADNE_STDIO_CATALOGUE.md). The plan is tracked in the
 `ariadne-stdio` workstream.*
 
@@ -1409,7 +1413,7 @@ is in the last column. Fourteen are the recommendation. IO-Q9 and IO-Q15 go furt
 | **IO-Q11** | Terminal control characters (F1) | (a) escape them toward a terminal unless the outermost document runs with `--stdio-raw`, and pass bytes unchanged to pipes and files; (b) escape them toward a terminal always; (c) leave them | **(a)**, and as IO-0, before the rest | (a) |
 | **IO-Q12** | WASM guests | (a) WASI fds 0-2 on the binding, parking as a `PendingImport`, after W-1; (b) keep the stubs | **(a)** | (a) |
 | **IO-Q13** | Relay | (a) clients get none; the server document's goes to the labelled log; a stream bridge later (IO-7); (b) also let clients read a server document's stdout | **(a)** | (a) |
-| **IO-Q14** | Order against MC.9-MC.11 | (a) IO-1 and IO-2 after MC.9-MC.11 merge; (b) the scheduler part now and the codec part after; (c) ahead of them | **(a)**, since Joe's order puts MC.9-MC.11 next | (a) |
+| **IO-Q14** | Order against MC.9-MC.11 | (a) IO-1 and IO-2 after MC.9-MC.11 merge; (b) the scheduler part now and the codec part after; (c) ahead of them | **(a)**, since Joe's order puts MC.9-MC.11 next | (a); then **(b)** (2026-12-24: "Start IO-1 now", the scheduler part first) |
 | **IO-Q15** | Descriptors in general | (a) capability handles bound to channels, files and sockets later, no OS child processes; (b) an OS `proc-run` now | **(a)**, sized when asked | **(b)**, with (a) for files and sockets later: `proc-run` now (5.10, 8.1) |
 | **IO-Q16** | Where it is tracked | (a) this new workstream, `ariadne-stdio`; (b) inside state-exec-lang or libcvc | **(a)** | (a) |
 
