@@ -1876,8 +1876,14 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     }
     rt_.set_channel_policy(declared, global, lr.lint.channels == LintConfig::Mode::Strict,
                            lr.lint.quiet);
+    std::vector<Runtime::ChannelFlow> flows; // IO-1: capacity: and full:
+    for (const ChannelDecl &c : lr.channels)
+      if (c.has_flow())
+        flows.push_back({c.name, c.global, c.capacity, c.capacity_bytes, c.full});
+    rt_.set_channel_flow(std::move(flows));
   } else {
     rt_.set_channel_policy({}, {}, false, false); // a previous document's must not carry over
+    rt_.set_channel_flow({});
   }
 
   // An empty stage for this document: the last one's scene goes, whether this is a hot reload of

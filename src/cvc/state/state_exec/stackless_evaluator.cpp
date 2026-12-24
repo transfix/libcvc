@@ -909,6 +909,28 @@ bool expire_await(evaluator_state &st) {
   return true;
 }
 
+bool raise_at_park(evaluator_state &st, value_t exc) {
+  if (st.stack.empty())
+    return false;
+  eval_frame &top = st.stack.back();
+  if (top.phase == eval_phase::await_call) {
+    // The call raises: its frame becomes a raise of `exc`, as (raise e) once e is evaluated.
+    top.phase = eval_phase::raise_value;
+    top.index = 0;
+    top.results.assign(1, std::move(exc));
+    top.extra_vals.clear();
+    top.extra_strs.clear();
+    top.extra_lists.clear();
+    return true;
+  }
+  // The placeholder stays in `top`, which the raise unwinds.
+  environment_ptr env = top.env;
+  push_new_frame(st.stack, value_t(), std::move(env));
+  st.stack.back().phase = eval_phase::raise_value;
+  st.stack.back().results.push_back(std::move(exc));
+  return true;
+}
+
 value_t detail::make_awaitable_handle(std::shared_ptr<awaitable> a) {
   auto obj = std::make_shared<data_object>();
   obj->type_name = kAwaitableType;

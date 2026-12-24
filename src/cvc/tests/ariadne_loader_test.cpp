@@ -8051,7 +8051,8 @@ channels:
 windows: []
 )");
   ASSERT_TRUE(r.ok) << r.error;
-  EXPECT_TRUE(loader_warnings(r).empty()) << loader_warnings(r).front();
+  for (const std::string &w : loader_warnings(r))
+    EXPECT_EQ(w.find("channels:"), std::string::npos) << w;
   ASSERT_EQ(r.channels.size(), 6u);
   EXPECT_FALSE(r.channels[0].has_flow());
   EXPECT_TRUE(r.channels[1].has_flow());

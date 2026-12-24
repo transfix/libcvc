@@ -89,6 +89,11 @@ struct channel_end {
   std::string reason;
 };
 
+/// The exception a receive on a channel closed with a code other than done raises once it has
+/// drained: RuntimeError "<verb>: <code>: <reason>" (or "<verb>: <code>" with no reason), with the
+/// fields `code` and `reason`, the shape room-stream's raise has.
+value_t channel_closed_error(const char *verb, const channel_end &end);
+
 /// What a program's send on a key comes to (scheduler_base::check_send).
 enum class send_gate : std::uint8_t {
   open,   ///< send it as today (a receiver waits, it fits, or `drop`: the delivery counts it)

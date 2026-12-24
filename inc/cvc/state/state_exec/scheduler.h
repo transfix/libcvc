@@ -272,6 +272,16 @@ public:
   /// Number of queued (undelivered) messages for `path`.
   std::size_t pending_message_count(const std::string &path) const;
 
+  // --- Channel flow (IO-1: channel_flow.h) ---
+  bool declare_channel(const std::string &key, const channel_flow_policy &policy) override;
+  send_gate check_send(const std::string &key, std::size_t bytes) override;
+  bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                   std::optional<double> seconds) override;
+  int close_channel(const std::string &key, const std::string &code,
+                    const std::string &reason) override;
+  const channel_end *channel_closed(const std::string &key) const override;
+  channel_stats get_channel_stats(const std::string &key) const override;
+
   /// Why `pid` can't be moved for want of a codec for IO-1's channel state (channel_flow.h), or
   /// "": it is parked as a sender, or it waits on a key with state, or a key under its chroot has
   /// state (any key, unchrooted). The coordinator's migrate and snapshot(pid) refuse it.
@@ -516,6 +526,15 @@ private:
 
   /// Per-path FIFO queue for messages sent when no receiver is waiting.
   std::unordered_map<std::string, std::queue<value_t>> pending_messages_;
+  /// IO-1: the keys with a policy or an end (channel_flow.h). Empty, every message path takes
+  /// today's way after one check.
+  detail::channel_table channels_;
+  // As async_scheduler's (IO-1).
+  void channel_popped(const std::string &key, std::size_t bytes);
+  void prune_senders(detail::channel_table::entry &e, const std::string &key);
+  bool parked_sender(const process &p, const std::string &key) const;
+  void wake_with(process &p, const value_t &v);
+  std::size_t queued_bytes(const std::string &key) const;
 
   const process_ptr no_process_; // null: current_process() while none is stepped
 

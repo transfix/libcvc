@@ -621,6 +621,18 @@ public:
   /// Max messages queued per path when no receiver waits (0 = unlimited).
   std::size_t max_pending_messages = 1024;
 
+  // --- Channel flow (IO-1: channel_flow.h) ---
+  // A key's state lives at its home: declare_channel and close_channel refuse a key homed in
+  // another group, and get_channel_stats gives such a key's published count (remote).
+  bool declare_channel(const std::string &key, const channel_flow_policy &policy) override;
+  send_gate check_send(const std::string &key, std::size_t bytes) override;
+  bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                   std::optional<double> seconds) override;
+  int close_channel(const std::string &key, const std::string &code,
+                    const std::string &reason) override;
+  const channel_end *channel_closed(const std::string &key) const override;
+  channel_stats get_channel_stats(const std::string &key) const override;
+
   /// THREAD-SAFE ingress: post a message from ANY thread (e.g. an app.computePool()
   /// worker that finished the async work a `(msg-recv "path")` action is parked on).
   /// The message is queued under a lock and delivered on the scheduler's own thread at
@@ -1079,6 +1091,18 @@ private:
   /// Per-path FIFO for messages sent when no receiver is waiting (mirrors sync scheduler). A deque:
   /// a requeue goes to its front (S2b.4).
   std::unordered_map<std::string, std::deque<value_t>> pending_messages_;
+  /// IO-1: the keys with a policy or an end (channel_flow.h). Empty, every message path takes
+  /// today's way after one check.
+  detail::channel_table channels_;
+  // After a message of `bytes` payload bytes left `key`'s queue: admit the senders parked on it
+  // that fit now, in the order they parked.
+  void channel_popped(const std::string &key, std::size_t bytes);
+  // Drop the senders parked on `key` that no longer wait there (timed out, killed, restarted).
+  void prune_senders(detail::channel_table::entry &e, const std::string &key);
+  // Whether `p` waits as the sender parked on `key`.
+  bool parked_sender(const process &p, const std::string &key) const;
+  // Wake `p`, waiting on a channel, with `v` as what its wait gives.
+  void wake_with(process &p, const value_t &v);
 
   /// The ordered ingress (S2b.1; exec_router.h): post_message's messages, post_control's commands
   /// and router entries in one queue, applied in post order by a drain, after the lock port's posts

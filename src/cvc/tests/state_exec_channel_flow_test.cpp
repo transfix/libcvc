@@ -323,7 +323,7 @@ TYPED_TEST(ChannelFlow, ACloseWakesAParkedSenderWithClosedAndDropsItsMessage) {
   const int sender = this->start(R"S((begin
     (msg-send "p" "kept")
     (let ((r (msg-send "p" "lost")))
-      (json-encode (list (get-attr r "status") (get-attr r "reason")))))))S");
+      (json-encode (list (get-attr r "status") (get-attr r "reason"))))))S");
   this->run();
   ASSERT_EQ(this->waiting_on(sender), "send " + this->key("p"));
   this->start(R"S((msg-close "p"))S");

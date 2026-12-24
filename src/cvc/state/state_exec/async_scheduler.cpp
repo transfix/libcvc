@@ -1610,6 +1610,12 @@ int async_scheduler::deliver_to_receivers(const std::string &path, const value_t
 }
 
 int async_scheduler::deliver_home(const std::string &path, const value_t &msg, bool uncapped) {
+  // IO-1: a key with a policy or an end (channel_flow.h); none for every other key.
+  detail::channel_table::entry *const flow = channels_.empty() ? nullptr : channels_.find(path);
+  if (flow && flow->closed && !uncapped) {
+    ++flow->dropped; // a host's post, or another group's send, to a closed channel
+    return 0;
+  }
   // The processes waiting on `path`, from the receiver index (no scan).
   std::vector<process *> list;
   list.swap(woken_);
@@ -1634,16 +1640,30 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
   // The remote waiters this home recorded (S2b.4), each by a deliver to its group.
   const std::size_t remote = remote_waiters_.empty() ? 0 : deliver_remote(path, msg, woken > 0);
   // If no process was waiting, queue for later msg-recv calls. A message past the cap is dropped,
-  // and counted; an uncapped one (rehomed: its old home had accepted it) goes past the cap.
+  // and counted; an uncapped one (rehomed: its old home had accepted it) goes past the cap. A key
+  // with a policy has its own cap (a program's send to it was refused or parked before this, so
+  // what is dropped here is a host's post, another group's send, or a `drop` policy's).
   if (woken == 0 && remote == 0) {
     auto &q = pending_messages_[path];
-    if (uncapped || max_pending_messages == 0 || q.size() < max_pending_messages) {
+    const std::size_t bytes = flow ? detail::message_bytes(msg) : 0;
+    const bool fits = flow && flow->policy
+                          ? uncapped || detail::channel_table::fits(*flow, q.size(), bytes)
+                          : uncapped || max_pending_messages == 0 || q.size() < max_pending_messages;
+    if (fits) {
       q.push_back(msg);
+      if (flow) {
+        flow->bytes += bytes;
+        ++flow->sent;
+      }
       if (routing_on())
         pending_changed_.note(path, q.size()); // for the next publish (MS-11)
     } else {
+      if (flow)
+        ++flow->dropped;
       ingress_counts_.pending_dropped.fetch_add(1, std::memory_order_relaxed);
     }
+  } else if (flow) {
+    ++flow->sent;
   }
   return woken + static_cast<int>(remote);
 }
@@ -1686,6 +1706,8 @@ std::optional<value_t> async_scheduler::pop_pending_message(const std::string &p
     pending_changed_.note(path, it->second.size()); // MS-11
   if (it->second.empty())
     pending_messages_.erase(it);
+  if (!channels_.empty())
+    channel_popped(path, detail::message_bytes(msg)); // IO-1: room for a parked sender
   return msg;
 }
 
@@ -1783,6 +1805,230 @@ std::size_t async_scheduler::total_pending_messages() const {
   for (const auto &[_, q] : pending_messages_)
     total += q.size();
   return total;
+}
+
+// ---------------------------------------------------------------------------
+// Channel flow (IO-1: channel_flow.h; docs/roadmap/ARIADNE_STDIO.md 5.3)
+// ---------------------------------------------------------------------------
+
+bool async_scheduler::parked_sender(const process &p, const std::string &key) const {
+  const std::string *on = channels_.parked_on(p.pid);
+  return on && *on == key && p.status == process_status::waiting && p.recv_path &&
+         *p.recv_path == detail::send_wait_key(key);
+}
+
+void async_scheduler::wake_with(process &p, const value_t &v) {
+  p.recv_path.reset();
+  p.recv_deadline.reset();
+  p.state.result = v;
+  // An await_call frame (a parked sender's msg-send) takes it; else msg-recv's placeholder.
+  if (!deliver_await(p.state, v) && !p.state.stack.empty() &&
+      !p.state.stack.back().results.empty())
+    p.state.stack.back().results.back() = v;
+  procs_.set_status(p, process_status::ready); // out of the receiver index
+  if (!remote_waits_.empty())
+    end_remote_wait(p.pid);
+}
+
+void async_scheduler::prune_senders(detail::channel_table::entry &e, const std::string &key) {
+  for (auto it = e.senders.begin(); it != e.senders.end();) {
+    const process *p = procs_.find(it->pid);
+    if (p && parked_sender(*p, key)) {
+      ++it;
+      continue;
+    }
+    if (const std::string *on = channels_.parked_on(it->pid); on && *on == key)
+      channels_.forget(it->pid);
+    it = e.senders.erase(it);
+  }
+}
+
+void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) {
+  detail::channel_table::entry *e = channels_.find(key);
+  if (!e)
+    return;
+  e->bytes = e->bytes > bytes ? e->bytes - bytes : 0;
+  if (e->senders.empty())
+    return;
+  prune_senders(*e, key);
+  while (!e->senders.empty()) {
+    const auto q = pending_messages_.find(key);
+    const std::size_t count = q == pending_messages_.end() ? 0 : q->second.size();
+    if (!detail::channel_table::fits(*e, count, e->senders.front().bytes))
+      return;
+    detail::channel_table::parked next = std::move(e->senders.front());
+    e->senders.pop_front();
+    channels_.forget(next.pid);
+    // Queued (or taken by a receiver waiting, though none waits while senders are parked), and
+    // counted, as a send that found room; then its msg-send returns.
+    deliver_home(key, next.msg, /*uncapped=*/true);
+    if (process *p = procs_.find(next.pid))
+      wake_with(*p, next.reply);
+    e = channels_.find(key); // deliver_home made no entry, but stays safe if one went
+    if (!e)
+      return;
+  }
+}
+
+bool async_scheduler::declare_channel(const std::string &key, const channel_flow_policy &policy) {
+  if (homed_elsewhere(key, nullptr))
+    return false; // declared at its home, by a program that runs there
+  if (detail::channel_table::entry *e = channels_.find(key)) {
+    if (e->policy)
+      return *e->policy == policy;
+    e->policy = policy; // closed before it was declared
+    return true;
+  }
+  detail::channel_table::entry &e = channels_.get(key);
+  e.policy = policy;
+  if (const auto q = pending_messages_.find(key); q != pending_messages_.end())
+    for (const value_t &m : q->second)
+      e.bytes += detail::message_bytes(m);
+  return true;
+}
+
+send_gate async_scheduler::check_send(const std::string &key, std::size_t bytes) {
+  if (channels_.empty())
+    return send_gate::open;
+  detail::channel_table::entry *e = channels_.find(key);
+  if (!e)
+    return send_gate::open;
+  if (e->closed)
+    return send_gate::closed;
+  if (!e->policy)
+    return send_gate::open;
+  if (procs_.receivers_on(key) > 0)
+    return send_gate::open; // a receiver takes it
+  if (!remote_waiters_.empty())
+    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
+      return send_gate::open; // one in another group takes it
+  if (!e->senders.empty())
+    prune_senders(*e, key);
+  if (e->policy->full == channel_full::wait && !e->senders.empty())
+    return send_gate::park; // behind the senders parked before it
+  const auto q = pending_messages_.find(key);
+  const std::size_t count = q == pending_messages_.end() ? 0 : q->second.size();
+  if (detail::channel_table::fits(*e, count, bytes))
+    return send_gate::open;
+  switch (e->policy->full) {
+  case channel_full::drop:
+    return send_gate::open; // deliver_home drops it, and counts it
+  case channel_full::refuse:
+    ++e->refused;
+    return send_gate::full;
+  case channel_full::wait:
+    return send_gate::park;
+  }
+  return send_gate::open;
+}
+
+bool async_scheduler::park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                                  std::optional<double> seconds) {
+  const std::string wait = detail::send_wait_key(key);
+  // The wait key has a '#': never routed, so the wait is here.
+  const bool parked =
+      seconds ? receive_message_until(pid, wait, *seconds) : receive_message(pid, wait);
+  if (!parked)
+    return false;
+  const std::size_t bytes = detail::message_bytes(msg);
+  channels_.park(key, {pid, std::move(msg), std::move(reply), bytes});
+  ++channels_.get(key).waited;
+  return true;
+}
+
+int async_scheduler::close_channel(const std::string &key, const std::string &code,
+                                   const std::string &reason) {
+  if (homed_elsewhere(key, nullptr))
+    return -1;
+  detail::channel_table::entry *found = channels_.find(key);
+  if (found && found->closed)
+    return 0;
+  if (!found) {
+    detail::channel_table::entry &e = channels_.get(key);
+    if (const auto q = pending_messages_.find(key); q != pending_messages_.end())
+      for (const value_t &m : q->second)
+        e.bytes += detail::message_bytes(m);
+    found = &e;
+  }
+  found->closed = true;
+  found->end = {code, reason};
+  // Every receiver parked on it (none waits while messages are queued): nil after done, else a
+  // raise at its receive.
+  std::vector<process *> list;
+  procs_.take_receivers(key, list);
+  const bool done = code == "done";
+  const value_t error = done ? value_t() : channel_closed_error("msg-recv", found->end);
+  for (process *p : list) {
+    if (done) {
+      wake_with(*p, value_t());
+    } else {
+      p->recv_path.reset();
+      p->recv_deadline.reset();
+      raise_at_park(p->state, error);
+      procs_.set_status(*p, process_status::ready);
+      if (!remote_waits_.empty())
+        end_remote_wait(p->pid);
+    }
+  }
+  // Every sender parked on it: its msg-send returns closed, and its message is dropped.
+  std::deque<detail::channel_table::parked> senders;
+  senders.swap(found->senders);
+  for (detail::channel_table::parked &s : senders) {
+    process *p = procs_.find(s.pid);
+    if (!p || !parked_sender(*p, key)) {
+      if (const std::string *on = channels_.parked_on(s.pid); on && *on == key)
+        channels_.forget(s.pid);
+      continue;
+    }
+    channels_.forget(s.pid);
+    value_t closed = make_dict({{"status", value_t(std::string("error"))},
+                                {"path", field(s.reply, "path") ? *field(s.reply, "path")
+                                                                : value_t(std::string())},
+                                {"reason", value_t(std::string("closed"))}});
+    wake_with(*p, closed);
+  }
+  return 1;
+}
+
+const channel_end *async_scheduler::channel_closed(const std::string &key) const {
+  if (channels_.empty())
+    return nullptr;
+  const detail::channel_table::entry *e = channels_.find(key);
+  return e && e->closed ? &e->end : nullptr;
+}
+
+channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
+  channel_stats s;
+  s.policy.capacity = max_pending_messages;
+  if (homed_elsewhere(key, nullptr)) {
+    s.remote = true;
+    s.queued = pending_message_count(key);
+    return s;
+  }
+  const auto q = pending_messages_.find(key);
+  s.queued = q == pending_messages_.end() ? 0 : q->second.size();
+  const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
+  if (!e) {
+    if (q != pending_messages_.end())
+      for (const value_t &m : q->second)
+        s.bytes += detail::message_bytes(m);
+    return s;
+  }
+  s.state = true;
+  s.declared = e->policy.has_value();
+  if (e->policy)
+    s.policy = *e->policy;
+  s.bytes = e->bytes;
+  for (const detail::channel_table::parked &p : e->senders)
+    if (const process *proc = procs_.find(p.pid); proc && parked_sender(*proc, key))
+      ++s.senders;
+  s.sent = e->sent;
+  s.dropped = e->dropped;
+  s.refused = e->refused;
+  s.waited = e->waited;
+  s.closed = e->closed;
+  s.end = e->end;
+  return s;
 }
 
 bool async_scheduler::post_message(const std::string &path, const value_t &msg) {
@@ -2329,6 +2575,8 @@ void async_scheduler::park_restored_receiver(process &p) {
       pending_changed_.note(key, queue->second.size()); // MS-11
     if (queue->second.empty())
       pending_messages_.erase(queue);
+    if (!channels_.empty())
+      channel_popped(key, detail::message_bytes(msg)); // IO-1
   } else if (routing_on()) {
     subscribe_if_remote(p, key);
   }
@@ -2829,8 +3077,26 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
     if (detail::lock_home::holds_locks(*p)) // never carried, whatever a move does with one
       return refuse(move_refusal::holder, pid,
                     "holds locks: " + detail::lock_home::describe_holds(*p));
+    // IO-1: the codec carries no channel flow yet (channel_flow.h), so neither a parked sender
+    // nor a receiver waiting on a key with a policy or an end can be written.
+    if (!channels_.empty()) {
+      if (const std::string *on = channels_.parked_on(pid); on && parked_sender(*p, *on))
+        return refuse(move_refusal::channel_flow, pid,
+                      "is a sender parked on the full channel " + *on +
+                          " (a snapshot can't carry channel flow yet)");
+      if (p->status == process_status::waiting && p->recv_path && channels_.find(*p->recv_path))
+        return refuse(move_refusal::channel_flow, pid,
+                      "waits on the channel " + *p->recv_path +
+                          ", which has a policy or an end (a snapshot can't carry them yet)");
+    }
     members.push_back(p);
   }
+  if (!channels_.empty() && !members.empty())
+    for (const auto &[key, e] : channels_.all())
+      if (key_under_any(key, opts.key_roots))
+        return refuse(move_refusal::channel_flow, members.front()->pid,
+                      "is of a family whose channel " + key +
+                          " has a policy or an end (a snapshot can't carry them yet)");
   // The isolation walk, in reach mode (S3-Q2): nothing a member holds may be reached by a process
   // outside the family. The messages waiting on the family's keys travel with it, so they count
   // as its own; those on other keys, and the tracked broadcasts' copies, are outsiders' values.
@@ -3609,6 +3875,9 @@ process_info async_scheduler::make_info(const process &proc) const {
   if (proc.status == process_status::waiting) {
     if (proc.lock_waiting)
       info.waiting_on = "lock /" + detail::lock_home::waiting_key(proc);
+    else if (const std::string *sends = channels_.empty() ? nullptr : channels_.parked_on(proc.pid);
+             sends && parked_sender(proc, *sends))
+      info.waiting_on = "send " + *sends; // IO-1: a sender parked on a full `wait` channel
     else if (proc.recv_path)
       info.waiting_on = "msg " + *proc.recv_path;
     else if (proc.wake_time)

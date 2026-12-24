@@ -1819,7 +1819,8 @@ int spawn_groups_on(cvc::state &root) {
 }
 
 // The channels a program names statically: the string-literal first argument of each (msg-send
-// ...), (msg-recv ...) and (msg-pending ...), as the loader's channel lint reads them. The walk
+// ...), (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...), as the loader's
+// channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
 void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
   namespace se = cvc::state_exec;
@@ -1831,7 +1832,8 @@ void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string>
     const std::vector<se::value_t> &l = **lp;
     if (l.size() >= 2)
       if (const auto *head = std::get_if<se::symbol>(&l[0].v))
-        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending")
+        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
+            head->name == "msg-close" || head->name == "msg-stats")
           if (const auto *s = std::get_if<std::string>(&l[1].v))
             out.push_back(*s);
     stack.emplace_back(&l, 0);
@@ -17982,7 +17984,22 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
 }
 
-void Runtime::set_channel_flow(std::vector<ChannelFlow>) {} // IO-1: stub
+void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+  // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
+  // is its app-root key. Every action and resident context reads it through channel_policy_.
+  namespace se = cvc::state_exec;
+  std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  for (const ChannelFlow &f : flows) {
+    se::channel_flow_policy p;
+    if (f.capacity != 0)
+      p.capacity = f.capacity;
+    p.bytes = f.capacity != 0 && f.capacity_bytes;
+    if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
+      p.full = *full;
+    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+  }
+  m_->channel_policy_.flow = std::move(out);
+}
 
 void Runtime::post_input(const InputEvent &ev) {
   // Submit the input residents on first use so the delivered event is consumed, not dropped, then
