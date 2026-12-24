@@ -63,6 +63,18 @@ bool joins_previous(std::string_view cluster);
 // well formed.
 std::string to_valid_utf8(std::string_view s);
 
+// For a renderer that draws glyph by glyph, with no shaping engine (ImGui):
+// default_ignorable: a character never drawn, whatever glyph a font has for it
+// (Default_Ignorable_Code_Point: ZWJ, ZWNJ, variation selectors, bidi controls, the soft hyphen,
+// tags).
+bool default_ignorable(char32_t cp);
+// compose: the one character canonical composition (UAX #15, NFC) makes of `first` and `second`,
+// such as U+00E9 of e and U+0301, or 0 where it makes none (a composition exclusion such as
+// U+0958 among them). Composing a cluster's marks onto its base one at a time, while they
+// compose, gives a character a font more likely has than it positions the marks. Hangul
+// syllables are not composed.
+char32_t compose(char32_t first, char32_t second);
+
 // Number of codepoints in a UTF-8 string (a malformed byte counts as one).
 std::size_t codepoint_count(std::string_view s);
 

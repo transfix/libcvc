@@ -2227,9 +2227,57 @@ TEST_F(CvcCliTest, StateListFreshPathShowsNoChildren) {
 
 TEST_F(CvcCliTest, ExecStepLimitKillsProcess) {
   // One step is not enough for a nested arithmetic expression; the
-  // scheduler kills the process and the CLI exits nonzero.
+  // scheduler kills the process and the CLI exits nonzero, saying why.
   auto r = cvc("exec -e " + sq("(+ 1 (+ 2 (+ 3 (+ 4 (+ 5 6)))))") + " --max-steps 1");
   EXPECT_EQ(1, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("cvc exec: ")) << r.output;
+}
+
+// An error the script doesn't catch ends it: what ran before it ran, nothing after it does, the
+// error is on stderr and the exit status is 1. (It once ended the script with no word and 0.)
+TEST_F(CvcCliTest, ExecSaysWhatErrorEndedTheScript) {
+  const std::string file = path("fails.sx");
+  {
+    std::ofstream f(file);
+    f << "(print \"before\")\n(no-such-function 1)\n(print \"after\")\n";
+  }
+  auto r = cvc("exec -f " + file);
+  EXPECT_EQ(1, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("before")) << r.output;
+  EXPECT_EQ(std::string::npos, r.output.find("after")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("cvc exec: NameError")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("no-such-function")) << r.output;
+
+  // One it catches doesn't.
+  auto caught = cvc("exec -e " + sq("(try (no-such-function 1) (catch (Exception e) 7))"));
+  EXPECT_EQ(0, caught.exit_code) << caught.output;
+  EXPECT_NE(std::string::npos, caught.output.find("7")) << caught.output;
+}
+
+// A script reads and writes this app's state tree, with @path and the state intrinsics, from an
+// expression or a file, in either dialect. (It once had no state functions at all.)
+TEST_F(CvcCliTest, ExecReadsAndWritesTheStateTree) {
+  auto e = cvc("exec -e " + sq("(<- @t.x 5) (+ @t.x 1)"));
+  EXPECT_EQ(0, e.exit_code) << e.output;
+  EXPECT_NE(std::string::npos, e.output.find("6")) << e.output;
+
+  const std::string sx = path("state.sx");
+  {
+    std::ofstream f(sx);
+    f << "(state-set \"t.y\" \"two\")\n(list (state-ref \"t.y\") (state-ref \"t.none\"))\n";
+  }
+  auto r = cvc("exec -f " + sx);
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("(\"two\" nil)")) << r.output;
+
+  const std::string file = path("state.clew");
+  {
+    std::ofstream f(file, std::ios::binary);
+    f << "@counts.a <- 2\n@counts.a <- * @counts.a 21\nprint @counts.a\n";
+  }
+  auto c = cvc("exec -f " + file);
+  EXPECT_EQ(0, c.exit_code) << c.output;
+  EXPECT_NE(std::string::npos, c.output.find("42")) << c.output;
 }
 
 // ===========================================================================

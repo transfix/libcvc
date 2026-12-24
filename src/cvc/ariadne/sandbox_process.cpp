@@ -378,6 +378,7 @@ struct SandboxProcess::Impl {
   // SH17e its memory limit (4.8): the cap asked for, its base (its private memory at its Hello),
   // and what the OS holds it to now (cap plus base; 0 for none).
   std::uint64_t mem_cap = 0, mem_base = 0, mem_limit = 0;
+  // Its Hello taken (on_hello); running once its pipe has recorded it too (reader_loop).
   bool hello_seen = false;
   // SH17e-3 Linux: its cgroup's directory under its launcher's delegated scope, which holds its
   // memory limit in place of RLIMIT_DATA (empty for none), and why it has none.
@@ -495,12 +496,9 @@ bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
       ask_kill("ari-sandbox could not be confined (" + not_confined + ")");
     } else if (ours) {
       confined = sealed;
-      hello_seen = true;
+      hello_seen = true; // running once its pipe has recorded the Hello (reader_loop)
       mem_base = limit_base(*this);
       apply_memory_limit(*this); // a cap set before its Hello holds from here
-      state = SandboxState::running;
-      next_ping = sclock::now() + std::chrono::duration_cast<sclock::duration>(
-                                      std::chrono::duration<double>(opt.ping_interval));
       ok = true;
     }
   }
@@ -1623,6 +1621,24 @@ void reader_loop(std::shared_ptr<Proc> p) {
     // Its frames, through its pipe's transport: one that closes the pipe asks for the kill.
     if (!p->transport->feed(tmp.data(), static_cast<std::size_t>(n)))
       break;
+    // Running once its Hello is taken and its pipe has recorded it, not at on_hello: the pipe
+    // sends no tree state before it holds the peer's Hello and read scope, so a replica the shell
+    // opened in between would start from an empty snapshot, and a value the shell never sets again
+    // would never reach the process (its tick reading nil).
+    bool now_running = false;
+    {
+      std::lock_guard<std::mutex> l(p->mu);
+      if (p->hello_seen && p->state == SandboxState::starting) {
+        p->state = SandboxState::running;
+        p->next_ping = sclock::now() + std::chrono::duration_cast<sclock::duration>(
+                                           std::chrono::duration<double>(p->opt.ping_interval));
+        now_running = true;
+      }
+    }
+    if (now_running) {
+      p->cv.notify_all();
+      p->wake();
+    }
   }
   {
     std::lock_guard<std::mutex> l(p->mu);

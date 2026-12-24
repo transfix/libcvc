@@ -148,6 +148,19 @@ TEST(AriadneHostCli, RuntimeFlagsComeBeforeTheDocumentAndTheRestIsItsOwn) {
   EXPECT_NE(misplaced_flag_note("ari", o.doc_args).find("'--fps'"), std::string::npos);
 }
 
+// §13 --input FILE (or - for stdin): snapshot's scripted input. The host checks the command.
+TEST(AriadneHostCli, InputNamesAScript) {
+  const char *ok[] = {"ari", "snapshot", "--input", "steps.yaml", "d.ari"};
+  const HostOptions o = parse_host_args(5, ok);
+  EXPECT_TRUE(o.error.empty()) << o.error;
+  EXPECT_EQ(o.input, "steps.yaml");
+  EXPECT_EQ(o.doc, "d.ari");
+  const char *stdin_[] = {"ari", "snapshot", "--input", "-", "d.ari"};
+  EXPECT_EQ(parse_host_args(5, stdin_).input, "-");
+  const char *missing[] = {"ari", "snapshot", "--input"};
+  EXPECT_NE(parse_host_args(3, missing).error.find("--input needs a value"), std::string::npos);
+}
+
 TEST(AriadneHostCli, SettleIsSecondsAboveZero) {
   const char *ok[] = {"ari", "snapshot", "--settle", "2.5", "d.ari"};
   const HostOptions o = parse_host_args(5, ok);
@@ -2742,4 +2755,204 @@ TEST(AriadneRouterHost, S2b6_AHostPostToGroupZeroReachesAnIsolatedDocument) {
     g0.drain_ingress();
     EXPECT_EQ(g0.total_pending_messages(), 0u) << "the post stayed in group 0";
   }
+}
+
+// §13 scripted input (input_script.h): a script's steps as the YAML gives them, the keys they name,
+// and a player that delivers them a frame at a time to whatever host plays it.
+namespace {
+bool have_yaml_scripts() {
+  InputScript s;
+  std::string error;
+  return parse_input_script("[]", s, error);
+}
+} // namespace
+
+TEST(AriadneInputScript, KeysByName) {
+  TermEvent e;
+  ASSERT_TRUE(parse_key("Tab", e));
+  EXPECT_EQ(e.kind, TermEvent::Kind::Key);
+  EXPECT_EQ(e.key, "Tab");
+  ASSERT_TRUE(parse_key("shift+f10", e)); // names and modifiers in any case
+  EXPECT_EQ(e.key, "F10");
+  EXPECT_TRUE(e.shift);
+  ASSERT_TRUE(parse_key("Enter", e));
+  EXPECT_EQ(e.key, "Return");
+  ASSERT_TRUE(parse_key("Ctrl+s", e)); // a chord is named upper-case, as translate() names it
+  EXPECT_EQ(e.key, "S");
+  EXPECT_TRUE(e.ctrl);
+  ASSERT_TRUE(parse_key("Alt+x", e));
+  EXPECT_EQ(e.key, "X");
+  EXPECT_TRUE(e.alt);
+  ASSERT_TRUE(parse_key("a", e)); // one character is text
+  EXPECT_EQ(e.kind, TermEvent::Kind::Text);
+  EXPECT_EQ(e.text, "a");
+  ASSERT_TRUE(parse_key("Space", e));
+  EXPECT_EQ(e.text, " ");
+  ASSERT_TRUE(parse_key("Ctrl+Space", e));
+  EXPECT_EQ(e.key, "Space");
+  ASSERT_TRUE(parse_key("+", e)); // "+" alone is the key itself
+  EXPECT_EQ(e.text, "+");
+  for (const char *bad : {"Entr", "F13", "F0", "Ctrl+1", "Hyper+a", "ab", "Shift+"})
+    EXPECT_FALSE(parse_key(bad, e)) << bad;
+}
+
+TEST(AriadneInputScript, ParsesEveryKindOfStep) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  InputScript s;
+  std::string error;
+  ASSERT_TRUE(parse_input_script("- key: [Tab, Shift+F10]\n"
+                                 "- type: \"ab\\n\"\n"
+                                 "- click: {text: OK, button: right, timeout: 2}\n"
+                                 "- hover: [3, 4]\n"
+                                 "- wheel: {at: list, up: 2}\n"
+                                 "- wait: 3\n"
+                                 "- wait: (= 1 1)\n"
+                                 "- wait: {gone: Busy}\n"
+                                 "- wait: {id: ok}\n"
+                                 "- run: (print 1)\n"
+                                 "- click: ok\n",
+                                 s, error))
+      << error;
+  ASSERT_EQ(s.steps.size(), 11u);
+  using K = InputStep::Kind;
+  using U = InputStep::Until;
+  using By = InputTarget::By;
+  const std::vector<InputStep> &st = s.steps;
+  EXPECT_EQ(st[0].kind, K::Key);
+  ASSERT_EQ(st[0].events.size(), 2u); // one step, a key a frame
+  EXPECT_EQ(st[0].events[1].key, "F10");
+  EXPECT_EQ(st[0].text, "key: [Tab, Shift+F10]");
+  EXPECT_EQ(st[1].kind, K::Type);
+  ASSERT_EQ(st[1].events.size(), 3u);
+  EXPECT_EQ(st[1].events[1].text, "b");
+  EXPECT_EQ(st[1].events[2].key, "Return"); // a newline is Return
+  EXPECT_EQ(st[2].kind, K::Click);
+  EXPECT_EQ(st[2].target.by, By::Text);
+  EXPECT_EQ(st[2].target.what, "OK");
+  EXPECT_EQ(st[2].button, 3);
+  EXPECT_DOUBLE_EQ(st[2].timeout, 2.0);
+  EXPECT_EQ(st[3].kind, K::Hover);
+  EXPECT_EQ(st[3].target.by, By::Cell);
+  EXPECT_EQ(st[3].target.x, 3);
+  EXPECT_EQ(st[3].target.y, 4);
+  EXPECT_EQ(st[4].kind, K::Wheel);
+  EXPECT_EQ(st[4].target.what, "list");
+  EXPECT_EQ(st[4].wheel, 2);
+  EXPECT_EQ(st[5].until, U::Frames);
+  EXPECT_EQ(st[5].frames, 3);
+  EXPECT_EQ(st[6].until, U::Expr);
+  EXPECT_EQ(st[6].source, "(= 1 1)");
+  EXPECT_EQ(st[7].until, U::Gone);
+  EXPECT_EQ(st[7].target.what, "Busy");
+  EXPECT_EQ(st[8].until, U::Widget);
+  EXPECT_EQ(st[8].target.by, By::Id);
+  EXPECT_EQ(st[9].kind, K::Run);
+  EXPECT_EQ(st[9].source, "(print 1)");
+  EXPECT_EQ(st[10].target.by, By::Id); // a bare target is an id
+  EXPECT_EQ(st[10].button, 1);
+
+  EXPECT_TRUE(parse_input_script("", s, error)) << "an empty script plays nothing";
+  EXPECT_TRUE(s.steps.empty());
+}
+
+TEST(AriadneInputScript, SaysWhichStepIsWrongAndWhy) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  struct Case {
+    const char *yaml;
+    const char *says;
+  };
+  const Case cases[] = {
+      {"- key: Entr\n", "step 1: 'Entr' is not a key"},
+      {"- key: Tab\n- press: Tab\n", "step 2: 'press' is not a step: key, type, click"},
+      {"- {key: Tab, type: a}\n", "step 1: a step is a map of one key: "},
+      {"- click: {text: a, id: b}\n", "step 1: a target has one of id:, text: or cell:"},
+      {"- click: {id: b, button: fourth}\n", "step 1: button: is left, middle or right"},
+      {"- hover: {id: b, button: left}\n", "step 1: 'button' is not one of its keys"},
+      {"- click: [1]\n", "step 1: a cell is [column, row]"},
+      {"- wait: {frames: -1}\n", "step 1: frames: is a whole number from 0"},
+      {"- wait: {id: b, timeout: 0}\n", "step 1: timeout: is seconds, more than 0"},
+      {"key: Tab\n", "a script is a list of steps"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.yaml);
+    InputScript s;
+    std::string error;
+    EXPECT_FALSE(parse_input_script(c.yaml, s, error));
+    EXPECT_NE(error.find(c.says), std::string::npos) << error;
+  }
+}
+
+TEST(AriadneInputScript, PlaysAStepAFrame) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  InputScript s;
+  std::string error;
+  ASSERT_TRUE(parse_input_script("- key: [Tab, Return]\n"
+                                 "- wait: 2\n"
+                                 "- click: ok\n"
+                                 "- wait: (ready)\n",
+                                 s, error))
+      << error;
+  std::vector<TermEvent> got;
+  bool shown = false, ready = false;
+  InputHost h;
+  h.deliver = [&](const TermEvent &e) { got.push_back(e); };
+  h.locate = [&](const InputTarget &t, int &x, int &y) {
+    EXPECT_EQ(t.what, "ok");
+    x = 5;
+    y = 6;
+    return shown;
+  };
+  h.predicate = [&](const std::string &e) {
+    EXPECT_EQ(e, "(ready)");
+    return ready;
+  };
+  InputPlayer p(std::move(s), std::move(h));
+  using St = InputPlayer::State;
+  EXPECT_EQ(p.advance(), St::Running); // Tab
+  ASSERT_EQ(got.size(), 1u);
+  EXPECT_EQ(got[0].key, "Tab");
+  EXPECT_EQ(p.advance(), St::Running); // Return, in the next frame
+  ASSERT_EQ(got.size(), 2u);
+  EXPECT_EQ(p.step(), 1u);
+  EXPECT_EQ(p.advance(), St::Running); // two frames go by
+  EXPECT_EQ(p.advance(), St::Running);
+  EXPECT_EQ(p.advance(), St::Running); // ... and the click waits for its target
+  EXPECT_EQ(p.step(), 2u);
+  EXPECT_EQ(got.size(), 2u);
+  shown = true;
+  EXPECT_EQ(p.advance(), St::Running); // a press and a release where it is
+  ASSERT_EQ(got.size(), 4u);
+  EXPECT_EQ(got[2].mouse, TermEvent::Mouse::Press);
+  EXPECT_EQ(got[3].mouse, TermEvent::Mouse::Release);
+  EXPECT_EQ(got[3].x, 5);
+  EXPECT_EQ(got[3].y, 6);
+  EXPECT_EQ(p.advance(), St::Running);
+  ready = true;
+  EXPECT_EQ(p.advance(), St::Done);
+  EXPECT_EQ(p.where(), "after the last step");
+}
+
+TEST(AriadneInputScript, AStepThatNeverHappensFails) {
+  if (!have_yaml_scripts())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  InputScript s;
+  std::string error;
+  ASSERT_TRUE(parse_input_script("- wait: {text: Saved, timeout: 0.05}\n", s, error)) << error;
+  InputHost h;
+  h.deliver = [](const TermEvent &) {};
+  h.locate = [](const InputTarget &, int &, int &) { return false; };
+  InputPlayer p(std::move(s), std::move(h));
+  EXPECT_EQ(p.advance(), InputPlayer::State::Running);
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_EQ(p.advance(), InputPlayer::State::Failed);
+  EXPECT_EQ(p.failure(),
+            "step 1, wait: {text: Saved, timeout: 0.05}: not on the screen after 0.05 s");
+
+  ASSERT_TRUE(parse_input_script("- key: Tab\n", s, error)) << error;
+  InputPlayer none(std::move(s), InputHost{}); // a host with no deliver, as arigl test is
+  EXPECT_EQ(none.advance(), InputPlayer::State::Failed);
+  EXPECT_EQ(none.failure(), "step 1, key: Tab: this host takes no scripted input");
 }

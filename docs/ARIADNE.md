@@ -1133,6 +1133,8 @@ notifications  context_menu  main_window  front  contributes  dsl
 
 `dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
+`ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
+writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
 `tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).
@@ -6632,8 +6634,15 @@ made for:
   (as a bound text's does). `color:` tints the runs that aren't links.
 - **`emoji:`** works as on a plain text (§5.11): a `:name:` in a run is that picture, one line
   tall, in its run's style and link, where the backend puts pictures in a line.
-- **ImGui** (arigl, the browser page) draws with the one UI font: bold twice, a pixel apart;
-  italic slanted; code on a box in the frame colour; a link in the link colour (`TextLink`),
+- **ImGui** (arigl, the browser page) draws bold, italic and both in the UI font's own faces where
+  its family's files are beside it (`Family-Bold`, `-Italic` or `-Oblique`, `-BoldItalic` or
+  `-BoldOblique` beside `Family-Regular` or `Family`; Windows' `arialbd`, `ariali`, `arialbi` and
+  `segoeuib`, `segoeuii`, `segoeuiz`), and synthesizes a face it lacks: bold twice, a pixel apart;
+  italic slanted. ImGui has no shaping engine, so a ZWJ, a variation selector or any other
+  default-ignorable character is never drawn, and a letter with combining marks that compose into
+  one character (e and U+0301: é) is drawn as that character where the font has it. A character
+  the font has no glyph for is a box, and the document is warned of one once; a mark it lacks is
+  left out. Code is on a box in the frame colour; a link in the link colour (`TextLink`),
   underlined, the hand cursor over it and a thicker line while hovered or held. Each piece of a
   link (one a line, when it wraps) is an item of its own, so it takes the pointer before the
   paragraph and a card around it. A click is a tap, released over the link without dragging past
@@ -6661,9 +6670,11 @@ made for:
   backends' paths, `cvcgl_imgui_rich_text` taps, drags and tabs through ImGui's own input, and
   `ari_rich_text` checks `ari snapshot`'s lines of `src/ari/tests/rich_text.ari`.
   `src/ari/tests/rich_text_conformance.ari` is what every backend is held to, each with a golden:
-  `ari_rich_text_conformance` compares FTXUI's `ari snapshot` of it whole, and
-  `AriadneTvision.RichTextConformance` the tvision window's cells and their styles; `fuzz_rich_text`
-  lays out runs from a fuzzer's bytes at random widths.
+  `ari_rich_text_conformance` compares FTXUI's `ari snapshot` of it whole,
+  `AriadneTvision.RichTextConformance` the tvision window's cells and their styles, and
+  `cvcgl_ari_golden` ImGui's picture of it (`src/cvcGL/test/golden/rich_text_conformance.png`);
+  `fuzz_rich_text` lays out runs from a fuzzer's bytes at random widths. `cvcgl_imgui_fonts` finds
+  the faces, and `cvcgl_imgui_rich_text` checks the boxes and their one warning.
 
 ### 5.21 Labels: `label:` and `entity_labels:`
 
@@ -8442,7 +8453,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `call_incoming`, `call_window`, `call_tile` | a call's windows (`call.ari`, ARIADNE_CALLS.md §5). The incoming-call dialog (the app writes `ID.from`, `guest`, `video`, `group`, `warn` and `ID.open`; Accept with audio or video, or Decline, writes `ID.choice`; `(call-incoming-step ID)` rings through the mixer meanwhile). The call window: a tile per member, 1 to 8, named from their verified call tokens, Mute, Camera, Hang up and the safety code on demand. `(call-join ID URL TOKEN OPTS)` with OPTS `{media, keys, issuer}`, `(call-step ID)` from `on_tick`, `(call-leave ID)`; `ID.state` is `connecting`, `live` or `ended`, with `ID.reason`. Each window shows `ID.title` when the app writes one ("Call with Ada"), else its `title` arg. A host without audio (`(has? "audio.out")` false) joins without sending media and shows who is in the call, who talks and the code. No signalling: the app rings and accepts, the component only joins |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
 | `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
-| `dock_results` (`mol/`) | no node: a docking run's poses (F2Dock's pose table, T4). The table is the app's data (`data.{data}.poses`, a `.out` decoded `as: dock_results`): the window reads it through `mol.dock-poses`, a page of rows at a time (rank, score, shape, elec, hydrophobicity, vdw, clashes, RMSD, conformation) with the run's statistics under `{job}.stats.*`, and holds no copy. Show, or a double-click on a row, puts the ligand (`data.{ligand}.molecule`) under that pose (`mol.apply-pose`) in the dataset `result` as its output `molecule`, where a scene's molecule node draws it beside the receptor; it also writes `{job}.shown.*`, which an app with slots of its own follows. Args `job` (default `dock_results`), `data` (`poses`), `ligand` (`ligand`), `result` (`pose`, `""` for none), `title` and `id`. Call `(dock-results-step JOB DATA)` from `on_tick:` so a table loaded later is picked up. `dock_test` and `molecule_intrinsics_test` cover what it reads |
+| `dock_results` (`mol/`) | no node: a docking run's poses (F2Dock's pose table, T4). The table is the app's data (`data.{data}.poses`, a `.out` decoded `as: dock_results`): the window reads it through `mol.dock-poses`, a page of rows at a time (rank, score, shape, elec, hydrophobicity, vdw, clashes, RMSD, conformation) with the run's statistics under `{job}.stats.*`, and holds no copy. Show, or a double-click on a row, puts the ligand (`data.{ligand}.molecule`) under that pose (`mol.apply-pose`) in the dataset `result` as its output `molecule`, where a scene's molecule node draws it beside the receptor; it also writes `{job}.shown.*`, which an app with slots of its own follows. Args `job` (default `dock_results`), `data` (`poses`), `ligand` (`ligand`), `result` (`pose`, `""` for none), `title` and `id`. Call `(dock-results-step JOB DATA)` from `on_tick:` so a new table is picked up: it follows the dataset's `rev` and which dataset `data.{data}` names (a load, a `data-put`, another dataset), not the item's value, so the page stays where Next moved it until the table changes. `dock_test` pages it across frames, over a decoded dataset and one filled by `data-put`; `molecule_intrinsics_test` covers what it reads |
 
 Each window component also takes `title` and `id` args, and every arg has a default, so a bare
 `include:` works. A document with two nodes of a kind includes the panel twice, each with its
@@ -10524,7 +10535,15 @@ on_tick: |
                   wade_depth: 0.3, swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0,
                   swim_sprint: 1.8, swim_force: 300, dive_speed: 0.8, climb_height: 0.6,
                   swim_cost: 0.8 } }
+      # humanoid@1: { kernel: humanoid, params: { max_vx: 1.0 },
+      #               policy: { max_speed: 1.2, energy: { reserve_max: 500000, power_rest: 0 } } }
   ```
+
+  - **A controller's own policy.** `policy:` on a controller sets its avatars' `max_speed`,
+    `allow_vertical` and any `energy:` key, over the room's `avatars: policy:` key by key; a key
+    it leaves out (or gives as `~`) is the room's. So a robot can carry a battery's reserve and no
+    rest power while people in the same room keep theirs, and each avatar's ledger books what it
+    spent under its own. The Avatar window shows the policy of the avatar's controller.
 
   - **Each key left out keeps the default**, which is the block above. Archetypes, when given,
     replace the default list; controllers join it, or replace one by id.
@@ -10538,6 +10557,10 @@ on_tick: |
   - **When they take effect.** At start-up, from the start. A section the relay rewrites while the
     room runs names a world tick a little ahead, and every holon switches on it; a client that hears
     of it late re-runs its prediction from that tick.
+  - **An admin changes them live** with `(room-call "server.rules" TEXT)` after `server.rcon`
+    (`--rcon-password-file`): TEXT is a `world:` block that amends the rules in force, a controller
+    named keeping what it leaves out. It lasts until the relay restarts; the document is what a
+    restart runs.
 - **Other hosts** ignore a `server:` block, with a warning, and a `world:` block silently.
 - **Not yet:** a reload when the file changes, the network (`--net`), `on_signal:` for arisrv's
   own SIGTERM, and a `python:` block in the server document itself (arisrvx runs the operator's
@@ -12748,9 +12771,10 @@ check` doesn't, nor does a relay serving rules whose tests run in a client.
 
 **`ari test [flags] doc.ari...`.** Runs each document in turn, headless: a fresh app and state
 tree per document, laid out each frame by the FTXUI backend at `--width` x `--height` (100 x 30)
-as `snapshot` does, but never drawn. There is no input. A document runs until the first of:
+as `snapshot` does, but never drawn. There is no input but what a test types and clicks itself
+(scripted input, below). A document runs until the first of:
 
-- it calls `(quit code)` (an `on: quit` cannot fire with no input);
+- it calls `(quit code)`, or a scripted test runs an `on: quit`;
 - its `tests:` have all ended;
 - `--frames N` frames have run (default: no limit);
 - `--timeout S` seconds have passed (default 30), which is a failure.
@@ -12964,6 +12988,93 @@ with `${CMAKE_CURRENT_SOURCE_DIR}`. `cmake -DARI_DOCUMENT_TESTS_CHECK_ROOT=. -P
 CMake/AriDocumentTests.cmake` runs it without configuring, and the ctest
 `ari_document_tests_check` runs it on fixtures.
 
+**Scripted input: a test's keys and clicks.** A `tests:` case written as a list of steps instead
+of a program is input. `ari test` plays its keys, text and pointer clicks through the terminal UI,
+a step a frame, as a person at a terminal would. A test can open a menu, work a dialog, fire a
+group's `on_click:` and read what the screen shows, with no terminal and no tmux
+(`src/ari/tests/scripted_input.ari`):
+
+```yaml
+tests:
+  by_keys:
+    - wait: {text: "log: nothing yet"}  # until the screen shows it
+    - key: F10                          # the menu bar's first menu opens, its first item lit
+    - key: Return                       # which runs: the dialog opens
+    - wait: {id: card}                  # until the widget with id: card is drawn
+    - key: [Tab, Return]                # the card takes the focus; Return fires its on_click:
+    - wait: (= (int (state-get "ui.cards")) 1)
+  by_pointer:
+    - click: file                       # a widget by its id: (the File menu's title)
+    - click: {text: Open dialog}        # where the screen shows that text
+    - click: card
+    - click: name                       # an input_text, then type into it
+    - type: Grace
+    - key: Return
+    - click: ok
+    - wait: {gone: A card to click, timeout: 2}
+    - run: (assert (= (state-get "ui.name") "Grace"))
+```
+
+Each step is a map of one key:
+
+| Step | What it does |
+|---|---|
+| `key: NAME`, `key: [NAME, ...]` | presses each key, one a frame. A name is `Tab`, `Return` (`Enter`), `Escape` (`Esc`), `Backspace`, `Delete`, `Insert`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Menu`, `F1` to `F12`, `Space` or one character, after any of `Shift+`, `Ctrl+` (with a letter) and `Alt+`: `Shift+F10`, `Ctrl+S`, `Shift+Tab`. Case does not matter in a name |
+| `type: TEXT` | types the text in one frame, as a paste arrives; a newline in it is Return, a tab Tab |
+| `click: TARGET`, `click: {TARGET, button: B}` | presses and releases a button (`left`, the default, `middle` or `right`) on the target |
+| `hover: TARGET` | moves the pointer there |
+| `wheel: {at: TARGET, down: N}` (or `up: N`) | turns the wheel N notches there (one down when neither is given) |
+| `wait: N`, `wait: {frames: N}` | lets N frames go by |
+| `wait: (EXPR)`, `wait: {until: EXPR}` | until a read-lane expression (§4) is true |
+| `wait: {text: TEXT}`, `{gone: TEXT}`, `{id: ID}` | until the screen shows TEXT, no longer shows it, or draws the widget whose `id:` is ID |
+| `run: PROGRAM` | runs a program as a test does, and waits for it to end; one that raises fails the test |
+
+A TARGET is a widget's `id:` (`click: ok`, or `{id: ok}`), `{text: TEXT}` (the first place the
+screen shows it, row by row from the top; a click lands on its second cell, inside a label rather
+than on its edge), or `{cell: [COLUMN, ROW]}` (or `[COLUMN, ROW]`, counted from 0 at the top
+left). A widget's id stands for the first thing it draws: a button or field itself, a group's box,
+a window's title bar, a menu's title in the bar, a menu item in an open menu. A context menu's
+items have no id there: reach them by their text or by keys. A step with a target waits for it
+first. A wait or a target gives up after `timeout:` seconds, in its map (`{id: ok, timeout: 2}`);
+the default is 10. The run's `--timeout` still bounds the whole document.
+
+Every event goes where a real terminal's does: into the FTXUI UI first (the focus, menus, fields,
+buttons, a group's `on_click:`), and what the UI leaves to the document's `on_key:` and
+`on_pointer:`, as `ari run` forwards it (`FtxuiBackend::deliver`, the same `route` its loop
+calls). The steps run after each frame's drain and layout, so a step sees the screen as last laid
+out, and what it did shows in the next frame. A wait that is met lets the next step go in the
+same frame. `Ctrl+C` in a script is a key, not an interrupt. The case runs in its turn among the
+document's tests, which share one state tree, so a later test sees what an earlier one typed.
+Under `--mounted`, waits read the application's scope and `run:` runs in it. A script has no map
+form, so no `max_steps:` of its own: its `run:` steps run under the run's cap (`--max-steps`).
+
+A step that does not happen fails its test. The report gives the step (its number, and the step
+as written; a `run:` step by its kind alone), why, and the screen as it was last laid out:
+
+```
+FAIL tests/counter.ari (1 test, 0.58 s)
+     test 'never' failed at step 2, wait: {text: "count: 5", timeout: 0.5}: not on the screen after 0.5 s
+     the screen:
+     | count: 1
+     | [ Add ]
+     | Name: []
+```
+
+The other reasons are `still false`, `still on the screen`, `no widget with that id on the screen`
+and, for a `run:` step, the program's exception. A document that times out during such a test
+names the step it was at and shows the screen too. Under `--tap` each of those lines is a `# `
+line. A step that does not parse (a misspelt key, a map of two steps) is a load warning, which
+fails the document: `ari: tests: 'typo' step 1: 'Entr' is not a key (Tab, Return, Escape,
+Shift+F10, Ctrl+S, a, ...) — ignored`. `arigl test` plays no scripted input yet: a test written as
+steps fails there with `this host takes no scripted input`.
+
+**`ari snapshot --input FILE`** plays the same steps (a YAML list, in FILE or, for `-`, on stdin)
+after the document's first frames and any `--click`, and prints the frame after the last step,
+once what the steps started has come back (as after a `--click`). A step that fails prints the
+frame it failed on, then `ari snapshot: --input FILE: step N, ...: why` on stderr, and exits 1.
+A script that cannot be read or does not parse exits 2 before any frame. `--input` is for
+`snapshot` only: `ari test` takes its input from the `tests:` block.
+
 **Document coverage: `--coverage DIR` and `ari coverage report`.** Any host's `--coverage DIR`
 (`ari test`, `arigl test`, `snapshot`, `run` ...), or `CVC_ARI_COVERAGE=DIR` in its environment for
 a host started some other way, measures which parts of the documents a run used. The variable is
@@ -13025,7 +13136,10 @@ output where they are installed (CI's coverage lane).
 
 Each document test is a context of its own (ACV-8). While `ari test` (or `arigl test`) runs a
 `tests:` case, from the frame its program starts in to the one it ends in, every lane's DSL hits
-and the runtime layer's counts are credited to that test as well as to the totals. The shard keeps
+and the runtime layer's counts are credited to that test as well as to the totals. A scripted case
+(above) is credited the same way from its first step to its last: what its keys and clicks set
+off, its waits and its `run:` steps. Each `run:` step is a document program of its own in the
+report (`tests.<case>[i].run`); a `wait:` expression is a predicate, never a program. The shard keeps
 each test's part in its `tests` list (the document's file, the test's name and the same layers),
 and a shard with no tests has no such list. The report then gives each file one lcov record under
 `--test-name` for what ran outside every test, with every line, branch and function (at 0 what
@@ -13056,9 +13170,11 @@ listed at 0 %, until document tests write shards. Without it, a run with no shar
 The header of the workflow shows a caller, and `ari-coverage-selftest.yml` runs it on a few of
 libcvc's own documents.
 
-Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,
-as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file
-descriptors as state channels, are on the agenda (transfix/libcvc#894).
+What only a real terminal shows is still tested by driving `ari run` in tmux, as
+`src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does: the escape sequences a terminal
+sends for its keys and mouse, the tvision desktop (whose menus, dialogs and windows are its own),
+and a screen's live size. File descriptors as state channels are on the agenda
+(transfix/libcvc#894).
 
 ---
 
