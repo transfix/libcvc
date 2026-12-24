@@ -10,9 +10,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cvc/core/text.h>
+#include <iterator> // compose's search
 #include <locale>
 #include <sstream>
 #include <system_error>
+#include <utility>
 
 namespace cvc {
 namespace text {
@@ -48,6 +50,9 @@ struct GcbRange {
 struct IncbRange {
   char32_t lo, hi;
   Incb v;
+};
+struct Composition {
+  char32_t first, second, composite;
 };
 
 #include "text_tables.inc"
@@ -163,6 +168,17 @@ int codepoint_width(char32_t cp) {
   if (find_range(kWide, cp))
     return 2;
   return 1;
+}
+
+bool default_ignorable(char32_t cp) { return find_range(kIgnorable, cp) != nullptr; }
+
+char32_t compose(char32_t first, char32_t second) {
+  const auto less = [](const Composition &c, std::pair<char32_t, char32_t> k) {
+    return c.first < k.first || (c.first == k.first && c.second < k.second);
+  };
+  const auto it = std::lower_bound(std::begin(kCompose), std::end(kCompose),
+                                   std::make_pair(first, second), less);
+  return it != std::end(kCompose) && it->first == first && it->second == second ? it->composite : 0;
 }
 
 std::size_t display_width(std::string_view s) {

@@ -21,24 +21,25 @@ namespace cvc::state_exec::detail {
 
 /// The functions the forms call.
 inline constexpr const char *kStateRef = "state-ref"; // (ref seg ...): (state-ref PATH)
-inline constexpr const char *kStatePut = "state-put"; // (<- "a.b" v): (state-put PATH v)
+inline constexpr const char *kStatePut = "state-put"; // (<- (ref seg ...) v): (state-put PATH v)
 inline constexpr const char *kSetNth = "set-nth";     // (<- (nth xs i) v): (set-nth xs i v)
 inline constexpr const char *kSetAttr = "set-attr";   // (<- (get-attr d k) v): (set-attr d k v)
+inline constexpr const char *kSetAt = "set-at";       // (<- (at x i ...) v): (set-at x i ... v)
 
 /// What a (<- place value) form does, by its place's syntax.
 struct assign_plan {
   /// The place is a name: the form is (set name value).
   const symbol *name = nullptr;
   /// Otherwise the form calls `callee` (one of the constants above) with `operands`, then the
-  /// value. For state-put, the operands are a path's segments (a string literal is one), which
-  /// the call gets joined into one path.
+  /// value. For state-put, the operands are a path's segments, which the call gets joined into
+  /// one path.
   const char *callee = nullptr;
   std::span<const value_t> operands;
 };
 
 /// The plan for (<- args...). Throws a TypeError for a malformed form, and for a place it
-/// refuses (a list or dict place whose container is a state read or a quoted literal), before
-/// anything is evaluated.
+/// refuses (a string: the state node is @path; a list or dict place whose container is a state
+/// read or a quoted literal), before anything is evaluated.
 assign_plan plan_assign(std::span<const value_t> args);
 
 /// The name (<<- args...) assigns. Throws a TypeError for a malformed form.

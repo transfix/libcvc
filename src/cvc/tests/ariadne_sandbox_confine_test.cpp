@@ -22,12 +22,17 @@
 // the cap fails (RLIMIT_DATA) rather than stopping it, and a crash still reports its signal
 // through its namespace's init.
 //
+// SH17e-3: where the user's systemd delegates the launcher a scope, each confined process runs in a
+// cgroup of its own there, whose memory.max is its limit; a host without one skips those checks,
+// saying why.
+//
 // On a platform SH17e does not confine yet, its processes are not confined() and the probes are
 // skipped.
 
 #include "temp_path.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/sandbox_process.h>
@@ -38,6 +43,7 @@
 #include <gtest/gtest.h>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -209,6 +215,26 @@ std::vector<std::string> metadata_calls() {
 }
 #endif
 
+#if defined(__linux__)
+// SH17e-3 the cgroup v2 directory `pid` is in, under /sys/fs/cgroup; empty for none.
+std::string cgroup_of(long long pid) {
+  std::ifstream in("/proc/" + std::to_string(pid) + "/cgroup");
+  std::string line;
+  while (std::getline(in, line))
+    if (starts_with(line, "0::"))
+      return "/sys/fs/cgroup" + line.substr(3);
+  return {};
+}
+
+// The first line of one of a cgroup's files.
+std::string cgroup_file(const std::string &cgroup, const char *name) {
+  std::ifstream in(cgroup + "/" + name);
+  std::string line;
+  std::getline(in, line);
+  return line;
+}
+#endif
+
 } // namespace
 
 // 4.7: where SH17e confines its processes, one the shell starts is confined once it runs; with
@@ -374,6 +400,84 @@ TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
                                         {"mib", se::value_t(std::int64_t{512})}})));
   ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 60.0)) << "past it";
   EXPECT_TRUE(contains(in.p->reason(), "out of memory (past its ")) << in.p->reason();
+#if defined(__linux__)
+  // SH17e-3: in its cgroup the kernel killed it at memory.max, and memory.events said so.
+  if (!in.p->cgroup().empty())
+    EXPECT_TRUE(starts_with(in.p->reason(), "killed: out of memory (past its ")) << in.p->reason();
+#endif
+}
+
+// 4.7 SH17e-3: where the user's systemd delegates its launcher a scope, a confined process runs in
+// a cgroup of its own there, without swap, its threads and its CPU capped, and the shell outside
+// the scope. Its memory limit is that cgroup's memory.max, raised at run time, and the cgroup goes
+// with it. A host whose user has no systemd makes no scope: the test says why and skips.
+TEST(SandboxConfine, ItRunsInACgroupOfItsOwn) {
+#if !defined(__linux__)
+  GTEST_SKIP() << "the delegated cgroup is Linux's (SH17e-3)";
+#else
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  Probed in(true);
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  std::string why;
+  const std::string cg = in.p->cgroup(&why);
+  if (cg.empty())
+    GTEST_SKIP() << "no delegated cgroup on this host: " << why;
+  EXPECT_TRUE(why.empty()) << why;
+  EXPECT_EQ(cgroup_of(in.p->os_pid()), cg) << "the process that runs is in it";
+  const std::string scope = fs::path(cg).parent_path().string();
+  const std::string mine = cgroup_of(my_pid());
+  EXPECT_FALSE(mine == scope || starts_with(mine, scope + "/")) << "the shell is in " << mine;
+  if (fs::exists(cg + "/memory.swap.max"))
+    EXPECT_EQ(cgroup_file(cg, "memory.swap.max"), "0") << "no swap";
+  if (fs::exists(cg + "/pids.max"))
+    EXPECT_EQ(cgroup_file(cg, "pids.max"), "1024") << "its threads";
+  if (fs::exists(cg + "/cpu.max"))
+    EXPECT_FALSE(starts_with(cgroup_file(cg, "cpu.max"), "max")) << "its CPU";
+  EXPECT_EQ(cgroup_file(cg, "memory.max"), "max") << "no cap yet, no limit";
+  const auto memory_max = [&] { return std::stoull(cgroup_file(cg, "memory.max")); };
+  in.p->set_memory_limit(std::uint64_t{64} << 20);
+  const std::uint64_t limit = in.p->memory_limit();
+  EXPECT_GT(limit, std::uint64_t{64} << 20) << "its cap plus what its cgroup was charged";
+  EXPECT_LE(memory_max(), limit);
+  EXPECT_GT(memory_max() + (std::uint64_t{64} << 10), limit) << "to a page";
+  in.p->set_memory_limit(std::uint64_t{128} << 20); // Allow more (4.8)
+  EXPECT_EQ(in.p->memory_limit(), limit + (std::uint64_t{64} << 20));
+  EXPECT_GT(memory_max() + (std::uint64_t{64} << 10), in.p->memory_limit());
+  EXPECT_EQ(in.probe("alloc", {}, 0, 0, 8), "allowed: 8 MiB") << "under it";
+  in.p->close();
+  ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 30.0));
+  for (int i = 0; i < 100 && fs::exists(cg); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_FALSE(fs::exists(cg)) << "its cgroup goes with it";
+#endif
+}
+
+// SH17e-3: a process without a cgroup says why: an unconfined one, one whose launcher has
+// SandboxOptions::cgroup off (Linux: the rlimits alone hold it, as in SH17e-2), and every one on a
+// platform with none.
+TEST(SandboxConfine, AProcessWithoutACgroupSaysWhy) {
+  if (!ca::sandbox_processes_available())
+    GTEST_SKIP() << "this build starts no sandbox processes";
+  Probed un(false);
+  ASSERT_TRUE(un.running()) << un.p->reason();
+  std::string why;
+  EXPECT_EQ(un.p->cgroup(&why), "");
+#if defined(__linux__)
+  EXPECT_EQ(why, "it is not confined");
+  if (!ca::sandbox_processes_confined())
+    return;
+  ca::SandboxOptions o = options(true);
+  o.cgroup = false;
+  ca::SandboxLauncher launcher(o);
+  const auto p = launcher.start("no-cgroup");
+  ASSERT_TRUE(p && p->wait(ca::SandboxState::running, 60.0)) << (p ? p->reason() : "");
+  EXPECT_TRUE(p->confined());
+  EXPECT_EQ(p->cgroup(&why), "");
+  EXPECT_EQ(why, "SandboxOptions::cgroup is off");
+#else
+  EXPECT_EQ(why, "this platform has none");
+#endif
 }
 
 #if defined(__linux__)

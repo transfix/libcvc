@@ -123,3 +123,14 @@ tests:
                "ValueError"))
     (assert (= (try (begin (relay-open "") "no error") (catch (ValueError e) "ValueError"))
                "ValueError"))
+  k_a_world_link_needs_a_user_walking_alone: |
+    ; world: #t hands the user who walks the document's world to the relay's room
+    ; (ARIADNE_WORLDS.md section 18.11): ari walks no one, so it refuses, and a call's link carries
+    ; no world.
+    (assert (= (try (begin (relay-open (state-get "calls.url") (dict "room" "standup" "world" #t))
+                           "no error")
+                    (catch (RuntimeError e) "RuntimeError"))
+               "RuntimeError"))
+    (assert (= (try (begin (relay-open (state-get "calls.url") (dict "world" "yes")) "no error")
+                    (catch (TypeError e) "TypeError"))
+               "TypeError"))

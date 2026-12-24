@@ -545,11 +545,16 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wheel_scroll.ari" ${_backend})
       set_tests_properties(ari_run_wheel_scroll_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
       # A right-click menu (§5.30, tests/context_menu.ari) opened by the key a terminal sends for
-      # Shift+F10, worked with Down, Enter and Esc; an item runs with the menu's event.
-      add_test(NAME ari_run_context_menu_${_backend}
-        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu_test.sh" $<TARGET_FILE:ari>
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu.ari" ${_backend})
-      set_tests_properties(ari_run_context_menu_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # Shift+F10, worked with Down, Enter and Esc; an item runs with the menu's event. tvision
+      # only: tvision draws the menu itself, while FTXUI's is the document's own tests: (ari
+      # test, ari_context_menu above), with no terminal.
+      if(_backend STREQUAL "tvision")
+        add_test(NAME ari_run_context_menu_${_backend}
+          COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu_test.sh" $<TARGET_FILE:ari>
+                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu.ari" ${_backend})
+        set_tests_properties(ari_run_context_menu_${_backend} PROPERTIES SKIP_RETURN_CODE 77
+                             TIMEOUT 60)
+      endif()
       # A document's print of an OSC 2 title (tests/print_escape.ari) from init: and from on_tick:
       # leaves the terminal's title alone: escaped before the screen, to the log while it runs, and
       # listed escaped at exit (the ariadne-stdio design, F1).

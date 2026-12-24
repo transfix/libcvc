@@ -19,6 +19,7 @@ reader. Text that is an error is shown in tables instead.
 - [A line of one item](#a-line-of-one-item)
 - [Assignment](#assignment)
 - [Groups](#groups)
+- [Brackets, braces and `~`](#brackets-braces-and-)
 - [What the printer keeps in parentheses](#what-the-printer-keeps-in-parentheses)
 - [Classic text read as clew](#classic-text-read-as-clew)
 - [Errors, by example](#errors-by-example)
@@ -235,21 +236,22 @@ y <- begin
   * 6 7
 ```
 
-**The target is any item:** a symbol, a string naming a node, `@path`, or a list such as an
-element of a list. Infix is only for a whole line. An assignment inside a line is a list like any
+**The target is any item:** a symbol, `@path`, an index such as `row[0]`, or a list such as an
+element of a list. A string reads as a target too, but it is no place: running `"count" <- 0` is a
+`TypeError` that says to write `@count <- 0` (Joe, 2026-12-20). Infix is only for a whole line. An assignment inside a line is a list like any
 other and keeps its parentheses, as in `g (<- y 2)`. Inside parentheses `<-` is an ordinary
 symbol, so `(x <- y)` is a list of three symbols.
 
 ```lisp
 (<- (nth row 0) "id")
-(<- "count" 0)
+(<- (at cfg "w") 640)
 (<- (ref "ui.page") 2)
 (g (<- y 2))
 ```
 
 ```clew
 (nth row 0) <- "id"
-"count" <- 0
+cfg["w"] <- 640
 @ui.page <- 2
 g (<- y 2)
 ```
@@ -320,6 +322,37 @@ pairs <-
   3 4
 ```
 
+## Brackets, braces and `~`
+
+`x[i]`, `{ }`, `@a.{i}` and `~x` (Joe, 2026-12-20) are in the classic reader, so clew reads each
+as one item, whatever the line around it ([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#indexing-and-groups)
+has the exact rules):
+
+- A bracket or brace that runs over lines is one item, as a parenthesized datum is. The item after
+  its `]` or `}` continues the line, and the lines inside it have no columns that matter.
+- Inside `[ ]` and `{ }` the text is read as a clew line is, but on one logical line: one item is
+  that item and several are a call, so `row[+ i 1]` and `{f x}` call. There are no blocks inside
+  them; a newline there is a space.
+- `[` takes the item right before it, with no space: `print row [0]` is an error, not
+  `(print row (0))`. A line can start with an index: `row[0] <- 1`.
+- `~` touching an item makes `(~ item)`. A lone `~` is the symbol, so `~ x` on a line is the call
+  `(~ x)` too, by the line rule.
+- A line that is only `{f x}` is `(f x)`: one item, a list.
+
+```lisp
+(<- (at raster x y) (| (at raster x y) 1))
+(<- (ref "t" (+ i 1) "v") 0)
+(print (at row (+ i 1)) (f x))
+```
+
+```clew
+raster[x, y] <- | raster[x, y] 1
+@t.{
+  + i 1
+}.v <- 0
+print row[+ i 1] {f x}
+```
+
 ## What the printer keeps in parentheses
 
 The printer (`print_source`, `print_script`, `to_clew`) writes a list as a line whenever the line
@@ -327,7 +360,10 @@ reads back as the same list. These lists can't be written as lines:
 
 - `()` and a list of one element, such as `(f)` or `(begin)`: a line of one item is that item.
 - `(quote x)` and `(ref x)` are written `'x` and `@x`, which are items of their own. `(ref name)`
-  with a symbol keeps its parentheses, because `@name` would read the node called "name".
+  with a symbol is written `@{name}`, because `@name` would read the node called "name";
+  `(at x i)` is `x[i]` and `(~ x)` is `~x`.
+- Where a prefix would take less than the whole list, the list keeps its parentheses:
+  `(quote (at x 0))` is `'(at x 0)`, since `'x[0]` reads as `(at 'x 0)`.
 - A list whose second element is `<-` or `<<-`, such as `(a <- b c)`: as a line it would read as
   an assignment. A three-element assignment `(<- t v)` is written infix, `t <- v`, when it is a
   whole line, and with its parentheses inside one.
@@ -336,7 +372,7 @@ reads back as the same list. These lists can't be written as lines:
 (print (now))
 (f)
 (<- xs (list 1))
-(list (quote a) (ref "ui.page") (ref name))
+(list (quote a) (ref "ui.page") (ref name) (at row 0))
 (g (<- y 2))
 (a <- b c)
 (<- (x) 5)
@@ -347,7 +383,7 @@ reads back as the same list. These lists can't be written as lines:
 print (now)
 (f)
 xs <- list 1
-list 'a @ui.page (ref name)
+list 'a @ui.page @{name} row[0]
 g (<- y 2)
 (a <- b c)
 (x) <- 5
@@ -395,7 +431,8 @@ ways and pins the few that differ.
 ## Errors, by example
 
 Each is a `parse_error` at the line and column shown. `state_exec_parser_test`
-(`ClewReader.IndentationErrorsSayWhere`, `ClewReader.OtherErrorsSayWhere`) pins these. Texts are
+(`ClewReader.IndentationErrorsSayWhere`, `ClewReader.OtherErrorsSayWhere`, `Sugar.ClewErrorsSayWhere`)
+pins these. Texts are
 written as C strings, so `\n` is a newline and `\t` a tab.
 
 | Text | Error |
@@ -409,6 +446,9 @@ written as C strings, so `\n` is a newline and `\t` a tab.
 | `a \` | ``1:3 `\` (a group) must be alone on its line`` |
 | `x <-` | `1:3 <- with no value`, at the arrow |
 | `x <<-` | `1:3 <<- with no value` |
+| `print row [0]` | ``1:11 `[` indexes what is right before it, with no space between: row[0]`` |
+| `f a,b` | ``1:4 `,` separates the indices in [ ]: raster[x, y]`` |
+| `x <- 017` | `1:6 an integer can't start with 0: write 0o17 for octal, or drop the zeros for decimal` |
 
 - An item's own errors, such as an unclosed `(` or string, are the classic reader's, at the same
   positions.
