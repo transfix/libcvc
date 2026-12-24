@@ -274,7 +274,8 @@ struct UiThemeReadOptions {
 // Read the theme document at `uri` (a file or cvc:// URI; any other scheme is refused, so reading
 // a theme never fetches) without running any of it: the file within its caps, the version gate,
 // the schema check (its problems are warnings), then meta: and theme:. A document with any other
-// top-level block is no theme (Q15). Its base: is not read: resolve_ui_theme_bases does that.
+// top-level block is no theme (Q15); a dsl: line (sexp or clew) is no block, and is allowed. Its
+// base: is not read: resolve_ui_theme_bases does that.
 UiThemeRead read_ui_theme(cvc::app &app, const std::string &uri,
                           const UiThemeReadOptions &opt = UiThemeReadOptions());
 // The same for a document's text, its id given, its media and fonts relative to `dir` ("" for
