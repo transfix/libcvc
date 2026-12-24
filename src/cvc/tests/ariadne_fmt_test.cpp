@@ -164,8 +164,8 @@ tests:
             forms(was.on_tick_script, se::text_dialect::sexp));
   ASSERT_EQ(now.tests.size(), was.tests.size());
   for (std::size_t i = 0; i < was.tests.size(); ++i)
-    EXPECT_EQ(forms(now.tests[i].second, se::text_dialect::sexp),
-              forms(was.tests[i].second, se::text_dialect::sexp));
+    EXPECT_EQ(forms(now.tests[i].program, se::text_dialect::sexp),
+              forms(was.tests[i].program, se::text_dialect::sexp));
 }
 
 // --to sexp gives back what fmt gives the original: dsl: clew goes, and so does each !clew.
@@ -252,7 +252,7 @@ TEST(AriFmt, OneLineTexts) {
   ASSERT_TRUE(loaded.ok) << loaded.error;
   ASSERT_EQ(loaded.tests.size(), 1u);
   EXPECT_EQ(
-      forms(loaded.tests[0].second, se::text_dialect::sexp),
+      forms(loaded.tests[0].program, se::text_dialect::sexp),
       forms("(begin (state-set \"a\" 1) (state-set \"b\" 2) (assert (= (state-get \"a\") 1)))",
             se::text_dialect::sexp));
 }
@@ -377,8 +377,8 @@ TEST_P(AriFmtRoundTrip, EveryRepositoryDocumentConvertsBothWays) {
     for (const std::string *t : {&r.init_script, &r.on_tick_script, &r.on_key_script,
                                  &r.on_pointer_script, &r.on_signal_script})
       s += forms(*t, se::text_dialect::sexp) + "--\n";
-    for (const auto &[name, program] : r.tests)
-      s += name + ": " + forms(program, se::text_dialect::sexp);
+    for (const TestSpec &t : r.tests)
+      s += t.name + ": " + forms(t.program, se::text_dialect::sexp);
     for (const FunctionDef &f : r.functions)
       s += f.name + "= " + forms(f.source, se::text_dialect::sexp);
     return s;
