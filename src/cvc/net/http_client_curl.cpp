@@ -227,6 +227,19 @@ curl_socket_t open_checked(void *clientp, curlsocktype, struct curl_sockaddr *a)
   return ::socket(a->family, a->socktype, a->protocol);
 }
 
+// Whether this libcurl decodes any Content-Encoding (zlib's gzip and deflate, brotli, zstd).
+bool curl_decodes() {
+  const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+  long decoders = CURL_VERSION_LIBZ;
+#if defined(CURL_VERSION_BROTLI)
+  decoders |= CURL_VERSION_BROTLI;
+#endif
+#if defined(CURL_VERSION_ZSTD)
+  decoders |= CURL_VERSION_ZSTD;
+#endif
+  return v && (v->features & decoders) != 0;
+}
+
 HttpResponse cancelled_response(const HttpRequest &req) {
   HttpResponse resp;
   resp.canonical_url = req.url;
@@ -263,8 +276,11 @@ public:
     curl_easy_setopt(h.get(), CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(h.get(), CURLOPT_HEADERDATA, &hc);
     // Ask for, and decode, every encoding this libcurl has (gzip, deflate, ...), as a browser
-    // does: the body is the same natively and in the browser, and max_bytes counts it decoded.
-    curl_easy_setopt(h.get(), CURLOPT_ACCEPT_ENCODING, "");
+    // does: the body is the same natively and in the browser, and max_bytes counts it decoded. A
+    // libcurl with no decoder (one built without zlib) asks for none and passes a body through as
+    // it came, rather than fail one a server encoded unasked.
+    if (curl_decodes())
+      curl_easy_setopt(h.get(), CURLOPT_ACCEPT_ENCODING, "");
 
     curl_easy_setopt(h.get(), CURLOPT_MAXREDIRS, req.max_redirects);
     curl_easy_setopt(h.get(), CURLOPT_CONNECTTIMEOUT, req.connect_timeout_secs);

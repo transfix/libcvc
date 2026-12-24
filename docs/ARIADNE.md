@@ -11456,8 +11456,9 @@ In an Ariadne document's action lane, the network verbs are (from
   - The host stops reading there and drops the connection. A `Content-Length` past it is
     refused before any of the body is read.
   - The count is of the body as the document gets it. Natively the host asks for gzip and
-    deflate and decodes them, as a browser does, so a small compressed reply that inflates past
-    the cap is refused too.
+    deflate and decodes them, as a browser does, where its libcurl has zlib (one without asks
+    for no encoding and passes a body through as it came), so a small compressed reply that
+    inflates past the cap is refused too.
   - In the browser the host stops reading the fetch's stream at the cap; what had come in stays
     the browser's.
   - It is never above the host's own cap of 64 MiB, which holds without it. `http-upload` takes

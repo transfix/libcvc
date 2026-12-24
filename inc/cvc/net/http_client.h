@@ -49,7 +49,8 @@ namespace net {
 // `follow_redirects` is decided by the CALLER (a credentialed request should not auto-follow — see
 // uri_http.cpp), never baked into the transport. `max_bytes` caps the response's body, as the
 // caller gets it (after any Content-Encoding is decoded: natively the transport asks for gzip and
-// deflate and decodes them, as a browser does), so a chatty endpoint cannot OOM the process: a
+// deflate and decodes them, as a browser does, where its libcurl has zlib), so a chatty endpoint
+// cannot OOM the process: a
 // body past it fails the reply (ok false, `error` saying so, `status` and `headers` as they came,
 // no `body`). A Content-Length past it fails before the body is read, and the curl backend aborts
 // the transfer as the count passes it; the browser's fetch stops reading the stream there.
