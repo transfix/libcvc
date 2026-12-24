@@ -204,6 +204,16 @@ void parser::skip_trivia() {
 // when it closes), or before the next top-level datum. A clew_reader places what is skipped
 // outside every list itself.
 void parser::note_trivia(source_trivia t) {
+  // Inside [ ] or { } (and an @path's segment), a blank line is dropped and a comment refused:
+  // the printer writes them on one line, with nowhere to put it.
+  for (const frame &f : _frames)
+    if (f.kind == frame::index || f.kind == frame::brace || f.kind == frame::path) {
+      if (t.kind == source_trivia::blank)
+        return;
+      throw parse_error("a comment inside [ ] or { } can't be kept when the text is rewritten; "
+                        "move it out of the brackets",
+                        t.line, t.column);
+    }
   for (std::size_t d = _frames.size(); d-- > 0;)
     if (_frames[d].kind == frame::list) {
       t.before = static_cast<std::uint32_t>(_frames[d].elements.size());
@@ -264,6 +274,7 @@ void parser::record_span(const value_t &list) {
   span.list = std::get<list_ptr>(list.v).get();
   span.end = static_cast<std::uint32_t>(_pos);
   _spans.push_back(span);
+  _datum_at = span;
 }
 
 static bool is_symbol_char(char c); // with the atoms, below
@@ -271,8 +282,10 @@ static bool is_symbol_char(char c); // with the atoms, below
 // `@` at a datum's start (STATE_EXEC_GRAMMAR.md, "State references"). Before a token it makes
 // (ref "text") at once from the token's text, taken verbatim (`@42` is (ref "42")), and returns
 // true with it in `datum`. Before `"`, `(`, `'` or another `@` it opens a prefix frame, which
-// closes as (ref datum) the way a quote's closes, and returns false. Anything else after it
-// (whitespace, a comment, a `)`, the end of the input) is an error at the `@`.
+// closes as (ref datum) the way a quote's closes, and returns false. Before `{`, or a token that
+// ends in `.` before a `{`, it opens a path frame and the segment's `{`, and returns false: the
+// path closes as (ref seg ...) when its last segment does. Anything else after it (whitespace, a
+// comment, a `)`, the end of the input) is an error at the `@`.
 template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
   const char next = _pos + 1 < _input.size() ? _input[_pos + 1] : '\0';
   if (next == '"' || next == '(' || next == '\'' || next == '@') {
@@ -280,8 +293,14 @@ template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
     advance();
     return false;
   }
+  if (next == '{') { // @{e}: (ref e)
+    open_frame<Coverage>(frame::path);
+    advance();
+    open_segment<Coverage>();
+    return false;
+  }
   if (!is_symbol_char(next))
-    error("@ needs a path after it: @name, @\"a path\" or @(expr)");
+    error("@ needs a path after it: @name, @a.{i}, @\"a path\" or @(expr)");
   if (_frames.size() >= _opts.max_depth) // (ref "text") is one level, as a quote is
     error("nesting deeper than " + std::to_string(_opts.max_depth) +
           " levels (state_exec setting parser.max_depth)");
@@ -294,14 +313,117 @@ template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
   std::size_t end = start;
   while (end < _input.size() && is_symbol_char(_input[end]))
     ++end;
+  if (end < _input.size() && _input[end] == '{') { // @a.b.{e}...: the text before `.{` is a segment
+    if (_input[end - 1] != '.')
+      throw parse_error("`{` in a path comes after a `.`: @a.{i}", _line, _col + (end - _pos));
+    if (end - 1 == start || _input[end - 2] == '.') // @.{i} or @a..{i}: an empty segment
+      throw parse_error("a path goes on after `.` with a name or a {", _line,
+                        _col + (end - 1 - _pos));
+    open_frame<Coverage>(frame::path); // at the `@`
+    _frames.back().elements.push_back(value_t(std::string(_input.substr(start, end - 1 - start))));
+    _col += end - _pos;
+    _pos = end;
+    open_segment<Coverage>();
+    return false;
+  }
   _col += end - _pos;
   _pos = end;
   datum =
       make_list({value_t(symbol{"ref"}), value_t(std::string(_input.substr(start, end - start)))});
-  if constexpr (Coverage)
+  if constexpr (Coverage) {
     _spans.push_back({std::get<list_ptr>(datum.v).get(), line, column, offset,
                       static_cast<std::uint32_t>(_pos)});
+    _datum_at = _spans.back();
+  }
   return true;
+}
+
+template <bool Coverage> void parser::open_segment() {
+  open_frame<Coverage>(frame::brace);
+  advance(); // the `{`
+}
+
+// After a segment's `}`: `.{` opens the next segment, `.text` is a segment of its own (one string,
+// its own dots kept) unless `.{` follows it; anything else ends the path.
+template <bool Coverage> bool parser::continue_path(value_t &datum) {
+  if (peek() == '.') {
+    const char after = _pos + 1 < _input.size() ? _input[_pos + 1] : '\0';
+    if (after == '{') {
+      advance(); // the `.`
+      open_segment<Coverage>();
+      return false;
+    }
+    if (!is_symbol_char(after) || after == '.')
+      error("a path goes on after `.` with a name or a {");
+    advance(); // the `.`
+    const std::size_t start = _pos;
+    std::size_t end = start;
+    while (end < _input.size() && is_symbol_char(_input[end]))
+      ++end;
+    const bool another = end < _input.size() && _input[end] == '{';
+    if (another && _input[end - 1] != '.')
+      throw parse_error("`{` in a path comes after a `.`: @a.{i}", _line, _col + (end - _pos));
+    if (another && (end - 1 == start || _input[end - 2] == '.')) // .a..{i}: an empty segment
+      throw parse_error("a path goes on after `.` with a name or a {", _line,
+                        _col + (end - 1 - _pos));
+    const std::size_t text_end = another ? end - 1 : end;
+    _frames.back().elements.push_back(value_t(std::string(_input.substr(start, text_end - start))));
+    _col += end - _pos;
+    _pos = end;
+    if (another) {
+      open_segment<Coverage>();
+      return false;
+    }
+  } else if (_pos < _input.size() && is_symbol_char(peek())) {
+    error("after a path's `}` comes a `.` and the next segment, or the path's end");
+  }
+  std::vector<value_t> elements;
+  elements.reserve(_frames.back().elements.size() + 1);
+  elements.push_back(value_t(symbol{"ref"}));
+  for (value_t &v : _frames.back().elements)
+    elements.push_back(std::move(v));
+  _frames.pop_back();
+  datum = make_list(std::move(elements));
+  if constexpr (Coverage)
+    record_span(datum);
+  return true;
+}
+
+// The items of the part being read are one value: one item is that item; several are a call, a
+// list of them (the clew line's rule, docs/CLEW.md); none is an error.
+template <bool Coverage> void parser::end_part(const char *what) {
+  frame &f = _frames.back();
+  const std::size_t n = f.elements.size() - f.part_begin;
+  if (n == 0)
+    error(std::string(what) + " needs a value here");
+  if (n > 1) {
+    std::vector<value_t> items(std::make_move_iterator(f.elements.begin() + f.part_begin),
+                               std::make_move_iterator(f.elements.end()));
+    f.elements.resize(f.part_begin);
+    value_t call = make_list(std::move(items));
+    if constexpr (Coverage)
+      _spans.push_back({std::get<list_ptr>(call.v).get(), f.part_line, f.part_column, f.part_offset,
+                        static_cast<std::uint32_t>(_pos)});
+    f.elements.push_back(std::move(call));
+  }
+  f.part_begin = static_cast<std::uint32_t>(f.elements.size());
+}
+
+template <bool Coverage> void parser::open_index(value_t base) {
+  open_frame<Coverage>(frame::index);
+  if constexpr (Coverage) // (at ...) starts where what it indexes does
+    _open_at.back() = _datum_at;
+  frame &f = _frames.back();
+  f.elements.push_back(std::move(base));
+  f.part_begin = 1;
+  advance(); // the `[`
+}
+
+// Whether `c` can start a datum, so that a `~` before it is a prefix: not the end of the input, a
+// space, a closing bracket, a `,` or a comment.
+static bool starts_datum(char c) {
+  return c != '\0' && !std::isspace(static_cast<unsigned char>(c)) && c != ')' && c != ']' &&
+         c != '}' && c != ',' && c != ';';
 }
 
 // Coverage is decided once a call, not at each list or quote, so a parse without it runs the loop
@@ -321,14 +443,26 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
     if (_pos >= _input.size()) {
       if (_frames.empty())
         return read_status::end;
-      if (_frames.back().kind == frame::list)
+      switch (_frames.back().kind) {
+      case frame::list:
         error("unclosed parenthesis");
-      // A quote at end of input quotes nil (the pre-grammar behavior). A state reference's frame
-      // is never innermost here: it opens only before a `"`, `(`, `'` or `@`.
+      case frame::index:
+        error("unclosed [");
+      case frame::brace:
+        error("unclosed {");
+      default:
+        break;
+      }
+      // A quote at end of input quotes nil (the pre-grammar behavior). A state reference's or a
+      // `~`'s frame is never innermost here: each opens only before a datum's first character.
       datum = nil_value();
     } else {
       --budget;
+      if constexpr (Coverage)
+        _datum_at = {nullptr, static_cast<std::uint32_t>(_line), static_cast<std::uint32_t>(_col),
+                     static_cast<std::uint32_t>(_pos), 0};
       const char c = peek();
+      const frame::kind_t top = _frames.empty() ? frame::list : _frames.back().kind;
       if (c == '(') {
         open_frame<Coverage>(frame::list);
         advance();
@@ -339,10 +473,68 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
         advance();
         continue;
       }
-      if (c == '@') { // @path -> (ref "path"); @"p", @(e), @'x and @@p -> (ref datum)
+      if (c == '~' && starts_datum(_pos + 1 < _input.size() ? _input[_pos + 1] : '\0')) {
+        open_frame<Coverage>(frame::tilde); // ~expr -> (~ expr); a lone ~ is a symbol
+        advance();
+        continue;
+      }
+      if (c == '{') { // {items}: one item, or a call
+        if (_pos > 0 && _input[_pos - 1] == '.')
+          error("`{` after `.` is a path's segment only in an @path: @a.{i}");
+        open_frame<Coverage>(frame::brace);
+        advance();
+        continue;
+      }
+      if (c == '[')
+        error("`[` indexes what is right before it, with no space between: row[0]");
+      if (c == ',') {
+        if (_frames.empty() || top != frame::index)
+          error("`,` separates the indices in [ ]: raster[x, y]");
+        end_part<Coverage>("an index in [ ]");
+        advance();
+        continue;
+      }
+      if (c == ']') {
+        if (_frames.empty() || top != frame::index)
+          error(_frames.empty() || top != frame::list
+                    ? "`]` with no `[` open"
+                    : "`]` inside parentheses: close the ( first");
+        end_part<Coverage>("[ ]");
+        advance();
+        std::vector<value_t> &parts = _frames.back().elements;
+        std::vector<value_t> elements;
+        elements.reserve(parts.size() + 1);
+        elements.push_back(value_t(symbol{"at"}));
+        for (value_t &v : parts)
+          elements.push_back(std::move(v));
+        _frames.pop_back();
+        datum = make_list(std::move(elements));
+        if constexpr (Coverage)
+          record_span(datum);
+      } else if (c == '}') {
+        if (_frames.empty() || top != frame::brace)
+          error(_frames.empty() || top != frame::list
+                    ? "`}` with no `{` open"
+                    : "`}` inside parentheses: close the ( first");
+        end_part<Coverage>("{ }");
+        advance();
+        value_t v = std::move(_frames.back().elements[0]);
+        _frames.pop_back();
+        if constexpr (Coverage) { // no list of its own: the value starts at the `{`
+          _datum_at = _open_at.back();
+          _open_at.pop_back();
+        }
+        if (!_frames.empty() && _frames.back().kind == frame::path) {
+          _frames.back().elements.push_back(std::move(v));
+          if (!continue_path<Coverage>(datum))
+            continue;
+        } else {
+          datum = std::move(v);
+        }
+      } else if (c == '@') { // @path -> (ref "path"); @"p", @(e), @'x and @@p -> (ref datum)
         if (!read_state_ref<Coverage>(datum))
           continue;
-      } else if (c == ')' && !_frames.empty() && _frames.back().kind == frame::list) {
+      } else if (c == ')' && !_frames.empty() && top == frame::list) {
         advance();
         // A short list gets a vector of its exact size, and the one it was collected in is kept
         // for the next list; a long one takes the vector it was collected in, as it always did,
@@ -363,6 +555,9 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
             place_trivia(std::get<list_ptr>(datum.v).get());
         }
         _frames.pop_back();
+      } else if (c == ')' && (top == frame::index || top == frame::brace)) {
+        error(top == frame::index ? "`)` inside [ ]: close the [ first"
+                                  : "`)` inside { }: close the { first");
       } else if (c == '"') {
         datum = parse_string();
       } else if (c == 'b' && _pos + 1 < _input.size() && _input[_pos + 1] == '"') {
@@ -377,14 +572,30 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
       }
     }
 
-    // A complete datum closes every quote and state reference waiting on it, then joins the
-    // innermost open list, or is the result when nothing is open.
-    while (!_frames.empty() && _frames.back().kind != frame::list) {
-      const char *head = _frames.back().kind == frame::quote ? "quote" : "ref";
+    // A complete datum closes every quote and state reference waiting on it. A `[` right after
+    // it then indexes it; else each `~` waiting on it closes, and the prefixes before that `~`
+    // in turn. So 'x[0] is (at 'x 0), and ~x[0] is (~ (at x 0)), as in C.
+    for (;;) {
+      while (!_frames.empty() &&
+             (_frames.back().kind == frame::quote || _frames.back().kind == frame::ref)) {
+        const char *head = _frames.back().kind == frame::quote ? "quote" : "ref";
+        _frames.pop_back();
+        datum = make_list({value_t(symbol{head}), std::move(datum)});
+        if constexpr (Coverage)
+          record_span(datum);
+      }
+      if (_pos < _input.size() && _input[_pos] == '[')
+        break;
+      if (_frames.empty() || _frames.back().kind != frame::tilde)
+        break;
       _frames.pop_back();
-      datum = make_list({value_t(symbol{head}), std::move(datum)});
+      datum = make_list({value_t(symbol{"~"}), std::move(datum)});
       if constexpr (Coverage)
         record_span(datum);
+    }
+    if (_pos < _input.size() && _input[_pos] == '[') {
+      open_index<Coverage>(std::move(datum));
+      continue;
     }
     if (_frames.empty()) {
       out = std::move(datum);
@@ -392,7 +603,14 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
         ++_top_read;
       return read_status::datum;
     }
-    _frames.back().elements.push_back(std::move(datum));
+    frame &f = _frames.back();
+    if constexpr (Coverage)
+      if ((f.kind == frame::index || f.kind == frame::brace) && f.elements.size() == f.part_begin) {
+        f.part_line = _datum_at.line;
+        f.part_column = _datum_at.column;
+        f.part_offset = _datum_at.offset;
+      }
+    f.elements.push_back(std::move(datum));
   }
   return read_status::more;
 }
@@ -626,6 +844,7 @@ static bool is_symbol_char(char c) {
   case '?':
   case '.':
   case '&':
+  case '|':
   case '@':
   case '#':
   case '$':
@@ -675,6 +894,64 @@ std::optional<value_t> read_number_text(std::string_view token) {
   return std::nullopt;
 }
 
+token_reading read_token(std::string_view token, value_t *number, std::string *why) {
+  const auto refuse = [&](std::string msg) {
+    if (why)
+      *why = std::move(msg);
+    return token_reading::refused;
+  };
+  const std::size_t sign = !token.empty() && (token[0] == '+' || token[0] == '-') ? 1 : 0;
+  const std::string_view body = token.substr(sign);
+  // 0x, 0o and 0b: C's hex, and Python's octal and binary. The digits are a 64-bit pattern, so
+  // 0xFFFFFFFFFFFFFFFF is -1; after a `-` they are at most 2^63, negated.
+  if (body.size() >= 2 && body[0] == '0' && std::strchr("xXoObB", body[1])) {
+    const int base = body[1] == 'x' || body[1] == 'X'   ? 16
+                     : body[1] == 'o' || body[1] == 'O' ? 8
+                                                        : 2;
+    const char *kind = base == 16 ? "hex" : base == 8 ? "octal" : "binary";
+    const char *a_kind = base == 8 ? "an octal" : base == 16 ? "a hex" : "a binary";
+    const std::string_view digits = body.substr(2);
+    if (digits.empty())
+      return refuse(std::string(a_kind) + " number needs digits after " +
+                    std::string(body.substr(0, 2)));
+    std::uint64_t u = 0;
+    const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), u, base);
+    if (ec == std::errc::result_out_of_range)
+      return refuse(std::string("the ") + kind + " number " + std::string(token) +
+                    " doesn't fit in 64 bits");
+    if (ec != std::errc{} || ptr != digits.data() + digits.size()) {
+      if (base == 16) // a hex float, as strtod reads it: 0x1p-2
+        if (auto f = read_number_text(token); f && std::holds_alternative<double>(f->v)) {
+          if (number)
+            *number = std::move(*f);
+          return token_reading::number;
+        }
+      return refuse(std::string("`") + (ec == std::errc{} ? *ptr : digits[0]) + "` isn't " +
+                    a_kind + " digit, in " + std::string(token));
+    }
+    constexpr std::uint64_t kMinMagnitude = std::uint64_t{1} << 63;
+    if (token[0] == '-' && u > kMinMagnitude)
+      return refuse(std::string(token) + " is below the smallest int, -2^63");
+    if (number)
+      *number = value_t(token[0] == '-' ? static_cast<int64_t>(~u + 1) : static_cast<int64_t>(u));
+    return token_reading::number;
+  }
+  // 017: C reads octal, Python refuses. So does this, rather than read it as decimal 17.
+  if (body.size() >= 2 && body[0] == '0' &&
+      std::all_of(body.begin(), body.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    return refuse("an integer can't start with 0: write 0o" +
+                  std::string(body.substr(body.find_first_not_of('0') == std::string_view::npos
+                                              ? body.size() - 1
+                                              : body.find_first_not_of('0'))) +
+                  " for octal, or drop the zeros for decimal");
+  if (auto n = read_number_text(token)) {
+    if (number)
+      *number = std::move(*n);
+    return token_reading::number;
+  }
+  return token_reading::symbol;
+}
+
 } // namespace detail
 
 value_t parser::parse_number_or_symbol(char first) {
@@ -696,8 +973,16 @@ value_t parser::parse_number_or_symbol(char first) {
     return nil_value();
 
   // A number (an integer, else a float), or a symbol.
-  if (auto number = detail::read_number_text(token))
-    return std::move(*number);
+  value_t number;
+  std::string why;
+  switch (detail::read_token(token, &number, &why)) {
+  case detail::token_reading::number:
+    return number;
+  case detail::token_reading::refused:
+    throw parse_error(why, _line, _col - token.size());
+  case detail::token_reading::symbol:
+    break;
+  }
   return value_t(symbol{std::string(token)});
 }
 

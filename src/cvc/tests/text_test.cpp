@@ -242,3 +242,19 @@ TEST(CvcText, MalformedBytesBecomeReplacementCharacters) {
   EXPECT_EQ(text::to_valid_utf8("\xC0\x80"), "\xEF\xBF\xBD\xEF\xBF\xBD"); // an overlong NUL
   EXPECT_TRUE(text::is_valid_utf8(text::to_valid_utf8("\xED\xA0\x80 \xF4\x90\x80\x80")));
 }
+
+TEST(CvcText, ARendererWithNoShapingDropsTheIgnorableAndComposesMarks) {
+  EXPECT_TRUE(text::default_ignorable(0x200D));  // ZWJ
+  EXPECT_TRUE(text::default_ignorable(0xFE0F));  // the emoji selector
+  EXPECT_TRUE(text::default_ignorable(0x00AD));  // the soft hyphen
+  EXPECT_TRUE(text::default_ignorable(0xE0067)); // a tag (a flag of a subdivision)
+  EXPECT_FALSE(text::default_ignorable(0x0301)); // an accent is drawn
+  EXPECT_FALSE(text::default_ignorable(U'a'));
+  EXPECT_EQ(text::compose(U'e', 0x0301), 0x00E9u);   // e and an acute: e acute
+  EXPECT_EQ(text::compose(0x00EA, 0x0301), 0x1EBFu); // e circumflex and an acute
+  EXPECT_EQ(text::compose(0x1E63, 0x0307), 0x1E69u); // s dot below and a dot above
+  EXPECT_EQ(text::compose(U'e', 0x0323), 0x1EB9u);   // e and a dot below
+  EXPECT_EQ(text::compose(0x0915, 0x093C), 0u);      // U+0958 is a composition exclusion
+  EXPECT_EQ(text::compose(U'a', U'b'), 0u);
+  EXPECT_EQ(text::compose(0x1100, 0x1161), 0u); // Hangul: by rule, not composed here
+}

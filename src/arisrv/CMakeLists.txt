@@ -728,8 +728,17 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "--relay-arg=${_srv_tests}/world_regen_server.ari" --client-only
                      --client-arg=--relay-room --client-arg=ctest
                      "--client-arg=${_srv_tests}/world_regen_client.ari")
+    # An admin changes the room's rules while it runs (ARIADNE_WORLDS section 3, WD2):
+    # server.rules is refused before server.rcon; after it, a world: block that holds is taken on
+    # top of the rules in force, at an activation tick, and reaches the client's tree.
+    add_test(NAME arisrv_rules
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} --relay-arg=--rcon-password-file
+                     "--relay-arg=${_srv_tests}/rcon_password.txt" --client-only
+                     --client-arg=--relay-room --client-arg=ctest
+                     "--client-arg=${_srv_tests}/rules_client.ari")
     set_tests_properties(arisrv_guest_password arisrv_guest_password_refuses arisrv_rcon
-                         arisrv_client_limits arisrv_world_regenerate PROPERTIES ENVIRONMENT "PYTHONIOENCODING=utf-8"
+                         arisrv_client_limits arisrv_world_regenerate arisrv_rules PROPERTIES ENVIRONMENT "PYTHONIOENCODING=utf-8"
                          SKIP_REGULAR_EXPRESSION "built without yaml-cpp" TIMEOUT 120)
     # rcon's role in arisrvx (ID3): a connection rcon made an admin has the role admin in
     # ctx.principal, so tests/rcon_service.py's @export(roles=["admin"]) answers it; before rcon,
@@ -806,6 +815,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     ari_document_tests_cover(tests/rcon_client.ari BY arisrv_rcon)
     ari_document_tests_cover(tests/client_limits.ari BY arisrv_client_limits)
     ari_document_tests_cover(tests/world_regen_client.ari BY arisrv_world_regenerate)
+    ari_document_tests_cover(tests/rules_client.ari BY arisrv_rules)
   endif()
 
   # Call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1) end to end through stock arisrv:

@@ -431,8 +431,8 @@ std::string fingerprint(const LoadResult &r) {
     for (const SceneNode &n : s.nodes)
       fingerprint(n, out);
   out << r.init_script << '\n' << r.on_tick_script << '\n';
-  for (const auto &t : r.tests)
-    out << t.first << '=' << t.second << '\n';
+  for (const TestSpec &t : r.tests)
+    out << t.name << '=' << t.program << '\n';
   for (const FunctionDef &f : r.functions)
     out << f.name << '=' << f.source << '\n';
   for (const DataSpec &d : r.data)
@@ -606,8 +606,8 @@ TEST(AriadneDocCoverage, EveryDocumentsDslTextReadsBackWhenPrinted) {
           {"on_signal", &r.on_signal_script}})
       if (!script->empty())
         check(file + " " + what, *script);
-    for (const auto &[name, program] : r.tests)
-      check(file + " test " + name, program);
+    for (const TestSpec &t : r.tests)
+      check(file + " test " + t.name, t.program);
   }
   EXPECT_EQ(failures, 0u);
   EXPECT_GT(texts, 1000u);
@@ -1175,7 +1175,7 @@ TEST(AriadneDocCoverage, AProgramThatOpensWithACommentIsAProgram) {
     ASSERT_TRUE(r.ok) << r.error;
     ASSERT_EQ(r.tests.size(), 2u);
     // Each program counted by its own text, as the runtime does (run_init's cov_text, run_program).
-    for (const std::string *text : {&r.init_script, &r.tests[1].second, &r.tests[1].second}) {
+    for (const std::string *text : {&r.init_script, &r.tests[1].program, &r.tests[1].program}) {
       cov.doc.program_started(*text);
       cov.doc.program_ended(*text, program_end::ok);
     }
@@ -1195,6 +1195,49 @@ TEST(AriadneDocCoverage, AProgramThatOpensWithACommentIsAProgram) {
   EXPECT_NE(rep.lcov.find("FNDA:0,tests.plain\n"), std::string::npos) << rep.lcov;
   EXPECT_NE(rep.lcov.find("FN:9,tests.comment_first\n"), std::string::npos) << rep.lcov;
   EXPECT_NE(rep.lcov.find("FNDA:2,tests.comment_first\n"), std::string::npos) << rep.lcov;
+}
+
+// ACV-8: a scripted case (a list of input steps) has no program text of its own. Each run: step
+// is a program, listed by its key path; a wait: expression is a predicate, never a program.
+TEST(AriadneDocCoverage, ReportListsAScriptsRunStepsNotItsWaits) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv8_script_report");
+  fs::create_directories(dir);
+  write_text(dir / "scripted.ari", "meta: { min_libcvc: \"0.0.0\" }\n"
+                                   "root:\n"
+                                   "  - text: Hi\n"
+                                   "tests:\n"
+                                   "  plain: (state-set \"x\" 1)\n"
+                                   "  by_keys:\n"
+                                   "    - key: F5\n"
+                                   "    - wait: (= 1 1)\n"
+                                   "    - wait: {until: (= 2 2), timeout: 1}\n"
+                                   "    - run: (state-set \"y\" 2)\n");
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("gate docs *.ari\n", cb));
+  se::coverage_sum sum;
+  {
+    cvc::app app;
+    coverage_tables &cov = enable_exec_coverage(app);
+    const LoadResult r = load_file(app, (dir / "scripted.ari").string());
+    ASSERT_TRUE(r.ok) << r.error;
+    cov.doc.program_started("(state-set \"y\" 2)");
+    cov.doc.program_ended("(state-set \"y\" 2)", program_end::ok);
+    sum.add(cov.shard());
+  }
+  cvc::app app;
+  report_options o;
+  o.root = dir.string();
+  o.test_name = "t";
+  const coverage_report_result rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 1u) << rep.summary;
+  EXPECT_EQ(rep.files[0].programs, 2u) << rep.lcov;
+  EXPECT_EQ(rep.files[0].programs_run, 1u) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:5,tests.plain\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:0,tests.plain\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:10,tests.by_keys[3].run\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:1,tests.by_keys[3].run\n"), std::string::npos) << rep.lcov;
+  EXPECT_EQ(rep.lcov.find(".wait"), std::string::npos) << rep.lcov;
 }
 
 // The loader records weakly canonical paths, so a root named another way (through a link, or by

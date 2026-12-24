@@ -3689,9 +3689,9 @@ meta: { name: Counter, min_libcvc: "0.0.0" }
 dsl: clew
 functions: |
   defun bump (n)
-    "count" <- + n 1
+    @count <- + n 1
 init: |
-  "count" <- 0
+  @count <- 0
 root:
   - button: Add
     on: !clew bump @count
@@ -4393,7 +4393,7 @@ TEST(AriadneReactive, ARefReadsTypedAndItsPathIsWatched) {
   Runtime rt(app, "ui.demo");
   MockBackend mb;
   rt.set_backend(&mb);
-  ASSERT_TRUE(run_init(app, "ui.demo", "(<- \"n\" 10)", nullptr));
+  ASSERT_TRUE(run_init(app, "ui.demo", "(<- @n 10)", nullptr));
   EXPECT_EQ(cvc::state::instance(app)("ui.demo.n").valueTypeName(), "int");
   Widget w = text("shown");
   w.visible_when = "(> (ref \"n\") 5)";
@@ -4418,7 +4418,7 @@ TEST(AriadneReactive, APredicateAssignsANameButNeverState) {
   Widget local = text("local");
   local.visible_when = "(begin (<- k 7) (> k 5))";
   Widget write = text("write");
-  write.visible_when = "(<- \"x\" 1)";
+  write.visible_when = "(<- @x 1)";
   Widget outer = text("outer");
   outer.visible_when = "(begin (<<- k 1) t)";
   rt.set_root(group({local, write, outer}));
