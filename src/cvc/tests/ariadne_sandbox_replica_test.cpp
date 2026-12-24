@@ -789,6 +789,43 @@ TEST(MountWriteGateLinks, AWriteIsJudgedWhereItLands) {
             "a touch on a link (apps.x.in.count)");
 }
 
+// SH17d-8 (coordinator 2026-12-19, Joe can say no) a value on its own window's open, or on its own
+// tab set's tab, is its document's, as in process; every other key under tree stays the shell's:
+// a window its document does not give (another application's, the shell's), another leaf of its
+// own window's, and anything but a value. A row's {placeholder} stands for one or more characters.
+TEST(MountWriteGateWindows, ItsOwnWindowsOpenAndTabPassAndNothingElseUnderTree) {
+  ca::MountWriteGate gate("apps.x");
+  const auto refusal = [&](const std::string &path,
+                           cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_mutation m;
+    m.path = path;
+    m.op = op;
+    if (op == cvc::state_mutation_op::set_value)
+      m.string_value = "0";
+    return gate.refusal(m);
+  };
+  const std::string shell = "a key the shell owns (tree)";
+  EXPECT_EQ(refusal("apps.x.tree.main.open"), shell) << "none are its own until the shell says";
+  gate.set_own_windows({"main", "Tool box", "cam_{i}"}, {"pages", "tabs:View", "{id}_switch"});
+  for (const char *own :
+       {"apps.x.tree.main.open", "apps.x.tree.Tool box.open", "apps.x.tree.cam_3.open",
+        "apps.x.tree.cam_12.open", "apps.x.tree.pages.tab", "apps.x.tree.tabs:View.tab",
+        "apps.x.tree.grid_switch.tab"})
+    EXPECT_EQ(refusal(own), "") << own;
+  for (const char *other :
+       {"apps.x.tree.other.open", "apps.x.tree.ariadne_budget.open", "apps.x.tree.cam_.open",
+        "apps.x.tree.xcam_3.open", "apps.x.tree._switch.tab", "apps.x.tree.main.tab",
+        "apps.x.tree.pages.open", "apps.x.tree.main.raise", "apps.x.tree.main.open.x",
+        "apps.x.tree.main", "apps.x.tree"})
+    EXPECT_EQ(refusal(other), shell) << other;
+  for (const auto op : {cvc::state_mutation_op::touch, cvc::state_mutation_op::reset_node,
+                        cvc::state_mutation_op::delete_subtree})
+    EXPECT_EQ(refusal("apps.x.tree.main.open", op), shell) << "a value only";
+  EXPECT_EQ(refusal("apps.x.ariadne.focus"), "a key the shell owns (ariadne)");
+  gate.set_own_windows({}, {});
+  EXPECT_EQ(refusal("apps.x.tree.main.open"), shell) << "taken back with the tree it came from";
+}
+
 // ── Through the shell: a Runtime with the shell's own document and an application in a process ──
 
 namespace {

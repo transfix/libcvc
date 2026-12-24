@@ -1644,12 +1644,16 @@ TEST(HolonPhysicsTest, PoseLessPeerHasNoBodyUntilFirstSample) {
 // ── energy: what an avatar's controller may spend (ARIADNE_CONFERENCE_ROADMAP.md §5k) ──
 
 namespace {
+// Every state's refill set to W (the one refill before ARIADNE_WORLDS.md section 18.13).
+void refill_all(cvc::ariadne::avatar_energy_policy &e, double w) {
+  e.refill_rest = e.refill_walk = e.refill_run = e.refill_exhausted = w;
+}
 holon_config energy_config(double reserve_max, double power_rest = 300.0,
                            cvc::ariadne::avatar_energy_policy::when_empty empty =
                                cvc::ariadne::avatar_energy_policy::when_empty::rest) {
   holon_config cfg = physics_config();
   cfg.rules.policy.energy.reserve_max = reserve_max;
-  cfg.rules.policy.energy.power_rest = power_rest;
+  refill_all(cfg.rules.policy.energy, power_rest);
   cfg.rules.policy.energy.empty = empty;
   return cfg;
 }
@@ -1690,7 +1694,7 @@ TEST(HolonEnergyTest, AHeavierAvatarAcceleratesMoreSlowly) {
   EXPECT_NEAR(b, 0.5 * a, 0.05) << "the push is the same; the mass is not";
 }
 
-// Running costs more than resting power refills, so the reserve drains; standing refills it.
+// Running costs more than its refill, so the battery drains; standing refills it, faster.
 TEST(HolonEnergyTest, RunningSpendsTheReserveAndRestingRefillsIt) {
   holon server(holon_role::server, physics_config());
   if (!server.physics())
@@ -1705,18 +1709,24 @@ TEST(HolonEnergyTest, RunningSpendsTheReserveAndRestingRefillsIt) {
   cvc::ariadne::avatar_energy e;
   ASSERT_TRUE(server.energy("A", e));
   // Carrying 70 kg at 4 m/s, its run_speed (twice its walk): running's price, 0.4 x 70 x 9.81 x 4
-  // = 1098 W, more than the 300 W that refills it.
+  // = 1098 W, more than the 100 W that refills it running.
   EXPECT_NEAR(e.power, 1098.3, 15.0);
+  EXPECT_EQ(e.state, cvc::ariadne::avatar_refill_state::run);
+  EXPECT_DOUBLE_EQ(e.refill, 100.0);
   const double walked = e.reserve;
   EXPECT_LT(walked, full - 300.0) << "the walk drains it";
   server.set_intent("A", avatar_intent{});
   run(server, 240);
   EXPECT_GT(reserve(server, "A"), walked + 400.0) << "standing refills it";
+  const double stood = reserve(server, "A");
+  run(server, 120);
+  EXPECT_NEAR(reserve(server, "A") - stood, 400.0, 1e-6) << "standing still, at 400 W";
   // The books: every joule in and out is a line, and they balance.
   ASSERT_TRUE(server.energy("A", e));
   const cvc::ariadne::avatar_ledger &b = e.ledger;
   EXPECT_DOUBLE_EQ(b.start, full);
-  EXPECT_NEAR(b.refilled, 300.0 * b.time, 1e-6) << "resting power over every drive";
+  EXPECT_GT(b.refilled, 100.0 * b.time) << "its refills, by state, over every drive";
+  EXPECT_LT(b.refilled, 400.0 * b.time);
   EXPECT_GT(b.work, 500.0) << "getting 70 kg up to 4 m/s: 560 J";
   EXPECT_GT(b.carried, 1000.0);
   EXPECT_GT(b.distance, 7.0);
@@ -1853,19 +1863,19 @@ TEST(HolonEnergyTest, RunningCostsTwiceWalkingPerMetreOnALineOfItsOwn) {
     run(server, 12);
     ASSERT_TRUE(server.energy("A", e));
   }
-  ASSERT_LE(e.reserve, 0.0) << "1.1 kW against a 300 W refill runs it out";
+  ASSERT_LE(e.reserve, 0.0) << "1.1 kW against running's 100 W refill runs it out";
   const double lasted = e.ledger.time - run_start, covered = e.ledger.distance - ran_at;
-  EXPECT_NEAR(lasted, 37.5, 1.0);
-  EXPECT_NEAR(covered, 149.0, 5.0);
+  EXPECT_NEAR(lasted, 30.0, 1.0) << "30 kJ at about 1 kW net";
+  EXPECT_NEAR(covered, 119.0, 5.0);
   run(server, 600);
   ASSERT_TRUE(server.energy("A", e));
   const double sustained = cvc::ariadne::avatar_foot_price(server.energy_policy(), walk_v, run_v)
-                               .speed_for(server.energy_policy().power_rest / mg);
-  EXPECT_NEAR(speed(server, "A"), sustained, 0.02) << "what resting power carries, 2.09 m/s";
+                               .speed_for(server.energy_policy().refill_exhausted / mg);
+  EXPECT_NEAR(speed(server, "A"), sustained, 0.02) << "what the exhausted refill carries, 2.09 m/s";
   EXPECT_NEAR(e.ledger.ran, paid(e) - ran_from, 1e-6);
   EXPECT_NEAR(e.ledger.residual(e.reserve), 0.0, 1e-6);
   std::printf("person (70 kg): walking %.1f m/s %.1f W, %.1f J/m; running %.1f m/s %.1f W, %.1f "
-              "J/m; a full reserve runs %.1f s (%.0f m), then %.2f m/s on resting power\n",
+              "J/m; a full reserve runs %.1f s (%.0f m), then %.2f m/s on its exhausted refill\n",
               walk_v, walking.watts, walking.per_metre, run_v, running.watts, running.per_metre,
               lasted, covered, sustained);
 }
@@ -1902,6 +1912,210 @@ TEST(HolonEnergyTest, ThePredictionSpendsLikeTheServerAndTakesItsCorrection) {
   EXPECT_NEAR(ce.ledger.residual(ce.reserve), 0.0, 1e-6) << "and the books still balance";
   server.apply_authoritative_reserve("A", t, 0.0);
   EXPECT_GT(reserve(server, "A"), 20000.0) << "the server takes no correction";
+}
+
+// ── the refill by state and the room's shared reserve (ARIADNE_WORLDS.md section 18.13) ──
+
+namespace {
+using cvc::ariadne::avatar_refill_state;
+using cvc::ariadne::avatar_shared_policy;
+using cvc::ariadne::avatar_world;
+// One tick of a bare world: the refills, each avatar's drive, the step.
+void tick(avatar_world &w, const std::vector<std::pair<std::string, avatar_intent>> &in) {
+  w.refill();
+  for (const auto &[pid, intent] : in)
+    w.drive(pid, intent);
+  w.step();
+}
+avatar_intent toward_x(double v) { return avatar_intent{vec3{v, 0.0, 0.0}}; }
+bool jolt_runs() {
+  holon probe(holon_role::server, physics_config());
+  return probe.physics();
+}
+} // namespace
+
+// Each battery asks for its state's refill: resting 400 W, walking 300, running 100, exhausted
+// 300 (the defaults), the state read from how fast the avatar moves before its drive.
+TEST(AvatarWorldSharedReserve, TheRefillFollowsWhatTheAvatarIsDoing) {
+  if (!jolt_runs())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics(open_floor());
+  w.set_shared_policy(avatar_shared_policy{});
+  w.add_avatar("A", at(0.0, 0.0), true);
+  for (int i = 0; i < 12; ++i)
+    tick(w, {{"A", avatar_intent{}}});
+  w.set_reserve("A", 10000.0);
+  const double before = w.energy("A").reserve;
+  tick(w, {{"A", avatar_intent{}}});
+  cvc::ariadne::avatar_energy e = w.energy("A");
+  EXPECT_EQ(e.state, avatar_refill_state::rest);
+  EXPECT_DOUBLE_EQ(e.refill, 400.0);
+  EXPECT_NEAR(e.reserve - before, 400.0 / 120.0, 1e-9) << "standing still: its refill, all of it";
+  for (int i = 0; i < 120; ++i)
+    tick(w, {{"A", toward_x(2.0)}});
+  e = w.energy("A");
+  EXPECT_EQ(e.state, avatar_refill_state::walk) << "at its 2 m/s walk";
+  EXPECT_DOUBLE_EQ(e.refill, 300.0);
+  for (int i = 0; i < 120; ++i)
+    tick(w, {{"A", toward_x(4.0)}});
+  e = w.energy("A");
+  EXPECT_EQ(e.state, avatar_refill_state::run) << "past 1.05 times its walk";
+  EXPECT_DOUBLE_EQ(e.refill, 100.0);
+  w.set_reserve("A", 0.0);
+  tick(w, {{"A", toward_x(4.0)}}); // it spends its refill and is out
+  ASSERT_TRUE(w.energy("A").exhausted);
+  tick(w, {{"A", toward_x(4.0)}});
+  e = w.energy("A");
+  EXPECT_EQ(e.state, avatar_refill_state::exhausted) << "however fast it still goes";
+  EXPECT_DOUBLE_EQ(e.refill, 300.0);
+  EXPECT_NEAR(e.ledger.residual(e.reserve), 0.0, 1e-6);
+  EXPECT_NEAR(w.shared_reserve().residual(), 0.0, 1e-6);
+  EXPECT_STREQ(cvc::ariadne::avatar_refill_state_name(e.state), "exhausted");
+}
+
+// A full battery takes nothing: what it is granted goes straight back, so a room standing about
+// draws nothing from its shared reserve. A full shared reserve spills what it regains.
+TEST(AvatarWorldSharedReserve, AFullBatteryGivesItsGrantBack) {
+  if (!jolt_runs())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics(open_floor());
+  avatar_shared_policy p;
+  p.capacity = p.start = 1000.0;
+  p.regen = 60.0;
+  w.set_shared_policy(p);
+  w.add_avatar("A", at(0.0, 0.0), true);
+  w.add_avatar("B", at(3.0, 0.0), true);
+  for (int i = 0; i < 240; ++i)
+    tick(w, {{"A", avatar_intent{}}, {"B", avatar_intent{}}});
+  const cvc::ariadne::avatar_shared_reserve &sr = w.shared_reserve();
+  EXPECT_NEAR(sr.level, 1000.0, 1e-9);
+  EXPECT_NEAR(sr.ledger.given, 0.0, 1e-9);
+  EXPECT_NEAR(sr.ledger.spilled, 120.0, 1e-9) << "2 s of 60 W it could not hold";
+  EXPECT_NEAR(sr.asked, 800.0, 1e-9) << "each still asks its 400 W";
+  EXPECT_EQ(sr.share, 1.0);
+  EXPECT_NEAR(sr.residual(), 0.0, 1e-9);
+  EXPECT_EQ(w.energy("A").reserve, w.energy_policy().reserve_max);
+}
+
+// When the shared reserve holds less than the batteries ask, each gets the same share of what it
+// asked: what it regains, split by their asks.
+TEST(AvatarWorldSharedReserve, AShortReserveIsSharedEvenly) {
+  if (!jolt_runs())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics(open_floor());
+  avatar_shared_policy p;
+  p.capacity = 100000.0;
+  p.start = 0.0;
+  p.regen = 300.0;
+  w.set_shared_policy(p);
+  w.add_avatar("A", at(0.0, 0.0), true);
+  w.add_avatar("B", at(0.0, 5.0), true);
+  w.set_reserve("A", 5000.0);
+  w.set_reserve("B", 5000.0);
+  tick(w, {{"A", avatar_intent{}}, {"B", avatar_intent{}}});
+  EXPECT_NEAR(w.shared_reserve().share, 300.0 / 800.0, 1e-12) << "300 W for two 400 W asks";
+  EXPECT_NEAR(w.energy("A").refill, 150.0, 1e-9);
+  EXPECT_NEAR(w.energy("B").refill, 150.0, 1e-9);
+  EXPECT_NEAR(w.shared_reserve().level, 0.0, 1e-12) << "it gives all it holds";
+  // A walks (asking 300 W), B stands (400 W): 300 W split 3:4.
+  for (int i = 0; i < 120; ++i)
+    tick(w, {{"A", toward_x(2.0)}, {"B", avatar_intent{}}});
+  EXPECT_NEAR(w.shared_reserve().share, 300.0 / 700.0, 1e-12);
+  EXPECT_NEAR(w.energy("A").refill, 300.0 * 300.0 / 700.0, 1e-9);
+  EXPECT_NEAR(w.energy("B").refill, 400.0 * 300.0 / 700.0, 1e-9);
+  EXPECT_NEAR(w.shared_reserve().residual(), 0.0, 1e-6);
+}
+
+// The books balance to the joule, the shared reserve's and each battery's, through refills that
+// overflow, a short reserve, an avatar removed holding a grant, and a policy changed.
+TEST(AvatarWorldSharedReserve, TheBooksBalanceToTheJoule) {
+  if (!jolt_runs())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics(open_floor());
+  avatar_shared_policy p;
+  p.capacity = 20000.0;
+  p.start = 4000.0;
+  p.regen = 500.0;
+  w.set_shared_policy(p);
+  w.add_avatar("A", at(0.0, 0.0), true);
+  w.add_avatar("B", at(0.0, 5.0), true);
+  w.add_avatar("C", at(0.0, -5.0), true);
+  const auto kept = [&w](const char *pid) {
+    const cvc::ariadne::avatar_ledger &b = w.energy(pid).ledger;
+    return b.refilled - b.overflow;
+  };
+  for (int i = 0; i < 1200; ++i) // 10 s: A runs, B walks then stops, C stands
+    tick(w, {{"A", toward_x(4.0)}, {"B", toward_x(i < 600 ? 2.0 : 0.0)}, {"C", avatar_intent{}}});
+  const double c_kept = kept("C");
+  w.refill();
+  w.remove_avatar("C"); // holding its grant for this tick
+  w.drive("A", toward_x(4.0));
+  w.drive("B", avatar_intent{});
+  w.step();
+  p.capacity = 300.0; // cut below its level, and regaining less than the two ask
+  p.regen = 100.0;
+  w.set_shared_policy(p);
+  for (int i = 0; i < 600; ++i)
+    tick(w, {{"A", avatar_intent{}}, {"B", toward_x(4.0)}});
+  const cvc::ariadne::avatar_shared_reserve &sr = w.shared_reserve();
+  EXPECT_NEAR(sr.residual(), 0.0, 1e-6);
+  EXPECT_NEAR(sr.lent, 0.0, 1e-9) << "every grant taken or given back";
+  EXPECT_NEAR(sr.ledger.given, kept("A") + kept("B") + c_kept, 1e-6)
+      << "what it gave is what the batteries kept";
+  EXPECT_LT(sr.share, 1.0) << "it runs short";
+  for (const char *pid : {"A", "B"})
+    EXPECT_NEAR(w.energy(pid).ledger.residual(w.energy(pid).reserve), 0.0, 1e-6) << pid;
+}
+
+// A client predicting its own avatar refills as the relay's shared reserve does: with the relay's
+// share each tick, its battery stays with the relay's to the micro-joule; one never told the
+// share refills faster than the relay lets it.
+TEST(HolonEnergyTest, TheClientRefillsAsTheRelaysSharedReserveDoes) {
+  holon_config cfg = physics_config();
+  cfg.rules.shared_reserve.capacity = 2000.0;
+  cfg.rules.shared_reserve.start = 0.0;
+  cfg.rules.shared_reserve.regen = 150.0; // less than one battery asks standing or walking
+  holon server(holon_role::server, cfg), client(holon_role::client, cfg),
+      untold(holon_role::client, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  for (holon *h : {&server, &client, &untold}) {
+    h->set_statics(open_floor(), 1);
+    h->add_participant("A", h != &server, at(-8.0, 5.0));
+  }
+  const double dt = server.clock().fixed_dt();
+  const auto frame = [&](const avatar_intent &in) {
+    for (holon *h : {&server, &client, &untold})
+      h->set_intent("A", in);
+    server.advance(dt);
+    cvc::ariadne::avatar_shared_reserve sr;
+    ASSERT_TRUE(server.shared_reserve(sr));
+    client.apply_shared_reserve(server.tick(), sr.level, sr.share);
+    client.advance(dt);
+    untold.advance(dt);
+  };
+  for (int i = 0; i < 240; ++i) // 2 s running, then 2 s standing
+    frame(avatar_intent{vec3{4.0, 0.0, 0.0}});
+  for (int i = 0; i < 240; ++i)
+    frame(avatar_intent{});
+  cvc::ariadne::avatar_shared_reserve sr;
+  ASSERT_TRUE(server.shared_reserve(sr));
+  EXPECT_LT(sr.share, 1.0) << "the relay's reserve ran short";
+  EXPECT_NEAR(reserve(client, "A"), reserve(server, "A"), 1e-6) << "the relay's share, its refill";
+  EXPECT_GT(reserve(untold, "A"), reserve(server, "A") + 100.0) << "all it asked, unshared";
+  cvc::ariadne::avatar_energy ce;
+  ASSERT_TRUE(client.energy("A", ce));
+  EXPECT_NEAR(ce.refill, 400.0 * sr.share, 1e-9);
+  cvc::ariadne::avatar_shared_reserve csr;
+  ASSERT_TRUE(client.shared_reserve(csr));
+  EXPECT_NEAR(csr.level, sr.level, 1e-9) << "the relay's level, for its window";
+  server.apply_shared_reserve(server.tick() + 5, 0.0, 0.0);
+  ASSERT_TRUE(server.shared_reserve(csr));
+  EXPECT_NEAR(csr.share, sr.share, 1e-12) << "a server takes none";
 }
 
 // ── authority: the server's veto and overrides (§5h propose -> veto -> override) ──
@@ -3143,10 +3357,11 @@ TEST(HolonHumanoidTest, TwoServersWalkTheSameG1ToTheBit) {
 }
 
 // What a G1's motors draw is its avatar's energy (docs/MUJOCO.md "Energy"): its own ledger lines,
-// its power that draw and its distance the pelvis's, shown but not charged by default (the reserve
-// stays where it was); with the controller's `charge` the reserve pays it, refilled at resting
-// power, and the books balance; a charged robot whose reserve runs out stands. A client whose box
-// stands in for the robot books nothing.
+// its power that draw and its distance the pelvis's. Its battery pays the draw, refilled from the
+// room's shared reserve at its state's rate (standing, 400 W: more than it draws, so a full
+// battery stays full; walking, 300 W: less, so it runs down), and the books balance; with the
+// controller's `charge: 0` it is only shown. A robot whose battery runs out stands. A client whose
+// box stands in for the robot books nothing.
 TEST(HolonHumanoidTest, AG1sMotorsDrawIntoItsLedger) {
   if (!humanoid_runs())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
@@ -3167,8 +3382,9 @@ TEST(HolonHumanoidTest, AG1sMotorsDrawIntoItsLedger) {
   EXPECT_NEAR(drawn(e1) / e1.ledger.time, 135.0, 5.0) << "a G1 standing";
   EXPECT_NEAR(e1.power, 135.0, 5.0);
   EXPECT_NEAR(e1.robot_mass, server.walker("A")->robot().mass(), 1e-12);
-  EXPECT_EQ(e1.reserve, e0.reserve) << "shown, not charged";
-  EXPECT_EQ(e1.ledger.robot_charged, 0.0);
+  EXPECT_EQ(e1.reserve, e0.reserve) << "standing, its 400 W refill covers its 135 W draw";
+  EXPECT_NEAR(e1.ledger.robot_charged, drawn(e1), 1e-9) << "its battery pays the draw";
+  EXPECT_EQ(e1.state, cvc::ariadne::avatar_refill_state::rest);
   EXPECT_NEAR(e1.ledger.residual(e1.reserve), 0.0, 1e-6);
   avatar_intent walk;
   walk.move = vec3{0.8, 0.0, 0.0};
@@ -3187,13 +3403,47 @@ TEST(HolonHumanoidTest, AG1sMotorsDrawIntoItsLedger) {
   EXPECT_GT(w, 250.0);
   EXPECT_GT(d, 3.0);
   EXPECT_GE(e2.ledger.peak_power, w);
-  EXPECT_EQ(e2.reserve, e0.reserve);
+  EXPECT_EQ(e2.state, cvc::ariadne::avatar_refill_state::walk);
+  EXPECT_LT(e2.reserve, e0.reserve) << "walking, it draws more than its 300 W refill";
+  EXPECT_NEAR(e2.ledger.residual(e2.reserve), 0.0, 1e-6);
+  cvc::ariadne::avatar_shared_reserve room;
+  ASSERT_TRUE(server.shared_reserve(room));
+  EXPECT_GT(room.ledger.given, 0.0) << "its battery drew on the room's shared reserve";
+  EXPECT_NEAR(room.residual(), 0.0, 1e-6);
+  // Its state is what it is told: its pelvis surges past 1.05 x its 0.8 m/s within each stride,
+  // but it walks on every tick; told 1.0 m/s, it runs.
+  for (int i = 0; i < 60; ++i) {
+    run(server, 1);
+    ASSERT_TRUE(server.energy("A", e2));
+    ASSERT_EQ(e2.state, cvc::ariadne::avatar_refill_state::walk) << "tick " << i;
+  }
+  avatar_intent fast = walk;
+  fast.move = vec3{1.0, 0.0, 0.0};
+  server.set_intent("A", fast);
+  run(server, 2);
+  ASSERT_TRUE(server.energy("A", e2));
+  EXPECT_EQ(e2.state, cvc::ariadne::avatar_refill_state::run);
+
+  // charge: 0 only shows the draw: the battery is not spent.
+  holon_config shown = humanoid_config();
+  shown.rules.controllers.back().params["charge"] = 0.0;
+  holon free_(holon_role::server, shown);
+  free_.set_statics(room_statics(), 1);
+  free_.add_participant("A", false, at(4.0, 0.0));
+  free_.set_intent("A", walk);
+  run(free_, 240);
+  avatar_energy f;
+  ASSERT_TRUE(free_.energy("A", f));
+  EXPECT_EQ(f.reserve, e0.reserve) << "shown, not charged";
+  EXPECT_EQ(f.ledger.robot_charged, 0.0);
+  EXPECT_GT(drawn(f), 0.0);
+  EXPECT_NEAR(f.ledger.residual(f.reserve), 0.0, 1e-6);
 
   // Charged: the reserve pays the draw, and resting power refills it.
   holon_config cfg = humanoid_config();
   cfg.rules.controllers.back().params["charge"] = 1.0;
   cfg.rules.policy.energy.reserve_max = 1000.0;
-  cfg.rules.policy.energy.power_rest = 50.0; // less than it draws standing: it runs down
+  refill_all(cfg.rules.policy.energy, 50.0); // less than it draws standing: it runs down
   holon paid(holon_role::server, cfg);
   paid.set_statics(room_statics(), 1);
   paid.add_participant("A", false, at(4.0, 0.0));
@@ -4083,4 +4333,77 @@ TEST(HumanoidSkinTest, ASkinMovesWithTheBodiesCarryingIt) {
   h2.joints.pop_back();
   EXPECT_FALSE(cvc::ariadne::pose_humanoid_skin(s, h2, feet1, xyz, nrm, &why));
   EXPECT_EQ(xyz, kept);
+}
+
+// Each controller may have its own policy (world_rules::policy_of): an avatar on it moves no
+// faster than its max_speed and spends from its own reserve, while one on the room's person
+// moves and spends under the room's. A change to its policy, at once or at its tick, retunes its
+// reserve: a full one stays full, any other is cut to the new reserve_max.
+TEST(HolonEnergyTest, EachControllerMovesAndSpendsUnderItsOwnPolicy) {
+  holon_config cfg = physics_config();
+  cvc::ariadne::world_rules &r = cfg.rules;
+  cvc::ariadne::avatar_controller jog{"jog@2", "walker", 2, {{"walk_speed", 1.0}}};
+  jog.policy.max_speed = 1.0;
+  jog.policy.reserve_max = 800.0;
+  jog.policy.refill_rest = jog.policy.refill_walk = jog.policy.refill_run = 0.0;
+  jog.policy.refill_exhausted = 0.0;
+  r.controllers.push_back(jog);
+  cvc::ariadne::avatar_archetype jogger;
+  jogger.id = "jogger";
+  jogger.controllers = {"jog@2"};
+  r.archetypes.push_back(jogger);
+  holon server(holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  ASSERT_EQ(cvc::ariadne::check_world_rules(server.rules()), "");
+  server.set_statics(open_floor(), 1);
+  server.add_participant("A", false, at(-190.0, 5.0));
+  server.add_participant("B", false, at(-190.0, -5.0));
+  std::string why;
+  ASSERT_TRUE(server.set_archetype("B", "jogger", &why)) << why;
+  run(server, 12);
+  EXPECT_EQ(server.policy_of("A").max_speed, server.rules().policy.max_speed);
+  EXPECT_EQ(server.policy_of("B").max_speed, 1.0);
+  EXPECT_EQ(server.energy_policy("A").reserve_max, server.rules().policy.energy.reserve_max);
+  EXPECT_EQ(server.energy_policy("B").reserve_max, 800.0);
+  EXPECT_DOUBLE_EQ(reserve(server, "A"), server.rules().policy.energy.reserve_max) << "rested";
+  EXPECT_DOUBLE_EQ(reserve(server, "B"), 800.0) << "a full reserve, its controller's";
+
+  const std::uint64_t vetoes = server.vetoes();
+  server.set_intent("A", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  server.set_intent("B", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  EXPECT_EQ(server.vetoes(), vetoes + 1) << "B's 3 m/s is over its controller's max_speed";
+  run(server, 240); // 2 s
+  std::printf("policy: 2 s at 3 m/s asked: the room's person %.2f m/s, the jogger %.2f m/s, "
+              "reserves %.0f J and %.0f J\n",
+              speed(server, "A"), speed(server, "B"), reserve(server, "A"), reserve(server, "B"));
+  EXPECT_GT(speed(server, "A"), 2.5) << "the room's 5 m/s lets A go 3";
+  EXPECT_LT(speed(server, "B"), 1.1) << "B goes no faster than its 1 m/s";
+  EXPECT_GT(speed(server, "B"), 0.8);
+  cvc::ariadne::avatar_energy b;
+  ASSERT_TRUE(server.energy("B", b));
+  EXPECT_LT(b.reserve, 800.0) << "B spends from its own reserve, with no rest power";
+  EXPECT_NEAR(b.ledger.residual(b.reserve), 0.0, 1e-6) << "and its books balance";
+
+  // Its policy changed while it runs: the cut is booked.
+  std::vector<cvc::ariadne::avatar_controller> cs = server.rules().controllers;
+  for (cvc::ariadne::avatar_controller &c : cs)
+    if (c.id == "jog@2")
+      c.policy.reserve_max = 100.0;
+  server.set_controllers(cs);
+  run(server, 1);
+  EXPECT_EQ(server.energy_policy("B").reserve_max, 100.0);
+  ASSERT_TRUE(server.energy("B", b));
+  EXPECT_LE(b.reserve, 100.0);
+  EXPECT_NEAR(b.ledger.residual(b.reserve), 0.0, 1e-6) << "a cut is a correction";
+  EXPECT_EQ(server.energy_policy("A").reserve_max, server.rules().policy.energy.reserve_max)
+      << "A's is the room's still";
+  // Its own policy dropped: B spends under the room's again, its reserve cut to it (no more than
+  // the room's full one).
+  for (cvc::ariadne::avatar_controller &c : cs)
+    if (c.id == "jog@2")
+      c.policy = {};
+  server.set_controllers(cs);
+  run(server, 1);
+  EXPECT_EQ(server.energy_policy("B"), server.rules().policy.energy);
 }

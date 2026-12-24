@@ -2,13 +2,17 @@
 
 *Design, 2026-12-20, at master 7fd49aabd. Nothing here is built. Joe settled each question in
 section 12 as its recommended answer, (a), on 2026-12-20 ("Take all recommended"), and the design
-is written to those answers. Appendix A drafts the theme file's format and appendix B maps each
-colour role onto each backend. Citations: spec §N is
-[ARIADNE_SPEC.md](../ARIADNE_SPEC.md), guide §N is [ARIADNE.md](../ARIADNE.md), shell 4.N is
-[ARIADNE_SHELL.md](ARIADNE_SHELL.md), SH17 4.N is [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md),
-SH18b N is [ARIADNE_SHELL_SH18b.md](ARIADNE_SHELL_SH18b.md) and canvas N is
-[ARIADNE_CANVAS.md](ARIADNE_CANVAS.md). Paths and line numbers are at 7fd49aabd; implementers
-re-check each before editing.*
+is written to those answers. Section 15 (2026-12-20) amends it on Joe's word: a theme is an Ariadne
+document, read and never run, in place of a JSON format of its own. The sections it touches are
+rewritten to it in place (15.1 lists them). Joe settled its questions, Q14 to Q18 (15.3), as their
+recommended answers, (a), on 2026-12-21 ("Take all recommended"). Appendix A drafts a theme
+document's `theme:` block and appendix B maps each colour role onto each backend.
+Citations: spec §N is [ARIADNE_SPEC.md](../ARIADNE_SPEC.md), guide §N is
+[ARIADNE.md](../ARIADNE.md), shell 4.N is [ARIADNE_SHELL.md](ARIADNE_SHELL.md), SH17 4.N is
+[ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md), SH18b N is
+[ARIADNE_SHELL_SH18b.md](ARIADNE_SHELL_SH18b.md) and canvas N is
+[ARIADNE_CANVAS.md](ARIADNE_CANVAS.md). Paths and line numbers are at 7fd49aabd, section 15's at
+1a8e13ae6; implementers re-check each before editing.*
 
 ## 1. Why
 
@@ -22,29 +26,31 @@ in a GL host only, the UI's size. Nothing else about how the UI looks is the use
 ImGui draws its one built-in dark style with one font, the terminals draw fixed colours, and a
 document's colours are whatever its author wrote.
 
-This design adds **themes**: data-only packages that name colours by their role (surface, text,
-accent, warning and so on), the style's metrics, fonts, a dark and a light variant, and optionally
-a look for the main window. The user picks one on a new *Appearance* section of the shell's
-Settings, sees it applied at once, overrides single values and resets them. Each backend applies
-what it can and says what it cannot, as the *Main window* section already does. Documents may name
-roles (`color: accent`) so they follow the theme; colours they spell out stay as written.
+This design adds **themes**: Ariadne documents, read and never run, that name colours by their role
+(surface, text, accent, warning and so on), the style's metrics, fonts, a dark and a light variant,
+and optionally a look for the main window. The user picks one on a new *Appearance* section of the
+shell's Settings, sees it applied at once, overrides single values and resets them. Each backend
+applies what it can and says what it cannot, as the *Main window* section already does. Documents
+may name roles (`color: accent`) so they follow the theme; colours they spell out stay as written.
 
 **The house rules it follows.**
 
 - **The state tree holds the choice.** The user's theme, mode and overrides live under
   `shell.settings.appearance`, read by the runtime as `main_window:` reads its subtree; what was
-  applied is mirrored under `ariadne.appearance`. A theme file is a resource those settings name,
-  as `main_window.image.src` names a picture: the runtime decodes it and does not copy it into the
-  state tree (4.1 says why).
+  applied is mirrored under `ariadne.appearance`. A theme document is a resource those settings
+  name, as `main_window.image.src` names a picture: the runtime reads it and does not copy it into
+  the state tree (4.1 says why).
 - **No singletons.** The resolved look lives on the Runtime (one per `cvc::app`) and on each backend
-  instance; the theme model is pure functions; the built-in themes are files, read per call. Each
-  phase's tests run two apps with different themes.
-- **Data, not code.** A theme has no programs, no expressions and no keys in the state tree. It can
-  colour, size and set the fonts of what a backend draws, and nothing else (section 10).
+  instance; the theme model is pure functions; the built-in themes are documents, read per call.
+  Each phase's tests run two apps with different themes.
+- **Read, not run.** A theme is an Ariadne document whose `theme:` block holds literal values. The
+  shell reads it as `app-info` reads a document's `meta:`, and runs nothing in it: no programs, no
+  expressions, no keys in the state tree. It can colour, size and set the fonts of what a backend
+  draws, and nothing else (section 10).
 - **Nothing changes until the user chooses.** The default theme is today's look on every backend,
   so no existing golden moves in the phases that add the machinery (5.2, 13).
 
-## 2. What exists (checked at 7fd49aabd)
+## 2. What exists (checked at 7fd49aabd; section 15's additions at 1a8e13ae6)
 
 **The main window's look** (SH18 and SH18b, shell 4.14).
 [`main_window.h`](../../inc/cvc/ariadne/main_window.h): `show` is `scene`, `image`, `video`,
@@ -142,36 +148,63 @@ themes' package fetching (7.2).
 (`<SDL3/SDL.h>` in `SdlWindow.h`, `ImGuiBackend.cpp`), which has `SDL_GetSystemTheme()` and the
 event `SDL_EVENT_SYSTEM_THEME_CHANGED`.
 
+**Reading a document without running it.** `read_app_info`
+([`loader.h`](../../inc/cvc/ariadne/loader.h) 87, `loader.cpp` 8006) parses a document and reads
+its `meta:`, and nothing more: no program runs, and nothing it imports or loads is read. `app-info`
+(spec §11.7, *Applications*) and the shell's lists of documents use it. `meta:` is a closed map
+(`name`, `author`, `description`, `version`, `icons`, `schema`, `min_libcvc`, `test_only`) with no
+licence. Stock documents ship as data under `share/libcvc/ariadne/` and are found by `cvc://` (spec
+§4.4): the components (`cvc://components/shell.ari`), the test stubs (`cvc://testing/stubs.ari`)
+and the stock worlds (`cvc://worlds/default.ari`), each an `install(DIRECTORY ...)` in
+[`src/cvc/CMakeLists.txt`](../../src/cvc/CMakeLists.txt) (2307-2329). YAML anchors and aliases are
+allowed, each alias a copy of its anchor's node (spec §2.1).
+
 **What does not exist.** No user choice of colours, style or fonts on any backend; no colour roles;
-no theme format; no Appearance section; no light or dark switch; no contrast check anywhere.
+no theme block in the format; no Appearance section; no light or dark switch; no contrast check
+anywhere.
 
 ## 3. What a theme is
 
-### 3.1 A package of data
+### 3.1 An Ariadne document, read and never run
 
-A theme is a JSON file, format `cvc-ui-theme/1` (appendix A): `theme.json` in a directory with the
-pictures, videos and fonts it names, or a lone `<id>.theme.json` with none. It is JSON as world
-themes (`world_theme_from_json`), model assets (`cvc-model-asset/1`) and saved settings
-(`cvc-saved-settings/1`) are, and a JSON schema beside `ari.v1.schema.json` describes it. It holds:
+A theme is an Ariadne document (section 15): a `.ari` file with a `meta:` block and a `theme:`
+block, and no other (Q15). It is a lone `<id>.ari`, or a directory `<id>/` holding `theme.ari` and
+the pictures, videos and fonts it names. Its id is that file's stem or that directory's name
+(`[a-z0-9_-]`, at most 64 characters).
 
-- `id` (`[a-z0-9_-]`, at most 64 characters), `name`, `description`, `author`, `license`, and
-  `credits` for its media;
-- `variants`: `dark`, `light` or both, each a set of colour roles (3.2) with an optional
-  `main_window` look (3.7), `terminal` colours (3.8) and `canvas` defaults (3.9);
-- `metrics` (3.4) and `fonts` (3.5), shared by the variants unless a variant gives its own;
-- `default_variant`, the one shown when the user asks for neither (3.6);
-- optionally `imgui`, a table of exact `ImGuiCol_` colours that win over the roles' mapping for an
-  author who wants ImGui exactly so (5.2).
+- **`meta:`** (spec §8.1) is any document's: `name`, the name the Appearance section shows (the id
+  when there is none); `description`; `author`; `version`; `icons`, the thumbnail the section shows
+  (4.3); and `min_libcvc` and `schema`, the version gate (spec §3). `meta:` has no licence, so the
+  licence is the `theme:` block's.
+- **`theme:`** (Q18; appendix A) is checked by `$defs/theme` in
+  [`ari.v1.schema.json`](../../src/cvc/ariadne/schema/ari.v1.schema.json), so `ari validate` and an
+  editor that reads the schema check a theme as they check any document (guide §14). It holds:
+  - `variants`: `dark`, `light` or both, each a set of colour roles (3.2) with an optional
+    `main_window` look (3.7), `terminal` colours (3.8) and `canvas` defaults (3.9);
+  - `metrics` (3.4) and `fonts` (3.5), shared by the variants unless a variant gives its own;
+  - `default_variant`, the one shown when the user asks for neither (3.6);
+  - `base`, the id of a theme it builds on (Q17): the base's values lie under the document's;
+  - `license`, an SPDX id, and `credits` for its media;
+  - optionally `imgui`, a table of exact `ImGuiCol_` colours that win over the roles' mapping for
+    an author who wants ImGui exactly so (5.2).
 
-Nothing in it runs: no programs, no expressions (a value that starts with `(` is refused, unlike a
-document's `color:`), and no state keys. Its C++ name is `ui_theme`
-(`inc/cvc/ariadne/ui_theme.h`), so it is never confused with a world theme.
+The shell reads a theme as `app-info` reads a document's `meta:` (Q14, section 10): it parses the
+document, applies the version gate and the schema check, and takes the two blocks. Nothing in it
+runs: no programs, no expressions (a value that starts with `(`, or is tagged `!clew`, is refused,
+unlike a document's `color:`), and no state keys. Its C++ name is `ui_theme`
+(`inc/cvc/ariadne/ui_theme.h`), so it is never confused with a world theme, and its reader is
+`read_ui_theme`.
+
+Opened on its own, a theme document shows itself: `arigl slate.ari` and `ari run slate.ari` draw
+the appearance gallery (`cvc://components/appearance_gallery.ari`, every widget kind once) in it for
+that run, and save nothing (Q15, TH2). An author sees a theme as they write it this way, or draws
+any document in it with `--appearance slate.ari`.
 
 ### 3.2 Colour roles
 
 Colours are named by what they do. A role is a colour, `#rrggbb` or `#rrggbbaa`. A variant must
-give four roles, `background`, `surface`, `text` and `accent`, and may give the rest; 3.3 derives
-the ones it leaves out.
+give four roles, `background`, `surface`, `text` and `accent`, unless its base gives them (Q17),
+and may give the rest; 3.3 derives the ones it leaves out.
 
 | Role | What it colours |
 |---|---|
@@ -193,7 +226,7 @@ the ones it leaves out.
 | `scrim` | what dims the rest behind a modal window or a picture shown alone |
 | `c0` to `c7` | the chart's categorical slots (spec §10.2), when the theme restates them |
 
-The roles are a closed list in `cvc-ui-theme/1`. A role the reader does not know warns and is
+The roles are a closed list in `$defs/theme`. A role the reader does not know warns and is
 skipped, so a theme written for a later version still loads.
 
 ### 3.3 Derived roles
@@ -218,8 +251,9 @@ through everything built on it.
   role they vary (5.2), not roles of their own.
 - `c0` to `c7` default to the slots the chart already uses for the variant (`kDark` or `kLight`).
 
-The derivation's constants belong to `cvc-ui-theme/1`: changing them changes every theme that
-relied on them, so it would be a new format version. TH1's tests pin them.
+The derivation's constants belong to the `theme:` block's format: changing them would change every
+theme that relied on them, so they are fixed, and a later derivation would be chosen by a key of
+its own in the block. TH1's tests pin them.
 
 ### 3.4 Style metrics
 
@@ -301,36 +335,60 @@ A variant may carry `canvas`: `ink`, the colour a shape with neither `fill` nor 
 nothing). Left out, `ink` is `text` and `paper` is transparent. They are read once the canvas
 widget exists (CV2), and canvas shapes may also name any role (section 8).
 
-### 3.10 An example
+### 3.10 Examples
 
-```json
-{
-  "format": "cvc-ui-theme/1",
-  "id": "harbour",
-  "name": "Harbour",
-  "description": "Slate blues, with a generated coast at dusk behind the windows",
-  "author": "libcvc",
-  "license": "CC-BY-4.0",
-  "default_variant": "dark",
-  "metrics": { "window_rounding": 6, "control_rounding": 4, "control_border": 1,
-               "control_padding": [8, 5], "spacing": [8, 6] },
-  "fonts": { "ui": { "family": "DejaVu Sans", "size": 16 } },
-  "variants": {
-    "dark": {
-      "colors": { "background": "#0b0f18", "surface": "#141b26", "text": "#d8dee9",
-                  "accent": "#5aa9e6", "warning": "#e0b050" },
-      "main_window": { "show": "image", "image": { "src": "media/coast-dusk.jpg", "fit": "cover" },
-                       "color": "#0b0f18" },
-      "terminal": { "ansi": { "accent": "bright_blue" } }
-    },
-    "light": {
-      "colors": { "background": "#e9eef4", "surface": "#fbfcfd", "text": "#1d2733",
-                  "accent": "#1f6fb2" },
-      "main_window": { "show": "image", "image": { "src": "media/coast-noon.jpg", "fit": "cover" },
-                       "color": "#e9eef4" }
-    }
-  }
-}
+A theme with a picture behind the windows, `harbour/theme.ari` beside its `media/` directory.
+Colours are quoted: unquoted, YAML reads `#0b0f18` after a space as a comment.
+
+```yaml
+meta:
+  name: Harbour
+  description: Slate blues, with a generated coast at dusk behind the windows
+  author: libcvc
+  icons:
+    - { src: media/thumbnail.png, size: 160 }
+
+theme:
+  license: CC-BY-4.0
+  credits:
+    - { file: media/coast-dusk.jpg, author: libcvc, license: CC-BY-4.0,
+        source: rendered by arigl from a generated world }
+    - { file: media/coast-noon.jpg, author: libcvc, license: CC-BY-4.0,
+        source: rendered by arigl from a generated world }
+  default_variant: dark
+  metrics: { window_rounding: 6, control_rounding: 4, control_border: 1,
+             control_padding: [8, 5], spacing: [8, 6] }
+  fonts:
+    ui: { family: DejaVu Sans, size: 16 }
+  variants:
+    dark:
+      colors: { background: "#0b0f18", surface: "#141b26", text: "#d8dee9",
+                accent: "#5aa9e6", warning: "#e0b050" }
+      main_window:
+        show: image
+        image: { src: media/coast-dusk.jpg, fit: cover }
+        color: "#0b0f18"
+      terminal:
+        ansi: { accent: bright_blue }
+    light:
+      colors: { background: "#e9eef4", surface: "#fbfcfd", text: "#1d2733", accent: "#1f6fb2" }
+      main_window:
+        show: image
+        image: { src: media/coast-noon.jpg, fit: cover }
+        color: "#e9eef4"
+```
+
+A theme built on another gives only what differs. *Save as a theme...* writes the user's overrides
+this way (Q17), as `<config>/cvc/themes/my_slate.ari`:
+
+```yaml
+meta:
+  name: My slate
+theme:
+  base: slate
+  variants:
+    dark:
+      colors: { accent: "#e07a5f" }
 ```
 
 ## 4. The user's choice in the state tree
@@ -349,14 +407,17 @@ appearance:
 - **Only the outermost document's.** The look is the shell's; a mounted document's `appearance:`
   warns and is ignored (Q11).
 - **Literal.** A document without settings writes the fields in the block and leaves out `bind:`;
-  run alone, that is its look. The user's own choice still wins over it (Q12, section 11).
+  run alone, that is its look. The user's own choice still wins over it (Q12, section 11). Its
+  `theme` may name a theme document by URI as well as by id (Q16): a relative path resolves against
+  the document's directory and `cvc://` as for any document (spec §4.4), so an application can ship
+  its look beside it.
 - **Read when it changes.** The runtime resolves the look again only when the read lane's write
   generation moves under the bound subtree (`written(path)`, as `emit_heatmap` does, canvas 2), when
   the system's mode changes, or when the theme catalogue changes; not every frame.
 
 | Leaf | Values | Default |
 |---|---|---|
-| `theme` | an installed theme's id | `default` (today's look) |
+| `theme` | an installed theme's id; in a literal field, also a theme document's URI (Q16) | `default` (today's look) |
 | `mode` | `dark`, `light`, `system` | `dark` (Q2) |
 | `terminal` | `own` (the terminal's colours), `theme` | `own` (Q3) |
 | `scale` | the UI's size, 0.5 to 3 (Q1) | the host's own: 1, or `kTouchUiScale` on a touch device |
@@ -364,21 +425,22 @@ appearance:
 | `metrics.<name>` | an override of one metric | none |
 | `fonts.<role>.{family, size, weight, file}` | an override of one font | none |
 
-The overrides have the shape of a theme's variant, so *Save as a theme file...* (later) writes them
-straight out.
+The overrides have the shape of a theme's variant, so *Save as a theme...* (later) writes them out
+as a theme document whose `base:` is the theme they were made on (3.10, Q17).
 
-**Why the theme file is not copied into the state tree.** The settings hold what the user chose.
-The theme file is a resource that choice names, as `main_window.image.src` names a picture: the
-runtime reads it, keeps its parsed form on the Runtime keyed by its id and its file's stamp, and
-reads it again when either changes. Copying a whole theme into `shell.settings` would make SH16
-save a stale copy of every theme the user ever picked, and would hide a package's update. A
-document sees the resolved roles in the mirror (4.3).
+**Why the theme document is not copied into the state tree.** The settings hold what the user
+chose. The theme document is a resource that choice names, as `main_window.image.src` names a
+picture: the runtime reads it, keeps its parsed form on the Runtime keyed by its id and the stamps
+of its file and of its bases' files, and reads it again when any of them changes. Copying a whole
+theme into `shell.settings` would make SH16 save a stale copy of every theme the user ever picked,
+and would hide a package's update. A document sees the resolved roles in the mirror (4.3).
 
 ### 4.2 Resolving
 
 `resolve_ui_look(theme, variant, overrides, host facts)` is pure and returns a `UiLook`:
 
-1. the variant's roles, and the theme's metrics and fonts (a variant's own win);
+1. the variant's roles, and the theme's metrics and fonts (a variant's own win), over its base's,
+   key by key, deepest base first (Q17);
 2. the user's overrides;
 3. derivation (3.3) for every role still empty, so an `accent` override changes `selection`,
    `link`, `focus` and `title_active` too;
@@ -388,8 +450,9 @@ document sees the resolved roles in the mirror (4.3).
 
 A `UiLook` carries a revision. The Runtime calls `Backend::apply_ui_look(const UiLook &)` when the
 revision moves, before any window is drawn that frame; the base class does nothing. A theme that
-cannot be used (not installed, malformed, past its caps) resolves as `default`, and the mirror says
-why (`status: failed`, `error`): "Harbour is not installed: showing Default."
+cannot be used (not installed, malformed, past its caps, not a theme document, a base it cannot
+do without) resolves as `default`, and the mirror says why (`status: failed`, `error`): "Harbour
+is not installed: showing Default."
 
 ### 4.3 What it mirrors
 
@@ -397,9 +460,10 @@ Under `<prefix>.ariadne.appearance`, written by the runtime only when something 
 
 - `theme` (the id applied), `variant` (`dark` or `light`), `system` (`dark`, `light`, or `""` when
   the host cannot tell), `status` and `error`;
-- `themes.<i>.{id, name, description, variants, source, swatch.<role>, thumbnail}`: the installed
-  themes, for the Appearance section's list (`source` is `builtin`, `package`, `user` or `available`
-  for a package not yet installed, 7.2);
+- `themes.<i>.{id, uri, name, description, variants, base, source, swatch.<role>, thumbnail}`: the
+  installed themes, for the Appearance section's list (`name` and `description` from the
+  document's `meta:`, `thumbnail` its largest `meta.icons` entry; `source` is `builtin`, `package`,
+  `user` or `available` for a package not yet installed, 7.2);
 - `roles.<role>`: each resolved colour as `#rrggbb`, so the section, and a document that computes
   colours, can read them;
 - `honours.{colors, metrics, fonts, main_window}`: what this host does with them (5.1);
@@ -546,8 +610,10 @@ backend draws:
   appearance, listed by name from `ariadne.apps.<key>.grants`; *Reset all* puts back the theme's
   own values whoever changed them.
 - **Install a theme from a file...** A path field and *Install*, using the file dialog where the
-  backend has one (guide §10.8, `file-pick`). It checks the file (section 10) and copies it into
-  the user's themes folder (7.3).
+  backend has one (guide §10.8, `file-pick`). It checks the document (section 10) and copies it,
+  or its directory, into the user's themes folder (7.3). A theme document opened in the shell (its
+  *Open*, or `app-open`) is not mounted: the shell opens this section with *Install* offered for
+  it, and says why when the document is not a theme (Q15).
 
 The section and the *Main window* section stay separate: one is the UI's look, the other what lies
 behind it. `show: theme` is the one link between them.
@@ -556,10 +622,13 @@ behind it. `show: theme` is the one link between them.
 
 ### 7.1 Built in
 
-Shipped with libcvc as files under `src/cvc/ariadne/themes/`, installed beside the shell's
-components and found as `cvc://themes/<id>/theme.json`, as `cvc://components/shell.ari` is
-(spec §4.4); in a browser build they ship in the page's data as the components do. Their ids are
-reserved: an installed theme with one is refused.
+Shipped with libcvc as documents, `src/cvc/ariadne/themes/<id>.ari`, installed to
+`share/libcvc/ariadne/themes/` beside the components, the test stubs and the stock worlds (2), and
+found as `cvc://themes/<id>.ari` (spec §4.4); in a browser build they ship in the page's data as
+the components do. Their ids are reserved: an installed theme with one is refused. Only a built-in
+may say `native: true` (5.2). `default`'s values are also compiled into `ui_theme.cpp` as constant
+data, the look a host falls back to when no theme can be read at all (a damaged install, a build
+without yaml-cpp), and TH1's test checks that `default.ari` reads as exactly those values.
 
 | Id | Name | Variants | What it is |
 |---|---|---|---|
@@ -573,14 +642,15 @@ So *Dark* and *Light* are the mode of any of them, and *High contrast* is a them
 ### 7.2 Full looks, as packages
 
 A look with a background picture or video ships as a cvcpkg package, `ui-theme-<id>`, installed
-to `share/cvc-themes/<id>/` (its `theme.json`, its media and their credits), because media are
-too large for libcvc's repository. The shell fetches it through the data store as it fetches a
-world theme's model packages (`world_model_packages.h`): natively the whole package with the
-network on, in a browser its `-web` edition (a picture at 1920 px across, a shorter video at
-720 p). Each package's manifest is also built into libcvc's list of themes (its name, description,
-roles and a small thumbnail), so the Appearance section lists it as *available* before it is
-installed. Picking one applies its colours at once and its background when the package arrives,
-as a generated world shows what is installed while its packages are fetched.
+to `share/cvc-themes/<id>/` (its `theme.ari` and its media, whose credits are in its `theme:`
+block), because media are too large for libcvc's repository. The shell fetches it through the data
+store as it fetches a world theme's model packages (`world_model_packages.h`): natively the whole
+package with the network on, in a browser its `-web` edition (a picture at 1920 px across, a
+shorter video at 720 p). Each package's `theme.ari` and its thumbnail also ship with libcvc, under
+`cvc://themes/available/`, so the Appearance section lists the theme as *available* (its name,
+description, roles and thumbnail) before it is installed. Picking one applies its colours at once
+and its background when the package arrives, as a generated world shows what is installed while
+its packages are fetched.
 
 The first three have media that libcvc renders itself (Q7), so their licence is libcvc's own:
 
@@ -593,9 +663,11 @@ The first three have media that libcvc renders itself (Q7), so their licence is 
 
 Three ways (Q8):
 
-- **A file.** *Install a theme from a file...* (6) checks it (section 10) and copies the file, or
-  its directory, into `<config>/cvc/themes/<id>/`. A theme from a loose file carries no fonts
-  (Q5); its fonts are left out and the section says so.
+- **A file.** *Install a theme from a file...* (6) checks the document (section 10) and copies it
+  into `<config>/cvc/themes/`: a lone `<id>.ari`, or a directory `<id>/` with its `theme.ari` and
+  media. A theme from a loose file carries no fonts (Q5); its fonts are left out and the section
+  says so. A theme whose base is not installed installs, and the section names the base it lacks
+  (Q17).
 - **A package.** `cvcpkg install ui-theme-<id>`, or *Get* on the section; found under the prefix's
   `share/cvc-themes/`.
 - **An application** changes the look only through `shares:` (Q9, section 10): it writes
@@ -603,8 +675,9 @@ Three ways (Q8):
   is later.
 
 The catalogue is searched in order: `$CVC_THEME_PATH`, the user's themes folder, the installed
-packages, the built-ins. The same id found twice: the first wins, except a built-in's id, which no
-other may take.
+packages, the built-ins, then the available list. The same id found twice: the first wins, except
+a built-in's id, which no other may take. Each folder holds theme documents only: a `.ari` there
+that is not a theme (Q15) is skipped with a warning.
 
 ## 8. Documents: semantic colours
 
@@ -627,10 +700,12 @@ A colour written out (`#d04040`, `c3`, `[1, 0, 0]`) stays as written.
   from any scope waits for a use.
 
 **Whether a document may ask for a theme** (Q11). Only the outermost document's `appearance:`
-sets a look, and its literal fields are defaults that the user's settings win over (4.1, 11). A
-mounted document's block warns and is ignored; its windows are drawn in the user's theme and
-follow it through roles. Letting an application style its own windows, or ask to change the whole
-theme as SH18b's LOOK does, were weighed and left for later (Q11 (b), (c)).
+sets a look, and its literal fields are defaults that the user's settings win over (4.1, 11). Its
+`theme` may be a theme document it ships beside it, by URI (Q16). A mounted document's block warns
+and is ignored; its windows are drawn in the user's theme and follow it through roles. Letting an
+application style its own windows, or ask to change the whole theme as SH18b's LOOK does, were
+weighed and left for later (Q11 (b), (c)). A document that is not a theme and holds a `theme:`
+block anyway is loaded without it, with a warning (Q15).
 
 ## 9. Accessibility: contrast as tests
 
@@ -651,9 +726,9 @@ tests check every premade theme in every variant.
 **Per backend.** The check runs on what each backend draws, not only on the roles: ImGui's
 resolved style colours composited over `surface`, and FTXUI's after reduction to 256 and to 16
 colours (taking xterm's default values for the 16). A pair that drops under its threshold at a
-depth fails that theme's test at that depth. The goldens (TH3, TH4) are a gallery document with
-every widget kind once, drawn under each premade theme and variant: ImGui pictures, FTXUI text with
-its colours at truecolour, 256, 16 and mono, and tvision snapshots.
+depth fails that theme's test at that depth. The goldens (TH3, TH4) are the appearance gallery
+(3.1), a document with every widget kind once, drawn under each premade theme and variant: ImGui
+pictures, FTXUI text with its colours at truecolour, 256, 16 and mono, and tvision snapshots.
 
 **Today's look falls short in places**, worked out by hand from the constants and to be measured
 by TH1: ImGui's dark `FrameBg` (`0.16, 0.29, 0.48` at 54 % over `WindowBg` `0.06`) is about 1.4:1
@@ -675,22 +750,35 @@ later (13).
 
 ## 10. Security
 
-- **Data only** (3.1). The reader takes JSON within caps: a file of at most 256 KiB, at most 64
-  roles a variant, strings of at most 1 KiB, a depth of at most 6, every number clamped to its
-  range, every colour by `parse_color_text`. An unknown key warns; a value that starts with `(` is
-  refused. A fuzz harness, `fuzz_ui_theme`, sits beside `fuzz_canvas_list`
-  (`src/cvc/tests/fuzz/`).
-- **It reaches nothing but what it styles.** A theme is never loaded as a document. The reader
-  produces a `UiTheme` value; nothing reaches the state tree from it but the mirror the runtime
-  writes (its name, its swatches, its status). It holds no grant token, opens no connection of its
-  own and runs nothing.
-- **Media stay inside the theme.** A picture's or video's source is a path relative to the theme's
-  directory, normalised, and refused if it leaves the directory (`..`, an absolute path, a drive,
-  a link that points out). No `http(s)` source: a theme looks the same offline, and opening
-  Settings never makes a request a theme's author can see. The shell decodes the media with the
-  decoders that read the user's own main-window picture and video (SH18), under the same caps.
-  No application supplies media or fonts: through Q9's `shares:` one writes colours, metrics and
-  the mode only, and an out-of-process one's writes cross SH17's gate as any write does (SH17 4.5).
+- **Read, never run** (3.1, Q14). `read_ui_theme` reads a theme document as `read_app_info`
+  (`loader.cpp` 8006) reads a document's `meta:`: it parses the file, applies the version gate and
+  the schema check, and takes `meta:` and `theme:`. Nothing in the document runs, and nothing it
+  names is read but its base (Q17), and its media and fonts when they are drawn. Its caps: a file
+  of at most 256 KiB; at most 4096 YAML nodes, each alias counted as the copy it stands for (spec
+  §2.1), so a chain of aliases cannot grow it; at most 64 roles a variant; strings of at most
+  1 KiB; a depth of at most 6 under `theme:`; a chain of at most 4 bases, with no cycle; every
+  number clamped to its range; every colour by `parse_color_text`. An unknown key is the schema
+  check's warning. A value that starts with `(`, or is tagged `!clew` (spec §2.2), is refused, so a
+  theme holds no expression. A document with another top-level block is no theme (Q15). A fuzz
+  harness, `fuzz_ui_theme`, sits beside `fuzz_canvas_list` (`src/cvc/tests/fuzz/`) and feeds
+  documents through the parser and the reader.
+- **It reaches nothing but what it styles.** A theme document is never loaded as an application:
+  no Runtime of its own, no state tree, no mount, no grant. The reader produces a `UiTheme` value;
+  nothing reaches the state tree from it but the mirror the runtime writes (its name, its swatches,
+  its status). It opens no connection of its own: its base is an installed theme's id, and its
+  media are paths inside its directory. Opened on its own, it is the gallery's look for that run
+  (3.1), and the gallery is libcvc's document, not the theme's.
+- **Media stay inside the theme.** A picture's, video's or thumbnail's (`meta.icons`) source is a
+  path relative to the theme document's directory, normalised, and refused if it leaves the
+  directory (`..`, an absolute path, a drive, a link that points out). No `http(s)` source: a
+  theme looks the same offline, and opening Settings never makes a request a theme's author can
+  see. The shell decodes the media with the decoders that read the user's own main-window picture
+  and video (SH18), under the same caps. No application supplies media or fonts: through Q9's
+  `shares:` one writes colours, metrics and the mode only, and an out-of-process one's writes
+  cross SH17's gate as any write does (SH17 4.5).
+- **A theme named by URI** (Q16) is read as any theme, under the same caps. Only `file` and
+  `cvc://` URIs are taken: an `http(s)` one is refused, as `app-info` refuses one, so a document
+  cannot make the shell fetch a look.
 - **Fonts are the risky part.** A font file is parsed in the shell's process by stb_truetype or
   FreeType, and stb_truetype's own header says it is not for untrusted fonts. So fonts (Q5)
   load only from the bundle, an installed cvcpkg package (whose hash cvcpkg checks), or a file the
@@ -734,7 +822,8 @@ later (13).
 
 Each question had a recommendation, (a). Joe settled all thirteen as (a) on 2026-12-20 ("Take all
 recommended"), and the design above is written to them. The other options stay as the record
-of what was weighed.
+of what was weighed. Section 15 makes a theme an Ariadne document without changing any of these
+answers; its own questions, Q14 to Q18, are in 15.3, which Joe settled the same way on 2026-12-21.
 
 - **Q1. The UI's size.** (a) The user's alone: the Appearance section's slider on hosts that have
   one, the `scale` leaf saved with the rest; themes carry font sizes and metrics, not a scale, so a
@@ -809,50 +898,69 @@ Each phase is one PR from master. TH1 stands alone; TH2 needs TH1; TH3, TH4 and 
 not each other; TH5 needs TH2 (and shows more once TH3 and TH4 are in); TH7 needs TH3; TH8 needs
 TH5; TH9 needs TH5. Every phase runs its tests in two `cvc::app`s with different themes (both
 orders, on threads) where it adds state of its own. The spec's and schema's entries move in with
-the code that reads them, as canvas 8 explains. The phases follow the settled answers (section 12)
-and offer no choice among them; TH1 starts only when Joe says to.
+the code that reads them, as canvas 8 explains. The phases follow the settled answers (section 12,
+and 15.3 for Q14 to Q18) and offer no choice among them. TH1 starts only when Joe says to.
 
 **TH1, the theme model** (GL-free; no UI). `inc/cvc/ariadne/ui_theme.h`,
-`src/cvc/ariadne/ui_theme.cpp`: the reader within its caps; roles and their derivation in OKLab;
-`resolve_ui_look`; contrast; the terminal mappings (nearest of 256, `ansi` and its derivation,
-mono); the four built-in themes under `src/cvc/ariadne/themes/`, installed for `cvc://themes/`; the
-theme file's JSON schema. Tests, `ariadne_ui_theme_test.cpp`:
+`src/cvc/ariadne/ui_theme.cpp`: `read_ui_theme`, which reads a theme document within its caps
+(section 10); `base:` chains; roles and their derivation in OKLab; `resolve_ui_look`; contrast; the
+terminal mappings (nearest of 256, `ansi` and its derivation, mono); `default`'s compiled-in values
+(7.1); the four built-in themes as documents, `src/cvc/ariadne/themes/<id>.ari`, installed for
+`cvc://themes/`. The `theme:` block's schema, `$defs/theme` in `ari.v1.schema.json`, and its
+spec entry beside `appearance:` in §8.4; the loader's warning for a `theme:` block in a document
+that is not a theme (Q15). Tests, `ariadne_ui_theme_test.cpp`:
 
-1. Reading: each key of appendix A; an unknown role warns and is skipped; a value starting with `(`
-   is refused; each cap (a 257 KiB file, a 65th role, a 2 KiB string, a depth of 7) refused with
-   one warning; a built-in's id refused for any other theme.
-2. Derivation: a four-role theme gets every role; a table of pinned derived colours for two
-   inputs; an `accent` override re-derives `selection`, `link`, `focus` and `title_active`.
-3. Contrast: known ratios (black on white 21:1, `#767676` on white 4.54:1, `#777777` on white
+1. Reading: each key of appendix A; `meta.name`, and the id when it has none; the id from a lone
+   file's stem and from a directory's name; an unknown role warns (the schema check) and is
+   skipped; a value starting with `(`, or tagged `!clew`, is refused; each cap (a 257 KiB file,
+   4097 nodes reached through aliases, a 65th role, a 2 KiB string, a depth of 7) refused with one
+   warning; a built-in's id refused for any other theme; a document with an `init:` or a `root:`
+   is no theme (Q15), and a `meta.min_libcvc` past this build refuses it.
+2. Read, never run: `read_ui_theme` needs no Runtime, and reads nothing but the document (a
+   counting URI handler sees one read, two with a base); every built-in passes `ari validate`.
+3. Bases (Q17): a chain of 4 reads, a fifth is refused; a cycle is refused; a missing base warns,
+   and the theme resolves without it when it gives the four required roles, else as `default`;
+   the document's values win key by key; a theme built on `default` stays native.
+4. Derivation: a four-role theme gets every role; a table of pinned derived colours for two
+   inputs; an `accent` override re-derives `selection`, `link`, `focus` and `title_active`;
+   `default.ari` reads as `default`'s compiled-in values.
+5. Contrast: known ratios (black on white 21:1, `#767676` on white 4.54:1, `#777777` on white
    4.48:1).
-4. Section 9's table for every built-in, variant and depth (truecolour, 256, 16), with `default`'s
+6. Section 9's table for every built-in, variant and depth (truecolour, 256, 16), with `default`'s
    shortfalls recorded as exceptions for `default` alone (Q13), each with its measured ratio.
-5. Resolving: the variant, then the overrides, then derivation, then the floor; a `text` override
-   under 3:1 is dropped with a warning.
-6. Terminals: nearest-of-256 picks; `ansi` derivation; a pair that collapses at 16 colours falls
+7. Resolving: the base, then the variant, then the overrides, then derivation, then the floor; a
+   `text` override under 3:1 is dropped with a warning.
+8. Terminals: nearest-of-256 picks; `ansi` derivation; a pair that collapses at 16 colours falls
    back to the terminal's own colours and inverse.
-7. `fuzz_ui_theme` and its ctest smoke pass (`fuzz_ui_theme_smoke`, label `fuzz`), seeded with the
+9. `fuzz_ui_theme` and its ctest smoke pass (`fuzz_ui_theme_smoke`, label `fuzz`), seeded with the
    built-ins.
-8. Two apps resolving different themes on two threads.
+10. Two apps resolving different themes on two threads.
 
 **TH2, the look in the core.** The `appearance:` block in the loader (top level, the root only; a
 fragment's or a mounted document's warns), its schema `$defs/appearance` and the spec's §8.4
 entry; resolution on write generations; the mirror; `Backend::apply_ui_look` and
 `ui_look_support`; the catalogue (4.3, 7.3) and its fallback; `AppRuntime::set_system_appearance`;
-`--appearance default` in `ari` and `arigl`. Tests, `ariadne_appearance_test.cpp`, on a recording
-backend:
+a literal `theme` by URI (Q16); `--appearance` in `ari` and `arigl`, taking `default`, any
+installed id or a theme document's path; the appearance gallery,
+`src/cvc/ariadne/components/appearance_gallery.ari`, and a theme document opened on its own drawing
+it (Q15). Tests, `ariadne_appearance_test.cpp`, on a recording backend:
 
 1. A literal block resolves; bound leaves win over literal fields; a mounted document's block warns
-   and changes nothing.
+   and changes nothing; a literal `theme: ./look.ari` applies when the user has chosen no theme and
+   not when they have, and an `http(s)` URI there is refused (Q16).
 2. `apply_ui_look` is called once a change, not once a frame (a counter); a write under the bound
    subtree resolves again at the next frame, and a write elsewhere does not.
 3. `mode: system` follows `set_system_appearance`; `""` takes the theme's `default_variant`.
 4. A theme that is not installed resolves as `default`, with `status: failed` and an `error`
    naming it; installing it (the catalogue refreshed) brings it back.
-5. The mirror's leaves; the catalogue lists the built-ins and a theme in a temporary user folder.
-6. `--appearance default` ignores saved overrides for the run and saves nothing.
-7. Two apps with different themes.
-8. The schema test (the spec's entry against `$defs`).
+5. The mirror's leaves; the catalogue lists the built-ins, a lone `<id>.ari` and a `<id>/theme.ari`
+   in a temporary user folder, and skips a document there that is not a theme, with a warning.
+6. `--appearance default` ignores saved overrides for the run and saves nothing;
+   `--appearance path/to/theme.ari` draws any document in that theme, and saves nothing.
+7. Opening a theme document on its own runs the gallery in it, mounts nothing of the theme's, and
+   saves nothing.
+8. Two apps with different themes.
+9. The schema test (the spec's entry against `$defs`).
 
 **TH3, ImGui and the browser.** `ui_theme_imgui.cpp` (5.2), `ImGuiOverlay::setBaseStyle`, the
 `scale` leaf, the fixed colours onto roles, the chart's slots from the look, SDL3's system theme;
@@ -861,7 +969,8 @@ in `arigl-web` the page's variables, `color-scheme` and `matchMedia`. Tests:
 existing `cvcgl_ari_golden` passes unchanged; pixels sampled in a button, a field and a window's
 body match their roles under `slate`; applying a look five times at 2× scale gives the sizes of
 applying it once; touch mode keeps `TouchExtraPadding`; every `ImGuiCol_` has a row. The golden
-`src/cvcGL/test/golden/appearance_gallery.ari` with a picture for each built-in and variant. In the
+`src/cvcGL/test/golden/appearance_gallery.ari`, which mounts the gallery component (TH2), with a
+picture for each built-in and variant. In the
 `arigl-web` lane, `src/arigl/web/test/arigl_web_appearance.mjs` (headless Chrome): the page's
 variables follow the look, and an emulated `prefers-color-scheme` (CDP's
 `Emulation.setEmulatedMedia`) switches the variant under `mode: system`; the new paths join the
@@ -883,8 +992,10 @@ the look changes at the next frame; *Reset* deletes one override and *Reset all*
 *Revert*; an application holding `access.settings` writes `appearance_colors.accent` and the look
 follows, and one without it cannot; the floor holds against that application; SH16's round trip
 (pick, quit, start in a temporary settings folder: the same look); a saved theme that is no longer
-installed shows the section's notice; installing a good file lists it, one whose media leave its
-directory is refused, and one with fonts installs without them.
+installed shows the section's notice; installing a good theme document lists it, one whose media
+leave its directory is refused, one with fonts installs without them, one whose base is not
+installed installs and names the base, and a document that is not a theme is refused with the
+reason (Q15); opening a theme document in the shell offers it for installing and mounts nothing.
 
 **TH6, documents.** Role names in every colour of section 8 (`color_value.h`, the loader's colour
 checks, the chart's `style`, caches keyed by the look's revision), the spec's §10.2 `color:` entry
@@ -917,9 +1028,9 @@ share the look; a document's literal `appearance:` fills only what the user neve
 
 **Later, each when asked for.** Following the system's high-contrast and reduced-motion settings
 natively; an application's own windows in a theme (Q11 (b)); `request.appearance` (Q9 (b),
-Q11 (c)); `contributes: themes:`; *Save as a theme file...*; a theme editor as an example document
-using `shares:`; the native window's title bar following the variant (Windows' dark title bar
-attribute).
+Q11 (c)); `contributes: themes:`; *Save as a theme...*, a theme document whose `base:` is the
+chosen theme (3.10, Q17); a theme editor as an example document using `shares:`; the native
+window's title bar following the variant (Windows' dark title bar attribute).
 
 ## 14. Not in scope
 
@@ -928,16 +1039,101 @@ attribute).
 - Changing a real terminal's palette or font.
 - Icon sets, cursors and sounds.
 - Styling one subtree differently from the rest (Q11 (b) is the first step toward it).
+- Running a theme (Q14 (b)): a look that changes by itself is an application writing through
+  `shares:` (Q9).
 
-## Appendix A. `cvc-ui-theme/1` (draft)
+## 15. Amendment, 2026-12-20: themes are Ariadne documents
+
+Joe, 2026-12-20, on the design as settled: "everything looks good except themes should be
+expressed by ariadne documents"
+
+### 15.1 What changes
+
+The JSON format `cvc-ui-theme/1` (never built) is gone. A theme is a `.ari` document: its `meta:`
+says what any document's says, and a new top-level block, `theme:`, holds what the JSON held. The
+sections above are rewritten to it in place: 1 (the house rules); 2 (what exists for reading a
+document without running it); 3.1, 3.2, 3.3 and 3.10; 4.1 to 4.3; 6; 7; 8; 9 (the gallery); 10;
+12's introduction; 13; 14; and appendix A. Everything else stands as Joe settled it: the roles and
+their derivation, the backends, the Appearance section, the main window's `show: theme`, the
+premade themes, contrast, persistence, and Q1 to Q13's answers. The files of Q5 and Q8 are now
+theme documents.
+
+### 15.2 What the documents bring
+
+- **One language and one schema.** A theme is written, checked and read as any document is: YAML,
+  `ari validate`, the schema's `$defs/theme`, an editor that reads the schema. There is no second
+  format beside `ari.v1.schema.json`, and TH1 adds no JSON reader.
+- **The document's own provenance.** `meta:` gives the name, description, author, version and the
+  version gate; its `icons` are the theme's thumbnail, and `app-info` describes a theme document
+  as it describes any other, with no new code.
+- **Found as documents are.** Built-ins are `cvc://themes/<id>.ari`, beside `cvc://components/`,
+  `cvc://testing/` and `cvc://worlds/`; a document names a theme it ships by URI (Q16).
+- **Built on one another.** `base:` lets a theme give only what differs from another, and lets
+  *Save as a theme...* write the user's overrides as a small document (Q17).
+- **Seen as it is written.** Opened on its own, a theme document draws the appearance gallery in
+  itself (Q15); `--appearance` draws any document in it.
+
+What it does not bring is a theme that runs. A theme document is read as `app-info` reads one and
+never run (Q14): the security of section 10 is the JSON format's, with YAML's own hazard (aliases
+that multiply) capped.
+
+### 15.3 Questions, settled
+
+Each question had a recommendation, (a). Joe settled all five as (a) on 2026-12-21 ("Take all
+recommended"), and the sections above are written to them. The other options stay as the record
+of what was weighed.
+
+- **Q14. How a theme document is read.** (a) Read, never run: parsed as `read_app_info` parses a
+  document, then the version gate and the schema check, then `meta:` and `theme:` as literal
+  values; nothing in it runs, and nothing it names is read but its base, its media and its fonts.
+  (b) Run as an application whose program writes the look, so a theme could change by itself (by
+  the time of day, by what is open): a running program and its grants for every theme, and a look
+  its author keeps changing. A theme application writing through `shares:` (Q9) already does that,
+  under the user's grant.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
+- **Q15. What else a theme document holds.** (a) Nothing: `meta:` and `theme:` only. A document
+  with any other top-level block is no theme (the catalogue skips it with a warning, *Install*
+  refuses it, the loader ignores a `theme:` block in it with a warning). Opened on its own, a host
+  draws the appearance gallery in it for that run and saves nothing; opened in the shell, it is
+  offered for installing and not mounted. (b) A whole document: its other blocks are skipped when
+  it is applied and run when it is opened, so a theme can carry its own specimen page; the themes
+  folders then hold programs that run when a theme is opened. (c) Any application's document may
+  carry a `theme:` block, listed as a theme while the application is installed: section 13's
+  `contributes: themes:`, now rather than later.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
+- **Q16. A document's default look by URI.** (a) An outermost document's literal
+  `appearance: theme:` may name a theme document by URI (relative to the document, or `cvc://`;
+  never `http(s)`), so an application ships its look beside it; it applies only where the user has
+  chosen no theme (Q11, Q12), and the user's saved leaf stays an installed id. (b) Ids only: an
+  application's look must be installed before a document can name it.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
+- **Q17. Building on another theme.** (a) `base:`, an installed theme's id: the base's values lie
+  under the document's, key by key, and derivation runs on the result; chains of up to 4; a cycle
+  refused; a missing base warns, and the theme resolves without it if it gives the four required
+  roles, else as `default` with the section's notice. *Save as a theme...* writes the user's
+  overrides as a document on the theme they chose. (b) None: each theme stands alone; derivation
+  (3.3) already keeps a small theme short. (c) `import:` of the base document: `import:` brings
+  units and functions (spec §8.2), and would take on data for every document.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
+- **Q18. The block's name.** (a) `theme:`, the word the Appearance section shows. A world's
+  `theme:` is a key of a generated world's node inside `scene:` (2), never a top-level block, and
+  the C++ keeps `ui_theme`. (b) `ui_theme:`, never confused with a world theme in a search, at the
+  cost of a word the user never sees.
+  **Settled: (a), Joe 2026-12-21: 'Take all recommended'.**
+
+## Appendix A. The `theme:` block (draft)
+
+A theme document is `meta:` (spec §8.1) and `theme:`. Its id is its file's stem, or its
+directory's name for `<id>/theme.ari`: `[a-z0-9_-]`, 1 to 64 characters, a built-in's reserved.
+From `meta:`, the theme takes `name` (the id when it has none), `description`, `author`,
+`version`, `icons` (the thumbnail, a path inside the theme), `min_libcvc` and `schema`. The
+`theme:` block's keys:
 
 | Key | Value | Notes |
 |---|---|---|
-| `format` | `"cvc-ui-theme/1"` | required |
-| `id` | `[a-z0-9_-]`, 1 to 64 | required; a built-in's id is reserved |
-| `name`, `description` | text, at most 1 KiB | `name` required |
-| `author`, `license` | text | `license` an SPDX id |
-| `credits` | a list of `{file, author, license, source}` | one for each media file |
+| `base` | an installed theme's id | Q17; a chain of at most 4 |
+| `license` | an SPDX id | |
+| `credits` | a list of `{file, author, license, source}` | one for each picture and video |
 | `native` | `true` | built-ins only: ImGui's and tvision's own looks (5.2, 5.5) |
 | `default_variant` | `dark` or `light` | the first variant given, if left out |
 | `metrics` | a map of 3.4's metrics | clamped |

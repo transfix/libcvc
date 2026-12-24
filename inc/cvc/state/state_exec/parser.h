@@ -3,9 +3,11 @@
  * @brief S-expression parser for the state_exec DSL.
  *
  * Converts source text into a tree of value_t nodes. Supports atoms (integers, floats, strings,
- * byte strings, symbols), lists, quote ('x), state references (@path reads as (ref "path")) and
- * line comments. Reports parse errors with line/column information. The syntax is specified in
- * docs/STATE_EXEC_GRAMMAR.md, which also lists where this parser still differs from it.
+ * byte strings, symbols), lists, quote ('x), state references (@path reads as (ref "path"),
+ * @a.{i} as (ref "a" i)), indexing (x[i, j] reads as (at x i j)), groups ({f x} reads as (f x)),
+ * ~x (reads as (~ x)) and line comments. Reports parse errors with line/column information. The
+ * syntax is specified in docs/STATE_EXEC_GRAMMAR.md, which also lists where this parser still
+ * differs from it.
  *
  * The same data can also be written as clew (docs/CLEW.md), with lines and
  * indentation in place of most parentheses; clew_reader reads it, and
@@ -190,12 +192,18 @@ public:
   std::vector<list_span> take_spans() { return std::move(_spans); }
 
 private:
-  /// An open list (`(` read, `)` not yet), or a prefix waiting for its datum: a quote (`'`) or a
-  /// state reference (`@` before a string, a list, a quote or another `@`).
+  /// An open list (`(` read, `)` not yet), or a prefix waiting for its datum: a quote (`'`), a
+  /// state reference (`@` before a string, a list, a quote or another `@`) or a `~`. Or an open
+  /// `[` (index), `{` (brace) or @path whose `{` segment is being read (path).
   struct frame {
-    enum kind_t : std::uint8_t { list, quote, ref };
+    enum kind_t : std::uint8_t { list, quote, ref, tilde, index, brace, path };
     kind_t kind = list;
-    std::vector<value_t> elements; // a list's elements so far
+    // A list's elements so far. An index: what it indexes and its parts read, then the items of
+    // the part being read (from part_begin). A brace: its items. A path: its segments.
+    std::vector<value_t> elements;
+    std::uint32_t part_begin = 0;
+    // Coverage only: where the part being read starts (its first item).
+    std::uint32_t part_line = 0, part_column = 0, part_offset = 0;
   };
 
   std::string_view _input;
@@ -213,6 +221,9 @@ private:
   // each open frame started, beside _frames, and the spans of the lists closed so far.
   std::vector<list_span> _open_at;
   std::vector<list_span> _spans;
+  // Coverage only: where the datum read last starts (its `(`, prefix or first character), for
+  // the (at ...) that a `[` after it makes and a part it starts.
+  list_span _datum_at;
   // Trivia only (parse_options::trivia): what was skipped inside a list that is still open (its
   // index in the trivia and the depth of that list's frame), placed when the list closes; how
   // many top-level data read() has returned; and whether a clew_reader owns this parser, which
@@ -242,9 +253,19 @@ private:
   template <bool Coverage> read_status read_loop(value_t &out, std::size_t &budget);
   template <bool Coverage> void open_frame(frame::kind_t kind);
   void record_span(const value_t &list);
-  // `@` at a datum's start: a prefix frame before `"`, `(`, `'` or `@`; at once (ref "text")
-  // before a token; an error before anything else.
+  // `@` at a datum's start: a prefix frame before `"`, `(`, `'` or `@`; a path frame before a
+  // `{` or a token that a `.{` ends; at once (ref "text") before any other token; an error before
+  // anything else.
   template <bool Coverage> bool read_state_ref(value_t &datum);
+  // Open a `{`, a segment of the path frame on top.
+  template <bool Coverage> void open_segment();
+  // The `}` of a path's segment closed: another segment after a `.` (false: its `{` opened), or
+  // the path is (ref seg ...) in `datum` (true).
+  template <bool Coverage> bool continue_path(value_t &datum);
+  // End the part being read in the [ ] or { } on top: one item is that item, several a call.
+  template <bool Coverage> void end_part(const char *what);
+  // `[` right after `base`: open an index frame on it.
+  template <bool Coverage> void open_index(value_t base);
 
   value_t parse_atom();
   value_t parse_string();
@@ -357,13 +378,19 @@ private:
 };
 
 namespace detail {
-/// The DSL's number tokens: the whole of `token` as an int64 (std::from_chars), else as a double
-/// (strtod, for a token that may be one), else nothing. The parser reads number literals with it,
-/// and state-incr reads a node's text with it, so both agree on what a number is.
+/// Decimal number text: the whole of `token` as an int64 (std::from_chars), else as a double
+/// (strtod, for a token that may be one), else nothing. state-incr reads a node's text with it;
+/// the parser reads number literals with read_token, which adds 0x, 0o and 0b integers to it.
 std::optional<value_t> read_number_text(std::string_view token);
+/// How the parser reads a token (symbol characters only, not a boolean or nil): as a number,
+/// which it puts in `*number`; as a symbol; or not at all, a parse error whose message it puts in
+/// `*why`. 0x, 0o and 0b integers are 64-bit patterns (0xFFFFFFFFFFFFFFFF is -1); a decimal
+/// integer with a leading zero (017) is refused. Either pointer may be null.
+enum class token_reading { symbol, number, refused };
+token_reading read_token(std::string_view token, value_t *number, std::string *why);
 /// Whether the reader takes `c` as part of a token (a symbol or number) after its first character:
-/// an ASCII letter or digit, one of `_-+*/%<>=!?.&@#$^~:`, or any byte of 0x80 and up. The printer
-/// (printer.h) asks it whether a symbol's name reads back as that symbol.
+/// an ASCII letter or digit, one of `_-+*/%<>=!?.&|@#$^~:`, or any byte of 0x80 and up. The
+/// printer (printer.h) asks it whether a symbol's name reads back as that symbol.
 bool token_char(char c);
 } // namespace detail
 

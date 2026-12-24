@@ -10,8 +10,12 @@ add_executable(thread_class_test thread_class_test.cpp)
 add_executable(text_test text_test.cpp)
 add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
+# UI themes, the model (docs/roadmap/ARIADNE_THEMES.md, TH1).
+add_executable(ariadne_ui_theme_test ariadne_ui_theme_test.cpp)
 # ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
 add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
+# ari fmt (fmt.h, docs/CLEW.md): a document's programs written again, or converted to or from clew.
+add_executable(ariadne_fmt_test ariadne_fmt_test.cpp)
 add_executable(ariadne_doc_fetch_test ariadne_doc_fetch_test.cpp)
 add_executable(ariadne_scene_tf_test ariadne_scene_tf_test.cpp)
 add_executable(ariadne_runtime_test ariadne_runtime_test.cpp)
@@ -37,6 +41,16 @@ add_executable(ariadne_grants_test ariadne_grants_test.cpp)
 add_executable(ariadne_contributes_test ariadne_contributes_test.cpp)
 add_executable(ariadne_chart_test ariadne_chart_test.cpp)
 add_executable(ariadne_heatmap_test ariadne_heatmap_test.cpp)
+# The canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1), with its raster goldens:
+# built without FMA contraction, as the library's canvas sources are.
+add_executable(ariadne_canvas_geometry_test ariadne_canvas_geometry_test.cpp)
+if(NOT MSVC)
+  set_source_files_properties(ariadne_canvas_geometry_test.cpp
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+# canvas_bench (plain main()): the canvas builder's work and time a frame (ARIADNE_CANVAS.md 13.4,
+# CV1b): times printed, never asserted.
+add_executable(canvas_bench canvas_bench.cpp)
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
 add_executable(ariadne_term_graphics_test ariadne_term_graphics_test.cpp)
 add_executable(ariadne_media_test ariadne_media_test.cpp)
@@ -120,6 +134,8 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_move_test ariadne_sandbox_move_test.cpp)
   # SH17e: the OS sandbox, and the probes that show what a confined process is refused (4.7).
   add_executable(ariadne_sandbox_confine_test ariadne_sandbox_confine_test.cpp)
+  # SH17d-8: SH1's check of the shipped examples, each in a process of its own.
+  add_executable(ariadne_sandbox_examples_test ariadne_sandbox_examples_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -566,7 +582,9 @@ set(TEST_TARGETS
   text_test
   ariadne_loader_test
   ariadne_schema_test
+  ariadne_ui_theme_test
   ariadne_doc_coverage_test
+  ariadne_fmt_test
   ariadne_doc_fetch_test
   ariadne_scene_tf_test
   ariadne_runtime_test
@@ -581,6 +599,8 @@ set(TEST_TARGETS
   ariadne_contributes_test
   ariadne_chart_test
   ariadne_heatmap_test
+  ariadne_canvas_geometry_test
+  canvas_bench
   ariadne_settings_test
   ariadne_term_graphics_test
   ariadne_media_test
@@ -923,7 +943,7 @@ if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
        state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test
        ariadne_sandbox_readers_test ariadne_sandbox_players_test ariadne_sandbox_move_test
-       ariadne_sandbox_confine_test)
+       ariadne_sandbox_confine_test ariadne_sandbox_examples_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1038,6 +1058,13 @@ target_link_libraries(ariadne_doc_coverage_test
     GTest::gtest_main
 )
 
+target_link_libraries(ariadne_fmt_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(ariadne_loader_test
   PRIVATE
     cvc
@@ -1061,6 +1088,15 @@ if(TARGET nlohmann_json::nlohmann_json)
   target_link_libraries(ariadne_schema_test PRIVATE nlohmann_json::nlohmann_json)
   target_compile_definitions(ariadne_schema_test PRIVATE CVC_SCHEMA_TEST_HAVE_JSON)
 endif()
+# The UI theme tests read the built-in themes from the source tree (cvc://themes/).
+target_link_libraries(ariadne_ui_theme_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_definitions(ariadne_ui_theme_test
+  PRIVATE CVC_UI_THEME_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 target_link_libraries(ariadne_doc_fetch_test
   PRIVATE
@@ -1158,6 +1194,17 @@ target_link_libraries(ariadne_heatmap_test
     GTest::gtest
     GTest::gtest_main
 )
+
+target_link_libraries(ariadne_canvas_geometry_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(canvas_bench PRIVATE cvc)
+# It reads and (with CVC_UPDATE_GOLDEN=1) writes its goldens in src/cvc/tests/data/canvas-goldens.
+target_compile_definitions(ariadne_canvas_geometry_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
 target_link_libraries(ariadne_settings_test
   PRIVATE
@@ -1354,6 +1401,9 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_move_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_move_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_move_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_examples_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_examples_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_examples_test ari-sandbox ari-sandbox-test)
   target_link_libraries(state_transport_pipe_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
   target_link_libraries(ariadne_sandbox_buffers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
@@ -3801,7 +3851,9 @@ cvc_discover_tests(thread_class_test)
 cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
+cvc_discover_tests(ariadne_ui_theme_test)
 cvc_discover_tests(ariadne_doc_coverage_test)
+cvc_discover_tests(ariadne_fmt_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
 cvc_discover_tests(ariadne_scene_tf_test)
 cvc_discover_tests(ariadne_runtime_test)
@@ -3818,6 +3870,7 @@ cvc_discover_tests(ariadne_grants_test)
 cvc_discover_tests(ariadne_contributes_test)
 cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
+cvc_discover_tests(ariadne_canvas_geometry_test)
 cvc_discover_tests(ariadne_settings_test)
 cvc_discover_tests(ariadne_term_graphics_test)
 cvc_discover_tests(ariadne_media_test)
@@ -3882,6 +3935,7 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(ariadne_sandbox_replica_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_programs_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_move_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_examples_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(state_transport_pipe_test)
   cvc_discover_tests(ariadne_sandbox_buffers_test)
   cvc_discover_tests(ariadne_sandbox_readers_test PROPERTIES TIMEOUT 600)
@@ -4468,6 +4522,10 @@ if(TARGET state_exec_bench)
   add_test(NAME state_exec_bench_smoke COMMAND state_exec_bench --smoke)
   set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS state_exec_bench)
 endif()
+# canvas_bench (plain main()): --smoke runs each case for 2 frames at a tenth of its size and fails
+# on a build that did not do what its case expects (ARIADNE_CANVAS.md 13.4, CV1b).
+add_test(NAME canvas_bench_smoke COMMAND canvas_bench --smoke)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS canvas_bench)
 # relay_world_bench: --smoke runs one small scenario (20 kinematic vehicles, 2 people, 1 s) and
 # fails on implausible numbers, so the bench can't rot between real runs; 77 without yaml-cpp.
 if(TARGET relay_world_bench)
