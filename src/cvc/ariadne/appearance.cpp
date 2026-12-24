@@ -193,7 +193,7 @@ bool is_ui_theme_document_text(const std::string &yaml) {
       return false;
     for (const auto &kv : doc) {
       const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
-      if (k != "meta" && k != "theme" && k.rfind("x-", 0) != 0)
+      if (k != "meta" && k != "theme" && k != "dsl" && k.rfind("x-", 0) != 0)
         return false;
     }
     return true;

@@ -567,6 +567,15 @@ TEST(Appearance, AThemeDocumentOnItsOwnRunsTheGallery) {
   copied.frame();
   EXPECT_EQ(copied.be.last.theme, "default");
   EXPECT_EQ(copied.mirror("status"), "failed");
+  // A dsl: line is no block (`ari fmt --to clew` writes one): still a theme document.
+  const fs::path clew = write_doc(dir, "harbour_clew.ari",
+                                  "dsl: clew\n" + theme_doc("Harbour", "#2f8fbf", "#1f6f9f"));
+  LookRun converted(clew, dir / "themes");
+  EXPECT_TRUE(converted.warns.empty()) << joined(converted.warns);
+  converted.frame();
+  EXPECT_EQ(converted.be.last.theme, "harbour_clew");
+  EXPECT_EQ(converted.role(UiRole::accent), "#2f8fbf");
+  EXPECT_EQ(converted.be.windows, (std::vector<std::string>{"Appearance"})) << "the gallery";
   // A document that only looks like one (it has more than meta: and theme:) is run as itself.
   const fs::path doc =
       write_doc(dir, "mood.ari",

@@ -59,8 +59,9 @@ std::vector<std::string> appearance_leaf_names();
 // separator or a leading '.', or it ends in .ari (Q16).
 bool is_ui_theme_uri(std::string_view theme);
 
-// Whether `yaml` is a theme document by its top-level keys: theme:, and nothing beside it but meta:
-// and x- keys (Q15). The rest is not checked here: read_ui_theme does that. False without yaml-cpp.
+// Whether `yaml` is a theme document by its top-level keys: theme:, and nothing beside it but
+// meta:, x- keys and dsl:, which is no block (Q15). The rest is not checked here: read_ui_theme
+// does that. False without yaml-cpp.
 bool is_ui_theme_document_text(const std::string &yaml);
 
 // ---- the catalogue (sections 4.3 and 7.3) -------------------------------------------------------
