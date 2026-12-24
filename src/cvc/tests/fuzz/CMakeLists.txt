@@ -3,8 +3,8 @@
 # (FFmpeg, where it is found), the image decoders, the glTF and mesh readers, the volume readers,
 # the YAML parser with the .ari loader, and the archive reader; then what the shell parses from a
 # sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate, and the
-# buffers it sends); a canvas's display list (ARIADNE_CANVAS.md section 7); and a UI theme document
-# (ARIADNE_THEMES.md 10).
+# buffers it sends); a canvas's display list (ARIADNE_CANVAS.md section 7); a UI theme document
+# (ARIADNE_THEMES.md 10); and a rich text's layout (ARIADNE_CANVAS.md 13.3).
 #
 # Without libFuzzer each harness links the standalone driver (fuzz_driver.cpp) and ctest runs a
 # short smoke pass of it, fuzz_<name>_smoke (label `fuzz`): its own seeds, then
@@ -108,7 +108,7 @@ target_compile_definitions(
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(${CVC_FUZZERS})
 
-# 9. A rich text's layout (docs/roadmap/ARIADNE_CANVAS.md 13.3, CV9): the runs a stranger's
+# 11. A rich text's layout (docs/roadmap/ARIADNE_CANVAS.md 13.3, CV9): the runs a stranger's
 # document or feed hands a `text:`, laid out by grapheme cluster at random widths, with its
 # malformed UTF-8, its caps and max_lines. Its layout runs on no deep stack, so it is after the
 # list above.
