@@ -1,14 +1,20 @@
 // The printer (printer.h): code written as DSL text that reads back as the same values, as
 // s-expressions or as clew. Every list is laid out the same way in both spellings: on one line
 // when it fits, else its head and header arguments on the line and the rest below. Clew drops the
-// parentheses of a list written as a line (docs/CLEW.md's rules 2-5) and writes `(<- t v)` infix.
+// parentheses of a list written as a line (docs/CLEW.md's rules 2-5), writes `(<- t v)` infix,
+// and writes a call of a binary operator on two values infix where rule 7 reads it back: a whole
+// line, a `<-` value, a head's only argument, an index or a path's segment, and as `{a + b}` among
+// several arguments. Inside parentheses every call stays prefix.
 //
 // An atom, and a list that must keep its parentheses, is written by flat_writer, which is
 // iterative: depth alone can't overflow the stack. The layout recurses once per block level, up
 // to kMaxBlockDepth, and writes anything deeper on one line.
 
+#include "infix.h"
+
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/coverage.h> // text_remap, coverage_registry
 #include <cvc/state/state_exec/exceptions.h>
@@ -52,22 +58,22 @@ bool is_symbol(const value_t &v, std::string_view name) {
 bool is_assign_symbol(const value_t &v) { return is_symbol(v, "<-") || is_symbol(v, "<<-"); }
 
 // Whether `name` read as a token is that symbol: not empty; a first character the reader starts
-// a token with (not a space or control byte, `(`, `)`, `'`, `"`, `;` or `@`); every other
-// character a token character; and not a word the reader reads as something else (nil, a boolean
-// or a number).
+// a token with (not a space or control byte, a bracket, `'`, `"`, `;`, `,` or `@`, nor a `~`
+// with more after it, which would be (~ rest)); every other character a token character; and
+// not a word the reader reads as something else (nil, a boolean, a number) or refuses (017).
 bool symbol_reads_back(std::string_view name) {
   if (name.empty())
     return false;
   const unsigned char first = static_cast<unsigned char>(name[0]);
-  if (first <= ' ' || first == 0x7F || first == '(' || first == ')' || first == '\'' ||
-      first == '"' || first == ';' || first == '@')
+  if (first <= ' ' || first == 0x7F || std::strchr("()[]{}'\";,@", first) ||
+      (first == '~' && name.size() > 1))
     return false;
   for (std::size_t i = 1; i < name.size(); ++i)
     if (!detail::token_char(name[i]))
       return false;
   if (name == "nil" || name == "#t" || name == "#f" || name == "true" || name == "false")
     return false;
-  return !detail::read_number_text(name).has_value();
+  return detail::read_token(name, nullptr, nullptr) == detail::token_reading::symbol;
 }
 
 // Whether `@` and then `path` reads as (ref "path"): a token after the `@`, which doesn't start
@@ -94,6 +100,50 @@ bool ref_sugar(const list_t &l) {
     return true;
   const list_t *inner = as_list(l[1]);
   return inner && !inner->empty();
+}
+
+// `(at x i ...)`, written x[i, ...].
+bool index_sugar(const list_t &l) { return l.size() >= 3 && is_symbol(l[0], "at"); }
+
+// `(~ x)`, written ~x.
+bool tilde_sugar(const list_t &l) { return l.size() == 2 && is_symbol(l[0], "~"); }
+
+// `(ref seg ...)` that ref_sugar doesn't write, written as an @path with `{}` segments:
+// (ref "a" i) is @a.{i}, (ref i) is @{i}.
+bool path_sugar(const list_t &l) {
+  return l.size() >= 2 && is_symbol(l[0], "ref") && !ref_sugar(l);
+}
+
+// Whether segment `s` of a path is written as its text: a string that is a token, with no `.` at
+// either end, after a segment written in braces (two texts in a row would read as one).
+bool text_segment(const value_t &s, bool after_text) {
+  const auto *text = std::get_if<std::string>(&s.v);
+  return text && !after_text && path_token(*text) && text->front() != '.' && text->back() != '.';
+}
+
+// Whether 'x or @x can't be written with its prefix because x is written with sugar the prefix
+// would split: 'x[0] reads as (at 'x 0), and @~x as the path "~x".
+bool prefix_splits(const list_t &l) {
+  const list_t *x = as_list(l[1]);
+  return x && (index_sugar(*x) || (is_symbol(l[0], "ref") && tilde_sugar(*x)));
+}
+
+// Lists written with sugar that the reader rebuilds whole, so never as a clew line.
+bool item_sugar(const list_t &l) {
+  return quote_sugar(l) || ref_sugar(l) || index_sugar(l) || tilde_sugar(l) || path_sugar(l);
+}
+
+// Whether a value, as an item of a clew line, would change how the line reads: an operator (rule
+// 7), `=` (an error after a head) or `<-` and `<<-` (rule 5).
+bool steers_a_line(const value_t &v) {
+  return infix::is_operator(v) || is_symbol(v, "=") || is_assign_symbol(v);
+}
+
+// `(op a b)`, a binary operator's call on two values, which clew writes `a op b` (rule 7). An
+// operand that would steer the line keeps the call prefix.
+bool infix_call(const list_t &l) {
+  return l.size() == 3 && infix::binary_level(l[0]) != infix::not_binary && !steers_a_line(l[1]) &&
+         !steers_a_line(l[2]);
 }
 
 void write_hex_byte(std::string &out, unsigned char b) {
@@ -174,6 +224,15 @@ const char *no_text_kind(const value_t &v) {
   return nullptr;
 }
 
+// What a datum may not be written with where it stands: x[...] where a prefix before it would
+// take x alone ('x[0] is (at 'x 0)), ~x where it is indexed or after an @ (~x[0] is (~ (at x 0));
+// @~x is the path "~x"). At namespace scope, not in flat_writer: GCC and Clang can't use a nested
+// class's member initializers in a default argument of the class that encloses it.
+struct no_sugar {
+  bool index = false;
+  bool tilde = false;
+};
+
 // Writes a value on one line, iteratively.
 class flat_writer {
 public:
@@ -188,22 +247,47 @@ public:
   }
 
   // Append the items of `l`, a list that isn't empty, with a space between them and no
-  // parentheses: a clew line. Returns false as write() does.
+  // parentheses: a clew line. In clew, a binary operator's call is written infix instead (rule
+  // 7). Returns false as write() does.
   bool write_items(std::string &out, const list_t &l, std::size_t limit) {
     _stack.clear();
     _open.clear();
-    _stack.push_back({&l, 0, false, true});
-    _open.insert(&l);
+    if (clew() && infix_call(l))
+      infix(out, &l, false);
+    else
+      open(&l, 0, mode::bare);
+    return run(out, limit);
+  }
+
+  // Append `v`, an argument of a clew line whose head and other inline arguments are written
+  // apart: a binary operator's call infix, bare when it is the head's only argument on the line
+  // (`alone`), else in { }. Returns false as write() does.
+  bool write_arg(std::string &out, const value_t &v, bool alone, std::size_t limit) {
+    _stack.clear();
+    _open.clear();
+    argument(out, v, alone);
     return run(out, limit);
   }
 
 private:
+  enum class mode : std::uint8_t {
+    paren,  // (a b c)
+    bare,   // a line's items: no ")" after them
+    prefix, // 'x, @x or ~x: one datum after the prefix
+    index,  // x[i, j]
+    path,   // @a.{i}.b
+    infix,  // a op b (clew), in { } when grouped
+  };
   struct frame {
     const list_t *list;
     std::size_t next;
-    bool prefix; // 'x or @x: one datum after the prefix
-    bool bare;   // a line's items: no ")" after them
+    mode kind;
+    bool after_text = false; // a path: the last segment was written as text
+    bool brace_open = false; // a path: a segment's `{` is written, its `}` not yet
+    bool grouped = false;    // infix: written in { }
   };
+
+  bool clew() const { return _opts.dialect == text_dialect::clew; }
 
   bool run(std::string &out, std::size_t limit) {
     const std::size_t cap =
@@ -212,25 +296,92 @@ private:
       if (out.size() > cap)
         break;
       frame &f = _stack.back();
-      if (f.prefix) { // 'x or @x: the one datum after the prefix, then done
+      if (f.kind == mode::prefix) { // 'x, @x or ~x: the one datum after the prefix, then done
         if (f.next == 1) {
           f.next = 2;
-          visit(out, (*f.list)[1]); // may push, invalidating f
+          const bool at = is_symbol((*f.list)[0], "ref");
+          const no_sugar ns{!is_symbol((*f.list)[0], "~"), at};
+          visit(out, (*f.list)[1], ns); // may push, invalidating f
         } else {
           close();
         }
         continue;
       }
+      if (f.kind == mode::index) { // x[i, j]
+        if (f.next >= f.list->size()) {
+          out += ']';
+          close();
+          continue;
+        }
+        const std::size_t i = f.next++;
+        if (i == 2)
+          out += '[';
+        else if (i > 2)
+          out += ", ";
+        if (i == 1)
+          visit(out, (*f.list)[i], no_sugar{false, true}); // may push
+        else
+          part(out, (*f.list)[i]); // may push
+        continue;
+      }
+      if (f.kind == mode::infix) { // a op b
+        const list_t *l = f.list;
+        const auto lvl = infix::binary_level((*l)[0]);
+        if (f.next == 1) {
+          f.next = 2;
+          operand(out, (*l)[1], lvl, true); // may push, invalidating f
+        } else if (f.next == 2) {
+          f.next = 3;
+          out += ' ';
+          out += *symbol_name((*l)[0]);
+          out += ' ';
+          operand(out, (*l)[2], lvl, false); // may push, invalidating f
+        } else {
+          const bool grouped = f.grouped;
+          close();
+          if (grouped)
+            out += '}';
+        }
+        continue;
+      }
+      if (f.kind == mode::path) { // @a.{i}.b
+        if (f.brace_open) {       // the segment's value is written
+          out += '}';
+          f.brace_open = false;
+          continue;
+        }
+        if (f.next >= f.list->size()) {
+          close();
+          continue;
+        }
+        const std::size_t i = f.next++;
+        if (i > 1)
+          out += '.';
+        const value_t &seg = (*f.list)[i];
+        if (text_segment(seg, f.after_text)) {
+          out += std::get<std::string>(seg.v);
+          f.after_text = true;
+        } else {
+          f.after_text = false;
+          f.brace_open = true;
+          out += '{';
+          part(out, seg); // may push, invalidating f
+        }
+        continue;
+      }
       if (f.next >= f.list->size()) {
-        if (!f.bare)
+        if (f.kind == mode::paren)
           out += ')';
         close();
         continue;
       }
       if (f.next > 0)
         out += ' ';
-      const value_t &item = (*f.list)[f.next++];
-      visit(out, item); // may push, invalidating f
+      const std::size_t k = f.next++;
+      if (f.kind == mode::bare && k >= 1)
+        argument(out, (*f.list)[k], f.list->size() == 2); // may push, invalidating f
+      else
+        visit(out, (*f.list)[k]); // may push, invalidating f
     }
     if (out.size() <= cap && _stack.empty())
       return true;
@@ -240,8 +391,8 @@ private:
     return false;
   }
 
-  void open(const list_t *l, std::size_t next, bool prefix) {
-    _stack.push_back({l, next, prefix, false});
+  void open(const list_t *l, std::size_t next, mode kind) {
+    _stack.push_back({l, next, kind});
     _open.insert(l);
   }
 
@@ -250,7 +401,52 @@ private:
     _stack.pop_back();
   }
 
-  void visit(std::string &out, const value_t &v) {
+  // Whether `v` is a list that clew writes infix where it stands: a binary operator's call, not
+  // one already being written (that one is written as the ellipsis).
+  const list_t *infix_list(const value_t &v) const {
+    const list_t *l = as_list(v);
+    return clew() && l && !_open.count(l) && infix_call(*l) ? l : nullptr;
+  }
+
+  // `(op a b)` as `a op b`, in { } when `grouped`.
+  void infix(std::string &out, const list_t *l, bool grouped) {
+    if (grouped)
+      out += '{';
+    open(l, 1, mode::infix);
+    _stack.back().grouped = grouped;
+  }
+
+  // An argument of a clew line: infix, bare when it is the head's only argument, else in { }.
+  void argument(std::string &out, const value_t &v, bool alone) {
+    if (const list_t *l = infix_list(v))
+      infix(out, l, !alone);
+    else
+      visit(out, v);
+  }
+
+  // An index's part or a path's segment: read as a clew line is, so an infix call is bare there.
+  void part(std::string &out, const value_t &v) {
+    if (const list_t *l = infix_list(v))
+      infix(out, l, false);
+    else
+      visit(out, v);
+  }
+
+  // An operand of an infix call at level `parent`: an infix call itself, in { } when it binds
+  // looser than `parent` (on the right, no tighter, since every operator is left-associative; a
+  // comparison in a comparison either way, since they don't chain), else as an item.
+  void operand(std::string &out, const value_t &v, infix::level parent, bool left) {
+    if (const list_t *l = infix_list(v)) {
+      const infix::level lvl = infix::binary_level((*l)[0]);
+      const bool group = (left ? lvl < parent : lvl <= parent) ||
+                         (lvl == infix::compare && parent == infix::compare);
+      infix(out, l, group);
+      return;
+    }
+    visit(out, v);
+  }
+
+  void visit(std::string &out, const value_t &v, no_sugar ns = {}) {
     if (const list_t *l = as_list(v)) {
       if (_open.count(l)) {
         if (_opts.strict)
@@ -262,7 +458,15 @@ private:
         out += "()";
       } else if (quote_sugar(*l)) {
         out += '\'';
-        open(l, 1, true);
+        open(l, 1, mode::prefix);
+      } else if (index_sugar(*l) && !ns.index) {
+        open(l, 1, mode::index);
+      } else if (tilde_sugar(*l) && !ns.tilde) {
+        out += '~';
+        open(l, 1, mode::prefix);
+      } else if (path_sugar(*l)) {
+        out += '@';
+        open(l, 1, mode::path);
       } else if (ref_sugar(*l)) {
         out += '@';
         if (const auto *path = std::get_if<std::string>(&(*l)[1].v)) {
@@ -271,11 +475,11 @@ private:
           else
             write_string(out, *path);
         } else {
-          open(l, 1, true);
+          open(l, 1, mode::prefix);
         }
       } else {
         out += '(';
-        open(l, 0, false);
+        open(l, 0, mode::paren);
       }
       return;
     }
@@ -329,8 +533,8 @@ std::size_t header_count(const list_t &l) {
     std::size_t count;
   };
   static constexpr entry kHeader[] = {
-      {"defun", 2}, {"defmacro", 2}, {"for", 2}, {"begin", 0},
-      {"try", 0},   {"finally", 0},  {"and", 0}, {"or", 0},
+      {"defun", 2},   {"defmacro", 2}, {"for", 2}, {"begin", 0}, {"try", 0},
+      {"finally", 0}, {"and", 0},      {"or", 0},  {"&&", 0},    {"||", 0},
   };
   for (const entry &e : kHeader)
     if (e.name == *head)
@@ -427,6 +631,13 @@ private:
     return std::nullopt;
   }
 
+  // An argument written with its head apart (flat_writer::write_arg).
+  std::string arg_text(const value_t &v, bool alone) {
+    std::string s;
+    _flat.write_arg(s, v, alone, kNoLimit);
+    return s;
+  }
+
   // The items of `l` on one line, if they take at most `room` bytes (kNoLimit: any).
   std::optional<std::string> items_within(const list_t &l, std::size_t room) {
     std::string s;
@@ -470,17 +681,27 @@ private:
     return n;
   }
 
+  // Whether a comment on a line of its own comes after the trivia `tv[k]`, before element `i`.
+  static bool comment_after(const std::vector<const source_trivia *> &tv, std::size_t k,
+                            std::size_t i) {
+    for (std::size_t j = k + 1; j < tv.size(); ++j)
+      if (tv[j]->before == i && !tv[j]->trailing && tv[j]->kind == source_trivia::comment)
+        return true;
+    return false;
+  }
+
   // The trivia of `tv` before element `i` on lines of their own, at `column`. A blank line at a
-  // list's end (`end`) is dropped.
+  // list's end (`end`) is dropped, unless a comment comes after it.
   void lines_before(const std::vector<const source_trivia *> *tv, std::size_t i, std::size_t column,
                     bool end = false) {
     if (!tv)
       return;
-    for (const source_trivia *t : *tv) {
+    for (std::size_t k = 0; k < tv->size(); ++k) {
+      const source_trivia *t = (*tv)[k];
       if (t->before != i || t->trailing)
         continue;
       if (t->kind == source_trivia::blank) {
-        if (!end && !_out.empty() && _out.back() != '\n')
+        if ((!end || comment_after(*tv, k, i)) && !_out.empty() && _out.back() != '\n')
           _out += '\n'; // the next line starts below an empty one
         continue;
       }
@@ -503,16 +724,19 @@ private:
     return any;
   }
 
-  // The top level's trivia before form `i`, each comment a line at column 1.
+  // The top level's trivia before form `i`, each comment a line at column 1. A blank line at the
+  // end is dropped, unless a comment comes after it.
   void top_lines_before(const std::vector<const source_trivia *> *tv, std::size_t i) {
     if (!tv)
       return;
     const bool end = _trivia && i == _top_count;
-    for (const source_trivia *t : *tv) {
+    for (std::size_t k = 0; k < tv->size(); ++k) {
+      const source_trivia *t = (*tv)[k];
       if (t->before != i || t->trailing)
         continue;
       if (t->kind == source_trivia::blank) {
-        if (!end && _out.size() >= 1 && !(_out.size() >= 2 && _out.ends_with("\n\n")))
+        if ((!end || comment_after(*tv, k, i)) && _out.size() >= 1 &&
+            !(_out.size() >= 2 && _out.ends_with("\n\n")))
           _out += '\n';
         continue;
       }
@@ -525,7 +749,8 @@ private:
   // lines, each comment where it was.
   void kept_sexp_form(const list_t &l, std::size_t column) {
     const auto *tv = trivia_in(&l);
-    if (!tv && l.size() == 2 && (quote_sugar(l) || ref_sugar(l))) { // trivia in the datum only
+    if (!tv && l.size() == 2 && (quote_sugar(l) || ref_sugar(l)) &&
+        !prefix_splits(l)) { // trivia in the datum only
       _out += quote_sugar(l) ? '\'' : '@';
       ++_depth;
       sexp_form(l[1], column + 1);
@@ -573,7 +798,7 @@ private:
       _out += flat_text(l[0]);
     for (std::size_t i = 1; i <= n; ++i) {
       _out += ' ';
-      _out += flat_text(l[i]);
+      _out += arg_text(l[i], n == 1);
     }
     after(tv, n + 1);
     for (std::size_t i = n + 1; i < l.size(); ++i) {
@@ -603,14 +828,18 @@ private:
   }
 
   // Whether `l` can be written as a clew line, without its parentheses, and read back as itself.
-  // `()` and `(x)` can't: a line of one item is that item. Nor can 'x and @x, which are written
-  // as they are, nor a list whose second item is <- or <<- (it would read as an assignment)
-  // unless it is the assignment, which is written infix.
+  // `()` and `(x)` can't: a line of one item is that item. Nor can 'x, @x, ~x, x[i] and @a.{i},
+  // which are written as they are, nor a list whose second item is <- or <<- (it would read as an
+  // assignment) unless it is the assignment, which is written infix. Nor can one with an operator
+  // after its head, which would read infix (rule 7), or `=` (an error there): `(reduce + 0 xs)`.
   static bool line_able(const list_t &l) {
-    if (l.size() < 2 || quote_sugar(l) || ref_sugar(l))
+    if (l.size() < 2 || item_sugar(l))
       return false;
     if (is_assign_symbol(l[1]))
       return infix(l);
+    for (std::size_t k = 1; k < l.size(); ++k)
+      if (steers_a_line(l[k]))
+        return false;
     return true;
   }
 
@@ -644,7 +873,7 @@ private:
       _out += flat_text(v);
       return;
     }
-    if (quote_sugar(*l) || ref_sugar(*l)) {
+    if ((quote_sugar(*l) || ref_sugar(*l)) && !prefix_splits(*l)) {
       _out += quote_sugar(*l) ? '\'' : '@';
       ++_depth;
       sexp_form((*l)[1], column + 1);
@@ -718,7 +947,7 @@ private:
     _out += flat_text(l[0]);
     for (std::size_t i = 1; i <= n; ++i) {
       _out += ' ';
-      _out += flat_text(l[i]);
+      _out += arg_text(l[i], n == 1);
     }
     for (std::size_t i = n + 1; i < l.size(); ++i) {
       break_line(line_column + 2);

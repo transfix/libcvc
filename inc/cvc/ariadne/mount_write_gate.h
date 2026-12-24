@@ -87,6 +87,13 @@ public:
   // The holes planted now (the shell's thread; the reader's thread reads a copy).
   void set_holes(std::vector<Hole> holes);
   std::vector<Hole> holes() const;
+  // SH17d-8 (coordinator 2026-12-19) the application's own windows and tab sets, by the ids its
+  // document gives them (its components' included; a row's {placeholder} in an id stands for one
+  // or more characters): a value on tree.<id>.open of one of its windows, or on tree.<id>.tab of
+  // one of its tab sets, is taken from the child, as the document sets it in the shell's process;
+  // the last write the shell applies wins. Every other key under tree stays the shell's, another
+  // application's windows and the shell's own among them. None by default.
+  void set_own_windows(std::vector<std::string> windows, std::vector<std::string> tabs);
   // Whether a world runs for the mount now: its keys are then the world's.
   void set_world_running(bool running) noexcept { _world.store(running); }
   bool world_running() const noexcept { return _world.load(); }
@@ -137,6 +144,7 @@ private:
   std::atomic<bool> _world{false};
   mutable std::mutex _mu;
   std::vector<Hole> _holes;
+  std::vector<std::string> _windows, _tabs; // set_own_windows
   std::set<std::string> _codecs;
   cvc::buffer_caps _caps;
   std::map<std::string, std::uint64_t> _data; // applied payloads' decoded bytes, by path

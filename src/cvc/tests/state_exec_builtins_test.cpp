@@ -119,6 +119,62 @@ TEST_F(BuiltinsTest, BitsComputeANibbleSwappedXor) {
   EXPECT_EQ(std::get<int64_t>(call("bit-or", {hi, lo}).v), 0xD1); // 0x1D, its nibbles swapped
 }
 
+// C's spellings (Joe, 2026-12-20) are the same functions as the long names.
+TEST_F(BuiltinsTest, TheCSpellingsAreTheBitFunctions) {
+  const std::pair<const char *, const char *> same[] = {
+      {"&", "bit-and"},      {"|", "bit-or"}, {"^", "bit-xor"}, {"<<", "shift-left"},
+      {">>", "shift-right"}, {"==", "="},     {"&&", "and"},    {"||", "or"}};
+  for (const auto &[c, name] : same)
+    EXPECT_EQ(to_string(call(c, {int64_t{12}, int64_t{3}})),
+              to_string(call(name, {int64_t{12}, int64_t{3}})))
+        << c;
+  EXPECT_EQ(std::get<int64_t>(call("~", {int64_t{5}}).v),
+            std::get<int64_t>(call("bit-not", {int64_t{5}}).v));
+  EXPECT_EQ(std::get<int64_t>(call("<<", {int64_t{1}, int64_t{4}}).v), 16);
+  EXPECT_EQ(std::get<int64_t>(call("~", {int64_t{0}}).v), -1);
+  EXPECT_TRUE(std::get<bool>(call("==", {int64_t{2}, int64_t{2}}).v));
+  EXPECT_FALSE(std::get<bool>(call("==", {int64_t{2}, 2.0}).v)) << "as =: an int is never a float";
+}
+
+// (at x i j ...) is x[i][j]: a list by an int index, a dict by a string key.
+TEST_F(BuiltinsTest, AtIndexesListsAndDicts) {
+  const value_t row = make_list({value_t{int64_t{10}}, value_t{int64_t{20}}});
+  EXPECT_EQ(std::get<int64_t>(call("at", {row, int64_t{1}}).v), 20);
+  const value_t grid = make_list({row, row});
+  EXPECT_EQ(std::get<int64_t>(call("at", {grid, int64_t{1}, int64_t{0}}).v), 10);
+  const value_t cfg = call("dict", {std::string("w"), int64_t{640}});
+  EXPECT_EQ(std::get<int64_t>(call("at", {cfg, std::string("w")}).v), 640);
+  const auto class_of = [&](std::vector<value_t> args) {
+    try {
+      call("at", std::move(args));
+    } catch (const dsl_error &e) {
+      return e.class_name();
+    }
+    return std::string("no error");
+  };
+  EXPECT_EQ(class_of({row, int64_t{2}}), "IndexError");
+  EXPECT_EQ(class_of({row, int64_t{-1}}), "IndexError");
+  EXPECT_EQ(class_of({cfg, std::string("h")}), "KeyError");
+  EXPECT_EQ(class_of({row, std::string("w")}), "TypeError");
+  EXPECT_EQ(class_of({cfg, int64_t{0}}), "TypeError");
+  EXPECT_EQ(class_of({int64_t{5}, int64_t{0}}), "TypeError");
+  EXPECT_THROW(call("at", {row}), std::runtime_error); // an index or more
+}
+
+// (set-at x i ... k v) sets the last index in what the others reach, as set-nth or set-attr.
+TEST_F(BuiltinsTest, SetAtSetsTheLastIndex) {
+  const value_t row = make_list({value_t{int64_t{1}}, value_t{int64_t{2}}});
+  const value_t grid = make_list({row});
+  EXPECT_EQ(std::get<int64_t>(call("set-at", {grid, int64_t{0}, int64_t{1}, int64_t{9}}).v), 9);
+  EXPECT_EQ(to_string(grid), "((1 9))");
+  const value_t cfg = call("dict", {});
+  call("set-at", {cfg, std::string("w"), int64_t{640}});
+  EXPECT_EQ(std::get<int64_t>(call("at", {cfg, std::string("w")}).v), 640);
+  EXPECT_THROW(call("set-at", {row, int64_t{5}, int64_t{0}}), std::runtime_error);
+  EXPECT_THROW(call("set-at", {int64_t{5}, int64_t{0}, int64_t{0}}), std::runtime_error);
+  EXPECT_THROW(call("set-at", {row, int64_t{0}}), std::runtime_error); // an index and a value
+}
+
 // ─── Comparison ────────────────────────────────────────────────────────────
 
 TEST_F(BuiltinsTest, LessThan) {
@@ -1098,7 +1154,7 @@ TEST(UnparseBuiltin, CodeIsTextThatParseReadsBack) {
   // Clew, and a width that breaks the form.
   EXPECT_EQ(std::get<std::string>(
                 ev.evaluate_script("(unparse '(defun f (x) (<- y (+ x 1)) y) \"clew\")").v),
-            "defun f (x)\n  y <- + x 1\n  y");
+            "defun f (x)\n  y <- x + 1\n  y");
   EXPECT_EQ(std::get<std::string>(ev.evaluate_script("(unparse '(f aaa bbb ccc) \"sexp\" 8)").v),
             "(f aaa\n  bbb\n  ccc)");
 }

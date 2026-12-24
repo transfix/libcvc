@@ -265,9 +265,11 @@ public:
   // reconcile. The holon keeps an intent with only its non-finite parts fixed and applies the
   // policy's parts at each step, under the policy in force at that step's tick: an intent proposed
   // before a policy change and stepped after it is held to the new one, on the relay and in a
-  // client's prediction and replay alike.
+  // client's prediction and replay alike. The policy is the avatar's controller's
+  // (world_rules::policy_of): this one is the room's person's; each participant's intent is held
+  // to its own person's.
   avatar_intent sanitize_intent(const avatar_intent &in) const;
-  // SERVER: how many intents the veto has changed.
+  // SERVER: how many intents the veto has changed (each under its participant's policy).
   std::uint64_t vetoes() const noexcept { return _vetoes; }
 
   // SERVER OVERRIDES (§5h): the authority acts on an avatar at will, and the result
@@ -447,6 +449,9 @@ public:
   void set_physics(const world_physics &p, const section_stamp &stamp = {});
   void set_archetypes(const std::vector<avatar_archetype> &a, const section_stamp &stamp = {});
   void set_policy(const avatar_policy &p, const section_stamp &stamp = {});
+  // The policy section with the room's shared reserve it carries (room_rules.h).
+  void set_policy(const avatar_policy &p, const avatar_shared_policy &shared,
+                  const section_stamp &stamp = {});
   void set_controllers(const std::vector<avatar_controller> &c, const section_stamp &stamp = {});
   // The stamp of the version of WHICH last taken (a pump compares it to the tree's).
   const section_stamp &rules_stamp(rules_section which) const noexcept {
@@ -455,8 +460,9 @@ public:
   // The rules in force at TICK, and now (at the holon's tick).
   const world_rules &rules_at(std::uint64_t tick) const;
   const world_rules &rules() const { return rules_at(_clock.tick()); }
-  // In force now: the energy policy every avatar spends under, and the room's person's body and
+  // In force now: the room's energy policy (avatars: policy:), and the room's person's body and
   // controller (world_rules::avatar), every avatar's until its participant picks another person.
+  // An avatar spends under its controller's (energy_policy(pid)).
   const avatar_energy_policy &energy_policy() const { return rules().policy.energy; }
   const avatar_body &body() const { return rules().avatar().body; }
   const avatar_controller &controller() const { return rules().controller(); }
@@ -464,6 +470,10 @@ public:
   // server, take_archetype on a client), else the room's person's (body(), controller()).
   const avatar_body &avatar_body_of(const std::string &pid) const;
   const avatar_controller &controller_of(const std::string &pid) const;
+  // And the policy it moves and spends under: its controller's, over the room's
+  // (world_rules::policy_of).
+  avatar_policy policy_of(const std::string &pid) const;
+  avatar_energy_policy energy_policy(const std::string &pid) const { return policy_of(pid).energy; }
   // The policy section with only its energy budget replaced, at once (a host with no room tree).
   void set_energy_policy(const avatar_energy_policy &p, std::uint64_t revision = 0);
   std::uint64_t energy_policy_revision() const noexcept {
@@ -472,6 +482,14 @@ public:
   // With physics: PID's energy now (on a client, the local avatar's is its prediction). False
   // without physics or for a pid with no body.
   bool energy(const std::string &pid, avatar_energy &out) const;
+  // With physics: the room's shared reserve (ARIADNE_WORLDS.md section 18.13), the one every
+  // battery refills from. The server runs it; a client's follows the server's
+  // (apply_shared_reserve). False without physics.
+  bool shared_reserve(avatar_shared_reserve &out) const;
+  // CLIENT: the server's shared reserve as of SERVER_TICK: its level, and the share of each
+  // battery's ask its refills give (our prediction's refills get the same). A tick no newer than
+  // the last one applied is a no-op. Ignored on a server or without physics.
+  void apply_shared_reserve(std::uint64_t server_tick, double level, double share);
   // With physics: PID's motion as of its last drive (walker@2: walking, wading or swimming; always
   // walking under walker@1). False without physics or for a pid with no body.
   bool motion(const std::string &pid, avatar_motion &out) const;
@@ -856,11 +874,12 @@ private:
   // dive or rise, kept from -1 to 1 rather than dropped.
   static avatar_intent finite_intent(const avatar_intent &in);
   static avatar_intent veto(const avatar_intent &in, const avatar_policy &p, bool dives = false);
-  // Without physics: an avatar with BODY standing at `feet` under the rules at `tick` moves as `in`
-  // asks plus its drift in the rules' wind (avatar_wind_drift), the same on the server and in a
-  // client's prediction, at the tick's time.
-  avatar_intent blown(const avatar_intent &in, const avatar_body &body,
-                      const cvc::physics::vec3 &feet, std::uint64_t tick);
+  // Without physics: P's avatar standing at `feet` under the rules at `tick` moves as `in` asks
+  // plus its drift in the rules' wind (avatar_wind_drift, on its person's body against its
+  // controller's force_max), the same on the server and in a client's prediction, at the tick's
+  // time.
+  avatar_intent blown(const avatar_intent &in, const participant &p, const cvc::physics::vec3 &feet,
+                      std::uint64_t tick);
 
   // CLIENT: a clock reading (apply_authoritative): slew or seek the replica toward SERVER_TICK.
   void read_clock(std::uint64_t server_tick);
@@ -893,6 +912,8 @@ private:
   // reach any more (older than a replay goes back) are dropped.
   std::map<std::uint64_t, world_rules> _rules;
   std::array<section_stamp, 4> _stamps{}; // by rules_section: the version of each last taken
+  std::uint64_t _shared_tick = 0;         // the server's shared reserve last applied (a client's)
+  bool _have_shared_tick = false;
   std::uint64_t _rules_gen = 0;           // bumped by every change to _rules
   bool _have_epoch = false;               // _epoch holds the run of the sections last taken
   std::uint64_t _epoch = 0;
@@ -954,6 +975,10 @@ private:
   static const avatar_archetype &person_of(const participant &p, const world_rules &r);
   // Whether P's intent may dive under R (veto's DIVES): with physics, a walker@2 person's.
   bool dives(const participant &p, const world_rules &r) const;
+  // The policy P moves and spends under in R: its person's controller's (world_rules::policy_of).
+  static avatar_policy policy_of(const participant &p, const world_rules &r) {
+    return r.policy_of(r.controller_of(person_of(p, r)));
+  }
   std::vector<const spawn_point *> avatar_points(); // the spawns that serve avatars now
   // The points read off the attached world's ground when the document gives none for the world on
   // (made again when ground_rev or the world on changes).

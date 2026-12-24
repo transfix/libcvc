@@ -2692,6 +2692,78 @@ start, not only its players.
     one moved there each start from the fallback and run, the feed says why, and the move is not
     rolled back.
 
+**SH17d-8: SH1's shipped examples and the SH3 goldens, each application in its own process.**
+4.6's last check, "none of them hits a cap", and the goldens drawn the same with SH17 on. In two
+PRs: SH17d-8a, the check, the goldens and the two fixes the check found; SH17d-8b, a world's
+inputs.
+
+- **The check** (`ariadne_sandbox_examples_test`). Each shipped example (53, in
+  `examples/ariadne/documents`, its `apps/`, and `examples/ariadne/terminal`) is mounted as a
+  document from a file, in batches of 16 (SH17-Q19), once in a shell that keeps it in the shell's
+  process and once in one that gives it a process of its own (a real `ari-sandbox-test`). Each
+  runs 60 frames and does the same both ways: it opens both ways or neither, a refused one is
+  refused for the same reason (SH12), and it is held to a document from a file's budget both ways
+  or neither. In its own process its replica refuses none of its writes, none of its decodes
+  fails, and it keeps within its memory.
+- **What it found**, at master `c36ed7308`. 34 examples ran in their own processes. 19 are
+  refused both ways for the same reason: each asks for what a document from a file may not have
+  (the network, a stream view, a file outside its directory, `params.defaults`, OIDC, the
+  clipboard, a volume filter, `quit`). No decode failed. There were three differences, each
+  settled by the coordinator (coordinator 2026-12-19, Joe can say no):
+  1. **init: was held in its process.** It ran on the mount's frame account, so fem_gallery's
+     init was held at a document from a file's 20000 steps a frame there and ran whole in the
+     shell's process. The ruling: "init in the child: yes. The child's init draws from no frame
+     account. Keep it bounded by exactly the caps run_init has in process (10M steps, 5 s)".
+  2. **Its own windows.** A document that opens or closes its own window, or picks its own tab,
+     writes `tree.<id>.open` or `tree.<id>.tab`, and the gate refused all of `tree` as the
+     shell's (fem_gallery, nav_city_drive, nav_city_swarm, nav_fog_ghost, volume_grid_contours).
+     The ruling: "tree.<id>.open and tree.<id>.tab from the child: yes, with one limit. Admit only
+     ids of windows the app's own document declares. A child must never open, close or switch
+     tabs on another app's window or a shell window. The last applied write wins, as for
+     viewers.main.camera.*. Everything else under tree stays refused."
+  3. **A world's inputs.** nav_fleet_swarm's rally points, restart and fleet settings were refused
+     as "a key its world owns" (24 writes in 60 frames). The ruling, option (a): "Each world
+     subsystem declares its input keys in one list beside its reader. While the world runs, the
+     gate admits those and refuses the rest." The lists are constant data (no registry filled at
+     static init, nothing writable at namespace scope); `scene.world.source` is in the scene
+     subsystem's list; a check keeps each list in step with what its reader reads. SH17d-8b, in a
+     PR of its own.
+- **init: runs to run_init's caps** (SH17d-8a). The process's `start` gives an `init` no account
+  (`sandbox_programs.cpp`), and runs it to `kSandboxInitMaxSteps` (10M) and
+  `kSandboxInitMaxSeconds` (5 s), run_init's `kInitMaxSteps` and `kInitMaxSeconds`. One past them
+  is stopped, and the shell says so in run_init's words, both ways.
+- **Its own windows' `open` and tab sets' `tab`** (SH17d-8a).
+  `MountWriteGate::set_own_windows(windows, tabs)` holds the ids; `feed_replica` gives them, from
+  the mount's tree as the loader built it (`own_windows` in `ariadne.cpp`): each window's id (its
+  label when it has none), not the loader's scene window; each tab set with no `bind:`, by its id
+  or `tabs:<label>`, as the shell keys it; none of a document it loads (a child with a scope of
+  its own). A component's `{placeholder}` in an id (`cam_{i}`, `{tf_window}`) stands for one or
+  more characters. A value (`set_value`) on `tree.<id>.open` of one of its windows, or on
+  `tree.<id>.tab` of one of its tab sets, is admitted; anything else under `tree` is still "a
+  key the shell owns (tree)": another id, another leaf (`raise`, a geometry), a delete or reset.
+- **The goldens** (SH17d-8a). `scene_windows_own.ari` and `main_view_own.ari` are SH3's
+  `scene_windows` and SH6's `main_view` with the slot's `processes: { own: true }`, so each
+  application, a document from a file, runs in `ari-sandbox`, which reads its scene's sources and
+  decodes its data. `cvcgl_ari_golden` draws them against the same pictures
+  (`GoldenCase::picture`; it never writes them from these), stepping until each mounted
+  application has opened (its process answered), then a load's frames again so that its scene is
+  realized, then its work and volren waits. Each checks that its applications run in processes of
+  their own. Here (Intel Arc) both match the in-process pictures with no pixel differing. SH12 has
+  no golden of its own.
+- **Tested**:
+  - `ariadne_sandbox_examples_test`, above. With SH17d-8a every example does the same both ways;
+    a world's refused inputs are counted, not failed, until SH17d-8b;
+  - `Programs.ItsInitRunsToRunInitsCapsAsInTheShellsProcess`: an init that needs three frames'
+    steps runs to its end in its process and is never held, as in the shell's (without the fix it
+    was held 48 times); one that never ends is stopped at the caps, in the same words both ways;
+  - `MountWriteGateWindows.ItsOwnWindowsOpenAndTabPassAndNothingElseUnderTree`: its own ids,
+    a row's id that fits a placeholder, and nothing else (another window, the shell's, a
+    placeholder with nothing in it, a window's id as a tab set's, another leaf, a delete);
+  - `Programs.ItsOwnWindowsOpenAndTabAreItsAsInTheShellsProcess`: its program closes its window
+    and picks its tab both ways, over the shell's values; in its process, another window's
+    `open` and its window's `raise` are refused;
+  - `cvcgl_ari_golden`'s `scene_windows_own` and `main_view_own`.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
