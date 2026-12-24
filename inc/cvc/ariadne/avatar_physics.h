@@ -100,6 +100,16 @@ struct avatar_body {
 // over the body's density, over the box's volume. 0.167 for the default person.
 double avatar_displacement(const avatar_body &body, double mass);
 
+// What an avatar is doing when its battery is refilled, which sets how fast
+// (avatar_energy_policy::refill_*): exhausted (its battery ran out and has not refilled
+// recover_fraction of itself since), else by how fast it moves across the ground before its drive:
+// under 0.1 m/s resting, more than 5% past its controller's walk_speed running, else walking. A
+// robot's speed is its last command's: its pelvis surges past its walk speed within each stride,
+// and only the relay runs one (a client's stand-in asks no refill).
+enum class avatar_refill_state : std::uint8_t { rest, walk, run, exhausted };
+// "rest", "walk", "run", "exhausted".
+const char *avatar_refill_state_name(avatar_refill_state s);
+
 // What an avatar's controller may spend (§5k). The SERVER sets it, the same for every avatar, and
 // publishes it in the room (room_avatar.h) so a client predicts under the same rule.
 struct avatar_energy_policy {
@@ -109,8 +119,18 @@ struct avatar_energy_policy {
   // default 70 kg at 12 m/s^2, a 140 kg body at 6.
   double force_max = 840.0;
   double power_max = 1200.0;    // W: the most it spends in a step
-  double power_rest = 300.0;    // W: what refills the reserve, and all an empty one leaves
-  double reserve_max = 30000.0; // J
+  double reserve_max = 30000.0; // J: the battery
+  // What refills the battery, W, by what the avatar is doing (avatar_refill_state). It comes from
+  // the room's shared reserve (avatar_shared_policy) while that is on, else from nowhere. An empty
+  // battery may spend what refills it (`rest`), so the walking refill is the pace a tired walker
+  // keeps: 300 W carries 70 kg at about 2.1 m/s. Resting refills fastest (a 30 kJ battery in 75 s),
+  // running slowest; an exhausted avatar gets the walking rate. A document's `power_rest: W` sets
+  // all four (the single refill before ARIADNE_WORLDS.md section 18.13).
+  double refill_rest = 400.0;
+  double refill_walk = 300.0;
+  double refill_run = 100.0;
+  double refill_exhausted = 300.0;
+  double refill(avatar_refill_state s) const;
   // Carrying the body along costs c x m g |v| (horizontal), so a steady walk on the frictionless
   // floor is not free. c is its cost of transport: transport_cost (a walking human's) up to the
   // controller's walk_speed, rising in a straight line to run_cost (a running human's, about
@@ -132,10 +152,10 @@ struct avatar_energy_policy {
 //                 - robot_charged
 struct avatar_ledger {
   double start = 0.0;       // the reserve it was added with
-  double refilled = 0.0;    // power_rest over every drive
+  double refilled = 0.0;    // its refills: what it drew from the room's shared reserve, when on
   double work = 0.0;        // positive work on the body: speeding up, pushing
   double carried = 0.0;     // carrying the body along (transport_cost to run_cost x m g |v|)
-  double overflow = 0.0;    // refill a full reserve could not hold
+  double overflow = 0.0;    // refill a full reserve could not hold (back to the shared reserve)
   double unpaid = 0.0;      // spending an empty reserve could not cover (a `stop` coming to rest)
   double corrections = 0.0; // set_reserve's changes: the server correcting a client's prediction
   double distance = 0.0;    // m moved horizontally
@@ -182,11 +202,51 @@ struct avatar_carry_price {
 // to WALK, rising to run_cost (at least transport_cost) at RUN.
 avatar_carry_price avatar_foot_price(const avatar_energy_policy &p, double walk, double run);
 
+// The room's shared reserve (ARIADNE_WORLDS.md section 18.13): the store every battery refills
+// from. It holds up to `capacity` J, starts with `start`, and regenerates `regen` W of its own.
+// Once a tick, before the drives (avatar_world::refill), each battery with a budget asks its
+// state's refill (avatar_energy_policy::refill_*); while the shared reserve holds that much, each
+// gets all it asked, else each the same share of it. What a battery could not hold (it was full)
+// goes straight back. The defaults suit an average room of several people (ARIADNE_WORLDS.md
+// section 18.13 sizes them): a room standing about draws nothing, five walking draw less than it
+// regains (six a little more), and a crowd all refilling at once empties it only after minutes.
+// Off: each battery refills from nowhere, at its state's rate.
+struct avatar_shared_policy {
+  bool enabled = true;
+  double capacity = 600000.0; // J: twenty 30 kJ batteries
+  double regen = 1500.0;      // W: five walkers' refill (300 W each)
+  double start = 600000.0;    // J, when it is made or turned on
+  bool operator==(const avatar_shared_policy &) const = default;
+};
+
+// The shared reserve now, and its books, in J. They balance:
+//   level = start + regenerated - spilled - given - lent + corrections
+struct avatar_shared_reserve {
+  double level = 0.0;
+  double share = 1.0; // of what the batteries asked, what the last refill gave each (1: all of it)
+  double asked = 0.0; // W the batteries asked in the last refill
+  double lent = 0.0;  // J granted to batteries whose drives have not yet taken it
+  struct books {
+    double start = 0.0;
+    double regenerated = 0.0;
+    double spilled = 0.0;     // regeneration a full shared reserve could not hold
+    double given = 0.0;       // what the batteries kept (a grant less what they could not hold)
+    double corrections = 0.0; // a policy's cut or fill; a client's following the server's level
+  } ledger;
+  double residual() const {
+    return level - (ledger.start + ledger.regenerated - ledger.spilled - ledger.given - lent +
+                    ledger.corrections);
+  }
+};
+
 // An avatar's energy now.
 struct avatar_energy {
   double reserve = 0.0;   // J
   double power = 0.0;     // W spent over the last drive (a robot's: what its motors drew)
-  bool exhausted = false; // `stop`: ran out, waiting for recover_fraction
+  bool exhausted = false; // ran out, waiting for recover_fraction (`stop` stands still meanwhile)
+  // Its state at the last refill (avatar_world::refill), and the refill it got then, W.
+  avatar_refill_state state = avatar_refill_state::rest;
+  double refill = 0.0;
   avatar_ledger ledger;
   // A robot this world runs (humanoid@1): its model's mass (kg), what its cost of transport is per;
   // 0 for anything else, and for a robot's stand-in (avatar_kind::robot_stand_in).
@@ -238,12 +298,12 @@ avatar_swim avatar_swim_of(const std::map<std::string, double> &params);
 //
 // Its energy is its motors' (docs/MUJOCO.md, "Energy"): what they draw in its MuJoCo steps
 // (g1_walker's books) goes into the avatar's ledger as its own lines (robot_motors, robot_copper,
-// robot_idle), its power and peak are that draw, and its distance the pelvis's. By default that is
-// shown, not charged: the reserve is not spent. With `charge`, the reserve pays the draw and the
-// refill (power_rest) comes in as for a person, and a robot whose reserve runs out stands until
-// recover_fraction of it has refilled, whatever the policy's `empty` (a robot cannot walk slower on
-// less power). Which budget a robot should draw on -- the room's, shared with its people, as now,
-// or a battery of its own -- is not decided.
+// robot_idle), its power and peak are that draw, and its distance the pelvis's. Its battery (the
+// reserve) pays that draw, and refills from the room's shared reserve as a person's does
+// (avatar_shared_policy, ARIADNE_WORLDS.md section 18.13): the draw comes off both. A robot whose
+// battery runs out stands until recover_fraction of it has refilled, whatever the policy's `empty`
+// (a robot cannot walk slower on less power). A controller's `charge: 0` only shows the draw (the
+// battery is not spent).
 struct avatar_humanoid {
   bool on = false;
   // The robot's MJCF: the Menagerie's unitree_g1/scene.xml (the host finds it; holon_config).
@@ -252,8 +312,9 @@ struct avatar_humanoid {
   // range (vx -0.8 to 1, vy +-0.5, wz +-1): a move faster than these is cut to them.
   double max_vx = 1.0, max_vy = 0.5, max_wz = 1.0;
   double k_yaw = 2.0; // the turn toward the intent's facing: rad/s per rad of error
-  // The reserve pays its motors' draw (the controller's `charge` param, not 0); else it is shown.
-  bool charge = false;
+  // The battery pays its motors' draw (the controller's `charge` param, on unless 0); else the
+  // draw is only shown.
+  bool charge = true;
   // Its MuJoCo ground: the world's terrain (the holon gives it), or null for the model's floor,
   // a plane, raised to the height of the feet each robot is stood on (a flat world is best given
   // so: see docs/MUJOCO.md).
@@ -460,6 +521,25 @@ public:
   // Set a dynamic avatar's reserve (J, clamped to [0, reserve_max]): a client correcting its
   // prediction to the server's, a replay restoring where it began.
   void set_reserve(const std::string &pid, double joules);
+
+  // The room's shared reserve (avatar_shared_policy). A world has none until this is called, and
+  // each battery refills from nowhere at its state's rate. Making it, or turning it on, fills it to
+  // `start`; a later policy keeps its level, cut to a smaller capacity (a correction either way).
+  void set_shared_policy(const avatar_shared_policy &p);
+  const avatar_shared_policy &shared_policy() const { return _shared_policy; }
+  const avatar_shared_reserve &shared_reserve() const { return _shared; }
+  // Each battery's refill for the drives to come, from the shared reserve: call it once a tick,
+  // before them (with no shared reserve each drive refills its own battery). The shared reserve
+  // regenerates, takes back what an undriven avatar left of its last grant, and grants each budget
+  // its state's refill (all of it while it holds enough, else each the same share).
+  void refill();
+  // A client predicting its own avatar follows the server's shared reserve instead of running one:
+  // its refills get the server's share of what they ask, and its level is the server's
+  // (set_shared_reserve), never spent here.
+  void set_shared_follower(bool on) { _shared_follower = on; }
+  bool shared_follower() const { return _shared_follower; }
+  // The server's level and share, for a follower: the level's change booked as a correction.
+  void set_shared_reserve(double level, double share);
   // Teleport an avatar (feet pose + velocities): a reconcile snap, a respawn. A robot stands
   // there afresh (from its keyframe).
   void place(const std::string &pid, const cvc::physics::body_state &feet);
@@ -512,10 +592,15 @@ private:
     bool own_mass = false; // set_mass gave it one: a new body keeps it
     avatar_energy energy;
     avatar_motion motion = avatar_motion::walking; // its last drive's
+    // Its refill for the next drive from the shared reserve (refill()), J.
+    double grant = 0.0;
     // humanoid@1: its robot, and the drives it has had since it stood (its MuJoCo steps are the
     // ones that time reaches). Shared only so that an avatar stays copyable; never aliased.
     std::shared_ptr<cvc::physics::g1_walker> g1;
     std::int64_t drives = 0;
+    // A robot's last command across the ground (m/s, as the walker kept it): its refill state's
+    // speed (refill_state).
+    double commanded = 0.0;
     // Its Jolt proxy (two-way contact): the velocity the last drive gave it, the bodies touching
     // it, and whether the last step touched it at all.
     cvc::physics::vec3 proxy_velocity;
@@ -587,6 +672,25 @@ private:
   void jump(avatar &a, cvc::physics::body_state &s, const avatar_intent &in) const;
   avatar_kind _kind; // the world's
   avatar_energy_policy _energy;
+  // The room's shared reserve (refill()), none until set_shared_policy; a client's follows the
+  // server's.
+  static avatar_shared_policy no_shared() {
+    avatar_shared_policy p;
+    p.enabled = false;
+    return p;
+  }
+  avatar_shared_policy _shared_policy = no_shared();
+  avatar_shared_reserve _shared;
+  bool _shared_made = false;
+  bool _shared_follower = false;
+  // What avatar A is doing, for its refill (avatar_refill_state), and the refill (J) its battery
+  // asks for the coming drive: none without a budget, for a robot's stand-in, or for a robot
+  // whose draw is only shown.
+  avatar_refill_state refill_state(const avatar &a) const;
+  double refill_ask(avatar &a) const;
+  // A's grant settled after its drive: what its battery kept is given, the rest (what it could not
+  // hold, or a grant its drive did not book) goes back.
+  void settle(avatar &a, double refilled_before, double overflow_before);
   cvc::physics::vec3 _gravity{0.0, 0.0, -9.80665};
   double _dt;
   std::unique_ptr<cvc::physics::world> _own; // the world, when this owns it
