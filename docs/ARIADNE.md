@@ -9066,7 +9066,12 @@ processes.max    the most such processes at once (16); past it, a document is re
   Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
   each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
   the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
-  its N MiB)*. Elsewhere no platform confines the process yet, so every entry with a process of its own
+  its N MiB)*. On macOS a sandbox profile refuses the process every file, the network, other
+  processes and the system's services, and the shell checks it the same way. macOS sets no
+  memory limit of its own, so the shell reads the process's memory four times a second and stops
+  it past its cap, *killed: out of memory (past its N MiB)*. A macOS process the shell left
+  running when it ended (it ignored its closed pipe) is stopped when the shell next starts one.
+  Elsewhere no platform confines the process yet, so every entry with a process of its own
   says so: from its first process, from each one it gets when opened again,
   and, for one moved out, from its move. `own` stays off by default until then.
 
