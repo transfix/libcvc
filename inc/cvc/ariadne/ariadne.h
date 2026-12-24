@@ -260,6 +260,20 @@ public:
   // Set once after load, before render/drain; it applies to every action + resident.
   void set_channel_policy(std::vector<std::string> declared, std::vector<std::string> global,
                           bool strict, bool quiet);
+  // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): the capacity and full policy of each `channels:`
+  // entry that declares one, by the name the entry gives (`global`: the channel is the app-root
+  // one, which a program names "/<name>"). A program's first msg-send, msg-close or msg-stats on
+  // such a channel declares it to its scheduler, and the first policy declared for a key holds.
+  // Each call replaces the list (empty: none); set it once after load, beside set_channel_policy.
+  // `capacity` 0 is the undeclared rule's (1024 messages), `full` "" its drop (ChannelDecl's).
+  struct ChannelFlow {
+    std::string name;
+    bool global = false;
+    std::size_t capacity = 0;
+    bool capacity_bytes = false;
+    std::string full;
+  };
+  void set_channel_flow(std::vector<ChannelFlow> flows);
 
   // Feed one input event to the runtime — the host calls this each frame for every event from its
   // input source (e.g. cvc::gl::SdlInput), BEFORE drain(), so the event is delivered to the

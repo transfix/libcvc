@@ -1510,6 +1510,8 @@ std::size_t scheduler::total_pending_messages() const {
   return total;
 }
 
+std::string scheduler::channel_move_refusal(int) const { return {}; } // IO-1: stub
+
 bool scheduler::kill(int pid) {
   check_not_in_kernel("scheduler::kill");
   verify_pump_owner(*this, "scheduler::kill");

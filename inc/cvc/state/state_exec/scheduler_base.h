@@ -25,6 +25,7 @@
 #include <atomic>
 #include <boost/shared_ptr.hpp>
 #include <cstdint>
+#include <cvc/state/state_exec/channel_flow.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/types.h>
 #include <functional>
@@ -151,7 +152,8 @@ struct process_info {
   std::optional<value_t> exit_exception;
   /// Its holds (docs/STATE_EXEC_LOCKS.md 5.10), and what it waits for while waiting: "lock
   /// /<absolute key>" (the request's first key; inspect shows it relative to the caller), "msg
-  /// <channel>", "sleep" or "frame" (gap G-17).
+  /// <channel>", "send <channel>" (a sender parked on a full `wait` channel, IO-1), "sleep" or
+  /// "frame" (gap G-17).
   std::size_t locks_held = 0;
   std::optional<std::string> waiting_on;
   /// The priority the scheduler picks by (the base, or better while it holds a lock a better
@@ -417,6 +419,63 @@ public:
   virtual int deliver_to_receivers(const std::string &path, const value_t &msg) = 0;
   virtual std::optional<value_t> pop_pending_message(const std::string &path) = 0;
   virtual std::size_t pending_message_count(const std::string &path) const = 0;
+
+  // --- Channel flow (IO-1: channel_flow.h; docs/roadmap/ARIADNE_STDIO.md 5.3) ---
+  // These defaults keep no state for any key: every key is undeclared and open, a declaration
+  // and a close are refused, and the stats are the queue's length alone. Both schedulers
+  // override them; a forwarder (group_scheduler_ref) passes them on.
+
+  /// Declare `policy` for `key`, a key homed here. True once it holds (declared now, or the same
+  /// policy was before); false when `key` has another policy (the first declared stays) or its
+  /// home is another group's.
+  virtual bool declare_channel(const std::string &key, const channel_flow_policy &policy) {
+    (void)key;
+    (void)policy;
+    return false;
+  }
+  /// What a program's send of a message of `bytes` payload bytes on `key` comes to now: open
+  /// for a key with no state. A `full` answer is counted as a refusal.
+  virtual send_gate check_send(const std::string &key, std::size_t bytes) {
+    (void)key;
+    (void)bytes;
+    return send_gate::open;
+  }
+  /// Park `pid`, the process being stepped, as a sender on `key`, once check_send said park: it
+  /// waits as a receiver on detail::send_wait_key(key), for at most `seconds` when given (then
+  /// its await_call frame raises TimeoutError), behind the senders parked before it. Once `msg`
+  /// is taken (queued, when a receive made room) the frame gets `reply`; at a close it gets
+  /// {status "error" path reason "closed"}, and `msg` is dropped. False when it can't park.
+  virtual bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                           std::optional<double> seconds) {
+    (void)pid;
+    (void)key;
+    (void)msg;
+    (void)reply;
+    (void)seconds;
+    return false;
+  }
+  /// Close `key` with `code` (one of is_channel_close_code's) and `reason`: 1 when it was open, 0
+  /// when it was closed already, -1 when it can't be closed here (its home is another group's).
+  /// Every process parked on it wakes: a receiver with nil after `done`, else raising; a parked
+  /// sender with the closed reply. What is queued stays, for receivers to drain.
+  virtual int close_channel(const std::string &key, const std::string &code,
+                            const std::string &reason) {
+    (void)key;
+    (void)code;
+    (void)reason;
+    return -1;
+  }
+  /// How `key` ended, or null while it is open. Good until the scheduler next changes.
+  virtual const channel_end *channel_closed(const std::string &key) const {
+    (void)key;
+    return nullptr;
+  }
+  /// (msg-stats ch).
+  virtual channel_stats get_channel_stats(const std::string &key) const {
+    channel_stats s;
+    s.queued = pending_message_count(key);
+    return s;
+  }
 
   // --- Process info (self/ps) ---
   virtual std::vector<process_info> list_processes() const = 0;

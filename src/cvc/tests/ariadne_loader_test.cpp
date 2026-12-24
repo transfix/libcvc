@@ -8030,6 +8030,79 @@ TEST(AriadneChannels, LintDefaultsStrict) {
   EXPECT_FALSE(r.lint.quiet);
 }
 
+// IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): a channel's capacity: and full: policy.
+TEST(AriadneChannels, CapacityAndFullParse) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - plain
+  - channel: jobs
+    capacity: 256
+    full: wait
+  - channel: blobs
+    capacity: 64KiB
+    full: refuse
+  - channel: log
+    full: drop
+  - channel: tiny
+    capacity: 12B
+  - channel: big
+    capacity: 2 MiB
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(loader_warnings(r).empty()) << loader_warnings(r).front();
+  ASSERT_EQ(r.channels.size(), 6u);
+  EXPECT_FALSE(r.channels[0].has_flow());
+  EXPECT_TRUE(r.channels[1].has_flow());
+  EXPECT_EQ(r.channels[1].capacity, 256u);
+  EXPECT_FALSE(r.channels[1].capacity_bytes);
+  EXPECT_EQ(r.channels[1].full, "wait");
+  EXPECT_EQ(r.channels[2].capacity, 64u * 1024u);
+  EXPECT_TRUE(r.channels[2].capacity_bytes);
+  EXPECT_EQ(r.channels[2].full, "refuse");
+  EXPECT_TRUE(r.channels[3].has_flow()); // full: alone declares a policy, capacity the default
+  EXPECT_EQ(r.channels[3].capacity, 0u);
+  EXPECT_EQ(r.channels[3].full, "drop");
+  EXPECT_EQ(r.channels[4].capacity, 12u);
+  EXPECT_TRUE(r.channels[4].capacity_bytes);
+  EXPECT_EQ(r.channels[4].full, "");
+  EXPECT_EQ(r.channels[5].capacity, 2u * 1024u * 1024u);
+  EXPECT_TRUE(r.channels[5].capacity_bytes);
+}
+
+TEST(AriadneChannels, ABadCapacityOrFullWarnsAndIsIgnored) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - channel: zero
+    capacity: 0
+  - channel: words
+    capacity: lots
+  - channel: huge
+    capacity: 2097152
+  - channel: block
+    full: block
+  - channel: half
+    capacity: 8
+    full: sometimes
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.channels.size(), 5u); // each channel is still declared
+  EXPECT_FALSE(r.channels[0].has_flow());
+  EXPECT_FALSE(r.channels[1].has_flow());
+  EXPECT_FALSE(r.channels[2].has_flow());
+  EXPECT_FALSE(r.channels[3].has_flow());
+  EXPECT_EQ(r.channels[4].capacity, 8u); // its good half stands
+  EXPECT_EQ(r.channels[4].full, "");
+  EXPECT_TRUE(has_warning(r, "'zero'")) << "capacity 0";
+  EXPECT_TRUE(has_warning(r, "'words'"));
+  EXPECT_TRUE(has_warning(r, "'huge'"));
+  EXPECT_TRUE(has_warning(r, "'block'"));
+  EXPECT_TRUE(has_warning(r, "'half'"));
+}
+
 TEST(AriadneChannels, MountGrantLowersToLinkHole) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("ch_panel.ari", "root: [ { text: hi } ]\n");
@@ -8091,6 +8164,24 @@ windows:
 )");
   EXPECT_FALSE(r.ok); // strict (default): the undeclared "other.chan" fails the load
   EXPECT_NE(r.error.find("other.chan"), std::string::npos);
+}
+
+// IO-1: msg-close and msg-stats name a channel too.
+TEST(AriadneChannelLint, MsgCloseAndMsgStatsAreChecked) {
+  SKIP_WITHOUT_YAML();
+  for (const char *verb : {"msg-close", "msg-stats"}) {
+    LoadResult r = fresh_load(std::string(R"(
+channels:
+  - nav.done
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: '()") + verb + R"( "closing.chan")'
+)");
+    EXPECT_FALSE(r.ok) << verb;
+    EXPECT_NE(r.error.find("closing.chan"), std::string::npos) << verb << ": " << r.error;
+  }
 }
 
 TEST(AriadneChannelLint, SeesChannelsNestedAnyDepth) {

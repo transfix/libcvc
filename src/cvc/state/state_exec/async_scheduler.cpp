@@ -3826,6 +3826,8 @@ std::string to_string(move_refusal r) {
     return "target closed";
   case move_refusal::unwritable:
     return "unwritable";
+  case move_refusal::channel_flow:
+    return "channel flow";
   }
   return "unknown refusal";
 }

@@ -113,6 +113,14 @@ struct ChannelDecl {
   std::string name;
   bool shared = false;
   bool global = false;
+  // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): `capacity:` (messages, or bytes when
+  // capacity_bytes: `64KiB`) and `full:` (what a send finds when there is no room: "drop",
+  // "refuse" or "wait"). 0 and "" when not written. Either declares the channel's policy
+  // (has_flow), whose unwritten half is the undeclared rule's: 1024 messages, drop.
+  std::size_t capacity = 0;
+  bool capacity_bytes = false;
+  std::string full;
+  bool has_flow() const { return capacity != 0 || !full.empty(); }
 };
 
 // §12 lint / correctness policy (a document-level `lint:` block — part of a broader lint effort,

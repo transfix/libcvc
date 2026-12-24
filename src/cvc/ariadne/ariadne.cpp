@@ -17982,6 +17982,8 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
 }
 
+void Runtime::set_channel_flow(std::vector<ChannelFlow>) {} // IO-1: stub
+
 void Runtime::post_input(const InputEvent &ev) {
   // Submit the input residents on first use so the delivered event is consumed, not dropped, then
   // deliver it. The pump in drain() steps the resident; feed input BEFORE drain() for same-frame

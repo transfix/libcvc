@@ -21078,3 +21078,140 @@ TEST(AriadneIsolatedDocs, F2_ASandboxCannotSetOrGetPriorityAcrossGroups) {
   EXPECT_EQ(info->status, se::process_status::waiting);
   EXPECT_EQ(target_how, "pending");
 }
+
+// ===========================================================================
+// IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3, 6.1): a document's channels: capacity and full policy
+// hold for its programs, and the action lane's time cap bounds a sender parked on a full `wait`
+// channel.
+// ===========================================================================
+
+namespace {
+
+// (why r): a msg-send reply's reason, or "ok" when it has none (its status is the state bus's).
+const std::string kWhy =
+    "(defun why (r) (try (get-attr r \"reason\") (catch (KeyError e) \"ok\")))";
+
+// Run `program` as an action and drain until it ends: "" when it finished, else why not.
+std::string run_to_end(AppRuntime &art, const std::string &program, int seconds = 20) {
+  bool ended = false;
+  std::string how = "timed out";
+  art.run_program("(begin " + kWhy + " " + program + ")", [&](const std::string &h) {
+    ended = true;
+    how = h;
+  });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  while (!ended && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    if (!ended)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return how;
+}
+
+std::string flow_value(cvc::app &app, const std::string &path) {
+  return cvc::state::instance(app)(path).value();
+}
+
+const char *kFlowDoc = "meta: {min_libcvc: 3.4.0}\n"
+                       "channels:\n"
+                       "  - channel: jobs\n"
+                       "    capacity: 1\n"
+                       "    full: refuse\n"
+                       "  - channel: pipe\n"
+                       "    capacity: 1\n"
+                       "    full: wait\n"
+                       "  - channel: bus\n"
+                       "    global: true\n"
+                       "    capacity: 4B\n"
+                       "    full: refuse\n"
+                       "  - free\n"
+                       "root:\n  - text: flow\n";
+
+} // namespace
+
+TEST(AriadneChannelFlow, ADocumentsCapacityAndFullPolicyHoldForItsPrograms) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.flow");
+  art.load(doc.string());
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (msg-send "jobs" "1")
+    (state-set "jobs" (get-attr (msg-send "jobs" "2") "reason"))
+    (msg-send "free" "1")
+    (state-set "free" (why (msg-send "free" "2")))
+    (msg-send "/bus" "abcd")
+    (state-set "bus" (get-attr (msg-send "/bus" "e") "reason"))
+    (let ((s (msg-stats "jobs")))
+      (state-set "stats" (json-encode (list (get-attr s "declared") (get-attr s "capacity")
+                                            (get-attr s "full") (get-attr s "refused")))))
+    (state-set "free_declared" (if (get-attr (msg-stats "free") "declared") "yes" "no"))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.jobs"), "full");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.free"), "ok");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.bus"), "full");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.stats"), R"([true,1,"refuse",1])");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.free_declared"), "no");
+}
+
+TEST(AriadneChannelFlow, AnActionParkedOnAFullWaitChannelGoesOnOnceAnotherReceives) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_wait.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(10.0);
+  AppRuntime art(app, "ui.docs.flowwait");
+  art.load(doc.string());
+  bool sender_ended = false;
+  std::string sender_how = "running";
+  art.run_program("(begin " + kWhy + R"(
+    (msg-send "pipe" "1")
+    (state-set "second" (why (msg-send "pipe" "2")))))",
+                  [&](const std::string &h) {
+                    sender_ended = true;
+                    sender_how = h;
+                  });
+  for (int i = 0; i < 50; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_FALSE(sender_ended) << "the second send waits for room: " << sender_how;
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (set a (get-attr (msg-recv "pipe") "payload"))
+    (set b (get-attr (msg-recv "pipe") "payload"))
+    (state-set "got" (str-concat a b))))"),
+            "");
+  for (int i = 0; i < 500 && !sender_ended; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(sender_how, "");
+  EXPECT_EQ(flow_value(app, "ui.docs.flowwait.got"), "12");
+  EXPECT_EQ(flow_value(app, "ui.docs.flowwait.second"), "ok");
+}
+
+TEST(AriadneChannelFlow, TheActionLanesTimeCapBoundsASenderNobodyReads) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_cap.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(0.3);
+  AppRuntime art(app, "ui.docs.flowcap");
+  art.load(doc.string());
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string how = run_to_end(art, R"((begin
+    (msg-send "pipe" "1")
+    (msg-send "pipe" "2")
+    (state-set "after" "sent")))");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_NE(how.find("TimeoutError"), std::string::npos) << how;
+  EXPECT_LT(took, 10.0);
+  EXPECT_NE(flow_value(app, "ui.docs.flowcap.after"), "sent");
+}

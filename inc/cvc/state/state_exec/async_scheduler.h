@@ -128,7 +128,9 @@ enum class move_refusal : std::uint8_t {
   owner_closing,  ///< its owner's gate is closing (pool.kill_owner)
   shared,         ///< the isolation walk refused it (any verdict but isolated)
   target_closed,  ///< the target refused the post (routed out, destroying, or not a group)
-  unwritable      ///< Stage M: the codec refused to write it (a closure generator)
+  unwritable,     ///< Stage M: the codec refused to write it (a closure generator)
+  channel_flow    ///< IO-1: a parked sender, or a channel with a policy or an end, that a move
+                  ///< can't carry until the codec part of IO-1 (channel_flow.h)
 };
 /// "none", "unknown", "not ready", ..., "shared", "target closed".
 std::string to_string(move_refusal r);
@@ -166,6 +168,8 @@ struct family_check {
   /// checks); shared (the isolation walk: any verdict but isolated).
   /// unwritable: the codec refused to write the family (snapshot_family: a closure generator;
   /// the message says where).
+  /// channel_flow: a member parked as a sender, or waiting on a key with IO-1 state, or a key
+  /// under key_roots has such state (channel_flow.h): the codec carries none of it yet.
   move_refusal what = move_refusal::none;
   int pid = -1;        ///< the member refused (current: the process being stepped)
   int outsider = -1;   ///< shared: the process outside the family that reaches it, if one does

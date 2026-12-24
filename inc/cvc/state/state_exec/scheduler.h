@@ -272,6 +272,11 @@ public:
   /// Number of queued (undelivered) messages for `path`.
   std::size_t pending_message_count(const std::string &path) const;
 
+  /// Why `pid` can't be moved for want of a codec for IO-1's channel state (channel_flow.h), or
+  /// "": it is parked as a sender, or it waits on a key with state, or a key under its chroot has
+  /// state (any key, unchrooted). The coordinator's migrate and snapshot(pid) refuse it.
+  std::string channel_move_refusal(int pid) const;
+
   /// Total queued messages across all paths.
   std::size_t total_pending_messages() const;
 
