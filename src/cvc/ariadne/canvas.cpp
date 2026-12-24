@@ -8,9 +8,11 @@
 #include <cmath>
 #include <cvc/ariadne/canvas.h>
 #include <cvc/ariadne/color_value.h>
+#include <cvc/ariadne/rich_text.h> // CV1b: a text's paragraph, a run's style
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <exception>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -347,12 +349,22 @@ CanvasAffine canvas_view_map(double box_w, double box_h, const CanvasView &view,
 namespace {
 
 // The leaves a shape's reader knows; read_canvas_shape reads only these.
+// The leaves a shape's node is read for, each one value. The number lists (kListLeaves) and a
+// text's runs are read as lists too: a value, or a state list's elements (state-set-tree's).
 constexpr std::string_view kKnownLeaves[] = {
-    "kind",      "x",        "y",      "w",       "h",      "r",      "cx",      "cy",    "rx",
-    "ry",        "x1",       "y1",     "x2",      "y2",     "points", "d",       "text",  "size",
-    "anchor",    "baseline", "src",    "fit",     "auth",   "fill",   "stroke",  "width", "dash",
-    "cap",       "join",     "rule",   "opacity", "parent", "z",      "visible", "hit",   "tip",
-    "translate", "rotate",   "origin", "scale",   "matrix"};
+    "kind",    "x",         "y",        "w",           "h",      "r",       "cx",     "cy",
+    "rx",      "ry",        "x1",       "y1",          "x2",     "y2",      "d",      "text",
+    "size",    "anchor",    "baseline", "src",         "fit",    "auth",    "fill",   "stroke",
+    "width",   "dash",      "cap",      "join",        "rule",   "opacity", "parent", "z",
+    "visible", "hit",       "tip",      "translate",   "rotate", "origin",  "scale",  "matrix",
+    "wrap",    "max_lines", "align",    "line_height", "clip",   "sheet",   "frame",  "sampling"};
+// Number lists, and the most numbers each holds.
+constexpr std::pair<std::string_view, std::size_t> kListLeaves[] = {
+    {"points", 2 * kCanvasMaxPoints}, {"at", 2 * kCanvasMaxInstances},
+    {"frames", kCanvasMaxInstances},  {"angles", kCanvasMaxInstances},
+    {"scales", kCanvasMaxInstances},  {"alphas", kCanvasMaxInstances}};
+// A run's fields, when it is a dict.
+constexpr std::string_view kRunFields[] = {"text", "style", "href", "tooltip", "color", "size"};
 
 bool parse_kind(std::string_view s, CanvasKind &k) {
   static constexpr std::pair<std::string_view, CanvasKind> kKinds[] = {
@@ -360,7 +372,8 @@ bool parse_kind(std::string_view s, CanvasKind &k) {
       {"ellipse", CanvasKind::Ellipse},   {"line", CanvasKind::Line},
       {"polyline", CanvasKind::Polyline}, {"polygon", CanvasKind::Polygon},
       {"path", CanvasKind::Path},         {"text", CanvasKind::Text},
-      {"image", CanvasKind::Image},       {"group", CanvasKind::Group}};
+      {"image", CanvasKind::Image},       {"group", CanvasKind::Group},
+      {"sprites", CanvasKind::Sprites}};
   s = trim(s);
   for (const auto &[n, v] : kKinds)
     if (lower_eq(s, n)) {
@@ -370,24 +383,112 @@ bool parse_kind(std::string_view s, CanvasKind &k) {
   return false;
 }
 
+// An element of a list among a shape's leaves (`<list>.<n>` or `<list>.<n>.<field>`): its own
+// value, and, for a run that is a dict, its fields.
+struct ListElement {
+  const std::string *value = nullptr;
+  bool dict = false; // it has fields (a run's text, style ...), known or not
+  const std::string *fields[std::size(kRunFields)] = {};
+};
+
+// `<n>` at the front of `rest` as a list element's index: decimal, no leading zero, below 2^24.
+// Its length, 0 when there is none.
+std::size_t element_index(std::string_view rest, std::size_t &out) {
+  std::size_t d = 0;
+  out = 0;
+  while (d < rest.size() && rest[d] >= '0' && rest[d] <= '9' && d < 8) {
+    out = out * 10 + static_cast<std::size_t>(rest[d] - '0');
+    ++d;
+  }
+  if (d == 0 || (d > 1 && rest[0] == '0') || out >= (std::size_t(1) << 24) ||
+      (d < rest.size() && rest[d] != '.'))
+    return 0;
+  return d;
+}
+
 // Reads one shape's leaves.
 class ShapeReader {
 public:
   ShapeReader(const std::string &name, const CanvasLeaves &leaves, std::vector<std::string> &warns)
       : leaves_(leaves), warns_(warns) {
     s_.name = name;
+    index_.reserve(leaves.size());
+    for (const auto &[n, t] : leaves_) {
+      index_[n] = &t; // the last one wins
+      const std::size_t dot = n.find('.');
+      if (dot == std::string::npos)
+        continue;
+      const std::string_view head = std::string_view(n).substr(0, dot);
+      const std::string_view rest = std::string_view(n).substr(dot + 1);
+      std::size_t i = 0;
+      const std::size_t d = element_index(rest, i);
+      if (d == 0)
+        continue;
+      const std::string_view field = d < rest.size() ? rest.substr(d + 1) : std::string_view();
+      std::unordered_map<std::size_t, ListElement> *list = nullptr;
+      if (head == "runs" && i <= kCanvasMaxRuns)
+        list = &runs_;
+      for (const auto &[k, max] : kListLeaves)
+        if (head == k && i <= max)
+          list = &lists_[k];
+      if (!list)
+        continue;
+      ListElement &e = (*list)[i];
+      if (field.empty() && d == rest.size()) {
+        e.value = &t;
+        continue;
+      }
+      e.dict = true;
+      for (std::size_t f = 0; f < std::size(kRunFields); ++f)
+        if (field == kRunFields[f])
+          e.fields[f] = &t;
+    }
   }
 
   CanvasShape run();
 
 private:
   const std::string *leaf(std::string_view k) const {
-    const std::string *v = nullptr;
-    for (const auto &[n, t] : leaves_)
-      if (n == k)
-        v = &t; // the last one wins
-    return v;
+    const auto it = index_.find(k);
+    return it == index_.end() ? nullptr : it->second;
   }
+  // A number list: its elements `<k>.0`, `<k>.1` ... (up to the first missing; none past the
+  // list's cap is read) when it has any, else its value, as numbers. False (why_ set) past `max`
+  // numbers, or for one that is not a number or is past 1e9.
+  bool number_leaf(std::string_view k, std::vector<double> &out, std::size_t max) {
+    out.clear();
+    std::string joined;
+    const std::string *t = leaf(k);
+    if (const auto it = lists_.find(k); it != lists_.end() && !it->second.empty()) {
+      for (std::size_t i = 0;; ++i) {
+        const auto e = it->second.find(i);
+        if (e == it->second.end())
+          break;
+        if (e->second.value) {
+          joined += *e->second.value;
+          joined += ' ';
+        }
+      }
+      t = &joined;
+    }
+    if (!t || trim(*t).empty())
+      return true;
+    bool over = false;
+    if (!number_list(*t, out, max, &over)) {
+      why_ = over ? std::string(k) + " has more than " + std::to_string(max) + " numbers"
+                  : std::string(k) + " " + quote_value(*t) + " is not a list of numbers";
+      out.clear();
+      return false;
+    }
+    for (double v : out)
+      if (!in_range(v)) {
+        why_ = std::string(k) + " has a number past 1e9";
+        out.clear();
+        return false;
+      }
+    return true;
+  }
+  bool runs();
   // The shape is left out.
   CanvasShape out(const std::string &why) {
     warns_.push_back("canvas: shape '" + s_.name + "' left out: " + why);
@@ -452,7 +553,62 @@ private:
   std::vector<std::string> &warns_;
   CanvasShape s_;
   std::string why_;
+  std::unordered_map<std::string_view, const std::string *> index_;
+  std::unordered_map<std::size_t, ListElement> runs_;
+  std::unordered_map<std::string_view, std::unordered_map<std::size_t, ListElement>> lists_;
 };
+
+// A text's runs (CV1b): the elements `runs.0`, `runs.1` ... up to the first missing, each a value
+// (its text) or a dict of text, style, href, tooltip, color and size. False (why_ set) past
+// kCanvasMaxRuns runs or kCanvasMaxRunsText bytes; a colour or size that does not parse warns.
+bool ShapeReader::runs() {
+  std::size_t n = 0;
+  while (runs_.count(n))
+    ++n;
+  if (n > kCanvasMaxRuns) {
+    why_ = "it has more than " + std::to_string(kCanvasMaxRuns) + " runs";
+    return false;
+  }
+  std::size_t bytes = 0;
+  s_.runs.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const ListElement &e = runs_.at(i);
+    CanvasRun r;
+    const auto field = [&](std::size_t f) { return e.fields[f]; };
+    if (!e.dict) {
+      if (e.value)
+        r.text = *e.value;
+    } else {
+      if (field(0))
+        r.text = *field(0);
+      if (field(1))
+        r.style = parse_text_style(*field(1));
+      if (field(2))
+        r.href = std::string(trim(*field(2)));
+      if (field(3))
+        r.tooltip = *field(3);
+      if (const std::string *c = field(4); c && !trim(*c).empty()) {
+        if (parse_canvas_color(trim(*c), r.color))
+          r.color_given = true;
+        else
+          bad("runs." + std::to_string(i) + ".color", *c, "a colour");
+      }
+      if (const std::string *z = field(5); z && !trim(*z).empty()) {
+        double x = 0.0;
+        if (whole_number(*z, x) && in_range(x) && x > 0.0)
+          r.size = static_cast<float>(x);
+        else
+          bad("runs." + std::to_string(i) + ".size", *z, "a size in px");
+      }
+    }
+    if ((bytes += r.text.size()) > kCanvasMaxRunsText) {
+      why_ = "its runs' text is longer than " + std::to_string(kCanvasMaxRunsText) + " bytes";
+      return false;
+    }
+    s_.runs.push_back(std::move(r));
+  }
+  return true;
+}
 
 void ShapeReader::style() {
   if (const std::string *t = leaf("fill")) {
@@ -585,6 +741,66 @@ void ShapeReader::style() {
         bad("size", *t, "a size in px");
     }
   }
+  // CV1b: a text's paragraph.
+  {
+    double v = s_.wrap;
+    number("wrap", 0.0, v);
+    s_.wrap = v;
+  }
+  if (const std::string *t = leaf("line_height"); t && !trim(*t).empty()) {
+    double x = 0.0;
+    if (whole_number(*t, x) && x > 0.0 && x <= 100.0)
+      s_.line_height = static_cast<float>(x);
+    else
+      bad("line_height", *t, "a multiple of the size above 0");
+  }
+  if (const std::string *t = leaf("max_lines"); t && !trim(*t).empty()) {
+    double x = 0.0;
+    if (whole_number(*t, x) && x >= 0.0 && x <= 1e6 && x == std::floor(x))
+      s_.max_lines = static_cast<int>(x);
+    else
+      bad("max_lines", *t, "a whole number of lines");
+  }
+  choice("align", s_.align,
+         std::initializer_list<std::pair<P, CanvasAnchor>>{{"start", CanvasAnchor::Start},
+                                                           {"middle", CanvasAnchor::Middle},
+                                                           {"end", CanvasAnchor::End}});
+  // CV1b: a picture's part, its sheet and frame, and its sampling.
+  if (const std::string *t = leaf("clip"); t && !trim(*t).empty()) {
+    std::vector<double> c;
+    if (number_list(*t, c, 4) && c.size() == 4 && in_range(c[0]) && in_range(c[1]) &&
+        in_range(c[2]) && in_range(c[3]) && c[0] >= 0.0 && c[1] >= 0.0 && c[2] > 0.0 &&
+        c[3] > 0.0) {
+      s_.clip_given = true;
+      std::copy(c.begin(), c.end(), s_.clip);
+    } else {
+      bad("clip", *t, "x, y, w, h in the picture's px (w and h above 0)");
+    }
+  }
+  if (const std::string *t = leaf("sheet"); t && !trim(*t).empty()) {
+    std::vector<double> c;
+    if (number_list(*t, c, 2) && c.size() == 2 && c[0] >= 1.0 && c[1] >= 1.0 &&
+        c[0] <= kCanvasMaxSheet && c[1] <= kCanvasMaxSheet && c[0] == std::floor(c[0]) &&
+        c[1] == std::floor(c[1])) {
+      s_.cols = static_cast<int>(c[0]);
+      s_.rows = static_cast<int>(c[1]);
+    } else {
+      bad("sheet", *t, "cols, rows (whole numbers, 1 to 1024)");
+    }
+  }
+  if (const std::string *t = leaf("frame"); t && !trim(*t).empty()) {
+    double x = 0.0;
+    if (whole_number(*t, x) && std::abs(x) <= 1e6 && x == std::floor(x))
+      s_.frame = static_cast<int>(x);
+    else
+      bad("frame", *t, "a whole number");
+  }
+  {
+    bool nearest = s_.nearest;
+    choice("sampling", nearest,
+           std::initializer_list<std::pair<P, bool>>{{"linear", false}, {"nearest", true}});
+    s_.nearest = nearest;
+  }
   if (const std::string *t = leaf("parent"))
     s_.parent = std::string(trim(*t));
   if (const std::string *t = leaf("tip"))
@@ -644,22 +860,14 @@ CanvasShape ShapeReader::run() {
     break;
   case CanvasKind::Polyline:
   case CanvasKind::Polygon: {
-    const std::string *t = leaf("points");
-    if (t && !trim(*t).empty()) {
-      bool over = false;
-      if (!number_list(*t, s_.points, 2 * kCanvasMaxPoints + 1, &over)) {
-        if (over)
-          return out("points has more than " + std::to_string(kCanvasMaxPoints) + " points");
-        return out("points " + quote_value(*t) + " is not a list of numbers");
-      }
-      if (s_.points.size() > 2 * kCanvasMaxPoints)
-        return out("points has more than " + std::to_string(kCanvasMaxPoints) + " points");
-      if (s_.points.size() % 2 == 1)
-        s_.points.pop_back(); // SVG ignores an odd one out
-      for (double v : s_.points)
-        if (!in_range(v))
-          return out("points has a number past 1e9");
-    }
+    if (!number_leaf("points", s_.points, 2 * kCanvasMaxPoints + 1))
+      return out(why_.find("more than") != std::string::npos
+                     ? "points has more than " + std::to_string(kCanvasMaxPoints) + " points"
+                     : why_);
+    if (s_.points.size() > 2 * kCanvasMaxPoints)
+      return out("points has more than " + std::to_string(kCanvasMaxPoints) + " points");
+    if (s_.points.size() % 2 == 1)
+      s_.points.pop_back(); // SVG ignores an odd one out
     break;
   }
   case CanvasKind::Path: {
@@ -684,6 +892,28 @@ CanvasShape ShapeReader::run() {
         return out("its text is longer than " + std::to_string(kCanvasMaxText) + " bytes");
       s_.text = *t;
     }
+    if (g && !runs())
+      return out(why_);
+    break;
+  }
+  case CanvasKind::Sprites: {
+    g = geo_nonneg("w", s_.w) && geo_nonneg("h", s_.h);
+    if (!g)
+      break;
+    // No `at` (or an empty one): no instances, drawn as nothing; a program empties a batch so.
+    if (!number_leaf("at", s_.at, 2 * kCanvasMaxInstances + 1))
+      return out(why_.find("more than") != std::string::npos
+                     ? "at has more than " + std::to_string(kCanvasMaxInstances) + " instances"
+                     : why_);
+    if (s_.at.size() > 2 * kCanvasMaxInstances)
+      return out("at has more than " + std::to_string(kCanvasMaxInstances) + " instances");
+    if (s_.at.size() % 2 == 1)
+      s_.at.pop_back();
+    if (!number_leaf("frames", s_.frames, kCanvasMaxInstances) ||
+        !number_leaf("angles", s_.angles, kCanvasMaxInstances) ||
+        !number_leaf("scales", s_.scales, kCanvasMaxInstances) ||
+        !number_leaf("alphas", s_.alphas, kCanvasMaxInstances))
+      return out(why_);
     break;
   }
   case CanvasKind::Image:
@@ -736,7 +966,7 @@ state *find_through(state *from, const std::string &rel, bool *live,
 
 CanvasShape read_canvas_shape(state &shapes, const std::string &name,
                               std::vector<std::string> &warns, bool *live) {
-  std::vector<state::state_ptr> pins, leaf_pins;
+  std::vector<state::state_ptr> pins, leaf_pins, el_pins;
   state *node = find_through(&shapes, name, live, pins);
   CanvasLeaves leaves;
   if (node) {
@@ -749,6 +979,37 @@ CanvasShape read_canvas_shape(state &shapes, const std::string &name,
         }
       }
     }
+    // A list (the number lists, a text's runs) as the dotted leaves parse_canvas_shape reads, so
+    // either way reads the same: its value as `<k>`, each element `<k>.<n>` up to the list's cap,
+    // and a run's fields `runs.<n>.<field>` (a run with any is a dict).
+    const auto list = [&](std::string_view k, std::size_t max, bool fields) {
+      state *n = find_through(node, std::string(k), live, leaf_pins);
+      if (!n)
+        return;
+      try {
+        leaves.emplace_back(std::string(k), n->value());
+        for (const std::string &c : n->childNames()) {
+          std::size_t i = 0;
+          if (element_index(c, i) != c.size() || i > max)
+            continue;
+          state *e = find_through(n, c, live, el_pins);
+          if (!e)
+            continue;
+          const std::string at = std::string(k) + "." + c;
+          leaves.emplace_back(at, e->value());
+          if (!fields)
+            continue;
+          std::vector<state::state_ptr> f_pins;
+          for (const std::string &f : e->childNames())
+            if (state *fv = find_through(e, f, live, f_pins))
+              leaves.emplace_back(at + "." + f, fv->value());
+        }
+      } catch (const std::exception &) {
+      }
+    };
+    for (const auto &[k, max] : kListLeaves)
+      list(k, max, false);
+    list("runs", kCanvasMaxRuns, true);
   }
   return parse_canvas_shape(name, leaves, warns);
 }
@@ -788,34 +1049,100 @@ std::array<float, 2> canvas_measure_default(const std::string &text, float size_
   return {0.6f * size_px * static_cast<float>(n), 1.2f * size_px};
 }
 
+namespace {
+
+// The part of a picture (iw x ih px) a clip and a sheet's frame pick: x0 y0 x1 y1 in picture px.
+// The clip is held to the picture; a frame past the sheet's cells wraps. False when it is empty.
+bool picture_part(bool clip_given, const float clip[4], int cols, int rows, long long frame, int iw,
+                  int ih, double out[4]) {
+  double x0 = 0.0, y0 = 0.0, x1 = iw, y1 = ih;
+  if (clip_given) {
+    const double w = iw, h = ih;
+    x0 = std::clamp(static_cast<double>(clip[0]), 0.0, w);
+    y0 = std::clamp(static_cast<double>(clip[1]), 0.0, h);
+    x1 = std::clamp(static_cast<double>(clip[0]) + clip[2], 0.0, w);
+    y1 = std::clamp(static_cast<double>(clip[1]) + clip[3], 0.0, h);
+  }
+  if (cols > 0 && rows > 0) {
+    const long long n = static_cast<long long>(cols) * rows;
+    long long f = frame % n;
+    if (f < 0)
+      f += n;
+    const double cw = (x1 - x0) / cols, ch = (y1 - y0) / rows;
+    x0 += cw * static_cast<double>(f % cols);
+    y0 += ch * static_cast<double>(f / cols);
+    x1 = x0 + cw;
+    y1 = y0 + ch;
+  }
+  out[0] = x0;
+  out[1] = y0;
+  out[2] = x1;
+  out[3] = y1;
+  return x1 > x0 && y1 > y0;
+}
+
+void part_uv(const double part[4], int iw, int ih, float uv[8]) {
+  const float u0 = static_cast<float>(part[0] / iw), v0 = static_cast<float>(part[1] / ih);
+  const float u1 = static_cast<float>(part[2] / iw), v1 = static_cast<float>(part[3] / ih);
+  const float r[8] = {u0, v0, u1, v0, u1, v1, u0, v1};
+  std::copy(r, r + 8, uv);
+}
+
+} // namespace
+
 CanvasImage canvas_image_placed(const CanvasImage &im, int img_w, int img_h) {
   CanvasImage r = im;
-  if (im.fit == CanvasFit::Fill || img_w <= 0 || img_h <= 0)
+  if (img_w <= 0 || img_h <= 0)
     return r;
+  double part[4];
+  if (!picture_part(im.clip_given, im.clip, im.cols, im.rows, im.frame, img_w, img_h, part)) {
+    for (int k = 2; k < 8; k += 2) { // nothing of the picture: nothing drawn
+      r.quad[k] = r.quad[0];
+      r.quad[k + 1] = r.quad[1];
+    }
+    return r;
+  }
+  part_uv(part, img_w, img_h, r.uv);
+  if (im.fit == CanvasFit::Fill)
+    return r;
+  const double pw = part[2] - part[0], ph = part[3] - part[1];
   const double ux = im.quad[2] - im.quad[0], uy = im.quad[3] - im.quad[1];
   const double vx = im.quad[6] - im.quad[0], vy = im.quad[7] - im.quad[1];
   const double bw = std::hypot(ux, uy), bh = std::hypot(vx, vy);
   if (!(bw > 0.0) || !(bh > 0.0))
     return r;
-  const double sw = bw / img_w, sh = bh / img_h;
+  const double sw = bw / pw, sh = bh / ph;
   if (im.fit == CanvasFit::Contain) {
     const double s = std::min(sw, sh);
-    const double fw = img_w * s / bw, fh = img_h * s / bh; // shares of the box
+    const double fw = pw * s / bw, fh = ph * s / bh; // shares of the box
     const double u0 = (1.0 - fw) / 2.0, v0 = (1.0 - fh) / 2.0;
     const double us[4] = {u0, u0 + fw, u0 + fw, u0}, vs[4] = {v0, v0, v0 + fh, v0 + fh};
     for (int i = 0; i < 4; ++i) {
       r.quad[2 * i] = static_cast<float>(im.quad[0] + ux * us[i] + vx * vs[i]);
       r.quad[2 * i + 1] = static_cast<float>(im.quad[1] + uy * us[i] + vy * vs[i]);
     }
-  } else { // cover: the quad kept, the picture cropped to its middle
+  } else { // cover: the quad kept, the part cropped to its middle
     const double s = std::max(sw, sh);
-    const double fu = bw / (img_w * s), fv = bh / (img_h * s);
-    const float u0 = static_cast<float>((1.0 - fu) / 2.0), u1 = static_cast<float>(1.0 - u0);
-    const float v0 = static_cast<float>((1.0 - fv) / 2.0), v1 = static_cast<float>(1.0 - v0);
+    const double fu = bw / (pw * s), fv = bh / (ph * s);
+    const double pu0 = r.uv[0], pv0 = r.uv[1], du = r.uv[2] - r.uv[0], dv = r.uv[7] - r.uv[1];
+    const float u0 = static_cast<float>(pu0 + du * (1.0 - fu) / 2.0);
+    const float u1 = static_cast<float>(pu0 + du * (1.0 + fu) / 2.0);
+    const float v0 = static_cast<float>(pv0 + dv * (1.0 - fv) / 2.0);
+    const float v1 = static_cast<float>(pv0 + dv * (1.0 + fv) / 2.0);
     const float uv[8] = {u0, v0, u1, v0, u1, v1, u0, v1};
     std::copy(uv, uv + 8, r.uv);
   }
   return r;
+}
+
+bool canvas_sprite_uv(const CanvasSprites &s, std::size_t i, int img_w, int img_h, float uv[8]) {
+  double part[4];
+  const long long frame = i < s.frames.size() ? s.frames[i] : 0;
+  if (img_w <= 0 || img_h <= 0 ||
+      !picture_part(s.clip_given, s.clip, s.cols, s.rows, frame, img_w, img_h, part))
+    return false;
+  part_uv(part, img_w, img_h, uv);
+  return true;
 }
 
 namespace {
@@ -842,10 +1169,11 @@ CanvasColor with_opacity(CanvasColor c, float o) {
   return c;
 }
 
-void push_vertex(CanvasFill &f, double x, double y, std::uint32_t rgba) {
-  f.xy.push_back(static_cast<float>(x));
-  f.xy.push_back(static_cast<float>(y));
-  f.rgba.push_back(rgba);
+void push_vertex(std::vector<double> &xy, std::vector<std::uint32_t> &rgba, double x, double y,
+                 std::uint32_t c) {
+  xy.push_back(x);
+  xy.push_back(y);
+  rgba.push_back(c);
 }
 
 // A convex polygon (x y t ...) clipped to t >= lo (keep_above) or t <= lo.
@@ -867,22 +1195,23 @@ std::vector<double> clip_t(const std::vector<double> &poly, double lo, bool keep
   return res;
 }
 
-// The trapezoids as triangles: one colour, or the gradient's colour at each vertex, split at its
-// stops so that blending the vertices' colours gives it exactly.
-void triangles(CanvasFill &f, const std::vector<Trapezoid> &traps) {
+// The trapezoids as triangles (into xy, f's colours into f.rgba): one colour, or the gradient's
+// colour at each vertex, split at its stops so that blending the vertices' colours gives it
+// exactly. f.gt is in the same units as the trapezoids.
+void triangles(CanvasFill &f, std::vector<double> &xy, const std::vector<Trapezoid> &traps) {
   const std::uint32_t flat = canvas_pack(f.color);
   for (const Trapezoid &t : traps) {
     const double q[8] = {t.x0l, t.y0, t.x0r, t.y0, t.x1r, t.y1, t.x1l, t.y1};
     if (!f.gradient) {
       if (t.x0r > t.x0l) {
-        push_vertex(f, q[0], q[1], flat);
-        push_vertex(f, q[2], q[3], flat);
-        push_vertex(f, q[4], q[5], flat);
+        push_vertex(xy, f.rgba, q[0], q[1], flat);
+        push_vertex(xy, f.rgba, q[2], q[3], flat);
+        push_vertex(xy, f.rgba, q[4], q[5], flat);
       }
       if (t.x1r > t.x1l) {
-        push_vertex(f, q[0], q[1], flat);
-        push_vertex(f, q[4], q[5], flat);
-        push_vertex(f, q[6], q[7], flat);
+        push_vertex(xy, f.rgba, q[0], q[1], flat);
+        push_vertex(xy, f.rgba, q[4], q[5], flat);
+        push_vertex(xy, f.rgba, q[6], q[7], flat);
       }
       continue;
     }
@@ -911,42 +1240,220 @@ void triangles(CanvasFill &f, const std::vector<Trapezoid> &traps) {
         const std::size_t idx[3] = {0, i, i + 1};
         for (std::size_t k : idx)
           push_vertex(
-              f, part[3 * k], part[3 * k + 1],
+              xy, f.rgba, part[3 * k], part[3 * k + 1],
               canvas_pack(canvas_gradient_color(f.grad, static_cast<float>(part[3 * k + 2]))));
       }
     }
   }
 }
 
-// Contours to canvas units.
-std::vector<std::vector<double>> to_canvas(const std::vector<Contour> &cs, const CanvasAffine &w) {
+std::vector<std::vector<double>> outlines_of(const std::vector<Contour> &cs) {
   std::vector<std::vector<double>> out;
   out.reserve(cs.size());
-  for (const Contour &c : cs) {
-    std::vector<double> p(c.pts.size());
-    for (std::size_t i = 0; i + 1 < c.pts.size(); i += 2)
-      w.apply(c.pts[i], c.pts[i + 1], p[i], p[i + 1]);
-    out.push_back(std::move(p));
+  for (const Contour &c : cs)
+    out.push_back(c.pts);
+  return out;
+}
+
+// Points (x y x y ...) moved by `w`, in place.
+void place_points(std::vector<double> &pts, const CanvasAffine &w) {
+  for (std::size_t k = 0; k + 1 < pts.size(); k += 2) {
+    double x = 0, y = 0;
+    w.apply(pts[k], pts[k + 1], x, y);
+    pts[k] = x;
+    pts[k + 1] = y;
+  }
+}
+// Points moved by `w`, as floats.
+std::vector<float> placed_floats(const std::vector<double> &pts, const CanvasAffine &w) {
+  std::vector<float> out(pts.size());
+  for (std::size_t k = 0; k + 1 < pts.size(); k += 2) {
+    double x = 0, y = 0;
+    w.apply(pts[k], pts[k + 1], x, y);
+    out[k] = static_cast<float>(x);
+    out[k + 1] = static_cast<float>(y);
   }
   return out;
 }
 
-std::vector<std::vector<float>> to_float(const std::vector<std::vector<double>> &cs) {
-  std::vector<std::vector<float>> out;
-  out.reserve(cs.size());
-  for (const auto &c : cs) {
-    std::vector<float> &o = out.emplace_back();
-    o.reserve(c.size());
-    for (double v : c)
-      o.push_back(static_cast<float>(v));
-  }
-  return out;
+// The direction a map turns an angle's (radians) into, as an angle; `a` when it collapses it.
+float turned(const CanvasAffine &m, double a) {
+  const double dx = std::cos(a), dy = std::sin(a);
+  const double vx = m.a * dx + m.c * dy, vy = m.b * dx + m.d * dy;
+  if (vx == 0.0 && vy == 0.0)
+    return static_cast<float>(a);
+  return static_cast<float>(std::atan2(vy, vx));
 }
+
+bool same_paint(const CanvasPaint &a, const CanvasPaint &b) {
+  return a.kind == b.kind && a.color == b.color && a.gradient.angle == b.gradient.angle &&
+         a.gradient.colors == b.gradient.colors && a.gradient.at == b.gradient.at;
+}
+
+bool same_path(const std::vector<CanvasPathSeg> &a, const std::vector<CanvasPathSeg> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (a[i].op != b[i].op || !std::equal(a[i].v, a[i].v + 7, b[i].v))
+      return false;
+  return true;
+}
+
+// Whether two shapes draw the same in their own units: every leaf but their place (name,
+// transform, parent, z, hit, tip) and what their opacity and visibility resolve to, which the
+// builder compares as the walk resolved them.
+bool same_drawing(const CanvasShape &a, const CanvasShape &b) {
+  return a.kind == b.kind && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && a.r == b.r &&
+         a.cx == b.cx && a.cy == b.cy && a.rx == b.rx && a.ry == b.ry && a.x1 == b.x1 &&
+         a.y1 == b.y1 && a.x2 == b.x2 && a.y2 == b.y2 && a.points == b.points &&
+         same_path(a.path, b.path) && a.text == b.text && a.size == b.size &&
+         a.anchor == b.anchor && a.baseline == b.baseline && a.src == b.src && a.auth == b.auth &&
+         a.fit == b.fit && a.runs == b.runs && a.wrap == b.wrap && a.max_lines == b.max_lines &&
+         a.align == b.align && a.line_height == b.line_height && a.clip_given == b.clip_given &&
+         std::equal(a.clip, a.clip + 4, b.clip) && a.cols == b.cols && a.rows == b.rows &&
+         a.frame == b.frame && a.nearest == b.nearest && a.at == b.at && a.frames == b.frames &&
+         a.angles == b.angles && a.scales == b.scales && a.alphas == b.alphas &&
+         same_paint(a.fill, b.fill) && same_paint(a.stroke, b.stroke) &&
+         a.fill_given == b.fill_given && a.stroke_given == b.stroke_given && a.width == b.width &&
+         a.dash == b.dash && a.cap == b.cap && a.join == b.join && a.rule == b.rule;
+}
+
+// A text's paragraph laid out (section 13.3): its runs (a plain text one run) by rich_text.h, at
+// each run's size, its lines aligned in its box, its box placed by its anchor and baseline. In px
+// from its anchor, upright; the builder places the anchor and the turn.
+CanvasText lay_out_text(const CanvasShape &s, float opacity, const CanvasBuildOptions &opt) {
+  CanvasText t;
+  t.size_px = s.size > 0.0f ? s.size : opt.text_size;
+  const CanvasColor base =
+      s.fill_given && s.fill.kind == CanvasPaint::Kind::Color ? s.fill.color : opt.text_color;
+  t.rgba = canvas_pack(with_opacity(base, opacity));
+  t.anchor = s.anchor;
+  t.baseline = s.baseline;
+  std::vector<CanvasRun> one;
+  const std::vector<CanvasRun> *rs = &s.runs;
+  if (s.runs.empty()) {
+    one.emplace_back();
+    one.back().text = s.text;
+    rs = &one;
+  }
+  // The runs with text, as rich_text.h takes them. Each one's style carries its place + 1 above
+  // its 8 style bits, so the measure knows its size; 0 there is the ellipsis, in the text's own.
+  std::vector<TextRun> runs;
+  std::vector<std::size_t> run_of; // runs's index -> rs's
+  for (std::size_t i = 0; i < rs->size(); ++i) {
+    const CanvasRun &r = (*rs)[i];
+    if (r.text.empty())
+      continue;
+    t.text += r.text;
+    TextRun tr;
+    tr.text = r.text;
+    tr.style = (r.style & 0xFFu) | (static_cast<unsigned>(runs.size() + 1) << 8);
+    if (!r.href.empty()) {
+      tr.link = static_cast<int>(t.links.size());
+      t.links.push_back(r.href);
+      t.link_tips.push_back(r.tooltip.empty() ? r.href : r.tooltip);
+    }
+    runs.push_back(std::move(tr));
+    run_of.push_back(i);
+  }
+  if (runs.empty())
+    return t;
+  const auto size_of = [&](std::size_t run) {
+    if (run >= runs.size())
+      return t.size_px;
+    const float z = (*rs)[run_of[run]].size;
+    return z > 0.0f ? z : t.size_px;
+  };
+  const RichMeasure measure = [&](const std::string &text, unsigned style) {
+    const unsigned at = style >> 8;
+    const float size = size_of(at == 0 ? RichPiece::kEllipsisRun : at - 1);
+    const unsigned bits = style & 0xFFu;
+    if (opt.measure_styled)
+      return opt.measure_styled(text, size, bits)[0];
+    if (opt.measure)
+      return opt.measure(text, size)[0];
+    return canvas_measure_default(text, size)[0];
+  };
+  const RichLayout lay =
+      layout_rich_text(runs, static_cast<float>(s.wrap), s.max_lines, measure, RichImageWidth());
+  // Lines line_height times their largest size apart; a line's pieces share a baseline, 0.8 of
+  // its largest size below its half-leading.
+  float top = 0.0f;
+  for (const RichLine &l : lay.lines) {
+    float big = 0.0f;
+    for (const RichPiece &p : l.pieces)
+      big = std::max(big, size_of(p.run));
+    if (!(big > 0.0f))
+      big = t.size_px;
+    const float lh = big * s.line_height;
+    const float baseline = top + (lh - big) / 2.0f + 0.8f * big;
+    float dx = 0.0f;
+    if (s.align == CanvasAnchor::Middle)
+      dx = (lay.width - l.width) / 2.0f;
+    else if (s.align == CanvasAnchor::End)
+      dx = lay.width - l.width;
+    for (const RichPiece &p : l.pieces) {
+      CanvasTextPiece q;
+      q.text = p.text;
+      q.x = dx + p.x;
+      q.w = p.w;
+      q.size_px = size_of(p.run);
+      q.y = baseline - 0.8f * q.size_px;
+      q.line_y = top;
+      q.line_h = lh;
+      q.rgba = t.rgba;
+      if (p.run < runs.size()) {
+        const CanvasRun &r = (*rs)[run_of[p.run]];
+        q.style = r.style;
+        q.link = runs[p.run].link;
+        if (r.color_given)
+          q.rgba = canvas_pack(with_opacity(r.color, opacity));
+      }
+      t.pieces.push_back(std::move(q));
+    }
+    top += lh;
+  }
+  t.box_w = lay.width;
+  t.box_h = top;
+  if (s.anchor == CanvasAnchor::Middle)
+    t.box_x = -t.box_w / 2.0f;
+  else if (s.anchor == CanvasAnchor::End)
+    t.box_x = -t.box_w;
+  if (s.baseline == CanvasBaseline::Middle)
+    t.box_y = -t.box_h / 2.0f;
+  else if (s.baseline == CanvasBaseline::Bottom)
+    t.box_y = -t.box_h;
+  return t;
+}
+
+// A prim's points in its shape's own units, as doubles, so that placing them loses nothing: a
+// fill's triangles and outlines, a hairline's points.
+struct KeptPoints {
+  std::vector<double> xy;
+  std::vector<std::vector<double>> contours;
+};
+
+// A shape's drawing in its own units, as the builder made it (and a CanvasBuilder keeps it).
+struct Kept {
+  CanvasShape shape;    // as made: what the next build compares (kept ones only)
+  double scale = 0.0;   // px a unit it was flattened at
+  float opacity = 1.0f; // its opacity and visibility as resolved
+  bool shown = false;
+  std::size_t vertices = 0;       // what it took of the canvas's vertices
+  std::size_t work = 0;           // and of its sweep's work
+  bool hide = false;              // its fill or stroke took more work than a canvas may spend
+  std::uint64_t used = 0;         // the last build that drew it
+  CanvasShapeGeometry geo;        // its box and stroke width; fill, strokes and quads in its units
+  std::vector<CanvasPrim> prims;  // in its own units (a text's anchor and turn are placed)
+  std::vector<KeptPoints> points; // one a prim
+};
+using KeptMap = std::unordered_map<std::string, Kept>;
 
 class Builder {
 public:
-  Builder(CanvasGeometry &g, const CanvasBuildOptions &opt, std::vector<std::string> &warns)
-      : g_(g), opt_(opt), warns_(warns) {
+  Builder(CanvasGeometry &g, const CanvasBuildOptions &opt, std::vector<std::string> &warns,
+          KeptMap *kept, CanvasBuildStats &stats, std::uint64_t build = 0)
+      : g_(g), opt_(opt), warns_(warns), kept_(kept), stats_(stats), build_(build) {
     budget_.left = kCanvasMaxVertices;
   }
   void run();
@@ -954,11 +1461,20 @@ public:
 private:
   void resolve();
   void sort_and_walk();
-  bool geometry(int i); // false: the canvas's budget is spent
+  // Shape i's drawing in its own units, into k. False: the canvas's vertex budget is spent.
+  bool make(int i, Kept &k);
+  // Shape i's kept drawing placed by its transform, into the geometry (its prims moved out of k
+  // when `take`).
+  void place(int i, Kept &k, bool take);
+  bool reusable(int i, const Kept &k) const;
+  double scale_of(int i) const { return opt_.px_per_unit * g_.geo[i].world.max_scale(); }
 
   CanvasGeometry &g_;
   const CanvasBuildOptions &opt_;
   std::vector<std::string> &warns_;
+  KeptMap *kept_; // null: nothing kept (build_canvas)
+  CanvasBuildStats &stats_;
+  std::uint64_t build_; // this build's number: what it draws is stamped with it
   Budget budget_;
   std::size_t work_ = kSweepWork;
 };
@@ -1090,11 +1606,22 @@ void Builder::sort_and_walk() {
   }
 }
 
-bool Builder::geometry(int i) {
+bool Builder::make(int i, Kept &k) {
   const CanvasShape &s = g_.shapes[i];
-  CanvasShapeGeometry &geo = g_.geo[i];
-  const double scale = opt_.px_per_unit * geo.world.max_scale();
-  double tol = scale > 0.0 && std::isfinite(scale) ? 0.25 / scale : 0.25;
+  const CanvasShapeGeometry &walked = g_.geo[i];
+  CanvasShapeGeometry &geo = k.geo;
+  k.scale = scale_of(i);
+  k.opacity = walked.opacity;
+  k.shown = walked.shown;
+  const bool shown = walked.shown;
+  const float opacity = walked.opacity;
+  const std::size_t budget0 = budget_.left, work0 = work_;
+  const auto done = [&](bool ok) {
+    k.vertices = budget0 - budget_.left;
+    k.work = work0 - work_;
+    return ok;
+  };
+  double tol = k.scale > 0.0 && std::isfinite(k.scale) ? 0.25 / k.scale : 0.25;
   if (!(tol > 0.0) || !std::isfinite(tol))
     tol = 0.25;
   std::vector<Contour> cs;
@@ -1131,22 +1658,14 @@ bool Builder::geometry(int i) {
     ok = flatten_path(s.path, tol, budget_, cs);
     break;
   case CanvasKind::Text: {
-    if (!geo.shown || s.text.empty())
-      return true;
-    CanvasText t;
-    double x = 0, y = 0;
-    geo.world.apply(s.x, s.y, x, y);
-    t.x = static_cast<float>(x);
-    t.y = static_cast<float>(y);
-    t.size_px = s.size > 0.0f ? s.size : opt_.text_size;
-    CanvasColor c =
-        s.fill_given && s.fill.kind == CanvasPaint::Kind::Color ? s.fill.color : opt_.text_color;
-    t.rgba = canvas_pack(with_opacity(c, geo.opacity));
-    t.anchor = s.anchor;
-    t.baseline = s.baseline;
-    t.text = s.text;
-    g_.prims.push_back({i, std::move(t)});
-    return true;
+    if (!shown)
+      return done(true);
+    CanvasText t = lay_out_text(s, opacity, opt_);
+    if (t.text.empty())
+      return done(true);
+    k.prims.push_back({i, std::move(t)});
+    k.points.emplace_back();
+    return done(true);
   }
   case CanvasKind::Image: {
     geo.bx0 = s.x;
@@ -1155,117 +1674,155 @@ bool Builder::geometry(int i) {
     geo.by1 = s.y + s.h;
     geo.has_box = true;
     if (!budget_.take(4))
-      return false;
-    const double lx[4] = {s.x, s.x + s.w, s.x + s.w, s.x};
-    const double ly[4] = {s.y, s.y, s.y + s.h, s.y + s.h};
+      return done(false);
+    geo.fill.push_back({s.x, s.y, s.x + s.w, s.y, s.x + s.w, s.y + s.h, s.x, s.y + s.h});
+    if (!shown || !(s.w > 0.0) || !(s.h > 0.0) || s.src.empty())
+      return done(true);
     CanvasImage im;
-    std::vector<double> quad(8);
-    for (int k = 0; k < 4; ++k) {
-      geo.world.apply(lx[k], ly[k], quad[2 * k], quad[2 * k + 1]);
-      im.quad[2 * k] = static_cast<float>(quad[2 * k]);
-      im.quad[2 * k + 1] = static_cast<float>(quad[2 * k + 1]);
-    }
-    geo.fill.push_back(std::move(quad));
-    if (!geo.shown || !(s.w > 0.0) || !(s.h > 0.0) || s.src.empty())
-      return true;
     im.image = s.src;
-    im.opacity = geo.opacity;
+    im.opacity = opacity;
     im.fit = s.fit;
-    g_.prims.push_back({i, std::move(im)});
-    return true;
+    im.clip_given = s.clip_given;
+    for (int c = 0; c < 4; ++c)
+      im.clip[c] = static_cast<float>(s.clip[c]);
+    im.cols = s.cols;
+    im.rows = s.rows;
+    im.frame = s.frame;
+    im.nearest = s.nearest;
+    k.prims.push_back({i, std::move(im)});
+    k.points.emplace_back();
+    return done(true);
+  }
+  case CanvasKind::Sprites: {
+    // Each instance w x h about its centre, scaled and turned there (as `rotate` turns).
+    const std::size_t n = s.at.size() / 2;
+    if (!budget_.take(4 * n))
+      return done(false);
+    const auto pick = [](const std::vector<double> &v, std::size_t j, double dflt) {
+      return v.empty() ? dflt : v[std::min(j, v.size() - 1)];
+    };
+    geo.quads.resize(8 * n);
+    for (std::size_t j = 0; j < n; ++j) {
+      const double cx = s.at[2 * j], cy = s.at[2 * j + 1];
+      const double sc = pick(s.scales, j, 1.0);
+      const double a = pick(s.angles, j, 0.0) * kPi / 180.0;
+      const double c = std::cos(a), sn = std::sin(a);
+      const double hw = s.w * sc / 2.0, hh = s.h * sc / 2.0;
+      const double lx[4] = {-hw, hw, hw, -hw}, ly[4] = {-hh, -hh, hh, hh};
+      for (int q = 0; q < 4; ++q) {
+        const double x = cx + c * lx[q] - sn * ly[q], y = cy + sn * lx[q] + c * ly[q];
+        geo.quads[8 * j + 2 * q] = x;
+        geo.quads[8 * j + 2 * q + 1] = y;
+        if (!geo.has_box) {
+          geo.bx0 = geo.bx1 = x;
+          geo.by0 = geo.by1 = y;
+          geo.has_box = true;
+        }
+        geo.bx0 = std::min(geo.bx0, x);
+        geo.bx1 = std::max(geo.bx1, x);
+        geo.by0 = std::min(geo.by0, y);
+        geo.by1 = std::max(geo.by1, y);
+      }
+    }
+    if (!shown || n == 0 || !(s.w > 0.0) || !(s.h > 0.0) || s.src.empty())
+      return done(true);
+    CanvasSprites sp;
+    sp.image = s.src;
+    sp.clip_given = s.clip_given;
+    for (int c = 0; c < 4; ++c)
+      sp.clip[c] = static_cast<float>(s.clip[c]);
+    sp.cols = s.cols;
+    sp.rows = s.rows;
+    sp.nearest = s.nearest;
+    sp.frames.resize(n);
+    sp.alphas.resize(n);
+    for (std::size_t j = 0; j < n; ++j) {
+      sp.frames[j] = static_cast<std::int32_t>(std::floor(pick(s.frames, j, s.frame)));
+      sp.alphas[j] = static_cast<float>(std::clamp(pick(s.alphas, j, 1.0), 0.0, 1.0)) * opacity;
+    }
+    k.prims.push_back({i, std::move(sp)});
+    k.points.emplace_back();
+    return done(true);
   }
   case CanvasKind::Group:
-    return true;
+    return done(true);
   }
   if (!ok) {
     budget_.left = 0;
-    return false;
+    return done(false);
   }
   // Its bounding box, in its own units.
   for (const Contour &c : cs)
-    for (std::size_t k = 0; k + 1 < c.pts.size(); k += 2) {
+    for (std::size_t q = 0; q + 1 < c.pts.size(); q += 2) {
       if (!geo.has_box) {
-        geo.bx0 = geo.bx1 = c.pts[k];
-        geo.by0 = geo.by1 = c.pts[k + 1];
+        geo.bx0 = geo.bx1 = c.pts[q];
+        geo.by0 = geo.by1 = c.pts[q + 1];
         geo.has_box = true;
       }
-      geo.bx0 = std::min(geo.bx0, c.pts[k]);
-      geo.bx1 = std::max(geo.bx1, c.pts[k]);
-      geo.by0 = std::min(geo.by0, c.pts[k + 1]);
-      geo.by1 = std::max(geo.by1, c.pts[k + 1]);
+      geo.bx0 = std::min(geo.bx0, c.pts[q]);
+      geo.bx1 = std::max(geo.bx1, c.pts[q]);
+      geo.by0 = std::min(geo.by0, c.pts[q + 1]);
+      geo.by1 = std::max(geo.by1, c.pts[q + 1]);
     }
   const bool closed = closed_kind(s, cs);
   const bool has_fill =
       s.kind != CanvasKind::Line &&
       (s.fill_given ? s.fill.kind != CanvasPaint::Kind::None : closed && !s.stroke_given);
   const bool has_stroke = s.stroke_given ? s.stroke.kind == CanvasPaint::Kind::Color : !closed;
-  // The fill.
+  // The fill: triangulated in its own units (an affine map keeps triangles triangles).
   if (has_fill) {
     std::vector<Contour> fc = cs;
     for (Contour &c : fc)
       c.closed = true;
-    geo.fill = to_canvas(fc, geo.world);
-    if (geo.shown) {
+    geo.fill = outlines_of(fc);
+    if (shown) {
       CanvasFill f;
+      KeptPoints kp;
       f.rule = s.rule;
-      f.contours = to_float(geo.fill);
       if (s.fill_given && s.fill.kind == CanvasPaint::Kind::Gradient) {
-        CanvasAffine inv;
+        f.gradient = true;
+        f.grad = s.fill.gradient;
+        for (CanvasColor &c : f.grad.colors)
+          c.a *= opacity;
         const double bw = geo.bx1 - geo.bx0, bh = geo.by1 - geo.by0;
-        if (geo.world.invert(inv)) {
-          f.gradient = true;
-          f.grad = s.fill.gradient;
-          for (CanvasColor &c : f.grad.colors)
-            c.a *= geo.opacity;
-          const double a = f.grad.angle * kPi / 180.0;
-          const double dx = std::sin(a), dy = opt_.y_up ? std::cos(a) : -std::cos(a);
-          const double len = std::abs(bw * dx) + std::abs(bh * dy);
-          const double mx = geo.bx0 + bw / 2.0, my = geo.by0 + bh / 2.0;
-          double t0 = 0, t1 = 0, t2 = 0.5;
-          if (len > 0.0) {
-            t0 = dx / len;
-            t1 = dy / len;
-            t2 = 0.5 - (mx * dx + my * dy) / len;
-          }
-          f.gt[0] = t0 * inv.a + t1 * inv.b;
-          f.gt[1] = t0 * inv.c + t1 * inv.d;
-          f.gt[2] = t0 * inv.e + t1 * inv.f + t2;
-        } else {
-          f.color = with_opacity(s.fill.gradient.colors.front(), geo.opacity);
+        const double a = f.grad.angle * kPi / 180.0;
+        const double dx = std::sin(a), dy = opt_.y_up ? std::cos(a) : -std::cos(a);
+        const double len = std::abs(bw * dx) + std::abs(bh * dy);
+        const double mx = geo.bx0 + bw / 2.0, my = geo.by0 + bh / 2.0;
+        f.gt[0] = 0.0;
+        f.gt[1] = 0.0;
+        f.gt[2] = 0.5;
+        if (len > 0.0) {
+          f.gt[0] = dx / len;
+          f.gt[1] = dy / len;
+          f.gt[2] = 0.5 - (mx * dx + my * dy) / len;
         }
       } else {
         const CanvasColor c =
             s.fill_given ? s.fill.color : opt_.text_color; // the default: the text colour
-        f.color = with_opacity(c, geo.opacity);
+        f.color = with_opacity(c, opacity);
       }
       std::vector<Trapezoid> traps;
       if (!sweep_fill(geo.fill, s.rule, work_, traps)) {
         warns_.push_back("canvas: shape '" + s.name +
                          "' left out: its fill takes more work than a canvas may spend");
         geo.fill.clear();
-        geo.shown = geo.hittable = false;
-        return true;
+        k.hide = true;
+        return done(true);
       }
-      triangles(f, traps);
-      g_.prims.push_back({i, std::move(f)});
+      triangles(f, kp.xy, traps);
+      kp.contours = geo.fill;
+      k.prims.push_back({i, std::move(f)});
+      k.points.push_back(std::move(kp));
     }
   }
-  // The stroke.
+  // The stroke: outlined in its own units, so a width scales with the shape.
   if (has_stroke) {
     const CanvasColor sc = s.stroke_given ? s.stroke.color : opt_.text_color;
-    for (const Contour &c : cs) {
-      std::vector<double> p;
-      p.reserve(c.pts.size());
-      for (std::size_t k = 0; k + 1 < c.pts.size(); k += 2) {
-        double x = 0, y = 0;
-        geo.world.apply(c.pts[k], c.pts[k + 1], x, y);
-        p.push_back(x);
-        p.push_back(y);
-      }
-      geo.strokes.emplace_back(std::move(p), c.closed);
-    }
+    for (const Contour &c : cs)
+      geo.strokes.emplace_back(c.pts, c.closed);
     geo.stroke_width = s.width;
-    if (geo.shown) {
+    if (shown) {
       std::vector<Contour> lines = cs;
       if (closed)
         for (Contour &c : lines)
@@ -1274,64 +1831,141 @@ bool Builder::geometry(int i) {
         std::vector<Contour> dashed;
         if (!dash_contours(lines, s.dash, budget_, dashed)) {
           budget_.left = 0;
-          return false;
+          return done(false);
         }
         lines = std::move(dashed);
       }
-      const std::uint32_t rgba = canvas_pack(with_opacity(sc, geo.opacity));
+      const std::uint32_t rgba = canvas_pack(with_opacity(sc, opacity));
       if (s.width > 0.0) {
         std::vector<std::vector<double>> polys;
         if (!stroke_contours(lines, s.width, s.cap, s.join, tol, budget_, polys)) {
           budget_.left = 0;
-          return false;
+          return done(false);
         }
-        for (std::vector<double> &poly : polys)
-          for (std::size_t k = 0; k + 1 < poly.size(); k += 2) {
-            double x = 0, y = 0;
-            geo.world.apply(poly[k], poly[k + 1], x, y);
-            poly[k] = x;
-            poly[k + 1] = y;
-          }
         CanvasFill f;
+        KeptPoints kp;
         f.rule = CanvasRule::NonZero;
-        f.color = with_opacity(sc, geo.opacity);
+        f.color = with_opacity(sc, opacity);
         std::vector<Trapezoid> traps;
         if (!sweep_fill(polys, CanvasRule::NonZero, work_, traps)) {
           warns_.push_back("canvas: shape '" + s.name +
                            "' left out: its stroke takes more work than a canvas may spend");
           geo.strokes.clear();
-          geo.shown = geo.hittable = false;
-          return true;
+          k.hide = true;
+          return done(true);
         }
-        f.contours = to_float(polys);
-        triangles(f, traps);
-        g_.prims.push_back({i, std::move(f)});
+        triangles(f, kp.xy, traps);
+        kp.contours = std::move(polys);
+        k.prims.push_back({i, std::move(f)});
+        k.points.push_back(std::move(kp));
       } else {
         for (const Contour &c : lines) {
           if (c.pts.size() < 4)
             continue;
           CanvasStroke st;
+          KeptPoints kp;
           st.closed = c.closed;
           st.rgba = rgba;
-          st.xy.reserve(c.pts.size());
-          for (std::size_t k = 0; k + 1 < c.pts.size(); k += 2) {
-            double x = 0, y = 0;
-            geo.world.apply(c.pts[k], c.pts[k + 1], x, y);
-            st.xy.push_back(static_cast<float>(x));
-            st.xy.push_back(static_cast<float>(y));
-          }
-          g_.prims.push_back({i, std::move(st)});
+          kp.xy = c.pts;
+          k.prims.push_back({i, std::move(st)});
+          k.points.push_back(std::move(kp));
         }
       }
     }
   }
-  return true;
+  return done(true);
+}
+
+void Builder::place(int i, Kept &k, bool take) {
+  const CanvasShape &s = g_.shapes[i];
+  CanvasShapeGeometry &geo = g_.geo[i];
+  const CanvasAffine &w = geo.world;
+  geo.bx0 = k.geo.bx0;
+  geo.by0 = k.geo.by0;
+  geo.bx1 = k.geo.bx1;
+  geo.by1 = k.geo.by1;
+  geo.has_box = k.geo.has_box;
+  geo.stroke_width = k.geo.stroke_width;
+  geo.fill = k.geo.fill;
+  for (std::vector<double> &o : geo.fill)
+    place_points(o, w);
+  geo.strokes = k.geo.strokes;
+  for (auto &st : geo.strokes)
+    place_points(st.first, w);
+  geo.quads = k.geo.quads;
+  place_points(geo.quads, w);
+  if (k.hide)
+    geo.shown = geo.hittable = false;
+  CanvasAffine inv;
+  const bool can_invert = w.invert(inv);
+  for (std::size_t p = 0; p < k.prims.size(); ++p) {
+    CanvasPrim prim = take ? std::move(k.prims[p]) : k.prims[p];
+    const KeptPoints &kp = k.points[p];
+    if (auto *f = std::get_if<CanvasFill>(&prim.what)) {
+      f->xy = placed_floats(kp.xy, w);
+      f->contours.clear();
+      f->contours.reserve(kp.contours.size());
+      for (const std::vector<double> &c : kp.contours)
+        f->contours.push_back(placed_floats(c, w));
+      if (f->gradient) {
+        if (can_invert) {
+          const double g0 = f->gt[0], g1 = f->gt[1], g2 = f->gt[2];
+          f->gt[0] = g0 * inv.a + g1 * inv.b;
+          f->gt[1] = g0 * inv.c + g1 * inv.d;
+          f->gt[2] = g0 * inv.e + g1 * inv.f + g2;
+        } else {
+          f->gradient = false;
+          f->color = f->grad.colors.front();
+        }
+      }
+    } else if (auto *st = std::get_if<CanvasStroke>(&prim.what)) {
+      st->xy = placed_floats(kp.xy, w);
+    } else if (auto *t = std::get_if<CanvasText>(&prim.what)) {
+      double x = 0, y = 0;
+      w.apply(s.x, s.y, x, y);
+      t->x = static_cast<float>(x);
+      t->y = static_cast<float>(y);
+      t->angle = turned(w, 0.0);
+      geo.text = static_cast<int>(g_.prims.size());
+    } else if (auto *im = std::get_if<CanvasImage>(&prim.what)) {
+      if (!geo.fill.empty() && geo.fill[0].size() == 8)
+        for (int q = 0; q < 8; ++q)
+          im->quad[q] = static_cast<float>(geo.fill[0][q]);
+    } else if (auto *sp = std::get_if<CanvasSprites>(&prim.what)) {
+      sp->quads.resize(geo.quads.size());
+      for (std::size_t q = 0; q < geo.quads.size(); ++q)
+        sp->quads[q] = static_cast<float>(geo.quads[q]);
+    }
+    g_.prims.push_back(std::move(prim));
+  }
+}
+
+bool Builder::reusable(int i, const Kept &k) const {
+  const CanvasShape &s = g_.shapes[i];
+  const CanvasShapeGeometry &geo = g_.geo[i];
+  if (k.opacity != geo.opacity || k.shown != geo.shown || k.vertices > budget_.left ||
+      k.work > work_ || !same_drawing(k.shape, s))
+    return false;
+  switch (s.kind) { // drawn without flattening: any scale
+  case CanvasKind::Text:
+  case CanvasKind::Image:
+  case CanvasKind::Sprites:
+  case CanvasKind::Group:
+    return true;
+  default:
+    break;
+  }
+  const double now = scale_of(i);
+  if (now == k.scale)
+    return true;
+  return std::isfinite(now) && std::isfinite(k.scale) && now > 0.0 && k.scale > 0.0 &&
+         now <= 2.0 * k.scale && 2.0 * now >= k.scale;
 }
 
 void Builder::run() {
   resolve();
   sort_and_walk();
-  std::size_t images = 0;
+  std::unordered_set<std::string> pictures;
   bool spent = false, too_many_images = false;
   for (int i : g_.order) {
     CanvasShape &s = g_.shapes[i];
@@ -1340,21 +1974,49 @@ void Builder::run() {
       geo = CanvasShapeGeometry();
       continue;
     }
-    if (s.kind == CanvasKind::Image && ++images > kCanvasMaxImages) {
-      if (!too_many_images)
-        warns_.push_back("canvas: more than " + std::to_string(kCanvasMaxImages) +
-                         " pictures; the rest are left out");
-      too_many_images = true;
-      geo.drawn = geo.shown = geo.hittable = false;
-      continue;
+    // Pictures are counted by name: any number of shapes may draw one sheet.
+    if ((s.kind == CanvasKind::Image || s.kind == CanvasKind::Sprites) && !s.src.empty() &&
+        !pictures.count(s.src)) {
+      if (pictures.size() >= kCanvasMaxImages) {
+        if (!too_many_images)
+          warns_.push_back("canvas: more than " + std::to_string(kCanvasMaxImages) +
+                           " pictures; the shapes of the rest are left out");
+        too_many_images = true;
+        geo.drawn = geo.shown = geo.hittable = false;
+        continue;
+      }
+      pictures.insert(s.src);
     }
-    const std::size_t prims = g_.prims.size();
-    if (!geometry(i)) {
-      g_.prims.resize(prims);
+    if (kept_) {
+      const auto it = kept_->find(s.name);
+      if (it != kept_->end() && reusable(i, it->second)) {
+        Kept &k = it->second;
+        budget_.left -= k.vertices;
+        work_ -= k.work;
+        place(i, k, false);
+        ++stats_.shapes_placed;
+        stats_.vertices_placed += k.vertices;
+        k.used = build_;
+        continue;
+      }
+    }
+    Kept k;
+    if (!make(i, k)) {
       warns_.push_back("canvas: past " + std::to_string(kCanvasMaxVertices) + " vertices; shape '" +
                        s.name + "' and the rest are left out");
       spent = true;
       geo = CanvasShapeGeometry();
+      continue;
+    }
+    ++stats_.shapes_built;
+    stats_.vertices_built += k.vertices;
+    if (kept_ && !k.hide) {
+      place(i, k, false);
+      k.shape = s;
+      k.used = build_;
+      (*kept_)[s.name] = std::move(k);
+    } else {
+      place(i, k, true);
     }
   }
   if (spent || too_many_images) {
@@ -1365,6 +2027,10 @@ void Builder::run() {
     g_.order = std::move(kept);
   }
   g_.vertices = kCanvasMaxVertices - budget_.left;
+  // What this build did not draw is not kept.
+  if (kept_)
+    for (auto it = kept_->begin(); it != kept_->end();)
+      it = it->second.used == build_ ? std::next(it) : kept_->erase(it);
 }
 
 } // namespace
@@ -1373,8 +2039,47 @@ CanvasGeometry build_canvas(std::vector<CanvasShape> shapes, const CanvasBuildOp
                             std::vector<std::string> &warns) {
   CanvasGeometry g;
   g.shapes = std::move(shapes);
-  Builder(g, opt, warns).run();
+  CanvasBuildStats stats;
+  Builder(g, opt, warns, nullptr, stats).run();
   return g;
+}
+
+struct CanvasBuilder::Impl {
+  KeptMap kept;
+  CanvasBuildStats stats;
+  std::uint64_t builds = 0;
+  // What every kept drawing was made with, beside the measure.
+  bool made = false;
+  float text_size = 0.0f;
+  CanvasColor text_color;
+  bool y_up = false;
+};
+
+CanvasBuilder::CanvasBuilder() : impl_(std::make_unique<Impl>()) {}
+CanvasBuilder::~CanvasBuilder() = default;
+
+CanvasGeometry CanvasBuilder::build(std::vector<CanvasShape> shapes, const CanvasBuildOptions &opt,
+                                    std::vector<std::string> &warns) {
+  Impl &m = *impl_;
+  if (m.made &&
+      (m.text_size != opt.text_size || !(m.text_color == opt.text_color) || m.y_up != opt.y_up))
+    m.kept.clear();
+  m.made = true;
+  m.text_size = opt.text_size;
+  m.text_color = opt.text_color;
+  m.y_up = opt.y_up;
+  m.stats = CanvasBuildStats();
+  CanvasGeometry g;
+  g.shapes = std::move(shapes);
+  Builder(g, opt, warns, &m.kept, m.stats, ++m.builds).run();
+  return g;
+}
+
+const CanvasBuildStats &CanvasBuilder::stats() const { return impl_->stats; }
+
+void CanvasBuilder::clear() {
+  impl_->kept.clear();
+  impl_->made = false;
 }
 
 std::vector<CanvasPrim> canvas_prims_in_box(const std::vector<CanvasPrim> &prims,
@@ -1408,6 +2113,7 @@ std::vector<CanvasPrim> canvas_prims_in_box(const std::vector<CanvasPrim> &prims
       m.apply(t->x, t->y, x, y);
       t->x = static_cast<float>(x);
       t->y = static_cast<float>(y);
+      t->angle = turned(m, t->angle);
     } else if (auto *im = std::get_if<CanvasImage>(&p.what)) {
       for (int k = 0; k < 4; ++k) {
         double x = 0, y = 0;
@@ -1415,6 +2121,8 @@ std::vector<CanvasPrim> canvas_prims_in_box(const std::vector<CanvasPrim> &prims
         im->quad[2 * k] = static_cast<float>(x);
         im->quad[2 * k + 1] = static_cast<float>(y);
       }
+    } else if (auto *sp = std::get_if<CanvasSprites>(&p.what)) {
+      map(sp->quads);
     }
   }
   return out;
@@ -1454,8 +2162,30 @@ double segment_distance(double px, double py, double ax, double ay, double bx, d
 
 } // namespace
 
+namespace {
+
+// Whether (x, y) is in a quad (4 corners, x y each) by the non-zero rule.
+bool in_quad(const double *q, double x, double y) {
+  int wn = 0;
+  for (int i = 0; i < 4; ++i) {
+    const int j = (i + 1) % 4;
+    const double ax = q[2 * i], ay = q[2 * i + 1], bx = q[2 * j], by = q[2 * j + 1];
+    const double side = (bx - ax) * (y - ay) - (x - ax) * (by - ay);
+    if (ay <= y) {
+      if (by > y && side > 0.0)
+        ++wn;
+    } else if (by <= y && side < 0.0) {
+      --wn;
+    }
+  }
+  return wn != 0;
+}
+
+} // namespace
+
 CanvasHit canvas_hit(const CanvasGeometry &g, const CanvasAffine &view_map, double px, double py,
                      const CanvasBuildOptions &opt) {
+  static_cast<void>(opt); // a text is hit by the paragraph its build laid out
   CanvasHit hit;
   CanvasAffine inv;
   if (!view_map.invert(inv))
@@ -1464,28 +2194,41 @@ CanvasHit canvas_hit(const CanvasGeometry &g, const CanvasAffine &view_map, doub
   hit.lx = hit.cx;
   hit.ly = hit.cy;
   const double view_scale = view_map.max_scale();
+  int index = -1, link = -1;
   const auto test = [&](int i) {
     const CanvasShape &s = g.shapes[i];
     const CanvasShapeGeometry &geo = g.geo[i];
+    index = link = -1;
     if (s.kind == CanvasKind::Text) {
-      if (s.text.empty())
+      if (geo.text < 0 || static_cast<std::size_t>(geo.text) >= g.prims.size())
         return false;
-      double ax = 0, ay = 0, bx = 0, by = 0;
-      geo.world.apply(s.x, s.y, ax, ay);
-      view_map.apply(ax, ay, bx, by);
-      const float size = s.size > 0.0f ? s.size : opt.text_size;
-      const std::array<float, 2> wh =
-          opt.measure ? opt.measure(s.text, size) : canvas_measure_default(s.text, size);
-      double x0 = bx, y0 = by;
-      if (s.anchor == CanvasAnchor::Middle)
-        x0 -= wh[0] / 2.0;
-      else if (s.anchor == CanvasAnchor::End)
-        x0 -= wh[0];
-      if (s.baseline == CanvasBaseline::Middle)
-        y0 -= wh[1] / 2.0;
-      else if (s.baseline == CanvasBaseline::Bottom)
-        y0 -= wh[1];
-      return px >= x0 && px <= x0 + wh[0] && py >= y0 && py <= y0 + wh[1];
+      const auto *t = std::get_if<CanvasText>(&g.prims[geo.text].what);
+      if (!t)
+        return false;
+      // The point in the paragraph's frame: from its anchor, turned back.
+      double ax = 0, ay = 0;
+      view_map.apply(t->x, t->y, ax, ay);
+      const double a = turned(view_map, t->angle);
+      const double c = std::cos(a), sn = std::sin(a);
+      const double qx = px - ax, qy = py - ay;
+      const double ux = c * qx + sn * qy - t->box_x, uy = -sn * qx + c * qy - t->box_y;
+      if (!(ux >= 0.0 && ux <= t->box_w && uy >= 0.0 && uy <= t->box_h))
+        return false;
+      for (const CanvasTextPiece &p : t->pieces)
+        if (p.link >= 0 && ux >= p.x && ux <= p.x + p.w && uy >= p.line_y &&
+            uy <= p.line_y + p.line_h) {
+          link = p.link;
+          break;
+        }
+      return true;
+    }
+    if (s.kind == CanvasKind::Sprites) {
+      // The last drawn first.
+      for (std::size_t k = geo.quads.size() / 8; k-- > 0;)
+        if (in_quad(&geo.quads[8 * k], hit.cx, hit.cy)) {
+          index = static_cast<int>(k);
+          break;
+        }
     }
     if (s.hit == CanvasHitMode::Box && geo.has_box) {
       CanvasAffine wi;
@@ -1495,6 +2238,8 @@ CanvasHit canvas_hit(const CanvasGeometry &g, const CanvasAffine &view_map, doub
       wi.apply(hit.cx, hit.cy, lx, ly);
       return lx >= geo.bx0 && lx <= geo.bx1 && ly >= geo.by0 && ly <= geo.by1;
     }
+    if (s.kind == CanvasKind::Sprites)
+      return index >= 0;
     if (!geo.fill.empty() &&
         canvas_inside(geo.fill, s.kind == CanvasKind::Image ? CanvasRule::NonZero : s.rule, hit.cx,
                       hit.cy))
@@ -1534,6 +2279,11 @@ CanvasHit canvas_hit(const CanvasGeometry &g, const CanvasAffine &view_map, doub
         named = p;
     hit.shape = named;
     hit.name = g.shapes[named].name;
+    hit.index = index;
+    hit.link = link;
+    if (link >= 0)
+      if (const auto *t = std::get_if<CanvasText>(&g.prims[g.geo[i].text].what))
+        hit.href = t->links[static_cast<std::size_t>(link)];
     CanvasAffine wi;
     if (g.geo[named].world.invert(wi))
       wi.apply(hit.cx, hit.cy, hit.lx, hit.ly);

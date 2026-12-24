@@ -1959,6 +1959,8 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_re
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
 list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_socket_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_people.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_media.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/conference/call_rooms.cpp ariadne/conference/relay_links.cpp ariadne/conference/call_frame.cpp ariadne/conference/call_e2ee.cpp ariadne/conference/audio_tone.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/world_people.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/humanoid_pose.cpp ariadne/humanoid_skin.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
+# §13 scripted input for a document test and a snapshot: its steps and the player (input_script.h).
+list(APPEND SOURCE_FILES ariadne/input_script.cpp)
 # SH17d-6b procedural nodes' parameter caps for an application in a process of its own
 list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
 # Document coverage (doc_coverage.h): what a load parsed, the .ari census and its lcov.
@@ -1966,6 +1968,9 @@ list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
 # ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).
 list(APPEND SOURCE_FILES ariadne/doc_coverage_report.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/doc_coverage.h)
+# ari fmt (fmt.h, docs/CLEW.md): a document's programs written again, or converted to or from clew.
+list(APPEND SOURCE_FILES ariadne/fmt.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/fmt.h)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
 # A chart's time x axis (x_time:): its ticks, readouts and ranges (chart_emit.cpp, chart_imgui.cpp).
@@ -1984,6 +1989,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/scene_quality.h)
 # §5.26 the colours a document gives its widgets (color:, background: { color: }).
 list(APPEND SOURCE_FILES ariadne/color_value.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/color_value.h)
+# UI themes, the model (docs/roadmap/ARIADNE_THEMES.md, TH1): theme documents read, never run;
+# roles, their derivation, the look resolved, contrast, the terminal mappings.
+list(APPEND SOURCE_FILES ariadne/ui_theme.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/ui_theme.h)
 # ARIADNE_SHELL.md 4.9 applications' icons: meta.icons, a menu item's icon:, the size drawn.
 list(APPEND SOURCE_FILES ariadne/app_icons.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
@@ -2075,6 +2084,9 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/host_signals.h
   ../../inc/cvc/ariadne/host_warnings.h
   ../../inc/cvc/ariadne/host_test.h
+  ../../inc/cvc/ariadne/input_script.h
+  ../../inc/cvc/ariadne/term_event.h
+  ../../inc/cvc/ariadne/test_spec.h
   ../../inc/cvc/ariadne/scene_adapter.h
   ../../inc/cvc/ariadne/bind.h
   ../../inc/cvc/ariadne/loader.h
@@ -2334,6 +2346,12 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/testing
 # The stock worlds beside them (cvc://worlds/default.ari, large.ari): what arisrv seeds a room
 # with (ARIADNE_WORLDS.md WD1); and traffic.ari, a server world with vehicles (arisrv --doc).
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/worlds
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne
+        COMPONENT libcvc
+        FILES_MATCHING PATTERN "*.ari")
+# The built-in UI themes (cvc://themes/default.ari, high_contrast.ari, slate.ari, sand.ari;
+# docs/roadmap/ARIADNE_THEMES.md 7.1).
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/themes
         DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne
         COMPONENT libcvc
         FILES_MATCHING PATTERN "*.ari")

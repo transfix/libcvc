@@ -1,7 +1,7 @@
 schema_version: 1
 recipe:
   name: arigl
-  upstream_version: "4.0.22"
+  upstream_version: "4.0.23"
   cvc_revision: 1
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
@@ -42,9 +42,9 @@ patches: []
 depends:
   build:
     - name: libcvc
-      version: "==4.0.22"
+      version: "==4.0.23"
     - name: cvcgl
-      version: "==4.0.22"
+      version: "==4.0.23"
     # arigl itself links VTK's RenderingUI and IOImage modules (its window and --png), beyond
     # what cvcGL links.
     - name: vtk
@@ -53,9 +53,9 @@ depends:
     - name: sdl3
   runtime:
     - name: libcvc
-      version: "==4.0.22"
+      version: "==4.0.23"
     - name: cvcgl
-      version: "==4.0.22"
+      version: "==4.0.23"
     - name: vtk
     - name: imgui-w32
     - name: sdl3
@@ -66,7 +66,7 @@ depends:
     # that ships it (two packages with the same file would collide in a prefix), and it adds
     # nothing else to arigl's closure: libcvc, sdl3 and ffmpeg-lgpl (cvcgl's) are already in it.
     - name: ari-media
-      version: "==4.0.22"
+      version: "==4.0.23"
   host_tools:
     - cmake
     - ninja
