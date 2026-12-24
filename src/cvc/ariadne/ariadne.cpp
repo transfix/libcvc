@@ -2849,6 +2849,8 @@ struct Runtime::Impl {
   void emit_rich_text(const Widget &w, const char *label, bool &inner_click);
   std::vector<TextRunSpec> eval_runs(const std::string &expr);
   std::unordered_map<std::string, std::vector<TextRunSpec>> last_good_runs;
+  // §5.20 the documents (their prefixes) already warned of a character the font has no glyph for.
+  std::set<std::string> glyph_warned;
   // §5.11: publish a ready picture once per raster generation; keep a status: key current.
   void publish_media(const media::ImageView &v);
   void write_media_status(const std::string &status_path, const media::ImageView &v);
@@ -7555,6 +7557,13 @@ void Runtime::Impl::emit_rich_text(const Widget &w, const char *label, bool &inn
     o.max_width = w.size.w.value; // size: N
   o.links = static_cast<int>(link_spec.size());
   const RichTextEvent ev = backend->rich_text(runs, o);
+  if (ev.missing_glyph != 0 && glyph_warned.insert(current_prefix()).second) {
+    char cp[16];
+    std::snprintf(cp, sizeof cp, "U+%04X", static_cast<unsigned>(ev.missing_glyph));
+    const std::string which = w.label.empty() ? "a text" : "text '" + w.label + "'";
+    warn_once("ari: " + which + ": the UI font has no glyph for " + cp +
+              ", drawn as a box (said once a document; a font that has it draws it: CVC_UI_FONT)");
+  }
   if (ev.clicked < 0 || ev.clicked >= o.links)
     return;
   // The link's: a run's own on_click (the document's list), else the text's on_link, with what
@@ -10495,6 +10504,25 @@ void Runtime::Impl::sync_replica(const std::string &sub, MountSlot &slot) {
   sync_link(sub, slot); // SH17c ... and its programs follow the snapshot
 }
 
+// SH17d-8 the ids of a mount's own windows and tab sets, as the gate takes them
+// (MountWriteGate::set_own_windows): those its document's tree gives (its components' included),
+// not the loader's scene window, and none of a document it loads, which has a scope of its own.
+static void own_windows(const Widget &w, std::vector<std::string> &windows,
+                        std::vector<std::string> &tabs) {
+  for (const Widget &c : w.children) {
+    if (!c.scope.empty())
+      continue;
+    if (c.kind == Kind::Window) {
+      const std::string &id = c.id.empty() ? c.label : c.id;
+      if (id != kSceneWindowId)
+        windows.push_back(id);
+    } else if (c.kind == Kind::Tabs && c.bind.empty()) {
+      tabs.push_back(c.id.empty() ? std::string("tabs:") + c.label : c.id);
+    }
+    own_windows(c, windows, tabs);
+  }
+}
+
 void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
   std::vector<MountWriteGate::Hole> holes;
   if (const auto h = settings_holes_.find(sub); h != settings_holes_.end())
@@ -10512,6 +10540,10 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
   // 4.5 the world's keys, while a world runs: the mount carries a scene or a world block.
   const std::shared_ptr<const MountScene> &scene = slot.wrapper->mount_scene;
   slot.replica->set_world_running(scene && (scene->has_world || scene->has_scene()));
+  // SH17d-8 its own windows' open and tab sets' tab are its document's, as in process.
+  std::vector<std::string> windows, tabs;
+  own_windows(*slot.wrapper, windows, tabs);
+  slot.replica->set_own_windows(std::move(windows), std::move(tabs));
   slot.replica->set_memory_cap(slot.budget.memory);
 }
 

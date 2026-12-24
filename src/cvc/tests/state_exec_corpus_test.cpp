@@ -573,6 +573,17 @@ TEST(StateExecConverter, KeepsCommentsAndBlankLinesBothWays) {
   EXPECT_EQ(to_clew_text(back), clew);
 }
 
+// A blank line before a comment at the end of a script or a list stays; one with no comment after
+// it goes.
+TEST(StateExecConverter, KeepsABlankLineBeforeAnEndComment) {
+  EXPECT_EQ(to_clew_text("(set a 1) ; one\n\n; last\n\n"), "set a 1 ; one\n\n; last\n");
+  EXPECT_EQ(to_sexp_text("set a 1 ; one\n\n; last\n\n"), "(set a 1) ; one\n\n; last\n");
+  EXPECT_EQ(to_clew_text("(begin\n  (f x)\n\n  ; end\n)"), "begin\n  f x\n\n  ; end\n");
+  EXPECT_EQ(to_sexp_text("begin\n  f x\n\n  ; end\n"), "(begin\n  (f x)\n\n  ; end\n)\n");
+  EXPECT_EQ(to_clew_text("(set a 1)\n\n\n"), "set a 1\n");
+  EXPECT_EQ(to_clew_text("(begin\n  (f x)\n\n)"), "begin\n  f x\n");
+}
+
 // Comments beside atoms, in a quoted list, in an assignment's value, before a list's head (it
 // goes before the list), and after a list's last element.
 TEST(StateExecConverter, KeepsCommentsInEveryPlace) {

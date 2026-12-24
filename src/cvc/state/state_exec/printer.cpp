@@ -568,17 +568,27 @@ private:
     return n;
   }
 
+  // Whether a comment on a line of its own comes after the trivia `tv[k]`, before element `i`.
+  static bool comment_after(const std::vector<const source_trivia *> &tv, std::size_t k,
+                            std::size_t i) {
+    for (std::size_t j = k + 1; j < tv.size(); ++j)
+      if (tv[j]->before == i && !tv[j]->trailing && tv[j]->kind == source_trivia::comment)
+        return true;
+    return false;
+  }
+
   // The trivia of `tv` before element `i` on lines of their own, at `column`. A blank line at a
-  // list's end (`end`) is dropped.
+  // list's end (`end`) is dropped, unless a comment comes after it.
   void lines_before(const std::vector<const source_trivia *> *tv, std::size_t i, std::size_t column,
                     bool end = false) {
     if (!tv)
       return;
-    for (const source_trivia *t : *tv) {
+    for (std::size_t k = 0; k < tv->size(); ++k) {
+      const source_trivia *t = (*tv)[k];
       if (t->before != i || t->trailing)
         continue;
       if (t->kind == source_trivia::blank) {
-        if (!end && !_out.empty() && _out.back() != '\n')
+        if ((!end || comment_after(*tv, k, i)) && !_out.empty() && _out.back() != '\n')
           _out += '\n'; // the next line starts below an empty one
         continue;
       }
@@ -601,16 +611,19 @@ private:
     return any;
   }
 
-  // The top level's trivia before form `i`, each comment a line at column 1.
+  // The top level's trivia before form `i`, each comment a line at column 1. A blank line at the
+  // end is dropped, unless a comment comes after it.
   void top_lines_before(const std::vector<const source_trivia *> *tv, std::size_t i) {
     if (!tv)
       return;
     const bool end = _trivia && i == _top_count;
-    for (const source_trivia *t : *tv) {
+    for (std::size_t k = 0; k < tv->size(); ++k) {
+      const source_trivia *t = (*tv)[k];
       if (t->before != i || t->trailing)
         continue;
       if (t->kind == source_trivia::blank) {
-        if (!end && _out.size() >= 1 && !(_out.size() >= 2 && _out.ends_with("\n\n")))
+        if ((!end || comment_after(*tv, k, i)) && _out.size() >= 1 &&
+            !(_out.size() >= 2 && _out.ends_with("\n\n")))
           _out += '\n';
         continue;
       }

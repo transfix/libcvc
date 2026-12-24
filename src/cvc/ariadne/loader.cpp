@@ -21,6 +21,7 @@
 #include <cvc/ariadne/ariadne.h> // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-4 what a load read, with coverage on
+#include <cvc/ariadne/fmt.h>          // kClewProgramBlocks: the blocks dsl: clew writes in clew
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
@@ -3650,10 +3651,6 @@ CVC_ARI_NOINLINE void drop_repeated_keys(Ctx &ctx, const YAML::Node &root,
   }
 }
 
-// docs/CLEW.md: the program blocks a document whose dsl: is clew writes in clew.
-constexpr const char *kClewBlocks[] = {"functions",  "init",      "on_tick", "on_key",
-                                       "on_pointer", "on_signal", "tests"};
-
 // A clew error: its text, "<file>:<line>:<column>: <message>", and its place in the file when the
 // file can be read (`line` 0 when not).
 struct ClewError {
@@ -3714,7 +3711,7 @@ bool read_clew_field(Ctx &ctx, YAML::Node n, const std::string &file, ClewError 
 // docs/CLEW.md: the clew fields of `root`, a file's document (`file` its path, "" for a string),
 // read as the s-expressions they read into, in place, before anything else reads them. A clew
 // field is a text tagged !clew, anywhere, and in a document whose dsl: is clew, the texts of its
-// program blocks (kClewBlocks; each test of tests:). A !clew on a map or a list warns and is
+// program blocks (kClewProgramBlocks; each test of tests:). A !clew on a map or a list warns and is
 // ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor clew.
 CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const std::string &file,
                                        ClewError &error) {
@@ -3769,7 +3766,7 @@ CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const s
   if (how == "sexp")
     return true;
   std::set<int> read;
-  for (const char *block : kClewBlocks) {
+  for (const char *block : kClewProgramBlocks) {
     const YAML::Node b = root[block];
     if (!b)
       continue;

@@ -76,6 +76,7 @@
 #include <cvc/ariadne/conference/relay_session.h> // --relay, a relay: block
 #include <cvc/ariadne/doc_args.h>
 #include <cvc/ariadne/doc_coverage.h> // ari coverage report (ACV-5)
+#include <cvc/ariadne/fmt.h>          // ari fmt (docs/CLEW.md)
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_info.h>
@@ -229,6 +230,8 @@ int usage(int code) {
                "       ari pack DIR [-o OUT.aria] [--sign KEYFILE]   (ari pack --help)\n"
                "       ari coverage report --code-base FILE --shards DIR --lcov OUT.info ...\n"
                "                (ari coverage --help)\n"
+               "       ari fmt [--to sexp|clew] [--check] [--stdout] [--width N] doc.ari...\n"
+               "                (ari fmt --help)\n"
                "\n"
                "flags (before the document):\n"
                "%s"
@@ -804,6 +807,8 @@ int main(int argc, char **argv) {
     return run_pack(std::vector<std::string>(argv + 2, argv + argc));
   if (argc >= 2 && std::string(argv[1]) == "coverage") // ACV-5 so has coverage
     return run_coverage(std::vector<std::string>(argv + 2, argv + argc));
+  if (argc >= 2 && std::string(argv[1]) == "fmt") // and fmt (fmt.h, docs/CLEW.md)
+    return ari::fmt_command(std::vector<std::string>(argv + 2, argv + argc), "ari");
 #ifdef CVC_ARIADNE_WASM_DOC
   // The browser build (ari.html over xterm.js). Opened on ?src=, the page passes a command line
   // naming the document by URL; without one, run the document baked into MEMFS (see the

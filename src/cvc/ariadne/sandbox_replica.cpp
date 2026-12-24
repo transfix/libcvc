@@ -246,6 +246,10 @@ void SandboxReplica::set_holes(std::vector<MountWriteGate::Hole> holes) {
 }
 
 void SandboxReplica::set_world_running(bool running) { m_->gate->set_world_running(running); }
+void SandboxReplica::set_own_windows(std::vector<std::string> windows,
+                                     std::vector<std::string> tabs) {
+  m_->gate->set_own_windows(std::move(windows), std::move(tabs));
+}
 void SandboxReplica::set_memory_cap(std::uint64_t bytes) { m_->cap = bytes; }
 void SandboxReplica::set_links(std::vector<std::string> nodes) {
   m_->link_nodes = std::move(nodes);

@@ -1148,6 +1148,8 @@ notifications  context_menu  main_window  front  contributes  dsl
 
 `dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
+`ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
+writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
 `tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).
@@ -6647,8 +6649,15 @@ made for:
   (as a bound text's does). `color:` tints the runs that aren't links.
 - **`emoji:`** works as on a plain text (§5.11): a `:name:` in a run is that picture, one line
   tall, in its run's style and link, where the backend puts pictures in a line.
-- **ImGui** (arigl, the browser page) draws with the one UI font: bold twice, a pixel apart;
-  italic slanted; code on a box in the frame colour; a link in the link colour (`TextLink`),
+- **ImGui** (arigl, the browser page) draws bold, italic and both in the UI font's own faces where
+  its family's files are beside it (`Family-Bold`, `-Italic` or `-Oblique`, `-BoldItalic` or
+  `-BoldOblique` beside `Family-Regular` or `Family`; Windows' `arialbd`, `ariali`, `arialbi` and
+  `segoeuib`, `segoeuii`, `segoeuiz`), and synthesizes a face it lacks: bold twice, a pixel apart;
+  italic slanted. ImGui has no shaping engine, so a ZWJ, a variation selector or any other
+  default-ignorable character is never drawn, and a letter with combining marks that compose into
+  one character (e and U+0301: é) is drawn as that character where the font has it. A character
+  the font has no glyph for is a box, and the document is warned of one once; a mark it lacks is
+  left out. Code is on a box in the frame colour; a link in the link colour (`TextLink`),
   underlined, the hand cursor over it and a thicker line while hovered or held. Each piece of a
   link (one a line, when it wraps) is an item of its own, so it takes the pointer before the
   paragraph and a card around it. A click is a tap, released over the link without dragging past
@@ -6676,9 +6685,11 @@ made for:
   backends' paths, `cvcgl_imgui_rich_text` taps, drags and tabs through ImGui's own input, and
   `ari_rich_text` checks `ari snapshot`'s lines of `src/ari/tests/rich_text.ari`.
   `src/ari/tests/rich_text_conformance.ari` is what every backend is held to, each with a golden:
-  `ari_rich_text_conformance` compares FTXUI's `ari snapshot` of it whole, and
-  `AriadneTvision.RichTextConformance` the tvision window's cells and their styles; `fuzz_rich_text`
-  lays out runs from a fuzzer's bytes at random widths.
+  `ari_rich_text_conformance` compares FTXUI's `ari snapshot` of it whole,
+  `AriadneTvision.RichTextConformance` the tvision window's cells and their styles, and
+  `cvcgl_ari_golden` ImGui's picture of it (`src/cvcGL/test/golden/rich_text_conformance.png`);
+  `fuzz_rich_text` lays out runs from a fuzzer's bytes at random widths. `cvcgl_imgui_fonts` finds
+  the faces, and `cvcgl_imgui_rich_text` checks the boxes and their one warning.
 
 ### 5.21 Labels: `label:` and `entity_labels:`
 
