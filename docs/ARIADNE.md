@@ -9066,7 +9066,12 @@ processes.max    the most such processes at once (16); past it, a document is re
   Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
   each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
   the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
-  its N MiB)*. Elsewhere no platform confines the process yet, so every entry with a process of its own
+  its N MiB)*. On macOS a sandbox profile refuses the process every file, the network, other
+  processes and the system's services, and the shell checks it the same way. macOS sets no
+  memory limit of its own, so the shell reads the process's memory four times a second and stops
+  it past its cap, *killed: out of memory (past its N MiB)*. A macOS process the shell left
+  running when it ended (it ignored its closed pipe) is stopped when the shell next starts one.
+  Elsewhere no platform confines the process yet, so every entry with a process of its own
   says so: from its first process, from each one it gets when opened again,
   and, for one moved out, from its move. `own` stays off by default until then.
 
@@ -10528,23 +10533,26 @@ on_tick: |
       policy:
         max_speed: 4.0             # the veto: the fastest an intent may ask for (m/s)
         allow_vertical: false
-        energy: { enabled: true, force_max: 840, power_max: 1200, power_rest: 300,
-                  reserve_max: 30000, transport_cost: 0.2, run_cost: 0.4, empty: rest,
-                  recover_fraction: 0.25 }
+        energy: { enabled: true, force_max: 840, power_max: 1200, reserve_max: 30000,
+                  refill_rest: 400, refill_walk: 300, refill_run: 100, refill_exhausted: 300,
+                  transport_cost: 0.2, run_cost: 0.4, empty: rest, recover_fraction: 0.25 }
+      shared_reserve: { enabled: true, capacity: 600000, regen: 1500, start: 600000 }
     controllers:                   # walker@2: walker@1 on land, wading and swimming in water
       walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, run_speed: 4.0,
                   wade_depth: 0.3, swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0,
                   swim_sprint: 1.8, swim_force: 300, dive_speed: 0.8, climb_height: 0.6,
                   swim_cost: 0.8 } }
       # humanoid@1: { kernel: humanoid, params: { max_vx: 1.0 },
-      #               policy: { max_speed: 1.2, energy: { reserve_max: 500000, power_rest: 0 } } }
+      #               policy: { max_speed: 1.2, energy: { reserve_max: 120000, refill_run: 300 } } }
   ```
 
   - **A controller's own policy.** `policy:` on a controller sets its avatars' `max_speed`,
     `allow_vertical` and any `energy:` key, over the room's `avatars: policy:` key by key; a key
-    it leaves out (or gives as `~`) is the room's. So a robot can carry a battery's reserve and no
-    rest power while people in the same room keep theirs, and each avatar's ledger books what it
-    spent under its own. The Avatar window shows the policy of the avatar's controller.
+    it leaves out (or gives as `~`) is the room's. So a robot can carry a bigger battery and
+    refill at its own rates while people in the same room keep theirs, and each avatar's ledger
+    books what it spent under its own. The Avatar window shows the policy of the avatar's
+    controller. Every battery refills from the room's `shared_reserve:` (ARIADNE_WORLDS.md section
+    18.13).
 
   - **Each key left out keeps the default**, which is the block above. Archetypes, when given,
     replace the default list; controllers join it, or replace one by id.

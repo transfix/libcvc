@@ -475,6 +475,17 @@
               "patternProperties": {"^.*$": {"$ref": "#/$defs/world_archetype"}}
             },
             "policy": {"$ref": "#/$defs/world_policy"},
+            "shared_reserve": {
+              "type": "object",
+              "description": "The room's shared reserve (avatar_shared_policy; ARIADNE_WORLDS.md section 18.13): what every battery refills from. Each number 0 or more, start at most capacity.",
+              "properties": {
+                "enabled": {"$ref": "#/$defs/flag", "description": "Off: each battery refills from nowhere, at its state's rate."},
+                "capacity": {"type": "number", "minimum": 0, "description": "J: the most it holds."},
+                "regen": {"type": "number", "minimum": 0, "description": "W: what it regains of its own."},
+                "start": {"type": "number", "minimum": 0, "description": "J: what it holds when made or turned on."}
+              },
+              "additionalProperties": false
+            },
             "start": {
               "type": "array",
               "description": "People the world starts with (person_start, world_rules.h; ARIADNE_WORLDS.md section 18.4): server-owned people a navigator drives (nav@1) or that stand (none), each walking at most its controller's max_speed.",
@@ -567,11 +578,15 @@
         "enabled": {"$ref": "#/$defs/flag", "description": "Off: only force_max limits a push."},
         "force_max": {"type": "number", "description": "N: the most the legs push."},
         "power_max": {"type": "number", "description": "W: the most an avatar may draw."},
-        "power_rest": {"type": "number", "description": "W: what refills the reserve."},
-        "reserve_max": {"type": "number", "description": "J: a full reserve."},
+        "power_rest": {"type": "number", "description": "W: one refill for every state (each refill_* the map leaves out), as before the refill by state."},
+        "refill_rest": {"type": "number", "description": "W: what refills the battery standing still (under 0.1 m/s), from the room's shared reserve."},
+        "refill_walk": {"type": "number", "description": "W: and walking (up to 5% past the controller's walk_speed)."},
+        "refill_run": {"type": "number", "description": "W: and running."},
+        "refill_exhausted": {"type": "number", "description": "W: and exhausted (an empty battery not yet back to recover_fraction): all an empty `rest` avatar spends."},
+        "reserve_max": {"type": "number", "description": "J: a full battery."},
         "transport_cost": {"type": "number", "description": "Carrying the body walking costs this x m g |v|."},
         "run_cost": {"type": "number", "description": "And running, at the controller's run_speed (rising from transport_cost at its walk_speed)."},
-        "empty": {"enum": ["rest", "stop"], "description": "An empty reserve: rest (slow to what power_rest carries) or stop (until recover_fraction is back)."},
+        "empty": {"enum": ["rest", "stop"], "description": "An empty battery: rest (slow to what refill_exhausted carries) or stop (until recover_fraction is back)."},
         "recover_fraction": {"type": "number", "description": "From 0 to 1: the share of the reserve that ends exhaustion."}
       },
       "additionalProperties": false
@@ -603,6 +618,10 @@
             "force_max": {"type": ["number", "null"]},
             "power_max": {"type": ["number", "null"]},
             "power_rest": {"type": ["number", "null"]},
+            "refill_rest": {"type": ["number", "null"]},
+            "refill_walk": {"type": ["number", "null"]},
+            "refill_run": {"type": ["number", "null"]},
+            "refill_exhausted": {"type": ["number", "null"]},
             "reserve_max": {"type": ["number", "null"]},
             "transport_cost": {"type": ["number", "null"]},
             "run_cost": {"type": ["number", "null"]},

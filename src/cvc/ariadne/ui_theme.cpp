@@ -1577,9 +1577,20 @@ UiThemeRead read_text(cvc::app &app, const std::string &yaml, const std::string 
     out.error = who + "the document is not a map of meta: and theme:";
     return out;
   }
-  // Q15: a theme document holds meta: and theme: (and x- keys), nothing else.
+  // Q15: a theme document holds meta: and theme: (and x- keys), nothing else. A dsl: line is no
+  // block: it says how a document's programs are written (spec §8.1), a theme has none, and
+  // `ari fmt --to clew` writes it into every document. Its value is checked as the loader checks
+  // it.
   for (const auto &kv : doc) {
     const std::string key = text_of(kv.first);
+    if (key == "dsl") {
+      const std::string how = text_of(kv.second);
+      if (how != "sexp" && how != "clew") {
+        out.error = who + "dsl: is sexp or clew";
+        return out;
+      }
+      continue;
+    }
     if (key != "meta" && key != "theme" && key.rfind("x-", 0) != 0) {
       out.error = who + "the document has a " + key +
                   ": block, so it is no theme (a theme document holds only meta: and theme:)";

@@ -168,7 +168,9 @@ anywhere.
 ### 3.1 An Ariadne document, read and never run
 
 A theme is an Ariadne document (section 15): a `.ari` file with a `meta:` block and a `theme:`
-block, and no other (Q15). It is a lone `<id>.ari`, or a directory `<id>/` holding `theme.ari` and
+block, and no other (Q15). A `dsl:` line is no block: it says how a document's programs are written
+(spec §8.1), a theme has none, and `ari fmt --to clew` writes it into every document, so a theme may
+have one (`sexp` or `clew`). It is a lone `<id>.ari`, or a directory `<id>/` holding `theme.ari` and
 the pictures, videos and fonts it names. Its id is that file's stem or that directory's name
 (`[a-z0-9_-]`, at most 64 characters).
 

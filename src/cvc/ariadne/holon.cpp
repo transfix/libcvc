@@ -279,6 +279,9 @@ holon::holon(holon_role role, holon_config cfg)
     try {
       _world = std::make_unique<avatar_world>(_clock.fixed_dt(), _cfg.rules.avatar().body,
                                               _cfg.rules.policy_of(_cfg.rules.avatar()).energy);
+      // The room's shared reserve: the server runs it, a client follows the server's.
+      _world->set_shared_follower(role == holon_role::client);
+      _world->set_shared_policy(_cfg.rules.shared_reserve);
       _world->set_gravity(_cfg.rules.physics.gravity);
       apply_kinds(*_world, _cfg.rules, nullptr);
       const world_physics &wp = _cfg.rules.physics; // the room's wind (O14)
@@ -1130,6 +1133,11 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
                    wp.wind_base);
     next->set_statics(_statics_list);
   }
+  // The shared reserve as it stood.
+  next->set_shared_follower(_role == holon_role::client);
+  next->set_shared_policy(_applied.shared_reserve);
+  if (_applied.shared_reserve.enabled)
+    next->set_shared_reserve(_world->shared_reserve().level, _world->shared_reserve().share);
   for (auto &kv : _participants) {
     const auto it = feet.find(kv.first);
     if (it == feet.end())
@@ -1229,6 +1237,7 @@ void holon::scene_step() {
       _clock, nullptr,
       [this, wp](std::uint64_t tick) {
         world_rules_for(tick);
+        _world->refill(); // each battery's refill for this tick, from the shared reserve
         for (auto &kv : _participants) {
           participant &p = kv.second;
           while (!p.queued.empty() && p.queued.front().first <= tick) {
@@ -1558,6 +1567,14 @@ void holon::set_policy(const avatar_policy &p, const section_stamp &stamp) {
   update_rules(rules_section::policy, stamp, [&](world_rules &r) { r.policy = p; });
 }
 
+void holon::set_policy(const avatar_policy &p, const avatar_shared_policy &shared,
+                       const section_stamp &stamp) {
+  update_rules(rules_section::policy, stamp, [&](world_rules &r) {
+    r.policy = p;
+    r.shared_reserve = shared;
+  });
+}
+
 void holon::set_controllers(const std::vector<avatar_controller> &c, const section_stamp &stamp) {
   update_rules(rules_section::controllers, stamp, [&](world_rules &r) { r.controllers = c; });
 }
@@ -1585,6 +1602,8 @@ void holon::apply_world_rules(const world_rules &r) {
   if (const avatar_energy_policy e = r.policy_of(r.avatar()).energy;
       e != _applied.policy_of(_applied.avatar()).energy)
     _world->set_energy_policy(e);
+  if (!(r.shared_reserve == _world->shared_policy())) // what every battery refills from
+    _world->set_shared_policy(r.shared_reserve);
   apply_kinds(*_world, r, _scene); // the room's person, and each participant's own
   _applied = r;
 }
@@ -1603,6 +1622,22 @@ bool holon::energy(const std::string &pid, avatar_energy &out) const {
     return false;
   out = _world->energy(pid);
   return true;
+}
+
+bool holon::shared_reserve(avatar_shared_reserve &out) const {
+  if (!_world)
+    return false;
+  out = _world->shared_reserve();
+  return true;
+}
+
+void holon::apply_shared_reserve(std::uint64_t server_tick, double level, double share) {
+  if (_role != holon_role::client || !_world)
+    return;
+  if (_have_shared_tick && server_tick <= _shared_tick)
+    return;
+  _shared_tick = server_tick, _have_shared_tick = true;
+  _world->set_shared_reserve(level, share);
 }
 
 bool holon::intent(const std::string &pid, avatar_intent &out) const {
@@ -2126,6 +2161,7 @@ void holon::world_step_client(const std::string &self, const avatar_intent &in,
         cvc::physics::pose{e.at.position + e.at.linear_velocity * t, e.at.rotation});
   }
   const auto me = _participants.find(self);
+  _world->refill(); // our refill, the server's share of it
   _world->drive(
       self, veto(in, me != _participants.end() ? policy_of(me->second, _applied) : _applied.policy,
                  me != _participants.end() && dives(me->second, _applied)));
@@ -2221,6 +2257,7 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
       const std::uint64_t tick = f.step.first_tick + 1 + static_cast<std::uint64_t>(i);
       if (_role == holon_role::server) {
         world_rules_for(tick);
+        _world->refill(); // each battery's refill for this tick, from the shared reserve
         for (auto &kv : _participants) {
           participant &p = kv.second;
           while (!p.queued.empty() && p.queued.front().first <= tick) {
