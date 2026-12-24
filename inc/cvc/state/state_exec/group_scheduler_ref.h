@@ -69,6 +69,7 @@ public:
                    std::optional<double> seconds) override;
   int close_channel(const std::string &key, const std::string &code,
                     const std::string &reason) override;
+  std::size_t release_channels(const std::string &prefix) override;
   const channel_end *channel_closed(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
   std::vector<process_info> list_processes() const override;

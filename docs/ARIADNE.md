@@ -9393,8 +9393,9 @@ messages and drops a message past that, as it always has, and keeps no other sta
   `TimeoutError`, so a writer nobody reads can't hold the action lane.
 - `(msg-close ch [code [reason]])` ends a channel, with `room-stream-close`'s codes. Receivers
   drain what was queued; then `msg-recv` gives nil after `done` and raises `RuntimeError` with the
-  code and reason after any other code. A close wakes every program waiting on the channel, and
-  a later send gives `{status "error" reason "closed"}`.
+  code and reason after any other code. A close wakes every program waiting on the channel, in
+  any execution group, and a later send gives `{status "error" reason "closed"}`. A reload of the
+  document opens its channels again.
 - `(msg-stats ch)` gives the queue, the policy, the counts (sent, dropped, refused, waited) and
   the end.
 

@@ -17988,6 +17988,12 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
   // is its app-root key. Every action and resident context reads it through channel_policy_.
   namespace se = cvc::state_exec;
+  // A load or an unload: the document's own channels start again, open and undeclared (a reload
+  // takes its new policies; a close does not outlive its document). What is queued stays. A
+  // global's state is the app's, and stays; a document at the app's root has no prefix, and every
+  // key is its own.
+  m_->current_sched().release_channels(
+      m_->prefix.empty() ? std::string() : se::resolve_channel_key(m_->prefix, std::string()));
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
   for (const ChannelFlow &f : flows) {
     se::channel_flow_policy p;

@@ -63,6 +63,9 @@ int group_scheduler_ref::close_channel(const std::string &key, const std::string
                                        const std::string &reason) {
   return bound(group_).close_channel(key, code, reason);
 }
+std::size_t group_scheduler_ref::release_channels(const std::string &prefix) {
+  return bound(group_).release_channels(prefix);
+}
 const channel_end *group_scheduler_ref::channel_closed(const std::string &key) const {
   return bound_const(group_).channel_closed(key);
 }

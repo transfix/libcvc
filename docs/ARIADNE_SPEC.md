@@ -4444,13 +4444,16 @@ Each reads and writes one node with no other write between: not another program,
   runtime channel (`#`) can't be closed. After a close:
   - receivers still take what was queued;
   - then `msg-recv` gives nil after `done`, and after any other code raises `RuntimeError`
-    `msg-recv: <code>: <reason>`, with the fields `code` and `reason`;
-  - every program waiting on the channel wakes: a receiver as above, a waiting sender with
-    `{status "error" path reason "closed"}`, its message dropped;
+    `msg-recv: <code>: <reason>`, with the fields `code` and `reason` (`the stream ended` when
+    the close gave none, as `room-stream-read`'s);
+  - every program waiting on the channel wakes, in another execution group too: a receiver as
+    above, a waiting sender with `{status "error" path reason "closed"}`, its message dropped;
   - a send gives `{status "error" path reason "closed"}`.
 
   A refused send's `path` is the channel as the program named it. `msg-close` of a channel whose
-  home is another execution group is a `RuntimeError`.
+  home is another execution group is a `RuntimeError`. A document's own channels open again,
+  with no policy until declared, when it is loaded again or unloaded: an end or a policy doesn't
+  outlive its document. A `global:` channel's stays.
 - `msg-stats` gives `queued`, `bytes` (the queued payloads' bytes), `capacity`, `unit`
   (`"messages"` or `"bytes"`), `full`, `declared`, `closed`, `code` and `reason` (nil while
   open); a channel with a policy or an end adds `sent`, `dropped`, `refused`, `waited` and

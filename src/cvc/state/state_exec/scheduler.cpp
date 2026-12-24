@@ -1691,6 +1691,21 @@ int scheduler::close_channel(const std::string &key, const std::string &code,
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
+  wake_senders_closed(senders, key);
+  return 1;
+}
+
+std::size_t scheduler::release_channels(const std::string &prefix) {
+  if (channels_.empty())
+    return 0;
+  auto taken = channels_.take_under(prefix);
+  for (auto &[key, e] : taken)
+    wake_senders_closed(e.senders, key);
+  return taken.size();
+}
+
+void scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
+                                    const std::string &key) {
   for (detail::channel_table::parked &s : senders) {
     process *p = procs_.find(s.pid);
     if (!p || !parked_sender(*p, key)) {
@@ -1705,7 +1720,7 @@ int scheduler::close_channel(const std::string &key, const std::string &code,
                                 {"reason", value_t(std::string("closed"))}});
     wake_with(*p, closed);
   }
-  return 1;
+  senders.clear();
 }
 
 const channel_end *scheduler::channel_closed(const std::string &key) const {

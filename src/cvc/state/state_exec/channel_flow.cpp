@@ -93,11 +93,11 @@ bool is_channel_close_code(std::string_view code) noexcept {
 }
 
 value_t channel_closed_error(const char *verb, const channel_end &end) {
-  std::string message = std::string(verb) + ": " + end.code;
-  if (!end.reason.empty())
-    message += ": " + end.reason;
+  // An end with no reason reads as room-stream-read's does (room_streams.cpp's end_value).
+  const std::string reason = end.reason.empty() ? std::string("the stream ended") : end.reason;
+  const std::string message = std::string(verb) + ": " + end.code + ": " + reason;
   return exception_from(dsl_error("RuntimeError", message, "builtin",
-                                  {{"code", value_t(end.code)}, {"reason", value_t(end.reason)}}));
+                                  {{"code", value_t(end.code)}, {"reason", value_t(reason)}}));
 }
 
 namespace detail {
@@ -124,6 +124,11 @@ std::size_t message_bytes(const value_t &msg) noexcept {
 }
 
 std::string send_wait_key(const std::string &key) { return key + "#send"; }
+
+bool is_send_wait_key(std::string_view key) noexcept {
+  constexpr std::string_view suffix = "#send";
+  return key.size() >= suffix.size() && key.substr(key.size() - suffix.size()) == suffix;
+}
 
 bool channel_table::fits(const entry &e, std::size_t count, std::size_t bytes) noexcept {
   if (!e.policy)
@@ -164,6 +169,20 @@ bool channel_table::any_under(std::span<const std::string> roots) const {
     return false;
   return std::any_of(roots.begin(), roots.end(),
                      [this](const std::string &r) { return any_under(r); });
+}
+
+std::vector<std::pair<std::string, channel_table::entry>>
+channel_table::take_under(const std::string &prefix) {
+  std::vector<std::pair<std::string, entry>> out;
+  for (auto it = map_.begin(); it != map_.end();) {
+    if (it->first.compare(0, prefix.size(), prefix) == 0) {
+      out.emplace_back(it->first, std::move(it->second));
+      it = map_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  return out;
 }
 
 } // namespace detail

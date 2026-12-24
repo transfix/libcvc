@@ -279,6 +279,7 @@ public:
                    std::optional<double> seconds) override;
   int close_channel(const std::string &key, const std::string &code,
                     const std::string &reason) override;
+  std::size_t release_channels(const std::string &prefix) override;
   const channel_end *channel_closed(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
 
@@ -534,6 +535,9 @@ private:
   void prune_senders(detail::channel_table::entry &e, const std::string &key);
   bool parked_sender(const process &p, const std::string &key) const;
   void wake_with(process &p, const value_t &v);
+  // Wake the senders parked on `key` with the closed reply; their messages are dropped.
+  void wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
+                           const std::string &key);
   std::size_t queued_bytes(const std::string &key) const;
 
   const process_ptr no_process_; // null: current_process() while none is stepped

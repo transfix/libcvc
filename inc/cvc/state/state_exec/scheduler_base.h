@@ -465,6 +465,14 @@ public:
     (void)reason;
     return -1;
   }
+  /// Forget the state of every key that starts with `prefix` (a document's `<root>.channels.`):
+  /// its policy, its end and its counts, so the keys take today's path again until declared. A
+  /// sender parked on one wakes with the closed reply, its message dropped. What is queued stays.
+  /// A document's load and unload call it (Runtime::set_channel_flow). The keys released.
+  virtual std::size_t release_channels(const std::string &prefix) {
+    (void)prefix;
+    return 0;
+  }
   /// How `key` ended, or null while it is open. Good until the scheduler next changes.
   virtual const channel_end *channel_closed(const std::string &key) const {
     (void)key;

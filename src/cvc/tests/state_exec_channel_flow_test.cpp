@@ -291,7 +291,10 @@ TYPED_TEST(ChannelFlow, WaitParksTheSenderUntilAReceiveMakesRoom) {
   EXPECT_EQ(s.queued, 0u);
   EXPECT_EQ(s.senders, 0u);
   EXPECT_EQ(s.sent, 3u);
-  EXPECT_EQ(s.waited, 2u);
+  // "3" parks too when the receiver's second receive comes after it, and goes straight to the
+  // receiver when it comes before (one receiver's three receives in one slice): either is right.
+  EXPECT_GE(s.waited, 1u);
+  EXPECT_LE(s.waited, 2u);
 }
 
 TYPED_TEST(ChannelFlow, ParkedSendersAreAdmittedInTheOrderTheyParked) {
@@ -368,8 +371,9 @@ TYPED_TEST(ChannelFlow, AParkedSendersWaitIsBoundedByItsTimeLimit) {
   EXPECT_TRUE(is_finished(this->status(sender)));
   EXPECT_NE(this->error(sender).find("TimeoutError"), std::string::npos) << this->error(sender);
   EXPECT_LT(waited, 3.0);
-  // Its message was never taken.
+  // Its message was never taken, and it is no longer counted as parked.
   EXPECT_EQ(this->sched.pending_message_count(this->key("p")), 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(this->key("p")).senders, 0u);
   const int receiver = this->start(R"S((begin
     (set a (get-attr (msg-recv "p") "payload")) (json-encode (list a (msg-pending "p")))))S");
   this->run();
@@ -430,6 +434,162 @@ TYPED_TEST(ChannelFlow, AHostsPostToAFullWaitChannelIsDroppedAndCounted) {
   EXPECT_EQ(s.queued, 1u);
   EXPECT_EQ(s.dropped, 1u);
   EXPECT_EQ(s.senders, 0u);
+}
+
+// --- Review follow-ups: ends with no reason, byte FIFO, killed senders, runtime keys, release ---
+
+TYPED_TEST(ChannelFlow, ACodeWithNoReasonReadsAsARoomStreamsEnd) {
+  const int pid = this->start(R"S((begin
+    (msg-close "c" "gone")
+    (try (msg-recv "c")
+      (catch (RuntimeError e)
+        (json-encode (list (get-attr e "code") (get-attr e "reason") (get-attr e "message")))))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"(["gone","the stream ended","msg-recv: gone: the stream ended"])");
+  const channel_stats s = this->sched.get_channel_stats(this->key("c"));
+  EXPECT_EQ(s.end.reason, "") << "msg-stats keeps the close's own reason";
+}
+
+TYPED_TEST(ChannelFlow, AByteCapacityKeepsParkedSendersInOrderBehindANewcomerThatFits) {
+  const std::string b = this->key("b");
+  ASSERT_TRUE(this->sched.declare_channel(b, {4, true, channel_full::wait}));
+  this->start(R"S((msg-send "b" "abcd"))S");
+  this->run();
+  const int s1 = this->start(R"S((why (msg-send "b" "xyz")))S");
+  this->run();
+  const int s2 = this->start(R"S((why (msg-send "b" "ab")))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(s1), "send " + b);
+  ASSERT_EQ(this->waiting_on(s2), "send " + b);
+  // One receive frees 4 bytes: "xyz" fits and is admitted; "ab" (3 + 2 > 4) waits.
+  const int r1 = this->start(R"S((get-attr (msg-recv "b") "payload"))S");
+  this->run();
+  EXPECT_EQ(this->text(r1), "abcd");
+  EXPECT_EQ(this->text(s1), "ok");
+  EXPECT_EQ(this->waiting_on(s2), "send " + b);
+  // A newcomer whose 1 byte would fit (3 + 1 = 4) waits behind the sender parked before it.
+  const int s3 = this->start(R"S((why (msg-send "b" "a")))S");
+  this->run();
+  EXPECT_EQ(this->waiting_on(s3), "send " + b);
+  EXPECT_EQ(this->sched.get_channel_stats(b).senders, 2u);
+  // The next receive admits both, in the order they parked.
+  const int r2 = this->start(R"S((get-attr (msg-recv "b") "payload"))S");
+  this->run();
+  EXPECT_EQ(this->text(r2), "xyz");
+  EXPECT_EQ(this->text(s2), "ok");
+  EXPECT_EQ(this->text(s3), "ok");
+  const int r3 = this->start(R"S((begin
+    (set a (get-attr (msg-recv "b") "payload")) (set c (get-attr (msg-recv "b") "payload"))
+    (str-concat a c)))S");
+  this->run();
+  EXPECT_EQ(this->text(r3), "aba");
+  const channel_stats s = this->sched.get_channel_stats(b);
+  EXPECT_EQ(s.queued, 0u);
+  EXPECT_EQ(s.bytes, 0u);
+  EXPECT_EQ(s.senders, 0u);
+}
+
+TYPED_TEST(ChannelFlow, OneReceiveAdmitsEverySmallParkedSenderThatFits) {
+  const std::string b = this->key("b");
+  ASSERT_TRUE(this->sched.declare_channel(b, {4, true, channel_full::wait}));
+  this->start(R"S((msg-send "b" "abcd"))S");
+  this->run();
+  const int s1 = this->start(R"S((why (msg-send "b" "x")))S");
+  this->run();
+  const int s2 = this->start(R"S((why (msg-send "b" "yz")))S");
+  this->run();
+  ASSERT_EQ(this->sched.get_channel_stats(b).senders, 2u);
+  const int r = this->start(R"S((get-attr (msg-recv "b") "payload"))S");
+  this->run();
+  EXPECT_EQ(this->text(r), "abcd");
+  EXPECT_EQ(this->text(s1), "ok");
+  EXPECT_EQ(this->text(s2), "ok");
+  const channel_stats s = this->sched.get_channel_stats(b);
+  EXPECT_EQ(s.queued, 2u);
+  EXPECT_EQ(s.bytes, 3u);
+  EXPECT_EQ(s.senders, 0u);
+}
+
+TYPED_TEST(ChannelFlow, AKilledParkedSendersMessageIsNeverAdmitted) {
+  const std::string p = this->key("p");
+  ASSERT_TRUE(this->sched.declare_channel(p, {1, false, channel_full::wait}));
+  this->start(R"S((msg-send "p" "1"))S");
+  this->run();
+  const int sender = this->start(R"S((msg-send "p" "2"))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + p);
+  ASSERT_TRUE(this->sched.kill(sender));
+  this->run();
+  EXPECT_EQ(this->sched.get_channel_stats(p).senders, 0u);
+  const int r1 = this->start(R"S((get-attr (msg-recv "p") "payload"))S");
+  this->run();
+  EXPECT_EQ(this->text(r1), "1");
+  EXPECT_EQ(this->sched.pending_message_count(p), 0u) << "the killed sender's message came in";
+  const int r2 = this->start(R"S((msg-recv "p"))S");
+  this->run();
+  EXPECT_EQ(this->status(r2), process_status::waiting);
+  EXPECT_EQ(this->sched.get_channel_stats(p).senders, 0u);
+}
+
+TYPED_TEST(ChannelFlow, MsgCloseRefusesARuntimeChannel) {
+  const int pid = this->start(R"S((try (msg-close "doc#tick@x") (catch (ValueError e) "refused")))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), "refused");
+  const channel_stats s = this->sched.get_channel_stats("doc#tick@x");
+  EXPECT_FALSE(s.closed);
+  EXPECT_FALSE(s.declared);
+}
+
+TYPED_TEST(ChannelFlow, AProgramCantUseASendersWaitKey) {
+  const std::string p = this->key("p");
+  ASSERT_TRUE(this->sched.declare_channel(p, {1, false, channel_full::wait}));
+  this->start(R"S((msg-send "p" "1"))S");
+  this->run();
+  const int sender = this->start(R"S((why (msg-send "p" "2")))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + p);
+  const std::string wait_key = p + "#send";
+  const int spoof = this->start(
+      "(json-encode (list (try (msg-send \"" + wait_key + "\" \"x\") (catch (ValueError e) \"no\"))"
+      " (try (msg-pending \"" + wait_key + "\") (catch (ValueError e) \"no\"))"
+      " (try (msg-stats \"" + wait_key + "\") (catch (ValueError e) \"no\"))"
+      " (try (msg-close \"" + wait_key + "\") (catch (ValueError e) \"no\"))))");
+  this->run();
+  EXPECT_EQ(this->text(spoof), R"(["no","no","no","no"])");
+  const int thief = this->start(
+      "(try (msg-recv \"" + wait_key + "\") (catch (ValueError e) \"no\"))");
+  this->run();
+  EXPECT_EQ(this->text(thief), "no");
+  EXPECT_EQ(this->waiting_on(sender), "send " + p) << "the parked sender was woken";
+}
+
+TYPED_TEST(ChannelFlow, ReleasingADocumentsChannelsReopensThemAndWakesItsSenders) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("jobs"), {1, false, channel_full::refuse}));
+  ASSERT_EQ(this->sched.close_channel(this->key("done"), "done", ""), 1);
+  ASSERT_TRUE(this->sched.declare_channel(this->key("pipe"), {1, false, channel_full::wait}));
+  ASSERT_EQ(this->sched.close_channel("other.channels.x", "gone", ""), 1);
+  this->start(R"S((msg-send "pipe" "1"))S");
+  this->run();
+  const int sender = this->start(R"S((let ((r (msg-send "pipe" "2"))) (why r)))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + this->key("pipe"));
+  EXPECT_EQ(this->sched.release_channels(resolve_channel_key("doc", "")), 3u);
+  this->run();
+  EXPECT_EQ(this->text(sender), "closed") << "a parked sender wakes with the closed reply";
+  for (const char *name : {"jobs", "done", "pipe"}) {
+    const channel_stats s = this->sched.get_channel_stats(this->key(name));
+    EXPECT_FALSE(s.declared) << name;
+    EXPECT_FALSE(s.closed) << name;
+  }
+  EXPECT_EQ(this->sched.pending_message_count(this->key("pipe")), 1u) << "what is queued stays";
+  EXPECT_TRUE(this->sched.get_channel_stats("other.channels.x").closed) << "another prefix's";
+  // Open again, by today's rule, and declarable anew.
+  const int again = this->start(R"S((json-encode (list (why (msg-send "done" "x"))
+                                                       (why (msg-send "jobs" "a"))
+                                                       (why (msg-send "jobs" "b")))))S");
+  this->run();
+  EXPECT_EQ(this->text(again), R"(["ok","ok","ok"])");
+  EXPECT_TRUE(this->sched.declare_channel(this->key("jobs"), {8, false, channel_full::wait}));
 }
 
 // --- What a move can't carry yet: refused (the codec part of IO-1 follows MC.9-MC.11) ---
@@ -512,9 +672,39 @@ TEST(ChannelFlowMoves, TheSyncSchedulerRefusesToMoveAProcessWithChannelState) {
   const int pid = sched.execute(std::string(R"S((begin (msg-recv "in") 1))S"), opts);
   sched.run(1000000, 5.0);
   EXPECT_EQ(sched.channel_move_refusal(pid), "");
+  EXPECT_TRUE(sched.snapshot(pid, tree("moves.before")));
   sched.close_channel(resolve_channel_key("doc", "in2"), "done", "");
   EXPECT_NE(sched.channel_move_refusal(pid).find("doc.channels.in2"), std::string::npos)
       << sched.channel_move_refusal(pid);
+  EXPECT_FALSE(sched.snapshot(pid, tree("moves.after"))) << "snapshot(pid) took channel state";
+}
+
+TEST(ChannelFlowMoves, ASnapshotRefusesAReceiverOnAKeyWithStateOutsideItsKeyRoots) {
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  async_scheduler sched;
+  sched.set_watch_root(&tree);
+  memory_tracker tracker;
+  intrinsics_context ictx;
+  ictx.sched = &sched;
+  ictx.tracker = &tracker;
+  ictx.proc = make_process();
+  apply_chroot(ictx, tree, "doc");
+  environment_ptr env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  execute_options opts;
+  opts.env = env;
+  const int pid = sched.execute(std::string(R"S((begin (msg-recv "in") 1))S"), opts);
+  sched.sync_run(1000000, 5.0);
+  family_options fo;
+  fo.key_roots = {"elsewhere"};
+  const int pids[] = {pid};
+  ASSERT_TRUE(sched.can_snapshot(pids, fo).ok()) << sched.can_snapshot(pids, fo).message;
+  ASSERT_TRUE(sched.declare_channel(resolve_channel_key("doc", "in"),
+                                    {4, false, channel_full::wait}));
+  const family_check c = sched.can_snapshot(pids, fo);
+  EXPECT_EQ(c.what, move_refusal::channel_flow) << c.message;
+  EXPECT_EQ(c.pid, pid);
 }
 
 } // namespace

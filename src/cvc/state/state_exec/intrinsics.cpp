@@ -1849,6 +1849,12 @@ std::string resolve_channel(intrinsics_context *ctx, const std::string &channel,
   if (granted_read_only)
     *granted_read_only = false;
   const std::string key = resolve_channel_key(ctx ? ctx->root_path : std::string(), channel);
+  // IO-1: `<key>#send` is where a sender parked on a full channel waits (channel_flow.h): the
+  // scheduler's own, so no program may send, receive, count or close on it.
+  if (detail::is_send_wait_key(key))
+    throw dsl_error("ValueError", "msg-*: '" + channel +
+                                      "' is the key a sender parked on a full channel waits on "
+                                      "(it ends in #send), which only the scheduler uses");
   // Only a private-by-prefix channel (not a '#'-runtime channel, not a '/'-global, non-empty root)
   // can carry a planted grant link; if one is planted, follow it to the granted target's key.
   if (ctx && ctx->root && !ctx->root_path.empty() && channel.find('#') == std::string::npos &&

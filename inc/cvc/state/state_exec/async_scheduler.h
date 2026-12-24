@@ -394,6 +394,9 @@ public:
   /// give it `msg` as deliver_to_receivers gives a waiter its message, ready it, and return true;
   /// else false (stale). Scheduler thread.
   bool deliver_to(int pid, std::uint64_t seq, const std::string &key, const value_t &msg);
+  /// IO-1: as deliver_to, for a key its home closed with an end other than done: the wait raises
+  /// `error` at its receive instead of getting a message.
+  bool raise_to(int pid, std::uint64_t seq, const std::string &key, const value_t &error);
 
   /// The ingress cap (S2-Q10): the capped entries (send entries and host post_message posts) the
   /// ingress may hold undrained; 0: none. The tree's state_exec.groups.ingress_cap, else 65536; a
@@ -630,6 +633,7 @@ public:
                    std::optional<double> seconds) override;
   int close_channel(const std::string &key, const std::string &code,
                     const std::string &reason) override;
+  std::size_t release_channels(const std::string &prefix) override;
   const channel_end *channel_closed(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
 
@@ -1103,6 +1107,19 @@ private:
   bool parked_sender(const process &p, const std::string &key) const;
   // Wake `p`, waiting on a channel, with `v` as what its wait gives.
   void wake_with(process &p, const value_t &v);
+  // Wake `p`, waiting on a channel, raising `error` at its receive (an end other than done).
+  void raise_with(process &p, const value_t &error);
+  // Wake the senders parked on `key` with the closed reply; their messages are dropped.
+  void wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
+                           const std::string &key);
+  // The remote waiters this home recorded on `key`, answered with its end (end_answer).
+  void end_remote_waiters(const std::string &key, const value_t &answer);
+  // A deliver of `key`'s end to the wait (pid, seq) of group `to`: nil after done, else the
+  // close's error, which its receiver raises. Never requeued: a stale one is dropped.
+  void post_end(const std::string &key, const group_ref &to, int pid, std::uint64_t seq,
+                const value_t &answer);
+  // What a receive of a closed `e` gives once it is drained: nil after done, else the error.
+  static value_t end_answer(const detail::channel_table::entry &e);
 
   /// The ordered ingress (S2b.1; exec_router.h): post_message's messages, post_control's commands
   /// and router entries in one queue, applied in post order by a drain, after the lock port's posts

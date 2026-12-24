@@ -15,8 +15,10 @@
  *
  * - **An end.** (msg-close ch [code [reason]]) with room-stream-close's codes. Receivers drain
  *   what is queued; after a `done` close msg-recv gives nil, after any other code it raises
- *   RuntimeError with `code` and `reason`. A close wakes every process parked on the key, and a
- *   send to a closed channel returns {status "error" path reason "closed"}.
+ *   RuntimeError with `code` and `reason` ("the stream ended" when the close gave none, as
+ *   room-stream-read's). A close wakes every process parked on the key, those of other groups
+ *   that subscribed at its home included (a deliver marked `ended`, route_entry), and a send to
+ *   a closed channel returns {status "error" path reason "closed"}.
  * - **A capacity and a full policy.** Capacity counts messages, or payload bytes. When a send
  *   finds no receiver waiting and no room: `drop` drops it and counts it (today's rule, with this
  *   channel's cap and count); `refuse` returns {status "error" path reason "full"}; `wait` parks
@@ -25,8 +27,9 @@
  * - **(msg-stats ch)**: the queue, the policy, the counts and the end.
  *
  * A parked sender waits as a receiver on send_wait_key(key), in its msg-send's await_call frame,
- * so the schedulers' receiver index, timers and has_runnable() serve it unchanged; (ps) shows it
- * waiting on "send <channel>". With a time limit (max_time) it waits at most what is left of it,
+ * so the schedulers' receiver index, timers and has_runnable() serve it unchanged; (ps) and the
+ * published rows show it waiting on "send <channel>". No program may name such a key (msg-* raise
+ * ValueError). Every pop of the key's queue makes room, a remote receive's at the home included. With a time limit (max_time) it waits at most what is left of it,
  * then its msg-send raises TimeoutError: the action lane's cap still bounds a writer that nobody
  * reads (6.1, S6).
  *
@@ -34,7 +37,8 @@
  * another group (Stage 2's routed send) can be answered by no one, so on a full channel they are
  * dropped and counted whatever the policy, and on a closed one dropped. A key homed in another
  * group keeps its state at its home: there msg-close is refused, and msg-stats gives the count
- * its home published. Its own state there is not carried by a snapshot yet (the codec part of
+ * its home published. A key's state lasts until its document's load or unload releases it
+ * (scheduler_base::release_channels). Its own state there is not carried by a snapshot yet (the codec part of
  * IO-1), so a family whose keys have state, or with a member parked as a sender or waiting on
  * such a key, is refused by can_snapshot and by the coordinator's migrate.
  */
@@ -50,6 +54,8 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace cvc::state_exec {
 
@@ -130,6 +136,8 @@ std::size_t message_bytes(const value_t &msg) noexcept;
 
 /// The key a sender parked on `key` waits on as a receiver: `key` + "#send".
 std::string send_wait_key(const std::string &key);
+/// Whether `key` is such a key (ends in "#send"): the scheduler's, which no program may name.
+bool is_send_wait_key(std::string_view key) noexcept;
 
 /// A scheduler's IO-1 state, by channel key: only keys with a policy or an end have an entry.
 /// Scheduler-thread only, like its scheduler.
@@ -183,6 +191,11 @@ public:
   /// when `root` is empty.
   bool any_under(const std::string &root) const;
   bool any_under(std::span<const std::string> roots) const;
+
+  /// Take out every entry whose key starts with `prefix` (a document's `<root>.channels.`), with
+  /// their keys: a document's channels at its load or unload. Their parked senders stay known
+  /// (parked_on) for the caller to wake or forget.
+  std::vector<std::pair<std::string, entry>> take_under(const std::string &prefix);
 
   const std::unordered_map<std::string, entry> &all() const noexcept { return map_; }
 

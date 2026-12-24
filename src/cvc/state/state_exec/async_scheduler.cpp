@@ -1694,6 +1694,25 @@ bool async_scheduler::deliver_to(int pid, std::uint64_t seq, const std::string &
   return true;
 }
 
+bool async_scheduler::raise_to(int pid, std::uint64_t seq, const std::string &key,
+                               const value_t &error) {
+  process *const p = procs_.find(pid);
+  if (!p || p->status != process_status::waiting || !p->recv_path || p->recv_seq != seq ||
+      *p->recv_path != key)
+    return false;
+  raise_at_park(p->state, error);
+  deliver_patched_ = true;
+  p->recv_path.reset();
+  p->recv_deadline.reset();
+  procs_.set_status(*p, process_status::ready);
+  if (!remote_waits_.empty()) {
+    const auto w = remote_waits_.find(pid);
+    if (w != remote_waits_.end() && w->second.seq == seq)
+      forget_remote_wait(w); // answered: its home used the record
+  }
+  return true;
+}
+
 std::optional<value_t> async_scheduler::pop_pending_message(const std::string &path) {
   if (homed_elsewhere(path, nullptr))
     return std::nullopt; // its FIFO is at its home: a receive subscribes there (S2b.4)
@@ -1953,26 +1972,49 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
   found->closed = true;
   found->end = {code, reason};
   // Every receiver parked on it (none waits while messages are queued): nil after done, else a
-  // raise at its receive.
+  // raise at its receive; here, and in the groups whose receivers subscribed here.
   std::vector<process *> list;
   procs_.take_receivers(key, list);
-  const bool done = code == "done";
-  const value_t error = done ? value_t() : channel_closed_error("msg-recv", found->end);
+  const value_t answer = end_answer(*found);
   for (process *p : list) {
-    if (done) {
+    if (answer.is_nil())
       wake_with(*p, value_t());
-    } else {
-      p->recv_path.reset();
-      p->recv_deadline.reset();
-      raise_at_park(p->state, error);
-      procs_.set_status(*p, process_status::ready);
-      if (!remote_waits_.empty())
-        end_remote_wait(p->pid);
-    }
+    else
+      raise_with(*p, answer);
   }
+  if (!remote_waiters_.empty() && pending_message_count(key) == 0)
+    end_remote_waiters(key, answer);
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
+  wake_senders_closed(senders, key);
+  return 1;
+}
+
+std::size_t async_scheduler::release_channels(const std::string &prefix) {
+  if (channels_.empty())
+    return 0;
+  auto taken = channels_.take_under(prefix);
+  for (auto &[key, e] : taken)
+    wake_senders_closed(e.senders, key);
+  return taken.size();
+}
+
+value_t async_scheduler::end_answer(const detail::channel_table::entry &e) {
+  return e.end.code == "done" ? value_t() : channel_closed_error("msg-recv", e.end);
+}
+
+void async_scheduler::raise_with(process &p, const value_t &error) {
+  p.recv_path.reset();
+  p.recv_deadline.reset();
+  raise_at_park(p.state, error);
+  procs_.set_status(p, process_status::ready);
+  if (!remote_waits_.empty())
+    end_remote_wait(p.pid);
+}
+
+void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
+                                          const std::string &key) {
   for (detail::channel_table::parked &s : senders) {
     process *p = procs_.find(s.pid);
     if (!p || !parked_sender(*p, key)) {
@@ -1987,7 +2029,7 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
                                 {"reason", value_t(std::string("closed"))}});
     wake_with(*p, closed);
   }
-  return 1;
+  senders.clear();
 }
 
 const channel_end *async_scheduler::channel_closed(const std::string &key) const {
