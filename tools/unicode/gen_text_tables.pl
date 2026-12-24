@@ -1,8 +1,9 @@
 #!/usr/bin/env perl
 # Writes src/cvc/core/text_tables.inc, the Unicode tables of cvc::text (inc/cvc/core/text.h): what
 # a grapheme cluster is (UAX #29's Grapheme_Cluster_Break, Extended_Pictographic and
-# Indic_Conjunct_Break) and how many terminal cells a character takes (General_Category and
-# East_Asian_Width). Run it
+# Indic_Conjunct_Break), how many terminal cells a character takes (General_Category and
+# East_Asian_Width), which characters are never drawn (Default_Ignorable_Code_Point) and what two
+# characters canonical composition makes one (UAX #15, for a renderer with no shaping). Run it
 # from the repository's root with a Perl whose Unicode is the one wanted (Git for Windows' Perl
 # 5.44 has 17.0):
 #
@@ -12,6 +13,7 @@
 # and the file says which Unicode that was.
 use strict;
 use warnings;
+use Unicode::Normalize ();
 
 my $version = do {
   my $v = 'unknown';
@@ -83,6 +85,26 @@ my @wide = ranges(sub {
   return $_[0] =~ /\p{East_Asian_Width=Wide}|\p{East_Asian_Width=Fullwidth}/ ? 'x' : undef;
 });
 
+my @ignorable = ranges(sub { $_[0] =~ /\p{Default_Ignorable_Code_Point}/ ? 'x' : undef });
+
+# Canonical composition by pairs: [first, second, composite] for each primary composite (one NFC
+# makes), its first character composed already. Hangul syllables are left out: they compose by
+# rule, and text has them composed. Each pair is checked against NFC itself, which also leaves
+# out the composition exclusions (U+0958 and the like) that getComposite would return.
+my @compose;
+for my $cp (0 .. 0x10FFFF) {
+  next if $cp >= 0xD800 && $cp <= 0xDFFF;
+  next if $cp >= 0xAC00 && $cp <= 0xD7A3;
+  my $d = Unicode::Normalize::NFD(chr($cp));
+  next if length($d) < 2;
+  my $first = Unicode::Normalize::NFC(substr($d, 0, -1));
+  next if length($first) != 1;
+  my $second = substr($d, -1);
+  next unless Unicode::Normalize::NFC($first . $second) eq chr($cp);
+  push @compose, [ord($first), ord($second), $cp];
+}
+@compose = sort { $a->[0] <=> $b->[0] || $a->[1] <=> $b->[1] } @compose;
+
 sub hex_cp { sprintf('0x%04X', $_[0]) }
 
 print <<"HEAD";
@@ -109,6 +131,15 @@ print "    {", hex_cp($_->[0]), ", ", hex_cp($_->[1]), "},\n" for @zero;
 print "};\n\n// East_Asian_Width Wide or Fullwidth: two cells in a terminal.\n";
 print "const Range kWide[] = {\n";
 print "    {", hex_cp($_->[0]), ", ", hex_cp($_->[1]), "},\n" for @wide;
+print "};\n\n// Default_Ignorable_Code_Point: never drawn (ZWJ, variation selectors, tags...).\n";
+print "const Range kIgnorable[] = {\n";
+print "    {", hex_cp($_->[0]), ", ", hex_cp($_->[1]), "},\n" for @ignorable;
+print "};\n\n// Canonical composition (UAX #15) by pairs, sorted by first then second: {first,\n";
+print "// second, composite}. Hangul syllables are not here.\n";
+print "const Composition kCompose[] = {\n";
+print "    {", hex_cp($_->[0]), ", ", hex_cp($_->[1]), ", ", hex_cp($_->[2]), "},\n" for @compose;
 print "};\n\n// clang-format on\n";
-printf STDERR "Unicode %s: %d break ranges, %d pictographic, %d conjunct, %d zero, %d wide\n",
-  $version, scalar(@gcb), scalar(@pict), scalar(@incb), scalar(@zero), scalar(@wide);
+printf STDERR "Unicode %s: %d break ranges, %d pictographic, %d conjunct, %d zero, %d wide, "
+  . "%d ignorable, %d compositions\n",
+  $version, scalar(@gcb), scalar(@pict), scalar(@incb), scalar(@zero), scalar(@wide),
+  scalar(@ignorable), scalar(@compose);

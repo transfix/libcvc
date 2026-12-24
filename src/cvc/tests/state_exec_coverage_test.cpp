@@ -234,6 +234,25 @@ TEST(StateExecCoverage, StateReferencesStartAtTheirAt) {
   }
 }
 
+// The clew sugar (S1, STATE_EXEC_GRAMMAR.md "Indexing and groups"): x[i]'s list starts at x, an
+// @path's and a ~x's at the prefix, and a call made of a [ ] or { } part's items at its first item.
+TEST(StateExecCoverage, TheSugarsListsStartWhereTheirTextDoes) {
+  const std::string src = "(f row[0] @t.{i} ~x {g y} m[+ i 1])";
+  se::coverage_registry reg;
+  const auto forms = se::parse_all(src, with(reg));
+  EXPECT_EQ(spans(reg, forms),
+            (strings{"(f (at row 0) (ref \"t\" i) (~ x) (g y) (at m (+ i 1))) 1:1",
+                     "(at row 0) 1:4", "(ref \"t\" i) 1:11", "(~ x) 1:18", "(g y) 1:22",
+                     "(at m (+ i 1)) 1:27", "(+ i 1) 1:29"}));
+  for (std::size_t budget : {1u, 2u, 3u}) {
+    se::coverage_registry sliced;
+    se::script_reader reader(src, with(sliced));
+    while (!reader.step(budget)) {
+    }
+    EXPECT_EQ(spans(sliced, reader.forms()), spans(reg, forms)) << "budget " << budget;
+  }
+}
+
 // Clew (docs/CLEW.md): a list made from a line starts at the line's first item, the value of a
 // `<-` line at its first item after the `<-` (or at the line, when that is all block), and a
 // parenthesized list at its `(` as in classic text. Read a slice at a time, the spans are the same.
@@ -336,7 +355,18 @@ TEST(StateExecCoverage, EveryCorpusScriptParsesTheSameWithSpans) {
       const std::size_t at = line_start[info->line] + info->column - 1;
       ASSERT_LT(at, script.size()) << source;
       const char c = script[at];
-      EXPECT_TRUE(c == '(' || (c == '\'' && l->size() == 2))
+      // A list starts at its `(`, a quote at its `'`. The clew sugar's (S1) start where their
+      // text does: `@` and `~` at the prefix, `x[i]` at `x`, and a call made of a `[ ]` or `{ }`
+      // part's items at its first item.
+      const auto head_is = [&](const char *name) {
+        const auto *s = l->empty() ? nullptr : std::get_if<se::symbol>(&(*l)[0].v);
+        return s && s->name == name;
+      };
+      const auto first_item_at = [&] {
+        return !l->empty() && cvc::state_exec::grammar_dump::value((*l)[0]).front() == c;
+      };
+      EXPECT_TRUE(c == '(' || (c == '\'' && l->size() == 2) || (c == '@' && head_is("ref")) ||
+                  (c == '~' && head_is("~")) || head_is("at") || first_item_at())
           << source << " at " << info->line << ":" << info->column;
       const std::pair<std::uint32_t, std::uint32_t> here{info->line, info->column};
       EXPECT_LT(last, here) << source;
@@ -383,6 +413,9 @@ const std::vector<classify_case> &classify_cases() {
       {"(and (a) (b) (c))",
        {"(and (a) (b) (c)) => code and/3", "(a) => code", "(b) => code", "(c) => code"}},
       {"(or (a))", {"(or (a)) => code or/1", "(a) => code"}},
+      // C's names for and and or (Joe, 2026-12-20).
+      {"(&& (a) (b))", {"(&& (a) (b)) => code and/2", "(a) => code", "(b) => code"}},
+      {"(|| (a))", {"(|| (a)) => code or/1", "(a) => code"}},
       {"(and)", {"(and) => code"}},
       {"(while (c) (b1) (b2))",
        {"(while (c) (b1) (b2)) => code while/2", "(c) => code", "(b1) => code", "(b2) => code"}},
@@ -392,7 +425,8 @@ const std::vector<classify_case> &classify_cases() {
       {"(set x (v))", {"(set x (v)) => code", "(v) => code"}},
       {"(set (x) (v))", {"(set (x) (v)) => code", "(x) => syntax", "(v) => code"}},
       {"(<- x (v))", {"(<- x (v)) => code", "(v) => code"}},
-      {"(<- \"a.b\" (v))", {"(<- \"a.b\" (v)) => code", "(v) => code"}},
+      {"(<- @a.b (v))",
+       {"(<- (ref \"a.b\") (v)) => code", "(ref \"a.b\") => syntax", "(v) => code"}},
       // A place form is not called: its operands are evaluated, then the value.
       {"(<- (ref \"a\" (i)) (v))",
        {"(<- (ref \"a\" (i)) (v)) => code", "(ref \"a\" (i)) => syntax", "(i) => code",
@@ -921,7 +955,7 @@ TEST(StateExecCoverage, TheAssignmentFormsAreCounted) {
   const std::string src = R"((set L (list 1 2 3)) (set d (dict)) (set n 0)
 (defun bump () (<<- n (+ n 1)))
 (<- (nth L (- 2 1)) (* 2 5)) (<- (get-attr d "k") (+ 3 4)) (<- m (+ 1 1))
-(<- "cov.a" (+ 2 3)) (<- (ref "cov" (+ 0 1)) 7) (bump) (bump)
+(<- @cov.a (+ 2 3)) (<- (ref "cov" (+ 0 1)) 7) (bump) (bump)
 (list (nth L 1) (get-attr d "k") m (ref "cov.a") @cov.1 n))";
   EXPECT_EQ(se::to_string(run_covered(reg, src, env)), "(10 7 2 5 7 2)");
   const strings runs = counted(reg, 0, src);
@@ -944,7 +978,8 @@ TEST(StateExecCoverage, TheAssignmentFormsAreCounted) {
                      "(+ 3 4) 1",
                      "(<- m (+ 1 1)) 1",
                      "(+ 1 1) 1",
-                     "(<- \"cov.a\" (+ 2 3)) 1",
+                     "(<- (ref \"cov.a\") (+ 2 3)) 1",
+                     "(ref \"cov.a\") 0",
                      "(+ 2 3) 1",
                      "(<- (ref \"cov\" (+ 0 1)) 7) 1",
                      "(ref \"cov\" (+ 0 1)) 0",

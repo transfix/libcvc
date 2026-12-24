@@ -6,6 +6,7 @@
 #include "number_compare.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cvc/core/app.h>
@@ -719,6 +720,59 @@ value_t builtin_set_attr(call_args args) {
   return args[2];
 }
 
+// ---------------------------------------------------------------------------
+// Indexing: x[i, j] reads as (at x i j) (docs/STATE_EXEC_GRAMMAR.md, "Indexing")
+// ---------------------------------------------------------------------------
+
+// c[k]: a list's element at an int index (as nth), or a dict's entry at a string key (as
+// get-attr).
+const value_t &index_one(const value_t &c, const value_t &k, const char *name) {
+  if (std::holds_alternative<list_ptr>(c.v)) {
+    const auto &lst = as_list(c, name);
+    const int64_t idx = as_int(k, name);
+    if (idx < 0 || static_cast<size_t>(idx) >= lst.size())
+      throw dsl_error("IndexError", std::string(name) + ": index " + std::to_string(idx) +
+                                        " is out of range for a list of " +
+                                        std::to_string(lst.size()));
+    return lst[static_cast<size_t>(idx)];
+  }
+  if (std::holds_alternative<dict_ptr>(c.v)) {
+    const std::string &key = as_string(k, name);
+    for (const auto &[kk, v] : as_dict(c, name))
+      if (kk == key)
+        return v;
+    throw dsl_error("KeyError", std::string(name) + ": key '" + key + "' not found");
+  }
+  throw dsl_error("TypeError", std::string(name) + ": can't index " + c.type_name() +
+                                   ": a list takes an int index, a dict a string key");
+}
+
+// (at x i j ...): x[i][j]...: each index taken in the container the one before it gave.
+value_t builtin_at(std::span<const value_t> args) {
+  expect_min(args, 2, "at");
+  const value_t *c = &args[0];
+  for (std::size_t i = 1; i < args.size(); ++i)
+    c = &index_one(*c, args[i], "at");
+  return *c;
+}
+
+// (set-at x i ... k v): the container x[i]... (as at reaches it) gets v at k, as set-nth sets a
+// list's element and set-attr a dict's entry; returns v. (<- (at x i ... k) v) calls it.
+value_t builtin_set_at(call_args args) {
+  const std::span<const value_t> a = args;
+  expect_min(a, 3, "set-at");
+  const value_t *c = &a[0];
+  for (std::size_t i = 1; i + 2 < a.size(); ++i)
+    c = &index_one(*c, a[i], "set-at");
+  const std::array<value_t, 3> last{*c, a[a.size() - 2], a.back()};
+  if (std::holds_alternative<list_ptr>(c->v))
+    return builtin_set_nth(call_args(std::span<const value_t>(last), args.context()));
+  if (std::holds_alternative<dict_ptr>(c->v))
+    return builtin_set_attr(call_args(std::span<const value_t>(last), args.context()));
+  throw dsl_error("TypeError", "set-at: can't index " + c->type_name() +
+                                   ": a list takes an int index, a dict a string key");
+}
+
 value_t builtin_del_attr(std::span<const value_t> args) {
   expect_exact(args, 2, "del-attr");
   auto &d = as_dict_mut(args[0], "del-attr");
@@ -1215,6 +1269,13 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "bit-not", builtin_bit_not);
   register_fn(env, "shift-left", builtin_shift_left);
   register_fn(env, "shift-right", builtin_shift_right);
+  // C's spellings of the same (Joe, 2026-12-20). In clew they are infix as well.
+  register_fn(env, "&", builtin_bit_and);
+  register_fn(env, "|", builtin_bit_or);
+  register_fn(env, "^", builtin_bit_xor);
+  register_fn(env, "~", builtin_bit_not);
+  register_fn(env, "<<", builtin_shift_left);
+  register_fn(env, ">>", builtin_shift_right);
 
   // Comparison
   register_fn(env, "<", builtin_lt);
@@ -1222,6 +1283,7 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "<=", builtin_le);
   register_fn(env, ">=", builtin_ge);
   register_fn(env, "=", builtin_eq);
+  register_fn(env, "==", builtin_eq); // C's spelling
   register_fn(env, "!=", builtin_ne);
 
   // String / conversion
@@ -1256,6 +1318,10 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "dict", builtin_dict);
   register_fn(env, "get-attr", builtin_get_attr);
   register_fn(env, "set-attr", builtin_set_attr);
+
+  // Indexing: x[i] is (at x i)
+  register_fn(env, "at", builtin_at);
+  register_fn(env, "set-at", builtin_set_at);
   register_fn(env, "del-attr", builtin_del_attr);
 
   // OOP
@@ -1295,6 +1361,8 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "not", builtin_not);
   register_fn(env, "and", builtin_and);
   register_fn(env, "or", builtin_or);
+  register_fn(env, "&&", builtin_and);
+  register_fn(env, "||", builtin_or);
 
   return env;
 }
