@@ -11279,8 +11279,11 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   - **Who has one.** arigl, where it walks the user alone in the document's world (its `world:`
     has `avatars:`, or `--walk`). Elsewhere, and with no user walking, `relay-open` refuses it.
     One link holds the user at a time, and never a call's link.
-  - **Joining.** The user leaves the local holon, and arigl joins the room as them (`name`, else
-    `CVC_ARIADNE_NAME`, else `guest`), as its conference mode would. The relay places them at one
+  - **Joining.** arigl first asks the relay's port off the frame's thread, while the user walks
+    locally and the link's `state` is `connecting`; a relay that does not answer within 8 s ends
+    the link, with why, and no frame waits for it. Then the user leaves the local holon, and
+    arigl joins the room as them (`name`, else `CVC_ARIADNE_NAME`, else `guest`), as its
+    conference mode would. The relay places them at one
     of its spawns, or where they stood when the relay runs the same document (the room's
     `world_source` has the document's SHA-256) and its `spawns:` allow it (`near:`, below). The
     link's `state` is `joined` once the relay has placed them.
@@ -11289,7 +11292,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
     The room's scene, avatars and vehicles are drawn as a conference draws them.
   - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
     in the local holon: where the relay last had them when the room runs the same document, else
-    where they left it. A link the relay has been gone from for 20 s has `ended` (it dials again
+    at one of the document's spawns. A link the relay has been gone from for 20 s has `ended` (it dials again
     meanwhile).
   - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
     under the room's (paused, so they hold still).
