@@ -2129,7 +2129,9 @@ TEST(HolonSyncTest, TheRoomTreeCarriesNoJointBlock) {
   EXPECT_GT(r.drawn(), 100.0 * r.time) << "a G1 draws over 100 W";
   EXPECT_LE(r.drawn(), e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle + 2.0);
   EXPECT_GT(r.distance, 0.3);
-  EXPECT_EQ(r.charged, 0.0) << "shown, not charged";
+  // humanoid@1 charges by default: its battery pays the draw (each leaf rounded to the joule).
+  EXPECT_GT(r.charged, 0.0);
+  EXPECT_NEAR(r.charged, r.drawn(), 2.0) << "its battery pays the draw";
 }
 
 // A participant's pick of another person (ARIADNE_WORLDS.md section 18.12) goes through the room

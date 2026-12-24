@@ -94,14 +94,15 @@ struct avatar_policy {
 
 // A controller's own policy (world: controllers: <id>: policy:), over the room's (world: avatars:
 // policy:): each key it sets is its avatars', each it leaves out the room's, so a G1 can have its
-// own speed limit, force and power caps, reserve, recovery and prices beside people on walker@2.
+// own speed limit, force and power caps, battery and its refills, recovery and prices beside
+// people on walker@2.
 // The same keys as avatar_policy and its energy:, each optional.
 struct avatar_policy_override {
   std::optional<double> max_speed;
   std::optional<bool> allow_vertical;
   std::optional<bool> enabled;
-  std::optional<double> force_max, power_max, power_rest, reserve_max, transport_cost, run_cost,
-      recover_fraction;
+  std::optional<double> force_max, power_max, refill_rest, refill_walk, refill_run,
+      refill_exhausted, reserve_max, transport_cost, run_cost, recover_fraction;
   std::optional<avatar_energy_policy::when_empty> empty;
   // Whether it sets any key.
   bool any() const;
@@ -468,6 +469,9 @@ struct world_rules {
   world_physics physics;
   std::vector<avatar_archetype> archetypes{avatar_archetype{}};
   avatar_policy policy;
+  // The store every battery refills from (world: avatars: shared_reserve:; avatar_shared_policy,
+  // avatar_physics.h): on, with the defaults sized for a room of several people.
+  avatar_shared_policy shared_reserve;
   // walker@1 stays defined beside walker@2 (OW9c), first as it always was, so a document whose
   // archetype names walker@1 still runs; the default person allows walker@2.
   std::vector<avatar_controller> controllers{
@@ -543,9 +547,12 @@ std::string check_world_rules(const world_rules &rules);
 //       policy:                     # each key given replaces the default
 //         max_speed: 4.0
 //         allow_vertical: false
-//         energy: { enabled: true, force_max: 840, power_max: 1200, power_rest: 300,
-//                   reserve_max: 30000, transport_cost: 0.2, run_cost: 0.4, empty: rest,
-//                   recover_fraction: 0.25 }
+//         energy: { enabled: true, force_max: 840, power_max: 1200, reserve_max: 30000,
+//                   refill_rest: 400, refill_walk: 300, refill_run: 100,
+//                   refill_exhausted: 300,   # W by state; power_rest: W sets all four
+//                   transport_cost: 0.2, run_cost: 0.4, empty: rest, recover_fraction: 0.25 }
+//       shared_reserve:             # what every battery refills from (avatar_shared_policy)
+//         { enabled: true, capacity: 600000, regen: 1500, start: 600000 }
 //     controllers:                  # added to (or replacing, by id) the defaults walker@1, @2
 //       walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, run_speed: 4.0,
 //                   wade_depth: 0.3,
@@ -557,7 +564,7 @@ std::string check_world_rules(const world_rules &rules);
 //         params: { max_vx: 1.0, walk_speed: 0.8 }
 //         policy:                   # its own, over avatars: policy: (avatar_policy_override):
 //           max_speed: 1.0          # the same keys, each optional; one left out, or given as
-//           energy: { reserve_max: 500000, power_rest: 0 }   # ~, is the room's
+//           energy: { reserve_max: 120000, refill_rest: 600 }   # ~, is the room's
 //     vehicles:
 //       archetypes:                 # the vehicles a spawn may pick, in this order
 //         humvee:

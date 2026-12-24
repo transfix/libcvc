@@ -177,7 +177,7 @@ units:
         color: [0.75, 0.85, 1.0]
       - text: "waiting for your avatar to join the room"
         visible_when: (not (= (state-get "self.avatar.ready") "1"))
-      - progress: Reserve
+      - progress: Battery
         bind: self.avatar.energy.fraction
         overlay: self.avatar.energy.text
       - type: group
@@ -186,6 +186,23 @@ units:
           - text: "now"
           - text: ""
             bind: self.avatar.energy.line
+          - text: "refill"
+            tooltip: (state-get "self.avatar.policy.refill_tip")
+          - text: ""
+            bind: self.avatar.energy.refill
+            tooltip: (state-get "self.avatar.policy.refill_tip")
+      - progress: Room reserve
+        bind: self.avatar.room.fraction
+        overlay: self.avatar.room.text
+        visible_when: (= (state-get "self.avatar.room.on") "1")
+      - type: group
+        layout: { kind: grid, col_widths: [104, 300] }
+        children:
+          - text: "room"
+            tooltip: "The room's shared reserve: what every battery refills from. It regains power of its own; when it holds less than the batteries ask, each gets the same share."
+          - text: ""
+            bind: self.avatar.room.line
+            tooltip: "The room's shared reserve: what every battery refills from. It regains power of its own; when it holds less than the batteries ask, each gets the same share."
       - type: group
         layout: { kind: grid, col_widths: [104, 300] }
         children:
@@ -221,6 +238,14 @@ units:
       - type: group
         layout: { kind: grid, col_widths: [104, 300] }
         children:
+          - text: "refills"
+            tooltip: (state-get "self.avatar.policy.refill_tip")
+          - text: ""
+            bind: self.avatar.policy.refill
+            tooltip: (state-get "self.avatar.policy.refill_tip")
+      - type: group
+        layout: { kind: grid, col_widths: [104, 300] }
+        children:
           - text: "carrying"
             tooltip: (state-get "self.avatar.policy.carrying_tip")
           - text: ""
@@ -251,7 +276,7 @@ units:
             bind: self.avatar.policy.empty
             tooltip: (state-get "self.avatar.policy.empty_tip")
       - separator
-      - text: "Ledger: where your reserve went since you joined"
+      - text: "Ledger: where your battery's energy went since you joined"
         color: [0.75, 0.85, 1.0]
       - type: group
         layout: { kind: grid, col_widths: [104, 300] }
@@ -263,10 +288,18 @@ units:
         layout: { kind: grid, col_widths: [104, 300] }
         children:
           - text: "refilled"
-            tooltip: "Resting power refills the reserve, all the time."
+            tooltip: "Your battery's refills, from the room's shared reserve, at your state's rate."
           - text: ""
             bind: self.avatar.ledger.refilled
-            tooltip: "Resting power refills the reserve, all the time."
+            tooltip: "Your battery's refills, from the room's shared reserve, at your state's rate."
+      - type: group
+        layout: { kind: grid, col_widths: [104, 300] }
+        children:
+          - text: "from the room"
+            tooltip: "What your battery kept of its refills: what it drew from the room's shared reserve."
+          - text: ""
+            bind: self.avatar.ledger.drawn
+            tooltip: "What your battery kept of its refills: what it drew from the room's shared reserve."
       - type: group
         layout: { kind: grid, col_widths: [104, 300] }
         children:
@@ -287,10 +320,10 @@ units:
         layout: { kind: grid, col_widths: [104, 300] }
         children:
           - text: "overflow"
-            tooltip: "Refill lost to a reserve that was already full."
+            tooltip: "Refill a full battery could not hold: back to the room's shared reserve."
           - text: ""
             bind: self.avatar.ledger.overflow
-            tooltip: "Refill lost to a reserve that was already full."
+            tooltip: "Refill a full battery could not hold: back to the room's shared reserve."
       - type: group
         layout: { kind: grid, col_widths: [104, 300] }
         children:
