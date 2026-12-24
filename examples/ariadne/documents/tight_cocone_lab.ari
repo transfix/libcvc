@@ -43,13 +43,13 @@ on_tick: |
   (if (and (= (state-get "data.points.status") "ready") (!= (state-get "lab.started") "1"))
       (begin (state-set "lab.started" "1")
              (tight-cocone-run "tight_cocone" "points" "geometry"))
-      #f)
+      nil)
   (tight-cocone-step "tight_cocone" "points")
   (if (and (!= (state-get "lab.framed") "1")
            (!= (or (state-get "tight_cocone.info.triangles") "") ""))
       (begin (state-set "viewers.main.camera.frame" "-170 -70 -5 80 70 110")
              (state-set "lab.framed" "1"))
-      #f)
+      nil)
 
 menubar:
   - menu: File

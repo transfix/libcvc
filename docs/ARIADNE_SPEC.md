@@ -4005,6 +4005,7 @@ keep the built-in.
 | `(is-int x)`, `(is-float x)`, `(is-string x)`, `(is-bytes x)`, `(is-list x)` | whether `x` has that type |
 | `(int x)` | an int: an int as it is; a float truncated toward zero; a bool 1 or 0; a string, the decimal integer it starts with |
 | `(float x)` | a float: a float as it is; an int widened; a bool 1.0 or 0.0; a string, the number it starts with |
+| `(bool x)` | a bool, as C converts a value: false for nil, `#f`, 0, 0.0, `""`, `b""`, an empty list and an empty dict; true for anything else |
 
 - A string is read after any leading spaces, and text after the number is ignored: `(int "12px")`
   is 12. A string that does not start with a number is a `ValueError`. Any other type is a

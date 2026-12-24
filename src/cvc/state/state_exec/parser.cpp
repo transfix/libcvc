@@ -1027,10 +1027,12 @@ value_t parser::parse_number_or_symbol(char first) {
   _pos = end;
   const std::string_view token = _input.substr(start, end - start);
 
-  // Check for boolean literals
+  // The booleans, and nil: neither `#f` nor `false` is nil.
   if (token == "#t" || token == "true")
     return value_t(true);
-  if (token == "#f" || token == "false" || token == "nil")
+  if (token == "#f" || token == "false")
+    return value_t(false);
+  if (token == "nil")
     return nil_value();
 
   // A number (an integer, else a float), or a symbol.

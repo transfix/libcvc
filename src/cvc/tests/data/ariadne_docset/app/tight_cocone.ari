@@ -15,12 +15,12 @@ on_tick: |
   (if (and (= (state-get "data.points.status") "ready") (!= (state-get "tc.started") "1"))
       (begin (state-set "tc.started" "1")
              (tight-cocone-run "tc" "points" "geometry"))
-      #f)
+      nil)
   (tight-cocone-step "tc" "points")
   (if (and (!= (state-get "tc.framed") "1") (!= (or (state-get "tc.info.triangles") "") ""))
       (begin (state-set "viewers.main.camera.frame" "-170 -70 -5 80 70 110")
              (state-set "tc.framed" "1"))
-      #f)
+      nil)
   (if (and (!= (state-get "tc.reported") "1")
            (or (!= (or (state-get "tc.info.triangles") "") "")
                (string.starts-with (or (state-get "tc.status") "") "failed")))
@@ -29,7 +29,7 @@ on_tick: |
                            " triangles over " (or (state-get "tc.info.surface_points") "0")
                            " points (" (state-get "tc.status") ")"))
         (state-set "tc.reported" "1"))
-      #f)
+      nil)
 windows:
   - include: tight_cocone
     args: { job: tc }

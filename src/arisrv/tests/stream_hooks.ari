@@ -32,7 +32,7 @@ functions: |
   (defun t-pid (name)
     (set found "")
     (for p (room-roster (state-get "conf.room"))
-      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) nil))
     found)
   ; The tags the program refuses (stream_hooks.py), each with the reason the opener is given.
   (defun t-cases ()
@@ -90,7 +90,7 @@ on_tick: |
               (state-set "t.i" (+ 1 (int (state-get "t.i"))))
               (if (= (int (state-get "t.i")) (length (t-cases)))
                   (t-phase "open")
-                  #f)))))
+                  nil)))))
   (if (= (state-get "t.phase") "open")
       (begin
         (set data (t-data (int (state-get "args.bytes"))))
