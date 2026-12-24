@@ -1405,9 +1405,16 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
       programs.push_back({where, *script, own, declared});
   // The tests: block only where it runs (§13): every other host skips it, a relay included, whose
   // rules' tests run in a client (ACV-9: 4.0.19 logged a line at start for each verb they called).
-  if (test_run(app))
+  if (test_run(app)) {
     for (const TestSpec &t : lr.tests)
-      programs.push_back({"test '" + t.name + "'", t.program, own, declared});
+      if (!t.program.empty()) // a scripted case's programs are its run: steps (§13)
+        programs.push_back({"test '" + t.name + "'", t.program, own, declared});
+    for (const auto &[name, input] : lr.test_inputs)
+      for (std::size_t i = 0; i < input.steps.size(); ++i)
+        if (input.steps[i].kind == InputStep::Kind::Run)
+          programs.push_back({"test '" + name + "' step " + std::to_string(i + 1),
+                              input.steps[i].source, own, declared});
+  }
   collect_programs(lr.root, nullptr, declared, reqs, programs); // and checks the modules' requires:
   for (std::string &w : reqs.warnings)
     lr.warnings.push_back(std::move(w));
@@ -1751,6 +1758,7 @@ bool AppRuntime::has_args_block() const { return hasArgsBlock_; }
 bool AppRuntime::init_failed() const { return initFailed_; }
 
 const std::vector<TestSpec> &AppRuntime::tests() const { return tests_; }
+const std::map<std::string, InputScript> &AppRuntime::test_inputs() const { return test_inputs_; }
 
 std::vector<std::string> AppRuntime::load(const std::string &requested) {
   // init_failed() is this load's, not the last one's.
@@ -1997,7 +2005,12 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   { // what the isolation rules read beside the tree and the lanes: init: and tests:, run elsewhere
     std::vector<std::string> elsewhere = {lr.init_script};
     for (const TestSpec &t : lr.tests)
-      elsewhere.push_back(t.program);
+      if (!t.program.empty())
+        elsewhere.push_back(t.program);
+    for (const auto &[name, input] : lr.test_inputs)
+      for (const InputStep &s : input.steps)
+        if (s.kind == InputStep::Kind::Run)
+          elsewhere.push_back(s.source);
     rt_.set_document_programs(std::move(elsewhere));
   }
   rt_.set_root(std::move(lr.root)); // applied at the next frame boundary
@@ -2006,6 +2019,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   (void)rt_.isolated_group();
   sources_ = std::move(lr.sources);
   tests_ = std::move(lr.tests);
+  test_inputs_ = std::move(lr.test_inputs);
   stamps_ = std::move(lr.source_stamps);
   return lr.warnings;
 }
