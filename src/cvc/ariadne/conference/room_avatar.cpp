@@ -425,6 +425,10 @@ std::string reserve_path(const std::string &room, const std::string &pid) {
   return sub(room_participant_path(room, pid), {"energy"});
 }
 
+std::string shared_reserve_path(const std::string &room) {
+  return sub("conf", {"rooms", room, "avatars", "shared_reserve"});
+}
+
 } // namespace
 
 void write_avatar_reserve(cvc::app &app, const std::string &room_id, const std::string &pid,
@@ -443,6 +447,31 @@ bool read_avatar_reserve(cvc::app &app, const std::string &room_id, const std::s
   if (r.empty() || t.empty())
     return false;
   joules = std::strtod(r.c_str(), nullptr);
+  server_tick = std::strtoull(t.c_str(), nullptr, 10);
+  return true;
+}
+
+void write_shared_reserve(cvc::app &app, const std::string &room_id, double level, double share,
+                          std::uint64_t server_tick) {
+  const std::string base = shared_reserve_path(room_id);
+  set_changed(app, sub(base, {"level"}), std::to_string(static_cast<long long>(level + 0.5)));
+  char text[32];
+  std::snprintf(text, sizeof text, "%.4f", share);
+  set_changed(app, sub(base, {"share"}), text);
+  set_changed(app, sub(base, {"server_tick"}),
+              std::to_string(static_cast<unsigned long long>(server_tick)));
+}
+
+bool read_shared_reserve(cvc::app &app, const std::string &room_id, double &level, double &share,
+                         std::uint64_t &server_tick) {
+  const std::string base = shared_reserve_path(room_id);
+  const std::string l = get_s(app, sub(base, {"level"}));
+  const std::string s = get_s(app, sub(base, {"share"}));
+  const std::string t = get_s(app, sub(base, {"server_tick"}));
+  if (l.empty() || s.empty() || t.empty())
+    return false;
+  level = std::strtod(l.c_str(), nullptr);
+  share = std::strtod(s.c_str(), nullptr);
   server_tick = std::strtoull(t.c_str(), nullptr, 10);
   return true;
 }

@@ -4407,6 +4407,13 @@ Ship the width table as generated data (from Unicode UCD EastAsianWidth + a comb
 is a data refresh, not code. No ICU dependency for v1 — the table covers width; full normalization/casing/
 BiDi is explicitly out of scope for v1 (a later, ICU- or utf8proc-backed phase if a demo needs it).
 
+*Done with CV9a (docs/roadmap/ARIADNE_CANVAS.md 13.3, 2026-12-20).* The tables are generated from
+Unicode 17 by `tools/unicode/gen_text_tables.pl` into `src/cvc/core/text_tables.inc`. `cvc::text` also
+splits grapheme clusters (UAX #29) with `next_grapheme` and `prev_grapheme`, measures them with
+`grapheme_width`, and turns malformed bytes into U+FFFD with `to_valid_utf8`. `display_width` and
+`truncate_to_width` now count and cut by cluster. Still no ICU: a cluster's width is its code points'
+sum, except an emoji sequence, which is 2.
+
 ### 17.4 Backend responsibilities (the §16.2 width contract)
 
 The core guarantees UTF-8 in and a display-width function; each backend renders it:
@@ -4461,7 +4468,8 @@ A cross-cutting v1 workstream, sequenced so each phase is independently useful:
    control, 2 East-Asian-wide + emoji, 1 otherwise), `codepoint_count`, `is_valid_utf8`,
    `prev`/`next_codepoint` boundaries, `truncate_to_width` (never splits a wide glyph) and
    `pad_to_width` (display-width-aware). Gtest `text_test` (11 cases) passes. The width table is a
-   curated range set for now; generating it from the Unicode UCD (§17.3) is a later data refresh.
+   curated range set for now; generating it from the Unicode UCD (§17.3) is a later data refresh
+   (done with CV9a, §17.3).
 2. **ImGui font coverage** — replace `AddFontDefaultVector()` with a range-covering font + a glyph-range
    declaration hook (the visible fix for the reference backend). **✅ LANDED** — `ImGuiOverlay` now
    resolves a covering font when it builds its context (`load_ui_font`): `setUiFontMemory()` (wasm /
@@ -4495,7 +4503,7 @@ A cross-cutting v1 workstream, sequenced so each phase is independently useful:
    `std::string`↔`str` boundary is UTF-8 both ways with `surrogateescape` for non-UTF-8 C++ values
    (audited, SWIG 4.2 default); `pycvc_text.i` exposes the `cvc::text` width API to Python. §17 is now
    complete through phase 5; the only deferred items are text EDITING (§17.5, lands with editable
-   widgets) and UCD-generated width tables (§17.3, a data refresh).
+   widgets) and UCD-generated width tables (§17.3, a data refresh; done with CV9a).
 
 **Open decisions:** (a) v1 width-only (no normalization/BiDi) vs. pulling in utf8proc/ICU now — recommend
 width-only for v1, ICU-class work deferred until a demo needs Arabic/Indic shaping; (b) which font to

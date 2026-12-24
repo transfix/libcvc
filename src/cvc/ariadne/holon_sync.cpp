@@ -517,8 +517,10 @@ void sync_rules(holon &h, cvc::app &app, const std::string &room) {
   if (const section_stamp s = conference::avatar_policy_stamp(app, room);
       s.written() && !s.same(h.rules_stamp(rules_section::policy))) {
     avatar_policy p;
-    if (conference::read_avatar_policy(app, room, p))
-      h.set_policy(p, s);
+    avatar_shared_policy shared = h.rules().shared_reserve;
+    if (conference::read_avatar_policy(app, room, p) &&
+        conference::read_avatar_shared_policy(app, room, shared))
+      h.set_policy(p, shared, s);
   }
 }
 
@@ -543,6 +545,26 @@ void write_reserve(holon &h, cvc::app &app, const std::string &room, const std::
     conference::write_avatar_reserve(app, room, pid, e.reserve, h.tick());
 }
 
+// Publish the room's shared reserve when the share its refills give changes, when its level has
+// moved by half a percent of what it holds, and otherwise every HEARTBEAT ticks while it still
+// differs from the published one.
+void write_shared(holon &h, cvc::app &app, const std::string &room, std::uint64_t heartbeat) {
+  avatar_shared_reserve sr;
+  if (!h.shared_reserve(sr) || !h.rules().shared_reserve.enabled)
+    return;
+  double level = 0.0, share = 1.0;
+  std::uint64_t last_tick = 0;
+  const bool have = conference::read_shared_reserve(app, room, level, share, last_tick);
+  const double now = std::floor(sr.level + 0.5); // published in whole joules
+  const double cap = h.rules().shared_reserve.capacity;
+  const bool moved = !have || std::fabs(sr.share - share) >= 5e-5 ||
+                     std::fabs(now - level) >= 0.005 * cap ||
+                     ((now == 0.0 || now == std::floor(cap + 0.5)) && now != level);
+  const bool beat = h.tick() < last_tick || (now != level && h.tick() - last_tick >= heartbeat);
+  if (moved || beat)
+    conference::write_shared_reserve(app, room, sr.level, sr.share, h.tick());
+}
+
 // What the robot the relay runs for PID draws (humanoid@1), every PERIOD ticks: for its owner's
 // Avatar window, whose own world may run only a box in its place.
 void write_robot_energy(holon &h, cvc::app &app, const std::string &room, const std::string &pid,
@@ -558,6 +580,39 @@ void write_robot_energy(holon &h, cvc::app &app, const std::string &room, const 
 
 } // namespace
 
+void write_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                      const spawn_hint &hint) {
+  set_replicated(app, leaf(room, pid, {"spawn_near", "x"}), fmt(hint.x));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "y"}), fmt(hint.y));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "heading"}), fmt(hint.heading));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "sha256"}), hint.sha256);
+}
+
+bool read_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                     spawn_hint &out) {
+  const std::string x = leaf(room, pid, {"spawn_near", "x"});
+  const std::string y = leaf(room, pid, {"spawn_near", "y"});
+  cvc::state *sha = app.root().findDescendant(leaf(room, pid, {"spawn_near", "sha256"}));
+  if (!leaf_valued(app, x) || !leaf_valued(app, y) || !sha || sha->value().empty())
+    return false;
+  out.x = read_double(app, x);
+  out.y = read_double(app, y);
+  out.heading = read_double(app, leaf(room, pid, {"spawn_near", "heading"}));
+  out.sha256 = sha->value();
+  return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.heading);
+}
+
+cvc::physics::body_state join_spawn(holon &h, cvc::app &app, const std::string &room,
+                                    const std::string &pid) {
+  spawn_hint hint;
+  conference::room_world_source src;
+  if (h.avatar_spawns().near_ok && read_spawn_near(app, room, pid, hint) &&
+      conference::read_room_world_source(app, room, src) && !src.sha256.empty() &&
+      src.sha256 == hint.sha256)
+    return h.placed(hint.x, hint.y, hint.heading);
+  return h.spawn_for(pid);
+}
+
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt, bool write_poses,
                  double pose_heartbeat_s, bool advance) {
   sync_statics(h, app, room);
@@ -569,7 +624,7 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
   // one's latest proposed intent to the holon.
   for (const conference::room_participant &p : roster) {
     if (!h.has_participant(p.pid))
-      h.add_participant(p.pid, /*local=*/false, h.spawn_for(p.pid));
+      h.add_participant(p.pid, /*local=*/false, join_spawn(h, app, room, p.pid));
     avatar_intent in;
     std::uint64_t stamp = 0;
     if (read_intent(app, room, p.pid, in, &stamp)) {
@@ -613,6 +668,7 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
   // rides the pose stream: room_pose_relay.)
   const auto robot_period = std::max<std::uint64_t>(
       1, static_cast<std::uint64_t>(std::llround(0.5 / h.clock().fixed_dt())));
+  write_shared(h, app, room, 5 * heartbeat); // and what every battery refills from
   for (const conference::room_participant &p : roster) {
     write_reserve(h, app, room, p.pid, 5 * heartbeat);
     write_robot_energy(h, app, room, p.pid, robot_period);
@@ -716,6 +772,11 @@ void client_pump(holon &h, cvc::app &app, const std::string &room, const std::st
       std::uint64_t reserve_tick = 0;
       if (conference::read_avatar_reserve(app, room, p.pid, reserve, reserve_tick))
         h.apply_authoritative_reserve(p.pid, reserve_tick, reserve);
+      // And the room's shared reserve, whose share of each ask our refills get.
+      double level = 0.0, share = 1.0;
+      std::uint64_t shared_tick = 0;
+      if (conference::read_shared_reserve(app, room, level, share, shared_tick))
+        h.apply_shared_reserve(shared_tick, level, share);
     }
     if (have)
       h.apply_authoritative(p.pid, s, server_tick);

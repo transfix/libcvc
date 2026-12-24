@@ -6,6 +6,7 @@
 #include "number_compare.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cvc/core/app.h>
@@ -24,11 +25,13 @@
 #include <sstream>
 #include <stdexcept>
 #if defined(_WIN32)
+#include <io.h>     // _isatty, _fileno: print's terminal check
 #include <stdlib.h> // rand_s
 #elif defined(__APPLE__)
 #include <sys/random.h> // getentropy
+#include <unistd.h>     // isatty
 #else
-#include <unistd.h> // getentropy (glibc 2.25+, musl, Emscripten: crypto.getRandomValues)
+#include <unistd.h> // getentropy (glibc 2.25+, musl, Emscripten: crypto.getRandomValues), isatty
 #endif
 
 namespace cvc::state_exec {
@@ -717,6 +720,59 @@ value_t builtin_set_attr(call_args args) {
   return args[2];
 }
 
+// ---------------------------------------------------------------------------
+// Indexing: x[i, j] reads as (at x i j) (docs/STATE_EXEC_GRAMMAR.md, "Indexing")
+// ---------------------------------------------------------------------------
+
+// c[k]: a list's element at an int index (as nth), or a dict's entry at a string key (as
+// get-attr).
+const value_t &index_one(const value_t &c, const value_t &k, const char *name) {
+  if (std::holds_alternative<list_ptr>(c.v)) {
+    const auto &lst = as_list(c, name);
+    const int64_t idx = as_int(k, name);
+    if (idx < 0 || static_cast<size_t>(idx) >= lst.size())
+      throw dsl_error("IndexError", std::string(name) + ": index " + std::to_string(idx) +
+                                        " is out of range for a list of " +
+                                        std::to_string(lst.size()));
+    return lst[static_cast<size_t>(idx)];
+  }
+  if (std::holds_alternative<dict_ptr>(c.v)) {
+    const std::string &key = as_string(k, name);
+    for (const auto &[kk, v] : as_dict(c, name))
+      if (kk == key)
+        return v;
+    throw dsl_error("KeyError", std::string(name) + ": key '" + key + "' not found");
+  }
+  throw dsl_error("TypeError", std::string(name) + ": can't index " + c.type_name() +
+                                   ": a list takes an int index, a dict a string key");
+}
+
+// (at x i j ...): x[i][j]...: each index taken in the container the one before it gave.
+value_t builtin_at(std::span<const value_t> args) {
+  expect_min(args, 2, "at");
+  const value_t *c = &args[0];
+  for (std::size_t i = 1; i < args.size(); ++i)
+    c = &index_one(*c, args[i], "at");
+  return *c;
+}
+
+// (set-at x i ... k v): the container x[i]... (as at reaches it) gets v at k, as set-nth sets a
+// list's element and set-attr a dict's entry; returns v. (<- (at x i ... k) v) calls it.
+value_t builtin_set_at(call_args args) {
+  const std::span<const value_t> a = args;
+  expect_min(a, 3, "set-at");
+  const value_t *c = &a[0];
+  for (std::size_t i = 1; i + 2 < a.size(); ++i)
+    c = &index_one(*c, a[i], "set-at");
+  const std::array<value_t, 3> last{*c, a[a.size() - 2], a.back()};
+  if (std::holds_alternative<list_ptr>(c->v))
+    return builtin_set_nth(call_args(std::span<const value_t>(last), args.context()));
+  if (std::holds_alternative<dict_ptr>(c->v))
+    return builtin_set_attr(call_args(std::span<const value_t>(last), args.context()));
+  throw dsl_error("TypeError", "set-at: can't index " + c->type_name() +
+                                   ": a list takes an int index, a dict a string key");
+}
+
 value_t builtin_del_attr(std::span<const value_t> args) {
   expect_exact(args, 2, "del-attr");
   auto &d = as_dict_mut(args[0], "del-attr");
@@ -961,14 +1017,29 @@ struct stdout_lock {
   stdout_lock &operator=(const stdout_lock &) = delete;
 };
 
-void write_print_line(std::string line) {
-  line += '\n';
-  stdout_lock lock;
-  std::cout.write(line.data(), static_cast<std::streamsize>(line.size()));
+// Whether stdout is a terminal, asked at each line that needs it: a host may redirect stdout while
+// it runs, and nothing is kept between calls.
+bool stdout_is_terminal() {
+#ifdef _WIN32
+  return _isatty(_fileno(stdout)) != 0;
+#else
+  return isatty(fileno(stdout)) != 0;
+#endif
 }
-} // namespace
 
-value_t builtin_print(call_args args) {
+// Whether escape_controls would change `line`: a byte below 0x20 or DEL, or any byte of a
+// multi-byte sequence (a C1 control or a malformed one may be among them). Plain ASCII text, the
+// common line, asks nothing of the OS.
+bool may_need_escape(std::string_view line) {
+  return std::any_of(line.begin(), line.end(), [](char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return (c < 0x20 && c != '\n' && c != '\t') || c >= 0x7f;
+  });
+}
+
+// print's line from its arguments, handed to `sink` once it is whole. A compound argument is
+// printed by the concat data job, so a deep one is sliced a node a step.
+value_t print_line(call_args args, print_sink sink) {
   if (std::any_of(args.begin(), args.end(), is_compound)) {
     // The line goes out once all of it is printed. A string prints quoted here, as to_string
     // prints it, so it goes in already printed.
@@ -977,8 +1048,8 @@ value_t builtin_print(call_args args) {
     for (auto &a : args)
       parts.push_back(std::holds_alternative<std::string>(a.v) ? value_t{to_string(a)} : a);
     return run_data_job(args.context(), make_concat_job(std::move(parts), " ", "print"),
-                        [](value_t line) {
-                          write_print_line(std::move(std::get<std::string>(line.v)));
+                        [sink = std::move(sink)](value_t line) {
+                          sink(std::move(std::get<std::string>(line.v)));
                           return nil_value();
                         });
   }
@@ -988,8 +1059,53 @@ value_t builtin_print(call_args args) {
       line += ' ';
     line += to_string(args[i]);
   }
-  write_print_line(std::move(line));
+  sink(std::move(line));
   return nil_value();
+}
+} // namespace
+
+std::string escape_controls(std::string_view text) {
+  constexpr char hex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(text.size());
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    char32_t cp = 0;
+    std::size_t len = 1;
+    const bool well_formed = utf8::decode(text, pos, cp, len);
+    const bool control = cp < 0x20
+                             ? !(cp == '\n' || cp == '\t' ||
+                                 (cp == '\r' && pos + 1 < text.size() && text[pos + 1] == '\n'))
+                             : cp >= 0x7f && cp <= 0x9f;
+    if (!well_formed || control) {
+      for (std::size_t i = pos; i < pos + len; ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        out += "\\x";
+        out += hex[c >> 4];
+        out += hex[c & 0xf];
+      }
+    } else {
+      out.append(text.substr(pos, len));
+    }
+    pos += len;
+  }
+  return out;
+}
+
+void print_to_stdout(std::string line, bool raw) {
+  if (!raw && may_need_escape(line) && stdout_is_terminal())
+    line = escape_controls(line);
+  line += '\n';
+  stdout_lock lock;
+  std::cout.write(line.data(), static_cast<std::streamsize>(line.size()));
+}
+
+native_fn make_print(print_sink sink) {
+  return [sink = std::move(sink)](call_args args) { return print_line(args, sink); };
+}
+
+value_t builtin_print(call_args args) {
+  return print_line(args, [](std::string line) { print_to_stdout(std::move(line)); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,6 +1269,13 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "bit-not", builtin_bit_not);
   register_fn(env, "shift-left", builtin_shift_left);
   register_fn(env, "shift-right", builtin_shift_right);
+  // C's spellings of the same (Joe, 2026-12-20). In clew they are infix as well.
+  register_fn(env, "&", builtin_bit_and);
+  register_fn(env, "|", builtin_bit_or);
+  register_fn(env, "^", builtin_bit_xor);
+  register_fn(env, "~", builtin_bit_not);
+  register_fn(env, "<<", builtin_shift_left);
+  register_fn(env, ">>", builtin_shift_right);
 
   // Comparison
   register_fn(env, "<", builtin_lt);
@@ -1160,6 +1283,7 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "<=", builtin_le);
   register_fn(env, ">=", builtin_ge);
   register_fn(env, "=", builtin_eq);
+  register_fn(env, "==", builtin_eq); // C's spelling
   register_fn(env, "!=", builtin_ne);
 
   // String / conversion
@@ -1194,6 +1318,10 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "dict", builtin_dict);
   register_fn(env, "get-attr", builtin_get_attr);
   register_fn(env, "set-attr", builtin_set_attr);
+
+  // Indexing: x[i] is (at x i)
+  register_fn(env, "at", builtin_at);
+  register_fn(env, "set-at", builtin_set_at);
   register_fn(env, "del-attr", builtin_del_attr);
 
   // OOP
@@ -1233,6 +1361,8 @@ environment_ptr builtins::make_default_environment() {
   register_fn(env, "not", builtin_not);
   register_fn(env, "and", builtin_and);
   register_fn(env, "or", builtin_or);
+  register_fn(env, "&&", builtin_and);
+  register_fn(env, "||", builtin_or);
 
   return env;
 }

@@ -163,19 +163,23 @@ form and `if` dropped forms after its else branch, silently; scripts that wrappe
 | Place | Example | Stands for |
 |-------|---------|------------|
 | a name | `(<- x 5)` | `(set x 5)`: binds `x` in this scope |
-| a state path | `(<- "ui.page" 2)` | `(state-put "ui.page" 2)` |
+| `@path` | `(<- @ui.page 2)` | `(state-put "ui.page" 2)` |
+| `@path` with `{ }` segments | `(<- @t.row.{i} 0)` | `(state-put "t.row.<i>" 0)` |
 | `(ref seg ...)` | `(<- (ref "t" "row" i) 0)` | `(state-put "t.row.<i>" 0)` |
-| `@path` | `(<- @t.row.3 0)` | `(state-put "t.row.3" 0)` |
+| `x[i, ...]`, `(at x i ...)` | `(<- row[0] 1)`, `(<- cfg["w"] 640)` | `(set-at row 0 1)`: `set-nth` on a list, `set-attr` on a dict |
 | `(nth xs i)` | `(<- (nth row 0) 1)` | `(set-nth row 0 1)` |
 | `(get-attr d k)` | `(<- (get-attr cfg "w") 640)` | `(set-attr cfg "w" 640)` |
+
+A string is not a place: `(<- "ui.page" 2)` is a `TypeError` that says to write `@ui.page`
+(Joe, 2026-12-20; until then it wrote the node).
 
 `(ref seg ...)` reads the node at the path its segments join to: `(ref "t" "row" 3)` reads
 `t.row.3`. A segment is a string or an integer. It stands for `(state-ref PATH)`, and a missing
 node is nil.
 
 ```lisp
-(<- "app.count" 0)                   ; an int node
-(<- "app.count" (+ (ref "app.count") 1))
+(<- @app.count 0)                    ; an int node
+(<- (ref "app.count") (+ (ref "app.count") 1))
 (ref "app.count")                    ;; => 1, an int: no (int ...) needed
 (<- (ref "app" "rows" 2) "third")    ; app.rows.2
 (defun bump () (<<- calls (+ calls 1)))
@@ -183,9 +187,9 @@ node is nil.
 
 **`@path`** is the reader's shorthand for `ref`: `@app.count` reads as `(ref "app.count")`.
 The token after `@` is the path as written, so `@42` is `(ref "42")`. A path that isn't one token
-is a string, `@"a b"`, and a computed one is a list, `@(f x)`. Joining segments, or reading a path
-held in a variable, stays `(ref ...)`: `@p` reads the node named `p`. `@` must touch what follows
-it. In an `.ari` field, YAML refuses a value that starts with `@`, so quote it:
+is a string, `@"a b"`, and a computed one is a list, `@(f x)`. A segment in braces is a value:
+`@t.row.{i}` is `(ref "t.row" i)`, and `@{p}` reads the node whose path is in `p` (`@p` reads the
+node named `p`). `@` must touch what follows it. In an `.ari` field, YAML refuses a value that starts with `@`, so quote it:
 `visible_when: '@ui.flag'`.
 [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#state-references) has the rules.
 
@@ -227,7 +231,7 @@ instead.
 
 **What the forms call.** A state place calls `state-put` and `ref` calls `state-ref`, as the
 environment binds them. Each form takes exactly the steps of the call it stands for. An
-environment that doesn't bind the function has no such form: `(<- "a" 1)` there is a
+environment that doesn't bind the function has no such form: `(<- @a 1)` there is a
 `NameError` (`<-: calls state-put, which isn't bound here`). Sandboxes therefore keep their
 rules:
 
@@ -321,7 +325,7 @@ function alike. A DSL function runs as the program's own frames on the same eval
   scope's `x` (§12.11).
 - `ref` and `<-` on a state path read and write typed values; `state-get` and `state-set` read
   and write text. `(state-set "n" 10)` makes a text node, so `(ref "n")` is `"10"`, while
-  `(<- "n" 10)` makes an `int` node, so `(ref "n")` is `10`. `@n` is `(ref "n")`, so the same
+  `(<- @n 10)` makes an `int` node, so `(ref "n")` is `10`. `@n` is `(ref "n")`, so the same
   holds for it.
 - `collections.map`, `filter` and `reduce` take the list first, then the function:
   `(collections.map (list 1 2 3) (lambda (x) (* x x)))`.
@@ -1075,6 +1079,29 @@ sync `scheduler` has no runs.
 
 Sliced data work ([Sliced work](#sliced-work), `data.step_nodes`) is another thing again: deep-data
 work split into data steps.
+
+**How a slice ends** (`cvc/state/state_exec/activation.h`, W-1). Three things run a slice at a time,
+and each reports the end in the same words, a `poll_result`:
+- a pick on the async scheduler, for its process: `async_scheduler::last_poll()` and
+  `last_poll_pid()`, read after `sync_step()` or a run;
+- an engine's activation: `ScriptActivation::poll(slice)`, which is `step(slice)` and then
+  `ScriptSlice::outcome()`;
+- a guest's export call: `Call::poll(gas)` (`src/ariadne_wasm/guest_runtime.h`), whose `Call::State`
+  is `poll_state`.
+
+| `poll_state` | A pick's process | An engine's slice | A guest's call |
+|---|---|---|---|
+| `sliced` | ready or running: more to do | none of finish, yield, await or call | its gas ran out |
+| `waiting` | waiting or paused | yield_frame, await or call | an async import is pending |
+| `done` | terminated | finish | it returned |
+| `trapped` | failed or killed | `step()` threw | it trapped |
+
+A waiting end carries what it waits on (`poll_wait`): `frame` (a yield, `(await #f)`), `future`
+(an engine's await), `call` (an engine's call), `message` (`msg-recv`), `timer` (`sleep`), `lock`
+(`with-lock`), or `other`. `steps` is what the slice charged, in DSL steps: a pick's is what
+`run()` counts for it, a run's whole length. A guest's poll counts gas instead, and the engine
+converts at `wasm_gas_per_step`. Reporting changes nothing about how any of them runs: an Ariadne
+lane still runs a DSL process a step a pick.
 
 ### Execution Groups and the Pool
 
@@ -2307,7 +2334,7 @@ which nothing else sees, until the context goes.
 (state-get "feed.items.1.text")   ;; => "yo"
 ```
 
-`state-put` and `state-ref` keep a value's type with its text: they are what `(<- "path" v)`
+`state-put` and `state-ref` keep a value's type with its text: they are what `(<- @path v)`
 and `(ref ...)` call, and [Places](#places-----and-ref) gives their rules.
 
 A node holds text, so `state-set` turns any other value into text. A string is stored as it is.
@@ -2332,6 +2359,14 @@ another thread that is reading it keeps it alive until it is done.
 does. It sets every non-empty string, number, `true`, `false` and `null` at its key, and returns
 nil. It checks the whole document before it sets anything, so a malformed document changes
 nothing. Its errors name the line, as in `state-from-json: line 3: expected ':'`.
+
+A typed value keeps its type through the document. `state-json` lists each value with a type
+name (one written by `state-put`, `(<- "path" v)` or a C++ typed write) in a last `".types"`
+entry, by type: `".types": {"int": {"n": ""}}`. `state-from-json` writes those values with their
+types, so `(state-ref "copy.n")` gives an int again. A document without the entry loads as
+text. Readers that don't know the entry (older libcvc versions, boost's `read_json`) skip it,
+since all its values are empty, and load every value as text. `cvc::state::save()` and
+`restore()`, and Ariadne's `save_state` and `restore_state`, write and read the same document.
 
 `state-set-tree` writes a value as the subtree at its path, so Ariadne's binds and `repeat:` can
 show it (docs/ARIADNE.md §10.4):

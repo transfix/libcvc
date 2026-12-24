@@ -388,7 +388,7 @@ TEST(StateExecParserTest, ReadCountsTokensAgainstTheBudget) {
 
 TEST(StateExecParserTest, TokensReadAsBefore) {
   // A token is a number only if all of it is one (strtod's forms included); everything else is
-  // a symbol of the whole token.
+  // a symbol of the whole token. Since S1, 0x10 is the int 16, not strtod's float.
   struct expect {
     const char *token;
     char kind; // i int, f float, s symbol, t true, n nil
@@ -396,7 +396,7 @@ TEST(StateExecParserTest, TokensReadAsBefore) {
   for (const expect &e : std::vector<expect>{
            {"42", 'i'},       {"-7", 'i'},      {"+3", 'f'},    {"3.5", 'f'},   {".5", 'f'},
            {"-.5", 'f'},      {"1e3", 'f'},     {"1E-2", 'f'},  {"inf", 'f'},   {"-inf", 'f'},
-           {"Infinity", 'f'}, {"nan", 'f'},     {"NaN", 'f'},   {"0x10", 'f'},  {"0x1p3", 'f'},
+           {"Infinity", 'f'}, {"nan", 'f'},     {"NaN", 'f'},   {"0x10", 'i'},  {"0x1p3", 'f'},
            {"-", 's'},        {"+", 's'},       {"...", 's'},   {"1abc", 's'},  {"x1", 's'},
            {"in", 's'},       {"nil?", 's'},    {"n", 's'},     {"i", 's'},     {"#t", 't'},
            {"true", 't'},     {"#f", 'n'},      {"false", 'n'}, {"nil", 'n'},   {"e5", 's'},
@@ -567,6 +567,8 @@ TEST(ClewReader, AssignmentIsInfix) {
   EXPECT_EQ(clew("n <- 5"), "(<- n 5)");
   EXPECT_EQ(clew("n <<- + n 1"), "(<<- n (+ n 1))");
   EXPECT_EQ(clew("(ref \"t\" \"row\" i) <- 0"), "(<- (ref \"t\" \"row\" i) 0)");
+  EXPECT_EQ(clew("@ui.page <- 2"), "(<- (ref \"ui.page\") 2)");
+  // A string reads as a place too; running it is the TypeError (AssignFormsTest).
   EXPECT_EQ(clew("\"ui.page\" <- 2"), "(<- \"ui.page\" 2)");
   // The rest of the line and its block read as a line of their own.
   EXPECT_EQ(clew("rows <- if c\n  a\n  b"), "(<- rows (if c a b))");
@@ -713,7 +715,7 @@ std::string sexp_error(const std::string &src, const parse_options &opts = {}) {
   return "no error";
 }
 
-const std::string kNoPath = "@ needs a path after it: @name, @\"a path\" or @(expr)";
+const std::string kNoPath = "@ needs a path after it: @name, @a.{i}, @\"a path\" or @(expr)";
 
 } // namespace
 
@@ -804,6 +806,135 @@ TEST(StateRef, ClewItemsReadItAsClassicTextDoes) {
             "(<- x (ref \"ui.page\"))\n(if (ref \"flag\") (print (ref \"a b\")))\n"
             "(<- (ref \"t.row.3\") 0)");
   EXPECT_EQ(clew_error("x <- @\n"), "1:6 " + kNoPath);
+}
+
+// The clew sugar (Joe, 2026-12-20; STATE_EXEC_GRAMMAR.md, "Indexing and groups"). It is in the
+// classic parser, so both dialects have it, inside parentheses too; state_exec_grammar_test has
+// the token-level cases.
+TEST(Sugar, AnIndexIsAtOfTheDatumBeforeIt) {
+  EXPECT_EQ(sexp("row[0] cfg[\"w\"] raster[x, y] m[i][j]"),
+            "(at row 0)\n(at cfg \"w\")\n(at raster x y)\n(at (at m i) j)");
+  EXPECT_EQ(sexp("row[+ i 1] row[(+ i 1)] row[f] row[(f)]"),
+            "(at row (+ i 1))\n(at row (+ i 1))\n(at row f)\n(at row (f))");
+  EXPECT_EQ(sexp("(f a)[0] \"ab\"[1] 'x[0] @t.l[0] ~x[0] '~x[0]"),
+            "(at (f a) 0)\n(at \"ab\" 1)\n(at (quote x) 0)\n(at (ref \"t.l\") 0)\n(~ (at x 0))\n"
+            "(quote (~ (at x 0)))");
+  EXPECT_EQ(sexp("r[\n  i,\n  j ; the column\n]"), "(at r i j)");
+  EXPECT_EQ(sexp("(<- raster[x, y] 0xFF)"), "(<- (at raster x y) 255)");
+}
+
+TEST(Sugar, ABraceIsAGroupAndAPathSegment) {
+  EXPECT_EQ(sexp("{f x} {x} (g {+ a b} c)"), "(f x)\nx\n(g (+ a b) c)");
+  EXPECT_EQ(sexp("{\n  f\n  x\n}"), "(f x)");
+  EXPECT_EQ(sexp("@t.row.{i} @{p} @a.b.{i}.c.d"),
+            "(ref \"t.row\" i)\n(ref p)\n(ref \"a.b\" i \"c.d\")");
+  EXPECT_EQ(sexp("@t.{@cur.{k}}.v"), "(ref \"t\" (ref \"cur\" k) \"v\")");
+  EXPECT_EQ(sexp("@t.{\n  + i 1\n}.v[0]"), "(at (ref \"t\" (+ i 1) \"v\") 0)");
+  EXPECT_EQ(sexp("@{a}.{b}"), "(ref a b)");
+}
+
+TEST(Sugar, ErrorsSayWhere) {
+  EXPECT_EQ(sexp_error("row [0]"),
+            "1:5 `[` indexes what is right before it, with no space between: row[0]");
+  EXPECT_EQ(sexp_error("a[]"), "1:3 [ ] needs a value here");
+  EXPECT_EQ(sexp_error("a[1,]"), "1:5 [ ] needs a value here");
+  EXPECT_EQ(sexp_error("a[,1]"), "1:3 an index in [ ] needs a value here");
+  EXPECT_EQ(sexp_error("a,b"), "1:2 `,` separates the indices in [ ]: raster[x, y]");
+  EXPECT_EQ(sexp_error("a]"), "1:2 `]` with no `[` open");
+  EXPECT_EQ(sexp_error("(a])"), "1:3 `]` inside parentheses: close the ( first");
+  EXPECT_EQ(sexp_error("(a[1)"), "1:5 `)` inside [ ]: close the [ first");
+  EXPECT_EQ(sexp_error("{a)"), "1:3 `)` inside { }: close the { first");
+  EXPECT_EQ(sexp_error("{}"), "1:2 { } needs a value here");
+  EXPECT_EQ(sexp_error("a}"), "1:2 `}` with no `{` open");
+  EXPECT_EQ(sexp_error("a[1").substr(4), "unclosed [");
+  EXPECT_EQ(sexp_error("{a").substr(4), "unclosed {");
+  EXPECT_EQ(sexp_error("@a{i}"), "1:3 `{` in a path comes after a `.`: @a.{i}");
+  EXPECT_EQ(sexp_error("a.{i}"), "1:3 `{` after `.` is a path's segment only in an @path: @a.{i}");
+  EXPECT_NE(sexp_error("@a.{i}x"), "no error");
+  EXPECT_NE(sexp_error("@a.{i}."), "no error");
+  EXPECT_NE(sexp_error("@a..{i}"), "no error");
+  EXPECT_NE(sexp_error("@.{i}"), "no error");
+  EXPECT_NE(sexp_error("@a.{i}.b..{j}"), "no error");
+}
+
+TEST(Sugar, NumbersInHexOctalAndBinary) {
+  EXPECT_EQ(sexp("0xFF 0x1f 0o17 0b1010 -0x10 +0b1 0"), "255\n31\n15\n10\n-16\n1\n0");
+  EXPECT_EQ(sexp("0xFFFFFFFFFFFFFFFF 0x8000000000000000 -0x8000000000000000"),
+            "-1\n-9223372036854775808\n-9223372036854775808");
+  EXPECT_EQ(
+      sexp_error("017"),
+      "1:1 an integer can't start with 0: write 0o17 for octal, or drop the zeros for decimal");
+  EXPECT_EQ(
+      sexp_error("(f -007)"),
+      "1:4 an integer can't start with 0: write 0o7 for octal, or drop the zeros for decimal");
+  EXPECT_EQ(sexp_error("0x"), "1:1 a hex number needs digits after 0x");
+  EXPECT_EQ(sexp_error("0b"), "1:1 a binary number needs digits after 0b");
+  EXPECT_EQ(sexp_error("0xG1"), "1:1 `G` isn't a hex digit, in 0xG1");
+  EXPECT_EQ(sexp_error("0o18"), "1:1 `8` isn't an octal digit, in 0o18");
+  EXPECT_EQ(sexp_error("0x10000000000000000"),
+            "1:1 the hex number 0x10000000000000000 doesn't fit in 64 bits");
+  EXPECT_EQ(sexp_error("-0x8000000000000001"),
+            "1:1 -0x8000000000000001 is below the smallest int, -2^63");
+  // A float may start with 0, and a token that isn't all digits is a symbol, as before.
+  EXPECT_EQ(sexp("0.5 00.5 0e3 0abc"), "0.5\n0.5\n0.0\n|0abc|");
+}
+
+TEST(Sugar, CsOperatorsAreSymbols) {
+  EXPECT_EQ(
+      sexp("(<< x 4) (| a b) (^ a b) (& a b) (== a b) (&& a b) (|| a b) ~ a|b"),
+      "(<< x 4)\n(|\\|| a b)\n(^ a b)\n(& a b)\n(== a b)\n(&& a b)\n(|\\|\\|| a b)\n~\n|a\\|b|");
+  EXPECT_EQ(sexp("~x ~(f) ~~y a~b"), "(~ x)\n(~ (f))\n(~ (~ y))\na~b");
+}
+
+TEST(Sugar, ClewLinesHaveIt) {
+  EXPECT_EQ(clew("row[0] <- 1\n"
+                 "cfg[\"w\"] <- 640\n"
+                 "raster[x, y] <- 0xFF\n"
+                 "@t.row.{i} <- row[0]\n"
+                 "mask <- ~(<< 1 0o4)\n"),
+            "(<- (at row 0) 1)\n(<- (at cfg \"w\") 640)\n(<- (at raster x y) 255)\n"
+            "(<- (ref \"t.row\" i) (at row 0))\n(<- mask (~ (<< 1 4)))");
+  // A bracket or brace over several lines is one item, as parentheses are.
+  EXPECT_EQ(clew("@t.{\n  + i 1\n} <- 0\nnext"), "(<- (ref \"t\" (+ i 1)) 0)\nnext");
+  EXPECT_EQ(clew("print raster[\n  x,\n  y\n] done"), "(print (at raster x y) done)");
+  EXPECT_EQ(clew("if {f x}\n  y"), "(if (f x) y)");
+}
+
+// The rows of CLEW_GRAMMAR.md's error table that come from the sugar.
+TEST(Sugar, ClewErrorsSayWhere) {
+  EXPECT_EQ(clew_error("print row [0]"),
+            "1:11 `[` indexes what is right before it, with no space between: row[0]");
+  EXPECT_EQ(clew_error("f a,b"), "1:4 `,` separates the indices in [ ]: raster[x, y]");
+  EXPECT_EQ(
+      clew_error("x <- 017"),
+      "1:6 an integer can't start with 0: write 0o17 for octal, or drop the zeros for decimal");
+  EXPECT_EQ(clew_error("a\n  ]"), "2:3 `]` with no `[` open");
+  EXPECT_NE(clew_error("@.{i} <- 1"), "no error");
+}
+
+TEST(Sugar, ReadsInSlicesAsItDoesWhole) {
+  const std::string src = "(f a[0] m[i, j] {g x} @t.{i}.v ~b 0xFF)\n@a.{@b.{c}}[1]";
+  std::vector<std::string> whole;
+  for (const value_t &v : parse_all(src))
+    whole.push_back(dump::value(v));
+  ASSERT_EQ(whole.size(), 2u);
+  for (std::size_t slice : {1u, 2u, 3u, 7u}) {
+    script_reader reader(src, parse_options{});
+    while (!reader.step(slice)) {
+    }
+    std::vector<std::string> sliced;
+    for (const value_t &v : reader.forms())
+      sliced.push_back(dump::value(v));
+    EXPECT_EQ(sliced, whole) << slice << " tokens a slice";
+  }
+}
+
+TEST(Sugar, EachBracketIsOneLevelOfNesting) {
+  parse_options opts;
+  opts.max_depth = 1;
+  EXPECT_EQ(dump::dump_all("a[0] {x}", opts), "(at a 0)\nx");
+  EXPECT_NE(sexp_error("a[(f)]", opts), "no error");
+  EXPECT_NE(sexp_error("{(f)}", opts), "no error");
 }
 
 TEST(StateRef, ASymbolWhoseNameStartsWithAtDumpsInBars) {

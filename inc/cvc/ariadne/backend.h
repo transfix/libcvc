@@ -502,10 +502,12 @@ struct RichTextOptions {
 };
 // What the user did to a rich text's links this frame: `clicked` is the link activated (a click,
 // a tap, or Enter / Space on the one with keyboard focus), -1 none; `hovered` the one under the
-// pointer, -1 none.
+// pointer, -1 none. `missing_glyph`: a character the backend's font has no glyph for, which it
+// drew as a box (the first it met), 0 none; the core warns of one once a document.
 struct RichTextEvent {
   int clicked = -1;
   int hovered = -1;
+  std::uint32_t missing_glyph = 0;
 };
 
 // What a surface can and cannot do. AppRuntime::load checks a document's
@@ -831,6 +833,14 @@ public:
   // `autofocus:`: the next widget drawn takes keyboard focus (if it cannot, the next one that can).
   // The core calls it once when such a widget appears. Default: no keyboard focus to move.
   virtual void focus_next_widget() {}
+  // Scripted input (docs/ARIADNE.md §13): which document widget the items drawn next belong to.
+  // The core calls begin_widget_id with a widget's `id:` right before it draws the widget and
+  // end_widget_id once the widget and everything inside it are drawn (balanced, nested), and only
+  // while Runtime::set_widget_ids is on, so a host can find a widget by its id to click it. The
+  // widget's own item (a button, a field, a group that takes clicks, a menu's title, a window)
+  // stands for it, else the first item inside it. Default: no ids kept.
+  virtual void begin_widget_id(const char *id) { (void)id; }
+  virtual void end_widget_id() {}
   // §5.28 what Copy in the context menu of the next text or menu item puts on the clipboard, when
   // it is not the text the item shows: a notification's whole message under its one-line entry in
   // the bell's menu or the Notifications window. A menu item has a context menu only when it is

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/rich_text.h> // §5.20 layout_rich_text
+#include <cvc/core/text.h>         // §5.20 the characters a face lacks
 #include <cvc/gl/Clipboard.h>    // set_clipboard
 #include <cvc/gl/ImGuiBinding.h> // cvc::gl::ui::*
 #include <cvc/gl/ImGuiOverlay.h>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <mutex> // §10.8 a file dialog's answer, from SDL's thread
 #include <string>
+#include <string_view> // for_each_drawable
 #include <vector>
 #if defined(CVC_ENABLE_SDL) && !defined(__EMSCRIPTEN__)
 #include <SDL3/SDL.h> // §10.8 SDL_ShowOpenFileDialog
@@ -73,6 +75,78 @@ float ui_px(float v) {
   return v * s.FontScaleMain * s.FontScaleDpi;
 }
 
+// §5.20 a rich text's characters as a face draws them, with no shaping engine:
+//   - one never drawn (cvc::text::default_ignorable: a ZWJ, a variation selector) is left out,
+//     whatever glyph the face has for it;
+//   - a character and the marks after it that compose into one the face has (e and U+0301: é) are
+//     that one, which the font positions better than ImGui does a mark;
+//   - a character the face has no glyph for, which ImGui would draw as its fallback ('?' or
+//     U+FFFD), is a box, as wide as that fallback; one with no width of its own (a mark) that it
+//     lacks is left out.
+// Calls `emit(s, missing)` for each piece in order: `s` to draw as text (missing 0), or the
+// character the face lacks (`missing`, its code point) to draw as a box. `s` lasts the call.
+template <class Emit> void for_each_drawable(ImFont *face, std::string_view t, Emit &&emit) {
+  const auto has = [face](char32_t cp) {
+    return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
+  };
+  std::size_t from = 0, i = 0;
+  const auto flush = [&](std::size_t to) {
+    if (from < to)
+      emit(t.substr(from, to - from), char32_t(0));
+  };
+  constexpr std::size_t kNone = std::string_view::npos;
+  std::size_t base = kNone; // the character drawn as itself before i, which a mark may compose onto
+  char32_t base_cp = 0;
+  while (i < t.size()) {
+    const unsigned char b = static_cast<unsigned char>(t[i]);
+    if (b < 0x80) { // ASCII: every UI font has it
+      base = i++;
+      base_cp = b;
+      continue;
+    }
+    std::size_t j = i;
+    const char32_t cp = cvc::text::decode(t, j);
+    if (cvc::text::default_ignorable(cp)) {
+      flush(i);
+      from = i = j;
+      base = kNone;
+      continue;
+    }
+    if (char32_t c = base != kNone ? cvc::text::compose(base_cp, cp) : 0) {
+      std::size_t k = j; // past the marks composed so far
+      while (k < t.size()) {
+        std::size_t n = k;
+        const char32_t more = cvc::text::compose(c, cvc::text::decode(t, n));
+        if (more == 0)
+          break;
+        c = more;
+        k = n;
+      }
+      if (has(c)) {
+        flush(base);
+        std::string one;
+        cvc::text::encode(c, one);
+        emit(std::string_view(one), char32_t(0));
+        from = i = k;
+        base = kNone;
+        continue;
+      }
+    }
+    if (!has(cp)) {
+      flush(i);
+      if (cvc::text::codepoint_width(cp) != 0)
+        emit(t.substr(i, j - i), cp);
+      from = i = j;
+      base = kNone;
+      continue;
+    }
+    base = i;
+    base_cp = cp;
+    i = j;
+  }
+  flush(t.size());
+}
+
 // A phone's view: under 500 CSS px on its short side, either way up (today's phones are 360-430; a
 // tablet or a laptop's window is well over). CSS px are the display's pixels over its pixel ratio.
 constexpr float kPhoneView = 500.0f;
@@ -102,10 +176,12 @@ int *cache_int(const char *key, int seed, bool active) {
 
 // §5.28 what a field's context menu asked of it, done once the field has the focus again, in its
 // own callback, so ImGui's undo has it: Cut deletes [a, b) (the whole text when it is empty), Paste
-// puts `text` there, Select all selects it all, Focus only puts the cursor back at b. A Paste in a
-// browser waits for the clipboard's answer first (`ticket`), since `waiting` (ImGui's time).
+// puts `text` there, Select all selects it all, Focus only puts the cursor back at b, Set takes
+// `text` and selects [a, b) (what the browser's own menu did to the page's editor,
+// clipboard::Field). A Paste in a browser waits for the clipboard's answer first (`ticket`), since
+// `waiting` (ImGui's time).
 struct FieldAction {
-  enum class Op { None, Focus, Cut, Paste, SelectAll };
+  enum class Op { None, Focus, Cut, Paste, SelectAll, Set };
   Op op = Op::None;
   ImGuiID field = 0; // the field's id
   int a = 0, b = 0;
@@ -151,6 +227,18 @@ int input_text_resize(ImGuiInputTextCallbackData *data) {
   } else if (data->EventFlag == ImGuiInputTextFlags_CallbackAlways && u.act &&
              u.act->op != FieldAction::Op::None) {
     FieldAction &f = *u.act;
+    if (f.op == FieldAction::Op::Set) {
+      const std::string t = paste_text(f.text, u.one_line);
+      data->DeleteChars(0, data->BufTextLen);
+      data->InsertChars(0, t.c_str(), t.c_str() + t.size());
+      int a = ImClamp(f.a, 0, data->BufTextLen), b = ImClamp(f.b, 0, data->BufTextLen);
+      if (a > b)
+        std::swap(a, b);
+      data->SelectionStart = a;
+      data->SelectionEnd = data->CursorPos = b;
+      f.op = FieldAction::Op::None;
+      return 0;
+    }
     const int len = data->BufTextLen;
     int a = ImClamp(f.a, 0, len), b = ImClamp(f.b, 0, len);
     if (a > b)
@@ -687,6 +775,11 @@ struct ImGuiBackend::ContextMenus {
   std::string arm_copy;
   bool arm_has_copy = false, arm_paste = false;
 
+  // In a browser a field's right-click opens the browser's own menu (clipboard::Field): the field
+  // under the mouse this frame, and the one the page was last told of.
+  cvc::gl::clipboard::Field over_now, over_told;
+  bool has_over_now = false, has_over_told = false;
+
   // The texts drawn this frame, per id-stack key: each one's place among them (text_id).
   int frame = -1;
   std::unordered_map<ImGuiID, int> seen;
@@ -862,29 +955,69 @@ struct ImGuiBackend::ContextMenus {
     }
   }
 
-  // A field's menu, after the field (id ID, in state under KEY, showing T).
-  void field_menu(ImGuiID id, const std::string &t, bool pw) {
+  // Field ID's selection [lo, hi) in its text T, in bytes: ImGui's while it is being edited, else
+  // the cursor after its text.
+  static void selection_of(ImGuiID id, const std::string &t, int &lo, int &hi) {
+    lo = hi = static_cast<int>(t.size());
+    ImGuiInputTextState *st = ImGui::GetActiveID() == id ? ImGui::GetInputTextState(id) : nullptr;
+    if (!st)
+      return;
+    lo = st->HasSelection() ? st->GetSelectionStart() : st->GetCursorPos();
+    hi = st->HasSelection() ? st->GetSelectionEnd() : lo;
+    if (lo > hi)
+      std::swap(lo, hi);
+    lo = ImClamp(lo, 0, static_cast<int>(t.size()));
+    hi = ImClamp(hi, lo, static_cast<int>(t.size()));
+  }
+  static bool same(const cvc::gl::clipboard::Field &x, const cvc::gl::clipboard::Field &y) {
+    for (int i = 0; i < 4; ++i)
+      if (x.rect[i] != y.rect[i])
+        return false;
+    return x.id == y.id && x.a == y.a && x.b == y.b && x.masked == y.masked &&
+           x.multiline == y.multiline && x.view[0] == y.view[0] && x.view[1] == y.view[1] &&
+           x.text == y.text;
+  }
+
+  // A field's menu, after the field (id ID, showing T; a password's: PW; one that keeps line
+  // breaks: MULTILINE). In a browser a right-click of the mouse opens the browser's own menu
+  // instead (clipboard::Field): the page is told of the field under the mouse (end_frame), and
+  // when its press put the page's editor there, no menu of ours opens.
+  void field_menu(ImGuiID id, const std::string &t, bool pw, bool multiline) {
     const ImGuiID menu = ImHashStr("##cvc.menu", 0, id);
     const ImGuiIO &io = ImGui::GetIO();
     const bool active = ImGui::GetActiveID() == id;
     const bool keyboard = active && (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
                                      (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)));
-    if (requested(false) || keyboard) {
+    const bool browsers = be->field_menu_is_browsers();
+    const ImGuiHoveredFlags over =
+        ImGuiHoveredFlags_AllowWhenBlockedByPopup | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem;
+    if (browsers && io.MouseSource == ImGuiMouseSource_Mouse && ImGui::IsItemHovered(over)) {
+      cvc::gl::clipboard::Field &f = over_now;
+      f.id = id;
+      f.text = t;
+      selection_of(id, t, f.a, f.b);
+      f.masked = pw;
+      f.multiline = multiline;
+      const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+      f.rect[0] = lo.x;
+      f.rect[1] = lo.y;
+      f.rect[2] = hi.x;
+      f.rect[3] = hi.y;
+      f.view[0] = io.DisplaySize.x;
+      f.view[1] = io.DisplaySize.y;
+      has_over_now = true;
+    }
+    const bool browser_menu = browsers && !long_press &&
+                              ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+                              be->field_menu_taken(id);
+    if ((requested(false) && !browser_menu) || keyboard) {
       kind = Kind::Field;
       field = id;
       text = t;
       masked = pw;
       field_min = ImGui::GetItemRectMin();
       field_max = ImGui::GetItemRectMax();
-      a = b = static_cast<int>(t.size()); // not being edited: after its text
-      if (ImGuiInputTextState *st = active ? ImGui::GetInputTextState(id) : nullptr) {
-        a = st->HasSelection() ? st->GetSelectionStart() : st->GetCursorPos();
-        b = st->HasSelection() ? st->GetSelectionEnd() : a;
-        if (a > b)
-          std::swap(a, b);
-        a = ImClamp(a, 0, static_cast<int>(t.size()));
-        b = ImClamp(b, a, static_cast<int>(t.size()));
-      }
+      selection_of(id, t, a, b);
       open(menu);
     }
     if (begin(menu)) {
@@ -966,6 +1099,18 @@ struct ImGuiBackend::ContextMenus {
                  io.MouseDownDuration[ImGuiMouseButton_Left] >= kLongPress &&
                  io.MouseDownDurationPrev[ImGuiMouseButton_Left] < kLongPress &&
                  !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left);
+    // What the browser's own menu did to a field (clipboard::Field): the field takes it, once it
+    // has the focus again (field_action).
+    cvc::gl::clipboard::Field f;
+    if (be->field_menu_is_browsers() && be->field_menu_poll(f)) {
+      action = FieldAction{};
+      action.op = FieldAction::Op::Set;
+      action.field = f.id;
+      action.text = std::move(f.text);
+      action.a = f.a;
+      action.b = f.b;
+      hint_until = -1.0;
+    }
   }
 
   // The Select text window: the text in a read-only field, word-wrapped, with Copy (the selection,
@@ -1052,6 +1197,13 @@ struct ImGuiBackend::ContextMenus {
       armed = arm_now;
     }
     arm_now = 0;
+    // The field under the mouse, for the page's right press (clipboard::Field).
+    if (has_over_now != has_over_told || (has_over_now && !same(over_now, over_told))) {
+      be->field_menu_arm(has_over_now ? &over_now : nullptr);
+      over_told = over_now;
+      has_over_told = has_over_now;
+    }
+    has_over_now = false;
 #ifdef __EMSCRIPTEN__
     if (save_arm_now != save_armed) { // §5.29 so does it over a Save item
       const std::string key = cvc::ariadne::media_save_key(save);
@@ -2913,9 +3065,11 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
 // fits its content, as wide as its longest line up to the view's edge), size: bounding it. The
 // paragraph is one group, so it is the last item afterwards. Each piece of a link is an item of
 // its own, submitted before the group closes, so it takes the pointer before the paragraph or a
-// clickable card around it; the first piece of each is a stop for keyboard navigation. Styles are
-// drawn with the one UI font: bold twice, a pixel apart; italic slanted (its glyphs' vertices
-// sheared); code on a FrameBg box; a link in TextLink's colour, underlined.
+// clickable card around it; the first piece of each is a stop for keyboard navigation. Bold,
+// italic and both are the UI font's own faces where it has them (ImGuiOverlay::uiFontFace), else
+// synthesized: bold twice, a pixel apart; italic slanted (its glyphs' vertices sheared). Code is
+// on a FrameBg box; a link in TextLink's colour, underlined. A character the face has no glyph for
+// is a box (for_each_drawable), and the event names the first.
 cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::TextRun> &runs,
                                                     const ariadne::RichTextOptions &o) {
 #ifdef CVC_ENABLE_IMGUI
@@ -2942,10 +3096,39 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   if (o.max_width > 0.0f)
     width = std::min(width, ui_px(o.max_width));
   width = std::max(width, fs); // a line holds at least a glyph or two
+  // Each style's face: the UI font's own file for it, else the nearest, what is left synthesized.
+  // Only for the UI font itself: a font a widget pushed has no faces here.
+  struct Face {
+    ImFont *font;
+    bool bold, italic; // drawn as the face's synthesized
+  };
+  ImGuiIO &io = ImGui::GetIO();
+  const ImFont *ui_font =
+      io.FontDefault ? io.FontDefault : (io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
+  constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
+  ImFont *own[4] = {font, nullptr, nullptr, nullptr}; // by bold | italic
+  if (font == ui_font)
+    for (unsigned st = 1; st < 4; ++st)
+      own[st] = ImGuiOverlay::uiFontFace(io, st);
+  const auto face_of = [&](unsigned style) {
+    const unsigned st = style & (kBold | kItalic);
+    if (own[st])
+      return Face{own[st], false, false};
+    if (st == (kBold | kItalic) && own[kBold])
+      return Face{own[kBold], false, true};
+    if (st == (kBold | kItalic) && own[kItalic])
+      return Face{own[kItalic], true, false};
+    return Face{font, (st & kBold) != 0, (st & kItalic) != 0};
+  };
+  const auto width_in = [&](ImFont *f, const char *b, const char *e) {
+    return f->CalcTextSizeA(fs, FLT_MAX, 0.0f, b, e).x;
+  };
   const auto measure = [&](const std::string &t, unsigned st) {
-    float w = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, t.data(), t.data() + t.size()).x;
-    if (st & ariadne::text_style::bold)
-      w += bold_dx;
+    const Face f = face_of(st);
+    float w = f.bold ? bold_dx : 0.0f;
+    for_each_drawable(f.font, t, [&](std::string_view s, char32_t) {
+      w += width_in(f.font, s.data(), s.data() + s.size()); // a box: ImGui's fallback glyph's
+    });
     return w;
   };
   const auto picture = [&](const ariadne::TextRun &r) {
@@ -3020,6 +3203,7 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   const ImU32 link_col = ImGui::GetColorU32(ImGuiCol_TextLink);
   const ImU32 code_bg = ImGui::GetColorU32(ImGuiCol_FrameBg);
   const float ascent = ImGui::GetFontBaked() ? ImGui::GetFontBaked()->Ascent : lh * 0.8f;
+  const float box_line = std::max(1.0f, std::floor(fs / 14.0f));
   for (std::size_t li = 0; li < layout.lines.size(); ++li) {
     const float y = origin.y + lh * static_cast<float>(li);
     for (const ariadne::RichPiece &p : layout.lines[li].pieces) {
@@ -3049,15 +3233,31 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
           continue;
         }
       }
-      const unsigned s = run ? run->style : 0u;
+      const Face f = face_of(run ? run->style : 0u);
       const ImU32 col = link >= 0 ? link_col : text_col;
-      const char *b = p.text.data(), *e = p.text.data() + p.text.size();
       const int vtx0 = dl->VtxBuffer.Size;
-      dl->AddText(font, fs, at, col, b, e);
-      if (s & ariadne::text_style::bold)
-        dl->AddText(font, fs, ImVec2(at.x + bold_dx, at.y), col, b, e);
-      if (s & ariadne::text_style::italic) { // lean the glyphs right about the baseline
-        const float base_y = at.y + ascent;
+      const ImFontBaked *baked = f.font == font ? nullptr : f.font->GetFontBaked(fs);
+      const float f_ascent = baked ? baked->Ascent : ascent; // the face's own baseline
+      float x = at.x;
+      for_each_drawable(f.font, p.text, [&](std::string_view s, char32_t missing) {
+        const char *b = s.data(), *e = s.data() + s.size();
+        const float w = width_in(f.font, b, e);
+        if (missing == 0) {
+          dl->AddText(f.font, fs, ImVec2(x, at.y), col, b, e);
+          if (f.bold)
+            dl->AddText(f.font, fs, ImVec2(x + bold_dx, at.y), col, b, e);
+        } else { // a box from the x-height's top to the baseline, on whole pixels
+          const float in = std::max(1.0f, std::floor(w * 0.15f));
+          dl->AddRect(ImVec2(std::round(x + in), std::round(at.y + f_ascent * 0.3f)),
+                      ImVec2(std::round(x + w - in), std::round(at.y + f_ascent)), col, 0.0f, 0,
+                      box_line);
+          if (ev.missing_glyph == 0)
+            ev.missing_glyph = static_cast<std::uint32_t>(missing);
+        }
+        x += w;
+      });
+      if (f.italic) { // lean the glyphs right about the baseline
+        const float base_y = at.y + f_ascent;
         for (int v = vtx0; v < dl->VtxBuffer.Size; ++v)
           dl->VtxBuffer[v].pos.x += (base_y - dl->VtxBuffer[v].pos.y) * 0.2f;
       }
@@ -4019,7 +4219,7 @@ ariadne::StringEdit ImGuiBackend::input_text(const char *label, const char *key,
                            (act ? ImGuiInputTextFlags_CallbackAlways : 0),
                        input_text_resize, &ud);
   m_fieldKeyboard = ImGui::IsItemActive(); // being typed into (ARIADNE_SHELL.md 4.6)
-  cm.field_menu(id, buf, masked);
+  cm.field_menu(id, buf, masked, false);
   const bool committed = entered || ImGui::IsItemDeactivatedAfterEdit();
   // Enter or keypad Enter (ImGui takes both): §5.10 the form's default button presses
   return {buf != current, committed, buf, entered};
@@ -4105,7 +4305,7 @@ ariadne::MessageEdit ImGuiBackend::message_input(const char *label, const char *
                                    ImGuiInputTextFlags_CallbackResize | menu_flags,
                                input_text_resize, &ud);
   }
-  cm.field_menu(id, f.text, false);
+  cm.field_menu(id, f.text, false, o.multiline);
   const bool active = ImGui::IsItemActive();
   const bool left = ImGui::IsItemDeactivatedAfterEdit();
   m_fieldKeyboard = active; // being typed into (ARIADNE_SHELL.md 4.6)
@@ -4530,6 +4730,18 @@ int ImGuiBackend::clipboard_begin_read() { return cvc::gl::clipboard::beginRead(
 
 cvc::gl::clipboard::ReadState ImGuiBackend::clipboard_poll_read(int ticket, std::string &text) {
   return cvc::gl::clipboard::pollRead(ticket, text);
+}
+
+bool ImGuiBackend::field_menu_is_browsers() { return cvc::gl::clipboard::fieldMenuIsBrowsers(); }
+
+void ImGuiBackend::field_menu_arm(const cvc::gl::clipboard::Field *field) {
+  cvc::gl::clipboard::armField(field);
+}
+
+bool ImGuiBackend::field_menu_taken(unsigned id) { return cvc::gl::clipboard::fieldMenuTaken(id); }
+
+bool ImGuiBackend::field_menu_poll(cvc::gl::clipboard::Field &out) {
+  return cvc::gl::clipboard::pollField(out);
 }
 
 // §10.8 the file dialog: what SDL answers (on its thread, under `m`), and what it needs until then

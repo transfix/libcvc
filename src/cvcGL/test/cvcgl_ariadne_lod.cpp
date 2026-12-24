@@ -64,13 +64,37 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <unistd.h> // getpid
 #include <vector>
 #include <vtkActor.h>
 #include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkShaderProperty.h>
 #include <vtkTexture.h>
+
+#if defined(_WIN32)
+#include <process.h>
+#define CVC_GETPID() ::_getpid()
+#else
+#include <unistd.h>
+#define CVC_GETPID() ::getpid()
+#endif
+
+namespace {
+// pi: MSVC's <cmath> has no M_PI unless _USE_MATH_DEFINES comes before it.
+constexpr double kPi = 3.14159265358979323846;
+
+// An environment variable set for the test (unset when null).
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value)
+    ::setenv(name, value, 1);
+  else
+    ::unsetenv(name);
+#endif
+}
+} // namespace
 
 using cvc::ariadne::Scene;
 using cvc::ariadne::SceneNode;
@@ -111,9 +135,9 @@ void write_uv_sphere(const std::string &path, int nlon, int nlat) {
        "property float ny\nproperty float nz\nproperty float s\nproperty float t\nelement face "
     << faces.size() << "\nproperty list uchar int vertex_indices\nend_header\n";
   for (int j = 0; j <= nlat; ++j) {
-    const double lat = M_PI / 2 - M_PI * j / nlat;
+    const double lat = kPi / 2 - kPi * j / nlat;
     for (int i = 0; i <= nlon; ++i) {
-      const double lon = -M_PI + 2 * M_PI * i / nlon;
+      const double lon = -kPi + 2 * kPi * i / nlon;
       const double x = std::cos(lat) * std::cos(lon), y = std::cos(lat) * std::sin(lon),
                    z = std::sin(lat);
       f << x << ' ' << y << ' ' << z << ' ' << x << ' ' << y << ' ' << z << ' ' << double(i) / nlon
@@ -260,8 +284,9 @@ private:
 
 int main() {
   cvc::app app;
+  const std::string tag = std::to_string(CVC_GETPID());
   const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / ("cvcgl_ariadne_lod_" + std::to_string(::getpid()));
+      std::filesystem::temp_directory_path() / ("cvcgl_ariadne_lod_" + tag);
   std::filesystem::create_directories(dir);
   const std::string mesh = (dir / "sphere.ply").string();
   const std::string tex = (dir / "checker.png").string();
@@ -451,7 +476,7 @@ int main() {
         "worldScale is the transform's scale");
     cvc::lod::view_params v = cvc::lod::preset_view(cvc::lod::quality_preset::balanced);
     v.viewport_h_px = 800;
-    v.tan_half_fov = std::tan(20.0 * M_PI / 180.0);
+    v.tan_half_fov = std::tan(20.0 * kPi / 180.0);
     bool finer = false, never_coarser = true;
     for (double d = 5.0; d < 5000.0; d *= 1.25) {
       v.eye[0] = d + 10.0; // outside both
@@ -709,8 +734,8 @@ int main() {
       "== 7. a rung's cvcpkg:// texture: it waits for its package, then draws with it ==\n");
   {
     const std::string cache = (dir / "cache").string();
-    ::setenv("CVC_DATA_CACHE", cache.c_str(), 1);
-    ::setenv("CVCPKG_URL", "https://registry.test/", 1);
+    set_env("CVC_DATA_CACHE", cache.c_str());
+    set_env("CVCPKG_URL", "https://registry.test/");
     std::ifstream png(tex, std::ios::binary);
     const std::string png_bytes((std::istreambuf_iterator<char>(png)),
                                 std::istreambuf_iterator<char>());
@@ -799,8 +824,8 @@ int main() {
           "the missing package was asked for " + std::to_string(registry->missing.load()) +
               " time(s) in 60 frames, not every frame");
     }
-    ::unsetenv("CVC_DATA_CACHE");
-    ::unsetenv("CVCPKG_URL");
+    set_env("CVC_DATA_CACHE", nullptr);
+    set_env("CVCPKG_URL", nullptr);
   }
 
   std::printf("== 8. a ladder's distance in its own frame; a hidden or put-away one is not chosen "
@@ -814,8 +839,8 @@ int main() {
     sg.processEvents();
     cvc::lod::view_params v = cvc::lod::preset_view(cvc::lod::quality_preset::balanced);
     v.viewport_h_px = 800;
-    v.tan_half_fov = std::tan(20.0 * M_PI / 180.0);
-    const double c = std::cos(M_PI / 4), sn = std::sin(M_PI / 4);
+    v.tan_half_fov = std::tan(20.0 * kPi / 180.0);
+    const double c = std::cos(kPi / 4), sn = std::sin(kPi / 4);
     auto at = [&](double x, double y) { // a point of the box's own frame, in the world
       v.eye[0] = c * x - sn * y;
       v.eye[1] = sn * x + c * y;
