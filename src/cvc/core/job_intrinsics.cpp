@@ -69,7 +69,10 @@ boost::any job_call::input_any(std::size_t i) const {
     return (*d)->payload;
   }
   if (const std::string *path = std::get_if<std::string>(&v.v)) {
-    cvc::state *node = se::pinned_root(_ictx).findThroughLinks(*path);
+    // Held while its data is read, as state-get's read is (STATE_EXEC_THREADED.md 4.8): an op's
+    // call may run on a worker pumping an isolated document's group, and another group's
+    // state-delete must not free the node under it.
+    const cvc::state::state_ptr node = se::pinned_root(_ictx).findThroughLinksShared(*path);
     if (!node)
       throw std::invalid_argument(where(i) + ": no state node at '" + *path + "'");
     boost::any a = node->data();

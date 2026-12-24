@@ -2100,6 +2100,10 @@ TEST(HolonSyncTest, AServerHolonsParticipantsCarryIntoOneAtAnotherRate) {
   old.add_participant("B", false, b);
   old.advance(0.5);
   const bool energy = old.set_reserve("A", 1234.0);
+  const bool shared = old.set_shared_reserve(4321.0); // the room's (section 18.13), drawn down
+  cvc::ariadne::avatar_shared_reserve was;
+  if (shared)
+    ASSERT_TRUE(old.shared_reserve(was));
   const std::vector<cvc::ariadne::carried_participant> carried =
       cvc::ariadne::carry_participants(old);
   ASSERT_EQ(carried.size(), 2u);
@@ -2117,6 +2121,12 @@ TEST(HolonSyncTest, AServerHolonsParticipantsCarryIntoOneAtAnotherRate) {
     cvc::ariadne::avatar_energy e;
     ASSERT_TRUE(h.energy("A", e));
     EXPECT_NEAR(e.reserve, 1234.0, 1e-6);
+  }
+  if (shared) { // carried as arisrv's restart_rate carries it
+    ASSERT_TRUE(h.set_shared_reserve(was.level));
+    cvc::ariadne::avatar_shared_reserve now;
+    ASSERT_TRUE(h.shared_reserve(now));
+    EXPECT_NEAR(now.level, 4321.0, 1e-6) << "the restart does not refill it";
   }
   h.advance(0.5);
   EXPECT_GT(h.tick(), tick + 1);
@@ -2165,7 +2175,9 @@ TEST(HolonSyncTest, TheRoomTreeCarriesNoJointBlock) {
   EXPECT_GT(r.drawn(), 100.0 * r.time) << "a G1 draws over 100 W";
   EXPECT_LE(r.drawn(), e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle + 2.0);
   EXPECT_GT(r.distance, 0.3);
-  EXPECT_EQ(r.charged, 0.0) << "shown, not charged";
+  // humanoid@1 charges by default: its battery pays the draw (each leaf rounded to the joule).
+  EXPECT_GT(r.charged, 0.0);
+  EXPECT_NEAR(r.charged, r.drawn(), 2.0) << "its battery pays the draw";
 }
 
 // A participant's pick of another person (ARIADNE_WORLDS.md section 18.12) goes through the room

@@ -3147,6 +3147,9 @@ int main(int argc, char **argv) {
     const double from = simHz;
     const std::vector<cvc::ariadne::carried_participant> carried =
         cvc::ariadne::carry_participants(*server_holon);
+    cvc::ariadne::avatar_shared_reserve shared; // the room's (ARIADNE_WORLDS.md section 18.13)
+    const bool has_shared =
+        server_holon->shared_reserve(shared) && server_holon->rules().shared_reserve.enabled;
     const std::uint64_t tick = server_holon->tick();
     cvc::ariadne::SceneWorld *w =
         serverDoc && !docFailed ? serverDoc->runtime().scene_world() : nullptr;
@@ -3166,6 +3169,8 @@ int main(int argc, char **argv) {
                     why.c_str());
     }
     cvc::ariadne::restore_participants(*server_holon, carried);
+    if (has_shared) // at its level, as each battery at its own (not refilled by the restart)
+      server_holon->set_shared_reserve(shared.level);
     // The minute's room-step line counts the navigators' ticks from the restarted world's count.
     if (const cvc::ariadne::WorldVehicles *v = w ? w->vehicles() : nullptr)
       stepCost.nav = v->navigator_time();
