@@ -320,10 +320,11 @@
               {"type": "string", "minLength": 1},
               {"type": "object", "required": ["run"], "additionalProperties": false,
                "properties": {"run": {"type": "string", "minLength": 1},
-                              "max_steps": {"type": "integer", "minimum": 0}}}
+                              "max_steps": {"type": "integer", "minimum": 0}}},
+              {"$ref": "#/$defs/input_script"}
             ]}}}
           ],
-          "description": "name: program, or name: {run: program, max_steps: N}; ari test runs each."
+          "description": "name: program, name: {run: program, max_steps: N}, or a list of input steps (docs/ARIADNE.md §13, scripted input); ari test runs each."
         },
         "needs": {
           "$ref": "#/$defs/strings",
@@ -364,6 +365,76 @@
     },
     "string": {"type": "string"},
     "scalar": {"type": ["string", "number", "boolean"], "description": "A scalar the loader reads as text."},
+    "input_script": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/input_step"},
+      "description": "Scripted input (docs/ARIADNE.md §13): steps ari test plays, one a frame."
+    },
+    "input_step": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "description": "One step: a map of one key.",
+      "properties": {
+        "key": {
+          "anyOf": [{"$ref": "#/$defs/scalar"}, {"type": "array", "items": {"$ref": "#/$defs/scalar"}, "minItems": 1}],
+          "description": "A key (Tab, Return, Escape, Shift+F10, Ctrl+S, a), or a list of them, one a frame."
+        },
+        "type": {"$ref": "#/$defs/scalar", "description": "Text typed in one frame, a character an event."},
+        "click": {"$ref": "#/$defs/input_target"},
+        "hover": {"$ref": "#/$defs/input_target"},
+        "wheel": {
+          "type": "object",
+          "required": ["at"],
+          "properties": {
+            "at": {"$ref": "#/$defs/input_target"},
+            "up": {"type": "integer", "minimum": 1},
+            "down": {"type": "integer", "minimum": 1},
+            "timeout": {"type": "number", "exclusiveMinimum": 0}
+          },
+          "additionalProperties": false
+        },
+        "wait": {
+          "anyOf": [
+            {"type": "integer", "minimum": 0},
+            {"type": "string", "pattern": "^\\("},
+            {
+              "type": "object",
+              "properties": {
+                "frames": {"type": "integer", "minimum": 0},
+                "until": {"type": "string", "minLength": 1},
+                "text": {"$ref": "#/$defs/scalar"},
+                "gone": {"$ref": "#/$defs/scalar"},
+                "id": {"$ref": "#/$defs/scalar"},
+                "timeout": {"type": "number", "exclusiveMinimum": 0}
+              },
+              "additionalProperties": false
+            }
+          ],
+          "description": "Frames to wait, an expression to wait for, or {frames:}, {until:}, {text:}, {gone:} or {id:}."
+        },
+        "run": {"type": "string", "minLength": 1, "description": "A program, run as a test is."}
+      },
+      "additionalProperties": false
+    },
+    "input_target": {
+      "anyOf": [
+        {"$ref": "#/$defs/scalar"},
+        {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
+        {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/scalar"},
+            "text": {"$ref": "#/$defs/scalar"},
+            "cell": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
+            "button": {"enum": ["left", "middle", "right"]},
+            "timeout": {"type": "number", "exclusiveMinimum": 0}
+          },
+          "additionalProperties": false
+        }
+      ],
+      "description": "A widget by its id:, a cell [column, row], or {id:}, {text:} or {cell:}."
+    },
     "state_tree": {
       "type": ["object", "null"],
       "description": "A state: block's keys (docs/ARIADNE.md §5.3): each a path segment (dots allowed; a top-level one may start with / for the app root), its value written as spelled, a list of scalars joined by commas, nothing (or an empty block) as \"\", a map one level deeper. The names are the document's own, so the keys are open.",

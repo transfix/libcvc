@@ -1197,6 +1197,49 @@ TEST(AriadneDocCoverage, AProgramThatOpensWithACommentIsAProgram) {
   EXPECT_NE(rep.lcov.find("FNDA:2,tests.comment_first\n"), std::string::npos) << rep.lcov;
 }
 
+// ACV-8: a scripted case (a list of input steps) has no program text of its own. Each run: step
+// is a program, listed by its key path; a wait: expression is a predicate, never a program.
+TEST(AriadneDocCoverage, ReportListsAScriptsRunStepsNotItsWaits) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv8_script_report");
+  fs::create_directories(dir);
+  write_text(dir / "scripted.ari", "meta: { min_libcvc: \"0.0.0\" }\n"
+                                   "root:\n"
+                                   "  - text: Hi\n"
+                                   "tests:\n"
+                                   "  plain: (state-set \"x\" 1)\n"
+                                   "  by_keys:\n"
+                                   "    - key: F5\n"
+                                   "    - wait: (= 1 1)\n"
+                                   "    - wait: {until: (= 2 2), timeout: 1}\n"
+                                   "    - run: (state-set \"y\" 2)\n");
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("gate docs *.ari\n", cb));
+  se::coverage_sum sum;
+  {
+    cvc::app app;
+    coverage_tables &cov = enable_exec_coverage(app);
+    const LoadResult r = load_file(app, (dir / "scripted.ari").string());
+    ASSERT_TRUE(r.ok) << r.error;
+    cov.doc.program_started("(state-set \"y\" 2)");
+    cov.doc.program_ended("(state-set \"y\" 2)", program_end::ok);
+    sum.add(cov.shard());
+  }
+  cvc::app app;
+  report_options o;
+  o.root = dir.string();
+  o.test_name = "t";
+  const coverage_report_result rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 1u) << rep.summary;
+  EXPECT_EQ(rep.files[0].programs, 2u) << rep.lcov;
+  EXPECT_EQ(rep.files[0].programs_run, 1u) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:5,tests.plain\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:0,tests.plain\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:10,tests.by_keys[3].run\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FNDA:1,tests.by_keys[3].run\n"), std::string::npos) << rep.lcov;
+  EXPECT_EQ(rep.lcov.find(".wait"), std::string::npos) << rep.lcov;
+}
+
 // The loader records weakly canonical paths, so a root named another way (through a link, or by
 // a Windows short name such as a CI runner's C:/Users/RUNNER~1) still holds the files it loaded.
 TEST(AriadneDocCoverage, ReportRootNamedThroughALink) {

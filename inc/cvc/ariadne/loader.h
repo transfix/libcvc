@@ -41,6 +41,7 @@
 #include <cvc/ariadne/data.h> // DataSpec
 #include <cvc/ariadne/doc_args.h>
 #include <cvc/ariadne/grants.h>
+#include <cvc/ariadne/input_script.h> // a tests: case's scripted input
 #include <cvc/ariadne/keys.h>
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/test_spec.h> // TestSpec: a tests: case
@@ -210,6 +211,9 @@ struct LoadResult {
   // cap, in document order. Only `ari test` runs them, one at a time on the action lane, after
   // init: and the first frame; every other host ignores them.
   std::vector<TestSpec> tests;
+  // A tests: case written as a list of steps (§13 scripted input), by its name: its entry in
+  // `tests` has an empty program, and `ari test` plays this script in its place.
+  std::map<std::string, InputScript> test_inputs;
   // The document's functions (docs/ARIADNE.md §6.6): the ones its imports declare, then its own
   // `functions:` block's (defun ...) forms, a later one of the same name replacing an earlier one.
   // root.functions holds the same as a FunctionScope; a mount's are on its wrapper widget.
@@ -332,6 +336,7 @@ struct MountResult {
   std::map<std::string, std::int64_t> source_stamps;
   // Its `tests:` block, as LoadResult::tests: `ari test --mounted` runs them in its scope.
   std::vector<TestSpec> tests;
+  std::map<std::string, InputScript> test_inputs; // as LoadResult::test_inputs
   // ARIADNE_SHELL.md 4.12 (SH13) a document a link names. `pending`: it is being fetched (not ok,
   // no error): the Runtime shows the entry as fetching and asks again at the next frame.
   bool pending = false;

@@ -1,7 +1,8 @@
 // ari's testing features end to end (docs/ARIADNE.md "Testing a document"): (quit code) as the
 // exit status of check and snapshot, and `ari test` over passing, failing, quitting, timing-out
-// and networked documents, in its line and TAP forms; and `ari run` reporting a warning while the
-// document runs. The ari binary is run as a launcher would.
+// and networked documents, in its line and TAP forms, and scripted input (a test's keys and
+// clicks, and snapshot --input); and `ari run` reporting a warning while the document runs. The
+// ari binary is run as a launcher would.
 
 #include "../cvc/tests/local_http_server.h"
 #include "ari_run.h"
@@ -447,6 +448,133 @@ TEST(AriTest, AModulesOnTickRuns) {
   EXPECT_EQ(f.status, 1) << f.output;
   EXPECT_TRUE(has(f, "on_tick: of mount 'ui.docs.")) << f.output;
   EXPECT_TRUE(has(f, ".includes.b' resident")) << f.output;
+}
+
+// §13 scripted input: a tests: case written as a list of steps plays keys, text and clicks through
+// the terminal UI, so a test presses a button, types into a field and reads what the screen
+// shows, with no terminal. A step that never happens fails the test with the step, why, and the
+// screen as it was; a malformed one is a load warning. snapshot --input plays the same steps
+// before it prints the frame.
+namespace {
+const std::string kCounter = "meta: {min_libcvc: 4.0.19}\n"
+                             "init: (state-set \"ui.n\" 0)\n"
+                             "root:\n"
+                             "  - text: count\n"
+                             "    bind: ui.n\n"
+                             "  - button: Add\n"
+                             "    id: add\n"
+                             "    on: (state-set \"ui.n\" (+ 1 (int (state-get \"ui.n\"))))\n"
+                             "  - input_text: Name\n"
+                             "    id: name\n"
+                             "    bind: ui.name\n";
+} // namespace
+
+TEST(AriTest, ScriptedInputPlaysThroughTheUi) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path p = dir.write(
+      "counter.ari", kCounter + "tests:\n"
+                                "  clicks:\n"
+                                "    - click: add\n"
+                                "    - click: {text: Add}\n"
+                                "    - wait: {text: \"count: 2\"}\n"
+                                "    - run: (assert (= (int (state-get \"ui.n\")) 2))\n"
+                                "  keys:\n"
+                                "    - click: name\n"
+                                "    - type: Ada\n"
+                                "    - key: Return\n"
+                                "    - wait: (= (state-get \"ui.name\") \"Ada\")\n"
+                                "  program: (assert (= (state-get \"ui.name\") \"Ada\"))\n");
+  const AriRun r = ari("test " + quoted(p));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, "ok   " + p.string() + " (3 tests, ")) << r.output;
+}
+
+TEST(AriTest, ScriptedInputFailures) {
+  REQUIRE_ARI();
+  TempDir dir;
+  // A wait that never comes true: the step, why, and the screen, in the line form and in TAP.
+  const fs::path never = dir.write("never.ari", kCounter + "tests:\n"
+                                                           "  never:\n"
+                                                           "    - click: add\n"
+                                                           "    - wait: {text: \"count: 5\", "
+                                                           "timeout: 0.5}\n");
+  const AriRun r = ari("test " + quoted(never));
+  EXPECT_EQ(r.status, 1) << r.output;
+  EXPECT_TRUE(has(r, "test 'never' failed at step 2, wait: {text: \"count: 5\", timeout: 0.5}: "
+                     "not on the screen after 0.5 s"))
+      << r.output;
+  EXPECT_TRUE(has(r, "the screen:")) << r.output;
+  EXPECT_TRUE(has(r, "| ") && has(r, "count: 1")) << r.output; // the frame, after the one click
+  const AriRun tap = ari("test --tap " + quoted(never));
+  EXPECT_EQ(tap.status, 1) << tap.output;
+  EXPECT_TRUE(has(tap, "\n# the screen:\n# | ")) << tap.output; // every line a TAP comment
+
+  // No widget with the id; an expression that stays false; a run: step that raises.
+  struct Case {
+    const char *name;
+    const char *steps;
+    const char *says;
+  };
+  const Case cases[] = {
+      {"no_id", "    - click: {id: nope, timeout: 0.3}\n",
+       "failed at step 1, click: {id: nope, timeout: 0.3}: no widget with that id on the screen "
+       "after 0.3 s"},
+      {"false", "    - wait: {until: (= 1 2), timeout: 0.3}\n", "still false after 0.3 s"},
+      {"raises", "    - run: (assert false \"in a step\")\n",
+       "failed at step 1, run: AssertionError: assertion failed: in a step"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.name);
+    const fs::path q =
+        dir.write(std::string(c.name) + ".ari", kCounter + "tests:\n  t:\n" + c.steps);
+    const AriRun f = ari("test " + quoted(q));
+    EXPECT_EQ(f.status, 1) << f.output;
+    EXPECT_TRUE(has(f, c.says)) << f.output;
+  }
+
+  // A step that is not one: a load warning, and the test is left out.
+  const fs::path typo = dir.write("typo.ari", kCounter + "tests:\n"
+                                                         "  typo:\n"
+                                                         "    - key: Entr\n"
+                                                         "  fine: (assert true)\n");
+  const AriRun t = ari("test " + quoted(typo));
+  EXPECT_EQ(t.status, 1) << t.output;
+  EXPECT_TRUE(has(t, "tests: 'typo' step 1: 'Entr' is not a key")) << t.output;
+}
+
+TEST(AriSnapshot, InputPlaysAScriptFirst) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path p = dir.write("counter.ari", kCounter);
+  const fs::path good = dir.write("good.yaml", "- click: add\n"
+                                               "- click: add\n"
+                                               "- click: name\n"
+                                               "- type: Ada\n"
+                                               "- wait: {text: \"count: 2\"}\n");
+  const AriRun r = ari("snapshot --input " + quoted(good) + " " + quoted(p));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, "count: 2")) << r.output;
+  EXPECT_TRUE(has(r, "Ada")) << r.output; // typed into the field, shown in the frame
+
+  const fs::path stuck = dir.write("stuck.yaml", "- wait: {text: never shown, timeout: 0.3}\n");
+  const AriRun f = ari("snapshot --input " + quoted(stuck) + " " + quoted(p));
+  EXPECT_EQ(f.status, 1) << f.output;
+  EXPECT_TRUE(has(f, "count: 0")) << f.output; // the frame it stopped on
+  EXPECT_TRUE(has(f, "--input " + stuck.string() +
+                         ": step 1, wait: {text: never shown, timeout: 0.3}: not on the screen "
+                         "after 0.3 s"))
+      << f.output;
+
+  const fs::path bad = dir.write("bad.yaml", "- press: Tab\n");
+  const AriRun b = ari("snapshot --input " + quoted(bad) + " " + quoted(p));
+  EXPECT_EQ(b.status, 2) << b.output;
+  EXPECT_TRUE(has(b, "step 1: 'press' is not a step: key, type, click")) << b.output;
+  EXPECT_EQ(ari("snapshot --input " + quoted(dir.path / "missing.yaml") + " " + quoted(p)).status,
+            2);
+  const AriRun usage = ari("test --input " + quoted(good) + " " + quoted(p));
+  EXPECT_EQ(usage.status, 2) << usage.output;
+  EXPECT_TRUE(has(usage, "--input is for ari snapshot")) << usage.output;
 }
 
 #ifndef _WIN32
