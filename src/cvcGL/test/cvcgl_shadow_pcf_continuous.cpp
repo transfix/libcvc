@@ -19,6 +19,15 @@
 //      With one NEAREST texel a tap, about sixteen steps did, each by a sixteenth or more.
 //   C. The shade only brightens on the way out (within a level of 8-bit rounding).
 //
+// The wall is twelve 5 m boxes end to end, not one 60 m box. Apple's software renderer (the macOS
+// CI runners') leaves some of the long box's triangles out of the focused spot's map. Read back
+// from its bake, one triangle of the box's top and one of its lit side held nothing at all (2,336
+// and 15,376 texels), and the top's other triangle lost 537 of its 2,104; Mesa llvmpipe and
+// Windows draw every texel of them. The spot's shadow then fell on the roof only from about five
+// to eleven texels in, 54.8 at its darkest where Linux reads 26.0. In 5 m pieces the wall is drawn
+// whole there too, and the sweep reads as it does on Linux and Windows. The lookup this test is
+// about reads the same map either way.
+//
 // Renders for real; skips where nothing rasterises (fatal under CVC_REQUIRE_RENDER=1).
 // CVCGL_SHADOW_DUMP=<dir>: the shade at every step, as text there.
 #include <algorithm>
@@ -81,6 +90,21 @@ static cvc::geometry box(double x0, double y0, double x1, double y1, double h) {
   return g;
 }
 
+// The wall: twelve 5 m boxes end to end over y in [-30, 30], x in [-0.5, 0.5], `h` high (one 60 m
+// box loses triangles on Apple's software renderer: see the top of this file).
+static cvc::geometry wall(double h) {
+  cvc::geometry g;
+  for (int k = 0; k < 12; ++k) {
+    const cvc::geometry b = box(-0.5, -30.0 + 5.0 * k, 0.5, -25.0 + 5.0 * k, h);
+    const auto base = static_cast<cvc::geometry::index_t>(g.points().size());
+    for (const auto &p : b.points())
+      g.points().push_back(p);
+    for (const auto &t : b.tris())
+      g.tris().push_back({t[0] + base, t[1] + base, t[2] + base});
+  }
+  return g;
+}
+
 // One light: `sun` a directional key, else a spot. Returns false to skip.
 static bool run(bool sun) {
   std::printf("%s\n", sun ? "a sun (directional)" : "a spot");
@@ -100,7 +124,7 @@ static bool run(bool sun) {
     return n;
   };
   add("ground", ground(40.0, 8), 0.5);
-  add("wall", box(-0.5, -30.0, 0.5, 30.0, wallH), 0.5); // its shadow's edge runs along y
+  add("wall", wall(wallH), 0.5); // its shadow's edge runs along y
   auto roof = add("roof", box(-0.3, -0.3, 0.3, 0.3, roofH), 1.0);
   if (!roof) {
     std::printf("  SKIP  no geometry node\n");

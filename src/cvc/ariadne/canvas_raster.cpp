@@ -208,6 +208,37 @@ std::vector<std::uint8_t> rasterize_canvas(const std::vector<CanvasPrim> &prims,
   w = std::clamp(w, 1, kMaxSide);
   h = std::clamp(h, 1, kMaxSide);
   Raster r(w, h, background);
+  // A picture's part (uv, as a CanvasImage's) on a quad, sampled at the nearest texel: the
+  // rasterizer's pictures are small, whatever `sampling` says. A texel outside the part is never
+  // taken, so cells of a sheet do not bleed into each other.
+  const auto picture = [&](const float *quad, const float *uv, float op, int iw, int ih,
+                           const std::uint8_t *px) {
+    // Box px to the quad's parameters (s along its top edge, t down its left one).
+    const CanvasAffine to_px{quad[2] - quad[0], quad[3] - quad[1], quad[6] - quad[0],
+                             quad[7] - quad[1], quad[0],           quad[1]};
+    CanvasAffine to_st;
+    if (!to_px.invert(to_st))
+      return true;
+    const auto texels = [](double a, double b, int n, int &lo, int &hi) {
+      const double x0 = std::min(a, b) * n, x1 = std::max(a, b) * n;
+      lo = std::clamp(static_cast<int>(std::floor(x0 + 1e-6)), 0, n - 1);
+      hi = std::clamp(static_cast<int>(std::ceil(x1 - 1e-6)) - 1, lo, n - 1);
+    };
+    int tx0 = 0, tx1 = 0, ty0 = 0, ty1 = 0;
+    texels(uv[0], uv[2], iw, tx0, tx1);
+    texels(uv[1], uv[7], ih, ty0, ty1);
+    const std::vector<std::vector<float>> outline = {std::vector<float>(quad, quad + 8)};
+    return r.fill(outline, CanvasRule::NonZero, [&](int x, int y) {
+      double s = 0, t = 0;
+      to_st.apply(x + 0.5, y + 0.5, s, t);
+      const double u = uv[0] + std::clamp(s, 0.0, 1.0) * (uv[2] - uv[0]);
+      const double v = uv[1] + std::clamp(t, 0.0, 1.0) * (uv[7] - uv[1]);
+      const int tx = std::clamp(static_cast<int>(std::floor(u * iw)), tx0, tx1);
+      const int ty = std::clamp(static_cast<int>(std::floor(v * ih)), ty0, ty1);
+      const std::uint8_t *t4 = px + (static_cast<std::size_t>(ty) * iw + tx) * 4;
+      return CanvasColor{t4[0] / 255.0f, t4[1] / 255.0f, t4[2] / 255.0f, t4[3] / 255.0f * op};
+    });
+  };
   for (const CanvasPrim &p : prims) {
     bool ok = true;
     if (const auto *f = std::get_if<CanvasFill>(&p.what)) {
@@ -246,28 +277,20 @@ std::vector<std::uint8_t> rasterize_canvas(const std::vector<CanvasPrim> &prims,
       if (!images || !images(im->image, iw, ih, px) || !px || iw <= 0 || ih <= 0)
         continue;
       const CanvasImage q = canvas_image_placed(*im, iw, ih);
-      // Box px to the quad's parameters (s along its top edge, t down its left one).
-      const CanvasAffine to_px{q.quad[2] - q.quad[0],
-                               q.quad[3] - q.quad[1],
-                               q.quad[6] - q.quad[0],
-                               q.quad[7] - q.quad[1],
-                               q.quad[0],
-                               q.quad[1]};
-      CanvasAffine to_st;
-      if (!to_px.invert(to_st))
+      ok = picture(q.quad, q.uv, q.opacity, iw, ih, px);
+    } else if (const auto *sp = std::get_if<CanvasSprites>(&p.what)) {
+      int iw = 0, ih = 0;
+      const std::uint8_t *px = nullptr;
+      if (!images || !images(sp->image, iw, ih, px) || !px || iw <= 0 || ih <= 0)
         continue;
-      const std::vector<std::vector<float>> outline = {std::vector<float>(q.quad, q.quad + 8)};
-      const float op = q.opacity;
-      ok = r.fill(outline, CanvasRule::NonZero, [&](int x, int y) {
-        double s = 0, t = 0;
-        to_st.apply(x + 0.5, y + 0.5, s, t);
-        const double u = q.uv[0] + std::clamp(s, 0.0, 1.0) * (q.uv[2] - q.uv[0]);
-        const double v = q.uv[1] + std::clamp(t, 0.0, 1.0) * (q.uv[7] - q.uv[1]);
-        const int tx = std::clamp(static_cast<int>(std::floor(u * iw)), 0, iw - 1);
-        const int ty = std::clamp(static_cast<int>(std::floor(v * ih)), 0, ih - 1);
-        const std::uint8_t *t4 = px + (static_cast<std::size_t>(ty) * iw + tx) * 4;
-        return CanvasColor{t4[0] / 255.0f, t4[1] / 255.0f, t4[2] / 255.0f, t4[3] / 255.0f * op};
-      });
+      const std::size_t n = std::min(sp->quads.size() / 8, sp->frames.size());
+      for (std::size_t k = 0; k < n && ok; ++k) {
+        float uv[8];
+        if (!canvas_sprite_uv(*sp, k, iw, ih, uv))
+          continue;
+        ok = picture(&sp->quads[8 * k], uv, k < sp->alphas.size() ? sp->alphas[k] : 1.0f, iw, ih,
+                     px);
+      }
     }
     if (!ok) {
       if (warns)

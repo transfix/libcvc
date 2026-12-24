@@ -27,6 +27,9 @@
 
 namespace cvc {
 class app;
+namespace physics {
+struct body_state;
+} // namespace physics
 namespace ariadne {
 class world_worker;
 struct world_rules;
@@ -46,10 +49,13 @@ public:
   // The user PID (NAME their display name) walking in WORKER's holon under RULES, drawn in VIEW,
   // CAM following them. APP is the host's (the world's). Takes the camera over until destroyed.
   // Made and stepped under the world's lock; destroyed only just before WORKER (it leaves the
-  // holon's participant to go with the holon).
+  // holon's participant to go with the holon). START, when given, is where they stand (their feet:
+  // the hand-over back from a relay, ARIADNE_WORLDS.md section 18.11), else a spawn, or where a
+  // user made before left them.
   local_user(cvc::app &app, SceneRenderer &view, CameraController &cam,
              cvc::ariadne::world_worker &worker, const cvc::ariadne::world_rules &rules,
-             std::string pid = "you", std::string name = std::string());
+             std::string pid = "you", std::string name = std::string(),
+             const cvc::physics::body_state *start = nullptr);
   ~local_user();
   local_user(const local_user &) = delete;
   local_user &operator=(const local_user &) = delete;

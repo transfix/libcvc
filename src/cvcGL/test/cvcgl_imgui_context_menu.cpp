@@ -144,6 +144,41 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
     text = read_text;
     return cvc::gl::clipboard::ReadState::Done;
   }
+  // A browser page's own menu over a field (clipboard::Field), when `page` is set: the field the
+  // page was last told of (id 0: none), the field whose right press the page's editor took (the
+  // test says which), and what the browser's menu did to the editor, for the next poll.
+  bool page = false;
+  cvc::gl::clipboard::Field told;
+  unsigned took = 0;
+  bool changed = false;
+  cvc::gl::clipboard::Field change;
+  bool field_menu_is_browsers() override { return page || ImGuiBackend::field_menu_is_browsers(); }
+  void field_menu_arm(const cvc::gl::clipboard::Field *f) override {
+    if (!page)
+      return ImGuiBackend::field_menu_arm(f);
+    told = f ? *f : cvc::gl::clipboard::Field{};
+  }
+  bool field_menu_taken(unsigned id) override {
+    return page ? took == id : ImGuiBackend::field_menu_taken(id);
+  }
+  bool field_menu_poll(cvc::gl::clipboard::Field &out) override {
+    if (!page)
+      return ImGuiBackend::field_menu_poll(out);
+    if (!changed)
+      return false;
+    out = change;
+    changed = false;
+    return true;
+  }
+  // The browser's menu changed the editor over field ID: TEXT, selecting [a, b).
+  void editor_did(unsigned id, const std::string &text, int a, int b) {
+    change = cvc::gl::clipboard::Field{};
+    change.id = id;
+    change.text = text;
+    change.a = a;
+    change.b = b;
+    changed = true;
+  }
   ari::SavePathRequest save_req;
   ari::SavePathDone save_done;
   bool ask_save_path(const ari::SavePathRequest &req, ari::SavePathDone done) override {
@@ -542,6 +577,124 @@ int main() {
     s.key(ImGuiKey_Enter);
     s.frames(2);
     chk(s.val("src") == url, "and its answer, when it comes, pastes nothing: " + s.val("src"));
+  }
+
+  // ---- a field in a browser: a right-click of the mouse opens the browser's own menu, over the
+  //      page's editor, which holds the field's text and selection; what that menu does there
+  //      (Paste, Cut, Select all) the field takes, and Enter writes it to state. The page is told
+  //      of the field under the mouse; a right press it did not take opens our menu, as natively.
+  {
+    ari::Widget name = ari::input_text("Name", "name");
+    ari::Widget pw = ari::input_text("Secret", "secret");
+    pw.password = true;
+    ari::Widget caption = ari::text("a caption");
+    ari::Widget say = ari::message_input("##say", "draft");
+    say.multiline = true;
+    Session s(placed(ari::window("Form", {name, pw, caption, say}), 20, 20, 460, 300));
+    s.be.page = true;
+    s.set("name", "hello world");
+    s.set("secret", "hunter2");
+    s.frames(3);
+    const Rect nr = s.be.at["field:Name"];
+
+    s.move(nr.mid());
+    s.frame();
+    const cvc::gl::clipboard::Field t = s.be.told;
+    const unsigned id = t.id;
+    chk(id != 0 && t.text == "hello world" && t.a == 11 && t.b == 11 && !t.masked && !t.multiline,
+        "the page is told of the field under the mouse, the cursor after its text: '" + t.text +
+            "' [" + std::to_string(t.a) + ", " + std::to_string(t.b) + ")");
+    const ImVec2 view = ImGui::GetIO().DisplaySize;
+    chk(t.rect[0] <= nr.mid().x && nr.mid().x < t.rect[2] && t.rect[1] <= nr.mid().y &&
+            nr.mid().y < t.rect[3] && t.view[0] == view.x && t.view[1] == view.y,
+        "and where it is on the screen");
+    s.move(s.be.at["text:a caption"].mid());
+    s.frame();
+    chk(s.be.told.id == 0, "off it, of none");
+
+    // Being edited, "world" selected with Shift+Left: the selection [6, 11).
+    s.click(nr.mid());
+    s.key(ImGuiKey_End);
+    for (int i = 0; i < 5; ++i)
+      s.key(ImGuiKey_LeftArrow, /*shift=*/true);
+    s.frame();
+    chk(s.be.told.id == id && s.be.told.a == 6 && s.be.told.b == 11,
+        "the field's selection, as it is being edited: [" + std::to_string(s.be.told.a) + ", " +
+            std::to_string(s.be.told.b) + ")");
+
+    s.be.took = id; // the page put its editor under the press
+    s.menu_on("field:Name");
+    chk(!s.has_item("Paste") && !s.has_item("Cut"),
+        "a right press the page's editor took opens no menu of ours");
+
+    // Paste over "world" in the browser's menu: the editor's text, the cursor after the paste.
+    s.be.editor_did(id, "hello there", 11, 11);
+    s.frames(3);
+    s.key(ImGuiKey_Enter);
+    s.frames(2);
+    chk(s.val("name") == "hello there", "its Paste goes into the field: " + s.val("name"));
+
+    // Cut, " there" selected: the editor without it, the cursor where it was.
+    s.menu_on("field:Name");
+    s.be.editor_did(id, "hello", 5, 5);
+    s.frames(3);
+    ImGui::GetIO().AddInputCharacter('!');
+    s.frame();
+    s.key(ImGuiKey_Enter);
+    s.frames(2);
+    chk(s.val("name") == "hello!", "its Cut, and the cursor where the cut was: " + s.val("name"));
+
+    // Select all: the field selects all of it, which the next character replaces.
+    s.menu_on("field:Name");
+    s.be.editor_did(id, "hello!", 0, 6);
+    s.frames(3);
+    ImGui::GetIO().AddInputCharacter('x');
+    s.frame();
+    s.key(ImGuiKey_Enter);
+    s.frames(2);
+    chk(s.val("name") == "x", "its Select all selects the whole field: " + s.val("name"));
+
+    // A press the page did not take (no editor was put there): our menu, as natively.
+    s.be.took = 0;
+    s.menu_on("field:Name");
+    chk(s.has_item("Paste"), "a right press the page did not take opens our menu");
+    s.key(ImGuiKey_Escape);
+    s.frames(2);
+
+    // A one-line field drops a line break the editor holds.
+    s.be.editor_did(id, "a\nb", 3, 3);
+    s.frames(3);
+    s.key(ImGuiKey_Enter);
+    s.frames(2);
+    chk(s.val("name") == "ab", "a one-line field drops line breaks: " + s.val("name"));
+
+    // A password's field is told as one (the editor is a password input), and a multi-line message
+    // field as one that keeps its line breaks.
+    s.move(s.be.at["field:Secret"].mid());
+    s.frame();
+    chk(s.be.told.id != 0 && s.be.told.masked && s.be.told.text == "hunter2",
+        "a password field is told as a password's");
+    s.move(s.be.at["message:##say"].mid());
+    s.frame();
+    const unsigned say_id = s.be.told.id;
+    chk(say_id != 0 && s.be.told.multiline, "a multi-line message field as one with lines");
+    s.be.took = say_id;
+    s.menu_on("message:##say");
+    s.be.editor_did(say_id, "one\ntwo", 7, 7);
+    s.frames(3);
+    s.click(s.be.at["text:a caption"].mid()); // focus leaves: the draft is committed
+    s.frames(2);
+    chk(s.val("draft") == "one\ntwo", "and its paste keeps them: " + s.val("draft"));
+
+    // A finger: the page is told of no field (a long press opens our menu).
+    ImGuiIO &io = ImGui::GetIO();
+    s.move(nr.mid());
+    chk(s.be.told.id == id, "the mouse over the field again: told of it");
+    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+    s.move(ImVec2(nr.mid().x + 4.0f, nr.mid().y));
+    chk(s.be.told.id == 0, "under a finger, the page is told of no field");
+    io.AddMouseSourceEvent(ImGuiMouseSource_Mouse);
+    s.move(nr.mid());
   }
 
   std::printf("%s (%d failure%s)\n", failures ? "FAILED" : "passed", failures,

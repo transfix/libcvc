@@ -2994,10 +2994,10 @@ TEST_P(AssignFormsTest, AnOuterNameMustBeBoundAndNotABuiltin) {
 }
 
 TEST_P(AssignFormsTest, AStatePathIsWrittenTypedAndReadTyped) {
-  EXPECT_EQ(text_of("(<- \"t.i\" 5)"), "5");
+  EXPECT_EQ(text_of("(<- @t.i 5)"), "5");
   EXPECT_EQ(root()("t.i").value(), "5");
   EXPECT_EQ(root()("t.i").valueTypeName(), "int");
-  EXPECT_EQ(text_of("(begin (<- \"t.d\" 2.5) (<- \"t.b\" true) (<- \"t.s\" \"hi\") "
+  EXPECT_EQ(text_of("(begin (<- @t.d 2.5) (<- @t.b true) (<- @t.s \"hi\") "
                     "(list (ref \"t.i\") (ref \"t.d\") (ref \"t.b\") (ref \"t.s\")))"),
             "(5 2.5 #t \"hi\")");
   EXPECT_EQ(root()("t.d").valueTypeName(), "double");
@@ -3023,36 +3023,36 @@ TEST_P(AssignFormsTest, AWriteKeepsTheNodesTypeWhenTheValueFitsIt) {
   root()("t.b").value(true);
   root()("t.u").value(5u);
   call("state-set-typed", {std::string("t.c"), std::string("x"), std::string("char")});
-  const value_t d = run("(begin (<- \"t.d\" 2) (ref \"t.d\"))");
+  const value_t d = run("(begin (<- @t.d 2) (ref \"t.d\"))");
   ASSERT_TRUE(std::holds_alternative<double>(d.v)) << "an int fits a double: " << to_string(d);
   EXPECT_EQ(std::get<double>(d.v), 2.0);
   EXPECT_EQ(root()("t.d").valueTypeName(), "double");
-  EXPECT_EQ(text_of("(begin (<- \"t.b\" #f) (ref \"t.b\"))"), "#f") << "nil is false in a bool";
+  EXPECT_EQ(text_of("(begin (<- @t.b #f) (ref \"t.b\"))"), "#f") << "nil is false in a bool";
   EXPECT_EQ(root()("t.b").valueTypeName(), "bool");
   EXPECT_EQ(root()("t.b").value(), "0");
-  EXPECT_EQ(text_of("(begin (<- \"t.u\" 9) (ref \"t.u\"))"), "9");
+  EXPECT_EQ(text_of("(begin (<- @t.u 9) (ref \"t.u\"))"), "9");
   EXPECT_EQ(root()("t.u").valueTypeName(), "unsigned int");
-  EXPECT_EQ(text_of("(begin (<- \"t.c\" \"y\") (ref \"t.c\"))"), "\"y\"");
+  EXPECT_EQ(text_of("(begin (<- @t.c \"y\") (ref \"t.c\"))"), "\"y\"");
   EXPECT_EQ(root()("t.c").valueTypeName(), "char");
   // A value that doesn't fit takes its own type.
-  EXPECT_EQ(text_of("(begin (<- \"t.u\" -1) (ref \"t.u\"))"), "-1");
+  EXPECT_EQ(text_of("(begin (<- @t.u -1) (ref \"t.u\"))"), "-1");
   EXPECT_EQ(root()("t.u").valueTypeName(), "int");
-  EXPECT_EQ(text_of("(begin (<- \"t.d\" \"text\") (ref \"t.d\"))"), "\"text\"");
+  EXPECT_EQ(text_of("(begin (<- @t.d \"text\") (ref \"t.d\"))"), "\"text\"");
   EXPECT_EQ(root()("t.d").valueTypeName(), "std::string");
 }
 
 TEST_P(AssignFormsTest, AListOrDictIsNotAStateValue) {
-  EXPECT_ERROR("(<- \"t.l\" (list 1 2))", "TypeError", "state-set-tree");
-  EXPECT_ERROR("(<- \"t.l\" (dict))", "TypeError", "state-data-set");
+  EXPECT_ERROR("(<- @t.l (list 1 2))", "TypeError", "state-set-tree");
+  EXPECT_ERROR("(<- @t.l (dict))", "TypeError", "state-data-set");
   EXPECT_FALSE(root().findThroughLinksShared("t.l")) << "nothing written";
   // A DSL try catches it.
-  EXPECT_EQ(text_of("(try (<- \"t.l\" (list 1)) (catch (TypeError e) \"caught\"))"), "\"caught\"");
+  EXPECT_EQ(text_of("(try (<- @t.l (list 1)) (catch (TypeError e) \"caught\"))"), "\"caught\"");
 }
 
 TEST_P(AssignFormsTest, AReadOnlyNodeIsAPermissionError) {
   root()("t.ro").value(1);
   root()("t.ro").readOnly(true);
-  EXPECT_ERROR("(<- \"t.ro\" 2)", "PermissionError", "state-put");
+  EXPECT_ERROR("(<- @t.ro 2)", "PermissionError", "state-put");
   EXPECT_EQ(root()("t.ro").value(), "1");
 }
 
@@ -3077,7 +3077,7 @@ TEST_P(AssignFormsTest, APlaceThatWouldChangeACopyOrTheProgramIsRefused) {
 TEST_P(AssignFormsTest, AFormNeedsWhatItCallsBound) {
   // An environment without the intrinsics: <- to state and ref have no state-put or state-ref.
   env = builtins::make_default_environment();
-  EXPECT_ERROR("(<- \"t.a\" 1)", "NameError", "calls state-put, which isn't bound here");
+  EXPECT_ERROR("(<- @t.a 1)", "NameError", "calls state-put, which isn't bound here");
   EXPECT_ERROR("(ref \"t.a\")", "NameError", "calls state-ref, which isn't bound here");
   EXPECT_EQ(text_of("(begin (<- x 1) x)"), "1") << "a name needs nothing";
 }
@@ -3085,15 +3085,64 @@ TEST_P(AssignFormsTest, AFormNeedsWhatItCallsBound) {
 // `@path` reads as (ref "path") (STATE_EXEC_GRAMMAR.md, "State references"), so it reads typed
 // and is a place `<-` writes, in both evaluators.
 TEST_P(AssignFormsTest, AnAtPathIsARef) {
-  EXPECT_EQ(text_of("(begin (<- \"t.i\" 5) (+ @t.i 1))"), "6");
+  EXPECT_EQ(text_of("(begin (<- @t.i 5) (+ @t.i 1))"), "6");
   EXPECT_EQ(text_of("(begin (<- @t.i 7) @t.i)"), "7");
   EXPECT_EQ(root()("t.i").valueTypeName(), "int");
   EXPECT_EQ(text_of("@\"t.i\""), "7");
-  EXPECT_EQ(text_of("(begin (<- \"t.row.3\" \"x\") (<- i 3) "
+  EXPECT_EQ(text_of("(begin (<- @t.row.3 \"x\") (<- i 3) "
                     "(= @(string.join (list \"t.row.\" (str i)) \"\") \"x\"))"),
             "#t");
-  EXPECT_EQ(text_of("(begin (<- \"t.p\" \"t.i\") @@t.p)"), "7") << "t.p holds the path";
+  EXPECT_EQ(text_of("(begin (<- @t.p \"t.i\") @@t.p)"), "7") << "t.p holds the path";
   EXPECT_EQ(text_of("@t.nothing"), "nil");
+}
+
+// The clew sugar (Joe, 2026-12-20; docs/STATE_EXEC_GRAMMAR.md, "Indexing and groups"): x[i] is
+// (at x i), a place as nth and get-attr are; @a.{i} joins its segments; a string is no longer a
+// place, and its error says what to write instead.
+TEST_P(AssignFormsTest, AnIndexIsAPlace) {
+  EXPECT_EQ(text_of("(begin (<- l (list 1 2 3)) (<- l[1] 9) l)"), "(1 9 3)");
+  EXPECT_EQ(text_of("(begin (<- d (dict)) (<- d[\"k\"] 4) d[\"k\"])"), "4");
+  EXPECT_EQ(text_of("(begin (<- m (list (list 1 2) (list 3 4))) (<- m[1, 0] 0xFF) m)"),
+            "((1 2) (255 4))");
+  EXPECT_EQ(text_of("(begin (<- m (list (dict))) (<- m[0][\"w\"] 640) m[0, \"w\"])"), "640");
+  EXPECT_EQ(text_of("(begin (<- l (list 0)) (<- l[0] 8))"), "8") << "<- returns the value";
+  EXPECT_EQ(text_of("(begin (<- l (list 5 6)) (<- i 0) l[+ i 1])"), "6");
+  EXPECT_EQ(text_of("(begin (<- l (list 1 2)) (<- (at l 0) 7) (at l 0))"), "7");
+  EXPECT_ERROR("(<- @t.l[0] 1)", "TypeError", "would change a copy");
+  EXPECT_ERROR("(<- '(1 2)[0] 1)", "TypeError", "would change the program");
+  EXPECT_ERROR("(begin (<- l (list 1)) l[1])", "IndexError", "index 1 is out of range");
+  EXPECT_ERROR("(begin (<- l (list 1)) l[-1])", "IndexError", "index -1 is out of range");
+  EXPECT_ERROR("(begin (<- d (dict)) d[\"k\"])", "KeyError", "key 'k' not found");
+  EXPECT_ERROR("(begin (<- l (list 1)) l[\"k\"])", "TypeError", "at");
+  EXPECT_ERROR("(begin (<- n 5) n[0])", "TypeError", "can't index int");
+  EXPECT_ERROR("(begin (<- n 5) (<- n[0] 1))", "TypeError", "can't index int");
+  EXPECT_ERROR("(<- (at l) 1)", "TypeError", "at takes what it indexes and an index");
+}
+
+TEST_P(AssignFormsTest, APathSegmentInBracesIsAValue) {
+  EXPECT_EQ(text_of("(begin (<- i 3) (<- @t.row.{i} 7) (ref \"t.row.3\"))"), "7");
+  EXPECT_EQ(text_of("(begin (<- i 2) @t.row.{+ i 1})"), "7");
+  EXPECT_EQ(root()("t.row.3").valueTypeName(), "int");
+  EXPECT_EQ(text_of("(begin (<- @cur.k \"row\") @t.{@cur.k}.3)"), "7");
+  EXPECT_EQ(text_of("(begin (<- p \"t.row.3\") @{p})"), "7");
+}
+
+TEST_P(AssignFormsTest, AStringIsNotAPlace) {
+  EXPECT_ERROR("(<- \"ui.page\" 2)", "TypeError", "write @ui.page <- value");
+  EXPECT_ERROR("(<- \"ui.page\" 2)", "TypeError", "(<- (ref \"ui.page\") value)");
+  EXPECT_ERROR("(<- \"a b\" 2)", "TypeError", "write @\"a b\" <- value");
+  EXPECT_FALSE(root().findThroughLinksShared("ui.page")) << "nothing written";
+}
+
+TEST_P(AssignFormsTest, TheCSpellingsAreTheSameFunctionsAndForms) {
+  EXPECT_EQ(text_of("(list (<< 1 4) (>> 256 4) (& 12 10) (| 12 10) (^ 12 10) (~ 0))"),
+            "(16 16 8 14 6 -1)");
+  EXPECT_EQ(text_of("(list (== 1 1) (== 1 2) ~0 ~(| 1 2))"), "(#t #f -1 -4)");
+  // && and || are and and or: they stop at the first value that decides them.
+  EXPECT_EQ(text_of("(&& nil (car nil))"), "#f");
+  EXPECT_EQ(text_of("(|| 1 (car nil))"), "1");
+  EXPECT_EQ(text_of("(&& 1 2)"), "2");
+  EXPECT_EQ(text_of("(|| nil 0)"), "0");
 }
 
 TEST_P(AssignFormsTest, TheIntrinsicsAreCallableByName) {
@@ -3126,7 +3175,7 @@ TEST(AssignFormsSteps, EachFormTakesTheStepsOfTheCallItStandsFor) {
   EXPECT_EQ(steps("(<- x (+ 1 2))"), steps("(set x (+ 1 2))"));
   EXPECT_EQ(steps("(begin (<- x 0) (defun f () (<<- x 1)) (f))"),
             steps("(begin (<- x 0) (defun f () (set x 1)) (f))"));
-  EXPECT_EQ(steps("(<- \"t.a\" (+ 1 2))"), steps("(state-put \"t.a\" (+ 1 2))"));
+  EXPECT_EQ(steps("(<- @t.a (+ 1 2))"), steps("(state-put \"t.a\" (+ 1 2))"));
   EXPECT_EQ(steps("(ref \"t.a\")"), steps("(state-ref \"t.a\")"));
   // More segments, more arguments: (ref "t" "a") steps as a two-argument call does.
   EXPECT_EQ(steps("(ref \"t\" \"a\")"), steps("(list \"t\" \"a\")"));

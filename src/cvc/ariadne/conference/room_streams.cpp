@@ -1319,7 +1319,7 @@ using client_ptr = std::shared_ptr<room_stream_client>;
 
 [[noreturn]] void raise(const std::string &verb, const std::string &code,
                         const std::string &reason) {
-  throw se::dsl_error("RuntimeError", verb + ": " + code + ": " + reason, verb,
+  throw se::dsl_error("RuntimeError", verb + ": " + code + ": " + reason, "builtin",
                       {{"code", se::value_t(code)}, {"reason", se::value_t(reason)}});
 }
 
