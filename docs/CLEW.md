@@ -17,7 +17,7 @@ coverage exactly as its classic spelling does.
 defun total (rows)
   sum <- 0
   for r rows
-    sum <- + sum (get-attr r "n")
+    sum <- sum + (get-attr r "n")
   sum
 ```
 
@@ -27,17 +27,19 @@ defun total (rows)
 > this guide is paired with the `lisp` block before it, and `state_exec_corpus_test` checks that
 > the two read as the same forms. A block marked `clew printed` is also exactly what the printer
 > writes for its `lisp` block. `@path` (T1-6), and indexing, groups, `@a.{i}` segments and
-> `0x`/`0o`/`0b` numbers (S1), are in the classic reader, so clew has them too. The exact rules, errors and positions are
+> `0x`/`0o`/`0b` numbers (S1), are in the classic reader, so clew has them too. Operators are
+> infix on a clew line and in `[ ]` and `{ }` (S2, rule 7). The exact rules, errors and positions are
 > in [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew). The design and its evidence are in the
 > state-exec-lang workstream's `SCOPING.md` §2.2.
 
 Contents:
 
 - [Which text is clew](#which-text-is-clew)
-- [The six rules](#the-six-rules)
+- [The seven rules](#the-seven-rules)
 - [Errors](#errors)
 - [State and places](#state-and-places)
 - [Indexing, groups, numbers and bits](#indexing-groups-numbers-and-bits)
+- [Operators](#operators)
 - [Scope: `<-` and `<<-`](#scope---and--)
 - [Surprises](#surprises)
 - [Converting a file](#converting-a-file)
@@ -112,7 +114,7 @@ rule on `@` holds after the tag too: `!clew '@ui.flag'`, quoted, or `!clew ref "
 `ari fmt --to clew doc.ari` converts a document's program blocks to clew, and `--to sexp` converts
 them back ([Converting a file](#converting-a-file)).
 
-## The six rules
+## The seven rules
 
 1. **Inside parentheses, nothing changes.** Newlines and indentation mean nothing there. Quotes,
    strings, raw strings, bytes and comments are as in the classic text
@@ -126,12 +128,17 @@ them back ([Converting a file](#converting-a-file)).
 4. **A block** is the lines under a line, indented deeper, all at one column. Blank lines and
    comment lines don't count. A tab in indentation is an error, and so is a line that dedents to
    a column no open block uses. Top-level lines may start at any column.
-5. **Assignment is the one infix.** When a line's second item is `<-` or `<<-`, the line is
+5. **Assignment.** When a line's second item is `<-` or `<<-`, the line is
    `(<- first REST)` or `(<<- first REST)`, where `REST` is the rest of the line and its block,
    read as a line of its own. Inside parentheses there is no infix: `(x <- y)` is a list of three
    symbols.
 6. **`\` groups.** A line holding only `\` is a list of its block's lines, with no head. It is
    for a list of lists written one per line, such as a long `let` binding list.
+7. **Operators are infix.** C's operators between values make calls, with Rust's precedence: a
+   line whose second item is an operator is one expression, `a + b * c`, and an operator further
+   on makes the rest of the line the head's only argument, `print x + 1`. A line that starts with
+   an operator is a prefix call, as before: `+ n 1`. Inside parentheses every call is prefix:
+   `(+ a b)`. [Operators](#operators) has the table.
 
 Rule 3, a call with a block. Each line under `defun` is one element, and a line with more than
 one item is a call:
@@ -145,7 +152,7 @@ one item is a call:
 ```clew printed
 defun clamp (n)
   print "clamping" n
-  if (> n 10) 10 n
+  if {n > 10} 10 n
 ```
 
 Rule 5 takes the rest of the line as the value, so a value can be a call without parentheses,
@@ -194,6 +201,11 @@ The reader stops at the first error and reports its line and column:
 | a `)` outside parentheses | `f x)` |
 | `\` with other items on its line | `let \` |
 | `<-` or `<<-` with no value | `x <-` with no block under it |
+| an operator with no value on a side | `x <- a +` |
+| two values with no operator between, in an infix expression | `f a b + c`, `reduce + 0 xs` |
+| a chained comparison | `a < b < c` |
+| `=` after a line's head | `x = 1`: `<-` assigns, `==` compares |
+| a block under an infix line | `a + b` with lines under it |
 
 The text inside an item has the classic errors: an unclosed `(` or string, for instance. In an
 `.ari` document, the error is reported at its line and column in the file.
@@ -245,8 +257,8 @@ rules.
 ```
 
 ```clew printed
-@app.count <- + @app.count 1
-if (> @app.count 10)
+@app.count <- @app.count + 1
+if @app.count > 10
   print "busy"
 ```
 
@@ -301,12 +313,69 @@ mask <- ~(<< 1 0o4)
   decimal, so converting a file turns `0xFF` into `255`.
 - C's operators are names: `<<`, `>>`, `&`, `|`, `^` and `~` for `shift-left`, `shift-right`,
   `bit-and`, `bit-or`, `bit-xor` and `bit-not`; `==` for `=`; `&&` and `||` for `and` and `or`.
-  As calls they are prefix, like every call: `<< x 4`, `(| a b)`. `~x` is `(~ x)`. Infix
-  (`x << 4 | m`, with Rust's precedence) is the next step.
+  In parentheses they are prefix calls, like every call: `(<< x 4)`, `(| a b)`. On a line and in
+  `[ ]` and `{ }` they are infix ([Operators](#operators)). `~x` is `(~ x)`.
 - A comment inside `[ ]` or `{ }` is read, but converting the file refuses it: move it out.
 
 The grammar's [Indexing and groups](STATE_EXEC_GRAMMAR.md#indexing-and-groups) section has the
 exact rules.
+
+## Operators
+
+Joe asked for these on 2026-12-20: C's operators infix, with Rust's precedence, and the prefix
+call kept in parentheses "as a fallback and to keep consistency with the sexp dialect".
+
+```lisp
+(<- area (* w h))
+(if (== (& n 1) 1)
+  (print "odd"))
+(<- mask (| (<< 1 bit) (& flags 0xFF)))
+(print (+ a 1) (+ b 1))
+(<- (at row (+ i 1)) (- (at row i) 1))
+(<- ok (&& (< 0 i) (<= i n)))
+(* (+ a b) c)
+```
+
+```clew printed
+area <- w * h
+if n & 1 == 1
+  print "odd"
+mask <- 1 << bit | flags & 255
+print {a + 1} {b + 1}
+row[i + 1] <- row[i] - 1
+ok <- 0 < i && i <= n
+{a + b} * c
+```
+
+| Operators, tightest first | |
+|---|---|
+| `- x`, `~x` (before a value) | negate, invert the bits |
+| `*` `/` `%` | multiply, divide, remainder |
+| `+` `-` | add, subtract |
+| `<<` `>>` | shift |
+| `&` | bit-and |
+| `^` | bit-xor |
+| `\|` | bit-or |
+| `<` `<=` `>` `>=` `==` `!=` | compare; they don't chain |
+| `&&` | `and`, stopping early |
+| `\|\|` | `or`, stopping early |
+
+- Each binary operator is left-associative: `a - b - c` is `(a - b) - c`. `&`, `^` and `|` bind
+  tighter than the comparisons, as in Rust and Python, so `n & 1 == 1` tests the low bit.
+- **Where.** A line whose second item is an operator is one expression, and so is the value
+  after `<-`. An operator further on makes the rest of the line the head's only argument:
+  `print x + 1`, `if n & 1 == 1`, `return x * 2`. The same goes for each part of `[ ]` and the
+  inside of `{ }`, in either dialect.
+- **More than one argument.** After a head, an infix expression is the only argument. Group the
+  others: `print {a + 1} {b + 1}`. `{ }` also groups inside an expression: `{a + b} * c`.
+- **Parentheses stay prefix.** `(+ a b)` is a call as ever, and so is a line that starts with an
+  operator: `+ n 1`. To pass an operator as a value, write the call in parentheses:
+  `(reduce + 0 xs)`.
+- **Over several lines.** An infix line has no block; inside `{ }` newlines are spaces.
+- The printer writes a binary operator's call on two values infix wherever these rules read it
+  back, and prefix inside parentheses.
+
+The grammar's [Infix](STATE_EXEC_GRAMMAR.md#infix) section has the exact rules and errors.
 
 ## Scope: `<-` and `<<-`
 
@@ -322,14 +391,15 @@ global of the same name keeps its value. To change a variable of an enclosing sc
 ```clew printed
 calls <- 0
 defun bump ()
-  calls <<- + calls 1
+  calls <<- calls + 1
 ```
 
 `<<-` assigns in the nearest scope around the current one that binds the name. When no scope
 does, it is a `NameError`. At the top level of a program, a global is not around the current
 scope, so use `<-` there.
 
-`<<-` is infix as `<-` is (rule 5): `calls <<- + calls 1` reads as `(<<- calls (+ calls 1))`.
+`<<-` is infix as `<-` is (rule 5): `calls <<- calls + 1` reads as `(<<- calls (+ calls 1))`,
+and so does `calls <<- + calls 1`.
 
 `for` binds its variable in the scope it runs in, so the variable is still bound after the loop,
 holding the last element.
@@ -345,6 +415,9 @@ holding the last element.
   `@n <- 10`, `(ref "n")` is `10`.
 - A quoted list is the program's own data, so `(nth '(1 2) 0) <- 9` is refused. Build the value
   with `list` or `dict`.
+- Right after a head, `-` subtracts: `print - x` is `(- print x)`. Write `print (- x)` or
+  `print {- x}`. And `-1` is a number, so `x -1` is the call `(x -1)`; `x - 1` subtracts.
+- An operator as a value needs parentheses: `reduce + 0 xs` is an error, `(reduce + 0 xs)` isn't.
 
 ## Converting a file
 
@@ -443,7 +516,7 @@ defun average (xs)
   total <- collections.reduce (lambda (a b) (+ a b)) xs 0
   if (= (length xs) 0)
     0
-    / total (length xs)
+    total / (length xs)
 ```
 
 The `if` is a block because its else branch is a call. `collections.reduce` isn't a body form, so

@@ -202,8 +202,6 @@ private:
     // the part being read (from part_begin). A brace: its items. A path: its segments.
     std::vector<value_t> elements;
     std::uint32_t part_begin = 0;
-    // Coverage only: where the part being read starts (its first item).
-    std::uint32_t part_line = 0, part_column = 0, part_offset = 0;
   };
 
   std::string_view _input;
@@ -224,6 +222,9 @@ private:
   // Coverage only: where the datum read last starts (its `(`, prefix or first character), for
   // the (at ...) that a `[` after it makes and a part it starts.
   list_span _datum_at;
+  // Coverage only: where each item of the parts being read starts and ends, innermost last, for
+  // the calls a part's items make.
+  std::vector<list_span> _part_at;
   // Trivia only (parse_options::trivia): what was skipped inside a list that is still open (its
   // index in the trivia and the depth of that list's frame), placed when the list closes; how
   // many top-level data read() has returned; and whether a clew_reader owns this parser, which
@@ -262,7 +263,8 @@ private:
   // The `}` of a path's segment closed: another segment after a `.` (false: its `{` opened), or
   // the path is (ref seg ...) in `datum` (true).
   template <bool Coverage> bool continue_path(value_t &datum);
-  // End the part being read in the [ ] or { } on top: one item is that item, several a call.
+  // End the part being read in the [ ] or { } on top: one item is that item; several are a call,
+  // or, with operators among them, what they read as infix (rule 7).
   template <bool Coverage> void end_part(const char *what);
   // `[` right after `base`: open an index frame on it.
   template <bool Coverage> void open_index(value_t base);
@@ -294,7 +296,9 @@ public:
   /// parser::read() does.
   /// @throws parse_error on syntax errors: the classic ones, a tab in indentation, a dedent to a
   /// column that no open block uses, a `)` outside parentheses, `\` with other items on its line,
-  /// `<-` with no value, and lines nested past parse_options::max_depth.
+  /// `<-` with no value, an infix expression that doesn't read (an operator with no value on a
+  /// side, two values with none between, a chained comparison, `=` after a line's head, a block
+  /// under a line that is one), and lines nested past parse_options::max_depth.
   parser::read_status read(value_t &out, std::size_t &budget);
 
   /// With parse_options::coverage set: where each list read so far starts, the parenthesized ones
@@ -338,6 +342,9 @@ private:
 
   std::optional<value_t> start_line();
   std::optional<value_t> close_line();
+  // Rule 7: the line's operators read infix, its items (or a `<-` line's R) rewritten to the
+  // calls they make.
+  void infix_line(line &l);
   value_t line_value(line &l);
   // Place what the parser skipped between items: by the lines open around it.
   void place_skipped_trivia();
