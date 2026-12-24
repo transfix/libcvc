@@ -462,7 +462,10 @@ struct SandboxPrograms::Impl {
     opts.owner = owner;
     opts.owner_root = root;
     opts.root_path = ctx->ictx.root_path;
-    opts.account = ctx->account;
+    // init: runs to its own caps, as the shell's run_init does at a load: it draws on no frame
+    // budget, so a document's setup is not held across frames here when it is not in the shell.
+    if (!init)
+      opts.account = ctx->account;
     opts.max_steps = init ? kSandboxInitMaxSteps
                           : static_cast<std::uint64_t>(
                                 std::max<std::int64_t>(0, integer(field(msg, "max_steps"))));

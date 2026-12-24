@@ -50,8 +50,10 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--appearance",
                                        "--settle",
                                        "--click",
+                                       "--input",
                                        "--timeout",
                                        "--action-time",
+                                       "--max-steps",
                                        "--log",
                                        "--coverage",
                                        "--oidc-issuer",
@@ -148,6 +150,12 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.clicks.push_back(value);
+  } else if (a == "--input") {
+    if (value.empty()) {
+      o.error = "--input needs a script file, or - for stdin";
+      return false;
+    }
+    o.input = value;
   } else if (a == "--settle") {
     char *end = nullptr;
     const double t = std::strtod(value.c_str(), &end);
@@ -180,6 +188,14 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.action_time = t;
+  } else if (a == "--max-steps") {
+    std::int64_t n = 0;
+    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+    if (value.empty() || ec != std::errc() || end != value.data() + value.size() || n < 0) {
+      o.error = "--max-steps needs a whole number of steps, 0 or more, not '" + value + "'";
+      return false;
+    }
+    o.max_steps = n;
   } else if (a == "--prefix") {
     o.prefix = value;
   } else if (a == "--component-path") {
@@ -410,6 +426,8 @@ std::string host_flags_help() {
          "  --timeout S            test: fail a document still running after S seconds\n"
          "  --action-time S        test: how long one program may run (default: the --timeout;\n"
          "                         0.1 is a running app's, 0 no limit)\n"
+         "  --max-steps N          test: how many steps one program may take (default 5000,\n"
+         "                         a running app's; 0 no cap; a test's max_steps: wins)\n"
          "  --coverage DIR         write the run's document coverage (ari-coverage/1 shards)\n"
          "                         into DIR, as CVC_ARI_COVERAGE=DIR does\n"
          "  --ansi                 snapshot: keep colour escapes\n"
@@ -425,6 +443,8 @@ std::string host_flags_help() {
          "  --click TEXT           ari snapshot: after the frames, click where TEXT is drawn,\n"
          "                         as the mouse does, and wait for what it starts (repeatable,\n"
          "                         in order); a TEXT never drawn fails the snapshot\n"
+         "  --input FILE           ari snapshot: then play the scripted input in FILE (keys,\n"
+         "                         text, clicks, waits; - for stdin); a failed step fails it\n"
          "  --graphics MODE        images in a terminal: auto, kitty, sixel, iterm, color or mono\n"
          "  --image NAME=FILE      publish FILE's picture as NAME, for image: widgets\n"
          "  --set KEY=VALUE        set the state key KEY (under the document's root) before the\n"

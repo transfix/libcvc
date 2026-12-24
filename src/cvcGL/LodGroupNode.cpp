@@ -26,10 +26,6 @@
 namespace cvc {
 namespace gl {
 
-namespace {
-const std::vector<std::shared_ptr<GraphicsNode>> kNone;
-}
-
 LodGroupNode::LodGroupNode(cvc::app &ctx, const std::string &statePath, const std::string &name)
     : GraphicsNode(ctx, statePath, name) {}
 
@@ -78,7 +74,7 @@ void LodGroupNode::addToRung(int k, std::shared_ptr<GraphicsNode> child) {
 }
 
 const std::vector<std::shared_ptr<GraphicsNode>> &LodGroupNode::rungNodes(int k) const {
-  return k >= 0 && k < rungCount() ? m_nodes[k] : kNone;
+  return k >= 0 && k < rungCount() ? m_nodes[k] : m_noNodes;
 }
 
 void LodGroupNode::setBounds(const cvc::bounding_box &b) {

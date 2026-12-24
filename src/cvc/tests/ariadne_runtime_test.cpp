@@ -44,6 +44,7 @@
 #include <cvc/core/scene_clocks.h>  // SH3: a mounted scene's own clock
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
 #include <cvc/core/sim_tick.h>      // OW7g: kSimTickQuanta, a tick's quanta
+#include <cvc/core/text.h>          // CV9 a terminal's cells, by grapheme cluster
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
 #include <cvc/image/image_encode.h> // ... written as PNG files
@@ -3688,9 +3689,9 @@ meta: { name: Counter, min_libcvc: "0.0.0" }
 dsl: clew
 functions: |
   defun bump (n)
-    "count" <- + n 1
+    @count <- + n 1
 init: |
-  "count" <- 0
+  @count <- 0
 root:
   - button: Add
     on: !clew bump @count
@@ -4392,7 +4393,7 @@ TEST(AriadneReactive, ARefReadsTypedAndItsPathIsWatched) {
   Runtime rt(app, "ui.demo");
   MockBackend mb;
   rt.set_backend(&mb);
-  ASSERT_TRUE(run_init(app, "ui.demo", "(<- \"n\" 10)", nullptr));
+  ASSERT_TRUE(run_init(app, "ui.demo", "(<- @n 10)", nullptr));
   EXPECT_EQ(cvc::state::instance(app)("ui.demo.n").valueTypeName(), "int");
   Widget w = text("shown");
   w.visible_when = "(> (ref \"n\") 5)";
@@ -4417,7 +4418,7 @@ TEST(AriadneReactive, APredicateAssignsANameButNeverState) {
   Widget local = text("local");
   local.visible_when = "(begin (<- k 7) (> k 5))";
   Widget write = text("write");
-  write.visible_when = "(<- \"x\" 1)";
+  write.visible_when = "(<- @x 1)";
   Widget outer = text("outer");
   outer.visible_when = "(begin (<<- k 1) t)";
   rt.set_root(group({local, write, outer}));
@@ -14647,6 +14648,81 @@ TEST(AriadneRichTextLayout, APictureIsOnePieceAndTheStylesParse) {
   EXPECT_EQ(parse_text_style("Code, BOLD"), text_style::code | text_style::bold);
   EXPECT_EQ(parse_text_style("plain"), 0u);
   EXPECT_EQ(parse_text_style("sparkly bold"), text_style::bold); // an unknown word is skipped
+}
+
+// ---- CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): by grapheme cluster, whatever the bytes ----
+
+namespace {
+// A terminal's measure: cells by cluster, as the FTXUI backend's.
+float term_cells(const std::string &t, unsigned) {
+  int n = 0;
+  for (std::size_t a = 0; a < t.size();) {
+    const std::size_t b = cvc::text::next_grapheme(t, a);
+    n += cvc::text::grapheme_width(t.substr(a, b - a));
+    a = b;
+  }
+  return static_cast<float>(n);
+}
+const std::string kFamily = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D"
+                            "\xF0\x9F\x91\xA7"; // man ZWJ woman ZWJ girl: one emoji
+const std::string kAcute = "\xCC\x81";          // U+0301
+} // namespace
+
+TEST(AriadneRichTextLayout, AClusterIsMeasuredAndCutWhole) {
+  // Three families, no space between: each two cells, so a line three cells wide holds one.
+  const RichLayout l =
+      layout_rich_text({rich_run(kFamily + kFamily + kFamily)}, 3.0f, 0, term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{kFamily, kFamily, kFamily}));
+  EXPECT_FLOAT_EQ(l.width, 2.0f);
+  // An accented e is one cell, its accent never on a line without it.
+  const std::string e = "e" + kAcute;
+  const RichLayout acc = layout_rich_text({rich_run(e + e + e)}, 2.0f, 0, term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(acc), (std::vector<std::string>{e + e, e}));
+  // max_lines' ellipsis takes whole clusters off too.
+  const RichLayout cut = layout_rich_text({rich_run(kFamily + kFamily + " more")}, 4.0f, 1,
+                                          term_cells, rich_picture, "~");
+  EXPECT_EQ(rich_lines(cut), (std::vector<std::string>{kFamily + "|~"}));
+}
+
+TEST(AriadneRichTextLayout, AClusterSplitBetweenRunsStaysWithItsFirstRun) {
+  // The accent in a bold run of its own, and an emoji sequence whose second half is italic: each
+  // is one cluster, so it is measured once and drawn in the style its first character has.
+  const std::string man_zwj = "\xF0\x9F\x91\xA8\xE2\x80\x8D", woman = "\xF0\x9F\x91\xA9";
+  const RichLayout l =
+      layout_rich_text({rich_run("cafe"), rich_run(kAcute + " ok", text_style::bold),
+                        rich_run(" " + man_zwj), rich_run(woman + "!", text_style::italic)},
+                       0.0f, 0, term_cells, rich_picture);
+  ASSERT_EQ(l.lines.size(), 1u);
+  const std::vector<RichPiece> &p = l.lines[0].pieces;
+  ASSERT_EQ(p.size(), 4u);
+  EXPECT_EQ(p[0].text, "cafe" + kAcute);
+  EXPECT_EQ(p[0].run, 0u);
+  EXPECT_FLOAT_EQ(p[0].w, 4.0f);
+  EXPECT_EQ(p[1].text, " ok");
+  EXPECT_EQ(p[2].text, " " + man_zwj + woman);
+  EXPECT_FLOAT_EQ(p[2].w, 3.0f); // a space, then one emoji
+  EXPECT_EQ(p[3].text, "!");
+  EXPECT_EQ(p[3].run, 3u);
+  EXPECT_FLOAT_EQ(l.width, 11.0f);
+}
+
+TEST(AriadneRichTextLayout, MalformedBytesAreReplacementCharactersAndALoneCrBreaks) {
+  const std::string bad = "\xFF", replacement = "\xEF\xBF\xBD"; // U+FFFD
+  const RichLayout l = layout_rich_text({rich_run("a" + bad + "b one\rtwo\r\nthree")}, 0.0f, 0,
+                                        term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{"a" + replacement + "b one", "two", "three"}));
+}
+
+TEST(AriadneRichTextLayout, ZeroWidthClustersBeforeAnEllipsisAreTakenOffInOnePass) {
+  // 50,000 zero-width spaces after "abcde" fill no cell; the ellipsis has to take them all off,
+  // then the e. Found one at a time from the piece's start, that was quadratic.
+  std::string zw;
+  for (int i = 0; i < 50000; ++i)
+    zw += "\xE2\x80\x8B";
+  const RichLayout l =
+      layout_rich_text({rich_run("abcde" + zw + " more")}, 5.0f, 1, term_cells, rich_picture, "~");
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{"abcd|~"}));
+  EXPECT_TRUE(l.cut);
 }
 
 TEST(AriadneRichText, LiteralRunsReachTheBackendStyledWithTheirLinks) {

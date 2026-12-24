@@ -5328,10 +5328,11 @@ tests:
 )");
   ASSERT_TRUE(r.ok) << r.error;
   ASSERT_EQ(r.tests.size(), 2u);
-  EXPECT_EQ(r.tests[0].first, "zeta");
-  EXPECT_EQ(r.tests[0].second, "(assert true)");
-  EXPECT_EQ(r.tests[1].first, "alpha");
-  EXPECT_NE(r.tests[1].second.find("(assert (= 1 1))"), std::string::npos);
+  EXPECT_EQ(r.tests[0].name, "zeta");
+  EXPECT_EQ(r.tests[0].program, "(assert true)");
+  EXPECT_FALSE(r.tests[0].max_steps); // the run's cap
+  EXPECT_EQ(r.tests[1].name, "alpha");
+  EXPECT_NE(r.tests[1].program.find("(assert (= 1 1))"), std::string::npos);
   for (const std::string &w : r.warnings)
     EXPECT_EQ(w.find("tests:"), std::string::npos) << w;
 }
@@ -5358,9 +5359,58 @@ tests:
 )");
   ASSERT_TRUE(entry.ok) << entry.error;
   ASSERT_EQ(entry.tests.size(), 1u);
-  EXPECT_EQ(entry.tests[0].first, "good");
-  EXPECT_TRUE(has_warning(entry, "tests: 'nested' must be a non-empty scalar"));
-  EXPECT_TRUE(has_warning(entry, "tests: 'empty' must be a non-empty scalar"));
+  EXPECT_EQ(entry.tests[0].name, "good");
+  EXPECT_TRUE(has_warning(entry, "tests: 'nested': 'not' is not one of run, max_steps"));
+  EXPECT_TRUE(has_warning(entry, "tests: 'nested' must be a non-empty state_exec program"));
+  EXPECT_TRUE(has_warning(entry, "tests: 'empty' must be a non-empty state_exec program"));
+}
+
+// A test may be a map: its program in run:, and max_steps:, the step cap it runs under in place of
+// the run's (0: none). A bad cap warns and leaves the run's.
+TEST(AriadneTests, AMapGivesItsOwnStepCap) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+tests:
+  plain: (assert true)
+  heavy:
+    max_steps: 50000
+    run: |
+      (assert (= 1 1))
+  free: { run: (assert true), max_steps: 0 }
+  capless: { run: (assert true) }
+  bad_cap: { run: (assert true), max_steps: lots }
+  negative: { run: (assert true), max_steps: -5 }
+  no_run: { max_steps: 10 }
+  typo: { run: (assert true), max_step: 10 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.tests.size(), 7u); // all but no_run; typo runs, under the run's cap
+  EXPECT_EQ(r.tests[0].name, "plain");
+  EXPECT_FALSE(r.tests[0].max_steps);
+  EXPECT_EQ(r.tests[1].name, "heavy");
+  EXPECT_EQ(r.tests[1].program, "(assert (= 1 1))\n");
+  ASSERT_TRUE(r.tests[1].max_steps);
+  EXPECT_EQ(*r.tests[1].max_steps, 50000u);
+  EXPECT_EQ(r.tests[2].name, "free");
+  ASSERT_TRUE(r.tests[2].max_steps);
+  EXPECT_EQ(*r.tests[2].max_steps, 0u);
+  EXPECT_EQ(r.tests[3].name, "capless");
+  EXPECT_FALSE(r.tests[3].max_steps);
+  EXPECT_EQ(r.tests[4].name, "bad_cap");
+  EXPECT_FALSE(r.tests[4].max_steps) << "the run's cap";
+  EXPECT_TRUE(has_warning(r, "tests: 'bad_cap': max_steps: is a whole number of steps, 0 for no "
+                             "cap, not 'lots'"));
+  EXPECT_EQ(r.tests[5].name, "negative");
+  EXPECT_FALSE(r.tests[5].max_steps);
+  EXPECT_TRUE(has_warning(r, "tests: 'negative': max_steps: is a whole number of steps"));
+  EXPECT_TRUE(has_warning(r, "tests: 'no_run' must be a non-empty state_exec program, or a map "
+                             "whose run: is one"));
+  EXPECT_TRUE(has_warning(r, "tests: 'typo': 'max_step' is not one of run, max_steps"));
+  EXPECT_EQ(r.tests[6].name, "typo");
+  EXPECT_FALSE(r.tests[6].max_steps);
+  for (const TestSpec &t : r.tests)
+    EXPECT_NE(t.name, "no_run");
 }
 
 TEST(AriadneInit, NonScalarInitWarns) {
@@ -10418,8 +10468,8 @@ windows:
   EXPECT_EQ(r.on_tick_script,
             "(if (state-get \"go\") (state-set \"t\" (+ (state-get \"t\") 1)))\n");
   ASSERT_EQ(r.tests.size(), 1u);
-  EXPECT_EQ(r.tests[0].first, "doubles");
-  EXPECT_EQ(r.tests[0].second, "(assert (= (double 2) 4) \"double\")\n");
+  EXPECT_EQ(r.tests[0].name, "doubles");
+  EXPECT_EQ(r.tests[0].program, "(assert (= (double 2) 4) \"double\")\n");
 
   // dsl: sexp, the default, reads them as written.
   const LoadResult plain = fresh_load("dsl: sexp\ninit: (state-set \"n\" 1)\n");

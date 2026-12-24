@@ -462,8 +462,7 @@ void ServerDocument::start_client(
                    throw se::dsl_error("PermissionError",
                                        name + ": '" + *path +
                                            "' is not this client's to write (a key the relay "
-                                           "owns, or not a plain path)",
-                                       name);
+                                           "owns, or not a plain path)");
                  return orig(a);
                })));
     }

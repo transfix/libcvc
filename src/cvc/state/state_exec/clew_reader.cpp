@@ -177,7 +177,8 @@ void clew_reader::place(std::size_t index, const std::vector<value_t> *container
 }
 
 // What the parser skipped between items is placed by the lines open around it. A blank line goes
-// before the next line, wherever that starts. A comment after an item goes after the innermost
+// before the next line, wherever that starts, or before the next comment on a line of its own,
+// wherever that goes. A comment after an item goes after the innermost
 // line's last item. A comment on a line of its own goes in the block of the innermost line it is
 // right of, after that block's lines so far (the one still open among them), or else among the
 // forms. So a comment indented under a block's last line stays in that block, at its end.
@@ -196,16 +197,23 @@ void clew_reader::place_skipped_trivia() {
       l.trivia.push_back({_trivia_seen, u32(l.items.size()), false, true});
       continue;
     }
+    // The blank lines before it go where it goes, before it: at a block's end too.
     std::size_t d = _open.size();
     while (d > 0 && _open[d - 1].column >= t.column)
       --d;
     if (d > 0) {
       line &l = _open[d - 1];
-      l.trivia.push_back(
-          {_trivia_seen, u32(l.block.size() + (d < _open.size() ? 1 : 0)), true, false});
+      const std::uint32_t pos = u32(l.block.size() + (d < _open.size() ? 1 : 0));
+      for (std::size_t i : _before_next_line)
+        l.trivia.push_back({i, pos, true, false});
+      l.trivia.push_back({_trivia_seen, pos, true, false});
     } else {
-      place(_trivia_seen, nullptr, _top_read + (_open.empty() ? 0 : 1), false);
+      const std::size_t before = _top_read + (_open.empty() ? 0 : 1);
+      for (std::size_t i : _before_next_line)
+        place(i, nullptr, before, false);
+      place(_trivia_seen, nullptr, before, false);
     }
+    _before_next_line.clear();
   }
 }
 
