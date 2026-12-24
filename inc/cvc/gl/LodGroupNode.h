@@ -94,6 +94,7 @@ protected:
 private:
   std::vector<double> m_error;
   std::vector<std::vector<std::shared_ptr<GraphicsNode>>> m_nodes;
+  std::vector<std::shared_ptr<GraphicsNode>> m_noNodes; // rungNodes() out of range: empty
   std::vector<char> m_realized;
   cvc::bounding_box m_bounds; // null: what is attached
   bool m_hasBounds = false;

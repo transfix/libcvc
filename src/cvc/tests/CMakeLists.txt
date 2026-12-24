@@ -37,6 +37,16 @@ add_executable(ariadne_grants_test ariadne_grants_test.cpp)
 add_executable(ariadne_contributes_test ariadne_contributes_test.cpp)
 add_executable(ariadne_chart_test ariadne_chart_test.cpp)
 add_executable(ariadne_heatmap_test ariadne_heatmap_test.cpp)
+# The canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1), with its raster goldens:
+# built without FMA contraction, as the library's canvas sources are.
+add_executable(ariadne_canvas_geometry_test ariadne_canvas_geometry_test.cpp)
+if(NOT MSVC)
+  set_source_files_properties(ariadne_canvas_geometry_test.cpp
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+# canvas_bench (plain main()): the canvas builder's work and time a frame (ARIADNE_CANVAS.md 13.4,
+# CV1b): times printed, never asserted.
+add_executable(canvas_bench canvas_bench.cpp)
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
 add_executable(ariadne_term_graphics_test ariadne_term_graphics_test.cpp)
 add_executable(ariadne_media_test ariadne_media_test.cpp)
@@ -581,6 +591,8 @@ set(TEST_TARGETS
   ariadne_contributes_test
   ariadne_chart_test
   ariadne_heatmap_test
+  ariadne_canvas_geometry_test
+  canvas_bench
   ariadne_settings_test
   ariadne_term_graphics_test
   ariadne_media_test
@@ -1158,6 +1170,17 @@ target_link_libraries(ariadne_heatmap_test
     GTest::gtest
     GTest::gtest_main
 )
+
+target_link_libraries(ariadne_canvas_geometry_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(canvas_bench PRIVATE cvc)
+# It reads and (with CVC_UPDATE_GOLDEN=1) writes its goldens in src/cvc/tests/data/canvas-goldens.
+target_compile_definitions(ariadne_canvas_geometry_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
 target_link_libraries(ariadne_settings_test
   PRIVATE
@@ -3818,6 +3841,7 @@ cvc_discover_tests(ariadne_grants_test)
 cvc_discover_tests(ariadne_contributes_test)
 cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
+cvc_discover_tests(ariadne_canvas_geometry_test)
 cvc_discover_tests(ariadne_settings_test)
 cvc_discover_tests(ariadne_term_graphics_test)
 cvc_discover_tests(ariadne_media_test)
@@ -4468,6 +4492,10 @@ if(TARGET state_exec_bench)
   add_test(NAME state_exec_bench_smoke COMMAND state_exec_bench --smoke)
   set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS state_exec_bench)
 endif()
+# canvas_bench (plain main()): --smoke runs each case for 2 frames at a tenth of its size and fails
+# on a build that did not do what its case expects (ARIADNE_CANVAS.md 13.4, CV1b).
+add_test(NAME canvas_bench_smoke COMMAND canvas_bench --smoke)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS canvas_bench)
 # relay_world_bench: --smoke runs one small scenario (20 kinematic vehicles, 2 people, 1 s) and
 # fails on implausible numbers, so the bench can't rot between real runs; 77 without yaml-cpp.
 if(TARGET relay_world_bench)

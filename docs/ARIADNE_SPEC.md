@@ -377,27 +377,30 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
   - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
     each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
     an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
-    `dem` heightfield's `file:`; a `mesh_lab`'s or `fe_lab`'s source file, one a program writes
-    later included; and a `generated_world`'s `terrain_file` and `building_library`. So is the
-    mesh that a `mesh` or `sdf` data generator's params name, for a request the entry makes. A
-    molecule file named as a mesh (`.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`)
-    has its surface made there, and only the mesh comes back.
+    `dem` heightfield's `file:`; a `mesh_lab`'s, `fe_lab`'s or `contour_lab`'s source file, one a
+    program writes later included, a `contour_lab`'s with the files its format reads beside it (a
+    Reconstruct series' section files) and with its `read` params; and a `generated_world`'s
+    `terrain_file` and `building_library`. So is the mesh that a `mesh` or `sdf` data generator's
+    params name, for a request the entry makes. A molecule file named as a mesh (`.pdb`, `.ent`,
+    `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`) has its surface made there, and only the mesh
+    comes back.
   - The reader resolves and fetches each file as it would to read it, sends the process its bytes,
     and checks what comes back before it uses it: a mesh of at most 16 Mi vertices and 32 Mi
-    triangles, a volume of at most 1024³ voxels, a picture of at most 8192 pixels a side and 40
-    million pixels, each index in range and each vertex finite, within what is left of the
-    entry's memory cap. What it keeps counts toward that cap. It builds from what came back in its
-    own process: it fits and places a mesh, makes an SDF, a heightfield's ground or a world, and
-    simplifies a generator's mesh. A built-in mesh (a bare path that ends in `.bunny`) has no
-    file, and the reader makes it.
+    triangles, contours of at most 16 Mi vertices, a volume of at most 1024³ voxels, a picture of
+    at most 8192 pixels a side and 40 million pixels, each index in range and each vertex finite,
+    within what is left of the entry's memory cap. What it keeps counts toward that cap. It builds
+    from what came back in its own process: it fits and places a mesh, makes an SDF, a
+    heightfield's ground or a world, simplifies a generator's mesh, and tiles contours. A built-in
+    mesh (a bare path that ends in `.bunny`) has no file, and the reader makes it.
   - None of these files is parsed in the reader's process instead. One that cannot be
     parsed in the entry's process, or whose result the reader refuses, is not used, and the
     reader says why, naming the node (`its sandbox process is not running` while there is none).
     The node is not built; but a texture's node is drawn without the texture, a clip track does
     not pose its node, a `generated_world` makes its first world from the default terrain and city
     (its `world.status` saying why), a `building_library` is looked for where it is when none is
-    named, and a data generator's request fails. A heightfield's or a `generated_world`'s file for
-    a terrain generator other than `dem` is refused, not read.
+    named, a `contour_lab` is built with no contours (a later load keeps the ones it has), its
+    `status` saying why, and a data generator's request fails. A heightfield's or a
+    `generated_world`'s file for a terrain generator other than `dem` is refused, not read.
   - Its scene's procedural nodes have caps on their parameters, as the table says. A node with a
     parameter past its cap as the document wrote it is not built, nor are its children, and the
     reader warns, naming the node, the parameter and the cap. So is each node with a `body:` past
@@ -4990,7 +4993,7 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `relay-open` | url [`{call call_keys call_issuer token room name}`] | the link's handle, at once; the link dials in the background |
+| `relay-open` | url [`{call call_keys call_issuer token room name calls subscribe}`] | the link's handle, at once; the link dials in the background |
 | `relay-close` | handle | `#t` when it named a link of the calling scope not closed yet, which it closes; else `#f` |
 | `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
 | `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
@@ -5021,6 +5024,18 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
   gave one (`expired`, `full` or `refused`), and it never dials again: another needs a new token.
 - **A room token's link** dials again when it is lost or a dial fails: 1 s later, then twice as
   long each time, at most 30 s.
+- **A link that serves its opener** (`calls`, `subscribe`; libcvc 4.0.22). A room's link opened
+  with `calls` `#t`, or with `subscribe`, serves the scope that opened it, as a mounted
+  application's `relay:` block (§8.6) serves it: while it is open, that scope's `room-call`
+  and `room-run` go through it, answering `unavailable` until it is joined, and the scope's
+  `relay.status` is its. `subscribe` names published namespaces, a name or a list, each linked
+  read-only at the same name under the scope. Each is letters, digits and `_`, not starting with
+  a digit, and not `relay`, `relays`, `calls` or `conf`, or `relay-open` raises a `ValueError`;
+  a `subscribe` that is not text or a list of text, or a `calls` that is not a boolean, is a
+  `TypeError`. `subscribe` implies `calls`. Either one with `call`, or in a program whose scope
+  is the app's root, is a `ValueError`, as is either one while another of the scope's links
+  serves it. Closed, the link serves the scope no longer: its calls go through its `relay:`
+  block again, or through none. The namespaces it linked stay, with what they last held.
 - **A link is its opener's.** Only programs of the scope that opened it can use its handle: here,
   in the room and chat verbs, and in a media verb's `link` (*Media and GL streams*). Every link
   closes as the document loads again, and a mounted application's links close as it closes.
