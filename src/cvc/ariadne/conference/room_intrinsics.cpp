@@ -1145,12 +1145,25 @@ void register_room_intrinsics(cvc::app &app) {
               *cat, read_avatar_choice(app, rh->room_id, rh->self_pid), rh->self_pid);
           const avatar_color_option *c = cat->find_color(look.color_id);
           const avatar_accessory_option *a = cat->find_accessory(look.accessory_id);
+          // Stamina: the reserve against its own controller's full reserve (an archetype's
+          // controller may set its own, world_rules::policy_of).
           std::string stamina;
           avatar_policy policy;
           double reserve = 0.0;
           std::uint64_t reserve_tick = 0;
-          if (read_avatar_policy(app, rh->room_id, policy) && policy.energy.enabled &&
-              policy.energy.reserve_max > 0.0 &&
+          const bool have_policy = read_avatar_policy(app, rh->room_id, policy);
+          if (have_policy) {
+            const world_rules rules = read_room_rules(app, rh->room_id);
+            const cvc::ariadne::archetype_status st =
+                cvc::ariadne::read_archetype_status(app, rh->room_id, rh->self_pid);
+            const std::string id =
+                st.answered && st.ok
+                    ? st.archetype
+                    : cvc::ariadne::read_requested_archetype(app, rh->room_id, rh->self_pid);
+            const avatar_archetype *mine = rules.find_avatar(id);
+            policy = rules.policy_of(mine && mine->vehicle.empty() ? *mine : rules.avatar());
+          }
+          if (have_policy && policy.energy.enabled && policy.energy.reserve_max > 0.0 &&
               read_avatar_reserve(app, rh->room_id, rh->self_pid, reserve, reserve_tick))
             stamina = std::to_string(
                 static_cast<long>(std::floor(100.0 * reserve / policy.energy.reserve_max + 0.5)));

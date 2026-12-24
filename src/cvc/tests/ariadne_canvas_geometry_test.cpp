@@ -1,6 +1,7 @@
-// The canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1): the path grammar,
+// The canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1 and CV1b): the path grammar,
 // transforms and the view, the fill rules, hit testing, the caps, the raster goldens, bounded
-// work, and two apps reading their own lists on two threads. GL-free.
+// work, two apps reading their own lists on two threads; and CV1b's text paragraphs, sprite
+// sheets and batches, and the builder that keeps each shape's geometry. GL-free.
 //
 //   CVC_UPDATE_GOLDEN=1   write src/cvc/tests/data/canvas-goldens/<name>.png instead of comparing
 #include "canvas_cases.h"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/canvas.h>
+#include <cvc/ariadne/rich_text.h>
 #include <cvc/core/app.h>
 #include <cvc/image/image.h>
 #include <cvc/image/image_decode.h>
@@ -19,6 +21,7 @@
 #include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <sstream>
@@ -110,15 +113,8 @@ std::vector<std::uint8_t> draw(const canvas_cases::Case &c, std::vector<std::str
   opt.px_per_unit = map.max_scale();
   opt.y_up = c.y_up;
   const CanvasGeometry g = build_canvas(shapes ? *shapes : shapes_of(c.list, warns), opt, warns);
-  const std::vector<std::uint8_t> checker = canvas_cases::canvas_checker();
-  const CanvasImageLookup lookup = [&](const std::string &name, int &w, int &h,
-                                       const std::uint8_t *&px) {
-    if (name != "checker")
-      return false;
-    w = h = 8;
-    px = checker.data();
-    return true;
-  };
+  const canvas_cases::Pictures pictures;
+  const CanvasImageLookup lookup = std::cref(pictures);
   return rasterize_canvas(canvas_prims_in_box(g.prims, map), c.w, c.h, canvas_cases::background(),
                           lookup, &warns);
 }
@@ -143,6 +139,20 @@ const CanvasFill *first_fill(const CanvasGeometry &g) {
   for (const CanvasPrim &p : g.prims)
     if (const auto *f = std::get_if<CanvasFill>(&p.what))
       return f;
+  return nullptr;
+}
+
+const CanvasText *first_text(const CanvasGeometry &g) {
+  for (const CanvasPrim &p : g.prims)
+    if (const auto *t = std::get_if<CanvasText>(&p.what))
+      return t;
+  return nullptr;
+}
+
+const CanvasShape *named(const std::vector<CanvasShape> &shapes, const std::string &name) {
+  for (const CanvasShape &s : shapes)
+    if (s.name == name)
+      return &s;
   return nullptr;
 }
 
@@ -466,8 +476,8 @@ TEST(CanvasHit, AStrokeWithinThreePx) {
   EXPECT_EQ(hit_name(thin, 60, 23.5, twice), "");
 }
 
-TEST(CanvasHit, ATextByItsMeasuredBox) {
-  // 5 characters at 10 px: 30 x 12 by the default measure.
+TEST(CanvasHit, ATextByItsParagraphsBox) {
+  // 5 characters at 10 px: 30 wide by the default measure, one line 1.2 sizes tall (12).
   const std::string text = "t.kind=text\nt.x=20\nt.y=20\nt.text=Hello\nt.size=10\n";
   const CanvasGeometry g = build(text);
   EXPECT_EQ(hit_name(g, 21, 21), "t");
@@ -476,10 +486,14 @@ TEST(CanvasHit, ATextByItsMeasuredBox) {
   const CanvasGeometry mid = build(text + "t.anchor=middle\nt.baseline=middle\n");
   EXPECT_EQ(hit_name(mid, 6, 15), "t");
   EXPECT_EQ(hit_name(mid, 36, 20), "");
+  // The box is the one its build laid out, by the build's measure.
   CanvasBuildOptions opt;
   opt.measure = [](const std::string &, float) { return std::array<float, 2>{100.0f, 10.0f}; };
-  EXPECT_EQ(hit_name(g, 110, 25, CanvasAffine(), opt), "t");
-  EXPECT_EQ(hit_name(g, 110, 31, CanvasAffine(), opt), "");
+  const CanvasGeometry wide = build(text, nullptr, opt);
+  EXPECT_EQ(hit_name(wide, 110, 25), "t");
+  EXPECT_EQ(hit_name(wide, 121, 25), "");
+  EXPECT_EQ(hit_name(wide, 110, 31), "t");
+  EXPECT_EQ(hit_name(wide, 110, 33), "");
 }
 
 TEST(CanvasHit, ARotatedPictureByItsQuad) {
@@ -613,17 +627,28 @@ TEST(CanvasCaps, PastTheVertexCapTheRestIsLeftOut) {
   EXPECT_EQ(count_with(warns, "262144"), 1u);
 }
 
-TEST(CanvasCaps, PastSixtyFourPicturesTheRestIsLeftOut) {
+TEST(CanvasCaps, PastSixtyFourDistinctPicturesTheirShapesAreLeftOut) {
+  // A hundred shapes on one sheet are one picture (CV1b); then 63 more pictures fill the cap, and
+  // the shapes of a 65th (an image's, a batch's) are left out, with one warning.
   std::string list;
+  for (int k = 0; k < 100; ++k) {
+    char n[8];
+    std::snprintf(n, sizeof n, "a%03d", k);
+    list += std::string(n) + ".kind=image\n" + n + ".w=4\n" + n + ".h=4\n" + n + ".src=p0\n";
+  }
   for (int k = 0; k <= 64; ++k) {
     char n[8];
     std::snprintf(n, sizeof n, "i%02d", k);
-    list += std::string(n) + ".kind=image\n" + n + ".w=4\n" + n + ".h=4\n" + n + ".src=checker\n";
+    list += std::string(n) + ".kind=image\n" + n + ".w=4\n" + n + ".h=4\n" + n + ".src=p" +
+            std::to_string(k) + "\n";
   }
+  list += "z.kind=sprites\nz.w=4\nz.h=4\nz.at=1,1\nz.src=p99\n";
   std::vector<std::string> warns;
   const CanvasGeometry g = build(list, &warns);
+  EXPECT_TRUE(g.geo[index_of(g, "a099")].drawn);
   EXPECT_TRUE(g.geo[index_of(g, "i63")].drawn);
   EXPECT_FALSE(g.geo[index_of(g, "i64")].drawn);
+  EXPECT_FALSE(g.geo[index_of(g, "z")].drawn);
   EXPECT_EQ(count_with(warns, "pictures"), 1u);
 }
 
@@ -753,4 +778,504 @@ TEST(CanvasTwoApps, EachReadsItsOwnListOnItsOwnThread) {
     second.join();
     EXPECT_EQ(bad.load(), 0);
   }
+}
+
+// ── 9. Text in a shape (CV1b, section 13.3) ─────────────────────────────────────────────────────
+
+TEST(CanvasText, EachParagraphLeafAndItsWarnings) {
+  std::vector<std::string> warns;
+  const CanvasShape t =
+      shape("t",
+            "kind=text\nwrap=120\nmax_lines=3\nalign=middle\nline_height=1.5\n"
+            "runs.0=plain \nruns.1.text=bold\nruns.1.style=bold italic\nruns.2.text=go\n"
+            "runs.2.href=https://example.org\nruns.2.tooltip=Go there\n"
+            "runs.2.color=#2a78d6\nruns.2.size=18\n",
+            &warns);
+  ASSERT_TRUE(t.ok);
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  EXPECT_EQ(t.wrap, 120.0);
+  EXPECT_EQ(t.max_lines, 3);
+  EXPECT_EQ(t.align, CanvasAnchor::Middle);
+  EXPECT_FLOAT_EQ(t.line_height, 1.5f);
+  ASSERT_EQ(t.runs.size(), 3u);
+  EXPECT_EQ(t.runs[0].text, "plain ");
+  EXPECT_EQ(t.runs[0].style, 0u);
+  EXPECT_EQ(t.runs[1].text, "bold");
+  EXPECT_EQ(t.runs[1].style, parse_text_style("bold italic"));
+  EXPECT_EQ(t.runs[2].href, "https://example.org");
+  EXPECT_EQ(t.runs[2].tooltip, "Go there");
+  EXPECT_TRUE(t.runs[2].color_given);
+  EXPECT_EQ(canvas_pack(t.runs[2].color),
+            canvas_pack({0x2a / 255.0f, 0x78 / 255.0f, 0xd6 / 255.0f}));
+  EXPECT_FLOAT_EQ(t.runs[2].size, 18.0f);
+
+  // Each one that does not read warns once and keeps its default; the shape stays.
+  warns.clear();
+  const CanvasShape bad =
+      shape("b",
+            "kind=text\ntext=x\nwrap=wide\nmax_lines=-1\nalign=left\nline_height=0\n"
+            "runs.0.text=a\nruns.0.color=blue-ish\nruns.0.size=-4\n",
+            &warns);
+  EXPECT_TRUE(bad.ok);
+  for (const char *leaf :
+       {"wrap", "max_lines", "align", "line_height", "runs.0.color", "runs.0.size"})
+    EXPECT_EQ(count_with(warns, leaf), 1u) << leaf;
+  EXPECT_EQ(warns.size(), 6u);
+  EXPECT_EQ(bad.wrap, 0.0);
+  EXPECT_EQ(bad.max_lines, 0);
+  EXPECT_EQ(bad.align, CanvasAnchor::Start);
+  EXPECT_FLOAT_EQ(bad.line_height, 1.2f);
+  ASSERT_EQ(bad.runs.size(), 1u);
+  EXPECT_FALSE(bad.runs[0].color_given);
+  EXPECT_EQ(bad.runs[0].size, 0.0f);
+
+  // Past 4096 runs, or 64 KiB of their text, the shape is left out.
+  std::string many = "kind=text\n";
+  for (int k = 0; k <= 4096; ++k)
+    many += "runs." + std::to_string(k) + "=x\n";
+  warns.clear();
+  EXPECT_FALSE(shape("m", many, &warns).ok);
+  EXPECT_EQ(count_with(warns, "more than 4096 runs"), 1u);
+  warns.clear();
+  EXPECT_FALSE(shape("l",
+                     "kind=text\nruns.0=" + std::string(40000, 'a') +
+                         "\nruns.1=" + std::string(40000, 'b') + "\n",
+                     &warns)
+                   .ok);
+  EXPECT_EQ(count_with(warns, "65536 bytes"), 1u);
+}
+
+TEST(CanvasText, AParagraphWrapsWhereATextWould) {
+  // The runs of a `text:`, laid out by rich_text.h at three widths, give a shape the same lines:
+  // the same pieces at the same places, lines 1.2 sizes apart. Bold measures wider, so the
+  // style each run hands the measure counts.
+  const std::vector<std::pair<std::string, const char *>> runs = {
+      {"The quick ", ""}, {"brown", "bold"}, {"fox jumps over ", ""}, {"the lazy dog", "code"}};
+  std::string list = "t.kind=text\nt.size=10\n";
+  std::vector<TextRun> trs;
+  for (std::size_t k = 0; k < runs.size(); ++k) {
+    const std::string at = "t.runs." + std::to_string(k);
+    list += at + ".text=" + runs[k].first + "\n" + at + ".style=" + runs[k].second + "\n";
+    TextRun r;
+    r.text = runs[k].first;
+    r.style = parse_text_style(runs[k].second);
+    trs.push_back(r);
+  }
+  CanvasBuildOptions opt;
+  opt.measure_styled = [](const std::string &t, float size, unsigned style) {
+    const std::array<float, 2> plain = canvas_measure_default(t, size);
+    return std::array<float, 2>{(style & 1u) ? plain[0] * 7.0f / 6.0f : plain[0], plain[1]};
+  };
+  const RichMeasure measure = [&](const std::string &t, unsigned style) {
+    return opt.measure_styled(t, 10.0f, style)[0];
+  };
+  std::size_t lines_at_narrowest = 0;
+  for (const float width : {60.0f, 95.0f, 400.0f}) {
+    SCOPED_TRACE(width);
+    const CanvasGeometry g =
+        build(list + "t.wrap=" + std::to_string(static_cast<int>(width)) + "\n", nullptr, opt);
+    const CanvasText *t = first_text(g);
+    ASSERT_NE(t, nullptr);
+    const RichLayout want = layout_rich_text(trs, width, 0, measure, RichImageWidth());
+    std::size_t k = 0;
+    for (std::size_t l = 0; l < want.lines.size(); ++l)
+      for (const RichPiece &p : want.lines[l].pieces) {
+        ASSERT_LT(k, t->pieces.size());
+        EXPECT_EQ(t->pieces[k].text, p.text);
+        EXPECT_FLOAT_EQ(t->pieces[k].x, p.x);
+        EXPECT_FLOAT_EQ(t->pieces[k].w, p.w);
+        EXPECT_FLOAT_EQ(t->pieces[k].line_y, 12.0f * static_cast<float>(l));
+        EXPECT_EQ(t->pieces[k].style, trs[p.run].style);
+        ++k;
+      }
+    EXPECT_EQ(k, t->pieces.size());
+    EXPECT_FLOAT_EQ(t->box_w, want.width);
+    EXPECT_FLOAT_EQ(t->box_h, 12.0f * static_cast<float>(want.lines.size()));
+    if (width == 60.0f)
+      lines_at_narrowest = want.lines.size();
+    else
+      EXPECT_LT(want.lines.size(), lines_at_narrowest);
+  }
+}
+
+TEST(CanvasText, AlignMaxLinesAndARunsOwnSizeAndColour) {
+  // Five words of 4 characters at 10 px (24 px each), wrapped at 60: two a line, cut to two lines,
+  // the second ending in an ellipsis; each line at the end of the paragraph's box.
+  const CanvasGeometry g = build("t.kind=text\nt.size=10\nt.wrap=60\nt.max_lines=2\nt.align=end\n"
+                                 "t.text=aaaa bbbb cccc dddd eeee\n");
+  const CanvasText *t = first_text(g);
+  ASSERT_NE(t, nullptr);
+  ASSERT_FALSE(t->pieces.empty());
+  EXPECT_EQ(t->pieces.back().text, "\xE2\x80\xA6");
+  EXPECT_FLOAT_EQ(t->box_h, 24.0f);
+  for (const CanvasTextPiece &p : t->pieces)
+    EXPECT_LE(p.x + p.w, t->box_w + 1e-4f);
+  // Each line's last piece ends at the box's end.
+  float line = -1.0f;
+  for (std::size_t k = 0; k < t->pieces.size(); ++k) {
+    const bool last = k + 1 == t->pieces.size() || t->pieces[k + 1].line_y != t->pieces[k].line_y;
+    if (last)
+      EXPECT_FLOAT_EQ(t->pieces[k].x + t->pieces[k].w, t->box_w) << k;
+    line = t->pieces[k].line_y;
+  }
+  EXPECT_FLOAT_EQ(line, 12.0f);
+
+  // A run's own size makes its line taller; its colour is its own; the pieces share a baseline.
+  const CanvasGeometry big =
+      build("t.kind=text\nt.size=10\nt.fill=#ffffff\nt.runs.0=small \nt.runs.1.text=BIG\n"
+            "t.runs.1.size=20\nt.runs.1.color=#ff0000\n");
+  t = first_text(big);
+  ASSERT_NE(t, nullptr);
+  ASSERT_EQ(t->pieces.size(), 2u);
+  EXPECT_FLOAT_EQ(t->pieces[1].size_px, 20.0f);
+  EXPECT_FLOAT_EQ(t->pieces[1].w, 0.6f * 20.0f * 3.0f);
+  EXPECT_FLOAT_EQ(t->box_h, 24.0f);
+  EXPECT_EQ(t->pieces[1].rgba, canvas_pack({1.0f, 0.0f, 0.0f, 1.0f}));
+  EXPECT_EQ(t->pieces[0].rgba, canvas_pack({1.0f, 1.0f, 1.0f, 1.0f}));
+  EXPECT_FLOAT_EQ(t->pieces[0].y + 0.8f * 10.0f, t->pieces[1].y + 0.8f * 20.0f);
+}
+
+TEST(CanvasText, ATextTurnsWithItsRotateAndItsGroups) {
+  const CanvasGeometry g = build("g.kind=group\ng.rotate=30\n"
+                                 "t.kind=text\nt.parent=g\nt.text=Hi\nt.x=10\nt.rotate=60\n");
+  const CanvasText *t = first_text(g);
+  ASSERT_NE(t, nullptr);
+  constexpr double kPi = 3.14159265358979323846;
+  EXPECT_NEAR(t->angle, kPi / 2.0, 1e-6);
+  EXPECT_NEAR(t->x, 0.0, 1e-5); // (10, 0) turned by 90 degrees
+  EXPECT_NEAR(t->y, 10.0, 1e-5);
+  // In a y-up box a quarter turn reads upward: its angle in px is the other way.
+  const CanvasAffine up = canvas_view_map(64, 64, {0, 0, 64, 64}, CanvasFit::Contain, true);
+  const std::vector<CanvasPrim> px = canvas_prims_in_box(g.prims, up);
+  EXPECT_NEAR(std::get<CanvasText>(px[0].what).angle, -kPi / 2.0, 1e-6);
+  // Its size stays px whatever scales it.
+  const CanvasGeometry scaled = build("t.kind=text\nt.text=Hi\nt.size=10\nt.scale=4\n");
+  EXPECT_FLOAT_EQ(first_text(scaled)->size_px, 10.0f);
+
+  // A turned paragraph is hit by its turned box: "Hello" at 10 px (30 x 12) from (20, 20), a
+  // quarter turn down the page, its lines' tops toward x = 20 and their bottoms toward x = 8.
+  const CanvasGeometry turned =
+      build("t.kind=text\nt.x=20\nt.y=20\nt.text=Hello\nt.size=10\nt.rotate=90\nt.origin=20,20\n");
+  EXPECT_EQ(hit_name(turned, 14, 35), "t");
+  EXPECT_EQ(hit_name(turned, 14, 49), "t");
+  EXPECT_EQ(hit_name(turned, 26, 35), "");
+  EXPECT_EQ(hit_name(turned, 14, 52), "");
+  EXPECT_EQ(hit_name(turned, 40, 25), "");
+}
+
+TEST(CanvasHit, ALinkByItsRun) {
+  // "read " 0..30, "the docs" 30..78, " now" 78..102, at 10 px.
+  const std::string list = "t.kind=text\nt.size=10\nt.runs.0=read \nt.runs.1.text=the docs\n"
+                           "t.runs.1.href=https://example.org/docs\nt.runs.2= now\n";
+  const CanvasGeometry g = build(list);
+  CanvasHit h = canvas_hit(g, CanvasAffine(), 50, 6);
+  EXPECT_EQ(h.name, "t");
+  EXPECT_EQ(h.link, 0);
+  EXPECT_EQ(h.href, "https://example.org/docs");
+  h = canvas_hit(g, CanvasAffine(), 10, 6);
+  EXPECT_EQ(h.name, "t");
+  EXPECT_EQ(h.link, -1);
+  EXPECT_EQ(h.href, "");
+  h = canvas_hit(g, CanvasAffine(), 90, 6);
+  EXPECT_EQ(h.link, -1);
+  const CanvasText *t = first_text(g);
+  ASSERT_NE(t, nullptr);
+  ASSERT_EQ(t->links.size(), 1u);
+  EXPECT_EQ(t->link_tips[0], "https://example.org/docs"); // no tooltip: its href
+  EXPECT_EQ(t->text, "read the docs now");
+}
+
+// ── 10. Sprites (CV1b, section 13.5) ────────────────────────────────────────────────────────────
+
+TEST(CanvasSprites, EachLeafAndItsWarnings) {
+  std::vector<std::string> warns;
+  const CanvasShape s =
+      shape("s",
+            "kind=sprites\nsrc=sheet\nw=8\nh=8\nsheet=4,2\nclip=0,0,16,8\nframe=2\n"
+            "sampling=nearest\nat=1,2 3,4 5,6\nframes=0 1\nangles=90\nscales=2\nalphas=0.5\n",
+            &warns);
+  ASSERT_TRUE(s.ok);
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  EXPECT_EQ(s.at, (std::vector<double>{1, 2, 3, 4, 5, 6}));
+  EXPECT_EQ(s.frames, (std::vector<double>{0, 1}));
+  EXPECT_EQ(s.angles, std::vector<double>{90});
+  EXPECT_EQ(s.cols, 4);
+  EXPECT_EQ(s.rows, 2);
+  EXPECT_TRUE(s.clip_given);
+  EXPECT_EQ(s.frame, 2);
+  EXPECT_TRUE(s.nearest);
+
+  // On an image too; each that does not read warns once and keeps its default.
+  warns.clear();
+  const CanvasShape b = shape(
+      "b", "kind=image\nsrc=sheet\nw=8\nh=8\nclip=0,0,0,8\nsheet=0,2\nframe=1.5\nsampling=smooth\n",
+      &warns);
+  EXPECT_TRUE(b.ok);
+  for (const char *leaf : {"clip", "sheet", "frame", "sampling"})
+    EXPECT_EQ(count_with(warns, std::string("': ") + leaf + " '"), 1u) << leaf;
+  EXPECT_EQ(warns.size(), 4u);
+  EXPECT_FALSE(b.clip_given);
+  EXPECT_EQ(b.cols, 0);
+  EXPECT_EQ(b.frame, 0);
+  EXPECT_FALSE(b.nearest);
+
+  // A list that is not numbers, or past 16384 instances, leaves the batch out.
+  warns.clear();
+  EXPECT_FALSE(shape("x", "kind=sprites\nat=1,2 three,4\n", &warns).ok);
+  EXPECT_EQ(count_with(warns, "is not a list of numbers"), 1u);
+  std::string over = "kind=sprites\nat=";
+  for (int k = 0; k <= 16384; ++k)
+    over += "1,2 ";
+  warns.clear();
+  EXPECT_FALSE(shape("o", over + "\n", &warns).ok);
+  EXPECT_EQ(count_with(warns, "more than 16384 instances"), 1u);
+  // No `at`: a batch of none, drawn as nothing, no warning (a program empties a batch so).
+  warns.clear();
+  const CanvasShape none = shape("n", "kind=sprites\nsrc=sheet\nw=8\nh=8\n", &warns);
+  EXPECT_TRUE(none.ok);
+  EXPECT_TRUE(warns.empty());
+  EXPECT_TRUE(none.at.empty());
+}
+
+TEST(CanvasSprites, ASheetsCellAndAClipPickTheirPart) {
+  // The 16 x 8 sheet's 4 x 2 cells are 4 x 4: frame 5 is the second of the second row.
+  CanvasImage im;
+  const float quad[8] = {0, 0, 10, 0, 10, 10, 0, 10};
+  std::copy(quad, quad + 8, im.quad);
+  im.fit = CanvasFit::Fill;
+  im.cols = 4;
+  im.rows = 2;
+  for (const int frame : {5, 13, -3}) { // past the cells, and below 0, wraps
+    im.frame = frame;
+    const CanvasImage q = canvas_image_placed(im, 16, 8);
+    EXPECT_FLOAT_EQ(q.uv[0], 0.25f) << frame;
+    EXPECT_FLOAT_EQ(q.uv[1], 0.5f);
+    EXPECT_FLOAT_EQ(q.uv[2], 0.5f);
+    EXPECT_FLOAT_EQ(q.uv[7], 1.0f);
+  }
+  // A sheet within a clip: the right half's 2 x 2 cells, frame 3 its bottom right.
+  im.clip_given = true;
+  const float clip[4] = {8, 0, 8, 8};
+  std::copy(clip, clip + 4, im.clip);
+  im.cols = im.rows = 2;
+  im.frame = 3;
+  CanvasImage q = canvas_image_placed(im, 16, 8);
+  EXPECT_FLOAT_EQ(q.uv[0], 0.75f);
+  EXPECT_FLOAT_EQ(q.uv[1], 0.5f);
+  EXPECT_FLOAT_EQ(q.uv[2], 1.0f);
+  // Contain keeps the part's aspect, not the picture's: a 4 x 4 cell in a 20 x 10 quad is 10 x 10.
+  im.fit = CanvasFit::Contain;
+  const float wide[8] = {0, 0, 20, 0, 20, 10, 0, 10};
+  std::copy(wide, wide + 8, im.quad);
+  q = canvas_image_placed(im, 16, 8);
+  EXPECT_FLOAT_EQ(q.quad[0], 5.0f);
+  EXPECT_FLOAT_EQ(q.quad[2], 15.0f);
+  // A clip off the picture draws nothing.
+  im.clip[0] = 40;
+  q = canvas_image_placed(im, 16, 8);
+  EXPECT_FLOAT_EQ(q.quad[2], q.quad[0]);
+  EXPECT_FLOAT_EQ(q.quad[5], q.quad[1]);
+
+  // A batch's instance: its own frame's cell.
+  CanvasSprites sp;
+  sp.cols = 4;
+  sp.rows = 2;
+  sp.frames = {0, 7};
+  float uv[8];
+  ASSERT_TRUE(canvas_sprite_uv(sp, 1, 16, 8, uv));
+  EXPECT_FLOAT_EQ(uv[0], 0.75f);
+  EXPECT_FLOAT_EQ(uv[1], 0.5f);
+  EXPECT_FALSE(canvas_sprite_uv(sp, 1, 0, 8, uv));
+}
+
+TEST(CanvasSprites, InstancesFromListsThatRepeatTheirLastEntry) {
+  const CanvasGeometry g = build("s.kind=sprites\ns.src=sheet\ns.w=10\ns.h=4\ns.frame=6\n"
+                                 "s.at=10,10 30,10 50,10\ns.scales=1 2\ns.alphas=0.5\n"
+                                 "s.angles=0 90\ns.opacity=0.5\n");
+  ASSERT_EQ(g.prims.size(), 1u);
+  const auto &sp = std::get<CanvasSprites>(g.prims[0].what);
+  ASSERT_EQ(sp.quads.size(), 24u);
+  EXPECT_EQ(sp.frames, (std::vector<std::int32_t>{6, 6, 6})); // no frames: its frame
+  EXPECT_EQ(sp.alphas, (std::vector<float>{0.25f, 0.25f, 0.25f}));
+  // The first 10 x 4 about (10, 10); the second twice that, turned a quarter (8 x 20).
+  EXPECT_FLOAT_EQ(sp.quads[0], 5.0f);
+  EXPECT_FLOAT_EQ(sp.quads[1], 8.0f);
+  const float *q1 = &sp.quads[8];
+  EXPECT_NEAR(std::abs(q1[0] - q1[4]), 8.0, 1e-4);
+  EXPECT_NEAR(std::abs(q1[1] - q1[5]), 20.0, 1e-4);
+  EXPECT_EQ(g.vertices, 12u);
+}
+
+TEST(CanvasHit, ASpriteByItsIndexTheLastDrawnFirst) {
+  const CanvasGeometry g = build("s.kind=sprites\ns.src=sheet\ns.w=10\ns.h=10\n"
+                                 "s.at=10,10 30,10 34,10 10,30\ns.angles=0 0 0 45\n"
+                                 "b.kind=sprites\nb.w=10\nb.h=10\nb.at=10,50 30,50\nb.hit=box\n");
+  CanvasHit h = canvas_hit(g, CanvasAffine(), 10, 10);
+  EXPECT_EQ(h.name, "s");
+  EXPECT_EQ(h.index, 0);
+  EXPECT_EQ(canvas_hit(g, CanvasAffine(), 31, 10).index, 2); // under 1 and 2: 2 drawn last
+  EXPECT_EQ(canvas_hit(g, CanvasAffine(), 26, 10).index, 1);
+  EXPECT_EQ(canvas_hit(g, CanvasAffine(), 50, 10).name, "");
+  // A turned instance by its turned quad: a diamond misses its box's corner.
+  EXPECT_EQ(canvas_hit(g, CanvasAffine(), 10, 30).index, 3);
+  EXPECT_EQ(canvas_hit(g, CanvasAffine(), 6, 26).name, "");
+  // `hit: box`: the batch's box, between its instances too, where no instance is named.
+  h = canvas_hit(g, CanvasAffine(), 20, 50);
+  EXPECT_EQ(h.name, "b");
+  EXPECT_EQ(h.index, -1);
+  EXPECT_EQ(canvas_hit(g, CanvasAffine(), 10, 50).index, 0);
+}
+
+// ── 11. Lists in the state tree (CV1b) ──────────────────────────────────────────────────────────
+
+TEST(CanvasState, ListsReadAsAProgramWritesThem) {
+  // A text's runs and a batch's instances written element by element, as state-set-tree writes
+  // a list (the node's value its count), read as the same leaves written straight.
+  const std::string list = "t.kind=text\nt.runs.0=plain \nt.runs.1.text=bold\nt.runs.1.style=bold\n"
+                           "t.runs.2.text=go\nt.runs.2.href=https://example.org\n"
+                           "s.kind=sprites\ns.at.0=1,2\ns.at.1=3\ns.at.2=4\ns.frames=5 6\n";
+  cvc::app app;
+  put_list(app, "c", list);
+  put(app, "c.shapes.t.runs", "3");
+  put(app, "c.shapes.s.at", "3");
+  std::vector<std::string> warns;
+  const std::vector<CanvasShape> got = read_canvas(app, "c", warns);
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  const std::vector<CanvasShape> straight = shapes_of(list, warns);
+  const CanvasShape *t = named(got, "t"), *s = named(got, "s");
+  ASSERT_TRUE(t && s);
+  ASSERT_EQ(t->runs.size(), 3u);
+  EXPECT_EQ(t->runs[1].style, parse_text_style("bold"));
+  EXPECT_EQ(t->runs[2].href, "https://example.org");
+  EXPECT_EQ(t->runs, named(straight, "t")->runs);
+  EXPECT_EQ(s->at, (std::vector<double>{1, 2, 3, 4}));
+  EXPECT_EQ(s->at, named(straight, "s")->at);
+  EXPECT_EQ(s->frames, (std::vector<double>{5, 6}));
+  // A list ends at its first missing element, as one written straight does.
+  put(app, "c.shapes.s.at.4", "9,9");
+  EXPECT_EQ(named(read_canvas(app, "c", warns), "s")->at, (std::vector<double>{1, 2, 3, 4}));
+}
+
+// ── 12. The builder that keeps each shape's geometry (CV1b, section 13.4) ───────────────────────
+
+TEST(CanvasBuilder, AShapeMovedByItsTransformAloneIsPlacedNotBuilt) {
+  const std::string list = "a.kind=circle\na.r=10\na.cx=20\na.cy=20\na.stroke=#ffffff\na.width=2\n"
+                           "b.kind=path\nb.d=M0 0 C10 20 30 20 40 0 Z\n"
+                           "b.fill=linear-gradient(90deg, #000000, #ffffff)\n"
+                           "t.kind=text\nt.text=label\n"
+                           "s.kind=sprites\ns.src=sheet\ns.w=4\ns.h=4\ns.at=1,1 5,5\n";
+  CanvasBuilder builder;
+  std::vector<std::string> warns;
+  const CanvasBuildOptions opt;
+  const CanvasGeometry first = builder.build(shapes_of(list, warns), opt, warns);
+  EXPECT_EQ(builder.stats().shapes_built, 4u);
+  EXPECT_EQ(builder.stats().shapes_placed, 0u);
+  EXPECT_EQ(builder.stats().vertices_built, first.vertices);
+  EXPECT_GT(first.vertices, 0u);
+
+  // The same list again: nothing built.
+  builder.build(shapes_of(list, warns), opt, warns);
+  EXPECT_EQ(builder.stats().shapes_built, 0u);
+  EXPECT_EQ(builder.stats().vertices_built, 0u);
+  EXPECT_EQ(builder.stats().shapes_placed, 4u);
+  EXPECT_EQ(builder.stats().vertices_placed, first.vertices);
+
+  // Moved and turned: placed, no vertex built, and what a full build of the moved list gives.
+  const std::string moved =
+      list + "a.translate=5,5\na.rotate=30\nb.translate=-3,7\nt.rotate=90\ns.rotate=45\n";
+  const CanvasGeometry placed = builder.build(shapes_of(moved, warns), opt, warns);
+  EXPECT_EQ(builder.stats().shapes_built, 0u);
+  EXPECT_EQ(builder.stats().vertices_built, 0u);
+  EXPECT_EQ(builder.stats().shapes_placed, 4u);
+  const CanvasGeometry full = build_canvas(shapes_of(moved, warns), opt, warns);
+  ASSERT_EQ(placed.prims.size(), full.prims.size());
+  EXPECT_EQ(placed.vertices, full.vertices);
+  for (std::size_t p = 0; p < full.prims.size(); ++p) {
+    SCOPED_TRACE(p);
+    ASSERT_EQ(placed.prims[p].what.index(), full.prims[p].what.index());
+    if (const auto *f = std::get_if<CanvasFill>(&full.prims[p].what)) {
+      const auto &k = std::get<CanvasFill>(placed.prims[p].what);
+      ASSERT_EQ(k.xy.size(), f->xy.size());
+      for (std::size_t v = 0; v < f->xy.size(); ++v)
+        EXPECT_NEAR(k.xy[v], f->xy[v], 1e-4);
+      EXPECT_EQ(k.rgba, f->rgba);
+      for (int c = 0; c < 3; ++c)
+        EXPECT_NEAR(k.gt[c], f->gt[c], 1e-9);
+    } else if (const auto *t = std::get_if<CanvasText>(&full.prims[p].what)) {
+      EXPECT_FLOAT_EQ(std::get<CanvasText>(placed.prims[p].what).angle, t->angle);
+    } else if (const auto *sp = std::get_if<CanvasSprites>(&full.prims[p].what)) {
+      EXPECT_EQ(std::get<CanvasSprites>(placed.prims[p].what).quads, sp->quads);
+    }
+  }
+  // Hit tests follow the placed geometry.
+  EXPECT_EQ(hit_name(placed, 18, 49), hit_name(full, 18, 49));
+
+  // Scaled by up to 2: still placed. Past 2, flattened again; a leaf of its drawing changed, or
+  // its opacity: built again. The rest placed.
+  builder.build(shapes_of(list + "a.scale=1.9\n", warns), opt, warns);
+  EXPECT_EQ(builder.stats().shapes_built, 0u);
+  builder.build(shapes_of(list + "a.scale=4.5\nb.fill=#ff0000\nt.opacity=0.5\n", warns), opt,
+                warns);
+  EXPECT_EQ(builder.stats().shapes_built, 3u);
+  EXPECT_EQ(builder.stats().shapes_placed, 1u);
+  // A sprites batch moved by one write to `at`: its quads made again, nothing else.
+  builder.build(shapes_of(list, warns), opt, warns);
+  builder.build(shapes_of(list + "s.at=2,2 6,6\n", warns), opt, warns);
+  EXPECT_EQ(builder.stats().shapes_built, 1u);
+  EXPECT_EQ(builder.stats().vertices_built, 8u);
+  // What every drawing was made with changed (the text size): all built again.
+  CanvasBuildOptions bigger = opt;
+  bigger.text_size = 20.0f;
+  builder.build(shapes_of(list, warns), bigger, warns);
+  EXPECT_EQ(builder.stats().shapes_built, 4u);
+  EXPECT_TRUE(warns.empty()) << warns.front();
+}
+
+TEST(CanvasBuilder, ItKeepsWhatTheListHasNow) {
+  // A shape gone from the list is not kept; one that comes back is built again.
+  CanvasBuilder builder;
+  std::vector<std::string> warns;
+  const CanvasBuildOptions opt;
+  const std::string a = "a.kind=rect\na.w=4\na.h=4\n", b = "b.kind=circle\nb.r=3\n";
+  builder.build(shapes_of(a + b, warns), opt, warns);
+  builder.build(shapes_of(a, warns), opt, warns);
+  EXPECT_EQ(builder.stats().shapes_placed, 1u);
+  builder.build(shapes_of(a + b, warns), opt, warns);
+  EXPECT_EQ(builder.stats().shapes_built, 1u);
+  EXPECT_EQ(builder.stats().shapes_placed, 1u);
+  builder.clear();
+  builder.build(shapes_of(a + b, warns), opt, warns);
+  EXPECT_EQ(builder.stats().shapes_built, 2u);
+}
+
+TEST(CanvasTwoApps, EachBuildsItsOwnListWithItsOwnBuilder) {
+  // Two apps, each moving its own batch a frame at a time and building it with its own builder on
+  // its own thread: each builder keeps its own shapes, and each frame is what a full build gives.
+  std::atomic<int> bad{0};
+  const auto run = [&](const std::string &src) {
+    cvc::app app;
+    put_list(app, "game",
+             "s.kind=sprites\ns.w=4\ns.h=4\ns.src=" + src +
+                 "\ns.at=1,1 9,9\nh.kind=rect\nh.w=60\nh.h=4\nh.r=2\n");
+    CanvasBuilder builder;
+    for (int frame = 0; frame < 40; ++frame) {
+      put(app, "game.shapes.s.at", std::to_string(frame) + ",1 9,9");
+      std::vector<std::string> w;
+      const CanvasGeometry g = builder.build(read_canvas(app, "game", w), CanvasBuildOptions(), w);
+      const CanvasGeometry full =
+          build_canvas(read_canvas(app, "game", w), CanvasBuildOptions(), w);
+      if (frame > 0 && (builder.stats().shapes_built != 1 || builder.stats().shapes_placed != 1))
+        ++bad;
+      if (g.vertices != full.vertices || g.prims.size() != full.prims.size() || !w.empty())
+        ++bad;
+      for (const CanvasPrim &p : g.prims)
+        if (const auto *sp = std::get_if<CanvasSprites>(&p.what))
+          if (sp->image != src || sp->quads[0] != static_cast<float>(frame) - 2.0f)
+            ++bad;
+    }
+  };
+  std::thread first(run, "red"), second(run, "blue");
+  first.join();
+  second.join();
+  EXPECT_EQ(bad.load(), 0);
 }

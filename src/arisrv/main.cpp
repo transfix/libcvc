@@ -312,9 +312,11 @@ int main(int argc, char **argv) {
   //                              sends it again. Three wrong passwords from an address or a client
   //                              lock it out for 30 s, twice as long after each further one. An
   //                              admin may call server.clients, server.client ID, server.kick ID,
-  //                              server.ban / server.unban ID, server.rename ID NAME and
-  //                              server.limits ID {...}, and has the role admin in arisrvx's
-  //                              ctx.principal. Unset: rcon is off
+  //                              server.ban / server.unban ID, server.rename ID NAME,
+  //                              server.limits ID {...} and server.rules TEXT (a world: block
+  //                              amending the room's rules, a controller's own policy among
+  //                              them, from half a second on), and
+  //                              has the role admin in arisrvx's ctx.principal. Unset: rcon is off
   //   --rcon-plaintext           take rcon over a connection without TLS from another host too
   //                              (default: only TLS, or the loopback)
   // Transport security for native clients (ARIADNE_SCRIPTING_HOSTS.md §6.5.7; not an S7 switch):
@@ -2544,12 +2546,69 @@ int main(int argc, char **argv) {
       calls->result(r.pid, r.id, clients.whoami(r.pid));
       return;
     }
-    const bool admin_call =
-        r.fn == "server.clients" || r.fn == "server.calls" || r.fn == "server.client" ||
-        r.fn == "server.kick" || r.fn == "server.ban" || r.fn == "server.unban" ||
-        r.fn == "server.rename" || r.fn == "server.limits" || r.fn == "server.regenerate";
+    const bool admin_call = r.fn == "server.clients" || r.fn == "server.calls" ||
+                            r.fn == "server.client" || r.fn == "server.kick" ||
+                            r.fn == "server.ban" || r.fn == "server.unban" ||
+                            r.fn == "server.rename" || r.fn == "server.limits" ||
+                            r.fn == "server.regenerate" || r.fn == "server.rules";
     if (admin_call && !clients.is_admin(r.pid)) {
       calls->fail(r, "forbidden", r.fn + " is an admin's: log in with server.rcon first");
+      return;
+    }
+    if (r.fn == "server.rules") {
+      // (room-call "server.rules" TEXT): the room's rules changed while it runs. TEXT is a world:
+      // block's content as a document writes it (YAML; JSON is YAML too), amending the rules in
+      // force (amend_world_block): a room policy key given replaces that key; a controller named
+      // is amended, each param and each key of its own policy: given replacing that one (~ gives
+      // a policy key back to the room), the rest kept; archetypes: replaces the list, spawns: the
+      // spawns. vehicles: is the document's alone (a relay's vehicles are made at its start).
+      // Checked as a document's rules are: one that does not hold changes nothing. The four
+      // sections are published at rules_activation_tick, half a second ahead, and every holon,
+      // this relay's and each client's, switches on that tick (WD2). The reply: the tick, and
+      // what the block had that is not a rule.
+      const std::string text = arg_str(0);
+      if (text.empty()) {
+        calls->fail(r, "invalid",
+                    "server.rules takes a world: block's text, e.g. \"avatars: { policy: { "
+                    "max_speed: 3 } }\"");
+        return;
+      }
+      cvc::ariadne::Value block;
+      std::string why;
+      if (!cvc::ariadne::parse_value(text, block, &why)) {
+        calls->fail(r, "invalid", "server.rules: " + why);
+        return;
+      }
+      if (block.is_map() && block.find("vehicles")) {
+        calls->fail(r, "invalid",
+                    "server.rules: vehicles: are the document's (a relay makes them at its start)");
+        return;
+      }
+      cvc::ariadne::world_rules next = rules;
+      std::vector<std::string> warnings;
+      if (std::string e = cvc::ariadne::amend_world_block(block, next, &warnings); !e.empty()) {
+        calls->fail(r, "invalid", "server.rules: " + e);
+        return;
+      }
+      const std::uint64_t at = rconf::rules_activation_tick(server_holon.tick());
+      rules = next;
+      rconf::write_room_rules(app, room, rules, at);
+      server_holon.set_avatar_spawns(rules.spawns);
+      const cvc::ariadne::avatar_energy_policy &e = rules.policy.energy;
+      std::printf("[arisrv] rcon: client %s changes the rules from tick %llu: avatars are %s on "
+                  "%s, at most %.1f m/s; energy %s\n",
+                  clients.identity_key(r.pid).c_str(), static_cast<unsigned long long>(at),
+                  rules.avatar().id.c_str(), rules.controller().id.c_str(), rules.policy.max_speed,
+                  e.enabled ? "on" : "off");
+      for (const std::string &w : warnings)
+        std::printf("[arisrv] rules: %s\n", w.c_str());
+      std::fflush(stdout);
+      std::vector<se::value_t> said;
+      for (const std::string &w : warnings)
+        said.push_back(se::value_t(w));
+      calls->result(r.pid, r.id,
+                    se::make_dict({{"at", se::value_t(static_cast<std::int64_t>(at))},
+                                   {"warnings", se::make_list(std::move(said))}}));
       return;
     }
     if (r.fn == "server.regenerate") {

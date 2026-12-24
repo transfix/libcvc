@@ -164,7 +164,8 @@ bool read_avatar_archetypes(cvc::app &app, const std::string &room_id,
 // ---- policy
 
 section_stamp write_avatar_policy(cvc::app &app, const std::string &room_id, const avatar_policy &p,
-                                  std::uint64_t at, std::uint64_t epoch) {
+                                  std::uint64_t at, std::uint64_t epoch,
+                                  const avatar_shared_policy &shared) {
   section_writer w(app, avatar_policy_path(room_id));
   w.set_double({"max_speed"}, p.max_speed);
   w.set_flag({"allow_vertical"}, p.allow_vertical);
@@ -172,12 +173,20 @@ section_stamp write_avatar_policy(cvc::app &app, const std::string &room_id, con
   w.set_flag({"energy", "enabled"}, e.enabled);
   w.set_double({"energy", "force_max"}, e.force_max);
   w.set_double({"energy", "power_max"}, e.power_max);
-  w.set_double({"energy", "power_rest"}, e.power_rest);
+  w.set_double({"energy", "refill_rest"}, e.refill_rest);
+  w.set_double({"energy", "refill_walk"}, e.refill_walk);
+  w.set_double({"energy", "refill_run"}, e.refill_run);
+  w.set_double({"energy", "refill_exhausted"}, e.refill_exhausted);
+  w.set_double({"energy", "power_rest"}, e.refill_walk); // what a client from before them reads
   w.set_double({"energy", "reserve_max"}, e.reserve_max);
   w.set_double({"energy", "transport_cost"}, e.transport_cost);
   w.set_double({"energy", "run_cost"}, e.run_cost);
   w.set({"energy", "empty"}, e.empty == avatar_energy_policy::when_empty::stop ? "stop" : "rest");
   w.set_double({"energy", "recover_fraction"}, e.recover_fraction);
+  w.set_flag({"shared_reserve", "enabled"}, shared.enabled);
+  w.set_double({"shared_reserve", "capacity"}, shared.capacity);
+  w.set_double({"shared_reserve", "regen"}, shared.regen);
+  w.set_double({"shared_reserve", "start"}, shared.start);
   return w.commit(at, epoch);
 }
 
@@ -196,7 +205,15 @@ bool read_avatar_policy(cvc::app &app, const std::string &room_id, avatar_policy
   e.enabled = r.flag({"energy", "enabled"}, e.enabled);
   e.force_max = r.number({"energy", "force_max"}, e.force_max);
   e.power_max = r.number({"energy", "power_max"}, e.power_max);
-  e.power_rest = r.number({"energy", "power_rest"}, e.power_rest);
+  // A relay from before the refill by state wrote one power_rest: each of them.
+  if (r.has({"energy", "power_rest"}) && !r.has({"energy", "refill_walk"})) {
+    const double all = r.number({"energy", "power_rest"}, e.refill_walk);
+    e.refill_rest = e.refill_walk = e.refill_run = e.refill_exhausted = all;
+  }
+  e.refill_rest = r.number({"energy", "refill_rest"}, e.refill_rest);
+  e.refill_walk = r.number({"energy", "refill_walk"}, e.refill_walk);
+  e.refill_run = r.number({"energy", "refill_run"}, e.refill_run);
+  e.refill_exhausted = r.number({"energy", "refill_exhausted"}, e.refill_exhausted);
   e.reserve_max = r.number({"energy", "reserve_max"}, e.reserve_max);
   e.transport_cost = r.number({"energy", "transport_cost"}, e.transport_cost);
   e.run_cost = r.number({"energy", "run_cost"}, e.run_cost); // an older relay's: the default
@@ -204,6 +221,20 @@ bool read_avatar_policy(cvc::app &app, const std::string &room_id, avatar_policy
                                                   : avatar_energy_policy::when_empty::rest;
   e.recover_fraction = r.number({"energy", "recover_fraction"}, e.recover_fraction);
   out = p;
+  return true;
+}
+
+bool read_avatar_shared_policy(cvc::app &app, const std::string &room_id,
+                               avatar_shared_policy &out) {
+  if (!avatar_policy_stamp(app, room_id).written())
+    return false;
+  const section_reader r(app, avatar_policy_path(room_id));
+  avatar_shared_policy s; // a relay from before it wrote none: the default
+  s.enabled = r.flag({"shared_reserve", "enabled"}, s.enabled);
+  s.capacity = r.number({"shared_reserve", "capacity"}, s.capacity);
+  s.regen = r.number({"shared_reserve", "regen"}, s.regen);
+  s.start = r.number({"shared_reserve", "start"}, s.start);
+  out = s;
   return true;
 }
 
@@ -224,6 +255,46 @@ section_stamp write_room_controllers(cvc::app &app, const std::string &room_id,
       names += (names.empty() ? "" : ",") + name;
     }
     w.set({idx(i), "params", "names"}, names); // after the values: a reader takes only these
+    // Its own policy (avatar_policy_override): only the keys it sets, each list after its values.
+    const avatar_policy_override &o = c.policy;
+    std::string top, energy;
+    const auto put_num = [&](std::string &list, bool in_energy, const char *key,
+                             const std::optional<double> &v) {
+      if (!v)
+        return;
+      if (in_energy)
+        w.set_double({idx(i), "policy", "energy", key}, *v);
+      else
+        w.set_double({idx(i), "policy", key}, *v);
+      list += (list.empty() ? "" : ",") + std::string(key);
+    };
+    put_num(top, false, "max_speed", o.max_speed);
+    if (o.allow_vertical) {
+      w.set_flag({idx(i), "policy", "allow_vertical"}, *o.allow_vertical);
+      top += (top.empty() ? "" : ",") + std::string("allow_vertical");
+    }
+    if (o.enabled) {
+      w.set_flag({idx(i), "policy", "energy", "enabled"}, *o.enabled);
+      energy += (energy.empty() ? "" : ",") + std::string("enabled");
+    }
+    put_num(energy, true, "force_max", o.force_max);
+    put_num(energy, true, "power_max", o.power_max);
+    put_num(energy, true, "refill_rest", o.refill_rest);
+    put_num(energy, true, "refill_walk", o.refill_walk);
+    put_num(energy, true, "refill_run", o.refill_run);
+    put_num(energy, true, "refill_exhausted", o.refill_exhausted);
+    put_num(energy, true, "power_rest", o.refill_walk); // what a client from before them reads
+    put_num(energy, true, "reserve_max", o.reserve_max);
+    put_num(energy, true, "transport_cost", o.transport_cost);
+    put_num(energy, true, "run_cost", o.run_cost);
+    put_num(energy, true, "recover_fraction", o.recover_fraction);
+    if (o.empty) {
+      w.set({idx(i), "policy", "energy", "empty"},
+            *o.empty == avatar_energy_policy::when_empty::stop ? "stop" : "rest");
+      energy += (energy.empty() ? "" : ",") + std::string("empty");
+    }
+    w.set({idx(i), "policy", "names"}, top);
+    w.set({idx(i), "policy", "energy", "names"}, energy);
   }
   w.set_uint({"count"}, list.size());
   return w.commit(at, epoch);
@@ -257,6 +328,57 @@ bool read_room_controllers(cvc::app &app, const std::string &room_id,
         break;
       at = comma + 1;
     }
+    // Its own policy: the keys its lists name (none from a relay from before them).
+    const auto listed = [](const std::string &names, const char *key) {
+      const std::string k(key);
+      for (std::size_t at = 0; at <= names.size();) {
+        const std::size_t comma = names.find(',', at);
+        const std::size_t end = comma == std::string::npos ? names.size() : comma;
+        if (names.compare(at, end - at, k) == 0 && end - at == k.size())
+          return true;
+        if (comma == std::string::npos)
+          break;
+        at = comma + 1;
+      }
+      return false;
+    };
+    const std::string top = r.text({k, "policy", "names"});
+    const std::string energy = r.text({k, "policy", "energy", "names"});
+    avatar_policy_override &o = c.policy;
+    if (listed(top, "max_speed"))
+      o.max_speed = r.number({k, "policy", "max_speed"}, 0.0);
+    if (listed(top, "allow_vertical"))
+      o.allow_vertical = r.flag({k, "policy", "allow_vertical"}, false);
+    if (listed(energy, "enabled"))
+      o.enabled = r.flag({k, "policy", "energy", "enabled"}, true);
+    const auto get = [&](const char *key, std::optional<double> &out) {
+      if (listed(energy, key))
+        out = r.number({k, "policy", "energy", key}, 0.0);
+    };
+    get("force_max", o.force_max);
+    get("power_max", o.power_max);
+    // A relay from before the refill by state listed one power_rest and no refill: every state's.
+    if (listed(energy, "power_rest") && !listed(energy, "refill_rest") &&
+        !listed(energy, "refill_walk") && !listed(energy, "refill_run") &&
+        !listed(energy, "refill_exhausted"))
+      for (const auto &[key, field] :
+           {std::pair{"refill_rest", &o.refill_rest}, std::pair{"refill_walk", &o.refill_walk},
+            std::pair{"refill_run", &o.refill_run},
+            std::pair{"refill_exhausted", &o.refill_exhausted}})
+        if (!listed(energy, key))
+          *field = r.number({k, "policy", "energy", "power_rest"}, 0.0);
+    get("refill_rest", o.refill_rest);
+    get("refill_walk", o.refill_walk);
+    get("refill_run", o.refill_run);
+    get("refill_exhausted", o.refill_exhausted);
+    get("reserve_max", o.reserve_max);
+    get("transport_cost", o.transport_cost);
+    get("run_cost", o.run_cost);
+    get("recover_fraction", o.recover_fraction);
+    if (listed(energy, "empty"))
+      o.empty = r.text({k, "policy", "energy", "empty"}) == "stop"
+                    ? avatar_energy_policy::when_empty::stop
+                    : avatar_energy_policy::when_empty::rest;
     list.push_back(std::move(c));
   }
   out = std::move(list);
@@ -270,7 +392,7 @@ void write_room_rules(cvc::app &app, const std::string &room_id, const world_rul
   write_room_physics(app, room_id, r.physics, at, epoch);
   write_room_controllers(app, room_id, r.controllers, at, epoch);
   write_avatar_archetypes(app, room_id, r.archetypes, at, epoch);
-  write_avatar_policy(app, room_id, r.policy, at, epoch);
+  write_avatar_policy(app, room_id, r.policy, at, epoch, r.shared_reserve);
 }
 
 // ---- the world's rate
@@ -302,6 +424,7 @@ world_rules read_room_rules(cvc::app &app, const std::string &room_id) {
   read_room_physics(app, room_id, r.physics);
   read_avatar_archetypes(app, room_id, r.archetypes);
   read_avatar_policy(app, room_id, r.policy);
+  read_avatar_shared_policy(app, room_id, r.shared_reserve);
   read_room_controllers(app, room_id, r.controllers);
   return r;
 }

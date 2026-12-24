@@ -11,6 +11,8 @@
 #include <cvc/state/state.h>    // the run's action time backstop; --mounted's document
 #include <exception>
 #include <fstream>
+#include <map>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -23,6 +25,17 @@ bool has_flag(const HostOptions &o, const char *flag) {
   return std::find(o.extra_flags.begin(), o.extra_flags.end(), flag) != o.extra_flags.end();
 }
 
+// Each line of `text` after `prefix` (a failure with the screen under it has several).
+void print_lines(const char *prefix, const std::string &text) {
+  for (std::size_t start = 0;;) {
+    const std::size_t nl = text.find('\n', start);
+    std::printf("%s%s\n", prefix, text.substr(start, nl - start).c_str());
+    if (nl == std::string::npos)
+      break;
+    start = nl + 1;
+  }
+}
+
 // A warning, without the "ari: " every runtime warning starts with.
 std::string trim_ari(std::string w) {
   if (w.rfind("ari: ", 0) == 0)
@@ -31,6 +44,26 @@ std::string trim_ari(std::string w) {
 }
 
 } // namespace
+
+std::string input_failure(const std::string &why, const std::string &frame) {
+  std::vector<std::string> rows;
+  for (std::size_t start = 0; start < frame.size();) {
+    std::size_t nl = frame.find('\n', start);
+    if (nl == std::string::npos)
+      nl = frame.size();
+    rows.push_back(frame.substr(start, nl - start));
+    start = nl + 1;
+  }
+  while (!rows.empty() && rows.back().empty())
+    rows.pop_back();
+  std::string out = why;
+  if (rows.empty())
+    return out;
+  out += "\nthe screen:";
+  for (const std::string &r : rows)
+    out += "\n| " + r;
+  return out;
+}
 
 DocumentTest::DocumentTest(const HostOptions &o, std::string path)
     : o_(o), path_(std::move(path)),
@@ -48,11 +81,21 @@ DocumentTest::~DocumentTest() {
 
 void DocumentTest::fail(std::string why) { out_.failures.push_back(std::move(why)); }
 
-void DocumentTest::limit_action_time(cvc::app &app) const {
+void DocumentTest::limit_actions(cvc::app &app) const {
   char action_time[32];
   std::snprintf(action_time, sizeof action_time, "%g",
                 o_.action_time >= 0 ? o_.action_time : timeout_);
-  cvc::state::instance(app)("ariadne.limits.action_max_time").value(std::string(action_time));
+  cvc::state &root = cvc::state::instance(app);
+  root("ariadne.limits.action_max_time").value(std::string(action_time));
+  if (o_.max_steps >= 0) // else the app's default, 5000
+    root("ariadne.limits.action_max_steps").value(std::to_string(o_.max_steps));
+}
+
+void DocumentTest::load_warning(const std::string &w) {
+  if (is_optional_requirement_warning(w))
+    out_.notes.push_back(trim_ari(w));
+  else
+    fail("load warning: " + trim_ari(w));
 }
 
 TestOutcome DocumentTest::finish() {
@@ -90,7 +133,7 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
   set_test_run(rt.app(), true); // §13 the load checks what its tests call; stubs.ari imports
   try {
     for (const std::string &w : host.load(load_path))
-      fail("load warning: " + trim_ari(w));
+      load_warning(w);
   } catch (const std::exception &e) {
     fail("load failed: " + trim_ari(e.what()));
   }
@@ -98,7 +141,7 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
     return finish();
 
   // Mounted, its tests are the mount's, once it has opened.
-  std::vector<std::pair<std::string, std::string>> tests = mounted ? decltype(tests){} : rt.tests();
+  std::vector<TestSpec> tests = mounted ? decltype(tests){} : rt.tests();
   // ACV-8: with coverage on, what runs while a test runs (its program, the frames it spans) is
   // credited to that test too, by the document's file and the test's name: lcov's TN.
   coverage_tables *const cov = exec_coverage(rt.app());
@@ -112,6 +155,12 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
     if (cov)
       cov->dsl.set_context(name ? cov->dsl.add_context(cov_file, *name) : 0);
   };
+  // The cases written as input steps (§13), and the one playing now.
+  std::map<std::string, InputScript> inputs = mounted ? decltype(inputs){} : rt.test_inputs();
+  std::optional<InputPlayer> player;
+  if (!inputs.empty())
+    rt.runtime().set_widget_ids(true); // a click: by id finds its widget
+  const auto screen = [&] { return host.screen ? host.screen() : std::string(); };
   bool opened = !mounted;
   std::size_t next = 0; // the next tests: case to start
   bool running = false; // one is running
@@ -128,7 +177,9 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
       std::snprintf(after, sizeof after, "timed out after %g s", timeout_);
       std::string what = after;
       if (running)
-        what += " in test '" + tests[next - 1].first + "'";
+        what += " in test '" + tests[next - 1].name + "'";
+      if (player)
+        what = input_failure(what + " at " + player->where(), screen());
       else if (tests.empty())
         what += " (a document with no tests: block ends with (quit code), or pass --frames N)";
       fail(what);
@@ -149,8 +200,11 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
       if (m != ms.end() && m->mounted) {
         opened = true;
         tests = m->tests;
+        inputs = m->test_inputs;
+        if (!inputs.empty())
+          rt.runtime().set_widget_ids(true);
         for (const std::string &w : m->warnings)
-          fail("load warning: " + trim_ari(w));
+          load_warning(w);
         if (!out_.passed())
           break;
       } else if (m != ms.end() && !m->refused.empty()) {
@@ -161,10 +215,20 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
         continue;
       }
     }
+    if (player) { // the scripted case looks at the frame just drawn: its next step, or a wait
+      const InputPlayer::State st = player->advance();
+      if (st != InputPlayer::State::Running) {
+        how = st == InputPlayer::State::Failed
+                  ? input_failure("failed at " + player->failure(), screen())
+                  : std::string();
+        ended = true;
+        player.reset();
+      }
+    }
     if (ended) {
       in_test(nullptr);
       if (!how.empty())
-        fail("test '" + tests[next - 1].first + "' " + how);
+        fail("test '" + tests[next - 1].name + "' " + how);
       ++out_.tests;
       running = ended = false;
     }
@@ -174,11 +238,30 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
         how = h;
         ended = true;
       };
-      in_test(&tests[next].first);
-      if (mounted)
-        rt.runtime().run_program_in_mount("doc", tests[next++].second, done);
-      else
-        rt.runtime().run_program(tests[next++].second, done);
+      const TestSpec &t = tests[next++];
+      in_test(&t.name); // its coverage context, a script's steps included
+      if (const auto in = inputs.find(t.name); in != inputs.end()) {
+        // Its steps start on the next frame: events go in as this host's loop delivers them,
+        // waits read the document (or, mounted, the application) on the read lane, and a run:
+        // runs as a test's program does, under the run's step cap (a script has no max_steps:).
+        InputHost ih;
+        ih.deliver = host.deliver;
+        ih.locate = host.locate;
+        ih.predicate = [&rt, mounted](const std::string &e) {
+          return rt.runtime().eval_predicate(e, mounted ? "doc" : "");
+        };
+        ih.run = [&rt, mounted](const std::string &p, std::function<void(const std::string &)> d) {
+          if (mounted)
+            rt.runtime().run_program_in_mount("doc", p, std::move(d));
+          else
+            rt.runtime().run_program(p, std::move(d));
+        };
+        player.emplace(in->second, std::move(ih));
+      } else if (mounted) {
+        rt.runtime().run_program_in_mount("doc", t.program, done, t.max_steps);
+      } else {
+        rt.runtime().run_program(t.program, done, t.max_steps);
+      }
     } else if (!running && !tests.empty()) {
       break; // every test has run
     }
@@ -228,11 +311,15 @@ int run_test_documents(const HostOptions &o, const std::string &runtime,
       std::printf("%s %zu - %s # %s\n", r.passed() ? "ok" : "not ok", i + 1, docs[i].c_str(),
                   detail.c_str());
       for (const std::string &f : r.failures)
-        std::printf("# %s\n", f.c_str());
+        print_lines("# ", f);
+      for (const std::string &n : r.notes)
+        std::printf("# note: %s\n", n.c_str());
     } else {
       std::printf("%s %s (%s)\n", r.passed() ? "ok  " : "FAIL", docs[i].c_str(), detail.c_str());
       for (const std::string &f : r.failures)
-        std::printf("     %s\n", f.c_str());
+        print_lines("     ", f);
+      for (const std::string &n : r.notes)
+        std::printf("     note: %s\n", n.c_str());
     }
     std::fflush(stdout);
   }

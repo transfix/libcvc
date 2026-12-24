@@ -44,7 +44,10 @@
 #include <cvc/core/scene_clocks.h>  // SH3: a mounted scene's own clock
 #include <cvc/core/server_clock.h>  // §5.22 the relay's time in the clock's tooltip
 #include <cvc/core/sim_tick.h>      // OW7g: kSimTickQuanta, a tick's quanta
+#include <cvc/core/text.h>          // CV9 a terminal's cells, by grapheme cluster
 #include <cvc/core/thread_pool.h>   // item 2: full type for app.computePool().parallel_for
+#include <cvc/geometry/contour_intrinsics.h> // their providers' kind, in an isolated document
+#include <cvc/geometry/contours.h>
 #include <cvc/image/image.h>        // SH10: the icons a menu item draws
 #include <cvc/image/image_encode.h> // ... written as PNG files
 #include <cvc/net/browser.h>        // OIDC: a fake browser, a browser page
@@ -66,6 +69,7 @@
 #include <cvc/state/state_exec/types.h> // value_t
 #include <cvc/tf/model.h>               // §10 tf_editor: the model the widget edits
 #include <cvc/tf/overlays.h>            // §10 tf_editor: the layers published beside it
+#include <cvc/volume/point_class_intrinsics.h> // their provider's kind, in an isolated document
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -2517,6 +2521,66 @@ TEST(AriadneIsolatedDocs, AHostVerbRegisteredWhileItRunsBindsAtTheNextLoad) {
   EXPECT_EQ(calls, 1);
 }
 
+// The contours and point-classes providers are `any` (td 4.9's provider table): an app that
+// installs them still isolates a document in an `any` group. Registered without a kind they were
+// host_only, and host_only_bindings put every isolated document of such an app in a host group.
+// Their natives, the pinned read of a state path included, run on whichever thread pumps the group,
+// and their bodies run where a spawned child's env is built, a worker in some frames.
+TEST(AriadneIsolatedDocs, ContoursAndPointClassesKeepAnAnyGroup) {
+  namespace se = cvc::state_exec;
+  isolated_env_var force("CVC_EXEC_FORCE_MOVE", "1"); // the group alternates between threads
+  cvc::app app;
+  isolate_documents(app, 2);
+  cvc::install_contour_intrinsics(app);
+  cvc::install_point_class_intrinsics(app);
+  const std::thread::id frame_thread = std::this_thread::get_id();
+  std::mutex mu;
+  std::set<std::thread::id> threads;
+  register_action_intrinsics(
+      app,
+      [&](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+        se::builtins::register_fn(env, "shapes-probe", [&](std::span<const se::value_t>) {
+          std::lock_guard<std::mutex> lock(mu);
+          threads.insert(std::this_thread::get_id());
+          return se::value_t{};
+        });
+      },
+      se::provider_affinity::any);
+  cvc::contour_stack stack;
+  stack.add(2, "axon", {0, 0, 1, 0, 1, 1, 0, 1});
+  stack.add(3, "axon", {0, 0, 1, 0, 0.5, 1});
+  cvc::state::instance(app)("docs.shapes.stack").data(boost::any(stack));
+  Runtime rt(app, "docs.shapes");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  rt.set_channel_policy({}, {}, /*strict=*/true, /*quiet=*/true);
+  rt.set_root(group({text("shapes")}));
+  rt.set_tick_program(R"S((begin (shapes-probe)
+      (state-set "polygons" (get-attr (contours.info "stack") "polygons"))
+      (state-data-set "pc" (point-classes.add nil "seeds" 3 4 5))
+      (state-set "points" (get-attr (point-classes.info "pc") "points"))
+      (state-set "radius" (get-attr (params.defaults "point-classes.class") "radius"))
+      (spawn "(begin (shapes-probe) (state-set \"child\" (get-attr (point-classes.info \"pc\") \"points\")))")))S");
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  EXPECT_EQ(rt.isolation_reason(), "");
+  EXPECT_EQ(rt.isolated_group()->opts().affinity, se::group_affinity::any);
+  for (int frame = 0; frame < 20; ++frame)
+    isolated_frame(app, rt);
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  EXPECT_EQ(rt.isolated_group()->opts().affinity, se::group_affinity::any);
+  EXPECT_EQ(isolated_value(app, "docs.shapes.polygons"), "2");
+  EXPECT_EQ(isolated_value(app, "docs.shapes.points"), "1");
+  EXPECT_EQ(isolated_value(app, "docs.shapes.radius"), "1");
+  EXPECT_EQ(isolated_value(app, "docs.shapes.child"), "1");
+  const unsigned workers = app.exec_pool().threads();
+  std::lock_guard<std::mutex> lock(mu);
+  std::printf("pool threads %u; the tick and its children ran on %zu thread(s)\n", workers,
+              threads.size());
+  if (workers > 0) // a worker pumped the group in some frames: the tick ran there
+    EXPECT_TRUE(std::any_of(threads.begin(), threads.end(),
+                            [&](std::thread::id t) { return t != frame_thread; }));
+}
+
 // S2a.5 (S2-Q4): the teardown of a document whose group is attached (Ariadne never attaches one,
 // S2-Q6, but a host may) is not refused as a held group's: it waits for a worker's pump instead
 // (detach_begin), and the group leaves the pool.
@@ -3688,9 +3752,9 @@ meta: { name: Counter, min_libcvc: "0.0.0" }
 dsl: clew
 functions: |
   defun bump (n)
-    "count" <- + n 1
+    @count <- + n 1
 init: |
-  "count" <- 0
+  @count <- 0
 root:
   - button: Add
     on: !clew bump @count
@@ -4392,7 +4456,7 @@ TEST(AriadneReactive, ARefReadsTypedAndItsPathIsWatched) {
   Runtime rt(app, "ui.demo");
   MockBackend mb;
   rt.set_backend(&mb);
-  ASSERT_TRUE(run_init(app, "ui.demo", "(<- \"n\" 10)", nullptr));
+  ASSERT_TRUE(run_init(app, "ui.demo", "(<- @n 10)", nullptr));
   EXPECT_EQ(cvc::state::instance(app)("ui.demo.n").valueTypeName(), "int");
   Widget w = text("shown");
   w.visible_when = "(> (ref \"n\") 5)";
@@ -4417,7 +4481,7 @@ TEST(AriadneReactive, APredicateAssignsANameButNeverState) {
   Widget local = text("local");
   local.visible_when = "(begin (<- k 7) (> k 5))";
   Widget write = text("write");
-  write.visible_when = "(<- \"x\" 1)";
+  write.visible_when = "(<- @x 1)";
   Widget outer = text("outer");
   outer.visible_when = "(begin (<<- k 1) t)";
   rt.set_root(group({local, write, outer}));
@@ -14647,6 +14711,81 @@ TEST(AriadneRichTextLayout, APictureIsOnePieceAndTheStylesParse) {
   EXPECT_EQ(parse_text_style("Code, BOLD"), text_style::code | text_style::bold);
   EXPECT_EQ(parse_text_style("plain"), 0u);
   EXPECT_EQ(parse_text_style("sparkly bold"), text_style::bold); // an unknown word is skipped
+}
+
+// ---- CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): by grapheme cluster, whatever the bytes ----
+
+namespace {
+// A terminal's measure: cells by cluster, as the FTXUI backend's.
+float term_cells(const std::string &t, unsigned) {
+  int n = 0;
+  for (std::size_t a = 0; a < t.size();) {
+    const std::size_t b = cvc::text::next_grapheme(t, a);
+    n += cvc::text::grapheme_width(t.substr(a, b - a));
+    a = b;
+  }
+  return static_cast<float>(n);
+}
+const std::string kFamily = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D"
+                            "\xF0\x9F\x91\xA7"; // man ZWJ woman ZWJ girl: one emoji
+const std::string kAcute = "\xCC\x81";          // U+0301
+} // namespace
+
+TEST(AriadneRichTextLayout, AClusterIsMeasuredAndCutWhole) {
+  // Three families, no space between: each two cells, so a line three cells wide holds one.
+  const RichLayout l =
+      layout_rich_text({rich_run(kFamily + kFamily + kFamily)}, 3.0f, 0, term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{kFamily, kFamily, kFamily}));
+  EXPECT_FLOAT_EQ(l.width, 2.0f);
+  // An accented e is one cell, its accent never on a line without it.
+  const std::string e = "e" + kAcute;
+  const RichLayout acc = layout_rich_text({rich_run(e + e + e)}, 2.0f, 0, term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(acc), (std::vector<std::string>{e + e, e}));
+  // max_lines' ellipsis takes whole clusters off too.
+  const RichLayout cut = layout_rich_text({rich_run(kFamily + kFamily + " more")}, 4.0f, 1,
+                                          term_cells, rich_picture, "~");
+  EXPECT_EQ(rich_lines(cut), (std::vector<std::string>{kFamily + "|~"}));
+}
+
+TEST(AriadneRichTextLayout, AClusterSplitBetweenRunsStaysWithItsFirstRun) {
+  // The accent in a bold run of its own, and an emoji sequence whose second half is italic: each
+  // is one cluster, so it is measured once and drawn in the style its first character has.
+  const std::string man_zwj = "\xF0\x9F\x91\xA8\xE2\x80\x8D", woman = "\xF0\x9F\x91\xA9";
+  const RichLayout l =
+      layout_rich_text({rich_run("cafe"), rich_run(kAcute + " ok", text_style::bold),
+                        rich_run(" " + man_zwj), rich_run(woman + "!", text_style::italic)},
+                       0.0f, 0, term_cells, rich_picture);
+  ASSERT_EQ(l.lines.size(), 1u);
+  const std::vector<RichPiece> &p = l.lines[0].pieces;
+  ASSERT_EQ(p.size(), 4u);
+  EXPECT_EQ(p[0].text, "cafe" + kAcute);
+  EXPECT_EQ(p[0].run, 0u);
+  EXPECT_FLOAT_EQ(p[0].w, 4.0f);
+  EXPECT_EQ(p[1].text, " ok");
+  EXPECT_EQ(p[2].text, " " + man_zwj + woman);
+  EXPECT_FLOAT_EQ(p[2].w, 3.0f); // a space, then one emoji
+  EXPECT_EQ(p[3].text, "!");
+  EXPECT_EQ(p[3].run, 3u);
+  EXPECT_FLOAT_EQ(l.width, 11.0f);
+}
+
+TEST(AriadneRichTextLayout, MalformedBytesAreReplacementCharactersAndALoneCrBreaks) {
+  const std::string bad = "\xFF", replacement = "\xEF\xBF\xBD"; // U+FFFD
+  const RichLayout l = layout_rich_text({rich_run("a" + bad + "b one\rtwo\r\nthree")}, 0.0f, 0,
+                                        term_cells, rich_picture);
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{"a" + replacement + "b one", "two", "three"}));
+}
+
+TEST(AriadneRichTextLayout, ZeroWidthClustersBeforeAnEllipsisAreTakenOffInOnePass) {
+  // 50,000 zero-width spaces after "abcde" fill no cell; the ellipsis has to take them all off,
+  // then the e. Found one at a time from the piece's start, that was quadratic.
+  std::string zw;
+  for (int i = 0; i < 50000; ++i)
+    zw += "\xE2\x80\x8B";
+  const RichLayout l =
+      layout_rich_text({rich_run("abcde" + zw + " more")}, 5.0f, 1, term_cells, rich_picture, "~");
+  EXPECT_EQ(rich_lines(l), (std::vector<std::string>{"abcd|~"}));
+  EXPECT_TRUE(l.cut);
 }
 
 TEST(AriadneRichText, LiteralRunsReachTheBackendStyledWithTheirLinks) {

@@ -62,6 +62,7 @@
         "children": {"$ref": "#/$defs/widget_list"},
         "context_menu": {"$ref": "#/$defs/context_menu"},
         "main_window": {"$ref": "#/$defs/main_window"},
+        "theme": {"$ref": "#/$defs/theme", "description": "A UI theme: a document holding only meta: and theme: is one (docs/roadmap/ARIADNE_THEMES.md 3.1)."},
         "front": {
           "$ref": "#/$defs/string",
           "description": "The state key that names the application in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, 4.14)."
@@ -316,9 +317,15 @@
         "tests": {
           "anyOf": [
             {"type": "null"},
-            {"type": "object", "patternProperties": {"^.*$": {"type": "string", "minLength": 1}}}
+            {"type": "object", "patternProperties": {"^.*$": {"anyOf": [
+              {"type": "string", "minLength": 1},
+              {"type": "object", "required": ["run"], "additionalProperties": false,
+               "properties": {"run": {"type": "string", "minLength": 1},
+                              "max_steps": {"type": "integer", "minimum": 0}}},
+              {"$ref": "#/$defs/input_script"}
+            ]}}}
           ],
-          "description": "name: program; ari test runs each."
+          "description": "name: program, name: {run: program, max_steps: N}, or a list of input steps (docs/ARIADNE.md §13, scripted input); ari test runs each."
         },
         "needs": {
           "$ref": "#/$defs/strings",
@@ -352,16 +359,83 @@
           "type": ["object", "string"],
           "description": "For a host that joins a relay: the relay's URL alone, or a map with url:."
         },
-        "world": {
-          "type": ["object", "null"],
-          "description": "The world's rules (vehicles, spawns, ...), read by the world runtime; a bare world: sets none."
-        }
+        "world": {"$ref": "#/$defs/world_block"}
       },
       "patternProperties": {"^x-": true},
       "additionalProperties": false
     },
     "string": {"type": "string"},
     "scalar": {"type": ["string", "number", "boolean"], "description": "A scalar the loader reads as text."},
+    "input_script": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/input_step"},
+      "description": "Scripted input (docs/ARIADNE.md §13): steps ari test plays, one a frame."
+    },
+    "input_step": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "description": "One step: a map of one key.",
+      "properties": {
+        "key": {
+          "anyOf": [{"$ref": "#/$defs/scalar"}, {"type": "array", "items": {"$ref": "#/$defs/scalar"}, "minItems": 1}],
+          "description": "A key (Tab, Return, Escape, Shift+F10, Ctrl+S, a), or a list of them, one a frame."
+        },
+        "type": {"$ref": "#/$defs/scalar", "description": "Text typed in one frame, a character an event."},
+        "click": {"$ref": "#/$defs/input_target"},
+        "hover": {"$ref": "#/$defs/input_target"},
+        "wheel": {
+          "type": "object",
+          "required": ["at"],
+          "properties": {
+            "at": {"$ref": "#/$defs/input_target"},
+            "up": {"type": "integer", "minimum": 1},
+            "down": {"type": "integer", "minimum": 1},
+            "timeout": {"type": "number", "exclusiveMinimum": 0}
+          },
+          "additionalProperties": false
+        },
+        "wait": {
+          "anyOf": [
+            {"type": "integer", "minimum": 0},
+            {"type": "string", "pattern": "^\\("},
+            {
+              "type": "object",
+              "properties": {
+                "frames": {"type": "integer", "minimum": 0},
+                "until": {"type": "string", "minLength": 1},
+                "text": {"$ref": "#/$defs/scalar"},
+                "gone": {"$ref": "#/$defs/scalar"},
+                "id": {"$ref": "#/$defs/scalar"},
+                "timeout": {"type": "number", "exclusiveMinimum": 0}
+              },
+              "additionalProperties": false
+            }
+          ],
+          "description": "Frames to wait, an expression to wait for, or {frames:}, {until:}, {text:}, {gone:} or {id:}."
+        },
+        "run": {"type": "string", "minLength": 1, "description": "A program, run as a test is."}
+      },
+      "additionalProperties": false
+    },
+    "input_target": {
+      "anyOf": [
+        {"$ref": "#/$defs/scalar"},
+        {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
+        {
+          "type": "object",
+          "properties": {
+            "id": {"$ref": "#/$defs/scalar"},
+            "text": {"$ref": "#/$defs/scalar"},
+            "cell": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
+            "button": {"enum": ["left", "middle", "right"]},
+            "timeout": {"type": "number", "exclusiveMinimum": 0}
+          },
+          "additionalProperties": false
+        }
+      ],
+      "description": "A widget by its id:, a cell [column, row], or {id:}, {text:} or {cell:}."
+    },
     "state_tree": {
       "type": ["object", "null"],
       "description": "A state: block's keys (docs/ARIADNE.md §5.3): each a path segment (dots allowed; a top-level one may start with / for the app root), its value written as spelled, a list of scalars joined by commas, nothing (or an empty block) as \"\", a map one level deeper. The names are the document's own, so the keys are open.",
@@ -386,6 +460,177 @@
     "predicate": {
       "type": ["string", "boolean", "number"],
       "description": "A state_exec predicate the read lane re-evaluates each frame."
+    },
+    "world_block": {
+      "type": ["object", "null"],
+      "description": "The world's rules (world_rules.h; ARIADNE_WORLDS.md sections 2 and 3): the avatars a participant may be, the policy they move and spend under, the controllers that walk them, the vehicles and where everyone starts. A bare world: sets none.",
+      "properties": {
+        "avatars": {
+          "type": "object",
+          "properties": {
+            "archetypes": {
+              "type": "object",
+              "description": "The avatars a participant may be, by id; replaces the default list. The first person is every avatar's until its participant picks another.",
+              "patternProperties": {"^.*$": {"$ref": "#/$defs/world_archetype"}}
+            },
+            "policy": {"$ref": "#/$defs/world_policy"},
+            "shared_reserve": {
+              "type": "object",
+              "description": "The room's shared reserve (avatar_shared_policy; ARIADNE_WORLDS.md section 18.13): what every battery refills from. Each number 0 or more, start at most capacity.",
+              "properties": {
+                "enabled": {"$ref": "#/$defs/flag", "description": "Off: each battery refills from nowhere, at its state's rate."},
+                "capacity": {"type": "number", "minimum": 0, "description": "J: the most it holds."},
+                "regen": {"type": "number", "minimum": 0, "description": "W: what it regains of its own."},
+                "start": {"type": "number", "minimum": 0, "description": "J: what it holds when made or turned on."}
+              },
+              "additionalProperties": false
+            },
+            "start": {
+              "type": "array",
+              "description": "People the world starts with (person_start, world_rules.h; ARIADNE_WORLDS.md section 18.4): server-owned people a navigator drives (nav@1) or that stand (none), each walking at most its controller's max_speed.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "archetype": {"type": "string", "description": "An avatar archetype that is a person; left out, the first person."},
+                  "count": {"type": "number", "minimum": 1, "maximum": 256, "description": "How many (1 to 256); named name 1, name 2, ... when more than one."},
+                  "name": {"type": "string"},
+                  "team": {"type": "number"},
+                  "color": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 3, "maxItems": 3, "description": "[r, g, b], each from 0 to 1; left out, the team's."},
+                  "driver": {"enum": ["nav@1", "none"], "description": "nav@1 (the default) walks it; none stands it where it starts."},
+                  "policy": {"type": "string", "description": "Its navigator's policy: builtin (the default) or a .cvcnav's path."},
+                  "speed": {"type": "number", "exclusiveMinimum": 0, "description": "Its walking speed, m/s; at most its controller's max_speed."},
+                  "at": {"$ref": "#/$defs/vec2", "description": "Where it starts, [x, y]; left out, a free point drawn from seed."},
+                  "heading": {"type": "number", "description": "Degrees from +x."},
+                  "goal": {"$ref": "#/$defs/vec2", "description": "Where it walks to and stays."},
+                  "route": {"type": "array", "items": {"$ref": "#/$defs/vec2"}, "minItems": 1, "description": "The points it walks along (not with goal:)."},
+                  "loop": {"type": "boolean", "description": "Back to route's first point and round again."},
+                  "reach": {"type": "number", "exclusiveMinimum": 0, "description": "Metres within which a point counts as reached."},
+                  "seed": {"type": "number", "description": "Draws its free points."}
+                },
+                "additionalProperties": false
+              }
+            },
+            "catalog": {"description": "Not read yet: the relay seeds its default catalog (WD6)."}
+          },
+          "additionalProperties": false
+        },
+        "controllers": {
+          "type": "object",
+          "description": "The controllers by id (kernel@version), added to the defaults walker@1 and walker@2 or replacing one by id.",
+          "patternProperties": {"^.*$": {"$ref": "#/$defs/world_controller"}}
+        },
+        "vehicles": {
+          "type": ["object", "null"],
+          "description": "The vehicles a world offers: archetypes:, intents:, poses:, start: (world_rules.h)."
+        },
+        "spawns": {"description": "Where avatars and vehicles start (spawn_rules, world_rules.h)."}
+      },
+      "additionalProperties": false
+    },
+    "world_archetype": {
+      "type": "object",
+      "properties": {
+        "body": {
+          "type": "object",
+          "description": "The avatar's box: kg and m, each above 0; density in kg/m^3.",
+          "properties": {
+            "mass": {"type": "number"},
+            "width": {"type": "number"},
+            "height": {"type": "number"},
+            "density": {"type": "number"}
+          },
+          "additionalProperties": false
+        },
+        "controllers": {
+          "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+          "description": "The controllers it allows, by id; the first is the avatar's."
+        },
+        "vehicle": {"type": "string", "description": "A vehicle archetype's id: a participant with this archetype drives that vehicle for good."},
+        "skin": {
+          "anyOf": [
+            {"type": "string"},
+            {
+              "type": "object",
+              "properties": {"file": {"type": "string"}, "texture": {"type": "string"}},
+              "additionalProperties": false
+            }
+          ],
+          "description": "A humanoid@1 person drawn as a character: an SKN file's name, or {file:, texture:}."
+        }
+      },
+      "additionalProperties": false
+    },
+    "world_policy": {
+      "type": "object",
+      "description": "What every avatar moves and spends under (avatar_policy): each key given replaces the default. A controller's own policy: puts its keys over these.",
+      "properties": {
+        "max_speed": {"type": "number", "description": "The veto: the fastest an intent may ask an avatar to move horizontally (m/s, 0 or more)."},
+        "allow_vertical": {"$ref": "#/$defs/flag", "description": "Whether an intent may ask to move vertically (gravity owns z)."},
+        "energy": {"$ref": "#/$defs/world_energy"}
+      },
+      "additionalProperties": false
+    },
+    "world_energy": {
+      "type": "object",
+      "description": "The energy budget (avatar_energy_policy): each number 0 or more.",
+      "properties": {
+        "enabled": {"$ref": "#/$defs/flag", "description": "Off: only force_max limits a push."},
+        "force_max": {"type": "number", "description": "N: the most the legs push."},
+        "power_max": {"type": "number", "description": "W: the most an avatar may draw."},
+        "power_rest": {"type": "number", "description": "W: one refill for every state (each refill_* the map leaves out), as before the refill by state."},
+        "refill_rest": {"type": "number", "description": "W: what refills the battery standing still (under 0.1 m/s), from the room's shared reserve."},
+        "refill_walk": {"type": "number", "description": "W: and walking (up to 5% past the controller's walk_speed)."},
+        "refill_run": {"type": "number", "description": "W: and running."},
+        "refill_exhausted": {"type": "number", "description": "W: and exhausted (an empty battery not yet back to recover_fraction): all an empty `rest` avatar spends."},
+        "reserve_max": {"type": "number", "description": "J: a full battery."},
+        "transport_cost": {"type": "number", "description": "Carrying the body walking costs this x m g |v|."},
+        "run_cost": {"type": "number", "description": "And running, at the controller's run_speed (rising from transport_cost at its walk_speed)."},
+        "empty": {"enum": ["rest", "stop"], "description": "An empty battery: rest (slow to what refill_exhausted carries) or stop (until recover_fraction is back)."},
+        "recover_fraction": {"type": "number", "description": "From 0 to 1: the share of the reserve that ends exhaustion."}
+      },
+      "additionalProperties": false
+    },
+    "world_controller": {
+      "type": ["object", "null"],
+      "properties": {
+        "kernel": {"type": "string", "description": "walker or humanoid; left out, the id's (walker@2: walker)."},
+        "version": {"type": "integer", "minimum": 1, "description": "Left out, the id's (walker@2: 2)."},
+        "params": {
+          "type": ["object", "null"],
+          "description": "The kernel's knobs: walk_speed and run_speed (what the walk keys ask, and with the run key held), walker@2's swimming, humanoid@1's max_vx, max_vy, max_wz, k_yaw.",
+          "patternProperties": {"^.*$": {"type": "number"}}
+        },
+        "policy": {"$ref": "#/$defs/world_policy_override"}
+      },
+      "additionalProperties": false
+    },
+    "world_policy_override": {
+      "type": ["object", "null"],
+      "description": "The controller's own policy over avatars: policy: (avatar_policy_override): its avatars' speed limit, energy caps, refill, reserve and prices. Each key left out, or given as ~, is the room's.",
+      "properties": {
+        "max_speed": {"type": ["number", "null"]},
+        "allow_vertical": {"anyOf": [{"$ref": "#/$defs/flag"}, {"type": "null"}]},
+        "energy": {
+          "type": ["object", "null"],
+          "properties": {
+            "enabled": {"anyOf": [{"$ref": "#/$defs/flag"}, {"type": "null"}]},
+            "force_max": {"type": ["number", "null"]},
+            "power_max": {"type": ["number", "null"]},
+            "power_rest": {"type": ["number", "null"]},
+            "refill_rest": {"type": ["number", "null"]},
+            "refill_walk": {"type": ["number", "null"]},
+            "refill_run": {"type": ["number", "null"]},
+            "refill_exhausted": {"type": ["number", "null"]},
+            "reserve_max": {"type": ["number", "null"]},
+            "transport_cost": {"type": ["number", "null"]},
+            "run_cost": {"type": ["number", "null"]},
+            "empty": {"enum": ["rest", "stop", null]},
+            "recover_fraction": {"type": ["number", "null"]}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
     },
     "flag": {
       "description": "A boolean in any spelling the loader reads: true/false, yes/no, on/off, y/n (any case), 1/0.",
@@ -1129,6 +1374,237 @@
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
         "^x-": true
       },
+      "additionalProperties": false
+    },
+    "theme": {
+      "type": "object",
+      "description": "A UI theme (docs/roadmap/ARIADNE_THEMES.md 3.1, appendix A). A document that holds only meta: and theme: is a theme, read and never run: no value may start with ( or be tagged !clew. In any other document the loader ignores the block, with a warning.",
+      "properties": {
+        "base": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$", "description": "The id of an installed theme this one builds on: its values lie under this one's, key by key (a chain of at most 4)."},
+        "license": {"$ref": "#/$defs/string", "description": "An SPDX licence id."},
+        "credits": {
+          "type": "array",
+          "description": "One entry for each picture, video and font the theme carries.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": {"$ref": "#/$defs/string", "description": "A path inside the theme's directory."},
+              "author": {"$ref": "#/$defs/scalar"},
+              "license": {"$ref": "#/$defs/string"},
+              "source": {"$ref": "#/$defs/scalar"}
+            },
+            "patternProperties": {"^x-": true},
+            "additionalProperties": false
+          }
+        },
+        "native": {"$ref": "#/$defs/flag", "description": "Built-in themes only: a host keeps its own look (ImGui's and tvision's) and applies only what is changed over it."},
+        "default_variant": {"enum": ["dark", "light"], "description": "The variant shown when the user asks for neither (the first given when left out)."},
+        "metrics": {"$ref": "#/$defs/theme_metrics"},
+        "fonts": {"$ref": "#/$defs/theme_fonts"},
+        "imgui": {
+          "type": "object",
+          "description": "Exact ImGui style colours that win over the roles' mapping.",
+          "properties": {
+            "colors": {
+              "type": "object",
+              "description": "An ImGuiCol_ name without its prefix, to a colour.",
+              "patternProperties": {"^[A-Za-z]+$": {"$ref": "#/$defs/theme_color"}},
+              "additionalProperties": false
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "variants": {
+          "type": "object",
+          "properties": {
+            "dark": {"$ref": "#/$defs/theme_variant"},
+            "light": {"$ref": "#/$defs/theme_variant"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_color": {
+      "type": "string",
+      "pattern": "^\\s*#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\\s*$",
+      "description": "A theme's colour: #rrggbb, or #rrggbbaa with its opacity."
+    },
+    "theme_variant": {
+      "type": "object",
+      "description": "One variant of a theme: its colour roles, and what it gives over the theme's metrics and fonts.",
+      "properties": {
+        "colors": {
+          "type": "object",
+          "description": "Colour roles (ARIADNE_THEMES.md 3.2): background, surface, text and accent are required unless the base gives them; the rest are derived when left out.",
+          "patternProperties": {"^(background|surface|raised|title|title_active|text|muted|border|control|accent|on_accent|selection|focus|link|info|success|warning|error|on_info|on_success|on_warning|on_error|code|scrim|c0|c1|c2|c3|c4|c5|c6|c7)$": {"$ref": "#/$defs/theme_color"}, "^x-": true},
+          "additionalProperties": false
+        },
+        "metrics": {"$ref": "#/$defs/theme_metrics"},
+        "fonts": {"$ref": "#/$defs/theme_fonts"},
+        "main_window": {"$ref": "#/$defs/theme_main_window"},
+        "terminal": {
+          "type": "object",
+          "description": "Terminal colours (ARIADNE_THEMES.md 3.8).",
+          "properties": {
+            "ansi": {
+              "type": "object",
+              "description": "A role's colour in a 16-colour terminal and under terminal: own: an ANSI name, default (the terminal's own), or an xterm 256-colour index.",
+              "patternProperties": {"^(background|surface|raised|title|title_active|text|muted|border|control|accent|on_accent|selection|focus|link|info|success|warning|error|on_info|on_success|on_warning|on_error|code|scrim|c0|c1|c2|c3|c4|c5|c6|c7)$": {"$ref": "#/$defs/theme_ansi"}, "^x-": true},
+              "additionalProperties": false
+            },
+            "palette": {
+              "type": "object",
+              "description": "The palette a terminal whose palette the shell sets (xterm.js in ari.html) takes.",
+              "properties": {
+                "foreground": {"$ref": "#/$defs/theme_color"},
+                "background": {"$ref": "#/$defs/theme_color"},
+                "cursor": {"$ref": "#/$defs/theme_color"},
+                "colors": {"type": "array", "items": {"$ref": "#/$defs/theme_color"}, "minItems": 16, "maxItems": 16}
+              },
+              "required": ["foreground", "background", "cursor", "colors"],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            },
+            "frame": {"$ref": "#/$defs/theme_frame"},
+            "frame_focused": {"$ref": "#/$defs/theme_frame"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "canvas": {
+          "type": "object",
+          "properties": {
+            "ink": {"$ref": "#/$defs/theme_color", "description": "What a shape with neither fill nor stroke draws in (text when left out)."},
+            "paper": {"$ref": "#/$defs/theme_color", "description": "What a canvas: widget clears to (transparent when left out)."}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_ansi": {
+      "anyOf": [
+        {"enum": ["default", "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "bright_black", "bright_red", "bright_green", "bright_yellow", "bright_blue", "bright_magenta", "bright_cyan", "bright_white"]},
+        {"type": "integer", "minimum": 0, "maximum": 255},
+        {"type": "string", "pattern": "^\\s*(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\s*$"}
+      ]
+    },
+    "theme_frame": {"enum": ["rounded", "light", "heavy", "double"], "description": "FTXUI's frame style."},
+    "theme_metrics": {
+      "type": "object",
+      "description": "Style metrics in px at UI size 100 %, each clamped to its range (ARIADNE_THEMES.md 3.4).",
+      "properties": {
+        "window_rounding": {"type": "number"},
+        "control_rounding": {"type": "number"},
+        "window_border": {"type": "number"},
+        "control_border": {"type": "number"},
+        "indent": {"type": "number"},
+        "scrollbar": {"type": "number"},
+        "window_padding": {"$ref": "#/$defs/theme_pair"},
+        "control_padding": {"$ref": "#/$defs/theme_pair"},
+        "spacing": {"$ref": "#/$defs/theme_pair"},
+        "inner_spacing": {"$ref": "#/$defs/theme_pair"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_pair": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+    "theme_fonts": {
+      "type": "object",
+      "properties": {
+        "ui": {"$ref": "#/$defs/theme_font"},
+        "mono": {"$ref": "#/$defs/theme_font"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_font": {
+      "type": "object",
+      "properties": {
+        "family": {"$ref": "#/$defs/string"},
+        "size": {"type": "number", "description": "px at UI size 100 %."},
+        "weight": {"type": "number", "description": "100 to 900."},
+        "files": {
+          "type": "object",
+          "description": "Paths inside the theme's directory.",
+          "properties": {
+            "regular": {"$ref": "#/$defs/string"},
+            "bold": {"$ref": "#/$defs/string"},
+            "italic": {"$ref": "#/$defs/string"},
+            "bold_italic": {"$ref": "#/$defs/string"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_main_window": {
+      "type": "object",
+      "description": "A theme's look behind the windows (ARIADNE_THEMES.md 3.7): main_window:'s look, its sources paths inside the theme's directory.",
+      "properties": {
+        "show": {"enum": ["image", "video", "color", "colour", "gradient"]},
+        "image": {
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {"src": {"$ref": "#/$defs/string"}, "fit": {"$ref": "#/$defs/main_window_fit"}},
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "video": {
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {
+                "src": {"$ref": "#/$defs/string"},
+                "fit": {"$ref": "#/$defs/main_window_fit"},
+                "loop": {"$ref": "#/$defs/flag"},
+                "muted": {"$ref": "#/$defs/flag"}
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "color": {"$ref": "#/$defs/theme_color"},
+        "colour": {"$ref": "#/$defs/theme_color"},
+        "gradient": {
+          "type": "object",
+          "properties": {
+            "angle": {"type": "number"},
+            "colors": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"$ref": "#/$defs/theme_color"},
+                  {
+                    "type": "object",
+                    "properties": {"color": {"$ref": "#/$defs/theme_color"}, "at": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "required": ["color"],
+                    "patternProperties": {"^x-": true},
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
       "additionalProperties": false
     },
     "main_window_fit": {

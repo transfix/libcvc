@@ -361,16 +361,41 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
       {"(<- x (y <- z))", "x <- (y <- z)"},
       {"(<- x (<- y z))", "x <- (<- y z)"},
       {"(<- a b c)", "<- a b c"},
-      {"(ref name)", "ref name"},
+      {"(ref name)", "@{name}"},
       {"(ref \"a.b\")", "@a.b"},
       {"(ref \"a b\")", "@\"a b\""},
       {"(ref \"@p\")", "@\"@p\""},
       {"(ref (f x))", "@(f x)"},
       {"(ref (ref \"p\"))", "@@p"},
       {"(ref 'x)", "@'x"},
-      {"(ref ())", "ref ()"},
+      {"(ref ())", "@{()}"},
       {"(f (x <- y))", "f (x <- y)"},
       {"((f x) y)", "(f x) y"},
+      // The clew sugar (Joe, 2026-12-20), in both spellings.
+      {"(at row 0)", "row[0]"},
+      {"(at raster x y)", "raster[x, y]"},
+      {"(at (at m i) j)", "m[i][j]"},
+      {"(at row (+ i 1))", "row[(+ i 1)]"}, // S2 writes it infix
+      {"(at (f a) 0)", "(f a)[0]"},
+      {"(at (quote x) 0)", "'x[0]"},
+      {"(quote (at x 0))", "'(at x 0)"},
+      {"(at (ref \"t.l\") 0)", "@t.l[0]"},
+      {"(at (~ x) 0)", "(~ x)[0]"},
+      {"(~ (at x 0))", "~x[0]"},
+      {"(~ x)", "~x"},
+      {"(~ (f a))", "~(f a)"},
+      {"(quote (~ x))", "'~x"},
+      {"(ref (~ x))", "@(~ x)"},
+      {"(at x)", "at x"},
+      {"(ref \"t.row\" i)", "@t.row.{i}"},
+      {"(ref \"t\" (+ i 1) \"v\")", "@t.{(+ i 1)}.v"},
+      {"(ref p)", "@{p}"},
+      {"(ref a b)", "@{a}.{b}"},
+      {"(ref \"a\" \"b\")", "@a.{\"b\"}"},
+      {"(ref \"a.\" i)", "@{\"a.\"}.{i}"},
+      {"(ref \"t\" (ref \"cur\" k))", "@t.{@cur.{k}}"},
+      {"(<- (at row 0) 1)", "row[0] <- 1"},
+      {"(<- (ref \"t.row\" i) (at row 0))", "@t.row.{i} <- row[0]"},
   };
   for (const auto &[src, want] : cases) {
     const se::value_t v = se::parse(src);
@@ -402,6 +427,10 @@ TEST(StateExecPrinter, EachAtomReadsBackAsItself) {
       {se::value_t(se::bytes_value{std::string("\0\xff\"\\a", 5)}), "b\"\\x00\\xff\\\"\\\\a\""},
       {se::value_t(se::symbol{"a-b?"}), "a-b?"},
       {se::value_t(se::symbol{"a@b"}), "a@b"},
+      {se::value_t(se::symbol{"<<"}), "<<"},
+      {se::value_t(se::symbol{"||"}), "||"},
+      {se::value_t(se::symbol{"~"}), "~"},
+      {se::value_t(se::symbol{"a~b"}), "a~b"},
       {se::value_t(se::symbol{"caf\xC3\xA9"}), "caf\xC3\xA9"},
   };
   for (const auto &[atom, want] : atoms) {
@@ -422,8 +451,8 @@ TEST(StateExecPrinter, EachAtomReadsBackAsItself) {
 // Strict, the printer refuses what wouldn't read back as itself. Not strict, it writes it as
 // to_string shows it.
 TEST(StateExecPrinter, StrictRefusesWhatCannotReadBack) {
-  for (const char *name :
-       {"", "a b", "12", "1.5", "inf", "nil", "true", "#f", "(x", "'q", "@p", ";c", "x)y"}) {
+  for (const char *name : {"",   "a b", "12",  "1.5", "inf", "nil", "true", "#f",  "(x",  "'q",
+                           "@p", ";c",  "x)y", "0x1", "017", "~x",  "a[0]", "{x}", "a,b", "a}"}) {
     const se::value_t sym(se::symbol{name});
     EXPECT_THROW(se::print_source(sym), std::invalid_argument) << name;
     se::print_options loose;
@@ -544,6 +573,17 @@ TEST(StateExecConverter, KeepsCommentsAndBlankLinesBothWays) {
   EXPECT_EQ(to_clew_text(back), clew);
 }
 
+// A blank line before a comment at the end of a script or a list stays; one with no comment after
+// it goes.
+TEST(StateExecConverter, KeepsABlankLineBeforeAnEndComment) {
+  EXPECT_EQ(to_clew_text("(set a 1) ; one\n\n; last\n\n"), "set a 1 ; one\n\n; last\n");
+  EXPECT_EQ(to_sexp_text("set a 1 ; one\n\n; last\n\n"), "(set a 1) ; one\n\n; last\n");
+  EXPECT_EQ(to_clew_text("(begin\n  (f x)\n\n  ; end\n)"), "begin\n  f x\n\n  ; end\n");
+  EXPECT_EQ(to_sexp_text("begin\n  f x\n\n  ; end\n"), "(begin\n  (f x)\n\n  ; end\n)\n");
+  EXPECT_EQ(to_clew_text("(set a 1)\n\n\n"), "set a 1\n");
+  EXPECT_EQ(to_clew_text("(begin\n  (f x)\n\n)"), "begin\n  f x\n");
+}
+
 // Comments beside atoms, in a quoted list, in an assignment's value, before a list's head (it
 // goes before the list), and after a list's last element.
 TEST(StateExecConverter, KeepsCommentsInEveryPlace) {
@@ -582,6 +622,10 @@ TEST(StateExecConverter, RefusesToDropAComment) {
   for (se::text_dialect to : kDialects)
     EXPECT_THROW(convert(deep, se::text_dialect::sexp, to), std::runtime_error) << name_of(to);
   EXPECT_THROW(to_clew_text("(f"), se::parse_error);
+  // The printer writes [ ] and { } on one line, so a comment inside them has nowhere to go.
+  for (const char *src : {"(f a[0 ; c\n])", "(f {g ; c\n x})"})
+    for (se::text_dialect to : kDialects)
+      EXPECT_THROW(convert(src, se::text_dialect::sexp, to), se::parse_error) << src;
 }
 
 // Every corpus script that reads converts to clew and back, at the default width and a narrow

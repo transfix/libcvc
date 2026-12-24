@@ -102,7 +102,8 @@ one. They are small and synchronous, so plain natives, not jobs.
 `register_contour_intrinsics(env, ictx, app)` binds them in one environment (`cvc exec`, a pycvc
 `Exec`, a test). `install_contour_intrinsics(app)` adds them to the app's own action-intrinsic
 providers (key `cvc.contours`), so every program lane of that app's Ariadne documents gets them and
-no other app's do.
+no other app's do. The provider's kind is `any`, so an isolated document of that app keeps an `any`
+group (`STATE_EXEC_THREADED.md` 4.9).
 
 ### pycvc (`bindings/pycvc/pycvc_contours.i`)
 
@@ -199,7 +200,7 @@ class listed twice reads once.
 An edit stores its result back: `(state-data-set "g.points" (point-classes.add "g.points" "seeds"
 3 4 5))`. `register_point_class_intrinsics(env, ictx, app)` binds them in one environment;
 `install_point_class_intrinsics(app)` adds them as the app's own keyed provider
-(`cvc.point-classes`). As with contours, no intrinsic reads or writes files: the DSL deals with
+(`cvc.point-classes`), of kind `any` as the contours' is. As with contours, no intrinsic reads or writes files: the DSL deals with
 point classes on the state tree (a data object, `cvc::point_classes`), and `read_point_classes` /
 `write_point_classes`, pycvc or a node's request moves them between files and the tree.
 

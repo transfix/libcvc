@@ -203,12 +203,18 @@ bool posted(cvc::app &app, const std::string &part) {
 // ---- the lists ------------------------------------------------------------------------------
 
 TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
-  for (const char *ok :
-       {"a.ari", "a.aria", "p.png", "p.JPG", "p.jpeg", "m.glb", "m.off", "v.rawiv", "v.mrc",
-        "c.contour", "c.ser", "c.cvcc", "g.vgr", "t.json", "mol.pdb", "mol.cif", "mol.mmcif",
-        "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
+  for (const char *ok : {"a.ari",     "a.aria",   "p.png",
+                         "p.JPG",     "p.jpeg",   "m.glb",
+                         "m.off",     "m.ply",    "m.STL",
+                         "v.rawiv",   "v.mrc",    "c.contour",
+                         "c.ser",     "c.cvcc",   "g.vgr",
+                         "t.json",    "mol.pdb",  "mol.cif",
+                         "mol.mmcif", "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
     EXPECT_EQ(sandbox_format_refusal(ok), "") << ok;
-  for (const char *off : {"m.obj", "m.vtk", "m.ply", "m.stl", "m.fbx", "v.raw", "p.gif", "p.tiff",
+  EXPECT_EQ(sandbox_format_refusal("m.ply", "mesh"), "");
+  EXPECT_EQ(sandbox_format_refusal("m.stl", "mesh"), "");
+  // A model that can name another file (an .obj its .mtl, a .gltf its buffers) is not on it.
+  for (const char *off : {"m.obj", "m.gltf", "m.dae", "m.vtk", "m.fbx", "v.raw", "p.gif", "p.tiff",
                           "a.zip", "a.yaml", "s.svg", "clip.webm"}) {
     const std::string why = sandbox_format_refusal(off);
     EXPECT_TRUE(contains(why, off) && contains(why, "ARIADNE_SHELL.md 4.12")) << off << ": " << why;
@@ -880,6 +886,85 @@ root:
   EXPECT_EQ(status, "refused");
   EXPECT_TRUE(contains(error("obj"), "its scene's 'model': 'm.obj' is a .obj file"))
       << error("obj");
+}
+
+// A PLY or STL model names no other file, so a sandboxed document's scene and data: may read one,
+// from its bytes as a stranger's (read_untrusted_model), with the path confinement every format
+// has: one inside its own directory loads, and one outside it refuses the mount, named
+// (ariadne-components' earth: its globe, shell and sphere are .ply files).
+TEST_F(MountFixture, APlyOrStlModelLoadsFromItsOwnDirectoryOnly) {
+  rt().set_scene_capable(true);
+  const std::string ply = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\n"
+                          "property float y\nproperty float z\nelement face 1\n"
+                          "property list uchar int vertex_indices\nend_header\n"
+                          "0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  write_file(dir, "apps/earth/globe.ply", ply);
+  write_file(dir, "apps/earth/tri.stl",
+             "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n"
+             "endloop\nendfacet\nendsolid t\n");
+  write_file(dir, "private/out.ply", ply);
+  const fs::path in = write_file(dir, "apps/in.ari", R"(meta: { name: In, min_libcvc: "0.0.0" }
+data:
+  m: earth/globe.ply
+scene:
+  nodes:
+    - id: globe
+      source: { file: earth/globe.ply }
+    - id: tri
+      source: { file: earth/tri.stl }
+root:
+  - text: hi
+)");
+  const std::string status = open("in", in);
+  if (contains(error("in"), "gl.scene"))
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("in");
+  ASSERT_EQ(status, "open") << error("in");
+  // The dataset reads, through the data store's mesh decoder.
+  const std::string at = "ui.shell.includes.in.data.m";
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    const std::string s = data_status(app, at);
+    return s == "ready" || s == "error";
+  }));
+  EXPECT_EQ(data_status(app, at), "ready") << val(app, DataStore::of(app)->resolve(at) + ".error");
+  // So do the scene's nodes, through the scene's readers, each a stranger's.
+  std::vector<Runtime::SceneMount> scenes;
+  ASSERT_TRUE(pump_until(rt(), [&] { return rt().scene_mounts(scenes) && !scenes.empty(); }));
+  std::size_t read = 0;
+  for (const Runtime::SceneMount &sm : scenes)
+    for (const SceneNode &n : sm.scene->scene.nodes) {
+      ASSERT_NE(n.sandbox, nullptr) << n.id << " is read as a stranger's";
+      cvc::geometry geom;
+      std::shared_ptr<const cvc::height_field> field;
+      std::vector<std::string> warnings;
+      EXPECT_TRUE(read_scene_node_geometry(app, n, geom, field, &warnings))
+          << n.id << ": " << (warnings.empty() ? std::string() : warnings.back());
+      EXPECT_EQ(geom.points().size(), 3u) << n.id;
+      ++read;
+    }
+  EXPECT_EQ(read, 2u);
+  // One outside its directory refuses the mount, whether the scene or a dataset names it.
+  const fs::path out = write_file(dir, "apps/out.ari", R"(meta: { name: Out, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - id: globe
+      source: { file: ../private/out.ply }
+root:
+  - text: hi
+)");
+  EXPECT_EQ(open("out", out), "refused");
+  EXPECT_TRUE(contains(error("out"), "its scene's 'globe': '../private/out.ply' is outside its "
+                                     "own directory"))
+      << error("out");
+  const fs::path out_data =
+      write_file(dir, "apps/outd.ari", R"(meta: { name: Outd, min_libcvc: "0.0.0" }
+data:
+  m: ../private/out.ply
+root:
+  - text: hi
+)");
+  EXPECT_EQ(open("outd", out_data), "refused");
+  EXPECT_TRUE(contains(error("outd"), "data.m: '../private/out.ply' is outside its own directory"))
+      << error("outd");
 }
 
 // A mount granted (data-save) and (data-save-files) saves in its own directory: a relative FILE
@@ -1836,8 +1921,8 @@ public:
     cvc::net::HttpResponse r;
     r.ok = true;
     r.status = 200;
-    r.body = "ply\nformat ascii 1.0\nend_header\n";
-    r.canonical_url = req.url.substr(0, req.url.rfind('/')) + "/elsewhere.ply";
+    r.body = "v 0 0 0\n";
+    r.canonical_url = req.url.substr(0, req.url.rfind('/')) + "/elsewhere.obj";
     return r;
   }
 };
@@ -1854,7 +1939,7 @@ TEST(AriadneSandbox, ARedirectedDatasetIsCheckedByItsNewName) {
   ASSERT_TRUE(store->wait(node, 20.0) || data_status(app, node) == "error");
   EXPECT_EQ(data_status(app, node), "error");
   const std::string why = val(app, node + ".error");
-  EXPECT_TRUE(contains(why, "elsewhere.ply") && contains(why, "ARIADNE_SHELL.md 4.12")) << why;
+  EXPECT_TRUE(contains(why, "elsewhere.obj") && contains(why, "ARIADNE_SHELL.md 4.12")) << why;
 }
 
 // A heightfield's DEM is a file the scene reads, checked as the others are.
