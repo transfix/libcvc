@@ -3,7 +3,8 @@
 # (FFmpeg, where it is found), the image decoders, the glTF and mesh readers, the volume readers,
 # the YAML parser with the .ari loader, and the archive reader; then what the shell parses from a
 # sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate, and the
-# buffers it sends), and a canvas's display list (ARIADNE_CANVAS.md section 7).
+# buffers it sends); a canvas's display list (ARIADNE_CANVAS.md section 7); and a UI theme document
+# (ARIADNE_THEMES.md 10).
 #
 # Without libFuzzer each harness links the standalone driver (fuzz_driver.cpp) and ctest runs a
 # short smoke pass of it, fuzz_<name>_smoke (label `fuzz`): its own seeds, then
@@ -96,8 +97,15 @@ endif()
 # Its seeds are the raster goldens' lists (../canvas_cases.h).
 cvc_add_fuzzer(fuzz_canvas_list)
 
-# 9. What proc-run checks before a program starts (docs/roadmap/ARIADNE_STDIO.md 5.10, S16): the
-# host's program lines and the arguments a document (under arisrv, a client) sends against them,
+# 9. A UI theme document (docs/roadmap/ARIADNE_THEMES.md 10): the YAML parser and read_ui_theme's
+# caps, its bases among the built-ins, the look resolved, its contrast, its terminal colours.
+# Seeded with the built-in themes, read from the source tree.
+cvc_add_fuzzer(fuzz_ui_theme)
+target_compile_definitions(
+  fuzz_ui_theme PRIVATE CVC_FUZZ_ARIADNE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../ariadne")
+
+# 10. What proc-run checks before a program starts (docs/roadmap/ARIADNE_STDIO.md 5.10, S16):
+# the host's program lines and the arguments a document (under arisrv, a client) sends against them,
 # and the command line a Windows program is given.
 cvc_add_fuzzer(fuzz_proc_pattern)
 cvc_add_fuzzer(fuzz_win_cmdline)

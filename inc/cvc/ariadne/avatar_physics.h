@@ -24,6 +24,7 @@
 #include <cvc/physics/types.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -288,6 +289,9 @@ struct avatar_kind {
   // reserve left as it is and its power 0. What the robot draws is booked where it runs (the relay
   // publishes it: room_avatar.h, write_avatar_robot_energy).
   bool robot_stand_in = false;
+  // The energy policy its avatars spend under (its controller's, world_rules::policy_of), none
+  // for the world's (set_energy_policy).
+  std::optional<avatar_energy_policy> energy;
   bool operator==(const avatar_kind &) const = default;
 };
 
@@ -443,10 +447,14 @@ public:
   const avatar_kind &kind_of(const std::string &pid) const;
   // The world's kind (set_body, set_jump_speed, set_gait, set_swim, set_humanoid).
   const avatar_kind &kind() const { return _kind; }
-  // The energy policy every avatar spends under. An avatar added later starts with a full reserve;
-  // one already here keeps its reserve, cut to the new reserve_max.
+  // The energy policy every avatar spends under but one whose kind has its own
+  // (avatar_kind::energy). An avatar added later starts with a full reserve; one already here
+  // keeps a full reserve full, and any other is cut to the new reserve_max (as a new kind's is).
   void set_energy_policy(const avatar_energy_policy &p);
   const avatar_energy_policy &energy_policy() const { return _energy; }
+  // The policy avatar PID spends under: its kind's, or the world's. Throws std::out_of_range for an
+  // unknown pid.
+  const avatar_energy_policy &energy_policy(const std::string &pid) const;
   // An avatar's energy. Throws std::out_of_range for an unknown pid.
   avatar_energy energy(const std::string &pid) const;
   // Set a dynamic avatar's reserve (J, clamped to [0, reserve_max]): a client correcting its
@@ -517,6 +525,13 @@ private:
     std::shared_ptr<const avatar_kind> own;
   };
   const avatar_kind &kind_of(const avatar &a) const { return a.own ? *a.own : _kind; }
+  const avatar_energy_policy &energy_of(const avatar &a) const {
+    const avatar_kind &k = kind_of(a);
+    return k.energy ? *k.energy : _energy;
+  }
+  // A's reserve under policy P after BEFORE: a full one stays full, any other is cut to P's
+  // reserve_max (all of it with the budget off), the difference booked as a correction.
+  static void retune(avatar &a, const avatar_energy_policy &before, const avatar_energy_policy &p);
   // Give avatar PID kind OWN (null: the world's), its robot made first (set_kind).
   void rekind(const std::string &pid, std::shared_ptr<const avatar_kind> own);
   std::uint32_t create_avatar(const avatar_body &body, const cvc::physics::body_state &feet,

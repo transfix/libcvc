@@ -16,22 +16,35 @@
 //     first, with the statistics its header and footer carry; written and read again; the
 //     29-column table and GB-Rerank's four columns more; what a malformed table says;
 //   - apply_pose: x' = M x + t, the identity, points, and the RMSD;
-//   - the app's handlers: an app's own, by extension, and what no handler says.
+//   - the app's handlers: an app's own, by extension, and what no handler says;
+//   - the window (cvc://components/mol/dock_results.ari), headless: over a decoded run and over one
+//     put in a dataset of the app's own (data-put), its page stays where Next moved it and Show's
+//     line stays across frames, and a new table (a reload, another dataset, a new put) is shown
+//     from its first row.
 
 #include <array>
 #include <boost/shared_ptr.hpp>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/data.h>
 #include <cvc/core/app.h>
 #include <cvc/core/param_table.h>
 #include <cvc/mol/dock.h>
 #include <cvc/mol/dock_io.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/molecule_intrinsics.h>
+#include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -780,4 +793,287 @@ TEST(DockIo, FilesWrittenAndRead) {
   } catch (const mol::molecule_file_error &e) {
     EXPECT_NE(std::string(e.what()).find("missing.out"), std::string::npos) << e.what();
   }
+}
+
+// ---- the window (cvc://components/mol/dock_results.ari) ----
+
+namespace {
+
+using steady = std::chrono::steady_clock;
+
+fs::path ariadne_dir() { return fs::path(kRepo) / "src" / "cvc" / "ariadne"; }
+
+// A backend that draws nothing and clicks the button named `click` once.
+struct ClickBackend : cvc::ariadne::Backend {
+  std::string click;
+  cvc::ariadne::Capabilities capabilities() const override {
+    cvc::ariadne::Capabilities c;
+    c.windows = true;
+    return c;
+  }
+  bool begin_main_menu_bar() override { return false; }
+  void end_main_menu_bar() override {}
+  bool begin_menu(const char *) override { return false; }
+  void end_menu() override {}
+  bool begin_window(const char *, const char *, const cvc::ariadne::Size &, float,
+                    bool *) override {
+    return true;
+  }
+  void end_window() override {}
+  void push_id(const char *) override {}
+  void pop_id() override {}
+  bool begin_grid(const cvc::ariadne::Layout &, const char *) override { return true; }
+  void grid_next_cell() override {}
+  void end_grid() override {}
+  void text_line(const char *) override {}
+  void text_value(const char *, const std::string &) override {}
+  void separator() override {}
+  bool button(const char *l) override {
+    if (click == l) {
+      click.clear();
+      return true;
+    }
+    return false;
+  }
+  bool menu_item_action(const char *) override { return false; }
+  cvc::ariadne::BoolEdit menu_item_toggle(const char *, bool) override { return {}; }
+  cvc::ariadne::BoolEdit checkbox(const char *, bool) override { return {}; }
+  cvc::ariadne::IntEdit slider_int(const char *, const char *, int, int, int) override {
+    return {};
+  }
+  cvc::ariadne::DoubleEdit slider_double(const char *, const char *, double, double, double,
+                                         const char *) override {
+    return {};
+  }
+  cvc::ariadne::IndexEdit combo(const char *, int, const std::vector<std::string> &) override {
+    return {};
+  }
+  cvc::ariadne::StringEdit input_text(const char *, const char *, const std::string &,
+                                      bool) override {
+    return {};
+  }
+};
+
+// One app running the window headless under ui.dk, its keys at ui.dk.dk, a page 20 rows: two
+// runs' tables decoded from F2Dock's own files as a document's data: entries do (1ACB, 54 poses,
+// as `run`; 1A2K, 108, as `other`), the ligand a dataset the app makes (three atoms), and the
+// window over DATA, putting the posed ligand in RESULT.
+struct DockWindow {
+  temp_dir dir;
+  cvc::app app;
+  ClickBackend be;
+  std::unique_ptr<cvc::ariadne::AppRuntime> art;
+  std::vector<std::string> problems;
+
+  DockWindow(const std::string &data, const std::string &result) {
+    for (const char *f : {"1ACB_smoke_out.txt", "1A2K_smoke_out.txt"})
+      fs::copy_file(kGoldens + f, dir.path / f, fs::copy_options::overwrite_existing);
+    std::ofstream(dir.path / "window.ari", std::ios::binary)
+        << "meta: { name: dock results window test, min_libcvc: 4.0.0 }\n"
+           "import:\n"
+           "  - cvc://components/mol/dock_results.ari\n"
+           "data:\n"
+           "  run: { uri: 1ACB_smoke_out.txt, as: dock_results }\n"
+           "  other: { uri: 1A2K_smoke_out.txt, as: dock_results }\n"
+           "  ligand: { generate: dock_test_ligand }\n"
+           "init: (data-new \"pose\")\n"
+           "on_tick: (dock-results-step \"dk\" \""
+        << data
+        << "\")\n"
+           "windows:\n"
+           "  - include: dock_results\n"
+           "    args: { job: dk, data: "
+        << data << ", ligand: ligand, result: " << result << " }\n";
+    cvc::install_molecule_intrinsics(app);
+    cvc::ariadne::register_data_generator(app, "dock_test_ligand", [](cvc::ariadne::DataDecode &d) {
+      auto m = std::make_shared<const mol::molecule>(three_atoms());
+      d.out("molecule").value(std::to_string(m->atoms.size()));
+      d.out("molecule").data(boost::any(m));
+      return std::vector<cvc::archive::file>();
+    });
+    art = std::make_unique<cvc::ariadne::AppRuntime>(app, "ui.dk");
+    art->set_backend(be);
+    art->add_component_path(ariadne_dir().string());
+    set("page", "20");
+    for (const std::string &w : art->load(dir.file("window.ari")))
+      problems.push_back("load: " + w);
+  }
+  ~DockWindow() {
+    art.reset();
+    cvc::ariadne::clear_action_intrinsics(app);
+  }
+  // The window's key K, and a dataset's key through the document's link (data.<name>.<key>).
+  std::string at(const std::string &k) { return app.root()("ui.dk.dk." + k).value(); }
+  void set(const std::string &k, const std::string &v) { app.root()("ui.dk.dk." + k).value(v); }
+  std::string dataset(const std::string &k) {
+    cvc::state *s = app.root().findThroughLinks("ui.dk.data." + k);
+    return s ? s->value() : std::string();
+  }
+  void frame() {
+    art->runtime().render();
+    art->drain();
+  }
+  void frames(int n) {
+    for (int i = 0; i < n; ++i)
+      frame();
+  }
+  // Frames until done() or SECONDS pass; whether it was.
+  template <class F> bool until(F done, double seconds = 60.0) {
+    const auto t0 = steady::now();
+    while (std::chrono::duration<double>(steady::now() - t0).count() < seconds) {
+      frame();
+      if (done())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  }
+  // PROGRAM run as one of the document's: "" when it ended well, else how it failed.
+  std::string run(const std::string &program) {
+    std::string how = "running";
+    art->run_program(program, [&](const std::string &h) { how = h; });
+    if (!until([&] { return how != "running"; }))
+      return "it did not finish";
+    return how;
+  }
+  // Next, and the frames after it: the page it moved to stays.
+  void next(const std::string &start) {
+    be.click = "Next >";
+    ASSERT_TRUE(until([&] { return at("start") == start; })) << "start " << at("start");
+    frames(10);
+    EXPECT_EQ(at("start"), start) << "the frames after Next keep its page";
+  }
+  void check_problems() {
+    for (const std::string &w : art->take_warnings())
+      problems.push_back("runtime: " + w);
+    for (const std::string &p : problems)
+      ADD_FAILURE() << p;
+  }
+};
+
+bool skip_window(std::string *why) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    *why = "libcvc built without yaml-cpp";
+  else if (!fs::is_regular_file(ariadne_dir() / "components" / "mol" / "dock_results.ari"))
+    *why = "component sources not found";
+  return !why->empty();
+}
+
+// The datasets ready; with PUT, the dataset `cur` made and the run's table put in it, as an app
+// that follows its current run does (data-new, then data-put).
+void ready(DockWindow &w, bool put) {
+  const auto all_ready = [&] {
+    return w.dataset("run.status") == "ready" && w.dataset("other.status") == "ready" &&
+           w.dataset("ligand.status") == "ready" && w.dataset("pose.status") == "ready";
+  };
+  ASSERT_TRUE(w.until(all_ready)) << "run: " << w.dataset("run.status") << " "
+                                  << w.dataset("run.error");
+  if (put) {
+    ASSERT_EQ(w.run("(begin (data-new \"cur\")"
+                    "  (data-put \"cur\" \"poses\" (state-data-get \"data.run.poses\")))"),
+              "");
+    EXPECT_EQ(w.dataset("cur.poses"), "poses") << "data-put's value is the item's name";
+  }
+}
+
+// The first page; Next, and the frames after it; then Show of rank 23, and the frames after it:
+// the page stays where Next moved it, and Show's line stays.
+void pages_and_shows(DockWindow &w, const std::string &result) {
+  ASSERT_TRUE(w.until([&] { return w.at("count") == "54"; }))
+      << w.at("status") << " / " << w.at("error");
+  w.frames(5);
+  EXPECT_EQ(w.at("error"), "");
+  EXPECT_EQ(w.at("start"), "0");
+  EXPECT_EQ(w.at("poses"), "20");
+  EXPECT_EQ(w.at("poses.0.rank"), "1");
+  EXPECT_EQ(w.at("status").rfind("54 poses", 0), 0u) << w.at("status");
+  const std::string table = w.at("source");
+  EXPECT_FALSE(table.empty());
+
+  w.next("20");
+  EXPECT_EQ(w.at("poses.0.rank"), "21");
+  EXPECT_EQ(w.at("source"), table);
+
+  w.set("selected", "23");
+  w.be.click = "Show";
+  ASSERT_TRUE(w.until([&] { return w.at("shown.n") == "1"; })) << w.at("status");
+  w.frames(10);
+  EXPECT_EQ(w.at("shown.rank"), "23");
+  EXPECT_EQ(w.at("status").rfind("pose 23: 3 atoms of the ligand, RMSD ", 0), 0u)
+      << "Show's line stays: " << w.at("status");
+  EXPECT_EQ(w.at("start"), "20");
+  EXPECT_EQ(w.at("poses.0.rank"), "21");
+  cvc::state *posed = w.app.root().findThroughLinks("ui.dk.data." + result + ".molecule");
+  ASSERT_NE(posed, nullptr);
+  EXPECT_FALSE(posed->data().empty());
+}
+
+} // namespace
+
+// A decoded run (data.run.poses reads "54"): paged and shown across frames; the file read again
+// is a new table at a new rev, and another run's file named is another dataset, each shown from
+// its first row.
+TEST(DockResultsWindow, PagesADecodedRunAcrossFrames) {
+  std::string why;
+  if (skip_window(&why))
+    GTEST_SKIP() << why;
+  DockWindow w("run", "pose");
+  ready(w, false);
+  EXPECT_EQ(w.dataset("run.poses"), "54");
+  pages_and_shows(w, "pose");
+
+  const std::string before = w.at("source");
+  EXPECT_EQ(w.run("(data-reload \"run\")"), "");
+  ASSERT_TRUE(w.until([&] { return w.at("start") == "0"; })) << w.at("source");
+  EXPECT_NE(w.at("source"), before);
+  EXPECT_EQ(w.at("count"), "54");
+
+  w.next("20");
+  EXPECT_EQ(w.run("(data-load \"run\" \"1A2K_smoke_out.txt\" \"dock_results\")"), "");
+  ASSERT_TRUE(w.until([&] { return w.at("count") == "108"; })) << w.at("status");
+  EXPECT_EQ(w.at("start"), "0");
+  EXPECT_EQ(w.at("poses.0.rank"), "1");
+  w.check_problems();
+}
+
+// A run put in a dataset of the app's own (data.cur.poses reads "poses"), as FoldHub follows its
+// current run: paged and shown across frames, where 4.0.19 filled the page again every frame. A
+// new dataset with the same table at the same rev, and a new table put in the same dataset, are
+// each shown from the first row.
+TEST(DockResultsWindow, PagesARunPutInADatasetAcrossFrames) {
+  std::string why;
+  if (skip_window(&why))
+    GTEST_SKIP() << why;
+  DockWindow w("cur", "pose");
+  ready(w, true);
+  pages_and_shows(w, "pose");
+
+  const std::string before = w.at("source"), rev = w.dataset("cur.rev");
+  EXPECT_EQ(w.run("(begin (data-new \"cur\")"
+                  "  (data-put \"cur\" \"poses\" (state-data-get \"data.run.poses\")))"),
+            "");
+  EXPECT_EQ(w.dataset("cur.rev"), rev) << "another dataset, at the same rev";
+  ASSERT_TRUE(w.until([&] { return w.at("start") == "0"; })) << w.at("source");
+  EXPECT_NE(w.at("source"), before);
+  EXPECT_EQ(w.at("count"), "54");
+
+  w.next("20");
+  EXPECT_EQ(w.run("(data-put \"cur\" \"poses\" (state-data-get \"data.other.poses\"))"), "");
+  ASSERT_TRUE(w.until([&] { return w.at("count") == "108"; })) << w.at("status");
+  EXPECT_EQ(w.at("start"), "0");
+  EXPECT_EQ(w.at("poses.0.rank"), "1");
+  w.check_problems();
+}
+
+// Show into the run's own dataset raises its rev, but its table is the same: the page stays.
+TEST(DockResultsWindow, ShowIntoTheRunsOwnDatasetKeepsThePage) {
+  std::string why;
+  if (skip_window(&why))
+    GTEST_SKIP() << why;
+  DockWindow w("cur", "cur");
+  ready(w, true);
+  const std::string rev = w.dataset("cur.rev");
+  pages_and_shows(w, "cur");
+  EXPECT_NE(w.dataset("cur.rev"), rev) << "the posed ligand went into the run's dataset";
+  w.check_problems();
 }
