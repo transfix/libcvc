@@ -1098,6 +1098,20 @@ answers an application's request to take the main window over. A host draws what
 allow and shows the colour in place of the rest. Only the outermost document's counts: a
 fragment's warns and is ignored. **Guide:** §5.31.
 
+#### `theme:`
+
+**Schema:** `$defs/theme`. **When:** never by the loader: `read_ui_theme` reads it.
+
+A UI theme: colour roles for a dark and a light variant, style metrics, fonts, and optionally a
+look behind the windows, terminal colours and canvas defaults. A document that holds only `meta:`
+and `theme:` is a theme document, a lone `<id>.ari` or a directory `<id>/theme.ari` with its media;
+its id is that stem or that directory's name. It is read and never run: its values are literal (one
+that starts with `(`, or is tagged `!clew`, refuses the theme), it has caps on its size, and its
+media and fonts are paths inside its directory. `base:` names an installed theme it builds on, whose
+values lie under its own, key by key. In any other document the block is ignored with a warning.
+The built-in themes are `cvc://themes/default.ari`, `high_contrast.ari`, `slate.ari` and
+`sand.ari`. **Design:** [ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md) section 3 and appendix A.
+
 #### `front:`
 
 **Schema:** `$defs/document/properties/front`. **When:** load step 7; read each frame.
