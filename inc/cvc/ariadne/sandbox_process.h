@@ -31,6 +31,8 @@
 //     marks it not responding; more than 4 MiB waiting to be sent (it stopped reading) kills it;
 //   - its death with the shell: a job object that kills on close (Windows), PR_SET_PDEATHSIG set
 //     from the launcher's own long-lived thread (Linux), its pipe's end of file (macOS, the BSDs);
+//     on macOS (SH17e-4) each launcher also records its children's pids and start times, and the
+//     next launcher to start kills those a shell that is gone left running;
 //   - its pid range: its slot times 2^24, slots numbered from 1 and freed when it is reaped;
 //   - at most max_processes at once (16, SH17-Q19); the next is refused, naming the limit.
 // SH17b gives it a replica of its mount's state (sandbox_replica.h), and SH17c runs the
@@ -43,9 +45,9 @@
 // Hello the shell lowers it to untrusted integrity and checks each part from outside before it
 // sends anything of the application's: one that does not hold stops it, "ari-sandbox could not be
 // confined (<what>)". confined() is then true, and the shell badges the application "not
-// isolated" only where it is false: every platform but Windows and Linux until their own SH17e
-// parts. ari-sandbox-media is confined as ari-sandbox is, win32k lockdown included on Windows: its
-// FFmpeg (cvcpkg's ffmpeg-lgpl 7.1.2+cvc.4) imports neither user32, gdi32 nor ole32.
+// isolated" only where it is false: every platform but Windows, Linux and macOS until their own
+// SH17e parts. ari-sandbox-media is confined as ari-sandbox is, win32k lockdown included on
+// Windows: its FFmpeg (cvcpkg's ffmpeg-lgpl 7.1.2+cvc.4) imports neither user32, gdi32 nor ole32.
 //
 // On Linux (SH17e-2) it is started in user, mount, PID, network, IPC and UTS namespaces of its own
 // where the kernel makes them; ari-sandbox is then its PID namespace's init, and forks the process
@@ -54,6 +56,11 @@
 // file access; then no_new_privs, its rlimits and a seccomp filter of the system calls it may make.
 // The shell checks them at its Hello and sets its data limit (RLIMIT_DATA) at its cap plus its
 // base.
+//
+// On macOS (SH17e-4) the process applies a deny-default sandbox profile after its warm-up: no
+// file, network, process or Mach service. At its Hello the shell asks its sandbox whether it
+// refuses each (sandbox_check). macOS holds no data limit, so the launcher reads its footprint four
+// times a second and kills it past its cap plus its base.
 //
 // The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
 // then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
@@ -118,8 +125,8 @@ std::vector<std::string> sandbox_capabilities();
 bool sandbox_processes_available();
 // SH17e: whether the processes this build starts are confined by the OS (4.7) unless
 // SandboxOptions::confine is off: Windows 10 and later (SH17e-1); Linux on x86-64 and aarch64 with
-// seccomp filters and Landlock or usable user namespaces (SH17e-2); false where processes are not
-// available.
+// seccomp filters and Landlock or usable user namespaces (SH17e-2); macOS, unless the shell is
+// itself in a sandbox (SH17e-4); false where processes are not available.
 bool sandbox_processes_confined();
 // SH17e-2: in a Hello, a Linux process that confined its files with Landlock, not namespaces, says
 // so; the shell cannot see a Landlock domain from outside. It is sent before the process has read
@@ -207,6 +214,10 @@ struct SandboxOptions {
   double cpus = 0.0;
   // Its pids.max there: its threads (its filter lets it start no process); 0 for none.
   std::uint64_t tasks = 1024;
+  // SH17e-4 macOS (4.2, 5.1): where its launcher records its children's pids and start times, and
+  // at its first start kills those a shell that is gone left running. Empty: the user's temporary
+  // directory's cvc-sandbox-pids. Unused elsewhere.
+  std::filesystem::path records;
   // false: this shell starts no sandbox process, and runs sandboxed documents in its own process,
   // "not isolated" (SH17-Q9). A build without protobuf has it false; a test sets it to see that.
   bool available = sandbox_processes_available();
@@ -239,9 +250,10 @@ public:
   std::filesystem::path binary() const;
   // Whether the OS confines it (4.7: SH17e's token, job and mitigations, seccomp with namespaces or
   // Landlock, the profile, pledge or Capsicum), checked by the shell at its Hello, so final once it
-  // is running. True on Windows (SH17e-1), ari-sandbox-media's included, and on Linux (SH17e-2);
-  // false elsewhere until SH17e confines it there, and with SandboxOptions::confine off. The shell
-  // badges an application whose process is not confined "not isolated".
+  // is running. True on Windows (SH17e-1), ari-sandbox-media's included, on Linux (SH17e-2) and on
+  // macOS (SH17e-4); false elsewhere until SH17e confines it there, and with
+  // SandboxOptions::confine off. The shell badges an application whose process is not confined "not
+  // isolated".
   bool confined() const;
   // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
   std::string node_id() const;
@@ -282,7 +294,10 @@ public:
   // memory limit, past which an allocation fails and the launcher kills it, "killed: out of memory
   // (past its N MiB)". Linux: its cgroup's memory.max (SH17e-3), past which the kernel kills it
   // and the shell reads why, its base what its cgroup was charged at its Hello; without a cgroup,
-  // its soft RLIMIT_DATA (SH17e-2), past which an allocation fails. Elsewhere it does nothing yet.
+  // its soft RLIMIT_DATA (SH17e-2), past which an allocation fails. macOS (SH17e-4): the launcher
+  // reads its footprint four times a second and kills it past the limit, "killed: out of memory
+  // (past its N MiB)", its base its footprint at its Hello; between two readings it can overshoot
+  // by what it allocates in a quarter of a second. Elsewhere it does nothing yet.
   // memory_limit() is what holds it now.
   void set_memory_limit(std::uint64_t cap);
   std::uint64_t memory_limit() const;

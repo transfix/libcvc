@@ -55,6 +55,24 @@
 #include <linux/seccomp.h>
 #endif
 extern char **environ; // the shell's, which systemd-run and busctl find the user's bus by
+#elif defined(CVC_SANDBOX_CONFINE_MACOS)
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <libproc.h>
+#include <random>
+#include <sstream>
+#include <sys/proc_info.h>
+#include <sys/stat.h>
+#include <unistd.h>
+// libsandbox's (libSystem's) check of a process's sandbox, which Chromium's and WebKit's sandboxes
+// call too; the SDK declares it only in a private header. An operation and a filter of the type
+// given (and its argument): 1 when its sandbox denies it, 0 when it allows it, -1 when it cannot
+// say. With no operation: 1 when the process is in a sandbox.
+extern "C" int sandbox_check(pid_t pid, const char *operation, int type, ...);
 #endif
 
 namespace cvc::ariadne::sandbox_confine {
@@ -213,6 +231,10 @@ bool platform_confines() {
   // seccomp always; for files, Landlock (one system call to ask) or, without it, namespaces in
   // which a process can mount (a child to try).
   return seccomp_filters() && (landlock_abi() >= 1 || user_namespaces_work());
+#elif defined(CVC_SANDBOX_CONFINE_MACOS)
+  // sandbox_init is in every macOS since 10.5; a process already in a sandbox (a shell in the App
+  // Sandbox, whose children inherit it) cannot apply another.
+  return sandbox_check(getpid(), nullptr, 0) == 0;
 #else
   return false;
 #endif
@@ -1081,6 +1103,211 @@ bool seal_and_check(HANDLE process, DWORD pid, HANDLE job, std::string &why) {
     return false;
   }
   return true;
+}
+#endif
+
+#if defined(CVC_SANDBOX_CONFINE_MACOS)
+namespace {
+
+// libsandbox's sandbox_filter_type: none, a path, a global (Mach service) name.
+constexpr int kFilterNone = 0;
+constexpr int kFilterPath = 1;
+constexpr int kFilterGlobalName = 2;
+
+bool bsd_info(pid_t pid, proc_bsdinfo &out) {
+  return pid > 0 &&
+         proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &out, sizeof(out)) == static_cast<int>(sizeof(out));
+}
+
+std::uint64_t started_at(const proc_bsdinfo &bi) {
+  return static_cast<std::uint64_t>(bi.pbi_start_tvsec) * 1000000u +
+         static_cast<std::uint64_t>(bi.pbi_start_tvusec);
+}
+
+// ari-sandbox, ari-sandbox-test or ari-sandbox-media, by its name.
+bool is_ari_sandbox(const proc_bsdinfo &bi) {
+  const char *name = bi.pbi_name[0] ? bi.pbi_name : bi.pbi_comm;
+  return std::strncmp(name, "ari-sandbox", 11) == 0;
+}
+
+// A record's file name, `<pid>-<start time>-<tag>.pids`: its shell's pid and start time. False for
+// any other file.
+bool record_owner(const std::string &name, pid_t &pid, std::uint64_t &started) {
+  const std::string ext = ".pids";
+  if (name.size() <= ext.size() || name.compare(name.size() - ext.size(), ext.size(), ext) != 0)
+    return false;
+  char *end = nullptr;
+  const long long p = std::strtoll(name.c_str(), &end, 10);
+  if (end == name.c_str() || *end != '-' || p <= 0)
+    return false;
+  const char *at = end + 1;
+  const unsigned long long t = std::strtoull(at, &end, 10);
+  if (end == at || *end != '-')
+    return false;
+  pid = static_cast<pid_t>(p);
+  started = t;
+  return true;
+}
+
+// Whether `dir` is a directory of this user's that no one else may write: its records name
+// processes to kill.
+bool users_own(const std::filesystem::path &dir, std::string &why) {
+  struct stat st {};
+  if (::lstat(dir.c_str(), &st) != 0) {
+    why = dir.string() + ": " + std::strerror(errno);
+    return false;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    why = dir.string() + " is not a directory";
+    return false;
+  }
+  if (st.st_uid != geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    why = dir.string() + " is not the user's alone";
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+
+bool check(pid_t pid, std::string &why) {
+  const int in = sandbox_check(pid, nullptr, kFilterNone);
+  if (in != 1) {
+    why = in == 0 ? "it is not in a sandbox"
+                  : std::string("whether it is in a sandbox could not be read: ") +
+                        std::strerror(errno);
+    return false;
+  }
+  // What its profile must refuse, asked of its sandbox as the kernel would ask it.
+  const char *home = std::getenv("HOME");
+  const std::string users = home && *home ? home : "/Users";
+  std::error_code ec;
+  const std::string made =
+      (std::filesystem::temp_directory_path(ec) / "ari-sandbox-check").string();
+  struct Refused {
+    const char *what, *operation;
+    int type;
+    const char *arg;
+  };
+  const Refused refused[] = {
+      {"the user's files", "file-read-data", kFilterPath, users.c_str()},
+      {"making a file", "file-write-create", kFilterPath, made.c_str()},
+      {"the network", "network-outbound", kFilterNone, nullptr},
+      {"a process of its own", "process-fork", kFilterNone, nullptr},
+      {"the pasteboard", "mach-lookup", kFilterGlobalName, "com.apple.pasteboard.1"},
+  };
+  for (const Refused &r : refused) {
+    const int got = r.arg ? sandbox_check(pid, r.operation, r.type, r.arg)
+                          : sandbox_check(pid, r.operation, r.type);
+    if (got != 1) {
+      why = std::string(got == 0 ? "its sandbox allows " : "its sandbox did not say it refuses ") +
+            r.what + " (" + r.operation + ")";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool start_time(pid_t pid, std::uint64_t &usec) {
+  proc_bsdinfo bi{};
+  if (!bsd_info(pid, bi))
+    return false;
+  usec = started_at(bi);
+  return true;
+}
+
+ChildRecord::~ChildRecord() {
+  if (!file_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(file_, ec);
+  }
+}
+
+bool ChildRecord::open(const std::filesystem::path &dir, std::string &why) {
+  if (!tried_) {
+    tried_ = true;
+    std::error_code ec;
+    if (std::filesystem::create_directories(dir, ec))
+      ::chmod(dir.c_str(), 0700); // the user's alone
+    std::uint64_t started = 0;
+    if (ec) {
+      why_ = dir.string() + ": " + ec.message();
+    } else if (!users_own(dir, why_)) {
+    } else if (!start_time(getpid(), started)) {
+      why_ = "this shell's start time could not be read";
+    } else {
+      kill_orphans(dir);
+      std::random_device rd;
+      std::ostringstream name;
+      name << getpid() << '-' << started << '-' << std::hex << rd() << rd() << ".pids";
+      file_ = dir / name.str();
+      ok_ = true;
+      save();
+    }
+  }
+  why = why_;
+  return ok_;
+}
+
+void ChildRecord::add(pid_t pid) {
+  std::uint64_t started = 0;
+  if (!ok_ || !start_time(pid, started))
+    return;
+  children_.emplace_back(pid, started);
+  save();
+}
+
+void ChildRecord::remove(pid_t pid) {
+  if (!ok_)
+    return;
+  const std::size_t before = children_.size();
+  children_.erase(std::remove_if(children_.begin(), children_.end(),
+                                 [&](const auto &c) { return c.first == pid; }),
+                  children_.end());
+  if (children_.size() != before)
+    save();
+}
+
+void ChildRecord::save() {
+  std::ofstream out(file_, std::ios::trunc);
+  for (const auto &[pid, started] : children_)
+    out << pid << ' ' << started << '\n';
+}
+
+int kill_orphans(const std::filesystem::path &dir) {
+  int killed = 0;
+  std::error_code ec;
+  std::filesystem::directory_iterator it(dir, ec), end;
+  for (; !ec && it != end; it.increment(ec)) {
+    pid_t owner = 0;
+    std::uint64_t owner_started = 0, now = 0;
+    if (!record_owner(it->path().filename().string(), owner, owner_started))
+      continue;
+    if (start_time(owner, now) && now == owner_started)
+      continue; // its shell still runs
+    {
+      std::ifstream in(it->path());
+      long long pid = 0;
+      unsigned long long started = 0;
+      while (in >> pid >> started) {
+        proc_bsdinfo bi{};
+        if (!bsd_info(static_cast<pid_t>(pid), bi) || started_at(bi) != started ||
+            !is_ari_sandbox(bi))
+          continue; // gone, or its pid is another process's now
+        if (::kill(static_cast<pid_t>(pid), SIGKILL) == 0)
+          ++killed;
+      }
+    }
+    std::error_code gone;
+    std::filesystem::remove(it->path(), gone);
+  }
+  return killed;
+}
+
+std::filesystem::path default_record_dir() {
+  std::error_code ec;
+  const std::filesystem::path tmp = std::filesystem::temp_directory_path(ec);
+  return (ec ? std::filesystem::path("/tmp") : tmp) / "cvc-sandbox-pids";
 }
 #endif
 

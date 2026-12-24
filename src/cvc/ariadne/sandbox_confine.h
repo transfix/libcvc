@@ -40,6 +40,16 @@
 //   - SH17e-3: where the user's systemd makes the launcher a delegated scope (CgroupScope), it
 //     runs in a cgroup of its own there, entered before its execve, whose memory.max is then its
 //     memory limit in place of RLIMIT_DATA.
+// macOS (SH17e-4):
+//   - after its warm-up the process applies a deny-default sandbox profile (sandbox_init): no
+//     file, network, process or Mach service; the descriptors it has keep working;
+//   - at its Hello the shell checks from outside that it is in a sandbox and that the sandbox
+//     refuses it those (check);
+//   - macOS holds no data limit, so the launcher reads its footprint four times a second and kills
+//     it past its limit;
+//   - its death with the shell rests on its pipe's end of file, which a compromised process can
+//     ignore: each launcher records its children's pids and start times (ChildRecord), and the
+//     next launcher to start kills those a shell that is gone left running.
 // Elsewhere nothing yet: platform_confines() is false.
 #ifndef CVC_ARIADNE_SANDBOX_CONFINE_H
 #define CVC_ARIADNE_SANDBOX_CONFINE_H
@@ -59,14 +69,23 @@
 #elif defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 #define CVC_SANDBOX_CONFINE_LINUX 1
 #include <sys/types.h>
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#define CVC_SANDBOX_CONFINE_MACOS 1
+#include <filesystem>
+#include <sys/types.h>
+#include <utility>
+#endif
 #endif
 
 namespace cvc::ariadne::sandbox_confine {
 
 // Whether this platform confines a sandbox process (4.7): Windows 10 or later (the child process
 // policy is Windows 10's); Linux on x86-64 or aarch64 with seccomp filters, and Landlock or user
-// namespaces in which a process can mount. macOS comes in its own SH17e PR; the BSDs stay
-// untested, so not confined, until a BSD CI leg runs the probes.
+// namespaces in which a process can mount; macOS, unless the shell is itself in a sandbox (the App
+// Sandbox), whose children inherit it and cannot apply their own. The BSDs stay untested, so not
+// confined, until a BSD CI leg runs the probes.
 bool platform_confines();
 
 #if defined(_WIN32)
@@ -186,6 +205,57 @@ bool cgroup_oom_killed(const std::string &cgroup, bool *at_its_limit = nullptr);
 bool in_cgroup(pid_t pid, const std::string &cgroup);
 // Removes it, once its processes are gone (a cgroup left behind goes with the scope).
 void remove_cgroup(const std::string &cgroup);
+#elif defined(CVC_SANDBOX_CONFINE_MACOS)
+// At its Hello, from outside, before the shell sends it anything of the application's: that it is
+// in a sandbox, and that its sandbox refuses it the user's files, making a file, the network, a
+// process of its own and the pasteboard's Mach service (sandbox_check). False, naming what does
+// not hold.
+bool check(pid_t pid, std::string &why);
+
+// When `pid` started, in microseconds since 1970; false when there is no such process. A pid and
+// its start time name one process: a pid the system gives again belongs to one that started later.
+bool start_time(pid_t pid, std::uint64_t &usec);
+
+// 4.2, 5.1 the record of a launcher's children. On macOS a child dies with the shell only by its
+// pipe's end of file, which a compromised child can ignore. So each launcher keeps a file of its
+// own in a directory of the user's naming each child's pid and start time, removed when the
+// launcher goes; the next launcher to start, in this shell or the next, kills the children its
+// records name of a shell that is gone (kill_orphans). Used on the launcher's thread.
+class ChildRecord {
+public:
+  ChildRecord() = default;
+  // Removes its file: the launcher's children are gone.
+  ~ChildRecord();
+  ChildRecord(const ChildRecord &) = delete;
+  ChildRecord &operator=(const ChildRecord &) = delete;
+
+  // The first time it is asked: in `dir`, made if need be, kills what records of shells that are
+  // gone name (kill_orphans), then names this launcher's own file there. Later calls answer as the
+  // first did. False, with why, where it can keep no record (the directory cannot be made, or is
+  // not the user's alone); the launcher's processes start all the same.
+  bool open(const std::filesystem::path &dir, std::string &why);
+  // Adds a child, and removes one once it is reaped; each writes the file again.
+  void add(pid_t pid);
+  void remove(pid_t pid);
+  // This launcher's file; empty until open, or where it keeps none.
+  const std::filesystem::path &file() const { return file_; }
+
+private:
+  void save();
+  bool tried_ = false, ok_ = false;
+  std::string why_;
+  std::filesystem::path file_;
+  std::vector<std::pair<pid_t, std::uint64_t>> children_; // pid, start time
+};
+
+// The records in `dir` (`<shell pid>-<its start time>-<tag>.pids`, a line `<pid> <start time>`
+// a child) whose shell is gone (no process with its pid and start time): each child named that
+// still runs as itself (its pid and start time) and is an ari-sandbox is killed, and the record
+// removed. The records of shells still running are left. How many it killed.
+int kill_orphans(const std::filesystem::path &dir);
+// Where a launcher keeps its record when SandboxOptions::records names none: the user's temporary
+// directory's cvc-sandbox-pids.
+std::filesystem::path default_record_dir();
 #endif
 
 } // namespace cvc::ariadne::sandbox_confine

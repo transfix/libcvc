@@ -293,6 +293,41 @@ TEST(StateExecCoverage, ClewListsStartAtTheirLinesFirstItem) {
   }
 }
 
+// Infix (rule 7, S2): a call an operator makes starts at its first operand, or a unary one at its
+// operator, on a clew line and in a part, and the same a slice at a time.
+TEST(StateExecCoverage, InfixCallsStartAtTheirFirstOperand) {
+  const std::string sexp = "(f row[i + 1] {a * b + c})";
+  se::coverage_registry reg;
+  const auto forms = se::parse_all(sexp, with(reg));
+  EXPECT_EQ(spans(reg, forms),
+            (strings{"(f (at row (+ i 1)) (+ (* a b) c)) 1:1", "(at row (+ i 1)) 1:4",
+                     "(+ i 1) 1:8", "(+ (* a b) c) 1:16", "(* a b) 1:16"}));
+
+  const std::string clew = "x <- a + b * c\n"
+                           "print - y\n"
+                           "if n & 1 == 1\n"
+                           "  f - n\n"
+                           "g a * - b\n";
+  se::coverage_registry whole;
+  se::parse_options opts = with(whole);
+  opts.dialect = se::text_dialect::clew;
+  const auto lines = se::parse_all(clew, opts);
+  const auto expected = spans(whole, lines);
+  EXPECT_EQ(expected, (strings{"(<- x (+ a (* b c))) 1:1", "(+ a (* b c)) 1:6", "(* b c) 1:10",
+                               "(- print y) 2:1", "(if (== (& n 1) 1) (- f n)) 3:1",
+                               "(== (& n 1) 1) 3:4", "(& n 1) 3:4", "(- f n) 4:3",
+                               "(g (* a (- b))) 5:1", "(* a (- b)) 5:3", "(- b) 5:7"}));
+  for (std::size_t budget : {1u, 2u, 3u}) {
+    se::coverage_registry sliced;
+    se::parse_options o = with(sliced);
+    o.dialect = se::text_dialect::clew;
+    se::script_reader reader(clew, o);
+    while (!reader.step(budget)) {
+    }
+    EXPECT_EQ(spans(sliced, reader.forms()), expected) << "budget " << budget;
+  }
+}
+
 // The corpus of every DSL script in the repo (state_exec_corpus_test's): with coverage the parse
 // is the same; every list has a span that points at its `(` or `'`; spans grow in pre-order;
 // reading a slice at a time gives the same spans and labels.
@@ -365,8 +400,12 @@ TEST(StateExecCoverage, EveryCorpusScriptParsesTheSameWithSpans) {
       const auto first_item_at = [&] {
         return !l->empty() && cvc::state_exec::grammar_dump::value((*l)[0]).front() == c;
       };
+      // An infix call (rule 7) starts at its first operand.
+      const auto operand_at = [&] {
+        return l->size() == 3 && cvc::state_exec::grammar_dump::value((*l)[1]).front() == c;
+      };
       EXPECT_TRUE(c == '(' || (c == '\'' && l->size() == 2) || (c == '@' && head_is("ref")) ||
-                  (c == '~' && head_is("~")) || head_is("at") || first_item_at())
+                  (c == '~' && head_is("~")) || head_is("at") || first_item_at() || operand_at())
           << source << " at " << info->line << ":" << info->column;
       const std::pair<std::uint32_t, std::uint32_t> here{info->line, info->column};
       EXPECT_LT(last, here) << source;
