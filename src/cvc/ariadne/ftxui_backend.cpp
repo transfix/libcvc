@@ -1134,6 +1134,9 @@ struct FtxuiBackend::Impl {
     std::map<std::string, Body> bodies;
     std::vector<FtxuiBackend::HostedMenu> menus;
     std::vector<FtxuiBackend::HostedTrayIcon> tray; // §5.22
+    // §13 scripted input: a widget's id: -> the key in `boxes` of the item that stands for it
+    // (Backend::begin_widget_id), kept only while the core brackets the widgets.
+    std::unordered_map<std::string, std::string> widget_ids;
   };
 
   struct Layer {
@@ -1152,6 +1155,9 @@ struct FtxuiBackend::Impl {
   Walk walk;  // being built
   Walk last;  // the last walk finished
   Walk shown; // the walk whose frame was last drawn (what the hit-test sees)
+  // §13 that frame from render_to_string: its size in cells, and its text when drawn plain.
+  int shown_w = 0, shown_h = 0;
+  std::string shown_plain;
   std::vector<Layer> layers;
   fx::Elements popups;
   fx::Element menubar;
@@ -1596,7 +1602,23 @@ struct FtxuiBackend::Impl {
   bool has_focus(const std::string &id) const { return !is_disabled() && focused == id; }
 
   // Record a leaf and append its Element (reflected, so the next event can hit-test it).
+  // §13 the widgets (by id:) the core has begun whose first item is still to come, and whether it
+  // came: the first item begun inside a widget stands for it (claim_ids, with the item's box key).
+  std::vector<std::pair<std::string, bool>> open_ids;
+  int unclaimed_ids = 0;
+  void claim_ids(const std::string &box) {
+    if (unclaimed_ids == 0)
+      return;
+    for (auto &[id, claimed] : open_ids)
+      if (!claimed) {
+        walk.widget_ids.emplace(id, box); // a repeated id: its first instance
+        claimed = true;
+      }
+    unclaimed_ids = 0;
+  }
+
   void leaf(const std::string &id, bool focusable, fx::Element el) {
+    claim_ids(id);
     Item it;
     it.id = id;
     it.win = wins.empty() ? std::string() : wins.back();
@@ -3008,6 +3030,8 @@ void FtxuiBackend::begin_frame() {
   m.disabled = 0;
   m.id_uses.clear();
   m.walk = Impl::Walk{};
+  m.open_ids.clear(); // §13 balanced within a walk; a walk an exception cut short leaves some
+  m.unclaimed_ids = 0;
   m.layers.clear();
   m.popups.clear();
   m.win_popups.clear();
@@ -3137,6 +3161,7 @@ bool FtxuiBackend::begin_menu(const char *label) {
   if (m.top().type == Impl::Frame::Type::Menubar) {
     const std::string mid = std::string("menu|") + label;
     m.walk.menu_titles.push_back(mid);
+    m.claim_ids(mid);                                // §13 a menu's title stands for it
     m.top().bar_cols += fx::string_width(label) + 2; // the tray's room is what the titles leave
     const bool open = m.open_menu == mid;
     fx::Element t = fx::text(std::string(" ") + label + " ");
@@ -3644,6 +3669,7 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   m.stack.push_back(std::move(f));
   m.wins.push_back(wid);
   m.last_window = wid;
+  m.claim_ids("win|" + wid); // §13 the window stands for its widget (find_widget: its title bar)
   return true;
 }
 
@@ -4234,6 +4260,7 @@ void FtxuiBackend::begin_item_group(const char *id, const ItemGroupOptions &opts
   Impl::Frame f;
   f.type = Impl::Frame::Type::ItemGroup;
   f.id = m.uid(std::string("g|") + (id ? id : ""));
+  m.claim_ids(f.id); // §13 the group is its widget's item, before anything inside it
   f.focusable = opts.focusable && !m.is_disabled();
   f.highlight = opts.highlight;
   if (f.focusable) {
@@ -5004,6 +5031,21 @@ IndexEdit FtxuiBackend::radio_colored(const char *label, int current_index,
 }
 
 void FtxuiBackend::focus_next_widget() { m_->focus_next = true; }
+
+void FtxuiBackend::begin_widget_id(const char *id) {
+  Impl &m = *m_;
+  m.open_ids.emplace_back(id ? id : "", false);
+  ++m.unclaimed_ids;
+}
+
+void FtxuiBackend::end_widget_id() {
+  Impl &m = *m_;
+  if (m.open_ids.empty())
+    return;
+  if (!m.open_ids.back().second) // it drew no item
+    --m.unclaimed_ids;
+  m.open_ids.pop_back();
+}
 
 StringEdit FtxuiBackend::input_text(const char *label, const char *key, const std::string &current,
                                     bool masked) {
@@ -5805,9 +5847,14 @@ std::string FtxuiBackend::render_to_string(Runtime &rt, int width, int height, b
                          height > 0 ? fx::Dimension::Fixed(height) : fx::Dimension::Fit(m.root));
   fx::Render(screen, m.root);
   m.shown = m.last; // the boxes now hold this frame's layout
-  if (ansi)
+  m.shown_w = screen.dimx();
+  m.shown_h = screen.dimy();
+  if (ansi) {
+    m.shown_plain.clear(); // §13 find_text reads a plain frame
     return screen.ToString();
-  std::string out;
+  }
+  std::string &out = m.shown_plain;
+  out.clear();
   for (int y = 0; y < screen.dimy(); ++y) {
     std::string line;
     bool wide = false; // the cell before held a full-width glyph (an emoji, CJK)
@@ -5828,6 +5875,59 @@ std::string FtxuiBackend::render_to_string(Runtime &rt, int width, int height, b
     out += '\n';
   }
   return out;
+}
+
+const std::string &FtxuiBackend::shown_text() const { return m_->shown_plain; }
+
+bool FtxuiBackend::find_text(const std::string &text, int &x, int &y) const {
+  const std::string &frame = m_->shown_plain;
+  if (text.empty())
+    return false;
+  int row = 0;
+  for (std::size_t start = 0; start < frame.size(); ++row) {
+    std::size_t nl = frame.find('\n', start);
+    if (nl == std::string::npos)
+      nl = frame.size();
+    const std::size_t at = frame.substr(start, nl - start).find(text);
+    if (at != std::string::npos) {
+      // Its column in cells: the plain frame leaves out the cell a full-width glyph spills into.
+      int col = 0;
+      for (std::size_t i = start; i < start + at;) {
+        const unsigned char c = static_cast<unsigned char>(frame[i]);
+        const std::size_t n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+        col += std::max(0, fx::string_width(frame.substr(i, n)));
+        i += n;
+      }
+      x = col;
+      y = row;
+      return true;
+    }
+    start = nl + 1;
+  }
+  return false;
+}
+
+bool FtxuiBackend::find_widget(const std::string &id, int &x, int &y) const {
+  const Impl &m = *m_;
+  const auto it = m.shown.widget_ids.find(id);
+  if (it == m.shown.widget_ids.end())
+    return false;
+  const auto b = m.boxes.find(it->second);
+  if (b == m.boxes.end())
+    return false;
+  // The part of its box on the screen; none, and it is not there to click.
+  const int x0 = std::max(b->second.x_min, 0), x1 = std::min(b->second.x_max, m.shown_w - 1);
+  const int y0 = std::max(b->second.y_min, 0), y1 = std::min(b->second.y_max, m.shown_h - 1);
+  if (x0 > x1 || y0 > y1)
+    return false;
+  if (it->second.rfind("win|", 0) == 0) { // a window: its title bar, inside the corner
+    x = std::min(x0 + 1, x1);
+    y = y0;
+  } else {
+    x = (x0 + x1) / 2;
+    y = (y0 + y1) / 2;
+  }
+  return true;
 }
 
 bool FtxuiBackend::feed(Runtime &rt, const TermEvent &ev) {
@@ -6571,6 +6671,8 @@ TextViewEvent FtxuiBackend::text_view(const char *, const char *, const std::str
   return {};
 }
 void FtxuiBackend::focus_next_widget() {}
+void FtxuiBackend::begin_widget_id(const char *) {}
+void FtxuiBackend::end_widget_id() {}
 bool FtxuiBackend::draw_image(const char *, float) { return false; }
 double FtxuiBackend::display_scale() const { return 1.0; }
 void FtxuiBackend::begin_backdrop(const Backdrop &) {}
@@ -6600,6 +6702,12 @@ std::string FtxuiBackend::render_to_string(Runtime &, int, int, bool) {
   return "ari: libcvc was built without FTXUI (terminal backend unavailable)\n";
 }
 bool FtxuiBackend::feed(Runtime &, const TermEvent &) { return false; }
+const std::string &FtxuiBackend::shown_text() const {
+  static const std::string none;
+  return none;
+}
+bool FtxuiBackend::find_text(const std::string &, int &, int &) const { return false; }
+bool FtxuiBackend::find_widget(const std::string &, int &, int &) const { return false; }
 std::vector<FtxuiBackend::HostedWindow> FtxuiBackend::hosted_windows() const { return {}; }
 std::vector<FtxuiBackend::HostedMenu> FtxuiBackend::hosted_menus() const { return {}; }
 std::vector<FtxuiBackend::HostedTrayIcon> FtxuiBackend::hosted_tray() const { return {}; }
@@ -6647,6 +6755,10 @@ void FtxuiBackend::route(Runtime &rt, const TermEvent &ev,
     post_taken(rt, ev); // never the document's; a mounted application's, if it holds it (4.6)
   else if (!(background && background(ev)) && unhandled)
     unhandled(ev);
+}
+
+void FtxuiBackend::deliver(AppRuntime &app, const TermEvent &ev) {
+  route(app.runtime(), ev, nullptr, [&](const TermEvent &e) { forward_to_document(app, e); });
 }
 
 // A spinner's braille dots need a terminal that shows them: not the Linux console (its font has
