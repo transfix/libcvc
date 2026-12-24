@@ -7808,11 +7808,12 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
       r.root.main_window = parse_main_window(ctx, doc["main_window"]);
     // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15): theme: is a theme document's block, a document
     // that holds only meta: and theme:, which read_ui_theme reads and nothing loads. In any other
-    // document the block is ignored.
+    // document the block is ignored. dsl: is no block (a theme has no programs for it, and
+    // `ari fmt --to clew` writes it into every document).
     if (doc["theme"])
       for (const auto &kv : doc) {
         const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
-        if (k != "meta" && k != "theme" && k.rfind("x-", 0) != 0) {
+        if (k != "meta" && k != "theme" && k != "dsl" && k.rfind("x-", 0) != 0) {
           ctx.warn("ari: this document has a " + k +
                    ": block, so it is no theme document (which holds only meta: and theme:): its "
                    "theme: was ignored (docs/roadmap/ARIADNE_THEMES.md 3.1)");
