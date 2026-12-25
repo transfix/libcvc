@@ -2911,7 +2911,8 @@ scene:
   `AppRuntime` with no `SceneAdapter` (`ari`, `ari test`, pycvc's headless `AriApp`, `arix`)
   builds the world from the scene alone and steps it on the clock in `drain()`, on real time; a
   paused clock with step requests, or lockstep, makes that deterministic. Nothing is drawn, and a
-  scene with no world still loads with "scene ignored". The same document reaches the same world
+  scene with no world still loads with "scene ignored" (unless `requires:` lists `gl.scene` as
+  optional, §5.7). The same document reaches the same world
   state drawn or not, bit for bit (`cvcgl_ariadne_physics`). A geometry node's body, a
   `generated_world` node's and a data node's run headless; another custom node's needs a
   renderer. `AppRuntime::scene_world()` is the world it runs.
@@ -8423,7 +8424,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
   puts it in the document's main view once, as its front application (§6.8, *The main view*), and
   then `<sub>.ariadne.scene` is `main`. A host that draws no mounted scene warns that it is not
-  drawn (its world still runs). A `load:` under `repeat:` has a scene per instance, each at its
+  drawn (its world still runs), but for a module that lists `gl.scene` as optional on a host
+  with no scene at all, whose optional entry's warning says so already. A `load:` under
+  `repeat:` has a scene per instance, each at its
   instance's sub-prefix (`includes.<as>.<i>`, or the one its `as:` tokens make), realized as the
   instance appears and taken down as it goes; the main view does not show one.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
@@ -9090,7 +9093,11 @@ processes.max    the most such processes at once (16); past it, a document is re
   each write the shell makes there. What the process writes comes back through the shell's write
   gate, which takes a write only under the application's own subtree, never to a key the shell
   owns there (`tree.*`, `ariadne.*`, `args`, `argv`, and while a world runs `scene.world`,
-  `physics`, `vehicles`, `entities` and `spawns`), never a delegation, a flag or a comment, a value
+  `physics`, `vehicles`, `entities` and `spawns`) but a value on its own windows' `open` and its
+  own tab sets' `tab` (`tree.<id>.open`, `tree.<id>.tab`) and, while its world runs, on one of the
+  world's inputs (`world_inputs.h`: what a document writes and the world reads, such as
+  `vehicles.spawn.request`), as the application sets them in the shell's own process; never a
+  delegation, a flag or a comment, a value
   of at most 1 MiB of a plain type, within the application's memory cap, and through a settings
   hole only when `access.settings` grants the setting read-write. A refused write is counted and
   posted once (*&lt;name&gt;: it was refused &lt;why&gt; (&lt;key&gt;)*); one under its subtree is
@@ -11441,8 +11448,11 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   - **Who has one.** arigl, where it walks the user alone in the document's world (its `world:`
     has `avatars:`, or `--walk`). Elsewhere, and with no user walking, `relay-open` refuses it.
     One link holds the user at a time, and never a call's link.
-  - **Joining.** The user leaves the local holon, and arigl joins the room as them (`name`, else
-    `CVC_ARIADNE_NAME`, else `guest`), as its conference mode would. The relay places them at one
+  - **Joining.** arigl first asks the relay's port off the frame's thread, while the user walks
+    locally and the link's `state` is `connecting`; a relay that does not answer within 8 s ends
+    the link, with why, and no frame waits for it. Then the user leaves the local holon, and
+    arigl joins the room as them (`name`, else `CVC_ARIADNE_NAME`, else `guest`), as its
+    conference mode would. The relay places them at one
     of its spawns, or where they stood when the relay runs the same document (the room's
     `world_source` has the document's SHA-256) and its `spawns:` allow it (`near:`, below). The
     link's `state` is `joined` once the relay has placed them.
@@ -11451,7 +11461,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
     The room's scene, avatars and vehicles are drawn as a conference draws them.
   - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
     in the local holon: where the relay last had them when the room runs the same document, else
-    where they left it. A link the relay has been gone from for 20 s has `ended` (it dials again
+    at one of the document's spawns. A link the relay has been gone from for 20 s has `ended` (it dials again
     meanwhile).
   - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
     under the room's (paused, so they hold still).

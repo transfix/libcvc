@@ -158,6 +158,9 @@ public:
   // The hand-over back from a relay (ARIADNE_WORLDS.md section 18.11): the next user made stands
   // at START (their feet), where the relay last had them. Once.
   void set_local_walk_start(const cvc::physics::body_state &start);
+  // The hand-over back from another document's room: the next user made stands at one of the
+  // document's spawns, not where they left the local holon. Once.
+  void set_local_walk_respawn();
   // The first gamepad plugged in (null: none, or the Controls window waits for a button): the
   // walking user's too.
   void set_gamepad(SdlGamepad *pad);

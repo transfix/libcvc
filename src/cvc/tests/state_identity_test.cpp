@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cvc/state/state_identity.h>
 #include <gtest/gtest.h>
@@ -178,5 +179,19 @@ TEST(StateIdentity, AnAddressGroupIsIpv4OrAnIpv6Slash64) {
   EXPECT_EQ(cvc::address_group("::1"), "::/64");
   EXPECT_EQ(cvc::address_group(""), "");
   EXPECT_EQ(cvc::address_group("guest"), "guest");
+}
+#endif
+
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+// arigl's world link asks it before its session dials (ARIADNE_WORLDS.md section 18.11), so a
+// relay that does not answer costs no frame. A refused port says so, with why.
+TEST(StateIdentity, TcpAnswersSaysWhyATargetDoesNot) {
+  EXPECT_NE(cvc::tcp_answers("grpc://127.0.0.1", std::chrono::milliseconds(500)), "") << "no port";
+  EXPECT_NE(cvc::tcp_answers("[::1", std::chrono::milliseconds(500)), "") << "not a target";
+  // Windows tries a refused loopback port again for about 2 s before it says so.
+  const std::string why = cvc::tcp_answers("grpc://127.0.0.1:1", std::chrono::milliseconds(8000));
+  EXPECT_NE(why, "") << "port 1 takes no connection here";
+  EXPECT_NE(why.find("127.0.0.1:1"), std::string::npos) << why;
+  EXPECT_EQ(why.find("did not answer"), std::string::npos) << "refused, not timed out: " << why;
 }
 #endif
