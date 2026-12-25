@@ -664,7 +664,7 @@ TEST_F(RunWithStdio, AProgramThatClosesStdinStopsTheReader) {
     input += "more input that nobody will read " + std::to_string(i) + "\n"; // about 1.5 MiB
   const result r = run(R"S((begin (set l (read-line)) (msg-close "stdin") (sleep 0.3) l))S", input);
   ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
-  EXPECT_EQ(to_string(*r.value), "\"more input that nobody will read 0\\n\"");
+  EXPECT_EQ(to_string(*r.value), "\"more input that nobody will read 0\n\"");
   EXPECT_FALSE(fed_all) << "the edge read the whole input after the program closed stdin";
 }
 
