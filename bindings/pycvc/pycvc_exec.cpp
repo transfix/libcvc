@@ -1110,7 +1110,11 @@ void Exec::register_async_coro(const std::string &name, PyObject *coro_fn) {
                           });
 }
 
-std::string Exec::run(const std::string &src, const std::string &dialect) {
+std::string Exec::run(const std::string &src, const std::string &dialect, PyObject *in_obj,
+                      PyObject *out_obj, PyObject *err_obj) {
+  (void)in_obj; // IO-2c red: not yet used
+  (void)out_obj;
+  (void)err_obj;
   // How src is written (docs/CLEW.md), checked before anything is started.
   parse_options read;
   if (dialect == "clew")

@@ -4902,7 +4902,10 @@ def register_intrinsics(env, ctx):
 // Exec.lock_query(prefix="") too.
 %feature("kwargs") pycvc::Exec::lock_query;
 // Exec.run(src, dialect="sexp") too: one declaration with a default, so compactdefaultargs keeps it
-// from becoming an overload. A dialect that isn't "sexp" or "clew" raises ValueError.
+// from becoming an overload. A dialect that isn't "sexp" or "clew" raises ValueError. The C++
+// method is _run, with stdio's three as in_obj, out_obj and err_obj (C's stdin is a macro);
+// run below gives them their Python names (IO-2c). A stdio value it can't use raises TypeError.
+%rename(_run) pycvc::Exec::run;
 %feature("compactdefaultargs") pycvc::Exec::run;
 %feature("kwargs") pycvc::Exec::run;
 %exception pycvc::Exec::run {
@@ -4910,8 +4913,23 @@ def register_intrinsics(env, ctx):
     $action
   } catch (const pycvc::bad_dialect &e) {
     SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const pycvc::bad_stdio &e) {
+    SWIG_exception(SWIG_TypeError, e.what());
   }
   PYCVC_STATE_EXEC_CATCH
+}
+%extend pycvc::Exec {
+  %pythoncode %{
+    def run(self, src, dialect="sexp", stdin=None, stdout=None, stderr=None):
+        """Run src (a DSL program, written in `dialect`: "sexp" or "clew") to its end, and return
+        its result as text.
+
+        Its print goes to `stdout` and its eprint to `stderr`: sys.stdout and sys.stderr by
+        default, or a stream, or a callable given each message. Its read-line reads `stdin`:
+        nothing by default (read-line gives nil), a str's lines, bytes in 64 KiB chunks, or an
+        iterable's items, taken as the program reads them."""
+        return self._run(src, dialect, stdin, stdout, stderr)
+  %}
 }
 %exception pycvc::Exec::Exec {
   try {

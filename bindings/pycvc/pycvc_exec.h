@@ -74,6 +74,10 @@ struct batch_control {
 struct bad_dialect : std::invalid_argument {
   using std::invalid_argument::invalid_argument;
 };
+// Exec.run's stdin, stdout or stderr is something it can't use: TypeError in Python.
+struct bad_stdio : std::invalid_argument {
+  using std::invalid_argument::invalid_argument;
+};
 #endif
 
 class Exec {
@@ -183,7 +187,25 @@ public:
   //
   // `dialect` is how src is written: "sexp" (s-expressions) or "clew"
   // (docs/CLEW.md). Any other raises ValueError (bad_dialect), before anything runs.
-  std::string run(const std::string &src, const std::string &dialect = "sexp");
+  //
+  // stdin, stdout and stderr (IO-2c, docs/roadmap/ARIADNE_STDIO.md 5.2, IO-Q10): the run's
+  // programs, and the children they spawn, print to `out_obj` (keyword `stdout` in Python)
+  // and eprint to `err_obj` (`stderr`), and read-line reads `in_obj` (`stdin`). Python's run()
+  // wrapper passes them; each is None for its default:
+  // - stdout and stderr: sys.stdout and sys.stderr, looked up at each write (so
+  //   contextlib.redirect_stdout works), or a stream (its write(); a bytes message goes to its
+  //   .buffer where it has one), or a callable, called with each message (str, or bytes for
+  //   bytes). A program's prints come out between its slices and before each registered
+  //   function's call, so they keep their order with the function's own prints. One that raises
+  //   ends the run, which raises its exception.
+  // - stdin: None is an input at its end (read-line gives nil); a str is read as its lines, each
+  //   with its '\n'; bytes in chunks of at most 64 KiB; any other iterable gives one message an
+  //   item (a str or bytes), taken only as the program reads. One that raises ends the run.
+  // Anything else raises TypeError (bad_stdio) before anything runs. The run's keys are its own,
+  // and released when it returns, so one run's closed stdin is no other's.
+  std::string run(const std::string &src, const std::string &dialect = "sexp",
+                  PyObject *in_obj = nullptr, PyObject *out_obj = nullptr,
+                  PyObject *err_obj = nullptr);
 
   // A process's priorities (docs/STATE_EXEC_LOCKS.md 7.4). set_priority(pid, p)
   // changes its base priority, unchecked, as a host does, and returns whether the

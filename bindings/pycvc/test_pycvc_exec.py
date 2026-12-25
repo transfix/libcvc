@@ -8,6 +8,8 @@ exception is contained (surfaced as a run() error, not a crash). Because the
 Exec shares the app's state tree, DSL <-> Python <-> state all interoperate.
 """
 
+import contextlib
+import io
 import threading
 import time
 
@@ -612,6 +614,133 @@ def test_exec_pool_close_and_calls_during_a_batch():
         assert inner.run_all(["(+ 1 1)"]) == ["2"]
     finally:
         inner.close()
+
+
+# ── stdin, stdout and stderr (IO-2c, docs/roadmap/ARIADNE_STDIO.md 5.2) ──
+
+
+def test_print_goes_to_sys_stdout():
+    ex = pycvc.Exec(pycvc.make_app())
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert ex.run('(begin (print "hello") (print 42) 1)') == "1"
+    assert buf.getvalue() == '"hello"\n42\n'  # print shows a string quoted, as it always has
+
+
+def test_print_to_a_callback():
+    ex = pycvc.Exec(pycvc.make_app())
+    got = []
+    assert ex.run('(begin (print "a") (msg-send "stdout" "raw") 2)', stdout=got.append) == "2"
+    assert got == ['"a"\n', "raw"]
+
+
+def test_eprint_to_sys_stderr():
+    ex = pycvc.Exec(pycvc.make_app())
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        ex.run('(begin (print "to out") (eprint "to err") 0)')
+    assert out.getvalue() == '"to out"\n'
+    assert err.getvalue() == '"to err"\n'
+
+
+def test_bytes_go_to_a_streams_buffer():
+    ex = pycvc.Exec(pycvc.make_app())
+    ex.register_fn("raw", lambda: b"\x00\xff\n")
+    raw = io.BytesIO()
+    text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+    ex.run('(begin (print "text") (msg-send "stdout" (raw)) 0)', stdout=text)
+    text.flush()
+    assert raw.getvalue() == b'"text"\n\x00\xff\n'
+    # A stream with no .buffer gets the bytes as text, each byte UTF-8 can't take escaped.
+    plain = io.StringIO()
+    ex.run('(msg-send "stdout" (raw))', stdout=plain)
+    assert plain.getvalue().encode("utf-8", "surrogateescape") == b"\x00\xff\n"
+
+
+def test_stdin_iterable_feeds_read_line_then_nil():
+    ex = pycvc.Exec(pycvc.make_app())
+    got = ex.run("(json-encode (list (read-line) (read-line) (read-line)))", stdin=["one\n", "two\n"])
+    assert got == '["one\\n","two\\n",null]', got
+
+
+def test_stdin_str_is_read_as_lines():
+    ex = pycvc.Exec(pycvc.make_app())
+    got = ex.run("(json-encode (list (read-line) (read-line) (read-line)))", stdin="a\nb")
+    assert got == '["a\\n","b",null]', got
+
+
+def test_no_stdin_is_at_its_end():
+    ex = pycvc.Exec(pycvc.make_app())
+    assert ex.run("(json-encode (list (read-line)))") == "[null]"
+
+
+def test_stdin_is_asked_only_as_the_program_reads():
+    ex = pycvc.Exec(pycvc.make_app())
+    asked = []
+
+    def lines():
+        for i in range(1000):
+            asked.append(i)
+            yield "line %d\n" % i
+
+    assert ex.run("(begin (read-line) (read-line))", stdin=lines()) == "line 1\n"
+    assert len(asked) <= 3, asked  # what it read, and at most one ahead
+
+
+def test_more_than_64KiB_of_prints_parks_and_drains():
+    ex = pycvc.Exec(pycvc.make_app())
+    got = []
+    src = """(begin
+      (set line "") (set i 0)
+      (while (< i 10) (begin (set line (str-concat line "0123456789")) (set i (+ i 1))))
+      (set i 0)
+      (while (< i 3000) (begin (print (str-concat i " " line)) (set i (+ i 1))))
+      "done")"""
+    assert ex.run(src, stdout=got.append) == "done"
+    assert len(got) == 3000
+    assert got[0].startswith('"0 ') and got[-1].startswith('"2999 ')
+    assert sum(len(g) for g in got) > 3 * 65536
+
+
+def test_a_raising_callback_fails_run():
+    ex = pycvc.Exec(pycvc.make_app())
+
+    def sink(text):
+        raise ValueError("the sink is full")
+
+    try:
+        ex.run('(begin (print "x") (print "y") 1)', stdout=sink)
+    except ValueError as e:
+        assert "the sink is full" in str(e)
+    else:
+        raise AssertionError("a stream that raises must end run() with its exception")
+    assert ex.run("(+ 1 1)") == "2"  # the Exec still works
+
+
+def test_two_runs_do_not_share_a_closed_stdin():
+    ex = pycvc.Exec(pycvc.make_app())
+    assert ex.run('(begin (msg-close "stdin") (json-encode (list (read-line))))', stdin=["x\n"]) == "[null]"
+    assert ex.run("(read-line)", stdin=["y\n"]) == "y\n"
+
+
+def test_dsl_print_and_python_print_keep_their_order():
+    ex = pycvc.Exec(pycvc.make_app())
+    ex.register_fn("py-say", lambda s: print(s) or True)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        ex.run('(begin (print "a") (py-say "b") (print "c") 0)')
+    assert buf.getvalue() == '"a"\nb\n"c"\n', buf.getvalue()
+
+
+def test_stdio_values_it_cant_use_raise_type_error():
+    ex = pycvc.Exec(pycvc.make_app())
+    for kw in ({"stdout": 42}, {"stderr": object()}, {"stdin": 42}):
+        try:
+            ex.run("1", **kw)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("%r must raise TypeError" % (kw,))
 
 
 if __name__ == "__main__":
