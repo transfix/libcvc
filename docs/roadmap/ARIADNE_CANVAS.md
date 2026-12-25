@@ -819,8 +819,10 @@ to the lane's change filter in `ci.yml`.
 straight from canvas units to the screen, one affine a vertex (`spec.map_for` times the UI scale,
 plus the box's place), with no copy of the geometry: a fill's triangles by `PrimReserve` in chunks
 of 8192, then an antialiased one-px outline in its colour, which only an opaque fill gets (over a
-translucent one it drew a darker rim; a gradient's edge goes segment by segment, in the colour at
-each segment's middle); a hairline by `AddPolyline`, in pieces of 16,000 points. An outline is cut
+translucent one it drew a darker rim; a gradient's edge goes segment by segment, each in pieces of
+at most a 64th of the gradient's run, each piece in the colour at its middle: one colour a segment
+drew a long side across the gradient as a flat line); a hairline by `AddPolyline`, in pieces of
+16,000 points. An outline is cut
 where it turns by more than 60deg: ImGui joins a polyline's segments with a miter of up to ten
 half-widths, and a wide stroke's fill keeps its pieces' outlines (each segment's quad, each join's
 wedge), which turn back inside every curve and turn square where a quad's side meets its end, so
