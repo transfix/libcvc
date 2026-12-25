@@ -2212,8 +2212,11 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
         continue;
       }
       // The handlers and what else is the document's own: a canvas: widget's keys, parsed as one.
+      // Its bind: is a stand-in, so it parses as a canvas with a list: the list it shows is the
+      // canvas.bind leaf's, which emit_main_canvas sets on it each frame.
       YAML::Node own(YAML::NodeType::Map);
       own["canvas"] = "main window";
+      own["bind"] = "main_window.canvas";
       for (const auto &f : v) {
         const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
         if (fk == "bind" || fk == "fit" || fk == "y_up") {

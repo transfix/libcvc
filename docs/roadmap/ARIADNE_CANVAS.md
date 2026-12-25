@@ -896,6 +896,50 @@ with nothing posted and nothing written; in `ariadne_contributes_test.cpp`, `sha
 entry naming `canvas.bind` or a key above it. The golden `canvas_main_window.ari` and `.png` (the
 desktop over a gradient).
 
+*As built (CV5, 2026-12-25).* `MainWindowShow::Canvas` and the four leaves (`canvas.bind`,
+`canvas.view` as "x,y,w,h", `canvas.fit`, `canvas.y_up`) live on `MainWindow` with the rest, so they
+round-trip through `main_window_leaves`, take a user's saved look, and are compared with it. A leaf
+that does not parse is kept as the default, with a warning that names what it takes. `canvas.bind`
+refuses an expression: the list is the document's own state, read where it is written. The literal
+`canvas:` map's handlers (`pick:`, `pointer:`, `on:`, `tooltip:` and the six `on_*`) are loaded by
+`parse_widget` as a canvas widget's (`MainWindowSpec::canvas`), so the main window's canvas and a
+window's run one code path: `emit_main_canvas` builds a `CanvasContext` like `Kind::Canvas`'s under
+the instance `main_window`, with the box `Backend::main_window_area()` (new: the display in UI px
+and the scale; ImGui's `io.DisplaySize`) and a `draw` hook (new on `CanvasContext`) that hands the
+spec to `draw_main_window` in `MainWindowDraw::canvas`. ImGui draws it on the background draw list
+after the colour, through the same `draw_canvas_on` as a window's canvas.
+
+Input: `note_main_view_input` (the host thread, before the drain) keeps the pointer's state over no
+window. A left press with `ui` unset starts a gesture, a move past 3 px makes it a drag, and the
+release ends it (a click if it never moved). The next frame's `main_canvas_event` hands those to
+`emit_canvas` as the widget's `CanvasEvent`, in the box's px, so hit testing, `pick:` and the
+handlers are the widget's. A press a window took (`ui` set) starts nothing. The main view's
+right-click menu gets `shape`, `cx` and `cy` while the canvas shows. `shown` mirrors `canvas` (or
+the colour's fallback when the block names no `canvas.bind`), and the canvas's pictures' load state
+goes to `ariadne.main_window.status` from `CanvasEmitted::status` (new) and is not cleared each
+frame.
+
+Refused: SH18b's LOOK refuses `show: canvas` and every `canvas` or `canvas.*` key, nothing posted or
+written (`read_look`); `shares:` refuses an entry at or above `<bind>.canvas.bind`, with the reason
+in its warning (`parse_shares`'s guarded keys, beside `override` and `change`).
+
+Terminals: FTXUI composes the main window's backdrop from the look (`compose_main_window`), and
+tvision draws its desktop from the same picture. Until CV3's canvas raster is in those backends,
+both compose only the colour under a canvas, while `shows` already says `canvas`, as it will when
+they draw it. CV3's backends are the canvas session's; drawing the main window's canvas there
+(FTXUI's backdrop as the core's picture with its texts as cells, tvision's desktop) and CV5's two
+host tests for them follow on top of CV3.
+
+Tests: `ariadne_main_window_test` (the leaves' round trip with `canvas.*`; a leaf that does not
+parse; LOOK's refusals; the recording backend gets the canvas with the box's px, and a press over no
+window runs `on_click:` with the shape and `pick:`'s point while a press a window took does not, a
+leaf naming another list showing it; a terminal gets it, a mono terminal shows `none`);
+`ariadne_contributes_test` (`shares:` refusing `canvas.bind` and a key above it, sharing its view);
+the golden `canvas_main_window.ari` and `.png` (icons over a gradient sky, behind a window);
+`examples/ariadne/documents/canvas_desktop.ari`. CV5 keeps its pointer state on the runtime's
+`Impl`, one per runtime, so two apps never share it; the two-app test runs `MainWindowCanvas` in two
+`cvc::app`s on two threads, both orders.
+
 **CV6, an application's canvas in front** (with Q7 (a)). A mounted document's `main_window: show:
 canvas` read, SH6's *showable* extended, its handlers in its scope. Tests: in
 `ariadne_main_window_test.cpp`, an application with a main canvas and `request.main_view` goes in
