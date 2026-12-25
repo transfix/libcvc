@@ -1,6 +1,6 @@
 # Clew grammar: the fine points
 
-Clew's rules are short. [CLEW.md](CLEW.md#the-six-rules) gives the six, and
+Clew's rules are short. [CLEW.md](CLEW.md#the-seven-rules) gives the seven, and
 [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew) states them exactly, with the error table,
 positions and reading in slices. This page covers what follows from the rules at the edges:
 which line an item belongs to, when a block closes, what an assignment's value is, and what can't
@@ -20,6 +20,7 @@ reader. Text that is an error is shown in tables instead.
 - [Assignment](#assignment)
 - [Groups](#groups)
 - [Brackets, braces and `~`](#brackets-braces-and-)
+- [Operators](#operators)
 - [What the printer keeps in parentheses](#what-the-printer-keeps-in-parentheses)
 - [Classic text read as clew](#classic-text-read-as-clew)
 - [Errors, by example](#errors-by-example)
@@ -293,7 +294,7 @@ let
 
 ```clew printed
 let ((w 640) (h 480))
-  * w h
+  w * h
 ```
 
 Under an assignment, `\` changes the value only when one line is under it. With one line, `x <-`
@@ -351,6 +352,85 @@ raster[x, y] <- | raster[x, y] 1
   + i 1
 }.v <- 0
 print row[+ i 1] {f x}
+```
+
+## Operators
+
+Rule 7 (Joe, 2026-12-20) reads C's operators infix, with Rust's precedence
+([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#infix) has the table). The reader decides by where
+the operators stand among a line's items, before rules 3 and 5 see them, and after rule 1, so
+nothing inside parentheses changes. Each part of `[ ]` and `{ }` is read the same way.
+
+- **The second item decides.** If it is a binary operator, the whole line is one expression:
+  `a + b * c`. If an operator stands further on, the first item is the head and the rest is one
+  expression, its only argument: `print x + 1`. With none after the head, the line reads as
+  before, so `+ n 1`, whose operator is the head, is still a prefix call.
+- **Why the head stays out.** `if n & 1 == 1`, `while i < n` and `return x * 2` are the lines
+  this is for. A line can't be both `head arg` and an expression whose first operand is the head,
+  so the second item settles it, and that is the one place `-` can mislead: `print - x` is the
+  subtraction `(- print x)`.
+- **One argument.** `f a b + c` is an error rather than `(f a (+ b c))`. Group it, `f a {b + c}`.
+  Several computed arguments are each grouped: `max {a + 1} {b + 1}`.
+- **Operators as values.** An operator standing alone after a head is always one, so
+  `reduce + 0 xs` reads `reduce + 0` and then fails at `xs`. Inside parentheses it is a plain
+  symbol again: `(reduce + 0 xs)`. `{+}` reads as the symbol `+` too, which is an operator on a
+  line, so it doesn't help.
+- **No chains of comparisons.** `a < b < c` is an error, not `(< (< a b) c)`. Write
+  `a < b && b < c`, or the variadic call `(< a b c)`.
+- **`=` is not an operator.** `x = 1` is an error, since it would otherwise be the call
+  `(x = 1)`. `<-` assigns and `==` compares; `= a b` is still the prefix call.
+- **Blocks.** An infix line has no block, and neither has a `<-` line whose value is one. A block
+  belongs to a head: `if a < b` with lines under it is `(if (< a b) ...)`.
+- **Numbers and symbols.** `-1` is a number and `-x` a symbol, so `x -1` is `(x -1)`. `a-b` is a
+  symbol too: spaces separate operators, as they separate every item.
+
+```lisp
+(print (- x))
+(- print x)
+(f a (+ b c))
+(reduce + 0 xs)
+(<- y (- x 1))
+(x -1)
+(if (< a b) (f a) (g b))
+```
+
+```clew
+print {- x}
+print - x
+f a {b + c}
+(reduce + 0 xs)
+y <- x - 1
+x -1
+if a < b
+  f a
+  g b
+```
+
+The printer writes `(op a b)` infix where the reader reads it back: a whole line, a `<-` value, a
+head's only argument, an index or a path's segment, and in `{ }` among several arguments or where
+an operand binds looser than its operator. It keeps a call prefix when an operand is an operator
+symbol, `=`, `<-` or `<<-`, and writes a line with one of those after its head in parentheses.
+
+```lisp
+(+ (* a b) c)
+(* (+ a b) c)
+(- (- a b) c)
+(- a (- b c))
+(== (< a b) c)
+(f (+ a b) c)
+(+ a b c)
+(reduce + 0 xs)
+```
+
+```clew printed
+a * b + c
+{a + b} * c
+a - b - c
+a - {b - c}
+{a < b} == c
+f {a + b} c
++ a b c
+(reduce + 0 xs)
 ```
 
 ## What the printer keeps in parentheses
@@ -431,7 +511,8 @@ ways and pins the few that differ.
 ## Errors, by example
 
 Each is a `parse_error` at the line and column shown. `state_exec_parser_test`
-(`ClewReader.IndentationErrorsSayWhere`, `ClewReader.OtherErrorsSayWhere`, `Sugar.ClewErrorsSayWhere`)
+(`ClewReader.IndentationErrorsSayWhere`, `ClewReader.OtherErrorsSayWhere`, `Sugar.ClewErrorsSayWhere`,
+`Infix.ErrorsSayWhere`)
 pins these. Texts are
 written as C strings, so `\n` is a newline and `\t` a tab.
 
@@ -449,6 +530,14 @@ written as C strings, so `\n` is a newline and `\t` a tab.
 | `print row [0]` | ``1:11 `[` indexes what is right before it, with no space between: row[0]`` |
 | `f a,b` | ``1:4 `,` separates the indices in [ ]: raster[x, y]`` |
 | `x <- 017` | `1:6 an integer can't start with 0: write 0o17 for octal, or drop the zeros for decimal` |
+| `x <- a +` | ``1:8 `+` needs a value after it`` |
+| `a + * b` | ``1:5 `*` needs a value before it`` |
+| `f a b + c` | `1:5 two values with no operator between them: …`, at `b` |
+| `a < b < c` | `1:7 comparisons don't chain: write a < b && b < c`, at the second `<` |
+| `a + b ~ c` | ``1:7 `~` goes before the value it inverts: a & ~b`` |
+| `x = 1` | ``1:3 `=` doesn't assign or compare here: …`` |
+| `a + b\n  c` | `1:1 a line that is an infix expression has no block: …` |
+| `row[i +]` | ``1:8 `+` needs a value after it``, where the part ends |
 
 - An item's own errors, such as an unclosed `(` or string, are the classic reader's, at the same
   positions.

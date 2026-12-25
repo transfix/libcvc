@@ -449,6 +449,9 @@ public:
   void set_physics(const world_physics &p, const section_stamp &stamp = {});
   void set_archetypes(const std::vector<avatar_archetype> &a, const section_stamp &stamp = {});
   void set_policy(const avatar_policy &p, const section_stamp &stamp = {});
+  // The policy section with the room's shared reserve it carries (room_rules.h).
+  void set_policy(const avatar_policy &p, const avatar_shared_policy &shared,
+                  const section_stamp &stamp = {});
   void set_controllers(const std::vector<avatar_controller> &c, const section_stamp &stamp = {});
   // The stamp of the version of WHICH last taken (a pump compares it to the tree's).
   const section_stamp &rules_stamp(rules_section which) const noexcept {
@@ -479,6 +482,20 @@ public:
   // With physics: PID's energy now (on a client, the local avatar's is its prediction). False
   // without physics or for a pid with no body.
   bool energy(const std::string &pid, avatar_energy &out) const;
+  // SERVER: PID's reserve set to JOULES (a holon built again carries its avatars' reserves on:
+  // restart_server_holon). False for a pid with no avatar in the world (none, or driving).
+  bool set_reserve(const std::string &pid, double joules);
+  // With physics: the room's shared reserve (ARIADNE_WORLDS.md section 18.13), the one every
+  // battery refills from. The server runs it; a client's follows the server's
+  // (apply_shared_reserve). False without physics.
+  bool shared_reserve(avatar_shared_reserve &out) const;
+  // CLIENT: the server's shared reserve as of SERVER_TICK: its level, and the share of each
+  // battery's ask its refills give (our prediction's refills get the same). A tick no newer than
+  // the last one applied is a no-op. Ignored on a server or without physics.
+  void apply_shared_reserve(std::uint64_t server_tick, double level, double share);
+  // SERVER: the room's shared reserve set to JOULES (held to its capacity), as set_reserve sets a
+  // battery's (a holon built again carries it on). False without physics or with it off.
+  bool set_shared_reserve(double joules);
   // With physics: PID's motion as of its last drive (walker@2: walking, wading or swimming; always
   // walking under walker@1). False without physics or for a pid with no body.
   bool motion(const std::string &pid, avatar_motion &out) const;
@@ -901,6 +918,8 @@ private:
   // reach any more (older than a replay goes back) are dropped.
   std::map<std::uint64_t, world_rules> _rules;
   std::array<section_stamp, 4> _stamps{}; // by rules_section: the version of each last taken
+  std::uint64_t _shared_tick = 0;         // the server's shared reserve last applied (a client's)
+  bool _have_shared_tick = false;
   std::uint64_t _rules_gen = 0;           // bumped by every change to _rules
   bool _have_epoch = false;               // _epoch holds the run of the sections last taken
   std::uint64_t _epoch = 0;

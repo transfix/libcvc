@@ -518,6 +518,28 @@ TEST(AriSandbox, ItStartsAndAnswers) {
   EXPECT_TRUE(wait_dead(pid, 10s));
 }
 
+// It is running only once its pipe holds its Hello. The pipe sends no tree state before then, so a
+// replica the shell opened at "running" in that gap started from an empty snapshot: a restarted
+// mount's tick read nil until it was given up. Watched from the moment it changes, a few times.
+TEST(AriSandbox, ItRunsOnlyOnceItsPipeHoldsItsHello) {
+  ca::SandboxLauncher launcher(test_options());
+  for (int i = 0; i < 4; ++i) {
+    std::string why;
+    const auto p = launcher.start("counter", &why);
+    ASSERT_TRUE(p) << why;
+    const auto end = std::chrono::steady_clock::now() + 60s;
+    ca::SandboxState s = p->state();
+    while (s == ca::SandboxState::starting && std::chrono::steady_clock::now() < end) {
+      std::this_thread::yield();
+      s = p->state();
+    }
+    ASSERT_EQ(s, ca::SandboxState::running) << p->reason();
+    EXPECT_TRUE(p->transport()->have_peer_hello()) << "start " << i;
+    p->close();
+    ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0)) << "start " << i;
+  }
+}
+
 // 4.2: one that ignores close (it reads its pipe no more) is killed once its grace has passed, and
 // the reason says so, apart from "closed".
 TEST(AriSandbox, OneThatIgnoresCloseIsKilledAfterItsGrace) {

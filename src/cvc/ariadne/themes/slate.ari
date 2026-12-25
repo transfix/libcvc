@@ -1,0 +1,42 @@
+# The built-in theme `slate` (docs/roadmap/ARIADNE_THEMES.md 7.1): cool blue-greys, AA throughout
+# (section 9) at truecolour, 256 and 16 colours, the same roles on every backend.
+meta:
+  name: Slate
+  description: Cool blue-greys and a blue accent
+  author: libcvc
+  min_libcvc: 4.0.22
+
+theme:
+  license: LGPL-2.1-only
+  default_variant: dark
+  metrics: { window_rounding: 6, control_rounding: 4, control_border: 1 }
+  variants:
+    dark:
+      colors:
+        background: "#0f1419"
+        surface: "#171e26"
+        text: "#d9e1ea"
+        muted: "#9aa7b5"
+        border: "#66748a"
+        accent: "#6aaef0"
+      terminal:
+        ansi: { muted: bright_black, border: bright_black, accent: cyan, focus: cyan,
+                on_accent: black, link: bright_cyan, selection: blue, title_active: blue,
+                info: cyan, on_info: black, success: green, on_success: black,
+                warning: yellow, on_warning: black, error: bright_red, on_error: black }
+    light:
+      colors:
+        background: "#dfe5ec"
+        surface: "#f6f8fa"
+        text: "#1c2530"
+        muted: "#56616e"
+        border: "#7a8899"
+        accent: "#2563a8"
+        c2: "#148a60"
+        c3: "#b07800"
+        c4: "#c4537f"
+      terminal:
+        ansi: { muted: default, border: bright_black, accent: blue, focus: blue,
+                on_accent: bright_white, link: blue, info: blue, on_info: bright_white,
+                success: default, on_success: default, warning: magenta,
+                on_warning: bright_white, error: red, on_error: bright_white }

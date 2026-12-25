@@ -257,7 +257,10 @@ float too, and false with NaN)
 **Code:** `parse` (text to code; `(parse text "clew")` reads clew, [CLEW.md](CLEW.md)), `unparse`
 (code to text that reads back, as s-expressions or clew: `(unparse code "clew")`;
 [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing))
-**List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`
+**List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`.
+`(append l x)` adds `x` to the end of `l` in place, as one element, and gives `l`, as Python's
+`list.append` does. A list `x` is one element: `(append (list 1) (list 2 3))` is `(1 (2 3))`.
+To join lists, `(collections.flatten (list a b))` ([below](#module-collections-13-functions)).
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
 **Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
 **Conversion:** `int` (to integer), `float` (to float)
@@ -420,18 +423,18 @@ printer writes it (`(unparse code "clew")`, `cvc exec --print clew`).
 ```clew printed
 begin
   defun fact (n)
-    if (<= n 1)
+    if n <= 1
       1
-      * n (fact (- n 1))
+      n * (fact (- n 1))
   fact 10
 ```
 
 ```lisp
-;; Map over a list using for-loop
+;; Map over a list using for-loop: append adds each square as one element
 (begin
   (set result (list))
   (for x (list 1 2 3 4 5)
-    (set result (append result (list (* x x)))))
+    (set result (append result (* x x))))
   result)
 ;; => (1 4 9 16 25)
 ```
@@ -440,7 +443,7 @@ begin
 begin
   set result (list)
   for x (list 1 2 3 4 5)
-    set result (append result (list (* x x)))
+    set result (append result (* x x))
   result
 ```
 
@@ -2756,7 +2759,7 @@ A complete receiver that waits for messages and accumulates results:
       (set payload (get-attr m "payload"))
       (if (= payload "stop")
           (set done true)
-          (set results (append results (list payload))))))
+          (set results (append results payload)))))
   results)
 ```
 

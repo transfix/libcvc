@@ -1,3 +1,5 @@
+#include "infix.h"
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -389,23 +391,46 @@ template <bool Coverage> bool parser::continue_path(value_t &datum) {
   return true;
 }
 
-// The items of the part being read are one value: one item is that item; several are a call, a
-// list of them (the clew line's rule, docs/CLEW.md); none is an error.
+// The items of the part being read are one value, read as a clew line's are (docs/CLEW.md): one
+// item is that item; several are a call, a list of them, unless operators stand among them (rule
+// 7, infix.h); none is an error. An infix error is reported where the part ends.
 template <bool Coverage> void parser::end_part(const char *what) {
   frame &f = _frames.back();
-  const std::size_t n = f.elements.size() - f.part_begin;
+  const std::size_t begin = f.part_begin;
+  const std::size_t n = f.elements.size() - begin;
   if (n == 0)
     error(std::string(what) + " needs a value here");
   if (n > 1) {
-    std::vector<value_t> items(std::make_move_iterator(f.elements.begin() + f.part_begin),
-                               std::make_move_iterator(f.elements.end()));
-    f.elements.resize(f.part_begin);
-    value_t call = make_list(std::move(items));
-    if constexpr (Coverage)
-      _spans.push_back({std::get<list_ptr>(call.v).get(), f.part_line, f.part_column, f.part_offset,
-                        static_cast<std::uint32_t>(_pos)});
-    f.elements.push_back(std::move(call));
+    const auto fail = [&](const std::string &msg, std::size_t) { error(msg); };
+    // Coverage: a list made of items [first, last] spans from the first's start to the last's end.
+    const auto spanned = [&](const value_t &list, std::size_t first, std::size_t last) {
+      if constexpr (Coverage) {
+        const std::size_t base = _part_at.size() - n; // the part's first item
+        list_span s = _part_at[base + (first - begin)];
+        s.list = std::get<list_ptr>(list.v).get();
+        s.end = _part_at[base + (last - begin)].end;
+        _spans.push_back(s);
+      }
+    };
+    const std::size_t end = f.elements.size();
+    const infix::shape shape = infix::shape_of(f.elements, begin, end, fail);
+    if (shape != infix::shape::none) {
+      const std::size_t from = shape == infix::shape::whole ? begin : begin + 1;
+      value_t v = infix::read(f.elements, from, end, _opts.max_depth, spanned, fail);
+      f.elements.resize(from);
+      f.elements.push_back(std::move(v));
+    }
+    if (shape != infix::shape::whole) {
+      std::vector<value_t> items(std::make_move_iterator(f.elements.begin() + begin),
+                                 std::make_move_iterator(f.elements.end()));
+      f.elements.resize(begin);
+      value_t call = make_list(std::move(items));
+      spanned(call, begin, end - 1);
+      f.elements.push_back(std::move(call));
+    }
   }
+  if constexpr (Coverage)
+    _part_at.resize(_part_at.size() - n);
   f.part_begin = static_cast<std::uint32_t>(f.elements.size());
 }
 
@@ -605,10 +630,10 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
     }
     frame &f = _frames.back();
     if constexpr (Coverage)
-      if ((f.kind == frame::index || f.kind == frame::brace) && f.elements.size() == f.part_begin) {
-        f.part_line = _datum_at.line;
-        f.part_column = _datum_at.column;
-        f.part_offset = _datum_at.offset;
+      if (f.kind == frame::index || f.kind == frame::brace) {
+        list_span item = _datum_at;
+        item.end = static_cast<std::uint32_t>(_pos);
+        _part_at.push_back(item);
       }
     f.elements.push_back(std::move(datum));
   }

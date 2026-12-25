@@ -93,6 +93,9 @@ tests:
             (state-get (str-concat w "policy.max_speed")))
     (assert (= (state-get (str-concat w "policy.energy.reserve_max")) "9000"))
     (assert (= (state-get (str-concat w "policy.energy.power_rest")) "0"))
+    (assert (= (state-get (str-concat w "policy.energy.refill_rest")) "0")
+            "power_rest sets every state's refill")
+    (assert (= (state-get (str-concat w "policy.energy.refill_run")) "0"))
     (assert (= (state-get (str-concat w "params.walk_speed")) "1.5")
             "its params, not named, are kept")
     (assert (= (state-get "conf.rooms.ctest.avatars.policy.max_speed") "3")
@@ -104,9 +107,43 @@ tests:
       (sleep 0.1)
       (set n (+ n 1)))
     (assert (= (state-get (str-concat w "policy.names")) "") "~ gives max_speed back to the room")
-    (assert (= (state-get (str-concat w "policy.energy.names")) "power_rest,reserve_max")
+    (assert (= (state-get (str-concat w "policy.energy.names"))
+               "refill_rest,refill_walk,refill_run,refill_exhausted,power_rest,reserve_max")
             "its energy keys are kept")
     (assert (= (state-get (str-concat w "policy.energy.reserve_max")) "9000"))
+
+  e2_the_shared_reserve_and_refills_by_state: |
+    (set r (room-call "server.rules"
+                      (str-concat "{ avatars: { shared_reserve: { regen: 800, capacity: 200000,"
+                                  "    start: 200000 } },"
+                                  "  controllers: { walker@2: { policy: {"
+                                  "    energy: { refill_rest: 600, refill_run: 50 } } } } }")))
+    (assert (= (length (get-attr r "warnings")) 0) r)
+    (set p "conf.rooms.ctest.avatars.policy.shared_reserve.")
+    (set n 0)
+    (while (and (< n 100) (!= (state-get (str-concat p "regen")) "800"))
+      (sleep 0.1)
+      (set n (+ n 1)))
+    (assert (= (state-get (str-concat p "regen")) "800") (state-get (str-concat p "regen")))
+    (assert (= (state-get (str-concat p "capacity")) "200000"))
+    (assert (= (state-get (str-concat p "enabled")) "1") "left on")
+    (set c "conf.rooms.ctest.controllers.")
+    (set i 0)
+    (set found nil)
+    (while (< i (int (state-get (str-concat c "count"))))
+      (if (= (state-get (str-concat c (str i) ".id")) "walker@2") (set found i))
+      (set i (+ i 1)))
+    (set w (str-concat c (str found) "."))
+    (assert (= (state-get (str-concat w "policy.energy.refill_rest")) "600"))
+    (assert (= (state-get (str-concat w "policy.energy.refill_run")) "50"))
+    (assert (= (state-get (str-concat w "policy.energy.refill_walk")) "0")
+            "the refills not named are kept")
+    (assert (= (try (begin (room-call "server.rules"
+                                      "avatars: { shared_reserve: { start: 300000 } }")
+                           "no error")
+                    (catch (RuntimeError e) (get-attr e "code")))
+               "invalid")
+            "start above its capacity does not hold")
 
   f_logout_takes_it_back: |
     (assert (not (get-attr (room-call "server.rcon-logout") "admin")))

@@ -62,6 +62,7 @@
         "children": {"$ref": "#/$defs/widget_list"},
         "context_menu": {"$ref": "#/$defs/context_menu"},
         "main_window": {"$ref": "#/$defs/main_window"},
+        "theme": {"$ref": "#/$defs/theme", "description": "A UI theme: a document holding only meta: and theme: is one (docs/roadmap/ARIADNE_THEMES.md 3.1)."},
         "front": {
           "$ref": "#/$defs/string",
           "description": "The state key that names the application in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, 4.14)."
@@ -473,6 +474,17 @@
               "patternProperties": {"^.*$": {"$ref": "#/$defs/world_archetype"}}
             },
             "policy": {"$ref": "#/$defs/world_policy"},
+            "shared_reserve": {
+              "type": "object",
+              "description": "The room's shared reserve (avatar_shared_policy; ARIADNE_WORLDS.md section 18.13): what every battery refills from. Each number 0 or more, start at most capacity.",
+              "properties": {
+                "enabled": {"$ref": "#/$defs/flag", "description": "Off: each battery refills from nowhere, at its state's rate."},
+                "capacity": {"type": "number", "minimum": 0, "description": "J: the most it holds."},
+                "regen": {"type": "number", "minimum": 0, "description": "W: what it regains of its own."},
+                "start": {"type": "number", "minimum": 0, "description": "J: what it holds when made or turned on."}
+              },
+              "additionalProperties": false
+            },
             "start": {
               "type": "array",
               "description": "People the world starts with (person_start, world_rules.h; ARIADNE_WORLDS.md section 18.4): server-owned people a navigator drives (nav@1) or that stand (none), each walking at most its controller's max_speed.",
@@ -565,11 +577,15 @@
         "enabled": {"$ref": "#/$defs/flag", "description": "Off: only force_max limits a push."},
         "force_max": {"type": "number", "description": "N: the most the legs push."},
         "power_max": {"type": "number", "description": "W: the most an avatar may draw."},
-        "power_rest": {"type": "number", "description": "W: what refills the reserve."},
-        "reserve_max": {"type": "number", "description": "J: a full reserve."},
+        "power_rest": {"type": "number", "description": "W: one refill for every state (each refill_* the map leaves out), as before the refill by state."},
+        "refill_rest": {"type": "number", "description": "W: what refills the battery standing still (under 0.1 m/s), from the room's shared reserve."},
+        "refill_walk": {"type": "number", "description": "W: and walking (up to 5% past the controller's walk_speed)."},
+        "refill_run": {"type": "number", "description": "W: and running."},
+        "refill_exhausted": {"type": "number", "description": "W: and exhausted (an empty battery not yet back to recover_fraction): all an empty `rest` avatar spends."},
+        "reserve_max": {"type": "number", "description": "J: a full battery."},
         "transport_cost": {"type": "number", "description": "Carrying the body walking costs this x m g |v|."},
         "run_cost": {"type": "number", "description": "And running, at the controller's run_speed (rising from transport_cost at its walk_speed)."},
-        "empty": {"enum": ["rest", "stop"], "description": "An empty reserve: rest (slow to what power_rest carries) or stop (until recover_fraction is back)."},
+        "empty": {"enum": ["rest", "stop"], "description": "An empty battery: rest (slow to what refill_exhausted carries) or stop (until recover_fraction is back)."},
         "recover_fraction": {"type": "number", "description": "From 0 to 1: the share of the reserve that ends exhaustion."}
       },
       "additionalProperties": false
@@ -601,6 +617,10 @@
             "force_max": {"type": ["number", "null"]},
             "power_max": {"type": ["number", "null"]},
             "power_rest": {"type": ["number", "null"]},
+            "refill_rest": {"type": ["number", "null"]},
+            "refill_walk": {"type": ["number", "null"]},
+            "refill_run": {"type": ["number", "null"]},
+            "refill_exhausted": {"type": ["number", "null"]},
             "reserve_max": {"type": ["number", "null"]},
             "transport_cost": {"type": ["number", "null"]},
             "run_cost": {"type": ["number", "null"]},
@@ -1354,6 +1374,237 @@
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
         "^x-": true
       },
+      "additionalProperties": false
+    },
+    "theme": {
+      "type": "object",
+      "description": "A UI theme (docs/roadmap/ARIADNE_THEMES.md 3.1, appendix A). A document that holds only meta: and theme: is a theme, read and never run: no value may start with ( or be tagged !clew. In any other document the loader ignores the block, with a warning.",
+      "properties": {
+        "base": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$", "description": "The id of an installed theme this one builds on: its values lie under this one's, key by key (a chain of at most 4)."},
+        "license": {"$ref": "#/$defs/string", "description": "An SPDX licence id."},
+        "credits": {
+          "type": "array",
+          "description": "One entry for each picture, video and font the theme carries.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": {"$ref": "#/$defs/string", "description": "A path inside the theme's directory."},
+              "author": {"$ref": "#/$defs/scalar"},
+              "license": {"$ref": "#/$defs/string"},
+              "source": {"$ref": "#/$defs/scalar"}
+            },
+            "patternProperties": {"^x-": true},
+            "additionalProperties": false
+          }
+        },
+        "native": {"$ref": "#/$defs/flag", "description": "Built-in themes only: a host keeps its own look (ImGui's and tvision's) and applies only what is changed over it."},
+        "default_variant": {"enum": ["dark", "light"], "description": "The variant shown when the user asks for neither (the first given when left out)."},
+        "metrics": {"$ref": "#/$defs/theme_metrics"},
+        "fonts": {"$ref": "#/$defs/theme_fonts"},
+        "imgui": {
+          "type": "object",
+          "description": "Exact ImGui style colours that win over the roles' mapping.",
+          "properties": {
+            "colors": {
+              "type": "object",
+              "description": "An ImGuiCol_ name without its prefix, to a colour.",
+              "patternProperties": {"^[A-Za-z]+$": {"$ref": "#/$defs/theme_color"}},
+              "additionalProperties": false
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "variants": {
+          "type": "object",
+          "properties": {
+            "dark": {"$ref": "#/$defs/theme_variant"},
+            "light": {"$ref": "#/$defs/theme_variant"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_color": {
+      "type": "string",
+      "pattern": "^\\s*#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\\s*$",
+      "description": "A theme's colour: #rrggbb, or #rrggbbaa with its opacity."
+    },
+    "theme_variant": {
+      "type": "object",
+      "description": "One variant of a theme: its colour roles, and what it gives over the theme's metrics and fonts.",
+      "properties": {
+        "colors": {
+          "type": "object",
+          "description": "Colour roles (ARIADNE_THEMES.md 3.2): background, surface, text and accent are required unless the base gives them; the rest are derived when left out.",
+          "patternProperties": {"^(background|surface|raised|title|title_active|text|muted|border|control|accent|on_accent|selection|focus|link|info|success|warning|error|on_info|on_success|on_warning|on_error|code|scrim|c0|c1|c2|c3|c4|c5|c6|c7)$": {"$ref": "#/$defs/theme_color"}, "^x-": true},
+          "additionalProperties": false
+        },
+        "metrics": {"$ref": "#/$defs/theme_metrics"},
+        "fonts": {"$ref": "#/$defs/theme_fonts"},
+        "main_window": {"$ref": "#/$defs/theme_main_window"},
+        "terminal": {
+          "type": "object",
+          "description": "Terminal colours (ARIADNE_THEMES.md 3.8).",
+          "properties": {
+            "ansi": {
+              "type": "object",
+              "description": "A role's colour in a 16-colour terminal and under terminal: own: an ANSI name, default (the terminal's own), or an xterm 256-colour index.",
+              "patternProperties": {"^(background|surface|raised|title|title_active|text|muted|border|control|accent|on_accent|selection|focus|link|info|success|warning|error|on_info|on_success|on_warning|on_error|code|scrim|c0|c1|c2|c3|c4|c5|c6|c7)$": {"$ref": "#/$defs/theme_ansi"}, "^x-": true},
+              "additionalProperties": false
+            },
+            "palette": {
+              "type": "object",
+              "description": "The palette a terminal whose palette the shell sets (xterm.js in ari.html) takes.",
+              "properties": {
+                "foreground": {"$ref": "#/$defs/theme_color"},
+                "background": {"$ref": "#/$defs/theme_color"},
+                "cursor": {"$ref": "#/$defs/theme_color"},
+                "colors": {"type": "array", "items": {"$ref": "#/$defs/theme_color"}, "minItems": 16, "maxItems": 16}
+              },
+              "required": ["foreground", "background", "cursor", "colors"],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            },
+            "frame": {"$ref": "#/$defs/theme_frame"},
+            "frame_focused": {"$ref": "#/$defs/theme_frame"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "canvas": {
+          "type": "object",
+          "properties": {
+            "ink": {"$ref": "#/$defs/theme_color", "description": "What a shape with neither fill nor stroke draws in (text when left out)."},
+            "paper": {"$ref": "#/$defs/theme_color", "description": "What a canvas: widget clears to (transparent when left out)."}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_ansi": {
+      "anyOf": [
+        {"enum": ["default", "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "bright_black", "bright_red", "bright_green", "bright_yellow", "bright_blue", "bright_magenta", "bright_cyan", "bright_white"]},
+        {"type": "integer", "minimum": 0, "maximum": 255},
+        {"type": "string", "pattern": "^\\s*(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\s*$"}
+      ]
+    },
+    "theme_frame": {"enum": ["rounded", "light", "heavy", "double"], "description": "FTXUI's frame style."},
+    "theme_metrics": {
+      "type": "object",
+      "description": "Style metrics in px at UI size 100 %, each clamped to its range (ARIADNE_THEMES.md 3.4).",
+      "properties": {
+        "window_rounding": {"type": "number"},
+        "control_rounding": {"type": "number"},
+        "window_border": {"type": "number"},
+        "control_border": {"type": "number"},
+        "indent": {"type": "number"},
+        "scrollbar": {"type": "number"},
+        "window_padding": {"$ref": "#/$defs/theme_pair"},
+        "control_padding": {"$ref": "#/$defs/theme_pair"},
+        "spacing": {"$ref": "#/$defs/theme_pair"},
+        "inner_spacing": {"$ref": "#/$defs/theme_pair"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_pair": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+    "theme_fonts": {
+      "type": "object",
+      "properties": {
+        "ui": {"$ref": "#/$defs/theme_font"},
+        "mono": {"$ref": "#/$defs/theme_font"}
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_font": {
+      "type": "object",
+      "properties": {
+        "family": {"$ref": "#/$defs/string"},
+        "size": {"type": "number", "description": "px at UI size 100 %."},
+        "weight": {"type": "number", "description": "100 to 900."},
+        "files": {
+          "type": "object",
+          "description": "Paths inside the theme's directory.",
+          "properties": {
+            "regular": {"$ref": "#/$defs/string"},
+            "bold": {"$ref": "#/$defs/string"},
+            "italic": {"$ref": "#/$defs/string"},
+            "bold_italic": {"$ref": "#/$defs/string"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "theme_main_window": {
+      "type": "object",
+      "description": "A theme's look behind the windows (ARIADNE_THEMES.md 3.7): main_window:'s look, its sources paths inside the theme's directory.",
+      "properties": {
+        "show": {"enum": ["image", "video", "color", "colour", "gradient"]},
+        "image": {
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {"src": {"$ref": "#/$defs/string"}, "fit": {"$ref": "#/$defs/main_window_fit"}},
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "video": {
+          "anyOf": [
+            {"$ref": "#/$defs/string"},
+            {
+              "type": "object",
+              "properties": {
+                "src": {"$ref": "#/$defs/string"},
+                "fit": {"$ref": "#/$defs/main_window_fit"},
+                "loop": {"$ref": "#/$defs/flag"},
+                "muted": {"$ref": "#/$defs/flag"}
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ]
+        },
+        "color": {"$ref": "#/$defs/theme_color"},
+        "colour": {"$ref": "#/$defs/theme_color"},
+        "gradient": {
+          "type": "object",
+          "properties": {
+            "angle": {"type": "number"},
+            "colors": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"$ref": "#/$defs/theme_color"},
+                  {
+                    "type": "object",
+                    "properties": {"color": {"$ref": "#/$defs/theme_color"}, "at": {"type": "number", "minimum": 0, "maximum": 1}},
+                    "required": ["color"],
+                    "patternProperties": {"^x-": true},
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
       "additionalProperties": false
     },
     "main_window_fit": {

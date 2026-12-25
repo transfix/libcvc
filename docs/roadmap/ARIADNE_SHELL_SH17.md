@@ -1342,7 +1342,7 @@ process has three threads of its own: its reader, its writer and its log.
 - **Dying with the shell.** On Windows, the job's kill on close. On Linux, `PR_SET_PDEATHSIG`. On
   macOS and the BSDs, the child exits at its pipe's end of file. 4.2's record of the children's
   pids, killed at the next start, defends against a compromised child that ignores that end of
-  file. It comes with the confinement, in SH17e.
+  file. SH17e-4 built it for macOS (5.7).
 
 **The Windows link work** (4.2, 4.7).
 
@@ -2939,9 +2939,9 @@ covers a post from the host and a send from one of the shell's programs.
 3. **SH17e-3, Linux's delegated cgroup** (below): a systemd transient scope with `Delegate=yes`,
    and per process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read
    from `memory.events`.
-4. **SH17e-4, macOS:** `sandbox_init` with a deny-default profile; the footprint watch four times
-   a second; the shell's check; 5.1's record of the children's pids, killed at the next start;
-   the probes on the macOS leg.
+4. **SH17e-4, macOS** (below): `sandbox_init` with a deny-default profile; the footprint watch
+   four times a second; the shell's check; 5.1's record of the children's pids, killed at the next
+   start; the probes on the macOS leg.
 5. **SH17e-5, OpenBSD and FreeBSD:** `pledge("stdio")` with an empty `unveil`, and
    `cap_enter()`. Code only: `confined()` stays false there until a BSD leg runs the probes.
 6. **SH17e-6, the settings:** the setting that refuses a sandboxed document where its process
@@ -3248,6 +3248,81 @@ used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
   (the job's rate control).
 - A host with cgroup v1 or the hybrid hierarchy keeps the rlimits.
 
+**SH17e-4, macOS.** The same files: `sandbox_confine.{h,cpp}` (`check`, `ChildRecord`,
+`kill_orphans`), `sandbox_process.cpp` and ari-sandbox's `confine.cpp`.
+
+- **The profile.** At its warm-up's end the process calls `sandbox_init` with a profile of its
+  own, `(deny default)` allowing only signals to itself, its own process's information and
+  sysctl reads (the CPU count, the page size). Files, the network, processes, Mach services and
+  IOKit are refused. Other processes' information too: `(deny default)` leaves `process-info*`
+  allowed, so the profile denies it and allows it back for the process itself, as WebKit's and
+  Chromium's profiles do. The descriptors it has, the pipe among them, keep working: the sandbox
+  checks a file when it is opened. Where that profile were refused, the process applies the named
+  `kSBXProfilePureComputation` (4.7's least) and says so on its log. Then it sends `Hello`.
+- **The shell's check**, at `Hello`: `sandbox_check` (libsandbox's, which Chromium and WebKit
+  call; the SDK declares it only in a private header) says the process is in a sandbox, and that
+  its sandbox refuses it reading the user's home directory, making a file in the temporary
+  directory, `network-outbound`, `process-fork` and the pasteboard's Mach service
+  (`com.apple.pasteboard.1`). An answer other than refused stops it, as on Windows and Linux.
+  `sandbox_processes_confined()` is true on macOS unless the shell is itself in a sandbox (the
+  App Sandbox): its children inherit that one and cannot apply their own.
+- **Memory** (4.7, 4.8). macOS holds no data limit. `set_memory_limit(cap)` sets the limit at the
+  cap plus the process's footprint at its `Hello` (`ri_phys_footprint`, 5.1), and while a limit
+  is set the launcher's thread reads the footprint four times a second. Past the limit the
+  launcher kills it, *killed: out of memory (past its N MiB)*, Windows's words. Between two
+  readings a burst can overshoot by what the process allocates in a quarter of a second. *Allow
+  more* raises the limit at once.
+- **Dying with the shell** (4.2, 5.1). The child exits at its pipe's end of file, which a
+  compromised one can ignore. So each launcher keeps a record from its first start: a file
+  `<shell pid>-<its start time>-<tag>.pids` in `SandboxOptions::records`, by default the user's
+  temporary directory's `cvc-sandbox-pids`. The directory is made private to the user, and one
+  that someone else may write is refused. The file has a line per child, its pid and start time
+  (`proc_pidinfo`'s `PROC_PIDTBSDINFO`), is written again as each starts and is reaped, and is
+  removed with the launcher. The next launcher to start, in this shell or the next, reads the
+  records of shells that are gone (no process has that pid and start time). It kills each child
+  named there that still runs as itself (its pid and start time) and is named `ari-sandbox...`,
+  then removes the record. A confined orphan can still burn CPU until then (4.2).
+- **The probes**, as on Linux, with three macOS ones. The clipboard's looks up the pasteboard's
+  Mach service. `open_process` also reads the shell's task information (`proc_pidinfo`).
+  `exec_memory` tries `MAP_JIT`, read-write-execute, and written pages made executable
+  (`mprotect`), each read back as the kernel holds the pages (`mach_vm_region`), since a mapping
+  asked for with execute can be given without it. `alloc` holds what it allocated for a second
+  before it frees it, so that a reading sees it.
+
+**Tests** (`ariadne_sandbox_confine_test`, on the macOS CI legs: package-macos, which runs on
+pushes to master and `ci/full/**`). SH17e-1's run there now: the process is confined; the probes
+are refused confined, all but `exec_memory` (below), and allowed in the control;
+`MemoryPastItsCapStopsItOutOfMemory` gives *killed: out of memory (past its*; a process that keeps
+its warm-up (`--test-keep-token`, no profile) fails the check. And:
+
+- `WhatAShellThatIsGoneLeftRunningIsKilledAtTheNextStart`: a launcher's record names its child.
+  A record named for this test's pid with another start time (a shell that is gone, its pid given
+  again) names a running process; the next launcher's first start kills it, *it was killed
+  (signal 9, SIGKILL)*, and removes that record. The running launchers' records stay, and each
+  goes with its launcher.
+
+The other sandbox suites run confined on macOS as they are.
+
+**What CI's macOS legs showed** (there is no Mac here: this part is checked by clang against stub
+SDK headers, and by those legs). Their first run, 2026-12-20, refused the confined process its
+files, writes, sockets, processes and the pasteboard, but not two things:
+
+- `open_process` read the shell's task information: `(deny default)` does not cover
+  `process-info*` (WebKit's profiles say so too). The profile now denies it (above); that is not
+  yet seen on CI.
+- `exec_memory` mapped `MAP_JIT` memory to write and run. macOS's sandbox does not govern memory to
+  run for a process without the hardened runtime; Alex Gaynor found in 2018 that even an explicit
+  `(deny dynamic-code-generation)` leaves written pages made executable running, and Apple said
+  that was expected. 4.7's hardened runtime without the JIT entitlement refuses it, with the
+  signing left for later. Until then the test says what the probe got on macOS and does not check
+  it.
+
+**Left for later.**
+
+- Signing with the app, with the hardened runtime and no JIT entitlement (4.7), in the packaging.
+- kqueue's `EVFILT_PROC` for the exit (4.8): the launcher still reaps with `waitpid`.
+- A CPU cap: macOS has no per-process cap the shell can set.
+
 **SH17e-6, the settings** (SH17-Q9, SH17-Q10). Built after SH17d-8, against
 `sandbox_processes_confined()`, not a list of platforms, so SH17e-2 (Linux) and SH17e-4 (macOS)
 turn both on where they land without a change here.
@@ -3272,9 +3347,9 @@ turn both on where they land without a change here.
     It only moves toward isolation, so it is safe for someone who did choose off: *Never* again
     keeps it. An `own` the host set over before the load (`--set`) is the host's: neither changed
     nor marked.
-  - On Windows every top-level `file:` or `remote:` document in the shell now runs in a process of
-    its own unless Settings says *Never*; on the other platforms nothing changes until their
-    SH17e parts.
+  - Where the platform confines the process, every top-level `file:` or `remote:` document in
+    the shell now runs in a process of its own unless Settings says *Never*: on Windows, and on
+    Linux and macOS since SH17e-2 and SH17e-4 (merged before this part).
 - **The refusal** (SH17-Q9's setting). `processes.refuse_unconfined`, off by default, and in
   Settings *Refuse documents that would run not isolated*, refuses exactly the documents the shell
   would otherwise badge *not isolated*, before any of them runs, with the reason in the entry's
