@@ -2751,8 +2751,9 @@ that, as before. The rules are in
 With a policy, a send that finds no room is dropped and counted (`drop`), refused with
 `{status "error" reason "full"}` (`refuse`), or waits (`wait`): the sender parks on the key
 `<channel>#send`, which `(ps)` shows as `send <channel>`, until a receive makes room or the
-channel closes. A process with `max_time` waits at most what is left of it, then its `msg-send`
-raises `TimeoutError`. Both schedulers do this: `cvc exec` and the coordinator's `scheduler`, and
+channel closes. A process with `max_time` waits at most what is left of it, then it is killed
+`time_limit_exceeded`, as the cap kills one between steps: its await frame throws
+`wait_time_limit_exceeded` (an `evaluation_timeout`, so no `try` catches it). Both schedulers do this: `cvc exec` and the coordinator's `scheduler`, and
 `async_scheduler`. Neither a snapshot nor a migration carries channel state yet, so both refuse a
 process that has some (`move_refusal::channel_flow`, `scheduler::channel_move_refusal`).
 

@@ -7006,9 +7006,11 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
       ctx.warn("ari: channels entry declares a channel with no name — ignored");
       continue;
     }
-    // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): capacity: and full:. A bad value warns and is
-    // left out; the channel is still declared, with the other half if that one is good.
+    // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): capacity: and full:. A bad value warns, and the
+    // entry's whole policy is left out (a good half alone would be a policy the author didn't
+    // write); the channel is still declared, with none.
     if (e.IsMap()) {
+      bool bad = false;
       if (const YAML::Node cap = e["capacity"]; cap && cap.IsScalar()) {
         std::size_t n = 0;
         bool bytes = false;
@@ -7018,19 +7020,33 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
           d.capacity_bytes = bytes;
         } else {
           ctx.warn("ari: channels: '" + d.name + "' capacity '" + cap.Scalar() + "' " + why +
-                   " — ignored");
+                   " — the channel's capacity and full are ignored");
+          bad = true;
         }
       } else if (cap) {
-        ctx.warn("ari: channels: '" + d.name + "' capacity is not a number — ignored");
+        ctx.warn("ari: channels: '" + d.name +
+                 "' capacity is not a number — the channel's capacity and full are ignored");
+        bad = true;
       }
       if (const YAML::Node full = e["full"]; full && full.IsScalar()) {
-        if (cvc::state_exec::parse_channel_full(full.Scalar()))
+        if (cvc::state_exec::parse_channel_full(full.Scalar())) {
           d.full = full.Scalar();
-        else
+        } else {
           ctx.warn("ari: channels: '" + d.name + "' full '" + full.Scalar() +
-                   "' is not one of drop, refuse, wait — ignored");
+                   "' is not one of drop, refuse, wait — the channel's capacity and full are "
+                   "ignored");
+          bad = true;
+        }
       } else if (full) {
-        ctx.warn("ari: channels: '" + d.name + "' full is not drop, refuse or wait — ignored");
+        ctx.warn("ari: channels: '" + d.name +
+                 "' full is not drop, refuse or wait — the channel's capacity and full are "
+                 "ignored");
+        bad = true;
+      }
+      if (bad) {
+        d.capacity = 0;
+        d.capacity_bytes = false;
+        d.full.clear();
       }
     }
     if (std::any_of(out.begin(), out.end(),

@@ -30,8 +30,13 @@
  * so the schedulers' receiver index, timers and has_runnable() serve it unchanged; (ps) and the
  * published rows show it waiting on "send <channel>". No program may name such a key (msg-* raise
  * ValueError). Every pop of the key's queue makes room, a remote receive's at the home included.
- * With a time limit (max_time) it waits at most what is left of it, then its msg-send raises
- * TimeoutError: the action lane's cap still bounds a writer that nobody reads (6.1, S6).
+ * With a time limit (max_time) it waits at most what is left of it, and then its process ends as
+ * the cap ends one, killed with time_limit_exceeded (wait_time_limit_exceeded, which no try
+ * catches): the action lane's cap still bounds a writer that nobody reads (6.1, S6).
+ *
+ * A parked send publishes on the state bus (state::sendMessage) only once its message is admitted
+ * (send_admit_fn), so a bus subscriber never sees a message a close, a kill or the time limit
+ * drops.
  *
  * Only a program's msg-send is refused or parked. A host's post (post_message) and a send from
  * another group (Stage 2's routed send) can be answered by no one, so on a full channel they are
@@ -49,6 +54,7 @@
 #include <cstdint>
 #include <cvc/state/state_exec/types.h>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -58,6 +64,11 @@
 #include <vector>
 
 namespace cvc::state_exec {
+
+/// What a parked send does once its message is admitted (IO-1): its state-bus send, which fills
+/// in the envelope's and the reply's `status` and `path` (the state bus's answer). It runs in the
+/// scheduler that admits it, at the key's home, and never throws. Empty: nothing to do.
+using send_admit_fn = std::function<void(value_t &msg, value_t &reply)>;
 
 /// What a channel with a policy does with a send it has no room for.
 enum class channel_full : std::uint8_t { drop, refuse, wait };
@@ -150,6 +161,7 @@ public:
     value_t msg;
     value_t reply;
     std::size_t bytes = 0;
+    send_admit_fn admit; ///< run when `msg` is admitted, before it is queued
   };
   struct entry {
     std::optional<channel_flow_policy> policy;

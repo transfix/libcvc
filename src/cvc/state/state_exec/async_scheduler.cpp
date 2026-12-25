@@ -808,8 +808,10 @@ void async_scheduler::execute_process_step(const process_ptr &pp, uint64_t max_r
         proc.state.stats.add_step_time(
             std::chrono::duration<double>(clock::now() - step_start).count() -
             proc.step_async_wall);
+      // A parked sender's wait that outlived its time limit ends it as the cap does (IO-1).
       const bool out_of_time =
-          dynamic_cast<const evaluation_timeout *>(&e) != nullptr && step_deadline.expired();
+          dynamic_cast<const wait_time_limit_exceeded *>(&e) != nullptr ||
+          (dynamic_cast<const evaluation_timeout *>(&e) != nullptr && step_deadline.expired());
       kill_process(proc, out_of_time ? "time_limit_exceeded" : e.what());
       return;
     }
@@ -1878,8 +1880,11 @@ void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) 
     detail::channel_table::parked next = std::move(e->senders.front());
     e->senders.pop_front();
     channels_.forget(next.pid);
-    // Queued (or taken by a receiver waiting, though none waits while senders are parked), and
-    // counted, as a send that found room; then its msg-send returns.
+    // Published on the state bus now that it is admitted, not when it parked; then queued (or
+    // taken by a receiver waiting, though none waits while senders are parked), and counted, as
+    // a send that found room; then its msg-send returns.
+    if (next.admit)
+      next.admit(next.msg, next.reply);
     deliver_home(key, next.msg, /*uncapped=*/true);
     if (process *p = procs_.find(next.pid))
       wake_with(*p, next.reply);
@@ -1942,7 +1947,7 @@ send_gate async_scheduler::check_send(const std::string &key, std::size_t bytes)
 }
 
 bool async_scheduler::park_sender(int pid, const std::string &key, value_t msg, value_t reply,
-                                  std::optional<double> seconds) {
+                                  std::optional<double> seconds, send_admit_fn admit) {
   const std::string wait = detail::send_wait_key(key);
   // The wait key has a '#': never routed, so the wait is here.
   const bool parked =
@@ -1950,7 +1955,7 @@ bool async_scheduler::park_sender(int pid, const std::string &key, value_t msg, 
   if (!parked)
     return false;
   const std::size_t bytes = detail::message_bytes(msg);
-  channels_.park(key, {pid, std::move(msg), std::move(reply), bytes});
+  channels_.park(key, {pid, std::move(msg), std::move(reply), bytes, std::move(admit)});
   ++channels_.get(key).waited;
   return true;
 }

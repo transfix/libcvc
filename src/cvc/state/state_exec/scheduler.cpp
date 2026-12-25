@@ -730,11 +730,12 @@ void scheduler::execute_process_step(const process_ptr &pp) {
   bool done = false;
   try {
     done = evaluator_.step(proc.state, ctx);
-  } catch (const evaluation_timeout &) {
+  } catch (const evaluation_timeout &e) {
     // The step's deadline cut a long loop inside it (a data job, a generator, a stdlib call):
     // the process ran out of time, as the between-steps check below would find. A deadline
     // armed outside this scheduler is its caller's, so that one propagates like other errors.
-    if (!step_deadline.expired())
+    // A parked sender's wait that outlived its time limit ends it the same way (IO-1).
+    if (!step_deadline.expired() && !dynamic_cast<const wait_time_limit_exceeded *>(&e))
       throw;
     proc.accumulated_time +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - proc.last_run_start)
@@ -1594,6 +1595,8 @@ void scheduler::channel_popped(const std::string &key, std::size_t bytes) {
     detail::channel_table::parked next = std::move(e->senders.front());
     e->senders.pop_front();
     channels_.forget(next.pid);
+    if (next.admit) // its state-bus send, now that it is admitted
+      next.admit(next.msg, next.reply);
     pending_messages_[key].push(next.msg);
     e->bytes += next.bytes;
     ++e->sent;
@@ -1648,14 +1651,14 @@ send_gate scheduler::check_send(const std::string &key, std::size_t bytes) {
 }
 
 bool scheduler::park_sender(int pid, const std::string &key, value_t msg, value_t reply,
-                            std::optional<double> seconds) {
+                            std::optional<double> seconds, send_admit_fn admit) {
   const std::string wait = detail::send_wait_key(key);
   const bool parked =
       seconds ? receive_message_until(pid, wait, *seconds) : receive_message(pid, wait);
   if (!parked)
     return false;
   const std::size_t bytes = detail::message_bytes(msg);
-  channels_.park(key, {pid, std::move(msg), std::move(reply), bytes});
+  channels_.park(key, {pid, std::move(msg), std::move(reply), bytes, std::move(admit)});
   ++channels_.get(key).waited;
   return true;
 }

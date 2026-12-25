@@ -2668,10 +2668,14 @@ void stackless_evaluator::step_await_call(evaluator_state &state, eval_frame &fr
   const std::string function = frame.extra_strs[await_function];
   const std::shared_ptr<detail::awaitable> awaited = detail::awaitable_of(frame.extra_vals[0]);
   const std::vector<std::pair<std::string, value_t>> fields = {{"function", value_t(function)}};
-  if (frame.index == 2)
+  const bool on_channel = frame.extra_vals[0].is_nil();
+  if (frame.index == 2) {
+    // A parked sender's wait (IO-1) is timed only by its process's time limit: the cap's own end.
+    if (on_channel && function == "msg-send")
+      throw wait_time_limit_exceeded("msg-send: the time limit ran out while it waited for room");
     throw dsl_error("TimeoutError", function + ": no result within the time it was given", "async",
                     fields);
-  const bool on_channel = frame.extra_vals[0].is_nil();
+  }
   if (frame.index == 0 && !on_channel && !(awaited && awaited->finished()))
     // Stepped while it waits: a process restored from a snapshot, whose call is gone.
     throw dsl_error("RuntimeError",

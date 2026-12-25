@@ -812,8 +812,11 @@ capacity, full}`.
   1 GiB). `full:` is what a program's send finds when the channel is full: `drop` (the message is
   dropped and counted), `refuse` (the send gives `{status "error" path reason "full"}`) or `wait`
   (the sender waits for room). Either one gives the channel a policy, whose other half is the
-  undeclared rule's: 1024 messages, `drop`. A bad value warns and is left out. A `global:`
-  entry's policy is the application-root channel's. §11.6 says what a send, a receive and a close
+  undeclared rule's: 1024 messages, `drop`. A bad value of either warns, and the entry's whole
+  policy is left out, the good half too: the channel is declared with none. A `global:` entry's
+  policy is the application-root channel's. A document that uses `capacity:` or `full:` sets
+  `meta.min_libcvc` to a release that has them (one after 4.0.23): a reader older than that
+  doesn't know them, and its sends would never refuse or wait. §11.6 says what a send, a receive and a close
   do with a policy.
 
 A document with no `channels:` is not checked. **Guide:** §8.
@@ -4435,7 +4438,8 @@ Each reads and writes one node with no other write between: not another program,
   - `wait` makes the sender wait, behind any sender already waiting, until a receive makes room
     or the channel closes. `(ps)` shows such a sender waiting on `send <channel>`. A program with
     a time limit (an action's `ariadne.limits.action_max_time`) waits at most what is left of it,
-    and then its `msg-send` raises `TimeoutError`.
+    and then it ends as the time limit ends a program (`time_limit_exceeded`), which no `try`
+    catches.
 
   A channel that is empty takes any one message, so a message larger than a byte capacity still
   passes, alone. Only a program's send is refused or made to wait: a host's post, or a send from

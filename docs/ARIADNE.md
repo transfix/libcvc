@@ -9396,8 +9396,8 @@ messages and drops a message past that, as it always has, and keeps no other sta
 - `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
   `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
   until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action
-  waits at most what is left of `ariadne.limits.action_max_time`, then its `msg-send` raises
-  `TimeoutError`, so a writer nobody reads can't hold the action lane.
+  waits at most what is left of `ariadne.limits.action_max_time`, then it ends as the time limit
+  ends an action (`time_limit_exceeded`), so a writer nobody reads can't hold the action lane.
 - `(msg-close ch [code [reason]])` ends a channel, with `room-stream-close`'s codes. Receivers
   drain what was queued; then `msg-recv` gives nil after `done` and raises `RuntimeError` with the
   code and reason after any other code. A close wakes every program waiting on the channel, in
