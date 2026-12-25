@@ -3,9 +3,11 @@
  * @brief S-expression parser for the state_exec DSL.
  *
  * Converts source text into a tree of value_t nodes. Supports atoms (integers, floats, strings,
- * byte strings, symbols), lists, quote ('x), state references (@path reads as (ref "path")) and
- * line comments. Reports parse errors with line/column information. The syntax is specified in
- * docs/STATE_EXEC_GRAMMAR.md, which also lists where this parser still differs from it.
+ * byte strings, symbols), lists, quote ('x), state references (@path reads as (ref "path"),
+ * @a.{i} as (ref "a" i)), indexing (x[i, j] reads as (at x i j)), groups ({f x} reads as (f x)),
+ * ~x (reads as (~ x)) and line comments. Reports parse errors with line/column information. The
+ * syntax is specified in docs/STATE_EXEC_GRAMMAR.md, which also lists where this parser still
+ * differs from it.
  *
  * The same data can also be written as clew (docs/CLEW.md), with lines and
  * indentation in place of most parentheses; clew_reader reads it, and
@@ -43,6 +45,30 @@ struct list_span {
   std::uint32_t column = 0;
   std::uint32_t offset = 0; ///< where it starts in the text
   std::uint32_t end = 0;    ///< one past its last character
+};
+
+/// A comment or a run of blank lines that a reader skipped, and where it sits among the data read
+/// (parse_options::trivia). convert_source (printer.h) writes it back there, so a text converted
+/// between s-expressions and clew keeps its comments.
+struct source_trivia {
+  enum kind_t : std::uint8_t {
+    comment, ///< a `;` comment: `text` runs from the `;` to its line's end, end spaces dropped
+    blank,   ///< one or more empty lines (nothing but spaces between two newlines)
+  };
+  kind_t kind = comment;
+  std::string text;
+  std::uint32_t line = 0; ///< where it starts (a blank: its first empty line)
+  std::uint32_t column = 0;
+  /// A comment that follows code on its line. It belongs after element `before - 1` of
+  /// `container`, at the end of that element's last line, rather than on a line of its own
+  /// before element `before`.
+  bool trailing = false;
+  /// The list it sits in, by its element vector's identity (as list_span keys it); null: the top
+  /// level, among the forms of the text.
+  const std::vector<value_t> *container = nullptr;
+  /// The element of `container` it comes before (the form, at the top level). The list's size
+  /// (the number of forms): after the last.
+  std::uint32_t before = 0;
 };
 
 /// Parse error with location information.
@@ -96,6 +122,13 @@ struct parse_options {
   /// (none) lets the registry find the text's origins by the text itself
   /// (coverage_registry::add_text()).
   std::uint32_t origin = 0;
+
+  /// When set, the reader appends each comment and each run of blank lines it skips, in the
+  /// order of the text, with where it sits (source_trivia). The parse then takes the reader's
+  /// coverage path, which records list spans as well; it registers nothing unless `coverage` is
+  /// set too. The caller owns the vector. Null (the default) records nothing. Not a state-tree
+  /// setting.
+  std::vector<source_trivia> *trivia = nullptr;
 
   /// How the text is written. text_dialect::clew reads it with clew_reader: parse(), parse_all()
   /// and script_reader alike. Clew is opt-in per text, so this is not a state-tree setting: a host
@@ -159,12 +192,18 @@ public:
   std::vector<list_span> take_spans() { return std::move(_spans); }
 
 private:
-  /// An open list (`(` read, `)` not yet), or a prefix waiting for its datum: a quote (`'`) or a
-  /// state reference (`@` before a string, a list, a quote or another `@`).
+  /// An open list (`(` read, `)` not yet), or a prefix waiting for its datum: a quote (`'`), a
+  /// state reference (`@` before a string, a list, a quote or another `@`) or a `~`. Or an open
+  /// `[` (index), `{` (brace) or @path whose `{` segment is being read (path).
   struct frame {
-    enum kind_t : std::uint8_t { list, quote, ref };
+    enum kind_t : std::uint8_t { list, quote, ref, tilde, index, brace, path };
     kind_t kind = list;
-    std::vector<value_t> elements; // a list's elements so far
+    // A list's elements so far. An index: what it indexes and its parts read, then the items of
+    // the part being read (from part_begin). A brace: its items. A path: its segments.
+    std::vector<value_t> elements;
+    std::uint32_t part_begin = 0;
+    // Coverage only: where the part being read starts (its first item).
+    std::uint32_t part_line = 0, part_column = 0, part_offset = 0;
   };
 
   std::string_view _input;
@@ -182,19 +221,51 @@ private:
   // each open frame started, beside _frames, and the spans of the lists closed so far.
   std::vector<list_span> _open_at;
   std::vector<list_span> _spans;
+  // Coverage only: where the datum read last starts (its `(`, prefix or first character), for
+  // the (at ...) that a `[` after it makes and a part it starts.
+  list_span _datum_at;
+  // Trivia only (parse_options::trivia): what was skipped inside a list that is still open (its
+  // index in the trivia and the depth of that list's frame), placed when the list closes; how
+  // many top-level data read() has returned; and whether a clew_reader owns this parser, which
+  // places what is skipped outside every list itself (the before it is given is kTriviaUnplaced).
+  struct pending_trivia {
+    std::size_t index;
+    std::size_t depth;
+  };
+  std::vector<pending_trivia> _pending_trivia;
+  std::uint32_t _top_read = 0;
+  bool _clew_owned = false;
+  static constexpr std::uint32_t kTriviaUnplaced = 0xffffffffu;
 
   char peek() const;
   char advance();
   void skip_whitespace_and_comments();
+  // skip_whitespace_and_comments, recording each comment and run of blank lines when
+  // parse_options::trivia is set. Only the coverage loop calls it.
+  void skip_trivia();
+  void note_trivia(source_trivia t);
+  // A list is about to close: what was skipped in it belongs to it.
+  void place_trivia(const std::vector<value_t> *list);
   [[noreturn]] void error(const std::string &msg);
-  // read() picks one of two loops by parse_options::coverage, once a call: without coverage the
-  // loop has no coverage code in it at all, so a parse costs what it did before coverage existed.
+  // read() picks one of two loops by parse_options::coverage (or ::trivia), once a call: without
+  // them the loop has no coverage code in it at all, so a parse costs what it did before coverage
+  // existed.
   template <bool Coverage> read_status read_loop(value_t &out, std::size_t &budget);
   template <bool Coverage> void open_frame(frame::kind_t kind);
   void record_span(const value_t &list);
-  // `@` at a datum's start: a prefix frame before `"`, `(`, `'` or `@`; at once (ref "text")
-  // before a token; an error before anything else.
+  // `@` at a datum's start: a prefix frame before `"`, `(`, `'` or `@`; a path frame before a
+  // `{` or a token that a `.{` ends; at once (ref "text") before any other token; an error before
+  // anything else.
   template <bool Coverage> bool read_state_ref(value_t &datum);
+  // Open a `{`, a segment of the path frame on top.
+  template <bool Coverage> void open_segment();
+  // The `}` of a path's segment closed: another segment after a `.` (false: its `{` opened), or
+  // the path is (ref seg ...) in `datum` (true).
+  template <bool Coverage> bool continue_path(value_t &datum);
+  // End the part being read in the [ ] or { } on top: one item is that item, several a call.
+  template <bool Coverage> void end_part(const char *what);
+  // `[` right after `base`: open an index frame on it.
+  template <bool Coverage> void open_index(value_t base);
 
   value_t parse_atom();
   value_t parse_string();
@@ -231,6 +302,15 @@ public:
   std::vector<list_span> take_spans();
 
 private:
+  /// Trivia (parse_options::trivia) a line holds until its value is made: after its item `pos - 1`
+  /// (`block` false: a comment that follows the line's last item), or before its block's line
+  /// `pos` (`block` true; trailing: after the block's line `pos - 1`).
+  struct line_trivia {
+    std::size_t index; ///< in the trivia
+    std::uint32_t pos;
+    bool block;
+    bool trailing; ///< after what precedes `pos`, on its last line
+  };
   /// An open logical line: its items so far and the values of its block's lines.
   struct line {
     std::uint32_t line_no = 0; ///< where its first item starts
@@ -239,6 +319,7 @@ private:
     std::vector<value_t> items;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> item_at; ///< (line, column) per item
     std::vector<value_t> block;
+    std::vector<line_trivia> trivia;
   };
 
   std::string_view _input;
@@ -249,10 +330,20 @@ private:
   std::uint32_t _item_line = 0, _item_column = 0; // where that item starts
   std::size_t _last_end_line = 0; // the line the last item ended on; 0 before the first item
   std::vector<list_span> _spans;  // coverage only: the lists made from lines
+  // Trivia only: how many top-level forms read() has returned, how much of the trivia is placed,
+  // and the blank lines that go before the next line, wherever it starts.
+  std::uint32_t _top_read = 0;
+  std::size_t _trivia_seen = 0;
+  std::vector<std::size_t> _before_next_line;
 
   std::optional<value_t> start_line();
   std::optional<value_t> close_line();
   value_t line_value(line &l);
+  // Place what the parser skipped between items: by the lines open around it.
+  void place_skipped_trivia();
+  // Set trivia `index`'s place: in `container` (null: the top level) before element `before`.
+  void place(std::size_t index, const std::vector<value_t> *container, std::size_t before,
+             bool trailing);
   value_t make_line_list(std::vector<value_t> elements, std::uint32_t line_no,
                          std::uint32_t column);
   [[noreturn]] void error(const std::string &msg, std::size_t line_no, std::size_t column) const;
@@ -287,13 +378,19 @@ private:
 };
 
 namespace detail {
-/// The DSL's number tokens: the whole of `token` as an int64 (std::from_chars), else as a double
-/// (strtod, for a token that may be one), else nothing. The parser reads number literals with it,
-/// and state-incr reads a node's text with it, so both agree on what a number is.
+/// Decimal number text: the whole of `token` as an int64 (std::from_chars), else as a double
+/// (strtod, for a token that may be one), else nothing. state-incr reads a node's text with it;
+/// the parser reads number literals with read_token, which adds 0x, 0o and 0b integers to it.
 std::optional<value_t> read_number_text(std::string_view token);
+/// How the parser reads a token (symbol characters only, not a boolean or nil): as a number,
+/// which it puts in `*number`; as a symbol; or not at all, a parse error whose message it puts in
+/// `*why`. 0x, 0o and 0b integers are 64-bit patterns (0xFFFFFFFFFFFFFFFF is -1); a decimal
+/// integer with a leading zero (017) is refused. Either pointer may be null.
+enum class token_reading { symbol, number, refused };
+token_reading read_token(std::string_view token, value_t *number, std::string *why);
 /// Whether the reader takes `c` as part of a token (a symbol or number) after its first character:
-/// an ASCII letter or digit, one of `_-+*/%<>=!?.&@#$^~:`, or any byte of 0x80 and up. The printer
-/// (printer.h) asks it whether a symbol's name reads back as that symbol.
+/// an ASCII letter or digit, one of `_-+*/%<>=!?.&|@#$^~:`, or any byte of 0x80 and up. The
+/// printer (printer.h) asks it whether a symbol's name reads back as that symbol.
 bool token_char(char c);
 } // namespace detail
 

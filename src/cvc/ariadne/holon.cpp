@@ -17,9 +17,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <cstdlib> // strtoull
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/scene_world.h>
+#include <cvc/ariadne/world_people.h> // the world's people (OW3)
 #include <cvc/ariadne/world_spawns.h> // open_ground_spawn_points
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/core/process.h>  // find_mujoco_menagerie: beside the program
@@ -178,8 +179,13 @@ avatar_kind kind_of(const avatar_archetype &a, const world_rules &r, const holon
   avatar_kind k;
   k.body = a.body;
   k.jump_speed = jump_speed_of(c);
+  k.walk_speed = controller_walk_speed(c);
+  k.run_speed = controller_run_speed(c);
   k.swim = swim_of(c);
   k.humanoid = humanoid_of(c, cfg, role, terrain, why);
+  // A robot this holon does not run: its box stands in, and books none of the robot's energy.
+  k.robot_stand_in = c.kernel == "humanoid" && c.version == 1 && !k.humanoid.on;
+  k.energy = r.policy_of(c).energy; // its controller's budget, over the room's
   return k;
 }
 } // namespace
@@ -207,12 +213,15 @@ void holon::apply_kinds(avatar_world &w, const world_rules &r, SceneWorld *scene
   const avatar_kind room = kind_of(r.avatar(), r, _cfg, _role, terrain, why);
   w.set_body(room.body);
   w.set_jump_speed(room.jump_speed);
+  w.set_gait(room.walk_speed, room.run_speed);
   w.set_swim(room.swim);
+  w.set_robot_stand_in(room.robot_stand_in);
   try {
     w.set_humanoid(room.humanoid);
   } catch (const std::exception &e) {
     why = e.what();
     w.set_humanoid(avatar_humanoid{});
+    w.set_robot_stand_in(room.humanoid.on);
   }
   for (const auto &[pid, p] : _participants) {
     if (!w.has_avatar(pid))
@@ -227,6 +236,7 @@ void holon::apply_kinds(avatar_world &w, const world_rules &r, SceneWorld *scene
       w.set_kind(pid, k);
     } catch (const std::exception &e) { // its robot cannot be made: the box
       why = e.what();
+      k.robot_stand_in = k.humanoid.on;
       k.humanoid = avatar_humanoid{};
       w.set_kind(pid, k);
     }
@@ -268,7 +278,7 @@ holon::holon(holon_role role, holon_config cfg)
   if (_cfg.physics) {
     try {
       _world = std::make_unique<avatar_world>(_clock.fixed_dt(), _cfg.rules.avatar().body,
-                                              _cfg.rules.policy.energy);
+                                              _cfg.rules.policy_of(_cfg.rules.avatar()).energy);
       _world->set_gravity(_cfg.rules.physics.gravity);
       apply_kinds(*_world, _cfg.rules, nullptr);
       const world_physics &wp = _cfg.rules.physics; // the room's wind (O14)
@@ -292,6 +302,10 @@ void holon::add_participant(const std::string &pid, bool local,
                             const cvc::physics::body_state &start, bool pose_known) {
   participant p;
   p.local = local;
+  // One of the world's people (its pid says so): the relay's world runs it, and a client shows it
+  // as a peer it never predicts; either way it is no participant (participants()).
+  if (std::uint64_t id = 0; world_person_id(pid, id))
+    p.person = id;
   p.pose_known = pose_known || _role == holon_role::server;
   p.sim.set_state(start);
   p.predicted = predicted_avatar(start);
@@ -471,6 +485,10 @@ cvc::physics::body_state holon::spawn_for(const std::string &pid) {
     x = kSpawnRadius * std::cos(a);
     y = kSpawnRadius * std::sin(a);
   }
+  return placed(x, y, heading);
+}
+
+cvc::physics::body_state holon::placed(double x, double y, double heading) const {
   cvc::physics::body_state s;
   s.position = {x, y, 0.0};
   const double half = 0.5 * heading * 3.14159265358979323846 / 180.0; // about +z
@@ -494,8 +512,9 @@ void holon::respawn_if_lost(const std::string &pid, participant &p) {
                            : _cfg.respawn_below_z;
   if (now.position.z < floor) {
     // A spawn point when the world has avatar spawns, else where it joined; on the ground there.
+    // One of the world's people goes back to its start.
     const cvc::physics::body_state back =
-        avatar_points().empty() ? grounded(p.spawn) : spawn_for(pid);
+        p.person != 0 || avatar_points().empty() ? grounded(p.spawn) : spawn_for(pid);
     _world->place(pid, back);
     p.last_ground_z = back.position.z;
     p.stood = false;
@@ -510,6 +529,8 @@ void holon::respawn_all_on_new_ground() {
   apply_kinds(*_world, _applied, _scene); // the robots on the new ground's terrain
   for (auto &kv : _participants) {
     participant &p = kv.second;
+    if (p.person != 0)
+      continue; // the world's people go back to their starts on it (sync_people)
     if (p.drives != 0 && p.drives != p.body)
       get_out(kv.first, p); // drives end; the vehicle is placed again by the world's vehicles
     if (!_world->has_avatar(kv.first))
@@ -796,6 +817,12 @@ const avatar_body &holon::avatar_body_of(const std::string &pid) const {
   return it == _participants.end() ? body() : person_of(it->second, rules()).body;
 }
 
+avatar_policy holon::policy_of(const std::string &pid) const {
+  const auto it = _participants.find(pid);
+  const world_rules &r = rules();
+  return it == _participants.end() ? r.policy_of(r.avatar()) : policy_of(it->second, r);
+}
+
 const avatar_controller &holon::controller_of(const std::string &pid) const {
   const auto it = _participants.find(pid);
   const world_rules &r = rules();
@@ -879,8 +906,27 @@ void holon::update_rides() {
 
 std::vector<holon::entity> holon::entities() const {
   std::vector<entity> out;
+  std::map<std::uint64_t, person_info> people;
+  if (const WorldPeople *wp = _scene ? _scene->people() : nullptr)
+    for (person_info &pi : wp->people())
+      people[pi.id] = std::move(pi);
+  const std::string walker = rules().controller().id;
   for (const auto &kv : _participants) {
     entity e;
+    if (kv.second.person != 0) {
+      const auto it = people.find(kv.second.person);
+      e.id = "n" + std::to_string(kv.second.person);
+      e.kind = it == people.end() || it->second.archetype.empty() ? std::string("person")
+                                                                  : it->second.archetype;
+      e.controller = walker;
+      e.driver = it == people.end() ? std::string("none") : it->second.driver;
+      e.owner = "server";
+      e.policy = it == people.end() ? std::string() : it->second.policy;
+      e.in_world = !_world || _world->has_avatar(kv.first);
+      e.state = state(kv.first);
+      out.push_back(std::move(e));
+      continue;
+    }
     e.id = "p:" + kv.first;
     e.kind = "person";
     e.controller = "walker@1";
@@ -1026,7 +1072,7 @@ std::vector<vehicle_obstacle> holon::held_obstacles() const {
     o.key = p.obstacle_key;
     o.half_extents = cvc::physics::vec3{0.5 * body.width, 0.5 * body.width, 0.5 * body.height};
     o.mass = body.mass;
-    o.walk_force = _applied.policy.energy.force_max;
+    o.walk_force = policy_of(p, _applied).energy.force_max;
     o.at.position = feet.position + cvc::physics::vec3{0.0, 0.0, 0.5 * body.height};
     o.at.rotation = feet.rotation;
     if (all_finite(p.newest.linear_velocity))
@@ -1057,6 +1103,7 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
   if (world && std::fabs(world->world().config().fixed_dt - _clock.fixed_dt()) > 1e-12)
     return fail("the world steps " + std::to_string(world->world().config().fixed_dt) +
                 " s, the holon's quantum is " + std::to_string(_clock.fixed_dt()) + " s");
+  drop_people(); // the old world's people stay with it (the new one's come at its next step)
   for (auto &kv : _participants) // out of the old world's vehicles first
     if (kv.second.drives != 0)
       get_out(kv.first, kv.second);
@@ -1073,10 +1120,10 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
   std::unique_ptr<avatar_world> next;
   if (world) {
     next = std::make_unique<avatar_world>(world->world(), _applied.avatar().body,
-                                          _applied.policy.energy);
+                                          _applied.policy_of(_applied.avatar()).energy);
   } else {
     next = std::make_unique<avatar_world>(_clock.fixed_dt(), _applied.avatar().body,
-                                          _applied.policy.energy);
+                                          _applied.policy_of(_applied.avatar()).energy);
     next->set_gravity(_applied.physics.gravity);
     const world_physics &wp = _applied.physics; // the room's wind (O14)
     next->set_wind({wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
@@ -1115,6 +1162,7 @@ void holon::scene_step() {
     _world->move_to(_scene->world(), feet);
     _scene_world = &_scene->world();
   }
+  sync_people(); // the world's people's bodies, as its people are now
   // A body spawned before the world could place it (set_archetype): seated once it is placed.
   for (auto &kv : _participants)
     if (kv.second.body != 0 && kv.second.drives == 0)
@@ -1134,6 +1182,15 @@ void holon::scene_step() {
     }
     v->set_movers(std::move(movers));
     v->set_people(std::move(people));
+  }
+  // The world's people steer round the participants as round each other.
+  WorldPeople *wp = _scene->people();
+  if (wp) {
+    std::vector<std::array<double, 2>> others;
+    for (const auto &kv : _participants)
+      if (kv.second.person == 0 && _world->has_avatar(kv.first))
+        others.push_back({kv.second.last_feet.position.x, kv.second.last_feet.position.y});
+    wp->set_movers(std::move(others));
   }
   // A driver's drive axes in place of its vehicle's controller (section 18.4), after each step:
   // the intent in force at that step's tick and the vehicle as the step left it, for the
@@ -1170,7 +1227,7 @@ void holon::scene_step() {
   };
   _scene->follow(
       _clock, nullptr,
-      [this](std::uint64_t tick) {
+      [this, wp](std::uint64_t tick) {
         world_rules_for(tick);
         for (auto &kv : _participants) {
           participant &p = kv.second;
@@ -1178,17 +1235,23 @@ void holon::scene_step() {
             p.intent = p.queued.front().second;
             p.queued.pop_front();
           }
+          // One of the world's people: what its navigator asks of it until its next tick (it
+          // ticked just now, before this hook, when the step is a tick's).
+          if (avatar_intent in; p.person != 0 && wp && wp->intent(p.person, in))
+            p.intent = finite_intent(in);
           if (_world->has_avatar(kv.first))
-            _world->drive(kv.first, veto(p.intent, _applied.policy, dives(p, _applied)));
+            _world->drive(kv.first, veto(p.intent, policy_of(p, _applied), dives(p, _applied)));
         }
       },
-      [this, &drive](std::uint64_t) {
+      [this, &drive, wp](std::uint64_t) {
         respawn_all_on_new_ground(); // a switch or a Regenerate: everyone on the new ground
         for (auto &kv : _participants) {
           if (!_world->has_avatar(kv.first))
             continue;
           respawn_if_lost(kv.first, kv.second);
           kv.second.last_feet = _world->state(kv.first);
+          if (kv.second.person != 0 && wp) // where its navigator plans from at its next tick
+            wp->set_feet(kv.second.person, kv.second.last_feet);
         }
         if (WorldVehicles *v = _scene->vehicles())
           drive(*v);
@@ -1230,8 +1293,97 @@ std::vector<std::string> holon::participants() const {
   std::vector<std::string> out;
   out.reserve(_participants.size());
   for (const auto &kv : _participants)
-    out.push_back(kv.first);
+    if (kv.second.person == 0)
+      out.push_back(kv.first);
   return out;
+}
+
+std::vector<std::string> holon::people() const {
+  std::vector<std::string> out;
+  for (const auto &kv : _participants)
+    if (kv.second.person != 0)
+      out.push_back(kv.first);
+  return out;
+}
+
+void holon::drop_people() {
+  for (auto it = _participants.begin(); it != _participants.end();) {
+    if (it->second.person == 0) {
+      ++it;
+      continue;
+    }
+    if (_world)
+      _world->remove_avatar(it->first);
+    it = _participants.erase(it);
+  }
+  _people_rev = ~std::uint64_t{0};
+}
+
+void holon::sync_people() {
+  const WorldPeople *wp = _scene ? _scene->people() : nullptr;
+  if (!wp) {
+    if (_people_rev != ~std::uint64_t{0})
+      drop_people();
+    return;
+  }
+  if (wp->revision() == _people_rev)
+    return;
+  _people_rev = wp->revision();
+  const std::vector<person_info> ppl = wp->people();
+  std::map<std::uint64_t, const person_info *> by_id;
+  for (const person_info &pi : ppl)
+    if (pi.placed)
+      by_id[pi.id] = &pi;
+  // The bodies of people the world no longer has, or has off its ground.
+  for (auto it = _participants.begin(); it != _participants.end();) {
+    if (it->second.person == 0 || by_id.count(it->second.person)) {
+      ++it;
+      continue;
+    }
+    _world->remove_avatar(it->first);
+    it = _participants.erase(it);
+  }
+  // Each one's body at its start, on the ground there: a newcomer's, and one put back at its start
+  // (a new epoch).
+  for (const auto &[id, pi] : by_id) {
+    const std::string pid = world_person_pid(id);
+    auto it = _participants.find(pid);
+    if (it != _participants.end() && it->second.person_epoch == pi->epoch)
+      continue;
+    cvc::physics::body_state at;
+    at.position = {pi->x, pi->y, 0.0};
+    const double half = 0.5 * pi->yaw;
+    at.rotation = {std::cos(half), 0.0, 0.0, std::sin(half)};
+    at = grounded(at);
+    if (it == _participants.end()) {
+      add_participant(pid, false, at);
+      it = _participants.find(pid);
+      it->second.person = id;
+      it->second.archetype = pi->archetype;
+    } else {
+      _world->place(pid, at);
+      it->second.spawn = at;
+      it->second.queued.clear();
+    }
+    it->second.person_epoch = pi->epoch;
+    it->second.last_feet = at;
+    it->second.last_ground_z = at.position.z;
+    it->second.stood = false;
+    it->second.intent = avatar_intent{};
+    it->second.intent.yaw = pi->yaw;
+  }
+}
+
+std::string world_person_pid(std::uint64_t id) { return "~n" + std::to_string(id); }
+
+bool world_person_id(const std::string &pid, std::uint64_t &id) {
+  if (pid.size() <= 2 || pid[0] != '~' || pid[1] != 'n')
+    return false;
+  for (std::size_t i = 2; i < pid.size(); ++i)
+    if (pid[i] < '0' || pid[i] > '9')
+      return false;
+  id = std::strtoull(pid.c_str() + 2, nullptr, 10);
+  return true;
 }
 
 avatar_intent holon::finite_intent(const avatar_intent &in) {
@@ -1253,7 +1405,7 @@ avatar_intent holon::finite_intent(const avatar_intent &in) {
   return out;
 }
 
-avatar_intent holon::blown(const avatar_intent &in, const avatar_body &body,
+avatar_intent holon::blown(const avatar_intent &in, const participant &p,
                            const cvc::physics::vec3 &feet, std::uint64_t tick) {
   const world_rules &r = rules_at(tick);
   const world_physics &wp = r.physics;
@@ -1267,7 +1419,8 @@ avatar_intent holon::blown(const avatar_intent &in, const avatar_body &body,
     _kinematic_wind_for = wp;
   }
   avatar_intent out = in;
-  out.move = out.move + avatar_wind_drift(*_kinematic_wind, body, r.policy.energy.force_max, feet,
+  out.move = out.move + avatar_wind_drift(*_kinematic_wind, person_of(p, r).body,
+                                          policy_of(p, r).energy.force_max, feet,
                                           double(tick) * _clock.fixed_dt());
   return out;
 }
@@ -1286,7 +1439,8 @@ avatar_intent holon::veto(const avatar_intent &in, const avatar_policy &p, bool 
 }
 
 avatar_intent holon::sanitize_intent(const avatar_intent &in) const {
-  return veto(finite_intent(in), rules().policy, _world && swim_of(rules().controller()).on);
+  return veto(finite_intent(in), rules().policy_of(rules().avatar()),
+              _world && swim_of(rules().controller()).on);
 }
 
 namespace {
@@ -1303,7 +1457,9 @@ void holon::set_intent(const std::string &pid, const avatar_intent &in) {
   // A client may drive only its OWN (local) avatar; it cannot move a peer.
   if (_role == holon_role::client && !it->second.local)
     return;
-  if (_role == holon_role::server && !same_intent(in, sanitize_intent(in)))
+  if (_role == holon_role::server &&
+      !same_intent(
+          in, veto(finite_intent(in), policy_of(it->second, rules()), dives(it->second, rules()))))
     ++_vetoes;
   it->second.intent = finite_intent(in); // the policy's part applies at each step
   it->second.queued.clear();
@@ -1425,8 +1581,10 @@ void holon::apply_world_rules(const world_rules &r) {
         {wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
         wp.wind_base);
   }
-  if (r.policy.energy != _applied.policy.energy)
-    _world->set_energy_policy(r.policy.energy);
+  // The world's budget: the room's person's controller's (every avatar's but one of its own kind).
+  if (const avatar_energy_policy e = r.policy_of(r.avatar()).energy;
+      e != _applied.policy_of(_applied.avatar()).energy)
+    _world->set_energy_policy(e);
   apply_kinds(*_world, r, _scene); // the room's person, and each participant's own
   _applied = r;
 }
@@ -1662,7 +1820,7 @@ void holon::queue_intent(const std::string &pid, const avatar_intent &in, std::u
   if (!p.queued.empty() && at < p.queued.back().first)
     at = p.queued.back().first;
   const avatar_intent ok = finite_intent(in);
-  if (!same_intent(in, veto(ok, rules_at(at).policy, dives(p, rules_at(at)))))
+  if (!same_intent(in, veto(ok, policy_of(p, rules_at(at)), dives(p, rules_at(at)))))
     ++_vetoes;
   p.queued.emplace_back(at, ok); // the policy's part applies at its step
 }
@@ -1808,7 +1966,7 @@ void holon::receive_peer_sample(participant &p, const cvc::physics::body_state &
     ++p.samples_seen;
 
   // A move no walk explains (a teleport, a respawn): start the path again at it, shown at once.
-  const double reach = (3.0 * rules().policy.max_speed +
+  const double reach = (3.0 * policy_of(p, rules()).max_speed +
                         0.5 * (length(last.s.linear_velocity) + length(auth.linear_velocity))) *
                            span_s +
                        1.0;
@@ -1969,7 +2127,8 @@ void holon::world_step_client(const std::string &self, const avatar_intent &in,
   }
   const auto me = _participants.find(self);
   _world->drive(
-      self, veto(in, _applied.policy, me != _participants.end() && dives(me->second, _applied)));
+      self, veto(in, me != _participants.end() ? policy_of(me->second, _applied) : _applied.policy,
+                 me != _participants.end() && dives(me->second, _applied)));
   _world->set_time(double(tick) * _clock.fixed_dt()); // the wind's gusts at the tick's time
   avatar_water_for(tick); // the water this step ends in, as the relay's (OW9a)
   _world->step();
@@ -2068,7 +2227,7 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
             p.intent = p.queued.front().second;
             p.queued.pop_front();
           }
-          _world->drive(kv.first, veto(p.intent, _applied.policy, dives(p, _applied)));
+          _world->drive(kv.first, veto(p.intent, policy_of(p, _applied), dives(p, _applied)));
         }
         _world->set_time(double(tick) * dt); // the wind's gusts at the tick's time, as the clients
         avatar_water_for(tick);              // and the water, as theirs (OW9a)
@@ -2116,9 +2275,9 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
           p.intent = p.queued.front().second;
           p.queued.pop_front();
         }
-        p.sim.step(blown(veto(p.intent, rules_at(tick).policy), person_of(p, rules_at(tick)).body,
-                         p.sim.state().position, tick),
-                   dt);
+        p.sim.step(
+            blown(veto(p.intent, policy_of(p, rules_at(tick))), p, p.sim.state().position, tick),
+            dt);
       }
     } else if (p.local) {
       // Client prediction: predict the local avatar one quantum at a time, tagging
@@ -2132,9 +2291,8 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
         p.render_prev = p.predicted.state();
         p.have_render_prev = true;
         p.predicted.predict(tick,
-                            blown(veto(p.intent, rules_at(tick).policy),
-                                  person_of(p, rules_at(tick)).body, p.predicted.state().position,
-                                  tick),
+                            blown(veto(p.intent, policy_of(p, rules_at(tick))), p,
+                                  p.predicted.state().position, tick),
                             dt);
       }
     }

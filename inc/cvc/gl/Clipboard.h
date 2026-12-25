@@ -88,6 +88,41 @@ int beginRead();
 // the prompt refused, no clipboard API, an insecure page). The ticket is spent once it answers.
 ReadState pollRead(int ticket, std::string &text);
 
+// A field's context menu in a browser is the browser's own (docs/ARIADNE.md §5.28), so that its
+// Paste is the browser's paste, which asks nothing, where a page's read makes Firefox and Safari
+// show a Paste button of their own as well. A right press of the mouse over a field puts a
+// transparent editor of the page's under the pointer (a textarea; a password input for a masked
+// field), holding the field's text and selection, and the browser opens its menu over that.
+// What the menu does there (Cut, Paste, Select all, anything else that changes the editor) comes
+// back as the editor's whole text and selection, which the field takes; Copy copies from the
+// editor. The editor goes on the next press or a key that is not its own (Ctrl or Cmd with C, X,
+// V or A), and the keys go to the page's canvas again.
+//
+// The field under the pointer, as the page is told of it: its ImGui id, its text and selection
+// [a, b) in bytes (a == b: the cursor), whether it is a password's, whether it keeps line breaks
+// (a paste into a one-line field drops them), and where it is ([x0, y0, x1, y1] on a screen
+// `view` wide and high, the units of `rect`, which the page scales to its canvas).
+struct Field {
+  unsigned id = 0;
+  std::string text;
+  int a = 0, b = 0;
+  bool masked = false;
+  bool multiline = false;
+  float rect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float view[2] = {0.0f, 0.0f};
+};
+// Whether a field's menu is the browser's: true in a browser, false natively, where the rest of
+// these do nothing.
+bool fieldMenuIsBrowsers();
+// The field under the pointer this frame (null: none). Call it when that changes.
+void armField(const Field *field);
+// Whether the last right press put the page's editor over field ID: then its menu is the
+// browser's, and no other opens.
+bool fieldMenuTaken(unsigned id);
+// The editor's latest change, once: `out`'s id, text and selection [a, b). False: none since the
+// last call.
+bool pollField(Field &out);
+
 } // namespace clipboard
 } // namespace gl
 } // namespace cvc

@@ -175,6 +175,7 @@ section_stamp write_avatar_policy(cvc::app &app, const std::string &room_id, con
   w.set_double({"energy", "power_rest"}, e.power_rest);
   w.set_double({"energy", "reserve_max"}, e.reserve_max);
   w.set_double({"energy", "transport_cost"}, e.transport_cost);
+  w.set_double({"energy", "run_cost"}, e.run_cost);
   w.set({"energy", "empty"}, e.empty == avatar_energy_policy::when_empty::stop ? "stop" : "rest");
   w.set_double({"energy", "recover_fraction"}, e.recover_fraction);
   return w.commit(at, epoch);
@@ -198,6 +199,7 @@ bool read_avatar_policy(cvc::app &app, const std::string &room_id, avatar_policy
   e.power_rest = r.number({"energy", "power_rest"}, e.power_rest);
   e.reserve_max = r.number({"energy", "reserve_max"}, e.reserve_max);
   e.transport_cost = r.number({"energy", "transport_cost"}, e.transport_cost);
+  e.run_cost = r.number({"energy", "run_cost"}, e.run_cost); // an older relay's: the default
   e.empty = r.text({"energy", "empty"}) == "stop" ? avatar_energy_policy::when_empty::stop
                                                   : avatar_energy_policy::when_empty::rest;
   e.recover_fraction = r.number({"energy", "recover_fraction"}, e.recover_fraction);
@@ -222,6 +224,42 @@ section_stamp write_room_controllers(cvc::app &app, const std::string &room_id,
       names += (names.empty() ? "" : ",") + name;
     }
     w.set({idx(i), "params", "names"}, names); // after the values: a reader takes only these
+    // Its own policy (avatar_policy_override): only the keys it sets, each list after its values.
+    const avatar_policy_override &o = c.policy;
+    std::string top, energy;
+    const auto put_num = [&](std::string &list, bool in_energy, const char *key,
+                             const std::optional<double> &v) {
+      if (!v)
+        return;
+      if (in_energy)
+        w.set_double({idx(i), "policy", "energy", key}, *v);
+      else
+        w.set_double({idx(i), "policy", key}, *v);
+      list += (list.empty() ? "" : ",") + std::string(key);
+    };
+    put_num(top, false, "max_speed", o.max_speed);
+    if (o.allow_vertical) {
+      w.set_flag({idx(i), "policy", "allow_vertical"}, *o.allow_vertical);
+      top += (top.empty() ? "" : ",") + std::string("allow_vertical");
+    }
+    if (o.enabled) {
+      w.set_flag({idx(i), "policy", "energy", "enabled"}, *o.enabled);
+      energy += (energy.empty() ? "" : ",") + std::string("enabled");
+    }
+    put_num(energy, true, "force_max", o.force_max);
+    put_num(energy, true, "power_max", o.power_max);
+    put_num(energy, true, "power_rest", o.power_rest);
+    put_num(energy, true, "reserve_max", o.reserve_max);
+    put_num(energy, true, "transport_cost", o.transport_cost);
+    put_num(energy, true, "run_cost", o.run_cost);
+    put_num(energy, true, "recover_fraction", o.recover_fraction);
+    if (o.empty) {
+      w.set({idx(i), "policy", "energy", "empty"},
+            *o.empty == avatar_energy_policy::when_empty::stop ? "stop" : "rest");
+      energy += (energy.empty() ? "" : ",") + std::string("empty");
+    }
+    w.set({idx(i), "policy", "names"}, top);
+    w.set({idx(i), "policy", "energy", "names"}, energy);
   }
   w.set_uint({"count"}, list.size());
   return w.commit(at, epoch);
@@ -255,6 +293,44 @@ bool read_room_controllers(cvc::app &app, const std::string &room_id,
         break;
       at = comma + 1;
     }
+    // Its own policy: the keys its lists name (none from a relay from before them).
+    const auto listed = [](const std::string &names, const char *key) {
+      const std::string k(key);
+      for (std::size_t at = 0; at <= names.size();) {
+        const std::size_t comma = names.find(',', at);
+        const std::size_t end = comma == std::string::npos ? names.size() : comma;
+        if (names.compare(at, end - at, k) == 0 && end - at == k.size())
+          return true;
+        if (comma == std::string::npos)
+          break;
+        at = comma + 1;
+      }
+      return false;
+    };
+    const std::string top = r.text({k, "policy", "names"});
+    const std::string energy = r.text({k, "policy", "energy", "names"});
+    avatar_policy_override &o = c.policy;
+    if (listed(top, "max_speed"))
+      o.max_speed = r.number({k, "policy", "max_speed"}, 0.0);
+    if (listed(top, "allow_vertical"))
+      o.allow_vertical = r.flag({k, "policy", "allow_vertical"}, false);
+    if (listed(energy, "enabled"))
+      o.enabled = r.flag({k, "policy", "energy", "enabled"}, true);
+    const auto get = [&](const char *key, std::optional<double> &out) {
+      if (listed(energy, key))
+        out = r.number({k, "policy", "energy", key}, 0.0);
+    };
+    get("force_max", o.force_max);
+    get("power_max", o.power_max);
+    get("power_rest", o.power_rest);
+    get("reserve_max", o.reserve_max);
+    get("transport_cost", o.transport_cost);
+    get("run_cost", o.run_cost);
+    get("recover_fraction", o.recover_fraction);
+    if (listed(energy, "empty"))
+      o.empty = r.text({k, "policy", "energy", "empty"}) == "stop"
+                    ? avatar_energy_policy::when_empty::stop
+                    : avatar_energy_policy::when_empty::rest;
     list.push_back(std::move(c));
   }
   out = std::move(list);

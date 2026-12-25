@@ -111,10 +111,14 @@ struct file_counts {
 };
 
 // A document program, by its scalar's key path: init:, on: and on_*: (a widget's handlers, the
-// residents), and a tests: case. Not a predicate or a computed value, which never run as one.
+// residents), a tests: case, and a scripted case's run: step (`tests.<case>[i].run`). Not a
+// predicate or a computed value, which never run as one: a script's wait: is a predicate.
 bool is_program_key(const std::string &key_path) {
-  if (key_path.rfind("tests.", 0) == 0)
-    return true;
+  if (key_path.rfind("tests.", 0) == 0) {
+    const std::size_t step = key_path.find('[', 6);
+    return step == std::string::npos ||
+           (key_path.size() > 4 && key_path.compare(key_path.size() - 4, 4, ".run") == 0);
+  }
   std::string last = key_path.substr(key_path.rfind('.') + 1);
   if (const std::size_t br = last.find('['); br != std::string::npos)
     last.resize(br);

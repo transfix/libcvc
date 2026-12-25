@@ -22,10 +22,13 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cvc {
 
+struct contour_read_params;
+struct contour_stack;
 class height_field;
 class image;
 struct model;
@@ -96,6 +99,24 @@ char fit_up_axis(const SceneNode &node);
 ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
                                bool sandboxed = false);
 
+// cvcpkg://ORG/NAME[@VERSION]/PATH (ARIADNE.md 5.4, Files in packages): a file in a cvcpkg data
+// package, fetched through the data store as a data: entry's package is (its registry, its sha256
+// checked, its archive cached by that hash). `package` is cvcpkg://ORG/NAME[@VERSION], `path` the
+// file's path in the archive. False for any other uri.
+bool scene_package_ref(const std::string &uri, std::string &package, std::string &path);
+// Where a node's cvcpkg:// file's package stands, its fetch started if it never was: in (or not a
+// cvcpkg:// uri), still being fetched, or failed (`error` says why). A failed package stays failed
+// for the run: it is not fetched again until DataStore::reload.
+enum class ScenePackageState { in, fetching, failed };
+ScenePackageState scene_package_state(cvc::app &app, const std::string &uri,
+                                      std::string *error = nullptr);
+// Whether a node's cvcpkg:// file can be read now (in, or failed). True for any other uri.
+bool scene_package_ready(cvc::app &app, const std::string &uri);
+// The file, written once under the data cache by the package's hash: `wait` waits for the package
+// (natively; a browser's frame cannot), else a package still being fetched is an error that says
+// so. resolve_node_file calls it for a cvcpkg:// uri.
+ResolvedFile scene_package_file(cvc::app &app, const std::string &uri, bool wait);
+
 // The mesh a node's `source:` declares (a heightfield, a primitive, or a file / URI read and
 // fitted), and for a heightfield its grid in `field` (left empty otherwise). A file is read with
 // ctx's geometry handlers. Warns, naming the node, and returns false when there is no usable
@@ -133,23 +154,31 @@ bool read_scene_node_model(cvc::app &ctx, const SceneNode &node, cvc::model &mod
 //
 // SH17d-6d: or "model", the node's model for its clips (scene_model_from_bytes), or "dem", a
 // heightfield's DEM (`key` "heightfield") as its samples (dem_from_bytes): a volume.
+//
+// Or "contour_stack", contour_lab's contours (read_scene_source_contours), read with `params`
+// (contour_read_params_json) from the file and the files its format reads beside it (`beside`).
 struct SceneSourceAsk {
   std::string node; // the node's id
   std::string key;  // "source", "sdf", "texture" or "heightfield"
-  // "mesh", "volume", "picture", "molecule_surface", "model" or "dem"
+  // "mesh", "volume", "picture", "molecule_surface", "model", "dem" or "contour_stack"
   std::string as;
   std::string uri;                          // as the node wrote it
   std::string name;                         // the file's name, which picks its reader
   std::shared_ptr<const std::string> bytes; // the file, as the shell fetched it
   std::string sandbox;                      // its document's principal; "" for a trusted one
-  std::string params;                       // molecule_surface's, as JSON; "" for the others
+  // molecule_surface's or contour_stack's, as JSON; "" for the others
+  std::string params;
+  // contour_stack's: each file read beside it, by name, as the shell fetched it (a Reconstruct
+  // series' section files); none for the others
+  std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> beside;
 };
 // What it decoded to: the one it was asked for.
 struct SceneSourceDecoded {
-  std::shared_ptr<const cvc::geometry> mesh; // a mesh or a molecule_surface
-  std::shared_ptr<const cvc::volume> volume; // a volume or a dem
-  std::shared_ptr<const cvc::image> picture; // a picture
-  std::shared_ptr<const cvc::model> model;   // a model
+  std::shared_ptr<const cvc::geometry> mesh;          // a mesh or a molecule_surface
+  std::shared_ptr<const cvc::volume> volume;          // a volume or a dem
+  std::shared_ptr<const cvc::image> picture;          // a picture
+  std::shared_ptr<const cvc::model> model;            // a model
+  std::shared_ptr<const cvc::contour_stack> contours; // a contour_stack
 };
 // A scope's route: on the caller's thread (it may block); throws std::runtime_error saying why
 // there is no answer (its process stopped, the reader's own error, what was refused of its reply).
@@ -177,9 +206,10 @@ cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const st
 cvc::image read_scene_source_picture(cvc::app &app, const SceneNode &n, const std::string &key,
                                      const std::string &uri, const ResolvedFile &f);
 
-// SH17d-6c who asks for a file, where no SceneNode is at hand: mesh_lab's and fe_lab's source.*
-// keys, which their programs may rewrite after the node is built. The node's id, its scope
-// (SceneNode::process: "" reads here) and its document's principal (SceneNode::sandbox).
+// SH17d-6c who asks for a file, where no SceneNode is at hand: mesh_lab's, fe_lab's and
+// contour_lab's source.* keys, which their programs may rewrite after the node is built. The
+// node's id, its scope (SceneNode::process: "" reads here) and its document's principal
+// (SceneNode::sandbox).
 struct SceneSourceOrigin {
   std::string node;
   std::string process;
@@ -250,6 +280,25 @@ cvc::volume read_scene_source_dem(cvc::app &app, const SceneSourceOrigin &o, con
 // The samples of a DEM read so (dem_from_bytes's volume), as cvc::world::read_npy returns them:
 // rows x cols, row 0 first. Throws std::runtime_error for a volume that is no such grid of floats.
 std::vector<float> dem_samples(const cvc::volume &dem, int &rows, int &cols);
+
+// contour_lab's contours, from its process.
+//
+// Read params as JSON (each field's name and its value as text, param_get_text), and back: a field
+// not given keeps its default. Throws std::runtime_error for text that is not such an object, an
+// unknown field, or params that are not valid (params_validate).
+std::string contour_read_params_json(const cvc::contour_read_params &p);
+cvc::contour_read_params contour_read_params_from_json(const std::string &json);
+// The contours in the file `f` that origin `o`'s `key` names (`uri` as written), read with `p`:
+// here with app's contour handlers (cvc::read_contours) when o has no process, else read in o's
+// process ("contour_stack") from its bytes and those of the files its format reads beside it
+// (cvc::contour_files_beside, each in its directory, as `f` is), and checked whole
+// (cvc.contours.v1). A cvcpkg:// file's other files (a Reconstruct series' sections, here a Tiling
+// configuration's slices too) are its package's, not those beside its copy in the data cache.
+// Throws as read_scene_source_mesh does.
+cvc::contour_stack read_scene_source_contours(cvc::app &app, const SceneSourceOrigin &o,
+                                              const std::string &key, const std::string &uri,
+                                              const ResolvedFile &f,
+                                              const cvc::contour_read_params &p);
 
 // A node's local transform (`transform: { position, rotation, scale }`) as a row-major 4x4:
 // T * Rz * Ry * Rx * S, so a point is scaled along the node's own axes, turned (degrees, about the

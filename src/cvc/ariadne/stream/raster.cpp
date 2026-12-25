@@ -66,6 +66,26 @@ void copy_rect(std::uint8_t *dst, int dst_w, const std::uint8_t *src, int src_w,
                 src + (static_cast<std::size_t>(src_y + j) * src_w + src_x) * 4, row);
 }
 
+// copy_rect's rows, each source pixel put over the destination's by its alpha (straight alpha):
+// 255 replaces it, 0 leaves it.
+void blend_rect(std::uint8_t *dst, int dst_w, const std::uint8_t *src, int src_w,
+                const raster_rect &r, int src_x, int src_y) {
+  for (int j = 0; j < r.h; ++j) {
+    std::uint8_t *d = dst + (static_cast<std::size_t>(r.y + j) * dst_w + r.x) * 4;
+    const std::uint8_t *s = src + (static_cast<std::size_t>(src_y + j) * src_w + src_x) * 4;
+    for (int i = 0; i < r.w; ++i, d += 4, s += 4) {
+      if (s[3] == 255) {
+        std::memcpy(d, s, 4);
+      } else if (s[3] != 0) {
+        const float sa = s[3] / 255.0f, da = d[3] / 255.0f * (1.0f - sa), oa = sa + da;
+        for (int k = 0; k < 3; ++k)
+          d[k] = static_cast<std::uint8_t>((s[k] * sa + d[k] * da) / oa + 0.5f);
+        d[3] = static_cast<std::uint8_t>(oa * 255.0f + 0.5f);
+      }
+    }
+  }
+}
+
 // Drop the empty rectangles of `in` (clamped) and fold them into at most `most`: past it they
 // become their bounding box.
 std::vector<raster_rect> tidy(const std::vector<raster_rect> &in, int w, int h,
@@ -364,7 +384,7 @@ void raster_stream::fill(const raster_rect &r, const std::uint8_t rgba[4]) {
   marked_.push_back(c);
 }
 
-void raster_stream::paint(const cvc::image &img, int x, int y) {
+void raster_stream::paint(const cvc::image &img, int x, int y, bool over) {
   if (img.empty())
     return;
   const cvc::image rgba =
@@ -374,7 +394,8 @@ void raster_stream::paint(const cvc::image &img, int x, int y) {
   const raster_rect c = clamp_rect(raster_rect{x, y, rgba.width(), rgba.height()}, w_, h_);
   if (c.empty())
     return;
-  copy_rect(pixels_->data(), w_, rgba.data(), rgba.width(), c, c.x - x, c.y - y);
+  (over ? blend_rect : copy_rect)(pixels_->data(), w_, rgba.data(), rgba.width(), c, c.x - x,
+                                  c.y - y);
   marked_.push_back(c);
 }
 

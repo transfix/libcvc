@@ -543,7 +543,53 @@ void write_reserve(holon &h, cvc::app &app, const std::string &room, const std::
     conference::write_avatar_reserve(app, room, pid, e.reserve, h.tick());
 }
 
+// What the robot the relay runs for PID draws (humanoid@1), every PERIOD ticks: for its owner's
+// Avatar window, whose own world may run only a box in its place.
+void write_robot_energy(holon &h, cvc::app &app, const std::string &room, const std::string &pid,
+                        std::uint64_t period) {
+  avatar_energy e;
+  if (!h.energy(pid, e) || !(e.robot_mass > 0.0))
+    return;
+  conference::avatar_robot_energy last;
+  if (h.tick() % period != 0 && conference::read_avatar_robot_energy(app, room, pid, last))
+    return;
+  conference::write_avatar_robot_energy(app, room, pid, conference::avatar_robot_energy_of(e));
+}
+
 } // namespace
+
+void write_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                      const spawn_hint &hint) {
+  set_replicated(app, leaf(room, pid, {"spawn_near", "x"}), fmt(hint.x));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "y"}), fmt(hint.y));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "heading"}), fmt(hint.heading));
+  set_replicated(app, leaf(room, pid, {"spawn_near", "sha256"}), hint.sha256);
+}
+
+bool read_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                     spawn_hint &out) {
+  const std::string x = leaf(room, pid, {"spawn_near", "x"});
+  const std::string y = leaf(room, pid, {"spawn_near", "y"});
+  cvc::state *sha = app.root().findDescendant(leaf(room, pid, {"spawn_near", "sha256"}));
+  if (!leaf_valued(app, x) || !leaf_valued(app, y) || !sha || sha->value().empty())
+    return false;
+  out.x = read_double(app, x);
+  out.y = read_double(app, y);
+  out.heading = read_double(app, leaf(room, pid, {"spawn_near", "heading"}));
+  out.sha256 = sha->value();
+  return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.heading);
+}
+
+cvc::physics::body_state join_spawn(holon &h, cvc::app &app, const std::string &room,
+                                    const std::string &pid) {
+  spawn_hint hint;
+  conference::room_world_source src;
+  if (h.avatar_spawns().near_ok && read_spawn_near(app, room, pid, hint) &&
+      conference::read_room_world_source(app, room, src) && !src.sha256.empty() &&
+      src.sha256 == hint.sha256)
+    return h.placed(hint.x, hint.y, hint.heading);
+  return h.spawn_for(pid);
+}
 
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt, bool write_poses,
                  double pose_heartbeat_s, bool advance) {
@@ -556,7 +602,7 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
   // one's latest proposed intent to the holon.
   for (const conference::room_participant &p : roster) {
     if (!h.has_participant(p.pid))
-      h.add_participant(p.pid, /*local=*/false, h.spawn_for(p.pid));
+      h.add_participant(p.pid, /*local=*/false, join_spawn(h, app, room, p.pid));
     avatar_intent in;
     std::uint64_t stamp = 0;
     if (read_intent(app, room, p.pid, in, &stamp)) {
@@ -595,10 +641,14 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
     for (const conference::room_participant &p : roster)
       write_pose(app, room, p.pid, h.state(p.pid), h.tick(), pose_heartbeat);
   // And each one's reserve, every step: no snapshot carries it, and write_reserve thins it by its
-  // own rule, not the poses'. And its motion (walker@2), when it changes. (A humanoid's joint block
+  // own rule, not the poses'. A robot's draw, every half second. And its motion (walker@2), when
+  // it changes. (A humanoid's joint block
   // rides the pose stream: room_pose_relay.)
+  const auto robot_period = std::max<std::uint64_t>(
+      1, static_cast<std::uint64_t>(std::llround(0.5 / h.clock().fixed_dt())));
   for (const conference::room_participant &p : roster) {
     write_reserve(h, app, room, p.pid, 5 * heartbeat);
+    write_robot_energy(h, app, room, p.pid, robot_period);
     avatar_motion m;
     if (h.motion(p.pid, m))
       conference::write_avatar_motion(app, room, p.pid, m);
@@ -706,6 +756,19 @@ void client_pump(holon &h, cvc::app &app, const std::string &room, const std::st
   for (const std::string &pid : h.participants())
     if (!present.count(pid))
       h.remove_participant(pid);
+  // The room's people (OW3): peers the relay's world runs, pose-less until their first sample.
+  if (entities && entities->people_known()) {
+    std::set<std::string> listed;
+    for (const conference::room_person &p : entities->people()) {
+      const std::string pid = world_person_pid(p.id);
+      listed.insert(pid);
+      if (!h.has_participant(pid))
+        h.add_participant(pid, false, cvc::physics::body_state{}, /*pose_known=*/false);
+    }
+    for (const std::string &pid : h.people())
+      if (!listed.count(pid))
+        h.remove_participant(pid);
+  }
   hold_entities(h, app, room, self_pid, entities);
   h.advance(wall_dt);
 }
@@ -785,6 +848,11 @@ void entity_playout::pump(cvc::app &app, const std::string &room, double wall_dt
     _stamp = stamp;
     _entities = conference::read_room_entities(app, room);
     ++_rev;
+  }
+  const section_stamp people = conference::read_room_people_stamp(app, room);
+  if (!people.same(_people_stamp)) {
+    _people_stamp = people;
+    _people = conference::read_room_people(app, room);
   }
   // An entity the section has dropped leaves the playout; until the section is written at all
   // (it replicates after the first samples, perhaps), every sampled one stays.
@@ -1042,8 +1110,10 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
         if (!r.ok) {
           _status = src.uri + ": " + r.error;
         } else {
-          // Its static world alone: the vehicles are the relay's to run (the room's entities).
+          // Its static world alone: the vehicles are the relay's to run (the room's entities), and
+          // so are its people (the room's people, OW3).
           r.scene.vehicles.clear();
+          r.scene.person_starts.clear();
           std::vector<std::string> warnings;
           // Its keys (the world switch, a dataset's) under a prefix of its own, apart from the
           // client's document.

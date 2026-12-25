@@ -23,6 +23,7 @@
 #include <cvc/ariadne/stream/stream_registry.h>
 #include <cvc/ariadne/stream_intrinsics.h>
 #include <cvc/core/app.h>
+#include <cvc/image/image.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_transport_inproc.h>
@@ -441,6 +442,71 @@ on_tick: |
   EXPECT_EQ(px[2], 3);
   EXPECT_EQ(px[(1 * 8 + 3) * 4], 255) << "the grid's 1, white";
   fs::remove(path);
+}
+
+// (raster-paint): a picture from its bytes, as a reply's body brings it (here a PNG's, written by
+// the app's image writer and handed in through state), painted over a fill, then over again with
+// "over", where its transparent pixel leaves the raster's; bytes that are no picture paint nothing.
+TEST(StreamRaster, DocumentPaintsAPictureFromItsBytes) {
+  cvc::app app;
+  cvc::ariadne::register_stream_intrinsics(app);
+  cvc::ariadne::AppRuntime art(app, "doc");
+  const std::string stem = "stream_raster_paint_" + std::to_string(std::random_device{}());
+  const fs::path png = fs::temp_directory_path() / (stem + ".png");
+  cvc::image img(2, 2, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+  const std::uint8_t px[16] = {200, 0, 0, 255, 0, 200, 0, 255, 0, 0, 200, 255, 9, 9, 9, 0};
+  std::copy(px, px + 16, img.data());
+  cvc::write_image(app, img, png.string(), 100);
+  std::string bytes;
+  {
+    // Closed before the end's fs::remove: Windows removes no file that is open.
+    std::ifstream in(png, std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  ASSERT_GT(bytes.size(), 8u);
+  cvc::state &root = cvc::state::instance(app);
+  root("doc.png").value(bytes);
+  const fs::path path = fs::temp_directory_path() / (stem + ".ari");
+  std::ofstream(path) << R"(meta: { min_libcvc: "0.0.0" }
+on_tick: |
+  (let ((r (raster-open (dict "id" "p" "w" 8 "h" 4 "mirror" "out.p" "key_every" 1))))
+    (raster-fill r (list 0 0 8 4) (list 1 2 3 255))
+    (set a (raster-paint r (string.encode (state-get "png")) (list 2 1)))
+    (state-set "w" (get-attr a "w"))
+    (state-set "h" (get-attr a "h"))
+    (raster-paint r (state-get "png") (list 5 1) (dict "over" #t))
+    (state-set "bad" (get-attr (raster-paint r "not a picture") "ok"))
+    (state-set "why" (get-attr (raster-paint r "not a picture") "error"))
+    (state-set "gif" (get-attr (raster-paint r "GIF89a......") "ok"))
+    (raster-publish r))
+)";
+  const std::vector<std::string> warnings = art.load(path.string());
+  for (const std::string &w : warnings)
+    ADD_FAILURE() << w;
+  art.drain();
+  art.drain();
+  EXPECT_EQ(root("doc.w").value(), "2");
+  EXPECT_EQ(root("doc.h").value(), "2");
+  EXPECT_EQ(root("doc.bad").value(), "false");
+  EXPECT_NE(root("doc.why").value().find("raster-paint"), std::string::npos);
+  EXPECT_EQ(root("doc.gif").value(), "false") << "a PNG or a JPEG only";
+  sx::raster_frame_view v;
+  const std::string key = boost::any_cast<std::string>(root("doc.out.p.key").data());
+  ASSERT_TRUE(
+      sx::decode_raster_frame(reinterpret_cast<const std::uint8_t *>(key.data()), key.size(), v));
+  ASSERT_EQ(v.patches.size(), 1u);
+  const std::uint8_t *k = v.patches[0].pixels;
+  const auto at = [k](int x, int y) { return k + (y * 8 + x) * 4; };
+  EXPECT_EQ(at(2, 1)[0], 200) << "the picture's red, top left at 2 1";
+  EXPECT_EQ(at(3, 1)[1], 200);
+  EXPECT_EQ(at(2, 2)[2], 200);
+  EXPECT_EQ(at(3, 2)[3], 0) << "copied: its transparent pixel replaces the fill";
+  EXPECT_EQ(at(6, 2)[0], 1) << "over: its transparent pixel leaves the fill";
+  EXPECT_EQ(at(6, 2)[3], 255);
+  EXPECT_EQ(at(5, 1)[0], 200) << "over: an opaque one replaces it";
+  EXPECT_EQ(at(0, 0)[2], 3) << "the fill, outside the pictures";
+  fs::remove(path);
+  fs::remove(png);
 }
 
 // The relay round trip: a server document's raster, mirrored into the namespace it publishes,

@@ -1161,21 +1161,21 @@ TEST(AriadneGrantsRuntime, ADocumentsTestsPassAloneAndMounted) {
   const fs::path doc = here.parent_path().parent_path() / "ari" / "tests" / "grants_component.ari";
   ASSERT_TRUE(fs::exists(doc)) << doc.string();
   const auto run_all =
-      [](Runtime &rt, const std::vector<std::pair<std::string, std::string>> &tests,
+      [](Runtime &rt, const std::vector<TestSpec> &tests,
          const std::function<void(const std::string &, std::function<void(const std::string &)>)>
              &start) {
         std::vector<std::string> failures;
-        for (const auto &[name, program] : tests) {
+        for (const TestSpec &t : tests) {
           bool ended = false;
           std::string how;
-          start(program, [&](const std::string &h) {
+          start(t.program, [&](const std::string &h) {
             how = h;
             ended = true;
           });
           if (!pump_until(rt, [&] { return ended; }))
-            failures.push_back(name + ": did not end");
+            failures.push_back(t.name + ": did not end");
           else if (!how.empty())
-            failures.push_back(name + ": " + how);
+            failures.push_back(t.name + ": " + how);
         }
         return failures;
       };

@@ -89,10 +89,13 @@
 #include <cvc/state/distributed_state_session.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_distributed_admin.h>
+#include <cvc/state/state_exec/builtins.h>        // cvc exec: the default environment
 #include <cvc/state/state_exec/coverage.h>        // cvc exec --coverage (ACV-3)
 #include <cvc/state/state_exec/coverage_file.h>   // its shard
 #include <cvc/state/state_exec/coverage_report.h> // dsl_shard
 #include <cvc/state/state_exec/exec_coordinator.h>
+#include <cvc/state/state_exec/intrinsics.h> // cvc exec: the state intrinsics
+#include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // cvc exec --print
 #include <cvc/state/state_exec/scheduler.h>
@@ -3333,7 +3336,7 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "  cvc exec -e '(+ 1 2 3)'\n"
       "  cvc exec -f script.sx\n"
       "  cvc exec -f script.clew                (a *.clew file is read as clew, docs/CLEW.md)\n"
-      "  cvc exec -e '(state-set! \"scene.camera.x\" 1.5)'\n"
+      "  cvc exec -e '(<- @scene.camera.x 1.5)'  (the script reads and writes the state tree)\n"
       "  cvc exec --print clew -f script.sx    (the script written as clew; nothing runs)\n"
       "  cvc exec --print sexp -f script.clew  (and a clew script as s-expressions)\n");
   desc.add_options()("help,h", "show help")("expression,e", po::value<std::string>(),
@@ -3349,9 +3352,10 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "how the script is written: sexp or clew (docs/CLEW.md); by default a file named *.clew "
       "is clew and anything else s-expressions")(
       "print", po::value<std::string>(),
-      "write the script's forms to stdout as sexp or clew (docs/CLEW.md), instead of running it; "
-      "comments are not kept")("width", po::value<std::size_t>()->default_value(96),
-                               "with --print: the columns a line may take before a list breaks");
+      "write the script to stdout as sexp or clew (docs/CLEW.md), instead of running it, with "
+      "its comments where they were")(
+      "width", po::value<std::size_t>()->default_value(96),
+      "with --print: the columns a line may take before a list breaks");
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
@@ -3399,9 +3403,7 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     cvc::state_exec::print_options popts;
     popts.dialect = dialect_named("--print", vm["print"].as<std::string>());
     popts.width = vm["width"].as<std::size_t>();
-    cvc::state_exec::parse_options read;
-    read.dialect = dialect;
-    std::cout << cvc::state_exec::print_script(cvc::state_exec::parse_all(script, read), popts);
+    std::cout << cvc::state_exec::convert_source(script, dialect, popts);
     return 0;
   }
 
@@ -3420,7 +3422,17 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     }
   }
 
+  // The script gets the state intrinsics over this app's tree (state-ref, state-set, @path and
+  // its <- place, ...), as an Ariadne program does. They outlive the scheduler's processes.
+  cvc::state_exec::memory_tracker tracker;
+  cvc::state_exec::intrinsics_context ictx;
   cvc::state_exec::scheduler sched;
+  ictx.sched = &sched;
+  ictx.root = &cvc::state::instance(app);
+  ictx.tracker = &tracker;
+  // A placeholder: the intrinsics reach the running process through sched.current_process().
+  ictx.proc = cvc::state_exec::make_process();
+  ictx.proc->status = cvc::state_exec::process_status::ready;
   sched.set_watch_root(&cvc::state::instance(app));
   sched.set_id("exec");
   sched.load_settings();
@@ -3432,6 +3444,8 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   opts.max_steps = vm["max-steps"].as<uint64_t>();
   opts.max_time = vm["max-time"].as<double>();
   opts.dialect = dialect;
+  opts.env = cvc::state_exec::builtins::make_default_environment();
+  cvc::state_exec::register_intrinsics(opts.env, &ictx);
 
   int pid = sched.execute(script, opts);
 
@@ -3452,8 +3466,18 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     if (cvc::state_exec::write_shard(coverage_dir, shard, &error).empty())
       std::cerr << "cvc exec: coverage: " << error << "\n";
   }
-  if (info && info->status == cvc::state_exec::process_status::killed)
+  // An error the script didn't catch, or a limit that killed it: said on stderr, and the exit
+  // status is 1.
+  if (info && (info->status == cvc::state_exec::process_status::failed ||
+               info->status == cvc::state_exec::process_status::killed)) {
+    std::cerr << "cvc exec: "
+              << (info->exit_error ? *info->exit_error
+                  : info->status == cvc::state_exec::process_status::failed
+                      ? std::string("the script failed")
+                      : std::string("the script was killed"))
+              << "\n";
     return 1;
+  }
   return 0;
 }
 

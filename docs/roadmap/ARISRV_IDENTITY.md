@@ -22,7 +22,8 @@ plan (#1290, `ARIADNE_RESIDENT_GUESTS.md`), whose gas ledger keys on this plan's
    connection must submit it again.
 5. **Client guest programs on the server**, WebAssembly and Python, allowed by the server's
    settings, with memory and compute limits for each client.
-6. Identities may be ephemeral. Nothing has to survive a restart yet.
+6. Identities may be ephemeral. Nothing has to survive a restart yet. (Since D9, 2026-12-20, a
+   relay may keep ids and names across a restart: 2.10.)
 7. **What kind of client each identity is, and what it can do** (Joe, 2026-11-26). Each identity
    is flagged with the kind of client it operates as and the services it is capable of: a legacy
    NMDC client, a full sublevels or nicotina client with file sharing and conference features, a
@@ -70,8 +71,8 @@ The leading `c` makes the id a state name (a letter, then letters and digits), s
   A laptop on a new network keeps its id and its username.
 - **A client that sends no device id** is hashed on its two addresses. That covers an old client,
   or a browser page with no storage.
-- **relay salt**: random for each process. That fits "ephemeral for now", and means two relays,
-  or one relay across a restart, cannot link ids. A later `--identity-salt-file` keeps it.
+- **relay salt**: random for each process, unless `--identity-salt-file` keeps one (2.10). A
+  random one means two relays, or one relay across a restart, cannot link ids.
 - Each input is length-prefixed, so no two inputs collide by concatenation.
 
 The id is an **identifier, not a credential**, as the device id is. The record says whether the
@@ -113,8 +114,8 @@ arisrv.clients.<client_id>.
   needs a licence key, and DB-IP Lite needs attribution.
 - **The seam for other parts:**
   - `client_registry::identity_key(pid)`: the client id behind a pid, for this relay's records.
-  - **#1290's gas ledger must not key on the client id.** Its salt is new each run, and a client
-    with no device id is hashed on its addresses. The ledger keys on the principal, else on the
+  - **#1290's gas ledger must not key on the client id.** Its salt is new each run unless the
+    relay keeps one (2.10), and a client with no device id is hashed on its addresses. The ledger keys on the principal, else on the
     verified device tag (`record_of(pid)->device`).
   - `client_registry::is_admin(pid)`: whether the connection holding that pid holds rcon (2.5).
     #1290's D10 uses it beside `admin_role`.
@@ -227,6 +228,19 @@ arisrv.clients.<client_id>.
     stay the world's), at the document's next sync, and published to every client through
     `world_on` (ARIADNE_WORLDS section 18.8, GB5). Answers `{node, asked, seed}`; `asked` is false
     when it is already that world. A joined terrain lab's Regenerate sends it.
+  - `server.rules` TEXT: the room's rules changed while it runs (ARIADNE_WORLDS section 3).
+    - TEXT is a `world:` block's content, YAML as a document writes it. The relay amends the rules
+      in force with it: a room policy key given replaces that key; a controller named keeps what
+      the block leaves out, each param and each key of its own `policy:` given replacing that one
+      (`~` gives a policy key back to the room); `archetypes:` replaces the list, `spawns:` the
+      spawns. `vehicles:` stay the document's. So an admin can change one controller's speed or
+      energy (`controllers: { humanoid@1: { policy: { energy: { reserve_max: 500000 } } } }`)
+      without sending the rest.
+    - It is checked as the document's rules are, and a block that doesn't hold changes nothing
+      (`invalid`, and why).
+    - The four sections go out at `rules_activation_tick`, half a second on, and every holon
+      switches on that tick. Answers `{at, warnings}`.
+    - A change lasts until the relay restarts, when the document's rules are in force again.
   - Rotating the guest password at run time waits on the transports (2.4).
 - The rate limit is `rcon_guard`, beside `client_registry` in `client_registry.h`. Its lock
   starts at 30 s and doubles, up to an hour. A right password clears it.
@@ -380,6 +394,34 @@ any of them `None` (GeoLite2 City has no ASN; sublevels supplies one from GeoLit
 it once per new native connection, off the room loop, and keeps the answer in that connection's
 log entry (`geo.*`); a program's connection brings its own.
 
+### 2.10 Ids and names across a restart (D9)
+
+Joe, 2026-12-20: "each time i refresh, my guest id changes even though i come back with the same
+machine. I wanted client IDs stable. Can the names be stable too?", then "Yes, keep both" to
+keeping both across relay restarts, stored on the relay's host.
+
+- **The client's side.** A client with no name set asks the relay for none: arigl leaves
+  `conf.self` empty without `CVC_ARIADNE_NAME`, and a web page's config sets that only from
+  `?name=` (no `guest-{random}` default). The relay names it as 2.3 says: `guest-<4 hex>` for a new
+  client id, the last username for a returning one. The conference library's
+  `conference-name-step` then takes that name into `conf.self`, so the Name field shows it, with no
+  re-join. A name typed there is asked for with `server.set` as before, and kept by the relay.
+- **`--identity-salt-file PATH`.** The salt in PATH's first line, 32 or more hex digits. When PATH
+  does not exist, arisrv makes a random one there, owner-only, at start. The same device id then
+  gives the same client id after a restart. Two relays given one file link their ids.
+- **`--clients-file PATH`.** At start, arisrv restores the records saved in PATH, then rewrites it
+  (a file it cannot write stops it there). It saves as they change, at most every 5 s, and at
+  exit. A record keeps its id, username, first and last seen, and whether it is banned; its
+  connections, limits, elevation and device tag are one run's. The format is a `cvc-clients/1` line,
+  then a tab-separated line for each record (id, first seen, last seen, banned 0|1, username). A
+  line that is not one is skipped. Restored records are inactive, and evicted before any client the
+  run sees, longest gone first. Requires `--identity-salt-file`: under a new salt no saved id would
+  match.
+- **What is on disk.** Ids derived from device ids, names, and when each client was first and last
+  seen, on the relay's host, owner-only. No addresses: the connection log stays in memory.
+- **Still not kept.** Clearing a browser's site data, or a private window, makes a new device id,
+  so a new client id and a new guest name. A login would be needed to carry a name past that.
+
 ## 3. Parts
 
 | Part | What | Session | Files |
@@ -444,3 +486,10 @@ log entry (`geo.*`); a program's connection brings its own.
     `files.share` / `files.transfer` split, an expression for an app's capabilities, the app's
     version in the log, and not to show nicotina's set before nicotina joins a relay. All are in
     2.7-2.9.
+
+## 6. Decisions (Joe, 2026-12-20)
+
+- **D9. A relay may keep ids and names across a restart** (2.10). Asked "Keep client ids and names
+  across relay restarts, stored on paladin?", Joe answered "Yes, keep both". It changes 0.6's
+  "Nothing has to survive a restart yet" for a relay given `--identity-salt-file` and
+  `--clients-file`; without them, ids and names are still one run's.

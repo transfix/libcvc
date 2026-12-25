@@ -166,8 +166,10 @@ public:
   void mark(const raster_rect &r);
   // Paint `r` one colour, and mark it.
   void fill(const raster_rect &r, const std::uint8_t rgba[4]);
-  // Paint `img` (converted to RGBA8) with its top-left at (x, y), and mark what it covers.
-  void paint(const cvc::image &img, int x, int y);
+  // Paint `img` (converted to RGBA8) with its top-left at (x, y), and mark what it covers. With
+  // `over`, each of its pixels goes over the raster's by its alpha ("over", straight alpha): an
+  // opaque one replaces it, a transparent one leaves it.
+  void paint(const cvc::image &img, int x, int y, bool over = false);
   // Paint a gw x gh grid of values, one pixel each, with its top-left at (x, y): each value
   // coloured through `colormap` (mesh_ops' names: viridis, magma, plasma, inferno, turbo, jet,
   // parula, gray) over [lo, hi], at opacity `alpha`; a NaN is transparent. False for an unknown

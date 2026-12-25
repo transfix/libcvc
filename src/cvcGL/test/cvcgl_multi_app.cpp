@@ -326,13 +326,15 @@ void test_a_later_app_starts_clean() {
 }
 
 // The UI font settings are the app's: an app that turned the fallback fonts off loads the UI font
-// alone, while another app loads what an untouched app does.
+// alone, with its own bold and italic faces where they are beside it (uiFontFace), while another
+// app loads what an untouched app does.
 void test_ui_fonts_per_app() {
 #ifndef CVC_ENABLE_IMGUI
   std::printf("SKIP the UI fonts: cvcGL was built without CVC_ENABLE_IMGUI\n");
 #else
   std::printf("== the UI fonts are the app's ==\n");
-  const auto sources = [](cvc::app &app) {
+  int faces = 0; // the UI font's own faces the last call found (none, or up to bold, italic, both)
+  const auto sources = [&faces](cvc::app &app) {
     ImGuiContext *ctx = ImGui::CreateContext();
     ImGui::SetCurrentContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
@@ -340,14 +342,20 @@ void test_ui_fonts_per_app() {
     io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     cvc::gl::ImGuiOverlay::loadUiFonts(app, io);
     const int n = io.Fonts->Sources.Size;
+    faces = 0;
+    for (unsigned style = 1; style <= 3; ++style)
+      faces += cvc::gl::ImGuiOverlay::uiFontFace(io, style) != nullptr;
     ImGui::DestroyContext(ctx);
     return n;
   };
   cvc::app plain, other, untouched;
   cvc::gl::ImGuiOverlay::setUiFontFallbacks(plain, false);
   const int plainSources = sources(plain);
+  const int plainFaces = faces;
   const int otherSources = sources(other);
-  chk(plainSources == 1, "fallbacks off: the UI font alone (" + std::to_string(plainSources) + ")");
+  chk(plainSources == 1 + plainFaces, "fallbacks off: the UI font and its " +
+                                          std::to_string(plainFaces) + " faces alone (" +
+                                          std::to_string(plainSources) + " sources)");
   chk(otherSources == sources(untouched) && otherSources >= plainSources,
       "another app keeps the fallbacks on (" + std::to_string(otherSources) + " sources)");
 #endif

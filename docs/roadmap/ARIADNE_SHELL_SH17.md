@@ -363,8 +363,8 @@ work serves SH17f and Stage M.
   2. It starts `ari-sandbox` from a long-lived thread of its own (`PR_SET_PDEATHSIG` fires when the
      thread that started the child exits).
      - The child runs in a session of its own: `setsid` on POSIX; on Windows,
-       `CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`. So a Ctrl-C at the terminal reaches the
-       shell alone.
+       `CREATE_NEW_PROCESS_GROUP` and `DETACHED_PROCESS` (no console at all; 5.7 says why not
+       `CREATE_NO_WINDOW`). So a Ctrl-C at the terminal reaches the shell alone.
      - Only its pipe ends are inherited:
        - on Windows, through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`;
        - on POSIX, with close-on-exec on everything else and the pipe as fd 3.
@@ -843,6 +843,8 @@ SH17d's readers read from memory (4.6).
     - the clock;
     - `exit_group`.
   - `clone3` returns `ENOSYS`, so glibc falls back to the `clone` the filter can check.
+  - Another architecture's calls (i386's and x32's on x86-64) end the process, so their compat
+    calls are no way round it.
   - Nothing that opens a file or a socket, executes a program, forks a process, or traces or
     signals another process.
 - **Landlock** (kernel 5.13 and later), where namespaces are not available: a ruleset that grants
@@ -854,10 +856,14 @@ SH17d's readers read from memory (4.6).
   - `RLIMIT_NOFILE` 16.
   - `RLIMIT_CORE` and `RLIMIT_FSIZE` 0.
 
-  An rlimit also makes allocations fail rather than kill. The process then aborts, and the shell
-  reports "stopped (abort)", adding "likely out of memory" when the last reading was near the cap.
-  The child could raise its own soft limit, so the hard limit is the real ceiling. The shell sets
-  the hard limit to the cap *Allow more* may reach without a restart (4.8).
+  An rlimit makes allocations fail rather than kill. A failed C++ allocation reaches
+  ari-sandbox's `new_handler`, which writes a fixed line to its log and exits with a code of its
+  own; the shell reports "out of memory (past its N MiB): an allocation failed". A C library's
+  failed `malloc` (FFmpeg, ImageMagick) ends the process as that library handles it, usually by a
+  signal, which the shell reports with no memory hint. The shell sets only the soft limit, which
+  *Allow more* raises at run time (4.8), and leaves the hard limit: the seccomp filter refuses
+  `setrlimit`, `prlimit64` with a new limit and every other architecture's calls, so the child
+  cannot raise its soft limit, and the shell's check sees the filter before it sets the limit.
 - **cgroup v2.** Where the shell can have systemd create a transient scope for it with
   `Delegate=yes` (a user session's systemd can), each sandbox process gets a child cgroup with
   `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`. The shell keeps no process of its
@@ -1303,8 +1309,8 @@ process has three threads of its own: its reader, its writer and its log.
 - **Windows:**
   - two anonymous pipes and a log pipe, handed over by `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, with
     stdin from `NUL`;
-  - `CREATE_SUSPENDED`, `CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`, then assigned to a job
-    object of its own, then resumed;
+  - `CREATE_SUSPENDED`, `CREATE_NEW_PROCESS_GROUP` and `DETACHED_PROCESS` (5.7), then assigned to a
+    job object of its own, then resumed;
   - the job kills on close and on an unhandled exception;
   - the environment is `SystemRoot` and `PATH`. `PATH` is a deviation from 4.2's "empty except
     `SystemRoot`": libcvc's dependencies are found on it when they are not beside the binary (a
@@ -1360,7 +1366,7 @@ process has three threads of its own: its reader, its writer and its log.
 | Platform | What is read | Private memory |
 |---|---|---|
 | Windows 11, MSVC Release | `PrivateUsage` | 3.0 MiB |
-| Linux | `Private_Clean` + `Private_Dirty` (`smaps_rollup`) | from CI: `AriSandbox.TheIdleProcesssMemoryIsMeasured` |
+| Linux | `Private_Clean` + `Private_Dirty` (`smaps_rollup`); in its namespaces (SH17e-2), `RssAnon` (5.7) | from CI: `AriSandbox.TheIdleProcesssMemoryIsMeasured` |
 | macOS | `ri_phys_footprint` | from CI: the same test |
 
 The DLLs' and shared libraries' shared pages are not counted. An application's worst case is
@@ -2925,14 +2931,14 @@ covers a post from the host and a send from one of the shell's programs.
 
 1. **SH17e-1, Windows** (this section, below): the token, the job, the mitigations, the shell's
    check at `Hello`, the memory limit, the probes. `confined()` is true on Windows.
-2. **SH17e-2, Linux:** `PR_SET_NO_NEW_PRIVS`; seccomp-bpf always (`clone3` returns `ENOSYS`); the
-   user, mount, PID, network, IPC and UTS namespaces where they work, tested by use, with a pivot
-   into an empty tmpfs; Landlock with no file access where they do not; the rlimits; the shell's
-   check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock domain); the probes, on a
-   leg with namespaces and one with seccomp and Landlock alone.
-3. **SH17e-3, Linux's delegated cgroup:** a systemd transient scope with `Delegate=yes`, and per
-   process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read from
-   `memory.events`.
+2. **SH17e-2, Linux** (below): `PR_SET_NO_NEW_PRIVS`; seccomp-bpf always (`clone3` returns
+   `ENOSYS`); the user, mount, PID, network, IPC and UTS namespaces where they work, tested by
+   use, with a pivot into an empty tmpfs; Landlock with no file access where they do not; the
+   rlimits; the shell's check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock
+   domain); the probes, with namespaces and with seccomp and Landlock alone.
+3. **SH17e-3, Linux's delegated cgroup** (below): a systemd transient scope with `Delegate=yes`,
+   and per process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read
+   from `memory.events`.
 4. **SH17e-4, macOS:** `sandbox_init` with a deny-default profile; the footprint watch four times
    a second; the shell's check; 5.1's record of the children's pids, killed at the next start;
    the probes on the macOS leg.
@@ -3047,6 +3053,200 @@ limit before its own accounting parks it.
 - Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`
   (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
 - An AppContainer, the stronger step 4.7 names.
+
+**SH17e-2, Linux.** The same files, on x86-64 and aarch64; elsewhere on Linux `confined()` stays
+false.
+
+- **Starting it.** The shell passes `--confine`. Where namespaces are asked for
+  (`SandboxOptions::namespaces`, on by default) it starts the process with a raw `clone` into new
+  user, mount, PID, network, IPC and UTS namespaces, and `--ns`. Before its `execve` the child
+  denies `setgroups` and maps root in the namespace to the shell's user (`0 <euid> 1`), with
+  async-signal-safe calls only. Where the kernel or its policy refuses the namespaces, it forks
+  as SH17a did.
+- **Its namespace's init.** In its namespaces ari-sandbox is PID 1, which the kernel does not let
+  die of its own signals. So the first thing its `main` does there is fork the process that runs
+  (PID 2). The init closes every descriptor, waits for it, and exits with its code, or 128 plus
+  the signal that ended it; the shell reads codes 129 to 192 from such a process as signals, so
+  a crash still says *it crashed (signal 11, SIGSEGV)*. At `Hello` the shell finds the running
+  process as the init's child (`/proc/<init>/task/<init>/children`, or a scan of `/proc`), and
+  `os_pid()` names it from then on. Killing the init kills the namespace.
+- **Its memory reading.** The init forks it once the loader and the static initializers have run,
+  so every page it has not written since is the init's too (copy-on-write) and counts in neither's
+  `Private_Clean` or `Private_Dirty`: read that way, an idle process in CI's Release builds came to
+  0.5 to 0.7 MiB. In its namespaces the shell reads its `RssAnon` (`/proc/<pid>/status`) instead:
+  its anonymous pages, those it shares with its init included. Outside them it reads
+  `smaps_rollup` as 5.1 says.
+- **Confining itself**, at its warm-up's end, in order:
+  1. It refuses to go on if its stack is executable: a library without `.note.GNU-stack` makes
+     every thread's stack so, which the filter would refuse.
+  2. `PR_SET_NO_NEW_PRIVS`.
+  3. Its files. In its namespaces: its mounts become private, a 4 KiB read-only tmpfs is mounted
+     (on `/tmp`, else `/mnt` or `/proc`), and it pivots into it and detaches the old root. Where
+     it cannot mount there (Ubuntu 24.04's AppArmor restriction, or no namespaces): a Landlock
+     ruleset that handles every file right its ABI knows (and, from ABI 4, TCP bind and connect;
+     from ABI 6, abstract UNIX sockets) and grants none. Its `Hello` then names the capability
+     `landlock`: the shell cannot see a Landlock domain from outside, and the `Hello` comes before
+     any byte of the application's.
+  4. `RLIMIT_NOFILE` 16, `RLIMIT_CORE` and `RLIMIT_FSIZE` 0.
+  5. A `SIGSYS` handler and the seccomp filter, on every thread (`SECCOMP_FILTER_FLAG_TSYNC`).
+- **The filter.** Another architecture's calls (i386's, and x32's on x86-64) end it with `SIGSYS`,
+  so no compat `setrlimit` gets round it. It allows reading
+  and writing its descriptors, polling and waiting, memory without `PROT_EXEC`, `clone` with
+  `CLONE_THREAD` alone (`clone3` returns `ENOSYS`), futexes, the clock, `tgkill` to its own
+  process, `fstat`, `prctl` for thread names, and `prlimit64` that reads its own limits. It
+  refuses, without a word, opening or naming files and reading a path's metadata (`stat`,
+  `lstat`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`: `EACCES`), sockets
+  (`EACCES`), programs, processes, `kill`, `ptrace`,
+  mounts, namespaces, setting its limits, `memfd_create` and `bpf` (`EPERM`), and `ioctl`
+  (`ENOTTY`). Its threads' nice values and scheduling policies are refused (`EPERM`) too: the
+  filter cannot tell its own thread's id from another process's, so `thread_class`'s hints are not
+  followed there; `sched_setaffinity` is allowed for the calling thread. Any other call is
+  refused with `EPERM` and named on its log (*ari-sandbox: system call N refused*).
+- **A descriptor's metadata, not a path's** (coordinator's decision, closing a gap rather than
+  recording it). glibc's `fstat` is `newfstatat` with an empty path and `AT_EMPTY_PATH`, but the
+  kernel resolves a path given with that flag, the filter cannot read the path, and Landlock does
+  not cover metadata: without namespaces a filter that let the flag through would let the
+  process read any path's metadata. So `newfstatat` and `statx` never reach the kernel. The filter
+  hands them to the process's `SIGSYS` handler, which answers an empty (or no) path with
+  `AT_EMPTY_PATH` by `fstat` of the descriptor (for `statx`, its basic fields from `fstat`'s), and
+  refuses any path (`EACCES`), with namespaces or without. A thread that blocks `SIGSYS` and then
+  calls `fstat` would be killed; nothing in ari-sandbox's process blocks it. No call a library
+  made after warm-up is newly refused: the seven above, and `newfstatat` and `statx` of a path
+  without the flag, were refused before; the only change is a path given with `AT_EMPTY_PATH`,
+  which libc does not make.
+- **The shell's check**, at `Hello`: `NoNewPrivs: 1` and `Seccomp: 2` in the running process's
+  status; its open-file, core and file-size limits; with namespaces, each of its six differs from
+  the shell's and its root is an empty directory (unless it said `landlock`); without them, it
+  said `landlock`. Any that fails stops it, as on Windows.
+- **`sandbox_processes_confined()`** is true where seccomp has the actions the filter uses, and
+  Landlock answers its ABI or a process in new namespaces can mount there (one is started to
+  try).
+- **Memory** (coordinator's decisions, which Joe can overrule; 4.7 now says what ships).
+  `set_memory_limit(cap)` sets `RLIMIT_DATA`'s soft limit at the cap plus the process's `VmData`
+  at its `Hello`, and *Allow more* raises it in place, as the Windows job's limit is. Its hard limit
+  is left as it was. The filter refuses `setrlimit`, `prlimit64` with a new limit and every other
+  architecture's calls, each probed, so the process cannot raise the soft limit; the shell's check
+  sees the filter (`Seccomp: 2`) before the limit is set or anything of the application's is sent.
+  And the shell lacks `CAP_SYS_RESOURCE`, so it could not raise a hard limit it had lowered on a
+  process outside namespaces. Past the limit an allocation fails. ari-sandbox's `new_handler` then
+  writes a fixed line to its log by `write(2)` and leaves by `_exit` with `kSandboxExitOutOfMemory`
+  (113: no other exit of ari-sandbox's means it on any platform, where 3 would be Windows's
+  `abort()`, and it is below the 129 a process in namespaces reports a signal from). The shell
+  reports *out of memory (past its N MiB): an allocation failed*, the words Windows's *killed:*
+  reason uses, from one function. 4.7 had the process abort, with the shell adding *likely out of
+  memory* from its last reading; the shell keeps no readings. The text is the process's own
+  report, which only misdescribes its own exit; on Windows the job's notice is the shell's own.
+  The probes' `alloc` allocates with `operator new` on POSIX for the same reason. `VmData` counts
+  each thread's stack reservation (8 MiB by default) whether used or not, so a cap is reached
+  sooner than on Windows, which counts commit.
+- **The probes**, as on Windows; the clipboard's is a UNIX socket, which a display server's
+  clipboard needs. Each way to a new limit is one too: `setrlimit`, `prlimit` (with a new limit),
+  and on x86-64 `setrlimit_i386` (`int 0x80`) and `setrlimit_x32`. Each sets the core-file limit
+  to what it is, so the unconfined control changes nothing. So is each call that reads a path's
+  metadata, made as itself on a link to the user's file (`stat`, `lstat`, `access` and
+  `readlink` on x86-64; `faccessat`, `faccessat2`, `readlinkat`, `newfstatat`, `statx`, and the
+  last two with `AT_EMPTY_PATH` and a path), and `fd_stat`: its stderr's by glibc's `fstat` and by
+  `statx` of the descriptor, which must agree.
+
+**Tests** (`ariadne_sandbox_confine_test`, on the Linux CI jobs that run the sandbox suites):
+those of SH17e-1, and
+
+- `WithoutNamespacesLandlockAndSeccompRefuseTheSame`: the probes again with `namespaces` off
+  (where the kernel has Landlock), and its `Hello` names `landlock`;
+- `ACrashInItsNamespacesIsSeenWithItsSignal`: a crash reaches the shell through the init as
+  *it crashed (signal 11, SIGSEGV)*;
+- the metadata probes are refused in the confined process, with namespaces and with Landlock
+  alone, and allowed in the control (`faccessat2` may be absent there, before Linux 5.8);
+  `fd_stat` is allowed in both;
+- `ACallFromAnotherArchitectureEndsAConfinedProcess` (x86-64): i386's and x32's `setrlimit` each
+  end a confined process, *it crashed (signal 31, SIGSYS)*; `setrlimit` and `prlimit` are refused
+  in the confined process's probes, and all four are allowed in the control;
+- `MemoryPastItsCapStopsItOutOfMemory` holds on Linux unchanged: *out of memory (past its* on
+  both platforms.
+
+**Left for later.**
+
+- The delegated cgroup: SH17e-3, below.
+- A filter that tests the common calls first or as a tree; it is a list of about 200 checks.
+- A process that exits with a code from 129 to 192 of its own is reported as a signal.
+- Only C++ allocations say *out of memory*: a C library's failed `malloc` (FFmpeg, ImageMagick)
+  ends the process by its own signal, which the shell reports with no memory hint. SH17e-3's
+  cgroup, whose kill `memory.events` records, covers both where the user's systemd makes it.
+- Thread priorities in the sandbox, should a program's thread class need them there.
+
+**SH17e-3, Linux's delegated cgroup.** `CgroupScope` in `src/cvc/ariadne/sandbox_confine.{h,cpp}`,
+used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
+
+- **The scope.** At its first confined start a launcher asks the user's systemd for a transient
+  scope: `systemd-run --user --scope --collect -p Delegate=yes
+  --unit=ari-sandbox-<pid>-<random>.scope -- sleep infinity`. It does so from its own thread, so
+  the process that holds the scope (systemd-run, then `sleep`) dies with that thread
+  (`PR_SET_PDEATHSIG`). The launcher also kills it as it goes; the scope empties, and systemd
+  removes it with whatever is left under it.
+  - The holder moves to the scope's child cgroup `hold`. The shell then enables `memory`, and
+    `pids` and `cpu` where the scope has them, in the scope's `cgroup.subtree_control`. cgroup v2
+    lets no process sit beside child cgroups that have controllers, and the shell itself never
+    enters the scope.
+  - A shell started outside a login session (cron, a CI runner) has no `XDG_RUNTIME_DIR`. Where
+    the user's systemd runs anyway (the user lingers), the shell names `/run/user/<uid>` to
+    systemd-run.
+- **Its cgroup.** Each confined process gets a child cgroup of the scope, `p<slot>-<n>`, with:
+  - `memory.swap.max` 0;
+  - `memory.oom.group` 1, so the kernel kills its namespace's init with its child;
+  - `pids.max` from `SandboxOptions::tasks`, 1024 by default;
+  - `cpu.max` from `SandboxOptions::cpus`, by default all of the machine's CPUs but one; on a
+    one-CPU machine, the whole CPU.
+- **The chosen values** (coordinator, 2026-12-19; Joe can say no). 4.7 names the limits but no
+  values.
+  - 1024 tasks. Its filter lets the process start no process, so every task in its cgroup is its
+    namespace's init, the process, or one of its threads. The limit is meant to sit far above what
+    a program's threads reach in use. A program that makes threads without end stops there, long
+    before the user's limit or the kernel's (`threads-max`), which would stop the shell and the
+    user's other processes too.
+  - All CPUs but one. A busy application cannot take all of the machine's time: one CPU's worth is
+    always left for the shell's frame and the rest of the desktop, the OS cap 4.8 puts behind the
+    budget. Each process has its own cap, so two busy applications together can still fill the
+    machine; the cap holds back one runaway, not all of them. A one-CPU machine has no CPU to
+    leave, so the cap is the whole CPU, in effect none, and the scheduler's fairness between the
+    shell and the process is all that is left.
+- **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
+  pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
+  - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
+    the scope share none the user may write (an ssh session's, a system service's), the user's
+    systemd moves it (`AttachProcessesToUnit`, through `busctl --user`), and asks PID 1 to where
+    it must.
+  - The shell's check at `Hello` adds that the process is in its cgroup.
+  - The cgroup is removed when the process is reaped.
+- **Memory.** In its cgroup, `set_memory_limit(cap)` sets `memory.max` to the cap plus what the
+  cgroup was charged at its `Hello` (`memory.current`), and *Allow more* raises it in place.
+  `RLIMIT_DATA` is left alone.
+  - `memory.max` counts what the process touches, not what it reserves: a thread's stack
+    reservation no longer counts, as it did in `VmData`. It covers a C library's allocations as
+    well as C++'s.
+  - Past it the kernel reclaims what it can, then kills the cgroup. `memory.events` counts the
+    kill, and the shell reports *killed: out of memory (past its N MiB)*, Windows's words.
+- **Without a scope** the process runs as in SH17e-2, with `RLIMIT_DATA` holding it, and
+  `SandboxProcess::cgroup(&why)` says why. That happens with no cgroup v2 at `/sys/fs/cgroup`, no
+  `systemd-run`, no user manager or bus, a scope without the memory controller, or a process that
+  could not be moved. `SandboxOptions::cgroup` off does the same on purpose.
+
+**Tests** (`ariadne_sandbox_confine_test`):
+
+- `ItRunsInACgroupOfItsOwn`: the running process is in its cgroup and the shell is outside the
+  scope. It has no swap, `pids.max` 1024 and a `cpu.max`. Its `memory.max` is `max` until a cap,
+  then the cap plus its base, and *Allow more* raises it. The cgroup is gone once the process is.
+  On a host that makes no scope the test skips and says why.
+- `AProcessWithoutACgroupSaysWhy`: an unconfined process, one with `cgroup` off, and every
+  process on Windows.
+- `MemoryPastItsCapStopsItOutOfMemory` in a cgroup: *killed: out of memory (past its*.
+- CI: package-linux lets the runner's user linger, so the user's systemd runs and the scope can
+  be made; the step says whether it can.
+
+**Left for later.**
+
+- `cpu.max` and `pids.max` changed at run time (*Permissions...*), and the CPU cap on Windows
+  (the job's rate control).
+- A host with cgroup v1 or the hybrid hierarchy keeps the rlimits.
 
 **SH17e-6, the settings** (SH17-Q9, SH17-Q10). Built after SH17d-8, against
 `sandbox_processes_confined()`, not a list of platforms, so SH17e-2 (Linux) and SH17e-4 (macOS)

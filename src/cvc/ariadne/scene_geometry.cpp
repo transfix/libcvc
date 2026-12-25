@@ -20,11 +20,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cvc/ariadne/data.h>    // a cvcpkg:// file: its package through the data store
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a built-in mesh is made here
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/uri.h> // a node's source: URI to a local path (temp-file bridge)
 #include <cvc/core/app.h>
+#include <cvc/core/param_table.h>
+#include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
@@ -32,6 +35,7 @@
 #include <cvc/model/model_file_io.h>
 #include <cvc/mol/blur.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/state/state.h>       // a package's store node: its status, sha256 and error
 #include <cvc/utility/algorithm.h> // cvc::iso: a molecule's surface
 #include <cvc/volume/volume.h>
 #include <cvc/world/generated_world.h> // source.heightfield.generator: a cvc::world terrain
@@ -39,12 +43,16 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional> // std::hash: a package with no sha256 yet
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace cvc {
 namespace ariadne {
@@ -73,11 +81,11 @@ std::shared_ptr<const std::string> file_bytes(const std::string &path) {
 }
 
 // Origin o's file `f`, which its `key` names (`uri` as written), decoded `as` in its process
-// (molecule_surface's `params`, as JSON).
-SceneSourceDecoded decode_in_process(cvc::app &app, const SceneSourceOrigin &o,
-                                     const std::string &key, const std::string &as,
-                                     const std::string &uri, const ResolvedFile &f,
-                                     const std::string &params = std::string()) {
+// (molecule_surface's or contour_stack's `params`, as JSON; contour_stack's files `beside` it).
+SceneSourceDecoded decode_in_process(
+    cvc::app &app, const SceneSourceOrigin &o, const std::string &key, const std::string &as,
+    const std::string &uri, const ResolvedFile &f, const std::string &params = std::string(),
+    std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> beside = {}) {
   SceneSourceRoute route;
   {
     scene_source_routes &r = app.slot<scene_source_routes>();
@@ -97,6 +105,7 @@ SceneSourceDecoded decode_in_process(cvc::app &app, const SceneSourceOrigin &o,
   ask.bytes = file_bytes(f.path);
   ask.sandbox = o.sandbox ? o.sandbox->principal : std::string();
   ask.params = params;
+  ask.beside = std::move(beside);
   return route(app, ask);
 }
 
@@ -147,8 +156,168 @@ std::optional<cvc::model> read_untrusted_model(cvc::app &app, const std::string 
 
 } // namespace
 
+bool scene_package_ref(const std::string &uri, std::string &package, std::string &path) {
+  constexpr std::string_view kScheme = "cvcpkg://"; // read-only: no static string to build
+  if (uri.compare(0, kScheme.size(), kScheme) != 0)
+    return false;
+  const std::string rest = uri.substr(kScheme.size());
+  const std::size_t org = rest.find('/');
+  if (org == std::string::npos || org == 0)
+    return false;
+  const std::size_t name = rest.find('/', org + 1);
+  if (name == std::string::npos || name == org + 1 || name + 1 >= rest.size())
+    return false;
+  package = std::string(kScheme) + rest.substr(0, name);
+  path = rest.substr(name + 1);
+  return true;
+}
+
+namespace {
+// A cvcpkg:// file's package as a data: entry: its files, fetched, checked and cached by its hash.
+// Its fetch is started only when its store node has never been loaded: DataStore::load starts one
+// that failed again, and a failed package (a 404, a bad sum) asked for every frame would be fetched
+// every frame. It stays failed for the run (DataStore::reload fetches it again).
+std::string package_node(cvc::app &app, const std::string &package) {
+  DataSpec spec;
+  spec.uri = package;
+  spec.as = "files";
+  const std::string node = std::string(kDataRoot) + "." + data_key(spec);
+  const std::string status = data_status(app, node);
+  if (status.empty() || status == "idle")
+    return DataStore::of(app)->load(spec);
+  return node;
+}
+std::string node_value(cvc::app &app, const std::string &key) {
+  try {
+    return cvc::state::instance(app)(key).value();
+  } catch (const std::exception &) {
+    return std::string();
+  }
+}
+// The files of package node `node` (data_files), each by its path in the archive with its bytes
+// (data_file; null where it holds none), in one pass rather than a search per file.
+std::vector<std::pair<std::string, DataBytes>> package_files(cvc::app &app,
+                                                             const std::string &node) {
+  std::vector<std::pair<std::string, DataBytes>> out;
+  cvc::state *files =
+      cvc::state::instance(app).findThroughLinks(node + cvc::state::SEPARATOR + "files");
+  if (!files)
+    return out;
+  int count = 0;
+  try {
+    count = std::stoi(files->value());
+  } catch (const std::exception &) {
+    return out;
+  }
+  for (int i = 0; i < count; ++i) {
+    cvc::state &e = (*files)(std::to_string(i));
+    DataBytes bytes;
+    try {
+      bytes = boost::any_cast<DataBytes>(e.data());
+    } catch (const boost::bad_any_cast &) {
+    }
+    out.emplace_back(e.value(), std::move(bytes));
+  }
+  return out;
+}
+} // namespace
+
+ScenePackageState scene_package_state(cvc::app &app, const std::string &uri, std::string *error) {
+  std::string package, path;
+  if (!scene_package_ref(uri, package, path))
+    return ScenePackageState::in;
+  const std::string node = package_node(app, package);
+  const std::string status = data_status(app, node);
+  if (status == "ready")
+    return ScenePackageState::in;
+  if (status == "error") {
+    if (error)
+      *error = package + ": " + node_value(app, node + ".error");
+    return ScenePackageState::failed;
+  }
+  return ScenePackageState::fetching;
+}
+
+bool scene_package_ready(cvc::app &app, const std::string &uri) {
+  return scene_package_state(app, uri) != ScenePackageState::fetching;
+}
+
+ResolvedFile scene_package_file(cvc::app &app, const std::string &uri, bool wait) {
+  namespace fs = std::filesystem;
+  ResolvedFile rf;
+  std::string package, path;
+  if (!scene_package_ref(uri, package, path)) {
+    rf.error = "'" + uri + "' is not cvcpkg://ORG/NAME[@VERSION]/PATH";
+    return rf;
+  }
+  const fs::path rel = fs::path(path).lexically_normal();
+  if (rel.is_absolute() || rel.empty() || *rel.begin() == "..") {
+    rf.error = "'" + uri + "': the path inside the package climbs out of it";
+    return rf;
+  }
+  const std::string node = package_node(app, package);
+  std::string status = data_status(app, node);
+  if (wait && status != "ready" && status != "error") {
+    DataStore::of(app)->wait(node, 120.0);
+    status = data_status(app, node);
+  }
+  if (status == "error") {
+    rf.error = "'" + uri + "': " + node_value(app, node + ".error");
+    return rf;
+  }
+  if (status != "ready") {
+    rf.error = "'" + uri + "': its package is still being fetched";
+    return rf;
+  }
+  const DataBytes bytes = data_file(app, node, path);
+  if (!bytes) {
+    rf.error = "'" + uri + "': " + package + " has no " + path;
+    return rf;
+  }
+  // The file, written once beside the package's cache (or under the temp directory where there is
+  // none, as in a browser), by the archive's hash: the same package version is the same file.
+  std::string sha = node_value(app, node + ".sha256");
+  if (sha.empty())
+    sha = std::to_string(std::hash<std::string>()(package));
+  std::error_code ec;
+  const std::string cache = data_cache_dir();
+  const fs::path dir =
+      (cache.empty() ? fs::temp_directory_path(ec) / "cvc-data" : fs::path(cache)) / "files" / sha;
+  const fs::path out = dir / rel;
+  if (!fs::exists(out, ec) || fs::file_size(out, ec) != bytes->size()) {
+    fs::create_directories(out.parent_path(), ec);
+    const fs::path tmp = out.string() + ".part";
+    {
+      std::ofstream f(tmp, std::ios::binary);
+      f.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+      if (!f) {
+        rf.error = "'" + uri + "': cannot write " + out.string();
+        return rf;
+      }
+    }
+    fs::rename(tmp, out, ec);
+    if (ec) {
+      rf.error = "'" + uri + "': cannot write " + out.string() + ": " + ec.message();
+      return rf;
+    }
+  }
+  rf.ok = true;
+  rf.path = out.string();
+  return rf;
+}
+
 ResolvedFile resolve_node_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
                                bool sandboxed) {
+  // cvcpkg://ORG/NAME[@VERSION]/PATH: a file in a data package. Natively the realize waits for its
+  // package as an https:// file's does; in a browser a frame cannot wait, so one still being
+  // fetched is not drawn yet (a lod: rung holds until its packages are in: scene_package_ready).
+  if (std::string package, path; scene_package_ref(uri, package, path)) {
+#ifdef __EMSCRIPTEN__
+    return scene_package_file(app, uri, /*wait=*/false);
+#else
+    return scene_package_file(app, uri, /*wait=*/true);
+#endif
+  }
   ResolvedFile rf = resolve_to_file(app, uri, base_dir);
   // ARIADNE_SHELL.md 4.12 a sandboxed document's file is in its own directory or nowhere: the
   // sandbox checked the path there, not the working directory's.
@@ -813,6 +982,94 @@ std::vector<float> dem_samples(const cvc::volume &dem, int &rows, int &cols) {
   std::vector<float> samples(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
   std::memcpy(samples.data(), *dem, samples.size() * sizeof(float));
   return samples;
+}
+
+std::string contour_read_params_json(const cvc::contour_read_params &p) {
+  namespace pt = boost::property_tree;
+  pt::ptree j;
+  for (const std::string &name : cvc::param_names<cvc::contour_read_params>()) {
+    std::string text;
+    cvc::param_get_text(p, name, text);
+    j.put(pt::ptree::path_type(name, '\0'), text); // a name is one key, whatever it holds
+  }
+  std::ostringstream out;
+  pt::write_json(out, j, false);
+  return out.str();
+}
+
+cvc::contour_read_params contour_read_params_from_json(const std::string &json) {
+  namespace pt = boost::property_tree;
+  pt::ptree j;
+  try {
+    std::istringstream in(json.empty() ? std::string("{}") : json);
+    pt::read_json(in, j);
+  } catch (const std::exception &e) {
+    throw std::runtime_error(std::string("contours' read params are not a JSON object: ") +
+                             e.what());
+  }
+  std::map<std::string, std::string> values;
+  for (const auto &[name, v] : j) {
+    if (!v.empty())
+      throw std::runtime_error("contours' read param '" + name + "' is not a value");
+    values[name] = v.data();
+  }
+  const cvc::param_result<cvc::contour_read_params> r =
+      cvc::params_from_strings<cvc::contour_read_params>(values);
+  if (!r.ok())
+    throw std::runtime_error("contours' read params: " + r.message());
+  return r.value;
+}
+
+cvc::contour_stack read_scene_source_contours(cvc::app &app, const SceneSourceOrigin &o,
+                                              const std::string &key, const std::string &uri,
+                                              const ResolvedFile &f,
+                                              const cvc::contour_read_params &p) {
+  // A file in a package (cvcpkg://): its format's other files are the package's, not the files
+  // beside its one copy in the data cache (scene_package_file writes only the file asked for).
+  std::string package, inside;
+  const bool packaged = scene_package_ref(uri, package, inside);
+  const std::string main = std::filesystem::path(inside).lexically_normal().generic_string();
+  std::vector<std::pair<std::string, DataBytes>> files; // a package's, by path in its archive
+  if (packaged)
+    files = package_files(app, package_node(app, package));
+  if (o.process.empty()) {
+    if (!packaged || !cvc::can_read_contours_from_memory(app, main))
+      return cvc::read_contours(app, f.path, p);
+    cvc::contour_files_in_memory in_memory;
+    for (const auto &[name, bytes] : files)
+      if (bytes)
+        in_memory.emplace(name, *bytes);
+    return cvc::read_contours_from_memory(app, in_memory, main, p);
+  }
+  // The files its format reads beside it (a Reconstruct series' sections): a package's from the
+  // package, its sha256 checked as the file's was; else each fetched as `f` was, a sandboxed
+  // document's in its own directory.
+  std::vector<std::pair<std::string, std::shared_ptr<const std::string>>> beside;
+  if (packaged) {
+    std::vector<std::string> names;
+    for (const auto &kv : files)
+      names.push_back(kv.first);
+    for (const std::string &path : cvc::contour_files_beside(app, main, names)) {
+      const auto it = std::find_if(files.begin(), files.end(),
+                                   [&path](const auto &kv) { return kv.first == path; });
+      beside.emplace_back(std::filesystem::path(path).filename().string(), it->second);
+    }
+  } else {
+    const std::string dir = std::filesystem::path(f.path).parent_path().generic_string();
+    for (const std::string &path : cvc::contour_files_beside(app, f.path)) {
+      const std::string name = std::filesystem::path(path).filename().string();
+      const std::string why =
+          o.sandbox ? sandbox_uri_refusal(*o.sandbox, name, dir) : std::string();
+      if (!why.empty())
+        throw std::runtime_error(why);
+      beside.emplace_back(name, file_bytes(path));
+    }
+  }
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "contour_stack", uri, f,
+                                                 contour_read_params_json(p), std::move(beside));
+  if (!d.contours)
+    throw std::runtime_error("its sandbox process sent no contours");
+  return *d.contours;
 }
 
 cvc::volume read_scene_source_dem(cvc::app &app, const SceneSourceOrigin &o, const std::string &key,

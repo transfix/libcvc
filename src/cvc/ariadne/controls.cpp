@@ -91,6 +91,8 @@ std::vector<control_scheme> default_control_schemes() {
       dead(act("strafe_left", "Step left", {"A", "Left"}, {"LeftX-"}), kStickDead));
   walk.actions.push_back(
       dead(act("strafe_right", "Step right", {"D", "Right"}, {"LeftX+"}), kStickDead));
+  // Held, the walk keys ask the controller's run_speed (controller_run_speed, world_rules.h).
+  walk.actions.push_back(act("run", "Run (hold)", {"Left Shift"}, {"LB"}));
   walk.actions.push_back(act("jump", "Jump (swimming: a stroke up)", {"Space"}, {"A"}));
   walk.actions.push_back(act("dive", "Dive (swimming)", {"C", "Left Ctrl"}, {"LeftStick"}));
   walk.actions.push_back(act("mouse_look", "Mouse look on / off", {"V"}, {"RightStick"}));
