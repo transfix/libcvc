@@ -1,7 +1,8 @@
 // The .ari schema (docs/ARIADNE.md §14): the file the library carries, its shape (every built-in
-// widget type and top-level block in it, in the validator's subset), what validate_* and a load
-// find (with where), what they accept, and the shipped documents, which must all be valid. Also
-// that the spec (docs/ARIADNE_SPEC.md) gives each top-level block of the schema its entry.
+// widget type and top-level block in it, in the validator's subset, no key twice), what
+// validate_* and a load find (with where), what they accept, and the shipped documents, which must
+// all be valid. Also that the spec (docs/ARIADNE_SPEC.md) gives each top-level block of the schema
+// its entry.
 
 #include "temp_path.h"
 
@@ -101,12 +102,61 @@ std::set<std::string> alternatives(const std::string &re) {
     out.insert(k);
   return out;
 }
+
+// Where an object in `text` has a key a second time, as a JSON pointer, read as the parser reads
+// it: the parser keeps one of the two values and drops the other without a word.
+std::vector<std::string> duplicate_keys(const std::string &text) {
+  struct Open {
+    bool object;
+    std::set<std::string> keys; // an object's keys so far
+    std::string at;             // the key, or the array index, of the value being read
+    std::size_t next = 0;       // an array's next index
+  };
+  std::vector<Open> open;
+  std::vector<std::string> dups;
+  const auto item = [&] { // a value starts: in an array, the next item
+    if (!open.empty() && !open.back().object)
+      open.back().at = std::to_string(open.back().next++);
+  };
+  using E = njson::parse_event_t;
+  (void)njson::parse(text, [&](int, E e, njson &parsed) {
+    if (e == E::object_start || e == E::array_start) {
+      item();
+      open.push_back({e == E::object_start, {}, {}});
+    } else if (e == E::object_end || e == E::array_end) {
+      open.pop_back();
+    } else if (e == E::key) {
+      open.back().at = parsed.get<std::string>();
+      if (!open.back().keys.insert(open.back().at).second) {
+        std::string pointer;
+        for (const Open &o : open)
+          pointer += "/" + o.at;
+        dups.push_back(pointer);
+      }
+    } else if (e == E::value) {
+      item();
+    }
+    return true;
+  });
+  return dups;
+}
 } // namespace
 
 TEST(AriSchema, KeepsToWhatTheValidatorImplements) {
   std::vector<std::string> problems;
   check_subset(schema(), "", problems);
   EXPECT_TRUE(problems.empty()) << ::testing::PrintToString(problems);
+}
+
+// No object in the schema has a key twice. A JSON parser keeps the last of the two (nlohmann::json
+// and Python's json both do), so what the first said is lost without a word: SH18's contributes:
+// was, under SH9's, and a contributed settings page went unchecked.
+TEST(AriSchema, HasNoKeyTwice) {
+  EXPECT_EQ(duplicate_keys(R"({"a": [1, {"b": 1, "c": [{}], "b": 2}], "d": {"e": 0}, "d": 1})"),
+            (std::vector<std::string>{"/a/1/b", "/d"}))
+      << "the check misses a key given twice";
+  EXPECT_EQ(duplicate_keys(read_file(kSource / "src/cvc/ariadne/schema/ari.v1.schema.json")),
+            std::vector<std::string>{});
 }
 
 // Every built-in widget type has its schema, in typed_widget, and in short_widget's chain in the
@@ -463,6 +513,14 @@ const Mistake kMistakes[] = {
     {"a controller's empty: not in the list",
      "world:\n  controllers:\n    humanoid@1:\n      policy: {energy: {empty: sleep}}\n",
      "/world/controllers/humanoid@1/policy/energy/empty", "'sleep' is not one of the values", 0, 0},
+    // contributes: (ARIADNE_SHELL.md 4.7, 4.14): a settings page is checked as one, a menu's
+    // entry is a list of items
+    {"a misspelt key in a contributed settings page",
+     "contributes:\n  settings:\n    - page: P\n      childern: []\n", "/contributes/settings/0",
+     "unknown key 'childern'", 4, 7},
+    {"a contributed menu that is not a list of items",
+     "contributes:\n  menus:\n    File: {menu_item: Go}\n", "/contributes/menus/File",
+     "a map is the wrong type here", 3, 11},
 };
 
 const char *const kValid[] = {
@@ -528,6 +586,13 @@ const char *const kValid[] = {
     // state: (§5.3): nested and dotted keys, an app-root one, a list, nothing, a flag
     "state:\n  run: {crop: 600, paused: 0, name: x}\n  view.camera: follow\n  /app.theme: dark\n"
     "  pos: [1, 2, 3]\n  empty:\n  ready: true\n",
+    // contributes: (ARIADNE_SHELL.md 4.7, 4.14): settings pages of both kinds (SH18), menus by
+    // title and by id, a right-click menu by id (SH9)
+    "contributes:\n  settings:\n    - {page: Lab, root: settings, search: true}\n"
+    "    - page: Racer\n      section: main_window\n      children:\n        - checkbox: HUD\n"
+    "          bind: settings.hud\n  menus:\n    File:\n      - {menu_item: Export, on: (export)}\n"
+    "      - separator\n    help:\n      - {menu_item: Guide, on: (guide), section: a, order: 2}\n"
+    "  context_menus:\n    scene:\n      - {menu_item: Smooth, on: (smooth)}\n  x-note: hi\n",
 };
 } // namespace
 
