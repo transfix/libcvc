@@ -281,6 +281,58 @@ std::vector<std::string> split_windows_command_line(std::string_view s) {
   return out;
 }
 
+std::vector<std::string> split_crt_command_line(std::string_view s) {
+  std::vector<std::string> out;
+  std::size_t i = 0;
+  const auto blank = [&s](std::size_t k) { return k < s.size() && (s[k] == ' ' || s[k] == '\t'); };
+  // argv[0]: each '"' opens or closes quoting and is dropped; a space or tab outside quotes ends
+  // it. No escapes.
+  std::string arg;
+  bool quoted = false;
+  while (i < s.size() && (quoted || !blank(i))) {
+    if (s[i] == '"')
+      quoted = !quoted;
+    else
+      arg.push_back(s[i]);
+    ++i;
+  }
+  out.push_back(arg);
+  quoted = false;
+  for (;;) {
+    while (blank(i))
+      ++i;
+    if (i >= s.size())
+      return out;
+    arg.clear();
+    for (;;) {
+      bool copy = true;
+      std::size_t slashes = 0;
+      while (i < s.size() && s[i] == '\\') {
+        ++slashes;
+        ++i;
+      }
+      if (i < s.size() && s[i] == '"') {
+        if (slashes % 2 == 0) { // 2n: n of them, and the '"' quotes (or, doubled inside, is one)
+          if (quoted && i + 1 < s.size() && s[i + 1] == '"')
+            ++i;
+          else {
+            copy = false;
+            quoted = !quoted;
+          }
+        }
+        slashes /= 2; // 2n+1: n of them and a literal '"'
+      }
+      arg.append(slashes, '\\');
+      if (i >= s.size() || (!quoted && blank(i)))
+        break;
+      if (copy)
+        arg.push_back(s[i]);
+      ++i;
+    }
+    out.push_back(arg);
+  }
+}
+
 bool is_windows_batch_file(const fs::path &path) {
   std::string name = path_utf8(path.filename());
   while (!name.empty() && (name.back() == '.' || name.back() == ' '))
