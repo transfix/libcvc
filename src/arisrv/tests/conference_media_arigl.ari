@@ -38,15 +38,15 @@ functions: |
   (defun t-pid (name)
     (set found "")
     (for p (room-roster (state-get "conf.room"))
-      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) nil))
     found)
   (defun t-camera () (t-has (str-concat "media." (state-get "t.peer") ".camera")))
   (defun t-mic ()
     (set held #f)
     (set key (str-concat "media." (state-get "t.peer") ".jb.buffered"))
     (if (t-has key)
-        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
-        #f)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) nil))
+        nil)
     held)
   ; conference-media-open's streams, from its test sources (cam_synthetic).
   (defun t-open-media ()
@@ -94,7 +94,7 @@ on_tick: |
             (begin
               (state-set "t.peer" pid)
               (t-phase "wait"))
-            #f)))
+            nil)))
   (if (and (= (state-get "t.phase") "wait") (t-camera) (t-mic))
       (begin
         (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))

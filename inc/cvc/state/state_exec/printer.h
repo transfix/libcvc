@@ -35,7 +35,7 @@ struct print_options {
 /// `form` as text that parse() with `opts.dialect` reads back as `form`, with no newline at the
 /// end. `(quote x)` is written `'x`, and `(ref "p")` `@p`. A string is written with escapes
 /// (`\n`, `\t`, `\r`, `\0`, `\"`, `\\`, `\xNN` for other control bytes), and a float always
-/// reads back as a float (`2.0`, not `2`). `#f` reads back as nil, as the reader reads every `#f`.
+/// reads back as a float (`2.0`, not `2`). `#f` reads back as the bool false.
 /// Comments aren't values, so a printed script has none.
 std::string print_source(const value_t &form, const print_options &opts = {});
 
