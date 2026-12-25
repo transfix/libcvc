@@ -133,6 +133,29 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
              COMMAND cvc-cli exec --proc-allow-any -e "(get-attr (proc-run \"${_echo}\" (list \"print\" \"x\")) \"code\")")
     set_tests_properties(cvc_exec_proc_allow_any_warns PROPERTIES PASS_REGULAR_EXPRESSION
       "cvc exec: --proc-allow-any: the script may run any program on this computer, with any arguments.*cvc exec: the script: 1 program run, 1 through unbounded lines")
+    if(WIN32)
+      # A host's own command line on Windows (5.10) is read by the C runtime's rules, as its
+      # narrow argv was: a batch file's partly quoted program path and '""' inside quotes start
+      # as written, and a --proc-env value holding '""' arrives as given. An argument that reads
+      # as a --proc-* flag only in the ANSI code page (U+FF0D as '-'), or a value that two
+      # arguments read the same in it (code page 1252, as on CI: both '??'), stops the host.
+      file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _here)
+      file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cvc_exec_proc_cmd_$<CONFIG>.bat"
+           CONTENT "@\"$<TARGET_FILE_DIR:cvc-cli>\"\\$<TARGET_FILE_NAME:cvc-cli> exec --proc-allow \"${_echo} env {word}\" --proc-env \"CVC_PROC_MSG=say \"\"hi there\"\"\" -e \"(str-concat \"\"got:\"\" (get-attr (proc-run \"\"${_echo}\"\" (list \"\"env\"\" \"\"CVC_PROC_MSG\"\")) \"\"stdout\"\"))\"\r\n")
+      add_test(NAME cvc_exec_proc_cmd_quoting
+               COMMAND cmd /c "${_here}\\cvc_exec_proc_cmd_$<CONFIG>.bat")
+      set_tests_properties(cvc_exec_proc_cmd_quoting PROPERTIES PASS_REGULAR_EXPRESSION
+        "got:say .{1,2}hi there")
+      add_test(NAME cvc_exec_proc_flag_only_in_the_code_page
+               COMMAND cvc-cli exec -e "(+ 1 2)" "－－proc-allow-any")
+      set_tests_properties(cvc_exec_proc_flag_only_in_the_code_page PROPERTIES
+        PASS_REGULAR_EXPRESSION "reads as the flag '--proc-allow-any' only in the ANSI code page")
+      add_test(NAME cvc_exec_proc_env_read_two_ways
+               COMMAND cvc-cli exec --proc-allow "${_echo} env {word}" --proc-env "X_T=日本"
+                       -e "X_T=中国")
+      set_tests_properties(cvc_exec_proc_env_read_two_ways PROPERTIES
+        PASS_REGULAR_EXPRESSION "is how two different arguments read")
+    endif()
     add_dependencies(cvc_cli_test proc_echo) # so `check` builds what these run
   endif()
 endif()
