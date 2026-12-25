@@ -1,0 +1,150 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// fuzz_stdio_edge: what a host's stdio edge parses from the OS (docs/roadmap/ARIADNE_STDIO.md S9,
+// stdio_edge.h): its stdin splitter, in lines and bytes mode and as a console, and its terminal
+// escaper over output cut into arbitrary chunks. The first two bytes pick the mode, the maximum
+// line or chunk length, and where the rest is cut.
+//
+// What it holds, beyond not crashing:
+// - lines and bytes mode: the messages rejoin to exactly the input (R1); none is longer than the
+//   maximum; in lines mode each but the last ends in '\n' or is exactly the maximum long;
+// - a console: no message holds a CRLF, and nothing after a ^Z line arrives;
+// - the escaper: escaping the chunks one at a time gives what escaping the whole gives, so a CR
+//   before an LF and a character split across chunks come out as they would whole; and the
+//   output holds no C0 or C1 control but '\n' and '\t' and a CR before an LF.
+
+#include "fuzz_harness.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/stdio_edge.h>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+// The input under test, printed in hex when a property fails, so a failing mutation can be
+// replayed (written to a file and passed to the harness).
+std::string_view g_input;
+
+void fail(const char *what, int line) {
+  std::fprintf(stderr, "fuzz_stdio_edge: line %d: %s fails for input (%zu bytes):\n", line, what,
+               g_input.size());
+  for (const char c : g_input)
+    std::fprintf(stderr, "%02x", static_cast<unsigned char>(c));
+  std::fprintf(stderr, "\n");
+  std::abort();
+}
+
+#define require(ok)                                                                                \
+  do {                                                                                             \
+    if (!(ok))                                                                                     \
+      fail(#ok, __LINE__);                                                                         \
+  } while (false)
+
+// The cuts the input is fed in: from `cuts`, a byte per piece, each piece 1-64 bytes.
+std::vector<std::string_view> pieces(std::string_view text, std::string_view cuts) {
+  std::vector<std::string_view> out;
+  std::size_t at = 0, k = 0;
+  while (at < text.size()) {
+    const std::size_t want =
+        cuts.empty() ? text.size() : 1 + static_cast<unsigned char>(cuts[k++ % cuts.size()]) % 64;
+    const std::size_t n = std::min(want, text.size() - at);
+    out.push_back(text.substr(at, n));
+    at += n;
+  }
+  return out;
+}
+
+void check_splitter(std::string_view text, std::string_view cuts, bool bytes, bool console,
+                    std::size_t max) {
+  cvc::state_exec::stdio_splitter split(bytes, max, console);
+  std::vector<std::string> msgs;
+  bool ended = false;
+  for (std::string_view p : pieces(text, cuts))
+    if (!split.feed(p, msgs)) {
+      ended = true;
+      break;
+    }
+  if (std::optional<std::string> last = split.finish())
+    msgs.push_back(std::move(*last));
+  std::string joined;
+  for (std::size_t i = 0; i < msgs.size(); ++i) {
+    const std::string &m = msgs[i];
+    require(!m.empty());
+    require(m.size() <= max);
+    if (!bytes && !console && i + 1 < msgs.size())
+      require(m.back() == '\n' || m.size() == max);
+    if (console && !bytes) // a line ends at its LF, so a CRLF could only end one
+      require(m.size() < 2 || m.compare(m.size() - 2, 2, "\r\n") != 0);
+    joined += m;
+  }
+  if (!console || bytes) {
+    // The console rules are lines' alone: bytes pass as they are.
+    require(!ended);
+    require(joined == text);
+  } else {
+    require(joined.size() <= text.size()); // CRs dropped, and what follows a ^Z line
+  }
+}
+
+void check_escaper(std::string_view text, std::string_view cuts) {
+  cvc::state_exec::terminal_escaper esc;
+  std::string chunked;
+  for (std::string_view p : pieces(text, cuts))
+    chunked += esc.feed(p);
+  chunked += esc.finish();
+  require(!esc.holding());
+  require(chunked == cvc::state_exec::escape_controls(text));
+  for (std::size_t i = 0; i < chunked.size(); ++i) {
+    const auto c = static_cast<unsigned char>(chunked[i]);
+    if (c < 0x20)
+      require(c == '\n' || c == '\t' ||
+              (c == '\r' && i + 1 < chunked.size() && chunked[i + 1] == '\n'));
+    require(c != 0x7f);
+    if (c == 0xc2 && i + 1 < chunked.size()) { // a C1 control, U+0080-U+009F, in UTF-8
+      const auto d = static_cast<unsigned char>(chunked[i + 1]);
+      require(d < 0x80 || d > 0x9f);
+    }
+  }
+}
+
+} // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
+  if (size < 2)
+    return 0;
+  g_input = std::string_view(reinterpret_cast<const char *>(data), size);
+  const unsigned mode = data[0];
+  const std::size_t max = 1 + data[1] % 200; // small maxima reach the cut often
+  const std::string_view rest(reinterpret_cast<const char *>(data + 2), size - 2);
+  // The cuts come from the input's own tail, so a corpus entry decides both.
+  const std::string_view cuts = rest.substr(rest.size() / 2);
+  check_splitter(rest, cuts, (mode & 1) != 0, (mode & 2) != 0, max);
+  check_splitter(rest, cuts, false, false, cvc::state_exec::kStdioCapacityBytes);
+  check_escaper(rest, cuts);
+  return 0;
+}
+
+std::vector<std::string> cvc_fuzz_seeds() {
+  return {
+      std::string("\x00\x10", 2) + "one\ntwo\nthree without a newline",
+      std::string("\x01\x05", 2) + "bytes in chunks of six",
+      std::string("\x02\x40", 2) + "a console line\r\n\x1a\r\nafter the end\n",
+      std::string("\x00\x03", 2) + "a long line cut every four bytes\n",
+      std::string("\x00\x80", 2) + "\x1b[31mred\x1b[0m\r\n\x07"
+                                   "bell\r\x9b\xe2\x82\xac\xf0\x9f\x98\x80",
+      std::string("\x00\x80", 2) + "cut \xe2\x82 sequence \xf0\x9f\x98 and \xc3",
+      std::string("\x02\x08", 2) + "\x1a\n",
+  };
+}

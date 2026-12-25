@@ -1,0 +1,587 @@
+// IO-2b (docs/roadmap/ARIADNE_STDIO.md 5.4, 6.4, 6.5, S3, S9; stdio_edge.h): the OS half of a
+// host's stdio edge over plain pipes, with the terminal checks injected. The stdin splitter, the
+// terminal escaper, the reader and writer threads, a consumer that left, shutdown with the reader
+// blocked, and run_with_stdio, cvc exec's loop, on the sync scheduler.
+
+#include <atomic>
+#include <chrono>
+#include <cvc/core/app.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/intrinsics.h>
+#include <cvc/state/state_exec/memory_tracker.h>
+#include <cvc/state/state_exec/scheduler.h>
+#include <cvc/state/state_exec/stdio_edge.h>
+#include <cvc/state/state_exec/stdio_pump.h>
+#include <deque>
+#include <gtest/gtest.h>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <csignal>
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace cvc::state_exec;
+using namespace std::chrono_literals;
+
+// An OS pipe as two C library descriptors, closed at the end.
+struct os_pipe {
+  int r = -1, w = -1;
+  os_pipe() {
+    int fds[2] = {-1, -1};
+#if defined(_WIN32)
+    EXPECT_EQ(_pipe(fds, 1 << 16, _O_BINARY | _O_NOINHERIT), 0);
+#else
+    EXPECT_EQ(::pipe(fds), 0);
+#endif
+    r = fds[0];
+    w = fds[1];
+  }
+  ~os_pipe() {
+    close_r();
+    close_w();
+  }
+  static void close_fd(int &fd) {
+    if (fd >= 0) {
+#if defined(_WIN32)
+      _close(fd);
+#else
+      ::close(fd);
+#endif
+    }
+    fd = -1;
+  }
+  void close_r() { close_fd(r); }
+  void close_w() { close_fd(w); }
+};
+
+// Write all of `s`; false when the pipe's reader went away first. SIGPIPE is held in this
+// thread's mask, so a test whose reader leaves fails instead of dying.
+bool put(int fd, const std::string &s) {
+#if !defined(_WIN32)
+  sigset_t pipe_set;
+  sigemptyset(&pipe_set);
+  sigaddset(&pipe_set, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &pipe_set, nullptr);
+#endif
+  std::size_t at = 0;
+  while (at < s.size()) {
+#if defined(_WIN32)
+    const int n = _write(fd, s.data() + at, static_cast<unsigned>(s.size() - at));
+#else
+    const auto n = ::write(fd, s.data() + at, s.size() - at);
+#endif
+    if (n <= 0)
+      return false;
+    at += static_cast<std::size_t>(n);
+  }
+  return true;
+}
+
+// A thread writing `data` into a pipe, then closing its write end. At the end of its scope it
+// closes the read end (a writer the test's reader never drained ends) and joins.
+struct pipe_feeder {
+  os_pipe &p;
+  std::atomic<bool> wrote{false};
+  std::thread t;
+  pipe_feeder(os_pipe &pipe, std::string data)
+      : p(pipe), t([this, d = std::move(data)] {
+          put(p.w, d);
+          wrote = true;
+          p.close_w();
+        }) {}
+  ~pipe_feeder() {
+    p.close_r();
+    if (t.joinable())
+      t.join();
+  }
+};
+
+// Everything until EOF.
+std::string slurp(int fd) {
+  std::string out;
+  char buf[4096];
+  for (;;) {
+#if defined(_WIN32)
+    const int n = _read(fd, buf, sizeof buf);
+#else
+    const auto n = ::read(fd, buf, sizeof buf);
+#endif
+    if (n <= 0)
+      return out;
+    out.append(buf, static_cast<std::size_t>(n));
+  }
+}
+
+// Wait for `done`, up to `limit` (a generous bound for slow CI lanes, never a fixed sleep).
+template <class F> bool eventually(F done, std::chrono::milliseconds limit = 30000ms) {
+  const auto until = std::chrono::steady_clock::now() + limit;
+  while (!done()) {
+    if (std::chrono::steady_clock::now() > until)
+      return false;
+    std::this_thread::sleep_for(2ms);
+  }
+  return true;
+}
+
+std::vector<std::string> read_all_input(stdio_edge &edge) {
+  std::vector<std::string> got;
+  EXPECT_TRUE(eventually([&] {
+    std::deque<std::string> d;
+    edge.take_input(d);
+    got.insert(got.end(), d.begin(), d.end());
+    return edge.input_ended();
+  }));
+  return got;
+}
+
+stdio_edge_options pipes(int in, int out, int err) {
+  stdio_edge_options o;
+  o.in_fd = in;
+  o.out_fd = out;
+  o.err_fd = err;
+  o.out_terminal = false;
+  o.err_terminal = false;
+  o.in_console = false;
+  return o;
+}
+
+std::string joined(const std::vector<std::string> &v) {
+  std::string s;
+  for (const std::string &m : v)
+    s += m;
+  return s;
+}
+
+// --- the splitter ---
+
+TEST(StdioSplitter, KeepsEachLinesNewline) {
+  stdio_splitter split;
+  std::vector<std::string> out;
+  EXPECT_TRUE(split.feed("one\ntw", out));
+  EXPECT_TRUE(split.feed("o\n\nthree", out));
+  EXPECT_EQ(out, (std::vector<std::string>{"one\n", "two\n", "\n"}));
+  EXPECT_EQ(split.finish(), std::optional<std::string>("three"));
+  EXPECT_EQ(split.finish(), std::nullopt);
+}
+
+TEST(StdioSplitter, ALongLineIsCutAt64KiB) {
+  stdio_splitter split;
+  std::vector<std::string> out;
+  const std::string line(200000, 'x');
+  EXPECT_TRUE(split.feed(line, out));
+  EXPECT_TRUE(split.feed("\n", out));
+  ASSERT_EQ(out.size(), 4u);
+  EXPECT_EQ(out[0].size(), 65536u);
+  EXPECT_EQ(out[1].size(), 65536u);
+  EXPECT_EQ(out[2].size(), 65536u);
+  EXPECT_EQ(out[3], std::string(200000 - 3 * 65536, 'x') + "\n");
+}
+
+TEST(StdioSplitter, BytesModeGivesChunksOfAtMostItsMaximum) {
+  stdio_splitter split(true, 10);
+  std::vector<std::string> out;
+  EXPECT_TRUE(split.feed("0123456789abcde\nf", out));
+  EXPECT_EQ(out, (std::vector<std::string>{"0123456789", "abcde\nf"}));
+  EXPECT_EQ(split.finish(), std::nullopt) << "bytes mode holds nothing back";
+}
+
+TEST(StdioSplitter, AConsoleTurnsCrLfIntoLfAndEndsAtCtrlZ) {
+  stdio_splitter split(false, 65536, true);
+  std::vector<std::string> out;
+  EXPECT_TRUE(split.feed("one\r\ntwo\r\r\n", out)); // no CRLF is left in a console line
+  EXPECT_FALSE(split.feed("\x1a\r\nnever\r\n", out));
+  EXPECT_TRUE(split.ended());
+  EXPECT_EQ(out, (std::vector<std::string>{"one\n", "two\n"}));
+  EXPECT_EQ(split.finish(), std::nullopt);
+}
+
+TEST(StdioSplitter, ACtrlZByteOnAPipeIsData) {
+  stdio_splitter split;
+  std::vector<std::string> out;
+  EXPECT_TRUE(split.feed("\x1a\nA\r\n", out));
+  EXPECT_EQ(out, (std::vector<std::string>{"\x1a\n", "A\r\n"})) << "R1: bytes pass unchanged";
+}
+
+// --- the escaper ---
+
+TEST(TerminalEscaper, EscapesControlsButNewlinesTabsAndACrBeforeAnLf) {
+  terminal_escaper esc;
+  EXPECT_EQ(esc.feed("\x1b[31mred\x07\tok\r\n"), "\\x1b[31mred\\x07\tok\r\n");
+  EXPECT_EQ(esc.finish(), "");
+}
+
+TEST(TerminalEscaper, KeepsACrBeforeAnLfInTheNextMessage) {
+  terminal_escaper esc;
+  std::string out = esc.feed("line\r");
+  EXPECT_TRUE(esc.holding());
+  out += esc.feed("\nlone\r");
+  out += esc.feed("x");
+  out += esc.finish();
+  EXPECT_EQ(out, "line\r\nlone\\x0dx");
+}
+
+TEST(TerminalEscaper, KeepsAUtf8SequenceSplitAcrossMessagesWhole) {
+  terminal_escaper esc;
+  std::string out = esc.feed("price \xe2\x82");
+  out += esc.feed("\xac and \xf0\x9f");
+  out += esc.feed("\x98\x80!");
+  out += esc.finish();
+  EXPECT_EQ(out, "price \xe2\x82\xac and \xf0\x9f\x98\x80!");
+}
+
+TEST(TerminalEscaper, ASequenceCutAtTheEndIsEscapedAtFinish) {
+  terminal_escaper esc;
+  std::string out = esc.feed("cut \xe2\x82");
+  out += esc.finish();
+  EXPECT_EQ(out, "cut \\xe2\\x82");
+}
+
+// --- the reader ---
+
+TEST(StdioEdge, ReadsLinesKeepingTheirNewlines) {
+  os_pipe in, out;
+  ASSERT_TRUE(put(in.w, "a\nb\n"));
+  in.close_w();
+  stdio_edge edge(pipes(in.r, out.w, out.w));
+  edge.start_reader();
+  EXPECT_EQ(read_all_input(edge), (std::vector<std::string>{"a\n", "b\n"}));
+}
+
+TEST(StdioEdge, ALastLineWithoutANewlineArrivesThenDone) {
+  os_pipe in, out;
+  ASSERT_TRUE(put(in.w, "a\nb"));
+  in.close_w();
+  stdio_edge edge(pipes(in.r, out.w, out.w));
+  edge.start_reader();
+  EXPECT_EQ(read_all_input(edge), (std::vector<std::string>{"a\n", "b"}));
+  EXPECT_TRUE(edge.input_ended());
+}
+
+TEST(StdioEdge, BytesModeGivesChunksOfAtMost64KiB) {
+  os_pipe in, out;
+  std::string data;
+  for (int i = 0; i < 200000; ++i)
+    data += static_cast<char>(i * 7);
+  pipe_feeder writer(in, data);
+  stdio_edge_options o = pipes(in.r, out.w, out.w);
+  o.stdin_bytes = true;
+  stdio_edge edge(o);
+  edge.start_reader();
+  const std::vector<std::string> got = read_all_input(edge);
+  for (const std::string &c : got)
+    EXPECT_LE(c.size(), 65536u);
+  EXPECT_EQ(joined(got), data);
+}
+
+TEST(StdioEdge, TheReaderWaitsWhileStdinIsFull) {
+  os_pipe in, out;
+  std::string data;
+  for (int i = 0; i < 30000; ++i)
+    data += "line " + std::to_string(i) + "\n"; // about 300 KiB
+  pipe_feeder writer(in, data);
+  stdio_edge edge(pipes(in.r, out.w, out.w));
+  edge.start_reader();
+  EXPECT_TRUE(eventually([&] { return edge.input_held() >= 60000; }));
+  std::this_thread::sleep_for(50ms); // what it would read more, given the chance
+  EXPECT_LE(edge.input_held(), 65536u) << "it reads ahead at most stdin's 64 KiB";
+  EXPECT_FALSE(writer.wrote) << "so the writer still waits on the pipe";
+  EXPECT_EQ(joined(read_all_input(edge)), data);
+}
+
+TEST(StdioEdge, ShutdownWithTheReaderBlockedOnStdinReturns) {
+  os_pipe in, out;
+  auto edge = std::make_unique<stdio_edge>(pipes(in.r, out.w, out.w));
+  edge->start_reader();
+  std::this_thread::sleep_for(20ms); // in its read
+  const auto t0 = std::chrono::steady_clock::now();
+  edge.reset();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 10s);
+}
+
+// --- the writer ---
+
+TEST(StdioEdge, WritesBytesUnchangedToAPipe) {
+  os_pipe in, out;
+  const std::string bytes = std::string("nul\0 lone\r crlf\r\n bad\xff\xfe \x1b[0m end\n", 33);
+  {
+    stdio_edge edge(pipes(in.r, out.w, out.w));
+    EXPECT_TRUE(edge.write(stdio_name::out, bytes));
+    edge.flush();
+  }
+  out.close_w();
+  EXPECT_EQ(slurp(out.r), bytes);
+}
+
+TEST(StdioEdge, EscapesControlsTowardATerminal) {
+  os_pipe in, out;
+  {
+    stdio_edge_options o = pipes(in.r, out.w, out.w);
+    o.out_terminal = true;
+    stdio_edge edge(o);
+    EXPECT_TRUE(edge.terminal(stdio_name::out));
+    edge.write(stdio_name::out, "\x1b]2;title\x07red\r\n");
+    edge.write(stdio_name::out, "split \xe2\x82");
+    edge.write(stdio_name::out, "\xac\n");
+  }
+  out.close_w();
+  EXPECT_EQ(slurp(out.r), "\\x1b]2;title\\x07red\r\nsplit \xe2\x82\xac\n");
+}
+
+TEST(StdioEdge, RawWritesControlsToATerminal) {
+  os_pipe in, out;
+  {
+    stdio_edge_options o = pipes(in.r, out.w, out.w);
+    o.out_terminal = true;
+    o.raw = true;
+    stdio_edge edge(o);
+    edge.write(stdio_name::out, "\x1b[1mbold\n");
+  }
+  out.close_w();
+  EXPECT_EQ(slurp(out.r), "\x1b[1mbold\n");
+}
+
+TEST(StdioEdge, ASlowConsumerFillsTheQueueThenDrains) {
+  os_pipe in, out;
+  std::string data;
+  for (int i = 0; i < 20000; ++i)
+    data += "output line " + std::to_string(i) + "\n";
+  stdio_edge edge(pipes(in.r, out.w, out.w));
+  std::size_t at = 0;
+  // Nobody reads: the pipe fills, then the writer's queue, and room() reaches 0.
+  EXPECT_TRUE(eventually([&] {
+    while (at < data.size() && edge.room(stdio_name::out) > 0) {
+      const std::size_t n = std::min<std::size_t>(4096, data.size() - at);
+      edge.write(stdio_name::out, std::string_view(data).substr(at, n));
+      at += n;
+    }
+    return edge.room(stdio_name::out) == 0;
+  }));
+  EXPECT_LT(at, data.size()) << "back-pressure: the edge stopped taking";
+  std::string got;
+  std::thread reader([&] { got = slurp(out.r); });
+  while (at < data.size()) {
+    if (!eventually([&] { return edge.room(stdio_name::out) > 0; })) {
+      ADD_FAILURE() << "the queue never drained";
+      break;
+    }
+    const std::size_t n = std::min<std::size_t>(edge.room(stdio_name::out), data.size() - at);
+    edge.write(stdio_name::out, std::string_view(data).substr(at, n));
+    at += n;
+  }
+  edge.shutdown();
+  out.close_w();
+  reader.join();
+  EXPECT_EQ(got, data);
+}
+
+TEST(StdioEdge, AReaderThatLeftMakesStdoutGoneWithoutSigpipe) {
+  os_pipe in, out;
+  out.close_r();
+  stdio_edge edge(pipes(in.r, out.w, out.w));
+  edge.write(stdio_name::out, "nobody reads this\n");
+  ASSERT_TRUE(eventually([&] { return edge.gone(stdio_name::out); }));
+  EXPECT_EQ(edge.room(stdio_name::out), 0u);
+  EXPECT_FALSE(edge.write(stdio_name::out, "dropped\n"));
+  EXPECT_GE(edge.lost_bytes(), 8u);
+  // Still alive: the SIGPIPE was held in the writer's mask and taken back.
+}
+
+TEST(StdioEdge, StderrIsItsOwnQueue) {
+  os_pipe in, out, err;
+  {
+    stdio_edge edge(pipes(in.r, out.w, err.w));
+    edge.write(stdio_name::out, "to out\n");
+    edge.write(stdio_name::err, "to err\n");
+  }
+  out.close_w();
+  err.close_w();
+  EXPECT_EQ(slurp(out.r), "to out\n");
+  EXPECT_EQ(slurp(err.r), "to err\n");
+}
+
+// --- run_with_stdio: cvc exec's loop on the sync scheduler ---
+
+class RunWithStdio : public ::testing::Test {
+protected:
+  cvc::app app;
+  scheduler sched;
+  memory_tracker tracker;
+  intrinsics_context ictx;
+  environment_ptr env;
+  os_pipe in, out, err;
+
+  void SetUp() override {
+    sched.set_watch_root(&cvc::state::instance(app));
+    ictx.sched = &sched;
+    ictx.root = &cvc::state::instance(app);
+    ictx.tracker = &tracker;
+    ictx.proc = make_process();
+    ictx.spawn_context = make_spawn_context();
+    env = builtins::make_default_environment();
+    register_intrinsics(env, &ictx);
+  }
+
+  struct result {
+    std::string out, err;
+    std::optional<process_info> info;
+    std::optional<value_t> value;
+  };
+
+  // Run `script` with the edge on this fixture's pipes; `input` is written to stdin (then its
+  // end) by a thread unless `keep_stdin_open`, and stdout and stderr are read by threads.
+  result run(const std::string &script, const std::string &input,
+             stdio_edge_options o = stdio_edge_options(), bool read_out = true) {
+    o.in_fd = in.r;
+    o.out_fd = out.w;
+    o.err_fd = err.w;
+    if (!o.out_terminal)
+      o.out_terminal = false;
+    if (!o.err_terminal)
+      o.err_terminal = false;
+    o.in_console = false;
+    result r;
+    std::thread feeder([&] {
+      put(in.w, input);
+      in.close_w();
+    });
+    std::thread out_reader, err_reader;
+    if (read_out)
+      out_reader = std::thread([&] { r.out = slurp(out.r); });
+    err_reader = std::thread([&] { r.err = slurp(err.r); });
+    {
+      stdio_edge edge(o);
+      stdio_pump pump(sched, {"stdin", "stdout", "stderr"});
+      execute_options opts;
+      opts.env = env;
+      opts.stdio = pump.binding();
+      const int pid = sched.execute(script, opts);
+      run_with_stdio(sched, pump, edge);
+      r.info = sched.get_process_info(pid);
+      r.value = sched.get_result(pid);
+    }
+    out.close_w();
+    err.close_w();
+    in.close_r(); // input the run never read: its writer ends
+    if (out_reader.joinable())
+      out_reader.join();
+    err_reader.join();
+    feeder.join();
+    return r;
+  }
+};
+
+TEST_F(RunWithStdio, CatPassesLinesThroughWithBackPressure) {
+  std::string input;
+  for (int i = 0; i < 20000; ++i)
+    input += "a line of input number " + std::to_string(i) + "\n"; // about 600 KiB
+  const result r = run(R"S((begin
+    (set l (read-line))
+    (while l (begin (msg-send "stdout" l) (set l (read-line))))
+    "done"))S",
+                       input);
+  ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
+  EXPECT_EQ(to_string(*r.value), "\"done\"") << "the input's end ends read-line";
+  EXPECT_EQ(r.out, input);
+}
+
+TEST_F(RunWithStdio, PrintAndEprintGoToTheirOwnPipes) {
+  const result r = run(R"S((begin (print "to out") (eprint "to err") (print 42) 0))S", "");
+  EXPECT_EQ(r.out, "\"to out\"\n42\n") << "print shows a string as to_string does, quoted";
+  EXPECT_EQ(r.err, "\"to err\"\n");
+}
+
+TEST_F(RunWithStdio, TheReaderStartsOnlyWhenStdinIsFirstUsed) {
+  ASSERT_TRUE(put(in.w, "keep me\n"));
+  in.close_w();
+  stdio_edge_options o;
+  o.in_fd = in.r;
+  o.out_fd = out.w;
+  o.err_fd = err.w;
+  o.out_terminal = o.err_terminal = false;
+  std::string got;
+  std::thread reader([&] { got = slurp(out.r); });
+  {
+    stdio_edge edge(o);
+    stdio_pump pump(sched, {"stdin", "stdout", "stderr"});
+    execute_options opts;
+    opts.env = env;
+    opts.stdio = pump.binding();
+    sched.execute(std::string(R"S((print "never reads"))S"), opts);
+    run_with_stdio(sched, pump, edge);
+    EXPECT_FALSE(edge.reader_started());
+  }
+  out.close_w();
+  reader.join();
+  EXPECT_EQ(got, "\"never reads\"\n");
+  EXPECT_EQ(slurp(in.r), "keep me\n") << "a script that never reads consumes no input";
+}
+
+TEST_F(RunWithStdio, ManyPrintsReachASlowConsumerWhole) {
+  // More than a few buffers of stdout: the script parks on the full channel, and the writer's
+  // room wakes the loop.
+  const result r = run(R"S((begin
+    (set i 0)
+    (while (< i 50000) (begin (print i) (set i (+ i 1))))
+    "done"))S",
+                       "");
+  ASSERT_TRUE(r.value);
+  std::string expect;
+  for (int i = 0; i < 50000; ++i)
+    expect += std::to_string(i) + "\n";
+  EXPECT_EQ(r.out, expect);
+}
+
+TEST_F(RunWithStdio, AGoneStdoutRaisesInPrintAndTheRunEnds) {
+  out.close_r();
+  const result r = run(R"S((begin (set i 0) (while #t (begin (print i) (set i (+ i 1))))))S", "",
+                       stdio_edge_options(), /*read_out=*/false);
+  ASSERT_TRUE(r.info);
+  EXPECT_EQ(r.info->status, process_status::failed);
+  ASSERT_TRUE(r.info->exit_error);
+  EXPECT_NE(r.info->exit_error->find("gone"), std::string::npos) << *r.info->exit_error;
+}
+
+TEST_F(RunWithStdio, AScriptThatCatchesTheGoneErrorEndsWithItsValue) {
+  out.close_r();
+  const result r = run(R"S((try (begin (set i 0) (while #t (begin (print i) (set i (+ i 1)))))
+    (catch (RuntimeError e) "caught")))S",
+                       "", stdio_edge_options(), /*read_out=*/false);
+  ASSERT_TRUE(r.value);
+  EXPECT_EQ(to_string(*r.value), "\"caught\"");
+}
+
+TEST_F(RunWithStdio, StdinBytesGivesBytesChunks) {
+  std::string input;
+  for (int i = 0; i < 150000; ++i)
+    input += static_cast<char>(i % 251); // NULs, CRs, LFs and bytes no UTF-8 allows
+  stdio_edge_options o;
+  o.stdin_bytes = true;
+  const result r = run(R"S((begin
+    (set c (read-line))
+    (set ty (type-of c))
+    (while c (begin (msg-send "stdout" c) (set c (read-line))))
+    ty))S",
+                       input, o);
+  ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
+  EXPECT_NE(to_string(*r.value).find("bytes"), std::string::npos) << to_string(*r.value);
+  EXPECT_EQ(r.out, input) << "bytes in, the same bytes out (R1)";
+}
+
+TEST_F(RunWithStdio, ASleepingScriptStillRunsOnTime) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const result r = run(R"S((begin (sleep 0.2) (print "woke") 1))S", "");
+  EXPECT_EQ(r.out, "\"woke\"\n") << "print shows a string as to_string does, quoted";
+  EXPECT_GE(std::chrono::steady_clock::now() - t0, 200ms);
+}
+
+} // namespace

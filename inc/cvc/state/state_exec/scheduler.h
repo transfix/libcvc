@@ -361,6 +361,12 @@ public:
   /// Check if any process is still runnable.
   bool has_runnable() const;
 
+  /// The earliest sleeper's or timed wait's deadline, or nullopt: for a host that waits between
+  /// bounded runs (run_with_stdio, IO-2b).
+  std::optional<std::chrono::steady_clock::time_point> next_deadline() {
+    return procs_.next_timer();
+  }
+
   /// PID of the process currently being stepped (-1 if none).
   int current_pid() const { return current_pid_; }
 

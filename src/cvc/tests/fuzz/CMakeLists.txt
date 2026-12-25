@@ -113,3 +113,7 @@ cvc_document_host_stack(${CVC_FUZZERS})
 # malformed UTF-8, its caps and max_lines. Its layout runs on no deep stack, so it is after the
 # list above.
 cvc_add_fuzzer(fuzz_rich_text)
+
+# 10. What a host's stdio edge parses from the OS (docs/roadmap/ARIADNE_STDIO.md S9, IO-2b): its
+# stdin splitter (lines, bytes, a console's CRLF and ^Z) and its terminal escaper over chunks.
+cvc_add_fuzzer(fuzz_stdio_edge)
