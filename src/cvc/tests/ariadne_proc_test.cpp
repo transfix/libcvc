@@ -929,6 +929,11 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
   // Nor overlong, a surrogate, or past U+10FFFF.
   for (const char *bad : {"a\xc0\xaf", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80"})
     EXPECT_NE(pr::check_path_under(root, bad), "") << "not UTF-8";
+  // A root as a host joins it from a call's cwd, as written: '/', '.', doubled and trailing
+  // separators. Windows reads these the same with and without '\\?\' only once rewritten.
+  fs::create_directories(root / "sub" / "dir");
+  for (const char *cwd : {"sub/dir", "./sub", "sub/.", "sub//dir", ".", "sub/"})
+    EXPECT_EQ(pr::check_path_under(root / pr::utf8_path(cwd), "x.png"), "") << cwd;
 #if defined(_WIN32)
   // Windows drops a trailing space from the last component only and a trailing dot from each one,
   // so such a name reads differently one component at a time and as a whole path.
@@ -945,6 +950,16 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
     EXPECT_NE(pr::check_path_under(root, device), "") << device;
   for (const char *name : {"com10", "console", "lpt", "commands/x", "auxiliary"})
     EXPECT_EQ(pr::check_path_under(root, name), "") << name;
+  // Nor one a program with a C main() reads as a device: 'ＣＯＭ３' is 'COM3' in code page 1252
+  // (in 932 it stays fullwidth, a name of its own).
+  const std::string com3 = "\xef\xbc\xa3\xef\xbc\xaf\xef\xbc\xad\xef\xbc\x93";
+  bool reads_as_com3 = false;
+  for (const std::string &read : pr::narrow_readings(com3))
+    reads_as_com3 = reads_as_com3 || read == "COM3";
+  if (reads_as_com3)
+    EXPECT_NE(pr::check_path_under(root, "sub/" + com3 + ".txt"), "");
+  else
+    EXPECT_EQ(pr::check_path_under(root, "sub/" + com3 + ".txt"), "");
   // A junction (no privilege needed, unlike a symbolic link) out of the folder is followed and
   // refused; one to a deeper folder inside is fine. (Its '..' cases are refused without it.)
   const fs::path outside = fs::temp_directory_path() / "cvc_proc_test_outside";
