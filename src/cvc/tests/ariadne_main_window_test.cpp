@@ -748,6 +748,57 @@ TEST(MainWindowCanvas, TheBackendDrawsItAndAPressOverNoWindowNamesTheShape) {
   fs::remove_all(dir);
 }
 
+// The pointer's state over no window is each runtime's own: two apps on two threads click their
+// own canvases, in both orders, and each sees only its own shapes and handler.
+TEST(MainWindowCanvas, TwoAppsEachClickTheirOwnOnTheirOwnThread) {
+  const std::string mine = kCanvasDoc;
+  std::string other = mine;
+  for (const auto &[from, to] :
+       {std::pair<std::string, std::string>{"\"+\"", "\"-\""}, {"home:", "house:"}}) {
+    const std::size_t at = other.find(from);
+    ASSERT_NE(at, std::string::npos) << from;
+    other.replace(at, from.size(), to);
+  }
+  // One app's run: ten clicks over no window, by turns on its square and its circle, and what its
+  // on_click: wrote for each.
+  const auto run = [](const std::string &text, const std::string &tag) {
+    const TempPath dir("ariadne_main_window_canvas_" + tag);
+    const fs::path doc = write_doc(dir, "desk.ari", text);
+    cvc::app app;
+    AppRuntime art(app, "ui.desk");
+    MainCanvasBackend be;
+    art.set_backend(be);
+    art.load(doc.string());
+    Runtime &rt = art.runtime();
+    rt.render();
+    std::string seen;
+    for (int i = 0; i < 10; ++i) {
+      put(app, "ui.desk.desk.clicked", "");
+      if (i % 2 == 0)
+        click_at(rt, 120.0f, 100.0f, false);
+      else
+        click_at(rt, 600.0f, 400.0f, false);
+      pump_until(rt, [&] { return !peek(app, "ui.desk.desk.clicked").empty(); });
+      seen += peek(app, "ui.desk.desk.clicked") + " ";
+    }
+    fs::remove_all(dir);
+    return seen;
+  };
+  const std::string want_a = "+home +docs +home +docs +home +docs +home +docs +home +docs ";
+  const std::string want_b = "-house -docs -house -docs -house -docs -house -docs -house -docs ";
+  for (int order = 0; order < 2; ++order) { // both orders
+    const std::string &first = order == 0 ? mine : other;
+    const std::string &second = order == 0 ? other : mine;
+    std::string got1, got2;
+    std::thread t1([&] { got1 = run(first, "a" + std::to_string(order)); });
+    std::thread t2([&] { got2 = run(second, "b" + std::to_string(order)); });
+    t1.join();
+    t2.join();
+    EXPECT_EQ(got1, order == 0 ? want_a : want_b) << "order " << order;
+    EXPECT_EQ(got2, order == 0 ? want_b : want_a) << "order " << order;
+  }
+}
+
 // ARIADNE_CANVAS.md 5.1: every host that has colour draws a canvas, a terminal too; a mono terminal
 // draws none of it and says so.
 TEST(MainWindowCanvas, ATerminalGetsItAndAMonoTerminalShowsNone) {
