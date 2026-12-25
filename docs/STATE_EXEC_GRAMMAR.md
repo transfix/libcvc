@@ -241,7 +241,7 @@ then `state_exec.defaults.data.step_nodes`, then the scheduler's built-in defaul
 A node is an element visited: a list element or a dict entry walked, or an element freed. With
 `step_nodes` = N:
 
-- **Native calls.** `=`, `!=`, `str`, `str-concat`, `print`, `json-parse`, `json-encode`,
+- **Native calls.** `=`, `!=`, `str`, `str-concat`, `str-fmt`, `print`, `json-parse`, `json-encode`,
   `state-data-get`, `state-json`, `state-from-json`, `state-set-tree` and `state-set` of a list
   or dict (printed into the node) hand their walk to
   the evaluator (`run_data_job`). It does one slice inside the call's step; if the walk isn't
