@@ -10,6 +10,8 @@ add_executable(thread_class_test thread_class_test.cpp)
 add_executable(text_test text_test.cpp)
 add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
+# UI themes, the model (docs/roadmap/ARIADNE_THEMES.md, TH1).
+add_executable(ariadne_ui_theme_test ariadne_ui_theme_test.cpp)
 # ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
 add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
 # ari fmt (fmt.h, docs/CLEW.md): a document's programs written again, or converted to or from clew.
@@ -580,6 +582,7 @@ set(TEST_TARGETS
   text_test
   ariadne_loader_test
   ariadne_schema_test
+  ariadne_ui_theme_test
   ariadne_doc_coverage_test
   ariadne_fmt_test
   ariadne_doc_fetch_test
@@ -1085,6 +1088,15 @@ if(TARGET nlohmann_json::nlohmann_json)
   target_link_libraries(ariadne_schema_test PRIVATE nlohmann_json::nlohmann_json)
   target_compile_definitions(ariadne_schema_test PRIVATE CVC_SCHEMA_TEST_HAVE_JSON)
 endif()
+# The UI theme tests read the built-in themes from the source tree (cvc://themes/).
+target_link_libraries(ariadne_ui_theme_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_definitions(ariadne_ui_theme_test
+  PRIVATE CVC_UI_THEME_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
 target_link_libraries(ariadne_doc_fetch_test
   PRIVATE
@@ -3839,6 +3851,7 @@ cvc_discover_tests(thread_class_test)
 cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
+cvc_discover_tests(ariadne_ui_theme_test)
 cvc_discover_tests(ariadne_doc_coverage_test)
 cvc_discover_tests(ariadne_fmt_test)
 cvc_discover_tests(ariadne_doc_fetch_test)

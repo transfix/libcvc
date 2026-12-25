@@ -937,6 +937,110 @@ TEST(Sugar, EachBracketIsOneLevelOfNesting) {
   EXPECT_NE(sexp_error("{(f)}", opts), "no error");
 }
 
+// Infix (rule 7; Joe, 2026-12-20; STATE_EXEC_GRAMMAR.md, "Infix"): the operators among a clew
+// line's items, or a [ ] or { } part's in either dialect, read as calls with Rust's precedence.
+// Inside parentheses every call stays prefix.
+TEST(Infix, PrecedenceIsRustsAndEveryOperatorIsLeftAssociative) {
+  EXPECT_EQ(clew("a + b * c\na * b + c\na - b - c\na / b / c\na % b != 0\n"),
+            "(+ a (* b c))\n(+ (* a b) c)\n(- (- a b) c)\n(/ (/ a b) c)\n(!= (% a b) 0)");
+  // &, ^ and | bind tighter than the comparisons, unlike C.
+  EXPECT_EQ(clew("n & 1 == 1\na | b ^ c & d\n1 << n | m\na > b >> 1\n"),
+            "(== (& n 1) 1)\n(|\\|| a (^ b (& c d)))\n(|\\|| (<< 1 n) m)\n(> a (>> b 1))");
+  EXPECT_EQ(clew("x < y && y <= z || w\na >= b || c != d && e == f\n"),
+            "(|\\|\\|| (&& (< x y) (<= y z)) w)\n(|\\|\\|| (>= a b) (&& (!= c d) (== e f)))");
+}
+
+TEST(Infix, MinusAndTildeBeforeAValueAreUnary) {
+  EXPECT_EQ(clew("a * - b\na & ~ k\na & ~k\n- - x\n"),
+            "(* a (- b))\n(& a (~ k))\n(& a (~ k))\n(- (- x))");
+  // Right after a head `-` is binary, by the second item; a line that starts with an operator is
+  // a prefix call, as before.
+  EXPECT_EQ(clew("print - x\nprint (- x)\nprint {- x}\n- x * 2\n+ n 1\nx -1\n"),
+            "(- print x)\n(print (- x))\n(print (- x))\n(- (* x 2))\n(+ n 1)\n(x -1)");
+}
+
+TEST(Infix, AnOperatorAfterTheHeadMakesItsOnlyArgument) {
+  EXPECT_EQ(clew("print x + 1\n"
+                 "if n & 1 == 1\n"
+                 "  print \"odd\"\n"
+                 "while i < n\n"
+                 "  i <- i + 1\n"
+                 "return x * 2\n"),
+            "(print (+ x 1))\n(if (== (& n 1) 1) (print \"odd\"))\n(while (< i n) (<- i (+ i 1)))\n"
+            "(return (* x 2))");
+  EXPECT_EQ(clew("x <- a + b\ny <- f a + b\nz <<- z * 2\nw <- + w 1\nv <- if a < b\n  1\n  2\n"),
+            "(<- x (+ a b))\n(<- y (f (+ a b)))\n(<<- z (* z 2))\n(<- w (+ w 1))\n"
+            "(<- v (if (< a b) 1 2))");
+  EXPECT_EQ(clew("print {a + 1} {b + 1}\n{a + b} * c\nx <- {a +\n  b}\nprint ~ x\n"),
+            "(print (+ a 1) (+ b 1))\n(* (+ a b) c)\n(<- x (+ a b))\n(print (~ x))");
+  // A comment after an infix line follows its value.
+  EXPECT_EQ(clew("x <- a + b ; sum\nif a < b ; test\n  f\n"), "(<- x (+ a b))\n(if (< a b) f)");
+}
+
+TEST(Infix, ParenthesesStayPrefix) {
+  EXPECT_EQ(clew("(+ a b)\n(reduce + 0 xs)\nf (a + b)\n= a b\n"),
+            "(+ a b)\n(reduce + 0 xs)\n(f (a + b))\n(= a b)");
+  EXPECT_EQ(sexp("(a + b) (f - x)"), "(a + b)\n(f - x)");
+}
+
+TEST(Infix, BracketsAndBracesHaveItInBothDialects) {
+  EXPECT_EQ(sexp("row[i + 1] {a + b} (f {a < b} c) @t.{i * 2}.v raster[x + 1, y * w]"),
+            "(at row (+ i 1))\n(+ a b)\n(f (< a b) c)\n(ref \"t\" (* i 2) \"v\")\n"
+            "(at raster (+ x 1) (* y w))");
+  EXPECT_EQ(sexp("{f x + 1} {- x} {+ a b} row[- i]"),
+            "(f (+ x 1))\n(- x)\n(+ a b)\n(at row (- i))");
+  EXPECT_EQ(clew("row[i + 1] <- row[i] - 1\n"), "(<- (at row (+ i 1)) (- (at row i) 1))");
+}
+
+// The rows of CLEW_GRAMMAR.md's error table that come from infix.
+TEST(Infix, ErrorsSayWhere) {
+  EXPECT_EQ(clew_error("x <- a +"), "1:8 `+` needs a value after it");
+  EXPECT_EQ(clew_error("a + * b"), "1:5 `*` needs a value before it");
+  const auto starts = [](const std::string &text, const std::string &with) {
+    return text.starts_with(with) ? with : text;
+  };
+  const std::string two = "two values with no operator between them";
+  EXPECT_EQ(starts(clew_error("f a b + c"), "1:5 " + two), "1:5 " + two);
+  EXPECT_EQ(starts(clew_error("reduce + 0 xs"), "1:12 " + two), "1:12 " + two);
+  EXPECT_EQ(clew_error("a < b < c"), "1:7 comparisons don't chain: write a < b && b < c");
+  EXPECT_EQ(clew_error("a + b ~ c"), "1:7 `~` goes before the value it inverts: a & ~b");
+  const std::string eq = "1:3 `=` doesn't assign or compare here";
+  EXPECT_EQ(starts(clew_error("x = 1"), eq), eq);
+  const std::string block = "1:1 a line that is an infix expression has no block";
+  EXPECT_EQ(starts(clew_error("a + b\n  c"), block), block);
+  EXPECT_EQ(clew_error("row[i +]"), "1:8 `+` needs a value after it");
+  EXPECT_EQ(sexp_error("row[i +]"), "1:8 `+` needs a value after it");
+  EXPECT_EQ(sexp_error("{a == b == c}"), "1:13 comparisons don't chain: write a < b && b < c");
+}
+
+TEST(Infix, AChainNestsNoDeeperThanMaxDepth) {
+  parse_options opts = clew_options();
+  opts.max_depth = 3;
+  EXPECT_EQ(dump::dump_all("a + b + c + d", opts), "(+ (+ (+ a b) c) d)");
+  EXPECT_NE(sexp_error("a + b + c + d + e", opts)
+                .find("an infix expression nested deeper than 3 "
+                      "levels"),
+            std::string::npos);
+}
+
+TEST(Infix, ReadsInSlicesAsItDoesWhole) {
+  const std::string src = "x <- a + b * c\nif n & 1 == 1\n  print row[i + 1] {f - g}\n"
+                          "y <- - a * b\n{a + b} * c\n";
+  std::vector<std::string> whole;
+  for (const value_t &v : parse_all(src, clew_options()))
+    whole.push_back(dump::value(v));
+  ASSERT_EQ(whole.size(), 4u);
+  for (std::size_t slice : {1u, 2u, 3u, 7u}) {
+    script_reader reader(src, clew_options());
+    while (!reader.step(slice)) {
+    }
+    std::vector<std::string> sliced;
+    for (const value_t &v : reader.forms())
+      sliced.push_back(dump::value(v));
+    EXPECT_EQ(sliced, whole) << slice << " tokens a slice";
+  }
+}
+
 TEST(StateRef, ASymbolWhoseNameStartsWithAtDumpsInBars) {
   // Only made at run time now: its bare name would read as a state reference.
   EXPECT_EQ(dump::value(value_t(symbol{"@x"})), "|@x|");

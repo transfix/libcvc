@@ -787,11 +787,26 @@ std::string parse_energy(const Value &v, avatar_energy_policy &e,
   if (!v.is_map())
     return where + " expects a map";
   std::string why;
+  // power_rest (the one refill before section 18.13): each refill_* the map leaves out.
+  double rest_all = 0.0;
+  bool have_all = false;
+  std::set<std::string> refills;
   for (const auto &[key, val] : v.entries) {
     const std::string at = where + " " + key + ":";
+    if (key == "power_rest") {
+      if (!number(val, at, rest_all, why))
+        return why;
+      have_all = true;
+      continue;
+    }
+    if (key.rfind("refill_", 0) == 0)
+      refills.insert(key);
     double *field = key == "force_max"          ? &e.force_max
                     : key == "power_max"        ? &e.power_max
-                    : key == "power_rest"       ? &e.power_rest
+                    : key == "refill_rest"      ? &e.refill_rest
+                    : key == "refill_walk"      ? &e.refill_walk
+                    : key == "refill_run"       ? &e.refill_run
+                    : key == "refill_exhausted" ? &e.refill_exhausted
                     : key == "reserve_max"      ? &e.reserve_max
                     : key == "transport_cost"   ? &e.transport_cost
                     : key == "run_cost"         ? &e.run_cost
@@ -811,6 +826,39 @@ std::string parse_energy(const Value &v, avatar_energy_policy &e,
         e.empty = avatar_energy_policy::when_empty::stop;
       else
         return at + " expects rest or stop";
+    } else {
+      warn(warnings, where + " unknown key '" + key + "', ignored");
+    }
+  }
+  if (have_all)
+    for (const auto &[key, field] :
+         {std::pair{"refill_rest", &e.refill_rest}, std::pair{"refill_walk", &e.refill_walk},
+          std::pair{"refill_run", &e.refill_run},
+          std::pair{"refill_exhausted", &e.refill_exhausted}})
+      if (!refills.count(key))
+        *field = rest_all;
+  return std::string();
+}
+
+// world: avatars: shared_reserve: (avatar_shared_policy): its keys over OUT's.
+std::string parse_shared_reserve(const Value &v, avatar_shared_policy &out,
+                                 std::vector<std::string> *warnings) {
+  const std::string where = "world: avatars: shared_reserve:";
+  if (!v.is_map())
+    return where + " expects a map (enabled:, capacity:, regen:, start:)";
+  std::string why;
+  for (const auto &[key, val] : v.entries) {
+    const std::string at = where + " " + key + ":";
+    double *field = key == "capacity" ? &out.capacity
+                    : key == "regen"  ? &out.regen
+                    : key == "start"  ? &out.start
+                                      : nullptr;
+    if (field) {
+      if (!number(val, at, *field, why))
+        return why;
+    } else if (key == "enabled") {
+      if (!boolean(val, at, out.enabled, why))
+        return why;
     } else {
       warn(warnings, where + " unknown key '" + key + "', ignored");
     }
@@ -884,18 +932,34 @@ std::string parse_policy_override(const Value &v, const std::string &where,
         return why;
     } else if (key == "energy") {
       if (is_null(val)) {
-        o.enabled.reset(), o.force_max.reset(), o.power_max.reset(), o.power_rest.reset();
+        o.enabled.reset(), o.force_max.reset(), o.power_max.reset(), o.refill_rest.reset();
+        o.refill_walk.reset(), o.refill_run.reset(), o.refill_exhausted.reset();
         o.reserve_max.reset(), o.transport_cost.reset(), o.run_cost.reset();
         o.recover_fraction.reset(), o.empty.reset();
         continue;
       }
       if (!val.is_map())
         return at + " expects a map";
+      // power_rest (the one refill before section 18.13): each refill_* the map leaves out.
+      std::optional<double> rest_all;
+      bool have_all = false;
+      std::set<std::string> refills;
       for (const auto &[ekey, ev] : val.entries) {
         const std::string eat = at + " " + ekey + ":";
+        if (ekey == "power_rest") {
+          if (!num(ev, eat, rest_all))
+            return why;
+          have_all = true;
+          continue;
+        }
+        if (ekey.rfind("refill_", 0) == 0)
+          refills.insert(ekey);
         std::optional<double> *field = ekey == "force_max"          ? &o.force_max
                                        : ekey == "power_max"        ? &o.power_max
-                                       : ekey == "power_rest"       ? &o.power_rest
+                                       : ekey == "refill_rest"      ? &o.refill_rest
+                                       : ekey == "refill_walk"      ? &o.refill_walk
+                                       : ekey == "refill_run"       ? &o.refill_run
+                                       : ekey == "refill_exhausted" ? &o.refill_exhausted
                                        : ekey == "reserve_max"      ? &o.reserve_max
                                        : ekey == "transport_cost"   ? &o.transport_cost
                                        : ekey == "run_cost"         ? &o.run_cost
@@ -921,6 +985,13 @@ std::string parse_policy_override(const Value &v, const std::string &where,
           warn(warnings, at + " unknown key '" + ekey + "', ignored");
         }
       }
+      if (have_all)
+        for (const auto &[key, field] :
+             {std::pair{"refill_rest", &o.refill_rest}, std::pair{"refill_walk", &o.refill_walk},
+              std::pair{"refill_run", &o.refill_run},
+              std::pair{"refill_exhausted", &o.refill_exhausted}})
+          if (!refills.count(key))
+            *field = rest_all;
     } else {
       warn(warnings, where + " unknown key '" + key + "', ignored");
     }
@@ -1117,7 +1188,10 @@ avatar_policy avatar_policy_override::over(const avatar_policy &room) const {
   e.enabled = enabled.value_or(e.enabled);
   e.force_max = force_max.value_or(e.force_max);
   e.power_max = power_max.value_or(e.power_max);
-  e.power_rest = power_rest.value_or(e.power_rest);
+  e.refill_rest = refill_rest.value_or(e.refill_rest);
+  e.refill_walk = refill_walk.value_or(e.refill_walk);
+  e.refill_run = refill_run.value_or(e.refill_run);
+  e.refill_exhausted = refill_exhausted.value_or(e.refill_exhausted);
   e.reserve_max = reserve_max.value_or(e.reserve_max);
   e.transport_cost = transport_cost.value_or(e.transport_cost);
   e.run_cost = run_cost.value_or(e.run_cost);
@@ -1282,13 +1356,16 @@ std::string check_policy(const avatar_policy &p, const std::string &where) {
   if (!finite_nonnegative(p.max_speed))
     return where + " max_speed must be zero or more";
   const avatar_energy_policy &e = p.energy;
-  for (const auto &[name, v] :
-       std::initializer_list<std::pair<const char *, double>>{{"force_max", e.force_max},
-                                                              {"power_max", e.power_max},
-                                                              {"power_rest", e.power_rest},
-                                                              {"reserve_max", e.reserve_max},
-                                                              {"transport_cost", e.transport_cost},
-                                                              {"run_cost", e.run_cost}})
+  for (const auto &[name, v] : std::initializer_list<std::pair<const char *, double>>{
+           {"force_max", e.force_max},
+           {"power_max", e.power_max},
+           {"refill_rest", e.refill_rest},
+           {"refill_walk", e.refill_walk},
+           {"refill_run", e.refill_run},
+           {"refill_exhausted", e.refill_exhausted},
+           {"reserve_max", e.reserve_max},
+           {"transport_cost", e.transport_cost},
+           {"run_cost", e.run_cost}})
     if (!finite_nonnegative(v))
       return where + " energy: " + name + " must be zero or more";
   if (!(e.recover_fraction >= 0.0 && e.recover_fraction <= 1.0))
@@ -1298,6 +1375,11 @@ std::string check_policy(const avatar_policy &p, const std::string &where) {
 } // namespace
 
 std::string check_world_rules(const world_rules &r) {
+  const avatar_shared_policy &sr = r.shared_reserve;
+  if (!finite_nonnegative(sr.capacity) || !finite_nonnegative(sr.regen))
+    return "avatars: shared_reserve: capacity and regen must be zero or more";
+  if (!(sr.start >= 0.0 && sr.start <= sr.capacity))
+    return "avatars: shared_reserve: start must be from 0 to its capacity";
   const cvc::physics::vec3 &g = r.physics.gravity;
   if (!std::isfinite(g.x) || !std::isfinite(g.y) || !std::isfinite(g.z))
     return "physics: gravity must be finite";
@@ -1513,7 +1595,7 @@ std::string world_block(const Value &content, world_rules &rules,
       continue;
     }
     if (!v.is_map())
-      return "world: avatars: expects a map (archetypes:, policy:, start:)";
+      return "world: avatars: expects a map (archetypes:, policy:, shared_reserve:, start:)";
     for (const auto &[akey, av] : v.entries) {
       if (akey == "archetypes") {
         if (std::string e = parse_archetypes(av, rules.archetypes, warnings); !e.empty())
@@ -1523,6 +1605,9 @@ std::string world_block(const Value &content, world_rules &rules,
           return e;
       } else if (akey == "policy") {
         if (std::string e = parse_policy(av, rules.policy, warnings); !e.empty())
+          return e;
+      } else if (akey == "shared_reserve") {
+        if (std::string e = parse_shared_reserve(av, rules.shared_reserve, warnings); !e.empty())
           return e;
       } else if (akey == "catalog") {
         warn(warnings, "world: avatars: catalog: is not read yet; the relay seeds its default "

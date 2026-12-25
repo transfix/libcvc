@@ -169,6 +169,21 @@ bool read_avatar_reserve(cvc::app &app, const std::string &room_id, const std::s
                          double &joules, std::uint64_t &server_tick);
 
 // ----------------
+// The room's shared reserve (ARIADNE_WORLDS.md section 18.13)
+// ----------------
+//   conf.rooms.<room>.avatars.shared_reserve.{level, share, server_tick}   relay-owned
+//
+// What every battery refills from (avatar_shared_policy; its policy rides the policy section,
+// room_rules.h). The relay publishes its level (J) and the share of each battery's ask its last
+// refill gave (1 while it holds enough): a client grants its own prediction that share, and the
+// Avatar window shows the level.
+void write_shared_reserve(cvc::app &app, const std::string &room_id, double level, double share,
+                          std::uint64_t server_tick);
+// False when the relay has published none.
+bool read_shared_reserve(cvc::app &app, const std::string &room_id, double &level, double &share,
+                         std::uint64_t &server_tick);
+
+// ----------------
 // A robot's draw (humanoid@1, docs/MUJOCO.md "Energy")
 // ----------------
 //   conf.rooms.<room>.participants.<pid>.energy.robot.{power, peak, motors, copper, idle, charged,
