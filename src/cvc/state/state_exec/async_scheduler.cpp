@@ -1646,9 +1646,10 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
   if (woken == 0 && remote == 0) {
     auto &q = pending_messages_[path];
     const std::size_t bytes = flow ? detail::message_bytes(msg) : 0;
-    const bool fits = flow && flow->policy
-                          ? uncapped || detail::channel_table::fits(*flow, q.size(), bytes)
-                          : uncapped || max_pending_messages == 0 || q.size() < max_pending_messages;
+    const bool fits =
+        flow && flow->policy
+            ? uncapped || detail::channel_table::fits(*flow, q.size(), bytes)
+            : uncapped || max_pending_messages == 0 || q.size() < max_pending_messages;
     if (fits) {
       q.push_back(msg);
       if (flow) {
@@ -1841,8 +1842,7 @@ void async_scheduler::wake_with(process &p, const value_t &v) {
   p.recv_deadline.reset();
   p.state.result = v;
   // An await_call frame (a parked sender's msg-send) takes it; else msg-recv's placeholder.
-  if (!deliver_await(p.state, v) && !p.state.stack.empty() &&
-      !p.state.stack.back().results.empty())
+  if (!deliver_await(p.state, v) && !p.state.stack.empty() && !p.state.stack.back().results.empty())
     p.state.stack.back().results.back() = v;
   procs_.set_status(p, process_status::ready); // out of the receiver index
   if (!remote_waits_.empty())
@@ -2023,10 +2023,10 @@ void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::park
       continue;
     }
     channels_.forget(s.pid);
-    value_t closed = make_dict({{"status", value_t(std::string("error"))},
-                                {"path", field(s.reply, "path") ? *field(s.reply, "path")
-                                                                : value_t(std::string())},
-                                {"reason", value_t(std::string("closed"))}});
+    value_t closed = make_dict(
+        {{"status", value_t(std::string("error"))},
+         {"path", field(s.reply, "path") ? *field(s.reply, "path") : value_t(std::string())},
+         {"reason", value_t(std::string("closed"))}});
     wake_with(*p, closed);
   }
   senders.clear();

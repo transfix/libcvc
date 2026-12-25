@@ -1550,8 +1550,7 @@ void scheduler::wake_with(process &p, const value_t &v) {
   p.recv_path.reset();
   p.recv_deadline.reset();
   p.state.result = v;
-  if (!deliver_await(p.state, v) && !p.state.stack.empty() &&
-      !p.state.stack.back().results.empty())
+  if (!deliver_await(p.state, v) && !p.state.stack.empty() && !p.state.stack.back().results.empty())
     p.state.stack.back().results.back() = v;
   procs_.set_status(p, process_status::ready); // out of the receiver index
 }
@@ -1714,10 +1713,10 @@ void scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &s
       continue;
     }
     channels_.forget(s.pid);
-    value_t closed = make_dict({{"status", value_t(std::string("error"))},
-                                {"path", field(s.reply, "path") ? *field(s.reply, "path")
-                                                                : value_t(std::string())},
-                                {"reason", value_t(std::string("closed"))}});
+    value_t closed = make_dict(
+        {{"status", value_t(std::string("error"))},
+         {"path", field(s.reply, "path") ? *field(s.reply, "path") : value_t(std::string())},
+         {"reason", value_t(std::string("closed"))}});
     wake_with(*p, closed);
   }
   senders.clear();
@@ -1771,7 +1770,8 @@ std::string scheduler::channel_move_refusal(int pid) const {
   if (channels_.any_under(p->root_path))
     for (const auto &[key, e] : channels_.all())
       if (p->root_path.empty() || key == p->root_path ||
-          (key.size() > p->root_path.size() && key.compare(0, p->root_path.size(), p->root_path) == 0 &&
+          (key.size() > p->root_path.size() &&
+           key.compare(0, p->root_path.size(), p->root_path) == 0 &&
            key[p->root_path.size()] == '.'))
         return "pid " + std::to_string(pid) + "'s channel " + key +
                " has a policy or an end (a move can't carry them yet)";

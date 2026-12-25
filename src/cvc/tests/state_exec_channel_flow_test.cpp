@@ -162,7 +162,8 @@ TYPED_TEST(ChannelFlow, AnotherCodeIsDrainedThenRaisesWithItsCodeAndReason) {
 }
 
 TYPED_TEST(ChannelFlow, ACloseCodeMustBeOneOfRoomStreamClosesCodes) {
-  const int pid = this->start(R"S((try (msg-close "c" "later") (catch (ValueError e) "refused")))S");
+  const int pid =
+      this->start(R"S((try (msg-close "c" "later") (catch (ValueError e) "refused")))S");
   this->run();
   EXPECT_EQ(this->text(pid), "refused");
   EXPECT_FALSE(this->sched.get_channel_stats(this->key("c")).closed);
@@ -352,16 +353,14 @@ TYPED_TEST(ChannelFlow, AByteCapacityCountsPayloadBytesAndTakesOneLargeMessageAl
       (json-encode (list big after two four five (get-attr s "queued") (get-attr s "bytes")
                          (get-attr s "unit") (get-attr s "capacity"))))))S");
   this->run();
-  EXPECT_EQ(this->text(pid),
-            R"(["ok","full","ok","ok","full",2,4,"bytes",4])");
+  EXPECT_EQ(this->text(pid), R"(["ok","full","ok","ok","full",2,4,"bytes",4])");
 }
 
 TYPED_TEST(ChannelFlow, AParkedSendersWaitIsBoundedByItsTimeLimit) {
   ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {1, false, channel_full::wait}));
   execute_options opts;
   opts.max_time = 0.3;
-  const int sender = this->start(R"S((begin (msg-send "p" "1") (msg-send "p" "2") "sent"))S",
-                                 opts);
+  const int sender = this->start(R"S((begin (msg-send "p" "1") (msg-send "p" "2") "sent"))S", opts);
   this->run();
   ASSERT_EQ(this->waiting_on(sender), "send " + this->key("p"));
   const auto t0 = std::chrono::steady_clock::now();
@@ -532,7 +531,8 @@ TYPED_TEST(ChannelFlow, AKilledParkedSendersMessageIsNeverAdmitted) {
 }
 
 TYPED_TEST(ChannelFlow, MsgCloseRefusesARuntimeChannel) {
-  const int pid = this->start(R"S((try (msg-close "doc#tick@x") (catch (ValueError e) "refused")))S");
+  const int pid =
+      this->start(R"S((try (msg-close "doc#tick@x") (catch (ValueError e) "refused")))S");
   this->run();
   EXPECT_EQ(this->text(pid), "refused");
   const channel_stats s = this->sched.get_channel_stats("doc#tick@x");
@@ -549,15 +549,20 @@ TYPED_TEST(ChannelFlow, AProgramCantUseASendersWaitKey) {
   this->run();
   ASSERT_EQ(this->waiting_on(sender), "send " + p);
   const std::string wait_key = p + "#send";
-  const int spoof = this->start(
-      "(json-encode (list (try (msg-send \"" + wait_key + "\" \"x\") (catch (ValueError e) \"no\"))"
-      " (try (msg-pending \"" + wait_key + "\") (catch (ValueError e) \"no\"))"
-      " (try (msg-stats \"" + wait_key + "\") (catch (ValueError e) \"no\"))"
-      " (try (msg-close \"" + wait_key + "\") (catch (ValueError e) \"no\"))))");
+  const int spoof = this->start("(json-encode (list (try (msg-send \"" + wait_key +
+                                "\" \"x\") (catch (ValueError e) \"no\"))"
+                                " (try (msg-pending \"" +
+                                wait_key +
+                                "\") (catch (ValueError e) \"no\"))"
+                                " (try (msg-stats \"" +
+                                wait_key +
+                                "\") (catch (ValueError e) \"no\"))"
+                                " (try (msg-close \"" +
+                                wait_key + "\") (catch (ValueError e) \"no\"))))");
   this->run();
   EXPECT_EQ(this->text(spoof), R"(["no","no","no","no"])");
-  const int thief = this->start(
-      "(try (msg-recv \"" + wait_key + "\") (catch (ValueError e) \"no\"))");
+  const int thief =
+      this->start("(try (msg-recv \"" + wait_key + "\") (catch (ValueError e) \"no\"))");
   this->run();
   EXPECT_EQ(this->text(thief), "no");
   EXPECT_EQ(this->waiting_on(sender), "send " + p) << "the parked sender was woken";
@@ -615,8 +620,8 @@ TEST(ChannelFlowMoves, ASnapshotRefusesAFamilyWhoseKeysHaveChannelState) {
   fo.key_roots = {"doc"};
   const int pids[] = {pid};
   ASSERT_TRUE(sched.can_snapshot(pids, fo).ok()) << sched.can_snapshot(pids, fo).message;
-  ASSERT_TRUE(sched.declare_channel(resolve_channel_key("doc", "out"),
-                                    {4, false, channel_full::wait}));
+  ASSERT_TRUE(
+      sched.declare_channel(resolve_channel_key("doc", "out"), {4, false, channel_full::wait}));
   const family_check declared = sched.can_snapshot(pids, fo);
   EXPECT_EQ(declared.what, move_refusal::channel_flow) << declared.message;
   EXPECT_NE(declared.message.find(resolve_channel_key("doc", "out")), std::string::npos)
@@ -700,8 +705,8 @@ TEST(ChannelFlowMoves, ASnapshotRefusesAReceiverOnAKeyWithStateOutsideItsKeyRoot
   fo.key_roots = {"elsewhere"};
   const int pids[] = {pid};
   ASSERT_TRUE(sched.can_snapshot(pids, fo).ok()) << sched.can_snapshot(pids, fo).message;
-  ASSERT_TRUE(sched.declare_channel(resolve_channel_key("doc", "in"),
-                                    {4, false, channel_full::wait}));
+  ASSERT_TRUE(
+      sched.declare_channel(resolve_channel_key("doc", "in"), {4, false, channel_full::wait}));
   const family_check c = sched.can_snapshot(pids, fo);
   EXPECT_EQ(c.what, move_refusal::channel_flow) << c.message;
   EXPECT_EQ(c.pid, pid);

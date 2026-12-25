@@ -2016,8 +2016,8 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
           ctx->sched->current_process() ? ctx->sched->current_process().get() : nullptr;
       const std::optional<double> left =
           proc_now ? proc_now->time_left(std::chrono::steady_clock::now()) : std::nullopt;
-      value_t reply = make_dict(
-          {{"status", value_t(status_str)}, {"path", value_t(result.resolved_path)}});
+      value_t reply =
+          make_dict({{"status", value_t(status_str)}, {"path", value_t(result.resolved_path)}});
       if (!ctx->sched->park_sender(park_pid, key, make_dict(std::move(env_entries)),
                                    std::move(reply), left))
         throw std::runtime_error("cannot suspend process " + std::to_string(park_pid));
