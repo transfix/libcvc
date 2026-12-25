@@ -995,6 +995,9 @@ std::uint64_t hash_pixels(const unsigned char *p, int w, int h, std::size_t stri
 // CV3 the colour a canvas's text has when it gives none (FtxuiBackend::text_rgb, canvas_pack's
 // 254 grey): drawn in the terminal's own colour, which no RGB names.
 constexpr std::uint32_t kCanvasDefaultText = 0xFEFEFEu;
+// The most columns and rows a canvas takes: its cells' sums and texts are made for each, and int
+// products of a cell and a raster side stay small.
+constexpr int kCanvasMaxCells = 1024;
 
 // CV3 a canvas as the terminal draws it (FtxuiBackend::canvas): made when what it shows changed,
 // drawn by CanvasNode each frame until then.
@@ -1014,23 +1017,30 @@ struct CanvasDraw {
   struct Text {
     int col = 0, row = 0;
     std::string glyph;
+    // Its colour, or (own_fg false: a text in the default colour over no picture) the colour of
+    // what it is drawn in (a filled group's black or white, the terminal's own).
+    bool own_fg = false;
     fx::Color fg = fx::Color::Default;
     bool has_bg = false; // over the picture: its colour there
     fx::Color bg;
     unsigned style = 0; // text_style bits
     bool link = false;
+    float hit_x = 0.0f, hit_y = 0.0f; // where it is hit, the box's px: its own line's middle
   };
   std::vector<Text> texts;
+  std::vector<int> text_at; // cols x rows: the index in texts of the cell's text, -1 none
 };
 
 class CanvasNode : public fx::Node {
 public:
-  CanvasNode(std::shared_ptr<const CanvasDraw> d, std::shared_ptr<PixelGfx> g)
-      : d_(std::move(d)), g_(std::move(g)) {}
+  // `min_cols`: the width it asks the layout for, its cells' unless fill: set them from the room
+  // the layout gave it (then size:'s, so that room is never last frame's width fed back).
+  CanvasNode(std::shared_ptr<const CanvasDraw> d, std::shared_ptr<PixelGfx> g, int min_cols)
+      : d_(std::move(d)), g_(std::move(g)), min_cols_(min_cols) {}
 
   void ComputeRequirement() override {
     requirement_ = fx::Requirement{};
-    requirement_.min_x = d_->cols;
+    requirement_.min_x = min_cols_;
     requirement_.min_y = d_->rows;
   }
 
@@ -1077,7 +1087,8 @@ public:
         continue;
       fx::Cell &cell = screen.CellAt(x, y);
       cell.character = t.glyph;
-      cell.foreground_color = t.fg;
+      if (t.own_fg)
+        cell.foreground_color = t.fg;
       if (t.has_bg)
         cell.background_color = t.bg;
       cell.bold = (t.style & text_style::bold) != 0;
@@ -1092,6 +1103,7 @@ public:
 private:
   std::shared_ptr<const CanvasDraw> d_;
   std::shared_ptr<PixelGfx> g_;
+  int min_cols_ = 1;
 };
 
 } // namespace
@@ -1609,6 +1621,7 @@ struct FtxuiBackend::Impl {
     std::uint64_t hash = 0;           // of pic's pixels
     float box_w = 0.0f, box_h = 0.0f; // the box it was drawn in, px
     long used = 0;                    // the walk that last drew it
+    bool gesture = false;             // the button went down on its cells and is held
   };
   std::unordered_map<std::string, CanvasPic> canvases;
   std::uint64_t canvas_rasters = 0; // rasterizations (a test's counter)
@@ -1957,9 +1970,12 @@ struct FtxuiBackend::Impl {
   // A canvas that fills (CanvasSpec::fill): the room of the window it is in, measured on the frame
   // before as a filling table's is. Down: from where it starts in the window's body to the view's
   // bottom, less what the body has after it, `share` of that; only a window with a height of its
-  // own has room (one that fits its content has none, and the authored height stays). Across: to
-  // the view's right edge, in a window with a width of its own.
-  void canvas_fill(const std::string &id, double share, int &cols, int &rows) const {
+  // own has room (one that fits its content has none, and the authored height stays). Across: the
+  // width the layout gave it (a body's, a grid column's share), cut at the view's right edge, in a
+  // window with a width of its own; then `ask` is the width it asks the layout for: the authored
+  // one cut at that edge, which never follows the width it filled (no feedback). True when it set
+  // the width.
+  bool canvas_fill(const std::string &id, double share, int &cols, int &rows, int &ask) const {
     const std::string win = wins.empty() ? std::string() : wins.back();
     const auto wi = windows.find(win);
     const auto at = [&](const std::string &k) -> const fx::Box * {
@@ -1968,7 +1984,7 @@ struct FtxuiBackend::Impl {
     };
     const fx::Box *o = at("cvo|" + id), *body = at("wbody|" + win), *view = at("wview|" + win);
     if (wi == windows.end() || !o || !body || !view)
-      return; // not laid out yet, or not in a window: the authored size
+      return false; // not laid out yet, or not in a window: the authored size
     const Win &w = wi->second;
     if ((opt.hosted || w.maximized || w.h > 0) && w.content_h > 0) {
       const int top = o->y_min - body->y_min;
@@ -1976,8 +1992,11 @@ struct FtxuiBackend::Impl {
       const int room = (view->y_max - view->y_min + 1) - top - std::max(0, below);
       rows = std::max(1, static_cast<int>(std::floor(room * std::min(share, 1.0))));
     }
-    if (opt.hosted || w.maximized || w.w > 0)
-      cols = std::max(1, view->x_max - o->x_min + 1);
+    if (!(opt.hosted || w.maximized || w.w > 0))
+      return false;
+    ask = std::max(1, std::min(cols, view->x_max - o->x_min + 1));
+    cols = std::max(1, std::min(o->x_max, view->x_max) - o->x_min + 1);
+    return true;
   }
 
   // Picture `name` as straight RGBA8, for the rasterizer: made from its RGB (over black) and alpha
@@ -2143,6 +2162,7 @@ struct FtxuiBackend::Impl {
   void canvas_text_cells(CanvasDraw &d, const CanvasSpec &spec, const CanvasAffine &to_box,
                          float row_px, const std::vector<unsigned char> &drawn,
                          const std::vector<float> &sum, const std::vector<float> &wsum) const {
+    d.text_at.assign(static_cast<std::size_t>(d.cols) * d.rows, -1);
     if (!spec.prims)
       return;
     const float cpw = static_cast<float>(opt.cell_px_w);
@@ -2155,10 +2175,12 @@ struct FtxuiBackend::Impl {
       const double left = ax + t->box_x, top = ay + t->box_y;
       int row = -1, last_row = INT_MIN;
       float line = -1e30f;
+      double middle = 0.0; // the line's middle, the box's px: where its cells are hit
       for (const CanvasTextPiece &k : t->pieces) {
         if (k.line_y != line) { // a new line
           line = k.line_y;
-          row = static_cast<int>(std::floor((top + k.line_y + k.line_h / 2.0) / row_px));
+          middle = top + k.line_y + k.line_h / 2.0;
+          row = static_cast<int>(std::floor(middle / row_px));
           if (row <= last_row)
             row = last_row + 1;
           last_row = row;
@@ -2166,7 +2188,9 @@ struct FtxuiBackend::Impl {
         if (row < 0 || row >= d.rows || ((k.rgba >> 24) & 0xFFu) == 0)
           continue;
         const bool fallback = (k.rgba & 0xFFFFFFu) == kCanvasDefaultText;
+        const bool code = (k.style & text_style::code) != 0;
         int col = static_cast<int>(std::lround((left + k.x) / cpw));
+        const int col0 = col; // the piece's first cell: a cell's hit is its share of the piece
         std::size_t prev = SIZE_MAX; // the text cell the last cluster went in
         for (std::size_t i = 0; i < k.text.size();) {
           const std::size_t j = cvc::text::next_grapheme(k.text, i);
@@ -2196,6 +2220,8 @@ struct FtxuiBackend::Impl {
             cell.glyph = cells[static_cast<std::size_t>(c)];
             cell.style = k.style;
             cell.link = k.link >= 0;
+            cell.hit_x = static_cast<float>(left + k.x + (cell.col - col0 + 0.5) * cpw);
+            cell.hit_y = static_cast<float>(middle);
             const std::size_t at = static_cast<std::size_t>(row) * d.cols + cell.col;
             cell.has_bg = drawn[at] != 0 && wsum[at] > 0.0f;
             unsigned char bg[3] = {0, 0, 0};
@@ -2205,13 +2231,18 @@ struct FtxuiBackend::Impl {
                     std::clamp(sum[3 * at + q] / wsum[at], 0.0f, 255.0f));
               cell.bg = fx::Color::RGB(bg[0], bg[1], bg[2]);
             }
+            // Code is on its own dark grey, whatever is under it: white there.
             if (!fallback)
               cell.fg = fx::Color::RGB(k.rgba & 0xFF, (k.rgba >> 8) & 0xFF, (k.rgba >> 16) & 0xFF);
+            else if (code)
+              cell.fg = fx::Color::White;
             else if (cell.has_bg)
               cell.fg =
                   (bg[0] * 3 + bg[1] * 6 + bg[2]) / 10 > 140 ? fx::Color::Black : fx::Color::White;
+            cell.own_fg = !fallback || code || cell.has_bg;
             if (c == 0)
               prev = d.texts.size();
+            d.text_at[at] = static_cast<int>(d.texts.size());
             d.texts.push_back(std::move(cell));
           }
           col += gw;
@@ -6036,10 +6067,22 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   const float cpw = static_cast<float>(m.opt.cell_px_w), rpx = m.canvas_row_px();
   int cols = std::max(1, static_cast<int>(std::lround(spec.w / cpw)));
   int rows = std::max(1, static_cast<int>(std::lround(spec.h / rpx)));
-  if (spec.fill > 0.0)
-    m.canvas_fill(id, spec.fill, cols, rows);
-  const float box_w = static_cast<float>(cols) * cpw, box_h = static_cast<float>(rows) * rpx;
+  int ask = cols; // the width it asks the layout for (canvas_fill)
+  const bool across = spec.fill > 0.0 && m.canvas_fill(id, spec.fill, cols, rows, ask);
+  // No terminal is wider or taller: a larger box keeps its view, drawn smaller. Sixel's picture is
+  // sent at the cells' own px, so its cells stay within the rasterizer's side.
   const ImageMode md = m.mode();
+  int max_cols = kCanvasMaxCells, max_rows = kCanvasMaxCells;
+  if (md == ImageMode::Sixel) {
+    max_cols = std::min(max_cols, std::max(1, canvas_raster_side / m.cell_w()));
+    max_rows = std::min(max_rows, std::max(1, canvas_raster_side / m.cell_h()));
+  }
+  cols = std::min(cols, max_cols);
+  rows = std::min(rows, max_rows);
+  // The width it asks the layout for: while fill: sets its width from the room the layout gave
+  // it, size:'s cut at the view's edge, so that room is never last frame's width fed back.
+  const int min_cols = across ? std::min(ask, max_cols) : cols;
+  const float box_w = static_cast<float>(cols) * cpw, box_h = static_cast<float>(rows) * rpx;
   int rw = 0, rh = 0;
   m.raster_size(cols, rows, md, rw, rh);
   if (rw > canvas_raster_side || rh > canvas_raster_side) { // the rasterizer's largest, aspect kept
@@ -6091,21 +6134,36 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   ev.box_w = box_w;
   ev.box_h = box_h;
 
-  // The pointer, in the box's px from its top left (a cell's middle): over it, a press on it (a
+  // The pointer, in the box's px from its top left (a cell's middle, or on a text's cell the middle
+  // of the line drawn there, which may be shorter than a row): over its cells, a press on them (a
   // click, and the start of a drag), the drag while the button stays down (even out of the box),
-  // the release. A context menu opened on it counts as over it, where it opened.
+  // the release. A context menu opened on it counts as over it, where it opened. The leaf's box
+  // takes its label and the width its container gives it: a press there is not on the canvas.
   const fx::Box &shown = m.boxes["cvp|" + id];  // what shows (a scrolled window cuts it)
   const fx::Box &origin = m.boxes["cvo|" + id]; // where it is laid out
   if (!m.is_disabled()) {
-    ev.x = (static_cast<float>(m.ptr_x - origin.x_min) + 0.5f) * cpw;
-    ev.y = (static_cast<float>(m.ptr_y - origin.y_min) + 0.5f) * rpx;
-    const bool on = m.hovered == id || m.press_id == id || m.active == id || m.menu_asked_on(id);
-    ev.hovered = on && inside(shown, m.ptr_x, m.ptr_y);
-    if (m.press_id == id) {
-      ev.clicked = true;
-      ev.drag_started = true;
+    const int cx = m.ptr_x - origin.x_min, cy = m.ptr_y - origin.y_min;
+    const bool in_cells = cx >= 0 && cy >= 0 && cx < cv.draw->cols && cy < cv.draw->rows &&
+                          inside(shown, m.ptr_x, m.ptr_y);
+    ev.x = (static_cast<float>(cx) + 0.5f) * cpw;
+    ev.y = (static_cast<float>(cy) + 0.5f) * rpx;
+    if (in_cells) {
+      const std::vector<int> &at = cv.draw->text_at;
+      const std::size_t i = static_cast<std::size_t>(cy) * cv.draw->cols + cx;
+      if (i < at.size() && at[i] >= 0) {
+        const CanvasDraw::Text &t = cv.draw->texts[static_cast<std::size_t>(at[i])];
+        ev.x = t.hit_x;
+        ev.y = t.hit_y;
+      }
     }
-    if (m.active == id || m.press_id == id) {
+    const bool on = m.hovered == id || m.press_id == id || m.active == id || m.menu_asked_on(id);
+    ev.hovered = on && in_cells;
+    if (m.press_id == id) { // a gesture: a press on its cells, until the release
+      cv.gesture = in_cells;
+      ev.clicked = cv.gesture;
+      ev.drag_started = cv.gesture;
+    }
+    if ((m.active == id || m.press_id == id || m.release_id == id) && cv.gesture) {
       ev.button = 1;
       ev.dx = static_cast<float>(m.ptr_x - m.press_x) * cpw;
       ev.dy = static_cast<float>(m.ptr_y - m.press_y) * rpx;
@@ -6119,7 +6177,7 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   std::shared_ptr<PixelGfx> g;
   if (Impl::pixel_mode(cv.sig.mode))
     g = m.pixel_image(id, cv.pic, cv.pic.px, cv.sig.cols, cv.sig.rows, cv.sig.mode, false, 16);
-  fx::Element pic = std::make_shared<CanvasNode>(cv.draw, std::move(g)) |
+  fx::Element pic = std::make_shared<CanvasNode>(cv.draw, std::move(g), min_cols) |
                     fx::reflect(m.boxes["cvp|" + id]) | layout_box(m.boxes["cvo|" + id]);
   if (label && *label)
     pic = fx::vbox({fx::text(label), std::move(pic)});

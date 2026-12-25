@@ -65,7 +65,7 @@ struct CanvasCache {
   std::string pointer_shape;
   double pointer_x = 0.0, pointer_y = 0.0;
   int pointer_index = -1;
-  // The box the backend last drew it at (fill: sizes it there).
+  // The box the backend last drew it at (0: it reported none): fill's default view.
   float box_w = 0.0f, box_h = 0.0f;
 };
 

@@ -885,6 +885,57 @@ TEST(AriadneCanvas, AReportedBoxIsHitWithTheSpecsView) {
   EXPECT_EQ(get(d.app, "doc.sel.x"), "30");
 }
 
+// fill: the backend gets size:'s box every frame, and the box it drew last is the default view.
+// When it no longer has the room (it reports size:'s box, or none), the view goes back to size:.
+TEST(AriadneCanvas, FillsBoxGoesBackToSizeWithoutRoom) {
+  Widget w = canvas("C", "plan");
+  w.canvas.w = 160;
+  w.canvas.h = 64;
+  w.canvas.fill = 1.0;
+  Doc d(std::move(w));
+  rect(d.app, "plan", "a", 0, 0, 10, 10);
+  CanvasEvent roomy;
+  roomy.box_w = 624;
+  roomy.box_h = 336;
+  d.be.reports = {roomy};
+  d.frame();
+  Seen s = d.frame();
+  EXPECT_FLOAT_EQ(s.w, 160) << "the backend still gets size:";
+  EXPECT_FLOAT_EQ(s.h, 64);
+  EXPECT_DOUBLE_EQ(s.view.w, 624) << "one unit a px of the box it drew";
+  EXPECT_DOUBLE_EQ(s.view.h, 336);
+  CanvasEvent sized;
+  sized.box_w = 160;
+  sized.box_h = 64;
+  d.be.reports = {sized};
+  d.frame();
+  s = d.frame();
+  EXPECT_FLOAT_EQ(s.w, 160);
+  EXPECT_DOUBLE_EQ(s.view.w, 160) << "no room: size: again";
+  EXPECT_DOUBLE_EQ(s.view.h, 64);
+}
+
+// A frame whose backend reports no box drew in size:'s: its press is hit there, through the view
+// the spec gave (the box filled the frame before, contained in 160 x 64), not through that box.
+TEST(AriadneCanvas, NoReportedBoxIsHitInSizesBox) {
+  Widget w = canvas("C", "plan");
+  w.canvas.w = 160;
+  w.canvas.h = 64;
+  w.canvas.fill = 1.0;
+  w.pick = "sel";
+  Doc d(std::move(w));
+  rect(d.app, "plan", "a", 0, 0, 10, 10);
+  put(d.app, "doc.sel", "none");
+  CanvasEvent roomy;
+  roomy.box_w = 624;
+  roomy.box_h = 336;
+  d.be.reports = {roomy};
+  d.frame();
+  d.be.reports = {click(5, 5)}; // box 0: drawn in 160 x 64, the 624 x 336 view centred in it
+  d.frame();
+  EXPECT_EQ(get(d.app, "doc.sel"), "") << "(5, 5) is left of the view there, not on a";
+}
+
 // revision is the primitives' hash: a frame through a link whose value is the same draws the same
 // and keeps it; a new value moves it.
 TEST(AriadneCanvas, TheRevisionMovesOnlyWithWhatIsDrawn) {
@@ -1266,11 +1317,11 @@ TEST(AriadneCanvasTerminal, KittySendsOnlyTheTilesThatChanged) {
   t.width = 60;
   t.be.set_terminal_graphics(kitty()); // 10 x 20 px cells: a row is 16 canvas px
   box(t.app, "plan", "a", 0, 0, 40, 32, "#ff0000");
-  shape(t.app, "plan", "t", {{"kind", "text"}, {"x", "96"}, {"y", "48"}, {"text", "hi"}});
+  shape(t.app, "plan", "t", {{"kind", "text"}, {"x", "0"}, {"y", "0"}, {"text", "hi"}});
   const std::string screen = t.draw();
-  EXPECT_EQ(count(screen, kPlaceholder), 5 * 2) << "a's cells alone\n" << screen;
+  EXPECT_EQ(count(screen, kPlaceholder), 5 * 2 - 2) << "a's cells but the text's two\n" << screen;
   int x = 0, y = 0;
-  EXPECT_TRUE(cell_of(screen, "hi", x, y)) << "the text, over no picture";
+  EXPECT_TRUE(cell_of(screen, "hi", x, y)) << "the text, over the picture";
   const std::string first = t.be.take_graphics();
   EXPECT_EQ(count(first, "a=T"), 3) << "40 columns: tiles of 16, 16 and 8";
   t.draw();
@@ -1354,6 +1405,203 @@ TEST(AriadneCanvasTerminal, ARightPressOpensItsMenuOverTheShape) {
     t.rt.drain();
   EXPECT_EQ(get(t.app, "doc.removed").substr(0, 9), "canvas:a:");
   EXPECT_DOUBLE_EQ(std::stod(get(t.app, "doc.removed").substr(9)), 12.0) << "column 1's middle";
+}
+
+// The leaf's box takes the label above the canvas and the width its container gives it: a press on
+// the label, or right of the drawn cells, is not on the canvas, and the pointer there is not over
+// it, even with a hidden shape at that point.
+TEST(AriadneCanvasTerminal, OnlyItsCellsAreTheCanvas) {
+  REQUIRE_FTXUI();
+  Widget w = board(80, 64);
+  w.canvas.view = CanvasView{0, 0, 80, 64};
+  w.canvas.view_given = true;
+  w.pick = "sel";
+  w.canvas.pointer = "over";
+  w.on_click = R"((state-set "clicks" (str-concat (state-get "clicks") "x")))";
+  Tty t(std::move(w));
+  box(t.app, "plan", "a", 0, 0, 40, 32, "#ff0000");
+  box(t.app, "plan", "hidden", 100, 0, 40, 32, "#00ff00"); // past the view: not drawn
+  put(t.app, "doc.sel", "a");
+  int x = 0, y = 0, lx = 0, ly = 0;
+  const std::string screen = t.draw();
+  ASSERT_TRUE(cell_of(screen, kHalf, x, y));
+  ASSERT_TRUE(cell_of(screen, "Plan", lx, ly));
+  t.click(lx, ly); // the label
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.sel"), "a") << "a press on the label picks nothing";
+  t.click(x + 13, y); // right of the 10 columns, where the hidden shape would be
+  t.mouse(Mouse::Move, x + 13, y, 0);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.sel"), "a") << "nor right of its cells";
+  EXPECT_EQ(get(t.app, "doc.over"), "") << "nor is the pointer over it there";
+  for (int i = 0; i < 20; ++i)
+    t.rt.drain();
+  EXPECT_EQ(get(t.app, "doc.clicks"), "");
+  t.click(x + 1, y);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.sel"), "a");
+  EXPECT_EQ(get(t.app, "doc.sel.x"), "12") << "its cells still are";
+}
+
+// A text whose line is shorter than a row is drawn on the row its middle falls in, and a press on
+// that cell hits its line (the line's middle), not the row's: here 10 px lines at 10 and 22 px,
+// whose rows' middles (24 and 40) are outside both.
+TEST(AriadneCanvasTerminal, AShortLineIsHitWhereItIsDrawn) {
+  REQUIRE_FTXUI();
+  Widget w = board(80, 64);
+  w.pick = "sel";
+  Tty t(std::move(w));
+  shape(t.app, "plan", "t",
+        {{"kind", "text"},
+         {"x", "0"},
+         {"y", "10"},
+         {"size", "10"},
+         {"wrap", "16"},
+         {"runs.0", "aa "},
+         {"runs.1.text", "bb"},
+         {"runs.1.href", "https://example.org/bb"}});
+  const std::string screen = t.draw();
+  int x = 0, y = 0;
+  ASSERT_TRUE(cell_of(screen, "aa", x, y)) << screen;
+  t.click(x, y);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.sel"), "t") << "the first line";
+  EXPECT_EQ(get(t.app, "doc.sel.href"), "");
+  ASSERT_TRUE(cell_of(screen, "bb", x, y)) << screen;
+  t.click(x, y);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.sel"), "t") << "the second line, bumped to the next row";
+  EXPECT_EQ(get(t.app, "doc.sel.href"), "https://example.org/bb");
+}
+
+// A text in the default colour over no picture takes the colour of what it is in (a filled group's
+// black, as its label does); over a light shape, black; code is white on its own dark grey.
+TEST(AriadneCanvasTerminal, DefaultTextTakesTheColourAround) {
+  REQUIRE_FTXUI();
+  cvc::app app;
+  TvisionBackend be;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  Widget g = group({board(80, 64)});
+  g.background.color.set = true; // white
+  rt.set_root(group({window("W", {g})}));
+  box(app, "plan", "light", 0, 32, 80, 32, "#ffffff");
+  shape(app, "plan", "a", {{"kind", "text"}, {"x", "0"}, {"y", "0"}, {"text", "on"}});
+  shape(app, "plan", "b",
+        {{"kind", "text"},
+         {"x", "0"},
+         {"y", "32"},
+         {"runs.0.text", "co"},
+         {"runs.0.style", "code"},
+         {"runs.1", "pl"}});
+  be.render_to_string(rt, 40, 12);
+  be.render_window("W", 30, 8);
+  be.render_to_string(rt, 40, 12);
+  const TermRows rows = be.render_window("W", 30, 8);
+  ASSERT_GE(rows.size(), 4u);
+  ASSERT_EQ(row_text(rows, 0).substr(0, 4), "Plan");
+  const std::string black = rows[0][0].fg; // the label, in the group's black
+  ASSERT_FALSE(black.empty());
+  ASSERT_EQ(row_text(rows, 1).substr(0, 2), "on");
+  EXPECT_EQ(rows[1][0].fg, black) << "the group's colour, not the terminal's";
+  ASSERT_EQ(row_text(rows, 3).substr(0, 4), "copl");
+  EXPECT_EQ(rows[3][2].fg, black) << "black over the white shape";
+  EXPECT_FALSE(rows[3][0].fg.empty());
+  EXPECT_NE(rows[3][0].fg, black) << "code: white on its grey, not black";
+}
+
+// A huge size: is cut to 1024 cells a side and drawn: a width whose view makes it 10,000,000 px
+// tall, its view stretched over the box (fit: fill) so its corner shows on the screen.
+TEST(AriadneCanvasTerminal, AHugeSizeIsCut) {
+  REQUIRE_FTXUI();
+  Widget w = board(1000, 0);
+  w.canvas.view = CanvasView{0, 0, 1, 10000};
+  w.canvas.view_given = true;
+  w.canvas.fit = CanvasFit::Fill;
+  Tty t(std::move(w));
+  box(t.app, "plan", "a", 0, 0, 1, 10000, "#ff0000");
+  const std::string screen = t.draw();
+  int x = 0, y = 0;
+  EXPECT_TRUE(cell_of(screen, kHalf, x, y)) << "drawn";
+  EXPECT_EQ(t.be.canvas_rasters(), 1u);
+}
+
+// fill: across, the share of a grid's columns the layout gives it, the same every frame: it asks
+// the layout for size:'s width, not the width it filled the frame before.
+TEST(AriadneCanvasTerminal, FillInColumnsTakesItsShare) {
+  REQUIRE_FTXUI();
+  Widget c = canvas("", "plan");
+  c.canvas.w = 80; // 10 columns
+  c.canvas.h = 32;
+  c.canvas.fill = 1.0;
+  Widget cols = group({c, text("listitem")});
+  cols.layout.kind = LayoutKind::Horizontal;
+  cols.layout.col_widths = {Track{Unit::Percent, 50}, Track{Unit::Percent, 50}};
+  Widget win = window("W", {cols});
+  win.closable = false;
+  win.has_pos = true;
+  win.size.w = Extent{Unit::Px, 640}; // 78 columns inside
+  win.size.h = Extent{Unit::Px, 160};
+  Tty t(group({win}));
+  t.width = 90;
+  t.height = 20;
+  box(t.app, "plan", "all", 0, 0, 10000, 10000, "#ff0000");
+  const auto widest = [&] {
+    int n = 0;
+    for (const std::string &l : lines_of(t.draw()))
+      n = std::max(n, count(l, kHalf));
+    return n;
+  };
+  for (int i = 0; i < 3; ++i)
+    widest();
+  const int settled = widest();
+  for (int i = 0; i < 6; ++i)
+    widest();
+  EXPECT_EQ(widest(), settled) << "the same share every frame";
+  EXPECT_GT(settled, 10) << "more than size:";
+  EXPECT_LT(settled, 60) << "not the whole window, the text's column squeezed";
+  int x = 0, y = 0;
+  EXPECT_TRUE(cell_of(t.draw(), "listitem", x, y));
+}
+
+// fill: in a row sized by its content, cut at the window's edge, then given the room again: the
+// width it asks for is size:'s cut at the edge, so it does not stay at the cut width.
+TEST(AriadneCanvasTerminal, FillCutAtTheEdgeGrowsBack) {
+  REQUIRE_FTXUI();
+  Widget c = canvas("", "plan");
+  c.canvas.w = 160; // 20 columns
+  c.canvas.h = 32;
+  c.canvas.fill = 1.0;
+  Widget wide = text(std::string(70, 'x'));
+  wide.visible_when = R"((= (state-get "wide") "1"))";
+  Widget narrow = text(std::string(40, 'x'));
+  narrow.visible_when = R"((!= (state-get "wide") "1"))";
+  Widget row = group({wide, narrow, c});
+  row.layout.kind = LayoutKind::Horizontal;
+  Widget win = window("W", {row});
+  win.closable = false;
+  win.has_pos = true;
+  win.size.w = Extent{Unit::Px, 640}; // 78 columns inside
+  win.size.h = Extent{Unit::Px, 160};
+  Tty t(group({win}));
+  t.width = 90;
+  t.height = 20;
+  box(t.app, "plan", "all", 0, 0, 10000, 10000, "#ff0000");
+  const auto widest = [&] {
+    int n = 0;
+    for (const std::string &l : lines_of(t.draw()))
+      n = std::max(n, count(l, kHalf));
+    return n;
+  };
+  put(t.app, "doc.wide", "1");
+  for (int i = 0; i < 4; ++i)
+    widest();
+  const int cut = widest();
+  EXPECT_LT(cut, 20) << "cut at the window's edge\n" << t.draw();
+  put(t.app, "doc.wide", "0");
+  for (int i = 0; i < 4; ++i)
+    widest();
+  EXPECT_EQ(widest(), 20) << "size:'s width again, with the room";
 }
 
 // fill: the room of a window with a height of its own (the share of it), measured on the frame

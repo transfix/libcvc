@@ -309,14 +309,18 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   float bh = o.h > 0.0f ? o.h : 240.0f;
   if (o.w > 0.0f && o.h <= 0.0f)
     bh = have_view ? static_cast<float>(bw * view.h / view.w) : 240.0f;
+  // The box it was drawn in last: fill's room, where the backend found it. The backend still gets
+  // size:'s box, so a window that loses its room gives the canvas its size back; the last box is
+  // the default view (one unit a px) and the map until the backend reports another.
+  float vw = bw, vh = bh;
   if (o.fill > 0.0 && c.box_w > 0.0f && c.box_h > 0.0f) {
-    bw = c.box_w;
-    bh = c.box_h;
+    vw = c.box_w;
+    vh = c.box_h;
   }
   if (!have_view)
-    view = CanvasView{0.0, 0.0, bw, bh};
+    view = CanvasView{0.0, 0.0, vw, vh};
   const bool y_up = o.y_up;
-  CanvasAffine map = canvas_view_map(bw, bh, view, o.fit, y_up);
+  CanvasAffine map = canvas_view_map(vw, vh, view, o.fit, y_up);
 
   // The geometry: read again only where the list was written (section 4.1), built again for a
   // scale more than 2 from the one it was flattened at (section 4.3).
@@ -411,13 +415,14 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   const CanvasEvent e = ctx.backend.canvas(w.label.c_str(), spec);
   if (!e.warning.empty())
     ctx.warn_once("ari: canvas '" + w.label + "': " + e.warning);
-  if (e.box_w > 0.0f && e.box_h > 0.0f && (e.box_w != bw || e.box_h != bh)) {
-    // Hit where the backend drew: the spec's view in the box it laid out (map_for), whether the
-    // document gave the view or it is the box's own px. fill takes that box on the next frame.
-    c.box_w = e.box_w;
-    c.box_h = e.box_h;
-    map = spec.map_for(e.box_w, e.box_h);
-  }
+  // Hit where the backend drew: the spec's view in the box it laid out (map_for), whether the
+  // document gave the view or it is the box's own px. fill's default view follows that box on the
+  // next frame.
+  c.box_w = e.box_w > 0.0f && e.box_h > 0.0f ? e.box_w : 0.0f;
+  c.box_h = c.box_w > 0.0f ? e.box_h : 0.0f;
+  const float mw = c.box_w > 0.0f ? c.box_w : bw, mh = c.box_w > 0.0f ? c.box_h : bh; // 0: size:'s
+  if (mw != vw || mh != vh)
+    map = spec.map_for(mw, mh);
   CanvasEmitted out;
   if (ctx.disabled) {
     c.pressing = false;
