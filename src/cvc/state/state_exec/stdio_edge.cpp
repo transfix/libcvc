@@ -823,8 +823,10 @@ struct stdio_loop {
 
   bool once() {
     bool moved = false;
-    // A program closed its stdin: nothing more is read, so the reader stops (a pipe's writer then
-    // gets EPIPE, as after a plain program's close(0), and a terminal's lines stay the shell's).
+    // A program closed its stdin: nothing more is read, so the reader stops, and a terminal's lines
+    // stay the shell's. The edge doesn't own in_fd, so it stays open: a pipe's writer waits once
+    // the pipe is full and gets EPIPE only when the process exits, as with a program that stops
+    // reading without close(0). A caller that owns fd 0 (cvc exec) can close it after stop_reader.
     if (!in_closed && sched.channel_closed(pump.key(stdio_name::in)) != nullptr) {
       in_closed = true;
       held.clear();

@@ -133,6 +133,8 @@ public:
   /// Stop the reader (a program closed stdin): it reads no more, even when it is blocked in a
   /// read, and what it read and wasn't taken is dropped. Once; shutdown() does it too. A reader
   /// that doesn't return within about a second is left to finish on its own (reader_detached).
+  /// in_fd stays open (the edge doesn't own it): a pipe's writer gets EPIPE only once the owner
+  /// closes it or the process exits.
   void stop_reader();
   /// Whether a stop left the reader running, its wake (the wake pipe, CancelSynchronousIo)
   /// having failed to end its read (tests).
