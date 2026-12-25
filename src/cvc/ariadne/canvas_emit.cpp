@@ -362,7 +362,7 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
     c.text_size = text_size;
     std::copy(text_rgb, text_rgb + 3, c.text_rgb);
     c.y_up = y_up;
-    ++c.revision;
+    c.revision = canvas_geometry_hash(c.geo.prims); // moves only when what is drawn changed
     c.built = true;
   }
 
@@ -409,11 +409,14 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   }
 
   const CanvasEvent e = ctx.backend.canvas(w.label.c_str(), spec);
+  if (!e.warning.empty())
+    ctx.warn_once("ari: canvas '" + w.label + "': " + e.warning);
   if (e.box_w > 0.0f && e.box_h > 0.0f && (e.box_w != bw || e.box_h != bh)) {
+    // Hit where the backend drew: the spec's view in the box it laid out (map_for), whether the
+    // document gave the view or it is the box's own px. fill takes that box on the next frame.
     c.box_w = e.box_w;
     c.box_h = e.box_h;
-    map = canvas_view_map(e.box_w, e.box_h, have_view ? view : CanvasView{0, 0, e.box_w, e.box_h},
-                          o.fit, y_up);
+    map = spec.map_for(e.box_w, e.box_h);
   }
   CanvasEmitted out;
   if (ctx.disabled) {

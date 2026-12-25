@@ -40,7 +40,7 @@ struct CanvasCache {
   bool built = false;
   bool live = false;          // a shape followed a link: those shapes are read every frame
   std::uint64_t gen = 0;      // <bind>'s write generation when it was last read
-  std::uint64_t revision = 0; // moves when the geometry changed
+  std::uint64_t revision = 0; // canvas_geometry_hash of what was built
   std::uint64_t used = 0;     // the frame that last drew it (sweep_canvas_caches)
   struct Kept {
     CanvasShape shape;
