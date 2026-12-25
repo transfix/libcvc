@@ -4285,6 +4285,10 @@ struct Runtime::Impl {
   std::string app_of(const std::string &scope) const;
   // What a program at `scope` holds: its mount's tokens (null: the document's own scope).
   std::shared_ptr<const std::set<std::string>> held_at(const std::string &scope) const;
+  // Whether `scope` is inside a load no mount was registered for: deeper in "includes" than the
+  // mount app_of finds (an instance of a repeated load:, which plan_windows_menu does not list).
+  // held_at can't say what it holds, so the proc-* verbs fail closed there (ARIADNE_STDIO.md 5.10).
+  bool unregistered_load(const std::string &scope) const;
   // Whether grant token `name` holds at `scope` (the read lane's has?).
   bool grant_holds(const std::string &scope, const std::string &name) const {
     const std::string sub = app_of(scope);
@@ -11797,6 +11801,11 @@ std::string Runtime::Impl::app_of(const std::string &scope) const {
   return best;
 }
 
+bool Runtime::Impl::unregistered_load(const std::string &scope) const {
+  const std::string sub = app_of(scope);
+  return mount_depth(scope, prefix) != (sub.empty() ? 0 : mount_depth(sub, prefix));
+}
+
 std::shared_ptr<const std::set<std::string>>
 Runtime::Impl::held_at(const std::string &scope) const {
   const std::string sub = app_of(scope);
@@ -15990,8 +15999,10 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     // document's own programs only (`held` is null for them: no mount's), and only a local one's,
     // its own scope's principal checked too, so a sandboxed scope never has it (SH17's calls from
     // a sandbox child run in such a context). A mount gets it from its parent's proc.run grant (a
-    // later part of IO-9a).
-    if (!ac.held && scope_principal(app, prefix).local() && scope_principal(app, ac.scope).local())
+    // later part of IO-9a). A load whose mount was never registered (a repeated load:'s instance)
+    // has a null `held` too, but is no outermost document's: it gets none (unregistered_load).
+    if (!ac.held && scope_principal(app, prefix).local() &&
+        scope_principal(app, ac.scope).local() && !unregistered_load(ac.scope))
       bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
@@ -15999,7 +16010,7 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     std::function<bool(const std::string &)> has = program_has(group, ac.held);
     // The document's names include proc-run when the host allows programs (load_names probes the
     // outermost document's env); a mount's programs have none of it, nor proc.any.
-    if (ac.held)
+    if (ac.held || unregistered_load(ac.scope))
       return std::function<bool(const std::string &)>(
           [has](const std::string &n) { return !is_proc_verb(n) && n != kProcAnyToken && has(n); });
     return has;
