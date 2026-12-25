@@ -62,6 +62,13 @@ std::string windows_command_line(const std::string &program, const std::vector<s
 // them is a '"'. Checked against Windows' own on Windows (ariadne_proc_test, fuzz_win_cmdline).
 std::vector<std::string> split_windows_command_line(std::string_view line);
 
+// A command line split as the Microsoft C runtime (UCRT) splits it for main() or wmain(), which
+// differs from CommandLineToArgvW in two places: argv[0] is quoted and unquoted by each '"' and
+// runs to a space or tab outside quotes ("C:\dir"\ari.exe is one argument), and inside quotes
+// '""' is a literal '"' and quoting goes on (cmd's "say ""hi""" is 'say "hi"'). Backslashes as
+// above. Used to read a host's own command line wide, split as its narrow argv was.
+std::vector<std::string> split_crt_command_line(std::string_view line);
+
 // Whether Windows would hand `path` to cmd.exe, which parses the arguments again (CVE-2024-24576's
 // class): a .bat or .cmd file, in any case, with any trailing dots and spaces (which Windows drops
 // from a name) ignored. A plain name test, on every platform; run() and a policy refuse such a file

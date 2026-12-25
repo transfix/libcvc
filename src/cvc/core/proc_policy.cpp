@@ -786,12 +786,50 @@ bool is_under(const fs::path &p, const fs::path &base) {
   const auto first = within.begin();
   return first == within.end() || *first != "..";
 }
+
+#if defined(_WIN32)
+// `p` for a lookup past MAX_PATH: with '\\?\' first. Without it Windows reads a longer path as
+// one not there (the host has no longPathAware manifest), while the program opens its own shorter
+// text through the same links. Safe for the walk's paths: canonical() forms, then components that
+// are not '.' or '..', don't end in a space or a dot and hold no ':', which '\\?\' would keep
+// as they are where Windows would rewrite them.
+fs::path long_form(const fs::path &p) {
+  const std::wstring &w = p.native();
+  if (!p.is_absolute() || w.rfind(L"\\\\?\\", 0) == 0)
+    return p;
+  if (w.rfind(L"\\\\", 0) == 0)
+    return fs::path(L"\\\\?\\UNC\\" + w.substr(2));
+  return fs::path(L"\\\\?\\" + w);
+}
+
+// Whether a component names a DOS device (CON, PRN, AUX, NUL, COM0-9, LPT0-9, COM or LPT and a
+// superscript 1, 2 or 3, CONIN$, CONOUT$), with any extension and trailing spaces: opened as the
+// program's relative text, "COM3" is the serial port, not a file under the folder, while the walk
+// looks up a file.
+bool dos_device(std::wstring_view name) {
+  std::wstring stem(name.substr(0, name.find(L'.')));
+  while (!stem.empty() && stem.back() == L' ')
+    stem.pop_back();
+  for (wchar_t &c : stem)
+    if (c >= L'a' && c <= L'z')
+      c = static_cast<wchar_t>(c - L'a' + L'A');
+  if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL" || stem == L"CONIN$" ||
+      stem == L"CONOUT$")
+    return true;
+  if (stem.size() != 4 || (stem.compare(0, 3, L"COM") != 0 && stem.compare(0, 3, L"LPT") != 0))
+    return false;
+  const wchar_t d = stem[3];
+  return (d >= L'0' && d <= L'9') || d == L'\u00b9' || d == L'\u00b2' || d == L'\u00b3';
+}
+#else
+const fs::path &long_form(const fs::path &p) { return p; }
+#endif
 } // namespace
 
 std::string check_path_under(const fs::path &root, std::string_view rel) {
   const std::string quoted = "'" + std::string(rel) + "'";
   std::error_code ec;
-  const fs::path base = fs::canonical(root, ec);
+  const fs::path base = fs::canonical(long_form(root), ec);
   if (ec)
     return path_utf8(root) + ": " + ec.message();
   // UTF-8 on every platform: POSIX would look other bytes up as a name as they are.
@@ -816,6 +854,8 @@ std::string check_path_under(const fs::path &root, std::string_view rel) {
     // junction j leads), while a join reads "j:" as a drive and the walk below would look on it.
     if (part.native().find(L':') != std::wstring::npos)
       return quoted + " holds ':' (a drive or a stream)";
+    if (dos_device(part.native()))
+      return quoted + " names a device ('" + path_utf8(part) + "')";
 #endif
     if (part.has_root_name() || part.has_root_directory())
       return quoted + " is not a relative path";
@@ -837,13 +877,13 @@ std::string check_path_under(const fs::path &root, std::string_view rel) {
       continue;
     fs::path next = at / part;
     if (there) {
-      const fs::file_status st = fs::symlink_status(next, ec); // not there: ec may be set too
+      const fs::file_status st = fs::symlink_status(long_form(next), ec); // not there: ec too
       if (st.type() == fs::file_type::not_found) {
         there = false;
       } else if (ec) {
         return quoted + ": " + ec.message();
       } else {
-        next = fs::canonical(next, ec);
+        next = fs::canonical(long_form(next), ec);
         bool link = fs::is_symlink(st);
 #if defined(_MSC_VER)
         link = link || st.type() == fs::file_type::junction;
