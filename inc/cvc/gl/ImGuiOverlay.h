@@ -9,6 +9,7 @@ struct ImGuiContext; // Dear ImGui (global namespace) — forward-declared so th
                      // header stays imgui-free for consumers that don't draw UI.
 struct ImGuiIO;
 struct ImFont;
+struct ImGuiStyle;
 
 namespace cvc {
 class app;
@@ -199,6 +200,15 @@ public:
   // copy — and never animate it.
   void setUiScale(float scale);
   float uiScale() const;
+
+  // The unscaled style the UI is drawn in (docs/roadmap/ARIADNE_THEMES.md 5.2, a look's colours
+  // and metrics): it replaces the one the overlay captured, and the next frame derives the scaled
+  // style from it, at the UI size times the pixel ratio, as it does at a scale change. The live
+  // style is never scaled again in place, so applying a style five times gives the sizes of
+  // applying it once; touch mode's hit slop is kept. hostStyle() is the overlay's own, unscaled
+  // (ImGui's dark colours and its sizes, the UI font's size): what a look is built on.
+  void setBaseStyle(const ImGuiStyle &style);
+  const ImGuiStyle *hostStyle() const; // nullptr without ImGui
 
   // Device pixels per logical pixel. The browser build sizes its canvas in
   // device pixels (VTK: CSS size x window.devicePixelRatio, about 3 on a phone),

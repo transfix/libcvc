@@ -216,6 +216,8 @@ private:
   bool qualityHeld_ = true; // quality.adaptive was 0 (or nothing has run yet)
   cvc::state_key qualityAdaptive_, qualityFps_; // the keys it reads each frame, kept resolved
   void tickQuality(double frame_s);
+  // The system's dark or light, told to the runtime each frame it is known (ARIADNE_THEMES.md 5.2).
+  void pollSystemAppearance();
 };
 
 } // namespace ariadne

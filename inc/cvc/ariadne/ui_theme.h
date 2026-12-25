@@ -342,6 +342,7 @@ struct UiLook {
   UiMetrics metrics;
   UiFonts fonts;
   float scale = 1.0f;
+  bool scale_chosen = false; // a `scale` leaf gave it (Q1); else the host's own size stands
   std::array<TermColor, kUiRoleCount> ansi{}; // each role at 16 colours (section 3.8)
   UiTerminalColors terminal;
   UiColor ink, paper; // section 3.9 (paper transparent when the theme gives none)

@@ -14011,6 +14011,7 @@ void Runtime::Impl::update_appearance() {
                       : theme.first_variant() == UiVariant::dark ? UiMode::dark
                                                                  : UiMode::light;
   UiLook look = resolve_ui_look(theme, mode, host ? UiOverrides{} : c.overrides, facts);
+  look.scale_chosen = c.scale.has_value(); // TH3: only a chosen size moves the host's
   for (const std::string &w : look.warnings)
     warn_once("ari: appearance: " + w);
   if (!a.look || *a.look != look) { // once a change, never once a frame

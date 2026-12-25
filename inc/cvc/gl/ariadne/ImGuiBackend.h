@@ -311,6 +311,23 @@ public:
   // rt.set_backend(this). `rt` must outlive the overlay's callback.
   void install(cvc::ariadne::Runtime &rt, ImGuiOverlay &overlay);
 
+  // docs/roadmap/ARIADNE_THEMES.md 5.2 the look: its style (ui_theme_imgui.h) handed to the
+  // overlay install() wired (setBaseStyle), or, with none, written into the current context's
+  // style at its scale; the UI's size when a `scale` leaf chose one (the host's own size again
+  // when the leaf goes); and the tray's tones, the backdrops and the chart's slots from its
+  // roles. `default` keeps today's fixed colours for the roles nothing changed.
+  void apply_ui_look(const cvc::ariadne::UiLook &look) override;
+  cvc::ariadne::UiLookSupport ui_look_support() const override;
+  // The host tells the system's dark or light (Runtime::set_system_appearance): SDL3's in a
+  // window, the page's prefers-color-scheme in a browser (AriRuntime). Mirrored as
+  // ariadne.appearance.honours.system_mode.
+  void set_tells_system_mode(bool on) { m_tellsSystemMode = on; }
+  // Called with each look after it is applied: the page's variables in a browser (AriRuntime).
+  using UiLookHandler = std::function<void(const cvc::ariadne::UiLook &)>;
+  void set_ui_look_handler(UiLookHandler handler) { m_lookHandler = std::move(handler); }
+  // The look last applied; nullptr before the first.
+  const cvc::ariadne::UiLook *ui_look() const { return m_look.get(); }
+
   // Make `ctx` the current Dear ImGui context of the module this backend runs in (libcvcGL), for a
   // host that created the context itself rather than through ImGuiOverlay. Where imgui is a static
   // library linked into both the host and libcvcGL (the cvcpkg Windows imgui), each copy keeps its
@@ -604,6 +621,17 @@ private:
   std::vector<TableRowFrame> m_tableRows;
   std::function<bool(bool)> m_setFullscreen; // set_fullscreen_handler
   MenuItemProbe m_menuItemProbe;             // set_menu_item_probe
+  // The look (apply_ui_look): the overlay install() wired, the look, and the overlay's own UI size
+  // while a `scale` leaf holds it (-1 while none does).
+  ImGuiOverlay *m_overlay = nullptr;
+  std::shared_ptr<const cvc::ariadne::UiLook> m_look;
+  float m_hostUiScale = -1.0f;
+  bool m_tellsSystemMode = false;
+  UiLookHandler m_lookHandler;
+  // The context's own style, for a host with no overlay (setImGuiContext): what a look is built
+  // on. Taken at the first look.
+  struct HostStyle;
+  std::shared_ptr<HostStyle> m_hostStyle;
   void probe_menu_item(const char *label);   // the last item, to m_menuItemProbe
   std::function<bool()> m_isFullscreen;
   bool m_inFullscreenView = false; // between begin_ and end_fullscreen_view: an ImGui window open

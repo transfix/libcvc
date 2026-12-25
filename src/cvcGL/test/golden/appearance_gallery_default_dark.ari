@@ -1,0 +1,18 @@
+# appearance_gallery_default_dark.ari — golden: the appearance gallery
+# (components/appearance_gallery.ari) in default's dark variant, ImGui's style from the
+# look's roles (docs/roadmap/ARIADNE_THEMES.md 5.2, TH3), beside ImGui's controls
+# (data/appearance_controls.ari). One golden for each built-in and variant.
+
+meta: { name: "golden appearance gallery, default dark", min_libcvc: 4.0.22 }
+
+import: [cvc://components/appearance_gallery.ari, data/appearance_controls.ari]
+init: |
+  (state-set "gc.field" "typed text")
+  (state-set "gc.series" "0.2,0.6,0.35,0.8,0.5,0.9,0.4,0.7")
+  (state-set "gc.row" "1")
+
+appearance: { theme: default, mode: dark }
+
+windows:
+  - include: appearance_gallery
+  - include: appearance_controls

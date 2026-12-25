@@ -669,10 +669,12 @@ struct ImGuiOverlay::Impl {
   // Where the windows drawn last frame are (x0 y0 x1 y1 each, ImGui's pixels): a press there is
   // the UI's, though ImGui hears of the pointer only in its next frame.
   std::vector<float> uiRegions;
-  ImGuiStyle pristineStyle; // the unscaled style, captured once
+  ImGuiStyle pristineStyle; // the unscaled style: captured once, or a look's (setBaseStyle)
+  ImGuiStyle hostStyle;     // the one captured, which a look is built on
   bool haveStyle = false;
   float appliedScale = -1.0f; // the style's scale (uiScale x pixelRatio); applyScale's guard
   bool appliedTouch = false;
+  bool styleChanged = false; // setBaseStyle: re-derive at the next frame, at the same scale
   float uiScale = 1.0f;    // the UI size, in logical pixels
   float pixelRatio = 1.0f; // device pixels per logical pixel
   float ratioOverride = 0; // setPixelRatio; 0 = the display's
@@ -889,9 +891,10 @@ struct ImGuiOverlay::Impl {
   // FramePadding 128 instead of 8. Always start from the unscaled style.
   void applyScale() {
     const float scale = uiScale * pixelRatio;
-    if (!haveStyle || (scale == appliedScale && touchMode == appliedTouch))
+    if (!haveStyle || (scale == appliedScale && touchMode == appliedTouch && !styleChanged))
       return;
-    if (appliedScale > 0.0f)
+    styleChanged = false;
+    if (appliedScale > 0.0f && scale != appliedScale)
       windowRescale *= scale / appliedScale;
     appliedScale = scale;
     appliedTouch = touchMode;
@@ -1186,6 +1189,7 @@ ImGuiOverlay::ImGuiOverlay(SceneRenderer &viewer) : m_impl(new Impl) {
   // so it must never be applied twice. applyUiScale() always re-derives from
   // this pristine copy rather than scaling the live style again.
   m_impl->pristineStyle = ImGui::GetStyle();
+  m_impl->hostStyle = m_impl->pristineStyle;
   m_impl->haveStyle = true;
 
   // Touch devices get a bigger UI by default — the widget sizes that suit a
@@ -1323,6 +1327,18 @@ void ImGuiOverlay::setUiScale(float scale) {
 }
 float ImGuiOverlay::uiScale() const { return m_impl->uiScale; }
 
+void ImGuiOverlay::setBaseStyle(const ImGuiStyle &style) {
+  if (!m_impl->haveStyle)
+    return;
+  m_impl->pristineStyle = style;
+  // applyScale re-derives the live style from it at the next frame (beginFrame). A new style is no
+  // change of scale: the open windows keep their size, unless the UI size changed too.
+  m_impl->styleChanged = true;
+}
+const ImGuiStyle *ImGuiOverlay::hostStyle() const {
+  return m_impl->haveStyle ? &m_impl->hostStyle : nullptr;
+}
+
 void ImGuiOverlay::setPixelRatio(float ratio) {
   m_impl->ratioOverride = ratio > 0.0f ? ratio : 0.0f;
   m_impl->pixelRatio = ratio > 0.0f ? ratio : detectPixelRatio(m_impl->window);
@@ -1452,6 +1468,8 @@ bool ImGuiOverlay::visible() const { return false; }
 bool ImGuiOverlay::enabled() const { return false; }
 void ImGuiOverlay::setUiScale(float) {}
 float ImGuiOverlay::uiScale() const { return 1.0f; }
+void ImGuiOverlay::setBaseStyle(const ImGuiStyle &) {}
+const ImGuiStyle *ImGuiOverlay::hostStyle() const { return nullptr; }
 void ImGuiOverlay::setPixelRatio(float) {}
 float ImGuiOverlay::pixelRatio() const { return 1.0f; }
 void ImGuiOverlay::setTouchMode(bool) {}

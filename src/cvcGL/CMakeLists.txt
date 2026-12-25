@@ -1597,6 +1597,19 @@ if(NOT EMSCRIPTEN)
   add_test(NAME cvcgl_imgui_colors COMMAND cvcgl_imgui_colors)
 endif()
 
+# A look as ImGui draws it (docs/roadmap/ARIADNE_THEMES.md 5.2, TH3): a row for every ImGuiCol_,
+# `default` as ImGui's own style, the premade themes' text on ImGui's fills, a theme's imgui: table
+# and metrics, the page's variables; then, offscreen, a look's pixels, its sizes at UI size 2 and a
+# scale leaf. The built-in themes are read from the source tree. The offscreen half skips where
+# nothing rasterises unless CVC_REQUIRE_RENDER=1.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_imgui_ui_theme test/cvcgl_imgui_ui_theme.cpp)
+  target_link_libraries(cvcgl_imgui_ui_theme PRIVATE cvcGL)
+  target_compile_definitions(cvcgl_imgui_ui_theme
+                             PRIVATE CVCGL_UI_THEME_ARIADNE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+  add_test(NAME cvcgl_imgui_ui_theme COMMAND cvcgl_imgui_ui_theme)
+endif()
+
 # Click-to-world picking in a viewport: an `input: pick` view's left button picks what it draws,
 # writes where it landed under its `pick:` key and raises `on_pick:`. Offscreen; skips where
 # nothing rasterises unless CVC_REQUIRE_RENDER=1.

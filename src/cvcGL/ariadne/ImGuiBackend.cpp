@@ -14,14 +14,16 @@
 #include <cfloat>
 #include <cmath> // fmod: the arc's turn
 #include <cstring>
+#include <cvc/ariadne/appearance.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/rich_text.h> // §5.20 layout_rich_text
 #include <cvc/core/text.h>         // §5.20 the characters a face lacks
-#include <cvc/gl/Clipboard.h>    // set_clipboard
-#include <cvc/gl/ImGuiBinding.h> // cvc::gl::ui::*
+#include <cvc/gl/Clipboard.h>      // set_clipboard
+#include <cvc/gl/ImGuiBinding.h>   // cvc::gl::ui::*
 #include <cvc/gl/ImGuiOverlay.h>
 #include <cvc/gl/TouchScroll.h> // keepTouchDrag: a widget with on_drag: keeps its drag
 #include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <cvc/gl/ariadne/ui_theme_imgui.h>
 #include <memory>
 #include <mutex> // §10.8 a file dialog's answer, from SDL's thread
 #include <string>
@@ -1439,8 +1441,19 @@ float tray_icon_width(const ariadne::Backend::TrayIcon &t) {
   return w;
 }
 
-// The badge over the icon that starts at x in the bar `win`: just past the glyph, at the top.
-void draw_badge(ImGuiWindow *win, float x, const ariadne::Backend::TrayIcon &t) {
+// A colour that was fixed before themes (docs/roadmap/ARIADNE_THEMES.md 5.2), as the look has it:
+// the role's, unless there is no look or the look is `default` (native) and leaves the role as it
+// was, where today's stands.
+ImU32 look_color(const ariadne::UiLook *look, ariadne::UiRole role, ImU32 today) {
+  if (!look || (look->native && !look->overridden.test(static_cast<std::size_t>(role))))
+    return today;
+  return ui_color_u32(look->role(role));
+}
+
+// The badge over the icon that starts at x in the bar `win`: just past the glyph, at the top. Its
+// tone is the look's info, warning or error, its text the tone's on_ role.
+void draw_badge(ImGuiWindow *win, float x, const ariadne::Backend::TrayIcon &t,
+                const ariadne::UiLook *look) {
   if (t.badge.empty())
     return;
   const ImGuiStyle &st = ImGui::GetStyle();
@@ -1450,14 +1463,18 @@ void draw_badge(ImGuiWindow *win, float x, const ariadne::Backend::TrayIcon &t) 
   const ImRect bar = win->MenuBarRect();
   const ImVec2 p0(glyph_end - ImGui::GetFontSize() * 0.15f, bar.Min.y + 1.0f);
   const ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
+  using R = ariadne::UiRole;
   const ImU32 kTone[] = {IM_COL32(64, 140, 240, 255), IM_COL32(235, 160, 40, 255),
                          IM_COL32(225, 64, 64, 255)};
-  const ImU32 bg = kTone[t.tone < 0 ? 0 : (t.tone > 2 ? 2 : t.tone)];
+  const R kRole[] = {R::info, R::warning, R::error};
+  const R kOn[] = {R::on_info, R::on_warning, R::on_error};
+  const int i = t.tone < 0 ? 0 : (t.tone > 2 ? 2 : t.tone);
+  const ImU32 bg = look_color(look, kRole[i], kTone[i]);
   win->DrawList->AddRectFilled(p0, p1, bg, sz.y * 0.5f);
   const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, t.badge.c_str());
   win->DrawList->AddText(ImGui::GetFont(), fs,
                          ImVec2(p0.x + (sz.x - ts.x) * 0.5f, p0.y + (sz.y - ts.y) * 0.5f),
-                         IM_COL32(255, 255, 255, 255), t.badge.c_str());
+                         look_color(look, kOn[i], IM_COL32(255, 255, 255, 255)), t.badge.c_str());
 }
 } // namespace
 #endif
@@ -1531,7 +1548,7 @@ bool ImGuiBackend::tray_button(const TrayIcon &icon) {
     int W = 0, H = 0;
     draw_tray_picture(win, x, icon, image_texture(icon.picture.c_str(), W, H));
   }
-  draw_badge(win, x, icon);
+  draw_badge(win, x, icon, m_look.get());
   return clicked;
 #else
   (void)icon;
@@ -1558,7 +1575,7 @@ bool ImGuiBackend::begin_tray_menu(const TrayIcon &icon) {
     int W = 0, H = 0;
     draw_tray_picture(win, x, icon, image_texture(icon.picture.c_str(), W, H));
   }
-  draw_badge(win, x, icon);
+  draw_badge(win, x, icon, m_look.get());
   return open;
 #else
   (void)icon;
@@ -1625,7 +1642,9 @@ void ImGuiBackend::next_window_modal() {
   const ImGuiViewport *vp = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(vp->Pos, ImGuiCond_Always);
   ImGui::SetNextWindowSize(vp->Size, ImGuiCond_Always);
-  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.35f));
+  // The shade is the look's scrim (5.2); `default`'s is today's.
+  ImGui::PushStyleColor(ImGuiCol_WindowBg,
+                        look_color(m_look.get(), ariadne::UiRole::scrim, IM_COL32(0, 0, 0, 89)));
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
   ImGui::Begin(kModalShade, nullptr,
@@ -4947,7 +4966,17 @@ cvc::ariadne::FullscreenView ImGuiBackend::begin_fullscreen_view() {
   ImGui::SetNextWindowFocus(); // over everything, and the keys are its
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-  ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 255));
+  // A picture shown alone, over the look's scrim made opaque on its background (5.2); `default`'s
+  // is today's black.
+  ImU32 backdrop = IM_COL32(0, 0, 0, 255);
+  if (const ariadne::UiLook *look = m_look.get();
+      look &&
+      (!look->native || look->overridden.test(static_cast<std::size_t>(ariadne::UiRole::scrim)))) {
+    ariadne::UiColor bg = look->role(ariadne::UiRole::background);
+    bg.a = 255;
+    backdrop = ui_color_u32(ariadne::ui_over(look->role(ariadne::UiRole::scrim), bg));
+  }
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, backdrop);
   ImGui::Begin("##ari_fullscreen", nullptr,
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse);
@@ -5352,6 +5381,59 @@ ariadne::CustomEdit ImGuiBackend::custom_widget(const char *type, const std::str
 void ImGuiBackend::install(cvc::ariadne::Runtime &rt, ImGuiOverlay &overlay) {
   cvc::ariadne::Runtime *r = &rt;
   overlay.setDrawCallback([r] { r->render(); });
+  m_overlay = &overlay;
+}
+
+#ifdef CVC_ENABLE_IMGUI
+struct ImGuiBackend::HostStyle {
+  ImGuiStyle style;
+};
+#else
+struct ImGuiBackend::HostStyle {};
+#endif
+
+// docs/roadmap/ARIADNE_THEMES.md 5.2. The runtime calls it once a change, before the frame.
+void ImGuiBackend::apply_ui_look(const cvc::ariadne::UiLook &look) {
+  m_look = std::make_shared<const cvc::ariadne::UiLook>(look);
+#ifdef CVC_ENABLE_IMGUI
+  if (m_overlay) {
+    // The overlay's own style, built on the one it captured: its next frame derives the live
+    // style from it, colours and scaled sizes together. Nothing here touches the current context,
+    // which may be another app's overlay's.
+    if (const ImGuiStyle *host = m_overlay->hostStyle())
+      m_overlay->setBaseStyle(imgui_style_for_look(look, *host));
+  } else if (ImGui::GetCurrentContext() != nullptr) {
+    // No overlay (setImGuiContext): the context's style as the host left it, taken at the first
+    // look. The host's scale is its own business: the style is the look's at that size.
+    if (!m_hostStyle)
+      m_hostStyle = std::make_shared<HostStyle>(HostStyle{ImGui::GetStyle()});
+    ImGui::GetStyle() = imgui_style_for_look(look, m_hostStyle->style);
+  }
+#endif
+  // The UI's size (Q1): a `scale` leaf sets it; when the leaf goes, the host's own size again.
+  if (m_overlay) {
+    if (look.scale_chosen) {
+      if (m_hostUiScale < 0.0f)
+        m_hostUiScale = m_overlay->uiScale();
+      if (m_overlay->uiScale() != look.scale)
+        m_overlay->setUiScale(look.scale);
+    } else if (m_hostUiScale >= 0.0f) {
+      m_overlay->setUiScale(m_hostUiScale);
+      m_hostUiScale = -1.0f;
+    }
+  }
+  if (m_lookHandler)
+    m_lookHandler(look);
+}
+
+cvc::ariadne::UiLookSupport ImGuiBackend::ui_look_support() const {
+  cvc::ariadne::UiLookSupport s;
+#ifdef CVC_ENABLE_IMGUI
+  s.colors = cvc::ariadne::UiLookSupport::Colors::all;
+  s.metrics = cvc::ariadne::UiLookSupport::Metrics::all;
+#endif
+  s.system_mode = m_tellsSystemMode;
+  return s;
 }
 
 void ImGuiBackend::setImGuiContext(ImGuiContext *ctx) {

@@ -475,9 +475,9 @@ Under `<prefix>.ariadne.appearance`, written by the runtime only when something 
 
 | Host | How it tells | When it changes |
 |---|---|---|
-| `arigl`, `ariglx` (an SDL3 window) | `SDL_GetSystemTheme()` | `SDL_EVENT_SYSTEM_THEME_CHANGED` |
-| `arigl` over a VTK window | the same call where SDL's video is initialised; TH3 checks each platform, and where it is not the host reports `""` | the same event |
-| `arigl-web`, `ari.html` | `matchMedia('(prefers-color-scheme: dark)')` | its `change` event |
+| `arigl`, `ariglx` (an SDL3 window) | `SDL_GetSystemTheme()`, read each frame (`AriRuntime::frame`) | SDL keeps it current (`SDL_EVENT_SYSTEM_THEME_CHANGED`) |
+| `arigl` over a VTK window | the same call where SDL's video is initialised; where it is not, or SDL cannot tell, the host tells nothing and the runtime keeps `""` | the same |
+| `arigl-web`, `ari.html` | `matchMedia('(prefers-color-scheme: dark)')`, made once and its `matches` read each frame | `matches` follows the system |
 | `ari` (FTXUI, tvision) | the terminal's background colour by the OSC 11 query, dark under 0.5 L; with no answer within 100 ms, `COLORFGBG`; else `""` | at start only |
 
 A host hands the answer to the Runtime (`AppRuntime::set_system_appearance`), which mirrors it and,
@@ -514,9 +514,11 @@ sizes. The table covers every `ImGuiCol_` below `ImGuiCol_COUNT`, and a test fai
 update adds one the table lacks.
 
 - **Scaling.** The look's style becomes the overlay's pristine copy: a new
-  `ImGuiOverlay::setBaseStyle(const ImGuiStyle &)` replaces `pristineStyle` and resets
-  `appliedScale`, so `applyScale` derives the scaled style from it at the next frame. The live style
-  is never scaled again in place (2), and touch mode's `TouchExtraPadding` is kept.
+  `ImGuiOverlay::setBaseStyle(const ImGuiStyle &)` replaces `pristineStyle` and marks it changed,
+  so `applyScale` derives the scaled style from it at the next frame; the open windows are
+  rescaled only when the UI's size changed too. The live style is never scaled again in place (2),
+  and touch mode's `TouchExtraPadding` is kept. The colours are written into the live style at
+  once, as they are never scaled.
 - **The UI's size.** A `scale` leaf (Q1) sets the overlay's size through `setUiScale`; with no leaf,
   the host's own size stands, touch mode's included. cvcGL's `ui.scale` key follows it as it
   follows any call.
@@ -902,7 +904,7 @@ TH5; TH9 needs TH5. Every phase runs its tests in two `cvc::app`s with different
 orders, on threads) where it adds state of its own. The spec's and schema's entries move in with
 the code that reads them, as canvas 8 explains. The phases follow the settled answers (section 12,
 and 15.3 for Q14 to Q18) and offer no choice among them. Joe started TH1 ("Yes, start TH1") and
-TH2 ("start TH2") on 2026-12-21.
+TH2 ("start TH2") on 2026-12-21, and TH3 ("start TH3") on 2026-12-25.
 
 **TH1, the theme model** (GL-free; no UI). `inc/cvc/ariadne/ui_theme.h`,
 `src/cvc/ariadne/ui_theme.cpp`: `read_ui_theme`, which reads a theme document within its caps
@@ -972,8 +974,11 @@ in `arigl-web` the page's variables, `color-scheme` and `matchMedia`. Tests:
 existing `cvcgl_ari_golden` passes unchanged; pixels sampled in a button, a field and a window's
 body match their roles under `slate`; applying a look five times at 2× scale gives the sizes of
 applying it once; touch mode keeps `TouchExtraPadding`; every `ImGuiCol_` has a row. The golden
-`src/cvcGL/test/golden/appearance_gallery.ari`, which mounts the gallery component (TH2), with a
-picture for each built-in and variant. In the
+`src/cvcGL/test/golden/appearance_gallery_<theme>_<variant>.ari`, each of which mounts the gallery
+component (TH2) beside a window of ImGui's controls (`golden/data/appearance_controls.ari`: tabs,
+a button, boxes, sliders, a disabled one, a field, a choice, options, progress, a graph and a
+table with a selected row), a picture for each built-in and variant; text on each fill reads at
+4.5:1, and at 7:1 under `high_contrast` (section 9). In the
 `arigl-web` lane, `src/arigl/web/test/arigl_web_appearance.mjs` (headless Chrome): the page's
 variables follow the look, and an emulated `prefers-color-scheme` (CDP's
 `Emulation.setEmulatedMedia`) switches the variant under `mode: system`; the new paths join the
@@ -1151,23 +1156,25 @@ From `meta:`, the theme takes `name` (the id when it has none), `description`, `
 
 ## Appendix B. Roles onto each backend
 
-ImGui's names are imgui 1.92's, without the `ImGuiCol_` prefix; TH3's table covers every entry
-below `ImGuiCol_COUNT`. FTXUI's column is `terminal: theme` (5.4); under `own` only the last rows
-are coloured, from `ansi`. tvision's column names groups of its application palette.
+ImGui's names are imgui 1.92's, without the `ImGuiCol_` prefix; TH3's table
+([`ui_theme_imgui.cpp`](../../src/cvcGL/ariadne/ui_theme_imgui.cpp)) covers every entry below
+`ImGuiCol_COUNT`, 1.92.9's `CheckboxSelectedBg`, `TreeLines`, `DragDropTargetBg` and
+`UnsavedMarker` among them. FTXUI's column is `terminal: theme` (5.4); under `own` only the last
+rows are coloured, from `ansi`. tvision's column names groups of its application palette.
 
 | Role | ImGui | FTXUI | tvision | Page CSS |
 |---|---|---|---|---|
 | `background` | (behind the windows: the main window, 3.7) | the main window's backdrop | desktop | `--bg` |
-| `surface` | `WindowBg`, `ChildBg`, `TableRowBg` | a window's body | window interior, dialog background | |
+| `surface` | `WindowBg`, `ChildBg` and `TableRowBg` (clear, as ImGui has them) | a window's body | window interior, dialog background | |
 | `raised` | `PopupBg`, `MenuBarBg`, `TableHeaderBg`, `TableRowBgAlt` (a step from `surface`) | menus, the menu bar | menu bar and menus, status line | |
 | `title`, `title_active` | `TitleBg`, `TitleBgCollapsed`, `TitleBgActive` | a frame's title | window frame, passive and active | |
-| `text` | `Text` | text | normal text in each group | `--fg` |
+| `text` | `Text`, `UnsavedMarker` | text | normal text in each group | `--fg` |
 | `muted` | `TextDisabled` | dim text | disabled items, shortcuts' hints | `--dim` |
-| `border` | `Border`, `Separator`, `TableBorderStrong`, `TableBorderLight` | frames, seams | frames' lines where tvision colours them | `--line` |
-| `control` | `FrameBg` (+ hovered, active), `ScrollbarBg`, `ScrollbarGrab` (+ hovered, active) | input fields | input lines, scroll bars | |
+| `border` | `Border`, `BorderShadow` (clear), `Separator`, `TableBorderStrong`, `TableBorderLight`, `TreeLines` | frames, seams | frames' lines where tvision colours them | `--line` |
+| `control` | `FrameBg` (+ hovered, active), `CheckboxSelectedBg`, `ScrollbarBg`, `ScrollbarGrab` (+ hovered, active) | input fields | input lines, scroll bars | |
 | `accent` | `Button` (+ hovered, active), `SliderGrab` (+ active), `CheckMark`, `HeaderHovered`, `HeaderActive`, `Tab*`, `ResizeGrip*`, `SeparatorHovered`, `SeparatorActive`, `PlotHistogram*`, `DragDropTarget`, `InputTextCursor` | the chosen item | buttons, the selected menu item, clusters' marks | `--accent` |
 | `on_accent` | (`Text` is drawn on buttons: the contrast test uses the composited button) | text on `focus` | button text | |
-| `selection` | `TextSelectedBg`, `Header` (a selected row, an open header) | selected items | selected list items | |
+| `selection` | `TextSelectedBg`, `Header` (a selected row, an open header), `DragDropTargetBg` | selected items | selected list items | |
 | `focus` | `NavCursor`, `NavWindowingHighlight` | the focused item, in place of inverse | the focused control | |
 | `link` | `TextLink` | links (cyan today) | links | |
 | `info`, `success`, `warning`, `error` | the tray badge's tones, status dots | the tray's tones, the failure notice | the tray badge | `--bad` from `error` |

@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <cvc/gl/ariadne/ui_theme_imgui.h>
 #include <limits>
 #include <string>
 #include <utility>
@@ -70,14 +71,19 @@ ImU32 with_alpha(ImU32 c, float a) {
   return (c & ~IM_COL32_A_MASK) | (alpha << IM_COL32_A_SHIFT);
 }
 
-ImU32 series_color(const ariadne::ChartSeries &s, std::size_t i) {
+// A series' colour: its own, else its slot's, the look's c0 to c7 (docs/roadmap/ARIADNE_THEMES.md
+// 5.2); with no look yet, the set for the window's luminance.
+ImU32 series_color(const ariadne::ChartSeries &s, std::size_t i, const ariadne::UiLook *look) {
   if (s.has_rgb)
     return ImGui::GetColorU32(ImVec4(s.rgb[0], s.rgb[1], s.rgb[2], 1.0f));
-  const ImVec4 bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
-  const bool light = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z > 0.5f;
   const std::size_t slot = s.color >= 0 ? static_cast<std::size_t>(s.color) : i;
   if (slot >= kSlots)
     return ImGui::GetColorU32(ImGuiCol_TextDisabled);
+  if (look)
+    return ui_color_u32(look->role(
+        static_cast<ariadne::UiRole>(static_cast<std::size_t>(ariadne::UiRole::c0) + slot)));
+  const ImVec4 bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+  const bool light = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z > 0.5f;
   const unsigned rgb = (light ? kLight : kDark)[slot];
   return IM_COL32((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff, 0xff);
 }
@@ -250,7 +256,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
   std::vector<ImU32> colors(n);
   for (std::size_t i = 0; i < n; ++i) {
     shown[i] = hidden.count(series_key(spec.series[i], i)) ? 0 : 1;
-    colors[i] = series_color(spec.series[i], i);
+    colors[i] = series_color(spec.series[i], i, ui_look());
   }
 
   const ImGuiStyle &style = ImGui::GetStyle();
