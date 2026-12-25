@@ -17872,6 +17872,11 @@ TEST(AriadneComponents, TheShellsAppsMenuShowsIconsAndAppsFromElsewhere) {
   art.set_document_args({"--catalog", catalog.string(), "--open",
                          "counter," + notes.lexically_normal().generic_string()},
                         "ari run shell.ari", true);
+  // ARIADNE_SHELL_SH17.md SH17e-6: the one from elsewhere runs in the shell's process. A process of
+  // its own, the default where the platform confines it, needs ari-sandbox next to libcvc, which a
+  // build of this test alone does not make (the sanitizer jobs'); without it the shell refuses the
+  // document. OwnProcessShell (ariadne_sandbox_process_test) opens shell applications that way.
+  cvc::state::instance(app)("ui.shell.shell.settings.processes.own").value("0");
   for (const std::string &w : art.load(shell.string()))
     ADD_FAILURE() << "load warning: " << w;
   Runtime &rt = art.runtime();
