@@ -1659,7 +1659,7 @@ TEST_F(Shell, ItsPicturesAreDecodedInItsProcessAndCountAgainstItsMemory) {
 TEST_F(Shell, ItsVideosAreDecodedInItsProcess) {
   namespace am = cvc::ariadne::media;
   be.pictures = true;
-  am::set_play_policy(app, am::PlayPolicy::Always); // over SSH too: nothing plays sound here
+  am::set_play_policy(app, am::PlayPolicy::Allow); // over SSH too: nothing plays sound here
   std::vector<std::string> made; // each player's scope, and what its feed's open said
   am::register_player_factory(app, [&made](const am::PlayerSource &src) {
     std::string said = "no route";

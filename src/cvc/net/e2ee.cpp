@@ -54,19 +54,19 @@ namespace net {
 namespace fs = std::filesystem;
 namespace jl = json_lite;
 
-const char *to_string(E2eeOpened::Status s) {
+const char *to_string(E2eeOpened::OpenStatus s) {
   switch (s) {
-  case E2eeOpened::Status::ok:
+  case E2eeOpened::OpenStatus::ok:
     return "ok";
-  case E2eeOpened::Status::cached:
+  case E2eeOpened::OpenStatus::cached:
     return "cached";
-  case E2eeOpened::Status::own:
+  case E2eeOpened::OpenStatus::own:
     return "own";
-  case E2eeOpened::Status::locked:
+  case E2eeOpened::OpenStatus::locked:
     return "locked";
-  case E2eeOpened::Status::no_session:
+  case E2eeOpened::OpenStatus::no_session:
     return "no-session";
-  case E2eeOpened::Status::failed:
+  case E2eeOpened::OpenStatus::failed:
     break;
   }
   return "failed";
@@ -1682,7 +1682,7 @@ E2eeOpened E2eeStore::open_message(const std::string &handle, const std::string 
                                    const E2eeMessage &message) {
   E2eeOpened out;
 #ifdef CVC_HAVE_SODIUM
-  using S = E2eeOpened::Status;
+  using S = E2eeOpened::OpenStatus;
   CVC_E2EE_LOCKED;
   try {
     check_handle(handle);
@@ -1810,7 +1810,7 @@ E2eeOpened E2eeStore::open_message(const std::string &handle, const std::string 
     out.attachments = opened->attachments;
   } catch (const E2eeError &e) {
     out = E2eeOpened{};
-    out.status = E2eeOpened::Status::failed;
+    out.status = E2eeOpened::OpenStatus::failed;
     out.error = e.what();
   }
 #else

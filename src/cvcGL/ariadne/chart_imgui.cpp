@@ -337,7 +337,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
   }
 
   // The axes: data ranges (a flat one widened), y padded by 5%.
-  const bool timed = spec.x_time != ariadne::ChartTime::None;
+  const bool timed = spec.x_time != ariadne::ChartTime::Off;
   double xlo = b.x0, xhi = b.x1, ylo = b.y0, yhi = b.y1;
   if (!(xhi > xlo)) { // half an hour either side of one time
     const double half = timed ? 1800.0 : 0.5;

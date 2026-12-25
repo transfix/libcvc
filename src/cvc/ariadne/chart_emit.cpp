@@ -262,7 +262,7 @@ bool chart_log_y(ChartContext &ctx, const Widget &w) {
 ChartTime chart_x_time(ChartContext &ctx, const Widget &w) {
   const std::string &v = w.x_time;
   if (v.empty())
-    return ChartTime::None;
+    return ChartTime::Off;
   if (v == "utc")
     return ChartTime::Utc;
   if (v == "local")
@@ -399,7 +399,7 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   if (b.ok) {
     if (!notes.empty())
       notes += "; ";
-    if (spec.x_time != ChartTime::None) // the times name the axis: no x_label
+    if (spec.x_time != ChartTime::Off) // the times name the axis: no x_label
       notes += chart_time_range(b.x0, b.x1, spec.x_time);
     else
       notes += (spec.x_label.empty() ? std::string("x") : spec.x_label) + " " + short_number(b.x0) +
@@ -407,8 +407,8 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   }
   // An x for a marker's or the cursor's line: a time on a time axis, else x=<number>.
   const auto x_text = [&](double x) {
-    return spec.x_time != ChartTime::None ? chart_time_text(x, spec.x_time, b.x1 - b.x0)
-                                          : "x=" + short_number(x);
+    return spec.x_time != ChartTime::Off ? chart_time_text(x, spec.x_time, b.x1 - b.x0)
+                                         : "x=" + short_number(x);
   };
   if (!notes.empty())
     head += head.empty() ? notes : " (" + notes + ")";

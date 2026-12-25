@@ -7244,7 +7244,7 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
     if (type == "string")
       spec.type = ArgSpec::Type::String;
     else if (type == "bool")
-      spec.type = ArgSpec::Type::Bool;
+      spec.type = ArgSpec::Type::Boolean;
     else if (type == "int")
       spec.type = ArgSpec::Type::Int;
     else if (type == "float")
@@ -7266,7 +7266,7 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
         ctx.warn("ari: args." + spec.name + ": has a default, so required: has no effect");
     }
     if (spec.positional) {
-      if (spec.type == ArgSpec::Type::Bool) {
+      if (spec.type == ArgSpec::Type::Boolean) {
         error = "ari: args." + spec.name + ": a positional argument cannot be a bool";
         return out;
       }

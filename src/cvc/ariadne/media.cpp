@@ -170,13 +170,13 @@ bool is_video_uri(const std::string &ref) {
   return false;
 }
 
-const char *status_name(Status s) {
+const char *status_name(LoadStatus s) {
   switch (s) {
-  case Status::Loading:
+  case LoadStatus::Loading:
     return "loading";
-  case Status::Ready:
+  case LoadStatus::Ready:
     return "ready";
-  case Status::Failed:
+  case LoadStatus::Failed:
     return "failed";
   }
   return "loading";
@@ -866,7 +866,7 @@ PictureDecoded decode_picture(const void *data, std::size_t size, const PictureA
 struct ImageCache::Impl {
   // One URI under one credential name: its bytes decoded once, shared by every box asking for it.
   struct Base {
-    Status status = Status::Loading;
+    LoadStatus status = LoadStatus::Loading;
     bool started = false;
     cvc::image decoded;             // downscaled to max_image_px
     std::vector<cvc::image> frames; // an animation's frames (decoded is the first), else empty
@@ -881,7 +881,7 @@ struct ImageCache::Impl {
     std::string base_key;
     ImageRequest req;
     std::string name;
-    Status status = Status::Loading;
+    LoadStatus status = LoadStatus::Loading;
     bool preparing = false;
     cvc::image image;
     std::shared_ptr<const Animation> animation;
@@ -1015,7 +1015,7 @@ struct ImageCache::Impl {
   // long screenshot, which it would stretch the layout with until that box was fitted. Under
   // sh->mu.
   static bool alike(const Variant &v, const Variant &w) {
-    if (&v == &w || w.status != Status::Ready || w.image.empty() ||
+    if (&v == &w || w.status != LoadStatus::Ready || w.image.empty() ||
         (v.req.h <= 0) != (w.req.h <= 0))
       return false;
     if (v.req.h <= 0)
@@ -1066,11 +1066,11 @@ struct ImageCache::Impl {
     ++s->counts.fits;
     v->preparing = false;
     if (out.empty()) {
-      v->status = Status::Failed;
+      v->status = LoadStatus::Failed;
       v->error = "the image has no pixels";
       v->failed_at = now_seconds();
     } else {
-      v->status = Status::Ready;
+      v->status = LoadStatus::Ready;
       v->image = std::move(out);
       v->animation = std::move(anim);
       v->gen = ++s->gen;
@@ -1298,23 +1298,23 @@ struct ImageCache::Impl {
         ++s->counts.decodes;
       for (const auto &kv : s->variants) {
         Variant &w = *kv.second;
-        if (kv.second != v && w.status == Status::Loading && !w.preparing &&
+        if (kv.second != v && w.status == LoadStatus::Loading && !w.preparing &&
             s->bases.count(w.base_key) && s->bases.at(w.base_key) == b)
           waiting.push_back(kv.second);
       }
       if (img.empty()) {
-        b->status = Status::Failed;
+        b->status = LoadStatus::Failed;
         b->error = why.empty() ? std::string("could not load the image") : why;
         b->failed_at = now_seconds();
         for (const auto &w : waiting) {
           w->preparing = false;
-          w->status = Status::Failed;
+          w->status = LoadStatus::Failed;
           w->error = b->error;
           w->failed_at = b->failed_at;
         }
         return;
       }
-      b->status = Status::Ready;
+      b->status = LoadStatus::Ready;
       b->decoded = img;
       b->frames = frames;
       b->delays = delays;
@@ -1413,7 +1413,7 @@ struct ImageCache::Impl {
     std::vector<std::pair<double, std::string>> ready; // (fitted_at, key)
     for (auto it = sh->bases.begin(); it != sh->bases.end();) {
       const Base &b = *it->second;
-      if (b.status == Status::Loading && b.started) {
+      if (b.status == LoadStatus::Loading && b.started) {
         ++it;
         continue;
       }
@@ -1421,7 +1421,7 @@ struct ImageCache::Impl {
         it = sh->bases.erase(it);
         continue;
       }
-      if (b.status == Status::Ready)
+      if (b.status == LoadStatus::Ready)
         ready.emplace_back(b.fitted_at, it->first);
       ++it;
     }
@@ -1549,10 +1549,10 @@ ImageView ImageCache::image(const ImageRequest &req) {
     }
     b = bslot;
     // A failure is asked again after retry_seconds, of the wall (the jobs stamp failed_at with it).
-    if (v->status == Status::Failed && wall - v->failed_at > m.limits.retry_seconds) {
-      v->status = Status::Loading;
+    if (v->status == LoadStatus::Failed && wall - v->failed_at > m.limits.retry_seconds) {
+      v->status = LoadStatus::Loading;
       v->error.clear();
-      if (b->status == Status::Failed) {
+      if (b->status == LoadStatus::Failed) {
         *b = Impl::Base{};
         b->routed = routed;
       }
@@ -1563,23 +1563,23 @@ ImageView ImageCache::image(const ImageRequest &req) {
     // A box asked for once costs no fetch, decode or fit, where going back to a feed fetched and
     // decoded every picture again for a frame laid out without its scroll bar (2026-12-06).
     std::shared_ptr<Impl::Variant> stand_in;
-    if (v->status == Status::Loading)
+    if (v->status == LoadStatus::Loading)
       stand_in = m.stand_in_for(*v);
     v->held = stand_in && !v->preparing && now - v->first_asked < m.limits.settle_seconds;
     if (stand_in)
       stand_in->last_used = now;
-    if (!v->held && v->status == Status::Loading && !v->preparing) {
+    if (!v->held && v->status == LoadStatus::Loading && !v->preparing) {
       if (!b->started) {
         start_b = true;
         b->started = true;
         b->fitted_at = now;
         v->preparing = true;
         ++m.sh->counts.fetches;
-      } else if (b->status == Status::Failed) {
-        v->status = Status::Failed;
+      } else if (b->status == LoadStatus::Failed) {
+        v->status = LoadStatus::Failed;
         v->error = b->error;
         v->failed_at = b->failed_at;
-      } else if (b->status == Status::Ready) {
+      } else if (b->status == LoadStatus::Ready) {
         start_v = true;
         v->preparing = true;
         b->fitted_at = now;
@@ -1621,7 +1621,7 @@ ImageView ImageCache::peek(const ImageRequest &req) const {
   const Impl::Variant &v = *it->second;
   // As image() shows it: another box's raster stands in while this one loads.
   const std::shared_ptr<Impl::Variant> stand_in =
-      v.status == Status::Loading ? m.stand_in_for(v) : nullptr;
+      v.status == LoadStatus::Loading ? m.stand_in_for(v) : nullptr;
   const Impl::Variant &shown = stand_in ? *stand_in : v;
   view.status = shown.status;
   view.name = shown.name;
@@ -1657,7 +1657,7 @@ bool ImageCache::busy() const {
   if (!m_->sh->steps.empty())
     return true;
   for (const auto &kv : m_->sh->variants)
-    if (kv.second->status == Status::Loading && !kv.second->held)
+    if (kv.second->status == LoadStatus::Loading && !kv.second->held)
       return true;
   return false;
 }
@@ -1687,7 +1687,7 @@ ImageCache::Stats ImageCache::stats() const {
         Impl::size_of(v.image, v.animation ? v.animation->frames : std::vector<cvc::image>{});
   }
   for (const auto &kv : m_->sh->bases)
-    if (kv.second->status == Status::Ready) {
+    if (kv.second->status == LoadStatus::Ready) {
       ++out.bases;
       out.base_bytes += Impl::size_of(kv.second->decoded, kv.second->frames);
     }

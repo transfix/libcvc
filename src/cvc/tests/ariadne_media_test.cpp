@@ -388,7 +388,9 @@ TEST(MediaCache, LoadsOnceAndSharesTheFetchBetweenBoxes) {
         va = cache.image(a);
         vb = cache.image(b);
       },
-      [&] { return va.status == media::Status::Ready && vb.status == media::Status::Ready; }));
+      [&] {
+        return va.status == media::LoadStatus::Ready && vb.status == media::LoadStatus::Ready;
+      }));
   EXPECT_EQ(fetches.load(), 1); // one fetch for both boxes
   EXPECT_EQ(va.image.width(), 64);
   EXPECT_EQ(va.image.height(), 32);
@@ -414,7 +416,7 @@ TEST(MediaCache, AFailureIsReportedAndRetried) {
                               media::Shape::Rect};
   media::ImageView v;
   ASSERT_TRUE(
-      settle([&] { v = cache.image(r); }, [&] { return v.status == media::Status::Failed; }));
+      settle([&] { v = cache.image(r); }, [&] { return v.status == media::LoadStatus::Failed; }));
   EXPECT_EQ(v.error, "http 404");
   EXPECT_EQ(fetches.load(), 1);
   std::this_thread::sleep_for(std::chrono::milliseconds(80));
@@ -431,7 +433,7 @@ TEST(MediaCache, BytesThatAreNoImageFail) {
                               media::Shape::Rect};
   media::ImageView v;
   ASSERT_TRUE(
-      settle([&] { v = cache.image(r); }, [&] { return v.status == media::Status::Failed; }));
+      settle([&] { v = cache.image(r); }, [&] { return v.status == media::LoadStatus::Failed; }));
   EXPECT_NE(v.error.find("not an image"), std::string::npos) << v.error;
 }
 
@@ -450,7 +452,7 @@ TEST(MediaCache, IdlePicturesAreDroppedAndReported) {
                               media::Shape::Rect};
   media::ImageView va;
   ASSERT_TRUE(
-      settle([&] { va = cache.image(a); }, [&] { return va.status == media::Status::Ready; }));
+      settle([&] { va = cache.image(a); }, [&] { return va.status == media::LoadStatus::Ready; }));
   // Asking for another picture sweeps: `a`, not asked for since, is dropped.
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   media::ImageRequest b = a;
@@ -482,7 +484,7 @@ TEST(MediaCache, APauseInDrawingDropsNothing) {
                               media::Shape::Rect};
   media::ImageView va;
   ASSERT_TRUE(
-      settle([&] { va = cache.image(a); }, [&] { return va.status == media::Status::Ready; }));
+      settle([&] { va = cache.image(a); }, [&] { return va.status == media::LoadStatus::Ready; }));
   ASSERT_EQ(fetches_of_a.load(), 1);
   // 1.5 s with no frame (more than idle_seconds of the wall), then a frame that draws `b`.
   std::this_thread::sleep_for(std::chrono::milliseconds(1500));
@@ -491,7 +493,7 @@ TEST(MediaCache, APauseInDrawingDropsNothing) {
   cache.image(b);
   EXPECT_TRUE(cache.take_dropped().empty()) << "a pause in drawing aged a picture";
   // `a` is still there: asked for again, it is Ready at once, with no fetch.
-  EXPECT_EQ(cache.image(a).status, media::Status::Ready);
+  EXPECT_EQ(cache.image(a).status, media::LoadStatus::Ready);
   EXPECT_EQ(fetches_of_a.load(), 1);
   // Drawing time does age it: frames that draw only `b`, for longer than idle_seconds.
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
@@ -521,14 +523,14 @@ std::vector<media::ImageRequest> boxes(const std::string &name, int n, int w, in
 bool draw_all(media::ImageCache &cache, const std::vector<media::ImageRequest> &reqs) {
   bool ready = true;
   for (const media::ImageRequest &r : reqs)
-    ready = cache.image(r).status == media::Status::Ready && ready;
+    ready = cache.image(r).status == media::LoadStatus::Ready && ready;
   return ready;
 }
 
 // One frame drawing `r`: whether its own raster is Ready (not another box's standing in).
 bool own_ready(media::ImageCache &cache, const media::ImageRequest &r) {
   const media::ImageView v = cache.image(r);
-  return v.status == media::Status::Ready && !v.stand_in;
+  return v.status == media::LoadStatus::Ready && !v.stand_in;
 }
 
 // Frames drawing `reqs` every 10 ms for `ms`; the names dropped meanwhile.
@@ -692,7 +694,7 @@ TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
     r.w = 36;
   for (std::size_t i = 0; i < wider.size(); ++i) {
     const media::ImageView v = cache.image(wider[i]);
-    EXPECT_EQ(v.status, media::Status::Ready);
+    EXPECT_EQ(v.status, media::LoadStatus::Ready);
     EXPECT_TRUE(v.stand_in);
     EXPECT_EQ(v.name, cache.image(feed[i]).name);
   }
@@ -701,7 +703,7 @@ TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
   media::ImageRequest other = feed[0];
   other.h = 96;
   const media::ImageView ov = cache.image(other);
-  EXPECT_EQ(ov.status, media::Status::Loading);
+  EXPECT_EQ(ov.status, media::LoadStatus::Loading);
   EXPECT_FALSE(ov.stand_in);
   ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, other); }));
   // Then the feed's own boxes again, for longer than settle_seconds and keep_seconds.
@@ -715,8 +717,8 @@ TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
   bool placeholder = false;
   const auto fitted = [&] {
     const media::ImageView v = cache.image(wider[0]);
-    placeholder = placeholder || v.status != media::Status::Ready;
-    return v.status == media::Status::Ready && !v.stand_in;
+    placeholder = placeholder || v.status != media::LoadStatus::Ready;
+    return v.status == media::LoadStatus::Ready && !v.stand_in;
   };
   ASSERT_TRUE(settle([] {}, fitted));
   EXPECT_FALSE(placeholder);
@@ -743,19 +745,19 @@ TEST(MediaCache, AnotherScaleIsFittedAgainFromTheSameDecode) {
                           media::Shape::Rect};
   one.scale = 1.0;
   media::ImageView v1;
-  ASSERT_TRUE(
-      settle([&] { v1 = cache.image(one); }, [&] { return v1.status == media::Status::Ready; }));
+  ASSERT_TRUE(settle([&] { v1 = cache.image(one); },
+                     [&] { return v1.status == media::LoadStatus::Ready; }));
   EXPECT_EQ(v1.image.width(), 40);
   EXPECT_EQ(v1.image.height(), 20);
   media::ImageRequest two = one;
   two.scale = 2.0;
   const media::ImageView first = cache.image(two);
-  EXPECT_EQ(first.status, media::Status::Ready); // the 1x raster stands in, not the placeholder
+  EXPECT_EQ(first.status, media::LoadStatus::Ready); // the 1x raster stands in, not the placeholder
   EXPECT_TRUE(first.stand_in);
   EXPECT_EQ(first.name, v1.name);
   media::ImageView v2;
   ASSERT_TRUE(settle([&] { v2 = cache.image(two); },
-                     [&] { return v2.status == media::Status::Ready && !v2.stand_in; }));
+                     [&] { return v2.status == media::LoadStatus::Ready && !v2.stand_in; }));
   EXPECT_NE(v2.name, v1.name);
   EXPECT_EQ(v2.image.width(), 80);
   EXPECT_EQ(v2.image.height(), 40);
@@ -770,7 +772,7 @@ TEST(MediaCache, TheNameHoldsNoCredentialOrUrl) {
   cache.set_fetcher([](const std::string &, const std::string &, media::FetchDone) {});
   const media::ImageView v = cache.image(
       {"https://m.test/secret-path.png", "svc", 8, 8, media::Fit::Contain, media::Shape::Rect});
-  EXPECT_EQ(v.status, media::Status::Loading);
+  EXPECT_EQ(v.status, media::LoadStatus::Loading);
   EXPECT_EQ(v.name.find("secret"), std::string::npos);
   EXPECT_EQ(v.name.find("svc"), std::string::npos);
   EXPECT_EQ(v.name.size(), 6u + 16u); // "media:" + 64-bit hex
@@ -1760,7 +1762,7 @@ TEST(MediaPlayer, ThePolicyAndTheTimeLine) {
   EXPECT_EQ(media::format_time(3725), "1:02:05");
   EXPECT_EQ(media::format_time(-1), "-:--");
   EXPECT_STREQ(media::player_state_name(media::PlayerState::Remote), "remote");
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   EXPECT_TRUE(media::may_play_here(app));
   media::set_play_policy(app, media::PlayPolicy::Never);
   EXPECT_FALSE(media::may_play_here(app));
@@ -1768,7 +1770,7 @@ TEST(MediaPlayer, ThePolicyAndTheTimeLine) {
   cvc::app other;
   EXPECT_EQ(media::play_policy(other), media::PlayPolicy::Auto)
       << "one app's policy moved another's";
-  media::set_play_policy(other, media::PlayPolicy::Always);
+  media::set_play_policy(other, media::PlayPolicy::Allow);
   EXPECT_EQ(media::play_policy(app), media::PlayPolicy::Never);
 }
 
@@ -1833,7 +1835,7 @@ TEST(MediaPlayer, TheLoaderReadsVideoAndAudio) {
 TEST(MediaBadge, AVideoWithNoPictureSaysWhyOverItsBox) {
   cvc::app app;
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr =
       load_string(app, std::string(kPlayerDoc) + "      - video: decor\n"
                                                  "        src: https://media.test/loop.webm\n"
@@ -1938,7 +1940,7 @@ TEST(MediaPlayer, OverSshOrWithPlayingOffItIsRemote) {
 TEST(MediaPlayer, TheControlsAndTheStateKeysDriveThePlayer) {
   cvc::app app;
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr = load_string(app, kPlayerDoc);
   ASSERT_TRUE(lr.ok) << lr.error;
   Runtime rt(app);
@@ -2020,7 +2022,7 @@ TEST(MediaPlayer, TheControlsAndTheStateKeysDriveThePlayer) {
 TEST(MediaPlayer, TheLoopBoxAndItsKeyDriveThePlayer) {
   cvc::app app;
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr = load_string(app, "windows:\n"
                                    "  - window: Player\n"
                                    "    children:\n"
@@ -2077,7 +2079,7 @@ TEST(MediaPlayer, TheLoopBoxAndItsKeyDriveThePlayer) {
 TEST(MediaPlayer, ALoopKeyWrittenFirstIsTheStart) {
   cvc::app app;
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr = load_string(app, kPlayerDoc);
   ASSERT_TRUE(lr.ok) << lr.error;
   cvc::state::instance(app)("p.clip.loop").value(std::string("1"));
@@ -2100,7 +2102,7 @@ TEST(MediaPlayer, TheTerminalControlsHaveALoopBox) {
   if (!FtxuiBackend::available())
     GTEST_SKIP() << "built without FTXUI";
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr = load_string(app, "windows:\n"
                                    "  - window: Player\n"
                                    "    children:\n"
@@ -2174,7 +2176,7 @@ struct FullscreenBackend : ImageBackend {
 TEST(MediaPlayer, AFullscreenVideoIsShownAloneAndComesBack) {
   cvc::app app;
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr = load_string(app, std::string(kPlayerDoc) + "        fullscreen: true\n" +
                                        "      - text: the rest of the window\n");
   ASSERT_TRUE(lr.ok) << lr.error;
@@ -2316,7 +2318,7 @@ TEST(MediaBadge, EachTileOfAGridHasItsOwn) {
 TEST(MediaBadge, AVideoHasItOverItsFramesButNotInTheView) {
   cvc::app app;
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr = load_string(app, std::string(kPlayerDoc) + "        fullscreen: true\n" +
                                        "        badge: \"+2\"\n");
   ASSERT_TRUE(lr.ok) << lr.error;
@@ -2346,7 +2348,7 @@ TEST(MediaBadge, AVideoHasItOverItsFramesButNotInTheView) {
 TEST(MediaPlayer, AutoplayAndAFailure) {
   cvc::app app;
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr = load_string(app, "windows:\n"
                                    "  - window: W\n"
                                    "    children:\n"
@@ -2859,7 +2861,7 @@ TEST(MediaFill, MaxAspectBoxesAPictureOfAnExtremeShape) {
 TEST(MediaFill, AVideoFillsTheLineAndAutoplaysWhileItShows) {
   cvc::app app;
   FakeFactory ff(app);
-  media::set_play_policy(app, media::PlayPolicy::Always);
+  media::set_play_policy(app, media::PlayPolicy::Allow);
   LoadResult lr = load_string(app, "windows:\n"
                                    "  - window: W\n"
                                    "    children:\n"

@@ -126,8 +126,8 @@ bool register_browser_player(cvc::app &app);
 std::unique_ptr<Player> make_browser_player(const PlayerSource &src);
 
 // Whether `app`'s players may play here. Auto: yes, except in an SSH session (the sound would play
-// on the remote machine); Always: yes; Never: no. Each app has its own (Auto to start).
-enum class PlayPolicy { Auto, Always, Never };
+// on the remote machine); Allow: yes; Never: no. Each app has its own (Auto to start).
+enum class PlayPolicy { Auto, Allow, Never };
 void set_play_policy(cvc::app &app, PlayPolicy policy);
 PlayPolicy play_policy(cvc::app &app);
 bool parse_play_policy(const std::string &s, PlayPolicy &out); // "auto" | "always" | "never"

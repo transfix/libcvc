@@ -5806,7 +5806,7 @@ namespace {
 fx::Terminal::Color ftxui_palette(FtxuiBackend::Options::Palette p) {
   using P = FtxuiBackend::Options::Palette;
   switch (p) {
-  case P::TrueColor:
+  case P::Rgb24:
     return fx::Terminal::Color::TrueColor;
   case P::Colors256:
     return fx::Terminal::Color::Palette256;
