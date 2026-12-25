@@ -384,13 +384,16 @@ endif()
 if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # proc-run (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a; tests/proc_run.ari): the outermost
   # document runs proc_echo (src/cvc/tests) under --proc-allow lines, and with no --proc-* flag
-  # has no proc-run. proc_echo is the test build's, hence here.
+  # has no proc-run. proc_echo is the test build's, hence here. Two --proc-env values are outside
+  # Windows' ANSI code page (1252 on CI): 'café 日本' reads 'caf\xe9 ??' in a narrow argv and
+  # 'Łęczyca' plain 'Leczyca', and each must arrive as given.
   set(_echo "$<TARGET_FILE:proc_echo>")
   add_test(NAME ari_proc_run
            COMMAND ari test --set "proc_echo=${_echo}"
                    --proc-allow "${_echo} print {word}" --proc-allow "${_echo} echo"
                    --proc-allow "${_echo} exit {int}" --proc-allow "${_echo} sleep {int}"
                    --proc-allow "${_echo} env {word}" --proc-env CVC_PROC_RUN_TEST=yes
+                   --proc-env "CVC_PROC_RUN_TEXT=café 日本" "--proc-env=CVC_PROC_RUN_JOIN=Łęczyca"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/proc_run.ari"
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   add_test(NAME ari_proc_run_off

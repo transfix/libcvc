@@ -915,7 +915,9 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   // macOS that is often unbounded, so there the loop stops at 65536, and an fd of this process's
   // above it that is not close-on-exec would reach the program (ARIADNE_STDIO.md 6.5.1). On Linux
   // the loop is the last resort, after close_range and /proc/self/fd, and stops there too: the
-  // limit can be 2^30, a billion calls while this thread waits for the exec.
+  // limit can be 2^30, a billion calls while this thread waits for the exec. So where both fail
+  // (a kernel before 5.9 or a seccomp filter, and no /proc), such an fd above 65536 reaches the
+  // program there as well.
   long max_fd = sysconf(_SC_OPEN_MAX);
   if (max_fd < 0)
     max_fd = 65536;
@@ -1009,11 +1011,11 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
 #if defined(__linux__)
 #if defined(SYS_close_range)
     closed = !skip_close_range && syscall(SYS_close_range, 4u, ~0u, 0u) == 0;
-#else
-    (void)skip_close_range;
 #endif
     if (!closed)
       closed = close_listed_from_4();
+    if (!closed && skip_close_range)
+      _exit(127); // a test asked for the listing: the loop below would hide a walk that failed
 #elif defined(CVC_HAVE_CLOSEFROM) && !defined(__linux__) // glibc's can abort without /proc
     (void)closefrom(4);
     closed = true;

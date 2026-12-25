@@ -488,34 +488,100 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
 } // namespace
 
 namespace {
-// A --proc-allow or --proc-env value from a host's argv, as UTF-8. On Windows a host's main() gets
-// its argv in the ANSI code page, which changes or drops what is outside it, so the value is found
-// again in the wide command line: the argument whose ANSI form it is, or whose text after its
-// first '=' is (--proc-env=NAME=VALUE). As it is when it is ASCII with no '?' (what the code page
-// writes for a character it lacks), or when no argument matches, or two with different text do.
-std::string proc_flag_text(const std::string &value) {
 #if defined(_WIN32)
-  if (std::all_of(value.begin(), value.end(),
-                  [](char c) { return static_cast<unsigned char>(c) < 0x80 && c != '?'; }))
+// This process's arguments as its C runtime split them, in the ANSI code page (empty for a wmain),
+// and as the same rules split its wide command line, in UTF-8.
+std::vector<std::string> own_narrow_argv() {
+  std::vector<std::string> out;
+  if (__argv != nullptr)
+    for (int i = 0; i < __argc; ++i)
+      out.emplace_back(__argv[i] != nullptr ? __argv[i] : "");
+  return out;
+}
+
+std::vector<std::string> own_wide_argv() {
+  return pr::split_windows_command_line(narrow_of(GetCommandLineW(), CP_UTF8));
+}
+
+// An argument as a whole, and its text after the first '=' (--proc-env=NAME=VALUE), if any.
+std::pair<std::string_view, std::string_view> arg_texts(std::string_view arg) {
+  const std::size_t eq = arg.find('=');
+  return {arg, eq == std::string_view::npos ? std::string_view() : arg.substr(eq + 1)};
+}
+#endif
+
+// A --proc-allow or --proc-env value from a host's argv, as UTF-8: "" in `why`, or why it can't be
+// told. On Windows a host's main() gets its argv in the ANSI code page, which changes what is
+// outside it ('?' for a character it lacks, a near letter for others: 'Ł' as 'L'), so a value
+// that is one of this process's arguments, or an argument's text after its first '=', is found
+// again in the wide command line: the argument whose ANSI form it is. Not found there, or found as
+// two different texts, it is an error. A value that is no argument of this process's (a caller's
+// own, as a test's) is UTF-8 as it is.
+std::string proc_flag_text(const std::string &value, std::string &why) {
+#if defined(_WIN32)
+  if (value.empty())
+    return value;
+  bool given = false;
+  for (const std::string &arg : own_narrow_argv()) {
+    const auto [whole, after] = arg_texts(arg);
+    given = given || whole == value || (!after.empty() && after == value);
+  }
+  if (!given)
     return value;
   std::optional<std::string> found;
-  for (const std::string &arg :
-       pr::split_windows_command_line(narrow_of(GetCommandLineW(), CP_UTF8))) {
-    const std::size_t eq = arg.find('=');
-    const std::string_view whole(arg);
-    for (const std::string_view text :
-         {whole, eq == std::string::npos ? std::string_view() : whole.substr(eq + 1)}) {
+  for (const std::string &arg : own_wide_argv()) {
+    const auto [whole, after] = arg_texts(arg);
+    for (const std::string_view text : {whole, after}) {
       if (text.empty() || narrow_of(wide_of(text), CP_ACP) != value)
         continue;
-      if (found && *found != text)
-        return value; // two that differ: which one it was can't be told
+      if (found && *found != text) {
+        why = "'" + value + "' is how two different arguments read in the ANSI code page ('" +
+              *found + "' and '" + std::string(text) + "'): which one it was can't be told";
+        return value;
+      }
       found = std::string(text);
     }
   }
+  if (!found)
+    why = "'" + value + "' is not in the command line as the C runtime read it";
   return found.value_or(value);
 #else
+  (void)why;
   return value;
 #endif
+}
+
+// Windows: whether this process's C runtime split its command line as the same rules split it
+// wide. A character the ANSI code page turns into a space or a '"' (U+3000, U+FF02) splits one
+// argument into several in the narrow argv, so text a caller passed as one argument could hold a
+// --proc-* flag of its own. "" or why not; "" for a process that has no narrow argv.
+std::string own_argv_agrees() {
+#if defined(_WIN32)
+  const std::vector<std::string> narrow = own_narrow_argv();
+  if (narrow.empty())
+    return std::string();
+  const std::vector<std::string> wide = own_wide_argv();
+  if (wide.size() != narrow.size())
+    return "the command line is " + std::to_string(wide.size() - 1) + " arguments but reads as " +
+           std::to_string(narrow.size() - 1) + " in the ANSI code page";
+  for (std::size_t i = 1; i < wide.size(); ++i)
+    if (narrow_of(wide_of(wide[i]), CP_ACP) != narrow[i])
+      return "argument " + std::to_string(i) +
+             " of the command line reads as something else in the ANSI code page";
+  return std::string();
+#else
+  return std::string();
+#endif
+}
+
+// Whether one of this process's own arguments is a --proc-* flag (Windows; false elsewhere).
+bool own_argv_has_proc_flag() {
+#if defined(_WIN32)
+  for (const std::string &arg : own_narrow_argv())
+    if (arg.rfind("--proc-", 0) == 0)
+      return true;
+#endif
+  return false;
 }
 } // namespace
 
@@ -523,8 +589,11 @@ std::string apply_proc_flag(ProcHostConfig &config, const std::string &flag,
                             const std::string &raw) {
   // A line's or an environment value's text is UTF-8; a policy file's name stays as the host got
   // it, which is how the host's other file names are opened.
+  std::string unread;
   const std::string value =
-      flag == "--proc-allow" || flag == "--proc-env" ? proc_flag_text(raw) : raw;
+      flag == "--proc-allow" || flag == "--proc-env" ? proc_flag_text(raw, unread) : raw;
+  if (!unread.empty())
+    return flag + ": " + unread;
   if (flag == "--proc-allow") {
     if (value.empty())
       return "--proc-allow needs a line: a program and the arguments it may take";
@@ -588,6 +657,11 @@ std::string enable_proc(cvc::app &app, const ProcHostConfig &config) {
     return std::string();
   if (!pr::can_run())
     return "--proc-*: this build cannot run programs";
+  // The flags came from this process's narrow argv: on Windows it must be split as the command
+  // line is, or a flag could be text of another argument's.
+  if (own_argv_has_proc_flag())
+    if (std::string why = own_argv_agrees(); !why.empty())
+      return "--proc-*: " + why + " (a character outside it that reads as a space or a quote)";
   auto h = std::make_shared<ProcHost>();
   const std::string path = host_path();
   for (const std::string &line : config.allow)
