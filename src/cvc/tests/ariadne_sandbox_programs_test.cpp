@@ -265,6 +265,26 @@ struct Shell {
       return "timed out";
     return how;
   }
+  // What a wait on its programs has and lacks: its status, its init:'s write, its ticks, its
+  // process (after a restart from `first`, whether another one runs it, and both states), and what
+  // the feed says.
+  std::string programs_now(const std::shared_ptr<ca::SandboxProcess> &first = nullptr) {
+    const std::shared_ptr<ca::SandboxProcess> now = process();
+    std::string out = "status " + status() + " (" + error() + "), ran '" + val(app, sub + ".ran") +
+                      "', ticks '" + val(app, sub + ".ticks") + "', ";
+    if (!now)
+      out += "no process";
+    else
+      out += std::string(!first         ? "its process "
+                         : now == first ? "still the first process "
+                                        : "a new process ") +
+             ca::sandbox_state_name(now->state());
+    if (first)
+      out += ", the first " + std::string(ca::sandbox_state_name(first->state()));
+    for (const cvc::notification_entry &e : cvc::notifications(app))
+      out += "\n  feed: " + e.text;
+    return out;
+  }
   // The shell's own processes under the application's scope.
   std::size_t shell_processes_in_app() {
     std::size_t n = 0;
@@ -959,7 +979,8 @@ TEST_F(Programs, ARestartRunsItAgainInANewProcessAndNeverHere) {
   Shell s(dir, true);
   s.load();
   ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
-  ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }));
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }))
+      << s.programs_now();
   const auto first = s.process();
   ASSERT_TRUE(first);
   cvc::state::instance(s.app)(s.sub + ".note").value("before");
@@ -969,8 +990,7 @@ TEST_F(Programs, ARestartRunsItAgainInANewProcessAndNeverHere) {
     here = std::max(here, s.shell_processes_in_app());
     return s.process() && s.process() != first && val(s.app, s.sub + ".ran") == "1" &&
            std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3;
-  })) << s.status()
-      << ": " << s.error();
+  })) << s.programs_now(first);
   EXPECT_EQ(here, 0u) << "nothing of it ran in the shell's process";
   EXPECT_EQ(first->state(), ca::SandboxState::stopped);
   EXPECT_EQ(val(s.app, s.sub + ".note"), "") << "its state went with the restart";

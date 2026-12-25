@@ -1973,6 +1973,8 @@ list(APPEND SOURCE_FILES ariadne/fmt.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/fmt.h)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
+# A browser page's loading screen while a runtime loads a document (every runtime: no async JS).
+list(APPEND SOURCE_FILES ariadne/web_loading.cpp)
 # A chart's time x axis (x_time:): its ticks, readouts and ranges (chart_emit.cpp, chart_imgui.cpp).
 list(APPEND SOURCE_FILES ariadne/chart_time.cpp)
 # Documents from links, into the shell: link kinds, pins, the cache per principal and hash, .aria
@@ -1989,6 +1991,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/scene_quality.h)
 # §5.26 the colours a document gives its widgets (color:, background: { color: }).
 list(APPEND SOURCE_FILES ariadne/color_value.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/color_value.h)
+# UI themes, the model (docs/roadmap/ARIADNE_THEMES.md, TH1): theme documents read, never run;
+# roles, their derivation, the look resolved, contrast, the terminal mappings.
+list(APPEND SOURCE_FILES ariadne/ui_theme.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/ui_theme.h)
 # ARIADNE_SHELL.md 4.9 applications' icons: meta.icons, a menu item's icon:, the size drawn.
 list(APPEND SOURCE_FILES ariadne/app_icons.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
@@ -2076,6 +2082,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/doc_link.h
   ../../inc/cvc/ariadne/aria.h
   ../../inc/cvc/ariadne/web_document.h
+  ../../inc/cvc/ariadne/web_loading.h
   ../../inc/cvc/ariadne/host_cli.h
   ../../inc/cvc/ariadne/host_signals.h
   ../../inc/cvc/ariadne/host_warnings.h
@@ -2342,6 +2349,12 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/testing
 # The stock worlds beside them (cvc://worlds/default.ari, large.ari): what arisrv seeds a room
 # with (ARIADNE_WORLDS.md WD1); and traffic.ari, a server world with vehicles (arisrv --doc).
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/worlds
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne
+        COMPONENT libcvc
+        FILES_MATCHING PATTERN "*.ari")
+# The built-in UI themes (cvc://themes/default.ari, high_contrast.ari, slate.ari, sand.ari;
+# docs/roadmap/ARIADNE_THEMES.md 7.1).
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/ariadne/themes
         DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne
         COMPONENT libcvc
         FILES_MATCHING PATTERN "*.ari")

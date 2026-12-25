@@ -379,19 +379,27 @@ avatar's ledger as lines of their own: `robot_motors`, `robot_copper` and `robot
 avatar's `power` is that draw and its peak the most a drive drew. Its distance is the pelvis's,
 and `robot_mass` is the model's mass, not the rules' body mass.
 
-- **Charging the reserve.** By default the draw is shown, not charged: the reserve is not spent.
-  With the controller's `charge` param set (not 0), the reserve pays the draw
-  (`robot_charged`, in the books' residual) and resting power refills it as for a person. A
-  charged robot whose reserve runs out stands until `recover_fraction` of it has refilled,
+- **Its battery pays the draw.** A robot's reserve is its battery, and the draw comes off it
+  (`robot_charged`, in the books' residual). The battery refills from the room's shared reserve
+  as a person's does, at the rate for what the robot is doing (ARIADNE_WORLDS.md section 18.13).
+  So the draw comes off both: the battery first, then the shared reserve as it refills the
+  battery. A robot whose battery runs out stands until `recover_fraction` of it has refilled,
   whatever the policy's `empty`. A robot cannot walk slower on less power the way a box does.
+  The controller's `charge: 0` only shows the draw, as before 2026-12-22.
 - **Its run is a fast walk.** The run key (Left Shift, LB) asks a controller's `run_speed`, which
   for humanoid@1 defaults to its `max_vx`, 1 m/s against a 0.8 m/s walk. The G1's policy was
   trained on forward speeds up to 1 m/s, so that is its fastest walk, not a run: a G1 that runs
   needs a policy trained to run. What its motors draw while it is asked to run goes on the run
   line (`ran`, `ran_distance`), which the relay publishes with its other figures.
-- **Which budget, undecided.** Should a robot draw on the room's budget, shared with its people
-  (by default a 30 kJ reserve, refilled at 300 W, more than a G1 draws standing), or on a
-  battery of its own? That is open.
+- **What that comes to under the room's defaults.** A robot whose controller sets no policy of
+  its own has a person's: a 30 kJ battery that refills at 400 W standing still and 300 W walking.
+  Standing (135 W), a G1 refills. Walking at 0.8 m/s (337 W), it runs its battery down by 37 W:
+  13.5 minutes of walking, then it stands for 45 s (refilled at the exhausted 300 W, less its
+  135 W standing) until a quarter is back. A room sets the robot's own battery and refills
+  (`controllers: humanoid@1: policy: energy:`). For example, `{ reserve_max: 120000,
+  refill_run: 300 }` gives a G1 54 minutes of walking, and the walking refill for its run, which
+  is only a fast walk (told past 1.05 times its walk_speed, it counts as running). Its state
+  follows its command, not its pelvis, which surges past its walk speed within each stride.
 - **A client that doesn't run the robot.** Such a client (no `humanoid_prediction`) has a box
   standing in for it (`avatar_kind::robot_stand_in`), and the box books nothing. Its reserve is
   left as the relay has it, and its power is 0. The relay publishes the robot's figures every half
