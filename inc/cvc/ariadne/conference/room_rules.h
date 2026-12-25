@@ -36,9 +36,13 @@ namespace conference {
 //   conf.rooms.<room>.avatars.archetypes.{count, <i>.{id, body.{mass, width, height},
 //       controllers.{count, <j>}}}
 //   conf.rooms.<room>.avatars.policy.{max_speed, allow_vertical, energy.{enabled, force_max,
-//       power_max, power_rest, reserve_max, transport_cost, empty ("rest" | "stop"),
+//       power_max, power_rest, reserve_max, transport_cost, run_cost, empty ("rest" | "stop"),
 //       recover_fraction}}
-//   conf.rooms.<room>.controllers.{count, <i>.{id, kernel, version, params.{names, <name>}}}
+//   conf.rooms.<room>.controllers.{count, <i>.{id, kernel, version, params.{names, <name>},
+//       policy.{names, max_speed, allow_vertical, energy.{names, <key>}}}}
+//
+// A controller's policy (avatar_policy_override) has only the keys it sets: each `names` lists
+// them, and a reader takes those alone (a relay from before it writes none: the room's policy).
 //
 // Lists are indexed (a controller's id, `walker@1`, is no state name) and a reader takes `count`
 // entries, so what a longer earlier version left behind is never read.

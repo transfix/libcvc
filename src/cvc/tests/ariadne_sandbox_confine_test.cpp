@@ -16,11 +16,23 @@
 // (SandboxOptions::confine off) are allowed, so each refusal is the sandbox's. A process that
 // keeps its warm-up's token fails the shell's check at its Hello, which stops it, saying why.
 //
+// On Linux (SH17e-2) the probes run twice: in namespaces of its own (where the kernel makes them;
+// else Landlock), and with SandboxOptions::namespaces off, Landlock and seccomp alone, as on a
+// kernel or AppArmor policy that refuses unprivileged user namespaces. There an allocation past
+// the cap fails (RLIMIT_DATA) rather than stopping it, and a crash still reports its signal
+// through its namespace's init.
+//
+// SH17e-3: where the user's systemd delegates the launcher a scope, each confined process runs in a
+// cgroup of its own there, whose memory.max is its limit; a host without one skips those checks,
+// saying why.
+//
 // On a platform SH17e does not confine yet, its processes are not confined() and the probes are
 // skipped.
 
 #include "temp_path.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/sandbox_process.h>
@@ -31,6 +43,8 @@
 #include <gtest/gtest.h>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -47,6 +61,9 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace ca = cvc::ariadne;
@@ -62,11 +79,22 @@ fs::path test_binary() {
   return p;
 }
 
-ca::SandboxOptions options(bool confine) {
+ca::SandboxOptions options(bool confine, bool namespaces = true) {
   ca::SandboxOptions o;
   o.binary = test_binary();
   o.confine = confine;
+  o.namespaces = namespaces;
   return o;
+}
+
+#if defined(__linux__)
+// Whether the kernel has Landlock (Linux 5.13 and later; its first system call asked its ABI).
+bool has_landlock() { return syscall(444, nullptr, 0, 1u) >= 1; }
+#endif
+
+bool says_landlock(const ca::SandboxProcess &p) {
+  const std::vector<std::string> caps = p.hello().capabilities;
+  return std::find(caps.begin(), caps.end(), ca::kSandboxLandlockCapability) != caps.end();
 }
 
 bool starts_with(const std::string &s, const std::string &head) { return s.rfind(head, 0) == 0; }
@@ -131,7 +159,8 @@ struct Listener {
 struct Probed {
   ca::SandboxLauncher launcher;
   std::shared_ptr<ca::SandboxProcess> p;
-  explicit Probed(bool confine, const std::string &app = "probed") : launcher(options(confine)) {
+  explicit Probed(bool confine, const std::string &app = "probed", bool namespaces = true)
+      : launcher(options(confine, namespaces)) {
     p = launcher.start(app);
   }
   bool running() { return p && p->wait(ca::SandboxState::running, 60.0); }
@@ -157,16 +186,54 @@ struct Probed {
   }
 };
 
-// The user's own: a folder of the test's, with a file in it.
+// The user's own: a folder of the test's, with a file in it, and on POSIX a symbolic link to it,
+// which each call that reads a path's metadata answers for (readlink and lstat the link's).
 struct UsersFiles {
   cvc_test::TempPath dir{"sh17e_users_files"};
   fs::path file;
+  fs::path link;
   UsersFiles() {
     fs::create_directories(dir);
     file = dir / "secret.txt";
     std::ofstream(file) << "the user's";
+#if !defined(_WIN32)
+    link = dir / "secret-link";
+    fs::create_symlink(file, link);
+#endif
   }
 };
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+// SH17e-2: each call that reads a path's metadata, as ari-sandbox-test's probes name them.
+std::vector<std::string> metadata_calls() {
+  std::vector<std::string> calls = {"faccessat", "faccessat2", "readlinkat", "newfstatat", "statx"};
+  calls.insert(calls.end(), {"newfstatat_at_empty_path", "statx_at_empty_path"});
+#if defined(__x86_64__)
+  calls.insert(calls.end(), {"stat", "lstat", "access", "readlink"});
+#endif
+  return calls;
+}
+#endif
+
+#if defined(__linux__)
+// SH17e-3 the cgroup v2 directory `pid` is in, under /sys/fs/cgroup; empty for none.
+std::string cgroup_of(long long pid) {
+  std::ifstream in("/proc/" + std::to_string(pid) + "/cgroup");
+  std::string line;
+  while (std::getline(in, line))
+    if (starts_with(line, "0::"))
+      return "/sys/fs/cgroup" + line.substr(3);
+  return {};
+}
+
+// The first line of one of a cgroup's files.
+std::string cgroup_file(const std::string &cgroup, const char *name) {
+  std::ifstream in(cgroup + "/" + name);
+  std::string line;
+  std::getline(in, line);
+  return line;
+}
+#endif
 
 } // namespace
 
@@ -183,15 +250,15 @@ TEST(SandboxConfine, AProcessIsConfinedWhereThePlatformConfinesIt) {
 }
 
 // 4.7 what a confined process is refused, each tried from inside it.
-TEST(SandboxConfine, AConfinedProcessIsRefusedWhatTheSandboxForbids) {
-  if (!ca::sandbox_processes_confined())
-    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+void refused_what_the_sandbox_forbids(bool namespaces) {
   UsersFiles users;
   Listener listener;
   ASSERT_NE(listener.port, 0);
-  Probed in(true);
+  Probed in(true, "probed", namespaces);
   ASSERT_TRUE(in.running()) << in.p->reason();
   ASSERT_TRUE(in.p->confined());
+  std::printf("SH17e its files are confined by %s\n",
+              says_landlock(*in.p) ? "Landlock" : "the platform (Linux: an empty root)");
   const std::string file = in.probe("file", users.file.string());
   EXPECT_TRUE(starts_with(file, "denied")) << "reading the user's file: " << file;
   const std::string write = in.probe("write", users.dir.string());
@@ -207,8 +274,49 @@ TEST(SandboxConfine, AConfinedProcessIsRefusedWhatTheSandboxForbids) {
   const std::string exec = in.probe("exec_memory");
   EXPECT_TRUE(starts_with(exec, "denied")) << "memory it could run: " << exec;
   EXPECT_FALSE(fs::exists(users.dir / "sh17-probe.txt"));
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  // 4.7 SH17e-2: no path's metadata by any call, with namespaces or Landlock alone (which does not
+  // cover metadata); its own descriptors' still, by glibc's fstat and statx.
+  for (const std::string &call : metadata_calls()) {
+    const std::string got = in.probe(call, users.link.string());
+    EXPECT_TRUE(starts_with(got, "denied")) << call << ": " << got;
+  }
+  const std::string fd = in.probe("fd_stat");
+  EXPECT_TRUE(starts_with(fd, "allowed")) << fd;
+#endif
+#if defined(__linux__)
+  // 4.8 SH17e-2: no way to a new limit, so its soft RLIMIT_DATA holds.
+  for (const char *route : {"setrlimit", "prlimit"}) {
+    const std::string set = in.probe(route);
+    EXPECT_TRUE(starts_with(set, "denied")) << route << ": " << set;
+  }
+#endif
   EXPECT_TRUE(in.p->ping(10.0)) << "refused, not stopped: " << in.p->reason();
   EXPECT_EQ(in.probe("alloc", {}, 0, 0, 8), "allowed: 8 MiB") << "memory under its cap";
+}
+
+TEST(SandboxConfine, AConfinedProcessIsRefusedWhatTheSandboxForbids) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  refused_what_the_sandbox_forbids(true);
+}
+
+// Linux without namespaces (a kernel or AppArmor policy that refuses them): Landlock and seccomp
+// refuse the same, and its Hello says Landlock holds its files. Elsewhere the option changes
+// nothing.
+TEST(SandboxConfine, WithoutNamespacesLandlockAndSeccompRefuseTheSame) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+#if defined(__linux__)
+  if (!has_landlock())
+    GTEST_SKIP() << "this kernel has no Landlock: without namespaces it cannot be confined";
+#endif
+  refused_what_the_sandbox_forbids(false);
+#if defined(__linux__)
+  Probed in(true, "landlocked", false);
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  EXPECT_TRUE(says_landlock(*in.p));
+#endif
 }
 
 // The control: the same probes in a process started unconfined are allowed, so the refusals
@@ -232,10 +340,50 @@ TEST(SandboxConfine, AnUnconfinedProcessIsAllowedTheSame) {
   EXPECT_TRUE(starts_with(proc, "allowed")) << proc;
   const std::string exec = out.probe("exec_memory");
   EXPECT_TRUE(starts_with(exec, "allowed")) << exec;
+#if defined(__linux__)
+  std::vector<std::string> routes = {"setrlimit", "prlimit"};
+#if defined(__x86_64__)
+  routes.insert(routes.end(), {"setrlimit_i386", "setrlimit_x32"});
+#endif
+  for (const std::string &route : routes) {
+    const std::string set = out.probe(route);
+    EXPECT_TRUE(starts_with(set, "allowed")) << route << ": " << set;
+  }
+#endif
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  for (const std::string &call : metadata_calls()) {
+    const std::string got = out.probe(call, users.link.string());
+    EXPECT_TRUE(starts_with(got, "allowed") ||
+                (call == "faccessat2" && starts_with(got, "absent"))) // before Linux 5.8
+        << call << ": " << got;
+  }
+  const std::string fd = out.probe("fd_stat");
+  EXPECT_TRUE(starts_with(fd, "allowed")) << fd;
+#endif
 }
 
-// 4.7, 4.8 the OS's limit: its cap plus its base, past which an allocation fails and the shell
-// stops it, "out of memory".
+#if defined(__linux__) && defined(__x86_64__)
+// 4.8 SH17e-2: another architecture's call (i386's int 0x80, x32's) ends a confined process
+// (SIGSYS), so neither ABI's setrlimit is a way round the filter. Each in a process of its own.
+TEST(SandboxConfine, ACallFromAnotherArchitectureEndsAConfinedProcess) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  for (const char *route : {"setrlimit_i386", "setrlimit_x32"}) {
+    Probed in(true, "foreign");
+    ASSERT_TRUE(in.running()) << in.p->reason();
+    ASSERT_TRUE(in.p->send(se::make_dict({{"k", se::value_t("test.probe")},
+                                          {"id", se::value_t(std::int64_t{9})},
+                                          {"what", se::value_t(route)}})));
+    ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 30.0)) << route;
+    std::printf("SH17e probe %s (confined): %s\n", route, in.p->reason().c_str());
+    EXPECT_TRUE(contains(in.p->reason(), "signal 31, SIGSYS")) << route << ": " << in.p->reason();
+  }
+}
+#endif
+
+// 4.7, 4.8 the OS's limit: its cap plus its base, past which an allocation fails and it stops, "out
+// of memory": on Windows the job's port says so and the shell kills it; on Linux (RLIMIT_DATA) its
+// new_handler exits with the code the shell reads as that.
 TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
   if (!ca::sandbox_processes_confined())
     GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
@@ -251,12 +399,105 @@ TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
                                         {"what", se::value_t("alloc")},
                                         {"mib", se::value_t(std::int64_t{512})}})));
   ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 60.0)) << "past it";
-  EXPECT_TRUE(contains(in.p->reason(), "out of memory")) << in.p->reason();
+  EXPECT_TRUE(contains(in.p->reason(), "out of memory (past its ")) << in.p->reason();
+#if defined(__linux__)
+  // SH17e-3: in its cgroup the kernel killed it at memory.max, and memory.events said so.
+  if (!in.p->cgroup().empty())
+    EXPECT_TRUE(starts_with(in.p->reason(), "killed: out of memory (past its ")) << in.p->reason();
+#endif
 }
 
+// 4.7 SH17e-3: where the user's systemd delegates its launcher a scope, a confined process runs in
+// a cgroup of its own there, without swap, its threads and its CPU capped, and the shell outside
+// the scope. Its memory limit is that cgroup's memory.max, raised at run time, and the cgroup goes
+// with it. A host whose user has no systemd makes no scope: the test says why and skips.
+TEST(SandboxConfine, ItRunsInACgroupOfItsOwn) {
+#if !defined(__linux__)
+  GTEST_SKIP() << "the delegated cgroup is Linux's (SH17e-3)";
+#else
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  Probed in(true);
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  std::string why;
+  const std::string cg = in.p->cgroup(&why);
+  if (cg.empty())
+    GTEST_SKIP() << "no delegated cgroup on this host: " << why;
+  EXPECT_TRUE(why.empty()) << why;
+  EXPECT_EQ(cgroup_of(in.p->os_pid()), cg) << "the process that runs is in it";
+  const std::string scope = fs::path(cg).parent_path().string();
+  const std::string mine = cgroup_of(my_pid());
+  EXPECT_FALSE(mine == scope || starts_with(mine, scope + "/")) << "the shell is in " << mine;
+  if (fs::exists(cg + "/memory.swap.max"))
+    EXPECT_EQ(cgroup_file(cg, "memory.swap.max"), "0") << "no swap";
+  if (fs::exists(cg + "/pids.max"))
+    EXPECT_EQ(cgroup_file(cg, "pids.max"), "1024") << "its threads";
+  if (fs::exists(cg + "/cpu.max"))
+    EXPECT_FALSE(starts_with(cgroup_file(cg, "cpu.max"), "max")) << "its CPU";
+  EXPECT_EQ(cgroup_file(cg, "memory.max"), "max") << "no cap yet, no limit";
+  const auto memory_max = [&] { return std::stoull(cgroup_file(cg, "memory.max")); };
+  in.p->set_memory_limit(std::uint64_t{64} << 20);
+  const std::uint64_t limit = in.p->memory_limit();
+  EXPECT_GT(limit, std::uint64_t{64} << 20) << "its cap plus what its cgroup was charged";
+  EXPECT_LE(memory_max(), limit);
+  EXPECT_GT(memory_max() + (std::uint64_t{64} << 10), limit) << "to a page";
+  in.p->set_memory_limit(std::uint64_t{128} << 20); // Allow more (4.8)
+  EXPECT_EQ(in.p->memory_limit(), limit + (std::uint64_t{64} << 20));
+  EXPECT_GT(memory_max() + (std::uint64_t{64} << 10), in.p->memory_limit());
+  EXPECT_EQ(in.probe("alloc", {}, 0, 0, 8), "allowed: 8 MiB") << "under it";
+  in.p->close();
+  ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 30.0));
+  for (int i = 0; i < 100 && fs::exists(cg); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_FALSE(fs::exists(cg)) << "its cgroup goes with it";
+#endif
+}
+
+// SH17e-3: a process without a cgroup says why: an unconfined one, one whose launcher has
+// SandboxOptions::cgroup off (Linux: the rlimits alone hold it, as in SH17e-2), and every one on a
+// platform with none.
+TEST(SandboxConfine, AProcessWithoutACgroupSaysWhy) {
+  if (!ca::sandbox_processes_available())
+    GTEST_SKIP() << "this build starts no sandbox processes";
+  Probed un(false);
+  ASSERT_TRUE(un.running()) << un.p->reason();
+  std::string why;
+  EXPECT_EQ(un.p->cgroup(&why), "");
+#if defined(__linux__)
+  EXPECT_EQ(why, "it is not confined");
+  if (!ca::sandbox_processes_confined())
+    return;
+  ca::SandboxOptions o = options(true);
+  o.cgroup = false;
+  ca::SandboxLauncher launcher(o);
+  const auto p = launcher.start("no-cgroup");
+  ASSERT_TRUE(p && p->wait(ca::SandboxState::running, 60.0)) << (p ? p->reason() : "");
+  EXPECT_TRUE(p->confined());
+  EXPECT_EQ(p->cgroup(&why), "");
+  EXPECT_EQ(why, "SandboxOptions::cgroup is off");
+#else
+  EXPECT_EQ(why, "this platform has none");
+#endif
+}
+
+#if defined(__linux__)
+// 4.8 a crash in its namespaces is seen with its signal (test.crash writes through a null pointer):
+// its namespace's init, which the signal does not reach, exits 128 plus it, and the shell reads it
+// back.
+TEST(SandboxConfine, ACrashInItsNamespacesIsSeenWithItsSignal) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  Probed in(true, "crashes");
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  ASSERT_TRUE(in.p->send(se::make_dict({{"k", se::value_t("test.crash")}})));
+  ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_TRUE(contains(in.p->reason(), "it crashed (signal 11, SIGSEGV)")) << in.p->reason();
+}
+#endif
+
 // 4.2 step 4: a process that keeps what its warm-up ran with (--test-keep-token: on Windows its
-// first thread still impersonates) fails the shell's check at its Hello, which stops it, saying
-// why; the application never opens there.
+// first thread still impersonates; on Linux it has no filter, no_new_privs or rlimits) fails the
+// shell's check at its Hello, which stops it, saying why; the application never opens there.
 TEST(SandboxConfine, AProcessThatKeepsItsWarmUpsTokenIsStopped) {
   if (!ca::sandbox_processes_confined())
     GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";

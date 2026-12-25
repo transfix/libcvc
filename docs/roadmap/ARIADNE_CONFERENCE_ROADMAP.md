@@ -1227,10 +1227,13 @@ chosen so each part can later come from the user without changing who decides.
     spent.
 - **What it costs:**
   - the positive work the controller does on the body;
-  - plus carrying its weight along at `transport_cost` x m g |v| (0.2, a walking human's cost of
-    transport).
-- **What that buys:** a 70 kg walker sustains about 2.2 m/s on resting power and walks at the 4 m/s
-  limit for about two minutes on its reserve.
+  - plus carrying its weight along at c x m g |v|. c is `transport_cost` (0.2, a walking human's
+    cost of transport) up to the controller's `walk_speed`, rising in a straight line to `run_cost`
+    (0.4, a running human's) at its `run_speed`, which the run key asks (2026-12-20).
+- **What that buys:** a 70 kg walker sustains about 2.1 m/s on resting power, walks at 2 m/s for
+  275 W (137 J a metre), and runs at 4 m/s for 1.1 kW (275 J a metre) for about 37 s (150 m) on a
+  full reserve. Before the run's price (2026-12-20), 4 m/s cost walking's 549 W and lasted about
+  two minutes.
 - **When the reserve is empty** (server policy):
   - `rest`: resting power only;
   - `stop`: no speeding up until a quarter has refilled.

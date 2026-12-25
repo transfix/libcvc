@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib> // getenv, setenv: TERM for the conformance golden
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/ftxui_backend.h>
@@ -18,6 +19,7 @@
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h> // §5.28 a notification's entry
+#include <cvc/core/text.h>   // CV9 a golden's cells, by grapheme cluster
 #include <cvc/image/image.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h> // the Processes window's Kill: get_process_info
@@ -4742,6 +4744,169 @@ TEST(AriadneFtxuiHosted, RichTextStylesItsCellsAndItsLinksTakeTheKeys) {
   EXPECT_EQ(val(t.app, "opened"), "/post/3");
 }
 
+// CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): a cell a grapheme cluster. An accented e is one
+// cell with its accent; a family joined by ZWJ is one emoji two cells wide, the next character
+// after both; a bidi override draws nothing; a malformed byte is U+FFFD. The tvision desktop
+// draws these cells (it is the hosted backend), so this holds for it too.
+TEST(AriadneFtxuiHosted, RichTextCellsAreGraphemeClusters) {
+  REQUIRE_FTXUI();
+  const std::string acute = "e\xCC\x81";
+  const std::string family = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D"
+                             "\xF0\x9F\x91\xA7";
+  const std::string rlo = "\xE2\x80\xAE", bad = "\xFF"; // a bidi override, a malformed byte
+  for (const bool tv : {false, true}) {
+    cvc::app app;
+    std::unique_ptr<FtxuiBackend> be;
+    if (tv)
+      be = std::make_unique<TvisionBackend>();
+    else
+      be = std::make_unique<FtxuiBackend>(hosted_opts());
+    Runtime rt(app, "");
+    rt.set_backend(be.get());
+    Widget p = rich({TextRunSpec{"a" + acute + "b" + family + "c" + rlo + "d" + bad + "f"}});
+    Widget w = window("W", {p});
+    w.id = "w";
+    rt.set_root(group({w}));
+    be->render_to_string(rt, 40, 6);
+    const TermRows rows = be->render_window("w", 20, 2);
+    ASSERT_FALSE(rows.empty()) << tv;
+    const std::vector<TermCell> &r = rows[0];
+    ASSERT_GE(r.size(), 9u);
+    EXPECT_EQ(r[0].ch, "a") << tv;
+    EXPECT_EQ(r[1].ch, acute) << tv;
+    EXPECT_EQ(r[2].ch, "b") << tv;
+    EXPECT_EQ(r[3].ch, family) << tv;
+    EXPECT_EQ(r[4].ch, "") << "the cell the emoji spills into, " << tv;
+    EXPECT_EQ(r[5].ch, "c") << tv;
+    EXPECT_EQ(r[6].ch, "d") << "no override between c and d, " << tv;
+    EXPECT_EQ(r[7].ch, "\xEF\xBF\xBD") << tv;
+    EXPECT_EQ(r[8].ch, "f") << tv;
+  }
+}
+
+namespace {
+
+// TERM set to `value` while it lives (unicode_glyphs reads it: "dumb" draws "..." for "…").
+class ScopedTerm {
+public:
+  explicit ScopedTerm(const char *value) {
+    if (const char *t = std::getenv("TERM")) {
+      had_ = true;
+      old_ = t;
+    }
+    set(value);
+  }
+  ~ScopedTerm() { had_ ? set(old_.c_str()) : set(nullptr); }
+
+private:
+  static void set(const char *v) {
+#ifdef _WIN32
+    _putenv_s("TERM", v ? v : "");
+#else
+    if (v)
+      setenv("TERM", v, 1);
+    else
+      unsetenv("TERM");
+#endif
+  }
+  bool had_ = false;
+  std::string old_;
+};
+
+// A window body's cells as a golden holds them: each row's text, '|' where the body ends, and
+// under it the row's styles, a hex digit a cell (bold 1, italic 2, underlined 4, a background 8;
+// '.' none), the cells a wide glyph spills into included. An empty cell is a space in the text,
+// unless a wide glyph before it spills into it.
+std::string golden_rows(const TermRows &rows) {
+  std::string out;
+  for (const std::vector<TermCell> &row : rows) {
+    std::string text, style;
+    int spill = 0; // cells still owed to the glyph before
+    for (const TermCell &c : row) {
+      if (!c.ch.empty()) {
+        text += c.ch;
+        spill = std::max(0, cvc::text::grapheme_width(c.ch) - 1);
+      } else if (spill > 0) {
+        --spill;
+      } else {
+        text += ' ';
+      }
+      const int bits =
+          (c.bold ? 1 : 0) | (c.italic ? 2 : 0) | (c.underlined ? 4 : 0) | (c.bg.empty() ? 0 : 8);
+      style += bits == 0 ? '.' : "0123456789abcdef"[bits];
+    }
+    out += text + "|\n" + style + "\n";
+  }
+  return out;
+}
+
+std::filesystem::path conformance_dir() {
+  return std::filesystem::path(CVC_EXAMPLES_DIR) / ".." / "src" / "ari" / "tests";
+}
+
+} // namespace
+
+// CV9 (docs/roadmap/ARIADNE_CANVAS.md 13.3): the rich text conformance document on the tvision
+// desktop. Its window's body is the cells tvision's window draws (render_window, which its
+// ContentView blits), compared whole, styles and all, with rich_text_conformance.tvision.txt
+// (CVC_UPDATE_GOLDEN=1 writes it); then its links, reached by Tab and taken by Enter.
+TEST(AriadneTvision, RichTextConformance) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const ScopedTerm term("xterm-256color");
+  const std::filesystem::path doc = conformance_dir() / "rich_text_conformance.ari";
+  const std::filesystem::path golden = conformance_dir() / "rich_text_conformance.tvision.txt";
+  cvc::app app;
+  TvisionBackend be;
+  AppRuntime art(app, "ui.docs.conf");
+  art.set_backend(be);
+  EXPECT_TRUE(art.load(doc.string()).empty());
+  art.drain();
+  be.render_to_string(art.runtime(), 100, 50);
+  art.drain();
+  // The paragraph a byte over 256 KiB warns that its last run is left out; the one at it doesn't.
+  bool over = false;
+  for (const std::string &w : art.take_warnings()) {
+    over = over || w.find("text 'over': its runs are over 256 KiB") != std::string::npos;
+    EXPECT_EQ(w.find("text 'fits'"), std::string::npos) << w;
+  }
+  EXPECT_TRUE(over);
+  const std::vector<FtxuiBackend::HostedWindow> wins = be.hosted_windows();
+  ASSERT_EQ(wins.size(), 1u);
+  const FtxuiBackend::HostedWindow &w = wins[0];
+  ASSERT_GT(w.w, 2);
+  ASSERT_GT(w.h, 2);
+  const int cols = w.w - 2, lines = w.h - 2; // inside tvision's frame
+  const std::string got = "window " + w.title + ", " + std::to_string(cols) + " x " +
+                          std::to_string(lines) + " cells\n" +
+                          golden_rows(be.render_window(w.id, cols, lines));
+  const char *update = std::getenv("CVC_UPDATE_GOLDEN");
+  if (update && std::string(update) == "1") {
+    std::ofstream(golden, std::ios::binary) << got;
+  } else {
+    std::ifstream in(golden, std::ios::binary);
+    ASSERT_TRUE(in) << golden.string();
+    std::string want((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    want.erase(std::remove(want.begin(), want.end(), '\r'), want.end());
+    EXPECT_EQ(got, want) << "the tvision body differs from " << golden.string() << ":\n" << got;
+  }
+  // Links by key: Tab reaches each in turn (the two from state, then the run's own), Enter
+  // takes it, as a person on the desktop does.
+  const auto take = [&](int tabs) {
+    for (int i = 0; i < tabs; ++i)
+      be.feed_window(art.runtime(), w.id, TermEvent::key_event("Tab"));
+    be.feed_window(art.runtime(), w.id, TermEvent::key_event("Return"));
+    for (int i = 0; i < 50; ++i)
+      art.drain();
+    be.render_window(w.id, cols, lines);
+    return val(app, "ui.docs.conf.opened");
+  };
+  EXPECT_EQ(take(1), "/user/ada");
+  EXPECT_EQ(take(1), "/tag/mill");
+  EXPECT_EQ(take(1), "retry");
+}
+
 TEST(AriadneFtxui, RichTextALinkInTheLinesCutAwayIsNoStop) {
   REQUIRE_FTXUI();
   Widget p = rich({TextRunSpec{"shown", "", "/a"},
@@ -5582,4 +5747,57 @@ TEST(AriadneFtxuiHosted, RowsAndNodesTakeTheWindowsKeys) {
   t.be.feed_window(t.rt, "data", TermEvent::key_event("Right"));
   EXPECT_EQ(val(t.app, "tree.browser.expanded"), "meshes")
       << "the focus went on to the tree's first node, and Right opened it";
+}
+
+// §13 scripted input's lookups. With widget ids on (Runtime::set_widget_ids), a widget's id: names
+// where it was last laid out: a button's own cells, a group's box, a window's title bar; with them
+// off nothing is tracked. Text is found where the screen shows it, as the frame's plain text has
+// it (shown_text).
+TEST(AriadneFtxui, ScriptedInputFindsWidgetsAndText) {
+  REQUIRE_FTXUI();
+  Widget go = button("Go", "go");
+  go.id = "go_btn";
+  Widget card = group({text("in the card")});
+  card.id = "card";
+  Widget win = window("Tools", {go, card});
+  win.id = "tools";
+  Term t(group({text("above"), win}));
+  int x = 0, y = 0;
+  EXPECT_FALSE(t.be.find_widget("go_btn", x, y)) << "ids are not tracked until asked for";
+  t.rt.set_widget_ids(true);
+  t.draw();
+  EXPECT_EQ(t.be.shown_text(), t.screen);
+
+  int gx = 0, gy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "[ Go ]", gx, gy)) << t.screen;
+  ASSERT_TRUE(t.be.find_widget("go_btn", x, y)) << t.screen;
+  EXPECT_EQ(y, gy) << t.screen; // on the button's row, in its box (wider than its label)
+  EXPECT_GE(x, gx);
+  ASSERT_TRUE(find_cell(t.screen, "in the card", gx, gy));
+  ASSERT_TRUE(t.be.find_widget("card", x, y)) << t.screen;
+  EXPECT_EQ(y, gy) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Tools", gx, gy));
+  ASSERT_TRUE(t.be.find_widget("tools", x, y)) << t.screen;
+  EXPECT_EQ(y, gy) << "a window is reached by its title bar\n" << t.screen;
+  EXPECT_FALSE(t.be.find_widget("nope", x, y));
+
+  ASSERT_TRUE(t.be.find_text("in the card", x, y));
+  int cx = 0, cy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "in the card", cx, cy));
+  EXPECT_EQ(x, cx);
+  EXPECT_EQ(y, cy);
+  EXPECT_FALSE(t.be.find_text("not shown anywhere", x, y));
+
+  // The button's place, clicked, presses it, as a click there from a terminal would.
+  int fired = 0;
+  t.rt.on("go", [&] { ++fired; });
+  ASSERT_TRUE(t.be.find_widget("go_btn", x, y));
+  t.mouse(TermEvent::Mouse::Press, x, y);
+  t.mouse(TermEvent::Mouse::Release, x, y);
+  t.rt.drain();
+  EXPECT_EQ(fired, 1) << t.screen;
+
+  t.rt.set_widget_ids(false);
+  t.draw();
+  EXPECT_FALSE(t.be.find_widget("go_btn", x, y)) << "off again: the last frame tracked none";
 }

@@ -1690,8 +1690,8 @@ TEST(HolonEnergyTest, AHeavierAvatarAcceleratesMoreSlowly) {
   EXPECT_NEAR(b, 0.5 * a, 0.05) << "the push is the same; the mass is not";
 }
 
-// Walking fast costs more than resting power refills, so the reserve drains; standing refills it.
-TEST(HolonEnergyTest, WalkingFastSpendsTheReserveAndRestingRefillsIt) {
+// Running costs more than resting power refills, so the reserve drains; standing refills it.
+TEST(HolonEnergyTest, RunningSpendsTheReserveAndRestingRefillsIt) {
   holon server(holon_role::server, physics_config());
   if (!server.physics())
     GTEST_SKIP() << "no Jolt backend in this build";
@@ -1704,8 +1704,9 @@ TEST(HolonEnergyTest, WalkingFastSpendsTheReserveAndRestingRefillsIt) {
   run(server, 240); // 2 s
   cvc::ariadne::avatar_energy e;
   ASSERT_TRUE(server.energy("A", e));
-  // Carrying 70 kg at 4 m/s: 0.2 x 70 x 9.81 x 4 = 549 W, more than the 300 W that refills it.
-  EXPECT_NEAR(e.power, 549.4, 15.0);
+  // Carrying 70 kg at 4 m/s, its run_speed (twice its walk): running's price, 0.4 x 70 x 9.81 x 4
+  // = 1098 W, more than the 300 W that refills it.
+  EXPECT_NEAR(e.power, 1098.3, 15.0);
   const double walked = e.reserve;
   EXPECT_LT(walked, full - 300.0) << "the walk drains it";
   server.set_intent("A", avatar_intent{});
@@ -1724,7 +1725,8 @@ TEST(HolonEnergyTest, WalkingFastSpendsTheReserveAndRestingRefillsIt) {
 }
 
 // An empty reserve under the `rest` policy leaves resting power: it slows to the speed that
-// carries the body for 300 W, 300 / (0.2 x 70 x 9.81) = 2.18 m/s, and keeps walking at that.
+// carries the body for 300 W and keeps going at that. Past its 2 m/s walk, carrying costs more
+// (rising to running's price at 4), so that is 2.09 m/s, not walking's 300 / (0.2 m g), 2.18.
 TEST(HolonEnergyTest, AnEmptyReserveSlowsToWhatRestingPowerSustains) {
   holon server(holon_role::server, energy_config(/*reserve_max=*/2000.0));
   if (!server.physics())
@@ -1733,12 +1735,17 @@ TEST(HolonEnergyTest, AnEmptyReserveSlowsToWhatRestingPowerSustains) {
   server.add_participant("A", false, at(-9.0, 5.0));
   run(server, 12);
   server.set_intent("A", avatar_intent{vec3{4.0, 0.0, 0.0}});
-  // Up to 4 m/s in about a second: the push gives 12 m/s^2 until 1.2 kW caps it, near 1.2 m/s.
+  // Up to 4 m/s in a second and a half: the push gives 12 m/s^2 until 1.2 kW caps it, near
+  // 1.2 m/s, and carrying it costs more the faster it goes.
   run(server, 180);
-  EXPECT_GT(speed(server, "A"), 3.9) << "the reserve pays for the walk while it lasts";
-  run(server, 960); // 8 s: the ~1.3 kJ left at 249 W net runs out in about 5
+  EXPECT_GT(speed(server, "A"), 3.9) << "the reserve pays for the run while it lasts";
+  run(server, 960); // 8 s: the ~0.8 kJ left at 800 W net runs out in about 1
   EXPECT_LT(reserve(server, "A"), 1.0);
-  EXPECT_NEAR(speed(server, "A"), 300.0 / (0.2 * 70.0 * 9.81), 0.05);
+  const double mg = 70.0 * -server.rules().physics.gravity.z;
+  const double sustained =
+      cvc::ariadne::avatar_foot_price(server.energy_policy(), 2.0, 4.0).speed_for(300.0 / mg);
+  EXPECT_NEAR(sustained, 2.09, 0.005);
+  EXPECT_NEAR(speed(server, "A"), sustained, 0.05);
 }
 
 // Under `stop` an empty avatar speeds up no more -- it comes to a halt -- until a quarter of the
@@ -1754,7 +1761,7 @@ TEST(HolonEnergyTest, AStopPolicyHoldsAnEmptyAvatarUntilAQuarterRefills) {
   server.add_participant("A", false, at(-9.0, 5.0));
   run(server, 12);
   server.set_intent("A", avatar_intent{vec3{4.0, 0.0, 0.0}});
-  run(server, 300); // 1000 J at 499 W net is gone in about 2 s
+  run(server, 300); // 1000 J at some 800 W net is gone in about 1.3 s
   cvc::ariadne::avatar_energy e;
   ASSERT_TRUE(server.energy("A", e));
   EXPECT_TRUE(e.exhausted);
@@ -1787,6 +1794,80 @@ TEST(HolonEnergyTest, WithoutABudgetOnlyThePushIsLimited) {
   run(server, 480);
   EXPECT_NEAR(speed(server, "A"), 4.0, 0.01) << "no reserve to run out of";
   EXPECT_DOUBLE_EQ(reserve(server, "A"), 100.0);
+}
+
+// The run key asks walker@2 for its run_speed (4 m/s) in place of its walk_speed (2). Above a walk,
+// carrying the body costs more, rising to run_cost (0.4: a running human's 1 kcal/kg/km) at
+// 4 m/s, twice walking's per metre, and what it pays running is a line of its own. The default
+// policy pays for the run from its reserve: 1.1 kW against 300 W of resting power runs a full
+// 30 kJ out in some 37 s (about 150 m), and then it slows to what resting power carries.
+TEST(HolonEnergyTest, RunningCostsTwiceWalkingPerMetreOnALineOfItsOwn) {
+  holon server(holon_role::server, physics_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  using cvc::ariadne::avatar_energy;
+  server.set_statics(open_floor(), 1);
+  server.add_participant("A", false, at(-190.0, 5.0));
+  run(server, 12);
+  const cvc::ariadne::avatar_controller &ctl = server.controller_of("A");
+  const double walk_v = cvc::ariadne::controller_walk_speed(ctl);
+  const double run_v = cvc::ariadne::controller_run_speed(ctl);
+  EXPECT_DOUBLE_EQ(walk_v, 2.0);
+  EXPECT_DOUBLE_EQ(run_v, 4.0) << "walker@2's default: twice its walk";
+  const double mg = 70.0 * -server.rules().physics.gravity.z;
+  const auto paid = [](const avatar_energy &x) { return x.ledger.work + x.ledger.carried; };
+  struct pace {
+    double watts, per_metre, metres;
+  };
+  // At SPEED: 2 s to settle into it, then 5 s measured (A0 and A1 the books either side).
+  const auto measure = [&](double v, avatar_energy &a0, avatar_energy &a1) {
+    server.set_intent("A", avatar_intent{vec3{v, 0.0, 0.0}});
+    run(server, 240);
+    EXPECT_TRUE(server.energy("A", a0));
+    run(server, 600);
+    EXPECT_TRUE(server.energy("A", a1));
+    const double j = paid(a1) - paid(a0), d = a1.ledger.distance - a0.ledger.distance;
+    return pace{j / (a1.ledger.time - a0.ledger.time), d > 0.0 ? j / d : 0.0, d};
+  };
+  avatar_energy w0, w1, r0, r1;
+  const pace walking = measure(walk_v, w0, w1);
+  EXPECT_NEAR(walking.per_metre, 0.2 * mg, 0.5) << "walking's price, 137 J a metre";
+  EXPECT_NEAR(walking.watts, 0.2 * mg * walk_v, 1.0);
+  EXPECT_EQ(w1.ledger.ran, 0.0) << "a walk is not a run";
+  EXPECT_EQ(w1.ledger.ran_distance, 0.0);
+  const double ran_from = paid(w1), ran_at = w1.ledger.distance;
+  const pace running = measure(run_v, r0, r1);
+  EXPECT_NEAR(running.per_metre, 0.4 * mg, 1.0) << "running's, 275 J a metre";
+  EXPECT_NEAR(running.watts, 0.4 * mg * run_v, 15.0);
+  EXPECT_NEAR(running.per_metre / walking.per_metre, 2.0, 0.01);
+  EXPECT_NEAR(running.metres, 5.0 * run_v, 0.05);
+  // The run line: every joule it paid and every metre it went since it asked to run.
+  EXPECT_NEAR(r1.ledger.ran, paid(r1) - ran_from, 1e-6);
+  EXPECT_NEAR(r1.ledger.ran_distance, r1.ledger.distance - ran_at, 1e-9);
+  EXPECT_NEAR(r1.ledger.residual(r1.reserve), 0.0, 1e-6) << "a share of the lines, not one more";
+
+  // On until the reserve is gone, then 5 s more: it slows to what 300 W carries.
+  const double run_start = w1.ledger.time;
+  avatar_energy e = r1;
+  while (e.reserve > 0.0 && e.ledger.time - run_start < 60.0) {
+    run(server, 12);
+    ASSERT_TRUE(server.energy("A", e));
+  }
+  ASSERT_LE(e.reserve, 0.0) << "1.1 kW against a 300 W refill runs it out";
+  const double lasted = e.ledger.time - run_start, covered = e.ledger.distance - ran_at;
+  EXPECT_NEAR(lasted, 37.5, 1.0);
+  EXPECT_NEAR(covered, 149.0, 5.0);
+  run(server, 600);
+  ASSERT_TRUE(server.energy("A", e));
+  const double sustained = cvc::ariadne::avatar_foot_price(server.energy_policy(), walk_v, run_v)
+                               .speed_for(server.energy_policy().power_rest / mg);
+  EXPECT_NEAR(speed(server, "A"), sustained, 0.02) << "what resting power carries, 2.09 m/s";
+  EXPECT_NEAR(e.ledger.ran, paid(e) - ran_from, 1e-6);
+  EXPECT_NEAR(e.ledger.residual(e.reserve), 0.0, 1e-6);
+  std::printf("person (70 kg): walking %.1f m/s %.1f W, %.1f J/m; running %.1f m/s %.1f W, %.1f "
+              "J/m; a full reserve runs %.1f s (%.0f m), then %.2f m/s on resting power\n",
+              walk_v, walking.watts, walking.per_metre, run_v, running.watts, running.per_metre,
+              lasted, covered, sustained);
 }
 
 // The client predicts its avatar's spending as the server does, and a server reserve corrects the
@@ -3061,6 +3142,154 @@ TEST(HolonHumanoidTest, TwoServersWalkTheSameG1ToTheBit) {
   EXPECT_EQ(std::memcmp(&sa.position, &sb.position, sizeof sa.position), 0);
 }
 
+// What a G1's motors draw is its avatar's energy (docs/MUJOCO.md "Energy"): its own ledger lines,
+// its power that draw and its distance the pelvis's, shown but not charged by default (the reserve
+// stays where it was); with the controller's `charge` the reserve pays it, refilled at resting
+// power, and the books balance; a charged robot whose reserve runs out stands. A client whose box
+// stands in for the robot books nothing.
+TEST(HolonHumanoidTest, AG1sMotorsDrawIntoItsLedger) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  using cvc::ariadne::avatar_energy;
+  const auto drawn = [](const avatar_energy &e) {
+    return e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle;
+  };
+  holon server(holon_role::server, humanoid_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  server.set_statics(room_statics(), 1);
+  server.add_participant("A", false, at(4.0, 0.0));
+  avatar_energy e0, e1, e2;
+  ASSERT_TRUE(server.energy("A", e0));
+  run(server, 240); // 2 s standing
+  ASSERT_TRUE(server.energy("A", e1));
+  EXPECT_NEAR(e1.ledger.time, 2.0, 1e-9);
+  EXPECT_NEAR(drawn(e1) / e1.ledger.time, 135.0, 5.0) << "a G1 standing";
+  EXPECT_NEAR(e1.power, 135.0, 5.0);
+  EXPECT_NEAR(e1.robot_mass, server.walker("A")->robot().mass(), 1e-12);
+  EXPECT_EQ(e1.reserve, e0.reserve) << "shown, not charged";
+  EXPECT_EQ(e1.ledger.robot_charged, 0.0);
+  EXPECT_NEAR(e1.ledger.residual(e1.reserve), 0.0, 1e-6);
+  avatar_intent walk;
+  walk.move = vec3{0.8, 0.0, 0.0};
+  walk.yaw = 0.0;
+  server.set_intent("A", walk);
+  run(server, 600); // 5 s at 0.8 m/s
+  ASSERT_TRUE(server.energy("A", e2));
+  const double t = e2.ledger.time - e1.ledger.time, d = e2.ledger.distance - e1.ledger.distance;
+  const double w = (drawn(e2) - drawn(e1)) / t;
+  std::printf("humanoid: standing %.1f W; walking 0.8 m/s %.1f W (motors %.1f, copper %.1f, idle "
+              "%.1f), %.2f m in 5 s, peak %.0f W, cost of transport %.2f (%.1f kg)\n",
+              drawn(e1) / e1.ledger.time, w, (e2.ledger.robot_motors - e1.ledger.robot_motors) / t,
+              (e2.ledger.robot_copper - e1.ledger.robot_copper) / t,
+              (e2.ledger.robot_idle - e1.ledger.robot_idle) / t, d, e2.ledger.peak_power,
+              (drawn(e2) - drawn(e1)) / (e2.robot_mass * 9.80665 * d), e2.robot_mass);
+  EXPECT_GT(w, 250.0);
+  EXPECT_GT(d, 3.0);
+  EXPECT_GE(e2.ledger.peak_power, w);
+  EXPECT_EQ(e2.reserve, e0.reserve);
+
+  // Charged: the reserve pays the draw, and resting power refills it.
+  holon_config cfg = humanoid_config();
+  cfg.rules.controllers.back().params["charge"] = 1.0;
+  cfg.rules.policy.energy.reserve_max = 1000.0;
+  cfg.rules.policy.energy.power_rest = 50.0; // less than it draws standing: it runs down
+  holon paid(holon_role::server, cfg);
+  paid.set_statics(room_statics(), 1);
+  paid.add_participant("A", false, at(4.0, 0.0));
+  paid.set_intent("A", walk);
+  run(paid, 120);
+  avatar_energy c;
+  ASSERT_TRUE(paid.energy("A", c));
+  EXPECT_NEAR(c.ledger.robot_charged, drawn(c), 1e-9);
+  EXPECT_NEAR(c.reserve, 1000.0 + c.ledger.refilled - drawn(c), 1e-6);
+  EXPECT_NEAR(c.ledger.residual(c.reserve), 0.0, 1e-6);
+  EXPECT_FALSE(paid.walker("A")->standing()) << "walking on its reserve";
+  // Its reserve runs out about 3 s on (1000 J at some 270 W net), and a stop finds a calm moment
+  // to stand within 5 s: 10 s on it stands, and stays standing (it draws more than the refill).
+  run(paid, 1200);
+  ASSERT_TRUE(paid.energy("A", c));
+  EXPECT_TRUE(c.exhausted);
+  EXPECT_EQ(c.reserve, 0.0);
+  EXPECT_GT(c.ledger.unpaid, 0.0);
+  EXPECT_NEAR(c.ledger.residual(c.reserve), 0.0, 1e-6);
+  EXPECT_TRUE(paid.walker("A")->standing()) << "out of reserve, a robot stands";
+  EXPECT_FALSE(paid.walker("A")->fallen());
+
+  // A client whose box stands in for the robot: no draw, no spending, the reserve as it was.
+  holon client(holon_role::client, humanoid_config());
+  client.set_statics(room_statics(), 1);
+  client.add_participant("A", true, at(4.0, 0.0));
+  ASSERT_EQ(client.walker("A"), nullptr);
+  avatar_energy b0, b1;
+  ASSERT_TRUE(client.energy("A", b0));
+  client.set_intent("A", walk);
+  run(client, 360);
+  ASSERT_TRUE(client.energy("A", b1));
+  EXPECT_EQ(b1.reserve, b0.reserve);
+  EXPECT_EQ(b1.power, 0.0);
+  EXPECT_EQ(b1.robot_mass, 0.0);
+  EXPECT_EQ(b1.ledger.work + b1.ledger.carried, 0.0);
+  EXPECT_GT(b1.ledger.distance, 1.0) << "the box still walks";
+}
+
+// The run key asks humanoid@1 for its max_vx (1 m/s) in place of its walk_speed (0.8): the G1's
+// policy was trained to walk (vx up to 1), so its run is its fastest walk, not a run. What its
+// motors draw while it is asked to is its run line, with the metres it went.
+TEST(HolonHumanoidTest, AG1sRunIsItsFastestWalkOnTheRunLine) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  using cvc::ariadne::avatar_energy;
+  const auto drawn = [](const avatar_energy &e) {
+    return e.ledger.robot_motors + e.ledger.robot_copper + e.ledger.robot_idle;
+  };
+  const holon_config cfg = humanoid_config();
+  const cvc::ariadne::avatar_controller &ctl = cfg.rules.controllers.back();
+  const double walk_v = cvc::ariadne::controller_walk_speed(ctl);
+  const double run_v = cvc::ariadne::controller_run_speed(ctl);
+  EXPECT_DOUBLE_EQ(walk_v, 0.8);
+  EXPECT_DOUBLE_EQ(run_v, 1.0) << "its max_vx";
+  holon server(holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  server.set_statics(open_floor(), 1);
+  server.add_participant("A", false, at(-10.0, 0.0));
+  run(server, 120);
+  struct pace {
+    double watts, per_metre, metres;
+  };
+  // At V: 2 s to settle into it, then 5 s measured (A0 and A1 the books either side).
+  const auto measure = [&](double v, avatar_energy &a0, avatar_energy &a1) {
+    avatar_intent in;
+    in.move = vec3{v, 0.0, 0.0};
+    in.yaw = 0.0;
+    server.set_intent("A", in);
+    run(server, 240);
+    EXPECT_TRUE(server.energy("A", a0));
+    run(server, 600);
+    EXPECT_TRUE(server.energy("A", a1));
+    const double j = drawn(a1) - drawn(a0), d = a1.ledger.distance - a0.ledger.distance;
+    return pace{j / (a1.ledger.time - a0.ledger.time), d > 0.0 ? j / d : 0.0, d};
+  };
+  avatar_energy w0, w1, r0, r1;
+  const pace walking = measure(walk_v, w0, w1);
+  EXPECT_EQ(w1.ledger.ran, 0.0) << "a walk is not a run";
+  EXPECT_EQ(w1.ledger.ran_distance, 0.0);
+  const double ran_from = drawn(w1), ran_at = w1.ledger.distance;
+  const pace running = measure(run_v, r0, r1);
+  EXPECT_NEAR(r1.ledger.ran, drawn(r1) - ran_from, 1e-6) << "all it drew since it was asked to run";
+  EXPECT_NEAR(r1.ledger.ran_distance, r1.ledger.distance - ran_at, 1e-9);
+  EXPECT_EQ(r1.ledger.work + r1.ledger.carried, 0.0) << "a robot's run is its motors' draw";
+  EXPECT_NEAR(r1.ledger.residual(r1.reserve), 0.0, 1e-6);
+  EXPECT_FALSE(server.walker("A")->fallen());
+  EXPECT_GT(running.metres, walking.metres + 0.5) << "faster";
+  EXPECT_GT(running.watts, walking.watts) << "and it draws more";
+  std::printf("humanoid (%.1f kg): walking %.1f m/s %.1f W, %.0f J/m (%.2f m in 5 s); its run, "
+              "%.1f m/s %.1f W, %.0f J/m (%.2f m in 5 s)\n",
+              r1.robot_mass, walk_v, walking.watts, walking.per_metre, walking.metres, run_v,
+              running.watts, running.per_metre, running.metres);
+}
+
 // A client predicts its humanoid with the walker's box unless it asks for the full model.
 TEST(HolonHumanoidTest, AClientPredictsWithTheWalkerUnlessAsked) {
   if (!humanoid_runs())
@@ -3854,4 +4083,76 @@ TEST(HumanoidSkinTest, ASkinMovesWithTheBodiesCarryingIt) {
   h2.joints.pop_back();
   EXPECT_FALSE(cvc::ariadne::pose_humanoid_skin(s, h2, feet1, xyz, nrm, &why));
   EXPECT_EQ(xyz, kept);
+}
+
+// Each controller may have its own policy (world_rules::policy_of): an avatar on it moves no
+// faster than its max_speed and spends from its own reserve, while one on the room's person
+// moves and spends under the room's. A change to its policy, at once or at its tick, retunes its
+// reserve: a full one stays full, any other is cut to the new reserve_max.
+TEST(HolonEnergyTest, EachControllerMovesAndSpendsUnderItsOwnPolicy) {
+  holon_config cfg = physics_config();
+  cvc::ariadne::world_rules &r = cfg.rules;
+  cvc::ariadne::avatar_controller jog{"jog@2", "walker", 2, {{"walk_speed", 1.0}}};
+  jog.policy.max_speed = 1.0;
+  jog.policy.reserve_max = 800.0;
+  jog.policy.power_rest = 0.0;
+  r.controllers.push_back(jog);
+  cvc::ariadne::avatar_archetype jogger;
+  jogger.id = "jogger";
+  jogger.controllers = {"jog@2"};
+  r.archetypes.push_back(jogger);
+  holon server(holon_role::server, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  ASSERT_EQ(cvc::ariadne::check_world_rules(server.rules()), "");
+  server.set_statics(open_floor(), 1);
+  server.add_participant("A", false, at(-190.0, 5.0));
+  server.add_participant("B", false, at(-190.0, -5.0));
+  std::string why;
+  ASSERT_TRUE(server.set_archetype("B", "jogger", &why)) << why;
+  run(server, 12);
+  EXPECT_EQ(server.policy_of("A").max_speed, server.rules().policy.max_speed);
+  EXPECT_EQ(server.policy_of("B").max_speed, 1.0);
+  EXPECT_EQ(server.energy_policy("A").reserve_max, server.rules().policy.energy.reserve_max);
+  EXPECT_EQ(server.energy_policy("B").reserve_max, 800.0);
+  EXPECT_DOUBLE_EQ(reserve(server, "A"), server.rules().policy.energy.reserve_max) << "rested";
+  EXPECT_DOUBLE_EQ(reserve(server, "B"), 800.0) << "a full reserve, its controller's";
+
+  const std::uint64_t vetoes = server.vetoes();
+  server.set_intent("A", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  server.set_intent("B", avatar_intent{vec3{3.0, 0.0, 0.0}});
+  EXPECT_EQ(server.vetoes(), vetoes + 1) << "B's 3 m/s is over its controller's max_speed";
+  run(server, 240); // 2 s
+  std::printf("policy: 2 s at 3 m/s asked: the room's person %.2f m/s, the jogger %.2f m/s, "
+              "reserves %.0f J and %.0f J\n",
+              speed(server, "A"), speed(server, "B"), reserve(server, "A"), reserve(server, "B"));
+  EXPECT_GT(speed(server, "A"), 2.5) << "the room's 5 m/s lets A go 3";
+  EXPECT_LT(speed(server, "B"), 1.1) << "B goes no faster than its 1 m/s";
+  EXPECT_GT(speed(server, "B"), 0.8);
+  cvc::ariadne::avatar_energy b;
+  ASSERT_TRUE(server.energy("B", b));
+  EXPECT_LT(b.reserve, 800.0) << "B spends from its own reserve, with no rest power";
+  EXPECT_NEAR(b.ledger.residual(b.reserve), 0.0, 1e-6) << "and its books balance";
+
+  // Its policy changed while it runs: the cut is booked.
+  std::vector<cvc::ariadne::avatar_controller> cs = server.rules().controllers;
+  for (cvc::ariadne::avatar_controller &c : cs)
+    if (c.id == "jog@2")
+      c.policy.reserve_max = 100.0;
+  server.set_controllers(cs);
+  run(server, 1);
+  EXPECT_EQ(server.energy_policy("B").reserve_max, 100.0);
+  ASSERT_TRUE(server.energy("B", b));
+  EXPECT_LE(b.reserve, 100.0);
+  EXPECT_NEAR(b.ledger.residual(b.reserve), 0.0, 1e-6) << "a cut is a correction";
+  EXPECT_EQ(server.energy_policy("A").reserve_max, server.rules().policy.energy.reserve_max)
+      << "A's is the room's still";
+  // Its own policy dropped: B spends under the room's again, its reserve cut to it (no more than
+  // the room's full one).
+  for (cvc::ariadne::avatar_controller &c : cs)
+    if (c.id == "jog@2")
+      c.policy = {};
+  server.set_controllers(cs);
+  run(server, 1);
+  EXPECT_EQ(server.energy_policy("B"), server.rules().policy.energy);
 }

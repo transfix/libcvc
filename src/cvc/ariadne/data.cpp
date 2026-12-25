@@ -65,6 +65,7 @@
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#include <emscripten/threading.h> // emscripten_is_main_browser_thread (DataStore::wait)
 
 // A saved file, in a browser: the page downloads it under its name (data_save).
 // clang-format off
@@ -2228,8 +2229,16 @@ bool DataStore::loading() const {
   return false;
 }
 
-bool DataStore::wait(const std::string &path, double timeout_seconds) {
+bool DataStore::wait(const std::string &path, double timeout_seconds, DataWait how) {
   const auto start = std::chrono::steady_clock::now();
+  // Whether the page runs between looks (data.h): asked for, on a browser's main thread, in a
+  // module that can yield there (emscripten_sleep aborts in one that cannot).
+#if defined(__EMSCRIPTEN__)
+  const bool yield =
+      how == DataWait::yield && emscripten_is_main_browser_thread() && emscripten_has_asyncify();
+#else
+  (void)how;
+#endif
   touch(path);
   for (;;) {
     const std::string s = data_status(impl_->app, path);
@@ -2241,6 +2250,12 @@ bool DataStore::wait(const std::string &path, double timeout_seconds) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >=
             timeout_seconds)
       return false;
+#if defined(__EMSCRIPTEN__)
+    if (yield) {
+      emscripten_sleep(10); // a load's new Worker starts, a picked file is read
+      continue;
+    }
+#endif
 #if defined(CVC_DATA_INLINE)
     return false; // nothing else can make progress while this waits
 #else

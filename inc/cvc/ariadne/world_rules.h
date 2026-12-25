@@ -20,6 +20,7 @@
 #include <cvc/ariadne/avatar_physics.h> // avatar_body, avatar_energy_policy
 #include <cvc/physics/types.h>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,24 +83,6 @@ struct avatar_archetype {
   bool operator==(const avatar_archetype &) const = default;
 };
 
-struct avatar_controller {
-  std::string id = "walker@2";
-  std::string kernel = "walker";
-  int version = 2;
-  // The kernel's knobs. The walker's walk_speed (m/s) is what a client's walk keys ask for; the
-  // run a client may add is capped by the policy's max_speed. walker@2's swimming knobs
-  // (avatar_swim, avatar_physics.h; ARIADNE_WORLDS.md section 18.10.2) are walker@1's walker in
-  // the water; walker@1 has only walk_speed (and jump_speed, 4 when left out). humanoid@1's
-  // (avatar_humanoid, avatar_physics.h; section 18.12): max_vx, max_vy, max_wz, k_yaw, and the
-  // walk_speed a client's walk keys ask for (within max_vx).
-  std::map<std::string, double> params{
-      {"walk_speed", 2.0},   {"wade_depth", 0.3},  {"swim_depth", 1.2},   {"wade_slow", 0.6},
-      {"swim_speed", 1.0},   {"swim_sprint", 1.8}, {"swim_force", 300.0}, {"dive_speed", 0.8},
-      {"climb_height", 0.6}, {"swim_cost", 0.8}};
-  double param(const std::string &name, double def) const;
-  bool operator==(const avatar_controller &) const = default;
-};
-
 struct avatar_policy {
   avatar_energy_policy energy;
   // The veto (holon::sanitize_intent): the fastest an intent may ask an avatar to move horizontally
@@ -108,6 +91,54 @@ struct avatar_policy {
   bool allow_vertical = false;
   bool operator==(const avatar_policy &) const = default;
 };
+
+// A controller's own policy (world: controllers: <id>: policy:), over the room's (world: avatars:
+// policy:): each key it sets is its avatars', each it leaves out the room's, so a G1 can have its
+// own speed limit, force and power caps, reserve, recovery and prices beside people on walker@2.
+// The same keys as avatar_policy and its energy:, each optional.
+struct avatar_policy_override {
+  std::optional<double> max_speed;
+  std::optional<bool> allow_vertical;
+  std::optional<bool> enabled;
+  std::optional<double> force_max, power_max, power_rest, reserve_max, transport_cost, run_cost,
+      recover_fraction;
+  std::optional<avatar_energy_policy::when_empty> empty;
+  // Whether it sets any key.
+  bool any() const;
+  // ROOM with the keys this sets put in.
+  avatar_policy over(const avatar_policy &room) const;
+  bool operator==(const avatar_policy_override &) const = default;
+};
+
+struct avatar_controller {
+  std::string id = "walker@2";
+  std::string kernel = "walker";
+  int version = 2;
+  // The kernel's knobs. The walker's walk_speed (m/s) is what a client's walk keys ask for, and
+  // its run_speed what they ask with the run key held (controller_run_speed, below); the policy's
+  // max_speed caps both. walker@2's swimming knobs
+  // (avatar_swim, avatar_physics.h; ARIADNE_WORLDS.md section 18.10.2) are walker@1's walker in
+  // the water; walker@1 has only walk_speed (and jump_speed, 4 when left out). humanoid@1's
+  // (avatar_humanoid, avatar_physics.h; section 18.12): max_vx, max_vy, max_wz, k_yaw, and the
+  // walk_speed a client's walk keys ask for (within max_vx).
+  std::map<std::string, double> params{
+      {"walk_speed", 2.0}, {"run_speed", 4.0},    {"wade_depth", 0.3},  {"swim_depth", 1.2},
+      {"wade_slow", 0.6},  {"swim_speed", 1.0},   {"swim_sprint", 1.8}, {"swim_force", 300.0},
+      {"dive_speed", 0.8}, {"climb_height", 0.6}, {"swim_cost", 0.8}};
+  // Its own policy over the room's (avatar_policy_override; world_rules::policy_of).
+  avatar_policy_override policy;
+  double param(const std::string &name, double def) const;
+  bool operator==(const avatar_controller &) const = default;
+};
+
+// What a controller's keys ask (section 18.6), in m/s. Walking: its walk_speed, 2 when left out.
+// With the run key held: its run_speed. Left out, that is the walker's 4 (twice its walk), or
+// humanoid@1's max_vx (1 when left out, the fastest the G1's policy tracks: a fast walk, not a
+// run). The policy's max_speed caps both. An intent asking faster than walk_speed is a run: it
+// pays running's price (avatar_energy_policy::run_cost) and is booked on the run line
+// (avatar_ledger::ran).
+double controller_walk_speed(const avatar_controller &c);
+double controller_run_speed(const avatar_controller &c);
 
 // How a vehicle archetype is drawn (ARIADNE_WORLDS.md §14): its chassis box in the entity's two
 // colours (`box`, the default), or a mesh from a file or a document asset, placed on the chassis
@@ -277,6 +308,7 @@ struct spawn_point {
 //       ford_depth: 0.3
 //       keel_clearance: 0.3
 //       shore_clearance: 0
+//       near: true
 //       points:
 //         - { at: [10, 5], heading: 90, team: 1, archetype: humvee, world: flat }
 struct spawn_rules {
@@ -286,6 +318,9 @@ struct spawn_rules {
   double ford_depth = 0.3;
   double keel_clearance = 0.3;
   double shore_clearance = 0.0;
+  // An avatar joining from the same document's world may start where it walked there (its
+  // spawn_near, holon_sync.h; ARIADNE_WORLDS.md section 18.11). False: every joiner takes a point.
+  bool near_ok = true; // `near` is a macro in windef.h
   bool operator==(const spawn_rules &) const = default;
 };
 bool spawn_policy_known(const std::string &policy);
@@ -388,6 +423,47 @@ constexpr int kMaxVehicleStartCount = 256;
 constexpr int kMaxFleetCount = 4096;
 constexpr int kMaxFleetRally = 64;
 
+// People the world starts with (world: avatars: start:; ARIADNE_WORLDS.md section 18.4, OW3): a
+// person the server owns, a body like a participant's, whose driver is a navigator (nav@1) or
+// nothing (none: it stands where it starts). `count` (1 to 256) of avatar archetype `archetype`
+// ("" the first person), named `name` (with " 1", " 2", ... when count is more than one), on
+// `team`, coloured `color` (rgb in [0, 1]; none: the team's), walking at up to `speed` m/s
+// (at most its controller's max_speed, world_rules::policy_of). At (`x`, `y`) facing `heading`
+// (degrees from +x) when `placed`, else at a free point drawn from `seed`. Where it walks: to
+// `goal` and stays there, along `route` (back to its first point and round again with `loop`),
+// or, with neither, from one free point to the next (wander). A point counts as reached within
+// `reach` m. Its navigator is nav@1 on the person's own size and pace, steering by `policy`: "" or
+// builtin (the built-in net), or a .cvcnav's path (as a vehicle's policy:).
+//
+//   world:
+//     avatars:
+//       start:
+//         - { count: 6, team: 1 }                                  # wanderers
+//         - { name: guard, at: [10, 4], route: [[10, 4], [40, 4]], loop: true, speed: 1.2 }
+//         - { name: waiter, at: [0, 0], driver: none }
+struct person_start {
+  std::string archetype, name;
+  int count = 1;
+  int team = 0;
+  bool has_color = false;
+  std::array<double, 3> color{0.8, 0.8, 0.8};
+  std::string driver = "nav@1"; // nav@1 | none
+  std::string policy;           // "" (builtin) or a .cvcnav's path
+  double speed = 1.4;
+  bool placed = false;
+  double x = 0.0, y = 0.0;
+  bool has_heading = false;
+  double heading = 0.0;
+  bool has_goal = false;
+  double gx = 0.0, gy = 0.0;
+  std::vector<std::array<double, 2>> route;
+  bool loop = false;
+  double reach = 1.0;
+  unsigned long long seed = 0;
+  bool operator==(const person_start &) const = default;
+};
+constexpr int kMaxPersonStartCount = 256;
+
 struct world_rules {
   world_physics physics;
   std::vector<avatar_archetype> archetypes{avatar_archetype{}};
@@ -408,6 +484,9 @@ struct world_rules {
   std::string vehicle_poses;
   // The vehicles the world starts with (world: vehicles: start:), in order; none by default.
   std::vector<vehicle_start> vehicle_starts;
+  // The people it starts with (world: avatars: start:), in order; none by default. Not one of the
+  // room's rules sections: the relay runs them, and clients see them as it shows them.
+  std::vector<person_start> person_starts;
   // Where they start (world: spawns:).
   spawn_rules spawns;
   // What avatar() and controller() give when the lists above are empty: the default person and
@@ -430,6 +509,10 @@ struct world_rules {
   // walker@2 when that is missing).
   const avatar_controller &controller_of(const avatar_archetype &a) const;
   const avatar_controller *find_controller(const std::string &id) const;
+  // The policy an avatar on controller C moves and spends under: the room's `policy` with C's own
+  // keys put in (avatar_controller::policy).
+  avatar_policy policy_of(const avatar_controller &c) const { return c.policy.over(policy); }
+  avatar_policy policy_of(const avatar_archetype &a) const { return policy_of(controller_of(a)); }
 };
 
 world_rules default_world_rules();
@@ -455,15 +538,26 @@ std::string check_world_rules(const world_rules &rules);
 //                                   # avatar's until its participant picks another
 //         person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
 //                   controllers: [walker@2] }
+//       start:                      # people the world starts with (person_start)
+//         - { count: 6, team: 1, speed: 1.4 }
 //       policy:                     # each key given replaces the default
 //         max_speed: 4.0
 //         allow_vertical: false
 //         energy: { enabled: true, force_max: 840, power_max: 1200, power_rest: 300,
-//                   reserve_max: 30000, transport_cost: 0.2, empty: rest, recover_fraction: 0.25 }
+//                   reserve_max: 30000, transport_cost: 0.2, run_cost: 0.4, empty: rest,
+//                   recover_fraction: 0.25 }
 //     controllers:                  # added to (or replacing, by id) the defaults walker@1, @2
-//       walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, wade_depth: 0.3,
+//       walker@2: { kernel: walker, version: 2, params: { walk_speed: 2.0, run_speed: 4.0,
+//                   wade_depth: 0.3,
 //                   swim_depth: 1.2, wade_slow: 0.6, swim_speed: 1.0, swim_sprint: 1.8,
 //                   swim_force: 300, dive_speed: 0.8, climb_height: 0.6, swim_cost: 0.8 } }
+//       humanoid@1:
+//         kernel: humanoid
+//         version: 1
+//         params: { max_vx: 1.0, walk_speed: 0.8 }
+//         policy:                   # its own, over avatars: policy: (avatar_policy_override):
+//           max_speed: 1.0          # the same keys, each optional; one left out, or given as
+//           energy: { reserve_max: 500000, power_rest: 0 }   # ~, is the room's
 //     vehicles:
 //       archetypes:                 # the vehicles a spawn may pick, in this order
 //         humvee:
@@ -479,6 +573,13 @@ std::string check_world_rules(const world_rules &rules);
 // onto WARNINGS when given, and so is avatars: catalog:, which the relay's seeded catalog still
 // stands in for.
 std::string parse_world_block(const Value &content, world_rules &rules,
+                              std::vector<std::string> *warnings = nullptr);
+// The same block as a change to RULES in force (an admin's server.rules): a controller it names
+// that RULES has is amended, not replaced -- its kernel and version kept unless given, each param
+// given replaced and the rest kept, each policy key given replaced (~ puts the room's back,
+// `policy: ~` all of them) and the rest kept. Everything else as parse_world_block. On an error
+// RULES may be half changed: amend a copy.
+std::string amend_world_block(const Value &content, world_rules &rules,
                               std::vector<std::string> *warnings = nullptr);
 
 // The world: block's parser (register_ari_block) on `app`; idempotent. Without it the loader

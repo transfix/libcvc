@@ -350,7 +350,8 @@ public:
 
   // A typed write: the value takes dataTypeName<T>() as its type name, and, as with
   // valueWithType(), a change of type alone is a change. A string literal or char pointer is text,
-  // not a typed value: as with value(v), equal text is no change.
+  // not a typed value: its type name is "std::string", as value(v)'s, and as with value(v), equal
+  // text is no change. (It was the array's or pointer's own type name, such as "char [5]".)
   template <class T> state &value(const T &v) {
     std::string str_value = boost::lexical_cast<std::string>(v);
     constexpr bool is_text =
@@ -385,7 +386,11 @@ public:
       }
     }
 
-    const std::string type_name = _ctx.dataTypeName<T>(); // the app's lock, outside the node's
+    // The app's lock, outside the node's. A char array or pointer is "std::string" (a lone char
+    // keeps its own type name, "char").
+    constexpr bool is_char_string = is_text && std::is_pointer_v<std::decay_t<T>>;
+    const std::string type_name =
+        is_char_string ? std::string("std::string") : _ctx.dataTypeName<T>();
     {
       boost::mutex::scoped_lock lock(_mutex);
 
@@ -569,7 +574,7 @@ public:
   // m. For the root, relative paths are full names, so a document of the root reads the same as
   // before, and ptree(pt) still loads the nested trees older versions wrote. Older versions keyed
   // a subtree's document by full names: load such a document into the root. json(), save() and
-  // restore() are the same as JSON.
+  // restore() are the same as JSON, and keep type names too (below); ptree() keeps values only.
   boost::property_tree::ptree ptree();
   operator boost::property_tree::ptree() { return ptree(); }
   void ptree(const boost::property_tree::ptree &);
@@ -578,7 +583,10 @@ public:
   //
   // The document is written and read by state_json_writer / state_json_reader
   // (cvc/state/state_json.h), whose walks state_exec's state-json and state-from-json run a
-  // slice per scheduler step. The text is what write_json(ptree()) writes, and the reader keeps
+  // slice per scheduler step. Without typed values the text is what write_json(ptree()) writes.
+  // A typed value's type name (value<T>(), valueWithType()) goes in a last ".types" entry, and
+  // json(j) and restore() give the value that type again; readers that don't know the entry,
+  // older libcvc's and boost's read_json() with ptree(pt), skip it and load text. The reader keeps
   // read_json()'s grammar, but its container stack is on the heap, so a deeply nested document
   // costs no native stack. A malformed document sets nothing.
   std::string json();

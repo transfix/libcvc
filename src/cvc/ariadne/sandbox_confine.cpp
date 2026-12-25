@@ -28,6 +28,33 @@
 // clang-format off: tlhelp32.h needs windows.h before it
 #include <tlhelp32.h>
 // clang-format on
+#elif defined(CVC_SANDBOX_CONFINE_LINUX)
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fstream>
+#include <random>
+#include <sched.h>
+#include <signal.h>
+#include <sstream>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#if __has_include(<linux/seccomp.h>)
+#include <linux/seccomp.h>
+#endif
+extern char **environ; // the shell's, which systemd-run and busctl find the user's bus by
 #endif
 
 namespace cvc::ariadne::sandbox_confine {
@@ -48,6 +75,133 @@ template <class Policy> bool policy_of(HANDLE process, PROCESS_MITIGATION_POLICY
 }
 
 } // namespace
+#elif defined(CVC_SANDBOX_CONFINE_LINUX)
+namespace {
+
+// Landlock's first system call (Linux 5.13), numbered alike on every architecture, and its flag
+// that asks for the ABI version.
+constexpr long kLandlockCreateRuleset = 444;
+constexpr unsigned kLandlockVersion = 1u;
+
+long landlock_abi() { return syscall(kLandlockCreateRuleset, nullptr, 0, kLandlockVersion); }
+
+// Whether the kernel takes the filter ari-sandbox installs (src/ari-sandbox/confine.cpp, written
+// for x86-64 and aarch64) with each action it uses.
+bool seccomp_filters() {
+#if (defined(__x86_64__) || defined(__aarch64__)) && defined(SECCOMP_GET_ACTION_AVAIL) &&          \
+    defined(SECCOMP_RET_KILL_PROCESS)
+  if (prctl(PR_GET_SECCOMP, 0, 0, 0, 0) < 0)
+    return false; // a kernel without seccomp
+  for (std::uint32_t action : {static_cast<std::uint32_t>(SECCOMP_RET_KILL_PROCESS),
+                               static_cast<std::uint32_t>(SECCOMP_RET_TRAP),
+                               static_cast<std::uint32_t>(SECCOMP_RET_ERRNO)})
+    if (syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action) != 0)
+      return false;
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool write_proc(const char *path, const char *text) {
+  const int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0)
+    return false;
+  const std::size_t n = std::strlen(text);
+  const bool ok = write(fd, text, n) == static_cast<ssize_t>(n);
+  close(fd);
+  return ok;
+}
+
+// In the namespaces' child: what ari-sandbox does at its warm-up's end, short of the pivot. The
+// first directory of these that exists takes the tmpfs (confine.cpp tries them in this order).
+bool mounts_here() {
+  if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0)
+    return false;
+  for (const char *dir : {"/tmp", "/mnt", "/proc"})
+    if (mount("ari-sandbox", dir, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k") == 0)
+      return true;
+  return false;
+}
+
+// Whether a process in namespaces of its own may mount there ("tested by use", 4.7: Ubuntu 24.04's
+// AppArmor lets the clone succeed and strips its capabilities).
+bool user_namespaces_work() {
+  LinuxPlan maps;
+  plan(maps);
+  const long pid = syscall(SYS_clone, static_cast<unsigned long>(namespace_flags()) | SIGCHLD,
+                           nullptr, nullptr, nullptr, nullptr);
+  if (pid < 0)
+    return false;
+  if (pid == 0)
+    _exit(write_maps(maps.uid_map.c_str(), maps.gid_map.c_str()) && mounts_here() ? 0 : 1);
+  int st = 0;
+  while (waitpid(static_cast<pid_t>(pid), &st, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+std::string read_text(const std::string &path) {
+  std::ifstream in(path);
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
+}
+
+// The value of a "Name:\tvalue" line of /proc/<pid>/status, trimmed.
+std::string status_field(const std::string &status, const std::string &name) {
+  std::istringstream in(status);
+  std::string line;
+  while (std::getline(in, line))
+    if (line.size() > name.size() && line.compare(0, name.size(), name) == 0 &&
+        line[name.size()] == ':') {
+      std::size_t a = name.size() + 1;
+      while (a < line.size() && std::isspace(static_cast<unsigned char>(line[a])))
+        ++a;
+      std::size_t b = line.size();
+      while (b > a && std::isspace(static_cast<unsigned char>(line[b - 1])))
+        --b;
+      return line.substr(a, b - a);
+    }
+  return {};
+}
+
+// The soft limit of the row `name` of /proc/<pid>/limits ("Max open files"): -1 for unlimited, -2
+// when there is no such row.
+long long soft_limit(const std::string &limits, const std::string &name) {
+  std::istringstream in(limits);
+  std::string line;
+  while (std::getline(in, line))
+    if (line.compare(0, name.size(), name) == 0) {
+      std::istringstream rest(line.substr(name.size()));
+      std::string soft;
+      rest >> soft;
+      return soft == "unlimited" ? -1 : std::atoll(soft.c_str());
+    }
+  return -2;
+}
+
+std::string link_of(const std::string &path) {
+  char buf[256];
+  const ssize_t n = readlink(path.c_str(), buf, sizeof(buf));
+  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string();
+}
+
+bool empty_dir(const std::string &path) {
+  DIR *d = opendir(path.c_str());
+  if (!d)
+    return false;
+  int entries = 0;
+  while (const dirent *e = readdir(d))
+    if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0)
+      ++entries;
+  closedir(d);
+  return entries == 0;
+}
+
+std::string errno_text() { return std::strerror(errno); }
+
+} // namespace
 #endif
 
 bool platform_confines() {
@@ -55,10 +209,517 @@ bool platform_confines() {
   // Windows 10's: a system that knows the child process policy.
   PROCESS_MITIGATION_CHILD_PROCESS_POLICY children{};
   return policy_of(GetCurrentProcess(), ProcessChildProcessPolicy, children);
+#elif defined(CVC_SANDBOX_CONFINE_LINUX)
+  // seccomp always; for files, Landlock (one system call to ask) or, without it, namespaces in
+  // which a process can mount (a child to try).
+  return seccomp_filters() && (landlock_abi() >= 1 || user_namespaces_work());
 #else
   return false;
 #endif
 }
+
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+int namespace_flags() {
+  return CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
+}
+
+void plan(LinuxPlan &out) {
+  out.uid_map = "0 " + std::to_string(geteuid()) + " 1";
+  out.gid_map = "0 " + std::to_string(getegid()) + " 1";
+}
+
+bool write_maps(const char *uid_map, const char *gid_map) {
+  write_proc("/proc/self/setgroups", "deny"); // absent before Linux 3.19, which needs no deny
+  return write_proc("/proc/self/uid_map", uid_map) && write_proc("/proc/self/gid_map", gid_map);
+}
+
+pid_t namespace_child(pid_t init) {
+  const std::string id = std::to_string(init);
+  {
+    std::ifstream in("/proc/" + id + "/task/" + id + "/children");
+    long long child = 0;
+    if (in >> child && child > 0)
+      return static_cast<pid_t>(child);
+  }
+  // A kernel without CONFIG_PROC_CHILDREN: the process whose parent is `init`.
+  DIR *d = opendir("/proc");
+  if (!d)
+    return 0;
+  pid_t found = 0;
+  while (const dirent *e = readdir(d)) {
+    if (!std::isdigit(static_cast<unsigned char>(e->d_name[0])))
+      continue;
+    std::ifstream stat(std::string("/proc/") + e->d_name + "/stat");
+    std::string line;
+    if (!std::getline(stat, line))
+      continue;
+    const std::size_t close = line.rfind(')');
+    if (close == std::string::npos || close + 2 > line.size())
+      continue;
+    std::istringstream rest(line.substr(close + 2));
+    char state = 0;
+    long long ppid = 0;
+    if (rest >> state >> ppid && ppid == init) {
+      found = static_cast<pid_t>(std::atoll(e->d_name));
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+bool check(pid_t pid, bool namespaces, bool landlock, std::string &why) {
+  const std::string at = "/proc/" + std::to_string(pid) + "/";
+  const std::string status = read_text(at + "status");
+  if (status.empty()) {
+    why = "its status could not be read";
+    return false;
+  }
+  if (status_field(status, "NoNewPrivs") != "1") {
+    why = "it may gain privileges (no_new_privs is off)";
+    return false;
+  }
+  if (status_field(status, "Seccomp") != "2") {
+    why = "its system calls are not filtered";
+    return false;
+  }
+  const std::string limits = read_text(at + "limits");
+  const long long files = soft_limit(limits, "Max open files");
+  if (files < 0 || files > 16 || soft_limit(limits, "Max core file size") != 0 ||
+      soft_limit(limits, "Max file size") != 0) {
+    why = "its rlimits are not set";
+    return false;
+  }
+  if (namespaces) {
+    for (const char *ns : {"user", "mnt", "pid", "net", "ipc", "uts"}) {
+      const std::string its = link_of(at + "ns/" + ns);
+      const std::string ours = link_of(std::string("/proc/self/ns/") + ns);
+      if (its.empty() || ours.empty()) {
+        why = std::string("its ") + ns + " namespace could not be read";
+        return false;
+      }
+      if (its == ours) {
+        why = std::string("it shares the shell's ") + ns + " namespace";
+        return false;
+      }
+    }
+    if (!landlock && !empty_dir(at + "root/")) {
+      why = "its root is not an empty file system";
+      return false;
+    }
+    return true;
+  }
+  if (!landlock) {
+    why = "it has no file sandbox (no namespaces and no Landlock)";
+    return false;
+  }
+  return true;
+}
+
+std::uint64_t data_bytes(pid_t pid) {
+  const std::string v =
+      status_field(read_text("/proc/" + std::to_string(pid) + "/status"), "VmData");
+  return v.empty() ? 0 : std::strtoull(v.c_str(), nullptr, 10) * 1024; // "1234 kB"
+}
+
+bool set_data_limit(pid_t pid, std::uint64_t bytes, std::string &why) {
+  rlimit was{};
+  if (prlimit(pid, RLIMIT_DATA, nullptr, &was) != 0) {
+    why = "its data limit could not be read: " + errno_text();
+    return false;
+  }
+  rlimit now = was;
+  now.rlim_cur = bytes ? static_cast<rlim_t>(bytes) : was.rlim_max;
+  if (was.rlim_max != RLIM_INFINITY && now.rlim_cur > was.rlim_max) {
+    why = "its hard data limit is below " + std::to_string(bytes >> 20) + " MiB";
+    return false;
+  }
+  if (prlimit(pid, RLIMIT_DATA, &now, nullptr) != 0) {
+    why = "its data limit could not be set: " + errno_text();
+    return false;
+  }
+  return true;
+}
+
+// ---- SH17e-3 the launcher's delegated cgroup -----------------------------------------------
+
+namespace {
+
+constexpr const char *kCgroupRoot = "/sys/fs/cgroup";
+
+bool write_text(const std::string &path, const std::string &text, std::string &why) {
+  const int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    why = path + ": " + errno_text();
+    return false;
+  }
+  const ssize_t n = write(fd, text.data(), text.size());
+  const int e = errno;
+  close(fd);
+  if (n != static_cast<ssize_t>(text.size())) {
+    why = path + ": " + (n < 0 ? std::string(std::strerror(e)) : std::string("a short write"));
+    return false;
+  }
+  return true;
+}
+
+// Its cgroup v2 path from the hierarchy's root ("/user.slice/..."); empty for none.
+std::string cgroup_of(pid_t pid) {
+  std::istringstream in(read_text("/proc/" + std::to_string(pid) + "/cgroup"));
+  std::string line;
+  while (std::getline(in, line))
+    if (line.compare(0, 3, "0::") == 0)
+      return line.substr(3);
+  return {};
+}
+
+// Whether the space-separated list `words` (cgroup.controllers) has `word`.
+bool has_word(const std::string &words, const std::string &word) {
+  std::istringstream in(words);
+  std::string w;
+  while (in >> w)
+    if (w == word)
+      return true;
+  return false;
+}
+
+// A program on the shell's PATH, or in /usr/bin or /bin; found before any fork.
+std::string find_program(const char *name) {
+  const char *path = std::getenv("PATH");
+  const std::string dirs = std::string(path ? path : "") + ":/usr/bin:/bin";
+  std::size_t at = 0;
+  while (at < dirs.size()) {
+    const std::size_t end = std::min(dirs.find(':', at), dirs.size());
+    const std::string dir = dirs.substr(at, end - at);
+    at = end + 1;
+    if (dir.empty() || dir[0] != '/')
+      continue;
+    const std::string file = dir + "/" + name;
+    if (access(file.c_str(), X_OK) == 0)
+      return file;
+  }
+  return {};
+}
+
+// The shell's environment, for systemd-run and busctl, which find the user's manager through
+// XDG_RUNTIME_DIR. A shell started outside a login session (cron, a CI runner) has none, though
+// the user's manager runs there when the user lingers: its usual directory is named for them.
+std::vector<std::string> helper_env() {
+  std::vector<std::string> out;
+  bool runtime = false;
+  for (char **e = environ; e && *e; ++e) {
+    out.emplace_back(*e);
+    if (out.back().compare(0, 16, "XDG_RUNTIME_DIR=") == 0)
+      runtime = true;
+  }
+  if (!runtime) {
+    const std::string dir = "/run/user/" + std::to_string(getuid());
+    struct stat st {};
+    if (stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid())
+      out.push_back("XDG_RUNTIME_DIR=" + dir);
+  }
+  return out;
+}
+
+// Starts `argv` (argv[0] a full path) with `env`, /dev/null its stdin and its stdout and stderr
+// `out` (or /dev/null), in a session of its own, dying with the thread that starts it. Its pid, or
+// -1.
+pid_t start_helper(std::vector<std::string> argv, std::vector<std::string> env, int out) {
+  std::vector<char *> av, ev;
+  for (std::string &a : argv)
+    av.push_back(a.data());
+  av.push_back(nullptr);
+  for (std::string &e : env)
+    ev.push_back(e.data());
+  ev.push_back(nullptr);
+  const int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+  long max_fd = sysconf(_SC_OPEN_MAX);
+  if (max_fd < 0 || max_fd > 65536)
+    max_fd = 65536;
+  const pid_t parent = getpid();
+  const pid_t pid = fork();
+  if (pid == 0) { // only async-signal-safe calls from here
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != parent)
+      _exit(127);
+    setsid();
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, nullptr);
+    const int to = out >= 0 ? out : nul;
+    if (nul >= 0)
+      dup2(nul, 0);
+    if (to >= 0) {
+      dup2(to, 1);
+      dup2(to, 2);
+    }
+    bool closed = false;
+#if defined(SYS_close_range)
+    closed = syscall(SYS_close_range, 3u, ~0u, 0u) == 0;
+#endif
+    if (!closed)
+      for (long fd = 3; fd < max_fd; ++fd)
+        close(static_cast<int>(fd));
+    execve(av[0], av.data(), ev.data());
+    _exit(127);
+  }
+  if (nul >= 0)
+    close(nul);
+  return pid;
+}
+
+// What `fd` (non-blocking) has now, appended to `said`.
+void drain(int fd, std::string &said) {
+  char buf[512];
+  ssize_t n = 0;
+  while (fd >= 0 && (n = read(fd, buf, sizeof(buf))) > 0)
+    said.append(buf, static_cast<std::size_t>(n));
+}
+
+// The last line of what a helper said, for a reason.
+std::string last_line(const std::string &said) {
+  const std::size_t end = said.find_last_not_of(" \n\r\t");
+  if (end == std::string::npos)
+    return {};
+  const std::size_t nl = said.rfind('\n', end);
+  const std::size_t begin = nl == std::string::npos ? 0 : nl + 1;
+  return said.substr(begin, end + 1 - begin);
+}
+
+// A pipe for what a helper says: the shell's end non-blocking, both close-on-exec.
+bool helper_pipe(int fds[2]) {
+  if (pipe2(fds, O_CLOEXEC) != 0)
+    return false;
+  fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+  return true;
+}
+
+} // namespace
+
+CgroupScope::~CgroupScope() { stop(); }
+
+void CgroupScope::stop() {
+  if (holder_ > 0) {
+    ::kill(holder_, SIGKILL);
+    int st = 0;
+    while (waitpid(holder_, &st, 0) < 0 && errno == EINTR) {
+    }
+    holder_ = -1;
+  }
+  ok_ = false;
+}
+
+bool CgroupScope::open(std::string &why) {
+  if (!tried_) {
+    tried_ = true;
+    ok_ = open_now(why_);
+    if (!ok_)
+      stop();
+  }
+  why = why_;
+  return ok_;
+}
+
+bool CgroupScope::open_now(std::string &why) {
+  if (access((std::string(kCgroupRoot) + "/cgroup.controllers").c_str(), R_OK) != 0) {
+    why = std::string("no cgroup v2 hierarchy at ") + kCgroupRoot;
+    return false;
+  }
+  const std::string run = find_program("systemd-run"), sleeper = find_program("sleep");
+  if (run.empty() || sleeper.empty()) {
+    why = run.empty() ? "no systemd-run" : "no sleep";
+    return false;
+  }
+  busctl_ = find_program("busctl");
+  env_ = helper_env();
+  std::random_device rd;
+  std::ostringstream name;
+  name << "ari-sandbox-" << getpid() << "-" << std::hex << rd() << ".scope";
+  unit_ = name.str();
+  int fds[2] = {-1, -1};
+  if (!helper_pipe(fds)) {
+    why = "a pipe: " + errno_text();
+    return false;
+  }
+  // systemd-run asks the user's systemd for the scope with itself in it, then runs sleep there.
+  holder_ = start_helper({run, "--user", "--scope", "--quiet", "--collect", "-p", "Delegate=yes",
+                          "--unit=" + unit_, "--description=ari-sandbox processes", "--", sleeper,
+                          "infinity"},
+                         env_, fds[1]);
+  close(fds[1]);
+  if (holder_ < 0) {
+    why = "systemd-run could not be started: " + errno_text();
+    close(fds[0]);
+    return false;
+  }
+  std::string said, at;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (;;) {
+    drain(fds[0], said);
+    at = cgroup_of(holder_);
+    if (at.size() > unit_.size() && at.compare(at.size() - unit_.size(), unit_.size(), unit_) == 0)
+      break;
+    int st = 0;
+    if (waitpid(holder_, &st, WNOHANG) == holder_) {
+      holder_ = -1;
+      drain(fds[0], said);
+      const std::string line = last_line(said);
+      why = "systemd-run made no scope" + (line.empty() ? std::string() : ": " + line);
+      close(fds[0]);
+      return false;
+    }
+    if (std::chrono::steady_clock::now() >= until) {
+      why = "systemd-run made no scope in 10 s";
+      close(fds[0]);
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  close(fds[0]); // sleep writes nothing
+  path_ = std::string(kCgroupRoot) + at;
+  // Delegate=yes gives the user the scope's cgroup.procs and cgroup.subtree_control.
+  if (access((path_ + "/cgroup.subtree_control").c_str(), W_OK) != 0 ||
+      access((path_ + "/cgroup.procs").c_str(), W_OK) != 0) {
+    why = "its scope was not delegated (" + path_ + ")";
+    return false;
+  }
+  const std::string controllers = read_text(path_ + "/cgroup.controllers");
+  if (!has_word(controllers, "memory")) {
+    why = "its scope has no memory controller (" + path_ + ": " + last_line(controllers) + ")";
+    return false;
+  }
+  pids_ = has_word(controllers, "pids");
+  cpu_ = has_word(controllers, "cpu");
+  // No process may stay beside child cgroups that have controllers: the holder moves to its own.
+  const std::string hold = path_ + "/hold";
+  if (mkdir(hold.c_str(), 0755) != 0 && errno != EEXIST) {
+    why = hold + ": " + errno_text();
+    return false;
+  }
+  if (!write_text(hold + "/cgroup.procs", std::to_string(holder_), why) ||
+      !write_text(path_ + "/cgroup.subtree_control", "+memory", why))
+    return false;
+  // Each of the others where the kernel enables it (cpu not, say, beside a realtime process).
+  std::string ignored;
+  pids_ = pids_ && write_text(path_ + "/cgroup.subtree_control", "+pids", ignored);
+  cpu_ = cpu_ && write_text(path_ + "/cgroup.subtree_control", "+cpu", ignored);
+  return true;
+}
+
+std::string CgroupScope::make(const std::string &prefix, const CgroupLimits &limits,
+                              std::string &why) {
+  if (!ok_) {
+    why = why_.empty() ? std::string("no scope") : why_;
+    return {};
+  }
+  const std::string dir = path_ + "/" + prefix + "-" + std::to_string(++made_);
+  if (mkdir(dir.c_str(), 0755) != 0) {
+    why = dir + ": " + errno_text();
+    return {};
+  }
+  bool ok = true;
+  // Past memory.max it is killed, not paged out (a kernel without swap accounting has no file).
+  if (access((dir + "/memory.swap.max").c_str(), F_OK) == 0)
+    ok = write_text(dir + "/memory.swap.max", "0", why);
+  // The kernel kills all of it at its memory.max, its namespace's init with its child (Linux 4.19).
+  std::string ignored;
+  write_text(dir + "/memory.oom.group", "1", ignored);
+  if (ok && pids_ && limits.tasks)
+    ok = write_text(dir + "/pids.max", std::to_string(limits.tasks), why);
+  if (ok && cpu_ && limits.cpus > 0) {
+    constexpr long long period = 100000; // microseconds, the kernel's default
+    const long long quota = std::max<long long>(1000, std::llround(limits.cpus * period));
+    ok = write_text(dir + "/cpu.max", std::to_string(quota) + " " + std::to_string(period), why);
+  }
+  if (!ok) {
+    rmdir(dir.c_str());
+    return {};
+  }
+  return dir;
+}
+
+bool CgroupScope::enter(const std::string &cgroup, pid_t pid, std::string &why) {
+  std::string direct;
+  if (write_text(cgroup + "/cgroup.procs", std::to_string(pid), direct))
+    return true;
+  // The shell's cgroup and the scope share no ancestor the user may write (an ssh session's, a
+  // service's): the user's systemd moves it, asking PID 1 where it must.
+  if (!ok_ || busctl_.empty() || cgroup.compare(0, path_.size(), path_) != 0) {
+    why = direct + (busctl_.empty() ? "; no busctl" : "");
+    return false;
+  }
+  int fds[2] = {-1, -1};
+  if (!helper_pipe(fds)) {
+    why = direct + "; a pipe: " + errno_text();
+    return false;
+  }
+  const pid_t h = start_helper({busctl_, "--user", "call", "org.freedesktop.systemd1",
+                                "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                                "AttachProcessesToUnit", "ssau", unit_, cgroup.substr(path_.size()),
+                                "1", std::to_string(pid)},
+                               env_, fds[1]);
+  close(fds[1]);
+  std::string said;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  int st = 0;
+  while (h > 0) {
+    drain(fds[0], said);
+    const pid_t r = waitpid(h, &st, WNOHANG);
+    if (r == h || (r < 0 && errno != EINTR))
+      break;
+    if (std::chrono::steady_clock::now() >= until) {
+      ::kill(h, SIGKILL);
+      while (waitpid(h, &st, 0) < 0 && errno == EINTR) {
+      }
+      said += "\nbusctl did not answer in 10 s";
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  drain(fds[0], said);
+  close(fds[0]);
+  if (in_cgroup(pid, cgroup))
+    return true;
+  const std::string line = last_line(said);
+  why = direct + "; systemd did not move it" + (line.empty() ? std::string() : ": " + line);
+  return false;
+}
+
+bool set_cgroup_memory(const std::string &cgroup, std::uint64_t bytes, std::string &why) {
+  return write_text(cgroup + "/memory.max", bytes ? std::to_string(bytes) : std::string("max"),
+                    why);
+}
+
+std::uint64_t cgroup_memory(const std::string &cgroup) {
+  return std::strtoull(read_text(cgroup + "/memory.current").c_str(), nullptr, 10);
+}
+
+bool cgroup_oom_killed(const std::string &cgroup, bool *at_its_limit) {
+  std::istringstream in(read_text(cgroup + "/memory.events"));
+  std::string key;
+  unsigned long long n = 0;
+  bool killed = false, limit = false;
+  while (in >> key >> n) {
+    if ((key == "oom_kill" || key == "oom_group_kill") && n > 0)
+      killed = true;
+    if (key == "oom" && n > 0)
+      limit = true;
+  }
+  if (at_its_limit)
+    *at_its_limit = limit;
+  return killed;
+}
+
+bool in_cgroup(pid_t pid, const std::string &cgroup) {
+  const std::string at = cgroup_of(pid);
+  return !at.empty() && std::string(kCgroupRoot) + at == cgroup;
+}
+
+void remove_cgroup(const std::string &cgroup) {
+  if (!cgroup.empty())
+    rmdir(cgroup.c_str());
+}
+#endif
 
 #if defined(_WIN32)
 namespace {

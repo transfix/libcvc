@@ -18,6 +18,7 @@
 #include <cvc/ariadne/stream/stream_registry.h> // process_scope_of: SH17d-7c
 #include <cvc/ariadne/stream_intrinsics.h>
 #include <cvc/core/app.h>                    // exec_scheduler warm, slot: the closers
+#include <cvc/image/image_decode.h>          // (raster-paint): a picture from its bytes
 #include <cvc/state/state.h>                 // SEPARATOR: a scope under another
 #include <cvc/state/state_exec/async_host.h> // ictx.host->parking_scheduler(): the caller's group
 #include <cvc/state/state_exec/builtins.h>   // register_fn
@@ -571,6 +572,59 @@ void bind_raster_intrinsics(cvc::app &app, const std::shared_ptr<se::environment
                        "' must be a colour map (viridis, magma, plasma, inferno, turbo, jet, "
                        "parula, gray)");
           return se::value_t(true);
+        });
+
+    // (raster-paint H PICTURE [x y] [{over}]) -> { ok w h }: a picture's encoded bytes (a reply's
+    // body), a PNG or a JPEG by its signature, not a name (as a sandboxed document's pictures
+    // must be), within decode_image's limits, painted with its top-left at x y (0 0 when left
+    // out), and marked; w h are its size. With "over" #t each of its pixels goes over the
+    // raster's by its alpha, so a transparent one leaves what was there. A picture that is not
+    // one or does not decode paints nothing.
+    se::builtins::register_fn(
+        env, "raster-paint", [find](std::span<const se::value_t> args) -> se::value_t {
+          std::string why;
+          sx::raster_stream *r = find("raster-paint", args, why);
+          if (!r)
+            return err(why);
+          const std::string *bytes = nullptr;
+          if (args.size() > 1) {
+            if (const auto *b = std::get_if<se::bytes_value>(&args[1].v))
+              bytes = &b->data;
+            else if (const auto *s = std::get_if<std::string>(&args[1].v))
+              bytes = s;
+          }
+          constexpr const char *usage =
+              "raster-paint: (raster-paint H PICTURE [x y] [{over}]), PICTURE a picture's bytes";
+          if (!bytes)
+            return err(usage);
+          long x = 0, y = 0;
+          bool over = false;
+          for (std::size_t k = 2; k < args.size(); ++k) {
+            const se::list_ptr *lp = std::get_if<se::list_ptr>(&args[k].v);
+            const se::dict_ptr *op = std::get_if<se::dict_ptr>(&args[k].v);
+            if (lp && *lp && (*lp)->size() == 2) {
+              x = get_int(&(**lp)[0], 0);
+              y = get_int(&(**lp)[1], 0);
+            } else if (op && *op) {
+              const se::value_t *o = dict_get(**op, "over");
+              const bool *ob = o ? std::get_if<bool>(&o->v) : nullptr;
+              over = ob ? *ob : get_int(o, 0) != 0;
+            } else {
+              return err(usage);
+            }
+          }
+          const bool png = bytes->compare(0, 8, "\x89PNG\r\n\x1a\n", 8) == 0;
+          const bool jpeg = bytes->compare(0, 3, "\xff\xd8\xff", 3) == 0;
+          if (!png && !jpeg)
+            return err("raster-paint: the picture is not a PNG or a JPEG");
+          const cvc::image img = cvc::decode_image(bytes->data(), bytes->size(), &why);
+          if (img.empty())
+            return err("raster-paint: " + why);
+          r->paint(img, static_cast<int>(std::clamp<long>(x, -(1L << 20), 1L << 20)),
+                   static_cast<int>(std::clamp<long>(y, -(1L << 20), 1L << 20)), over);
+          return se::make_dict({{"ok", se::value_t(true)},
+                                {"w", se::value_t(static_cast<int64_t>(img.width()))},
+                                {"h", se::value_t(static_cast<int64_t>(img.height()))}});
         });
 
     // (raster-publish H) -> the frame's number (0: nothing was painted since the last one).

@@ -1446,7 +1446,11 @@ the shipped documents already load, and anything else is refused with a notifica
 
 - documents: `.ari` and `.aria` (below);
 - pictures: PNG and JPEG;
-- models: glTF (`.glb`) and OFF;
+- models: glTF (`.glb`), OFF, and PLY and STL (added 2026-12-21 for ariadne-components' earth,
+  whose globe and sphere are PLY files: each names no other file and is read from its bytes as a
+  stranger's, as a `.glb` is). Not `.obj`, `.gltf`, `.dae` or `.fbx`: each can name another file
+  (an `.obj` its `.mtl`), which Assimp's read from memory still opens from the disk, wherever the
+  name points (its `MemoryIOSystem` hands any name but its own to the file system);
 - volumes: RawIV and MRC;
 - contours (`.contour`, `.ser`, `.cvcc`) and VolumeGridRover point classes (`.vgr`);
 - JSON, a heightfield's `terrain.json` among it, and PDB molecules (`.pdb`, and PDBx/mmCIF's
@@ -1462,9 +1466,9 @@ browser host, arigl-web, has the browser's sandbox around all of it already.
 *As built in SH12*, the fuzzing started: `src/cvc/tests/fuzz/` holds one libFuzzer harness per
 reader, in that order: `fuzz_media_ffmpeg` (FFmpeg from memory as the player opens it, its seed a
 fragmented MP4 its own encoder makes), `fuzz_image_decode` (`decode_image` and
-`decode_image_animation`), `fuzz_data_model` (the data store's mesh decoder: `.glb` through the
-in-memory model reader, `.off` through libcvc's), `fuzz_data_volume` (RawIV and MRC through the
-volume decoder), `fuzz_ari_yaml` (yaml-cpp and the loader, `load_string`) and `fuzz_archive`
+`decode_image_animation`), `fuzz_data_model` (the data store's mesh decoder: `.glb`, and since
+2026-12-21 `.ply` and `.stl`, through the in-memory model reader, `.off` through libcvc's),
+`fuzz_data_volume` (RawIV and MRC through the volume decoder), `fuzz_ari_yaml` (yaml-cpp and the loader, `load_string`) and `fuzz_archive`
 (`cvc::archive::unpack`, which SH13's strict `.aria` reader builds on). Each makes its own seeds
 in code. Built with `CVC_FUZZ_LIBFUZZER=ON` (clang) each is a libFuzzer target with
 AddressSanitizer; otherwise each links a small deterministic mutator, and ctest runs a smoke pass
@@ -2007,6 +2011,13 @@ main_window:
   [ARIADNE_SHELL_SH18b.md](ARIADNE_SHELL_SH18b.md) adds the user's own permission, an application
   holding `request.main_window` asking with `(app-set-main-window LOOK)` and the user answering,
   remembered per application, shown and revoked in *Permissions...*.
+- **A canvas** (*designed, not built*): [ARIADNE_CANVAS.md](ARIADNE_CANVAS.md) section 5 adds a
+  sixth kind, `show: canvas`, a display list the outermost document keeps in its state and draws
+  behind every window, with pointer handlers of its own; SH18b's LOOK refuses it, and an
+  application shows one only by taking over the main view.
+- **Themes** (*designed, not built*): [ARIADNE_THEMES.md](ARIADNE_THEMES.md) adds an *Appearance*
+  section above this one (a theme's colours, style and fonts, dark, light or following the system)
+  and `show: theme`, the chosen theme's own look for the main window; SH18b's LOOK refuses it too.
 
 **How each kind is drawn.** The Runtime reads the block once a frame, before the menu bar, into a
 pure description (`MainWindow`, in a new `main_window.h`), resolves its picture, and hands the

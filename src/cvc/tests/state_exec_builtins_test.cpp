@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cvc/state/state_exec/builtins.h>
@@ -64,6 +65,114 @@ TEST_F(BuiltinsTest, DivByZeroThrows) {
 
 TEST_F(BuiltinsTest, ModIntegers) {
   EXPECT_EQ(std::get<int64_t>(call("%", {int64_t{10}, int64_t{3}}).v), 1);
+}
+
+// ─── Bits ──────────────────────────────────────────────────────────────────
+
+TEST_F(BuiltinsTest, BitAndOrXorFoldFromTheLeft) {
+  EXPECT_EQ(std::get<int64_t>(call("bit-and", {int64_t{0b1100}, int64_t{0b1010}}).v), 0b1000);
+  EXPECT_EQ(std::get<int64_t>(call("bit-or", {int64_t{0b1100}, int64_t{0b1010}}).v), 0b1110);
+  EXPECT_EQ(std::get<int64_t>(call("bit-xor", {int64_t{0b1100}, int64_t{0b1010}}).v), 0b0110);
+  EXPECT_EQ(std::get<int64_t>(call("bit-xor", {int64_t{0xFF}, int64_t{0x0F}, int64_t{0x01}}).v),
+            0xF1);
+  // ints are 64-bit two's complement
+  EXPECT_EQ(std::get<int64_t>(call("bit-and", {int64_t{-1}, int64_t{0xFF}}).v), 0xFF);
+  EXPECT_EQ(std::get<int64_t>(call("bit-not", {int64_t{0}}).v), -1);
+}
+
+TEST_F(BuiltinsTest, BitOpsTakeIntsOnly) {
+  try {
+    call("bit-xor", {int64_t{1}, 1.5});
+    FAIL() << "a float was taken";
+  } catch (const dsl_error &e) {
+    EXPECT_EQ(e.class_name(), "TypeError");
+  }
+  EXPECT_THROW(call("bit-and", {int64_t{1}}), std::runtime_error); // two or more
+  EXPECT_THROW(call("bit-not", {value_t{std::string("1")}}), std::runtime_error);
+}
+
+TEST_F(BuiltinsTest, Shifts) {
+  EXPECT_EQ(std::get<int64_t>(call("shift-left", {int64_t{1}, int64_t{4}}).v), 16);
+  EXPECT_EQ(std::get<int64_t>(call("shift-right", {int64_t{0xF0}, int64_t{4}}).v), 0x0F);
+  // the bits past 64 dropped; the sign kept going down (rounded toward minus infinity)
+  EXPECT_EQ(std::get<int64_t>(call("shift-left", {int64_t{3}, int64_t{63}}).v), INT64_MIN);
+  EXPECT_EQ(std::get<int64_t>(call("shift-right", {int64_t{-1}, int64_t{63}}).v), -1);
+  EXPECT_EQ(std::get<int64_t>(call("shift-right", {int64_t{-5}, int64_t{1}}).v), -3);
+  for (int64_t n : {int64_t{-1}, int64_t{64}}) {
+    try {
+      call("shift-left", {int64_t{1}, n});
+      FAIL() << "shift " << n << " was taken";
+    } catch (const dsl_error &e) {
+      EXPECT_EQ(e.class_name(), "ValueError");
+    }
+  }
+}
+
+// The NMDC $Lock -> $Key step these were added for: XOR with the byte before, then the nibbles
+// swapped.
+TEST_F(BuiltinsTest, BitsComputeANibbleSwappedXor) {
+  const int64_t a = 0x45, b = 0x58; // 'E', 'X'
+  const int64_t x = std::get<int64_t>(call("bit-xor", {a, b}).v);
+  const int64_t hi = std::get<int64_t>(
+      call("bit-and", {std::get<int64_t>(call("shift-left", {x, int64_t{4}}).v), int64_t{0xF0}}).v);
+  const int64_t lo = std::get<int64_t>(call("shift-right", {x, int64_t{4}}).v);
+  EXPECT_EQ(std::get<int64_t>(call("bit-or", {hi, lo}).v), 0xD1); // 0x1D, its nibbles swapped
+}
+
+// C's spellings (Joe, 2026-12-20) are the same functions as the long names.
+TEST_F(BuiltinsTest, TheCSpellingsAreTheBitFunctions) {
+  const std::pair<const char *, const char *> same[] = {
+      {"&", "bit-and"},      {"|", "bit-or"}, {"^", "bit-xor"}, {"<<", "shift-left"},
+      {">>", "shift-right"}, {"==", "="},     {"&&", "and"},    {"||", "or"}};
+  for (const auto &[c, name] : same)
+    EXPECT_EQ(to_string(call(c, {int64_t{12}, int64_t{3}})),
+              to_string(call(name, {int64_t{12}, int64_t{3}})))
+        << c;
+  EXPECT_EQ(std::get<int64_t>(call("~", {int64_t{5}}).v),
+            std::get<int64_t>(call("bit-not", {int64_t{5}}).v));
+  EXPECT_EQ(std::get<int64_t>(call("<<", {int64_t{1}, int64_t{4}}).v), 16);
+  EXPECT_EQ(std::get<int64_t>(call("~", {int64_t{0}}).v), -1);
+  EXPECT_TRUE(std::get<bool>(call("==", {int64_t{2}, int64_t{2}}).v));
+  EXPECT_FALSE(std::get<bool>(call("==", {int64_t{2}, 2.0}).v)) << "as =: an int is never a float";
+}
+
+// (at x i j ...) is x[i][j]: a list by an int index, a dict by a string key.
+TEST_F(BuiltinsTest, AtIndexesListsAndDicts) {
+  const value_t row = make_list({value_t{int64_t{10}}, value_t{int64_t{20}}});
+  EXPECT_EQ(std::get<int64_t>(call("at", {row, int64_t{1}}).v), 20);
+  const value_t grid = make_list({row, row});
+  EXPECT_EQ(std::get<int64_t>(call("at", {grid, int64_t{1}, int64_t{0}}).v), 10);
+  const value_t cfg = call("dict", {std::string("w"), int64_t{640}});
+  EXPECT_EQ(std::get<int64_t>(call("at", {cfg, std::string("w")}).v), 640);
+  const auto class_of = [&](std::vector<value_t> args) {
+    try {
+      call("at", std::move(args));
+    } catch (const dsl_error &e) {
+      return e.class_name();
+    }
+    return std::string("no error");
+  };
+  EXPECT_EQ(class_of({row, int64_t{2}}), "IndexError");
+  EXPECT_EQ(class_of({row, int64_t{-1}}), "IndexError");
+  EXPECT_EQ(class_of({cfg, std::string("h")}), "KeyError");
+  EXPECT_EQ(class_of({row, std::string("w")}), "TypeError");
+  EXPECT_EQ(class_of({cfg, int64_t{0}}), "TypeError");
+  EXPECT_EQ(class_of({int64_t{5}, int64_t{0}}), "TypeError");
+  EXPECT_THROW(call("at", {row}), std::runtime_error); // an index or more
+}
+
+// (set-at x i ... k v) sets the last index in what the others reach, as set-nth or set-attr.
+TEST_F(BuiltinsTest, SetAtSetsTheLastIndex) {
+  const value_t row = make_list({value_t{int64_t{1}}, value_t{int64_t{2}}});
+  const value_t grid = make_list({row});
+  EXPECT_EQ(std::get<int64_t>(call("set-at", {grid, int64_t{0}, int64_t{1}, int64_t{9}}).v), 9);
+  EXPECT_EQ(to_string(grid), "((1 9))");
+  const value_t cfg = call("dict", {});
+  call("set-at", {cfg, std::string("w"), int64_t{640}});
+  EXPECT_EQ(std::get<int64_t>(call("at", {cfg, std::string("w")}).v), 640);
+  EXPECT_THROW(call("set-at", {row, int64_t{5}, int64_t{0}}), std::runtime_error);
+  EXPECT_THROW(call("set-at", {int64_t{5}, int64_t{0}, int64_t{0}}), std::runtime_error);
+  EXPECT_THROW(call("set-at", {row, int64_t{0}}), std::runtime_error); // an index and a value
 }
 
 // ─── Comparison ────────────────────────────────────────────────────────────
@@ -1066,4 +1175,78 @@ TEST(UnparseBuiltin, WhatHasNoTextIsAValueError) {
   EXPECT_EQ(error_class("(unparse)"), "TypeError");
   // A list that contains itself.
   EXPECT_EQ(error_class("(begin (set l (list 1 2)) (set-nth l 0 l) (unparse l))"), "ValueError");
+}
+
+// ─── print: control characters (the ariadne-stdio design, S3; F1) ─────────
+
+// Text, tabs and newlines pass as they are, in any script, and so does a carriage return just
+// before a newline.
+TEST(PrintEscape, KeepsTextTabsAndNewlines) {
+  EXPECT_EQ(escape_controls("plain"), "plain");
+  EXPECT_EQ(escape_controls("a\tb\nc"), "a\tb\nc");
+  EXPECT_EQ(escape_controls("dos\r\nline"), "dos\r\nline");
+  EXPECT_EQ(escape_controls("h\xc3\xa9llo \xe4\xb8\xad \xf0\x9f\x98\x80"), // é, a CJK one, an emoji
+            "h\xc3\xa9llo \xe4\xb8\xad \xf0\x9f\x98\x80");
+  EXPECT_EQ(escape_controls("\xef\xbf\xbd"), "\xef\xbf\xbd"); // U+FFFD itself is text
+  EXPECT_EQ(escape_controls(""), "");
+}
+
+// What drives a terminal is written as \xNN: ESC and BEL (an OSC 2 title, an OSC 52 clipboard
+// write), a bare carriage return, NUL, DEL, a C1 control in its UTF-8 form, and the bytes that
+// are not UTF-8 (a lone 0x9b is an 8-bit CSI to some terminals).
+TEST(PrintEscape, WritesControlsAsHex) {
+  EXPECT_EQ(escape_controls("\x1b]2;pwned\x07"), "\\x1b]2;pwned\\x07");
+  EXPECT_EQ(escape_controls("\x1b]52;c;aGk=\x1b\\"), "\\x1b]52;c;aGk=\\x1b\\");
+  EXPECT_EQ(escape_controls("\x1b[2J\x1b[H"), "\\x1b[2J\\x1b[H");
+  EXPECT_EQ(escape_controls("over\rwrite"), "over\\x0dwrite");
+  EXPECT_EQ(escape_controls("end\r"), "end\\x0d");
+  EXPECT_EQ(escape_controls(std::string("a\0b", 3)), "a\\x00b");
+  EXPECT_EQ(escape_controls("\x7f"), "\\x7f");
+  EXPECT_EQ(escape_controls(std::string("\xc2\x9b") + "31m"), "\\xc2\\x9b31m"); // U+009B, CSI
+  EXPECT_EQ(escape_controls("\xc2\x85"), "\\xc2\\x85");                         // U+0085, NEL
+  EXPECT_EQ(escape_controls("\xc2\xa0"), "\xc2\xa0");                           // U+00A0 is text
+  EXPECT_EQ(escape_controls(std::string("\x9b") + "2J"), "\\x9b2J");
+  EXPECT_EQ(escape_controls("\xff\xfe"), "\\xff\\xfe");
+  EXPECT_EQ(escape_controls("\xe2\x82"), "\\xe2\\x82");          // cut short
+  EXPECT_EQ(escape_controls("\xc0\xaf"), "\\xc0\\xaf");          // overlong '/'
+  EXPECT_EQ(escape_controls("\xed\xa0\x80"), "\\xed\\xa0\\x80"); // a surrogate
+}
+
+// make_print makes the line builtin_print writes, for a scalar and for a compound argument (the
+// data job), and hands it to its sink: nothing goes to stdout.
+TEST(PrintEscape, MakePrintHandsTheBuiltinsLineToItsSink) {
+  const char *const programs[] = {"(print \"a\" 1 2.5 nil)", "(print \"x\" (list 1 \"y\"))",
+                                  "(print (dict \"k\" (list 1 2)))", "(print)"};
+  for (const char *program : programs) {
+    stackless_evaluator plain(builtins::make_default_environment());
+    testing::internal::CaptureStdout();
+    plain.evaluate_script(program);
+    std::string want = testing::internal::GetCapturedStdout();
+    ASSERT_FALSE(want.empty()) << program;
+    want.pop_back(); // the newline
+    if (!want.empty() && want.back() == '\r')
+      want.pop_back();
+
+    std::vector<std::string> lines;
+    environment_ptr env = builtins::make_default_environment();
+    builtins::register_fn(env, "print",
+                          make_print([&lines](std::string line) { lines.push_back(line); }));
+    stackless_evaluator ev(env);
+    testing::internal::CaptureStdout();
+    ev.evaluate_script(program);
+    EXPECT_EQ(testing::internal::GetCapturedStdout(), "") << program;
+    ASSERT_EQ(lines.size(), 1u) << program;
+    EXPECT_EQ(lines[0], want) << program;
+  }
+}
+
+// To a pipe or a file a line goes as it is (gtest's capture is a file): the user built that
+// pipeline, and its consumer decides.
+TEST(PrintEscape, StdoutThatIsNotATerminalTakesTheBytes) {
+  testing::internal::CaptureStdout();
+  print_to_stdout("\x1b[31mred\x1b[0m");
+  print_to_stdout("\x1b]2;t\x07", /*raw=*/true);
+  std::string out = testing::internal::GetCapturedStdout();
+  out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+  EXPECT_EQ(out, "\x1b[31mred\x1b[0m\n\x1b]2;t\x07\n");
 }
