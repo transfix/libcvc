@@ -725,6 +725,70 @@ def test_a_binary_stream_gets_bytes():
     assert b.getvalue() == b'"text"\n\x00\xff\n', b.getvalue()
 
 
+class _Trickle(io.RawIOBase):
+    """A raw stream that takes at most `most` bytes a call, as a Windows console's raw stream
+    (python -u) or a pipe's FileIO may: its write returns how many it took, or None (it would
+    block) when `most` is None."""
+
+    def __init__(self, most):
+        super().__init__()
+        self.most = most
+        self.data = bytearray()
+        self.calls = 0
+
+    def writable(self):
+        return True
+
+    def write(self, b):
+        self.calls += 1
+        if self.most is None:
+            return None
+        n = min(len(b), self.most)
+        self.data += bytes(b[:n])
+        return n
+
+
+def test_a_raw_stream_that_takes_part_of_a_write_gets_the_rest():
+    ex = pycvc.Exec(pycvc.make_app())
+    ex.register_fn("raw", lambda: b"\x00\xff" * 20 + b"\n")
+    line = "x" * 100
+    raw = _Trickle(7)
+    assert ex.run('(begin (print "%s") (msg-send "stdout" (raw)) 0)' % line, stdout=raw) == "0"
+    assert bytes(raw.data) == b'"' + line.encode() + b'"\n' + b"\x00\xff" * 20 + b"\n", bytes(raw.data)
+    assert raw.calls > 2, raw.calls
+
+    # A text stream whose .buffer is raw (sys.stdout under python -u): its bytes messages too.
+    class Text:
+        def __init__(self):
+            self.buffer = _Trickle(7)
+            self.text = []
+
+        def write(self, s):
+            self.text.append(s)
+            return len(s)
+
+        def flush(self):
+            pass
+
+    text = Text()
+    assert ex.run('(begin (print "a") (msg-send "stdout" (raw)) 0)', stdout=text) == "0"
+    assert "".join(text.text) == '"a"\n', text.text
+    assert bytes(text.buffer.data) == b"\x00\xff" * 20 + b"\n", bytes(text.buffer.data)
+
+
+def test_a_raw_stream_that_would_block_fails_run():
+    # None from a raw write means it took nothing and would block: run() raises rather than
+    # losing the message, as a BufferedWriter over the same stream would.
+    ex = pycvc.Exec(pycvc.make_app())
+    try:
+        ex.run('(begin (print "x") 1)', stdout=_Trickle(None))
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("a raw stream that would block must end run() with BlockingIOError")
+    assert ex.run("(+ 1 1)") == "2"
+
+
 def test_a_long_str_line_is_cut_between_characters():
     # 30000 euro signs are 90000 bytes, and 65536 is not a multiple of 3: a cut at 64 KiB would
     # split a character, and its pieces would be lone surrogates a strict encode refuses.
