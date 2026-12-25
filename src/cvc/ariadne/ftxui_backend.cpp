@@ -623,6 +623,8 @@ cvc::image compose_main_window(const cvc::ariadne::MainWindow &look, const cvc::
   return out;
 }
 
+// ARIADNE_CANVAS.md 5.1 the main window's canvas: its picture's key among the canvases.
+constexpr const char *kMainCanvas = "mw|canvas";
 // The published name the composed main window goes by: not a name a document can publish.
 constexpr const char *kMainWindowImage = "\x1F"
                                          "main_window";
@@ -1583,6 +1585,8 @@ struct FtxuiBackend::Impl {
   // the document draws none (the host's background shows), and what it was composed from.
   std::string main_bg, main_key;
   PixCache main_px; // its pixel modes' resampling
+  // ARIADNE_CANVAS.md 5.1 a canvas it shows: its picture's key in `canvases`, "" for none.
+  std::string main_canvas;
   long z_top = 0;
   std::unordered_map<std::string, fx::Box> boxes; // node-based: reflect() keeps references
   std::map<std::string, Picture> images;
@@ -1612,6 +1616,9 @@ struct FtxuiBackend::Impl {
     ImageFit bg_fit = ImageFit::Cover;
     float bg_opacity = 1.0f;
     float fill[3] = {0, 0, 0};
+    // ARIADNE_CANVAS.md 5.1 the main window's colour, opaque under everything (its background too)
+    bool has_floor = false;
+    float floor[3] = {0, 0, 0};
     bool operator==(const CanvasSig &) const = default;
   };
   struct CanvasPic {
@@ -1967,6 +1974,17 @@ struct FtxuiBackend::Impl {
            static_cast<float>(std::max(1, cell_w()));
   }
 
+  // ARIADNE_CANVAS.md 5.1 the main window's canvas: the screen's cells, as many as a canvas takes
+  // (a Sixel picture's within the rasterizer's side, as FtxuiBackend::canvas keeps one).
+  void main_canvas_cells(int &cols, int &rows) const {
+    cols = std::clamp(term_w, 1, kCanvasMaxCells);
+    rows = std::clamp(term_h, 1, kCanvasMaxCells);
+    if (mode() == ImageMode::Sixel) {
+      cols = std::min(cols, std::max(1, canvas_raster_side / cell_w()));
+      rows = std::min(rows, std::max(1, canvas_raster_side / cell_h()));
+    }
+  }
+
   // A canvas that fills (CanvasSpec::fill): the room of the window it is in, measured on the frame
   // before as a filling table's is. Down: from where it starts in the window's body to the view's
   // bottom, less what the body has after it, `share` of that; only a window with a height of its
@@ -2025,6 +2043,57 @@ struct FtxuiBackend::Impl {
     return p.straight.data();
   }
 
+  // What canvas `spec` shows in `cols` x `rows` cells in mode `md`: the raster's size (the
+  // rasterizer's largest, aspect kept), the maps from canvas units to the box's px (a column
+  // cell_px_w, a row canvas_row_px) and on to the raster's, the pictures and the background; it is
+  // rasterized again only when that changes.
+  CanvasSig canvas_sig(const CanvasSpec &spec, int cols, int rows, ImageMode md,
+                       CanvasAffine &to_box, CanvasAffine &to_raster) const {
+    const float box_w = static_cast<float>(cols) * static_cast<float>(opt.cell_px_w);
+    const float box_h = static_cast<float>(rows) * canvas_row_px();
+    int rw = 0, rh = 0;
+    raster_size(cols, rows, md, rw, rh);
+    if (rw > canvas_raster_side || rh > canvas_raster_side) {
+      const double k = std::min(double(canvas_raster_side) / rw, double(canvas_raster_side) / rh);
+      rw = std::clamp(static_cast<int>(rw * k), 1, canvas_raster_side);
+      rh = std::clamp(static_cast<int>(rh * k), 1, canvas_raster_side);
+    }
+    to_box = spec.map_for(box_w, box_h);
+    const double sx = rw / static_cast<double>(box_w), sy = rh / static_cast<double>(box_h);
+    to_raster = CanvasAffine{to_box.a * sx, to_box.b * sy, to_box.c * sx,
+                             to_box.d * sy, to_box.e * sx, to_box.f * sy};
+    CanvasSig sig;
+    sig.revision = spec.revision;
+    const double map[6] = {to_raster.a, to_raster.b, to_raster.c,
+                           to_raster.d, to_raster.e, to_raster.f};
+    std::copy(map, map + 6, sig.map);
+    sig.rw = rw;
+    sig.rh = rh;
+    sig.cols = cols;
+    sig.rows = rows;
+    sig.mode = md;
+    sig.row_px = canvas_row_px();
+    for (const auto &[src, name] : spec.pictures) {
+      const auto it = name.empty() ? images.end() : images.find(name);
+      sig.pictures.emplace_back(src + '\x1F' + name, it == images.end() ? -1L : it->second.gen);
+    }
+    std::sort(sig.pictures.begin(), sig.pictures.end());
+    if (spec.has_background) {
+      const Backdrop &bd = spec.background;
+      sig.has_bg = true;
+      sig.bg_fill = bd.has_fill;
+      std::copy(bd.fill, bd.fill + 3, sig.fill);
+      sig.bg_opacity = bd.opacity;
+      sig.bg_fit = bd.fit;
+      if (!bd.image.empty() && bd.terminal != BackdropTerminal::Off) {
+        sig.bg_image = bd.image;
+        const auto it = images.find(bd.image);
+        sig.bg_gen = it == images.end() ? -1L : it->second.gen;
+      }
+    }
+    return sig;
+  }
+
   // Rasterize canvas `spec` into `cv` (its picture, its cells, its texts as cells), as `sig` says:
   // the primitives mapped by `to_raster` into sig.rw x sig.rh px, their texts placed by `to_box`
   // in the box's px (a column cell_px_w px, a row sig.row_px).
@@ -2041,6 +2110,10 @@ struct FtxuiBackend::Impl {
     CanvasColor under{0.0f, 0.0f, 0.0f, 0.0f};
     if (sig.has_bg && sig.bg_fill)
       under = CanvasColor{sig.fill[0], sig.fill[1], sig.fill[2], sig.bg_opacity};
+    if (sig.has_floor) // the background's colour over it: every pixel is opaque
+      under = CanvasColor{under.r * under.a + sig.floor[0] * (1.0f - under.a),
+                          under.g * under.a + sig.floor[1] * (1.0f - under.a),
+                          under.b * under.a + sig.floor[2] * (1.0f - under.a), 1.0f};
     if (!sig.bg_image.empty()) {
       CanvasImage im;
       im.image = "\x1F" + sig.bg_image; // a published name, not a shape's src
@@ -3351,6 +3424,17 @@ struct FtxuiBackend::Impl {
   // The backdrop as a screen-filling image, or nullptr: the document's main window (§5.31),
   // composed for this screen, else the host's (set_background).
   fx::Element backdrop() {
+    if (!main_canvas.empty()) { // ARIADNE_CANVAS.md 5.1 its canvas over its colour, as made
+      const auto it = canvases.find(main_canvas);
+      if (it != canvases.end() && it->second.draw) {
+        CanvasPic &cv = it->second;
+        std::shared_ptr<PixelGfx> g;
+        if (pixel_mode(cv.sig.mode))
+          g = pixel_image(main_canvas, cv.pic, cv.pic.px, cv.sig.cols, cv.sig.rows, cv.sig.mode,
+                          false, 16);
+        return std::make_shared<CanvasNode>(cv.draw, std::move(g), cv.sig.cols);
+      }
+    }
     if (!main_bg.empty()) {
       const auto mw = images.find(main_bg);
       if (mw != images.end() && !mw->second.rgb.empty()) {
@@ -3477,6 +3561,7 @@ Capabilities FtxuiBackend::capabilities() const {
 void FtxuiBackend::begin_frame() {
   Impl &m = *m_;
   m.main_bg.clear(); // §5.31 drawn again this frame, or not at all
+  m.main_canvas.clear();
   m.stack.clear();
   m.stack.emplace_back(); // the root list
   m.ids.clear();
@@ -6083,49 +6168,10 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   // it, size:'s cut at the view's edge, so that room is never last frame's width fed back.
   const int min_cols = across ? std::min(ask, max_cols) : cols;
   const float box_w = static_cast<float>(cols) * cpw, box_h = static_cast<float>(rows) * rpx;
-  int rw = 0, rh = 0;
-  m.raster_size(cols, rows, md, rw, rh);
-  if (rw > canvas_raster_side || rh > canvas_raster_side) { // the rasterizer's largest, aspect kept
-    const double k = std::min(double(canvas_raster_side) / rw, double(canvas_raster_side) / rh);
-    rw = std::clamp(static_cast<int>(rw * k), 1, canvas_raster_side);
-    rh = std::clamp(static_cast<int>(rh * k), 1, canvas_raster_side);
-  }
-  // Canvas units to the box's px, and on to the raster's.
-  const CanvasAffine to_box = spec.map_for(box_w, box_h);
-  const double sx = rw / static_cast<double>(box_w), sy = rh / static_cast<double>(box_h);
-  const CanvasAffine to_raster{to_box.a * sx, to_box.b * sy, to_box.c * sx,
-                               to_box.d * sy, to_box.e * sx, to_box.f * sy};
-
-  // What it shows: drawn again only when that changed, and only in a walk that is drawn.
-  Impl::CanvasSig sig;
-  sig.revision = spec.revision;
-  const double map[6] = {to_raster.a, to_raster.b, to_raster.c,
-                         to_raster.d, to_raster.e, to_raster.f};
-  std::copy(map, map + 6, sig.map);
-  sig.rw = rw;
-  sig.rh = rh;
-  sig.cols = cols;
-  sig.rows = rows;
-  sig.mode = md;
-  sig.row_px = rpx;
-  for (const auto &[src, name] : spec.pictures) {
-    const auto it = name.empty() ? m.images.end() : m.images.find(name);
-    sig.pictures.emplace_back(src + '\x1F' + name, it == m.images.end() ? -1L : it->second.gen);
-  }
-  std::sort(sig.pictures.begin(), sig.pictures.end());
-  if (spec.has_background) {
-    const Backdrop &bd = spec.background;
-    sig.has_bg = true;
-    sig.bg_fill = bd.has_fill;
-    std::copy(bd.fill, bd.fill + 3, sig.fill);
-    sig.bg_opacity = bd.opacity;
-    sig.bg_fit = bd.fit;
-    if (!bd.image.empty() && bd.terminal != BackdropTerminal::Off) {
-      sig.bg_image = bd.image;
-      const auto it = m.images.find(bd.image);
-      sig.bg_gen = it == m.images.end() ? -1L : it->second.gen;
-    }
-  }
+  // What it shows (canvas units to the box's px, and on to the raster's): drawn again only when
+  // that changed, and only in a walk that is drawn.
+  CanvasAffine to_box, to_raster;
+  Impl::CanvasSig sig = m.canvas_sig(spec, cols, rows, md, to_box, to_raster);
   Impl::CanvasPic &cv = m.canvases[id];
   cv.used = m.walks;
   CanvasEvent ev;
@@ -6252,6 +6298,28 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
   // a terminal without colour draws no picture behind the windows (§5.12).
   if (mw.look.show == MainWindowShow::Scene || md == ImageMode::Mono)
     return;
+  // ARIADNE_CANVAS.md 5.1 a canvas: rasterized as a window's canvas is (make_canvas), across the
+  // screen's cells, with the colour under it and under its own background, so every cell is drawn;
+  // its texts are cells over it. Again only when what it shows changed, and never in a walk only
+  // an event drives (that one's tree is not drawn).
+  if (mw.look.show == MainWindowShow::Canvas && mw.canvas) {
+    const CanvasSpec &spec = *mw.canvas;
+    int cc = 0, cr = 0;
+    s.main_canvas_cells(cc, cr);
+    CanvasAffine to_box, to_raster;
+    Impl::CanvasSig sig = s.canvas_sig(spec, cc, cr, md, to_box, to_raster);
+    sig.has_floor = true;
+    std::copy(mw.look.color.begin(), mw.look.color.end(), sig.floor);
+    Impl::CanvasPic &cv = s.canvases[kMainCanvas];
+    cv.used = s.walks;
+    if (!cv.draw || (!(cv.sig == sig) && !s.feeding)) {
+      std::string warning = s.make_canvas(cv, std::move(sig), spec, to_box, to_raster);
+      if (mw.canvas_warning)
+        *mw.canvas_warning = std::move(warning);
+    }
+    s.main_canvas = kMainCanvas;
+    return;
+  }
   const int cols = std::max(1, s.term_w), rows = std::max(1, s.term_h);
   int w = 0, h = 0;
   s.raster_size(cols, rows, md, w, h);
@@ -6276,6 +6344,18 @@ void FtxuiBackend::draw_main_window(const MainWindowDraw &mw) {
     set_image(kMainWindowImage, composed);
   }
   s.main_bg = kMainWindowImage;
+}
+
+std::array<float, 4> FtxuiBackend::main_window_area() const {
+  const Impl &s = *m_;
+  if (s.mode() == ImageMode::Mono)
+    return {0.0f, 0.0f, 1.0f, 1.0f}; // nothing drawn, nothing to point at
+  int cols = 0, rows = 0;
+  s.main_canvas_cells(cols, rows);
+  const float rpx = s.canvas_row_px();
+  // The pointer: cell_px_w x cell_px_h a cell (input_events); a canvas row is rpx px.
+  return {static_cast<float>(cols * s.opt.cell_px_w), static_cast<float>(rows) * rpx, 1.0f,
+          static_cast<float>(s.opt.cell_px_h) / rpx};
 }
 
 void FtxuiBackend::set_background(const std::string &image_name) {
@@ -7312,6 +7392,7 @@ ColorEdit FtxuiBackend::color(const char *, const float[3]) { return {}; }
 void FtxuiBackend::set_image(const std::string &, const cvc::image &) {}
 void FtxuiBackend::clear_image(const std::string &) {}
 void FtxuiBackend::draw_main_window(const MainWindowDraw &) {}
+std::array<float, 4> FtxuiBackend::main_window_area() const { return {0.0f, 0.0f, 1.0f, 1.0f}; }
 void FtxuiBackend::set_background(const std::string &) {}
 int FtxuiBackend::screen_width() const { return 0; }
 int FtxuiBackend::screen_height() const { return 0; }

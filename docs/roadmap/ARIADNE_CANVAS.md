@@ -974,10 +974,12 @@ refuses an expression: the list is the document's own state, read where it is wr
 `canvas:` map's handlers (`pick:`, `pointer:`, `on:`, `tooltip:` and the six `on_*`) are loaded by
 `parse_widget` as a canvas widget's (`MainWindowSpec::canvas`), so the main window's canvas and a
 window's run one code path: `emit_main_canvas` builds a `CanvasContext` like `Kind::Canvas`'s under
-the instance `main_window`, with the box `Backend::main_window_area()` (new: the display in UI px
-and the scale; ImGui's `io.DisplaySize`) and a `draw` hook (new on `CanvasContext`) that hands the
-spec to `draw_main_window` in `MainWindowDraw::canvas`. ImGui draws it on the background draw list
-after the colour, through the same `draw_canvas_on` as a window's canvas.
+the instance `main_window`, with the box `Backend::main_window_area()` (new: the display in the
+document's px and how many of the pointer's units make one across and down; ImGui's
+`io.DisplaySize` at the UI's scale) and a `draw` hook (new on `CanvasContext`) that hands the spec
+to `draw_main_window` in `MainWindowDraw::canvas`, the rasterizer's warning coming back through
+`MainWindowDraw::canvas_warning`. ImGui draws it on the background draw list after the colour,
+through the same `draw_canvas_on` as a window's canvas.
 
 Input: `note_main_view_input` (the host thread, before the drain) keeps the pointer's state over no
 window. A left press with `ui` unset starts a gesture, a move past 3 px makes it a drag, and the
@@ -993,22 +995,31 @@ Refused: SH18b's LOOK refuses `show: canvas` and every `canvas` or `canvas.*` ke
 written (`read_look`); `shares:` refuses an entry at or above `<bind>.canvas.bind`, with the reason
 in its warning (`parse_shares`'s guarded keys, beside `override` and `change`).
 
-Terminals: FTXUI composes the main window's backdrop from the look (`compose_main_window`), and
-tvision draws its desktop from the same picture. Until CV3's canvas raster is in those backends,
-both compose only the colour under a canvas, while `shows` already says `canvas`, as it will when
-they draw it. CV3's backends are the canvas session's; drawing the main window's canvas there
-(FTXUI's backdrop as the core's picture with its texts as cells, tvision's desktop) and CV5's two
-host tests for them follow on top of CV3.
+Terminals: FTXUI rasterizes the canvas as a window's canvas is (CV3's `make_canvas`), across the
+screen's cells: half-blocks, or Kitty, Sixel and iTerm2 pixels, with its texts as cells over them.
+The main window's colour is a floor under the canvas and under its own background (`CanvasSig`'s
+`has_floor`), so every cell is drawn. The picture is kept under its own key among the canvases and
+is drawn as the backdrop (a `CanvasNode` under everything). It is rasterized again only when what it
+shows changed, never in a walk only an event drives. `canvas_sig`, factored out of
+`FtxuiBackend::canvas`, builds both signatures. The area is the screen in a canvas's px (a column
+`cell_px_w`, a row `canvas_row_px`), and the pointer is `cell_px_w` x `cell_px_h` a cell, hence the
+two scales; a mono terminal has none. A press over no window reaches the document unused, as on
+ImGui: one in a window's body is the window's. tvision's desktop is the hosted backend's background
+body, so it draws the same backdrop. A move over a window is not taken by the UI in a terminal, so
+the canvas sees the pointer hover there; a click there is the window's.
 
 Tests: `ariadne_main_window_test` (the leaves' round trip with `canvas.*`; a leaf that does not
 parse; LOOK's refusals; the recording backend gets the canvas with the box's px, and a press over no
 window runs `on_click:` with the shape and `pick:`'s point while a press a window took does not, a
-leaf naming another list showing it; a terminal gets it, a mono terminal shows `none`);
-`ariadne_contributes_test` (`shares:` refusing `canvas.bind` and a key above it, sharing its view);
-the golden `canvas_main_window.ari` and `.png` (icons over a gradient sky, behind a window);
-`examples/ariadne/documents/canvas_desktop.ari`. CV5 keeps its pointer state on the runtime's
-`Impl`, one per runtime, so two apps never share it; the two-app test runs `MainWindowCanvas` in two
-`cvc::app`s on two threads, both orders.
+leaf naming another list showing it; a terminal gets it, a mono terminal shows `none`; FTXUI drawing
+the canvas behind a window, its colour, shapes and text as cells, a click over no window naming the
+shape at the cell's middle and a click in the window not; tvision's desktop showing it with the
+window apart); `ariadne_contributes_test` (`shares:` refusing `canvas.bind` and a key above it,
+sharing its view); the golden `canvas_main_window.ari` and `.png` (icons over a gradient sky, behind
+a window); `examples/ariadne/documents/canvas_desktop.ari`. CV5 keeps its pointer state on the
+runtime's `Impl`, one per runtime, so two apps never share it, and FTXUI keeps its picture on its
+own backend: `MainWindowCanvas.TwoAppsEachClickTheirOwnOnTheirOwnThread` runs two `cvc::app`s on two
+threads, both orders, each clicking its own shapes.
 
 **CV6, an application's canvas in front** (with Q7 (a)). A mounted document's `main_window: show:
 canvas` read, SH6's *showable* extended, its handlers in its scope. Tests: in

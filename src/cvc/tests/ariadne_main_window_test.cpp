@@ -625,7 +625,7 @@ struct MainCanvasBackend : RecordingBackend {
   int canvases = 0;       // draw_main_window calls with a canvas, this frame
   std::size_t prims = 0;  // its primitives
   float w = 0.0f, h = 0.0f;
-  std::array<float, 3> main_window_area() const override { return {800.0f, 600.0f, 1.0f}; }
+  std::array<float, 4> main_window_area() const override { return {800.0f, 600.0f, 1.0f, 1.0f}; }
   void begin_frame() override {
     RecordingBackend::begin_frame();
     canvases = 0;
@@ -1754,6 +1754,144 @@ TEST(MainWindowTerminal, TvisionDrawsTheMainWindowAsItsDesktop) {
     for (const TermCell &c : row)
       coloured += c.bg.find("48;2;51;153;77") != std::string::npos ? 1 : 0;
   EXPECT_GT(coloured, 100) << "the colour behind the windows, in the desktop's cells";
+  fs::remove_all(dir);
+}
+
+namespace {
+
+// ARIADNE_CANVAS.md 5.1 a desk in a terminal of 80 x 24 cells, 640 x 384 of a canvas's px (8 x 16
+// a cell), one unit a px: home a square over columns 2..11 and rows 2..5, docs a circle about
+// column 20, row 4, a name in row 10, and a window well right of them.
+const char *const kTermCanvasDoc = R"(meta: { name: Desk, min_libcvc: "0.0.0" }
+main_window:
+  bind: desk.mw
+  show: canvas
+  color: "#102030"
+  canvas:
+    bind: desk.icons
+    pick: desk.picked
+    on_click: |
+      (state-set "desk.clicked" (str-concat "+" (get-attr event "shape")))
+state:
+  desk:
+    icons:
+      shapes:
+        home: { kind: rect, x: 16, y: 32, w: 80, h: 64, fill: "#ff0000" }
+        docs: { kind: circle, cx: 160, cy: 64, r: 32, fill: "#00ff00" }
+        name: { kind: text, x: 16, y: 160, text: Desk }
+windows:
+  - window: Notes
+    pos: [400, 160]
+    size: [200, 96]
+    children:
+      - text: notes body
+)";
+
+// The runs of cells in `ansi` (render_to_string's, which names a colour where it changes) whose
+// either colour is RGB `rgb` ("255;0;0").
+int runs_coloured(const std::string &ansi, const std::string &rgb) {
+  int n = 0;
+  for (std::size_t at = ansi.find(";2;" + rgb + "m"); at != std::string::npos;
+       at = ansi.find(";2;" + rgb + "m", at + 1))
+    ++n;
+  for (std::size_t at = ansi.find(";2;" + rgb + ";"); at != std::string::npos;
+       at = ansi.find(";2;" + rgb + ";", at + 1))
+    ++n;
+  return n;
+}
+
+} // namespace
+
+// ARIADNE_CANVAS.md 5.1 FTXUI draws a canvas as its backdrop, rasterized over the colour across
+// the screen's cells with its texts as cells, behind the windows; a click over no window runs the
+// block's on_click: with the shape under the cell's middle, and a click in a window does not.
+TEST(MainWindowTerminal, FtxuiDrawsTheCanvasBehindTheWindowsAndAClickNamesTheShape) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_ftxui_canvas");
+  const fs::path doc = write_doc(dir, "desk.ari", kTermCanvasDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  FtxuiBackend be(o);
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+  be.render_to_string(rt, 80, 24);
+  const std::string text = be.render_to_string(rt, 80, 24);
+  const std::string ansi = be.render_to_string(rt, 80, 24, /*ansi=*/true);
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "canvas");
+  EXPECT_NE(text.find("Desk"), std::string::npos) << "its text, as cells:\n" << text;
+  EXPECT_NE(text.find("notes body"), std::string::npos) << "the window over it";
+  EXPECT_GE(runs_coloured(ansi, "16;32;48"), 24) << "the colour under it, on every row";
+  EXPECT_GE(runs_coloured(ansi, "255;0;0"), 4) << "home's square, on each of its rows";
+  EXPECT_GE(runs_coloured(ansi, "0;255;0"), 4) << "docs' circle, on each of its rows";
+  const std::array<float, 4> area = be.main_window_area();
+  EXPECT_FLOAT_EQ(area[0], 640.0f) << "80 columns of 8 px";
+  EXPECT_FLOAT_EQ(area[1], 384.0f) << "24 rows of 16 px";
+
+  const auto clicked = [&] { return peek(app, "ui.desk.desk.clicked"); };
+  const auto click = [&](int x, int y) {
+    be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Press, x, y, 1));
+    be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Release, x, y, 1));
+  };
+  click(6, 3); // (52, 56): home
+  ASSERT_TRUE(term_until(be, rt, 80, 24, [&] { return !clicked().empty(); })) << "no click ran";
+  EXPECT_EQ(clicked(), "+home");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "home");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.x"), "52") << "the cell's middle, in canvas units";
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.y"), "56");
+  click(20, 4); // (164, 72): docs
+  ASSERT_TRUE(term_until(be, rt, 80, 24, [&] { return clicked() != "+home"; }));
+  EXPECT_EQ(clicked(), "+docs");
+
+  int wx = 0, wy = 0;
+  ASSERT_TRUE(be.find_text("notes body", wx, wy));
+  put(app, "ui.desk.desk.clicked", "");
+  click(wx + 1, wy); // in the window: its own
+  for (int i = 0; i < 5; ++i) {
+    be.render_to_string(rt, 80, 24);
+    rt.drain();
+  }
+  EXPECT_EQ(clicked(), "") << "a click in a window is not the canvas's";
+  fs::remove_all(dir);
+}
+
+// tvision draws a canvas as its desktop: the hosted backend's background body (window ""), the
+// windows apart from it.
+TEST(MainWindowTerminal, TvisionDrawsTheCanvasAsItsDesktop) {
+  if (!TvisionBackend::available())
+    GTEST_SKIP() << "libcvc built without tvision";
+  const TempPath dir("ariadne_main_window_tvision_canvas");
+  const fs::path doc = write_doc(dir, "desk.ari", kTermCanvasDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  TvisionBackend tv(o);
+  art.set_backend(tv);
+  EXPECT_TRUE(art.load(doc.string()).empty());
+  tv.render_to_string(art.runtime(), 80, 24); // the walk that collects the bodies
+  const TermRows rows = tv.render_window("", 80, 24);
+  int floor = 0, red = 0, green = 0;
+  std::string chars;
+  for (const auto &row : rows) {
+    for (const TermCell &c : row) {
+      const std::string both = c.fg + "|" + c.bg;
+      floor += both.find(";2;16;32;48") != std::string::npos ? 1 : 0;
+      red += both.find(";2;255;0;0") != std::string::npos ? 1 : 0;
+      green += both.find(";2;0;255;0") != std::string::npos ? 1 : 0;
+      chars += c.ch;
+    }
+    chars += "\n";
+  }
+  EXPECT_GT(floor, 500) << "the colour under it, in the desktop's cells";
+  EXPECT_GE(red, 30) << "home's square";
+  EXPECT_GE(green, 10) << "docs' circle";
+  EXPECT_NE(chars.find("Desk"), std::string::npos) << "its text, as cells:\n" << chars;
+  EXPECT_EQ(chars.find("notes body"), std::string::npos) << "the window is tvision's own";
   fs::remove_all(dir);
 }
 

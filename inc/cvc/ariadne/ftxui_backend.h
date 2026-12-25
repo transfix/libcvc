@@ -318,7 +318,12 @@ public:
   // set_background's picture: a colour, a gradient (each half-block cell its place's blend) or a
   // picture placed for its fit, in half-blocks, or in real pixels on a kitty, Sixel or iTerm
   // terminal. A scene, or a terminal without colour, draws none (the host's background shows).
+  // A canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1) is rasterized over the colour as a window's
+  // canvas is, across the screen's cells, its texts as cells over it.
   void draw_main_window(const MainWindowDraw &mw) override;
+  // The screen in a canvas's px (a column cell_px_w, a row a canvas row), and the pointer's
+  // (cell_px_w x cell_px_h a cell) per px across and down. None on a terminal without colour.
+  std::array<float, 4> main_window_area() const override;
   // The screen size in cells, as of the last frame drawn (or set_screen_size).
   int screen_width() const;
   int screen_height() const;

@@ -687,13 +687,13 @@ void ImGuiBackend::draw_canvas_on(ImDrawList *dl, const ariadne::CanvasSpec &spe
 
 // ARIADNE_CANVAS.md 5.1 the main window: the display, in the document's px (the UI's scale off),
 // and the pointer (SDL's and the browser's window coordinates, as ImGui's) at the UI's scale.
-std::array<float, 3> ImGuiBackend::main_window_area() const {
+std::array<float, 4> ImGuiBackend::main_window_area() const {
 #ifdef CVC_ENABLE_IMGUI
   if (!ImGui::GetCurrentContext())
-    return {0.0f, 0.0f, 1.0f};
+    return {0.0f, 0.0f, 1.0f, 1.0f};
   const ImGuiIO &io = ImGui::GetIO();
   const float s = ui_scale();
-  return {std::max(io.DisplaySize.x, 0.0f) / s, std::max(io.DisplaySize.y, 0.0f) / s, s};
+  return {std::max(io.DisplaySize.x, 0.0f) / s, std::max(io.DisplaySize.y, 0.0f) / s, s, s};
 #else
   return Backend::main_window_area();
 #endif

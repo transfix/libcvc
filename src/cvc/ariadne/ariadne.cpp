@@ -4331,7 +4331,7 @@ struct Runtime::Impl {
     bool moved = false;
     bool started = false, ended = false, clicked = false;
   } main_pointer_;
-  CanvasEvent main_canvas_event(const std::array<float, 3> &area);
+  CanvasEvent main_canvas_event(const std::array<float, 4> &area);
   // The main window's canvas as a canvas: widget: the block's own (its handlers), with the look's
   // leaves (bind, view, fit, y_up) put in; made again when either changes. What the pointer was
   // over last frame, for the main view's right-click menu.
@@ -13881,7 +13881,7 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
     main_canvas_from_ = own;
     main_canvas_look_ = look;
   }
-  const std::array<float, 3> area = backend->main_window_area();
+  const std::array<float, 4> area = backend->main_window_area();
   CanvasContext ctx{app,
                     *backend,
                     [this](const std::string &bind) { return resolve(bind); },
@@ -13901,14 +13901,18 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
   ctx.box_w = area[0];
   ctx.box_h = area[1];
   ctx.draw = [&](const CanvasSpec &cs) {
+    std::string warning;
     d.canvas = &cs;
+    d.canvas_warning = &warning;
     backend->draw_main_window(d);
     d.canvas = nullptr;
+    d.canvas_warning = nullptr;
     CanvasEvent e = main_canvas_event(area);
     if (!(area[0] > 0.0f && area[1] > 0.0f)) // no main window here: nothing to point at
       e = CanvasEvent();
     e.box_w = cs.w; // the box the core sized
     e.box_h = cs.h;
+    e.warning = std::move(warning);
     return e;
   };
   main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
@@ -14380,17 +14384,17 @@ void Runtime::Impl::note_main_view_input(const InputEvent &ev) {
   }
 }
 
-CanvasEvent Runtime::Impl::main_canvas_event(const std::array<float, 3> &area) {
+CanvasEvent Runtime::Impl::main_canvas_event(const std::array<float, 4> &area) {
   MainPointer &m = main_pointer_;
-  const float s = area[2] > 0.0f ? area[2] : 1.0f;
+  const float sx = area[2] > 0.0f ? area[2] : 1.0f, sy = area[3] > 0.0f ? area[3] : 1.0f;
   CanvasEvent e;
   e.box_w = area[0];
   e.box_h = area[1];
   e.hovered = m.over;
-  e.x = m.x / s;
-  e.y = m.y / s;
-  e.dx = m.down || m.ended ? (m.x - m.x0) / s : 0.0f;
-  e.dy = m.down || m.ended ? (m.y - m.y0) / s : 0.0f;
+  e.x = m.x / sx;
+  e.y = m.y / sy;
+  e.dx = m.down || m.ended ? (m.x - m.x0) / sx : 0.0f;
+  e.dy = m.down || m.ended ? (m.y - m.y0) / sy : 0.0f;
   e.clicked = m.clicked;
   e.drag_started = m.started;
   e.dragging = m.down && m.moved;

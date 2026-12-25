@@ -326,7 +326,7 @@ public:
   // its colour over the whole display, then its picture's quads, or the gradient's bands.
   void draw_main_window(const cvc::ariadne::MainWindowDraw &mw) override;
   // ARIADNE_CANVAS.md 5.1 the display in the document's px, and the pointer's units a px.
-  std::array<float, 3> main_window_area() const override;
+  std::array<float, 4> main_window_area() const override;
   // ARIADNE_SHELL.md 4.14 an application's settings page: a collapsing header, open at first.
   bool begin_section(const char *title, const char *id) override;
   void end_section() override {}
