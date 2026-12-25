@@ -321,15 +321,15 @@ TEST(StateExecPrinter, ALineWhenItFitsElseABlock) {
     return se::print_source(se::parse(src), print_opts(se::text_dialect::sexp, width));
   };
   EXPECT_EQ(clew("(f a (g b))"), "f a (g b)");
-  EXPECT_EQ(clew("(<- x (+ x 1))"), "x <- + x 1");
+  EXPECT_EQ(clew("(<- x (+ x 1))"), "x <- x + 1");
   EXPECT_EQ(clew("(<<- n 0)"), "n <<- 0");
   EXPECT_EQ(clew("(<- x (f))"), "x <- (f)");
   EXPECT_EQ(clew("(<- (nth xs 0) 1)"), "(nth xs 0) <- 1");
-  EXPECT_EQ(clew("(<- @a.b (+ @a.b 1))"), "@a.b <- + @a.b 1");
-  EXPECT_EQ(clew("(if (> n 10) 10 n)"), "if (> n 10) 10 n");
-  EXPECT_EQ(clew("(if (> n 10) (print n))"), "if (> n 10)\n  print n");
+  EXPECT_EQ(clew("(<- @a.b (+ @a.b 1))"), "@a.b <- @a.b + 1");
+  EXPECT_EQ(clew("(if (> n 10) 10 n)"), "if {n > 10} 10 n");
+  EXPECT_EQ(clew("(if (> n 10) (print n))"), "if n > 10\n  print n");
   EXPECT_EQ(clew("(begin (a b) (c d))"), "begin\n  a b\n  c d");
-  EXPECT_EQ(clew("(<- f (lambda (x) (+ x 1)))"), "f <- lambda (x)\n  + x 1");
+  EXPECT_EQ(clew("(<- f (lambda (x) (+ x 1)))"), "f <- lambda (x)\n  x + 1");
   EXPECT_EQ(clew("(defun f (x) (<- y (g x)) y)"), "defun f (x)\n  y <- g x\n  y");
   EXPECT_EQ(clew("(f aaaa bbbb cccc)", 10), "f aaaa\n  bbbb\n  cccc");
   EXPECT_EQ(clew("(f (g aaaa bbbb) cccc)", 12), "f (g aaaa bbbb)\n  cccc");
@@ -375,7 +375,7 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
       {"(at row 0)", "row[0]"},
       {"(at raster x y)", "raster[x, y]"},
       {"(at (at m i) j)", "m[i][j]"},
-      {"(at row (+ i 1))", "row[(+ i 1)]"}, // S2 writes it infix
+      {"(at row (+ i 1))", "row[i + 1]"},
       {"(at (f a) 0)", "(f a)[0]"},
       {"(at (quote x) 0)", "'x[0]"},
       {"(quote (at x 0))", "'(at x 0)"},
@@ -388,7 +388,7 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
       {"(ref (~ x))", "@(~ x)"},
       {"(at x)", "at x"},
       {"(ref \"t.row\" i)", "@t.row.{i}"},
-      {"(ref \"t\" (+ i 1) \"v\")", "@t.{(+ i 1)}.v"},
+      {"(ref \"t\" (+ i 1) \"v\")", "@t.{i + 1}.v"},
       {"(ref p)", "@{p}"},
       {"(ref a b)", "@{a}.{b}"},
       {"(ref \"a\" \"b\")", "@a.{\"b\"}"},
@@ -396,6 +396,34 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
       {"(ref \"t\" (ref \"cur\" k))", "@t.{@cur.{k}}"},
       {"(<- (at row 0) 1)", "row[0] <- 1"},
       {"(<- (ref \"t.row\" i) (at row 0))", "@t.row.{i} <- row[0]"},
+      // Infix (S2): a binary operator's call on two values, where rule 7 reads it back, grouped in
+      // { } where precedence or the line needs it; prefix where an operand would steer the line.
+      {"(+ a b)", "a + b"},
+      {"(+ a (* b c))", "a + b * c"},
+      {"(* (+ a b) c)", "{a + b} * c"},
+      {"(- (- a b) c)", "a - b - c"},
+      {"(- a (- b c))", "a - {b - c}"},
+      {"(== (& n 1) 1)", "n & 1 == 1"},
+      {"(& n (== 1 1))", "n & {1 == 1}"},
+      {"(== (< a b) c)", "{a < b} == c"},
+      {"(&& (< 0 i) (<= i n))", "0 < i && i <= n"},
+      {"(print (+ x 1))", "print x + 1"},
+      {"(f (+ a b) c)", "f {a + b} c"},
+      {"(if (< a b) x y)", "if {a < b} x y"},
+      {"(f (g (+ a b)))", "f (g (+ a b))"},
+      {"(<- x (+ a b))", "x <- a + b"},
+      {"(<- x (f (+ a b)))", "x <- f a + b"},
+      {"(at row (* (+ i 1) w))", "row[{i + 1} * w]"},
+      {"(+ a b c)", "+ a b c"},
+      {"(- x)", "- x"},
+      {"(* (- x) 2)", "(- x) * 2"},
+      {"(* (~ x) 2)", "~x * 2"},
+      {"(reduce + 0 xs)", "(reduce + 0 xs)"},
+      {"(f ~)", "(f ~)"},
+      {"(f = x)", "(f = x)"},
+      {"(+ a -)", "(+ a -)"},
+      {"(+ = b)", "(+ = b)"},
+      {"(f (+ <- b))", "f (+ <- b)"},
   };
   for (const auto &[src, want] : cases) {
     const se::value_t v = se::parse(src);
@@ -561,7 +589,7 @@ TEST(StateExecConverter, KeepsCommentsAndBlankLinesBothWays) {
                            ";; bump it\n"
                            "defun bump (by)\n"
                            "  ; add, then report\n"
-                           "  n <- + n by ; the sum\n"
+                           "  n <- n + by ; the sum\n"
                            "  print n\n"
                            "  ; done\n"
                            "\n"

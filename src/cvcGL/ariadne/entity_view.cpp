@@ -971,8 +971,11 @@ void entity_view::set_entities(SceneGraph &sg, vehicle_model_cache &models,
       const bool fitted = e.look.kind == "data" || (e.look.kind == "file" && e.look.fit);
       vehicle_model_status st = vehicle_look_mesh_of(app, models, e.look, fitted ? fit : e.shape,
                                                      e.base_z, lk.mesh, nullptr, e.boat.get());
-      if (st == vehicle_model_status::pending) { // its boxes (a boat's hull) while it loads
-        d.pending.push_back({e.look, fit.length});
+      // Its boxes (a boat's hull) while it loads, or when it cannot be read (no network, a model
+      // that fails): in the layer still, as one mesh, not each vehicle a node of its own.
+      if (st != vehicle_model_status::ready) {
+        if (st == vehicle_model_status::pending)
+          d.pending.push_back({e.look, fit.length});
         cvc::ariadne::vehicle_look box;
         box.kind = "box";
         st = vehicle_look_mesh_of(app, models, box, e.shape, e.base_z, lk.mesh, nullptr,

@@ -1624,6 +1624,13 @@ bool holon::energy(const std::string &pid, avatar_energy &out) const {
   return true;
 }
 
+bool holon::set_reserve(const std::string &pid, double joules) {
+  if (_role != holon_role::server || !_world || !_world->has_avatar(pid))
+    return false;
+  _world->set_reserve(pid, joules);
+  return true;
+}
+
 bool holon::shared_reserve(avatar_shared_reserve &out) const {
   if (!_world)
     return false;
@@ -1638,6 +1645,13 @@ void holon::apply_shared_reserve(std::uint64_t server_tick, double level, double
     return;
   _shared_tick = server_tick, _have_shared_tick = true;
   _world->set_shared_reserve(level, share);
+}
+
+bool holon::set_shared_reserve(double joules) {
+  if (_role != holon_role::server || !_world || !_world->shared_policy().enabled)
+    return false;
+  _world->set_shared_reserve(joules, _world->shared_reserve().share);
+  return true;
 }
 
 bool holon::intent(const std::string &pid, avatar_intent &out) const {
