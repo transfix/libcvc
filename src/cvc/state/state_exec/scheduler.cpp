@@ -1633,6 +1633,7 @@ bool scheduler::declare_channel(const std::string &key, const channel_flow_polic
   e->policy = policy; // new, or closed (or copied into) before it was declared
   // IO-1b: each copy paces this key's senders: a pop or a close there admits them.
   for (const std::string &c : policy.copies) {
+    channels_.note_copier(c, key);
     std::vector<std::string> &pacing = flow_entry(c).pacing;
     if (std::find(pacing.begin(), pacing.end(), key) == pacing.end())
       pacing.push_back(key);
@@ -1740,10 +1741,9 @@ detail::channel_table::entry &scheduler::flow_entry(const std::string &key) {
   const std::size_t bytes = queued_bytes(key);
   detail::channel_table::entry &e = channels_.get(key);
   e.bytes = bytes;
-  for (const auto &[k, other] : channels_.all())
-    if (other.policy && std::find(other.policy->copies.begin(), other.policy->copies.end(), key) !=
-                            other.policy->copies.end())
-      e.pacing.push_back(k);
+  // The keys declared to copy into it already (its state was released, and is made again).
+  if (const std::vector<std::string> *by = channels_.copiers_of(key))
+    e.pacing = *by;
   return e;
 }
 

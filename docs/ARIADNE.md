@@ -9435,8 +9435,9 @@ channels:
 - A target's own policy settles its copy. A full `drop` or `refuse` target drops the copy and
   counts it in its `dropped`, and the send goes on. A full `wait` target paces the channel: the
   sender waits, as on a full `wait` channel (§8.3), until the channel and each such target have
-  room, and a receive on either makes it. Senders waiting on a channel or on its targets go on in
-  the order they began to wait. A full `drop` or `refuse` channel answers at once, as it would
+  room, and a receive on either makes it. A send that can't wait (in a generator's body) raises a
+  `RuntimeError` that names the full target. Senders waiting on a channel or on its targets go on
+  in the order they began to wait. A full `drop` or `refuse` channel answers at once, as it would
   with no `tee:`, and makes no copy.
 - A host's post, or a send from another execution group, can't wait: the channel takes it as
   §8.3 says, and a full `wait` target drops its copy and counts it. A target whose home is another
@@ -9444,8 +9445,10 @@ channels:
 - Each target is checked as a program's send to it would be, whatever `lint.channels` says: a
   declared channel, or `/x` for a declared global. A target that fails is left out, and a warning
   names it. More than 8 targets, a `#` channel or the channel itself warn, and the whole `tee:` is
-  ignored. A sandboxed program's copies are checked again when it sends: one outside its own root
-  is a `PermissionError`, as a send there is.
+  ignored. The targets are checked once, in the document's own scope, when it loads: a sandboxed
+  document's `/x` target is left out with a warning, as its programs may not send there. A
+  program that sends on the channel gets its copies, a sandboxed module sending through a
+  `channels:` grant included, and its send is never refused because of a target.
 - Closing a channel closes none of its targets. Closing a `wait` target stops it pacing: the
   senders it held go on.
 - `(msg-stats ch)` gives `copies`, how many targets the channel copies to.

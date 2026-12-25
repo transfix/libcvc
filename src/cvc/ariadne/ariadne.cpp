@@ -17996,6 +17996,16 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
       m_->prefix.empty() ? std::string() : se::resolve_channel_key(m_->prefix, std::string()));
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
   std::vector<std::string> warnings;
+  // IO-1b: a tee: is checked here, once, in the declaring document's scope, as its programs'
+  // sends are: a sandboxed document's '/' copy is left out. A program that sends on the channel
+  // later, a sandboxed module through a grant included, gets what is kept (declare_flow).
+  const se::channel_policy *checks = &m_->channel_policy_;
+  se::channel_policy boxed;
+  if (const ScopePrincipal who = scope_principal(m_->app, m_->prefix); !who.local()) {
+    boxed = m_->channel_policy_;
+    boxed.sandbox = who.principal;
+    checks = &boxed;
+  }
   for (const ChannelFlow &f : flows) {
     se::channel_flow_policy p;
     if (f.capacity != 0)
@@ -18012,7 +18022,7 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
       if (t.find('#') != std::string::npos) {
         why = "a runtime channel takes no copies";
       } else {
-        why = se::copy_target_refusal(m_->channel_policy_, t);
+        why = se::copy_target_refusal(*checks, t);
         if (why.empty())
           to = se::resolve_channel_key(m_->prefix, t);
         if (why.empty() && to == key)

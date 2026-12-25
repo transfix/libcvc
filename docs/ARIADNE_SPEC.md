@@ -821,9 +821,10 @@ capacity, full, tee}`.
 - `tee:` is a list of at most 8 channels, each of which gets a copy of every message the channel
   takes (§11.6). It gives the channel a policy as `capacity:` does. Each is checked at load as a
   program's channel is, and again when the document starts, whatever `lint.channels` says: one
-  that is not a declared channel, or `/x` a declared global, is left out with a warning. A
-  sandboxed program's copies are checked against its root when it sends (a `PermissionError`, as
-  a send outside it is). A `tee:` that is not a list, names more than 8, a `#` channel, the
+  that is not a declared channel, or `/x` a declared global, is left out with a warning, and so
+  is a sandboxed document's `/x`. The check is the declaring document's: a program that sends on
+  the channel, a sandboxed module through a grant included, gets the copies, and its send is never
+  refused for one. A `tee:` that is not a list, names more than 8, a `#` channel, the
   channel itself, or an empty name warns and is ignored whole; a name given twice is kept once.
   A document loaded with `load:` or mounted doesn't read its `channels:`, `tee:` included.
 

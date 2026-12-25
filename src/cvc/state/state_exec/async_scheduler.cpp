@@ -1918,6 +1918,7 @@ bool async_scheduler::declare_channel(const std::string &key, const channel_flow
   // IO-1b: each copy homed here paces this key's senders: a pop or a close there admits them.
   for (const std::string &c : policy.copies)
     if (!homed_elsewhere(c, nullptr)) {
+      channels_.note_copier(c, key);
       std::vector<std::string> &pacing = flow_entry(c).pacing;
       if (std::find(pacing.begin(), pacing.end(), key) == pacing.end())
         pacing.push_back(key);
@@ -2032,11 +2033,10 @@ detail::channel_table::entry &async_scheduler::flow_entry(const std::string &key
   if (const auto q = pending_messages_.find(key); q != pending_messages_.end())
     for (const value_t &m : q->second)
       e.bytes += detail::message_bytes(m);
-  // The keys declared to copy into it already (its state was released, and is made again).
-  for (const auto &[k, other] : channels_.all())
-    if (other.policy && std::find(other.policy->copies.begin(), other.policy->copies.end(), key) !=
-                            other.policy->copies.end())
-      e.pacing.push_back(k);
+  // The keys declared to copy into it already (its state was released, and is made again):
+  // the table keeps them, so a new entry costs no walk over the others.
+  if (const std::vector<std::string> *by = channels_.copiers_of(key))
+    e.pacing = *by;
   return e;
 }
 

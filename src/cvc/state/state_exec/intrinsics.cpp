@@ -1915,17 +1915,17 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
 // IO-1 (channel_flow.h): declare `key` to the scheduler when the context's document gave it a
 // capacity or a full policy (channel_policy::flow), before a send, a close or the stats read it.
 // A document that declares none costs one empty() check. IO-1b: its copies' own policies go
-// first, so a `wait` copy no program has named yet paces the first send; and a sandboxed
-// program's copies are checked again here, as a channel future's key is (enforce_sandbox_channel:
-// under its own root). The policy declared, or null.
-const channel_flow_policy *declare_flow(intrinsics_context *ctx, const std::string &key) {
+// first, so a `wait` copy no program has named yet paces the first send. The copies were checked
+// once, in the declaring document's scope, when it loaded (Runtime::set_channel_flow): a program
+// that sends here, a sandboxed one through a grant included, gets them, and its send is never
+// refused for one.
+void declare_flow(intrinsics_context *ctx, const std::string &key) {
   if (!ctx->channels || ctx->channels->flow.empty())
-    return nullptr;
+    return;
   const auto &flow = ctx->channels->flow;
   for (const auto &[k, policy] : flow)
     if (k == key) {
       for (const std::string &c : policy.copies) {
-        enforce_sandbox_channel(ctx, c, /*resolved=*/true, "tee");
         for (const auto &[ck, cp] : flow)
           if (ck == c) {
             ctx->sched->declare_channel(c, cp);
@@ -1933,9 +1933,8 @@ const channel_flow_policy *declare_flow(intrinsics_context *ctx, const std::stri
           }
       }
       ctx->sched->declare_channel(key, policy);
-      return &policy;
+      return;
     }
-  return nullptr;
 }
 
 // {status "error" path reason <why>}: a send a channel refused (IO-1: closed or full), or the
@@ -1944,6 +1943,30 @@ value_t refused_send(const std::string &path, const char *why) {
   return make_dict({{"status", value_t(std::string("error"))},
                     {"path", value_t(path)},
                     {"reason", value_t(std::string(why))}});
+}
+
+// Why a send of `bytes` on `key` (`path` as the program named it) waits. IO-1b's default 12:
+// for a channel with tee: copies, which one is full, by its key, or the senders parked before it;
+// any other channel is full itself (IO-1's D6b text).
+std::string why_send_waits(const scheduler_base &sched, const std::string &key,
+                           const std::string &path, std::size_t bytes) {
+  const std::string full = "the channel '" + path + "' is full and waits for room (full: wait)";
+  const channel_stats ps = sched.get_channel_stats(key);
+  if (ps.policy.copies.empty())
+    return full;
+  const auto no_room = [bytes](const channel_stats &s) {
+    if (s.closed || !s.declared || s.policy.full != channel_full::wait || s.queued == 0)
+      return false;
+    return s.policy.bytes ? s.bytes + bytes > s.policy.capacity : s.queued >= s.policy.capacity;
+  };
+  if (no_room(ps))
+    return full;
+  for (const std::string &c : ps.policy.copies)
+    if (no_room(sched.get_channel_stats(c)))
+      return "the channel '" + path + "' copies (tee:) into '" + c +
+             "', which is full and waits for room (full: wait)";
+  return "senders parked before this one wait on the channel '" + path +
+         "' (full: wait, here or in a tee: copy)";
 }
 
 value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
@@ -1969,9 +1992,8 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
   // before anything is sent on either bus or counted; full (wait) parks the sender below, once
   // its message is made. A key with neither is open, after one check.
   send_gate gate = send_gate::open;
-  const channel_flow_policy *flow = nullptr;
   if (ctx->sched) {
-    flow = declare_flow(ctx, key);
+    declare_flow(ctx, key);
     gate = ctx->sched->check_send(key, payload.size());
     if (gate == send_gate::closed)
       return refused_send(path, "closed");
@@ -1983,11 +2005,7 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     park_pid = ctx->sched->current_pid();
     if (park_pid < 0 || !can_await(args.context()))
       throw dsl_error("RuntimeError",
-                      "msg-send: the channel '" + path +
-                          (flow && !flow->copies.empty()
-                               ? "', or a channel its tee: copies to with full: wait, is full and "
-                                 "waits for room"
-                               : "' is full and waits for room (full: wait)") +
+                      "msg-send: " + why_send_waits(*ctx->sched, key, path, payload.size()) +
                           ", and a send here can't wait (in a generator's body, a native "
                           "function's call, or a lane that never parks)");
   }

@@ -244,6 +244,8 @@ private:
   std::unordered_map<std::string, entry> map_;
   std::unordered_map<int, std::string> parked_; // pid -> key
   std::uint64_t park_seq_ = 0;
+  /// IO-1b: copy key -> the primaries whose declared policies copy into it (note_copier).
+  std::unordered_map<std::string, std::vector<std::string>> copiers_;
 };
 
 } // namespace detail

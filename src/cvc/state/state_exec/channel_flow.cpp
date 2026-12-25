@@ -202,13 +202,28 @@ channel_table::take_under(const std::string &prefix) {
       ++it;
     }
   }
+  // IO-1b: a primary taken out copies no more.
+  if (!copiers_.empty())
+    for (const auto &[key, e] : out)
+      if (e.policy)
+        for (const std::string &c : e.policy->copies)
+          if (const auto by = copiers_.find(c); by != copiers_.end()) {
+            std::erase(by->second, key);
+            if (by->second.empty())
+              copiers_.erase(by);
+          }
   return out;
 }
 
-void channel_table::note_copier(const std::string &, const std::string &) {}
+void channel_table::note_copier(const std::string &copy, const std::string &primary) {
+  std::vector<std::string> &by = copiers_[copy];
+  if (std::find(by.begin(), by.end(), primary) == by.end())
+    by.push_back(primary);
+}
 
-const std::vector<std::string> *channel_table::copiers_of(const std::string &) const noexcept {
-  return nullptr;
+const std::vector<std::string> *channel_table::copiers_of(const std::string &copy) const noexcept {
+  const auto it = copiers_.find(copy);
+  return it == copiers_.end() ? nullptr : &it->second;
 }
 
 } // namespace detail

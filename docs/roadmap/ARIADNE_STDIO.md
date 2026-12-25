@@ -726,8 +726,10 @@ Joe chose both: observers stay, and documents get a `tee:` key now.
     ingress refuses is counted there, as any routed send is.
   - A bad `tee:` (more than 8, the channel itself, a `#` channel, not a list) warns and is ignored
     whole. Each target is checked again when the document starts, as a program's send to it is,
-    whatever the lint: an undeclared one is left out and named. A sandboxed program's copies are
-    checked against its root when it sends (`enforce_sandbox_channel`).
+    whatever the lint: an undeclared one is left out and named, and so is a sandboxed document's
+    `/x` (S2: the declaring scope's check, made once there). A program that sends on the channel,
+    a sandboxed module through a grant included, gets the copies; its send is never refused for
+    one.
   - `msg-stats` gives the primary's `copies`; a copy's drops are its target's `dropped`. A sender
     parked for a copy counts in the primary's `waited`.
   - Not yet: copies on link holes (a mount's grants); grant direction, which waits for them; a
