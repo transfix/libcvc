@@ -258,7 +258,7 @@
         },
         "dsl": {
           "enum": ["sexp", "clew"],
-          "description": "How the document's program blocks (functions:, init:, on_tick:, on_key:, on_pointer:, on_signal:, tests:) are written: s-expressions (the default) or clew (docs/CLEW.md). A text tagged !clew is clew in either."
+          "description": "How the document's programs are written: its program blocks (functions:, init:, on_tick:, on_key:, on_pointer:, on_signal:, tests:) and its widgets', menus', keys' and scene nodes' handlers and predicates (on:, on_click:, visible_when:, ...). s-expressions (the default) or clew (docs/CLEW.md). A text tagged !clew is clew in either."
         },
         "channels": {
           "type": "array",

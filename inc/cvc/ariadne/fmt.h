@@ -4,7 +4,9 @@
 #define CVC_ARIADNE_FMT_H
 
 #include <cstddef>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cvc::ariadne {
@@ -15,11 +17,69 @@ namespace cvc::ariadne {
 inline constexpr const char *kClewProgramBlocks[] = {"functions",  "init",      "on_tick", "on_key",
                                                      "on_pointer", "on_signal", "tests"};
 
+/// The fields of a widget, a menu item, a key binding and a scene node that hold a program or a
+/// predicate (the schema's $defs/program and $defs/predicate below the document's own blocks). A
+/// document whose dsl: is clew writes them in clew too (docs/CLEW.md).
+inline constexpr const char *kClewHandlerFields[] = {
+    "on",          "on_activate",   "on_add",    "on_change",    "on_click",     "on_drag",
+    "on_drag_end", "on_drag_start", "on_expand", "on_hover",     "on_hover_end", "on_link",
+    "on_pick",     "on_remove",     "on_select", "visible_when", "enabled_when", "disabled_when"};
+
+/// The blocks those fields are looked for under: the widget lists, the menus, the key bindings, the
+/// scenes and their assets, and the widget and node templates. Every other block (state:, meta:,
+/// data:, ...) holds data, read as written.
+inline constexpr const char *kClewHandlerBlocks[] = {
+    "menubar",     "windows", "overlays", "root",   "children", "context_menu", "main_window",
+    "contributes", "keys",    "scene",    "scenes", "assets",   "prototypes",   "units"};
+
+/// Whether `key` is one of kClewHandlerFields.
+inline bool is_clew_handler_field(std::string_view key) {
+  for (const char *f : kClewHandlerFields)
+    if (key == f)
+      return true;
+  return false;
+}
+
+/// Calls f(text) for each handler text of `root`, a document (a YAML::Node: a template, so this
+/// header needs no yaml-cpp): each text under one of kClewHandlerFields in a map anywhere below one
+/// of kClewHandlerBlocks. The loader reads them as clew under dsl: clew (read_clew_fields), and fmt
+/// converts them. A map or a list is walked once, by its place: an alias of one is not walked
+/// again. A loop over a list, not a call a level (§6.7).
+template <class Node, class F> void for_each_clew_handler(const Node &root, F &&f) {
+  if (!root.IsMap())
+    return;
+  std::vector<Node> todo;
+  for (const char *block : kClewHandlerBlocks)
+    if (const Node b = root[block]; b)
+      todo.push_back(b);
+  std::set<std::size_t> walked;
+  while (!todo.empty()) {
+    const Node n = todo.back();
+    todo.pop_back();
+    if (const auto m = n.Mark();
+        !m.is_null() && !walked.insert(static_cast<std::size_t>(m.pos)).second)
+      continue;
+    if (n.IsSequence()) {
+      for (const auto &c : n)
+        todo.push_back(c);
+    } else if (n.IsMap()) {
+      for (const auto &kv : n) {
+        if (kv.second.IsScalar()) {
+          if (kv.first.IsScalar() && is_clew_handler_field(kv.first.Scalar()))
+            f(kv.second);
+        } else {
+          todo.push_back(kv.second);
+        }
+      }
+    }
+  }
+}
+
 /// What fmt makes of a document's programs.
 enum class fmt_to {
   keep, ///< each written again in the dialect it is in
   sexp, ///< all in s-expressions: no dsl: clew, no !clew tag
-  clew, ///< the program blocks in clew, under dsl: clew; a !clew text stays clew
+  clew, ///< the program blocks and handlers in clew, under dsl: clew; a !clew text stays clew
 };
 
 struct fmt_options {
@@ -45,13 +105,13 @@ struct fmt_result {
 };
 
 /// `text`, an .ari document (`name` in messages), with its programs written again: the texts the
-/// loader reads as programs (kClewProgramBlocks, and each text tagged !clew) go through
-/// cvc::state_exec::convert_source, which keeps their `;` comments. Only those texts change, in
-/// place, with the dsl: line when converting: YAML comments, key order, quoting and every other
-/// field stay as they are, byte for byte. A literal block keeps its header (chomping included)
-/// and indentation; a one-line text stays one line when it fits, quoted as it was (a plain one
-/// single-quoted when YAML would read it as something else), and otherwise becomes a literal block
-/// (`|`). With fmt_to::clew, dsl: clew goes after meta: (before the first key without one), or
+/// loader reads as programs (kClewProgramBlocks, each handler for_each_clew_handler finds, and
+/// each text tagged !clew) go through cvc::state_exec::convert_source, which keeps their `;`
+/// comments. Only those texts change, in place, with the dsl: line when converting: YAML
+/// comments, key order, quoting and every other field stay as they are, byte for byte. A literal
+/// block keeps its header (chomping included) and indentation; a one-line text stays one line when
+/// it fits, quoted as it was (a plain one single-quoted when YAML would read it as something
+/// else), and otherwise becomes a literal block (`|`). With fmt_to::clew, dsl: clew goes after meta: (before the first key without one), or
 /// replaces dsl: sexp; with fmt_to::sexp, a `dsl: clew` line goes (or its value becomes sexp when
 /// it has a comment) and each !clew tag is dropped. The result is checked before it is returned:
 /// YAML must read it as the same document, every node, key, tag and text as before but the dsl:

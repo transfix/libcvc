@@ -21,7 +21,7 @@
 #include <cvc/ariadne/ariadne.h> // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-4 what a load read, with coverage on
-#include <cvc/ariadne/fmt.h>          // kClewProgramBlocks: the blocks dsl: clew writes in clew
+#include <cvc/ariadne/fmt.h> // kClewProgramBlocks, for_each_clew_handler: what dsl: clew makes clew
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h> // main_window: (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media.h>       // §5.11 image: fit / shape / URI src
@@ -3716,8 +3716,10 @@ bool read_clew_field(Ctx &ctx, YAML::Node n, const std::string &file, ClewError 
 // docs/CLEW.md: the clew fields of `root`, a file's document (`file` its path, "" for a string),
 // read as the s-expressions they read into, in place, before anything else reads them. A clew
 // field is a text tagged !clew, anywhere, and in a document whose dsl: is clew, the texts of its
-// program blocks (kClewProgramBlocks; each test of tests:). A !clew on a map or a list warns and is
-// ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor clew.
+// program blocks (kClewProgramBlocks; each test of tests:) and of its widgets', menus', keys' and
+// scene nodes' handlers and predicates (for_each_clew_handler). A !clew on a map or a list warns
+// and is ignored. False, with `error` set, for a clew error or a dsl: that is neither sexp nor
+// clew.
 CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const std::string &file,
                                        ClewError &error) {
   const auto at = [&file](const YAML::Mark &m) {
@@ -3797,7 +3799,15 @@ CVC_ARI_NOINLINE bool read_clew_fields(Ctx &ctx, const YAML::Node &root, const s
         return false;
     }
   }
-  return true;
+  bool ok = true;
+  for_each_clew_handler(root, [&](YAML::Node t) {
+    if (!ok || t.Tag() == "!clew") // a text tagged !clew was read above
+      return;
+    if (const YAML::Mark m = t.Mark(); !m.is_null() && !read.insert(m.pos).second)
+      return;
+    ok = read_clew_field(ctx, t, file, error);
+  });
+  return ok;
 }
 
 // §6.7 refuse `n`, the first widget (or with `scene`, scene node) past the nesting limit: the parse

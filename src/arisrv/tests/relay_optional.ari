@@ -28,7 +28,7 @@ on_tick: |
                 (assert (= (nth m 0) "unavailable") m)
                 (assert (string.contains (nth m 1) "has joined no relay") m)
                 (print "relay_optional: room-call is unavailable")
-                (if (= s "none") (quit 0) #f))
+                (if (= s "none") (quit 0) nil))
               (if (= s "joined")
                   (let ((m (try (begin (room-call "echo" 1) (list "answered" ""))
                                 (catch (RuntimeError e)
@@ -39,7 +39,7 @@ on_tick: |
                                        (state-get "relay.joins")
                                        ", and the relay answered the call"))
                     (quit 0))
-                  #f)))
-        #f))
+                  nil)))
+        nil))
 root:
   - text: '(str (state-get "relay.status"))'

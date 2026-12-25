@@ -282,9 +282,10 @@ windows:
             enabled_when: (!= (state-get "scene.world.source") "blocks")
             tooltip: "a city of 6 x 6 blocks on a flat ground"
           - button: New terrain
-            on: (begin
-                  (state-set "scene.world.source" "terrain")
-                  (state-set "world.request" "randomize"))
+            on: |
+              (begin
+                (state-set "scene.world.source" "terrain")
+                (state-set "world.request" "randomize"))
             enabled_when: (!= (state-get "world.busy") "1")
             tooltip: "the terrain world generated again from a new seed"
       - text: "world"

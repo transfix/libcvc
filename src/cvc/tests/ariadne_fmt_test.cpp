@@ -69,6 +69,57 @@ std::string forms(const std::string &text, se::text_dialect dialect) {
   return s.str();
 }
 
+// The forms of `text`, an s-expression text the loader handed on, each template placeholder
+// (`{i}`) as written, or why it does not read.
+std::string forms_or_why(const std::string &text) {
+  try {
+    se::parse_options o;
+    o.placeholders = true;
+    std::ostringstream s;
+    for (const se::value_t &v : se::parse_all(text, o))
+      s << se::to_string(v) << '\n';
+    return s.str();
+  } catch (const std::exception &e) {
+    return std::string("does not read: ") + e.what() + "\n";
+  }
+}
+
+// The handlers and predicates the loader read from a document (a clew one already read into
+// s-expressions): each widget's, its children's and its context menu's, each key binding's and
+// each scene node's, in order.
+std::string handlers(const LoadResult &r) {
+  std::string s;
+  std::vector<const Widget *> widgets{&r.root};
+  while (!widgets.empty()) {
+    const Widget *w = widgets.back();
+    widgets.pop_back();
+    for (const std::string *t :
+         {&w->on, &w->on_click, &w->on_hover, &w->on_hover_end, &w->on_drag, &w->on_drag_start,
+          &w->on_drag_end, &w->visible_when, &w->enabled_when, &w->disabled_when})
+      s += forms_or_why(*t) + "|";
+    for (const Widget &c : w->children)
+      widgets.push_back(&c);
+    for (const Widget &c : w->context_items)
+      widgets.push_back(&c);
+  }
+  for (const KeyBinding &k : r.keys)
+    s += k.id + ": " + forms_or_why(k.on);
+  std::vector<const SceneNode *> nodes;
+  for (const SceneNode &n : r.scene.nodes)
+    nodes.push_back(&n);
+  for (const Scene &sc : r.scenes)
+    for (const SceneNode &n : sc.nodes)
+      nodes.push_back(&n);
+  while (!nodes.empty()) {
+    const SceneNode *n = nodes.back();
+    nodes.pop_back();
+    s += n->id + ": " + forms_or_why(n->on_pick);
+    for (const SceneNode &c : n->children)
+      nodes.push_back(&c);
+  }
+  return s;
+}
+
 // Where `a` and `b` first differ: the line, and each one's text of it and the next two.
 std::string first_difference(const std::string &a, const std::string &b) {
   std::istringstream x(a), y(b);
@@ -116,7 +167,9 @@ on_tick: |-
     (state-set "a" (+ (state-get "a") 1)))  ; count
 
 root:
-  - label: { text: hello, on: (state-set "a" 0) }
+  - button: hello
+    on: (state-set "a" 0)
+    visible_when: (> (state-get "a") 0)
 
 tests:
   one: (assert (= 1 1))
@@ -143,14 +196,17 @@ on_tick: |-
   when {(state-get "a") > 0} (state-set "a" (+ (state-get "a") 1)) ; count
 
 root:
-  - label: { text: hello, on: (state-set "a" 0) }
+  - button: hello
+    on: state-set "a" 0
+    visible_when: (state-get "a") > 0
 
 tests:
   one: assert (= 1 1)
   two: |
     assert (= (state-get "a") 1)
 )");
-  // Each program reads, in clew, as the same forms; a widget's on: stays classic.
+  // Each program reads, in clew, as the same forms, a widget's handler and predicate too (one
+  // that YAML would read as something else is quoted).
   EXPECT_EQ(forms("state-set \"a\" 1\nstate-set \"b\" (list 1 2 3)\n", se::text_dialect::clew),
             forms("(state-set \"a\" 1) (state-set \"b\" (list 1 2 3))", se::text_dialect::sexp));
   // The loader reads both documents as the same programs.
@@ -166,6 +222,14 @@ tests:
   for (std::size_t i = 0; i < was.tests.size(); ++i)
     EXPECT_EQ(forms(now.tests[i].program, se::text_dialect::sexp),
               forms(was.tests[i].program, se::text_dialect::sexp));
+  ASSERT_EQ(now.root.children.size(), 1u);
+  ASSERT_EQ(was.root.children.size(), 1u);
+  const Widget &button = now.root.children[0];
+  EXPECT_EQ(button.on, "(state-set \"a\" 0)");
+  EXPECT_EQ(forms(button.on, se::text_dialect::sexp),
+            forms(was.root.children[0].on, se::text_dialect::sexp));
+  EXPECT_EQ(forms(button.visible_when, se::text_dialect::sexp),
+            forms(was.root.children[0].visible_when, se::text_dialect::sexp));
 }
 
 // --to sexp gives back what fmt gives the original: dsl: clew goes, and so does each !clew.
@@ -223,6 +287,29 @@ TEST(AriFmt, TheDslLine) {
   // A dsl: that is neither.
   const fmt_result bad = fmt("dsl: lisp\ninit: (state-set \"a\" 1)\n");
   EXPECT_NE(bad.error.find("dsl: is sexp or clew, not 'lisp'"), std::string::npos) << bad.error;
+}
+
+// A template's placeholder stays as it was in a handler: `{i}` is filled in before it runs, so it
+// may not become the `i` the group `{i}` reads as. The loader keeps it too, under dsl: clew.
+TEST(AriFmt, KeepsATemplatesPlaceholder) {
+  SKIP_WITHOUT_YAML();
+  const std::string doc = "meta: { name: T, min_libcvc: \"0.0.0\" }\n"
+                          "root:\n"
+                          "  - button: Kill\n"
+                          "    on: (processes-kill \"{rows}\" {i})\n";
+  const std::string clew = formatted(doc, fmt_to::clew);
+  EXPECT_EQ(clew, "meta: { name: T, min_libcvc: \"0.0.0\" }\n"
+                  "dsl: clew\n"
+                  "root:\n"
+                  "  - button: Kill\n"
+                  "    on: processes-kill \"{rows}\" {i}\n");
+  EXPECT_EQ(formatted(clew, fmt_to::sexp), doc);
+  EXPECT_FALSE(fmt(doc).changed);
+  cvc::app app;
+  const LoadResult r = load_string(app, clew);
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.root.children.size(), 1u);
+  EXPECT_EQ(r.root.children[0].on, "(processes-kill \"{rows}\" {i})");
 }
 
 // Each literal is written as it was: 0xFF, 1000000.0 and #f don't become 255, 1e+06 and nil.
@@ -355,12 +442,15 @@ TEST(AriFmt, TheCommand) {
   EXPECT_EQ(fmt_command({(dir / "missing.ari").string()}, "ari"), 1);
 }
 
-// Every .ari in the repository: converted to clew, it loads as the same programs, and so does the
+// Every .ari in the repository: converted to clew, it loads as the same programs (its program
+// blocks, and the handlers and predicates of its widgets, keys and scene nodes), and so does the
 // clew converted back. One conversion each way settles the text: converted back and to clew again,
-// it is the same clew, and formatting any of them again changes nothing. Converted back, a
-// document need not be the original formatted: a one-line program clew writes over several lines
-// stays a literal block, and a comment after a form clew writes over several lines comes back at
-// the end of its last line, inside it (CLEW.md, "Converting a file").
+// it is the same clew, but for a one-line program that fits in clew and not as s-expressions,
+// which comes back a literal block and stays one, so the text is settled a round later. Formatting
+// any of them again changes nothing. Converted back, a document need not be the original
+// formatted: a one-line program clew writes over several lines stays a literal block, and a
+// comment after a form clew writes over several lines comes back at the end of its last line,
+// inside it (CLEW.md, "Converting a file").
 //
 // In kRoundTripParts parts, each its own test taking every kRoundTripParts-th document of the
 // sorted list, so each fits ctest's 300 s on a debug build: whole, it took 76 s on Linux release
@@ -378,7 +468,7 @@ TEST_P(AriFmtRoundTrip, EveryRepositoryDocumentConvertsBothWays) {
   for (std::size_t i = static_cast<std::size_t>(GetParam()); i < all.size(); i += kRoundTripParts)
     docs.push_back(all[i]);
   const std::string components = (repo_root() / "src" / "cvc" / "ariadne").string();
-  std::size_t converted = 0, as_formatted = 0, loaded = 0, failures = 0;
+  std::size_t converted = 0, as_formatted = 0, resettled = 0, loaded = 0, failures = 0;
   const auto fail = [&](const fs::path &p, const std::string &what) {
     if (++failures <= 10)
       ADD_FAILURE() << p.string() << ": " << what;
@@ -403,10 +493,21 @@ TEST_P(AriFmtRoundTrip, EveryRepositoryDocumentConvertsBothWays) {
     }
     const fmt_result back = fmt(clew.text, fmt_to::sexp);
     const fmt_result again = fmt(back.text, fmt_to::clew);
-    if (!back.error.empty() || !again.error.empty() || again.text != clew.text) {
-      fail(p, "converted back and to clew again, it is not the same clew " + back.error +
-                  again.error + "\n" + first_difference(clew.text, again.text));
+    if (!back.error.empty() || !again.error.empty()) {
+      fail(p, "converted back and to clew again: " + back.error + again.error);
       continue;
+    }
+    // A one-line program that fits in clew but not as s-expressions came back a literal block, and
+    // stays one: once more each way, the text is settled.
+    if (again.text != clew.text) {
+      const fmt_result back2 = fmt(again.text, fmt_to::sexp);
+      const fmt_result again2 = fmt(back2.text, fmt_to::clew);
+      if (back2.text != back.text || again2.text != again.text) {
+        fail(p, "converted back and to clew twice, it is not settled " + back2.error +
+                    again2.error + "\n" + first_difference(again.text, again2.text));
+        continue;
+      }
+      ++resettled;
     }
     if (fmt(kept.text).changed || fmt(clew.text).changed || fmt(back.text).changed) {
       fail(p, "formatted again, it changes");
@@ -428,9 +529,9 @@ TEST_P(AriFmtRoundTrip, EveryRepositoryDocumentConvertsBothWays) {
       continue;
     }
     ++loaded;
-    if (programs(now) != programs(was))
+    if (programs(now) != programs(was) || handlers(now) != handlers(was))
       fail(p, "converted to clew, it loads as other programs");
-    if (programs(then) != programs(was))
+    if (programs(then) != programs(was) || handlers(then) != handlers(was))
       fail(p, "converted to clew and back, it loads as other programs");
     if (now.warnings.size() != was.warnings.size())
       fail(p, "converted to clew, it loads with " + std::to_string(now.warnings.size()) +
@@ -440,7 +541,8 @@ TEST_P(AriFmtRoundTrip, EveryRepositoryDocumentConvertsBothWays) {
   EXPECT_GT(loaded, 100u / kRoundTripParts);
   std::cout << "part " << GetParam() << ": " << converted << " of " << docs.size()
             << " documents converted both ways (" << as_formatted
-            << " back as the original formatted), " << loaded << " loaded as the same programs\n";
+            << " back as the original formatted, " << resettled << " settled a round later), "
+            << loaded << " loaded as the same programs\n";
 }
 
 INSTANTIATE_TEST_SUITE_P(Parts, AriFmtRoundTrip, ::testing::Range(0, kRoundTripParts));

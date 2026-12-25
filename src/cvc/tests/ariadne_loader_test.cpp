@@ -10483,6 +10483,58 @@ windows:
       << lisp.error;
 }
 
+// docs/CLEW.md: under dsl: clew the handlers and predicates of the widgets and key bindings are
+// clew too (kClewHandlerFields), a bare host name stays that name, and a data block (state:) and a
+// widget's other fields are read as written.
+TEST(AriadneLoader, ADslClewDocumentReadsItsHandlersAsClew) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: "0.0.0" }
+dsl: clew
+state:
+  flags:
+    on: a b c
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: state-set "n" (+ 1 2)
+        visible_when: '@ui.shown'
+      - button: Quit
+        on: quit
+      - text: plain
+        enabled_when: = (state-get "mode") "edit"
+keys:
+  save: { label: Save, key: Ctrl+S, on: state-set "saved" 1 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  const Widget *go = find(r.root, Kind::Button, "Go");
+  const Widget *quit = find(r.root, Kind::Button, "Quit");
+  const Widget *plain = find(r.root, Kind::Text, "plain");
+  ASSERT_NE(go, nullptr);
+  ASSERT_NE(quit, nullptr);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(go->on, "(state-set \"n\" (+ 1 2))");
+  EXPECT_EQ(go->visible_when, "@ui.shown");
+  EXPECT_EQ(quit->on, "quit") << "a bare name a host handles";
+  EXPECT_EQ(plain->enabled_when, "(= (state-get \"mode\") \"edit\")");
+  ASSERT_EQ(r.keys.size(), 1u);
+  EXPECT_EQ(r.keys[0].on, "(state-set \"saved\" 1)");
+  const StateSeeds want{{"flags.on", "a b c"}};
+  EXPECT_EQ(r.state_seeds, want) << "state: is data, not a handler";
+
+  // Under dsl: sexp (the default) the same texts are read as written.
+  const LoadResult plain_doc =
+      fresh_load("windows:\n  - window: W\n    children:\n      - button: Go\n"
+                 "        on: (state-set \"n\" 1)\n");
+  ASSERT_TRUE(plain_doc.ok) << plain_doc.error;
+  const Widget *go2 = find(plain_doc.root, Kind::Button, "Go");
+  ASSERT_NE(go2, nullptr);
+  EXPECT_EQ(go2->on, "(state-set \"n\" 1)");
+}
+
 // A text tagged !clew is clew in any document, wherever it is: a widget's field as well as a
 // program block. On a map or a list the tag warns and is ignored.
 TEST(AriadneLoader, ATextTaggedClewIsReadAsClew) {

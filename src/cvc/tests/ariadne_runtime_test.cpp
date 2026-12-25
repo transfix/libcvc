@@ -3742,7 +3742,8 @@ TEST(AriadneInit, RunsAScriptThatLeavesCycles) {
 }
 
 // docs/CLEW.md's document written in clew: the loader reads its clew as s-expressions, so it runs
-// as any other does: init:, then the button's on:, each with the document's functions ahead of it.
+// as any other does: init:, then the button's on: (clew under dsl: clew, as the program blocks
+// are), each with the document's functions ahead of it.
 TEST(AriadneInit, ADocumentWrittenInClewRuns) {
   if (!have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
@@ -3757,7 +3758,7 @@ init: |
   @count <- 0
 root:
   - button: Add
-    on: !clew bump @count
+    on: bump @count
   - text: ""
     bind: (str @count)
 )");
