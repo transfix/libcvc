@@ -80,6 +80,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cvc/ariadne/world_inputs.h> // world_input_name: kPhysicsInputs, kSceneWorldInputs
 #include <cvc/core/world_clock.h>
 #include <cvc/physics/field.h>
 #include <cvc/physics/types.h>
@@ -198,6 +199,14 @@ struct SceneWorldBody {
   // bodies of a node's colliders (a generated world's, a dataset's). A water node's wake reads it.
   std::shared_ptr<const physics::body_desc> desc;
 };
+
+// The physics world's inputs (world_inputs.h), under its stats key (the mount's physics): whether
+// it steps, how often it publishes, and whether it publishes the state's hash. Its stats.* are
+// the world's.
+inline constexpr std::string_view kPhysicsInputs[] = {"enabled", "telemetry_hz", "hash"};
+// The worlds' input, under scene.world: which world is on (a menu or the Source combo writes it).
+// The rest (sources, id, digest, node, kind, on.*, grid.*, ready, status, rev) is the world's.
+inline constexpr std::string_view kSceneWorldInputs[] = {"source"};
 
 class SceneWorld {
 public:

@@ -406,16 +406,17 @@ namespace {
 // ORDER MATTERS: the short-form dispatch (widget_type) takes the FIRST of these present as a key,
 // so color comes last — a tf_editor's own config may carry a `color:` node list, and a text, radio,
 // button or menu item a `color:` of its own (§5.26) — and progress and plot precede overlay, their
-// caption. A chart's keys name no widget type, nor do a heatmap's, a settings editor's, a
-// table's or a tree's.
+// caption. A chart's keys name no widget type, nor do a heatmap's, a canvas's, a settings editor's,
+// a table's or a tree's.
 constexpr const char *kBuiltinWidgetTypes[] = {
-    "group",        "menubar",     "menu",         "menu_item", "window",    "progress",
-    "plot",         "chart",       "settings",     "overlay",   "panel",     "text",
-    "checkbox",     "slider_int",  "slider_float", "combo",     "radio",     "radio_row",
-    "input_text",   "input_int",   "tf_editor",    "image",     "button",    "separator",
-    "windows_menu", "spinner",     "video",        "audio",     "text_view", "message_input",
-    "tray_icon",    "tabs",        "list",         "heatmap",   "table",     "tree",
-    "app_settings", "message_box", "file_dialog",  "color",     "app_menus", "app_menu"};
+    "group",        "menubar",      "menu",         "menu_item",   "window",    "progress",
+    "plot",         "chart",        "settings",     "overlay",     "panel",     "text",
+    "checkbox",     "slider_int",   "slider_float", "combo",       "radio",     "radio_row",
+    "input_text",   "input_int",    "tf_editor",    "image",       "button",    "separator",
+    "windows_menu", "spinner",      "video",        "audio",       "text_view", "message_input",
+    "tray_icon",    "tabs",         "list",         "heatmap",     "canvas",    "table",
+    "tree",         "app_settings", "message_box",  "file_dialog", "color",     "app_menus",
+    "app_menu"};
 } // namespace
 
 bool is_builtin_widget_type(const std::string &type) {
@@ -1424,6 +1425,107 @@ CVC_ARI_NOINLINE void parse_heatmap(Ctx &ctx, const YAML::Node &n, const std::st
   }
   if (has(n, "mark_color") && !yaml_color(n["mark_color"], o.mark_rgb))
     ctx.warn(name + " mark_color: is not \"#rrggbb\" or [r, g, b] — white");
+  w.pick = str(n, "pick");
+  w.on = action(n); // optional: fired after a pick's writes
+  if (!w.on.empty() && w.pick.empty())
+    ctx.warn(name + " has on: but no pick: — on: runs after a pick; use on_click: for any click");
+}
+
+// A `canvas:` (Kind::Canvas, docs/roadmap/ARIADNE_CANVAS.md 3.1): its display list at `bind`
+// (<bind>.shapes, state the Runtime reads), the box (`size:`, `fill:`), the units (`view:`, `fit:`,
+// `y_up:`), the keys it keeps (`pick:`, `pointer:`, `status:`) and what a terminal draws
+// (`terminal:`). on_click, on_hover, the drag handlers and tooltip are read with every widget's
+// keys, and carry the canvas's own fields here.
+CVC_ARI_NOINLINE void parse_canvas(Ctx &ctx, const YAML::Node &n, const std::string &label,
+                                   Widget &w) {
+  const std::string name = "ari: canvas '" + label + "'";
+  w = canvas(label, str(n, "bind"));
+  if (w.bind.empty())
+    ctx.warn(name + " has no bind: — it draws a line saying so");
+  CanvasOptions &o = w.canvas;
+  const auto positive = [](const YAML::Node &v, float &out) {
+    if (!v || !v.IsScalar())
+      return false;
+    try {
+      const double d = v.as<double>();
+      if (!(std::isfinite(d) && d > 0.0 && d <= 1e5))
+        return false;
+      out = static_cast<float>(d);
+      return true;
+    } catch (const std::exception &) {
+      return false;
+    }
+  };
+  // size: [W, H] px, or a width (the height then follows view:'s shape).
+  if (const YAML::Node s = n["size"]; s) {
+    float sw = 0.0f, sh = 0.0f;
+    if (s.IsSequence() && s.size() == 2 && positive(s[0], sw) && positive(s[1], sh)) {
+      o.w = sw;
+      o.h = sh;
+    } else if (s.IsScalar() && positive(s, sw)) {
+      o.w = sw;
+    } else {
+      ctx.warn(name + " size: is not [W, H] or a width in px, above 0 — 320 x 240");
+    }
+  }
+  // fill: true, or a share of the room below ("N%", or 0 to 1).
+  if (const YAML::Node f = n["fill"]; f && f.IsScalar()) {
+    const std::string v = f.Scalar();
+    double share = -1.0;
+    if (!v.empty() && v.back() == '%') {
+      try {
+        share = std::stod(v.substr(0, v.size() - 1)) / 100.0;
+      } catch (const std::exception &) {
+        share = -1.0;
+      }
+    } else if (v == "true" || v == "false" || v == "yes" || v == "no" || v == "on" || v == "off") {
+      share = flag(n, "fill", false) ? 1.0 : 0.0;
+    } else {
+      share = num(n, "fill", -1.0);
+    }
+    if (std::isfinite(share) && share >= 0.0 && share <= 1.0)
+      o.fill = share;
+    else
+      ctx.warn(name + " fill: '" + v + "' is not true, false, \"N%\" or 0 to 1 — off");
+  }
+  // view: [x, y, w, h], or a key or an expression read each frame giving "x,y,w,h".
+  if (const YAML::Node v = n["view"]; v && v.IsSequence()) {
+    bool ok = v.size() == 4;
+    double xywh[4] = {0, 0, 0, 0};
+    for (std::size_t i = 0; ok && i < 4; ++i) {
+      try {
+        xywh[i] = v[i].as<double>();
+      } catch (const std::exception &) {
+        ok = false;
+      }
+      ok = ok && std::isfinite(xywh[i]) && std::fabs(xywh[i]) <= 1e9;
+    }
+    if (ok && xywh[2] > 0.0 && xywh[3] > 0.0) {
+      o.view_given = true;
+      o.view = CanvasView{xywh[0], xywh[1], xywh[2], xywh[3]};
+    } else {
+      ctx.warn(name + " view: is not [x, y, w, h] with w and h above 0 — one unit a px");
+    }
+  } else if (v && v.IsScalar()) {
+    o.view_src = v.Scalar();
+  } else if (v) {
+    ctx.warn(name + " view: is not [x, y, w, h], a key or an expression — one unit a px");
+  }
+  if (has(n, "fit")) {
+    const std::string f = str(n, "fit");
+    if (!parse_canvas_fit(f, o.fit))
+      ctx.warn(name + " fit: '" + f + "' is not contain, cover or fill — contain");
+  }
+  o.y_up = flag(n, "y_up", false);
+  o.pointer = str(n, "pointer");
+  o.status = str(n, "status");
+  if (has(n, "terminal")) {
+    const std::string t = str(n, "terminal");
+    if (t == "text")
+      o.terminal = CanvasTerminal::Text;
+    else if (t != "picture")
+      ctx.warn(name + " terminal: '" + t + "' is not picture or text — picture");
+  }
   w.pick = str(n, "pick");
   w.on = action(n); // optional: fired after a pick's writes
   if (!w.on.empty() && w.pick.empty())
@@ -2787,6 +2889,8 @@ CVC_ARI_NOINLINE bool parse_leaf(Ctx &ctx, const YAML::Node &n, const std::strin
     parse_chart(ctx, n, label, w);
   else if (type == "heatmap") // a grid of cells from a subtree, coloured by a ramp
     parse_heatmap(ctx, n, label, w);
+  else if (type == "canvas") // the shapes a program keeps in state, drawn in their own units
+    parse_canvas(ctx, n, label, w);
   else if (type == "settings")
     parse_settings(ctx, n, label, w);
   else if (type == "app_settings") // ARIADNE_SHELL.md 4.14 the applications' settings pages
@@ -3376,8 +3480,8 @@ void parse_item_color(Ctx &ctx, const YAML::Node &c, Widget &w) {
 }
 
 void parse_background(Ctx &ctx, const YAML::Node &n, Widget &w) {
-  if (w.kind != Kind::Window && w.kind != Kind::Group) {
-    ctx.warn("ari: background: is for a window, overlay or group — ignored");
+  if (w.kind != Kind::Window && w.kind != Kind::Group && w.kind != Kind::Canvas) {
+    ctx.warn("ari: background: is for a window, overlay, group or canvas — ignored");
     return;
   }
   Background &bg = w.background;
@@ -3486,16 +3590,17 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
   }
 }
 
-// §5.30 a right-click menu over a window, a group, a table, a tree or a viewport (a scene view: any
-// custom widget is one item, and a viewport adds its pick to the menu's event).
+// §5.30 a right-click menu over a window, a group, a table, a tree, a canvas or a viewport (a scene
+// view: any custom widget is one item, and a viewport adds its pick to the menu's event, a canvas
+// the shape and point where it opened).
 CVC_ARI_NOINLINE void widget_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w) {
   if (w.kind == Kind::Window || w.kind == Kind::Group || w.kind == Kind::Custom ||
-      w.kind == Kind::Table || w.kind == Kind::Tree)
+      w.kind == Kind::Table || w.kind == Kind::Tree || w.kind == Kind::Canvas)
     parse_context_menu(ctx, n["context_menu"], w, "'" + (w.id.empty() ? w.label : w.id) + "': ");
   else
     ctx.warn("ari: '" + (w.id.empty() ? w.label : w.id) +
-             "': context_menu: goes on a window, a group, a viewport, a table, a tree or the "
-             "document — ignored here");
+             "': context_menu: goes on a window, a group, a viewport, a table, a tree, a canvas "
+             "or the document — ignored here");
 }
 
 // Nested repeat is single-level: only one `{i}` token exists, so an inner repeat cannot
