@@ -308,7 +308,7 @@ struct Pen {
       }
     }
     // The edge: an opaque fill's outlines as antialiased one-px lines in its colour (a gradient's
-    // segment by segment, each in the colour at its middle).
+    // segment by segment, in pieces each in the colour at its middle).
     if (!(dl->Flags & ImDrawListFlags_AntiAliasedFill))
       return;
     for (const std::vector<float> &c : f.contours) {
@@ -323,13 +323,23 @@ struct Pen {
           outline(pts, flat, true, 1.0f);
         continue;
       }
+      const auto t_at = [&](std::size_t i) {
+        return f.gt[0] * c[2 * i] + f.gt[1] * c[2 * i + 1] + f.gt[2];
+      };
       for (std::size_t k = 0; k < n; ++k) {
         const std::size_t j = (k + 1) % n;
-        const double mx = 0.5 * (c[2 * k] + c[2 * j]), my = 0.5 * (c[2 * k + 1] + c[2 * j + 1]);
-        const ariadne::CanvasColor at = ariadne::canvas_gradient_color(
-            f.grad, static_cast<float>(f.gt[0] * mx + f.gt[1] * my + f.gt[2]));
-        if (at.a >= 1.0f)
-          dl->AddLine(pts[k], pts[j], ariadne::canvas_pack(at), 1.0f);
+        // A segment along the gradient changes colour along its length: in pieces, each in the
+        // colour at its middle, each at most a 64th of the gradient's run.
+        const double t0 = t_at(k), t1 = t_at(j);
+        const int m = std::clamp(static_cast<int>(std::ceil(std::fabs(t1 - t0) * 64.0)), 1, 64);
+        for (int q = 0; q < m; ++q) {
+          const ariadne::CanvasColor at = ariadne::canvas_gradient_color(
+              f.grad, static_cast<float>(t0 + (t1 - t0) * (q + 0.5) / m));
+          if (at.a >= 1.0f)
+            dl->AddLine(ImLerp(pts[k], pts[j], static_cast<float>(q) / m),
+                        ImLerp(pts[k], pts[j], static_cast<float>(q + 1) / m),
+                        ariadne::canvas_pack(at), 1.0f);
+        }
       }
     }
   }
