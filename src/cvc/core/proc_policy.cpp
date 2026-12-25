@@ -790,12 +790,20 @@ bool is_under(const fs::path &p, const fs::path &base) {
 #if defined(_WIN32)
 // `p` for a lookup past MAX_PATH: with '\\?\' first. Without it Windows reads a longer path as
 // one not there (the host has no longPathAware manifest), while the program opens its own shorter
-// text through the same links. Safe for the walk's paths: canonical() forms, then components that
-// are not '.' or '..', don't end in a space or a dot and hold no ':', which '\\?\' would keep
-// as they are where Windows would rewrite them.
+// text through the same links. '\\?\' also turns off Windows' own rewriting of the text ('/' as
+// '\', '.' and doubled separators dropped), so that is done first, by GetFullPathNameW, as an
+// open without the prefix would: the root is a folder and a cwd as written ('assets/icons').
+// A device or NT path ('\\.\', '\??\') is kept as it is.
 fs::path long_form(const fs::path &p) {
-  const std::wstring &w = p.native();
-  if (!p.is_absolute() || w.rfind(L"\\\\?\\", 0) == 0)
+  const auto device = [](const std::wstring &w) {
+    return w.rfind(L"\\\\?\\", 0) == 0 || w.rfind(L"\\\\.\\", 0) == 0 || w.rfind(L"\\??\\", 0) == 0;
+  };
+  if (!p.is_absolute() || device(p.native()))
+    return p;
+  std::error_code ec;
+  const fs::path full = fs::absolute(p, ec); // GetFullPathNameW
+  const std::wstring &w = full.native();
+  if (ec || device(w)) // a device name: 'C:\x\COM3' reads as '\\.\COM3' (refused before the walk)
     return p;
   if (w.rfind(L"\\\\", 0) == 0)
     return fs::path(L"\\\\?\\UNC\\" + w.substr(2));
@@ -856,6 +864,9 @@ std::string check_path_under(const fs::path &root, std::string_view rel) {
       return quoted + " holds ':' (a drive or a stream)";
     if (dos_device(part.native()))
       return quoted + " names a device ('" + path_utf8(part) + "')";
+    for (const std::string &read : narrow_readings(path_utf8(part)))
+      if (dos_device(utf8_path(read).native()))
+        return quoted + " names a device as a program with a C main() reads it ('" + read + "')";
 #endif
     if (part.has_root_name() || part.has_root_directory())
       return quoted + " is not a relative path";

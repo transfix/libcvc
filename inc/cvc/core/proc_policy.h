@@ -212,12 +212,13 @@ choose_env(const std::vector<std::pair<std::string, std::string>> &snapshot,
 // canonical form at every step. It holds no '..' component (a link before one would make the
 // system and this check climb from different places), and on Windows no component that ends in a
 // space or a dot (which Windows drops from some components and not others), holds ':' (a drive,
-// or a stream, which opens where a link leads) or names a device ('COM3', 'aux.txt'). Each
-// component that is there is resolved (a symbolic link or junction followed; on Windows looked up
-// past MAX_PATH as well, where a program's shorter text reaches the same place through links); a
-// link to something not there is refused (the program would create it, wherever it leads); past
-// the first component that is not there, the rest names what does not exist yet, under the last
-// one that does. "" or why not.
+// or a stream, which opens where a link leads) or names a device ('COM3', 'aux.txt'; or 'ＣＯＭ３',
+// which a program with a C main() reads as 'COM3' in code page 1252). Each component that is
+// there is resolved (a symbolic link or junction followed; on Windows looked up past MAX_PATH as
+// well, where a program's shorter text reaches the same place through links); a link to
+// something not there is refused (the program would create it, wherever it leads); past the
+// first component that is not there, the rest names what does not exist yet, under the last one
+// that does. `root` may be as a host joins it ('/', '.', doubled separators). "" or why not.
 //
 // The check holds when the call is made. A link made under the folder after it (by another
 // program the policy allows: git checkout, tar, unzip, ln) is followed when the program opens the
