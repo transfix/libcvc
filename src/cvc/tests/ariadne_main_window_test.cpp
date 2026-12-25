@@ -2041,6 +2041,29 @@ TEST(MainWindowFrontCanvas, WithoutTheTokenItIsRefused) {
   EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
 }
 
+// Its pictures' load state is its own: a picture that fails to load, while it is in front, reads
+// failed in its scope's ariadne.main_window.status, with why, and never in the shell's.
+TEST(MainWindowFrontCanvas, ItsPicturesLoadStateIsItsOwn) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  std::string doc = kDeskApp;
+  const std::size_t at = doc.find("root:");
+  ASSERT_NE(at, std::string::npos);
+  doc.insert(
+      at, "      gone: { kind: image, x: 0, y: 0, w: 40, h: 40, src: \"file://no_such.png\" }\n");
+  TermShell s("ariadne_main_window_front_canvas_status", doc);
+  ASSERT_TRUE(s.open());
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  ASSERT_EQ(s.ask(), "granted");
+  ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+  const std::string own = "ui.shell.includes.desk.ariadne.main_window.";
+  EXPECT_TRUE(s.until([&] { return peek(s.app, own + "status") == "failed"; }))
+      << "its status: " << peek(s.app, own + "status");
+  EXPECT_FALSE(peek(s.app, own + "error").empty()) << "why it failed";
+  EXPECT_NE(peek(s.app, "ui.shell.ariadne.main_window.status"), "failed") << "not the shell's";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.error"), "");
+}
+
 // The front canvas's state is each runtime's own: two shells on two threads, in both orders, each
 // with its desk in front, each clicking its own square (named apart).
 TEST(MainWindowFrontCanvas, TwoAppsEachPutTheirOwnInFrontOnTheirOwnThread) {

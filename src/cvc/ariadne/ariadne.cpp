@@ -13953,7 +13953,16 @@ void Runtime::Impl::emit_main_canvas(MainWindowDraw &d, const ScenePlan *plan) {
   if (plan) { // 5.2 its list, its handlers and its pick: are the application's
     const ScopedTo in(*this, plan->scope, plan->functions);
     main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
-    return; // its pictures' load state is its own: not the document's main_window.status
+    // Its pictures' load state is its own: its main_window.status, not the document's (in the
+    // shell's tree, so a sandboxed one's reaches its process as the shell's write).
+    const auto mirror = [&](const char *leaf, const std::string &v) {
+      const std::string at = resolve_bind(plan->scope, leaf);
+      if (read_or<std::string>(app, at, std::string()) != v)
+        write<std::string>(app, at, v);
+    };
+    mirror("ariadne.main_window.status", main_canvas_got_.status);
+    mirror("ariadne.main_window.error", main_canvas_got_.error);
+    return;
   }
   main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
   main_window_status(main_canvas_got_.status, main_canvas_got_.error);

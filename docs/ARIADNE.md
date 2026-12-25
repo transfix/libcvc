@@ -7820,7 +7820,8 @@ main_window:
   one exception is a `main_window:` that says `show: canvas`: it is what the main view shows while
   that application is in front, in place of its scene (its `bind:` and its canvas's keys its own,
   its handlers run in its scope, with no `delegate.pointer` needed: they are its own canvas's;
-  its `on_pointer:` still needs the token).
+  its `on_pointer:` still needs the token). While it is in front, its pictures' load state goes to
+  its own `ariadne.main_window.status` and `.error`, never to the document's.
 
 **Taking the main window over.** `front: <key>` names the key that holds the application in the
 main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
