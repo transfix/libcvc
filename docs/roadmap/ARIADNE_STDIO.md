@@ -866,12 +866,36 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
     - `{int}`: an optional `-` and 1-18 digits;
     - `{word}`: letters, digits, `.`, `_` and `-`, not starting with `-`;
     - `{path}`: a relative path that stays under the working folder. It has no `..` segment, is
-      not absolute, and doesn't start with `-`. It is checked again after it is resolved;
+      not absolute, and doesn't start with `-`. It ends its word, and only literal text with no
+      `/` or `\` may come before it (`--out={path}`, `out_{path}`). It is checked again after it
+      is resolved, from each place in that literal text, so whichever part the program opens
+      stays under the folder (`check_path_under`);
     - `{text}`: any text without control characters, not starting with `-`.
 
     A placeholder may sit inside a word (`{int}x{int}`). `{text}...` as the last word takes any
     number of further arguments. No placeholder matches an argument that starts with `-`, so a
     document can't slip in an option the line didn't write.
+  - **Where a path leads is checked again at the call,** for each `{path}` and for the folder a
+    call names (`"cwd"`, a folder under the host's working folder):
+    - no `..` component at all, since after a link the system climbs from where the link led
+      while Windows drops `x\..` as text before it opens anything;
+    - on Windows, no component that ends in a space or a dot, which Windows drops from some
+      components and not others;
+    - each component that is there is resolved, links and junctions followed, and must stay
+      under the folder; a link to something not there is refused, since the program would
+      create it wherever it leads.
+
+    The check holds when the call is made. A link made under the folder afterwards, by another
+    program the policy allows (`git checkout`, `tar`, `unzip`, `ln`), is followed when the
+    program opens the path. So a policy should not allow a line that makes links beside one that
+    writes through a `{path}`.
+  - **On Windows the checks are made on the text a program reads wide** (`wmain`, or
+    `CommandLineToArgvW`). A program with a C `main()` reads its command line in the ANSI code
+    page, which Windows makes by best-fit conversion: in code page 1252 U+FF0F arrives as `/`,
+    U+FF0D as `-` and U+FF02 as `"` (the "WorstFit" class). So where a line bounds the arguments,
+    an argument holding a character the code page would turn into ASCII punctuation or a space is
+    refused (`best_fit_ascii`). Other characters the code page lacks still reach such a program
+    as `?` or a near letter.
   - **A call is allowed when one line matches it:** the same number of arguments, each matching
     its word.
     - The matcher walks each argument once, in linear time. It is not `std::regex`, whose
@@ -963,7 +987,12 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
   - **A relay's server document** gets what arisrv allows, under the client-input rules below.
   - **Never:**
     - relay clients' programs and guests;
-    - WASM guests.
+    - WASM guests. A guest's activation runs in a process of its own, marked so that it has no
+      `proc-*` verb and `has?` says false for them, and every child it spawns gets the mark. An
+      exported call runs the guest's calls in the calling program's own process instead, so
+      there `spawn` and `spawn-isolated` are refused by name, as the `proc-*` verbs are. A
+      function of the document's that runs a program, which the guest may call (its
+      `imports:`), still runs it there.
 
 **A sandboxed document: the user's grant on its sheet** (IO-P4: "Also user-granted sandbox").
 
@@ -1089,6 +1118,9 @@ a `room-call`'s arguments. So under arisrv:
       `[arisrv] proc refused: <program> (<count> args) by <scope>: <reason>`
 
       At most 10 such lines a second are written per document, and the rest are counted.
+- **The server document's warnings** go to the log one to a line, escaped as the `proc` lines
+  are (`log_line_text`): an uncaught refusal can carry a program name a client sent, and it must
+  not start a line of its own.
 - **The environment takes no value from the document** (above), so no client input reaches it.
 - **No path is the client's.** The program is fixed at startup, and a `{path}` stays under the
   working folder.
@@ -1296,7 +1328,7 @@ None of it has run on a BSD or Haiku host (6.6).
 |---|---|---|---|---|---|---|
 | CI today | every PR | master, or a PR with the `macos` label | the fleet at a tag, tests off | the same | the same | not built |
 | Close-on-exec pipes | `pipe2` | `pipe`, then `FD_CLOEXEC`: a window (below) | `pipe2` (10.0) | `pipe2` (5.7) | `pipe2` (6.0) | `pipe2` from R1/beta6; beta5 has the window |
-| The rest closed in the child | `close_range` | a loop to `min(_SC_OPEN_MAX, 65536)` | `closefrom` (8.0) | `closefrom`; `EBADF` means nothing was open | `closefrom`, which is `fcntl(F_CLOSEM)` | a loop to `_SC_OPEN_MAX`, the fd table's size (256 by default, at most 8192). That covers every fd |
+| The rest closed in the child | `close_range`; where it fails (a kernel before 5.9, a seccomp filter), each fd `/proc/self/fd` lists, else a loop to 65536 | a loop to `min(_SC_OPEN_MAX, 65536)` | `closefrom` (8.0) | `closefrom`; `EBADF` means nothing was open | `closefrom`, which is `fcntl(F_CLOSEM)` | a loop to `_SC_OPEN_MAX`, the fd table's size (256 by default, at most 8192). That covers every fd |
 | Dies with the host | `PR_SET_PDEATHSIG`, tied to the forking thread, which waits for the program anyway | no | `procctl(PROC_PDEATHSIG_CTL)` (11.2), on the host process's exit | no | no | no: orphans move to the kernel team |
 | A program's own children | `kill(-pid)` | the same | the same | the same | the same | the same. Killing a team doesn't kill its child teams, so only the group reaches them |
 | SIGPIPE from a pipe write | goes to the writing thread | `F_SETNOSIGPIPE` | goes to the writing thread; no `F_SETNOSIGPIPE` | goes to the writing thread; no `F_SETNOSIGPIPE` | **goes to the whole process**; `F_SETNOSIGPIPE` | goes to the writing thread; no `F_SETNOSIGPIPE` |
@@ -1333,10 +1365,10 @@ None of it has run on a BSD or Haiku host (6.6).
 
 **Closing the rest.**
 - The child moves the report pipe's end to fd 3, marks it close-on-exec, and closes everything from fd 4 up, as SH17a does:
-  - Linux: `close_range(4, ~0)`;
+  - Linux: `close_range(4, ~0)`. Where it fails (`ENOSYS` before 5.9, `EPERM` from a seccomp filter), each fd that `/proc/self/fd` lists, read with `open` and `getdents64` into a buffer on the stack (async-signal-safe), and only if `/proc` can't be read, the loop;
   - the three BSDs: `closefrom(4)`, where a configure check finds it;
   - everywhere else: the loop.
-- The loop's 65536 cap stays only on macOS. There an fd above the cap would be inherited, so this states that bound.
+- The loop stops at 65536 on macOS and Linux. On macOS an fd above the cap would be inherited, so this states that bound. On Linux the loop is the last resort, and a container's limit can be 2^30: a billion `close` calls per start, with the host waiting for the exec.
 - On FreeBSD the per-process fd limit grows with memory, and past about 2.3 GiB it is above 65536. So the loop meant about 65,000 `close` calls per start there.
 - Haiku keeps the loop, which covers every fd there. Its `closefrom` is only in libbsd, which needs `-lbsd` and `_DEFAULT_SOURCE`, and libcvc's `CMAKE_CXX_EXTENSIONS OFF` hides it. So the check is turned off on Haiku explicitly.
 
@@ -1425,6 +1457,12 @@ A Haiku process is a team. Its pid is its team id, and also its main thread's id
 - The A/B runs IO-1 needs are listed in 6.1.
 - 6.5.1's BSD and Haiku columns were read from each system's sources, not run: no CI job runs
   libcvc's tests on a BSD or Haiku host, and nothing builds the Haiku rows yet.
+- Linux's `/proc/self/fd` walk runs in CI only because a test asks for it
+  (`RunRequest::close_by_listing`); no CI job has a kernel before 5.9 or a seccomp filter that
+  refuses `close_range`.
+- The best-fit mapping (5.10) was checked on Windows with code page 1252, by a test that reads
+  `proc_echo`'s arguments as a C `main()` gets them. Other code pages, the DBCS ones above all,
+  were not run.
 
 ## 7. Security
 

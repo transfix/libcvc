@@ -2406,8 +2406,10 @@ int main(int argc, char **argv) {
   // room steps below. A load that fails stops the relay before it serves a step.
   bool docFailed = false;
   if (serverDoc) {
+    // Each warning one line: one can carry text a client sent (an uncaught proc-run refusal's
+    // program name), which must not start a line of its own, such as a forged "[arisrv] proc:".
     serverDoc->runtime().set_warning_listener([](const std::string &w) {
-      std::printf("[arisrv] server document: %s\n", w.c_str());
+      std::printf("[arisrv] server document: %s\n", cvc::ariadne::log_line_text(w).c_str());
       std::fflush(stdout);
     });
     // Its world on the room's clock (ARIADNE_WORLDS.md section 18.9): the load builds it at simHz
@@ -2416,7 +2418,7 @@ int main(int argc, char **argv) {
         [&simHz](cvc::ariadne::LoadResult &lr, const std::string &) { lr.scene.clock.hz = simHz; });
     try {
       for (const std::string &w : serverDoc->load(docPath))
-        std::printf("[arisrv] server document: %s\n", w.c_str());
+        std::printf("[arisrv] server document: %s\n", cvc::ariadne::log_line_text(w).c_str());
       std::string published;
       for (const std::string &ns : serverDoc->block().publish)
         published += (published.empty() ? "" : ", ") + ns;
