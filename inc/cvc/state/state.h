@@ -329,6 +329,16 @@ public:
   std::string exchangeValue(const std::string &desired, const value_type_rule &rule);
   std::string updateValue(const std::function<std::string(const std::string &)> &f,
                           const value_type_rule &rule);
+  // A value in the form the node's type keeps it: form(the node's type name before the update)
+  // gives the text to compare or store, worked out under the same hold of the mutex, so the type
+  // it reads is the one the update replaces. The DSL's state-cas and state-swap pass one for a
+  // bool, which a bool node keeps as 1 or 0 (as a typed write stores it) and any other node as
+  // true or false. It must not touch the node; an exception from it leaves the node unchanged.
+  using value_form = std::function<std::string(const std::string &old_type)>;
+  // compareAndSetValue and exchangeValue with a rule, each text given as a form.
+  bool compareAndSetValue(const value_form &expected, const value_form &desired,
+                          const value_type_rule &rule);
+  std::string exchangeValue(const value_form &desired, const value_type_rule &rule);
 #endif
 
   // Get value with optional callback that fires when value changes
@@ -1066,11 +1076,12 @@ private:
 
   state(const state &);
 
-  // The three atomic updates' common body. `next(old, out)` runs under the written node's mutex
-  // and returns whether to store `out`. A stored value's type name is (*rule)(the old type name,
-  // out), or "std::string" when `rule` is null. Returns the value the node held before.
+  // The atomic updates' common body. `next(old, old type name, out)` runs under the written node's
+  // mutex and returns whether to store `out`. A stored value's type name is (*rule)(the old type
+  // name, out), or "std::string" when `rule` is null. Returns the value the node held before.
   std::string
-  atomicUpdate(const std::function<bool(const std::string &old, std::string &out)> &next,
+  atomicUpdate(const std::function<bool(const std::string &old, const std::string &old_type,
+                                        std::string &out)> &next,
                const std::function<std::string(const std::string &, const std::string &)> *rule);
 
   // value(v) and valueWithType(v, type)'s common body. `type`, when not null, is the type name a

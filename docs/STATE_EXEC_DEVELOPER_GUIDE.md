@@ -2513,6 +2513,11 @@ the host.
 - **`nil`.** A `nil` `expected` matches a node that is absent or `""`. A `nil` new value stores
   `""`. Other scalars are compared and stored as `state-set` stores them (`10` as `"10"`). A list
   or dict is a `TypeError`.
+- **Types.** A typed node keeps its type when the new text is that type's stored form, so an
+  `int` counter stays an `int` after `state-incr`; otherwise it becomes text. A bool is compared
+  and stored in the form the node's type keeps it in, as `<-` writes it: `#t` is `1` on a bool
+  node, so `(state-swap "ui.dark" #t)` keeps a bool node a bool and `(state-cas "ui.dark" #f #t)`
+  matches its `0`. On a text node a bool is `"true"` or `"false"`, as `state-set` stores it.
 - **`state-incr`.** It reads the node's text as a DSL number (the parser's rules: the whole text
   an integer, else a float). An absent or empty node is 0. Anything else is a `ValueError`, and
   the node is left as it was. An int plus an int (the default delta is 1) stays an int, and an
