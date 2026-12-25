@@ -4615,6 +4615,7 @@ entry's warning already says so. An entry is one of:
   | `input.on_change` | `message_input:` takes `live: true` and `on_change:` (the draft as it is typed), and a draft the document writes while it is edited (§5.15) |
   | `term`, `term.kitty`, `term.sixel` | a text terminal; one that speaks kitty graphics; one that draws Sixel |
   | `relay` | the document is a relay's server document, run by `arisrv --doc` (§9.7) |
+  | `saved.mounted` | a mounted application's own `saved:` keys are kept across runs, in its record in the saved settings of the document that mounts it (§5.31): `ari run`, `arigl` and a browser page, while the outermost document has a `saved:` block. Not under `--no-saved-settings`, `snapshot`, `check` or `test`. An application asks it to tell its user whether what it keeps will last |
   | `audio.out` | sound plays here: the host installed an audio output, so a call's voices and its ring (`audio-tone`) reach a speaker. arigl's window and a browser; not `ari`, and not `arigl --terminal` (ARIADNE_CALLS.md §5) |
   | `image.fullscreen` | `fullscreen: true` on `image:` and `video:` shows the picture alone, filling the window or the terminal (§5.13) |
   | `image.badge` | `badge:` on `image:` and `video:` shows a label over the picture, dimmed under it, or on the line under it in a terminal (§5.11) |
@@ -7936,19 +7937,41 @@ saved: [shell.settings]     # these keys' leaves, and the applications' records,
 - **Applications.** With `saved:`, each application its `mounts:` open has a record, found again by
   its principal and its document (never by its id, so another document opened under the same id
   gets nothing): its answers to what it asked for while *Remember* is ticked (the asking dialog's
-  and *Permissions...*'s), its budget (`<entry>.budget.*`, 4.11 of the shell's design), and the
-  values its settings pages bind or edit. They go back as it opens: its answers before they are
-  read, so it opens holding what was allowed; its budget before it is applied; its values over its
-  `state:` seeds and before its `init:`. A closed application's record is kept.
+  and *Permissions...*'s), its budget (`<entry>.budget.*`, 4.11 of the shell's design), the
+  values its settings pages bind or edit, and the leaves under its own `saved:` keys. They go back
+  as it opens: its answers before they are read, so it opens holding what was allowed; its budget
+  before it is applied; its values and its own keys' leaves over its `state:` seeds and before its
+  `init:`. A closed application's record is kept.
+- **An application's own keys.** An application keeps something small for its user (its
+  favorites, its last view) the way a document does, with a `saved:` of its own, relative to its
+  scope. Run on its own, they are its file's leaves; opened in the shell, or in any document that
+  mounts it, they are kept in its record in that document's file, and only there: the outer
+  document's own leaves never hold them, and they go back only under the keys the application's
+  `saved:` names as it opens. They are kept up to 256 KB an application, keys and values
+  together (past it, what it kept last stays, and the feed says so once), so no application can
+  stop the shell keeping its own settings. `(has? "saved.mounted")` says whether they will last:
+
+  ```yaml
+  saved: [favorites]
+  init: |
+    (if (has? "saved.mounted") #f
+        (state-set "note" "Favorites last until you close the app."))
+  ```
+
+  A `load:` module's `saved:` warns and is ignored: what it shows is its document's to keep.
 
 `ariadne_saved_settings_test` checks the format and what it refuses to read back, the owner-only
 file replaced whole, a file others can write refused (POSIX modes, a Windows access-list entry for
 Everyone) and not written over, the settings surviving a restart (back before `init:`, over a
 seed, a `--set` winning), a drain writing what changed, nothing kept without `saved:`, an
 application's record (answers, budget, values) coming back as it opens and not for another
-document at the same id, two apps keeping apart, the real `shell.ari`, and the flags.
-`ariadne_saved_settings_web_test` (Emscripten, under node) checks `localStorage` across a reload:
-two node processes on one `--localstorage-file`.
+document at the same id, an application's own `saved:` keys kept in its record (back over its
+seeds and before its `init:`, only under its keys, none for another document at its id, none in the
+outer document's leaves, `saved.mounted`), two apps keeping apart, the real `shell.ari`, and the
+flags. `ariadne_saved_settings_web_test` (Emscripten, under node) checks `localStorage` across a
+reload, an application's own keys too: two node processes on one `--localstorage-file`.
+`ari_run_saved_mounted` runs `ari run --settings-dir` twice on a document alone and twice mounted
+(`src/ari/tests/saved_mounted_test.sh`).
 
 ### 5.32 Dialogs: `modal:` windows, message boxes and file dialogs
 
