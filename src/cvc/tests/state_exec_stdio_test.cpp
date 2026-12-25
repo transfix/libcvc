@@ -556,7 +556,10 @@ TYPED_TEST(StdioBinding, SpawnOptsNullDiscardsStdoutAndEndsStdin) {
                               edge_binding());
   this->run();
   const std::optional<value_t> child = this->sched.get_result(pid);
-  ASSERT_TRUE(child) << this->text(pid);
+  if (!child) {
+    testing::internal::GetCapturedStdout(); // the next test's capture needs this one ended
+    FAIL() << this->text(pid);
+  }
   const int kid = static_cast<int>(std::get<int64_t>(child->v));
   this->run_until_done(kid, 5.0);
   std::cout.flush();
