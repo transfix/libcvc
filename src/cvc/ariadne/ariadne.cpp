@@ -3087,10 +3087,13 @@ struct Runtime::Impl {
   // the document's channel policy and resource scope, the intrinsics, the host's action intrinsic
   // providers (by kind) and has?, and the with-lock default (nullopt: a request with no :timeout
   // waits as long as it takes). `in`: an action group submit_action placed it in (S3d), whose
-  // scheduler and host it gets instead of the document's group's.
+  // scheduler and host it gets instead of the document's group's. `guest`: a guest's activation
+  // (LaneProcess::no_programs); it, and a load whose mount was never registered, runs no program
+  // (ProgramContext::no_programs), which is decided here, on the host thread.
   std::shared_ptr<ActionContext> make_action_context(const std::string &scope_prefix,
                                                      std::optional<double> lock_default_timeout,
-                                                     cvc::state_exec::exec_group *in = nullptr);
+                                                     cvc::state_exec::exec_group *in = nullptr,
+                                                     bool guest = false);
   // A context's env: the intrinsics, the providers by kind for `group` (null: group 0) and has?
   // (ProgramHost::finish).
   void finish_context(ActionContext &ac, cvc::state_exec::exec_group *group);
@@ -3117,10 +3120,11 @@ struct Runtime::Impl {
   // context. It runs on the pumping thread (a worker in an `any` group). The child's process
   // keeps it alive, and the child keeps the document's owner (intrinsic_spawn), so ~Impl's
   // kill_owner reaps it. `notify` is its parent's notify scope, taken on the host thread, and
-  // `held` its parent's grants (ActionContext::held).
+  // `held` its parent's grants (ActionContext::held), and `no_programs` its parent's.
   cvc::state_exec::spawn_setup spawn_child(const cvc::state_exec::intrinsics_context &parent,
                                            std::shared_ptr<const NotifyScope> notify,
-                                           std::shared_ptr<const std::set<std::string>> held);
+                                           std::shared_ptr<const std::set<std::string>> held,
+                                           bool no_programs);
 
   // Submit a program `on:` as a process on the document's scheduler (owner-tagged, chrooted
   // to `prefix`), keeping its ActionContext alive in live_actions_. Returns immediately.
@@ -15964,7 +15968,7 @@ Runtime::Impl::program_has(cvc::state_exec::exec_group *group,
 std::shared_ptr<Runtime::Impl::ActionContext>
 Runtime::Impl::make_action_context(const std::string &scope_prefix,
                                    std::optional<double> lock_default_timeout,
-                                   cvc::state_exec::exec_group *in) {
+                                   cvc::state_exec::exec_group *in, bool guest) {
   namespace se = cvc::state_exec;
   // Not again when `in` is given: submit_action placed the document and chose `in` from it, and a
   // second decision (a provider registered meanwhile) could retire `in` (S3d.R3a m3).
@@ -15977,10 +15981,10 @@ Runtime::Impl::make_action_context(const std::string &scope_prefix,
     used_scheduler_ = true;
   // Its group's host (S1.9, S1.10), its notify scope, under a mounts: entry its frame budget, and
   // what its mount holds (ARIADNE_SHELL.md 4.5), each taken here on the host thread.
-  return programs_.make_context(scope_prefix, sched, group ? group->host() : app.exec_async_host(),
-                                lock_default_timeout,
-                                std::make_shared<const NotifyScope>(notify_scope(scope_prefix)),
-                                account_for(scope_prefix), held_at(scope_prefix), group);
+  return programs_.make_context(
+      scope_prefix, sched, group ? group->host() : app.exec_async_host(), lock_default_timeout,
+      std::make_shared<const NotifyScope>(notify_scope(scope_prefix)), account_for(scope_prefix),
+      held_at(scope_prefix), group, guest || unregistered_load(scope_prefix));
 }
 
 void Runtime::Impl::finish_context(ActionContext &ac, cvc::state_exec::exec_group *group) {
@@ -15999,18 +16003,20 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     // document's own programs only (`held` is null for them: no mount's), and only a local one's,
     // its own scope's principal checked too, so a sandboxed scope never has it (SH17's calls from
     // a sandbox child run in such a context). A mount gets it from its parent's proc.run grant (a
-    // later part of IO-9a). A load whose mount was never registered (a repeated load:'s instance)
-    // has a null `held` too, but is no outermost document's: it gets none (unregistered_load).
-    if (!ac.held && scope_principal(app, prefix).local() &&
-        scope_principal(app, ac.scope).local() && !unregistered_load(ac.scope))
+    // later part of IO-9a). None where it runs no program (no_programs: a guest's activation, a
+    // load whose mount was never registered, such as a repeated load:'s instance, which has a null
+    // `held` too, and their children).
+    if (!ac.held && !ac.no_programs && scope_principal(app, prefix).local() &&
+        scope_principal(app, ac.scope).local())
       bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
   hooks.has = [this](const ProgramContext &ac, cvc::state_exec::exec_group *group) {
     std::function<bool(const std::string &)> has = program_has(group, ac.held);
     // The document's names include proc-run when the host allows programs (load_names probes the
-    // outermost document's env); a mount's programs have none of it, nor proc.any.
-    if (ac.held || unregistered_load(ac.scope))
+    // outermost document's env); a mount's programs, and one that runs no program, have none of
+    // it, nor proc.any.
+    if (ac.held || ac.no_programs)
       return std::function<bool(const std::string &)>(
           [has](const std::string &n) { return !is_proc_verb(n) && n != kProcAnyToken && has(n); });
     return has;
@@ -17104,13 +17110,13 @@ std::string resident_process_name(const std::string &channel) {
 cvc::state_exec::spawn_setup
 Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                            std::shared_ptr<const NotifyScope> notify,
-                           std::shared_ptr<const std::set<std::string>> held) {
+                           std::shared_ptr<const std::set<std::string>> held, bool no_programs) {
   namespace se = cvc::state_exec;
   // The document's group its parent runs in, an action group included (S3d); null: group 0. The
   // child is recorded where it runs (S3d: two groups' steps run at once, each writes its own list),
   // so the drain reaps it once it finishes.
   se::exec_group *const group = group_for(parent.sched);
-  return programs_.spawn_child(parent, std::move(notify), std::move(held), group,
+  return programs_.spawn_child(parent, std::move(notify), std::move(held), no_programs, group,
                                &children_in(group));
 }
 
@@ -17178,9 +17184,9 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
         make_action_context(action_prefix, action_lock_timeout(root), in);
     se::async_scheduler &sched = in ? in->sched() : current_sched(); // ... else group 0's
     // A child it spawns runs in the document's scope with the action's lock default.
-    ac->ictx.spawn_context = [this, notify = ac->notify,
-                              held = ac->held](const se::intrinsics_context &parent) {
-      return spawn_child(parent, notify, held);
+    ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held,
+                              no = ac->no_programs](const se::intrinsics_context &parent) {
+      return spawn_child(parent, notify, held, no);
     };
     // §4.6 event scope: a widget pointer handler runs with an `event` dict of the item's local
     // pointer coords, so the program can read (get-attr event "x"/"y"/"dx"/"dy"/"button").
@@ -17526,9 +17532,9 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
     // A child it spawns runs in the resident's scope (its document's or its mount's); one it forks
     // shares the resident's context, which lives until the Runtime does. Both are reaped once they
     // end.
-    ac->ictx.spawn_context = [this, notify = ac->notify,
-                              held = ac->held](const se::intrinsics_context &parent) {
-      return spawn_child(parent, notify, held);
+    ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held,
+                              no = ac->no_programs](const se::intrinsics_context &parent) {
+      return spawn_child(parent, notify, held, no);
     };
     ac->ictx.on_child = [this](int pid) { spawned_children_.push_back(pid); };
     // Park-then-run loop on `channel`: msg-recv parks the process between deliveries and BINDS each
@@ -18275,10 +18281,11 @@ int Runtime::start_process(LaneProcess p) {
   }
   std::shared_ptr<Impl::ActionContext> ac = m_->make_action_context(
       p.scope.empty() ? m_->prefix : p.scope,
-      action ? std::optional<double>(action_lock_timeout(root)) : std::nullopt);
-  ac->ictx.spawn_context = [this, notify = ac->notify,
-                            held = ac->held](const se::intrinsics_context &parent) {
-    return m_->spawn_child(parent, notify, held);
+      action ? std::optional<double>(action_lock_timeout(root)) : std::nullopt, nullptr,
+      p.no_programs);
+  ac->ictx.spawn_context = [this, notify = ac->notify, held = ac->held,
+                            no = ac->no_programs](const se::intrinsics_context &parent) {
+    return m_->spawn_child(parent, notify, held, no);
   };
   ac->ictx.on_child = [raw = ac.get()](int pid) { raw->children.push_back(pid); };
   ac->done = std::move(p.done); // without one, the sweep warns of a failure as it does an action's

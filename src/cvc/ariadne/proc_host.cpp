@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/proc_host.h>
 #include <cvc/core/app.h>
@@ -74,6 +75,33 @@ std::shared_ptr<ProcHost> current(cvc::app &app) {
   return s.host;
 }
 
+#if defined(_WIN32)
+// UTF-16 text in code page `page` (CP_UTF8, or CP_ACP: what a narrow main() reads), each character
+// it can't hold replaced, never a throw: an unpaired surrogate becomes U+FFFD.
+std::string narrow_of(std::wstring_view w, UINT page) {
+  if (w.empty())
+    return std::string();
+  const int n = WideCharToMultiByte(page, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
+                                    nullptr, nullptr);
+  std::string s(static_cast<std::size_t>(n > 0 ? n : 0), '\0');
+  if (n > 0)
+    WideCharToMultiByte(page, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr,
+                        nullptr);
+  return s;
+}
+
+std::wstring wide_of(std::string_view utf8) {
+  if (utf8.empty())
+    return std::wstring();
+  const int n =
+      MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  std::wstring w(static_cast<std::size_t>(n > 0 ? n : 0), L'\0');
+  if (n > 0)
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), w.data(), n);
+  return w;
+}
+#endif
+
 // The host's own environment variable, in UTF-8 (on Windows read wide: the CRT's narrow copy is
 // in the ANSI code page).
 std::optional<std::string> host_env(const std::string &name) {
@@ -81,14 +109,22 @@ std::optional<std::string> host_env(const std::string &name) {
   std::wstring wname;
   for (char c : name)
     wname.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c))); // names are ASCII
-  const DWORD n = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
-  if (n == 0)
-    return GetLastError() == ERROR_ENVVAR_NOT_FOUND ? std::nullopt
-                                                    : std::optional<std::string>(std::string());
-  std::wstring w(n, L'\0');
-  const DWORD got = GetEnvironmentVariableW(wname.c_str(), w.data(), n);
-  w.resize(got < n ? got : 0);
-  return pr::path_utf8(fs::path(w));
+  std::wstring w(256, L'\0');
+  for (;;) { // again if it grew between the calls
+    SetLastError(ERROR_SUCCESS);
+    const DWORD got =
+        GetEnvironmentVariableW(wname.c_str(), w.data(), static_cast<DWORD>(w.size()));
+    if (got == 0) {
+      if (GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+        return std::nullopt;
+      return std::string();
+    }
+    if (got < w.size()) {
+      w.resize(got);
+      return narrow_of(w, CP_UTF8);
+    }
+    w.assign(got, L'\0'); // `got` counts the NUL
+  }
 #else
   const char *v = std::getenv(name.c_str());
   return v ? std::optional<std::string>(v) : std::nullopt;
@@ -284,12 +320,30 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
     if (!fs::is_directory(dir, ec))
       raise("ValueError", "cwd: '" + opts.cwd + "' is not a folder");
   }
+  // A {path} with literal text before it (--out={path}, out_{path}) is checked from each place in
+  // that text: whichever part of the argument the program opens, it stays under the folder.
   if (line)
     for (std::size_t i = 0; i < line->words.size() && i < argv.size(); ++i)
       if (const std::size_t at = line->words[i].path_offset(); at != std::string::npos)
-        if (std::string bad = pr::check_path_under(dir, std::string_view(argv[i]).substr(at));
-            !bad.empty())
-          refuse(h, scope, program, argv.size(), "PermissionError", bad);
+        for (std::size_t from = 0; from <= at; ++from)
+          if (from == at || (static_cast<unsigned char>(argv[i][from]) & 0xC0) != 0x80)
+            if (std::string bad = pr::check_path_under(dir, std::string_view(argv[i]).substr(from));
+                !bad.empty())
+              refuse(h, scope, program, argv.size(), "PermissionError", bad);
+#if defined(_WIN32)
+  // What a line promises holds for the text; a program with a C main() reads its best fit in the
+  // ANSI code page, where U+FF0F is '/' and U+FF0D '-' (best_fit_ascii).
+  if (line && !unbounded)
+    for (std::size_t i = 0; i < argv.size(); ++i)
+      if (const char32_t c = pr::best_fit_ascii(argv[i]); c != 0) {
+        char code[16];
+        std::snprintf(code, sizeof code, "U+%04X", static_cast<unsigned>(c));
+        refuse(h, scope, program, argv.size(), "PermissionError",
+               "argument " + std::to_string(i + 1) + " holds " + code +
+                   ", which a program reading its command line in the ANSI code page gets as "
+                   "ASCII punctuation");
+      }
+#endif
 
   pr::RunRequest req;
   req.program = path;
@@ -399,8 +453,44 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
 
 } // namespace
 
+namespace {
+// A --proc-allow or --proc-env value from a host's argv, as UTF-8. On Windows a host's main() gets
+// its argv in the ANSI code page, which changes or drops what is outside it, so the value is found
+// again in the wide command line: the argument whose ANSI form it is, or whose text after its
+// first '=' is (--proc-env=NAME=VALUE). As it is when it is ASCII with no '?' (what the code page
+// writes for a character it lacks), or when no argument matches, or two with different text do.
+std::string proc_flag_text(const std::string &value) {
+#if defined(_WIN32)
+  if (std::all_of(value.begin(), value.end(),
+                  [](char c) { return static_cast<unsigned char>(c) < 0x80 && c != '?'; }))
+    return value;
+  std::optional<std::string> found;
+  for (const std::string &arg :
+       pr::split_windows_command_line(narrow_of(GetCommandLineW(), CP_UTF8))) {
+    const std::size_t eq = arg.find('=');
+    const std::string_view whole(arg);
+    for (const std::string_view text :
+         {whole, eq == std::string::npos ? std::string_view() : whole.substr(eq + 1)}) {
+      if (text.empty() || narrow_of(wide_of(text), CP_ACP) != value)
+        continue;
+      if (found && *found != text)
+        return value; // two that differ: which one it was can't be told
+      found = std::string(text);
+    }
+  }
+  return found.value_or(value);
+#else
+  return value;
+#endif
+}
+} // namespace
+
 std::string apply_proc_flag(ProcHostConfig &config, const std::string &flag,
-                            const std::string &value) {
+                            const std::string &raw) {
+  // A line's or an environment value's text is UTF-8; a policy file's name stays as the host got
+  // it, which is how the host's other file names are opened.
+  const std::string value =
+      flag == "--proc-allow" || flag == "--proc-env" ? proc_flag_text(raw) : raw;
   if (flag == "--proc-allow") {
     if (value.empty())
       return "--proc-allow needs a line: a program and the arguments it may take";
@@ -547,8 +637,16 @@ std::vector<std::string> proc_warnings(const ProcHostStatus &status, const std::
 }
 
 namespace {
-// Text from a document, for a log line: each control character (C0, DEL, C1) and each byte that is
-// not UTF-8 as \xNN, a backslash doubled, cut at `cap` bytes (between characters) with "..." after.
+// Whether a log reader may take `cp` for a line break or a change of direction (U+2028, U+2029,
+// and the bidi marks, embeddings, overrides and isolates), which a log line writes escaped.
+bool breaks_or_turns(char32_t cp) {
+  return cp == 0x2028 || cp == 0x2029 || cp == 0x061C || cp == 0x200E || cp == 0x200F ||
+         (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069);
+}
+
+// Text from a document, for a log line: each control character (C0, DEL, C1), line separator and
+// bidi control, each '"' (an argument is written between them) and each byte that is not UTF-8 as
+// \xNN, a backslash doubled, cut at `cap` bytes (between characters) with "..." after.
 std::string loggable(std::string_view s, std::size_t cap) {
   static const char hex[] = "0123456789abcdef";
   std::string out;
@@ -557,7 +655,7 @@ std::string loggable(std::string_view s, std::size_t cap) {
     const char32_t cp = cvc::text::decode(s, i);
     const bool malformed = cp == cvc::text::kReplacement && i - from == 1;
     std::string piece;
-    if (malformed || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) {
+    if (malformed || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == '"' || breaks_or_turns(cp)) {
       for (std::size_t k = from; k < i; ++k) {
         const auto c = static_cast<unsigned char>(s[k]);
         piece += "\\x";
@@ -578,6 +676,8 @@ std::string loggable(std::string_view s, std::size_t cap) {
   return out;
 }
 } // namespace
+
+std::string log_line_text(std::string_view text, std::size_t cap) { return loggable(text, cap); }
 
 std::string proc_event_line(const ProcEvent &e, bool with_args) {
   const std::string count = std::to_string(e.args.size()) + " args";

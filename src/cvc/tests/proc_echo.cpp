@@ -92,13 +92,15 @@ std::string utf8_of(const wchar_t *w) {
 } // namespace
 
 int main(int argc, char **argv) {
+  char **const narrow_argv = argv;
+  const int narrow_argc = argc;
 #if defined(_WIN32)
   _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT); // no dialog, no error report
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
   _setmode(_fileno(stderr), _O_BINARY);
   // main's argv is in the ANSI code page: every argument as Windows split the command line, in
-  // UTF-8, so `print` and `argv` write what the caller passed.
+  // UTF-8, so `print` and `argv` write what the caller passed. argv-narrow keeps main's.
   std::vector<std::string> utf8;
   std::vector<char *> utf8_argv;
   int wargc = 0;
@@ -152,9 +154,9 @@ int main(int argc, char **argv) {
       for (int k = i + 1; k < argc; ++k)
         write_all(stdout, argv[k], std::strlen(argv[k]) + 1);
       return 0;
-    } else if (op == "argv-narrow") { // main's own argv, the same split as argv's
-      for (int k = i + 1; k < argc; ++k)
-        write_all(stdout, argv[k], std::strlen(argv[k]) + 1);
+    } else if (op == "argv-narrow") { // the same split, so the same index
+      for (int k = i + 1; k < narrow_argc; ++k)
+        write_all(stdout, narrow_argv[k], std::strlen(narrow_argv[k]) + 1);
       return 0;
     } else if (op == "env") {
       const char *name = arg();
