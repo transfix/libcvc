@@ -812,8 +812,11 @@ capacity, full, tee}`.
   1 GiB). `full:` is what a program's send finds when the channel is full: `drop` (the message is
   dropped and counted), `refuse` (the send gives `{status "error" path reason "full"}`) or `wait`
   (the sender waits for room). Either one gives the channel a policy, whose other half is the
-  undeclared rule's: 1024 messages, `drop`. A bad value warns and is left out. A `global:`
-  entry's policy is the application-root channel's. §11.6 says what a send, a receive and a close
+  undeclared rule's: 1024 messages, `drop`. A bad value of either warns, and the entry's whole
+  policy is left out, the good half too: the channel is declared with none. A `global:` entry's
+  policy is the application-root channel's. A document that uses `capacity:` or `full:` sets
+  `meta.min_libcvc` to a release that has them (one after 4.0.23): a reader older than that
+  doesn't know them, and its sends would never refuse or wait. §11.6 says what a send, a receive and a close
   do with a policy.
 - `tee:` is a list of at most 8 channels, each of which gets a copy of every message the channel
   takes (§11.6). It gives the channel a policy as `capacity:` does. Each is checked at load as a
@@ -1103,15 +1106,16 @@ fragment's warns and is ignored. **Guide:** §5.31.
 
 **Schema:** `$defs/theme`. **When:** never by the loader: `read_ui_theme` reads it.
 
-A UI theme: colour roles for a dark and a light variant, style metrics, fonts, and optionally a
-look behind the windows, terminal colours and canvas defaults. A document that holds only `meta:`
-and `theme:` is a theme document, a lone `<id>.ari` or a directory `<id>/theme.ari` with its media;
-its id is that stem or that directory's name. It is read and never run: its values are literal (one
-that starts with `(`, or is tagged `!clew`, refuses the theme), it has caps on its size, and its
-media and fonts are paths inside its directory. `base:` names an installed theme it builds on, whose
-values lie under its own, key by key. In any other document the block is ignored with a warning.
-The built-in themes are `cvc://themes/default.ari`, `high_contrast.ari`, `slate.ari` and
-`sand.ari`. **Design:** [ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md) section 3 and appendix A.
+A UI theme: colour roles for a dark and a light variant, style metrics, fonts, and optionally a look
+behind the windows, terminal colours and canvas defaults. A document that holds only `meta:` and
+`theme:` (and perhaps `dsl:`, which is no block) is a theme document, a lone `<id>.ari` or a
+directory `<id>/theme.ari` with its media; its id is that stem or that directory's name. It is read
+and never run: its values are literal (one that starts with `(`, or is tagged `!clew`, refuses the
+theme), it has caps on its size, and its media and fonts are paths inside its directory. `base:`
+names an installed theme it builds on, whose values lie under its own, key by key. In any other
+document the block is ignored with a warning. The built-in themes are `cvc://themes/default.ari`,
+`high_contrast.ari`, `slate.ari` and `sand.ari`. **Design:**
+[ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md) section 3 and appendix A.
 
 #### `front:`
 
@@ -4441,7 +4445,8 @@ Each reads and writes one node with no other write between: not another program,
   - `wait` makes the sender wait, behind any sender already waiting, until a receive makes room
     or the channel closes. `(ps)` shows such a sender waiting on `send <channel>`. A program with
     a time limit (an action's `ariadne.limits.action_max_time`) waits at most what is left of it,
-    and then its `msg-send` raises `TimeoutError`.
+    and then it ends as the time limit ends a program (`time_limit_exceeded`), which no `try`
+    catches.
 
   A channel that is empty takes any one message, so a message larger than a byte capacity still
   passes, alone. Only a program's send is refused or made to wait: a host's post, or a send from

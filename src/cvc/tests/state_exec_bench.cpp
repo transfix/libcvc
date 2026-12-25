@@ -2747,11 +2747,16 @@ struct world_opts {
   // (frozen), with the world's natives and intrinsics in a scope over them.
   bool group = false;
   std::string base = "own";
+  // msg.*'s flow (IO-1, channel_flow.h): `other` gives one channel the programs never use a
+  // policy, so the scheduler's channel table is not empty and every undeclared key's send,
+  // delivery and pop looks it up; `none` (the default) leaves the table empty.
+  std::string flow = "none";
   static world_opts of(const point_ctx &pc) {
     world_opts o;
     o.policy = policy_of(pc.s("policy", "rr"));
     o.locks = pc.s("locks", "none");
     o.inherit = pc.s("inherit", "on") != "off";
+    o.flow = pc.s("flow", "none");
     return o;
   }
 };
@@ -2843,6 +2848,8 @@ struct world {
       ictx.node_id = "local";
       se::register_intrinsics(env, &ictx);
     }
+    if (o.flow == "other")
+      base().declare_channel("bench.other", {8, false, se::channel_full::refuse});
   }
   world(const world &) = delete;
   world &operator=(const world &) = delete;
@@ -3813,6 +3820,22 @@ void add_policy_and_locks(scenario &sc) {
     if (locks != "none" && locks != "private" && locks != "shared") {
       std::printf("  %-28s %-9s %-34s skipped: locks=%s is not none, private or shared\n",
                   pc.sc.name.c_str(), exec.c_str(), params_text(pc.params).c_str(), locks.c_str());
+      return false;
+    }
+    return !prev || prev(exec, pc);
+  };
+}
+
+// msg.*'s flow sweep key (world_opts::flow): none (the default) or other. Any other value is
+// skipped rather than run as none, where its records would name a point they did not measure.
+void add_flow(scenario &sc) {
+  for (sizes_t *s : {&sc.sizes, &sc.smoke})
+    s->push_back({"flow", {"none"}});
+  sc.accept = [prev = std::move(sc.accept)](const std::string &exec, const point_ctx &pc) {
+    const std::string flow = pc.s("flow", "none");
+    if (flow != "none" && flow != "other") {
+      std::printf("  %-28s %-9s %-34s skipped: flow=%s is not none or other\n", pc.sc.name.c_str(),
+                  exec.c_str(), params_text(pc.params).c_str(), flow.c_str());
       return false;
     }
     return !prev || prev(exec, pc);
@@ -6570,6 +6593,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"r", {"100"}}, {"bystanders", {"0", "10"}}, {"driver", {"spin"}}};
     sc.async_only = {"driver"};
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t r = pc.i("r");
       const std::string a =
@@ -6602,6 +6626,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"m", {"200"}}, {"driver", {"spin"}}};
     sc.async_only = {"driver"};
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t mm = pc.i("m");
       const std::string prod = loop_src(mm, "", "(msg-send \"bench.q\" \"x\")", "i");
@@ -6633,6 +6658,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"k", {"4"}}, {"m", {"10"}}, {"driver", {"spin"}}};
     sc.async_only = {"driver"};
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t k = pc.i("k"), mm = pc.i("m");
       const std::string recv = "(begin (set c 0) (while (< c " + istr(mm) +
@@ -6694,6 +6720,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"k", {"4"}}, {"m", {"5"}}, {"driver", {"spin"}}};
     sc.async_only = {"driver"};
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t k = pc.i("k"), mm = pc.i("m");
       std::vector<std::string> src, expect;
@@ -6800,6 +6827,7 @@ std::vector<scenario> make_scenarios() {
     sc.smoke = {{"t", {"1", "2"}}, {"r", {"2"}}, {"per", {"100"}}, {"driver", {"spin"}}};
     sc.spawns_threads = true;
     add_policy_and_locks(sc);
+    add_flow(sc);
     sc.run = [](point_ctx &pc) {
       const int64_t nt = pc.i("t"), r = std::max<int64_t>(1, pc.i("r"));
       const int64_t per = pc.i("per") / r * r; // a multiple of r: every receiver gets the same

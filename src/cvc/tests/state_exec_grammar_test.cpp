@@ -34,7 +34,7 @@ namespace dump = cvc::state_exec::grammar_dump;
 namespace {
 
 // Phases whose cases must hold. Add a phase here in the PR that lands it.
-const std::set<std::string> kLanded = {"P0", "P1b", "T1-6", "S1"};
+const std::set<std::string> kLanded = {"P0", "P1b", "T1-6", "S1", "S2"};
 
 enum class mode { all, one }; // parse_all() or parse()
 
@@ -141,6 +141,18 @@ const std::vector<grammar_case> &cases() {
       {"S1", "radix_prefixed", mode::all, "0b102", "!error 1:1"},
       {"S1", "leading_zero", mode::all, "007", "!error 1:1"},
       {"S1", "leading_zero", mode::all, "(a -017)", "!error 1:4"},
+
+      // --- S2: infix in [ ] and { } parts (rule 7; Joe, 2026-12-20) ---------------------------
+      {"S2", "index group part", mode::all,
+       "row[i + 1] raster[x + 1, y * w] {a + b * c} @t.{i * 2}.v {f x - 1}",
+       "(at row (+ i 1))\n(at raster (+ x 1) (* y w))\n(+ a (* b c))\n(ref \"t\" (* i 2) \"v\")\n"
+       "(f (- x 1))"},
+      {"S2", "group part", mode::all, "{n & 1 == 1} {- x} {+ a b} {a && b || c}",
+       "(== (& n 1) 1)\n(- x)\n(+ a b)\n(|\\|\\|| (&& a b) c)"},
+      {"S2", "list", mode::all, "(a + b)", "(a + b)"},
+      {"S2", "group part", mode::all, "{a == b == c}", "!error 1:13"},
+      {"S2", "index part", mode::all, "row[i +]", "!error 1:8"},
+      {"S2", "group part", mode::all, "{f a b + c}", "!error 1:11"},
 
       // --- P2: parser built from the grammar, numbers included -----------------------------
       {"P2", "program", mode::all, "a)", "!error"},

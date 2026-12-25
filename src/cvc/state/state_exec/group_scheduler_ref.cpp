@@ -56,8 +56,9 @@ send_gate group_scheduler_ref::check_send(const std::string &key, std::size_t by
   return bound(group_).check_send(key, bytes);
 }
 bool group_scheduler_ref::park_sender(int pid, const std::string &key, value_t msg, value_t reply,
-                                      std::optional<double> seconds) {
-  return bound(group_).park_sender(pid, key, std::move(msg), std::move(reply), seconds);
+                                      std::optional<double> seconds, send_admit_fn admit) {
+  return bound(group_).park_sender(pid, key, std::move(msg), std::move(reply), seconds,
+                                   std::move(admit));
 }
 int group_scheduler_ref::close_channel(const std::string &key, const std::string &code,
                                        const std::string &reason) {

@@ -7006,9 +7006,11 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
       ctx.warn("ari: channels entry declares a channel with no name — ignored");
       continue;
     }
-    // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): capacity: and full:. A bad value warns and is
-    // left out; the channel is still declared, with the other half if that one is good.
+    // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): capacity: and full:. A bad value warns, and the
+    // entry's whole policy is left out (a good half alone would be a policy the author didn't
+    // write); the channel is still declared, with none.
     if (e.IsMap()) {
+      bool bad = false;
       if (const YAML::Node cap = e["capacity"]; cap && cap.IsScalar()) {
         std::size_t n = 0;
         bool bytes = false;
@@ -7018,19 +7020,33 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
           d.capacity_bytes = bytes;
         } else {
           ctx.warn("ari: channels: '" + d.name + "' capacity '" + cap.Scalar() + "' " + why +
-                   " — ignored");
+                   " — the channel's capacity and full are ignored");
+          bad = true;
         }
       } else if (cap) {
-        ctx.warn("ari: channels: '" + d.name + "' capacity is not a number — ignored");
+        ctx.warn("ari: channels: '" + d.name +
+                 "' capacity is not a number — the channel's capacity and full are ignored");
+        bad = true;
       }
       if (const YAML::Node full = e["full"]; full && full.IsScalar()) {
-        if (cvc::state_exec::parse_channel_full(full.Scalar()))
+        if (cvc::state_exec::parse_channel_full(full.Scalar())) {
           d.full = full.Scalar();
-        else
+        } else {
           ctx.warn("ari: channels: '" + d.name + "' full '" + full.Scalar() +
-                   "' is not one of drop, refuse, wait — ignored");
+                   "' is not one of drop, refuse, wait — the channel's capacity and full are "
+                   "ignored");
+          bad = true;
+        }
       } else if (full) {
-        ctx.warn("ari: channels: '" + d.name + "' full is not drop, refuse or wait — ignored");
+        ctx.warn("ari: channels: '" + d.name +
+                 "' full is not drop, refuse or wait — the channel's capacity and full are "
+                 "ignored");
+        bad = true;
+      }
+      if (bad) {
+        d.capacity = 0;
+        d.capacity_bytes = false;
+        d.full.clear();
       }
       // IO-1b (ARIADNE_STDIO.md 5.5.1): tee:, the channels that each get a copy of every message
       // this one takes. A bad tee warns and is ignored whole; a name given twice is kept once.
@@ -7881,11 +7897,12 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
       r.root.main_window = parse_main_window(ctx, doc["main_window"]);
     // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15): theme: is a theme document's block, a document
     // that holds only meta: and theme:, which read_ui_theme reads and nothing loads. In any other
-    // document the block is ignored.
+    // document the block is ignored. dsl: is no block (a theme has no programs for it, and
+    // `ari fmt --to clew` writes it into every document).
     if (doc["theme"])
       for (const auto &kv : doc) {
         const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
-        if (k != "meta" && k != "theme" && k.rfind("x-", 0) != 0) {
+        if (k != "meta" && k != "theme" && k != "dsl" && k.rfind("x-", 0) != 0) {
           ctx.warn("ari: this document has a " + k +
                    ": block, so it is no theme document (which holds only meta: and theme:): its "
                    "theme: was ignored (docs/roadmap/ARIADNE_THEMES.md 3.1)");

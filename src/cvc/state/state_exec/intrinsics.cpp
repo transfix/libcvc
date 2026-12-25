@@ -1991,11 +1991,6 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
                           ", and a send here can't wait (in a generator's body, a native "
                           "function's call, or a lane that never parks)");
   }
-  // The node, made when absent so we can send to it, held with its chain across sendMessage
-  // (which reads its fullName()).
-  chain_pins pins(ctx->pin_scratch);
-  const state_ptr node = make_node(ctx, path, pins.get());
-  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/binary);
   // Update message counters on the currently executing process.
   process *proc = nullptr;
   if (ctx->sched && ctx->sched->current_process())
@@ -2009,6 +2004,61 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     ctx->proc->message_count++;
     ctx->proc->message_bytes += payload.size();
   }
+  if (park_pid >= 0) {
+    // IO-1: parked behind the room a receive makes. Its message goes on the state bus only once
+    // it is admitted (admit, below), so a bus subscriber never sees one a close, a kill or the
+    // time limit drops. Its msg-send returns {status, path} once the message is queued, or
+    // closed at a close; with a time limit it waits at most what is left of it, and its process
+    // then ends time_limit_exceeded (the action lane's cap, 6.1).
+    //
+    // The node is made now, as a send makes it, and held with its chain and the context's root
+    // until the admission, which may come in another process's step (a data job holds its pins
+    // the same way).
+    auto pins = std::make_shared<cvc::pin_vector>(root_chain(ctx));
+    const state_ptr node = make_node(ctx, path, pins.get());
+    value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
+                                  {"path", value_t(path)},
+                                  {"content_type", value_t(content_type)},
+                                  {"payload", args[1]}}); // original value_t, binary preserved
+    value_t reply =
+        make_dict({{"status", value_t(std::string("delivered"))}, {"path", value_t(path)}});
+    send_admit_fn admit = [node, pins, content_type, binary](value_t &msg, value_t &ack) {
+      std::string status = "error";
+      std::string resolved;
+      try {
+        const value_t *body = field(msg, "payload");
+        const std::string &text = body ? as_string_or_bytes(*body, "msg-send") : std::string();
+        const auto result = node->sendMessage(text, content_type, /*hop_budget=*/64, binary);
+        status = result.status == cvc::state::send_message_result::status_kind::delivered
+                     ? "delivered"
+                     : "error";
+        resolved = result.resolved_path;
+      } catch (const std::exception &) {
+        // The state bus's send failed (an allocation): the scheduler's message still goes, as a
+        // send whose state-bus status is "error" does.
+      }
+      if (!resolved.empty()) {
+        set_field(msg, "path", value_t(resolved));
+        set_field(ack, "path", value_t(resolved));
+      }
+      set_field(msg, "status", value_t(status));
+      set_field(ack, "status", value_t(status));
+    };
+    process *proc_now =
+        ctx->sched->current_process() ? ctx->sched->current_process().get() : nullptr;
+    const std::optional<double> left =
+        proc_now ? proc_now->time_left(std::chrono::steady_clock::now()) : std::nullopt;
+    if (!ctx->sched->park_sender(park_pid, key, std::move(envelope), std::move(reply), left,
+                                 std::move(admit)))
+      throw std::runtime_error("cannot suspend process " + std::to_string(park_pid));
+    request_await(args.context(), {detail::send_wait_key(key), "msg-send", value_t()});
+    return nil_value();
+  }
+  // The node, made when absent so we can send to it, held with its chain across sendMessage
+  // (which reads its fullName()).
+  chain_pins pins(ctx->pin_scratch);
+  const state_ptr node = make_node(ctx, path, pins.get());
+  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/binary);
   const std::string status_str =
       result.status == cvc::state::send_message_result::status_kind::delivered ? "delivered"
                                                                                : "error";
@@ -2025,22 +2075,6 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     env_entries.emplace_back("path", value_t(result.resolved_path));
     env_entries.emplace_back("content_type", value_t(content_type));
     env_entries.emplace_back("payload", args[1]); // original value_t — binary preserved
-    if (park_pid >= 0) {
-      // IO-1: parked behind the room a receive makes. Its msg-send returns {status, path} once
-      // the message is queued, or closed at a close; with a time limit it waits at most what is
-      // left of it, then raises TimeoutError (the action lane's cap, 6.1).
-      process *proc_now =
-          ctx->sched->current_process() ? ctx->sched->current_process().get() : nullptr;
-      const std::optional<double> left =
-          proc_now ? proc_now->time_left(std::chrono::steady_clock::now()) : std::nullopt;
-      value_t reply = make_dict(
-          {{"status", value_t(status_str)}, {"path", value_t(result.resolved_path)}});
-      if (!ctx->sched->park_sender(park_pid, key, make_dict(std::move(env_entries)),
-                                   std::move(reply), left))
-        throw std::runtime_error("cannot suspend process " + std::to_string(park_pid));
-      request_await(args.context(), {detail::send_wait_key(key), "msg-send", value_t()});
-      return nil_value();
-    }
     // -1: the key's home, in another group, refused it at its ingress cap (S2-Q10).
     refused = ctx->sched->deliver_to_receivers(key, make_dict(std::move(env_entries))) == -1;
   }

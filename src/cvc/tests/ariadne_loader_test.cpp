@@ -8072,6 +8072,8 @@ windows: []
   EXPECT_TRUE(r.channels[5].capacity_bytes);
 }
 
+// D6a (a default Joe can override): a bad capacity: or full: leaves out the entry's whole policy,
+// its good half too; the channel is still declared, with none.
 TEST(AriadneChannels, ABadCapacityOrFullWarnsAndIsIgnored) {
   SKIP_WITHOUT_YAML();
   LoadResult r = fresh_load(R"(
@@ -8087,21 +8089,24 @@ channels:
   - channel: half
     capacity: 8
     full: sometimes
+  - channel: other_half
+    capacity: none
+    full: refuse
 windows: []
 )");
   ASSERT_TRUE(r.ok) << r.error;
-  ASSERT_EQ(r.channels.size(), 5u); // each channel is still declared
-  EXPECT_FALSE(r.channels[0].has_flow());
-  EXPECT_FALSE(r.channels[1].has_flow());
-  EXPECT_FALSE(r.channels[2].has_flow());
-  EXPECT_FALSE(r.channels[3].has_flow());
-  EXPECT_EQ(r.channels[4].capacity, 8u); // its good half stands
-  EXPECT_EQ(r.channels[4].full, "");
+  ASSERT_EQ(r.channels.size(), 6u); // each channel is still declared
+  for (const auto &c : r.channels) {
+    EXPECT_FALSE(c.has_flow()) << c.name;
+    EXPECT_EQ(c.capacity, 0u) << c.name << ": a good half stood";
+    EXPECT_EQ(c.full, "") << c.name << ": a good half stood";
+  }
   EXPECT_TRUE(has_warning(r, "'zero'")) << "capacity 0";
   EXPECT_TRUE(has_warning(r, "'words'"));
   EXPECT_TRUE(has_warning(r, "'huge'"));
   EXPECT_TRUE(has_warning(r, "'block'"));
   EXPECT_TRUE(has_warning(r, "'half'"));
+  EXPECT_TRUE(has_warning(r, "'other_half'"));
 }
 
 // IO-1b (ARIADNE_STDIO.md 5.5.1): tee:, the channels that get a copy of each message, written as
