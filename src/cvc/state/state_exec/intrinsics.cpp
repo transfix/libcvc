@@ -2526,8 +2526,8 @@ value_t intrinsic_msg_close(intrinsics_context *ctx, std::span<const value_t> ar
 }
 
 // (msg-stats ch) (IO-1): {queued bytes capacity unit full declared closed code reason}, and
-// {sent dropped refused waited senders} once the channel has a policy or an end; {remote #t} with
-// only `queued` known for a key another group keeps.
+// {sent dropped refused waited senders} once the channel has a policy or an end; only
+// {queued remote #t} for a key another group keeps.
 value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 1, "msg-stats");
   require_sched(ctx, "msg-stats");
@@ -2547,6 +2547,8 @@ value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> ar
   declare_flow(ctx, key);
   const channel_stats st = ctx->sched->get_channel_stats(key);
   const auto count = [](std::uint64_t n) { return value_t(static_cast<int64_t>(n)); };
+  if (st.remote) // its policy and end are at its home: only its queue is known here
+    return make_dict({{"queued", count(st.queued)}, {"remote", value_t(true)}});
   std::vector<std::pair<std::string, value_t>> out;
   out.emplace_back("queued", count(st.queued));
   out.emplace_back("bytes", count(st.bytes));
@@ -2564,8 +2566,6 @@ value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> ar
     out.emplace_back("waited", count(st.waited));
     out.emplace_back("senders", count(st.senders));
   }
-  if (st.remote)
-    out.emplace_back("remote", value_t(true));
   return make_dict(std::move(out));
 }
 

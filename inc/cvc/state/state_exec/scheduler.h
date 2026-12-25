@@ -462,7 +462,8 @@ public:
   /// chrooted process needs a watch root: std::invalid_argument without one). A call it was waiting
   /// for can't resume: the call raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
-  /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
+  /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid, and (IO-1) for
+  /// a process with channel state the codec can't carry yet (channel_move_refusal).
   bool snapshot(int pid, cvc::state &node) const;
   /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
   /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
@@ -543,6 +544,9 @@ private:
   void channel_popped(const std::string &key, std::size_t bytes);
   void prune_senders(detail::channel_table::entry &e, const std::string &key);
   bool parked_sender(const process &p, const std::string &key) const;
+  // Answer `p`, waiting on a closed channel with nothing queued: nil after done, else a raise of
+  // a fresh error at its receive.
+  void answer_closed(process &p, const channel_end &end);
   void wake_with(process &p, const value_t &v);
   // Wake the senders parked on `key` with the closed reply, or a print's raise with `end`
   // (IO-2); their messages are dropped.
