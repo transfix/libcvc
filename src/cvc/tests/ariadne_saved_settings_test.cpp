@@ -1,6 +1,7 @@
 // A document's settings kept across runs (docs/roadmap/ARIADNE_SHELL.md 4.13, SH16): the format,
 // the owner-only file and its refusals, and AppRuntime keeping a document's saved: keys and its
-// applications' records (answers, budgets, pages) across a restart. GL-free: the runtime on a
+// applications' records (answers, budgets, pages, their own saved: keys) across a restart. GL-free:
+// the runtime on a
 // backend that draws nothing, as ari's terminal backends run it. The browser's store is
 // ariadne_saved_settings_web_test (Emscripten, under node).
 #include "temp_path.h"
@@ -264,6 +265,7 @@ TEST(SavedSettingsFormat, WhatIsKeptRoundTripsThroughTheText) {
   racer.answers = {{"allowed", "request.main_view"}, {"remember", "1"}};
   racer.budget = {{"steps", "200000"}};
   racer.values = {{"settings.hud", "1"}};
+  racer.leaves = {{"favorites.0", "https://hub.example"}, {"runs", "3"}};
   s.apps.push_back(racer);
   SavedApp feed;
   feed.principal = "remote:https://example.org";
@@ -287,7 +289,7 @@ TEST(SavedSettingsFormat, OnlyPlainKeysAndStringsAreReadBack) {
     "leaves": {"shell.settings.a": "1", "../etc": "x", "shell..b": "x", "/abs": "x",
                "shell.settings.n": 5, "shell.settings.c": "ok"},
     "apps": [{"principal": "local", "uri": "cvc://apps/a.ari", "values": {"settings.x": "1",
-              "settings.{i}": "x"}},
+              "settings.{i}": "x"}, "leaves": {"x.k": "2", "../up": "x", "x.n": 3}},
              {"principal": "local", "values": {"settings.y": "1"}}]})";
   SavedSettings s;
   std::string why;
@@ -297,6 +299,8 @@ TEST(SavedSettingsFormat, OnlyPlainKeysAndStringsAreReadBack) {
   EXPECT_EQ(s.leaves["shell.settings.c"], "ok");
   ASSERT_EQ(s.apps.size(), 1u) << "a record without its document is left out";
   EXPECT_EQ(s.apps[0].values.size(), 1u);
+  ASSERT_EQ(s.apps[0].leaves.size(), 1u) << "its own keys: plain paths and strings alone";
+  EXPECT_EQ(s.apps[0].leaves["x.k"], "2");
   EXPECT_NE(why.find("left out"), std::string::npos) << why;
 
   EXPECT_FALSE(parse_saved_settings("not json", s, &why));
@@ -669,6 +673,318 @@ TEST(SavedSettingsRuntime, WhenAnotherDocumentTakesTheIdItsOwnAnswersComeBack) {
     EXPECT_EQ(peek(run.app, grants + "allowed"), "request.main_view") << "its own answers";
     EXPECT_EQ(peek(run.app, grants + "remember"), "1");
   }
+}
+
+// transfix/libcvc#2030 an application that keeps something of its own: saved: [x.k, favorites], a
+// state: seed under x.k, and an init: that counts its runs there and records what it found.
+const char *const kCounterDoc = R"(meta: { name: Counter, min_libcvc: "0.0.0" }
+saved: [x.k, favorites]
+state:
+  x.k: "0"
+init: |
+  (state-set "x.k" (str (+ 1 (int (state-get "x.k")))))
+  (state-set "seen.k" (state-get "x.k"))
+  (state-set "seen.favorite" (state-get "favorites.0"))
+  (state-set "seen.kept" (if (has? "saved.mounted") "yes" "no"))
+root:
+  - text: ""
+    bind: x.k
+)";
+
+// ... and one that keeps a key and has neither state: nor init:.
+const char *const kNotesDoc = R"(meta: { name: Notes, min_libcvc: "0.0.0" }
+saved: notes
+root:
+  - text: ""
+    bind: notes.0
+)";
+
+// The record in `s` for the document at `path`, found by the URI it is kept under (the path made
+// absolute and canonical, so /var/... on macOS is /private/var/...); null without one.
+SavedApp *record_in(SavedSettings &s, const std::string &path) {
+  const std::string uri = fs::weakly_canonical(fs::path(path)).generic_string();
+  for (SavedApp &a : s.apps)
+    if (a.uri == uri)
+      return &a;
+  return nullptr;
+}
+
+// ... as the shell's store keeps it now, or an empty one.
+SavedApp record_for(const std::shared_ptr<SettingsStore> &store, const std::string &path) {
+  std::string error;
+  SavedSettings s;
+  parse_saved_settings(store->read("Test Shell", &error).value_or(""), s);
+  const SavedApp *a = record_in(s, path);
+  return a ? *a : SavedApp{};
+}
+
+// A mounted application's own saved: keys are kept in its record, under its principal and its
+// document, and come back as it opens in the next run: over its state: seeds, before its init:. The
+// issue's child.ari counts "child run 2" the second time; so does this one.
+TEST(SavedSettingsRuntime, AMountedApplicationsOwnKeysComeBackAsItOpens) {
+  TempDir dir("ariadne_saved_settings_mounted");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kShellDoc);
+  const std::string counter = write_doc(dir.path, "counter.ari", kCounterDoc).generic_string();
+  const std::string at = "ui.shell.includes.counter.";
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("counter", counter)) << peek(run.app, "ui.shell.shell.apps.counter.error");
+    EXPECT_EQ(run.warned(), "");
+    EXPECT_EQ(peek(run.app, at + "seen.k"), "1") << "its seed, nothing kept yet";
+    EXPECT_EQ(peek(run.app, at + "seen.kept"), "yes") << "(has? \"saved.mounted\")";
+    put(run.app, at + "favorites.0", "https://hub.example");
+    put(run.app, at + "favorites.1", "https://other.example");
+    put(run.app, at + "not_kept", "x");
+    EXPECT_EQ(run.art.save_settings(), "");
+    // Closed, its record stays.
+    ASSERT_TRUE(run.close("counter"));
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  const SavedApp rec = record_for(store, counter);
+  EXPECT_EQ(rec.leaves.size(), 3u);
+  EXPECT_EQ(rec.leaves.count("x.k") ? rec.leaves.at("x.k") : "", "1");
+  EXPECT_EQ(rec.leaves.count("favorites.1") ? rec.leaves.at("favorites.1") : "",
+            "https://other.example");
+  EXPECT_EQ(rec.leaves.count("not_kept"), 0u) << "only what its saved: names";
+  {
+    ShellRun run(doc, store);
+    EXPECT_EQ(peek(run.app, at + "x.k"), "") << "nothing goes back before it opens";
+    ASSERT_TRUE(run.open("counter", counter));
+    EXPECT_EQ(peek(run.app, at + "seen.k"), "2") << "kept, over its seed, before its init:";
+    EXPECT_EQ(peek(run.app, at + "seen.favorite"), "https://hub.example") << "before its init:";
+    EXPECT_EQ(peek(run.app, at + "favorites.1"), "https://other.example");
+    EXPECT_EQ(peek(run.app, at + "not_kept"), "");
+    put(run.app, at + "favorites.1", "");
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  EXPECT_EQ(record_for(store, counter).leaves.count("favorites.1"), 0u) << "a cleared one goes";
+  EXPECT_EQ(record_for(store, counter).leaves.at("x.k"), "2");
+}
+
+// What goes back is only what the application's saved: names now, whatever its record says: a key
+// it no longer keeps (or a tampered record) is not written back, and is dropped from the record.
+TEST(SavedSettingsRuntime, OnlyAnApplicationsOwnSavedKeysComeBack) {
+  TempDir dir("ariadne_saved_settings_mounted_keys");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kShellDoc);
+  const std::string counter = write_doc(dir.path, "counter.ari", kCounterDoc).generic_string();
+  const std::string at = "ui.shell.includes.counter.";
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("counter", counter));
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  std::string error;
+  SavedSettings s;
+  ASSERT_TRUE(parse_saved_settings(store->read("Test Shell", &error).value_or(""), s));
+  SavedApp *rec = record_in(s, counter);
+  ASSERT_NE(rec, nullptr);
+  rec->leaves["x.k"] = "41";
+  rec->leaves["favorites.0"] = "https://hub.example";
+  rec->leaves["seen.k"] = "tampered";       // its own scope, but not one of its saved: keys
+  rec->leaves["x"] = "tampered";            // above one of them
+  rec->leaves["x.kk"] = "tampered";         // beside one
+  rec->leaves["settings.hud"] = "tampered"; // a page key it has none of
+  ASSERT_TRUE(store->write("Test Shell", write_saved_settings(s), &error));
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("counter", counter));
+    EXPECT_EQ(peek(run.app, at + "seen.k"), "42");
+    EXPECT_EQ(peek(run.app, at + "favorites.0"), "https://hub.example");
+    EXPECT_EQ(peek(run.app, at + "x"), "") << "outside its saved: never written";
+    EXPECT_EQ(peek(run.app, at + "x.kk"), "");
+    EXPECT_EQ(peek(run.app, at + "settings.hud"), "");
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  const SavedApp back = record_for(store, counter);
+  EXPECT_EQ(back.leaves.count("x"), 0u) << "and dropped from what is kept";
+  EXPECT_EQ(back.leaves.count("x.kk"), 0u);
+  EXPECT_EQ(back.leaves.count("settings.hud"), 0u);
+  EXPECT_EQ(back.leaves.count("seen.k"), 0u);
+}
+
+// Another document opened under the same id gets none of the first one's keys: its record is found
+// by its principal and its document, as an application's answers are.
+TEST(SavedSettingsRuntime, AnotherDocumentAtTheIdGetsNoneOfItsKeys) {
+  TempDir dir("ariadne_saved_settings_mounted_other");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kShellDoc);
+  const std::string counter = write_doc(dir.path, "counter.ari", kCounterDoc).generic_string();
+  const std::string other =
+      write_doc(dir.path / "other", "counter.ari", kCounterDoc).generic_string();
+  const std::string at = "ui.shell.includes.counter.";
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("counter", counter));
+    put(run.app, at + "favorites.0", "https://hub.example");
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("counter", other));
+    EXPECT_EQ(peek(run.app, at + "seen.k"), "1") << "its own seed";
+    EXPECT_EQ(peek(run.app, at + "favorites.0"), "");
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  EXPECT_EQ(record_for(store, counter).leaves.at("favorites.0"), "https://hub.example")
+      << "the first one's record stays its own";
+  EXPECT_EQ(record_for(store, other).leaves.count("favorites.0"), 0u);
+}
+
+// The document that mounts an application keeps its keys only in the application's record: the
+// shell's own leaves never hold them, and what goes back goes only under the application's scope.
+TEST(SavedSettingsRuntime, TheOuterDocumentHoldsNoneOfAnApplicationsKeys) {
+  TempDir dir("ariadne_saved_settings_mounted_outer");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kShellDoc);
+  const std::string counter = write_doc(dir.path, "counter.ari", kCounterDoc).generic_string();
+  const std::string favorite = "https://hub.example/only-here";
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("counter", counter));
+    put(run.app, "ui.shell.includes.counter.favorites.0", favorite);
+    put(run.app, "ui.shell.shell.settings.theme", "dark");
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  std::string error;
+  SavedSettings s;
+  ASSERT_TRUE(parse_saved_settings(store->read("Test Shell", &error).value_or(""), s));
+  for (const auto &[key, value] : s.leaves) {
+    EXPECT_EQ(key.rfind("shell.settings.", 0), 0u) << "the shell's leaves are its own: " << key;
+    EXPECT_NE(value, favorite) << key;
+  }
+  EXPECT_EQ(s.leaves.count("shell.settings.theme") ? s.leaves.at("shell.settings.theme") : "",
+            "dark");
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("counter", counter));
+    // Every key in the tree that holds it: where it went back, and where its own init: copied it
+    // (seen.favorite), both under its scope.
+    std::vector<std::string> holders;
+    for (const auto &[path, node] : cvc::state::instance(run.app).ptree())
+      if (node.data() == favorite)
+        holders.push_back(path);
+    EXPECT_NE(std::find(holders.begin(), holders.end(), "ui.shell.includes.counter.favorites.0"),
+              holders.end());
+    for (const std::string &key : holders)
+      EXPECT_EQ(key.rfind("ui.shell.includes.counter.", 0), 0u) << "outside its scope: " << key;
+  }
+}
+
+// An application's own leaves are kept up to kSavedAppMax: past it what it kept last stays, and the
+// document that mounts it still keeps its own settings.
+TEST(SavedSettingsRuntime, AnApplicationsOwnKeysCannotCrowdOutTheShells) {
+  TempDir dir("ariadne_saved_settings_mounted_large");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kShellDoc);
+  const std::string counter = write_doc(dir.path, "counter.ari", kCounterDoc).generic_string();
+  const std::string at = "ui.shell.includes.counter.";
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  ShellRun run(doc, store);
+  ASSERT_TRUE(run.open("counter", counter));
+  put(run.app, at + "favorites.0", "https://hub.example");
+  EXPECT_EQ(run.art.save_settings(), "");
+  const std::size_t n = kSavedAppMax / (kSavedValueMax - 16) + 1;
+  for (std::size_t i = 1; i <= n; ++i)
+    put(run.app, at + "favorites." + std::to_string(i), std::string(kSavedValueMax - 16, 'y'));
+  put(run.app, "ui.shell.shell.settings.theme", "dark");
+  EXPECT_EQ(run.art.save_settings(), "") << "the shell's own are still kept";
+  std::string error;
+  SavedSettings s;
+  ASSERT_TRUE(parse_saved_settings(store->read("Test Shell", &error).value_or(""), s));
+  EXPECT_EQ(s.leaves.count("shell.settings.theme") ? s.leaves.at("shell.settings.theme") : "",
+            "dark");
+  const SavedApp *rec = record_in(s, counter);
+  ASSERT_NE(rec, nullptr);
+  EXPECT_EQ(rec->leaves.count("favorites.1"), 0u) << "past the cap: not kept";
+  EXPECT_EQ(rec->leaves.count("favorites.0") ? rec->leaves.at("favorites.0") : "",
+            "https://hub.example")
+      << "what it kept last stays";
+  for (std::size_t i = 1; i <= n; ++i)
+    put(run.app, at + "favorites." + std::to_string(i), "");
+  put(run.app, at + "favorites.0", "https://other.example");
+  EXPECT_EQ(run.art.save_settings(), "");
+  EXPECT_EQ(record_for(store, counter).leaves.at("favorites.0"), "https://other.example")
+      << "kept again once it fits";
+}
+
+// An application that keeps a key, and has neither state: nor init:, has it back as it opens.
+TEST(SavedSettingsRuntime, AnApplicationWithNoInitKeepsItsKeys) {
+  TempDir dir("ariadne_saved_settings_mounted_notes");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kShellDoc);
+  const std::string notes = write_doc(dir.path, "notes.ari", kNotesDoc).generic_string();
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("notes", notes));
+    put(run.app, "ui.shell.includes.notes.notes.0", "kept");
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("notes", notes));
+    EXPECT_EQ(peek(run.app, "ui.shell.includes.notes.notes.0"), "kept");
+  }
+}
+
+// saved.mounted holds while the document's settings are kept: not without a store, nor under a
+// document with no saved: block, which keeps nothing.
+TEST(SavedSettingsRuntime, SavedMountedHoldsWhileTheSettingsAreKept) {
+  TempDir dir("ariadne_saved_settings_mounted_token");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kShellDoc);
+  const std::string counter = write_doc(dir.path, "counter.ari", kCounterDoc).generic_string();
+  {
+    ShellRun run(doc, memory_settings_store());
+    EXPECT_TRUE(run.rt().has("saved.mounted"));
+  }
+  {
+    ShellRun run(doc, nullptr);
+    EXPECT_FALSE(run.rt().has("saved.mounted"));
+    ASSERT_TRUE(run.open("counter", counter));
+    EXPECT_EQ(peek(run.app, "ui.shell.includes.counter.seen.kept"), "no");
+  }
+  std::string unkept = kShellDoc;
+  const std::string line = "saved: [shell.settings]\n";
+  unkept.erase(unkept.find(line), line.size());
+  const fs::path plain = write_doc(dir.path / "plain", "shell.ari", unkept);
+  {
+    ShellRun run(plain, memory_settings_store());
+    EXPECT_FALSE(run.rt().has("saved.mounted"));
+    ASSERT_TRUE(run.open("counter", counter));
+    EXPECT_EQ(peek(run.app, "ui.shell.includes.counter.seen.kept"), "no");
+  }
+}
+
+// The outermost case is unchanged: the same document run on its own keeps its keys in its own
+// file's leaves, with no record; a load: module's saved: still warns and keeps nothing.
+TEST(SavedSettingsRuntime, AnOutermostDocumentKeepsItsKeysAsBefore) {
+  TempDir dir("ariadne_saved_settings_mounted_alone");
+  const fs::path counter = write_doc(dir.path, "counter.ari", kCounterDoc);
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  std::string error;
+  for (const char *want : {"1", "2"}) {
+    ShellRun run(counter, store);
+    EXPECT_EQ(run.warned(), "");
+    EXPECT_EQ(peek(run.app, "ui.shell.seen.k"), want);
+    EXPECT_EQ(peek(run.app, "ui.shell.seen.kept"), "yes");
+  }
+  SavedSettings s;
+  ASSERT_TRUE(parse_saved_settings(store->read("Counter", &error).value_or(""), s));
+  EXPECT_EQ(s.leaves.count("x.k") ? s.leaves.at("x.k") : "", "2");
+  EXPECT_TRUE(s.apps.empty());
+
+  const fs::path host = write_doc(dir.path, "host.ari",
+                                  "meta: { name: Host, min_libcvc: \"0.0.0\" }\n"
+                                  "saved: [kept]\n"
+                                  "root:\n  - load: counter.ari\n    as: counter\n");
+  ShellRun run(host, store);
+  EXPECT_NE(run.warned().find("the fragment's saved: is ignored"), std::string::npos)
+      << run.warned();
+  put(run.app, "ui.shell.includes.counter.favorites.0", "https://hub.example");
+  EXPECT_EQ(run.art.save_settings(), "");
+  ASSERT_TRUE(parse_saved_settings(store->read("Host", &error).value_or(""), s));
+  EXPECT_TRUE(s.leaves.empty());
+  EXPECT_TRUE(s.apps.empty()) << "a load: module has no record";
 }
 
 // Two apps in one process, each with its own runtime and store, keep their settings apart: the

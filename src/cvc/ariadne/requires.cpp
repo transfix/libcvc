@@ -163,6 +163,10 @@ std::span<const TokenRule> rules() {
       {{"relay", "the document is a relay's server document (arisrv --doc): server: publish:, "
                  "the room at `room`, the world clock at sim.tick"},
        [](const HostFacts &f) { return f.relay; }},
+      {{"saved.mounted", "a mounted application's own saved: keys are kept across runs, in its "
+                         "record beside its answers (ari run, arigl, a browser page, under an "
+                         "outermost document with a saved: block)"},
+       [](const HostFacts &f) { return f.saved_mounted; }},
       // A script language's tokens answer from the engine a scripting host registered
       // (register_script_engine), not from HostFacts; the language name stands for itself here.
       {{"python", "an embedded Python runs the document's python: block"},

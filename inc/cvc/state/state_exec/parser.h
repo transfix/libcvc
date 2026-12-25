@@ -71,6 +71,21 @@ struct source_trivia {
   std::uint32_t before = 0;
 };
 
+/// A literal the reader read (parse_options::literals): a number, string, byte string, `#t`,
+/// `true`, `#f`, `false` or `nil`, with its text as written (`0xFF`, `1.50`, `"\x41"`). A path
+/// segment that the reader makes from an `@` path's text (`@a.b` is (ref "a.b")) is recorded too,
+/// with `made` set and no text, and so is the nil a quote at the end of the text quotes. The order
+/// is the text's, which is also the order in which a walk of the forms read, each list's elements
+/// in turn and depth first, meets every value that is neither a list nor a symbol: convert_source
+/// and clew_to_sexp (printer.h) pair them up that way to write each literal back as it was written.
+struct source_literal {
+  std::string text; ///< as written; empty when `made`
+  value_t value;    ///< what it reads as
+  std::uint32_t line = 0;
+  std::uint32_t column = 0;
+  bool made = false; ///< made by the reader, not read from a token of its own
+};
+
 /// Parse error with location information.
 class parse_error : public std::runtime_error {
 public:
@@ -129,6 +144,11 @@ struct parse_options {
   /// set too. The caller owns the vector. Null (the default) records nothing. Not a state-tree
   /// setting.
   std::vector<source_trivia> *trivia = nullptr;
+
+  /// When set, the reader appends each literal it reads (source_literal), in the order of the
+  /// text, and takes the coverage path as `trivia` does. The caller owns the vector. Null (the
+  /// default) records nothing. Not a state-tree setting.
+  std::vector<source_literal> *literals = nullptr;
 
   /// How the text is written. text_dialect::clew reads it with clew_reader: parse(), parse_all()
   /// and script_reader alike. Clew is opt-in per text, so this is not a state-tree setting: a host
@@ -247,6 +267,10 @@ private:
   void note_trivia(source_trivia t);
   // A list is about to close: what was skipped in it belongs to it.
   void place_trivia(const std::vector<value_t> *list);
+  // parse_options::literals: the datum just read, from `at` (_datum_at) to here, when it is
+  // neither a list nor a symbol; and a value the reader made itself (source_literal::made).
+  void note_literal(const list_span &at, const value_t &datum);
+  void note_made(const value_t &v);
   [[noreturn]] void error(const std::string &msg);
   // read() picks one of two loops by parse_options::coverage (or ::trivia), once a call: without
   // them the loop has no coverage code in it at all, so a parse costs what it did before coverage
