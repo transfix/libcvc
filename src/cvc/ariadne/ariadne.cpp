@@ -13694,7 +13694,10 @@ std::string theme_file_stamp(const std::string &uri) {
   if (ec)
     return "gone";
   const auto n = std::filesystem::file_size(u.path, ec);
-  return std::to_string(t.time_since_epoch().count()) + ":" + std::to_string(ec ? 0 : n);
+  // The count's type is the library's (libc++'s is __int128): an int64, as the loader's
+  // file_mtime has it, so to_string has one overload to take.
+  return std::to_string(static_cast<std::int64_t>(t.time_since_epoch().count())) + ":" +
+         std::to_string(ec ? 0 : n);
 }
 } // namespace
 
