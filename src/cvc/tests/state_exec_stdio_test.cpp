@@ -757,6 +757,11 @@ TYPED_TEST(StdioBinding, AMoveRefusesABoundProcess) {
     EXPECT_NE(cu.what, move_refusal::channel_flow) << cu.message;
     EXPECT_EQ(cu.message.find("stdio"), std::string::npos) << cu.message;
   }
+  // A one-process snapshot is refused too, on both schedulers (pycvc's sched.snapshot(pid,
+  // node)): the codec writes no binding, so the restored copy would print to fd 1 and read nil.
+  EXPECT_FALSE(this->sched.snapshot(bound, this->tree("snap.bound")))
+      << "a bound process was snapshotted without its binding";
+  EXPECT_TRUE(this->sched.snapshot(unbound, this->tree("snap.unbound")));
   this->sched.kill(bound);
   this->sched.kill(unbound);
 }
