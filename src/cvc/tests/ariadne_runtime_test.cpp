@@ -15306,7 +15306,7 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
   // Set: text is refused for an int, with the reason; an integer is taken, and the type stays.
   st("ui.doc.insp.draft").value(std::string("lots"));
   ASSERT_EQ(run_to_end(rt, "(state-set \"r\" (state-inspector-apply \"insp\"))"), "");
-  EXPECT_EQ(sval(app, "ui.doc.r"), "") << "#f, which state-set writes as nil does";
+  EXPECT_EQ(sval(app, "ui.doc.r"), "false") << "#f, the bool false";
   EXPECT_NE(sval(app, "ui.doc.insp.error").find("not an integer"), std::string::npos)
       << sval(app, "ui.doc.insp.error");
   EXPECT_EQ(st("ui.doc.rig.gain").value(), "3");

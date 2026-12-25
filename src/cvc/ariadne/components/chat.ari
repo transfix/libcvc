@@ -48,7 +48,7 @@
 functions: |
   (defun chat-ui-key (c k) (str-concat c "." k))
   (defun chat-ui-get (c k) (if (is-null (state-get (chat-ui-key c k))) "" (state-get (chat-ui-key c k))))
-  (defun chat-ui-put (c k v) (if (= (state-get (chat-ui-key c k)) v) #f (state-set (chat-ui-key c k) v)))
+  (defun chat-ui-put (c k v) (if (= (state-get (chat-ui-key c k)) v) nil (state-set (chat-ui-key c k) v)))
   (defun chat-ui-slot (ch) (if (= ch "") "_room" ch))
   (defun chat-ui-line (m) (str-concat "[" (get-attr m "clock") "] " (get-attr m "name") (if (= (get-attr m "via") "") "" (str-concat " (" (get-attr m "via") ")")) ": " (string.replace (get-attr m "text") "\n" "\n        ")))
   (defun chat-ui-label (name unread) (if (> unread 0) (str-concat name " (" (str unread) ")") name))
@@ -76,21 +76,21 @@ functions: |
         (state-set "chat_ui.dm_instance" c)
         (notify (str-concat name (if (> u 1) (str-concat " sent you " (str u) " messages") " sent you a message"))
                 "info" "(chat-ui-open-dm)"))
-      #f))
+      nil))
   (defun chat-ui-open-dm ()
     (set c (state-get "chat_ui.dm_instance"))
-    (if (is-null c) #f (chat-ui-open c (chat-ui-get c "dm_peer") "")))
+    (if (is-null c) nil (chat-ui-open c (chat-ui-get c "dm_peer") "")))
   (defun chat-ui-picker (c room)
     ; A pick of the user's: a label other than the one written last. Its channel is at the same
     ; place in the ids.
     (set pick (chat-ui-get c "pick"))
-    (if (= pick (chat-ui-get c "pick_sent")) #f
+    (if (= pick (chat-ui-get c "pick_sent")) nil
       (begin
         (set ids (string.split (chat-ui-get c "channel_ids") "\n"))
         (set i 0)
         (for l (string.split (chat-ui-get c "channels") "\n")
           (begin
-            (if (and (= l pick) (< i (length ids))) (state-set (chat-ui-key c "channel") (nth ids i)) #f)
+            (if (and (= l pick) (< i (length ids))) (state-set (chat-ui-key c "channel") (nth ids i)) nil)
             (set i (+ i 1))))
         (state-set (chat-ui-key c "picker_rev") "")))
     ; The labels, again when the relay pushed something, the channel changed, or every 30 ticks (a
@@ -99,7 +99,7 @@ functions: |
     (set ticks (if (= (chat-ui-get c "picker_ticks") "") 0 (int (chat-ui-get c "picker_ticks"))))
     (state-set (chat-ui-key c "picker_ticks") (str (+ ticks 1)))
     (set rev (str-concat (str (chat-rev room)) "|" ch))
-    (if (and (= rev (chat-ui-get c "picker_rev")) (< ticks 30)) #f
+    (if (and (= rev (chat-ui-get c "picker_rev")) (< ticks 30)) nil
       (begin
         (state-set (chat-ui-key c "picker_rev") rev)
         (state-set (chat-ui-key c "picker_ticks") "0")
@@ -116,9 +116,9 @@ functions: |
             (chat-ui-put c (str-concat "unread." peer) (str u))
             (append labels (chat-ui-label (if (get-attr v "present") (get-attr v "name") (str-concat (get-attr v "name") " (left)")) u))
             (append ids peer)
-            (if (= peer ch) (set have #t) #f)))
+            (if (= peer ch) (set have #t) nil)))
         ; a conversation opened before its first message
-        (if have #f
+        (if have nil
           (begin
             (append labels (if (= (chat-ui-get c "open_name") "") ch (chat-ui-get c "open_name")))
             (append ids ch)))
@@ -127,11 +127,11 @@ functions: |
         (set i 0)
         (for id ids
           (begin
-            (if (= id ch) (begin (chat-ui-put c "pick" (nth labels i)) (chat-ui-put c "pick_sent" (nth labels i))) #f)
+            (if (= id ch) (begin (chat-ui-put c "pick" (nth labels i)) (chat-ui-put c "pick_sent" (nth labels i))) nil)
             (set i (+ i 1)))))))
   (defun chat-ui-render (c room ch info)
     (set rev (str (get-attr info "rev")))
-    (if (and (= rev (chat-ui-get c "view.rev")) (= ch (chat-ui-get c "view.channel"))) #f
+    (if (and (= rev (chat-ui-get c "view.rev")) (= ch (chat-ui-get c "view.channel"))) nil
       (begin
         (set lines (list))
         (if (and (= ch (chat-ui-get c "view.channel"))
@@ -150,7 +150,7 @@ functions: |
         (state-set (chat-ui-key c "view.rev") rev)
         (state-set (chat-ui-key c "view.channel") ch))))
   (defun chat-ui-step (c room)
-    (if (or (is-null room) (= room "")) #f
+    (if (or (is-null room) (= room "")) nil
       (begin
         (if (is-null (state-get (chat-ui-key c "channel")))
           (begin
@@ -158,7 +158,7 @@ functions: |
             (state-set (chat-ui-key c "channel") "")
             (for k (list "pick" "pick_sent" "channels" "channel_ids" "view.text" "view.status" "view.error" "draft" "send_error" "open_name")
               (state-set (chat-ui-key c k) "")))
-          #f)
+          nil)
         (chat-ui-picker c room)
         (set ch (chat-ui-get c "channel"))
         (set info (chat-info room ch))

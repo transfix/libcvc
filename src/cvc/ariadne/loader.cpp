@@ -567,7 +567,8 @@ struct Ctx {
   const GrantSet *site_grants = nullptr;
   const std::vector<std::string> *site_argv = nullptr;
   // load_mount's: the fragment opens as a mounts: entry, an application, so its relay: block is
-  // carried for the host to join (transfix/libcvc#1683). Read for the top site alone.
+  // carried for the host to join (transfix/libcvc#1683), and its saved: keys for the host to keep
+  // (#2030). Read for the top site alone.
   bool site_is_app = false;
   // ARIADNE_SHELL.md 4.12 (SH12) who a mounts: entry's document runs as, when that is sandboxed:
   // every document, import and colour table it reads must be one sandbox_uri_refusal allows, and
@@ -1290,6 +1291,8 @@ std::vector<ArgSpec> parse_args(Ctx &ctx, const YAML::Node &a, std::string &erro
 void parse_tests(Ctx &ctx, const YAML::Node &t, std::vector<TestSpec> &out,
                  std::map<std::string, InputScript> &inputs);                         // §13 tests:
 StateSeeds parse_state(Ctx &ctx, const YAML::Node &n, const std::string &where = ""); // §5.3
+// ARIADNE_SHELL.md 4.13 a document's or a mounts: entry's saved: keys (transfix/libcvc#2030).
+std::vector<std::string> parse_saved(Ctx &ctx, const YAML::Node &n, const std::string &where = "");
 void parse_document(Ctx &ctx, const YAML::Node &doc, Widget &w); // §12 a document, or a fragment
 // §9 a document's (or a fragment's) prototypes:, scene:, data:, assets: and scenes:.
 void parse_scene_blocks(Ctx &ctx, const YAML::Node &doc, Scene &scene, std::vector<Scene> &scenes,
@@ -4900,11 +4903,20 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     if (frag.IsMap() && frag[k])
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
-  // 4.13 (SH16) what is kept across runs is the outermost document's to say: its applications'
-  // pages are kept with their records, under their principals.
-  if (frag.IsMap() && frag["saved"])
-    ctx.warn("ari: load '" + uri +
-             "': the fragment's saved: is ignored — the outermost document says what is kept");
+  // 4.13 (SH16) what is kept across runs is the outermost document's to say, and its
+  // applications': a mounts: entry's saved: keys are kept with its record, under its principal
+  // and its document (transfix/libcvc#2030). A load: module's keys are its document's.
+  if (frag.IsMap() && frag["saved"]) {
+    if (ctx.site_is_app) {
+      std::vector<std::string> keys = parse_saved(ctx, frag["saved"], "load '" + uri + "': ");
+      if (!keys.empty())
+        w.saved = std::make_shared<const std::vector<std::string>>(std::move(keys));
+    } else {
+      ctx.warn("ari: load '" + uri +
+               "': the fragment's saved: is ignored — a load: module's keys are its document's "
+               "to keep; it keeps its own only when it opens as an application (a mounts: entry)");
+    }
+  }
   // ... what else it adds to the document that loads it (4.7: items for its menus and right-click
   // menus), and the settings it shares with the documents it loads in turn (4.8; a fragment has no
   // main window to guard).
@@ -7365,6 +7377,28 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
 }
 } // namespace
 
+// A document's or a mounts: entry's `saved:` (ARIADNE_SHELL.md 4.13, transfix/libcvc#2030): a state
+// key or a list of them, relative to its scope, each a plain path (saved_key_ok), each once. Any
+// other entry warns and is left out. `where` starts each warning, as for state:.
+std::vector<std::string> parse_saved(Ctx &ctx, const YAML::Node &n, const std::string &where) {
+  std::vector<std::string> out;
+  std::vector<YAML::Node> keys;
+  if (n.IsSequence())
+    for (const YAML::Node &k : n)
+      keys.push_back(k);
+  else if (!n.IsNull())
+    keys.push_back(n);
+  for (const YAML::Node &k : keys) {
+    const std::string key = k.IsScalar() ? k.Scalar() : std::string();
+    if (!saved_key_ok(key))
+      ctx.warn("ari: " + where + "saved: '" + (k.IsScalar() ? key : std::string("(not a key)")) +
+               "' is not a state key under the document (saved: [shell.settings]) — ignored");
+    else if (std::find(out.begin(), out.end(), key) == out.end())
+      out.push_back(key);
+  }
+  return out;
+}
+
 // A document's or a module's `state:` (§5.3): a map of state paths to the literal values the host
 // writes before init: runs. A map's keys are path segments (one may hold dots), a top-level key
 // may start with '/' for the app root, a scalar is written as it is spelled, a list of scalars
@@ -7951,20 +7985,7 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
     // ARIADNE_SHELL.md 4.13 (SH16) what it keeps across runs: a state key or a list of them.
     if (const YAML::Node sv = doc["saved"]) {
       r.has_saved_block = true;
-      std::vector<YAML::Node> keys;
-      if (sv.IsSequence())
-        for (const YAML::Node &k : sv)
-          keys.push_back(k);
-      else if (!sv.IsNull())
-        keys.push_back(sv);
-      for (const YAML::Node &k : keys) {
-        const std::string key = k.IsScalar() ? k.Scalar() : std::string();
-        if (!saved_key_ok(key))
-          ctx.warn("ari: saved: '" + (k.IsScalar() ? key : std::string("(not a key)")) +
-                   "' is not a state key under the document (saved: [shell.settings]) — ignored");
-        else if (std::find(r.saved.begin(), r.saved.end(), key) == r.saved.end())
-          r.saved.push_back(key);
-      }
+      r.saved = parse_saved(ctx, sv);
     }
   }
   // §6.7 a document nested deeper than the loader goes fails: its parse stopped at the first

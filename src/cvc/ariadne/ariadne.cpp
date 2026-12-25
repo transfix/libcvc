@@ -2566,6 +2566,7 @@ struct Runtime::Impl {
   bool mount_scenes = false; // set_mount_scenes: a mounted document's scene drawn
   bool scene_shaders = false;
   bool relay_document = false;
+  bool saved_mounted = false; // transfix/libcvc#2030 (set_saved_mounted)
   mutable std::mutex names_mutex;
   mutable bool names_valid = false;
   mutable std::uint64_t names_generation = 0;
@@ -2607,6 +2608,7 @@ struct Runtime::Impl {
     f.oidc_redirect = net.oidc && net.oidc_flows.redirect;
     f.browser = net.enabled && net.browser;
     f.relay = relay_document;
+    f.saved_mounted = saved_mounted;
     return f;
   }
   // `name` here, for the document's own programs: a grant token as the outermost document alone
@@ -4265,6 +4267,14 @@ struct Runtime::Impl {
   std::string consent_of(const std::string &sub) const;
   Widget sheet_window_;
   std::string sheet_shown_; // the sub-prefix the sheet was last drawn for (raised when it changes)
+  bool ask_shown_ = false;  // 4.5 an ask (SH9's, or SH18b's look) was drawn last frame
+  // A sheet or prompt the user is answering: the sheet, an ask, a §5.32 dialog, the file picker or
+  // a document's modal window. While one shows, an application a request brings to the front is
+  // raised behind it, and the keys stay where they are (transfix/libcvc#2029).
+  bool prompt_showing() const;
+  // The raise keys (tree.<id>.raise) written for that: the next frame draws each of their windows
+  // with Backend::raise_next_window, without the focus, and clears the rest.
+  std::set<std::string> raise_behind_;
   // The badge of each open sandboxed application of a slot with opening:, by sub-prefix: its window
   // titles and its menu carry it (4.12).
   std::map<std::string, std::string> badges_;
@@ -4406,6 +4416,11 @@ struct Runtime::Impl {
   // (Backend::window_focused), off every one when the focus leaves every window (a backend that
   // reports it), and to the one (app-focus) names.
   std::string focused_app_;
+  // ARIADNE_SHELL.md 4.9 (SH19) application `scope` to the front, as its Bring to front does: the
+  // keys go to it (when it takes input), and its open windows are raised. `behind` (4.12): without
+  // the keys, behind the sheet or prompt showing, which the same frame raises again over them (a
+  // backend with Capabilities::raise_behind). How many of its windows it raised.
+  int bring_to_front(const std::string &scope, bool behind);
   std::optional<std::string> last_focus_window_; // the scope of the window focused last frame
   // This frame's, as the walk meets them, and the last whole frame's: the scope of the focused
   // window, of the window the pointer is over, of the text field that holds the keyboard.
@@ -6185,8 +6200,14 @@ void Runtime::Impl::emit_node(const Widget &w) {
     // handler.
     const std::string raise_path = resolve("tree." + id + ".raise");
     bool raise = read_string(app, raise_path) == "1";
-    if (raise)
+    bool lift = false; // ARIADNE_SHELL.md 4.12 raised behind a sheet or prompt: without the focus
+    if (raise) {
       write<std::string>(app, raise_path, ""); // consume the one-shot
+      if (raise_behind_.erase(raise_path) != 0) {
+        lift = true;
+        raise = false;
+      }
+    }
     // A window may BIND its visible title (e.g. a per-peer camera window titled by the peer's
     // name): resolve w.bind as the title when present, else the static label. begin_window uses
     // "title###id", so the title may change each frame while the ###id identity stays stable.
@@ -6227,6 +6248,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     }
     if (raise)
       b.focus_next_window();
+    else if (lift)
+      b.raise_next_window();
     b.next_window_resizable(w.resizable);
     b.next_window_drag_anywhere(w.drag_anywhere); // §5.9
     // The backend's identity for it: a mounted document's window is its own, apart from the same
@@ -8379,6 +8402,12 @@ void Runtime::Impl::render() {
     modal_since_.swap(modal_now_); // the document's modal windows drawn this frame
     modal_now_.clear();
   }
+  // ARIADNE_SHELL.md 4.12 a raise behind a sheet or prompt is this frame's: one whose window it did
+  // not draw is dropped, so it never takes the focus later.
+  for (const std::string &at : raise_behind_)
+    if (read_string(app, at) == "1")
+      write<std::string>(app, at, "");
+  raise_behind_.clear();
   players_end_walk(); // §5.13: a player whose widget this walk did not draw stops
   // §5.30 a menu this walk did not draw (its widget hidden, its window closed) is closed.
   std::erase_if(menu_events, [this](const auto &kv) { return kv.second.walk != walk_no; });
@@ -9896,6 +9925,9 @@ Runtime::KeptApp Runtime::Impl::kept_app(const std::string &sub, const MountSlot
   if (pages && slot.wrapper && slot.wrapper->contributes)
     for (const SettingsPage &p : slot.wrapper->contributes->pages)
       page_keys(p.body, sub, k.pages);
+  if (pages && slot.wrapper && slot.wrapper->saved) // #2030 its own saved: keys, under its scope
+    for (const std::string &key : *slot.wrapper->saved)
+      k.saved.push_back(sub + cvc::state::SEPARATOR + key);
   return k;
 }
 
@@ -10129,10 +10161,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     data_bound_.insert(sub);
     bind_mount_data(sub, *wrapper.mount_scene);
   }
-  if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
+  // 4.13 (SH16) what it kept goes over its seeds, before its init: reads it: its pages' values,
+  // and its own saved: keys' leaves (#2030), which go back only here, where its keys are known.
+  if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty() || wrapper.saved) &&
       ran_inits.insert(sub).second) {
     seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
-    if (app_opening_) { // 4.13 (SH16) what it kept goes over its seeds, before its init: reads it
+    if (app_opening_) {
       Runtime::KeptApp k = kept_app(sub, slot, true);
       k.seeded = true;
       try {
@@ -12386,9 +12420,11 @@ void Runtime::Impl::emit_ask_window() {
     w.id = kAskWindowId;
     ask_window_ = std::move(w);
     emit(ask_window_);
+    ask_shown_ = true;
     return;
   }
-  emit_look_ask(); // ARIADNE_SHELL_SH18b.md 3 an application asking to change the main window
+  // ARIADNE_SHELL_SH18b.md 3 an application asking to change the main window
+  ask_shown_ = emit_look_ask();
 }
 
 // ARIADNE_SHELL_SH18b.md 3 the question, one application at a time: who asks, the look in words
@@ -13045,7 +13081,7 @@ void Runtime::Impl::pump_open_requests() {
       // an entry in the first mounts: slot of the nearest document around it. Its allow:, its
       // opening: settings and the sheet decide from there.
       std::string error = probe.error;
-      bool opened = false;
+      bool opened = false, front = false;
       const auto app_it = mount_slots_.find(q.requester);
       const std::string slot_key = request_slot(q.requester);
       if (error.empty() && probe.kind != "other") {
@@ -13081,13 +13117,34 @@ void Runtime::Impl::pump_open_requests() {
             write<std::string>(app, entry + "requested_by", name);
             write<std::string>(app, entry + "from", q.from);
             write<std::string>(app, entry + "uri", q.uri); // last: the entry is whole
+          } else {
+            // transfix/libcvc#2029 ... and, while its application runs, it comes to the front, as
+            // its Bring to front does; behind a sheet or prompt showing, without the keys, where
+            // the host raises a window without the focus. `front` only when its windows were.
+            for (const auto &[sub, slot] : mount_slots_)
+              if (slot.slot_key == slot_key && slot.as == as && slot.wrapper && is_app_scope(sub) &&
+                  app_running(sub)) {
+                const Capabilities caps = backend ? backend->capabilities() : Capabilities{};
+                const bool behind = prompt_showing();
+                if (!caps.windows)
+                  error = "not raised: this host draws no windows";
+                else if (behind && !caps.raise_behind)
+                  error = "not raised: a sheet or prompt is showing, and this host cannot raise a "
+                          "window behind one";
+                else if (bring_to_front(sub, behind) > 0)
+                  front = true;
+                else
+                  error = "not raised: none of its windows is open";
+                break;
+              }
           }
           opened = true;
         }
       }
       result = se::make_dict({{"opened", se::value_t(opened)},
                               {"kind", se::value_t(probe.kind)},
-                              {"error", se::value_t(error)}});
+                              {"error", se::value_t(error)},
+                              {"front", se::value_t(front)}});
     }
     if (!q.settled->exchange(true) && q.call->settle(std::move(result), nullptr))
       q.fin.finish(q.call);
@@ -13101,9 +13158,9 @@ void Runtime::Impl::pump_open_requests() {
 
 // (app-open URI [OPTS]) and (app-info URI), as a mounted document's programs call them: answered
 // by its shell, under request.open (4.12). Each parks the program until the shell knows what the
-// URI names; app-open returns {opened kind error}, app-info {ok kind name description icons origin
-// pinned publisher signature size error}. A request to open is taken only within a second of the
-// requester's own input, counted to when it is called; otherwise it is dropped. Without the
+// URI names; app-open returns {opened kind error front}, app-info {ok kind name description icons
+// origin pinned publisher signature size error}. A request to open is taken only within a second
+// of the requester's own input, counted to when it is called; otherwise it is dropped. Without the
 // token both raise a PermissionError, as they did before SH14. The document's own are
 // bind_mount_verbs'.
 void Runtime::Impl::bind_open_verbs(const cvc::state_exec::environment_ptr &env,
@@ -13179,7 +13236,8 @@ void Runtime::Impl::bind_open_verbs(const cvc::state_exec::environment_ptr &env,
                                                     {"error", se::value_t(refusal)}})
                                    : se::make_dict({{"opened", se::value_t(false)},
                                                     {"kind", se::value_t(std::string())},
-                                                    {"error", se::value_t(refusal)}});
+                                                    {"error", se::value_t(refusal)},
+                                                    {"front", se::value_t(false)}});
           if (call->settle(std::move(value), nullptr))
             fin.finish(call);
           return;
@@ -14885,6 +14943,42 @@ bool Runtime::Impl::bare_event_allowed(const QueuedAction &a) {
   return false;
 }
 
+int Runtime::Impl::bring_to_front(const std::string &scope, bool behind) {
+  if (!behind && grants_of(scope))
+    focused_app_ = scope;
+  const auto raise = [&](const std::string &at) {
+    write<std::string>(app, at, "1");
+    if (behind)
+      raise_behind_.insert(at);
+  };
+  int raised = 0;
+  for (const WindowsMenuPlan::Item &it : windows_menu.items)
+    if (path_under(it.open_path, scope) && windows_menu_listed(it) &&
+        read_bool_or(app, it.open_path, 1) != 0) {
+      raise(it.raise_path);
+      ++raised;
+    }
+  for (const RepeatedWindow &r : repeated_windows())
+    if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0) {
+      raise(r.raise_path);
+      ++raised;
+    }
+  // Then the sheet or the ask showing, which the frame draws after every document's window: over
+  // them again. A §5.32 dialog, the file picker and a modal window go over the rest every frame.
+  if (behind && raised > 0 && !sheet_shown_.empty())
+    raise(resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise"));
+  if (behind && raised > 0 && ask_shown_)
+    raise(resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise"));
+  return raised;
+}
+
+bool Runtime::Impl::prompt_showing() const {
+  const bool dialog = std::any_of(dialogs->stack.begin(), dialogs->stack.end(),
+                                  [](const DialogHub::Open &o) { return o.dialog->active(); });
+  return !sheet_shown_.empty() || ask_shown_ || dialog || file_pick->composed.active() ||
+         !modal_top_.empty();
+}
+
 // §5.24 the bell's and the Notifications window's own events.
 bool Runtime::Impl::builtin_event(const QueuedAction &a) {
   const std::string_view app_tag = kAppEvent; // §5.25 an application's Quit, Restart, reopen
@@ -14978,15 +15072,7 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
     if (verb == "quit") {
       quit_app(scope);
     } else if (verb == "front") { // ARIADNE_SHELL.md 4.9 (SH19) Bring to front
-      if (grants_of(scope))
-        focused_app_ = scope;
-      for (const WindowsMenuPlan::Item &it : windows_menu.items)
-        if (path_under(it.open_path, scope) && windows_menu_listed(it) &&
-            read_bool_or(app, it.open_path, 1) != 0)
-          write<std::string>(app, it.raise_path, "1");
-      for (const RepeatedWindow &r : repeated_windows())
-        if (path_under(r.open_path, scope) && read_bool_or(app, r.open_path, 1) != 0)
-          write<std::string>(app, r.raise_path, "1");
+      bring_to_front(scope, false);
     } else if (verb == "restart") {
       restart_app(scope);
       if (const auto s = mount_slots_.find(scope); s != mount_slots_.end())
@@ -18032,6 +18118,8 @@ std::string Runtime::front_scope() const { return m_->front_scope(); }
 std::string Runtime::front_scene() const { return m_->front_scene(); }
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
 void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
+
+void Runtime::set_saved_mounted(bool on) { m_->saved_mounted = on; }
 
 HostFacts Runtime::host_facts() const { return m_->facts(); }
 

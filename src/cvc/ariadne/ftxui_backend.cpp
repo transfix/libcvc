@@ -1543,6 +1543,7 @@ struct FtxuiBackend::Impl {
   std::string max_win;         // a window whose maximize marker was pressed
   bool *pending_max = nullptr; // the next window's tree.<id>.maximized (next_window_maximize)
   bool raise_next = false;     // the next window comes to the front (focus_next_window)
+  bool lift_next = false;      // ... without the focus (raise_next_window)
   bool next_resizable = true;  // the next window's `resizable:` (next_window_resizable)
   bool next_modal = false;     // §5.32 the next window is a modal one (next_window_modal)
   int combo_pick = -1;
@@ -3016,6 +3017,7 @@ Capabilities FtxuiBackend::capabilities() const {
   c.rich_text = true;                  // a paragraph; Tab reaches each link, Enter activates it
   c.button_selected = true;            // [>label<], bold
   c.context_menu = true;               // §5.30 the Menu key, Shift+F10, a right-click
+  c.raise_behind = !m_->opt.hosted;    // up the stack, focus_win kept (tvision's raise selects)
   return c;
 }
 
@@ -3626,6 +3628,12 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
     m.raise(wid);
     m.focus_win = wid;
   }
+  // Lifted (raise_next_window): to the top of the stack, the focus left in the window that has it.
+  // Hosted, the host hears only of a raise with the focus (HostedWindow::raise, which tvision
+  // answers with select()), so the window stays where it is.
+  if (m.lift_next && !raise && !m.opt.hosted)
+    m.raise(wid);
+  m.lift_next = false;
   // Keep it on screen where it is DRAWN, never by moving where it is placed: a frame drawn on a
   // momentarily tiny screen (a terminal or browser page before its first resize) must not pile
   // every window into the corner for good.
@@ -4208,6 +4216,7 @@ void FtxuiBackend::end_disabled() {
 }
 
 void FtxuiBackend::focus_next_window() { m_->raise_next = true; }
+void FtxuiBackend::raise_next_window() { m_->lift_next = true; }
 void FtxuiBackend::next_window_resizable(bool resizable) { m_->next_resizable = resizable; }
 void FtxuiBackend::next_window_modal() { m_->next_modal = true; }
 
@@ -6593,6 +6602,7 @@ void FtxuiBackend::begin_disabled() {}
 void FtxuiBackend::end_disabled() {}
 void FtxuiBackend::set_tooltip(const char *) {}
 void FtxuiBackend::focus_next_window() {}
+void FtxuiBackend::raise_next_window() {}
 void FtxuiBackend::next_window_resizable(bool) {}
 void FtxuiBackend::next_window_modal() {}
 bool FtxuiBackend::next_window_maximize(bool *) { return false; }

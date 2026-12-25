@@ -122,11 +122,12 @@ The same file shape serves three uses, and each reads a different part of it.
   `prototypes:`, `scene:`, `scenes:` and `assets:` are read, as §8 says. Its `keys:`,
   `on_key:`, `on_pointer:` and `on_signal:` are read only when the mount holds the grant token
   for them (§11.9); otherwise a reader warns about them and ignores them. A reader warns about its
-  `main_window:`, `front:`, `saved:` and `context_menu:` and ignores them. A `mounts:` entry's
-  `relay:` is joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's
-  `tests:` are kept for `ari test --mounted` (§8.3); and a host that reads `world:` reads a
-  fragment's for its scene (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its
-  other blocks are ignored.
+  `main_window:`, `front:` and `context_menu:` and ignores them. A `mounts:` entry's `relay:` is
+  joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's `saved:` keys
+  are kept in its application's record and a `load:` fragment's `saved:` warns and is ignored
+  (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for `ari test --mounted` (§8.3); and a
+  host that reads `world:` reads a fragment's for its scene (§8.6). A sandboxed fragment's
+  `python:` refuses the mount (§8.6). Its other blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -913,10 +914,22 @@ The state keys, relative to the document's scope, whose leaves a host keeps acro
 a list of keys, each a path of segments of letters, digits, `_` and `-`. A host that keeps settings
 (AppRuntime::set_settings_store) writes the kept leaves under those keys back over the `state:`
 seeds, except a key the host set before the load, and keeps what changes; it also keeps, for each
-application the document's `mounts:` open, that application's remembered answers, budget and
-settings pages' values, and writes them back as it opens. A key that is not such a path warns and
-is left out; a reader MUST NOT write back a kept leaf outside the keys. Only the outermost
-document's counts: a fragment's warns and is ignored. **Guide:** §5.31.
+application the document's `mounts:` open, that application's remembered answers, budget,
+settings pages' values and the leaves under its own `saved:` keys, and writes them back as it
+opens. A key that is not such a path warns and is left out; a reader MUST NOT write back a kept
+leaf outside the keys.
+
+The outermost document's `saved:` says what its own file keeps; with no `saved:` block, nothing is
+kept, its applications' records included. A `mounts:` entry's `saved:` is its application's: its
+leaves are kept in the application's record in the outermost document's file, found again by the
+application's principal and its document's absolute URI (never by its id, so another document
+opened under the same id gets none of them), keyed relative to the application's scope. They are
+written back the first time it opens in a run, after its `state:` seeds and before its `init:`,
+over the seeds, and only under the keys its `saved:` names as it opens, whatever the record says;
+the outermost document's own leaves never hold them. A host may cap what it keeps for one
+application, keeping what it kept last past the cap (libcvc: 256 KB of keys and values). A
+`load:` fragment's `saved:` warns and is ignored: its keys are its document's to keep. The
+capability `saved.mounted` (§11.9) holds while a host keeps them. **Guide:** §5.31.
 
 #### `init:`
 
@@ -1292,10 +1305,52 @@ byte streams (§11.7, *Byte streams*) it carries, with two hooks on the program'
 **Schema:** `$defs/document/properties/relay`. **When:** load step 12, by a host that joins a
 relay.
 
-The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns. A
-document mounted as an application (a `mounts:` entry) has its own joined as it opens, before its
-`init:`, through a connection its principal may share, and left as it closes; a `load:` module's
-is not joined, and the reader warns. **Guide:** §9.8.3.
+The relay to join: its URL, or a map of `url`, `room`, `token` or `password`, `ca`, `subscribe`
+and `optional`. Any other key, or both `token` and `password`, is an error. A reader that does not
+join relays warns. A document mounted as an application (a `mounts:` entry) has its own joined as
+it opens, before its `init:`, through a connection its principal may share, and left as it
+closes; a `load:` module's is not joined, and the reader warns.
+
+- **The URL** is the block's `url:`, or the host's own (`--relay URL`) over it. A block may name
+  none and leave it to the host.
+- **The join** is made at the load, before `init:` runs, except when it waits for a credential's
+  token (`token: credential:NAME` or `oidc:NAME`), or the host cannot wait (a browser page): those
+  are begun at the load and made from the frames.
+- **`optional`** is a flag (§2.2), false when left out. It says whether the document can run
+  without its relay:
+  - Not optional: no URL from the block or the host, or a join made at the load that fails (the
+    relay does not answer, turns the host away, or admits no such room in time), is an error, and
+    the document does not run.
+  - Optional, and no URL: the host warns once (`relay: no URL given: running without a relay`)
+    and runs the document without a relay.
+  - Optional, and a join that fails: the host warns and runs the document, and dials the relay
+    again from the frames, after 1 s and then twice as long each time up to 30 s, until it joins.
+  - A malformed block (an unknown key, a URL of no scheme the host dials, a token it cannot read)
+    is an error either way.
+- **While no relay is joined**, the room verbs raise as they do once a joined relay is lost:
+  `room-call` and `room-run` (§11.7, *Relay calls*) and the stream verbs with `unavailable`.
+- **`relay.status`**, under the document's root (`<scope>.relay.status` for a mounted
+  application), says where the join stands. It is set at the load, before `init:` runs, and then
+  as it changes. Its values:
+  - `joined`: the relay admitted the host, and the room verbs reach it. A join made at the load
+    (with a token or with no token) is `joined` before `init:`. If it fails, the document does
+    not run, unless its block is optional (`unreachable: …`).
+  - `dialing`: a join is under way. A join begun at the load (a credential's, or any in a
+    browser page) is `dialing` before `init:`: a relay is coming.
+  - `waiting for credential NAME (…)`: the join waits for credential NAME to hold a token (a
+    sign-in the document starts), and dials once it does: a relay is coming.
+  - `none`: an optional block with no URL. Nothing is dialed: no relay is coming.
+  - `unreachable: <why>`: an optional block whose join failed and has not been made since, as
+    in `unreachable: could not reach grpc://127.0.0.1:9`. The host dials it again, after 1 s and
+    then twice as long each time up to 30 s; whether a relay comes is not known.
+  - `lost; dialing again (<why>)`: a joined relay was lost, and is dialed again the same way.
+
+  A document sees `joined`, `dialing`, `none` or `unreachable: …` before its `init:`. A mounted
+  application that shares a connection already open sees where that connection stands, which
+  may be any of these. `relay.joins` counts the joins: 0 before the first, 1 after it, 2 after
+  a reconnect.
+
+**Guide:** §9.8.3.
 
 #### `world:`
 
@@ -4111,6 +4166,7 @@ keep the built-in.
 | `(is-int x)`, `(is-float x)`, `(is-string x)`, `(is-bytes x)`, `(is-list x)` | whether `x` has that type |
 | `(int x)` | an int: an int as it is; a float truncated toward zero; a bool 1 or 0; a string, the decimal integer it starts with |
 | `(float x)` | a float: a float as it is; an int widened; a bool 1.0 or 0.0; a string, the number it starts with |
+| `(bool x)` | a bool, as C converts a value: false for nil, `#f`, 0, 0.0, `""`, `b""`, an empty list and an empty dict; true for anything else |
 
 - A string is read after any leading spaces, and text after the number is ignored: `(int "12px")`
   is 12. A string that does not start with a number is a `ValueError`. Any other type is a
@@ -4672,7 +4728,7 @@ a mount holds only while there is such a document (§11.9); without it each is a
 
 | Verb | Arguments | Result | Needs |
 |---|---|---|---|
-| `app-open` (async) | uri [opts] | `{opened kind error}` | `request.open`; sandbox-safe |
+| `app-open` (async) | uri [opts] | `{opened kind error front}` | `request.open`; sandbox-safe |
 | `app-info` (async) | uri | `{ok kind name description icons origin pinned publisher signature size error}` | `request.open`; sandbox-safe |
 
 - `kind` is `ari`, `aria` or `other`: a link's media type, then its extension; a local document's
@@ -4682,9 +4738,20 @@ a mount holds only while there is such a document (§11.9); without it each is a
   already has an entry for the same URI, it writes none, and `opened` is still true. The entry
   then opens through that slot's `allow:`, `opening:` and sheet (§4.4). Nothing opens for `other`,
   or on an error.
+- When that entry's application is running, the shell brings it to the front, as its *Bring to
+  front* does: the focus goes to it (its keys, when it holds `delegate.keys`), and its open
+  windows are raised. `front` is true only when they were. While a sheet or prompt is showing
+  (the opening sheet, an ask, a §5.32 dialog or modal window), they are raised behind it and the
+  focus does not move, on a host that raises a window without the focus (ImGui, FTXUI). A host
+  that cannot (tvision) raises nothing then. When nothing was raised, `front` is false and `error`
+  says why ("not raised: ..."): a sheet or prompt on such a host, none of its windows open, or a
+  host with no windows. `front` is false too for a new entry (the shell raises nothing for it; it
+  opens as any entry does), for an entry whose application is not running, and on any other
+  error. Only the first slot's entries are matched, so a request raises nothing outside it.
+  Before libcvc had `front`, the result had no such key.
 - `app-open` is taken only within a second of the requesting application's own input (a click, a
-  key, or a link in its window), counted to the call. Otherwise its result has `opened` false and
-  an `error` saying it was dropped.
+  key, or a link in its window), counted to the call. Otherwise its result has `opened` and
+  `front` false and an `error` saying it was dropped, and nothing is raised.
 - `app-info` reads the document's `meta:` without running any of it; a link's is read once it is
   fetched.
 - A URI that is not a link must be one the requesting application may read itself, and a
@@ -5609,8 +5676,8 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
   `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
   `media.player`, `audio.out`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`,
-  `browser`, `relay`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says
-  when each holds.
+  `browser`, `relay`, `saved.mounted`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The
+  guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.
