@@ -5303,7 +5303,8 @@ code stands. The same hosts handle the bare name `quit` (§11.8). **Guide:** §1
 **Registered:** `register_net_intrinsics` (`net_intrinsics.cpp`), from `enable_net`
 (`net_host.cpp`); network hosts. `http-get`, `http-request` and `http-upload` need a host with an
 HTTP client; the `ws-*` verbs, one with WebSockets; the `net-auth-*` verbs, a credential store,
-which a network host always has. **Lanes:** action, and `init:`, where the async verbs block.
+which a network host always has; the socket verbs (`net-connect` to `net-open?`,
+`net_socket_intrinsics.cpp`), a native host: a browser has none. **Lanes:** action, and `init:`, where the async verbs block.
 
 | Verb | Arguments | Result | Needs |
 |---|---|---|---|
@@ -5317,16 +5318,44 @@ which a network host always has. **Lanes:** action, and `init:`, where the async
 | `ws-send` | handle message | true; a string goes as it is, a list or dict as JSON | the same |
 | `ws-close` | handle [code] | true when it was open | sandbox-safe |
 | `ws-open?` | handle | a bool | sandbox-safe |
+| `net-connect` | url [opts] | a handle string at once (`"tcp:3"`); it connects in the background | the origin allowed (below) |
+| `net-poll` | handle [max] | a list of the socket's events in, at most `max` (0, all); never waits | the handle's owner |
+| `net-recv` (async) | handle [seconds] | the events in, waiting up to `seconds` (30) for one; an empty list when none came | the same |
+| `net-send` | handle data | true; `data` is bytes, or a string sent as UTF-8; an error once closed | the same |
+| `net-set-framing` | handle framing | true; the framing from the next byte not yet split | the same |
+| `net-close` | handle [flush] | true when it was open; forgets the handle | the same |
+| `net-status` | handle | `{state url peer local tls_version tls_peer_keyprint sent received unread reason message}`, or nil | the same |
+| `net-open?` | handle | whether it is connected and not closed | the same |
 | `net-allowed?` | url | whether the program may reach the URL's origin | sandbox-safe |
 | `net-auth-has?` | name [url] | whether the store holds credential `name`, for `url`'s origin when given | sandbox-safe |
 | `net-auth-forget` | name | true when it dropped the credential | sandbox-safe |
 | `net-auth-clear` | none | true; drops every credential | sandbox-safe |
 | `open-url` | url | true when the user's browser opened it; false where there is none, and the host shows the URL | the origin allowed |
 
+- An http(s) URL's origin is allowed by its own `allow` line, or, for https, by `allow
+  https://*`, which reaches public addresses only: each address the host resolves to is checked
+  as the host connects there, at every redirect hop too, and a request with `auth` or
+  `capture_auth` needs the origin's own line. `net-allowed?` answers for the wildcard too. In a
+  browser the wildcard admits nothing.
+- `max_bytes` (an int, 1 or more, at most the host's 64 MiB) caps a reply's body as the document
+  gets it, decoded (natively the host asks for and decodes gzip and deflate): past it the reply
+  has `ok` `#f`, an `error` saying so, its `status` and headers, and no `body`. A `Content-Length`
+  past it is refused before the body is read. `http-get`, `http-request`, and `http-upload`'s
+  reply.
 - `opts` for the http verbs: `query` (a dict), `headers` (a dict, or a list of `"Name: value"`),
   `body` (a string or bytes), `form` (a dict), `auth` (a credential's name), `capture_auth`.
   `body` and `form` together, an option of the wrong type, or `auth` with an `Authorization`
   header is an error. Unknown keys are ignored.
+- The socket verbs' `url` is `tcp://host:port` or `tcps://host:port` (TLS). Their `opts`:
+  `framing` (`"raw"`, `{"delimiter" "|"}` or `{"length" 2}`), `max_frame` (1 to 16 MiB, 65536),
+  `timeout` (seconds to connect, 10), and for `tcps://` `tls`: `{sni pin verify ca}`, `verify`
+  one of `system` (the default), `ca_file` (`ca`'s roots) or `none`, `pin` a keyprint the
+  server's certificate must have besides. An event is `{type "connected" info}`,
+  `{type "frames" data}` (a list of bytes) or `{type "closed" reason message}`, the last. The
+  origin needs its own `allow` line or its scheme's wildcard (`tcp://*`, `tcps://*`), and each
+  address it resolves to is checked before it is reached: a wildcard or a named host reaches
+  public addresses only, any other address only a line naming that address and port. At most 64
+  sockets an app. Not sandbox-safe.
 - `http-upload`'s `file` is a `file-pick` handle. Its options: `query`, `headers`, `auth`,
   `method`, `as` (`multipart`, `body` or `chunks`), `field`, `filename`, `content_type`, `form`,
   `chunk_size`, `offset`, `offset_header`, `content_range`, `status_url`, `retries` (0 to 10),
