@@ -1,0 +1,622 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+
+  libcvc is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+  Lesser General Public License for more details.
+
+  You should have received a copy of the GNU Lesser General Public
+  License along with this library; if not, write to the Free Software
+  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+*/
+
+// ImGuiBackend::canvas — Kind::Canvas on the ImGui draw list (docs/roadmap/ARIADNE_CANVAS.md
+// section 6, CV4), with no GL of its own: desktop GL and WebGL2 alike, so the browser draws it with
+// this same code. The label, then one item, the box (an InvisibleButton, which takes the pointer),
+// and in it, clipped to it, the background and the core's primitives in their order:
+//
+// - a fill's triangles as they are, each vertex in its colour, then its outline as an antialiased
+//   one-px line in its colour, so the edge is smooth and the seams between triangles never show
+//   (an opaque fill's only: over a translucent one the line would draw a darker rim);
+// - a hairline as ImGui's antialiased polyline;
+// - a text's pieces in their faces (the UI font's own bold and italic where it has them, else
+//   drawn as rich_text draws them), placed from its anchor and turned there by its angle;
+// - a picture on its quad, and a sprite batch's instances, each from its cell of the sheet.
+//
+// Each primitive's vertices go straight from canvas units to the screen, one affine a vertex: no
+// copy of the geometry is made (canvas_prims_in_box would make one). Consecutive primitives with
+// the same picture, or none (the font atlas: fills, lines and texts), are one draw command, which
+// ImGui's draw list merges by itself; a picture's `sampling: nearest` asks the renderer for its
+// nearest sampler around it (ImGuiPlatformIO's DrawCallback_SetSamplerNearest), and for the
+// linear one again before anything else is drawn. Past 65,535 vertices ImGui starts a new vertex
+// offset; a renderer without a base vertex (WebGL2) gets them as lists of their own
+// (ImGuiVtxSplit, ImGuiOverlay), so a canvas of any size is drawn whole.
+//
+// The box is the document's px at the UI's size. The core maps the pointer (px from the box's top
+// left, reported here) into canvas units, hit tests and runs the handlers; this file only lays
+// out, draws and reports.
+
+#include <algorithm>
+#include <array>
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <cvc/ariadne/canvas.h>
+#include <cvc/gl/ImGuiOverlay.h> // uiFontFace: the UI font's own bold and italic
+#include <cvc/gl/TouchScroll.h>  // keepTouchDrag: a finger's drag on a canvas is the canvas's
+#include <cvc/gl/ariadne/ImGuiBackend.h>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#ifdef CVC_ENABLE_IMGUI
+#define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
+#include "imgui_text.h"             // for_each_drawable
+
+#include <imgui.h>
+#include <imgui_internal.h> // FindRenderedTextEnd, ImDrawListSharedData's white pixel
+#endif
+
+namespace cvc {
+namespace gl {
+
+namespace ariadne = cvc::ariadne;
+
+#ifdef CVC_ENABLE_IMGUI
+namespace {
+
+// A document's px at the UI's size (as ImGuiBackend.cpp's ui_px).
+float px(float v) {
+  const ImGuiStyle &s = ImGui::GetStyle();
+  return v * s.FontScaleMain * s.FontScaleDpi;
+}
+
+// The UI's scale, never 0.
+float ui_scale() {
+  const float s = px(1.0f);
+  return s > 0.0f ? s : 1.0f;
+}
+
+// Canvas units to the screen: the view's map into the box (document px), times the UI's scale,
+// then the box's place.
+struct ToScreen {
+  double a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
+  ImVec2 operator()(double x, double y) const {
+    return ImVec2(static_cast<float>(a * x + c * y + e), static_cast<float>(b * x + d * y + f));
+  }
+};
+ToScreen to_screen(const ariadne::CanvasAffine &m, float s, ImVec2 at) {
+  ToScreen t;
+  t.a = m.a * s;
+  t.b = m.b * s;
+  t.c = m.c * s;
+  t.d = m.d * s;
+  t.e = m.e * s + at.x;
+  t.f = m.f * s + at.y;
+  return t;
+}
+
+// The direction the map turns an angle's (radians) into (canvas.cpp's `turned`).
+float turned(const ToScreen &t, double angle) {
+  const double dx = std::cos(angle), dy = std::sin(angle);
+  const double vx = t.a * dx + t.c * dy, vy = t.b * dx + t.d * dy;
+  if (vx == 0.0 && vy == 0.0)
+    return static_cast<float>(angle);
+  return static_cast<float>(std::atan2(vy, vx));
+}
+
+ImTextureRef texture_ref(unsigned int tex) {
+  return ImTextureRef(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)));
+}
+
+// The faces a text's styles draw with (as rich_text's): the UI font's own file for a style where
+// it has one, else the nearest, what is left synthesized (bold drawn twice, italic slanted).
+struct Face {
+  ImFont *font = nullptr;
+  bool bold = false, italic = false;
+};
+struct Faces {
+  ImFont *own[4] = {nullptr, nullptr, nullptr, nullptr}; // by bold | italic
+
+  explicit Faces(ImFont *font) {
+    own[0] = font;
+    ImGuiIO &io = ImGui::GetIO();
+    const ImFont *ui =
+        io.FontDefault ? io.FontDefault : (io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
+    if (font && font == ui)
+      for (unsigned st = 1; st < 4; ++st)
+        own[st] = ImGuiOverlay::uiFontFace(io, st);
+  }
+  Face of(unsigned style) const {
+    constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
+    const unsigned st = style & (kBold | kItalic);
+    if (own[st])
+      return Face{own[st], false, false};
+    if (st == (kBold | kItalic) && own[kBold])
+      return Face{own[kBold], false, true};
+    if (st == (kBold | kItalic) && own[kItalic])
+      return Face{own[kItalic], true, false};
+    return Face{own[0], (st & kBold) != 0, (st & kItalic) != 0};
+  }
+};
+
+// A synthesized bold's second pass, px right of the first (rich_text's).
+float bold_dx(float fs) { return std::max(1.0f, std::floor(fs / 14.0f)); }
+
+// How wide `text` is in a face at fs screen px, as it is drawn: a character the face lacks is a box
+// as wide as ImGui's fallback glyph.
+float width_in(const Face &f, float fs, std::string_view text) {
+  float w = f.bold ? bold_dx(fs) : 0.0f;
+  imgui_text::for_each_drawable(f.font, text, [&](std::string_view s, char32_t) {
+    w += f.font->CalcTextSizeA(fs, FLT_MAX, 0.0f, s.data(), s.data() + s.size()).x;
+  });
+  return w;
+}
+
+// A text measured as the canvas draws it (measure_text, measure_styled_text), in document px.
+std::array<float, 2> measure_in(const std::string &text, float size_px, unsigned style) {
+  if (!ImGui::GetCurrentContext() || !ImGui::GetFont() || !(size_px > 0.0f))
+    return ariadne::canvas_measure_default(text, size_px);
+  const float s = ui_scale();
+  const Faces faces(ImGui::GetFont());
+  const float w = width_in(faces.of(style), size_px * s, text);
+  return {w / s, size_px};
+}
+
+// The clip rect ImGui's text drawing culls glyphs by, opened wide while a text that turns after is
+// laid out: it is placed upright first and turned after, so what lies outside the box upright may
+// lie inside it turned. Only the template header is changed, not the command: the renderer still
+// clips the canvas's commands to its box. A command ImGui starts meanwhile (a new vertex offset
+// past 65,535 vertices) copies the header, so it gets the box's clip rect back after.
+struct OpenCulling {
+  ImDrawList *dl;
+  ImVec4 kept;
+  int cmd0;
+  bool on;
+  OpenCulling(ImDrawList *d, bool turn)
+      : dl(d), kept(d->_CmdHeader.ClipRect), cmd0(d->CmdBuffer.Size), on(turn) {
+    if (on)
+      dl->_CmdHeader.ClipRect = ImVec4(-FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX);
+  }
+  ~OpenCulling() {
+    if (!on)
+      return;
+    dl->_CmdHeader.ClipRect = kept;
+    for (int c = cmd0; c < dl->CmdBuffer.Size; ++c)
+      if (dl->CmdBuffer[c].ClipRect.x == -FLT_MAX)
+        dl->CmdBuffer[c].ClipRect = kept;
+  }
+  OpenCulling(const OpenCulling &) = delete;
+  OpenCulling &operator=(const OpenCulling &) = delete;
+};
+
+// What drawing a canvas keeps while it draws: the draw list, the map, the sampler it last asked
+// for, and the scratch points of a line.
+struct Pen {
+  ImDrawList *dl = nullptr;
+  ToScreen to;
+  float s = 1.0f;
+  ImVec2 white;
+  bool nearest = false; // the renderer samples pictures at the nearest texel now
+  std::size_t samplers = 0, pictures = 0;
+  std::vector<ImVec2> pts;
+
+  // The sampler `want` (nearest or not) before the next draw, asked of the renderer only when it
+  // changes. Without a renderer that offers one (a test's bare context) nothing is asked.
+  void sampler(bool want) {
+    if (want == nearest)
+      return;
+    const ImGuiPlatformIO &pio = ImGui::GetPlatformIO();
+    const ImDrawCallback cb =
+        want ? pio.DrawCallback_SetSamplerNearest : pio.DrawCallback_SetSamplerLinear;
+    nearest = want;
+    if (cb) {
+      dl->AddCallback(cb, nullptr);
+      ++samplers;
+    }
+  }
+
+  // A polyline of n points, in pieces of at most kLinePiece so that no one reserve passes 16-bit
+  // indices (ImGui's antialiased line takes up to 3 vertices a point).
+  void polyline(const ImVec2 *p, std::size_t n, ImU32 col, bool closed, float thick) {
+    constexpr std::size_t kLinePiece = 16000;
+    if (n < 2)
+      return;
+    if (n <= kLinePiece) {
+      dl->AddPolyline(p, static_cast<int>(n), col, closed ? ImDrawFlags_Closed : ImDrawFlags_None,
+                      thick);
+      return;
+    }
+    for (std::size_t i = 0; i + 1 < n; i += kLinePiece - 1) {
+      const std::size_t k = std::min(kLinePiece, n - i);
+      dl->AddPolyline(p + i, static_cast<int>(k), col, ImDrawFlags_None, thick);
+    }
+    if (closed)
+      dl->AddLine(p[n - 1], p[0], col, thick);
+  }
+
+  void fill(const ariadne::CanvasFill &f) {
+    // The triangles: a chunk a reserve, each under 65,536 vertices (ImGui moves to a new vertex
+    // offset between reserves where one would pass it).
+    constexpr std::size_t kChunk = 8192; // triangles
+    const std::size_t verts = f.xy.size() / 2, tris = verts / 3;
+    const ImU32 flat = ariadne::canvas_pack(f.color);
+    for (std::size_t t0 = 0; t0 < tris; t0 += kChunk) {
+      const std::size_t n = std::min(kChunk, tris - t0);
+      dl->PrimReserve(static_cast<int>(3 * n), static_cast<int>(3 * n));
+      for (std::size_t v = 3 * t0; v < 3 * (t0 + n); ++v) {
+        const ImU32 col = v < f.rgba.size() ? f.rgba[v] : flat;
+        dl->PrimWriteIdx(static_cast<ImDrawIdx>(dl->_VtxCurrentIdx));
+        dl->PrimWriteVtx(to(f.xy[2 * v], f.xy[2 * v + 1]), white, col);
+      }
+    }
+    // The edge: an opaque fill's outlines as antialiased one-px lines in its colour (a gradient's
+    // segment by segment, each in the colour at its middle).
+    if (!(dl->Flags & ImDrawListFlags_AntiAliasedFill))
+      return;
+    for (const std::vector<float> &c : f.contours) {
+      const std::size_t n = c.size() / 2;
+      if (n < 2)
+        continue;
+      pts.resize(n);
+      for (std::size_t k = 0; k < n; ++k)
+        pts[k] = to(c[2 * k], c[2 * k + 1]);
+      if (!f.gradient) {
+        if (f.color.a >= 1.0f)
+          polyline(pts.data(), n, flat, true, 1.0f);
+        continue;
+      }
+      for (std::size_t k = 0; k < n; ++k) {
+        const std::size_t j = (k + 1) % n;
+        const double mx = 0.5 * (c[2 * k] + c[2 * j]), my = 0.5 * (c[2 * k + 1] + c[2 * j + 1]);
+        const ariadne::CanvasColor at = ariadne::canvas_gradient_color(
+            f.grad, static_cast<float>(f.gt[0] * mx + f.gt[1] * my + f.gt[2]));
+        if (at.a >= 1.0f)
+          dl->AddLine(pts[k], pts[j], ariadne::canvas_pack(at), 1.0f);
+      }
+    }
+  }
+
+  void stroke(const ariadne::CanvasStroke &st) {
+    const std::size_t n = st.xy.size() / 2;
+    if (n < 2 || (st.rgba & IM_COL32_A_MASK) == 0)
+      return;
+    pts.resize(n);
+    for (std::size_t k = 0; k < n; ++k)
+      pts[k] = to(st.xy[2 * k], st.xy[2 * k + 1]);
+    polyline(pts.data(), n, st.rgba, st.closed, std::max(1.0f, st.width_px * s));
+  }
+
+  // A text's pieces from its anchor: each piece upright where the layout put it (its em box's top
+  // left, from the box's), its glyphs on the line's baseline 0.8 em down, then the whole text
+  // turned about the anchor.
+  void text(const ariadne::CanvasText &t, const Faces &faces) {
+    if (t.pieces.empty())
+      return;
+    const ImVec2 at = to(t.x, t.y);
+    const float angle = turned(to, t.angle);
+    const bool turn = std::fabs(angle) > 1e-6f;
+    const int vtx0 = dl->VtxBuffer.Size;
+    const ImU32 code_bg = ImGui::GetColorU32(ImGuiCol_FrameBg);
+    {
+      OpenCulling open(dl, turn);
+      for (const ariadne::CanvasTextPiece &p : t.pieces) {
+        if ((p.rgba & IM_COL32_A_MASK) == 0 || p.text.empty())
+          continue;
+        const Face f = faces.of(p.style);
+        const float fs = std::max(p.size_px * s, 1.0f);
+        const ImFontBaked *baked = f.font->GetFontBaked(fs);
+        const float ascent = baked ? baked->Ascent : 0.8f * fs;
+        const float x0 = at.x + (t.box_x + p.x) * s;
+        const float top = at.y + (t.box_y + p.y) * s;
+        const float base_y = top + 0.8f * fs;  // the line's baseline
+        const float glyph_y = base_y - ascent; // where ImGui puts the face's top
+        if (p.style & ariadne::text_style::code) {
+          const float pad = std::max(1.0f, std::floor(fs * 0.15f));
+          dl->AddRectFilled(ImVec2(x0 - pad, at.y + (t.box_y + p.line_y) * s),
+                            ImVec2(x0 + p.w * s + pad, at.y + (t.box_y + p.line_y + p.line_h) * s),
+                            code_bg, pad);
+        }
+        const int gv0 = dl->VtxBuffer.Size;
+        float x = x0;
+        imgui_text::for_each_drawable(f.font, p.text, [&](std::string_view sv, char32_t missing) {
+          const char *b = sv.data(), *e = sv.data() + sv.size();
+          const float w = f.font->CalcTextSizeA(fs, FLT_MAX, 0.0f, b, e).x;
+          if (missing == 0) {
+            dl->AddText(f.font, fs, ImVec2(x, glyph_y), p.rgba, b, e);
+            if (f.bold)
+              dl->AddText(f.font, fs, ImVec2(x + bold_dx(fs), glyph_y), p.rgba, b, e);
+          } else { // a box from the x-height's top to the baseline (rich_text's)
+            const float in = std::max(1.0f, std::floor(w * 0.15f));
+            dl->AddRect(ImVec2(std::round(x + in), std::round(base_y - 0.7f * ascent)),
+                        ImVec2(std::round(x + w - in), std::round(base_y)), p.rgba, 0.0f, 0,
+                        std::max(1.0f, std::floor(fs / 14.0f)));
+          }
+          x += w;
+        });
+        if (f.italic) // lean the glyphs right about the baseline
+          for (int v = gv0; v < dl->VtxBuffer.Size; ++v)
+            dl->VtxBuffer[v].pos.x += (base_y - dl->VtxBuffer[v].pos.y) * 0.2f;
+        if (p.link >= 0) {
+          const float uy = std::floor(base_y + std::max(1.0f, fs / 12.0f));
+          dl->AddLine(ImVec2(x0, uy), ImVec2(x0 + p.w * s, uy), p.rgba, 1.0f);
+        }
+      }
+    }
+    if (!turn)
+      return;
+    // Turned about the anchor: from x toward y (clockwise on the screen), as the core hit tests it.
+    // The vertices written since vtx0 are the text's, whatever vertex offset ImGui moved to.
+    const float c = std::cos(angle), sn = std::sin(angle);
+    for (int v = vtx0; v < dl->VtxBuffer.Size; ++v) {
+      ImVec2 &q = dl->VtxBuffer[v].pos;
+      const float dx = q.x - at.x, dy = q.y - at.y;
+      q = ImVec2(at.x + c * dx - sn * dy, at.y + sn * dx + c * dy);
+    }
+  }
+};
+
+// The background (spec §10.2's), filling the box: its colour, then its picture.
+void paint_background(ImDrawList *dl, const ariadne::Backdrop &bd, unsigned int tex, int W, int H,
+                      ImVec2 mn, ImVec2 mx) {
+  if (bd.has_fill)
+    dl->AddRectFilled(mn, mx,
+                      ImGui::GetColorU32(ImVec4(bd.fill[0], bd.fill[1], bd.fill[2],
+                                                std::clamp(bd.opacity, 0.0f, 1.0f))));
+  if (tex == 0 || W <= 0 || H <= 0)
+    return;
+  const float rw = mx.x - mn.x, rh = mx.y - mn.y;
+  ImVec2 p0 = mn, p1 = mx, uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
+  if (bd.fit == ariadne::ImageFit::Cover) { // the middle of the picture, the box filled
+    const float k = std::max(rw / W, rh / H);
+    const float u = std::min(1.0f, rw / (W * k)), v = std::min(1.0f, rh / (H * k));
+    uv0 = ImVec2((1.0f - u) * 0.5f, (1.0f - v) * 0.5f);
+    uv1 = ImVec2(uv0.x + u, uv0.y + v);
+  } else if (bd.fit == ariadne::ImageFit::Contain) { // all of the picture, centred
+    const float k = std::min(rw / W, rh / H);
+    const ImVec2 size(W * k, H * k);
+    p0 = ImVec2(mn.x + (rw - size.x) * 0.5f, mn.y + (rh - size.y) * 0.5f);
+    p1 = ImVec2(p0.x + size.x, p0.y + size.y);
+  }
+  const int alpha = std::clamp(static_cast<int>(bd.opacity * 255.0f + 0.5f), 0, 255);
+  dl->AddImage(texture_ref(tex), p0, p1, uv0, uv1, IM_COL32(255, 255, 255, alpha));
+}
+
+} // namespace
+#endif
+
+unsigned int ImGuiBackend::canvas_texture(const char *name, int &W, int &H) {
+#ifdef CVC_ENABLE_IMGUI
+  return image_texture(name, W, H);
+#else
+  (void)name;
+  W = H = 0;
+  return 0;
+#endif
+}
+
+std::array<float, 2> ImGuiBackend::measure_text(const std::string &text, float size_px) const {
+#ifdef CVC_ENABLE_IMGUI
+  return measure_in(text, size_px, 0u);
+#else
+  return Backend::measure_text(text, size_px);
+#endif
+}
+
+std::array<float, 2> ImGuiBackend::measure_styled_text(const std::string &text, float size_px,
+                                                       unsigned style) const {
+#ifdef CVC_ENABLE_IMGUI
+  return measure_in(text, size_px, style);
+#else
+  return Backend::measure_styled_text(text, size_px, style);
+#endif
+}
+
+float ImGuiBackend::canvas_text_size() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext() && ImGui::GetFont() && ImGui::GetFontSize() > 0.0f)
+    return ImGui::GetFontSize() / ui_scale(); // the UI font's, in the document's px
+#endif
+  return Backend::canvas_text_size();
+}
+
+void ImGuiBackend::text_rgb(float rgb[3]) const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext()) {
+    const ImVec4 &c = ImGui::GetStyle().Colors[ImGuiCol_Text];
+    rgb[0] = c.x;
+    rgb[1] = c.y;
+    rgb[2] = c.z;
+    return;
+  }
+#endif
+  Backend::text_rgb(rgb);
+}
+
+ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::CanvasSpec &spec) {
+#ifdef CVC_ENABLE_IMGUI
+  ariadne::CanvasEvent ev;
+  m_canvasDraw = CanvasDrawStats{};
+  const char *end = label ? ImGui::FindRenderedTextEnd(label) : label;
+  if (label && end != label)
+    ImGui::TextUnformatted(label, end);
+  ImGui::PushID(label ? label : "canvas");
+
+  // The box: its size at the UI's, or (fill:) the line's width by a share of the room left below
+  // it, as a viewport's (a window that fits its content has no room to share: the size, there).
+  const float s = ui_scale();
+  float bw = std::max(spec.w, 1.0f) * s, bh = std::max(spec.h, 1.0f) * s;
+  if (spec.fill > 0.0) {
+    const float below = room_below();
+    if (below >= 0.0f) {
+      bw = std::max(ImGui::GetContentRegionAvail().x, px(32.0f));
+      bh = std::max(std::floor(below * static_cast<float>(std::min(spec.fill, 1.0))), px(32.0f));
+    }
+  }
+  const ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + bw, p0.y + bh);
+  const bool pressed = ImGui::InvisibleButton("##canvas", ImVec2(bw, bh));
+
+  // The pointer, in the box's document px. A click is a tap: a press and a release over the box
+  // with the pointer not dragged past ImGui's threshold (a drag is the drag handlers').
+  const ImGuiIO &io = ImGui::GetIO();
+  const float slop = io.MouseDragThreshold;
+  const bool tap = io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] <= slop * slop;
+  ev.box_w = bw / s;
+  ev.box_h = bh / s;
+  ev.hovered = ImGui::IsItemHovered();
+  ev.x = (io.MousePos.x - p0.x) / s;
+  ev.y = (io.MousePos.y - p0.y) / s;
+  ev.clicked = pressed && tap;
+  ev.drag_started = ImGui::IsItemActivated();
+  ev.dragging = ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left);
+  ev.drag_ended = ImGui::IsItemDeactivated();
+  const ImVec2 drag = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
+  ev.dx = drag.x / s;
+  ev.dy = drag.y / s;
+  ev.button = ImGui::IsMouseDown(ImGuiMouseButton_Left) || ev.clicked || ev.drag_ended ? 1 : 0;
+  if (spec.interactive)
+    keepTouchDrag();
+
+  if (!ImGui::IsItemVisible()) { // scrolled out of its window's view: nothing to draw
+    ImGui::PopID();
+    return ev;
+  }
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const int cmd0 = dl->CmdBuffer.Size, vtx0 = dl->VtxBuffer.Size, idx0 = dl->IdxBuffer.Size;
+  dl->PushClipRect(p0, p1, true);
+  if (spec.has_background) {
+    int W = 0, H = 0;
+    const unsigned int tex =
+        spec.background.image.empty() ? 0u : canvas_texture(spec.background.image.c_str(), W, H);
+    paint_background(dl, spec.background, tex, W, H, p0, p1);
+  }
+
+  Pen pen;
+  pen.dl = dl;
+  pen.s = s;
+  pen.to = to_screen(spec.map_for(bw / s, bh / s), s, p0);
+  pen.white = dl->_Data->TexUvWhitePixel;
+  const Faces faces(ImGui::GetFont());
+  std::size_t prims = 0;
+  // A picture's texture and size by its src, looked up once a canvas (a sheet's sprites share it).
+  struct Tex {
+    std::string src;
+    unsigned int tex = 0;
+    int w = 0, h = 0;
+  };
+  std::vector<Tex> texs;
+  const auto texture_of = [&](const std::string &src) -> const Tex * {
+    for (const Tex &t : texs)
+      if (t.src == src)
+        return t.tex ? &t : nullptr;
+    Tex t;
+    t.src = src;
+    const auto it = spec.pictures.find(src);
+    if (it != spec.pictures.end() && !it->second.empty())
+      t.tex = canvas_texture(it->second.c_str(), t.w, t.h);
+    if (t.w <= 0 || t.h <= 0)
+      t.tex = 0;
+    texs.push_back(t);
+    return texs.back().tex ? &texs.back() : nullptr;
+  };
+
+  const std::size_t nprims = spec.prims ? spec.prims->size() : 0;
+  for (std::size_t pi = 0; pi < nprims; ++pi) {
+    const ariadne::CanvasPrim &p = (*spec.prims)[pi];
+    if (const auto *f = std::get_if<ariadne::CanvasFill>(&p.what)) {
+      pen.sampler(false);
+      pen.fill(*f);
+    } else if (const auto *st = std::get_if<ariadne::CanvasStroke>(&p.what)) {
+      pen.sampler(false);
+      pen.stroke(*st);
+    } else if (const auto *t = std::get_if<ariadne::CanvasText>(&p.what)) {
+      pen.sampler(false);
+      pen.text(*t, faces);
+    } else if (const auto *im = std::get_if<ariadne::CanvasImage>(&p.what)) {
+      const Tex *tx = texture_of(im->image);
+      if (!tx || !(im->opacity > 0.0f)) // still loading, or failed (status: says which)
+        continue;
+      ariadne::CanvasImage q = *im;
+      for (int k = 0; k < 4; ++k) {
+        const ImVec2 v = pen.to(im->quad[2 * k], im->quad[2 * k + 1]);
+        q.quad[2 * k] = v.x;
+        q.quad[2 * k + 1] = v.y;
+      }
+      q = ariadne::canvas_image_placed(q, tx->w, tx->h);
+      pen.sampler(im->nearest);
+      const int alpha = std::clamp(static_cast<int>(im->opacity * 255.0f + 0.5f), 0, 255);
+      dl->AddImageQuad(texture_ref(tx->tex), ImVec2(q.quad[0], q.quad[1]),
+                       ImVec2(q.quad[2], q.quad[3]), ImVec2(q.quad[4], q.quad[5]),
+                       ImVec2(q.quad[6], q.quad[7]), ImVec2(q.uv[0], q.uv[1]),
+                       ImVec2(q.uv[2], q.uv[3]), ImVec2(q.uv[4], q.uv[5]), ImVec2(q.uv[6], q.uv[7]),
+                       IM_COL32(255, 255, 255, alpha));
+      ++pen.pictures;
+    } else if (const auto *sp = std::get_if<ariadne::CanvasSprites>(&p.what)) {
+      const Tex *tx = texture_of(sp->image);
+      const std::size_t n = sp->quads.size() / 8;
+      if (!tx || n == 0)
+        continue;
+      pen.sampler(sp->nearest);
+      dl->PushTexture(texture_ref(tx->tex));
+      // Every instance from its cell of the sheet, a chunk a reserve (each under 65,536 vertices).
+      constexpr std::size_t kChunk = 8192; // instances
+      float uv[8];
+      for (std::size_t i0 = 0; i0 < n; i0 += kChunk) {
+        const std::size_t k = std::min(kChunk, n - i0);
+        dl->PrimReserve(static_cast<int>(6 * k), static_cast<int>(4 * k));
+        std::size_t drawn = 0;
+        for (std::size_t i = i0; i < i0 + k; ++i) {
+          const float a = i < sp->alphas.size() ? sp->alphas[i] : 1.0f;
+          if (!(a > 0.0f) || !ariadne::canvas_sprite_uv(*sp, i, tx->w, tx->h, uv))
+            continue;
+          const float *qd = &sp->quads[8 * i];
+          const ImU32 col =
+              IM_COL32(255, 255, 255, std::clamp(static_cast<int>(a * 255.0f + 0.5f), 0, 255));
+          dl->PrimQuadUV(pen.to(qd[0], qd[1]), pen.to(qd[2], qd[3]), pen.to(qd[4], qd[5]),
+                         pen.to(qd[6], qd[7]), ImVec2(uv[0], uv[1]), ImVec2(uv[2], uv[3]),
+                         ImVec2(uv[4], uv[5]), ImVec2(uv[6], uv[7]), col);
+          ++drawn;
+        }
+        if (drawn < k)
+          dl->PrimUnreserve(static_cast<int>(6 * (k - drawn)), static_cast<int>(4 * (k - drawn)));
+      }
+      dl->PopTexture();
+      ++pen.pictures;
+    } else {
+      continue;
+    }
+    ++prims;
+  }
+  pen.sampler(false); // linear again for what follows the canvas
+  dl->PopClipRect();
+
+  // What it cost: the vertices and indices written, and the draw commands that hold them.
+  CanvasDrawStats &st = m_canvasDraw;
+  st.prims = prims;
+  st.vertices = static_cast<std::size_t>(dl->VtxBuffer.Size - vtx0);
+  st.indices = static_cast<std::size_t>(dl->IdxBuffer.Size - idx0);
+  st.samplers = pen.samplers;
+  st.pictures = pen.pictures;
+  for (int c = std::max(cmd0 - 1, 0); c < dl->CmdBuffer.Size; ++c) {
+    const ImDrawCmd &cmd = dl->CmdBuffer[c];
+    if (!cmd.UserCallback && cmd.ElemCount > 0 &&
+        cmd.IdxOffset + cmd.ElemCount > static_cast<unsigned int>(idx0))
+      ++st.draw_calls;
+  }
+  ImGui::PopID();
+  return ev;
+#else
+  return Backend::canvas(label, spec);
+#endif
+}
+
+} // namespace gl
+} // namespace cvc

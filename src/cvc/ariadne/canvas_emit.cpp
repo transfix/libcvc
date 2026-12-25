@@ -283,6 +283,11 @@ std::array<float, 2> Backend::measure_text(const std::string &text, float size_p
   return canvas_measure_default(text, size_px);
 }
 
+std::array<float, 2> Backend::measure_styled_text(const std::string &text, float size_px,
+                                                  unsigned) const {
+  return measure_text(text, size_px);
+}
+
 CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
   const CanvasOptions &o = w.canvas;
   const std::string base =
@@ -351,6 +356,9 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
     opt.text_color = CanvasColor{text_rgb[0], text_rgb[1], text_rgb[2], 1.0f};
     Backend &be = ctx.backend;
     opt.measure = [&be](const std::string &t, float px) { return be.measure_text(t, px); };
+    opt.measure_styled = [&be](const std::string &t, float px, unsigned style) {
+      return be.measure_styled_text(t, px, style);
+    };
     if (style_changed)
       c.builder.clear();
     std::vector<std::string> warns;

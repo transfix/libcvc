@@ -1,0 +1,57 @@
+# canvas_shapes.ari — 4096 still shapes on a canvas, canvas_bench's "still" list (docs/roadmap/
+# ARIADNE_CANVAS.md 13.4, CV4): on a grid 64 across, 10 units a cell, rounded rects, stroked
+# circles, curved paths under a gradient and texts, in turn. Nothing moves, so after the first
+# frame no geometry is built: a frame is the draw alone. cvcgl_ari_frame_bench times it; the
+# number is in CV4's As built note.
+
+meta:
+  name: canvas shapes
+  min_libcvc: 4.0.21
+
+requires:
+  - canvas
+
+init: |
+  (for i (range 4096)
+    (begin
+      (set x (* (% i 64) 10))
+      (set y (* (math.floor (/ i 64)) 10))
+      (set k (str-concat "still.shapes.s" i))
+      (set m (% i 4))
+      (if (= m 0)
+        (state-set-tree k
+          (dict "kind" "rect" "x" (str x) "y" (str y) "w" "8" "h" "6" "r" "2" "fill" "#2a78d6"))
+        (if (= m 1)
+          (state-set-tree k
+            (dict "kind"
+              "circle"
+              "cx"
+              (str (+ x 4))
+              "cy"
+              (str (+ y 4))
+              "r"
+              "3.5"
+              "stroke"
+              "#eda100"
+              "width"
+              "1"))
+          (if (= m 2)
+            (state-set-tree k
+              (dict "kind"
+                "path"
+                "d"
+                (str-concat "M" x " " y " c2 6 6 6 8 0 z")
+                "fill"
+                "linear-gradient(90deg, #e34948, #ffffff)"))
+            (state-set-tree k (dict "kind" "text" "x" (str x) "y" (str y) "text" "label")))))))
+
+windows:
+  - window: Shapes
+    pos: [20, 20]
+    size: [1220, 740]
+    children:
+      - canvas: Still
+        bind: still
+        size: [1180, 680]
+        view: [0, 0, 640, 640]
+        background: { color: "#11151c" }

@@ -106,6 +106,29 @@ public:
   // hovered cell outlined, and the legend, on the draw list over one item (the tooltip's).
   cvc::ariadne::HeatmapEvent heatmap(const char *label,
                                      const cvc::ariadne::HeatmapSpec &spec) override;
+  // Kind::Canvas (canvas_imgui.cpp, docs/roadmap/ARIADNE_CANVAS.md section 6): the primitives on
+  // the window's draw list inside one item, the box: fills as triangles with an antialiased edge,
+  // hairlines, texts in their faces (turned where they turn), pictures and sprite batches, each
+  // run of one picture one draw call, sampled as each says. Its texts are measured as it draws
+  // them. The core maps the pointer and hit tests.
+  cvc::ariadne::CanvasEvent canvas(const char *label,
+                                   const cvc::ariadne::CanvasSpec &spec) override;
+  std::array<float, 2> measure_text(const std::string &text, float size_px) const override;
+  std::array<float, 2> measure_styled_text(const std::string &text, float size_px,
+                                           unsigned style) const override;
+  float canvas_text_size() const override;
+  void text_rgb(float rgb[3]) const override;
+  // What drawing the last canvas put on the draw list: counts a test or a bench reads (section
+  // 13.4: work counts are asserted, times only recorded).
+  struct CanvasDrawStats {
+    std::size_t prims = 0;      // primitives drawn
+    std::size_t vertices = 0;   // ImDrawVerts written
+    std::size_t indices = 0;    // ImDrawIdx written
+    std::size_t draw_calls = 0; // draw commands holding them (consecutive ones of a texture merge)
+    std::size_t samplers = 0;   // sampler changes asked of the renderer (sampling: nearest)
+    std::size_t pictures = 0;   // pictures and sprite batches drawn (their textures were ready)
+  };
+  const CanvasDrawStats &last_canvas_draw() const { return m_canvasDraw; }
   // Kind::Table: ImGui's own header cell (TableHeader: its background, lit under the pointer) in
   // the table's header row (begin_grid's Layout::header_row); the text, a click on it.
   bool table_header(const std::string &label, int dir, bool sortable) override;
@@ -358,6 +381,10 @@ protected:
   virtual void field_menu_arm(const cvc::gl::clipboard::Field *field);
   virtual bool field_menu_taken(unsigned id);
   virtual bool field_menu_poll(cvc::gl::clipboard::Field &out);
+  // A canvas's picture (canvas_imgui.cpp): the texture the picture published as `name` is drawn
+  // from, and its W x H; 0 when there is none yet. By default the published image's GL texture
+  // (image_texture). A test without GL stands in its own textures here.
+  virtual unsigned int canvas_texture(const char *name, int &W, int &H);
 
 private:
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.
@@ -560,6 +587,7 @@ private:
   // them, so each paragraph's links have ids of their own frame after frame.
   int m_richFrame = -1;
   std::unordered_map<unsigned int, int> m_richSeen;
+  CanvasDrawStats m_canvasDraw; // the last canvas's (canvas_imgui.cpp)
   // The GL texture image `name` is published under, uploaded first if it changed, and its size in
   // W x H; 0 when nothing is published under it. Render thread (the GL context current).
   unsigned int image_texture(const char *name, int &W, int &H);
