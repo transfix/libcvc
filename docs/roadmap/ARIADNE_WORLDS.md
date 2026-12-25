@@ -2841,8 +2841,15 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
         (`pause_world`) until the user is back.
       - Leaving: `room_leave` sent, the session torn down (its scene draw callback and
         `walk_controls` let go, its replica of the room removed), the pause undone, and the user
-        made again in the local holon (`set_local_walk_start`): where the relay had them when
-        the worlds match, else where they left it.
+        made again in the local holon: where the relay had them when the worlds match
+        (`set_local_walk_start`), else at one of the document's spawns
+        (`set_local_walk_respawn`, which `local_user` takes as `at_spawn`: its old participant is
+        moved to `holon::spawn_for`'s point).
+      - The dial waits off the frame's thread: before the session starts, a detached thread asks
+        the relay's port (`cvc::tcp_answers`, state_identity.h, up to 8 s), and the user walks
+        locally meanwhile (the link says `connecting`). A relay that does not answer ends the link
+        with why, and no frame waited for it. The session then dials on the frame's thread as
+        before, to a relay that is there. A browser build dials at once (no socket to ask with).
     - **The relay** (holon_sync.h). `write_spawn_near`/`read_spawn_near` under
       `participants.<pid>.spawn_near`. `join_spawn` is server_pump's first placement: the hint
       when `spawn_rules::near_ok` (`spawns: near:`, default true) and the room's `world_source`
@@ -2851,7 +2858,9 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
       - gtests `AriadneOneWorld.AJoinerFromTheSameWorldStartsWhereItWalked` (the same document's
         hint honoured; another document's, none, or `near: false` take the spawn point) and
         `SpawnsNearParses`.
-      - `cvcgl_local_user`: a user made again stands at `set_local_walk_start`'s pose.
+      - `cvcgl_local_user`: a user made again stands at `set_local_walk_start`'s pose, at a spawn
+        after `set_local_walk_respawn`, and where they left after neither.
+      - `StateIdentity.TcpAnswersSaysWhyATargetDoesNot`.
       - ctest `arisrv_world_handover_arigl_<scheme>` (src/arisrv/tests/world_handover.ari, the
         relay's document and arigl's): walk locally, open the world link, the relay has the user
         within a metre of where they stood, the document's world pauses, `relay-close` puts them
@@ -2859,9 +2868,8 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
     - **Not yet.**
       - With the same document, the document's own scene and vehicles are still drawn under the
         room's (paused, so they hold still).
-      - The join dials on the frame's thread (up to 8 s for a relay that does not answer).
-      - Returning to another document's room: the user stands where they left the local world,
-        not at a local spawn as settled above.
+      - A relay that takes the connection but does not answer its handshake still holds the
+        frame for the dial's 8 s; so does the session's own redial (3 s) while a link is down.
 
 ### 18.12 Humanoids: a walking G1 as the avatar (humanoid@1, 2026-12-06)
 
