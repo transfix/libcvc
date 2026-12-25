@@ -197,9 +197,12 @@ walk_controls::input walk_controls::read(const room_view &view, const ari::holon
   }
   in.yaw = _facing_yaw;
   if (orbit_mode && driving == 0) {
-    // As fast as the stick is pushed; a key is a full push.
+    // As fast as the stick is pushed; a key is a full push. Run held: the controller's run_speed.
+    const ari::avatar_controller &ctl = h.controller_of(self_pid);
+    out.running = _controls.held("run");
     in = intent_from_axes(walk_f, walk_r, _facing_yaw,
-                          h.controller_of(self_pid).param("walk_speed", kWalkSpeed));
+                          out.running ? ari::controller_run_speed(ctl)
+                                      : ari::controller_walk_speed(ctl));
     in.jump = _controls.held("jump");
     in.move.z = _controls.held("dive") ? -1.0 : 0.0; // a swimmer's dive (walker@2)
   } else if (driving != 0) {

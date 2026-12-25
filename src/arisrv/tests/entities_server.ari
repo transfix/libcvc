@@ -1,0 +1,19 @@
+# The server document beside tests/entities_program.py (ctest arisrvx_entities): a world with a
+# vehicle archetype and no vehicles, which the relay runs on its holon's clock. The program spawns
+# one through host.entities and watches the relay drive it. The relay runs on loopback ports, and
+# no client joins.
+meta: { name: arisrvx entities document, min_libcvc: 4.0.0 }
+requires: [relay, scene.physics]
+world:
+  vehicles:
+    archetypes:
+      rover: { plant: kinematic, vehicle: roboracer, controllers: [nav@1, none] }
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [200, 200, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static

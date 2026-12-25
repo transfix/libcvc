@@ -1,17 +1,20 @@
 // cvc::net's connection engine (inc/cvc/net/net_engine.h, docs/roadmap/ARIADNE_NET_ENGINE.md N1,
-// N3): framing in its three modes and their switches, the order of sends and broadcasts, groups,
-// backpressure, the inbound limits, the counters, TLS (handshakes on 1.2 and 1.3, a refused
+// N3, N4): framing in its three modes and their switches, the order of sends and broadcasts,
+// groups, backpressure, the inbound limits, the counters, TLS (handshakes on 1.2 and 1.3, a refused
 // version, reloads and the files' watch, the keyprint, detection on a plain port, backpressure and
-// broadcasts over TLS; with OpenSSL, CVC_NET_TEST_TLS), and a fan-out benchmark (one message to N
-// loopback connections; CVC_NET_FANOUT_N sets N, 6000 by default, and CVC_NET_FANOUT_THREADS the
-// engine's I/O threads, 2 by default).
+// broadcasts over TLS; with OpenSSL, CVC_NET_TEST_TLS), the engine's own client connections (N4:
+// connecting by address and by name, the address filter, the failures before connecting, and
+// client TLS with its verification and pins), and a fan-out benchmark (one message to N loopback
+// connections; CVC_NET_FANOUT_N sets N, 6000 by default, and CVC_NET_FANOUT_THREADS the engine's
+// I/O threads, 2 by default).
 //
-// The clients are plain Asio sockets on the test's side (TLS ones run OpenSSL over them); the
-// engine runs its own threads.
+// The clients are plain Asio sockets on the test's side (TLS ones run OpenSSL over them), but for
+// N4's, which connect from the engine to a listener of its own; the engine runs its own threads.
 
 #include <algorithm>
 #include <atomic>
 #include <boost/asio.hpp>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +23,7 @@
 #include <gtest/gtest.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -55,6 +59,7 @@ namespace {
 namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
 using namespace std::chrono_literals;
+using cvc::net::client_options;
 using cvc::net::close_reason;
 using cvc::net::conn_id;
 using cvc::net::framing;
@@ -131,9 +136,11 @@ struct client {
 // What the program has seen, with the frames copied out of their batches.
 struct seen {
   std::vector<conn_id> accepted;
+  std::vector<conn_id> connected; // client connections (N4)
   std::map<conn_id, cvc::net::conn_info> info;
   std::map<conn_id, std::vector<std::string>> frames;
   std::map<conn_id, close_reason> closed;
+  std::map<conn_id, std::string> close_message;
   std::map<conn_id, int> writable;
   std::vector<std::string> errors;
   std::vector<std::string> reloads; // tls_reloaded's keyprints
@@ -164,6 +171,7 @@ struct program {
         break;
       case net_event::type::closed:
         s.closed[ev.conn] = ev.reason;
+        s.close_message[ev.conn] = ev.message;
         break;
       case net_event::type::writable:
         ++s.writable[ev.conn];
@@ -173,6 +181,10 @@ struct program {
         break;
       case net_event::type::tls_reloaded:
         s.reloads.push_back(ev.message);
+        break;
+      case net_event::type::connected:
+        s.connected.push_back(ev.conn);
+        s.info[ev.conn] = ev.info;
         break;
       }
     }
@@ -855,6 +867,209 @@ TEST(NetEngine, ABatchKeepsItsFramesAliveUntilItIsCleared) {
   ASSERT_EQ(views.size(), 2u);
   EXPECT_EQ(views[0], "first\n");
   EXPECT_EQ(views[1], "second\n");
+}
+
+// ── client connections (N4) ──────────────────────────────────────────────────────────────────
+
+client_options client_framed(framing f) {
+  client_options o;
+  o.frames = std::move(f);
+  return o;
+}
+
+// A port that takes no connection: a listening socket that never accepts, its backlog filled.
+// Linux drops the SYNs past a full backlog, so a connect there waits; another system may refuse at
+// once, or take it (the tests that need it skip then).
+struct black_hole {
+  asio::io_context io;
+  tcp::acceptor a{io};
+  std::vector<std::unique_ptr<tcp::socket>> fillers;
+  std::uint16_t port = 0;
+
+  black_hole() {
+    a.open(tcp::v4());
+    a.bind({asio::ip::address_v4::loopback(), 0});
+    a.listen(0);
+    port = a.local_endpoint().port();
+    // The system's connect, on non-blocking sockets (Asio's own waits for the connection): the
+    // ones past the backlog stay in progress.
+    const tcp::endpoint to(asio::ip::address_v4::loopback(), port);
+    for (int i = 0; i < 4; ++i) {
+      auto s = std::make_unique<tcp::socket>(io);
+      s->open(tcp::v4());
+      s->non_blocking(true);
+      ::connect(s->native_handle(), to.data(), static_cast<int>(to.size()));
+      fillers.push_back(std::move(s));
+    }
+    std::this_thread::sleep_for(50ms);
+  }
+};
+
+// A port nothing listens on (bound, then freed).
+std::uint16_t refused_port() {
+  asio::io_context io;
+  tcp::acceptor a(io, {asio::ip::address_v4::loopback(), 0});
+  return a.local_endpoint().port();
+}
+
+TEST(NetEngineClient, ConnectsSendsAtOnceAndSplitsItsInputAsAnAcceptedOneDoes) {
+  net_engine e;
+  program p(e);
+  const auto l = e.listen(local(framing::delimited('|')));
+  ASSERT_NE(l, 0u);
+  client_options o = client_framed(framing::delimited('|'));
+  o.name = "hub";
+  std::string err;
+  const conn_id c = e.connect("127.0.0.1", e.port(l), o, &err);
+  ASSERT_NE(c, 0u) << err;
+  e.send(c, "$Supports NoHello|"); // before `connected`: it waits for the connection
+  e.join(c, "hubs");
+  ASSERT_TRUE(p.until([&] { return p.s.connected.size() == 1 && p.s.accepted.size() == 1; }));
+  EXPECT_EQ(p.s.connected[0], c);
+  const conn_id server = p.s.accepted[0];
+  EXPECT_NE(server, c);
+
+  const auto &ci = p.s.info[c];
+  EXPECT_EQ(ci.id, c);
+  EXPECT_EQ(ci.listener, 0u);
+  EXPECT_EQ(ci.name, "hub");
+  EXPECT_EQ(ci.peer_address, "127.0.0.1");
+  EXPECT_EQ(ci.peer_port, e.port(l));
+  EXPECT_EQ(ci.local_address, "127.0.0.1");
+  EXPECT_EQ(ci.local_port, p.s.info[server].peer_port);
+  EXPECT_FALSE(ci.tls());
+
+  ASSERT_TRUE(p.until([&] { return p.s.frames[server].size() == 1; }));
+  EXPECT_EQ(p.frames_of(server), (std::vector<std::string>{"$Supports NoHello|"}));
+
+  // The server's greeting in pieces: the client's frames end at each '|', whatever the reads.
+  e.send(server, "$Lo");
+  std::this_thread::sleep_for(50ms);
+  e.send(server, "ck EXTENDEDPROTOCOL Pk=x|$Hub");
+  std::this_thread::sleep_for(50ms);
+  e.send(server, "Name a hub|");
+  ASSERT_TRUE(p.until([&] { return p.s.frames[c].size() == 2; }));
+  EXPECT_EQ(p.frames_of(c),
+            (std::vector<std::string>{"$Lock EXTENDEDPROTOCOL Pk=x|", "$HubName a hub|"}));
+
+  // A client connection is in groups as any other.
+  e.join(server, "hubs");
+  e.broadcast("hubs", "$Ping|");
+  ASSERT_TRUE(p.until([&] { return p.s.frames[c].size() == 3 && p.s.frames[server].size() == 2; }));
+
+  e.close(server);
+  ASSERT_TRUE(p.until([&] { return p.s.closed.count(c) == 1; }));
+  EXPECT_EQ(p.s.closed[c], close_reason::peer_closed);
+  const auto st = e.stats();
+  EXPECT_EQ(st.engine.connected, 1u);
+  EXPECT_EQ(st.clients.connected, 1u);
+  EXPECT_EQ(st.clients.frames_in, 3u);
+  EXPECT_EQ(st.clients.open, 0u);
+  EXPECT_EQ(st.clients.closed[static_cast<std::size_t>(close_reason::peer_closed)], 1u);
+  EXPECT_EQ(st.listeners.at(0).counters.connected, 0u);
+  EXPECT_EQ(st.engine.accepted, 1u);
+}
+
+TEST(NetEngineClient, ANameResolvesAndTheAddressFilterSeesEachAddressFirst) {
+  net_engine e;
+  program p(e);
+  const auto l = e.listen(local(framing::delimited('\n')));
+  ASSERT_NE(l, 0u);
+  std::mutex mu;
+  std::vector<std::string> asked;
+  client_options o = client_framed(framing::delimited('\n'));
+  o.address_filter = [&](const std::string &address) {
+    std::lock_guard<std::mutex> lock(mu);
+    asked.push_back(address);
+    return true;
+  };
+  // "localhost" may give ::1 first, where nothing listens: the connect goes on to 127.0.0.1.
+  const conn_id c = e.connect("localhost", e.port(l), o);
+  ASSERT_NE(c, 0u);
+  ASSERT_TRUE(p.until([&] { return p.s.connected.size() == 1 || p.s.closed.count(c); }));
+  ASSERT_EQ(p.s.closed.count(c), 0u) << to_string(p.s.closed[c]) << ": " << p.s.close_message[c];
+  EXPECT_EQ(p.s.info[c].peer_address, "127.0.0.1");
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    EXPECT_NE(std::find(asked.begin(), asked.end(), "127.0.0.1"), asked.end());
+  }
+
+  // A filter that lets no address through: nothing is connected.
+  client_options none = client_framed(framing::raw());
+  none.address_filter = [](const std::string &) { return false; };
+  const conn_id refused = e.connect("localhost", e.port(l), none);
+  const conn_id literal = e.connect("127.0.0.1", e.port(l), none);
+  ASSERT_TRUE(p.until([&] { return p.s.closed.count(refused) && p.s.closed.count(literal); }));
+  EXPECT_EQ(p.s.closed[refused], close_reason::address_refused);
+  EXPECT_NE(p.s.close_message[refused].find("127.0.0.1"), std::string::npos)
+      << p.s.close_message[refused];
+  EXPECT_EQ(p.s.closed[literal], close_reason::address_refused);
+  p.idle(50ms);
+  EXPECT_EQ(p.s.accepted.size(), 1u); // only the first reached the listener
+  EXPECT_EQ(p.s.connected.size(), 1u);
+}
+
+TEST(NetEngineClient, ARefusedPortAndANameThatDoesNotResolveCloseWithTheirReasons) {
+  net_engine e;
+  program p(e);
+  const conn_id refused = e.connect("127.0.0.1", refused_port(), client_framed(framing::raw()));
+  const conn_id unknown =
+      e.connect("nonexistent.invalid", 411, client_framed(framing::raw())); // RFC 6761
+  ASSERT_NE(refused, 0u);
+  ASSERT_NE(unknown, 0u);
+  e.send(refused, "lost"); // queued, never sent
+  ASSERT_TRUE(
+      p.until([&] { return p.s.closed.count(refused) && p.s.closed.count(unknown); }, 20000ms));
+  EXPECT_EQ(p.s.closed[refused], close_reason::connect_failed);
+  EXPECT_FALSE(p.s.close_message[refused].empty());
+  EXPECT_EQ(p.s.closed[unknown], close_reason::resolve_failed);
+  EXPECT_FALSE(p.s.close_message[unknown].empty());
+  EXPECT_TRUE(p.s.connected.empty());
+  const auto st = e.stats();
+  EXPECT_EQ(st.clients.closed[static_cast<std::size_t>(close_reason::connect_failed)], 1u);
+  EXPECT_EQ(st.clients.closed[static_cast<std::size_t>(close_reason::resolve_failed)], 1u);
+  EXPECT_EQ(st.clients.open, 0u);
+  EXPECT_EQ(st.clients.queued_bytes, 0u);
+
+  // What is wrong before any I/O: 0, and why.
+  std::string err;
+  EXPECT_EQ(e.connect("", 411, client_options{}, &err), 0u);
+  EXPECT_EQ(err, "no host");
+  EXPECT_EQ(e.connect("127.0.0.1", 0, client_options{}, &err), 0u);
+  EXPECT_EQ(err, "no port");
+  e.stop();
+  EXPECT_EQ(e.connect("127.0.0.1", 411, client_options{}, &err), 0u);
+  EXPECT_EQ(err, "the engine has stopped");
+}
+
+TEST(NetEngineClient, ATimeoutACloseOrAStopWhileConnectingEndIt) {
+  black_hole hole;
+  net_engine e;
+  program p(e);
+  client_options o = client_framed(framing::raw());
+  o.connect_timeout = 300ms;
+  const conn_id timed = e.connect("127.0.0.1", hole.port, o);
+  ASSERT_TRUE(p.until([&] { return p.s.closed.count(timed) || !p.s.connected.empty(); }));
+  if (p.s.closed.count(timed) == 0 || p.s.closed[timed] != close_reason::connect_timeout)
+    GTEST_SKIP() << "this system does not hold a connect past a full backlog ("
+                 << (p.s.connected.empty() ? to_string(p.s.closed[timed]) : "it connected") << ")";
+  EXPECT_EQ(p.s.close_message[timed], "no connection within 300 ms");
+
+  o.connect_timeout = 0ms; // the system's own, far longer than the test
+  const conn_id closed = e.connect("127.0.0.1", hole.port, o);
+  e.send(closed, "never sent");
+  std::this_thread::sleep_for(50ms);
+  e.close(closed); // flushing or not, a close before `connected` ends it at once
+  ASSERT_TRUE(p.until([&] { return p.s.closed.count(closed) == 1; }));
+  EXPECT_EQ(p.s.closed[closed], close_reason::program);
+
+  const conn_id stopped = e.connect("127.0.0.1", hole.port, o);
+  std::this_thread::sleep_for(50ms);
+  e.stop();
+  p.idle(20ms);
+  EXPECT_EQ(p.s.closed[stopped], close_reason::engine_stopped);
+  EXPECT_TRUE(p.s.connected.empty());
+  EXPECT_EQ(e.stats().clients.open, 0u);
 }
 
 // ── TLS (N3) ─────────────────────────────────────────────────────────────────────────────────
@@ -1557,6 +1772,154 @@ TEST(NetEngineTls, ABroadcastReachesAGroupOfTlsAndPlainConnections) {
   ASSERT_TRUE(p.until([&] { return p.s.closed.size() == tlss.size(); }));
   for (const auto &[id, why] : p.s.closed)
     EXPECT_EQ(why, close_reason::program);
+}
+
+// ── client TLS (N4) ──────────────────────────────────────────────────────────────────────────
+
+client_options tls_client_to(cvc::net::tls_verify verify, const std::string &pin = "") {
+  client_options o = client_framed(framing::delimited('|'));
+  o.tls.enabled = true;
+  o.tls.verify = verify;
+  o.tls.pin = pin;
+  if (verify == cvc::net::tls_verify::ca_file)
+    o.tls.ca_file = tls_dir() + "/ca.pem";
+  return o;
+}
+
+// Connect, and wait for `connected` or `closed`; true when it connected.
+bool connects(program &p, conn_id c) {
+  EXPECT_NE(c, 0u);
+  EXPECT_TRUE(p.until([&] {
+    return std::find(p.s.connected.begin(), p.s.connected.end(), c) != p.s.connected.end() ||
+           p.s.closed.count(c);
+  }));
+  return p.s.closed.count(c) == 0;
+}
+
+TEST(NetEngineClientTls, VerifiesTheServerAgainstACaFileByNameAndByAddress) {
+  net_engine e;
+  program p(e);
+  const auto l = e.listen(localhost_tls(framing::delimited('|')));
+  ASSERT_NE(l, 0u);
+  using cvc::net::tls_verify;
+
+  const conn_id byname = e.connect("localhost", e.port(l), tls_client_to(tls_verify::ca_file));
+  e.send(byname, "$Supports TLS|"); // goes out once the server is verified
+  ASSERT_TRUE(connects(p, byname)) << p.s.close_message[byname];
+  const auto &ci = p.s.info[byname];
+  EXPECT_FALSE(ci.tls_version.empty());
+  EXPECT_FALSE(ci.tls_cipher.empty());
+  EXPECT_EQ(ci.tls_sni, "localhost");
+  EXPECT_EQ(ci.tls_peer_keyprint, kLocalhostKeyprint);
+  EXPECT_EQ(ci.tls_peer_sha256, "42081986f376739721e6594713fd38f141b987c2d063b3eef32edd137e92c899");
+  ASSERT_TRUE(p.until([&] { return p.s.accepted.size() == 1; }));
+  const conn_id server = p.s.accepted[0];
+  EXPECT_EQ(p.s.info[server].tls_sni, "localhost");
+  ASSERT_TRUE(p.until([&] { return p.s.frames[server].size() == 1; }));
+  EXPECT_EQ(p.frames_of(server), (std::vector<std::string>{"$Supports TLS|"}));
+  e.send(server, "$Lock x|$HubName secure|");
+  ASSERT_TRUE(p.until([&] { return p.s.frames[byname].size() == 2; }));
+  EXPECT_EQ(p.frames_of(byname), (std::vector<std::string>{"$Lock x|", "$HubName secure|"}));
+
+  // The certificate names 127.0.0.1 too; an address sends no SNI.
+  auto o13 = tls_client_to(tls_verify::ca_file);
+  o13.tls.min_version = cvc::net::tls_protocol::tls1_3;
+  const conn_id byaddress = e.connect("127.0.0.1", e.port(l), o13);
+  ASSERT_TRUE(connects(p, byaddress)) << p.s.close_message[byaddress];
+  EXPECT_EQ(p.s.info[byaddress].tls_version, "TLSv1.3");
+  EXPECT_TRUE(p.s.info[byaddress].tls_sni.empty());
+
+  // A name the certificate does not have, and roots that do not hold its CA.
+  auto other = tls_client_to(tls_verify::ca_file);
+  other.tls.sni = "other.test";
+  const conn_id wrong_name = e.connect("127.0.0.1", e.port(l), other);
+  const conn_id untrusted = e.connect("localhost", e.port(l), tls_client_to(tls_verify::system));
+  EXPECT_FALSE(connects(p, wrong_name));
+  EXPECT_EQ(p.s.closed[wrong_name], close_reason::tls_verify);
+  EXPECT_NE(p.s.close_message[wrong_name].find("mismatch"), std::string::npos)
+      << p.s.close_message[wrong_name];
+  EXPECT_FALSE(connects(p, untrusted));
+  EXPECT_EQ(p.s.closed[untrusted], close_reason::tls_verify);
+  EXPECT_FALSE(p.s.close_message[untrusted].empty());
+
+  const auto st = e.stats();
+  EXPECT_EQ(st.clients.connected, 2u);
+  EXPECT_EQ(st.clients.closed[static_cast<std::size_t>(close_reason::tls_verify)], 2u);
+}
+
+TEST(NetEngineClientTls, APinAloneTrustsASelfSignedServerAndAnotherKeyprintIsRefused) {
+  net_engine e;
+  program p(e);
+  const temp_dir dir;
+  const test_cert hub = make_cert("hub");
+  const std::string cert = dir.file("hub.pem"), key = dir.file("hub.key");
+  put_cert(cert, key, hub);
+  const auto l = e.listen(tls_local(framing::delimited('|'), cert, key));
+  ASSERT_NE(l, 0u);
+  using cvc::net::tls_verify;
+  const std::string kp = e.tls_keyprint(l);
+
+  const conn_id pinned = e.connect("127.0.0.1", e.port(l), tls_client_to(tls_verify::none, kp));
+  ASSERT_TRUE(connects(p, pinned)) << p.s.close_message[pinned];
+  EXPECT_EQ(p.s.info[pinned].tls_peer_keyprint, kp);
+  EXPECT_EQ(p.s.info[pinned].tls_peer_sha256, hub.sha256);
+
+  // The pin's case does not matter ("sha256/" and lower-case digits), as ADC writes it upper.
+  std::string lower = kp;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  const conn_id lowered = e.connect("127.0.0.1", e.port(l), tls_client_to(tls_verify::none, lower));
+  ASSERT_TRUE(connects(p, lowered)) << p.s.close_message[lowered];
+
+  const conn_id other =
+      e.connect("127.0.0.1", e.port(l), tls_client_to(tls_verify::none, kLocalhostKeyprint));
+  e.send(other, "never sent|");
+  EXPECT_FALSE(connects(p, other));
+  EXPECT_EQ(p.s.closed[other], close_reason::pin_mismatch);
+  EXPECT_EQ(p.s.close_message[other], "the server's certificate is " + kp);
+
+  // A self-signed certificate fails `system` even with its pin: both must hold.
+  const conn_id both = e.connect("127.0.0.1", e.port(l), tls_client_to(tls_verify::system, kp));
+  EXPECT_FALSE(connects(p, both));
+  EXPECT_EQ(p.s.closed[both], close_reason::tls_verify);
+  p.idle(50ms);
+  for (const conn_id s : p.s.accepted) // the refused clients' bytes reached no server connection
+    for (const std::string &f : p.s.frames[s])
+      EXPECT_NE(f, "never sent|");
+
+  // A pin that is not a keyprint, or a CA file that does not load: 0 at once.
+  std::string err;
+  EXPECT_EQ(
+      e.connect("127.0.0.1", e.port(l), tls_client_to(tls_verify::none, "SHA256/short"), &err), 0u);
+  EXPECT_NE(err.find("not a keyprint"), std::string::npos) << err;
+  auto missing = tls_client_to(tls_verify::ca_file);
+  missing.tls.ca_file = dir.file("absent.pem");
+  EXPECT_EQ(e.connect("127.0.0.1", e.port(l), missing, &err), 0u);
+  EXPECT_NE(err.find("absent.pem"), std::string::npos) << err;
+}
+
+TEST(NetEngineClientTls, AServerThatDoesNotSpeakTlsFailsTheHandshake) {
+  net_engine e;
+  program p(e);
+  const auto quiet = e.listen(local(framing::raw()));  // takes the hello and says nothing
+  const auto talker = e.listen(local(framing::raw())); // greets in plain text
+  ASSERT_NE(quiet, 0u);
+  ASSERT_NE(talker, 0u);
+  using cvc::net::tls_verify;
+  auto o = tls_client_to(tls_verify::none);
+  o.tls.handshake_timeout = 300ms;
+  const conn_id stalled = e.connect("127.0.0.1", e.port(quiet), o);
+  ASSERT_TRUE(p.until([&] { return p.s.accepted.size() == 1; }));
+  const conn_id plain = e.connect("127.0.0.1", e.port(talker), o);
+  ASSERT_TRUE(p.until([&] { return p.s.accepted.size() == 2; }));
+  e.send(p.s.accepted[1], "$Lock EXTENDEDPROTOCOL Pk=x|");
+  EXPECT_FALSE(connects(p, stalled));
+  EXPECT_EQ(p.s.closed[stalled], close_reason::tls_handshake);
+  EXPECT_EQ(p.s.close_message[stalled], "the handshake timed out");
+  EXPECT_FALSE(connects(p, plain));
+  EXPECT_EQ(p.s.closed[plain], close_reason::tls_handshake);
+  EXPECT_FALSE(p.s.close_message[plain].empty());
+  EXPECT_FALSE(p.s.frames[p.s.accepted[0]].empty()); // the client's hello reached the server
 }
 
 #endif // CVC_NET_TEST_TLS

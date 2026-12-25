@@ -351,6 +351,13 @@ protected:
   virtual bool clipboard_read_is_async();
   virtual int clipboard_begin_read();
   virtual cvc::gl::clipboard::ReadState clipboard_poll_read(int ticket, std::string &text);
+  // §5.28 in a browser, a field's context menu is the browser's own, over the page's editor (see
+  // cvc::gl::clipboard::Field): cvc::gl::clipboard's fieldMenuIsBrowsers, armField,
+  // fieldMenuTaken and pollField. A test stands in for a browser's page here.
+  virtual bool field_menu_is_browsers();
+  virtual void field_menu_arm(const cvc::gl::clipboard::Field *field);
+  virtual bool field_menu_taken(unsigned id);
+  virtual bool field_menu_poll(cvc::gl::clipboard::Field &out);
 
 private:
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.

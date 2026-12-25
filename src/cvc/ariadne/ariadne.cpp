@@ -944,9 +944,12 @@ namespace {
 constexpr const char *kReadLaneBuiltins[] = {
     // arithmetic / comparison / coercion / type predicates / logic
     "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "=", "!=", "int", "float", "str", "is-int",
-    "is-float", "is-string", "is-null", "is-list", "type-of", "not", "and", "or",
+    "is-float", "is-string", "is-null", "is-list", "type-of", "not", "and", "or", "==", "&&", "||",
+    // bits on ints: pure scalars, under their names and C's
+    "bit-and", "bit-or", "bit-xor", "bit-not", "shift-left", "shift-right", "&", "|", "^", "~",
+    "<<", ">>",
     // bounded compound construction (by-reference; not the doubling materializers) + access
-    "list", "cons", "car", "cdr", "nth", "length", "dict", "get-attr",
+    "list", "cons", "car", "cdr", "nth", "length", "dict", "get-attr", "at",
     // side-effect-free state readers (state-data-get deep-copies; no aliasing, no callables;
     // state-json writes its document as sliced data steps, under the allocation limit)
     "state-get", "state-exists", "state-children", "state-data-get", "state-json",
@@ -968,12 +971,12 @@ constexpr const char *kReadLaneBuiltins[] = {
     "string.length", "string.byte-length", "string.char-at", "string.substring", "string.upper",
     "string.lower", "string.trim", "string.starts-with", "string.ends-with", "string.contains",
     "string.split", "string.join", "string.replace", "string.encode", "bytes.length",
-    "bytes.byte-at", "bytes.slice", "bytes.concat", "bytes.decode", "math.sqrt", "math.abs",
-    "math.floor", "math.ceil", "math.round", "math.pow", "math.log", "math.sin", "math.cos",
-    "math.tan", "math.min", "math.max", "math.clamp", "math.pi", "math.e", "collections.map",
-    "collections.filter", "collections.reduce", "collections.zip", "collections.flatten",
-    "collections.sort", "collections.sort-by", "collections.reverse", "collections.range",
-    "collections.unique", "collections.dict-keys", "collections.dict-values",
+    "bytes.byte-at", "bytes.slice", "bytes.concat", "bytes.decode", "bytes.from-list",
+    "bytes.to-list", "math.sqrt", "math.abs", "math.floor", "math.ceil", "math.round", "math.pow",
+    "math.log", "math.sin", "math.cos", "math.tan", "math.min", "math.max", "math.clamp", "math.pi",
+    "math.e", "collections.map", "collections.filter", "collections.reduce", "collections.zip",
+    "collections.flatten", "collections.sort", "collections.sort-by", "collections.reverse",
+    "collections.range", "collections.unique", "collections.dict-keys", "collections.dict-values",
     "collections.dict-merge"};
 } // namespace
 
@@ -1062,9 +1065,9 @@ public:
     // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
     // call the lane's builtins govern (a write finds no state-put here), and ref reads through
     // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
-    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
-        std::set<std::string>{"if", "begin", "and", "or", "let", "while", "for", "lambda", "defun",
-                              "set", "return", "quote", "yield", "break", "<-", "ref"}));
+    ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(std::set<std::string>{
+        "if", "begin", "and", "or", "&&", "||", "let", "while", "for", "lambda", "defun", "set",
+        "return", "quote", "yield", "break", "<-", "ref"}));
     resolve_data_settings();
     // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
     // evaluator counts into a shard of its own, which this thread alone writes and which merges as
@@ -2393,6 +2396,16 @@ struct Runtime::Impl {
     ComposedFilePicker composed;
   };
   std::shared_ptr<FilePickHub> file_pick = std::make_shared<FilePickHub>();
+  // A program's print lines while the host captures them (set_print_capture; the ariadne-stdio
+  // design, IO-Q10): the newest kPrintLines, and how many the bound dropped. Shared with the print
+  // each program env binds (install_host_verbs), as a program may outlive this Runtime.
+  struct PrintQueue {
+    std::atomic<bool> on{false};
+    std::mutex m;
+    std::deque<std::string> lines;
+    std::size_t dropped = 0;
+  };
+  std::shared_ptr<PrintQueue> print_queue = std::make_shared<PrintQueue>();
   // §5.32 the Runtime's own dialogs: (message-box), (file-dialog), and the message_box: and
   // file_dialog: widgets. A stack drawn after the document (emit_dialogs), the top one taking the
   // input and every other window drawn disabled. Only the host thread opens, draws and answers
@@ -2657,6 +2670,9 @@ struct Runtime::Impl {
     // ARIADNE_SHELL.md 4.12 (SH14) the user's own input (a click, a key, a field's edit): false
     // for what the pointer leaving starts and for what a host or a test runs.
     bool input = true;
+    // Runtime::run_program's step cap, in place of ariadne.limits.action_max_steps (0: none).
+    // Empty: the tree setting's, as every other action's.
+    std::optional<std::uint64_t> max_steps;
   };
   std::vector<QueuedAction> queued_events;
 
@@ -2827,6 +2843,8 @@ struct Runtime::Impl {
   void emit_rich_text(const Widget &w, const char *label, bool &inner_click);
   std::vector<TextRunSpec> eval_runs(const std::string &expr);
   std::unordered_map<std::string, std::vector<TextRunSpec>> last_good_runs;
+  // §5.20 the documents (their prefixes) already warned of a character the font has no glyph for.
+  std::set<std::string> glyph_warned;
   // §5.11: publish a ready picture once per raster generation; keep a status: key current.
   void publish_media(const media::ImageView &v);
   void write_media_status(const std::string &status_path, const media::ImageView &v);
@@ -3883,8 +3901,9 @@ struct Runtime::Impl {
     std::vector<std::string> argv;
     // 4.12 the network origins it holds beyond its principal's (SH11's net_origins).
     std::vector<std::string> net_origins;
-    std::vector<std::pair<std::string, std::string>> tests; // its tests: (ari test --mounted)
-    std::vector<std::string> warnings;                      // what its last parse warned
+    std::vector<TestSpec> tests;                    // its tests: (ari test --mounted)
+    std::map<std::string, InputScript> test_inputs; // ... their scripted input (§13)
+    std::vector<std::string> warnings;              // what its last parse warned
     // 4.5 asking the user: what its slot puts to the user (picked by the entry, as it opened) and
     // what of it the user had allowed then; what it asks for that has no answer yet, and the
     // required ones among those, which hold it back (status asking, no wrapper) until answered.
@@ -4518,6 +4537,10 @@ struct Runtime::Impl {
   bool item_color(const Widget &w, float out[3]);
   // §5.26 the next emit_node draws a cell of a grid: a group's fill covers the cell.
   bool next_is_cell = false;
+  // §13 scripted input (Runtime::set_widget_ids): each widget with an id: is bracketed for the
+  // backend (begin_widget_id, then end_widget_id once its subtree is drawn).
+  bool widget_ids = false;
+  void open_widget_id(const Widget &w);
   // §3/§4: a repeat count to a non-negative, capped int: a number, a state key holding one
   // (resolved in `scope` when given, else the current one), or a read-lane expression. Fail-safe 0.
   int eval_count(const std::string &expr, const std::string *scope = nullptr);
@@ -4785,6 +4808,13 @@ void Runtime::Impl::push_then(std::function<void()> then) {
   f.op = WalkFrame::Op::Then;
   f.then = std::move(then);
   walk_.push_back(std::move(f));
+}
+
+// §13 the backend learns which widget the items drawn next are: its end goes on the walk first,
+// so it runs once everything the widget pushes after it (its children, its own end) has run.
+CVC_ARI_NOINLINE void Runtime::Impl::open_widget_id(const Widget &w) {
+  backend->begin_widget_id(w.id.c_str());
+  push_then([this] { backend->end_widget_id(); });
 }
 
 // Start the work `start` pushes and step walk_ until it is back where it was. Called again from
@@ -5890,6 +5920,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     return;                     // tooltip and pointer handlers would land on the item before it
   if (cov_) [[unlikely]]
     cov_emitted(w);
+  if (widget_ids && !w.id.empty()) [[unlikely]]
+    open_widget_id(w);
   Backend &b = *backend;
   const bool cell = std::exchange(next_is_cell, false); // a grid's cell (§5.26)
   // §4 read-lane: wrap the widget (and its subtree, emitted within the cases) in the
@@ -7441,6 +7473,13 @@ void Runtime::Impl::emit_rich_text(const Widget &w, const char *label, bool &inn
     o.max_width = w.size.w.value; // size: N
   o.links = static_cast<int>(link_spec.size());
   const RichTextEvent ev = backend->rich_text(runs, o);
+  if (ev.missing_glyph != 0 && glyph_warned.insert(current_prefix()).second) {
+    char cp[16];
+    std::snprintf(cp, sizeof cp, "U+%04X", static_cast<unsigned>(ev.missing_glyph));
+    const std::string which = w.label.empty() ? "a text" : "text '" + w.label + "'";
+    warn_once("ari: " + which + ": the UI font has no glyph for " + cp +
+              ", drawn as a box (said once a document; a font that has it draws it: CVC_UI_FONT)");
+  }
   if (ev.clicked < 0 || ev.clicked >= o.links)
     return;
   // The link's: a run's own on_click (the document's list), else the text's on_link, with what
@@ -9936,6 +9975,7 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if (slot.opened == 0) // ARIADNE_SHELL.md 4.14 its place in the order (kept when parsed again)
     slot.opened = ++mounts_opened_;
   slot.tests = std::move(r.tests);
+  slot.test_inputs = std::move(r.test_inputs);
   slot.account = std::make_shared<cvc::state_exec::frame_account>();
   apply_mount_budget(slot);
   publish_mount_status(slot);
@@ -11752,6 +11792,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
           warn_once("ari: mount '" + s.as + "' keeps the origins it had: " + why);
       }
       s.tests = std::move(r.tests);
+      s.test_inputs = std::move(r.test_inputs);
       publish_mount_status(s);
       publish_command_line(x.sub, *s.wrapper);
       note_mount_base(x.sub, s.wrapper->base_dir);
@@ -16059,6 +16100,21 @@ void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &e
                                        cvc::state_exec::async_host &host, const NotifyScope &notify,
                                        const std::string &scope) const {
   namespace se = cvc::state_exec;
+  // print (the ariadne-stdio design, IO-Q10): to the Runtime's print queue while the host captures
+  // it, its full-screen UI owning stdout, else to stdout as the builtin writes it. Thread-safe, so
+  // it binds as it is in every group; it is a core name, so a sandboxed program keeps it.
+  se::builtins::register_fn(env, "print", se::make_print([q = print_queue](std::string line) {
+                              if (!q->on.load(std::memory_order_relaxed)) {
+                                se::print_to_stdout(std::move(line));
+                                return;
+                              }
+                              const std::lock_guard<std::mutex> lock(q->m);
+                              q->lines.push_back(std::move(line));
+                              if (q->lines.size() > Runtime::kPrintLines) {
+                                q->lines.pop_front();
+                                ++q->dropped;
+                              }
+                            }));
   // The file verbs bind into the env as they are, in every group (bind_file_verbs): (file-info)
   // and (file-forget) are thread-safe, and (file-pick) is async, which a host_proxied wrapper
   // could not park; it opens its picker on the host thread itself.
@@ -17116,7 +17172,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   if (l) {
     cvc::state &root = cvc::state::instance(app);
     std::vector<std::pair<std::string, se::value_t>> fields{
-        {"max_steps", se::value_t(static_cast<std::int64_t>(action_max_steps(root)))},
+        {"max_steps", se::value_t(static_cast<std::int64_t>(
+                          action.max_steps ? *action.max_steps : action_max_steps(root)))},
         {"max_time", se::value_t(action_max_time(root))},
         {"max_memory", se::value_t(static_cast<std::int64_t>(action_max_memory(root)))},
         {"lock_timeout", se::value_t(action_lock_timeout(root))}};
@@ -17193,7 +17250,7 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
     opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
-    opts.max_steps = action_max_steps(root);
+    opts.max_steps = action.max_steps ? *action.max_steps : action_max_steps(root);
     opts.max_time = action_max_time(root);
     opts.max_memory = max_bytes;
     // §6.6 its scope's functions first. Throws se::parse_error on a syntax error.
@@ -18137,21 +18194,40 @@ int Runtime::eval_count(const std::string &expr) {
   return m_->eval_count(expr); // outside a walk: the document's own scope
 }
 
+bool Runtime::eval_predicate(const std::string &expr, const std::string &mount) {
+  if (mount.empty())
+    return m_->predicate(expr, false); // outside a walk: the document's own scope
+  for (const auto &[sub, slot] : m_->mount_slots_) {
+    if (slot.as != mount || !slot.wrapper)
+      continue;
+    const Impl::PushedScope in = m_->push_scope(sub, slot.wrapper->functions.get());
+    const bool v = m_->predicate(expr, false);
+    m_->pop_scope(in);
+    return v;
+  }
+  return false;
+}
+
+void Runtime::set_widget_ids(bool on) { m_->widget_ids = on; }
+
 void Runtime::set_reactive_frame_budget(double seconds) {
   m_->reactive_budget = seconds > 0.0 ? seconds : 0.0;
 }
 
-void Runtime::run_program(std::string script, std::function<void(const std::string &)> done) {
+void Runtime::run_program(std::string script, std::function<void(const std::string &)> done,
+                          std::optional<std::uint64_t> max_steps) {
   Impl::QueuedAction a;
   a.event = std::move(script);
   a.prefix = m_->prefix;
   a.done = std::move(done);
   a.functions = m_->doc_functions;
+  a.max_steps = max_steps;
   m_->queued_events.push_back(std::move(a));
 }
 
 bool Runtime::run_program_in_mount(const std::string &as, std::string script,
-                                   std::function<void(const std::string &)> done) {
+                                   std::function<void(const std::string &)> done,
+                                   std::optional<std::uint64_t> max_steps) {
   for (const auto &[sub, slot] : m_->mount_slots_) {
     if (slot.as != as || !slot.wrapper)
       continue;
@@ -18160,6 +18236,7 @@ bool Runtime::run_program_in_mount(const std::string &as, std::string script,
     a.prefix = sub;
     a.done = std::move(done);
     a.input = false; // a host's program, not the user's input (ARIADNE_SHELL.md 4.12)
+    a.max_steps = max_steps;
     if (slot.wrapper->functions)
       a.functions = slot.wrapper->functions->prelude;
     m_->queued_events.push_back(std::move(a));
@@ -18479,6 +18556,22 @@ std::vector<std::string> Runtime::take_reactive_warnings() {
   return out;
 }
 
+void Runtime::set_print_capture(bool on) {
+  m_->print_queue->on.store(on, std::memory_order_relaxed);
+}
+
+std::vector<std::string> Runtime::take_print_lines(std::size_t *dropped) {
+  Impl::PrintQueue &q = *m_->print_queue;
+  const std::lock_guard<std::mutex> lock(q.m);
+  std::vector<std::string> out(std::make_move_iterator(q.lines.begin()),
+                               std::make_move_iterator(q.lines.end()));
+  q.lines.clear();
+  if (dropped)
+    *dropped = q.dropped;
+  q.dropped = 0;
+  return out;
+}
+
 // The same per-document scope submit_action/ensure_resident install on each lane as
 // ictx.document — exposed so a scene-bound host can publish a routing handle for its verbs.
 cvc::state_exec::document_scope &Runtime::document_scope() { return m_->doc_scope_; }
@@ -18557,6 +18650,7 @@ std::vector<Runtime::MountState> Runtime::mounts() const {
       m.grants.assign(g.held.begin(), g.held.end());
       m.net_origins = slot.net_origins;
       m.tests = slot.tests;
+      m.test_inputs = slot.test_inputs;
     }
     m.warnings = slot.warnings;
     if (slot.account) {

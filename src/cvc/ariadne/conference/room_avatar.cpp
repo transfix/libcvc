@@ -425,6 +425,10 @@ std::string reserve_path(const std::string &room, const std::string &pid) {
   return sub(room_participant_path(room, pid), {"energy"});
 }
 
+std::string shared_reserve_path(const std::string &room) {
+  return sub("conf", {"rooms", room, "avatars", "shared_reserve"});
+}
+
 } // namespace
 
 void write_avatar_reserve(cvc::app &app, const std::string &room_id, const std::string &pid,
@@ -444,6 +448,98 @@ bool read_avatar_reserve(cvc::app &app, const std::string &room_id, const std::s
     return false;
   joules = std::strtod(r.c_str(), nullptr);
   server_tick = std::strtoull(t.c_str(), nullptr, 10);
+  return true;
+}
+
+void write_shared_reserve(cvc::app &app, const std::string &room_id, double level, double share,
+                          std::uint64_t server_tick) {
+  const std::string base = shared_reserve_path(room_id);
+  set_changed(app, sub(base, {"level"}), std::to_string(static_cast<long long>(level + 0.5)));
+  char text[32];
+  std::snprintf(text, sizeof text, "%.4f", share);
+  set_changed(app, sub(base, {"share"}), text);
+  set_changed(app, sub(base, {"server_tick"}),
+              std::to_string(static_cast<unsigned long long>(server_tick)));
+}
+
+bool read_shared_reserve(cvc::app &app, const std::string &room_id, double &level, double &share,
+                         std::uint64_t &server_tick) {
+  const std::string base = shared_reserve_path(room_id);
+  const std::string l = get_s(app, sub(base, {"level"}));
+  const std::string s = get_s(app, sub(base, {"share"}));
+  const std::string t = get_s(app, sub(base, {"server_tick"}));
+  if (l.empty() || s.empty() || t.empty())
+    return false;
+  level = std::strtod(l.c_str(), nullptr);
+  share = std::strtod(s.c_str(), nullptr);
+  server_tick = std::strtoull(t.c_str(), nullptr, 10);
+  return true;
+}
+
+avatar_robot_energy avatar_robot_energy_of(const avatar_energy &e) {
+  avatar_robot_energy r;
+  if (!(e.robot_mass > 0.0))
+    return r;
+  const avatar_ledger &b = e.ledger;
+  r.power = e.power;
+  r.peak = b.peak_power;
+  r.motors = b.robot_motors;
+  r.copper = b.robot_copper;
+  r.idle = b.robot_idle;
+  r.charged = b.robot_charged;
+  r.distance = b.distance;
+  r.time = b.time;
+  r.mass = e.robot_mass;
+  r.ran = b.ran;
+  r.ran_distance = b.ran_distance;
+  return r;
+}
+
+namespace {
+// Each leaf, its field, and how it is written: whole W and J, m to the cm, s and kg to the tenth.
+struct robot_leaf {
+  const char *name;
+  double avatar_robot_energy::*field;
+  const char *format;
+  bool optional = false; // a relay from before it publishes none: 0
+};
+const robot_leaf kRobotLeaves[] = {
+    {"power", &avatar_robot_energy::power, "%.0f"},
+    {"peak", &avatar_robot_energy::peak, "%.0f"},
+    {"motors", &avatar_robot_energy::motors, "%.0f"},
+    {"copper", &avatar_robot_energy::copper, "%.0f"},
+    {"idle", &avatar_robot_energy::idle, "%.0f"},
+    {"charged", &avatar_robot_energy::charged, "%.0f"},
+    {"distance", &avatar_robot_energy::distance, "%.2f"},
+    {"time", &avatar_robot_energy::time, "%.1f"},
+    {"mass", &avatar_robot_energy::mass, "%.1f"},
+    {"ran", &avatar_robot_energy::ran, "%.0f", true},
+    {"ran_distance", &avatar_robot_energy::ran_distance, "%.2f", true}};
+} // namespace
+
+void write_avatar_robot_energy(cvc::app &app, const std::string &room_id, const std::string &pid,
+                               const avatar_robot_energy &r) {
+  const std::string base = sub(reserve_path(room_id, pid), {"robot"});
+  for (const robot_leaf &l : kRobotLeaves) {
+    char text[64];
+    std::snprintf(text, sizeof text, l.format, r.*l.field);
+    set_changed(app, sub(base, {l.name}), text);
+  }
+}
+
+bool read_avatar_robot_energy(cvc::app &app, const std::string &room_id, const std::string &pid,
+                              avatar_robot_energy &out) {
+  const std::string base = sub(reserve_path(room_id, pid), {"robot"});
+  avatar_robot_energy r;
+  for (const robot_leaf &l : kRobotLeaves) {
+    const std::string v = get_s(app, sub(base, {l.name}));
+    if (v.empty() && l.optional)
+      continue;
+    if (v.empty())
+      return false;
+    r.*l.field = std::strtod(v.c_str(), nullptr);
+  }
+  out = r;
   return true;
 }
 

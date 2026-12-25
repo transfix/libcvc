@@ -1,6 +1,8 @@
 // assign_forms.cpp — the syntax of <-, <<- and ref (assign_forms.h).
 #include "assign_forms.h"
 
+#include <cctype>
+#include <cstring>
 #include <cvc/state/state_exec/exceptions.h>
 #include <string_view>
 
@@ -25,18 +27,32 @@ bool is_state_read(std::string_view head) {
 
 [[noreturn]] void bad_place(const value_t &place) {
   throw dsl_error("TypeError", "<-: can't assign to " + to_string(place) +
-                                   ": a place is a name, a state path (\"a.b\" or (ref seg ...)), "
-                                   "(nth list index) or (get-attr dict key)");
+                                   ": a place is a name, a state node (@a.b or (ref seg ...)), "
+                                   "x[i] ((at x i)), (nth list index) or (get-attr dict key)");
 }
 
-// (nth xs i) or (get-attr d k) as a place: its container, and the containers that container is
-// taken from, down to the first that isn't itself an nth or get-attr form, may not be a state
-// read or a quoted literal (docs/STATE_EXEC_DEVELOPER_GUIDE.md §2, "Places").
+// "a.b" as a place: the state node is @a.b. A string is a value, not a place (Joe, 2026-12-20).
+[[noreturn]] void string_place(const std::string &path) {
+  bool token = !path.empty() && path[0] != '@';
+  for (char c : path)
+    token = token && c != '\0' &&
+            (std::isalnum(static_cast<unsigned char>(c)) || std::strchr("_-+*/%<>=!?.&|#$^~:", c) ||
+             static_cast<unsigned char>(c) >= 0x80);
+  const std::string at = token ? "@" + path : "@" + to_string(value_t(path));
+  throw dsl_error("TypeError", "<-: a string isn't a place: to write the state node, write " + at +
+                                   " <- value, or (<- (ref " + to_string(value_t(path)) +
+                                   ") value)");
+}
+
+// (nth xs i), (get-attr d k) or (at x i ...) as a place: its container, and the containers that
+// container is taken from, down to the first that isn't itself an nth, get-attr or at form, may
+// not be a state read or a quoted literal (docs/STATE_EXEC_DEVELOPER_GUIDE.md §2, "Places").
 void check_container(const value_t &place, const value_t &container) {
   const value_t *c = &container;
   for (const std::vector<value_t> *l = list_of(*c); l; l = list_of(*c)) {
     const std::string_view head = head_of(*l);
-    if ((head == "nth" || head == "get-attr") && l->size() == 3) {
+    if (((head == "nth" || head == "get-attr") && l->size() == 3) ||
+        (head == "at" && l->size() >= 3)) {
       c = &(*l)[1];
       continue;
     }
@@ -67,11 +83,8 @@ assign_plan plan_assign(std::span<const value_t> args) {
     plan.name = name;
     return plan;
   }
-  if (std::holds_alternative<std::string>(place.v)) {
-    plan.callee = kStatePut;
-    plan.operands = args.first(1);
-    return plan;
-  }
+  if (const auto *path = std::get_if<std::string>(&place.v))
+    string_place(*path);
   const std::vector<value_t> *l = list_of(place);
   if (!l)
     bad_place(place);
@@ -80,6 +93,12 @@ assign_plan plan_assign(std::span<const value_t> args) {
   if (head == "ref") {
     check_ref(operands);
     plan.callee = kStatePut;
+  } else if (head == "at") {
+    if (operands.size() < 2)
+      throw dsl_error("TypeError", "<-: " + to_string(place) +
+                                       ": at takes what it indexes and an index or more");
+    check_container(place, operands[0]);
+    plan.callee = kSetAt;
   } else if (head == "nth" || head == "get-attr") {
     if (operands.size() != 2)
       throw dsl_error("TypeError",

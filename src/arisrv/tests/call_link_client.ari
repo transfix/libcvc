@@ -1,0 +1,73 @@
+# The client for ctest arisrvx_room_call_link: a link a document opens at run time serves its
+# scope (relay-open's calls and subscribe). The document joins arisrvx's room ctest by the host's
+# --relay, with no relay: block, so nothing is mirrored; tests/call_service.py beside
+# tests/call_server.ari answers. --set link.url is the relay's URL, for the link to dial.
+#
+# While a serving link is open, the document's room-call goes through it (the relay names the
+# link's participant as the caller), and svc, which it subscribes, is mirrored under the
+# document's root. Once it closes, room-call goes through the --relay join again. One link serves a
+# scope at a time. The last test says bye, which stops the relay.
+meta: { name: a run-time link serves its document, min_libcvc: 4.0.21 }
+tests:
+  a_the_document_calls_through_its_relay: |
+    (while (not (= (state-get "relay.status") "joined")) (sleep 0.05))
+    (let ((r (room-call "echo" 1)))
+      (assert (string.starts-with (get-attr r "caller") "ari") r)
+      (state-set "t.own" (get-attr r "caller")))
+    (assert (= (state-get "svc.status") nil) "no relay: block, so nothing is mirrored")
+  b_bad_options_are_refused: |
+    (let ((url (state-get "link.url")))
+      (assert (= (try (begin (relay-open url (dict "calls" 1)) "no error")
+                      (catch (TypeError e) "TypeError")) "TypeError") "calls is #t or #f")
+      (assert (= (try (begin (relay-open url (dict "subscribe" 7)) "no error")
+                      (catch (TypeError e) "TypeError")) "TypeError") "a name or a list of them")
+      (assert (= (try (begin (relay-open url (dict "subscribe" "9svc")) "no error")
+                      (catch (ValueError e) "ValueError")) "ValueError") "a namespace's name")
+      (assert (= (try (begin (relay-open url (dict "subscribe" (list "svc" "relay"))) "no error")
+                      (catch (ValueError e) "ValueError")) "ValueError") "not the relay's own key")
+      (assert (= (try (begin (relay-open url (dict "call" "x" "calls" #t)) "no error")
+                      (catch (ValueError e) "ValueError")) "ValueError") "not on a call's link"))
+    (assert (= (state-get "relays.rl1.state") nil) "none of them opened a link")
+  c_a_serving_link_takes_the_calls_and_mirrors_svc: |
+    (let ((h (relay-open (state-get "link.url")
+                         (dict "room" "ctest" "name" "rov" "subscribe" (list "svc")))))
+      (state-set "t.h" h)
+      (begin (set n 0)
+        (while (and (< n 400) (not (= (state-get (str-concat "relays." h ".state")) "joined")))
+          (sleep 0.05)
+          (set n (+ n 1))))
+      (assert (= (state-get (str-concat "relays." h ".state")) "joined")
+              (state-get (str-concat "relays." h ".error")))
+      (begin (set n 0)
+        (while (and (< n 200) (not (= (state-get "svc.internal") "1")))
+          (sleep 0.05)
+          (set n (+ n 1))))
+      (assert (= (state-get "svc.status") "up") "svc is mirrored under the document's root")
+      (let ((r (room-call "echo" 2)))
+        (assert (= (get-attr r "caller") (state-get (str-concat "relays." h ".pid"))) r)
+        (assert (string.starts-with (get-attr r "caller") "rov_") r))
+      (assert (= (state-get "relay.status") "joined") (state-get "relay.status")))
+  d_one_link_serves_a_scope: |
+    (assert (= (try (begin (relay-open (state-get "link.url") (dict "room" "ctest" "calls" #t))
+                           "no error")
+                    (catch (ValueError e) "ValueError")) "ValueError") "a second serving link")
+    (let ((h (relay-open (state-get "link.url") (dict "room" "ctest" "name" "plain"))))
+      (assert (string.starts-with h "rl") h)
+      (assert (relay-close h) "a link that serves nothing opens beside it")
+      (assert (string.starts-with (get-attr (room-call "echo" 3) "caller") "rov_")
+              "the serving link still takes the calls"))
+  e_closing_it_gives_the_calls_back: |
+    (assert (relay-close (state-get "t.h")))
+    (let ((r (room-call "echo" 4)))
+      (assert (= (get-attr r "caller") (state-get "t.own")) r))
+  f_another_serves_once_it_closed: |
+    (let ((h (relay-open (state-get "link.url") (dict "room" "ctest" "name" "again" "calls" #t))))
+      (begin (set n 0)
+        (while (and (< n 400) (not (= (state-get (str-concat "relays." h ".state")) "joined")))
+          (sleep 0.05)
+          (set n (+ n 1))))
+      (assert (string.starts-with (get-attr (room-call "echo" 5) "caller") "again_")
+              (state-get (str-concat "relays." h ".error")))
+      (assert (relay-close h)))
+  g_bye: |
+    (assert (= (room-call "bye") "bye"))

@@ -151,6 +151,11 @@
   // the browser's own menu off the canvas. It would cover the app's, and where it opens on the
   // press it takes the release the app's menu opens on.
   canvas.addEventListener('contextmenu', e => e.preventDefault());
+  const overlayEl = document.getElementById('overlay');
+  function showRunning() {
+    overlayEl.classList.add('hidden');
+    canvas.focus();
+  }
 
   var Module = {
     canvas,
@@ -166,9 +171,24 @@
     setStatus: t => { if (t) statusEl.textContent = t; },
     onRuntimeInitialized() {
       console.info('cvcGL demo: runtime initialized');
-      document.getElementById('overlay').classList.add('hidden');
-      canvas.focus();
+      // A demo that runs documents (BOOT: arigl) keeps its loading screen while the document loads,
+      // saying what the load is doing (ariadneLoading), until its first frame is drawn
+      // (ariadneRunning): a load can take many seconds, which a blank canvas would hide. The others
+      // draw from here.
+      if (BOOT) {
+        statusEl.textContent = 'Starting…';
+        return;
+      }
+      showRunning();
     },
+    // While a document loads (cvc/ariadne/web_loading.h): the step it is on. Again over the last
+    // document's frame when the Demos menu loads another in its place.
+    ariadneLoading(text) {
+      overlayEl.classList.remove('hidden');
+      statusEl.textContent = text;
+    },
+    // The document's first frame is drawn (cvc/ariadne/web_document.h).
+    ariadneRunning() { showRunning(); },
     onAbort: what => {
       const o = document.getElementById('overlay');
       o.classList.remove('hidden');

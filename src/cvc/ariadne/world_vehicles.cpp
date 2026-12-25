@@ -922,6 +922,7 @@ struct WorldVehicles::impl {
   bool posing = false;     // and moved the `pose` entities in it
   int every = 1;           // physics steps per nav tick
   std::uint64_t steps = 0; // physics steps since the navigator was built
+  WorldVehicles::navigator_timing nav_time; // navigator_time()
   // The clock tick the step being taken ends on (before_step(clock_tick)), and the clock ticks the
   // navigator ticks on (tick % every), once it has ticked on one.
   bool have_clock = false;
@@ -2993,7 +2994,7 @@ struct WorldVehicles::impl {
   }
 
   // Each fleet's poses (poses()) and its counts: vehicles.fleets.names, and
-  // vehicles.fleets.<name>.{count, placed, arrived, teams, status, seed, tick, bounds, ...}.
+  // vehicles.fleets.<name>.{ids, count, placed, arrived, teams, status, seed, tick, bounds, ...}.
   // `with_keys`: the fleets' keys too (the world's telemetry rate, or the entities changed); the
   // pose book every call, since views draw from it.
   void publish_groups(bool with_keys = true) {
@@ -3013,10 +3014,12 @@ struct WorldVehicles::impl {
       auto fp = std::make_shared<fleet_poses>();
       fp->tick = tick;
       int count = 0, placed = 0, arrived = 0;
+      std::vector<std::pair<int, std::uint64_t>> members; // (member, id)
       for (const entity &e : ents) {
         if (e.group != static_cast<int>(gi))
           continue;
         ++count;
+        members.emplace_back(e.member, e.id);
         const fleet *f = fleet_of(e);
         const int i = index(e);
         if (!f || i < 0)
@@ -3062,6 +3065,13 @@ struct WorldVehicles::impl {
       put(at + "bounds", placed ? num(now.min_x) + "," + num(now.min_y) + "," + num(now.max_x) +
                                       "," + num(now.max_y)
                                 : std::string());
+      // Its vehicles' ids in member order: what a panel steps through (a chase camera's next), an
+      // id not being its member's place once the fleet has shrunk and grown again.
+      std::sort(members.begin(), members.end());
+      std::string ids;
+      for (const auto &m : members)
+        ids += (ids.empty() ? "" : ",") + std::to_string(m.second);
+      put(at + "ids", ids);
       put(at + "count", std::to_string(count));
       put(at + "placed", std::to_string(placed));
       put(at + "arrived", std::to_string(arrived));
@@ -4574,7 +4584,12 @@ void WorldVehicles::before_step() {
   if (!d.ready)
     return;
   if (d.steps++ % static_cast<std::uint64_t>(d.every) == 0) {
+    const auto t0 = std::chrono::steady_clock::now();
     d.navigator_tick();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    ++d.nav_time.ticks;
+    d.nav_time.seconds += s;
+    d.nav_time.longest_s = std::max(d.nav_time.longest_s, s);
     if (d.have_clock) {
       const std::uint64_t phase = d.clock_tick % static_cast<std::uint64_t>(d.every);
       if (!d.have_phase || phase != d.phase) {
@@ -4588,6 +4603,8 @@ void WorldVehicles::before_step() {
   d.before_world_step();
   d.stepping = true;
 }
+
+WorldVehicles::navigator_timing WorldVehicles::navigator_time() const { return _impl->nav_time; }
 
 void WorldVehicles::before_step(std::uint64_t clock_tick) {
   _impl->have_clock = true;

@@ -1,0 +1,10 @@
+# The first run of ctest arisrv_identity_kept (docs/roadmap/ARISRV_IDENTITY.md 2.10): a relay
+# given --identity-salt-file and --clients-file keeps this client's name in the clients file.
+# relay_pair kills the relay rather than stopping it, so the save at exit never runs: the test waits
+# out the relay's 5 s between saves instead.
+meta: { name: client identity kept across a restart (first run), min_libcvc: 4.0.21 }
+tests:
+  a_the_relay_saves_a_name: |
+    (assert (= (get-attr (room-call "server.set" (dict "username" "kept-name")) "username")
+               "kept-name"))
+    (sleep 7)

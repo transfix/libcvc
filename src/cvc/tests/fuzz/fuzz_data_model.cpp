@@ -1,6 +1,7 @@
 // Fuzz the glTF and mesh readers (fuzz_harness.h): a dataset's bytes through the data store's mesh
-// decoder (data.cpp decode_mesh), as a sandboxed document's data: entry reaches it: a .glb through
-// the in-memory model reader, an .off through libcvc's own. The input's first byte picks which.
+// decoder (data.cpp decode_mesh), as a sandboxed document's data: entry reaches it: a .glb, a .ply
+// and an .stl through the in-memory model reader, an .off through libcvc's own. The input's first
+// byte picks which (its low two bits: .off, .glb, .ply, .stl).
 
 #include "fuzz_harness.h"
 
@@ -14,10 +15,10 @@
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size) {
   if (size < 1)
     return 0;
-  const bool glb = (data[0] & 1) != 0;
+  constexpr const char *kNames[] = {"fuzz.off", "fuzz.glb", "fuzz.ply", "fuzz.stl"};
   cvc::ariadne::DataSpec spec;
   spec.name = "m";
-  spec.uri = glb ? "fuzz.glb" : "fuzz.off";
+  spec.uri = kNames[data[0] & 3];
   spec.as = "mesh";
   std::vector<cvc::archive::file> files{
       {spec.uri,
@@ -30,7 +31,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   return 0;
 }
 
-// A tetrahedron as OFF, and one triangle as a binary glTF; each led by the byte that picks it.
+// A tetrahedron as OFF, and one triangle as a binary glTF, an ASCII PLY and an ASCII STL; each led
+// by the byte that picks it.
 std::vector<std::string> cvc_fuzz_seeds() {
   const std::string off = std::string(1, '\0') +
                           "OFF\n4 4 0\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n3 0 1 2\n3 0 1 3\n3 0 2 3\n"
@@ -58,5 +60,11 @@ std::vector<std::string> cvc_fuzz_seeds() {
   u32(glb, sizeof tri);
   u32(glb, 0x004E4942u); // "BIN"
   glb.append(reinterpret_cast<const char *>(tri), sizeof tri);
-  return {off, std::string(1, '\1') + glb};
+  const std::string ply = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\n"
+                          "property float y\nproperty float z\nelement face 1\n"
+                          "property list uchar int vertex_indices\nend_header\n"
+                          "0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  const std::string stl = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\n"
+                          "vertex 0 1 0\nendloop\nendfacet\nendsolid t\n";
+  return {off, std::string(1, '\1') + glb, std::string(1, '\2') + ply, std::string(1, '\3') + stl};
 }

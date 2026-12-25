@@ -58,8 +58,8 @@
 //
 // Docking (cvc/mol/dock.h, dock_io.h; TexMol roadmap T4), none of them a job:
 //
-//   (mol.dock-params [params])       dock_params as a dict, the complex type's preset weights
-//                                    applied (antibody, enzyme, generic or unknown)
+//   (mol.dock-params [params])       dock_params as a dict, the complex type's preset (antibody,
+//                                    enzyme, generic or unknown) set over any value given
 //   (mol.dock-input [params [files]]) F2Dock's run input: a dict, input (a cvc::mol::dock_input,
 //                                    which data-save writes as a .inp), text (the file's text, for
 //                                    a service that writes it itself), params and files; files a
@@ -76,7 +76,7 @@
 //                                    numbers, row by row) and, in a reranked table, new_rank,
 //                                    new_score, del_gpol and area_proportion. A column the file
 //                                    did not carry is nil. start and n page the table
-//   (mol.dock-pose r RANK)           the pose of that rank (1 the best), or nil
+//   (mol.dock-pose r RANK)           the pose whose rank (F2Dock's, not new_rank) is RANK, or nil
 //   (mol.apply-pose m POSE)          a dict: molecule (the ligand under the pose: x' = M x + t) and
 //                                    atoms; POSE mol.dock-pose's dict or a list of twelve numbers
 //   (mol.pose-rmsd a b)              the RMSD between two molecules' atoms, atom by atom
@@ -118,7 +118,7 @@ job_op molecule_surface_op(sliced_threading threading = sliced_threading::automa
 job_op molecule_skin_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_populate_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_view_op(sliced_threading threading = sliced_threading::automatic);
-// mol.info, the three ops' forms, and job.cancel and params.*, in `env`.
+// mol.info, mol.f2d, the docking verbs, the eight ops' forms, job.cancel and params.*, in `env`.
 void register_molecule_intrinsics(state_exec::environment_ptr env,
                                   state_exec::intrinsics_context &ictx, cvc::app &app);
 // The same for every program lane of `app`'s Ariadne documents: a provider registered on the app

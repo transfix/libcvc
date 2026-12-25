@@ -1032,6 +1032,7 @@ int async_scheduler::step_once() {
   drain(true);
   poll_watches();
   step_charge_ = 0;
+  last_poll_pid_ = -1;
   const process_ptr *pp = select_process();
   if (!pp)
     return 0;
@@ -1049,9 +1050,42 @@ int async_scheduler::step_once() {
       }
     }
   } reap_deferred{procs_, reap_after_step_, router_};
+  process &picked = **pp; // the table may grow during the step; the process stays until the reap
   execute_process_step(*pp);
   ++total_steps_;
+  note_poll(picked);
   return 1;
+}
+
+void async_scheduler::note_poll(const process &proc) noexcept {
+  last_poll_pid_ = proc.pid;
+  last_poll_.steps = std::max<uint64_t>(1, step_charge_);
+  last_poll_.wait = poll_wait::none;
+  switch (proc.status) {
+  case process_status::terminated:
+    last_poll_.state = poll_state::done;
+    break;
+  case process_status::killed:
+  case process_status::failed:
+    last_poll_.state = poll_state::trapped;
+    break;
+  case process_status::waiting:
+    last_poll_.state = poll_state::waiting;
+    last_poll_.wait = proc.lock_waiting     ? poll_wait::lock
+                      : proc.recv_path      ? poll_wait::message
+                      : proc.wake_time      ? poll_wait::timer
+                      : proc.awaiting_frame ? poll_wait::frame
+                                            : poll_wait::other;
+    break;
+  case process_status::paused: // paused by a handler or a control during its step
+    last_poll_.state = poll_state::waiting;
+    last_poll_.wait = poll_wait::other;
+    break;
+  case process_status::ready:
+  case process_status::running:
+    last_poll_.state = poll_state::sliced;
+    break;
+  }
 }
 
 bool async_scheduler::continue_run(process &proc, uint64_t max_run, clock::time_point start,
@@ -1163,6 +1197,7 @@ int async_scheduler::step_run(uint64_t budget) {
   drain(true);
   poll_watches();
   step_charge_ = 0;
+  last_poll_pid_ = -1;
   const process_ptr *pp = select_process();
   if (!pp)
     return 0;
@@ -1194,7 +1229,9 @@ int async_scheduler::step_run(uint64_t budget) {
     }
   } counted{*this};
   const uint32_t first = cycle_check_ + 1; // the count execute_process_step checks at
+  process &picked = **pp; // the table may grow during the run; the process stays until the reap
   execute_process_step(*pp, max_run);
+  note_poll(picked);
   // The run's later steps: when the count passed a multiple of 64 after its first step, the check
   // the step there would have made is made now, between picks. (A run of 64 or more always passes
   // one, so a process that runs on is checked every run, never skipped.)

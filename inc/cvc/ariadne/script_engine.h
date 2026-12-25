@@ -41,6 +41,11 @@
 //     so it is exactly what a DSL program there could call, with the same chroot, link: holes and
 //     locks, and a call that waits parks the process as it would park a program.
 //
+//     A slice ends the way every slice-at-a-time runner's does (cvc/state/state_exec/activation.h,
+//     W-1): ScriptActivation::poll() is step() and then the slice's outcome(), a poll_result. The
+//     guests' Call::poll reports the same poll_state, and a pick on the async scheduler its
+//     process's (async_scheduler::last_poll).
+//
 // Everything here runs on the thread that drains the runtime, except has_module(), which any
 // thread may ask.
 #ifndef CVC_ARIADNE_SCRIPT_ENGINE_H
@@ -49,6 +54,7 @@
 #include <cstdint>
 #include <cvc/ariadne/ariadne.h> // ProgramLane
 #include <cvc/ariadne/value.h>
+#include <cvc/state/state_exec/activation.h> // poll_result
 #include <cvc/state/state_exec/async_call.h> // async_marshal
 #include <cvc/state/state_exec/types.h>      // value_t, native_fn
 #include <functional>
@@ -167,6 +173,28 @@ public:
   void await(cvc::state_exec::value_t future);
   void call(std::string function, std::vector<cvc::state_exec::value_t> args);
 
+  // How the slice ended, as every slice-at-a-time runner says it (activation.h): finish is done,
+  // yield_frame waiting on a frame, await waiting on a future, call waiting on a call, and none of
+  // them sliced. Its steps are what the slice charged. A step() that throws is trapped: its runner
+  // sees the throw, not this.
+  cvc::state_exec::poll_result outcome() const {
+    using cvc::state_exec::poll_state;
+    using cvc::state_exec::poll_wait;
+    switch (next_) {
+    case Next::finish:
+      return {poll_state::done, poll_wait::none, charged_};
+    case Next::yield:
+      return {poll_state::waiting, poll_wait::frame, charged_};
+    case Next::await:
+      return {poll_state::waiting, poll_wait::future, charged_};
+    case Next::call:
+      return {poll_state::waiting, poll_wait::call, charged_};
+    case Next::more:
+      break;
+    }
+    return {poll_state::sliced, poll_wait::none, charged_};
+  }
+
   // A fast path beside call(), for a function that answers at once: the lane's state readers and
   // writers (state-get, state-set, state-cas ...). It calls `function` now, inside this slice,
   // which goes on. The function is the one call() would reach: the same environment, so the same
@@ -222,6 +250,13 @@ public:
   // anything else as state_exec maps a C++ exception. Nothing catches it there, so the activation
   // fails with it.
   virtual void step(ScriptSlice &slice) = 0;
+  // One slice, and how it ended: step(slice), then slice.outcome(). What step() throws goes on up,
+  // as from step(): that slice is trapped. The runners here (the lane's loop, a sliced call, a
+  // pure export) step activations through this.
+  cvc::state_exec::poll_result poll(ScriptSlice &slice) {
+    step(slice);
+    return slice.outcome();
+  }
   // Its process ended before it finished: killed (a cap, stop(), the document going) or failed.
   // No step() follows.
   virtual void cancel() {}

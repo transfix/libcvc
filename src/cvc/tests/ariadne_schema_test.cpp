@@ -453,9 +453,24 @@ const Mistake kMistakes[] = {
     {"a generator's params without the one it needs",
      "data:\n  head:\n    generate: mesh\n    params:\n      triangles: 100\n", "/data/head/params",
      "missing key 'mesh'", 0, 0},
+    // the world: block (world_rules.h): the room's policy and each controller's own
+    {"a misspelt key in a controller's own policy",
+     "world:\n  controllers:\n    walker@2:\n      policy: {max_sped: 3}\n",
+     "/world/controllers/walker@2/policy", "unknown key 'max_sped'", 4, 16},
+    {"an energy key that is not a number",
+     "world:\n  avatars:\n    policy:\n      energy: {reserve_max: lots}\n",
+     "/world/avatars/policy/energy/reserve_max", "'lots' is the wrong type here", 0, 0},
+    {"a controller's empty: not in the list",
+     "world:\n  controllers:\n    humanoid@1:\n      policy: {energy: {empty: sleep}}\n",
+     "/world/controllers/humanoid@1/policy/energy/empty", "'sleep' is not one of the values", 0, 0},
 };
 
 const char *const kValid[] = {
+    // a world: block with a controller's own policy, ~ giving a key back to the room
+    "world:\n  avatars:\n    archetypes:\n      g1: {body: {mass: 35}, controllers: [humanoid@1]}\n"
+    "    policy: {max_speed: 4, energy: {run_cost: 0.4, empty: rest}}\n  controllers:\n"
+    "    humanoid@1:\n      kernel: humanoid\n      params: {max_vx: 1.0}\n      policy: "
+    "{max_speed: ~, energy: {reserve_max: 500000, power_rest: 0, empty: stop}}\n",
     // x- keys are anyone's, anywhere
     "windows:\n  - window: W\n    x-layout-note: hi\n    children:\n      - slider_int: N\n        "
     "bind: n\n        x-note: hi\nx-tooling: {a: 1}\n",
@@ -563,15 +578,15 @@ TEST(AriSchema, ABadYamlIsAnError) {
 TEST(AriSchema, ARegisteredOrDeclaredBlockIsAllowed) {
   SKIP_WITHOUT_VALIDATOR();
   cvc::app app;
-  const std::string doc = "theme: {name: midnight}\nwindows: []\n";
+  const std::string doc = "mood: {name: midnight}\nwindows: []\n";
   EXPECT_FALSE(validate_string(app, doc).ok()) << "an unknown block";
-  register_ari_block(app, "theme", [](const Value &, LoadResult &) {});
+  register_ari_block(app, "mood", [](const Value &, LoadResult &) {});
   const ValidationResult registered = validate_string(app, doc);
   EXPECT_TRUE(registered.ok()) << all_issues(registered.issues);
   cvc::app other; // registered on `app` only
   EXPECT_FALSE(validate_string(other, doc).ok());
   const ValidationResult declared =
-      validate_string(other, "customs:\n  - block: theme\ntheme: {name: midnight}\n");
+      validate_string(other, "customs:\n  - block: mood\nmood: {name: midnight}\n");
   EXPECT_TRUE(declared.ok()) << all_issues(declared.issues);
 }
 

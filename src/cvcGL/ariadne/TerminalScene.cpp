@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>            // std::getenv: CVC_ARIGL_LOD
 #include <cvc/ariadne/bind.h> // sync_scene_visibility
 #include <cvc/core/app.h>
 #include <cvc/gl/CameraController.h>
+#include <cvc/gl/LodPyramidCache.h> // a document's lod: true meshes' ladders
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/SceneRenderer.h>
 #include <cvc/gl/ariadne/TerminalScene.h>
@@ -22,6 +24,8 @@ namespace ari = cvc::ariadne;
 struct TerminalScene::Impl {
   ari::FtxuiBackend &backend;
   int supersample;
+  // The ladders of the scene's `lod: true` meshes, before the scene so it outlives their builds.
+  std::unique_ptr<LodPyramidCache> lod;
   SceneGraph scene;
   SceneRenderer view;
   CameraController camera;
@@ -64,6 +68,15 @@ void TerminalScene::realize(const ari::Scene &scene, const std::string &prefix,
                      "document's prefix to the TerminalScene constructor");
   RealizeOptions options;
   options.count = [m = m_.get()](const std::string &expr) { return m->count ? m->count(expr) : 0; };
+  // ARIADNE.md 5.4, Level of detail: `lod: true` meshes are ladders, their rungs picked in tick()
+  // from the terminal's camera at its few pixels, as arigl's window does (CVC_ARIGL_LOD=0: whole).
+  if (const char *e = std::getenv("CVC_ARIGL_LOD"); !e || std::string(e) != "0") {
+    if (!m_->lod)
+      m_->lod = std::make_unique<LodPyramidCache>();
+    options.lod = m_->lod.get();
+    options.lod_auto = false;
+    options.lod_select = true;
+  }
   m_->realized = realize_scene(m_->scene, scene, prefix, warns, options);
   m_->have_scene = true;
   const cvc::bounding_box bb = m_->scene.computeGraphicsBounds();

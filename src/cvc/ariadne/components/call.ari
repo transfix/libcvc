@@ -6,11 +6,11 @@
 # Import the file for its units and functions:
 #   call_incoming   who is calling, a guest badge, the group's name, a warning the app sets, Accept
 #                   with audio, Accept with video (when the call is a video call), Decline
-#       args: id (incoming), title (Incoming call)
+#       args: id (incoming), title (Incoming call): its title, unless ID.title holds one
 #   call_window     a tile for each member, 1 to 8 (their camera, or their name, green and marked
 #                   "talking" while they talk),
 #                   Mute, Camera, Hang up, and the call's safety code on demand
-#       args: id (call), title (Call)
+#       args: id (call), title (Call): its title, unless ID.title holds one
 #   call_tile       one member's tile, not a window: call_window includes it once per member
 #       args: id (call), i (0), w (320), h (240): the state's id, the tile's index (a repeat's
 #       {i}, passed on), and the camera's box
@@ -30,6 +30,8 @@
 #   ID.group, ID.warn                       dialog; who calls; "1" for a guest; "1" for a video call;
 #                                           the group's name ("" for a call with one person); a
 #                                           warning to show before accepting ("" none)
+#   ID.title                                the window's title, written by the app ("Call with
+#                                           Ada"), shown while it is not empty (else the title arg)
 #   ID.ring                                 "0": the app mutes the ring
 #   ID.choice                               audio, video or decline: what the dialog chose (it closes)
 #   ID.line, ID.ringing, ID.shown           the dialog's line; "1" while it rings; "1" while it is
@@ -71,6 +73,7 @@ units:
     args: { id: incoming, title: Incoming call }
     window: "{title}"
     id: "{id}_window"
+    bind: "{id}.title"
     visible_when: (= (state-get "{id}.open") "1")
     pos: [240, 160]
     size: [420, 230]
@@ -136,6 +139,7 @@ units:
     args: { id: call, title: Call }
     window: "{title}"
     id: "{id}_window"
+    bind: "{id}.title"
     pos: [40, 40]
     size: [900, 620]
     closable: false

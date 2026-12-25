@@ -278,7 +278,7 @@ sum
 (defun distribute-pipeline (files) (for f files (begin (state-set (str "jobs." f ".status") "pending") (state-set (str "jobs." f ".input") f) (msg-send "work-queue" f))))
 (defun worker () (while #t (set job (msg-recv "work-queue")) (state-set (str "jobs." job ".status") "running") (process-brain (state-get (str "jobs." job ".input")) "/output") (state-set (str "jobs." job ".status") "done")))
 @@@ script docs/roadmap/STATE_BINARY_STREAMING.md:220
-(define s (stream-open |{:kind| "video_raw" :codec "rgba8" :w 1920 :h 1080 |}|))
+(define s (stream-open (:kind "video_raw" :codec "rgba8" :w 1920 :h 1080)))
 (stream-info s)
 (gl-bind-stream node s)
 (msg-recv "stream.evt")

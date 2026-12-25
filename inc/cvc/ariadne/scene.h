@@ -437,6 +437,18 @@ struct SceneNode {
   // as the count changes (cvcGL's tick_scene). Empty: a plain node.
   std::string repeat;
 
+  // lod: { rungs: [ { error_m, nodes: [...] }, ... ], bounds: [...] } (§5.4, Level of detail): a
+  // ladder whose rungs are groups of nodes, finest first -- a quadtree of tiles, each rung's nodes
+  // the finer tiles. Rung k's world error is lod_errors[k], in this node's units; a rung with no
+  // nodes draws nothing. Each rung's nodes are in `children`, their lod_rung set to their rung, so
+  // whatever walks a node's children walks them too; a realizer draws only the chosen rung's, and
+  // makes a rung's nodes when it is first chosen. Empty: none. (`lod: true` / `false`, a mesh's own
+  // ladder, stays a scalar in props.)
+  std::vector<double> lod_errors;
+  bool lod_has_bounds = false;
+  double lod_bounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // min x, y, z, max x, y, z; its frame
+  int lod_rung = -1; // a node that is its parent's rung k's: k; -1 an ordinary child
+
   // Every node key the built-in parser did NOT consume, as a neutral map — the
   // config bag a CUSTOM node type (registered via cvc::gl::ariadne::
   // register_scene_node_type) reads. Empty for the built-in types.
@@ -674,6 +686,8 @@ struct Scene {
   std::string vehicle_poses;   // and of their poses (world: vehicles: poses:)
   // And the ones it starts with (world: vehicles: start:).
   std::vector<vehicle_start> vehicle_starts;
+  // And the people it starts with (world: avatars: start:), whom the world runs (WorldPeople).
+  std::vector<person_start> person_starts;
   bool has_shadows = false;
   bool shadows_enabled = false;
   bool has_shadow_resolution = false; // shadows: { resolution: <px> } — bigger = crisper map

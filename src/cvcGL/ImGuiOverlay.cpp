@@ -270,6 +270,7 @@ EM_JS(int, cvcgl_ime_take, (const char *sel, int *out, int cap), {
 #endif
 #include "UiFonts.h" // where the fallback fonts are
 
+#include <cctype> // tolower: a UI font's file name
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -418,21 +419,12 @@ void merge_font(ImGuiIO &io, const std::string &path, bool colour) {
     std::fprintf(stderr, "cvcGL: could not load fallback font '%s'\n", path.c_str());
 }
 
-// The UI font, then (setUiFontFallbacks) the fonts it falls back on, merged under it:
+// The fonts a UI font falls back on (setUiFontFallbacks), merged under the font added last:
 //   - DejaVu Sans Mono's arrows, symbols and box drawing (↩ ⇄ ♥ …), which most UI fonts lack;
 //   - emoji in colour: the bundled Twemoji, else the system's colour emoji font. Only where ImGui
 //     draws with FreeType (CVC_IMGUI_FREETYPE): stb_truetype draws no colour glyph, and an emoji
 //     font's are colour glyphs.
-// ImGui then rasterises everything with FreeType: a font source can't take another loader than
-// the atlas's (imgui 1.92), and FreeType is the one that draws colour.
-void load_ui_font(ImGuiIO &io, const ui_font &font) {
-#ifdef CVC_IMGUI_FREETYPE
-  if (font.fallbacks)
-    io.Fonts->SetFontLoader(ImGuiFreeType::GetFontLoader());
-#endif
-  const std::string main = load_main_font(io, font);
-  if (!font.fallbacks)
-    return;
+void merge_fallbacks(ImGuiIO &io, const std::string &main) {
   const std::string symbols = detail::bundled_ui_font("DejaVuSansMono.ttf");
   if (!symbols.empty() && symbols != main)
     merge_font(io, symbols, false);
@@ -443,6 +435,80 @@ void load_ui_font(ImGuiIO &io, const ui_font &font) {
   if (!emoji.empty())
     merge_font(io, emoji, true);
 #endif
+}
+
+// §5.20 the names the UI font's faces are loaded under, by text_style bits (bold 1, italic 2):
+// ImGuiOverlay::uiFontFace finds them among the context's fonts by these.
+const char *const kFaceNames[4] = {"", "cvc-ui-face-bold", "cvc-ui-face-italic",
+                                   "cvc-ui-face-bold-italic"};
+
+// The files that may hold `main`'s face for `style` (bold 1, italic 2, both 3), in the order to
+// try: beside it, by the names its family's files usually have.
+std::vector<std::string> face_candidates(const std::string &main, unsigned style) {
+  std::vector<std::string> out;
+  const std::size_t slash = main.find_last_of("/\\");
+  const std::string dir = slash == std::string::npos ? std::string() : main.substr(0, slash + 1);
+  const std::string file = main.substr(dir.size());
+  const std::size_t dot = file.find_last_of('.');
+  if (dot == std::string::npos || dot == 0)
+    return out;
+  const std::string stem = file.substr(0, dot), ext = file.substr(dot);
+  std::string lower = stem;
+  for (char &c : lower)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  // Windows' own: arial.ttf, arialbd.ttf, ariali.ttf, arialbi.ttf; segoeui's b, i and z.
+  static const struct {
+    const char *regular, *faces[3];
+  } kWindows[] = {{"arial", {"arialbd", "ariali", "arialbi"}},
+                  {"segoeui", {"segoeuib", "segoeuii", "segoeuiz"}}};
+  for (const auto &w : kWindows)
+    if (lower == w.regular)
+      out.push_back(dir + w.faces[style - 1] + ext);
+  // Family-Regular.ttf or Family.ttf: Family-Bold, -Italic or -Oblique, -BoldItalic or
+  // -BoldOblique (Liberation and Noto say Italic, DejaVu says Oblique).
+  const std::string suffix = "-Regular";
+  std::string family = stem;
+  if (family.size() > suffix.size() &&
+      family.compare(family.size() - suffix.size(), suffix.size(), suffix) == 0)
+    family.resize(family.size() - suffix.size());
+  static const char *const kSuffixes[3][2] = {
+      {"-Bold", nullptr}, {"-Italic", "-Oblique"}, {"-BoldItalic", "-BoldOblique"}};
+  for (const char *s : kSuffixes[style - 1])
+    if (s)
+      out.push_back(dir + family + s + ext);
+  return out;
+}
+
+// The UI font, then (setUiFontFallbacks) the fonts it falls back on, merged under it; then each
+// of its faces found beside it (face_candidates), with the same fallbacks under each.
+// ImGui then rasterises everything with FreeType: a font source can't take another loader than
+// the atlas's (imgui 1.92), and FreeType is the one that draws colour.
+void load_ui_font(ImGuiIO &io, const ui_font &font) {
+#ifdef CVC_IMGUI_FREETYPE
+  if (font.fallbacks)
+    io.Fonts->SetFontLoader(ImGuiFreeType::GetFontLoader());
+#endif
+  const std::string main = load_main_font(io, font);
+  if (font.fallbacks)
+    merge_fallbacks(io, main);
+  if (main.empty())
+    return;
+  for (unsigned style = 1; style <= 3; ++style) {
+    for (const std::string &path : face_candidates(main, style)) {
+      if (!file_readable(path.c_str()))
+        continue;
+      ImFontConfig cfg;
+      std::snprintf(cfg.Name, sizeof cfg.Name, "%s", kFaceNames[style]);
+      if (!io.Fonts->AddFontFromFileTTF(path.c_str(), 0.0f, &cfg)) {
+        std::fprintf(stderr, "cvcGL: could not load UI font face '%s'\n", path.c_str());
+        continue;
+      }
+      std::fprintf(stderr, "cvcGL: UI font face %s\n", path.c_str());
+      if (font.fallbacks)
+        merge_fallbacks(io, main);
+      break;
+    }
+  }
 }
 
 // Every pointer/wheel event we route through ImGui before VTK's style sees it.
@@ -1337,6 +1403,15 @@ void ImGuiOverlay::setUiFontFallbacks(cvc::app &app, bool on) {
 
 void ImGuiOverlay::loadUiFonts(cvc::app &app, ImGuiIO &io) { load_ui_font(io, ui_font_of(app)); }
 
+ImFont *ImGuiOverlay::uiFontFace(ImGuiIO &io, unsigned style) {
+  if (style == 0 || style > 3 || !io.Fonts)
+    return nullptr;
+  for (ImFont *f : io.Fonts->Fonts)
+    if (f && std::strcmp(f->GetDebugName(), kFaceNames[style]) == 0)
+      return f;
+  return nullptr;
+}
+
 void ImGuiOverlay::setUiFontMemory(cvc::app &app, const void *ttf, int len, bool compressed) {
   ui_font_settings &s = app.slot<ui_font_settings>();
   std::lock_guard<std::mutex> lock(s.m);
@@ -1361,6 +1436,7 @@ void ImGuiOverlay::setUiFontPath(cvc::app &, const std::string &) {}
 void ImGuiOverlay::setUiFontFallbacks(cvc::app &, bool) {}
 void ImGuiOverlay::loadUiFonts(cvc::app &, ImGuiIO &) {}
 void ImGuiOverlay::setUiFontMemory(cvc::app &, const void *, int, bool) {}
+ImFont *ImGuiOverlay::uiFontFace(ImGuiIO &, unsigned) { return nullptr; }
 void ImGuiOverlay::setDrawCallback(std::function<void()>) {}
 void ImGuiOverlay::setSceneDrawCallback(std::function<void()>) {}
 ImGuiContext *ImGuiOverlay::imguiContext() const { return nullptr; }

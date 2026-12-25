@@ -394,6 +394,35 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--peer-expect=conference_media_arigl Bob: ok, camera and mic from Alice")
       list(APPEND _stream_tests arisrv_conference_media_arigl_${_scheme})
     endforeach()
+    # The hand-over (ARIADNE_WORLDS.md section 18.11): arigl walks the user in its local holon,
+    # its document opens a world link to arisrv running the same document (relay-open ...
+    # world: #t), and the relay has the user where they stood; the document's own world pauses
+    # meanwhile, and relay-close puts the user back in the local holon where the relay had them
+    # (src/arisrv/tests/world_handover.ari, the relay's document and the client's). relay_pair
+    # joins the client to the relay with --relay too: the world link opens beside that link.
+    foreach(_scheme IN LISTS _stream_schemes)
+      add_test(NAME arisrv_world_handover_arigl_${_scheme}
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
+                       --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arigl>
+                       --client-command snapshot --scheme ${_scheme} --relay-arg=--room
+                       --relay-arg=ctest --relay-arg=--doc
+                       "--relay-arg=${_srv_tests}/world_handover.ari" --relay-arg=--state-listen
+                       --relay-arg=127.0.0.1:0 --relay-arg=--media-listen --relay-arg=127.0.0.1:0
+                       --relay-arg=--ws-listen --relay-arg=127.0.0.1:0 --client-only
+                       --client-env=SDL_AUDIODRIVER=dummy --timeout 100 --client-arg=--relay-room
+                       --client-arg=ctest
+                       "--client-expect=the user leaves the local holon for room 'ctest'"
+                       "--client-expect=the relay has the user at [^,]+, [^,]+, 0\\.[0-9] m from"
+                       "--client-expect=the room runs this document; its own world pauses"
+                       "--client-expect=back in the local holon at .+ where the relay had them"
+                       "--client-expect=world_handover: ok"
+                       --client-arg=--frames --client-arg=1600 --client-arg=--png
+                       "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/world_handover_${_scheme}.png"
+                       "--client-arg=${_srv_tests}/world_handover.ari" --client-arg=--url
+                       "--client-arg={url}")
+      set_tests_properties(arisrv_world_handover_arigl_${_scheme} PROPERTIES
+                           SKIP_REGULAR_EXPRESSION "built without yaml-cpp")
+    endforeach()
     # Media on a relay: link (ARIADNE_CALLS.md §3.2, CR2b): two arigl clients, not in conference
     # mode, each send a tone mic and a synthetic camera on their documents' relay: link with
     # link: "relay", and each sees the other's camera and voice there

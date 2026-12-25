@@ -160,6 +160,37 @@ TEST(AriadneSceneSwarm, StepsOnTheFramesThreadWithoutAWorker) {
   EXPECT_GT(moved, 0.0);
 }
 
+// A scene with a rate of its own (clock: hz, ARIADNE_WORLDS.md section 18.9): the swarm keeps its
+// clock's 1/60 s and steps its navigator every 4 of them (the whole quanta nearest the policies'
+// 0.06 s), as the world's vehicles do at 60 Hz; it used to put the clock back on 1/120 s.
+TEST(AriadneSceneSwarm, StepsAtItsScenesRate) {
+  cvc::app app;
+  app.world_clock().configure(cvc::sim_clock_config(1.0, cvc::sim_quantum(60.0)));
+  ari::swarm_spec spec = small_spec();
+  spec.worker = false;
+  ari::SceneSwarm s(app, "doc.swarm", spec);
+  EXPECT_DOUBLE_EQ(app.world_clock().fixed_dt(), 1.0 / 60.0) << "the scene's rate is kept";
+  s.set_city(ari::synthetic_swarm_city(48));
+  ASSERT_TRUE(run_until(app, s, 0, [&] { return s.running(); }));
+  const ari::SceneSwarm::frame start = s.now();
+  app.world_clock().advance_ticks(40); // 40 quanta at 60 Hz: 10 navigator steps of 4
+  s.update(/*wait=*/true);
+  const ari::SceneSwarm::frame &f = s.now();
+  EXPECT_EQ(f.tick, start.tick + 10) << "one step per 4 of the scene's quanta";
+  double moved = 0.0;
+  for (int i = 0; i < f.n; ++i)
+    moved += std::hypot(f.pos[2 * i] - start.pos[2 * i], f.pos[2 * i + 1] - start.pos[2 * i + 1]);
+  EXPECT_GT(moved, 0.0);
+}
+
+// A clock not on a world's rate (no whole number of ticks a second) goes on the suite's 1/120 s.
+TEST(AriadneSceneSwarm, AnOddClockGoesOnTheSuitesQuantum) {
+  cvc::app app;
+  app.world_clock().configure(cvc::sim_clock_config(1.0, 1.0 / 97.5));
+  ari::SceneSwarm s(app, "doc.swarm", small_spec());
+  EXPECT_DOUBLE_EQ(app.world_clock().fixed_dt(), cvc::kSimQuantum);
+}
+
 // In a mounted scene (docs/roadmap/ARIADNE_SHELL.md 4.4, SH3) the navigator steps on that scene's
 // clock, the one at or above its keys (cvc/core/scene_clocks.h), not the app's: a held or slower
 // application holds or slows its swarm too.

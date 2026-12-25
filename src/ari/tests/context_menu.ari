@@ -1,5 +1,6 @@
-# context_menu.ari — a right-click menu (ARIADNE.md §5.30) on a real terminal, for
-# context_menu_test.sh.
+# context_menu.ari — a right-click menu (ARIADNE.md §5.30), for context_menu_test.sh on a real
+# terminal (tmux, with the ftxui and tvision backends) and for its own tests: below, which
+# `ari test` plays with no terminal (§13, scripted input).
 #
 # Tab puts the focus on the checkbox in the card; Shift+F10 opens the card's menu under it. Enter
 # runs its first item, which writes what the menu's event says (what it was opened over, that
@@ -32,3 +33,31 @@ windows:
         children:
           - checkbox: Pinned
             bind: ui.pinned
+
+tests:
+  # context_menu_test.sh's steps: Shift+F10 opens the menu, Enter runs its first item; again,
+  # Down and Enter run the second; again, Esc closes it with nothing run.
+  by_keys:
+    - wait: {text: "log: nothing yet"}
+    - wait: {gone: Open card}
+    - key: [Tab, Shift+F10]
+    - wait: {text: Close card}
+    - key: Return
+    - wait: {text: opened group card key}
+    - wait: {gone: Open card}
+    - key: Shift+F10
+    - wait: {text: Open card}
+    - key: [Down, Return]
+    - wait: {text: closed card}
+    - key: Shift+F10
+    - wait: {text: Open card}
+    - key: Escape
+    - wait: {gone: Open card}
+    - run: (assert (= (state-get "ui.log") "closed card") "Esc ran an item")
+
+  # A right-click on the card opens it under the pointer; a click runs an item.
+  by_pointer:
+    - click: {id: card, button: right}
+    - click: {text: Open card}
+    - wait: (= (state-get "ui.log") "opened group card pointer")
+    - wait: {gone: Close card}

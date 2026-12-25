@@ -6,7 +6,8 @@
 //     1GRL as impostor spheres and sticks, then as a cartoon, then as tessellated spheres;
 //   - per-chain visibility, a new molecule at the key, a parameter that does not parse; 120 chains
 //     with names longer than one character (data/mmcif/long_chains.cif), each its own row, and
-//     hiding one row hides that chain alone;
+//     hiding one row hides that chain alone; a row written on another thread, or whose key is
+//     taken out, is seen at the next tick; 2,000 chains tick idle without a build;
 //   - picking: a world ray meets the atom it should, through the node's transform, with its fields;
 //   - two apps in one process, each with its own node and molecule (T6);
 //   - drawn: impostor spheres depth-test as spheres (where two overlap, the nearer surface shows),
@@ -348,6 +349,48 @@ int main() {
     check(lab.get("chains.95.visible") == "0" && lab.get("chains.9.visible") == "1" &&
               lab.get("info.drawn") == "354",
           "its rows keep their visibility", lab.get("info.drawn"));
+    // A row written on another thread is seen at the next tick.
+    std::thread([&app, path = lab.base + ".chains.7.visible"] {
+      cvc::state::instance(app)(path).value("0");
+    }).join();
+    check(lab.settle(), "a row hidden from another thread rebuilds");
+    check(lab.get("info.drawn") == "351", "and C7's atoms go too", lab.get("info.drawn"));
+    // A row's key taken out: its chain is drawn again.
+    cvc::state::instance(app)(lab.base + ".chains.95").removeChild("visible");
+    check(lab.settle(), "a row whose key is taken out rebuilds");
+    check(lab.get("info.drawn") == "354", "and C95 is drawn again", lab.get("info.drawn"));
+  }
+
+  // ── 2,000 chains, idle ──────────────────────────────────────────────────────────────────────
+  std::printf("== 2,000 chains: idle ticks ==\n");
+  {
+    cvc::mol::molecule many;
+    for (int i = 0; i < 2000; ++i)
+      many.atoms.push_back(
+          atom_at("C", 3.0 * (i % 50), 3.0 * (i / 50), 0.0, 1.7, "K" + std::to_string(i)));
+    cvc::state::instance(app)("mol.many")
+        .data(boost::any(std::make_shared<const cvc::mol::molecule>(std::move(many))));
+    Lab lab(app, "m5", "{ source: { state: /mol.many }, style: spacefill }");
+    check(lab.settle(), "the 2,000 chains build");
+    check(lab.get("chains") == "2000", "a row a chain", lab.get("chains"));
+    for (int i = 0; i < 2000; i += 2)
+      lab.set("chains." + std::to_string(i) + ".visible", "0");
+    check(lab.settle(), "hiding every other row rebuilds");
+    check(lab.get("info.drawn") == "1000", "half the chains drawn", lab.get("info.drawn"));
+    // Nothing changed: a tick starts no build (the time a tick takes is printed, not checked).
+    const auto t0 = std::chrono::steady_clock::now();
+    bool idle = true;
+    for (int i = 0; i < 500; ++i) {
+      lab.tick();
+      idle = idle && !lab.settling();
+    }
+    const double us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+        500.0;
+    check(idle, "500 idle ticks start no build", std::to_string(us) + " us a tick");
+    lab.set("chains.1.visible", "0");
+    check(lab.settle(), "one more row hidden rebuilds");
+    check(lab.get("info.drawn") == "999", "and its atom goes", lab.get("info.drawn"));
   }
 
   // ── two apps ────────────────────────────────────────────────────────────────────────────────

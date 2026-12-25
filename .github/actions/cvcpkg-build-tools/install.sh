@@ -135,7 +135,10 @@ if [ "$RUNNER_OS" != Windows ]; then
         fi
       done
     else
-      loaded=$(ldd "$f" | awk '$2 == "=>" { print $3 }')
+      # ldd exits 1 on a static executable (ccache's musl build), which
+      # loads no shared library, so there is nothing to check.
+      if ! loaded=$(ldd "$f" 2>/dev/null); then continue; fi
+      loaded=$(awk '$2 == "=>" { print $3 }' <<<"$loaded")
       for lib in "$tree"/lib/*; do
         [ -e "$lib" ] || continue
         name=$(basename "$lib")

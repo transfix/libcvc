@@ -43,6 +43,13 @@ streaming layer (`cvc::lod::pyramid_builder` / `lod_index` / the `CvcLod`
 service, volrover3 §22.1) slots in on top without renaming anything a demo
 already uses.
 
+An Ariadne document reaches it with `lod: true` on a geometry node
+([ARIADNE.md](ARIADNE.md) §5.4, *Level of detail*): `realize_scene` makes the
+node a `LodGraphicsNode` whose every rung wears the node's material, texture,
+shader and clip, and `tick_scene` selects the rungs from each view's camera
+(`RealizeOptions::lod_select`) at `preset_view(balanced)`, or `aggressive` in a
+browser.
+
 ```cpp
 #include <cvc/lod/select.h>
 using namespace cvc::lod;

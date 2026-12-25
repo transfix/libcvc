@@ -2,7 +2,8 @@
 # for call_tmux_test.sh: ari has no audio output, so the window is the no-audio member's. It shows
 # who is in the call, who talks and the safety code, says it can't play the call, and hangs up.
 # The relay is played by functions over fake state: a call of three, two verified (one a guest,
-# talking) and one not, end-to-end encrypted, with its safety code.
+# talking) and one not, end-to-end encrypted, with its safety code. The window's title is the one
+# the document writes at call.title before it joins.
 #
 #   ari run --component-path src/cvc/ariadne src/ari/tests/call_terminal.ari
 
@@ -45,6 +46,8 @@ functions: |
 windows:
   - include: call_window
     args: { id: call, title: Call }
+
+init: (state-set "call.title" "Call with Bob and Cy")
 
 on_tick: |
   (if (state-exists "call.state") #f

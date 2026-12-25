@@ -23,8 +23,8 @@
 // `phase` is a tick of the room's clock at which the waves stepped (they step every period_steps
 // after it), `moved_at` the wave tick the window last moved at, and `sources` the bodies making
 // waves now, in the relay's body-id order, each with the pid it rides the pose stream under
-// (entity_pid for a vehicle or boat, a participant's pid for its avatar; empty for a body no
-// client is sent: a scene's boat node, a crate).
+// (entity_pid for a vehicle or boat, a participant's pid for its avatar, world_person_pid for one
+// of the world's people; empty for a body no client is sent: a scene's boat node, a crate).
 
 #ifndef __CVC_ARIADNE_CONFERENCE_ROOM_WAKES_H__
 #define __CVC_ARIADNE_CONFERENCE_ROOM_WAKES_H__

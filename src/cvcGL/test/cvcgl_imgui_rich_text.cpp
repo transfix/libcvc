@@ -2,7 +2,10 @@
 // width it has (size: bounding it), and each link in it is an item of its own, clicked through
 // ImGui's own mouse input. A tap on a link runs on_link with its href, not the card around it; a
 // tap on the paragraph's plain text is the card's; a press that drags (a finger scrolling a feed)
-// is nobody's; keyboard navigation reaches a link and Enter activates it.
+// is nobody's; keyboard navigation reaches a link and Enter activates it. A character the font has
+// no glyph for is a box, and the document is warned of one once; one with no width of its own that
+// the font lacks (a ZWJ) takes no room.
+#include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/widget.h>
@@ -31,12 +34,14 @@ void chk(bool ok, const std::string &what) {
 struct RecordingBackend : cvc::gl::ImGuiBackend {
   ImVec2 min, max;
   int hovered = -1;
+  std::uint32_t missing = 0; // the last frame's
   ari::RichTextEvent rich_text(const std::vector<ari::TextRun> &runs,
                                const ari::RichTextOptions &o) override {
     const ari::RichTextEvent ev = ImGuiBackend::rich_text(runs, o);
     min = ImGui::GetItemRectMin();
     max = ImGui::GetItemRectMax();
     hovered = ev.hovered;
+    missing = ev.missing_glyph;
     return ev;
   }
 };
@@ -47,6 +52,7 @@ struct Session {
   ari::Runtime rt{app, "ui"};
   RecordingBackend be;
   explicit Session(ari::Widget root) {
+    ImGui::SetCurrentContext(ctx); // CreateContext keeps another session's current
     cvc::gl::ImGuiBackend::setImGuiContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = ImVec2(1000.0f, 700.0f);
@@ -150,6 +156,42 @@ int main() {
   s.press(ImGuiKey_Tab); // keyboard navigation: the link is the first stop
   s.press(ImGuiKey_Enter);
   chk(s.val("opened") == "/post/7", "Tab then Enter activates the link (" + s.val("opened") + ")");
+
+  // ImGui's own font (this context's) has no CJK: U+65E5 is a box, of the width ImGui's fallback
+  // glyph has, and the document is warned once, not each frame nor for the next such character.
+  const auto one = [](const std::string &t) {
+    ari::Widget w = ari::text("");
+    w.has_runs = true;
+    w.runs = {ari::TextRunSpec{t}};
+    return w;
+  };
+  {
+    Session cjk(ari::window("Words", {one("a \xE6\x97\xA5 b"), one("c \xE6\x9C\xAC d")}));
+    chk(cjk.be.missing == 0x672C, "the last paragraph's missing character is U+672C");
+    int warned = 0;
+    for (const std::string &w : cjk.rt.take_reactive_warnings())
+      if (w.find("no glyph for") != std::string::npos) {
+        ++warned;
+        chk(w.find("U+65E5") != std::string::npos, "the warning names U+65E5: " + w);
+      }
+    chk(warned == 1, "one warning for the document (" + std::to_string(warned) + ")");
+    cjk.frame(ImVec2(990.0f, 690.0f), false);
+    chk(cjk.rt.take_reactive_warnings().empty(), "and none the next frame");
+  }
+  // A ZWJ the font lacks takes no room: "a<ZWJ>b" is as wide as "ab".
+  float zwj_w = 0.0f, ab_w = 0.0f;
+  {
+    const std::string zwj = "\xE2\x80\x8D"; // U+200D
+    Session z(ari::window("Z", {one("a" + zwj + "b")}));
+    zwj_w = z.be.max.x - z.be.min.x;
+    chk(z.be.missing == 0, "a ZWJ is no missing character");
+  }
+  {
+    Session z(ari::window("Z", {one("ab")}));
+    ab_w = z.be.max.x - z.be.min.x;
+  }
+  chk(zwj_w == ab_w, "a ZWJ the font lacks is no wider than nothing (" + std::to_string(zwj_w) +
+                         " vs " + std::to_string(ab_w) + ")");
 
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

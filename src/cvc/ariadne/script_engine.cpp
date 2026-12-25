@@ -259,19 +259,19 @@ struct ActivationRunner {
       for (;;) {
         se::eval_deadline_check(ctx, name.c_str());
         open(s, slice_steps, &env, all, ctx);
-        a.step(s);
-        if (s.charged_ > 0)
+        const se::poll_result r = a.poll(s);
+        if (r.steps > 0)
           if (se::detail::data_step_scope *data = ctx ? ctx->data : nullptr)
-            data->stats().add_steps(se::step_kind::data, s.charged_);
+            data->stats().add_steps(se::step_kind::data, r.steps);
         close(s);
-        switch (s.next_) {
-        case ScriptSlice::Next::finish:
+        if (r.state == se::poll_state::done)
           return std::move(s.out_);
-        case ScriptSlice::Next::await:
+        switch (r.wait) {
+        case se::poll_wait::future:
           refuse(s, "RuntimeError",
                  name + ": a pure function can't wait (the read lane runs it to its end)");
           break;
-        case ScriptSlice::Next::call:
+        case se::poll_wait::call:
           // call_now runs in the slice's context, which close() let go of: open() it again.
           s.ctx_ = ctx;
           if (!s.call_now(s.function_, s.args_))
@@ -280,8 +280,7 @@ struct ActivationRunner {
                                  "state readers and the pure functions only)");
           s.ctx_ = nullptr;
           break;
-        case ScriptSlice::Next::yield: // no frame to give back: on at once
-        case ScriptSlice::Next::more:
+        default: // sliced, or waiting on a frame there is none to give back: on at once
           break;
         }
       }
@@ -308,8 +307,9 @@ struct ActivationRunner {
           proc->state.stats.add_steps(se::step_kind::data, s.charged_);
       close(s);
     };
+    se::poll_result r;
     try {
-      activation->step(s);
+      r = activation->poll(s);
     } catch (const std::exception &e) {
       settle();
       failure = se::exception_from(e);
@@ -319,17 +319,18 @@ struct ActivationRunner {
       throw;
     }
     settle();
-    switch (s.next_) {
-    case ScriptSlice::Next::finish:
+    if (r.state == se::poll_state::done) {
       finished = true;
       result = std::move(s.out_);
       return se::value_t(std::string("done"));
-    case ScriptSlice::Next::yield:
+    }
+    switch (r.wait) {
+    case se::poll_wait::frame:
       return se::value_t(std::string("yield"));
-    case ScriptSlice::Next::await:
+    case se::poll_wait::future:
       awaited = std::move(s.out_);
       return se::value_t(std::string("await"));
-    case ScriptSlice::Next::call: {
+    case se::poll_wait::call: {
       if (may_call && !may_call(s.function_)) {
         refuse(s, "PermissionError",
                s.function_ + ": not among the functions this activation may call (its imports)");
@@ -344,7 +345,7 @@ struct ActivationRunner {
       arguments = se::make_list(std::move(s.args_));
       return se::value_t(std::string("call"));
     }
-    case ScriptSlice::Next::more:
+    default: // sliced: more to do
       break;
     }
     return se::value_t(std::string("more"));
@@ -804,25 +805,27 @@ public:
           data->stats().add_steps(se::step_kind::data, s.charged_);
       ActivationRunner::close(s);
     };
+    se::poll_result r;
     try {
-      activation_->step(s);
+      r = activation_->poll(s);
     } catch (...) {
       settle();
       throw;
     }
     settle();
-    switch (s.next_) {
-    case ScriptSlice::Next::finish:
+    if (r.state == se::poll_state::done) {
       finished_ = true;
       result_ = std::move(s.out_);
       return true;
-    case ScriptSlice::Next::yield:
+    }
+    switch (r.wait) {
+    case se::poll_wait::frame:
       ask("await", se::value_t(false), se::value_t(), false);
       return false;
-    case ScriptSlice::Next::await:
+    case se::poll_wait::future:
       ask("await", std::move(s.out_), se::value_t(), true);
       return false;
-    case ScriptSlice::Next::call: {
+    case se::poll_wait::call: {
       if (may_call_ && !may_call_(s.function_)) {
         ActivationRunner::refuse(s, "PermissionError",
                                  s.function_ +
@@ -838,7 +841,7 @@ public:
       ask("call", *fn, se::make_list(std::move(s.args_)), true);
       return false;
     }
-    case ScriptSlice::Next::more:
+    default: // sliced: more to do
       break;
     }
     return false;

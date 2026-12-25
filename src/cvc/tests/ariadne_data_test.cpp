@@ -18,6 +18,7 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/scene_geometry.h> // resolve_node_file: cvcpkg:// scene files
 #include <cvc/core/app.h>
 #include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry.h>
@@ -44,6 +45,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -1157,6 +1159,36 @@ TEST(AriadneData, AHostIsNotIdleWhileALoadRuns) {
   EXPECT_TRUE(art.idle());
 }
 
+// DataWait::yield lets a browser's page run between looks (data.h, CVC-DBG/cvcdbg#341); off a
+// browser's main thread, as here, it waits as a sleeping wait does: to its timeout while the load
+// runs, and true once it is ready.
+TEST(AriadneData, AYieldingWaitWaitsAsASleepingOneOffABrowsersMainThread) {
+  cvc::app app;
+  auto release = std::make_shared<std::atomic<bool>>(false);
+  cvc::ariadne::register_data_generator(app, "slow", [release](cvc::ariadne::DataDecode &d) {
+    while (!release->load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    d.out("answer").value(std::string("42"));
+    return std::vector<cvc::archive::file>();
+  });
+  auto store = DataStore::of(app);
+  DataSpec spec;
+  spec.name = "m";
+  spec.generate = "slow";
+  store->bind("", spec);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(store->wait("data.m", 0.1, cvc::ariadne::DataWait::yield));
+  EXPECT_GE(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), 0.1)
+      << "it waited out its timeout";
+  release->store(true);
+  ASSERT_TRUE(store->wait("data.m", 30, cvc::ariadne::DataWait::yield))
+      << cvc::state::instance(app)("data.m.error").value();
+  cvc::state *answer = cvc::state::instance(app).findThroughLinks("data.m.answer");
+  ASSERT_NE(answer, nullptr);
+  EXPECT_EQ(answer->value(), "42");
+  EXPECT_FALSE(store->wait("data.none", 30, cvc::ariadne::DataWait::yield)) << "no such dataset";
+}
+
 // A slot that says when it goes. Two of them, the first and the last by key, so one goes before
 // the data store's whatever order the app's map destroys its slots in.
 template <int N> struct teardown_canary {
@@ -1341,6 +1373,58 @@ TEST(AriadneData, ACvcpkgPackageIsFetchedCheckedCachedAndDecoded) {
   for (const char *part : {"https://registry.test/v1/packages/scene-tiny/latest?", "org=cy-pca",
                            "platform=any", "arch=noarch", "build_type=none", "link=none"})
     EXPECT_NE(registry->last_query.find(part), std::string::npos) << registry->last_query;
+  set_env("CVC_DATA_CACHE", "");
+  set_env("CVCPKG_URL", "");
+}
+
+// ARIADNE.md 5.4, Files in packages: a scene node's cvcpkg://ORG/NAME[@VER]/PATH is a file in a
+// data package, fetched (and checked, and cached) as a data: entry's package is, and written once
+// by the archive's hash for a reader to open.
+TEST(AriadneData, ASceneFileByCvcpkgUriIsAFileInItsPackage) {
+  std::string package, path;
+  EXPECT_TRUE(
+      cvc::ariadne::scene_package_ref("cvcpkg://cy-pca/tiles@1.2/share/t/r0c0.jpg", package, path));
+  EXPECT_EQ(package, "cvcpkg://cy-pca/tiles@1.2");
+  EXPECT_EQ(path, "share/t/r0c0.jpg");
+  EXPECT_FALSE(cvc::ariadne::scene_package_ref("cvcpkg://cy-pca/tiles", package, path)); // no file
+  EXPECT_FALSE(cvc::ariadne::scene_package_ref("cvcpkg://cy-pca//x", package, path));
+  EXPECT_FALSE(cvc::ariadne::scene_package_ref("file://cy-pca/tiles/x", package, path));
+
+  TempDir cache;
+  set_env("CVC_DATA_CACHE", cache.dir.string());
+  set_env("CVCPKG_URL", "https://registry.test/");
+  auto fake = std::make_unique<FakeRegistry>();
+  FakeRegistry *registry = fake.get();
+  registry->archive = ar::gzip(ar::pack_tar(
+      {{"share/tiny/tile.jpg", "JPEG BYTES"}, {"share/tiny/sub/mesh.off", "OFF\n0 0 0\n"}}));
+  registry->sha = cvc::sha256_hex(reinterpret_cast<const unsigned char *>(registry->archive.data()),
+                                  registry->archive.size());
+  {
+    cvc::app app;
+    cvc::net::set_http_client(app, std::make_unique<ToRegistry>(*registry));
+    DataStore::of(app)->set_network(nullptr);
+    const std::string uri = "cvcpkg://cy-pca/scene-tiny/share/tiny/tile.jpg";
+    cvc::ariadne::ResolvedFile f = cvc::ariadne::resolve_node_file(app, uri, "");
+    ASSERT_TRUE(f.ok) << f.error;
+    std::ifstream in(f.path, std::ios::binary);
+    const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(got, "JPEG BYTES");
+    EXPECT_NE(f.path.find(registry->sha), std::string::npos) << f.path; // by the archive's hash
+    EXPECT_TRUE(cvc::ariadne::scene_package_ready(app, uri));
+    // another file of the same package: no second download
+    cvc::ariadne::ResolvedFile g = cvc::ariadne::resolve_node_file(
+        app, "cvcpkg://cy-pca/scene-tiny/share/tiny/sub/mesh.off", "");
+    ASSERT_TRUE(g.ok) << g.error;
+    EXPECT_EQ(registry->downloads.load(), 1);
+    cvc::ariadne::ResolvedFile missing =
+        cvc::ariadne::resolve_node_file(app, "cvcpkg://cy-pca/scene-tiny/share/tiny/none.jpg", "");
+    EXPECT_FALSE(missing.ok);
+    EXPECT_NE(missing.error.find("has no share/tiny/none.jpg"), std::string::npos) << missing.error;
+    cvc::ariadne::ResolvedFile climbs =
+        cvc::ariadne::resolve_node_file(app, "cvcpkg://cy-pca/scene-tiny/../../etc/passwd", "");
+    EXPECT_FALSE(climbs.ok);
+    EXPECT_NE(climbs.error.find("climbs out"), std::string::npos) << climbs.error;
+  }
   set_env("CVC_DATA_CACHE", "");
   set_env("CVCPKG_URL", "");
 }

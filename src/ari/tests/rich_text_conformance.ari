@@ -1,0 +1,102 @@
+# Rich text conformance (docs/roadmap/ARIADNE_CANVAS.md 13.3, CV9): what every backend draws of a
+# `text:` with `runs:` (docs/ARIADNE.md §5.20), each with a golden. FTXUI: `ari snapshot`, compared
+# whole with rich_text_conformance.ftxui.txt (ari_rich_text_conformance in src/ari/CMakeLists.txt).
+# tvision: its window bodies, cell by cell with their styles, compared with
+# rich_text_conformance.tvision.txt (AriadneTvision.RichTextConformance in
+# src/cvc/tests/ariadne_ftxui_test.cpp), its links reached by Tab and taken by Enter.
+#
+# Each paragraph is labelled with what it shows:
+#   w12, w20, wide  the same sentence wrapped at 12 and 20 cells (size: in px, 8 a cell) and at
+#                   the window's width
+#   max2            max_lines: 2 and the ellipsis that ends it
+#   long            a word longer than the line, cut between characters
+#   indent          a '\n' and the spaces after it, kept as an indent
+#   styles          bold, italic and code changing inside a word
+#   links           a link from state (on_link:) and a run's own on_click:
+#   emoji           an emoji: picture (in a terminal, its :name:)
+#   unicode         by grapheme cluster: an accent on its e, CJK two cells, a family joined by
+#                   ZWJ, a flag, a heart with its emoji selector, a Devanagari conjunct
+#   cut             the same, cut at 6 cells: never inside a cluster
+#   runs            4097 runs: past the 4096th they are left out ("last" shows, "OVER" not)
+#   fits, over      256 KiB of text in all: a paragraph exactly at it ends in "end"; one a byte over
+#                   loses its last run ("gone") and warns
+meta:
+  name: rich_text_conformance
+  min_libcvc: 4.0.21
+requires: [text.runs]
+init: |
+  (begin
+    (state-set-tree "conf.links"
+      (list "by " (dict "text" "@ada" "href" "/user/ada") " and "
+            (dict "text" "#mill" "href" "/tag/mill" "tooltip" "Posts about the mill")))
+    (state-set "conf.emoji.party" "file://media/checker.png")
+    (set many (list))
+    (for i (range 0 4095) (append many ""))
+    (append many "last")
+    (append many "OVER")
+    (state-set-tree "conf.many" many)
+    (set big " ")
+    (for i (range 0 18) (set big (str-concat big big)))
+    (state-set-tree "conf.fits"
+      (list "start" (string.substring big 0 262136) "end"))
+    (state-set-tree "conf.over"
+      (list "start" (string.substring big 0 262139) "gone"))
+    (state-set "opened" "nothing"))
+windows:
+  - window: Rich text
+    size: [480, 640]
+    closable: false
+    children:
+      - text: w12
+        size: 96
+        runs: ["The quick brown fox jumps over the lazy dog."]
+      - text: w20
+        size: 160
+        runs: ["The quick brown fox jumps over the lazy dog."]
+      - text: wide
+        runs: ["The quick brown fox jumps over the lazy dog."]
+      - text: max2
+        size: 160
+        max_lines: 2
+        runs: ["one two three four five six seven eight nine ten eleven"]
+      - text: long
+        size: 96
+        runs: ["a supercalifragilistic word"]
+      - text: indent
+        runs: ["first line\n  indented two\n    indented four"]
+      - text: styles
+        runs:
+          - "un"
+          - {text: "break", style: bold}
+          - {text: "able", style: italic}
+          - " and "
+          - {text: "x+1", style: code}
+          - {text: "y", style: "bold italic"}
+      - text: links
+        runs: conf.links
+        on_link: (state-set "opened" (get-attr event "href"))
+      - text: run
+        runs:
+          - "a run's own "
+          - {text: "Retry", on_click: (state-set "opened" "retry"), tooltip: "Try it again"}
+      - text: emoji
+        emoji: conf.emoji
+        runs: ["a :party: here"]
+      - text: unicode
+        runs:
+          - "cafe\u0301 \u65E5\u672C "
+          - "\U0001F468\u200D\U0001F469\u200D\U0001F467 \U0001F1FA\U0001F1F8 "
+          - "\u2764\uFE0F \u0915\u094D\u0937\u093F"
+      - text: cut
+        size: 80
+        runs:
+          - "\u65E5\u672C\u8A9E\U0001F468\u200D\U0001F469\u200D\U0001F467e\u0301e\u0301e\u0301"
+      - text: runs
+        runs: conf.many
+      - text: fits
+        runs: conf.fits
+      - text: over
+        runs: conf.over
+      - separator
+      - text: opened
+        bind: opened

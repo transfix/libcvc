@@ -31,6 +31,7 @@
 #include <cvc/core/world_clock_binding.h> // RealizedScene drives the clock through a binding
 #include <cvc/gl/StageLighting.h>         // RealizedScene owns any StageLighting rigs
 #include <cvc/gl/physics_scene_binding.h> // RealizedScene draws its bodies through one
+#include <cvc/lod/select.h>               // RealizeOptions::lod_preset
 #include <cvc/physics/world.h>            // RealizedScene::physics, the scene's world
 #include <functional>
 #include <limits> // drawn_wheel::max_z
@@ -60,6 +61,7 @@ class SceneGraph;
 class GraphicsNode;
 class GeometryNode; // ShaderPreset applies to a GeometryNode (forward-decl: used only by reference)
 class LodGraphicsNode;
+class LodGroupNode;
 namespace ariadne {
 class LiveTextureBinding; // stream_texture_binding.h: a node's live texture
 class DataWorldView; // world_nodes.h: a world dataset drawn with the generated world's renderer
@@ -115,6 +117,13 @@ struct SceneOpacityBinding {
   cvc::state_key key;               // `source`, kept resolved between frames (bind_key)
 };
 
+// A node with lod: { rungs } (§5.4, Level of detail): its LodGroupNode and its spec, whose children
+// marked with a rung (SceneNode::lod_rung) are that rung's nodes, made when it is first chosen.
+struct SceneLodGroupBinding {
+  std::weak_ptr<LodGroupNode> node;
+  std::shared_ptr<const cvc::ariadne::SceneNode> spec;
+};
+
 // Opt-in realize behaviour. The defaults are the four-argument realize_scene, exactly.
 // The geometry of a document's assets (`assets:`), each read and fitted once: what every node whose
 // source is { asset: <id> } draws, in every scene that shares the cache. cvc::geometry is
@@ -130,19 +139,32 @@ struct SceneAssetCache {
 };
 
 struct RealizeOptions {
-  // Realize a mesh-file geometry node as a LodGraphicsNode whose ladder comes from this cache
+  // Realize a mesh geometry node as a LodGraphicsNode whose ladder comes from this cache
   // (LodPyramidCache::attach: full detail at once, the coarser rungs once their build lands on a
-  // later poll()). Null = never. A node qualifies only when its source is a file or URI (not a
-  // primitive or a heightfield), it has no material texture, shader, clip, body or children, and
-  // the mesh it reads has at least `lod_min_tris` triangles; everything else realizes exactly as
-  // without the option. A qualifying node keeps its id, registration (top level) or nesting, its
-  // transform and its `visible:`; every rung gets the node's material (apply_node_material). The
-  // cache must outlive the realized nodes' builds -- keep it beside the scene, across re-realizes,
-  // so a realize of the same meshes again needs no build. LOD is a render proxy only: such a node
-  // has no body, and nothing that reads geometry for physics or navigation sees a rung.
+  // later poll()). Null = never. A node qualifies when its source is a mesh file, a URI or an
+  // `assets:` entry (not a primitive or a heightfield), it has no live texture stream, body or
+  // children, it does not say `lod: false`, and -- unless it says `lod: true` -- the mesh it reads
+  // has at least `lod_min_tris` triangles; everything else realizes exactly as without the option.
+  // A qualifying node keeps its id, registration (top level) or nesting, its transform, its
+  // `visible:` and its `clip:` (its rungs are its children, so its planes clip them). Every rung
+  // gets what the node's own GeometryNode would: its material, its texture (read once, the rungs
+  // sharing it) through the UVs the ladder keeps, its `shader:` splices, its opacity and its
+  // opaque flag. The cache must outlive the realized nodes' builds -- keep it beside the scene,
+  // across re-realizes, so a realize of the same meshes again needs no build. LOD is a render
+  // proxy only: such a node has no body, and nothing that reads geometry for physics or navigation
+  // sees a rung.
   LodPyramidCache *lod = nullptr;
-  // Below this a ladder saves little and costs about 1.5x the resident buffers.
+  // Below this a ladder saves little and costs about 1.5x the resident buffers (a node that says
+  // `lod: true` is laddered from 64 triangles).
   std::uint64_t lod_min_tris = 4096;
+  // Which nodes qualify: every one that can (true: room_view's rooms), or only those that say
+  // `lod: true` (false: arigl's documents, which opt in node by node).
+  bool lod_auto = true;
+  // Whether tick_scene selects this scene's ladders each frame, from the camera of the renderer it
+  // is ticked with, at this quality (cvc::lod::preset_view), polling `lod` first. Off: the host
+  // runs its own pass (room_view's SceneGraph::selectLOD).
+  bool lod_select = false;
+  cvc::lod::quality_preset lod_preset = cvc::lod::quality_preset::balanced;
   // Where `source: { asset: <id> }` nodes get their geometry. Null: realize_scene keeps a cache of
   // its own for that one scene (each asset still read once there).
   SceneAssetCache *assets = nullptr;
@@ -203,6 +225,20 @@ struct RealizedScene {
   // tickers. Empty without the option, so a host runs a SceneGraph::selectLOD pass per frame only
   // when this is not.
   std::vector<std::weak_ptr<LodGraphicsNode>> lod_nodes;
+  // RealizeOptions::lod_select: tick_scene polls this cache and selects lod_nodes' rungs from its
+  // renderer's camera each frame, at this quality. Each ladder's node keys say what it chose:
+  // `lod.rung` (0 finest) and `lod.rungs`, written when they change. Null cache: no pass.
+  LodPyramidCache *lod_cache = nullptr;
+  bool lod_select = false;
+  cvc::lod::quality_preset lod_preset = cvc::lod::quality_preset::balanced;
+  // The nodes with lod: { rungs }, whose rungs tick_scene chooses (and makes) as lod_nodes' are.
+  std::vector<SceneLodGroupBinding> lod_groups;
+  // "<node id>#<rung>" of each rung not drawn because its cvcpkg:// package failed, said once.
+  std::set<std::string> lod_package_failures;
+  // What each ladder's lod.rung and lod.rungs keys last said, so they are written on a change.
+  std::map<std::weak_ptr<GraphicsNode>, std::pair<int, int>,
+           std::owner_less<std::weak_ptr<GraphicsNode>>>
+      lod_published;
   // Every realized node, at any depth, with its view tags (`tags:`, §9.5.1): what a viewport
   // widget leaves out when its show: / hide: rule out a node's tags, and what its override:s name
   // by id or tag. Held weakly, like the tickers. A node's tags hold for its subtree. A custom node

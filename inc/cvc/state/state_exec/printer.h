@@ -46,6 +46,31 @@ std::string print_script(const std::vector<value_t> &forms, const print_options 
 /// print_source(form) in clew, `width` columns wide.
 std::string to_clew(const value_t &form, std::size_t width = 96);
 
+struct text_remap; // coverage.h
+
+/// A clew text (docs/CLEW.md) as the s-expressions it reads into: print_script's text, each form
+/// starting a line. A clew error is the parse_error the reader throws, at its place in `clew`.
+/// With `remap`, also where each list of the result starts in it and in `clew` (sorted as
+/// source_origin::remap keeps it), and where the result's first form is written, so coverage
+/// can key what runs as the result where it is written.
+std::string clew_to_sexp(const std::string &clew, std::vector<text_remap> *remap = nullptr);
+
+/// `text`, read as `from`, written as `to.dialect` with its comments kept: a converter for source
+/// files, where print_script is for code. Each `;` comment goes back where it was among the
+/// forms: on a line of its own before the same form, element or block line, or at the end of the
+/// line of the one it followed. A run of blank lines between two lines is kept as one. Layout is
+/// the printer's, so a list with a comment inside it is written over several lines. Converting
+/// the result back gives the forms and comments again (the round trip is tested in both
+/// directions over the corpus and every `.ari` DSL text).
+/// The result is checked before it is returned: it must read back, in `to.dialect`, as the same
+/// forms with the same comments in the same order.
+/// @throws parse_error when `text` doesn't read as `from`.
+/// @throws std::invalid_argument for a value print_source refuses (`to.strict` is used).
+/// @throws std::runtime_error when the result fails that check, for a comment the layout can't
+/// hold: one more than 64 blocks deep, say.
+std::string convert_source(const std::string &text, text_dialect from,
+                           const print_options &to = {});
+
 } // namespace cvc::state_exec
 
 #endif // CVC_STATE_EXEC_PRINTER_H

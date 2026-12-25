@@ -25,10 +25,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/ariadne/input.h> // InputEvent — Runtime::post_input feeds on_key/on_pointer (§4.6)
+#include <cvc/ariadne/input_script.h> // InputScript — a mount's scripted tests (§13)
 #include <cvc/ariadne/keys.h>  // KeyBinding — set_key_bindings
-#include <cvc/ariadne/requires.h> // HostFacts — what this host provides (requires:, has?)
+#include <cvc/ariadne/requires.h>  // HostFacts — what this host provides (requires:, has?)
+#include <cvc/ariadne/test_spec.h> // TestSpec — a mount's tests: (MountState)
 #include <cvc/ariadne/widget.h>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -286,13 +289,16 @@ public:
   // drain() calls `done` with "" for a normal finish, else why it did not finish ("failed: " an
   // uncaught exception and where it was raised, "did not complete: " a limit or a kill). Its
   // ending is reported only to `done`, never as a warning. `ari test` runs a tests: case this way.
-  // Host thread, outside a pump.
-  void run_program(std::string script, std::function<void(const std::string &)> done);
+  // `max_steps`, when given, is its step cap in place of ariadne.limits.action_max_steps (0: none;
+  // a tests: case's own max_steps:). Host thread, outside a pump.
+  void run_program(std::string script, std::function<void(const std::string &)> done,
+                   std::optional<std::uint64_t> max_steps = std::nullopt);
   // The same in the open mounts: entry `as` (docs/roadmap/ARIADNE_SHELL.md 4.2): chrooted to its
   // sub-prefix, with its functions, its budget and what it holds. False, and nothing run, when no
   // entry by that id is open. `ari test --mounted` runs a mounted document's tests: this way.
   bool run_program_in_mount(const std::string &as, std::string script,
-                            std::function<void(const std::string &)> done);
+                            std::function<void(const std::string &)> done,
+                            std::optional<std::uint64_t> max_steps = std::nullopt);
 
   // Start `p` now as a process of the document's program lane on the document's scheduler (its
   // isolated group's, else app.exec_scheduler()), as an action or a resident is: in an environment
@@ -364,6 +370,16 @@ public:
   // scene node's `repeat:` expression is counted with it (AppRuntime hands it to its SceneAdapter).
   // Call it on the thread that renders, between frames.
   int eval_count(const std::string &expr);
+  // A read-lane predicate, as a widget's visible_when: is (§4): whether `expr` is truthy against
+  // the document's prefix, or with `mount` in that open mounts: entry's scope (false when none is
+  // open). A broken expression is false and warns once (take_reactive_warnings). A scripted
+  // input's wait (docs/ARIADNE.md §13) reads it once a frame. Call it on the thread that renders,
+  // between frames.
+  bool eval_predicate(const std::string &expr, const std::string &mount = std::string());
+  // Scripted input (§13): tell the backend which widget each item it draws belongs to
+  // (Backend::begin_widget_id), so a script can click a widget by its `id:`. Off by default; on,
+  // each widget with an id: costs a bracket per frame.
+  void set_widget_ids(bool on);
 
   // Run every queued action event's handler, then clear the queue. Call once per
   // frame in the host loop, BEFORE your sim tick and OUTSIDE render().
@@ -453,6 +469,18 @@ public:
   // these (e.g. after the first frame); ignoring them is safe — the walk already
   // degraded fail-safe. Not part of render()'s hot path beyond a moved-out vector.
   std::vector<std::string> take_reactive_warnings();
+
+  // ---- a program's print (the ariadne-stdio design, IO-Q10) ----
+  // Where a program's print goes. Off, the default: to stdout, as the builtin writes it (escaped
+  // on a terminal, cvc::state_exec::print_to_stdout). On: to this Runtime's print queue, which
+  // keeps the newest kPrintLines lines and counts those it drops, for take_print_lines(). Every
+  // program's env binds its `print` to it, and that reads the switch at each call, so a resident
+  // already running follows a change. Any thread, as print is.
+  static constexpr std::size_t kPrintLines = 1000;
+  void set_print_capture(bool on);
+  // The lines queued since the last call, oldest first, and in `dropped` (when given) how many
+  // the bound pushed out since then. Any thread.
+  std::vector<std::string> take_print_lines(std::size_t *dropped = nullptr);
 
   // ---- what this host provides (requires:, has?; cvc/ariadne/requires.h) ----
   // Whether a program could call `name` here: it resolves in the env this Runtime's programs run
@@ -608,7 +636,8 @@ public:
     std::uint64_t holds = 0;
     std::vector<std::string> grants;
     std::vector<std::string> net_origins;
-    std::vector<std::pair<std::string, std::string>> tests;
+    std::vector<TestSpec> tests;
+    std::map<std::string, InputScript> test_inputs; // its tests: written as input steps (§13)
     std::vector<std::string> warnings;
   };
   std::vector<MountState> mounts() const;

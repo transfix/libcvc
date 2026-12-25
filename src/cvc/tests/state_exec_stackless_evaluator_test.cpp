@@ -597,11 +597,21 @@ TEST_F(StacklessEvaluatorTest, SlicedReadingOfAnEmptyScriptFinishesWithNil) {
 
 TEST(SpecialFormOf, NamesEachSpecialFormAndNothingElse) {
   using detail::special_form;
+  // C's && and || are and and or under a second name (Joe, 2026-12-20); every other name is a
+  // form of its own.
+  const std::set<std::pair<std::string, std::string>> aliases = {{"&&", "and"}, {"||", "or"}};
   std::set<special_form> seen;
   for (const std::string &name : stackless_evaluator::all_special_forms()) {
     const special_form f = detail::special_form_of(name);
     EXPECT_NE(f, special_form::none) << name;
-    EXPECT_TRUE(seen.insert(f).second) << name << " shares its form with another name";
+    bool alias = false;
+    for (const auto &[c, of] : aliases)
+      if (name == c) {
+        alias = true;
+        EXPECT_EQ(f, detail::special_form_of(of)) << name;
+      }
+    if (!alias)
+      EXPECT_TRUE(seen.insert(f).second) << name << " shares its form with another name";
     // Every one-letter change, insertion and deletion is not that form (it may be another).
     for (std::size_t i = 0; i <= name.size(); ++i) {
       for (char c : std::string("abcdefghijklmnopqrstuvwxyz-!?.")) {
@@ -623,7 +633,7 @@ TEST(SpecialFormOf, NamesEachSpecialFormAndNothingElse) {
       }
     }
   }
-  EXPECT_EQ(seen.size(), stackless_evaluator::all_special_forms().size());
+  EXPECT_EQ(seen.size() + aliases.size(), stackless_evaluator::all_special_forms().size());
   for (const char *n : {"", "i", "IF", "If", "begin ", "defmacrox", "defclas", "defxlass", "rot"})
     EXPECT_EQ(detail::special_form_of(n), special_form::none) << n;
 }

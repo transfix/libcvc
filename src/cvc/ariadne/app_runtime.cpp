@@ -25,6 +25,7 @@
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
+#include <cvc/ariadne/web_loading.h>    // report_loading: a page's loading screen
 #include <cvc/ariadne/world_rules.h>    // the world: block's vehicles
 #include <cvc/ariadne/world_vehicles.h> // resolve_vehicle_looks
 #include <cvc/core/app.h>
@@ -122,6 +123,25 @@ void AppRuntime::step_world(std::uint64_t n) {
 void AppRuntime::pause_world(bool paused) {
   if (!pausedKey_.empty())
     write<long long>(app_, pausedKey_, paused ? 1 : 0);
+}
+
+bool AppRuntime::restart_world_at(double hz) {
+  if (!cvc::sim_rate_valid(hz))
+    return false;
+  const double quantum = cvc::sim_quantum(hz);
+  cvc::world_clock &clock = app_.world_clock();
+  clock.configure(cvc::sim_clock_config(clock.current_config().scale, quantum));
+  std::vector<std::string> warns;
+  bool rebuilt = false;
+  if (world_) {
+    world_->restart(&warns, quantum);
+    rebuilt = true;
+  }
+  for (std::string &w : warns)
+    pendingWarnings_.push_back(std::move(w));
+  if (!restartsKey_.empty())
+    write<long long>(app_, restartsKey_, read_or<long long>(app_, restartsKey_, 0) + 1);
+  return rebuilt;
 }
 
 bool AppRuntime::restart_world() {
@@ -1233,6 +1253,23 @@ void AppRuntime::ensure_intrinsics() {
 
 namespace {
 
+// The load warning an optional requires: entry the host lacks gets: its head and its tail, with
+// the entry (and its module) between them. is_optional_requirement_warning reads them back.
+constexpr std::string_view kOptionalHead = "optional requirement ";
+constexpr std::string_view kOptionalTail = " is not available on this host";
+
+} // namespace
+
+bool is_optional_requirement_warning(std::string_view warning) {
+  if (warning.substr(0, 5) == "ari: ")
+    warning.remove_prefix(5);
+  return warning.size() > kOptionalHead.size() + kOptionalTail.size() &&
+         warning.substr(0, kOptionalHead.size()) == kOptionalHead &&
+         warning.substr(warning.size() - kOptionalTail.size()) == kOptionalTail;
+}
+
+namespace {
+
 // How a requires: name is described in a message: a capability token says what it means.
 std::string describe_requirement(const std::string &name) {
   for (const CapabilityToken &t : capability_tokens())
@@ -1313,8 +1350,8 @@ struct RequirementScan {
       if (rt.has(req.name))
         continue;
       if (req.optional)
-        warnings.push_back("optional requirement " + describe_requirement(req.name) + of +
-                           " is not available on this host");
+        warnings.push_back(std::string(kOptionalHead) + describe_requirement(req.name) + of +
+                           std::string(kOptionalTail));
       else
         missing.push_back(describe_requirement(req.name) + of);
     }
@@ -1388,9 +1425,16 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
       programs.push_back({where, *script, own, declared});
   // The tests: block only where it runs (§13): every other host skips it, a relay included, whose
   // rules' tests run in a client (ACV-9: 4.0.19 logged a line at start for each verb they called).
-  if (test_run(app))
-    for (const auto &[name, script] : lr.tests)
-      programs.push_back({"test '" + name + "'", script, own, declared});
+  if (test_run(app)) {
+    for (const TestSpec &t : lr.tests)
+      if (!t.program.empty()) // a scripted case's programs are its run: steps (§13)
+        programs.push_back({"test '" + t.name + "'", t.program, own, declared});
+    for (const auto &[name, input] : lr.test_inputs)
+      for (std::size_t i = 0; i < input.steps.size(); ++i)
+        if (input.steps[i].kind == InputStep::Kind::Run)
+          programs.push_back({"test '" + name + "' step " + std::to_string(i + 1),
+                              input.steps[i].source, own, declared});
+  }
   collect_programs(lr.root, nullptr, declared, reqs, programs); // and checks the modules' requires:
   for (std::string &w : reqs.warnings)
     lr.warnings.push_back(std::move(w));
@@ -1733,11 +1777,16 @@ bool AppRuntime::has_args_block() const { return hasArgsBlock_; }
 
 bool AppRuntime::init_failed() const { return initFailed_; }
 
-const std::vector<std::pair<std::string, std::string>> &AppRuntime::tests() const { return tests_; }
+const std::vector<TestSpec> &AppRuntime::tests() const { return tests_; }
+const std::map<std::string, InputScript> &AppRuntime::test_inputs() const { return test_inputs_; }
 
 std::vector<std::string> AppRuntime::load(const std::string &requested) {
   // init_failed() is this load's, not the last one's.
   initFailed_ = false;
+  // A browser page's loading screen says what the load is doing (report_loading), here and as the
+  // scene is built.
+  const loading_scope loading(app_);
+  report_loading(app_, "Reading " + std::filesystem::path(requested).filename().string() + "...");
   register_cvc_uri_handler(app_, componentPaths_); // BEFORE load (cvc:// import resolver)
   // A document named by its cvc:// URI (`arigl run cvc://components/shell.ari`, the browser
   // page's ?src=cvc://...): the file the component search list finds, loaded as itself.
@@ -1897,6 +1946,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
       lr.scene.vehicle_intents = rules.vehicle_intents;
       lr.scene.vehicle_poses = rules.vehicle_poses;
       lr.scene.vehicle_starts = rules.vehicle_starts;
+      lr.scene.person_starts = rules.person_starts;
     }
     for (std::string &w : warns)
       lr.warnings.push_back("ari: " + w);
@@ -1918,6 +1968,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     if (scene_) {
       std::vector<std::string> warns;
       if (scene_->verify(lr, &warns)) { // a missing required node custom: no half-built scene
+        report_loading(app_, "Building the scene...");
         scene_->realize(lr.scene, prefix_, &warns);
         if (!lr.scenes.empty())
           scene_->realize_scenes(lr.scenes, prefix_, &warns);
@@ -1942,7 +1993,12 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
       }
       for (std::string &w : warns)
         lr.warnings.push_back(std::move(w));
-      if (!world_)
+      // Not when its requires: lists gl.scene as optional: the document said it copes, and the
+      // warning that entry gets (check_host_requirements) already says the scene isn't drawn.
+      const bool scene_optional =
+          std::any_of(lr.requirements.begin(), lr.requirements.end(),
+                      [](const HostRequirement &r) { return r.name == "gl.scene" && r.optional; });
+      if (!world_ && !scene_optional)
         lr.warnings.push_back("AppRuntime.load: '" + path +
                               "' declares a scene but no SceneAdapter is set; scene ignored");
     }
@@ -1973,8 +2029,13 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   add_keys(lr.root, std::move(lr.keys));
   { // what the isolation rules read beside the tree and the lanes: init: and tests:, run elsewhere
     std::vector<std::string> elsewhere = {lr.init_script};
-    for (const auto &[name, script] : lr.tests)
-      elsewhere.push_back(script);
+    for (const TestSpec &t : lr.tests)
+      if (!t.program.empty())
+        elsewhere.push_back(t.program);
+    for (const auto &[name, input] : lr.test_inputs)
+      for (const InputStep &s : input.steps)
+        if (s.kind == InputStep::Kind::Run)
+          elsewhere.push_back(s.source);
     rt_.set_document_programs(std::move(elsewhere));
   }
   rt_.set_root(std::move(lr.root)); // applied at the next frame boundary
@@ -1983,6 +2044,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   (void)rt_.isolated_group();
   sources_ = std::move(lr.sources);
   tests_ = std::move(lr.tests);
+  test_inputs_ = std::move(lr.test_inputs);
   stamps_ = std::move(lr.source_stamps);
   return lr.warnings;
 }
@@ -2119,6 +2181,7 @@ void AppRuntime::drain_end() {
   }
   drive_mount_worlds();
   collect_warnings();
+  collect_prints();
   for (EngineUse &e : engines_) // the engines' frame and watch hooks
     e.lane->frame();
   for (std::size_t i = 0; i < frameHooks_.size(); ++i) {
@@ -2426,7 +2489,7 @@ void AppRuntime::sync_mount_scenes() {
       rm.realized = std::make_shared<const Scene>(std::move(realized));
       if (scene_)
         rm.drawn = scene_->realize_mount(m.scope, *rm.realized, *scenes, m.scope, &warns);
-      else
+      else if (!m.scene->scene_optional) // optional: its requires: entry's warning says so
         warns.push_back("ari: this host draws no scene: the scene of " + m.name + " (mounted at '" +
                         m.scope + "') is not drawn");
       if (!rm.drawn)
@@ -2487,6 +2550,7 @@ Scene AppRuntime::mount_world_scene(const MountScene &ms, std::vector<std::strin
     sc.vehicle_intents = rules.vehicle_intents;
     sc.vehicle_poses = rules.vehicle_poses;
     sc.vehicle_starts = rules.vehicle_starts;
+    sc.person_starts = rules.person_starts;
   }
   for (std::string &x : w)
     warns->push_back("ari: " + x);
@@ -2703,6 +2767,29 @@ std::vector<std::string> AppRuntime::take_warnings() {
 
 void AppRuntime::set_warning_listener(std::function<void(const std::string &)> listener) {
   warningListener_ = std::move(listener);
+}
+
+void AppRuntime::set_print_listener(std::function<void(const std::string &)> listener) {
+  if (!listener) {
+    rt_.set_print_capture(false);
+    collect_prints(); // what is still queued goes to the listener it was printed for
+  }
+  printListener_ = std::move(listener);
+  if (printListener_)
+    rt_.set_print_capture(true);
+}
+
+void AppRuntime::collect_prints() {
+  if (!printListener_)
+    return;
+  std::size_t dropped = 0;
+  std::vector<std::string> lines = rt_.take_print_lines(&dropped);
+  if (dropped) // the oldest went: said before the lines that came after them
+    add_warning("ari: print: " + std::to_string(dropped) +
+                " print lines dropped: a program printed more than " +
+                std::to_string(Runtime::kPrintLines) + " between two frames");
+  for (const std::string &line : lines)
+    printListener_(line);
 }
 
 // §5.24 a warning of the AppRuntime's own (the Runtime posts its own) to the app's feed.

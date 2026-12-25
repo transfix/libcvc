@@ -143,7 +143,9 @@
 // ariadne.limits.wasm_gas_per_step (1000) units of gas each, what the gas pass counts (meter.h),
 // the same natively and in the browser. What a slice uses is charged as steps to the process it
 // runs in (the calling program's, or the activation's), so an action's step cap is its gas cap.
-// Memory:
+// A guest's poll ends as every slice-at-a-time runner's does (Call::State is
+// cvc::state_exec::poll_state, W-1), and the guest's activation reports its slice the same way
+// (ScriptActivation::poll). Memory:
 // ariadne.limits.wasm_max_memory bytes (256 MiB); a memory.grow past it gives the guest -1, and a
 // trap with the memory at its limit is a MemoryError. Any other trap is a WasmError, with `trap`
 // its text.

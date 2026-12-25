@@ -1,5 +1,5 @@
 // cvc::net — the native connection engine (inc/cvc/net/net_engine.h,
-// docs/roadmap/ARIADNE_NET_ENGINE.md N1, N3).
+// docs/roadmap/ARIADNE_NET_ENGINE.md N1, N3, N4).
 //
 // Each I/O thread is a `worker`: an io_context, the connections pinned to it, its share of every
 // group (a group's members on that thread), and its commands. A command for one connection goes
@@ -30,9 +30,18 @@
 // are encrypted as they are written, small ones packed into one record. Asio's ssl::stream would
 // need a read buffer a connection and its own async operations, so only its ssl::context (the
 // certificate, the key, the options) is used.
+//
+// A client connection (N4) is made by a `connect` command, so the sends and closes issued after
+// connect() reach its worker after it exists. It starts in the `connecting` layer, which writes
+// nothing and reads nothing: its name is resolved (by Asio's resolver, whose lookups run on a
+// thread of its own), the host's address filter is asked about each address, and the socket is
+// connected to the first that takes it, all under one deadline. Then it is plain, or starts the
+// same TLS layer as a client; the certificate's verification and the pin are checked once the
+// handshake is done, before `connected` is posted.
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstring>
 #include <cvc/net/net_engine.h>
@@ -61,6 +70,7 @@
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #endif
 
 namespace cvc {
@@ -88,6 +98,18 @@ const char *to_string(close_reason reason) {
     return "engine_stopped";
   case close_reason::tls_handshake:
     return "tls_handshake";
+  case close_reason::resolve_failed:
+    return "resolve_failed";
+  case close_reason::connect_failed:
+    return "connect_failed";
+  case close_reason::connect_timeout:
+    return "connect_timeout";
+  case close_reason::tls_verify:
+    return "tls_verify";
+  case close_reason::pin_mismatch:
+    return "pin_mismatch";
+  case close_reason::address_refused:
+    return "address_refused";
   }
   return "unknown";
 }
@@ -117,6 +139,12 @@ bool net_engine::reload_tls(listener_id, const tls_options &, std::string *error
   return reload_tls(0, error);
 }
 std::string net_engine::tls_keyprint(listener_id) const { return {}; }
+conn_id net_engine::connect(const std::string &, std::uint16_t, const client_options &,
+                            std::string *error) {
+  if (error)
+    *error = "a browser page cannot open a TCP connection";
+  return 0;
+}
 void net_engine::send(conn_id, std::string_view) {}
 void net_engine::send(conn_id, payload) {}
 void net_engine::send_many(const std::vector<conn_id> &, std::string_view) {}
@@ -183,7 +211,7 @@ struct alignas(64) counter_block {
   std::array<counter, kCloseReasons> closed{};
   counter bytes_in{0}, frames_in{0}, bytes_out{0}, messages_out{0};
   counter broadcast_receivers{0};
-  counter queued_bytes{0}, max_queued_bytes{0}, tls_accepted{0};
+  counter queued_bytes{0}, max_queued_bytes{0}, tls_accepted{0}, connected{0};
   counter busy_ns{0}, handlers{0}, connections{0}; // the engine's blocks only
 
   void add_to(net_counters &c) const {
@@ -200,6 +228,7 @@ struct alignas(64) counter_block {
     c.max_queued_bytes =
         std::max(c.max_queued_bytes, max_queued_bytes.load(std::memory_order_relaxed));
     c.tls_accepted += tls_accepted.load(std::memory_order_relaxed);
+    c.connected += connected.load(std::memory_order_relaxed);
   }
 };
 
@@ -208,8 +237,11 @@ inline void drop(counter &c, std::uint64_t n = 1) { c.fetch_sub(n, std::memory_o
 
 using chunk_ptr = std::shared_ptr<const std::string>;
 
+struct client_request;
+
 struct command {
   enum class op : std::uint8_t {
+    connect, // a client connection (N4): `conn` its id, `client` the rest
     send,
     send_many,
     broadcast,
@@ -228,7 +260,28 @@ struct command {
   net_engine::payload data;
   framing frames;
   std::size_t mark = 0;
+  std::shared_ptr<client_request> client;
 };
+
+// A pin as a keyprint ("SHA256/" and 52 base32 digits), its digits uppercased into `out`; false
+// when it is not one.
+bool normal_pin(const std::string &pin, std::string &out) {
+  static const char prefix[] = "SHA256/";
+  constexpr std::size_t n = sizeof prefix - 1;
+  if (pin.size() != n + 52)
+    return false;
+  for (std::size_t i = 0; i < n; ++i)
+    if (std::toupper(static_cast<unsigned char>(pin[i])) != prefix[i])
+      return false;
+  out = prefix;
+  for (std::size_t i = n; i < pin.size(); ++i) {
+    const char c = static_cast<char>(std::toupper(static_cast<unsigned char>(pin[i])));
+    if (!((c >= 'A' && c <= 'Z') || (c >= '2' && c <= '7')))
+      return false;
+    out.push_back(c);
+  }
+  return true;
+}
 
 // ── TLS ───────────────────────────────────────────────────────────────────────────────────────
 
@@ -293,13 +346,15 @@ bool cert_sha256(X509 *cert, unsigned char (&md)[32]) {
 // A listener's certificate and key, loaded: what new connections start their sessions from. Each
 // connection holds the one it started from, so its BIO method outlives the session's BIO.
 struct tls_context {
-  ssl::context ctx{ssl::context::tls_server};
+  ssl::context ctx;
   BIO_METHOD *bio = nullptr; // tls_session's BIO (no process-wide method: libcvc keeps no globals)
   tls_options options;
   std::string keyprint;
   file_times times; // the files' modification times just before they were read
+  // A client connection's (N4): one context a connect, made on the caller's thread.
+  client_tls_options client;
 
-  tls_context() = default;
+  explicit tls_context(ssl::context::method m = ssl::context::tls_server) : ctx(m) {}
   tls_context(const tls_context &) = delete;
   tls_context &operator=(const tls_context &) = delete;
   ~tls_context() {
@@ -395,9 +450,66 @@ std::shared_ptr<tls_context> load_tls(const tls_options &o, std::string &why) {
   return t;
 }
 
+// A client connection's context (N4): `o`'s minimum version and the roots `verify` checks
+// against; nullptr with `why` when they do not load. The handshake itself verifies nothing
+// (SSL_VERIFY_NONE): its verdict is read after it, so a certificate that fails closes with
+// tls_verify and its reason rather than as a failed handshake.
+std::shared_ptr<tls_context> load_client_tls(const client_tls_options &o, std::string &why) {
+  auto t = std::make_shared<tls_context>(ssl::context::tls_client);
+  t->client = o;
+  t->bio = new_bio_method();
+  if (!t->bio) {
+    why = ssl_reason("out of memory");
+    return nullptr;
+  }
+  SSL_CTX *c = t->ctx.native_handle();
+  long opts = SSL_OP_NO_COMPRESSION;
+#if defined(SSL_OP_NO_RENEGOTIATION)
+  opts |= SSL_OP_NO_RENEGOTIATION;
+#endif
+#if defined(SSL_OP_IGNORE_UNEXPECTED_EOF)
+  opts |= SSL_OP_IGNORE_UNEXPECTED_EOF;
+#endif
+  SSL_CTX_set_options(c, opts);
+  SSL_CTX_set_min_proto_version(c, o.min_version == tls_protocol::tls1_3 ? TLS1_3_VERSION
+                                                                         : TLS1_2_VERSION);
+  SSL_CTX_set_mode(c, SSL_MODE_RELEASE_BUFFERS);
+  SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_OFF);
+  SSL_CTX_set_verify(c, SSL_VERIFY_NONE, nullptr);
+  ERR_clear_error();
+  switch (o.verify) {
+  case tls_verify::none:
+    break;
+  case tls_verify::system:
+    // OpenSSL's default file and directory (its OPENSSLDIR's, or SSL_CERT_FILE and SSL_CERT_DIR);
+    // on Windows, which has neither, the system's store too (OpenSSL 3.2 and later).
+    if (SSL_CTX_set_default_verify_paths(c) != 1) {
+      why = "the system's roots: " + ssl_reason("they do not load");
+      return nullptr;
+    }
+#if defined(_WIN32) && OPENSSL_VERSION_NUMBER >= 0x30200000L
+    SSL_CTX_load_verify_store(c, "org.openssl.winstore:");
+    ERR_clear_error();
+#endif
+    break;
+  case tls_verify::ca_file:
+    if (o.ca_file.empty()) {
+      why = "verify ca_file names no CA file";
+      return nullptr;
+    }
+    if (SSL_CTX_load_verify_locations(c, o.ca_file.c_str(), nullptr) != 1) {
+      why = "the CA file " + o.ca_file + ": " + ssl_reason("it does not load");
+      return nullptr;
+    }
+    break;
+  }
+  ERR_clear_error();
+  return t;
+}
+
 // One connection's OpenSSL session, over a BIO of `in` (records read, not yet taken) and `out`
-// (records to write). Started as a server here; N4's client connections start it as a client
-// (SSL_set_connect_state, with SNI, verification and a pin).
+// (records to write): an accepted connection's as a server, a client connection's (N4) as a
+// client, with SNI and the host name its certificate is checked against.
 struct tls_session {
   SSL *ssl = nullptr;
   std::string in;
@@ -431,6 +543,72 @@ struct tls_session {
     SSL_set_bio(s->ssl, b, b); // one reference, the session's
     SSL_set_accept_state(s->ssl);
     return s;
+  }
+
+  // A client's session to `host` (a name or an address): `t.client`'s SNI (the host, when it is a
+  // name and no SNI is given) and, where it verifies, the name or address checked.
+  static std::unique_ptr<tls_session> client(tls_context &t, const std::string &host,
+                                             std::string &why) {
+    auto s = std::make_unique<tls_session>();
+    ERR_clear_error();
+    s->ssl = SSL_new(t.ctx.native_handle());
+    BIO *b = s->ssl ? BIO_new(t.bio) : nullptr;
+    if (!b) {
+      why = ssl_reason("out of memory");
+      return nullptr;
+    }
+    BIO_set_data(b, s.get());
+    BIO_set_init(b, 1);
+    SSL_set_bio(s->ssl, b, b);
+    boost::system::error_code ec;
+    asio::ip::make_address(host, ec);
+    const bool literal = !ec;
+    const std::string name = !t.client.sni.empty() ? t.client.sni : literal ? "" : host;
+    if (!name.empty() && SSL_set_tlsext_host_name(s->ssl, name.c_str()) != 1) {
+      why = "the server name " + name + ": " + ssl_reason("it cannot be sent");
+      return nullptr;
+    }
+    if (t.client.verify != tls_verify::none) {
+      SSL_set_hostflags(s->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+      const int ok = name.empty()
+                         ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s->ssl), host.c_str())
+                         : SSL_set1_host(s->ssl, name.c_str());
+      if (ok != 1) {
+        why = "the name to check, " + (name.empty() ? host : name) + ": " +
+              ssl_reason("it cannot be checked");
+        return nullptr;
+      }
+    }
+    SSL_set_connect_state(s->ssl);
+    ERR_clear_error();
+    return s;
+  }
+
+  // A client's checks once the handshake is done, before `connected`: the certificate against
+  // `o.verify` (which covers the host name), then the pin. False with the reason and why.
+  bool check_server(const client_tls_options &o, const std::string &pin, const conn_info &info,
+                    close_reason &reason, std::string &why) const {
+    if (o.verify != tls_verify::none) {
+      if (info.tls_peer_sha256.empty()) {
+        reason = close_reason::tls_verify;
+        why = "the server sent no certificate";
+        return false;
+      }
+      const long v = SSL_get_verify_result(ssl);
+      if (v != X509_V_OK) {
+        reason = close_reason::tls_verify;
+        why = X509_verify_cert_error_string(v);
+        return false;
+      }
+    }
+    if (!pin.empty() && info.tls_peer_keyprint != pin) {
+      reason = close_reason::pin_mismatch;
+      why = info.tls_peer_keyprint.empty()
+                ? "the server sent no certificate"
+                : "the server's certificate is " + info.tls_peer_keyprint;
+      return false;
+    }
+    return true;
   }
 
   bool has_out() const { return out_off < out.size(); }
@@ -565,8 +743,13 @@ BIO_METHOD *new_bio_method() {
 struct tls_context {
   tls_options options;
   std::string keyprint;
+  client_tls_options client;
 };
 std::shared_ptr<tls_context> load_tls(const tls_options &, std::string &why) {
+  why = "this build of libcvc has no TLS (OpenSSL's libssl)";
+  return nullptr;
+}
+std::shared_ptr<tls_context> load_client_tls(const client_tls_options &, std::string &why) {
   why = "this build of libcvc has no TLS (OpenSSL's libssl)";
   return nullptr;
 }
@@ -581,6 +764,14 @@ struct tls_session {
     why = "no TLS";
     return nullptr;
   }
+  static std::unique_ptr<tls_session> client(tls_context &, const std::string &, std::string &why) {
+    why = "no TLS";
+    return nullptr;
+  }
+  bool check_server(const client_tls_options &, const std::string &, const conn_info &,
+                    close_reason &, std::string &) const {
+    return false;
+  }
   bool has_out() const { return false; }
   void sent(std::size_t) {}
   int handshake(std::string &) { return -1; }
@@ -592,6 +783,15 @@ struct tls_session {
 };
 
 #endif // CVC_NET_HAVE_TLS
+
+// What connect() hands its connection's worker (N4).
+struct client_request {
+  std::string host; // without brackets
+  std::uint16_t port = 0;
+  client_options options;
+  std::string pin;                  // options.tls.pin, as normal_pin() wrote it
+  std::shared_ptr<tls_context> tls; // with options.tls.enabled: loaded on the caller's thread
+};
 
 } // namespace
 
@@ -689,6 +889,7 @@ struct worker {
   std::vector<asio::const_buffer> gather;
   std::vector<command> running; // the commands being applied
   counter_block counters;
+  counter_block client_counters; // the client connections' block (N4), as a listener's is
 
   worker(net_engine::impl &e, unsigned i, std::size_t read_buffer)
       : engine(e), index(i), scratch(read_buffer), tls_pack(kTlsRecord) {
@@ -743,23 +944,31 @@ struct turn {
 struct connection : std::enable_shared_from_this<connection> {
   enum class phase : std::uint8_t { open, closing, closed };
   // What it speaks. `detecting` waits for the first byte (listener_options::detect_tls);
-  // `handshaking` and `tls` have a session.
-  enum class layer : std::uint8_t { plain, detecting, handshaking, tls };
-  enum class timer_for : std::uint8_t { first_frame, flush, detect, handshake };
+  // `connecting` is a client connection's before its socket is connected (N4); `handshaking` and
+  // `tls` have a session.
+  enum class layer : std::uint8_t { plain, detecting, connecting, handshaking, tls };
+  enum class timer_for : std::uint8_t { first_frame, flush, detect, handshake, connect };
 
   worker &w;
   conn_id id;
-  std::shared_ptr<listener_state> listener;
-  counter_block &lst; // the listener's block on this worker
+  listener_id lid = 0;                      // 0 for a client connection
+  std::shared_ptr<listener_state> listener; // null for a client connection
+  counter_block &lst; // the listener's block on this worker (a client's: the worker's client block)
   tcp::socket sock;
   framing frames;
   std::size_t max_frame, max_queued;
   inbound_limits limits;
-  conn_info info; // posted with `accepted`
+  std::chrono::milliseconds flush_timeout;
+  conn_info info; // posted with `accepted` (or `connected`)
 
   layer speaks = layer::plain;
-  std::shared_ptr<tls_context> tls_ctx; // the listener's TLS when this was accepted
+  std::shared_ptr<tls_context> tls_ctx; // the listener's TLS when this was accepted, or a client's
   std::unique_ptr<tls_session> tls;
+
+  // A client connection's (N4): what connect() asked for, until `connected`, and its resolver.
+  const bool client = false;
+  std::shared_ptr<client_request> request;
+  std::unique_ptr<tcp::resolver> resolver;
 
   phase state = phase::open;
   bool reading = false, writing = false, paused = false, peer_eof = false;
@@ -790,10 +999,21 @@ struct connection : std::enable_shared_from_this<connection> {
   close_reason reason = close_reason::program;
   std::string message;
 
+  // An accepted connection.
   connection(worker &wk, conn_id i, const std::shared_ptr<listener_state> &l, tcp::socket s)
-      : w(wk), id(i), listener(l), lst(l->blocks[wk.index]), sock(std::move(s)),
+      : w(wk), id(i), lid(l->id), listener(l), lst(l->blocks[wk.index]), sock(std::move(s)),
         frames(l->options.frames), max_frame(std::max<std::size_t>(1, l->options.max_frame)),
-        max_queued(l->options.max_queued), limits(l->options.limits), timer(wk.ctx) {
+        max_queued(l->options.max_queued), limits(l->options.limits),
+        flush_timeout(l->options.flush_timeout), timer(wk.ctx) {
+    set_framing(frames);
+  }
+
+  // A client connection (N4), not yet connected: start_connect() begins it.
+  connection(worker &wk, conn_id i, const client_options &o)
+      : w(wk), id(i), lst(wk.client_counters), sock(wk.ctx), frames(o.frames),
+        max_frame(std::max<std::size_t>(1, o.max_frame)), max_queued(o.max_queued),
+        limits(o.limits), flush_timeout(o.flush_timeout), speaks(layer::connecting), client(true),
+        timer(wk.ctx) {
     set_framing(frames);
   }
 
@@ -820,10 +1040,14 @@ struct connection : std::enable_shared_from_this<connection> {
     announced = true;
     w.out_events.emplace_back();
     net_event &ev = w.out_events.back();
-    ev.kind = net_event::type::accepted;
+    ev.kind = client ? net_event::type::connected : net_event::type::accepted;
     ev.conn = id;
-    ev.listener = listener->id;
+    ev.listener = lid;
     ev.info = info;
+    if (client) {
+      count(&counter_block::connected);
+      request.reset(); // its address filter, and what it may hold, go
+    }
     if (limits.first_frame_timeout.count() > 0 && !got_frame)
       arm_timer(limits.first_frame_timeout, timer_for::first_frame);
     if (!out.empty())
@@ -832,25 +1056,138 @@ struct connection : std::enable_shared_from_this<connection> {
 
   bool begin_tls() {
     std::string why;
-    tls = tls_session::server(*tls_ctx, why);
+    tls = client ? tls_session::client(*tls_ctx, request->host, why)
+                 : tls_session::server(*tls_ctx, why);
     if (!tls) {
       fail(close_reason::tls_handshake, why);
       return false;
     }
     speaks = layer::handshaking;
-    if (tls_ctx->options.handshake_timeout.count() > 0)
-      arm_timer(tls_ctx->options.handshake_timeout, timer_for::handshake);
+    const std::chrono::milliseconds limit =
+        client ? tls_ctx->client.handshake_timeout : tls_ctx->options.handshake_timeout;
+    if (limit.count() > 0)
+      arm_timer(limit, timer_for::handshake);
     else
       cancel_timer();
+    if (client) { // a client speaks first: its hello
+      if (tls->handshake(why) < 0) {
+        fail(close_reason::tls_handshake, why);
+        return false;
+      }
+      if (tls->has_out())
+        mark_dirty();
+    }
     return true;
   }
 
   void established() {
-    speaks = layer::tls;
     cancel_timer();
     tls->describe(info);
-    count(&counter_block::tls_accepted);
+    if (client) {
+      close_reason refused = close_reason::tls_verify;
+      std::string why;
+      if (!tls->check_server(tls_ctx->client, request->pin, info, refused, why)) {
+        fail(refused, why);
+        return;
+      }
+    } else {
+      count(&counter_block::tls_accepted);
+    }
+    speaks = layer::tls;
     announce();
+  }
+
+  // ── a client connection's start (N4): resolve, filter, connect, then TLS or `connected` ──────
+  void start_connect(std::shared_ptr<client_request> r) {
+    request = std::move(r);
+    tls_ctx = request->tls;
+    info.id = id;
+    info.name = request->options.name;
+    if (request->options.connect_timeout.count() > 0)
+      arm_timer(request->options.connect_timeout, timer_for::connect);
+    boost::system::error_code ec;
+    const asio::ip::address literal = asio::ip::make_address(request->host, ec);
+    if (!ec) {
+      connect_to({tcp::endpoint(literal, request->port)});
+      return;
+    }
+    resolver = std::make_unique<tcp::resolver>(w.ctx);
+    resolver->async_resolve(
+        request->host, std::to_string(request->port), tcp::resolver::numeric_service,
+        [self = shared_from_this()](const boost::system::error_code &e,
+                                    const tcp::resolver::results_type &results) {
+          turn t(self->w);
+          if (self->state == phase::closed)
+            return;
+          if (e) {
+            self->fail(close_reason::resolve_failed, e.message());
+            return;
+          }
+          std::vector<tcp::endpoint> all;
+          for (const auto &entry : results)
+            all.push_back(entry.endpoint());
+          self->connect_to(std::move(all));
+        });
+  }
+
+  // Connect to the first of `all` the address filter lets through that takes the connection.
+  void connect_to(std::vector<tcp::endpoint> all) {
+    std::vector<tcp::endpoint> allowed;
+    const auto &filter = request->options.address_filter;
+    for (const tcp::endpoint &ep : all)
+      if (!filter || filter(address_text(ep.address())))
+        allowed.push_back(ep);
+    if (all.empty()) {
+      fail(close_reason::resolve_failed, "the name has no address");
+      return;
+    }
+    if (allowed.empty()) {
+      std::string list;
+      for (const tcp::endpoint &ep : all)
+        list += (list.empty() ? "" : ", ") + address_text(ep.address());
+      fail(close_reason::address_refused, "no address it may reach (" + list + ")");
+      return;
+    }
+    asio::async_connect(
+        sock, allowed,
+        [self = shared_from_this()](const boost::system::error_code &e, const tcp::endpoint &) {
+          turn t(self->w);
+          if (self->state == phase::closed)
+            return;
+          if (e) {
+            self->fail(close_reason::connect_failed, e.message());
+            return;
+          }
+          self->connected(t.start);
+        });
+  }
+
+  void connected(steady::time_point now) {
+    resolver.reset();
+    boost::system::error_code ec;
+    const tcp::endpoint peer = sock.remote_endpoint(ec);
+    if (ec) {
+      fail(close_reason::connect_failed, ec.message());
+      return;
+    }
+    const tcp::endpoint local = sock.local_endpoint(ec);
+    sock.non_blocking(true, ec);
+    if (request->options.no_delay)
+      sock.set_option(tcp::no_delay(true), ec);
+    info.peer_address = address_text(peer.address());
+    info.peer_port = peer.port();
+    info.local_address = address_text(local.address());
+    info.local_port = local.port();
+    window_start = now;
+    if (tls_ctx) {
+      if (!begin_tls())
+        return;
+    } else {
+      cancel_timer();
+      speaks = layer::plain;
+      announce();
+    }
+    start_read();
   }
 
   // ── timers ────────────────────────────────────────────────────────────────────────────────────
@@ -888,6 +1225,12 @@ struct connection : std::enable_shared_from_this<connection> {
       if (state == phase::open && speaks == layer::handshaking)
         fail(close_reason::tls_handshake, "the handshake timed out");
       break;
+    case timer_for::connect:
+      if (state == phase::open && speaks == layer::connecting)
+        fail(close_reason::connect_timeout,
+             "no connection within " + std::to_string(request->options.connect_timeout.count()) +
+                 " ms");
+      break;
     }
   }
 
@@ -895,7 +1238,8 @@ struct connection : std::enable_shared_from_this<connection> {
   // Wait for input. On Windows Asio waits with a zero-byte overlapped WSARecv, which goes through
   // IOCP and holds no buffer.
   void start_read() {
-    if (reading || state == phase::closed || peer_eof || (state == phase::open && paused))
+    if (reading || state == phase::closed || peer_eof || speaks == layer::connecting ||
+        (state == phase::open && paused))
       return;
     reading = true;
     sock.async_wait(tcp::socket::wait_read,
@@ -1130,7 +1474,7 @@ struct connection : std::enable_shared_from_this<connection> {
         cancel_timer();
     }
     count(&counter_block::frames_in);
-    net_event &ev = w.event_for(id, listener->id);
+    net_event &ev = w.event_for(id, lid);
     ev.frames.emplace_back(data, len);
     if (!kept) {
       w.out_keep.push_back(chunk);
@@ -1214,7 +1558,7 @@ struct connection : std::enable_shared_from_this<connection> {
       write_tls();
       return;
     }
-    if (speaks == layer::detecting)
+    if (speaks == layer::detecting || speaks == layer::connecting)
       return; // nothing goes out before the layer is decided
     while (state != phase::closed && !writing && !out.empty()) {
       const std::size_t bytes = gather_out();
@@ -1346,7 +1690,7 @@ struct connection : std::enable_shared_from_this<connection> {
     net_event &ev = w.out_events.back();
     ev.kind = net_event::type::writable;
     ev.conn = id;
-    ev.listener = listener->id;
+    ev.listener = lid;
   }
 
 #if CVC_NET_ASYNC_WRITES
@@ -1413,10 +1757,10 @@ struct connection : std::enable_shared_from_this<connection> {
 #endif
 
   // ── closing ───────────────────────────────────────────────────────────────────────────────────
-  void close(bool flush, std::chrono::milliseconds flush_timeout) {
+  void close(bool flush) {
     if (state != phase::open)
       return;
-    if (!flush) {
+    if (!flush || (client && !announced)) { // a client not yet connected has sent nothing
       fail(close_reason::program);
       return;
     }
@@ -1454,6 +1798,8 @@ struct connection : std::enable_shared_from_this<connection> {
     message = std::move(why_text);
     boost::system::error_code ec;
     sock.close(ec);
+    if (resolver)
+      resolver->cancel();
     cancel_timer();
     if (queued)
       uncount(&counter_block::queued_bytes, queued);
@@ -1511,6 +1857,14 @@ void worker::drain() {
 }
 
 void worker::apply(command &c) {
+  if (c.kind == command::op::connect) {
+    auto conn = std::make_shared<connection>(*this, c.conn, c.client->options);
+    conns.emplace(c.conn, conn);
+    conn->count(&counter_block::open);
+    bump(counters.connections);
+    conn->start_connect(std::move(c.client));
+    return;
+  }
   if (c.kind == command::op::broadcast) {
     auto g = groups.find(c.group);
     if (g == groups.end())
@@ -1543,7 +1897,7 @@ void worker::apply(command &c) {
     conn.enqueue(c.data);
     break;
   case command::op::close:
-    conn.close(c.flush, conn.listener->options.flush_timeout);
+    conn.close(c.flush);
     break;
   case command::op::join:
     if (conn.state == connection::phase::open &&
@@ -1605,13 +1959,15 @@ void worker::end_turn() {
     drop(counters.connections);
     bump(counters.closed[static_cast<std::size_t>(conn->reason)]);
     bump(conn->lst.closed[static_cast<std::size_t>(conn->reason)]);
-    if (!conn->announced)
-      continue; // the program never heard of it (a failed handshake, a client gone meanwhile)
+    // An accepted connection the program never heard of (a failed handshake, a client gone
+    // meanwhile) ends unsaid; a client connection's id came from connect(), so its end is said.
+    if (!conn->announced && !conn->client)
+      continue;
     out_events.emplace_back();
     net_event &ev = out_events.back();
     ev.kind = net_event::type::closed;
     ev.conn = conn->id;
-    ev.listener = conn->listener->id;
+    ev.listener = conn->lid;
     ev.reason = conn->reason;
     ev.message = conn->message;
   }
@@ -1943,6 +2299,43 @@ void net_engine::stop_listening(listener_id listener) {
   });
 }
 
+conn_id net_engine::connect(const std::string &host, std::uint16_t port,
+                            const client_options &options, std::string *error) {
+  auto fail = [&](const std::string &why) -> conn_id {
+    if (error)
+      *error = why;
+    return 0;
+  };
+  auto r = std::make_shared<client_request>();
+  r->host = host.size() > 2 && host.front() == '[' && host.back() == ']'
+                ? host.substr(1, host.size() - 2)
+                : host;
+  if (r->host.empty())
+    return fail("no host");
+  if (port == 0)
+    return fail("no port");
+  r->port = port;
+  r->options = options;
+  if (options.tls.enabled) {
+    if (!options.tls.pin.empty() && !normal_pin(options.tls.pin, r->pin))
+      return fail("the pin is not a keyprint (SHA256/ and 52 base32 digits): " + options.tls.pin);
+    std::string why;
+    r->tls = load_client_tls(options.tls, why);
+    if (!r->tls)
+      return fail(why);
+  }
+  command c;
+  c.kind = command::op::connect;
+  c.client = std::move(r);
+  std::lock_guard<std::mutex> lock(m_->cmd_mu);
+  if (m_->stopped)
+    return fail("the engine has stopped");
+  c.conn = m_->next_conn.fetch_add(1) + 1;
+  const conn_id id = c.conn;
+  m_->push(m_->worker_of(id), std::move(c));
+  return id;
+}
+
 namespace {
 net_engine::payload copy_of(std::string_view bytes) {
   return std::make_shared<const std::string>(bytes);
@@ -2094,6 +2487,8 @@ net_stats net_engine::stats() const {
     t.connections = w->counters.connections.load(std::memory_order_relaxed);
     s.threads.push_back(t);
   }
+  for (const auto &w : m_->workers)
+    w->client_counters.add_to(s.clients);
   s.engine.broadcasts = m_->broadcasts.load(std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(m_->lst_mu);
   for (const auto &[id, l] : m_->listeners) {

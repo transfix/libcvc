@@ -1,0 +1,17 @@
+# The second run of ctest arisrv_identity_kept (docs/roadmap/ARISRV_IDENTITY.md 2.10): a new relay
+# with the same salt and clients files restores the first run's client, name included, inactive.
+# (That client's id does not match this one's: each run's relay listens on another port, and a
+# device id is scoped to the relay's URL. A deployed relay's URL stays the same.)
+meta: { name: client identity kept across a restart (second run), min_libcvc: 4.0.21 }
+tests:
+  a_the_saved_client_is_back: |
+    (assert (get-attr (room-call "server.rcon" "rcon test password") "admin"))
+    (set all (room-call "server.clients"))
+    (set found #f)
+    (for c all
+      (if (= (get-attr c "username") "kept-name")
+          (begin
+            (set found #t)
+            (assert (not (get-attr c "active")) c))
+          #f))
+    (assert found all)

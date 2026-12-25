@@ -1,0 +1,47 @@
+# The built-in theme `sand` (docs/roadmap/ARIADNE_THEMES.md 7.1): warm greys and an orange accent,
+# AA throughout (section 9) at truecolour, 256 and 16 colours.
+meta:
+  name: Sand
+  description: Warm greys and an orange accent
+  author: libcvc
+  min_libcvc: 4.0.22
+
+theme:
+  license: LGPL-2.1-only
+  default_variant: dark
+  metrics: { window_rounding: 8, control_rounding: 6, control_border: 1 }
+  variants:
+    dark:
+      colors:
+        background: "#14110e"
+        surface: "#1d1915"
+        text: "#ece4d8"
+        muted: "#ab9f8f"
+        border: "#7a6e60"
+        accent: "#e0873a"
+        info: "#7aaee0"
+      terminal:
+        ansi: { muted: bright_black, border: bright_black, accent: yellow, focus: yellow,
+                on_accent: black, link: bright_yellow, selection: blue, title_active: blue,
+                info: cyan, on_info: black,
+                success: green, on_success: black, warning: yellow, on_warning: black,
+                error: bright_red, on_error: black }
+    light:
+      colors:
+        background: "#e8e1d6"
+        surface: "#faf7f2"
+        text: "#2a241d"
+        muted: "#6b6156"
+        border: "#908270"
+        accent: "#a84c14"
+        link: "#9a4512"
+        info: "#2f6aa8"
+        c1: "#d95a26"
+        c2: "#148a60"
+        c3: "#b07800"
+        c4: "#c4537f"
+      terminal:
+        ansi: { muted: default, border: bright_black, accent: red, focus: red,
+                on_accent: bright_white, link: red, info: blue, on_info: bright_white,
+                success: default, on_success: default, warning: magenta,
+                on_warning: bright_white, error: red, on_error: bright_white }

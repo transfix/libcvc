@@ -1,7 +1,8 @@
-# call_fakes.ari — what the call goldens (call_window_<n>.ari, call_incoming.ari) draw the
-# components/call.ari windows over: the relay and the media verbs played by functions, so a call
-# of N shows the same on every run. Members are p1..p<N-1> beside you: Bob talks, Cy is a guest,
-# Eli does not verify; nobody's camera is on (a camera's picture moves, and a golden must not).
+# call_fakes.ari — what the call goldens (call_window_<n>.ari, call_incoming.ari, call_titled.ari)
+# draw the components/call.ari windows over: the relay and the media verbs played by functions, so
+# a call of N shows the same on every run. Members are p1..p<N-1> beside you: Bob talks, Cy is a
+# guest, Eli does not verify; nobody's camera is on (a camera's picture moves, and a golden must
+# not).
 
 meta: { name: call goldens' fakes, min_libcvc: 4.0.16 }
 

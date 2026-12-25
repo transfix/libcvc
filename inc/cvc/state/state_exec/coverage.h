@@ -63,6 +63,16 @@ enum class source_style : std::uint8_t {
   double_quoted, ///< a "..." YAML scalar
 };
 
+/// Where a list starts in a text that ran, and where it is written in the text it was made from.
+/// An .ari field written in clew (docs/CLEW.md) runs as the s-expressions it reads into: its
+/// origin maps each of their lists back to the clew line it was written as (clew_to_sexp,
+/// printer.h). Positions are 1-based, columns in bytes.
+struct text_remap {
+  std::uint32_t run_line = 0, run_column = 0; ///< in the text that ran
+  std::uint32_t line = 0, column = 0;         ///< in the text as written
+  bool operator==(const text_remap &) const = default;
+};
+
 /// Where a program's text came from.
 struct source_origin {
   std::string file;         ///< the file as the host names it; empty: <anonymous>
@@ -70,13 +80,18 @@ struct source_origin {
   std::uint32_t column = 1; ///< its column (1-based, in bytes)
   source_style style = source_style::none;
   std::string key_path; ///< the YAML key path, e.g. `root[3].button.on`; empty for a script
+  /// The text ran as another text: where its lists start in that one, sorted by where they start
+  /// in the text that ran. Empty: the text ran as written.
+  std::vector<text_remap> remap;
 
   bool operator==(const source_origin &) const = default;
 };
 
 /// The file position of a text position (both 1-based) for a text from `origin`. Exact for a
 /// script file and a literal block, and for any style on the text's first line. A folded block or
-/// a flow scalar whose line breaks YAML folded maps lines after the first approximately.
+/// a flow scalar whose line breaks YAML folded maps lines after the first approximately. With a
+/// remap, the text position is a list's in the text that ran, first mapped to where the list is
+/// written; a position that starts no list there has no file position ({0, 0}).
 struct file_position {
   std::uint32_t line = 0;
   std::uint32_t column = 0;

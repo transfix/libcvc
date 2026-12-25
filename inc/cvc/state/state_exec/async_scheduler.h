@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cvc/state/state_exec/activation.h>
 #include <cvc/state/state_exec/async_stackless_evaluator.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/exec_router.h> // group_ref, route_entry (S2b)
@@ -506,6 +507,15 @@ public:
 
   /// Blocking wrappers: the same steps, with no coroutine frame.
   int sync_step();
+
+  /// How the last pick's process ended its step or run, as every slice-at-a-time runner says it
+  /// (activation.h, W-1): sliced while it has more to do, waiting with what it waits on, done when
+  /// it terminated, trapped when it failed or was killed. Its steps are what the pick charged the
+  /// process, as run() counts them. last_poll_pid() is whose: -1 before any pick, and after a pick
+  /// that found nothing to run or whose step threw. A record of the pick, read after it: nothing
+  /// is changed by it.
+  const poll_result &last_poll() const { return last_poll_; }
+  int last_poll_pid() const { return last_poll_pid_; }
   std::unordered_map<int, value_t> sync_run(std::optional<uint64_t> max_steps = std::nullopt,
                                             std::optional<double> max_time = std::nullopt);
   /// sync_run() without collecting the results: for a host that pumps the scheduler and reads
@@ -968,6 +978,10 @@ private:
   static_assert(std::atomic<bool>::is_always_lock_free, "stop() must not take a lock");
   uint64_t total_steps_ = 0;
   uint64_t step_charge_ = 0;      // the steps the last pick charged its process (run_loop's)
+  poll_result last_poll_;         // how the last pick's process ended it (last_poll)
+  int last_poll_pid_ = -1;        // whose: -1 for none
+  // Note how `proc`'s pick ended, in last_poll_: its status after the step or run.
+  void note_poll(const process &proc) noexcept;
   uint64_t priority_clamped_ = 0; // spawns clamped to the spawner's floor (note_priority_clamped)
 
   int current_pid_ = -1;

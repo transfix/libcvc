@@ -295,7 +295,9 @@ section left open, as CR2a settled it:
 - **The room and chat verbs** take a link's handle as ROOM, and on a `relay:` document its room's
   name. On a call link, `room-join` writes no presence. Chat on a room's name is read-only: posting
   takes `room-join`.
-- In arigl's conference mode a document has no `relay-open`; CR2b adds it there.
+- In arigl's conference mode a document has `relay-open` too (§3.2). The conference holds the
+  `relay:` link; once a document opens a link of its own, the conference sends only its own
+  participant.
 
 ### 3.2 Media on a link
 
@@ -611,6 +613,11 @@ Decided 2026-12-18, from the plan the spec writer reviewed:
   document loads, and a call rings later. The app writes `ID.from`, `ID.guest`, `ID.video`,
   `ID.group` and `ID.warn`, and shows the dialog with `ID.open` set to "1". Its args are `id` and
   `title`.
+- **A window's title is state as well** (2026-12-19). `call_window` and `call_incoming` each
+  show `ID.title` while it holds a non-empty value, such as "Call with Ada" written before
+  `call-join`, and otherwise their `title` arg (Call, Incoming call). It is the window's `bind:`
+  (ARIADNE_SPEC.md, `window:`), so every host draws it, and the window's identity, `ID_window`,
+  stays the same as the title changes.
 - **The ring:** `(call-incoming-step ID)` calls `(audio-tone "call-ring" ...)` each tick while the
   dialog is open, unless `ID.ring` is "0". `audio-tone` is new: a cadence of two tones, 1 s on and
   2 s off, fed into the app's one output (`media_output`'s mixer) just ahead of now, so it runs dry
@@ -623,10 +630,10 @@ Decided 2026-12-18, from the plan the spec writer reviewed:
     document left behind don't block a ring.
   - The 4 is the app's tree setting `ariadne.limits.audio_tones`, 1 to 64, read on every new tone.
     Anything else keeps 4, 0 included: there is no "no limit".
-  - The host sets it, or the parent document in its `state:` block,
-    `/ariadne.limits.audio_tones: 8` (a leading `/` is the app root there, §7.1). A sandboxed
-    document's app-root seeds are left out, and a program's writes stay in its own subtree, so a
-    mounted application can't raise it.
+  - The host sets it, or a document in its `state:` block, `/ariadne.limits.audio_tones: 8` (a
+    leading `/` is the app root there, §7.1), a mounted one included. A sandboxed document's
+    (`file:` or `remote:`) app-root seeds are left out, and a program's writes stay in its own
+    subtree, so a sandboxed application can't raise it.
 - **The tiles:** you first, then the others in pid order, at most 8 (a 9th and more are counted
   under them). A member's name comes only from its verified call token (`call.members.<pid>.name`),
   never from the relay's roster. A present member that doesn't verify shows "not verified: <why>",
@@ -658,8 +665,11 @@ Decided 2026-12-18, from the plan the spec writer reviewed:
 - **Tests:**
   - goldens of the call window at 1, 2, 5 and 8 members, and of the dialog (`cvcgl_ari_golden`,
     which now has the streaming widgets and an audio output that never opens);
+  - `call_titled`, a golden of both windows titled from `ID.title`. In `call_window_2`, the
+    call.title is empty, so the window keeps Call;
   - `ari_call_component`, the functions over fakes;
-  - `ari_run_call_{ftxui,tvision}`, a tmux walk of the terminal form;
+  - `ari_run_call_{ftxui,tvision}`, a tmux walk of the terminal form, with the window titled from
+    `call.title`;
   - `arisrv_calls_arigl`, whose two arigl members now join, step and leave through the component,
     with its window drawn.
 

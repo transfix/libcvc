@@ -218,7 +218,7 @@ Default wasm is single-threaded (ASYNCIFY; `thread_pool` yields 0 workers). Two 
 
 **DSL (control-plane only — never pulls frame bytes):**
 ```lisp
-(define s (stream-open {:kind "video_raw" :codec "rgba8" :w 1920 :h 1080}))
+(define s (stream-open (dict "kind" "video_raw" "codec" "rgba8" "w" 1920 "h" 1080)))
 (stream-info s)            ; descriptor + stats dict from the state tree
 (gl-bind-stream node s)    ; HOST action wires the C++ consumer to a GeometryNode texture
 (msg-recv "stream.evt")    ; lifecycle events (small dicts via post_message)

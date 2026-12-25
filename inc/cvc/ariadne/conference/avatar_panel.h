@@ -43,16 +43,29 @@ namespace conference {
 //                                      room's (its rules sections, world_rules.h)
 //   density, motion                    "985 kg/m^3: floats head-out"; "walking", "wading" or
 //                                      "swimming" (walker@2, OW9d)
-//   policy.{budget, push, power, reserve, carrying, empty, sustains}   the relay's rule, each a
-//                                      short value ("840 N"), with what it means as
+//   policy.{budget, push, power, reserve, refill, carrying, empty, sustains}   the relay's rule,
+//                                      each a short value ("840 N"), with what it means as
 //                                      policy.<line>_tip (for a tooltip)
-//   energy.{fraction, text, power, speed, state, line}   the reserve now (fraction 0..1 for a
+//   energy.{fraction, text, power, speed, state, line}   the battery now (fraction 0..1 for a
 //                                      bar; line: "spending, 549 W at 4.00 m/s")
-//   ledger.{start, refilled, work, carried, overflow, unpaid, corrections, now, residual,
-//           distance, time, exhausted, peak, per_km}            the books, as text
+//   energy.refill                      "300 W walking, from the room's reserve"
+//   room.{on, fraction, text, line}    the room's shared reserve (ARIADNE_WORLDS.md section
+//                                      18.13): "1" when it has one; fraction 0..1 for a bar;
+//                                      "512 kJ of 600 kJ"; "regains 1.5 kW; batteries ask 600 W,
+//                                      each gets all of it"
+//   ledger.{start, refilled, drawn, work, carried, overflow, unpaid, corrections, now, residual,
+//           distance, time, exhausted, peak, per_km}            the books, as text; drawn is
+//                                      what the battery kept of its refills (what it drew from
+//                                      the room's shared reserve)
 //   ledger.{balance, summary}          "balances (residual 0.000 J)"; "412 m in 2 min 05 s, ..."
 //   ledger.swam                        "40 m for 24.5 kJ" (swimming's share; "none" before)
 //   ledger.share.{work, carried, overflow}   each spending line's share of all spent (0..1)
+//   robot.on                           "1" for a robot (humanoid@1), "0" else; for a robot:
+//   robot.{source, power, peak, motors, copper, idle, drawn, charged, mass, cost, battery}
+//                                      what its motors draw (docs/MUJOCO.md "Energy"): ours when
+//                                      this client runs the robot, else the relay's
+//                                      (room_avatar.h, avatar_robot_energy); power and energy.power
+//                                      are then the robot's draw, not a stand-in box's
 //   history.{reserve, power, window}   the last samples (kJ, W), comma-separated, for plot:
 //   ready                              "1" once our avatar has a body to account for
 class avatar_panel {
@@ -78,6 +91,12 @@ public:
   const avatar_energy &energy() const { return _energy; }
   const std::deque<double> &reserve_history() const { return _reserve; }
   const std::deque<double> &power_history() const { return _power; }
+  // A robot (humanoid@1): whether it is one, whether its figures are here (and whose: this
+  // client's own robot, or the relay's), and the figures.
+  bool robot() const { return _robot; }
+  bool robot_figures() const { return _have_robot; }
+  bool robot_here() const { return _robot_here; }
+  const avatar_robot_energy &robot_energy() const { return _robot_energy; }
   // How many updates read the room's catalog: the first, then only those after its revision or
   // the room changed (tests).
   std::size_t catalog_reads() const { return _catalog_reads; }
@@ -95,9 +114,15 @@ private:
   avatar_energy_policy _policy;
   avatar_body _body;
   std::string _controller;   // the avatar's controller id (world_rules.h)
+  double _walk_speed = 2.0, _run_speed = 4.0;     // what its keys ask walking and running (m/s)
   avatar_motion _motion = avatar_motion::walking; // its last drive's (holon::motion)
   double _gravity = 9.80665; // m/s^2: the world's, what carrying a body along is priced by
   double _speed = 0.0;
+  bool _robot = false, _charged = false, _have_robot = false, _robot_here = false;
+  avatar_shared_policy _room_policy; // the room's shared reserve (world_rules::shared_reserve)
+  avatar_shared_reserve _room;
+  bool _have_room = false;
+  avatar_robot_energy _robot_energy;
   std::string _color, _accessory;
   std::deque<double> _reserve, _power;
   // What the look was resolved from: the catalog as of revision _catalog_rev in _look_room, and

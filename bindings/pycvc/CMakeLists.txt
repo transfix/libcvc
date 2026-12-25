@@ -364,6 +364,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_ariadne_server:test_pycvc_ariadne_server.py
              pycvc_gym:test_pycvc_gym.py
              pycvc_ariadne_harness:test_pycvc_ariadne_harness.py
+             pycvc_ariadne_harness_world:test_pycvc_ariadne_harness_world.py
              pycvc_ari_coverage:test_pycvc_ari_coverage.py
              pycvc_ariadne_bridge:test_pycvc_ariadne_bridge.py
              pycvc_net:test_pycvc_net.py

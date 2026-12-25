@@ -1,7 +1,8 @@
 // ari's testing features end to end (docs/ARIADNE.md "Testing a document"): (quit code) as the
 // exit status of check and snapshot, and `ari test` over passing, failing, quitting, timing-out
-// and networked documents, in its line and TAP forms; and `ari run` reporting a warning while the
-// document runs. The ari binary is run as a launcher would.
+// and networked documents, in its line and TAP forms, and scripted input (a test's keys and
+// clicks, and snapshot --input); and `ari run` reporting a warning while the document runs. The
+// ari binary is run as a launcher would.
 
 #include "../cvc/tests/local_http_server.h"
 #include "ari_run.h"
@@ -64,6 +65,27 @@ TEST(AriQuit, CheckAndSnapshotExitWithTheCode) {
                                  "  (if (= (int (state-get \"n\")) 2) (quit 5))\n"));
   EXPECT_EQ(ari("snapshot --frames 50 " + quoted(later)).status, 5);
   EXPECT_EQ(ari("info --json").status, 0); // info registers (quit) too and still exits 0
+}
+
+// An init: that fails fails `ari check`, as it does `arisrvx check --doc`: the document does not
+// start as written (ACV-9: 4.0.19 printed the error and exited 0). One that quit with a code first
+// keeps that code.
+TEST(AriQuit, CheckFailsADocumentWhoseInitFailed) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path bad = dir.write("bad.ari", doc("init: (assert (= 1 2) \"no seed\")\n"));
+  const AriRun c = ari("check " + quoted(bad));
+  EXPECT_EQ(c.status, 1) << c.output;
+  EXPECT_TRUE(has(c, "init: script failed: AssertionError: assertion failed: no seed")) << c.output;
+  EXPECT_TRUE(has(c, "ari check: " + bad.string() + ": its init: failed")) << c.output;
+  const fs::path quit = dir.write("quit.ari", doc("init: |\n"
+                                                  "  (quit 4)\n"
+                                                  "  (assert (= 1 2) \"after the quit\")\n"));
+  EXPECT_EQ(ari("check " + quoted(quit)).status, 4);
+  const fs::path good = dir.write("good.ari", doc("init: (state-set \"x\" \"1\")\n"));
+  const AriRun g = ari("check " + quoted(good));
+  EXPECT_EQ(g.status, 0) << g.output;
+  EXPECT_FALSE(has(g, "its init: failed")) << g.output;
 }
 
 TEST(AriTest, PassingDocumentsAndTheSummary) {
@@ -175,6 +197,122 @@ TEST(AriTest, AProgramMayRunAsLongAsTheTimeout) {
   EXPECT_NE(bad.status, 0) << bad.output;
   EXPECT_TRUE(has(bad, "--action-time needs a number of seconds, 0 or more, not 'soon'"))
       << bad.output;
+}
+
+// A program's step cap under `ari test` is a running app's, 5000 (ariadne.limits.action_max_steps):
+// --max-steps N sets it for the run, 0 for none, and a test's own max_steps: (the map form,
+// {run, max_steps}) sets it for that test, in place of the run's.
+TEST(AriTest, AStepCapForTheRunOrForOneTest) {
+  REQUIRE_ARI();
+  TempDir dir;
+  // Ten thousand turns of a loop: more than 5000 steps, whatever a turn costs; indented `in`.
+  const auto work = [](const std::string &in) {
+    return in + "(set n 0)\n" + in + "(for i (range 10000) (set n (+ n i)))\n" + in +
+           "(assert (= n 49995000))\n";
+  };
+  const fs::path run_cap = dir.write("run_cap.ari", doc("tests:\n  heavy: |\n" + work("    ")));
+  const AriRun capped = ari("test " + quoted(run_cap));
+  EXPECT_EQ(capped.status, 1) << capped.output;
+  EXPECT_TRUE(has(capped, "test 'heavy' did not complete: max_steps_exceeded")) << capped.output;
+  for (const char *n : {"10000000", "0"}) {
+    const AriRun raised = ari(std::string("test --max-steps ") + n + " " + quoted(run_cap));
+    EXPECT_EQ(raised.status, 0) << n << ": " << raised.output;
+  }
+  const AriRun bad = ari("test --max-steps lots " + quoted(run_cap));
+  EXPECT_NE(bad.status, 0) << bad.output;
+  EXPECT_TRUE(has(bad, "--max-steps needs a whole number of steps, 0 or more, not 'lots'"))
+      << bad.output;
+
+  // A test's own cap: the heavy one passes under it, the same work beside it is held to the run's.
+  const fs::path own = dir.write("own.ari", doc("tests:\n"
+                                                "  heavy:\n"
+                                                "    max_steps: 10000000\n"
+                                                "    run: |\n" +
+                                                work("      ") + "  light: |\n" + work("    ")));
+  const AriRun mixed = ari("test " + quoted(own));
+  EXPECT_EQ(mixed.status, 1) << mixed.output;
+  EXPECT_TRUE(has(mixed, "FAIL " + own.string() + " (2 tests, ")) << mixed.output;
+  EXPECT_TRUE(has(mixed, "test 'light' did not complete: max_steps_exceeded")) << mixed.output;
+  EXPECT_FALSE(has(mixed, "test 'heavy'")) << mixed.output;
+  EXPECT_EQ(ari("test --max-steps 0 " + quoted(own)).status, 0);
+  // ... and wins over the run's, a lower one too.
+  const fs::path tight =
+      dir.write("tight.ari", doc("tests:\n"
+                                 "  tight:\n"
+                                 "    max_steps: 50\n"
+                                 "    run: |\n"
+                                 "      (set n 0)\n"
+                                 "      (for i (range 10000) (set n (+ n i)))\n"));
+  const AriRun lower = ari("test --max-steps 0 " + quoted(tight));
+  EXPECT_EQ(lower.status, 1) << lower.output;
+  EXPECT_TRUE(has(lower, "test 'tight' did not complete: max_steps_exceeded")) << lower.output;
+}
+
+// An optional requires: entry the host lacks is the document's to cope with ((has? NAME) tells its
+// programs), so `ari test` reports it as a note and does not fail the document, alone or mounted.
+// So for the scene a host without one does not draw, when gl.scene is that entry. A required entry
+// still fails the load, and any other load warning still fails the document.
+TEST(AriTest, AnOptionalRequirementTheHostLacksIsANote) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const std::string scene = "scene:\n"
+                            "  nodes:\n"
+                            "    - node: board\n"
+                            "      source: { plane: { size: 1 } }\n";
+  const fs::path copes =
+      dir.write("copes.ari", doc("requires:\n"
+                                 "  - { name: gl.scene, optional: true }\n"
+                                 "  - { name: no-such-verb, optional: true }\n" +
+                                 scene +
+                                 "tests:\n"
+                                 "  without_it: |\n"
+                                 "    (assert (not (has? \"gl.scene\")))\n"
+                                 "    (assert (not (has? \"no-such-verb\")))\n"));
+  for (const char *how : {"", "--mounted "}) {
+    SCOPED_TRACE(how);
+    const AriRun r = ari(std::string("test ") + how + quoted(copes));
+    EXPECT_EQ(r.status, 0) << r.output;
+    EXPECT_TRUE(has(r, "ok   " + copes.string() + " (1 test, ")) << r.output;
+    EXPECT_TRUE(has(r, "\n     note: optional requirement gl.scene (")) << r.output;
+    // Mounted, a note names the module: "no-such-verb (module 'includes.doc') is not ...".
+    EXPECT_TRUE(has(r, "\n     note: optional requirement no-such-verb ")) << r.output;
+    EXPECT_TRUE(has(r, " is not available on this host\n")) << r.output;
+    EXPECT_FALSE(has(r, "declares a scene")) << r.output; // the gl.scene note says it
+    EXPECT_FALSE(has(r, "draws no scene")) << r.output;
+    EXPECT_TRUE(has(r, "ari test: 1 document, 0 failed")) << r.output;
+  }
+  const AriRun tap = ari("test --tap " + quoted(copes));
+  EXPECT_EQ(tap.status, 0) << tap.output;
+  EXPECT_TRUE(has(tap, "ok 1 - " + copes.string() + " # 1 test, ")) << tap.output;
+  EXPECT_TRUE(has(tap, "\n# note: optional requirement no-such-verb is not available on this host"))
+      << tap.output;
+
+  // A scene it does not say it copes without is still a warning.
+  const fs::path silent = dir.write("silent.ari", doc(scene + "tests:\n  t: (assert true)\n"));
+  const AriRun s = ari("test " + quoted(silent));
+  EXPECT_EQ(s.status, 1) << s.output;
+  EXPECT_TRUE(has(s, "load warning: AppRuntime.load: ")) << s.output;
+  EXPECT_TRUE(has(s, "declares a scene but no SceneAdapter is set; scene ignored")) << s.output;
+  // A required entry the host lacks fails the load.
+  const fs::path needs = dir.write(
+      "needs.ari", doc("requires: [gl.scene]\n" + scene + "tests:\n  t: (assert true)\n"));
+  const AriRun n = ari("test " + quoted(needs));
+  EXPECT_EQ(n.status, 1) << n.output;
+  EXPECT_TRUE(has(n, "load failed: this host does not provide what the document requires: "
+                     "gl.scene"))
+      << n.output;
+  // An optional entry beside a real warning: the warning fails it, and the note is still said.
+  const fs::path both = dir.write("both.ari", "root:\n"
+                                              "  - text: hi\n"
+                                              "requires:\n"
+                                              "  - { name: no-such-verb, optional: true }\n"
+                                              "tests:\n"
+                                              "  t: (assert true)\n");
+  const AriRun b = ari("test " + quoted(both));
+  EXPECT_EQ(b.status, 1) << b.output;
+  EXPECT_TRUE(has(b, "FAIL " + both.string())) << b.output;
+  EXPECT_TRUE(has(b, "load warning: no meta.min_libcvc")) << b.output;
+  EXPECT_TRUE(has(b, "note: optional requirement no-such-verb")) << b.output;
 }
 
 TEST(AriTest, TapAndUsage) {
@@ -312,6 +450,133 @@ TEST(AriTest, AModulesOnTickRuns) {
   EXPECT_TRUE(has(f, ".includes.b' resident")) << f.output;
 }
 
+// §13 scripted input: a tests: case written as a list of steps plays keys, text and clicks through
+// the terminal UI, so a test presses a button, types into a field and reads what the screen
+// shows, with no terminal. A step that never happens fails the test with the step, why, and the
+// screen as it was; a malformed one is a load warning. snapshot --input plays the same steps
+// before it prints the frame.
+namespace {
+const std::string kCounter = "meta: {min_libcvc: 4.0.19}\n"
+                             "init: (state-set \"ui.n\" 0)\n"
+                             "root:\n"
+                             "  - text: count\n"
+                             "    bind: ui.n\n"
+                             "  - button: Add\n"
+                             "    id: add\n"
+                             "    on: (state-set \"ui.n\" (+ 1 (int (state-get \"ui.n\"))))\n"
+                             "  - input_text: Name\n"
+                             "    id: name\n"
+                             "    bind: ui.name\n";
+} // namespace
+
+TEST(AriTest, ScriptedInputPlaysThroughTheUi) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path p = dir.write(
+      "counter.ari", kCounter + "tests:\n"
+                                "  clicks:\n"
+                                "    - click: add\n"
+                                "    - click: {text: Add}\n"
+                                "    - wait: {text: \"count: 2\"}\n"
+                                "    - run: (assert (= (int (state-get \"ui.n\")) 2))\n"
+                                "  keys:\n"
+                                "    - click: name\n"
+                                "    - type: Ada\n"
+                                "    - key: Return\n"
+                                "    - wait: (= (state-get \"ui.name\") \"Ada\")\n"
+                                "  program: (assert (= (state-get \"ui.name\") \"Ada\"))\n");
+  const AriRun r = ari("test " + quoted(p));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, "ok   " + p.string() + " (3 tests, ")) << r.output;
+}
+
+TEST(AriTest, ScriptedInputFailures) {
+  REQUIRE_ARI();
+  TempDir dir;
+  // A wait that never comes true: the step, why, and the screen, in the line form and in TAP.
+  const fs::path never = dir.write("never.ari", kCounter + "tests:\n"
+                                                           "  never:\n"
+                                                           "    - click: add\n"
+                                                           "    - wait: {text: \"count: 5\", "
+                                                           "timeout: 0.5}\n");
+  const AriRun r = ari("test " + quoted(never));
+  EXPECT_EQ(r.status, 1) << r.output;
+  EXPECT_TRUE(has(r, "test 'never' failed at step 2, wait: {text: \"count: 5\", timeout: 0.5}: "
+                     "not on the screen after 0.5 s"))
+      << r.output;
+  EXPECT_TRUE(has(r, "the screen:")) << r.output;
+  EXPECT_TRUE(has(r, "| ") && has(r, "count: 1")) << r.output; // the frame, after the one click
+  const AriRun tap = ari("test --tap " + quoted(never));
+  EXPECT_EQ(tap.status, 1) << tap.output;
+  EXPECT_TRUE(has(tap, "\n# the screen:\n# | ")) << tap.output; // every line a TAP comment
+
+  // No widget with the id; an expression that stays false; a run: step that raises.
+  struct Case {
+    const char *name;
+    const char *steps;
+    const char *says;
+  };
+  const Case cases[] = {
+      {"no_id", "    - click: {id: nope, timeout: 0.3}\n",
+       "failed at step 1, click: {id: nope, timeout: 0.3}: no widget with that id on the screen "
+       "after 0.3 s"},
+      {"false", "    - wait: {until: (= 1 2), timeout: 0.3}\n", "still false after 0.3 s"},
+      {"raises", "    - run: (assert false \"in a step\")\n",
+       "failed at step 1, run: AssertionError: assertion failed: in a step"},
+  };
+  for (const Case &c : cases) {
+    SCOPED_TRACE(c.name);
+    const fs::path q =
+        dir.write(std::string(c.name) + ".ari", kCounter + "tests:\n  t:\n" + c.steps);
+    const AriRun f = ari("test " + quoted(q));
+    EXPECT_EQ(f.status, 1) << f.output;
+    EXPECT_TRUE(has(f, c.says)) << f.output;
+  }
+
+  // A step that is not one: a load warning, and the test is left out.
+  const fs::path typo = dir.write("typo.ari", kCounter + "tests:\n"
+                                                         "  typo:\n"
+                                                         "    - key: Entr\n"
+                                                         "  fine: (assert true)\n");
+  const AriRun t = ari("test " + quoted(typo));
+  EXPECT_EQ(t.status, 1) << t.output;
+  EXPECT_TRUE(has(t, "tests: 'typo' step 1: 'Entr' is not a key")) << t.output;
+}
+
+TEST(AriSnapshot, InputPlaysAScriptFirst) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path p = dir.write("counter.ari", kCounter);
+  const fs::path good = dir.write("good.yaml", "- click: add\n"
+                                               "- click: add\n"
+                                               "- click: name\n"
+                                               "- type: Ada\n"
+                                               "- wait: {text: \"count: 2\"}\n");
+  const AriRun r = ari("snapshot --input " + quoted(good) + " " + quoted(p));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, "count: 2")) << r.output;
+  EXPECT_TRUE(has(r, "Ada")) << r.output; // typed into the field, shown in the frame
+
+  const fs::path stuck = dir.write("stuck.yaml", "- wait: {text: never shown, timeout: 0.3}\n");
+  const AriRun f = ari("snapshot --input " + quoted(stuck) + " " + quoted(p));
+  EXPECT_EQ(f.status, 1) << f.output;
+  EXPECT_TRUE(has(f, "count: 0")) << f.output; // the frame it stopped on
+  EXPECT_TRUE(has(f, "--input " + stuck.string() +
+                         ": step 1, wait: {text: never shown, timeout: 0.3}: not on the screen "
+                         "after 0.3 s"))
+      << f.output;
+
+  const fs::path bad = dir.write("bad.yaml", "- press: Tab\n");
+  const AriRun b = ari("snapshot --input " + quoted(bad) + " " + quoted(p));
+  EXPECT_EQ(b.status, 2) << b.output;
+  EXPECT_TRUE(has(b, "step 1: 'press' is not a step: key, type, click")) << b.output;
+  EXPECT_EQ(ari("snapshot --input " + quoted(dir.path / "missing.yaml") + " " + quoted(p)).status,
+            2);
+  const AriRun usage = ari("test --input " + quoted(good) + " " + quoted(p));
+  EXPECT_EQ(usage.status, 2) << usage.output;
+  EXPECT_TRUE(has(usage, "--input is for ari snapshot")) << usage.output;
+}
+
 #ifndef _WIN32
 // docs/ARIADNE.md §2.4: `ari run` reports a warning while the document runs. Its on_tick: fails
 // once (and is restarted); the document never quits. While ari is still running the warning is
@@ -414,4 +679,36 @@ TEST(AriPack, PacksPinsSignsAndChecks) {
   EXPECT_EQ(ari("pack a b").status, 2);
   EXPECT_EQ(ari("pack --bogus x").status, 2);
   EXPECT_EQ(ari("pack " + quoted(dir.path / "missing")).status, 1);
+}
+
+// ari fmt (docs/CLEW.md, "Converting a file") end to end: --stdout, --check and writing in place,
+// and a bad command line. ariadne_fmt_test has the cases.
+TEST(AriFmt, ConvertsADocumentInPlace) {
+  if (!has(ari("info"), ".ari loader (yaml-cpp)        yes"))
+    GTEST_SKIP() << "ari lacks yaml-cpp";
+  TempDir dir;
+  const fs::path path = dir.path / "doc.ari";
+  const std::string sexp = "meta: { name: t }\ninit: (state-set \"a\" 1)\n";
+  const std::string clew = "meta: { name: t }\ndsl: clew\ninit: state-set \"a\" 1\n";
+  std::ofstream(path, std::ios::binary) << sexp;
+  const auto text = [&path] {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  AriRun r = ari("fmt --to clew --stdout " + quoted(path));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_EQ(r.output, clew);
+  r = ari("fmt --check --to clew " + quoted(path));
+  EXPECT_EQ(r.status, 1) << r.output;
+  EXPECT_TRUE(has(r, "would change")) << r.output;
+  EXPECT_EQ(text(), sexp);
+  r = ari("fmt --to clew " + quoted(path));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_EQ(text(), clew);
+  r = ari("fmt --to sexp " + quoted(path));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_EQ(text(), sexp);
+  EXPECT_EQ(ari("fmt --to lisp " + quoted(path)).status, 2);
+  EXPECT_EQ(ari("fmt").status, 2);
+  EXPECT_TRUE(has(ari("fmt --help"), "usage: ari fmt"));
 }

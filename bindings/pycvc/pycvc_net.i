@@ -268,6 +268,8 @@ PyObject *dispatch_lists(const cvc::net::net_batch &batch, PyTypeObject *frame_t
       if (item == nullptr || PyList_Append(reloads, item) < 0)
         goto fail_item;
       break;
+    case T::connected: // a client connection's (N4): Python has no connect() yet
+      break;
     }
     Py_XDECREF(item);
     continue;
@@ -435,6 +437,7 @@ PYCVC_NET_VALUE(cvc::net::listener_options, cvc::net::inbound_limits, limits)
 PYCVC_NET_VALUE(cvc::net::listener_options, cvc::net::tls_options, tls)
 PYCVC_NET_VALUE(cvc::net::net_event, cvc::net::conn_info, info)
 PYCVC_NET_VALUE(cvc::net::net_stats, cvc::net::net_counters, engine)
+PYCVC_NET_VALUE(cvc::net::net_stats, cvc::net::net_counters, clients)
 PYCVC_NET_VALUE(cvc::net::net_stats::listener_stats, cvc::net::net_counters, counters)
 %ignore cvc::net::framing::pause_after;
 %ignore cvc::net::net_stats::listeners;
@@ -495,6 +498,11 @@ PYCVC_NET_VALUE(cvc::net::net_stats::listener_stats, cvc::net::net_counters, cou
 %ignore cvc::net::net_engine::listen;
 %ignore cvc::net::net_engine::reload_tls; // reload_tls(listener, tls=None), below
 %ignore cvc::net::net_engine::set_notify(std::function<void()>);
+// Client connections (N4) come to Python later, with their own options' keywords.
+%ignore cvc::net::net_engine::connect;
+%ignore cvc::net::client_options;
+%ignore cvc::net::client_tls_options;
+%ignore cvc::net::tls_verify;
 %rename(_stop) cvc::net::net_engine::stop;
 // The payload overloads: Python bytes are copied once either way, by the string_view ones.
 %ignore cvc::net::net_engine::send(conn_id, payload);

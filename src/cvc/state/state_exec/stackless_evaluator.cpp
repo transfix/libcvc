@@ -48,9 +48,9 @@ stackless_evaluator::stackless_evaluator(environment_ptr global_env)
 namespace {
 // The special forms' names (read-only data).
 constexpr std::string_view kSpecialFormNames[] = {
-    "if",       "begin", "while", "for",   "set",      "quote", "lambda", "return",
-    "yield",    "break", "let",   "defun", "defmacro", "eval",  "root",   "super",
-    "defclass", "try",   "raise", "and",   "or",       "<-",    "<<-",    "ref"};
+    "if",    "begin", "while", "for",      "set",  "quote", "lambda", "return",   "yield",
+    "break", "let",   "defun", "defmacro", "eval", "root",  "super",  "defclass", "try",
+    "raise", "and",   "or",    "<-",       "<<-",  "ref",   "&&",     "||"};
 } // namespace
 
 std::set<std::string> stackless_evaluator::all_special_forms() {
@@ -262,7 +262,8 @@ const value_t *callee_of(const eval_frame &frame, const std::string &name) {
 
 // A form call's native_site (S2a.7): the callee's name, as a string that outlives the step.
 const char *form_call_site(const std::string &callee) {
-  for (const char *c : {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr})
+  for (const char *c :
+       {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr, detail::kSetAt})
     if (callee == c)
       return c;
   return "native";

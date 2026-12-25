@@ -1,9 +1,12 @@
+#include "code_pages.h" // the single-byte code pages of string.encode and bytes.decode
 #include "number_compare.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h> // the sliced work of the materializers
+#include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/stdlib.h>
 #include <cvc/state/state_exec/utf8.h> // SE-1: codepoint-correct length/index/slice
 #include <memory>
@@ -658,6 +661,193 @@ private:
   std::string out_;
 };
 
+// bytes.decode in a single-byte code page (code_pages.h): every byte is one code point, so it
+// never fails. A first pass counts the UTF-8 the result takes, for the allocation check; the
+// second writes it.
+class page_decode_job final : public stdlib_job {
+public:
+  page_decode_job(std::string_view bytes, code_pages::page p)
+      : stdlib_job("bytes.decode"), b_(bytes), page_(p) {}
+
+  // All of it: the second pass starts again from the first byte.
+  void own_inputs() override { own(b_, store_); }
+
+  bool step(std::size_t budget) override {
+    slice sl = begin(budget);
+    if (!counted_) {
+      while (pos_ < b_.size()) {
+        if (sl.spent())
+          return false;
+        const std::size_t start = pos_, end = pos_ + sl.bytes(b_.size() - pos_);
+        for (; pos_ < end; ++pos_)
+          need_ = sat_add(
+              need_, utf8_size(code_pages::decode(page_, static_cast<unsigned char>(b_[pos_]))));
+        sl.count_bytes(pos_ - start);
+      }
+      eval_alloc_check(ctx_, need_, "bytes.decode");
+      out_.reserve(need_);
+      counted_ = true;
+      pos_ = 0;
+    }
+    while (pos_ < b_.size()) {
+      if (sl.spent())
+        return false;
+      const std::size_t start = pos_, end = pos_ + sl.bytes(b_.size() - pos_);
+      for (; pos_ < end; ++pos_)
+        utf8::encode(code_pages::decode(page_, static_cast<unsigned char>(b_[pos_])), out_);
+      sl.count_bytes(pos_ - start);
+    }
+    return true;
+  }
+
+  value_t result() override { return value_t(std::move(out_)); }
+
+private:
+  // Every code point of a single-byte page is in the BMP.
+  static std::size_t utf8_size(char32_t cp) { return cp < 0x80 ? 1 : cp < 0x800 ? 2 : 3; }
+
+  std::string_view b_;
+  code_pages::page page_;
+  std::string store_;
+  std::size_t pos_ = 0;
+  std::size_t need_ = 0;
+  bool counted_ = false;
+  std::string out_;
+};
+
+// string.encode in a single-byte code page: a byte for each code point, so never more than the
+// string's own UTF-8. A code point the page has no byte for is a ValueError, or with `replace` a
+// `?`.
+class page_encode_job final : public stdlib_job {
+public:
+  page_encode_job(std::string_view s, code_pages::page p, bool replace)
+      : stdlib_job("string.encode"), s_(s), page_(p), replace_(replace) {
+    out_.reserve(s.size());
+  }
+
+  void own_inputs() override {
+    own(s_, store_, pos_);
+    pos_ = 0;
+  }
+
+  bool step(std::size_t budget) override {
+    slice sl = begin(budget);
+    while (pos_ < s_.size()) {
+      if (sl.spent())
+        return false;
+      const std::size_t start = pos_, end = pos_ + sl.bytes(s_.size() - pos_);
+      while (pos_ < end) {
+        char32_t cp;
+        std::size_t len;
+        if (!utf8::decode(s_, pos_, cp, len)) {
+          cp = utf8::kReplacement;
+          len = 1;
+        }
+        const int b = code_pages::encode(page_, cp);
+        if (b < 0 && !replace_) {
+          char hex[16];
+          std::snprintf(hex, sizeof hex, "U+%04X", static_cast<unsigned>(cp));
+          throw dsl_error("ValueError", std::string("string.encode: ") + hex +
+                                            " has no byte in this code page (with "
+                                            "{\"errors\" \"replace\"} it is written as ?)");
+        }
+        out_.push_back(static_cast<char>(b < 0 ? '?' : b));
+        pos_ += len;
+      }
+      sl.count_bytes(pos_ - start);
+    }
+    return true;
+  }
+
+  value_t result() override { return make_bytes(std::move(out_)); }
+
+private:
+  std::string_view s_;
+  code_pages::page page_;
+  bool replace_;
+  std::string store_;
+  std::size_t pos_ = 0;
+  std::string out_;
+};
+
+// bytes.from-list: a list of ints 0-255 as bytes.
+class from_list_job final : public stdlib_job {
+public:
+  explicit from_list_job(list_ptr list) : stdlib_job("bytes.from-list"), list_(std::move(list)) {
+    out_.reserve(list_->size());
+  }
+
+  bool step(std::size_t budget) override {
+    slice sl = begin(budget);
+    while (i_ < list_->size()) {
+      if (sl.spent())
+        return false;
+      const value_t &v = (*list_)[i_];
+      const auto *n = std::get_if<int64_t>(&v.v);
+      if (!n)
+        throw dsl_error("TypeError", "bytes.from-list: element " + std::to_string(i_) + " is " +
+                                         v.type_name() + ", not an int 0-255");
+      if (*n < 0 || *n > 255)
+        throw dsl_error("ValueError", "bytes.from-list: element " + std::to_string(i_) + " is " +
+                                          std::to_string(*n) + ", not 0-255");
+      out_.push_back(static_cast<char>(static_cast<unsigned char>(*n)));
+      ++i_;
+      sl.count(1);
+    }
+    return true;
+  }
+
+  value_t result() override { return make_bytes(std::move(out_)); }
+
+private:
+  list_ptr list_;
+  std::size_t i_ = 0;
+  std::string out_;
+};
+
+// bytes.to-list: each byte as an int 0-255.
+class to_list_job final : public stdlib_job {
+public:
+  explicit to_list_job(std::string_view b) : stdlib_job("bytes.to-list"), b_(b) {
+    out_.reserve(b.size());
+  }
+
+  void own_inputs() override {
+    own(b_, store_, pos_);
+    pos_ = 0;
+  }
+
+  bool step(std::size_t budget) override {
+    slice sl = begin(budget);
+    while (pos_ < b_.size()) {
+      if (sl.spent())
+        return false;
+      out_.emplace_back(static_cast<int64_t>(static_cast<unsigned char>(b_[pos_++])));
+      sl.count(1);
+    }
+    return true;
+  }
+
+  value_t result() override { return make_list(std::move(out_)); }
+
+private:
+  std::string_view b_;
+  std::string store_;
+  std::size_t pos_ = 0;
+  std::vector<value_t> out_;
+};
+
+// The encoding argument `args[i]` of string.encode or bytes.decode: utf-8 when it is absent.
+code_pages::page encoding_arg(std::span<const value_t> args, std::size_t i, const char *who) {
+  if (args.size() <= i)
+    return code_pages::page::utf8;
+  const std::string &name = as_string(args[i], who);
+  if (const auto p = code_pages::find(name))
+    return *p;
+  throw dsl_error("ValueError", std::string(who) + ": unsupported encoding '" + name + "' (" +
+                                    code_pages::kSupported + ")");
+}
+
 // collections.map / filter: one call of `fn` per element.
 class map_job final : public stdlib_job {
 public:
@@ -1286,16 +1476,29 @@ void stdlib_registry::register_string_module() {
   });
 
   // SE-3: string.encode — the text->binary crossing. state_exec strings are already UTF-8, so
-  // encoding to utf-8 just re-tags the same bytes as `bytes`. Only utf-8 is supported.
+  // encoding to utf-8 just re-tags the same bytes as `bytes`. A single-byte code page
+  // (code_pages.h) writes a byte a code point; one it lacks is an error, unless the options say
+  // {"errors" "replace"}, which writes `?` for it.
   register_function("string", "string.encode", [](call_args args) -> value_t {
     expect_min(args, 1, "string.encode");
     auto &s = as_string(args[0], "string.encode");
-    if (args.size() > 1) {
-      auto &enc = as_string(args[1], "string.encode");
-      if (enc != "utf-8" && enc != "utf8" && enc != "UTF-8")
-        throw std::runtime_error("string.encode: unsupported encoding '" + enc + "' (only utf-8)");
+    const code_pages::page p = encoding_arg(args, 1, "string.encode");
+    bool replace = false;
+    if (args.size() > 2 && !std::holds_alternative<std::monostate>(args[2].v)) {
+      const dict_ptr opts =
+          as_dict_ptr(args[2], "string.encode", "the options are a dict ({\"errors\" ...})");
+      for (const auto &kv : *opts) {
+        if (kv.first != "errors")
+          continue;
+        const auto *e = std::get_if<std::string>(&kv.second.v);
+        if (!e || (*e != "strict" && *e != "replace"))
+          throw dsl_error("ValueError", "string.encode: errors is \"strict\" or \"replace\"");
+        replace = *e == "replace";
+      }
     }
-    return run_data_job(args.context(), std::make_unique<copy_job>("string.encode", s));
+    if (p == code_pages::page::utf8)
+      return run_data_job(args.context(), std::make_unique<copy_job>("string.encode", s));
+    return run_data_job(args.context(), std::make_unique<page_encode_job>(s, p, replace));
   });
 }
 
@@ -1349,18 +1552,33 @@ void stdlib_registry::register_bytes_module() {
     return run_data_job(args.context(), std::make_unique<concat_job>(std::move(parts), total));
   });
 
-  // bytes.decode — binary->text. Only utf-8; the bytes MUST be valid UTF-8 (strict, like Python's
-  // bytes.decode default) or it errors rather than yielding an invalid string.
+  // bytes.decode — binary->text. In utf-8 (the default) the bytes MUST be valid UTF-8 (strict,
+  // like Python's bytes.decode default) or it errors rather than yielding an invalid string. A
+  // single-byte code page (code_pages.h) decodes every byte, one the page leaves undefined to the
+  // C1 control of the same value, so the bytes encode back to themselves.
   register_function("bytes", "bytes.decode", [](call_args args) -> value_t {
     expect_min(args, 1, "bytes.decode");
     auto &b = as_bytes(args[0], "bytes.decode");
-    if (args.size() > 1) {
-      auto &enc = as_string(args[1], "bytes.decode");
-      if (enc != "utf-8" && enc != "utf8" && enc != "UTF-8")
-        throw std::runtime_error("bytes.decode: unsupported encoding '" + enc + "' (only utf-8)");
-    }
-    // A string holding the validated UTF-8 bytes.
-    return run_data_job(args.context(), std::make_unique<decode_job>(b));
+    const code_pages::page p = encoding_arg(args, 1, "bytes.decode");
+    if (p == code_pages::page::utf8) // a string holding the validated UTF-8 bytes
+      return run_data_job(args.context(), std::make_unique<decode_job>(b));
+    return run_data_job(args.context(), std::make_unique<page_decode_job>(b, p));
+  });
+
+  // bytes.from-list / bytes.to-list — bytes from values 0-255 and back (a key computed byte by
+  // byte, a checksum).
+  register_function("bytes", "bytes.from-list", [](call_args args) -> value_t {
+    expect_exact(args, 1, "bytes.from-list");
+    list_ptr lst = as_list_ptr(args[0], "bytes.from-list");
+    eval_alloc_check(args.context(), lst->size(), "bytes.from-list");
+    return run_data_job(args.context(), std::make_unique<from_list_job>(std::move(lst)));
+  });
+
+  register_function("bytes", "bytes.to-list", [](call_args args) -> value_t {
+    expect_exact(args, 1, "bytes.to-list");
+    auto &b = as_bytes(args[0], "bytes.to-list");
+    eval_alloc_check(args.context(), list_bytes(b.size()), "bytes.to-list");
+    return run_data_job(args.context(), std::make_unique<to_list_job>(b));
   });
 }
 

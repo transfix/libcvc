@@ -54,6 +54,7 @@
 #include <cvc/ariadne/conference/room_lane.h>       // the pose lane + lane signaling
 #include <cvc/ariadne/conference/room_media_intrinsics.h> // room_relay_tick
 #include <cvc/ariadne/conference/room_net.h>        // per-participant + room link-quality stats
+#include <cvc/ariadne/conference/room_people.h>     // room_people_relay (the document's people)
 #include <cvc/ariadne/conference/room_pose_relay.h> // room_pose_relay (avatar pose snapshots)
 #include <cvc/ariadne/conference/room_rules.h>      // the world's rules (write_room_rules)
 #include <cvc/ariadne/conference/room_rungs.h>      // each viewer's video rung, adapted to its link
@@ -71,6 +72,7 @@
 #include <cvc/ariadne/stream/stream_relay.h>
 #include <cvc/ariadne/stream_intrinsics.h> // a server document's streams and rasters
 #include <cvc/ariadne/uri.h>               // cvc://worlds/... (register_cvc_uri_handler)
+#include <cvc/ariadne/world_people.h>      // WorldPeople: their count at the start
 #include <cvc/ariadne/world_rules.h>       // the world: block (world_rules_from)
 #include <cvc/ariadne/world_vehicles.h>    // ... and how many it runs
 #include <cvc/core/app.h>
@@ -110,6 +112,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -309,9 +312,11 @@ int main(int argc, char **argv) {
   //                              sends it again. Three wrong passwords from an address or a client
   //                              lock it out for 30 s, twice as long after each further one. An
   //                              admin may call server.clients, server.client ID, server.kick ID,
-  //                              server.ban / server.unban ID, server.rename ID NAME and
-  //                              server.limits ID {...}, and has the role admin in arisrvx's
-  //                              ctx.principal. Unset: rcon is off
+  //                              server.ban / server.unban ID, server.rename ID NAME,
+  //                              server.limits ID {...} and server.rules TEXT (a world: block
+  //                              amending the room's rules, a controller's own policy among
+  //                              them, from half a second on), and
+  //                              has the role admin in arisrvx's ctx.principal. Unset: rcon is off
   //   --rcon-plaintext           take rcon over a connection without TLS from another host too
   //                              (default: only TLS, or the loopback)
   // Transport security for native clients (ARIADNE_SCRIPTING_HOSTS.md §6.5.7; not an S7 switch):
@@ -366,13 +371,19 @@ int main(int argc, char **argv) {
   // Clients (docs/roadmap/ARISRV_IDENTITY.md, ID1). The relay keeps a record of each client it
   // has seen, under a client id: a salted hash of its device id, or of its addresses when it sends
   // none. A record holds its username, its device tag and a log of its connections (addresses,
-  // opened, closed, active). They are kept under arisrv.clients, which no client is sent, for this
-  // run only. A participant's profile.name is the relay's: a client asks for a name with
-  // (room-call "server.set" (dict "username" N)), which room-join does, and (room-call
-  // "server.whoami") answers its own record.
+  // opened, closed, active). They are kept under arisrv.clients, which no client is sent. A
+  // participant's profile.name is the relay's: a client asks for a name with (room-call
+  // "server.set" (dict "username" N)), which room-join does, and (room-call "server.whoami")
+  // answers its own record. Without the two files below, ids and names are this run's only.
   //   --clients-max N            the records kept (default 4096); past it, the client that left
   //                              longest ago is forgotten
   //   --client-log-max N         the connections kept in each record's log (default 32)
+  //   --identity-salt-file PATH  the salt client ids are hashed with, made at first start (owner-
+  //                              only), so a device keeps its client id across a restart
+  //   --clients-file PATH        keep each client's id, username, first and last seen and ban in
+  //                              PATH (owner-only), saved as they change and at exit, read at
+  //                              start, so a returning client keeps its name across a restart.
+  //                              Needs --identity-salt-file
   // Per-viewer video (§5j; not an S7 switch). The relay sends each viewer every camera at a rung --
   // full (as sent), half or quarter (re-encoded smaller here, media_rungs.h), thumb (quarter at
   // 2 fps) or off -- adapted to that viewer's link (room_rung_controller). Audio is always sent.
@@ -485,6 +496,8 @@ int main(int argc, char **argv) {
   std::string streamMaxArg = "8", streamWindowMaxArg = "4194304", streamQueueMaxArg = "16777216",
               streamOpensArg = "60", streamChunkMaxArg = "262144";
   std::string clientsMaxArg = "4096", clientLogMaxArg = "32";
+  std::string identitySaltFile, clientsFile;
+  bool identitySaltFlag = false, clientsFileFlag = false; // given, even with no path
   std::string callKeysFile, callIssuer, callAudience,
       callMaxMembersArg = "8", callRoomsMaxArg = "64", callGraceArg = "30", callKbpsArg = "1500";
   bool callKeysFlag = false; // --call-keys was given (even with no path)
@@ -658,6 +671,12 @@ int main(int argc, char **argv) {
       clientsMaxArg = next("");
     } else if (!std::strcmp(a, "--client-log-max")) {
       clientLogMaxArg = next("");
+    } else if (!std::strcmp(a, "--identity-salt-file")) {
+      identitySaltFlag = true;
+      identitySaltFile = next("");
+    } else if (!std::strcmp(a, "--clients-file")) {
+      clientsFileFlag = true;
+      clientsFile = next("");
     } else if (!std::strcmp(a, "--set")) {
       std::pair<std::string, std::string> kv;
       const char *v = next("");
@@ -700,6 +719,15 @@ int main(int argc, char **argv) {
       !check_count("--clients-max", clientsMaxArg, clientsMax) ||
       !check_count("--client-log-max", clientLogMaxArg, clientLogMax))
     return 2;
+  if ((identitySaltFlag && identitySaltFile.empty()) || (clientsFileFlag && clientsFile.empty())) {
+    std::fprintf(stderr, "arisrv: --identity-salt-file and --clients-file need a path\n");
+    return 2;
+  }
+  if (clientsFileFlag && !identitySaltFlag) {
+    // Under a new salt every id is new: the saved records would never match a client.
+    std::fprintf(stderr, "arisrv: --clients-file needs --identity-salt-file\n");
+    return 2;
+  }
   if (clientsMax < 1 || clientLogMax < 1) {
     std::fprintf(stderr, "arisrv: --clients-max and --client-log-max must be at least 1\n");
     return 2;
@@ -1069,6 +1097,11 @@ int main(int argc, char **argv) {
   // scoped by it, and a document that does not parse stops arisrv here. It runs once the room is
   // up (below the seeding).
   std::unique_ptr<cvc::ariadne::ServerDocument> serverDoc;
+  // The server document's world held while this thread steps it (the holon's step, the document's
+  // drain) and reads it (its entities, what it has on, its wakes), so arisrvx's Python reaches it
+  // between them (host.entities, a WorldEntities that takes it: AppRuntime::set_world_hold).
+  const std::shared_ptr<cvc::ariadne::world_worker::hold_state> docWorldHold =
+      cvc::ariadne::world_worker::make_hold();
   if (docFlag) {
     if (docPath.empty()) {
       std::fprintf(stderr, "arisrv: --doc expects a path\n");
@@ -1087,6 +1120,7 @@ int main(int argc, char **argv) {
       docPath = found.canonical;
     }
     serverDoc = std::make_unique<cvc::ariadne::ServerDocument>(app, room);
+    serverDoc->runtime().set_world_hold(docWorldHold);
     std::vector<std::string> warnings;
     if (const std::string error = serverDoc->read(docPath, &warnings); !error.empty()) {
       std::fprintf(stderr, "arisrv: --doc: %s\n", error.c_str());
@@ -1920,55 +1954,67 @@ int main(int argc, char **argv) {
   // by its round trip); the tree's copy of the poses is written every kTreePoseSteps steps
   // (1 Hz), for late joiners and the log -- and an avatar standing still is re-stamped there only
   // every kTreePoseHeartbeatS, since the stream's own heartbeat is what keeps clients' clocks.
-  cvc::ariadne::holon_config roomCfg = cvc::ariadne::room_holon_config(simHz);
-  roomCfg.mujoco_menagerie = menagerieArg;
-  cvc::ariadne::holon server_holon(cvc::ariadne::holon_role::server, roomCfg);
+  // The room holon's config at a rate: the room's, with the robots' MuJoCo Menagerie.
+  const auto room_config_at = [&](double hz) {
+    cvc::ariadne::holon_config cfg = cvc::ariadne::room_holon_config(hz);
+    cfg.mujoco_menagerie = menagerieArg;
+    return cfg;
+  };
+  // Behind a pointer: server.sim-hz builds it again at another rate (restart_rate, below).
+  std::unique_ptr<cvc::ariadne::holon> server_holon = std::make_unique<cvc::ariadne::holon>(
+      cvc::ariadne::holon_role::server, room_config_at(simHz));
   std::printf("[arisrv] avatar physics: %s\n",
-              server_holon.physics() ? "Jolt rigid bodies" : "kinematic (no Jolt in this build)");
+              server_holon->physics() ? "Jolt rigid bodies" : "kinematic (no Jolt in this build)");
   constexpr int kRoomSubsteps = 12;
   constexpr auto kRoomStep = std::chrono::microseconds(16667); // x kRoomSubsteps = the 200 ms pass
   constexpr std::uint64_t kTreePoseSteps = 60;
   constexpr double kTreePoseHeartbeatS = 5.0;
-  cvc::ariadne::conference::room_pose_relay::config pose_cfg;
-  pose_cfg.heartbeat_ticks =
-      static_cast<std::uint64_t>(std::llround(1.0 / server_holon.clock().fixed_dt()));
-  pose_cfg.push_interval_ticks = cvc::ariadne::conference::aoi_pose_push_interval_ticks(
-      aoiParams, 1.0 / server_holon.clock().fixed_dt());
-  pose_cfg.keyframe_ticks = 2 * pose_cfg.heartbeat_ticks;
-  // A near entity at most 30 times a second, at any rate (4 ticks at 120 Hz, 2 at 60).
-  pose_cfg.entity_interval_ticks = static_cast<std::uint64_t>(
-      std::max(1LL, std::llround(1.0 / (30.0 * server_holon.clock().fixed_dt()))));
-  // The room's entities by distance, with the area of interest's radii (off: every one near).
-  if (aoi_relay) {
-    pose_cfg.entity_near_m = aoiParams.inner_enter_m;
-    pose_cfg.entity_far_m = aoiParams.middle_enter_m;
-    // Each viewer's area of interest for the entities (section 18.7): --entity-aoi-m, else the
-    // document's server: entity_aoi_m:, else 250 m. Out past the radius plus a margin for the
-    // area of interest's downgrade dwell, so one at the edge does not flicker.
-    constexpr double kEntityAoiDefaultM = 250.0;
-    const double r = entityAoiM >= 0.0 ? entityAoiM
-                     : serverDoc && serverDoc->block().entity_aoi_m >= 0.0
-                         ? serverDoc->block().entity_aoi_m
-                         : kEntityAoiDefaultM;
-    if (r > 0.0) {
-      pose_cfg.entity_enter_m = r;
-      pose_cfg.entity_exit_m = r + std::max(10.0, 0.1 * r);
-      pose_cfg.entity_dwell_ticks = static_cast<std::uint64_t>(std::llround(
-          std::max(0.0, aoiParams.downgrade_dwell_s) / server_holon.clock().fixed_dt()));
-      std::printf("[arisrv] entities: area of interest %.0f m (out past %.0f m)\n", r,
-                  pose_cfg.entity_exit_m);
-    } else {
-      std::printf("[arisrv] entities: every one to every viewer (--entity-aoi-m 0)\n");
+  // The pose stream's cadences in the holon's ticks (again for a new rate: restart_rate).
+  const auto pose_config_at = [&](double dt) {
+    cvc::ariadne::conference::room_pose_relay::config pose_cfg;
+    pose_cfg.heartbeat_ticks = static_cast<std::uint64_t>(std::llround(1.0 / dt));
+    pose_cfg.push_interval_ticks =
+        cvc::ariadne::conference::aoi_pose_push_interval_ticks(aoiParams, 1.0 / dt);
+    pose_cfg.keyframe_ticks = 2 * pose_cfg.heartbeat_ticks;
+    // A near entity at most 30 times a second, at any rate (4 ticks at 120 Hz, 2 at 60).
+    pose_cfg.entity_interval_ticks =
+        static_cast<std::uint64_t>(std::max(1LL, std::llround(1.0 / (30.0 * dt))));
+    // The room's entities by distance, with the area of interest's radii (off: every one near).
+    if (aoi_relay) {
+      pose_cfg.entity_near_m = aoiParams.inner_enter_m;
+      pose_cfg.entity_far_m = aoiParams.middle_enter_m;
+      // Each viewer's area of interest for the entities (section 18.7): --entity-aoi-m, else the
+      // document's server: entity_aoi_m:, else 250 m. Out past the radius plus a margin for the
+      // area of interest's downgrade dwell, so one at the edge does not flicker.
+      constexpr double kEntityAoiDefaultM = 250.0;
+      const double r = entityAoiM >= 0.0 ? entityAoiM
+                       : serverDoc && serverDoc->block().entity_aoi_m >= 0.0
+                           ? serverDoc->block().entity_aoi_m
+                           : kEntityAoiDefaultM;
+      if (r > 0.0) {
+        pose_cfg.entity_enter_m = r;
+        pose_cfg.entity_exit_m = r + std::max(10.0, 0.1 * r);
+        pose_cfg.entity_dwell_ticks = static_cast<std::uint64_t>(
+            std::llround(std::max(0.0, aoiParams.downgrade_dwell_s) / dt));
+        std::printf("[arisrv] entities: area of interest %.0f m (out past %.0f m)\n", r,
+                    pose_cfg.entity_exit_m);
+      } else {
+        std::printf("[arisrv] entities: every one to every viewer (--entity-aoi-m 0)\n");
+      }
     }
-  }
-  cvc::ariadne::conference::room_pose_relay pose_relay(pose_cfg);
+    return pose_cfg;
+  };
+  cvc::ariadne::conference::room_pose_relay pose_relay(
+      pose_config_at(server_holon->clock().fixed_dt()));
   pose_relay.add_transport(&state_tp);
 #if CVC_ENABLE_WS
   pose_relay.add_transport(&ws_tp);
 #endif
   std::uint64_t room_steps = 0;
   const auto pump_room = [&] {
-    cvc::ariadne::server_pump(server_holon, app, room, -1.0, room_steps % kTreePoseSteps == 0,
+    // The holon steps the server document's world (attach_world): held while it does.
+    const cvc::ariadne::world_worker::frame_lock held(docWorldHold);
+    cvc::ariadne::server_pump(*server_holon, app, room, -1.0, room_steps % kTreePoseSteps == 0,
                               kTreePoseHeartbeatS);
   };
   // Fan the relay's OWN room-tree writes -- the room_leave retractions, room_relay_tick's
@@ -2027,6 +2073,9 @@ int main(int argc, char **argv) {
   // into the room tree when they change, before this step's drain publishes it, and their poses
   // ride the viewers' pose snapshots.
   cvc::ariadne::conference::room_entity_relay entity_relay;
+  // And its people (OW3: world: avatars: start:), bodies in the server holon: who they are in the
+  // room's people section, their poses beside the vehicles'.
+  cvc::ariadne::conference::room_people_relay people_relay;
   const auto room_step = [&] {
     const double now_s =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - room_start).count();
@@ -2042,20 +2091,33 @@ int main(int argc, char **argv) {
       bridge_step();
 #endif
     chat->step(now_s);
+    // The server document's world held while this step reads it (arisrvx's Python reaches it
+    // between steps).
+    cvc::ariadne::world_worker::frame_lock docHeld(docWorldHold);
     const cvc::ariadne::SceneWorld *docWorld =
         serverDoc ? serverDoc->runtime().scene_world() : nullptr;
-    const std::vector<cvc::ariadne::pose_subject> &entities =
+    const std::vector<cvc::ariadne::pose_subject> &vehicles =
         entity_relay.step(app, room, docWorld ? docWorld->vehicles() : nullptr);
+    const std::vector<cvc::ariadne::pose_subject> &people =
+        people_relay.step(app, room, docWorld ? docWorld->people() : nullptr, *server_holon);
+    std::vector<cvc::ariadne::pose_subject> both;
+    if (!people.empty()) {
+      both.reserve(vehicles.size() + people.size());
+      both = vehicles;
+      both.insert(both.end(), people.begin(), people.end());
+    }
+    const std::vector<cvc::ariadne::pose_subject> &entities = people.empty() ? vehicles : both;
     // What the document's world has on (its world, its generated worlds' params), for clients
     // that build the same document (ARIADNE_WORLDS.md section 18.5, OW5f).
     if (docWorld)
       cvc::ariadne::publish_world_on(app, room, *docWorld);
-    wake_relay.step(app, room, docWorld, server_holon);
-    cvc::ariadne::conference::relay_room_step(shard, planes, aoi_relay.get(), server_holon, now_s,
+    wake_relay.step(app, room, docWorld, *server_holon);
+    docHeld = {};
+    cvc::ariadne::conference::relay_room_step(shard, planes, aoi_relay.get(), *server_holon, now_s,
                                               trimJournal);
     const std::shared_ptr<const cvc::ariadne::conference::aoi_snapshot> tiers =
         aoi_relay ? aoi_relay->snapshot() : nullptr;
-    pose_relay.step(server_holon, room_steps++, tiers.get(), &entities);
+    pose_relay.step(*server_holon, room_steps++, tiers.get(), &entities);
   };
   const char *room_debug_env = std::getenv("CVC_ARISRV_ROOM_DEBUG");
   const bool room_debug =
@@ -2083,7 +2145,50 @@ int main(int argc, char **argv) {
   clientOpts.room = room;
   clientOpts.max_clients = static_cast<std::size_t>(clientsMax);
   clientOpts.max_connections = static_cast<std::size_t>(clientLogMax);
+  if (identitySaltFlag) {
+    std::string why;
+    if (!client_registry::salt_file(identitySaltFile, clientOpts.salt, why)) {
+      std::fprintf(stderr, "arisrv: --identity-salt-file: %s\n", why.c_str());
+      return 2;
+    }
+  }
   client_registry clients(clientOpts);
+  // The clients a previous run saved, then the file rewritten at once: a file arisrv cannot write
+  // stops it here, not at the first client.
+  std::uint64_t clientsSaved = 0;
+  double clientsSavedAt = 0.0;
+  bool clientsSaveFailed = false;
+  if (clientsFileFlag) {
+    std::error_code ec;
+    if (std::filesystem::exists(std::filesystem::path(clientsFile), ec)) {
+      std::ifstream in(std::filesystem::path(clientsFile), std::ios::binary);
+      std::stringstream text;
+      text << in.rdbuf();
+      const std::size_t n = clients.restore(text.str());
+      std::printf("[arisrv] clients: %zu restored from %s\n", n, clientsFile.c_str());
+    }
+    if (!client_registry::write_file(clientsFile, clients.saved())) {
+      std::fprintf(stderr, "arisrv: --clients-file: cannot write '%s'\n", clientsFile.c_str());
+      return 2;
+    }
+    clientsSaved = clients.saved_changes();
+  }
+  // Save the clients when they changed, at most every kClientsSaveS, and with FORCE (at exit).
+  constexpr double kClientsSaveS = 5.0;
+  const auto save_clients = [&](double now_s, bool force) {
+    if (!clientsFileFlag || clients.saved_changes() == clientsSaved ||
+        (!force && now_s - clientsSavedAt < kClientsSaveS))
+      return;
+    const std::uint64_t at = clients.saved_changes();
+    if (client_registry::write_file(clientsFile, clients.saved())) {
+      clientsSaved = at;
+      clientsSaveFailed = false;
+    } else if (!clientsSaveFailed) {
+      std::fprintf(stderr, "[arisrv] clients: cannot write %s; will retry\n", clientsFile.c_str());
+      clientsSaveFailed = true;
+    }
+    clientsSavedAt = now_s;
+  };
   const auto client_links = [&] {
     std::vector<cvc::state_link_report> links = state_tp.link_reports();
 #if CVC_ENABLE_WS
@@ -2195,9 +2300,9 @@ int main(int argc, char **argv) {
     rconf::write_room_rules(app, room, rules);
     // Where avatars start and come back (ARISRV_SCENES SC1): the document's world: spawns:, which
     // the relay alone uses (the room carries no spawns).
-    server_holon.set_avatar_spawns(rules.spawns);
+    server_holon->set_avatar_spawns(rules.spawns);
     rconf::write_room_clock(app, room, simHz);
-    const double quantum = server_holon.clock().fixed_dt();
+    const double quantum = server_holon->clock().fixed_dt();
     std::printf("[arisrv] clock: %.0f Hz (%s): every holon in the room steps %.4f s, and a "
                 "world's vehicles navigate every %d steps (%.4f s)\n",
                 simHz, simHzFrom.c_str(), quantum, cvc::sim_tick_quanta(quantum),
@@ -2253,7 +2358,7 @@ int main(int argc, char **argv) {
     // Its world on the room's clock (ARIADNE_WORLDS.md section 18.9): the load builds it at simHz
     // (SceneWorld::use_vehicle_clock), whatever its scene: clock: says, so the holon can run it.
     serverDoc->runtime().add_load_hook(
-        [simHz](cvc::ariadne::LoadResult &lr, const std::string &) { lr.scene.clock.hz = simHz; });
+        [&simHz](cvc::ariadne::LoadResult &lr, const std::string &) { lr.scene.clock.hz = simHz; });
     try {
       for (const std::string &w : serverDoc->load(docPath))
         std::printf("[arisrv] server document: %s\n", w.c_str());
@@ -2265,21 +2370,27 @@ int main(int argc, char **argv) {
                   docPath.c_str(), serverDoc->prefix().c_str(),
                   published.empty() ? "nothing" : (published + " (to every client)").c_str());
       // Its world, run here: the vehicles it starts with go to every client as the room's
-      // entities (room_entities.h).
+      // entities (room_entities.h). Held: arisrvx's program may reach it already.
+      const cvc::ariadne::world_worker::frame_lock held(docWorldHold);
       if (const cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world())
         if (const cvc::ariadne::WorldVehicles *v = w->vehicles())
           std::printf("[arisrv] server document's world: %zu vehicles of %zu archetypes running, "
                       "sent to every client as the room's entities\n",
                       v->size(), v->archetypes().size());
+      if (const cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world())
+        if (const cvc::ariadne::WorldPeople *p = w->people())
+          std::printf("[arisrv] server document's world: %zu people of its own walking (their "
+                      "driver nav@1), sent to every client as the room's people\n",
+                      p->size());
       // One world (ARIADNE_WORLDS.md section 18.2): the holon runs the document's world on its
       // clock, and the avatars are bodies in it beside the vehicles, so they meet.
       if (cvc::ariadne::SceneWorld *w = serverDoc->runtime().scene_world()) {
         std::string why;
-        if (server_holon.attach_world(w, &why)) {
+        if (server_holon->attach_world(w, &why)) {
           serverDoc->runtime().set_world_external(true);
           std::printf("[arisrv] one world: the avatars are in the server document's physics "
                       "world beside its bodies and vehicles, on the holon's clock (%.0f Hz)\n",
-                      1.0 / server_holon.clock().fixed_dt());
+                      1.0 / server_holon->clock().fixed_dt());
         } else {
           std::printf("[arisrv] server document's world: not the holon's (%s), so the avatars and "
                       "its bodies do not meet\n",
@@ -2313,6 +2424,14 @@ int main(int argc, char **argv) {
   //                                 server.kick ID, server.ban ID, server.unban ID,
   //                                 server.rename ID NAME, server.limits ID {key value ...}. ID is
   //                                 a client id, or the pid of one of its connections.
+  //   server.sim-hz HZ              an admin's: the world's rate changed while the relay runs
+  //                                 (ARIADNE_WORLDS.md section 18.9): at the next pass the world
+  //                                 restarts at HZ (its bodies and vehicles where the document puts
+  //                                 them), the holon is built again at it carrying every avatar on
+  //                                 where it stands, and every client builds its holon again from
+  //                                 the room's clock. Ticks carry on counting. Answers {hz, from,
+  //                                 restarted} (restarted false at the rate it runs at).
+  double pendingHz = 0.0; // server.sim-hz's, for the next pass (restart_rate)
   const auto server_call = [&](const cvc::ariadne::conference::room_call_request &r) {
     namespace se = cvc::state_exec;
     // The links as they are now, not as the last pass saw them: a call that came before a pass
@@ -2448,9 +2567,94 @@ int main(int argc, char **argv) {
     const bool admin_call =
         r.fn == "server.clients" || r.fn == "server.calls" || r.fn == "server.client" ||
         r.fn == "server.kick" || r.fn == "server.ban" || r.fn == "server.unban" ||
-        r.fn == "server.rename" || r.fn == "server.limits" || r.fn == "server.regenerate";
+        r.fn == "server.rename" || r.fn == "server.limits" || r.fn == "server.regenerate" ||
+        r.fn == "server.sim-hz" || r.fn == "server.rules";
     if (admin_call && !clients.is_admin(r.pid)) {
       calls->fail(r, "forbidden", r.fn + " is an admin's: log in with server.rcon first");
+      return;
+    }
+    if (r.fn == "server.sim-hz") {
+      double hz = 0.0;
+      if (const se::list_ptr *l = std::get_if<se::list_ptr>(&r.args.v); l && *l && !(*l)->empty()) {
+        const se::value_t &a = (**l)[0];
+        if (const std::int64_t *i = std::get_if<std::int64_t>(&a.v))
+          hz = static_cast<double>(*i);
+        else if (const double *d = std::get_if<double>(&a.v))
+          hz = *d;
+        else if (const std::string *t = std::get_if<std::string>(&a.v))
+          hz = std::atof(t->c_str());
+      }
+      if (!(hz == std::floor(hz)) || !cvc::sim_rate_valid(hz)) {
+        calls->fail(r, "invalid",
+                    "server.sim-hz takes a whole number of ticks a second from " +
+                        std::to_string(static_cast<int>(cvc::kSimRateMin)) + " to " +
+                        std::to_string(static_cast<int>(cvc::kSimRateMax)));
+        return;
+      }
+      const double now = pendingHz > 0.0 ? pendingHz : simHz;
+      const bool restarts = std::fabs(hz - now) > 1e-9;
+      if (restarts)
+        pendingHz = hz;
+      calls->result(r.pid, r.id,
+                    se::make_dict({{"hz", se::value_t(static_cast<std::int64_t>(hz))},
+                                   {"from", se::value_t(static_cast<std::int64_t>(now))},
+                                   {"restarted", se::value_t(restarts)}}));
+      return;
+    }
+    if (r.fn == "server.rules") {
+      // (room-call "server.rules" TEXT): the room's rules changed while it runs. TEXT is a world:
+      // block's content as a document writes it (YAML; JSON is YAML too), amending the rules in
+      // force (amend_world_block): a room policy key given replaces that key; a controller named
+      // is amended, each param and each key of its own policy: given replacing that one (~ gives
+      // a policy key back to the room), the rest kept; archetypes: replaces the list, spawns: the
+      // spawns. vehicles: is the document's alone (a relay's vehicles are made at its start).
+      // Checked as a document's rules are: one that does not hold changes nothing. The four
+      // sections are published at rules_activation_tick, half a second ahead, and every holon,
+      // this relay's and each client's, switches on that tick (WD2). The reply: the tick, and
+      // what the block had that is not a rule.
+      const std::string text = arg_str(0);
+      if (text.empty()) {
+        calls->fail(r, "invalid",
+                    "server.rules takes a world: block's text, e.g. \"avatars: { policy: { "
+                    "max_speed: 3 } }\"");
+        return;
+      }
+      cvc::ariadne::Value block;
+      std::string why;
+      if (!cvc::ariadne::parse_value(text, block, &why)) {
+        calls->fail(r, "invalid", "server.rules: " + why);
+        return;
+      }
+      if (block.is_map() && block.find("vehicles")) {
+        calls->fail(r, "invalid",
+                    "server.rules: vehicles: are the document's (a relay makes them at its start)");
+        return;
+      }
+      cvc::ariadne::world_rules next = rules;
+      std::vector<std::string> warnings;
+      if (std::string e = cvc::ariadne::amend_world_block(block, next, &warnings); !e.empty()) {
+        calls->fail(r, "invalid", "server.rules: " + e);
+        return;
+      }
+      const std::uint64_t at = rconf::rules_activation_tick(server_holon->tick());
+      rules = next;
+      rconf::write_room_rules(app, room, rules, at);
+      server_holon->set_avatar_spawns(rules.spawns);
+      const cvc::ariadne::avatar_energy_policy &e = rules.policy.energy;
+      std::printf("[arisrv] rcon: client %s changes the rules from tick %llu: avatars are %s on "
+                  "%s, at most %.1f m/s; energy %s\n",
+                  clients.identity_key(r.pid).c_str(), static_cast<unsigned long long>(at),
+                  rules.avatar().id.c_str(), rules.controller().id.c_str(), rules.policy.max_speed,
+                  e.enabled ? "on" : "off");
+      for (const std::string &w : warnings)
+        std::printf("[arisrv] rules: %s\n", w.c_str());
+      std::fflush(stdout);
+      std::vector<se::value_t> said;
+      for (const std::string &w : warnings)
+        said.push_back(se::value_t(w));
+      calls->result(r.pid, r.id,
+                    se::make_dict({{"at", se::value_t(static_cast<std::int64_t>(at))},
+                                   {"warnings", se::make_list(std::move(said))}}));
       return;
     }
     if (r.fn == "server.regenerate") {
@@ -2861,12 +3065,123 @@ int main(int argc, char **argv) {
 #endif
     if (!serverDoc || docFailed)
       return;
-    serverDoc->step(server_holon.tick(), server_holon.clock().t());
+    serverDoc->step(server_holon->tick(), server_holon->clock().t());
     if (serverDoc->should_close() && !signals.stop_requested()) {
       std::printf("[arisrv] the server document asked to stop (quit %d)\n", serverDoc->exit_code());
       std::fflush(stdout);
       signals.request_stop();
     }
+  };
+  // Each room step's cost -- the document's step (its world at the room's rate, the navigators),
+  // the server pump (the holon) and the room step (entities, the room tree, the pose stream) --
+  // for the minute's line (ARIADNE_WORLDS.md section 18.7: what 120 Hz costs on the relay).
+  struct room_step_cost {
+    std::vector<double> total, doc, pump, room;        // ms, since the last line
+    cvc::ariadne::WorldVehicles::navigator_timing nav; // at the last line
+  } stepCost;
+  const auto timed_room_step = [&] {
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    doc_step();
+    const auto t1 = clk::now();
+    pump_room();
+    const auto t2 = clk::now();
+    room_step();
+    const auto t3 = clk::now();
+    const auto ms = [](clk::time_point a, clk::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    if (stepCost.total.size() < 8192) { // a minute is 3600
+      stepCost.total.push_back(ms(t0, t3));
+      stepCost.doc.push_back(ms(t0, t1));
+      stepCost.pump.push_back(ms(t1, t2));
+      stepCost.room.push_back(ms(t2, t3));
+    }
+  };
+  const auto log_room_step_cost = [&] {
+    if (stepCost.total.empty())
+      return;
+    std::vector<double> sorted = stepCost.total;
+    std::sort(sorted.begin(), sorted.end());
+    const auto at = [&](double q) {
+      return sorted[std::min(sorted.size() - 1, static_cast<std::size_t>(q * sorted.size()))];
+    };
+    const auto mean = [](const std::vector<double> &v) {
+      double sum = 0.0;
+      for (double x : v)
+        sum += x;
+      return v.empty() ? 0.0 : sum / static_cast<double>(v.size());
+    };
+    std::printf("[arisrv] room step: %zu, p50 %.2f p99 %.2f max %.2f ms (of 16.67) | doc %.2f "
+                "pump %.2f room %.2f ms mean",
+                sorted.size(), at(0.5), at(0.99), sorted.back(), mean(stepCost.doc),
+                mean(stepCost.pump), mean(stepCost.room));
+    const cvc::ariadne::SceneWorld *w = serverDoc ? serverDoc->runtime().scene_world() : nullptr;
+    if (const cvc::ariadne::WorldVehicles *v = w ? w->vehicles() : nullptr) {
+      const cvc::ariadne::WorldVehicles::navigator_timing now = v->navigator_time();
+      const std::uint64_t ticks = now.ticks - std::min(now.ticks, stepCost.nav.ticks);
+      const double secs = now.seconds - std::min(now.seconds, stepCost.nav.seconds);
+      std::printf(" | navigator %llu tick(s), %.2f ms mean", static_cast<unsigned long long>(ticks),
+                  ticks ? 1000.0 * secs / static_cast<double>(ticks) : 0.0);
+      stepCost.nav = now;
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+    stepCost.total.clear();
+    stepCost.doc.clear();
+    stepCost.pump.clear();
+    stepCost.room.clear();
+  };
+  // server.sim-hz: the world's rate changed while the relay runs (ARIADNE_WORLDS.md section 18.9).
+  // The holon's rate is fixed when it is built, so it is built again: every avatar carried on
+  // where it stands (drivers on foot), the document's world restarted at the new rate (its bodies
+  // and vehicles where the document puts them, the navigators' tick whole steps of it), the clock
+  // carrying on from the old one's tick so the pose stream and the clients' intents stay in order,
+  // every viewer's stream restarted with a keyframe, and the room's clock section rewritten, from
+  // which every client builds its holon again (holon_sync's on_room_clock).
+  const auto restart_rate = [&](double hz) {
+    const auto t0 = std::chrono::steady_clock::now();
+    // The document's world is restarted and attached again: held, as a step holds it (arisrvx's
+    // Python reaches it between steps through host.entities).
+    const cvc::ariadne::world_worker::frame_lock held(docWorldHold);
+    const double from = simHz;
+    const std::vector<cvc::ariadne::carried_participant> carried =
+        cvc::ariadne::carry_participants(*server_holon);
+    cvc::ariadne::avatar_shared_reserve shared; // the room's (ARIADNE_WORLDS.md section 18.13)
+    const bool has_shared =
+        server_holon->shared_reserve(shared) && server_holon->rules().shared_reserve.enabled;
+    const std::uint64_t tick = server_holon->tick();
+    cvc::ariadne::SceneWorld *w =
+        serverDoc && !docFailed ? serverDoc->runtime().scene_world() : nullptr;
+    const bool attached = w && server_holon->attached_world() == w;
+    server_holon.reset(); // first: it lets go of the world
+    simHz = hz;
+    if (serverDoc && !docFailed)
+      serverDoc->runtime().restart_world_at(hz);
+    server_holon =
+        std::make_unique<cvc::ariadne::holon>(cvc::ariadne::holon_role::server, room_config_at(hz));
+    server_holon->clock().seek_tick(tick + 1);
+    server_holon->set_avatar_spawns(rules.spawns);
+    if (attached) {
+      std::string why;
+      if (!server_holon->attach_world(w, &why))
+        std::printf("[arisrv] clock: the world is not the holon's at %.0f Hz (%s)\n", hz,
+                    why.c_str());
+    }
+    cvc::ariadne::restore_participants(*server_holon, carried);
+    if (has_shared) // at its level, as each battery at its own (not refilled by the restart)
+      server_holon->set_shared_reserve(shared.level);
+    // The minute's room-step line counts the navigators' ticks from the restarted world's count.
+    if (const cvc::ariadne::WorldVehicles *v = w ? w->vehicles() : nullptr)
+      stepCost.nav = v->navigator_time();
+    pose_relay.restart(pose_config_at(server_holon->clock().fixed_dt()));
+    rconf::write_room_clock(app, room, hz);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[arisrv] clock: %.0f Hz (was %.0f; server.sim-hz): the world restarted, %zu "
+                "avatar(s) carried on, from tick %llu (%.1f ms)\n",
+                hz, from, carried.size(), static_cast<unsigned long long>(tick + 1), ms);
+    std::fflush(stdout);
   };
   // The room steps on a fixed 50 ms grid (sleep_until, not sleep_for after each step's work), so
   // pose samples leave evenly spaced: a client shows each peer a fixed delay behind its newest
@@ -3062,10 +3377,13 @@ int main(int argc, char **argv) {
     cvc::ariadne::conference::room_relay_tick(app, room, relay, relayed);
     // Advance the authoritative avatar holon and write each participant's pose, then fan them out
     // at once: the pose writes are local shard mutations, and the housekeeping below would
-    // otherwise make this step's samples later than the other three's.
-    doc_step();
-    pump_room();
-    room_step();
+    // otherwise make this step's samples later than the other three's. A rate server.sim-hz asked
+    // for first (restart_rate).
+    if (pendingHz > 0.0) {
+      restart_rate(pendingHz);
+      pendingHz = 0.0;
+    }
+    timed_room_step();
     // CVC_ARISRV_ROOM_DEBUG=1: every ~5 s, log the room as the server holds it -- each present
     // participant's authoritative position and its proposed intent -- so replication across the
     // gRPC and WebSocket planes can be checked from the relay without a client.
@@ -3126,6 +3444,7 @@ int main(int argc, char **argv) {
       clients.update(links, now_s, clients_wall());
       for (const client_registry::link_ref &l : clients.take_banned_links())
         kick_link(l, "banned", "ban");
+      save_clients(now_s, false);
       // Where each new native connection is: the program's @host.geolocate, off this loop.
       {
         std::vector<client_registry::to_locate> asked = clients.take_to_locate();
@@ -3209,6 +3528,7 @@ int main(int argc, char **argv) {
       if (detail || (publish && net_ticks % 300 < netPublishTicks)) {
         std::printf("[arisrv] net: %d link(s) | in %.1f kb/s | out %.1f kb/s\n", total.links,
                     total.in_kbps, total.out_kbps);
+        log_room_step_cost();
         if (detail)
           for (const cvc::state_link_report &r : links) {
             const auto it = rates.find(cvc::state_link_rate_meter::key_of(r));
@@ -3261,8 +3581,9 @@ int main(int argc, char **argv) {
     if (room_debug && ++room_debug_ticks % 25 == 0) {
       const auto roster = cvc::ariadne::conference::room_roster(app, room);
       std::printf("[arisrv] room '%s': %zu present, holon tick %llu, %llu intent(s) vetoed\n",
-                  room.c_str(), roster.size(), static_cast<unsigned long long>(server_holon.tick()),
-                  static_cast<unsigned long long>(server_holon.vetoes()));
+                  room.c_str(), roster.size(),
+                  static_cast<unsigned long long>(server_holon->tick()),
+                  static_cast<unsigned long long>(server_holon->vetoes()));
       for (const auto &p : roster) {
         cvc::physics::body_state s;
         std::uint64_t t = 0;
@@ -3373,9 +3694,7 @@ int main(int argc, char **argv) {
     // poses between the loop's slower housekeeping.
     for (int i = 1; i < kRoomSubsteps && relay_running(); ++i) {
       wait_room_step();
-      doc_step();
-      pump_room();
-      room_step();
+      timed_room_step();
     }
     wait_room_step();
   }
@@ -3407,6 +3726,7 @@ int main(int argc, char **argv) {
 
   std::printf("[arisrv] shutting down (relayed %zu stream(s), %llu frames forwarded)\n",
               relay.stream_count(), static_cast<unsigned long long>(relay.frames_forwarded()));
+  save_clients(clients_now(), true); // the names and last seen as of now
   // The AOI first, while the transports still run: it clears the media gates and the registry
   // filters it installed. Chat too: it unsubscribes from the shard's message bus.
   aoi_relay.reset();
