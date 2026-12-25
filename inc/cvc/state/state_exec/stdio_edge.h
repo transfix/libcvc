@@ -53,8 +53,8 @@ class stdio_pump;
 /// - Lines (the default): each message ends at a '\n', which it keeps, so the messages rejoin to
 ///   exactly the input. A line that reaches `max` bytes without one is cut there.
 /// - Bytes: what was read, in pieces of at most `max` bytes.
-/// - On a console (Windows), a CRLF becomes LF, and a line that is exactly ^Z (Ctrl-Z) ends the
-///   input. On a pipe or a file 0x1A is data (R1).
+/// - On a console (Windows), a CRLF (or any run of CRs before the LF) becomes LF, and a line
+///   that is exactly ^Z (Ctrl-Z) ends the input. On a pipe or a file 0x1A is data (R1).
 class stdio_splitter {
 public:
   explicit stdio_splitter(bool bytes = false, std::size_t max = kStdioCapacityBytes,
@@ -68,6 +68,8 @@ public:
   std::optional<std::string> finish();
 
   bool ended() const noexcept { return ended_; }
+  /// The bytes of a line not yet ended (always fewer than the maximum).
+  std::size_t held() const noexcept { return partial_.size(); }
 
 private:
   bool bytes_;

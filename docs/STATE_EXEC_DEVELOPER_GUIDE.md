@@ -2787,6 +2787,28 @@ consumer leaves stdout full and `print` waits; a consumer that leaves (`close_ou
 makes the next `print` raise. `stdin_used()` says when a program has asked for input, so an edge
 reads none it wasn't asked for.
 
+The OS half is a `stdio_edge` ([`stdio_edge.h`](../inc/cvc/state/state_exec/stdio_edge.h)): a
+reader thread on fd 0, started only once a program uses stdin and reading at most 64 KiB ahead,
+and one writer thread for fds 1 and 2, each with a 64 KiB queue. stdin arrives as lines, each
+with its `\n` and cut at 64 KiB, or with `stdin_bytes` as bytes chunks of at most 64 KiB. Toward
+a terminal the writer escapes C0 and C1 controls (S3) unless `raw`, carrying a CR and a cut UTF-8
+sequence between messages; toward a pipe or a file bytes pass unchanged, LF staying LF on
+Windows. A write that fails (EPIPE) marks the output gone, and SIGPIPE is held in the writer's
+own mask. `run_with_stdio(sched, pump, edge)` runs a sync scheduler with both halves until
+nothing is left to run, then writes out what stdout and stderr hold, however long the consumer
+takes: the edge's threads wake it with a posted query, so a full buffer costs no idle wait.
+
+```cpp
+cvc::state_exec::stdio_edge edge(options);           // fds 0, 1 and 2
+cvc::state_exec::stdio_pump pump(sched, {"stdin", "stdout", "stderr"});
+opts.stdio = pump.binding();
+const int pid = sched.execute(script, opts);
+cvc::state_exec::run_with_stdio(sched, pump, edge);  // then edge.write / edge.shutdown
+```
+
+Order is kept within one name, not across them: with `2>&1`, an `eprint` can come out before
+the `print` made just before it.
+
 A process with a binding can't be snapshotted or migrated yet (`move_refusal::channel_flow`).
 
 ### Sleeping
