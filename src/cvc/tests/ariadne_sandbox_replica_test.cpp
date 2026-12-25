@@ -965,7 +965,8 @@ TEST(MountWriteGateWorld, WhileItRunsItsInputsPassAndTheRestIsItsWorlds) {
         "apps.x.vehicles.spawn.request", "apps.x.vehicles.selected",
         "apps.x.entities.7.intent.steer", "apps.x.entities.car.pose.matrix",
         "apps.x.entities.poses", "apps.x.spawns.pick.seq", "apps.x.spawns.accept.request",
-        "apps.x.physics.enabled", "apps.x.scene.world.source"})
+        "apps.x.physics.enabled", "apps.x.physics.bodies.lift.pose.x",
+        "apps.x.physics.bodies.lift.pose.matrix", "apps.x.scene.world.source"})
     EXPECT_EQ(refusal(in), "") << in;
   const std::pair<const char *, const char *> owned[] = {
       {"apps.x.vehicles.fleets.swarm.count", "vehicles"}, // the world writes it
@@ -979,6 +980,8 @@ TEST(MountWriteGateWorld, WhileItRunsItsInputsPassAndTheRestIsItsWorlds) {
       {"apps.x.spawns.points.0.x", "spawns"},
       {"apps.x.physics.gravity", "physics"},
       {"apps.x.physics.stats.hash", "physics"},
+      {"apps.x.physics.bodies.lift.pose", "physics"},
+      {"apps.x.physics.bodies.lift.velocity", "physics"},
       {"apps.x.scene.world.rev", "scene.world"},
       {"apps.x.scene.world", "scene.world"},
   };
