@@ -887,13 +887,16 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
       `j::$INDEX_ALLOCATION` opens the folder `j` itself, so where a junction `j` leads, while a
       check that joins it as a path reads `j:` as a drive;
     - on Windows, no component that names a device (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`,
-      `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, with any extension): the program would open `COM3` as
-      the serial port, not as a file in the folder;
+      `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, with any extension), as written or as a program with a
+      C `main()` reads it in the code page (`ＣＯＭ３` is `COM3` in 1252): the program would open
+      `COM3` as the serial port, not as a file in the folder;
     - each component that is there is resolved, links and junctions followed, and must stay
       under the folder. On Windows the lookups go through `\\?\`, since a path joined to where a
       link led can pass MAX_PATH, which Windows would read as not there, while the program
-      opens its own shorter text through the same links; a link to something not there is refused, since the program would
-      create it wherever it leads.
+      opens its own shorter text through the same links. The text is first rewritten as Windows
+      rewrites it without the prefix (`/` as `\`, `.` and doubled separators dropped), since a
+      `cwd` is joined as written (`assets/icons`). A link to something not there is refused,
+      since the program would create it wherever it leads.
 
     The check holds when the call is made. A link made under the folder afterwards, by another
     program the policy allows (`git checkout`, `tar`, `unzip`, `ln`), is followed when the
@@ -1494,8 +1497,11 @@ A Haiku process is a team. Its pid is its team id, and also its main thread's id
 - The best-fit mapping (5.10) was checked on Windows with code page 1252, by a test that reads
   `proc_echo`'s arguments as a C `main()` gets them, and by `ari_proc_run`, whose `--proc-env`
   values read `caf\xe9 ??` and `Leczyca` in a narrow argv. The `cvc_exec_proc_*` ctests check a
-  host's own command line on Windows: a batch file's quoting, a flag only in the code page, and a
-  value two arguments read alike. Other code pages, the DBCS ones above all, were not run.
+  host's own command line on Windows: a batch file's quoting, a flag only in the code page, a
+  value two arguments read alike, and an argument the code page splits. The last three are added
+  only where the build machine's code page best-fits that way (874 and 1250-1258; 1250, 1252 and
+  1254 for the split), read from its registry when CMake runs. Other code pages, the DBCS ones
+  above all, were not run.
 
 ## 7. Security
 
