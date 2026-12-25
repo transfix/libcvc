@@ -867,7 +867,9 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
     - `{word}`: letters, digits, `.`, `_` and `-`, not starting with `-`;
     - `{path}`: a relative path that stays under the working folder. It has no `..` segment, is
       not absolute, and doesn't start with `-`. It ends its word, and only literal text with no
-      `/` or `\` may come before it (`--out={path}`, `out_{path}`). It is checked again after it
+      `/` or `\` (nor, on Windows, `:`) may come before it (`--out={path}`, `out_{path}`; on
+      Windows `png:{path}` is refused when the line is read, since from each place in it
+      `g:out.png` names a drive). It is checked again after it
       is resolved, from each place in that literal text, so whichever part the program opens
       stays under the folder (`check_path_under`);
     - `{text}`: any text without control characters, not starting with `-`.
@@ -879,8 +881,11 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
     call names (`"cwd"`, a folder under the host's working folder):
     - no `..` component at all, since after a link the system climbs from where the link led
       while Windows drops `x\..` as text before it opens anything;
+    - text that is UTF-8, on every platform;
     - on Windows, no component that ends in a space or a dot, which Windows drops from some
-      components and not others;
+      components and not others, and none that holds `:`. A `:` names a drive or a stream, and
+      `j::$INDEX_ALLOCATION` opens the folder `j` itself, so where a junction `j` leads, while a
+      check that joins it as a path reads `j:` as a drive;
     - each component that is there is resolved, links and junctions followed, and must stay
       under the folder; a link to something not there is refused, since the program would
       create it wherever it leads.
@@ -895,7 +900,18 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
     U+FF0D as `-` and U+FF02 as `"` (the "WorstFit" class). So where a line bounds the arguments,
     an argument holding a character the code page would turn into ASCII punctuation or a space is
     refused (`best_fit_ascii`). Other characters the code page lacks still reach such a program
-    as `?` or a near letter.
+    as `?` or a near letter: `Ł` as `L`, and fullwidth letters as plain ones. They are let
+    through, since refusing them would refuse every accented name under code page 932. So such a
+    program may read a `{path}` as the name of something else that is there, a link out of the
+    folder among them (`ｌｎ/id` as `ln/id`, where `ln` is a junction). A line for a program with
+    a C `main()` should not take a `{path}` where links out may be.
+  - **A host's own flags are read wide too.** A host's `main()` gets its arguments in the ANSI
+    code page, so a `--proc-allow` or `--proc-env` value is found again in the wide command line,
+    and the host refuses to start where it can't be: two arguments that read the same in the code
+    page, or one that isn't there as the C runtime read it. A host whose own arguments hold a
+    `--proc-*` flag refuses to start when its C runtime split its command line differently from
+    the wide one (U+3000 reads as a space, U+FF02 as `"`), since that could make a flag of text a
+    caller passed inside another argument.
   - **A call is allowed when one line matches it:** the same number of arguments, each matching
     its word.
     - The matcher walks each argument once, in linear time. It is not `std::regex`, whose
@@ -992,7 +1008,8 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
       exported call runs the guest's calls in the calling program's own process instead, so
       there `spawn` and `spawn-isolated` are refused by name, as the `proc-*` verbs are. A
       function of the document's that runs a program, which the guest may call (its
-      `imports:`), still runs it there.
+      `imports:`), still runs it there. So does a document's Python console (`console: true`),
+      which is such a function.
 
 **A sandboxed document: the user's grant on its sheet** (IO-P4: "Also user-granted sandbox").
 
@@ -1458,11 +1475,14 @@ A Haiku process is a team. Its pid is its team id, and also its main thread's id
 - 6.5.1's BSD and Haiku columns were read from each system's sources, not run: no CI job runs
   libcvc's tests on a BSD or Haiku host, and nothing builds the Haiku rows yet.
 - Linux's `/proc/self/fd` walk runs in CI only because a test asks for it
-  (`RunRequest::close_by_listing`); no CI job has a kernel before 5.9 or a seccomp filter that
-  refuses `close_range`.
+  (`RunRequest::close_by_listing`, in `ItInheritsNoDescriptorButItsThree`, which needs no raised
+  descriptor limit; the child exits rather than fall back to its loop if the walk fails). No CI
+  job has a kernel before 5.9 or a seccomp filter that refuses `close_range`, and GitHub's runners
+  can't raise the limit past 65536, so the case of an fd above it skips there.
 - The best-fit mapping (5.10) was checked on Windows with code page 1252, by a test that reads
-  `proc_echo`'s arguments as a C `main()` gets them. Other code pages, the DBCS ones above all,
-  were not run.
+  `proc_echo`'s arguments as a C `main()` gets them, and by `ari_proc_run`, whose `--proc-env`
+  values read `caf\xe9 ??` and `Leczyca` in a narrow argv. Other code pages, the DBCS ones above
+  all, were not run.
 
 ## 7. Security
 
@@ -1540,7 +1560,9 @@ critical settings now, and a relay was recently found crashable by any client: u
   - No other handle is inherited: Windows uses the handle list, POSIX uses CLOEXEC and closes
     every descriptor from 4 up in the child (`close_range`, `closefrom` or a loop, 6.5.1). On
     macOS the loop stops at 65536, so an fd of the host's above it that is not close-on-exec
-    would be inherited there.
+    would be inherited there. On Linux the loop is the last resort, after `close_range` and
+    `/proc/self/fd`, and stops there too: where both fail (a kernel before 5.9 or a seccomp
+    filter, and no `/proc`), such an fd is inherited as on macOS.
   - It gets no tty. Its output reaches a terminal only through a channel and the edge, so S3 and
     S4 hold for it.
 - **S13. A clean environment, every value from the host.**
