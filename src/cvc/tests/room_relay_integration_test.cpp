@@ -261,6 +261,7 @@ struct relay_options {
   // One world (ARIADNE_WORLDS.md section 18.2), as arisrv runs a document's world: the server
   // holon runs it (attach_world), so its people are bodies there (room_people_relay, OW3).
   bool one_world = false;
+  std::string grpc_listen = "127.0.0.1:0"; // where the gRPC plane listens (--state-listen)
 };
 
 // The relay, as arisrv builds it, stepped by the test.
@@ -312,7 +313,7 @@ public:
     grpc.set_device_pins(pins);
     grpc.set_media_shaper(
         [this](const cvc::media_frame &f, const std::string &v) { return shaper.shape(f, v); });
-    grpc.start("127.0.0.1:0", kRelayId, "conf");
+    grpc.start(opt.grpc_listen, kRelayId, "conf");
     grpc.set_relay(true);
     grpc.register_shard(shard.get());
     planes.push_back(&grpc);
@@ -1929,6 +1930,67 @@ TEST(RoomRelayLoopbackTest, ARelaySessionJoinsOnceItsCredentialHoldsAToken) {
             "https://ops.example.com:7700");
   EXPECT_EQ(ra::relay_credential_origin("ws://h:80/app-ws"), "http://h:80");
   EXPECT_EQ(ra::relay_credential_origin("https://h"), "");
+}
+
+// An optional join (relay_join::optional, a relay: block's optional: true; transfix/libcvc#2031)
+// the relay does not answer says why and leaves the session started: room-call has no client,
+// relay.status says the relay is unreachable, and pump() dials again until a relay started later
+// on that address admits it. A join that is not optional leaves it as it was, as before.
+TEST(RoomRelayLoopbackTest, AnOptionalJoinDialsAgainUntilItsRelayComes) {
+  std::string address; // a port nothing listens on once its relay has gone
+  {
+    test_relay gone(relay_options{});
+    address = gone.grpc.listen_address();
+  }
+  ra::relay_join j;
+  j.url = "grpc://" + address;
+  j.room = kRoom;
+  {
+    cvc::app plain;
+    ra::relay_session needed(plain);
+    EXPECT_EQ(needed.join(j, std::chrono::milliseconds(300)), "relay: could not reach " + j.url);
+    EXPECT_FALSE(needed.started()) << "a join that is not optional is not dialed again";
+  }
+  cvc::app client;
+  ra::relay_session session(client);
+  session.set_status_path("relay");
+  j.optional = true;
+  EXPECT_EQ(session.join(j, std::chrono::milliseconds(300)), "relay: could not reach " + j.url);
+  EXPECT_TRUE(session.started()) << "an optional join is dialed again";
+  EXPECT_FALSE(session.joined());
+  EXPECT_EQ(ra::room_call_client::for_app(client), nullptr) << "room-call has no client";
+  EXPECT_EQ(session.status().rfind("unreachable: could not reach " + j.url + "; dialing again", 0),
+            0u)
+      << session.status();
+  session.show_status(); // as a host does at the load, before init:
+  EXPECT_EQ(tree_value(client, "relay.status"), "unreachable: could not reach " + j.url);
+  EXPECT_EQ(tree_value(client, "relay.joins"), "0");
+  // Still unreachable after a dial from the frames, and said so throughout.
+  const auto pump_for = [&](double seconds, const std::function<void()> &step,
+                            const std::function<bool()> &until) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < end) {
+      session.pump();
+      if (step)
+        step();
+      if (until && until())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return until ? until() : true;
+  };
+  ASSERT_TRUE(pump_for(5.0, nullptr, [&] { return session.dialing(); })) << session.status();
+  EXPECT_EQ(tree_value(client, "relay.status"), "unreachable: could not reach " + j.url);
+  // A relay on that address now: the dial under way, or the next, joins it.
+  relay_options o;
+  o.grpc_listen = address;
+  test_relay r(o);
+  const auto relay_steps = [&] { r.step(); };
+  ASSERT_TRUE(pump_for(45.0, relay_steps, [&] { return session.joined(); })) << session.status();
+  EXPECT_EQ(session.joins(), 1u);
+  EXPECT_NE(ra::room_call_client::for_app(client), nullptr);
+  EXPECT_EQ(tree_value(client, "relay.status"), "joined");
+  EXPECT_EQ(tree_value(client, "relay.joins"), "1");
 }
 
 // A credential the relay refuses is handed back to the token source as `rejected` on the next dial,

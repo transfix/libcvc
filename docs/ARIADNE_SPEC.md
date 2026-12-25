@@ -122,11 +122,12 @@ The same file shape serves three uses, and each reads a different part of it.
   `prototypes:`, `scene:`, `scenes:` and `assets:` are read, as §8 says. Its `keys:`,
   `on_key:`, `on_pointer:` and `on_signal:` are read only when the mount holds the grant token
   for them (§11.9); otherwise a reader warns about them and ignores them. A reader warns about its
-  `main_window:`, `front:`, `saved:` and `context_menu:` and ignores them. A `mounts:` entry's
-  `relay:` is joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's
-  `tests:` are kept for `ari test --mounted` (§8.3); and a host that reads `world:` reads a
-  fragment's for its scene (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its
-  other blocks are ignored.
+  `main_window:`, `front:` and `context_menu:` and ignores them. A `mounts:` entry's `relay:` is
+  joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's `saved:` keys
+  are kept in its application's record and a `load:` fragment's `saved:` warns and is ignored
+  (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for `ari test --mounted` (§8.3); and a
+  host that reads `world:` reads a fragment's for its scene (§8.6). A sandboxed fragment's
+  `python:` refuses the mount (§8.6). Its other blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -377,27 +378,30 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
   - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
     each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
     an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
-    `dem` heightfield's `file:`; a `mesh_lab`'s or `fe_lab`'s source file, one a program writes
-    later included; and a `generated_world`'s `terrain_file` and `building_library`. So is the
-    mesh that a `mesh` or `sdf` data generator's params name, for a request the entry makes. A
-    molecule file named as a mesh (`.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`)
-    has its surface made there, and only the mesh comes back.
+    `dem` heightfield's `file:`; a `mesh_lab`'s, `fe_lab`'s or `contour_lab`'s source file, one a
+    program writes later included, a `contour_lab`'s with the files its format reads beside it (a
+    Reconstruct series' section files) and with its `read` params; and a `generated_world`'s
+    `terrain_file` and `building_library`. So is the mesh that a `mesh` or `sdf` data generator's
+    params name, for a request the entry makes. A molecule file named as a mesh (`.pdb`, `.ent`,
+    `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr`) has its surface made there, and only the mesh
+    comes back.
   - The reader resolves and fetches each file as it would to read it, sends the process its bytes,
     and checks what comes back before it uses it: a mesh of at most 16 Mi vertices and 32 Mi
-    triangles, a volume of at most 1024³ voxels, a picture of at most 8192 pixels a side and 40
-    million pixels, each index in range and each vertex finite, within what is left of the
-    entry's memory cap. What it keeps counts toward that cap. It builds from what came back in its
-    own process: it fits and places a mesh, makes an SDF, a heightfield's ground or a world, and
-    simplifies a generator's mesh. A built-in mesh (a bare path that ends in `.bunny`) has no
-    file, and the reader makes it.
+    triangles, contours of at most 16 Mi vertices, a volume of at most 1024³ voxels, a picture of
+    at most 8192 pixels a side and 40 million pixels, each index in range and each vertex finite,
+    within what is left of the entry's memory cap. What it keeps counts toward that cap. It builds
+    from what came back in its own process: it fits and places a mesh, makes an SDF, a
+    heightfield's ground or a world, simplifies a generator's mesh, and tiles contours. A built-in
+    mesh (a bare path that ends in `.bunny`) has no file, and the reader makes it.
   - None of these files is parsed in the reader's process instead. One that cannot be
     parsed in the entry's process, or whose result the reader refuses, is not used, and the
     reader says why, naming the node (`its sandbox process is not running` while there is none).
     The node is not built; but a texture's node is drawn without the texture, a clip track does
     not pose its node, a `generated_world` makes its first world from the default terrain and city
     (its `world.status` saying why), a `building_library` is looked for where it is when none is
-    named, and a data generator's request fails. A heightfield's or a `generated_world`'s file for
-    a terrain generator other than `dem` is refused, not read.
+    named, a `contour_lab` is built with no contours (a later load keeps the ones it has), its
+    `status` saying why, and a data generator's request fails. A heightfield's or a
+    `generated_world`'s file for a terrain generator other than `dem` is refused, not read.
   - Its scene's procedural nodes have caps on their parameters, as the table says. A node with a
     parameter past its cap as the document wrote it is not built, nor are its children, and the
     reader warns, naming the node, the parameter and the cap. So is each node with a `body:` past
@@ -649,8 +653,11 @@ A mounted module sees nothing of its parent's state unless the mount grants it a
 - Holes are planted when the mount is first drawn and torn down when its tree is replaced.
 
 A mount's `channels:` does for message channels what `link:` does for state: it names the
-channels outside its own that the module may use. A mount's `functions:` names the document's
-functions the module may call.
+channels outside its own that the module may use. Its modes are `link:`'s: `name: target` lets
+the module send and receive on `target`; `name: {to: target, mode: ro|rw}` lets it only receive
+unless the mode is `rw`, and a missing mode is `ro`. A `msg-send` on a receive-only grant fails
+with a `PermissionError` and sends nothing. A mount's `functions:` names the document's functions
+the module may call.
 
 ### 7.4 Isolation
 
@@ -901,10 +908,22 @@ The state keys, relative to the document's scope, whose leaves a host keeps acro
 a list of keys, each a path of segments of letters, digits, `_` and `-`. A host that keeps settings
 (AppRuntime::set_settings_store) writes the kept leaves under those keys back over the `state:`
 seeds, except a key the host set before the load, and keeps what changes; it also keeps, for each
-application the document's `mounts:` open, that application's remembered answers, budget and
-settings pages' values, and writes them back as it opens. A key that is not such a path warns and
-is left out; a reader MUST NOT write back a kept leaf outside the keys. Only the outermost
-document's counts: a fragment's warns and is ignored. **Guide:** §5.31.
+application the document's `mounts:` open, that application's remembered answers, budget,
+settings pages' values and the leaves under its own `saved:` keys, and writes them back as it
+opens. A key that is not such a path warns and is left out; a reader MUST NOT write back a kept
+leaf outside the keys.
+
+The outermost document's `saved:` says what its own file keeps; with no `saved:` block, nothing is
+kept, its applications' records included. A `mounts:` entry's `saved:` is its application's: its
+leaves are kept in the application's record in the outermost document's file, found again by the
+application's principal and its document's absolute URI (never by its id, so another document
+opened under the same id gets none of them), keyed relative to the application's scope. They are
+written back the first time it opens in a run, after its `state:` seeds and before its `init:`,
+over the seeds, and only under the keys its `saved:` names as it opens, whatever the record says;
+the outermost document's own leaves never hold them. A host may cap what it keeps for one
+application, keeping what it kept last past the cap (libcvc: 256 KB of keys and values). A
+`load:` fragment's `saved:` warns and is ignored: its keys are its document's to keep. The
+capability `saved.mounted` (§11.9) holds while a host keeps them. **Guide:** §5.31.
 
 #### `init:`
 
@@ -921,7 +940,14 @@ Restart (§5.2, §5.3). **Guide:** §5.3.
 **Schema:** `$defs/program`. **When:** started in start step 7; one tick each frame (§6).
 
 The tick resident (§7.5). A fragment's `on_tick:` runs in its mount's scope, while the mount is
-drawn; it keeps running across a reload when its scope and program are unchanged. **Guide:** §2.3.
+drawn; it keeps running across a reload when its scope and program are unchanged.
+
+- Before each frame's tick the reader writes, in the scope of each document or mount that ticks,
+  `ariadne.frame.index` (the frames that ticked, from 1), `ariadne.frame.time` (seconds since the
+  first) and `ariadne.frame.dt` (seconds since the last; 0 on the first). The tick's message is
+  still `"tick"`.
+
+**Guide:** §2.3.
 
 #### `on_key:`
 
@@ -930,7 +956,15 @@ drawn; it keeps running across a reload when its scope and program are unchanged
 The key resident (§7.5). A fragment's is read only when its mount holds `delegate.keys`. It then
 runs in its mount's scope, as an action rather than a resident, once for each key event its
 application gets (`keys:` says which key-downs; a key-up goes where its key-down went). Without
-the token it warns and is ignored. **Guide:** §2.3, §6.3.
+the token it warns and is ignored.
+
+- `ariadne.input.keys` holds the keys held now, by the names `on_key:` gets, in the order they went
+  down, as a JSON list (`["Left","Space"]`, `[]` for none) that `(json-parse ...)` reads. It is
+  written in the document's scope and each ticking mount's, when it changes, whether or not there
+  is an `on_key:`. A key the host's UI took is not held; a repeat is not a second key; the host
+  saying its window lost the focus lets every key go.
+
+**Guide:** §2.3, §6.3.
 
 #### `on_pointer:`
 
@@ -1076,6 +1110,21 @@ state subtree and the literal fields are its defaults; `override:` (`never`, `as
 answers an application's request to take the main window over. A host draws what its capabilities
 allow and shows the colour in place of the rest. Only the outermost document's counts: a
 fragment's warns and is ignored. **Guide:** §5.31.
+
+#### `theme:`
+
+**Schema:** `$defs/theme`. **When:** never by the loader: `read_ui_theme` reads it.
+
+A UI theme: colour roles for a dark and a light variant, style metrics, fonts, and optionally a look
+behind the windows, terminal colours and canvas defaults. A document that holds only `meta:` and
+`theme:` (and perhaps `dsl:`, which is no block) is a theme document, a lone `<id>.ari` or a
+directory `<id>/theme.ari` with its media; its id is that stem or that directory's name. It is read
+and never run: its values are literal (one that starts with `(`, or is tagged `!clew`, refuses the
+theme), it has caps on its size, and its media and fonts are paths inside its directory. `base:`
+names an installed theme it builds on, whose values lie under its own, key by key. In any other
+document the block is ignored with a warning. The built-in themes are `cvc://themes/default.ari`,
+`high_contrast.ari`, `slate.ari` and `sand.ari`. **Design:**
+[ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md) section 3 and appendix A.
 
 #### `front:`
 
@@ -1250,10 +1299,52 @@ byte streams (§11.7, *Byte streams*) it carries, with two hooks on the program'
 **Schema:** `$defs/document/properties/relay`. **When:** load step 12, by a host that joins a
 relay.
 
-The relay to join: its URL, or a map with `url:`. A reader that does not join relays warns. A
-document mounted as an application (a `mounts:` entry) has its own joined as it opens, before its
-`init:`, through a connection its principal may share, and left as it closes; a `load:` module's
-is not joined, and the reader warns. **Guide:** §9.8.3.
+The relay to join: its URL, or a map of `url`, `room`, `token` or `password`, `ca`, `subscribe`
+and `optional`. Any other key, or both `token` and `password`, is an error. A reader that does not
+join relays warns. A document mounted as an application (a `mounts:` entry) has its own joined as
+it opens, before its `init:`, through a connection its principal may share, and left as it
+closes; a `load:` module's is not joined, and the reader warns.
+
+- **The URL** is the block's `url:`, or the host's own (`--relay URL`) over it. A block may name
+  none and leave it to the host.
+- **The join** is made at the load, before `init:` runs, except when it waits for a credential's
+  token (`token: credential:NAME` or `oidc:NAME`), or the host cannot wait (a browser page): those
+  are begun at the load and made from the frames.
+- **`optional`** is a flag (§2.2), false when left out. It says whether the document can run
+  without its relay:
+  - Not optional: no URL from the block or the host, or a join made at the load that fails (the
+    relay does not answer, turns the host away, or admits no such room in time), is an error, and
+    the document does not run.
+  - Optional, and no URL: the host warns once (`relay: no URL given: running without a relay`)
+    and runs the document without a relay.
+  - Optional, and a join that fails: the host warns and runs the document, and dials the relay
+    again from the frames, after 1 s and then twice as long each time up to 30 s, until it joins.
+  - A malformed block (an unknown key, a URL of no scheme the host dials, a token it cannot read)
+    is an error either way.
+- **While no relay is joined**, the room verbs raise as they do once a joined relay is lost:
+  `room-call` and `room-run` (§11.7, *Relay calls*) and the stream verbs with `unavailable`.
+- **`relay.status`**, under the document's root (`<scope>.relay.status` for a mounted
+  application), says where the join stands. It is set at the load, before `init:` runs, and then
+  as it changes. Its values:
+  - `joined`: the relay admitted the host, and the room verbs reach it. A join made at the load
+    (with a token or with no token) is `joined` before `init:`. If it fails, the document does
+    not run, unless its block is optional (`unreachable: …`).
+  - `dialing`: a join is under way. A join begun at the load (a credential's, or any in a
+    browser page) is `dialing` before `init:`: a relay is coming.
+  - `waiting for credential NAME (…)`: the join waits for credential NAME to hold a token (a
+    sign-in the document starts), and dials once it does: a relay is coming.
+  - `none`: an optional block with no URL. Nothing is dialed: no relay is coming.
+  - `unreachable: <why>`: an optional block whose join failed and has not been made since, as
+    in `unreachable: could not reach grpc://127.0.0.1:9`. The host dials it again, after 1 s and
+    then twice as long each time up to 30 s; whether a relay comes is not known.
+  - `lost; dialing again (<why>)`: a joined relay was lost, and is dialed again the same way.
+
+  A document sees `joined`, `dialing`, `none` or `unreachable: …` before its `init:`. A mounted
+  application that shares a connection already open sees where that connection stands, which
+  may be any of these. `relay.joins` counts the joins: 0 before the first, 1 after it, 2 after
+  a reconnect.
+
+**Guide:** §9.8.3.
 
 #### `world:`
 
@@ -2351,7 +2442,7 @@ Text the backend shows while the pointer rests on the widget, where the backend 
 Text that starts with `(` is an expression on the read lane, computed each frame. An expression
 that fails to evaluate is shown as written, and the reader does not warn: a tooltip that starts
 with `(` is more likely text than a broken expression. An empty tooltip is none. A heatmap's
-tooltip is per cell, and a table's does nothing (§10.3).
+tooltip is per cell, a canvas's is the hovered shape's, and a table's does nothing (§10.3).
 
 #### `autofocus:`
 
@@ -2384,7 +2475,8 @@ instance.
   under a count its index again. The reader replaces both, in the instance and in its children
   and its context menu's items, in: `id`, the label, `bind`, `on`, `visible_when`,
   `enabled_when`, `disabled_when`, `tooltip` and the pointer handlers; a chart's `series:` binds
-  and labels, `cursor:`, `log_y:` and `pick:`; a heatmap's `pick:`; a `text_view:`'s `on_top:`; a
+  and labels, `cursor:`, `log_y:` and `pick:`; a heatmap's `pick:`; a canvas's `pick:`, `pointer:`,
+  `status:` and `view:`; a `text_view:`'s `on_top:`; a
   `message_input:`'s `hint:`, `send:` and `on_change:`; a list's `current:`, `on_add:` and
   `on_remove:`; a tab bar's titles; a settings editor's `root:` and `filter:`; computed
   `options:`; a progress bar's or a plot's `overlay:`; `src:`, `status:`, `poster:`, `badge:` and
@@ -2413,12 +2505,14 @@ actions (§7.5) the reader queues when the backend reports the pointer on the wi
   `on_hover_end:` gets no `event`, and neither does a bare name, which is handed to the host.
 - A disabled widget fires none of them.
 - A click is the innermost taker's. A widget that takes clicks of its own (a button, a field, a
-  picture that opens full screen, a heatmap's cell, a table's header, a link, a widget with an
-  `on_click:` of its own) keeps a click on it, and a group around it does not get that click.
+  picture that opens full screen, a heatmap's cell, a canvas with a handler or a `pick:`, a
+  table's header, a link, a widget with an `on_click:` of its own) keeps a click on it, and a
+  group around it does not get that click.
 - On a group with `on_click:`, `on_hover:`, `on_hover_end:` or `hover: highlight`, the item is the
   whole group, where the backend can make a group one item; elsewhere it is the group's last
   widget.
-- A heatmap's `on_click:` and `on_hover:` are per cell; a table's do nothing (§10.3).
+- A heatmap's `on_click:` and `on_hover:` are per cell; a canvas's carry its own fields as well,
+  and its drag handlers name the shape the press began on (§10.3); a table's do nothing.
 
 #### `hover:`
 
@@ -2467,9 +2561,9 @@ are given, the reader reads the one it prefers and ignores the other.
 **Schema:** `$defs/context_menu`.
 
 The menu a right-click, a long press, the Menu key or Shift+F10 opens over a window, an overlay, a
-group, a panel, a table, a tree or a custom widget (a viewport). Its items are a menu's `items:`;
-written as `{id, items}`, its `id` names it for other documents' `contributes: context_menus:`
-(§8.4). On any other type the reader warns and ignores it.
+group, a panel, a table, a tree, a canvas or a custom widget (a viewport). Its items are a menu's
+`items:`; written as `{id, items}`, its `id` names it for other documents' `contributes:
+context_menus:` (§8.4). On any other type the reader warns and ignores it.
 
 - Of the menus around the widget under the pointer (or with the focus), the innermost opens. Over a
   widget with entries of its own (a field's Cut, Copy and Paste, a text's Copy, a picture's Save
@@ -2477,20 +2571,21 @@ written as `{id, items}`, its `id` names it for other documents' `contributes: c
   are the menu. The document's menu does not reach into a window: a window without a menu of its
   own adds none over its widgets.
 - Its items' programs and predicates see an `event` dict, taken when the menu opens: `on` (`group`,
-  `window`, `main`, `table`, `tree`, or a custom widget's type), `id`, `menu`, `via` (`pointer`,
-  `touch` or `key`), `px` and `py`, and over a scene view the pick at that point (`node`, `hit`,
-  `x`, `y`, `z`, `i`, `j`, `k`, `value`, `axis`, `view`, `mods` as strings, and `tags` as a list).
+  `window`, `main`, `table`, `tree`, `canvas`, or a custom widget's type), `id`, `menu`, `via`
+  (`pointer`, `touch` or `key`), `px` and `py`, and over a scene view the pick at that point
+  (`node`, `hit`, `x`, `y`, `z`, `i`, `j`, `k`, `value`, `axis`, `view`, `mods` as strings, and
+  `tags` as a list).
   Every field is always there; over a widget that is no scene view, `hit` is `"0"` and the others
   empty. A table's adds its row (`row`, `key`), a tree's its node (`key`, `path`, `name`,
-  `depth`).
+  `depth`), a canvas's the shape under the pointer and its point (`shape`, `cx`, `cy`).
 - In a `repeat:`, `{i}` reaches its items. A menu opens only when it has items, its own or added.
 
 #### `background:`
 
 **Schema:** `$defs/background`.
 
-What a window, an overlay, a group or a panel draws behind its content. On any other type the
-reader warns and ignores it.
+What a window, an overlay, a group, a panel or a canvas draws behind its content. On any other
+type the reader warns and ignores it.
 
 - A scalar is a picture: a URI, loaded as an `image:`'s is, or the name of a published image. A
   list `[r, g, b]` is a fill. A map takes `src:`, or `bind:` (a key or an expression naming one),
@@ -2498,7 +2593,8 @@ reader warns and ignores it.
 - `fit:` is `cover` (the default), `contain` or `fill`; another value warns and is `cover`.
   `opacity:` is 0 to 1 (1). Until the picture has loaded, or when it failed, no picture is drawn.
 - A window's background fills its inner area. A group that is a grid's cell fills its cell.
-  Another group's fills the area the group takes, at least its `size:`.
+  Another group's fills the area the group takes, at least its `size:`. A canvas's fills its box,
+  under its shapes.
 - `terminal:` says what a terminal draws: `behind` (the default; the picture dimmed under the
   content), `banner` (the picture as a row `banner_rows:` tall, 1 to 60, default 6, above the
   content) or `none`. Another value warns.
@@ -3238,6 +3334,85 @@ A grid of cells from the subtree at `bind:`, each filled by its value from a col
 
 **Guide:** §4.
 
+#### `canvas:`
+
+**Schema:** `$defs/w_canvas`.
+
+A drawing of the shapes in the subtree at `bind:`, in a box of its own, with the pointer reported
+in the drawing's own units and the shape under it.
+
+- **The shapes** are the children of `<bind>.shapes`, one each, named; a shape's fields are its
+  leaves. `kind` is `rect` (`x`, `y`, `w`, `h`, `r`), `circle` (`cx`, `cy`, `r`), `ellipse`
+  (`cx`, `cy`, `rx`, `ry`), `line` (`x1`, `y1`, `x2`, `y2`), `polyline` or `polygon` (`points`,
+  comma-separated x, y pairs), `path` (`d`, SVG path data), `text`, `image`, `sprites` or `group`.
+  A shape belongs to the group its `parent` names.
+- **A text** (`x`, `y`, `size` in px, `anchor` `start`, `middle` or `end`, `baseline` `top`,
+  `middle` or `bottom`) is `text`, or `runs`: a list whose elements are a value or a dict of
+  `text`, `style`, `href`, `tooltip`, `color` and `size`, as a `text:`'s runs (§5.20). `wrap` (px)
+  breaks its lines, at most `max_lines` (the last ends in an ellipsis), placed by `align`
+  (`start`, `middle`, `end`) with lines `line_height` (1.2 by default) times their largest size
+  apart. It is drawn at its size in px, turned with its `rotate` and its groups'.
+- **A picture** (`image`: `x`, `y`, `w`, `h`, `src` and `auth` as `image:`'s, `fit` `contain`,
+  `cover` or `fill`) draws the part of the picture `clip` (`x, y, w, h` in its px) names, or the
+  cell `frame` (from 0, row by row, wrapping) of a `sheet` (`cols, rows`), sampled `nearest` or
+  `linear` (`sampling`). **A sprites batch** (`sprites`: `w`, `h`, `src`, `clip`, `sheet`,
+  `sampling`) draws that picture once for each point of `at` (`x, y, x, y, ...`), centred there,
+  with its own `frames`, `angles` (degrees), `scales` and `alphas`; a list shorter than `at`
+  repeats its last entry. A batch is moved by one write to `at`.
+- **Every shape** takes `fill` (a colour, `none`, or `linear-gradient(<angle>deg, <colour>
+  [<at>%], ...)` with two to 16 colours over its bounding box), `stroke`, `width` (canvas units,
+  `0` a hairline), `dash`, `cap`, `join`, `rule` (`nonzero`, `evenodd`), `opacity`, `z`,
+  `visible`, `hit` (`auto`, `box`, `none`; on a group also `whole`), `tip`, and a transform:
+  `matrix`, then `scale` and `rotate` (degrees) about `origin`, then `translate`. A group's
+  transform, `opacity`, `visible` and `hit: none` apply to its members. A colour is one of
+  §10.2's forms, or `#rrggbbaa`, or `r,g,b,a`. A closed shape with neither `fill` nor `stroke`
+  is filled, and an open one with no `stroke` stroked, in the text colour. A leaf the reader
+  does not know is the document's own, and is ignored without a warning. A list leaf (`runs`,
+  `points`, `at`, `frames`, `angles`, `scales`, `alphas`) is a value, or a list's elements
+  (`<leaf>.0`, `<leaf>.1`, ...) up to the first missing one, as `state-set-tree` writes it.
+- **Order.** Top-level shapes by `z`, then by name (a whole number as a number, first), each
+  group's members after the group's place, sorted the same way. A `parent` that names no group,
+  a loop, or a chain deeper than 16 leaves the shape out.
+- **Units.** `view:` (`[x, y, w, h]`, or a key or an expression read each frame giving
+  `"x,y,w,h"`; the box in px by default) is what the box shows, mapped by `fit:` (`contain`, the
+  default; `cover`; `fill`); `y_up: true` makes y grow upward.
+- **`size:`** is `[W, H]` px or a width (the height then follows `view:`'s shape; `[320, 240]`
+  by default); `fill:` (`true`, or a share, `"N%"` or 0 to 1) makes it fill its window's room as a
+  viewport's does. `background:` (§10.2) draws behind the shapes.
+- **It reads** the subtree again only where it was written since the last frame it was drawn,
+  and every frame the shapes that follow a link. It keeps no copy of the shapes beyond the
+  geometry it draws, and writes nothing under `bind:`.
+- **The pointer.** Its handlers' `event` adds `cx` and `cy` (the pointer in canvas units),
+  `dcx` and `dcy` (the drag), `shape` (the topmost shape under the pointer, by its fill, its
+  stroke within half its width or 3 px, whichever is more, a text's box, a picture's quad or a
+  batch's instance, named as the outermost group around it with `hit: whole` when there is one;
+  for a drag the shape it began on, for the whole gesture; `""` for none), `lx` and `ly` (in that
+  shape's own units), `parents` (its groups, innermost first), `index` (the batch's instance,
+  the last drawn first; -1 for none), and `link` and `href` (a text's link under the pointer, by
+  its runs' order; -1 and `""` for none). `on_drag_start:`, `on_drag:` and `on_drag_end:` are the
+  press, the move and the release. `pick:` on a click writes `<pick>.x`, `<pick>.y`,
+  `<pick>.index` and `<pick>.href`, then the shape's name (`""` off every shape) to `<pick>`,
+  then queues `on:`; without `pick:`, `on:` never runs. `pointer:` keeps `<pointer>` (the shape),
+  `.x`, `.y` and `.index` while the pointer is over it, written only when they change, and
+  empties them when it leaves. Its `tooltip:` fills in `{shape}`, `{cx}`, `{cy}` and `{tip}`;
+  without one, the hovered shape's `tip` (else its group's, else a link's tooltip) is the
+  tooltip. Its `context_menu:` opens with `on` `canvas`, and `shape`, `cx` and `cy` where it was
+  opened.
+- `status:` names a key kept `loading`, `ready` or `failed` for its pictures, with the reason
+  at `<key>.error`.
+- **Limits.** 4096 shapes, 16384 points or path commands a shape, 262144 vertices after
+  flattening, 1024 bytes a text and 4096 runs, 16384 instances a batch, 64 pictures, numbers
+  finite and at most 10⁹ in size; past one, the rest is left out, and the reader warns once.
+- No `bind:` warns, and the widget draws a line saying so. A `fit:`, `terminal:`, `size:`,
+  `fill:` or `view:` not known warns, and the default applies. A leaf that does not parse warns
+  once and takes its default; a geometry leaf that does not parse leaves its shape out.
+- `terminal:` is `picture` (the default) or `text`. Without a canvas of its own, the backend
+  draws its text form: the label, `canvas WxH, N shapes`, then a line per shape with a `tip` or a
+  `text`, at most 32, then `... and N more`; with a handler, `pick:` or `pointer:`, each line is a
+  button that picks its shape.
+
+**Guide:** §5.33.
+
 #### `table:`
 
 **Schema:** `$defs/w_table`.
@@ -3581,7 +3756,8 @@ FTXUI.
   gives. A backend without a type's own form gets a form made of the widgets it has: a radio as a
   combo, a tab bar as a row of radio buttons, a list as radio buttons and two buttons, a settings
   editor as a flat list of fields, a transfer-function editor of sliders, pickers and buttons, a
-  message field as a text field.
+  message field as a text field, a canvas as a picture where the backend shows pictures, else as
+  its text form.
 - Keep every widget's state behaviour the same: what it reads, seeds and writes, when it commits,
   and which handlers it queues. A form made of other widgets writes what the type's own would.
 - Not substitute one widget for another on its own. A document that needs something only some
@@ -3701,8 +3877,9 @@ program can catch with `try`.
 
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
-`or`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`, `shift-left`, `shift-right`),
-`list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
+`or`, C's `==`, `&&` and `||`, the bit operations (`bit-and`, `bit-or`, `bit-xor`, `bit-not`,
+`shift-left`, `shift-right`, and C's `&`, `|`, `^`, `~`, `<<`, `>>`), `list`, `cons`, `car`, `cdr`,
+`nth`, `length`, `dict`, `get-attr`, `at` (so `x[i]`), `state-get`,
 `state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
@@ -3753,7 +3930,10 @@ is a binding the state verbs add, and a program may rebind it.
   of `name` in an outer scope.
 - `(<- place e)`: assigns the value of `e` to `place`, and gives the value.
   - A name: `(set name e)`.
-  - A path string, or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5).
+  - `@path`, `@a.{i}` or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5). A string is
+    not a place: `(<- "a.b" e)` is a `TypeError` that says to write `@a.b` (2026-12-20).
+  - `x[i…]`, which reads as `(at x i…)`: `(set-at x i… e)`, which is `set-nth` on a list and
+    `set-attr` on a dict.
   - `(nth xs i)` or `(get-attr d k)`: `(set-nth xs i e)` or `(set-attr d k e)`.
 
   A place's operands are evaluated, then `e`, as a call's arguments are. A place is checked
@@ -3847,6 +4027,7 @@ keep the built-in.
 | `(bit-not x)` | every bit of `x` flipped: `(bit-not 0)` is -1 |
 | `(shift-left x n)` | `x` shifted `n` bits up, the bits past 64 dropped |
 | `(shift-right x n)` | `x` shifted `n` bits down, the sign kept: `x` divided by 2^`n`, rounded down |
+| `(& x y…)`, `(\| x y…)`, `(^ x y…)`, `(~ x)` or `~x`, `(<< x n)`, `(>> x n)` | C's names for the same six (Joe, 2026-12-20) |
 
 - Ints are 64-bit two's complement. An argument that is not an int is a `TypeError`; `bit-and`,
   `bit-or` and `bit-xor` take at least two.
@@ -3857,7 +4038,7 @@ keep the built-in.
 | Call | Result |
 |---|---|
 | `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, compared exactly |
-| `(= x y)`, `(!= x y)` | whether the two are, or are not, the same value |
+| `(= x y)` or `(== x y)`, `(!= x y)` | whether the two are, or are not, the same value |
 
 - Each takes exactly two arguments.
 - `<`, `>`, `<=` and `>=` compare two ints, and an int with a float, exactly, without rounding
@@ -3876,7 +4057,8 @@ keep the built-in.
 #### Logic
 
 - `(not x)`: true when `x` is falsy, else false.
-- `and`, `or`: special forms (§11.2), and functions when passed as values.
+- `and`, `or`: special forms (§11.2), and functions when passed as values. `&&` and `||` are
+  the same forms under C's names.
 
 #### Strings
 
@@ -3953,6 +4135,16 @@ keep the built-in.
 | `(set-attr d k v)` | sets `k` to `v` in place, adding the key at the end if it is new; gives `v` |
 | `(del-attr d k)` | removes `k` in place; gives its value; a missing key is a `KeyError` |
 
+#### Indexing
+
+| Call | Result |
+|---|---|
+| `(at x i j…)`, written `x[i, j…]` | `x[i][j]…`: in a list, the element at int index `i` (as `nth`); in a dict, the value of string key `i` (as `get-attr`) |
+| `(set-at x i… k v)` | sets `k` in what `x[i…]` gives, as `set-nth` or `set-attr` does; gives `v`. `(<- x[i… k] v)` calls it |
+
+- An index out of range is an `IndexError`, a missing key a `KeyError`, and anything else
+  (an int key in a dict, a string index in a list, indexing a number) a `TypeError`.
+
 - A key given twice to `dict` is kept twice; `get-attr`, `set-attr` and `del-attr` act on the
   first.
 - A built-in exception class (*Errors and exceptions*) is read-only: `set-attr` or `del-attr` on
@@ -3968,6 +4160,7 @@ keep the built-in.
 | `(is-int x)`, `(is-float x)`, `(is-string x)`, `(is-bytes x)`, `(is-list x)` | whether `x` has that type |
 | `(int x)` | an int: an int as it is; a float truncated toward zero; a bool 1 or 0; a string, the decimal integer it starts with |
 | `(float x)` | a float: a float as it is; an int widened; a bool 1.0 or 0.0; a string, the number it starts with |
+| `(bool x)` | a bool, as C converts a value: false for nil, `#f`, 0, 0.0, `""`, `b""`, an empty list and an empty dict; true for anything else |
 
 - A string is read after any leading spaces, and text after the number is ignored: `(int "12px")`
   is 12. A string that does not start with a number is a `ValueError`. Any other type is a
@@ -4096,6 +4289,12 @@ The built-in classes:
 - `(print x…)` writes one line to the host's standard output: the arguments' printed forms
   (§11.1), separated by spaces. A string prints quoted. It gives nil. Lines printed by several
   programs at once never interleave.
+- When standard output is a terminal, each control character in the line is written as `\xNN`:
+  the C0 controls but tab and newline (and a carriage return before a newline), DEL, the C1
+  controls, and bytes that are not UTF-8. So a document's text cannot drive the user's terminal
+  (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
+- While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
+  instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";
@@ -4254,7 +4453,7 @@ absent.
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
 | `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
 | `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
-| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- "p" x)` calls it |
+| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- @p x)` calls it |
 
 - `state-set` writes a string as it is, an int as its digits, a float in its shortest form
   (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.
@@ -4360,7 +4559,8 @@ Each reads and writes one node with no other write between: not another program,
 - A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
   with a leading `/` is the application's (a declared global); any other is private to the
   program's scope, unless a mount granted it. An undeclared channel under a `channels:` policy
-  fails (§8.1).
+  fails (§8.1). A `msg-send` on a channel a mount granted read-only fails with a
+  `PermissionError`, and nothing is sent (§7.3).
 - A receiver gets `{status path content_type payload}`. The payload is the value sent: a string
   stays a string and bytes stay bytes. The content type defaults to `text/plain` for a string and
   `application/octet-stream` for bytes.
@@ -4522,7 +4722,7 @@ a mount holds only while there is such a document (§11.9); without it each is a
 
 | Verb | Arguments | Result | Needs |
 |---|---|---|---|
-| `app-open` (async) | uri [opts] | `{opened kind error}` | `request.open`; sandbox-safe |
+| `app-open` (async) | uri [opts] | `{opened kind error front}` | `request.open`; sandbox-safe |
 | `app-info` (async) | uri | `{ok kind name description icons origin pinned publisher signature size error}` | `request.open`; sandbox-safe |
 
 - `kind` is `ari`, `aria` or `other`: a link's media type, then its extension; a local document's
@@ -4532,9 +4732,20 @@ a mount holds only while there is such a document (§11.9); without it each is a
   already has an entry for the same URI, it writes none, and `opened` is still true. The entry
   then opens through that slot's `allow:`, `opening:` and sheet (§4.4). Nothing opens for `other`,
   or on an error.
+- When that entry's application is running, the shell brings it to the front, as its *Bring to
+  front* does: the focus goes to it (its keys, when it holds `delegate.keys`), and its open
+  windows are raised. `front` is true only when they were. While a sheet or prompt is showing
+  (the opening sheet, an ask, a §5.32 dialog or modal window), they are raised behind it and the
+  focus does not move, on a host that raises a window without the focus (ImGui, FTXUI). A host
+  that cannot (tvision) raises nothing then. When nothing was raised, `front` is false and `error`
+  says why ("not raised: ..."): a sheet or prompt on such a host, none of its windows open, or a
+  host with no windows. `front` is false too for a new entry (the shell raises nothing for it; it
+  opens as any entry does), for an entry whose application is not running, and on any other
+  error. Only the first slot's entries are matched, so a request raises nothing outside it.
+  Before libcvc had `front`, the result had no such key.
 - `app-open` is taken only within a second of the requesting application's own input (a click, a
-  key, or a link in its window), counted to the call. Otherwise its result has `opened` false and
-  an `error` saying it was dropped.
+  key, or a link in its window), counted to the call. Otherwise its result has `opened` and
+  `front` false and an `error` saying it was dropped, and nothing is raised.
 - `app-info` reads the document's `meta:` without running any of it; a link's is read once it is
   fetched.
 - A URI that is not a link must be one the requesting application may read itself, and a
@@ -4980,7 +5191,7 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `relay-open` | url [`{call call_keys call_issuer token room name}`] | the link's handle, at once; the link dials in the background |
+| `relay-open` | url [`{call call_keys call_issuer token room name calls subscribe}`] | the link's handle, at once; the link dials in the background |
 | `relay-close` | handle | `#t` when it named a link of the calling scope not closed yet, which it closes; else `#f` |
 | `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
 | `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
@@ -5011,6 +5222,18 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
   gave one (`expired`, `full` or `refused`), and it never dials again: another needs a new token.
 - **A room token's link** dials again when it is lost or a dial fails: 1 s later, then twice as
   long each time, at most 30 s.
+- **A link that serves its opener** (`calls`, `subscribe`; libcvc 4.0.22). A room's link opened
+  with `calls` `#t`, or with `subscribe`, serves the scope that opened it, as a mounted
+  application's `relay:` block (§8.6) serves it: while it is open, that scope's `room-call`
+  and `room-run` go through it, answering `unavailable` until it is joined, and the scope's
+  `relay.status` is its. `subscribe` names published namespaces, a name or a list, each linked
+  read-only at the same name under the scope. Each is letters, digits and `_`, not starting with
+  a digit, and not `relay`, `relays`, `calls` or `conf`, or `relay-open` raises a `ValueError`;
+  a `subscribe` that is not text or a list of text, or a `calls` that is not a boolean, is a
+  `TypeError`. `subscribe` implies `calls`. Either one with `call`, or in a program whose scope
+  is the app's root, is a `ValueError`, as is either one while another of the scope's links
+  serves it. Closed, the link serves the scope no longer: its calls go through its `relay:`
+  block again, or through none. The namespaces it linked stay, with what they last held.
 - **A link is its opener's.** Only programs of the scope that opened it can use its handle: here,
   in the room and chat verbs, and in a media verb's `link` (*Media and GL streams*). Every link
   closes as the document loads again, and a mounted application's links close as it closes.
@@ -5447,8 +5670,8 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
   `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
   `media.player`, `audio.out`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`,
-  `browser`, `relay`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says
-  when each holds.
+  `browser`, `relay`, `saved.mounted`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The
+  guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.
@@ -5468,11 +5691,8 @@ list. A call behind a `(has? …)` guard is still scanned, so a document lists t
 
 ## 12. Where libcvc 4.0.21 differs
 
-A difference found is listed here, as a defect in libcvc to be fixed in the code, until it is
-fixed.
-
-- The exception a byte stream verb raises for how a stream ended (§11.7, *Byte streams*) has the
-  verb's name as its `origin`, not one of the values §11.3 lists (`room_streams.cpp`).
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 

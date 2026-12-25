@@ -227,6 +227,30 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                          PASS_REGULAR_EXPRESSION "a server document runs on the relay: arisrv --doc")
     set_tests_properties(ari_server_block_ignored ari_server_document_needs_relay PROPERTIES
                          SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
+    # A relay: block's optional: (relay_session.h, ARIADNE.md §9.8.3, transfix/libcvc#2031). With
+    # it and no URL, the document runs without a relay (relay.status "none" before init:, room-call
+    # unavailable); without it, no URL or a relay nothing answers at fails the load, as before.
+    # Port 9 (discard) has nothing listening on a test machine. The joins are below, with a relay.
+    add_test(NAME arisrv_relay_optional_none
+             COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:ari>
+                     "-DARGS=test@@${_srv_tests}/relay_optional.ari" -DSTATUS=0
+                     "-DEXPECT1=relay: no URL given: running without a relay"
+                     "-DEXPECT2=relay_optional: at init relay.status none"
+                     "-DEXPECT3=relay_optional: relay.status none" -P "${_srv_tests}/run_arisrv.cmake")
+    add_test(NAME arisrv_relay_required_no_url
+             COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:ari>
+                     "-DARGS=test@@${_srv_tests}/relay_required.ari" -DSTATUS=1
+                     "-DEXPECT1=relay: names no url" "-DREJECT=relay_required: at init"
+                     -P "${_srv_tests}/run_arisrv.cmake")
+    add_test(NAME arisrv_relay_required_unreachable
+             COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:ari>
+                     "-DARGS=test@@--relay@@grpc://127.0.0.1:9@@${_srv_tests}/relay_required.ari"
+                     -DSTATUS=1 "-DEXPECT1=relay: could not reach grpc://127\\.0\\.0\\.1:9"
+                     "-DREJECT=relay_required: at init" -P "${_srv_tests}/run_arisrv.cmake")
+    set_tests_properties(arisrv_relay_optional_none arisrv_relay_required_no_url
+                         arisrv_relay_required_unreachable PROPERTIES
+                         SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp"
+                         TIMEOUT 90)
   endif()
 
   # The ServerLink (src/ariadne_python/server_link.h), with no Python: the queue's coalescing,
@@ -388,6 +412,14 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --client-arg=--relay-room --client-arg=ctest --client-arg=--relay-ca
                        "--client-arg=${_srv_tests}/tls/ca.pem"
                        "--client-arg=${_srv_tests}/call_client.ari")
+      # A link a document opens at run time serves its scope (relay-open's calls and subscribe):
+      # tests/call_link_client.ari, joined by --relay with no relay: block, against the same
+      # program.
+      add_test(NAME arisrvx_room_call_link
+               COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                       --scheme grpc ${_call_relay} --client-arg=--relay-room --client-arg=ctest
+                       --client-arg=--set "--client-arg=link.url={url}"
+                       "--client-arg=${_srv_tests}/call_link_client.ari")
       add_test(NAME arisrvx_room_call_tls_needs_its_ca
                COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
                        --scheme grpcs --host localhost ${_call_relay} ${_tls} --client-only
@@ -412,7 +444,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--relay-arg=${_srv_tests}/client_programs_server.ari" --client-only
                        --client-arg=--relay-room --client-arg=ctest
                        "--client-arg=${_srv_tests}/client_programs.ari")
-      list(APPEND _call_tests arisrvx_room_call_grpc arisrvx_room_call_grpcs
+      list(APPEND _call_tests arisrvx_room_call_grpc arisrvx_room_call_grpcs arisrvx_room_call_link
            arisrvx_room_call_tls_needs_its_ca arisrv_room_call_unavailable
            arisrv_room_call_program)
       # Mounted applications' relays (transfix/libcvc#1683, ARIADNE.md §9.8.3): two catalog
@@ -535,6 +567,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
         list(APPEND _call_tests ${_name})
       endforeach()
       ari_document_tests_cover(tests/call_client.ari BY arisrvx_room_call_grpc)
+      ari_document_tests_cover(tests/call_link_client.ari BY arisrvx_room_call_link)
       ari_document_tests_cover(tests/call_unavailable.ari BY arisrv_room_call_unavailable)
       ari_document_tests_cover(tests/client_programs.ari BY arisrv_room_call_program)
       ari_document_tests_cover(tests/mounted_apps.ari BY arisrvx_mounted_apps_relay_grpc)
@@ -664,6 +697,15 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "--relay-arg=${_srv_tests}/rcon_password.txt" --client-only
                      --client-arg=--relay-room --client-arg=ctest
                      "--client-arg=${_srv_tests}/rcon_client.ari")
+    # A world's rate changed while the relay runs (ARIADNE_WORLDS.md section 18.9): an admin's
+    # server.sim-hz 60 builds the holon again at 60 Hz at the next pass, the client staying joined.
+    add_test(NAME arisrv_sim_hz
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} --relay-arg=--rcon-password-file
+                     "--relay-arg=${_srv_tests}/rcon_password.txt" --client-only
+                     "--expect=clock: 60 Hz \\(was 120; server.sim-hz\\): the world restarted"
+                     --client-arg=--relay-room --client-arg=ctest
+                     "--client-arg=${_srv_tests}/sim_hz_client.ari")
     # Each client's limits (ID4): an admin's server.limits for a client refuses it programs, or
     # lowers their steps, from its next program on (the relay's document caps them at 5000).
     add_test(NAME arisrv_client_limits
@@ -682,8 +724,61 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "--relay-arg=${_srv_tests}/world_regen_server.ari" --client-only
                      --client-arg=--relay-room --client-arg=ctest
                      "--client-arg=${_srv_tests}/world_regen_client.ari")
+    # An admin changes the room's rules while it runs (ARIADNE_WORLDS section 3, WD2):
+    # server.rules is refused before server.rcon; after it, a world: block that holds is taken on
+    # top of the rules in force, at an activation tick, and reaches the client's tree.
+    add_test(NAME arisrv_rules
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} --relay-arg=--rcon-password-file
+                     "--relay-arg=${_srv_tests}/rcon_password.txt" --client-only
+                     --client-arg=--relay-room --client-arg=ctest
+                     "--client-arg=${_srv_tests}/rules_client.ari")
+    # relay.status is set before init: runs (transfix/libcvc#2031): "joined" for a join made at
+    # the load (a room token's, optional or not), "dialing" for one begun there and made from the
+    # frames (a credential's). And an optional block's relay that is not there
+    # yet: the host warns and runs the document, which finds it unreachable and room-call
+    # unavailable; once the host has warned, tests/relay_after.py starts the relay on that port,
+    # and the host dials it again and joins.
+    set(_relay_token --relay-arg=--room-token-file "--relay-arg=${_srv_tests}/relay_room_token.txt")
+    add_test(NAME arisrv_relay_required_joined
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} ${_relay_token} --client-only
+                     --client-env=CVC_ARIADNE_ROOM_TOKEN=relay-test-token-0123456789
+                     "--client-expect=relay_required: at init relay.status joined"
+                     "--client-expect=relay_required: joined, relay.joins 1"
+                     "--client-arg=${_srv_tests}/relay_required.ari")
+    add_test(NAME arisrv_relay_required_credential
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} ${_relay_token} --client-only
+                     --client-credential=relaytok=relay-test-token-0123456789
+                     "--client-expect=relay_required: at init relay.status dialing"
+                     "--client-expect=relay_required: joined, relay.joins 1"
+                     "--client-arg=${_srv_tests}/relay_required.ari")
+    add_test(NAME arisrv_relay_optional_joined
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} --client-only
+                     "--client-expect=relay_optional: at init relay.status joined"
+                     "--client-expect=relay_optional: joined, relay.joins 1"
+                     "--client-arg=${_srv_tests}/relay_optional.ari")
+    add_test(NAME arisrv_relay_optional_late
+             COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_after.py"
+                     --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     "--after=relay: could not reach grpc://127\\.0\\.0\\.1:[0-9]+: running without a relay"
+                     --relay-arg=--room --relay-arg=ctest --relay-arg=--state-listen
+                     "--relay-arg=127.0.0.1:{port}" --relay-arg=--media-listen
+                     --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen --relay-arg=127.0.0.1:0
+                     --client-arg=--timeout --client-arg=100
+                     "--client-arg=${_srv_tests}/relay_optional.ari"
+                     "--client-expect=relay: could not reach grpc://127\\.0\\.0\\.1:[0-9]+: running without a relay; dialing again"
+                     "--client-expect=relay_optional: at init relay.status unreachable: could not reach"
+                     "--client-expect=relay: joined grpc://127\\.0\\.0\\.1:[0-9]+ \\(room ctest\\)"
+                     "--client-expect=relay_optional: joined, relay.joins 1, and the relay answered"
+                     --timeout 110)
     set_tests_properties(arisrv_guest_password arisrv_guest_password_refuses arisrv_rcon
-                         arisrv_client_limits arisrv_world_regenerate PROPERTIES ENVIRONMENT "PYTHONIOENCODING=utf-8"
+                         arisrv_sim_hz arisrv_client_limits arisrv_world_regenerate arisrv_rules
+                         arisrv_relay_required_joined arisrv_relay_required_credential
+                         arisrv_relay_optional_joined arisrv_relay_optional_late PROPERTIES
+                         ENVIRONMENT "PYTHONIOENCODING=utf-8"
                          SKIP_REGULAR_EXPRESSION "built without yaml-cpp" TIMEOUT 120)
     # rcon's role in arisrvx (ID3): a connection rcon made an admin has the role admin in
     # ctx.principal, so tests/rcon_service.py's @export(roles=["admin"]) answers it; before rcon,
@@ -758,8 +853,10 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     ari_document_tests_cover(tests/identity_kept_restore.ari BY arisrv_identity_kept_restore)
     ari_document_tests_cover(tests/guest_client.ari BY arisrv_guest_password)
     ari_document_tests_cover(tests/rcon_client.ari BY arisrv_rcon)
+    ari_document_tests_cover(tests/sim_hz_client.ari BY arisrv_sim_hz)
     ari_document_tests_cover(tests/client_limits.ari BY arisrv_client_limits)
     ari_document_tests_cover(tests/world_regen_client.ari BY arisrv_world_regenerate)
+    ari_document_tests_cover(tests/rules_client.ari BY arisrv_rules)
   endif()
 
   # Call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1) end to end through stock arisrv:

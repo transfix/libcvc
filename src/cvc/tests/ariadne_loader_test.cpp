@@ -5067,28 +5067,28 @@ TEST(AriadneLoader, CustomTopLevelBlockRegistered) {
   SKIP_WITHOUT_YAML();
   cvc::app app;
   // Capture-free parser (the registry is process-global and outlives this test).
-  register_ari_block(app, "theme", [](const Value &content, LoadResult &out) {
-    out.extras.emplace_back("theme", content);
-    out.warnings.push_back("theme applied: " + content.str("name"));
+  register_ari_block(app, "mood", [](const Value &content, LoadResult &out) {
+    out.extras.emplace_back("mood", content);
+    out.warnings.push_back("mood applied: " + content.str("name"));
   });
-  EXPECT_TRUE(has_ari_block(app, "theme"));
+  EXPECT_TRUE(has_ari_block(app, "mood"));
   LoadResult r = load_string(app, R"(
 meta: { min_libcvc: "0.0.0" }
-theme:
+mood:
   name: midnight
   accent: [0.1, 0.2, 0.3]
 windows: [ { window: W, children: [ { text: "x" } ] } ]
 )");
   ASSERT_TRUE(r.ok) << r.error;
   ASSERT_EQ(r.extras.size(), 1u);
-  EXPECT_EQ(r.extras[0].first, "theme");
+  EXPECT_EQ(r.extras[0].first, "mood");
   EXPECT_EQ(r.extras[0].second.str("name"), "midnight");
   const Value *accent = r.extras[0].second.find("accent");
   ASSERT_NE(accent, nullptr);
   EXPECT_TRUE(accent->is_seq());
   bool warned = false;
   for (const std::string &w : r.warnings)
-    if (w.find("theme applied: midnight") != std::string::npos)
+    if (w.find("mood applied: midnight") != std::string::npos)
       warned = true;
   EXPECT_TRUE(warned);
   EXPECT_NE(find(r.root, Kind::Window), nullptr); // the built-in windows block still parsed
@@ -5328,10 +5328,11 @@ tests:
 )");
   ASSERT_TRUE(r.ok) << r.error;
   ASSERT_EQ(r.tests.size(), 2u);
-  EXPECT_EQ(r.tests[0].first, "zeta");
-  EXPECT_EQ(r.tests[0].second, "(assert true)");
-  EXPECT_EQ(r.tests[1].first, "alpha");
-  EXPECT_NE(r.tests[1].second.find("(assert (= 1 1))"), std::string::npos);
+  EXPECT_EQ(r.tests[0].name, "zeta");
+  EXPECT_EQ(r.tests[0].program, "(assert true)");
+  EXPECT_FALSE(r.tests[0].max_steps); // the run's cap
+  EXPECT_EQ(r.tests[1].name, "alpha");
+  EXPECT_NE(r.tests[1].program.find("(assert (= 1 1))"), std::string::npos);
   for (const std::string &w : r.warnings)
     EXPECT_EQ(w.find("tests:"), std::string::npos) << w;
 }
@@ -5358,9 +5359,58 @@ tests:
 )");
   ASSERT_TRUE(entry.ok) << entry.error;
   ASSERT_EQ(entry.tests.size(), 1u);
-  EXPECT_EQ(entry.tests[0].first, "good");
-  EXPECT_TRUE(has_warning(entry, "tests: 'nested' must be a non-empty scalar"));
-  EXPECT_TRUE(has_warning(entry, "tests: 'empty' must be a non-empty scalar"));
+  EXPECT_EQ(entry.tests[0].name, "good");
+  EXPECT_TRUE(has_warning(entry, "tests: 'nested': 'not' is not one of run, max_steps"));
+  EXPECT_TRUE(has_warning(entry, "tests: 'nested' must be a non-empty state_exec program"));
+  EXPECT_TRUE(has_warning(entry, "tests: 'empty' must be a non-empty state_exec program"));
+}
+
+// A test may be a map: its program in run:, and max_steps:, the step cap it runs under in place of
+// the run's (0: none). A bad cap warns and leaves the run's.
+TEST(AriadneTests, AMapGivesItsOwnStepCap) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { min_libcvc: "0.0.0" }
+tests:
+  plain: (assert true)
+  heavy:
+    max_steps: 50000
+    run: |
+      (assert (= 1 1))
+  free: { run: (assert true), max_steps: 0 }
+  capless: { run: (assert true) }
+  bad_cap: { run: (assert true), max_steps: lots }
+  negative: { run: (assert true), max_steps: -5 }
+  no_run: { max_steps: 10 }
+  typo: { run: (assert true), max_step: 10 }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.tests.size(), 7u); // all but no_run; typo runs, under the run's cap
+  EXPECT_EQ(r.tests[0].name, "plain");
+  EXPECT_FALSE(r.tests[0].max_steps);
+  EXPECT_EQ(r.tests[1].name, "heavy");
+  EXPECT_EQ(r.tests[1].program, "(assert (= 1 1))\n");
+  ASSERT_TRUE(r.tests[1].max_steps);
+  EXPECT_EQ(*r.tests[1].max_steps, 50000u);
+  EXPECT_EQ(r.tests[2].name, "free");
+  ASSERT_TRUE(r.tests[2].max_steps);
+  EXPECT_EQ(*r.tests[2].max_steps, 0u);
+  EXPECT_EQ(r.tests[3].name, "capless");
+  EXPECT_FALSE(r.tests[3].max_steps);
+  EXPECT_EQ(r.tests[4].name, "bad_cap");
+  EXPECT_FALSE(r.tests[4].max_steps) << "the run's cap";
+  EXPECT_TRUE(has_warning(r, "tests: 'bad_cap': max_steps: is a whole number of steps, 0 for no "
+                             "cap, not 'lots'"));
+  EXPECT_EQ(r.tests[5].name, "negative");
+  EXPECT_FALSE(r.tests[5].max_steps);
+  EXPECT_TRUE(has_warning(r, "tests: 'negative': max_steps: is a whole number of steps"));
+  EXPECT_TRUE(has_warning(r, "tests: 'no_run' must be a non-empty state_exec program, or a map "
+                             "whose run: is one"));
+  EXPECT_TRUE(has_warning(r, "tests: 'typo': 'max_step' is not one of run, max_steps"));
+  EXPECT_EQ(r.tests[6].name, "typo");
+  EXPECT_FALSE(r.tests[6].max_steps);
+  for (const TestSpec &t : r.tests)
+    EXPECT_NE(t.name, "no_run");
 }
 
 TEST(AriadneInit, NonScalarInitWarns) {
@@ -9673,8 +9723,8 @@ windows:
         context_menu: [{ menu_item: X, on: x }]
 )");
   ASSERT_TRUE(r.ok) << r.error;
-  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport, a table, a tree or "
-                        "the document"));
+  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport, a table, a tree, a "
+                        "canvas or the document"));
   EXPECT_FALSE(find(r.root, Kind::Button, "Go")->context_menu);
   // A map with a key it does not take, a scalar, an id that is not a name.
   r = fresh_load(R"(
@@ -10191,7 +10241,7 @@ windows:
   EXPECT_TRUE(panel->background.any());
   std::size_t ignored = 0;
   for (const std::string &m : loader_warnings(r))
-    ignored += m.find("background: is for a window, overlay or group") != std::string::npos;
+    ignored += m.find("background: is for a window, overlay, group or canvas") != std::string::npos;
   EXPECT_EQ(ignored, 1u);
 }
 
@@ -10418,8 +10468,8 @@ windows:
   EXPECT_EQ(r.on_tick_script,
             "(if (state-get \"go\") (state-set \"t\" (+ (state-get \"t\") 1)))\n");
   ASSERT_EQ(r.tests.size(), 1u);
-  EXPECT_EQ(r.tests[0].first, "doubles");
-  EXPECT_EQ(r.tests[0].second, "(assert (= (double 2) 4) \"double\")\n");
+  EXPECT_EQ(r.tests[0].name, "doubles");
+  EXPECT_EQ(r.tests[0].program, "(assert (= (double 2) 4) \"double\")\n");
 
   // dsl: sexp, the default, reads them as written.
   const LoadResult plain = fresh_load("dsl: sexp\ninit: (state-set \"n\" 1)\n");

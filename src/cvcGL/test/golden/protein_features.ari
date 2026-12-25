@@ -32,7 +32,7 @@ on_tick: |
       (begin (state-set "pf.started" "1")
              (pocket-tunnel-run "pt" "grl" "geometry")
              (secondary-structures-run "ss" "grl" "geometry"))
-      #f)
+      nil)
   (pocket-tunnel-step "pt" "grl")
   (secondary-structures-step "ss" "grl")
   (if (and (!= (state-get "pf.framed") "1")
@@ -41,7 +41,7 @@ on_tick: |
       (begin (state-set "viewers.main.camera.frame" "-95 -40 -75 35 45 5")
              (state-set "pf.framed" "1")
              (state-set "golden.wait" "0"))
-      #f)
+      nil)
 
 windows:
   - include: pocket_tunnel

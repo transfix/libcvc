@@ -39,6 +39,7 @@
 #include <cvc/ariadne/input.h> // InputEvent::Kind, for forwarding pointer events
 #include <cvc/ariadne/media.h> // §5.12 fit a backdrop to its cells
 #include <cvc/image/image.h>
+#include <functional> // ftxui_cells' search
 #include <iostream>
 #include <map>
 #include <memory>
@@ -52,6 +53,7 @@
 
 #ifdef CVC_ARIADNE_FTXUI
 #include <cvc/ariadne/rich_text.h>       // §5.20 layout_rich_text
+#include <cvc/core/text.h>               // §5.20 a rich text's cells, by grapheme cluster
 #include <ftxui/component/component.hpp> // Renderer, CatchEvent
 #include <ftxui/component/event.hpp>
 #include <ftxui/component/loop.hpp>
@@ -274,17 +276,100 @@ struct RichHits {
   std::vector<std::pair<int, fx::Box>> pieces; // the link, and its cells
 };
 
-// §5.20 how many cells `t` takes in a rich text's line (a tab one, a control none), whatever its
-// style: layout_rich_text's measure in a terminal.
+// §5.20 how many cells `t` takes in a rich text's line, whatever its style: layout_rich_text's
+// measure in a terminal. By grapheme cluster (cvc::text::grapheme_width): e and its accent are
+// one cell, an emoji sequence joined by ZWJ two, a tab one, a control none.
 float rich_cells(const std::string &t, unsigned) {
   int n = 0;
   for (std::size_t i = 0; i < t.size();) {
-    const std::size_t j = utf8_next(t, i);
-    const std::string g = t.substr(i, j - i);
-    n += g == "\t" ? 1 : std::max(0, fx::string_width(g));
+    const std::size_t j = cvc::text::next_grapheme(t, i);
+    n += t.compare(i, j - i, "\t") == 0 ? 1 : cvc::text::grapheme_width(t.substr(i, j - i));
     i = j;
   }
   return static_cast<float>(n);
+}
+
+// The cells a grapheme cluster `g`, `w` cells wide (grapheme_width), is put in, from its first
+// ("" for a cell left empty), so that FTXUI prints g's bytes and nothing else for them.
+// Screen::ToString, what a terminal is sent and `ari snapshot` prints, writes each cell's text,
+// a space for an empty cell, and skips the cell after one its own tables make exactly 2 wide.
+// Those tables know no clusters and are older than ours: a family joined by ZWJ is 8 to them,
+// a heart with its emoji selector 1, and "a" with a ZWJ after it 2. Put whole in one cell, such a
+// cluster would print a space for each cell it spills into, or hide the cell after it. So its
+// code points are spread over its cells: a piece FTXUI takes as 2 wide covers its cell and the
+// empty one after it, any other piece one cell.
+std::vector<std::string> ftxui_cells(const std::string &g, int w) {
+  std::vector<std::string> out;
+  if (w <= 0)
+    return out;
+  const auto cover = [](const std::string &s) { return fx::string_width(s) == 2 ? 2 : 1; };
+  if (g.size() == 1 || cover(g) == w) { // one cell, or a glyph FTXUI also takes as wide
+    out.push_back(g);
+    out.resize(static_cast<std::size_t>(w));
+    return out;
+  }
+  std::vector<std::size_t> at; // where each code point starts, and the end
+  for (std::size_t i = 0; i < g.size();) {
+    at.push_back(i);
+    cvc::text::decode(g, i);
+  }
+  at.push_back(g.size());
+  const std::size_t n = at.size() - 1;
+  const std::size_t cols = static_cast<std::size_t>(w) + 1;
+  if (n <= 16 && static_cast<std::size_t>(w) <= 2 * n) {
+    // fit(i, left): code points i.. fill `left` cells exactly; cut[i, left] where its piece ends.
+    std::vector<signed char> memo((n + 1) * cols, -1);
+    std::vector<std::size_t> cut((n + 1) * cols, 0);
+    const std::function<bool(std::size_t, int)> fit = [&](std::size_t i, int left) -> bool {
+      if (i == n || left <= 0)
+        return i == n && left == 0;
+      signed char &m = memo[i * cols + static_cast<std::size_t>(left)];
+      if (m < 0) {
+        m = 0;
+        for (std::size_t j = i + 1; j <= n && m == 0; ++j) {
+          const int c = cover(g.substr(at[i], at[j] - at[i]));
+          if (c <= left && fit(j, left - c)) {
+            cut[i * cols + static_cast<std::size_t>(left)] = j;
+            m = 1;
+          }
+        }
+      }
+      return m == 1;
+    };
+    if (fit(0, w)) {
+      int left = w;
+      for (std::size_t i = 0; i < n;) {
+        const std::size_t j = cut[i * cols + static_cast<std::size_t>(left)];
+        std::string piece = g.substr(at[i], at[j] - at[i]);
+        const int c = cover(piece);
+        out.push_back(std::move(piece));
+        if (c == 2)
+          out.emplace_back();
+        left -= c;
+        i = j;
+      }
+      return out;
+    }
+  }
+  // No such spread: a lone code point FTXUI takes as narrower or wider than we do, or a cluster of
+  // more than 16. The code points FTXUI counts and we don't (a ZWJ, a zero-width space) are left
+  // out, as a terminal draws nothing for them; and what is still wider to FTXUI than its cells is
+  // U+FFFD, since it would hide the cell after it.
+  std::string s;
+  for (std::size_t k = 0; k < n; ++k) {
+    std::size_t pos = at[k];
+    const char32_t cp = cvc::text::decode(g, pos);
+    const std::string one = g.substr(at[k], at[k + 1] - at[k]);
+    if (k == 0 || cvc::text::codepoint_width(cp) != 0 || fx::string_width(one) == 0)
+      s += one;
+  }
+  if (cover(s) > w)
+    s = "\xEF\xBF\xBD";
+  out.push_back(s);
+  if (cover(s) == 2)
+    out.emplace_back();
+  out.resize(static_cast<std::size_t>(w));
+  return out;
 }
 
 // How a rich text's cells look, from the walk's focus and pointer.
@@ -344,33 +429,39 @@ public:
     for (const RichLine &line : layout_.lines) {
       if (y > box_.y_max || y >= screen.dimy())
         break;
+      int last = -1; // the cell the line's last cluster went in
       for (const RichPiece &p : line.pieces) {
         const TextRun *run = p.run < runs_.size() ? &runs_[p.run] : nullptr;
         const int x0 = box_.x_min + static_cast<int>(std::lround(p.x));
-        int x = x0, last = -1; // the cell the last glyph went in
+        int x = x0;
+        // A cell a grapheme cluster: its code points together, as many cells wide as it measures
+        // (rich_cells), and the cells a wide one spills into cleared.
         for (std::size_t i = 0; i < p.text.size();) {
-          const std::size_t j = utf8_next(p.text, i);
+          const std::size_t j = cvc::text::next_grapheme(p.text, i);
           std::string g = p.text.substr(i, j - i);
           i = j;
           if (g == "\t")
             g = " ";
-          const int gw = fx::string_width(g);
-          if (gw <= 0) { // a combining mark (or a control): with the glyph before it
-            if (last >= 0 && gw == 0)
-              screen.CellAt(last, y).character += g;
+          const int gw = cvc::text::grapheme_width(g);
+          if (gw <= 0) { // a lone mark: with the cluster before it; a control or format: nothing
+            if (last >= 0 && last < screen.dimx() && cvc::text::joins_previous(g)) {
+              std::string &prev = screen.CellAt(last, y).character;
+              // Unless it makes that cell wide to FTXUI, which would hide the next (ftxui_cells).
+              if ((fx::string_width(prev + g) == 2) == (fx::string_width(prev) == 2))
+                prev += g;
+            }
             continue;
           }
           if (x + gw - 1 > right || x < 0)
             break;
-          fx::Cell &c = screen.CellAt(x, y);
-          c.character = g;
-          style(c, run);
-          for (int k = 1; k < gw; ++k) { // the cell a wide glyph spills into
-            fx::Cell &d = screen.CellAt(x + k, y);
-            d.character.clear();
-            style(d, run);
+          const std::vector<std::string> cells = ftxui_cells(g, gw);
+          for (int k = 0; k < gw; ++k) { // its first cell, and the cells it spills into
+            fx::Cell &c = screen.CellAt(x + k, y);
+            c.character = cells[static_cast<std::size_t>(k)];
+            style(c, run);
+            if (!c.character.empty())
+              last = x + k;
           }
-          last = x;
           x += gw;
         }
         if (run && run->link >= 0 && x > x0) {
@@ -1043,6 +1134,9 @@ struct FtxuiBackend::Impl {
     std::map<std::string, Body> bodies;
     std::vector<FtxuiBackend::HostedMenu> menus;
     std::vector<FtxuiBackend::HostedTrayIcon> tray; // §5.22
+    // §13 scripted input: a widget's id: -> the key in `boxes` of the item that stands for it
+    // (Backend::begin_widget_id), kept only while the core brackets the widgets.
+    std::unordered_map<std::string, std::string> widget_ids;
   };
 
   struct Layer {
@@ -1061,6 +1155,9 @@ struct FtxuiBackend::Impl {
   Walk walk;  // being built
   Walk last;  // the last walk finished
   Walk shown; // the walk whose frame was last drawn (what the hit-test sees)
+  // §13 that frame from render_to_string: its size in cells, and its text when drawn plain.
+  int shown_w = 0, shown_h = 0;
+  std::string shown_plain;
   std::vector<Layer> layers;
   fx::Elements popups;
   fx::Element menubar;
@@ -1446,6 +1543,7 @@ struct FtxuiBackend::Impl {
   std::string max_win;         // a window whose maximize marker was pressed
   bool *pending_max = nullptr; // the next window's tree.<id>.maximized (next_window_maximize)
   bool raise_next = false;     // the next window comes to the front (focus_next_window)
+  bool lift_next = false;      // ... without the focus (raise_next_window)
   bool next_resizable = true;  // the next window's `resizable:` (next_window_resizable)
   bool next_modal = false;     // §5.32 the next window is a modal one (next_window_modal)
   int combo_pick = -1;
@@ -1505,7 +1603,23 @@ struct FtxuiBackend::Impl {
   bool has_focus(const std::string &id) const { return !is_disabled() && focused == id; }
 
   // Record a leaf and append its Element (reflected, so the next event can hit-test it).
+  // §13 the widgets (by id:) the core has begun whose first item is still to come, and whether it
+  // came: the first item begun inside a widget stands for it (claim_ids, with the item's box key).
+  std::vector<std::pair<std::string, bool>> open_ids;
+  int unclaimed_ids = 0;
+  void claim_ids(const std::string &box) {
+    if (unclaimed_ids == 0)
+      return;
+    for (auto &[id, claimed] : open_ids)
+      if (!claimed) {
+        walk.widget_ids.emplace(id, box); // a repeated id: its first instance
+        claimed = true;
+      }
+    unclaimed_ids = 0;
+  }
+
   void leaf(const std::string &id, bool focusable, fx::Element el) {
+    claim_ids(id);
     Item it;
     it.id = id;
     it.win = wins.empty() ? std::string() : wins.back();
@@ -2903,6 +3017,7 @@ Capabilities FtxuiBackend::capabilities() const {
   c.rich_text = true;                  // a paragraph; Tab reaches each link, Enter activates it
   c.button_selected = true;            // [>label<], bold
   c.context_menu = true;               // §5.30 the Menu key, Shift+F10, a right-click
+  c.raise_behind = !m_->opt.hosted;    // up the stack, focus_win kept (tvision's raise selects)
   return c;
 }
 
@@ -2917,6 +3032,8 @@ void FtxuiBackend::begin_frame() {
   m.disabled = 0;
   m.id_uses.clear();
   m.walk = Impl::Walk{};
+  m.open_ids.clear(); // §13 balanced within a walk; a walk an exception cut short leaves some
+  m.unclaimed_ids = 0;
   m.layers.clear();
   m.popups.clear();
   m.win_popups.clear();
@@ -3046,6 +3163,7 @@ bool FtxuiBackend::begin_menu(const char *label) {
   if (m.top().type == Impl::Frame::Type::Menubar) {
     const std::string mid = std::string("menu|") + label;
     m.walk.menu_titles.push_back(mid);
+    m.claim_ids(mid);                                // §13 a menu's title stands for it
     m.top().bar_cols += fx::string_width(label) + 2; // the tray's room is what the titles leave
     const bool open = m.open_menu == mid;
     fx::Element t = fx::text(std::string(" ") + label + " ");
@@ -3510,6 +3628,12 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
     m.raise(wid);
     m.focus_win = wid;
   }
+  // Lifted (raise_next_window): to the top of the stack, the focus left in the window that has it.
+  // Hosted, the host hears only of a raise with the focus (HostedWindow::raise, which tvision
+  // answers with select()), so the window stays where it is.
+  if (m.lift_next && !raise && !m.opt.hosted)
+    m.raise(wid);
+  m.lift_next = false;
   // Keep it on screen where it is DRAWN, never by moving where it is placed: a frame drawn on a
   // momentarily tiny screen (a terminal or browser page before its first resize) must not pile
   // every window into the corner for good.
@@ -3553,6 +3677,7 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
   m.stack.push_back(std::move(f));
   m.wins.push_back(wid);
   m.last_window = wid;
+  m.claim_ids("win|" + wid); // §13 the window stands for its widget (find_widget: its title bar)
   return true;
 }
 
@@ -4091,6 +4216,7 @@ void FtxuiBackend::end_disabled() {
 }
 
 void FtxuiBackend::focus_next_window() { m_->raise_next = true; }
+void FtxuiBackend::raise_next_window() { m_->lift_next = true; }
 void FtxuiBackend::next_window_resizable(bool resizable) { m_->next_resizable = resizable; }
 void FtxuiBackend::next_window_modal() { m_->next_modal = true; }
 
@@ -4143,6 +4269,7 @@ void FtxuiBackend::begin_item_group(const char *id, const ItemGroupOptions &opts
   Impl::Frame f;
   f.type = Impl::Frame::Type::ItemGroup;
   f.id = m.uid(std::string("g|") + (id ? id : ""));
+  m.claim_ids(f.id); // §13 the group is its widget's item, before anything inside it
   f.focusable = opts.focusable && !m.is_disabled();
   f.highlight = opts.highlight;
   if (f.focusable) {
@@ -4913,6 +5040,21 @@ IndexEdit FtxuiBackend::radio_colored(const char *label, int current_index,
 }
 
 void FtxuiBackend::focus_next_widget() { m_->focus_next = true; }
+
+void FtxuiBackend::begin_widget_id(const char *id) {
+  Impl &m = *m_;
+  m.open_ids.emplace_back(id ? id : "", false);
+  ++m.unclaimed_ids;
+}
+
+void FtxuiBackend::end_widget_id() {
+  Impl &m = *m_;
+  if (m.open_ids.empty())
+    return;
+  if (!m.open_ids.back().second) // it drew no item
+    --m.unclaimed_ids;
+  m.open_ids.pop_back();
+}
 
 StringEdit FtxuiBackend::input_text(const char *label, const char *key, const std::string &current,
                                     bool masked) {
@@ -5714,9 +5856,14 @@ std::string FtxuiBackend::render_to_string(Runtime &rt, int width, int height, b
                          height > 0 ? fx::Dimension::Fixed(height) : fx::Dimension::Fit(m.root));
   fx::Render(screen, m.root);
   m.shown = m.last; // the boxes now hold this frame's layout
-  if (ansi)
+  m.shown_w = screen.dimx();
+  m.shown_h = screen.dimy();
+  if (ansi) {
+    m.shown_plain.clear(); // §13 find_text reads a plain frame
     return screen.ToString();
-  std::string out;
+  }
+  std::string &out = m.shown_plain;
+  out.clear();
   for (int y = 0; y < screen.dimy(); ++y) {
     std::string line;
     bool wide = false; // the cell before held a full-width glyph (an emoji, CJK)
@@ -5737,6 +5884,59 @@ std::string FtxuiBackend::render_to_string(Runtime &rt, int width, int height, b
     out += '\n';
   }
   return out;
+}
+
+const std::string &FtxuiBackend::shown_text() const { return m_->shown_plain; }
+
+bool FtxuiBackend::find_text(const std::string &text, int &x, int &y) const {
+  const std::string &frame = m_->shown_plain;
+  if (text.empty())
+    return false;
+  int row = 0;
+  for (std::size_t start = 0; start < frame.size(); ++row) {
+    std::size_t nl = frame.find('\n', start);
+    if (nl == std::string::npos)
+      nl = frame.size();
+    const std::size_t at = frame.substr(start, nl - start).find(text);
+    if (at != std::string::npos) {
+      // Its column in cells: the plain frame leaves out the cell a full-width glyph spills into.
+      int col = 0;
+      for (std::size_t i = start; i < start + at;) {
+        const unsigned char c = static_cast<unsigned char>(frame[i]);
+        const std::size_t n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+        col += std::max(0, fx::string_width(frame.substr(i, n)));
+        i += n;
+      }
+      x = col;
+      y = row;
+      return true;
+    }
+    start = nl + 1;
+  }
+  return false;
+}
+
+bool FtxuiBackend::find_widget(const std::string &id, int &x, int &y) const {
+  const Impl &m = *m_;
+  const auto it = m.shown.widget_ids.find(id);
+  if (it == m.shown.widget_ids.end())
+    return false;
+  const auto b = m.boxes.find(it->second);
+  if (b == m.boxes.end())
+    return false;
+  // The part of its box on the screen; none, and it is not there to click.
+  const int x0 = std::max(b->second.x_min, 0), x1 = std::min(b->second.x_max, m.shown_w - 1);
+  const int y0 = std::max(b->second.y_min, 0), y1 = std::min(b->second.y_max, m.shown_h - 1);
+  if (x0 > x1 || y0 > y1)
+    return false;
+  if (it->second.rfind("win|", 0) == 0) { // a window: its title bar, inside the corner
+    x = std::min(x0 + 1, x1);
+    y = y0;
+  } else {
+    x = (x0 + x1) / 2;
+    y = (y0 + y1) / 2;
+  }
+  return true;
 }
 
 bool FtxuiBackend::feed(Runtime &rt, const TermEvent &ev) {
@@ -5887,6 +6087,29 @@ TermRows FtxuiBackend::render_window(const std::string &id, int width, int heigh
       t.italic = c.italic;
       t.underlined = c.underlined;
       t.inverted = c.inverted;
+    }
+    // A cluster a rich text spread over its cells for FTXUI's printing (ftxui_cells) is one cell
+    // again here, with the cells after it empty, as a wide glyph's are: the host draws it whole.
+    std::size_t prev = row.size(); // the last cell with text
+    for (std::size_t x = 0; x < row.size(); ++x) {
+      std::string &ch = row[x].ch;
+      if (ch.empty())
+        continue;
+      if (prev < row.size()) {
+        std::string &p = row[prev].ch;
+        const bool ascii =
+            static_cast<unsigned char>(ch[0]) < 0x80 && static_cast<unsigned char>(p.back()) < 0x80;
+        if (!ascii) {
+          const std::size_t start = cvc::text::prev_grapheme(p, p.size());
+          const std::string joined = p + ch;
+          if (cvc::text::next_grapheme(joined, start) > p.size()) {
+            p = joined;
+            ch.clear();
+            continue;
+          }
+        }
+      }
+      prev = x;
     }
   }
   return rows;
@@ -6379,6 +6602,7 @@ void FtxuiBackend::begin_disabled() {}
 void FtxuiBackend::end_disabled() {}
 void FtxuiBackend::set_tooltip(const char *) {}
 void FtxuiBackend::focus_next_window() {}
+void FtxuiBackend::raise_next_window() {}
 void FtxuiBackend::next_window_resizable(bool) {}
 void FtxuiBackend::next_window_modal() {}
 bool FtxuiBackend::next_window_maximize(bool *) { return false; }
@@ -6457,6 +6681,8 @@ TextViewEvent FtxuiBackend::text_view(const char *, const char *, const std::str
   return {};
 }
 void FtxuiBackend::focus_next_widget() {}
+void FtxuiBackend::begin_widget_id(const char *) {}
+void FtxuiBackend::end_widget_id() {}
 bool FtxuiBackend::draw_image(const char *, float) { return false; }
 double FtxuiBackend::display_scale() const { return 1.0; }
 void FtxuiBackend::begin_backdrop(const Backdrop &) {}
@@ -6486,6 +6712,12 @@ std::string FtxuiBackend::render_to_string(Runtime &, int, int, bool) {
   return "ari: libcvc was built without FTXUI (terminal backend unavailable)\n";
 }
 bool FtxuiBackend::feed(Runtime &, const TermEvent &) { return false; }
+const std::string &FtxuiBackend::shown_text() const {
+  static const std::string none;
+  return none;
+}
+bool FtxuiBackend::find_text(const std::string &, int &, int &) const { return false; }
+bool FtxuiBackend::find_widget(const std::string &, int &, int &) const { return false; }
 std::vector<FtxuiBackend::HostedWindow> FtxuiBackend::hosted_windows() const { return {}; }
 std::vector<FtxuiBackend::HostedMenu> FtxuiBackend::hosted_menus() const { return {}; }
 std::vector<FtxuiBackend::HostedTrayIcon> FtxuiBackend::hosted_tray() const { return {}; }
@@ -6533,6 +6765,10 @@ void FtxuiBackend::route(Runtime &rt, const TermEvent &ev,
     post_taken(rt, ev); // never the document's; a mounted application's, if it holds it (4.6)
   else if (!(background && background(ev)) && unhandled)
     unhandled(ev);
+}
+
+void FtxuiBackend::deliver(AppRuntime &app, const TermEvent &ev) {
+  route(app.runtime(), ev, nullptr, [&](const TermEvent &e) { forward_to_document(app, e); });
 }
 
 // A spinner's braille dots need a terminal that shows them: not the Linux console (its font has

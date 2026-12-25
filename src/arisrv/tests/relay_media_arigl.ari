@@ -53,15 +53,15 @@ functions: |
   (defun t-pid (name)
     (set found "")
     (for p (room-roster "ctest")
-      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) nil))
     found)
   (defun t-camera () (t-has (str-concat "relay.media." (state-get "t.peer") ".camera")))
   (defun t-mic ()
     (set held #f)
     (set key (str-concat "relay.media." (state-get "t.peer") ".jb.buffered"))
     (if (t-has key)
-        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
-        #f)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) nil))
+        nil)
     held)
   ; A mic stream opened with the defaults (subscriber_depth 3) has no room for a link's sender,
   ; which holds 8 chunks: the capture with link: "relay" answers ok #f, and why (CR2c).
@@ -79,22 +79,22 @@ functions: |
         (t-say "a mic with no room for the link is refused")))
   ; A tone mic and a synthetic camera, sent on link "relay" when LINK (else captured only).
   (defun t-open-media (link)
-    (if link (t-refused-mic) #f)
+    (if link (t-refused-mic) nil)
     (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
                                 "frames_per_chunk" 1024 "subscriber_depth" 8
                                 "expected_subscribers" 2)))
     (set mic-opts (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440)))
     (if link (set mic-opts (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440)
-                                 "link" "relay")) #f)
+                                 "link" "relay")) nil)
     (set r (stream-capture-audio (get-attr mic "token") mic-opts))
-    (if (not (get-attr r "ok")) (t-say (str-concat "the mic: " (str (get-attr r "error")))) #f)
+    (if (not (get-attr r "ok")) (t-say (str-concat "the mic: " (str (get-attr r "error")))) nil)
     (set cam (stream-open (dict "id" "camera" "codec" "mjpeg" "w" 320 "h" 240 "stride" 1280
                                 "expected_subscribers" 3)))
     (set cam-opts (dict "synthetic" #t "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60))
     (if link (set cam-opts (dict "synthetic" #t "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60
-                                 "link" "relay")) #f)
+                                 "link" "relay")) nil)
     (set r (stream-capture-camera (get-attr cam "token") cam-opts))
-    (if (not (get-attr r "ok")) (t-say (str-concat "the camera: " (str (get-attr r "error")))) #f))
+    (if (not (get-attr r "ok")) (t-say (str-concat "the camera: " (str (get-attr r "error")))) nil))
 
 init: |
   (state-set "t.frames" 0)
@@ -116,7 +116,7 @@ on_tick: |
         (room-join "" "ctest" (dict "name" (state-get "args.name")))
         (if (not (= (state-get "args.role") "late"))
             (t-open-media (= (state-get "args.role") "send"))
-            #f)
+            nil)
         (t-phase "find")))
   (if (= (state-get "t.phase") "find")
       (begin
@@ -126,7 +126,7 @@ on_tick: |
               (state-set "t.peer" pid)
               (state-set "t.found" (state-get "t.frames"))
               (t-phase "wait"))
-            #f)))
+            nil)))
   ; Late: 300 ticks of nothing taken in from the other, before this document names the link.
   (if (and (= (state-get "t.phase") "wait") (= (state-get "args.role") "late")
            (= (state-get "t.view") "0"))
@@ -135,13 +135,13 @@ on_tick: |
             (begin
               (t-say "FAILED: the link took in media before the document named it")
               (quit 1))
-            #f)
+            nil)
         (if (> (- (int (state-get "t.frames")) (int (state-get "t.found"))) 300)
             (begin
               (t-say "nothing taken in before link: \"relay\"; naming it now")
               (state-set "t.view" "1")
               (t-open-media #t))
-            #f)))
+            nil)))
   ; Expecting nothing: 300 ticks of none of the other's camera or voice.
   (if (and (= (state-get "t.phase") "wait") (= (state-get "args.none") "yes"))
       (begin
@@ -150,13 +150,13 @@ on_tick: |
               (t-say (str-concat "FAILED: media came from " (state-get "args.peer")
                                  ", which sent with no link:"))
               (quit 1))
-            #f)
+            nil)
         (if (> (- (int (state-get "t.frames")) (int (state-get "t.found"))) 300)
             (begin
               (t-say (str-concat "ok, nothing from " (state-get "args.peer")))
               (state-set "t.done" (state-get "t.frames"))
               (t-phase "linger"))
-            #f)))
+            nil)))
   (if (and (= (state-get "t.phase") "wait") (not (= (state-get "args.none") "yes"))
            (= (state-get "t.view") "1") (t-camera) (t-mic))
       (begin

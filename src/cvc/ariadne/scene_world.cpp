@@ -56,6 +56,18 @@ namespace ph = cvc::physics;
 
 namespace {
 
+// SH17d-8b an input of the physics world's (kPhysicsInputs) or the worlds' (kSceneWorldInputs),
+// named at compile time: a pattern its list lacks does not compile. Each one's key below `under`.
+consteval world_input_name physics_input(std::string_view pattern) {
+  return world_input_name(kPhysicsInputs, pattern);
+}
+consteval world_input_name scene_world_input(std::string_view pattern) {
+  return world_input_name(kSceneWorldInputs, pattern);
+}
+std::string input_key(const std::string &under, const world_input_name &in) {
+  return under + cvc::state::SEPARATOR + world_input_key(in);
+}
+
 void warn(std::vector<std::string> *w, const std::string &m) {
   if (w)
     w->push_back(m);
@@ -650,6 +662,7 @@ struct SceneWorld::impl {
   // How the world was built, for restart(): its config, its materials in order, and each body in
   // the order build() made it (a node's own, or a tracked node's colliders: its index).
   ph::world_config cfg;
+  double quanta_per_step = 1.0; // the clock's quanta in each physics step (cfg.fixed_dt's)
   std::vector<ph::material> materials;
   struct entry {
     int tracked = -1; // a tracked node's index, or -1 for a node's own body
@@ -882,9 +895,9 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
   out->_impl->clock = clock;
   if (!stats_key.empty()) {
     out->_impl->stats = stats_key + ".stats";
-    out->_impl->enabled_key = stats_key + ".enabled";
-    out->_impl->hash_key = stats_key + ".hash";
-    out->_impl->rate_key = stats_key + ".telemetry_hz";
+    out->_impl->enabled_key = input_key(stats_key, physics_input("enabled"));
+    out->_impl->hash_key = input_key(stats_key, physics_input("hash"));
+    out->_impl->rate_key = input_key(stats_key, physics_input("telemetry_hz"));
     cvc::state &rate = cvc::state::instance(app)(out->_impl->rate_key);
     if (rate.value().empty())
       rate.value(num(kSceneTelemetryHz));
@@ -895,6 +908,7 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
   try {
     out->_impl->world = std::make_unique<ph::world>(cfg);
     out->_impl->cfg = cfg;
+    out->_impl->quanta_per_step = steps;
   } catch (const std::exception &e) {
     warn(warnings, std::string("ari: physics: ") + e.what());
     return nullptr;
@@ -1127,6 +1141,12 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
     }
   }
   return out;
+}
+
+void SceneWorld::restart(std::vector<std::string> *warnings, double quantum) {
+  if (quantum > 0.0)
+    _impl->cfg.fixed_dt = _impl->quanta_per_step * quantum;
+  restart(warnings);
 }
 
 void SceneWorld::restart(std::vector<std::string> *warnings) {
@@ -1503,7 +1523,7 @@ void SceneWorld::sync(const cvc::world_clock &clock, std::vector<std::string> *w
   }
   if (!d.world_key.empty() && d.app) {
     // The source key: another world's name switches to it.
-    const std::string source = d.world_key + cvc::state::SEPARATOR + "source";
+    const std::string source = input_key(d.world_key, scene_world_input("source"));
     if (d.world_source.path() != source || d.world_source.context() != d.app)
       d.world_source = cvc::state_key(*d.app, source);
     cvc::state *k = d.world_source.find();
@@ -1626,7 +1646,7 @@ void SceneWorld::bind_worlds(const Scene &scene, const std::string &world_key,
   std::string want;
   if (d.app && !world_key.empty())
     if (cvc::state *k = cvc::state::instance(*d.app).findDescendant(
-            world_key + cvc::state::SEPARATOR + "source"))
+            input_key(world_key, scene_world_input("source"))))
       want = k->value();
   if (!d.find_world(want)) {
     if (!scene.world.source.empty() && !d.find_world(scene.world.source))

@@ -2522,6 +2522,32 @@ jobs:
             echo "CVC_REQUIRE_RENDER=1"
           } >> "$GITHUB_ENV"
 
+      # SH17e-3: the runner user's systemd, which delegates each sandbox launcher a cgroup scope
+      # (docs/roadmap/ARIADNE_SHELL_SH17.md 5.7). A hosted runner's user has none until it lingers;
+      # without it the cgroup tests skip, saying why. The shell finds the manager under
+      # /run/user/<uid> itself, so nothing else in the tests' environment changes.
+      - name: The runner user's systemd (SH17e-3)
+        if: matrix.kind == 'libcvc'
+        shell: bash
+        run: |
+          set -uo pipefail
+          uid=$(id -u)
+          sudo loginctl enable-linger "$(id -un)" || echo "::warning::loginctl enable-linger failed"
+          for _ in $(seq 1 50); do
+            [ -S "/run/user/$uid/systemd/private" ] && break
+            sleep 0.2
+          done
+          export XDG_RUNTIME_DIR="/run/user/$uid"
+          ls -la "$XDG_RUNTIME_DIR" || true
+          if systemd-run --user --scope --quiet --collect -p Delegate=yes -- true; then
+            echo "The runner's user can make a delegated scope: the cgroup tests run."
+          else
+            echo "::warning::No delegated user scope here: the sandbox's cgroup tests skip."
+          fi
+          [ -S "$XDG_RUNTIME_DIR/bus" ] && echo "a user bus" || echo "no user bus (busctl --user)"
+          d="/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service"
+          echo "user@$uid.service delegates: $(cat "$d/cgroup.subtree_control" 2>/dev/null)"
+
       # Run the test suite against the exact artifacts we are about to
       # package. Stress / convergence / benchmark / perf-hierarchy tests
       # can take many minutes and are only meaningful on trunk; exclude

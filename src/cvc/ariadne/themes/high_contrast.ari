@@ -1,0 +1,59 @@
+# The built-in theme `high_contrast` (docs/roadmap/ARIADNE_THEMES.md 7.1): black and white with a
+# yellow (dark) or blue (light) focus, borders 2 px, and every text pair 7:1 or more (WCAG AAA) at
+# truecolour, 256 and 16 colours, as ariadne_ui_theme_test checks.
+meta:
+  name: High contrast
+  description: Black and white, a yellow or blue focus, 2 px borders; every text pair 7:1 or more
+  author: libcvc
+  min_libcvc: 4.0.22
+
+theme:
+  license: LGPL-2.1-only
+  default_variant: dark
+  metrics: { window_border: 2, control_border: 2 }
+  variants:
+    dark:
+      colors:
+        background: "#000000"
+        surface: "#000000"
+        raised: "#000000"
+        text: "#ffffff"
+        muted: "#d0d0d0"
+        border: "#ffffff"
+        accent: "#ffd700"
+        on_accent: "#000000"
+        info: "#87c8ff"
+        success: "#7ce07c"
+        warning: "#ffd75f"
+        error: "#ff8a8a"
+      terminal:
+        ansi: { muted: white, border: bright_white, accent: bright_yellow, focus: bright_yellow,
+                on_accent: black, link: bright_yellow, selection: blue, title_active: blue,
+                info: bright_cyan, on_info: black, success: bright_green, on_success: black,
+                warning: bright_yellow, on_warning: black, error: bright_white,
+                on_error: black }
+        frame: heavy
+        frame_focused: double
+    light:
+      colors:
+        background: "#ffffff"
+        surface: "#ffffff"
+        raised: "#ffffff"
+        text: "#000000"
+        muted: "#3c3c3c"
+        border: "#000000"
+        accent: "#003c9e"
+        on_accent: "#ffffff"
+        success: "#005a00"
+        warning: "#7a2e00"
+        error: "#a00000"
+        c2: "#0f7a52"
+        c3: "#996600"
+        c4: "#b8436f"
+      terminal:
+        ansi: { muted: default, border: black, accent: blue, focus: blue, on_accent: bright_white,
+                link: blue, info: blue, on_info: bright_white, success: black,
+                on_success: bright_white, warning: black, on_warning: bright_white, error: black,
+                on_error: bright_white, c2: bright_black, c3: magenta }
+        frame: heavy
+        frame_focused: double

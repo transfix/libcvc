@@ -11502,6 +11502,80 @@ TEST(AriadneOneWorld, AJoinerStandsOnAGeneratedWorldsGround) {
   EXPECT_NEAR(at.y, py, 0.5);
 }
 
+// The hand-over (ARIADNE_WORLDS.md section 18.11): a user who walked in the document's world
+// alone and then joins a relay running the same document starts where they walked (spawn_near),
+// facing the same way, and stands there. A hint from another document, one with no document, or
+// a relay whose spawns say near: false gets a spawn point as anyone does.
+TEST(AriadneOneWorld, AJoinerFromTheSameWorldStartsWhereItWalked) {
+  cvc::app app;
+  holon h(holon_role::server, one_world_holon());
+  spawn_rules spawns;
+  spawns.policy = "fixed";
+  spawns.points.push_back({30.0, -20.0, 0.0, -1, "", ""});
+  h.set_avatar_spawns(spawns);
+  const std::string room = "handover";
+  const std::string sha(64, 'a');
+  conference::write_room_world_source(app, room, {"worlds/park.ari", sha});
+  const auto heading_of = [](const cvc::physics::body_state &s) {
+    return 2.0 * std::atan2(s.rotation.z, s.rotation.w) * 180.0 / 3.14159265358979323846;
+  };
+
+  write_spawn_near(app, room, "same", {5.0, 7.0, 90.0, sha});
+  write_spawn_near(app, room, "other", {5.0, 7.0, 90.0, std::string(64, 'b')});
+  conference::room_join(app, room, "same");
+  conference::room_join(app, room, "other");
+  conference::room_join(app, room, "plain");
+  server_pump(h, app, room, 1.0 / 60.0);
+  ASSERT_TRUE(h.has_participant("same"));
+  const cvc::physics::body_state same = h.state("same");
+  std::printf("  the same document's walker joins at (%.2f, %.2f) facing %.0f; another document's "
+              "at (%.0f, %.0f); a plain joiner at (%.0f, %.0f)\n",
+              same.position.x, same.position.y, heading_of(same), h.state("other").position.x,
+              h.state("other").position.y, h.state("plain").position.x,
+              h.state("plain").position.y);
+  EXPECT_NEAR(same.position.x, 5.0, 0.05);
+  EXPECT_NEAR(same.position.y, 7.0, 0.05);
+  EXPECT_NEAR(heading_of(same), 90.0, 1.0);
+  for (const char *pid : {"other", "plain"}) {
+    EXPECT_NEAR(h.state(pid).position.x, 30.0, 0.05) << pid << " takes the spawn point";
+    EXPECT_NEAR(h.state(pid).position.y, -20.0, 0.05) << pid;
+  }
+
+  spawn_hint read;
+  ASSERT_TRUE(read_spawn_near(app, room, "same", read));
+  EXPECT_EQ(read.sha256, sha);
+  EXPECT_FALSE(read_spawn_near(app, room, "plain", read));
+
+  // near: false: the relay places everyone.
+  spawns.near_ok = false;
+  h.set_avatar_spawns(spawns);
+  EXPECT_NEAR(join_spawn(h, app, room, "same").position.x, 30.0, 0.05);
+  // No world_source (a relay with no document): the hint can't be matched.
+  cvc::app bare;
+  write_spawn_near(bare, room, "same", {5.0, 7.0, 90.0, sha});
+  spawns.near_ok = true;
+  h.set_avatar_spawns(spawns);
+  EXPECT_NEAR(join_spawn(h, bare, room, "same").position.x, 30.0, 0.05);
+}
+
+// The spawns: near: flag parses, and anything but a yes or a no is refused.
+TEST(AriadneOneWorld, SpawnsNearParses) {
+  REQUIRE_YAML();
+  const auto parse = [](const std::string &block, world_rules &out) {
+    cvc::app app;
+    register_world_block(app);
+    LoadResult lr = load_string(app, block + "\nscene:\n  nodes: []\n");
+    const Value *b = find_world_block(lr);
+    out = default_world_rules();
+    return b ? parse_world_block(*b, out) : std::string("no world: block");
+  };
+  world_rules rules;
+  EXPECT_TRUE(rules.spawns.near_ok) << "on by default";
+  EXPECT_EQ(parse("world:\n  spawns: { near: false }", rules), "");
+  EXPECT_FALSE(rules.spawns.near_ok);
+  EXPECT_NE(parse("world:\n  spawns: { near: maybe }", rules).find("near:"), std::string::npos);
+}
+
 // Everyone respawns on a world change (ARISRV_SCENES SC1): a Regenerate under a walker who has
 // walked away from the spawn point puts it back there, on the new world's ground, at the next
 // step. Without it the walker would stay where it was (or fall onto the new ground there).
@@ -15062,6 +15136,66 @@ TEST(AriadneWorldVehicles, ArmsOnTheWorldRecordEachArmsNavigator) {
   EXPECT_EQ(log->ticks(), 12);
   EXPECT_FALSE(v->arms_retarget({{0.0, 0.0}, {1.0, 1.0}})) << "no run on";
   v->end_arms(); // a no-op
+}
+
+// A world's rate changed while it runs (ARIADNE_WORLDS.md section 18.9, server.sim-hz):
+// restart_world_at puts the clock on the new quantum and rebuilds the world on it: each physics
+// step the same whole number of quanta, and the navigators' tick the whole steps nearest 0.06 s
+// (7 at 120 Hz, 4 at 60); the vehicles back at their starts. Back at 120 Hz it is as it was.
+TEST(AriadneOneWorld, AWorldRestartsAtANewRate) {
+  REQUIRE_YAML();
+  const fs::path path = write_doc("rate_restart", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: kinematic, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { archetype: v, count: 4, name: v }
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [80, 80, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(path.string());
+  art.drain();
+  SceneWorld *w = art.scene_world();
+  ASSERT_NE(w, nullptr);
+  ASSERT_NE(w->vehicles(), nullptr);
+  art.set_world_external(true); // this test steps it
+  // A navigator tick on the clock (QUANTA of it), after which kinematics() reports.
+  const auto step = [&](int quanta) {
+    app.world_clock().advance_ticks(static_cast<std::uint64_t>(quanta));
+    w->follow(app.world_clock());
+  };
+  const auto tick_steps = [&]() -> int { // the first vehicle's navigator tick, in physics steps
+    const std::vector<entity_info> es = w->vehicles()->entities();
+    kinematic_drive k;
+    return !es.empty() && w->vehicles()->kinematics(es[0].id, k) ? k.tick_steps : -1;
+  };
+  const double q120 = app.world_clock().fixed_dt();
+  EXPECT_DOUBLE_EQ(q120, cvc::kSimQuantum);
+  step(cvc::kSimTickQuanta);
+  EXPECT_EQ(tick_steps(), cvc::kSimTickQuanta);
+  ASSERT_TRUE(art.restart_world_at(60.0));
+  EXPECT_DOUBLE_EQ(app.world_clock().fixed_dt(), 1.0 / 60.0);
+  EXPECT_EQ(app.world_clock().tick(), 0u);
+  EXPECT_DOUBLE_EQ(w->world().config().fixed_dt, 1.0 / 60.0);
+  step(4);
+  EXPECT_EQ(tick_steps(), 4) << "4/60 s, the policies' 0.06 s";
+  EXPECT_EQ(w->vehicles()->size(), 4u) << "back at their starts";
+  EXPECT_FALSE(art.restart_world_at(59.5)) << "not a world's rate";
+  EXPECT_DOUBLE_EQ(app.world_clock().fixed_dt(), 1.0 / 60.0) << "left as it was";
+  ASSERT_TRUE(art.restart_world_at(120.0));
+  EXPECT_DOUBLE_EQ(w->world().config().fixed_dt, cvc::kSimQuantum);
+  step(cvc::kSimTickQuanta);
+  EXPECT_EQ(tick_steps(), cvc::kSimTickQuanta);
 }
 
 // ── The relay's world by its identity (WORLD_IDENTITY.md section 6, GB5 part 2) ─────────────────

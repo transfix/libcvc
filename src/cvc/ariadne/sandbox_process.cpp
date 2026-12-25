@@ -379,7 +379,13 @@ struct SandboxProcess::Impl {
   // SH17e its memory limit (4.8): the cap asked for, its base (its private memory at its Hello),
   // and what the OS holds it to now (cap plus base; 0 for none).
   std::uint64_t mem_cap = 0, mem_base = 0, mem_limit = 0;
+  // Its Hello taken (on_hello); running once its pipe has recorded it too (reader_loop).
   bool hello_seen = false;
+  // SH17e-3 Linux: its cgroup's directory under its launcher's delegated scope, which holds its
+  // memory limit in place of RLIMIT_DATA (empty for none), and why it has none.
+  std::string cgroup, cgroup_why;
+  // SH17e-4 macOS: when the launcher next reads its footprint, which holds its memory limit.
+  sclock::time_point next_footprint{};
   // ACV-5 where its coverage shards are written (CVC_ARI_COVERAGE as it started; empty: dropped),
   // and how many it sent.
   std::string coverage_dir;
@@ -500,12 +506,9 @@ bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
 #else
       confined = sealed;
 #endif
-      hello_seen = true;
+      hello_seen = true; // running once its pipe has recorded the Hello (reader_loop)
       mem_base = limit_base(*this);
       apply_memory_limit(*this); // a cap set before its Hello holds from here
-      state = SandboxState::running;
-      next_ping = sclock::now() + std::chrono::duration_cast<sclock::duration>(
-                                      std::chrono::duration<double>(opt.ping_interval));
       ok = true;
     }
   }
@@ -666,6 +669,18 @@ bool SandboxProcess::confined() const {
   return m_->confined;
 }
 std::string SandboxProcess::node_id() const { return sandbox_node_id(m_->slot); }
+
+std::string SandboxProcess::cgroup(std::string *why) const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  if (why) {
+    why->clear();
+    if (m_->cgroup.empty())
+      *why = !m_->cgroup_why.empty() ? m_->cgroup_why
+             : m_->spawned           ? std::string("this platform has none")
+                                     : std::string("it has not started");
+  }
+  return m_->cgroup;
+}
 bool SandboxProcess::send(const se::value_t &msg) {
   return !sandbox_kind(msg).empty() && m_->send_control(msg);
 }
@@ -852,8 +867,11 @@ std::uint64_t memory_locked(const Proc &p) {
 
 std::uint64_t limit_base(const Proc &p) {
 #if defined(CVC_SANDBOX_CONFINE_LINUX) && defined(CVC_SANDBOX_SPAWNS)
+  // SH17e-3: what its cgroup was charged, which memory.max counts; else its VmData, which
+  // RLIMIT_DATA counts.
   if (p.confining && !p.reaped && p.spawned)
-    return sandbox_confine::data_bytes(static_cast<pid_t>(p.os_pid));
+    return !p.cgroup.empty() ? sandbox_confine::cgroup_memory(p.cgroup)
+                             : sandbox_confine::data_bytes(static_cast<pid_t>(p.os_pid));
 #endif
   return memory_locked(p);
 }
@@ -869,7 +887,11 @@ void apply_memory_limit(Proc &p) {
 #if defined(_WIN32) && defined(CVC_SANDBOX_SPAWNS)
   set = p.job && sandbox_confine::set_job_memory(p.job, want, why);
 #elif defined(CVC_SANDBOX_CONFINE_LINUX) && defined(CVC_SANDBOX_SPAWNS)
-  set = sandbox_confine::set_data_limit(static_cast<pid_t>(p.os_pid), want, why);
+  set = !p.cgroup.empty()
+            ? sandbox_confine::set_cgroup_memory(p.cgroup, want, why)
+            : sandbox_confine::set_data_limit(static_cast<pid_t>(p.os_pid), want, why);
+#elif defined(CVC_SANDBOX_CONFINE_MACOS) && defined(CVC_SANDBOX_SPAWNS)
+  set = true; // SH17e-4: the launcher's footprint watch holds it (SandboxLauncher::Impl::step)
 #else
   why = "this platform sets none";
 #endif
@@ -1243,6 +1265,18 @@ void set_cloexec(int fd) {
     fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
 }
 
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+using CgroupScope = sandbox_confine::CgroupScope;
+
+// SH17e-3 cpu.max's default: all of the machine's CPUs but one, at least one.
+double default_cpus() {
+  const unsigned n = std::thread::hardware_concurrency();
+  return n > 1 ? static_cast<double>(n - 1) : 1.0;
+}
+#else
+struct CgroupScope {}; // SH17e-3's delegated cgroup is Linux's
+#endif
+
 const char *signal_name(int s) {
   switch (s) {
   case SIGSEGV:
@@ -1271,7 +1305,7 @@ const char *signal_name(int s) {
 }
 
 bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::path &cwd,
-           std::string &err) {
+           [[maybe_unused]] CgroupScope &cgroups, std::string &err) {
   if (access(binary.c_str(), X_OK) != 0) {
     err = "ari-sandbox could not be started: " + binary.string() + ": " + std::strerror(errno);
     return false;
@@ -1296,9 +1330,34 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   int one = 1;
   setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-  // SH17e: confined where the platform confines its processes (Linux, SH17e-2): told so, and on
-  // Linux started in namespaces of its own where the kernel makes them.
+  // SH17e: confined where the platform confines its processes (Linux, SH17e-2; macOS, SH17e-4):
+  // told so, and on Linux started in namespaces of its own where the kernel makes them. SH17e-5:
+  // not on OpenBSD and FreeBSD, whose ari-sandbox can confine itself, until a BSD CI job runs it.
   const bool confining = p.opt.confine && sandbox_confine::platform_confines();
+  // SH17e-3: a cgroup of its own under the launcher's scope, which it enters before its execve: it
+  // waits on `hold` until the shell has moved it there, so its namespace's init forks its child
+  // there too.
+  std::string cgroup, cgroup_why;
+  int hold[2] = {-1, -1};
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+  if (!confining) {
+    cgroup_why = "it is not confined";
+  } else if (!p.opt.cgroup) {
+    cgroup_why = "SandboxOptions::cgroup is off";
+  } else if (cgroups.open(cgroup_why)) {
+    sandbox_confine::CgroupLimits limits;
+    limits.tasks = p.opt.tasks;
+    limits.cpus = p.opt.cpus > 0 ? p.opt.cpus : p.opt.cpus < 0 ? 0.0 : default_cpus();
+    cgroup = cgroups.make("p" + std::to_string(p.slot), limits, cgroup_why);
+  }
+  if (!cgroup.empty() && pipe2(hold, O_CLOEXEC) != 0) {
+    cgroup_why = std::string("its cgroup's pipe: ") + std::strerror(errno);
+    sandbox_confine::remove_cgroup(cgroup);
+    cgroup.clear();
+  }
+#else
+  cgroup_why = "this platform has none";
+#endif
   // Everything the child needs, made before the fork: after it, only async-signal-safe calls.
   std::vector<std::string> args = {binary.string(),        "--fd",  "3",  "--slot",
                                    std::to_string(p.slot), "--app", p.app};
@@ -1341,6 +1400,12 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
 #else
     (void)parent;
 #endif
+    if (hold[0] >= 0) { // SH17e-3: until the shell has moved it into its cgroup (EOF)
+      ::close(hold[1]);
+      char c = 0;
+      while (::read(hold[0], &c, 1) < 0 && errno == EINTR) {
+      }
+    }
     setsid(); // a session of its own: a Ctrl-C at the terminal reaches the shell alone
     sigset_t none;
     sigemptyset(&none);
@@ -1388,6 +1453,16 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
       child(argv.data(), false);
   }
   const int fork_errno = errno;
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+  // SH17e-3 into its cgroup while it waits; where it cannot be moved, the rlimits hold it.
+  if (!cgroup.empty() && (pid <= 0 || !cgroups.enter(cgroup, pid, cgroup_why))) {
+    sandbox_confine::remove_cgroup(cgroup);
+    cgroup.clear();
+  }
+#endif
+  for (int fd : hold) // the child goes on to its execve
+    if (fd >= 0)
+      ::close(fd);
   ::close(child_sock);
   ::close(child_log);
   if (nul >= 0)
@@ -1406,6 +1481,8 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   p.spawned = true;
   p.confining = confining;
   p.ns = in_namespaces;
+  p.cgroup = cgroup;
+  p.cgroup_why = cgroup.empty() ? cgroup_why : std::string();
   return true;
 }
 
@@ -1454,6 +1531,16 @@ bool os_exited(Proc &p, std::string &why) {
     p.waited = true;
     p.wait_status = st;
   }
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+  // SH17e-3: past its cgroup's memory.max the kernel killed it, whatever allocated the memory, C
+  // library or C++, and memory.events says so (and whether the machine itself ran out instead).
+  bool at_its_limit = false;
+  if (!p.cgroup.empty() && sandbox_confine::cgroup_oom_killed(p.cgroup, &at_its_limit)) {
+    why = "killed: " + (p.mem_limit && at_its_limit ? past_memory_limit(p.mem_limit)
+                                                    : std::string("out of memory"));
+    return true;
+  }
+#endif
   const int st = p.wait_status;
   // In its namespaces its init exits as the process did, 128 plus the signal that ended it: an init
   // cannot die of the signal its own process raised (SH17e-2).
@@ -1491,10 +1578,17 @@ void os_close(Proc &p) {
     }
 }
 
-// SH17e-2: on Linux the running process's confinement is checked from outside
+// SH17e-2, SH17e-4: on Linux and macOS the running process's confinement is checked from outside
 // (sandbox_confine::check); elsewhere on POSIX a process is never confining yet.
 bool os_seal(Proc &p, std::string &why) {
-#if defined(CVC_SANDBOX_CONFINE_LINUX)
+#if defined(CVC_SANDBOX_CONFINE_MACOS)
+  pid_t pid = -1;
+  {
+    std::lock_guard<std::mutex> l(p.mu);
+    pid = p.pid;
+  }
+  return sandbox_confine::check(pid, why);
+#elif defined(CVC_SANDBOX_CONFINE_LINUX)
   pid_t init = -1;
   bool ns = false, landlock = false;
   {
@@ -1514,6 +1608,11 @@ bool os_seal(Proc &p, std::string &why) {
   if (!sandbox_confine::check(pid, ns, landlock, why))
     return false;
   std::lock_guard<std::mutex> l(p.mu);
+  // SH17e-3: in its cgroup, where its limit is set.
+  if (!p.cgroup.empty() && !sandbox_confine::in_cgroup(pid, p.cgroup)) {
+    why = "it is not in its cgroup (" + p.cgroup + ")";
+    return false;
+  }
   p.os_pid = pid;
   return true;
 #else
@@ -1545,6 +1644,24 @@ void reader_loop(std::shared_ptr<Proc> p) {
     // Its frames, through its pipe's transport: one that closes the pipe asks for the kill.
     if (!p->transport->feed(tmp.data(), static_cast<std::size_t>(n)))
       break;
+    // Running once its Hello is taken and its pipe has recorded it, not at on_hello: the pipe
+    // sends no tree state before it holds the peer's Hello and read scope, so a replica the shell
+    // opened in between would start from an empty snapshot, and a value the shell never sets again
+    // would never reach the process (its tick reading nil).
+    bool now_running = false;
+    {
+      std::lock_guard<std::mutex> l(p->mu);
+      if (p->hello_seen && p->state == SandboxState::starting) {
+        p->state = SandboxState::running;
+        p->next_ping = sclock::now() + std::chrono::duration_cast<sclock::duration>(
+                                           std::chrono::duration<double>(p->opt.ping_interval));
+        now_running = true;
+      }
+    }
+    if (now_running) {
+      p->cv.notify_all();
+      p->wake();
+    }
   }
   {
     std::lock_guard<std::mutex> l(p->mu);
@@ -1638,6 +1755,16 @@ struct SandboxLauncher::Impl {
   std::vector<std::shared_ptr<Proc>> to_spawn; // for the thread
   std::vector<bool> slots = std::vector<bool>(kSandboxSlotsMax + 1, false);
   std::filesystem::path cwd; // an empty directory of its own, made at the first start
+#if defined(CVC_SANDBOX_SPAWNS) && !defined(_WIN32)
+  // SH17e-3 Linux: its delegated scope, made at its first confined start, on its thread (the
+  // process that holds the scope dies with it).
+  CgroupScope cgroups;
+#endif
+#if defined(CVC_SANDBOX_SPAWNS) && defined(CVC_SANDBOX_CONFINE_MACOS)
+  // SH17e-4 macOS (4.2, 5.1): its children's pids and start times, in a file the next launcher
+  // reads should this shell go without closing them; made at its first start, on its thread.
+  sandbox_confine::ChildRecord record;
+#endif
   std::thread thread;
 #if defined(_WIN32)
   HANDLE event = nullptr;
@@ -1721,10 +1848,22 @@ void SandboxLauncher::Impl::start_one(const std::shared_ptr<Proc> &p) {
                          : "ari-sandbox was not found (" + binary.string() + ")";
   } else {
     make_cwd();
+#if defined(CVC_SANDBOX_CONFINE_MACOS)
+    // SH17e-4: what a shell that is gone left running is killed first; where it can keep no record
+    // the process starts all the same, and its log says why.
+    std::string unrecorded;
+    if (!record.open(opt.records.empty() ? sandbox_confine::default_record_dir() : opt.records,
+                     unrecorded))
+      p->add_log_line("ari-sandbox: its pid is not recorded: " + unrecorded);
+#endif
 #if defined(_WIN32)
     ok = spawn(*p, binary, cwd, port, err);
 #else
-    ok = spawn(*p, binary, cwd, err);
+    ok = spawn(*p, binary, cwd, cgroups, err);
+#endif
+#if defined(CVC_SANDBOX_CONFINE_MACOS)
+    if (ok)
+      record.add(p->pid);
 #endif
   }
   if (ok) {
@@ -1766,6 +1905,11 @@ void SandboxLauncher::Impl::reap(const std::shared_ptr<Proc> &p, const std::stri
       t->join();
   std::lock_guard<std::mutex> l(p->mu);
   os_close(*p);
+#if defined(CVC_SANDBOX_CONFINE_LINUX)
+  sandbox_confine::remove_cgroup(p->cgroup); // SH17e-3: its processes are gone
+#elif defined(CVC_SANDBOX_CONFINE_MACOS)
+  record.remove(p->pid); // SH17e-4: reaped, so no longer the next launcher's to kill
+#endif
   p->queue.clear();
   p->queued = 0;
   p->reaped = true;
@@ -1802,6 +1946,15 @@ void SandboxLauncher::Impl::step(const std::shared_ptr<Proc> &p, sclock::time_po
         } else if (p->eof && now - p->eof_at >= std::chrono::seconds(1)) {
           p->ask_kill("killed: it closed its pipe");
         }
+#if defined(CVC_SANDBOX_CONFINE_MACOS)
+        // SH17e-4 the footprint watch (4.7): macOS holds no data limit, so its footprint is read
+        // four times a second, and past its limit it is killed.
+        else if (p->mem_limit && p->state == SandboxState::running && now >= p->next_footprint) {
+          p->next_footprint = now + std::chrono::milliseconds(250);
+          if (memory_locked(*p) > p->mem_limit)
+            p->ask_kill("killed: " + past_memory_limit(p->mem_limit));
+        }
+#endif
         if (p->kill_asked) {
           p->killed = true;
           kill_now = true;
@@ -1813,6 +1966,10 @@ void SandboxLauncher::Impl::step(const std::shared_ptr<Proc> &p, sclock::time_po
         later(p->started + secs(p->opt.hello_timeout));
       if (p->eof || p->killed)
         later(now + std::chrono::milliseconds(10)); // its exit comes next
+#if defined(CVC_SANDBOX_CONFINE_MACOS)
+      if (p->mem_limit && p->state == SandboxState::running && !p->killed)
+        later(p->next_footprint);
+#endif
       if (p->state == SandboxState::running && !p->closing && !p->killed) {
         if (now >= p->next_ping) {
           seq = ++p->ping_seq;

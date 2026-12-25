@@ -190,6 +190,21 @@ holon_config room_holon_config(double hz);
 // 120 Hz while there is none. A client builds its holon from this.
 holon_config room_holon_config(cvc::app &app, const std::string &room);
 
+// SERVER: what a server holon's participants carry into one built again at another rate (a world's
+// rate changed while the relay runs; ARIADNE_WORLDS.md section 18.9): each one's person where it
+// stands (a driver's, beside its vehicle, where it got in), its archetype, and its reserve.
+struct carried_participant {
+  std::string pid;
+  cvc::physics::body_state feet;
+  std::string archetype;
+  bool has_reserve = false;
+  double reserve = 0.0;
+};
+std::vector<carried_participant> carry_participants(const holon &h);
+// ... into H (with its world attached first, for an archetype that is a vehicle): each added where
+// it stood, at rest, under its archetype and with its reserve. Drivers come back on foot.
+void restore_participants(holon &h, const std::vector<carried_participant> &carried);
+
 // Whether H runs at ROOM's rate (120 Hz while the room has no clock section). A host whose holon
 // does not -- built before the room's tree arrived, or the relay restarted at another rate --
 // builds it again from room_holon_config(app, room): a rate changes what every tick means, so a
@@ -225,6 +240,25 @@ std::vector<avatar_static> room_statics(cvc::app &app, const std::string &room);
 // intents in and writes what the holon holds now out.
 void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_dt = -1.0,
                  bool write_poses = true, double pose_heartbeat_s = 1.0, bool advance = true);
+
+// THE HAND-OVER (ARIADNE_WORLDS.md section 18.11). CLIENT: where PID would like to start as it
+// joins: (x, y), facing `heading` degrees from +x, in the world it walked in alone, which was
+// built from the document whose SHA-256 is `sha256` (conference::file_sha256). Written before
+// room_join: server_pump places a joiner once, as it first sees it. The relay honours it only when
+// its own world comes from that document (the room's world_source) and its spawns allow it
+// (spawn_rules::near_ok, `near:`); otherwise the joiner takes a spawn as anyone does.
+struct spawn_hint {
+  double x = 0.0, y = 0.0, heading = 0.0;
+  std::string sha256;
+};
+void write_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                      const spawn_hint &hint);
+bool read_spawn_near(cvc::app &app, const std::string &room, const std::string &pid,
+                     spawn_hint &out);
+// SERVER: where the newcomer PID starts: its spawn_near where the relay honours it, else
+// holon::spawn_for. server_pump calls it.
+cvc::physics::body_state join_spawn(holon &h, cvc::app &app, const std::string &room,
+                                    const std::string &pid);
 
 // Drive one frame of a CLIENT holon against the replicated room tree (H1 slice 6), the mirror of
 // server_pump: register every present participant (room_roster) -- SELF_PID as the local,
