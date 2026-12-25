@@ -195,7 +195,8 @@ public:
   // - stdout and stderr: sys.stdout and sys.stderr, looked up at each write (so
   //   contextlib.redirect_stdout works), or a stream (its write(); a bytes message goes to its
   //   .buffer where it has one; a binary stream, such as io.BytesIO or sys.stdout.buffer, gets
-  //   every message as its bytes), or a callable, called with each message (str, or bytes for
+  //   every message as its bytes; a raw one's short write is finished, and its None raises
+  //   BlockingIOError), or a callable, called with each message (str, or bytes for
   //   bytes). A program's prints come out between its slices, before stdin is asked for more, and
   //   before each registered function's call, so a prompt comes before its answer and prints keep
   //   their order with the function's own. One that raises ends the run, which raises its

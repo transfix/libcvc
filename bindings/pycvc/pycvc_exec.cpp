@@ -9,6 +9,7 @@
 #include "pycvc_value.h" // the shared value_t <-> Python conversion
 
 #include <algorithm>
+#include <cerrno> // EAGAIN, for a raw stream that would block
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -190,28 +191,75 @@ PyObject *py_text(const std::string &s) {
   return PyUnicode_DecodeUTF8(s.data(), static_cast<Py_ssize_t>(s.size()), "surrogateescape");
 }
 
-// Whether `o` is a binary stream (io.BufferedIOBase or io.RawIOBase: io.BytesIO,
-// sys.stdout.buffer, a file opened 'wb'), whose write() takes bytes only.
-bool binary_stream(PyObject *o) {
+// Whether `o` is an instance of io.<base>.
+bool io_instance(PyObject *o, const char *base) {
   PyObject *io = PyImport_ImportModule("io");
   if (io == nullptr) {
     PyErr_Clear();
     return false;
   }
-  bool binary = false;
-  for (const char *base : {"BufferedIOBase", "RawIOBase"}) {
-    PyObject *cls = PyObject_GetAttrString(io, base);
-    const int is = cls != nullptr ? PyObject_IsInstance(o, cls) : -1;
-    Py_XDECREF(cls);
-    if (is < 0)
-      PyErr_Clear();
-    if (is > 0) {
-      binary = true;
-      break;
-    }
-  }
+  PyObject *cls = PyObject_GetAttrString(io, base);
   Py_DECREF(io);
-  return binary;
+  const int is = cls != nullptr ? PyObject_IsInstance(o, cls) : -1;
+  Py_XDECREF(cls);
+  if (is < 0)
+    PyErr_Clear();
+  return is > 0;
+}
+
+// Whether `o` is a binary stream (io.BufferedIOBase or io.RawIOBase: io.BytesIO,
+// sys.stdout.buffer, a file opened 'wb'), whose write() takes bytes only.
+bool binary_stream(PyObject *o) {
+  return io_instance(o, "BufferedIOBase") || io_instance(o, "RawIOBase");
+}
+
+// `data` to a binary stream's `write`. A raw stream (io.RawIOBase: sys.stdout.buffer under
+// python -u, a file opened with buffering=0) may take only part of a write and say how much, as a
+// Windows console's does past about 32 KiB: the rest is written until all of it is. One that takes
+// nothing (None: it would block) raises BlockingIOError, as a BufferedWriter over it would, rather
+// than losing the message. False, the Python error set, when a write raised.
+bool write_bytes(PyObject *stream, PyObject *write, const std::string &data) {
+  const bool raw = io_instance(stream, "RawIOBase");
+  std::size_t at = 0;
+  for (;;) {
+    PyObject *arg =
+        PyBytes_FromStringAndSize(data.data() + at, static_cast<Py_ssize_t>(data.size() - at));
+    PyObject *r = arg != nullptr ? PyObject_CallFunctionObjArgs(write, arg, nullptr) : nullptr;
+    Py_XDECREF(arg);
+    if (r == nullptr)
+      return false;
+    if (!raw || at == data.size()) {
+      Py_DECREF(r);
+      return true;
+    }
+    Py_ssize_t took = 0;
+    if (r != Py_None) {
+      took = PyNumber_AsSsize_t(r, PyExc_OverflowError); // as BufferedWriter reads it
+      if (took == -1 && PyErr_Occurred()) {
+        Py_DECREF(r);
+        return false;
+      }
+    }
+    Py_DECREF(r);
+    const std::size_t left = data.size() - at;
+    if (took < 0 || static_cast<std::size_t>(took) > left) {
+      PyErr_Format(PyExc_OSError, "raw write() returned invalid length %zd (should be 0 to %zu)",
+                   took, left);
+      return false;
+    }
+    if (took == 0) {
+      const std::string why = "a raw stream took " + std::to_string(at) + " of " +
+                              std::to_string(data.size()) + " bytes and would block";
+      if (PyObject *e = Py_BuildValue("(isn)", EAGAIN, why.c_str(), static_cast<Py_ssize_t>(at))) {
+        PyErr_SetObject(PyExc_BlockingIOError, e);
+        Py_DECREF(e);
+      }
+      return false;
+    }
+    at += static_cast<std::size_t>(took);
+    if (at == data.size())
+      return true;
+  }
 }
 
 // One stdout or stderr message to `target`: a stream's write() (a bytes message to its .buffer
@@ -222,12 +270,9 @@ bool write_py(PyObject *target, const value_t &msg, bool binary) {
   const bool bytes = payload_is_bytes(msg);
   PyObject *write = PyObject_GetAttrString(target, "write");
   if (write != nullptr && binary) {
-    PyObject *arg = PyBytes_FromStringAndSize(data.data(), static_cast<Py_ssize_t>(data.size()));
-    PyObject *r = arg != nullptr ? PyObject_CallFunctionObjArgs(write, arg, nullptr) : nullptr;
-    Py_XDECREF(arg);
+    const bool ok = write_bytes(target, write, data);
     Py_DECREF(write);
-    Py_XDECREF(r);
-    return r != nullptr;
+    return ok;
   }
   if (write == nullptr) {
     PyErr_Clear();
@@ -244,21 +289,18 @@ bool write_py(PyObject *target, const value_t &msg, bool binary) {
   if (bytes) {
     if (PyObject *buffer = PyObject_GetAttrString(target, "buffer")) {
       PyObject *bwrite = PyObject_GetAttrString(buffer, "write");
-      Py_DECREF(buffer);
       if (bwrite != nullptr) {
         Py_DECREF(write);
         if (PyObject *f = PyObject_CallMethod(target, "flush", nullptr))
           Py_DECREF(f); // its text first, so the two keep their order
         else
           PyErr_Clear();
-        PyObject *arg =
-            PyBytes_FromStringAndSize(data.data(), static_cast<Py_ssize_t>(data.size()));
-        PyObject *r = arg != nullptr ? PyObject_CallFunctionObjArgs(bwrite, arg, nullptr) : nullptr;
-        Py_XDECREF(arg);
+        const bool ok = write_bytes(buffer, bwrite, data); // raw under python -u
         Py_DECREF(bwrite);
-        Py_XDECREF(r);
-        return r != nullptr;
+        Py_DECREF(buffer);
+        return ok;
       }
+      Py_DECREF(buffer);
     }
     PyErr_Clear(); // no .buffer (a StringIO, a notebook's stream): the bytes as text
   }
