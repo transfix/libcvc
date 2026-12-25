@@ -1300,8 +1300,8 @@ byte streams (§11.7, *Byte streams*) it carries, with two hooks on the program'
 relay.
 
 The relay to join: its URL, or a map of `url`, `room`, `token` or `password`, `ca`, `subscribe`
-and `optional`. Any other key, or both `token` and `password`, is an error. A reader that does not
-join relays warns. A document mounted as an application (a `mounts:` entry) has its own joined as
+and `optional`. Any other key but an extension key (§2.4), or both `token` and `password`, is an
+error. A reader that does not join relays warns. A document mounted as an application (a `mounts:` entry) has its own joined as
 it opens, before its `init:`, through a connection its principal may share, and left as it
 closes; a `load:` module's is not joined, and the reader warns.
 
