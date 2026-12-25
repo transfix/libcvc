@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cvc/core/proc_policy.h>
 #include <cvc/core/process.h>
 #include <filesystem>
@@ -30,12 +31,14 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-// After windows.h, which it needs.
+// After windows.h, which they need.
 #include <shellapi.h>
+#include <winioctl.h>
 #else
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -187,6 +190,30 @@ TEST(ProcCmdline, ARawLineSplitsAsWindowsSplitsIt) {
   }
 }
 
+// A host's own command line as the C runtime splits it for main(): a partly quoted argv[0], and
+// '""' inside quotes, as cmd and batch files write them, read differently from
+// CommandLineToArgvW. Each line here was checked against a UCRT program's argv on Windows.
+TEST(ProcCmdline, AHostsLineSplitsAsTheCRuntimeSplitsIt) {
+  using V = std::vector<std::string>;
+  const std::string partly = "\"C:\\Users\\me\"\\bin\\ari.exe run --proc-allow \"x\" doc.ari";
+  EXPECT_EQ(pr::split_crt_command_line(partly),
+            (V{"C:\\Users\\me\\bin\\ari.exe", "run", "--proc-allow", "x", "doc.ari"}));
+  EXPECT_EQ(pr::split_windows_command_line(partly).size(), 6u); // '\\bin\\ari.exe' on its own
+  const std::string doubled = "ari --set \"msg=say \"\"hi there\"\"\" doc.ari";
+  EXPECT_EQ(pr::split_crt_command_line(doubled),
+            (V{"ari", "--set", "msg=say \"hi there\"", "doc.ari"}));
+  EXPECT_EQ(pr::split_windows_command_line(doubled).size(), 5u);
+  EXPECT_EQ(pr::split_crt_command_line("ari --proc-env \"MSG=say \"\"hi there\"\"\""),
+            (V{"ari", "--proc-env", "MSG=say \"hi there\""}));
+  EXPECT_EQ(pr::split_crt_command_line("\"C:\\Program Files\\x.exe\" status"),
+            (V{"C:\\Program Files\\x.exe", "status"}));
+  EXPECT_EQ(pr::split_crt_command_line("x \"a b\\\\\" c"), (V{"x", "a b\\", "c"}));
+  EXPECT_EQ(pr::split_crt_command_line("x a\\\\\\\"b c\\\\d"), (V{"x", "a\\\"b", "c\\\\d"}));
+  EXPECT_EQ(pr::split_crt_command_line("x \"\" y a\"b c\"d"), (V{"x", "", "y", "ab cd"}));
+  EXPECT_EQ(pr::split_crt_command_line("x\t y  "), (V{"x", "y"}));
+  EXPECT_EQ(pr::split_crt_command_line(""), V{""});
+}
+
 #if defined(_WIN32)
 // The same command lines through Windows' own parser.
 TEST(ProcCmdline, CommandLineToArgvWAgrees) {
@@ -331,6 +358,12 @@ TEST(ProcRun, ItInheritsNoDescriptorButItsThree) {
   // A descriptor of ours, not close-on-exec, which it must not see.
   std::FILE *f = std::tmpfile();
   ASSERT_NE(f, nullptr);
+#if !defined(_WIN32)
+  // Above 3, which the child makes its report pipe before it closes anything, so only the
+  // closing keeps this one from the program.
+  const int held = fcntl(fileno(f), F_DUPFD, 64); // inheritable, as F_DUPFD leaves it
+  ASSERT_GE(held, 64);
+#endif
   const pr::RunResult r = pr::run(request({"fds"}));
 #if defined(__linux__)
   // As where close_range fails (a kernel before 5.9, a seccomp filter): the child closes what
@@ -338,6 +371,9 @@ TEST(ProcRun, ItInheritsNoDescriptorButItsThree) {
   pr::RunRequest by_listing = request({"fds"});
   by_listing.close_by_listing = true;
   const pr::RunResult listed = pr::run(by_listing);
+#endif
+#if !defined(_WIN32)
+  ::close(held);
 #endif
   std::fclose(f);
   ASSERT_TRUE(r.started) << r.error;
@@ -823,8 +859,60 @@ TEST(ProcPolicy, TheEnvironmentIsTheCleanListAndTheHostsNames) {
   EXPECT_EQ(pr::choose_env(env, nullptr, why), env);
 }
 
+#if defined(_WIN32)
+namespace {
+// A junction `link` to `target`, made with FSCTL_SET_REPARSE_POINT: mklink /J writes an empty
+// substitute name for a target past MAX_PATH, so the junction leads nowhere.
+bool long_junction(const fs::path &link, const fs::path &target) {
+  const std::wstring at = L"\\\\?\\" + link.native();
+  if (!CreateDirectoryW(at.c_str(), nullptr)) {
+    ADD_FAILURE() << "could not make " << link.string() << ": " << GetLastError();
+    return false;
+  }
+  const std::wstring sub = L"\\??\\" + target.native(), print = target.native();
+  const auto sub_bytes = static_cast<WORD>(sub.size() * sizeof(wchar_t));
+  const auto print_bytes = static_cast<WORD>(print.size() * sizeof(wchar_t));
+  // REPARSE_DATA_BUFFER's mount point form (ntifs.h): tag, data length, reserved, then the
+  // substitute name's offset and length, the print name's, and both names, each ending in L'\0'.
+  const WORD data =
+      static_cast<WORD>(4 * sizeof(WORD) + sub_bytes + print_bytes + 2 * sizeof(wchar_t));
+  std::vector<char> buf(sizeof(DWORD) + 2 * sizeof(WORD) + data, 0);
+  char *q = buf.data();
+  const auto put = [&q](const void *v, std::size_t n) {
+    std::memcpy(q, v, n);
+    q += n;
+  };
+  const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+  const auto print_at = static_cast<WORD>(sub_bytes + sizeof(wchar_t));
+  const WORD head[] = {data, 0, 0, sub_bytes, print_at, print_bytes};
+  put(&tag, sizeof tag);
+  put(head, sizeof head);
+  put(sub.c_str(), sub_bytes + sizeof(wchar_t));
+  put(print.c_str(), print_bytes + sizeof(wchar_t));
+  HANDLE h = CreateFileW(at.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  DWORD got = 0;
+  const bool made = h != INVALID_HANDLE_VALUE &&
+                    DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf.data(),
+                                    static_cast<DWORD>(buf.size()), nullptr, 0, &got, nullptr);
+  const DWORD why = GetLastError();
+  if (h != INVALID_HANDLE_VALUE)
+    CloseHandle(h);
+  if (!made) {
+    RemoveDirectoryW(at.c_str());
+    ADD_FAILURE() << "could not make the junction " << link.string() << ": " << why;
+  }
+  return made;
+}
+} // namespace
+#endif
+
 TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
   const fs::path root = fs::temp_directory_path() / "cvc_proc_test_root";
+#if defined(_WIN32)
+  std::error_code gone;
+  fs::remove_all(fs::path(L"\\\\?\\" + root.native()), gone); // a deep folder a run left
+#endif
   fs::remove_all(root);
   fs::create_directories(root / "sub");
   EXPECT_EQ(pr::check_path_under(root, "sub/file.txt"), "");
@@ -838,6 +926,9 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
   EXPECT_NE(pr::check_path_under(root, "sub/../sub"), "");
   EXPECT_NE(pr::check_path_under(root, "new/../../x"), "");
   EXPECT_NE(pr::check_path_under(root, std::string("caf\xe9")), ""); // not UTF-8
+  // Nor overlong, a surrogate, or past U+10FFFF.
+  for (const char *bad : {"a\xc0\xaf", "\xe0\x80\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80"})
+    EXPECT_NE(pr::check_path_under(root, bad), "") << "not UTF-8";
 #if defined(_WIN32)
   // Windows drops a trailing space from the last component only and a trailing dot from each one,
   // so such a name reads differently one component at a time and as a whole path.
@@ -848,6 +939,12 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
   // Nor ':' in any component: a drive, or a stream ("x::$INDEX_ALLOCATION" opens x itself).
   EXPECT_NE(pr::check_path_under(root, "sub/a:b"), "");
   EXPECT_NE(pr::check_path_under(root, "./sub::$INDEX_ALLOCATION/file.txt"), "");
+  // Nor a device: the program would open "COM3" as the serial port, not a file in the folder.
+  for (const char *device :
+       {"COM3", "sub/lpt1.png", "con", "CONIN$", "aux.c", "Nul", "prn .txt", "com\xc2\xb9"})
+    EXPECT_NE(pr::check_path_under(root, device), "") << device;
+  for (const char *name : {"com10", "console", "lpt", "commands/x", "auxiliary"})
+    EXPECT_EQ(pr::check_path_under(root, name), "") << name;
   // A junction (no privilege needed, unlike a symbolic link) out of the folder is followed and
   // refused; one to a deeper folder inside is fine. (Its '..' cases are refused without it.)
   const fs::path outside = fs::temp_directory_path() / "cvc_proc_test_outside";
@@ -884,6 +981,29 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
     EXPECT_NE(pr::check_path_under(root, "j/../../x"), "");
     EXPECT_NE(pr::check_path_under(root, "missing/../j"), "");
     fs::remove(root / "j");
+  }
+  // Past MAX_PATH: a junction s to a folder inside, so deep that a path under it is longer than
+  // 260 characters, holds a junction j out. The program opens the short 's/j/x' through both;
+  // the walk must look s/j up too, though joined to s's target it is past MAX_PATH.
+  {
+    const std::wstring lp = L"\\\\?\\";
+    fs::path sunk = root / "d";
+    for (char c = 'a'; c < 'g'; ++c)
+      sunk /= std::string(48, c);
+    std::error_code made;
+    fs::create_directories(fs::path(lp + sunk.native()), made);
+    ASSERT_FALSE(made) << made.message();
+    ASSERT_GT(sunk.native().size(), 270u);
+    if (long_junction(root / "s", sunk)) {
+      EXPECT_EQ(pr::check_path_under(root, "s/x"), "");
+      if (junction(root / "s" / "j", outside)) {
+        EXPECT_NE(pr::check_path_under(root, "s/j"), "");
+        EXPECT_NE(pr::check_path_under(root, "s/j/x"), "");
+        fs::remove(root / "s" / "j");
+      }
+      fs::remove(root / "s");
+    }
+    fs::remove_all(fs::path(lp + (root / "d").native()), made);
   }
   fs::remove_all(outside);
 #else

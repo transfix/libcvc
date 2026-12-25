@@ -104,8 +104,8 @@ inline constexpr const char *kProcAllowAnyFlag = "--proc-allow-any";
 // value (a limit's number or size, read as a policy file's line reads it). A line or a file is
 // only kept here; enable_proc reads it. A --proc-allow or --proc-env value is UTF-8: on Windows,
 // where a host's argv is in the ANSI code page, a value that is one of the process's arguments is
-// found again in the wide command line, and is an error where that can't be done (not there, or
-// two different arguments that read the same in the code page).
+// read from the same argument of the wide command line (split by the C runtime's rules), and is
+// an error where two arguments read the same in the code page and differ wide.
 std::string apply_proc_flag(ProcHostConfig &config, const std::string &flag,
                             const std::string &value);
 
@@ -116,7 +116,8 @@ std::string proc_flags_help();
 // load(); a config that is not enabled does nothing. Returns "" or what is wrong (a line whose
 // program is not found or whose words do not parse, an unreadable or bad policy file, a bad
 // environment name; on Windows, a process whose own arguments hold a --proc-* flag and whose C
-// runtime split its command line differently from its wide form, as U+3000 or U+FF02 make it);
+// runtime read its command line differently from its wide form: U+3000 or U+FF02 splitting an
+// argument, U+FF0D making a flag of one);
 // nothing is turned on then. A second call replaces the first.
 std::string enable_proc(cvc::app &app, const ProcHostConfig &config);
 
