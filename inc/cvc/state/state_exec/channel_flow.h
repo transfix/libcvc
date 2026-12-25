@@ -41,11 +41,12 @@
  * Only a program's msg-send is refused or parked. A host's post (post_message) and a send from
  * another group (Stage 2's routed send) can be answered by no one, so on a full channel they are
  * dropped and counted whatever the policy, and on a closed one dropped. A key homed in another
- * group keeps its state at its home: there msg-close is refused, and msg-stats gives the count
- * its home published. A key's state lasts until its document's load or unload releases it
- * (scheduler_base::release_channels). Its own state there is not carried by a snapshot yet (the
- * codec part of IO-1), so a family whose keys have state, or with a member parked as a sender or
- * waiting on such a key, is refused by can_snapshot and by the coordinator's migrate.
+ * group keeps its state at its home: there msg-close is refused, and msg-stats gives only the count
+ * its home published. A document's policies are declared at its home when it loads, and a key's
+ * state lasts until its document's load or unload releases it (scheduler_base::release_channels).
+ * Its own state there is not carried by a snapshot yet (the codec part of IO-1), so a family whose
+ * keys have state, or with a member parked as a sender or waiting on such a key, is refused by
+ * can_snapshot and snapshot(pid) and by the coordinator's migrate.
  */
 #ifndef CVC_STATE_EXEC_CHANNEL_FLOW_H
 #define CVC_STATE_EXEC_CHANNEL_FLOW_H

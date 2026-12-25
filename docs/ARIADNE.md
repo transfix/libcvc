@@ -9401,13 +9401,15 @@ messages and drops a message past that, as it always has, and keeps no other sta
 - `(msg-close ch [code [reason]])` ends a channel, with `room-stream-close`'s codes. Receivers
   drain what was queued; then `msg-recv` gives nil after `done` and raises `RuntimeError` with the
   code and reason after any other code. A close wakes every program waiting on the channel, in
-  any execution group, and a later send gives `{status "error" reason "closed"}`. A reload of the
-  document opens its channels again.
+  any execution group, and a later send gives `{status "error" reason "closed"}`. A reload or an
+  unload of the document opens its channels again.
 - `(msg-stats ch)` gives the queue, the policy, the counts (sent, dropped, refused, waited) and
   the end.
 
-The first program to use a declared channel declares its policy to the scheduler that keeps it,
-the one of the document's group. Only a program's send is refused or made to wait. A host's
+A document's policies are declared when it loads, to the scheduler that keeps its channels, the
+one of the document's group (a `global:` channel's, the app root's). So a channel its programs
+only receive on, or that only the host posts to, holds its policy from the load. Only a program's
+send is refused or made to wait. A host's
 post, or a send from another execution group, can't wait, so on a full channel it is dropped and
 counted. A document whose channels have a policy or an end can't be moved to another process
 yet (SH17's move refuses it, naming the channel): carrying them is the codec part of IO-1

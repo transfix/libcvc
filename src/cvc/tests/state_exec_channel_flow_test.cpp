@@ -661,6 +661,70 @@ TYPED_TEST(ChannelFlow, ReleasingADocumentsChannelsReopensThemAndWakesItsSenders
   EXPECT_TRUE(this->sched.declare_channel(this->key("jobs"), {8, false, channel_full::wait}));
 }
 
+TYPED_TEST(ChannelFlow, EachReceiverACloseRaisesInGetsItsOwnError) {
+  // A raise writes its traceback and cause into the error it throws: one error shared by the
+  // receivers would show each the first one's. Each waits inside a handler of its own exception.
+  const auto recv = [](const char *mine) {
+    return std::string("(try (raise (ValueError \"") + mine + R"S("))
+      (catch (x) (try (begin (msg-recv "c") "no raise")
+        (catch (RuntimeError e) (get-attr (get-attr e "cause") "message"))))))S";
+  };
+  const int a = this->start(recv("a"));
+  const int b = this->start(recv("b"));
+  this->run();
+  ASSERT_EQ(this->waiting_on(a), "msg " + this->key("c"));
+  ASSERT_EQ(this->waiting_on(b), "msg " + this->key("c"));
+  this->start(R"S((msg-close "c" "error" "boom"))S");
+  this->run();
+  EXPECT_EQ(this->text(a), "a");
+  EXPECT_EQ(this->text(b), "b");
+}
+
+// --- A snapshot and a restore (the codec part of IO-1 follows: until then, refused) ---
+
+TYPED_TEST(ChannelFlow, ASnapshotRefusesAParkedSenderAndAReceiverOnAKeyWithState) {
+  ASSERT_TRUE(this->sched.declare_channel(this->key("p"), {1, false, channel_full::wait}));
+  const int sender = this->start(R"S((begin (msg-send "p" "1") (msg-send "p" "2") 1))S");
+  const int receiver = this->start(R"S((begin (msg-recv "in") 1))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + this->key("p"));
+  ASSERT_EQ(this->waiting_on(receiver), "msg " + this->key("in"));
+  EXPECT_FALSE(this->sched.snapshot(sender, this->tree("snap.sender")))
+      << "a parked sender was snapshotted: its restored copy would wait for ever";
+  ASSERT_TRUE(this->sched.declare_channel(this->key("in"), {4, false, channel_full::drop}));
+  EXPECT_FALSE(this->sched.snapshot(receiver, this->tree("snap.receiver")));
+  // Both still wait where they were, and go on.
+  const int reader =
+      this->start(R"S((begin (msg-send "in" "x") (msg-recv "p") (msg-recv "p") 1))S");
+  this->run();
+  EXPECT_EQ(this->error(reader), "");
+  EXPECT_TRUE(is_finished(this->status(reader))) << this->waiting_on(reader);
+  EXPECT_TRUE(is_finished(this->status(sender))) << this->waiting_on(sender);
+  EXPECT_TRUE(is_finished(this->status(receiver))) << this->waiting_on(receiver);
+}
+
+TYPED_TEST(ChannelFlow, AReceiverRestoredOntoAClosedDrainedKeyIsAnsweredAsTheClose) {
+  // Snapshotted while its key had no state, then the key is closed: the restored receiver gets
+  // what a receiver waiting at the close got, nil after done, else the raise.
+  const int done = this->start(R"S((json-encode (list (msg-recv "in"))))S");
+  const int gone = this->start(
+      R"S((try (begin (msg-recv "in2") "no raise") (catch (RuntimeError e) (get-attr e "code"))))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(done), "msg " + this->key("in"));
+  ASSERT_EQ(this->waiting_on(gone), "msg " + this->key("in2"));
+  ASSERT_TRUE(this->sched.snapshot(done, this->tree("snap.done")));
+  ASSERT_TRUE(this->sched.snapshot(gone, this->tree("snap.gone")));
+  ASSERT_TRUE(this->sched.kill(done));
+  ASSERT_TRUE(this->sched.kill(gone));
+  ASSERT_EQ(this->sched.close_channel(this->key("in"), "done", ""), 1);
+  ASSERT_EQ(this->sched.close_channel(this->key("in2"), "gone", "left"), 1);
+  const int done2 = this->sched.restore(this->tree("snap.done"), this->env);
+  const int gone2 = this->sched.restore(this->tree("snap.gone"), this->env);
+  this->run();
+  EXPECT_EQ(this->text(done2), "[null]");
+  EXPECT_EQ(this->text(gone2), "gone");
+}
+
 // --- What a move can't carry yet: refused (the codec part of IO-1 follows MC.9-MC.11) ---
 
 TEST(ChannelFlowMoves, ASnapshotRefusesAFamilyWhoseKeysHaveChannelState) {
