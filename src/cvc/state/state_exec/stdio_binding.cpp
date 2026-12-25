@@ -84,7 +84,12 @@ stdio_pump::stdio_pump(scheduler_base &sched, keys_t keys)
                                                      stdio_slot::channel(keys_.err, true))) {}
 
 bool stdio_pump::stdin_used() const {
-  return binding_->used(stdio_name::in) || sched_.get_channel_stats(keys_.in).receivers > 0;
+  if (binding_->used(stdio_name::in))
+    return true;
+  // A rebuilt binding marks its own copy, never ours; but its first use declared the key's policy
+  // (use_slot), and a receiver waiting counts whatever binding it came through.
+  const channel_stats st = sched_.get_channel_stats(keys_.in);
+  return st.declared || st.receivers > 0;
 }
 
 std::size_t stdio_pump::feed(std::deque<value_t> &held) {

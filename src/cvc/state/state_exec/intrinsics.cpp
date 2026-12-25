@@ -1038,10 +1038,14 @@ value_t spawn_with(intrinsics_context *ctx, const std::string &script, execute_o
   if (clamped)
     ctx->sched->note_priority_clamped();
   // The host's spawn context (td 4.15) gives the child an environment and a context of its own,
-  // which the child's process keeps alive. Without one the child gets the bare builtins.
+  // which the child's process keeps alive. Without one the child gets the bare builtins, unless
+  // its stdio is bound: the bare builtins' print never reads a binding, so that child gets the
+  // plain intrinsics' context (as spawn-isolated's child does), and its print goes where it was
+  // sent.
   std::function<void(int)> spawned;
-  if (ctx->spawn_context) {
-    spawn_setup s = ctx->spawn_context(*ctx);
+  const bool bound = opts.stdio && opts.stdio->any_bound();
+  if (ctx->spawn_context || bound) {
+    spawn_setup s = ctx->spawn_context ? ctx->spawn_context(*ctx) : make_spawn_context()(*ctx);
     opts.env = std::move(s.env);
     opts.keep_alive = std::move(s.context);
     opts.root_path = ctx->root_path;
@@ -2488,6 +2492,11 @@ value_t intrinsic_msg_close(intrinsics_context *ctx, std::span<const value_t> ar
   bool granted_read_only = false;
   std::string key;
   if (slot) {
+    if (slot->read_only) // spawn-opts gave it a read-only grant as stdin: no more than its owner
+      throw dsl_error("PermissionError",
+                      "msg-close: this process's " + raw +
+                          " is a channel granted read-only (mode: ro): it may be received on, "
+                          "not closed");
     use_slot(ctx, *hold, which);
     key = slot->key;
   } else {
@@ -2662,7 +2671,8 @@ stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const s
         throw dsl_error("PermissionError", where + " can't be '" + *name +
                                                "': it was granted read-only (mode: ro), so the "
                                                "caller may receive on it, never send on it");
-      slot = stdio_slot::channel(std::move(key), /*host_owned=*/false);
+      // A read-only grant may be stdin, and stays read-only there: the child can't close it.
+      slot = stdio_slot::channel(std::move(key), /*host_owned=*/false, granted_read_only);
     }
   if (!changed)
     return parent; // the same binding: its slots' first uses are recorded once
@@ -2688,6 +2698,21 @@ native_fn make_stdio_print(intrinsics_context *ctx, stdio_name which, print_sink
 // ---------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------
+
+const std::vector<std::string> &spawn_verbs() {
+  static const std::vector<std::string> verbs = {"spawn", "spawn-opts", "fork", "spawn-isolated",
+                                                 "spawn-isolated-opts"};
+  return verbs;
+}
+
+bool is_spawn_verb(const std::string &name) {
+  const std::vector<std::string> &v = spawn_verbs();
+  return std::find(v.begin(), v.end(), name) != v.end();
+}
+
+bool is_isolated_spawn_verb(const std::string &name) {
+  return name == "spawn-isolated" || name == "spawn-isolated-opts";
+}
 
 void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   auto reg = [&](const std::string &name, auto fn) {

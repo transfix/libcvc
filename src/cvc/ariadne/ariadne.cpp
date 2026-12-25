@@ -5312,7 +5312,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
           return false;
-        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
+        if (!who.local() &&
+            cvc::state_exec::is_isolated_spawn_verb(n)) // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has_in_init(n); // not the runtime's verbs, which init: lacks
       },
@@ -10664,7 +10665,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   for (const std::string &n : universe) {
     // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
     const bool denied = sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
-                                      n == "spawn-isolated");
+                                      cvc::state_exec::is_isolated_spawn_verb(n));
     if (!denied && has(n))
       yes.push_back(n);
     // init:'s, as run_mount_init answers it.
@@ -10673,7 +10674,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
       in_init = held ? held->count(n) != 0 : held_alone(n);
     else if (sandboxed && !core.count(n) && !sandbox_verb_allowed(who, n) && has_function(n))
       in_init = false;
-    else if (sandboxed && n == "spawn-isolated")
+    else if (sandboxed && cvc::state_exec::is_isolated_spawn_verb(n))
       in_init = false;
     else
       in_init = has_in_init(n);

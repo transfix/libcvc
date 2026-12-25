@@ -3629,6 +3629,43 @@ TEST(Groups, IS03_SpawnIsolated) {
   }
 }
 
+// IO-2 (review): a spawn-isolated-opts child whose stdio is bound to a channel runs in its caller's
+// group, never in its owner's spawn set: its prints are sends to a key of that group, which from
+// another group would be cross-group sends that drop when full (IO-1 D1). An unbound child of the
+// same parent is still placed by the set.
+TEST(Groups, IS_IO2_ABoundIsolatedChildStaysInItsCallersGroup) {
+  if (!threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  is_app w(2);
+  if (w.pool.threads() == 0)
+    GTEST_SKIP() << "the pool has no worker";
+  auto where = std::make_shared<is_where>();
+  is_parent p(w.app, "isio2p", "isio2p", make_spawn_context(nullptr, is_where_hook(where)));
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "isio2p", {.groups = 2, .how = cvc::spawn_set::drive::attached});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 2u);
+  const int pid = p.submit("(begin (spawn-isolated-opts (dict \"stdio\" (dict \"stdout\" \"out\"))"
+                           " \"(begin (where \\\"bound\\\") (print 5))\")"
+                           " (spawn-isolated \"(where \\\"unbound\\\")\")"
+                           " (get-attr (msg-recv \"out\") \"payload\"))");
+  const auto drive = [&] {
+    p.group->pump(steps_only(200));
+    set->service();
+    w.pool.wait_for_work(0.0005);
+  };
+  ASSERT_TRUE(is_until(drive, [&] { return finished(p.sched(), pid) && where->get().size() == 2; }))
+      << "the parent never ended: " << outcome_of(p.sched(), pid);
+  EXPECT_EQ(outcome_of(p.sched(), pid), "5\n");
+  for (const is_where::call &c : where->get()) {
+    if (c.label == "bound")
+      EXPECT_EQ(c.group, p.group.get()) << "a bound child runs in its caller's group";
+    else
+      EXPECT_GE(is_index_of(gs, c.group), 0) << "an unbound child is placed by the set";
+  }
+}
+
 // IS-4 (td 8.5, S3-Q4): a closure in `args`, nested in a list and (deeper) in a dict, refuses the
 // call with RuntimeError naming the closure and where it was found (the isolating copy's text),
 // before anything is drawn or posted: no child, no pid drawn from the app's source, no directory
