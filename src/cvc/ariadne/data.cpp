@@ -2161,15 +2161,18 @@ std::string DataStore::resolve(const std::string &path) const {
              : "";
 }
 
-std::string DataStore::set_output(const std::string &path, const std::string &item,
-                                  const boost::any &payload) {
+bool data_store_key(const std::string &name) {
   const char *const own[] = {"status",    "error", "progress", "bytes", "sha256", "uri",
                              "canonical", "as",    "size",     "rev",   "files"};
+  return std::any_of(std::begin(own), std::end(own), [&](const char *k) { return name == k; });
+}
+
+std::string DataStore::set_output(const std::string &path, const std::string &item,
+                                  const boost::any &payload) {
   if (item.empty() || item.find(cvc::state::SEPARATOR) != std::string::npos)
     throw std::invalid_argument("data-put: '" + item + "' is not an output name (one word)");
-  for (const char *k : own)
-    if (item == k)
-      throw std::invalid_argument("data-put: '" + item + "' is the store's own key, not an output");
+  if (data_store_key(item))
+    throw std::invalid_argument("data-put: '" + item + "' is the store's own key, not an output");
   if (payload.empty())
     throw std::invalid_argument("data-put: nothing to put as " + item);
   const std::string node = resolve(path);

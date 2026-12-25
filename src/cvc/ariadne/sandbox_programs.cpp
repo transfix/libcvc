@@ -20,6 +20,7 @@
 #include <cvc/ariadne/sandbox_process.h> // kSandboxPidShift
 #include <cvc/ariadne/sandbox_programs.h>
 #include <cvc/ariadne/sandbox_rasters.h>   // SH17d-5 its rasters' frames, to the shell
+#include <cvc/ariadne/sandbox_replica.h>   // SH17d-10 SandboxOutputHandles
 #include <cvc/ariadne/stream_intrinsics.h> // bind_raster_intrinsics
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -322,8 +323,11 @@ struct SandboxPrograms::Impl {
                    const std::string &name, const std::string &verb, bool future) {
     std::string cbor;
     try {
-      cbor = se::encode_cbor(se::make_list(std::vector<se::value_t>(args.begin(), args.end())),
-                             symbols());
+      // SH17d-10 an output of its data crosses by reference, for the shell to put the store's.
+      SandboxOutputHandles outputs;
+      se::cbor_options o = symbols();
+      o.handles = &outputs;
+      cbor = se::encode_cbor(se::make_list(std::vector<se::value_t>(args.begin(), args.end())), o);
     } catch (const std::invalid_argument &e) {
       throw se::dsl_error("TypeError", name + ": " + e.what() +
                                            ": only plain values cross to the shell "

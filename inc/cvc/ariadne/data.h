@@ -411,6 +411,10 @@ DataBytes data_file(cvc::app &app, const std::string &path, const std::string &f
 std::vector<std::string> data_files(cvc::app &app, const std::string &path);
 std::string data_status(cvc::app &app, const std::string &path);
 
+// Whether `name` is one of a store node's own keys (status, error, progress, bytes, sha256, uri,
+// canonical, as, size, rev, files), not an output a decoder or data-put wrote beside them.
+bool data_store_key(const std::string &name);
+
 } // namespace ariadne
 } // namespace cvc
 

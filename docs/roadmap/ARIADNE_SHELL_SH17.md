@@ -649,7 +649,9 @@ process with a `TypeError`, as room-call does.
 
 **Handles.** A host object crosses as a handle, in a table per sandbox process (`cbor_handles`).
 The shell sends `release {handle}` when it drops the object, and drops every handle when the
-process stops.
+process stops. As built, the one host object a call's arguments carry is a dataset's output, by
+the reference the child holds for it (SH17d-10, 5.5): it lives as long as the child holds the
+output, so it needs no release.
 
 #### 3. Notifications and the widgets' read lane
 
@@ -1782,7 +1784,8 @@ land.
 
   A link that leads anywhere else crosses as its node's own value, as before. A data store link
   (`<scope>.data.<name>` to `data.<key>` at the app root) is one of those. Its dataset's status,
-  error and progress cross too since SH17d-9 (5.5), read-only; nothing else of the store does.
+  error and progress cross too since SH17d-9 (5.5), read-only, and its `rev` and its outputs, by
+  reference, since SH17d-10; nothing else of the store does.
 - **How they cross.** As a control message on the pipe's own path, `@sandbox.links`:
   `{k: links, set: [[path, target, writable, transparent] ...], clear: [path ...]}`, at most 256
   entries a message. Not as state: a link is the shell's record, not a write of the application's,
@@ -2833,7 +2836,7 @@ Joe's ruling: fix it, read-only, for those leaves alone.
   before it starts. That is an output the document puts itself, with `data-put`
   (`DataStore::set_output`), from `(state-data-get "data.ct.volume")`, the decoder's volume. Both
   are outputs of the store node, which do not cross, so its start still never comes in its own
-  process.
+  process. Ruled 2026-12-25: they cross by reference (SH17d-10, below).
 - **Tested** (`ariadne_sandbox_replica_test`):
   - `MountWriteGateDatasets.ItsStatusErrorAndProgressAreItsStores`: each leaf, below one, a
     delete and a reset that take one, at the apply too, and the entry's other keys as before;
@@ -2843,6 +2846,61 @@ Joe's ruling: fix it, read-only, for those leaves alone.
   - `Shell.ADocumentThatWaitsForItsDataStartsInItsOwnProcess`: tight_cocone_lab's gate, reduced,
     starts in its own process; a dataset whose file is missing is read with its error; a write to
     a status from its process is refused and answered.
+
+**SH17d-10: a dataset's outputs, by reference.** volume_filters' `on_tick` puts the decoder's
+volume again under another name and starts once that one is there:
+`(data-put "ct" "original" (state-data-get "data.ct.volume"))`, then
+`(not (is-null (state-data-get "data.ct.original")))`. In its own process neither output was
+there, so it never started. The ruling (2026-12-25, via the coordinator): the shell lets the
+document copy an output by name, with no change a document can see, and the dataset's `rev`
+read-only beside its status. Choice (A): the child holds each output by reference, and the shell
+puts the store's own payload in its place. Not (B), an output that crosses itself: a call's
+arguments are at most 64 KiB of CBOR (4.5), and a volume is megabytes, so it would need a bulk
+path, and a copy of each output in the child, for a document that only passes it on.
+
+- **Presence.** For each dataset SH17d-9 mirrors, each output of its store node is in the child's
+  replica under the entry (`<entry>.<item>`): each child of the store node that is no key of the
+  store's own (`data_store_key`: status, error, progress, bytes, sha256, uri, canonical, as,
+  size, rev, files) and whose payload a program reads as a data object (`state-data-get`; not a
+  value, read as a copy, nor bytes). Its node has the store's value, and on its `data()` a
+  `SandboxDataOutput {id}`, the reference the shell gave it, under its own codec
+  (`register_sandbox_codecs`, which ari-sandbox registers on its replica's shard at open). The
+  reference is the replica's, a new one for each store node an entry's output is given for; a new
+  payload on the same node keeps it.
+  - It goes as the status leaves go (in the snapshot at open, and each time the store node's
+    revision moves); one the store no longer has, or a dataset no longer bound, goes from the
+    child.
+  - A payload is looked at again only when its node's revision moves.
+  - `rev` joins the status leaves (`kDatasetStatusLeaves`): a document polls it to see an output
+    change.
+- **Read.** `(state-data-get "data.ct.volume")` in the child returns a data object, as in process,
+  so `is-null` is false once the output is there.
+- **Crossing.** The child encodes a host call's arguments with a handle table
+  (`SandboxOutputHandles`): a reference crosses as its id, under `kCborHandleTag`. Any other data
+  object still does not cross, with 4.5's `TypeError`.
+- **Resolving.** `run_call` decodes them with `SandboxOutputLookup` over the mount's replica: an id
+  names one of the outputs its datasets have now, and reads as a data object of the store's own
+  payload, as `state-data-get` gives it in process. An id that names none refuses the call with a
+  `TypeError`. The verb then runs as before: `data-put` copies the output inside the store.
+  Nothing bulk crosses either way, and no data object crosses back.
+- **Read-only.** The gate holds the outputs it sent (`MountWriteGate::set_dataset_outputs`, each
+  frame and at open): a write at or below one, or a reset or delete that takes one, is refused
+  ("a key the shell owns (its dataset's output original)"), and answered with the store's value
+  and the reference.
+- **Left for later.** An output a program reads as a value or as bytes does not cross. A program
+  that stores a reference elsewhere in its own state keeps it in its process alone: the gate
+  refuses its codec from the child. A job's debug print shows the reference's C++ type, not the
+  payload's.
+- **Tested** (`ariadne_sandbox_replica_test`):
+  - `MountWriteGateDatasets.ItsStatusErrorAndProgressAreItsStores`: `rev` and an output, below
+    one, a delete that takes one, at the apply too;
+  - `Replicated.ADatasetsOutputsAreInTheChildByReference`, against a real ari-sandbox-test: at
+    open, read back through `SandboxOutputLookup` as the store's payload, a new payload, a new
+    output, a value and bytes left out, writes to an output and to `rev` refused and answered, an
+    output removed, the entry linked to another store node;
+  - `Shell.ADocumentPutsItsDataAgainUnderAnotherNameInItsOwnProcess`: volume_filters' gate,
+    reduced, starts in its own process, and the store's `original` is the decoder's volume, the
+    same object. It fails without SH17d-10.
 
 ### 5.6 As built in SH17f
 
