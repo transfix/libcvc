@@ -135,7 +135,7 @@ functions: |
           (set at (str-concat "data.catalog.json.demos." (str i) "."))
           (set doc (state-get (str-concat at "doc")))
           (if (or (is-null doc) (= doc ""))
-            #f
+            nil
             (begin
               (set row (str-concat "shell.catalog." (str k) "."))
               (set title (state-get (str-concat at "title")))
@@ -178,7 +178,7 @@ functions: |
   (defun shell-open-args ()
     (set want (state-get "args.open"))
     (if (or (is-null want) (= want "") (= (shell-text (state-get "shell.opened_args")) "1"))
-      #f
+      nil
       (begin
         (state-set "shell.opened_args" "1")
         (for item (string.split want ",")
@@ -187,8 +187,8 @@ functions: |
           (for i (range 0 (int (shell-num "shell.catalog" 0)))
             (if (= (state-get (str-concat "shell.catalog." (str i) ".slug")) slug)
               (begin (shell-open i) (set found #t))
-              #f))
-          (if (or found (= slug "")) #f (app-open slug))))))
+              nil))
+          (if (or found (= slug "")) nil (app-open slug))))))
   ; The id of the open application whose uri is URI, or "".
   ; state-children names every node under shell.apps by its full path: made relative to this
   ; document's root, shell.apps.<id>.uri is an entry's.
@@ -201,8 +201,8 @@ functions: |
         (begin
           (set rel (string.substring c skip (- (string.length c) skip)))
           (set parts (string.split rel "."))
-          (if (and (= (length parts) 4) (= (state-get rel) uri)) (set found (nth parts 2)) #f))
-        #f))
+          (if (and (= (length parts) 4) (= (state-get rel) uri)) (set found (nth parts 2)) nil))
+        nil))
     found)
   ; Open catalog entry I (a running one is the one returned), and Close it. The entry gets the
   ; catalog flag, so it runs as `local` (ARIADNE.md §6.8) however the catalog spells its URI. One
@@ -212,7 +212,7 @@ functions: |
     (set row (str-concat "shell.catalog." (str i) "."))
     (set uri (state-get (str-concat row "uri")))
     (set running (shell-find uri))
-    (if (= running "") #f (shell-front running))
+    (if (= running "") nil (shell-front running))
     (set policy (shell-text (state-get (str-concat row "net_policy"))))
     (set store (shell-text (state-get (str-concat row "credential_store"))))
     (set keys (shell-text (state-get (str-concat row "e2ee_store"))))
@@ -231,7 +231,7 @@ functions: |
     id)
   (defun shell-close (i)
     (set id (shell-find (state-get (str-concat "shell.catalog." (str i) ".uri"))))
-    (if (= id "") #f (app-close id)))
+    (if (= id "") nil (app-close id)))
   ; Bring the open application ID to the front (4.9): the keys go to it, and its open windows are
   ; raised (app-focus).
   (defun shell-front (id)
@@ -241,7 +241,7 @@ functions: |
   (defun shell-in-catalog (uri)
     (set found #f)
     (for i (range 0 (int (shell-num "shell.catalog" 0)))
-      (if (= (state-get (str-concat "shell.catalog." (str i) ".uri")) uri) (set found #t) #f))
+      (if (= (state-get (str-concat "shell.catalog." (str i) ".uri")) uri) (set found #t) nil))
     found)
   ; The open applications that are not the catalog's (opened from elsewhere), in shell.others.<k>
   ; .{id uri title icons}, shell.others their count: the Apps menu lists them under a separator
@@ -262,8 +262,8 @@ functions: |
             (begin
               (shell-other (str-concat "shell.others." (str k) ".") (nth parts 2) uri)
               (set k (+ k 1)))
-            #f))
-        #f))
+            nil))
+        nil))
     (state-set "shell.others" (str k)))
   ; Its title: its meta.name, read without running it ((app-info)); for one (app-info) cannot read
   ; (a URL's), the name the running application goes by (ariadne.apps.<id>.name, as its menu's
@@ -271,7 +271,7 @@ functions: |
   (defun shell-other (row id uri)
     (if (and (= (shell-text (state-get (str-concat row "id"))) id)
              (= (shell-text (state-get (str-concat row "uri"))) uri))
-      #f
+      nil
       (begin
         (state-set (str-concat row "id") id)
         (state-set (str-concat row "uri") uri)
@@ -279,10 +279,10 @@ functions: |
         (state-set (str-concat row "meta_name")
                    (if (get-attr info "ok") (shell-text (get-attr info "name")) ""))))
     (set name (shell-text (state-get (str-concat row "meta_name"))))
-    (if (= name "") (set name (shell-text (state-get (str-concat "ariadne.apps." id ".name")))) #f)
+    (if (= name "") (set name (shell-text (state-get (str-concat "ariadne.apps." id ".name")))) nil)
     (set title (if (= name "") id name))
     (if (= (shell-text (state-get (str-concat row "title"))) title)
-      #f
+      nil
       (state-set (str-concat row "title") title)))
   ; The publishers the user trusts (ARIADNE_SHELL.md 4.12): shell.settings.opening.trusted.<i>
   ; .{publisher key asks name}, from 0, as many as have a key in a row (the sheet's Always trust
@@ -300,7 +300,7 @@ functions: |
       (for leaf (list "publisher" "key" "asks" "name")
         (state-set (str-concat at (str k) "." leaf)
                    (shell-text (state-get (str-concat at (str (+ k 1)) "." leaf))))))
-    (if (> n 0) (state-delete (str-concat at (str (- n 1)))) #f)
+    (if (> n 0) (state-delete (str-concat at (str (- n 1)))) nil)
     (state-set "shell.trusted" (str (shell-trusted-count))))
   ; Each catalog entry's state, twice a second: open, starting, refused or stopped (and why), or "".
   (defun shell-status ()

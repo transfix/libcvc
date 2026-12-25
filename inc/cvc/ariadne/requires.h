@@ -46,6 +46,7 @@ struct HostFacts {
   bool oidc_redirect = false;    // ... by sending a browser page to the provider and back
   bool browser = false;          // open-url can open the user's browser here
   bool relay = false;            // the document is a relay's server document (server_document.h)
+  bool saved_mounted = false;    // a mounted application's saved: keys are kept across runs
 };
 
 // One capability token and what it means.

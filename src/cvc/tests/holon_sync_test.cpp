@@ -2086,6 +2086,52 @@ TEST(HolonSyncTest, TheClientPumpPredictsTheBoatWeDriveOnTheWater) {
   EXPECT_NEAR(client.state("ann").position.z, 0.0, 0.5) << "afloat at the water's top";
 }
 
+// A rate change (server.sim-hz, ARIADNE_WORLDS.md section 18.9) builds the relay's holon again: its
+// participants carried on where they stand, at rest, with their reserves; the clock carrying on
+// from the old tick.
+TEST(HolonSyncTest, AServerHolonsParticipantsCarryIntoOneAtAnotherRate) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon old(holon_role::server, cvc::ariadne::room_holon_config(120.0));
+  cvc::physics::body_state a, b;
+  a.position = {1.0, 2.0, 0.0};
+  b.position = {-3.0, 4.0, 0.0};
+  old.add_participant("A", false, a);
+  old.add_participant("B", false, b);
+  old.advance(0.5);
+  const bool energy = old.set_reserve("A", 1234.0);
+  const bool shared = old.set_shared_reserve(4321.0); // the room's (section 18.13), drawn down
+  cvc::ariadne::avatar_shared_reserve was;
+  if (shared)
+    ASSERT_TRUE(old.shared_reserve(was));
+  const std::vector<cvc::ariadne::carried_participant> carried =
+      cvc::ariadne::carry_participants(old);
+  ASSERT_EQ(carried.size(), 2u);
+  const std::uint64_t tick = old.tick();
+  holon h(holon_role::server, cvc::ariadne::room_holon_config(60.0));
+  EXPECT_DOUBLE_EQ(h.clock().fixed_dt(), 1.0 / 60.0);
+  h.clock().seek_tick(tick + 1);
+  cvc::ariadne::restore_participants(h, carried);
+  EXPECT_TRUE(h.has_participant("A"));
+  EXPECT_TRUE(h.has_participant("B"));
+  EXPECT_NEAR(h.state("A").position.x, old.state("A").position.x, 1e-6);
+  EXPECT_NEAR(h.state("B").position.y, old.state("B").position.y, 1e-6);
+  EXPECT_EQ(h.tick(), tick + 1) << "ticks carry on";
+  if (energy) {
+    cvc::ariadne::avatar_energy e;
+    ASSERT_TRUE(h.energy("A", e));
+    EXPECT_NEAR(e.reserve, 1234.0, 1e-6);
+  }
+  if (shared) { // carried as arisrv's restart_rate carries it
+    ASSERT_TRUE(h.set_shared_reserve(was.level));
+    cvc::ariadne::avatar_shared_reserve now;
+    ASSERT_TRUE(h.shared_reserve(now));
+    EXPECT_NEAR(now.level, 4321.0, 1e-6) << "the restart does not refill it";
+  }
+  h.advance(0.5);
+  EXPECT_GT(h.tick(), tick + 1);
+}
+
 // humanoid@1 (ARIADNE_WORLDS.md section 18.12): a G1's joint block rides the pose stream
 // (room_pose_relay; pose_stream_test has it), so server_pump puts none in the room tree.
 TEST(HolonSyncTest, TheRoomTreeCarriesNoJointBlock) {

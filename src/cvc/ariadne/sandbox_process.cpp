@@ -1320,7 +1320,8 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
   // SH17e: confined where the platform confines its processes (Linux, SH17e-2; macOS, SH17e-4):
-  // told so, and on Linux started in namespaces of its own where the kernel makes them.
+  // told so, and on Linux started in namespaces of its own where the kernel makes them. SH17e-5:
+  // not on OpenBSD and FreeBSD, whose ari-sandbox can confine itself, until a BSD CI job runs it.
   const bool confining = p.opt.confine && sandbox_confine::platform_confines();
   // SH17e-3: a cgroup of its own under the launcher's scope, which it enters before its execve: it
   // waits on `hold` until the shell has moved it there, so its namespace's init forks its child

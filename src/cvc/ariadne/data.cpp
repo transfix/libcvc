@@ -2139,6 +2139,16 @@ std::string DataStore::base_of(const std::string &scope) const {
   return found;
 }
 
+std::map<std::string, std::string> DataStore::entries_under(const std::string &scope) const {
+  std::map<std::string, std::string> out;
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  for (const auto &[entry, node] : impl_->links)
+    if (entry.size() > scope.size() && entry.compare(0, scope.size(), scope) == 0 &&
+        entry[scope.size()] == cvc::state::SEPARATOR[0])
+      out.emplace(entry, node);
+  return out;
+}
+
 std::string DataStore::resolve(const std::string &path) const {
   cvc::state *s = cvc::state::instance(impl_->app).findThroughLinks(path);
   if (!s)

@@ -270,6 +270,9 @@ public:
   // one with the focus, the pointer to the one whose window it is over (ARIADNE_SHELL.md 4.6). An
   // event the host's UI took (InputEvent::ui) goes only there, never to the document's own.
   void post_input(const InputEvent &ev);
+  // The host's window lost the keyboard focus: the keys post_input saw go down and not up are let
+  // go, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6). Host thread.
+  void post_focus_lost();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
   // on_signal: programs: the scripting engines' hooks, for AppRuntime (script_engine.h). Each
@@ -520,8 +523,13 @@ public:
   // Whether this runtime runs a relay's server document (the relay capability). ServerDocument
   // sets it.
   void set_relay_document(bool on);
+  // Whether a mounted application's own saved: keys are kept across runs here (the saved.mounted
+  // capability, transfix/libcvc#2030). AppRuntime sets it as it loads a document: true while it
+  // keeps that document's settings (a store, and a saved: block it could read).
+  void set_saved_mounted(bool on);
   // The facts the capability tokens read: the backend's Capabilities (all false without a
-  // backend), set_scene_capable(), set_scene_shaders() and set_relay_document().
+  // backend), set_scene_capable(), set_scene_shaders(), set_relay_document() and
+  // set_saved_mounted().
   HostFacts host_facts() const;
   // What (has? "name") answers: a capability token that holds here, a function a program can
   // call (has_function), or a registered widget type. Programs and reactive expressions both have
@@ -672,6 +680,9 @@ public:
     // The keys its settings pages bind or edit (4.14: a widget's bind:, a page's root:), under
     // its scope. Empty before its document is loaded.
     std::vector<std::string> pages;
+    // Its document's own saved: keys (transfix/libcvc#2030), under its scope. Empty before its
+    // document is loaded, and for one that keeps none.
+    std::vector<std::string> saved;
     // Set in the call made after its state: seeds are written, just before its init: runs (the
     // first time it opens in a run): what it kept goes over the seeds.
     bool seeded = false;
@@ -681,8 +692,8 @@ public:
   std::vector<KeptApp> kept_apps() const;
   // Called on the host thread as each mounts: entry opens (a reopen too), before its answers are
   // read and its document is loaded; and, the first time it opens in a run, again after its state:
-  // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
-  // here. None by default.
+  // seeds and before its init: (`seeded`; also for one with neither, when it has saved: keys).
+  // AppRuntime writes what it kept for the application back here. None by default.
   void set_app_opening(std::function<void(const KeptApp &)> fn);
   // docs/roadmap/ARIADNE_SHELL.md 4.14: `value` at `key` (a full state path) is the user's own, as
   // a text field's committed edit is; AppRuntime says so of what the saved settings (SH16) bring
