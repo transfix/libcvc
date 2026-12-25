@@ -268,6 +268,17 @@ static_assert(std::is_aggregate_v<intrinsics_context>); // hosts may brace-initi
 /// context per process and injects intrinsics before execution begins.
 void register_intrinsics(environment_ptr env, intrinsics_context *ctx);
 
+/// The verbs that start a child process: spawn, spawn-opts, fork, spawn-isolated and
+/// spawn-isolated-opts. A host that confines who starts children (a sandbox's process cap and its
+/// refusal of an isolated child, has?'s answers, a guest that may not start programs) takes the
+/// names from here, so a new spawn verb can't be missed.
+const std::vector<std::string> &spawn_verbs();
+/// Whether `name` is one of spawn_verbs().
+bool is_spawn_verb(const std::string &name);
+/// Whether `name` is a spawn verb whose child runs in another group (spawn-isolated,
+/// spawn-isolated-opts), which a sandbox refuses.
+bool is_isolated_spawn_verb(const std::string &name);
+
 /// The spawn_context callback for a host that registers the plain intrinsics: each child gets a
 /// context copying the parent's (scheduler, async host, root, chroot, identity, channel policy,
 /// document, lock fields and this callback, so grandchildren get one too) and

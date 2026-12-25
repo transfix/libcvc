@@ -4564,7 +4564,8 @@ document's own processes have none yet.
   live ones. Its `kill`, `pause`, `resume`, `set-priority` and `get-priority` of another's process
   are a `PermissionError`, and of a pid its group does not have give false (nil for `get-priority`),
   or a `PermissionError` where the host knows the pid is another's. Its `spawn-isolated` and
-  `spawn-isolated-opts` are a `PermissionError`, and `(has? "spawn-isolated")` is false.
+  `spawn-isolated-opts` are a `PermissionError`, and `(has? "spawn-isolated")` and
+  `(has? "spawn-isolated-opts")` are false.
 
 #### Time and budgets
 

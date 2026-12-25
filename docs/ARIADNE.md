@@ -9436,7 +9436,9 @@ program binds a child with **`(spawn-opts opts script)`** or
   caller's of the same direction (`"stderr" "stdout"`), a key `(stdio)` gave, or a channel the
   caller could use that way, checked as `msg-send` (for `stdout`, `stderr`) or `msg-recv` (for
   `stdin`) check it: its scope, a strict policy, the sandbox, and no `#` name. A channel granted
-  read-only may be a child's `stdin`, never its `stdout` or `stderr`.
+  read-only may be a child's `stdin`, never its `stdout` or `stderr`, and stays read-only there:
+  the child's `(msg-close "stdin")` raises `PermissionError`, as the grantee's own close of it
+  does, and so does a grandchild's that takes it on as its `stdin`.
 - `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too. Any other
   option raises `ValueError`.
 - `spawn`, `spawn-isolated` and `fork` copy the caller's binding. `(stdio)` gives it as a dict:
@@ -11749,7 +11751,8 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   outside the sandbox's range: the shell's or another application's. At most 64 of its processes may
   be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose child would run
   in another group, outside that cap, raises a `PermissionError` ("spawn-isolated: not allowed in a
-  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false.
+  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false. So are
+  `(spawn-isolated-opts)` and its `has?`.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
