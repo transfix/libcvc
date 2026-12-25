@@ -1,11 +1,11 @@
 // IO-1 channel flow (channel_flow.h): the policy's text forms, a message's bytes, and the table a
 // scheduler keeps for the keys that have a policy or an end.
-#include <cvc/state/state_exec/channel_flow.h>
-#include <cvc/state/state_exec/exceptions.h>
-
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cvc/state/state_exec/channel_flow.h>
+#include <cvc/state/state_exec/exceptions.h>
+#include <string>
 
 namespace cvc::state_exec {
 
@@ -124,9 +124,22 @@ std::size_t message_bytes(const value_t &msg) noexcept {
 }
 
 std::string copies_refusal(const std::string &key, std::span<const std::string> copies) {
-  (void)key;
-  (void)copies;
-  return {}; // IO-1b: not yet
+  if (copies.size() > kMaxChannelCopies)
+    return "it has " + std::to_string(copies.size()) + " copies (at most " +
+           std::to_string(kMaxChannelCopies) + ")";
+  for (std::size_t i = 0; i < copies.size(); ++i) {
+    const std::string &c = copies[i];
+    if (c.empty())
+      return "a copy has no key";
+    if (c.find('#') != std::string::npos)
+      return "the copy " + c + " is a runtime key (it has a '#')";
+    if (c == key)
+      return "it copies into itself";
+    if (std::find(copies.begin(), copies.begin() + static_cast<std::ptrdiff_t>(i), c) !=
+        copies.begin() + static_cast<std::ptrdiff_t>(i))
+      return "it copies into " + c + " twice";
+  }
+  return {};
 }
 
 std::string send_wait_key(const std::string &key) { return key + "#send"; }
@@ -157,6 +170,7 @@ void channel_table::park(const std::string &key, parked p) {
     }
   }
   parked_[p.pid] = key;
+  p.seq = ++park_seq_;
   get(key).senders.push_back(std::move(p));
 }
 

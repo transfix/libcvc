@@ -2005,8 +2005,8 @@ TEST(Router, IO1b_AWaitCopyInAnotherGroupNeverPacesTheSender) {
   channel_flow_policy pp;
   pp.copies = {c};
   ASSERT_TRUE(h.sched().declare_channel(p, pp));
-  const int snd = h.submit("(begin (msg-send \"" + p + "\" \"1\") (msg-send \"" + p +
-                           "\" \"2\") \"sent\")");
+  const int snd =
+      h.submit("(begin (msg-send \"" + p + "\" \"1\") (msg-send \"" + p + "\" \"2\") \"sent\")");
   EXPECT_TRUE(rt_settle({&h, &r}));
   EXPECT_EQ(h.outcome(snd), "sent");
   EXPECT_EQ(h.sched().pending_message_count(p), 2u);
@@ -2025,8 +2025,8 @@ TEST(Router, IO1b_ARemoteReceiveOnAWaitCopyAdmitsATeeSender) {
   channel_flow_policy pp;
   pp.copies = {c};
   ASSERT_TRUE(h.sched().declare_channel(p, pp));
-  const int snd = h.submit("(begin (msg-send \"" + p + "\" \"1\") (msg-send \"" + p +
-                           "\" \"2\") \"sent\")");
+  const int snd =
+      h.submit("(begin (msg-send \"" + p + "\" \"1\") (msg-send \"" + p + "\" \"2\") \"sent\")");
   h.pump();
   ASSERT_EQ(h.state(snd), "waiting") << "the second send did not wait for room on its copy";
   const int w = r.submit(rt_recv(c));

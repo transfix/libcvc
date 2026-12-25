@@ -663,8 +663,8 @@ TYPED_TEST(ChannelFlow, AFullDropOrRefuseCopyIsDroppedAndCountedAndNeverStopsThe
     const std::string c = this->key(std::string("c_") + to_string(f));
     ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, f)));
     ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
-    const int sender = this->start("(json-encode (list (why (msg-send \"" +
-                                   std::string("p_") + to_string(f) + "\" \"1\")) (why (msg-send \"" +
+    const int sender = this->start("(json-encode (list (why (msg-send \"" + std::string("p_") +
+                                   to_string(f) + "\" \"1\")) (why (msg-send \"" +
                                    std::string("p_") + to_string(f) + "\" \"2\"))))");
     this->run();
     EXPECT_EQ(this->text(sender), R"(["ok","ok"])") << to_string(f);
@@ -925,8 +925,7 @@ TYPED_TEST(ChannelFlow, ATeeSendersWaitIsBoundedByItsTimeLimit) {
   ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
   execute_options opts;
   opts.max_time = 0.3;
-  const int sender =
-      this->start(R"S((begin (msg-send "p" "1") (msg-send "p" "2") "sent"))S", opts);
+  const int sender = this->start(R"S((begin (msg-send "p" "1") (msg-send "p" "2") "sent"))S", opts);
   this->run();
   ASSERT_EQ(this->waiting_on(sender), "send " + p);
   const auto t0 = std::chrono::steady_clock::now();
@@ -1139,7 +1138,6 @@ TEST(ChannelFlowMoves, ASnapshotRefusesAReceiverOnAKeyWithStateOutsideItsKeyRoot
   EXPECT_EQ(c.what, move_refusal::channel_flow) << c.message;
   EXPECT_EQ(c.pid, pid);
 }
-
 
 // IO-1b: a tee makes its copy targets keys with state, so a family whose keys hold only a copy
 // target is refused until the codec carries channel flow.

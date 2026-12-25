@@ -622,6 +622,7 @@ void async_scheduler::send_routed_copy(group_ref home, const std::string &key, c
   e.what = detail::route_entry::kind::send;
   e.key = key;
   e.value = detail::copy_envelope(msg);
+  e.copy = true; // IO-1b: copied when it was first taken
   post_routed(std::move(home), std::move(e));
 }
 

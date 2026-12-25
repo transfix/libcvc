@@ -17995,6 +17995,7 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
   m_->current_sched().release_channels(
       m_->prefix.empty() ? std::string() : se::resolve_channel_key(m_->prefix, std::string()));
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  std::vector<std::string> warnings;
   for (const ChannelFlow &f : flows) {
     se::channel_flow_policy p;
     if (f.capacity != 0)
@@ -18002,10 +18003,35 @@ std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flow
     p.bytes = f.capacity != 0 && f.capacity_bytes;
     if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
       p.full = *full;
-    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+    std::string key = se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name);
+    // IO-1b: tee:, each copy by its key. A copy is checked as a program's send to it is, with
+    // the declaration enforced whatever the lint: one that fails is left out, named.
+    for (const std::string &t : f.tee) {
+      std::string why;
+      std::string to;
+      if (t.find('#') != std::string::npos) {
+        why = "a runtime channel takes no copies";
+      } else {
+        why = se::copy_target_refusal(m_->channel_policy_, t);
+        if (why.empty())
+          to = se::resolve_channel_key(m_->prefix, t);
+        if (why.empty() && to == key)
+          why = "it is the channel itself";
+        if (why.empty() && std::find(p.copies.begin(), p.copies.end(), to) != p.copies.end())
+          why = "it is named already";
+        if (why.empty() && p.copies.size() >= se::kMaxChannelCopies)
+          why = "a channel copies to at most " + std::to_string(se::kMaxChannelCopies);
+      }
+      if (why.empty())
+        p.copies.push_back(std::move(to));
+      else
+        warnings.push_back("ari: channels: '" + f.name + "' tee: the copy to '" + t +
+                           "' is left out: " + why);
+    }
+    out.emplace_back(std::move(key), std::move(p));
   }
   m_->channel_policy_.flow = std::move(out);
-  return {};
+  return warnings;
 }
 
 void Runtime::post_input(const InputEvent &ev) {

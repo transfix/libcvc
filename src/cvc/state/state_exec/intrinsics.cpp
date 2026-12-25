@@ -1914,15 +1914,28 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
 
 // IO-1 (channel_flow.h): declare `key` to the scheduler when the context's document gave it a
 // capacity or a full policy (channel_policy::flow), before a send, a close or the stats read it.
-// A document that declares none costs one empty() check.
-void declare_flow(intrinsics_context *ctx, const std::string &key) {
+// A document that declares none costs one empty() check. IO-1b: its copies' own policies go
+// first, so a `wait` copy no program has named yet paces the first send; and a sandboxed
+// program's copies are checked again here, as a channel future's key is (enforce_sandbox_channel:
+// under its own root). The policy declared, or null.
+const channel_flow_policy *declare_flow(intrinsics_context *ctx, const std::string &key) {
   if (!ctx->channels || ctx->channels->flow.empty())
-    return;
-  for (const auto &[k, policy] : ctx->channels->flow)
+    return nullptr;
+  const auto &flow = ctx->channels->flow;
+  for (const auto &[k, policy] : flow)
     if (k == key) {
+      for (const std::string &c : policy.copies) {
+        enforce_sandbox_channel(ctx, c, /*resolved=*/true, "tee");
+        for (const auto &[ck, cp] : flow)
+          if (ck == c) {
+            ctx->sched->declare_channel(c, cp);
+            break;
+          }
+      }
       ctx->sched->declare_channel(key, policy);
-      return;
+      return &policy;
     }
+  return nullptr;
 }
 
 // {status "error" path reason <why>}: a send a channel refused (IO-1: closed or full), or the
@@ -1956,8 +1969,9 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
   // before anything is sent on either bus or counted; full (wait) parks the sender below, once
   // its message is made. A key with neither is open, after one check.
   send_gate gate = send_gate::open;
+  const channel_flow_policy *flow = nullptr;
   if (ctx->sched) {
-    declare_flow(ctx, key);
+    flow = declare_flow(ctx, key);
     gate = ctx->sched->check_send(key, payload.size());
     if (gate == send_gate::closed)
       return refused_send(path, "closed");
@@ -1970,9 +1984,12 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     if (park_pid < 0 || !can_await(args.context()))
       throw dsl_error("RuntimeError",
                       "msg-send: the channel '" + path +
-                          "' is full and waits for room (full: wait), and a send here can't "
-                          "wait (in a generator's body, a native function's call, or a lane "
-                          "that never parks)");
+                          (flow && !flow->copies.empty()
+                               ? "', or a channel its tee: copies to with full: wait, is full and "
+                                 "waits for room"
+                               : "' is full and waits for room (full: wait)") +
+                          ", and a send here can't wait (in a generator's body, a native "
+                          "function's call, or a lane that never parks)");
   }
   // The node, made when absent so we can send to it, held with its chain across sendMessage
   // (which reads its fullName()).
@@ -2132,6 +2149,7 @@ value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> ar
   out.emplace_back("capacity", count(st.policy.capacity));
   out.emplace_back("unit", value_t(std::string(st.policy.bytes ? "bytes" : "messages")));
   out.emplace_back("full", value_t(std::string(to_string(st.policy.full))));
+  out.emplace_back("copies", count(st.policy.copies.size())); // IO-1b: its tee's
   out.emplace_back("declared", value_t(st.declared));
   out.emplace_back("closed", value_t(st.closed));
   out.emplace_back("code", st.closed ? value_t(st.end.code) : value_t());
@@ -2441,9 +2459,28 @@ void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &c
 }
 
 std::string copy_target_refusal(const channel_policy &policy, const std::string &channel) {
-  (void)policy;
-  (void)channel;
-  return {}; // IO-1b: not yet
+  // The checks msg-send makes of the channel a program names, with the declaration enforced.
+  channel_policy p;
+  p.enforce = true;
+  p.declared = policy.declared;
+  p.global = policy.global;
+  p.sandbox = policy.sandbox;
+  p.own_hash = policy.own_hash;
+  intrinsics_context ctx;
+  ctx.channels = &p;
+  try {
+    enforce_sandbox_channel(&ctx, channel, /*resolved=*/false, "tee");
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+  try {
+    enforce_channel_policy(&ctx, channel, "tee");
+  } catch (const std::exception &) {
+    return !channel.empty() && channel.front() == '/'
+               ? "'" + channel + "' is not a declared global (declare it with global: true)"
+               : "'" + channel + "' is not a declared channel (declare it in channels:)";
+  }
+  return {};
 }
 
 value_t make_future(const std::string &channel) {
