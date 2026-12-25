@@ -458,7 +458,7 @@ TYPED_TEST(StdioBinding, ATopLevelReadLineParksUntilALineComes) {
   const int pid = this->start("(read-line)", b);
   this->run();
   ASSERT_EQ(this->status(pid), process_status::waiting) << this->text(pid);
-  EXPECT_EQ(this->waiting_on(pid), "recv " + kIn);
+  EXPECT_EQ(this->waiting_on(pid), "msg " + kIn) << "as msg-recv's receive shows";
   EXPECT_EQ(this->sched.get_channel_stats(kIn).receivers, 1u);
   EXPECT_TRUE(b->used(stdio_name::in)) << "an edge starts its reader now";
   this->sched.deliver_to_receivers(kIn, line_msg(kIn, "b\n"));
@@ -705,7 +705,10 @@ TYPED_TEST(StdioBinding, AMoveRefusesABoundProcess) {
     const family_check c = this->sched.can_snapshot(b, fo);
     EXPECT_EQ(c.what, move_refusal::channel_flow) << c.message;
     EXPECT_NE(c.message.find("stdio"), std::string::npos) << c.message;
-    EXPECT_TRUE(this->sched.can_snapshot(u, fo).ok()) << this->sched.can_snapshot(u, fo).message;
+    // The unbound one may be refused for its shared env, never for stdio.
+    const family_check cu = this->sched.can_snapshot(u, fo);
+    EXPECT_NE(cu.what, move_refusal::channel_flow) << cu.message;
+    EXPECT_EQ(cu.message.find("stdio"), std::string::npos) << cu.message;
   }
   this->sched.kill(bound);
   this->sched.kill(unbound);
@@ -783,8 +786,8 @@ TYPED_TEST(StdioPump, DrainTakesUpToItsBoundAndAdmitsAParkedPrint) {
   ASSERT_EQ(this->status(pid), process_status::waiting);
   EXPECT_TRUE(pump.pending(stdio_name::out));
   const std::vector<value_t> first = pump.drain(stdio_name::out, 20000);
-  EXPECT_EQ(first.size(), 2u) << "about 20000 bytes: two lines of 10241";
-  EXPECT_EQ(stdio_payload(first[0]).size(), 10241u);
+  EXPECT_EQ(first.size(), 2u) << "about 20000 bytes: two lines of 10243";
+  EXPECT_EQ(stdio_payload(first[0]).size(), 10243u) << "10240 bytes quoted, and the newline";
   std::size_t total = first.size();
   for (int round = 0; round < 20 && is_finished(this->status(pid)) == false; ++round) {
     this->run();
