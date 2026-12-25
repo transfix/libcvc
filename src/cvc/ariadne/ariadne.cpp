@@ -7,6 +7,7 @@
 // backend reports the edit committed — so a slider drag costs one state write on
 // release, not one per frame (writes fan out to observers / replicated peers).
 
+#include "canvas_emit.h"    // Kind::Canvas (the list read where written, the pointer events)
 #include "chart_emit.h"     // Kind::Chart (series / marker parse caches, the pick edge)
 #include "file_picker.h"    // §10.8 the Runtime's own "Open file" window
 #include "heatmap_emit.h"   // Kind::Heatmap (the subtree read on a write, the cell events)
@@ -314,7 +315,10 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.label);
   sub(out.bind);
   sub(out.on);
-  sub(out.pick); // a chart's or a heatmap's pick: key
+  sub(out.pick);           // a chart's, a heatmap's or a canvas's pick: key
+  sub(out.canvas.pointer); // a canvas's pointer:, status: and view: (a row's own camera)
+  sub(out.canvas.status);
+  sub(out.canvas.view_src);
   // A chart's series, cursor, log axis and time axis: a row's own curves
   // (series: [{bind: runs.{i}.y}]).
   for (ChartSeriesBind &s : out.chart_series) {
@@ -2792,6 +2796,8 @@ struct Runtime::Impl {
   std::uint64_t chart_frame = 0;
   // Kind::Heatmap caches, one per heatmap instance (heatmap_emit.h), swept with the charts'.
   std::unordered_map<std::string, HeatmapCache> heatmap_caches;
+  // Kind::Canvas caches, one per canvas instance (canvas_emit.h), swept with the charts'.
+  std::unordered_map<std::string, CanvasCache> canvas_caches;
   // Kind::Settings: one cache per editor instance, rebuilt only after a write under its roots,
   // which `settings_watch` counts from the tree root's childChanged (connected when the first
   // editor is drawn, on whatever thread writes). Swept with the charts' (`chart_frame`).
@@ -2851,6 +2857,10 @@ struct Runtime::Impl {
   // §5.12: open a container's background (its picture, loading through the cache) before its
   // content; true when it did, so the caller closes it with backend->end_backdrop().
   bool open_backdrop(const Widget &w, bool window, bool cell = false);
+  // The background open_backdrop draws, without drawing it: false when there is none this frame.
+  bool backdrop_of(const Widget &w, bool window, bool cell, Backdrop &bd);
+  // A canvas's picture by its src (a host-published name, or a URI the media cache fetches).
+  CanvasPicture canvas_picture(const std::string &src, const std::string &auth);
 
   // §5.13 video: / audio: players, one per widget instance (its bind:, else its place and source),
   // kept while the widget is drawn: paused at once when a walk does not draw it, dropped after 5 s.
@@ -3202,6 +3212,17 @@ struct Runtime::Impl {
                        const std::string &chroot, const std::string &functions);
   void ensure_tick_resident();   // submit the tick resident (woken by the coalesced post_tick)
   void post_tick();              // wake the tick resident once this drain
+  // ARIADNE_CANVAS.md 13.6 a game's clock and keys: before each drain's ticks, the frame's index,
+  // the seconds since the document's first tick and since the last one, at ariadne.frame.* (the
+  // document's and each mount's with an on_tick:), and the keys held now at ariadne.input.keys.
+  void write_frame_clock();
+  uint64_t frame_index_ = 0;
+  double frame_started_ = -1.0, frame_last_ = 0.0;
+  std::mutex keys_held_mutex_;
+  std::vector<std::string> keys_held_; // on_key:'s names, in the order pressed (post_input)
+  bool keys_held_changed_ = false;
+  std::string keys_held_text_ = "[]"; // what ariadne.input.keys last got
+  void note_key_held(const InputEvent &ev);
   void ensure_input_residents(); // submit the key + pointer residents (woken by post_input)
   // Deliver one input event: serialize it to a dict and post_message it (NO coalesce — a burst in
   // one frame must all arrive) onto the key channel (keyboard) or pointer channel (mouse), and
@@ -3510,6 +3531,34 @@ struct Runtime::Impl {
     v.emplace_back("col", se::value_t(static_cast<int64_t>(cell.col)));
     v.emplace_back("v", cell.has_value ? se::value_t(cell.v) : se::value_t());
     v.emplace_back("mark", se::value_t(static_cast<int64_t>(cell.mark ? 1 : 0)));
+  }
+  // Enqueue a canvas's handler: its program gets the pointer as `event` (ARIADNE_CANVAS.md 3.7):
+  // x, y, dx, dy and button as every widget's; cx, cy, dcx, dcy, lx and ly in canvas units; shape,
+  // parents (a list, innermost first), index, link and href.
+  void enqueue_canvas(const std::string &event, const CanvasPointerEvent &p) {
+    if (event.empty())
+      return;
+    namespace se = cvc::state_exec;
+    enqueue_fields(event, {{"shape", p.shape}, {"href", p.href}});
+    std::vector<std::pair<std::string, se::value_t>> &v = queued_events.back().event_values;
+    v.emplace_back("x", se::value_t(static_cast<double>(p.x)));
+    v.emplace_back("y", se::value_t(static_cast<double>(p.y)));
+    v.emplace_back("dx", se::value_t(static_cast<double>(p.dx)));
+    v.emplace_back("dy", se::value_t(static_cast<double>(p.dy)));
+    v.emplace_back("button", se::value_t(static_cast<int64_t>(p.button)));
+    v.emplace_back("cx", se::value_t(p.cx));
+    v.emplace_back("cy", se::value_t(p.cy));
+    v.emplace_back("dcx", se::value_t(p.dcx));
+    v.emplace_back("dcy", se::value_t(p.dcy));
+    v.emplace_back("lx", se::value_t(p.lx));
+    v.emplace_back("ly", se::value_t(p.ly));
+    std::vector<se::value_t> parents;
+    parents.reserve(p.parents.size());
+    for (const std::string &g : p.parents)
+      parents.emplace_back(g);
+    v.emplace_back("parents", se::make_list(std::move(parents)));
+    v.emplace_back("index", se::value_t(static_cast<int64_t>(p.index)));
+    v.emplace_back("link", se::value_t(static_cast<int64_t>(p.link)));
   }
   // Enqueue a handler whose program gets an `event` dict of FIELDS (strings).
   void enqueue_fields(const std::string &event,
@@ -5842,6 +5891,8 @@ Runtime::Impl::MenuEvent Runtime::Impl::context_event(const Widget &w, ContextMe
     on = w.custom_type;
   else if (w.kind == Kind::Table)
     on = "table";
+  else if (w.kind == Kind::Canvas)
+    on = "canvas";
   else if (w.kind == Kind::Tree)
     on = "tree";
   f.emplace_back("on", se::value_t(on));
@@ -6368,6 +6419,56 @@ void Runtime::Impl::emit_node(const Widget &w) {
                        chart_frame};
     if (emit_heatmap(ctx, w)) // a cell's click is the heatmap's, not a clickable card's around it
       ++clicks_fired;
+    break;
+  }
+
+  case Kind::Canvas: {
+    // ARIADNE_CANVAS.md 3.7: its right-click menu is over all of it, its event naming the shape
+    // and the point where it opened.
+    const bool shown_menu = context_menu_shown(w, ContextMenuOver::Item);
+    if (shown_menu)
+      b.begin_context_area(context_id(w).c_str(), ContextMenuOver::Item);
+    CanvasEmitted got;
+    if (w.bind.empty()) {
+      b.text_value(label, "(a canvas with no bind:)");
+    } else {
+      CanvasContext ctx{app,
+                        b,
+                        [this](const std::string &bind) { return resolve(bind); },
+                        [this](const std::string &expr) { return eval_text(expr); },
+                        [this](const std::string &expr) { return eval_text_or_literal(expr); },
+                        [this](const std::string &path) { return ensure_reactive().written(path); },
+                        [this](const std::string &event, const CanvasPointerEvent &p) {
+                          enqueue_canvas(event, p);
+                        },
+                        [this](const std::string &src, const std::string &auth) {
+                          return canvas_picture(src, auth);
+                        },
+                        [this](const std::string &msg) { warn_once(msg); },
+                        canvas_caches,
+                        chart_frame};
+      ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
+      ctx.disabled = dis;
+      ctx.has_background = backdrop_of(w, false, false, ctx.background);
+      got = emit_canvas(ctx, w);
+      if (got.took) // a click on it is the canvas's, not a clickable card's around it
+        ++clicks_fired;
+    }
+    if (shown_menu) {
+      b.end_context_area();
+      WalkFrame after; // the rest of the widget after its menu (leave_node)
+      after.op = WalkFrame::Op::Node;
+      after.w = &w;
+      after.dis = dis;
+      walk_.push_back(std::move(after));
+      namespace se = cvc::state_exec;
+      EventValues at;
+      at.emplace_back("shape", se::value_t(got.over ? got.shape : std::string()));
+      at.emplace_back("cx", se::value_t(got.cx));
+      at.emplace_back("cy", se::value_t(got.cy));
+      emit_context_menu(w, ContextMenuOver::Item, {}, at);
+      return;
+    }
     break;
   }
 
@@ -6915,7 +7016,11 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
   // avatar opening a profile in a card opening a post), or a button, keeps it.
   // A heatmap's on_click, on_hover and tooltip are per cell, its own (emit_heatmap). A table has
   // none of its own: they go on its cells (the last item drawn is its last cell).
-  const bool own_pointer = w.kind == Kind::Heatmap || w.kind == Kind::Table;
+  // A canvas's handlers, its drag ones too, and its tooltip are its own (emit_canvas): with the
+  // point in canvas units and the shape under it.
+  const bool own_pointer =
+      w.kind == Kind::Heatmap || w.kind == Kind::Table || w.kind == Kind::Canvas;
+  const bool own_drag = w.kind == Kind::Canvas;
   if (!own_pointer && !w.on_click.empty() && !inner_click && b.item_clicked()) {
     fire_pointer(w.on_click);
     ++clicks_fired;
@@ -6927,11 +7032,11 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
   // on_hover_end: kept while the item is hovered, run once the walk after it is not (render()).
   if (!w.on_hover_end.empty() && b.item_hovered())
     hovered_now[instance_key()] = HoverEnd{w.on_hover_end, current_prefix(), current_functions()};
-  if (!w.on_drag.empty() && b.item_dragged())
+  if (!own_drag && !w.on_drag.empty() && b.item_dragged())
     fire_pointer(w.on_drag);
-  if (!w.on_drag_start.empty() && b.item_drag_started())
+  if (!own_drag && !w.on_drag_start.empty() && b.item_drag_started())
     fire_pointer(w.on_drag_start);
-  if (!w.on_drag_end.empty() && b.item_drag_ended())
+  if (!own_drag && !w.on_drag_end.empty() && b.item_drag_ended())
     fire_pointer(w.on_drag_end);
   // §4 read-lane: attach a hover tooltip to the widget just drawn (the backend's last item).
   // A tooltip is free human text, so — unlike a bind (a dotted state path never begins with
@@ -7512,11 +7617,11 @@ void Runtime::Impl::write_media_status(const std::string &status_path, const med
   }
 }
 
-bool Runtime::Impl::open_backdrop(const Widget &w, bool window, bool cell) {
+bool Runtime::Impl::backdrop_of(const Widget &w, bool window, bool cell, Backdrop &bd) {
   const Background &bg = w.background;
   if (!bg.any())
     return false;
-  Backdrop bd;
+  bd = Backdrop{};
   bd.fit = bg.fit;
   bd.opacity = bg.opacity;
   bd.terminal = bg.terminal;
@@ -7538,7 +7643,6 @@ bool Runtime::Impl::open_backdrop(const Widget &w, bool window, bool cell) {
   if (!bg.has_picture()) {
     if (!bd.has_fill)
       return false; // no colour this frame: the content alone
-    backend->begin_backdrop(bd);
     return true;
   }
   const std::string src = is_expr(bg.src) ? eval_text(bg.src) : bg.src;
@@ -7598,8 +7702,35 @@ bool Runtime::Impl::open_backdrop(const Widget &w, bool window, bool cell) {
   } else {
     bd.image = ref; // a host-published image, by name
   }
+  return true;
+}
+
+bool Runtime::Impl::open_backdrop(const Widget &w, bool window, bool cell) {
+  Backdrop bd;
+  if (!backdrop_of(w, window, cell, bd))
+    return false;
   backend->begin_backdrop(bd);
   return true;
+}
+
+CanvasPicture Runtime::Impl::canvas_picture(const std::string &src, const std::string &auth) {
+  CanvasPicture p;
+  if (!media::is_uri(src) || media::is_video_uri(src)) {
+    p.name = src; // a host-published picture, by name (a video's frames are not a canvas's)
+    return p;
+  }
+  // At its own shape, no larger than the cache's cap: a sheet's cells keep their pixels.
+  media::ImageRequest rq;
+  rq.uri = src;
+  rq.scope = current_prefix(); // fetched as its principal (ARIADNE_SHELL.md 4.12)
+  rq.auth = auth;
+  rq.w = std::max(1, image_cache().limits().max_image_px / 2);
+  rq.h = 0;
+  media::ImageView v;
+  p.name = media_picture(rq, v);
+  p.status = media::status_name(v.status);
+  p.error = v.error;
+  return p;
 }
 
 Runtime::Impl::PlayerSlot &Runtime::Impl::player_slot(const std::string &key,
@@ -8266,6 +8397,8 @@ void Runtime::Impl::render() {
       sweep_chart_caches(chart_caches, chart_frame);
     if (!heatmap_caches.empty())
       sweep_heatmap_caches(heatmap_caches, chart_frame);
+    if (!canvas_caches.empty())
+      sweep_canvas_caches(canvas_caches, chart_frame);
     if (!settings_caches.empty())
       sweep_settings_caches(settings_caches, chart_frame);
   }
@@ -17541,6 +17674,94 @@ void Runtime::Impl::ensure_tick_resident() {
     ensure_resident(t.channel, t.body, t.resident, sub_prefix, t.functions);
 }
 
+namespace {
+
+// A list of names as JSON text: ["Left","Space"]. What (json-parse ...) reads back as a list.
+std::string json_names(const std::vector<std::string> &names) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    out += i ? ",\"" : "\"";
+    for (const char ch : names[i]) {
+      const auto c = static_cast<unsigned char>(ch);
+      if (c == '"' || c == '\\') {
+        out += '\\';
+        out += ch;
+      } else if (c < 0x20) {
+        char esc[8];
+        std::snprintf(esc, sizeof esc, "\\u%04x", c);
+        out += esc;
+      } else {
+        out += ch;
+      }
+    }
+    out += '"';
+  }
+  return out + "]";
+}
+
+} // namespace
+
+void Runtime::Impl::note_key_held(const InputEvent &ev) {
+  if (!ev.is_keyboard() || ev.key.empty())
+    return;
+  std::lock_guard<std::mutex> lock(keys_held_mutex_);
+  const auto at = std::find(keys_held_.begin(), keys_held_.end(), ev.key);
+  if (ev.kind == InputEvent::Kind::KeyDown) {
+    if (at == keys_held_.end() && keys_held_.size() < 64) { // a stuck keyboard is not a list
+      keys_held_.push_back(ev.key);
+      keys_held_changed_ = true;
+    }
+  } else if (at != keys_held_.end()) {
+    keys_held_.erase(at);
+    keys_held_changed_ = true;
+  }
+}
+
+void Runtime::Impl::write_frame_clock() {
+  // The keys held, for every document whether it ticks or not: a frame's write when they changed.
+  std::string keys;
+  {
+    std::lock_guard<std::mutex> lock(keys_held_mutex_);
+    if (keys_held_changed_) {
+      keys_held_changed_ = false;
+      keys = json_names(keys_held_);
+    }
+  }
+  const bool keys_moved = !keys.empty() && keys != keys_held_text_;
+  if (keys_moved)
+    keys_held_text_ = keys;
+  const bool ticks = tick_resident_.pid >= 0 || !mount_ticks_.empty();
+  if (!ticks && !keys_moved)
+    return;
+  // The clock moves on the frames that tick: the first one's index is 1, its time and dt 0.
+  double now = frame_last_, dt = 0.0;
+  if (ticks) {
+    now = steady_seconds();
+    if (frame_started_ < 0.0)
+      frame_started_ = frame_last_ = now;
+    dt = now - frame_last_;
+    frame_last_ = now;
+    ++frame_index_;
+  }
+  cvc::state &root = cvc::state::instance(app);
+  const auto write_at = [&](const std::string &scope, bool clock) {
+    if (!scope.empty() && !root.findDescendant(scope))
+      return; // its subtree was deleted: the clock does not make it again
+    if (clock && ticks) {
+      write<int64_t>(app, resolve_bind(scope, "ariadne.frame.index"),
+                     static_cast<int64_t>(frame_index_));
+      write<double>(app, resolve_bind(scope, "ariadne.frame.time"), now - frame_started_);
+      write<double>(app, resolve_bind(scope, "ariadne.frame.dt"), dt);
+    }
+    if (keys_moved)
+      write<std::string>(app, resolve_bind(scope, "ariadne.input.keys"), keys_held_text_);
+  };
+  write_at(prefix, tick_resident_.pid >= 0);
+  for (const auto &[sub_prefix, t] : mount_ticks_)
+    if (!move_holds(sub_prefix)) // SH17f held while frozen for a move
+      write_at(sub_prefix, t.resident.pid >= 0);
+}
+
 void Runtime::Impl::post_tick() {
   if (tick_resident_.pid < 0 && mount_ticks_.empty())
     return; // no tick resident registered
@@ -17998,6 +18219,7 @@ void Runtime::post_input(const InputEvent &ev) {
   }
   if (ev.ui)
     return; // the host's UI took it: never the document's own
+  m_->note_key_held(ev); // ARIADNE_CANVAS.md 13.6 ariadne.input.keys
   m_->ensure_input_residents();
   if (ev.kind == InputEvent::Kind::KeyDown && m_->have_key_bindings_.load()) {
     const bool capture = m_->key_capture_pending();
@@ -18009,6 +18231,15 @@ void Runtime::post_input(const InputEvent &ev) {
       return; // a new key for the Keys window, not a key press for the document
   }
   m_->deliver_input(ev);
+}
+
+void Runtime::post_focus_lost() {
+  // ARIADNE_CANVAS.md 13.6: a key let go in another window sends no release here.
+  std::lock_guard<std::mutex> lock(m_->keys_held_mutex_);
+  if (!m_->keys_held_.empty()) {
+    m_->keys_held_.clear();
+    m_->keys_held_changed_ = true;
+  }
 }
 
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }
@@ -18379,8 +18610,10 @@ void Runtime::drain_begin() {
     if (it != m.handlers.end() && it->second)
       it->second();
   }
-  // §7.1 resident on:tick: submit the resident once (idempotent), then post it this frame's tick.
+  // §7.1 resident on:tick: submit the resident once (idempotent), then post it this frame's tick,
+  // after the frame's clock and the keys held (ARIADNE_CANVAS.md 13.6).
   m.ensure_tick_resident();
+  m.write_frame_clock();
   m.post_tick();
   // §4.6 input residents (on_key/on_pointer): ensure they exist (idempotent; post_input also does,
   // but a host that set a program yet fed no input this frame still gets its resident submitted).
