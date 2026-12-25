@@ -45,12 +45,20 @@ void chk(bool ok, const std::string &what) {
 }
 
 #ifdef CVC_ENABLE_IMGUI
-constexpr int kW = 640, kH = 480;
+constexpr int kW = 800, kH = 640; // room for the window below the main menu bar
 
 // The renderer's sampler callbacks, stood in for: the canvas adds them to the draw list, and the
-// rasterizer below samples the following draws as they say.
-void sampler_nearest(const ImDrawList *, const ImDrawCmd *) {}
-void sampler_linear(const ImDrawList *, const ImDrawCmd *) {}
+// rasterizer below samples the following draws as they say, telling them apart by address. Their
+// bodies differ: two empty ones are one function to a linker that folds identical code (MSVC's
+// /OPT:ICF), and every callback would read as the nearest one.
+void sampler_nearest(const ImDrawList *, const ImDrawCmd *) {
+  volatile int which = 1;
+  (void)which;
+}
+void sampler_linear(const ImDrawList *, const ImDrawCmd *) {
+  volatile int which = 2;
+  (void)which;
+}
 
 // A picture's texture, stood in for: RGBA8 rows, top first.
 struct Picture {
@@ -408,7 +416,7 @@ void shapes_and_pixels() {
          {"x2", "48"},
          {"y2", "20"},
          {"stroke", "#ffffff"}});
-  s.move(ImVec2(638.0f, 478.0f)); // off the window
+  s.move(ImVec2(790.0f, 630.0f)); // off the window
   for (int f = 0; f < 3; ++f)
     s.frame();
 

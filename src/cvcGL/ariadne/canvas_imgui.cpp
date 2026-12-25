@@ -208,6 +208,7 @@ struct Pen {
   bool nearest = false; // the renderer samples pictures at the nearest texel now
   std::size_t samplers = 0, pictures = 0;
   std::vector<ImVec2> pts;
+  std::vector<std::size_t> cuts;
 
   // The sampler `want` (nearest or not) before the next draw, asked of the renderer only when it
   // changes. Without a renderer that offers one (a test's bare context) nothing is asked.
@@ -243,6 +244,54 @@ struct Pen {
       dl->AddLine(p[n - 1], p[0], col, thick);
   }
 
+  // An outline (a fill's edge or a hairline) as antialiased lines: its points within a hundredth
+  // of a px of the last one kept dropped, and cut where it turns by more than 60deg. ImGui joins a
+  // polyline's segments with a miter of up to ten half-widths, past the shape: a wide stroke's
+  // fill has its pieces' outlines (each segment's quad, each join's wedge), which turn back on
+  // themselves inside every curve and turn square where a quad's side meets its end, so drawn
+  // whole they throw spikes and nubs. Cut, a corner's pieces meet end to end; a curve's turns are
+  // small, so it keeps its joins (a miter under 60deg is at most 1.15 half-widths).
+  void outline(std::vector<ImVec2> &p, ImU32 col, bool closed, float thick) {
+    std::size_t n = 0;
+    for (std::size_t k = 0; k < p.size(); ++k)
+      if (n == 0 || ImLengthSqr(p[k] - p[n - 1]) > 1e-4f)
+        p[n++] = p[k];
+    if (closed && n > 2 && ImLengthSqr(p[n - 1] - p[0]) <= 1e-4f)
+      --n;
+    p.resize(n);
+    if (n < 2)
+      return;
+    const auto sharp = [&](std::size_t k) { // the turn at point k, from k-1 to k+1
+      const ImVec2 a = p[k] - p[(k + n - 1) % n], b = p[(k + 1) % n] - p[k];
+      return ImDot(a, b) < 0.5f * std::sqrt(ImLengthSqr(a) * ImLengthSqr(b));
+    };
+    cuts.clear();
+    for (std::size_t k = closed ? 0 : 1; k + (closed ? 0 : 1) < n; ++k)
+      if (sharp(k))
+        cuts.push_back(k);
+    if (cuts.empty()) {
+      polyline(p.data(), n, col, closed, thick);
+      return;
+    }
+    if (closed) { // start at the first cut and come back to it, so every piece is open
+      const std::size_t c0 = cuts[0];
+      std::rotate(p.begin(), p.begin() + static_cast<std::ptrdiff_t>(c0), p.end());
+      p.push_back(p[0]);
+      for (std::size_t &c : cuts)
+        c -= c0;
+      cuts.push_back(n);
+      n = p.size();
+    }
+    std::size_t from = 0;
+    for (const std::size_t c : cuts) {
+      if (c > from)
+        polyline(p.data() + from, c - from + 1, col, false, thick);
+      from = c;
+    }
+    if (from + 1 < n)
+      polyline(p.data() + from, n - from, col, false, thick);
+  }
+
   void fill(const ariadne::CanvasFill &f) {
     // The triangles: a chunk a reserve, each under 65,536 vertices (ImGui moves to a new vertex
     // offset between reserves where one would pass it).
@@ -271,7 +320,7 @@ struct Pen {
         pts[k] = to(c[2 * k], c[2 * k + 1]);
       if (!f.gradient) {
         if (f.color.a >= 1.0f)
-          polyline(pts.data(), n, flat, true, 1.0f);
+          outline(pts, flat, true, 1.0f);
         continue;
       }
       for (std::size_t k = 0; k < n; ++k) {
@@ -292,7 +341,7 @@ struct Pen {
     pts.resize(n);
     for (std::size_t k = 0; k < n; ++k)
       pts[k] = to(st.xy[2 * k], st.xy[2 * k + 1]);
-    polyline(pts.data(), n, st.rgba, st.closed, std::max(1.0f, st.width_px * s));
+    outline(pts, st.rgba, st.closed, std::max(1.0f, st.width_px * s));
   }
 
   // A text's pieces from its anchor: each piece upright where the layout put it (its em box's top
