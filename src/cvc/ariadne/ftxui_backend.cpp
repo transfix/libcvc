@@ -1980,7 +1980,7 @@ struct FtxuiBackend::Impl {
   // width the layout gave it (a body's, a grid column's share), cut at the view's right edge, in a
   // window with a width of its own; then `ask` is the width it asks the layout for: the authored
   // one cut at that edge, which never follows the width it filled (no feedback). True when it set
-  // the width.
+  // the width. A share of 0 fills across only (CanvasSpec::line_width: a chart's, a plot's).
   bool canvas_fill(const std::string &id, double share, int &cols, int &rows, int &ask) const {
     const std::string win = wins.empty() ? std::string() : wins.back();
     const auto wi = windows.find(win);
@@ -1992,7 +1992,7 @@ struct FtxuiBackend::Impl {
     if (wi == windows.end() || !o || !body || !view)
       return false; // not laid out yet, or not in a window: the authored size
     const Win &w = wi->second;
-    if ((opt.hosted || w.maximized || w.h > 0) && w.content_h > 0) {
+    if (share > 0.0 && (opt.hosted || w.maximized || w.h > 0) && w.content_h > 0) {
       const int top = o->y_min - body->y_min;
       const int below = (body->y_min + w.content_h - 1) - o->y_max;
       const int room = (view->y_max - view->y_min + 1) - top - std::max(0, below);
@@ -2043,6 +2043,13 @@ struct FtxuiBackend::Impl {
     std::vector<CanvasPrim> prims;
     if (spec.prims)
       prims = canvas_prims_in_box(*spec.prims, to_raster);
+    // A stroke wider than a hairline (CV8a: a chart's lines, CanvasStroke::width_px in the box's
+    // px) keeps that width: in raster px its share of one (a half-block's is a column), at least 1.
+    const double wscale = std::sqrt((rw / (static_cast<double>(cols) * opt.cell_px_w)) *
+                                    (rh / (static_cast<double>(rows) * sig.row_px)));
+    for (CanvasPrim &p : prims)
+      if (auto *st = std::get_if<CanvasStroke>(&p.what); st && st->width_px > 1.0f)
+        st->width_px = std::max(1.0f, static_cast<float>(st->width_px * wscale));
     // The background (§10.2): its colour under everything, its picture as the first primitive.
     CanvasColor under{0.0f, 0.0f, 0.0f, 0.0f};
     if (sig.has_bg && sig.bg_fill)
@@ -6084,7 +6091,10 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   int cols = std::max(1, static_cast<int>(std::lround(spec.w / cpw)));
   int rows = std::max(1, static_cast<int>(std::lround(spec.h / rpx)));
   int ask = cols; // the width it asks the layout for (canvas_fill)
-  const bool across = spec.fill > 0.0 && m.canvas_fill(id, spec.fill, cols, rows, ask);
+  // fill: takes a share of the room down and the width across; a fixed widget's line_width the
+  // width only (CV8a).
+  const bool across = (spec.fill > 0.0 || spec.line_width) &&
+                      m.canvas_fill(id, spec.line_width ? 0.0 : spec.fill, cols, rows, ask);
   // No terminal is wider or taller: a larger box keeps its view, drawn smaller. Sixel's picture is
   // sent at the cells' own px, so its cells stay within the rasterizer's side.
   const ImageMode md = m.mode();
@@ -6112,9 +6122,38 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   const CanvasAffine to_raster{to_box.a * sx, to_box.b * sy, to_box.c * sx,
                                to_box.d * sy, to_box.e * sx, to_box.f * sy};
 
+  // A fixed widget's prims (CV8a), for this box and the pointer over its cells now (as the event
+  // below reports it, but for a text cell's snap): drawn from a copy of the spec that holds them.
+  CanvasSpec fixed;
+  const CanvasSpec *use = &spec;
+  if (spec.prims_for) {
+    CanvasEvent now;
+    now.box_w = box_w;
+    now.box_h = box_h;
+    if (!m.is_disabled()) {
+      const fx::Box &shown = m.boxes["cvp|" + id], &origin = m.boxes["cvo|" + id];
+      const int cx = m.ptr_x - origin.x_min, cy = m.ptr_y - origin.y_min;
+      now.x = (static_cast<float>(cx) + 0.5f) * cpw;
+      now.y = (static_cast<float>(cy) + 0.5f) * rpx;
+      const bool on = m.hovered == id || m.press_id == id || m.active == id || m.menu_asked_on(id);
+      now.hovered =
+          on && cx >= 0 && cy >= 0 && cx < cols && cy < rows && inside(shown, m.ptr_x, m.ptr_y);
+    }
+    fixed.w = spec.w;
+    fixed.h = spec.h;
+    fixed.view = spec.view;
+    fixed.fit = spec.fit;
+    fixed.y_up = spec.y_up;
+    fixed.pictures = spec.pictures;
+    fixed.has_background = spec.has_background;
+    fixed.background = spec.background;
+    fixed.prims = spec.prims_for(now, fixed.revision);
+    use = &fixed;
+  }
+
   // What it shows: drawn again only when that changed, and only in a walk that is drawn.
   Impl::CanvasSig sig;
-  sig.revision = spec.revision;
+  sig.revision = use->revision;
   const double map[6] = {to_raster.a, to_raster.b, to_raster.c,
                          to_raster.d, to_raster.e, to_raster.f};
   std::copy(map, map + 6, sig.map);
@@ -6146,7 +6185,7 @@ CanvasEvent FtxuiBackend::canvas(const char *label, const CanvasSpec &spec) {
   cv.used = m.walks;
   CanvasEvent ev;
   if (!cv.draw || (!(cv.sig == sig) && !m.feeding))
-    ev.warning = m.make_canvas(cv, std::move(sig), spec, to_box, to_raster);
+    ev.warning = m.make_canvas(cv, std::move(sig), *use, to_box, to_raster);
   ev.box_w = box_w;
   ev.box_h = box_h;
 
@@ -6212,6 +6251,29 @@ float FtxuiBackend::canvas_text_size() const { return m_->canvas_row_px() / 1.2f
 
 void FtxuiBackend::text_rgb(float rgb[3]) const {
   rgb[0] = rgb[1] = rgb[2] = 254.0f / 255.0f; // kCanvasDefaultText: the terminal's own colour
+}
+
+bool FtxuiBackend::ui_rgba(UiRole role, float rgba[4]) const {
+  const auto grey = [&](float v) {
+    rgba[0] = rgba[1] = rgba[2] = v;
+    rgba[3] = 1.0f;
+    return true;
+  };
+  switch (role) {
+  case UiRole::text:
+    return grey(254.0f / 255.0f);
+  case UiRole::muted:
+    return grey(0.6f);
+  case UiRole::border:
+    return grey(0.5f);
+  case UiRole::background:
+  case UiRole::surface:
+  case UiRole::raised:
+  case UiRole::control:
+    return false; // the terminal's own background
+  default:
+    return Backend::ui_rgba(role, rgba);
+  }
 }
 
 std::uint64_t FtxuiBackend::canvas_rasters() const { return m_->canvas_rasters; }
@@ -7252,6 +7314,9 @@ std::array<float, 2> FtxuiBackend::measure_text(const std::string &text, float s
 }
 float FtxuiBackend::canvas_text_size() const { return Backend::canvas_text_size(); }
 void FtxuiBackend::text_rgb(float rgb[3]) const { Backend::text_rgb(rgb); }
+bool FtxuiBackend::ui_rgba(UiRole role, float rgba[4]) const {
+  return Backend::ui_rgba(role, rgba);
+}
 std::uint64_t FtxuiBackend::canvas_rasters() const { return 0; }
 bool FtxuiBackend::table_header(const std::string &, int, bool) { return false; }
 TableRowEvent FtxuiBackend::begin_table_row(const char *, int, const TableRowOptions &) {

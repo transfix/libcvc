@@ -4460,8 +4460,16 @@ TEST(AriadneFtxui, TfEditorMouseAndKeyEditsCommit) {
   EXPECT_EQ(tf_model(t.app, "tf").isocontours.size(), 2u);
 }
 
-// chart: on a terminal is the default text chart: a heading with the axis, one sparkline per
-// series binned on the shared x (a space where a column has no finite value), the newest value
+// A terminal without colour for pictures: a chart's text form (with colour it is a picture, CV8a;
+// ariadne_canvas_test's AriadneCanvasTerminal cases).
+FtxuiBackend::Options text_charts() {
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Mono;
+  return o;
+}
+
+// chart: on a terminal without colour is the text chart: a heading with the axis, one sparkline
+// per series binned on the shared x (a space where a column has no finite value), the newest value
 // and the range, then the markers and the cursor. The golden is the window's whole body.
 TEST(AriadneFtxui, ChartDrawsSparklinesMarkersAndTheCursor) {
   REQUIRE_FTXUI();
@@ -4469,7 +4477,7 @@ TEST(AriadneFtxui, ChartDrawsSparklinesMarkersAndTheCursor) {
   c.log_y = "1";
   c.x_label = "step";
   c.cursor = "play.t";
-  Term t(group({window("Learning", {c})}));
+  Term t(group({window("Learning", {c})}), text_charts());
   cvc::state &s = cvc::state::instance(t.app);
   s("learn.s.0.label").value("train");
   s("learn.s.0.x").value("0,1000,2000,3000,4000");
@@ -4517,8 +4525,9 @@ TEST(AriadneFtxui, ChartDrawsSparklinesMarkersAndTheCursor) {
   EXPECT_EQ(body, golden) << t.screen;
 }
 
-// chart: with x_time: on a terminal: the heading is the time range rather than numbers, and the
-// cursor a time. FTXUI's window body, then tvision's (the same text chart, in a hosted window).
+// chart: with x_time: on a terminal without colour: the heading is the time range rather than
+// numbers, and the cursor a time. FTXUI's window body, then tvision's (the same text chart, in a
+// hosted window).
 namespace {
 Widget time_chart() {
   Widget c = chart("Requests a second", "", {{"rps", "all", ""}});
@@ -4542,7 +4551,7 @@ const std::vector<std::string> kTimeChartBody = {
 
 TEST(AriadneFtxui, ChartOnATimeAxisPrintsTimes) {
   REQUIRE_FTXUI();
-  Term t(group({window("Traffic", {time_chart()})}));
+  Term t(group({window("Traffic", {time_chart()})}), text_charts());
   seed_time_chart(t.app);
   t.width = 60;
   t.height = 8;
@@ -4569,7 +4578,7 @@ TEST(AriadneTvision, ChartOnATimeAxisPrintsTimes) {
   if (!FtxuiBackend::available())
     GTEST_SKIP() << "libcvc built without FTXUI";
   cvc::app app;
-  TvisionBackend be;
+  TvisionBackend be(text_charts());
   Runtime rt(app, "");
   rt.set_backend(&be);
   seed_time_chart(app);

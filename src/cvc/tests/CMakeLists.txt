@@ -3889,7 +3889,8 @@ cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
 cvc_discover_tests(ariadne_canvas_test)
 # The terminals' canvas cases again under NO_COLOR (FTXUI then has no colours, read once): a
-# headless draw sets its palette for its own walk, and a press's walk must build what it drew.
+# headless draw sets its palette for its own walk, and a press's walk must build what it drew. The
+# charts and plots drawn as pictures (CV8a) are among them.
 add_test(NAME ariadne_canvas_test_no_color
          COMMAND ariadne_canvas_test --gtest_filter=AriadneCanvasTerminal.*)
 set_tests_properties(ariadne_canvas_test_no_color PROPERTIES ENVIRONMENT "NO_COLOR=1")

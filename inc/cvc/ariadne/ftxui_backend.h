@@ -193,6 +193,9 @@ public:
   std::array<float, 2> measure_text(const std::string &text, float size_px) const override;
   float canvas_text_size() const override;    // a row at line height 1.2
   void text_rgb(float rgb[3]) const override; // a grey that draws in the terminal's own colour
+  // A fixed widget's colours (CV8a): text the terminal's own, muted and border greys, the chart
+  // slots as dark; no surface (the terminal's own background shows).
+  bool ui_rgba(UiRole role, float rgba[4]) const override;
   // How many times a canvas was rasterized (a test's counter: an unchanged one is not).
   std::uint64_t canvas_rasters() const;
   // Kind::Table: a header in bold. A sortable one is a stop in Tab order: a click, or Enter or

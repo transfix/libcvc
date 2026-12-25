@@ -68,6 +68,10 @@
 namespace cvc {
 namespace gl {
 
+#ifdef CVC_ENABLE_IMGUI
+void reserve_label_width(const char *label, bool in_row); // ImGuiBackend.cpp, with the sliders
+#endif
+
 namespace ariadne = cvc::ariadne;
 
 #ifdef CVC_ENABLE_IMGUI
@@ -500,13 +504,76 @@ void ImGuiBackend::text_rgb(float rgb[3]) const {
   Backend::text_rgb(rgb);
 }
 
+// The style's colours for the roles a fixed widget draws with (CV8a: a chart's, a plot's), and the
+// chart slots stepped for the window's background (ui_theme.h's, as chart_imgui.cpp chose them).
+bool ImGuiBackend::ui_rgba(ariadne::UiRole role, float rgba[4]) const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext()) {
+    const ImVec4 *cs = ImGui::GetStyle().Colors;
+    const auto set = [&](const ImVec4 &c) {
+      rgba[0] = c.x, rgba[1] = c.y, rgba[2] = c.z, rgba[3] = c.w;
+      return true;
+    };
+    using ariadne::UiRole;
+    switch (role) {
+    case UiRole::text:
+      return set(cs[ImGuiCol_Text]);
+    case UiRole::muted:
+      return set(cs[ImGuiCol_TextDisabled]);
+    case UiRole::border:
+      return set(cs[ImGuiCol_Border]);
+    case UiRole::control:
+      return set(cs[ImGuiCol_FrameBg]);
+    case UiRole::background:
+    case UiRole::surface:
+      return set(cs[ImGuiCol_WindowBg]);
+    case UiRole::raised:
+      return set(cs[ImGuiCol_PopupBg]);
+    default:
+      break;
+    }
+    const int slot = static_cast<int>(role) - static_cast<int>(UiRole::c0);
+    if (slot >= 0 && slot < 8) {
+      const ImVec4 &bg = cs[ImGuiCol_WindowBg];
+      const bool light = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z > 0.5f;
+      const unsigned c = (light ? ariadne::kUiSlotsLight : ariadne::kUiSlotsDark)[slot];
+      return set(ImVec4(((c >> 16) & 0xff) / 255.0f, ((c >> 8) & 0xff) / 255.0f,
+                        (c & 0xff) / 255.0f, 1.0f));
+    }
+    return false;
+  }
+#endif
+  return Backend::ui_rgba(role, rgba);
+}
+
+float ImGuiBackend::control_rounding() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext())
+    return ImGui::GetStyle().FrameRounding / ui_scale();
+#endif
+  return Backend::control_rounding();
+}
+
 ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::CanvasSpec &spec) {
 #ifdef CVC_ENABLE_IMGUI
   ariadne::CanvasEvent ev;
   m_canvasDraw = CanvasDrawStats{};
   const char *end = label ? ImGui::FindRenderedTextEnd(label) : label;
-  if (label && end != label)
+  const bool labelled = label && end != label;
+  // A fixed widget's label beside it (CV8a: a plot's): the box fills the line but leaves the
+  // label's width, as a slider does, and the label follows it.
+  const bool beside = labelled && spec.label_beside;
+  if (labelled && !beside)
     ImGui::TextUnformatted(label, end);
+  if (beside)
+    reserve_label_width(label, in_flow_row());
+  const auto finish = [&] {
+    ImGui::PopID();
+    if (beside) {
+      ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+      ImGui::TextUnformatted(label, end);
+    }
+  };
   ImGui::PushID(label ? label : "canvas");
 
   // The box: its size at the UI's, or (fill:) the line's width by a share of the room left below
@@ -520,6 +587,12 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
       bh = std::max(std::floor(below * static_cast<float>(std::min(spec.fill, 1.0))), px(32.0f));
     }
   }
+  // A fixed widget's (CV8a): the line's width, less a label beside it; in a window that fits its
+  // content (no width of its own to give) the authored width, as fill:'s.
+  if (spec.line_width && beside)
+    bw = std::max(ImGui::CalcItemWidth(), 1.0f);
+  else if (spec.line_width && room_below() >= 0.0f)
+    bw = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
   const ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + bw, p0.y + bh);
   const bool pressed = ImGui::InvisibleButton("##canvas", ImVec2(bw, bh));
 
@@ -545,8 +618,14 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
     keepTouchDrag();
 
   if (!ImGui::IsItemVisible()) { // scrolled out of its window's view: nothing to draw
-    ImGui::PopID();
+    finish();
     return ev;
+  }
+  // A fixed widget's prims (CV8a), for this box and this pointer.
+  const std::vector<ariadne::CanvasPrim> *drawn = spec.prims;
+  if (spec.prims_for) {
+    std::uint64_t rev = 0;
+    drawn = spec.prims_for(ev, rev);
   }
   ImDrawList *dl = ImGui::GetWindowDrawList();
   const int cmd0 = dl->CmdBuffer.Size, vtx0 = dl->VtxBuffer.Size, idx0 = dl->IdxBuffer.Size;
@@ -587,9 +666,9 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
     return texs.back().tex ? &texs.back() : nullptr;
   };
 
-  const std::size_t nprims = spec.prims ? spec.prims->size() : 0;
+  const std::size_t nprims = drawn ? drawn->size() : 0;
   for (std::size_t pi = 0; pi < nprims; ++pi) {
-    const ariadne::CanvasPrim &p = (*spec.prims)[pi];
+    const ariadne::CanvasPrim &p = (*drawn)[pi];
     if (const auto *f = std::get_if<ariadne::CanvasFill>(&p.what)) {
       pen.sampler(false);
       pen.fill(*f);
@@ -670,7 +749,7 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
         cmd.IdxOffset + cmd.ElemCount > static_cast<unsigned int>(idx0))
       ++st.draw_calls;
   }
-  ImGui::PopID();
+  finish();
   return ev;
 #else
   return Backend::canvas(label, spec);

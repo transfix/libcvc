@@ -15,12 +15,15 @@
 #ifndef CVC_ARIADNE_CHART_EMIT_H
 #define CVC_ARIADNE_CHART_EMIT_H
 
+#include "chart_draw.h"
+
 #include <cstdint>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/widget.h>
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cvc {
@@ -41,6 +44,7 @@ struct ChartCache {
   bool log_y = false;
   bool built = false;
   ChartSpec spec;         // what the backend is handed
+  ChartDraw draw;         // what its drawing keeps (spec.draw; CV8a)
   std::uint64_t used = 0; // the frame that last drew it (sweep_chart_caches)
 };
 
@@ -52,6 +56,9 @@ struct ChartContext {
   std::function<void(const std::string &)> enqueue;          // fire the chart's `on:`
   std::function<void(const std::string &)> warn_once;        // a de-duplicated diagnostic
   std::unordered_map<std::string, ChartCache> &caches;
+  // The series each chart's legend hides, by the chart's key: never swept, so a chart drawn again
+  // after a while (its window closed and opened) still hides them (CV8a; ChartDraw::hidden).
+  std::unordered_map<std::string, std::unordered_set<std::string>> &hidden;
   std::uint64_t frame = 0;
 };
 

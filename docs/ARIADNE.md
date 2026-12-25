@@ -656,9 +656,11 @@ A `plot:` widget is read-only too: a line graph of the comma-separated numbers a
 path or a computed expression), oldest first, between `lo` and `hi`. Leave them out (or give
 `lo` >= `hi`) and the range is fitted to the numbers. The text at `overlay` is its caption, and
 `height` its height in pixels (default 60). The host keeps the series (the conference's Avatar
-window plots the history `avatar_panel` publishes). ImGui draws a line plot that reads out the
-value under the mouse; a backend with none gets a text sparkline of the last 32 numbers with the
-newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
+window plots the history `avatar_panel` publishes). The core draws it on the canvas's primitives,
+so every backend that draws a canvas draws it the same: ImGui and the browser the line's width
+with its label after it, a terminal with colour a picture under its label. The value nearest the
+pointer is read out. A backend that draws no picture (a terminal without colour) gets a text
+sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
 
 A `chart:` widget draws curves to read a run by: several series, each with its own x, bands, gaps,
 markers, a log y axis and a play-head. It is read-only, beside `plot:` (which is unchanged), and a
@@ -717,14 +719,18 @@ cursor: Dec 08 14:45 UTC
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.
-- **ImGui** draws the axes and their ticks, the bands under the lines, the markers and the cursor,
-  and a legend for two or more series: clicking an entry hides or shows its series (the backend
-  keeps which, per chart). Hovering shows a crosshair and each shown series at its point nearest
-  the pointer, with its band. The canvas is the widget's item, so `tooltip:` and `on_click:` attach
-  to it.
-- **A terminal** (FTXUI, tvision; any backend without a chart of its own) prints a heading with the
-  x range (the time range on a time axis), one 32-column sparkline for each series on the shared axes (a space where a column has
-  no finite value), its newest value and its range, then a line for each marker and the cursor:
+- **Every backend that draws a canvas** draws the chart the core lays out on the canvas's
+  primitives: the axes and their ticks, the bands under the lines, the markers and the cursor, and
+  a legend for two or more series (on top, a line of its own; `legend: right`, a column beside the
+  plot). Clicking an entry hides or shows its series (the Runtime keeps which, per chart). Hovering
+  shows a crosshair and each shown series at its point nearest the pointer, with its band. ImGui
+  and the browser draw it natively; a terminal with colour (FTXUI, tvision, xterm.js) as a
+  picture with its texts as cells, where a click on a legend name and `pick:` work too. The canvas
+  is the widget's item, so `tooltip:` and `on_click:` attach to it.
+- **A terminal without colour** (and any backend that draws no picture) prints a heading with the
+  x range (the time range on a time axis), one 32-column sparkline for each series on the shared
+  axes (a space where a column has no finite value), its newest value and its range, then a line
+  for each marker and the cursor:
 
 ```text
 Loss (log y; step 0..4000)

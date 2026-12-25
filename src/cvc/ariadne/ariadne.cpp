@@ -2795,6 +2795,8 @@ struct Runtime::Impl {
   // Kind::Chart parse caches, one per chart instance: a series is re-parsed only when its text
   // changes. Swept of the charts no frame drew for a while (`chart_frame` counts render()s).
   std::unordered_map<std::string, ChartCache> chart_caches;
+  // The series each chart's legend hides, by the chart's key (never swept; ChartContext::hidden).
+  std::unordered_map<std::string, std::unordered_set<std::string>> chart_hidden;
   std::uint64_t chart_frame = 0;
   // Kind::Heatmap caches, one per heatmap instance (heatmap_emit.h), swept with the charts'.
   std::unordered_map<std::string, HeatmapCache> heatmap_caches;
@@ -6423,6 +6425,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                      [this](const std::string &event) { enqueue(event); },
                      [this](const std::string &msg) { warn_once(msg); },
                      chart_caches,
+                     chart_hidden,
                      chart_frame};
     emit_chart(ctx, w);
     break;

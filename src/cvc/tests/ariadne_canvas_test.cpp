@@ -1668,3 +1668,127 @@ TEST(AriadneCanvasTerminal, TwoAppsOnTheirOwnThreads) {
     EXPECT_EQ(got_b, "two/1") << "order " << order;
   }
 }
+
+// ---- chart: and plot: as pictures (CV8a) -------------------------------------------------------
+
+namespace {
+
+// A chart "Loss" of two series on step 0..4000 (train, held-out), bound to doc.learn.
+Widget loss_chart() {
+  Widget c = chart("Loss", "learn");
+  c.x_label = "step";
+  return c;
+}
+void seed_loss(cvc::app &app, const std::string &held_out_x = "0,2000,4000") {
+  put(app, "doc.learn.s.0.label", "train");
+  put(app, "doc.learn.s.0.x", "0,1000,2000,3000,4000");
+  put(app, "doc.learn.s.0.y", "2,0.5,0.2,0.1,0.08");
+  put(app, "doc.learn.s.1.label", "held-out");
+  put(app, "doc.learn.s.1.x", held_out_x);
+  put(app, "doc.learn.s.1.y", "2.1,1,0.15");
+}
+
+} // namespace
+
+// chart: in a terminal with colour is a picture: its label, then its legend on top (its names as
+// cells), then the plot (grid and curves as half-blocks) with its tick labels and x label as
+// cells. No sparkline: that is the text form, for a terminal without colour (AriadneFtxui's).
+TEST(AriadneCanvasTerminal, AChartIsAPicture) {
+  REQUIRE_FTXUI();
+  Tty t(loss_chart());
+  t.width = 72;
+  t.height = 16;
+  seed_loss(t.app);
+  const std::string s = t.draw();
+  const std::vector<std::string> lines = lines_of(s);
+  ASSERT_GE(lines.size(), 4u) << s;
+  EXPECT_EQ(lines[0], "Loss") << s;
+  EXPECT_NE(lines[1].find("train"), std::string::npos) << "the legend on top: " << s;
+  EXPECT_NE(lines[1].find("held-out"), std::string::npos) << s;
+  EXPECT_NE(s.find("step"), std::string::npos) << "the x label: " << s;
+  EXPECT_NE(s.find("2000"), std::string::npos) << "an x tick: " << s;
+  EXPECT_NE(s.find(kHalf), std::string::npos) << "the grid and curves: " << s;
+  EXPECT_EQ(s.find("[#"), std::string::npos) << "no sparkline: " << s;
+  EXPECT_EQ(s.find("(0.08..2)"), std::string::npos) << s;
+
+  FtxuiBackend::Options mono;
+  mono.image_color = ImageColor::Mono;
+  Tty m(loss_chart(), mono);
+  m.width = 72;
+  m.height = 16;
+  seed_loss(m.app);
+  EXPECT_NE(m.draw().find("(0.08..2)"), std::string::npos) << "Mono: the text chart";
+  EXPECT_EQ(m.be.canvas_rasters(), 0u);
+}
+
+// A press on a legend name hides its series; with pick:, a press in the plot picks the nearest x
+// of the series shown. held-out reaches x 5000 and train 4000: a press at the plot's right edge
+// picks 5000 while held-out shows, and 4000 once it is hidden (the axis then ends at 4000).
+TEST(AriadneCanvasTerminal, AChartsLegendAndPickTakeAPress) {
+  REQUIRE_FTXUI();
+  Widget c = loss_chart();
+  c.pick = "seek";
+  Tty t(std::move(c));
+  t.width = 72;
+  t.height = 16;
+  seed_loss(t.app, "0,2500,5000");
+  std::string s = t.draw();
+  // The plot's right edge: the last column of the chart's rows, 14 px (two columns) in.
+  const std::vector<std::string> lines = lines_of(s);
+  int lx = 0, ly = 0;
+  ASSERT_TRUE(cell_of(s, "held-out", lx, ly)) << s;
+  const int mid = static_cast<int>(lines.size()) / 2 + 1;
+  int right = 0;
+  for (const std::string &l : lines) {
+    int cells = 0;
+    for (char ch : l)
+      cells += (static_cast<unsigned char>(ch) & 0xC0) != 0x80;
+    right = std::max(right, cells);
+  }
+  t.click(right - 3, mid);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.seek"), "5000") << s;
+  t.click(lx + 1, ly); // held-out's name
+  s = t.draw();
+  t.click(right - 3, mid);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.seek"), "4000") << "held-out hidden: train's last x\n" << s;
+  t.click(lx + 1, ly); // shown again
+  t.draw();
+  t.click(right - 3, mid);
+  t.draw();
+  EXPECT_EQ(get(t.app, "doc.seek"), "5000");
+}
+
+// plot: in a terminal with colour is a picture under its label, its overlay as cells at the top;
+// under the pointer, the value nearest it read out. Without colour, the text form.
+TEST(AriadneCanvasTerminal, APlotIsAPicture) {
+  REQUIRE_FTXUI();
+  const auto make = [] { return plot("Signal", "sig", -1.5, 1.5, "cap", 64.0); };
+  Tty t(make());
+  t.width = 48;
+  t.height = 12;
+  put(t.app, "doc.sig", "0,1,0,-1,0,1,0,-1");
+  put(t.app, "doc.cap", "sine"); // the overlay: a state path
+  std::string s = t.draw();
+  const std::vector<std::string> lines = lines_of(s);
+  ASSERT_GE(lines.size(), 3u) << s;
+  EXPECT_EQ(lines[0], "Signal") << s;
+  EXPECT_NE(s.find("sine"), std::string::npos) << "the overlay: " << s;
+  EXPECT_NE(s.find(kHalf), std::string::npos) << s;
+  EXPECT_EQ(s.find("(-1.5..1.5)"), std::string::npos) << "no text form: " << s;
+  // The pointer over the plot's middle: a readout "<i>: <value>".
+  int sx = 0, sy = 0;
+  ASSERT_TRUE(cell_of(s, "sine", sx, sy));
+  t.mouse(Mouse::Move, 4, sy + 2);
+  s = t.draw();
+  EXPECT_NE(s.find("1: 1"), std::string::npos) << "the readout: " << s;
+
+  FtxuiBackend::Options mono;
+  mono.image_color = ImageColor::Mono;
+  Tty m(make(), mono);
+  m.width = 48;
+  put(m.app, "doc.sig", "0,1,0,-1,0,1,0,-1");
+  put(m.app, "doc.cap", "sine");
+  EXPECT_NE(m.draw().find("sine [=*=_=*=_] -1 (-1.5..1.5)"), std::string::npos) << m.draw();
+}

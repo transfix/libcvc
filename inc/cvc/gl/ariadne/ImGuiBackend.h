@@ -98,11 +98,8 @@ public:
                                         const cvc::ariadne::RichTextOptions &opts) override;
   void separator() override;
   void progress_bar(const char *label, float fraction, const std::string &overlay) override;
-  void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                  const std::string &overlay, double height) override;
-  // Kind::Chart (chart_imgui.cpp): axes with log decades, a legend that hides and shows series,
-  // a hover readout, bands, gaps, markers, the cursor and the pick, on the draw list.
-  cvc::ariadne::ChartEvent chart(const char *label, const cvc::ariadne::ChartSpec &spec) override;
+  // plot: and chart: are the core's (CV8a, chart_draw.cpp): canvases it lays out and this backend
+  // draws as it draws a canvas (canvas_imgui.cpp).
   // Kind::Heatmap (heatmap_imgui.cpp): the cells, their text, marks and labels, the picked and the
   // hovered cell outlined, and the legend, on the draw list over one item (the tooltip's).
   cvc::ariadne::HeatmapEvent heatmap(const char *label,
@@ -119,6 +116,8 @@ public:
                                            unsigned style) const override;
   float canvas_text_size() const override;
   void text_rgb(float rgb[3]) const override;
+  bool ui_rgba(cvc::ariadne::UiRole role, float rgba[4]) const override;
+  float control_rounding() const override;
   // What drawing the last canvas put on the draw list: counts a test or a bench reads (section
   // 13.4: work counts are asserted, times only recorded).
   struct CanvasDrawStats {
@@ -638,9 +637,6 @@ private:
   std::function<bool()> m_isFullscreen;
   bool m_inFullscreenView = false; // between begin_ and end_fullscreen_view: an ImGui window open
 
-  // Per-chart legend state (chart_imgui.cpp), keyed by the chart's ImGui ID: the series a click on
-  // their legend entry hid, by label ("#<i>" for one without).
-  std::unordered_map<unsigned int, std::unordered_set<std::string>> m_chartHidden;
   // A settings editor's number while its slider is held (settings_imgui.cpp), by key path: the
   // value the slider shows when `commit: release` keeps it out of state until the release.
   std::unordered_map<std::string, double> m_settingNumbers;

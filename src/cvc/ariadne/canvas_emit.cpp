@@ -237,8 +237,11 @@ std::string canvas_tooltip_tokens(const std::string &tmpl, const CanvasPointerEv
 
 // The text form (section 3.6), every backend's until it draws a canvas of its own: the label, the
 // canvas's size and shapes, then a line for each shape with a tip or a text, at most 32. Where the
-// canvas takes the pointer, each line is an item a click (or Enter) fires on its shape.
+// canvas takes the pointer, each line is an item a click (or Enter) fires on its shape. A fixed
+// widget's canvas (CV8a) draws the widget's own text form instead.
 CanvasEvent Backend::canvas(const char *label, const CanvasSpec &spec) {
+  if (spec.text_form)
+    return spec.text_form(*this, label);
   CanvasEvent ev;
   if (label && *label)
     text_line(label);

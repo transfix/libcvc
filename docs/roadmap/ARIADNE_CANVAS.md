@@ -55,7 +55,7 @@ the terminal form of the fixed widgets (section 9).
 `Backend::tf_editor` in [`backend.h`](../../inc/cvc/ariadne/backend.h). The core reads state and
 hands each a parsed spec (`ChartSpec`, `HeatmapSpec`, `TfEditorInput`); the backend draws and
 returns an event. Their ImGui forms draw straight onto ImGui's window draw list:
-[`chart_imgui.cpp`](../../src/cvcGL/ariadne/chart_imgui.cpp) (543 lines),
+`chart_imgui.cpp` (543 lines; retired in CV8a),
 [`heatmap_imgui.cpp`](../../src/cvcGL/ariadne/heatmap_imgui.cpp) (253) and
 [`tf_editor_imgui.cpp`](../../src/cvcGL/ariadne/tf_editor_imgui.cpp) (1282), each inside an
 `ImGui::InvisibleButton` that takes the pointer. Every other backend gets a text form from the base
@@ -1235,6 +1235,26 @@ the browser.
 its core's primitive builder and retires its ImGui file and backend call. Its present tests pass
 unchanged; its ImGui goldens are regenerated, before and after shown in the PR; its terminal form
 becomes the picture, its text form stays. CV8a supersedes CV7's first item.
+
+*As built, CV8a (2026-12-25).* `chart_draw.cpp` holds `Backend::chart` and `Backend::plot_lines`.
+Each lays its widget out in px for the box the backend gives it and builds it with
+`build_canvas`, then calls `Backend::canvas`. The backend asks for the prims through
+`CanvasSpec::prims_for` once it knows the box and the pointer, so hovering draws in the same
+frame. Two fields make a fixed widget's box: `line_width` (the line's width, as a slider's) and
+`label_beside` (ImGui puts the label after it, as a plot always had it). `text_form` is the
+widget's text form, which `Backend::canvas`'s default prints (a terminal without colour, a backend
+with no canvas): the text chart and sparkline exactly as before. The colours come from
+`Backend::ui_rgba` (ImGui: its style's; a terminal: its own text and greys), the rounding from
+`control_rounding`. A chart's drawing is kept until its data, box, look or shown series change;
+the pointer's crosshair and readout are added on top. A top legend is a canvas of its own above
+the chart's, and a click on it hides the series in the same frame. `chart_imgui.cpp`,
+`ImGuiBackend::chart`, `ImGuiBackend::plot_lines` and `m_chartHidden` are gone. The two backend
+calls stay virtual, as seams for tests, and no backend overrides them. The hidden series live on
+the Runtime (never swept, so a closed window's chart keeps them). A curve keeps at most four
+points a px column, a band's edges the same, and a points series the dots that do not overlap, so
+a dense series stays within the builder's caps. A terminal keeps a stroke wider than a hairline at
+its share of the raster. The three FTXUI text-chart tests now ask for Mono;
+their expected lines are unchanged. The golden `charts.ari` shows both widgets before and after.
 
 **CV9, rich text on every backend** (needs nothing; Q20). The four items of 13.3's first list.
 
