@@ -38,6 +38,9 @@ channels:
   - channel: counted_a
   - channel: counted_b
 
+functions: |
+  (defun why (r) (try (get-attr r "reason") (catch (KeyError e) "ok")))
+
 windows:
   - window: Channels
     children:
@@ -45,7 +48,7 @@ windows:
 
 tests:
   copies_land_in_each_target: |
-    (assert (= (get-attr (msg-send "out" "hello") "status") "ok"))
+    (assert (= (why (msg-send "out" "hello")) "ok"))
     (assert (= (get-attr (msg-recv "out") "payload") "hello"))
     (assert (= (get-attr (msg-recv "out_log") "payload") "hello"))
     (assert (= (get-attr (msg-recv "/bus") "payload") "hello"))
@@ -56,8 +59,8 @@ tests:
     (msg-send "hop_log" "b")
     (assert (= (msg-pending "hop_audit") 1) "hop_log's own send is copied")
   a_full_drop_copy_is_counted_and_the_send_is_ok: |
-    (assert (= (get-attr (msg-send "lossy" "a") "status") "ok"))
-    (assert (= (get-attr (msg-send "lossy" "b") "status") "ok"))
+    (assert (= (why (msg-send "lossy" "a")) "ok"))
+    (assert (= (why (msg-send "lossy" "b")) "ok") "a full drop copy doesn't stop the send")
     (assert (= (msg-pending "lossy") 2) "the channel took both")
     (set s (msg-stats "lossy_log"))
     (assert (= (get-attr s "queued") 1) (str s))
@@ -71,7 +74,7 @@ tests:
     (msg-send "done" "last")
     (assert (msg-close "done") "it was open")
     (assert (not (get-attr (msg-stats "done_log") "closed")) "its copy is still open")
-    (assert (= (get-attr (msg-send "done_log" "more") "status") "ok"))
+    (assert (= (why (msg-send "done_log" "more")) "ok"))
     (assert (= (msg-pending "done_log") 2))
   msg_stats_counts_copies: |
     (assert (= (get-attr (msg-stats "counted") "copies") 2))

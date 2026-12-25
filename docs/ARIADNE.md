@@ -9442,16 +9442,18 @@ channels:
   §8.3 says, and a full `wait` target drops its copy and counts it. A target whose home is another
   execution group gets its copy there and never makes a sender wait.
 - Each target is checked as a program's send to it would be, whatever `lint.channels` says: a
-  declared channel, or `/x` for a declared global; a sandboxed document's target may not be at the
-  app root. A target that fails is left out, and a warning names it. More than 8 targets, a `#`
-  channel or the channel itself warn, and the whole `tee:` is ignored.
+  declared channel, or `/x` for a declared global. A target that fails is left out, and a warning
+  names it. More than 8 targets, a `#` channel or the channel itself warn, and the whole `tee:` is
+  ignored. A sandboxed program's copies are checked again when it sends: one outside its own root
+  is a `PermissionError`, as a send there is.
 - Closing a channel closes none of its targets. Closing a `wait` target stops it pacing: the
   senders it held go on.
 - `(msg-stats ch)` gives `copies`, how many targets the channel copies to.
 
 Each copy is a send of its own, and costs one ([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 10;
-`state_exec_bench msg.tee`). A mounted document's channel grants (§7.3) are not targets yet: a
-`tee:` names the document's own channels and its globals.
+`state_exec_bench msg.tee`). A document mounted or loaded with `load:` has its `channels:` block
+unread, as its `capacity:` and `full:` are, so its `tee:` does nothing yet; and a channel a mount
+grants (§7.3) is not a target yet.
 
 ---
 

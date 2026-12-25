@@ -1425,26 +1425,6 @@ root:
   EXPECT_TRUE(named) << "the link is skipped, named";
 }
 
-// IO-1b: a sandboxed document's tee: copies into nothing at the app root: a '/' target is left out,
-// named, as a link: there is.
-TEST_F(MountFixture, ASandboxedDocumentsTeeCopiesIntoNothingAtTheAppRoot) {
-  const fs::path doc = write_file(dir, "apps/teer.ari",
-                                  R"(meta: { name: Teer, min_libcvc: "0.0.0" }
-lint: { channels: warn }
-channels:
-  - { channel: out, tee: [/bus, log] }
-  - log
-root:
-  - text: t
-)");
-  ASSERT_EQ(open("teer", doc), "open") << error("teer");
-  bool named = false;
-  for (const Runtime::MountState &m : rt().mounts())
-    for (const std::string &w : m.warnings)
-      named = named || (contains(w, "'/bus'") && contains(w, "app root"));
-  EXPECT_TRUE(named) << "the tee target at the app root is left out, named";
-}
-
 // ---- a link through a read-only hole --------------------------------------------------------
 
 // A shell that shares its theme, for reading only: each application it opens may hold

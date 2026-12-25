@@ -726,13 +726,14 @@ Joe chose both: observers stay, and documents get a `tee:` key now.
     ingress refuses is counted there, as any routed send is.
   - A bad `tee:` (more than 8, the channel itself, a `#` channel, not a list) warns and is ignored
     whole. Each target is checked again when the document starts, as a program's send to it is,
-    whatever the lint: an undeclared one, or one a sandboxed document names at the app root, is
-    left out and named.
+    whatever the lint: an undeclared one is left out and named. A sandboxed program's copies are
+    checked against its root when it sends (`enforce_sandbox_channel`).
   - `msg-stats` gives the primary's `copies`; a copy's drops are its target's `dropped`. A sender
     parked for a copy counts in the primary's `waited`.
-  - Not yet: copies on link holes (a mount's grants), so a mounted document's `tee:` names its own
-    channels and globals only; grant direction, which waits for them; and the codec, so a move
-    still refuses a document with a policy, copies included.
+  - Not yet: copies on link holes (a mount's grants); grant direction, which waits for them; a
+    mounted or `load:`ed document's `channels:`, which the loader doesn't read (its `capacity:`
+    and `full:` neither), so its `tee:` does nothing; and the codec, so a move still refuses a
+    document with a policy, copies included.
 
 ### 5.6 Out-of-process sub-apps (SH17)
 

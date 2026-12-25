@@ -7077,17 +7077,6 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
           ctx.warn("ari: channels: '" + d.name + "' tee " + why + " — ignored");
           names.clear();
         }
-        // ARIADNE_SHELL.md 4.12 a sandboxed document copies nothing to the app root.
-        for (auto it = names.begin(); it != names.end();) {
-          if ((*it)[0] == '/' && ctx.sandbox) {
-            ctx.warn("ari: channels: '" + d.name +
-                     "' tee: " + sandbox_root_refusal(ctx.sandbox->principal, *it, "copy into") +
-                     " — left out");
-            it = names.erase(it);
-          } else {
-            ++it;
-          }
-        }
         d.tee = std::move(names);
       }
     }
