@@ -202,10 +202,19 @@ public:
 #endif
 #if LIBCURL_VERSION_NUM >= 0x074D00
     // Certificates of the client's own (make_http_client): they alone, the bundle file and
-    // directory and the system store left out. CURL_BLOB_COPY: curl keeps its own copy.
+    // directory and the system store left out. CURL_BLOB_COPY: curl keeps its own copy. A TLS
+    // backend that can't take them from memory (GnuTLS and others, in some libcurls) refuses the
+    // option: the request fails then, rather than verify against the bundle instead.
     if (!ca_pem_.empty()) {
       curl_blob blob{const_cast<char *>(ca_pem_.data()), ca_pem_.size(), CURL_BLOB_COPY};
-      curl_easy_setopt(h.get(), CURLOPT_CAINFO_BLOB, &blob);
+      if (curl_easy_setopt(h.get(), CURLOPT_CAINFO_BLOB, &blob) != CURLE_OK) {
+        const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+        resp.error = std::string("cvc::net: this libcurl's TLS (") +
+                     (v && v->ssl_version ? v->ssl_version : "unknown") +
+                     ") can't verify against the client's own CA certificates";
+        return resp;
+      }
+      curl_easy_setopt(h.get(), CURLOPT_CAINFO, static_cast<char *>(nullptr));
       curl_easy_setopt(h.get(), CURLOPT_CAPATH, static_cast<char *>(nullptr));
     }
 #endif
