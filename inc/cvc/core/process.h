@@ -6,6 +6,10 @@
 // with its output captured (the DSL's proc-run, docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a). Native
 // only: a WebAssembly build has no other program to start, so there self_path() is empty,
 // spawn_detached() fails and run() starts nothing.
+//
+// Every string here is UTF-8: a program's arguments, its environment and the text of a path. On
+// Windows that is not what std::filesystem::path::string() gives (the ANSI code page), so a path's
+// text is taken with path_utf8 and a path made from text with utf8_path.
 
 #include <cstddef>
 #include <filesystem>
@@ -23,8 +27,13 @@ namespace process {
 // Haiku's app image, or /proc/self/exe (Linux). Empty where the platform can't say.
 std::filesystem::path self_path();
 
+// A path's text as UTF-8, and a path from UTF-8 text (on POSIX, the bytes as they are).
+std::string path_utf8(const std::filesystem::path &path);
+std::filesystem::path utf8_path(std::string_view utf8);
+
 // Start argv[0] with the rest of argv as its arguments, and don't wait for it. argv[0] is a path
-// (not looked up on PATH). True once the program is running.
+// (not looked up on PATH); every argument is UTF-8 (path_utf8 for a path). True once the program
+// is running.
 bool spawn_detached(const std::vector<std::string> &argv);
 
 // ---- Windows command lines -----------------------------------------------------------------
@@ -89,7 +98,9 @@ struct RunRequest {
 // How it went.
 struct RunResult {
   bool started = false;
-  std::string error; // why it did not start ("" once it did)
+  // Why it did not start; or, once it did, why how it ended is not known (POSIX: its exit status
+  // was lost, as when this process ignores SIGCHLD; then code is -1 and signal ""). "" otherwise.
+  std::string error;
   long long pid = 0;
   long long code = -1; // its exit code; -1 when a signal ended it
   // The signal that ended it ("SIGKILL", "SIGSEGV", ... or "signal N"), "" when it exited. On
@@ -104,13 +115,15 @@ struct RunResult {
 
 // Run `req.program` with `req.args` and wait for it, as Python's
 // subprocess.run(capture_output=True) does, with no shell. It gets three pipes and nothing else: on
-// POSIX the descriptors above 2 are closed (close_range, or a loop) and every signal's default and
-// mask are restored; on Windows only its three pipe ends are inherited
-// (PROC_THREAD_ATTRIBUTE_HANDLE_LIST) and it has no window of its own. It runs in a group of its
-// own (POSIX: setsid; Windows: a job object that kills it and its children when closed, and a new
-// process group), so a Ctrl-C at the terminal reaches only this process, and when it ends or is
-// stopped its own children are stopped too. On Linux it dies with this process (PR_SET_PDEATHSIG;
-// macOS has no such thing); on Windows the job closes with this process. A Windows batch file is
+// POSIX the descriptors above 2 are closed (close_range on Linux, closefrom on the BSDs, a loop on
+// macOS and Haiku, which on macOS stops at 65536) and every signal's default and mask are
+// restored; on Windows only its three pipe ends are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+// and it has no window of its own. It runs in a group of its own (POSIX: setsid; Windows: a job
+// object that kills it and its children when closed, and a new process group), so a Ctrl-C at the
+// terminal reaches only this process, and when it ends or is stopped its own children are stopped
+// too. It dies with this process on Linux (PR_SET_PDEATHSIG), FreeBSD (procctl's
+// PROC_PDEATHSIG_CTL) and Windows (the job closes with this process); macOS, OpenBSD, NetBSD and
+// Haiku have no such call, so there it outlives a host that crashes. A Windows batch file is
 // refused (is_windows_batch_file).
 //
 // Its stdin gets `req.input`, then EOF. Its stdout and stderr are read as it runs, so it never
@@ -120,7 +133,9 @@ struct RunResult {
 // job terminated at once). `on_start`, when given, is called once with its pid, as soon as it
 // runs. Thread-safe: each call is its own; it blocks the calling thread until the program and
 // what it started have ended. On Linux the program dies with the thread that called this
-// (PR_SET_PDEATHSIG names a thread), which waits for it anyway.
+// (PR_SET_PDEATHSIG names a thread), which waits for it anyway. On POSIX it reaps its own child:
+// where this process ignores SIGCHLD (or another thread reaps it first), the exit status is lost,
+// and `error` says so.
 RunResult run(const RunRequest &req, const std::function<bool()> &stop = {},
               const std::function<void(long long pid)> &on_start = {});
 

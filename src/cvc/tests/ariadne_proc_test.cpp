@@ -32,6 +32,12 @@
 #include <windows.h>
 // After windows.h, which it needs.
 #include <shellapi.h>
+#else
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -330,6 +336,84 @@ TEST(ProcRun, ItInheritsNoDescriptorButItsThree) {
   ASSERT_TRUE(r.started) << r.error;
   EXPECT_EQ(r.out, "0\n");
 }
+
+// One of ours high up (past 65536 where the limit can be raised that far) is closed too: the child
+// closes to the limit, not to a fixed number (S12).
+TEST(ProcRun, AHighDescriptorIsClosedToo) {
+#if defined(__APPLE__)
+  GTEST_SKIP() << "macOS closes by a loop that stops at 65536 (ARIADNE_STDIO.md 6.5.1)";
+#else
+  rlimit old{};
+  ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &old), 0);
+  rlimit raised = old;
+  const rlim_t want = 65541;
+  if (old.rlim_max != RLIM_INFINITY && old.rlim_max < want)
+    raised.rlim_cur = old.rlim_max;
+  else if (old.rlim_cur < want)
+    raised.rlim_cur = want;
+  if (raised.rlim_cur != old.rlim_cur && setrlimit(RLIMIT_NOFILE, &raised) != 0)
+    raised = old;
+  if (raised.rlim_cur != RLIM_INFINITY && raised.rlim_cur < 1100)
+    GTEST_SKIP() << "the descriptor limit is too low to test above 1024";
+  const int high = static_cast<int>(
+      raised.rlim_cur == RLIM_INFINITY ? want - 1 : std::min<rlim_t>(raised.rlim_cur, want) - 1);
+  std::FILE *f = std::tmpfile();
+  ASSERT_NE(f, nullptr);
+  ASSERT_EQ(dup2(fileno(f), high), high); // not close-on-exec
+  const pr::RunResult r = pr::run(request({"fds"}));
+  ::close(high);
+  std::fclose(f);
+  setrlimit(RLIMIT_NOFILE, &old);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, "0\n") << "fd " << high;
+#endif
+}
+
+// A host that ignores SIGCHLD has its children reaped by the kernel: the exit status is gone, and
+// a run says so instead of reading a clean 0.
+TEST(ProcRun, ALostExitStatusIsNotAnExitOfZero) {
+  struct sigaction ign = {};
+  struct sigaction old = {};
+  ign.sa_handler = SIG_IGN;
+  sigemptyset(&ign.sa_mask);
+  ASSERT_EQ(sigaction(SIGCHLD, &ign, &old), 0);
+  const pr::RunResult r = pr::run(request({"exit", "3"}));
+  sigaction(SIGCHLD, &old, nullptr);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.code, -1);
+  EXPECT_NE(r.error.find("exit status was lost"), std::string::npos) << r.error;
+}
+#endif
+
+#if defined(_WIN32)
+// A program under a folder whose name is not ASCII (nor in the ANSI code page) runs, and gets its
+// own path as argv[0] in UTF-8; spawn_detached starts it too.
+TEST(ProcRun, AProgramUnderANonAsciiFolderRunsWithItsOwnName) {
+  const fs::path dir = fs::temp_directory_path() /
+                       pr::utf8_path("cvc proc \xc3\xa9\xe2\x9c\x93 \xe6\x97\xa5\xe6\x9c\xac");
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir);
+  const fs::path copy = dir / "proc_echo.exe";
+  fs::copy_file(proc_echo(), copy, fs::copy_options::overwrite_existing);
+  pr::RunRequest req = request({"arg0", "print", "caf\xc3\xa9"});
+  req.program = copy;
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, pr::path_utf8(copy) + "\ncaf\xc3\xa9\n");
+  EXPECT_TRUE(pr::spawn_detached({pr::path_utf8(copy), "exit", "0"}));
+  std::this_thread::sleep_for(std::chrono::milliseconds(500)); // it ends; its file can go
+  fs::remove_all(dir, ec);
+}
+
+// Its environment is UTF-8 too: a value outside the ANSI code page arrives as given.
+TEST(ProcRun, ANonAsciiEnvironmentValueArrivesAsGiven) {
+  pr::RunRequest req = request({"env", "PROC_TEST_VAR"});
+  req.env = {{"PROC_TEST_VAR", "caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac"}};
+  const pr::RunResult r = pr::run(req);
+  ASSERT_TRUE(r.started) << r.error;
+  EXPECT_EQ(r.out, "caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac\n");
+}
 #endif
 
 TEST(ProcRun, StopEndsIt) {
@@ -344,13 +428,41 @@ TEST(ProcRun, StopEndsIt) {
 }
 
 TEST(ProcRun, WhatItStartedEndsWithIt) {
-  // The sleeper keeps its stdout; without the group's stop the run would wait the 20 s for it.
+  // The sleeper keeps its stdout and would sleep 20 s: the group's stop (POSIX) or the job's
+  // (Windows) ends it with the program, and it is gone soon after the run returns.
   pr::RunRequest req = request({"spawn-sleeper", "20000", "print", "parent"});
   const pr::RunResult r = pr::run(req);
   ASSERT_TRUE(r.started) << r.error;
   EXPECT_EQ(r.code, 0);
   EXPECT_EQ(r.out, "parent\n");
-  EXPECT_LT(r.ms, 10000);
+  const std::size_t at = r.err.find("sleeper ");
+  ASSERT_NE(at, std::string::npos) << r.err;
+  const long sleeper = std::stol(r.err.substr(at + 8));
+  ASSERT_GT(sleeper, 0);
+  bool gone = false;
+  // Up to 3 s: it is killed at once, then reaped by its new parent.
+  for (int i = 0; i < 150 && !gone; ++i) {
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(sleeper));
+    gone = !h || WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+    if (h)
+      CloseHandle(h);
+#else
+    gone = ::kill(static_cast<pid_t>(sleeper), 0) != 0 && errno == ESRCH;
+#if defined(__linux__)
+    if (!gone) { // killed but not yet reaped by whoever adopted it: a zombie has ended too
+      std::ifstream stat("/proc/" + std::to_string(sleeper) + "/stat");
+      std::string line;
+      std::getline(stat, line);
+      const std::size_t paren = line.rfind(')');
+      gone = paren != std::string::npos && paren + 2 < line.size() && line[paren + 2] == 'Z';
+    }
+#endif
+#endif
+    if (!gone)
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(gone) << "the sleeper " << sleeper << " outlived the run";
 }
 
 TEST(ProcRun, ItsEnvironmentIsOnlyWhatIsGiven) {
@@ -493,6 +605,10 @@ TEST(ProcPattern, ABadWordSaysWhy) {
   EXPECT_NE(word_error("{int}{int}"), "");
   EXPECT_NE(word_error("{path}x"), "");
   EXPECT_NE(word_error("{int}{path}"), "");
+  // Only literal text may come before a {path}: after a placeholder its offset would not be fixed,
+  // and the check of where it leads (check_path_under) would read the wrong text.
+  EXPECT_NE(word_error("--{word}={path}"), "");
+  EXPECT_NE(word_error("{int}x{path}"), "");
   EXPECT_NE(word_error(std::string(2000, 'a')), "");
   EXPECT_NE(word_error("a\tb"), "");
 }
@@ -648,12 +764,29 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
   EXPECT_EQ(pr::check_path_under(root, "."), "");
   EXPECT_NE(pr::check_path_under(root, "../x"), "");
   EXPECT_NE(pr::check_path_under(root, (root / "sub").string()), "");
+  EXPECT_EQ(pr::check_path_under(root, "new/dir/../file"), ""); // not there yet: lexical
+  EXPECT_NE(pr::check_path_under(root, "new/../../x"), "");
 #if !defined(_WIN32)
   std::error_code ec;
   fs::create_directory_symlink(fs::temp_directory_path(), root / "out", ec);
   if (!ec) {
     EXPECT_NE(pr::check_path_under(root, "out/escaped"), "");
   }
+  // A link to something not there yet, outside: the program would write through it.
+  fs::create_symlink(fs::temp_directory_path() / "cvc_proc_test_missing" / "evil", root / "thumb",
+                     ec);
+  if (!ec) {
+    EXPECT_NE(pr::check_path_under(root, "thumb"), "");
+    EXPECT_NE(pr::check_path_under(root, "sub/../thumb"), "");
+  }
+  // Nor inside: where it leads can't be checked until it is there.
+  fs::create_symlink(root / "sub" / "missing", root / "later", ec);
+  if (!ec)
+    EXPECT_NE(pr::check_path_under(root, "later"), "");
+  // A link inside to something inside is fine.
+  fs::create_directory_symlink(root / "sub", root / "alias", ec);
+  if (!ec)
+    EXPECT_EQ(pr::check_path_under(root, "alias/file.txt"), "");
 #endif
   fs::remove_all(root);
 }
