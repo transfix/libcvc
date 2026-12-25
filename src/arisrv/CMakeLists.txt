@@ -697,6 +697,15 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "--relay-arg=${_srv_tests}/rcon_password.txt" --client-only
                      --client-arg=--relay-room --client-arg=ctest
                      "--client-arg=${_srv_tests}/rcon_client.ari")
+    # A world's rate changed while the relay runs (ARIADNE_WORLDS.md section 18.9): an admin's
+    # server.sim-hz 60 builds the holon again at 60 Hz at the next pass, the client staying joined.
+    add_test(NAME arisrv_sim_hz
+             COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                     --scheme grpc ${_id_relay} --relay-arg=--rcon-password-file
+                     "--relay-arg=${_srv_tests}/rcon_password.txt" --client-only
+                     "--expect=clock: 60 Hz \\(was 120; server.sim-hz\\): the world restarted"
+                     --client-arg=--relay-room --client-arg=ctest
+                     "--client-arg=${_srv_tests}/sim_hz_client.ari")
     # Each client's limits (ID4): an admin's server.limits for a client refuses it programs, or
     # lowers their steps, from its next program on (the relay's document caps them at 5000).
     add_test(NAME arisrv_client_limits
@@ -766,7 +775,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      "--client-expect=relay_optional: joined, relay.joins 1, and the relay answered"
                      --timeout 110)
     set_tests_properties(arisrv_guest_password arisrv_guest_password_refuses arisrv_rcon
-                         arisrv_client_limits arisrv_world_regenerate arisrv_rules
+                         arisrv_sim_hz arisrv_client_limits arisrv_world_regenerate arisrv_rules
                          arisrv_relay_required_joined arisrv_relay_required_credential
                          arisrv_relay_optional_joined arisrv_relay_optional_late PROPERTIES
                          ENVIRONMENT "PYTHONIOENCODING=utf-8"
@@ -844,6 +853,7 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     ari_document_tests_cover(tests/identity_kept_restore.ari BY arisrv_identity_kept_restore)
     ari_document_tests_cover(tests/guest_client.ari BY arisrv_guest_password)
     ari_document_tests_cover(tests/rcon_client.ari BY arisrv_rcon)
+    ari_document_tests_cover(tests/sim_hz_client.ari BY arisrv_sim_hz)
     ari_document_tests_cover(tests/client_limits.ari BY arisrv_client_limits)
     ari_document_tests_cover(tests/world_regen_client.ari BY arisrv_world_regenerate)
     ari_document_tests_cover(tests/rules_client.ari BY arisrv_rules)

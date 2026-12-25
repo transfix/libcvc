@@ -1154,7 +1154,7 @@ TEST(UnparseBuiltin, CodeIsTextThatParseReadsBack) {
   // Clew, and a width that breaks the form.
   EXPECT_EQ(std::get<std::string>(
                 ev.evaluate_script("(unparse '(defun f (x) (<- y (+ x 1)) y) \"clew\")").v),
-            "defun f (x)\n  y <- + x 1\n  y");
+            "defun f (x)\n  y <- x + 1\n  y");
   EXPECT_EQ(std::get<std::string>(ev.evaluate_script("(unparse '(f aaa bbb ccc) \"sexp\" 8)").v),
             "(f aaa\n  bbb\n  ccc)");
 }
