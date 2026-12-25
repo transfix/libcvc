@@ -321,8 +321,13 @@
       new ResizeObserver(resize).observe(termEl);
       setStatus('running');
     },
+    // While the document loads (cvc/ariadne/web_loading.h): the step it is on, in the header.
+    ariadneLoading(text) { setStatus(text); },
     // The document is loaded (cvc/ariadne/web_document.h).
-    ariadneRunning() { state.state = 'running'; },
+    ariadneRunning() {
+      state.state = 'running';
+      setStatus('running');
+    },
     // A warning while it runs: the header shows the latest, its full text on hover.
     ariadneWarning(text) {
       warnings.push(text);
