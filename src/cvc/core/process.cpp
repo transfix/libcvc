@@ -11,6 +11,7 @@
 // the program's own path and arguments, its output read and capped, a timeout, and SIGTERM before
 // SIGKILL. Which call each POSIX system takes: docs/roadmap/ARIADNE_STDIO.md 6.5.1.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -346,25 +347,62 @@ bool is_windows_batch_file(const fs::path &path) {
   return ext == "bat" || ext == "cmd";
 }
 
-char32_t best_fit_ascii(std::string_view arg) {
 #if defined(_WIN32)
-  if (arg.empty())
-    return 0;
-  const int n =
-      MultiByteToWideChar(CP_UTF8, 0, arg.data(), static_cast<int>(arg.size()), nullptr, 0);
-  if (n <= 0)
-    return 0;
-  std::wstring w(static_cast<std::size_t>(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, arg.data(), static_cast<int>(arg.size()), w.data(), n);
-  // The code pages a narrow program may read in: this process's, and the system's, which a
-  // program without a UTF-8 manifest has whatever this process has.
-  UINT pages[2] = {GetACP(), 0};
+namespace {
+// The code pages a narrow program may read in: this process's, and the system's, which a program
+// without a UTF-8 manifest has whatever this process has. 0 for none.
+std::array<UINT, 2> narrow_pages() {
+  std::array<UINT, 2> pages = {GetACP(), 0};
   DWORD system = 0;
   if (GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT,
                       LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
                       reinterpret_cast<LPWSTR>(&system), sizeof system / sizeof(wchar_t)) > 0 &&
       system != pages[0])
     pages[1] = system;
+  return pages;
+}
+
+std::wstring wide_from(UINT page, std::string_view s) {
+  const int n = MultiByteToWideChar(page, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  std::wstring w(static_cast<std::size_t>(n > 0 ? n : 0), L'\0');
+  if (n > 0)
+    MultiByteToWideChar(page, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+  return w;
+}
+
+std::string narrow_from(UINT page, std::wstring_view w) {
+  const int n = WideCharToMultiByte(page, 0, w.data(), static_cast<int>(w.size()), nullptr, 0,
+                                    nullptr, nullptr);
+  std::string s(static_cast<std::size_t>(n > 0 ? n : 0), '\0');
+  if (n > 0)
+    WideCharToMultiByte(page, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr,
+                        nullptr);
+  return s;
+}
+} // namespace
+#endif
+
+std::vector<std::string> narrow_readings(std::string_view arg) {
+  std::vector<std::string> out;
+#if defined(_WIN32)
+  const std::wstring w = wide_from(CP_UTF8, arg);
+  for (const UINT page : narrow_pages())
+    if (page != 0 && page != CP_UTF8)
+      out.push_back(narrow_from(CP_UTF8, wide_from(page, narrow_from(page, w))));
+#else
+  (void)arg;
+#endif
+  return out;
+}
+
+char32_t best_fit_ascii(std::string_view arg) {
+#if defined(_WIN32)
+  if (arg.empty())
+    return 0;
+  const std::wstring w = wide_from(CP_UTF8, arg);
+  if (w.empty())
+    return 0;
+  const std::array<UINT, 2> pages = narrow_pages();
   for (std::size_t i = 0; i < w.size();) {
     const bool pair = IS_HIGH_SURROGATE(w[i]) && i + 1 < w.size() && IS_LOW_SURROGATE(w[i + 1]);
     const int units = pair ? 2 : 1;

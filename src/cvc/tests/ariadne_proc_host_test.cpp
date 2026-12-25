@@ -497,6 +497,15 @@ TEST(ProcRunVerb, APathIsCheckedFromEachPlaceInItsText) {
     const std::string why = refusal(h, "(proc-run " + p + " (list \"argv\" \"out_x/y.png\")" + in);
     EXPECT_TRUE(has(why, "PermissionError: ") && has(why, "'out_x/y.png'")) << why;
   }
+  // A cwd written with '/', '.' and doubled or trailing separators: each {path} is checked from
+  // the folder it names, as the program opens it there.
+  for (const char *cwd :
+       {"cvc_proc_host_paths/x", "./cvc_proc_host_paths/x", "cvc_proc_host_paths//x",
+        "cvc_proc_host_paths/x/", "cvc_proc_host_paths/./x"})
+    EXPECT_EQ(refusal(h, "(proc-run " + p + " (list \"argv\" \"out_a.png\") (dict \"cwd\" \"" +
+                             cwd + "\"))"),
+              "\"ok\"")
+        << cwd;
   fs::remove_all(here / "x", ec);
   if (dir_link(here / "x", outside)) // now x leads out
     EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"argv\" \"--out=x/y.png\")" + in),
