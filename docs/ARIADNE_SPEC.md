@@ -11,7 +11,7 @@ contain, and what a reader does with it. It has two halves.
 [ARIADNE.md](ARIADNE.md) is the guide. It explains, shows examples and names the code; it is
 informative. Where it and this file disagree, this file is right and the guide has a defect.
 
-**Status: describes libcvc 4.0.21.** Part 1 covers the document as a whole: its text (§2), its
+**Status: describes libcvc 4.0.23.** Part 1 covers the document as a whole: its text (§2), its
 version gate (§3), loading (§4), starting (§5), frames (§6), programs and state paths (§7), and
 every top-level block (§8). Part 2 covers what the blocks hold: the scene (§9), the widgets (§10)
 and the built-ins a program calls (§11). Where libcvc does not do what this file says, §12 lists
@@ -32,7 +32,7 @@ for, and §10 one for each widget type it has an entry for, and none for any oth
 9. [The scene](#9-the-scene)
 10. [Widgets](#10-widgets)
 11. [Built-ins](#11-built-ins)
-12. [Where libcvc 4.0.21 differs](#12-where-libcvc-4021-differs)
+12. [Where libcvc 4.0.23 differs](#12-where-libcvc-4023-differs)
 13. [Not yet specified](#13-not-yet-specified)
 
 ## 1. Conformance
@@ -61,7 +61,7 @@ Two words name what a reader does with a problem.
 
 - **Warn:** add a diagnostic to the load's warnings (or, at run time, to the frame's warnings and
   the notification feed), and go on. A host decides how strict to be; `ari test` fails a document
-  that warns.
+  that warns, except for an optional `requires:` entry's warning (§8.3, `tests:`).
 - **Refuse:** the load fails. The reader returns an error, applies nothing of the document, and,
   when it is reloading, keeps the document it was running.
 
@@ -374,7 +374,11 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
     which the reader runs for them, checked against the entry's sandbox and its grants as they
     are at the call. Its writes reach the reader's state only under the entry's own subtree, never
     a key the reader keeps there (`tree.*`, `ariadne.*`, `args`, `argv`, and a running world's
-    keys), and only within its memory cap.
+    keys), and only within its memory cap. Two kinds of those keys take a value from it, as they
+    take one from a document in the reader's process: the `open` of one of its document's own
+    windows and the `tab` of one of its own tab sets (`tree.<id>.open`, `tree.<id>.tab`), and,
+    while its world runs, the world's inputs, the keys the world reads and does not write (a
+    vehicle's spawn request, say).
   - The files its scene names are parsed in its process: a `geometry` node's `source: {file}` and
     each asset's; the `source: {file}` of a `volume`, `volren`, `volslice` or `volume_slice` node;
     an `sdf:`'s `mesh` (§9.3); a `material: {texture}`; the model a clip track poses (§9.10); a
@@ -497,8 +501,9 @@ every entry as above.
 resolves against the referring file's directory (or, for a document read from a string, the
 working directory). `file` reads regular files only, up to 16 MiB. `cvc://` searches
 `CVC_ARIADNE_PATH`, then the host's extra directories, the install's, the compiled-in data
-directory, then the working directory. A scheme no handler serves is an error for that
-reference: the import, mount or picture it names is skipped with a warning.
+directory, then the working directory. `cvcpkg://ORG/NAME[@VERSION]/PATH` names the file at PATH
+in a cvcpkg data package; a scene node's files may name one (§9.3). A scheme no handler serves is
+an error for that reference: the import, mount or picture it names is skipped with a warning.
 
 ### 4.5 How deep a document nests
 
@@ -546,7 +551,8 @@ When a host runs a loaded document, it does these steps in order.
    the channel policy (`channels:`) is installed.
 8. The scene is realized, on a host that draws scenes (§9). A host that does not draws nothing of
    it but MAY run its physics world on the scene clock (§9.11); it warns that the scene is ignored
-   when it runs neither.
+   when it runs neither, unless the document's `requires:` lists `gl.scene` as optional, whose
+   warning in step 1 says so already.
 9. The widget tree is handed to the next frame.
 
 Every step after the first sees the document's `args:`, so a seed, a data entry or `init:` may use
@@ -920,10 +926,13 @@ application's principal and its document's absolute URI (never by its id, so ano
 opened under the same id gets none of them), keyed relative to the application's scope. They are
 written back the first time it opens in a run, after its `state:` seeds and before its `init:`,
 over the seeds, and only under the keys its `saved:` names as it opens, whatever the record says;
-the outermost document's own leaves never hold them. A host may cap what it keeps for one
-application, keeping what it kept last past the cap (libcvc: 256 KB of keys and values). A
-`load:` fragment's `saved:` warns and is ignored: its keys are its document's to keep. The
-capability `saved.mounted` (§11.9) holds while a host keeps them. **Guide:** §5.31.
+the outermost document's own leaves never hold them. A host may cap what it keeps of one
+application's `saved:` leaves, keeping what it kept last past the cap. It then warns once, naming
+the application's document, and again only if they pass the cap again after fitting under it
+(libcvc: 256 KiB of keys and values, the keys relative to the application's scope, said in the
+notification feed). A `load:` fragment's `saved:` warns and is ignored: its keys are its
+document's to keep. The capability `saved.mounted` (§11.9) holds while a host keeps them.
+**Guide:** §5.31.
 
 #### `init:`
 
@@ -990,17 +999,74 @@ focus, any other signal to every application. A document with one passes signals
 
 #### `tests:`
 
-**Schema:** `$defs/document/properties/tests`. **When:** load step 10; run only by `ari test`.
+**Schema:** `$defs/document/properties/tests`. **When:** load step 10; run only by `ari test` and
+`arigl test`.
 
-`name: program`. A reader that is not testing ignores them, apart from checking them for the
-channels they use. A test run also checks the functions they call (§11.9), so a test that calls one
-the host lacks fails the run with that load warning. Under `ari test`, after the first frame, each
-test runs as an action, one after another. `(quit [code])` ends the run with a code from 0 to 255,
-and the first code stands; `(assert …)` fails the test. A document fails its test run on a load
-warning or error, on any warning in a frame, on a failed test, on a non-zero quit or a quit before
-every test has ended, or on a timeout (30 s unless the host says otherwise). A `mounts:` entry's
-`tests:` are kept, and `ari test --mounted` runs the document as the one entry of a shell made for
-the run, its tests in its mount's scope; a `load:` fragment's are ignored. **Guide:** §13.
+A map of test name to test. A test is a program; or a map of `run:`, its program, and
+`max_steps:`, a whole number, the step cap it runs under in place of the run's (§7.5; 0 for no
+cap); or a list of input steps (*Scripted input*, below). A `tests:` that is not a map, and an
+entry that is none of these, warns and is ignored. In the map form, a key other than `run:` and
+`max_steps:` warns and is ignored, and a `max_steps:` that is not a whole number warns, and the
+test runs under the run's cap.
+
+A reader that is not testing ignores them, apart from checking them for the channels they use. A
+test run also checks the functions they call (§11.9), so a test that calls one the host lacks
+fails the run with that load warning. In a test run, after the first frame, each test runs as an
+action, in document order, each once the one before has ended. `(quit [code])` ends the run with
+a code from 0 to 255, and the first code stands; `(assert …)` fails the test. A document fails
+its test run on a load warning or error, on any warning in a frame, on a failed test, on a
+non-zero quit or a quit before every test has ended, or on a timeout (30 s unless the host says
+otherwise). The warning an optional `requires:` entry the host lacks gets (§5.1) does not fail
+it: the run reports it as a note. A `mounts:` entry's `tests:` are kept, and
+`ari test --mounted` runs the document as the one entry of a shell made for the run, its tests
+in its mount's scope; a `load:` fragment's are ignored.
+
+**Scripted input.** A test written as a list of steps is input, played as the host plays what its
+user types and clicks, a step a frame, from the frame after the test starts. Each step is a map
+of one key:
+
+| Step | What it does |
+|---|---|
+| `key: NAME`, `key: [NAME, …]` | presses each key, one a frame |
+| `type: TEXT` | types the text in one frame, a character an event; a newline is Return and a tab Tab |
+| `click: TARGET`, `click: {TARGET, button: B}` | presses and releases button B there: `left` (the default), `middle` or `right` |
+| `hover: TARGET` | moves the pointer there, with no button held |
+| `wheel: {at: TARGET, up: N}`, `wheel: {at: TARGET, down: N}` | turns the wheel N notches there, N from 1; one notch down when it gives neither |
+| `wait: N`, `wait: {frames: N}` | lets N frames be drawn, N from 0 |
+| `wait: (EXPR)`, `wait: {until: EXPR}` | until a read-lane expression (§7.5) is truthy |
+| `wait: {text: TEXT}`, `wait: {gone: TEXT}`, `wait: {id: ID}` | until the screen shows TEXT, no longer shows it, or draws the widget whose `id:` is ID |
+| `run: PROGRAM` | runs the program as a test is run, and waits until it ends |
+
+- A key's name is `Tab`, `Return` (or `Enter`), `Escape` (or `Esc`), `Backspace`, `Delete`,
+  `Insert`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Menu`, `F1` to
+  `F12`, `Space` or one character, after any of `Shift+`, `Ctrl+` (or `Control+`) and `Alt+` (or
+  `Meta+`), in any case. A character alone is typed as text, in its own case. `Ctrl+` takes a
+  letter, and `Alt+` a printable ASCII character.
+- A target is a widget's `id:` (the value alone, or `{id: ID}`); `{text: TEXT}`, the first place
+  the screen shows TEXT, row by row from the top; or a cell, `[COLUMN, ROW]` or
+  `{cell: [COLUMN, ROW]}`, counted from 0 at the top left. A map has exactly one of the three. A
+  click on text longer than one byte lands on its second cell.
+- A step with a target waits until the target is drawn. That wait, and a wait other than a frame
+  count, gives up after the step's `timeout:` (seconds, above 0, in its map), 10 by default. The
+  run's timeout still bounds the whole document.
+- Each event goes where the host's own input goes: to the widgets first, then what they do not
+  use to the document's `on_key:` and `on_pointer:`. A step sees the frame drawn last, and what it
+  did shows in the next one. A wait that holds, and a `run:` that has ended, let the next step go
+  in the same frame.
+- Under `ari test --mounted`, waits read the mount's scope and `run:` runs in it. A script has no
+  `max_steps:`: its `run:` steps run under the run's cap.
+- A step that does not happen fails its test: a target or a wait still not met at its timeout, a
+  `run:` that raises or is killed, or a step that sends input on a host that takes none
+  (`arigl test`: `this host takes no scripted input`). The report names the step, by its number
+  from 1 and as written (a `run:` step as `run`), gives why (`not on the screen after 10 s`,
+  `still on the screen after …`, `still false after …`,
+  `no widget with that id on the screen after …`, or the program's exception), and shows the
+  screen as last laid out. A run that times out during a scripted test names its step and shows
+  the screen too.
+- A step that does not parse (an unknown key name or step, a map of two keys, a bad target) warns
+  at load, naming the test and the step's number, and the test is ignored.
+
+**Guide:** §13.
 
 ### 8.4 The user interface
 
@@ -1117,14 +1183,53 @@ fragment's warns and is ignored. **Guide:** §5.31.
 
 A UI theme: colour roles for a dark and a light variant, style metrics, fonts, and optionally a look
 behind the windows, terminal colours and canvas defaults. A document that holds only `meta:` and
-`theme:` (and perhaps `dsl:`, which is no block) is a theme document, a lone `<id>.ari` or a
-directory `<id>/theme.ari` with its media; its id is that stem or that directory's name. It is read
-and never run: its values are literal (one that starts with `(`, or is tagged `!clew`, refuses the
-theme), it has caps on its size, and its media and fonts are paths inside its directory. `base:`
-names an installed theme it builds on, whose values lie under its own, key by key. In any other
-document the block is ignored with a warning. The built-in themes are `cvc://themes/default.ari`,
-`high_contrast.ari`, `slate.ari` and `sand.ari`. **Design:**
-[ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md) section 3 and appendix A.
+`theme:` (and perhaps `dsl:`, which is no block, and `x-` keys) is a theme document, a lone
+`<id>.ari` or a directory `<id>/theme.ari` with its media; its id is that stem or that directory's
+name, 1 to 64 of `a`-`z`, `0`-`9`, `_` and `-`. In any other document the block is ignored with a
+warning (`ari: this document has a <key>: block, so it is no theme document …`). The built-in
+themes are `cvc://themes/default.ari`, `high_contrast.ari`, `slate.ari` and `sand.ari`; no other
+theme may take their ids. A theme is read from a file or a `cvc://` URI only; any other is refused
+before anything is fetched. A theme that is refused reads as `default`.
+
+- **Read, never run.** Its values are literal: one in `theme:` that starts with `(`, or is tagged
+  `!clew`, refuses the theme. `meta:`'s `min_libcvc` and `schema` gate it as they gate a document
+  (§3); its `name` (the id when left out), `description`, `author`, `version` and `icons` (the
+  largest is its thumbnail) describe it. The schema check's problems are warnings (§4.2).
+- **Caps.** Past any of these the theme is refused: 256 KiB; 4096 YAML nodes, an alias counted as
+  the copy it stands for; 64 entries in a variant's `colors:`; a string longer than 1024 bytes, in
+  `theme:` or in `meta:`'s `name`, `description`, `author` or `version`; maps and lists nested
+  more than 6 deep in `theme:`.
+- **Paths.** Its media, fonts, icons and credited files are relative paths inside its directory.
+  One that is empty or absolute, holds a `:` or a `..` part, or is a link out of the directory
+  refuses the theme.
+- **`base:`** names an installed theme by id. The base's values lie under the theme's own, key by
+  key; the theme's `license` and `credits` are its own, never the base's. A base may build on
+  another, to 4 themes under the one read: a fifth, a cycle, or a theme naming itself refuses it.
+  A base that is not installed, or cannot be read, warns, and the theme goes on without it.
+- **`variants:`** gives `dark:`, `light:` or both. Each variant, its bases' merged in, MUST give
+  the roles `background`, `surface`, `text` and `accent`, or the theme is refused.
+- **`default_variant`**, `dark` or `light`: the variant shown when the user asks for neither.
+  Left out, it is the base's, else the first variant the theme gives, dark before light; a
+  variant the theme lacks shows that first one too. Any other value warns and is skipped.
+- **`license`** is the theme's licence, an SPDX id, read as text. **`credits`** is a list of
+  `{file, author, license, source}`, one for each picture, video and font the theme carries;
+  `file` is a path inside the theme. A `credits:` that is not a list, or an entry that is not a
+  map, warns and is skipped.
+- **`native`** (false) says that a host keeps its own look (ImGui's, tvision's) and applies only
+  what the theme changes over it. Only a built-in theme may say `native: true`; any other's warns
+  and is ignored. A theme built on a native theme is native.
+- **`imgui:`** has one key, `colors:`: a map from an `ImGuiCol_` name, without its prefix, to a
+  colour, which wins over the roles' mapping. The names are not checked.
+- **Warnings and errors.** A theme is also refused when it does not parse as YAML, is not a map,
+  has a top-level key besides `meta:`, `theme:`, `dsl:` and `x-` keys, has a `dsl:` other than
+  `sexp` or `clew`, lacks `theme:`, has a `theme:` or `variants:` that is not a map, or has a
+  `base:` that is no theme id. A key it does not know, a colour that is not `#rrggbb` or
+  `#rrggbbaa`, a number or flag that does not read, any other value of the wrong kind, and a
+  second YAML document in the file warn and are skipped. Metrics, font sizes (6 to 72 px) and font
+  weights (100 to 900) out of their range are clamped. Each warning and error starts
+  `ui theme '<id>': `, or the URI before the id is known.
+
+**Design:** [ARIADNE_THEMES.md](roadmap/ARIADNE_THEMES.md) section 3 and appendix A.
 
 #### `front:`
 
@@ -1176,8 +1281,17 @@ These blocks are read in load step 9 and realized in start step 8, by a host tha
 
 The document's main scene: its nodes, lights, cameras, animations, environment, labels, main
 view, shadows, chrome, background, clock, physics, world and wind. A viewport with no `scene:`
-draws it. A mounted document's `scene:` and `scenes:` are its own, realized in its scope; a host
-that draws no mounted scenes runs the document without them and warns. **Guide:** §5.4, §5.18.
+draws it. A mounted document's `scene:` and `scenes:` are its own, realized in its scope. A host
+that draws no mounted scenes:
+
+- runs a `load:` module without them and warns. On a host without `gl.scene`, a module whose
+  `requires:` lists `gl.scene` as optional gets only that entry's warning (§5.1).
+- refuses a `mounts:` entry that has either, naming `gl.scene` (on a host that draws only its own
+  document's scene, naming the mounted scene), unless the entry's `requires:` lists `gl.scene` as
+  optional. Such an entry opens without them, as a `load:` module runs, and its scene window is
+  not shown.
+
+**Guide:** §5.4, §5.18.
 
 #### `scenes:`
 
@@ -1348,11 +1462,187 @@ closes; a `load:` module's is not joined, and the reader warns.
 
 #### `world:`
 
-**Schema:** `$defs/document/properties/world`. **When:** load step 12, by the world runtime.
+**Schema:** `$defs/world_block`, with `$defs/world_archetype`, `world_policy`, `world_energy`,
+`world_controller` and `world_policy_override`. **When:** load step 12 keeps it for the host,
+which reads it at start step 8, before the scene is realized; a relay reads it as it starts.
 
-The world's rules (vehicles, spawns, …), read by the world runtime; a bare `world:` sets none. On
-a host that reads `world:`, a fragment's is kept with its scene and applied to it, as the
-document's is to its own. **Guide:** §9.7.
+The world's rules: the avatars a participant may be, the policy they move and spend under, the
+controllers that walk them, the vehicles the world offers, the people and vehicles it starts with,
+and where everyone starts. A bare `world:` sets none, and any other value that is not a map is an
+error. Each key left out keeps its default, given below in parentheses. Lengths are in m, speeds
+in m/s, masses in kg, forces in N, powers in W, energies in J, and headings in degrees from +x,
+counter-clockwise.
+
+- **Who reads it.** A host that runs the scene's physics world (§9.11) spawns the block's
+  vehicles, people and spawn points into it; a scene with no physics world has none of them.
+  When the block has `avatars:`, the host keeps its rules for a user it walks in the world. A
+  relay that runs the document (`arisrv --doc`) makes the rules its room's: every holon, the
+  relay's and each client's, runs under `avatars:` and `controllers:`, and the relay starts its
+  joiners by `spawns:`. A host that reads no `world:` ignores it silently.
+- **A fragment's** is read with its scene, on a host that reads `world:`: its vehicles, people and
+  spawn points are applied to that scene, as the document's are to its own. Its `avatars:` and
+  `controllers:` set no rules.
+- **Warnings and errors.** A key the block does not know, at any level, warns and is ignored, and
+  so does `avatars: catalog:`, which is not read yet. What cannot run is an error: a value of the
+  wrong kind, a number outside its range, an id repeated or malformed, a name the block does not
+  define (an archetype's controller or vehicle, a start's archetype), or a kernel the host does
+  not run. A host warns (`ari: world: …`) and takes none of the block; a relay does not start.
+  Each flag in the block is a flag (§2.2).
+- **`avatars:`** is a map of:
+  - `archetypes:`, the avatars a participant may be: a map by id (a state name), which replaces
+    the default list, one `person`. Each has `body:` (`mass` 70 kg, `width` 0.5 m, `height`
+    1.7 m, `density` 985 kg/m³, each above 0); `controllers:`, an id or a list, the first the
+    avatar's (`walker@2`); `vehicle:`, a vehicle archetype's id, for an avatar that drives that
+    vehicle for good and has no body or skin; and `skin:`, for a `humanoid@1` person drawn as a
+    character, an SKN file's name or `{file, texture}`. The first archetype that is not a vehicle
+    is every avatar's until its participant picks another.
+  - `policy:`, what every avatar moves and spends under: `max_speed` (4 m/s), the fastest an
+    intent may ask an avatar to move horizontally; `allow_vertical` (false), whether it may ask
+    to move vertically; and `energy:` (below).
+  - `shared_reserve:`, the store every battery refills from: `enabled` (true), `capacity`
+    (600000 J), `regen` (1500 W), what it regains of its own, and `start` (600000 J, at most
+    `capacity`), what it holds when made or turned on. Once a tick each battery asks for its
+    refill; while the store holds that much each gets all it asked, else each the same share of
+    it. Off, each battery refills from nowhere at its own rate.
+  - `start:`, the people the world starts with (below).
+- **`energy:`**, under `avatars: policy:`, is what each avatar's battery holds and spends. Each
+  number is 0 or more.
+  - `enabled` (true). Off, only `force_max` limits a push, and the battery stays full.
+  - `force_max` (840 N), the most the legs push with; `power_max` (1200 W), the most an avatar
+    draws; `reserve_max` (30000 J), a full battery.
+  - `refill_rest` (400 W), `refill_walk` (300 W), `refill_run` (100 W) and `refill_exhausted`
+    (300 W): what refills the battery, by what the avatar is doing. It rests under 0.1 m/s, runs
+    more than 5% past its controller's `walk_speed` (a robot by its last command), and walks
+    between; it is exhausted from when its battery runs out until `recover_fraction` of it has
+    refilled. `power_rest` sets each `refill_*` the same map leaves out.
+  - `transport_cost` (0.2) and `run_cost` (0.4): carrying the body costs c·m·g·|v| W, v its
+    horizontal speed, where c is `transport_cost` up to the controller's `walk_speed`, rises in
+    a straight line to `run_cost` at its `run_speed`, and is `run_cost` beyond. A `run_cost`
+    below `transport_cost` is taken as `transport_cost`.
+  - `empty` (`rest`): `rest` slows an avatar whose battery is empty to what `refill_exhausted`
+    carries; `stop` stops it speeding up until `recover_fraction` (0.25, from 0 to 1) of the
+    battery has refilled. A `humanoid@1` robot stops either way.
+- **`controllers:`** is a map by id, `<kernel>@<version>` (no `.` or space), which adds to the
+  defaults `walker@1` and `walker@2`, or replaces the one of its id. A controller is given whole:
+  what it leaves out is its kernel's default. Its keys are `kernel` (the id's part before `@`),
+  `version` (a whole number from 1: the id's part after `@`, else 1), `params:` and `policy:`;
+  an empty value is its kernel with the defaults. This version runs `walker@1`, `walker@2` and
+  `humanoid@1`.
+  - `params:` is a map of numbers by state name; a name its kernel does not read does nothing. A
+    walker's `walk_speed` (2 m/s) is what the walk keys ask for, its `run_speed` (4 m/s) what
+    they ask with the run key held, each 0 or more, and its `jump_speed` 4 m/s. An intent faster
+    than `walk_speed` is a run.
+  - `walker@2` also swims: `wade_depth` (0.3 m) below `swim_depth` (1.2 m), `wade_slow` (0.6, at
+    most 1), `swim_speed` (1 m/s), `swim_sprint` (1.8 m/s), `swim_force` (300 N), `dive_speed`
+    (0.8 m/s), `climb_height` (0.6 m) and `swim_cost` (0.8), each 0 or more.
+  - `humanoid@1` walks a robot: `max_vx` (1 m/s, above 0 and at most 1), `max_vy` (0.5 m/s, from
+    0 to 0.5), `max_wz` (1 rad/s, from 0 to 1), `k_yaw` (2, above 0), `walk_speed` (within
+    `max_vx`), `run_speed` (its `max_vx`) and `charge` (its battery pays its motors' draw
+    unless 0).
+  - `policy:` is the controller's own, over `avatars: policy:`: any of that map's keys, and any
+    of `energy:`'s with `power_rest`. A key it leaves out, or gives as `~`, is the room's;
+    `policy: ~` and `energy: ~` give back all of theirs. Its avatars move and spend under it, and
+    it is checked as the room's is. Its `max_speed` caps `walk_speed` and `run_speed`.
+- **`avatars: start:`** is a list of people the world runs, each a body like a participant's. An
+  entry's keys:
+  - `archetype`, a person's (the first person when left out; a vehicle's is an error); `count`
+    (1, up to 256), named `name` (`name 1`, `name 2`, … when more than one); `team` (0, a whole
+    number); `color`, `[r, g, b]` each from 0 to 1 (the team's).
+  - `driver`: `nav@1` (the default), a navigator that walks it, or `none`, which stands it where
+    it starts. `policy`: the navigator's, `builtin` (the default) or a `.cvcnav` file's path.
+  - `speed` (1.4 m/s): its pace, above 0 and at most its controller's `max_speed`.
+  - `at` (`[x, y]`) and `heading`: where it starts, else a free point drawn from `seed` (0, a
+    whole number from 0).
+  - `goal` (`[x, y]`): it walks there and stays. `route`, a list of `[x, y]`: it walks along it,
+    and with `loop` (false) back to the first point and round again; a `loop` without a `route`
+    warns. Both are an error; with neither, it wanders from one free point to the next. A point
+    is reached within `reach` (1 m, above 0).
+
+  The same document, ground and seed give the same people, starts and goals everywhere. Writing
+  `people.<name>.goal` (`people.n<id>.goal` for a name that is no state name) as `"x, y"` sends
+  that person there.
+- **`vehicles:`** is a map, or null for none; any other value is an error.
+  - `archetypes:`, the vehicles the world offers, none by default: a map by id (a state name).
+    Each has `plant` (`jolt`; `kinematic`, `dynamic`, `dynamic4w`, or `dynamicboat`, a boat on
+    the world's water; `dynamic:<preset>`, `dynamic4w:<preset>` and `dynamicboat:<preset>` name
+    its preset too); `vehicle` (`humvee`), a preset, `humvee` or `roboracer` (a boat's `launch`,
+    `jonboat` or `tactical`), or a map of `preset` with `mass`, `max_speed`, `max_accel`,
+    `max_decel` and `max_steer` over it (a boat's `mass` and `max_speed`), each above 0
+    (`max_speed` 0 or more); `look`, how it is drawn; `ranges`, `{mass: [lo, hi], max_speed:
+    [lo, hi]}` with 0 < lo ≤ hi, what a spawn may set; `controllers` (`[nav@1, none]`), what may
+    drive it, the first a spawn's default; `drivable` (false), whether a participant within
+    `reach` (3 m) of its chassis may get in and drive it; `controls`, `car` or `boat` (by its
+    plant); and `nav`, a navigator of its own: `goal_radius` and `range` (above 0), `fov`
+    (degrees, above 0 and up to 360), `rays` and `sense_every` (whole numbers from 1 to 4096),
+    each the world's when left out.
+  - A vehicle's controller is `nav@1`, the navigator; `none`, which holds it still; `external`,
+    its intent keys alone; or `pose`, whose pose keys place it while no plant integrates it.
+  - `intents:` and `poses:` are state paths (a leading `/` for one outside the document's root):
+    `<path>.<id or name>.intent.*` steers an entity, and `<path>.<key>.pose.*` and
+    `<path>.poses` place the `pose` ones, beside their own keys; a `poses:` entry naming an
+    archetype spawns one.
+  - `start:` lists the vehicles the world starts with, spawned when its vehicles are made. An
+    entry names its `archetype`, one `archetypes:` defines; `count` (1, up to 256); `name`
+    (`name 1`, `name 2`, … when more than one); `team` (0); `controller` and `plant` (the
+    archetype's); `policy`, its navigator's; and `at` (`[x, y]`, its rear axle) and `heading`
+    (toward its goal), else a free point or a spawn point.
+  - An entry with `fleet:` (a state name, once in the list) is a fleet: up to 4096 vehicles laid
+    out together once the world's grid exists, never by `at` and never on `controller: pose`.
+    Its own keys, which warn on another entry and are ignored there (a `plant:` list there gives
+    its first): `spawn` (`scattered`; `opposed` or `points`), `seed` (0, a whole number from 0),
+    `rally` (a count from 1 to 64, or `{count, assign: latitude}`), `colors` (`hsv` with rally
+    points, else `spawn`), `keys` (`summary`; `all`), `sense` (the world's; `known` or `fog`),
+    `belief` (`shared`; `grouped` or `private`), `metric` (`policy`; `trained` or `vehicle`),
+    `policy` (`trained`) or a map (`{uri, path, sha256}` or `{data}`), `plant` as a list its
+    vehicles cycle over or a map by team, `collide` (false), and `righting` (false): true, or a
+    number of seconds (2 for true), sets a Jolt vehicle that has lain on its side or roof that
+    long back on its wheels.
+- **`spawns:`** is a map of:
+  - `policy` (`random`): how a spawn without a place of its own takes a point, `fixed` (the
+    first that matches), `random`, `round_robin` or `nearest_free` (the first matching point
+    that is free), its draw and its cursor kept per `scope` (`team`; `archetype` or `all`).
+  - `ford_depth` (0.3 m), `keel_clearance` (0.3 m) and `shore_clearance` (0 m), each 0 or more:
+    a land vehicle starts where still water is no deeper than `ford_depth`; a boat where there
+    is its draft and `keel_clearance` of water, and open water for half its hull's length and
+    `shore_clearance` round it.
+  - `near` (true): whether a joiner handed over from this document's world may start where it
+    stood there.
+  - `points`: a list of `{at: [x, y], heading, team, archetype, world}`, `at` required:
+    `heading` (0), `team` (-1, any), `archetype` (any; `avatar`, or an avatar archetype's id,
+    makes it an avatar's only), `world` (every one of the scene's worlds). A point tagged with
+    an archetype serves it where its medium allows; an untagged one serves the avatars, and the
+    vehicles whose medium it is on.
+
+  On a relay, a joiner starts at a point by the policy, facing its heading. A joiner handed over
+  from the same document's world has its host write `participants.<pid>.spawn_near.{x, y,
+  heading, sha256}` in the room before it joins; the relay starts it there when `near` is true
+  and its own world comes from the document of that SHA-256, else at a point.
+- **Its keys**, under the document's root, are the world's, but for the inputs named, which a
+  program writes:
+  - `vehicles`: `status`, `count`, the catalog (`archetypes.*`), `selection.*`, `spawn.status`
+    and `spawn.last`. Inputs: `selected`; `spawn.*` (`name`, `team`, `color`, `color2`,
+    `metadata`, `controller`, `plant`, `policy`, `policy_sha256`, `mass`, `mass_t`,
+    `max_speed`, `max_speed_t`, `at`, `count`) and `spawn.request`; `remove.id` and
+    `remove.request`; `clear.request`; `sense`; `avoid`; `watch`; and `pick.at` with
+    `pick.fleet`, answered in `pick.id` and counted in `pick.rev`.
+  - `vehicles.fleets.<fleet>`: `tick`, `bounds`, `ids` (its vehicles' entity ids in member
+    order, joined by `,`), `count`, `placed`, `arrived`, `teams`, `seed`, `status`, `drives`,
+    `planes`, `plans`, and `rally.count` with `rally.<t>.{x, y, color}`. Inputs:
+    `restart.request`, `reseed.request`, `size` (1 to 256), `policy`, `collide`, `righting`,
+    `righting_after`, `sense`, `belief`, `plant`, `metric`, and `rally.<t>.x` and `.y`.
+    `vehicles.fleets.names` lists the fleets.
+  - `entities`: each entity's state, `ids`, `count`, `summary` and `rev`. Inputs:
+    `<id>.intent.{mode, steer, accel, weight}`, `<id>.force.{x, y, steer}`,
+    `<id>.pose.{x, y, z, heading, pitch, roll, speed, steer, t, ref, matrix}`, and the packed
+    `poses`.
+  - `spawns`: the points of the world that is on (`ids`, `count`, `summary`,
+    `points.<id>.{x, y, heading, team, archetype, world, free, medium}`), `suggestions.*`,
+    `policy`, `scope`, `status` and `rev`. Inputs: `policy`, `scope`, `tool`, `heading`,
+    `tag.team`, `tag.archetype`, `suggest.{count, spacing, request}`, `accept.request`,
+    `clear.request`, and `pick.*`.
+  - `people.<name>.goal`, above.
+
+**Guide:** §5.4, §9.7, §9.8.10.
 
 ## 9. The scene
 
@@ -1380,7 +1670,8 @@ named `main`, and sets the scene's background (§9.7).
 **Each frame**, before the scene is drawn, a reader brings it up to date with the state tree. It
 counts each repeated node again (§9.9), draws again each data node whose dataset changed (§9.3),
 follows each bound `visible:`, `opacity:` and clip offset, advances the scene clock and steps the
-physics world (§9.10, §9.11), and moves each animation's playhead (§9.10).
+physics world (§9.10, §9.11), moves each animation's playhead (§9.10), and chooses each
+level-of-detail ladder's rung (§9.12).
 
 **`scenes:` entries.** Each entry is a scene of its own, read as `scene:` is, with these
 differences:
@@ -1515,6 +1806,28 @@ source. When it names several, a reader takes the first in this order: `asset`, 
 `geometry` node, a volume for the volume types. It resolves as §4.4 says: a relative path against
 the document's directory. A reader MAY then try the working directory when no file is there. A
 source that cannot be resolved or read warns, and the node is left out.
+
+**Files in packages.** A node's `source:` file, an asset's, an `sdf:`'s `mesh` and a `material:`'s
+`texture` (§9.4) MAY be `cvcpkg://ORG/NAME[@VERSION]/PATH`: the file at PATH in the archive of the
+cvcpkg data package ORG/NAME, of that VERSION or else the newest. ORG is required.
+
+- The reader fetches the package as it does a `data:` entry's (§8.3): from the registry (libcvc:
+  `https://cvcpkg.org`, unless the host names another), its size and SHA-256 checked against the
+  registry's. A package is fetched once for every file named in it. One that cannot be had (the
+  network off, no such build, a size or SHA-256 that does not match) stays failed for the run.
+- A PATH that climbs out of the archive (absolute, or above its top once `.` and `..` are taken
+  out) is refused, and so is one the package does not hold. A file refused, or in a package that
+  failed, cannot be read: the node is left out, or drawn without its texture, with a warning.
+- At realize the reader waits for the package (libcvc: up to 120 s). A reader that cannot wait
+  there (libcvc in a browser) reads the file only if its package is in already; otherwise the node
+  is drawn without it, with a warning, and does not read it again. A `lod:` rung made later waits
+  for the packages of its `source:` files and textures without holding up a frame (§9.12).
+- The package comes over the host's network, under the host's policy: the `net` capability
+  (§11.9) must hold and the registry's origin be allowed. A document that cannot do without such a
+  file SHOULD list `net` in `requires:`.
+- A custom type that reads `source: {file}` MAY take one too. Of libcvc's, `volume_slice` and
+  `contour_lab` do, and a `contour_lab` reads the files its format reads beside its file from the
+  same package; `mesh_lab` and `fe_lab` do not.
 
 **Primitives.** A `geometry` node can draw a shape with no file:
 
@@ -2216,7 +2529,7 @@ animation runs on the scene clock, as `clock: {}` would make it.
   into the clip (its nodes' keys, its skins and its morph targets), with the node's `fit:` kept. A
   clip track's `key:`, `keys:` and `state:` warn and are not used. A clip the model does not have,
   or a node with no model file, warns at realize, naming the clips the model has. A node whose mesh
-  is not its file's (a level-of-detail ladder, or a `model:` in its place) is left as it is.
+  is not its file's (a level-of-detail ladder, §9.12, or a `model:` in its place) is left as it is.
 - **One writer a key.** A body moves its node every step, and a bound `visible:` writes its node's
   visibility every frame. A document SHOULD NOT animate the pose of a node with a moving body, or the
   visibility of a node with a bound `visible:`; the result is not specified.
@@ -2353,6 +2666,95 @@ default 0) and `wind.gustiness` (0 for steady; default 0.25). A negative speed o
 `water` sea, the `cloud_sky` deck, the trees of `forest_trees` and `generated_world`, and the
 physics world, where every dynamic body and vehicle feels its drag. Clearing `wind.speed` puts each
 node back on its own wind. **Guide:** §5.4.
+
+### 9.12 Levels of detail
+
+#### `lod:`
+
+**Schema:** `$defs/node_builtin/properties/lod`. **When:** load step 9; realized in start step 8;
+its rung chosen each frame.
+
+A node's `lod:` makes it a level-of-detail ladder: rungs of the same thing, finest first, one of
+them drawn at a time, coarser as the node gets smaller on screen. `lod:` is a flag, which a
+`geometry` node takes, or a map with `rungs:`, which a `group` or `geometry` node takes. On another
+built-in type, or as a flag on a `group`, it does nothing. A custom type's `lod:` is one of its
+props (§9.6), which its realizer reads as its own.
+
+**A mesh's ladder.** `lod: true` on a `geometry` node draws its mesh as a ladder.
+
+- Rung 0 is the mesh itself, drawn at once. The coarser rungs are simplified from it, each with
+  its geometric error in the mesh's units, and join the ladder when they are made. libcvc makes at
+  most 4, each with about 0.35 of the triangles of the one before and none of fewer than 64, off
+  the frame where it has threads. A reader MAY keep a mesh too large to simplify as one rung
+  (libcvc: past 2,000,000 triangles, or 60,000 without threads).
+- Each rung is drawn as the node's own mesh would be: its material, its texture through the UVs
+  the ladder keeps, its `uv:`, its `shader:`, its `opacity:` and `opaque:`, and its
+  `casts_shadow:`. The node's `clip:` clips every rung, and its transform, `visible:` and `tags:`
+  are the ladder's.
+- Only a mesh from a file, a URI or an asset (§9.3) can be a ladder. `lod: true` on a node with a
+  primitive or a heightfield, a live texture (§9.4), a `body:`, a `model:` or `children:`, or a
+  mesh of fewer than 64 triangles (a quad counts as two), warns, and the node is drawn whole. On a
+  data node (§9.3) it does nothing.
+- `lod: false` draws the node whole. A scalar that is not a flag (§2.2) is `false`. A `geometry`
+  node's `lod:` that is neither a flag nor a ladder of subtrees (below) warns and is ignored.
+- Without `lod:`, a reader MAY draw a mesh as a ladder of its own accord. libcvc's `arigl` does
+  not; a relay room's view does so for each mesh of 4096 triangles or more that can be one.
+
+**A ladder of subtrees.** `lod: {rungs, bounds}` makes the node a ladder whose rungs are lists of
+nodes: a quadtree of tiles, say, where a tile's finer rung is its four quarters, each of which may
+be a ladder too.
+
+- `rungs:` is a list of two or more `{error_m, nodes}`, finest first. Another `rungs:` warns, and
+  the node is no ladder.
+- `error_m` (default 0) is the rung's error, in the node's units. An `error_m` below the rung
+  before's, or below 0 for the first, warns and is taken as that rung's (0 for the first).
+- `nodes:` are the rung's nodes, read as children are (§9.1): each is a level toward the nesting
+  limit (§4.5), and its state subtree is at `<node>.children.<id>`. A rung with no `nodes:` draws
+  nothing. A `body:` or `world:` on a rung's node, or anywhere below it, warns and is dropped, as on
+  a repeated node (§9.9).
+- `bounds:`, `[min_x, min_y, min_z, max_x, max_y, max_z]` in the node's own frame, is the box the
+  distance is measured to; without it, the box round what the ladder draws now. A `bounds:` that is
+  not a list of six is not used.
+- The ladder draws its rungs, not a source of its own: a file, an asset, a primitive or a
+  heightfield on it warns and is not drawn, and a `body:` on it warns and it has none. Its
+  `children:` are in no rung and are always drawn. Its transform, `visible:`, `tags:` and `clip:`
+  hold for every rung.
+- The coarsest rung with nodes is made at realize, and drawn until a view chooses another. A finer
+  rung's nodes are made the first time it is chosen, as a `repeat:` copy made later is (§9.9), and
+  read their files then. A rung that is no longer drawn has its nodes put away, not removed: they
+  keep their state and come back as they were.
+- A ladder that cannot be seen (hidden by its own or an ancestor's `visible:`, or in a rung that is
+  put away) is not chosen for: it keeps its rung, and makes and fetches nothing.
+- A finer rung whose nodes read files in `cvcpkg://` packages (§9.3) is made only once those
+  packages are in: its nodes' `source:` files and textures, their children's, and those of the
+  coarsest rung of a ladder among them. Until then the ladder keeps the rung it draws, and no frame
+  waits for a fetch. A rung whose package failed warns once and is passed over: the next coarser
+  rung is taken as if it were the one chosen. The rung made at realize reads its files as any node
+  does.
+
+**Choosing a rung.** A reader that chooses rungs does so each frame for each ladder, from the
+camera of the view that draws its scene: the main view, or a `scenes:` entry's or a mount's
+viewport.
+
+- **The distance** d is from the eye: for a mesh's ladder, to the sphere round the node's bounding
+  box in the world; for a ladder of subtrees, to its box in its own frame, times its world scale.
+  d is at least 0.1.
+- **The error on screen** of a rung is e·s·h / (2·d·tan(fov/2)) pixels, where e is the rung's
+  error, s the node's world scale (the longest of its world transform's three axes), h the view's
+  height in pixels and fov its vertical field of view. In a parallel projection it is e·s times the
+  view's pixels per unit, at any distance.
+- **The rung drawn** is the coarsest whose error on screen is at most the budget P, or rung 0 when
+  none is. A ladder already drawing a rung goes coarser only to the coarsest rung within
+  P / (1 + H), and finer only when the rung it draws is past P, so it does not flicker at a
+  boundary. libcvc's P is 2 pixels and H 0.15; in a browser, 3.5 pixels and 0.20.
+- **The keys.** `<node>.lod.rung` holds the rung a ladder draws (0 the finest) and
+  `<node>.lod.rungs` how many rungs it has (for a mesh's ladder, 1 until the coarser rungs are
+  made). The reader writes them when they change.
+
+A reader that does not choose rungs draws a mesh's ladder at rung 0, the whole mesh, and a ladder
+of subtrees at its coarsest rung with nodes, and writes no keys. libcvc's `arigl` chooses, in a
+window, in a terminal and in a browser; with `CVC_ARIGL_LOD=0` it does not, and draws `lod: true`
+meshes whole without a warning. **Guide:** §5.4.
 
 ## 10. Widgets
 
@@ -2925,6 +3327,10 @@ one. A run is a string, or `{text, style, href, on_click, tooltip}`.
   ellipsis. `size:` N is the widest in px it wraps at. These four keys apply only with `runs:`.
 - At most 4096 runs and 256 KiB of text are drawn. A run that is neither a string nor a map warns
   and is skipped, and so does a `runs:` of another shape.
+- A backend MAY draw a box for a character its font has no glyph for (libcvc's ImGui backend
+  does). When it does, the reader warns once a document, of the first such character: the warning
+  names the text by its label and the character as `U+` and at least four hexadecimal digits
+  (`U+1F600`). A mounted document warns on its own.
 - Without rich text, the backend shows the runs' text on one line, and its links do nothing.
 
 **Guide:** §5.3, §5.11, §5.20, §5.26.
@@ -3782,7 +4188,7 @@ FTXUI.
 - rich text's styles and links (the runs' text shows on one line);
 - the full-screen view of a picture, and a player (the media widget says `unsupported`);
 - a scene: a viewport and the other scene widgets are placeholders on a host that draws no scene,
-  which warns that it ignores the scene (§5.1).
+  which warns that it ignores the scene unless the document lists `gl.scene` as optional (§5.1).
 
 A backend without pixels places and sizes in its own units. libcvc's terminal backends convert a
 document's px by a nominal cell of 8 by 16 px, and convert reported geometry back, so geometry
@@ -3813,8 +4219,8 @@ column.
 
 | `type-of` | Value |
 |---|---|
-| `"nil"` | nil: the literals `nil`, `false` and `#f` |
-| `"bool"` | true (`true`, `#t`, the symbol `t`), or false, which only a built-in returns, as `(not true)` does |
+| `"nil"` | nil, the literal `nil`: no value, neither true nor false |
+| `"bool"` | true (`true`, `#t`, the symbol `t`) or false (`false`, `#f`) |
 | `"int"` | a signed 64-bit integer |
 | `"float"` | a double |
 | `"string"` | UTF-8 text |
@@ -3827,7 +4233,8 @@ column.
 | `"generator"` | a lazy sequence (§11.3, *Generators*) |
 | `"data_object"` | a value a host made: a volume, a mesh, a stream |
 
-- Nil and false are falsy. Every other value is truthy, `0`, `""` and `()` included.
+- Nil and false are falsy. Every other value is truthy, `0`, `""` and `()` included. Nil is not
+  false: `(= #f nil)` and `(is-null #f)` are false.
 - The symbols `nil` and `t` always evaluate to nil and true. A program cannot rebind them.
 - A list or a dict is held by reference. `append`, `set-nth`, `del-nth`, `set-attr` and
   `del-attr` change it in place, and every holder sees the change. Every other built-in leaves
@@ -3874,6 +4281,23 @@ program can catch with `try`.
   document). A sandboxed program has the core built-ins, the standard library, the state verbs,
   the sandbox-safe verbs (§11.7) and the verbs its shell entry grants by name in `verbs:`. Any
   other host verb raises `PermissionError`, and `has?` answers false for it.
+- A sandboxed document reads a file only in one of **the sandbox's formats**, known by the
+  extension of the file's name, in any case: an Ariadne document (`.ari`, `.aria`), a PNG or JPEG
+  picture (`.png`, `.jpg`, `.jpeg`), a model that names no other file (`.glb`, `.off`, `.ply`,
+  `.stl`), a volume (`.rawiv`, `.mrc`), contours (`.contour`, `.ser`, `.cvcc`), VolumeGridRover
+  point classes (`.vgr`), JSON (`.json`), a molecule (`.pdb`, `.cif`, `.mmcif`) or an MP4 video
+  (`.mp4`). A file in a `cvcpkg://` package (§9.3) is not checked, since the registry's SHA-256
+  checks the package, and a built-in mesh (a name ending in `.bunny`) reads no file.
+  - A file of another format, or whose name has no extension, is refused, naming why: one a
+    scene or a `data:` entry names refuses the mount (§4.4), and one a verb names is a
+    `PermissionError` (§11.7, *Data*).
+  - A dataset's `as:`, when given, is one its format is read as: `bytes` for a picture, a molecule
+    or a video, `mesh` for a model, `volume`, `contours` or `point_classes` for those formats, and
+    `json` or `heightfield` for JSON. Another is refused.
+  - A dataset that arrives as an archive is refused, unless it is a `cvcpkg://` package, and each
+    file it arrives as is checked by its name.
+  - A picture or a video a widget shows is checked by its bytes as well: anything but a PNG or
+    JPEG picture or an MP4 video, by its signature, is refused. Its name may have no extension.
 
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
@@ -4422,7 +4846,7 @@ absent.
 | `(state-child-names p)` | the names of `p`'s own children, in name order; `()` when `p` is absent |
 | `(state-info p)` | the node's record, a dict (below); nil when it is absent |
 | `(state-root-path)` | the program's scope, as a path from the application's root; `""` for none |
-| `(state-json p)` | the subtree's values as JSON text, keyed by paths relative to `p` (`""` for `p`'s own); nil when absent |
+| `(state-json p)` | the subtree's values as JSON text, keyed by paths relative to `p` (`""` for `p`'s own), then the typed values' paths by type name in `".types"`; nil when absent |
 | `(state-data-get p)` | a copy of what the node's data channel holds; nil when nothing |
 
 - A full name from `state-children` starts with the scope. A program makes it relative by
@@ -4442,6 +4866,15 @@ absent.
   `link_writable` (the last hop's own: `""`, `"transparent"` or `"opaque"`), `expires` (seconds
   since 1970 UTC, or nil) and `expired`. The value, type and children are those of the node a
   read lands on, a hole's target.
+- `state-json` writes one JSON object: an entry for each node of the subtree that holds a value,
+  and for each node below `p` that holds neither a value nor children, in pre-order with children
+  in name order, each value as a string. When values in the subtree have a type other than text
+  (`state-info`'s `type` neither `""` nor `"std::string"`, such as an `int` or a `bool` that
+  `state-put` wrote), a last entry, `".types"`, lists their paths by type name, the type names in
+  name order and every value `""`: `".types": {"bool": {"on": ""}, "int": {"n": "", "a.b": ""}}`.
+  With no such value there is no `".types"` entry. `(json-parse (state-json p))` is so a dict of
+  path to string whose last key, when there are typed values, is `".types"`: a dict of type name
+  to a dict of path to `""`.
 
 #### Writing
 
@@ -4451,7 +4884,7 @@ absent.
 | `(state-delete p)` | removes the node and its subtree; nil |
 | `(state-data-set p x)` | stores `x` on the node's data channel; nil |
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
-| `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
+| `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`, a typed one with its type; nil |
 | `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
 | `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- @p x)` calls it |
 
@@ -4472,7 +4905,11 @@ absent.
   that is empty, holds a `.` or starts or ends with a space, a list or dict that contains itself,
   nesting deeper than 512, and an empty path are `ValueError`s.
 - `state-from-json` checks the whole document first; a malformed one changes nothing and is an
-  error naming the line.
+  error naming the line. Of a document as `state-json` writes it, each entry's value that is not
+  empty is set at the path its key names under `p`, a number as written and `true`, `false` and
+  `null` as those words. An entry that `".types"` lists is set with that type, so `state-ref`
+  reads it back as the type it had; `".types"` itself sets nothing. A document without it sets
+  every value as text.
 - `state-put` keeps the node's type when `x` fits it: an int in an integer or float type, a
   float in a float type, a bool in `bool`, a one-character string in `char`, and nil, as false,
   in `bool`. Otherwise the node takes `x`'s own type: an int is `int` (`int64` beyond an `int`),
@@ -4825,9 +5262,9 @@ has stopped a call is a `RuntimeError`.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status. For a sandboxed caller, a URI it may not read or a format off the sandbox's list is a `PermissionError` |
-| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default; a sandboxed caller's request is its own dataset, never a local caller's, and the files its generator makes are not checked against the sandbox's formats |
-| `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
+| `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status. For a sandboxed caller, a URI it may not read or a format not among the sandbox's formats (§11.1) is a `PermissionError` |
+| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default; a sandboxed caller's request is its own dataset, never a local caller's, and the files its generator makes are not checked against the sandbox's formats (§11.1) |
+| `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format not among the sandbox's formats (§11.1), for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
 | `data-new` | name | the dataset's path: a new, empty dataset held in memory, `ready` at once with `rev` 1, which nothing reloads |
@@ -5052,7 +5489,7 @@ handle (*Relay links*). The room's state is under `conf.rooms.<room>`. Failures 
 |---|---|---|
 | `room-join` | endpoint room [`{name}`] | `{ok room pid token endpoint}` |
 | `room-leave` | handle | `{ok: true}`; `{ok: false}` for a handle not held |
-| `room-roster` | room [kind [limit]] | a list of `{pid name bridged video_off video rtt_ms in_kbps out_kbps ping down up}`; a bridged user adds `via uid detail` |
+| `room-roster` | room [kind [limit]] | a list of `{pid name bridged video_off talking video rtt_ms in_kbps out_kbps ping down up}`; a bridged user has no `talking`, and adds `via uid detail` |
 | `room-bridged-count`, `room-bridged-rev` | room | an int |
 | `room-set-intent` | handle mx my mz [yaw [jump]] | `{ok}` |
 | `room-drive` | handle entity (0 gets out) | `{ok seq}` |
@@ -5072,6 +5509,9 @@ handle (*Relay links*). The room's state is under `conf.rooms.<room>`. Failures 
 
 - A `room` argument is a handle or a room id. `room-roster`'s `kind` is `participants` (the
   default), `bridged` or `all`.
+- In `room-roster`'s entries, `bridged` and `video_off` are `"1"` or `"0"`. A participant's
+  `talking` is `"1"` while its own client says it talks (the room's
+  `participants.<pid>.voice.talking`, which a document cannot read itself), else `"0"`.
 - `chat-post`'s text is UTF-8 and at most 2000 bytes; without a relay it fails.
 
 **Guide:** §5.16.
@@ -5191,7 +5631,7 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `relay-open` | url [`{call call_keys call_issuer token room name calls subscribe}`] | the link's handle, at once; the link dials in the background |
+| `relay-open` | url [`{call call_keys call_issuer token room name calls subscribe world}`] | the link's handle, at once; the link dials in the background |
 | `relay-close` | handle | `#t` when it named a link of the calling scope not closed yet, which it closes; else `#f` |
 | `relay-device-key` | url | this device's Ed25519 public key for `url`, in base64url; nothing is dialed |
 | `device-sign-challenge` | url challenge | `{key signature}`, both in base64url |
@@ -5234,7 +5674,27 @@ one link: `"rl1"`, `"rl2"`, …, never reused. These verbs raise their failures.
   is the app's root, is a `ValueError`, as is either one while another of the scope's links
   serves it. Closed, the link serves the scope no longer: its calls go through its `relay:`
   block again, or through none. The namespaces it linked stay, with what they last held.
-- **A link is its opener's.** Only programs of the scope that opened it can use its handle: here,
+- **A world link** (`world`; libcvc 4.0.23). A room's link opened with `world` `#t` carries the
+  user who walks the document's world alone into its room, where the relay's world holds them,
+  and the user leaves the document's world meanwhile. Only a host that walks such a user hands one
+  over: in libcvc, `arigl` running a document (not in its conference mode) whose world has a user
+  walking alone.
+  - Its leaves at `relays.<H>` are the host's. arigl's are `connecting` until the relay has placed
+    the user, then `joined`; `ended`, with why, when the relay does not answer within 8 s or is
+    lost for more than 20 s (it is dialed again meanwhile); and `closed` once closed.
+  - When the room's world comes from the same document (the same file, by its SHA-256), the
+    relay starts the user where they stood, unless that document's `world:` has
+    `spawns: { near: false }`; otherwise at one of the relay's spawns. While the user is in such
+    a room, the document's own world is paused (its clock's `paused_key` holds 1, §9.10), and it
+    is set back as it was when the user is back.
+  - `relay-close`, the document loading again, or the link ending hands the user back to the
+    document's world: where the relay last had them when the room runs the same document, else
+    at one of the document's spawns.
+  - A `world` that is neither a boolean nor nil is a `TypeError`. `world` `#t` with `call`, with
+    `calls` `#t` or with `subscribe` is a `ValueError`. On a host that walks no user to hand
+    over, or while another world link of the host's is open (not yet closed), it is a
+    `RuntimeError`; so is the host's own refusal (arigl's: no user walks the world alone, the
+    room is `local`, or the user is in a relay's room already).
   in the room and chat verbs, and in a media verb's `link` (*Media and GL streams*). Every link
   closes as the document loads again, and a mounted application's links close as it closes.
 - **The room and chat verbs** (*Rooms and chat*) take a link's handle as a room: the link's room,
@@ -5395,8 +5855,11 @@ new value, and no input changes. None of the verbs reads or writes a file. `mol.
 
 The job verbs have the three forms of *Geometry and volume jobs*, and its rules for inputs, params
 and failures. `params.defaults` and `params.check` know each job verb's params by the verb's
-name; this family binds them, and `job.cancel`, too. A flag param is a bool, 1 or 0, or the text
-`"true"` or `"false"`; nil, which the literal `false` is, is a `ValueError`.
+name; this family binds them, and `job.cancel`, too. A flag param is a bool (`true` or `#t`,
+`false` or `#f`), the int 1 or 0, or text that reads as one, in any case and with any spaces
+around it trimmed: `"1"`, `"true"`, `"yes"`, `"on"` or `"#t"`; `"0"`, `"false"`, `"no"`,
+`"off"` or `"#f"`. Nil, a float, any other int and any other text are a `ValueError`.
+`params.defaults` gives a flag as a bool.
 
 | Verb | Inputs | Result |
 |---|---|---|
@@ -5679,20 +6142,26 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
 A name is tried as a grant token, then as a capability token, then as a function, then as a
 widget type.
 
-At load (§5.1), a required entry the host lacks refuses, and an optional one warns. The reader also
-scans the document's programs for the functions they call (its `tests:` only in a test run, §8.3),
-and warns once for each name the host lacks that `requires:` does not list. The scan skips special
-forms, quoted data, names the program binds itself and the scope's `functions:`. It cannot see a
-name built at run time or passed to `apply`, so it only warns; `requires:` is the authoritative
-list. A call behind a `(has? …)` guard is still scanned, so a document lists that name as
-`optional: true`.
+At load (§5.1), a required entry the host lacks refuses, and an optional one warns; a test run
+reports that warning as a note and does not fail on it (§8.3). The reader also scans the document's
+programs for the functions they call (its `tests:` only in a test run, §8.3), and warns once for
+each name the host lacks that `requires:` does not list. The scan skips special forms, quoted data,
+names the program binds itself and the scope's `functions:`. It cannot see a name built at run time
+or passed to `apply`, so it only warns; `requires:` is the authoritative list. A call behind a
+`(has? …)` guard is still scanned, so a document lists that name as `optional: true`.
 
 **Guide:** §5.7.
 
-## 12. Where libcvc 4.0.21 differs
+## 12. Where libcvc 4.0.23 differs
 
-None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
-libcvc to be fixed in the code, until it is fixed.
+Each is a defect in libcvc, to be fixed in the code; a difference found later is listed here too,
+until it is fixed.
+
+- **Flags in `world:`** (§8.6). libcvc reads a flag in the block, other than `spawns: near:`, only
+  as `true`, `yes`, `on` or `1`, or `false`, `no`, `off` or `0`, in lower case: another spelling
+  §2.2 allows (`True`, `Y`, `n`) is an error, and the block is not taken.
+- **`vehicles: ~`** (§8.6). libcvc refuses a null `vehicles:` as a value of the wrong kind, and the
+  block is not taken.
 
 ## 13. Not yet specified
 
