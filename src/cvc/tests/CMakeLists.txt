@@ -90,6 +90,8 @@ add_executable(call_token_test call_token_test.cpp)
 add_executable(call_rooms_test call_rooms_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
+# A document's TCP and TLS sockets, the net-* verbs (ARIADNE_NET_ENGINE.md N5).
+add_executable(ariadne_net_socket_test ariadne_net_socket_test.cpp)
 # Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
 add_executable(ariadne_main_window_test ariadne_main_window_test.cpp)
 # The shell's settings kept across runs: the format, the owner-only file, a restart (ARIADNE_SHELL.md
@@ -634,6 +636,7 @@ set(TEST_TARGETS
   call_token_test
   call_rooms_test
   ariadne_net_principal_test
+  ariadne_net_socket_test
   ariadne_main_window_test
   ariadne_saved_settings_test
   ariadne_main_view_test
@@ -1399,6 +1402,13 @@ target_link_libraries(net_policy_test
     GTest::gtest
     GTest::gtest_main
 )
+# https://* against loopback https servers (local_https_server.h, OpenSSL's); without libssl those
+# cases are left out.
+find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  target_link_libraries(net_policy_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(net_policy_test PRIVATE CVC_NET_POLICY_HAVE_TLS=1)
+endif()
 
 if(TARGET ariadne_sandbox_process_test)
   # Its own main (gtest_main left out): run with --sh17-helper it is the tests' stand-in shell.
@@ -1510,6 +1520,16 @@ target_link_libraries(ariadne_net_principal_test
     GTest::gtest
     GTest::gtest_main
 )
+
+target_link_libraries(ariadne_net_socket_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+# Its TLS hub serves arisrv's test certificate (src/arisrv/tests/tls).
+target_compile_definitions(ariadne_net_socket_test PRIVATE
+  "CVC_NET_TEST_TLS_DIR=\"${CMAKE_SOURCE_DIR}/src/arisrv/tests/tls\"")
 
 target_link_libraries(ariadne_main_window_test
   PRIVATE
@@ -3944,6 +3964,7 @@ cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(call_token_test)
 cvc_discover_tests(call_rooms_test)
 cvc_discover_tests(ariadne_net_principal_test)
+cvc_discover_tests(ariadne_net_socket_test)
 cvc_discover_tests(ariadne_main_window_test)
 cvc_discover_tests(ariadne_saved_settings_test)
 cvc_discover_tests(ariadne_main_view_test)

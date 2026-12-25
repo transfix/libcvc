@@ -1127,7 +1127,9 @@ machine; times are recorded by `canvas_bench` and in the PRs, not asserted.
 - **Caps.** At most 16384 instances a batch. Each instance is 4 vertices against the canvas's
   262144 (4.4). The picture cap (64) counts distinct pictures, not image shapes as CV1 does, so any
   number of shapes may use 64 sheets.
-- Collisions, physics, sound and key mapping stay the document's. The canvas draws and hit tests.
+- Collisions, physics, sound and key mapping stay the document's, or a kernel the document names
+  (`arena:`, [ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md)), with key mapping through the
+  controller API. The canvas draws and hit tests.
 
 ### 13.6 A game's clock and keys (Q19)
 
@@ -1323,13 +1325,14 @@ their expected lines are unchanged. The golden `charts.ari` shows both widgets b
 - `cvcgl_ari_golden` draws documents from elsewhere in the tree (`kSharedDocuments`), so the
   conformance document has one source for every backend.
 
-**CV10, a game** (needs CV1b, CV4 and CV5). An original example,
-`examples/ariadne/documents/canvas_sparks.ari`: a ship steered by the keys collects sparks and
-dodges debris, all of it drawn from one sheet as a `sprites` batch, using the clock and keys of
-13.6, over the whole window by `main_window: show: canvas`. It is measured at 60 frames a second in
-ImGui and the browser, in process and as a sandboxed copy within the gate's 2000 writes a frame,
-with the frame times and the reference machines in the PR. What the measurements show decides
-whether a faster path for `on_tick:` (Q17 (c)'s buffers, or vector verbs) is designed next.
+**CV10, a game** (needs CV1b, CV4, CV5 and CV6). Replaced 2026-12-25 by
+[ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md): Tierwall, an original co-operative
+brick-breaker for one to four players, one lane each, with input through the controller API and
+multiplayer on the one-world model; it replaces `canvas_sparks.ari`. CV10's bar stays: measured at
+60 frames a second in ImGui and the browser, in process and as a sandboxed copy within the gate's
+2000 writes a frame, with the frame times and the reference machines in the PR. What the
+measurements show decides whether a faster path for `on_tick:` (Q17 (c)'s buffers, or vector
+verbs) is designed next.
 
 ---
 

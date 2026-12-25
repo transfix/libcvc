@@ -5878,11 +5878,13 @@ public:
   std::string last_method;
   std::string last_body;
   std::vector<std::string> last_headers;
+  std::size_t last_max_bytes = 0;
   cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
     last_url = req.url;
     last_method = req.method;
     last_body = req.body;
     last_headers = req.headers;
+    last_max_bytes = req.max_bytes;
     ++calls;
     return resp_;
   }
@@ -6255,6 +6257,49 @@ TEST(AriadneNetIntrinsics, HttpGetTransparentReturnsDictNoMsgRecv) {
   EXPECT_EQ(cvc::state::instance(app)("r.status").value(), "200");
   EXPECT_EQ(node_data_string(app, "r.body"), "hi"); // the dict flowed into `set r` transparently
   EXPECT_EQ(fake->calls.load(), 1);                 // one transparent fetch, one transfer
+}
+
+// (http-get URL (dict "max_bytes" N)): the request's body cap, never above the host's own; a cap
+// that is not a positive integer is an error at the call (#1993; the transport's refusal is
+// net_http_client_test's).
+TEST(AriadneNetIntrinsics, MaxBytesCapsTheReplyItAsksFor) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  cvc::app app;
+  auto *fake = new CannedHttpClient(http_ok(200, "hi", {"Content-Type: text/plain"}));
+  cvc::net::set_http_client(app, std::unique_ptr<cvc::net::HttpClient>(fake));
+  register_net_intrinsics(app);
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  int runs = 0;
+  const auto run = [&](const std::string &opts) {
+    const std::string done = "r.done" + std::to_string(++runs);
+    rt.set_root(group({button("Go", "(begin"
+                                    "  (state-set \"r.err\" \"\")"
+                                    "  (try (http-get \"http://ex/x\" " +
+                                        opts +
+                                        ")"
+                                        "       (catch (e) (state-set \"r.err\" (get-attr e "
+                                        "\"message\"))))"
+                                        "  (state-set \"" +
+                                        done + "\" \"1\"))")}));
+    mb.button_click = true;
+    rt.render();
+    rt.drain();
+    mb.button_click = false;
+    EXPECT_TRUE(pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); }));
+    return cvc::state::instance(app)("r.err").value();
+  };
+  EXPECT_EQ(run("(dict \"max_bytes\" 16384)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 16384u);
+  EXPECT_EQ(run("(dict \"max_bytes\" 999999999999)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 64u * 1024u * 1024u) << "never above the host's cap";
+  EXPECT_EQ(run("(dict)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 64u * 1024u * 1024u) << "without it, the host's";
+  EXPECT_NE(run("(dict \"max_bytes\" 0)").find("'max_bytes' option must be 1 or more"),
+            std::string::npos);
+  EXPECT_NE(run("(dict \"max_bytes\" \"16k\")").find("must be an integer"), std::string::npos);
 }
 
 // The ws-* verbs (docs/ARIADNE.md §10.5) against a localhost echo server: connect through a

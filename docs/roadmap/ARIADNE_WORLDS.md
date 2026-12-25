@@ -959,6 +959,10 @@ A car and an avatar never meet: the car's pose reaches clients beside the avatar
 stream (WD3), and nothing collides them. Q9's proposal (`WorldVehicles` as the entity registry,
 `sim_world` as `nav@1`'s batch kernel) stands; what changes is where it runs.
 
+**In 2D.** A canvas game's world runs in the holon too, as a kernel the holon steps instead of a
+`SceneWorld`: [ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md) section 6 (`holon::attach_arena`,
+designed 2026-12-25).
+
 ### 18.1 The clock: 120 Hz everywhere
 
 - **One quantum, 1/120 s,** for every host and trainer: holons, scene worlds with or without
