@@ -725,7 +725,9 @@ public:
   /// since the snapshot is delivered as a watch event. A call it was waiting for can't resume: the
   /// call raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
-  /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
+  /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid, and (IO-1) for
+  /// a sender parked on a full channel or a receiver waiting on a key with a policy or an end,
+  /// which the codec can't carry yet: can_snapshot names why.
   bool snapshot(int pid, cvc::state &node) const;
   /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
   /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
@@ -1105,6 +1107,9 @@ private:
   void prune_senders(detail::channel_table::entry &e, const std::string &key);
   // Whether `p` waits as the sender parked on `key`.
   bool parked_sender(const process &p, const std::string &key) const;
+  // Why `p`'s channel wait can't be snapshotted (a parked sender, or a receiver waiting on a key
+  // with a policy or an end), or empty: snapshot and can_snapshot share it.
+  std::string channel_wait_refusal(const process &p) const;
   // Wake `p`, waiting on a channel, with `v` as what its wait gives.
   void wake_with(process &p, const value_t &v);
   // Wake `p`, waiting on a channel, raising `error` at its receive (an end other than done).

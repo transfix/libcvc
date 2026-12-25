@@ -262,9 +262,12 @@ public:
                           bool strict, bool quiet);
   // IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3): the capacity and full policy of each `channels:`
   // entry that declares one, by the name the entry gives (`global`: the channel is the app-root
-  // one, which a program names "/<name>"). A program's first msg-send, msg-close or msg-stats on
-  // such a channel declares it to its scheduler, and the first policy declared for a key holds.
-  // Each call replaces the list (empty: none); set it once after load, beside set_channel_policy.
+  // one, which a program names "/<name>"). Each is declared at once to the scheduler that keeps
+  // its channel, the document's group's (a global one's, group 0's), and again at a new group if
+  // the document's placement moves it, so a channel its programs only receive on, or only the
+  // host posts to, holds its policy too; the first policy declared for a key holds. The
+  // document's own channels' state is released first, and again when the Runtime goes. Each call
+  // replaces the list (empty: none); set it once after load, beside set_channel_policy.
   // `capacity` 0 is the undeclared rule's (1024 messages), `full` "" its drop (ChannelDecl's).
   // IO-1b: `tee` names the channels that get a copy of each message the channel takes, as the
   // document's programs name them; each is checked as such a program's send would be, against the

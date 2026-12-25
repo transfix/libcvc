@@ -1700,18 +1700,8 @@ int scheduler::close_channel(const std::string &key, const std::string &code,
   // Every receiver parked on it: nil after done, else a raise at its receive.
   std::vector<process *> list;
   procs_.take_receivers(key, list);
-  const bool done = code == "done";
-  const value_t error = done ? value_t() : channel_closed_error("msg-recv", found->end);
-  for (process *p : list) {
-    if (done) {
-      wake_with(*p, value_t());
-    } else {
-      p->recv_path.reset();
-      p->recv_deadline.reset();
-      raise_at_park(p->state, error);
-      procs_.set_status(*p, process_status::ready);
-    }
-  }
+  for (process *p : list)
+    answer_closed(*p, found->end);
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
@@ -1731,6 +1721,18 @@ std::size_t scheduler::release_channels(const std::string &prefix) {
   if (!taken.empty())
     admit_all_tees(); // IO-1b: a released copy paces no more
   return taken.size();
+}
+
+void scheduler::answer_closed(process &p, const channel_end &end) {
+  if (end.code == "done") {
+    wake_with(p, value_t());
+    return;
+  }
+  p.recv_path.reset();
+  p.recv_deadline.reset();
+  // Its own error: a raise writes its traceback and cause into the one it throws.
+  raise_at_park(p.state, channel_closed_error("msg-recv", end));
+  procs_.set_status(p, process_status::ready);
 }
 
 // Tee (IO-1b), as async_scheduler's, with no other groups.
@@ -2030,10 +2032,14 @@ int scheduler::restore_in(process_ptr proc, intrinsics_context *ctx, int at) {
   if (!added.watch_handlers.empty())
     watch_roots_.invalidate();
   // A message already waiting on its key is the one its receive would have taken; it leaves the
-  // queue once the frame took it.
-  if (parked && added.recv_path)
-    if (const auto queue = pending_messages_.find(*added.recv_path);
-        queue != pending_messages_.end() && !queue->second.empty()) {
+  // queue once the frame took it. A key closed and drained since (IO-1) answers it as its close
+  // answered the receivers parked then.
+  if (parked && added.recv_path) {
+    const auto queue = pending_messages_.find(*added.recv_path);
+    if (queue == pending_messages_.end() || queue->second.empty()) {
+      if (const channel_end *end = channel_closed(*added.recv_path))
+        answer_closed(added, *end);
+    } else {
       const value_t msg = queue->second.front();
       added.state.result = msg;
       if (!deliver_await(added.state, msg) && !added.state.stack.empty() &&
@@ -2049,6 +2055,7 @@ int scheduler::restore_in(process_ptr proc, intrinsics_context *ctx, int at) {
       if (!channels_.empty())
         channel_popped(key, detail::message_bytes(msg)); // IO-1
     }
+  }
   return pid;
 }
 

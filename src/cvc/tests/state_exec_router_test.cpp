@@ -1967,6 +1967,21 @@ TEST(Router, IO1_ACloseReachesReceiversWaitingInOtherGroups) {
   EXPECT_EQ(r.outcome(w4), "limit:too much");
 }
 
+// IO-1: msg-stats in a group that doesn't keep the key gives what is known there, its queue and
+// remote #t, and none of the home's policy or end (which would read as an open, undeclared one).
+TEST(Router, IO1_MsgStatsElsewhereGivesOnlyItsQueueAndRemote) {
+  rt_app a;
+  rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
+  ASSERT_TRUE(h.sched().declare_channel(kMsKey, {4, false, channel_full::refuse}));
+  ASSERT_EQ(h.sched().close_channel(kMsKey, "gone", "left"), 1);
+  const int w = r.submit(std::string("(let ((s (msg-stats \"") + kMsKey +
+                         "\"))) (json-encode (list (get-attr s \"queued\") (get-attr s \"remote\") "
+                         "(try (get-attr s \"closed\") (catch (KeyError e) \"absent\")) "
+                         "(try (get-attr s \"capacity\") (catch (KeyError e) \"absent\")))))");
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w), R"([0,true,"absent","absent"])");
+}
+
 // IO-1b: a tee at H copies into a key homed in R as a send of its own envelope, delivered there
 // without R's own copies (a copy is one hop).
 TEST(Router, IO1b_ACopyToAKeyHomedInAnotherGroupIsItsOwnEnvelopeAndOneHop) {
