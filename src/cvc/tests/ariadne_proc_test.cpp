@@ -318,9 +318,12 @@ TEST(ProcRun, AStdinItNeverReadsDoesNotHang) {
   EXPECT_FALSE(r.timed_out);
 }
 
+// The timeouts below leave a slow start room (a sanitizer build on a busy runner): the program
+// must print, or set its handler, before its timeout. Each bound on how long a run took stays
+// well under the 30 s the program would sleep.
 TEST(ProcRun, ItsTimeoutStopsIt) {
   pr::RunRequest req = request({"print", "started", "sleep", "30000"});
-  req.timeout = 0.5;
+  req.timeout = 3;
   const pr::RunResult r = pr::run(req);
   ASSERT_TRUE(r.started) << r.error;
   EXPECT_TRUE(r.timed_out);
@@ -332,19 +335,19 @@ TEST(ProcRun, ItsTimeoutStopsIt) {
   EXPECT_EQ(r.signal, "SIGTERM");
 #endif
   EXPECT_EQ(r.out, "started\n");
-  EXPECT_LT(r.ms, 10000);
+  EXPECT_LT(r.ms, 20000);
 }
 
 #if !defined(_WIN32)
 TEST(ProcRun, OneThatIgnoresSigtermGetsSigkillAfterTheGrace) {
   pr::RunRequest req = request({"ignore-term", "sleep", "30000"});
-  req.timeout = 0.3;
+  req.timeout = 2;
   req.kill_grace = 0.3;
   const pr::RunResult r = pr::run(req);
   ASSERT_TRUE(r.started) << r.error;
   EXPECT_TRUE(r.timed_out);
   EXPECT_EQ(r.signal, "SIGKILL");
-  EXPECT_LT(r.ms, 10000);
+  EXPECT_LT(r.ms, 20000);
 }
 
 TEST(ProcRun, ASignalThatEndsItIsNamed) {
@@ -509,7 +512,7 @@ TEST(ProcRun, StopEndsIt) {
   ASSERT_TRUE(r.started) << r.error;
   EXPECT_TRUE(r.stopped);
   EXPECT_FALSE(r.timed_out);
-  EXPECT_LT(r.ms, 10000);
+  EXPECT_LT(r.ms, 20000);
 }
 
 TEST(ProcRun, WhatItStartedEndsWithIt) {
@@ -525,8 +528,8 @@ TEST(ProcRun, WhatItStartedEndsWithIt) {
   const long sleeper = std::stol(r.err.substr(at + 8));
   ASSERT_GT(sleeper, 0);
   bool gone = false;
-  // Up to 3 s: it is killed at once, then reaped by its new parent.
-  for (int i = 0; i < 150 && !gone; ++i) {
+  // Up to 10 s, still well short of its 20: it is killed at once, then reaped by its new parent.
+  for (int i = 0; i < 500 && !gone; ++i) {
 #if defined(_WIN32)
     HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(sleeper));
     gone = !h || WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
@@ -722,7 +725,9 @@ TEST(ProcPattern, ALongArgumentIsWalkedInLinearTime) {
   const auto t0 = std::chrono::steady_clock::now();
   EXPECT_TRUE(p.matches(arg));
   EXPECT_FALSE(p.matches(arg + "\x01"));
-  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2));
+  // Linear is milliseconds even under a sanitizer; a walk that backtracks, or is quadratic in
+  // the length (8 x 32 Ki squared), takes far longer than 10 s.
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(10));
 }
 
 // ---- lines and policies -------------------------------------------------------------------------
