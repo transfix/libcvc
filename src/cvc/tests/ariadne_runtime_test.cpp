@@ -21406,6 +21406,36 @@ TEST(AriadneChannelTee, TheActionLanesTimeCapBoundsASenderAWaitCopyHolds) {
   EXPECT_NE(flow_value(app, "ui.docs.teecap.after"), "sent");
 }
 
+// A host's post to a teed channel that the document's programs only receive on is copied too: the
+// document's policies, copies included, are declared when it loads (IO-1's declare_flows). A host
+// can't wait, so a full `wait` copy drops its copy and counts it (default 2).
+TEST(AriadneChannelTee, AHostPostToATeedChannelOnlyReceivedOnIsCopied) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_fed.ari");
+  std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
+                        "channels:\n"
+                        "  - {channel: in, tee: [in_log, in_slow]}\n"
+                        "  - {channel: in_log}\n"
+                        "  - {channel: in_slow, capacity: 1, full: wait}\n"
+                        "root:\n  - text: fed\n";
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.teefed");
+  art.load(doc.string());
+  namespace se = cvc::state_exec;
+  for (int i = 1; i <= 3; ++i)
+    app.exec_scheduler().post_message("ui.docs.teefed.channels.in", se::value_t(std::to_string(i)));
+  for (int i = 0; i < 5; ++i)
+    art.drain();
+  EXPECT_EQ(run_to_end(art, R"((state-set "counts"
+    (json-encode (list (msg-pending "in") (msg-pending "in_log") (msg-pending "in_slow")
+                       (get-attr (msg-stats "in_slow") "dropped")
+                       (msg-recv "in_log")))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teefed.counts"), R"([3,3,1,2,"1"])");
+}
+
 // The runtime checks each copy as a program's send is checked, whatever the lint mode: with
 // lint.channels: off, a copy into a channel the document did not declare, or into a global it did
 // not declare global, is left out with a warning, and the rest of the tee stands.
