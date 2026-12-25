@@ -5303,7 +5303,9 @@ has loaded, or when it failed, nothing is drawn behind the content.
     40%, and the text is drawn in the terminal's own foreground unless the document coloured it.
     So text stays readable on any picture. Pixel protocols can't put text over pixels (Kitty's
     pictures are themselves cells, and Sixel and iTerm draw over the cells), so `behind` is
-    half-blocks whatever `--graphics` says.
+    half-blocks whatever `--graphics` says. A canvas's `background:` is not a container's: it is
+    the bottom of the canvas's own picture (§5.33), in pixels where the terminal has them, and its
+    texts' cells are left out of the picture.
   - **`banner`** draws the picture as a row `banner_rows` tall above the content instead, at full
     strength, and in Kitty, Sixel or iTerm pixels where the terminal has them (from the second
     frame, once the row's width is known).
@@ -8158,8 +8160,13 @@ to `at`. An application in a sandbox gets at most 2000 writes a frame through th
 
 **Speed.** The canvas reads again only the shapes that were written since the last frame, and
 builds again only those whose drawing changed: a shape whose `translate` alone changed is moved,
-not built again. Without a canvas of its own a backend draws the text form: the label, its size
-and count, and a line for each shape with a `tip` or a text, which picks that shape.
+not built again. A terminal (FTXUI, tvision's windows, `ari.html`) draws it as a picture,
+rasterized again only when what it shows changed: half-blocks, two pixels a cell, or the
+terminal's own pixels with kitty, Sixel or iTerm. Its texts are cells, in their styles, each line
+on the row it is hit on; a column is 8 canvas px and a row as many as keep a px square (16 on a
+cell twice as tall as wide). A press is hit at its cell's middle. Without colour, or with
+`terminal: text`, a backend draws the text form: the label, its size and count, and a line for
+each shape with a `tip` or a text, which picks that shape.
 
 ## 6. Composition: include / import / load
 
