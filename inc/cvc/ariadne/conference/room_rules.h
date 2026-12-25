@@ -36,8 +36,9 @@ namespace conference {
 //   conf.rooms.<room>.avatars.archetypes.{count, <i>.{id, body.{mass, width, height},
 //       controllers.{count, <j>}}}
 //   conf.rooms.<room>.avatars.policy.{max_speed, allow_vertical, energy.{enabled, force_max,
-//       power_max, power_rest, reserve_max, transport_cost, run_cost, empty ("rest" | "stop"),
-//       recover_fraction}}
+//       power_max, refill_rest, refill_walk, refill_run, refill_exhausted, power_rest (refill_walk,
+//       for a client from before them), reserve_max, transport_cost, run_cost, empty ("rest" |
+//       "stop"), recover_fraction}, shared_reserve.{enabled, capacity, regen, start}}
 //   conf.rooms.<room>.controllers.{count, <i>.{id, kernel, version, params.{names, <name>},
 //       policy.{names, max_speed, allow_vertical, energy.{names, <key>}}}}
 //
@@ -75,10 +76,14 @@ section_stamp avatar_archetypes_stamp(cvc::app &app, const std::string &room_id)
 bool read_avatar_archetypes(cvc::app &app, const std::string &room_id,
                             std::vector<avatar_archetype> &out);
 
+// The policy section carries the room's shared reserve (world_rules::shared_reserve) too.
 section_stamp write_avatar_policy(cvc::app &app, const std::string &room_id, const avatar_policy &p,
-                                  std::uint64_t at = 0, std::uint64_t epoch = 0);
+                                  std::uint64_t at = 0, std::uint64_t epoch = 0,
+                                  const avatar_shared_policy &shared = avatar_shared_policy{});
 section_stamp avatar_policy_stamp(cvc::app &app, const std::string &room_id);
 bool read_avatar_policy(cvc::app &app, const std::string &room_id, avatar_policy &out);
+bool read_avatar_shared_policy(cvc::app &app, const std::string &room_id,
+                               avatar_shared_policy &out);
 
 section_stamp write_room_controllers(cvc::app &app, const std::string &room_id,
                                      const std::vector<avatar_controller> &c, std::uint64_t at = 0,

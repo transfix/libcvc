@@ -83,7 +83,8 @@ An app's datasets are slots on the state tree. Today arimol's library (`arimol-*
     `app.<also>.slot` (`hls`), or "". `(arimol-def-result OUT ITEM KIND LABEL FROM SHOWN CURRENT
     ALSO)` adds a row, or changes OUT and ITEM's, and makes `data.<out>` the first time OUT is named.
   - They are indexed rows, as `app.sets` and `app.jobs` are, rather than keyed by kind: the order
-    decides a dataset's kind, and `state-children` lists every descendant, not a node's rows.
+    decides a dataset's kind, and the state tree gives a node's children in name order
+    (`state-child-names`; `state-children` gives every descendant), not the order they were added.
   - The Data window's combos are a unit, `arimol_current_combo` (args `kind`, `label`, `tooltip`),
     and the window has a slot, `more`, for an includer's combos for its kinds.
 
