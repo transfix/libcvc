@@ -1109,8 +1109,9 @@ private:
   void prune_senders(detail::channel_table::entry &e, const std::string &key);
   // Whether `p` waits as the sender parked on `key`.
   bool parked_sender(const process &p, const std::string &key) const;
-  // Why `p`'s channel wait can't be snapshotted (a parked sender, or a receiver waiting on a key
-  // with a policy or an end), or empty: snapshot and can_snapshot share it.
+  // Why `p` can't be snapshotted for its channels (a stdio binding, a parked sender, or a
+  // receiver waiting on a key with a policy or an end), or empty: snapshot(pid) and can_snapshot
+  // share it, so the two refuse alike.
   std::string channel_wait_refusal(const process &p) const;
   // Wake `p`, waiting on a channel, with `v` as what its wait gives.
   void wake_with(process &p, const value_t &v);

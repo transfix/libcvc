@@ -3097,12 +3097,16 @@ bool async_scheduler::snapshot(int pid, cvc::state &node) const {
   if (it == procs_.all().end())
     return false;
   if (!channel_wait_refusal(*it->second).empty())
-    return false; // IO-1: the codec carries no channel flow yet
+    return false; // IO-1 and IO-2: the codec carries no channel flow or stdio binding yet
   encode_process(node, *it->second);
   return true;
 }
 
 std::string async_scheduler::channel_wait_refusal(const process &p) const {
+  // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a snapshot can't carry.
+  if (p.stdio && p.stdio->any_bound())
+    return "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't carry it "
+           "yet)";
   if (channels_.empty())
     return {};
   if (const std::string *on = channels_.parked_on(p.pid); on && parked_sender(p, *on))
@@ -3184,13 +3188,9 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
     if (detail::lock_home::holds_locks(*p)) // never carried, whatever a move does with one
       return refuse(move_refusal::holder, pid,
                     "holds locks: " + detail::lock_home::describe_holds(*p));
-    // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a snapshot can't carry.
-    if (p->stdio && p->stdio->any_bound())
-      return refuse(move_refusal::channel_flow, pid,
-                    "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't "
-                    "carry it yet)");
-    // IO-1: the codec carries no channel flow yet (channel_flow.h), so neither a parked sender
-    // nor a receiver waiting on a key with a policy or an end can be written.
+    // IO-1 and IO-2: the codec carries no channel flow (channel_flow.h) or stdio binding yet, so
+    // neither a parked sender, a receiver waiting on a key with a policy or an end, nor a bound
+    // process can be written.
     if (std::string why = channel_wait_refusal(*p); !why.empty())
       return refuse(move_refusal::channel_flow, pid, why);
     members.push_back(p);
