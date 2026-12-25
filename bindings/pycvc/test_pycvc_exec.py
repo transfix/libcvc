@@ -10,6 +10,7 @@ Exec shares the app's state tree, DSL <-> Python <-> state all interoperate.
 
 import contextlib
 import io
+import sys
 import threading
 import time
 
@@ -684,7 +685,83 @@ def test_stdin_is_asked_only_as_the_program_reads():
             yield "line %d\n" % i
 
     assert ex.run("(begin (read-line) (read-line))", stdin=lines()) == "line 1\n"
-    assert len(asked) <= 3, asked  # what it read, and at most one ahead
+    assert asked == [0, 1], asked  # what it read: none ahead, none after its last read
+
+
+def test_stdin_is_not_asked_once_the_program_has_ended():
+    # An item asked after the program's last read would block (a terminal, input(), a queue)
+    # with the program's last prints still unwritten, and the item would be lost.
+    ex = pycvc.Exec(pycvc.make_app())
+    got = []
+
+    def lines():
+        yield "bob\n"
+        raise AssertionError("asked after the program's last read-line")
+
+    assert ex.run('(begin (print (read-line)) "done")', stdin=lines(), stdout=got.append) == "done"
+    assert got == ['"bob\n"\n'], got
+
+
+def test_a_prompt_is_written_before_stdin_is_asked():
+    # An expect-style driver: its stdin waits for the prompt before it answers.
+    ex = pycvc.Exec(pycvc.make_app())
+    got = []
+
+    def answers():
+        assert got == ['"name?"\n'], got  # the prompt came first
+        yield "bob\n"
+        assert got == ['"name?"\n'], got
+
+    out = ex.run('(begin (print "name?") (read-line))', stdin=answers(), stdout=got.append)
+    assert out == "bob\n", out
+
+
+def test_a_binary_stream_gets_bytes():
+    # io.BytesIO, sys.stdout.buffer, a file opened 'wb': each message as its bytes.
+    ex = pycvc.Exec(pycvc.make_app())
+    ex.register_fn("raw", lambda: b"\x00\xff\n")
+    b = io.BytesIO()
+    ex.run('(begin (print "text") (msg-send "stdout" (raw)) 0)', stdout=b)
+    assert b.getvalue() == b'"text"\n\x00\xff\n', b.getvalue()
+
+
+def test_a_long_str_line_is_cut_between_characters():
+    # 30000 euro signs are 90000 bytes, and 65536 is not a multiple of 3: a cut at 64 KiB would
+    # split a character, and its pieces would be lone surrogates a strict encode refuses.
+    ex = pycvc.Exec(pycvc.make_app())
+    line = "\u20ac" * 30000 + "\n"
+    got = []
+
+    def strict(s):
+        s.encode("utf-8")  # raises on a lone surrogate
+        got.append(s)
+
+    src = '(begin (msg-send "stdout" (read-line)) (msg-send "stdout" (read-line)) 0)'
+    assert ex.run(src, stdin=line, stdout=strict) == "0"
+    assert len(got) == 2 and "".join(got) == line, [len(g) for g in got]
+
+
+def test_a_write_that_rebinds_sys_stdout_keeps_its_stream():
+    # The stream is held for the batch: a write() that drops sys.stdout's reference to it (its
+    # only one) doesn't free it under the next write.
+    ex = pycvc.Exec(pycvc.make_app())
+    lines = []
+    saved = sys.stdout
+
+    class Rebinds:
+        def write(self, s):
+            lines.append(s)
+            sys.stdout = io.StringIO()
+
+        def flush(self):
+            pass
+
+    sys.stdout = Rebinds()
+    try:
+        ex.run("(begin (print 1) (print 2) (print 3) 0)")
+    finally:
+        sys.stdout = saved
+    assert lines == ["1\n", "2\n", "3\n"], lines
 
 
 def test_more_than_64KiB_of_prints_parks_and_drains():
