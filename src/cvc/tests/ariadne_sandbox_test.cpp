@@ -511,6 +511,12 @@ TEST(AriadneSandbox, SpawnOptsKeepsItsChannelsAndItsCap) {
   const std::string iso = run_in(art, box, "(spawn-isolated-opts (dict) \"1\")");
   EXPECT_TRUE(contains(iso, "PermissionError: spawn-isolated-opts: not allowed in a sandbox"))
       << iso;
+  // ... and has? does not see it, as it does not see spawn-isolated.
+  ASSERT_EQ(run_in(art, box,
+                   "(state-set \"has\" (json-encode (list (has? \"spawn-isolated-opts\")"
+                   " (has? \"spawn-isolated\") (has? \"spawn-opts\"))))"),
+            "");
+  EXPECT_EQ(val(app, box + ".has"), "[false,false,true]");
   // Its own channel it may name.
   ASSERT_EQ(run_in(art, box,
                    "(begin (spawn-opts (dict \"stdio\" (dict \"stdout\" \"mine\")) \"(print 5)\")"
@@ -524,6 +530,33 @@ TEST(AriadneSandbox, SpawnOptsKeepsItsChannelsAndItsCap) {
              " (set i (+ i 1))))");
   EXPECT_TRUE(contains(many, "PermissionError: spawn-opts: a sandboxed document")) << many;
   EXPECT_LE(live_in(app, "includes.box"), kSandboxMaxProcesses);
+}
+
+// IO-2 (review): a sandboxed document may not close a channel granted to it read-only (IO-1), and
+// neither may a child it gives that grant to as stdin: spawn-opts keeps the grant read-only there.
+TEST(AriadneSandbox, SpawnOptsReadOnlyGrantAsStdinCannotBeClosed) {
+  cvc::app app;
+  AppRuntime art(app, "shell");
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+  const std::string key = "shell.channels.feed";
+  cvc::state &grant = cvc::state::instance(app)(box + ".channels.feed");
+  grant.linkTo(key, cvc::state::link_mode::transparent);
+  grant.setLinkWritable(false);
+  const std::string own = run_in(art, box, "(msg-close \"feed\" \"gone\" \"x\")");
+  EXPECT_TRUE(contains(own, "PermissionError: msg-close")) << own;
+  ASSERT_EQ(run_in(art, box,
+                   "(spawn-opts (dict \"stdio\" (dict \"stdin\" \"feed\")) \"(state-set \\\"how\\\""
+                   " (try (begin (msg-close \\\"stdin\\\" \\\"gone\\\" \\\"x\\\") \\\"closed\\\")"
+                   " (catch (PermissionError e) \\\"refused\\\")))\")"),
+            "");
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (val(app, box + ".how").empty() && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(val(app, box + ".how"), "refused");
+  EXPECT_EQ(app.exec_scheduler().channel_closed(key), nullptr) << key << " is still open";
 }
 
 // No singletons: each app's principals and grants are its own.

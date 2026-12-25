@@ -649,6 +649,53 @@ TYPED_TEST(StdioBinding, SpawnOptsRefusesAReadOnlyGrantForStdout) {
       << "a read-only grant may be a child's stdin, never its stdout or stderr";
 }
 
+TYPED_TEST(StdioBinding, SpawnOptsReadOnlyGrantAsStdinCannotBeClosed) {
+  // The grantee may not close a read-only grant (IO-1), so neither may a child it gives it to as
+  // stdin, nor that child's child that takes it on as its own stdin.
+  cvc::state &grant = this->tree("doc.channels.g");
+  grant.linkTo("shared.g", cvc::state::link_mode::transparent);
+  grant.setLinkWritable(false);
+  const int pid = this->start(R"S((spawn-opts (dict "stdio" (dict "stdin" "g")) "(begin
+    (defun close-it () (try (begin (msg-close \"stdin\" \"gone\" \"x\") \"closed\")
+                           (catch (PermissionError e) \"refused\")))
+    (set kid (spawn-opts (dict \"stdio\" (dict \"stdin\" \"stdin\"))
+      \"(try (begin (msg-close \\\"stdin\\\") \\\"closed\\\") (catch (PermissionError e) \\\"refused\\\"))\"))
+    (str-concat (close-it) \" \" kid \" \" (get-attr (stdio) \"stdin\")))"))S");
+  this->run();
+  const std::optional<value_t> child = this->sched.get_result(pid);
+  ASSERT_TRUE(child) << this->text(pid);
+  const int kid = static_cast<int>(std::get<int64_t>(child->v));
+  this->run_until_done(kid, 5.0);
+  const std::string got = this->text(kid);
+  ASSERT_EQ(got.rfind("refused ", 0), 0u) << got;
+  const std::size_t sp = got.find(' ', 8);
+  ASSERT_NE(sp, std::string::npos) << got;
+  const int grandkid = std::stoi(got.substr(8, sp - 8));
+  const std::string key = got.substr(sp + 1);
+  this->run_until_done(grandkid, 5.0);
+  EXPECT_EQ(this->text(grandkid), "refused") << "a read-only stdin taken on stays read-only";
+  EXPECT_EQ(this->sched.channel_closed(key), nullptr) << key << " is still open";
+}
+
+TYPED_TEST(StdioBinding, AHostOwnedStdinCanBeClosed) {
+  // A host's own stdin key is no grant: a program may close it (the edge then reads no more).
+  const int pid = this->start(R"S((msg-close "stdin"))S", edge_binding());
+  this->run();
+  EXPECT_EQ(this->text(pid), "#t");
+  EXPECT_NE(this->sched.channel_closed(kIn), nullptr);
+}
+
+TYPED_TEST(StdioBinding, SpawnOptsBindsStdioWhereTheHostGivesNoSpawnContext) {
+  // A host that gives its children no spawn context (cvc exec today): a child whose stdio
+  // spawn-opts binds still gets the intrinsics' print, so its line reaches the channel.
+  this->ictx.spawn_context = {};
+  const int pid = this->start(R"S((begin
+    (spawn-opts (dict "stdio" (dict "stdout" "out")) "(print 1 2)")
+    (get-attr (msg-recv "out") "payload")))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), "1 2\n");
+}
+
 TYPED_TEST(StdioBinding, SpawnOptsInASandboxRefusesAGlobalOrRuntimeChannel) {
   this->policy.sandbox = "file:untrusted.ari";
   this->ictx.channels = &this->policy;
@@ -739,6 +786,21 @@ TYPED_TEST(StdioPump, StdinIsUsedOnlyOnceAProgramTouchesIt) {
   pump.end_stdin();
   this->run();
   EXPECT_TRUE(is_finished(this->status(reader)));
+}
+
+TYPED_TEST(StdioPump, AReboundChildsFirstUseThatDoesNotWaitCounts) {
+  // A child whose binding spawn-opts rebuilt marks its own copy; its msg-pending on stdin (no wait,
+  // so no receiver to count) still tells the pump stdin is used, or an edge never reads for it.
+  stdio_pump pump(this->sched, {kIn, kOut, kErr});
+  const int pid = this->start(R"S((spawn-opts (dict "stdio" (stdio)) "(msg-pending \"stdin\")"))S",
+                              pump.binding());
+  this->run();
+  const std::optional<value_t> child = this->sched.get_result(pid);
+  ASSERT_TRUE(child) << this->text(pid);
+  const int kid = static_cast<int>(std::get<int64_t>(child->v));
+  this->run_until_done(kid, 5.0);
+  EXPECT_EQ(this->text(kid), "0");
+  EXPECT_TRUE(pump.stdin_used());
 }
 
 TYPED_TEST(StdioPump, FeedStopsAtCapacityAndKeepsTheRest) {

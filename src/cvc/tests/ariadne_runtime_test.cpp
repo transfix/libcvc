@@ -18694,8 +18694,10 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   Runtime &rt = shell.rt();
   ASSERT_TRUE(shell.opened());
   std::string sbx = "pending", loc = "pending", doc = "pending";
-  const std::string program = "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" "
-                              "\"no\")) (spawn-isolated \"(+ 1 2)\"))";
+  const std::string program =
+      "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" \"no\"))"
+      " (state-set \"has_opts\" (if (has? \"spawn-isolated-opts\") \"yes\" \"no\"))"
+      " (spawn-isolated \"(+ 1 2)\"))";
   ASSERT_TRUE(rt.run_program_in_mount("sbx", program, [&](const std::string &h) { sbx = h; }));
   ASSERT_TRUE(rt.run_program_in_mount("loc", program, [&](const std::string &h) { loc = h; }));
   rt.run_program(program, [&](const std::string &h) { doc = h; });
@@ -18704,18 +18706,22 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   EXPECT_NE(sbx.find("PermissionError"), std::string::npos) << sbx;
   EXPECT_NE(sbx.find("not allowed in a sandbox"), std::string::npos) << sbx;
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has"), "no");
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has_opts"), "no"); // IO-2's spawn-isolated-opts too
+  EXPECT_EQ(peek(app, "docs.pa5.includes.loc.has_opts"), "yes");
   EXPECT_EQ(loc.find("PermissionError"), std::string::npos) << loc;
   EXPECT_EQ(doc.find("PermissionError"), std::string::npos) << doc;
   // A sandboxed entry's init: (the init lane's own has?).
   const fs::path init_doc =
       write_doc(shell.dir, "init.ari", R"(meta: { name: Init, min_libcvc: "0.0.0" }
-init: (state-set "init_has" (if (has? "spawn-isolated") "yes" "no"))
+init: (begin (state-set "init_has_opts" (if (has? "spawn-isolated-opts") "yes" "no"))
+             (state-set "init_has" (if (has? "spawn-isolated") "yes" "no")))
 root:
   - text: init
 )");
   cvc::state::instance(app)("docs.pa5.apps.sbi.uri").value(init_doc.generic_string());
   ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "docs.pa5.includes.sbi.init_has").empty(); }));
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has"), "no");
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has_opts"), "no");
 }
 
 // PA-6 (S3d.1): a stream an action opened in an action group posts there; when the document turns

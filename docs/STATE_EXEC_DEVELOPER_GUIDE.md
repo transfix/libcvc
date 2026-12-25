@@ -2082,6 +2082,9 @@ host (docs/STATE_EXEC_THREADED.md 4.15):
 
 - With no spawn context, the child gets the bare builtins: no intrinsics, so `(state-get ...)`
   in the child is a `NameError`. This is what a context built by hand gets unless it sets one.
+  A child whose stdio is bound (IO-2: a parent's binding, or `spawn-opts`' `"stdio"`) gets
+  `make_spawn_context()`'s instead, as `spawn-isolated`'s does, since the bare builtins' `print`
+  never reads a binding.
 - With a spawn context (`intrinsics_context::spawn_context`), the callback gives the child its
   environment and a context of its own. The child's process keeps that context alive until the
   process is reaped. Ariadne's actions, residents and init scripts, pycvc's `Exec` and

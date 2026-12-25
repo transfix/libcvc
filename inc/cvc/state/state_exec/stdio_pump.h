@@ -72,7 +72,8 @@ public:
   }
 
   /// Whether a program has used stdin (read-line, or a msg verb on "stdin"), or a process waits
-  /// on its key now.
+  /// on its key now. A first use through a copy of the binding (a child whose binding spawn-opts
+  /// rebuilt) counts too: any first use declares 6.4's policy on the key.
   bool stdin_used() const;
 
   /// Deliver held stdin messages (strings, bytes, or envelopes) from the front of `held` while

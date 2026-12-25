@@ -239,8 +239,10 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
           });
   // ... and at most kSandboxMaxProcesses of them live at once (spawn-opts too, IO-2: its "stdio"
   // channels are checked as the sandbox's msg verbs check them).
-  for (const char *verb : {"spawn", "spawn-opts", "fork"})
-    if (se::native_fn fn = core_fn(verb))
+  for (const std::string &verb : se::spawn_verbs()) {
+    if (se::is_isolated_spawn_verb(verb))
+      continue; // refused below
+    if (se::native_fn fn = core_fn(verb.c_str()))
       se::builtins::register_fn(env, verb, [fn, c, mine, principal, verb](se::call_args args) {
         if (c->sched) {
           std::size_t live = 0;
@@ -248,20 +250,23 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
             live += mine(p) && !se::is_finished(p.status) ? 1 : 0;
           if (live >= kSandboxMaxProcesses)
             throw se::dsl_error("PermissionError",
-                                std::string(verb) + ": a sandboxed document (" + principal +
+                                verb + ": a sandboxed document (" + principal +
                                     ") may run at most " + std::to_string(kSandboxMaxProcesses) +
                                     " processes at once (ARIADNE_SHELL.md 4.12)");
         }
         return fn(args);
       });
+  }
   // No spawn-isolated (threaded Stage 3, S3-Q11): its child would run in another group, outside
   // the cap above and the process verbs' own scheduler. Bound before the intrinsic exists, so a
   // core name of that name never reaches a sandboxed program.
   // spawn-isolated-opts (IO-2) alike.
-  for (const char *verb : {"spawn-isolated", "spawn-isolated-opts"}) {
+  for (const std::string &verb : se::spawn_verbs()) {
+    if (!se::is_isolated_spawn_verb(verb))
+      continue;
     se::builtins::register_fn(env, verb, [principal, verb](se::call_args) -> se::value_t {
-      throw se::dsl_error("PermissionError", std::string(verb) + ": not allowed in a sandbox (" +
-                                                 principal + "; ARIADNE_SHELL.md 4.12)");
+      throw se::dsl_error("PermissionError", verb + ": not allowed in a sandbox (" + principal +
+                                                 "; ARIADNE_SHELL.md 4.12)");
     });
     denied.insert(verb);
   }
