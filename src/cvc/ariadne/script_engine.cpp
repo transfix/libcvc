@@ -14,7 +14,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
-#include <cvc/ariadne/loader.h> // register_ari_block: an engine's language is a block key
+#include <cvc/ariadne/loader.h>    // register_ari_block: an engine's language is a block key
+#include <cvc/ariadne/proc_host.h> // is_proc_verb: an activation never runs programs
 #include <cvc/ariadne/script_engine.h>
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h> // in_pump_all: run() never re-enters a frame's pump
@@ -48,6 +49,10 @@ namespace se = cvc::state_exec;
 namespace {
 
 using steady = std::chrono::steady_clock;
+
+// Why an activation's call of a proc-* verb is refused, whatever its may_call (its imports:)
+// allows: an engine's code, a WASM guest above all, never runs programs (ARIADNE_STDIO.md 5.10).
+constexpr const char *kNoPrograms = "a guest never runs programs (ARIADNE_STDIO.md 5.10)";
 
 // ── settings ────────────────────────────────────────────────────────────────────────────────────
 
@@ -331,6 +336,10 @@ struct ActivationRunner {
       awaited = std::move(s.out_);
       return se::value_t(std::string("await"));
     case se::poll_wait::call: {
+      if (is_proc_verb(s.function_)) {
+        refuse(s, "PermissionError", s.function_ + ": " + kNoPrograms);
+        return se::value_t(std::string("more"));
+      }
       if (may_call && !may_call(s.function_)) {
         refuse(s, "PermissionError",
                s.function_ + ": not among the functions this activation may call (its imports)");
@@ -463,8 +472,8 @@ void ScriptSlice::call(std::string function, std::vector<se::value_t> args) {
 }
 
 bool ScriptSlice::call_now(const std::string &function, std::span<const se::value_t> args) {
-  if (!env_ || (may_call_ && !(*may_call_)(function)))
-    return false;
+  if (!env_ || is_proc_verb(function) || (may_call_ && !(*may_call_)(function)))
+    return false; // a proc-* verb: call() refuses it (kNoPrograms)
   const se::value_t *fn = env_->lookup(function);
   const se::native_fn *native = fn ? std::get_if<se::native_fn>(&fn->v) : nullptr;
   if (!native)
@@ -826,6 +835,10 @@ public:
       ask("await", std::move(s.out_), se::value_t(), true);
       return false;
     case se::poll_wait::call: {
+      if (is_proc_verb(s.function_)) {
+        ActivationRunner::refuse(s, "PermissionError", s.function_ + ": " + kNoPrograms);
+        return false;
+      }
       if (may_call_ && !may_call_(s.function_)) {
         ActivationRunner::refuse(s, "PermissionError",
                                  s.function_ +

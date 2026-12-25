@@ -105,7 +105,8 @@ std::vector<std::string> argv_for(const demo_entry &d) {
     if (slug == "ari" || slug == "ari_tvision")
       return {};
     const fs::path exe = sibling(slug);
-    return exe.empty() ? std::vector<std::string>{} : std::vector<std::string>{exe.string()};
+    return exe.empty() ? std::vector<std::string>{}
+                       : std::vector<std::string>{cvc::process::path_utf8(exe)};
   }
   const fs::path arigl = sibling("arigl");
   const fs::path share =
@@ -115,11 +116,12 @@ std::vector<std::string> argv_for(const demo_entry &d) {
                       share / "ariadne" / "documents" / (std::string(d.doc) + ".ari")});
   if (arigl.empty() || doc.empty())
     return {};
-  std::vector<std::string> argv = {arigl.string(), "run"};
+  // UTF-8, as spawn_detached reads it.
+  std::vector<std::string> argv = {cvc::process::path_utf8(arigl), "run"};
   std::error_code ec;
   if (fs::exists(CVC_EXAMPLES_COMPONENTS, ec)) // a build tree; installed, arigl finds its own
     argv.insert(argv.end(), {"--component-path", CVC_EXAMPLES_COMPONENTS});
-  argv.push_back(doc.string());
+  argv.push_back(cvc::process::path_utf8(doc));
   return argv;
 }
 

@@ -255,6 +255,14 @@ TEST(ProcWords, TheEventLines) {
       << line;
   EXPECT_TRUE(has(line, std::string(256, 'y') + "...\"")) << "cut at 256 bytes";
   EXPECT_EQ(ari::proc_event_line(e, false).find("args:"), std::string::npos) << "a local host";
+  // A C1 control (U+009B, CSI, which a terminal acts on) and bytes that are not UTF-8 are escaped
+  // as their bytes; other text outside ASCII is kept; a cut never splits a character.
+  e.args = {"a\xc2\x9b"
+            "2Jb",
+            "\xff\xc3(", "caf\xc3\xa9 \\", "\xe2\x9c\x93" + std::string(255, 'z')};
+  const std::string c1 = ari::proc_event_line(e, true);
+  EXPECT_TRUE(has(c1, "\"a\\xc2\\x9b2Jb\" \"\\xff\\xc3(\" \"caf\xc3\xa9 \\\\\"")) << c1;
+  EXPECT_TRUE(has(c1, "\"\xe2\x9c\x93" + std::string(253, 'z') + "...\"")) << c1;
 
   ari::ProcEvent x;
   x.kind = ari::ProcEvent::Kind::exit;
@@ -544,6 +552,55 @@ TEST(ProcRunDocument, AMountedDocumentHasNone) {
     warned += w + "\n";
   ASSERT_TRUE(done) << "warnings:\n" << warned;
   EXPECT_EQ(tree(key).value(), "none refused");
+  EXPECT_EQ(ari::proc_host_status(app).starts, 0u);
+}
+
+// A repeated load:'s instances are no mount the runtime registered, so what they hold can't be
+// read: they get no proc-run, not the outermost document's (every line, --proc-allow-any), even
+// when the host allows programs. Their (has? "proc-run") and (has? "proc.any") are false.
+TEST(ProcRunDocument, ARepeatedLoadsInstancesHaveNone) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  if (!ari::FtxuiBackend::available())
+    GTEST_SKIP() << "built without FTXUI: a repeated mount's instances are made as it is drawn";
+  cvc::app app;
+  ari::ProcHostConfig c = allowing({echo() + " print {word}"});
+  c.allow_any = true;
+  ASSERT_EQ(ari::enable_proc(app, c), "");
+  write_doc("repeated_sub.ari",
+            "meta: {min_libcvc: 3.4.0}\n"
+            "root:\n  - text: sub\n"
+            "init: (state-set \"t.out\" \"\")\n"
+            "on_tick: |\n"
+            "  (if (= (state-get \"t.out\") \"\")\n"
+            "    (state-set \"t.out\" (str-concat (if (has? \"proc-run\") \"has \" \"none \")\n"
+            "      (if (has? \"proc.any\") \"any \" \"\")\n"
+            "      (try (begin (proc-run " +
+                q(echo()) +
+                " (list \"print\" \"ran\")) \"ran\") (catch (Exception e) \"refused\")))))\n");
+  const fs::path doc = write_doc("repeated_parent.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                                        "root:\n"
+                                                        "  - load: repeated_sub.ari\n"
+                                                        "    as: p\n"
+                                                        "    repeat: 2\n"
+                                                        "    grants: []\n");
+  ari::FtxuiBackend be;
+  ari::AppRuntime art(app, "ui.docs.rp");
+  art.set_backend(be);
+  art.load(doc.string());
+  EXPECT_TRUE(art.runtime().has("proc-run")) << "the outermost document has it";
+  cvc::state &tree = cvc::state::instance(app);
+  const std::string k0 = "ui.docs.rp.includes.p.0.t.out", k1 = "ui.docs.rp.includes.p.1.t.out";
+  const bool done = drain_until(art, [&] {
+    be.render_to_string(art.runtime(), 80, 24); // the instances are made as it is drawn
+    return !tree(k0).value().empty() && !tree(k1).value().empty();
+  });
+  std::string warned;
+  for (const std::string &w : art.take_warnings())
+    warned += w + "\n";
+  ASSERT_TRUE(done) << "warnings:\n" << warned;
+  EXPECT_EQ(tree(k0).value(), "none refused");
+  EXPECT_EQ(tree(k1).value(), "none refused");
   EXPECT_EQ(ari::proc_host_status(app).starts, 0u);
 }
 

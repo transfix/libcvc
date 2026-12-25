@@ -3,7 +3,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cvc/core/proc_policy.h>
-#include <cvc/core/process.h> // find_program, is_windows_batch_file
+#include <cvc/core/process.h> // find_program, is_windows_batch_file, path_utf8, utf8_path
 #include <fstream>
 #include <sstream>
 
@@ -370,8 +370,11 @@ std::string ArgPattern::compile(std::string_view word, ArgPattern &out) {
     if (segs[i].kind == Kind::path) {
       if (i + 1 != segs.size())
         return "{path} must end its word";
-      if (i > 0 && segs[i - 1].kind != Kind::literal)
-        return "{path} must follow a literal, or stand alone";
+      // Only literal text before it, so the path starts at a fixed offset (path_offset) and the
+      // host checks where the right text leads (check_path_under).
+      for (std::size_t j = 0; j < i; ++j)
+        if (segs[j].kind != Kind::literal)
+          return "{path} must follow literal text only, or stand alone";
     }
     if (i > 0 && segs[i - 1].kind != Kind::literal)
       return "two placeholders side by side (" + std::string(word) +
@@ -524,13 +527,13 @@ std::string ProcPolicy::allow(std::string_view line_text, const std::string &pat
   if (line.path.empty()) {
     const bool has_sep =
         line.program.find('/') != std::string::npos || line.program.find('\\') != std::string::npos;
-    if (has_sep && !fs::path(line.program).is_absolute())
+    if (has_sep && !utf8_path(line.program).is_absolute())
       return "'" + line.program + "': a program is a name on PATH or an absolute path";
     return "'" + line.program + "': " + (has_sep ? "no such file" : "not found on PATH");
   }
 #if defined(_WIN32)
   if (is_windows_batch_file(line.path))
-    return "'" + line.program + "' is a batch file (" + line.path.string() +
+    return "'" + line.program + "' is a batch file (" + path_utf8(line.path) +
            "): cmd.exe would parse its arguments again; refused";
 #endif
   for (std::size_t i = 1; i < words.size(); ++i) {
@@ -757,23 +760,54 @@ choose_env(const std::vector<std::pair<std::string, std::string>> &snapshot,
   return out;
 }
 
+namespace {
+// Whether `p` (lexically normal, absolute) is `base` or under it.
+bool is_under(const fs::path &p, const fs::path &base) {
+  const fs::path within = p.lexically_relative(base);
+  if (within.empty())
+    return false;
+  const auto first = within.begin();
+  return first == within.end() || *first != "..";
+}
+} // namespace
+
 std::string check_path_under(const fs::path &root, std::string_view rel) {
+  const std::string quoted = "'" + std::string(rel) + "'";
   std::error_code ec;
   const fs::path base = fs::canonical(root, ec);
   if (ec)
-    return root.string() + ": " + ec.message();
-  const fs::path p(std::string{rel});
+    return path_utf8(root) + ": " + ec.message();
+  const fs::path p = utf8_path(rel); // the argument is UTF-8, on Windows too
   if (p.is_absolute() || p.has_root_name() || p.has_root_directory())
-    return "'" + std::string(rel) + "' is not a relative path";
-  const fs::path full = fs::weakly_canonical(base / p, ec);
-  if (ec)
-    return "'" + std::string(rel) + "': " + ec.message();
-  const fs::path within = full.lexically_relative(base);
-  if (within.empty())
-    return "'" + std::string(rel) + "' leads out of the working folder";
-  const auto first = within.begin();
-  if (first != within.end() && *first == "..")
-    return "'" + std::string(rel) + "' leads out of the working folder";
+    return quoted + " is not a relative path";
+  // One component at a time: one that is there is resolved (a link followed), so `..` after it
+  // leaves where the link led; one that is a link to nothing is refused, since the program would
+  // create its target, wherever that is; past the first that is not there, the rest is lexical.
+  fs::path at = base;
+  bool there = true;
+  for (const fs::path &part : p) {
+    if (part.empty() || part == ".")
+      continue;
+    fs::path next = at / part;
+    if (there) {
+      const fs::file_status st = fs::symlink_status(next, ec); // not there: ec may be set too
+      if (st.type() == fs::file_type::not_found) {
+        there = false;
+        next = next.lexically_normal();
+      } else if (ec) {
+        return quoted + ": " + ec.message();
+      } else {
+        next = fs::canonical(next, ec);
+        if (ec)
+          return quoted + " holds a link to something not there: where it leads can't be checked";
+      }
+    } else {
+      next = next.lexically_normal();
+    }
+    if (!is_under(next, base))
+      return quoted + " leads out of the working folder";
+    at = next;
+  }
   return std::string();
 }
 

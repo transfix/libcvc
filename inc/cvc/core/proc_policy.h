@@ -205,9 +205,11 @@ std::vector<std::pair<std::string, std::string>>
 choose_env(const std::vector<std::pair<std::string, std::string>> &snapshot,
            const std::vector<std::string> *only, std::string &why);
 
-// Where a {path} argument points, checked again once resolved: `rel` (relative) under `root` (an
-// existing folder), with any symbolic link on the way resolved, must stay under `root`'s own
-// canonical form. "" or why not.
+// Where a {path} argument points, checked again once resolved: `rel` (relative, UTF-8) under `root`
+// (an existing folder) must stay under `root`'s own canonical form at every step. Each component
+// that is there is resolved (a symbolic link followed, so a `..` after it leaves where the link
+// led); a link to something not there is refused (the program would create it, wherever it leads);
+// past the first component that is not there, the rest is read lexically. "" or why not.
 std::string check_path_under(const std::filesystem::path &root, std::string_view rel);
 
 } // namespace process

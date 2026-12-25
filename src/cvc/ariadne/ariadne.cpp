@@ -4285,6 +4285,10 @@ struct Runtime::Impl {
   std::string app_of(const std::string &scope) const;
   // What a program at `scope` holds: its mount's tokens (null: the document's own scope).
   std::shared_ptr<const std::set<std::string>> held_at(const std::string &scope) const;
+  // Whether `scope` is inside a load no mount was registered for: deeper in "includes" than the
+  // mount app_of finds (an instance of a repeated load:, which plan_windows_menu does not list).
+  // held_at can't say what it holds, so the proc-* verbs fail closed there (ARIADNE_STDIO.md 5.10).
+  bool unregistered_load(const std::string &scope) const;
   // Whether grant token `name` holds at `scope` (the read lane's has?).
   bool grant_holds(const std::string &scope, const std::string &name) const {
     const std::string sub = app_of(scope);
@@ -11800,6 +11804,11 @@ std::string Runtime::Impl::app_of(const std::string &scope) const {
   return best;
 }
 
+bool Runtime::Impl::unregistered_load(const std::string &scope) const {
+  const std::string sub = app_of(scope);
+  return mount_depth(scope, prefix) != (sub.empty() ? 0 : mount_depth(sub, prefix));
+}
+
 std::shared_ptr<const std::set<std::string>>
 Runtime::Impl::held_at(const std::string &scope) const {
   const std::string sub = app_of(scope);
@@ -15993,8 +16002,11 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     // document's own programs (`held` is null for them: no mount's) with every line the host
     // allows; a mount's, only the lines its proc.run grant covers. Only a local document's, its
     // own scope's principal checked too, so a sandboxed scope never has it (SH17's calls from a
-    // sandbox child run in such a context; a sandbox's grant of lines is IO-9c).
-    if (scope_principal(app, prefix).local() && scope_principal(app, ac.scope).local()) {
+    // sandbox child run in such a context; a sandbox's grant of lines is IO-9c). A load whose
+    // mount was never registered (a repeated load:'s instance) has a null `held` too, but is no
+    // outermost document's: it gets none (unregistered_load).
+    if (scope_principal(app, prefix).local() && scope_principal(app, ac.scope).local() &&
+        !unregistered_load(ac.scope)) {
       if (!ac.held)
         bind_proc_verbs(app, ac.env, *ac.ictx.host, ac.ictx.root_path);
       else if (ac.held->count("proc.run"))
@@ -16012,13 +16024,16 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
     // program_hooks' fill binds it, and never proc.any.
     if (ac.held) {
       const bool runs = ac.held->count("proc.run") && scope_principal(app, prefix).local() &&
-                        scope_principal(app, ac.scope).local();
+                        scope_principal(app, ac.scope).local() && !unregistered_load(ac.scope);
       return std::function<bool(const std::string &)>([has, runs](const std::string &n) {
         if (is_proc_verb(n))
           return runs && has(n);
         return n != kProcAnyToken && has(n);
       });
     }
+    if (unregistered_load(ac.scope)) // as the fill binds it: none
+      return std::function<bool(const std::string &)>(
+          [has](const std::string &n) { return !is_proc_verb(n) && n != kProcAnyToken && has(n); });
     return has;
   };
   return hooks;
