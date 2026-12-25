@@ -51,6 +51,7 @@
 #include <array>
 #include <boost/asio/ssl.hpp>
 #include <openssl/ssl.h>
+#include <tuple>
 #endif
 
 namespace {
@@ -3529,7 +3530,7 @@ namespace asio = boost::asio;
 using asio_tcp = boost::asio::ip::tcp;
 
 // Ends TLS on 127.0.0.1 with IDENTITY's certificate and hands each connection's bytes to the
-// relay at 127.0.0.1:BACKEND. A request whose target is not PATH is answered 404; with SILENT, no
+// relay at 127.0.0.1:BACKEND. A request whose path is not PATH is answered 404; with SILENT, no
 // request is answered (a server that takes TLS and then says nothing). It records each request's
 // first line, its Host and the ALPN protocols the client offered.
 class WssProxy {
@@ -3619,7 +3620,7 @@ private:
       const std::size_t sp = first.find(' ');
       const std::string target = first.substr(sp + 1, first.rfind(' ') - sp - 1);
       boost::system::error_code ec;
-      if (target != proxy._path) {
+      if (target.substr(0, target.find('?')) != proxy._path) {
         static const std::string kNotFound =
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         asio::write(tls, asio::buffer(kNotFound), ec);
@@ -3717,6 +3718,18 @@ private:
   std::vector<std::string> _lines, _hosts, _alpn;
 };
 
+// A build that can't dial wss:// (no libcurl 7.77+ with TLS) skips these; under CVC_REQUIRE_WSS
+// (CI's lanes, which have one) that fails instead.
+#ifdef CVC_REQUIRE_WSS
+#define WSS_OR_SKIP()                                                                              \
+  if (!cvc::state_transport_ws::dials_wss())                                                       \
+  FAIL() << "CVC_REQUIRE_WSS, and this build does not dial wss://"
+#else
+#define WSS_OR_SKIP()                                                                              \
+  if (!cvc::state_transport_ws::dials_wss())                                                       \
+  GTEST_SKIP() << "this build has no libcurl TLS for wss://"
+#endif
+
 std::string wss_url(const WssProxy &p, const std::string &path, const char *host = "localhost") {
   return std::string("wss://") + host + ":" + std::to_string(p.port()) + path;
 }
@@ -3732,8 +3745,7 @@ unsigned short port_of(const std::string &listen_address) {
 // crosses both ways, as over ws://. The proxy saw the path, the Host a browser sends, and an
 // offer of http/1.1 alone (so a site that speaks HTTP/2 too still takes the upgrade).
 TEST(StateTransportWsTest, AWssClientThatTrustsTheRelaysCaJoinsAtItsPathAndExchangesState) {
-  if (!cvc::state_transport_ws::dials_wss())
-    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  WSS_OR_SKIP();
   const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
   cvc::app aA, aB;
   cvc::state_transport_ws tA, tB;
@@ -3773,10 +3785,36 @@ TEST(StateTransportWsTest, AWssClientThatTrustsTheRelaysCaJoinsAtItsPathAndExcha
   tA.stop();
 }
 
+// The URL's userinfo never reaches the Host header or libcurl's URL; a query is sent, as "/?q" when
+// there is no path; a fragment is not.
+TEST(StateTransportWsTest, AWssUrlsUserinfoQueryAndFragmentAreHandledAsABrowserWould) {
+  WSS_OR_SKIP();
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc::state_transport_ws relay;
+  relay.start("127.0.0.1:0", "S", "C");
+  for (const auto &[path, url_tail, request] :
+       {std::tuple<const char *, const char *, const char *>{"/relay-ws", "/relay-ws?room=a#top",
+                                                             "GET /relay-ws?room=a HTTP/1.1"},
+        {"/", "?room=b", "GET /?room=b HTTP/1.1"},
+        {"/", "#top", "GET / HTTP/1.1"}}) {
+    WssProxy proxy(id, port_of(relay.listen_address()), path);
+    cvc::state_transport_ws c;
+    c.set_tls_config({id.ca_pem});
+    const std::string url =
+        "wss://someone:secret@localhost:" + std::to_string(proxy.port()) + url_tail;
+    EXPECT_TRUE(c.connect_to_peer(url, std::chrono::milliseconds(5000)))
+        << url << ": " << c.dial_error();
+    EXPECT_EQ(proxy.request_lines(), std::vector<std::string>{request}) << url;
+    EXPECT_EQ(proxy.hosts(), std::vector<std::string>{"localhost:" + std::to_string(proxy.port())})
+        << url;
+    c.stop();
+  }
+  relay.stop();
+}
+
 // A large frame (bigger than a TLS record and a socket buffer) crosses whole, both ways.
 TEST(StateTransportWsTest, AWssLinkCarriesALargeFrameWhole) {
-  if (!cvc::state_transport_ws::dials_wss())
-    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  WSS_OR_SKIP();
   const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
   cvc::app aA, aB;
   cvc::state_transport_ws tA, tB;
@@ -3813,8 +3851,7 @@ TEST(StateTransportWsTest, AWssLinkCarriesALargeFrameWhole) {
 // A certificate the client does not trust (the system's roots, or another CA) is refused before
 // the upgrade, and dial_error() says why. Nothing reaches the relay.
 TEST(StateTransportWsTest, AWssRelaysUntrustedCertificateIsRefusedWithTheReason) {
-  if (!cvc::state_transport_ws::dials_wss())
-    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  WSS_OR_SKIP();
   const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
   cvc::state_transport_ws relay;
   relay.start("127.0.0.1:0", "S", "C");
@@ -3842,8 +3879,7 @@ TEST(StateTransportWsTest, AWssRelaysUntrustedCertificateIsRefusedWithTheReason)
 
 // A certificate from a CA the client trusts, for another host, is refused for its name.
 TEST(StateTransportWsTest, AWssCertificateForAnotherHostIsRefused) {
-  if (!cvc::state_transport_ws::dials_wss())
-    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  WSS_OR_SKIP();
   const cvc_test::TlsIdentity id = cvc_test::make_identity("relay.example", "DNS:relay.example");
   cvc::state_transport_ws relay;
   relay.start("127.0.0.1:0", "S", "C");
@@ -3866,8 +3902,7 @@ TEST(StateTransportWsTest, AWssCertificateForAnotherHostIsRefused) {
 // no upgrade; a room token's refusal is the relay's 401 body (refusal()); and a server that takes
 // TLS and never answers the upgrade fails the dial at its timeout rather than holding it.
 TEST(StateTransportWsTest, AWssUpgradeIsRefusedOrTimedOutAsAWsOneIs) {
-  if (!cvc::state_transport_ws::dials_wss())
-    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  WSS_OR_SKIP();
   const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
   cvc::state_transport_ws relay;
   relay.set_auth_config({"room-token-0123456789", ""});
@@ -3879,6 +3914,8 @@ TEST(StateTransportWsTest, AWssUpgradeIsRefusedOrTimedOutAsAWsOneIs) {
     c.set_auth_config({"", "room-token-0123456789"});
     EXPECT_FALSE(c.connect_to_peer(wss_url(proxy, "/elsewhere"), std::chrono::milliseconds(5000)));
     EXPECT_EQ(c.dial_error(), "") << "TLS was fine";
+    EXPECT_EQ(c.refusal(), "") << "a 404 is no relay's refusal";
+    EXPECT_EQ(proxy.request_lines(), std::vector<std::string>{"GET /elsewhere HTTP/1.1"});
   }
   {
     cvc::state_transport_ws c;
@@ -3903,8 +3940,7 @@ TEST(StateTransportWsTest, AWssUpgradeIsRefusedOrTimedOutAsAWsOneIs) {
 
 // stop() ends a wss:// link's reader, which waits on the socket in slices, at once.
 TEST(StateTransportWsTest, StopEndsAWssLinkPromptly) {
-  if (!cvc::state_transport_ws::dials_wss())
-    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  WSS_OR_SKIP();
   const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
   cvc::state_transport_ws relay, c;
   relay.start("127.0.0.1:0", "S", "C");

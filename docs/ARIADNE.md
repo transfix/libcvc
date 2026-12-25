@@ -11038,6 +11038,11 @@ relay:
     'example.com'` (libcurl's words). A required block fails the load with it; an optional block runs on, its
     `relay.status` `unreachable: could not reach wss://...: the relay's certificate failed
     verification: ...`, and is dialed again as any unreachable relay is.
+  - The CA is the CA alone. A `--relay-ca` or `ca:` file that can't be read or is empty is an
+    error (it would mean the default roots). A libcurl whose TLS can't take a CA from memory
+    (GnuTLS, and others, in some builds) fails the dial rather than fall back to the system's
+    roots: `could not reach wss://...: this build's libcurl (GnuTLS/3.8.3) can't verify against a
+    relay's own CA; dial grpcs://`.
   - A build without libcurl 7.77 or later, or with a libcurl without TLS, refuses `wss://` before
     it dials: `relay: wss://...: this build has no TLS for a relay's WebSocket (...)`. The
     capability `relay.wss` (§5.7) says whether a host dials it, so a document can ask

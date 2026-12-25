@@ -1708,7 +1708,8 @@ std::shared_ptr<relay_session> attach_host_relay(cvc::app &app, AppRuntime &rt,
   }
   cli.credential = o.relay_credential;
   if (!o.relay_ca.empty()) {
-    if (!read_file(o.relay_ca, cli.ca_pem) && cli.ca_pem.empty()) {
+    // An empty file is no CA: for wss:// it would mean the system's roots (as a block's ca:).
+    if (!read_file(o.relay_ca, cli.ca_pem) || cli.ca_pem.empty()) {
       error = "--relay-ca: cannot read '" + o.relay_ca + "'";
       return nullptr;
     }

@@ -60,6 +60,8 @@
 #define CVC_WS_TLS 1
 #ifndef _WIN32
 #include <poll.h>
+#include <pthread.h> // sigpipe_held
+#include <signal.h>
 #include <sys/socket.h>
 #endif
 #endif
@@ -451,6 +453,45 @@ void send_promptly(tcp::socket &s) {
 }
 
 #ifdef CVC_WS_TLS
+// SIGPIPE held off this thread for one libcurl call that may write to the socket: a libcurl before
+// 7.87 with OpenSSL has OpenSSL write to it without MSG_NOSIGNAL, so a peer that has gone would end
+// the process (a host does not ignore SIGPIPE). A SIGPIPE the call raised is taken before the mask
+// goes back; one already pending is left. (On Windows there is no SIGPIPE.)
+class sigpipe_held {
+public:
+#ifndef _WIN32
+  sigpipe_held() {
+    sigemptyset(&_pipe);
+    sigaddset(&_pipe, SIGPIPE);
+    _was_pending = pending();
+    pthread_sigmask(SIG_BLOCK, &_pipe, &_old);
+  }
+  ~sigpipe_held() {
+    if (!_was_pending && pending()) {
+      int sig = 0;
+      sigwait(&_pipe, &sig);
+    }
+    pthread_sigmask(SIG_SETMASK, &_old, nullptr);
+  }
+#else
+  sigpipe_held() {}
+#endif
+  sigpipe_held(const sigpipe_held &) = delete;
+  sigpipe_held &operator=(const sigpipe_held &) = delete;
+
+private:
+#ifndef _WIN32
+  static bool pending() {
+    sigset_t p;
+    sigemptyset(&p);
+    sigpending(&p);
+    return sigismember(&p, SIGPIPE) == 1;
+  }
+  sigset_t _pipe, _old;
+  bool _was_pending = false;
+#endif
+};
+
 // A dialed wss:// connection's bytes, under its Beast WebSocket as a ws:// connection's socket is:
 // a TLS session libcurl made and verified (tls_connect), read with curl_easy_recv and written
 // with curl_easy_send. Its reader and its writers are different threads and an easy handle is not
@@ -464,7 +505,10 @@ public:
   tls_stream(CURL *h, executor_type ex) : _h(h), _ex(ex) {
     curl_easy_getinfo(_h, CURLINFO_ACTIVESOCKET, &_sock);
   }
-  ~tls_stream() { curl_easy_cleanup(_h); } // and the socket with it
+  ~tls_stream() { // and the socket with it, after its close_notify
+    sigpipe_held held;
+    curl_easy_cleanup(_h);
+  }
   tls_stream(const tls_stream &) = delete;
   tls_stream &operator=(const tls_stream &) = delete;
 
@@ -503,6 +547,7 @@ public:
         CURLcode rc;
         {
           std::lock_guard<std::mutex> lk(_mu);
+          sigpipe_held held; // a read may write (an alert, a key update's answer)
           rc = curl_easy_recv(_h, b.data(), b.size(), &n);
         }
         if (rc == CURLE_OK) {
@@ -545,6 +590,7 @@ public:
         CURLcode rc;
         {
           std::lock_guard<std::mutex> lk(_mu);
+          sigpipe_held held;
           rc = curl_easy_send(_h, p, left, &n);
         }
         if (rc == CURLE_AGAIN) {
@@ -687,15 +733,30 @@ CURL *tls_connect(const std::string &host, const std::string &port, const std::s
     curl_easy_setopt(h, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
 #endif
   } else {
-    // The relay's own CA alone: the bundle file and directory and the system's store left out.
+    // The relay's own CA alone: the bundle file and directory and the system's store left out. A
+    // TLS backend that can't take a CA from memory (GnuTLS and others, in some libcurls) refuses
+    // the option, and the dial fails: it never verifies against the system's roots instead.
     curl_blob blob{const_cast<char *>(ca_pem.data()), ca_pem.size(), CURL_BLOB_COPY};
-    curl_easy_setopt(h, CURLOPT_CAINFO_BLOB, &blob);
+    if (curl_easy_setopt(h, CURLOPT_CAINFO_BLOB, &blob) != CURLE_OK) {
+      const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+      why = std::string("this build's libcurl (") +
+            (v && v->ssl_version ? v->ssl_version : "its TLS") +
+            ") can't verify against a relay's own CA; dial grpcs://";
+      curl_easy_cleanup(h);
+      return nullptr;
+    }
+    curl_easy_setopt(h, CURLOPT_CAINFO, static_cast<char *>(nullptr));
     curl_easy_setopt(h, CURLOPT_CAPATH, static_cast<char *>(nullptr));
   }
-  const CURLcode rc = curl_easy_perform(h);
+  CURLcode rc;
+  {
+    sigpipe_held held; // the handshake writes, as tls_stream's sends do
+    rc = curl_easy_perform(h);
+  }
   curl_easy_setopt(h, CURLOPT_ERRORBUFFER, static_cast<char *>(nullptr)); // `detail` goes out
   if (rc != CURLE_OK) {
     why = tls_failure(rc, detail);
+    sigpipe_held held;
     curl_easy_cleanup(h);
     return nullptr;
   }
@@ -1130,9 +1191,12 @@ bool split_host_port(const std::string &hp, std::string &host, std::string &port
   return true;
 }
 
-// "ws://host:port/path", "wss://host:port/path", "host:port/path", or "host:port" -> host, port,
-// target, and whether it is wss:// (`tls`, whose port defaults to 443); the host may be an IPv6
-// address in brackets ("ws://[::1]:7702/"). Returns false for an empty host.
+// "ws://host:port/path?query", "wss://host:port/path", "host:port/path", or "host:port" -> host,
+// port, target, and whether it is wss:// (`tls`, whose port defaults to 443); the host may be an
+// IPv6 address in brackets ("ws://[::1]:7702/"). The authority ends at the first '/', '?' or '#',
+// and a "user@" in it is dropped, so it reaches neither the Host header nor libcurl's URL. The
+// target is the path and query ("/" when there is no path: "/?query" for a query alone), and a
+// "#fragment" is dropped. Returns false for an empty host.
 bool parse_ws_url(const std::string &url, std::string &host, std::string &port, std::string &target,
                   bool &tls) {
   std::string s = url;
@@ -1141,10 +1205,15 @@ bool parse_ws_url(const std::string &url, std::string &host, std::string &port, 
     s = s.substr(6);
   else if (s.rfind("ws://", 0) == 0)
     s = s.substr(5);
-  auto slash = s.find('/');
-  std::string hostport = (slash == std::string::npos) ? s : s.substr(0, slash);
-  target = (slash == std::string::npos) ? std::string("/") : s.substr(slash);
-  return split_host_port(hostport, host, port, tls ? "443" : "80");
+  const std::size_t end = s.find_first_of("/?#");
+  std::string authority = s.substr(0, end);
+  std::string rest = end == std::string::npos ? std::string() : s.substr(end);
+  if (const std::size_t hash = rest.find('#'); hash != std::string::npos)
+    rest.erase(hash);
+  if (const std::size_t at = authority.rfind('@'); at != std::string::npos)
+    authority.erase(0, at + 1);
+  target = rest.empty() ? std::string("/") : rest[0] == '?' ? "/" + rest : rest;
+  return split_host_port(authority, host, port, tls ? "443" : "80");
 }
 
 } // namespace

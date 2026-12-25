@@ -1313,9 +1313,11 @@ closes; a `load:` module's is not joined, and the reader warns.
   does: gRPC's for `grpcs://`, and for `wss://` the system's, which the host's `https://` requests
   use (a browser page's own). It must name the URL's host or address. A certificate that does not
   is a relay that could not be reached, with the reason after the URL, as in `could not reach
-  wss://relay.example/relay-ws: the relay's certificate failed verification: ...`. A host that
-  cannot dial `wss://` at all refuses such a URL as malformed, and its capability `relay.wss`
-  (§11.9) does not hold.
+  wss://relay.example/relay-ws: the relay's certificate failed verification: ...`. A `ca` (or
+  `--relay-ca`) that can't be read or is empty is an error. A host that cannot verify against
+  the given CA alone fails the dial the same way, and never verifies against default roots in
+  its place. A host that cannot dial `wss://` at all refuses such a URL as malformed, and its
+  capability `relay.wss` (§11.9) does not hold.
 - **The join** is made at the load, before `init:` runs, except when it waits for a credential's
   token (`token: credential:NAME` or `oidc:NAME`), or the host cannot wait (a browser page): those
   are begun at the load and made from the frames.
