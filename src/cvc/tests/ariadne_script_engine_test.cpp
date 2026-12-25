@@ -972,6 +972,51 @@ TEST_F(ScriptEngineTest, ASlicedCallsCallsAndAwaitsAreTheProgramsOwn) {
   EXPECT_EQ(val(app, "ui.se.q"), "") << "refused";
 }
 
+// ARIADNE_STDIO.md 5.10: a sliced call's calls run in the calling program's own process, so there a
+// guest may not spawn (the child would get that process's verbs), nor run a program.
+TEST_F(ScriptEngineTest, ASlicedCallNeitherSpawnsNorRunsPrograms) {
+  cvc::app app;
+  AppRuntime art(app, "ui.se");
+  ScriptLane &lane = art.use_script_engine(engine);
+  std::vector<std::string> got;
+  lane.export_activation("stub-spawns", [&](std::span<const se::value_t>) {
+    return std::make_shared<ScriptedActivation>([&](ScriptSlice &s, int n) {
+      if (n > 0)
+        got.push_back(s.failed() ? s.error() : text_of(s.reply()));
+      const se::value_t child(std::string("(state-set \"c\" \"ran\")"));
+      switch (n) {
+      case 0:
+        s.call("spawn", {child});
+        break;
+      case 1:
+        s.call("spawn-isolated", {child});
+        break;
+      case 2:
+        s.call("proc-run", {se::value_t(std::string("git"))});
+        break;
+      default:
+        s.finish(se::value_t(std::string("done")));
+      }
+    });
+  });
+  bool ended = false;
+  std::string how = "unset";
+  art.run_program("(state-set \"r\" (stub-spawns))", [&](const std::string &h) {
+    ended = true;
+    how = h;
+  });
+  drain_until(art, [&] { return ended; });
+  art.drain();
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(val(app, "ui.se.r"), "done");
+  ASSERT_EQ(got.size(), 3u);
+  for (const std::string &g : got) {
+    EXPECT_NE(g.find("PermissionError"), std::string::npos) << g;
+    EXPECT_NE(g.find("never runs programs"), std::string::npos) << g;
+  }
+  EXPECT_EQ(val(app, "ui.se.c"), "") << "no child ran";
+}
+
 // An activation's lock (ActivationOptions::lock) is a with-lock key under the document's prefix.
 // While a program holds it, an activation started with it and a program's sliced call of an
 // export with it both wait, and run once the program lets go.

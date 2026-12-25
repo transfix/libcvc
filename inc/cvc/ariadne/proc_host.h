@@ -68,6 +68,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cvc {
@@ -99,7 +100,8 @@ inline constexpr const char *kProcAllowAnyFlag = "--proc-allow-any";
 
 // One --proc-* flag of kProcValueFlags with its value, into `config`: "" or what is wrong with the
 // value (a limit's number or size, read as a policy file's line reads it). A line or a file is
-// only kept here; enable_proc reads it.
+// only kept here; enable_proc reads it. A --proc-allow or --proc-env value is UTF-8: on Windows,
+// where a host's argv is in the ANSI code page, its text is found again in the wide command line.
 std::string apply_proc_flag(ProcHostConfig &config, const std::string &flag,
                             const std::string &value);
 
@@ -165,6 +167,12 @@ struct ProcEvent {
 // cut at 256 bytes, the line at 4 KiB: arisrv's record of unchecked text. A local host never logs
 // them, since they may hold the user's data.
 std::string proc_event_line(const ProcEvent &event, bool with_args);
+
+// Text from a document for one line of a host's log, escaped as proc_event_line escapes what it
+// writes (each control character, line or paragraph separator, bidi control, '"' and byte that is
+// not UTF-8 as \xNN, a backslash doubled), cut at `cap` bytes: arisrv's server-document warnings,
+// which can carry text a client sent, so that none starts a line of its own.
+std::string log_line_text(std::string_view text, std::size_t cap = 16384);
 
 // What ran, for an exit summary: "<K> programs run, <U> through unbounded lines".
 std::string proc_starts_line(const ProcHostStatus &status);

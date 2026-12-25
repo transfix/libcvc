@@ -54,6 +54,14 @@ using steady = std::chrono::steady_clock;
 // allows: an engine's code, a WASM guest above all, never runs programs (ARIADNE_STDIO.md 5.10).
 constexpr const char *kNoPrograms = "a guest never runs programs (ARIADNE_STDIO.md 5.10)";
 
+// What a guest may not call where its calls run in a program's own process (an exported call, a
+// read lane's call_now): a proc-* verb, and spawn and spawn-isolated, whose child would get that
+// process's verbs. An activation's own process (ScriptLane::start) is marked instead
+// (LaneProcess::no_programs), so its children have none.
+bool starts_programs(const std::string &name) {
+  return is_proc_verb(name) || name == "spawn" || name == "spawn-isolated";
+}
+
 // ── settings ────────────────────────────────────────────────────────────────────────────────────
 
 // The unsigned integer at `key`; `fallback` when it is missing or unparsable.
@@ -472,8 +480,8 @@ void ScriptSlice::call(std::string function, std::vector<se::value_t> args) {
 }
 
 bool ScriptSlice::call_now(const std::string &function, std::span<const se::value_t> args) {
-  if (!env_ || is_proc_verb(function) || (may_call_ && !(*may_call_)(function)))
-    return false; // a proc-* verb: call() refuses it (kNoPrograms)
+  if (!env_ || starts_programs(function) || (may_call_ && !(*may_call_)(function)))
+    return false; // a proc-* verb, spawn: call() refuses it (kNoPrograms)
   const se::value_t *fn = env_->lookup(function);
   const se::native_fn *native = fn ? std::get_if<se::native_fn>(&fn->v) : nullptr;
   if (!native)
@@ -693,6 +701,7 @@ int ScriptLane::start(std::shared_ptr<ScriptActivation> activation, ActivationOp
 
   LaneProcess p;
   p.program = program(!lock.empty());
+  p.no_programs = true; // ARIADNE_STDIO.md 5.10: nor any child it spawns
   p.name = options.name.empty() ? language_ + "/activation" : std::move(options.name);
   p.lane = options.lane;
   p.scope = std::move(options.scope);
@@ -849,6 +858,10 @@ public:
       const se::value_t *fn = env_ ? env_->lookup(s.function_) : nullptr;
       if (!fn) {
         ActivationRunner::refuse(s, "NameError", s.function_ + ": no such function here");
+        return false;
+      }
+      if (starts_programs(s.function_)) { // spawn: its child would get this process's verbs
+        ActivationRunner::refuse(s, "PermissionError", s.function_ + ": " + kNoPrograms);
         return false;
       }
       ask("call", *fn, se::make_list(std::move(s.args_)), true);

@@ -370,11 +370,16 @@ std::string ArgPattern::compile(std::string_view word, ArgPattern &out) {
     if (segs[i].kind == Kind::path) {
       if (i + 1 != segs.size())
         return "{path} must end its word";
-      // Only literal text before it, so the path starts at a fixed offset (path_offset) and the
-      // host checks where the right text leads (check_path_under).
-      for (std::size_t j = 0; j < i; ++j)
+      // Only literal text before it, so the path starts at a fixed offset (path_offset), and no
+      // separator in that text: the host checks the argument from each place in it
+      // (check_path_under), which a folder named there would escape.
+      for (std::size_t j = 0; j < i; ++j) {
         if (segs[j].kind != Kind::literal)
           return "{path} must follow literal text only, or stand alone";
+        if (segs[j].text.find_first_of("/\\") != std::string::npos)
+          return "the text before {path} may not hold '/' or '\\' (name the folder by cwd "
+                 "instead)";
+      }
     }
     if (i > 0 && segs[i - 1].kind != Kind::literal)
       return "two placeholders side by side (" + std::string(word) +
@@ -572,6 +577,11 @@ std::string ProcPolicy::add_env(std::string_view spec) {
     value = std::string(spec.substr(eq + 1));
     if (value->find('\0') != std::string::npos)
       return "an environment value holding a NUL";
+    // UTF-8, as the program gets it (Windows widens it): text in another encoding would arrive
+    // changed, as a host's narrow argv on Windows is (the ANSI code page).
+    for (std::size_t i = 0; i < value->size();)
+      if (decode_utf8(*value, i) < 0)
+        return "an environment value that is not UTF-8";
   }
   for (auto &e : env_)
     if (e.first == name) {
@@ -777,12 +787,30 @@ std::string check_path_under(const fs::path &root, std::string_view rel) {
   const fs::path base = fs::canonical(root, ec);
   if (ec)
     return path_utf8(root) + ": " + ec.message();
-  const fs::path p = utf8_path(rel); // the argument is UTF-8, on Windows too
+  fs::path p;
+  try {
+    p = utf8_path(rel); // the argument is UTF-8, on Windows too
+  } catch (const std::exception &) {
+    return "a path that is not UTF-8";
+  }
   if (p.is_absolute() || p.has_root_name() || p.has_root_directory())
     return quoted + " is not a relative path";
-  // One component at a time: one that is there is resolved (a link followed), so `..` after it
-  // leaves where the link led; one that is a link to nothing is refused, since the program would
-  // create its target, wherever that is; past the first that is not there, the rest is lexical.
+  // No '..': after a link the system climbs from where the link led, while Windows drops `x\..`
+  // as text first; and past a component that is not there nothing is looked up.
+  for (const fs::path &part : p) {
+    if (part == "..")
+      return quoted + " holds '..'";
+#if defined(_WIN32)
+    // Windows drops a trailing space from the last component only, and a trailing dot from every
+    // one, so the program and a check of one component at a time would read different names.
+    const std::wstring &w = part.native();
+    if (w != L"." && !w.empty() && (w.back() == L' ' || w.back() == L'.'))
+      return quoted + " has a name that ends in a space or a dot";
+#endif
+  }
+  // One component at a time: one that is there is resolved (a link followed); one that is a link
+  // to nothing is refused, since the program would create its target, wherever that is; past the
+  // first that is not there, the rest names what is not there yet, under the last that is.
   fs::path at = base;
   bool there = true;
   for (const fs::path &part : p) {
@@ -793,19 +821,19 @@ std::string check_path_under(const fs::path &root, std::string_view rel) {
       const fs::file_status st = fs::symlink_status(next, ec); // not there: ec may be set too
       if (st.type() == fs::file_type::not_found) {
         there = false;
-        next = next.lexically_normal();
       } else if (ec) {
         return quoted + ": " + ec.message();
       } else {
         next = fs::canonical(next, ec);
         if (ec)
-          return quoted + " holds a link to something not there: where it leads can't be checked";
+          return ec == std::errc::no_such_file_or_directory && fs::is_symlink(st)
+                     ? quoted + " holds a link to something not there: where it leads can't be "
+                                "checked"
+                     : quoted + ": " + ec.message();
+        if (!is_under(next, base))
+          return quoted + " leads out of the working folder";
       }
-    } else {
-      next = next.lexically_normal();
     }
-    if (!is_under(next, base))
-      return quoted + " leads out of the working folder";
     at = next;
   }
   return std::string();

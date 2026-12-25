@@ -61,7 +61,8 @@ std::shared_ptr<ProgramContext> ProgramHost::make_context(
     cvc::state_exec::async_host &host, std::optional<double> lock_default_timeout,
     std::shared_ptr<const NotifyScope> notify,
     std::shared_ptr<cvc::state_exec::frame_account> account,
-    std::shared_ptr<const std::set<std::string>> held, cvc::state_exec::exec_group *group) {
+    std::shared_ptr<const std::set<std::string>> held, cvc::state_exec::exec_group *group,
+    bool no_programs, std::shared_ptr<const ProcGrant> proc_grant) {
   namespace se = cvc::state_exec;
   auto pc = std::make_shared<ProgramContext>();
   pc->proc = se::make_process();
@@ -79,6 +80,8 @@ std::shared_ptr<ProgramContext> ProgramHost::make_context(
   pc->notify = std::move(notify);
   pc->account = std::move(account); // under a mounts: entry: its frame budget
   pc->held = std::move(held);       // ... and what its mount holds (ARIADNE_SHELL.md 4.5)
+  pc->no_programs = no_programs;    // ... and whether it may run programs (ARIADNE_STDIO.md 5.10)
+  pc->proc_grant = std::move(proc_grant); // ... and which, in a mount
   finish(*pc, group);
   return pc;
 }
@@ -279,7 +282,8 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
 cvc::state_exec::spawn_setup
 ProgramHost::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                          std::shared_ptr<const NotifyScope> notify,
-                         std::shared_ptr<const std::set<std::string>> held,
+                         std::shared_ptr<const std::set<std::string>> held, bool no_programs,
+                         std::shared_ptr<const ProcGrant> proc_grant,
                          cvc::state_exec::exec_group *group, std::vector<int> *record) {
   namespace se = cvc::state_exec;
   // Everything from the parent's context (td 4.15), nothing by path: no tree walk, so it is safe on
@@ -306,6 +310,8 @@ ProgramHost::spawn_child(const cvc::state_exec::intrinsics_context &parent,
   pc->scope = parent.root_path;
   pc->notify = std::move(notify); // its parent's: the mounts' names are the host thread's
   pc->held = std::move(held);     // ... and its grants, for the same reason
+  pc->no_programs = no_programs;  // ... and whether it may run programs
+  pc->proc_grant = std::move(proc_grant);
   finish(*pc, group);
   // Recorded where it runs, so its host reaps it once it finishes: its process keeps `pc` alive. A
   // child it forks shares `pc`, which the fork's process keeps alive too (process::keep_alive).

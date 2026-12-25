@@ -7,9 +7,9 @@
 // only: a WebAssembly build has no other program to start, so there self_path() is empty,
 // spawn_detached() fails and run() starts nothing.
 //
-// Every string here is UTF-8: a program's arguments, its environment and the text of a path. On
-// Windows that is not what std::filesystem::path::string() gives (the ANSI code page), so a path's
-// text is taken with path_utf8 and a path made from text with utf8_path.
+// Every string given here is UTF-8: a program's arguments, its environment and the text of a path.
+// On Windows that is not what std::filesystem::path::string() gives (the ANSI code page), so a
+// path's text is taken with path_utf8 and a path made from text with utf8_path.
 
 #include <cstddef>
 #include <filesystem>
@@ -68,6 +68,16 @@ std::vector<std::string> split_windows_command_line(std::string_view line);
 // on Windows.
 bool is_windows_batch_file(const std::filesystem::path &path);
 
+// Windows: the first character of the UTF-8 `arg` that a program reading its command line in the
+// ANSI code page (a C main(), not wmain) would get as ASCII punctuation or a space by Windows'
+// best-fit conversion: in code page 1252, U+FF0F as '/', U+FF3C as '\', U+FF0E as '.', U+FF1A as
+// ':', U+FF0D as '-' and U+FF02 as '"'. A check made on the UTF-8 text does not hold for what such
+// a program reads, so a policy refuses the argument. Checked in the process's code page and the
+// system's (a program without a UTF-8 manifest gets the system's). 0 when there is none (a letter
+// or digit, or '?' for a character the code page lacks, is no such character), and always on
+// POSIX, where a program gets its arguments' bytes as they are.
+char32_t best_fit_ascii(std::string_view arg);
+
 // ---- finding a program -----------------------------------------------------------------------
 
 // `name` as a program: an absolute path to a regular file as it is; a bare name (no '/' or '\')
@@ -93,6 +103,9 @@ struct RunRequest {
   double timeout = 30;               // seconds, then it is stopped; 0 or below: none
   std::size_t max_output = 1u << 20; // bytes kept of each of stdout and stderr
   double kill_grace = 2;             // POSIX: seconds from SIGTERM to SIGKILL when it is stopped
+  // Tests only: on Linux, the child skips close_range and closes what /proc/self/fd lists, as it
+  // does where close_range fails (a kernel before 5.9, a seccomp filter), so that path is run.
+  bool close_by_listing = false;
 };
 
 // How it went.
@@ -116,7 +129,9 @@ struct RunResult {
 // Run `req.program` with `req.args` and wait for it, as Python's
 // subprocess.run(capture_output=True) does, with no shell. It gets three pipes and nothing else: on
 // POSIX the descriptors above 2 are closed (close_range on Linux, closefrom on the BSDs, a loop on
-// macOS and Haiku, which on macOS stops at 65536) and every signal's default and mask are
+// macOS and Haiku, which on macOS stops at 65536; on Linux, where close_range fails, as on a kernel
+// before 5.9 or under a seccomp filter, each descriptor /proc/self/fd lists, else a loop that stops
+// at 65536) and every signal's default and mask are
 // restored; on Windows only its three pipe ends are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
 // and it has no window of its own. It runs in a group of its own (POSIX: setsid; Windows: a job
 // object that kills it and its children when closed, and a new process group), so a Ctrl-C at the

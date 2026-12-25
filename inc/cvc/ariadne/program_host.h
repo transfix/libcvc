@@ -52,6 +52,8 @@ class scheduler_base;
 
 namespace cvc::ariadne {
 
+struct ProcGrant; // proc_host.h
+
 // ARIADNE.md §5.24: what a program's notify verbs take from its host: the scope it runs in, the
 // source the feed names for it and a copy of the mounts' names. The Runtime takes it on the host
 // thread, where the mounts' names are written, when the program's context is made; a spawned
@@ -86,6 +88,15 @@ struct ProgramContext {
   // answers from, taken when the context is made; null: the document's own scope. Its children's
   // too.
   std::shared_ptr<const std::set<std::string>> held;
+  // ARIADNE_STDIO.md 5.10: it runs no program, so the hooks bind no proc-* verb and has? says false
+  // for them: a guest's activation (LaneProcess::no_programs), a load whose mount was never
+  // registered (a repeated load:'s instance, which holds no grant of its own), and every child
+  // either starts. Worked out where the context is made, on the host thread; its children's too.
+  bool no_programs = false;
+  // The lines a mount's proc.run grant covers (ARIADNE_STDIO.md 5.10), which its proc-run is bound
+  // with: taken where the context is made, on the host thread; null where `held` has no proc.run.
+  // Its children's too.
+  std::shared_ptr<const ProcGrant> proc_grant;
   // ARIADNE_SHELL.md 4.12 a sandboxed program's channel policy (ictx.channels points at it), kept
   // as long as the context; null for a local one, which uses its host's.
   std::shared_ptr<const cvc::state_exec::channel_policy> sandbox_channels;
@@ -154,7 +165,8 @@ public:
                std::shared_ptr<const NotifyScope> notify,
                std::shared_ptr<cvc::state_exec::frame_account> account,
                std::shared_ptr<const std::set<std::string>> held,
-               cvc::state_exec::exec_group *group);
+               cvc::state_exec::exec_group *group, bool no_programs = false,
+               std::shared_ptr<const ProcGrant> proc_grant = nullptr);
 
   // A context's environment: the intrinsics, the hooks' fill for `group`, the sandbox (confine)
   // and has?, which says false for every verb the sandbox refuses.
@@ -177,10 +189,12 @@ public:
   // fields, its channel policy and resource scope, and its spawn context. Nothing is read by
   // path, so it is safe on the pumping thread. `group` is where the parent runs (its environment
   // is filled for it), and each child it and its forks start is pushed onto `record`, which
-  // outlives them.
+  // outlives them. `held`, `no_programs` and `proc_grant` are the parent context's.
   cvc::state_exec::spawn_setup spawn_child(const cvc::state_exec::intrinsics_context &parent,
                                            std::shared_ptr<const NotifyScope> notify,
                                            std::shared_ptr<const std::set<std::string>> held,
+                                           bool no_programs,
+                                           std::shared_ptr<const ProcGrant> proc_grant,
                                            cvc::state_exec::exec_group *group,
                                            std::vector<int> *record);
 
