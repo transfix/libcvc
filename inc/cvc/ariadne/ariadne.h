@@ -270,6 +270,9 @@ public:
   // one with the focus, the pointer to the one whose window it is over (ARIADNE_SHELL.md 4.6). An
   // event the host's UI took (InputEvent::ui) goes only there, never to the document's own.
   void post_input(const InputEvent &ev);
+  // The host's window lost the keyboard focus: the keys post_input saw go down and not up are let
+  // go, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6). Host thread.
+  void post_focus_lost();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
   // on_signal: programs: the scripting engines' hooks, for AppRuntime (script_engine.h). Each

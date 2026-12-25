@@ -80,9 +80,11 @@ bool parse_canvas_gradient(std::string_view s, CanvasGradient &out, std::string 
 // The colour at t along it (the first and last colours outside them).
 CanvasColor canvas_gradient_color(const CanvasGradient &g, float t);
 
+// Off is `none` (no paint). Not `None`: X11 <X11/X.h> defines `None` as a macro, and widget.h,
+// which X11 translation units include, includes this header (BorderShow in widget.h says the same).
 struct CanvasPaint {
-  enum class Kind { None, Color, Gradient };
-  Kind kind = Kind::None;
+  enum class Kind { Off, Color, Gradient };
+  Kind kind = Kind::Off;
   CanvasColor color;
   CanvasGradient gradient;
 };
@@ -138,7 +140,8 @@ enum class CanvasKind {
 enum class CanvasCap { Butt, Round, Square };
 enum class CanvasJoin { Miter, Round, Bevel };
 enum class CanvasRule { NonZero, EvenOdd };
-enum class CanvasHitMode { Auto, Box, None, Whole };
+// Off is `hit: none` (Off, not None, as CanvasPaint says why).
+enum class CanvasHitMode { Auto, Box, Off, Whole };
 enum class CanvasAnchor { Start, Middle, End };
 enum class CanvasBaseline { Top, Middle, Bottom };
 
