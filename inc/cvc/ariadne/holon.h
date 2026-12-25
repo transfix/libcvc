@@ -482,6 +482,9 @@ public:
   // With physics: PID's energy now (on a client, the local avatar's is its prediction). False
   // without physics or for a pid with no body.
   bool energy(const std::string &pid, avatar_energy &out) const;
+  // SERVER: PID's reserve set to JOULES (a holon built again carries its avatars' reserves on:
+  // restart_server_holon). False for a pid with no avatar in the world (none, or driving).
+  bool set_reserve(const std::string &pid, double joules);
   // With physics: the room's shared reserve (ARIADNE_WORLDS.md section 18.13), the one every
   // battery refills from. The server runs it; a client's follows the server's
   // (apply_shared_reserve). False without physics.
@@ -490,6 +493,9 @@ public:
   // battery's ask its refills give (our prediction's refills get the same). A tick no newer than
   // the last one applied is a no-op. Ignored on a server or without physics.
   void apply_shared_reserve(std::uint64_t server_tick, double level, double share);
+  // SERVER: the room's shared reserve set to JOULES (held to its capacity), as set_reserve sets a
+  // battery's (a holon built again carries it on). False without physics or with it off.
+  bool set_shared_reserve(double joules);
   // With physics: PID's motion as of its last drive (walker@2: walking, wading or swimming; always
   // walking under walker@1). False without physics or for a pid with no body.
   bool motion(const std::string &pid, avatar_motion &out) const;
