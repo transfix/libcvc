@@ -5101,8 +5101,14 @@ void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
     }
     return;
   }
-  // The colour, under a picture's margins and its transparent pixels, and alone until it loads.
+  // The colour, under a picture's margins and its transparent pixels, and alone until it loads;
+  // under a canvas (ARIADNE_CANVAS.md 5.1), drawn over all of it.
   dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(w, h), rgb(look.color));
+  if (look.show == ari::MainWindowShow::Canvas) {
+    if (mw.canvas)
+      draw_main_canvas(*mw.canvas);
+    return;
+  }
   if (look.show == ari::MainWindowShow::Color || mw.image.empty())
     return;
   int W = 0, H = 0;

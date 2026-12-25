@@ -318,6 +318,10 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
     bw = c.box_w;
     bh = c.box_h;
   }
+  if (ctx.box_w > 0.0f && ctx.box_h > 0.0f) { // the main window's
+    bw = ctx.box_w;
+    bh = ctx.box_h;
+  }
   if (!have_view)
     view = CanvasView{0.0, 0.0, bw, bh};
   const bool y_up = o.y_up;
@@ -416,7 +420,7 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
       write<std::string>(ctx.app, at + ".error", error);
   }
 
-  const CanvasEvent e = ctx.backend.canvas(w.label.c_str(), spec);
+  const CanvasEvent e = ctx.draw ? ctx.draw(spec) : ctx.backend.canvas(w.label.c_str(), spec);
   if (e.box_w > 0.0f && e.box_h > 0.0f && (e.box_w != bw || e.box_h != bh)) {
     c.box_w = e.box_w;
     c.box_h = e.box_h;
@@ -424,6 +428,8 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
                           o.fit, y_up);
   }
   CanvasEmitted out;
+  out.status = status;
+  out.error = error;
   if (ctx.disabled) {
     c.pressing = false;
     return out;

@@ -1686,7 +1686,7 @@
       "description": "What the main window shows behind every window (docs/roadmap/ARIADNE_SHELL.md 4.14, docs/ARIADNE.md §5.31): the literal fields are the defaults for the leaves of the bind: subtree, which is read each frame.",
       "properties": {
         "bind": {"$ref": "#/$defs/string", "description": "The state subtree its leaves are read from."},
-        "show": {"enum": ["scene", "image", "video", "color", "colour", "gradient"]},
+        "show": {"enum": ["scene", "image", "video", "color", "colour", "gradient", "canvas"]},
         "image": {
           "anyOf": [
             {"$ref": "#/$defs/string"},
@@ -1739,6 +1739,34 @@
                 ]
               }
             }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        },
+        "canvas": {
+          "type": "object",
+          "description": "show: canvas's display list, drawn behind every window (docs/roadmap/ARIADNE_CANVAS.md 5.1): bind, view, fit and y_up are leaves; the handlers, pick:, pointer: and tooltip: are the document's own, run in its scope with a canvas:'s event, for the pointer over no window.",
+          "properties": {
+            "bind": {"$ref": "#/$defs/string", "description": "The state key of its display list, as a canvas:'s bind:."},
+            "view": {
+              "anyOf": [
+                {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                {"$ref": "#/$defs/string"}
+              ],
+              "description": "The canvas units the main window shows, [x, y, w, h]; or a key or an expression read each frame giving \"x,y,w,h\". The main window's px by default."
+            },
+            "fit": {"enum": ["contain", "cover", "fill"]},
+            "y_up": {"$ref": "#/$defs/flag"},
+            "pick": {"$ref": "#/$defs/string", "description": "As a canvas:'s pick:."},
+            "pointer": {"$ref": "#/$defs/string", "description": "As a canvas:'s pointer:."},
+            "on": {"$ref": "#/$defs/program", "description": "Run after a pick's writes."},
+            "tooltip": {"$ref": "#/$defs/scalar"},
+            "on_click": {"$ref": "#/$defs/program"},
+            "on_hover": {"$ref": "#/$defs/program"},
+            "on_hover_end": {"$ref": "#/$defs/program"},
+            "on_drag": {"$ref": "#/$defs/program"},
+            "on_drag_start": {"$ref": "#/$defs/program"},
+            "on_drag_end": {"$ref": "#/$defs/program"}
           },
           "patternProperties": {"^x-": true},
           "additionalProperties": false

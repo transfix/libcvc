@@ -1,15 +1,17 @@
 #ifndef CVC_ARIADNE_MAIN_WINDOW_H
 #define CVC_ARIADNE_MAIN_WINDOW_H
 // What the main window shows while no application has taken it over (docs/ARIADNE.md §5.31,
-// docs/roadmap/ARIADNE_SHELL.md 4.14): the document's 3D scene, a picture, a video, a colour, or a
-// gradient at an angle. A document names it in its top-level `main_window:` block: literal fields,
+// docs/roadmap/ARIADNE_SHELL.md 4.14): the document's 3D scene, a picture, a video, a colour, a
+// gradient at an angle, or a display list (docs/roadmap/ARIADNE_CANVAS.md 5.1). A document names it in its top-level `main_window:` block: literal fields,
 // and a state subtree (`bind:`) whose leaves win over them, read each frame. `override` is the
 // user's answer to an application that asks to take the main window over.
 //
 // Pure: the description, its leaves (the subtree's keys, which a saver keeps and writes back),
 // and the geometry a backend draws (the gradient's bands, a picture's quads for each fit).
 #include <array>
+#include <cvc/ariadne/canvas.h> // CanvasFit, CanvasView: show: canvas's leaves
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,7 +21,7 @@ namespace cvc {
 class app;
 namespace ariadne {
 
-enum class MainWindowShow { Scene, Image, Video, Color, Gradient };
+enum class MainWindowShow { Scene, Image, Video, Color, Gradient, Canvas };
 // cover: the area filled, aspect kept, the middle cropped (a desktop's "Fill"); contain: all of it,
 // centred, the colour around it ("Fit"); fill: stretched to the area ("Stretch"); tile: at its own
 // size, repeated from the top left; center: at its own size, centred.
@@ -50,18 +52,33 @@ struct MainWindow {
   std::vector<std::array<float, 3>> gradient_colors = {kDefaultGradient[0], kDefaultGradient[1]};
   std::vector<float> gradient_at;
   float gradient_angle = 180.0f; // degrees, as CSS's linear-gradient: 0 runs bottom to top
+  // show: canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1): the display list's key, relative to the
+  // document's prefix as any bind ("" for none: the colour shows), and how its units meet the
+  // main window, as a canvas: widget's view:, fit: and y_up:. Without a view, one unit is one of
+  // the main window's px.
+  std::string canvas_bind;
+  bool canvas_has_view = false;
+  CanvasView canvas_view;
+  CanvasFit canvas_fit = CanvasFit::Contain;
+  bool canvas_y_up = false;
   MainWindowOverride override = MainWindowOverride::Ask;
 
   bool operator==(const MainWindow &o) const;
   bool operator!=(const MainWindow &o) const { return !(*this == o); }
 };
 
+struct Widget;
+
 // A document's `main_window:` block (Widget::main_window on its root): the key its subtree is read
 // from ("" for none, relative to the document's prefix as any bind), and its literal fields as
-// leaves (leaf path, text), the defaults for leaves the subtree does not hold.
+// leaves (leaf path, text), the defaults for leaves the subtree does not hold. `canvas` is the
+// block's `canvas:` as a canvas: widget (docs/roadmap/ARIADNE_CANVAS.md 5.1): its handlers,
+// `pick:`, `pointer:` and `tooltip:`, which are the document's programs and never leaves, and a
+// `view:` that is a key or an expression; null when the block has no `canvas:`.
 struct MainWindowSpec {
   std::string bind;
   std::vector<std::pair<std::string, std::string>> defaults;
+  std::shared_ptr<const Widget> canvas;
 };
 
 // Names, as the leaves spell them. parse_* return false (and leave `out`) for anything else;

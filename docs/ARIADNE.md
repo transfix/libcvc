@@ -7715,7 +7715,7 @@ main_window:
 
 | Leaf | Values | Default |
 |---|---|---|
-| `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
+| `show` | `scene`, `image`, `video`, `color`, `gradient`, `canvas` | `scene` |
 | `image.src` (`image:` alone in the block) | a URI (§5.11), a local path, or a published image's name | none |
 | `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
 | `video.src` (`video:` alone), `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
@@ -7725,6 +7725,9 @@ main_window:
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
 | `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
 | `gradient.angle` | degrees, as CSS's `linear-gradient`: 0 runs from bottom to top, 90 from left to right | 180 |
+| `canvas.bind` | the state key of a display list (§10.3 `canvas:`), relative to the document's prefix | none: the colour shows |
+| `canvas.view` | the canvas units the main window shows, `x,y,w,h` | the main window's px |
+| `canvas.fit`, `canvas.y_up` | as a `canvas:`'s `fit:` and `y_up:` | `contain`, `0` |
 | `override` | `never`, `ask`, `always`: whether an application may take the main window over | `ask` |
 
 - **`scene`** leaves the main view to show, as a document without the block has it. A document with
@@ -7735,7 +7738,8 @@ main_window:
   `gl.scene`, `video` a window that is not a terminal (`term`), `image` real pixels
   (`raster.bitmap`) or a colour terminal's half-blocks (`ui.color`), and `gradient` `ui.color`. A
   host without `ui.color` draws none of it. What is drawn is mirrored to `ariadne.main_window.shows`
-  (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block, and `front`
+  (`scene`, `image`, `video`, `color`, `gradient`, `canvas`, `none`, or empty without a block, and
+  `front`
   while an application's scene is in the main view, below), so a settings page can say when the
   host shows the colour in place of what was chosen.
 - **A source is read as a user pastes it** (`main_window_source`): the spaces and line breaks
@@ -7770,6 +7774,33 @@ main_window:
   picture tiny enough to need more than 16384 tiles is tiled at a multiple of its size.
 - **A video** plays on a player of its own, silent and looping unless the leaves say otherwise, its
   newest frame drawn as a picture with `video.fit`. It plays only while it is shown.
+- **A canvas** draws the display list at `canvas.bind` (§10.3 `canvas:`) over the colour, across
+  the whole main window, its units mapped as a `canvas:` maps them into its box. The block's
+  literal `canvas:` takes the leaves (`bind`, `view` as `[x, y, w, h]`, `fit`, `y_up`) and, being
+  the document's own programs and never the user's settings, a `canvas:`'s `pick:`, `pointer:`,
+  `on:`, `tooltip:` and pointer handlers, and a `view:` that is a key or an expression (a
+  `canvas.view` leaf wins over it). They run in the document's scope with a canvas's `event`, for
+  the pointer over no window: a press a window takes never reaches them, and the document's
+  `on_pointer:` still gets what they get. The main view's right-click menu's `event` (§5.30, `on:
+  main`) has the canvas's `shape`, `cx` and `cy` where it opened. Every host draws a canvas (a
+  terminal as a picture, its texts as cells), so it falls back to the colour only without
+  `canvas.bind`, and on a mono terminal, where the colour draws nothing either. Its pictures' load
+  state is mirrored to `ariadne.main_window.status` as a picture's is. The list is the document's
+  own state, never a setting: only `canvas.bind` is a leaf.
+
+  ```yaml
+  main_window:
+    bind: desktop.settings.main_window
+    show: canvas
+    canvas:
+      bind: desktop.icons             # desktop.icons.shapes.<id>: an icon and its name
+      view: [0, 0, 1920, 1080]
+      fit: cover
+      on_click: |
+        (if (!= (get-attr event "shape") "")
+          (app-open (state-get (str-concat "desktop.icons.shapes." (get-attr event "shape")
+                                           ".uri"))))
+  ```
 - **ImGui** draws it on the background draw list, under every window, ahead of the menu bar. The
   backend hook is `Backend::draw_main_window(MainWindowDraw)`, the description in
   [`main_window.h`](../inc/cvc/ariadne/main_window.h) (with the gradient's bands and a picture's
@@ -7822,7 +7853,9 @@ token gives nothing of the other.
   `PermissionError`: those write the leaves themselves.
 - **Refused, with nothing posted** and the reason warned once in the application's scope: it does
   not hold the token; the leaf `change` (beside `override`) is `never`, or the user did not allow
-  it; LOOK names `override`, a key that is not a leaf, or a value that does not parse; a source is
+  it; LOOK names `override`, `show: canvas` or a `canvas.*` leaf (a canvas's list is the
+  application's state, which a look outlives: it shows one by taking the main view over), a key
+  that is not a leaf, or a value that does not parse; a source is
   one the application could not read itself (a `file:` URI outside a sandboxed document's
   directory, an origin its principal may not reach, a link with the network off), or a published
   image's name or a `state://` URI, which go with the application while the change outlives it. A
@@ -8372,7 +8405,8 @@ shares:
   stay out of reach.
 - A name is `[A-Za-z0-9_-]`; a key is the document's own (not empty, not app-root-absolute, not
   an expression). An entry at or above the key `main_window:` reads `override` from is refused:
-  whether applications may take over the main window is the user's answer.
+  whether applications may take over the main window is the user's answer. So is one at or above
+  its `canvas.bind`, which decides what the document's own canvas handlers act on.
 - A withdrawn token (§6.8, *Permissions...*) takes its holes away at the next frame.
 
 A module keeps its scene ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.3, 4.4). The loader

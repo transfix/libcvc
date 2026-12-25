@@ -485,11 +485,21 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   if (spec.interactive)
     keepTouchDrag();
 
-  if (!ImGui::IsItemVisible()) { // scrolled out of its window's view: nothing to draw
-    ImGui::PopID();
-    return ev;
-  }
-  ImDrawList *dl = ImGui::GetWindowDrawList();
+  if (ImGui::IsItemVisible()) // else scrolled out of its window's view: nothing to draw
+    draw_canvas_on(ImGui::GetWindowDrawList(), spec, p0.x, p0.y, p1.x, p1.y, s);
+  ImGui::PopID();
+  return ev;
+#else
+  return Backend::canvas(label, spec);
+#endif
+}
+
+void ImGuiBackend::draw_canvas_on(ImDrawList *dl, const ariadne::CanvasSpec &spec, float x0,
+                                  float y0, float x1, float y1, float s) {
+#ifdef CVC_ENABLE_IMGUI
+  m_canvasDraw = CanvasDrawStats{};
+  const ImVec2 p0(x0, y0), p1(x1, y1);
+  const float bw = x1 - x0, bh = y1 - y0;
   const int cmd0 = dl->CmdBuffer.Size, vtx0 = dl->VtxBuffer.Size, idx0 = dl->IdxBuffer.Size;
   dl->PushClipRect(p0, p1, true);
   if (spec.has_background) {
@@ -611,10 +621,34 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
         cmd.IdxOffset + cmd.ElemCount > static_cast<unsigned int>(idx0))
       ++st.draw_calls;
   }
-  ImGui::PopID();
-  return ev;
 #else
-  return Backend::canvas(label, spec);
+  (void)dl, (void)spec, (void)x0, (void)y0, (void)x1, (void)y1, (void)s;
+#endif
+}
+
+// ARIADNE_CANVAS.md 5.1 the main window: the display, in the document's px (the UI's scale off),
+// and the pointer (SDL's and the browser's window coordinates, as ImGui's) at the UI's scale.
+std::array<float, 3> ImGuiBackend::main_window_area() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::GetCurrentContext())
+    return {0.0f, 0.0f, 1.0f};
+  const ImGuiIO &io = ImGui::GetIO();
+  const float s = ui_scale();
+  return {std::max(io.DisplaySize.x, 0.0f) / s, std::max(io.DisplaySize.y, 0.0f) / s, s};
+#else
+  return Backend::main_window_area();
+#endif
+}
+
+void ImGuiBackend::draw_main_canvas(const ariadne::CanvasSpec &spec) {
+#ifdef CVC_ENABLE_IMGUI
+  m_canvasDraw = CanvasDrawStats{};
+  const ImGuiIO &io = ImGui::GetIO();
+  if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f)
+    draw_canvas_on(ImGui::GetBackgroundDrawList(), spec, 0.0f, 0.0f, io.DisplaySize.x,
+                   io.DisplaySize.y, ui_scale());
+#else
+  (void)spec;
 #endif
 }
 

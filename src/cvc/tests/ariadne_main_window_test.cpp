@@ -257,6 +257,11 @@ MainWindow every_field() {
   mw.gradient_colors = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.1f, 0.2f, 0.3f}};
   mw.gradient_at = {0.0f, -1.0f, 0.9f};
   mw.gradient_angle = 135.0f;
+  mw.canvas_bind = "desk.icons";
+  mw.canvas_has_view = true;
+  mw.canvas_view = CanvasView{0.0, -20.0, 1920.0, 1080.5};
+  mw.canvas_fit = CanvasFit::Cover;
+  mw.canvas_y_up = true;
   mw.override = MainWindowOverride::Never;
   return mw;
 }
@@ -290,6 +295,10 @@ TEST(MainWindowLeaves, EveryFieldRoundTripsThroughTheStateTree) {
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.gradient.at.2"), "0.9");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.gradient.at.1"), "")
       << "a colour with no place has no at leaf";
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.canvas.bind"), "desk.icons");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.canvas.view"), "0,-20,1920,1080.5");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.canvas.fit"), "cover");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.canvas.y_up"), "1");
 
   cvc::app b;
   for (const auto &[leaf, text] : main_window_leaves(mw)) {
@@ -334,6 +343,33 @@ TEST(MainWindowLeaves, ABadLeafWarnsAndKeepsTheDefault) {
   MainWindowShow s;
   ASSERT_TRUE(parse_main_window_show("colour", s));
   EXPECT_EQ(s, MainWindowShow::Color);
+  ASSERT_TRUE(parse_main_window_show("Canvas", s));
+  EXPECT_EQ(s, MainWindowShow::Canvas);
+}
+
+// ARIADNE_CANVAS.md 5.1 show: canvas's leaves: a bind is a key (never an expression), a view four
+// numbers with a width and a height above 0, a fit contain, cover or fill.
+TEST(MainWindowLeaves, ACanvasLeafThatDoesNotParseWarns) {
+  std::vector<std::string> warns;
+  const MainWindow mw = from({{"show", "canvas"},
+                              {"canvas.bind", "(state-get \"elsewhere\")"},
+                              {"canvas.view", "0,0,0,100"},
+                              {"canvas.fit", "squash"},
+                              {"canvas.y_up", "upward"}},
+                             &warns);
+  EXPECT_EQ(mw.show, MainWindowShow::Canvas);
+  EXPECT_EQ(mw.canvas_bind, "");
+  EXPECT_FALSE(mw.canvas_has_view);
+  EXPECT_EQ(mw.canvas_fit, CanvasFit::Contain);
+  EXPECT_FALSE(mw.canvas_y_up);
+  ASSERT_EQ(warns.size(), 4u);
+  EXPECT_NE(warns[0].find("canvas.bind"), std::string::npos) << warns[0];
+  const MainWindow ok =
+      from({{"canvas.bind", "/desk.icons"}, {"canvas.view", "[10 20 30 40]"}, {"canvas.fit", "fill"}});
+  EXPECT_EQ(ok.canvas_bind, "/desk.icons");
+  ASSERT_TRUE(ok.canvas_has_view);
+  EXPECT_EQ(ok.canvas_view.w, 30.0);
+  EXPECT_EQ(ok.canvas_fit, CanvasFit::Fill);
 }
 
 // What a user pastes into the Settings page's field, as the picture cache and a player read it
@@ -578,6 +614,161 @@ TEST(MainWindowRuntime, EachKindIsHandedToTheBackend) {
   rt.render();
   ASSERT_EQ(be.drawn.size(), 1u);
   EXPECT_EQ(be.drawn[0].look.show, MainWindowShow::Scene) << "a host with a scene shows it";
+  fs::remove_all(dir);
+}
+
+namespace {
+
+// ARIADNE_CANVAS.md 5.1: a main window 800 x 600 of the document's px, the pointer in the same
+// units, and what each frame's draw_main_window got of the canvas (its spec lives for the call).
+struct MainCanvasBackend : RecordingBackend {
+  int canvases = 0;       // draw_main_window calls with a canvas, this frame
+  std::size_t prims = 0;  // its primitives
+  float w = 0.0f, h = 0.0f;
+  std::array<float, 3> main_window_area() const override { return {800.0f, 600.0f, 1.0f}; }
+  void begin_frame() override {
+    RecordingBackend::begin_frame();
+    canvases = 0;
+  }
+  void draw_main_window(const MainWindowDraw &mw) override {
+    RecordingBackend::draw_main_window(mw);
+    if (mw.canvas) {
+      ++canvases;
+      prims = mw.canvas->prims ? mw.canvas->prims->size() : 0;
+      w = mw.canvas->w;
+      h = mw.canvas->h;
+    }
+  }
+};
+
+// Its view [0, 0, 400, 300] filled into 800 x 600: two px a unit. home is a square at 10..110,
+// docs a circle about (300, 200).
+const char *const kCanvasDoc = R"(meta: { name: Desk, min_libcvc: "0.0.0" }
+main_window:
+  bind: desk.mw
+  show: canvas
+  color: "#102030"
+  canvas:
+    bind: desk.icons
+    view: [0, 0, 400, 300]
+    fit: fill
+    pick: desk.picked
+    on_click: |
+      (state-set "desk.clicked" (str-concat "+" (get-attr event "shape")))
+state:
+  desk:
+    icons:
+      shapes:
+        home: { kind: rect, x: 10, y: 10, w: 100, h: 100, fill: "#ff0000" }
+        docs: { kind: circle, cx: 300, cy: 200, r: 50, fill: "#00ff00" }
+root:
+  - window: Notes
+    children:
+      - text: hello
+)";
+
+InputEvent press(InputEvent::Kind kind, float x, float y, bool ui) {
+  InputEvent e;
+  e.kind = kind;
+  e.x = x;
+  e.y = y;
+  e.button = 1;
+  e.clicks = 1;
+  e.ui = ui;
+  return e;
+}
+
+// A click at window px (x, y): over a window (`ui`, the host's UI took it) or over no window.
+void click_at(Runtime &rt, float x, float y, bool ui) {
+  rt.post_input(press(InputEvent::Kind::MouseMove, x, y, ui));
+  rt.post_input(press(InputEvent::Kind::MouseButtonDown, x, y, ui));
+  rt.post_input(press(InputEvent::Kind::MouseButtonUp, x, y, ui));
+}
+
+} // namespace
+
+// ARIADNE_CANVAS.md 5.1: show: canvas hands the backend the list as a canvas, across the main
+// window; a press over no window runs the block's on_click: with the shape under it and writes its
+// pick:, and a press a window took does not.
+TEST(MainWindowCanvas, TheBackendDrawsItAndAPressOverNoWindowNamesTheShape) {
+  const TempPath dir("ariadne_main_window_canvas");
+  const fs::path doc = write_doc(dir, "desk.ari", kCanvasDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  art.set_backend(be);
+  const std::vector<std::string> warns = art.load(doc.string());
+  EXPECT_TRUE(warns.empty()) << warns.front();
+  Runtime &rt = art.runtime();
+
+  rt.render();
+  ASSERT_EQ(be.drawn.size(), 1u);
+  EXPECT_EQ(be.drawn[0].look.show, MainWindowShow::Canvas);
+  EXPECT_EQ(be.drawn[0].look.canvas_bind, "desk.icons") << "the block's literal leaf";
+  EXPECT_EQ(be.canvases, 1);
+  EXPECT_EQ(be.prims, 2u) << "a rect and a circle";
+  EXPECT_FLOAT_EQ(be.w, 800.0f) << "across the main window";
+  EXPECT_FLOAT_EQ(be.h, 600.0f);
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "canvas");
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.status"), "ready");
+
+  const auto clicked = [&] { return peek(app, "ui.desk.desk.clicked"); };
+  click_at(rt, 120.0f, 100.0f, false); // (60, 50): home
+  ASSERT_TRUE(pump_until(rt, [&] { return !clicked().empty(); })) << "no click ran";
+  EXPECT_EQ(clicked(), "+home");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "home");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.x"), "60") << "in canvas units";
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.y"), "50");
+
+  click_at(rt, 600.0f, 400.0f, true); // docs, but a window took it
+  for (int i = 0; i < 3; ++i) {
+    rt.render();
+    rt.drain();
+  }
+  EXPECT_EQ(clicked(), "+home") << "a press over a window is not the canvas's";
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "home");
+
+  click_at(rt, 600.0f, 400.0f, false); // (300, 200): docs
+  ASSERT_TRUE(pump_until(rt, [&] { return clicked() != "+home"; }));
+  EXPECT_EQ(clicked(), "+docs");
+  click_at(rt, 790.0f, 10.0f, false); // (395, 5): no shape
+  ASSERT_TRUE(pump_until(rt, [&] { return clicked() != "+docs"; }));
+  EXPECT_EQ(clicked(), "+");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked"), "");
+  EXPECT_EQ(peek(app, "ui.desk.desk.picked.x"), "395");
+
+  // The subtree's leaves win over the block's: another list, and the colour without one.
+  put(app, "ui.desk.desk.other.shapes.only.kind", "rect");
+  put(app, "ui.desk.desk.other.shapes.only.w", "5");
+  put(app, "ui.desk.desk.other.shapes.only.h", "5");
+  put(app, "ui.desk.desk.mw.canvas.bind", "desk.other");
+  rt.render();
+  EXPECT_EQ(be.canvases, 1);
+  EXPECT_EQ(be.prims, 1u);
+  fs::remove_all(dir);
+}
+
+// ARIADNE_CANVAS.md 5.1: every host that has colour draws a canvas, a terminal too; a mono terminal
+// draws none of it and says so.
+TEST(MainWindowCanvas, ATerminalGetsItAndAMonoTerminalShowsNone) {
+  const TempPath dir("ariadne_main_window_canvas_term");
+  const fs::path doc = write_doc(dir, "desk.ari", kCanvasDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  MainCanvasBackend be;
+  be.terminal = true;
+  art.set_backend(be);
+  art.load(doc.string());
+  Runtime &rt = art.runtime();
+  rt.render();
+  ASSERT_EQ(be.drawn.size(), 1u);
+  EXPECT_EQ(be.canvases, 1) << "a colour terminal draws it (as a picture, its texts as cells)";
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "canvas");
+  be.mono = true;
+  rt.render();
+  EXPECT_TRUE(be.drawn.empty());
+  EXPECT_EQ(be.canvases, 0);
+  EXPECT_EQ(peek(app, "ui.desk.ariadne.main_window.shows"), "none");
   fs::remove_all(dir);
 }
 
@@ -1163,6 +1354,10 @@ TEST(MainWindowLook, ARequestIsRefusedBeforeAnyoneIsAsked) {
       {"(dict \"show\" \"image\" \"image.src\" \"state://scene/frame\")", "a state:// URI"},
       {"(dict \"show\" \"image\" \"image.src\" \"http://127.0.0.1:7/far.png\")", "127.0.0.1:7"},
       {"(dict \"color\" (list 1 2))", "not a string, a number or a boolean"},
+      // ARIADNE_CANVAS.md 5.2 a canvas is the application's own state, which a look outlives.
+      {"(dict \"show\" \"canvas\")", "show is canvas"},
+      {"(dict \"show\" \"color\" \"canvas.bind\" \"apps.racer.icons\")", "names canvas.bind"},
+      {"(dict \"canvas.view\" \"0,0,10,10\")", "names canvas.view"},
   };
   // A file outside its directory, when it runs sandboxed (SH12).
   if (principal != "local")
@@ -1181,6 +1376,7 @@ TEST(MainWindowLook, ARequestIsRefusedBeforeAnyoneIsAsked) {
   EXPECT_EQ(look_leaf(s, "show"), "");
   EXPECT_EQ(look_leaf(s, "image.src"), "");
   EXPECT_EQ(look_leaf(s, "override"), "");
+  EXPECT_EQ(look_leaf(s, "canvas.bind"), "");
   const std::string once = warned_in_racer(s);
   EXPECT_EQ(set_look(s, cases.front().look), "refused");
   s.rt().render();

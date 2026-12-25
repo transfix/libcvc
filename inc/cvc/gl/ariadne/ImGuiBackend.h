@@ -24,6 +24,7 @@
 #include <vector>
 
 struct ImGuiContext; // Dear ImGui (global namespace); forward-declared, the header stays imgui-free
+struct ImDrawList;
 
 namespace cvc {
 class app;
@@ -324,6 +325,8 @@ public:
   // §5.31 the main window, on the background draw list under every window (ARIADNE_SHELL.md 4.14):
   // its colour over the whole display, then its picture's quads, or the gradient's bands.
   void draw_main_window(const cvc::ariadne::MainWindowDraw &mw) override;
+  // ARIADNE_CANVAS.md 5.1 the display in the document's px, and the pointer's units a px.
+  std::array<float, 3> main_window_area() const override;
   // ARIADNE_SHELL.md 4.14 an application's settings page: a collapsing header, open at first.
   bool begin_section(const char *title, const char *id) override;
   void end_section() override {}
@@ -588,6 +591,12 @@ private:
   int m_richFrame = -1;
   std::unordered_map<unsigned int, int> m_richSeen;
   CanvasDrawStats m_canvasDraw; // the last canvas's (canvas_imgui.cpp)
+  // A canvas's background and primitives on `dl`, in the box (x0, y0)-(x1, y1) of screen px at `s`
+  // screen px a document px: what canvas() draws in its window, and draw_main_window across the
+  // main window (draw_main_canvas, on the background draw list). m_canvasDraw says what it cost.
+  void draw_canvas_on(ImDrawList *dl, const cvc::ariadne::CanvasSpec &spec, float x0, float y0,
+                      float x1, float y1, float s);
+  void draw_main_canvas(const cvc::ariadne::CanvasSpec &spec);
   // The GL texture image `name` is published under, uploaded first if it changed, and its size in
   // W x H; 0 when nothing is published under it. Render thread (the GL context current).
   unsigned int image_texture(const char *name, int &W, int &H);

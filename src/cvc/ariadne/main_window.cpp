@@ -75,6 +75,18 @@ bool parse_flag(std::string_view s, bool &out) {
   return true;
 }
 
+const char *canvas_fit_name(CanvasFit f) {
+  switch (f) {
+  case CanvasFit::Contain:
+    return "contain";
+  case CanvasFit::Cover:
+    return "cover";
+  case CanvasFit::Fill:
+    return "fill";
+  }
+  return "contain";
+}
+
 void bad(std::vector<std::string> *warns, std::string_view leaf, std::string_view text,
          std::string_view want) {
   if (warns)
@@ -89,7 +101,12 @@ bool MainWindow::operator==(const MainWindow &o) const {
          image_auth == o.image_auth && video_src == o.video_src && video_fit == o.video_fit &&
          video_auth == o.video_auth && video_loop == o.video_loop && video_muted == o.video_muted &&
          color == o.color && gradient_colors == o.gradient_colors && gradient_at == o.gradient_at &&
-         gradient_angle == o.gradient_angle && override == o.override;
+         gradient_angle == o.gradient_angle && canvas_bind == o.canvas_bind &&
+         canvas_has_view == o.canvas_has_view &&
+         (!canvas_has_view ||
+          (canvas_view.x == o.canvas_view.x && canvas_view.y == o.canvas_view.y &&
+           canvas_view.w == o.canvas_view.w && canvas_view.h == o.canvas_view.h)) &&
+         canvas_fit == o.canvas_fit && canvas_y_up == o.canvas_y_up && override == o.override;
 }
 
 const char *main_window_show_name(MainWindowShow s) {
@@ -104,6 +121,8 @@ const char *main_window_show_name(MainWindowShow s) {
     return "color";
   case MainWindowShow::Gradient:
     return "gradient";
+  case MainWindowShow::Canvas:
+    return "canvas";
   }
   return "scene";
 }
@@ -139,7 +158,8 @@ const char *main_window_override_name(MainWindowOverride o) {
 bool parse_main_window_show(std::string_view s, MainWindowShow &out) {
   const std::string t = lower_trim(s);
   for (MainWindowShow v : {MainWindowShow::Scene, MainWindowShow::Image, MainWindowShow::Video,
-                           MainWindowShow::Color, MainWindowShow::Gradient})
+                           MainWindowShow::Color, MainWindowShow::Gradient,
+                           MainWindowShow::Canvas})
     if (t == main_window_show_name(v)) {
       out = v;
       return true;
@@ -184,7 +204,7 @@ bool parse_main_window_override(std::string_view s, MainWindowOverride &out) {
 MainWindow main_window_from_leaves(const MainWindowLeafFn &get, std::vector<std::string> *warns) {
   MainWindow mw;
   if (const std::string s = get("show"); !s.empty() && !parse_main_window_show(s, mw.show))
-    bad(warns, "show", s, "scene, image, video, color or gradient");
+    bad(warns, "show", s, "scene, image, video, color, gradient or canvas");
   if (const std::string s = get("override");
       !s.empty() && !parse_main_window_override(s, mw.override))
     bad(warns, "override", s, "never, ask or always");
@@ -216,6 +236,25 @@ MainWindow main_window_from_leaves(const MainWindowLeafFn &get, std::vector<std:
   }
   if (const std::string s = get("gradient.angle"); !s.empty() && !parse_num(s, mw.gradient_angle))
     bad(warns, "gradient.angle", s, "a number of degrees");
+  // show: canvas's (docs/roadmap/ARIADNE_CANVAS.md 5.1). Its bind is a state key, as any bind; a
+  // view is four numbers here (a key or an expression is the block's own canvas: view:, a program
+  // of the document's, never a leaf).
+  if (const std::string s = get("canvas.bind"); !s.empty()) {
+    if (s.front() == '(')
+      bad(warns, "canvas.bind", s, "a state key");
+    else
+      mw.canvas_bind = s;
+  }
+  if (const std::string s = get("canvas.view"); !s.empty()) {
+    if (parse_canvas_view(s, mw.canvas_view))
+      mw.canvas_has_view = true;
+    else
+      bad(warns, "canvas.view", s, "x, y, w, h with w and h above 0");
+  }
+  if (const std::string s = get("canvas.fit"); !s.empty() && !parse_canvas_fit(s, mw.canvas_fit))
+    bad(warns, "canvas.fit", s, "contain, cover or fill");
+  if (const std::string s = get("canvas.y_up"); !s.empty() && !parse_flag(s, mw.canvas_y_up))
+    bad(warns, "canvas.y_up", s, "1 or 0");
   std::vector<std::array<float, 3>> colors;
   std::vector<float> places;
   for (int i = 0; i < kMaxGradientColors; ++i) {
@@ -265,6 +304,16 @@ std::vector<std::pair<std::string, std::string>> main_window_leaves(const MainWi
     if (i < mw.gradient_at.size() && mw.gradient_at[i] >= 0.0f)
       out.emplace_back("gradient.at." + std::to_string(i), num_text(mw.gradient_at[i]));
   }
+  out.emplace_back("canvas.bind", mw.canvas_bind);
+  const CanvasView &v = mw.canvas_view;
+  out.emplace_back("canvas.view",
+                   mw.canvas_has_view
+                       ? num_text(static_cast<float>(v.x)) + "," + num_text(static_cast<float>(v.y)) +
+                             "," + num_text(static_cast<float>(v.w)) + "," +
+                             num_text(static_cast<float>(v.h))
+                       : std::string());
+  out.emplace_back("canvas.fit", canvas_fit_name(mw.canvas_fit));
+  out.emplace_back("canvas.y_up", mw.canvas_y_up ? "1" : "0");
   return out;
 }
 
