@@ -1915,14 +1915,17 @@ bool async_scheduler::declare_channel(const std::string &key, const channel_flow
   if (!e)
     e = &flow_entry(key);
   e->policy = policy; // new, or closed (or copied into) before it was declared
-  // IO-1b: each copy homed here paces this key's senders: a pop or a close there admits them.
-  for (const std::string &c : policy.copies)
+  // IO-1b: each copy homed here paces this key's senders: a pop or a close there admits them. A
+  // copy homed elsewhere is recorded too (copy_room gives it room meanwhile), so the entry made
+  // when its key comes here, as a document placed back in this group, paces this key at once.
+  for (const std::string &c : policy.copies) {
+    channels_.note_copier(c, key);
     if (!homed_elsewhere(c, nullptr)) {
-      channels_.note_copier(c, key);
       std::vector<std::string> &pacing = flow_entry(c).pacing;
       if (std::find(pacing.begin(), pacing.end(), key) == pacing.end())
         pacing.push_back(key);
     }
+  }
   return true;
 }
 

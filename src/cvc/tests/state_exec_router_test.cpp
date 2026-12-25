@@ -2076,7 +2076,8 @@ TEST(Router, IO1b_AWaitCopyThatMovesToItsPrimarysGroupStillPacesIt) {
   const int w = g0.submit(rt_recv(c));
   EXPECT_TRUE(rt_settle({&g0}));
   EXPECT_EQ(g0.outcome(w), "1");
-  EXPECT_EQ(g0.outcome(snd), "sent") << "a pop on the copy admitted no sender parked on its primary";
+  EXPECT_EQ(g0.outcome(snd), "sent")
+      << "a pop on the copy admitted no sender parked on its primary";
   EXPECT_EQ(g0.sched().pending_message_count(p), 2u);
   EXPECT_EQ(g0.sched().pending_message_count(c), 1u);
 }

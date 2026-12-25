@@ -232,9 +232,9 @@ public:
   /// copies (copiers_of).
   std::vector<std::pair<std::string, entry>> take_under(const std::string &prefix);
 
-  /// IO-1b: record that `primary`'s declared policy copies into `copy`, once. A copy's entry
-  /// made later (its state released and made again) takes these as its `pacing`, without a walk
-  /// over every entry.
+  /// IO-1b: record that `primary`'s declared policy copies into `copy`, once, wherever `copy` is
+  /// homed. A copy's entry made later (its state released and made again, or its key homed here
+  /// since) takes these as its `pacing`, without a walk over every entry.
   void note_copier(const std::string &copy, const std::string &primary);
   /// The primaries recorded as copying into `copy`, in the order they were noted, or null.
   const std::vector<std::string> *copiers_of(const std::string &copy) const noexcept;

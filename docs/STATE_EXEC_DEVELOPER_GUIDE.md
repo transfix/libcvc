@@ -2765,10 +2765,11 @@ channel's: a full `wait` target in the same scheduler (or exec group) paces the 
 `check_send` parks the sender until the channel and each such target have room, and a receive or a
 close on any of them re-runs admission, oldest parked sender first across the channel and the
 targets it paces (`channel_table::entry::pacing`, `parked::seq`). The table remembers which
-channels copy into a target (`note_copier`, `copiers_of`), so a target's state that is released and
-made again still paces them, with no walk over the other keys. Every other full target drops
-its copy and counts it. A target homed in another exec group gets its copy as a routed send
-(`route_entry::copy`) and never paces. `declare_channel` refuses more than `kMaxChannelCopies`, a
+channels copy into a target (`note_copier`, `copiers_of`), wherever the target is homed, so a
+target's state that is released and made again, or a target whose key is homed here since (a
+document placed back in this group), still paces them, with no walk over the other keys. Every
+other full target drops its copy and counts it. A target homed in another exec group gets its copy
+as a routed send (`route_entry::copy`) and never paces while it is homed there. `declare_channel` refuses more than `kMaxChannelCopies`, a
 copy to the channel itself or a `#` key (`detail::copies_refusal`); a host checks a target against
 its own rules first, once, in the declaring scope (`copy_target_refusal`), and the scheduler never
 checks a copy against the sender's.
