@@ -250,6 +250,7 @@ struct stdio_edge::shared {
   // stdin
   bool reader_started = false;
   bool reader_done = false;     // the reader thread has returned
+  bool reader_stopped = false;  // stop_reader (or shutdown) has run
   bool reader_detached = false; // it didn't return in time, and was left to finish on its own
   bool in_eof = false;
   bool stopping = false;
@@ -531,7 +532,7 @@ void stdio_edge::start_reader() {
 #if CVC_STDIO_EDGE_THREADS
   {
     std::lock_guard<std::mutex> lock(s_->m);
-    if (s_->reader_started || s_->shut)
+    if (s_->reader_started || s_->shut || s_->reader_stopped)
       return;
     s_->reader_started = true;
 #if !defined(_WIN32)
@@ -706,6 +707,27 @@ void stdio_edge::shutdown() {
   s_->cv.notify_all();
   if (s_->writer.joinable())
     s_->writer.join();
+  stop_reader();
+#else
+  // No writer thread: what the escaper holds toward a terminal (a CR, a cut sequence) goes now.
+  for (int i = 0; i < 2; ++i)
+    if (s_->term[i] && !s_->o.raw && !s_->gone[i] && s_->esc[i].holding())
+      (void)write_all(i == 0 ? s_->o.out_fd : s_->o.err_fd, s_->esc[i].finish());
+#endif
+}
+
+void stdio_edge::stop_reader() {
+#if CVC_STDIO_EDGE_THREADS
+  {
+    std::lock_guard<std::mutex> lock(s_->m);
+    if (s_->reader_stopped)
+      return;
+    s_->reader_stopped = true;
+    s_->stopping = true;
+    s_->in_msgs.clear(); // read and never taken: no program reads it now
+    s_->in_bytes = 0;
+  }
+  s_->cv.notify_all();
   if (s_->reader.joinable()) {
 #if defined(_WIN32)
     // A ReadFile in progress is cancelled; one about to start is caught by the next try. A read
@@ -740,8 +762,6 @@ void stdio_edge::shutdown() {
   }
 #endif
 }
-
-void stdio_edge::stop_reader() {} // IO-2b review: not yet
 
 bool stdio_edge::reader_detached() const {
 #if CVC_STDIO_EDGE_THREADS
@@ -803,6 +823,14 @@ struct stdio_loop {
 
   bool once() {
     bool moved = false;
+    // A program closed its stdin: nothing more is read, so the reader stops (a pipe's writer then
+    // gets EPIPE, as after a plain program's close(0), and a terminal's lines stay the shell's).
+    if (!in_closed && sched.channel_closed(pump.key(stdio_name::in)) != nullptr) {
+      in_closed = true;
+      held.clear();
+      edge.stop_reader();
+      moved = true;
+    }
     // stdin: the reader starts at a program's first use, and what it read is fed while stdin
     // takes it, so nothing is posted into a full channel (IO-1 drops those).
     if (!in_closed) {
@@ -840,29 +868,41 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
   constexpr double kIdleWait = 0.05;
   // The edge's threads wake this loop by posting a query that ends the run it is in (or the next
   // one, at its top). At most one waits at a time: the flag is cleared before each pump pass, so
-  // anything after the pass looked posts again.
-  auto posted = std::make_shared<std::atomic<bool>>(false);
-  edge.set_wake([&sched, posted] {
-    if (posted->exchange(true))
+  // anything after the pass looked posts again. A query applied once this call has returned does
+  // nothing, so a later run of the scheduler is never stopped by one left queued.
+  struct wake_state {
+    std::atomic<bool> posted{false};
+    std::atomic<bool> live{true};
+  };
+  auto ws = std::make_shared<wake_state>();
+  edge.set_wake([&sched, ws] {
+    if (ws->posted.exchange(true))
       return;
     control_cmd c;
     c.what = control_cmd::kind::query;
-    c.query = [](scheduler_base &s) { static_cast<scheduler &>(s).stop(); };
+    c.query = [ws](scheduler_base &s) {
+      if (ws->live.load())
+        static_cast<scheduler &>(s).stop();
+    };
     sched.post_control(0, std::move(c));
   });
   struct unwake {
     stdio_edge &e;
-    ~unwake() { e.set_wake(nullptr); }
-  } unwake_on_exit{edge};
-
+    wake_state &ws;
+    ~unwake() {
+      e.set_wake(nullptr);
+      ws.live.store(false);
+    }
+  } unwake_on_exit{edge, *ws};
   stdio_run_stats counted;
   stdio_run_stats &st = stats ? *stats : counted;
   st = {};
+
   stdio_loop loop{sched, pump, edge};
   std::uint64_t taken = 0;
   bool waited_out = false; // the last wait ran its whole bound with no wake
   for (;;) {
-    posted->store(false);
+    ws->posted.store(false);
     const bool moved = loop.once();
     if (waited_out && moved)
       ++st.stalls; // work was waiting, and nothing woke the loop for it
@@ -872,7 +912,8 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
     // A bounded slice returns at once when nothing is ready, so the pump runs after it.
     const std::uint64_t t = sched.run_steps(kSliceSteps, std::nullopt);
     taken += t;
-    if (t > 0 || moved)
+    // A wake since the pass looked (the slice may have taken its query) is work for the pump.
+    if (t > 0 || moved || ws->posted.load())
       continue;
     // Nothing moved: wait in the scheduler for a post (the edge's wake, a kernel's, a lock
     // grant's), the next sleeper's deadline, or 50 ms, whichever is first. Only a process a post
@@ -887,8 +928,11 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
       const auto t0 = std::chrono::steady_clock::now();
       const std::uint64_t in_wait = sched.run_steps(std::nullopt, wait);
       taken += in_wait;
+      // Its whole bound, with no wake, no step and no deadline to end it: if the next pass finds
+      // work, nothing woke the loop for it (a stall, which the edge's wakes are there to
+      // prevent: a full buffer, or a line read, costs no 50 ms poll).
       waited_out =
-          in_wait == 0 && wait >= kIdleWait && !posted->load() &&
+          in_wait == 0 && wait >= kIdleWait && !ws->posted.load() &&
           std::chrono::steady_clock::now() - t0 >= std::chrono::duration<double>(kIdleWait);
     }
   }
