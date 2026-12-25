@@ -18,7 +18,8 @@
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/proc_host.h>
-#include <cvc/ariadne/sandbox.h> // sandbox_verb_allowed
+#include <cvc/ariadne/sandbox.h>       // sandbox_verb_allowed
+#include <cvc/ariadne/script_engine.h> // a guest's activation (ScriptLane)
 #include <cvc/core/app.h>
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
@@ -33,6 +34,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // SetEnvironmentVariableW
+#else
+#include <csignal>
+#endif
 
 namespace {
 
@@ -45,9 +54,27 @@ namespace fs = std::filesystem;
 // string holds it as it is).
 std::string echo() {
 #if defined(_WIN32)
-  return (pr::self_path().parent_path() / "proc_echo.exe").generic_string();
+  std::string s = pr::path_utf8(pr::self_path().parent_path() / "proc_echo.exe"); // UTF-8
+  for (char &c : s)
+    if (c == '\\')
+      c = '/';
+  return s;
 #else
-  return (pr::self_path().parent_path() / "proc_echo").generic_string();
+  return pr::path_utf8(pr::self_path().parent_path() / "proc_echo");
+#endif
+}
+
+// A link to the folder `target` at `link`: a symbolic link on POSIX, a junction on Windows (which
+// needs no privilege). False where none can be made.
+bool dir_link(const fs::path &link, const fs::path &target) {
+#if defined(_WIN32)
+  const std::wstring cmd =
+      L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >NUL 2>&1";
+  return _wsystem(cmd.c_str()) == 0;
+#else
+  std::error_code ec;
+  fs::create_directory_symlink(target, link, ec);
+  return !ec;
 #endif
 }
 
@@ -263,6 +290,22 @@ TEST(ProcWords, TheEventLines) {
   const std::string c1 = ari::proc_event_line(e, true);
   EXPECT_TRUE(has(c1, "\"a\\xc2\\x9b2Jb\" \"\\xff\\xc3(\" \"caf\xc3\xa9 \\\\\"")) << c1;
   EXPECT_TRUE(has(c1, "\"\xe2\x9c\x93" + std::string(253, 'z') + "...\"")) << c1;
+  // A line or paragraph separator, a bidi override and a '"' (which would end the argument) are
+  // escaped too, as are NEL, a lone 0x9b, an overlong '/' and a surrogate; a cut that would fall
+  // inside a character falls before it.
+  e.args = {"a\xe2\x80\xa8"
+            "b\xe2\x80\xa9"
+            "c\xe2\x80\xae"
+            "d\"e",
+            "\xc2\x85"
+            "\x9b"
+            "\xc0\xaf"
+            "\xed\xa0\x80",
+            std::string(254, 'z') + "\xe2\x9c\x93"};
+  const std::string more = ari::proc_event_line(e, true);
+  EXPECT_TRUE(has(more, "\"a\\xe2\\x80\\xa8b\\xe2\\x80\\xa9c\\xe2\\x80\\xaed\\x22e\"")) << more;
+  EXPECT_TRUE(has(more, "\"\\xc2\\x85\\x9b\\xc0\\xaf\\xed\\xa0\\x80\"")) << more;
+  EXPECT_TRUE(has(more, "\"" + std::string(254, 'z') + "...\"")) << more;
 
   ari::ProcEvent x;
   x.kind = ari::ProcEvent::Kind::exit;
@@ -285,6 +328,15 @@ TEST(ProcWords, TheEventLines) {
   r.reason = "no line allows rm";
   EXPECT_EQ(ari::proc_event_line(r, true),
             "proc refused: rm\\x0a (2 args) by ui.docs.ari: no line allows rm");
+}
+
+// A host's log line for text a document gave it (arisrv's server-document warnings): one line, as
+// an event line escapes it, so a client's text can't start a line of its own.
+TEST(ProcWords, ALogLineIsOneLine) {
+  EXPECT_EQ(ari::log_line_text("x: \"a\nb\"\r\n[arisrv] proc:41 exit 0"),
+            "x: \\x22a\\x0ab\\x22\\x0d\\x0a[arisrv] proc:41 exit 0");
+  EXPECT_EQ(ari::log_line_text("caf\xc3\xa9 \xe2\x80\xa8!"), "caf\xc3\xa9 \\xe2\\x80\\xa8!");
+  EXPECT_EQ(ari::log_line_text(std::string(20, 'w'), 10), std::string(10, 'w') + "...");
 }
 
 TEST(ProcWords, TheVerbsARelayRefuses) {
@@ -420,6 +472,90 @@ TEST(ProcRunVerb, TheEnvironmentIsTheHostsAndACallOnlyNarrowsIt) {
                   "ValueError: proc-run: env: "));
 }
 
+// A {path} with literal text before it is checked from each place in that text: `out_{path}` names
+// a file whose first folder starts with out_, `--out={path}` one after the option.
+TEST(ProcRunVerb, APathIsCheckedFromEachPlaceInItsText) {
+  const fs::path here = fs::current_path() / "cvc_proc_host_paths";
+  const fs::path outside = fs::temp_directory_path() / "cvc_proc_host_outside";
+  std::error_code ec;
+  fs::remove_all(here, ec);
+  fs::create_directories(here);
+  fs::create_directories(outside);
+  Host h(allowing({echo() + " argv out_{path}", echo() + " argv --out={path}"}));
+  ASSERT_EQ(h.error, "");
+  const std::string p = q(echo());
+  const std::string in = " (dict \"cwd\" \"cvc_proc_host_paths\"))";
+  EXPECT_EQ(refusal(h, "(proc-run " + p + " (list \"argv\" \"out_a.png\")" + in), "\"ok\"");
+  EXPECT_EQ(refusal(h, "(proc-run " + p + " (list \"argv\" \"--out=a.png\")" + in), "\"ok\"");
+  if (dir_link(here / "out_x", outside) && dir_link(here / "x", outside)) {
+    EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"argv\" \"out_x/y.png\")" + in),
+                    "PermissionError: ")); // out_x leads out
+    EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"argv\" \"--out=x/y.png\")" + in),
+                    "PermissionError: ")); // x leads out
+  }
+  fs::remove(here / "out_x", ec);
+  fs::remove(here / "x", ec);
+  fs::remove_all(here, ec);
+  fs::remove_all(outside, ec);
+}
+
+#if defined(_WIN32)
+// A character a program with a C main() would read as ASCII punctuation (U+FF0D as '-') is
+// refused where a line bounds the arguments: the line's promise is about what the program reads.
+TEST(ProcRunVerb, ABestFitCharacterIsRefused) {
+  Host h(allowing({echo() + " argv {text}"}));
+  ASSERT_EQ(h.error, "");
+  const std::string minus = "\xef\xbc\x8d\xef\xbc\x8doutput=x"; // U+FF0D U+FF0D
+  const std::string got =
+      refusal(h, "(proc-run " + q(echo()) + " (list \"argv\" " + q(minus) + "))");
+  if (pr::best_fit_ascii(minus) != 0)
+    EXPECT_TRUE(has(got, "PermissionError: ") && has(got, "U+FF0D")) << got;
+  else
+    EXPECT_EQ(got, "\"ok\"");
+  EXPECT_EQ(refusal(h, "(proc-run " + q(echo()) + " (list \"argv\" \"caf\xc3\xa9\"))"), "\"ok\"");
+}
+
+// The host's environment is read wide and a cwd is UTF-8: text outside the ANSI code page arrives
+// as it is.
+TEST(ProcRunVerb, NonAsciiEnvironmentAndFolderArriveAsTheyAre) {
+  ASSERT_TRUE(SetEnvironmentVariableW(L"CVC_PROC_U", L"caf\u00e9 \u65e5\u672c"));
+  ari::ProcHostConfig c = allowing({echo() + " env {word}", echo() + " cwd"});
+  c.env = {"CVC_PROC_U"};
+  Host h(c);
+  SetEnvironmentVariableW(L"CVC_PROC_U", nullptr);
+  ASSERT_EQ(h.error, "");
+  const std::string p = q(echo());
+  EXPECT_EQ(h.run("(get-attr (proc-run " + p + " (list \"env\" \"CVC_PROC_U\")) \"stdout\")"),
+            "\"caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac\n\"");
+  const std::string name = "cvc_proc_\xc3\xa9\xe6\x97\xa5";
+  const fs::path dir = fs::current_path() / pr::utf8_path(name);
+  fs::create_directories(dir);
+  const std::string out = h.run("(get-attr (proc-run " + p + " (list \"cwd\") (dict \"cwd\" " +
+                                q(name) + ")) \"stdout\")");
+  EXPECT_TRUE(has(out, name)) << out;
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+#else
+// A host that ignores SIGCHLD loses its programs' exit status: proc-run says so, after the exit
+// line, rather than read a clean 0.
+TEST(ProcRunVerb, ALostExitStatusIsAnError) {
+  Host h(allowing({echo() + " print {word}"}));
+  ASSERT_EQ(h.error, "");
+  struct sigaction ign = {};
+  struct sigaction old = {};
+  ign.sa_handler = SIG_IGN;
+  sigemptyset(&ign.sa_mask);
+  ASSERT_EQ(sigaction(SIGCHLD, &ign, &old), 0);
+  const std::string got = refusal(h, "(proc-run " + q(echo()) + " (list \"print\" \"x\"))");
+  sigaction(SIGCHLD, &old, nullptr);
+  EXPECT_TRUE(has(got, "RuntimeError: ") && has(got, "exit status was lost")) << got;
+  const std::vector<std::string> lines = h.taken();
+  ASSERT_EQ(lines.size(), 2u);
+  EXPECT_EQ(lines[1].rfind("proc:1 exit -1 after ", 0), 0u) << lines[1];
+}
+#endif
+
 TEST(ProcRunVerb, TheRateBoundsHowManyStart) {
   ari::ProcHostConfig c = allowing({echo() + " print {word}"});
   c.limits.rate = 2;
@@ -509,6 +645,75 @@ TEST(ProcRunDocument, TheOutermostDocumentHasProcRunAndRunsIt) {
   ASSERT_TRUE(drain_until(art, [&] { return !tree("ui.docs.p.t.out").value().empty(); }))
       << "warnings: " << (art.take_warnings().empty() ? "none" : "some");
   EXPECT_EQ(tree("ui.docs.p.t.out").value(), "has ran\n");
+}
+
+// A guest's engine, which loads nothing, and an activation that runs `body` at each slice.
+class GuestEngine : public ari::ScriptEngine {
+public:
+  std::string language() const override { return "proc-test-guest"; }
+  void load_block(const ari::ScriptBlock &, ari::ScriptLane &,
+                  std::vector<std::string> &) override {}
+};
+class GuestActivation : public ari::ScriptActivation {
+public:
+  explicit GuestActivation(std::function<void(ari::ScriptSlice &, int)> body)
+      : body_(std::move(body)) {}
+  void step(ari::ScriptSlice &s) override { body_(s, n_++); }
+
+private:
+  std::function<void(ari::ScriptSlice &, int)> body_;
+  int n_ = 0;
+};
+
+// `s` as a DSL string literal.
+std::string dsl_string(const std::string &s) {
+  std::string out = "\"";
+  for (char c : s) {
+    if (c == '"' || c == '\\')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// ARIADNE_STDIO.md 5.10: a guest never runs programs, nor does a child it spawns, though the
+// document's own programs and their children have proc-run: the guest's process is marked
+// (LaneProcess::no_programs) and spawn passes the mark on.
+TEST(ProcRunDocument, AGuestAndItsChildrenHaveNone) {
+  cvc::app app;
+  ASSERT_EQ(ari::enable_proc(app, allowing({echo() + " print {word}"})), "");
+  ari::AppRuntime art(app, "ui.g");
+  ari::ScriptLane &lane = art.use_script_engine(std::make_shared<GuestEngine>());
+  const auto child = [](const std::string &key) {
+    return "(state-set " + q(key) +
+           " (str-concat (if (has? \"proc-run\") \"has \" \"none \") (try (get-attr (proc-run " +
+           q(echo()) + " (list \"print\" \"ran\")) \"stdout\") (catch (e) \"unbound\"))))";
+  };
+  cvc::state &tree = cvc::state::instance(app);
+  art.run_program("(spawn " + dsl_string(child("t.program")) + ")");
+  ASSERT_TRUE(drain_until(art, [&] { return !tree("ui.g.t.program").value().empty(); }));
+  EXPECT_EQ(tree("ui.g.t.program").value(), "has ran\n") << "the document's own child";
+
+  std::string guest_has = "unset";
+  bool ended = false;
+  auto a = std::make_shared<GuestActivation>([&](ari::ScriptSlice &s, int n) {
+    if (n == 0) {
+      s.call("has?", {se::value_t(std::string("proc-run"))});
+    } else if (n == 1) {
+      const bool *b = std::get_if<bool>(&s.reply().v);
+      guest_has = s.failed() ? s.error() : !b ? se::to_string(s.reply()) : *b ? "true" : "false";
+      s.call("spawn", {se::value_t(child("t.guest"))});
+    } else {
+      s.finish();
+    }
+  });
+  ari::ActivationOptions opt;
+  opt.on_done = [&](const ari::ActivationOutcome &) { ended = true; };
+  lane.start(a, std::move(opt));
+  ASSERT_TRUE(drain_until(art, [&] { return ended && !tree("ui.g.t.guest").value().empty(); }));
+  EXPECT_EQ(guest_has, "false");
+  EXPECT_EQ(tree("ui.g.t.guest").value(), "none unbound") << "a guest's child";
+  EXPECT_EQ(ari::proc_host_status(app).starts, 1u) << "only the document's child ran it";
 }
 
 // A document it loads (load:) has none, even from a host that allows programs: a mount's grant is

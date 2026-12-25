@@ -101,7 +101,7 @@ const std::vector<std::string> &tricky_args() {
   return args;
 }
 
-std::string path_list(const fs::path &dir) { return dir.string(); }
+std::string path_list(const fs::path &dir) { return pr::path_utf8(dir); }
 
 } // namespace
 
@@ -353,14 +353,24 @@ TEST(ProcRun, AHighDescriptorIsClosedToo) {
     raised.rlim_cur = want;
   if (raised.rlim_cur != old.rlim_cur && setrlimit(RLIMIT_NOFILE, &raised) != 0)
     raised = old;
-  if (raised.rlim_cur != RLIM_INFINITY && raised.rlim_cur < 1100)
-    GTEST_SKIP() << "the descriptor limit is too low to test above 1024";
-  const int high = static_cast<int>(
-      raised.rlim_cur == RLIM_INFINITY ? want - 1 : std::min<rlim_t>(raised.rlim_cur, want) - 1);
+  if (raised.rlim_cur != RLIM_INFINITY && raised.rlim_cur < want) {
+    setrlimit(RLIMIT_NOFILE, &old);
+    GTEST_SKIP() << "the descriptor limit can't be raised past 65536 here";
+  }
+  const int high = static_cast<int>(want - 1);
   std::FILE *f = std::tmpfile();
   ASSERT_NE(f, nullptr);
   ASSERT_EQ(dup2(fileno(f), high), high); // not close-on-exec
   const pr::RunResult r = pr::run(request({"fds"}));
+#if defined(__linux__)
+  // Where close_range fails (a kernel before 5.9, a seccomp filter), the child closes what
+  // /proc/self/fd lists: that closes it too, and in a time that does not grow with the limit.
+  pr::RunRequest by_listing = request({"fds"});
+  by_listing.close_by_listing = true;
+  const pr::RunResult listed = pr::run(by_listing);
+  ASSERT_TRUE(listed.started) << listed.error;
+  EXPECT_EQ(listed.out, "0\n") << "fd " << high << ", by /proc/self/fd";
+#endif
   ::close(high);
   std::fclose(f);
   setrlimit(RLIMIT_NOFILE, &old);
@@ -404,6 +414,32 @@ TEST(ProcRun, AProgramUnderANonAsciiFolderRunsWithItsOwnName) {
   EXPECT_TRUE(pr::spawn_detached({pr::path_utf8(copy), "exit", "0"}));
   std::this_thread::sleep_for(std::chrono::milliseconds(500)); // it ends; its file can go
   fs::remove_all(dir, ec);
+}
+
+// A program with a C main() gets its arguments in the ANSI code page, by best-fit conversion: a
+// character best_fit_ascii names reaches it as ASCII punctuation (U+FF0E U+FF0E U+FF0F as "../"
+// in code page 1252), which is why a policy refuses it. One it does not name arrives as a letter,
+// a digit, '?' or itself.
+TEST(ProcRun, ANarrowProgramGetsBestFitCharacters) {
+  const std::string fullwidth =
+      "\xef\xbc\x8e\xef\xbc\x8e\xef\xbc\x8fsecret"; // U+FF0E U+FF0E U+FF0F
+  const std::string text = "caf\xc3\xa9";
+  const pr::RunResult r = pr::run(request({"argv-narrow", fullwidth, text}));
+  ASSERT_TRUE(r.started) << r.error;
+  const std::size_t nul = r.out.find('\0');
+  ASSERT_NE(nul, std::string::npos) << r.out;
+  const std::string got = r.out.substr(0, nul);
+  const auto fit = [](std::string_view a) { return static_cast<unsigned>(pr::best_fit_ascii(a)); };
+  if (fit(fullwidth) != 0) {
+    EXPECT_EQ(fit(fullwidth), 0xFF0Eu);
+    EXPECT_EQ(got, "../secret"); // what the check named is what the program read
+    EXPECT_EQ(fit("\xef\xbc\x8d\xef\xbc\x8doutput=x"), 0xFF0Du); // U+FF0D: '-'
+  } else {
+    for (unsigned char c : got) // no best-fit: nothing of it is ASCII punctuation
+      EXPECT_TRUE(c >= 0x80 || std::isalnum(c) || c == '?') << got;
+  }
+  EXPECT_EQ(fit("plain --text ./x"), 0u);
+  EXPECT_EQ(fit("\xef\xbc\x91\xef\xbc\xa1"), 0u); // U+FF11 U+FF21: a digit and a letter
 }
 
 // Its environment is UTF-8 too: a value outside the ANSI code page arrives as given.
@@ -480,7 +516,7 @@ TEST(ProcRun, ItRunsInTheFolderGiven) {
   req.cwd = dir;
   const pr::RunResult r = pr::run(req);
   ASSERT_TRUE(r.started) << r.error;
-  EXPECT_EQ(fs::canonical(fs::path(r.out.substr(0, r.out.find('\n')))), fs::canonical(dir));
+  EXPECT_EQ(fs::canonical(pr::utf8_path(r.out.substr(0, r.out.find('\n')))), fs::canonical(dir));
   fs::remove_all(dir);
 }
 
@@ -513,7 +549,8 @@ TEST(ProcFind, ANameIsFoundOnThePathAndAPathAsItIs) {
   const fs::path dir = proc_echo().parent_path();
   EXPECT_EQ(fs::canonical(pr::find_program("proc_echo", path_list(dir))),
             fs::canonical(proc_echo()));
-  EXPECT_EQ(fs::canonical(pr::find_program(proc_echo().string(), "")), fs::canonical(proc_echo()));
+  EXPECT_EQ(fs::canonical(pr::find_program(pr::path_utf8(proc_echo()), "")),
+            fs::canonical(proc_echo()));
   EXPECT_TRUE(pr::find_program("proc_echo", "").empty());
   EXPECT_TRUE(pr::find_program("no_such_program_cvc", path_list(dir)).empty());
   EXPECT_TRUE(pr::find_program("bin/proc_echo", path_list(dir)).empty()); // relative, with a folder
@@ -609,6 +646,12 @@ TEST(ProcPattern, ABadWordSaysWhy) {
   // and the check of where it leads (check_path_under) would read the wrong text.
   EXPECT_NE(word_error("--{word}={path}"), "");
   EXPECT_NE(word_error("{int}x{path}"), "");
+  // Nor a folder: the host checks the argument from each place in that text, and a folder named
+  // there (thumbs/ a link out) would be read past. An option or a prefix of the name is fine.
+  EXPECT_NE(word_error("thumbs/{path}"), "");
+  EXPECT_NE(word_error("--out=a\\{path}"), "");
+  EXPECT_EQ(word_error("--out={path}"), "");
+  EXPECT_EQ(word_error("out_{path}"), "");
   EXPECT_NE(word_error(std::string(2000, 'a')), "");
   EXPECT_NE(word_error("a\tb"), "");
 }
@@ -668,7 +711,7 @@ TEST(ProcPolicy, AProgramMustBeFound) {
   EXPECT_NE(pol.allow("bin/proc_echo", path).find("absolute path"), std::string::npos);
   EXPECT_NE(pol.allow("{word}", path), "");
   EXPECT_NE(pol.allow("", path), "");
-  EXPECT_EQ(pol.allow(proc_echo().string() + " x", path), "");
+  EXPECT_EQ(pol.allow(pr::path_utf8(proc_echo()) + " x", path), "");
   EXPECT_TRUE(pol.lines().back().path.is_absolute());
 }
 
@@ -732,6 +775,10 @@ TEST(ProcPolicy, TheEnvironmentIsTheCleanListAndTheHostsNames) {
   ASSERT_EQ(pol.add_env("TOOL_MODE=fast"), "");
   ASSERT_EQ(pol.add_env("FROM_HOST"), "");
   ASSERT_EQ(pol.add_env("MISSING"), "");
+  // A value is UTF-8: one in another encoding (a narrow argv's on Windows) would arrive changed.
+  pr::ProcPolicy other;
+  EXPECT_NE(other.add_env("LATIN=caf\xe9"), "");
+  EXPECT_EQ(other.add_env("TEXT=caf\xc3\xa9"), "");
   const auto host = [](const std::string &n) -> std::optional<std::string> {
     if (n == "PATH")
       return std::string("/bin");
@@ -763,10 +810,44 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
   EXPECT_EQ(pr::check_path_under(root, "sub/file.txt"), "");
   EXPECT_EQ(pr::check_path_under(root, "."), "");
   EXPECT_NE(pr::check_path_under(root, "../x"), "");
-  EXPECT_NE(pr::check_path_under(root, (root / "sub").string()), "");
-  EXPECT_EQ(pr::check_path_under(root, "new/dir/../file"), ""); // not there yet: lexical
+  EXPECT_NE(pr::check_path_under(root, pr::path_utf8(root / "sub")), "");
+  EXPECT_EQ(pr::check_path_under(root, "new/dir/file"), ""); // not there yet: under the root
+  // No '..' at all: after a link the system climbs from where it led, and Windows drops `x\..` as
+  // text before it opens anything, so a check that follows links can't agree with both.
+  EXPECT_NE(pr::check_path_under(root, "new/dir/../file"), "");
+  EXPECT_NE(pr::check_path_under(root, "sub/../sub"), "");
   EXPECT_NE(pr::check_path_under(root, "new/../../x"), "");
-#if !defined(_WIN32)
+  EXPECT_NE(pr::check_path_under(root, std::string("caf\xe9")), ""); // not UTF-8
+#if defined(_WIN32)
+  // Windows drops a trailing space from the last component only and a trailing dot from each one,
+  // so such a name reads differently one component at a time and as a whole path.
+  EXPECT_NE(pr::check_path_under(root, "x /y"), "");
+  EXPECT_NE(pr::check_path_under(root, "x./y"), "");
+  EXPECT_NE(pr::check_path_under(root, "x "), "");
+  EXPECT_NE(pr::check_path_under(root, "..."), "");
+  // A junction (no privilege needed, unlike a symbolic link) out of the folder is followed and
+  // refused; one to a deeper folder inside is fine, and '..' after it is refused like any other.
+  const fs::path outside = fs::temp_directory_path() / "cvc_proc_test_outside";
+  fs::create_directories(outside);
+  fs::create_directories(root / "deep" / "inner");
+  const auto junction = [](const fs::path &link, const fs::path &target) {
+    const std::wstring cmd =
+        L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >NUL 2>&1";
+    return _wsystem(cmd.c_str()) == 0;
+  };
+  if (junction(root / "out", outside)) {
+    EXPECT_NE(pr::check_path_under(root, "out"), "");
+    EXPECT_NE(pr::check_path_under(root, "out/escaped"), "");
+    fs::remove(root / "out");
+  }
+  if (junction(root / "j", root / "deep" / "inner")) {
+    EXPECT_EQ(pr::check_path_under(root, "j/x"), "");
+    EXPECT_NE(pr::check_path_under(root, "j/../../x"), "");
+    EXPECT_NE(pr::check_path_under(root, "missing/../j"), "");
+    fs::remove(root / "j");
+  }
+  fs::remove_all(outside);
+#else
   std::error_code ec;
   fs::create_directory_symlink(fs::temp_directory_path(), root / "out", ec);
   if (!ec) {
@@ -783,10 +864,12 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
   fs::create_symlink(root / "sub" / "missing", root / "later", ec);
   if (!ec)
     EXPECT_NE(pr::check_path_under(root, "later"), "");
-  // A link inside to something inside is fine.
+  // A link inside to something inside is fine, and '..' after it is refused like any other.
   fs::create_directory_symlink(root / "sub", root / "alias", ec);
-  if (!ec)
+  if (!ec) {
     EXPECT_EQ(pr::check_path_under(root, "alias/file.txt"), "");
+    EXPECT_NE(pr::check_path_under(root, "alias/../x"), "");
+  }
 #endif
   fs::remove_all(root);
 }
