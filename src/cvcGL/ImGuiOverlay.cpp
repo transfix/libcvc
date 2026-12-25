@@ -19,6 +19,7 @@
 
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/Clipboard.h>
+#include <cvc/gl/ImGuiVtxSplit.h> // a 16-bit renderer with no base vertex (WebGL2)
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/SceneRenderer.h>
 #include <cvc/gl/Settings.h>
@@ -661,6 +662,11 @@ struct ImGuiOverlay::Impl {
   bool ready = false;        // ImGui context created
   bool glReady = false;      // GL backend initialized (deferred to first render)
   bool glFailed = false;     // ... or failed to, with the context current: not tried again
+  // The renderer draws 16-bit indices with no base vertex (WebGL2): ImGui is told it has one, and
+  // each frame's lists are split at their vertex offsets for it (ImGuiVtxSplit), so a window past
+  // 65,535 vertices (a big canvas) is drawn whole.
+  bool splitVtx = false;
+  ImGuiVtxSplit vtxSplit;
   std::string clipboardText; // the last paste, handed to ImGui (Platform_GetClipboardTextFn)
   bool visible = true;  // caller intent
   CameraController *cam = nullptr;
@@ -714,6 +720,12 @@ struct ImGuiOverlay::Impl {
     if (!window->IsCurrent())
       return false;
     glReady = ImGui_ImplOpenGL3_Init();
+    if (glReady) {
+      ImGuiIO &io = ImGui::GetIO();
+      splitVtx = (io.BackendFlags & ImGuiBackendFlags_RendererHasVtxOffset) == 0;
+      if (splitVtx)
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    }
     if (!glReady) {
       glFailed = true;
 #if !defined(__EMSCRIPTEN__)
@@ -835,7 +847,8 @@ struct ImGuiOverlay::Impl {
       ostate->PushFramebufferBindings();
     if (oglWin && oglWin->GetRenderFramebuffer())
       oglWin->GetRenderFramebuffer()->Bind(GL_DRAW_FRAMEBUFFER);
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    ImDrawData *dd = ImGui::GetDrawData();
+    ImGui_ImplOpenGL3_RenderDrawData(splitVtx ? vtxSplit.split(dd) : dd);
     if (ostate)
       ostate->PopFramebufferBindings();
     frameOpen = false;

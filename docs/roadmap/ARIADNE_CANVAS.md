@@ -885,6 +885,75 @@ and `src/arigl/web/test/arigl_web_canvas.mjs` in the arigl-web lane (headless Ch
 shape changes a text the page shows; ari's page shows the canvas's cells), with the new paths added
 to the lane's change filter in `ci.yml`.
 
+*As built (CV4, 2026-12-25).* `ImGuiBackend::canvas` (`canvas_imgui.cpp`) draws each primitive
+straight from canvas units to the screen, one affine a vertex (`spec.map_for` times the UI scale,
+plus the box's place), with no copy of the geometry: a fill's triangles by `PrimReserve` in chunks
+of 8192, then an antialiased one-px outline in its colour, which only an opaque fill gets (over a
+translucent one it drew a darker rim; a gradient's edge goes segment by segment, each in pieces of
+at most a 64th of the gradient's run, each piece in the colour at its middle: one colour a segment
+drew a long side across the gradient as a flat line); a hairline by `AddPolyline`, in pieces of
+16,000 points. An outline is cut
+where it turns by more than 60deg: ImGui joins a polyline's segments with a miter of up to ten
+half-widths, and a wide stroke's fill keeps its pieces' outlines (each segment's quad, each join's
+wedge), which turn back inside every curve and turn square where a quad's side meets its end, so
+drawn whole they threw spikes and nubs past the stroke (the golden showed them). A picture by
+`AddImageQuad`; a sprite batch with its texture pushed once and its quads written by `PrimQuadUV`,
+8192 instances a reserve. ImGui's draw list merges consecutive commands of one texture by itself,
+so batching by picture needed no code: 100 pictures of one texture are one draw call, a batch of
+2000 sprites is one, and pictures alternating between two textures take one each (the test counts
+them through `ImGuiBackend::last_canvas_draw`). `sampling: nearest` asks the renderer for its
+nearest sampler through Dear ImGui 1.92.9's standard draw callbacks
+(`ImGuiPlatformIO::DrawCallback_SetSamplerNearest` and `..._SetSamplerLinear`, which
+`imgui_impl_opengl3` answers with sampler objects on GL 3.3 and WebGL2), only when it changes, and
+asks for the linear one again before anything else and at the canvas's end. A text is drawn upright
+from its anchor, piece by piece in its faces (the UI font's own bold and italic where it has them,
+else drawn as `rich_text` draws them: bold twice, italic slanted, code on a tinted box, a link
+underlined), then its vertices are turned about the anchor; ImGui culls glyphs by the draw list's
+clip rect, so while a turned text is laid out that rect is opened wide (the commands keep the box's
+clip, and a command ImGui starts meanwhile gets it back). A paragraph is laid out with the same
+measure it is drawn with: `Backend::measure_styled_text` (new, by default `measure_text`) is
+`CanvasBuildOptions::measure_styled`, and ImGui's measures each style in its face.
+
+**16-bit indices** (section 6's question): neither of its two ways, but a third in libcvc alone.
+cvcpkg's Dear ImGui is built with the stock `imconfig.h`, so `ImDrawIdx` is 16 bits, natively and in
+wasm; 32-bit indices would mean rebuilding cvcpkg's `imgui` and `imgui-w32` for every platform (an
+ABI change for every package built on them) and twice the index memory, and the picture fallback
+rasterizes on the CPU on every change, too slow for a game. Instead `ImGuiOverlay` sets
+`ImGuiBackendFlags_RendererHasVtxOffset` itself on a renderer that does not (WebGL2, GL ES 3), so
+ImGui starts a new vertex offset past 65,535 vertices as it does on desktop GL, and before each
+frame is drawn `ImGuiVtxSplit` hands the renderer each draw list's run of one vertex offset as a
+list of its own, borrowing the vertices and indices (no copy; only a list that uses an offset is
+split). `cvcgl_imgui_canvas` draws 4096 small circles (148,208 vertices, 279,396 indices) through
+a stand-in renderer with no base vertex: wrong as ImGui hands them, whole once split into 3 lists,
+the same pixels as with a base vertex. The split costs 0.2 to 0.4 ms a frame there, as the
+machine's load varied (Windows 11, MSVC Release): it reads every index of a split list, for the
+vertices its runs reach, but copies nothing.
+
+**Speed** (13.4; recorded, not asserted). `cvcgl_ari_frame_bench`, 1280 x 800 offscreen, the
+workstation (Windows 11, MSVC Release, Intel Arc GL; Mesa llvmpipe in brackets), median of
+3 x 300 frames with two other builds running on the machine: the docset's `canvas_shapes.ari`
+(canvas_bench's 4096 still shapes) 35.9 ms a frame (161.8); `canvas_sprites.ari` (2000 sprites,
+their `at` written each tick) 15.3 ms (25.3); `canvas.ari` 14.7 ms (16.9); the same window and
+canvas with no shapes 14.3 ms (20.7). So 2000 moving sprites cost about 1 ms a frame over an empty
+canvas, and 4096 still shapes about 22 ms, all of it the draw: their list is not read or built
+again (4.1), but they are 1,042,918 vertices, and 1024 of the 4096, the stroked circles (r 3.5,
+width 1), are 723,000 of them. A stroke is outlined into its pieces' union, which the sweep slices
+at every piece's vertex, so such a ring is about 164 triangles (493 vertices, triangles unshared)
+and 213 vertices of edge; a rounded rect is 54, a gradient path 51, a text 19. A ring stroked
+whole, edged along the union only, is the follow-up if a document needs it. In the browser
+(`arigl_web_canvas.mjs` in CI's arigl-web lane, headless Chrome) the lane prints the frame times of
+`canvas_sprites.ari` and `canvas.ari`; the PR records them. `canvas_bench` on this branch, the same
+machine: 4096 still shapes re-placed in a median 26.2 ms (CV1b's 9.7 ms was on a quiet machine; the
+runtime does not re-place an unchanged list), 2000 moved 9.0 ms, a 10,000-instance batch built in
+0.67 ms and put into px in 0.14 ms, a 1000-run paragraph laid out in 0.40 ms.
+
+Tests: `cvcgl_imgui_canvas` (a bare ImGui context, its draw data rasterized in the test, the
+pictures' textures and the renderer's two sampler callbacks stood in for; the callbacks' bodies
+differ, since MSVC's identical-code folding made two empty ones one function, every callback the
+nearest); the golden `canvas.ari` and `canvas.png` (llvmpipe); `arigl_web_canvas.mjs` in the
+arigl-web lane, with the canvas's files in its change filter. CV4 keeps no state of its own on the
+app (the draw counts are the backend's, the split is the overlay's), so it adds no two-app test.
+
 **CV5, the main window.** `show: canvas` and the block's `canvas:` (5.1): `MainWindowShow::Canvas`,
 the leaves, `MainWindowDraw`'s canvas, ImGui's background draw list, FTXUI's backdrop and
 tvision's desktop, pointer events over no window, the right-click menu's fields, the mirror; the

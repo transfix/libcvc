@@ -1028,6 +1028,12 @@ public:
   // so a text's box (its anchor and its hit test) matches what it draws. By default 0.6 em a
   // character by 1.2 em a line (canvas_measure_default).
   virtual std::array<float, 2> measure_text(const std::string &text, float size_px) const;
+  // The same in a style (text_style bits), for a backend whose bold, italic or code is wider than
+  // its plain text: what a canvas's paragraph is laid out with
+  // (CanvasBuildOptions::measure_styled), so a run's box matches what the backend draws. By default
+  // measure_text, the style ignored.
+  virtual std::array<float, 2> measure_styled_text(const std::string &text, float size_px,
+                                                   unsigned style) const;
   // A canvas's text size when a text gives none, px, and its text colour: the default fill of a
   // closed shape and stroke of an open one with neither (ARIADNE_CANVAS.md 3.2).
   virtual float canvas_text_size() const { return 13.0f; }
