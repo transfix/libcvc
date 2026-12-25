@@ -510,7 +510,7 @@ TEST_F(BuiltinsTest, DefaultEnvironmentHasAllBuiltins) {
       "slice",      "del-nth",     "dict",    "get-attr",   "set-attr",   "del-attr", "send",
       "apply",      "is-null",     "is-list", "type-of",    "print",      "not",      "and",
       "or",         "generator",   "next",    "generator?", "gen-done?",  "range",    "collect",
-      "json-parse", "json-encode", "parse",   "unparse",
+      "json-parse", "json-encode", "parse",   "unparse",    "eprint",
   };
   for (auto &name : expected) {
     EXPECT_NE(env->lookup(name), nullptr) << "missing: " << name;

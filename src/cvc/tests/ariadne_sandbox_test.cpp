@@ -492,6 +492,40 @@ TEST(AriadneSandbox, ItsChannelsAreItsOwn) {
   EXPECT_EQ(run_in(art, "shell", "(msg-pending \"oidc#txwtf\")"), "");
 }
 
+// IO-2: spawn-opts names a child's stdio channels, and they are checked as the sandbox checks its
+// msg verbs (the critic's blocking issue: a '/x' stdin would bind the child to the app-global key
+// "x", and its (read-line) would then pass on the raw name). spawn-opts counts toward the cap as
+// spawn does, and spawn-isolated-opts is refused as spawn-isolated is.
+TEST(AriadneSandbox, SpawnOptsKeepsItsChannelsAndItsCap) {
+  cvc::app app;
+  AppRuntime art(app, "shell");
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+  for (const char *program :
+       {"(spawn-opts (dict \"stdio\" (dict \"stdin\" \"/x\")) \"(read-line)\")",
+        "(spawn-opts (dict \"stdio\" (dict \"stdout\" \"/x\")) \"(print 1)\")"}) {
+    const std::string how = run_in(art, box, program);
+    EXPECT_TRUE(contains(how, "PermissionError: spawn-opts: the channel '/x'")) << how;
+    EXPECT_TRUE(contains(how, "file:/tmp/apps")) << how;
+  }
+  const std::string iso = run_in(art, box, "(spawn-isolated-opts (dict) \"1\")");
+  EXPECT_TRUE(contains(iso, "PermissionError: spawn-isolated-opts: not allowed in a sandbox"))
+      << iso;
+  // Its own channel it may name.
+  ASSERT_EQ(run_in(art, box,
+                   "(begin (spawn-opts (dict \"stdio\" (dict \"stdout\" \"mine\")) \"(print 5)\")"
+                   " (state-set \"got\" (get-attr (msg-recv \"mine\") \"payload\")))"),
+            "");
+  EXPECT_EQ(val(app, box + ".got"), "5\n");
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
+  const std::string many =
+      run_in(art, box,
+             "(begin (set i 0) (while (< i 100) (spawn-opts (dict) \"(while t (await #f))\")"
+             " (set i (+ i 1))))");
+  EXPECT_TRUE(contains(many, "PermissionError: spawn-opts: a sandboxed document")) << many;
+  EXPECT_LE(live_in(app, "includes.box"), kSandboxMaxProcesses);
+}
+
 // No singletons: each app's principals and grants are its own.
 TEST(AriadneSandbox, EachAppHasItsOwnSandbox) {
   cvc::app a, b;

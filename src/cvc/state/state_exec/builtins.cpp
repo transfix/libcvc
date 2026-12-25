@@ -1108,6 +1108,12 @@ value_t builtin_print(call_args args) {
   return print_line(args, [](std::string line) { print_to_stdout(std::move(line)); });
 }
 
+void print_to_stderr(std::string, bool) {}
+
+bool fd_is_terminal(int) { return false; }
+
+value_t builtin_eprint(call_args) { return nil_value(); }
+
 // ---------------------------------------------------------------------------
 // Generators
 // ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@
 #include <climits>
 #include <cstdint>
 #include <cvc/state/state_exec/stackless_evaluator.h>
+#include <cvc/state/state_exec/stdio_binding.h>
 #include <cvc/state/state_exec/types.h>
 #include <exception>
 #include <functional>
@@ -126,6 +127,9 @@ struct process {
   std::string owner;           // Owner-scope tag (e.g. an Ariadne document/Runtime); "" = unowned.
                                // Lets a host reap a whole process group on teardown (kill_owner).
   std::string owner_root;      // The owner's root: its scope is root_path relative to it (ps)
+  /// Its stdin, stdout and stderr (IO-2, stdio_binding.h): null keeps today's path (R7).
+  /// spawn, spawn-isolated and fork copy it; spawn-opts overrides it per name.
+  stdio_ptr stdio;
   bool awaiting_frame = false; // (await expr) parked this process until the next frame boundary;
                                // re-readied by async_scheduler::wake_awaiting() once per pump.
 

@@ -98,6 +98,9 @@ struct execute_options {
   /// Stage 3 (S3-Q7): process::on_end, called on every end of the process and on a refusal. The
   /// async scheduler calls it; the sync one ignores it (its processes never move).
   std::function<void(const process &)> on_end;
+  /// IO-2: the process's stdin, stdout and stderr (process::stdio, stdio_binding.h). Null keeps
+  /// today's path. A host with an edge (stdio_pump::binding) sets it; spawn copies the parent's.
+  stdio_ptr stdio;
 };
 
 /// Snapshot of a single process for query purposes.
@@ -445,6 +448,9 @@ public:
   /// its await_call frame raises TimeoutError), behind the senders parked before it. Once `msg`
   /// is taken (queued, when a receive made room) the frame gets `reply`; at a close it gets
   /// {status "error" path reason "closed"}, and `msg` is dropped. False when it can't park.
+  /// IO-2: a `reply` that is a symbol (print's and eprint's, naming the verb) gives the frame nil
+  /// once taken, and at a close raises channel_closed_error(verb, end) at the frame instead, so a
+  /// parked print raises as a later one does (IO-Q2 (a)).
   virtual bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
                            std::optional<double> seconds) {
     (void)pid;
@@ -472,6 +478,20 @@ public:
   virtual std::size_t release_channels(const std::string &prefix) {
     (void)prefix;
     return 0;
+  }
+  /// IO-2: forget one key entirely, its state and its queue (an edge's per-run keys, pycvc's).
+  /// False, and nothing changes, while a process is parked as a sender on it or waits on it, or
+  /// when its home is another group's.
+  virtual bool release_channel(const std::string &key) {
+    (void)key;
+    return false;
+  }
+  /// IO-2: deliver `msg` to `key` as deliver_to_receivers does, queued past the capacity of a key
+  /// with a policy when it doesn't fit (counted as sent). For a print that can't park on a full
+  /// `wait` stdout (IO-Q3 (a)): at most one line per such print goes over. A key homed in another
+  /// group goes there as deliver_to_receivers sends it.
+  virtual int deliver_past_capacity(const std::string &key, const value_t &msg) {
+    return deliver_to_receivers(key, msg);
   }
   /// How `key` ended, or null while it is open. Good until the scheduler next changes.
   virtual const channel_end *channel_closed(const std::string &key) const {

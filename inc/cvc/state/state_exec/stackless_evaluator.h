@@ -261,6 +261,10 @@ struct await_request {
   /// Delivered already (a pending message the native took): the frame waits for nothing, and the
   /// next step completes it (or, with retry, applies the call again).
   std::optional<value_t> ready;
+  /// IO-2 (read-line): when not empty, the call completes with this field of what was delivered
+  /// on the channel (a msg-send envelope's "payload"): nil stays nil, a dict gives the field (nil
+  /// when it has none), anything else is given as it is.
+  std::string project;
 };
 
 /// {"__awaited__": v}: what a retried call's `slot` became (await_request::slot).

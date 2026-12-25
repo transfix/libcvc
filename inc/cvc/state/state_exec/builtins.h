@@ -174,6 +174,19 @@ native_fn make_print(print_sink sink);
 /// it goes as it is.
 void print_to_stdout(std::string line, bool raw = false);
 
+/// (eprint x ...) with no binding (IO-2): print's line to stderr (print_to_stderr). A process
+/// whose stderr is bound sends it there instead (the intrinsic, register_intrinsics).
+value_t builtin_eprint(call_args args);
+
+/// print_to_stdout for stderr: `line` and a newline in one write holding stderr's lock, escaped
+/// when stderr is a terminal and `raw` is false.
+void print_to_stderr(std::string line, bool raw = false);
+
+/// Whether `fd` (0, 1 or 2) is a terminal. On Windows a console, not merely a character device:
+/// `_isatty` is true for NUL too (design 6.5), so it asks GetFileType and GetConsoleMode. Asked
+/// at each call: a host may redirect a stream while it runs.
+bool fd_is_terminal(int fd);
+
 /// `text` with each control character written as \xNN, two lowercase hex digits a byte: the C0
 /// controls except tab and newline (and a carriage return just before a newline), DEL, the C1
 /// controls (U+0080 to U+009F, both bytes of their UTF-8), and each byte that is not part of

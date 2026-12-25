@@ -120,6 +120,9 @@ struct channel_stats {
   std::size_t queued = 0;  ///< messages waiting
   std::size_t bytes = 0;   ///< their payload bytes (detail::message_bytes)
   std::size_t senders = 0; ///< senders parked now
+  /// Processes waiting to receive on it now (IO-2: an edge reads stdin once one waits). Any
+  /// key, state or not; another group's subscribers at this home included.
+  std::size_t receivers = 0;
   std::uint64_t sent = 0;    ///< sends taken (delivered to a waiter, or queued) since it had state
   std::uint64_t dropped = 0; ///< dropped for want of room, or sent to it closed by a host
   std::uint64_t refused = 0; ///< refused `full`

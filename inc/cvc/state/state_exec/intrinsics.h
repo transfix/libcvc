@@ -15,7 +15,9 @@
 #include <boost/shared_ptr.hpp>
 #include <cstring> // std::strcmp — document_scope's cross-module-stable type tag compare
 #include <cvc/state/state.h> // cvc::pin_vector
+#include <cvc/state/state_exec/builtins.h>     // print_sink (make_stdio_print)
 #include <cvc/state/state_exec/channel_flow.h> // channel_policy::flow
+#include <cvc/state/state_exec/stdio_binding.h> // stdio_ptr (IO-2)
 #include <cvc/state/state_exec/types.h>
 #include <functional>
 #include <memory>
@@ -360,6 +362,31 @@ value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std
 // shared convention so producers and consumers never disagree on the tag.
 value_t make_future(const std::string &channel);
 std::optional<std::string> future_channel_of(const value_t &v);
+
+// IO-2 (stdio_binding.h; docs/roadmap/ARIADNE_STDIO.md 5.1, 5.2): the process's stdin, stdout and
+// stderr. register_intrinsics binds print, eprint, read-line, (stdio), spawn-opts and
+// spawn-isolated-opts.
+
+/// The binding as (stdio) gives it: {stdin stdout stderr}, each its key, "null", or nil for a
+/// name that keeps today's path. Nil for every name when `b` is null.
+value_t stdio_dict(const stdio_ptr &b);
+
+/// A child's binding from spawn-opts' "stdio" dict `opt`, over `parent` (the caller's). Each
+/// name takes "inherit" (the default: the caller's slot), "null", or a channel the caller could
+/// use that way: a name msg-send (stdout, stderr) or msg-recv (stdin) would accept from the
+/// caller, checked as they check it (its scope, its grants, the sandbox and a strict channel
+/// policy; no '#' name), or a key of the caller's own binding of the same direction, so (stdio)
+/// passed back works and widens nothing (S2). A stdio name passes the caller's slot of that name,
+/// for a slot of the same direction. Anything else raises ValueError or PermissionError. Null
+/// when every slot keeps today's path.
+stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const stdio_ptr &parent,
+                            const char *who);
+
+/// A `print` (stdio_name::out) or `eprint` (err) native for a host that binds its own print by
+/// name over register_intrinsics' (Ariadne's capture): for a process whose slot is bound it sends
+/// the line there, as register_intrinsics' does; for one whose slot keeps today's path it hands
+/// the line to `unbound`.
+native_fn make_stdio_print(intrinsics_context *ctx, stdio_name which, print_sink unbound);
 
 namespace detail {
 /// The shortest text that reads back as `d`, in std::to_chars(char*, char*, double)'s exact form:

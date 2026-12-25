@@ -8185,6 +8185,21 @@ windows:
   }
 }
 
+// IO-2: stdin, stdout and stderr are reserved names, which a strict document uses undeclared.
+TEST(AriadneChannelLint, TakesTheReservedStdioNames) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - nav.done
+windows:
+  - window: W
+    children:
+      - button: Go
+        on: '(begin (msg-send "stdout" "x") (msg-recv "stdin") (msg-stats "stderr"))'
+)");
+  EXPECT_TRUE(r.ok) << r.error;
+}
+
 TEST(AriadneChannelLint, SeesChannelsNestedAnyDepth) {
   // The lint walks a script on a heap stack, so a reference 1000 levels down is still checked
   // (it used to stop at 256).

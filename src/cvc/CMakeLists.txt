@@ -169,6 +169,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/exec_group.h
   ../../inc/cvc/state/state_exec/group_scheduler_ref.h
   ../../inc/cvc/state/state_exec/channel_flow.h
+  ../../inc/cvc/state/state_exec/stdio_binding.h
+  ../../inc/cvc/state/state_exec/stdio_pump.h
   ../../inc/cvc/state/state_exec/detail/spawn_targets.h
   ../../inc/cvc/state/state_exec/intrinsics.h
   ../../inc/cvc/state/state_exec/resource_policy.h
@@ -504,6 +506,7 @@ set(SOURCE_FILES
   state/state_exec/exec_group.cpp
   state/state_exec/group_scheduler_ref.cpp
   state/state_exec/channel_flow.cpp
+  state/state_exec/stdio_binding.cpp
   state/state_exec/exec_router.cpp
   state/state_exec/exec_control.cpp
   state/state_exec/intrinsics.cpp

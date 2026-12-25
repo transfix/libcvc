@@ -1015,6 +1015,34 @@ TEST(ServerDocumentTest, AClientProgramHasNoWayOut) {
   EXPECT_EQ(value_at(app, "escaped"), "<absent>");
 }
 
+// IO-2 (S8): relay clients reach no stdio. None of the stdio verbs is in a client program's
+// default-deny environment.
+TEST(ServerDocumentTest, ClientProgramsHaveNoStdioVerbs) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("server.ari", kClientProgramsDoc);
+  cvc::app app;
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  doc.load(path);
+  const char *const sources[] = {"(print 1)",
+                                 "(eprint 1)",
+                                 "(read-line)",
+                                 "(stdio)",
+                                 "(spawn-opts (dict) \"1\")",
+                                 "(spawn-isolated-opts (dict) \"1\")",
+                                 "(msg-send \"stdout\" \"x\")"};
+  int i = 0;
+  for (const char *src : sources) {
+    const auto r = run_client(doc, "p" + std::to_string(i++), src);
+    step_until_done(doc, {r});
+    ASSERT_TRUE(r->done) << src;
+    EXPECT_FALSE(r->outcome.ok) << src << " ran";
+    EXPECT_EQ(r->outcome.code, "failed") << src;
+  }
+}
+
 // The refusals: a document that did not opt in, one that has not loaded, a program that does not
 // parse, a second program while the client's first runs, and one stopped by its cap.
 TEST(ServerDocumentTest, AClientProgramsRefusalsAndCaps) {
