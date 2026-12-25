@@ -2440,6 +2440,12 @@ void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &c
     refuse("is outside its scope");
 }
 
+std::string copy_target_refusal(const channel_policy &policy, const std::string &channel) {
+  (void)policy;
+  (void)channel;
+  return {}; // IO-1b: not yet
+}
+
 value_t make_future(const std::string &channel) {
   return make_dict({{"__future__", value_t(channel)}});
 }

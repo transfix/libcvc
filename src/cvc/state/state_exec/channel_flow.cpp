@@ -123,6 +123,12 @@ std::size_t message_bytes(const value_t &msg) noexcept {
   return payload_length(msg);
 }
 
+std::string copies_refusal(const std::string &key, std::span<const std::string> copies) {
+  (void)key;
+  (void)copies;
+  return {}; // IO-1b: not yet
+}
+
 std::string send_wait_key(const std::string &key) { return key + "#send"; }
 
 bool is_send_wait_key(std::string_view key) noexcept {

@@ -502,8 +502,12 @@ int post_with_rehome(const exec_router *router, group_ref home, detail::route_en
   return -1;
 }
 
+} // namespace
+
+namespace detail {
 // A copy of a message's lists and dicts, keeping their sharing and cycles; everything else shared
-// (td B9, B12): each group a message reaches gets its own envelope. No native recursion.
+// (td B9, B12): each group a message reaches gets its own envelope, and each copy a tee makes
+// (IO-1b, channel_flow.h). No native recursion.
 value_t copy_envelope(const value_t &v) {
   if (!std::holds_alternative<list_ptr>(v.v) && !std::holds_alternative<dict_ptr>(v.v))
     return v;
@@ -548,6 +552,9 @@ value_t copy_envelope(const value_t &v) {
   }
   return root;
 }
+} // namespace detail
+
+namespace {
 
 bool never_routed(const std::string &key) { return key.find('#') != std::string::npos; }
 
@@ -614,7 +621,7 @@ void async_scheduler::send_routed_copy(group_ref home, const std::string &key, c
   detail::route_entry e;
   e.what = detail::route_entry::kind::send;
   e.key = key;
-  e.value = copy_envelope(msg);
+  e.value = detail::copy_envelope(msg);
   post_routed(std::move(home), std::move(e));
 }
 
@@ -707,7 +714,7 @@ void async_scheduler::apply_route(detail::route_entry &e) {
   using kind = detail::route_entry::kind;
   switch (e.what) {
   case kind::send: // a msg-send (or a host's post) for a key homed here; uncapped: rehomed
-    deliver_home(e.key, e.value, e.uncapped);
+    deliver_home(e.key, e.value, e.uncapped, /*tee=*/!e.uncapped && !e.copy);
     break;
   case kind::subscribe:
     home_subscribe(e);
@@ -763,7 +770,7 @@ std::size_t async_scheduler::deliver_remote(const std::string &key, const value_
     while (c < copies.size() && copies[c].first != r->from)
       ++c;
     if (c == copies.size())
-      copies.emplace_back(r->from, copy_envelope(msg));
+      copies.emplace_back(r->from, detail::copy_envelope(msg));
     detail::route_entry d = make_entry(detail::route_entry::kind::deliver, key);
     d.value = copies[c].second;
     d.from = route_self_;
@@ -832,7 +839,7 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
           continue; // skipped: its process times out, or did
       }
       detail::route_entry d = make_entry(detail::route_entry::kind::deliver, key);
-      d.value = copy_envelope(msg);
+      d.value = detail::copy_envelope(msg);
       d.from = route_self_;
       d.pid = r.pid;
       d.seq = r.seq;
@@ -923,7 +930,7 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
     if (!channels_.empty())
       channel_popped(e.key, detail::message_bytes(msg));
     detail::route_entry d = make_entry(detail::route_entry::kind::deliver, e.key);
-    d.value = copy_envelope(msg);
+    d.value = detail::copy_envelope(msg);
     d.from = route_self_;
     d.pid = e.pid;
     d.seq = e.seq;
@@ -958,7 +965,7 @@ void async_scheduler::end_remote_waiters(const std::string &key, const value_t &
 void async_scheduler::post_end(const std::string &key, const group_ref &to, int pid,
                                std::uint64_t seq, const value_t &answer) {
   detail::route_entry d = make_entry(detail::route_entry::kind::deliver, key);
-  d.value = copy_envelope(answer); // a dict of its own in the receiving group, as a message
+  d.value = detail::copy_envelope(answer); // a dict of its own in the receiving group, as a message
   d.ended = true;
   d.from = route_self_;
   d.pid = pid;

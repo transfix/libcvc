@@ -17984,7 +17984,7 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
 }
 
-void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
   // is its app-root key. Every action and resident context reads it through channel_policy_.
   namespace se = cvc::state_exec;
@@ -18005,6 +18005,7 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
     out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
   }
   m_->channel_policy_.flow = std::move(out);
+  return {};
 }
 
 void Runtime::post_input(const InputEvent &ev) {

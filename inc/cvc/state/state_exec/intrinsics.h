@@ -334,6 +334,13 @@ std::string resolve_channel_key(const std::string &root_path, const std::string 
 void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &channel,
                              bool resolved, const char *verb);
 
+/// IO-1b: why a document with the channel policy `policy` may not name `channel` (as its programs
+/// name a channel) in a `channels:` entry's tee:. The checks a program's msg-send makes of the
+/// channel it names (enforce_sandbox_channel, enforce_channel_policy), with the declaration
+/// required whatever `policy.enforce` says: a copy target is a declared channel, or as "/name" a
+/// declared global, and never another scope's. "" when it may.
+std::string copy_target_refusal(const channel_policy &policy, const std::string &channel);
+
 // §13.8 async park primitive — suspend the CURRENTLY-RUNNING process until a value is delivered on
 // scheduler channel `ch`, returning a nil placeholder that the scheduler's delivery
 // (deliver_to_receivers) patches with the real value in the ENCLOSING expression. This is the

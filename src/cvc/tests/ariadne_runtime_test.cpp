@@ -21215,3 +21215,134 @@ TEST(AriadneChannelFlow, TheActionLanesTimeCapBoundsASenderNobodyReads) {
   EXPECT_LT(took, 10.0);
   EXPECT_NE(flow_value(app, "ui.docs.flowcap.after"), "sent");
 }
+
+// ===========================================================================
+// IO-1b (docs/roadmap/ARIADNE_STDIO.md 5.5.1): a document's tee: copies what a channel takes into
+// other channels; a `wait` copy paces its sender, and the action lane's cap bounds the wait.
+// ===========================================================================
+
+namespace {
+
+const char *kTeeDoc = "meta: {min_libcvc: 3.4.0}\n"
+                      "channels:\n"
+                      "  - {channel: out, tee: [log, /bus]}\n"
+                      "  - {channel: log, capacity: 8, full: drop}\n"
+                      "  - {channel: bus, global: true}\n"
+                      "  - {channel: paced, tee: [slow]}\n"
+                      "  - {channel: slow, capacity: 1, full: wait}\n"
+                      "root:\n  - text: tee\n";
+
+} // namespace
+
+TEST(AriadneChannelTee, ADocumentsTeeCopiesEachSendOnTheChannel) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.tee");
+  art.load(doc.string());
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (state-set "sent" (why (msg-send "out" "hello")))
+    (state-set "counts" (json-encode (list (msg-pending "out") (msg-pending "log")
+                                           (get-attr (msg-stats "out") "copies"))))
+    (state-set "same" (if (= (get-attr (msg-recv "log") "payload")
+                             (get-attr (msg-recv "out") "payload"))
+                          "same" "differs"))
+    (state-set "bus" (get-attr (msg-recv "/bus") "payload"))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.sent"), "ok");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.counts"), "[1,1,2]");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.same"), "same");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.bus"), "hello") << "the global copy";
+}
+
+TEST(AriadneChannelTee, AnActionParkedOnAFullWaitCopyGoesOnOnceTheCopyIsRead) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_wait.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
+  AppRuntime art(app, "ui.docs.teewait");
+  art.load(doc.string());
+  bool sender_ended = false;
+  std::string sender_how = "running";
+  art.run_program("(begin " + kWhy + R"(
+    (msg-send "paced" "1")
+    (state-set "second" (why (msg-send "paced" "2")))))",
+                  [&](const std::string &h) {
+                    sender_ended = true;
+                    sender_how = h;
+                  });
+  for (int i = 0; i < 50; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_FALSE(sender_ended) << "the second send waits for room on its copy: " << sender_how;
+  EXPECT_EQ(run_to_end(art, R"((state-set "got" (get-attr (msg-recv "slow") "payload")))"), "");
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!sender_ended && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(sender_how, "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teewait.got"), "1");
+  EXPECT_EQ(flow_value(app, "ui.docs.teewait.second"), "ok");
+}
+
+TEST(AriadneChannelTee, TheActionLanesTimeCapBoundsASenderAWaitCopyHolds) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_cap.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(0.3);
+  AppRuntime art(app, "ui.docs.teecap");
+  art.load(doc.string());
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string how = run_to_end(art, R"((begin
+    (msg-send "paced" "1")
+    (msg-send "paced" "2")
+    (state-set "after" "sent")))");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_NE(how.find("TimeoutError"), std::string::npos) << how;
+  EXPECT_LT(took, 10.0);
+  EXPECT_NE(flow_value(app, "ui.docs.teecap.after"), "sent");
+}
+
+// The runtime checks each copy as a program's send is checked, whatever the lint mode: with
+// lint.channels: off, a copy into a channel the document did not declare, or into a global it did
+// not declare global, is left out with a warning, and the rest of the tee stands.
+TEST(AriadneChannelTee, ACopyTargetTheDocumentDidNotDeclareIsLeftOutWhateverTheLint) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_lint.ari");
+  std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
+                        "lint: {channels: off}\n"
+                        "channels:\n"
+                        "  - {channel: out, tee: [log, stray, /shell]}\n"
+                        "  - log\n"
+                        "root:\n  - text: tee\n";
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.teelint");
+  const std::vector<std::string> warnings = art.load(doc.string());
+  const auto warned = [&](const std::string &needle) {
+    return std::any_of(warnings.begin(), warnings.end(), [&](const std::string &w) {
+      return w.find(needle) != std::string::npos && w.find("tee") != std::string::npos;
+    });
+  };
+  EXPECT_TRUE(warned("stray")) << "an undeclared copy target was not named";
+  EXPECT_TRUE(warned("/shell")) << "an undeclared global copy target was not named";
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (msg-send "out" "x")
+    (state-set "counts" (json-encode (list (msg-pending "log") (msg-pending "stray")
+                                           (msg-pending "/shell")
+                                           (get-attr (msg-stats "out") "copies"))))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teelint.counts"), "[1,0,0,1]");
+}

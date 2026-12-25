@@ -68,12 +68,18 @@ struct channel_flow_policy {
   std::size_t capacity = 1024;
   bool bytes = false;
   channel_full full = channel_full::drop;
+  /// IO-1b, a tee (ARIADNE_STDIO.md 5.5.1): the keys that each get a copy of every message this
+  /// channel takes, at most kMaxChannelCopies, none of them this key or a '#' key. A copy is one
+  /// hop: it lands in its target's queue and is not copied on from there.
+  std::vector<std::string> copies;
   friend bool operator==(const channel_flow_policy &, const channel_flow_policy &) = default;
 };
 
 /// The largest capacity a policy may declare: 1,048,576 messages, or 1 GiB.
 inline constexpr std::size_t kMaxChannelMessages = std::size_t{1} << 20;
 inline constexpr std::size_t kMaxChannelBytes = std::size_t{1} << 30;
+/// The most copies a policy may declare (IO-1b).
+inline constexpr std::size_t kMaxChannelCopies = 8;
 
 /// "drop", "refuse" or "wait".
 const char *to_string(channel_full f) noexcept;
@@ -134,6 +140,15 @@ namespace detail {
 /// msg-send envelope's (a dict with a string or bytes `payload`) its payload's; anything else 0.
 std::size_t message_bytes(const value_t &msg) noexcept;
 
+/// Why a policy for `key` may not have `copies` (IO-1b): more than kMaxChannelCopies, an empty
+/// key, a '#' key, `key` itself, or one named twice. "" when it may.
+std::string copies_refusal(const std::string &key, std::span<const std::string> copies);
+
+/// A copy of a message's lists and dicts, keeping their sharing and cycles; everything else shared
+/// (td B9, B12). Each group a message reaches gets its own envelope, and so does each copy a tee
+/// makes (IO-1b). Defined in exec_router.cpp.
+value_t copy_envelope(const value_t &v);
+
 /// The key a sender parked on `key` waits on as a receiver: `key` + "#send".
 std::string send_wait_key(const std::string &key);
 /// Whether `key` is such a key (ends in "#send"): the scheduler's, which no program may name.
@@ -150,6 +165,9 @@ public:
     value_t msg;
     value_t reply;
     std::size_t bytes = 0;
+    /// When it parked, in this table's order (park): IO-1b admits the oldest first across a
+    /// key's FIFO and those of the primaries that copy into the key.
+    std::uint64_t seq = 0;
   };
   struct entry {
     std::optional<channel_flow_policy> policy;
@@ -158,6 +176,9 @@ public:
     std::size_t bytes = 0; ///< payload bytes queued on the key
     std::uint64_t sent = 0, dropped = 0, refused = 0, waited = 0;
     std::deque<parked> senders; ///< FIFO
+    /// IO-1b: the keys whose policies copy into this one. A pop or a close here admits their
+    /// parked senders too, which may have waited for room here (a `wait` copy).
+    std::vector<std::string> pacing;
   };
 
   bool empty() const noexcept { return map_.empty(); }
@@ -202,6 +223,7 @@ public:
 private:
   std::unordered_map<std::string, entry> map_;
   std::unordered_map<int, std::string> parked_; // pid -> key
+  std::uint64_t park_seq_ = 0;
 };
 
 } // namespace detail

@@ -1606,10 +1606,12 @@ int async_scheduler::deliver_to_receivers(const std::string &path, const value_t
     e.value = msg;
     return post_routed(std::move(home), std::move(e)) > 0 ? 0 : -1;
   }
-  return deliver_home(path, msg, false);
+  return deliver_home(path, msg, false, /*tee=*/true);
 }
 
-int async_scheduler::deliver_home(const std::string &path, const value_t &msg, bool uncapped) {
+int async_scheduler::deliver_home(const std::string &path, const value_t &msg, bool uncapped,
+                                  bool tee) {
+  (void)tee; // IO-1b: not yet
   // IO-1: a key with a policy or an end (channel_flow.h); none for every other key.
   detail::channel_table::entry *const flow = channels_.empty() ? nullptr : channels_.find(path);
   if (flow && flow->closed && !uncapped) {
@@ -1880,7 +1882,7 @@ void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) 
     channels_.forget(next.pid);
     // Queued (or taken by a receiver waiting, though none waits while senders are parked), and
     // counted, as a send that found room; then its msg-send returns.
-    deliver_home(key, next.msg, /*uncapped=*/true);
+    deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/true);
     if (process *p = procs_.find(next.pid))
       wake_with(*p, next.reply);
     e = channels_.find(key); // deliver_home made no entry, but stays safe if one went
@@ -3315,7 +3317,7 @@ family_restored async_scheduler::restore_family(cvc::state &node, const restore_
       if (group_ref home; routing_on() && homed_elsewhere_slow(m.key, &home))
         send_routed_copy(std::move(home), m.key, msg);
       else
-        deliver_home(m.key, msg, /*uncapped=*/true);
+        deliver_home(m.key, msg, /*uncapped=*/true, /*tee=*/false);
     }
   std::unordered_map<int, int> by_old; // the snapshot's pid -> here, for the parent links
   for (const auto &[from, to] : out.pid_map)
@@ -3719,7 +3721,7 @@ void async_scheduler::apply_entry(ingress_entry &e, bool &counted_out) {
   // in the same drain walks its receiver's frame as the only holder (S3-Q2's counts).
   if (posted_message *m = std::get_if<posted_message>(&e)) {
     const value_t msg = std::move(m->value);
-    deliver_home(m->key, msg, false); // a host's message for a key homed here (or '#')
+    deliver_home(m->key, msg, false, /*tee=*/true); // a host's message for a key homed here (or '#')
   } else if (posted_control *c = std::get_if<posted_control>(&e)) {
     apply_control(c->pid, c->cmd, counted_out);
   } else if (posted_process_box *pp = std::get_if<posted_process_box>(&e)) {
