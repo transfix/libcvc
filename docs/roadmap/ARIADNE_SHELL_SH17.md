@@ -3407,9 +3407,9 @@ turn both on where they land without a change here.
 `cvcgl_shell_remote_golden`. Both now load the shell with its settings as they ship:
 `processes.own` is `confined`.
 
-- **Where the platform confines its processes** (`sandbox_processes_confined()`: Windows, and Linux
-  since SH17e-2), each application a post's link opens runs in a process of its own. SH15's checks
-  hold there.
+- **Where the platform confines its processes** (`sandbox_processes_confined()`: Windows, Linux
+  since SH17e-2 and macOS since SH17e-4), each application a post's link opens runs in a process
+  of its own. SH15's checks hold there.
 - **Elsewhere,** the applications run in the shell's process, as SH15 has them.
 
 SH17e-6's pins to `own` `0` are gone. The GL-free golden starts `ari-sandbox-test`, which has the
