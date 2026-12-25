@@ -21,8 +21,9 @@
 //     {word}  letters, digits, '.', '_' and '-', not starting with '-'
 //     {path}  a relative path that stays under the working folder: not absolute, no '..' segment
 //             (nor one starting '. ' or '.. ', which Windows trims to '.' or '..'), no ':', not
-//             starting with '-'. It ends its word, after a literal or alone, so the
-//             host can resolve it and check it again (ArgPattern::path_offset)
+//             starting with '-'. It ends its word, and only literal text with no '/' or '\'
+//             comes before it (--out={path}, out_{path}), so the host can resolve it and check
+//             it again from each place in that text (ArgPattern::path_offset)
 //     {text}  any text, not starting with '-'
 //   A placeholder may sit inside a word ({int}x{int}, --level={int}); `{{` and `}}` are literal
 //   braces. No placeholder takes a control character (C0, DEL, C1) or text that is not UTF-8.
@@ -76,8 +77,8 @@ bool parse_byte_size(std::string_view text, std::uint64_t &out);
 class ArgPattern {
 public:
   // `word` compiled into `out`: "" or why not (an unknown placeholder, a lone brace, a {path} that
-  // does not end its word or follows another placeholder, a word too long or with too many
-  // placeholders, a control character).
+  // does not end its word, or has a placeholder or a '/' or '\' before it, a word too long or with
+  // too many placeholders, a control character).
   static std::string compile(std::string_view word, ArgPattern &out);
 
   // Whether `arg` matches: linear in its length.
@@ -205,11 +206,19 @@ std::vector<std::pair<std::string, std::string>>
 choose_env(const std::vector<std::pair<std::string, std::string>> &snapshot,
            const std::vector<std::string> *only, std::string &why);
 
-// Where a {path} argument points, checked again once resolved: `rel` (relative, UTF-8) under `root`
-// (an existing folder) must stay under `root`'s own canonical form at every step. Each component
-// that is there is resolved (a symbolic link followed, so a `..` after it leaves where the link
-// led); a link to something not there is refused (the program would create it, wherever it leads);
-// past the first component that is not there, the rest is read lexically. "" or why not.
+// Where a {path} argument or a call's cwd points, checked again once resolved: `rel` (relative,
+// UTF-8) under `root` (an existing folder) must stay under `root`'s own canonical form at every
+// step. It holds no '..' component (a link before one would make the system and this check climb
+// from different places), and on Windows no component that ends in a space or a dot (which
+// Windows drops from some components and not others). Each component that is there is resolved
+// (a symbolic link or junction followed); a link to something not there is refused (the program
+// would create it, wherever it leads); past the first component that is not there, the rest names
+// what does not exist yet, under the last one that does. "" or why not.
+//
+// The check holds when the call is made. A link made under the folder after it (by another
+// program the policy allows: git checkout, tar, unzip, ln) is followed when the program opens the
+// path, so a policy should not allow a line that makes links beside one that writes through a
+// {path} (ARIADNE_STDIO.md 5.10).
 std::string check_path_under(const std::filesystem::path &root, std::string_view rel);
 
 } // namespace process
