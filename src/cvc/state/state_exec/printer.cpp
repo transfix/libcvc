@@ -1,11 +1,16 @@
 // The printer (printer.h): code written as DSL text that reads back as the same values, as
 // s-expressions or as clew. Every list is laid out the same way in both spellings: on one line
 // when it fits, else its head and header arguments on the line and the rest below. Clew drops the
-// parentheses of a list written as a line (docs/CLEW.md's rules 2-5) and writes `(<- t v)` infix.
+// parentheses of a list written as a line (docs/CLEW.md's rules 2-5), writes `(<- t v)` infix,
+// and writes a call of a binary operator on two values infix where rule 7 reads it back: a whole
+// line, a `<-` value, a head's only argument, an index or a path's segment, and as `{a + b}` among
+// several arguments. Inside parentheses every call stays prefix.
 //
 // An atom, and a list that must keep its parentheses, is written by flat_writer, which is
 // iterative: depth alone can't overflow the stack. The layout recurses once per block level, up
 // to kMaxBlockDepth, and writes anything deeper on one line.
+
+#include "infix.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -128,6 +133,19 @@ bool item_sugar(const list_t &l) {
   return quote_sugar(l) || ref_sugar(l) || index_sugar(l) || tilde_sugar(l) || path_sugar(l);
 }
 
+// Whether a value, as an item of a clew line, would change how the line reads: an operator (rule
+// 7), `=` (an error after a head) or `<-` and `<<-` (rule 5).
+bool steers_a_line(const value_t &v) {
+  return infix::is_operator(v) || is_symbol(v, "=") || is_assign_symbol(v);
+}
+
+// `(op a b)`, a binary operator's call on two values, which clew writes `a op b` (rule 7). An
+// operand that would steer the line keeps the call prefix.
+bool infix_call(const list_t &l) {
+  return l.size() == 3 && infix::binary_level(l[0]) != infix::not_binary && !steers_a_line(l[1]) &&
+         !steers_a_line(l[2]);
+}
+
 void write_hex_byte(std::string &out, unsigned char b) {
   static const char kHex[] = "0123456789abcdef";
   out += "\\x";
@@ -229,12 +247,25 @@ public:
   }
 
   // Append the items of `l`, a list that isn't empty, with a space between them and no
-  // parentheses: a clew line. Returns false as write() does.
+  // parentheses: a clew line. In clew, a binary operator's call is written infix instead (rule
+  // 7). Returns false as write() does.
   bool write_items(std::string &out, const list_t &l, std::size_t limit) {
     _stack.clear();
     _open.clear();
-    _stack.push_back({&l, 0, mode::bare});
-    _open.insert(&l);
+    if (clew() && infix_call(l))
+      infix(out, &l, false);
+    else
+      open(&l, 0, mode::bare);
+    return run(out, limit);
+  }
+
+  // Append `v`, an argument of a clew line whose head and other inline arguments are written
+  // apart: a binary operator's call infix, bare when it is the head's only argument on the line
+  // (`alone`), else in { }. Returns false as write() does.
+  bool write_arg(std::string &out, const value_t &v, bool alone, std::size_t limit) {
+    _stack.clear();
+    _open.clear();
+    argument(out, v, alone);
     return run(out, limit);
   }
 
@@ -245,6 +276,7 @@ private:
     prefix, // 'x, @x or ~x: one datum after the prefix
     index,  // x[i, j]
     path,   // @a.{i}.b
+    infix,  // a op b (clew), in { } when grouped
   };
   struct frame {
     const list_t *list;
@@ -252,7 +284,10 @@ private:
     mode kind;
     bool after_text = false; // a path: the last segment was written as text
     bool brace_open = false; // a path: a segment's `{` is written, its `}` not yet
+    bool grouped = false;    // infix: written in { }
   };
+
+  bool clew() const { return _opts.dialect == text_dialect::clew; }
 
   bool run(std::string &out, std::size_t limit) {
     const std::size_t cap =
@@ -283,7 +318,30 @@ private:
           out += '[';
         else if (i > 2)
           out += ", ";
-        visit(out, (*f.list)[i], i == 1 ? no_sugar{false, true} : no_sugar{}); // may push
+        if (i == 1)
+          visit(out, (*f.list)[i], no_sugar{false, true}); // may push
+        else
+          part(out, (*f.list)[i]); // may push
+        continue;
+      }
+      if (f.kind == mode::infix) { // a op b
+        const list_t *l = f.list;
+        const auto lvl = infix::binary_level((*l)[0]);
+        if (f.next == 1) {
+          f.next = 2;
+          operand(out, (*l)[1], lvl, true); // may push, invalidating f
+        } else if (f.next == 2) {
+          f.next = 3;
+          out += ' ';
+          out += *symbol_name((*l)[0]);
+          out += ' ';
+          operand(out, (*l)[2], lvl, false); // may push, invalidating f
+        } else {
+          const bool grouped = f.grouped;
+          close();
+          if (grouped)
+            out += '}';
+        }
         continue;
       }
       if (f.kind == mode::path) { // @a.{i}.b
@@ -307,7 +365,7 @@ private:
           f.after_text = false;
           f.brace_open = true;
           out += '{';
-          visit(out, seg); // may push, invalidating f
+          part(out, seg); // may push, invalidating f
         }
         continue;
       }
@@ -319,8 +377,11 @@ private:
       }
       if (f.next > 0)
         out += ' ';
-      const value_t &item = (*f.list)[f.next++];
-      visit(out, item); // may push, invalidating f
+      const std::size_t k = f.next++;
+      if (f.kind == mode::bare && k >= 1)
+        argument(out, (*f.list)[k], f.list->size() == 2); // may push, invalidating f
+      else
+        visit(out, (*f.list)[k]); // may push, invalidating f
     }
     if (out.size() <= cap && _stack.empty())
       return true;
@@ -338,6 +399,51 @@ private:
   void close() {
     _open.erase(_stack.back().list);
     _stack.pop_back();
+  }
+
+  // Whether `v` is a list that clew writes infix where it stands: a binary operator's call, not
+  // one already being written (that one is written as the ellipsis).
+  const list_t *infix_list(const value_t &v) const {
+    const list_t *l = as_list(v);
+    return clew() && l && !_open.count(l) && infix_call(*l) ? l : nullptr;
+  }
+
+  // `(op a b)` as `a op b`, in { } when `grouped`.
+  void infix(std::string &out, const list_t *l, bool grouped) {
+    if (grouped)
+      out += '{';
+    open(l, 1, mode::infix);
+    _stack.back().grouped = grouped;
+  }
+
+  // An argument of a clew line: infix, bare when it is the head's only argument, else in { }.
+  void argument(std::string &out, const value_t &v, bool alone) {
+    if (const list_t *l = infix_list(v))
+      infix(out, l, !alone);
+    else
+      visit(out, v);
+  }
+
+  // An index's part or a path's segment: read as a clew line is, so an infix call is bare there.
+  void part(std::string &out, const value_t &v) {
+    if (const list_t *l = infix_list(v))
+      infix(out, l, false);
+    else
+      visit(out, v);
+  }
+
+  // An operand of an infix call at level `parent`: an infix call itself, in { } when it binds
+  // looser than `parent` (on the right, no tighter, since every operator is left-associative; a
+  // comparison in a comparison either way, since they don't chain), else as an item.
+  void operand(std::string &out, const value_t &v, infix::level parent, bool left) {
+    if (const list_t *l = infix_list(v)) {
+      const infix::level lvl = infix::binary_level((*l)[0]);
+      const bool group = (left ? lvl < parent : lvl <= parent) ||
+                         (lvl == infix::compare && parent == infix::compare);
+      infix(out, l, group);
+      return;
+    }
+    visit(out, v);
   }
 
   void visit(std::string &out, const value_t &v, no_sugar ns = {}) {
@@ -525,6 +631,13 @@ private:
     return std::nullopt;
   }
 
+  // An argument written with its head apart (flat_writer::write_arg).
+  std::string arg_text(const value_t &v, bool alone) {
+    std::string s;
+    _flat.write_arg(s, v, alone, kNoLimit);
+    return s;
+  }
+
   // The items of `l` on one line, if they take at most `room` bytes (kNoLimit: any).
   std::optional<std::string> items_within(const list_t &l, std::size_t room) {
     std::string s;
@@ -685,7 +798,7 @@ private:
       _out += flat_text(l[0]);
     for (std::size_t i = 1; i <= n; ++i) {
       _out += ' ';
-      _out += flat_text(l[i]);
+      _out += arg_text(l[i], n == 1);
     }
     after(tv, n + 1);
     for (std::size_t i = n + 1; i < l.size(); ++i) {
@@ -717,12 +830,16 @@ private:
   // Whether `l` can be written as a clew line, without its parentheses, and read back as itself.
   // `()` and `(x)` can't: a line of one item is that item. Nor can 'x, @x, ~x, x[i] and @a.{i},
   // which are written as they are, nor a list whose second item is <- or <<- (it would read as an
-  // assignment) unless it is the assignment, which is written infix.
+  // assignment) unless it is the assignment, which is written infix. Nor can one with an operator
+  // after its head, which would read infix (rule 7), or `=` (an error there): `(reduce + 0 xs)`.
   static bool line_able(const list_t &l) {
     if (l.size() < 2 || item_sugar(l))
       return false;
     if (is_assign_symbol(l[1]))
       return infix(l);
+    for (std::size_t k = 1; k < l.size(); ++k)
+      if (steers_a_line(l[k]))
+        return false;
     return true;
   }
 
@@ -830,7 +947,7 @@ private:
     _out += flat_text(l[0]);
     for (std::size_t i = 1; i <= n; ++i) {
       _out += ' ';
-      _out += flat_text(l[i]);
+      _out += arg_text(l[i], n == 1);
     }
     for (std::size_t i = n + 1; i < l.size(); ++i) {
       break_line(line_column + 2);
