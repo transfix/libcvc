@@ -1224,7 +1224,8 @@ chosen so each part can later come from the user without changing who decides.
   - a push of at most `force_max` (840 N), so a heavier body accelerates more slowly;
   - at most `power_max` (1.2 kW);
   - a reserve of `reserve_max` (30 kJ) that refills at `power_rest` (300 W) less what is being
-    spent.
+    spent. Since 2026-12-22 the reserve is each avatar's battery, refilled from the room's shared
+    reserve at a rate by what it is doing (ARIADNE_WORLDS.md section 18.13).
 - **What it costs:**
   - the positive work the controller does on the body;
   - plus carrying its weight along at c x m g |v|. c is `transport_cost` (0.2, a walking human's

@@ -16,6 +16,7 @@
 #include "temp_path.h"
 
 #include <algorithm>
+#include <cmath>                     // std::lround
 #include <cvc/ariadne/app_runtime.h> // AppRuntime: the conference library's steps
 #include <cvc/ariadne/ariadne.h>     // Runtime: the avatar verbs' test
 #include <cvc/ariadne/conference/avatar_panel.h>
@@ -235,7 +236,10 @@ TEST(RoomAvatar, ThePolicyAndAReserveRoundTrip) {
   EXPECT_EQ(conf::avatar_policy_stamp(app, "r").rev, 0u);
   p.enabled = true;
   p.force_max = 600.0;
-  p.power_rest = 150.0;
+  p.refill_rest = 150.0;
+  p.refill_walk = 140.0;
+  p.refill_run = 130.0;
+  p.refill_exhausted = 120.0;
   p.reserve_max = 12000.0;
   p.transport_cost = 0.25;
   p.run_cost = 0.5;
@@ -248,7 +252,10 @@ TEST(RoomAvatar, ThePolicyAndAReserveRoundTrip) {
   ASSERT_TRUE(conf::read_avatar_policy(app, "r", read));
   EXPECT_TRUE(q.enabled);
   EXPECT_DOUBLE_EQ(q.force_max, 600.0);
-  EXPECT_DOUBLE_EQ(q.power_rest, 150.0);
+  EXPECT_DOUBLE_EQ(q.refill_rest, 150.0);
+  EXPECT_DOUBLE_EQ(q.refill_walk, 140.0);
+  EXPECT_DOUBLE_EQ(q.refill_run, 130.0);
+  EXPECT_DOUBLE_EQ(q.refill_exhausted, 120.0);
   EXPECT_DOUBLE_EQ(q.reserve_max, 12000.0);
   EXPECT_FLOAT_EQ(static_cast<float>(q.transport_cost), 0.25f);
   EXPECT_FLOAT_EQ(static_cast<float>(q.run_cost), 0.5f);
@@ -267,6 +274,38 @@ TEST(RoomAvatar, ThePolicyAndAReserveRoundTrip) {
   ASSERT_TRUE(conf::read_avatar_reserve(app, "r", "A", j, t));
   EXPECT_DOUBLE_EQ(j, 1234.0);
   EXPECT_EQ(t, 77u);
+
+  // The room's shared reserve (ARIADNE_WORLDS.md section 18.13): its policy rides the policy
+  // section; its level and the share its refills give are published beside it.
+  cvc::ariadne::avatar_shared_policy shared;
+  ASSERT_TRUE(conf::read_avatar_shared_policy(app, "r", shared));
+  EXPECT_TRUE(shared == cvc::ariadne::avatar_shared_policy{}) << "written as the default";
+  cvc::ariadne::avatar_shared_policy mine;
+  mine.capacity = 90000.0, mine.regen = 450.0, mine.start = 0.0;
+  conf::write_avatar_policy(app, "r", policy, 0, 0, mine);
+  ASSERT_TRUE(conf::read_avatar_shared_policy(app, "r", shared));
+  EXPECT_TRUE(shared == mine);
+  double level = 0.0, share = 0.0;
+  EXPECT_FALSE(conf::read_shared_reserve(app, "r", level, share, t)) << "none published yet";
+  conf::write_shared_reserve(app, "r", 51234.6, 0.375, 90);
+  ASSERT_TRUE(conf::read_shared_reserve(app, "r", level, share, t));
+  EXPECT_DOUBLE_EQ(level, 51235.0) << "whole joules";
+  EXPECT_DOUBLE_EQ(share, 0.375);
+  EXPECT_EQ(t, 90u);
+  // A relay from before the refill by state wrote one power_rest and no refill_*: every state's.
+  {
+    auto &st = cvc::state::instance(app);
+    const std::string e = conf::avatar_policy_path("r") + ".energy.";
+    for (const char *k : {"refill_rest", "refill_walk", "refill_run", "refill_exhausted"})
+      st(e + k).value(std::string());
+    st(e + "power_rest").value("220");
+    cvc::ariadne::avatar_policy old;
+    ASSERT_TRUE(conf::read_avatar_policy(app, "r", old));
+    EXPECT_EQ(old.energy.refill_rest, 220.0);
+    EXPECT_EQ(old.energy.refill_walk, 220.0);
+    EXPECT_EQ(old.energy.refill_run, 220.0);
+    EXPECT_EQ(old.energy.refill_exhausted, 220.0);
+  }
 }
 
 // An avatar's motion (walker@2, OW9c): nothing while it has only walked, so a dry world's tree is
@@ -404,7 +443,23 @@ TEST(RoomAvatar, ThePanelPublishesTheBudgetLedgerAndHistory) {
   EXPECT_NE(ran.find(" m for "), std::string::npos) << ran;
   EXPECT_NE(ran.find(" J/m"), std::string::npos) << ran;
   EXPECT_EQ(get("policy.sustains_tip"),
-            "The speed resting power keeps up for as long as you like.");
+            "The speed walking's refill keeps up for as long as you like.");
+  // Its refill, by what it is doing, from the room's shared reserve (a client follows the relay's).
+  EXPECT_EQ(get("policy.refill"), "400 W / 300 W / 100 W");
+  EXPECT_EQ(get("policy.refill_tip"),
+            "What refills your battery, from the room's shared reserve: 400 W resting, 300 W "
+            "walking, 100 W running, 300 W exhausted.");
+  EXPECT_EQ(get("energy.refill"), "100 W running, from the room's reserve");
+  EXPECT_EQ(get("room.on"), "1");
+  EXPECT_EQ(get("room.text"), "600.0 kJ of 600.0 kJ") << "a client holds its start until told";
+  EXPECT_EQ(get("room.line"), "regains 1.50 kW; batteries ask 100 W, each gets all of it");
+  EXPECT_EQ(get("room.fraction"), "1.0000");
+  const cvc::ariadne::avatar_energy &pe = panel.energy();
+  const double drawn = pe.ledger.refilled - pe.ledger.overflow;
+  EXPECT_GT(drawn, 150.0) << "2 s of refills, most of it running's 100 W";
+  EXPECT_LT(drawn, 400.0);
+  EXPECT_EQ(get("ledger.drawn"), std::to_string(std::lround(drawn)) + " J")
+      << "what its battery kept of its refills";
   EXPECT_EQ(get("policy.push"), "840 N") << "a short value; what it means is its tip";
   EXPECT_EQ(get("policy.push_tip"), "The most you push with: 12.0 m/s^2 at this mass.");
   EXPECT_EQ(get("energy.state"), "spending");
@@ -464,7 +519,7 @@ TEST(RoomAvatar, ARobotsDrawRoundTrips) {
 
 // A G1's owner whose client runs a box in its place (it does not predict robots) sees the robot's
 // draw in the Avatar window, the relay's figures, not the box's: the box spends nothing, its power
-// is the robot's, and its reserve stays where it was (not charged).
+// is the robot's, and what its battery paid is the relay's count.
 TEST(RoomAvatar, ThePanelShowsTheRelaysRobotForAStandIn) {
   cvc::app app;
   cvc::ariadne::holon_config cfg;
@@ -509,6 +564,7 @@ TEST(RoomAvatar, ThePanelShowsTheRelaysRobotForAStandIn) {
   r.mass = 33.3;
   r.ran = 2100.0;
   r.ran_distance = 5.0;
+  r.charged = r.drawn(); // the relay's battery paid it all
   conf::write_avatar_robot_energy(app, "room", "A", r);
   cvc::ariadne::avatar_energy before;
   ASSERT_TRUE(client.energy("A", before));
@@ -527,10 +583,10 @@ TEST(RoomAvatar, ThePanelShowsTheRelaysRobotForAStandIn) {
   EXPECT_EQ(get("robot.source"), "the relay runs the robot");
   EXPECT_EQ(get("robot.power"), "337 W");
   EXPECT_EQ(get("energy.power"), "337 W");
-  EXPECT_EQ(get("energy.state"), "robot, not charged");
+  EXPECT_EQ(get("energy.state"), "spending") << "the robot's draw, more than the box's refill";
   EXPECT_EQ(get("robot.peak"), "582 W");
   EXPECT_EQ(get("robot.drawn"), "2.2 kJ (222 W)");
-  EXPECT_EQ(get("robot.charged"), "shown, not charged");
+  EXPECT_EQ(get("robot.charged"), "2.2 kJ from its battery");
   EXPECT_EQ(get("robot.mass"), "33.3 kg (its model's)");
   EXPECT_EQ(get("robot.cost"), "0.57 over 12 m");
   EXPECT_EQ(get("robot.battery"), "1.9 h on a G1's 421 Wh at this mean");

@@ -26,6 +26,13 @@
 //     ca: certs/ops-ca.pem            # grpcs://: the CA the relay's certificate chains to
 //                                     # (default: gRPC's roots, a public CA)
 //     subscribe: [cyprov]             # published namespaces to mirror
+//     optional: true                  # the document runs without the relay (default false)
+//
+// Without optional:, a block that names no URL (and no --relay), or a relay that can't be joined
+// at the load, fails the load. With it, the document runs without a relay: room-call raises
+// unavailable, as after a lost one, and relay.status says why ("none" for no URL; "unreachable:
+// could not reach grpc://..." for a relay that did not answer, which is dialed again from the
+// frames, after 1 s and then twice as long each time up to 30 s, until it joins).
 //
 // The token is never in the document itself:
 //   env:NAME, file:PATH       read once, at the load; the join happens then, and fails the load
@@ -45,8 +52,9 @@
 // unavailable. The participant keeps its node id, so its bound writes are its own again.
 //
 // The document sees where the session stands under its root: relay.status ("joined", "dialing",
-// "waiting for credential NAME (...)", "lost; dialing again in N s (...)") and relay.joins (1 after
-// the first join, 2 after a reconnect, ...), written as they change.
+// "waiting for credential NAME (...)", "lost; dialing again (...)", an optional block's "none" or
+// "unreachable: ...") and relay.joins (1 after the first join, 2 after a reconnect, ...), written
+// at the load, before its init: runs, and then as they change.
 //
 // Paths are relative to the document's directory. A subscribed namespace lands at its own path
 // in the app's tree (cyprov.*) and is linked read-only at the same path under the document's root,
@@ -81,9 +89,11 @@ struct relay_join {
   std::string ca_pem;           // grpcs://: the CA, "" for gRPC's default roots
   std::vector<std::string> subscribe; // published namespaces to mirror
   std::string name = "ari";           // the participant's node id is this plus a random suffix
+  bool optional = false; // optional: true: the document runs without the relay (see above)
 };
 
 // A relay: block into `out`, its paths relative to the document at `doc_path`: "" or the problem.
+// An optional block may name no URL, and `out.url` is then left as it was.
 std::string relay_join_from_block(const Value &block, const std::string &doc_path, relay_join &out);
 
 // The origin a relay URL's credential is bound to: https://host:port for grpcs:// and wss://,
@@ -101,14 +111,20 @@ public:
 
   // Dial the relay and wait, at most `timeout`, until it has admitted this host (its room's tree
   // has arrived). Then (room-call ...) reaches it and the subscriptions are mirrored. "" or why
-  // not. Joined, pump() keeps the session: a lost connection is dialed again.
+  // not. Joined, pump() keeps the session: a lost connection is dialed again. An optional join
+  // (relay_join::optional) the relay did not admit says why too, but stays started(): pump() dials
+  // it again, as a lost one, and status() is "unreachable: <why>" until it joins.
   std::string join(const relay_join &j, std::chrono::milliseconds timeout);
   // Join from pump() instead: as soon as the token is there (a credential's), on a thread of its
   // own, and again whenever the connection is lost. "" or what is wrong with `j` (its URL).
   std::string begin(const relay_join &j);
   // Each frame: send this host's own writes (its participant subtree) to the relay; notice a lost
-  // connection; take a finished dial.
+  // connection; take a finished dial. Then show_status().
   void pump();
+  // Write where it stands (status() without the countdown, and joins()) to set_status_path's
+  // place and each scope's (add_scope), as they change: at the load too, so a document's init:
+  // finds relay.status set.
+  void show_status();
   // Link the subscribed namespaces under `prefix` (the document's root), read-only.
   void link_subscriptions(const std::string &prefix);
 
@@ -167,8 +183,9 @@ public:
   std::shared_ptr<room_media_client> media(const std::string &base);
   std::shared_ptr<room_media_client> media_if_made() const;
   // What the session is doing: "joined", "waiting for credential relaytok", "dialing",
-  // "lost; dialing again in 4 s (refused: unauthenticated...)", and once ended (set_once) "ended"
-  // or "ended (full)".
+  // "lost; dialing again in 4 s (refused: unauthenticated...)", for an optional join not made yet
+  // "unreachable: could not reach grpc://h:7700; dialing again in 2 s", and once ended (set_once)
+  // "ended" or "ended (full)".
   std::string status() const;
   // Joins since it started: 1 after the first, 2 after a reconnect, ...
   std::uint64_t joins() const;
@@ -203,9 +220,12 @@ void register_relay_block(cvc::app &app);
 // the document's requires: is checked and its init: runs: the document's relay: block, with what
 // `cli` sets over it (--relay's URL, room, CA, token and credential; its empty fields set nothing),
 // or `cli` alone for a document with no block. With a token, a join that fails fails the load;
-// with a credential, the join is begun and happens when the credential holds a token. Each frame
-// pumps the session, which dials a lost connection again. What happens is told to `note`. Returns
-// the session (not joined until a document loads).
+// with a credential, the join is begun and happens when the credential holds a token. An optional
+// block (relay_join::optional) never fails the load for want of its relay: with no URL the
+// document runs without one (relay.status "none"), and a join that fails is dialed again from
+// the frames. relay.status is written before init: runs. Each frame pumps the session, which
+// dials a lost connection again. What happens is told to `note`. Returns the session (not joined
+// until a document loads).
 //
 // Mounted applications (transfix/libcvc#1683, ARIADNE.md §9.8.3): a mount hook on `rt` joins each
 // mounts: entry's relay: block as it opens, before its init:, and leaves it as it closes. Who it
@@ -218,8 +238,9 @@ void register_relay_block(cvc::app &app);
 //     URL's origin must be one its principal's network allows, and its token is a credential of
 //     its own principal's (credential:NAME, oidc:NAME) or none; env:, file: and password: refuse
 //     the mount.
-// Its subscriptions are linked under its scope, relay.status and relay.joins written there, and
-// its programs' room-call goes through its connection (room_call_client::for_scope).
+// Its subscriptions are linked under its scope, relay.status and relay.joins written there (before
+// its init:; "none" for an optional block with no URL), and its programs' room-call goes through
+// its connection (room_call_client::for_scope).
 std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay_join cli,
                                             std::function<void(const std::string &)> note = {});
 

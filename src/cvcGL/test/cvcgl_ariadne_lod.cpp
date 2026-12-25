@@ -80,6 +80,9 @@
 #endif
 
 namespace {
+// pi: MSVC's <cmath> has no M_PI unless _USE_MATH_DEFINES comes before it.
+constexpr double kPi = 3.14159265358979323846;
+
 // An environment variable set for the test (unset when null).
 void set_env(const char *name, const char *value) {
 #ifdef _WIN32
@@ -132,9 +135,9 @@ void write_uv_sphere(const std::string &path, int nlon, int nlat) {
        "property float ny\nproperty float nz\nproperty float s\nproperty float t\nelement face "
     << faces.size() << "\nproperty list uchar int vertex_indices\nend_header\n";
   for (int j = 0; j <= nlat; ++j) {
-    const double lat = M_PI / 2 - M_PI * j / nlat;
+    const double lat = kPi / 2 - kPi * j / nlat;
     for (int i = 0; i <= nlon; ++i) {
-      const double lon = -M_PI + 2 * M_PI * i / nlon;
+      const double lon = -kPi + 2 * kPi * i / nlon;
       const double x = std::cos(lat) * std::cos(lon), y = std::cos(lat) * std::sin(lon),
                    z = std::sin(lat);
       f << x << ' ' << y << ' ' << z << ' ' << x << ' ' << y << ' ' << z << ' ' << double(i) / nlon
@@ -473,7 +476,7 @@ int main() {
         "worldScale is the transform's scale");
     cvc::lod::view_params v = cvc::lod::preset_view(cvc::lod::quality_preset::balanced);
     v.viewport_h_px = 800;
-    v.tan_half_fov = std::tan(20.0 * M_PI / 180.0);
+    v.tan_half_fov = std::tan(20.0 * kPi / 180.0);
     bool finer = false, never_coarser = true;
     for (double d = 5.0; d < 5000.0; d *= 1.25) {
       v.eye[0] = d + 10.0; // outside both
@@ -836,8 +839,8 @@ int main() {
     sg.processEvents();
     cvc::lod::view_params v = cvc::lod::preset_view(cvc::lod::quality_preset::balanced);
     v.viewport_h_px = 800;
-    v.tan_half_fov = std::tan(20.0 * M_PI / 180.0);
-    const double c = std::cos(M_PI / 4), sn = std::sin(M_PI / 4);
+    v.tan_half_fov = std::tan(20.0 * kPi / 180.0);
+    const double c = std::cos(kPi / 4), sn = std::sin(kPi / 4);
     auto at = [&](double x, double y) { // a point of the box's own frame, in the world
       v.eye[0] = c * x - sn * y;
       v.eye[1] = sn * x + c * y;

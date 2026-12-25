@@ -121,6 +121,198 @@ EM_JS(void, cvcgl_clip_install, (), {
         if (a.paste)
           C.gesture = {h: C.read(), t: Date.now()};
       }, true);
+
+  // A field's menu is the browser's (clipboard.h, Field). C.field: the field under the pointer
+  // (armField), its selection in UTF-16 units as the editor counts; C.taken: the field the last
+  // right press put the editor over; C.ed: the editor up; C.change: its last change, for pollField.
+  C.field = null;
+  C.taken = 0;
+  C.ed = null;
+  C.change = null;
+  // The UTF-16 index of byte BYTES of S's UTF-8 (a field counts its selection in bytes).
+  C.index = function(s, bytes) {
+    var i = 0, n = 0;
+    while (i < s.length && n < bytes) {
+      var c = s.codePointAt(i);
+      n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+      i += c >= 0x10000 ? 2 : 1;
+    }
+    return i;
+  };
+  C.report = function(ed) {
+    var v = ed.el.value, s = ed.el.selectionStart, e = ed.el.selectionEnd;
+    C.change = {id: ed.id, text: v, a: lengthBytesUTF8(v.slice(0, s)),
+                b: lengthBytesUTF8(v.slice(0, e))};
+  };
+  // The editor goes. REFOCUS: give the focus back to what had it (the canvas) if the editor had it.
+  C.close = function(refocus) {
+    var ed = C.ed;
+    if (!ed)
+      return;
+    C.ed = null;
+    clearTimeout(ed.timer);
+    var had = document.activeElement === ed.el;
+    if (ed.el.parentNode)
+      ed.el.parentNode.removeChild(ed.el);
+    if (refocus && had && ed.before && ed.before.focus)
+      ed.before.focus({preventScroll: true});
+  };
+  // After what the menu did: the editor goes once the browser is done with the event.
+  C.done = function(ed) {
+    setTimeout(function() {
+      if (C.ed === ed)
+        C.close(true);
+    }, 0);
+  };
+  // A right press of the mouse over field F at (x, y): the editor goes under the pointer, with the
+  // field's text and selection, for the contextmenu event that follows (on the press, or on the
+  // release on Windows) to find there.
+  C.open = function(f, x, y) {
+    var el = document.createElement(f.masked ? 'input' : 'textarea');
+    if (f.masked)
+      el.type = 'password';
+    el.value = f.text;
+    el.spellcheck = false; // no misspelling for the menu to select
+    el.tabIndex = -1;
+    el.setAttribute('autocomplete', 'off');
+    el.setAttribute('autocorrect', 'off');
+    el.setAttribute('autocapitalize', 'off');
+    el.setAttribute('aria-hidden', 'true');
+    el.style.cssText = 'position:fixed;left:' + (x - 12) + 'px;top:' + (y - 12) + 'px;' +
+                       'width:24px;height:24px;margin:0;padding:0;border:0;outline:none;' +
+                       'resize:none;overflow:hidden;opacity:0;background:transparent;' +
+                       'color:transparent;caret-color:transparent;z-index:2147483647;';
+    var ed = {el: el, id: f.id, a: f.a, b: f.b, multiline: f.multiline, menu: false, timer: 0,
+              before: document.activeElement};
+    C.ed = ed;
+    C.taken = f.id;
+    // The menu acts on the editor's selection: put the field's back, after what the press did to
+    // it (a caret where it landed; on a Mac, the word under it).
+    var select = function() {
+      el.focus({preventScroll: true});
+      el.setSelectionRange(ed.a, ed.b);
+    };
+    el.addEventListener('contextmenu', function() {
+      ed.menu = true;
+      clearTimeout(ed.timer);
+      select();
+      // Once the browser has read where the menu is (it does so as it opens it), presses and
+      // moves go to the canvas again: the editor only keeps the focus, for the menu's items.
+      setTimeout(function() { el.style.pointerEvents = 'none'; }, 0);
+    });
+    // Its Paste: the text in place of the selection, as the field's own paste puts it (a one-line
+    // field drops line breaks).
+    el.addEventListener('paste', function(e) {
+      e.preventDefault();
+      var d = e.clipboardData || window.clipboardData;
+      var t = d ? d.getData('text/plain') || d.getData('text') || '' : '';
+      // No regular expression: EM_JS makes the body a C string, where a backslash outside a quote
+      // would become the character itself.
+      t = t.split('\r').join('');
+      if (!ed.multiline)
+        t = t.split('\n').join('');
+      el.setRangeText(t, el.selectionStart, el.selectionEnd, 'end');
+      C.report(ed);
+      C.done(ed);
+    });
+    // Cut, Delete, an undo, a dictionary's replacement: whatever changed it, the field takes.
+    el.addEventListener('input', function() {
+      C.report(ed);
+      C.done(ed);
+    });
+    el.addEventListener('copy', function() { C.done(ed); });
+    // Select all. Not before the menu (what the press did, which its contextmenu undoes), nor for
+    // the selection put back (setSelectionRange fires it too).
+    el.addEventListener('select', function() {
+      if (!ed.menu || (el.selectionStart === ed.a && el.selectionEnd === ed.b))
+        return;
+      C.report(ed);
+      C.done(ed);
+    });
+    document.body.appendChild(el);
+    select();
+  };
+  // A press anywhere ends an editor up; a right press of the mouse over the field under the
+  // pointer puts one there.
+  window.addEventListener('pointerdown', function(e) {
+    if (C.ed && e.target !== C.ed.el)
+      C.close(false); // the press focuses what it is on
+    C.taken = 0;
+    var f = C.field;
+    if (!f || e.button !== 2 || e.pointerType !== 'mouse')
+      return;
+    var cv = Module['canvas'];
+    if (cv && f.view[0] > 0 && f.view[1] > 0) { // still over the field
+      var r = cv.getBoundingClientRect();
+      var x = (e.clientX - r.left) * f.view[0] / r.width;
+      var y = (e.clientY - r.top) * f.view[1] / r.height;
+      if (x < f.rect[0] || y < f.rect[1] || x >= f.rect[2] || y >= f.rect[3])
+        return;
+    }
+    C.open(f, e.clientX, e.clientY);
+  }, true);
+  // A release with no contextmenu after it (a drag off the field, a page that keeps the menu
+  // off): the editor goes.
+  window.addEventListener('pointerup', function(e) {
+    var ed = C.ed;
+    if (!ed || ed.menu || e.button !== 2)
+      return;
+    ed.timer = setTimeout(function() {
+      if (C.ed === ed && !ed.menu)
+        C.close(true);
+    }, 500);
+  }, true);
+  // Keys while the editor has the focus (the menu closed without an item, say): Ctrl or Cmd with
+  // C, X, V or A are the editor's (its own copy, cut, paste and select all), and SDL does not see
+  // them; any other key ends it and goes on to SDL, the canvas having the focus again. Modifiers
+  // alone go on to SDL and leave it up.
+  window.addEventListener('keydown', function(e) {
+    var ed = C.ed;
+    if (!ed || e.target !== ed.el)
+      return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^Key[CXVA]$/.test(e.code)) {
+      e.stopPropagation();
+      return;
+    }
+    if (/^(Control|Meta|Shift|Alt)/.test(e.code) || e.key === 'Control' || e.key === 'Meta' ||
+        e.key === 'Shift' || e.key === 'Alt')
+      return;
+    C.close(true);
+  }, true);
+});
+
+EM_JS(void, cvcgl_clip_arm_field, (unsigned id, const char *text, int a, int b, int masked,
+                                    int multiline, float x0, float y0, float x1, float y1,
+                                    float w, float h), {
+  var C = window.__cvcglClip;
+  if (!id) {
+    C.field = null;
+    return;
+  }
+  var s = UTF8ToString(text);
+  C.field = {id: id, text: s, a: C.index(s, a), b: C.index(s, b), masked: !!masked,
+             multiline: !!multiline, rect: [x0, y0, x1, y1], view: [w, h]};
+});
+
+EM_JS(int, cvcgl_clip_field_taken, (unsigned id), {
+  return window.__cvcglClip.taken === id ? 1 : 0;
+});
+
+// The editor's last change: its field's id (0: none), its text (returned through TEXT, which the
+// caller frees) and selection through A and B.
+EM_JS(unsigned, cvcgl_clip_poll_field, (char **text, int *a, int *b), {
+  var C = window.__cvcglClip;
+  var c = C.change;
+  if (!c)
+    return 0;
+  C.change = null;
+  var n = lengthBytesUTF8(c.text) + 1;
+  var p = _malloc(n);
+  stringToUTF8(c.text, p, n);
+  HEAPU32[text >> 2] = p;
+  HEAP32[a >> 2] = c.a;
+  HEAP32[b >> 2] = c.b;
+  return c.id;
 });
 
 EM_JS(void, cvcgl_clip_arm, (const char *copy, int paste), {
@@ -445,6 +637,58 @@ ReadState pollRead(int ticket, std::string &text) {
   (void)ticket;
   (void)text;
   return ReadState::Failed;
+#endif
+}
+
+bool fieldMenuIsBrowsers() {
+#if defined(__EMSCRIPTEN__)
+  return true;
+#else
+  return false;
+#endif
+}
+
+void armField(const Field *f) {
+#if defined(__EMSCRIPTEN__)
+  cvcgl_clip_install();
+  if (!f) {
+    cvcgl_clip_arm_field(0, "", 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    return;
+  }
+  cvcgl_clip_arm_field(f->id, f->text.c_str(), f->a, f->b, f->masked ? 1 : 0, f->multiline ? 1 : 0,
+                       f->rect[0], f->rect[1], f->rect[2], f->rect[3], f->view[0], f->view[1]);
+#else
+  (void)f;
+#endif
+}
+
+bool fieldMenuTaken(unsigned id) {
+#if defined(__EMSCRIPTEN__)
+  cvcgl_clip_install();
+  return cvcgl_clip_field_taken(id) != 0;
+#else
+  (void)id;
+  return false;
+#endif
+}
+
+bool pollField(Field &out) {
+#if defined(__EMSCRIPTEN__)
+  cvcgl_clip_install();
+  char *p = nullptr;
+  int a = 0, b = 0;
+  const unsigned id = cvcgl_clip_poll_field(&p, &a, &b);
+  if (id == 0)
+    return false;
+  out.id = id;
+  out.text = p ? p : "";
+  std::free(p);
+  out.a = a;
+  out.b = b;
+  return true;
+#else
+  (void)out;
+  return false;
 #endif
 }
 

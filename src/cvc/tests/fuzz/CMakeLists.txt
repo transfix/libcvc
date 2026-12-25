@@ -3,7 +3,8 @@
 # (FFmpeg, where it is found), the image decoders, the glTF and mesh readers, the volume readers,
 # the YAML parser with the .ari loader, and the archive reader; then what the shell parses from a
 # sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate, and the
-# buffers it sends), and a canvas's display list (ARIADNE_CANVAS.md section 7).
+# buffers it sends); a canvas's display list (ARIADNE_CANVAS.md section 7); and a UI theme document
+# (ARIADNE_THEMES.md 10).
 #
 # Without libFuzzer each harness links the standalone driver (fuzz_driver.cpp) and ctest runs a
 # short smoke pass of it, fuzz_<name>_smoke (label `fuzz`): its own seeds, then
@@ -96,6 +97,19 @@ endif()
 # Its seeds are the raster goldens' lists (../canvas_cases.h).
 cvc_add_fuzzer(fuzz_canvas_list)
 
+# 9. A UI theme document (docs/roadmap/ARIADNE_THEMES.md 10): the YAML parser and read_ui_theme's
+# caps, its bases among the built-ins, the look resolved, its contrast, its terminal colours.
+# Seeded with the built-in themes, read from the source tree.
+cvc_add_fuzzer(fuzz_ui_theme)
+target_compile_definitions(
+  fuzz_ui_theme PRIVATE CVC_FUZZ_ARIADNE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../ariadne")
+
 # A deep document parses on the hosts' stack (CMake/CvcHostStack.cmake), and so it does here.
 include("${CMAKE_CURRENT_LIST_DIR}/../../../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(${CVC_FUZZERS})
+
+# 9. A rich text's layout (docs/roadmap/ARIADNE_CANVAS.md 13.3, CV9): the runs a stranger's
+# document or feed hands a `text:`, laid out by grapheme cluster at random widths, with its
+# malformed UTF-8, its caps and max_lines. Its layout runs on no deep stack, so it is after the
+# list above.
+cvc_add_fuzzer(fuzz_rich_text)

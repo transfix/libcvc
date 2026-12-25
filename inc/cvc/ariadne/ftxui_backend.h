@@ -43,6 +43,7 @@
 // FTXUI headers — a consumer needs FTXUI only to LINK a build that uses it.
 
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/term_event.h> // TermEvent
 #include <cvc/ariadne/term_graphics.h>
 #include <functional>
 #include <map>
@@ -57,36 +58,6 @@ namespace ariadne {
 
 class Runtime;
 class AppRuntime;
-
-// One terminal input event, toolkit-neutral. run() translates FTXUI's events into these; a test or
-// a non-FTXUI driver builds them directly and hands them to FtxuiBackend::feed().
-struct TermEvent {
-  enum class Kind {
-    Key,   // a named key ("Tab", "Return", ...) or a Ctrl / Alt chord on a letter
-    Text,  // one printable UTF-8 character
-    Mouse, // a pointer event at a cell
-  };
-  enum class Mouse { Press, Release, Move, WheelUp, WheelDown };
-
-  Kind kind = Kind::Key;
-  // Key: the key name, in the vocabulary SDL uses so a forwarded key reads the same in an on_key
-  // handler under either backend — "Tab", "Return", "Escape", "Space", "Backspace", "Delete",
-  // "Left", "Right", "Up", "Down", "Home", "End", "PageUp", "PageDown", "F1".."F12", or an
-  // upper-case letter / digit for a chord. Text: the key the character came from ("A" for 'a',
-  // "Space" for ' ').
-  std::string key;
-  std::string text; // Text: the character itself
-  bool shift = false, ctrl = false, alt = false;
-
-  Mouse mouse = Mouse::Press;
-  int button = 1;   // Mouse: 1 left, 2 middle, 3 right; 0 for a move with no button held
-  int x = 0, y = 0; // Mouse: 0-based cell column / row from the screen's top-left
-
-  static TermEvent key_event(std::string name, bool shift = false, bool ctrl = false,
-                             bool alt = false);
-  static TermEvent text_event(std::string utf8);
-  static TermEvent mouse_event(Mouse m, int x, int y, int button = 1);
-};
 
 // One rendered terminal cell, toolkit-neutral — what render_window hands a host to draw.
 struct TermCell {
@@ -162,6 +133,7 @@ public:
   void reset_layout() override; // a new document: windows placed afresh, as when first drawn
   WindowGeom window_geometry() const override;
   void focus_next_window() override; // the next window to the top (hosted: HostedWindow::raise)
+  void raise_next_window() override; // to the top, the focus left where it is (not hosted)
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are, for a mounted application holding
   // delegate.keys or delegate.pointer, as ImGui reports them: the window the focus is in (the one
   // holding the focused widget, else the one last clicked or raised), the window under the
@@ -288,6 +260,8 @@ public:
   TextViewEvent text_view(const char *label, const char *key, const std::string &text,
                           const TextViewOptions &opts) override;
   void focus_next_widget() override;
+  void begin_widget_id(const char *id) override; // §13 scripted input: find_widget
+  void end_widget_id() override;
   // §5.28 the next text or menu item copies `text` from its context menu.
   void next_item_copy(const std::string &text) override;
   // §5.29 the picture just drawn offers Save image... / Save video... in its context menu.
@@ -373,6 +347,22 @@ public:
   // drawn) and run a walk so the widget it lands on reports its edit to the core. Returns whether
   // the UI used the event; an unused key is what a host forwards to the document's on_key.
   bool feed(Runtime &rt, const TermEvent &ev);
+
+  // Scripted input (docs/ARIADNE.md §13, input_script.h). deliver hands one event to the UI and the
+  // document as run(AppRuntime&) does each event it reads from the terminal: route(), with what
+  // the UI does not use going to the document's on_key / on_pointer.
+  void deliver(AppRuntime &app, const TermEvent &ev);
+  // The frame render_to_string drew last, as plain text (what it returned without `ansi`; empty
+  // after an `ansi` one).
+  const std::string &shown_text() const;
+  // Where `text` is first drawn in that plain frame, row by row: the 0-based column and row of its
+  // first character's cell, counted in cells (a full-width glyph takes two). False when no row
+  // shows it.
+  bool find_text(const std::string &text, int &x, int &y) const;
+  // Where the widget whose `id:` is `id` is in the frame render_to_string drew last: the middle
+  // cell of the item standing for it (Backend::begin_widget_id), or a window's title bar. False
+  // when that frame did not draw it, or drew it off the screen. Needs Runtime::set_widget_ids.
+  bool find_widget(const std::string &id, int &x, int &y) const;
 
   // What the terminal loop does with each event it reads: the UI first (feed), then `background`,
   // then `unhandled` (the document's on_key / on_pointer). While the Keys window waits for a key

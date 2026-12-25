@@ -37,7 +37,7 @@ functions: |
   (defun drv-pid (name)
     (set found "")
     (for p (room-roster (state-get "conf.room"))
-      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) nil))
     found)
   ; The last message of CHANNEL's run, or nil.
   (defun drv-last (tok ch)
@@ -74,17 +74,17 @@ on_tick: |
         (state-set "drv.sent" "0")
         (state-set "drv.pages" "0")
         (drv-step "start"))
-      #f)
+      nil)
     (set tok (state-get "room.token"))
     (room-users-step "peer" (state-get "conf.room") "chat")
     (chat-ui-step "chat" tok)
     (set role (state-get "args.role"))
     (set step (state-get "drv.step"))
     (set room (chat-info tok ""))
-    (if (= step "done") #f
+    (if (= step "done") nil
       (if (= role "poster")
         (if (= step "start")
-          (if (get-attr room "available") (drv-step "posting") #f)
+          (if (get-attr room "available") (drv-step "posting") nil)
           (if (= step "posting")
             (if (< (int (state-get "drv.sent")) (int (state-get "args.posts")))
               (if (= (% tick 15) 0)
@@ -92,15 +92,15 @@ on_tick: |
                   (set n (+ 1 (int (state-get "drv.sent"))))
                   (if (get-attr (chat-post tok (str-concat "message " (str n))) "ok")
                     (state-set "drv.sent" (str n))
-                    #f))
-                #f)
+                    nil))
+                nil)
               (if (>= (get-attr room "head") (int (state-get "args.posts")))
                 (begin (drv-say (str-concat "posted " (str (get-attr room "head")))) (drv-step "wait_peer"))
-                #f))
+                nil))
             (if (= step "wait_peer")
               (begin
                 (set pid (drv-pid (state-get "args.peer")))
-                (if (= pid "") #f
+                (if (= pid "") nil
                   (begin
                     (state-set "drv.peer" pid)
                     (chat-post tok (str-concat "hi " (state-get "args.peer") ", only you can read this") pid)
@@ -114,15 +114,15 @@ on_tick: |
                     (if (= (get-attr last "text") "hi from the reader")
                       (drv-done 0 (str-concat "OK the reply came back in the conversation with " pid))
                       (drv-done 1 (str-concat "FAIL the conversation's last message is: " (get-attr last "text"))))
-                    #f))
-                #f))))
+                    nil))
+                nil))))
         (if (= role "reader")
           (if (= step "start")
             (if (and (get-attr room "available") (>= (get-attr room "head") (int (state-get "args.posts"))))
               (drv-step "paging")
-              #f)
+              nil)
             (if (= step "paging")
-              (if (get-attr room "loading") #f
+              (if (get-attr room "loading") nil
                 (if (get-attr room "more")
                   (begin
                     (chat-more tok "")
@@ -139,15 +139,15 @@ on_tick: |
                         (drv-done 1 (str-concat "FAIL held " (str (get-attr room "count")) " of "
                                                 (str (get-attr room "head")) ", oldest: "
                                                 (get-attr first "text")))))
-                    #f)))
+                    nil)))
               (if (= step "wait_dm")
                 (begin
                   (set pid (drv-pid (state-get "args.peer")))
-                  (if (= pid "") #f
+                  (if (= pid "") nil
                     (begin
                       (set dm (chat-info tok pid))
                       (set last (drv-last tok pid))
-                      (if (is-null last) #f
+                      (if (is-null last) nil
                         (begin
                           (drv-say (str-concat "the direct message: " (get-attr last "text")))
                           (chat-post tok "hi from the reader" pid)
@@ -157,11 +157,11 @@ on_tick: |
                 (if (= step "linger")
                   (if (> tick (+ 90 (int (state-get "drv.linger"))))
                     (drv-done 0 "OK paged back, answered the direct message, posted done")
-                    #f)
-                  #f))))
+                    nil)
+                  nil))))
           (if (= role "outsider")
             (if (= step "start")
-              (if (get-attr room "available") (drv-step "wait_done") #f)
+              (if (get-attr room "available") (drv-step "wait_done") nil)
               (if (= step "wait_done")
                 (begin
                   (set last (drv-last tok ""))
@@ -169,7 +169,7 @@ on_tick: |
                     (if (= (length (chat-conversations tok)) 0)
                       (drv-done 0 "OK saw done, and was pushed no direct message")
                       (drv-done 1 "FAIL an outsider holds a conversation"))
-                    #f))
-                #f))
+                    nil))
+                nil))
             (drv-done 2 (str-concat "unknown role " role))))))
-    (if (> tick 5400) (drv-done 3 (str-concat "TIMEOUT at step " (state-get "drv.step"))) #f))
+    (if (> tick 5400) (drv-done 3 (str-concat "TIMEOUT at step " (state-get "drv.step"))) nil))

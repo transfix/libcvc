@@ -321,15 +321,15 @@ TEST(StateExecPrinter, ALineWhenItFitsElseABlock) {
     return se::print_source(se::parse(src), print_opts(se::text_dialect::sexp, width));
   };
   EXPECT_EQ(clew("(f a (g b))"), "f a (g b)");
-  EXPECT_EQ(clew("(<- x (+ x 1))"), "x <- + x 1");
+  EXPECT_EQ(clew("(<- x (+ x 1))"), "x <- x + 1");
   EXPECT_EQ(clew("(<<- n 0)"), "n <<- 0");
   EXPECT_EQ(clew("(<- x (f))"), "x <- (f)");
   EXPECT_EQ(clew("(<- (nth xs 0) 1)"), "(nth xs 0) <- 1");
-  EXPECT_EQ(clew("(<- @a.b (+ @a.b 1))"), "@a.b <- + @a.b 1");
-  EXPECT_EQ(clew("(if (> n 10) 10 n)"), "if (> n 10) 10 n");
-  EXPECT_EQ(clew("(if (> n 10) (print n))"), "if (> n 10)\n  print n");
+  EXPECT_EQ(clew("(<- @a.b (+ @a.b 1))"), "@a.b <- @a.b + 1");
+  EXPECT_EQ(clew("(if (> n 10) 10 n)"), "if {n > 10} 10 n");
+  EXPECT_EQ(clew("(if (> n 10) (print n))"), "if n > 10\n  print n");
   EXPECT_EQ(clew("(begin (a b) (c d))"), "begin\n  a b\n  c d");
-  EXPECT_EQ(clew("(<- f (lambda (x) (+ x 1)))"), "f <- lambda (x)\n  + x 1");
+  EXPECT_EQ(clew("(<- f (lambda (x) (+ x 1)))"), "f <- lambda (x)\n  x + 1");
   EXPECT_EQ(clew("(defun f (x) (<- y (g x)) y)"), "defun f (x)\n  y <- g x\n  y");
   EXPECT_EQ(clew("(f aaaa bbbb cccc)", 10), "f aaaa\n  bbbb\n  cccc");
   EXPECT_EQ(clew("(f (g aaaa bbbb) cccc)", 12), "f (g aaaa bbbb)\n  cccc");
@@ -361,16 +361,69 @@ TEST(StateExecPrinter, TheShapesThatKeepTheirParentheses) {
       {"(<- x (y <- z))", "x <- (y <- z)"},
       {"(<- x (<- y z))", "x <- (<- y z)"},
       {"(<- a b c)", "<- a b c"},
-      {"(ref name)", "ref name"},
+      {"(ref name)", "@{name}"},
       {"(ref \"a.b\")", "@a.b"},
       {"(ref \"a b\")", "@\"a b\""},
       {"(ref \"@p\")", "@\"@p\""},
       {"(ref (f x))", "@(f x)"},
       {"(ref (ref \"p\"))", "@@p"},
       {"(ref 'x)", "@'x"},
-      {"(ref ())", "ref ()"},
+      {"(ref ())", "@{()}"},
       {"(f (x <- y))", "f (x <- y)"},
       {"((f x) y)", "(f x) y"},
+      // The clew sugar (Joe, 2026-12-20), in both spellings.
+      {"(at row 0)", "row[0]"},
+      {"(at raster x y)", "raster[x, y]"},
+      {"(at (at m i) j)", "m[i][j]"},
+      {"(at row (+ i 1))", "row[i + 1]"},
+      {"(at (f a) 0)", "(f a)[0]"},
+      {"(at (quote x) 0)", "'x[0]"},
+      {"(quote (at x 0))", "'(at x 0)"},
+      {"(at (ref \"t.l\") 0)", "@t.l[0]"},
+      {"(at (~ x) 0)", "(~ x)[0]"},
+      {"(~ (at x 0))", "~x[0]"},
+      {"(~ x)", "~x"},
+      {"(~ (f a))", "~(f a)"},
+      {"(quote (~ x))", "'~x"},
+      {"(ref (~ x))", "@(~ x)"},
+      {"(at x)", "at x"},
+      {"(ref \"t.row\" i)", "@t.row.{i}"},
+      {"(ref \"t\" (+ i 1) \"v\")", "@t.{i + 1}.v"},
+      {"(ref p)", "@{p}"},
+      {"(ref a b)", "@{a}.{b}"},
+      {"(ref \"a\" \"b\")", "@a.{\"b\"}"},
+      {"(ref \"a.\" i)", "@{\"a.\"}.{i}"},
+      {"(ref \"t\" (ref \"cur\" k))", "@t.{@cur.{k}}"},
+      {"(<- (at row 0) 1)", "row[0] <- 1"},
+      {"(<- (ref \"t.row\" i) (at row 0))", "@t.row.{i} <- row[0]"},
+      // Infix (S2): a binary operator's call on two values, where rule 7 reads it back, grouped in
+      // { } where precedence or the line needs it; prefix where an operand would steer the line.
+      {"(+ a b)", "a + b"},
+      {"(+ a (* b c))", "a + b * c"},
+      {"(* (+ a b) c)", "{a + b} * c"},
+      {"(- (- a b) c)", "a - b - c"},
+      {"(- a (- b c))", "a - {b - c}"},
+      {"(== (& n 1) 1)", "n & 1 == 1"},
+      {"(& n (== 1 1))", "n & {1 == 1}"},
+      {"(== (< a b) c)", "{a < b} == c"},
+      {"(&& (< 0 i) (<= i n))", "0 < i && i <= n"},
+      {"(print (+ x 1))", "print x + 1"},
+      {"(f (+ a b) c)", "f {a + b} c"},
+      {"(if (< a b) x y)", "if {a < b} x y"},
+      {"(f (g (+ a b)))", "f (g (+ a b))"},
+      {"(<- x (+ a b))", "x <- a + b"},
+      {"(<- x (f (+ a b)))", "x <- f a + b"},
+      {"(at row (* (+ i 1) w))", "row[{i + 1} * w]"},
+      {"(+ a b c)", "+ a b c"},
+      {"(- x)", "- x"},
+      {"(* (- x) 2)", "(- x) * 2"},
+      {"(* (~ x) 2)", "~x * 2"},
+      {"(reduce + 0 xs)", "(reduce + 0 xs)"},
+      {"(f ~)", "(f ~)"},
+      {"(f = x)", "(f = x)"},
+      {"(+ a -)", "(+ a -)"},
+      {"(+ = b)", "(+ = b)"},
+      {"(f (+ <- b))", "f (+ <- b)"},
   };
   for (const auto &[src, want] : cases) {
     const se::value_t v = se::parse(src);
@@ -402,6 +455,10 @@ TEST(StateExecPrinter, EachAtomReadsBackAsItself) {
       {se::value_t(se::bytes_value{std::string("\0\xff\"\\a", 5)}), "b\"\\x00\\xff\\\"\\\\a\""},
       {se::value_t(se::symbol{"a-b?"}), "a-b?"},
       {se::value_t(se::symbol{"a@b"}), "a@b"},
+      {se::value_t(se::symbol{"<<"}), "<<"},
+      {se::value_t(se::symbol{"||"}), "||"},
+      {se::value_t(se::symbol{"~"}), "~"},
+      {se::value_t(se::symbol{"a~b"}), "a~b"},
       {se::value_t(se::symbol{"caf\xC3\xA9"}), "caf\xC3\xA9"},
   };
   for (const auto &[atom, want] : atoms) {
@@ -415,15 +472,16 @@ TEST(StateExecPrinter, EachAtomReadsBackAsItself) {
   }
   const std::string nan = se::print_source(se::value_t(std::nan("")));
   EXPECT_TRUE(std::isnan(std::get<double>(se::parse(nan).v))) << nan;
-  // #f reads as nil, as the reader reads every #f.
+  // #f reads back as the bool false.
   EXPECT_EQ(se::print_source(se::value_t(false)), "#f");
+  EXPECT_TRUE(se::values_equal(se::parse("#f"), se::value_t(false)));
 }
 
 // Strict, the printer refuses what wouldn't read back as itself. Not strict, it writes it as
 // to_string shows it.
 TEST(StateExecPrinter, StrictRefusesWhatCannotReadBack) {
-  for (const char *name :
-       {"", "a b", "12", "1.5", "inf", "nil", "true", "#f", "(x", "'q", "@p", ";c", "x)y"}) {
+  for (const char *name : {"",   "a b", "12",  "1.5", "inf", "nil", "true", "#f",  "(x",  "'q",
+                           "@p", ";c",  "x)y", "0x1", "017", "~x",  "a[0]", "{x}", "a,b", "a}"}) {
     const se::value_t sym(se::symbol{name});
     EXPECT_THROW(se::print_source(sym), std::invalid_argument) << name;
     se::print_options loose;
@@ -532,7 +590,7 @@ TEST(StateExecConverter, KeepsCommentsAndBlankLinesBothWays) {
                            ";; bump it\n"
                            "defun bump (by)\n"
                            "  ; add, then report\n"
-                           "  n <- + n by ; the sum\n"
+                           "  n <- n + by ; the sum\n"
                            "  print n\n"
                            "  ; done\n"
                            "\n"
@@ -542,6 +600,17 @@ TEST(StateExecConverter, KeepsCommentsAndBlankLinesBothWays) {
   back.erase(back.find("\n\n;;"), 1); // the two blank lines are one
   EXPECT_EQ(to_sexp_text(clew), back);
   EXPECT_EQ(to_clew_text(back), clew);
+}
+
+// A blank line before a comment at the end of a script or a list stays; one with no comment after
+// it goes.
+TEST(StateExecConverter, KeepsABlankLineBeforeAnEndComment) {
+  EXPECT_EQ(to_clew_text("(set a 1) ; one\n\n; last\n\n"), "set a 1 ; one\n\n; last\n");
+  EXPECT_EQ(to_sexp_text("set a 1 ; one\n\n; last\n\n"), "(set a 1) ; one\n\n; last\n");
+  EXPECT_EQ(to_clew_text("(begin\n  (f x)\n\n  ; end\n)"), "begin\n  f x\n\n  ; end\n");
+  EXPECT_EQ(to_sexp_text("begin\n  f x\n\n  ; end\n"), "(begin\n  (f x)\n\n  ; end\n)\n");
+  EXPECT_EQ(to_clew_text("(set a 1)\n\n\n"), "set a 1\n");
+  EXPECT_EQ(to_clew_text("(begin\n  (f x)\n\n)"), "begin\n  f x\n");
 }
 
 // Comments beside atoms, in a quoted list, in an assignment's value, before a list's head (it
@@ -570,6 +639,40 @@ TEST(StateExecConverter, KeepsCommentsInEveryPlace) {
   }
 }
 
+// Each literal is written as it was, either way: a number in any base or with any digits, #t and
+// true, #f, false and nil, and a string's or byte string's escapes, as an argument, an operand, an
+// index or a path's segment. clew_to_sexp, which an .ari document's clew runs as, keeps them too.
+TEST(StateExecConverter, KeepsEachLiteralAsWritten) {
+  const std::string sexp = "(set mask 0xFF)\n"
+                           "(set mode 0o17)\n"
+                           "(set bits 0b1010)\n"
+                           "(set price 1.50)\n"
+                           "(set big 1e3)\n"
+                           "(set million 1000000.0)\n"
+                           "(f #t true #f false nil)\n"
+                           "(print \"\\x41\\tb\" b\"\\x00\")\n"
+                           "(<- x (+ row[0x1] 0x10))\n"
+                           "(<- @t.{0x2}.v -0x3)\n";
+  const std::string clew = "set mask 0xFF\n"
+                           "set mode 0o17\n"
+                           "set bits 0b1010\n"
+                           "set price 1.50\n"
+                           "set big 1e3\n"
+                           "set million 1000000.0\n"
+                           "f #t true #f false nil\n"
+                           "print \"\\x41\\tb\" b\"\\x00\"\n"
+                           "x <- row[0x1] + 0x10\n"
+                           "@t.{0x2}.v <- -0x3\n";
+  EXPECT_EQ(to_clew_text(sexp), clew);
+  EXPECT_EQ(to_sexp_text(clew), sexp);
+  EXPECT_EQ(se::clew_to_sexp(clew), sexp);
+  // A string written over two lines stays so.
+  EXPECT_EQ(to_clew_text("(print \"a\nb\" 1)"), "print \"a\nb\" 1\n");
+  EXPECT_EQ(to_sexp_text("print \"a\nb\" 1\n"), "(print \"a\nb\" 1)\n");
+  // A path's text is the path's: (ref "a.b") is written @a.b.
+  EXPECT_EQ(to_clew_text("(f (ref \"a.b\"))"), "f @a.b\n");
+}
+
 // The converter checks what it writes: the forms and the comments must read back. A comment the
 // layout can't hold (deeper than its 64 block levels, where it writes lists on one line) fails
 // that check rather than being dropped.
@@ -582,6 +685,10 @@ TEST(StateExecConverter, RefusesToDropAComment) {
   for (se::text_dialect to : kDialects)
     EXPECT_THROW(convert(deep, se::text_dialect::sexp, to), std::runtime_error) << name_of(to);
   EXPECT_THROW(to_clew_text("(f"), se::parse_error);
+  // The printer writes [ ] and { } on one line, so a comment inside them has nowhere to go.
+  for (const char *src : {"(f a[0 ; c\n])", "(f {g ; c\n x})"})
+    for (se::text_dialect to : kDialects)
+      EXPECT_THROW(convert(src, se::text_dialect::sexp, to), se::parse_error) << src;
 }
 
 // Every corpus script that reads converts to clew and back, at the default width and a narrow

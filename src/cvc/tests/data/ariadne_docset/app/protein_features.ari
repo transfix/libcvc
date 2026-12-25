@@ -19,7 +19,7 @@ on_tick: |
       (begin (state-set "pf.started" "1")
              (pocket-tunnel-run "pt" "grl" "geometry")
              (secondary-structures-run "ss" "grl" "geometry"))
-      #f)
+      nil)
   (pocket-tunnel-step "pt" "grl")
   (secondary-structures-step "ss" "grl")
   (if (and (!= (state-get "pf.reported") "1")
@@ -35,7 +35,7 @@ on_tick: |
                            " helices, " (or (state-get "ss.info.sheets") "0") " sheets ("
                            (state-get "ss.status") ")"))
         (state-set "pf.reported" "1"))
-      #f)
+      nil)
 windows:
   - include: pocket_tunnel
     args: { source: grl, result: grl, job: pt }

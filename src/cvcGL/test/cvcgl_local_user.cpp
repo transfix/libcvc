@@ -202,6 +202,60 @@ static void test_walks(const std::string &doc) {
   h.frames(2);
   chk(h.rt.local_walker() == nullptr, "local_walk::never: no user");
   chk(h.sg.getGraphics(gla::room_view::avatar_node_id("you")) == nullptr, "and no marker");
+
+  // Back from a relay (ARIADNE_WORLDS.md section 18.11): the user made again stands where the
+  // relay had them, not where they left the local holon.
+  cvc::physics::body_state there;
+  there.position = {12.0, -7.0, 0.0};
+  h.rt.set_local_walk_start(there);
+  h.rt.set_local_walk(gla::AriRuntime::local_walk::document);
+  h.frames(10);
+  const gla::local_user *back = h.rt.local_walker();
+  chk(back != nullptr, "walking again: a user");
+  if (back) {
+    const cvc::physics::body_state at = feet_of(*back);
+    std::printf("  made again at (%.2f, %.2f), where the relay had them (12, -7)\n", at.position.x,
+                at.position.y);
+    chk(std::hypot(at.position.x - 12.0, at.position.y + 7.0) < 0.2,
+        "set_local_walk_start: they stand where they were put");
+  }
+
+  // Back from another document's room: its poses mean nothing here, so the user made again stands
+  // at one of the document's spawns (this one has none: the ring round the origin), not where
+  // they left the local holon.
+  h.rt.set_local_walk(gla::AriRuntime::local_walk::never);
+  h.frames(2);
+  h.rt.set_local_walk_respawn();
+  h.rt.set_local_walk(gla::AriRuntime::local_walk::document);
+  h.frames(10);
+  const gla::local_user *spawned = h.rt.local_walker();
+  chk(spawned != nullptr, "walking again after another document's room: a user");
+  if (spawned) {
+    const cvc::physics::body_state at = feet_of(*spawned);
+    std::printf("  made again at (%.2f, %.2f), a spawn, not where they left (12, -7)\n",
+                at.position.x, at.position.y);
+    chk(std::hypot(at.position.x - 12.0, at.position.y + 7.0) > 2.0 &&
+            std::hypot(at.position.x, at.position.y) < 6.0,
+        "set_local_walk_respawn: they stand at a spawn");
+  }
+  // And once: made again with neither, they stand where they left.
+  h.cam.keyDown("w");
+  h.frames(20);
+  h.cam.keyUp("w");
+  h.frames(15);
+  const gla::local_user *last = h.rt.local_walker();
+  const cvc::physics::body_state left = last ? feet_of(*last) : cvc::physics::body_state{};
+  h.rt.set_local_walk(gla::AriRuntime::local_walk::never);
+  h.frames(2);
+  h.rt.set_local_walk(gla::AriRuntime::local_walk::document);
+  h.frames(10);
+  if (const gla::local_user *again = h.rt.local_walker(); again && last) {
+    const cvc::physics::body_state at = feet_of(*again);
+    chk(std::hypot(at.position.x - left.position.x, at.position.y - left.position.y) < 0.3,
+        "set_local_walk_respawn is once: the next user stands where this one left");
+  } else {
+    chk(false, "walking again: a user");
+  }
 }
 static void test_bare(const std::string &bare) {
   std::printf("== a world with no avatars: has none, unless asked ==\n");

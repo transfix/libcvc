@@ -81,7 +81,7 @@ avatar_panel::avatar_panel(double period, std::size_t capacity)
 
 void avatar_panel::update(const holon &h, cvc::app &app, const std::string &room,
                           const std::string &pid, double wall_dt) {
-  _policy = h.energy_policy();
+  _policy = h.energy_policy(pid); // its controller's, over the room's
   _body = h.avatar_body_of(pid); // its own person's (a G1 among people, section 18.12)
   const avatar_controller &ctl = h.controller_of(pid);
   _controller = ctl.id;
@@ -93,6 +93,8 @@ void avatar_panel::update(const holon &h, cvc::app &app, const std::string &room
     _motion = avatar_motion::walking;
   const cvc::physics::vec3 g = h.rules().physics.gravity;
   _gravity = std::sqrt(g.x * g.x + g.y * g.y + g.z * g.z);
+  _room_policy = h.rules().shared_reserve;
+  _have_room = h.shared_reserve(_room);
   refresh_look(app, room, pid);
 
   _sampled = false;
@@ -180,16 +182,24 @@ void avatar_panel::publish(cvc::app &app, const std::string &prefix) const {
   // window shows the tip on hover, where a sentence beside the value would be cut off.
   const bool stop = p.empty == avatar_energy_policy::when_empty::stop;
   put("policy.budget", p.enabled ? "on" : "off");
-  put("policy.budget_tip", p.enabled ? "The relay's, the same for everyone."
+  put("policy.budget_tip", p.enabled ? "The relay's, for every avatar on " + _controller + "."
                                      : "The relay sets none: moving costs nothing.");
   put("policy.push", printf_str("%.0f N", p.force_max));
   put("policy.push_tip",
       printf_str("The most you push with: %.1f m/s^2 at this mass.", p.force_max / _body.mass));
   put("policy.power", watts(p.power_max));
-  put("policy.power_tip", "The most power you spend. Resting power, " + watts(p.power_rest) +
-                              ", refills the reserve all the time.");
+  put("policy.power_tip", "The most power you spend.");
   put("policy.reserve", joules(p.reserve_max));
-  put("policy.reserve_tip", "What you can spend beyond resting power before you run out.");
+  put("policy.reserve_tip",
+      "Your battery: what you can spend beyond its refill before you run out.");
+  const std::string from =
+      _room_policy.enabled ? "the room's shared reserve" : "nowhere: no shared reserve";
+  put("policy.refill",
+      watts(p.refill_rest) + " / " + watts(p.refill_walk) + " / " + watts(p.refill_run));
+  put("policy.refill_tip", "What refills your battery, from " + from + ": " + watts(p.refill_rest) +
+                               " resting, " + watts(p.refill_walk) + " walking, " +
+                               watts(p.refill_run) + " running, " + watts(p.refill_exhausted) +
+                               " exhausted.");
   put("policy.carrying", watts(carry * 1.0) + " per m/s");
   put("policy.carrying_tip",
       printf_str("Walking, carrying your weight along costs %.2f x m g |v|: %.0f J a metre.",
@@ -208,13 +218,31 @@ void avatar_panel::publish(cvc::app &app, const std::string &prefix) const {
                         _walk_speed));
   put("policy.empty", stop ? "stop" : "slow down");
   put("policy.empty_tip",
-      stop ? printf_str("When the reserve runs out you stop until %.0f%% of it refills.",
+      stop ? printf_str("When the battery runs out you stop until %.0f%% of it refills.",
                         100.0 * p.recover_fraction)
-           : "When the reserve runs out you slow to what resting power sustains.");
+           : "When the battery runs out you slow to what its exhausted refill sustains.");
+  // Walking's refill keeps a walk up (no faster than a walk: past that it is a run's refill).
   put("policy.sustains", price.free() || !(mg > 0.0)
                              ? std::string("any speed")
-                             : printf_str("%.1f m/s", price.speed_for(p.power_rest / mg)));
-  put("policy.sustains_tip", "The speed resting power keeps up for as long as you like.");
+                             : printf_str("%.1f m/s", std::min(price.speed_for(p.refill_walk / mg),
+                                                               1.05 * _walk_speed)));
+  put("policy.sustains_tip", "The speed walking's refill keeps up for as long as you like.");
+
+  // The room's shared reserve: what every battery refills from.
+  put("room.on", _room_policy.enabled ? "1" : "0");
+  if (_room_policy.enabled && _have_room) {
+    const double cap = _room_policy.capacity > 0.0 ? _room_policy.capacity : 1.0;
+    put("room.fraction", printf_str("%.4f", _room.level / cap));
+    put("room.text", joules(_room.level) + " of " + joules(_room_policy.capacity));
+    put("room.line",
+        "regains " + watts(_room_policy.regen) + "; batteries ask " + watts(_room.asked) +
+            (_room.share >= 1.0 ? std::string(", each gets all of it")
+                                : printf_str(", each gets %.0f%% of it", 100.0 * _room.share)));
+  } else {
+    put("room.fraction", "0");
+    put("room.text", "none");
+    put("room.line", "off: each battery refills from nowhere");
+  }
 
   put("ready", _ready ? "1" : "0");
   if (!_ready)
@@ -229,14 +257,22 @@ void avatar_panel::publish(cvc::app &app, const std::string &prefix) const {
   const std::string state = _robot && !_charged       ? "robot, not charged"
                             : !p.enabled              ? "no budget"
                             : e.exhausted             ? "exhausted"
-                            : e.power > p.power_rest  ? "spending"
+                            : e.power > e.refill      ? "spending"
                             : e.reserve >= full - 0.5 ? "full"
-                                                      : "refilling";
+                            : e.refill > 0.0          ? "refilling"
+                                                      : "waiting for the room's reserve";
   put("energy.state", state);
   put("energy.line", state + ", " + watts(e.power) + printf_str(" at %.2f m/s", _speed));
+  const char *doing = e.state == avatar_refill_state::walk        ? " walking"
+                      : e.state == avatar_refill_state::run       ? " running"
+                      : e.state == avatar_refill_state::exhausted ? " exhausted"
+                                                                  : " resting";
+  put("energy.refill", watts(e.refill) + doing + ", from " +
+                           (_room_policy.enabled ? "the room's reserve" : "nowhere"));
 
   put("ledger.start", joules(b.start));
   put("ledger.refilled", joules(b.refilled, true));
+  put("ledger.drawn", joules(b.refilled - b.overflow));
   put("ledger.work", joules(-b.work, true));
   put("ledger.carried", joules(-b.carried, true));
   put("ledger.overflow", joules(-b.overflow, true));
@@ -290,7 +326,7 @@ void avatar_panel::publish(cvc::app &app, const std::string &prefix) const {
     put("robot.idle", joules(r.idle) + mean(r.idle));
     put("robot.drawn", joules(r.drawn()) + mean(r.drawn()));
     put("robot.charged",
-        _charged ? joules(r.charged) + " from the reserve" : std::string("shown, not charged"));
+        _charged ? joules(r.charged) + " from its battery" : std::string("shown, not charged"));
     put("robot.ran",
         r.ran_distance > 0.0 || r.ran > 0.0
             ? printf_str("%.0f m for ", r.ran_distance) + joules(r.ran) +

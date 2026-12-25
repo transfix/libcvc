@@ -36,7 +36,14 @@
 //     snapshot at open, and as they change (pump: the links cleared before the frame's journal,
 //     the links made after it). The child makes them outside its journal (apply_sandbox_links).
 //     The child sends none back: the shell takes no "links" from it, and the gate judges the writes
-//     it makes through them where they land (mount_write_gate.h).
+//     it makes through them where they land (mount_write_gate.h);
+//   - a dataset its documents bound (SH17d-9: <scope>.data.<name>, a link to the store's node
+//     data.<key>, outside the mount) has its status, error and progress in the child's replica,
+//     under its entry, so a program there reads them as it would in process: in the snapshot at
+//     open, and each time the store changes one (pump). They are the shell's: the gate refuses the
+//     child's writes to them, and a refused one is answered with the store's value. One the store
+//     no longer has, or a dataset no longer bound, goes from the child. Nothing else of the store
+//     crosses: its outputs, its other keys and the entry's own value stay the shell's.
 //
 // Host thread for everything but the counters.
 #ifndef CVC_ARIADNE_SANDBOX_REPLICA_H
@@ -71,6 +78,13 @@ struct SandboxLink {
 };
 
 constexpr std::size_t kSandboxLinksPerMessage = 256; // a "links" message's entries, at most
+
+// SH17d-9 a dataset bound under the mount: its entry (<scope>.data.<name>, absolute) and the store
+// node it links to (data.<key>, DataStore::entries_under).
+struct SandboxDataset {
+  std::string path, node;
+  bool operator==(const SandboxDataset &) const = default;
+};
 
 // A "links" control message: the links to make (or make again, changed) and the link nodes to
 // clear. One CBOR map: {k: "links", set: [[path, target, writable, transparent] ...],
@@ -115,6 +129,7 @@ public:
   // What the gate holds the child to, as the shell has it now.
   void set_holes(std::vector<MountWriteGate::Hole> holes);
   void set_world_running(bool running);
+  void set_own_windows(std::vector<std::string> windows, std::vector<std::string> tabs);
   void set_memory_cap(std::uint64_t bytes); // 0: none
   // The link nodes the shell planted under the mount (a nested load:'s holes). Each one that is a
   // link now, is no settings hole and lies under none, and whose target lies inside the mount (a
@@ -122,6 +137,11 @@ public:
   void set_links(std::vector<std::string> nodes);
   // The links the child holds now, as the shell sent them.
   std::vector<SandboxLink> links() const;
+  // SH17d-9 the datasets bound under the mount. Each one whose entry is a link to its store node
+  // now, and is no settings hole and lies under no hole and no link the child holds, has its
+  // status, error and progress (kDatasetStatusLeaves, those the store has) in the child's replica,
+  // under the entry.
+  void set_datasets(std::vector<SandboxDataset> datasets);
 
   // Each frame, on the shell's thread: the child's admitted writes, at most `max` (applied, or
   // refused and answered), and the refusals the pipe made since (answered); then the shell's own

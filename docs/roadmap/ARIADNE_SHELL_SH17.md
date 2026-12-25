@@ -891,7 +891,9 @@ SH17d's readers read from memory (4.6).
 - FreeBSD: Capsicum's `cap_enter()`.
 
 Both apply after the warm-up. Neither is tested until a BSD CI leg runs SH17e's probes; until
-then the badge says *not isolated* there. NetBSD and Haiku have no equivalent.
+then the badge says *not isolated* there. They are compiled into ari-sandbox, but the launcher
+does not ask for them until a BSD CI job runs them (SH17e-5, 5.7). NetBSD and Haiku have no
+equivalent.
 
 **Where no OS confinement exists** (SH17-Q9): NetBSD, Haiku, an untested BSD, or a Linux with none
 of user namespaces, seccomp or Landlock. The application runs in process under SH12, and its badge
@@ -1341,7 +1343,7 @@ process has three threads of its own: its reader, its writer and its log.
 - **Dying with the shell.** On Windows, the job's kill on close. On Linux, `PR_SET_PDEATHSIG`. On
   macOS and the BSDs, the child exits at its pipe's end of file. 4.2's record of the children's
   pids, killed at the next start, defends against a compromised child that ignores that end of
-  file. It comes with the confinement, in SH17e.
+  file. SH17e-4 built it for macOS (5.7).
 
 **The Windows link work** (4.2, 4.7).
 
@@ -1779,7 +1781,8 @@ land.
     one may).
 
   A link that leads anywhere else crosses as its node's own value, as before. A data store link
-  (`<scope>.data.<name>` to `data.<key>` at the app root) is one of those.
+  (`<scope>.data.<name>` to `data.<key>` at the app root) is one of those. Its dataset's status,
+  error and progress cross too since SH17d-9 (5.5), read-only; nothing else of the store does.
 - **How they cross.** As a control message on the pipe's own path, `@sandbox.links`:
   `{k: links, set: [[path, target, writable, transparent] ...], clear: [path ...]}`, at most 256
   entries a message. Not as state: a link is the shell's record, not a write of the application's,
@@ -2690,6 +2693,157 @@ start, not only its players.
     one moved there each start from the fallback and run, the feed says why, and the move is not
     rolled back.
 
+**SH17d-8: SH1's shipped examples and the SH3 goldens, each application in its own process.**
+4.6's last check, "none of them hits a cap", and the goldens drawn the same with SH17 on. In two
+PRs: SH17d-8a, the check, the goldens and the two fixes the check found; SH17d-8b, a world's
+inputs.
+
+- **The check** (`ariadne_sandbox_examples_test`). Each shipped example (53, in
+  `examples/ariadne/documents`, its `apps/`, and `examples/ariadne/terminal`) is mounted as a
+  document from a file, in batches of 16 (SH17-Q19), once in a shell that keeps it in the shell's
+  process and once in one that gives it a process of its own (a real `ari-sandbox-test`). Each
+  runs 60 frames and does the same both ways: it opens both ways or neither, a refused one is
+  refused for the same reason (SH12), and it is held to a document from a file's budget both ways
+  or neither. In its own process its replica refuses none of its writes, none of its decodes
+  fails, and it keeps within its memory.
+- **What it found**, at master `c36ed7308`. 34 examples ran in their own processes. 19 are
+  refused both ways for the same reason: each asks for what a document from a file may not have
+  (the network, a stream view, a file outside its directory, `params.defaults`, OIDC, the
+  clipboard, a volume filter, `quit`). No decode failed. There were three differences, each
+  settled by the coordinator (coordinator 2026-12-19, Joe can say no):
+  1. **init: was held in its process.** It ran on the mount's frame account, so fem_gallery's
+     init was held at a document from a file's 20000 steps a frame there and ran whole in the
+     shell's process. The ruling: "init in the child: yes. The child's init draws from no frame
+     account. Keep it bounded by exactly the caps run_init has in process (10M steps, 5 s)".
+  2. **Its own windows.** A document that opens or closes its own window, or picks its own tab,
+     writes `tree.<id>.open` or `tree.<id>.tab`, and the gate refused all of `tree` as the
+     shell's (fem_gallery, nav_city_drive, nav_city_swarm, nav_fog_ghost, volume_grid_contours).
+     The ruling: "tree.<id>.open and tree.<id>.tab from the child: yes, with one limit. Admit only
+     ids of windows the app's own document declares. A child must never open, close or switch
+     tabs on another app's window or a shell window. The last applied write wins, as for
+     viewers.main.camera.*. Everything else under tree stays refused."
+  3. **A world's inputs.** nav_fleet_swarm's rally points, restart and fleet settings were refused
+     as "a key its world owns" (24 writes in 60 frames). The ruling, option (a): "Each world
+     subsystem declares its input keys in one list beside its reader. While the world runs, the
+     gate admits those and refuses the rest." The lists are constant data (no registry filled at
+     static init, nothing writable at namespace scope); `scene.world.source` is in the scene
+     subsystem's list; a check keeps each list in step with what its reader reads. SH17d-8b, in a
+     PR of its own.
+- **init: runs to run_init's caps** (SH17d-8a). The process's `start` gives an `init` no account
+  (`sandbox_programs.cpp`), and runs it to `kSandboxInitMaxSteps` (10M) and
+  `kSandboxInitMaxSeconds` (5 s), run_init's `kInitMaxSteps` and `kInitMaxSeconds`. One past them
+  is stopped, and the shell says so in run_init's words, both ways.
+- **Its own windows' `open` and tab sets' `tab`** (SH17d-8a).
+  `MountWriteGate::set_own_windows(windows, tabs)` holds the ids; `feed_replica` gives them, from
+  the mount's tree as the loader built it (`own_windows` in `ariadne.cpp`): each window's id (its
+  label when it has none), not the loader's scene window; each tab set with no `bind:`, by its id
+  or `tabs:<label>`, as the shell keys it; none of a document it loads (a child with a scope of
+  its own). A component's `{placeholder}` in an id (`cam_{i}`, `{tf_window}`) stands for one or
+  more characters. A value (`set_value`) on `tree.<id>.open` of one of its windows, or on
+  `tree.<id>.tab` of one of its tab sets, is admitted; anything else under `tree` is still "a
+  key the shell owns (tree)": another id, another leaf (`raise`, a geometry), a delete or reset.
+- **A world's inputs** (SH17d-8b). `world_inputs.h` holds what they share. Each subsystem's
+  input keys are one constexpr list beside its reader:
+  - `kVehicleInputs` (`world_vehicles.h`): `selected`, `spawn.*` as the selector writes them,
+    `spawn.request`, `remove.id`, `remove.request`, `clear.request`, `sense`, `avoid`, `watch`,
+    `pick.at`, `pick.fleet`, and a fleet's `restart.request`, `reseed.request`, settings, `size`
+    and `rally.{t}.x` and `.y`;
+  - `kEntityInputs` (`world_vehicles.h`): an entity's `intent.*`, `force.*` and `pose.*`, and
+    `poses`;
+  - `kSpawnInputs` (`world_spawns.h`): the tool, the tag, the policy and scope, the requests and
+    `pick.seq`, `hit`, `phase`, `x` and `y`;
+  - `kPhysicsInputs` (`scene_world.h`): `enabled`, `telemetry_hz` and `hash`;
+  - `kSceneWorldInputs` (`scene_world.h`): `source`.
+
+  A `{name}` segment stands for any one segment. While the world runs, the gate admits a value
+  on a listed key and refuses the rest of the subsystem's keys as before: its outputs, keys no
+  reader reads, and anything but a value. Each reader names the inputs it reads as a
+  `world_input_name`, made at compile time from its list (`vehicle_input("fleets.{f}.size")`,
+  `spawn_input`, `entity_input`, `physics_input`, `scene_world_input`). One its list lacks does
+  not compile, so a new input cannot be read without being listed. The entities' leaf arrays
+  are made from their list. A test checks the other way: each listed input is still named by
+  its reader. A widget's own writes (an input field's, a viewport's `pick:`) are the shell's, so
+  the gate never sees them. Left for later: an extra scene's physics key (`scenes.<id>.physics`,
+  cvcGL's `AriRuntime`) is outside the keys the gate gives the world, as it was before SH17d-8.
+- **The goldens** (SH17d-8a). `scene_windows_own.ari` and `main_view_own.ari` are SH3's
+  `scene_windows` and SH6's `main_view` with the slot's `processes: { own: true }`, so each
+  application, a document from a file, runs in `ari-sandbox`, which reads its scene's sources and
+  decodes its data. `cvcgl_ari_golden` draws them against the same pictures
+  (`GoldenCase::picture`; it never writes them from these), stepping until each mounted
+  application has opened (its process answered), then a load's frames again so that its scene is
+  realized, then its work and volren waits. Each checks that its applications run in processes of
+  their own. Here (Intel Arc) both match the in-process pictures with no pixel differing. SH12 has
+  no golden of its own.
+- **Tested**:
+  - `ariadne_sandbox_examples_test`, above. With SH17d-8a every example does the same both ways,
+    but for a world's refused inputs, which it counts until SH17d-8b; with SH17d-8b its process's
+    replica refuses none of any example's writes;
+  - `MountWriteGateWorld.WhileItRunsItsInputsPassAndTheRestIsItsWorlds`: with no world, as
+    before; while it runs, an input of each subsystem passes (a fleet's rally point, an entity's
+    intent, `scene.world.source`), and an output (a fleet's count, `physics.stats.hash`), a key no
+    reader reads, a delete on an input and a delete of `scene` are refused;
+  - `Replicated.AShellOwnedKeyIsRefusedAndAnsweredWithItsValue`, through the pipe while the
+    world runs: a fleet's rally point lands, and its count is refused;
+  - `WorldInputs.EachListedInputIsNamedByItsReader`: each list against its reader's source, and
+    none listed twice;
+  - `Programs.ItsInitRunsToRunInitsCapsAsInTheShellsProcess`: an init that needs three frames'
+    steps runs to its end in its process and is never held, as in the shell's (without the fix it
+    was held 48 times); one that never ends is stopped at the caps, in the same words both ways;
+  - `MountWriteGateWindows.ItsOwnWindowsOpenAndTabPassAndNothingElseUnderTree`: its own ids,
+    a row's id that fits a placeholder, and nothing else (another window, the shell's, a
+    placeholder with nothing in it, a window's id as a tab set's, another leaf, a delete);
+  - `Programs.ItsOwnWindowsOpenAndTabAreItsAsInTheShellsProcess`: its program closes its window
+    and picks its tab both ways, over the shell's values; in its process, another window's
+    `open` and its window's `raise` are refused;
+  - `cvcgl_ari_golden`'s `scene_windows_own` and `main_view_own`.
+
+**SH17d-9: a dataset's status, read in its own process.** Found with SH17g's golden and a check
+of the shipped examples. A data store entry (`<scope>.data.<name>`) is a read-only transparent
+link to its store node (`data.<key>` at the app root), outside the mount, so by 5.4's rule it
+crossed as its node's own value. In its own process, `(state-get "data.<name>.status")` read
+nothing. hls_surface, material_classes, protein_features_lab, tight_cocone_lab and volume_filters
+each start their work in `on_tick` once their data reads `ready`, so in a process of their own
+they never started. `(data-status NAME)` is a call to the shell, so open_volume's gate worked.
+Joe's ruling: fix it, read-only, for those leaves alone.
+
+- **What crosses.** Each frame `feed_replica` gives the replica the datasets bound under the mount
+  (`DataStore::entries_under`, the entries the store linked and has not forgotten, each with its
+  store node; `SandboxReplica::set_datasets`). For each one whose entry links to its store node
+  now, and lies under no settings hole and no link the child holds, the child's replica has the
+  store's `status`, `error` and `progress` (`kDatasetStatusLeaves`) under the entry, as plain
+  values:
+  - in the snapshot at open;
+  - each time the store changes one (pump, by the store node's revision, read before its value,
+    so a change between the two goes again the next frame).
+
+  A leaf the store does not have is not sent. One it no longer has, or a dataset no longer bound
+  (closed, or its entry linked to another store node), goes from the child. Nothing else of the
+  store crosses: its outputs, its other keys (`rev`, `uri`, `bytes` and the rest) and the entry's
+  own value stay the shell's.
+- **Read-only.** The write gate holds the datasets' entries (`MountWriteGate::set_datasets`).
+  - A write at or below one of the three leaves is refused ("a key the shell owns (its dataset's
+    status)"): on the pipe, and again at the apply, so a dataset bound since the write was
+    admitted counts.
+  - So is a reset or a delete that takes one ("a delete that takes its dataset's status with it").
+  - A refused one is answered with the store's value, and a key below a leaf with its removal.
+  - The shell's own journal never sends a node the entry holds of its own under a leaf.
+
+  The entry's other keys are judged as before: a read-only link's own value and children.
+- **Not crossed, for a ruling.** volume_filters also waits on `(state-data-get "data.ct.original")`
+  before it starts. That is an output the document puts itself, with `data-put`
+  (`DataStore::set_output`), from `(state-data-get "data.ct.volume")`, the decoder's volume. Both
+  are outputs of the store node, which do not cross, so its start still never comes in its own
+  process.
+- **Tested** (`ariadne_sandbox_replica_test`):
+  - `MountWriteGateDatasets.ItsStatusErrorAndProgressAreItsStores`: each leaf, below one, a
+    delete and a reset that take one, at the apply too, and the entry's other keys as before;
+  - `Replicated.ADatasetsStatusIsReadInTheChildAndWrittenByTheShellAlone`, against a real
+    ari-sandbox-test: at open, loading then ready, the child's writes refused and answered, a
+    delete that takes one, the entry linked to another store node, and no longer bound;
+  - `Shell.ADocumentThatWaitsForItsDataStartsInItsOwnProcess`: tight_cocone_lab's gate, reduced,
+    starts in its own process; a dataset whose file is missing is read with its error; a write to
+    a status from its process is refused and answered.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
@@ -2831,12 +2985,12 @@ covers a post from the host and a send from one of the shell's programs.
    use, with a pivot into an empty tmpfs; Landlock with no file access where they do not; the
    rlimits; the shell's check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock
    domain); the probes, with namespaces and with seccomp and Landlock alone.
-3. **SH17e-3, Linux's delegated cgroup:** a systemd transient scope with `Delegate=yes`, and per
-   process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read from
-   `memory.events`.
-4. **SH17e-4, macOS:** `sandbox_init` with a deny-default profile; the footprint watch four times
-   a second; the shell's check; 5.1's record of the children's pids, killed at the next start;
-   the probes on the macOS leg.
+3. **SH17e-3, Linux's delegated cgroup** (below): a systemd transient scope with `Delegate=yes`,
+   and per process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read
+   from `memory.events`.
+4. **SH17e-4, macOS** (below): `sandbox_init` with a deny-default profile; the footprint watch
+   four times a second; the shell's check; 5.1's record of the children's pids, killed at the next
+   start; the probes on the macOS leg.
 5. **SH17e-5, OpenBSD and FreeBSD:** `pledge("stdio")` with an empty `unveil`, and
    `cap_enter()`. Code only: `confined()` stays false there until a BSD leg runs the probes.
 6. **SH17e-6, the settings:** the setting that refuses a sandboxed document where its process
@@ -3061,14 +3215,206 @@ those of SH17e-1, and
 
 **Left for later.**
 
-- The delegated cgroup (SH17e-3): a kill at `memory.max` that counts what the process touches,
-  and `pids.max` and `cpu.max`.
+- The delegated cgroup: SH17e-3, below.
 - A filter that tests the common calls first or as a tree; it is a list of about 200 checks.
 - A process that exits with a code from 129 to 192 of its own is reported as a signal.
 - Only C++ allocations say *out of memory*: a C library's failed `malloc` (FFmpeg, ImageMagick)
   ends the process by its own signal, which the shell reports with no memory hint. SH17e-3's
-  cgroup, whose kill `memory.events` records, covers both.
+  cgroup, whose kill `memory.events` records, covers both where the user's systemd makes it.
 - Thread priorities in the sandbox, should a program's thread class need them there.
+
+**SH17e-3, Linux's delegated cgroup.** `CgroupScope` in `src/cvc/ariadne/sandbox_confine.{h,cpp}`,
+used by `sandbox_process.cpp`; nothing changes in ari-sandbox.
+
+- **The scope.** At its first confined start a launcher asks the user's systemd for a transient
+  scope: `systemd-run --user --scope --collect -p Delegate=yes
+  --unit=ari-sandbox-<pid>-<random>.scope -- sleep infinity`. It does so from its own thread, so
+  the process that holds the scope (systemd-run, then `sleep`) dies with that thread
+  (`PR_SET_PDEATHSIG`). The launcher also kills it as it goes; the scope empties, and systemd
+  removes it with whatever is left under it.
+  - The holder moves to the scope's child cgroup `hold`. The shell then enables `memory`, and
+    `pids` and `cpu` where the scope has them, in the scope's `cgroup.subtree_control`. cgroup v2
+    lets no process sit beside child cgroups that have controllers, and the shell itself never
+    enters the scope.
+  - A shell started outside a login session (cron, a CI runner) has no `XDG_RUNTIME_DIR`. Where
+    the user's systemd runs anyway (the user lingers), the shell names `/run/user/<uid>` to
+    systemd-run.
+- **Its cgroup.** Each confined process gets a child cgroup of the scope, `p<slot>-<n>`, with:
+  - `memory.swap.max` 0;
+  - `memory.oom.group` 1, so the kernel kills its namespace's init with its child;
+  - `pids.max` from `SandboxOptions::tasks`, 1024 by default;
+  - `cpu.max` from `SandboxOptions::cpus`, by default all of the machine's CPUs but one; on a
+    one-CPU machine, the whole CPU.
+- **The chosen values** (coordinator, 2026-12-19; Joe can say no). 4.7 names the limits but no
+  values.
+  - 1024 tasks. Its filter lets the process start no process, so every task in its cgroup is its
+    namespace's init, the process, or one of its threads. The limit is meant to sit far above what
+    a program's threads reach in use. A program that makes threads without end stops there, long
+    before the user's limit or the kernel's (`threads-max`), which would stop the shell and the
+    user's other processes too.
+  - All CPUs but one. A busy application cannot take all of the machine's time: one CPU's worth is
+    always left for the shell's frame and the rest of the desktop, the OS cap 4.8 puts behind the
+    budget. Each process has its own cap, so two busy applications together can still fill the
+    machine; the cap holds back one runaway, not all of them. A one-CPU machine has no CPU to
+    leave, so the cap is the whole CPU, in effect none, and the scheduler's fairness between the
+    shell and the process is all that is left.
+- **Entering it.** The child waits on a pipe before its `execve` until the shell has written its
+  pid to the cgroup's `cgroup.procs`, so its init's child is forked there too.
+  - Moving a process needs write access to the cgroup both sit under. Where the shell's cgroup and
+    the scope share none the user may write (an ssh session's, a system service's), the user's
+    systemd moves it (`AttachProcessesToUnit`, through `busctl --user`), and asks PID 1 to where
+    it must.
+  - The shell's check at `Hello` adds that the process is in its cgroup.
+  - The cgroup is removed when the process is reaped.
+- **Memory.** In its cgroup, `set_memory_limit(cap)` sets `memory.max` to the cap plus what the
+  cgroup was charged at its `Hello` (`memory.current`), and *Allow more* raises it in place.
+  `RLIMIT_DATA` is left alone.
+  - `memory.max` counts what the process touches, not what it reserves: a thread's stack
+    reservation no longer counts, as it did in `VmData`. It covers a C library's allocations as
+    well as C++'s.
+  - Past it the kernel reclaims what it can, then kills the cgroup. `memory.events` counts the
+    kill, and the shell reports *killed: out of memory (past its N MiB)*, Windows's words.
+- **Without a scope** the process runs as in SH17e-2, with `RLIMIT_DATA` holding it, and
+  `SandboxProcess::cgroup(&why)` says why. That happens with no cgroup v2 at `/sys/fs/cgroup`, no
+  `systemd-run`, no user manager or bus, a scope without the memory controller, or a process that
+  could not be moved. `SandboxOptions::cgroup` off does the same on purpose.
+
+**Tests** (`ariadne_sandbox_confine_test`):
+
+- `ItRunsInACgroupOfItsOwn`: the running process is in its cgroup and the shell is outside the
+  scope. It has no swap, `pids.max` 1024 and a `cpu.max`. Its `memory.max` is `max` until a cap,
+  then the cap plus its base, and *Allow more* raises it. The cgroup is gone once the process is.
+  On a host that makes no scope the test skips and says why.
+- `AProcessWithoutACgroupSaysWhy`: an unconfined process, one with `cgroup` off, and every
+  process on Windows.
+- `MemoryPastItsCapStopsItOutOfMemory` in a cgroup: *killed: out of memory (past its*.
+- CI: package-linux lets the runner's user linger, so the user's systemd runs and the scope can
+  be made; the step says whether it can.
+
+**Left for later.**
+
+- `cpu.max` and `pids.max` changed at run time (*Permissions...*), and the CPU cap on Windows
+  (the job's rate control).
+- A host with cgroup v1 or the hybrid hierarchy keeps the rlimits.
+
+**SH17e-4, macOS.** The same files: `sandbox_confine.{h,cpp}` (`check`, `ChildRecord`,
+`kill_orphans`), `sandbox_process.cpp` and ari-sandbox's `confine.cpp`.
+
+- **The profile.** At its warm-up's end the process calls `sandbox_init` with a profile of its
+  own, `(deny default)` allowing only signals to itself, its own process's information and
+  sysctl reads (the CPU count, the page size). Files, the network, processes, Mach services and
+  IOKit are refused. Other processes' information too: `(deny default)` leaves `process-info*`
+  allowed, so the profile denies it and allows it back for the process itself, as WebKit's and
+  Chromium's profiles do. The descriptors it has, the pipe among them, keep working: the sandbox
+  checks a file when it is opened. Where that profile were refused, the process applies the named
+  `kSBXProfilePureComputation` (4.7's least) and says so on its log. Then it sends `Hello`.
+- **The shell's check**, at `Hello`: `sandbox_check` (libsandbox's, which Chromium and WebKit
+  call; the SDK declares it only in a private header) says the process is in a sandbox, and that
+  its sandbox refuses it reading the user's home directory, making a file in the temporary
+  directory, `network-outbound`, `process-fork` and the pasteboard's Mach service
+  (`com.apple.pasteboard.1`). An answer other than refused stops it, as on Windows and Linux.
+  `sandbox_processes_confined()` is true on macOS unless the shell is itself in a sandbox (the
+  App Sandbox): its children inherit that one and cannot apply their own.
+- **Memory** (4.7, 4.8). macOS holds no data limit. `set_memory_limit(cap)` sets the limit at the
+  cap plus the process's footprint at its `Hello` (`ri_phys_footprint`, 5.1), and while a limit
+  is set the launcher's thread reads the footprint four times a second. Past the limit the
+  launcher kills it, *killed: out of memory (past its N MiB)*, Windows's words. Between two
+  readings a burst can overshoot by what the process allocates in a quarter of a second. *Allow
+  more* raises the limit at once.
+- **Dying with the shell** (4.2, 5.1). The child exits at its pipe's end of file, which a
+  compromised one can ignore. So each launcher keeps a record from its first start: a file
+  `<shell pid>-<its start time>-<tag>.pids` in `SandboxOptions::records`, by default the user's
+  temporary directory's `cvc-sandbox-pids`. The directory is made private to the user, and one
+  that someone else may write is refused. The file has a line per child, its pid and start time
+  (`proc_pidinfo`'s `PROC_PIDTBSDINFO`), is written again as each starts and is reaped, and is
+  removed with the launcher. The next launcher to start, in this shell or the next, reads the
+  records of shells that are gone (no process has that pid and start time). It kills each child
+  named there that still runs as itself (its pid and start time) and is named `ari-sandbox...`,
+  then removes the record. A confined orphan can still burn CPU until then (4.2).
+- **The probes**, as on Linux, with three macOS ones. The clipboard's looks up the pasteboard's
+  Mach service. `open_process` also reads the shell's task information (`proc_pidinfo`).
+  `exec_memory` tries `MAP_JIT`, read-write-execute, and written pages made executable
+  (`mprotect`), each read back as the kernel holds the pages (`mach_vm_region`), since a mapping
+  asked for with execute can be given without it. `alloc` holds what it allocated for a second
+  before it frees it, so that a reading sees it.
+
+**Tests** (`ariadne_sandbox_confine_test`, on the macOS CI legs: package-macos, which runs on
+pushes to master and `ci/full/**`). SH17e-1's run there now: the process is confined; the probes
+are refused confined, all but `exec_memory` (below), and allowed in the control;
+`MemoryPastItsCapStopsItOutOfMemory` gives *killed: out of memory (past its*; a process that keeps
+its warm-up (`--test-keep-token`, no profile) fails the check. And:
+
+- `WhatAShellThatIsGoneLeftRunningIsKilledAtTheNextStart`: a launcher's record names its child.
+  A record named for this test's pid with another start time (a shell that is gone, its pid given
+  again) names a running process; the next launcher's first start kills it, *it was killed
+  (signal 9, SIGKILL)*, and removes that record. The running launchers' records stay, and each
+  goes with its launcher.
+
+The other sandbox suites run confined on macOS as they are.
+
+**What CI's macOS legs showed** (there is no Mac here: this part is checked by clang against stub
+SDK headers, and by those legs). Their first run, 2026-12-20, refused the confined process its
+files, writes, sockets, processes and the pasteboard, but not two things:
+
+- `open_process` read the shell's task information: `(deny default)` does not cover
+  `process-info*` (WebKit's profiles say so too). The profile now denies it (above); that is not
+  yet seen on CI.
+- `exec_memory` mapped `MAP_JIT` memory to write and run. macOS's sandbox does not govern memory to
+  run for a process without the hardened runtime; Alex Gaynor found in 2018 that even an explicit
+  `(deny dynamic-code-generation)` leaves written pages made executable running, and Apple said
+  that was expected. 4.7's hardened runtime without the JIT entitlement refuses it, with the
+  signing left for later. Until then the test says what the probe got on macOS and does not check
+  it.
+
+**Left for later.**
+
+- Signing with the app, with the hardened runtime and no JIT entitlement (4.7), in the packaging.
+- kqueue's `EVFILT_PROC` for the exit (4.8): the launcher still reaps with `waitpid`.
+- A CPU cap: macOS has no per-process cap the shell can set.
+
+**SH17e-5, OpenBSD and FreeBSD.** Code only, as section 5's row says: no CI job runs on a BSD
+(the BSDs are built only by `publish-cvcpkg.yml`, on cvcpkg's builders, and not tested there).
+ari-sandbox's `confine.cpp`, with the comments in `sandbox_confine.h` and `sandbox_process.cpp`.
+
+- **What the process applies**, at its warm-up's end, when told `--confine`:
+  - OpenBSD: `unveil("/", "")` and `unveil(NULL, NULL)`, so no file is visible and the unveil is
+    locked, then `pledge("stdio", NULL)`. The unveil comes first, since a process pledged to
+    `stdio` may not call it. `stdio` leaves the descriptors it has, memory that is not
+    executable, threads, the clock and signals to itself. Any other call kills it (`SIGABRT`).
+  - FreeBSD: `cap_enter()`. Capability mode has no global namespace: no path, no address to
+    connect to, no other process by its pid. The descriptors it has keep working.
+  - A call that fails stops the process before its `Hello`, *ari-sandbox: it could not be
+    confined: ...* on its log, as on Linux.
+- **Compiled, not asked for** (the coordinator's ruling, 2026-12-19; Joe can overturn it). The
+  launcher does not pass `--confine` on OpenBSD or FreeBSD until a BSD CI job runs them. No build
+  has run either, and each kills or cripples the process at its first call outside what it
+  allows, which can come mid-run, not only before `Hello`. The badge says *not isolated* either
+  way, so asking for them would promise the user nothing and could break own-process documents
+  there at the next release. `platform_confines()` stays false: the process runs unconfined, and
+  `confined()` and `sandbox_processes_confined()` stay false. Nothing changes on any platform.
+- **The test**, for the BSD job when there is one:
+  `OnOpenBsdAndFreeBsdItConfinesItselfUnchecked` asks for the confinement itself (`--confine`
+  in `SandboxOptions::extra_args`) and checks the process runs and is not `confined()`. Reading
+  the user's file is refused on FreeBSD (`ECAPMODE`), and the process still answers; on OpenBSD
+  the pledge kills it, *it crashed (signal 6, SIGABRT)*. A process the launcher starts as it
+  would, `confine` on, is not asked there and reads the file.
+
+**Not yet seen.** No BSD here and none in CI: this part is checked syntax-only, by clang against
+stub headers (`cap_enter`; `pledge` and `unveil`). Its first compile on a BSD is the next
+release's `publish-cvcpkg.yml`.
+
+**Left for later**, each with a BSD CI job:
+
+- The job itself, which runs SH17e's probes; then the launcher asks for the confinement there,
+  and the shell's check at `Hello` makes `confined()` true. From outside: FreeBSD's `kinfo_proc`
+  says capability mode (`KI_CRF_CAPABILITY_MODE`); OpenBSD's says the process has pledged
+  (`PS_PLEDGE`, `ps`'s `p`).
+- What capability mode does not refuse: a fork (its exec, which needs a path, is refused) and
+  executable memory. The probes will show both.
+- A memory limit: none is set on the BSDs, where the launcher sets no `RLIMIT_DATA` (Linux's
+  `prlimit`).
+- 4.2's record of the children (`ChildRecord`, macOS's) on the BSDs: there too a child dies with
+  the shell only by its pipe's end of file. A child's start time is in `kinfo_proc`.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

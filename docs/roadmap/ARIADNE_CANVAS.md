@@ -765,6 +765,37 @@ recording backend as `ariadne_heatmap_test.cpp` uses:
    past the caps is drawn up to them and the application keeps running; a list animated by one
    group `translate` a frame stays inside the gate's 2000 a frame.
 
+*As built (CV2, 2026-12-20).* The widget's options are `CanvasOptions` on the `Widget`; the
+backend gets a `CanvasSpec` and returns a `CanvasEvent`, whose default (`Backend::canvas`) is the
+text form, and `Backend::measure_text`, `canvas_text_size` and `text_rgb` give the builder the
+backend's text. `canvas_emit.cpp` keeps a `CanvasCache` an instance (its `id:`, else the walk's
+place), swept after 300 frames as the heatmap's: the names are read again on a write under
+`<bind>.shapes`, a shape only when a leaf of its own was written (or it follows a link: every
+frame), and the geometry is built again only when the list moved, the scale went past 2 either
+way, or the text style changed; a frame with none of these hands the backend the last geometry.
+The handlers' `event` carries what 3.7 lists, `parents` as a list, through `enqueue_fields` plus
+values, which an out-of-process handler gets across the pipe as it gets a table's row. A canvas
+takes its own `on_drag*:` (the generic ones are not also fired) and its tooltip; it takes
+`background:` (behind the shapes) and `context_menu:`, whose event is `on: canvas` with `shape`,
+`cx` and `cy` where it opened. `pick:` writes `.x`, `.y`, `.index` and `.href`, then the name;
+`pointer:` writes `.x`, `.y` and `.index`, then the name. A click on a text-form line picks its
+shape (at the box's middle in its units) and is not a hover. The schema's `view:` list is four
+numbers (its validator has no `prefixItems`); the loader checks that w and h are above 0.
+
+13.6 is in the Runtime. Before a drain's ticks, `ariadne.frame.index`, `.time` and `.dt` are
+written in the scope of the document and of each mount with an `on_tick:`; the first ticking
+frame is index 1 with time and dt 0, a document with no tick gets no clock, and a scope whose
+subtree was deleted gets nothing (the clock does not make it again).
+`ariadne.input.keys` is a JSON list text (`["Left","Space"]`) a program reads with `json-parse`,
+written in the same scopes when it changes, from `post_input`'s key-downs (not a repeat, not a
+key the host's UI took) and key-ups, at most 64. `Runtime::post_focus_lost()` lets every key go;
+no host calls it yet (arigl's `SdlInput` reports no window focus, the terminals see none), so a
+key released in another window stays held there until it is pressed and released again.
+
+Tests: `ariadne_canvas_test.cpp` (the widget, the loader, the text form, two apps on two threads,
+a `repeat:`, a mounted fragment, the context menu, and the clock and keys) and
+`ariadne_sandbox_canvas_test.cpp` (8), which builds only with sandbox processes.
+
 **CV3, terminals.** FTXUI and tvision draw the core's picture (section 6), its texts as cells, and
 map presses from cells. `ari.html` gets it with FTXUI. Tests: FTXUI's `render_to_string` with ANSI
 colours for a small canvas (a rectangle, a circle, a line and a text) against expected text, as
@@ -1067,6 +1098,71 @@ unchanged; its ImGui goldens are regenerated, before and after shown in the PR; 
 becomes the picture, its text form stays. CV8a supersedes CV7's first item.
 
 **CV9, rich text on every backend** (needs nothing; Q20). The four items of 13.3's first list.
+
+*As built, CV9a (2026-12-20): items 1 to 3; CV9b has item 4 and the ImGui golden.*
+
+- Item 1: tvision already drew runs. Its window bodies are the FTXUI backend's hosted cells, which
+  carry bold, italic, underline and the code background, and its links took Tab and Enter
+  (`AriadneFtxuiHosted.RichTextStylesItsCellsAndItsLinksTakeTheKeys`). What it lacked was
+  clusters: a cell now holds one, and tvision draws it within the cells the layout gave it
+  (`TDrawBuffer::moveStr`'s width). Otherwise a cluster that tvision measures wider (emoji joined
+  by ZWJ: six cells by code point) or one longer than its 15-byte cell would shift the rest of the
+  row.
+- FTXUI printed some clusters wrong. `Screen::ToString`, what a terminal is sent, skips the
+  cell after a glyph only when FTXUI's own, older tables make it exactly 2 wide. So it printed a
+  space after a ZWJ family (8 wide to FTXUI) or a heart with its emoji selector (1), and a letter
+  with a stray ZWJ after it (2) hid the next character. The draw now spreads such a cluster's
+  code points over its cells, so that only its bytes are printed (`ftxui_cells`), and
+  `render_window` joins them again for tvision.
+- Item 2: `src/ari/tests/rich_text_conformance.ari`, with two goldens:
+  - FTXUI's `ari snapshot` of it after a click on a link, compared whole
+    (`ari_rich_text_conformance`, a new GOLDEN mode of `run_snapshot.cmake`);
+  - tvision's window cells with their styles, then its links by Tab and Enter
+    (`AriadneTvision.RichTextConformance`).
+
+  `ari snapshot` lays out with FTXUI whatever `--backend` says, and the tvision desktop needs a
+  terminal, so tvision's golden is its hosted cells, what its `ContentView` blits. A tmux run of
+  the document on Linux (`run_in_tmux_test.sh`) would check the last step, tvision's own drawing;
+  it is not in CV9a.
+- Item 3: `cvc::text` gains `next_grapheme`, `prev_grapheme`, `grapheme_width`, `joins_previous`
+  and `to_valid_utf8`.
+  - Its tables are generated from Unicode 17 (`tools/unicode/gen_text_tables.pl`, from Perl's own
+    UCD, into `src/cvc/core/text_tables.inc`) in place of the curated ones.
+  - The cluster splitter agreed with Perl's `\X` on 200,000 random strings drawn from every break
+    class.
+  - A cluster's terminal width is the sum of its characters', which is what a terminal that knows
+    no clusters moves past, except an emoji sequence, which is 2.
+  - In the layout, a cluster split between two runs belongs to the first, a lone `\r` breaks the
+    line, and the ellipsis' cut-back finds a piece's clusters once (it was quadratic in
+    zero-width ones).
+  - `fuzz_rich_text` checks that the pieces are the runs' text in order, cut only between
+    clusters.
+
+*As built, CV9b (2026-12-20): item 4 and the ImGui golden.*
+
+- The faces are the UI font's own family's files, found beside it by their usual names
+  (`ImGuiOverlay::uiFontFace`): Arial's on Windows, DejaVu's, Liberation's or Noto's on Linux. A
+  face is loaded with the UI font's fallbacks merged under it, so an emoji in a bold run is
+  Twemoji's still. A style with no face of its own takes the nearest (bold italic: the bold face,
+  slanted) and synthesizes the rest as before.
+- The bundle gains no faces. Bundling DejaVu Sans Mono's would add about 840 KB to the browser
+  builds' download, and the golden harness's pinned font stays Liberation Sans Regular alone.
+  Liberation's faces beside it would redraw every golden with bold text. So the conformance
+  document's ImGui golden shows the synthesized styles. `cvcgl_imgui_fonts` checks the face
+  lookup with copies of the bundled font under a family's names.
+- A character the face has no glyph for is a box as wide as ImGui's fallback glyph, which it
+  measured. `RichTextEvent::missing_glyph` names the first, and the core warns of one once a
+  document. A mark the font lacks is left out, where ImGui drew its fallback glyph. With the
+  pinned font alone, the golden's CJK, emoji and Devanagari are boxes.
+- ImGui draws glyph by glyph, with no shaping. The golden showed two results of that, both now
+  fixed. Liberation Sans has a visible glyph for ZWJ, which ImGui drew between a family's emoji.
+  And a decomposed é had its accent two pixels right of the e. `cvc::text` gains two generated
+  tables. `default_ignorable` (Default_Ignorable_Code_Point) lists what is never drawn, whatever
+  the font has. `compose` holds 961 canonical composition pairs, checked against Perl's NFC, so
+  the composition exclusions stay out. A letter and the marks after it that compose are drawn as
+  the composed character where the face has it.
+- `cvcgl_ari_golden` draws documents from elsewhere in the tree (`kSharedDocuments`), so the
+  conformance document has one source for every backend.
 
 **CV10, a game** (needs CV1b, CV4 and CV5). An original example,
 `examples/ariadne/documents/canvas_sparks.ari`: a ship steered by the keys collects sparks and

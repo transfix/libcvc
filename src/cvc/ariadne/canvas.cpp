@@ -616,7 +616,7 @@ void ShapeReader::style() {
     if (v.empty()) {
     } else if (lower_eq(v, "none")) {
       s_.fill_given = true;
-      s_.fill.kind = CanvasPaint::Kind::None;
+      s_.fill.kind = CanvasPaint::Kind::Off;
     } else if (v.size() > 16 && lower_eq(v.substr(0, 16), "linear-gradient(")) {
       std::string why;
       if (parse_canvas_gradient(v, s_.fill.gradient, &why)) {
@@ -638,7 +638,7 @@ void ShapeReader::style() {
     if (v.empty()) {
     } else if (lower_eq(v, "none")) {
       s_.stroke_given = true;
-      s_.stroke.kind = CanvasPaint::Kind::None;
+      s_.stroke.kind = CanvasPaint::Kind::Off;
     } else if (parse_canvas_color(v, s_.stroke.color)) {
       s_.stroke_given = true;
       s_.stroke.kind = CanvasPaint::Kind::Color;
@@ -716,13 +716,13 @@ void ShapeReader::style() {
     choice("hit", s_.hit,
            std::initializer_list<std::pair<P, CanvasHitMode>>{{"auto", CanvasHitMode::Auto},
                                                               {"box", CanvasHitMode::Box},
-                                                              {"none", CanvasHitMode::None},
+                                                              {"none", CanvasHitMode::Off},
                                                               {"whole", CanvasHitMode::Whole}});
   else
     choice("hit", s_.hit,
            std::initializer_list<std::pair<P, CanvasHitMode>>{{"auto", CanvasHitMode::Auto},
                                                               {"box", CanvasHitMode::Box},
-                                                              {"none", CanvasHitMode::None}});
+                                                              {"none", CanvasHitMode::Off}});
   if (const std::string *t = leaf("visible")) {
     const std::string_view v = trim(*t);
     if (v.empty() || v == "1" || lower_eq(v, "true") || lower_eq(v, "yes") || lower_eq(v, "on"))
@@ -1593,12 +1593,12 @@ void Builder::sort_and_walk() {
       geo.world = s.transform.then(pg.world);
       geo.opacity = s.opacity * pg.opacity;
       geo.shown = s.visible && pg.shown;
-      geo.hittable = geo.shown && s.hit != CanvasHitMode::None && pg.hittable;
+      geo.hittable = geo.shown && s.hit != CanvasHitMode::Off && pg.hittable;
     } else {
       geo.world = s.transform;
       geo.opacity = s.opacity;
       geo.shown = s.visible;
-      geo.hittable = geo.shown && s.hit != CanvasHitMode::None;
+      geo.hittable = geo.shown && s.hit != CanvasHitMode::Off;
     }
     g_.order.push_back(i);
     if (s.kind == CanvasKind::Group)
@@ -1767,7 +1767,7 @@ bool Builder::make(int i, Kept &k) {
   const bool closed = closed_kind(s, cs);
   const bool has_fill =
       s.kind != CanvasKind::Line &&
-      (s.fill_given ? s.fill.kind != CanvasPaint::Kind::None : closed && !s.stroke_given);
+      (s.fill_given ? s.fill.kind != CanvasPaint::Kind::Off : closed && !s.stroke_given);
   const bool has_stroke = s.stroke_given ? s.stroke.kind == CanvasPaint::Kind::Color : !closed;
   // The fill: triangulated in its own units (an affine map keeps triangles triangles).
   if (has_fill) {

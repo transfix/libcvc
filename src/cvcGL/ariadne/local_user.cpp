@@ -32,12 +32,22 @@ bool same_intent(const ari::avatar_intent &a, const ari::avatar_intent &b) {
 
 local_user::local_user(cvc::app &app, SceneRenderer &view, CameraController &cam,
                        ari::world_worker &worker, const ari::world_rules &rules, std::string pid,
-                       std::string name)
+                       std::string name, const cvc::physics::body_state *start, bool at_spawn)
     : _app(app), _worker(worker), _pid(std::move(pid)) {
   // The rules every holon in the room reads (server_pump's sync_rules), and where the user starts
   // (the document's world: spawns:, which the server alone uses).
   ari::conference::write_room_rules(app, kRoom, rules);
   worker.local_holon().set_avatar_spawns(rules.spawns);
+  if (start) { // placed before the join, so server_pump does not spawn them
+    ari::holon &h = worker.local_holon();
+    if (h.has_participant(_pid))
+      h.override_state(_pid, *start);
+    else
+      h.add_participant(_pid, /*local=*/false, *start);
+  } else if (at_spawn && worker.local_holon().has_participant(_pid)) {
+    ari::holon &h = worker.local_holon();
+    h.override_state(_pid, h.spawn_for(_pid)); // not where a user made before left them
+  }
   ari::conference::room_join(app, kRoom, _pid, name.empty() ? _pid : name);
   _view = std::make_unique<room_view>(view, app, kRoom, _pid, view.scene().getStatePrefix());
   _walk.attach(app, cam, view);

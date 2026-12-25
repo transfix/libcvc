@@ -36,8 +36,8 @@ void warm_up_platform();
 struct Confinement {
   bool requested = false;  // POSIX: the shell said --confine
   bool namespaces = false; // Linux: and --ns, so it may mount in its own mount namespace
-  // Linux, once confined: how its files are confined, "namespaces" or "landlock"; "" when neither
-  // could be (the shell's check then refuses it).
+  // Once confined, how its files are confined: on Linux "namespaces" or "landlock", "" when neither
+  // could be (the shell's check then refuses it); on macOS "sandbox", its profile.
   std::string files;
 };
 
@@ -49,8 +49,13 @@ struct Confinement {
 // RLIMIT_CORE and RLIMIT_FSIZE 0; a seccomp filter on every thread, which lets it read and write
 // the descriptors it has, allocate memory it cannot execute, make threads, wait, read the clock and
 // signal itself, refuses files, sockets, processes and signals to others, and refuses with EPERM,
-// naming it on stderr, any system call it does not know. False, with `why`, when a part cannot be
-// applied.
+// naming it on stderr, any system call it does not know. macOS, when requested (SH17e-4): a
+// deny-default sandbox profile (sandbox_init), which leaves it its descriptors, its memory, its
+// threads, the clock, signals to itself and sysctl reads, and refuses files, the network,
+// processes, Mach services and IOKit; where that profile were refused, the named pure-computation
+// profile. OpenBSD, when requested (SH17e-5, untested): an empty unveil, locked, then
+// pledge("stdio"); FreeBSD: Capsicum's capability mode (cap_enter). False, with `why`, when a part
+// cannot be applied.
 bool confine_self(Confinement &c, std::string &why);
 
 #if defined(CVC_SH17_PROBES)
@@ -60,7 +65,10 @@ bool confine_self(Confinement &c, std::string &why);
 struct Probe {
   // file (read `path`), write (make a file in the directory `path`), socket (connect to `port` on
   // 127.0.0.1), process (start one), open_process (open `pid` to read its memory), clipboard (read
-  // it), exec_memory (map memory to run), alloc (allocate `mib` MiB, a MiB at a time, touched).
+  // it), exec_memory (map memory to run), alloc (allocate `mib` MiB, a MiB at a time, touched;
+  // on macOS held a second, for the shell's footprint watch). macOS: open_process also by
+  // proc_pidinfo, clipboard by the pasteboard's Mach service, exec_memory by MAP_JIT,
+  // read-write-execute and mprotect, each as the kernel holds the pages.
   // Linux: setrlimit, prlimit (set its core-file limit to what it is by each), and on x86-64
   // setrlimit_i386 and setrlimit_x32 (by another architecture's call, which ends it confined).
   // Linux x86-64 and aarch64: each call that reads a path's metadata, on `path` (stat, lstat,

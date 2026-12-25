@@ -113,10 +113,17 @@ void register_contour_intrinsics(se::environment_ptr env, se::intrinsics_context
 void install_contour_intrinsics(cvc::app &app) {
   register_contour_params(app);
   cvc::app *const a = &app;
+  // `any` (STATE_EXEC_THREADED.md 4.9), so an isolated document of this app keeps an `any` group:
+  // contours.info and the params.* verbs touch only their own context, the app's parameter
+  // registry (locked) and the tree through a pinned read (job_call::input_any). The body, which a
+  // spawned child runs on a worker, binds natives and re-registers the tables under the registry's
+  // locks; install made the registry, so that creates nothing and fires no app signal.
   cvc::ariadne::register_action_intrinsics(
-      app, "cvc.contours", [a](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+      app, "cvc.contours",
+      [a](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
         register_contour_intrinsics(std::move(env), ictx, *a);
-      });
+      },
+      se::provider_affinity::any);
 }
 
 } // namespace cvc
