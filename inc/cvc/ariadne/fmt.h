@@ -111,11 +111,12 @@ struct fmt_result {
 /// comments, key order, quoting and every other field stay as they are, byte for byte. A literal
 /// block keeps its header (chomping included) and indentation; a one-line text stays one line when
 /// it fits, quoted as it was (a plain one single-quoted when YAML would read it as something
-/// else), and otherwise becomes a literal block (`|`). With fmt_to::clew, dsl: clew goes after meta: (before the first key without one), or
-/// replaces dsl: sexp; with fmt_to::sexp, a `dsl: clew` line goes (or its value becomes sexp when
-/// it has a comment) and each !clew tag is dropped. The result is checked before it is returned:
-/// YAML must read it as the same document, every node, key, tag and text as before but the dsl:
-/// line, the dropped tags and the texts written again, each of which must read as intended.
+/// else), and otherwise becomes a literal block (`|`). With fmt_to::clew, dsl: clew goes after
+/// meta: (before the first key without one), or replaces dsl: sexp; with fmt_to::sexp, a
+/// `dsl: clew` line goes (or its value becomes sexp when it has a comment) and each !clew tag is
+/// dropped. The result is checked before it is returned: YAML must read it as the same document,
+/// every node, key, tag and text as before but the dsl: line, the dropped tags and the texts
+/// written again, each of which must read as intended.
 fmt_result format_document(const std::string &text, const fmt_options &opts = {},
                            const std::string &name = "<string>");
 
