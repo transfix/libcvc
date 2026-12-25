@@ -886,8 +886,13 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
       components and not others, and none that holds `:`. A `:` names a drive or a stream, and
       `j::$INDEX_ALLOCATION` opens the folder `j` itself, so where a junction `j` leads, while a
       check that joins it as a path reads `j:` as a drive;
+    - on Windows, no component that names a device (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`,
+      `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, with any extension): the program would open `COM3` as
+      the serial port, not as a file in the folder;
     - each component that is there is resolved, links and junctions followed, and must stay
-      under the folder; a link to something not there is refused, since the program would
+      under the folder. On Windows the lookups go through `\\?\`, since a path joined to where a
+      link led can pass MAX_PATH, which Windows would read as not there, while the program
+      opens its own shorter text through the same links; a link to something not there is refused, since the program would
       create it wherever it leads.
 
     The check holds when the call is made. A link made under the folder afterwards, by another
@@ -905,13 +910,19 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
     program may read a `{path}` as the name of something else that is there, a link out of the
     folder among them (`ｌｎ/id` as `ln/id`, where `ln` is a junction). A line for a program with
     a C `main()` should not take a `{path}` where links out may be.
-  - **A host's own flags are read wide too.** A host's `main()` gets its arguments in the ANSI
-    code page, so a `--proc-allow` or `--proc-env` value is found again in the wide command line,
-    and the host refuses to start where it can't be: two arguments that read the same in the code
-    page, or one that isn't there as the C runtime read it. A host whose own arguments hold a
-    `--proc-*` flag refuses to start when its C runtime split its command line differently from
-    the wide one (U+3000 reads as a space, U+FF02 as `"`), since that could make a flag of text a
-    caller passed inside another argument.
+  - **A host's own `--proc-*` flags are checked against its wide command line.** A host's `main()`
+    gets its arguments in the ANSI code page, split by the C runtime's rules (a partly quoted
+    program path, `""` inside quotes). The host splits its wide command line by the same rules,
+    so each argument has its wide form at the same place:
+    - a `--proc-allow` or `--proc-env` value is read from its wide argument. Where two arguments
+      read the same in the code page and differ wide, the host refuses to start, since which one
+      it was can't be told;
+    - a host whose own arguments hold a `--proc-*` flag refuses to start when its C runtime read
+      them differently from the wide ones: U+3000 or U+FF02 splitting an argument (a space, a
+      `"`), or U+FF0D making an argument read as a `--proc-*` flag (`－－proc-allow-any`), which
+      could make a flag of text a caller passed as something else.
+
+    The flag names are still read from the narrow argv, as are the hosts' other arguments.
   - **A call is allowed when one line matches it:** the same number of arguments, each matching
     its word.
     - The matcher walks each argument once, in linear time. It is not `std::regex`, whose
@@ -1476,13 +1487,15 @@ A Haiku process is a team. Its pid is its team id, and also its main thread's id
   libcvc's tests on a BSD or Haiku host, and nothing builds the Haiku rows yet.
 - Linux's `/proc/self/fd` walk runs in CI only because a test asks for it
   (`RunRequest::close_by_listing`, in `ItInheritsNoDescriptorButItsThree`, which needs no raised
-  descriptor limit; the child exits rather than fall back to its loop if the walk fails). No CI
+  descriptor limit and holds an inheritable fd at 64, above the child's report pipe at 3; the child
+  exits rather than fall back to its loop if the walk fails). No CI
   job has a kernel before 5.9 or a seccomp filter that refuses `close_range`, and GitHub's runners
   can't raise the limit past 65536, so the case of an fd above it skips there.
 - The best-fit mapping (5.10) was checked on Windows with code page 1252, by a test that reads
   `proc_echo`'s arguments as a C `main()` gets them, and by `ari_proc_run`, whose `--proc-env`
-  values read `caf\xe9 ??` and `Leczyca` in a narrow argv. Other code pages, the DBCS ones above
-  all, were not run.
+  values read `caf\xe9 ??` and `Leczyca` in a narrow argv. The `cvc_exec_proc_*` ctests check a
+  host's own command line on Windows: a batch file's quoting, a flag only in the code page, and a
+  value two arguments read alike. Other code pages, the DBCS ones above all, were not run.
 
 ## 7. Security
 
