@@ -62,7 +62,7 @@ functions: |
   ; JOB.params.* seeded from the table the first time.
   (defun material-classes-seed (job)
     (set v (state-get (str-concat job ".params.max_classes")))
-    (if (or (is-null v) (= v "")) (material-classes-defaults job) #f))
+    (if (or (is-null v) (= v "")) (material-classes-defaults job) nil))
   ; Start a run on data.DATA.volume with JOB.params: its keys under JOB, its pid returned.
   (defun material-classes-run (job data)
     (material-classes-seed job)
@@ -93,7 +93,7 @@ functions: |
           (begin
             (data-put result "labels" (get-attr r "labels"))
             (set roles (get-attr r "role_labels"))
-            (if (not (is-null roles)) (data-put result "roles" roles) #f)
+            (if (not (is-null roles)) (data-put result "roles" roles) nil)
             (set classes (get-attr r "classes"))
             (set total 0)
             (for c classes (set total (+ total (get-attr c "voxels"))))
@@ -107,8 +107,8 @@ functions: |
             (state-set (str-concat job ".info.seeds") (str (get-attr r "seeds")))
             (state-set (str-concat job ".info.init") (str-concat (get-attr r "init")))
             (state-set (str-concat job ".info.list") lines))
-          #f))
-      #f))
+          nil))
+      nil))
 
 units:
   material_classes:

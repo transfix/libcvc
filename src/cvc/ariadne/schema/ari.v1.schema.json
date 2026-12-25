@@ -75,7 +75,7 @@
             {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"}},
             {"type": "null"}
           ],
-          "description": "The state keys whose leaves are kept across runs, with the applications' records (docs/roadmap/ARIADNE_SHELL.md 4.13): the outermost document's only."
+          "description": "The state keys whose leaves are kept across runs, with the applications' records (docs/roadmap/ARIADNE_SHELL.md 4.13): the outermost document's in its own file, a mounts: entry's in its application's record (transfix/libcvc#2030); a load: module's is ignored."
         },
         "windows_menu": {
           "anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
@@ -357,7 +357,18 @@
         },
         "relay": {
           "type": ["object", "string"],
-          "description": "For a host that joins a relay: the relay's URL alone, or a map with url:."
+          "description": "For a host that joins a relay: the relay's URL alone, or a map with url: (or none, for the host's --relay). With optional: true the document runs without its relay too: relay.status is none, or unreachable: ... while the host dials it again.",
+          "properties": {
+            "url": {"$ref": "#/$defs/string", "description": "grpc://, grpcs:// or ws://: the relay to join; the host's --relay is used over it."},
+            "room": {"$ref": "#/$defs/scalar", "description": "The relay's --room (default standup)."},
+            "token": {"$ref": "#/$defs/string", "description": "env:NAME, file:PATH, credential:NAME or oidc:NAME; never the token itself."},
+            "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
+            "ca": {"$ref": "#/$defs/string", "description": "grpcs://: the CA file the relay's certificate chains to."},
+            "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
+            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
         },
         "world": {"$ref": "#/$defs/world_block"}
       },

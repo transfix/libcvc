@@ -31,7 +31,7 @@ on_tick: |
   (tide "tick")
   (if (= (state-get "burst_on") "1")
     (for i (range 0 20) (weather (state-incr "burst_i")))
-    #f)
+    nil)
 
 tests:
   with_no_reply_set_a_stub_raises: |

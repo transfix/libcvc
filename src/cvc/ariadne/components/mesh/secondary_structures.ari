@@ -75,7 +75,7 @@ functions: |
   ; JOB.params.* seeded from the table the first time.
   (defun secondary-structures-seed (job)
     (set v (state-get (str-concat job ".params.cocone_phi")))
-    (if (or (is-null v) (= v "")) (secondary-structures-defaults job) #f))
+    (if (or (is-null v) (= v "")) (secondary-structures-defaults job) nil))
   ; JOB.params.* as the ops' dict.
   (defun secondary-structures-params (job)
     (secondary-structures-seed job)
@@ -93,7 +93,7 @@ functions: |
     (if r
       (secondary-structures.select-start (get-attr r "skeleton") (secondary-structures-params job)
                                          (str-concat job ".select"))
-      #f))
+      nil))
   ; A number to two decimals, as text.
   (defun secondary-structures-num (v)
     (str (/ (math.round (* 100 v)) 100.0)))
@@ -141,7 +141,7 @@ functions: |
     (if (secondary-structures-take job job result)
       (state-set (str-concat job ".ready")
                  (if (is-null (state-data-get (str-concat job ".result"))) "0" "1"))
-      #f)
+      nil)
     (secondary-structures-take job (str-concat job ".select") result))
 
 units:

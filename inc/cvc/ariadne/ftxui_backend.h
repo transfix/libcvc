@@ -133,6 +133,7 @@ public:
   void reset_layout() override; // a new document: windows placed afresh, as when first drawn
   WindowGeom window_geometry() const override;
   void focus_next_window() override; // the next window to the top (hosted: HostedWindow::raise)
+  void raise_next_window() override; // to the top, the focus left where it is (not hosted)
   // ARIADNE_SHELL.md 4.6 where the keyboard and the pointer are, for a mounted application holding
   // delegate.keys or delegate.pointer, as ImGui reports them: the window the focus is in (the one
   // holding the focused widget, else the one last clicked or raised), the window under the

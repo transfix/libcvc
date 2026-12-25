@@ -576,6 +576,13 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
       set_tests_properties(ari_run_file_pick_upload_${_backend} PROPERTIES SKIP_RETURN_CODE 77
         TIMEOUT 60)
     endforeach()
+    # transfix/libcvc#2030 a mounted application's own saved: keys last across runs: the issue's
+    # child.ari alone and mounted under outer.ari, each `ari run --settings-dir DIR` twice, its
+    # count kept in its own file alone, and in outer's record for it mounted
+    # (tests/saved_mounted_test.sh). One backend: what is kept does not depend on it.
+    add_test(NAME ari_run_saved_mounted
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/saved_mounted_test.sh" $<TARGET_FILE:ari>)
+    set_tests_properties(ari_run_saved_mounted PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 endif()
 

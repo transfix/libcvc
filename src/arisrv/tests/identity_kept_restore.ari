@@ -13,5 +13,5 @@ tests:
           (begin
             (set found #t)
             (assert (not (get-attr c "active")) c))
-          #f))
+          nil))
     (assert found all)

@@ -59,7 +59,7 @@ functions: |
   ; JOB.params.* seeded from the table the first time.
   (defun tight-cocone-seed (job)
     (set v (state-get (str-concat job ".params.cocone_phi")))
-    (if (or (is-null v) (= v "")) (tight-cocone-defaults job) #f))
+    (if (or (is-null v) (= v "")) (tight-cocone-defaults job) nil))
   ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
   (defun tight-cocone-run (job source item)
     (tight-cocone-seed job)
@@ -88,8 +88,8 @@ functions: |
             (for line (get-attr r "warnings")
               (set w (if (= w "") line (str-concat w "; " line))))
             (state-set (str-concat job ".info.warnings") w))
-          #f))
-      #f))
+          nil))
+      nil))
 
 units:
   tight_cocone:
