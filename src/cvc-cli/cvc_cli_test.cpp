@@ -1256,7 +1256,7 @@ TEST_F(CvcCliTest, ExecPrintWritesTheScriptAndRunsNothing) {
                                          "defun total (rows)\n"
                                          "  sum <- 0\n"
                                          "  for r rows\n"
-                                         "    sum <- + sum (get-attr r \"n\")\n"
+                                         "    sum <- sum + (get-attr r \"n\")\n"
                                          "  sum\n"
                                          "print \"ran\"\n"))
       << clew.output;

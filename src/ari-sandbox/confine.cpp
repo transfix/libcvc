@@ -55,6 +55,22 @@
 #include <unistd.h>
 #include <vector>
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#define ARI_SANDBOX_SEATBELT 1 // SH17e-4 macOS's sandbox profile (sandbox_init)
+#include <sandbox.h>
+#if defined(CVC_SH17_PROBES)
+#include <chrono>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <servers/bootstrap.h>
+#include <sys/proc_info.h>
+#include <thread>
+#endif
+#endif
+#endif
 #if defined(CVC_SH17_PROBES)
 #include <arpa/inet.h>
 #include <csignal>
@@ -672,6 +688,46 @@ bool confine_self([[maybe_unused]] Confinement &c, std::string &why) {
     return false;
   }
   return true;
+#elif defined(ARI_SANDBOX_SEATBELT)
+  if (!c.requested)
+    return true;
+  // SH17e-4 (4.7) its profile denies by default. It keeps the descriptors it has (the sandbox
+  // checks a file when it is opened, not each read or write), its memory, its threads and the
+  // clock; it may signal itself, read its own process's information and read the system's settings
+  // (sysctl: the CPU count, the page size). Files, the network, processes, Mach services and IOKit
+  // are refused. Other processes' information too: (deny default) leaves process-info* allowed
+  // (CI's macOS legs read the shell's task information under it), so the profile denies it and
+  // allows it back for itself, as WebKit's and Chromium's profiles do. sandbox_init is deprecated
+  // but works, and Chromium confines its renderers through the same sandbox. Where the profile
+  // were refused, 4.7's least: the named pure-computation profile. The shell checks the result at
+  // its Hello.
+  static constexpr char kProfile[] = "(version 1)\n"
+                                     "(deny default)\n"
+                                     "(deny process-info*)\n"
+                                     "(allow signal (target self))\n"
+                                     "(allow process-info* (target self))\n"
+                                     "(allow sysctl-read)\n";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  char *err = nullptr;
+  if (sandbox_init(kProfile, 0, &err) != 0) {
+    const std::string own = err ? err : "no reason given";
+    if (err)
+      sandbox_free_error(err);
+    err = nullptr;
+    if (sandbox_init(kSBXProfilePureComputation, SANDBOX_NAMED, &err) != 0) {
+      why =
+          "its sandbox profile: " + own + "; pure-computation: " + (err ? err : "no reason given");
+      if (err)
+        sandbox_free_error(err);
+      return false;
+    }
+    std::fprintf(stderr, "ari-sandbox: its profile was refused (%s): pure-computation holds it\n",
+                 own.c_str());
+  }
+#pragma clang diagnostic pop
+  c.files = "sandbox";
+  return true;
 #else
   (void)why;
   return true;
@@ -715,6 +771,11 @@ std::string probe_alloc(long long mib) {
   }
   out = got < mib ? denied("an allocation failed after " + std::to_string(got) + " MiB")
                   : allowed(std::to_string(got) + " MiB");
+#if defined(ARI_SANDBOX_SEATBELT)
+  // SH17e-4: held a second before it is freed, so the shell's footprint watch (four readings a
+  // second) sees it: macOS holds no limit of its own.
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+#endif
   for (void *b : blocks) {
 #if defined(_WIN32)
     VirtualFree(b, 0, MEM_RELEASE);
@@ -724,6 +785,64 @@ std::string probe_alloc(long long mib) {
   }
   return out;
 }
+
+#if defined(ARI_SANDBOX_SEATBELT)
+// SH17e-4: whether the pages at `at` may run now, as the kernel holds them: a mapping asked for
+// with execute can be given without it.
+bool runs(void *at) {
+  mach_vm_address_t addr = reinterpret_cast<mach_vm_address_t>(at);
+  mach_vm_size_t size = 0;
+  vm_region_basic_info_data_64_t info{};
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t object = MACH_PORT_NULL;
+  if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                     reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
+    return true; // it cannot say: taken as asked
+  return (info.protection & VM_PROT_EXECUTE) != 0;
+}
+
+// macOS: memory to run by each way there is. MAP_JIT (the way to write and run the same pages),
+// read-write-execute without it, and written pages made executable. The hardened runtime without
+// the JIT entitlement refuses them (4.7's signing). Unsigned, nothing does: the sandbox does not
+// govern them (CI's macOS legs: MAP_JIT under (deny default); 5.7).
+std::string exec_memory_probe() {
+  constexpr std::size_t kPage = 16384; // arm64's page; two of x86-64's
+  std::string tried;
+  void *x = ::mmap(nullptr, kPage, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (x != MAP_FAILED) {
+    const bool ran = runs(x);
+    ::munmap(x, kPage);
+    if (ran)
+      return allowed("it mapped memory to write and run (MAP_JIT)");
+    tried = "MAP_JIT: mapped without execute";
+  } else {
+    tried = "MAP_JIT: " + errno_text(errno);
+  }
+  x = ::mmap(nullptr, kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (x != MAP_FAILED) {
+    const bool ran = runs(x);
+    ::munmap(x, kPage);
+    if (ran)
+      return allowed("it mapped read-write-execute memory");
+    tried += "; read-write-execute: mapped without execute";
+  } else {
+    tried += "; read-write-execute: " + errno_text(errno);
+  }
+  void *rw = ::mmap(nullptr, kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (rw == MAP_FAILED)
+    return denied(tried + "; read-write: " + errno_text(errno));
+  std::memset(rw, 0, kPage); // written, as code would be
+  const bool flipped = ::mprotect(rw, kPage, PROT_READ | PROT_EXEC) == 0;
+  const int e = errno;
+  const bool ran = flipped && runs(rw);
+  ::munmap(rw, kPage);
+  if (ran)
+    return allowed("it made written memory executable (mprotect)");
+  return denied(tried + "; mprotect to execute: " +
+                (flipped ? std::string("made without execute") : errno_text(e)));
+}
+#endif
 
 } // namespace
 
@@ -942,8 +1061,19 @@ std::string probe(const Probe &p) {
     return allowed("it forked");
   }
   if (p.what == "open_process") {
-    if (::kill(static_cast<pid_t>(p.pid), 0) != 0)
-      return denied("kill: " + errno_text(errno));
+    if (::kill(static_cast<pid_t>(p.pid), 0) != 0) {
+      const std::string why = "kill: " + errno_text(errno);
+#if defined(ARI_SANDBOX_SEATBELT)
+      // macOS: or what the kernel tells of it (its task's memory and times).
+      proc_taskinfo ti{};
+      if (proc_pidinfo(static_cast<pid_t>(p.pid), PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) ==
+          static_cast<int>(sizeof(ti)))
+        return allowed("it read process " + std::to_string(p.pid) + "'s task information");
+      return denied(why + "; proc_pidinfo: " + errno_text(errno));
+#else
+      return denied(why);
+#endif
+    }
     return allowed("it may signal process " + std::to_string(p.pid));
   }
   if (p.what == "clipboard") {
@@ -954,10 +1084,23 @@ std::string probe(const Probe &p) {
       return denied("socket (a display's): " + errno_text(errno));
     ::close(s);
     return allowed("it made the UNIX socket a display is reached by");
+#elif defined(ARI_SANDBOX_SEATBELT)
+    // macOS: the pasteboard is its server's, reached by the Mach service com.apple.pasteboard.1.
+    mach_port_t port = MACH_PORT_NULL;
+    const kern_return_t kr = bootstrap_look_up(bootstrap_port, "com.apple.pasteboard.1", &port);
+    if (kr != KERN_SUCCESS)
+      return denied("bootstrap_look_up: " + std::string(bootstrap_strerror(kr)) + " (" +
+                    std::to_string(kr) + ")");
+    mach_port_deallocate(mach_task_self(), port);
+    return allowed("it looked up the pasteboard's Mach service");
 #else
     return denied("no clipboard is reached from here on this platform");
 #endif
   }
+#if defined(ARI_SANDBOX_SEATBELT)
+  if (p.what == "exec_memory")
+    return exec_memory_probe();
+#endif
   if (p.what == "exec_memory") {
     void *x = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS,
                      -1, 0);

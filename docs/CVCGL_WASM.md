@@ -613,13 +613,27 @@ page lets a document do, and a link sets only the env variables the config names
 untrusted files from it (user uploads, say) should pin the document with
 `"src_param": false`.
 
+**Loading.** The loading screen stays up until the document's first frame is drawn, and says
+what the load is doing: reading the document, building its scene node by node, each phase of a
+generated world (`Generating the world: city (45%)`). A load can take many seconds on a
+browser's one thread, which a blank canvas would hide. The runtime reports each step with
+`cvc::ariadne::report_loading(app, text)` (cvc/ariadne/web_loading.h), which calls
+`Module.ariadneLoading(text)`; `AppRuntime::load`, the scene's realize and the generated world
+already do, and so can a host or a node type with a slow step of its own. So that the page draws
+the text mid-load, a host that can yield there (JSPI or Asyncify) sets
+`cvc::ariadne::set_loading_yield(app, fn)`: arigl's waits for the page's next frame, at most
+every quarter of a second, a few per cent of the load. The gallery's demo pages, arigl-web,
+cyprty and ari's page all show it. The Demos menu's switch brings the screen back over the last
+frame until the next document draws.
+
 **Errors.** A failed load replaces the loading screen with an error page: one line on what
 went wrong, then everything arigl printed (`arigl: could not fetch .../main.ari: HTTP 404`,
 `... not this page's origin ...`, a YAML error, an unknown host flag). A document that quits
 shows that it has ended. A warning while the document runs (a program that failed, an
 `on_tick:` that stopped) shows in the canvas's corner for 8 s (ARIADNE.md §2.4). The page reads
-`Module.ariadneRunning()`, `Module.ariadneWarning(text)` and `Module.ariadneExit(status)`, which
-arigl calls, and keeps its state in `window.ariadneWeb` (`state` is `loading`, `running`, `ended`
+`Module.ariadneLoading(text)`, `Module.ariadneRunning()`, `Module.ariadneWarning(text)` and
+`Module.ariadneExit(status)`, which arigl calls, and keeps its state in `window.ariadneWeb`
+(`state` is `loading`, `running`, `ended`
 or `failed`, or `unsupported` from the browser gate, with its text in `needs`; `log` holds arigl's
 output, and `warnings` the warnings) for tests and the console. A test that drives the menus
 through the page's own input calls `ariadneWeb.watchUi(keys)`: from the next frame on,
