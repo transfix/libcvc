@@ -33,8 +33,8 @@ The questions, then:
    redirection, capture, tee.
 3. How descriptors in general (files, sockets) fit in later.
 4. The constraints: the async stackless scheduler and MC migration, WASM guests under
-   `poll(budget)`, back-pressure, EOF, Windows against POSIX, and security, including what a
-   relay's clients may reach.
+   `poll(budget)`, back-pressure, EOF, Windows against POSIX (six systems: Linux, macOS, FreeBSD,
+   OpenBSD, NetBSD and Haiku), and security, including what a relay's clients may reach.
 
 ## 1. The answer in one screen
 
@@ -318,7 +318,7 @@ They edit `state_value_codec.*`, `async_scheduler.cpp` and `exec_coordinator.*`.
 
 - A socketpair, a log pipe and `/dev/null`, all close-on-exec.
 - `fork` and `execve`, then `dup2`: /dev/null to 0, the log to 1 and 2, the socket to 3.
-- `close_range(4, ...)`, a fresh session, `PR_SET_PDEATHSIG`.
+- `close_range(4, ...)` on Linux (a loop elsewhere), a fresh session, `PR_SET_PDEATHSIG` on Linux.
 
 **The log pipe:**
 
@@ -438,7 +438,8 @@ a gap, not a bug.
 ## 3. Requirements
 
 - **R1. Pipe through a document.** `producer | ari run --headless filter.ari | consumer`, and
-  `cvc exec script.lisp < in > out`, work on Linux, macOS and Windows.
+  `cvc exec script.lisp < in > out`, work on Windows and the six POSIX systems of 6.5 (tested
+  on Linux, macOS and Windows).
   - Bytes pass through unchanged.
   - The end of input reaches the program as an end, not a hang.
 - **R2. Hand stdio to sub-apps and processes.** Each of these works with the same few verbs:
@@ -1115,13 +1116,13 @@ a `room-call`'s arguments. So under arisrv:
 |---|---|---|
 | The program | the absolute path fixed at startup, passed to `execve`; never a shell | the absolute path as `lpApplicationName`, so nothing searches the host's folder, the current folder or `PATH`. `.bat` and `.cmd` are refused, since `cmd.exe` parses their arguments again (CVE-2024-24576's class) |
 | Arguments | an `argv` array, as given | one command line, quoted the way `CommandLineToArgvW` reverses, built by one helper and fuzzed against it. `spawn_detached`'s quoting, which assumes no quotes, moves onto it |
-| Descriptors | `pipe2(O_CLOEXEC)`, then after `fork` `dup2` onto 0-2 and `close_range(3, ~0)` (or a loop), as SH17a does | three pipes, inherited only through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, with `STARTF_USESTDHANDLES`, as SH17a does |
+| Descriptors | `pipe2(O_CLOEXEC)` where there is one (else `pipe`, then `FD_CLOEXEC`), then after `fork` `dup2` onto 0-2, the report pipe to 3, and everything from 4 closed: `close_range` on Linux, `closefrom` on the BSDs, a loop on macOS and Haiku (6.5.1), as SH17a does | three pipes, inherited only through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, with `STARTF_USESTDHANDLES`, as SH17a does |
 | Signals | the child's mask cleared, and SIGPIPE back to its default: the hosts ignore it, and an ignored signal stays ignored across `exec` | no console of its own: `CREATE_NO_WINDOW`, `CREATE_NEW_PROCESS_GROUP` |
 | Its group | `setsid()`: a terminal's Ctrl-C reaches only the host, and `kill(-pid)` stops the program's own children too | a job object per program, `KILL_ON_JOB_CLOSE`: it stops the program's children too |
-| If the host dies | Linux: `PR_SET_PDEATHSIG`, as SH17a. macOS has no equivalent: a crashed host leaves its programs running (section 10) | the job closes with the host |
+| If the host dies | Linux: `PR_SET_PDEATHSIG`, as SH17a; FreeBSD 11.2: `procctl(PROC_PDEATHSIG_CTL)`. macOS, OpenBSD, NetBSD and Haiku have no equivalent: a crashed host leaves its programs running (section 10) | the job closes with the host |
 | Environment | a clean one (IO-P5, S13) | a clean `CREATE_UNICODE_ENVIRONMENT` block |
 | Working folder | the host's working folder, or one under it that the call names (IO-P5) | the same |
-| Reaping | a thread per program blocks in `waitpid` on its own pid. No SIGCHLD handler: that is process-wide state (libcvc's singleton rule), and it would race the hosts' own | the thread waits on the process handle |
+| Reaping | the thread that runs the program polls `waitid(WNOHANG \| WNOWAIT)` on its own pid every 20 ms, so its group is stopped before its pid is freed, then reaps it with `waitpid`. No SIGCHLD handler: that is process-wide state (libcvc's singleton rule), and it would race the hosts' own. A host that ignores SIGCHLD has its programs reaped by the kernel: the exit status is lost, and the call raises rather than read it as 0 | the thread waits on the process handle |
 
 - **Threads, not the loop**, as at the edge (5.4).
   - Each program has a reader for stdout and stderr, a writer for stdin, and a waiter.
@@ -1198,7 +1199,7 @@ a `room-call`'s arguments. So under arisrv:
   - a line the host no longer allows dropped, with its warning.
 - **Listings:** the verbs in ARIADNE_SPEC's verb table and in `ari-coverage.txt`'s counts, as for
   every verb.
-- **CI:** Linux, macOS and Windows, since the spawn code differs on each.
+- **CI:** Linux and Windows on every PR, macOS on master or with the `macos` label, since the spawn code differs on each. The BSDs build at a release tag only, and Haiku not yet (6.5.2).
 
 **Size.** IO-9a is 11-15 engineer-days, IO-9b 5-7, and IO-9c 5-7 (section 9).
 
@@ -1260,23 +1261,170 @@ a `room-call`'s arguments. So under arisrv:
 
 ### 6.5 Windows and POSIX
 
+POSIX here means six systems: Linux, macOS, FreeBSD, OpenBSD, NetBSD and Haiku.
+
+- **What is published.** libcvc publishes the first five. The three BSDs are built by the cvcpkg.org fleet at a release tag (`publish-cvcpkg.yml` `fleet-bsd-haiku`).
+- **Haiku is declared, not built.** libcvc and ari have Haiku recipe rows, but nothing builds them yet (`publish-cvcpkg.yml:278-280`).
+- **One code path.** All six take `process.cpp`'s `#else // POSIX` path.
+- **Haiku counts as POSIX for this design.** It is not certified, and its headers claim POSIX.1-2008 without XSI. But every call below is in its libroot and behaves as POSIX says. Where Haiku or a BSD differs, 6.5.1 says how.
+- **No processes in the browser or WASI builds.**
+
 | | POSIX | Windows | What the edge does |
 |---|---|---|---|
-| Is it a terminal | `isatty` | `_isatty` is true for NUL too; use `GetFileType` plus `GetConsoleMode` | one helper, `host_info`'s, extended |
+| Is it a terminal | `isatty`, on all six | `_isatty` is true for NUL too; use `GetFileType` plus `GetConsoleMode` | one helper, `host_info`'s, extended |
 | Writing text to a terminal | bytes | `WriteConsoleW` (UTF-16), or `SetConsoleOutputCP(CP_UTF8)`; the CRT translates `\n` in text mode | the console path for a console; `_O_BINARY` on pipes and files so bytes pass unchanged (R1) |
 | Reading input | `read` on a thread | `ReadFile` on a thread for a pipe or file; `ReadConsoleW` for a console (Ctrl-Z is EOF) | a reader thread on both |
 | Waiting | `poll` would work, but `O_NONBLOCK` on an inherited tty leaks to the user's shell | anonymous pipes can't be waited on with sockets | threads (5.4) |
-| A reader that left | `SIGPIPE`, then `EPIPE` | `ERROR_NO_DATA` / `ERROR_BROKEN_PIPE` | ignore SIGPIPE in the hosts; close `stdout` `gone` |
-| Handing fds to a child | `O_CLOEXEC`, `dup2`, `close_range` | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | SH17a already does both; nothing new |
-| Running a program (5.10) | `fork`, `setsid`, `dup2`, `close_range`, then `execve` of an absolute path; `PR_SET_PDEATHSIG` on Linux | `CreateProcessW` with `lpApplicationName`, the handle list and a job per program; batch files refused | one helper in `cvc/core/process`, from SH17a's code |
+| A reader that left | `SIGPIPE`, then `EPIPE`. Which thread gets the signal differs by system (6.5.1) | `ERROR_NO_DATA` / `ERROR_BROKEN_PIPE` | the hosts ignore SIGPIPE; a process-wide `SIG_IGN` holds on all six. Close `stdout` `gone` |
+| Handing fds to a child | `O_CLOEXEC` and `dup2`, then the rest closed: `close_range` on Linux, `closefrom` on the BSDs, a loop on macOS and Haiku (6.5.1) | `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` | SH17a already does both, with a loop off Linux; nothing new |
+| Running a program (5.10) | `fork`, `setsid`, `dup2`, the rest closed, then `execve` of an absolute path. It dies with the host only on Linux (`PR_SET_PDEATHSIG`) and FreeBSD (`procctl(PROC_PDEATHSIG_CTL)`) | `CreateProcessW` with `lpApplicationName`, the handle list and a job per program; batch files refused | one helper in `cvc/core/process`, from SH17a's code |
 | Ctrl-C | SIGINT to the group | `CTRL_C_EVENT` to the console group | unchanged: `host_signals` and `on_signal:` |
-| Browser and WASI builds | — | — | xterm.js or the page console; under node, WASI fds |
+| Browser and WASI builds | — | — | xterm.js or the page console; under node, WASI fds. `proc-*` is refused, since `can_run()` is false |
+
+#### 6.5.1 The six POSIX systems
+
+These were read from each system's sources on 2026-12-24:
+
+- FreeBSD: `main` and the release tags from 9.1 to 15.2;
+- OpenBSD: `master` (8.0 is current);
+- NetBSD: `netbsd-10` and `netbsd-11` (11.1 is current);
+- Haiku: R1/beta5, R1/beta6 (released 2026-08-26) and `master`.
+
+None of it has run on a BSD or Haiku host (6.6).
+
+| | Linux | macOS | FreeBSD | OpenBSD | NetBSD | Haiku |
+|---|---|---|---|---|---|---|
+| CI today | every PR | master, or a PR with the `macos` label | the fleet at a tag, tests off | the same | the same | not built |
+| Close-on-exec pipes | `pipe2` | `pipe`, then `FD_CLOEXEC`: a window (below) | `pipe2` (10.0) | `pipe2` (5.7) | `pipe2` (6.0) | `pipe2` from R1/beta6; beta5 has the window |
+| The rest closed in the child | `close_range` | a loop to `min(_SC_OPEN_MAX, 65536)` | `closefrom` (8.0) | `closefrom`; `EBADF` means nothing was open | `closefrom`, which is `fcntl(F_CLOSEM)` | a loop to `_SC_OPEN_MAX`, the fd table's size (256 by default, at most 8192). That covers every fd |
+| Dies with the host | `PR_SET_PDEATHSIG`, tied to the forking thread, which waits for the program anyway | no | `procctl(PROC_PDEATHSIG_CTL)` (11.2), on the host process's exit | no | no | no: orphans move to the kernel team |
+| A program's own children | `kill(-pid)` | the same | the same | the same | the same | the same. Killing a team doesn't kill its child teams, so only the group reaches them |
+| SIGPIPE from a pipe write | goes to the writing thread | `F_SETNOSIGPIPE` | goes to the writing thread; no `F_SETNOSIGPIPE` | goes to the writing thread; no `F_SETNOSIGPIPE` | **goes to the whole process**; `F_SETNOSIGPIPE` | goes to the writing thread; no `F_SETNOSIGPIPE` |
+| Reaping: `waitid(WNOHANG \| WNOWAIT)` | yes | yes | since 9.2 | since 7.3 (by commit date) | in 10 and 11 | since R1/beta5. Leaves the info untouched when nothing is ready, so it is zeroed first |
+| The loader's path variable | `LD_LIBRARY_PATH`, not passed | `DYLD_*`, not passed | `LD_LIBRARY_PATH`, not passed | the same | the same | `LIBRARY_PATH`, set at boot (below) |
+| ptys, for IO-3's tests | `posix_openpt` | the same | the same | the same | the same | the same; `openpty` only in libbsd |
+| Limits a future flag could use | `RLIMIT_AS`; cgroups | `setrlimit` (`RLIMIT_AS` unverified) | `RLIMIT_AS` | `RLIMIT_DATA`; there is no `RLIMIT_AS` | `RLIMIT_AS`; `RLIMIT_DATA` covers only `sbrk` | none: only `RLIMIT_NOFILE` works, and its hard limit can't be lowered |
+| Oldest release that works | glibc 2.35 (the build floor) | 13.0 (the deployment target) | 10.0; 11.2 with `procctl` | 7.3 (the fleet builds 7.7) | 10 | R1/beta5 through the fallbacks; R1/beta6 recommended |
+
+**The calls every column shares:**
+- `fork` in a threaded process: the child has one thread, and may make only async-signal-safe calls until `execve`.
+- `execve` of an absolute path.
+- `F_DUPFD_CLOEXEC`, `dup2` and `setsid`.
+- `sigaction`, `pthread_sigmask` and `sigwait`.
+- `kill(-pid)`, `waitid` and `poll`.
+
+`kill(-pid)` still reaches the group after its leader has exited but before it is reaped. FreeBSD removes the leader from its group only when it is reaped. Haiku keeps a group as long as it has live members.
+
+**`poll`, read the same way everywhere.**
+- `POLLIN`, `POLLHUP` or `POLLERR` means read now. `POLLOUT`, `POLLERR` or `POLLHUP` means write now.
+- How each system reports an end:
+  - OpenBSD and Haiku may report the end of a pipe as `POLLHUP` alone.
+  - Haiku's write end reports `POLLERR` once the reader has gone, never `POLLHUP`.
+  - FreeBSD's write end reports `POLLOUT` and `POLLHUP` together.
+- `O_NONBLOCK` gives `EAGAIN`, which equals `EWOULDBLOCK` on all six.
+- `select` is never used: NetBSD's `FD_SETSIZE` is 256.
+- Nothing relies on `PIPE_BUF`, which is 512 on FreeBSD and 4096 on Linux and Haiku, because each pipe has one writer.
+
+**The pipe window.**
+- Where there is no `pipe2` (macOS, and Haiku R1/beta5), the code calls `pipe` and then sets `FD_CLOEXEC`. In between, a fork in another thread can keep a copy of a pipe end.
+- If that copy is the stdin write end, the program never sees its input end, and runs until its timeout.
+- The code picks `pipe2` with a configure check (`check_cxx_symbol_exists`), not a list of systems, so Haiku gets it from R1/beta6 on.
+- Never test `B_HAIKU_VERSION >= B_HAIKU_VERSION_1_BETA_6`. Beta5 doesn't define that constant, so the test is true there.
+
+**Closing the rest.**
+- The child moves the report pipe's end to fd 3, marks it close-on-exec, and closes everything from fd 4 up, as SH17a does:
+  - Linux: `close_range(4, ~0)`;
+  - the three BSDs: `closefrom(4)`, where a configure check finds it;
+  - everywhere else: the loop.
+- The loop's 65536 cap stays only on macOS. There an fd above the cap would be inherited, so this states that bound.
+- On FreeBSD the per-process fd limit grows with memory, and past about 2.3 GiB it is above 65536. So the loop meant about 65,000 `close` calls per start there.
+- Haiku keeps the loop, which covers every fd there. Its `closefrom` is only in libbsd, which needs `-lbsd` and `_DEFAULT_SOURCE`, and libcvc's `CMAKE_CXX_EXTENSIONS OFF` hides it. So the check is turned off on Haiku explicitly.
+
+**Dying with the host (S14).**
+- Linux and FreeBSD kill the program when the host dies. FreeBSD's signal fires when the host process exits, not one of its threads, and an exec of a set-uid program clears it.
+- macOS, OpenBSD, NetBSD and Haiku have no such call. A host that crashes leaves its programs running under init (on Haiku, the kernel team).
+- No SIGHUP arrives either: after `setsid`, the program's group has no parent in its session from the start, so the terminal's hangup rule never fires.
+- Section 10's advice applies to all four: a program that must not outlive the host should watch its stdin for EOF.
+
+**SIGPIPE.**
+- The hosts set `SIG_IGN`. That is process-wide, and it holds everywhere.
+- `run()` and IO-9b's writer threads also block SIGPIPE in their own thread and take back any that arrives.
+- That works where a pipe write signals only the writing thread: Linux, FreeBSD, OpenBSD and Haiku.
+- NetBSD signals the whole process, so another thread that has SIGPIPE unblocked would die of it. There, what protects the host is `F_SETNOSIGPIPE` (or `pipe2`'s `O_NOSIGPIPE`) on every write end the host owns.
+- NetBSD only defines `F_SETNOSIGPIPE` under its default `_NETBSD_SOURCE`, which any `_POSIX_C_SOURCE` turns off. So no libcvc file defines `_POSIX_C_SOURCE`, and the NetBSD build fails outright if `F_SETNOSIGPIPE` is missing.
+
+**Haiku's teams.**
+
+A Haiku process is a team. Its pid is its team id, and also its main thread's id. `fork` makes an ordinary child team, and `setsid`, process groups and `kill(-pgid)` work as POSIX says. The differences:
+- Killing a team with the native `kill_team` kills none of its child teams. They move to the kernel team and keep running. Only the process group stops them, which is what `kill(-pid)` does.
+- A team killed that way ends with `SIGKILLTHR` (21), which `signal_name` names.
+- Its signal numbers, wait-status bits and errno values (which are negative) are not Linux's. The code uses only signal names, the `W*` macros and `strerror`, and never passes an errno on as an exit code.
+- `load_image`, Haiku's native way to start a program, is not used. It takes no file actions and can't give the program a session of its own.
+- `posix_spawn` has two problems:
+  - its `POSIX_SPAWN_SETSID` flag is broken in R1/beta5;
+  - in R1/beta6, its `vfork` path can deadlock in `malloc` when the host has other threads.
+
+  `spawn_detached` passes no file actions or flags, which takes the `load_image` path instead. Its child starts with every signal at its default, an empty mask, and the caller's group.
+- There is no `/proc`; `self_path` walks `get_next_image_info` instead. There is no `epoll`, and `kqueue` is only in libbsd.
+
+**Haiku's environment.**
+- Haiku's loader finds libraries through `LIBRARY_PATH`. Haiku's boot script sets it to include `~/config/lib` and `~/config/non-packaged/lib` (`data/system/boot/SetupEnvironment:31`).
+- Haiku's fixed list doesn't name `LIBRARY_PATH` yet: whether it should, with the host's own value (which a call can't set), is open (IO-Q20). Until then a Haiku host whose programs need those folders passes `--proc-env LIBRARY_PATH`.
+- Haiku's default `PATH` begins with `.` (`:30`). Whether the `PATH` a program gets should drop empty and relative entries, on all six systems, is open (IO-Q21); today it is passed as the host has it. `find_program` already skips them when the host looks up a program's name.
+
+**`posix_spawn`.**
+- Only `spawn_detached` uses it.
+- The BSDs have no `POSIX_SPAWN_SETSID`, so `run()` stays on `fork`.
+- OpenBSD's `posix_spawn` returns 0 even when the exec fails, so `spawn_detached` there can't tell a missing program from one that started.
+- NetBSD's reports a missing or unloadable program at once.
+
+**OpenBSD's `pledge`.**
+- No libcvc host calls `pledge`.
+- A host that did would need the `proc` and `exec` promises for `run()`.
+- Its programs would start unpledged unless it set exec promises.
+
+**The limits (IO-P6).**
+- IO-9a's six limit flags are counters and clocks the host keeps: live programs, starts per minute, the timeout, the kill grace, the output cap and the channel capacity.
+- None uses `setrlimit`, so all six hold the same on every system.
+- No POSIX build bounds a program's memory, CPU time, descriptors or number of processes.
+- A later flag that did would use:
+  - `RLIMIT_AS` on Linux, FreeBSD and NetBSD;
+  - `RLIMIT_DATA` on OpenBSD;
+  - nothing on Haiku. There the host refuses the flag at startup and says why, rather than ignoring it.
+- `RLIMIT_NPROC` counts processes per user, not per program, everywhere it exists, and Haiku has none.
+
+**Terminals (IO-3).**
+- `isatty`, `termios` and `TIOCGWINSZ` are on all six, and `host_info` and `term_graphics` use only those.
+- A program never gets a tty (S12).
+- IO-3's tests that need a pty open one with `posix_openpt`, `grantpt`, `unlockpt` and `ptsname`. Every C library here has them, Haiku's included, and the tests set `FD_CLOEXEC` themselves.
+- `openpty` is not used, because its header and library differ on each system:
+  - `<pty.h>` on Linux;
+  - `<util.h>` on macOS, OpenBSD and NetBSD;
+  - `<libutil.h>` with `-lutil` on FreeBSD;
+  - libbsd on Haiku.
+- A third-party run passed 65% of its pty tests on Haiku R1/beta5, so expect skips there.
+- tvision is a stub on OpenBSD and Haiku.
+
+#### 6.5.2 What each system gets
+
+| | `proc-run` (IO-9a) | arisrv's programs | Sandboxed documents (IO-9c) | WASM guests (IO-6) | Tested by |
+|---|---|---|---|---|---|
+| Linux | all of 5.10 | yes | out of process; confined once SH17e lands (#1943) | wasmtime | every PR |
+| Windows | all of 5.10 | yes | out of process, confined (SH17e-1) | wasmtime | every PR |
+| macOS | all of 5.10 except S14's clause about a host crash (section 10) | yes | out of process; confinement still open | wasmtime | master, or the `macos` label |
+| FreeBSD | all of 5.10; S14's clause about a host crash from 11.2 (`procctl`) | yes | out of process, not confined (`sandbox_confine.h:66-69`); memory figures read 0 | WAMR | a release build; no tests |
+| OpenBSD | the same as macOS; also `spawn_detached` can't tell a missing program | yes | out of process, not confined; memory figures read 0 | WAMR | a release build; no tests |
+| NetBSD | the same as macOS | yes | out of process, not confined; memory figures read 0 | WAMR | a release build; no tests |
+| Haiku | the same as macOS | no: arisrv needs gRPC, which Haiku doesn't have | in process only: there is no protobuf, so no sandbox processes, and `sandbox_verb_allowed` is the only gate | none: arix has no Haiku row | nothing yet |
+| Browser, WASI | refused: "this build cannot run programs" | — | — | the page, or node | every PR |
 
 ### 6.6 Measured or checked, and not
 
 - Nothing in this document was run.
 - F1 and F2 need a test each before anything else, and IO-0 starts with those tests.
 - The A/B runs IO-1 needs are listed in 6.1.
+- 6.5.1's BSD and Haiku columns were read from each system's sources, not run: no CI job runs
+  libcvc's tests on a BSD or Haiku host, and nothing builds the Haiku rows yet.
 
 ## 7. Security
 
@@ -1351,8 +1499,10 @@ critical settings now, and a relay was recently found crashable by any client: u
     outermost local document gets it, or arisrv's server document when its operator passes it.
     The host shows it from start to exit.
 - **S12. A program gets three pipes or NUL, and nothing else.**
-  - No other handle is inherited: Windows uses the handle list, POSIX uses CLOEXEC and
-    `close_range`.
+  - No other handle is inherited: Windows uses the handle list, POSIX uses CLOEXEC and closes
+    every descriptor from 4 up in the child (`close_range`, `closefrom` or a loop, 6.5.1). On
+    macOS the loop stops at 65536, so an fd of the host's above it that is not close-on-exec
+    would be inherited there.
   - It gets no tty. Its output reaches a terminal only through a channel and the edge, so S3 and
     S4 hold for it.
 - **S13. A clean environment, every value from the host.**
@@ -1363,7 +1513,8 @@ critical settings now, and a relay was recently found crashable by any client: u
 - **S14. A program never outlives what started it.** It is stopped:
   - at its scope's end;
   - when its grant is taken back;
-  - when the host exits (the job; PDEATHSIG; macOS's gap is in section 10);
+  - when the host exits (the job; PDEATHSIG on Linux; `procctl` on FreeBSD; the gap on macOS,
+    OpenBSD, NetBSD and Haiku is in section 10);
   - at its timeout.
 
   The number live per document and the starts per minute are bounded. All the limits are host
@@ -1467,7 +1618,7 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
 | **IO-6** | WASM guests: WASI fds 0-2 on the binding under `poll(budget)`; arisrvx's labelled guest log | IO-2; W-1 | 4-6 |
 | **IO-7** | The bridge: `room-stream-pipe`, both ways | IO-1 | 4-6 |
 | **IO-8** | Descriptors in general: `file-open-read` and granted writes as channels; sized when asked | IO-2 | ~10-15, indicative |
-| **IO-9a** | OS programs, to completion, for local documents and arisrv (5.10): `proc-run`. The spawn helper in `cvc/core/process`, from SH17a's code: Windows quoting, the batch-file refusal, the handle list and a job; POSIX `fork`, `setsid`, `close_range` and PDEATHSIG. The policy: `--proc-allow` lines with argument patterns, `--proc-policy` and `--proc-env`; the linear matcher. `--proc-allow-any` and `*` lines, with their warnings, title and notice line. arisrv's warnings, its `programs=` field, its shutdown count, and its per-start and refusal log. The six limit flags. `host_cli` for `cvc exec`, `ari`, `arigl` and arisrv. The `proc.run` grant for sub-apps, and the client environment's refusal. The timeout, the caps, the stop at a scope's end. `ariadne_proc_test`, `proc_echo`, `fuzz_win_cmdline`, `fuzz_proc_pattern`, the relay tests, the stubs and the docs. CI on all three platforms | IO-0; Joe's go | 11-15 |
+| **IO-9a** | OS programs, to completion, for local documents and arisrv (5.10): `proc-run`. The spawn helper in `cvc/core/process`, from SH17a's code: Windows quoting, the batch-file refusal, the handle list and a job; POSIX `fork`, `setsid`, closing the rest (`close_range`, `closefrom` or a loop) and dying with the host where the system can (6.5.1). The policy: `--proc-allow` lines with argument patterns, `--proc-policy` and `--proc-env`; the linear matcher. `--proc-allow-any` and `*` lines, with their warnings, title and notice line. arisrv's warnings, its `programs=` field, its shutdown count, and its per-start and refusal log. The six limit flags. `host_cli` for `cvc exec`, `ari`, `arigl` and arisrv. The `proc.run` grant for sub-apps, and the client environment's refusal. The timeout, the caps, the stop at a scope's end. `ariadne_proc_test`, `proc_echo`, `fuzz_win_cmdline`, `fuzz_proc_pattern`, the relay tests, the stubs and the docs. CI on Linux, Windows and macOS (6.5.2) | IO-0; Joe's go | 11-15 |
 | **IO-9b** | OS programs, streaming: `proc-spawn` and `proc-kill`; the `stdio` values and `tee:`; the reader, writer and waiter threads with IO-1's ends and `wait`; the `exit` channel; `(ps)`'s `os` column; the three migration refusals. `ari_proc_spawn`, and a `cvc exec` pipeline test | IO-3, and IO-1b for `tee:` | 5-7 |
 | **IO-9c** | OS programs for sandboxed documents (5.10): `requires:`'s `proc.run`; the sheet's rows and their grants (SH9); *Permissions...*; the kept answers, the trusted publisher's `asks` and `shell.apps.<id>.proc_run` (IO-P9); `ScopePrincipal`'s lines and `sandbox_verb_allowed`; the badge. The call through SH17's gate, run in the shell, with `sandbox_files_root` as the working folder. Tests in and out of process | IO-9a; SH17d-8a (#1959) edits `sandbox_programs.cpp` | 5-7 |
 
@@ -1532,9 +1683,11 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
   for `stderr`. The recommendation is `wait` with the action caps as the backstop (S6). A
   sandboxed application whose shell-side reader is slow would then slow down, rather than lose
   output.
-- **`proc-run` on macOS.** macOS has no parent-death signal, so a host that crashes leaves its
-  programs running. Nothing proposed fixes it. A program that must not outlive the host can
-  watch its stdin for EOF.
+- **`proc-run` on macOS, OpenBSD, NetBSD and Haiku.** These have no parent-death signal, so a
+  host that crashes leaves its programs running. Nothing proposed fixes it. A program that must
+  not outlive the host can watch its stdin for EOF. NetBSD also sends a pipe write's SIGPIPE to
+  the whole process, not the writing thread; `F_SETNOSIGPIPE` on the host's write ends is what
+  protects it there (6.5.1).
 - **Console programs on Windows.** Whether one started with `CREATE_NO_WINDOW` behaves when it
   asks the console for its size or mode. IO-9a checks it on Windows.
 - **SIGPIPE.** Whether every host already ignores it (6.5 assumes they will). IO-9a's writer
