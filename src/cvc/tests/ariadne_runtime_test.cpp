@@ -16773,6 +16773,93 @@ TEST(AriadneMounts, HotReloadKeepsTheResidentWhenItsProgramIsTheSame) {
   fs::remove_all(dir);
 }
 
+// §7.5 a mounted document's action caps are its outer document's to give. Its seed of
+// /ariadne.limits.action_max_steps is written in its own scope, not at the application's root; the
+// outer document gives it others with the entry's limits.<cap> leaves, and lets it set its own, up
+// to a most, with limits.own_max.<cap>. No entry gets more than its outer document has, one the
+// entry mounts itself included. The loop fits in 5000 steps and not in 100 (as in
+// ActionCapsAreTreeSettingsAndChargeAsyncCalls); time is no cap here.
+TEST(AriadneMounts, AnEntrysActionCapsAreItsOuterDocumentsToGive) {
+  const TempPath dir("ariadne_mounts_caps");
+  const fs::path child = write_doc(dir, "child.ari", R"(meta: { name: Child, min_libcvc: "0.0.0" }
+state:
+  /ariadne.limits.action_max_steps: 0
+windows:
+  - window: Child
+    id: child
+    children:
+      - mounts: sub
+)");
+  const fs::path inner = write_doc(dir, "inner.ari", kWorkerDoc);
+  const fs::path shell = write_doc(dir, "shell.ari", kShellDoc);
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ariadne.limits.action_max_time").value(std::string("0"));
+  tree("ariadne.limits.action_max_steps").value(std::string("100"));
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  tree("ui.shell.apps.c.uri").value(child.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "ui.shell.apps.c.status") == "open"; }))
+      << sval(app, "ui.shell.apps.c.error");
+  // How the loop ended ("" when it ran to its end) in the shell ("") or the entry named `as`.
+  const auto ends = [&](const std::string &as) {
+    const auto how = std::make_shared<std::string>("pending");
+    const std::string loop =
+        "(begin (set i 0) (while (< i 200) (set i (+ i 1))) (state-set \"r\" (str i)))";
+    const auto done = [how](const std::string &h) { *how = h; };
+    if (as.empty())
+      rt.run_program(loop, done);
+    else
+      EXPECT_TRUE(rt.run_program_in_mount(as, loop, done)) << as;
+    EXPECT_TRUE(pump_until(rt, [&] { return *how != "pending"; })) << as;
+    return *how;
+  };
+  const auto finishes = [&](const std::string &as) { return ends(as).empty(); };
+  const auto killed = [&](const std::string &as) {
+    return ends(as).find("max_steps_exceeded") != std::string::npos;
+  };
+
+  // Its seed asked for no cap: that stays in its scope, and it runs under the shell's 100 steps.
+  EXPECT_EQ(sval(app, "ariadne.limits.action_max_steps"), "100") << "not at the root";
+  EXPECT_EQ(sval(app, "ui.shell.includes.c.ariadne.limits.action_max_steps"), "0");
+  EXPECT_TRUE(killed(""));
+  EXPECT_TRUE(killed("c"));
+
+  // With no cap at the root, the entry has the shell's: none. The shell gives it 100.
+  tree("ariadne.limits.action_max_steps").value(std::string("0"));
+  EXPECT_TRUE(finishes(""));
+  EXPECT_TRUE(finishes("c"));
+  tree("ui.shell.apps.c.limits.action_max_steps").value(std::string("100"));
+  EXPECT_TRUE(killed("c"));
+  EXPECT_TRUE(finishes("")) << "the shell's own stay as they were";
+
+  // The shell lets it set its own, up to 5000: what it asked for (none) is held to that.
+  tree("ui.shell.apps.c.limits.own_max.action_max_steps").value(std::string("5000"));
+  EXPECT_TRUE(finishes("c"));
+  tree("ui.shell.apps.c.limits.own_max.action_max_steps").value(std::string("100"));
+  EXPECT_TRUE(killed("c"));
+
+  // Never more than the shell has, whatever its leaves give.
+  tree("ui.shell.apps.c.limits.own_max.action_max_steps").value(std::string("5000"));
+  tree("ui.shell.apps.c.limits.action_max_steps").value(std::string("5000"));
+  tree("ariadne.limits.action_max_steps").value(std::string("100"));
+  EXPECT_TRUE(killed("c"));
+
+  // ... nor a mount of the entry's more than the entry has.
+  tree("ui.shell.includes.c.sub.g.uri").value(inner.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return sval(app, "ui.shell.includes.c.sub.g.status") == "open";
+  })) << sval(app, "ui.shell.includes.c.sub.g.error");
+  tree("ui.shell.includes.c.sub.g.limits.action_max_steps").value(std::string("0"));
+  EXPECT_TRUE(killed("g")) << "the entry's 100";
+  tree("ariadne.limits.action_max_steps").value(std::string("0"));
+  EXPECT_TRUE(finishes("g")) << "the entry's 5000 now";
+  fs::remove_all(dir);
+}
+
 // A busy mount is held to its budget while the others run: its processes wait for the next frame
 // once its steps are spent (never killed), the other's on_tick: runs every frame, and after a few
 // seconds at its limit the shell's notice is posted, whose Allow more doubles its budget.

@@ -2978,9 +2978,9 @@ work (`docs/STATE_EXEC_EXCEPTIONS.md` 3.8):
 
 A short budget limits what a call can do: at the default rate, 5000 steps are
 0.625 ms of CPU. Ariadne's actions run with `ariadne.limits.action_max_steps`
-(5000) and `ariadne.limits.action_max_time` (0.1 s), app-wide settings a
-document can't change, so a host whose documents call heavy async verbs
-raises them (`docs/ARIADNE.md` 2.2).
+(5000) and `ariadne.limits.action_max_time` (0.1 s), settings at the app's root
+(a mounted document gets what its outer document gives it), so a host whose
+documents call heavy async verbs raises them (`docs/ARIADNE.md` 2.2).
 
 #### Ariadne verbs
 
