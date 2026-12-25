@@ -17,14 +17,17 @@
 //   out N / err N   write N bytes ('x') to stdout / stderr
 //   print TEXT      write TEXT and a newline to stdout
 //   argv            write every argument after this one to stdout, each ended by a NUL, and stop
-//   env NAME        write NAME's value and a newline, or "<unset>"
+//   env NAME        write NAME's value (UTF-8, on Windows too) and a newline, or "<unset>"
 //   envall          write each environment variable's name, one a line, sorted
 //   cwd             write the working folder and a newline
-//   fds             POSIX: write how many descriptors above 2 are open, and a newline
+//   arg0            write its own argv[0] as it was given (UTF-8, on Windows too), and a newline
+//   fds             POSIX: write how many descriptors above 2 are open (up to the descriptor
+//                   limit), and a newline
 //   sleep MS        sleep MS milliseconds
 //   ignore-term     POSIX: ignore SIGTERM from here on
 //   spawn-sleeper MS  start a copy of itself that sleeps MS ms and then writes "late" (it keeps
-//                   this one's stdout), and don't wait for it
+//                   this one's stdout), write "sleeper PID" and a newline to stderr, and don't wait
+//                   for it
 //   close-stdin     close stdin
 //   crash           abort
 //   exit CODE       exit with CODE now
@@ -72,6 +75,17 @@ void write_n(std::FILE *f, long long n) {
 }
 
 long long number(const char *s) { return std::strtoll(s, nullptr, 10); }
+
+#if defined(_WIN32)
+// UTF-16 text as UTF-8.
+std::string utf8_of(const wchar_t *w) {
+  const int wn = static_cast<int>(wcslen(w));
+  const int n = WideCharToMultiByte(CP_UTF8, 0, w, wn, nullptr, 0, nullptr, nullptr);
+  std::string u(static_cast<std::size_t>(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w, wn, u.data(), n, nullptr, nullptr);
+  return u;
+}
+#endif
 
 } // namespace
 
@@ -133,8 +147,17 @@ int main(int argc, char **argv) {
       return 0;
     } else if (op == "env") {
       const char *name = arg();
+#if defined(_WIN32)
+      // The CRT's narrow environment is the ANSI code page's: read it wide, write UTF-8.
+      std::wstring wname;
+      for (const char *c = name; *c; ++c)
+        wname.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*c))); // names are ASCII
+      const wchar_t *wv = _wgetenv(wname.c_str());
+      std::printf("%s\n", wv ? utf8_of(wv).c_str() : "<unset>");
+#else
       const char *v = std::getenv(name);
       std::printf("%s\n", v ? v : "<unset>");
+#endif
       std::fflush(stdout);
     } else if (op == "envall") {
       std::vector<std::string> names;
@@ -170,13 +193,29 @@ int main(int argc, char **argv) {
       std::printf("%s\n", getcwd(buf, sizeof buf) ? buf : "?");
 #endif
       std::fflush(stdout);
+    } else if (op == "arg0") {
+#if defined(_WIN32)
+      int wargc = 0;
+      LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+      std::printf("%s\n", wargv && wargc > 0 ? utf8_of(wargv[0]).c_str() : "?");
+      if (wargv)
+        LocalFree(wargv);
+#else
+      std::printf("%s\n", argv[0]);
+#endif
+      std::fflush(stdout);
     } else if (op == "fds") {
 #if defined(_WIN32)
       std::printf("0\n");
 #else
+      // Every descriptor up to the limit (an inherited one can sit high: past 65536 where the limit
+      // allows it).
+      long limit = sysconf(_SC_OPEN_MAX);
+      if (limit < 0 || limit > (1L << 24))
+        limit = 1L << 24;
       int open_fds = 0;
-      for (int fd = 3; fd < 1024; ++fd)
-        if (fcntl(fd, F_GETFD) != -1)
+      for (long fd = 3; fd < limit; ++fd)
+        if (fcntl(static_cast<int>(fd), F_GETFD) != -1)
           ++open_fds;
       std::printf("%d\n", open_fds);
 #endif
@@ -190,26 +229,36 @@ int main(int argc, char **argv) {
     } else if (op == "spawn-sleeper") {
       const std::string ms = arg();
 #if defined(_WIN32)
-      char self[32768];
-      GetModuleFileNameA(nullptr, self, sizeof self);
-      std::string cmd = std::string("\"") + self + "\" sleep " + ms + " print late";
-      STARTUPINFOA si{};
+      wchar_t self[32768];
+      GetModuleFileNameW(nullptr, self, 32768);
+      std::wstring cmd = std::wstring(L"\"") + self + L"\" sleep ";
+      for (char c : ms)
+        cmd.push_back(static_cast<wchar_t>(c));
+      cmd += L" print late";
+      STARTUPINFOW si{};
       si.cb = sizeof si;
       si.dwFlags = STARTF_USESTDHANDLES;
       si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
       si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
       si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
       PROCESS_INFORMATION pi{};
-      if (CreateProcessA(self, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+      if (CreateProcessW(self, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        std::fprintf(stderr, "sleeper %lu\n", static_cast<unsigned long>(pi.dwProcessId));
+        std::fflush(stderr);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
       }
 #else
-      if (fork() == 0) {
+      const pid_t sleeper = fork();
+      if (sleeper == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(number(ms.c_str())));
         std::printf("late\n");
         std::fflush(stdout);
         _exit(0);
+      }
+      if (sleeper > 0) {
+        std::fprintf(stderr, "sleeper %ld\n", static_cast<long>(sleeper));
+        std::fflush(stderr);
       }
 #endif
     } else if (op == "close-stdin") {

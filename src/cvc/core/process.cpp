@@ -4,9 +4,12 @@
 // shared: that file is under several open changes (docs/roadmap/ARIADNE_STDIO.md 5.10). What it
 // keeps of it: on Windows the three pipes inherited only through the handle list, a suspended start
 // assigned to a job that kills on close, and the clean Unicode environment block; on POSIX the
-// child ends moved above 2 and close-on-exec, fork, PR_SET_PDEATHSIG, setsid, a cleared signal
-// mask, dup2 onto 0-2 and close_range. What it adds: the program's own path and arguments, its
-// output read and capped, a timeout, and SIGTERM before SIGKILL.
+// child ends moved above 2 and close-on-exec, fork, setsid, a cleared signal mask, dup2 onto 0-2,
+// the report pipe at 3 and the rest closed from 4 (SH17a's order). Two of those are Linux's alone:
+// PR_SET_PDEATHSIG (FreeBSD has procctl's PROC_PDEATHSIG_CTL; macOS, OpenBSD, NetBSD and Haiku
+// have nothing) and close_range (the BSDs have closefrom; macOS and Haiku a loop). What it adds:
+// the program's own path and arguments, its output read and capped, a timeout, and SIGTERM before
+// SIGKILL. Which call each POSIX system takes: docs/roadmap/ARIADNE_STDIO.md 6.5.1.
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -45,6 +48,9 @@
 #include <mach-o/dyld.h>
 #elif defined(__FreeBSD__) || defined(__NetBSD__)
 #include <sys/sysctl.h>
+#if defined(__FreeBSD__)
+#include <sys/procctl.h> // PROC_PDEATHSIG_CTL (11.2)
+#endif
 #elif defined(__OpenBSD__)
 #include <cstdlib>
 #include <sys/sysctl.h>
@@ -146,6 +152,15 @@ fs::path self_path() {
   }
   return {};
 #endif
+}
+
+std::string path_utf8(const fs::path &path) {
+  const std::u8string u8 = path.u8string();
+  return std::string(u8.begin(), u8.end());
+}
+
+fs::path utf8_path(std::string_view utf8) {
+  return fs::path(std::u8string(utf8.begin(), utf8.end()));
 }
 
 // ---- Windows command lines (every platform) --------------------------------------------------
@@ -267,7 +282,7 @@ std::vector<std::string> split_windows_command_line(std::string_view s) {
 }
 
 bool is_windows_batch_file(const fs::path &path) {
-  std::string name = path.filename().string();
+  std::string name = path_utf8(path.filename());
   while (!name.empty() && (name.back() == '.' || name.back() == ' '))
     name.pop_back();
   const std::size_t dot = name.rfind('.');
@@ -285,7 +300,7 @@ fs::path find_program(const std::string &name, const std::string &path_list) {
   if (name.empty() || name.find('\0') != std::string::npos)
     return {};
   std::error_code ec;
-  const fs::path given(name);
+  const fs::path given = utf8_path(name);
   const auto regular = [&ec](const fs::path &p) { return fs::is_regular_file(p, ec) && !ec; };
   if (given.is_absolute())
     return regular(given) ? given.lexically_normal() : fs::path();
@@ -301,18 +316,18 @@ fs::path find_program(const std::string &name, const std::string &path_list) {
     const std::size_t end = std::min(path_list.find(sep, start), path_list.size());
     const std::string dir = path_list.substr(start, end - start);
     start = end + 1;
-    if (dir.empty() || !fs::path(dir).is_absolute())
+    if (dir.empty() || !utf8_path(dir).is_absolute())
       continue; // an empty or relative entry would be the working folder: never searched
 #if defined(_WIN32)
     for (const char *ext : {"", ".exe", ".com"}) {
-      const fs::path candidate = fs::path(dir) / (name + ext);
+      const fs::path candidate = utf8_path(dir) / utf8_path(name + ext);
       if (regular(candidate))
         return candidate.lexically_normal();
     }
 #elif defined(__EMSCRIPTEN__) || defined(__wasi__)
     (void)dir;
 #else
-    const fs::path candidate = fs::path(dir) / name;
+    const fs::path candidate = utf8_path(dir) / utf8_path(name);
     if (regular(candidate) && access(candidate.c_str(), X_OK) == 0)
       return candidate.lexically_normal();
 #endif
@@ -470,13 +485,14 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     return r;
   }
   if (is_windows_batch_file(req.program)) {
-    r.error = req.program.string() +
+    r.error = path_utf8(req.program) +
               ": a batch file is run by cmd.exe, which parses its arguments again; refused";
     return r;
   }
   std::wstring cmd;
   try {
-    cmd = widen(windows_command_line(req.program.string(), req.args));
+    // UTF-8 throughout, argv[0] too (path::string() would be the ANSI code page's).
+    cmd = widen(windows_command_line(path_utf8(req.program), req.args));
   } catch (const std::invalid_argument &e) {
     r.error = e.what();
     return r;
@@ -675,9 +691,13 @@ void close_fd(int &fd) {
   fd = -1;
 }
 
-// A pipe whose two ends are close-on-exec.
+// A pipe whose two ends are close-on-exec: by pipe2 where the configure step found it (Linux, the
+// BSDs, Haiku from R1/beta6: CVC_HAVE_PIPE2). Elsewhere (macOS, Haiku R1/beta5) by pipe, then
+// FD_CLOEXEC, which is not atomic: a program another thread starts between the two calls (without
+// closing what it inherits) keeps the ends for its life. run()'s own children close every fd but
+// 0-3 (S12), so only another launcher's can.
 bool make_pipe(int fds[2]) {
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#if defined(CVC_HAVE_PIPE2)
   return pipe2(fds, O_CLOEXEC) == 0;
 #else
   if (pipe(fds) != 0)
@@ -720,6 +740,10 @@ std::string signal_name(int s) {
     return "SIGALRM";
   case SIGTERM:
     return "SIGTERM";
+#ifdef SIGKILLTHR
+  case SIGKILLTHR: // Haiku: a team ended by kill_team
+    return "SIGKILLTHR";
+#endif
 #ifdef SIGSYS
   case SIGSYS:
     return "SIGSYS";
@@ -784,9 +808,16 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   envp.push_back(nullptr);
   const std::string program = req.program.string();
   const std::string dir = req.cwd.string();
+  // Where the child closes by a loop (no close_range or closefrom): to the descriptor limit. On
+  // macOS that is often unbounded, so there the loop stops at 65536, and an fd of this process's
+  // above it that is not close-on-exec would reach the program (ARIADNE_STDIO.md 6.5.1).
   long max_fd = sysconf(_SC_OPEN_MAX);
-  if (max_fd < 0 || max_fd > 65536)
+  if (max_fd < 0)
     max_fd = 65536;
+#if defined(__APPLE__)
+  if (max_fd > 65536)
+    max_fd = 65536;
+#endif
 
   int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, report[2] = {-1, -1};
   const auto close_all = [&] {
@@ -809,8 +840,14 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     close_all();
     return r;
   }
+#if defined(__NetBSD__) && !defined(F_SETNOSIGPIPE)
+#error "NetBSD sends a pipe write's SIGPIPE to the whole process: run() needs F_SETNOSIGPIPE"
+#endif
 #if defined(F_SETNOSIGPIPE)
-  fcntl(in[1], F_SETNOSIGPIPE, 1); // macOS, FreeBSD: no SIGPIPE when it stops reading
+  // macOS, NetBSD: no SIGPIPE when it stops reading. NetBSD sends a pipe write's SIGPIPE to the
+  // whole process, not the writing thread, so the thread's mask below doesn't hold it there; this
+  // does. (FreeBSD has no F_SETNOSIGPIPE; there, as on Linux, the mask holds it.)
+  fcntl(in[1], F_SETNOSIGPIPE, 1);
 #endif
 
   // SIGPIPE, from a write to a program that stopped reading, is held in this thread's mask while
@@ -831,8 +868,14 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     if (getppid() != parent)
       _exit(127);
+#elif defined(__FreeBSD__) && defined(PROC_PDEATHSIG_CTL)
+    // It dies with this process (FreeBSD 11.2; an exec of a set-uid program clears it).
+    int death = SIGKILL;
+    procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &death);
+    if (getppid() != parent)
+      _exit(127);
 #else
-    (void)parent;
+    (void)parent; // macOS, OpenBSD, NetBSD, Haiku: no such call
 #endif
     setsid(); // its own session and group: a Ctrl-C at the terminal reaches the host alone
     struct sigaction dfl;
@@ -846,19 +889,23 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     sigprocmask(SIG_SETMASK, &none, nullptr);
     if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0)
       _exit(127);
-    // Every other descriptor but the report pipe closes: by close_range where there is one, and
-    // the report pipe's write end (close-on-exec) is kept until the exec.
-    const int keep_fd = report[1];
+    // The report pipe's write end at 3, close-on-exec (an exec that works closes it), then every
+    // descriptor from 4 up closes: close_range on Linux, closefrom on the BSDs (OpenBSD's says
+    // EBADF when none was open), else a loop to the limit (macOS, Haiku).
+    const int keep_fd = 3;
+    if (dup2(report[1], keep_fd) < 0)
+      _exit(127);
+    fcntl(keep_fd, F_SETFD, FD_CLOEXEC);
     bool closed = false;
 #if defined(__linux__) && defined(SYS_close_range)
-    if (keep_fd > 3)
-      closed = syscall(SYS_close_range, 3u, static_cast<unsigned>(keep_fd - 1), 0u) == 0 &&
-               syscall(SYS_close_range, static_cast<unsigned>(keep_fd + 1), ~0u, 0u) == 0;
+    closed = syscall(SYS_close_range, 4u, ~0u, 0u) == 0;
+#elif defined(CVC_HAVE_CLOSEFROM) && !defined(__linux__) // glibc's can abort without /proc
+    (void)closefrom(4);
+    closed = true;
 #endif
     if (!closed)
-      for (long fd = 3; fd < max_fd; ++fd)
-        if (fd != keep_fd)
-          ::close(static_cast<int>(fd));
+      for (long fd = 4; fd < max_fd; ++fd)
+        ::close(static_cast<int>(fd));
     int e = 0;
     char tag = 'x'; // the exec failed; 'd': its working folder
     if (!dir.empty() && chdir(dir.c_str()) != 0) {
@@ -1031,11 +1078,19 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     }
   }
   int st = 0;
-  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
-  }
+  pid_t reaped = -1;
+  do {
+    reaped = waitpid(pid, &st, 0);
+  } while (reaped < 0 && errno == EINTR);
   if (r.ms == 0)
     r.ms = ms_since(t0);
-  if (WIFEXITED(st)) {
+  if (reaped != pid) {
+    // ECHILD: the kernel reaped it already (this process ignores SIGCHLD, or set SA_NOCLDWAIT) or
+    // another thread did. Its exit status is gone; never report it as a clean exit.
+    r.code = -1;
+    r.error = "its exit status was lost: this process does not wait for its children (SIGCHLD "
+              "ignored, or another thread reaped it)";
+  } else if (WIFEXITED(st)) {
     r.code = WEXITSTATUS(st);
   } else if (WIFSIGNALED(st)) {
     r.code = -1;
