@@ -249,6 +249,7 @@ world:
       {"world: { avatars: { policy: { max_speed: fast } } }", "max_speed: expects a number"},
       {"world: { avatars: { policy: { max_speed: -1 } } }", "max_speed must be zero or more"},
       {"world: { avatars: { policy: { allow_vertical: maybe } } }", "expects true or false"},
+      {"world: { spawns: { near: maybe } }", "near: expects true or false"},
       {"world: { avatars: { policy: { energy: { empty: sleep } } } }", "expects rest or stop"},
       {"world: { avatars: { policy: { energy: { recover_fraction: 2 } } } }",
        "recover_fraction must be from 0 to 1"},
@@ -258,6 +259,41 @@ world:
     SCOPED_TRACE(yaml);
     rules_of(yaml, why);
     EXPECT_NE(why.find(needle), std::string::npos) << why;
+  }
+}
+
+// A flag in the block is a flag (ARIADNE_SPEC.md 2.2): true/false, yes/no, on/off or y/n in any
+// case, or 1/0, spawns: near: included. A null vehicles: is none, as the schema allows.
+TEST(WorldRulesTest, ItsFlagsAreFlagsAndANullVehiclesIsNone) {
+  if (!ca::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  std::string why;
+  for (const char *word : {"True", "YES", "On", "y", "Y", "1"}) {
+    SCOPED_TRACE(word);
+    const ca::world_rules r = rules_of(std::string("world: { avatars: { policy: { "
+                                                   "allow_vertical: ") +
+                                           word + " } }, spawns: { near: " + word + " } }",
+                                       why);
+    ASSERT_EQ(why, "");
+    EXPECT_TRUE(r.policy.allow_vertical);
+    EXPECT_TRUE(r.spawns.near_ok);
+  }
+  for (const char *word : {"False", "NO", "Off", "n", "N", "0"}) {
+    SCOPED_TRACE(word);
+    const ca::world_rules r = rules_of(std::string("world: { avatars: { policy: { "
+                                                   "allow_vertical: ") +
+                                           word + " } }, spawns: { near: " + word + " } }",
+                                       why);
+    ASSERT_EQ(why, "");
+    EXPECT_FALSE(r.policy.allow_vertical);
+    EXPECT_FALSE(r.spawns.near_ok);
+  }
+  for (const char *yaml : {"world: { vehicles: ~ }", "world:\n  vehicles:\n"}) {
+    SCOPED_TRACE(yaml);
+    const ca::world_rules r = rules_of(yaml, why);
+    EXPECT_EQ(why, "");
+    EXPECT_TRUE(r.vehicles.empty());
+    EXPECT_TRUE(r.vehicle_starts.empty());
   }
 }
 
