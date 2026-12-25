@@ -226,7 +226,7 @@ TYPED_TEST(StdioBinding, PrintSendsItsLineAsOneTextMessageWithItsNewline) {
   const std::optional<value_t> first = this->sched.pop_pending_message(kOut);
   ASSERT_TRUE(first);
   EXPECT_EQ(payload_of(*first), "\"hi\" 1\n") << "a string prints quoted, as print prints it";
-  EXPECT_EQ(field_text(*first, "content_type"), "text/plain");
+  EXPECT_EQ(field_text(*first, "content_type"), "\"text/plain\"");
   EXPECT_EQ(this->take(kOut), std::vector<std::string>{"2.5\n"});
 }
 
