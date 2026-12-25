@@ -22,8 +22,9 @@
 //     {path}  a relative path that stays under the working folder: not absolute, no '..' segment
 //             (nor one starting '. ' or '.. ', which Windows trims to '.' or '..'), no ':', not
 //             starting with '-'. It ends its word, and only literal text with no '/' or '\'
-//             comes before it (--out={path}, out_{path}), so the host can resolve it and check
-//             it again from each place in that text (ArgPattern::path_offset)
+//             (nor, on Windows, ':') comes before it (--out={path}, out_{path}), so the host can
+//             resolve it and check it again from each place in that text
+//             (ArgPattern::path_offset)
 //     {text}  any text, not starting with '-'
 //   A placeholder may sit inside a word ({int}x{int}, --level={int}); `{{` and `}}` are literal
 //   braces. No placeholder takes a control character (C0, DEL, C1) or text that is not UTF-8.
@@ -207,10 +208,11 @@ choose_env(const std::vector<std::pair<std::string, std::string>> &snapshot,
            const std::vector<std::string> *only, std::string &why);
 
 // Where a {path} argument or a call's cwd points, checked again once resolved: `rel` (relative,
-// UTF-8) under `root` (an existing folder) must stay under `root`'s own canonical form at every
-// step. It holds no '..' component (a link before one would make the system and this check climb
-// from different places), and on Windows no component that ends in a space or a dot (which
-// Windows drops from some components and not others). Each component that is there is resolved
+// UTF-8, on every platform) under `root` (an existing folder) must stay under `root`'s own
+// canonical form at every step. It holds no '..' component (a link before one would make the
+// system and this check climb from different places), and on Windows no component that ends in a
+// space or a dot (which Windows drops from some components and not others) or holds ':' (a drive,
+// or a stream, which opens where a link leads). Each component that is there is resolved
 // (a symbolic link or junction followed); a link to something not there is refused (the program
 // would create it, wherever it leads); past the first component that is not there, the rest names
 // what does not exist yet, under the last one that does. "" or why not.

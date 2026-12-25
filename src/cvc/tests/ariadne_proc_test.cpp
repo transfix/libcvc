@@ -332,9 +332,20 @@ TEST(ProcRun, ItInheritsNoDescriptorButItsThree) {
   std::FILE *f = std::tmpfile();
   ASSERT_NE(f, nullptr);
   const pr::RunResult r = pr::run(request({"fds"}));
+#if defined(__linux__)
+  // As where close_range fails (a kernel before 5.9, a seccomp filter): the child closes what
+  // /proc/self/fd lists, and exits without running the program if it can't.
+  pr::RunRequest by_listing = request({"fds"});
+  by_listing.close_by_listing = true;
+  const pr::RunResult listed = pr::run(by_listing);
+#endif
   std::fclose(f);
   ASSERT_TRUE(r.started) << r.error;
   EXPECT_EQ(r.out, "0\n");
+#if defined(__linux__)
+  EXPECT_TRUE(listed.started) << listed.error;
+  EXPECT_EQ(listed.out, "0\n") << "by /proc/self/fd, code " << listed.code;
+#endif
 }
 
 // One of ours high up (past 65536 where the limit can be raised that far) is closed too: the child
@@ -368,12 +379,14 @@ TEST(ProcRun, AHighDescriptorIsClosedToo) {
   pr::RunRequest by_listing = request({"fds"});
   by_listing.close_by_listing = true;
   const pr::RunResult listed = pr::run(by_listing);
-  ASSERT_TRUE(listed.started) << listed.error;
-  EXPECT_EQ(listed.out, "0\n") << "fd " << high << ", by /proc/self/fd";
 #endif
   ::close(high);
   std::fclose(f);
   setrlimit(RLIMIT_NOFILE, &old);
+#if defined(__linux__)
+  EXPECT_TRUE(listed.started) << listed.error;
+  EXPECT_EQ(listed.out, "0\n") << "fd " << high << ", by /proc/self/fd";
+#endif
   ASSERT_TRUE(r.started) << r.error;
   EXPECT_EQ(r.out, "0\n") << "fd " << high;
 #endif
@@ -652,6 +665,13 @@ TEST(ProcPattern, ABadWordSaysWhy) {
   EXPECT_NE(word_error("--out=a\\{path}"), "");
   EXPECT_EQ(word_error("--out={path}"), "");
   EXPECT_EQ(word_error("out_{path}"), "");
+  // On Windows nor ':': from each place in "png:", 'g:out.png' is a drive, and "v1:" names a
+  // stream of v1, where a link v1 leads.
+#if defined(_WIN32)
+  EXPECT_NE(word_error("png:{path}"), "");
+#else
+  EXPECT_EQ(word_error("png:{path}"), "");
+#endif
   EXPECT_NE(word_error(std::string(2000, 'a')), "");
   EXPECT_NE(word_error("a\tb"), "");
 }
@@ -825,20 +845,39 @@ TEST(ProcPolicy, APathIsCheckedAgainOnceResolved) {
   EXPECT_NE(pr::check_path_under(root, "x./y"), "");
   EXPECT_NE(pr::check_path_under(root, "x "), "");
   EXPECT_NE(pr::check_path_under(root, "..."), "");
+  // Nor ':' in any component: a drive, or a stream ("x::$INDEX_ALLOCATION" opens x itself).
+  EXPECT_NE(pr::check_path_under(root, "sub/a:b"), "");
+  EXPECT_NE(pr::check_path_under(root, "./sub::$INDEX_ALLOCATION/file.txt"), "");
   // A junction (no privilege needed, unlike a symbolic link) out of the folder is followed and
-  // refused; one to a deeper folder inside is fine, and '..' after it is refused like any other.
+  // refused; one to a deeper folder inside is fine. (Its '..' cases are refused without it.)
   const fs::path outside = fs::temp_directory_path() / "cvc_proc_test_outside";
   fs::create_directories(outside);
   fs::create_directories(root / "deep" / "inner");
+  fs::create_directories(root / "a");
   const auto junction = [](const fs::path &link, const fs::path &target) {
     const std::wstring cmd =
         L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >NUL 2>&1";
-    return _wsystem(cmd.c_str()) == 0;
+    const bool made = _wsystem(cmd.c_str()) == 0;
+    if (!made)
+      ADD_FAILURE() << "mklink /J could not make " << link.string();
+    return made;
   };
   if (junction(root / "out", outside)) {
     EXPECT_NE(pr::check_path_under(root, "out"), "");
     EXPECT_NE(pr::check_path_under(root, "out/escaped"), "");
     fs::remove(root / "out");
+  }
+  // One letter and a stream: a join would read "j:" as a drive and look nothing up, while the
+  // system opens the junction and goes where it leads.
+  if (junction(root / "j", outside)) {
+    EXPECT_NE(pr::check_path_under(root, "./j::$INDEX_ALLOCATION"), "");
+    EXPECT_NE(pr::check_path_under(root, "j::$INDEX_ALLOCATION/x"), "");
+    fs::remove(root / "j");
+  }
+  if (junction(root / "a" / "j", outside)) {
+    EXPECT_NE(pr::check_path_under(root, "./a::$INDEX_ALLOCATION/j"), "");
+    EXPECT_NE(pr::check_path_under(root, "a/j"), "");
+    fs::remove(root / "a" / "j");
   }
   if (junction(root / "j", root / "deep" / "inner")) {
     EXPECT_EQ(pr::check_path_under(root, "j/x"), "");
