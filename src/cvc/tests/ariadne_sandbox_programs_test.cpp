@@ -413,13 +413,14 @@ TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
       "(save-url \"https://x.org/a.png\")",
       "(fullscreen)",
       "(spawn-isolated \"1\")",
+      "(spawn-isolated-opts (dict) \"1\")",
       "(msg-recv \"oidc#txwtf\")",
       "(msg-send \"/everyone\" \"x\")",
       "(await (dict \"__future__\" \"ari#1:shell#key\"))",
       "(msg-recv (dict \"__future__\" \"ui.shell.channels.secret\"))",
       "(with-lock \"/shell.lock\" (state-set \"held\" 1))",
       "(raise (ValueError (json-encode (list (has? \"data-load\") (has? \"notify\")"
-      " (has? \"spawn-isolated\")))))",
+      " (has? \"spawn-isolated\") (has? \"spawn-isolated-opts\")))))",
       "(begin (set i 0) (while (< i 100) (spawn \"(while t (await #f))\") (set i (+ i 1))))",
   };
   const auto outcomes = [&](bool own) {
@@ -448,7 +449,7 @@ TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
   ASSERT_EQ(in.size(), out.size());
   for (std::size_t i = 0; i < in.size(); ++i) {
     EXPECT_EQ(in[i], out[i]) << (i < programs.size() ? programs[i] : "a process verb");
-    EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false]"))
+    EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false,false]"))
         << "a refusal: " << in[i];
   }
 }
