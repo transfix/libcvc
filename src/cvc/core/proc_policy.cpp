@@ -379,6 +379,13 @@ std::string ArgPattern::compile(std::string_view word, ArgPattern &out) {
         if (segs[j].text.find_first_of("/\\") != std::string::npos)
           return "the text before {path} may not hold '/' or '\\' (name the folder by cwd "
                  "instead)";
+#if defined(_WIN32)
+        // Checked from each place in it, "png:" would give 'g:out.png', a drive; and "v1:" names
+        // a stream of v1, where a link v1 leads.
+        if (segs[j].text.find(':') != std::string::npos)
+          return "the text before {path} may not hold ':' on Windows, where it names a drive or "
+                 "a stream";
+#endif
       }
     }
     if (i > 0 && segs[i - 1].kind != Kind::literal)
@@ -787,6 +794,10 @@ std::string check_path_under(const fs::path &root, std::string_view rel) {
   const fs::path base = fs::canonical(root, ec);
   if (ec)
     return path_utf8(root) + ": " + ec.message();
+  // UTF-8 on every platform: POSIX would look other bytes up as a name as they are.
+  for (std::size_t i = 0; i < rel.size();)
+    if (decode_utf8(rel, i) < 0)
+      return "a path that is not UTF-8";
   fs::path p;
   try {
     p = utf8_path(rel); // the argument is UTF-8, on Windows too
@@ -800,6 +811,14 @@ std::string check_path_under(const fs::path &root, std::string_view rel) {
   for (const fs::path &part : p) {
     if (part == "..")
       return quoted + " holds '..'";
+#if defined(_WIN32)
+    // ':' names a drive or a stream: "j::$INDEX_ALLOCATION" opens j itself (and so where a
+    // junction j leads), while a join reads "j:" as a drive and the walk below would look on it.
+    if (part.native().find(L':') != std::wstring::npos)
+      return quoted + " holds ':' (a drive or a stream)";
+#endif
+    if (part.has_root_name() || part.has_root_directory())
+      return quoted + " is not a relative path";
 #if defined(_WIN32)
     // Windows drops a trailing space from the last component only, and a trailing dot from every
     // one, so the program and a check of one component at a time would read different names.
@@ -825,8 +844,12 @@ std::string check_path_under(const fs::path &root, std::string_view rel) {
         return quoted + ": " + ec.message();
       } else {
         next = fs::canonical(next, ec);
+        bool link = fs::is_symlink(st);
+#if defined(_MSC_VER)
+        link = link || st.type() == fs::file_type::junction;
+#endif
         if (ec)
-          return ec == std::errc::no_such_file_or_directory && fs::is_symlink(st)
+          return ec == std::errc::no_such_file_or_directory && link
                      ? quoted + " holds a link to something not there: where it leads can't be "
                                 "checked"
                      : quoted + ": " + ec.message();
