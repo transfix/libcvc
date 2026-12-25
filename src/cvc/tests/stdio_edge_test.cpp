@@ -344,6 +344,9 @@ TEST(StdioEdge, ShutdownWithTheReaderBlockedOnStdinReturns) {
   // not left behind after the second shutdown gives it.
   EXPECT_FALSE(edge->reader_detached()) << "the reader's read was never woken";
   EXPECT_LT(took, 900ms);
+  // A reader left in its read would hold the pipe: on Windows closing its read end then waits
+  // for that read. Its writer's end goes first, so the read ends and the test fails, not hangs.
+  in.close_w();
   edge.reset();
 }
 
@@ -353,7 +356,10 @@ TEST(StdioEdge, StopReaderEndsABlockedReadAndReadsNoMore) {
   edge.start_reader();
   std::this_thread::sleep_for(20ms); // in its read
   edge.stop_reader();
-  EXPECT_FALSE(edge.reader_detached());
+  const bool detached = edge.reader_detached();
+  EXPECT_FALSE(detached);
+  if (detached)
+    in.close_w(); // its read ends, rather than the pipe's close waiting for it
   ASSERT_TRUE(put(in.w, "after the stop\n"));
   std::this_thread::sleep_for(20ms);
   EXPECT_EQ(edge.input_held(), 0u) << "a stopped reader reads nothing more";
