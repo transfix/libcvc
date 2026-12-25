@@ -194,13 +194,17 @@ public:
   // wrapper passes them; each is None for its default:
   // - stdout and stderr: sys.stdout and sys.stderr, looked up at each write (so
   //   contextlib.redirect_stdout works), or a stream (its write(); a bytes message goes to its
-  //   .buffer where it has one), or a callable, called with each message (str, or bytes for
-  //   bytes). A program's prints come out between its slices and before each registered
-  //   function's call, so they keep their order with the function's own prints. One that raises
-  //   ends the run, which raises its exception.
+  //   .buffer where it has one; a binary stream, such as io.BytesIO or sys.stdout.buffer, gets
+  //   every message as its bytes), or a callable, called with each message (str, or bytes for
+  //   bytes). A program's prints come out between its slices, before stdin is asked for more, and
+  //   before each registered function's call, so a prompt comes before its answer and prints keep
+  //   their order with the function's own. One that raises ends the run, which raises its
+  //   exception.
   // - stdin: None is an input at its end (read-line gives nil); a str is read as its lines, each
-  //   with its '\n'; bytes in chunks of at most 64 KiB; any other iterable gives one message an
-  //   item (a str or bytes), taken only as the program reads. One that raises ends the run.
+  //   with its '\n' (one over 64 KiB in pieces, cut between characters); bytes in chunks of at
+  //   most 64 KiB; any other iterable gives one message an item (a str or bytes), its next item
+  //   asked only while a program waits on stdin (read-line, msg-recv) and never once the program
+  //   has ended. One that raises ends the run.
   // Anything else raises TypeError (bad_stdio) before anything runs. The run's keys are its own,
   // and released when it returns, so one run's closed stdin is no other's.
   std::string run(const std::string &src, const std::string &dialect = "sexp",

@@ -162,6 +162,7 @@ struct run_stdio {
   PyObject *out = nullptr; // null: sys.stdout at each write
   PyObject *err = nullptr; // null: sys.stderr at each write
   PyObject *in_iter = nullptr;
+  int pid = -1;             // the run's program: once it has ended, stdin is asked no more
   std::deque<value_t> held; // read from `in`, not yet fed
   bool in_read = false;     // `in` has nothing more
   bool in_closed = false;
@@ -189,13 +190,45 @@ PyObject *py_text(const std::string &s) {
   return PyUnicode_DecodeUTF8(s.data(), static_cast<Py_ssize_t>(s.size()), "surrogateescape");
 }
 
+// Whether `o` is a binary stream (io.BufferedIOBase or io.RawIOBase: io.BytesIO,
+// sys.stdout.buffer, a file opened 'wb'), whose write() takes bytes only.
+bool binary_stream(PyObject *o) {
+  PyObject *io = PyImport_ImportModule("io");
+  if (io == nullptr) {
+    PyErr_Clear();
+    return false;
+  }
+  bool binary = false;
+  for (const char *base : {"BufferedIOBase", "RawIOBase"}) {
+    PyObject *cls = PyObject_GetAttrString(io, base);
+    const int is = cls != nullptr ? PyObject_IsInstance(o, cls) : -1;
+    Py_XDECREF(cls);
+    if (is < 0)
+      PyErr_Clear();
+    if (is > 0) {
+      binary = true;
+      break;
+    }
+  }
+  Py_DECREF(io);
+  return binary;
+}
+
 // One stdout or stderr message to `target`: a stream's write() (a bytes message to its .buffer
-// where it has one, after flushing its text), or a callable's call. False, the Python error set,
-// when it raised.
-bool write_py(PyObject *target, const value_t &msg) {
+// where it has one, after flushing its text; every message as its bytes to a binary stream), or a
+// callable's call. False, the Python error set, when it raised. The caller holds `target`.
+bool write_py(PyObject *target, const value_t &msg, bool binary) {
   const std::string data = stdio_payload(msg);
   const bool bytes = payload_is_bytes(msg);
   PyObject *write = PyObject_GetAttrString(target, "write");
+  if (write != nullptr && binary) {
+    PyObject *arg = PyBytes_FromStringAndSize(data.data(), static_cast<Py_ssize_t>(data.size()));
+    PyObject *r = arg != nullptr ? PyObject_CallFunctionObjArgs(write, arg, nullptr) : nullptr;
+    Py_XDECREF(arg);
+    Py_DECREF(write);
+    Py_XDECREF(r);
+    return r != nullptr;
+  }
   if (write == nullptr) {
     PyErr_Clear();
     PyObject *arg =
@@ -256,13 +289,18 @@ bool write_run_output(run_stdio &s) {
         s.pump.note_lost(msgs.size()); // nowhere to write them (pythonw has no sys.stdout)
         continue;
       }
+      // Held for the batch: a write() may rebind sys.stdout, dropping the stream's last other
+      // reference.
+      Py_INCREF(target);
+      const bool binary = !PyCallable_Check(target) && binary_stream(target);
       for (const value_t &m : msgs)
-        if (!write_py(target, m)) {
+        if (!write_py(target, m, binary)) {
           const char *who = n == stdio_name::out ? "Exec.run: stdout" : "Exec.run: stderr";
           s.failure = std::make_exception_ptr(take_py_exception(who));
           s.pump.close_out(n, "error", std::string(who) + " raised");
           break;
         }
+      Py_DECREF(target);
     }
   }
   s.writing = false;
@@ -291,6 +329,13 @@ bool stdin_item(PyObject *item, std::deque<value_t> &held) {
   return false;
 }
 
+// Whether `in` is read an item at a time (an iterable, not a str or bytes): its next item may
+// block (input(), a terminal, a queue), so it is asked only while a program waits on stdin.
+bool stdin_is_iterable(const run_stdio &s) {
+  return s.in != nullptr && !PyUnicode_Check(s.in) && !PyBytes_Check(s.in) &&
+         !PyByteArray_Check(s.in);
+}
+
 // Read the next messages from `in`: all of a str or bytes at once (lines; 64 KiB chunks), or an
 // iterable's next item, one at a time, so a generator (or input()) is asked only as the program
 // reads.
@@ -310,7 +355,14 @@ void read_stdin(run_stdio &s) {
     while (at < all.size()) {
       std::size_t end = all.find('\n', at);
       end = end == std::string_view::npos ? all.size() : end + 1;
-      end = std::min(end, at + kStdioCapacityBytes); // a longer line is cut, as an edge cuts it
+      if (end - at > kStdioCapacityBytes) {
+        // A longer line is cut, as an edge cuts it, but between characters: the text is a str's,
+        // so each piece stays text a strict stream can write.
+        end = at + kStdioCapacityBytes;
+        for (int back = 0; back < 3 && (static_cast<unsigned char>(all[end]) & 0xC0) == 0x80;
+             ++back)
+          --end;
+      }
       s.held.push_back(value_t(std::string(all.substr(at, end - at))));
       at = end;
     }
@@ -345,17 +397,31 @@ void read_stdin(run_stdio &s) {
     s.failure = std::make_exception_ptr(take_py_exception("Exec.run: stdin"));
 }
 
-// One pass of the pump: stdin read and fed while a program uses it and it has room, then the
-// output written. True when anything moved.
+// Whether the run's program has ended: its stdin is asked no more.
+bool run_program_ended(const run_stdio &s) {
+  if (s.pid < 0)
+    return false;
+  const std::optional<process_info> info = s.sched.get_process_info(s.pid);
+  return !info || is_finished(info->status);
+}
+
+// One pass of the pump: the output written, then stdin read and fed while a program uses it and it
+// has room. The output goes first, so a prompt reaches its stream before stdin is asked for the
+// answer (a driver that waits for the prompt before it answers would wait for good). True when
+// anything moved.
 bool pump_run_stdio(run_stdio &s) {
-  bool moved = false;
-  if (!s.in_closed && !s.failure && s.pump.stdin_used()) {
+  bool moved = write_run_output(s);
+  if (!s.in_closed && !s.failure && !run_program_ended(s) && s.pump.stdin_used()) {
     if (s.sched.channel_closed(s.pump.key(stdio_name::in)) != nullptr) {
       s.in_closed = true; // a program closed its stdin: read no more
       s.held.clear();
     } else {
-      // The next message is read only once stdin holds none for the program.
-      if (s.held.empty() && !s.in_read && !s.pump.pending(stdio_name::in))
+      // The next message is read only once stdin holds none for the program, and an iterable's
+      // next item only while a process waits on stdin (never ahead of a read, never after the
+      // last one).
+      if (s.held.empty() && !s.in_read && !s.pump.pending(stdio_name::in) &&
+          (!stdin_is_iterable(s) ||
+           s.sched.get_channel_stats(s.pump.key(stdio_name::in)).receivers > 0))
         read_stdin(s);
       if (!s.held.empty() && s.pump.feed(s.held) > 0)
         moved = true;
@@ -366,7 +432,7 @@ bool pump_run_stdio(run_stdio &s) {
       }
     }
   }
-  return write_run_output(s) || moved;
+  return moved;
 }
 
 // Whether `o` can take a program's output: a stream with write(), or a callable.
@@ -1465,6 +1531,7 @@ std::string Exec::run(const std::string &src, const std::string &dialect, PyObje
   // killed process's exit error; with step_tokens = 0 on the tree, execute() throws it here
   // instead (nothing to clean up yet). Either way run() raises with the parse error's message.
   const int pid = sched.execute(src, opts);
+  stdio.pid = pid;
 
   // Drive the private scheduler to completion. A purely synchronous program finishes in the first
   // slice; a program that parks (await / an async fn) yields, and the pump waits for a kernel to
