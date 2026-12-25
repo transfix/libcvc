@@ -38,9 +38,11 @@
 // What is checked, before anything starts, in this order: ARGS is a list of at most 256 strings,
 // 32 KiB in all, with no NUL (TypeError, ValueError); the program and ARGS match one of the host's
 // lines (PermissionError, naming why not); each {path} argument resolves under the working folder
-// (PermissionError); the document has fewer than --proc-max-live programs running and started
-// fewer than --proc-rate in the last minute (RuntimeError). Every refusal is an exception the
-// document can catch.
+// (PermissionError); on Windows, on a line that bounds its arguments, no argument holds a character
+// that a program reading the ANSI code page gets as ASCII punctuation or a space
+// (cvc::process::best_fit_ascii; PermissionError); the document has fewer than --proc-max-live
+// programs running and started fewer than --proc-rate in the last minute (RuntimeError). Every
+// refusal is an exception the document can catch.
 //
 // What a program gets: no shell; on Windows no batch file; its stdin, stdout and stderr and no
 // other descriptor or handle; a group of its own that is stopped with it; and a clean environment:
@@ -101,7 +103,9 @@ inline constexpr const char *kProcAllowAnyFlag = "--proc-allow-any";
 // One --proc-* flag of kProcValueFlags with its value, into `config`: "" or what is wrong with the
 // value (a limit's number or size, read as a policy file's line reads it). A line or a file is
 // only kept here; enable_proc reads it. A --proc-allow or --proc-env value is UTF-8: on Windows,
-// where a host's argv is in the ANSI code page, its text is found again in the wide command line.
+// where a host's argv is in the ANSI code page, a value that is one of the process's arguments is
+// found again in the wide command line, and is an error where that can't be done (not there, or
+// two different arguments that read the same in the code page).
 std::string apply_proc_flag(ProcHostConfig &config, const std::string &flag,
                             const std::string &value);
 
@@ -111,7 +115,9 @@ std::string proc_flags_help();
 // Turn programs on for documents run in `app`, as `config` says. Call once at setup, before
 // load(); a config that is not enabled does nothing. Returns "" or what is wrong (a line whose
 // program is not found or whose words do not parse, an unreadable or bad policy file, a bad
-// environment name); nothing is turned on then. A second call replaces the first.
+// environment name; on Windows, a process whose own arguments hold a --proc-* flag and whose C
+// runtime split its command line differently from its wide form, as U+3000 or U+FF02 make it);
+// nothing is turned on then. A second call replaces the first.
 std::string enable_proc(cvc::app &app, const ProcHostConfig &config);
 
 // Turn `app`'s off again: programs built afterwards get no proc-* verbs, and a call to one bound

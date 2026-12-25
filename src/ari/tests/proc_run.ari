@@ -2,7 +2,9 @@
 # document runs proc_echo (src/cvc/tests/proc_echo.cpp) under the host's --proc-allow lines.
 # ctest runs it twice (src/ari/CMakeLists.txt):
 #   ari_proc_run      --set proc_echo=PATH and lines for PATH (print {word}, echo, exit {int},
-#                     sleep {int}, env {word}), --proc-env CVC_PROC_RUN_TEST=yes
+#                     sleep {int}, env {word}), --proc-env CVC_PROC_RUN_TEST=yes, and two values
+#                     outside Windows' ANSI code page: CVC_PROC_RUN_TEXT='café 日本' and
+#                     --proc-env=CVC_PROC_RUN_JOIN=Łęczyca
 #   ari_proc_run_off  no --proc-* flag: the host has no proc-run, so `ari test` refuses this
 #                     document, whose tests call it, and says so (the ctest checks that line).
 #                     ProcRunDocument.WithoutAFlagThereIsNoProcRun checks (has? "proc-run") is
@@ -71,6 +73,13 @@ tests:
     (if (on)
       (begin
         (assert (= (get-attr (proc-run (echo) (list "env" "CVC_PROC_RUN_TEST")) "stdout") "yes\n"))
+        ; On Windows the host's argv reads them 'caf\xe9 ??' and 'Leczyca': found again wide.
+        (assert (= (get-attr (proc-run (echo) (list "env" "CVC_PROC_RUN_TEXT")) "stdout")
+                   "café 日本\n")
+                "a value outside the code page arrives as given")
+        (assert (= (get-attr (proc-run (echo) (list "env" "CVC_PROC_RUN_JOIN")) "stdout")
+                   "Łęczyca\n")
+                "--proc-env=NAME=VALUE too, where the code page reads it as plain ASCII")
         (assert (= (get-attr (proc-run (echo) (list "env" "CVC_PROC_RUN_TEST")
                                        (dict "env" (list "PATH")))
                              "stdout")

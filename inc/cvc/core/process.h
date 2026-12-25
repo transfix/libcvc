@@ -73,9 +73,11 @@ bool is_windows_batch_file(const std::filesystem::path &path);
 // best-fit conversion: in code page 1252, U+FF0F as '/', U+FF3C as '\', U+FF0E as '.', U+FF1A as
 // ':', U+FF0D as '-' and U+FF02 as '"'. A check made on the UTF-8 text does not hold for what such
 // a program reads, so a policy refuses the argument. Checked in the process's code page and the
-// system's (a program without a UTF-8 manifest gets the system's). 0 when there is none (a letter
-// or digit, or '?' for a character the code page lacks, is no such character), and always on
-// POSIX, where a program gets its arguments' bytes as they are.
+// system's (a program without a UTF-8 manifest gets the system's). 0 when there is none, and
+// always on POSIX, where a program gets its arguments' bytes as they are. A letter or digit, or '?'
+// for a character the code page lacks, is let through (refusing those would refuse every accented
+// name in code page 932): such a program may read a {path} as the name of something else, a link
+// whose name is those letters ('ｌｎ' as 'ln') among them (ARIADNE_STDIO.md 5.10).
 char32_t best_fit_ascii(std::string_view arg);
 
 // ---- finding a program -----------------------------------------------------------------------
@@ -104,7 +106,8 @@ struct RunRequest {
   std::size_t max_output = 1u << 20; // bytes kept of each of stdout and stderr
   double kill_grace = 2;             // POSIX: seconds from SIGTERM to SIGKILL when it is stopped
   // Tests only: on Linux, the child skips close_range and closes what /proc/self/fd lists, as it
-  // does where close_range fails (a kernel before 5.9, a seccomp filter), so that path is run.
+  // does where close_range fails (a kernel before 5.9, a seccomp filter), so that path is run; and
+  // where the listing fails it exits (127) rather than close by a loop that would hide it.
   bool close_by_listing = false;
 };
 

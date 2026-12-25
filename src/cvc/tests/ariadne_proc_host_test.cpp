@@ -65,17 +65,20 @@ std::string echo() {
 }
 
 // A link to the folder `target` at `link`: a symbolic link on POSIX, a junction on Windows (which
-// needs no privilege). False where none can be made.
+// needs no privilege). False, and a failure of the test, where none can be made.
 bool dir_link(const fs::path &link, const fs::path &target) {
 #if defined(_WIN32)
   const std::wstring cmd =
       L"cmd /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >NUL 2>&1";
-  return _wsystem(cmd.c_str()) == 0;
+  const bool made = _wsystem(cmd.c_str()) == 0;
 #else
   std::error_code ec;
   fs::create_directory_symlink(target, link, ec);
-  return !ec;
+  const bool made = !ec;
 #endif
+  if (!made)
+    ADD_FAILURE() << "no link could be made at " << link.string();
+  return made;
 }
 
 // A script's string for `s` (no quote or backslash in what these tests pass).
@@ -487,12 +490,27 @@ TEST(ProcRunVerb, APathIsCheckedFromEachPlaceInItsText) {
   const std::string in = " (dict \"cwd\" \"cvc_proc_host_paths\"))";
   EXPECT_EQ(refusal(h, "(proc-run " + p + " (list \"argv\" \"out_a.png\")" + in), "\"ok\"");
   EXPECT_EQ(refusal(h, "(proc-run " + p + " (list \"argv\" \"--out=a.png\")" + in), "\"ok\"");
-  if (dir_link(here / "out_x", outside) && dir_link(here / "x", outside)) {
-    EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"argv\" \"out_x/y.png\")" + in),
-                    "PermissionError: ")); // out_x leads out
-    EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"argv\" \"--out=x/y.png\")" + in),
-                    "PermissionError: ")); // x leads out
+  // out_x alone leads out, and x beside it is a plain folder: the argument is checked as the
+  // program reads it ('out_x/y.png'), not only from where {path} starts ('x/y.png').
+  fs::create_directories(here / "x");
+  if (dir_link(here / "out_x", outside)) {
+    const std::string why = refusal(h, "(proc-run " + p + " (list \"argv\" \"out_x/y.png\")" + in);
+    EXPECT_TRUE(has(why, "PermissionError: ") && has(why, "'out_x/y.png'")) << why;
   }
+  fs::remove_all(here / "x", ec);
+  if (dir_link(here / "x", outside)) // now x leads out
+    EXPECT_TRUE(has(refusal(h, "(proc-run " + p + " (list \"argv\" \"--out=x/y.png\")" + in),
+                    "PermissionError: "));
+#if defined(_WIN32)
+  // A cwd component with ':': "o::$INDEX_ALLOCATION" is a stream of o, which opens where o leads.
+  if (dir_link(here / "o", outside)) {
+    const std::string why = refusal(h, "(proc-run " + p +
+                                           " (list \"argv\" \"out_a.png\") (dict \"cwd\" "
+                                           "\"cvc_proc_host_paths/o::$INDEX_ALLOCATION\"))");
+    EXPECT_TRUE(has(why, "PermissionError: ") && has(why, "cwd: ") && has(why, "holds ':'")) << why;
+  }
+  fs::remove(here / "o", ec);
+#endif
   fs::remove(here / "out_x", ec);
   fs::remove(here / "x", ec);
   fs::remove_all(here, ec);
@@ -703,6 +721,10 @@ TEST(ProcRunDocument, AGuestAndItsChildrenHaveNone) {
       const bool *b = std::get_if<bool>(&s.reply().v);
       guest_has = s.failed() ? s.error() : !b ? se::to_string(s.reply()) : *b ? "true" : "false";
       s.call("spawn", {se::value_t(child("t.guest"))});
+    } else if (n == 2) {
+      s.call("spawn-isolated", {se::value_t(child("t.isolated"))});
+    } else if (n == 3) { // a child's child
+      s.call("spawn", {se::value_t("(spawn " + dsl_string(child("t.grand")) + ")")});
     } else {
       s.finish();
     }
@@ -710,9 +732,14 @@ TEST(ProcRunDocument, AGuestAndItsChildrenHaveNone) {
   ari::ActivationOptions opt;
   opt.on_done = [&](const ari::ActivationOutcome &) { ended = true; };
   lane.start(a, std::move(opt));
-  ASSERT_TRUE(drain_until(art, [&] { return ended && !tree("ui.g.t.guest").value().empty(); }));
+  ASSERT_TRUE(drain_until(art, [&] {
+    return ended && !tree("ui.g.t.guest").value().empty() &&
+           !tree("ui.g.t.isolated").value().empty() && !tree("ui.g.t.grand").value().empty();
+  }));
   EXPECT_EQ(guest_has, "false");
   EXPECT_EQ(tree("ui.g.t.guest").value(), "none unbound") << "a guest's child";
+  EXPECT_EQ(tree("ui.g.t.isolated").value(), "none unbound") << "its spawn-isolated child";
+  EXPECT_EQ(tree("ui.g.t.grand").value(), "none unbound") << "its child's child";
   EXPECT_EQ(ari::proc_host_status(app).starts, 1u) << "only the document's child ran it";
 }
 
