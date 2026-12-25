@@ -891,7 +891,9 @@ SH17d's readers read from memory (4.6).
 - FreeBSD: Capsicum's `cap_enter()`.
 
 Both apply after the warm-up. Neither is tested until a BSD CI leg runs SH17e's probes; until
-then the badge says *not isolated* there. NetBSD and Haiku have no equivalent.
+then the badge says *not isolated* there. They are compiled into ari-sandbox, but the launcher
+does not ask for them until a BSD CI job runs them (SH17e-5, 5.7). NetBSD and Haiku have no
+equivalent.
 
 **Where no OS confinement exists** (SH17-Q9): NetBSD, Haiku, an untested BSD, or a Linux with none
 of user namespaces, seccomp or Landlock. The application runs in process under SH12, and its badge
@@ -3322,6 +3324,50 @@ files, writes, sockets, processes and the pasteboard, but not two things:
 - Signing with the app, with the hardened runtime and no JIT entitlement (4.7), in the packaging.
 - kqueue's `EVFILT_PROC` for the exit (4.8): the launcher still reaps with `waitpid`.
 - A CPU cap: macOS has no per-process cap the shell can set.
+
+**SH17e-5, OpenBSD and FreeBSD.** Code only, as section 5's row says: no CI job runs on a BSD
+(the BSDs are built only by `publish-cvcpkg.yml`, on cvcpkg's builders, and not tested there).
+ari-sandbox's `confine.cpp`, with the comments in `sandbox_confine.h` and `sandbox_process.cpp`.
+
+- **What the process applies**, at its warm-up's end, when told `--confine`:
+  - OpenBSD: `unveil("/", "")` and `unveil(NULL, NULL)`, so no file is visible and the unveil is
+    locked, then `pledge("stdio", NULL)`. The unveil comes first, since a process pledged to
+    `stdio` may not call it. `stdio` leaves the descriptors it has, memory that is not
+    executable, threads, the clock and signals to itself. Any other call kills it (`SIGABRT`).
+  - FreeBSD: `cap_enter()`. Capability mode has no global namespace: no path, no address to
+    connect to, no other process by its pid. The descriptors it has keep working.
+  - A call that fails stops the process before its `Hello`, *ari-sandbox: it could not be
+    confined: ...* on its log, as on Linux.
+- **Compiled, not asked for** (the coordinator's ruling, 2026-12-19; Joe can overturn it). The
+  launcher does not pass `--confine` on OpenBSD or FreeBSD until a BSD CI job runs them. No build
+  has run either, and each kills or cripples the process at its first call outside what it
+  allows, which can come mid-run, not only before `Hello`. The badge says *not isolated* either
+  way, so asking for them would promise the user nothing and could break own-process documents
+  there at the next release. `platform_confines()` stays false: the process runs unconfined, and
+  `confined()` and `sandbox_processes_confined()` stay false. Nothing changes on any platform.
+- **The test**, for the BSD job when there is one:
+  `OnOpenBsdAndFreeBsdItConfinesItselfUnchecked` asks for the confinement itself (`--confine`
+  in `SandboxOptions::extra_args`) and checks the process runs and is not `confined()`. Reading
+  the user's file is refused on FreeBSD (`ECAPMODE`), and the process still answers; on OpenBSD
+  the pledge kills it, *it crashed (signal 6, SIGABRT)*. A process the launcher starts as it
+  would, `confine` on, is not asked there and reads the file.
+
+**Not yet seen.** No BSD here and none in CI: this part is checked syntax-only, by clang against
+stub headers (`cap_enter`; `pledge` and `unveil`). Its first compile on a BSD is the next
+release's `publish-cvcpkg.yml`.
+
+**Left for later**, each with a BSD CI job:
+
+- The job itself, which runs SH17e's probes; then the launcher asks for the confinement there,
+  and the shell's check at `Hello` makes `confined()` true. From outside: FreeBSD's `kinfo_proc`
+  says capability mode (`KI_CRF_CAPABILITY_MODE`); OpenBSD's says the process has pledged
+  (`PS_PLEDGE`, `ps`'s `p`).
+- What capability mode does not refuse: a fork (its exec, which needs a path, is refused) and
+  executable memory. The probes will show both.
+- A memory limit: none is set on the BSDs, where the launcher sets no `RLIMIT_DATA` (Linux's
+  `prlimit`).
+- 4.2's record of the children (`ChildRecord`, macOS's) on the BSDs: there too a child dies with
+  the shell only by its pipe's end of file. A child's start time is in `kinfo_proc`.
 
 **SH17e-6, the settings** (SH17-Q9, SH17-Q10). Built after SH17d-8, against
 `sandbox_processes_confined()`, not a list of platforms, so SH17e-2 (Linux) and SH17e-4 (macOS)

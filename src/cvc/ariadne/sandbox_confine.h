@@ -50,7 +50,13 @@
 //   - its death with the shell rests on its pipe's end of file, which a compromised process can
 //     ignore: each launcher records its children's pids and start times (ChildRecord), and the
 //     next launcher to start kills those a shell that is gone left running.
-// Elsewhere nothing yet: platform_confines() is false.
+// OpenBSD and FreeBSD (SH17e-5):
+//   - told --confine, ari-sandbox confines itself after its warm-up: on OpenBSD an empty unveil,
+//     locked, then pledge("stdio"); on FreeBSD capability mode (cap_enter);
+//   - the launcher does not tell it so until a BSD CI job runs the probes (the coordinator's
+//     ruling, 2026-12-19): no build has run it, and either kills or cripples the process at its
+//     first call outside what it allows. platform_confines() is false there.
+// Elsewhere (NetBSD among them) nothing: platform_confines() is false.
 #ifndef CVC_ARIADNE_SANDBOX_CONFINE_H
 #define CVC_ARIADNE_SANDBOX_CONFINE_H
 
