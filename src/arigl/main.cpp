@@ -2342,6 +2342,14 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     // Where the user asked to start, and whether the relay has placed them (said once).
     cvc::ariadne::spawn_hint asked;
     bool placed = false;
+    // The relay's port, asked off the frame's thread before the session dials (cvc::tcp_answers):
+    // a relay that does not answer costs no frame, and the user walks locally meanwhile. The
+    // thread is detached; a leave before it ends drops its answer.
+    struct probe_state {
+      std::atomic<bool> done{false};
+      std::string error;
+    };
+    std::shared_ptr<probe_state> probe;
   } handover;
   if (!conf.active && (o.command == "run" || o.command == "snapshot")) {
     handover.sha256 = cvc::ariadne::conference::file_sha256(o.doc);
@@ -2383,6 +2391,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     if (handover.leave) {
       handover.leave = false;
       handover.pending.reset();
+      handover.probe.reset();
       if (world_conf) {
         cvc::physics::body_state at;
         const bool back_there = world_conf->user_pose(at) && same_world();
@@ -2400,6 +2409,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         handover.paused = false;
         if (back_there)
           rt.set_local_walk_start(at);
+        else
+          rt.set_local_walk_respawn(); // another document's room: its poses mean nothing here
         rt.set_local_walk(walk); // the user is made again at the next frame
         if (back_there)
           std::fprintf(stderr,
@@ -2407,10 +2418,38 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
                        "where the relay had them\n",
                        at.position.x, at.position.y);
         else
-          std::fprintf(stderr, "arigl: world link: the user is back in the local holon\n");
+          std::fprintf(stderr, "arigl: world link: the user is back in the local holon, at one of "
+                               "its spawns\n");
       }
     }
+    bool dial = false;
     if (handover.pending) {
+#ifdef __EMSCRIPTEN__
+      dial = true; // a page has one thread, and no socket to ask with
+#else
+      if (!handover.probe) {
+        auto p = std::make_shared<world_handover::probe_state>();
+        handover.probe = p;
+        std::thread([p, url = handover.pending->url] {
+          p->error = cvc::tcp_answers(url, std::chrono::milliseconds(8000));
+          p->done.store(true, std::memory_order_release);
+        }).detach();
+      }
+      if (handover.probe->done.load(std::memory_order_acquire)) {
+        const std::string why = handover.probe->error;
+        handover.probe.reset();
+        if (why.empty()) {
+          dial = true;
+        } else {
+          handover.failed = "could not reach " + handover.pending->url + ": " + why;
+          handover.pending.reset();
+          std::fprintf(stderr, "arigl: world link: %s; the user walks locally\n",
+                       handover.failed.c_str());
+        }
+      }
+#endif
+    }
+    if (dial) {
       const cvc::ariadne::conference::relay_join j = std::move(*handover.pending);
       handover.pending.reset();
       // Where the user stands, to ask the relay to start them there (spawn_near).

@@ -2903,7 +2903,8 @@ scene:
   `AppRuntime` with no `SceneAdapter` (`ari`, `ari test`, pycvc's headless `AriApp`, `arix`)
   builds the world from the scene alone and steps it on the clock in `drain()`, on real time; a
   paused clock with step requests, or lockstep, makes that deterministic. Nothing is drawn, and a
-  scene with no world still loads with "scene ignored". The same document reaches the same world
+  scene with no world still loads with "scene ignored" (unless `requires:` lists `gl.scene` as
+  optional, §5.7). The same document reaches the same world
   state drawn or not, bit for bit (`cvcgl_ariadne_physics`). A geometry node's body, a
   `generated_world` node's and a data node's run headless; another custom node's needs a
   renderer. `AppRuntime::scene_world()` is the world it runs.
@@ -8415,7 +8416,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   (`<sub>.ariadne.scene` is `1`). `view: window` on the `load:` says so, the default; `view: main`
   puts it in the document's main view once, as its front application (§6.8, *The main view*), and
   then `<sub>.ariadne.scene` is `main`. A host that draws no mounted scene warns that it is not
-  drawn (its world still runs). A `load:` under `repeat:` has a scene per instance, each at its
+  drawn (its world still runs), but for a module that lists `gl.scene` as optional on a host
+  with no scene at all, whose optional entry's warning says so already. A `load:` under
+  `repeat:` has a scene per instance, each at its
   instance's sub-prefix (`includes.<as>.<i>`, or the one its `as:` tokens make), realized as the
   instance appears and taken down as it goes; the main view does not show one.
 - **Its world** steps on a world clock of its own, at its `clock: hz`, else at the rate of the
@@ -9078,7 +9081,11 @@ processes.max    the most such processes at once (16); past it, a document is re
   each write the shell makes there. What the process writes comes back through the shell's write
   gate, which takes a write only under the application's own subtree, never to a key the shell
   owns there (`tree.*`, `ariadne.*`, `args`, `argv`, and while a world runs `scene.world`,
-  `physics`, `vehicles`, `entities` and `spawns`), never a delegation, a flag or a comment, a value
+  `physics`, `vehicles`, `entities` and `spawns`) but a value on its own windows' `open` and its
+  own tab sets' `tab` (`tree.<id>.open`, `tree.<id>.tab`) and, while its world runs, on one of the
+  world's inputs (`world_inputs.h`: what a document writes and the world reads, such as
+  `vehicles.spawn.request`), as the application sets them in the shell's own process; never a
+  delegation, a flag or a comment, a value
   of at most 1 MiB of a plain type, within the application's memory cap, and through a settings
   hole only when `access.settings` grants the setting read-write. A refused write is counted and
   posted once (*&lt;name&gt;: it was refused &lt;why&gt; (&lt;key&gt;)*); one under its subtree is
@@ -11461,8 +11468,11 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   - **Who has one.** arigl, where it walks the user alone in the document's world (its `world:`
     has `avatars:`, or `--walk`). Elsewhere, and with no user walking, `relay-open` refuses it.
     One link holds the user at a time, and never a call's link.
-  - **Joining.** The user leaves the local holon, and arigl joins the room as them (`name`, else
-    `CVC_ARIADNE_NAME`, else `guest`), as its conference mode would. The relay places them at one
+  - **Joining.** arigl first asks the relay's port off the frame's thread, while the user walks
+    locally and the link's `state` is `connecting`; a relay that does not answer within 8 s ends
+    the link, with why, and no frame waits for it. Then the user leaves the local holon, and
+    arigl joins the room as them (`name`, else `CVC_ARIADNE_NAME`, else `guest`), as its
+    conference mode would. The relay places them at one
     of its spawns, or where they stood when the relay runs the same document (the room's
     `world_source` has the document's SHA-256) and its `spawns:` allow it (`near:`, below). The
     link's `state` is `joined` once the relay has placed them.
@@ -11471,7 +11481,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
     The room's scene, avatars and vehicles are drawn as a conference draws them.
   - **Leaving.** `relay-close`, the document loading again, or the link ending puts the user back
     in the local holon: where the relay last had them when the room runs the same document, else
-    where they left it. A link the relay has been gone from for 20 s has `ended` (it dials again
+    at one of the document's spawns. A link the relay has been gone from for 20 s has `ended` (it dials again
     meanwhile).
   - **Not yet.** With the same document, the document's own scene and vehicles are still drawn
     under the room's (paused, so they hold still).
@@ -11628,6 +11638,20 @@ In an Ariadne document's action lane, the network verbs are (from
   `url-decode` core builtins if you need them directly. `auth`, `capture_auth` and credential
   values (`(dict "credential" NAME)` in a form or headers dict) use the host's credentials
   (§10.3).
+- **`max_bytes`** (an int of 1 or more) caps the reply's body, for a document that wants a small
+  file from a server it doesn't know (a `.well-known` JSON):
+  - A body longer than it fails the reply: `ok` is `#f`, `error` says the body is longer than
+    `max_bytes`, `status` and the headers are as they came, and `body` is empty.
+  - The host stops reading there and drops the connection. A `Content-Length` past it is
+    refused before any of the body is read.
+  - The count is of the body as the document gets it. Natively the host asks for gzip and
+    deflate and decodes them, as a browser does, where its libcurl has zlib (one without asks
+    for no encoding and passes a body through as it came), so a small compressed reply that
+    inflates past the cap is refused too.
+  - In the browser the host stops reading the fetch's stream at the cap; what had come in stays
+    the browser's.
+  - It is never above the host's own cap of 64 MiB, which holds without it. `http-upload` takes
+    it for its reply.
 - The reply is a dict with every key present:
 
   | key | what |
@@ -11709,7 +11733,7 @@ against a local test server. `ari snapshot` prints the programs' warnings after 
 | flag | what |
 |---|---|
 | `--net` | turn the network on (off by default); in a browser the page's own origin is allowed |
-| `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`) |
+| `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`); `https://*` allows any https origin at public addresses only (below); a socket's is `tcp://host:port` or `tcps://host:port`, or the wildcard `tcp://*` or `tcps://*` (§10.10) |
 | `--net-policy FILE` | read `allow`, `credential`, `user-links` and `media-relay` lines from `FILE` (repeatable; implies `--net`) |
 | `--credential-store S` | keep credentials across runs in `S` (implies `--net`; not in a browser) |
 | `--credential-env N=V` | credential `N` is the token in environment variable `V`, for this run (repeatable; a policy `credential` line must bind `N`; not in a browser) |
@@ -11898,7 +11922,32 @@ user-links allowlist                                 # the links a user types ke
 media-relay https://hub.example/media/ txwtf         # what a page can't read, through the hub
 ```
 
-Every origin a `credential` line names must also be allowed. A link the user types for the
+Every origin a `credential` line names must also be allowed.
+
+**Any public https server: `allow https://*`.** A document that reads a well-known file from any
+server of a kind (`https://<host>/.well-known/<name>`, the host from a public list or from the
+user) can't name each origin in advance. `allow https://*` (or `--net-allow 'https://*'`, or a
+grant) lets the http verbs and `fetch` request any https URL, but only from **public**
+addresses:
+- **The check is on each address** the URL's host resolves to, made as the host connects there,
+  for the first request and for each redirect hop. A public name that resolves to a loopback,
+  private, link-local, shared (CGNAT) or cloud-metadata address is refused (`ok` `#f`), and the
+  `error` names the line that would reach it.
+- **A line naming an origin keeps its own reach:** `allow https://hub.lan` reaches whatever
+  hub.lan resolves to, as before. A private address is reached through the wildcard never, but
+  through a line naming it, as `allow https://192.168.1.5:8443`.
+- **Not for credentials:** a `credential` line can't name `https://*`, and a request with `auth`
+  or `capture_auth` needs its origin's own line, so a host's token never goes where only the
+  wildcard reaches.
+- **Not for everything else:** WebSockets, `open-url`, the shell's links and a relay need their
+  origins' own lines.
+- **Only for https:** there is no `http://*`.
+- **The transport checks it,** as libcurl does natively, going direct, past any proxy. A
+  transport that can't check addresses gets no such request.
+- **In a browser,** whose page can't see the addresses, `https://*` admits nothing, and the host
+  says so on the page's console.
+
+A link the user types for the
 shell's main window (§5.31) is fetched past the allowlist, as an address bar's is, with no
 credential; `user-links allowlist` keeps it to the allowlist as everything else is, and
 `user-links any` says the default. A line saying `allowlist` holds over one saying `any`.
@@ -12609,6 +12658,66 @@ the cipher natively and, as a page would, in a wasm build under node. The ctests
 two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
 
 ---
+
+### 10.10 TCP and TLS sockets: the `net-*` verbs
+
+The `net-*` verbs keep a TCP connection open across ticks, plain (`tcp://host:port`) or TLS
+(`tcps://host:port`), to a server that speaks a line or binary protocol with no HTTP in front of
+it: an NMDC hub, IRC, a mail server for a test. They run on a connection engine of the host's own
+(ARIADNE_NET_ENGINE.md N4), made the first time a program connects, with one I/O thread of its
+own, so a program only queues and takes. Native hosts have them; a browser has no sockets, so
+`(has? "net-connect")` is false there.
+
+| verb | what |
+|---|---|
+| `(net-connect URL [OPTS])` | a handle (`"tcp:3"`) at once; it connects in the background, and its first event says how |
+| `(net-poll H [MAX])` | a list of the events in, at most `MAX` (all by default); never waits |
+| `(net-recv H [SECONDS])`, `net-recv-async` | the events in, waiting up to `SECONDS` (30) for one; an empty list when none came |
+| `(net-send H DATA)` | queue `DATA`, bytes or a string (as UTF-8), to go out; `#t`. Sends before `connected` go out once it is. An error once `H` is closed |
+| `(net-set-framing H FRAMING)` | `H`'s framing from the next byte not yet split; `#t` |
+| `(net-close H [FLUSH])` | close `H` (what is queued goes out first unless `FLUSH` is `#f`) and forget it; `#t` if it was open, never an error |
+| `(net-status H)` | `{state url peer local tls_version tls_peer_keyprint sent received unread reason message}`, or `nil` for a handle not there; `state` is `connecting`, `open` or `closed` |
+| `(net-open? H)` | whether `H` is connected and not closed |
+
+- An event is a dict:
+  - `{type "connected" info}`, where `info` is `{peer local tls_version tls_cipher tls_sni
+    tls_peer_sha256 tls_peer_keyprint}`;
+  - `{type "frames" data}`, `data` a list of bytes, one a frame;
+  - `{type "closed" reason message}`, the last. `reason` is one of the engine's:
+    `peer_closed`, `program`, `error`, `frame_too_long`, `resolve_failed`, `connect_failed`,
+    `connect_timeout`, `tls_handshake`, `tls_verify`, `pin_mismatch`, `address_refused`, ... and
+    `unread` when more than 16 MiB came that the program did not take.
+- `OPTS`:
+  - `framing`: `"raw"` (each read as it comes, the default), `(dict "delimiter" "|")` (frames
+    end at that byte, which they keep; NMDC's), or `(dict "length" 2)` (a 1-, 2- or 4-byte
+    big-endian length before each frame). The host splits the frames, so a program never joins
+    reads;
+  - `max_frame`: a longer frame closes the socket (`frame_too_long`); 65536 by default, at most
+    16 MiB;
+  - `timeout`: seconds to resolve and connect (10);
+  - `tls`, for `tcps://` only: `(dict "sni" NAME "pin" KEYPRINT "verify" V "ca" PATH)`.
+    `verify` is `"system"` (the default: the system's roots, and the host's name),
+    `"ca_file"` (the roots in `ca`, a file the document may read; `ca` alone means it) or
+    `"none"`. `pin` is a keyprint, `SHA256/` and 52 base32 digits (ADC's KEYP): the server's
+    certificate must have it, as well as passing `verify`. So `(dict "verify" "none" "pin" KP)`
+    trusts a self-signed server by its keyprint. Another key in `tls` is an error.
+- `H` is a handle string, so a program can keep it in state. An app has at most 64 open; a
+  socket's handle stays until `net-close`, even once it has closed.
+- **The policy.** A socket's origin needs its own `allow` line, or its scheme's wildcard
+  (`allow tcp://*`, `allow tcps://*`), and then each address its host resolves to is checked
+  before the host connects there:
+  - a wildcard, or a line naming a host, reaches public addresses only;
+  - a loopback, private, link-local, shared (CGNAT) or cloud-metadata address is reached only by
+    a line naming that very address and port: `allow tcp://192.168.1.5:411`, `allow
+    tcp://[::1]:411`. `allow tcp://localhost:411` reaches no local hub, since localhost is
+    private.
+
+  A line that names a host never reaches a private address, whatever the name resolves to, so a
+  hub on the LAN is allowed by its address, `allow tcp://192.168.1.5:411`, not by the hub's name.
+  So a name can't lead a socket somewhere its line didn't say. A refused address closes the
+  socket with `address_refused`, and its message names the line that would allow it.
+- Not sandbox-safe: a sandboxed document needs the verbs granted by name (the shell entry's
+  `verbs:`), and its principal's network allowing the origin.
 
 ## 11. Caveats — what is not yet wired
 

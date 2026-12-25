@@ -47,9 +47,13 @@ namespace net {
 // "Name: value" lines (the libcurl slist / fetch convention preserved end to end) — a host injects
 // auth here. `body` is empty for a GET; a non-empty body is sent with `method` (e.g. PUT/POST).
 // `follow_redirects` is decided by the CALLER (a credentialed request should not auto-follow — see
-// uri_http.cpp), never baked into the transport. `max_bytes` caps the buffered response so a chatty
-// endpoint cannot OOM the process (the curl backend aborts the transfer past it; the fetch backend,
-// which the browser has already loaded to memory, reports an error).
+// uri_http.cpp), never baked into the transport. `max_bytes` caps the response's body, as the
+// caller gets it (after any Content-Encoding is decoded: natively the transport asks for gzip and
+// deflate and decodes them, as a browser does, where its libcurl has zlib), so a chatty endpoint
+// cannot OOM the process: a
+// body past it fails the reply (ok false, `error` saying so, `status` and `headers` as they came,
+// no `body`). A Content-Length past it fails before the body is read, and the curl backend aborts
+// the transfer as the count passes it; the browser's fetch stops reading the stream there.
 struct HttpRequest {
   std::string url;
   std::string method;                          // "" => GET
@@ -67,6 +71,13 @@ struct HttpRequest {
   // someone else may end (an async call's kernel: its call's cancelled()) passes one. The
   // browser's fetch ignores it.
   std::function<bool()> cancelled;
+  // Asked, on the thread sending it, with each address (an IPv4 or IPv6 address, as text) the
+  // URL's host resolved to, before connecting there: "" lets it connect, anything else refuses
+  // that address, and when none is left the reply is a transport failure whose `error` is the
+  // last refusal. Only a transport that checks_addresses() honours it, and it then reaches the
+  // host directly, past any proxy. Empty: none. send(req, policy) sets it for a request (and each
+  // hop) that `allow https://*` alone admits (NetPolicy::allows_request).
+  std::function<std::string(const std::string &address)> address_refusal;
 };
 
 // One HTTP response. `ok` means the TRANSPORT succeeded (a request was made and a reply received) —
@@ -121,6 +132,9 @@ public:
   // Whether the transport follows redirects itself whatever follow_redirects says (the browser's
   // fetch). A policy-checked send cannot see those hops; see send(req, policy).
   virtual bool follows_redirects_itself() const { return false; }
+  // Whether the transport honours HttpRequest::address_refusal (libcurl's does). A request the
+  // policy admits for public addresses only is refused through one that does not.
+  virtual bool checks_addresses() const { return false; }
   // Whether the browser's same-origin rule holds for this transport's requests (the browser's
   // fetch): a reply from another origin that sends no CORS headers fails with no status, and the
   // caller never sees it. Such a host reaches those through a relay on its own origin
@@ -137,7 +151,9 @@ HttpResponse send(cvc::app &app, const HttpRequest &req);
 class NetPolicy; // net_policy.h
 
 // send(), checked against `policy`: a request whose URL's origin the policy does not allow is not
-// made, and the reply says so (ok false, status 0, `error` naming the origin). Redirects are
+// made, and the reply says so (ok false, status 0, `error` naming the origin). One that
+// `allow https://*` alone admits goes only to public addresses (its address_refusal, which the
+// transport must honour; through one that does not, it is refused), the hops too. Redirects are
 // followed here rather than by the transport, each hop checked the same way: a hop to an origin
 // the policy does not allow ends the request with that error, and a hop to another origin drops
 // the Authorization, Cookie and Proxy-Authorization headers. 303, and 301/302 after a POST, turn
