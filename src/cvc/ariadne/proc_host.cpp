@@ -15,11 +15,22 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h> // GetEnvironmentVariableW
+#endif
 
 namespace cvc {
 namespace ariadne {
@@ -64,10 +75,28 @@ std::shared_ptr<ProcHost> current(cvc::app &app) {
   return s.host;
 }
 
-std::string host_path() {
-  const char *p = std::getenv("PATH");
-  return p ? std::string(p) : std::string();
+// The host's own environment variable, in UTF-8 (on Windows read wide: the CRT's narrow copy is
+// in the ANSI code page).
+std::optional<std::string> host_env(const std::string &name) {
+#if defined(_WIN32)
+  std::wstring wname;
+  for (char c : name)
+    wname.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c))); // names are ASCII
+  const DWORD n = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
+  if (n == 0)
+    return GetLastError() == ERROR_ENVVAR_NOT_FOUND ? std::nullopt
+                                                    : std::optional<std::string>(std::string());
+  std::wstring w(n, L'\0');
+  const DWORD got = GetEnvironmentVariableW(wname.c_str(), w.data(), n);
+  w.resize(got < n ? got : 0);
+  return pr::path_utf8(fs::path(w));
+#else
+  const char *v = std::getenv(name.c_str());
+  return v ? std::optional<std::string>(v) : std::nullopt;
+#endif
 }
+
+std::string host_path() { return host_env("PATH").value_or(std::string()); }
 
 // Text a program wrote, as a DSL string: what is not UTF-8 replaced with U+FFFD.
 std::string as_text(const std::string &s) {
@@ -284,7 +313,7 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
   if (!opts.cwd.empty()) {
     if (std::string bad = pr::check_path_under(h->cwd, opts.cwd); !bad.empty())
       refuse(h, scope, program, argv.size(), "PermissionError", "cwd: " + bad);
-    dir = h->cwd / opts.cwd;
+    dir = h->cwd / pr::utf8_path(opts.cwd);
     std::error_code ec;
     if (!fs::is_directory(dir, ec))
       raise("ValueError", "cwd: '" + opts.cwd + "' is not a folder");
@@ -354,7 +383,7 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
     ProcEvent start;
     start.kind = ProcEvent::Kind::start;
     start.program = program;
-    start.path = req.program.string();
+    start.path = pr::path_utf8(req.program);
     start.scope = scope;
     start.line = line_text;
     start.unbounded = unbounded;
@@ -384,6 +413,8 @@ se::async_work proc_run_work(const std::shared_ptr<ProcHost> &h, const std::stri
     end.out_bytes = r.out.size();
     end.err_bytes = r.err.size();
     emit(h, end);
+    if (!r.error.empty()) // it ran, but how it ended is not known (its exit status was lost)
+      raise("RuntimeError", program + ": " + r.error);
     const auto stream = [binary](const std::string &s) {
       return binary ? se::make_bytes(s) : se::value_t(as_text(s));
     };
@@ -492,10 +523,7 @@ std::string enable_proc(cvc::app &app, const ProcHostConfig &config) {
     over(h->limits.kill_grace, l->kill_grace);
     over(h->limits.rate, l->rate);
   }
-  h->env = h->policy.environment([](const std::string &name) -> std::optional<std::string> {
-    const char *v = std::getenv(name.c_str());
-    return v ? std::optional<std::string>(v) : std::nullopt;
-  });
+  h->env = h->policy.environment(host_env);
   std::error_code ec;
   h->cwd = fs::current_path(ec);
   if (ec)
@@ -553,36 +581,33 @@ std::vector<std::string> proc_warnings(const ProcHostStatus &status, const std::
 }
 
 namespace {
-// Text from a document, for a log line: each control character (and DEL) as \xNN, a backslash
-// doubled, cut at `cap` bytes (not inside a UTF-8 sequence) with "..." after.
+// Text from a document, for a log line: each control character (C0, DEL, C1) and each byte that is
+// not UTF-8 as \xNN, a backslash doubled, cut at `cap` bytes (between characters) with "..." after.
 std::string loggable(std::string_view s, std::size_t cap) {
+  static const char hex[] = "0123456789abcdef";
   std::string out;
-  bool cut = false;
-  for (std::size_t i = 0; i < s.size(); ++i) {
-    const auto c = static_cast<unsigned char>(s[i]);
-    if (out.size() >= cap) {
-      cut = true;
+  for (std::size_t i = 0; i < s.size();) {
+    const std::size_t from = i;
+    const char32_t cp = cvc::text::decode(s, i);
+    const bool malformed = cp == cvc::text::kReplacement && i - from == 1;
+    std::string piece;
+    if (malformed || cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) {
+      for (std::size_t k = from; k < i; ++k) {
+        const auto c = static_cast<unsigned char>(s[k]);
+        piece += "\\x";
+        piece += hex[c >> 4];
+        piece += hex[c & 15];
+      }
+    } else if (cp == '\\') {
+      piece = "\\\\";
+    } else {
+      piece.assign(s.substr(from, i - from));
+    }
+    if (out.size() + piece.size() > cap) {
+      out += "...";
       break;
     }
-    if (c < 0x20 || c == 0x7f) {
-      static const char hex[] = "0123456789abcdef";
-      out += "\\x";
-      out += hex[c >> 4];
-      out += hex[c & 15];
-    } else if (c == '\\') {
-      out += "\\\\";
-    } else {
-      out += static_cast<char>(c);
-    }
-  }
-  if (cut) {
-    std::size_t at = out.size();
-    while (at > 0 && (static_cast<unsigned char>(out[at - 1]) & 0xC0) == 0x80)
-      --at; // a continuation byte: drop the sequence it ends
-    if (at > 0 && (static_cast<unsigned char>(out[at - 1]) & 0xC0) == 0xC0)
-      --at;
-    out.resize(at);
-    out += "...";
+    out += piece;
   }
   return out;
 }

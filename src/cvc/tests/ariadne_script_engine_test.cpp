@@ -667,6 +667,48 @@ TEST_F(ScriptEngineTest, MayCallNarrowsWhatACallReaches) {
   EXPECT_EQ(val(app, "ui.se.z"), "zed");
 }
 
+// ARIADNE_STDIO.md 5.10: an activation (a WASM guest's above all) never reaches a proc-* verb,
+// whatever its may_call allows, though the document's own programs have it.
+TEST_F(ScriptEngineTest, AnActivationNeverRunsPrograms) {
+  for (const bool narrowed : {false, true}) {
+    cvc::app app;
+    AppRuntime art(app, "ui.se");
+    ScriptLane &lane = art.use_script_engine(engine);
+    int ran = 0;
+    for (const char *verb : {"proc-run", "proc-run-async"})
+      art.register_function(verb, [&ran](std::span<const se::value_t>) -> se::value_t {
+        ++ran;
+        return se::value_t(std::string("ran"));
+      });
+    std::vector<std::string> got;
+    auto a = std::make_shared<ScriptedActivation>([&](ScriptSlice &s, int n) {
+      if (n > 0)
+        got.push_back(s.failed() ? s.error() : text_of(s.reply()));
+      if (n == 0) {
+        EXPECT_FALSE(s.call_now("proc-run", {})) << "call_now neither";
+        s.call("proc-run", {se::value_t(std::string("git"))});
+      } else if (n == 1) {
+        s.call("proc-run-async", {se::value_t(std::string("git"))});
+      } else {
+        s.finish();
+      }
+    });
+    ActivationOptions opt;
+    if (narrowed)
+      opt.may_call = [](const std::string &) { return true; }; // imports: that allow every call
+    bool ended = false;
+    opt.on_done = [&](const ActivationOutcome &) { ended = true; };
+    lane.start(a, std::move(opt));
+    drain_until(art, [&] { return ended; });
+    ASSERT_EQ(got.size(), 2u);
+    for (const std::string &g : got) {
+      EXPECT_NE(g.find("PermissionError"), std::string::npos) << g;
+      EXPECT_NE(g.find("never runs programs"), std::string::npos) << g;
+    }
+    EXPECT_EQ(ran, 0);
+  }
+}
+
 // await() parks the process until its future settles, costing nothing meanwhile; the next slice
 // gets the value.
 TEST_F(ScriptEngineTest, AnAwaitParksUntilItsFutureSettles) {
