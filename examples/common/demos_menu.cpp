@@ -119,8 +119,10 @@ std::vector<std::string> argv_for(const demo_entry &d) {
   // UTF-8, as spawn_detached reads it.
   std::vector<std::string> argv = {cvc::process::path_utf8(arigl), "run"};
   std::error_code ec;
-  if (fs::exists(CVC_EXAMPLES_COMPONENTS, ec)) // a build tree; installed, arigl finds its own
-    argv.insert(argv.end(), {"--component-path", CVC_EXAMPLES_COMPONENTS});
+  // The build tree's components, a narrow literal (the ANSI code page on Windows, as fs::path
+  // reads it); installed, arigl finds its own.
+  if (const fs::path components(CVC_EXAMPLES_COMPONENTS); fs::exists(components, ec))
+    argv.insert(argv.end(), {"--component-path", cvc::process::path_utf8(components)});
   argv.push_back(cvc::process::path_utf8(doc));
   return argv;
 }
@@ -133,7 +135,7 @@ void export_gallery() {
   if (catalog.empty())
     return;
 #ifdef _WIN32
-  _putenv_s("CVC_ARIGL_GALLERY", catalog.string().c_str());
+  _wputenv_s(L"CVC_ARIGL_GALLERY", catalog.c_str()); // wide: string() throws outside the code page
 #else
   setenv("CVC_ARIGL_GALLERY", catalog.string().c_str(), 1);
 #endif

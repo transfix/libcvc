@@ -17,9 +17,11 @@
 //   out N / err N   write N bytes ('x') to stdout / stderr
 //   print TEXT      write TEXT and a newline to stdout
 //   argv            write every argument after this one to stdout, each ended by a NUL, and stop
+//   argv-narrow     as argv, but as a C main() gets them: on Windows in the ANSI code page, which
+//                   Windows makes from the command line by best-fit conversion
 //   env NAME        write NAME's value (UTF-8, on Windows too) and a newline, or "<unset>"
 //   envall          write each environment variable's name, one a line, sorted
-//   cwd             write the working folder and a newline
+//   cwd             write the working folder (UTF-8, on Windows too) and a newline
 //   arg0            write its own argv[0] as it was given (UTF-8, on Windows too), and a newline
 //   fds             POSIX: write how many descriptors above 2 are open (up to the descriptor
 //                   limit), and a newline
@@ -150,6 +152,10 @@ int main(int argc, char **argv) {
       for (int k = i + 1; k < argc; ++k)
         write_all(stdout, argv[k], std::strlen(argv[k]) + 1);
       return 0;
+    } else if (op == "argv-narrow") { // main's own argv, the same split as argv's
+      for (int k = i + 1; k < argc; ++k)
+        write_all(stdout, argv[k], std::strlen(argv[k]) + 1);
+      return 0;
     } else if (op == "env") {
       const char *name = arg();
 #if defined(_WIN32)
@@ -190,9 +196,10 @@ int main(int argc, char **argv) {
       std::fflush(stdout);
     } else if (op == "cwd") {
 #if defined(_WIN32)
-      char buf[32768];
-      const DWORD n = GetCurrentDirectoryA(sizeof buf, buf);
-      std::printf("%.*s\n", static_cast<int>(n), buf);
+      static wchar_t buf[32768]; // read wide, written UTF-8
+      const DWORD n = GetCurrentDirectoryW(32768, buf);
+      const std::string u = utf8_of(n < 32768 ? buf : L"?");
+      std::printf("%s\n", u.c_str());
 #else
       char buf[4096];
       std::printf("%s\n", getcwd(buf, sizeof buf) ? buf : "?");

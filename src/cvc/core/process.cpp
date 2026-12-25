@@ -11,8 +11,10 @@
 // the program's own path and arguments, its output read and capped, a timeout, and SIGTERM before
 // SIGKILL. Which call each POSIX system takes: docs/roadmap/ARIADNE_STDIO.md 6.5.1.
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <cvc/core/process.h>
 #include <stdexcept>
@@ -23,7 +25,6 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <atomic>
 #include <initializer_list>
 #include <thread>
 #include <windows.h>
@@ -44,7 +45,6 @@
 #include <sys/syscall.h>
 #endif
 #if defined(__APPLE__)
-#include <cstdint>
 #include <mach-o/dyld.h>
 #elif defined(__FreeBSD__) || defined(__NetBSD__)
 #include <sys/sysctl.h>
@@ -294,6 +294,54 @@ bool is_windows_batch_file(const fs::path &path) {
   return ext == "bat" || ext == "cmd";
 }
 
+char32_t best_fit_ascii(std::string_view arg) {
+#if defined(_WIN32)
+  if (arg.empty())
+    return 0;
+  const int n =
+      MultiByteToWideChar(CP_UTF8, 0, arg.data(), static_cast<int>(arg.size()), nullptr, 0);
+  if (n <= 0)
+    return 0;
+  std::wstring w(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, arg.data(), static_cast<int>(arg.size()), w.data(), n);
+  // The code pages a narrow program may read in: this process's, and the system's, which a
+  // program without a UTF-8 manifest has whatever this process has.
+  UINT pages[2] = {GetACP(), 0};
+  DWORD system = 0;
+  if (GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT,
+                      LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                      reinterpret_cast<LPWSTR>(&system), sizeof system / sizeof(wchar_t)) > 0 &&
+      system != pages[0])
+    pages[1] = system;
+  for (std::size_t i = 0; i < w.size();) {
+    const bool pair = IS_HIGH_SURROGATE(w[i]) && i + 1 < w.size() && IS_LOW_SURROGATE(w[i + 1]);
+    const int units = pair ? 2 : 1;
+    const char32_t cp = pair ? 0x10000 + ((static_cast<char32_t>(w[i]) - 0xD800) << 10) +
+                                   (static_cast<char32_t>(w[i + 1]) - 0xDC00)
+                             : static_cast<char32_t>(w[i]);
+    if (cp >= 0x80)
+      for (const UINT page : pages) {
+        if (page == 0 || page == CP_UTF8)
+          continue;
+        char out[8];
+        const int bytes =
+            WideCharToMultiByte(page, 0, w.data() + i, units, out, sizeof out, nullptr, nullptr);
+        if (bytes != 1)
+          continue; // two bytes (a DBCS code page) or none: not one ASCII character
+        const unsigned char c = static_cast<unsigned char>(out[0]);
+        const bool alnum = (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z');
+        if (c < 0x80 && c != '?' && !alnum)
+          return cp;
+      }
+    i += static_cast<std::size_t>(units);
+  }
+  return 0;
+#else
+  (void)arg;
+  return 0;
+#endif
+}
+
 // ---- finding a program -------------------------------------------------------------------------
 
 fs::path find_program(const std::string &name, const std::string &path_list) {
@@ -385,12 +433,22 @@ std::wstring widen(const std::string &s) {
   return w;
 }
 
+// The system's message for `e`, in UTF-8 (FormatMessageW: the A form gives the ANSI code page).
 std::string win_error(DWORD e) {
-  char *msg = nullptr;
-  const DWORD n = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+  wchar_t *msg = nullptr;
+  const DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
                                      FORMAT_MESSAGE_IGNORE_INSERTS,
-                                 nullptr, e, 0, reinterpret_cast<char *>(&msg), 0, nullptr);
-  std::string s = n && msg ? std::string(msg, n) : "error " + std::to_string(e);
+                                 nullptr, e, 0, reinterpret_cast<wchar_t *>(&msg), 0, nullptr);
+  std::string s;
+  if (n && msg) {
+    const int m =
+        WideCharToMultiByte(CP_UTF8, 0, msg, static_cast<int>(n), nullptr, 0, nullptr, nullptr);
+    s.resize(static_cast<std::size_t>(m > 0 ? m : 0));
+    if (m > 0)
+      WideCharToMultiByte(CP_UTF8, 0, msg, static_cast<int>(n), s.data(), m, nullptr, nullptr);
+  }
+  if (s.empty())
+    s = "error " + std::to_string(e);
   if (msg)
     LocalFree(msg);
   while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == '.'))
@@ -665,6 +723,51 @@ bool spawn_detached(const std::vector<std::string> &argv) {
 
 namespace {
 
+#if defined(__linux__)
+// In the child, between fork and exec: close every descriptor from 4 up that /proc/self/fd lists
+// (CPython's _close_open_fds_safe), by open and getdents64 into a buffer on the stack, which are
+// async-signal-safe, unlike opendir. Bounded by what is open, not by the descriptor limit, which
+// can be 2^30. False when /proc can't be read.
+bool close_listed_from_4() {
+  const int dir = ::open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir < 0)
+    return false;
+  struct entry { // struct linux_dirent64
+    std::uint64_t ino;
+    std::int64_t off;
+    unsigned short reclen;
+    unsigned char type;
+    char name[1];
+  };
+  alignas(8) char buf[4096];
+  for (;;) {
+    const long n = syscall(SYS_getdents64, dir, buf, sizeof buf);
+    if (n < 0) {
+      ::close(dir);
+      return false;
+    }
+    if (n == 0)
+      break;
+    for (long at = 0; at < n;) {
+      const entry *e = reinterpret_cast<const entry *>(buf + at);
+      at += e->reclen;
+      int fd = 0;
+      bool number = e->name[0] != '\0';
+      for (const char *c = e->name; *c && number; ++c) {
+        if (*c < '0' || *c > '9' || fd > (INT_MAX - 9) / 10)
+          number = false;
+        else
+          fd = fd * 10 + (*c - '0');
+      }
+      if (number && fd >= 4 && fd != dir)
+        ::close(fd);
+    }
+  }
+  ::close(dir);
+  return true;
+}
+#endif
+
 // An fd at 10 or above, close-on-exec (the old one closed), so the child's dup2 onto 0-2 always
 // moves it and clears that flag, whatever 0-2 hold in this process.
 int high_fd(int fd) {
@@ -810,13 +913,18 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
   const std::string dir = req.cwd.string();
   // Where the child closes by a loop (no close_range or closefrom): to the descriptor limit. On
   // macOS that is often unbounded, so there the loop stops at 65536, and an fd of this process's
-  // above it that is not close-on-exec would reach the program (ARIADNE_STDIO.md 6.5.1).
+  // above it that is not close-on-exec would reach the program (ARIADNE_STDIO.md 6.5.1). On Linux
+  // the loop is the last resort, after close_range and /proc/self/fd, and stops there too: the
+  // limit can be 2^30, a billion calls while this thread waits for the exec.
   long max_fd = sysconf(_SC_OPEN_MAX);
   if (max_fd < 0)
     max_fd = 65536;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
   if (max_fd > 65536)
     max_fd = 65536;
+#endif
+#if defined(__linux__)
+  const bool skip_close_range = req.close_by_listing;
 #endif
 
   int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, report[2] = {-1, -1};
@@ -890,15 +998,22 @@ RunResult run(const RunRequest &req, const std::function<bool()> &stop,
     if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0)
       _exit(127);
     // The report pipe's write end at 3, close-on-exec (an exec that works closes it), then every
-    // descriptor from 4 up closes: close_range on Linux, closefrom on the BSDs (OpenBSD's says
-    // EBADF when none was open), else a loop to the limit (macOS, Haiku).
+    // descriptor from 4 up closes: close_range on Linux (else what /proc/self/fd lists), closefrom
+    // on the BSDs (OpenBSD's says EBADF when none was open), else a loop to the limit (macOS,
+    // Haiku).
     const int keep_fd = 3;
     if (dup2(report[1], keep_fd) < 0)
       _exit(127);
     fcntl(keep_fd, F_SETFD, FD_CLOEXEC);
     bool closed = false;
-#if defined(__linux__) && defined(SYS_close_range)
-    closed = syscall(SYS_close_range, 4u, ~0u, 0u) == 0;
+#if defined(__linux__)
+#if defined(SYS_close_range)
+    closed = !skip_close_range && syscall(SYS_close_range, 4u, ~0u, 0u) == 0;
+#else
+    (void)skip_close_range;
+#endif
+    if (!closed)
+      closed = close_listed_from_4();
 #elif defined(CVC_HAVE_CLOSEFROM) && !defined(__linux__) // glibc's can abort without /proc
     (void)closefrom(4);
     closed = true;
