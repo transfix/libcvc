@@ -2150,6 +2150,20 @@ std::string read_look(cvc::app &app, const std::string &scope, const std::string
   for (const auto &[k, v] : *look) {
     if (k == "override")
       return "LOOK names override, which is the user's answer to applications, never theirs";
+    // docs/roadmap/ARIADNE_CANVAS.md 5.2 a canvas's list is the application's state and goes with
+    // it, and a look outlives the application: as a published image's name is refused, so is a
+    // canvas. An application shows one by taking over the main view.
+    if (k.rfind("canvas.", 0) == 0 || k == "canvas")
+      return "LOOK names " + k +
+             ": a canvas is the application's own state, which a look outlives (an application "
+             "shows its canvas in the main view instead)";
+    if (k == "show") {
+      MainWindowShow s = MainWindowShow::Scene;
+      const std::string *t = std::get_if<std::string>(&v.v);
+      if (t && parse_main_window_show(*t, s) && s == MainWindowShow::Canvas)
+        return "LOOK's show is canvas: a canvas is the application's own state, which a look "
+               "outlives (an application shows its canvas in the main view instead)";
+    }
     if (!look_leaf(k))
       return "LOOK's key '" + k + "' is not a leaf of the main window's look";
     std::string text;
@@ -2302,6 +2316,8 @@ std::string look_words(const MainWindow &mw, const std::string &app_base, const 
     return "a colour";
   case MainWindowShow::Gradient:
     return "a gradient";
+  case MainWindowShow::Canvas: // never asked: read_look refuses it
+    return "a canvas";
   case MainWindowShow::Image:
   case MainWindowShow::Video:
     break;
@@ -4302,6 +4318,28 @@ struct Runtime::Impl {
   // pointer and the Settings' scene go to the front application (or the document's).
   bool main_click_ = false;
   void note_main_view_input(const InputEvent &ev);
+  // ARIADNE_CANVAS.md 5.1 the pointer over no window, for the main window's canvas, in
+  // post_input's units: where it is and whether it is over no window, the press over no window
+  // held (its button, where it went down, whether it went past a click), and what happened since
+  // the last frame (main_canvas_event takes those).
+  struct MainPointer {
+    bool over = false;
+    float x = 0.0f, y = 0.0f;
+    bool down = false;
+    int button = 0;
+    float x0 = 0.0f, y0 = 0.0f;
+    bool moved = false;
+    bool started = false, ended = false, clicked = false;
+  } main_pointer_;
+  CanvasEvent main_canvas_event(const std::array<float, 4> &area);
+  // The main window's canvas as a canvas: widget: the block's own (its handlers), with the look's
+  // leaves (bind, view, fit, y_up) put in; made again when either changes. What the pointer was
+  // over last frame, for the main view's right-click menu.
+  Widget main_canvas_w_;
+  const Widget *main_canvas_from_ = nullptr;
+  MainWindow main_canvas_look_;
+  CanvasEmitted main_canvas_got_;
+  void emit_main_canvas(MainWindowDraw &d);
   // The scene arigl's Settings act on (ariadne.scene_focus): the application whose window last
   // took the focus, when its scene is drawn, or the main view's (the front application's, ""
   // the document's) when the main view was last clicked. Opening a menu moves neither.
@@ -8349,8 +8387,18 @@ void Runtime::Impl::render() {
     emit(root);
     // §5.30 the document's own right-click menu, over the main view: after every window, so a
     // window's or a group's menu under the pointer opens instead.
-    if (root.repeat.empty() && visible(root) && context_menu_shown(root, ContextMenuOver::Main))
-      run_walk([&] { emit_context_menu(root, ContextMenuOver::Main, main_view_pick); });
+    if (root.repeat.empty() && visible(root) && context_menu_shown(root, ContextMenuOver::Main)) {
+      // ARIADNE_CANVAS.md 5.1 over the main window's canvas, the shape and the point it opened at.
+      EventValues at;
+      if (main_shown_written == "canvas") {
+        namespace se = cvc::state_exec;
+        const CanvasEmitted &got = main_canvas_got_;
+        at.emplace_back("shape", se::value_t(got.over ? got.shape : std::string()));
+        at.emplace_back("cx", se::value_t(got.cx));
+        at.emplace_back("cy", se::value_t(got.cy));
+      }
+      run_walk([&] { emit_context_menu(root, ContextMenuOver::Main, main_view_pick, at); });
+    }
     runtime_windows_ = true;   // §5.32 none of these is blocked by a modal window
     emit_notify_window();      // §5.24, while Show all... has it open
     emit_budget_window();      // ARIADNE_SHELL.md 4.11, while a notice's click has it open
@@ -13757,7 +13805,8 @@ void Runtime::Impl::emit_main_window() {
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
     if (what != "image" && what != "video") { // no picture: nothing loading or failed
-      main_window_status(std::string(), std::string());
+      if (what != "canvas") // a canvas's pictures say (emit_main_canvas)
+        main_window_status(std::string(), std::string());
       drop_look_fetch(std::string()); // ... nor fetched as anyone (SH18b 9.2)
     }
   };
@@ -13782,12 +13831,92 @@ void Runtime::Impl::emit_main_window() {
   if ((s == MainWindowShow::Image && !caps.bitmap && !caps.color) ||
       (s == MainWindowShow::Gradient && !caps.color))
     s = MainWindowShow::Color;
-  if (s == MainWindowShow::Color && !caps.color)
+  // ARIADNE_CANVAS.md 5.1 every host draws a canvas, so only a list to show is needed; on a mono
+  // terminal the colour draws nothing either.
+  if (s == MainWindowShow::Canvas && (d.look.canvas_bind.empty() || !caps.color))
+    s = MainWindowShow::Color;
+  if (s == MainWindowShow::Color && !caps.color) {
+    main_canvas_got_ = CanvasEmitted();
     return shown("none");
+  }
   shown(main_window_show_name(s));
+  if (s == MainWindowShow::Canvas)
+    return emit_main_canvas(d);
+  main_canvas_got_ = CanvasEmitted();
   if (s == MainWindowShow::Image || s == MainWindowShow::Video)
     d.image = main_window_picture(d.look);
   backend->draw_main_window(d);
+}
+
+// ARIADNE_CANVAS.md 5.1 the main window's canvas: the block's canvas: widget with the look's leaves
+// put in, emitted as a canvas: widget is, drawn by draw_main_window across the main window, its
+// pointer what post_input saw over no window. Its handlers run in this document's scope.
+void Runtime::Impl::emit_main_canvas(MainWindowDraw &d) {
+  const MainWindowSpec *spec = root.main_window.get();
+  const Widget *own = spec ? spec->canvas.get() : nullptr;
+  const MainWindow &look = d.look;
+  if (main_canvas_w_.kind != Kind::Canvas || own != main_canvas_from_ ||
+      look.canvas_bind != main_canvas_look_.canvas_bind ||
+      look.canvas_has_view != main_canvas_look_.canvas_has_view ||
+      look.canvas_fit != main_canvas_look_.canvas_fit ||
+      look.canvas_y_up != main_canvas_look_.canvas_y_up ||
+      (look.canvas_has_view &&
+       (look.canvas_view.x != main_canvas_look_.canvas_view.x ||
+        look.canvas_view.y != main_canvas_look_.canvas_view.y ||
+        look.canvas_view.w != main_canvas_look_.canvas_view.w ||
+        look.canvas_view.h != main_canvas_look_.canvas_view.h))) {
+    main_canvas_w_ = own ? *own : Widget();
+    main_canvas_w_.kind = Kind::Canvas;
+    if (main_canvas_w_.label.empty())
+      main_canvas_w_.label = "main window";
+    main_canvas_w_.bind = look.canvas_bind;
+    CanvasOptions &o = main_canvas_w_.canvas;
+    if (look.canvas_has_view) { // a leaf's view wins over the block's key or expression
+      o.view_given = true;
+      o.view = look.canvas_view;
+      o.view_src.clear();
+    }
+    o.fit = look.canvas_fit;
+    o.y_up = look.canvas_y_up;
+    main_canvas_from_ = own;
+    main_canvas_look_ = look;
+  }
+  const std::array<float, 4> area = backend->main_window_area();
+  CanvasContext ctx{app,
+                    *backend,
+                    [this](const std::string &bind) { return resolve(bind); },
+                    [this](const std::string &expr) { return eval_text(expr); },
+                    [this](const std::string &expr) { return eval_text_or_literal(expr); },
+                    [this](const std::string &path) { return ensure_reactive().written(path); },
+                    [this](const std::string &event, const CanvasPointerEvent &p) {
+                      enqueue_canvas(event, p);
+                    },
+                    [this](const std::string &src, const std::string &auth) {
+                      return canvas_picture(src, auth);
+                    },
+                    [this](const std::string &msg) { warn_once(msg); },
+                    canvas_caches,
+                    chart_frame};
+  ctx.instance = "main_window";
+  ctx.box_w = area[0];
+  ctx.box_h = area[1];
+  ctx.draw = [&](const CanvasSpec &cs) {
+    std::string warning;
+    d.canvas = &cs;
+    d.canvas_warning = &warning;
+    backend->draw_main_window(d);
+    d.canvas = nullptr;
+    d.canvas_warning = nullptr;
+    CanvasEvent e = main_canvas_event(area);
+    if (!(area[0] > 0.0f && area[1] > 0.0f)) // no main window here: nothing to point at
+      e = CanvasEvent();
+    e.box_w = cs.w; // the box the core sized
+    e.box_h = cs.h;
+    e.warning = std::move(warning);
+    return e;
+  };
+  main_canvas_got_ = emit_canvas(ctx, main_canvas_w_);
+  main_window_status(main_canvas_got_.status, main_canvas_got_.error);
 }
 
 void Runtime::Impl::release_front(const std::string &sub) {
@@ -14217,6 +14346,62 @@ void Runtime::Impl::note_main_view_input(const InputEvent &ev) {
   }
   if (ev.kind == InputEvent::Kind::MouseButtonDown && !ev.ui)
     main_click_ = true;
+  // ARIADNE_CANVAS.md 5.1 the main window's canvas: the pointer over no window, and a gesture that
+  // began there, followed to its end wherever the pointer goes.
+  MainPointer &m = main_pointer_;
+  switch (ev.kind) {
+  case InputEvent::Kind::MouseMove:
+    m.over = !ev.ui;
+    m.x = ev.x;
+    m.y = ev.y;
+    if (m.down) {
+      const float dx = m.x - m.x0, dy = m.y - m.y0;
+      m.moved = m.moved || dx * dx + dy * dy > 9.0f; // 3 px, ImGui's click distance
+    }
+    break;
+  case InputEvent::Kind::MouseButtonDown:
+    m.over = !ev.ui;
+    m.x = ev.x;
+    m.y = ev.y;
+    if (!ev.ui && !m.down && ev.button == 1) { // the left button, as a canvas: widget takes
+      m.down = true;
+      m.button = ev.button;
+      m.x0 = ev.x;
+      m.y0 = ev.y;
+      m.moved = false;
+      m.started = true;
+    }
+    break;
+  case InputEvent::Kind::MouseButtonUp:
+    if (m.down && ev.button == m.button) {
+      m.down = false;
+      m.ended = true;
+      m.clicked = m.clicked || !m.moved;
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+CanvasEvent Runtime::Impl::main_canvas_event(const std::array<float, 4> &area) {
+  MainPointer &m = main_pointer_;
+  const float sx = area[2] > 0.0f ? area[2] : 1.0f, sy = area[3] > 0.0f ? area[3] : 1.0f;
+  CanvasEvent e;
+  e.box_w = area[0];
+  e.box_h = area[1];
+  e.hovered = m.over;
+  e.x = m.x / sx;
+  e.y = m.y / sy;
+  e.dx = m.down || m.ended ? (m.x - m.x0) / sx : 0.0f;
+  e.dy = m.down || m.ended ? (m.y - m.y0) / sy : 0.0f;
+  e.clicked = m.clicked;
+  e.drag_started = m.started;
+  e.dragging = m.down && m.moved;
+  e.drag_ended = m.ended;
+  e.button = m.down || m.ended || m.clicked ? m.button : 0;
+  m.started = m.ended = m.clicked = false;
+  return e;
 }
 
 // 4.14 app_settings: the pages of its section the running applications add, the document's own

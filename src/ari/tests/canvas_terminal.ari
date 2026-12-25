@@ -1,0 +1,30 @@
+# canvas_terminal.ari — a canvas as the terminal draws it (docs/ARIADNE.md §5.33,
+# docs/roadmap/ARIADNE_CANVAS.md CV3): its shapes as half-blocks, two pixels a cell, and its text
+# as cells, where the core laid it out. The ctest ari_canvas_terminal snapshots it with
+# `--graphics color`, clicks the text where it is drawn, and checks the press picked it: the
+# picture, not the text form ("canvas 160x64, 2 shapes").
+#
+#   ari snapshot --graphics color --click Kitchen src/ari/tests/canvas_terminal.ari
+
+meta: { name: Canvas in a terminal, min_libcvc: "0.0.0" }
+
+requires:
+  - canvas
+
+init: (state-set "plan.selected" "none")
+
+state:
+  plan:
+    shapes:
+      living: { kind: rect, x: 0, y: 0, w: 80, h: 32, fill: "#c03030" }
+      kitchen: { kind: text, x: 88, y: 32, text: Kitchen }
+
+windows:
+  - window: Canvas
+    children:
+      - canvas: Plan
+        bind: plan
+        size: [160, 64]             # px: 20 columns, 4 rows of 16
+        pick: plan.selected
+      - text: Picked
+        bind: plan.selected

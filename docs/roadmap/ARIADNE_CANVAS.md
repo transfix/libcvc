@@ -804,6 +804,76 @@ picture escapes (as `ariadne_term_graphics_test.cpp` checks pictures); a click o
 shape fires `on_click:` with that shape; the picture is rasterized again only on a change (a
 counter); a mono terminal draws the text form.
 
+*As built (CV3, 2026-12-25).* `FtxuiBackend::canvas` draws it, and tvision's windows through it.
+- **Units.** A column is `cell_px_w` (8) px and a row as many px as keep a px square on the
+  terminal's cell (`cell_h × 8 / cell_w`: 16 on a nominal cell, 19.4 on a 7 × 17 one). The box is
+  `lround(w / 8)` columns by `lround(h / row)` rows, reported in `CanvasEvent::box_w`/`box_h`, and
+  the core now hits where the backend drew, through the spec's `view:` in that box
+  (`CanvasSpec::map_for`), not the box it asked for. A box is cut to 1024 cells a side, and with
+  Sixel to the cells whose px fit 4096 (512 × 256 on an 8 × 16 cell), its view kept. `measure_text`
+  is a column a character and a row high, and the text size a row over the line height 1.2. On a
+  nominal cell these are the px the other terminal widgets' `size:` uses (8 a column, 16 a row); on
+  a cell of another shape a canvas row is not 16 px.
+- **The picture** is the core's coverage rasterizer (`rasterize_canvas`) at the box's cells × (1 ×
+  2) for half-blocks, or at the cells' px for kitty, Sixel and iTerm, at most 4096 a side, with a
+  work budget of 2^24 a picture (cut short, it warns once). It is not published under a name as
+  section 6 drafted: the backend keeps it a canvas instance (its walk id), swept after 300 frames
+  unused, and draws it with its own node. It is rasterized again only when what it shows changed:
+  `revision`, the box, the mode, its pictures' generations or its background; and never in an
+  event's walk (`feed`), which reuses the last. `revision` is now `canvas_geometry_hash` of the
+  primitives, not a count: equal primitives give an equal hash, so a shape that follows a link is
+  read every frame but not rasterized again unless its value changed. Kitty's picture goes in tiles
+  of 16 cells and only the tiles whose pixels changed are sent again; Sixel's bitmap is encoded
+  again only when its pixels changed, though its bytes are written every frame.
+- **Cells nothing was drawn in** keep what is under the canvas: a canvas without `background:` is
+  transparent. In half-blocks a pixel is drawn where its coverage passes a quarter, in its own
+  colour; with real pixels a cell is drawn where any pixel of it does, so a shape's edge cell shows
+  black where the shape leaves it uncovered, unless the canvas has a background.
+- **Texts** are cells, built once a picture: each line on the row its middle falls in (moved down a
+  row if another line took it); runs bold, italic, code on grey 23, links underlined, and a run's
+  colour as RGB. The pointer on a text's cell (a press, a hover, a drag) is at the middle of the
+  line drawn there, so a line shorter than a row, or moved down, is hit as itself. The builder's
+  default text colour (`text_rgb`, a grey of 254) draws in the colour of what the canvas is in (the
+  terminal's own, a filled group's black or white); over the picture it is black or white by the
+  picture's brightness there, and code is white on its grey. Over the picture a text cell's
+  background is the picture's colour there. With real pixels the text's cells are left out of the
+  picture (kitty placeholders and Sixel's underlay skip them), so section 6's negative z-index and
+  its half-block fallback were not needed. A rotated text is drawn upright, though it is hit turned.
+- **The pointer** is its cell's middle in box px, or on a text's cell that text's own point there
+  (its line's middle, the cell's share of the piece). A press is `clicked` and `drag_started`, a
+  move while held `dragging`, the release `drag_ended`; it is over the canvas on its cells. The
+  label above them and the width its container gives the leaf past them are not the canvas: a press
+  there starts no gesture. A right press opens `context_menu:` with the shape under it. A hairline
+  is hit within the core's 3 px, under half a column here.
+- **`fill:`** takes the room of a window with a height of its own, from the frame before, as a
+  table's fill does, and across the width its layout gave it (its share of a grid's columns), for
+  which it asks the layout for `size:`'s width cut at the window's edge, so the room is never its
+  own last width; without one it keeps `size:`. The core now hands every backend `size:`'s box and
+  keeps the box drawn last only as the default view and the map, so a canvas whose window loses its
+  room gets its size back (before, the box it filled once stayed).
+- **Mono**, or `terminal: text`: the text form, as before.
+- **Speed.** `run()` now sleeps the frame period less the frame's own work, so a document reaches
+  its `fps`; a terminal game passes a higher `RunOptions::fps` than the idle default of 20.
+  `canvas_bench`'s `raster` case (Release, the median of 20 frames, on a workstation busy with other
+  builds, which made the `still` case 2.5 times its CV1b time): 4096 still shapes rasterize in 7.1
+  ms at 80 × 48 px (half-blocks on 80 × 24 cells), 24 ms at 800 × 480 (kitty, 10 × 20 px cells) and
+  76 ms at 1920 × 1080 (Sixel); a 10,000-instance sprite batch in 10, 58 and 168 ms. Mapping into px
+  takes 5 ms for the shapes and 0.2 ms for the batch. A canvas that did not change costs none of it.
+- `ari.html` gets it with FTXUI: the ari-wasm lane snapshots `src/ari/tests/canvas_terminal.ari`
+  under node, as the ctest `ari_canvas_terminal` does natively, and clicks its text.
+
+Tests: `ariadne_canvas_test.cpp`'s `AriadneCanvasTerminal` cases (half-blocks and texts against
+expected lines and colours, a press on a cell, the raster counter through hovers, events and an
+unchanged link, mono and `terminal: text`, styled runs in a tvision window, a tall text's lines
+where they are hit, two canvases of one label, tvision's window and its press, kitty's tiles, Sixel,
+a circle on a 7 × 17 cell, `fill:` in a window, two apps on their own threads, a right press's
+menu, only the cells being the canvas, a short line hit where it is drawn, the default text's
+colour, a huge size cut, `fill:` in percent columns and in a row cut at the window's edge), and
+the core's hit through a reported box, the revision through a link, `fill:`'s box going back to
+`size:` and a frame with no box hit in `size:`'s. The ctest `ariadne_canvas_test_no_color` runs the
+terminal cases again under `NO_COLOR`: a walk only an event drives takes the colour depth of the
+walk last drawn, not FTXUI's (a headless draw sets FTXUI's palette for its own walk only).
+
 **CV4, ImGui and the browser.** `canvas_imgui.cpp` (section 6). Tests: `cvcgl_imgui_canvas.cpp`
 (pixels sampled inside and outside shapes of each kind, a gradient's two ends, a hairline at two
 scales, a click at a shape's pixel naming the shape); the golden `src/cvcGL/test/golden/canvas.ari`
@@ -897,6 +967,61 @@ window runs the block's `on_click:` with the shape, and a press over a window do
 with nothing posted and nothing written; in `ariadne_contributes_test.cpp`, `shares:` refuses an
 entry naming `canvas.bind` or a key above it. The golden `canvas_main_window.ari` and `.png` (the
 desktop over a gradient).
+
+*As built (CV5, 2026-12-25).* `MainWindowShow::Canvas` and the four leaves (`canvas.bind`,
+`canvas.view` as "x,y,w,h", `canvas.fit`, `canvas.y_up`) live on `MainWindow` with the rest, so they
+round-trip through `main_window_leaves`, take a user's saved look, and are compared with it. A leaf
+that does not parse is kept as the default, with a warning that names what it takes. `canvas.bind`
+refuses an expression: the list is the document's own state, read where it is written. The literal
+`canvas:` map's handlers (`pick:`, `pointer:`, `on:`, `tooltip:` and the six `on_*`) are loaded by
+`parse_widget` as a canvas widget's (`MainWindowSpec::canvas`), so the main window's canvas and a
+window's run one code path: `emit_main_canvas` builds a `CanvasContext` like `Kind::Canvas`'s under
+the instance `main_window`, with the box `Backend::main_window_area()` (new: the display in the
+document's px and how many of the pointer's units make one across and down; ImGui's
+`io.DisplaySize` at the UI's scale) and a `draw` hook (new on `CanvasContext`) that hands the spec
+to `draw_main_window` in `MainWindowDraw::canvas`, the rasterizer's warning coming back through
+`MainWindowDraw::canvas_warning`. ImGui draws it on the background draw list after the colour,
+through the same `draw_canvas_on` as a window's canvas.
+
+Input: `note_main_view_input` (the host thread, before the drain) keeps the pointer's state over no
+window. A left press with `ui` unset starts a gesture, a move past 3 px makes it a drag, and the
+release ends it (a click if it never moved). The next frame's `main_canvas_event` hands those to
+`emit_canvas` as the widget's `CanvasEvent`, in the box's px, so hit testing, `pick:` and the
+handlers are the widget's. A press a window took (`ui` set) starts nothing. The main view's
+right-click menu gets `shape`, `cx` and `cy` while the canvas shows. `shown` mirrors `canvas` (or
+the colour's fallback when the block names no `canvas.bind`), and the canvas's pictures' load state
+goes to `ariadne.main_window.status` from `CanvasEmitted::status` (new) and is not cleared each
+frame.
+
+Refused: SH18b's LOOK refuses `show: canvas` and every `canvas` or `canvas.*` key, nothing posted or
+written (`read_look`); `shares:` refuses an entry at or above `<bind>.canvas.bind`, with the reason
+in its warning (`parse_shares`'s guarded keys, beside `override` and `change`).
+
+Terminals: FTXUI rasterizes the canvas as a window's canvas is (CV3's `make_canvas`), across the
+screen's cells: half-blocks, or Kitty, Sixel and iTerm2 pixels, with its texts as cells over them.
+The main window's colour is a floor under the canvas and under its own background (`CanvasSig`'s
+`has_floor`), so every cell is drawn. The picture is kept under its own key among the canvases and
+is drawn as the backdrop (a `CanvasNode` under everything). It is rasterized again only when what it
+shows changed, never in a walk only an event drives. `canvas_sig`, factored out of
+`FtxuiBackend::canvas`, builds both signatures. The area is the screen in a canvas's px (a column
+`cell_px_w`, a row `canvas_row_px`), and the pointer is `cell_px_w` x `cell_px_h` a cell, hence the
+two scales; a mono terminal has none. A press over no window reaches the document unused, as on
+ImGui: one in a window's body is the window's. tvision's desktop is the hosted backend's background
+body, so it draws the same backdrop. A move over a window is not taken by the UI in a terminal, so
+the canvas sees the pointer hover there; a click there is the window's.
+
+Tests: `ariadne_main_window_test` (the leaves' round trip with `canvas.*`; a leaf that does not
+parse; LOOK's refusals; the recording backend gets the canvas with the box's px, and a press over no
+window runs `on_click:` with the shape and `pick:`'s point while a press a window took does not, a
+leaf naming another list showing it; a terminal gets it, a mono terminal shows `none`; FTXUI drawing
+the canvas behind a window, its colour, shapes and text as cells, a click over no window naming the
+shape at the cell's middle and a click in the window not; tvision's desktop showing it with the
+window apart); `ariadne_contributes_test` (`shares:` refusing `canvas.bind` and a key above it,
+sharing its view); the golden `canvas_main_window.ari` and `.png` (icons over a gradient sky, behind
+a window); `examples/ariadne/documents/canvas_desktop.ari`. CV5 keeps its pointer state on the
+runtime's `Impl`, one per runtime, so two apps never share it, and FTXUI keeps its picture on its
+own backend: `MainWindowCanvas.TwoAppsEachClickTheirOwnOnTheirOwnThread` runs two `cvc::app`s on two
+threads, both orders, each clicking its own shapes.
 
 **CV6, an application's canvas in front** (with Q7 (a)). A mounted document's `main_window: show:
 canvas` read, SH6's *showable* extended, its handlers in its scope. Tests: in

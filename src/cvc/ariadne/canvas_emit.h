@@ -40,7 +40,7 @@ struct CanvasCache {
   bool built = false;
   bool live = false;          // a shape followed a link: those shapes are read every frame
   std::uint64_t gen = 0;      // <bind>'s write generation when it was last read
-  std::uint64_t revision = 0; // moves when the geometry changed
+  std::uint64_t revision = 0; // canvas_geometry_hash of what was built
   std::uint64_t used = 0;     // the frame that last drew it (sweep_canvas_caches)
   struct Kept {
     CanvasShape shape;
@@ -65,7 +65,7 @@ struct CanvasCache {
   std::string pointer_shape;
   double pointer_x = 0.0, pointer_y = 0.0;
   int pointer_index = -1;
-  // The box the backend last drew it at (fill: sizes it there).
+  // The box the backend last drew it at (0: it reported none): fill's default view.
   float box_w = 0.0f, box_h = 0.0f;
 };
 
@@ -110,6 +110,11 @@ struct CanvasContext {
   bool disabled = false; // fires nothing
   bool has_background = false;
   Backdrop background; // spec §10.2's background:, behind the shapes
+  // The main window's canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1): `draw` draws it in place of
+  // Backend::canvas and gives what the pointer did over no window, and the box is the main
+  // window, `box_w` x `box_h` px.
+  std::function<CanvasEvent(const CanvasSpec &)> draw;
+  float box_w = 0.0f, box_h = 0.0f;
 };
 
 // What a frame of a canvas did: whether a click on it was its own (a handler or a pick took it,
@@ -120,6 +125,9 @@ struct CanvasEmitted {
   bool over = false; // the pointer is over the box
   std::string shape; // the shape under it ("" for none)
   double cx = 0.0, cy = 0.0;
+  // Its pictures this frame: ready, loading or failed, and why the first that failed did (what
+  // `status:` is written, and the main window's ariadne.main_window.status).
+  std::string status = "ready", error;
 };
 
 // Emit one Kind::Canvas widget.

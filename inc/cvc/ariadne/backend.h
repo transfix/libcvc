@@ -435,13 +435,20 @@ struct WindowGeom {
   bool authored = false;
 };
 
+struct CanvasSpec; // below
+
 // The main window behind every window (§5.31, docs/roadmap/ARIADNE_SHELL.md 4.14), handed to
 // draw_main_window: what the document's main_window: shows this frame, and its picture as a
 // published image (the picture, or the video's newest frame), "" while it loads, when it failed,
-// and for the kinds without one.
+// and for the kinds without one. For show: canvas (docs/roadmap/ARIADNE_CANVAS.md 5.1), `canvas`
+// is its display list as a canvas: widget's (Backend::canvas), drawn over the colour across
+// main_window_area(); null for the other kinds.
 struct MainWindowDraw {
   MainWindow look;
   std::string image;
+  const CanvasSpec *canvas = nullptr;
+  // Where a backend that rasterizes the canvas puts its rasterizer's warning (CanvasEvent's).
+  std::string *canvas_warning = nullptr;
 };
 
 // A container's background (§5.12), handed to begin_backdrop: the published image to draw behind
@@ -494,7 +501,9 @@ struct CanvasSpec {
   std::unordered_map<std::string, std::string> pictures;
   bool has_background = false;
   Backdrop background;        // spec §10.2's, behind the shapes (fills the box)
-  std::uint64_t revision = 0; // moves when, and only when, the geometry changed
+  // canvas_geometry_hash of the prims: it moves when, and only when, what they draw changed (a
+  // shape that follows a link moves it only when its value did). Compare it, never order it.
+  std::uint64_t revision = 0;
   bool interactive = false;   // a handler, pick: or pointer: wants the pointer
   CanvasTerminal terminal = CanvasTerminal::Picture; // what a terminal draws
   int selected = -1; // the shape pick: names (an index into geo->shapes), -1 none
@@ -521,6 +530,8 @@ struct CanvasEvent {
   bool drag_ended = false;          // the press ended this frame
   int button = 0;                   // from 1; 0 for none
   int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
+  // What went wrong drawing it, for the core to warn of once: the rasterizer ran out of work.
+  std::string warning;
 };
 
 // A rich text run's style (§5.20 `runs:`), bits of TextRun::style. A backend draws what it can of
@@ -683,6 +694,11 @@ public:
   // the whole window under every window (its colour first, so a picture's margins and a picture not
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+  // The area draw_main_window covers, in the document's px, and how many of the pointer's units
+  // (post_input's InputEvent x, y) make one of them across and down: what a main window canvas
+  // maps its view into and the pointer from (docs/roadmap/ARIADNE_CANVAS.md 5.1). {w, h, sx, sy};
+  // {0, 0, 1, 1} where there is none.
+  virtual std::array<float, 4> main_window_area() const { return {0.0f, 0.0f, 1.0f, 1.0f}; }
 
   // ARIADNE_SHELL.md 4.14 a titled section of a settings window (an application's page): true when
   // its content is to be drawn now, closed with end_section(). The default draws a rule and the

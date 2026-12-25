@@ -483,6 +483,27 @@ root:
   EXPECT_TRUE(warned(r.warnings, "'absolute' needs a key of the document's own"));
   EXPECT_TRUE(warned(r.warnings, "'computed' needs a key of the document's own"));
 
+  // ARIADNE_CANVAS.md 5.1 canvas.bind decides what the document's own canvas handlers act on: an
+  // entry naming it or a key above it is refused; one beside it (its view) is shared.
+  const LoadResult c = load_string(app, R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+main_window:
+  bind: desk.mw
+shares:
+  settings:
+    list: desk.mw.canvas.bind
+    canvas: desk.mw.canvas
+    view: desk.mw.canvas.view
+root:
+  - text: shell
+)");
+  ASSERT_TRUE(c.ok) << c.error;
+  ASSERT_TRUE(c.root.shares);
+  ASSERT_EQ(c.root.shares->settings.size(), 1u);
+  EXPECT_EQ(c.root.shares->settings[0].first, "view");
+  for (const char *refused : {"'list'", "'canvas'"})
+    EXPECT_TRUE(warned(c.warnings, std::string("shares: settings: ") + refused + " (")) << refused;
+  EXPECT_TRUE(warned(c.warnings, "which main_window: reads canvas.bind from"));
+
   // Without a main_window: bind, there is no override key to guard.
   const LoadResult free = load_string(app, R"(meta: { name: Doc, min_libcvc: "0.0.0" }
 shares:
