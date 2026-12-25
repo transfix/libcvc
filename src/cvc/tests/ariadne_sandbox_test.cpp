@@ -2011,13 +2011,8 @@ root:
   fs::remove_all(dir);
 }
 
-// --- S2c (F2) ---
+// --- IO-1b (tee:) ---
 
-// R2b SF-1, ItSeesAndStopsOnlyItsOwnProcesses' for the priority verbs (S3d.2): since S2c the core
-// set-priority and get-priority reach a pid the caller's owner may see. A sandboxed program's
-// (set-priority pid p) and (get-priority pid) of another's process raise PermissionError, as its
-// kill does, and the shell's process keeps its priority; its own it may change and read. Before,
-// the box lowered the shell's process and read its priority.
 // IO-1b (review io1b-tee-sandbox-2): a document's tee: is checked once, in its own scope, when it
 // loads. A sandboxed module that sends on its parent's teed channel, through the channel its load:
 // granted, gets the parent's copies; its send, close and stats are never refused for them.
@@ -2093,6 +2088,13 @@ TEST(AriadneSandbox, ASandboxedDocumentsGlobalCopyIsLeftOutWhenItLoads) {
   clear_scope_principal(app, "boxdoc");
 }
 
+// --- S2c (F2) ---
+
+// R2b SF-1, ItSeesAndStopsOnlyItsOwnProcesses' for the priority verbs (S3d.2): since S2c the core
+// set-priority and get-priority reach a pid the caller's owner may see. A sandboxed program's
+// (set-priority pid p) and (get-priority pid) of another's process raise PermissionError, as its
+// kill does, and the shell's process keeps its priority; its own it may change and read. Before,
+// the box lowered the shell's process and read its priority.
 TEST(AriadneSandbox, F2_ItSetsAndGetsOnlyItsOwnProcessesPriorities) {
   cvc::app app;
   Loaded doc(app, "shell", "priorities");

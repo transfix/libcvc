@@ -2053,6 +2053,34 @@ TEST(Router, IO1b_ARemoteReceiveOnAWaitCopyAdmitsATeeSender) {
   EXPECT_EQ(h.sched().get_channel_stats(c).bytes, 1u);
 }
 
+// IO-1b (regression check io1b-fix-copiers-homed-elsewhere): a primary declared at group 0 with a
+// `wait` copy homed in group G still paces on that copy once G retires and the copy is declared at
+// group 0, as Ariadne's placement of a document back in group 0 does: a pop on the copy admits the
+// sender parked on the primary.
+TEST(Router, IO1b_AWaitCopyThatMovesToItsPrimarysGroupStillPacesIt) {
+  rt_app a;
+  rt_node g0(a.app);
+  auto g = std::make_unique<rt_node>(a.app, "g", std::vector<std::string>{"docs.g"}, "g");
+  const std::string p = "bus", c = "docs.g.log";
+  channel_flow_policy pp;
+  pp.copies = {c};
+  ASSERT_TRUE(g0.sched().declare_channel(p, pp));
+  ASSERT_FALSE(g0.sched().declare_channel(c, {1, false, channel_full::wait}))
+      << "the copy is homed in G, and declared there";
+  g.reset(); // G retires: its keys are homed at group 0 again
+  ASSERT_TRUE(g0.sched().declare_channel(c, {1, false, channel_full::wait}));
+  const int snd =
+      g0.submit("(begin (msg-send \"" + p + "\" \"1\") (msg-send \"" + p + "\" \"2\") \"sent\")");
+  g0.pump();
+  ASSERT_EQ(g0.state(snd), "waiting") << "the second send did not wait for room on its copy";
+  const int w = g0.submit(rt_recv(c));
+  EXPECT_TRUE(rt_settle({&g0}));
+  EXPECT_EQ(g0.outcome(w), "1");
+  EXPECT_EQ(g0.outcome(snd), "sent") << "a pop on the copy admitted no sender parked on its primary";
+  EXPECT_EQ(g0.sched().pending_message_count(p), 2u);
+  EXPECT_EQ(g0.sched().pending_message_count(c), 1u);
+}
+
 // MS-3: a receive in R on a key homed at H parks the process and subscribes at H; a send from S
 // then reaches H, which delivers it to R: R's process gets it once.
 TEST(Router, MS03_AReceiveElsewhereThenASendIsDeliveredOnce) {
