@@ -84,6 +84,13 @@ public:
 // drawing); coming back, it is named again where it is. Always in: the entity the viewer drives
 // or is, and, with `entity_ridden_for_all`, every entity any participant drives or is -- the
 // participants themselves are never dropped, so neither is the car one sits in.
+//
+// Watchers (set_watchers) are viewers that are not participants: a connection that draws the
+// room's entities without being in the room (a relay: document's host with entities: true, which
+// marks itself with room_watch). A watcher is sent the entities alone, never a participant, and
+// every one of them as near -- it stands nowhere, so it has no area of interest and no distance
+// tiers -- at most every `entity_interval_ticks`, keyframed every `keyframe_ticks` as any viewer,
+// at its round trip's rate, always on its connection (never a pose lane).
 class room_pose_relay {
 public:
   struct config {
@@ -122,6 +129,16 @@ public:
   // `pid` applied lane snapshot `seq` (its ack). Any thread: taken at the next step.
   void acknowledge(const std::string &pid, std::uint32_t seq);
 
+  // The watchers from now on (see the class comment): pids sent the room's entities without being
+  // participants. A pid that is also a participant of the server is sent as a participant, in one
+  // stream. Replaces the last list; one no longer listed (and not a participant) is forgotten at
+  // the next step, so a stream it is listed for again starts with a keyframe.
+  void set_watchers(std::vector<std::string> pids);
+  // PID's connection closed: its stream is dropped now, not at the next step, so a connection back
+  // on the same pid starts with a keyframe rather than deltas against the old one's; and it is no
+  // longer a watcher until set_watchers lists it again.
+  void forget(const std::string &pid);
+
   // `pid`'s measured round trip, in ms (the transports' link reports): sets its rate.
   void set_rtt(const std::string &pid, double rtt_ms);
   // The steps between `pid`'s snapshots now (0 for a pid it has not seen).
@@ -129,8 +146,9 @@ public:
 
   // Room step number `step` (counting up by one), after server_pump: the due viewers' snapshots of
   // SERVER's participants, each tiered by `aoi` (null: all inner), and of `entities` (null: none;
-  // their pids are entity pids, posed as of now). A viewer is any participant of SERVER; one that
-  // left is forgotten.
+  // their pids are entity pids, posed as of now). A viewer is any participant of SERVER, and any
+  // watcher (set_watchers), which is sent the entities alone; one that is neither any more is
+  // forgotten.
   void step(const holon &server, std::uint64_t step, const aoi_snapshot *aoi,
             const std::vector<pose_subject> *entities = nullptr);
 

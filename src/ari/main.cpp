@@ -160,13 +160,28 @@ constexpr const char *kRuntimeName = "ari";
 
 // The relay the document joins (relay_session.h, ARIADNE_SCRIPTING_HOSTS.md §6.5.7): --relay, or
 // its relay: block, at its load, before its init: runs. Null with `error` set when the flags are
-// wrong; a join that fails fails the load. `ari check` reads the block but joins nothing.
+// wrong; a join that fails fails the load. `ari check` reads the block but joins nothing. ari
+// draws no 3D view: for a block that asks for the room's entities (entities: true) it says once,
+// at the first frame once the join is made or begun, that it draws none (the session never
+// watches them). The frame hook is copied before each call (AppRuntime::drain), so a shared flag
+// holds that it said.
 std::shared_ptr<cvc::ariadne::conference::relay_session>
 join_relay(cvc::app &app, cvc::ariadne::AppRuntime &rt, const cvc::ariadne::HostOptions &o,
            bool join, std::string &error) {
-  return cvc::ariadne::conference::attach_host_relay(
+  auto relay = cvc::ariadne::conference::attach_host_relay(
       app, rt, o, kRuntimeName, join, error,
       [](const std::string &n) { std::fprintf(stderr, "%s: %s\n", kRuntimeName, n.c_str()); });
+  if (relay && join)
+    rt.add_frame_hook([weak = std::weak_ptr<cvc::ariadne::conference::relay_session>(relay),
+                       said = std::make_shared<bool>(false)] {
+      if (*said)
+        return;
+      if (const auto s = weak.lock(); s && s->entities_asked()) {
+        *said = true;
+        std::fprintf(stderr, "relay: entities: this host draws no entities\n");
+      }
+    });
+  return relay;
 }
 
 // The scripting engines main() makes before any app or runtime, so they outlive every runtime

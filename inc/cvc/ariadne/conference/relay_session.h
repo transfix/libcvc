@@ -27,6 +27,7 @@
 //                                     # (default: gRPC's roots, a public CA)
 //     subscribe: [cyprov]             # published namespaces to mirror
 //     optional: true                  # the document runs without the relay (default false)
+//     entities: true                  # the host draws the room's entities (default false)
 //
 // Without optional:, a block that names no URL (and no --relay), or a relay that can't be joined
 // at the load, fails the load. With it, the document runs without a relay: room-call raises
@@ -63,6 +64,13 @@
 // browser page (arigl-web), the page's own WebSocket dials ws:// and wss:// (TLS is the
 // browser's), and no join waits: the page's event loop opens the socket, so every join, a
 // token's too, is begun at the load and made from the frames (relay.status says how it goes).
+//
+// With entities: true (ARIADNE.md 9.8.3), a host that draws (arigl in a window) shows the room's
+// entities, its vehicles, as a conference client does, without joining the room: the session
+// watches them (play_entities: its participant's watch.entities leaf, room_watch, so the relay
+// sends it their poses and no one sees it in the roster), and the host draws what entities()
+// plays out. Only the document's own relay: block draws them: a mounted application's that asks
+// joins without them and says so. A host that draws nothing says so and ignores it.
 
 #include <chrono>
 #include <cstdint>
@@ -77,6 +85,7 @@ class app;
 class state_cluster_shard;
 namespace ariadne {
 class AppRuntime;
+class entity_playout;
 struct HostOptions;
 struct Value;
 namespace conference {
@@ -90,6 +99,7 @@ struct relay_join {
   std::vector<std::string> subscribe; // published namespaces to mirror
   std::string name = "ari";           // the participant's node id is this plus a random suffix
   bool optional = false; // optional: true: the document runs without the relay (see above)
+  bool entities = false; // entities: true: the host draws the room's entities (see above)
 };
 
 // A relay: block into `out`, its paths relative to the document at `doc_path`: "" or the problem.
@@ -119,7 +129,7 @@ public:
   // own, and again whenever the connection is lost. "" or what is wrong with `j` (its URL).
   std::string begin(const relay_join &j);
   // Each frame: send this host's own writes (its participant subtree) to the relay; notice a lost
-  // connection; take a finished dial. Then show_status().
+  // connection; take a finished dial; play the entities out (play_entities). Then show_status().
   void pump();
   // Write where it stands (status() without the countdown, and joins()) to set_status_path's
   // place and each scope's (add_scope), as they change: at the load too, so a document's init:
@@ -157,6 +167,13 @@ public:
   // null before begin() or join(). Its transport is the live link's, while it is joined.
   const std::string &room() const;
   cvc::state_cluster_shard *shard() const;
+  // Take the room's tree again: the host has removed its copy (conf.rooms.<room>), which the
+  // relay cannot see, and the relay sends a link the whole tree only as it opens. A joined session
+  // (or one whose dial has heard the relay) dials again at its next step(), and the relay's
+  // snapshot on the new link brings the room back whole; as after a lost link, its room-calls
+  // fail and its media and entities start again. One not joined gets it with its next join. WHY
+  // is logged. Frame thread.
+  void refetch_room(const std::string &why);
   // Send only this host's participant subtree (the client invariant a relay's bound writes keep):
   // for an app with more than one session, whose shards all watch conf. Before or after begin() or
   // join().
@@ -182,6 +199,21 @@ public:
   // session whose room is not known. Any thread; its steps run in the frames (step()).
   std::shared_ptr<room_media_client> media(const std::string &base);
   std::shared_ptr<room_media_client> media_if_made() const;
+
+  // Whether the join asked for the room's entities (relay_join::entities): false before begin()
+  // or join().
+  bool entities_asked() const;
+  // Watch the room's entities from now on: on each join (a reconnect's too), once the room's tree
+  // has come, the session writes its watch leaf (room_watch), and writes it again whenever the
+  // tree loses it (the relay removed the node); the relay's pose snapshots are played out into
+  // entities(). Until it is called they are dropped, as the media's frames are until media(). A
+  // second call does nothing. Frame thread.
+  void play_entities();
+  // The room's entities as played out: null before play_entities(), and while the session is not
+  // joined (a lost link takes them away; the next join starts afresh). Pumped in the frames
+  // (pump()). Valid until the next pump(), which builds it again when the room's clock moves.
+  // Frame thread.
+  const entity_playout *entities() const;
   // What the session is doing: "joined", "waiting for credential relaytok", "dialing",
   // "lost; dialing again in 4 s (refused: unauthenticated...)", for an optional join not made yet
   // "unreachable: could not reach grpc://h:7700; dialing again in 2 s", and once ended (set_once)
@@ -240,7 +272,8 @@ void register_relay_block(cvc::app &app);
 //     the mount.
 // Its subscriptions are linked under its scope, relay.status and relay.joins written there (before
 // its init:; "none" for an optional block with no URL), and its programs' room-call goes through
-// its connection (room_call_client::for_scope).
+// its connection (room_call_client::for_scope). Its block's entities: is ignored (only the
+// document's session is drawn), with a note.
 std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay_join cli,
                                             std::function<void(const std::string &)> note = {});
 

@@ -16,6 +16,7 @@
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/pose_stream.h>
 #include <cvc/state/state_transport.h>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -85,6 +86,7 @@ struct room_pose_relay::impl {
   pose_snapshot_lane *lane = nullptr;
   std::mutex ack_mu; // acks arrive on lane threads
   std::vector<std::pair<std::string, std::uint32_t>> acks;
+  std::set<std::string> watchers; // set_watchers' last list
 };
 
 room_pose_relay::room_pose_relay(config c) : _impl(std::make_unique<impl>()) { _impl->cfg = c; }
@@ -121,6 +123,17 @@ void room_pose_relay::set_rtt(const std::string &pid, double rtt_ms) {
   }
 }
 
+void room_pose_relay::set_watchers(std::vector<std::string> pids) {
+  _impl->watchers = std::set<std::string>(std::make_move_iterator(pids.begin()),
+                                          std::make_move_iterator(pids.end()));
+}
+
+void room_pose_relay::forget(const std::string &pid) {
+  _impl->viewers.erase(pid);
+  _impl->rtts.erase(pid);
+  _impl->watchers.erase(pid);
+}
+
 std::uint32_t room_pose_relay::interval_steps(const std::string &pid) const {
   const auto it = _impl->viewers.find(pid);
   return it == _impl->viewers.end() ? 0 : it->second.interval;
@@ -130,8 +143,10 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
                            const std::vector<pose_subject> *entities) {
   impl &m = *_impl;
   const std::vector<std::string> pids = server.participants();
-  // Forget viewers that left (their next connection starts a fresh stream).
-  const std::set<std::string> present(pids.begin(), pids.end());
+  const std::set<std::string> participants(pids.begin(), pids.end());
+  // Forget viewers that left, as participants and as watchers (their next stream starts afresh).
+  std::set<std::string> present = participants;
+  present.insert(m.watchers.begin(), m.watchers.end());
   for (auto it = m.viewers.begin(); it != m.viewers.end();)
     it = present.count(it->first) ? std::next(it) : m.viewers.erase(it);
   for (auto it = m.rtts.begin(); it != m.rtts.end();)
@@ -147,7 +162,7 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
     if (it != m.viewers.end() && it->second.on_lane && it->second.enc.ack(seq))
       ++m.st.acks;
   }
-  if (pids.empty() || m.transports.empty())
+  if (present.empty() || m.transports.empty())
     return;
 
   // Every participant's pose once.
@@ -179,8 +194,8 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
           own[pid].insert(entity_pid(id));
         }
 
-  std::vector<pose_subject> subjects;
-  for (const std::string &pid : pids) {
+  // PID's viewer, made on its first step with its rate from the round trip measured so far.
+  const auto viewer_of = [&](const std::string &pid) -> viewer & {
     auto [it, fresh] = m.viewers.try_emplace(pid);
     viewer &v = it->second;
     if (fresh) {
@@ -190,6 +205,39 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
       v.phase = m.next_phase++;
       v.enc.set_joints_interval(m.cfg.joints_interval_ticks);
     }
+    return v;
+  };
+  // Encode PID's snapshot of SUBJECTS and write it on its lane or its connection; the encoder
+  // moves on only once one is written (an unwritten one's changes are carried by the next).
+  const auto send_to = [&](const std::string &pid, viewer &v, bool key,
+                           const std::vector<pose_subject> &subjects) {
+    const cvc::pose_snapshot snap = v.enc.encode(tick, subjects, m.cfg.heartbeat_ticks);
+    if (snap.entries.empty() && snap.gone.empty())
+      return; // nothing new for this viewer (it is all still, between heartbeats)
+    std::size_t written = 0;
+    if (v.on_lane)
+      written = m.lane->send(pid, snap) ? 1 : 0;
+    else
+      for (cvc::state_transport *tp : m.transports)
+        if ((written = tp->push_pose_snapshot_to(pid, snap)) > 0)
+          break;
+    if (written == 0) {
+      ++m.st.unsent;
+      return; // not connected here (yet), or backed up: the next snapshot carries it
+    }
+    if (v.on_lane)
+      ++m.st.lane; // its base moves on the viewer's ack, not here
+    else
+      v.enc.commit();
+    if (key)
+      v.key_tick = tick;
+    ++m.st.snapshots;
+    m.st.entries += snap.entries.size();
+  };
+
+  std::vector<pose_subject> subjects;
+  for (const std::string &pid : pids) {
+    viewer &v = viewer_of(pid);
     // On its lane or on its connection: a switch restarts the stream (a keyframe on the new path).
     const bool lane_now = m.lane && m.lane->carries(pid);
     if (lane_now != v.on_lane) {
@@ -261,28 +309,38 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
         subjects.push_back(std::move(s));
       }
     }
-    const cvc::pose_snapshot snap = v.enc.encode(tick, subjects, m.cfg.heartbeat_ticks);
-    if (snap.entries.empty() && snap.gone.empty())
-      continue; // nothing new for this viewer (it is all still, between heartbeats)
-    std::size_t written = 0;
-    if (v.on_lane)
-      written = m.lane->send(pid, snap) ? 1 : 0;
-    else
-      for (cvc::state_transport *tp : m.transports)
-        if ((written = tp->push_pose_snapshot_to(pid, snap)) > 0)
-          break;
-    if (written == 0) {
-      ++m.st.unsent;
-      continue; // not connected here (yet), or backed up: the next snapshot carries it
+    send_to(pid, v, key, subjects);
+  }
+
+  // The watchers: every entity, as near, and nothing else. A watcher stands nowhere (no area of
+  // interest, no distance tiers), is in no participant's place (server.state would throw for it),
+  // and always takes its own connection, never a pose lane.
+  for (const std::string &pid : m.watchers) {
+    if (participants.count(pid))
+      continue; // a participant is sent as one, above
+    viewer &v = viewer_of(pid);
+    if (v.on_lane) { // a participant that was on a lane, now only watching
+      v.on_lane = false;
+      v.enc.set_acked(false);
+      v.key_tick = 0;
     }
-    if (v.on_lane)
-      ++m.st.lane; // its base moves on the viewer's ack, not here
-    else
-      v.enc.commit();
+    v.interest.clear();
+    if ((step + v.phase) % v.interval != 0)
+      continue;
+    const bool key = v.key_tick == 0 || tick >= v.key_tick + m.cfg.keyframe_ticks;
     if (key)
-      v.key_tick = tick;
-    ++m.st.snapshots;
-    m.st.entries += snap.entries.size();
+      v.enc.reset(); // every entity, named and absolute
+    subjects.clear();
+    if (entities)
+      for (const pose_subject &e : *entities) {
+        pose_subject s = e;
+        if (!key) {
+          const std::uint64_t last = v.enc.last_sent_tick(e.pid);
+          s.due = last == 0 || tick >= last + m.cfg.entity_interval_ticks;
+        }
+        subjects.push_back(std::move(s));
+      }
+    send_to(pid, v, key, subjects);
   }
 }
 

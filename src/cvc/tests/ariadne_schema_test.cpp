@@ -499,6 +499,8 @@ const char *const kValid[] = {
     "server:\nworld:\nroot:\n  - text: hi\n",
     "wasm: {module: guest.wat, export: [echo]}\nrelay: {url: grpc://localhost:50051}\n"
     "server: {}\nworld: {}\n",
+    // a relay: block that draws the room's entities (relay_session.h, entities:)
+    "relay: {room: ops, subscribe: [svc], optional: yes, entities: true}\n",
     // keys the loader took after the schema was written: a bell shown always, a tray icon's
     // picture, a colour picker's hex field, a loaded application's name, the world's lag
     "notifications: always\nmenubar:\n  - tray_icon: T\n    icon: https://example.com/t.png\n"

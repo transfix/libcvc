@@ -3337,6 +3337,7 @@ int main(int argc, char **argv) {
         cvc::ariadne::write_intent(app, room, nid, cvc::ariadne::avatar_intent{});
         shaper.forget_viewer(nid);
         shaper.forget_publisher(nid);
+        pose_relay.forget(nid); // a connection back on its pid starts its stream with a keyframe
         if (laneRelay)
           laneRelay->forget(nid);
         departures.left(nid, std::chrono::steady_clock::now());
@@ -3403,6 +3404,20 @@ int main(int argc, char **argv) {
       std::set<std::string> present;
       for (const auto &p : cvc::ariadne::conference::room_roster(app, room))
         present.insert(p.pid);
+      // The room's watchers (room_watch: a relay: document's host drawing the room's entities),
+      // each one only while a link holds its pid, as a participant's leaves come only from the
+      // link that holds it: the pose relay sends each its own stream of the entities.
+      std::set<std::string> watchers;
+      {
+        std::set<std::string> held;
+        for (const cvc::state_link_report &r : links)
+          if (r.holds_id && !r.call)
+            held.insert(r.remote_node_id);
+        for (std::string &pid : cvc::ariadne::conference::room_watchers(app, room))
+          if (held.count(pid))
+            watchers.insert(std::move(pid));
+        pose_relay.set_watchers(std::vector<std::string>(watchers.begin(), watchers.end()));
+      }
       for (const cvc::state_link_report &r : links) {
         const auto it = rates.find(cvc::state_link_rate_meter::key_of(r));
         const double in_kbps = it == rates.end() ? 0.0 : it->second.in_bps * 8.0 / 1000.0;
@@ -3418,7 +3433,13 @@ int main(int argc, char **argv) {
           continue;
         }
         // A participant's per-link leaves come from the link holding its pid only (bound writes):
-        // another connection claiming it is not that participant.
+        // another connection claiming it is not that participant. A watcher's link sets only its
+        // pose snapshot rate.
+        if (r.holds_id && watchers.count(r.remote_node_id)) {
+          if (r.stats.rtt_ms >= 0.0)
+            pose_relay.set_rtt(r.remote_node_id, r.stats.rtt_ms);
+          continue;
+        }
         if (!r.holds_id || !present.count(r.remote_node_id))
           continue;
         if (publish)
