@@ -471,7 +471,8 @@ public:
   /// Forget the state of every key that starts with `prefix` (a document's `<root>.channels.`):
   /// its policy, its end and its counts, so the keys take today's path again until declared. A
   /// sender parked on one wakes with the closed reply, its message dropped. What is queued stays.
-  /// A document's load and unload call it (Runtime::set_channel_flow). The keys released.
+  /// A document's load (Runtime::set_channel_flow), its move off group 0 and its unload (its
+  /// Runtime's teardown) call it. The keys released.
   virtual std::size_t release_channels(const std::string &prefix) {
     (void)prefix;
     return 0;

@@ -21217,3 +21217,92 @@ TEST(AriadneChannelFlow, TheActionLanesTimeCapBoundsASenderNobodyReads) {
   EXPECT_LT(took, 10.0);
   EXPECT_NE(flow_value(app, "ui.docs.flowcap.after"), "sent");
 }
+
+namespace {
+
+const char *kHostFedDoc = "meta: {min_libcvc: 3.4.0}\n"
+                          "channels:\n"
+                          "  - channel: events\n"
+                          "    capacity: 2\n"
+                          "    full: drop\n"
+                          "root:\n  - text: fed\n";
+
+// The host posts five messages to the document's `events` channel, at the scheduler that keeps
+// it, before any program of the document uses it; then a program reads its stats and receives
+// the first (a host's post is the message itself, with no envelope).
+void post_five_then_read(cvc::app &app, AppRuntime &art, const std::string &prefix) {
+  namespace se = cvc::state_exec;
+  se::exec_group *const g = art.runtime().isolated_group();
+  se::async_scheduler &home = g ? g->sched() : app.exec_scheduler();
+  for (int i = 1; i <= 5; ++i)
+    home.post_message(prefix + ".channels.events", se::value_t(std::to_string(i)));
+  for (int i = 0; i < 5; ++i)
+    art.drain();
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (let ((s (msg-stats "events")))
+      (state-set "stats" (json-encode (list (get-attr s "declared") (get-attr s "queued")
+                                            (get-attr s "dropped")))))
+    (state-set "first" (msg-recv "events"))))"),
+            "");
+}
+
+} // namespace
+
+// A document's policy holds from its load, for a channel its programs only receive on: the host's
+// posts past its capacity are dropped and counted there, not queued under the undeclared rule.
+TEST(AriadneChannelFlow, APolicyHoldsFromTheLoadForAChannelOnlyReceivedOn) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_fed.ari");
+  std::ofstream(doc) << kHostFedDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.fed");
+  art.load(doc.string());
+  post_five_then_read(app, art, "ui.docs.fed");
+  EXPECT_EQ(flow_value(app, "ui.docs.fed.stats"), "[true,2,3]");
+  EXPECT_EQ(flow_value(app, "ui.docs.fed.first"), "1");
+}
+
+// The same in a document with a group of its own: its placement, decided after the load, moves its
+// policies to that group, which keeps its channels.
+TEST(AriadneChannelFlow, APolicyHoldsAtTheGroupTheDocumentIsPlacedIn) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_fed_iso.ari");
+  std::ofstream(doc) << kHostFedDoc;
+  cvc::app app;
+  isolate_documents(app, 2);
+  AppRuntime art(app, "ui.docs.fediso");
+  art.load(doc.string());
+  art.drain();
+  ASSERT_NE(art.runtime().isolated_group(), nullptr) << art.runtime().isolation_reason();
+  post_five_then_read(app, art, "ui.docs.fediso");
+  EXPECT_EQ(flow_value(app, "ui.docs.fediso.stats"), "[true,2,3]");
+  EXPECT_EQ(flow_value(app, "ui.docs.fediso.first"), "1");
+}
+
+// Unloading a document releases its channels' state in the scheduler that outlives it (group 0):
+// its policies, ends and counts go with it. A global channel's is the app's, and stays.
+TEST(AriadneChannelFlow, UnloadingADocumentReleasesItsChannelsState) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  namespace se = cvc::state_exec;
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_gone.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  const std::string jobs = "ui.docs.flowgone.channels.jobs";
+  const std::string pipe = "ui.docs.flowgone.channels.pipe";
+  {
+    AppRuntime art(app, "ui.docs.flowgone");
+    art.load(doc.string());
+    EXPECT_EQ(run_to_end(art, R"((msg-close "pipe" "gone" "left"))"), "");
+    ASSERT_TRUE(app.exec_scheduler().get_channel_stats(jobs).declared) << "declared at the load";
+    ASSERT_TRUE(app.exec_scheduler().get_channel_stats(pipe).closed);
+  }
+  EXPECT_FALSE(app.exec_scheduler().get_channel_stats(jobs).state);
+  EXPECT_FALSE(app.exec_scheduler().get_channel_stats(pipe).state);
+  EXPECT_TRUE(app.exec_scheduler().get_channel_stats("bus").declared) << "a global's stays";
+}

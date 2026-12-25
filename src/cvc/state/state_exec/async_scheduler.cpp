@@ -1977,18 +1977,18 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
   found->closed = true;
   found->end = {code, reason};
   // Every receiver parked on it (none waits while messages are queued): nil after done, else a
-  // raise at its receive; here, and in the groups whose receivers subscribed here.
+  // raise at its receive; here, and in the groups whose receivers subscribed here. Each raise
+  // gets its own error: a raise writes its traceback and cause into the one it throws.
   std::vector<process *> list;
   procs_.take_receivers(key, list);
-  const value_t answer = end_answer(*found);
   for (process *p : list) {
-    if (answer.is_nil())
+    if (found->end.code == "done")
       wake_with(*p, value_t());
     else
-      raise_with(*p, answer);
+      raise_with(*p, end_answer(*found));
   }
   if (!remote_waiters_.empty() && pending_message_count(key) == 0)
-    end_remote_waiters(key, answer);
+    end_remote_waiters(key, end_answer(*found));
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
@@ -2624,6 +2624,12 @@ void async_scheduler::park_restored_receiver(process &p) {
       pending_messages_.erase(queue);
     if (!channels_.empty())
       channel_popped(key, detail::message_bytes(msg)); // IO-1
+  } else if (const channel_end *end = channel_closed(key)) {
+    // Closed and drained (IO-1): answered as the close answered the receivers parked then.
+    if (end->code == "done")
+      wake_with(p, value_t());
+    else
+      raise_with(p, channel_closed_error("msg-recv", *end));
   } else if (routing_on()) {
     subscribe_if_remote(p, key);
   }
@@ -3050,8 +3056,22 @@ bool async_scheduler::snapshot(int pid, cvc::state &node) const {
   const auto it = procs_.all().find(pid);
   if (it == procs_.all().end())
     return false;
+  if (!channel_wait_refusal(*it->second).empty())
+    return false; // IO-1: the codec carries no channel flow yet
   encode_process(node, *it->second);
   return true;
+}
+
+std::string async_scheduler::channel_wait_refusal(const process &p) const {
+  if (channels_.empty())
+    return {};
+  if (const std::string *on = channels_.parked_on(p.pid); on && parked_sender(p, *on))
+    return "is a sender parked on the full channel " + *on +
+           " (a snapshot can't carry channel flow yet)";
+  if (p.status == process_status::waiting && p.recv_path && channels_.find(*p.recv_path))
+    return "waits on the channel " + *p.recv_path +
+           ", which has a policy or an end (a snapshot can't carry them yet)";
+  return {};
 }
 
 int async_scheduler::restore(cvc::state &node, environment_ptr natives) {
@@ -3126,16 +3146,8 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
                     "holds locks: " + detail::lock_home::describe_holds(*p));
     // IO-1: the codec carries no channel flow yet (channel_flow.h), so neither a parked sender
     // nor a receiver waiting on a key with a policy or an end can be written.
-    if (!channels_.empty()) {
-      if (const std::string *on = channels_.parked_on(pid); on && parked_sender(*p, *on))
-        return refuse(move_refusal::channel_flow, pid,
-                      "is a sender parked on the full channel " + *on +
-                          " (a snapshot can't carry channel flow yet)");
-      if (p->status == process_status::waiting && p->recv_path && channels_.find(*p->recv_path))
-        return refuse(move_refusal::channel_flow, pid,
-                      "waits on the channel " + *p->recv_path +
-                          ", which has a policy or an end (a snapshot can't carry them yet)");
-    }
+    if (std::string why = channel_wait_refusal(*p); !why.empty())
+      return refuse(move_refusal::channel_flow, pid, why);
     members.push_back(p);
   }
   if (!channels_.empty() && !members.empty())
