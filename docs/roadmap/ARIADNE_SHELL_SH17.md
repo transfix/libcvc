@@ -891,7 +891,9 @@ SH17d's readers read from memory (4.6).
 - FreeBSD: Capsicum's `cap_enter()`.
 
 Both apply after the warm-up. Neither is tested until a BSD CI leg runs SH17e's probes; until
-then the badge says *not isolated* there. NetBSD and Haiku have no equivalent.
+then the badge says *not isolated* there. They are compiled into ari-sandbox, but the launcher
+does not ask for them until a BSD CI job runs them (SH17e-5, 5.7). NetBSD and Haiku have no
+equivalent.
 
 **Where no OS confinement exists** (SH17-Q9): NetBSD, Haiku, an untested BSD, or a Linux with none
 of user namespaces, seccomp or Landlock. The application runs in process under SH12, and its badge
@@ -2739,6 +2741,29 @@ inputs.
   more characters. A value (`set_value`) on `tree.<id>.open` of one of its windows, or on
   `tree.<id>.tab` of one of its tab sets, is admitted; anything else under `tree` is still "a
   key the shell owns (tree)": another id, another leaf (`raise`, a geometry), a delete or reset.
+- **A world's inputs** (SH17d-8b). `world_inputs.h` holds what they share. Each subsystem's
+  input keys are one constexpr list beside its reader:
+  - `kVehicleInputs` (`world_vehicles.h`): `selected`, `spawn.*` as the selector writes them,
+    `spawn.request`, `remove.id`, `remove.request`, `clear.request`, `sense`, `avoid`, `watch`,
+    `pick.at`, `pick.fleet`, and a fleet's `restart.request`, `reseed.request`, settings, `size`
+    and `rally.{t}.x` and `.y`;
+  - `kEntityInputs` (`world_vehicles.h`): an entity's `intent.*`, `force.*` and `pose.*`, and
+    `poses`;
+  - `kSpawnInputs` (`world_spawns.h`): the tool, the tag, the policy and scope, the requests and
+    `pick.seq`, `hit`, `phase`, `x` and `y`;
+  - `kPhysicsInputs` (`scene_world.h`): `enabled`, `telemetry_hz` and `hash`;
+  - `kSceneWorldInputs` (`scene_world.h`): `source`.
+
+  A `{name}` segment stands for any one segment. While the world runs, the gate admits a value
+  on a listed key and refuses the rest of the subsystem's keys as before: its outputs, keys no
+  reader reads, and anything but a value. Each reader names the inputs it reads as a
+  `world_input_name`, made at compile time from its list (`vehicle_input("fleets.{f}.size")`,
+  `spawn_input`, `entity_input`, `physics_input`, `scene_world_input`). One its list lacks does
+  not compile, so a new input cannot be read without being listed. The entities' leaf arrays
+  are made from their list. A test checks the other way: each listed input is still named by
+  its reader. A widget's own writes (an input field's, a viewport's `pick:`) are the shell's, so
+  the gate never sees them. Left for later: an extra scene's physics key (`scenes.<id>.physics`,
+  cvcGL's `AriRuntime`) is outside the keys the gate gives the world, as it was before SH17d-8.
 - **The goldens** (SH17d-8a). `scene_windows_own.ari` and `main_view_own.ari` are SH3's
   `scene_windows` and SH6's `main_view` with the slot's `processes: { own: true }`, so each
   application, a document from a file, runs in `ari-sandbox`, which reads its scene's sources and
@@ -2749,8 +2774,17 @@ inputs.
   their own. Here (Intel Arc) both match the in-process pictures with no pixel differing. SH12 has
   no golden of its own.
 - **Tested**:
-  - `ariadne_sandbox_examples_test`, above. With SH17d-8a every example does the same both ways;
-    a world's refused inputs are counted, not failed, until SH17d-8b;
+  - `ariadne_sandbox_examples_test`, above. With SH17d-8a every example does the same both ways,
+    but for a world's refused inputs, which it counts until SH17d-8b; with SH17d-8b its process's
+    replica refuses none of any example's writes;
+  - `MountWriteGateWorld.WhileItRunsItsInputsPassAndTheRestIsItsWorlds`: with no world, as
+    before; while it runs, an input of each subsystem passes (a fleet's rally point, an entity's
+    intent, `scene.world.source`), and an output (a fleet's count, `physics.stats.hash`), a key no
+    reader reads, a delete on an input and a delete of `scene` are refused;
+  - `Replicated.AShellOwnedKeyIsRefusedAndAnsweredWithItsValue`, through the pipe while the
+    world runs: a fleet's rally point lands, and its count is refused;
+  - `WorldInputs.EachListedInputIsNamedByItsReader`: each list against its reader's source, and
+    none listed twice;
   - `Programs.ItsInitRunsToRunInitsCapsAsInTheShellsProcess`: an init that needs three frames'
     steps runs to its end in its process and is never held, as in the shell's (without the fix it
     was held 48 times); one that never ends is stopped at the caps, in the same words both ways;
@@ -3289,6 +3323,50 @@ files, writes, sockets, processes and the pasteboard, but not two things:
 - Signing with the app, with the hardened runtime and no JIT entitlement (4.7), in the packaging.
 - kqueue's `EVFILT_PROC` for the exit (4.8): the launcher still reaps with `waitpid`.
 - A CPU cap: macOS has no per-process cap the shell can set.
+
+**SH17e-5, OpenBSD and FreeBSD.** Code only, as section 5's row says: no CI job runs on a BSD
+(the BSDs are built only by `publish-cvcpkg.yml`, on cvcpkg's builders, and not tested there).
+ari-sandbox's `confine.cpp`, with the comments in `sandbox_confine.h` and `sandbox_process.cpp`.
+
+- **What the process applies**, at its warm-up's end, when told `--confine`:
+  - OpenBSD: `unveil("/", "")` and `unveil(NULL, NULL)`, so no file is visible and the unveil is
+    locked, then `pledge("stdio", NULL)`. The unveil comes first, since a process pledged to
+    `stdio` may not call it. `stdio` leaves the descriptors it has, memory that is not
+    executable, threads, the clock and signals to itself. Any other call kills it (`SIGABRT`).
+  - FreeBSD: `cap_enter()`. Capability mode has no global namespace: no path, no address to
+    connect to, no other process by its pid. The descriptors it has keep working.
+  - A call that fails stops the process before its `Hello`, *ari-sandbox: it could not be
+    confined: ...* on its log, as on Linux.
+- **Compiled, not asked for** (the coordinator's ruling, 2026-12-19; Joe can overturn it). The
+  launcher does not pass `--confine` on OpenBSD or FreeBSD until a BSD CI job runs them. No build
+  has run either, and each kills or cripples the process at its first call outside what it
+  allows, which can come mid-run, not only before `Hello`. The badge says *not isolated* either
+  way, so asking for them would promise the user nothing and could break own-process documents
+  there at the next release. `platform_confines()` stays false: the process runs unconfined, and
+  `confined()` and `sandbox_processes_confined()` stay false. Nothing changes on any platform.
+- **The test**, for the BSD job when there is one:
+  `OnOpenBsdAndFreeBsdItConfinesItselfUnchecked` asks for the confinement itself (`--confine`
+  in `SandboxOptions::extra_args`) and checks the process runs and is not `confined()`. Reading
+  the user's file is refused on FreeBSD (`ECAPMODE`), and the process still answers; on OpenBSD
+  the pledge kills it, *it crashed (signal 6, SIGABRT)*. A process the launcher starts as it
+  would, `confine` on, is not asked there and reads the file.
+
+**Not yet seen.** No BSD here and none in CI: this part is checked syntax-only, by clang against
+stub headers (`cap_enter`; `pledge` and `unveil`). Its first compile on a BSD is the next
+release's `publish-cvcpkg.yml`.
+
+**Left for later**, each with a BSD CI job:
+
+- The job itself, which runs SH17e's probes; then the launcher asks for the confinement there,
+  and the shell's check at `Hello` makes `confined()` true. From outside: FreeBSD's `kinfo_proc`
+  says capability mode (`KI_CRF_CAPABILITY_MODE`); OpenBSD's says the process has pledged
+  (`PS_PLEDGE`, `ps`'s `p`).
+- What capability mode does not refuse: a fork (its exec, which needs a path, is refused) and
+  executable memory. The probes will show both.
+- A memory limit: none is set on the BSDs, where the launcher sets no `RLIMIT_DATA` (Linux's
+  `prlimit`).
+- 4.2's record of the children (`ChildRecord`, macOS's) on the BSDs: there too a child dies with
+  the shell only by its pipe's end of file. A child's start time is in `kinfo_proc`.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
