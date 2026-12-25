@@ -51,8 +51,13 @@ TEST(StateExecParserTest, ParseBoolTrue) {
 }
 
 TEST(StateExecParserTest, ParseBoolFalse) {
-  auto v = parse("#f");
-  EXPECT_TRUE(v.is_nil());
+  // #f and false are the bool false, not nil: nil is no value, false is a value.
+  for (const char *token : {"#f", "false"}) {
+    auto v = parse(token);
+    ASSERT_TRUE(std::holds_alternative<bool>(v.v)) << token;
+    EXPECT_FALSE(std::get<bool>(v.v)) << token;
+    EXPECT_FALSE(v.is_nil()) << token;
+  }
 }
 
 TEST(StateExecParserTest, ParseNil) {
@@ -391,7 +396,7 @@ TEST(StateExecParserTest, TokensReadAsBefore) {
   // a symbol of the whole token. Since S1, 0x10 is the int 16, not strtod's float.
   struct expect {
     const char *token;
-    char kind; // i int, f float, s symbol, t true, n nil
+    char kind; // i int, f float, s symbol, t true, F false, n nil
   };
   for (const expect &e : std::vector<expect>{
            {"42", 'i'},       {"-7", 'i'},      {"+3", 'f'},    {"3.5", 'f'},   {".5", 'f'},
@@ -399,7 +404,7 @@ TEST(StateExecParserTest, TokensReadAsBefore) {
            {"Infinity", 'f'}, {"nan", 'f'},     {"NaN", 'f'},   {"0x10", 'i'},  {"0x1p3", 'f'},
            {"-", 's'},        {"+", 's'},       {"...", 's'},   {"1abc", 's'},  {"x1", 's'},
            {"in", 's'},       {"nil?", 's'},    {"n", 's'},     {"i", 's'},     {"#t", 't'},
-           {"true", 't'},     {"#f", 'n'},      {"false", 'n'}, {"nil", 'n'},   {"e5", 's'},
+           {"true", 't'},     {"#f", 'F'},      {"false", 'F'}, {"nil", 'n'},   {"e5", 's'},
            {"a.b", 's'},      {"math.pi", 's'}, {"<=", 's'},    {"&rest", 's'}, {"café", 's'}}) {
     const value_t v = parse(e.token);
     switch (e.kind) {
@@ -415,6 +420,10 @@ TEST(StateExecParserTest, TokensReadAsBefore) {
       break;
     case 't':
       EXPECT_TRUE(std::get<bool>(v.v)) << e.token;
+      break;
+    case 'F':
+      ASSERT_TRUE(std::holds_alternative<bool>(v.v)) << e.token;
+      EXPECT_FALSE(std::get<bool>(v.v)) << e.token;
       break;
     case 'n':
       EXPECT_TRUE(v.is_nil()) << e.token;

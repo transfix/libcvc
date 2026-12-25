@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
+#include <cvc/ariadne/canvas.h>      // CanvasView, CanvasFit: a canvas's units (Kind::Canvas)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
 #include <exception>
@@ -69,6 +70,8 @@ enum class Kind {
                   // Add / Remove buttons that edit the array
   Heatmap,        // a rows x cols grid of cells, each filled from a colour ramp by its value, with
                   // an optional text, corner mark and tooltip; hover and click report the cell
+  Canvas,         // a drawing of the shapes a program keeps in state (<bind>.shapes), in its own
+                  // units; the pointer reports the point and the shape under it
   Mounts,         // on-demand mounts (docs/roadmap/ARIADNE_SHELL.md 4.2): one isolated mount per
                   // child of the state key at `bind`, loaded when it appears, freed when it goes
   AppSettings,    // the settings pages the running applications add (ARIADNE_SHELL.md 4.14), of
@@ -144,6 +147,23 @@ struct HeatmapOptions {
   bool col_labels = true;
   HeatmapLegend legend = HeatmapLegend::Off;
   float mark_rgb[3] = {1.0f, 1.0f, 1.0f}; // `mark_color:` a marked cell's corner triangle
+};
+
+// Kind::Canvas: what a terminal draws (`terminal:`): the core's picture, or the text form.
+enum class CanvasTerminal { Picture, Text };
+// Kind::Canvas's settings from the document (docs/roadmap/ARIADNE_CANVAS.md 3.1). The shapes are
+// state, the children of <bind>.shapes, read by the Runtime (canvas_emit.cpp).
+struct CanvasOptions {
+  float w = 0.0f, h = 0.0f; // size: [W, H] px, or W alone (h 0: the view's shape); 0: 320 x 240
+  double fill = 0.0;        // fill: the share (to 1) of the room below the box fills; 0 off
+  bool view_given = false;  // view: [x, y, w, h] written in the document
+  CanvasView view;
+  std::string view_src; // view: a key or an expression, read each frame, giving "x,y,w,h"
+  CanvasFit fit = CanvasFit::Contain;
+  bool y_up = false;
+  std::string pointer; // pointer: the key kept with the shape and point under the pointer
+  std::string status;  // status: the key kept loading, ready or failed for its pictures
+  CanvasTerminal terminal = CanvasTerminal::Picture;
 };
 
 // Kind::Settings: one entry of its `groups:` list, the branch at `key` (a path under the root,
@@ -744,6 +764,12 @@ struct WidgetNode {
   // "row,col"), and the cell it names is outlined. Its `tooltip`, `on_click` and `on_hover` are the
   // heatmap's own: per cell, with the cell in their tokens (the tooltip) or `event` (the handlers).
   HeatmapOptions heatmap;
+  // Kind::Canvas: `bind` is the subtree whose `shapes` children are its display list; `canvas` the
+  // box, the units and the keys it keeps. `pick` (shared with Kind::Chart and Kind::Heatmap) is the
+  // key a click writes the shape to (<pick>.x, .y, .index and .href, then <pick> = its name). Its
+  // `tooltip`, pointer handlers and context menu are the canvas's own, with the point in canvas
+  // units and the shape under it (ARIADNE_CANVAS.md 3.7).
+  CanvasOptions canvas;
   // Kind::Settings: `settings_roots` are the subtrees it edits (`root:`, a state path or a list of
   // them); `settings_filter` the patterns a key's path under the root must match, one of them
   // (a substring, or a glob with * ? [..]; one starting with '-' excludes what it matches);
@@ -843,6 +869,11 @@ struct WidgetNode {
   // ARIADNE.md §9.8.3 (transfix/libcvc#1683): a mounts: entry's fragment's relay: block, which the
   // host's relay pool joins as the application opens (Runtime::set_mount_hook). Null otherwise.
   std::shared_ptr<const Value> relay;
+
+  // transfix/libcvc#2030: a mounts: entry's fragment's saved: keys, relative to its scope, whose
+  // leaves the host keeps across runs in the application's record (Runtime::KeptApp::saved). Out
+  // of line, as `relay` is. Null for a load: module, and for a fragment that keeps none.
+  std::shared_ptr<const std::vector<std::string>> saved;
 
   // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounted fragment's scene:, scenes:, data:,
   // assets: and keys:, and the load:'s view: and background: (mount_scene.h). The Runtime binds its
@@ -1242,6 +1273,16 @@ inline Widget heatmap(std::string label, std::string bind, std::vector<HeatmapSt
   w.label = std::move(label);
   w.bind = std::move(bind);
   w.heatmap.ramp = std::move(ramp);
+  return w;
+}
+
+// A canvas (Kind::Canvas) drawing the shapes under `bind`.shapes. Set the box, the view and the
+// keys it keeps on the result's `canvas`, and `pick` / the handlers on it.
+inline Widget canvas(std::string label, std::string bind) {
+  Widget w;
+  w.kind = Kind::Canvas;
+  w.label = std::move(label);
+  w.bind = std::move(bind);
   return w;
 }
 

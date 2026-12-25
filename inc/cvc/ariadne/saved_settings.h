@@ -7,7 +7,8 @@
 // - SavedSettings is what is kept, as data: the leaves under the saved keys, and, for each
 //   application the document ran, its record under its principal and its document: its
 //   remembered answers (`<prefix>.ariadne.grants.<key>`, while its Remember is set), its budget
-//   (`<entry>.budget.*`) and the values its settings pages bind (ARIADNE_SHELL.md 4.14).
+//   (`<entry>.budget.*`), the values its settings pages bind (ARIADNE_SHELL.md 4.14) and the
+//   leaves under its own saved: keys (transfix/libcvc#2030).
 // - write_saved_settings / parse_saved_settings turn it into text and back (JSON, one format for
 //   every store).
 // - A SettingsStore keeps the text under a name: natively a file in the user's config directory
@@ -40,7 +41,12 @@ struct SavedApp {
   // Its settings pages' values (4.14): each leaf under a key a page binds or edits, relative to
   // its scope (settings.hud).
   std::map<std::string, std::string> values;
-  bool empty() const { return answers.empty() && budget.empty() && values.empty(); }
+  // Its own saved: keys' leaves (transfix/libcvc#2030), relative to its scope (favorites.0), as an
+  // outermost document's are relative to its prefix.
+  std::map<std::string, std::string> leaves;
+  bool empty() const {
+    return answers.empty() && budget.empty() && values.empty() && leaves.empty();
+  }
   bool operator==(const SavedApp &) const = default;
 };
 
@@ -70,6 +76,10 @@ bool saved_key_ok(const std::string &key);
 inline constexpr std::size_t kSavedValueMax = 64u * 1024u;
 inline constexpr std::size_t kSavedTextMax = 1024u * 1024u;
 inline constexpr std::size_t kSavedReadMax = 4u * 1024u * 1024u;
+// ... and an application's own saved: leaves (SavedApp::leaves), their keys and values together,
+// are kept up to kSavedAppMax: past it, the last that fit stay, so no mounted application can
+// stop the document that mounts it from keeping its own settings.
+inline constexpr std::size_t kSavedAppMax = 256u * 1024u;
 
 // Where the text is kept, under a name (the document's: its meta.name).
 class SettingsStore {

@@ -75,7 +75,7 @@
             {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"}},
             {"type": "null"}
           ],
-          "description": "The state keys whose leaves are kept across runs, with the applications' records (docs/roadmap/ARIADNE_SHELL.md 4.13): the outermost document's only."
+          "description": "The state keys whose leaves are kept across runs, with the applications' records (docs/roadmap/ARIADNE_SHELL.md 4.13): the outermost document's in its own file, a mounts: entry's in its application's record (transfix/libcvc#2030); a load: module's is ignored."
         },
         "windows_menu": {
           "anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
@@ -361,7 +361,18 @@
         },
         "relay": {
           "type": ["object", "string"],
-          "description": "For a host that joins a relay: the relay's URL alone, or a map with url:."
+          "description": "For a host that joins a relay: the relay's URL alone, or a map with url: (or none, for the host's --relay). With optional: true the document runs without its relay too: relay.status is none, or unreachable: ... while the host dials it again.",
+          "properties": {
+            "url": {"$ref": "#/$defs/string", "description": "grpc://, grpcs:// or ws://: the relay to join; the host's --relay is used over it."},
+            "room": {"$ref": "#/$defs/scalar", "description": "The relay's --room (default standup)."},
+            "token": {"$ref": "#/$defs/string", "description": "env:NAME, file:PATH, credential:NAME or oidc:NAME; never the token itself."},
+            "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
+            "ca": {"$ref": "#/$defs/string", "description": "grpcs://: the CA file the relay's certificate chains to."},
+            "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
+            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
         },
         "world": {"$ref": "#/$defs/world_block"}
       },
@@ -1373,6 +1384,76 @@
           "$ref": "#/$defs/program",
           "description": "A state_exec program run when the widget commits (the action lane), or a bare name the host handles."
         }
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_canvas": {
+      "type": "object",
+      "description": "A drawing of the shapes in the subtree at bind: (<bind>.shapes.<name>.<leaf>), in a box of its own, with the pointer reported in the drawing's own units and the shape under it.",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "canvas": {"$ref": "#/$defs/label", "description": "The widget's label."},
+        "bind": {
+          "$ref": "#/$defs/string",
+          "description": "The state key of its display list: its shapes are the children of <bind>.shapes."
+        },
+        "size": {
+          "anyOf": [
+            {"type": "number", "exclusiveMinimum": 0},
+            {
+              "type": "array",
+              "items": {"type": "number", "exclusiveMinimum": 0},
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ],
+          "description": "[W, H] px, or a width (the height follows view:'s shape); 320 x 240 by default."
+        },
+        "fill": {
+          "anyOf": [
+            {"$ref": "#/$defs/flag"},
+            {"type": "number", "minimum": 0, "maximum": 1},
+            {"type": "string", "pattern": "^[0-9.]+%$"}
+          ],
+          "description": "The box fills its window's room below: true, or a share (\"N%\", or 0 to 1)."
+        },
+        "view": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {"type": "number"},
+              "maxItems": 4,
+              "minItems": 4
+            },
+            {"$ref": "#/$defs/string"}
+          ],
+          "description": "The canvas units the box shows, [x, y, w, h]; or a key or an expression read each frame giving \"x,y,w,h\". The box in px by default."
+        },
+        "fit": {"enum": ["contain", "cover", "fill"]},
+        "y_up": {"anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}]},
+        "background": {"$ref": "#/$defs/background"},
+        "pick": {
+          "$ref": "#/$defs/string",
+          "description": "A click writes <pick>.x, <pick>.y (canvas units), <pick>.index and <pick>.href, then the shape's name (\"\" off every shape) here, then runs on:."
+        },
+        "pointer": {
+          "$ref": "#/$defs/string",
+          "description": "Kept with the shape under the pointer, its point at .x and .y and its instance at .index, while the pointer is over the canvas; emptied when it leaves."
+        },
+        "status": {
+          "$ref": "#/$defs/string",
+          "description": "Kept loading, ready or failed for its pictures, the reason at <status>.error."
+        },
+        "terminal": {"enum": ["picture", "text"]},
+        "on": {
+          "$ref": "#/$defs/program",
+          "description": "A state_exec program run after a pick's writes, or a bare name the host handles."
+        },
+        "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
@@ -3241,6 +3322,10 @@
           "if": {"properties": {"type": {"const": "heatmap"}}},
           "then": {"$ref": "#/$defs/w_heatmap"}
         },
+        {
+          "if": {"properties": {"type": {"const": "canvas"}}},
+          "then": {"$ref": "#/$defs/w_canvas"}
+        },
         {"if": {"properties": {"type": {"const": "table"}}}, "then": {"$ref": "#/$defs/w_table"}},
         {"if": {"properties": {"type": {"const": "tree"}}}, "then": {"$ref": "#/$defs/w_tree"}},
         {
@@ -3285,6 +3370,7 @@
       "if": {"required": ["tabs"]}, "then": {"$ref": "#/$defs/w_tabs"}, "else": {
       "if": {"required": ["list"]}, "then": {"$ref": "#/$defs/w_list"}, "else": {
       "if": {"required": ["heatmap"]}, "then": {"$ref": "#/$defs/w_heatmap"}, "else": {
+      "if": {"required": ["canvas"]}, "then": {"$ref": "#/$defs/w_canvas"}, "else": {
       "if": {"required": ["table"]}, "then": {"$ref": "#/$defs/w_table"}, "else": {
       "if": {"required": ["tree"]}, "then": {"$ref": "#/$defs/w_tree"}, "else": {
       "if": {"required": ["app_settings"]}, "then": {"$ref": "#/$defs/w_app_settings"}, "else": {
@@ -3294,7 +3380,7 @@
       "if": {"required": ["app_menus"]}, "then": {"$ref": "#/$defs/w_app_menus"}, "else": {
       "if": {"required": ["app_menu"]}, "then": {"$ref": "#/$defs/w_app_menu"}, "else": {
       "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/custom_widget"}, "else": {"$ref": "#/$defs/w_group"}
-    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
+    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
     "widget_map": {
       "if": {"required": ["include"]},
       "then": {"$ref": "#/$defs/include_site"},
@@ -3344,6 +3430,7 @@
                   "tabs",
                   "list",
                   "heatmap",
+                  "canvas",
                   "table",
                   "tree",
                   "app_settings",
