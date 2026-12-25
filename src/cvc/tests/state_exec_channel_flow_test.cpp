@@ -1079,21 +1079,80 @@ TYPED_TEST(ChannelFlow, ADocumentsTeeDeclaresItsWaitCopyBeforeTheFirstSend) {
   this->ictx.channels = nullptr;
 }
 
-// Delivery checks a copy again: a sandboxed program's send on a channel whose document copies it
-// out of the program's root is refused, naming the copy (enforce_sandbox_channel).
-TYPED_TEST(ChannelFlow, ASandboxedProgramsSendCantCopyOutOfItsRoot) {
+// A document's copies are checked once, in the document's own scope, when it loads
+// (Runtime::set_channel_flow; review io1b-tee-sandbox-2). A program that sends on the channel gets
+// them, a sandboxed one through a grant included: its send, close and stats are never refused for
+// a copy outside its own root.
+TYPED_TEST(ChannelFlow, ASandboxedProgramsSendIsCopiedAsItsDocumentDeclared) {
   const std::string p = this->key("p");
   channel_policy cp;
   cp.sandbox = "file:/apps/doc";
   cp.flow = {{p, tee_flow(8, channel_full::drop, {"shell.log"})}};
   this->ictx.channels = &cp;
-  const int pid = this->start(R"S((try (why (msg-send "p" "x"))
+  const int pid = this->start(R"S((try (json-encode (list (why (msg-send "p" "x"))
+                                                     (get-attr (msg-stats "p") "copies")))
     (catch (PermissionError e) (get-attr e "message"))))S");
   this->run();
   this->ictx.channels = nullptr;
-  EXPECT_NE(this->text(pid).find("shell.log"), std::string::npos) << this->text(pid);
-  EXPECT_EQ(this->sched.pending_message_count("shell.log"), 0u);
-  EXPECT_EQ(this->sched.pending_message_count(p), 0u);
+  EXPECT_EQ(this->text(pid), "[\"ok\",1]");
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count("shell.log"), 1u);
+}
+
+// A copy's state released (its document loaded again) and declared again still paces the primary
+// that copies into it: the table keeps which primaries copy into a key (review io1b-tee-perf-3).
+TYPED_TEST(ChannelFlow, AWaitCopyReleasedAndDeclaredAgainStillPacesItsPrimary) {
+  const std::string p = this->key("p"), c = "g.c";
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int first = this->start(R"S((why (msg-send "p" "1")))S");
+  this->run();
+  EXPECT_EQ(this->text(first), "ok");
+  EXPECT_EQ(this->sched.release_channels("g."), 1u);
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  const int sender = this->start(R"S((why (msg-send "p" "2")))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + p) << "the copy still holds the first";
+  this->start(R"S((msg-recv "/g.c"))S");
+  this->run();
+  EXPECT_EQ(this->text(sender), "ok") << "a pop on the copy admits the primary's sender";
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+}
+
+// Default 12 (review io1b-tee-nit-4): a send that can't park because a `wait` copy is full names
+// that copy, whatever declared the policy.
+TYPED_TEST(ChannelFlow, ATeeSendThatCantParkNamesTheFullCopy) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int pid = this->start(R"S((begin
+    (msg-send "p" "1")
+    (set g (generator (lambda () (yield (msg-send "p" "2")))))
+    (try (next g) (catch (RuntimeError e) (get-attr e "message")))))S");
+  this->run();
+  EXPECT_NE(this->text(pid).find("'" + c + "'"), std::string::npos) << this->text(pid);
+  EXPECT_EQ(this->text(pid).find("the channel 'p' is full"), std::string::npos) << this->text(pid);
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+}
+
+// The table keeps which primaries copy into a key, so making a copy's entry reads them, not every
+// entry; a primary's release forgets its copies (review io1b-tee-perf-3).
+TEST(ChannelTable, ItKeepsWhichPrimariesCopyIntoAKeyUntilTheyAreReleased) {
+  detail::channel_table t;
+  t.note_copier("g.c", "doc.channels.p");
+  t.note_copier("g.c", "doc.channels.p");
+  t.note_copier("g.c", "other.channels.q");
+  t.get("doc.channels.p").policy = tee_flow(8, channel_full::drop, {"g.c"});
+  t.get("other.channels.q").policy = tee_flow(8, channel_full::drop, {"g.c"});
+  ASSERT_NE(t.copiers_of("g.c"), nullptr);
+  EXPECT_EQ(*t.copiers_of("g.c"), (std::vector<std::string>{"doc.channels.p", "other.channels.q"}));
+  EXPECT_EQ(t.copiers_of("doc.channels.p"), nullptr);
+  t.take_under("doc.channels.");
+  ASSERT_NE(t.copiers_of("g.c"), nullptr);
+  EXPECT_EQ(*t.copiers_of("g.c"), (std::vector<std::string>{"other.channels.q"}));
+  t.take_under("other.");
+  EXPECT_EQ(t.copiers_of("g.c"), nullptr);
 }
 
 // --- What a move can't carry yet: refused (the codec part of IO-1 follows MC.9-MC.11) ---

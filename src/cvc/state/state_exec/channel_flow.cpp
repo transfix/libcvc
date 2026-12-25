@@ -205,5 +205,11 @@ channel_table::take_under(const std::string &prefix) {
   return out;
 }
 
+void channel_table::note_copier(const std::string &, const std::string &) {}
+
+const std::vector<std::string> *channel_table::copiers_of(const std::string &) const noexcept {
+  return nullptr;
+}
+
 } // namespace detail
 } // namespace cvc::state_exec
