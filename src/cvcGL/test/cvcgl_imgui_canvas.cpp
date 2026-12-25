@@ -452,6 +452,13 @@ void shapes_and_pixels() {
     s.raster.at(o.x + 110.5f, o.y + 120.0f, m);
     chk(std::abs(m[0] - 128) < 12 && std::abs(m[2] - 128) < 12,
         "... half way at its middle " + s.raster.text(o.x + 110.5f, o.y + 120.0f));
+    // Its edge follows it: its top row, where the antialiased edge lies over the fill, red near
+    // the left end and blue near the right (one colour a segment drew the whole top purple).
+    s.raster.at(o.x + 20.5f, o.y + 100.5f, l);
+    s.raster.at(o.x + 200.5f, o.y + 100.5f, r);
+    chk(l[0] > l[2] + 20 && r[2] > r[0] + 20,
+        "... and so does its edge: " + s.raster.text(o.x + 20.5f, o.y + 100.5f) + " near its " +
+            "left end, " + s.raster.text(o.x + 200.5f, o.y + 100.5f) + " near its right");
   }
   // The text: lit pixels within its box; the turned one down the column below its anchor (a
   // quarter turn from x toward y runs it down the screen, its glyphs to the anchor's left).
