@@ -4446,7 +4446,9 @@ Each reads and writes one node with no other write between: not another program,
     catches.
 
   A channel that is empty takes any one message, so a message larger than a byte capacity still
-  passes, alone. Only a program's send is refused or made to wait: a host's post, or a send from
+  passes, alone. A document's policies hold from its load, at the execution group that keeps its
+  channels, whoever uses them: a channel it only receives on, or that only the host posts to, holds
+  its policy too. Only a program's send is refused or made to wait: a host's post, or a send from
   another execution group, is dropped and counted when the channel is full.
 - **A channel's end** (`msg-close`). The code is one of `room-stream-close`'s: `done` (the
   default), `refused`, `flow`, `gone`, `limit` or `error`; any other is a `ValueError`. A

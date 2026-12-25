@@ -88,9 +88,10 @@ struct channel_policy {
   std::string sandbox;
   std::function<bool(const std::string &channel)> own_hash;
   /// The capacities and full policies its document declared (IO-1, channel_flow.h), by
-  /// scheduler key (resolve_channel_key of the document's root and the declared name). A
-  /// msg-send, msg-close or msg-stats on such a key declares it to the scheduler first
-  /// (scheduler_base::declare_channel), so the policy holds wherever the document's programs run.
+  /// scheduler key (resolve_channel_key of the document's root and the declared name). The
+  /// Runtime declares them at the document's home when it loads (Runtime::set_channel_flow); a
+  /// msg-send, msg-close or msg-stats on such a key declares it too (scheduler_base::
+  /// declare_channel), where its home was not known then.
   /// Empty for a document that declares none: its msg-* take today's path.
   std::vector<std::pair<std::string, channel_flow_policy>> flow;
 };
