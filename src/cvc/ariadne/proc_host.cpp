@@ -584,10 +584,16 @@ std::string own_argv_agrees() {
     if (narrow_of(wide_of(wide[i]), CP_ACP) != narrow[i])
       return "argument " + std::to_string(i) + " reads as something else in the ANSI code page";
     if (narrow[i].rfind("--proc-", 0) == 0) {
+      // Every flag's name is ASCII, so a narrow name with another byte is no flag in either form
+      // ('--proc-café', a document's own argument).
       const std::string_view n(narrow[i]), w(wide[i]);
-      if (n.substr(0, n.find('=')) != w.substr(0, w.find('=')))
-        return "argument " + std::to_string(i) + " reads as the flag '" +
-               std::string(n.substr(0, n.find('='))) + "' only in the ANSI code page";
+      const std::string_view name = n.substr(0, n.find('='));
+      bool ascii = true;
+      for (const char c : name)
+        ascii = ascii && static_cast<unsigned char>(c) < 0x80;
+      if (ascii && name != w.substr(0, w.find('=')))
+        return "argument " + std::to_string(i) + " reads as the flag '" + std::string(name) +
+               "' only in the ANSI code page";
     }
   }
   return std::string();

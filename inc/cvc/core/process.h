@@ -87,6 +87,11 @@ bool is_windows_batch_file(const std::filesystem::path &path);
 // whose name is those letters ('ｌｎ' as 'ln') among them (ARIADNE_STDIO.md 5.10).
 char32_t best_fit_ascii(std::string_view arg);
 
+// Windows: `arg` (UTF-8) as a program with a C main() reads it, in each code page best_fit_ascii
+// looks at, back in UTF-8 ('ＣＯＭ３' as 'COM3' in code page 1252). None elsewhere, or where that
+// code page is UTF-8.
+std::vector<std::string> narrow_readings(std::string_view arg);
+
 // ---- finding a program -----------------------------------------------------------------------
 
 // `name` as a program: an absolute path to a regular file as it is; a bare name (no '/' or '\')
