@@ -294,6 +294,18 @@ TYPED_TEST(StdioBinding, ACompoundPrintParksOnAFullStdout) {
   EXPECT_EQ(this->take(kOut).size(), 1u);
 }
 
+TYPED_TEST(StdioBinding, PrintToAFullRefusingStdoutRaises) {
+  // A stdout redirected to a channel whose policy refuses a full send: print raises, as msg-send
+  // would, rather than parking or going past the capacity.
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {1, false, channel_full::refuse}));
+  const int pid = this->start(R"S((try (begin (print 1) (print 2) "printed")
+    (catch (RuntimeError e) "raised")))S",
+                              edge_binding());
+  this->run();
+  EXPECT_EQ(this->text(pid), "raised");
+  EXPECT_EQ(this->take(kOut), std::vector<std::string>{"1\n"});
+}
+
 TYPED_TEST(StdioBinding, PrintThatCannotParkIsQueuedPastTheCapacity) {
   // A generator's body can't park (IO-Q3 (a)): its print goes past the capacity, and the next
   // print that can park waits.
@@ -363,6 +375,20 @@ TYPED_TEST(StdioBinding, EprintNeverParksOnAFullStderrAndCountsTheDrop) {
   EXPECT_EQ(this->text(pid), "done");
   EXPECT_EQ(this->sched.get_channel_stats(kErr).dropped, 2u);
   EXPECT_EQ(this->take(kErr), std::vector<std::string>{"1\n"});
+}
+
+TYPED_TEST(StdioBinding, EprintParksOnAFullWaitStderr) {
+  // Only stderr's default drop policy keeps eprint from parking: a stderr whose channel waits
+  // parks it as print parks.
+  ASSERT_TRUE(this->sched.declare_channel(kErr, {1, false, channel_full::wait}));
+  const int pid = this->start(R"S((begin (eprint 1) (eprint 2) "done"))S", edge_binding());
+  this->run();
+  ASSERT_EQ(this->status(pid), process_status::waiting) << this->text(pid);
+  EXPECT_EQ(this->waiting_on(pid), "send " + kErr);
+  EXPECT_EQ(this->pop_n(kErr, 1), std::vector<std::string>{"1\n"});
+  this->run();
+  EXPECT_EQ(this->text(pid), "done");
+  EXPECT_EQ(this->take(kErr), std::vector<std::string>{"2\n"});
 }
 
 // --- the names through the binding ---
