@@ -4679,7 +4679,7 @@ a mount holds only while there is such a document (§11.9); without it each is a
 
 | Verb | Arguments | Result | Needs |
 |---|---|---|---|
-| `app-open` (async) | uri [opts] | `{opened kind error}` | `request.open`; sandbox-safe |
+| `app-open` (async) | uri [opts] | `{opened kind error front}` | `request.open`; sandbox-safe |
 | `app-info` (async) | uri | `{ok kind name description icons origin pinned publisher signature size error}` | `request.open`; sandbox-safe |
 
 - `kind` is `ari`, `aria` or `other`: a link's media type, then its extension; a local document's
@@ -4689,9 +4689,20 @@ a mount holds only while there is such a document (§11.9); without it each is a
   already has an entry for the same URI, it writes none, and `opened` is still true. The entry
   then opens through that slot's `allow:`, `opening:` and sheet (§4.4). Nothing opens for `other`,
   or on an error.
+- When that entry's application is running, the shell brings it to the front, as its *Bring to
+  front* does: the focus goes to it (its keys, when it holds `delegate.keys`), and its open
+  windows are raised. `front` is true only when they were. While a sheet or prompt is showing
+  (the opening sheet, an ask, a §5.32 dialog or modal window), they are raised behind it and the
+  focus does not move, on a host that raises a window without the focus (ImGui, FTXUI). A host
+  that cannot (tvision) raises nothing then. When nothing was raised, `front` is false and `error`
+  says why ("not raised: ..."): a sheet or prompt on such a host, none of its windows open, or a
+  host with no windows. `front` is false too for a new entry (the shell raises nothing for it; it
+  opens as any entry does), for an entry whose application is not running, and on any other
+  error. Only the first slot's entries are matched, so a request raises nothing outside it.
+  Before libcvc had `front`, the result had no such key.
 - `app-open` is taken only within a second of the requesting application's own input (a click, a
-  key, or a link in its window), counted to the call. Otherwise its result has `opened` false and
-  an `error` saying it was dropped.
+  key, or a link in its window), counted to the call. Otherwise its result has `opened` and
+  `front` false and an `error` saying it was dropped, and nothing is raised.
 - `app-info` reads the document's `meta:` without running any of it; a link's is read once it is
   fetched.
 - A URI that is not a link must be one the requesting application may read itself, and a

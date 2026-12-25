@@ -1603,9 +1603,15 @@ document itself: a mount of nicotina's would be its child, inside its scope. It 
   badge and on any sheet ("opened from nicotina"). The new application is the requester's
   sibling: neither reaches the other's state.
 - `app-open` is an async call (§10): it holds the calling program until the shell knows what the
-  URI is (its media type, then its extension), and returns `{opened kind error}`. `kind` is
+  URI is (its media type, then its extension), and returns `{opened kind error front}`. `kind` is
   `ari`, `aria` or `other`; for `other` nothing is opened, so the requester treats the link as it
   would any other. That way nicotina need not guess from the URL.
+- An application already open on the URI is the answer, and it comes to the front, as
+  *Windows › its group › a window* does: the keys go to it, and its open windows are raised.
+  `front` says so, and is true only when its windows were raised. So a "go there" button does
+  what it says whether or not the other application was open. A sheet or prompt the user is
+  answering keeps the keys: the match is raised behind it, where the host can raise a window
+  without the focus (transfix/libcvc#2029).
 - Without the token, or with no enclosing `mounts:` slot (nicotina run on its own),
   `(has? "request.open")` is false, and nicotina copies the link as it does today. So nicotina
   runs the same in the shell and outside it.
@@ -1686,6 +1692,39 @@ document itself: a mount of nicotina's would be its child, inside its scope. It 
   of the same document) through that slot's `allow:`, `opening:` and sheet. `app-info` returns
   `{ok kind name description icons origin pinned publisher signature size error}`, reading the
   fetched set's `meta:` and running nothing; it is not held to the input rule.
+- **An application already open** (transfix/libcvc#2029). When the requester's slot has an entry
+  on the URI already and its application is running, `pump_open_requests` brings it forward
+  through `Runtime::Impl::bring_to_front`, which the Windows menu's *Bring to front* (4.9, SH19)
+  now calls too. The focus goes to it (`ariadne.focus`; its keys, when it holds
+  `delegate.keys`), each of its open windows has its `tree.<id>.raise` written, and the answer is
+  `{opened #t kind "ari" error "" front #t}` (for an `.ari`). `front` is #t only when windows were
+  raised. When none was, the answer is `{opened #t ... front #f error "not raised: ..."}`, with
+  the reason:
+  - a sheet or prompt is showing and the host cannot raise a window behind one (below);
+  - none of its windows is open;
+  - or the host draws no windows.
+  Every other answer has `front #f` too:
+  - a new entry: the shell writes it and raises nothing, and it opens as any entry does, after its
+    sheet when it asks for more;
+  - an entry whose application is not running (quit with its *Quit*, held on its sheet,
+    refused);
+  - a dropped request: the input rule is checked at the call, before any match is looked for;
+  - and an error.
+  Only the requester's own slot is searched, so a request raises nothing outside it.
+- **Behind a sheet or prompt.** While one shows (`prompt_showing`: the sheet, SH9's or SH18b's
+  ask, a §5.32 dialog, the file picker, or a document's modal window), the match is raised behind
+  it. The focus does not move, and its windows' raise keys are kept in `raise_behind_`.
+  - At the next frame each of those windows is drawn after `Backend::raise_next_window` (new): to
+    the front without the focus. A backend that can do this says so with
+    `Capabilities::raise_behind`. ImGui (arigl, arigl-web) brings the window to the display front
+    with no `SetNextWindowFocus`. FTXUI (`ari`) raises it in its stack and leaves `focus_win`.
+  - The sheet or the ask showing is raised again in the same frame, after every document window.
+    A dialog, the file picker and a modal window go over the rest every frame, as before.
+  - A raise behind that the frame does not draw is dropped then, so it never takes the focus
+    later.
+  - tvision (FTXUI's hosted mode) hears only of a raise with the focus (`HostedWindow::raise`,
+    answered with `select()`), so it has no `raise_behind`. While a sheet or prompt shows, the
+    match stays where it is there, and the answer has `front #f` and its reason.
 - **The shell** (`components/shell.ari`): its slot grants `request.open` beside
   `request.main_view` (each only lets an application *ask*; the shell answers each request), asks
   the user for `delegate.keys`, `delegate.pointer`, `extend.menubar`, `extend.context_menu` and
@@ -1715,7 +1754,14 @@ document itself: a mount of nicotina's would be its child, inside its scope. It 
   as before; `request.open` opens the requester's sibling, named on its badge, neither reaching
   the other's state; a request with no input before it, or with its input over a second before
   the call, is dropped; a non-document comes back `other`; `app-info`; no token is a
-  `PermissionError`; a file outside a sandboxed requester's reach is refused; a trusted publisher
+  `PermissionError`; an application already open in the slot comes to the front with `front` true
+  (a new entry answers `front` false, and one with every window closed `front` false with its
+  reason), not for a request with no input in the last second, not for one open in another slot,
+  and behind the sheet or a prompt without the keys, or not at all, `front` false, on a host that
+  cannot raise behind one; on FTXUI it is raised behind the sheet, which keeps the focus, and on
+  tvision it is not raised and the answer says so (`cvcgl_imgui_app_open_front` does ImGui's, and
+  `cvcgl_imgui_windows_menu` and `ariadne_ftxui_test` each backend's raise without the focus); a
+  file outside a sandboxed requester's reach is refused; a trusted publisher
   opens without the sheet until its asks grow; a requested link is fetched once and opens as its
   origin's principal; two apps keep their own settings, sheets and input; and the real
   `shell.ari` in FTXUI (the sheet answered with a click, the settings page) and tvision's framed
