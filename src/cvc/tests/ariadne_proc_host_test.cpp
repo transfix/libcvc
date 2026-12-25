@@ -437,16 +437,18 @@ TEST(ProcRunVerb, BinaryOutputIsBytesAndTextIsMadeUtf8) {
 }
 
 TEST(ProcRunVerb, ATimeoutStopsTheProgram) {
+  // The call's 0.3 s, not the host's 60: it returns well before the host's would stop it, with
+  // room for a slow start (a sanitizer build on a busy runner).
   ari::ProcHostConfig c = allowing({echo() + " sleep {int}"});
-  c.limits.timeout = 10;
+  c.limits.timeout = 60;
   Host h(c);
   ASSERT_EQ(h.error, "");
   const auto t0 = std::chrono::steady_clock::now();
   EXPECT_EQ(h.run("(let ((r (proc-run " + q(echo()) +
-                  " (list \"sleep\" \"20000\") (dict \"timeout\" 0.3)))) (list (get-attr r "
+                  " (list \"sleep\" \"60000\") (dict \"timeout\" 0.3)))) (list (get-attr r "
                   "\"timed_out\") (get-attr r \"code\") (is-null (get-attr r \"signal\"))))"),
             "(#t nil #f)");
-  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(8));
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(20));
   // A call asks for less than the host's timeout, never more.
   ari::ProcHostConfig short_one = allowing({echo() + " sleep {int}"});
   short_one.limits.timeout = 0.3;
@@ -635,9 +637,10 @@ fs::path write_doc(const std::string &name, const std::string &text) {
   return p;
 }
 
-// Drain `art` until `done` holds or 10 s pass.
+// Drain `art` until `done` holds or 30 s pass (it returns as soon as `done` holds; the rest is
+// room for a sanitizer build on a busy runner).
 template <class F> bool drain_until(ari::AppRuntime &art, F done) {
-  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
   while (std::chrono::steady_clock::now() < until) {
     art.drain();
     if (done())
