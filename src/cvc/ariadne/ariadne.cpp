@@ -2566,6 +2566,7 @@ struct Runtime::Impl {
   bool mount_scenes = false; // set_mount_scenes: a mounted document's scene drawn
   bool scene_shaders = false;
   bool relay_document = false;
+  bool saved_mounted = false; // transfix/libcvc#2030 (set_saved_mounted)
   mutable std::mutex names_mutex;
   mutable bool names_valid = false;
   mutable std::uint64_t names_generation = 0;
@@ -2607,6 +2608,7 @@ struct Runtime::Impl {
     f.oidc_redirect = net.oidc && net.oidc_flows.redirect;
     f.browser = net.enabled && net.browser;
     f.relay = relay_document;
+    f.saved_mounted = saved_mounted;
     return f;
   }
   // `name` here, for the document's own programs: a grant token as the outermost document alone
@@ -9889,6 +9891,9 @@ Runtime::KeptApp Runtime::Impl::kept_app(const std::string &sub, const MountSlot
   if (pages && slot.wrapper && slot.wrapper->contributes)
     for (const SettingsPage &p : slot.wrapper->contributes->pages)
       page_keys(p.body, sub, k.pages);
+  if (pages && slot.wrapper && slot.wrapper->saved) // #2030 its own saved: keys, under its scope
+    for (const std::string &key : *slot.wrapper->saved)
+      k.saved.push_back(sub + cvc::state::SEPARATOR + key);
   return k;
 }
 
@@ -10122,10 +10127,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     data_bound_.insert(sub);
     bind_mount_data(sub, *wrapper.mount_scene);
   }
-  if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
+  // 4.13 (SH16) what it kept goes over its seeds, before its init: reads it: its pages' values,
+  // and its own saved: keys' leaves (#2030), which go back only here, where its keys are known.
+  if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty() || wrapper.saved) &&
       ran_inits.insert(sub).second) {
     seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
-    if (app_opening_) { // 4.13 (SH16) what it kept goes over its seeds, before its init: reads it
+    if (app_opening_) {
       Runtime::KeptApp k = kept_app(sub, slot, true);
       k.seeded = true;
       try {
@@ -17962,6 +17969,8 @@ std::string Runtime::front_scope() const { return m_->front_scope(); }
 std::string Runtime::front_scene() const { return m_->front_scene(); }
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
 void Runtime::set_relay_document(bool on) { m_->relay_document = on; }
+
+void Runtime::set_saved_mounted(bool on) { m_->saved_mounted = on; }
 
 HostFacts Runtime::host_facts() const { return m_->facts(); }
 

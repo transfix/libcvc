@@ -122,11 +122,12 @@ The same file shape serves three uses, and each reads a different part of it.
   `prototypes:`, `scene:`, `scenes:` and `assets:` are read, as §8 says. Its `keys:`,
   `on_key:`, `on_pointer:` and `on_signal:` are read only when the mount holds the grant token
   for them (§11.9); otherwise a reader warns about them and ignores them. A reader warns about its
-  `main_window:`, `front:`, `saved:` and `context_menu:` and ignores them. A `mounts:` entry's
-  `relay:` is joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's
-  `tests:` are kept for `ari test --mounted` (§8.3); and a host that reads `world:` reads a
-  fragment's for its scene (§8.6). A sandboxed fragment's `python:` refuses the mount (§8.6). Its
-  other blocks are ignored.
+  `main_window:`, `front:` and `context_menu:` and ignores them. A `mounts:` entry's `relay:` is
+  joined and a `load:` fragment's warns and is ignored (§8.6); a `mounts:` entry's `saved:` keys
+  are kept in its application's record and a `load:` fragment's `saved:` warns and is ignored
+  (§8.3, `saved:`); a `mounts:` entry's `tests:` are kept for `ari test --mounted` (§8.3); and a
+  host that reads `world:` reads a fragment's for its scene (§8.6). A sandboxed fragment's
+  `python:` refuses the mount (§8.6). Its other blocks are ignored.
 
 ### 2.4 Extension keys
 
@@ -907,10 +908,22 @@ The state keys, relative to the document's scope, whose leaves a host keeps acro
 a list of keys, each a path of segments of letters, digits, `_` and `-`. A host that keeps settings
 (AppRuntime::set_settings_store) writes the kept leaves under those keys back over the `state:`
 seeds, except a key the host set before the load, and keeps what changes; it also keeps, for each
-application the document's `mounts:` open, that application's remembered answers, budget and
-settings pages' values, and writes them back as it opens. A key that is not such a path warns and
-is left out; a reader MUST NOT write back a kept leaf outside the keys. Only the outermost
-document's counts: a fragment's warns and is ignored. **Guide:** §5.31.
+application the document's `mounts:` open, that application's remembered answers, budget,
+settings pages' values and the leaves under its own `saved:` keys, and writes them back as it
+opens. A key that is not such a path warns and is left out; a reader MUST NOT write back a kept
+leaf outside the keys.
+
+The outermost document's `saved:` says what its own file keeps; with no `saved:` block, nothing is
+kept, its applications' records included. A `mounts:` entry's `saved:` is its application's: its
+leaves are kept in the application's record in the outermost document's file, found again by the
+application's principal and its document's absolute URI (never by its id, so another document
+opened under the same id gets none of them), keyed relative to the application's scope. They are
+written back the first time it opens in a run, after its `state:` seeds and before its `init:`,
+over the seeds, and only under the keys its `saved:` names as it opens, whatever the record says;
+the outermost document's own leaves never hold them. A host may cap what it keeps for one
+application, keeping what it kept last past the cap (libcvc: 256 KB of keys and values). A
+`load:` fragment's `saved:` warns and is ignored: its keys are its document's to keep. The
+capability `saved.mounted` (§11.9) holds while a host keeps them. **Guide:** §5.31.
 
 #### `init:`
 
@@ -5603,8 +5616,8 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
   `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
   `media.player`, `audio.out`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`,
-  `browser`, `relay`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says
-  when each holds.
+  `browser`, `relay`, `saved.mounted`, `python`, `python.<module>`, `wasm`, `wasm.<module>`. The
+  guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.
