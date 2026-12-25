@@ -2,13 +2,16 @@
 // ChartSpec it is handed and can report a pick. Covers each series' own x, gaps, the log axis
 // dropping what it cannot show, bands, markers, the cursor, a pick's write and its on:, the parse
 // cache, `series:` entries over plain comma text, the loader's keys, the default text chart every
-// backend without one draws, and a time x axis (x_time:): its ticks, readouts and heading.
+// backend without one draws, and a time x axis (x_time:): its ticks, readouts and heading. Then
+// chart: and plot: as the canvases the core lays out for a backend that draws pictures (CV8a):
+// their boxes, their legend's clicks, the pick, the pointer's readout and what is kept.
 
 #include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/canvas.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
@@ -609,4 +612,349 @@ windows:
   EXPECT_TRUE(s.has_cursor);
   EXPECT_TRUE(s.pick);
   EXPECT_FLOAT_EQ(s.height, 220.0f);
+}
+
+// ---- chart: and plot: as canvases (CV8a) -------------------------------------------------------
+
+namespace {
+
+// A backend that draws canvases as pictures, as ImGui and a terminal with colour do: it lays each
+// canvas out the line's width when it asks for that (`line_w` px), asks a fixed widget's prims for
+// that box and the pointer the test set on the frame's n-th canvas, and keeps what it was given.
+struct PictureBackend : ChartBackend {
+  struct Drawn {
+    std::string label;
+    float w = 0, h = 0;
+    bool line_width = false, label_beside = false, has_text_form = false;
+    std::vector<CanvasPrim> prims;
+    std::uint64_t revision = 0;
+  };
+  std::vector<Drawn> canvases; // this frame's
+  float line_w = 400.0f;
+  int pointer_on = -1; // the canvas of the frame the pointer is over, -1 none
+  CanvasEvent pointer;
+  std::string tooltip;
+
+  PictureBackend() { use_default_chart = true; }
+  CanvasEvent canvas(const char *label, const CanvasSpec &spec) override {
+    CanvasEvent ev;
+    if (static_cast<int>(canvases.size()) == pointer_on)
+      ev = pointer;
+    ev.box_w = spec.line_width ? line_w : spec.w;
+    ev.box_h = spec.h;
+    Drawn d;
+    d.label = label ? label : "";
+    d.w = ev.box_w;
+    d.h = ev.box_h;
+    d.line_width = spec.line_width;
+    d.label_beside = spec.label_beside;
+    d.has_text_form = static_cast<bool>(spec.text_form);
+    if (spec.prims_for)
+      if (const std::vector<CanvasPrim> *p = spec.prims_for(ev, d.revision))
+        d.prims = *p;
+    canvases.push_back(std::move(d));
+    return ev;
+  }
+  void set_tooltip(const char *t) override { tooltip = t ? t : ""; }
+};
+
+// A Runtime over a PictureBackend.
+struct PicDoc {
+  cvc::app app;
+  PictureBackend be;
+  Runtime rt{app, "doc"};
+  explicit PicDoc(Widget w) {
+    rt.set_backend(&be);
+    rt.set_root(group({window("W", {std::move(w)})}));
+  }
+  void frame() {
+    be.canvases.clear();
+    be.charts.clear();
+    be.tooltip.clear();
+    rt.render();
+  }
+};
+
+void seed_two(cvc::app &app) {
+  put(app, "doc.learn.s.0.label", "train");
+  put(app, "doc.learn.s.0.x", "0,1000,2000,3000,4000");
+  put(app, "doc.learn.s.0.y", "2,0.5,0.2,0.1,0.08");
+  put(app, "doc.learn.s.1.label", "held-out");
+  put(app, "doc.learn.s.1.x", "0,2000,5000");
+  put(app, "doc.learn.s.1.y", "2.1,1,0.15");
+}
+
+// The strokes `width_px` wide among `prims`.
+int strokes(const std::vector<CanvasPrim> &prims, float width_px) {
+  int n = 0;
+  for (const CanvasPrim &p : prims)
+    if (const auto *s = std::get_if<CanvasStroke>(&p.what); s && s->width_px == width_px)
+      ++n;
+  return n;
+}
+
+// The first text among `prims` holding `needle`, or null.
+const CanvasText *text_with(const std::vector<CanvasPrim> &prims, const std::string &needle) {
+  for (const CanvasPrim &p : prims)
+    if (const auto *t = std::get_if<CanvasText>(&p.what);
+        t && t->text.find(needle) != std::string::npos)
+      return t;
+  return nullptr;
+}
+
+// A press-and-release at the middle of text `t`.
+CanvasEvent click_on(const CanvasText &t) {
+  CanvasEvent e;
+  e.x = t.x + t.box_x + 0.5f * t.box_w;
+  e.y = t.y + t.box_y + 0.5f * t.box_h;
+  e.hovered = e.clicked = true;
+  return e;
+}
+
+} // namespace
+
+// A chart of two series with its legend on top is two canvases the line's width: the legend
+// (carrying the chart's label) a line of text tall, then the chart `height:` tall. Each series is a
+// line 2 px wide; the ticks and the x label are texts. Both canvases have a text form.
+TEST(AriadneChart, TheLegendAndTheChartAreCanvases) {
+  Widget w = chart("Loss", "learn");
+  w.x_label = "step";
+  PicDoc d(std::move(w));
+  seed_two(d.app);
+  d.frame();
+  ASSERT_EQ(d.be.canvases.size(), 2u);
+  const auto &legend = d.be.canvases[0], &plot = d.be.canvases[1];
+  EXPECT_EQ(legend.label, "Loss");
+  EXPECT_EQ(plot.label, "");
+  EXPECT_TRUE(legend.line_width && plot.line_width);
+  EXPECT_FALSE(plot.label_beside);
+  EXPECT_TRUE(legend.has_text_form && plot.has_text_form);
+  EXPECT_EQ(legend.w, 400.0f);
+  EXPECT_NEAR(legend.h, 1.2f * 13.0f, 1e-3f) << "a line of the default text size";
+  EXPECT_EQ(plot.h, 160.0f);
+  EXPECT_NE(text_with(legend.prims, "train"), nullptr);
+  EXPECT_NE(text_with(legend.prims, "held-out"), nullptr);
+  EXPECT_EQ(strokes(plot.prims, 2.0f), 2) << "a line a series";
+  EXPECT_NE(text_with(plot.prims, "step"), nullptr);
+  EXPECT_NE(text_with(plot.prims, "2000"), nullptr) << "an x tick";
+  EXPECT_NE(plot.revision, 0u);
+}
+
+// A click on a legend entry hides its series in the same frame (the chart drawn after it), and a
+// second shows it again; over an entry, a tooltip says what a click does.
+TEST(AriadneChart, ALegendClickHidesAndShowsItsSeries) {
+  PicDoc d(chart("Loss", "learn"));
+  seed_two(d.app);
+  d.frame();
+  const CanvasText *held = text_with(d.be.canvases[0].prims, "held-out");
+  ASSERT_NE(held, nullptr);
+  const CanvasEvent press = click_on(*held);
+  d.be.pointer_on = 0;
+  d.be.pointer = press;
+  d.frame();
+  EXPECT_EQ(strokes(d.be.canvases[1].prims, 2.0f), 1) << "held-out hidden this frame";
+  d.be.pointer.clicked = false; // hovering
+  d.frame();
+  EXPECT_EQ(d.be.tooltip, "Click to show held-out");
+  EXPECT_EQ(strokes(d.be.canvases[1].prims, 2.0f), 1) << "still hidden";
+  d.be.pointer = press;
+  d.frame();
+  EXPECT_EQ(strokes(d.be.canvases[1].prims, 2.0f), 2) << "shown again";
+}
+
+// With pick:, a click inside the plot writes the x of the nearest point of a shown series (the
+// pick binding, then on:); a click on the chart's margin picks nothing.
+TEST(AriadneChart, AClickInThePlotPicksTheNearestX) {
+  Widget w = chart("Loss", "learn");
+  w.pick = "seek";
+  PicDoc d(std::move(w));
+  seed_two(d.app);
+  d.frame();
+  d.be.pointer_on = 1;
+  d.be.pointer.hovered = d.be.pointer.clicked = true;
+  d.be.pointer.x = 400.0f - 15.0f; // just inside the plot's right edge (14 px in)
+  d.be.pointer.y = 80.0f;
+  d.frame();
+  d.frame(); // the write lands on the walk after the pick
+  EXPECT_EQ(get(d.app, "doc.seek"), "5000");
+  put(d.app, "doc.seek", "");
+  d.be.pointer.x = 2.0f; // the y ticks' margin
+  d.frame();
+  d.frame();
+  EXPECT_EQ(get(d.app, "doc.seek"), "");
+}
+
+// The pointer over the plot adds a crosshair, a dot on each shown series' nearest point and a
+// readout naming them; the rest is what was drawn without it. The drawing is kept while nothing
+// moves (its revision the same), and built again when the data, the box or the pointer moved.
+TEST(AriadneChart, ThePointersReadoutAndWhatIsKept) {
+  PicDoc d(chart("Loss", "learn"));
+  seed_two(d.app);
+  d.frame();
+  const std::vector<CanvasPrim> still = d.be.canvases[1].prims;
+  const std::uint64_t rev = d.be.canvases[1].revision;
+  d.frame();
+  EXPECT_EQ(d.be.canvases[1].revision, rev) << "nothing moved";
+
+  d.be.pointer_on = 1;
+  d.be.pointer.hovered = true;
+  d.be.pointer.x = 200.0f;
+  d.be.pointer.y = 80.0f;
+  d.frame();
+  const auto &over = d.be.canvases[1];
+  EXPECT_NE(over.revision, rev);
+  EXPECT_GT(over.prims.size(), still.size());
+  const CanvasText *readout = text_with(over.prims, "held-out: ");
+  ASSERT_NE(readout, nullptr) << "the readout names each shown series";
+  EXPECT_NE(readout->text.find("train: "), std::string::npos);
+  const std::uint64_t hovered = over.revision;
+  d.frame();
+  EXPECT_EQ(d.be.canvases[1].revision, hovered) << "the same pointer: the same drawing";
+  d.be.pointer.x = 260.0f;
+  d.frame();
+  EXPECT_NE(d.be.canvases[1].revision, hovered);
+
+  d.be.pointer_on = -1;
+  d.frame();
+  EXPECT_EQ(d.be.canvases[1].revision, rev) << "the pointer gone: the drawing kept";
+  d.be.line_w = 300.0f;
+  d.frame();
+  EXPECT_NE(d.be.canvases[1].revision, rev) << "a new box: laid out again";
+  d.be.line_w = 400.0f;
+  put(d.app, "doc.learn.s.0.y", "2,0.5,0.2,0.1,0.05");
+  d.frame();
+  EXPECT_NE(d.be.canvases[1].revision, rev) << "new data: built again";
+}
+
+// legend: right puts the legend in a column inside the chart's one canvas, which carries the
+// label; a click on an entry there hides its series from the next frame. Each entry's swatch is a
+// stroke as wide as its series' line, and stays (dimmed) while its series is hidden.
+TEST(AriadneChart, ALegendAtTheRightIsAColumn) {
+  Widget w = chart("Loss", "learn");
+  w.legend = ChartLegend::Right;
+  PicDoc d(std::move(w));
+  seed_two(d.app);
+  d.frame();
+  ASSERT_EQ(d.be.canvases.size(), 1u);
+  EXPECT_EQ(d.be.canvases[0].label, "Loss");
+  const CanvasText *held = text_with(d.be.canvases[0].prims, "held-out");
+  ASSERT_NE(held, nullptr);
+  EXPECT_GT(held->x, 300.0f) << "at the right";
+  EXPECT_EQ(strokes(d.be.canvases[0].prims, 2.0f), 4) << "two swatches, two lines";
+  d.be.pointer_on = 0;
+  d.be.pointer = click_on(*held);
+  d.frame();
+  d.be.pointer_on = -1;
+  d.frame();
+  EXPECT_EQ(strokes(d.be.canvases[0].prims, 2.0f), 3) << "two swatches and train's line";
+}
+
+// No series, or none with a finite point: the chart says so.
+TEST(AriadneChart, AnEmptyChartSaysSo) {
+  PicDoc d(chart("Loss", "learn"));
+  d.frame();
+  ASSERT_EQ(d.be.canvases.size(), 1u) << "no legend for no series";
+  EXPECT_NE(text_with(d.be.canvases[0].prims, "no series"), nullptr);
+  put(d.app, "doc.learn.s.0.x", "0,1");
+  put(d.app, "doc.learn.s.0.y", ",");
+  d.frame();
+  EXPECT_NE(text_with(d.be.canvases[0].prims, "no data"), nullptr);
+}
+
+// A log axis drops what it cannot show: a value at or under 0 is a gap, never a point off the
+// chart.
+TEST(AriadneChart, ALogAxisDrawsNoPointAtOrUnderZero) {
+  Widget w = chart("Loss", "learn");
+  w.log_y = "1";
+  PicDoc d(std::move(w));
+  put(d.app, "doc.learn.s.0.x", "0,1,2,3,4");
+  put(d.app, "doc.learn.s.0.y", "1,0.1,0,0.01,-1");
+  d.frame();
+  ASSERT_FALSE(d.be.canvases.empty());
+  for (const CanvasPrim &p : d.be.canvases.back().prims)
+    if (const auto *s = std::get_if<CanvasStroke>(&p.what))
+      for (float v : s->xy)
+        EXPECT_TRUE(std::isfinite(v));
+  EXPECT_NE(text_with(d.be.canvases.back().prims, "0.1"), nullptr) << "a decade";
+}
+
+// plot: is a canvas the line's width less its label, which follows it; `height` tall; its values
+// a line (fitted, with no range); the pointer reads out the value nearest it.
+TEST(AriadneChart, APlotIsACanvasBesideItsLabel) {
+  PicDoc d(plot("Signal", "sig", -1.5, 1.5, "cap", 50.0)); // overlay: the caption at doc.cap
+  put(d.app, "doc.sig", "0,1,0,-1,0,1,0,-1");
+  put(d.app, "doc.cap", "sine");
+  d.frame();
+  ASSERT_EQ(d.be.canvases.size(), 1u);
+  const auto &c = d.be.canvases[0];
+  EXPECT_EQ(c.label, "Signal");
+  EXPECT_TRUE(c.line_width && c.label_beside && c.has_text_form);
+  EXPECT_EQ(c.h, 50.0f);
+  EXPECT_EQ(strokes(c.prims, 1.0f), 1) << "its values, a hairline";
+  EXPECT_NE(text_with(c.prims, "sine"), nullptr) << "the overlay";
+  d.be.pointer_on = 0;
+  d.be.pointer.hovered = true;
+  d.be.pointer.x = 4.0f + 3.0f * (400.0f - 8.0f) / 7.0f; // the fourth value's x
+  d.be.pointer.y = 25.0f;
+  d.frame();
+  EXPECT_NE(text_with(d.be.canvases[0].prims, "3: -1"), nullptr);
+}
+
+// A backend that draws no picture shows a plot's text form: as before CV8a, a sparkline of the
+// last 32 values over the range (with none, fitted to them), the newest value and the range.
+TEST(AriadneChart, APlotsTextFormIsASparkline) {
+  ChartBackend be;
+  cvc::app app;
+  Runtime rt(app, "doc");
+  rt.set_backend(&be);
+  rt.set_root(
+      group({window("W", {plot("Signal", "sig", -1.5, 1.5, "cap"), plot("Walk", "walk")})}));
+  put(app, "doc.sig", "0,1,0,-1");
+  put(app, "doc.cap", "sine");
+  put(app, "doc.walk", "2,4");
+  rt.render();
+  EXPECT_EQ(be.lines, (std::vector<std::string>{"Signal: sine [=*=_] -1 (-1.5..1.5)",
+                                                "Walk: [ #] 4 (2..4)"}));
+}
+
+// The axis' ticks: nice steps; on a log axis whole decades (plain near 1, else 1e<e>), with the
+// 2..9 between as unlabelled minor ticks over four decades or less; never "-0".
+TEST(AriadneChart, AxisTicks) {
+  std::vector<std::string> texts;
+  for (const ChartAxisTick &t : chart_axis_ticks(0.0, 10.0, false, 5))
+    texts.push_back(t.text);
+  EXPECT_EQ(texts, (std::vector<std::string>{"0", "2", "4", "6", "8", "10"}));
+  texts.clear();
+  int minor = 0;
+  for (const ChartAxisTick &t : chart_axis_ticks(-2.0, 0.0, true, 8)) {
+    if (t.text.empty())
+      ++minor;
+    else
+      texts.push_back(t.text);
+  }
+  EXPECT_EQ(texts, (std::vector<std::string>{"0.01", "0.1", "1"}));
+  EXPECT_EQ(minor, 16);
+  texts.clear();
+  for (const ChartAxisTick &t : chart_axis_ticks(-12.0, 12.0, true, 4))
+    texts.push_back(t.text);
+  EXPECT_EQ(texts, (std::vector<std::string>{"1e-12", "1e-6", "1", "1e6", "1e12"}));
+  EXPECT_EQ(chart_tick_text(-0.0), "0");
+}
+
+// A curve of more points than columns is thinned to at most four a column (the first, the lowest,
+// the highest and the last), drawn the same.
+TEST(AriadneChart, ThinningKeepsEachColumnsExtremes) {
+  std::vector<double> xy;
+  for (int i = 0; i < 100; ++i)
+    xy.insert(xy.end(), {i / 10.0, static_cast<double>((i * 37) % 11)});
+  const std::vector<double> thin = chart_thin(xy);
+  EXPECT_LE(thin.size(), 2u * 4u * 10u);
+  EXPECT_EQ(thin[0], xy[0]);
+  EXPECT_EQ(thin[thin.size() - 2], xy[xy.size() - 2]);
+  EXPECT_EQ(thin.back(), xy.back());
+  double lo = 1e9, hi = -1e9;
+  for (std::size_t k = 1; k < thin.size(); k += 2)
+    lo = std::min(lo, thin[k]), hi = std::max(hi, thin[k]);
+  EXPECT_EQ(lo, 0.0);
+  EXPECT_EQ(hi, 10.0);
 }

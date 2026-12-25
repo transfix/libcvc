@@ -130,6 +130,9 @@ const GoldenCase kCases[] = {
     // Right-click the card (button 1, ImGui's right): its menu opens on the release and stays open.
     {"context_menu",
      {{1, 60.0f, 109.0f, -1, false}, {2, 60.0f, 109.0f, 1, true}, {3, 60.0f, 109.0f, 1, false}}},
+    // CV8a: the pointer over the first chart's plot: its crosshair, each series' nearest point and
+    // the readout, drawn by the core on the canvas's primitives.
+    {"charts", {{1, 300.0f, 190.0f, -1, false}}},
     // SH17d-8 (ARIADNE_SHELL_SH17.md 4.6): the same two applications, each in a process of its own
     // (processes: own), where their scenes' sources are read and their data decoded; the shell
     // draws them as it does when they run in its own process.

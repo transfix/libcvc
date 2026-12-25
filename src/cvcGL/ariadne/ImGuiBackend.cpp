@@ -34,6 +34,8 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
+#include "imgui_text.h"             // for_each_drawable
+
 #include <cstdint>
 #include <imgui.h>
 #include <imgui_internal.h> // ImHashStr: a stable per-key slot in the window's storage
@@ -75,77 +77,7 @@ float ui_px(float v) {
   return v * s.FontScaleMain * s.FontScaleDpi;
 }
 
-// §5.20 a rich text's characters as a face draws them, with no shaping engine:
-//   - one never drawn (cvc::text::default_ignorable: a ZWJ, a variation selector) is left out,
-//     whatever glyph the face has for it;
-//   - a character and the marks after it that compose into one the face has (e and U+0301: é) are
-//     that one, which the font positions better than ImGui does a mark;
-//   - a character the face has no glyph for, which ImGui would draw as its fallback ('?' or
-//     U+FFFD), is a box, as wide as that fallback; one with no width of its own (a mark) that it
-//     lacks is left out.
-// Calls `emit(s, missing)` for each piece in order: `s` to draw as text (missing 0), or the
-// character the face lacks (`missing`, its code point) to draw as a box. `s` lasts the call.
-template <class Emit> void for_each_drawable(ImFont *face, std::string_view t, Emit &&emit) {
-  const auto has = [face](char32_t cp) {
-    return cp <= IM_UNICODE_CODEPOINT_MAX && face->IsGlyphInFont(static_cast<ImWchar>(cp));
-  };
-  std::size_t from = 0, i = 0;
-  const auto flush = [&](std::size_t to) {
-    if (from < to)
-      emit(t.substr(from, to - from), char32_t(0));
-  };
-  constexpr std::size_t kNone = std::string_view::npos;
-  std::size_t base = kNone; // the character drawn as itself before i, which a mark may compose onto
-  char32_t base_cp = 0;
-  while (i < t.size()) {
-    const unsigned char b = static_cast<unsigned char>(t[i]);
-    if (b < 0x80) { // ASCII: every UI font has it
-      base = i++;
-      base_cp = b;
-      continue;
-    }
-    std::size_t j = i;
-    const char32_t cp = cvc::text::decode(t, j);
-    if (cvc::text::default_ignorable(cp)) {
-      flush(i);
-      from = i = j;
-      base = kNone;
-      continue;
-    }
-    if (char32_t c = base != kNone ? cvc::text::compose(base_cp, cp) : 0) {
-      std::size_t k = j; // past the marks composed so far
-      while (k < t.size()) {
-        std::size_t n = k;
-        const char32_t more = cvc::text::compose(c, cvc::text::decode(t, n));
-        if (more == 0)
-          break;
-        c = more;
-        k = n;
-      }
-      if (has(c)) {
-        flush(base);
-        std::string one;
-        cvc::text::encode(c, one);
-        emit(std::string_view(one), char32_t(0));
-        from = i = k;
-        base = kNone;
-        continue;
-      }
-    }
-    if (!has(cp)) {
-      flush(i);
-      if (cvc::text::codepoint_width(cp) != 0)
-        emit(t.substr(i, j - i), cp);
-      from = i = j;
-      base = kNone;
-      continue;
-    }
-    base = i;
-    base_cp = cp;
-    i = j;
-  }
-  flush(t.size());
-}
+using imgui_text::for_each_drawable; // imgui_text.h, shared with canvas_imgui.cpp
 
 // A phone's view: under 500 CSS px on its short side, either way up (today's phones are 360-430; a
 // tablet or a laptop's window is well over). CSS px are the display's pixels over its pixel ratio.
@@ -3336,31 +3268,6 @@ void ImGuiBackend::progress_bar(const char *label, float fraction, const std::st
   }
 #else
   Backend::progress_bar(label, fraction, overlay);
-#endif
-}
-void ImGuiBackend::plot_lines(const char *label, const std::vector<float> &values, double lo,
-                              double hi, const std::string &overlay, double height) {
-#ifdef CVC_ENABLE_IMGUI
-  // Laid out as the progress bar is: the graph fills the line but leaves the label's width. ImGui
-  // shows the value under the mouse; FLT_MAX for a range fits it to the values.
-  const char *end = label ? ImGui::FindRenderedTextEnd(label) : label;
-  const bool labelled = label && end != label;
-  if (labelled)
-    reserve_label_width(label, in_flow_row());
-  const float width = labelled ? ImGui::CalcItemWidth() : -FLT_MIN;
-  const float a = lo < hi ? static_cast<float>(lo) : FLT_MAX;
-  const float z = lo < hi ? static_cast<float>(hi) : FLT_MAX;
-  ImGui::PushID(label ? label : "plot");
-  ImGui::PlotLines("##plot", values.empty() ? nullptr : values.data(),
-                   static_cast<int>(values.size()), 0, overlay.empty() ? nullptr : overlay.c_str(),
-                   a, z, ImVec2(width, ui_px(static_cast<float>(height))));
-  ImGui::PopID();
-  if (labelled) {
-    ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
-    ImGui::TextUnformatted(label, end);
-  }
-#else
-  Backend::plot_lines(label, values, lo, hi, overlay, height);
 #endif
 }
 void ImGuiBackend::spinner(const char *label, double seconds, bool ascii) {

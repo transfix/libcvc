@@ -25,11 +25,11 @@
 #include <algorithm>            // min (text_view's default)
 #include <array>
 #include <cstdint>
-#include <cstdio>               // snprintf (plot_lines' text sparkline)
 #include <cvc/ariadne/canvas.h> // CanvasSpec: a canvas's geometry (Kind::Canvas)
 #include <cvc/ariadne/files.h>  // pick_files: FilePickRequest / FilePickDone (§10.8)
 #include <cvc/ariadne/main_window.h> // draw_main_window (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media_save.h>
+#include <cvc/ariadne/ui_theme.h> // UiRole: a fixed widget's colours (Backend::ui_rgba)
 #include <cvc/ariadne/widget.h> // Size / Layout / Extent (§3.0.3b) passed to the backend
 #include <cvc/tf/editor.h>      // tf_editor: the model + view the backend edits
 #include <cvc/tf/overlays.h>    // tf_editor: the histogram / contour spectrum / tree layers
@@ -203,6 +203,7 @@ enum class ChartMarkerKind { Best, Elbow, Plateau, Note };
 // A time x axis (`x_time:`): every x (the series', the markers', the cursor's) is Unix seconds,
 // shown as a time in UTC or in the local zone. None: plain numbers.
 enum class ChartTime { None, Utc, Local };
+struct ChartDraw;
 struct ChartSeries {
   std::string label;
   std::vector<double> x, y;   // one x for each y; a y that is not finite is a gap in the line
@@ -230,6 +231,9 @@ struct ChartSpec {
   bool has_cursor = false;
   bool pick = false;     // a click picks the nearest x of a shown series (ChartEvent)
   float height = 160.0f; // px, where the backend has pixels
+  // What the core keeps for this chart between frames (CV8a, chart_draw.h): which series its
+  // legend hides, and what it last drew. Null (a spec a test made): none hidden, nothing kept.
+  ChartDraw *draw = nullptr;
 };
 // `picked`: the user clicked the chart this frame, and `x` is the x of the nearest point of a
 // shown series. The core writes it to the chart's `pick:` path.
@@ -271,6 +275,22 @@ ChartTime chart_time_named(const std::string &text);
 // A marker kind's name (best, elbow, plateau, note), and the kind a name says (else Note).
 const char *chart_marker_kind_name(ChartMarkerKind kind);
 ChartMarkerKind chart_marker_kind(const std::string &name);
+// The ticks of a numeric axis over [lo, hi] in axis units, at most about max_ticks: a log axis
+// spanning a decade or more on whole decades (and, over four decades or less, the 2..9 between
+// them, unlabelled), else on a nice step (1, 2 or 5 times a power of ten), placed at their logs on
+// a log axis.
+struct ChartAxisTick {
+  double at = 0.0;  // axis units
+  std::string text; // "": a minor tick, a fainter rule with no label
+};
+std::vector<ChartAxisTick> chart_axis_ticks(double lo, double hi, bool log, int max_ticks);
+// A tick's text: up to six significant digits, never "-0".
+std::string chart_tick_text(double v);
+
+// Consecutive points (px, x y pairs) thinned to at most four a px column, the first, the lowest,
+// the highest and the last of each run of points in one column, in their order: a curve of more
+// points than its width has columns, drawn the same.
+std::vector<double> chart_thin(const std::vector<double> &xy);
 
 // What the core hands a backend to draw a heatmap (Kind::Heatmap): `rows` x `cols` cells, row
 // after row, each already coloured from the ramp by the core, so every backend shows the same
@@ -472,6 +492,26 @@ struct ItemGroupOptions {
   bool highlight = false;
 };
 
+// The pointer over a canvas this frame (section 3.7), as a backend reports it. The core maps it to
+// canvas units, hit tests the geometry and runs the handlers; a backend never names a shape, except
+// the text form's lines (`shape`).
+struct CanvasEvent {
+  float box_w = 0.0f, box_h = 0.0f; // the box it drew, px (0: the spec's w x h)
+  bool hovered = false;             // the pointer is over the box
+  float x = 0.0f, y = 0.0f;         // the pointer, px from the box's top left
+  float dx = 0.0f, dy = 0.0f;       // the drag this gesture, px
+  bool clicked = false;             // a click on the box this frame
+  bool drag_started = false;        // a press on the box began this frame
+  bool dragging = false;            // the press goes on, the pointer moved
+  bool drag_ended = false;          // the press ended this frame
+  int button = 0;                   // from 1; 0 for none
+  int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
+  // What went wrong drawing it, for the core to warn of once: the rasterizer ran out of work.
+  std::string warning;
+};
+
+class Backend;
+
 // What the core hands a backend to draw a canvas (Kind::Canvas, docs/roadmap/ARIADNE_CANVAS.md
 // sections 3.5 and 3.6): the geometry, built once per change in canvas units, and how they map into
 // the box. Curves, arcs, rounded corners and dashes are flattened; strokes wider than a hairline
@@ -494,7 +534,9 @@ struct CanvasSpec {
   std::unordered_map<std::string, std::string> pictures;
   bool has_background = false;
   Backdrop background;        // spec §10.2's, behind the shapes (fills the box)
-  std::uint64_t revision = 0; // moves when, and only when, the geometry changed
+  // canvas_geometry_hash of the prims: it moves when, and only when, what they draw changed (a
+  // shape that follows a link moves it only when its value did). Compare it, never order it.
+  std::uint64_t revision = 0;
   bool interactive = false;   // a handler, pick: or pointer: wants the pointer
   CanvasTerminal terminal = CanvasTerminal::Picture; // what a terminal draws
   int selected = -1; // the shape pick: names (an index into geo->shapes), -1 none
@@ -502,25 +544,27 @@ struct CanvasSpec {
   // the shapes read from state since the canvas was first drawn, and the last build's work.
   std::size_t shapes_read = 0;
   CanvasBuildStats build;
+  // A fixed widget's canvas (CV8a: chart:, plot:; ARIADNE_CANVAS.md 13.2). `line_width`: the box
+  // is the line's width (the room across, as fill:'s) by h px, and w px where the layout has no
+  // room to give (a terminal's window that fits its content). `label_beside`: the label goes where
+  // the backend puts a control's (ImGui: at the right, as a slider's; a terminal keeps it above).
+  bool line_width = false;
+  bool label_beside = false;
+  // CV8a: the prims to draw, asked for once the backend knows this frame's box and the pointer
+  // over it (`ev`'s box_w, box_h, hovered, x and y), in place of `prims` and `revision`: so a
+  // chart lays its axes out for the box it gets, and draws its crosshair under the pointer with
+  // no frame's lag. A backend that draws the canvas calls it at most once a frame, before it
+  // draws; it returns the prims (kept until its next call) and sets `rev` as `revision` says.
+  std::function<const std::vector<CanvasPrim> *(const CanvasEvent &ev, std::uint64_t &rev)>
+      prims_for;
+  // CV8a: where the canvas is not drawn as a picture (Backend::canvas's text form: a backend
+  // without one, a terminal without colour), the widget's own text form in its place (a chart's
+  // sparklines), label and all; null: the canvas's.
+  std::function<CanvasEvent(Backend &b, const char *label)> text_form;
   // Canvas units to the box's px, for a box of box_w x box_h px.
   CanvasAffine map_for(float box_w, float box_h) const {
     return canvas_view_map(box_w, box_h, view, fit, y_up);
   }
-};
-// The pointer over a canvas this frame (section 3.7), as a backend reports it. The core maps it to
-// canvas units, hit tests the geometry and runs the handlers; a backend never names a shape, except
-// the text form's lines (`shape`).
-struct CanvasEvent {
-  float box_w = 0.0f, box_h = 0.0f; // the box it drew, px (0: the spec's w x h)
-  bool hovered = false;             // the pointer is over the box
-  float x = 0.0f, y = 0.0f;         // the pointer, px from the box's top left
-  float dx = 0.0f, dy = 0.0f;       // the drag this gesture, px
-  bool clicked = false;             // a click on the box this frame
-  bool drag_started = false;        // a press on the box began this frame
-  bool dragging = false;            // the press goes on, the pointer moved
-  bool drag_ended = false;          // the press ended this frame
-  int button = 0;                   // from 1; 0 for none
-  int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
 };
 
 // A rich text run's style (§5.20 `runs:`), bits of TextRun::style. A backend draws what it can of
@@ -976,39 +1020,22 @@ public:
   }
   virtual void separator() = 0;
   // A read-only line graph of VALUES (oldest first) between LO and HI (LO >= HI: fitted to them),
-  // with OVERLAY as its caption, HEIGHT pixels tall where the backend has pixels. By default a
-  // text sparkline of the last 32, with the newest value and the range, so every backend has one.
+  // with OVERLAY as its caption, HEIGHT pixels tall where the backend has pixels. No backend draws
+  // it itself (CV8a, chart_draw.cpp): it is a canvas the line's width, its label beside it, that
+  // reads out the value under the pointer, through Backend::canvas; its text form, where no
+  // picture is drawn, a text sparkline of the last 32 with the newest value and the range.
   virtual void plot_lines(const char *label, const std::vector<float> &values, double lo, double hi,
-                          const std::string &overlay, double height) {
-    (void)height;
-    static const char kLevels[] = " _.-=+*#";
-    const std::size_t n = values.size(), first = n > 32 ? n - 32 : 0;
-    double a = lo, z = hi;
-    if (!(lo < hi) && n > 0) {
-      a = z = values[first];
-      for (std::size_t i = first; i < n; ++i)
-        a = values[i] < a ? values[i] : a, z = values[i] > z ? values[i] : z;
-    }
-    std::string line = overlay.empty() ? std::string() : overlay + " ";
-    line += "[";
-    for (std::size_t i = first; i < n; ++i) {
-      double f = z > a ? (values[i] - a) / (z - a) : 0.5;
-      f = f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);
-      line += kLevels[static_cast<int>(f * 7.0 + 0.5)];
-    }
-    line += "]";
-    if (n > 0) {
-      char buf[96];
-      std::snprintf(buf, sizeof(buf), " %.4g (%.4g..%.4g)", values[n - 1], a, z);
-      line += buf;
-    }
-    text_value(label, line);
-  }
+                          const std::string &overlay, double height);
   // Read-only curves (Kind::Chart), `spec.height` pixels tall where the backend has pixels; see
-  // ChartSpec. Returns a pick when the user clicked an x. By default text: a heading with the x
+  // ChartSpec. Returns a pick when the user clicked an x. No backend draws it itself (CV8a,
+  // chart_draw.cpp): the core lays out its axes, curves, markers, cursor and legend as canvases
+  // (the legend's on top its own, above the chart's), hit tests them (a legend entry hides its
+  // series, a click picks) and draws the crosshair and readout under the pointer, through
+  // Backend::canvas. Its text form, where no picture is drawn: a heading with the x
   // range, a 32-column sparkline for each series binned on the shared x and y with its newest
   // value and its range, a gap for a column with no finite value, then a line for each marker and
-  // for the cursor, so every backend has one. Defined in chart_emit.cpp.
+  // for the cursor, so every backend has one. Defined in chart_draw.cpp (its text form in
+  // chart_emit.cpp).
   virtual ChartEvent chart(const char *label, const ChartSpec &spec);
   // A heatmap grid (Kind::Heatmap); see HeatmapSpec. Returns the hovered and clicked cells. By
   // default text: the label, a line of column labels, then a line for each row, its label and
@@ -1024,10 +1051,24 @@ public:
   // so a text's box (its anchor and its hit test) matches what it draws. By default 0.6 em a
   // character by 1.2 em a line (canvas_measure_default).
   virtual std::array<float, 2> measure_text(const std::string &text, float size_px) const;
+  // The same in a style (text_style bits), for a backend whose bold, italic or code is wider than
+  // its plain text: what a canvas's paragraph is laid out with
+  // (CanvasBuildOptions::measure_styled), so a run's box matches what the backend draws. By default
+  // measure_text, the style ignored.
+  virtual std::array<float, 2> measure_styled_text(const std::string &text, float size_px,
+                                                   unsigned style) const;
   // A canvas's text size when a text gives none, px, and its text colour: the default fill of a
   // closed shape and stroke of an open one with neither (ARIADNE_CANVAS.md 3.2).
   virtual float canvas_text_size() const { return 13.0f; }
   virtual void text_rgb(float rgb[3]) const { rgb[0] = rgb[1] = rgb[2] = 1.0f; }
+  // A UI colour role as this backend draws it, sRGB 0..1 and an opacity (CV8a: a chart's frame,
+  // grid and muted text, its series' slots c0..c7). False for a role it has none of its own for:
+  // the caller leaves that part out (a terminal's own background) or takes another. By default
+  // text is text_rgb, muted and border are it fainter, c0..c7 ui_theme.h's dark slots, and the
+  // surfaces none.
+  virtual bool ui_rgba(UiRole role, float rgba[4]) const;
+  // A control's corner radius, px (a chart's and a plot's frame).
+  virtual float control_rounding() const { return 0.0f; }
   // A table's header cell (Kind::Table), in the cell grid_next_cell just opened: its column's
   // `label`, with the sort's arrow on the column the table is sorted by (`dir` 1 ascending, -1
   // descending, 0 not this column; table_header_text), and whether a click on it sorts

@@ -1,0 +1,73 @@
+# canvas.ari — golden: a canvas drawn by ImGui (docs/roadmap/ARIADNE_CANVAS.md section 6, CV4),
+# each kind of shape once over the canvas's own background:
+#   - top row: a rounded rect under a 90deg gradient (red to blue, left to right) with a white
+#     stroke; a translucent green circle over its right end; an ellipse with a dashed outline; a
+#     yellow star (a polygon, filled evenodd, so its middle is empty);
+#   - middle row: a path of curves and an arc, filled; a polyline hairline (one px at any scale);
+#     a thick line with round caps; a group turned 20deg holding a rect and its label;
+#   - a paragraph of runs (bold, italic, code and a link, wrapped at 200 px; a state: list of
+#     scalars would be joined by commas, so the runs are a map of numbered keys) and a text turned
+#     -30deg about its anchor;
+#   - bottom row: a 4 x 4 checker picture at 64 px sampled nearest (sharp squares) and linear
+#     (blended), and four sprites from a 4-cell sheet, frames 0 to 3, sampled nearest, the last at
+#     half opacity.
+# The pictures are files beside this document (data/canvas), loaded before the capture.
+
+meta:
+  name: golden canvas
+  min_libcvc: 4.0.21
+
+requires:
+  - canvas
+
+state:
+  art:
+    shapes:
+      bar: { kind: rect, x: 16, y: 16, w: 150, h: 60, r: 10,
+             fill: "linear-gradient(90deg, #e34948, #2a78d6)", stroke: "#ffffff", width: 2 }
+      dot: { kind: circle, cx: 160, cy: 46, r: 30, fill: "#1baf7a99" }
+      egg: { kind: ellipse, cx: 260, cy: 46, rx: 52, ry: 28, fill: "#6250d6",
+             stroke: "#eda100", width: 3, dash: "8,5" }
+      star: { kind: polygon, points: "390,14 406,74 358,36 422,36 374,74", fill: "#eda100",
+              rule: evenodd }
+      wave: { kind: path, d: "M 16 140 C 46 90 76 190 106 140 S 166 90 176 140 A 20 20 0 0 1 136 160 Z",
+              fill: "#e87ba4" }
+      zig: { kind: polyline, points: "196,150 216,110 236,150 256,110 276,150", stroke: "#ffffff" }
+      rod: { kind: line, x1: 300, y1: 150, x2: 350, y2: 104, stroke: "#1baf7a", width: 10,
+             cap: round }
+      card: { kind: group, translate: "420, 126", rotate: 20 }
+      card_box: { kind: rect, parent: card, x: -36, y: -18, w: 72, h: 36, r: 4, fill: "#2a3446",
+                  stroke: "#8a96ad", width: 1 }
+      card_name: { kind: text, parent: card, x: 0, y: 0, text: Turned, size: 14, anchor: middle,
+                   baseline: middle, fill: "#ffffff" }
+      para: { kind: text, x: 16, y: 186, size: 14, wrap: 200, fill: "#d8dde6",
+              runs: { "0": "A paragraph of ",
+                      "1": { text: bold, style: bold },
+                      "2": ", ",
+                      "3": { text: italic, style: italic },
+                      "4": " and ",
+                      "5": { text: code, style: code },
+                      "6": " runs, with ",
+                      "7": { text: a link, href: "https://example.org", color: "#6cb4ff" },
+                      "8": " that wraps." } }
+      slant: { kind: text, x: 300, y: 220, text: "turned -30deg", size: 16, fill: "#eda100",
+               rotate: -30, origin: "300,220" }
+      sharp: { kind: image, x: 16, y: 270, w: 64, h: 64, src: "file://data/canvas/checker.png",
+               fit: fill, sampling: nearest }
+      soft: { kind: image, x: 96, y: 270, w: 64, h: 64, src: "file://data/canvas/checker.png",
+              fit: fill }
+      sprites: { kind: sprites, src: "file://data/canvas/sheet.png", sheet: "4,1", w: 32, h: 32,
+                 sampling: nearest, at: "216,302,256,302,296,302,336,302", frames: "0,1,2,3",
+                 alphas: "1,1,1,0.5" }
+
+windows:
+  - window: Canvas
+    id: canvas_win
+    pos: [24, 24]
+    size: [500, 420]
+    children:
+      - canvas: Shapes
+        id: art
+        bind: art
+        size: [460, 350]
+        background: { color: "#11151c" }
