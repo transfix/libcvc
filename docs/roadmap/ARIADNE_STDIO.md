@@ -1563,7 +1563,14 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
 - **SIGPIPE.** Whether every host already ignores it (6.5 assumes they will). IO-9a's writer
   thread must not die of it in a host that doesn't: it blocks SIGPIPE in its own mask and
   consumes a pending one.
-- **`tee:`'s cost** on large `bytes` messages (5.5.1), measured in IO-1b.
+- **`tee:`'s cost** on large `bytes` messages (5.5.1), measured in IO-1b with `state_exec_bench
+  msg.tee` (2026-12-25, Windows, Release, on a machine busy with other builds: 3 reps, the fastest
+  kept, so a first look, not an A/B). Each copy has its own reader. Sending and reading 2000
+  messages with no copy took 31-33 ms at 16 B and 41-58 ms at 64 KiB. Each copy added about
+  6-10 us a message at 16 B (8 copies: 121 ms sync, 185 ms async) and about 11 us at 64 KiB
+  (8 copies: 215 ms and 237 ms). The channel and its copies were `capacity: 64, full: wait`, so
+  at most 64 messages a channel were held. A text or bytes payload is copied with each copy (a
+  value holds its string or bytes), so held copies hold their own payloads until they are read.
 - **A sandboxed caller's reply.** Whether IO-9a's captured output (1 MiB per stream) fits SH17's
   reply frames. If it doesn't, IO-9c lowers the cap for that caller.
 - **A sandboxed child starting programs.** That the SH17e sandboxes on Linux and macOS forbid it
