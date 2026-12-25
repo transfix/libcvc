@@ -198,11 +198,18 @@ void register_point_class_intrinsics(se::environment_ptr env, se::intrinsics_con
 void install_point_class_intrinsics(cvc::app &app) {
   register_point_class_params(app);
   cvc::app *const a = &app;
+  // `any` (STATE_EXEC_THREADED.md 4.9), so an isolated document of this app keeps an `any` group:
+  // point-classes.* and the params.* verbs touch only their own context, their arguments' copies
+  // (an edit changes a copy and returns a new data object), the app's parameter registry (locked)
+  // and the tree through a pinned read (job_call::input_any). The body, which a spawned child runs
+  // on a worker, binds natives and re-registers the tables under the registry's locks; install
+  // made the registry, so that creates nothing and fires no app signal.
   cvc::ariadne::register_action_intrinsics(
       app, "cvc.point-classes",
       [a](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
         register_point_class_intrinsics(std::move(env), ictx, *a);
-      });
+      },
+      se::provider_affinity::any);
 }
 
 } // namespace cvc

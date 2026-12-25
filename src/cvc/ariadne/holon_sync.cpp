@@ -417,6 +417,37 @@ holon_config room_holon_config(cvc::app &app, const std::string &room) {
   return room_holon_config(conference::read_room_clock(app, room));
 }
 
+std::vector<carried_participant> carry_participants(const holon &h) {
+  std::vector<carried_participant> out;
+  for (const holon::entity &e : h.entities()) {
+    if (e.id.rfind("p:", 0) != 0)
+      continue;
+    carried_participant c;
+    c.pid = e.id.substr(2);
+    c.feet = e.state;
+    c.feet.linear_velocity = {0.0, 0.0, 0.0};
+    c.feet.angular_velocity = {0.0, 0.0, 0.0};
+    c.archetype = h.archetype_of(c.pid);
+    avatar_energy en;
+    if (h.energy(c.pid, en)) {
+      c.has_reserve = true;
+      c.reserve = en.reserve;
+    }
+    out.push_back(std::move(c));
+  }
+  return out;
+}
+
+void restore_participants(holon &h, const std::vector<carried_participant> &carried) {
+  for (const carried_participant &c : carried) {
+    h.add_participant(c.pid, /*local=*/false, c.feet);
+    if (!c.archetype.empty())
+      h.set_archetype(c.pid, c.archetype);
+    if (c.has_reserve)
+      h.set_reserve(c.pid, c.reserve);
+  }
+}
+
 bool on_room_clock(const holon &h, cvc::app &app, const std::string &room) {
   const double hz = conference::read_room_clock(app, room);
   const double quantum = cvc::sim_quantum(hz > 0.0 ? hz : cvc::kSimRateDefault);
@@ -517,8 +548,10 @@ void sync_rules(holon &h, cvc::app &app, const std::string &room) {
   if (const section_stamp s = conference::avatar_policy_stamp(app, room);
       s.written() && !s.same(h.rules_stamp(rules_section::policy))) {
     avatar_policy p;
-    if (conference::read_avatar_policy(app, room, p))
-      h.set_policy(p, s);
+    avatar_shared_policy shared = h.rules().shared_reserve;
+    if (conference::read_avatar_policy(app, room, p) &&
+        conference::read_avatar_shared_policy(app, room, shared))
+      h.set_policy(p, shared, s);
   }
 }
 
@@ -541,6 +574,26 @@ void write_reserve(holon &h, cvc::app &app, const std::string &room, const std::
   const bool beat = h.tick() < last_tick || (now != last && h.tick() - last_tick >= heartbeat);
   if (moved || beat)
     conference::write_avatar_reserve(app, room, pid, e.reserve, h.tick());
+}
+
+// Publish the room's shared reserve when the share its refills give changes, when its level has
+// moved by half a percent of what it holds, and otherwise every HEARTBEAT ticks while it still
+// differs from the published one.
+void write_shared(holon &h, cvc::app &app, const std::string &room, std::uint64_t heartbeat) {
+  avatar_shared_reserve sr;
+  if (!h.shared_reserve(sr) || !h.rules().shared_reserve.enabled)
+    return;
+  double level = 0.0, share = 1.0;
+  std::uint64_t last_tick = 0;
+  const bool have = conference::read_shared_reserve(app, room, level, share, last_tick);
+  const double now = std::floor(sr.level + 0.5); // published in whole joules
+  const double cap = h.rules().shared_reserve.capacity;
+  const bool moved = !have || std::fabs(sr.share - share) >= 5e-5 ||
+                     std::fabs(now - level) >= 0.005 * cap ||
+                     ((now == 0.0 || now == std::floor(cap + 0.5)) && now != level);
+  const bool beat = h.tick() < last_tick || (now != level && h.tick() - last_tick >= heartbeat);
+  if (moved || beat)
+    conference::write_shared_reserve(app, room, sr.level, sr.share, h.tick());
 }
 
 // What the robot the relay runs for PID draws (humanoid@1), every PERIOD ticks: for its owner's
@@ -646,6 +699,7 @@ void server_pump(holon &h, cvc::app &app, const std::string &room, double wall_d
   // rides the pose stream: room_pose_relay.)
   const auto robot_period = std::max<std::uint64_t>(
       1, static_cast<std::uint64_t>(std::llround(0.5 / h.clock().fixed_dt())));
+  write_shared(h, app, room, 5 * heartbeat); // and what every battery refills from
   for (const conference::room_participant &p : roster) {
     write_reserve(h, app, room, p.pid, 5 * heartbeat);
     write_robot_energy(h, app, room, p.pid, robot_period);
@@ -749,6 +803,11 @@ void client_pump(holon &h, cvc::app &app, const std::string &room, const std::st
       std::uint64_t reserve_tick = 0;
       if (conference::read_avatar_reserve(app, room, p.pid, reserve, reserve_tick))
         h.apply_authoritative_reserve(p.pid, reserve_tick, reserve);
+      // And the room's shared reserve, whose share of each ask our refills get.
+      double level = 0.0, share = 1.0;
+      std::uint64_t shared_tick = 0;
+      if (conference::read_shared_reserve(app, room, level, share, shared_tick))
+        h.apply_shared_reserve(shared_tick, level, share);
     }
     if (have)
       h.apply_authoritative(p.pid, s, server_tick);

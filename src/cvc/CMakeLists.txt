@@ -1977,6 +1977,8 @@ list(APPEND SOURCE_FILES ariadne/fmt.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/fmt.h)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
+# A browser page's loading screen while a runtime loads a document (every runtime: no async JS).
+list(APPEND SOURCE_FILES ariadne/web_loading.cpp)
 # A chart's time x axis (x_time:): its ticks, readouts and ranges (chart_emit.cpp, chart_imgui.cpp).
 list(APPEND SOURCE_FILES ariadne/chart_time.cpp)
 # Documents from links, into the shell: link kinds, pins, the cache per principal and hash, .aria
@@ -2084,6 +2086,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/doc_link.h
   ../../inc/cvc/ariadne/aria.h
   ../../inc/cvc/ariadne/web_document.h
+  ../../inc/cvc/ariadne/web_loading.h
   ../../inc/cvc/ariadne/host_cli.h
   ../../inc/cvc/ariadne/host_signals.h
   ../../inc/cvc/ariadne/host_warnings.h
