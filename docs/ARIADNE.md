@@ -3311,7 +3311,9 @@ scene:
       with rally points; `colors: spawn` keeps the spawn's). Without rally points each vehicle's
       goal is its own, held as well.
     - Its keys are `vehicles.fleets.<fleet>.*`: `count`, `placed`, `arrived`, `teams`, `seed` and
-      `status`, and `rally.count` with `rally.<t>.x`, `.y` and `.color`. Writing a rally point's
+      `status`; `ids`, its vehicles' entity ids in member order joined by `,` (a vehicle's node is
+      `vehicle_<id>`, and an id is not its place once the fleet has shrunk and grown again); and
+      `rally.count` with `rally.<t>.x`, `.y` and `.color`. Writing a rally point's
       `x` and `y` moves its team (held to the grid). A change of `restart.request` lays the fleet
       out again from its seed, every vehicle back at its start; `reseed.request` from the next
       seed. `size` (the entry's `count:` to start) is how many it has: writing it adds vehicles
@@ -9066,7 +9068,12 @@ processes.max    the most such processes at once (16); past it, a document is re
   Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
   each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
   the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
-  its N MiB)*. Elsewhere no platform confines the process yet, so every entry with a process of its own
+  its N MiB)*. On macOS a sandbox profile refuses the process every file, the network, other
+  processes and the system's services, and the shell checks it the same way. macOS sets no
+  memory limit of its own, so the shell reads the process's memory four times a second and stops
+  it past its cap, *killed: out of memory (past its N MiB)*. A macOS process the shell left
+  running when it ended (it ignored its closed pipe) is stopped when the shell next starts one.
+  Elsewhere no platform confines the process yet, so every entry with a process of its own
   says so: from its first process, from each one it gets when opened again,
   and, for one moved out, from its move. `own` stays off by default until then.
 
@@ -9389,8 +9396,8 @@ messages and drops a message past that, as it always has, and keeps no other sta
 - `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
   `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
   until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action
-  waits at most what is left of `ariadne.limits.action_max_time`, then its `msg-send` raises
-  `TimeoutError`, so a writer nobody reads can't hold the action lane.
+  waits at most what is left of `ariadne.limits.action_max_time`, then it ends as the time limit
+  ends an action (`time_limit_exceeded`), so a writer nobody reads can't hold the action lane.
 - `(msg-close ch [code [reason]])` ends a channel, with `room-stream-close`'s codes. Receivers
   drain what was queued; then `msg-recv` gives nil after `done` and raises `RuntimeError` with the
   code and reason after any other code. A close wakes every program waiting on the channel, in

@@ -444,20 +444,23 @@ public:
     return send_gate::open;
   }
   /// Park `pid`, the process being stepped, as a sender on `key`, once check_send said park: it
-  /// waits as a receiver on detail::send_wait_key(key), for at most `seconds` when given (then
-  /// its await_call frame raises TimeoutError), behind the senders parked before it. Once `msg`
-  /// is taken (queued, when a receive made room) the frame gets `reply`; at a close it gets
-  /// {status "error" path reason "closed"}, and `msg` is dropped. False when it can't park.
+  /// waits as a receiver on detail::send_wait_key(key), for at most `seconds` when given (its
+  /// process's time_left: then it is killed time_limit_exceeded, wait_time_limit_exceeded),
+  /// behind the senders parked before it. Once `msg` is admitted (when a receive made room)
+  /// `admit` runs (its state-bus send), `msg` is queued and the frame gets `reply`; at a close it
+  /// gets {status "error" path reason "closed"}, and `msg` is dropped, unpublished. False when it
+  /// can't park.
   /// IO-2: a `reply` that is a symbol (print's and eprint's, naming the verb) gives the frame nil
-  /// once taken, and at a close raises channel_closed_error(verb, end) at the frame instead, so a
-  /// parked print raises as a later one does (IO-Q2 (a)).
+  /// once admitted, and at a close raises channel_closed_error(verb, end) at the frame instead, so
+  /// a parked print raises as a later one does (IO-Q2 (a)).
   virtual bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
-                           std::optional<double> seconds) {
+                           std::optional<double> seconds, send_admit_fn admit) {
     (void)pid;
     (void)key;
     (void)msg;
     (void)reply;
     (void)seconds;
+    (void)admit;
     return false;
   }
   /// Close `key` with `code` (one of is_channel_close_code's) and `reason`: 1 when it was open, 0

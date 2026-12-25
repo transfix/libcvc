@@ -21206,12 +21206,14 @@ TEST(AriadneChannelFlow, TheActionLanesTimeCapBoundsASenderNobodyReads) {
   AppRuntime art(app, "ui.docs.flowcap");
   art.load(doc.string());
   const auto t0 = std::chrono::steady_clock::now();
+  // D3 (a default Joe can override): the wait ends the action as its time cap ends one, which a
+  // try around the send can't catch.
   const std::string how = run_to_end(art, R"((begin
     (msg-send "pipe" "1")
-    (msg-send "pipe" "2")
+    (try (msg-send "pipe" "2") (catch (TimeoutError e) "caught"))
     (state-set "after" "sent")))");
   const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  EXPECT_NE(how.find("TimeoutError"), std::string::npos) << how;
+  EXPECT_NE(how.find("time_limit_exceeded"), std::string::npos) << how;
   EXPECT_LT(took, 10.0);
   EXPECT_NE(flow_value(app, "ui.docs.flowcap.after"), "sent");
 }

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cvc/ariadne/fmt.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/ui_theme.h>
 #include <cvc/ariadne/uri.h>
@@ -462,6 +463,52 @@ TEST(UiThemeRead, ADocumentWithAnotherBlockIsNoTheme) {
   EXPECT_TRUE(has(l.warnings, "theme:")) << all(l.warnings);
   const LoadResult alone = load_string(app, doc(kFour));
   EXPECT_FALSE(has(alone.warnings, "theme:")) << all(alone.warnings);
+}
+
+// A dsl: line is no block (spec §8.1): `ari fmt --to clew` writes it into every document, and a
+// built-in converted so reads as the same theme and still loads as a theme document.
+TEST(UiThemeRead, ADslLineIsNoBlock) {
+  SKIP_WITHOUT_YAML();
+  cvc::app app;
+  serve_builtins(app);
+  const auto same_look = [](const UiTheme &a, const UiTheme &b) {
+    for (UiMode m : {UiMode::dark, UiMode::light}) {
+      const UiLook x = resolve_ui_look(a, m, {}, {}), y = resolve_ui_look(b, m, {}, {});
+      if (x.variant != y.variant || x.roles != y.roles || x.ansi != y.ansi ||
+          x.main_window != y.main_window || x.imgui != y.imgui || !(x.ink == y.ink) ||
+          !(x.paper == y.paper))
+        return false;
+    }
+    return true;
+  };
+  for (const std::string &id : builtin_ui_theme_ids()) {
+    const fs::path file = kThemes / (id + ".ari");
+    const std::string text = read_file(file), dir = file.parent_path().string();
+    fmt_options to_clew;
+    to_clew.to = fmt_to::clew;
+    const fmt_result clew = format_document(text, to_clew, id + ".ari");
+    ASSERT_TRUE(clew.error.empty()) << id << ": " << clew.error;
+    EXPECT_NE(clew.text.find("dsl: clew"), std::string::npos) << id;
+    const UiThemeRead was = read_ui_theme_text(app, text, id, dir, true);
+    const UiThemeRead now = read_ui_theme_text(app, clew.text, id, dir, true);
+    ASSERT_TRUE(was.ok) << id << ": " << was.error;
+    ASSERT_TRUE(now.ok) << id << ": " << now.error;
+    EXPECT_EQ(now.warnings.size(), was.warnings.size()) << id << all(now.warnings);
+    EXPECT_EQ(now.theme.name, was.theme.name) << id;
+    EXPECT_EQ(now.theme.base, was.theme.base) << id;
+    EXPECT_EQ(now.theme.native, was.theme.native) << id;
+    EXPECT_TRUE(same_look(now.theme, was.theme)) << id;
+    // ...and the loader still takes it for a theme document: no warning about its theme:
+    const LoadResult l = load_string(app, clew.text);
+    EXPECT_FALSE(has(l.warnings, "theme:")) << id << all(l.warnings);
+  }
+  // Either value reads; any other refuses the theme, as it refuses a load.
+  EXPECT_TRUE(read_ui_theme_text(app, "dsl: sexp\n" + doc(kFour), "t").ok);
+  for (const char *bad : {"dsl: lisp\n", "dsl: [clew]\n"}) {
+    const UiThemeRead r = read_ui_theme_text(app, bad + doc(kFour), "t");
+    EXPECT_FALSE(r.ok) << bad;
+    EXPECT_NE(r.error.find("dsl:"), std::string::npos) << r.error;
+  }
 }
 
 TEST(UiThemeRead, TheVersionGate) {

@@ -809,8 +809,10 @@ void async_scheduler::execute_process_step(const process_ptr &pp, uint64_t max_r
         proc.state.stats.add_step_time(
             std::chrono::duration<double>(clock::now() - step_start).count() -
             proc.step_async_wall);
+      // A parked sender's wait that outlived its time limit ends it as the cap does (IO-1).
       const bool out_of_time =
-          dynamic_cast<const evaluation_timeout *>(&e) != nullptr && step_deadline.expired();
+          dynamic_cast<const wait_time_limit_exceeded *>(&e) != nullptr ||
+          (dynamic_cast<const evaluation_timeout *>(&e) != nullptr && step_deadline.expired());
       kill_process(proc, out_of_time ? "time_limit_exceeded" : e.what());
       return;
     }
@@ -1647,9 +1649,10 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
   if (woken == 0 && remote == 0) {
     auto &q = pending_messages_[path];
     const std::size_t bytes = flow ? detail::message_bytes(msg) : 0;
-    const bool fits = flow && flow->policy
-                          ? uncapped || detail::channel_table::fits(*flow, q.size(), bytes)
-                          : uncapped || max_pending_messages == 0 || q.size() < max_pending_messages;
+    const bool fits =
+        flow && flow->policy
+            ? uncapped || detail::channel_table::fits(*flow, q.size(), bytes)
+            : uncapped || max_pending_messages == 0 || q.size() < max_pending_messages;
     if (fits) {
       q.push_back(msg);
       if (flow) {
@@ -1842,8 +1845,7 @@ void async_scheduler::wake_with(process &p, const value_t &v) {
   p.recv_deadline.reset();
   p.state.result = v;
   // An await_call frame (a parked sender's msg-send) takes it; else msg-recv's placeholder.
-  if (!deliver_await(p.state, v) && !p.state.stack.empty() &&
-      !p.state.stack.back().results.empty())
+  if (!deliver_await(p.state, v) && !p.state.stack.empty() && !p.state.stack.back().results.empty())
     p.state.stack.back().results.back() = v;
   procs_.set_status(p, process_status::ready); // out of the receiver index
   if (!remote_waits_.empty())
@@ -1879,8 +1881,11 @@ void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) 
     detail::channel_table::parked next = std::move(e->senders.front());
     e->senders.pop_front();
     channels_.forget(next.pid);
-    // Queued (or taken by a receiver waiting, though none waits while senders are parked), and
-    // counted, as a send that found room; then its msg-send returns.
+    // Published on the state bus now that it is admitted, not when it parked; then queued (or
+    // taken by a receiver waiting, though none waits while senders are parked), and counted, as
+    // a send that found room; then its msg-send returns.
+    if (next.admit)
+      next.admit(next.msg, next.reply);
     deliver_home(key, next.msg, /*uncapped=*/true);
     if (process *p = procs_.find(next.pid)) // a symbol reply (print's, IO-2) gives nil
       wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
@@ -1943,7 +1948,7 @@ send_gate async_scheduler::check_send(const std::string &key, std::size_t bytes)
 }
 
 bool async_scheduler::park_sender(int pid, const std::string &key, value_t msg, value_t reply,
-                                  std::optional<double> seconds) {
+                                  std::optional<double> seconds, send_admit_fn admit) {
   const std::string wait = detail::send_wait_key(key);
   // The wait key has a '#': never routed, so the wait is here.
   const bool parked =
@@ -1951,7 +1956,7 @@ bool async_scheduler::park_sender(int pid, const std::string &key, value_t msg, 
   if (!parked)
     return false;
   const std::size_t bytes = detail::message_bytes(msg);
-  channels_.park(key, {pid, std::move(msg), std::move(reply), bytes});
+  channels_.park(key, {pid, std::move(msg), std::move(reply), bytes, std::move(admit)});
   ++channels_.get(key).waited;
   return true;
 }
@@ -2059,10 +2064,10 @@ void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::park
       raise_with(*p, channel_closed_error(verb->name.c_str(), end));
       continue;
     }
-    value_t closed = make_dict({{"status", value_t(std::string("error"))},
-                                {"path", field(s.reply, "path") ? *field(s.reply, "path")
-                                                                : value_t(std::string())},
-                                {"reason", value_t(std::string("closed"))}});
+    value_t closed = make_dict(
+        {{"status", value_t(std::string("error"))},
+         {"path", field(s.reply, "path") ? *field(s.reply, "path") : value_t(std::string())},
+         {"reason", value_t(std::string("closed"))}});
     wake_with(*p, closed);
   }
   senders.clear();

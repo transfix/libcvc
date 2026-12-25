@@ -1917,8 +1917,8 @@ TEST(Router, IO1_ARemoteReceiveOfAQueuedMessageAdmitsAParkedSender) {
 TEST(Router, IO1_ACloseReachesReceiversWaitingInOtherGroups) {
   rt_app a;
   rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
-  const std::string ended = std::string("(if (is-null (msg-recv \"") + kMsKey +
-                            "\")) \"ended\" \"a message\")";
+  const std::string ended =
+      std::string("(if (is-null (msg-recv \"") + kMsKey + "\")) \"ended\" \"a message\")";
   const int w1 = r.submit(ended);
   EXPECT_TRUE(rt_settle({&h, &r}));
   ASSERT_EQ(r.state(w1), "waiting");

@@ -140,7 +140,7 @@ init: |
   state-set "b" (list 1 2 3)
 
 on_tick: |-
-  when (> (state-get "a") 0) (state-set "a" (+ (state-get "a") 1)) ; count
+  when {(state-get "a") > 0} (state-set "a" (+ (state-get "a") 1)) ; count
 
 root:
   - label: { text: hello, on: (state-set "a" 0) }
@@ -232,9 +232,11 @@ TEST(AriFmt, OneLineTexts) {
   EXPECT_EQ(formatted("init: '(print \"a\")'\n", fmt_to::clew), "dsl: clew\ninit: 'print \"a\"'\n");
   EXPECT_EQ(formatted("init: \"(print \\\"a\\\")\"\n", fmt_to::clew),
             "dsl: clew\ninit: \"print \\\"a\\\"\"\n");
-  // A plain text YAML would read as something else is single-quoted: "- 5 3" is a list's item.
-  EXPECT_EQ(formatted("init: (- 5 3)\n", fmt_to::clew), "dsl: clew\ninit: '- 5 3'\n");
-  EXPECT_EQ(formatted("dsl: clew\ninit: '- 5 3'\n", fmt_to::sexp), "init: '(- 5 3)'\n");
+  // A plain text YAML would read as something else is single-quoted: "- x" is a list's item.
+  // Infix needs no quotes: "5 - 3" is plain.
+  EXPECT_EQ(formatted("init: (- x)\n", fmt_to::clew), "dsl: clew\ninit: '- x'\n");
+  EXPECT_EQ(formatted("dsl: clew\ninit: '- x'\n", fmt_to::sexp), "init: '(- x)'\n");
+  EXPECT_EQ(formatted("init: (- 5 3)\n", fmt_to::clew), "dsl: clew\ninit: 5 - 3\n");
   const std::string long_one =
       "tests:\n"
       "  it: (begin (state-set \"a\" 1) (state-set \"b\" 2) (assert (= (state-get \"a\") 1)))  "

@@ -1,11 +1,10 @@
 // IO-1 channel flow (channel_flow.h): the policy's text forms, a message's bytes, and the table a
 // scheduler keeps for the keys that have a policy or an end.
-#include <cvc/state/state_exec/channel_flow.h>
-#include <cvc/state/state_exec/exceptions.h>
-
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cvc/state/state_exec/channel_flow.h>
+#include <cvc/state/state_exec/exceptions.h>
 
 namespace cvc::state_exec {
 

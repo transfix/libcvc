@@ -57,7 +57,10 @@
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/sandbox_replica.h>
+#include <cvc/ariadne/scene_world.h> // kPhysicsInputs, kSceneWorldInputs
 #include <cvc/ariadne/tvision_backend.h>
+#include <cvc/ariadne/world_spawns.h>   // kSpawnInputs
+#include <cvc/ariadne/world_vehicles.h> // kVehicleInputs, kEntityInputs
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
@@ -78,7 +81,10 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -319,6 +325,13 @@ TEST_F(Replicated, AShellOwnedKeyIsRefusedAndAnsweredWithItsValue) {
   ASSERT_TRUE(child_sends(*p, from_child("apps.x.viewers.main.camera.position", "1 2 3")));
   ASSERT_TRUE(until([&] { return refused("a key its world owns (physics)") == 1; })) << refusals();
   ASSERT_TRUE(until([&] { return val(app, "apps.x.viewers.main.camera.position") == "1 2 3"; }));
+  // ... but for its inputs (SH17d-8b): a fleet's rally point is the document's, as in process; a
+  // fleet's count, which the world writes, is the world's.
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.vehicles.fleets.swarm.rally.0.x", "5")));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.vehicles.fleets.swarm.rally.0.x") == "5"; }));
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x.vehicles.fleets.swarm.count", "9")));
+  ASSERT_TRUE(until([&] { return refused("a key its world owns (vehicles)") == 1; })) << refusals();
+  EXPECT_EQ(val(app, "apps.x.vehicles.fleets.swarm.count"), "");
 }
 
 TEST_F(Replicated, ADelegationIsRefused) {
@@ -824,6 +837,88 @@ TEST(MountWriteGateWindows, ItsOwnWindowsOpenAndTabPassAndNothingElseUnderTree) 
   EXPECT_EQ(refusal("apps.x.ariadne.focus"), "a key the shell owns (ariadne)");
   gate.set_own_windows({}, {});
   EXPECT_EQ(refusal("apps.x.tree.main.open"), shell) << "taken back with the tree it came from";
+}
+
+// SH17d-8b (coordinator 2026-12-19, Joe can say no) while its world runs, a value on one of a world
+// subsystem's inputs (world_inputs.h) is the document's, as in process. The subsystem's other keys
+// (its outputs, and keys no reader reads) are its world's, and so is anything but a value.
+TEST(MountWriteGateWorld, WhileItRunsItsInputsPassAndTheRestIsItsWorlds) {
+  ca::MountWriteGate gate("apps.x");
+  const auto refusal = [&](const std::string &path,
+                           cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_mutation m;
+    m.path = path;
+    m.op = op;
+    if (op == cvc::state_mutation_op::set_value)
+      m.string_value = "1";
+    return gate.refusal(m);
+  };
+  EXPECT_EQ(refusal("apps.x.vehicles.fleets.swarm.count"), "") << "no world runs: the document's";
+  gate.set_world_running(true);
+  for (const char *in :
+       {"apps.x.vehicles.fleets.swarm.rally.0.x", "apps.x.vehicles.fleets.swarm.rally.12.y",
+        "apps.x.vehicles.fleets.swarm.restart.request", "apps.x.vehicles.fleets.b.size",
+        "apps.x.vehicles.spawn.request", "apps.x.vehicles.selected",
+        "apps.x.entities.7.intent.steer", "apps.x.entities.car.pose.matrix",
+        "apps.x.entities.poses", "apps.x.spawns.pick.seq", "apps.x.spawns.accept.request",
+        "apps.x.physics.enabled", "apps.x.scene.world.source"})
+    EXPECT_EQ(refusal(in), "") << in;
+  const std::pair<const char *, const char *> owned[] = {
+      {"apps.x.vehicles.fleets.swarm.count", "vehicles"}, // the world writes it
+      {"apps.x.vehicles.status", "vehicles"},
+      {"apps.x.vehicles.unread", "vehicles"}, // no reader reads it
+      {"apps.x.vehicles.fleets.swarm.rally.0", "vehicles"},
+      {"apps.x.vehicles.fleets.swarm.rally.0.x.y", "vehicles"},
+      {"apps.x.vehicles", "vehicles"},
+      {"apps.x.entities.7.x", "entities"},
+      {"apps.x.entities.7", "entities"},
+      {"apps.x.spawns.points.0.x", "spawns"},
+      {"apps.x.physics.gravity", "physics"},
+      {"apps.x.physics.stats.hash", "physics"},
+      {"apps.x.scene.world.rev", "scene.world"},
+      {"apps.x.scene.world", "scene.world"},
+  };
+  for (const auto &[path, owner] : owned)
+    EXPECT_EQ(refusal(path), "a key its world owns (" + std::string(owner) + ")") << path;
+  for (const auto op : {cvc::state_mutation_op::touch, cvc::state_mutation_op::reset_node,
+                        cvc::state_mutation_op::delete_subtree})
+    EXPECT_EQ(refusal("apps.x.vehicles.fleets.swarm.rally.0.x", op),
+              "a key its world owns (vehicles)")
+        << "a value only";
+  EXPECT_EQ(refusal("apps.x.scene", cvc::state_mutation_op::delete_subtree),
+            "a key its world owns (scene.world)");
+  EXPECT_EQ(refusal("apps.x.scene.camera"), "") << "the rest of scene is the document's";
+}
+
+// SH17d-8b each world subsystem's list and its reader stay in step. The reader names each input
+// it reads from its list at compile time (world_inputs.h: one its list lacks does not compile);
+// here, each listed input is still named by its reader, so none is listed that nothing reads.
+TEST(WorldInputs, EachListedInputIsNamedByItsReader) {
+  const fs::path src = fs::path(__FILE__).parent_path().parent_path() / "ariadne";
+  if (!fs::exists(src / "world_vehicles.cpp"))
+    GTEST_SKIP() << "the readers' sources are not at " << src.string();
+  struct Reader {
+    std::span<const std::string_view> inputs;
+    const char *file, *name;
+  };
+  const Reader readers[] = {{ca::kVehicleInputs, "world_vehicles.cpp", "vehicle_input"},
+                            {ca::kEntityInputs, "world_vehicles.cpp", "entity_input"},
+                            {ca::kSpawnInputs, "world_spawns.cpp", "spawn_input"},
+                            {ca::kPhysicsInputs, "scene_world.cpp", "physics_input"},
+                            {ca::kSceneWorldInputs, "scene_world.cpp", "scene_world_input"}};
+  for (const Reader &r : readers) {
+    std::ifstream in(src / r.file, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    const std::string body = text.str();
+    ASSERT_FALSE(body.empty()) << r.file;
+    std::set<std::string_view> seen;
+    for (const std::string_view input : r.inputs) {
+      EXPECT_TRUE(seen.insert(input).second) << r.name << ": " << input << " is listed twice";
+      const std::string named = std::string(r.name) + "(\"" + std::string(input) + "\")";
+      EXPECT_NE(body.find(named), std::string::npos) << r.file << " never reads " << named;
+    }
+  }
 }
 
 // ── Through the shell: a Runtime with the shell's own document and an application in a process ──

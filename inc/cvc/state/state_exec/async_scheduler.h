@@ -630,7 +630,7 @@ public:
   bool declare_channel(const std::string &key, const channel_flow_policy &policy) override;
   send_gate check_send(const std::string &key, std::size_t bytes) override;
   bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
-                   std::optional<double> seconds) override;
+                   std::optional<double> seconds, send_admit_fn admit) override;
   int close_channel(const std::string &key, const std::string &code,
                     const std::string &reason) override;
   std::size_t release_channels(const std::string &prefix) override;
