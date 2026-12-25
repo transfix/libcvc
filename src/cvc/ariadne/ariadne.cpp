@@ -10586,6 +10586,11 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
         hole[sub.size()] == cvc::state::SEPARATOR[0])
       links.push_back(hole);
   slot.replica->set_links(std::move(links));
+  // SH17d-9 the datasets its documents bound: their status, error and progress in its process.
+  std::vector<SandboxDataset> datasets;
+  for (const auto &[entry, node] : DataStore::of(app)->entries_under(sub))
+    datasets.push_back({entry, node});
+  slot.replica->set_datasets(std::move(datasets));
   // 4.5 the world's keys, while a world runs: the mount carries a scene or a world block.
   const std::shared_ptr<const MountScene> &scene = slot.wrapper->mount_scene;
   slot.replica->set_world_running(scene && (scene->has_world || scene->has_scene()));
