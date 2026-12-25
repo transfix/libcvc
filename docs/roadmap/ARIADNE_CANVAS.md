@@ -1028,6 +1028,39 @@ front on a host without `gl.scene` (FTXUI) and draws there; Escape held puts it 
 token it is refused; in `ariadne_sandbox_canvas_test.cpp`, the same application out of process,
 its canvas drawn from the shell's copy and its click run in the sandbox.
 
+*As built (CV6, 2026-12-25).* The loader reads a mounted document's `main_window:` when it says
+`show: canvas` (`mounted_main_canvas`), with `parse_main_window` in the mount's own context, into
+the new `MountScene::main_window`. A `MountScene` now exists for that alone, and the scene's
+consumers already skip one without a scene. Any other kind still warns that it is ignored, as
+`front:` does. SH6's gate (`settle_front`) adds an open top-level application with a main canvas to
+*showable* on any host with colour, and on a mono terminal says why not. `why_not_shown` asks
+*showable* before `gl.scene`, so on a host without a scene only a canvas application can be in
+front, and the verbs' refusals are unchanged for the rest.
+
+While it is in front (`front_canvas`, its `ScenePlan` entry by `main_canvas_plan`),
+`emit_main_window` reads its look from its own `bind:` under its sub-prefix and its block's
+defaults, mirrors `shows` as `front`, and hands it to `emit_main_canvas` with its plan. The canvas
+is built from its block's widget, emitted under `ScopedTo` its scope and functions
+(`ScenePlan::functions`, new), so its list, its `pick:` and its handlers are its own, and its
+`on_click:` runs in its scope (in its process when it has one, as a window's canvas does). Its
+pictures' load state is not mirrored to the document's `main_window.status`, and the right-click
+menu's `shape` fields stay the document's own canvas's. `front_shown` (its canvas, else
+`front_scene`) replaces `front_scene` where the runtime asks what the main view shows of an
+application: Escape held, the Windows menu's *Show in a window*, the press that gives the front
+application the focus, the pointer routed to it, SH18b's in-front check and
+`main_window_shows_scene`. The public `Runtime::front_scene` stays the scene's, for the host's
+`sync_front`. An application with a scene and a main canvas has its scene realized in the main view
+under the canvas, which covers it.
+
+Tests: in `ariadne_main_window_test`, `MainWindowFrontCanvas`: an application with a main canvas and
+`request.main_view` is granted on FTXUI, draws its colour and its square there, and a click over no
+window runs its `on_click:` in its scope with its `pick:`; Escape held a second puts it back in its
+window and the shell's colour returns. Without the token it is refused. Two shells on two threads,
+both orders, each put their own desk in front and click its own square. In
+`ariadne_sandbox_canvas_test`, `ItsMainCanvasInFrontIsDrawnHereAndItsClickRunsThere`: the desk in a
+process of its own goes in front by the shell's `front:`, its canvas is drawn from the shell's copy
+of its list, and a click is hit tested here and runs there, `pick:` the shell's write.
+
 **CV7 and later, each when asked for.** `chart:`'s terminal picture through the canvas (Q8);
 `terminal: braille` (Q4 (b)); `drag: move` (Q5 (b)); `pan_zoom:` (Q11 (b)); radial gradients
 (Q10 (b)); clipping a group to a shape (not designed here).
