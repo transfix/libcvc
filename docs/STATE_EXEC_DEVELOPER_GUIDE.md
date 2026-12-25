@@ -114,9 +114,9 @@ The full syntax (literals, escapes, Unicode rules) is specified in
 | Float | `3.14`, `1e-5` | `double` |
 | String | `"hello"` | `std::string` |
 | Bytes | `b"\x00\xff"` | `bytes_value` |
-| Boolean | `true`, `#t` (`false` and `#f` read as nil) | `bool` |
+| Boolean | `true`, `#t`, `false`, `#f` | `bool` |
 | Symbol | `x`, `my-func` | `symbol` |
-| Nil | `nil`, `false`, `#f` | `std::monostate` |
+| Nil | `nil` | `std::monostate` |
 | List | `(1 2 3)` | `list_ptr` |
 
 ### Special Forms
@@ -201,7 +201,7 @@ node named `p`). `@` must touch what follows it. In an `.ari` field, YAML refuse
 **Typed state.** `state-put` writes text and type together, where `state-set` stores text. A
 node keeps its type when the new value fits it: an int in an integer or float node, a float in
 a float node, a bool in a `bool` node, a one-character string in a `char` node. In a `bool`
-node, nil (which `false` and `#f` read as) is false. Otherwise the node takes the value's own
+node, nil is false too. Otherwise the node takes the value's own
 type:
 
 - an int is `int`, or `int64` beyond an `int`;
@@ -257,10 +257,13 @@ float too, and false with NaN)
 **Code:** `parse` (text to code; `(parse text "clew")` reads clew, [CLEW.md](CLEW.md)), `unparse`
 (code to text that reads back, as s-expressions or clew: `(unparse code "clew")`;
 [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#printing))
-**List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`
+**List:** `list`, `car`, `cdr`, `cons`, `nth`, `set-nth`, `length`, `append`, `slice`, `del-nth`.
+`(append l x)` adds `x` to the end of `l` in place, as one element, and gives `l`, as Python's
+`list.append` does. A list `x` is one element: `(append (list 1) (list 2 3))` is `(1 (2 3))`.
+To join lists, `(collections.flatten (list a b))` ([below](#module-collections-13-functions)).
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
 **Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
-**Conversion:** `int` (to integer), `float` (to float)
+**Conversion:** `int` (to integer), `float` (to float), `bool` (to a bool, as C converts)
 **I/O:** `print`
 **Generator:** `generator`, `next`, `range`, `collect`, `gen-done?`
 **OOP:** `send` (method dispatch), `apply`
@@ -314,7 +317,9 @@ function alike. A DSL function runs as the program's own frames on the same eval
 
 - `and` and `or` short-circuit: `(and (net-auth-has? "txwtf") (load-home))` runs `load-home` only
   with a credential. Until 2026-10 they were plain functions and evaluated every argument.
-- `false` and `#f` read as nil, and `(not true)` is the bool false. Both are falsy.
+- `false` and `#f` are the bool false, and `nil` is no value: `(= #f nil)` is false, and
+  `(is-null #f)` is false. A condition takes both as false (`if`, `when`, `and`, `or`, `not`),
+  and so does `(bool x)`. Until 2026-12 the reader read `#f` and `false` as nil.
 - `str` prints its argument as `print` would, so a string comes back quoted: `(str "abc")` is
   `"\"abc\""`. To join text, pass the strings to `str-concat` as they are:
   `(str-concat "id=" s)`.
@@ -396,7 +401,7 @@ document is read or written a slice per step.
   generator or data object, and a `ValueError` for `nan` or an infinity, or a list or dict that
   contains itself. A value held twice is written twice. The indent is `true` (2 spaces), `nil`
   or 0 (compact), or 1 to 10 spaces.
-- **`false` reads as nil** in source, and nil encodes as `null`. The bool false is `(not true)`.
+- **`false` and `#f` encode as `false`**, and nil as `null`.
 - **Limits.** What `json-parse` builds and what `json-encode` writes are held to the per-call
   allocation limit (`limits.max_alloc_bytes`, a `MemoryError` past it).
 
@@ -420,18 +425,18 @@ printer writes it (`(unparse code "clew")`, `cvc exec --print clew`).
 ```clew printed
 begin
   defun fact (n)
-    if (<= n 1)
+    if n <= 1
       1
-      * n (fact (- n 1))
+      n * (fact (- n 1))
   fact 10
 ```
 
 ```lisp
-;; Map over a list using for-loop
+;; Map over a list using for-loop: append adds each square as one element
 (begin
   (set result (list))
   (for x (list 1 2 3 4 5)
-    (set result (append result (list (* x x)))))
+    (set result (append result (* x x))))
   result)
 ;; => (1 4 9 16 25)
 ```
@@ -440,7 +445,7 @@ begin
 begin
   set result (list)
   for x (list 1 2 3 4 5)
-    set result (append result (list (* x x)))
+    set result (append result (* x x))
   result
 ```
 
@@ -2756,7 +2761,7 @@ A complete receiver that waits for messages and accumulates results:
       (set payload (get-attr m "payload"))
       (if (= payload "stop")
           (set done true)
-          (set results (append results (list payload))))))
+          (set results (append results payload)))))
   results)
 ```
 

@@ -50,6 +50,7 @@ tilde          ::= '~' datum                     /* no atmosphere: `~ x` is the 
 index          ::= '[' part (',' part)* ']'      /* no atmosphere before the `[` */
 group          ::= '{' part '}'
 part           ::= atmosphere* datum (atmosphere* datum)* atmosphere*
+                   /* its items read as a clew line's: one, a call, or infix (see "Infix") */
 
 /* Source characters and atmosphere */
 bom            ::= #xFEFF
@@ -70,8 +71,8 @@ constituent    ::= source_char - (whitespace | other_space | delimiter | reserve
 delimiter      ::= #x22 | #x27 | #x28 | #x29 | #x2C | #x3B | #x5B | #x5D | #x7B | #x7D
                    /* " ' ( ) , ; [ ] { } */
 reserved       ::= #x5C | #x60                                           /* \ ` */
-boolean        ::= '#t' | 'true'
-nil            ::= '#f' | 'false' | 'nil'
+boolean        ::= '#t' | 'true' | '#f' | 'false'
+nil            ::= 'nil'
 number         ::= integer | decimal_float | float_special
 integer        ::= sign? (dec_integer | radix_integer)
 dec_integer    ::= '0' | [1-9] ('_'? [0-9])*
@@ -366,8 +367,8 @@ running process.
 | `tilde` | the two-element list `(~ datum)` |
 | `text_string`, `raw_text` | `std::string` holding UTF-8 text |
 | `byte_string`, `raw_bytes` | `bytes_value` |
-| `boolean` | `true` |
-| `nil` | nil (`std::monostate`). `#f` and `false` read as nil, not as `bool false` |
+| `boolean` | `bool`: `#t` and `true` are true, `#f` and `false` false |
+| `nil` | nil (`std::monostate`): no value. It is not false, though a condition takes it as false |
 | `integer` | `int64_t` |
 | `decimal_float`, `float_special` | `double` |
 | `symbol` | `symbol` |
@@ -382,7 +383,7 @@ starts a [state reference](#state-references). Nor with a `~` that touches what 
 `~x` is [`(~ x)`](#indexing-and-groups), while a lone `~` is a symbol. The whole token is then
 classified, in this order:
 
-1. `#t` and `true` are `boolean`. `#f`, `false` and `nil` are `nil`.
+1. `#t`, `true`, `#f` and `false` are `boolean`. `nil` is `nil`.
 2. A token that matches `number` exactly is a number.
 3. A token that matches `radix_prefixed` but is not a valid `integer` is an error, for example
    `0x1G`, `0b102`, `#xyz` or `0x`. A typo in a hex literal is reported, not read as a symbol.
@@ -537,8 +538,9 @@ parser, so they work in clew too, inside parentheses or not.
   is `(at (quote x) 0)` and `@t.rows[0]` is `(at (ref "t.rows") 0)`. A `~` is looser:
   `~x[0]` is `(~ (at x 0))`, as in C.
 - **Parts.** Inside `[ ]`, `,` separates the parts, and each part, like the inside of `{ }`, is
-  read as a clew line is: one datum is that datum, several are a call. So `row[+ i 1]` is
-  `(at row (+ i 1))`, and `(f)` is needed for a call of no arguments. A part may span lines:
+  read as a clew line is: one datum is that datum, several are a call, and operators among them
+  read infix ([Infix](#infix)). So `row[+ i 1]` and `row[i + 1]` are both `(at row (+ i 1))`,
+  and `(f)` is needed for a call of no arguments. A part may span lines:
   newlines inside `[ ]` and `{ }` are spaces, as inside parentheses. An empty part is an error.
 - **`at`** picks by the container at run time, since the reader can't tell a list from a dict: a
   list's element at an int index, as `nth` reads it, or a dict's entry at a string key, as
@@ -553,7 +555,69 @@ parser, so they work in clew too, inside parentheses or not.
 - **The C operators.** `<<`, `>>`, `&`, `|`, `^` and `~` are names for `shift-left`,
   `shift-right`, `bit-and`, `bit-or`, `bit-xor` and `bit-not`; `==` for `=`; `&&` and `||` for the
   special forms `and` and `or`. In parentheses they are prefix calls, as any call is:
-  `(<< x 4)`, `(&& a b)`.
+  `(<< x 4)`, `(&& a b)`. Outside them, on a clew line or in a part, they are infix.
+
+## Infix
+
+Joe asked for this on 2026-12-20: C's operators infix, with Rust's precedence, and the prefix call
+in parentheses kept "as a fallback and to keep consistency with the sexp dialect". It applies to a
+clew line's items and to the items of a `[ ]` or `{ }` part, so in both dialects inside brackets
+and braces, and never inside parentheses. `infix.h` reads it for the clew reader and the parser.
+
+| Operators, tightest first | Call |
+|---|---|
+| `-x`, `~x` before a value (unary) | `(- x)`, `(~ x)` |
+| `*` `/` `%` | `(* a b)` … |
+| `+` `-` | |
+| `<<` `>>` | |
+| `&` | |
+| `^` | |
+| `\|` | |
+| `<` `<=` `>` `>=` `==` `!=` | comparisons don't chain |
+| `&&` | the special form `and` |
+| `\|\|` | the special form `or` |
+
+Every binary operator is left-associative: `a - b - c` is `(- (- a b) c)`. `&`, `^` and `|` bind
+tighter than the comparisons, as in Rust and Python and unlike C, so `n & 1 == 1` is
+`(== (& n 1) 1)`. An operator call is the same call its prefix form makes, so `a == b` is
+`(== a b)`, which is `=`, and `a && b` is `(&& a b)`, which stops early as `and` does.
+
+**Where it applies.** An operator is a symbol among the items named above, standing alone: an item
+that is the symbol `+`, not one inside a list or the `{+}` that reads as it. In a clew line, or a
+`<-` line's `R` (rule 5), or a part:
+
+| Items | Read as |
+|---|---|
+| no operator after the first | as before: one item, or a call (rule 3) |
+| the second a binary operator: `a + b * c` | one infix expression: `(+ a (* b c))` |
+| an operator further on: `print x + 1`, `if n & 1 == 1` | the first item, then the rest as one expression, its only argument: `(print (+ x 1))` |
+| `=` second: `x = 1` | an error: `<-` assigns, `==` compares |
+
+- So a line that starts with an operator is a prefix call, as before: `+ n 1` is `(+ n 1)`, and
+  `- x * 2` is `(- (* x 2))`.
+- After a head, an infix expression is the only argument. `f a b + c` is an error; group the
+  argument, `f a {b + c}`, or write the call in parentheses.
+- An operator passed as a value needs its call in parentheses, which read as before:
+  `(reduce + 0 xs)`. As a line, `reduce + 0 xs` reads `reduce + 0` and stops at `xs`.
+- `-` before a value is unary: `a * - b` is `(* a (- b))`. Right after a head it is binary, by the
+  second-item rule: `print - x` is `(- print x)`; write `print (- x)` or `print {- x}`. `-1` is a
+  number and `-x` a symbol, so `x -1` is the call `(x -1)`; `x - 1` subtracts.
+- An infix line has no block. To write one over several lines, put it in `{ }`, where newlines are
+  spaces.
+- A chain is nested left to right, never past `max_depth` levels.
+
+**Errors.** Each is a `parse_error`. On a clew line it is at the item named; in a part, where the
+part ends.
+
+| Message | Example |
+|---|---|
+| `` `*` needs a value before it `` | `a + * b` |
+| `` `+` needs a value after it `` | `x <- a +` |
+| `two values with no operator between them: …` | `f a b + c`, `reduce + 0 xs` |
+| `` `~` goes before the value it inverts: a & ~b `` | `a + b ~ c` |
+| `comparisons don't chain: write a < b && b < c` | `a < b < c` |
+| `` `=` doesn't assign or compare here: … `` | `x = 1` |
+| `a line that is an infix expression has no block: …` | `a + b` with lines under it |
 
 ## Clew
 
@@ -596,6 +660,7 @@ top-level line's column starts the next top-level form, and a line right of it i
 | Line | Value |
 |---|---|
 | `\` and nothing else | a list of its block's values, with no head; `()` with no block |
+| operators among the items (rule 7) | first, the items read as [Infix](#infix) says; then the rows below, with one item where the expression stood |
 | second item `<-` or `<<-`: `a <- r…` | `(<- a R)` or `(<<- a R)`. `R` is the rest of the line and its block, read as a line of its own: one item and no block is that item, no item and one block line is that line's value, and anything else is a list of the items and then the block's values |
 | one item, no block | the item |
 | anything else | a list of its items, then one element per line of its block |
@@ -613,6 +678,7 @@ ordinary symbols, so `(x <- y)` is a three-element list.
 | `` `\` (a group) must be alone on its line `` | `\` with other items on its line | the `\` |
 | `<- with no value`, `<<- with no value` | `a <-` with nothing after it and no block | the `<-` |
 | `lines nested deeper than N levels (state_exec setting parser.max_depth)` | blocks nested past `max_depth` | the line's first item |
+| the infix errors ([Infix](#infix)) | an operator with no value on a side, two values with none between, a chained comparison, `=` after the head, a block under an infix line | the item named; for a block, the line's first item |
 
 An item's own errors are the classic ones, at the same positions. `max_depth` bounds how deeply
 lines nest, and separately how deeply each item's lists and quotes nest.
@@ -622,6 +688,8 @@ lines nest, and separately how deeply each item's lists and quotes nest.
 - a `<-` line's `R`, when it is a list, starts at its first item after the `<-`, or at the line
   when `R` is only its block;
 - a `\` group starts at the `\`;
+- a call an infix operator makes starts at its first operand, or a unary one at its operator, on
+  a line or in a part;
 - a parenthesized list starts at its `(`, as in classic text.
 
 **Reading in slices.** Like `parser`, `clew_reader` is stackless: its open lines are a heap stack.
@@ -646,7 +714,7 @@ stays opt-in because of them.
 
 Phase P1b adds the nesting limit and the parser settings to the hand-written parser. Phase S1
 (the clew sugar, Joe, 2026-12-20) adds indexing, groups, `~x`, `{ }` path segments and the
-`0x`/`0o`/`0b` integers to it, ahead of P2. Phase P2 replaces the hand-written lexer with the
+`0x`/`0o`/`0b` integers to it, ahead of P2, and S2 the infix operators in parts. Phase P2 replaces the hand-written lexer with the
 grammar, including the rest of the number syntax. P3 adds
 the Unicode source rules and strict escapes. P4 adds octal escapes, the extra C escapes and raw
 strings. Every row is a case in `state_exec_grammar_test`.
@@ -658,6 +726,7 @@ strings. Every row is a case in `state_exec_grammar_test`.
 | `[a]`, `a,b`, `{}` | odd one-character or glued symbols | error (a `[` with nothing before it, `,` outside `[ ]`, an empty group) | S1 |
 | `a[0]`, `{f x}`, `@a.{i}` | glued symbols | `(at a 0)`, `(f x)`, `(ref "a" i)` | S1 |
 | `a\|b`, `~x` | `a` and `\|b`; the symbol `~x` | the symbol `a\|b`; `(~ x)` | S1 |
+| `{a + b * c}`, `row[i + 1]` | glued symbols | `(+ a (* b c))`, `(at row (+ i 1))` | S2 |
 | `parse("1 2")` | `1`; the rest is ignored | error | P2 |
 | `'` at end of input | `(quote nil)` | error | P2 |
 | 100001 nested lists | parsed (no limit) | error at the default `max_depth` | P1b |
@@ -700,13 +769,14 @@ The printer (`printer.h`) writes code as text that the reader reads back as the 
 s-expressions or as clew. `print_source(form, opts)` writes one form, `print_script(forms, opts)`
 a script with each form starting a line, and `to_clew(form, width)` one form as clew. A program
 calls it as `(unparse code [dialect [width]])`. `convert_source(text, from, opts)` converts a
-whole text and keeps its comments, and `cvc exec --print sexp|clew -f FILE` runs it on a script
+whole text and keeps its comments and each literal's spelling (`0xFF` stays `0xFF`, not the `255`
+the table below writes), and `cvc exec --print sexp|clew -f FILE` runs it on a script
 ([CLEW.md](CLEW.md#converting-a-file) says where each comment goes).
 
 | Value | Written |
 |---|---|
 | nil | `nil` |
-| true, false | `#t`, `#f`. The reader reads `#f` as nil. |
+| true, false | `#t`, `#f` |
 | an int | its digits |
 | a float | its shortest round-trip text, with `.0` added when that is only digits: `2.0`, `-0.0`, `1e+21`, `inf`, `nan` |
 | a string | in quotes, with `\"`, `\\`, `\n`, `\t`, `\r`, `\0`, and `\xNN` for any other byte below 0x20 and for 0x7F. Other bytes are written as they are. |
@@ -718,6 +788,7 @@ whole text and keeps its comments, and `cvc exec --print sexp|clew -f FILE` runs
 | `(ref seg ...)`, any other | an @path with `{ }` segments: `@t.row.{i}`, `@{p}`; a string segment is written as text when it is a token with no `.` at either end and doesn't follow another |
 | `(at x i ...)`, two or more after `at` | `x[i, ...]` |
 | `(~ x)` | `~x` |
+| `(op a b)`, `op` a binary operator, in clew | `a op b` where rule 7 reads it back: a whole line, a `<-` value, a head's only argument, an index or a path's segment; `{a op b}` among several arguments or where precedence needs it; prefix inside parentheses and in s-expressions |
 
 - Where a prefix would split them, these keep their parentheses: `(quote (at x 0))` is
   `'(at x 0)`, not `'x[0]`, and `(ref (~ x))` is `@(~ x)`. An `x` written `~y` inside `x[...]`

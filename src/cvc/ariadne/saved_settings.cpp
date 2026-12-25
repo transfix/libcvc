@@ -157,6 +157,8 @@ std::string write_saved_settings(const SavedSettings &s) {
     write_map(out, a.budget, "      ");
     out += ",\n      \"values\": ";
     write_map(out, a.values, "      ");
+    out += ",\n      \"leaves\": ";
+    write_map(out, a.leaves, "      ");
     out += "\n    }";
   }
   out += first ? "]\n}\n" : "\n  ]\n}\n";
@@ -194,6 +196,7 @@ bool parse_saved_settings(const std::string &text, SavedSettings &out, std::stri
       rec.answers = read_map(a.get("answers"), dropped);
       rec.budget = read_map(a.get("budget"), dropped);
       rec.values = read_map(a.get("values"), dropped);
+      rec.leaves = read_map(a.get("leaves"), dropped);
       if (!rec.empty())
         out.apps.push_back(std::move(rec));
     }

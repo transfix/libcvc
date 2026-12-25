@@ -76,7 +76,7 @@ functions: |
       (if (= (get-attr x "pid") (get-attr e "pid"))
         (begin (append out e) (set found #t))
         (append out x)))
-    (if found #f (append out e))
+    (if found nil (append out e))
     (room-fake-put k out))
   (defun room-fake-remove (k pid)
     (room-fake-put k (collections.filter (room-fake-list k)
@@ -84,7 +84,7 @@ functions: |
   ; The first N of XS.
   (defun room-fake-take (xs n)
     (set out (list))
-    (for x xs (if (< (length out) n) (append out x) #f))
+    (for x xs (if (< (length out) n) (append out x) nil))
     out)
 
   ; A message is kept as chat-messages gives it, one JSON value at <slot>.<seq>.
@@ -107,7 +107,7 @@ functions: |
     (room-fake-moved)
     peer)
   (defun room-fake-join (entry)
-    (if (is-null (room-fake-field entry "bridged" nil)) (set-attr entry "bridged" "0") #f)
+    (if (is-null (room-fake-field entry "bridged" nil)) (set-attr entry "bridged" "0") nil)
     (room-fake-upsert "people" entry)
     (get-attr entry "pid"))
   (defun room-fake-leave (pid) (room-fake-remove "people" pid) pid)
@@ -152,10 +152,10 @@ functions: |
   (defun room-roster (&rest a)
     (set kind (room-fake-arg a 1 "participants"))
     (set out (if (= kind "bridged") (list) (room-fake-list "people")))
-    (if (= kind "participants") #f
+    (if (= kind "participants") nil
       (begin
         (set bridged (room-fake-list "bridged"))
-        (if (> (length a) 2) (set bridged (room-fake-take bridged (int (nth a 2)))) #f)
+        (if (> (length a) 2) (set bridged (room-fake-take bridged (int (nth a 2)))) nil)
         (for p bridged (append out p))))
     (stub-read-at "stubs.room-roster" "room-roster" a out))
   (defun room-bridged-count (&rest a)

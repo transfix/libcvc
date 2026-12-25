@@ -23,8 +23,10 @@
 // write (which fans out to observers / replicated peers), not one per frame.
 
 #include <algorithm>            // min (text_view's default)
+#include <array>
 #include <cstdint>
 #include <cstdio>               // snprintf (plot_lines' text sparkline)
+#include <cvc/ariadne/canvas.h> // CanvasSpec: a canvas's geometry (Kind::Canvas)
 #include <cvc/ariadne/files.h>  // pick_files: FilePickRequest / FilePickDone (§10.8)
 #include <cvc/ariadne/main_window.h> // draw_main_window (ARIADNE_SHELL.md 4.14)
 #include <cvc/ariadne/media_save.h>
@@ -33,6 +35,7 @@
 #include <cvc/tf/overlays.h>    // tf_editor: the histogram / contour spectrum / tree layers
 #include <functional>           // CustomEdit::context_pick (§5.30)
 #include <string>
+#include <unordered_map>
 #include <utility> // move (set_custom_scope)
 #include <vector>
 
@@ -469,6 +472,57 @@ struct ItemGroupOptions {
   bool highlight = false;
 };
 
+// What the core hands a backend to draw a canvas (Kind::Canvas, docs/roadmap/ARIADNE_CANVAS.md
+// sections 3.5 and 3.6): the geometry, built once per change in canvas units, and how they map into
+// the box. Curves, arcs, rounded corners and dashes are flattened; strokes wider than a hairline
+// are outlined into fills; fills are triangulated under their rule; gradients are split at their
+// stops; texts are laid out. A backend lays out the box (w x h px, or the room `fill` gives it),
+// maps the primitives into it with map_for (canvas_prims_in_box does it whole), draws them in order
+// over `background`, and reports the pointer over the box in a CanvasEvent. Hit testing, the
+// mapping to canvas units and every handler stay in the core (canvas_emit.cpp), the same on every
+// backend.
+struct CanvasSpec {
+  float w = 320.0f, h = 240.0f; // the box, px
+  double fill = 0.0;            // above 0: the share (to 1) of the room below the box fills
+  CanvasView view;              // the canvas units the box shows
+  CanvasFit fit = CanvasFit::Contain;
+  bool y_up = false;
+  const CanvasGeometry *geo = nullptr;            // the shapes and what each became
+  const std::vector<CanvasPrim> *prims = nullptr; // in drawing order, canvas units
+  // A picture primitive's image (its `src`) -> the name it is published under (Backend::set_image,
+  // the media cache's), "" while it loads or when it failed.
+  std::unordered_map<std::string, std::string> pictures;
+  bool has_background = false;
+  Backdrop background;        // spec §10.2's, behind the shapes (fills the box)
+  std::uint64_t revision = 0; // moves when, and only when, the geometry changed
+  bool interactive = false;   // a handler, pick: or pointer: wants the pointer
+  CanvasTerminal terminal = CanvasTerminal::Picture; // what a terminal draws
+  int selected = -1; // the shape pick: names (an index into geo->shapes), -1 none
+  // What reading and building it cost (counts, not times; for a backend's or a test's counters):
+  // the shapes read from state since the canvas was first drawn, and the last build's work.
+  std::size_t shapes_read = 0;
+  CanvasBuildStats build;
+  // Canvas units to the box's px, for a box of box_w x box_h px.
+  CanvasAffine map_for(float box_w, float box_h) const {
+    return canvas_view_map(box_w, box_h, view, fit, y_up);
+  }
+};
+// The pointer over a canvas this frame (section 3.7), as a backend reports it. The core maps it to
+// canvas units, hit tests the geometry and runs the handlers; a backend never names a shape, except
+// the text form's lines (`shape`).
+struct CanvasEvent {
+  float box_w = 0.0f, box_h = 0.0f; // the box it drew, px (0: the spec's w x h)
+  bool hovered = false;             // the pointer is over the box
+  float x = 0.0f, y = 0.0f;         // the pointer, px from the box's top left
+  float dx = 0.0f, dy = 0.0f;       // the drag this gesture, px
+  bool clicked = false;             // a click on the box this frame
+  bool drag_started = false;        // a press on the box began this frame
+  bool dragging = false;            // the press goes on, the pointer moved
+  bool drag_ended = false;          // the press ended this frame
+  int button = 0;                   // from 1; 0 for none
+  int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
+};
+
 // A rich text run's style (§5.20 `runs:`), bits of TextRun::style. A backend draws what it can of
 // them: ImGui draws bold over itself, slants italic and sets code on a tinted box; a terminal sets
 // its cells' bold / italic attributes and code's background.
@@ -544,6 +598,7 @@ struct Capabilities {
   bool button_selected = false; // button_with draws a chosen button pressed in: button.selected
   bool context_menu = false;    // begin_context_menu opens right-click menus: ui.context_menu
   bool menu_icon = false;       // menu_item_with draws MenuItemLook's icon or letter: menu.icon
+  bool raise_behind = false;    // raise_next_window raises a window without the focus (4.12)
 };
 
 // §5.30 what a right-click menu (`context_menu:`) is over: an item (a group, a viewport), a
@@ -763,6 +818,11 @@ public:
   // one-shot raise request at tree.<id>.raise (e.g. "click a user -> bring their camera window
   // forward"). Default no-op — a backend with no window z-order ignores it.
   virtual void focus_next_window() {}
+  // Raise the NEXT window to the front WITHOUT the focus: the keys stay with the window that has
+  // them. The core calls it in place of focus_next_window to bring an application forward behind a
+  // sheet or prompt that is showing (ARIADNE_SHELL.md 4.12), then raises that sheet again. Default
+  // no-op: a backend with no raise of its own short of the focus leaves the window where it is.
+  virtual void raise_next_window() {}
 
   virtual void push_id(const char *id) = 0;
   virtual void pop_id() = 0;
@@ -955,6 +1015,19 @@ public:
   // each cell's text (else its value) with `*` after a marked one, `.` for a cell with no value,
   // then the legend's stops, so every backend has one. Defined in heatmap_emit.cpp.
   virtual HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec);
+  // A canvas (Kind::Canvas); see CanvasSpec. Returns the pointer over its box this frame. By
+  // default the text form (ARIADNE_CANVAS.md 3.6): the label, `canvas WxH, N shapes`, then a line
+  // for each shape with a tip or a text, at most 32; where the canvas takes the pointer each line
+  // is a button that picks its shape, so every backend has one. Defined in canvas_emit.cpp.
+  virtual CanvasEvent canvas(const char *label, const CanvasSpec &spec);
+  // How long a canvas's text is and how tall a line of it, px, at size_px as this backend draws it,
+  // so a text's box (its anchor and its hit test) matches what it draws. By default 0.6 em a
+  // character by 1.2 em a line (canvas_measure_default).
+  virtual std::array<float, 2> measure_text(const std::string &text, float size_px) const;
+  // A canvas's text size when a text gives none, px, and its text colour: the default fill of a
+  // closed shape and stroke of an open one with neither (ARIADNE_CANVAS.md 3.2).
+  virtual float canvas_text_size() const { return 13.0f; }
+  virtual void text_rgb(float rgb[3]) const { rgb[0] = rgb[1] = rgb[2] = 1.0f; }
   // A table's header cell (Kind::Table), in the cell grid_next_cell just opened: its column's
   // `label`, with the sort's arrow on the column the table is sorted by (`dir` 1 ascending, -1
   // descending, 0 not this column; table_header_text), and whether a click on it sorts

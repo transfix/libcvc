@@ -71,6 +71,21 @@ struct source_trivia {
   std::uint32_t before = 0;
 };
 
+/// A literal the reader read (parse_options::literals): a number, string, byte string, `#t`,
+/// `true`, `#f`, `false` or `nil`, with its text as written (`0xFF`, `1.50`, `"\x41"`). A path
+/// segment that the reader makes from an `@` path's text (`@a.b` is (ref "a.b")) is recorded too,
+/// with `made` set and no text, and so is the nil a quote at the end of the text quotes. The order
+/// is the text's, which is also the order in which a walk of the forms read, each list's elements
+/// in turn and depth first, meets every value that is neither a list nor a symbol: convert_source
+/// and clew_to_sexp (printer.h) pair them up that way to write each literal back as it was written.
+struct source_literal {
+  std::string text; ///< as written; empty when `made`
+  value_t value;    ///< what it reads as
+  std::uint32_t line = 0;
+  std::uint32_t column = 0;
+  bool made = false; ///< made by the reader, not read from a token of its own
+};
+
 /// Parse error with location information.
 class parse_error : public std::runtime_error {
 public:
@@ -129,6 +144,11 @@ struct parse_options {
   /// set too. The caller owns the vector. Null (the default) records nothing. Not a state-tree
   /// setting.
   std::vector<source_trivia> *trivia = nullptr;
+
+  /// When set, the reader appends each literal it reads (source_literal), in the order of the
+  /// text, and takes the coverage path as `trivia` does. The caller owns the vector. Null (the
+  /// default) records nothing. Not a state-tree setting.
+  std::vector<source_literal> *literals = nullptr;
 
   /// How the text is written. text_dialect::clew reads it with clew_reader: parse(), parse_all()
   /// and script_reader alike. Clew is opt-in per text, so this is not a state-tree setting: a host
@@ -202,8 +222,6 @@ private:
     // the part being read (from part_begin). A brace: its items. A path: its segments.
     std::vector<value_t> elements;
     std::uint32_t part_begin = 0;
-    // Coverage only: where the part being read starts (its first item).
-    std::uint32_t part_line = 0, part_column = 0, part_offset = 0;
   };
 
   std::string_view _input;
@@ -224,6 +242,9 @@ private:
   // Coverage only: where the datum read last starts (its `(`, prefix or first character), for
   // the (at ...) that a `[` after it makes and a part it starts.
   list_span _datum_at;
+  // Coverage only: where each item of the parts being read starts and ends, innermost last, for
+  // the calls a part's items make.
+  std::vector<list_span> _part_at;
   // Trivia only (parse_options::trivia): what was skipped inside a list that is still open (its
   // index in the trivia and the depth of that list's frame), placed when the list closes; how
   // many top-level data read() has returned; and whether a clew_reader owns this parser, which
@@ -246,6 +267,10 @@ private:
   void note_trivia(source_trivia t);
   // A list is about to close: what was skipped in it belongs to it.
   void place_trivia(const std::vector<value_t> *list);
+  // parse_options::literals: the datum just read, from `at` (_datum_at) to here, when it is
+  // neither a list nor a symbol; and a value the reader made itself (source_literal::made).
+  void note_literal(const list_span &at, const value_t &datum);
+  void note_made(const value_t &v);
   [[noreturn]] void error(const std::string &msg);
   // read() picks one of two loops by parse_options::coverage (or ::trivia), once a call: without
   // them the loop has no coverage code in it at all, so a parse costs what it did before coverage
@@ -262,7 +287,8 @@ private:
   // The `}` of a path's segment closed: another segment after a `.` (false: its `{` opened), or
   // the path is (ref seg ...) in `datum` (true).
   template <bool Coverage> bool continue_path(value_t &datum);
-  // End the part being read in the [ ] or { } on top: one item is that item, several a call.
+  // End the part being read in the [ ] or { } on top: one item is that item; several are a call,
+  // or, with operators among them, what they read as infix (rule 7).
   template <bool Coverage> void end_part(const char *what);
   // `[` right after `base`: open an index frame on it.
   template <bool Coverage> void open_index(value_t base);
@@ -294,7 +320,9 @@ public:
   /// parser::read() does.
   /// @throws parse_error on syntax errors: the classic ones, a tab in indentation, a dedent to a
   /// column that no open block uses, a `)` outside parentheses, `\` with other items on its line,
-  /// `<-` with no value, and lines nested past parse_options::max_depth.
+  /// `<-` with no value, an infix expression that doesn't read (an operator with no value on a
+  /// side, two values with none between, a chained comparison, `=` after a line's head, a block
+  /// under a line that is one), and lines nested past parse_options::max_depth.
   parser::read_status read(value_t &out, std::size_t &budget);
 
   /// With parse_options::coverage set: where each list read so far starts, the parenthesized ones
@@ -338,6 +366,9 @@ private:
 
   std::optional<value_t> start_line();
   std::optional<value_t> close_line();
+  // Rule 7: the line's operators read infix, its items (or a `<-` line's R) rewritten to the
+  // calls they make.
+  void infix_line(line &l);
   value_t line_value(line &l);
   // Place what the parser skipped between items: by the lines open around it.
   void place_skipped_trivia();

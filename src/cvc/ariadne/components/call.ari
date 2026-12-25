@@ -243,7 +243,7 @@ functions: |
   ;    field as text ("" absent; str-concat, since str quotes a string) ──
   (defun call-val (k) (if (state-exists k) (state-get k) ""))
   (defun call-get (id leaf) (call-val (str-concat id "." leaf)))
-  (defun call-put (k v) (if (= (state-get k) v) #f (state-set k v)))
+  (defun call-put (k v) (if (= (state-get k) v) nil (state-set k v)))
   (defun call-set (id leaf v) (call-put (str-concat id "." leaf) v))
   (defun call-link (id leaf) (call-val (str-concat "relays." (call-get id "h") "." leaf)))
   (defun call-opt (opts k) (try (str-concat (get-attr opts k)) (catch (e) "")))
@@ -252,18 +252,18 @@ functions: |
   (defun call-incoming-step (id)
     (set open (= (call-get id "open") "1"))
     (if (and (not open) (!= (call-get id "shown") "1") (!= (call-get id "ringing") "1"))
-        #f ; closed and quiet: nothing to do (it runs every tick)
+        nil ; closed and quiet: nothing to do (it runs every tick)
         (call-incoming-show id open)))
   (defun call-incoming-show (id open)
     ; opened for a new call: the last one's choice goes
-    (if (and open (!= (call-get id "shown") "1")) (call-set id "choice" "") #f)
+    (if (and open (!= (call-get id "shown") "1")) (call-set id "choice" "") nil)
     (call-set id "shown" (if open "1" "0"))
     (if open
         (call-set id "line"
           (if (= (call-get id "group") "")
               (str-concat (call-get id "from") " is calling")
               (str-concat (call-get id "from") " is calling, in " (call-get id "group"))))
-        #f)
+        nil)
     (if (and open (!= (call-get id "ring") "0") (has? "audio-tone"))
         (begin
           (set r (audio-tone "call-ring" (dict "hz" (list 440 480) "amp" 0.15 "on_ms" 1000
@@ -272,13 +272,13 @@ functions: |
           (call-set id "ringing" "1"))
         (if (= (call-get id "ringing") "1")
             (begin
-              (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") #f)
+              (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") nil)
               (call-set id "ringing" "0"))
-            #f)))
+            nil)))
   (defun call-incoming-choose (id choice)
     (state-set (str-concat id ".choice") choice)
     (state-set (str-concat id ".open") "0")
-    (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") #f)
+    (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") nil)
     (call-set id "ringing" "0"))
 
   ; ── joining, leaving ──
@@ -288,12 +288,12 @@ functions: |
     (call-set id "reason" reason)
     (call-set id "status" (str-concat "ended: " reason)))
   (defun call-stop-media (id)
-    (if (and (has? "stream-close") (!= (call-get id "mic") "")) (stream-close (call-get id "mic")) #f)
-    (if (and (has? "stream-close") (!= (call-get id "cam") "")) (stream-close (call-get id "cam")) #f)
+    (if (and (has? "stream-close") (!= (call-get id "mic") "")) (stream-close (call-get id "mic")) nil)
+    (if (and (has? "stream-close") (!= (call-get id "cam") "")) (stream-close (call-get id "cam")) nil)
     (call-set id "mic" "")
     (call-set id "cam" ""))
   (defun call-join (id url token opts)
-    (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") #f)
+    (if (has? "audio-tone-stop") (audio-tone-stop "call-ring") nil)
     (set media (if (= (call-opt opts "media") "video") "video" "audio"))
     (call-set id "h" "")
     (call-set id "state" "connecting")
@@ -325,12 +325,12 @@ functions: |
                                             "call_issuer" (call-opt opts "issuer")))
                    (catch (e) (begin (call-end id (str-concat "not opened: " (str-concat (get-attr e "message"))))
                                      ""))))
-          (if (= (str-concat h) "") #f (call-set id "h" (str-concat h))))))
+          (if (= (str-concat h) "") nil (call-set id "h" (str-concat h))))))
   (defun call-leave (id)
-    (if (= (call-get id "state") "ended") #f
+    (if (= (call-get id "state") "ended") nil
       (begin
         (call-stop-media id)
-        (if (= (call-get id "h") "") #f (relay-close (call-get id "h")))
+        (if (= (call-get id "h") "") nil (relay-close (call-get id "h")))
         (call-set id "state" "ended")
         (call-set id "reason" "left")
         (call-set id "status" "ended: left"))))
@@ -349,7 +349,7 @@ functions: |
           (call-set id "mic" (str-concat (get-attr mic "token")))
           (if (= (call-get id "mic_on") "0")
               (stream-set-muted (get-attr mic "token") #t (dict "link" (call-get id "h")))
-              #f))
+              nil))
         (begin
           (stream-close (get-attr mic "token"))
           (call-set id "media_error" (str-concat "the mic: " (call-opt r "error"))))))
@@ -371,7 +371,7 @@ functions: |
     (set on (if (= (call-get id "mic_on") "0") "1" "0"))
     (call-set id "mic_on" on)
     (call-set id "mine" "1")
-    (if (= (call-get id "mic") "") #f
+    (if (= (call-get id "mic") "") nil
         (stream-set-muted (call-get id "mic") (= on "0") (dict "link" (call-get id "h")))))
   (defun call-camera (id)
     (set on (if (= (call-get id "cam_on") "1") "0" "1"))
@@ -379,9 +379,9 @@ functions: |
     (call-set id "mine" "1")
     (if (= (call-get id "state") "live")
         (if (= (call-get id "cam") "")
-            (if (and (= on "1") (= (call-get id "sends") "1")) (call-open-cam id) #f)
+            (if (and (= on "1") (= (call-get id "sends") "1")) (call-open-cam id) nil)
             (stream-set-muted (call-get id "cam") (= on "0") (dict "link" (call-get id "h"))))
-        #f))
+        nil))
   (defun call-code-toggle (id)
     (if (= (call-get id "code_open") "1")
         (call-set id "code_open" "0")
@@ -398,13 +398,13 @@ functions: |
     (call-set id "code_line"
       (if (= code "") "no safety code yet: no other member is verified"
           (str-concat code "   (" (call-get id "code_n") " devices)")))
-    (if (= (call-get id "code_open") "1") (call-set id "code_seen" code) #f)
+    (if (= (call-get id "code_open") "1") (call-set id "code_seen" code) nil)
     (call-set id "code_changed"
       (if (and (!= (call-get id "code_seen") "") (!= code (call-get id "code_seen"))) "1" "0")))
   ; One tile at AT: written only when what it shows changed (SIG, compared at AT.sig), so a tick
   ; that changes nothing writes nothing.
   (defun call-tile (at sig pid name note cam talk)
-    (if (= (state-get (str-concat at "sig")) sig) #f
+    (if (= (state-get (str-concat at "sig")) sig) nil
       (begin
         (state-set (str-concat at "sig") sig)
         (state-set (str-concat at "pid") pid)
@@ -474,7 +474,7 @@ functions: |
               (set talk (if (= (if (state-exists tk) (state-get tk) mine) "1") "1" "0"))
               (call-tile (str-concat tiles "0.") (str-concat self "|You|" note "|" cam "|" talk)
                          self "You" note cam talk))
-            #f)
+            nil)
         #t))
     (call-set id "n" (str n))
     (call-set id "layout" (if (= n 0) "" (if (<= n 2) (str n) (if (<= n 4) "4" (if (<= n 6) "6" "8")))))
@@ -489,7 +489,7 @@ functions: |
     (set k (str-concat id "."))
     (set h (state-get (str-concat k "h")))
     (set st (state-get (str-concat k "state")))
-    (if (or (is-null h) (= h "") (= st "ended")) #f
+    (if (or (is-null h) (= h "") (= st "ended")) nil
       (begin
         (set base (str-concat "relays." h "."))
         (set ls (state-get (str-concat base "state")))
@@ -506,22 +506,22 @@ functions: |
                     (state-set (str-concat k "state") "live")
                     (set st "live")
                     (state-set (str-concat k "e2ee") "-")) ; the status is written below
-                  #f)
+                  nil)
               (if (and (= st "live") (= (state-get (str-concat k "sends")) "1")
                        (= (state-get (str-concat k "captured")) "0"))
                   (begin
                     (state-set (str-concat k "captured") "1")
                     (call-open-mic id)
-                    (if (= (state-get (str-concat k "cam_on")) "1") (call-open-cam id) #f))
-                  #f)
+                    (if (= (state-get (str-concat k "cam_on")) "1") (call-open-cam id) nil))
+                  nil)
               (set e (if (state-exists (str-concat base "call.e2ee"))
                          (state-get (str-concat base "call.e2ee")) ""))
-              (if (= e (state-get (str-concat k "e2ee"))) #f
+              (if (= e (state-get (str-concat k "e2ee"))) nil
                 (begin
                   (state-set (str-concat k "e2ee") e)
-                  (if (= st "live") (state-set (str-concat k "status") (call-status e)) #f)))
+                  (if (= st "live") (state-set (str-concat k "status") (call-status e)) nil)))
               ; the safety code: when it changes, and every fourth tick (the turn the tiles keep)
               (if (or (= (% (int (call-get id "turn")) 4) 0)
                       (!= (state-get (str-concat base "call.safety")) (state-get (str-concat k "code"))))
-                  (call-code-step id) #f)
+                  (call-code-step id) nil)
               (call-tiles-step id))))))

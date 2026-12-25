@@ -233,7 +233,9 @@ struct LoadResult {
   // The `saved:` block (docs/roadmap/ARIADNE_SHELL.md 4.13, saved_settings.h): the state keys,
   // relative to the document, whose leaves are kept across runs, with its applications' records.
   // `has_saved_block` records presence (an empty list keeps the applications' records alone).
-  // Only the outermost document's counts; AppRuntime keeps them where its host's store says.
+  // Only the outermost document's counts here (a mounts: entry's are its wrapper's
+  // Widget::saved, kept with its record, transfix/libcvc#2030); AppRuntime keeps them where its
+  // host's store says.
   std::vector<std::string> saved;
   bool has_saved_block = false;
   // Custom top-level blocks (register_ari_block), keyed by block name — whatever the

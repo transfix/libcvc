@@ -1,3 +1,5 @@
+#include "infix.h"
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -233,6 +235,26 @@ void parser::place_trivia(const std::vector<value_t> *list) {
   }
 }
 
+void parser::note_literal(const list_span &at, const value_t &datum) {
+  if (std::holds_alternative<list_ptr>(datum.v) || std::holds_alternative<symbol>(datum.v))
+    return;
+  source_literal lit;
+  lit.text = std::string(_input.substr(at.offset, _pos - at.offset));
+  lit.value = datum;
+  lit.line = at.line;
+  lit.column = at.column;
+  _opts.literals->push_back(std::move(lit));
+}
+
+void parser::note_made(const value_t &v) {
+  source_literal lit;
+  lit.value = v;
+  lit.line = static_cast<std::uint32_t>(_line);
+  lit.column = static_cast<std::uint32_t>(_col);
+  lit.made = true;
+  _opts.literals->push_back(std::move(lit));
+}
+
 void parser::error(const std::string &msg) { throw parse_error(msg, _line, _col); }
 
 value_t parser::parse_expr() {
@@ -321,6 +343,9 @@ template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
                         _col + (end - 1 - _pos));
     open_frame<Coverage>(frame::path); // at the `@`
     _frames.back().elements.push_back(value_t(std::string(_input.substr(start, end - 1 - start))));
+    if constexpr (Coverage)
+      if (_opts.literals)
+        note_made(_frames.back().elements.back());
     _col += end - _pos;
     _pos = end;
     open_segment<Coverage>();
@@ -331,6 +356,8 @@ template <bool Coverage> bool parser::read_state_ref(value_t &datum) {
   datum =
       make_list({value_t(symbol{"ref"}), value_t(std::string(_input.substr(start, end - start)))});
   if constexpr (Coverage) {
+    if (_opts.literals)
+      note_made(std::get<list_ptr>(datum.v)->at(1));
     _spans.push_back({std::get<list_ptr>(datum.v).get(), line, column, offset,
                       static_cast<std::uint32_t>(_pos)});
     _datum_at = _spans.back();
@@ -368,6 +395,9 @@ template <bool Coverage> bool parser::continue_path(value_t &datum) {
                         _col + (end - 1 - _pos));
     const std::size_t text_end = another ? end - 1 : end;
     _frames.back().elements.push_back(value_t(std::string(_input.substr(start, text_end - start))));
+    if constexpr (Coverage)
+      if (_opts.literals)
+        note_made(_frames.back().elements.back());
     _col += end - _pos;
     _pos = end;
     if (another) {
@@ -389,23 +419,46 @@ template <bool Coverage> bool parser::continue_path(value_t &datum) {
   return true;
 }
 
-// The items of the part being read are one value: one item is that item; several are a call, a
-// list of them (the clew line's rule, docs/CLEW.md); none is an error.
+// The items of the part being read are one value, read as a clew line's are (docs/CLEW.md): one
+// item is that item; several are a call, a list of them, unless operators stand among them (rule
+// 7, infix.h); none is an error. An infix error is reported where the part ends.
 template <bool Coverage> void parser::end_part(const char *what) {
   frame &f = _frames.back();
-  const std::size_t n = f.elements.size() - f.part_begin;
+  const std::size_t begin = f.part_begin;
+  const std::size_t n = f.elements.size() - begin;
   if (n == 0)
     error(std::string(what) + " needs a value here");
   if (n > 1) {
-    std::vector<value_t> items(std::make_move_iterator(f.elements.begin() + f.part_begin),
-                               std::make_move_iterator(f.elements.end()));
-    f.elements.resize(f.part_begin);
-    value_t call = make_list(std::move(items));
-    if constexpr (Coverage)
-      _spans.push_back({std::get<list_ptr>(call.v).get(), f.part_line, f.part_column, f.part_offset,
-                        static_cast<std::uint32_t>(_pos)});
-    f.elements.push_back(std::move(call));
+    const auto fail = [&](const std::string &msg, std::size_t) { error(msg); };
+    // Coverage: a list made of items [first, last] spans from the first's start to the last's end.
+    const auto spanned = [&](const value_t &list, std::size_t first, std::size_t last) {
+      if constexpr (Coverage) {
+        const std::size_t base = _part_at.size() - n; // the part's first item
+        list_span s = _part_at[base + (first - begin)];
+        s.list = std::get<list_ptr>(list.v).get();
+        s.end = _part_at[base + (last - begin)].end;
+        _spans.push_back(s);
+      }
+    };
+    const std::size_t end = f.elements.size();
+    const infix::shape shape = infix::shape_of(f.elements, begin, end, fail);
+    if (shape != infix::shape::none) {
+      const std::size_t from = shape == infix::shape::whole ? begin : begin + 1;
+      value_t v = infix::read(f.elements, from, end, _opts.max_depth, spanned, fail);
+      f.elements.resize(from);
+      f.elements.push_back(std::move(v));
+    }
+    if (shape != infix::shape::whole) {
+      std::vector<value_t> items(std::make_move_iterator(f.elements.begin() + begin),
+                                 std::make_move_iterator(f.elements.end()));
+      f.elements.resize(begin);
+      value_t call = make_list(std::move(items));
+      spanned(call, begin, end - 1);
+      f.elements.push_back(std::move(call));
+    }
   }
+  if constexpr (Coverage)
+    _part_at.resize(_part_at.size() - n);
   f.part_begin = static_cast<std::uint32_t>(f.elements.size());
 }
 
@@ -429,8 +482,8 @@ static bool starts_datum(char c) {
 // Coverage is decided once a call, not at each list or quote, so a parse without it runs the loop
 // the parser ran before coverage existed, with no coverage code in it.
 parser::read_status parser::read(value_t &out, std::size_t &budget) {
-  return _opts.coverage || _opts.trivia ? read_loop<true>(out, budget)
-                                        : read_loop<false>(out, budget);
+  return _opts.coverage || _opts.trivia || _opts.literals ? read_loop<true>(out, budget)
+                                                          : read_loop<false>(out, budget);
 }
 
 template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std::size_t &budget) {
@@ -456,6 +509,9 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
       // A quote at end of input quotes nil (the pre-grammar behavior). A state reference's or a
       // `~`'s frame is never innermost here: each opens only before a datum's first character.
       datum = nil_value();
+      if constexpr (Coverage)
+        if (_opts.literals)
+          note_made(datum);
     } else {
       --budget;
       if constexpr (Coverage)
@@ -558,17 +614,22 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
       } else if (c == ')' && (top == frame::index || top == frame::brace)) {
         error(top == frame::index ? "`)` inside [ ]: close the [ first"
                                   : "`)` inside { }: close the { first");
-      } else if (c == '"') {
-        datum = parse_string();
-      } else if (c == 'b' && _pos + 1 < _input.size() && _input[_pos + 1] == '"') {
-        // SE-3: a `b` immediately followed by `"` (no space) is a bytes literal b"...". A lone
-        // `b`, or `b` followed by anything else, stays an ordinary symbol.
-        advance(); // consume the 'b' prefix
-        datum = parse_bytes_string();
       } else {
-        // Everything else is an atom, including a `)` with no open list around it (it reads as
-        // a symbol until the grammar's P2 makes it an error).
-        datum = parse_atom();
+        if (c == '"') {
+          datum = parse_string();
+        } else if (c == 'b' && _pos + 1 < _input.size() && _input[_pos + 1] == '"') {
+          // SE-3: a `b` immediately followed by `"` (no space) is a bytes literal b"...". A lone
+          // `b`, or `b` followed by anything else, stays an ordinary symbol.
+          advance(); // consume the 'b' prefix
+          datum = parse_bytes_string();
+        } else {
+          // Everything else is an atom, including a `)` with no open list around it (it reads
+          // as a symbol until the grammar's P2 makes it an error).
+          datum = parse_atom();
+        }
+        if constexpr (Coverage) // a token: _datum_at is where it starts
+          if (_opts.literals)
+            note_literal(_datum_at, datum);
       }
     }
 
@@ -605,10 +666,10 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
     }
     frame &f = _frames.back();
     if constexpr (Coverage)
-      if ((f.kind == frame::index || f.kind == frame::brace) && f.elements.size() == f.part_begin) {
-        f.part_line = _datum_at.line;
-        f.part_column = _datum_at.column;
-        f.part_offset = _datum_at.offset;
+      if (f.kind == frame::index || f.kind == frame::brace) {
+        list_span item = _datum_at;
+        item.end = static_cast<std::uint32_t>(_pos);
+        _part_at.push_back(item);
       }
     f.elements.push_back(std::move(datum));
   }
@@ -966,10 +1027,12 @@ value_t parser::parse_number_or_symbol(char first) {
   _pos = end;
   const std::string_view token = _input.substr(start, end - start);
 
-  // Check for boolean literals
+  // The booleans, and nil: neither `#f` nor `false` is nil.
   if (token == "#t" || token == "true")
     return value_t(true);
-  if (token == "#f" || token == "false" || token == "nil")
+  if (token == "#f" || token == "false")
+    return value_t(false);
+  if (token == "nil")
     return nil_value();
 
   // A number (an integer, else a float), or a symbol.

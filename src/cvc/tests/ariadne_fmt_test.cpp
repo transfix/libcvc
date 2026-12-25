@@ -140,7 +140,7 @@ init: |
   state-set "b" (list 1 2 3)
 
 on_tick: |-
-  when (> (state-get "a") 0) (state-set "a" (+ (state-get "a") 1)) ; count
+  when {(state-get "a") > 0} (state-set "a" (+ (state-get "a") 1)) ; count
 
 root:
   - label: { text: hello, on: (state-set "a" 0) }
@@ -225,6 +225,15 @@ TEST(AriFmt, TheDslLine) {
   EXPECT_NE(bad.error.find("dsl: is sexp or clew, not 'lisp'"), std::string::npos) << bad.error;
 }
 
+// Each literal is written as it was: 0xFF, 1000000.0 and #f don't become 255, 1e+06 and nil.
+TEST(AriFmt, KeepsEachLiteralAsWritten) {
+  SKIP_WITHOUT_YAML();
+  EXPECT_EQ(formatted("init: |\n  (f 0xFF 1000000.0 #f)\n", fmt_to::clew),
+            "dsl: clew\ninit: |\n  f 0xFF 1000000.0 #f\n");
+  EXPECT_EQ(formatted("dsl: clew\ninit: |\n  f 0xFF 1000000.0 #f\n", fmt_to::sexp),
+            "init: |\n  (f 0xFF 1000000.0 #f)\n");
+}
+
 // A one-line text stays one line, quoted as it was, or single-quoted when YAML would read it
 // plain as something else; one that no longer fits a line becomes a literal block.
 TEST(AriFmt, OneLineTexts) {
@@ -232,9 +241,11 @@ TEST(AriFmt, OneLineTexts) {
   EXPECT_EQ(formatted("init: '(print \"a\")'\n", fmt_to::clew), "dsl: clew\ninit: 'print \"a\"'\n");
   EXPECT_EQ(formatted("init: \"(print \\\"a\\\")\"\n", fmt_to::clew),
             "dsl: clew\ninit: \"print \\\"a\\\"\"\n");
-  // A plain text YAML would read as something else is single-quoted: "- 5 3" is a list's item.
-  EXPECT_EQ(formatted("init: (- 5 3)\n", fmt_to::clew), "dsl: clew\ninit: '- 5 3'\n");
-  EXPECT_EQ(formatted("dsl: clew\ninit: '- 5 3'\n", fmt_to::sexp), "init: '(- 5 3)'\n");
+  // A plain text YAML would read as something else is single-quoted: "- x" is a list's item.
+  // Infix needs no quotes: "5 - 3" is plain.
+  EXPECT_EQ(formatted("init: (- x)\n", fmt_to::clew), "dsl: clew\ninit: '- x'\n");
+  EXPECT_EQ(formatted("dsl: clew\ninit: '- x'\n", fmt_to::sexp), "init: '(- x)'\n");
+  EXPECT_EQ(formatted("init: (- 5 3)\n", fmt_to::clew), "dsl: clew\ninit: 5 - 3\n");
   const std::string long_one =
       "tests:\n"
       "  it: (begin (state-set \"a\" 1) (state-set \"b\" 2) (assert (= (state-get \"a\") 1)))  "

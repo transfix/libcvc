@@ -1,11 +1,16 @@
 // The printer (printer.h): code written as DSL text that reads back as the same values, as
 // s-expressions or as clew. Every list is laid out the same way in both spellings: on one line
 // when it fits, else its head and header arguments on the line and the rest below. Clew drops the
-// parentheses of a list written as a line (docs/CLEW.md's rules 2-5) and writes `(<- t v)` infix.
+// parentheses of a list written as a line (docs/CLEW.md's rules 2-5), writes `(<- t v)` infix,
+// and writes a call of a binary operator on two values infix where rule 7 reads it back: a whole
+// line, a `<-` value, a head's only argument, an index or a path's segment, and as `{a + b}` among
+// several arguments. Inside parentheses every call stays prefix.
 //
 // An atom, and a list that must keep its parentheses, is written by flat_writer, which is
 // iterative: depth alone can't overflow the stack. The layout recurses once per block level, up
 // to kMaxBlockDepth, and writes anything deeper on one line.
+
+#include "infix.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -128,6 +133,19 @@ bool item_sugar(const list_t &l) {
   return quote_sugar(l) || ref_sugar(l) || index_sugar(l) || tilde_sugar(l) || path_sugar(l);
 }
 
+// Whether a value, as an item of a clew line, would change how the line reads: an operator (rule
+// 7), `=` (an error after a head) or `<-` and `<<-` (rule 5).
+bool steers_a_line(const value_t &v) {
+  return infix::is_operator(v) || is_symbol(v, "=") || is_assign_symbol(v);
+}
+
+// `(op a b)`, a binary operator's call on two values, which clew writes `a op b` (rule 7). An
+// operand that would steer the line keeps the call prefix.
+bool infix_call(const list_t &l) {
+  return l.size() == 3 && infix::binary_level(l[0]) != infix::not_binary && !steers_a_line(l[1]) &&
+         !steers_a_line(l[2]);
+}
+
 void write_hex_byte(std::string &out, unsigned char b) {
   static const char kHex[] = "0123456789abcdef";
   out += "\\x";
@@ -216,9 +234,89 @@ struct no_sugar {
 };
 
 // Writes a value on one line, iteratively.
+// A literal's text as it was written (source_literal), by the element of the forms it was read
+// into: convert_source and clew_to_sexp write each one back so.
+using spelling_index = std::unordered_map<const value_t *, std::string_view>;
+
+// The values of `forms` that are neither lists nor symbols, in the order the reader records its
+// literals (source_literal): depth first, each list's elements in turn.
+std::vector<const value_t *> literal_atoms(const std::vector<value_t> &forms) {
+  std::vector<const value_t *> atoms;
+  std::vector<std::pair<const list_t *, std::size_t>> stack;
+  const auto take = [&](const value_t &v) -> const list_t * {
+    if (const list_t *l = as_list(v))
+      return l;
+    if (!std::holds_alternative<list_ptr>(v.v) && !std::holds_alternative<symbol>(v.v))
+      atoms.push_back(&v);
+    return nullptr;
+  };
+  for (const value_t &f : forms) {
+    if (const list_t *l = take(f))
+      stack.push_back({l, 0});
+    while (!stack.empty()) {
+      const list_t *l = stack.back().first;
+      const std::size_t k = stack.back().second++;
+      if (k == l->size()) {
+        stack.pop_back();
+        continue;
+      }
+      if (const list_t *c = take((*l)[k]))
+        stack.push_back({c, 0});
+    }
+  }
+  return atoms;
+}
+
+bool same_literal(const value_t &a, const value_t &b) {
+  if (a.v.index() != b.v.index())
+    return false;
+  if (const auto *x = std::get_if<bool>(&a.v))
+    return *x == std::get<bool>(b.v);
+  if (const auto *x = std::get_if<int64_t>(&a.v))
+    return *x == std::get<int64_t>(b.v);
+  if (const auto *x = std::get_if<double>(&a.v)) // bit for bit: -0.0 is not 0.0
+    return std::memcmp(x, &std::get<double>(b.v), sizeof(double)) == 0;
+  if (const auto *x = std::get_if<std::string>(&a.v))
+    return *x == std::get<std::string>(b.v);
+  if (const auto *x = std::get_if<bytes_value>(&a.v))
+    return x->data == std::get<bytes_value>(b.v).data;
+  return std::holds_alternative<std::monostate>(a.v);
+}
+
+// Whether the literals `lits` that the reader recorded pair up, one for one and in order, with
+// `atoms`, the forms' literal_atoms.
+bool literals_pair_up(const std::vector<const value_t *> &atoms,
+                      const std::vector<source_literal> &lits) {
+  if (atoms.size() != lits.size())
+    return false;
+  for (std::size_t k = 0; k < atoms.size(); ++k)
+    if (!same_literal(*atoms[k], lits[k].value))
+      return false;
+  return true;
+}
+
+// The spellings to write `forms` with, which a text recorded as `lits` read as; none when they
+// don't pair up.
+spelling_index spellings_of(const std::vector<value_t> &forms,
+                            const std::vector<source_literal> &lits, bool *paired = nullptr) {
+  spelling_index spell;
+  const std::vector<const value_t *> atoms = literal_atoms(forms);
+  const bool ok = literals_pair_up(atoms, lits);
+  if (paired)
+    *paired = ok;
+  if (ok)
+    for (std::size_t k = 0; k < atoms.size(); ++k)
+      if (!lits[k].made)
+        spell.emplace(atoms[k], lits[k].text);
+  return spell;
+}
+
 class flat_writer {
 public:
   explicit flat_writer(const print_options &opts) : _opts(opts) {}
+
+  // Write each literal that `spell` has as it was written in the text it was read from.
+  void spell_with(const spelling_index *spell) { _spell = spell; }
 
   // Append `v` to `out`. Returns false, having stopped, once `out` passes `limit` bytes.
   bool write(std::string &out, const value_t &v, std::size_t limit) {
@@ -229,12 +327,25 @@ public:
   }
 
   // Append the items of `l`, a list that isn't empty, with a space between them and no
-  // parentheses: a clew line. Returns false as write() does.
+  // parentheses: a clew line. In clew, a binary operator's call is written infix instead (rule
+  // 7). Returns false as write() does.
   bool write_items(std::string &out, const list_t &l, std::size_t limit) {
     _stack.clear();
     _open.clear();
-    _stack.push_back({&l, 0, mode::bare});
-    _open.insert(&l);
+    if (clew() && infix_call(l))
+      infix(out, &l, false);
+    else
+      open(&l, 0, mode::bare);
+    return run(out, limit);
+  }
+
+  // Append `v`, an argument of a clew line whose head and other inline arguments are written
+  // apart: a binary operator's call infix, bare when it is the head's only argument on the line
+  // (`alone`), else in { }. Returns false as write() does.
+  bool write_arg(std::string &out, const value_t &v, bool alone, std::size_t limit) {
+    _stack.clear();
+    _open.clear();
+    argument(out, v, alone);
     return run(out, limit);
   }
 
@@ -245,6 +356,7 @@ private:
     prefix, // 'x, @x or ~x: one datum after the prefix
     index,  // x[i, j]
     path,   // @a.{i}.b
+    infix,  // a op b (clew), in { } when grouped
   };
   struct frame {
     const list_t *list;
@@ -252,7 +364,10 @@ private:
     mode kind;
     bool after_text = false; // a path: the last segment was written as text
     bool brace_open = false; // a path: a segment's `{` is written, its `}` not yet
+    bool grouped = false;    // infix: written in { }
   };
+
+  bool clew() const { return _opts.dialect == text_dialect::clew; }
 
   bool run(std::string &out, std::size_t limit) {
     const std::size_t cap =
@@ -283,7 +398,30 @@ private:
           out += '[';
         else if (i > 2)
           out += ", ";
-        visit(out, (*f.list)[i], i == 1 ? no_sugar{false, true} : no_sugar{}); // may push
+        if (i == 1)
+          visit(out, (*f.list)[i], no_sugar{false, true}); // may push
+        else
+          part(out, (*f.list)[i]); // may push
+        continue;
+      }
+      if (f.kind == mode::infix) { // a op b
+        const list_t *l = f.list;
+        const auto lvl = infix::binary_level((*l)[0]);
+        if (f.next == 1) {
+          f.next = 2;
+          operand(out, (*l)[1], lvl, true); // may push, invalidating f
+        } else if (f.next == 2) {
+          f.next = 3;
+          out += ' ';
+          out += *symbol_name((*l)[0]);
+          out += ' ';
+          operand(out, (*l)[2], lvl, false); // may push, invalidating f
+        } else {
+          const bool grouped = f.grouped;
+          close();
+          if (grouped)
+            out += '}';
+        }
         continue;
       }
       if (f.kind == mode::path) { // @a.{i}.b
@@ -307,7 +445,7 @@ private:
           f.after_text = false;
           f.brace_open = true;
           out += '{';
-          visit(out, seg); // may push, invalidating f
+          part(out, seg); // may push, invalidating f
         }
         continue;
       }
@@ -319,8 +457,11 @@ private:
       }
       if (f.next > 0)
         out += ' ';
-      const value_t &item = (*f.list)[f.next++];
-      visit(out, item); // may push, invalidating f
+      const std::size_t k = f.next++;
+      if (f.kind == mode::bare && k >= 1)
+        argument(out, (*f.list)[k], f.list->size() == 2); // may push, invalidating f
+      else
+        visit(out, (*f.list)[k]); // may push, invalidating f
     }
     if (out.size() <= cap && _stack.empty())
       return true;
@@ -338,6 +479,51 @@ private:
   void close() {
     _open.erase(_stack.back().list);
     _stack.pop_back();
+  }
+
+  // Whether `v` is a list that clew writes infix where it stands: a binary operator's call, not
+  // one already being written (that one is written as the ellipsis).
+  const list_t *infix_list(const value_t &v) const {
+    const list_t *l = as_list(v);
+    return clew() && l && !_open.count(l) && infix_call(*l) ? l : nullptr;
+  }
+
+  // `(op a b)` as `a op b`, in { } when `grouped`.
+  void infix(std::string &out, const list_t *l, bool grouped) {
+    if (grouped)
+      out += '{';
+    open(l, 1, mode::infix);
+    _stack.back().grouped = grouped;
+  }
+
+  // An argument of a clew line: infix, bare when it is the head's only argument, else in { }.
+  void argument(std::string &out, const value_t &v, bool alone) {
+    if (const list_t *l = infix_list(v))
+      infix(out, l, !alone);
+    else
+      visit(out, v);
+  }
+
+  // An index's part or a path's segment: read as a clew line is, so an infix call is bare there.
+  void part(std::string &out, const value_t &v) {
+    if (const list_t *l = infix_list(v))
+      infix(out, l, false);
+    else
+      visit(out, v);
+  }
+
+  // An operand of an infix call at level `parent`: an infix call itself, in { } when it binds
+  // looser than `parent` (on the right, no tighter, since every operator is left-associative; a
+  // comparison in a comparison either way, since they don't chain), else as an item.
+  void operand(std::string &out, const value_t &v, infix::level parent, bool left) {
+    if (const list_t *l = infix_list(v)) {
+      const infix::level lvl = infix::binary_level((*l)[0]);
+      const bool group = (left ? lvl < parent : lvl <= parent) ||
+                         (lvl == infix::compare && parent == infix::compare);
+      infix(out, l, group);
+      return;
+    }
+    visit(out, v);
   }
 
   void visit(std::string &out, const value_t &v, no_sugar ns = {}) {
@@ -366,7 +552,7 @@ private:
         if (const auto *path = std::get_if<std::string>(&(*l)[1].v)) {
           if (path_token(*path))
             out += *path;
-          else
+          else if (!spelled(out, (*l)[1]))
             write_string(out, *path);
         } else {
           open(l, 1, mode::prefix);
@@ -384,7 +570,20 @@ private:
     atom(out, v);
   }
 
+  // `v` as it was written, when it is a literal with a spelling. Whether it was.
+  bool spelled(std::string &out, const value_t &v) const {
+    if (!_spell)
+      return false;
+    const auto it = _spell->find(&v);
+    if (it == _spell->end())
+      return false;
+    out += it->second;
+    return true;
+  }
+
   void atom(std::string &out, const value_t &v) {
+    if (spelled(out, v))
+      return;
     if (std::holds_alternative<std::monostate>(v.v)) {
       out += "nil";
     } else if (const bool *b = std::get_if<bool>(&v.v)) {
@@ -413,6 +612,7 @@ private:
   }
 
   const print_options &_opts;
+  const spelling_index *_spell = nullptr;
   std::vector<frame> _stack;
   std::unordered_set<const list_t *> _open;
 };
@@ -482,8 +682,11 @@ struct trivia_index {
 
 class layout {
 public:
-  explicit layout(const print_options &opts, const trivia_index *trivia = nullptr)
-      : _opts(opts), _flat(opts), _trivia(trivia) {}
+  explicit layout(const print_options &opts, const trivia_index *trivia = nullptr,
+                  const spelling_index *spell = nullptr)
+      : _opts(opts), _flat(opts), _trivia(trivia) {
+    _flat.spell_with(spell);
+  }
 
   // `forms` as a script, with the top level's trivia between them.
   void script(const std::vector<value_t> &forms) {
@@ -523,6 +726,13 @@ private:
     if (_flat.write(s, v, room) && s.size() <= room)
       return s;
     return std::nullopt;
+  }
+
+  // An argument written with its head apart (flat_writer::write_arg).
+  std::string arg_text(const value_t &v, bool alone) {
+    std::string s;
+    _flat.write_arg(s, v, alone, kNoLimit);
+    return s;
   }
 
   // The items of `l` on one line, if they take at most `room` bytes (kNoLimit: any).
@@ -685,7 +895,7 @@ private:
       _out += flat_text(l[0]);
     for (std::size_t i = 1; i <= n; ++i) {
       _out += ' ';
-      _out += flat_text(l[i]);
+      _out += arg_text(l[i], n == 1);
     }
     after(tv, n + 1);
     for (std::size_t i = n + 1; i < l.size(); ++i) {
@@ -717,12 +927,16 @@ private:
   // Whether `l` can be written as a clew line, without its parentheses, and read back as itself.
   // `()` and `(x)` can't: a line of one item is that item. Nor can 'x, @x, ~x, x[i] and @a.{i},
   // which are written as they are, nor a list whose second item is <- or <<- (it would read as an
-  // assignment) unless it is the assignment, which is written infix.
+  // assignment) unless it is the assignment, which is written infix. Nor can one with an operator
+  // after its head, which would read infix (rule 7), or `=` (an error there): `(reduce + 0 xs)`.
   static bool line_able(const list_t &l) {
     if (l.size() < 2 || item_sugar(l))
       return false;
     if (is_assign_symbol(l[1]))
       return infix(l);
+    for (std::size_t k = 1; k < l.size(); ++k)
+      if (steers_a_line(l[k]))
+        return false;
     return true;
   }
 
@@ -830,7 +1044,7 @@ private:
     _out += flat_text(l[0]);
     for (std::size_t i = 1; i <= n; ++i) {
       _out += ' ';
-      _out += flat_text(l[i]);
+      _out += arg_text(l[i], n == 1);
     }
     for (std::size_t i = n + 1; i < l.size(); ++i) {
       break_line(line_column + 2);
@@ -875,13 +1089,27 @@ std::string to_clew(const value_t &form, std::size_t width) {
 std::string clew_to_sexp(const std::string &clew, std::vector<text_remap> *remap) {
   parse_options read;
   read.dialect = text_dialect::clew;
+  std::vector<source_literal> literals;
+  read.literals = &literals;
+  // Each literal as it was written in the clew text (none, when they don't pair up with the forms:
+  // the text then still runs, as the printer writes it).
+  const auto written_as = [&](const std::vector<value_t> &forms) {
+    const spelling_index spell = spellings_of(forms, literals);
+    const print_options opts;
+    layout out(opts, nullptr, &spell);
+    for (const value_t &f : forms) {
+      out.form(f);
+      out.newline();
+    }
+    return out.take();
+  };
   if (!remap)
-    return print_script(parse_all(clew, read), print_options{});
+    return written_as(parse_all(clew, read));
   // Both texts read as the same forms (the printer's round trip), so their lists, as a coverage
   // registry lists them in the order the classifier walks the forms, pair up one for one.
   coverage_registry written;
   read.coverage = &written;
-  std::string text = print_script(parse_all(clew, read), print_options{});
+  std::string text = written_as(parse_all(clew, read));
   coverage_registry ran;
   parse_options again;
   again.coverage = &ran;
@@ -934,10 +1162,17 @@ std::vector<const source_trivia *> comments_of(const std::vector<source_trivia> 
 
 std::string convert_source(const std::string &text, text_dialect from, const print_options &to) {
   std::vector<source_trivia> trivia;
+  std::vector<source_literal> literals;
   parse_options in;
   in.dialect = from;
   in.trivia = &trivia;
+  in.literals = &literals;
   const std::vector<value_t> forms = parse_all(text, in);
+  // Each literal is written as it was: 0xFF stays 0xFF, and 1.50 stays 1.50.
+  bool paired = false;
+  const spelling_index spell = spellings_of(forms, literals, &paired);
+  if (!paired)
+    throw std::runtime_error("convert_source: the text's literals don't pair up with its forms");
 
   // Each list's place: the list it is in (null: the top level) and its index there.
   struct place_t {
@@ -986,15 +1221,17 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
     }
   }
 
-  layout out(to, &index);
+  layout out(to, &index, &spell);
   out.script(forms);
   std::string result = out.take();
 
   // The check: the text reads back, in its dialect, as the same forms with the same comments.
   std::vector<source_trivia> back;
+  std::vector<source_literal> literals_back;
   parse_options re;
   re.dialect = to.dialect;
   re.trivia = &back;
+  re.literals = &literals_back;
   std::vector<value_t> forms_back;
   try {
     forms_back = parse_all(result, re);
@@ -1007,6 +1244,15 @@ std::string convert_source(const std::string &text, text_dialect from, const pri
   canon.strict = to.strict;
   if (print_script(forms_back, canon) != print_script(forms, canon))
     throw std::runtime_error("convert_source: the result reads back as other forms");
+  // The same forms, so the same literals in the same order: each written as it was, unless it is
+  // a path's text on one side (@a.b, the reader's own (ref "a.b")).
+  if (!literals_pair_up(literal_atoms(forms_back), literals_back))
+    throw std::runtime_error("convert_source: the result's literals don't pair up with its forms");
+  for (std::size_t k = 0; k < literals.size(); ++k)
+    if (!literals[k].made && !literals_back[k].made && literals_back[k].text != literals[k].text)
+      throw std::runtime_error("convert_source: the literal " + literals[k].text + " at line " +
+                               std::to_string(literals[k].line) + " could not be kept: it was " +
+                               "written " + literals_back[k].text);
   const auto want = comments_of(trivia);
   const auto got = comments_of(back);
   for (std::size_t i = 0; i < want.size(); ++i)

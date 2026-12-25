@@ -25,6 +25,7 @@
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
+#include <cvc/ariadne/web_loading.h>    // report_loading: a page's loading screen
 #include <cvc/ariadne/world_rules.h>    // the world: block's vehicles
 #include <cvc/ariadne/world_vehicles.h> // resolve_vehicle_looks
 #include <cvc/core/app.h>
@@ -71,6 +72,7 @@ struct AppRuntime::Kept {
   std::string written;            // the text last read or written
   std::chrono::steady_clock::time_point at{}; // when it was last looked at
   std::string error;                          // the last write error posted (each once)
+  std::set<std::string> too_large; // #2030 the applications whose own leaves passed kSavedAppMax
 };
 
 // ARIADNE_SHELL.md 4.12 (SH13) a link being fetched on a thread of its own, and what came back.
@@ -122,6 +124,25 @@ void AppRuntime::step_world(std::uint64_t n) {
 void AppRuntime::pause_world(bool paused) {
   if (!pausedKey_.empty())
     write<long long>(app_, pausedKey_, paused ? 1 : 0);
+}
+
+bool AppRuntime::restart_world_at(double hz) {
+  if (!cvc::sim_rate_valid(hz))
+    return false;
+  const double quantum = cvc::sim_quantum(hz);
+  cvc::world_clock &clock = app_.world_clock();
+  clock.configure(cvc::sim_clock_config(clock.current_config().scale, quantum));
+  std::vector<std::string> warns;
+  bool rebuilt = false;
+  if (world_) {
+    world_->restart(&warns, quantum);
+    rebuilt = true;
+  }
+  for (std::string &w : warns)
+    pendingWarnings_.push_back(std::move(w));
+  if (!restartsKey_.empty())
+    write<long long>(app_, restartsKey_, read_or<long long>(app_, restartsKey_, 0) + 1);
+  return rebuilt;
 }
 
 bool AppRuntime::restart_world() {
@@ -1763,6 +1784,10 @@ const std::map<std::string, InputScript> &AppRuntime::test_inputs() const { retu
 std::vector<std::string> AppRuntime::load(const std::string &requested) {
   // init_failed() is this load's, not the last one's.
   initFailed_ = false;
+  // A browser page's loading screen says what the load is doing (report_loading), here and as the
+  // scene is built.
+  const loading_scope loading(app_);
+  report_loading(app_, "Reading " + std::filesystem::path(requested).filename().string() + "...");
   register_cvc_uri_handler(app_, componentPaths_); // BEFORE load (cvc:// import resolver)
   // A document named by its cvc:// URI (`arigl run cvc://components/shell.ari`, the browser
   // page's ?src=cvc://...): the file the component search list finds, loaded as itself.
@@ -1851,6 +1876,8 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   seed_state(app_, prefix_, lr.state_seeds);
   // ARIADNE_SHELL.md 4.13 what it kept from an earlier run, over its seeds, before init: reads it.
   restore_settings(lr, path, new_document);
+  // ... and whether its applications' own saved: keys will be kept too (#2030: saved.mounted).
+  rt_.set_saved_mounted(kept_ && kept_->store && kept_->active);
 
   std::vector<std::string> initErrors;
   // §init: seeds win over widget defaults. It runs with the document's functions (§6.6) and the
@@ -1944,6 +1971,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     if (scene_) {
       std::vector<std::string> warns;
       if (scene_->verify(lr, &warns)) { // a missing required node custom: no half-built scene
+        report_loading(app_, "Building the scene...");
         scene_->realize(lr.scene, prefix_, &warns);
         if (!lr.scenes.empty())
           scene_->realize_scenes(lr.scenes, prefix_, &warns);
@@ -2218,6 +2246,7 @@ void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
     rt_.set_app_opening([this](const Runtime::KeptApp &k) { restore_app(k); });
   else
     rt_.set_app_opening(nullptr);
+  rt_.set_saved_mounted(kept_->store && kept_->active);
 }
 
 std::string AppRuntime::save_settings() { return keep_settings(true); }
@@ -2314,6 +2343,17 @@ void AppRuntime::restore_app(const Runtime::KeptApp &a) {
     if (a.seeded || kept_leaf(app_, at).empty())
       write<std::string>(app_, at, value);
   }
+  // transfix/libcvc#2030 its own saved: keys' leaves, over its state: seeds and before its init:,
+  // as an outermost document's go back: only once its document is loaded and its keys are known,
+  // and only under them, whatever the record says.
+  if (!a.seeded || a.saved.empty())
+    return;
+  std::vector<std::string> roots;
+  for (const std::string &key : a.saved)
+    roots.push_back(key.substr(a.scope.size() + 1));
+  for (const auto &[key, value] : rec->leaves)
+    if (under_root(key, roots))
+      write<std::string>(app_, a.scope + sep + key, value);
 }
 
 std::string AppRuntime::keep_settings(bool now) {
@@ -2348,6 +2388,21 @@ std::string AppRuntime::keep_settings(bool now) {
     rec->values.clear();
     for (const std::string &key : a.pages)
       kept_leaves(app_, key, key.substr(a.scope.size() + 1), rec->values);
+    // #2030 every leaf under its own saved: keys, relative to its scope, while they fit in
+    // kSavedAppMax; past it the last that fit stay, and it is said once.
+    std::map<std::string, std::string> leaves;
+    for (const std::string &key : a.saved)
+      kept_leaves(app_, key, key.substr(a.scope.size() + 1), leaves);
+    std::size_t size = 0;
+    for (const auto &[key, value] : leaves)
+      size += key.size() + value.size();
+    if (size <= kSavedAppMax) {
+      rec->leaves = std::move(leaves);
+      k.too_large.erase(a.uri);
+    } else if (k.too_large.insert(a.uri).second) {
+      post_warning("ari: what " + a.uri + " keeps (its saved: keys) grew past " +
+                   std::to_string(kSavedAppMax / 1024) + " KB: what it kept last stays");
+    }
   }
   next.apps.erase(std::remove_if(next.apps.begin(), next.apps.end(),
                                  [](const SavedApp &x) { return x.empty(); }),
