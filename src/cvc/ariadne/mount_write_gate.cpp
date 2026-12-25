@@ -15,10 +15,14 @@
 #include <cctype>
 #include <cvc/ariadne/mount_write_gate.h>
 #include <cvc/ariadne/sandbox.h> // kSandboxStateNodeBytes, kSandboxStateNodes
+#include <cvc/ariadne/scene_world.h>    // kPhysicsInputs, kSceneWorldInputs
+#include <cvc/ariadne/world_spawns.h>   // kSpawnInputs
+#include <cvc/ariadne/world_vehicles.h> // kVehicleInputs, kEntityInputs
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_message.h>
 #include <iterator>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -267,10 +271,29 @@ std::string MountWriteGate::refusal(const cvc::state_mutation &m) const {
       return "a key the shell owns (" + top + ")";
     }
     if (world_running()) {
-      if (top == "physics" || top == "vehicles" || top == "entities" || top == "spawns")
-        return "a key its world owns (" + top + ")";
-      if (top == "scene" && (rest.size() == 1 ? subtree : rest[1] == "world"))
-        return "a key its world owns (scene.world)";
+      // SH17d-8b a subsystem's keys are its world's while it runs, but for its inputs
+      // (world_inputs.h): a value on one of them is the document's, as in process.
+      const std::span<const std::string> segments(rest);
+      const auto world_owns = [&](std::span<const std::string_view> inputs, std::size_t below,
+                                  const std::string &owner) -> std::string {
+        if (m.op == cvc::state_mutation_op::set_value && rest.size() > below &&
+            world_input_listed(inputs, segments.subspan(below)))
+          return std::string();
+        return "a key its world owns (" + owner + ")";
+      };
+      std::string why;
+      if (top == "physics")
+        why = world_owns(kPhysicsInputs, 1, top);
+      else if (top == "vehicles")
+        why = world_owns(kVehicleInputs, 1, top);
+      else if (top == "entities")
+        why = world_owns(kEntityInputs, 1, top);
+      else if (top == "spawns")
+        why = world_owns(kSpawnInputs, 1, top);
+      else if (top == "scene" && (rest.size() == 1 ? subtree : rest[1] == "world"))
+        why = world_owns(kSceneWorldInputs, 2, "scene.world");
+      if (!why.empty())
+        return why;
     }
   }
   std::lock_guard<std::mutex> l(_mu);
