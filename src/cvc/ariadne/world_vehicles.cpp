@@ -63,6 +63,19 @@ namespace ph = cvc::physics;
 
 namespace {
 
+// SH17d-8b an input of the vehicles' or the entities' (world_inputs.h), named at compile time: a
+// pattern its list lacks does not compile.
+consteval world_input_name vehicle_input(std::string_view pattern) {
+  return world_input_name(kVehicleInputs, pattern);
+}
+consteval world_input_name entity_input(std::string_view pattern) {
+  return world_input_name(kEntityInputs, pattern);
+}
+// An entity input's leaf below `prefix` ("{id}." or "{id}.pose.").
+consteval std::string_view entity_leaf(const world_input_name &in, std::string_view prefix) {
+  return in.pattern().substr(prefix.size());
+}
+
 constexpr double kDefaultScale = 0.05; // nav's units per metre unless set (set_nav_scale)
 constexpr double kReach = 3.0;   // m from its goal that counts as there
 constexpr double kSpacing = 8.0; // m kept between spawns drawn from the grid
@@ -257,9 +270,14 @@ double clamp_to(const vehicle_archetype &a, const char *setting, double v) {
 }
 
 // An intent's keys under `base` (`<base>.intent.*`, `<base>.force.*`), in this order.
-constexpr const char *kIntentLeaves[] = {"intent.mode",   "intent.steer", "intent.accel",
-                                         "intent.weight", "force.x",      "force.y",
-                                         "force.steer"};
+constexpr std::string_view kIntentLeaves[] = {
+    entity_leaf(entity_input("{id}.intent.mode"), "{id}."),
+    entity_leaf(entity_input("{id}.intent.steer"), "{id}."),
+    entity_leaf(entity_input("{id}.intent.accel"), "{id}."),
+    entity_leaf(entity_input("{id}.intent.weight"), "{id}."),
+    entity_leaf(entity_input("{id}.force.x"), "{id}."),
+    entity_leaf(entity_input("{id}.force.y"), "{id}."),
+    entity_leaf(entity_input("{id}.force.steer"), "{id}.")};
 constexpr std::size_t kIntentKeys = sizeof(kIntentLeaves) / sizeof(kIntentLeaves[0]);
 // What the keys read as when none is set: nothing to apply.
 std::string no_intent_keys() { return std::string(kIntentKeys, '|'); }
@@ -451,8 +469,18 @@ bool parse_numbers(const std::string &s, std::vector<double> &out) {
 }
 
 // A pose's keys under `<base>.pose`, in this order.
-constexpr const char *kPoseLeaves[] = {"x",     "y",     "z", "heading", "pitch", "roll",
-                                       "speed", "steer", "t", "ref",     "matrix"};
+constexpr std::string_view kPoseLeaves[] = {
+    entity_leaf(entity_input("{id}.pose.x"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.y"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.z"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.heading"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.pitch"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.roll"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.speed"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.steer"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.t"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.ref"), "{id}.pose."),
+    entity_leaf(entity_input("{id}.pose.matrix"), "{id}.pose.")};
 constexpr std::size_t kPoseKeys = sizeof(kPoseLeaves) / sizeof(kPoseLeaves[0]);
 
 // The pose the keys say: `matrix` (16 numbers, row-major) when it is one, else x and y (both
@@ -1705,7 +1733,7 @@ struct WorldVehicles::impl {
         std::string sig;
         for (std::size_t j = 0; j < kIntentKeys; ++j) {
           if (base)
-            if (cvc::state *leaf = base->findDescendant(kIntentLeaves[j]))
+            if (cvc::state *leaf = base->findDescendant(std::string(kIntentLeaves[j])))
               v[j] = leaf->value();
           sig += v[j] + "|";
         }
@@ -2191,7 +2219,8 @@ struct WorldVehicles::impl {
                    std::uint64_t now) {
     if (table.empty())
       return;
-    cvc::state *n = find_key(table + cvc::state::SEPARATOR + "poses");
+    cvc::state *n =
+        find_key(table + cvc::state::SEPARATOR + std::string(entity_input("poses").pattern()));
     packed_read &at = packed_at[slot];
     const std::uint64_t epoch = r.structureEpoch(), rev = n ? n->revision() : 0;
     if (at.valid && at.node == n && at.epoch == epoch && at.rev == rev)
@@ -2260,7 +2289,7 @@ struct WorldVehicles::impl {
         std::string sig;
         if (base)
           for (std::size_t j = 0; j < kPoseKeys; ++j) {
-            if (cvc::state *leaf = base->findDescendant(kPoseLeaves[j]))
+            if (cvc::state *leaf = base->findDescendant(std::string(kPoseLeaves[j])))
               v[j] = leaf->value();
             sig += v[j] + "|";
           }
@@ -2858,16 +2887,18 @@ struct WorldVehicles::impl {
   void poll_groups() {
     for (std::size_t gi = 0; gi < groups.size(); ++gi) {
       fleet_group &g = groups[gi];
-      const std::string at = "fleets." + g.start.fleet + ".";
-      if (const std::string r = get(at + "restart.request"); r != g.seen_restart) {
+      const std::string f = g.start.fleet; // a copy: a restart may lay the group out again
+      if (const std::string r = get(vehicle_input("fleets.{f}.restart.request"), {f});
+          r != g.seen_restart) {
         g.seen_restart = r;
         restart_group(gi, false);
       }
-      if (const std::string r = get(at + "reseed.request"); r != g.seen_reseed) {
+      if (const std::string r = get(vehicle_input("fleets.{f}.reseed.request"), {f});
+          r != g.seen_reseed) {
         g.seen_reseed = r;
         restart_group(gi, true);
       }
-      if (const std::string p = get(at + "policy"); p != g.seen_policy) {
+      if (const std::string p = get(vehicle_input("fleets.{f}.policy"), {f}); p != g.seen_policy) {
         g.seen_policy = p;
         if (p != g.policy) {
           g.policy = p;
@@ -2876,7 +2907,8 @@ struct WorldVehicles::impl {
         }
       }
       poll_policy(gi);
-      if (const std::string c = get(at + "collide"); c != g.seen_collide) {
+      if (const std::string c = get(vehicle_input("fleets.{f}.collide"), {f});
+          c != g.seen_collide) {
         g.seen_collide = c;
         const bool want = c == "1" || c == "true";
         if ((c == "1" || c == "0" || c == "true" || c == "false") && want != g.collide) {
@@ -2885,7 +2917,8 @@ struct WorldVehicles::impl {
         }
       }
       // Righting on or off (1 or 0, as a checkbox writes; true or false), and after how long.
-      if (const std::string c = get(at + "righting"); c != g.seen_righting) {
+      if (const std::string c = get(vehicle_input("fleets.{f}.righting"), {f});
+          c != g.seen_righting) {
         g.seen_righting = c;
         const bool on = c == "1" || c == "true" || c == "on";
         if ((on || c == "0" || c == "false" || c == "off") && on != g.righting) {
@@ -2893,7 +2926,8 @@ struct WorldVehicles::impl {
           apply_righting(gi);
         }
       }
-      if (const std::string c = get(at + "righting_after"); c != g.seen_righting_after) {
+      if (const std::string c = get(vehicle_input("fleets.{f}.righting_after"), {f});
+          c != g.seen_righting_after) {
         g.seen_righting_after = c; // seconds, > 0
         double after = 0.0;
         try {
@@ -2908,7 +2942,8 @@ struct WorldVehicles::impl {
           apply_righting(gi);
         }
       }
-      const std::string s = get(at + "sense"), b = get(at + "belief");
+      const std::string s = get(vehicle_input("fleets.{f}.sense"), {f}),
+                        b = get(vehicle_input("fleets.{f}.belief"), {f});
       if (s != g.seen_sense || b != g.seen_belief) {
         g.seen_sense = s;
         g.seen_belief = b;
@@ -2923,7 +2958,7 @@ struct WorldVehicles::impl {
         }
       }
       // Its plants: its vehicles leave their navigators and start at rest on the new ones.
-      if (const std::string p = get(at + "plant"); p != g.seen_plant) {
+      if (const std::string p = get(vehicle_input("fleets.{f}.plant"), {f}); p != g.seen_plant) {
         g.seen_plant = p;
         fleet_plants want;
         const int teams = g.laid_out ? static_cast<int>(g.rally.size()) : g.start.rally;
@@ -2934,7 +2969,7 @@ struct WorldVehicles::impl {
           rebuild_navigators(gi);
         }
       }
-      if (const std::string m = get(at + "metric"); m != g.seen_metric) {
+      if (const std::string m = get(vehicle_input("fleets.{f}.metric"), {f}); m != g.seen_metric) {
         g.seen_metric = m;
         if (fleet_metric_known(m) && m != g.metric) {
           g.metric = m;
@@ -2942,8 +2977,9 @@ struct WorldVehicles::impl {
         }
       }
       for (std::size_t t = 0; t < g.rally.size() && t < g.seen_rally.size(); ++t) {
-        const std::string xs = get(at + "rally." + std::to_string(t) + ".x"),
-                          ys = get(at + "rally." + std::to_string(t) + ".y");
+        const std::string ts = std::to_string(t);
+        const std::string xs = get(vehicle_input("fleets.{f}.rally.{t}.x"), {f, ts}),
+                          ys = get(vehicle_input("fleets.{f}.rally.{t}.y"), {f, ts});
         if (xs + "|" + ys == g.seen_rally[t])
           continue;
         g.seen_rally[t] = xs + "|" + ys;
@@ -3521,10 +3557,12 @@ struct WorldVehicles::impl {
   cvc::state *find_key(const std::string &path) const {
     return app ? kept_key(path).find() : nullptr;
   }
-  std::string get(const std::string &leaf) const {
+  // An input's value (kVehicleInputs), its {segments} filled in turn by `fills`.
+  std::string get(const world_input_name &in,
+                  std::initializer_list<std::string_view> fills = {}) const {
     if (!app || vkey.empty())
       return std::string();
-    cvc::state *k = find_key(vkey + cvc::state::SEPARATOR + leaf);
+    cvc::state *k = find_key(vkey + cvc::state::SEPARATOR + world_input_key(in, fills));
     return k ? k->value() : std::string();
   }
   void put(const std::string &key, const std::string &value) {
@@ -3640,12 +3678,13 @@ struct WorldVehicles::impl {
 
   // A setting from the spawn keys: an absolute value when given, else a fraction of the
   // archetype's range (<setting>_t, from 0 to 1), else 0 (the archetype's).
-  double setting(const vehicle_archetype &a, const std::string &name) const {
+  double setting(const vehicle_archetype &a, const std::string &name,
+                 const world_input_name &absolute, const world_input_name &fraction) const {
     try {
-      const std::string abs = get("spawn." + name);
+      const std::string abs = get(absolute);
       if (!abs.empty() && std::stod(abs) > 0.0)
         return std::stod(abs);
-      const std::string t = get("spawn." + name + "_t");
+      const std::string t = get(fraction);
       const auto it = a.ranges.find(name);
       if (!t.empty() && it != a.ranges.end()) {
         const double f = std::clamp(std::stod(t), 0.0, 1.0);
@@ -3658,25 +3697,26 @@ struct WorldVehicles::impl {
 
   entity_spec spec_from_keys() const {
     entity_spec s;
-    s.archetype = get("selected");
-    s.name = get("spawn.name");
+    s.archetype = get(vehicle_input("selected"));
+    s.name = get(vehicle_input("spawn.name"));
     try {
-      const std::string t = get("spawn.team");
+      const std::string t = get(vehicle_input("spawn.team"));
       s.team = t.empty() ? 0 : std::stoi(t);
     } catch (const std::exception &) {
     }
-    parse_rgb(get("spawn.color"), s.color);
-    parse_rgb(get("spawn.color2"), s.color2);
-    s.metadata = parse_metadata(get("spawn.metadata"));
-    s.controller = get("spawn.controller");
-    s.plant = get("spawn.plant");
-    s.policy = get("spawn.policy");
-    s.policy_sha256 = get("spawn.policy_sha256");
+    parse_rgb(get(vehicle_input("spawn.color")), s.color);
+    parse_rgb(get(vehicle_input("spawn.color2")), s.color2);
+    s.metadata = parse_metadata(get(vehicle_input("spawn.metadata")));
+    s.controller = get(vehicle_input("spawn.controller"));
+    s.plant = get(vehicle_input("spawn.plant"));
+    s.policy = get(vehicle_input("spawn.policy"));
+    s.policy_sha256 = get(vehicle_input("spawn.policy_sha256"));
     if (const vehicle_archetype *a = find(s.archetype)) {
-      s.mass = setting(*a, "mass");
-      s.max_speed = setting(*a, "max_speed");
+      s.mass = setting(*a, "mass", vehicle_input("spawn.mass"), vehicle_input("spawn.mass_t"));
+      s.max_speed = setting(*a, "max_speed", vehicle_input("spawn.max_speed"),
+                            vehicle_input("spawn.max_speed_t"));
     }
-    const std::string at = get("spawn.at"); // "x,y" or "x,y,yaw_deg"
+    const std::string at = get(vehicle_input("spawn.at")); // "x,y" or "x,y,yaw_deg"
     if (!at.empty()) {
       std::stringstream in(at);
       std::string part;
@@ -3701,7 +3741,7 @@ struct WorldVehicles::impl {
   void publish_selection() {
     if (vkey.empty() || !root())
       return;
-    const vehicle_archetype *a = find(get("selected"));
+    const vehicle_archetype *a = find(get(vehicle_input("selected")));
     if (!a) {
       put(vkey + ".selection.summary", "");
       return;
@@ -3744,7 +3784,7 @@ struct WorldVehicles::impl {
       quiet_fleets = quiet_fleets || g.summary();
     if (!quiet_fleets)
       return keyed;
-    std::stringstream in(get("watch"));
+    std::stringstream in(get(vehicle_input("watch")));
     for (std::string part; std::getline(in, part, ',');) {
       char *end = nullptr;
       const unsigned long long v = std::strtoull(part.c_str(), &end, 10);
@@ -3888,9 +3928,9 @@ WorldVehicles::WorldVehicles(cvc::app *app, ph::world &world,
     d.seed(d.vkey + ".spawn.max_speed_t", "1");
     for (const char *req : {"spawn.request", "remove.request", "clear.request"})
       d.seed(d.vkey + "." + req, "0");
-    d.seen_spawn = d.get("spawn.request");
-    d.seen_remove = d.get("remove.request");
-    d.seen_clear = d.get("clear.request");
+    d.seen_spawn = d.get(vehicle_input("spawn.request"));
+    d.seen_remove = d.get(vehicle_input("remove.request"));
+    d.seen_clear = d.get(vehicle_input("clear.request"));
     d.put(d.vkey + ".status", d.status);
     d.publish_selection();
   }
@@ -4062,8 +4102,8 @@ std::size_t WorldVehicles::spawn_starts(const std::vector<vehicle_start> &starts
       const std::size_t gi = d.groups.size() - 1;
       d.groups[gi].start = st;
       d.groups[gi].seed = st.seed;
-      d.groups[gi].seen_restart = d.get("fleets." + st.fleet + ".restart.request");
-      d.groups[gi].seen_reseed = d.get("fleets." + st.fleet + ".reseed.request");
+      d.groups[gi].seen_restart = d.get(vehicle_input("fleets.{f}.restart.request"), {st.fleet});
+      d.groups[gi].seen_reseed = d.get(vehicle_input("fleets.{f}.reseed.request"), {st.fleet});
       d.groups[gi].status = "waiting for the world's grid";
       // Its navigator's keys, as the start asks (writing one switches it live, poll_groups).
       impl::fleet_group &g = d.groups[gi];
@@ -4092,15 +4132,15 @@ std::size_t WorldVehicles::spawn_starts(const std::vector<vehicle_start> &starts
         d.put(at + "righting_after", num(g.righting_after));
         d.put(at + "size", std::to_string(st.count));
       }
-      g.seen_sense = d.get("fleets." + st.fleet + ".sense");
-      g.seen_belief = d.get("fleets." + st.fleet + ".belief");
-      g.seen_policy = d.get("fleets." + st.fleet + ".policy");
-      g.seen_metric = d.get("fleets." + st.fleet + ".metric");
-      g.seen_plant = d.get("fleets." + st.fleet + ".plant");
-      g.seen_collide = d.get("fleets." + st.fleet + ".collide");
-      g.seen_righting = d.get("fleets." + st.fleet + ".righting");
-      g.seen_righting_after = d.get("fleets." + st.fleet + ".righting_after");
-      g.seen_size = d.get("fleets." + st.fleet + ".size");
+      g.seen_sense = d.get(vehicle_input("fleets.{f}.sense"), {st.fleet});
+      g.seen_belief = d.get(vehicle_input("fleets.{f}.belief"), {st.fleet});
+      g.seen_policy = d.get(vehicle_input("fleets.{f}.policy"), {st.fleet});
+      g.seen_metric = d.get(vehicle_input("fleets.{f}.metric"), {st.fleet});
+      g.seen_plant = d.get(vehicle_input("fleets.{f}.plant"), {st.fleet});
+      g.seen_collide = d.get(vehicle_input("fleets.{f}.collide"), {st.fleet});
+      g.seen_righting = d.get(vehicle_input("fleets.{f}.righting"), {st.fleet});
+      g.seen_righting_after = d.get(vehicle_input("fleets.{f}.righting_after"), {st.fleet});
+      g.seen_size = d.get(vehicle_input("fleets.{f}.size"), {st.fleet});
       d.hold_placing = true;
       int got = 0;
       std::string why;
@@ -4277,28 +4317,30 @@ void WorldVehicles::poll() {
   d.sync_pose_table(*this);
   if (!d.root() || d.vkey.empty())
     return;
-  const std::string sel = d.get("selected") + "|" + d.get("spawn.mass") + "|" +
-                          d.get("spawn.mass_t") + "|" + d.get("spawn.max_speed") + "|" +
-                          d.get("spawn.max_speed_t");
+  const std::string sel =
+      d.get(vehicle_input("selected")) + "|" + d.get(vehicle_input("spawn.mass")) + "|" +
+      d.get(vehicle_input("spawn.mass_t")) + "|" + d.get(vehicle_input("spawn.max_speed")) + "|" +
+      d.get(vehicle_input("spawn.max_speed_t"));
   if (sel != d.seen_sel) {
     d.seen_sel = sel;
     d.publish_selection();
   }
-  if (const std::string m = d.get("sense"); (m == "known" || m == "fog") && m != d.sense)
+  if (const std::string m = d.get(vehicle_input("sense"));
+      (m == "known" || m == "fog") && m != d.sense)
     set_sense(m);
   d.poll_groups();
   // A pick (vehicles.pick.at "x,y", world metres, anything after a second comma ignored, so the
   // same point picks again): the placed entity nearest it, of vehicles.pick.fleet's fleet when
   // that names one, in vehicles.pick.id ("" none), and vehicles.pick.rev counts the answers. A
   // map view's click follows a vehicle with it.
-  if (const std::string at = d.get("pick.at"); at != d.seen_pick) {
+  if (const std::string at = d.get(vehicle_input("pick.at")); at != d.seen_pick) {
     d.seen_pick = at;
     char *end = nullptr;
     const double x = std::strtod(at.c_str(), &end);
     const bool have_x = end != at.c_str() && *end == ',';
     const double y = have_x ? std::strtod(end + 1, &end) : 0.0;
     if (have_x && std::isfinite(x) && std::isfinite(y)) {
-      const std::string fleet = d.get("pick.fleet");
+      const std::string fleet = d.get(vehicle_input("pick.fleet"));
       std::uint64_t best = 0;
       double bd = std::numeric_limits<double>::infinity();
       for (const entity_info &e : entities())
@@ -4318,7 +4360,7 @@ void WorldVehicles::poll() {
   for (std::size_t gi = 0; gi < d.groups.size(); ++gi) {
     impl::fleet_group &g = d.groups[gi];
     const std::string at = "fleets." + g.start.fleet + ".";
-    const std::string v = d.get(at + "size");
+    const std::string v = d.get(vehicle_input("fleets.{f}.size"), {g.start.fleet});
     if (v == g.seen_size)
       continue;
     g.seen_size = v;
@@ -4367,16 +4409,16 @@ void WorldVehicles::poll() {
       g.seen_size = said;
     }
   }
-  if (const std::string a = d.get("avoid"); a == "0" || a == "1")
+  if (const std::string a = d.get(vehicle_input("avoid")); a == "0" || a == "1")
     if ((a == "1") != d.avoid)
       set_avoid(a == "1");
-  if (const std::string r = d.get("spawn.request"); r != d.seen_spawn) {
+  if (const std::string r = d.get(vehicle_input("spawn.request")); r != d.seen_spawn) {
     d.seen_spawn = r;
     // spawn.count of them (1 when empty or not a number), each at a free point of its own when
     // spawn.at names none; the first refusal stops the rest.
     int count = 1;
     try {
-      if (const std::string c = d.get("spawn.count"); !c.empty())
+      if (const std::string c = d.get(vehicle_input("spawn.count")); !c.empty())
         count = std::clamp(std::stoi(c), 1, kMaxSpawnCount);
     } catch (const std::exception &) {
     }
@@ -4401,16 +4443,16 @@ void WorldVehicles::poll() {
     d.put(d.vkey + ".spawn.status", status);
     d.put(d.vkey + ".spawn.last", std::to_string(id));
   }
-  if (const std::string r = d.get("remove.request"); r != d.seen_remove) {
+  if (const std::string r = d.get(vehicle_input("remove.request")); r != d.seen_remove) {
     d.seen_remove = r;
     try {
-      const std::string id = d.get("remove.id");
+      const std::string id = d.get(vehicle_input("remove.id"));
       if (!id.empty())
         despawn(std::stoull(id));
     } catch (const std::exception &) {
     }
   }
-  if (const std::string r = d.get("clear.request"); r != d.seen_clear) {
+  if (const std::string r = d.get(vehicle_input("clear.request")); r != d.seen_clear) {
     d.seen_clear = r;
     clear();
   }

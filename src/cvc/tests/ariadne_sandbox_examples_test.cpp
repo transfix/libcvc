@@ -276,15 +276,9 @@ TEST(SandboxExamples, TheShippedExamplesRunInTheirOwnProcessesAsInTheShells) {
       EXPECT_EQ(o.held, h.held) << name << " is held to its budget in one process and not the "
                                 << "other: " << h.steps << " steps here, " << o.steps << " there";
       EXPECT_LT(o.memory, budget.memory) << name;
-      // Until SH17d-8b, a world's inputs are refused while it runs (the gate's world keys): those
-      // are counted here, not failed.
-      std::uint64_t world = 0;
+      EXPECT_EQ(o.replica.refused, 0u) << name << ": its process's replica refused writes";
       for (const auto &[why, n] : o.replica.refused_by)
-        if (why.starts_with("a key its world owns"))
-          world += n;
-        else
-          ADD_FAILURE() << name << ": refused " << n << " (" << why << ")";
-      EXPECT_EQ(o.replica.refused, world) << name << ": its process's replica refused writes";
+        ADD_FAILURE() << name << ": refused " << n << " (" << why << ")";
       EXPECT_EQ(o.decodes.failed, 0u) << name << ": decodes failed";
       char line[256];
       std::snprintf(line, sizeof line, "  %-30s %7llu/%-7llu %-5s %-8llu  %7llu  %6llu  %7llu\n",
