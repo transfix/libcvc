@@ -162,6 +162,11 @@ value_t builtin_print(call_args args);
 /// Where a print line goes: the line, without its newline.
 using print_sink = std::function<void(std::string line)>;
 
+/// print's line from `args` (each as to_string prints it, a space between), handed to `sink`
+/// once it is whole. A compound argument is printed by the concat data job, so a deep one is
+/// sliced a node a step, and `sink` runs in the job's `then`. The call's value.
+value_t print_line(call_args args, print_sink sink);
+
 /// A `print` native that makes its line as builtin_print does (the same rendering, and the same
 /// data job for a compound argument) and hands it to `sink` in place of stdout. A host binds it
 /// over the builtin by name in a program's environment (builtins::register_fn) to take the

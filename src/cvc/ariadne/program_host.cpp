@@ -237,8 +237,9 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
             }
             return fn(args);
           });
-  // ... and at most kSandboxMaxProcesses of them live at once.
-  for (const char *verb : {"spawn", "fork"})
+  // ... and at most kSandboxMaxProcesses of them live at once (spawn-opts too, IO-2: its "stdio"
+  // channels are checked as the sandbox's msg verbs check them).
+  for (const char *verb : {"spawn", "spawn-opts", "fork"})
     if (se::native_fn fn = core_fn(verb))
       se::builtins::register_fn(env, verb, [fn, c, mine, principal, verb](se::call_args args) {
         if (c->sched) {
@@ -256,11 +257,14 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
   // No spawn-isolated (threaded Stage 3, S3-Q11): its child would run in another group, outside
   // the cap above and the process verbs' own scheduler. Bound before the intrinsic exists, so a
   // core name of that name never reaches a sandboxed program.
-  se::builtins::register_fn(env, "spawn-isolated", [principal](se::call_args) -> se::value_t {
-    throw se::dsl_error("PermissionError", "spawn-isolated: not allowed in a sandbox (" +
-                                               principal + "; ARIADNE_SHELL.md 4.12)");
-  });
-  denied.insert("spawn-isolated");
+  // spawn-isolated-opts (IO-2) alike.
+  for (const char *verb : {"spawn-isolated", "spawn-isolated-opts"}) {
+    se::builtins::register_fn(env, verb, [principal, verb](se::call_args) -> se::value_t {
+      throw se::dsl_error("PermissionError", std::string(verb) + ": not allowed in a sandbox (" +
+                                                 principal + "; ARIADNE_SHELL.md 4.12)");
+    });
+    denied.insert(verb);
+  }
   // Its channels: its own tick and its own calls' replies of the owner's '#' ones, and no
   // '/'-global (state_exec channel_policy::sandbox).
   auto policy = channels_ ? std::make_shared<se::channel_policy>(*channels_)

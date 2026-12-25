@@ -38,6 +38,7 @@
 #include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
+#include <cvc/state/state_exec/stdio_binding.h> // IO-2: the reserved stdio names
 #include <cvc/state/state_exec/types.h>
 #include <cvc/tf/model.h> // tf_editor presets + the scene transfer_function: model
 #include <cvc/tf/vinay.h> // the scene transfer_function: vinay: import
@@ -7477,6 +7478,8 @@ void lint_channels(Ctx &ctx, LoadResult &r) {
   for (const std::string &ch : refs) {
     if (ch.find('#') != std::string::npos)
       continue; // a '#'-runtime channel (tick/key/pointer/signal) is never linted
+    if (cvc::state_exec::is_stdio_name(ch))
+      continue; // IO-2: stdin, stdout and stderr are reserved, never declared (ARIADNE.md §8)
     bool declared;
     std::string what;
     if (!ch.empty() && ch.front() == '/') {

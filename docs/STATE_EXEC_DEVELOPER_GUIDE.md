@@ -2753,6 +2753,38 @@ raises `TimeoutError`. Both schedulers do this: `cvc exec` and the coordinator's
 `async_scheduler`. Neither a snapshot nor a migration carries channel state yet, so both refuse a
 process that has some (`move_refusal::channel_flow`, `scheduler::channel_move_refusal`).
 
+### stdin, stdout and stderr (a Process's Binding)
+
+A process may carry a **stdio binding** (`process::stdio`, `execute_options::stdio`;
+[`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). Null, the default, is today's
+path: `print` writes to stdout, `eprint` to stderr, `(read-line)` gives nil, and the names
+`stdin`, `stdout` and `stderr` are ordinary channels. A binding points each name at a scheduler
+key (a channel slot), at `null`, or leaves it on today's path (a host slot). Through a channel
+slot `print` sends its line, newline included, as one `text/plain` envelope; `eprint` to
+`stderr`'s; `read-line` receives on `stdin`'s and gives the payload; and the `msg-*` verbs
+resolve the name to the key before the chroot. `stdout` and `stderr` are send-only and `stdin`
+receive-only through a bound name. `spawn`, `spawn-isolated` and `fork` copy the binding;
+`(spawn-opts opts script)` and `(spawn-isolated-opts opts script)` override it per name; `(stdio)`
+gives it as a dict ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6).
+
+```lisp
+(spawn-opts (dict "stdio" (dict "stdout" "out")) "(print 1 2)")
+(get-attr (msg-recv "out") "payload")   ; "1 2\n"
+```
+
+A host gives its programs stdio with a `stdio_pump`
+([`stdio_pump.h`](../inc/cvc/state/state_exec/stdio_pump.h)) over three keys it owns: it sets
+`pump.binding()` on the processes it starts, and between slices, on the scheduler's thread, feeds
+what it has read (`feed`, which never posts into a full stdin, so nothing is dropped), ends
+stdin at its input's end (`end_stdin`), and drains stdout and stderr up to its writer's room
+(`drain`), each pop admitting a parked `print`. The keys get design 6.4's policies at a program's
+first use of each name, not before: stdin and stdout `wait`, stderr `drop`, 64 KiB each. A slow
+consumer leaves stdout full and `print` waits; a consumer that leaves (`close_out(stdout, "gone")`)
+makes the next `print` raise. `stdin_used()` says when a program has asked for input, so an edge
+reads none it wasn't asked for.
+
+A process with a binding can't be snapshotted or migrated yet (`move_refusal::channel_flow`).
+
 ### Sleeping
 
 `sleep` suspends the current process for a given number of seconds.

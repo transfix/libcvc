@@ -25,13 +25,12 @@
 #include <sstream>
 #include <stdexcept>
 #if defined(_WIN32)
-#include <io.h>     // _isatty, _fileno: print's terminal check
 #include <stdlib.h> // rand_s
 #elif defined(__APPLE__)
 #include <sys/random.h> // getentropy
-#include <unistd.h>     // isatty
+#include <unistd.h>
 #else
-#include <unistd.h> // getentropy (glibc 2.25+, musl, Emscripten: crypto.getRandomValues), isatty
+#include <unistd.h> // getentropy (glibc 2.25+, musl, Emscripten: crypto.getRandomValues)
 #endif
 
 namespace cvc::state_exec {
@@ -1001,31 +1000,25 @@ namespace {
 // data job or DSL code, so lines printed from several threads, by any app, never interleave. The C
 // library's lock outlives static destruction: a thread can still print then (a daemon Python
 // thread inside Exec.run).
-struct stdout_lock {
+// eprint's lines to stderr take stderr's lock the same way.
+struct stream_lock {
 #ifdef _WIN32
-  stdout_lock() { _lock_file(stdout); }
-  ~stdout_lock() { _unlock_file(stdout); }
+  explicit stream_lock(FILE *f) : f_(f) { _lock_file(f_); }
+  ~stream_lock() { _unlock_file(f_); }
 #elif defined(__wasi__) && !defined(_REENTRANT)
   // wasip1 is single-threaded and its libc has no stdio locks: no other thread can print.
-  stdout_lock() {}
-  ~stdout_lock() {}
+  explicit stream_lock(FILE *f) : f_(f) {}
+  ~stream_lock() {}
 #else
-  stdout_lock() { flockfile(stdout); }
-  ~stdout_lock() { funlockfile(stdout); }
+  explicit stream_lock(FILE *f) : f_(f) { flockfile(f_); }
+  ~stream_lock() { funlockfile(f_); }
 #endif
-  stdout_lock(const stdout_lock &) = delete;
-  stdout_lock &operator=(const stdout_lock &) = delete;
-};
+  stream_lock(const stream_lock &) = delete;
+  stream_lock &operator=(const stream_lock &) = delete;
 
-// Whether stdout is a terminal, asked at each line that needs it: a host may redirect stdout while
-// it runs, and nothing is kept between calls.
-bool stdout_is_terminal() {
-#ifdef _WIN32
-  return _isatty(_fileno(stdout)) != 0;
-#else
-  return isatty(fileno(stdout)) != 0;
-#endif
-}
+private:
+  [[maybe_unused]] FILE *f_;
+};
 
 // Whether escape_controls would change `line`: a byte below 0x20 or DEL, or any byte of a
 // multi-byte sequence (a C1 control or a malformed one may be among them). Plain ASCII text, the
@@ -1037,8 +1030,8 @@ bool may_need_escape(std::string_view line) {
   });
 }
 
-// print's line from its arguments, handed to `sink` once it is whole. A compound argument is
-// printed by the concat data job, so a deep one is sliced a node a step.
+} // namespace
+
 value_t print_line(call_args args, print_sink sink) {
   if (std::any_of(args.begin(), args.end(), is_compound)) {
     // The line goes out once all of it is printed. A string prints quoted here, as to_string
@@ -1062,7 +1055,6 @@ value_t print_line(call_args args, print_sink sink) {
   sink(std::move(line));
   return nil_value();
 }
-} // namespace
 
 std::string escape_controls(std::string_view text) {
   constexpr char hex[] = "0123456789abcdef";
@@ -1092,12 +1084,23 @@ std::string escape_controls(std::string_view text) {
   return out;
 }
 
+// Whether stdout or stderr is a terminal is asked at each line that needs it (fd_is_terminal): a
+// host may redirect a stream while it runs, and nothing is kept between calls.
 void print_to_stdout(std::string line, bool raw) {
-  if (!raw && may_need_escape(line) && stdout_is_terminal())
+  if (!raw && may_need_escape(line) && fd_is_terminal(1))
     line = escape_controls(line);
   line += '\n';
-  stdout_lock lock;
+  stream_lock lock(stdout);
   std::cout.write(line.data(), static_cast<std::streamsize>(line.size()));
+}
+
+void print_to_stderr(std::string line, bool raw) {
+  if (!raw && may_need_escape(line) && fd_is_terminal(2))
+    line = escape_controls(line);
+  line += '\n';
+  stream_lock lock(stderr);
+  std::cerr.write(line.data(), static_cast<std::streamsize>(line.size()));
+  std::cerr.flush(); // unitbuf already, unless a host changed it: a line is whole on arrival
 }
 
 native_fn make_print(print_sink sink) {
@@ -1108,11 +1111,9 @@ value_t builtin_print(call_args args) {
   return print_line(args, [](std::string line) { print_to_stdout(std::move(line)); });
 }
 
-void print_to_stderr(std::string, bool) {}
-
-bool fd_is_terminal(int) { return false; }
-
-value_t builtin_eprint(call_args) { return nil_value(); }
+value_t builtin_eprint(call_args args) {
+  return print_line(args, [](std::string line) { print_to_stderr(std::move(line)); });
+}
 
 // ---------------------------------------------------------------------------
 // Generators
@@ -1362,6 +1363,7 @@ environment_ptr builtins::make_default_environment() {
 
   // I/O
   register_fn(env, "print", builtin_print);
+  register_fn(env, "eprint", builtin_eprint);
 
   // Logic
   register_fn(env, "not", builtin_not);

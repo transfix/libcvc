@@ -9406,6 +9406,51 @@ counted. A document whose channels have a policy or an end can't be moved to ano
 yet (SH17's move refuses it, naming the channel): carrying them is the codec part of IO-1
 ([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 6.2).
 
+### 8.4 stdin, stdout and stderr
+
+`stdin`, `stdout` and `stderr` are reserved channel names
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.1, 5.2;
+[`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). A strict channel policy and the
+load-time lint take them without a `channels:` entry.
+
+Each process may carry a **binding** for the three names. A process with none keeps today's path:
+`print` goes to the print queue under a full-screen UI, else to stdout; `eprint` alike, else to
+stderr; `(read-line)` gives nil; and the three names are ordinary channels under the document's
+root. The documents' own processes have none yet: the host edge that gives them one is IO-3. A
+program binds a child with **`(spawn-opts opts script)`** or
+**`(spawn-isolated-opts opts script)`**, `opts` a dict:
+
+```lisp
+(spawn-opts (dict "stdio" (dict "stdout" "out") "name" "worker") "(print 42)")
+(get-attr (msg-recv "out") "payload")   ; "42\n"
+```
+
+- `"stdio"` maps each name to `"inherit"` (the default, also nil), `"null"`, a stdio name of the
+  caller's of the same direction (`"stderr" "stdout"`), a key `(stdio)` gave, or a channel the
+  caller could use that way, checked as `msg-send` (for `stdout`, `stderr`) or `msg-recv` (for
+  `stdin`) check it: its scope, a strict policy, the sandbox, and no `#` name. A channel granted
+  read-only may be a child's `stdin`, never its `stdout` or `stderr`.
+- `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too. Any other
+  option raises `ValueError`.
+- `spawn`, `spawn-isolated` and `fork` copy the caller's binding. `(stdio)` gives it as a dict:
+  each name's key, `"null"`, or nil for a name that keeps today's path.
+
+Through a bound name:
+
+- `print` sends its line, with its newline, as one `text/plain` message; `eprint` to `stderr`.
+  On a full `wait` channel the program waits, as `msg-send` does; where it can't wait (a
+  generator's body) the line goes past the capacity. On a closed channel `print` raises
+  `RuntimeError` with the close's code and reason.
+- `(read-line)` gives the next `stdin` message's payload, waits for one, gives nil after a `done`
+  close and raises after any other.
+- `msg-send` on `stdout` sends raw text or bytes, on the scheduler only (no state node). `stdout`
+  and `stderr` are send-only and `stdin` receive-only: the other verbs raise `PermissionError`.
+  `msg-close` and `msg-stats` take all three.
+- A `"null"` name discards what is sent and is at its end for a receive (`read-line` gives nil).
+
+A sandboxed document's `spawn-opts` counts against its process cap, and `spawn-isolated-opts` is
+refused, as `spawn-isolated` is. A process with a binding can't be moved to another process yet.
+
 ---
 
 ## 9. Running a document

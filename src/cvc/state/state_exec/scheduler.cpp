@@ -546,6 +546,7 @@ int scheduler::execute(const std::string &script, const execute_options &opts) {
   proc.root_path = opts.root_path;
   proc.owner = opts.owner;
   proc.owner_root = opts.owner_root;
+  proc.stdio = opts.stdio; // IO-2: null, today's path
   // The floor (design 7.2): a host's, explicit, or the submit priority; and what the process
   // keeps alive (a spawned child's context, td 4.15).
   proc.priority_floor = opts.priority_floor.value_or(opts.priority);
@@ -592,6 +593,7 @@ int scheduler::execute(const value_t &expr, const execute_options &opts) {
   proc.root_path = opts.root_path;
   proc.owner = opts.owner;
   proc.owner_root = opts.owner_root;
+  proc.stdio = opts.stdio; // IO-2: null, today's path
   // The floor (design 7.2): a host's, explicit, or the submit priority; and what the process
   // keeps alive (a spawned child's context, td 4.15).
   proc.priority_floor = opts.priority_floor.value_or(opts.priority);
@@ -1599,7 +1601,7 @@ void scheduler::channel_popped(const std::string &key, std::size_t bytes) {
     e->bytes += next.bytes;
     ++e->sent;
     if (process *p = procs_.find(next.pid))
-      wake_with(*p, next.reply);
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
   }
 }
 
@@ -1691,7 +1693,7 @@ int scheduler::close_channel(const std::string &key, const std::string &code,
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
-  wake_senders_closed(senders, key);
+  wake_senders_closed(senders, key, found->end);
   return 1;
 }
 
@@ -1700,12 +1702,40 @@ std::size_t scheduler::release_channels(const std::string &prefix) {
     return 0;
   auto taken = channels_.take_under(prefix);
   for (auto &[key, e] : taken)
-    wake_senders_closed(e.senders, key);
+    wake_senders_closed(e.senders, key, detail::released_end());
   return taken.size();
 }
 
+bool scheduler::release_channel(const std::string &key) {
+  if (procs_.receivers_on(key) > 0 || procs_.receivers_on(detail::send_wait_key(key)) > 0)
+    return false; // a process waits on it, to receive or to send
+  if (!channels_.empty())
+    if (detail::channel_table::entry *e = channels_.find(key)) {
+      prune_senders(*e, key);
+      if (!e->senders.empty())
+        return false;
+      channels_.erase(key);
+    }
+  pending_messages_.erase(key);
+  return true;
+}
+
+int scheduler::deliver_past_capacity(const std::string &key, const value_t &msg) {
+  check_not_in_kernel("scheduler::deliver_past_capacity");
+  detail::channel_table::entry *const flow = channels_.empty() ? nullptr : channels_.find(key);
+  if (!flow || !flow->policy || flow->closed || procs_.receivers_on(key) > 0)
+    return deliver_to_receivers(key, msg);
+  // No receiver waits (deliver_to_receivers would queue it, or drop it for want of room): queue
+  // it whatever the room, counted as sent (IO-Q3 (a)).
+  const std::size_t bytes = detail::message_bytes(msg);
+  pending_messages_[key].push(msg);
+  flow->bytes += bytes;
+  ++flow->sent;
+  return 0;
+}
+
 void scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
-                                    const std::string &key) {
+                                    const std::string &key, const channel_end &end) {
   for (detail::channel_table::parked &s : senders) {
     process *p = procs_.find(s.pid);
     if (!p || !parked_sender(*p, key)) {
@@ -1714,6 +1744,14 @@ void scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &s
       continue;
     }
     channels_.forget(s.pid);
+    if (const auto *verb = std::get_if<symbol>(&s.reply.v)) {
+      // IO-2: a parked print raises as a later one would (IO-Q2 (a)).
+      p->recv_path.reset();
+      p->recv_deadline.reset();
+      raise_at_park(p->state, channel_closed_error(verb->name.c_str(), end));
+      procs_.set_status(*p, process_status::ready);
+      continue;
+    }
     value_t closed = make_dict({{"status", value_t(std::string("error"))},
                                 {"path", field(s.reply, "path") ? *field(s.reply, "path")
                                                                 : value_t(std::string())},
@@ -1734,6 +1772,7 @@ channel_stats scheduler::get_channel_stats(const std::string &key) const {
   channel_stats s;
   s.policy.capacity = max_pending_messages;
   s.queued = pending_message_count(key);
+  s.receivers = procs_.receivers_on(key);
   const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
   if (!e) {
     s.bytes = queued_bytes(key);
@@ -1757,10 +1796,14 @@ channel_stats scheduler::get_channel_stats(const std::string &key) const {
 }
 
 std::string scheduler::channel_move_refusal(int pid) const {
-  if (channels_.empty())
-    return {};
   const process *p = procs_.find(pid);
   if (!p)
+    return {};
+  // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a move can't carry yet.
+  if (p->stdio && p->stdio->any_bound())
+    return "pid " + std::to_string(pid) +
+           " has a stdio binding (its stdin, stdout or stderr is bound; a move can't carry it yet)";
+  if (channels_.empty())
     return {};
   if (const std::string *on = channels_.parked_on(pid); on && parked_sender(*p, *on))
     return "pid " + std::to_string(pid) + " is a sender parked on the full channel " + *on +
@@ -1943,6 +1986,7 @@ int scheduler::fork(int pid) {
   child->root_path = parent.root_path;
   child->owner = parent.owner; // td B28: a host reaps the child with its parent (kill_owner)
   child->owner_root = parent.owner_root;
+  child->stdio = parent.stdio; // IO-2: a fork keeps its parent's stdin, stdout and stderr
   child->priority_floor = parent.priority_floor; // design 7.2: fork copies the floor
   child->priority_floor_explicit = parent.priority_floor_explicit;
   child->max_steps = parent.max_steps;

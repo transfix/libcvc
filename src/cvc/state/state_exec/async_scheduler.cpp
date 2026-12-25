@@ -558,6 +558,7 @@ process_ptr async_scheduler::make_submitted(int pid, const execute_options &opts
   proc.root_path = opts.root_path;
   proc.owner = opts.owner;
   proc.owner_root = opts.owner_root;
+  proc.stdio = opts.stdio; // IO-2: null, today's path
   // The floor (design 7.2): a host's, explicit, or the submit priority; and what the process
   // keeps alive (a spawned child's context, td 4.15).
   proc.priority_floor = opts.priority_floor.value_or(opts.priority);
@@ -1881,8 +1882,8 @@ void async_scheduler::channel_popped(const std::string &key, std::size_t bytes) 
     // Queued (or taken by a receiver waiting, though none waits while senders are parked), and
     // counted, as a send that found room; then its msg-send returns.
     deliver_home(key, next.msg, /*uncapped=*/true);
-    if (process *p = procs_.find(next.pid))
-      wake_with(*p, next.reply);
+    if (process *p = procs_.find(next.pid)) // a symbol reply (print's, IO-2) gives nil
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
     e = channels_.find(key); // deliver_home made no entry, but stays safe if one went
     if (!e)
       return;
@@ -1987,7 +1988,7 @@ int async_scheduler::close_channel(const std::string &key, const std::string &co
   // Every sender parked on it: its msg-send returns closed, and its message is dropped.
   std::deque<detail::channel_table::parked> senders;
   senders.swap(found->senders);
-  wake_senders_closed(senders, key);
+  wake_senders_closed(senders, key, found->end);
   return 1;
 }
 
@@ -1996,8 +1997,38 @@ std::size_t async_scheduler::release_channels(const std::string &prefix) {
     return 0;
   auto taken = channels_.take_under(prefix);
   for (auto &[key, e] : taken)
-    wake_senders_closed(e.senders, key);
+    wake_senders_closed(e.senders, key, detail::released_end());
   return taken.size();
+}
+
+bool async_scheduler::release_channel(const std::string &key) {
+  if (homed_elsewhere(key, nullptr))
+    return false;
+  if (procs_.receivers_on(key) > 0 || procs_.receivers_on(detail::send_wait_key(key)) > 0)
+    return false; // a process waits on it, to receive or to send
+  if (!remote_waiters_.empty())
+    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
+      return false; // one in another group waits on it
+  if (!channels_.empty())
+    if (detail::channel_table::entry *e = channels_.find(key)) {
+      prune_senders(*e, key);
+      if (!e->senders.empty())
+        return false;
+      channels_.erase(key);
+    }
+  if (pending_messages_.erase(key) > 0 && routing_on())
+    pending_changed_.note(key, 0); // for the next publish (MS-11)
+  return true;
+}
+
+int async_scheduler::deliver_past_capacity(const std::string &key, const value_t &msg) {
+  check_not_in_kernel("async_scheduler::deliver_past_capacity");
+  if (routing_on() && homed_elsewhere(key, nullptr))
+    return deliver_to_receivers(key, msg); // its home's rule
+  const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
+  if (!e || !e->policy || e->closed)
+    return deliver_home(key, msg, false);
+  return deliver_home(key, msg, /*uncapped=*/true); // queued whatever the room (IO-Q3 (a))
 }
 
 value_t async_scheduler::end_answer(const detail::channel_table::entry &e) {
@@ -2014,7 +2045,7 @@ void async_scheduler::raise_with(process &p, const value_t &error) {
 }
 
 void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
-                                          const std::string &key) {
+                                          const std::string &key, const channel_end &end) {
   for (detail::channel_table::parked &s : senders) {
     process *p = procs_.find(s.pid);
     if (!p || !parked_sender(*p, key)) {
@@ -2023,6 +2054,11 @@ void async_scheduler::wake_senders_closed(std::deque<detail::channel_table::park
       continue;
     }
     channels_.forget(s.pid);
+    if (const auto *verb = std::get_if<symbol>(&s.reply.v)) {
+      // IO-2: a parked print raises as a later one would (IO-Q2 (a)).
+      raise_with(*p, channel_closed_error(verb->name.c_str(), end));
+      continue;
+    }
     value_t closed = make_dict({{"status", value_t(std::string("error"))},
                                 {"path", field(s.reply, "path") ? *field(s.reply, "path")
                                                                 : value_t(std::string())},
@@ -2049,6 +2085,10 @@ channel_stats async_scheduler::get_channel_stats(const std::string &key) const {
   }
   const auto q = pending_messages_.find(key);
   s.queued = q == pending_messages_.end() ? 0 : q->second.size();
+  s.receivers = procs_.receivers_on(key);
+  if (!remote_waiters_.empty())
+    if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end())
+      s.receivers += r->second.size();
   const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
   if (!e) {
     if (q != pending_messages_.end())
@@ -3119,6 +3159,11 @@ family_check async_scheduler::can_snapshot(std::span<const int> pids,
     if (detail::lock_home::holds_locks(*p)) // never carried, whatever a move does with one
       return refuse(move_refusal::holder, pid,
                     "holds locks: " + detail::lock_home::describe_holds(*p));
+    // IO-2 (IO-Q6 (b)): a binding names keys of this host's edge, which a snapshot can't carry.
+    if (p->stdio && p->stdio->any_bound())
+      return refuse(move_refusal::channel_flow, pid,
+                    "has a stdio binding (its stdin, stdout or stderr is bound; a snapshot can't "
+                    "carry it yet)");
     // IO-1: the codec carries no channel flow yet (channel_flow.h), so neither a parked sender
     // nor a receiver waiting on a key with a policy or an end can be written.
     if (!channels_.empty()) {
@@ -3409,6 +3454,7 @@ int async_scheduler::fork(int pid) {
   child->root_path = parent.root_path;
   child->owner = parent.owner; // td B28: a host reaps the child with its parent (kill_owner)
   child->owner_root = parent.owner_root;
+  child->stdio = parent.stdio; // IO-2: a fork keeps its parent's stdin, stdout and stderr
   adopt_account(*child, parent.account);         // the parent's frame budget
   child->priority_floor = parent.priority_floor; // design 7.2: fork copies the floor
   child->priority_floor_explicit = parent.priority_floor_explicit;

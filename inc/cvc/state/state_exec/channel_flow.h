@@ -137,6 +137,10 @@ namespace detail {
 /// msg-send envelope's (a dict with a string or bytes `payload`) its payload's; anything else 0.
 std::size_t message_bytes(const value_t &msg) noexcept;
 
+/// The end a print parked on a key raises with when the key's state is released under it
+/// (release_channels): gone, "the channel was released".
+const channel_end &released_end() noexcept;
+
 /// The key a sender parked on `key` waits on as a receiver: `key` + "#send".
 std::string send_wait_key(const std::string &key);
 /// Whether `key` is such a key (ends in "#send"): the scheduler's, which no program may name.
@@ -174,6 +178,8 @@ public:
   }
   /// The key's entry, made empty when it has none.
   entry &get(const std::string &key) { return map_[key]; }
+  /// Forget `key`'s entry (IO-2: an edge's key released). Its parked senders are the caller's.
+  void erase(const std::string &key) { map_.erase(key); }
 
   /// Whether a message of `bytes` fits a queue of `count` messages under `e`'s policy (one with
   /// none fits: its rule is the scheduler's). An empty queue takes any one message.

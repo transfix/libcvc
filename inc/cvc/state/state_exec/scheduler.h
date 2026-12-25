@@ -280,12 +280,15 @@ public:
   int close_channel(const std::string &key, const std::string &code,
                     const std::string &reason) override;
   std::size_t release_channels(const std::string &prefix) override;
+  bool release_channel(const std::string &key) override;
+  int deliver_past_capacity(const std::string &key, const value_t &msg) override;
   const channel_end *channel_closed(const std::string &key) const override;
   channel_stats get_channel_stats(const std::string &key) const override;
 
   /// Why `pid` can't be moved for want of a codec for IO-1's channel state (channel_flow.h), or
-  /// "": it is parked as a sender, or it waits on a key with state, or a key under its chroot has
-  /// state (any key, unchrooted). The coordinator's migrate and snapshot(pid) refuse it.
+  /// "": it has a stdio binding (IO-2, IO-Q6 (b)), it is parked as a sender, or it waits on a key
+  /// with state, or a key under its chroot has state (any key, unchrooted). The coordinator's
+  /// migrate and snapshot(pid) refuse it.
   std::string channel_move_refusal(int pid) const;
 
   /// Total queued messages across all paths.
@@ -535,9 +538,10 @@ private:
   void prune_senders(detail::channel_table::entry &e, const std::string &key);
   bool parked_sender(const process &p, const std::string &key) const;
   void wake_with(process &p, const value_t &v);
-  // Wake the senders parked on `key` with the closed reply; their messages are dropped.
+  // Wake the senders parked on `key` with the closed reply, or a print's raise with `end`
+  // (IO-2); their messages are dropped.
   void wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
-                           const std::string &key);
+                           const std::string &key, const channel_end &end);
   std::size_t queued_bytes(const std::string &key) const;
 
   const process_ptr no_process_; // null: current_process() while none is stepped

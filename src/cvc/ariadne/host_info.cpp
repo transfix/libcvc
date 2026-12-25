@@ -11,6 +11,7 @@
 #include <cvc/ariadne/requires.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/net/http_client.h>
+#include <cvc/state/state_exec/builtins.h> // fd_is_terminal
 #include <sstream>
 
 #if defined(_WIN32)
@@ -76,7 +77,8 @@ void describe_terminal(HostInfo &info) {
   info.term = env("TERM");
   info.colorterm = env("COLORTERM");
 #if defined(_WIN32)
-  info.tty = _isatty(_fileno(stdout)) != 0;
+  // A console, not any character device: _isatty is true for NUL too (fd_is_terminal).
+  info.tty = cvc::state_exec::fd_is_terminal(1);
   CONSOLE_SCREEN_BUFFER_INFO csbi;
   if (info.tty && GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
     info.cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
