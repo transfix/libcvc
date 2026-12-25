@@ -25,6 +25,7 @@
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
+#include <cvc/ariadne/web_loading.h>    // report_loading: a page's loading screen
 #include <cvc/ariadne/world_rules.h>    // the world: block's vehicles
 #include <cvc/ariadne/world_vehicles.h> // resolve_vehicle_looks
 #include <cvc/core/app.h>
@@ -1782,6 +1783,10 @@ const std::map<std::string, InputScript> &AppRuntime::test_inputs() const { retu
 std::vector<std::string> AppRuntime::load(const std::string &requested) {
   // init_failed() is this load's, not the last one's.
   initFailed_ = false;
+  // A browser page's loading screen says what the load is doing (report_loading), here and as the
+  // scene is built.
+  const loading_scope loading(app_);
+  report_loading(app_, "Reading " + std::filesystem::path(requested).filename().string() + "...");
   register_cvc_uri_handler(app_, componentPaths_); // BEFORE load (cvc:// import resolver)
   // A document named by its cvc:// URI (`arigl run cvc://components/shell.ari`, the browser
   // page's ?src=cvc://...): the file the component search list finds, loaded as itself.
@@ -1963,6 +1968,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     if (scene_) {
       std::vector<std::string> warns;
       if (scene_->verify(lr, &warns)) { // a missing required node custom: no half-built scene
+        report_loading(app_, "Building the scene...");
         scene_->realize(lr.scene, prefix_, &warns);
         if (!lr.scenes.empty())
           scene_->realize_scenes(lr.scenes, prefix_, &warns);
