@@ -132,7 +132,9 @@ TEST(AriadneRequires, CapabilityTokensReadTheHostFacts) {
 TEST(AriadneRequires, RelayWssHoldsWhereTheBuildDialsWss) {
   EXPECT_TRUE(is_capability_token("relay.wss"));
   HostFacts f;
-#ifdef CVC_ENABLE_WS
+#if defined(CVC_REQUIRE_WSS)
+  EXPECT_TRUE(capability_holds("relay.wss", f)) << "CVC_REQUIRE_WSS: this build must dial wss://";
+#elif defined(CVC_ENABLE_WS)
   EXPECT_EQ(capability_holds("relay.wss", f), cvc::state_transport_ws::dials_wss());
 #else
   EXPECT_FALSE(capability_holds("relay.wss", f));

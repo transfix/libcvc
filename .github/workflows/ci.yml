@@ -2421,6 +2421,7 @@ jobs:
             -DCVC_ENABLE_MESHER=ON \
             -DCVC_ENABLE_SDF=ON \
             -DCVC_ENABLE_WS=$grpc \
+            -DCVC_REQUIRE_WSS=$grpc \
             -DCVC_ENABLE_GRPC=$grpc \
             | tee configure.log
 
@@ -2951,6 +2952,7 @@ jobs:
             -DCVC_PYCVCGL_VTK_BRIDGE=OFF \
             -DCVC_ENABLE_GRPC=ON \
             -DCVC_ENABLE_WS=ON \
+            -DCVC_REQUIRE_WSS=ON \
             -DPython3_EXECUTABLE="$PY_PREFIX/bin/python3.12" \
             -DSWIG_EXECUTABLE="$PY_PREFIX/bin/swig"
 
@@ -4309,6 +4311,7 @@ jobs:
             -DCVC_ENABLE_SDF=ON \
             -DCVC_ENABLE_GRPC=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
             -DCVC_ENABLE_WS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
+            -DCVC_REQUIRE_WSS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} \
             | tee configure.log
 
       # The terminal backends are optional at configure time: without ftxui / tvision the
@@ -4647,6 +4650,7 @@ jobs:
             -DCVC_ENABLE_SDF=ON `
             -DCVC_ENABLE_GRPC=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
             -DCVC_ENABLE_WS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
+            -DCVC_REQUIRE_WSS=${{ matrix.enable_grpc == true && 'ON' || 'OFF' }} `
             | Tee-Object -FilePath configure.log
 
       # The terminal backends are optional at configure time: without ftxui / tvision the

@@ -2,6 +2,7 @@
 
     python relay_pair.py --relay ARISRVX --client ARI --scheme grpc|grpcs|ws|wss
                          [--wss-cert PEM --wss-key PEM [--wss-path PATH]]
+                         [--client-doc TEMPLATE]
                          [--client-command test|snapshot|...]
                          [--relay-arg A ...] [--client-arg A ...] [--expect REGEX ...]
                          [--client-only [--client-status N] [--client-expect REGEX]]
@@ -33,6 +34,10 @@ publishes a relay behind its 443 (the relay serves ws:// alone): it listens on 1
 --wss-cert and --wss-key, takes an upgrade of --wss-path (/relay-ws) and hands its bytes to the
 relay, answers any other path 404, and offers ALPN h2 and http/1.1 and refuses a client that picks
 h2. The client dials wss://HOST:PORT/relay-ws (--host localhost, for the test certificate).
+
+--client-doc TEMPLATE gives the client, last, a copy of TEMPLATE written to a temporary directory
+with {url} the relay's URL and {dir} TEMPLATE's own directory (with / separators), and no --relay:
+the document's relay: block names the relay itself.
 """
 
 import asyncio
@@ -57,6 +62,8 @@ def main() -> int:
     ap.add_argument("--wss-key", default="", help="--scheme wss: its key (PEM)")
     ap.add_argument("--wss-path", default="/relay-ws",
                     help="--scheme wss: the path the proxy upgrades")
+    ap.add_argument("--client-doc", default="",
+                    help="a document template ({url}, {dir}) the client runs with no --relay")
     ap.add_argument("--host", default="127.0.0.1", help="the host the client dials")
     ap.add_argument("--client-command", default="test",
                     help="the client's command: test (ari, arix), or snapshot (arigl)")
@@ -130,6 +137,20 @@ def main() -> int:
         url = f"{a.scheme}://{a.host}:{port[a.scheme]}"
         if a.scheme == "wss":
             url += a.wss_path
+        relay_args = ["--relay", url]
+        doc_args = []
+        if a.client_doc:
+            with open(a.client_doc, encoding="utf-8") as f:
+                text = f.read()
+            here = os.path.dirname(os.path.abspath(a.client_doc)).replace(os.sep, "/")
+            name = os.path.basename(a.client_doc)
+            if name.endswith(".in"):
+                name = name[:-3]
+            doc = os.path.join(tempfile.mkdtemp(prefix="relay-pair-"), name)
+            with open(doc, "w", encoding="utf-8") as f:
+                f.write(text.replace("{url}", url).replace("{dir}", here))
+            relay_args = []
+            doc_args = [doc]
         env = dict(os.environ)
         for kv in a.client_env:
             name, _, value = kv.partition("=")
@@ -173,8 +194,8 @@ def main() -> int:
         deadline = time.monotonic() + a.timeout
         overran = []  # the clients stopped at --timeout
         try:
-            client = subprocess.run([a.client, a.client_command, "--relay", url, *cred_args,
-                                     *[x.replace("{url}", url) for x in a.client_arg]],
+            client = subprocess.run([a.client, a.client_command, *relay_args, *cred_args,
+                                     *[x.replace("{url}", url) for x in a.client_arg], *doc_args],
                                     capture_output=True, text=True, encoding="utf-8",
                                     errors="replace", timeout=a.timeout, env=env)
         except subprocess.TimeoutExpired as e:

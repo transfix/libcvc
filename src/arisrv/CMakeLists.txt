@@ -133,6 +133,12 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   if(CVC_ENABLE_WS)
     list(APPEND _srv_schemes ws)
   endif()
+  # The wss:// ctests (transfix/libcvc#2093) skip on a host that refuses wss:// for want of TLS
+  # under its WebSocket; with CVC_REQUIRE_WSS (CI's lanes, whose libcurl has it) that fails them.
+  set(_wss_skip ";no TLS for a relay's WebSocket")
+  if(CVC_REQUIRE_WSS)
+    set(_wss_skip "")
+  endif()
   add_test(NAME arisrv_doc_echo
            COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
                    "-DARGS=--doc@@${_srv_tests}/echo_server.ari@@${_srv_listen}" -DSTATUS=0
@@ -626,9 +632,13 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       list(APPEND _call_tests arisrvx_room_call_ws_arix)
     endif()
     cvc_ariadne_python_test_properties(${_x_tests} ${_call_tests})
+    set(_call_skip "No module named '(fastapi|uvicorn|starlette)';built without yaml-cpp;needs pycvc beside arisrvx;no pycvc to convert")
     set_tests_properties(${_x_tests} ${_call_tests} PROPERTIES
-                         SKIP_REGULAR_EXPRESSION "No module named '(fastapi|uvicorn|starlette)';built without yaml-cpp;needs pycvc beside arisrvx;no pycvc to convert"
-                         TIMEOUT 120)
+                         SKIP_REGULAR_EXPRESSION "${_call_skip}" TIMEOUT 120)
+    if(TEST arisrvx_room_call_wss)
+      set_tests_properties(arisrvx_room_call_wss PROPERTIES
+                           SKIP_REGULAR_EXPRESSION "${_call_skip}${_wss_skip}")
+    endif()
   endif()
 
   # Client identity (docs/roadmap/ARISRV_IDENTITY.md, ID1): stock arisrv keeps a record of each
@@ -667,6 +677,10 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     #   the join fails the load saying why.
     # - arisrv_relay_wss_optional_untrusted: an optional block (tests/relay_wss_untrusted.ari) runs
     #   on, its relay.status saying why the relay is unreachable.
+    # - arisrv_relay_wss_block_ca: a relay: block's own url: and ca: join, with no --relay
+    #   (tests/relay_wss_block.ari.in, written with the relay's port).
+    # - arisrv_relay_ca_empty: an empty --relay-ca is refused, as a block's empty ca: is (for
+    #   wss:// it would be the system's roots).
     if(CVC_ENABLE_WS)
       set(_id_wss --scheme wss --host localhost "--wss-cert=${_srv_tests}/tls/localhost.pem"
                   "--wss-key=${_srv_tests}/tls/localhost.key")
@@ -689,11 +703,26 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--client-expect=relay_wss_untrusted: at init relay.status unreachable: ${_untrusted}"
                        "--client-expect=relay_wss_untrusted: room-call is unavailable"
                        "--client-arg=${_srv_tests}/relay_wss_untrusted.ari")
+      add_test(NAME arisrv_relay_wss_block_ca
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                       ${_id_wss} ${_id_relay} --client-only
+                       "--client-doc=${_srv_tests}/relay_wss_block.ari.in"
+                       "--client-expect=relay_wss_block: at init relay.status joined"
+                       "--client-expect=relay_wss_block: joined, relay.joins 1, and the relay answered the call")
       set_tests_properties(arisrv_identity_wss arisrv_relay_wss_needs_its_ca
-                           arisrv_relay_wss_optional_untrusted PROPERTIES
+                           arisrv_relay_wss_optional_untrusted arisrv_relay_wss_block_ca PROPERTIES
                            ENVIRONMENT "PYTHONIOENCODING=utf-8"
-                           SKIP_REGULAR_EXPRESSION "built without yaml-cpp;no TLS for a relay's WebSocket"
+                           SKIP_REGULAR_EXPRESSION "built without yaml-cpp${_wss_skip}"
                            TIMEOUT 120)
+      file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/empty_ca.pem" "")
+      add_test(NAME arisrv_relay_ca_empty
+               COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:ari>
+                       "-DARGS=test@@--relay@@wss://127.0.0.1:9/relay-ws@@--relay-ca@@${CMAKE_CURRENT_BINARY_DIR}/empty_ca.pem@@${_srv_tests}/relay_required.ari"
+                       -DSTATUS=1 "-DEXPECT1=--relay-ca: cannot read '[^']*empty_ca\\.pem'"
+                       "-DREJECT=relay_required: at init" -P "${_srv_tests}/run_arisrv.cmake")
+      set_tests_properties(arisrv_relay_ca_empty PROPERTIES
+                           SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp"
+                           TIMEOUT 90)
     endif()
     # The guest password (ID2): a relay with --guest-password-file admits a client that sends the
     # password's hash (CVC_ARIADNE_GUEST_PASSWORD, here with spaces in it) and refuses one that
