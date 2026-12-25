@@ -65,8 +65,9 @@ inline void add_extension(X509 *cert, X509 *issuer, int nid, const char *value) 
 }
 
 // A certificate for `key` named `cn`, signed by `issuer` with `issuer_key` (itself when null),
-// valid from an hour ago for a week, with a random serial.
-inline X509 *new_cert(EVP_PKEY *key, const char *cn, X509 *issuer, EVP_PKEY *issuer_key, bool ca) {
+// valid from an hour ago for a week, with a random serial. A server's names `san`.
+inline X509 *new_cert(EVP_PKEY *key, const char *cn, X509 *issuer, EVP_PKEY *issuer_key, bool ca,
+                      const char *san = "DNS:localhost,IP:127.0.0.1,IP:::1") {
   X509 *x = X509_new();
   X509_set_version(x, 2);
   unsigned char serial[8];
@@ -91,7 +92,7 @@ inline X509 *new_cert(EVP_PKEY *key, const char *cn, X509 *issuer, EVP_PKEY *iss
     add_extension(x, signer, NID_basic_constraints, "critical,CA:FALSE");
     add_extension(x, signer, NID_key_usage, "critical,digitalSignature,keyAgreement");
     add_extension(x, signer, NID_ext_key_usage, "serverAuth");
-    add_extension(x, signer, NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1,IP:::1");
+    add_extension(x, signer, NID_subject_alt_name, san);
     add_extension(x, signer, NID_authority_key_identifier, "keyid:always");
   }
   if (X509_sign(x, issuer_key ? issuer_key : key, EVP_sha256()) <= 0) {
@@ -113,12 +114,13 @@ template <class Write> std::string to_pem(Write write) {
 
 } // namespace tls_detail
 
-// A fresh authority and a server certificate it signed for localhost, 127.0.0.1 and ::1.
-inline TlsIdentity make_localhost_identity() {
+// A fresh authority and a server certificate it signed for `san` ("DNS:name,IP:address", ...),
+// named `cn`.
+inline TlsIdentity make_identity(const char *cn, const char *san) {
   using namespace tls_detail;
   EVP_PKEY *ca_key = new_p256_key(), *key = new_p256_key();
   X509 *ca = new_cert(ca_key, "cvc test authority", nullptr, nullptr, true);
-  X509 *cert = new_cert(key, "localhost", ca, ca_key, false);
+  X509 *cert = new_cert(key, cn, ca, ca_key, false, san);
   TlsIdentity id;
   id.ca_pem = to_pem([&](BIO *b) { PEM_write_bio_X509(b, ca); });
   id.cert_pem = to_pem([&](BIO *b) { PEM_write_bio_X509(b, cert); });
@@ -129,6 +131,11 @@ inline TlsIdentity make_localhost_identity() {
   EVP_PKEY_free(key);
   EVP_PKEY_free(ca_key);
   return id;
+}
+
+// A fresh authority and a server certificate it signed for localhost, 127.0.0.1 and ::1.
+inline TlsIdentity make_localhost_identity() {
+  return make_identity("localhost", "DNS:localhost,IP:127.0.0.1,IP:::1");
 }
 
 class LocalHttpsServer {

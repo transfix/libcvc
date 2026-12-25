@@ -1416,7 +1416,8 @@ def scope(principal):
   over TLS. A client dials `grpcs://` and checks the relay's certificate against `ca:` /
   `--relay-ca`, or against gRPC's roots when it names none (`tls_config::client_tls`). `wss://` is
   refused with a pointer to `grpcs://`: the native WebSocket client's TLS stays the conference
-  card it was.
+  card it was. (transfix/libcvc#2093 later gave the native client `wss://`, through libcurl's
+  TLS: ARIADNE.md §9.8.3.)
 
 **As built, the client's `token: oidc` and reconnects** (transfix/libcvc#1132, stacked on S5; ARIADNE.md
 §9.8.3):

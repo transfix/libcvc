@@ -59,10 +59,14 @@
 // Paths are relative to the document's directory. A subscribed namespace lands at its own path
 // in the app's tree (cyprov.*) and is linked read-only at the same path under the document's root,
 // so a widget binds `cyprov.projects` as it binds any of the document's state. Natively, wss://
-// needs the WebSocket client's TLS, which libcvc does not have: dial grpcs:// instead. In a
-// browser page (arigl-web), the page's own WebSocket dials ws:// and wss:// (TLS is the
-// browser's), and no join waits: the page's event loop opens the socket, so every join, a
-// token's too, is begun at the load and made from the frames (relay.status says how it goes).
+// is the WebSocket over libcurl's TLS (state_transport_ws), the relay's certificate verified as
+// an https:// request's is: the system's roots, or ca_pem's CA alone, and the URL's host against
+// it; a TLS failure is a join that could not reach the relay, saying why ("could not reach
+// wss://...: the relay's certificate failed verification: ..."). A build without it refuses
+// wss://, saying so. In a browser page (arigl-web), the page's own WebSocket dials ws:// and
+// wss:// (TLS is the browser's), and no join waits: the page's event loop opens the socket, so
+// every join, a token's too, is begun at the load and made from the frames (relay.status says
+// how it goes).
 
 #include <chrono>
 #include <cstdint>
@@ -82,11 +86,11 @@ struct Value;
 namespace conference {
 
 struct relay_join {
-  std::string url;              // grpc://host:port, grpcs://host:port or ws://host:port[/path]
+  std::string url; // grpc://host:port, grpcs://host:port, ws://host:port[/path] or wss://...
   std::string room = "standup"; // the relay's --room
   std::string token;            // the token (env:, file:), "" for none
   std::string credential;       // or the host's credential that holds it (credential:, oidc:)
-  std::string ca_pem;           // grpcs://: the CA, "" for gRPC's default roots
+  std::string ca_pem; // grpcs://, wss://: the CA, "" for gRPC's roots or the system's (wss://)
   std::vector<std::string> subscribe; // published namespaces to mirror
   std::string name = "ari";           // the participant's node id is this plus a random suffix
   bool optional = false; // optional: true: the document runs without the relay (see above)

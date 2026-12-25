@@ -472,10 +472,12 @@ std::string host_flags_help() {
          "                         open-url shows the URL instead\n"
          "  --python-path DIR      a scripting host (arix, ariglx): put DIR on the embedded\n"
          "                         Python's sys.path (repeatable)\n"
-         "  --relay URL            join the relay at URL (grpc://, grpcs:// or ws://), as a\n"
-         "                         relay: block does; the room token is CVC_ARIADNE_ROOM_TOKEN\n"
+         "  --relay URL            join the relay at URL (grpc://, grpcs://, ws:// or wss://),\n"
+         "                         as a relay: block does; the room token is\n"
+         "                         CVC_ARIADNE_ROOM_TOKEN\n"
          "  --relay-room NAME      the relay's room (default: the block's, else standup)\n"
-         "  --relay-ca FILE        a grpcs:// relay's CA certificate (default: gRPC's roots)\n"
+         "  --relay-ca FILE        a grpcs:// or wss:// relay's CA certificate (default:\n"
+         "                         gRPC's roots for grpcs://, the system's for wss://)\n"
          "  --relay-credential N   present the host's credential N (an OIDC sign-in's) to the\n"
          "                         relay instead of CVC_ARIADNE_ROOM_TOKEN\n";
 }

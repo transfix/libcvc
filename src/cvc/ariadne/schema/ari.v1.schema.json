@@ -359,11 +359,11 @@
           "type": ["object", "string"],
           "description": "For a host that joins a relay: the relay's URL alone, or a map with url: (or none, for the host's --relay). With optional: true the document runs without its relay too: relay.status is none, or unreachable: ... while the host dials it again.",
           "properties": {
-            "url": {"$ref": "#/$defs/string", "description": "grpc://, grpcs:// or ws://: the relay to join; the host's --relay is used over it."},
+            "url": {"$ref": "#/$defs/string", "description": "grpc://, grpcs://, ws:// or wss://: the relay to join; the host's --relay is used over it."},
             "room": {"$ref": "#/$defs/scalar", "description": "The relay's --room (default standup)."},
             "token": {"$ref": "#/$defs/string", "description": "env:NAME, file:PATH, credential:NAME or oidc:NAME; never the token itself."},
             "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
-            "ca": {"$ref": "#/$defs/string", "description": "grpcs://: the CA file the relay's certificate chains to."},
+            "ca": {"$ref": "#/$defs/string", "description": "grpcs:// or wss://: the CA file the relay's certificate chains to (default: gRPC's roots for grpcs://, the system's for wss://)."},
             "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
             "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."}
           },

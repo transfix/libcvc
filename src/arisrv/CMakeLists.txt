@@ -447,6 +447,20 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       list(APPEND _call_tests arisrvx_room_call_grpc arisrvx_room_call_grpcs arisrvx_room_call_link
            arisrvx_room_call_tls_needs_its_ca arisrv_room_call_unavailable
            arisrv_room_call_program)
+      # The same calls over wss:// (transfix/libcvc#2093): tests/relay_pair.py --scheme wss puts a
+      # TLS proxy with the test certificate in front of the relay's WebSocket port, upgrading
+      # /relay-ws, as a site publishes a relay behind its 443. The client checks it against
+      # --relay-ca.
+      if(CVC_ENABLE_WS)
+        add_test(NAME arisrvx_room_call_wss
+                 COMMAND ${_pair} --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:ari>
+                         --scheme wss --host localhost "--wss-cert=${_srv_tests}/tls/localhost.pem"
+                         "--wss-key=${_srv_tests}/tls/localhost.key" ${_call_relay} ${_call_expect}
+                         --client-arg=--relay-room --client-arg=ctest --client-arg=--relay-ca
+                         "--client-arg=${_srv_tests}/tls/ca.pem"
+                         "--client-arg=${_srv_tests}/call_client.ari")
+        list(APPEND _call_tests arisrvx_room_call_wss)
+      endif()
       # Mounted applications' relays (transfix/libcvc#1683, ARIADNE.md §9.8.3): two catalog
       # applications in tests/mounted_apps.ari, one sharing the host's connection and one with its
       # own (a token of its own), each mirroring its own namespace from
@@ -644,6 +658,43 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                            ENVIRONMENT "PYTHONIOENCODING=utf-8"
                            SKIP_REGULAR_EXPRESSION "built without yaml-cpp" TIMEOUT 120)
     endforeach()
+    # wss:// natively (transfix/libcvc#2093). tests/relay_pair.py --scheme wss ends TLS in front of
+    # the relay's WebSocket port with the test certificate (tests/tls), upgrading /relay-ws alone,
+    # as a site's reverse proxy publishes a relay behind its 443.
+    # - arisrv_identity_wss: with the relay's CA (--relay-ca) the client joins at the path and its
+    #   calls and their answers cross as over ws://.
+    # - arisrv_relay_wss_needs_its_ca: without it the system's roots refuse the certificate, and
+    #   the join fails the load saying why.
+    # - arisrv_relay_wss_optional_untrusted: an optional block (tests/relay_wss_untrusted.ari) runs
+    #   on, its relay.status saying why the relay is unreachable.
+    if(CVC_ENABLE_WS)
+      set(_id_wss --scheme wss --host localhost "--wss-cert=${_srv_tests}/tls/localhost.pem"
+                  "--wss-key=${_srv_tests}/tls/localhost.key")
+      set(_untrusted "could not reach wss://localhost:[0-9]+/relay-ws: the relay's certificate failed verification: SSL certificate problem")
+      add_test(NAME arisrv_identity_wss
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                       ${_id_wss} ${_id_relay} --client-only --client-arg=--relay-room
+                       --client-arg=ctest --client-arg=--relay-ca
+                       "--client-arg=${_srv_tests}/tls/ca.pem"
+                       "--client-arg=${_srv_tests}/identity_client.ari")
+      add_test(NAME arisrv_relay_wss_needs_its_ca
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                       ${_id_wss} ${_id_relay} --client-only --client-status 1
+                       "--client-expect=relay: ${_untrusted}" --client-arg=--relay-room
+                       --client-arg=ctest "--client-arg=${_srv_tests}/identity_client.ari")
+      add_test(NAME arisrv_relay_wss_optional_untrusted
+               COMMAND ${_id_pair} --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:ari>
+                       ${_id_wss} ${_id_relay} --client-only
+                       "--client-expect=relay: ${_untrusted}.*: running without a relay; dialing again"
+                       "--client-expect=relay_wss_untrusted: at init relay.status unreachable: ${_untrusted}"
+                       "--client-expect=relay_wss_untrusted: room-call is unavailable"
+                       "--client-arg=${_srv_tests}/relay_wss_untrusted.ari")
+      set_tests_properties(arisrv_identity_wss arisrv_relay_wss_needs_its_ca
+                           arisrv_relay_wss_optional_untrusted PROPERTIES
+                           ENVIRONMENT "PYTHONIOENCODING=utf-8"
+                           SKIP_REGULAR_EXPRESSION "built without yaml-cpp;no TLS for a relay's WebSocket"
+                           TIMEOUT 120)
+    endif()
     # The guest password (ID2): a relay with --guest-password-file admits a client that sends the
     # password's hash (CVC_ARIADNE_GUEST_PASSWORD, here with spaces in it) and refuses one that
     # doesn't, before it is sent anything.

@@ -45,6 +45,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef CVC_WS_TEST_TLS
+#include "local_https_server.h" // the wss:// cases' certificates
+
+#include <array>
+#include <boost/asio/ssl.hpp>
+#include <openssl/ssl.h>
+#endif
 
 namespace {
 
@@ -3510,3 +3517,406 @@ TEST(RelayStreamsGrpcTest, StreamCrossesBetweenWebSocketAndGrpc) {
   EXPECT_LE(R.table->peak_stream_queued(), kWindow);
 }
 #endif // CVC_ENABLE_GRPC
+
+#ifdef CVC_WS_TEST_TLS
+// ── wss:// (transfix/libcvc#2093) ──
+// A native client dials wss:// through libcurl's TLS, under the same Beast WebSocket as ws://. The
+// relay's acceptor serves ws:// alone, so these put WssProxy in front of it, as a site's reverse
+// proxy publishes a relay at wss://site/relay-ws.
+namespace {
+
+namespace asio = boost::asio;
+using asio_tcp = boost::asio::ip::tcp;
+
+// Ends TLS on 127.0.0.1 with IDENTITY's certificate and hands each connection's bytes to the
+// relay at 127.0.0.1:BACKEND. A request whose target is not PATH is answered 404; with SILENT, no
+// request is answered (a server that takes TLS and then says nothing). It records each request's
+// first line, its Host and the ALPN protocols the client offered.
+class WssProxy {
+public:
+  WssProxy(const cvc_test::TlsIdentity &identity, unsigned short backend, std::string path,
+           bool silent = false)
+      : _tls(asio::ssl::context::tls_server), _backend(backend), _path(std::move(path)),
+        _silent(silent),
+        _acceptor(_io, asio_tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0)) {
+    _tls.use_certificate_chain(asio::buffer(identity.cert_pem.data(), identity.cert_pem.size()));
+    _tls.use_private_key(asio::buffer(identity.key_pem.data(), identity.key_pem.size()),
+                         asio::ssl::context::pem);
+    SSL_CTX_set_alpn_select_cb(_tls.native_handle(), &WssProxy::select_alpn, this);
+    accept();
+    _thread = std::thread([this] { _io.run(); });
+  }
+  ~WssProxy() {
+    _io.stop();
+    if (_thread.joinable())
+      _thread.join();
+  }
+  WssProxy(const WssProxy &) = delete;
+  WssProxy &operator=(const WssProxy &) = delete;
+
+  unsigned short port() const { return _acceptor.local_endpoint().port(); }
+  std::vector<std::string> request_lines() const {
+    std::lock_guard<std::mutex> lk(_mu);
+    return _lines;
+  }
+  std::vector<std::string> hosts() const {
+    std::lock_guard<std::mutex> lk(_mu);
+    return _hosts;
+  }
+  std::vector<std::string> alpn_offered() const {
+    std::lock_guard<std::mutex> lk(_mu);
+    return _alpn;
+  }
+
+private:
+  struct session : std::enable_shared_from_this<session> {
+    session(WssProxy &p, asio_tcp::socket s)
+        : proxy(p), tls(std::move(s), p._tls), backend(p._io) {}
+    WssProxy &proxy;
+    asio::ssl::stream<asio_tcp::socket> tls;
+    asio_tcp::socket backend;
+    std::array<char, 16384> up{}, down{};
+    std::string head;
+
+    void start() {
+      auto self = shared_from_this();
+      tls.async_handshake(asio::ssl::stream_base::server, [self](boost::system::error_code ec) {
+        if (!ec)
+          self->read_head();
+      });
+    }
+    void read_head() {
+      auto self = shared_from_this();
+      tls.async_read_some(asio::buffer(up), [self](boost::system::error_code ec, std::size_t n) {
+        if (ec)
+          return;
+        self->head.append(self->up.data(), n);
+        const std::size_t end = self->head.find("\r\n\r\n");
+        if (end == std::string::npos)
+          return self->head.size() < 65536 ? self->read_head() : void();
+        self->route(end);
+      });
+    }
+    // The request's head is in: forward it, or answer 404.
+    void route(std::size_t end) {
+      const std::string first = head.substr(0, head.find("\r\n"));
+      std::string host;
+      for (std::size_t at = head.find("\r\n"); at < end;) {
+        const std::size_t next = head.find("\r\n", at + 2);
+        const std::string line = head.substr(at + 2, next - at - 2);
+        if (line.size() > 5 &&
+            (line.compare(0, 5, "Host:") == 0 || line.compare(0, 5, "host:") == 0))
+          host = line.substr(line.find_first_not_of(' ', 5));
+        at = next;
+      }
+      {
+        std::lock_guard<std::mutex> lk(proxy._mu);
+        proxy._lines.push_back(first);
+        proxy._hosts.push_back(host);
+      }
+      if (proxy._silent)
+        return keep_silent();
+      const std::size_t sp = first.find(' ');
+      const std::string target = first.substr(sp + 1, first.rfind(' ') - sp - 1);
+      boost::system::error_code ec;
+      if (target != proxy._path) {
+        static const std::string kNotFound =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        asio::write(tls, asio::buffer(kNotFound), ec);
+        tls.lowest_layer().close(ec);
+        return;
+      }
+      backend.connect(asio_tcp::endpoint(asio::ip::make_address("127.0.0.1"), proxy._backend), ec);
+      if (!ec)
+        asio::write(backend, asio::buffer(head), ec);
+      if (ec) {
+        tls.lowest_layer().close(ec);
+        return;
+      }
+      pump_up();
+      pump_down();
+    }
+    // Read and drop what the client sends, never answering, until it goes.
+    void keep_silent() {
+      auto self = shared_from_this();
+      tls.async_read_some(asio::buffer(up), [self](boost::system::error_code ec, std::size_t) {
+        if (!ec)
+          self->keep_silent();
+      });
+    }
+    void pump_up() {
+      auto self = shared_from_this();
+      tls.async_read_some(asio::buffer(up), [self](boost::system::error_code ec, std::size_t n) {
+        if (ec) {
+          self->backend.shutdown(asio_tcp::socket::shutdown_send, ec);
+          return;
+        }
+        asio::async_write(self->backend, asio::buffer(self->up.data(), n),
+                          [self](boost::system::error_code wec, std::size_t) {
+                            if (!wec)
+                              self->pump_up();
+                          });
+      });
+    }
+    void pump_down() {
+      auto self = shared_from_this();
+      backend.async_read_some(
+          asio::buffer(down), [self](boost::system::error_code ec, std::size_t n) {
+            if (ec) {
+              self->tls.lowest_layer().close(ec);
+              return;
+            }
+            asio::async_write(self->tls, asio::buffer(self->down.data(), n),
+                              [self](boost::system::error_code wec, std::size_t) {
+                                if (!wec)
+                                  self->pump_down();
+                              });
+          });
+    }
+  };
+
+  void accept() {
+    _acceptor.async_accept([this](boost::system::error_code ec, asio_tcp::socket s) {
+      if (ec)
+        return;
+      std::make_shared<session>(*this, std::move(s))->start();
+      accept();
+    });
+  }
+
+  // Records what the client offers, and takes http/1.1 when it is offered.
+  static int select_alpn(SSL *, const unsigned char **out, unsigned char *outlen,
+                         const unsigned char *in, unsigned int inlen, void *arg) {
+    auto *self = static_cast<WssProxy *>(arg);
+    int picked = SSL_TLSEXT_ERR_NOACK;
+    for (unsigned int i = 0; i < inlen;) {
+      const unsigned int n = in[i];
+      const std::string p(reinterpret_cast<const char *>(in + i + 1), n);
+      {
+        std::lock_guard<std::mutex> lk(self->_mu);
+        self->_alpn.push_back(p);
+      }
+      if (p == "http/1.1") {
+        *out = in + i + 1;
+        *outlen = static_cast<unsigned char>(n);
+        picked = SSL_TLSEXT_ERR_OK;
+      }
+      i += 1 + n;
+    }
+    return picked;
+  }
+
+  asio::ssl::context _tls; // before _io: its sessions' streams hold it
+  asio::io_context _io;
+  unsigned short _backend;
+  std::string _path;
+  bool _silent;
+  asio_tcp::acceptor _acceptor;
+  std::thread _thread;
+  mutable std::mutex _mu;
+  std::vector<std::string> _lines, _hosts, _alpn;
+};
+
+std::string wss_url(const WssProxy &p, const std::string &path, const char *host = "localhost") {
+  return std::string("wss://") + host + ":" + std::to_string(p.port()) + path;
+}
+
+unsigned short port_of(const std::string &listen_address) {
+  return static_cast<unsigned short>(
+      std::stoi(listen_address.substr(listen_address.rfind(':') + 1)));
+}
+
+} // namespace
+
+// A client that trusts the relay's CA (as --relay-ca does) joins at the URL's path and the tree
+// crosses both ways, as over ws://. The proxy saw the path, the Host a browser sends, and an
+// offer of http/1.1 alone (so a site that speaks HTTP/2 too still takes the upgrade).
+TEST(StateTransportWsTest, AWssClientThatTrustsTheRelaysCaJoinsAtItsPathAndExchangesState) {
+  if (!cvc::state_transport_ws::dials_wss())
+    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc::app aA, aB;
+  cvc::state_transport_ws tA, tB;
+  tA.start("127.0.0.1:0", "A", "C");
+  WssProxy proxy(id, port_of(tA.listen_address()), "/relay-ws");
+
+  cvc::state_cluster_shard sA(aA, "C", "A");
+  cvc::state_cluster_shard sB(aB, "C", "B");
+  sA.attach();
+  sB.attach();
+  tA.register_shard(&sA);
+  tB.register_shard(&sB);
+
+  tB.set_tls_config({id.ca_pem});
+  ASSERT_TRUE(tB.connect_to_peer(wss_url(proxy, "/relay-ws"), std::chrono::milliseconds(5000)))
+      << tB.dial_error();
+  EXPECT_EQ(tB.dial_error(), "");
+  ASSERT_TRUE(wait_connected(tA, tB, std::chrono::milliseconds(3000)));
+
+  cvc::state::instance(aA)("live.down").value(std::string("from A"));
+  EXPECT_GT(tA.pump_all(), 0u);
+  tA.flush();
+  EXPECT_TRUE(wait_until([&] { return cvc::state::instance(aB)("live.down").value() == "from A"; },
+                         std::chrono::milliseconds(3000)));
+
+  cvc::state::instance(aB)("live.up").value(std::string("from B"));
+  EXPECT_GT(tB.pump_all(), 0u);
+  tB.flush();
+  EXPECT_TRUE(wait_until([&] { return cvc::state::instance(aA)("live.up").value() == "from B"; },
+                         std::chrono::milliseconds(3000)));
+
+  EXPECT_EQ(proxy.request_lines(), std::vector<std::string>{"GET /relay-ws HTTP/1.1"});
+  EXPECT_EQ(proxy.hosts(), std::vector<std::string>{"localhost:" + std::to_string(proxy.port())});
+  EXPECT_EQ(proxy.alpn_offered(), std::vector<std::string>{"http/1.1"});
+
+  tB.stop();
+  tA.stop();
+}
+
+// A large frame (bigger than a TLS record and a socket buffer) crosses whole, both ways.
+TEST(StateTransportWsTest, AWssLinkCarriesALargeFrameWhole) {
+  if (!cvc::state_transport_ws::dials_wss())
+    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc::app aA, aB;
+  cvc::state_transport_ws tA, tB;
+  tA.start("127.0.0.1:0", "A", "C");
+  WssProxy proxy(id, port_of(tA.listen_address()), "/");
+  cvc::state_cluster_shard sA(aA, "C", "A");
+  cvc::state_cluster_shard sB(aB, "C", "B");
+  sA.attach();
+  sB.attach();
+  tA.register_shard(&sA);
+  tB.register_shard(&sB);
+  tB.set_tls_config({id.ca_pem});
+  ASSERT_TRUE(tB.connect_to_peer(wss_url(proxy, "/"), std::chrono::milliseconds(5000)))
+      << tB.dial_error();
+  ASSERT_TRUE(wait_connected(tA, tB, std::chrono::milliseconds(3000)));
+
+  std::string big(3u << 20, '\0');
+  for (std::size_t i = 0; i < big.size(); ++i)
+    big[i] = static_cast<char>('a' + (i * 7919) % 26);
+  cvc::state::instance(aA)("big.down").value(big);
+  tA.pump_all();
+  tA.flush();
+  cvc::state::instance(aB)("big.up").value(big);
+  tB.pump_all();
+  tB.flush();
+  EXPECT_TRUE(wait_until([&] { return cvc::state::instance(aB)("big.down").value() == big; },
+                         std::chrono::milliseconds(10000)));
+  EXPECT_TRUE(wait_until([&] { return cvc::state::instance(aA)("big.up").value() == big; },
+                         std::chrono::milliseconds(10000)));
+  tB.stop();
+  tA.stop();
+}
+
+// A certificate the client does not trust (the system's roots, or another CA) is refused before
+// the upgrade, and dial_error() says why. Nothing reaches the relay.
+TEST(StateTransportWsTest, AWssRelaysUntrustedCertificateIsRefusedWithTheReason) {
+  if (!cvc::state_transport_ws::dials_wss())
+    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc::state_transport_ws relay;
+  relay.start("127.0.0.1:0", "S", "C");
+  WssProxy proxy(id, port_of(relay.listen_address()), "/relay-ws");
+  {
+    cvc::state_transport_ws c; // the system's roots: they never signed a test's CA
+    EXPECT_FALSE(c.connect_to_peer(wss_url(proxy, "/relay-ws"), std::chrono::milliseconds(5000)));
+    EXPECT_NE(c.dial_error().find("the relay's certificate failed verification: "),
+              std::string::npos)
+        << c.dial_error();
+    EXPECT_EQ(c.refusal(), "");
+  }
+  {
+    cvc::state_transport_ws c;
+    c.set_tls_config({cvc_test::make_localhost_identity().ca_pem}); // another CA alone
+    EXPECT_FALSE(c.connect_to_peer(wss_url(proxy, "/relay-ws"), std::chrono::milliseconds(5000)));
+    EXPECT_NE(c.dial_error().find("the relay's certificate failed verification: "),
+              std::string::npos)
+        << c.dial_error();
+  }
+  EXPECT_TRUE(proxy.request_lines().empty()) << "no request went past the TLS handshake";
+  EXPECT_EQ(relay.connection_count(), 0u);
+  relay.stop();
+}
+
+// A certificate from a CA the client trusts, for another host, is refused for its name.
+TEST(StateTransportWsTest, AWssCertificateForAnotherHostIsRefused) {
+  if (!cvc::state_transport_ws::dials_wss())
+    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  const cvc_test::TlsIdentity id = cvc_test::make_identity("relay.example", "DNS:relay.example");
+  cvc::state_transport_ws relay;
+  relay.start("127.0.0.1:0", "S", "C");
+  WssProxy proxy(id, port_of(relay.listen_address()), "/relay-ws");
+  for (const char *host : {"localhost", "127.0.0.1"}) {
+    cvc::state_transport_ws c;
+    c.set_tls_config({id.ca_pem});
+    EXPECT_FALSE(
+        c.connect_to_peer(wss_url(proxy, "/relay-ws", host), std::chrono::milliseconds(5000)))
+        << host;
+    const std::string why = c.dial_error();
+    EXPECT_NE(why.find("the relay's certificate failed verification: "), std::string::npos) << why;
+    EXPECT_NE(why.find(host), std::string::npos) << "names the host it was dialed as: " << why;
+  }
+  EXPECT_TRUE(proxy.request_lines().empty());
+  relay.stop();
+}
+
+// Past the TLS handshake the WebSocket is the same as ws://'s: a path the site does not serve is
+// no upgrade; a room token's refusal is the relay's 401 body (refusal()); and a server that takes
+// TLS and never answers the upgrade fails the dial at its timeout rather than holding it.
+TEST(StateTransportWsTest, AWssUpgradeIsRefusedOrTimedOutAsAWsOneIs) {
+  if (!cvc::state_transport_ws::dials_wss())
+    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc::state_transport_ws relay;
+  relay.set_auth_config({"room-token-0123456789", ""});
+  relay.start("127.0.0.1:0", "S", "C");
+  WssProxy proxy(id, port_of(relay.listen_address()), "/relay-ws");
+  {
+    cvc::state_transport_ws c;
+    c.set_tls_config({id.ca_pem});
+    c.set_auth_config({"", "room-token-0123456789"});
+    EXPECT_FALSE(c.connect_to_peer(wss_url(proxy, "/elsewhere"), std::chrono::milliseconds(5000)));
+    EXPECT_EQ(c.dial_error(), "") << "TLS was fine";
+  }
+  {
+    cvc::state_transport_ws c;
+    c.set_tls_config({id.ca_pem});
+    c.set_auth_config({"", "room-token-9876543210"});
+    EXPECT_FALSE(c.connect_to_peer(wss_url(proxy, "/relay-ws"), std::chrono::milliseconds(5000)));
+    EXPECT_EQ(c.refusal(), "room token required");
+  }
+  EXPECT_EQ(relay.total_auth_rejected(), 1u);
+  {
+    WssProxy silent(id, port_of(relay.listen_address()), "/relay-ws", /*silent=*/true);
+    cvc::state_transport_ws c;
+    c.set_tls_config({id.ca_pem});
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(c.connect_to_peer(wss_url(silent, "/relay-ws"), std::chrono::milliseconds(1000)));
+    const auto took = std::chrono::steady_clock::now() - t0;
+    EXPECT_LT(took, std::chrono::seconds(5)) << "the upgrade's deadline holds";
+    EXPECT_EQ(silent.request_lines().size(), 1u);
+  }
+  relay.stop();
+}
+
+// stop() ends a wss:// link's reader, which waits on the socket in slices, at once.
+TEST(StateTransportWsTest, StopEndsAWssLinkPromptly) {
+  if (!cvc::state_transport_ws::dials_wss())
+    GTEST_SKIP() << "this build has no libcurl TLS for wss://";
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc::state_transport_ws relay, c;
+  relay.start("127.0.0.1:0", "S", "C");
+  WssProxy proxy(id, port_of(relay.listen_address()), "/");
+  c.set_tls_config({id.ca_pem});
+  ASSERT_TRUE(c.connect_to_peer(wss_url(proxy, "/"), std::chrono::milliseconds(5000)))
+      << c.dial_error();
+  ASSERT_TRUE(wait_connected(relay, c, std::chrono::milliseconds(3000)));
+  const auto t0 = std::chrono::steady_clock::now();
+  c.stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(2));
+  EXPECT_EQ(c.connection_count(), 0u);
+  relay.stop();
+}
+#endif // CVC_WS_TEST_TLS

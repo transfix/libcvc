@@ -16,7 +16,8 @@
 // Needs the generated Frame MESSAGE (protobuf), not the gRPC service, so this TU does NOT include
 // grpcpp and compiles with CVC_ENABLE_GRPC off (the wasm conference builds grpc-off). The native WS
 // is Boost.Beast (header-only); under __EMSCRIPTEN__ the client would use the browser WebSocket
-// (emscripten/websocket.h) — scaffolded here, implemented with the wasm build (Phase 2).
+// (emscripten/websocket.h) — scaffolded here, implemented with the wasm build (Phase 2). A native
+// client's wss:// is the same Beast WebSocket over a TLS connection libcurl makes (tls_stream).
 
 #include "pose_snapshot_wire.h"
 #include "proto/state_transport.pb.h"
@@ -48,6 +49,20 @@
 #ifdef __linux__
 #include <linux/sockios.h> // SIOCOUTQ — unsent bytes in a socket's send buffer (send_backlog)
 #include <sys/ioctl.h>
+#endif
+// wss:// natively (tls_stream): libcurl's TLS, as the host's https:// requests have. 7.77 for
+// CURLOPT_CAINFO_BLOB (a relay's own CA, set_tls_config).
+#ifdef CVC_NET_HAVE_CURL
+#include "../net/http_backends.h" // detail::curl_global_init_once
+
+#include <curl/curl.h>
+#if LIBCURL_VERSION_NUM >= 0x074D00
+#define CVC_WS_TLS 1
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/socket.h>
+#endif
+#endif
 #endif
 #else
 #include <cstdint>
@@ -347,7 +362,7 @@ namespace {
 namespace beast = boost::beast;
 namespace websocket = boost::beast::websocket;
 namespace http = boost::beast::http;
-namespace net = boost::asio;
+namespace asio = boost::asio; // (`net` would be ambiguous: http_backends.h declares cvc::net)
 using tcp = boost::asio::ip::tcp;
 
 // Whether the Sec-WebSocket-Protocol list OFFERED names WANT (each entry trimmed, all of them
@@ -434,6 +449,259 @@ void send_promptly(tcp::socket &s) {
   beast::error_code ec;
   s.set_option(tcp::no_delay(true), ec); // best effort: a socket without it still works
 }
+
+#ifdef CVC_WS_TLS
+// A dialed wss:// connection's bytes, under its Beast WebSocket as a ws:// connection's socket is:
+// a TLS session libcurl made and verified (tls_connect), read with curl_easy_recv and written
+// with curl_easy_send. Its reader and its writers are different threads and an easy handle is not
+// thread-safe, so each call holds `_mu`, never across a wait: a wait polls the socket in slices,
+// and shut() ends it. A write sends all it is given before another write starts (`_send_mu`), so
+// two threads' frames never interleave on the wire.
+class tls_stream {
+public:
+  using executor_type = asio::io_context::executor_type;
+
+  tls_stream(CURL *h, executor_type ex) : _h(h), _ex(ex) {
+    curl_easy_getinfo(_h, CURLINFO_ACTIVESOCKET, &_sock);
+  }
+  ~tls_stream() { curl_easy_cleanup(_h); } // and the socket with it
+  tls_stream(const tls_stream &) = delete;
+  tls_stream &operator=(const tls_stream &) = delete;
+
+  executor_type get_executor() noexcept { return _ex; }
+  curl_socket_t native_handle() const noexcept { return _sock; }
+
+  // Reads and writes fail with timed_out once `t` passes (the upgrade's deadline); 0, never.
+  void set_deadline_ns(std::int64_t t) { _deadline_ns.store(t, std::memory_order_relaxed); }
+
+  // From now on every wait ends and every read and write fails: stop(), the reaper and the write
+  // watchdog. The socket is shut down here and closed with the handle.
+  void shut() {
+    _shut.store(true);
+    if (_sock != CURL_SOCKET_BAD) {
+#ifdef _WIN32
+      ::shutdown(_sock, SD_BOTH);
+#else
+      ::shutdown(_sock, SHUT_RDWR);
+#endif
+    }
+  }
+
+  template <class MutableBufferSequence>
+  std::size_t read_some(const MutableBufferSequence &buffers, beast::error_code &ec) {
+    ec = {};
+    for (auto it = asio::buffer_sequence_begin(buffers); it != asio::buffer_sequence_end(buffers);
+         ++it) {
+      const asio::mutable_buffer b = *it;
+      if (b.size() == 0)
+        continue;
+      // Into the first buffer with room: a read may fill less than it is given.
+      for (;;) {
+        if (ended(ec))
+          return 0;
+        std::size_t n = 0;
+        CURLcode rc;
+        {
+          std::lock_guard<std::mutex> lk(_mu);
+          rc = curl_easy_recv(_h, b.data(), b.size(), &n);
+        }
+        if (rc == CURLE_OK) {
+          if (n == 0)
+            ec = asio::error::eof;
+          return n;
+        }
+        if (rc != CURLE_AGAIN) {
+          ec = asio::error::connection_reset;
+          return 0;
+        }
+        wait(false); // nothing decrypted is left over: the next bytes come from the socket
+      }
+    }
+    return 0;
+  }
+  template <class MutableBufferSequence>
+  std::size_t read_some(const MutableBufferSequence &buffers) {
+    beast::error_code ec;
+    const std::size_t n = read_some(buffers, ec);
+    if (ec)
+      throw boost::system::system_error(ec);
+    return n;
+  }
+
+  template <class ConstBufferSequence>
+  std::size_t write_some(const ConstBufferSequence &buffers, beast::error_code &ec) {
+    ec = {};
+    std::lock_guard<std::mutex> whole(_send_mu);
+    std::size_t total = 0;
+    for (auto it = asio::buffer_sequence_begin(buffers); it != asio::buffer_sequence_end(buffers);
+         ++it) {
+      const asio::const_buffer b = *it;
+      const char *p = static_cast<const char *>(b.data());
+      std::size_t left = b.size();
+      while (left > 0) {
+        if (ended(ec))
+          return total;
+        std::size_t n = 0;
+        CURLcode rc;
+        {
+          std::lock_guard<std::mutex> lk(_mu);
+          rc = curl_easy_send(_h, p, left, &n);
+        }
+        if (rc == CURLE_AGAIN) {
+          wait(true); // the same bytes again once the socket takes more, as OpenSSL requires
+          continue;
+        }
+        if (rc != CURLE_OK) {
+          ec = asio::error::connection_reset;
+          return total;
+        }
+        p += n;
+        left -= n;
+        total += n;
+      }
+    }
+    return total;
+  }
+  template <class ConstBufferSequence> std::size_t write_some(const ConstBufferSequence &buffers) {
+    beast::error_code ec;
+    const std::size_t n = write_some(buffers, ec);
+    if (ec)
+      throw boost::system::system_error(ec);
+    return n;
+  }
+
+private:
+  // Whether reading and writing are over (shut, or past the deadline), with `ec` saying which.
+  bool ended(beast::error_code &ec) const {
+    if (_shut.load()) {
+      ec = asio::error::operation_aborted;
+      return true;
+    }
+    const std::int64_t d = _deadline_ns.load(std::memory_order_relaxed);
+    if (d != 0 && std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                          .count() > d) {
+      ec = asio::error::timed_out;
+      return true;
+    }
+    return false;
+  }
+  // Until the socket can be read (or written), or 50 ms pass.
+  void wait(bool for_write) const {
+#ifdef _WIN32
+    WSAPOLLFD p{};
+    p.fd = _sock;
+    p.events = for_write ? POLLOUT : POLLIN;
+    (void)WSAPoll(&p, 1, 50);
+#else
+    pollfd p{};
+    p.fd = static_cast<int>(_sock);
+    p.events = for_write ? POLLOUT : POLLIN;
+    (void)::poll(&p, 1, 50);
+#endif
+  }
+
+  CURL *_h;
+  executor_type _ex;
+  curl_socket_t _sock = CURL_SOCKET_BAD;
+  std::mutex _mu;      // the handle's: one curl_easy_recv or curl_easy_send at a time
+  std::mutex _send_mu; // a whole write_some, before _mu
+  std::atomic<bool> _shut{false};
+  std::atomic<std::int64_t> _deadline_ns{0};
+};
+
+// Beast's WebSocket ends a connection with this (found by argument-dependent lookup) once its
+// close handshake is done or the stream fails: no more bytes either way.
+void teardown(beast::role_type, tls_stream &s, beast::error_code &ec) {
+  s.shut();
+  ec = {};
+}
+
+// Whether this build's libcurl speaks TLS (it may be built without it).
+bool curl_has_tls() {
+  cvc::net::detail::curl_global_init_once();
+  const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+  return v && (v->features & CURL_VERSION_SSL) != 0;
+}
+
+// Why a TLS connect failed, from its code and libcurl's message (`detail`, which names the
+// reason: "SSL certificate problem: unable to get local issuer certificate", "SSL: no alternative
+// certificate subject name matches target hostname 'x'").
+std::string tls_failure(CURLcode rc, const char *detail) {
+  const std::string d = detail && *detail ? detail : curl_easy_strerror(rc);
+  switch (rc) {
+  case CURLE_PEER_FAILED_VERIFICATION:
+    return "the relay's certificate failed verification: " + d;
+  case CURLE_SSL_CACERT_BADFILE:
+    return "the CA certificates the relay's is checked against do not load: " + d;
+  case CURLE_SSL_CONNECT_ERROR:
+  case CURLE_SSL_CERTPROBLEM:
+  case CURLE_SSL_CIPHER:
+  case CURLE_SSL_ISSUER_ERROR:
+  case CURLE_USE_SSL_FAILED:
+  case CURLE_SSL_ENGINE_INITFAILED:
+    return "the TLS handshake failed: " + d;
+  default:
+    return std::string(); // not TLS's: unreachable, as a ws:// dial says it
+  }
+}
+
+// HOST:PORT's TCP connection and a TLS session on it, the server verified as an https:// request
+// is: against CA_PEM's certificates alone or, when it is "", the system's roots (Windows: its
+// store), and the host (a name, or an address) against the certificate. ALPN offers http/1.1
+// only, so a server behind it that speaks HTTP/2 too still takes the upgrade. A proxy the
+// environment names (https_proxy) is tunnelled through, as for https://. The handle, its session
+// made, or null with `why` ("" when the failure was not TLS's).
+CURL *tls_connect(const std::string &host, const std::string &port, const std::string &ca_pem,
+                  std::chrono::milliseconds timeout, std::string &why) {
+  why.clear();
+  cvc::net::detail::curl_global_init_once();
+  CURL *h = curl_easy_init();
+  if (!h) {
+    why = "the TLS connection could not be made (libcurl did not start)";
+    return nullptr;
+  }
+  const std::string url = "https://" +
+                          (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" +
+                          port + "/";
+  char detail[CURL_ERROR_SIZE] = {0};
+  curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(h, CURLOPT_CONNECT_ONLY, 1L); // TCP and TLS, then stop: Beast does the rest
+  curl_easy_setopt(h, CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
+#if LIBCURL_VERSION_NUM >= 0x075500
+  curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "https");
+#else
+  curl_easy_setopt(h, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
+#endif
+  curl_easy_setopt(h, CURLOPT_HTTPPROXYTUNNEL, 1L);
+  curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(timeout.count()));
+  curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(h, CURLOPT_TCP_NODELAY, 1L); // as send_promptly does for a ws:// socket
+  curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 1L);
+  curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 2L);
+  curl_easy_setopt(h, CURLOPT_ERRORBUFFER, detail);
+  if (ca_pem.empty()) {
+#if defined(_WIN32) && LIBCURL_VERSION_NUM >= 0x074700
+    // Windows has no CA bundle file for OpenSSL to find: the system's store, as the http
+    // client's (http_client_curl.cpp).
+    curl_easy_setopt(h, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+#endif
+  } else {
+    // The relay's own CA alone: the bundle file and directory and the system's store left out.
+    curl_blob blob{const_cast<char *>(ca_pem.data()), ca_pem.size(), CURL_BLOB_COPY};
+    curl_easy_setopt(h, CURLOPT_CAINFO_BLOB, &blob);
+    curl_easy_setopt(h, CURLOPT_CAPATH, static_cast<char *>(nullptr));
+  }
+  const CURLcode rc = curl_easy_perform(h);
+  curl_easy_setopt(h, CURLOPT_ERRORBUFFER, static_cast<char *>(nullptr)); // `detail` goes out
+  if (rc != CURLE_OK) {
+    why = tls_failure(rc, detail);
+    curl_easy_cleanup(h);
+    return nullptr;
+  }
+  return h;
+}
+#endif
 } // namespace
 #endif
 
@@ -616,26 +884,67 @@ public:
 
 #ifndef __EMSCRIPTEN__
   std::unique_ptr<websocket::stream<tcp::socket>> ws;
+#ifdef CVC_WS_TLS
+  std::unique_ptr<websocket::stream<tls_stream>> wss; // a dialed wss:// connection's, in ws's place
+#endif
   std::thread reader;
   std::thread writer;                   // the stream writer, once started
   std::atomic<bool> reader_done{false}; // the reader loop has returned: safe to join + erase
 
-  bool can_write() const { return ws != nullptr; }
+  // F on the connection's WebSocket, whichever it has; false when it has none.
+  template <class F> bool with_ws(F &&f) {
+    if (ws) {
+      f(*ws);
+      return true;
+    }
+#ifdef CVC_WS_TLS
+    if (wss) {
+      f(*wss);
+      return true;
+    }
+#endif
+    return false;
+  }
+  bool has_ws() const {
+#ifdef CVC_WS_TLS
+    if (wss)
+      return true;
+#endif
+    return ws != nullptr;
+  }
+  bool can_write() const { return has_ws(); }
+
+  // Wake a read or write blocked on the connection, and fail every one after it; with CLOSE, close
+  // a ws:// socket too (a wss:// one closes with its handle, once its reader is gone).
+  void shut_socket(bool close) {
+    beast::error_code ec;
+    if (ws) {
+      ws->next_layer().shutdown(tcp::socket::shutdown_both, ec);
+      if (close)
+        ws->next_layer().close(ec);
+    }
+#ifdef CVC_WS_TLS
+    if (wss)
+      wss->next_layer().shut();
+#endif
+  }
 
   // Must hold write_mu.
   bool write_locked(const pb::Frame &f) {
-    if (!alive.load() || !ws)
+    if (!alive.load() || !has_ws())
       return false;
     std::string bytes;
     if (!f.SerializeToString(&bytes))
       return false;
     beast::error_code ec;
-    ws->binary(true);
     write_started_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count(),
                            std::memory_order_relaxed);
-    ws->write(net::buffer(bytes), ec);
+    with_ws([&](auto &s) {
+      s.binary(true);
+      s.write(asio::buffer(bytes), ec);
+    });
     write_started_ns.store(0, std::memory_order_relaxed);
     if (ec) {
       alive.store(false);
@@ -646,13 +955,11 @@ public:
   }
 
   // Unblock any read or write in progress and mark the connection dead (the write watchdog). On
-  // Windows shutdown() does not wake a blocked send(); bound_blocking_writes times that one out.
+  // Windows shutdown() does not wake a blocked send(); bound_blocking_writes times that one out
+  // (a wss:// write waits in slices, which shut_socket ends).
   void abort_io() {
     alive.store(false);
-    if (ws) {
-      beast::error_code ec;
-      ws->next_layer().shutdown(tcp::socket::shutdown_both, ec);
-    }
+    shut_socket(false);
   }
 #else
   // Browser WebSocket: the handle and an `open` flag — the browser cannot send until onopen has
@@ -763,10 +1070,14 @@ public:
   // for all.
   std::size_t send_backlog() {
 #if !defined(__EMSCRIPTEN__) && defined(__linux__)
-    if (!ws)
-      return 0;
+    int fd = -1;
+    if (ws)
+      fd = ws->next_layer().native_handle();
+#ifdef CVC_WS_TLS
+    else if (wss)
+      fd = static_cast<int>(wss->next_layer().native_handle());
+#endif
     int unsent = 0;
-    const int fd = ws->next_layer().native_handle();
     if (fd >= 0 && ::ioctl(fd, SIOCOUTQ, &unsent) == 0 && unsent > 0)
       return static_cast<std::size_t>(unsent);
 #elif defined(__EMSCRIPTEN__)
@@ -784,7 +1095,7 @@ public:
 
 #ifndef __EMSCRIPTEN__
 struct state_transport_ws::impl {
-  net::io_context ioc;
+  asio::io_context ioc;
   std::unique_ptr<tcp::acceptor> acceptor;
   std::thread accept_thread;
   std::thread ping_thread; // link probe (ping_loop), joined by stop()
@@ -819,20 +1130,21 @@ bool split_host_port(const std::string &hp, std::string &host, std::string &port
   return true;
 }
 
-// "ws://host:port/path", "host:port/path", or "host:port" -> host, port, target; the host may be an
-// IPv6 address in brackets ("ws://[::1]:7702/"). Returns false for wss:// (TLS is Phase 2) or an
-// empty host.
-bool parse_ws_url(const std::string &url, std::string &host, std::string &port,
-                  std::string &target) {
+// "ws://host:port/path", "wss://host:port/path", "host:port/path", or "host:port" -> host, port,
+// target, and whether it is wss:// (`tls`, whose port defaults to 443); the host may be an IPv6
+// address in brackets ("ws://[::1]:7702/"). Returns false for an empty host.
+bool parse_ws_url(const std::string &url, std::string &host, std::string &port, std::string &target,
+                  bool &tls) {
   std::string s = url;
-  if (s.rfind("wss://", 0) == 0)
-    return false; // TLS not in the MVP
-  if (s.rfind("ws://", 0) == 0)
+  tls = s.rfind("wss://", 0) == 0;
+  if (tls)
+    s = s.substr(6);
+  else if (s.rfind("ws://", 0) == 0)
     s = s.substr(5);
   auto slash = s.find('/');
   std::string hostport = (slash == std::string::npos) ? s : s.substr(0, slash);
   target = (slash == std::string::npos) ? std::string("/") : s.substr(slash);
-  return split_host_port(hostport, host, port, "80");
+  return split_host_port(hostport, host, port, tls ? "443" : "80");
 }
 
 } // namespace
@@ -864,14 +1176,14 @@ void state_transport_ws::start(const std::string &listen_addr, const std::string
   _impl->acceptor->open(ep.protocol(), ec);
   if (ec)
     throw std::runtime_error("state_transport_ws::start: open failed: " + ec.message());
-  _impl->acceptor->set_option(net::socket_base::reuse_address(true), ec);
+  _impl->acceptor->set_option(asio::socket_base::reuse_address(true), ec);
   if (ep.address().is_v6() && ep.address().is_unspecified())
-    _impl->acceptor->set_option(net::ip::v6_only(false), ec); // "[::]" is both families
+    _impl->acceptor->set_option(asio::ip::v6_only(false), ec); // "[::]" is both families
   _impl->acceptor->bind(ep, ec);
   if (ec)
     throw std::runtime_error("state_transport_ws::start: bind failed for '" + listen_addr +
                              "': " + ec.message());
-  _impl->acceptor->listen(net::socket_base::max_listen_connections, ec);
+  _impl->acceptor->listen(asio::socket_base::max_listen_connections, ec);
   if (ec)
     throw std::runtime_error("state_transport_ws::start: listen failed: " + ec.message());
 
@@ -1069,56 +1381,110 @@ void state_transport_ws::reap_handshakes() {
       c->reader.join();
 }
 
+namespace {
+// T's client handshake on S, a dialed connection's WebSocket (over a ws:// socket or a wss:// TLS
+// session): its size limit, TOKEN's subprotocol (none when ""), the upgrade of TARGET at HOST
+// (the Host header). A refused upgrade's body is the relay's reason (T's refusal()).
+template <class Ws>
+bool client_handshake(state_transport_ws &t, const std::string &token, Ws &s,
+                      const std::string &url, const std::string &host, const std::string &target) {
+  s.read_message_max(kMaxWsMessageBytes);
+  if (!token.empty())
+    s.set_option(websocket::stream_base::decorator(
+        [offer = protocol_offer(token)](websocket::request_type &req) {
+          req.set(http::field::sec_websocket_protocol, offer);
+        }));
+  beast::error_code ec;
+  websocket::response_type res;
+  s.handshake(res, host, target.empty() ? std::string("/") : target, ec);
+  if (!ec)
+    return true;
+  if (res.result() == http::status::unauthorized) {
+    // Its body says why: a call token's refusal (state_call_gate.h) is the reason itself.
+    std::string why = res.body();
+    while (!why.empty() && std::isspace(static_cast<unsigned char>(why.back())))
+      why.pop_back();
+    t.note_refusal(why);
+    std::fprintf(stderr, "cvc: ws: %s refused the connection: %s\n", url.c_str(),
+                 why.empty() ? "room token missing or wrong" : why.c_str());
+  }
+  return false;
+}
+} // namespace
+
 bool state_transport_ws::connect_to_peer(const std::string &url,
                                          std::chrono::milliseconds timeout) {
   // Unlike gRPC (which requires a prior start()), a WS client may dial without a local acceptor —
   // that is the whole point for a browser peer. The io_context is always present in _impl.
-  (void)timeout; // the sync connect fails fast on refusal; a deadline timer is Phase 2.
+  // A ws:// dial's sync connect fails fast on refusal (its deadline timer is Phase 2); a wss://
+  // dial's TLS connection and its upgrade each have `timeout`.
 
   std::string host, port, target;
-  if (!parse_ws_url(url, host, port, target))
+  bool tls = false;
+  {
+    std::lock_guard<std::mutex> lk(_refusal_mu);
+    _dial_error.clear();
+  }
+  if (!parse_ws_url(url, host, port, target, tls))
     return false;
 
   auto conn = std::make_shared<connection>();
   conn->owner = this;
   beast::error_code ec;
   try {
-    tcp::resolver resolver(_impl->ioc);
-    auto results = resolver.resolve(host, port, ec);
-    if (ec || results.empty())
-      return false;
-    tcp::socket sock(_impl->ioc);
-    net::connect(sock, results, ec);
-    if (ec)
-      return false;
-    {
-      beast::error_code lec;
-      const auto lep = sock.local_endpoint(lec);
-      if (!lec)
-        conn->local_address = lep.address().to_string();
-    }
-    conn->ws = std::make_unique<websocket::stream<tcp::socket>>(std::move(sock));
-    conn->ws->read_message_max(kMaxWsMessageBytes);
-    bound_blocking_writes(conn->ws->next_layer());
-    send_promptly(conn->ws->next_layer());
-    if (!_auth.outbound_token.empty())
-      conn->ws->set_option(websocket::stream_base::decorator(
-          [offer = protocol_offer(_auth.outbound_token)](websocket::request_type &req) {
-            req.set(http::field::sec_websocket_protocol, offer);
-          }));
-    websocket::response_type res;
-    conn->ws->handshake(res, host, target.empty() ? std::string("/") : target, ec);
-    if (ec) {
-      if (res.result() == http::status::unauthorized) {
-        // Its body says why: a call token's refusal (state_call_gate.h) is the reason itself.
-        std::string why = res.body();
-        while (!why.empty() && std::isspace(static_cast<unsigned char>(why.back())))
-          why.pop_back();
-        note_refusal(why);
-        std::fprintf(stderr, "cvc: ws: %s refused the connection: %s\n", url.c_str(),
-                     why.empty() ? "room token missing or wrong" : why.c_str());
+    if (tls) {
+#ifdef CVC_WS_TLS
+      if (!curl_has_tls()) {
+        note_dial_error("this build's libcurl has no TLS, so wss:// cannot be dialed here");
+        return false;
       }
+      std::string why;
+      CURL *h = tls_connect(host, port, _tls.root_ca_pem, timeout, why);
+      if (!h) {
+        note_dial_error(why);
+        return false;
+      }
+      conn->wss = std::make_unique<websocket::stream<tls_stream>>(h, _impl->ioc.get_executor());
+      char *ip = nullptr;
+      if (curl_easy_getinfo(h, CURLINFO_LOCAL_IP, &ip) == CURLE_OK && ip)
+        conn->local_address = ip;
+      // The Host header a browser sends: the port too where it is not 443, an IPv6 address in
+      // brackets. A reverse proxy picks the site by it.
+      const std::string authority =
+          (host.find(':') != std::string::npos ? "[" + host + "]" : host) +
+          (port == "443" ? std::string() : ":" + port);
+      tls_stream &layer = conn->wss->next_layer();
+      layer.set_deadline_ns(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                (std::chrono::steady_clock::now() + timeout).time_since_epoch())
+                                .count());
+      if (!client_handshake(*this, _auth.outbound_token, *conn->wss, url, authority, target))
+        return false;
+      layer.set_deadline_ns(0);
+#else
+      note_dial_error("this build has no TLS for the relay's WebSocket (libcvc without libcurl "
+                      "7.77 or later), so wss:// cannot be dialed here");
       return false;
+#endif
+    } else {
+      tcp::resolver resolver(_impl->ioc);
+      auto results = resolver.resolve(host, port, ec);
+      if (ec || results.empty())
+        return false;
+      tcp::socket sock(_impl->ioc);
+      asio::connect(sock, results, ec);
+      if (ec)
+        return false;
+      {
+        beast::error_code lec;
+        const auto lep = sock.local_endpoint(lec);
+        if (!lec)
+          conn->local_address = lep.address().to_string();
+      }
+      conn->ws = std::make_unique<websocket::stream<tcp::socket>>(std::move(sock));
+      bound_blocking_writes(conn->ws->next_layer());
+      send_promptly(conn->ws->next_layer());
+      if (!client_handshake(*this, _auth.outbound_token, *conn->ws, url, host, target))
+        return false;
     }
   } catch (const std::exception &) {
     return false;
@@ -1141,13 +1507,18 @@ void state_transport_ws::read_loop(std::shared_ptr<connection> conn) {
       break;
     beast::error_code ec;
     buffer.clear();
-    conn->ws->read(buffer, ec);
+    std::string reason;
+    conn->with_ws([&](auto &s) {
+      s.read(buffer, ec);
+      if (ec == websocket::error::closed) {
+        const auto &r = s.reason().reason;
+        reason.assign(r.data(), r.size());
+      }
+    });
     if (ec) {
       // A relay that closed a dialed connection with a reason (a call's refusal) says it.
-      if (ec == websocket::error::closed && !conn->accepted) {
-        const auto &r = conn->ws->reason().reason;
-        note_refusal(std::string(r.data(), r.size()));
-      }
+      if (ec == websocket::error::closed && !conn->accepted)
+        note_refusal(reason);
       break; // peer closed, or socket closed by stop()
     }
     std::string bytes = beast::buffers_to_string(buffer.data());
@@ -1174,10 +1545,10 @@ void state_transport_ws::read_loop(std::shared_ptr<connection> conn) {
 
 bool state_transport_ws::wake_listener(const std::vector<std::string> &addresses,
                                        unsigned short port) {
-  net::io_context io;
+  asio::io_context io;
   for (const std::string &a : addresses) {
     beast::error_code ec;
-    const net::ip::address ip = net::ip::make_address(a, ec);
+    const asio::ip::address ip = asio::ip::make_address(a, ec);
     if (ec)
       continue;
     tcp::socket s(io);
@@ -1204,14 +1575,14 @@ void state_transport_ws::stop() {
     beast::error_code ec;
     auto ep = _impl->acceptor->local_endpoint(ec);
     if (!ec) {
-      const net::ip::address bound = ep.address();
+      const asio::ip::address bound = ep.address();
       std::vector<std::string> wake;
       if (!bound.is_unspecified()) {
         wake = {bound.to_string()};
       } else if (bound.is_v4()) {
         wake = {"127.0.0.1"};
       } else {
-        net::ip::v6_only only;
+        asio::ip::v6_only only;
         _impl->acceptor->get_option(only, ec);
         if (!ec && !only.value())
           wake = {"127.0.0.1", "::1"};
@@ -1240,11 +1611,7 @@ void state_transport_ws::stop() {
   // (closing the fd alone does not), then close.
   for (auto &c : conns) {
     c->alive.store(false);
-    if (c->ws) {
-      beast::error_code ec;
-      c->ws->next_layer().shutdown(tcp::socket::shutdown_both, ec);
-      c->ws->next_layer().close(ec);
-    }
+    c->shut_socket(/*close=*/true);
   }
 
   if (_impl->accept_thread.joinable())
@@ -2319,6 +2686,26 @@ std::string state_transport_ws::refusal() const {
   return _refusal;
 }
 
+void state_transport_ws::note_dial_error(std::string why) {
+  std::lock_guard<std::mutex> lk(_refusal_mu);
+  _dial_error = std::move(why);
+}
+
+std::string state_transport_ws::dial_error() const {
+  std::lock_guard<std::mutex> lk(_refusal_mu);
+  return _dial_error;
+}
+
+bool state_transport_ws::dials_wss() {
+#if defined(__EMSCRIPTEN__)
+  return true; // the page's WebSocket speaks TLS
+#elif defined(CVC_WS_TLS)
+  return curl_has_tls();
+#else
+  return false;
+#endif
+}
+
 std::shared_ptr<state_call_gate> state_transport_ws::call_gate() const {
   std::lock_guard<std::mutex> lk(_inbound_gate_mu);
   return _call_gate;
@@ -2374,10 +2761,11 @@ void state_transport_ws::refuse_call(connection &c, const std::string &reason,
   // Closed with the reason, on its reader thread: the peer answers the close, and the read loop
   // then ends. One that does not answer is cut at kCallJoinS (ping_loop).
   std::lock_guard<std::mutex> wl(c.write_mu);
-  if (c.ws && c.alive.load()) {
-    beast::error_code ec;
-    c.ws->close(websocket::close_reason(websocket::close_code::policy_error, reason), ec);
-  }
+  if (c.alive.load())
+    c.with_ws([&](auto &s) {
+      beast::error_code ec;
+      s.close(websocket::close_reason(websocket::close_code::policy_error, reason), ec);
+    });
 #endif
   c.alive.store(false);
 }
@@ -3234,16 +3622,14 @@ std::size_t state_transport_ws::reap_idle(std::chrono::milliseconds timeout) {
   // sending; shutdown() wakes its reader's blocked read(), which fires _on_conn_closed (retracting
   // the ghost) and sets reader_done. Same mechanism stop() uses to interrupt a blocked read.
   for (auto &c : snap) {
-    if (!c || !c->alive.load() || !c->ws)
+    if (!c || !c->alive.load() || !c->has_ws())
       continue;
     const std::int64_t last = c->last_rx_ns.load(std::memory_order_relaxed);
     if (last != 0 && (now - last) > to_ns) {
       const std::string *pid = c->peer_id();
       std::fprintf(stderr, "[ws] reaping idle connection node='%s' idle=%.1fs\n",
                    pid ? pid->c_str() : "", static_cast<double>(now - last) / 1.0e9);
-      beast::error_code ec;
-      c->ws->next_layer().shutdown(tcp::socket::shutdown_both, ec);
-      c->ws->next_layer().close(ec);
+      c->shut_socket(/*close=*/true);
       c->alive.store(false);
     }
   }

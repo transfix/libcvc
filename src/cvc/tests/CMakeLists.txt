@@ -3409,6 +3409,14 @@ if(TARGET state_transport_ws_test)
       GTest::gtest_main
   )
   target_compile_features(state_transport_ws_test PRIVATE cxx_std_17)
+  # Its wss:// cases end TLS in front of the relay with OpenSSL, under a certificate made as they
+  # run (local_https_server.h). Without libssl they are left out; without libcvc's wss:// (libcurl)
+  # they skip.
+  find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+  if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+    target_link_libraries(state_transport_ws_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(state_transport_ws_test PRIVATE CVC_WS_TEST_TLS=1)
+  endif()
   list(APPEND TEST_TARGETS state_transport_ws_test)
 endif()
 

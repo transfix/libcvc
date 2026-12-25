@@ -1,6 +1,7 @@
 """Run a relay and a client against it, as the room-call ctests do (src/arisrv/CMakeLists.txt):
 
-    python relay_pair.py --relay ARISRVX --client ARI --scheme grpc|grpcs|ws
+    python relay_pair.py --relay ARISRVX --client ARI --scheme grpc|grpcs|ws|wss
+                         [--wss-cert PEM --wss-key PEM [--wss-path PATH]]
                          [--client-command test|snapshot|...]
                          [--relay-arg A ...] [--client-arg A ...] [--expect REGEX ...]
                          [--client-only [--client-status N] [--client-expect REGEX]]
@@ -26,7 +27,16 @@ REGEX's first group must capture the same text in both outputs (what two ends bo
 --timeout (120) is how long the clients may run, from the client's start: one still running then
 is stopped, which fails the run (keep it under the ctest's TIMEOUT, so what each wrote is
 printed). Every output is printed either way.
+
+--scheme wss puts a TLS proxy in front of the relay's WebSocket port, as a site's reverse proxy
+publishes a relay behind its 443 (the relay serves ws:// alone): it listens on 127.0.0.1 with
+--wss-cert and --wss-key, takes an upgrade of --wss-path (/relay-ws) and hands its bytes to the
+relay, answers any other path 404, and offers ALPN h2 and http/1.1 and refuses a client that picks
+h2. The client dials wss://HOST:PORT/relay-ws (--host localhost, for the test certificate).
 """
+
+import asyncio
+import ssl
 
 import argparse
 import os
@@ -42,7 +52,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--relay", required=True)
     ap.add_argument("--client", required=True)
-    ap.add_argument("--scheme", choices=("grpc", "grpcs", "ws"), default="grpc")
+    ap.add_argument("--scheme", choices=("grpc", "grpcs", "ws", "wss"), default="grpc")
+    ap.add_argument("--wss-cert", default="", help="--scheme wss: the proxy's certificate (PEM)")
+    ap.add_argument("--wss-key", default="", help="--scheme wss: its key (PEM)")
+    ap.add_argument("--wss-path", default="/relay-ws",
+                    help="--scheme wss: the path the proxy upgrades")
     ap.add_argument("--host", default="127.0.0.1", help="the host the client dials")
     ap.add_argument("--client-command", default="test",
                     help="the client's command: test (ari, arix), or snapshot (arigl)")
@@ -89,7 +103,7 @@ def main() -> int:
             if m:
                 port["ws"] = m.group(1)
                 ready.set()
-            if "relay up" in line and a.scheme != "ws":
+            if "relay up" in line and a.scheme not in ("ws", "wss"):
                 ready.set()
         ready.set()
         serving.set()
@@ -98,6 +112,11 @@ def main() -> int:
     reader.start()
     status = 1
     try:
+        if a.scheme == "wss":
+            if not ready.wait(60) or "ws" not in port:
+                print("relay_pair: the relay never listened", file=sys.stderr)
+                return 1
+            port["wss"] = str(start_wss_proxy(a.wss_cert, a.wss_key, a.wss_path, int(port["ws"])))
         if not ready.wait(60) or a.scheme not in port:
             print("relay_pair: the relay never listened", file=sys.stderr)
             return 1
@@ -109,6 +128,8 @@ def main() -> int:
             print("relay_pair: the relay listened but never served its room", file=sys.stderr)
             return 1
         url = f"{a.scheme}://{a.host}:{port[a.scheme]}"
+        if a.scheme == "wss":
+            url += a.wss_path
         env = dict(os.environ)
         for kv in a.client_env:
             name, _, value = kv.partition("=")
@@ -116,7 +137,8 @@ def main() -> int:
         cred_args = []
         if a.client_credential:
             name, _, token = a.client_credential.partition("=")
-            origin = ("https" if a.scheme == "grpcs" else "http") + f"://{a.host}:{port[a.scheme]}"
+            origin = ("https" if a.scheme in ("grpcs", "wss") else "http") + \
+                f"://{a.host}:{port[a.scheme]}"
             policy = os.path.join(tempfile.mkdtemp(prefix="relay-pair-"), "relay.policy")
             with open(policy, "w", encoding="utf-8") as f:
                 f.write(f"allow {origin}\ncredential {name} {origin}\n")
@@ -246,6 +268,63 @@ def main() -> int:
             time.sleep(0.2)
         if "peer" in locals() and peer is not None and peer.poll() is None:
             peer.kill()
+
+
+def start_wss_proxy(cert: str, key: str, path: str, backend: int) -> int:
+    """Start the --scheme wss proxy on its own thread; its port."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+    started = threading.Event()
+    bound = {}
+
+    async def pump(reader, writer):
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    async def serve(reader, writer):
+        try:
+            if writer.get_extra_info("ssl_object").selected_alpn_protocol() == "h2":
+                print("relay_pair: wss proxy: the client chose h2, not http/1.1", flush=True)
+                writer.close()
+                return
+            head = await reader.readuntil(b"\r\n\r\n")
+            first = head.split(b"\r\n", 1)[0].decode("latin-1")
+            print(f"relay_pair: wss proxy: {first}", flush=True)
+            parts = first.split(" ")
+            if len(parts) != 3 or parts[1] != path:
+                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+                             b"Connection: close\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                return
+            up_reader, up_writer = await asyncio.open_connection("127.0.0.1", backend)
+            up_writer.write(head)
+            await up_writer.drain()
+            await asyncio.gather(pump(reader, up_writer), pump(up_reader, writer))
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, ssl.SSLError):
+            writer.close()
+
+    async def main():
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=ctx)
+        bound["port"] = server.sockets[0].getsockname()[1]
+        started.set()
+        async with server:
+            await server.serve_forever()
+
+    threading.Thread(target=lambda: asyncio.run(main()), daemon=True).start()
+    if not started.wait(30):
+        raise RuntimeError("relay_pair: the wss proxy did not start")
+    return bound["port"]
 
 
 if __name__ == "__main__":

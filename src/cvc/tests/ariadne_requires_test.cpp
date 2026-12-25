@@ -18,6 +18,9 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/types.h>
+#ifdef CVC_ENABLE_WS
+#include <cvc/state/state_transport_ws.h> // relay.wss
+#endif
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -122,6 +125,18 @@ TEST(AriadneRequires, CapabilityTokensReadTheHostFacts) {
   EXPECT_FALSE(capability_holds("term.sixel", f));
   EXPECT_FALSE(capability_holds("gl.shaders", f));
   EXPECT_FALSE(capability_holds("no.such.token", f));
+}
+
+// relay.wss is a fact of the build (transfix/libcvc#2093): it holds where a relay's WebSocket
+// dials wss://, natively through libcurl's TLS.
+TEST(AriadneRequires, RelayWssHoldsWhereTheBuildDialsWss) {
+  EXPECT_TRUE(is_capability_token("relay.wss"));
+  HostFacts f;
+#ifdef CVC_ENABLE_WS
+  EXPECT_EQ(capability_holds("relay.wss", f), cvc::state_transport_ws::dials_wss());
+#else
+  EXPECT_FALSE(capability_holds("relay.wss", f));
+#endif
 }
 
 // A Python that has only numpy, as an engine answers the tokens.
