@@ -3221,6 +3221,9 @@ jobs:
   # detach) and exec_pool_test (the weights' larger share, worker_class on the workers only),
   # which every leg runs already. Its cases are required in all three legs: SAN_REQUIRED_S2C,
   # appended as SAN_REQUIRED_S1A is.
+  # Channel flow (docs/roadmap/ARIADNE_STDIO.md IO-1 and IO-1b: a channel's end, capacity, full
+  # policy and tee, both schedulers, parked senders and their admission) adds
+  # state_exec_channel_flow_test to every leg; its router cases are in state_exec_router_test.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -3423,6 +3426,7 @@ jobs:
               ariadne_runtime_test state_lifetime_stress_test stream_test net_ws_client_test
               net_engine_test state_exec_coordinator_test state_exec_stackless_evaluator_test
               state_exec_router_test state_exec_stress_test state_exec_moves_test
+              state_exec_channel_flow_test
             cxx_runs: |
               ariadne_runtime_test: CVC_EXEC_THREADS=4 --gtest_filter=-AppLockManager.*
               state_exec_stackless_evaluator_test: --gtest_filter=NativeSite.*
@@ -3448,6 +3452,7 @@ jobs:
         state_exec_gaps_test state_exec_advanced_integration_test state_exec_deep_data_test
         state_exec_bench_test state_exec_groups_test exec_pool_test stream_test net_ws_client_test
         state_exec_router_test state_exec_stress_test state_exec_moves_test
+        state_exec_channel_flow_test
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test

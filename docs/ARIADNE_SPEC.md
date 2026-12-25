@@ -799,7 +799,7 @@ has `channels:`. **Guide:** §8.
 **Schema:** `$defs/document/properties/channels`. **When:** load steps 5 and 11; start step 7.
 
 The message channels the document's programs use: each a name, or `{channel, shared, global,
-capacity, full}`.
+capacity, full, tee}`.
 
 - At load, every program of the document (`init:`, the residents, `tests:`, `functions:`, key
   bindings and widget handlers) is checked for a channel it does not declare. Under `strict` a
@@ -815,6 +815,13 @@ capacity, full}`.
   undeclared rule's: 1024 messages, `drop`. A bad value warns and is left out. A `global:`
   entry's policy is the application-root channel's. §11.6 says what a send, a receive and a close
   do with a policy.
+- `tee:` is a list of at most 8 channels, each of which gets a copy of every message the channel
+  takes (§11.6). It gives the channel a policy as `capacity:` does. Each is checked at load as a
+  program's channel is, and again when the document starts, whatever `lint.channels` says: one
+  that is not a declared channel, or `/x` a declared global, or that a sandboxed document names at
+  the application root, is left out with a warning. A `tee:` that is not a list, names more than
+  8, a `#` channel, the channel itself, or an empty name warns and is ignored whole; a name given
+  twice is kept once.
 
 A document with no `channels:` is not checked. **Guide:** §8.
 
@@ -4439,6 +4446,18 @@ Each reads and writes one node with no other write between: not another program,
   A channel that is empty takes any one message, so a message larger than a byte capacity still
   passes, alone. Only a program's send is refused or made to wait: a host's post, or a send from
   another execution group, is dropped and counted when the channel is full.
+- **A channel's tee** (§8.1's `tee:`). Each message the channel takes, when a send queues it or
+  hands it to a receiver or when a waiting sender goes on, is copied to each target, as a message
+  of its own; a message dropped, refused or sent to a closed channel makes none. A copy goes one
+  hop: the target's own `tee:` does not copy it. The target's policy settles the copy: a full
+  `drop` or `refuse` target drops it and counts it in its `dropped`. A full `wait` target in the
+  channel's execution group makes a program's `msg-send` wait until the channel and the target
+  both have room, as a full `wait` channel does, time limit included; waiting senders go on in the
+  order they began to wait, across the channel and its targets. A host's post, a send from another
+  execution group, and a target in another group never wait: a full `wait` target drops the copy
+  and counts it. A full channel whose own `full` is `drop` or `refuse` answers at once, as it
+  would with no `tee:`, whatever its targets hold. A close of the
+  channel leaves its targets open; a close of a `wait` target lets the senders it held go on.
 - **A channel's end** (`msg-close`). The code is one of `room-stream-close`'s: `done` (the
   default), `refused`, `flow`, `gone`, `limit` or `error`; any other is a `ValueError`. A
   runtime channel (`#`) can't be closed. After a close:
@@ -4455,7 +4474,8 @@ Each reads and writes one node with no other write between: not another program,
   with no policy until declared, when it is loaded again or unloaded: an end or a policy doesn't
   outlive its document. A `global:` channel's stays.
 - `msg-stats` gives `queued`, `bytes` (the queued payloads' bytes), `capacity`, `unit`
-  (`"messages"` or `"bytes"`), `full`, `declared`, `closed`, `code` and `reason` (nil while
+  (`"messages"` or `"bytes"`), `full`, `copies` (how many targets its `tee:` copies to),
+  `declared`, `closed`, `code` and `reason` (nil while
   open); a channel with a policy or an end adds `sent`, `dropped`, `refused`, `waited` and
   `senders` (waiting now). A channel whose home is another execution group gives `remote #t` and
   only its `queued`, as `msg-pending` does.

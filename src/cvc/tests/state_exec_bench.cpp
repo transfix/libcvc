@@ -6726,6 +6726,71 @@ std::vector<scenario> make_scenarios() {
   }
   {
     scenario sc;
+    sc.name = "msg.tee";
+    sc.what = "one producer sending m messages of `bytes` bytes on a channel whose tee copies each "
+              "to k channels (IO-1b), each read by its own consumer; the channel and its copies "
+              "are capacity 64, full: wait, so the slowest reader paces the producer: ns per "
+              "send against k, and what each copy adds";
+    sc.executors = both_sched;
+    sc.sizes = {
+        {"k", {"0", "1", "8"}}, {"bytes", {"16", "65536"}}, {"m", {"2000"}}, {"driver", {"spin"}}};
+    sc.smoke = {{"k", {"0", "2"}}, {"bytes", {"16"}}, {"m", {"50"}}, {"driver", {"spin"}}};
+    sc.async_only = {"driver"};
+    add_policy_and_locks(sc);
+    sc.run = [](point_ctx &pc) {
+      const int64_t k = pc.i("k"), mm = pc.i("m"), nbytes = std::max<int64_t>(1, pc.i("bytes"));
+      const auto reader = [&](const std::string &ch) {
+        return "(begin (set c 0) (while (< c " + istr(mm) + ") (begin (msg-recv \"" + ch +
+               "\") (set c (+ c 1)))) c)";
+      };
+      std::vector<std::string> src, expect, copies;
+      for (int64_t j = 0; j < k; ++j) {
+        copies.push_back("bench.tee" + istr(j));
+        src.push_back(reader(copies.back()));
+        expect.push_back(istr(mm));
+      }
+      src.push_back(reader("bench.q"));
+      expect.push_back(istr(mm));
+      src.push_back(loop_src(mm, "(set p (bench-payload))", "(msg-send \"bench.q\" p)", "i"));
+      expect.push_back(istr(mm));
+      se::channel_flow_policy paced;
+      paced.capacity = 64;
+      paced.full = se::channel_full::wait;
+      se::channel_flow_policy primary = paced;
+      primary.copies = copies;
+      const std::string payload(static_cast<std::size_t>(nbytes), 'x');
+      const world_opts wo = world_opts::of(pc);
+      auto app = make_app();
+      pc.reps([&](meter &m, rep_out &o) {
+        world w(pc.executor, app.get(), wo);
+        se::builtins::register_fn(w.env, "bench-payload", [&](std::span<const se::value_t>) {
+          return se::value_t(payload);
+        });
+        for (const std::string &c : copies)
+          if (!w.ictx.sched->declare_channel(c, paced)) {
+            o.fail("declare_channel refused " + c);
+            return;
+          }
+        if (!w.ictx.sched->declare_channel("bench.q", primary)) {
+          o.fail("declare_channel refused bench.q");
+          return;
+        }
+        run_flood(w, pc, m, o, src, expect, "extend", true);
+        for (const std::string &c : copies)
+          if (const se::channel_stats st = w.ictx.sched->get_channel_stats(c);
+              st.sent != static_cast<uint64_t>(mm)) {
+            o.fail(c + " took " + std::to_string(st.sent) + " copies, not " + istr(mm));
+            return;
+          }
+        o.iterations = mm;
+        o.extra.d("ns_per_send", double(m.wall()) / double(mm))
+            .d("copies_per_s", double(k * mm) * 1e9 / double(m.wall()));
+      });
+    };
+    all.push_back(std::move(sc));
+  }
+  {
+    scenario sc;
     sc.name = "msg.ingress";
     sc.what = "t native threads calling async_scheduler::post_message (the thread-safe entry) "
               "into r parked receivers: messages/s and post->receive latency (the ingress "

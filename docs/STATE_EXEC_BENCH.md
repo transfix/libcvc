@@ -874,6 +874,12 @@ Kernels that run `parallel_for` over `app.computePool()`:
   channel, no gate (a send to a receiver that isn't parked queues): `extra.ns_per_delivery`.
 - `ingress`: `t` native threads (1, 4) calling `async_scheduler::post_message`, the thread-safe
   entry, into `r` parked receivers: `extra.messages_per_s` and `extra.post_to_receive_ns`.
+- `tee`: one producer sends `m` (2000) messages of `bytes` (16, 65536) bytes on `bench.q`, whose
+  policy copies each to `k` (0, 1, 8) channels (IO-1b's `tee:`, `channel_flow_policy::copies`),
+  each read by its own consumer, as `bench.q` is. The channel and its copies are declared
+  capacity 64, `full: wait`, so the slowest reader paces the producer and the copies stay
+  bounded. `extra.ns_per_send` against `k` is what the copies add; `extra.copies_per_s` counts
+  them. A run fails if a copy target took fewer than `m` copies.
 
 All of them take the `policy` and `locks` keys (`sched.single.*`).
 
