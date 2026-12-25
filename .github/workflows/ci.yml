@@ -3327,6 +3327,8 @@ jobs:
               state_exec_scheduler_test: OK ] SchedulerStop.HZ14_StopFromAnotherThreadEndsRun
               state_exec_async_test: OK ] AsyncSchedulerStop.HZ14_StopFromAnotherThreadEndsSyncRun
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
+              stdio_edge_test: OK ] StdioEdge.ShutdownWithTheReaderBlockedOnStdinReturns
+              stdio_edge_test: OK ] StdioEdge.StopReaderEndsABlockedReadAndReadsNoMore
           # No vptr check: it references the typeinfo of every polymorphic class it checks.
           # Jolt is built without RTTI, as are the two libcvc files that subclass its classes
           # (src/cvc/CMakeLists.txt), so that typeinfo exists nowhere and libcvc.so fails to

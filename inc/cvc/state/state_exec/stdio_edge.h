@@ -127,9 +127,16 @@ public:
 
   // --- stdin ---
 
-  /// Start the reader. Once; later calls do nothing.
+  /// Start the reader. Once; later calls do nothing, as do calls after stop_reader.
   void start_reader();
   bool reader_started() const;
+  /// Stop the reader (a program closed stdin): it reads no more, even when it is blocked in a
+  /// read, and what it read and wasn't taken is dropped. Once; shutdown() does it too. A reader
+  /// that doesn't return within about a second is left to finish on its own (reader_detached).
+  void stop_reader();
+  /// Whether a stop left the reader running, its wake (the wake pipe, CancelSynchronousIo)
+  /// having failed to end its read (tests).
+  bool reader_detached() const;
   /// Move the messages read so far to the back of `out`; the reader then reads ahead again.
   /// The number moved.
   std::size_t take_input(std::deque<std::string> &out);
@@ -164,6 +171,19 @@ private:
   std::shared_ptr<shared> s_;
 };
 
+/// What run_with_stdio did (tests and a host's diagnostics).
+struct stdio_run_stats {
+  /// Process steps taken.
+  std::uint64_t steps = 0;
+  /// Times nothing moved and the loop waited in the scheduler.
+  std::uint64_t idle_waits = 0;
+  /// Waits that ran their whole 50 ms bound with no wake, after which the pump found work
+  /// waiting: input read, or room in an output's queue, that nothing told the loop of. The edge
+  /// wakes the loop for each line read and each write done, so these stay near zero however slow
+  /// the consumer or producer is.
+  std::uint64_t stalls = 0;
+};
+
 /// Run `sched` until nothing is left to run, with `pump`'s keys on `edge`, then drain stdout and
 /// stderr into it and wait until they are written (no time bound, IO-Q5 (a)). The processes'
 /// binding is the caller's to set (pump.binding(), on the execute_options it starts them with).
@@ -173,8 +193,10 @@ private:
 /// queue has room; an output that went gone closes its channel `gone`, and the input's end
 /// closes stdin `done`. When neither the slice nor the pump moved anything, it waits in the
 /// scheduler until a post (the edge's wake posts one, as other threads' commands do), the next
-/// sleeper's deadline, or 50 ms. The process steps taken.
-std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge);
+/// sleeper's deadline, or 50 ms. A program that closes stdin stops the reader. The process steps
+/// taken; `stats`, when given, gets what the loop did.
+std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
+                             stdio_run_stats *stats = nullptr);
 
 } // namespace cvc::state_exec
 

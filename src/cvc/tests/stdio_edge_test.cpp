@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -105,6 +106,39 @@ struct pipe_feeder {
       t.join();
   }
 };
+
+// The sanitizer jobs set CVC_LOCKS_SANITIZER=1; their builds run several times slower.
+bool under_sanitizer() {
+  const char *v = std::getenv("CVC_LOCKS_SANITIZER");
+  return v && *v && std::string(v) != "0";
+}
+
+// Write `s` in `chunk`-byte pieces with `pause` after each: a slow producer.
+bool put_slowly(int fd, const std::string &s, std::size_t chunk, std::chrono::milliseconds pause) {
+  for (std::size_t at = 0; at < s.size(); at += chunk) {
+    if (!put(fd, s.substr(at, chunk)))
+      return false;
+    std::this_thread::sleep_for(pause);
+  }
+  return true;
+}
+
+// Everything until EOF, read `chunk` bytes at a time with `pause` after each: a slow consumer.
+std::string slurp_slowly(int fd, std::size_t chunk, std::chrono::milliseconds pause) {
+  std::string out;
+  std::vector<char> buf(chunk);
+  for (;;) {
+#if defined(_WIN32)
+    const int n = _read(fd, buf.data(), static_cast<unsigned>(buf.size()));
+#else
+    const auto n = ::read(fd, buf.data(), buf.size());
+#endif
+    if (n <= 0)
+      return out;
+    out.append(buf.data(), static_cast<std::size_t>(n));
+    std::this_thread::sleep_for(pause);
+  }
+}
 
 // Everything until EOF.
 std::string slurp(int fd) {
@@ -304,8 +338,27 @@ TEST(StdioEdge, ShutdownWithTheReaderBlockedOnStdinReturns) {
   edge->start_reader();
   std::this_thread::sleep_for(20ms); // in its read
   const auto t0 = std::chrono::steady_clock::now();
+  edge->shutdown();
+  const auto took = std::chrono::steady_clock::now() - t0;
+  // The wake pipe (POSIX) or CancelSynchronousIo (Windows) ended the read: the reader was joined,
+  // not left behind after the second shutdown gives it.
+  EXPECT_FALSE(edge->reader_detached()) << "the reader's read was never woken";
+  EXPECT_LT(took, 900ms);
   edge.reset();
-  EXPECT_LT(std::chrono::steady_clock::now() - t0, 10s);
+}
+
+TEST(StdioEdge, StopReaderEndsABlockedReadAndReadsNoMore) {
+  os_pipe in, out;
+  stdio_edge edge(pipes(in.r, out.w, out.w));
+  edge.start_reader();
+  std::this_thread::sleep_for(20ms); // in its read
+  edge.stop_reader();
+  EXPECT_FALSE(edge.reader_detached());
+  ASSERT_TRUE(put(in.w, "after the stop\n"));
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(edge.input_held(), 0u) << "a stopped reader reads nothing more";
+  in.close_w();
+  EXPECT_EQ(slurp(in.r), "after the stop\n");
 }
 
 // --- the writer ---
@@ -419,6 +472,11 @@ protected:
   intrinsics_context ictx;
   environment_ptr env;
   os_pipe in, out, err;
+  // A slow consumer of stdout and a slow producer of stdin: 0 is as fast as the pipe goes.
+  std::chrono::milliseconds out_pause{0}, in_pause{0};
+  std::size_t in_chunk = 4096;
+  stdio_run_stats stats;
+  bool fed_all = false; // the feeder wrote all of its input before the pipe's reader left
 
   void SetUp() override {
     sched.set_watch_root(&cvc::state::instance(app));
@@ -451,12 +509,15 @@ protected:
     o.in_console = false;
     result r;
     std::thread feeder([&] {
-      put(in.w, input);
+      fed_all =
+          in_pause.count() > 0 ? put_slowly(in.w, input, in_chunk, in_pause) : put(in.w, input);
       in.close_w();
     });
     std::thread out_reader, err_reader;
     if (read_out)
-      out_reader = std::thread([&] { r.out = slurp(out.r); });
+      out_reader = std::thread([&] {
+        r.out = out_pause.count() > 0 ? slurp_slowly(out.r, 65536, out_pause) : slurp(out.r);
+      });
     err_reader = std::thread([&] { r.err = slurp(err.r); });
     {
       stdio_edge edge(o);
@@ -465,7 +526,7 @@ protected:
       opts.env = env;
       opts.stdio = pump.binding();
       const int pid = sched.execute(script, opts);
-      run_with_stdio(sched, pump, edge);
+      run_with_stdio(sched, pump, edge, &stats);
       r.info = sched.get_process_info(pid);
       r.value = sched.get_result(pid);
     }
@@ -526,9 +587,85 @@ TEST_F(RunWithStdio, TheReaderStartsOnlyWhenStdinIsFirstUsed) {
   EXPECT_EQ(slurp(in.r), "keep me\n") << "a script that never reads consumes no input";
 }
 
+TEST_F(RunWithStdio, ABufferAtATimeToASlowConsumerNeverStalls) {
+  // About 13 buffers of stdout to a consumer that takes 64 KiB every 10 ms: the script parks on
+  // the full channel each time, and the writer's room wakes the loop. Without that wake each
+  // buffer would wait out the loop's 50 ms bound (a stall), with the same output.
+  out_pause = 10ms;
+  const result r = run(R"S((begin
+    (set line "x")
+    (set k 0)
+    (while (< k 12) (begin (set line (str-concat line line)) (set k (+ k 1))))
+    (set line (str-concat line "\n"))
+    (set i 0)
+    (while (< i 200) (begin (msg-send "stdout" line) (set i (+ i 1))))
+    "done"))S",
+                       "");
+  ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
+  EXPECT_EQ(r.out.size(), 200u * 4097u);
+  EXPECT_GT(stats.idle_waits, 0u) << "the consumer is slow enough that the loop waits";
+  EXPECT_LE(stats.stalls, 1u) << "of " << stats.idle_waits << " waits";
+}
+
+TEST_F(RunWithStdio, ALineAtATimeFromASlowProducerNeverStalls) {
+  // Input that comes 4 KiB every 10 ms: read-line parks for each piece, and the reader's line
+  // wakes the loop. Without that wake each piece would wait out the 50 ms bound.
+  std::string input;
+  for (int i = 0; i < 2000; ++i)
+    input += "a line of input number " + std::to_string(i) + "\n"; // about 56 KiB
+  in_pause = 10ms;
+  const result r = run(R"S((begin
+    (set l (read-line))
+    (while l (begin (msg-send "stdout" l) (set l (read-line))))
+    "done"))S",
+                       input);
+  ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
+  EXPECT_EQ(r.out, input);
+  EXPECT_GT(stats.idle_waits, 0u) << "the producer is slow enough that the loop waits";
+  EXPECT_LE(stats.stalls, 1u) << "of " << stats.idle_waits << " waits";
+}
+
+TEST_F(RunWithStdio, AWakeLeftQueuedDoesNotStopALaterRun) {
+  // The writer's wakes during the exit drain post queries no pass of the loop takes; one applied
+  // in a later run of the scheduler must not stop that run.
+  out_pause = 5ms;
+  const result r = run(R"S((begin
+    (set line "y")
+    (set k 0)
+    (while (< k 12) (begin (set line (str-concat line line)) (set k (+ k 1))))
+    (set line (str-concat line "\n"))
+    (set i 0)
+    (while (< i 100) (begin (msg-send "stdout" line) (set i (+ i 1))))
+    0))S",
+                       "");
+  ASSERT_TRUE(r.value);
+  execute_options opts;
+  opts.env = env;
+  const int pid =
+      sched.execute(std::string("(begin (set n 0) (while (< n 200) (set n (+ n 1))) n)"), opts);
+  sched.run(std::nullopt, 5.0);
+  const std::optional<value_t> v = sched.get_result(pid);
+  ASSERT_TRUE(v) << "the later run stopped before its process ended";
+  EXPECT_EQ(to_string(*v), "200");
+}
+
+TEST_F(RunWithStdio, AProgramThatClosesStdinStopsTheReader) {
+  // A program that reads a line and closes stdin: the edge reads no more (the pipe's writer is
+  // left waiting, then gets EPIPE when the run ends), and the loop doesn't spin on input it
+  // throws away.
+  std::string input;
+  for (int i = 0; i < 40000; ++i)
+    input += "more input that nobody will read " + std::to_string(i) + "\n"; // about 1.5 MiB
+  const result r = run(R"S((begin (set l (read-line)) (msg-close "stdin") (sleep 0.3) l))S", input);
+  ASSERT_TRUE(r.value) << (r.info && r.info->exit_error ? *r.info->exit_error : "");
+  EXPECT_EQ(to_string(*r.value), "\"more input that nobody will read 0\\n\"");
+  EXPECT_FALSE(fed_all) << "the edge read the whole input after the program closed stdin";
+}
+
 TEST_F(RunWithStdio, ManyPrintsReachASlowConsumerWhole) {
   // More than a few buffers of stdout: the script parks on the full channel, and the writer's
   // room wakes the loop.
+  out_pause = 2ms;
   const result r = run(R"S((begin
     (set i 0)
     (while (< i 50000) (begin (print i) (set i (+ i 1))))
@@ -580,8 +717,12 @@ TEST_F(RunWithStdio, StdinBytesGivesBytesChunks) {
 TEST_F(RunWithStdio, ASleepingScriptStillRunsOnTime) {
   const auto t0 = std::chrono::steady_clock::now();
   const result r = run(R"S((begin (sleep 0.2) (print "woke") 1))S", "");
+  const auto took = std::chrono::steady_clock::now() - t0;
   EXPECT_EQ(r.out, "\"woke\"\n") << "print shows a string as to_string does, quoted";
-  EXPECT_GE(std::chrono::steady_clock::now() - t0, 200ms);
+  EXPECT_GE(took, 200ms);
+  // The loop's waits end at the sleeper's deadline, not 50 ms past it.
+  EXPECT_LT(took, under_sanitizer() ? 1000ms : 245ms);
+  EXPECT_EQ(stats.stalls, 0u);
 }
 
 } // namespace

@@ -16,7 +16,9 @@
 // What it holds, beyond not crashing:
 // - lines and bytes mode: the messages rejoin to exactly the input (R1); none is longer than the
 //   maximum; in lines mode each but the last ends in '\n' or is exactly the maximum long;
-// - a console: no message holds a CRLF, and nothing after a ^Z line arrives;
+// - a console: the messages are exactly the input's lines (cut as lines mode cuts them) with the
+//   run of CRs before each line's LF dropped, up to the first line that is ^Z alone, which ends
+//   the input; so no message ends in a CRLF, and nothing after a ^Z line arrives;
 // - the escaper: escaping the chunks one at a time gives what escaping the whole gives, so a CR
 //   before an LF and a character split across chunks come out as they would whole; and the
 //   output holds no C0 or C1 control but '\n' and '\t' and a CR before an LF.
@@ -66,6 +68,31 @@ std::vector<std::string_view> pieces(std::string_view text, std::string_view cut
   return out;
 }
 
+// What a console's lines are, written from the rules rather than the splitter: `text` cut as lines
+// mode cuts it (at each LF, or at `max` bytes), each line's run of CRs before its LF dropped, and
+// nothing from the first line that is then ^Z alone ("\x1a\n" or "\x1a").
+std::vector<std::string> console_reference(std::string_view text, std::size_t max) {
+  std::vector<std::string> lines;
+  std::size_t at = 0;
+  while (at < text.size()) {
+    const std::size_t nl = text.find('\n', at);
+    const std::size_t end =
+        nl != std::string_view::npos && nl - at < max ? nl + 1 : std::min(at + max, text.size());
+    std::string line(text.substr(at, end - at));
+    at = end;
+    if (line.back() == '\n') {
+      std::size_t first_cr = line.size() - 1;
+      while (first_cr > 0 && line[first_cr - 1] == '\r')
+        --first_cr;
+      line.erase(first_cr, line.size() - 1 - first_cr);
+    }
+    if (line == "\x1a\n" || line == "\x1a")
+      break;
+    lines.push_back(std::move(line));
+  }
+  return lines;
+}
+
 void check_splitter(std::string_view text, std::string_view cuts, bool bytes, bool console,
                     std::size_t max) {
   cvc::state_exec::stdio_splitter split(bytes, max, console);
@@ -95,6 +122,7 @@ void check_splitter(std::string_view text, std::string_view cuts, bool bytes, bo
     require(joined == text);
   } else {
     require(joined.size() <= text.size()); // CRs dropped, and what follows a ^Z line
+    require(msgs == console_reference(text, max));
   }
 }
 

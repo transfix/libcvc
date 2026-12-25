@@ -249,7 +249,8 @@ struct stdio_edge::shared {
   std::condition_variable cv; // the reader's room, the writer's work, flush's end, the reader's end
   // stdin
   bool reader_started = false;
-  bool reader_done = false; // the reader thread has returned
+  bool reader_done = false;     // the reader thread has returned
+  bool reader_detached = false; // it didn't return in time, and was left to finish on its own
   bool in_eof = false;
   bool stopping = false;
   std::deque<std::string> in_msgs;
@@ -729,11 +730,25 @@ void stdio_edge::shutdown() {
     const bool done = s_->reader_done;
     lock.unlock();
 #endif
-    if (done)
+    if (done) {
       s_->reader.join();
-    else
+    } else {
       s_->reader.detach();
+      std::lock_guard<std::mutex> relock(s_->m);
+      s_->reader_detached = true;
+    }
   }
+#endif
+}
+
+void stdio_edge::stop_reader() {} // IO-2b review: not yet
+
+bool stdio_edge::reader_detached() const {
+#if CVC_STDIO_EDGE_THREADS
+  std::lock_guard<std::mutex> lock(s_->m);
+  return s_->reader_detached;
+#else
+  return false;
 #endif
 }
 
@@ -819,7 +834,8 @@ struct stdio_loop {
 };
 } // namespace
 
-std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge) {
+std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edge,
+                             stdio_run_stats *stats) {
   constexpr std::uint64_t kSliceSteps = 20000;
   constexpr double kIdleWait = 0.05;
   // The edge's threads wake this loop by posting a query that ends the run it is in (or the next
@@ -839,11 +855,18 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
     ~unwake() { e.set_wake(nullptr); }
   } unwake_on_exit{edge};
 
+  stdio_run_stats counted;
+  stdio_run_stats &st = stats ? *stats : counted;
+  st = {};
   stdio_loop loop{sched, pump, edge};
   std::uint64_t taken = 0;
+  bool waited_out = false; // the last wait ran its whole bound with no wake
   for (;;) {
     posted->store(false);
     const bool moved = loop.once();
+    if (waited_out && moved)
+      ++st.stalls; // work was waiting, and nothing woke the loop for it
+    waited_out = false;
     if (!sched.has_runnable())
       break;
     // A bounded slice returns at once when nothing is ready, so the pump runs after it.
@@ -859,8 +882,15 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
       wait = std::clamp(
           std::chrono::duration<double>(*next - std::chrono::steady_clock::now()).count(), 0.0,
           kIdleWait);
-    if (wait > 0)
-      taken += sched.run_steps(std::nullopt, wait);
+    if (wait > 0) {
+      ++st.idle_waits;
+      const auto t0 = std::chrono::steady_clock::now();
+      const std::uint64_t in_wait = sched.run_steps(std::nullopt, wait);
+      taken += in_wait;
+      waited_out =
+          in_wait == 0 && wait >= kIdleWait && !posted->load() &&
+          std::chrono::steady_clock::now() - t0 >= std::chrono::duration<double>(kIdleWait);
+    }
   }
   // Every process has ended: what stdout and stderr hold goes out, however long the consumer
   // takes (IO-Q5 (a)).
@@ -876,6 +906,7 @@ std::uint64_t run_with_stdio(scheduler &sched, stdio_pump &pump, stdio_edge &edg
     edge.flush();
   }
   edge.flush();
+  st.steps = taken;
   return taken;
 }
 
