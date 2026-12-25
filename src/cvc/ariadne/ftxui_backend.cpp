@@ -1628,6 +1628,11 @@ struct FtxuiBackend::Impl {
   // A walk only an event drives (feed): its tree is never drawn, so a canvas changed since the last
   // drawn walk keeps the picture it has until the next one.
   bool feeding = false;
+  // Whether the last drawn walk saw a terminal without colour (FTXUI's Palette1; -1: none drawn
+  // yet). A walk only an event drives builds the tree that walk drew, so it asks this, not FTXUI:
+  // a headless draw sets FTXUI's palette for its walk only (PaletteScope; tvision's full colour),
+  // and under NO_COLOR a press would otherwise meet a canvas's text form, not the cells it hit.
+  int drawn_mono = -1;
   struct Feeding {
     Impl &m;
     explicit Feeding(Impl &i) : m(i) { m.feeding = true; }
@@ -3476,6 +3481,8 @@ Capabilities FtxuiBackend::capabilities() const {
 
 void FtxuiBackend::begin_frame() {
   Impl &m = *m_;
+  if (!m.feeding)
+    m.drawn_mono = fx::Terminal::ColorSupport() == fx::Terminal::Color::Palette1 ? 1 : 0;
   m.main_bg.clear(); // §5.31 drawn again this frame, or not at all
   m.stack.clear();
   m.stack.emplace_back(); // the root list
@@ -6298,8 +6305,10 @@ FtxuiBackend::Options::ImageColor FtxuiBackend::image_mode() const {
   const ImageMode md = m_->mode();
   if (md != ImageMode::Auto)
     return md;
-  return fx::Terminal::ColorSupport() == fx::Terminal::Color::Palette1 ? ImageMode::Mono
-                                                                       : ImageMode::Color;
+  const bool mono = m_->feeding && m_->drawn_mono >= 0
+                        ? m_->drawn_mono == 1
+                        : fx::Terminal::ColorSupport() == fx::Terminal::Color::Palette1;
+  return mono ? ImageMode::Mono : ImageMode::Color;
 }
 
 int FtxuiBackend::cell_pixel_width() const { return m_->cell_w(); }

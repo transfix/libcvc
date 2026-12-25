@@ -870,7 +870,9 @@ a circle on a 7 × 17 cell, `fill:` in a window, two apps on their own threads, 
 menu, only the cells being the canvas, a short line hit where it is drawn, the default text's
 colour, a huge size cut, `fill:` in percent columns and in a row cut at the window's edge), and
 the core's hit through a reported box, the revision through a link, `fill:`'s box going back to
-`size:` and a frame with no box hit in `size:`'s.
+`size:` and a frame with no box hit in `size:`'s. The ctest `ariadne_canvas_test_no_color` runs the
+terminal cases again under `NO_COLOR`: a walk only an event drives takes the colour depth of the
+walk last drawn, not FTXUI's (a headless draw sets FTXUI's palette for its own walk only).
 
 **CV4, ImGui and the browser.** `canvas_imgui.cpp` (section 6). Tests: `cvcgl_imgui_canvas.cpp`
 (pixels sampled inside and outside shapes of each kind, a gradient's two ends, a hairline at two
