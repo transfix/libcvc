@@ -11018,6 +11018,10 @@ relay:
     `entity_<id>` in the main scene (past 32 of them they are drawn at scale under
     `room_entities`, the nearest 8 as nodes of their own), with its name floating over it in the
     main view only.
+  - Their names, teams and looks are tree state, the room's `conf.rooms.<room>.entities`
+    section; their poses are not. A server program with a read scope (`host.read_scope`, §9.8.5)
+    must let its watchers read that section, or they draw the vehicles unnamed (`~e<id>`), as
+    `team0`, in one colour, and `track: "entity:<name>"` finds none.
   - The relay sends a watcher every entity, wherever it is, at the rate it sends a participant
     the entities near it: the cost grows with the world's vehicles (12 are cheap, thousands are
     not). There is no area of interest for a watcher yet.
@@ -11187,9 +11191,12 @@ def scope(principal):                 # sync and quick
   - a delete of each subtree it could read and no longer can (a node above a path it can still
     read stays);
   - then one snapshot of what it can newly read.
-- **Not scoped.** Conference media and avatar poses are link-level, not tree state, so they are not
-  scoped. A blob a client fetches by its digest is not checked either; a client learns a digest
-  only from an entry it may read.
+- **Not scoped.** Conference media and avatar and entity poses are link-level, not tree state, so
+  they are not scoped. The room's entities' names, teams and looks are tree state
+  (`conf.rooms.<room>.entities`): a scope that leaves them out leaves a `relay:` block's
+  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A blob a
+  client fetches by its digest is not checked either; a client learns a digest only from an entry
+  it may read.
 - **Rules.**
   - It needs `host.authenticate`. Without it, a program fails to start, and `arisrvx check` reports
     it.
