@@ -790,7 +790,11 @@ subtree was deleted gets nothing (the clock does not make it again).
 written in the same scopes when it changes, from `post_input`'s key-downs (not a repeat, not a
 key the host's UI took) and key-ups, at most 64. `Runtime::post_focus_lost()` lets every key go;
 no host calls it yet (arigl's `SdlInput` reports no window focus, the terminals see none), so a
-key released in another window stays held there until it is pressed and released again.
+key released in another window stays held there until it is pressed and released again. Once
+SH20 lands, a mount's list follows the focus: it is written the held keys as its application starts
+to take key-downs (it has the focus and holds `delegate.keys`, no modal prompt but its own shows,
+and no text field outside it has the keyboard), then each change, and `[]` once as that stops
+([ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md), rule F7).
 
 Tests: `ariadne_canvas_test.cpp` (the widget, the loader, the text form, two apps on two threads,
 a `repeat:`, a mounted fragment, the context menu, and the clock and keys) and
