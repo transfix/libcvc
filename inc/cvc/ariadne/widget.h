@@ -309,6 +309,9 @@ struct HostRequirement {
   std::string name;
   bool optional = false;
   std::vector<std::string> origins;
+  // proc.run's (docs/roadmap/ARIADNE_STDIO.md 5.10): the programs, or the host's lines as written,
+  // it asks to run ({name: proc.run, programs: [...]}).
+  std::vector<std::string> programs;
 };
 
 struct MountGrants;      // grants.h: a mount's asks and grants, and the input it holds for them

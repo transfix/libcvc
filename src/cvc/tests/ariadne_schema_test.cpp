@@ -496,6 +496,9 @@ const char *const kValid[] = {
     // world:
     "requires: [wasm]\nwasm: guest.wat\nroot:\n  - text: hi\n",
     "relay: grpc://localhost:50051\nroot:\n  - text: hi\n",
+    // proc.run (ARIADNE_STDIO.md 5.10): asked for with its programs, granted with a list
+    "requires:\n  - {name: proc.run, programs: [\"git status --short\", convert]}\n"
+    "root:\n  - load: tool.ari\n    grants: [{proc.run: [git]}, extend.tray]\n",
     "server:\nworld:\nroot:\n  - text: hi\n",
     "wasm: {module: guest.wat, export: [echo]}\nrelay: {url: grpc://localhost:50051}\n"
     "server: {}\nworld: {}\n",

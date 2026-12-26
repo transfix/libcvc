@@ -99,6 +99,7 @@
 #include <cvc/ariadne/keys.h>   // split_keys, MouseControls
 #include <cvc/ariadne/loader.h> // load_string, LoadResult
 #include <cvc/ariadne/media_player.h> // §5.13 the play policy (--media-play)
+#include <cvc/ariadne/proc_host.h>    // --proc-*: proc-run (ARIADNE_STDIO.md 5.10)
 #include <cvc/ariadne/stream/stream_view.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/uri.h>            // register_cvc_uri_handler: the Network cache window
@@ -2059,6 +2060,34 @@ bool describe_gl(cvc::gl::SceneRenderer &view, std::string &out) {
   return true;
 }
 
+// ARIADNE_STDIO.md 5.10 --proc-*: programs turned on for `app` (enable_proc), --proc-allow-any and
+// each `*` line said on stderr now, and again when this ends, with how many programs ran (not for
+// a check, which runs none). "" or why the flags were refused.
+struct ProcReport {
+  cvc::app &app;
+  const ari::HostOptions &o;
+  std::vector<std::string> warned;
+  bool on = false;
+  std::string enable() {
+    if (std::string error = ari::enable_proc(app, o.proc); !error.empty())
+      return error;
+    const ari::ProcHostStatus st = ari::proc_host_status(app);
+    on = st.enabled;
+    warned = ari::proc_warnings(st, "arigl", o.doc);
+    for (const std::string &w : warned)
+      std::fprintf(stderr, "%s\n", w.c_str());
+    return std::string();
+  }
+  ~ProcReport() {
+    if (!on || o.command == "check")
+      return;
+    for (const std::string &w : warned)
+      std::fprintf(stderr, "%s\n", w.c_str());
+    std::fprintf(stderr, "arigl: %s: %s\n", o.doc.c_str(),
+                 ari::proc_starts_line(ari::proc_host_status(app)).c_str());
+  }
+};
+
 int print_info(ari::HostInfo info, const ari::HostOptions &o) {
   if (!o.doc.empty()) {
     std::fprintf(stderr,
@@ -2157,6 +2186,17 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     std::fprintf(stderr, "arigl: %s\n", error.c_str());
     return 2;
   }
+  ProcReport proc{app, o};
+  if (const std::string error = proc.enable(); !error.empty()) {
+    std::fprintf(stderr, "arigl: %s\n", error.c_str());
+    return 2;
+  }
+  // While the document runs, the window's title says it may run any program (5.10).
+  if (!offscreen && ari::proc_allows_any(app))
+    if (vtkRenderWindow *w = view.renderWindow())
+      w->SetWindowName(
+          (std::string(w->GetWindowName() ? w->GetWindowName() : "arigl") + " (runs any program)")
+              .c_str());
   // ARIADNE_SHELL.md 4.13 a run keeps what the document's saved: names (not a snapshot or a
   // check): the owner-only file natively, localStorage in the browser.
   if (o.command == "run" && o.saved_settings)
@@ -2627,6 +2667,10 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       std::fprintf(stderr, "arigl: %s\n", live.error().c_str());
       return 2;
     }
+    for (const std::string &w : proc.warned) // 5.10: to the log too, and each start and exit
+      live.log(w);
+    const std::shared_ptr<void> proc_log =
+        ari::log_proc_events(app, [&live](const std::string &line) { live.log(line); });
     rt.app_runtime().set_warning_listener([&live](const std::string &w) { live(w); });
     // The listener and the input pump point at this loop's locals (live, sdl): take them back
     // when it ends, however it ends, so no later frame calls into what has gone.
@@ -2817,6 +2861,10 @@ ari::TestOutcome run_test_window(const ari::HostOptions &o, const std::string &p
     test.fail(error);
     return test.finish();
   }
+  if (const std::string error = ari::enable_proc(app, o.proc); !error.empty()) {
+    test.fail(error); // without a --proc-* flag, proc-run is unbound: a test stubs it
+    return test.finish();
+  }
   gla::register_gl_basics(app);
   gla::register_streaming(app);
   gla::register_window_widgets(rt.backend(), app);
@@ -2916,6 +2964,11 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
       lend_python(scripting, app, rt, o.command == "run" ? "terminal" : "headless");
 #endif
   if (const std::string error = rt.enable_net(o.net); !error.empty()) {
+    std::fprintf(stderr, "arigl: %s\n", error.c_str());
+    return 2;
+  }
+  ProcReport proc{app, o};
+  if (const std::string error = proc.enable(); !error.empty()) {
     std::fprintf(stderr, "arigl: %s\n", error.c_str());
     return 2;
   }
@@ -3031,6 +3084,11 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
     std::fprintf(stderr, "arigl: %s\n", live.error().c_str());
     return 2;
   }
+  for (const std::string &w : proc.warned) // 5.10: to the log too, and each start and exit
+    live.log(w);
+  const std::shared_ptr<void> proc_log =
+      ari::log_proc_events(app, [&live](const std::string &line) { live.log(line); });
+  const bool proc_any = ari::proc_allows_any(app);
   rt.set_warning_listener([&live](const std::string &w) { live(w); });
   // A program's print while the screen is the UI's: to the log, held for the exit and counted,
   // never over the frame, as ari's (the ariadne-stdio design, IO-Q10).
@@ -3045,7 +3103,12 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
   run.on_stop = [&] { signalRoute.reset(); };
   run.take_signal = [&] { return ari::signals_of(app).take_trapped(); };
   run.background_input = [&](const ari::TermEvent &e) { return scene.handle_input(e); };
-  run.notice = [&live] { return live.notice(); }; // the latest warning, for a few seconds
+  run.notice = [&live, proc_any] {
+    std::string n = live.notice(); // the latest warning, for a few seconds
+    if (proc_any)                  // ARIADNE_STDIO.md 5.10: as long as the document runs
+      n = n.empty() ? std::string("(runs any program)") : n + "  (runs any program)";
+    return n;
+  };
   // The screen is the document's: a URL the host cannot open in a browser (open-url, a sign-in)
   // is the document's to show, not printed over the frame.
   cvc::net::set_url_notice(app, [](const std::string &) {});

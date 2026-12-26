@@ -111,4 +111,70 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   gtest_discover_tests(cvc_coverage_test
     PROPERTIES ENVIRONMENT "CVC_BINARY=$<TARGET_FILE:cvc-cli>"
   )
+
+  # cvc exec's programs (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a): a script runs proc_echo
+  # (src/cvc/tests) through a --proc-allow line and gets its output; with no such flag it has no
+  # proc-run; --proc-allow-any is said on stderr, before and after. What each expects is built by
+  # str-concat, so an error that quotes the script cannot pass for it.
+  if(NOT EMSCRIPTEN) # proc_echo is built wherever the tests are, but in a browser build
+    set(_echo "$<TARGET_FILE:proc_echo>")
+    add_test(NAME cvc_exec_proc_run
+             COMMAND cvc-cli exec --proc-allow "${_echo} print {word}"
+                     -e "(str-concat \"got:\" (get-attr (proc-run \"${_echo}\" (list \"print\" \"from-proc-echo\")) \"stdout\"))")
+    set_tests_properties(cvc_exec_proc_run PROPERTIES PASS_REGULAR_EXPRESSION "got:from-proc-echo")
+    add_test(NAME cvc_exec_proc_run_refused
+             COMMAND cvc-cli exec --proc-allow "${_echo} print {word}"
+                     -e "(try (proc-run \"${_echo}\" (list \"print\" \"-x\")) (catch (PermissionError e) (str-concat \"re\" \"fused\")))")
+    set_tests_properties(cvc_exec_proc_run_refused PROPERTIES PASS_REGULAR_EXPRESSION "refused")
+    add_test(NAME cvc_exec_proc_run_off
+             COMMAND cvc-cli exec -e "(try (proc-run \"x\") (catch (Exception e) (str-concat \"un\" \"bound\")))")
+    set_tests_properties(cvc_exec_proc_run_off PROPERTIES PASS_REGULAR_EXPRESSION "unbound")
+    add_test(NAME cvc_exec_proc_allow_any_warns
+             COMMAND cvc-cli exec --proc-allow-any -e "(get-attr (proc-run \"${_echo}\" (list \"print\" \"x\")) \"code\")")
+    set_tests_properties(cvc_exec_proc_allow_any_warns PROPERTIES PASS_REGULAR_EXPRESSION
+      "cvc exec: --proc-allow-any: the script may run any program on this computer, with any arguments.*cvc exec: the script: 1 program run, 1 through unbounded lines")
+    if(WIN32)
+      # A host's own command line on Windows (5.10) is read by the C runtime's rules, as its
+      # narrow argv was: a batch file's partly quoted program path and '""' inside quotes start
+      # as written, and a --proc-env value holding '""' arrives as given. An argument that reads
+      # as a --proc-* flag only in the ANSI code page (U+FF0D as '-'), a value that two
+      # arguments read the same in it (both '??'), or one that it splits in two (U+3000 as a
+      # space) stops the host.
+      file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _here)
+      file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cvc_exec_proc_cmd_$<CONFIG>.bat"
+           CONTENT "@\"$<TARGET_FILE_DIR:cvc-cli>\"\\$<TARGET_FILE_NAME:cvc-cli> exec --proc-allow \"${_echo} env {word}\" --proc-env \"CVC_PROC_MSG=say \"\"hi there\"\"\" -e \"(str-concat \"\"got:\"\" (get-attr (proc-run \"\"${_echo}\"\" (list \"\"env\"\" \"\"CVC_PROC_MSG\"\")) \"\"stdout\"\"))\"\r\n")
+      add_test(NAME cvc_exec_proc_cmd_quoting
+               COMMAND cmd /c "${_here}\\cvc_exec_proc_cmd_$<CONFIG>.bat")
+      set_tests_properties(cvc_exec_proc_cmd_quoting PROPERTIES PASS_REGULAR_EXPRESSION
+        "got:say .{1,2}hi there")
+      # The refusals need a code page that best-fits as 1252 does, read from the build machine's
+      # registry (its tests run there): U+FF0D as '-' and 日本, 中国 both as '??' in 874 and
+      # 1250-1258; U+3000 as ' ' in 1250, 1252 and 1254 only. Elsewhere (932, 936, 949, 950,
+      # 65001) the narrow argv keeps them apart, there is nothing to refuse, and these are left out.
+      execute_process(COMMAND reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage" /v ACP
+                      OUTPUT_VARIABLE _acp_out ERROR_QUIET)
+      string(REGEX MATCH "ACP[ \t]+REG_SZ[ \t]+([0-9]+)" _acp_match "${_acp_out}")
+      set(_acp "${CMAKE_MATCH_1}")
+      if(_acp MATCHES "^(874|125[0-8])$")
+        add_test(NAME cvc_exec_proc_flag_only_in_the_code_page
+                 COMMAND cvc-cli exec -e "(+ 1 2)" "－－proc-allow-any")
+        set_tests_properties(cvc_exec_proc_flag_only_in_the_code_page PROPERTIES
+          PASS_REGULAR_EXPRESSION "reads as the flag '--proc-allow-any' only in the ANSI code page")
+        add_test(NAME cvc_exec_proc_env_read_two_ways
+                 COMMAND cvc-cli exec --proc-allow "${_echo} env {word}" --proc-env "X_T=日本"
+                         -e "X_T=中国")
+        set_tests_properties(cvc_exec_proc_env_read_two_ways PROPERTIES
+          PASS_REGULAR_EXPRESSION "is how two different arguments read")
+      endif()
+      if(_acp MATCHES "^(1250|1252|1254)$")
+        # U+3000 inside one argument, unquoted: the C runtime splits it there, so a flag would be
+        # text the caller passed as part of the expression.
+        add_test(NAME cvc_exec_proc_split_in_the_code_page
+                 COMMAND cvc-cli exec -e "x　--proc-allow-any")
+        set_tests_properties(cvc_exec_proc_split_in_the_code_page PROPERTIES
+          PASS_REGULAR_EXPRESSION "which the C runtime read as")
+      endif()
+    endif()
+    add_dependencies(cvc_cli_test proc_echo) # so `check` builds what these run
+  endif()
 endif()

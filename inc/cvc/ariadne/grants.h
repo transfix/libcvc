@@ -24,14 +24,19 @@
 //   request.open        it may ask its shell to open a document as the shell's own (SH14)
 //   net.origin          it reaches the network origins it names in requires:
 //                       ({name: net.origin, origins: [...]}) beyond its own (SH11)
+//   proc.run            it runs the programs it names in requires: ({name: proc.run,
+//                       programs: [...]}), of the host's lines (ARIADNE_STDIO.md 5.10); each
+//                       entry a program (every one of the host's lines for it) or one line
+//                       as the host writes it; a list ({proc.run: [git]}) limits which
 //
 // - A required token that is not granted refuses the mount, naming it; an optional one leaves
 //   (has? ...) false. A token the document did not ask for is not given, whatever the parent
 //   grants, except the defaults below, which every mount has had: its tray icons and its own
 //   Settings page.
 // - Alone, the outermost document holds every delegate.* and extend.* token (what it would
-//   delegate or extend is its own) and net.origin for every origin (the launcher's allowlist
-//   decides); it holds no access.* or request.* token.
+//   delegate or extend is its own), net.origin for every origin (the launcher's allowlist
+//   decides) and proc.run for every program (the host's --proc-* lines decide); it holds no
+//   access.* or request.* token.
 // - With no grants:, a mount is granted the defaults, [extend.tray, extend.settings]; `deny:`
 //   takes tokens away, and `grants: []` gives nothing. A mounts: slot's grants: is the most any
 //   of its applications may get, and an entry's own `grants` picks from it. A mount grants its own
@@ -74,7 +79,7 @@ bool is_grant_token(const std::string &name);
 std::vector<std::string> default_grants();
 
 // Does the outermost document, running alone, hold `name`? Every delegate.* and extend.* token,
-// and net.origin; no access.* or request.* token.
+// net.origin and proc.run; no access.* or request.* token.
 bool held_alone(const std::string &name);
 
 // What a loading document grants a mount: tokens, and for two of them what they cover.
@@ -93,6 +98,10 @@ struct GrantSet {
   std::vector<std::string> settings;
   bool every_read_setting = true;
   std::vector<std::string> read_settings;
+  // proc.run covers every program the document asks for, or only `programs` (entries: a program,
+  // or one of the host's lines, as proc_entry writes it).
+  bool every_program = true;
+  std::vector<std::string> programs;
   // ARIADNE_SHELL.md 4.5 the tokens a mounts: slot puts to the user (`grants: { ask: [...] }`):
   // not granted until the user allows them.
   std::set<std::string> ask;
@@ -103,6 +112,7 @@ struct GrantSet {
   bool covers_origin(const std::string &origin) const;
   bool covers_setting(const std::string &name) const;      // access.settings
   bool covers_read_setting(const std::string &name) const; // access.settings.read
+  bool covers_program(const std::string &entry) const;     // proc.run (proc_entry_covers)
   bool operator==(const GrantSet &) const = default;
 };
 
@@ -126,6 +136,7 @@ private:
   bool bare_origins_ = false, listed_origins_ = false;
   bool bare_settings_ = false, listed_settings_ = false;
   bool bare_read_settings_ = false, listed_read_settings_ = false;
+  bool bare_programs_ = false, listed_programs_ = false;
 };
 
 // The defaults (default_grants()), as a GrantSet.
@@ -157,6 +168,11 @@ struct MountGrants {
   // net.origin, when held: the origins it reaches beyond its principal's default, policy origins
   // in the order it asked for them. SH11's ScopePrincipal::net_origins.
   std::vector<std::string> net_origins;
+  // proc.run, when held: the entries it may run (ARIADNE_STDIO.md 5.10), in the order it asked for
+  // them, of the host's lines; or, with `every_program`, whatever the document that loads it may
+  // run (a bare ask of a bare grant).
+  bool every_program = false;
+  std::vector<std::string> proc_programs;
   // What it requires and was not granted, each named for the refusal ("delegate.keys", or
   // "net.origin https://api.example.org"). Not empty: the mount is refused.
   std::vector<std::string> refused;
@@ -218,6 +234,14 @@ std::string policy_origin(const std::string &origin, std::string *why = nullptr)
 // A signal's POSIX name from how a document may spell it: "SIGTERM", "sigterm" or "TERM" all
 // give "SIGTERM".
 std::string signal_name(const std::string &spelled);
+
+// proc.run's entries (ARIADNE_STDIO.md 5.10): `entry`'s words with one space between them, as the
+// host writes a line (ProcLine::text); its first word, the program as a document names it; and
+// whether `holder` covers `entry`: the same line, or `holder` is a bare program and `entry` one of
+// its lines (or that program). An empty entry is covered by nothing.
+std::string proc_entry(const std::string &entry);
+std::string proc_entry_program(const std::string &entry);
+bool proc_entry_covers(const std::string &holder, const std::string &entry);
 
 } // namespace ariadne
 } // namespace cvc
