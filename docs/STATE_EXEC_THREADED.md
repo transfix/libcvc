@@ -825,7 +825,7 @@ clone:
 |---|---|---|
 | `state-data-set` | stores an isolating copy, an object instance by its class's names (DI-3); `state-data-get` keeps its copy on the way out (`intrinsic_state_data_get`, a share-mode copy that rebuilds each instance with the reader's class, DI-1..DI-6) | 0 (built); instances: the data-channel item (built) |
 | A host `post_message` to another group | the host hands the value over (moved in); the router makes an isolating copy for each extra receiving group | 1-2 |
-| A cross-group `msg-send` | the payload is a string or bytes (`as_string_or_bytes`, `intrinsics.cpp:966`); each receiving group gets a fresh 4-entry envelope | 2 |
+| A cross-group `msg-send` | the payload is a string, bytes, another immutable value, or a list or dict freshly decoded from the CBOR the send makes for the state bus (`intrinsic_msg_send`), which nothing else holds; a closure, native function, generator or host object is refused; each receiving group gets a fresh 4-entry envelope | 2 |
 | `execute(value_t)` into a group | `exec_group::execute` copies the AST's lists and dicts, keeping their sharing, since `quote` returns the AST's own node; it copies always, as the caller's reference is always there (4.12). `async_scheduler::execute` is unchanged. Scripts are read inside their process already | 1a (built) |
 | `ExecPool.run_all` inputs and results | strings in; results rendered as strings, as `Exec.run` renders them | 1a (built) |
 | `spawn-isolated` arguments | isolating copy | 3 |
