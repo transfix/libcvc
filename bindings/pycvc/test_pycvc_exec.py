@@ -873,6 +873,45 @@ def test_dsl_print_and_python_print_keep_their_order():
     assert buf.getvalue() == '"a"\nb\n"c"\n', buf.getvalue()
 
 
+def test_a_run_nested_in_another_execs_function_keeps_both_orders():
+    # Each Exec's functions write out its own run's prints first: the outer run's "a1" before its
+    # function runs the inner Exec, whose prints and function keep their order, then "a2".
+    inner = pycvc.Exec(pycvc.make_app())
+    inner.register_fn("py-say", lambda s: print(s) or True)
+    outer = pycvc.Exec(pycvc.make_app())
+    outer.register_fn("py-inner", lambda: inner.run('(begin (print "b1") (py-say "b2") (print "b3") 0)'))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        outer.run('(begin (print "a1") (py-inner) (print "a2") 0)')
+    assert buf.getvalue() == '"a1"\n"b1"\nb2\n"b3"\n"a2"\n', buf.getvalue()
+
+
+def test_runs_on_two_threads_each_write_their_own_output_first():
+    # Two Execs run at once on two threads, each printing to a stream of its own that its
+    # function writes to as well: each stream gets its own run's lines, in order, and no other's.
+    n = 20
+    results = {}
+
+    def run(tag, gate):
+        ex = pycvc.Exec(pycvc.make_app())
+        out = io.StringIO()
+        ex.register_fn("py-mark", lambda i: out.write("%s.m%d\n" % (tag, i)) and True)
+        gate.wait()
+        for i in range(n):
+            ex.run('(begin (print "%s.p%d") (py-mark %d) (print "%s.q%d") 0)' % (tag, i, i, tag, i), stdout=out)
+        results[tag] = out.getvalue()
+
+    gate = threading.Barrier(2)
+    threads = [threading.Thread(target=run, args=(t, gate)) for t in ("x", "y")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for tag in ("x", "y"):
+        want = "".join('"%s.p%d"\n%s.m%d\n"%s.q%d"\n' % (tag, i, tag, i, tag, i) for i in range(n))
+        assert results[tag] == want, (tag, results[tag][:200])
+
+
 def test_stdio_values_it_cant_use_raise_type_error():
     ex = pycvc.Exec(pycvc.make_app())
     for kw in ({"stdout": 42}, {"stderr": object()}, {"stdin": 42}):

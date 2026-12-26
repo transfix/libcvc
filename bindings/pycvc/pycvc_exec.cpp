@@ -9,6 +9,7 @@
 #include "pycvc_value.h" // the shared value_t <-> Python conversion
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno> // EAGAIN, for a raw stream that would block
 #include <chrono>
 #include <condition_variable>
@@ -171,9 +172,17 @@ struct run_stdio {
   std::exception_ptr failure; // a stream or `in` raised: run() kills its program and raises it
 };
 
-// The run() on this thread whose output a registered function's call writes out first
-// (call_python).
-thread_local run_stdio *t_run_stdio = nullptr;
+// An Exec's run() whose output a function it registered writes out first (call_python), so a
+// program's print and the function's own keep their order. The Exec holds it, and so does each
+// function its register_fn makes. Not a thread_local: no process-wide state
+// (tools/singleton_scan). Only the run's thread writes the run's output: a function called on
+// another thread (a child in another group) finds `thread` isn't its own and never reads `now`,
+// which only the run's thread touches.
+struct run_output {
+  run_stdio *now = nullptr;              // the run's, while it runs
+  std::atomic<std::thread::id> thread{}; // the run's thread, while it runs
+  run_stdio *mine() const { return thread.load() == std::this_thread::get_id() ? now : nullptr; }
+};
 
 bool payload_is_bytes(const value_t &msg) {
   if (std::holds_alternative<bytes_value>(msg.v))
@@ -503,15 +512,15 @@ bool can_write_to(PyObject *o) {
 // `with_call` the callable gets its pycvc.async_call handle before the arguments.
 value_t call_python(const std::shared_ptr<PyObject> &holder, std::span<const value_t> args,
                     const std::string &what, bool want_result = true, async_call *call = nullptr,
-                    bool with_call = false, exec_context *ctx = nullptr,
-                    bool with_context = false) {
+                    bool with_call = false, exec_context *ctx = nullptr, bool with_context = false,
+                    const run_output *run_out = nullptr) {
   const auto wait_start = std::chrono::steady_clock::now();
   PyGILState_STATE gil = PyGILState_Ensure();
   if (call != nullptr)
     call->add_wait(
         std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count());
-  else if (t_run_stdio != nullptr)
-    write_run_output(*t_run_stdio); // IO-2c: the program's prints before the function's own
+  else if (run_stdio *s = run_out != nullptr ? run_out->mine() : nullptr)
+    write_run_output(*s); // IO-2c: the program's prints before the function's own
   PyObject *pyargs = values_to_py_tuple(args); // nullptr (error set) if an arg can't convert
   // The context handle given to a with_context callable: it holds `ctx` until the call returns.
   std::shared_ptr<call_context> context;
@@ -993,12 +1002,11 @@ spawn_setup spawn_child_of(const std::shared_ptr<const child_natives> &from,
   }
   return spawn_setup{std::move(env), std::move(child), {}, false};
 }
-} // namespace
 
-// A SYNCHRONOUS DSL native_fn: it runs inline on the thread stepping the scheduler (Exec::run's,
-// or the caller of a wrapped scheduler's run/step, which release the GIL; call_python retakes it).
-native_fn python_native_fn(const std::string &who, const std::string &name, PyObject *callable,
-                           bool with_context) {
+// python_native_fn's function; with `out`, an Exec's (register_fn), which writes out the Exec's
+// run's output before each call.
+native_fn make_python_native_fn(const std::string &who, const std::string &name, PyObject *callable,
+                                bool with_context, std::shared_ptr<const run_output> out) {
   if (callable == nullptr || !PyCallable_Check(callable))
     throw std::invalid_argument(who + ": '" + name + "' is not callable");
   if (is_coroutine_function(callable))
@@ -1006,9 +1014,18 @@ native_fn python_native_fn(const std::string &who, const std::string &name, PyOb
                                 "' is an async def — use Exec.register_async_coro");
   std::shared_ptr<PyObject> holder = own_callable(callable);
   const std::string what = "python DSL fn '" + name + "'";
-  return [what, holder, with_context](call_args args) -> value_t {
-    return call_python(holder, args, what, true, nullptr, false, args.context(), with_context);
+  return [what, holder, with_context, out = std::move(out)](call_args args) -> value_t {
+    return call_python(holder, args, what, true, nullptr, false, args.context(), with_context,
+                       out.get());
   };
+}
+} // namespace
+
+// A SYNCHRONOUS DSL native_fn: it runs inline on the thread stepping the scheduler (Exec::run's,
+// or the caller of a wrapped scheduler's run/step, which release the GIL; call_python retakes it).
+native_fn python_native_fn(const std::string &who, const std::string &name, PyObject *callable,
+                           bool with_context) {
+  return make_python_native_fn(who, name, callable, with_context, nullptr);
 }
 
 void python_on_complete::operator()(value_t result) const {
@@ -1108,6 +1125,8 @@ struct Exec::ExecImpl {
   int test_quiesce_delay_ms = 0;
   // The runs so far, which name each run's stdin, stdout and stderr keys (IO-2c).
   std::uint64_t stdio_runs = 0;
+  // The active run()'s output, which register_fn's functions write out before their own (IO-2c).
+  std::shared_ptr<run_output> run_out = std::make_shared<run_output>();
 
   // The priority calls (docs/STATE_EXEC_LOCKS.md 7.4). control_mutex stands in for the pump
   // token: the scheduler is touched only by the thread of the active run() or, with none active,
@@ -1371,7 +1390,8 @@ Exec::~Exec() {
 
 void Exec::register_fn(const std::string &name, PyObject *callable, bool with_context) {
   check_pump_thread(impl_->sched);
-  native_fn fn = python_native_fn("pycvc.Exec.register_fn", name, callable, with_context);
+  native_fn fn =
+      make_python_native_fn("pycvc.Exec.register_fn", name, callable, with_context, impl_->run_out);
   if (impl_->child_fns) // its spawn set's children bind it too (S3-Q13)
     impl_->child_fns->fns.push_back({name, fn, {}});
   builtins::register_fn(impl_->natives, name, std::move(fn));
@@ -1561,14 +1581,16 @@ std::string Exec::run(const std::string &src, const std::string &dialect, PyObje
   stdio.err = err_to;
   opts.stdio = stdio.pump.binding();
   struct stdio_scope {
-    run_stdio *outer; // a run() of another Exec this one nests in
+    run_output &out; // this Exec's: a second run() of it raises before here
     run_stdio &s;
     ~stdio_scope() {
-      t_run_stdio = outer;
+      out.thread.store(std::thread::id());
+      out.now = nullptr;
       s.pump.release();
     }
-  } stdio_on{t_run_stdio, stdio};
-  t_run_stdio = &stdio;
+  } stdio_on{*impl->run_out, stdio};
+  impl->run_out->now = &stdio;
+  impl->run_out->thread.store(std::this_thread::get_id());
   // A syntax error is read inside the process (parser.step_tokens) and surfaces below as the
   // killed process's exit error; with step_tokens = 0 on the tree, execute() throws it here
   // instead (nothing to clean up yet). Either way run() raises with the parse error's message.
