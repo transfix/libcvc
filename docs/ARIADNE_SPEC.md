@@ -2846,6 +2846,74 @@ that fails to evaluate is shown as written, and the reader does not warn: a tool
 with `(` is more likely text than a broken expression. An empty tooltip is none. A heatmap's
 tooltip is per cell, a canvas's is the hovered shape's, and a table's does nothing (§10.3).
 
+A tooltip fits the screen. The backend wraps it at spaces, keeps the text's own line breaks, and
+cuts a word too long for a line. A tooltip that already fits is drawn as it always was.
+
+- ImGui wraps at the viewport's width, less its margins. Where no side of the pointer has room
+  for the tooltip, ImGui moves it inside the viewport. A tooltip taller than the viewport is cut
+  at its foot.
+- A terminal wraps at its columns, on up to half the screen's rows. When the tooltip needs more,
+  its last row shown ends with an ellipsis. FTXUI's rows end at the screen's last row. tvision
+  keeps a tooltip that fits its status line there, and puts a longer one on the rows just above
+  the line.
+
+`tooltip:` may also be a map. Its `text:` is what the scalar is: text, or an expression. Its other
+keys set how the tooltip looks:
+
+```yaml
+tooltip:
+  text: Drag to move the slice
+  max_width: 360          # px, or "N%" of the screen: the text wraps no wider
+  font: {size: 15}
+  color: "#e0e0e0"
+  background: "#202428"
+  padding: [10, 6]
+  image: slice_preview    # a published image, or a URI
+```
+
+- **Size.** `width:` and `height:` make the tooltip that wide or that tall. `max_width:` and
+  `max_height:` keep it no wider or taller. Each is px at UI size 100%, or `"N%"` of the screen's
+  width or height. A tooltip is never larger than the screen, as above: a size past the screen is
+  the screen's. With both `width:` and `max_width:`, the smaller wins, and the same for the
+  heights. Content taller than the tooltip is cut at its foot.
+- **Font.** `font:` is a map of `family:`, `size:` (px, 6 to 96) and `weight:` (100 to 900).
+  ImGui draws `size:` now. `family:` and `weight:` draw once the backends load fonts at run time
+  (themes, TH7); until then they draw in the UI's font, without a warning. A terminal draws in its
+  own font.
+- **Colours.** `color:` is the text's colour, `background:` the fill, and `border:` the border's
+  colour, or `none` for no border. Each takes the forms of §10.2 `color:`, including a key's or an
+  expression's value, read each frame.
+- **Padding.** `padding:` is the px between the border and the content: one number, or `[x, y]`,
+  each 0 to 64.
+- **Picture.** `image:` is a picture drawn above the text. It is a URI, loaded as an `image:`'s
+  is, or the name of a published image. As a map it takes `src:`, `bind:` (a key or an expression
+  naming one), `auth:` and `status:`, as `background:` does. The picture is scaled down to fit the
+  tooltip's width and the height the text leaves, keeps its shape, and is never enlarged. A picture
+  by URI loads only while its tooltip shows. It is fetched for a box as wide as the tooltip's
+  `width:` or `max_width:` in px, or 512 px with neither. Until it has loaded, and when it failed,
+  the tooltip has no picture.
+- **Defaults.** A key left out takes the theme's look. The fill is the `raised` role, the text
+  `text`, the border `border`, the padding the `window_padding` metric, and the font `ui`
+  (docs/roadmap/ARIADNE_THEMES.md). So a theme styles every tooltip, and a document's map
+  overrides one.
+- **On a terminal**, a size is cells at the nominal 8 by 16 px a cell (§10.5), and padding is
+  whole cells, rounded. `color:` and `background:` replace the inverse video; with neither, the
+  tooltip stays inverse. A `border:` that is a colour draws a frame. The picture is drawn in half
+  blocks above the text, on at most half the tooltip's rows, or all of them with no text. tvision
+  draws a tooltip with options on the rows above its status line, never in the line.
+- A key the reader does not know warns. A size, colour, font or padding it cannot read warns, and
+  that key is left out. A map with neither `text:` nor `image:` is no tooltip.
+- A heatmap's and a canvas's tooltip take the map too, and their tokens fill its `text:`.
+
+Joe settled the options' design on 2026-12-26 ("Take all recommended"):
+- the map form of `tooltip:`;
+- styling through a theme's existing roles, metrics and fonts;
+- no default width narrower than the screen;
+- `font:` accepted whole now;
+- a picture that is never enlarged;
+- half blocks on a terminal;
+- colours in `color:`'s forms, with role names coming for every colour at once (TH6).
+
 #### `autofocus:`
 
 A flag. The widget, or the first widget inside it that can take keyboard focus, takes it when it

@@ -823,6 +823,71 @@
         }
       ]
     },
+    "tooltip_extent": {
+      "description": "A tooltip's size: px at UI size 100% (0 or more), or \"N%\" of the screen (0 to 100).",
+      "anyOf": [
+        {"type": "number", "minimum": 0},
+        {"type": "string", "pattern": "^\\s*(100(\\.0*)?|[0-9]{1,2}(\\.[0-9]*)?|\\.[0-9]+)\\s*%\\s*$"}
+      ]
+    },
+    "tooltip": {
+      "description": "Hover text, or an expression \"(...)\" giving it; or a map with text: and how the tooltip looks (spec 10.2).",
+      "anyOf": [
+        {"$ref": "#/$defs/scalar"},
+        {
+          "type": "object",
+          "properties": {
+            "text": {"$ref": "#/$defs/scalar"},
+            "width": {"$ref": "#/$defs/tooltip_extent"},
+            "height": {"$ref": "#/$defs/tooltip_extent"},
+            "max_width": {"$ref": "#/$defs/tooltip_extent"},
+            "max_height": {"$ref": "#/$defs/tooltip_extent"},
+            "font": {
+              "type": "object",
+              "properties": {
+                "family": {"$ref": "#/$defs/string"},
+                "size": {"type": "number", "minimum": 6, "maximum": 96},
+                "weight": {"type": "number", "minimum": 100, "maximum": 900}
+              },
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            },
+            "color": {"$ref": "#/$defs/color"},
+            "background": {"$ref": "#/$defs/color"},
+            "border": {"$ref": "#/$defs/color"},
+            "padding": {
+              "anyOf": [
+                {"type": "number", "minimum": 0, "maximum": 64},
+                {
+                  "type": "array",
+                  "items": {"type": "number", "minimum": 0, "maximum": 64},
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              ]
+            },
+            "image": {
+              "anyOf": [
+                {"$ref": "#/$defs/string"},
+                {
+                  "type": "object",
+                  "properties": {
+                    "src": {"$ref": "#/$defs/string"},
+                    "bind": {"$ref": "#/$defs/string"},
+                    "auth": {"$ref": "#/$defs/string"},
+                    "status": {"$ref": "#/$defs/string"}
+                  },
+                  "patternProperties": {"^x-": true},
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      ]
+    },
     "runs": {
       "description": "Rich text: a list of runs (a string, or { text, style, href, on_click, tooltip }), or a state path / expression giving one.",
       "anyOf": [
@@ -883,10 +948,7 @@
         "visible_when": {"$ref": "#/$defs/predicate"},
         "enabled_when": {"$ref": "#/$defs/predicate"},
         "disabled_when": {"$ref": "#/$defs/predicate"},
-        "tooltip": {
-          "$ref": "#/$defs/scalar",
-          "description": "Hover text, or an expression \"(...)\" giving it."
-        },
+        "tooltip": {"$ref": "#/$defs/tooltip"},
         "autofocus": {"$ref": "#/$defs/flag"},
         "repeat": {"$ref": "#/$defs/widget_repeat"},
         "on_click": {"$ref": "#/$defs/program"},

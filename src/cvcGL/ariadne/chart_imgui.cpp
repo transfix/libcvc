@@ -39,6 +39,8 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
+#include "imgui_tooltip.h"          // tooltips that wrap to fit the viewport
+
 #include <imgui.h>
 #include <imgui_internal.h> // FindRenderedTextEnd: the label up to its "##"
 #endif
@@ -279,7 +281,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
       shown[i] = !shown[i];
     }
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip(shown[i] ? "Click to hide %s" : "Click to show %s", name.c_str());
+      fit_tip::showf(shown[i] ? "Click to hide %s" : "Click to show %s", name.c_str());
     ImGui::PopID();
     swatch(dl, at, sw_w, line_h, shown[i] ? colors[i] : with_alpha(colors[i], 0.3f),
            spec.series[i].line);
@@ -489,7 +491,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
       dl->AddCircleFilled(pt, px(3.0f), colors[i], 12);
     }
     dl->PopClipRect();
-    ImGui::BeginTooltip();
+    fit_tip::begin();
     if (timed)
       ImGui::TextUnformatted(x_text(xm).c_str());
     else
@@ -513,7 +515,7 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
       if (std::fabs(X(m.x) - mouse.x) <= px(6.0f))
         ImGui::TextDisabled("%s %s at %s", ariadne::chart_marker_kind_name(m.kind), m.label.c_str(),
                             x_text(m.x).c_str());
-    ImGui::EndTooltip();
+    fit_tip::end();
   } else {
     dl->PopClipRect();
   }

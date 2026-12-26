@@ -162,6 +162,7 @@ public:
   void begin_disabled() override;
   void end_disabled() override;
   void set_tooltip(const char *text) override;
+  void set_tooltip_styled(const char *text, const TooltipOptions &o) override;
   // §5.9 a window's maximize marker ([^], restoring [=]) beside its [x]: maximized, it fills the
   // screen under the menu bar. Not in hosted mode, whose host has its own (tvision's zoom box).
   bool next_window_maximize(bool *maximized) override;
@@ -209,6 +210,7 @@ public:
 
   bool item_clicked() override;
   bool item_hovered() override;
+  bool item_shows_tooltip() override; // §10.2
   bool item_dragged() override;
   bool item_drag_started() override;
   bool item_drag_ended() override;
@@ -426,6 +428,17 @@ public:
   std::vector<HostedTrayIcon> hosted_tray() const;  // its tray, left to right (§5.22)
   bool hosted_root() const;                         // whether body "" has any widgets
   std::string tooltip() const;                      // the focused / hovered widget's tooltip
+  // §10.2 a tooltip on a terminal: `text` word-wrapped to `cols` cells, its own line breaks kept,
+  // the space a row breaks at dropped and a word longer than `cols` cut. At most `max_rows` rows:
+  // when it needs more, the last row shown ends with `ellipsis`. At least one row.
+  static std::vector<std::string> tooltip_rows(const std::string &text, int cols, int max_rows,
+                                               const std::string &ellipsis);
+  // §10.2 whether this frame's tooltip has options (`tooltip:` as a map): a host draws it from
+  // render_tooltip's cells, above its status line, never in it.
+  bool tooltip_styled() const;
+  // §10.2 this frame's tooltip as cells, `cols` wide and as tall as it is, at most `max_rows`: its
+  // text wrapped to fit, in its colours, its frame and its picture in half blocks. Empty: none.
+  TermRows render_tooltip(int cols, int max_rows);
   // §5.28 / §5.30 the context menu open, for a host that shows it itself
   // (Options::host_draws_context_menu): `win`, its window ("" the body outside every window), the
   // cell it hangs from in that body, and its entries: the leaf's own (ids "ctx#<i>"), then the

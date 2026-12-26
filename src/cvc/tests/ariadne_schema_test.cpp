@@ -463,9 +463,26 @@ const Mistake kMistakes[] = {
     {"a controller's empty: not in the list",
      "world:\n  controllers:\n    humanoid@1:\n      policy: {energy: {empty: sleep}}\n",
      "/world/controllers/humanoid@1/policy/energy/empty", "'sleep' is not one of the values", 0, 0},
+    // §10.2 a tooltip's options
+    {"a misspelt key in a tooltip's options",
+     "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip: {text: Hi, "
+     "colour: red}\n",
+     "/windows/0/children/0/tooltip", "unknown key 'colour'", 0, 0},
+    {"a tooltip's width more than the screen",
+     "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip: {text: Hi, "
+     "max_width: 140%}\n",
+     "/windows/0/children/0/tooltip/max_width", "is not any of the forms", 0, 0},
 };
 
 const char *const kValid[] = {
+    // §10.2 a tooltip with its options
+    "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip:\n          "
+    "text: Hello\n          width: 320\n          max_width: 40%\n          max_height: 200\n"
+    "          font: {family: Inter, size: 18, weight: 600}\n          color: '#ffffff'\n"
+    "          background: [0.1, 0.1, 0.2]\n          border: none\n          padding: [8, 4]\n"
+    "          image: {src: pic, bind: pic_key, status: pic_status}\n          x-note: hi\n",
+    "windows:\n  - window: W\n    children:\n      - button: Go\n        tooltip: {text: (a), "
+    "image: 'https://example.com/a.png', border: {bind: edge}, padding: 6}\n",
     // a world: block with a controller's own policy, ~ giving a key back to the room
     "world:\n  avatars:\n    archetypes:\n      g1: {body: {mass: 35}, controllers: [humanoid@1]}\n"
     "    policy: {max_speed: 4, energy: {run_cost: 0.4, empty: rest}}\n  controllers:\n"

@@ -355,6 +355,12 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
   sub(out.enabled_when);
   sub(out.disabled_when);
   sub(out.tooltip);
+  sub(out.tooltip_spec.color_src); // §10.2 `tooltip:` as a map: a row's colours and picture
+  sub(out.tooltip_spec.background_src);
+  sub(out.tooltip_spec.border_src);
+  sub(out.tooltip_spec.image_src);
+  sub(out.tooltip_spec.image_bind);
+  sub(out.tooltip_spec.image_status);
   sub(out.overlay); // a progress bar's or a plot's caption (overlay: runs.{i}.status)
   sub(out.badge);   // §5.11 a picture's "+3"
   sub(out.options_expr);
@@ -3635,6 +3641,9 @@ struct Runtime::Impl {
   void step_walk();
   void leave_node(WalkFrame &f);
   void emit_node_tail(const Widget &w, bool dis, bool inner_click);
+  // §10.2 `text` as the last item's tooltip, with the widget's options (`tooltip:` as a map)
+  // resolved for this frame: its colours read, its picture published. None: the text alone.
+  void emit_tooltip(const Widget &w, const std::string &text);
 
   void emit(const Widget &w);       // repeat + visibility gates (§4), then emit_node (runs a walk)
   void begin_emit(const Widget &w); // as emit, on the walk running now
@@ -6440,6 +6449,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                        [this](const std::string &msg) { warn_once(msg); },
                        heatmap_caches,
                        chart_frame};
+    ctx.show_tooltip = [this, &w](const std::string &tip) { emit_tooltip(w, tip); }; // §10.2
     if (emit_heatmap(ctx, w)) // a cell's click is the heatmap's, not a clickable card's around it
       ++clicks_fired;
     break;
@@ -6472,6 +6482,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
                         chart_frame};
       ctx.instance = w.id.empty() ? instance_key() : w.id + "@" + instance_key();
       ctx.disabled = dis;
+      ctx.show_tooltip = [this, &w](const std::string &tip) { emit_tooltip(w, tip); }; // §10.2
       ctx.has_background = backdrop_of(w, false, false, ctx.background);
       got = emit_canvas(ctx, w);
       if (got.took) // a click on it is the canvas's, not a clickable card's around it
@@ -7012,6 +7023,61 @@ void Runtime::Impl::emit_node(const Widget &w) {
   emit_node_tail(w, dis, inner_click);
 }
 
+// §10.2 a tooltip with its options. A colour from a key or an expression is read each frame, as
+// §10.2 `color:`'s. The picture is named as an image:'s is (bind: else src:, each text or an
+// expression), and is looked up only while the tooltip can show, so a picture by URI is fetched
+// when it is wanted, not for every widget that has one. A URI is fitted to a box as wide as the
+// tooltip's width: or max_width: in px (512 px with neither), at the display's scale; until it has
+// loaded, and when it failed, there is no picture.
+void Runtime::Impl::emit_tooltip(const Widget &w, const std::string &text) {
+  const TooltipSpec &sp = w.tooltip_spec;
+  if (!sp.any()) {
+    if (!text.empty())
+      backend->set_tooltip(text.c_str());
+    return;
+  }
+  TooltipOptions o = sp.look;
+  const auto colour = [&](const std::string &src, ItemColor &c) {
+    if (src.empty())
+      return;
+    const std::vector<ItemColor> v = eval_colors(src);
+    c = v.empty() ? ItemColor() : v.front();
+  };
+  colour(sp.color_src, o.color);
+  colour(sp.background_src, o.background);
+  colour(sp.border_src, o.border);
+  if ((!sp.image_src.empty() || !sp.image_bind.empty()) && backend->item_shows_tooltip()) {
+    const std::string src = is_expr(sp.image_src) ? eval_text(sp.image_src) : sp.image_src;
+    const std::string name =
+        sp.image_bind.empty()
+            ? src
+            : (is_expr(sp.image_bind) ? eval_text(sp.image_bind)
+                                      : read_or<std::string>(app, resolve(sp.image_bind), src));
+    if (media::is_uri(name)) {
+      media::ImageRequest rq;
+      rq.uri = name;
+      rq.scope = current_prefix(); // fetched as its principal (ARIADNE_SHELL.md 4.12)
+      rq.auth = sp.image_auth;
+      const TooltipExtent &box = sp.look.width.set() ? sp.look.width : sp.look.max_width;
+      rq.w =
+          box.set() && !box.percent ? std::max(1, static_cast<int>(std::lround(box.value))) : 512;
+      rq.scale = media::raster_scale(backend->display_scale());
+      media::ImageView v;
+      const std::string shown = media_picture(rq, v);
+      write_media_status(sp.image_status, v);
+      if (v.status == media::Status::Ready) {
+        o.image = shown;
+        o.image_scale = rq.scale;
+      }
+    } else {
+      o.image = name; // a published image's name ("" none)
+    }
+  }
+  if (text.empty() && o.image.empty())
+    return;
+  backend->set_tooltip_styled(text.c_str(), o);
+}
+
 // What every widget does after it is drawn: its pointer handlers and tooltip, on the item just
 // drawn, then the disabled scope ends.
 void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) {
@@ -7067,12 +7133,11 @@ void Runtime::Impl::emit_node_tail(const Widget &w, bool dis, bool inner_click) 
   // mistaken for one. So: try to evaluate an expr-looking tooltip, but if it does NOT evaluate
   // cleanly, fall back to showing it verbatim (no spurious warning). A genuine computed tooltip
   // still works; a literal that happens to start with '(' is shown as-is.
-  if (!own_pointer && !w.tooltip.empty()) {
+  if (!own_pointer && (!w.tooltip.empty() || w.tooltip_spec.any())) {
     std::string tip = w.tooltip;
     if (is_expr(w.tooltip))
       tip = eval_text_or_literal(w.tooltip);
-    if (!tip.empty())
-      b.set_tooltip(tip.c_str());
+    emit_tooltip(w, tip); // §10.2 with its options, when it has any
   }
   if (dis)
     b.end_disabled();

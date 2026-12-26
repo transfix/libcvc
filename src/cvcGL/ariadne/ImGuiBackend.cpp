@@ -34,6 +34,8 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
+#include "imgui_tooltip.h"          // tooltips that wrap to fit the viewport
+
 #include <cstdint>
 #include <imgui.h>
 #include <imgui_internal.h> // ImHashStr: a stable per-key slot in the window's storage
@@ -1185,11 +1187,10 @@ struct ImGuiBackend::ContextMenus {
   void end_frame() {
     draw_select();
     if (hint_until > ImGui::GetTime()) {
-      ImGui::SetNextWindowPos(hint_at);
-      if (ImGui::BeginTooltip()) {
+      if (fit_tip::begin_at(hint_at, hint.c_str())) { // moved in to stay inside the viewport
         ImGui::TextUnformatted(hint.c_str());
         drawn(hint.c_str());
-        ImGui::EndTooltip();
+        fit_tip::end();
       }
     }
     if (arm_now != armed) { // the page's pointer release does what the item under it does
@@ -1756,9 +1757,9 @@ void title_button_tooltip(const ImGuiWindow *win, bool has_close, const bool *ma
       g.ActiveId == g.HoveredId || g.HoveredIdTimer < g.Style.HoverDelayNormal)
     return;
   if (has_close && g.HoveredId == ImHashStr("#CLOSE", 0, win->ID))
-    ImGui::SetTooltip("Close");
+    fit_tip::show("Close");
   else if (maximize && g.HoveredId == ImHashStr("#MAXIMIZE", 0, win->ID))
-    ImGui::SetTooltip("%s", *maximize ? "Restore" : "Maximize");
+    fit_tip::show(*maximize ? "Restore" : "Maximize");
 }
 } // namespace
 #endif
@@ -2759,12 +2760,77 @@ void ImGuiBackend::set_tooltip(const char *text) {
   // AllowWhenDisabled: the core emits the tooltip while still inside a begin_disabled() scope
   // (enabled_when/disabled_when), and a bare IsItemHovered() returns false for disabled items —
   // yet a disabled control is exactly where "why is this greyed out?" tooltip matters most.
+  // fit_tip::show wraps the text to fit the viewport and keeps the tooltip inside it.
   if (text && *text && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("%s", text);
+    fit_tip::show(text);
 #else
   (void)text;
 #endif
 }
+// §10.2 a tooltip with a document's options. Sizes and padding are document px at the UI's size
+// (ui_px), a percent one of the viewport's; the colours replace the style's PopupBg, Text and
+// Border for it alone. The font's size draws now; its family and weight once fonts load at run
+// time (TH7). The picture is the published image's texture, never drawn larger than its own
+// pixels at its scale.
+void ImGuiBackend::set_tooltip_styled(const char *text, const ariadne::TooltipOptions &o) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+    return;
+  const ImVec2 screen = ImGui::GetMainViewport()->Size;
+  const auto extent = [](const ariadne::TooltipExtent &e, float across) {
+    if (!e.set())
+      return 0.0f;
+    return e.percent ? e.px(across) : ui_px(e.value);
+  };
+  const auto colour = [](const ariadne::ItemColor &c) {
+    return ImVec4(c.rgb[0], c.rgb[1], c.rgb[2], 1.0f);
+  };
+  fit_tip::Style st;
+  st.width = extent(o.width, screen.x);
+  st.height = extent(o.height, screen.y);
+  st.max_width = extent(o.max_width, screen.x);
+  st.max_height = extent(o.max_height, screen.y);
+  st.font_size = o.font_size > 0.0f ? ui_px(o.font_size) : 0.0f;
+  st.has_text = o.color.set;
+  st.text = colour(o.color);
+  st.has_fill = o.background.set;
+  st.fill = colour(o.background);
+  st.has_border = o.border.set;
+  st.border = colour(o.border);
+  st.no_border = o.no_border;
+  if (o.pad_x >= 0.0f || o.pad_y >= 0.0f) {
+    const ImVec2 theme = ImGui::GetStyle().WindowPadding;
+    st.has_padding = true;
+    st.padding = ImVec2(o.pad_x >= 0.0f ? ui_px(o.pad_x) : theme.x,
+                        o.pad_y >= 0.0f ? ui_px(o.pad_y) : theme.y);
+  }
+  if (const auto it = o.image.empty() ? m_images.end() : m_images.find(o.image);
+      it != m_images.end() && it->second.img.width() > 0 && it->second.img.height() > 0) {
+    // Its room from the picture's own size; its texture once GL is loaded (a context with none,
+    // as a test's, keeps the room and draws nothing in it).
+    const float k = ui_px(1.0f) / static_cast<float>(o.image_scale > 0.0 ? o.image_scale : 1.0);
+    st.image_size = ImVec2(static_cast<float>(it->second.img.width()) * k,
+                           static_cast<float>(it->second.img.height()) * k);
+    int W = 0, H = 0;
+    if (glad_glGenTextures != nullptr)
+      st.image = static_cast<ImTextureID>(
+          static_cast<std::intptr_t>(image_texture(o.image.c_str(), W, H)));
+  }
+  fit_tip::show_styled(text, st);
+#else
+  (void)text;
+  (void)o;
+#endif
+}
+
+bool ImGuiBackend::item_shows_tooltip() {
+#ifdef CVC_ENABLE_IMGUI
+  return ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled); // as set_tooltip's
+#else
+  return false;
+#endif
+}
+
 void ImGuiBackend::item_badge(const char *text) {
 #ifdef CVC_ENABLE_IMGUI
   // Over the item just drawn (a picture), on the window's draw list, so the picture stays the item:
@@ -3026,7 +3092,7 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
       ImGui::Image(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)),
                    ImVec2(lh * static_cast<float>(W) / static_cast<float>(H), lh));
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-        ImGui::SetTooltip("%s", r.text.c_str()); // its :shortcode:
+        fit_tip::show(r.text.c_str()); // its :shortcode:
       if (it.want)
         placed.emplace_back(ImGui::GetItemRectMin(), ImGui::GetItemRectSize().x);
     } else {
@@ -3187,11 +3253,11 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
           ImGui::RenderNavCursor(bb, id);
         if (k < o.link_tips.size() && !o.link_tips[k].empty() &&
             ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-          ImGui::SetTooltip("%s", o.link_tips[k].c_str());
+          fit_tip::show(o.link_tips[k].c_str());
       } else if (p.image && run) {
         // A picture that isn't a link: its :shortcode: on hover, as in a plain line (text_runs).
         if (ImGui::ItemAdd(bb, 0) && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-          ImGui::SetTooltip("%s", run->text.c_str());
+          fit_tip::show(run->text.c_str());
       }
     }
   }

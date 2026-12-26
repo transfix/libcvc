@@ -50,6 +50,8 @@
 
 #ifdef CVC_ENABLE_IMGUI
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal asserts it)
+#include "imgui_tooltip.h"          // tooltips that wrap to fit the viewport
+
 #include <imgui.h>
 #include <imgui_internal.h> // FindRenderedTextEnd; GImGui->LastItemData (the canvas as last item)
 #endif
@@ -742,7 +744,7 @@ void swatch(const float rgb[3]) {
 // The hovered (or dragged) handle's values, positions in data units.
 void tooltip(const tf::model &m, const tf::handle &h, const tf::view &v, const tf::overlays &ov,
              double lo, double hi, const Interval &ivl) {
-  ImGui::BeginTooltip();
+  fit_tip::begin();
   switch (h.kind) {
   case tf::part::alpha: {
     const tf::alpha_node &n = m.alpha[static_cast<std::size_t>(h.index)];
@@ -794,7 +796,7 @@ void tooltip(const tf::model &m, const tf::handle &h, const tf::view &v, const t
   default:
     break;
   }
-  ImGui::EndTooltip();
+  fit_tip::end();
 }
 
 // Over empty canvas: what lies under the pointer at normalized `t` -- the histogram bin and its
@@ -802,7 +804,7 @@ void tooltip(const tf::model &m, const tf::handle &h, const tf::view &v, const t
 // published -- and where the rest is.
 void readout(const tf::model &m, const tf::view &v, const tf::overlays &ov, double lo, double hi,
              double t, const Bin &bin) {
-  ImGui::BeginTooltip();
+  fit_tip::begin();
   ImGui::Text("value %s", num(tf::to_data(t, lo, hi)).c_str());
   if (bin.index >= 0) {
     ImGui::Text("histogram bin %d of %d: %s to %s", bin.index + 1,
@@ -824,7 +826,7 @@ void readout(const tf::model &m, const tf::view &v, const tf::overlays &ov, doub
     ImGui::TextDisabled("Double-click: add an opacity node here");
   ImGui::TextDisabled("Right-click: Add, Display (histogram, contour spectrum, contour tree),");
   ImGui::TextDisabled("Presets");
-  ImGui::EndTooltip();
+  fit_tip::end();
 }
 
 // ---- popups ---------------------------------------------------------------------------------
@@ -832,7 +834,7 @@ void readout(const tf::model &m, const tf::view &v, const tf::overlays &ov, doub
 // The item just submitted explains itself while hovered.
 void tip(const char *text) {
   if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("%s", text);
+    fit_tip::show(text);
 }
 
 // The right-click menu. Model edits land in `m` (the caller commits them at once), view toggles
