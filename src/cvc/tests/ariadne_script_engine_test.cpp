@@ -973,11 +973,17 @@ TEST_F(ScriptEngineTest, ASlicedCallsCallsAndAwaitsAreTheProgramsOwn) {
 }
 
 // ARIADNE_STDIO.md 5.10: a sliced call's calls run in the calling program's own process, so there a
-// guest may not spawn (the child would get that process's verbs), nor run a program.
+// guest may not spawn (the child would get that process's verbs), nor fork (the child would be a
+// copy of that process, going on with the program's code), nor run a program.
 TEST_F(ScriptEngineTest, ASlicedCallNeitherSpawnsNorRunsPrograms) {
   cvc::app app;
   AppRuntime art(app, "ui.se");
   ScriptLane &lane = art.use_script_engine(engine);
+  int after = 0; // how many times the program's code after the call ran
+  art.register_function("after", [&after](std::span<const se::value_t>) -> se::value_t {
+    ++after;
+    return se::value_t();
+  });
   std::vector<std::string> got;
   lane.export_activation("stub-spawns", [&](std::span<const se::value_t>) {
     return std::make_shared<ScriptedActivation>([&](ScriptSlice &s, int n) {
@@ -994,6 +1000,12 @@ TEST_F(ScriptEngineTest, ASlicedCallNeitherSpawnsNorRunsPrograms) {
       case 2:
         s.call("proc-run", {se::value_t(std::string("git"))});
         break;
+      case 3:
+        // call_now runs fork inside the call's data work, where the scheduler would fork the
+        // program's process; a call() of it would find that work in flight.
+        EXPECT_FALSE(s.call_now("fork", {})) << "call_now neither";
+        s.call("fork", {});
+        break;
       default:
         s.finish(se::value_t(std::string("done")));
       }
@@ -1001,15 +1013,17 @@ TEST_F(ScriptEngineTest, ASlicedCallNeitherSpawnsNorRunsPrograms) {
   });
   bool ended = false;
   std::string how = "unset";
-  art.run_program("(state-set \"r\" (stub-spawns))", [&](const std::string &h) {
+  art.run_program("(begin (state-set \"r\" (stub-spawns)) (after))", [&](const std::string &h) {
     ended = true;
     how = h;
   });
   drain_until(art, [&] { return ended; });
-  art.drain();
+  for (int i = 0; i < 5; ++i)
+    art.drain();
   EXPECT_EQ(how, "");
   EXPECT_EQ(val(app, "ui.se.r"), "done");
-  ASSERT_EQ(got.size(), 3u);
+  EXPECT_EQ(after, 1) << "no fork child went on with the program";
+  ASSERT_EQ(got.size(), 4u);
   for (const std::string &g : got) {
     EXPECT_NE(g.find("PermissionError"), std::string::npos) << g;
     EXPECT_NE(g.find("never runs programs"), std::string::npos) << g;
