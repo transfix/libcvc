@@ -1268,6 +1268,36 @@ TEST(AriadneMainView, ALoadsSceneWindowTakesTheSettingsScene) {
   EXPECT_EQ(s.focus(), "") << "the document's: st is part of it";
 }
 
+// F2 a document's own load: with no menubar: is the document's: its request for the main view,
+// granted while another application's window has the focus, is never held and marks nothing, so a
+// press on the main view and a window closing later both leave the focus with it in front.
+TEST(AriadneMainView, ADocumentsOwnLoadInFrontKeepsTheFocus) {
+  const std::string doc = std::string(kShellDoc) +
+                          "  - load: scene.ari\n    as: st\n    args: { who: st }\n"
+                          "    grants: [request.main_view]\n";
+  Shell s("ariadne_main_view_sh20_load_front", true, doc);
+  ASSERT_TRUE(s.until([&] { return s.scene_of("st") == "1"; }));
+  ASSERT_TRUE(s.open("a", s.picture_uri));
+  ASSERT_TRUE(s.until([&] { return s.be.has_window("Pictures"); }));
+  s.click_window("Pictures"); // 1. a's window has the focus
+  ASSERT_EQ(s.focus(), "includes.a");
+  EXPECT_EQ(s.ask("st"), "granted"); // 2. st's own request
+  ASSERT_TRUE(s.until([&] { return s.front() == "st"; }));
+  s.frame();
+  EXPECT_EQ(s.focus(), "includes.st") << "the document's: not held";
+  s.press_main(); // 3. a press on the main view
+  EXPECT_EQ(s.focus(), "includes.st");
+  s.click_window("Pictures"); // 4. a window takes the focus, then closes
+  ASSERT_EQ(s.focus(), "includes.a");
+  s.be.focus.clear();
+  put(s.app, "ui.shell.includes.a.tree.pics.open", "0");
+  ASSERT_TRUE(s.until([&] { return !s.be.has_window("Pictures"); }));
+  for (int i = 0; i < 3; ++i)
+    s.frame();
+  EXPECT_EQ(s.focus(), "includes.st") << "the main view, with st in front";
+  EXPECT_EQ(s.focus_on(), "main");
+}
+
 // F2 a load: holding delegate.keys with no menubar: takes the keys while it has the focus, but for
 // F2 it is part of the application that loads it, which has the menu its mark would show on: its
 // modal window, opened by that application's program while it has the focus, shows and takes it.

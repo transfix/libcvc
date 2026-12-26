@@ -15568,12 +15568,15 @@ void Runtime::Impl::follow_front() {
   bool took = false;
   if (!now.empty() && (now != old || fresh)) {
     // F1 the user's (or the document's: a program's write to front: bumps no serial); F2 its own
-    // request takes the focus only as may_take_focus allows, else it asks for attention.
-    if (!fresh || by == MainViewGate::FrontBy::User || may_take_focus(now)) {
+    // request takes the focus only as may_take_focus allows, else it asks for attention. Both go
+    // by F2's application (section 9, finding 7): a document's own load: with no menubar: is the
+    // document's, which may always take the focus.
+    const std::string f2 = attention_app_of(now);
+    if (!fresh || by == MainViewGate::FrontBy::User || may_take_focus(f2)) {
       activate_main(now);
       took = true;
     } else {
-      attention_.insert(now);
+      attention_.insert(f2);
     }
   }
   if (!old.empty() && old != now) {
