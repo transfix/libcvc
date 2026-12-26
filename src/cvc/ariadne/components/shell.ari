@@ -494,6 +494,11 @@ windows:
           - button: Put back
             on: (app-put-back-main-window)
             tooltip: "The look you had before the application changed it"
+      # ARIADNE_SHELL.md 4.14 the main view's frame rate, in the top-right corner (the host draws
+      # it; ariadne.main_window.fps holds the number while it shows). Kept across runs.
+      - checkbox: FPS
+        bind: shell.settings.main_window.fps
+        tooltip: "Show the main view's frame rate in the top-right corner"
       # The front application's own main-window options, while it holds the main window.
       - app_settings: main_window
       - separator

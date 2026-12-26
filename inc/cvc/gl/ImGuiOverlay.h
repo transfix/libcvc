@@ -128,6 +128,11 @@ public:
   // those among `io`'s fonts (an io loadUiFonts filled), or null where the UI font has no such file
   // and a rich text synthesizes it. Without imgui, null.
   static ImFont *uiFontFace(ImGuiIO &io, unsigned style);
+  // ARIADNE_SHELL.md 4.14 the UI's monospace face, which the frame-rate overlay draws in: loaded
+  // with the UI font (loadUiFonts), beside it and not merged into it, from the bundled DejaVu Sans
+  // Mono, else ImGui's own scalable face (monospace too). Null among fonts loadUiFonts did not
+  // fill, and without imgui.
+  static ImFont *uiMonoFont(ImGuiIO &io);
 
   // Your UI. Called once per rendered frame between ImGui::NewFrame() and
   // Render(); just call ImGui::* inside it.

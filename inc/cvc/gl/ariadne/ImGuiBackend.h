@@ -302,6 +302,9 @@ public:
   // §5.31 the main window, on the background draw list under every window (ARIADNE_SHELL.md 4.14):
   // its colour over the whole display, then its picture's quads, or the gradient's bands.
   void draw_main_window(const cvc::ariadne::MainWindowDraw &mw) override;
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate, on the background draw list too: at the top
+  // right below the main menu bar, in the monospace face (ImGuiOverlay::uiMonoFont).
+  void draw_frame_rate(const std::string &text) override;
   // ARIADNE_SHELL.md 4.14 an application's settings page: a collapsing header, open at first.
   bool begin_section(const char *title, const char *id) override;
   void end_section() override {}
