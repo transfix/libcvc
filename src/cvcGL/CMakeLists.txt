@@ -393,10 +393,59 @@ set(CVCGL_FONT_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/fonts/README.md")
 install(FILES ${CVCGL_FONT_FILES} DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/fonts)
 file(COPY ${CVCGL_FONT_FILES} DESTINATION "${CMAKE_BINARY_DIR}/share/libcvc/fonts")
-set(CVCGL_FONT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fonts" CACHE INTERNAL
-    "cvcGL's fallback fonts, for the wasm hosts to embed at /usr/share/libcvc/fonts")
 target_compile_definitions(cvcGL PRIVATE
                            CVC_GL_FONT_DIR="${CMAKE_INSTALL_FULL_DATADIR}/libcvc/fonts")
+
+# Liberation Sans and Liberation Mono (OFL-1.1), from cvcpkg's liberation-fonts (noarch, in
+# <prefix>/share/fonts/truetype/liberation, its licence in <prefix>/share/doc/liberation-fonts):
+# the UI font where the system has none of its own (a browser build's) and the monospace font
+# after the system's (fonts/README.md). The first of CVC_LIBERATION_FONT_DIR, the package under
+# CMAKE_PREFIX_PATH or CMAKE_FIND_ROOT_PATH, and the system's. Optional: without it the overlay
+# keeps the bundled DejaVu Sans Mono. Not installed with cvcGL: the package sits in the same
+# prefix, where the overlay finds it beside cvcGL; a build tree gets a copy beside the bundled
+# fonts, and the program built here the directory it was found in.
+set(_cvcgl_liberation_dirs "")
+if(CVC_LIBERATION_FONT_DIR)
+  list(APPEND _cvcgl_liberation_dirs "${CVC_LIBERATION_FONT_DIR}")
+endif()
+foreach(_p IN LISTS CMAKE_PREFIX_PATH CMAKE_FIND_ROOT_PATH)
+  list(APPEND _cvcgl_liberation_dirs "${_p}/share/fonts/truetype/liberation")
+endforeach()
+if(NOT EMSCRIPTEN)
+  list(APPEND _cvcgl_liberation_dirs /usr/share/fonts/truetype/liberation
+       /usr/share/fonts/liberation-sans /usr/local/share/fonts/liberation)
+endif()
+set(CVCGL_LIBERATION_FONT_DIR "")
+foreach(_d IN LISTS _cvcgl_liberation_dirs)
+  if(EXISTS "${_d}/LiberationSans-Regular.ttf" AND EXISTS "${_d}/LiberationMono-Regular.ttf")
+    set(CVCGL_LIBERATION_FONT_DIR "${_d}")
+    break()
+  endif()
+endforeach()
+if(CVCGL_LIBERATION_FONT_DIR)
+  set(_cvcgl_liberation_files "")
+  foreach(_family LiberationSans LiberationMono)
+    foreach(_face Regular Bold Italic BoldItalic)
+      if(EXISTS "${CVCGL_LIBERATION_FONT_DIR}/${_family}-${_face}.ttf")
+        list(APPEND _cvcgl_liberation_files "${CVCGL_LIBERATION_FONT_DIR}/${_family}-${_face}.ttf")
+      endif()
+    endforeach()
+  endforeach()
+  file(COPY ${_cvcgl_liberation_files} DESTINATION "${CMAKE_BINARY_DIR}/share/libcvc/fonts")
+  if(EXISTS "${CVCGL_LIBERATION_FONT_DIR}/../../../doc/liberation-fonts/LICENSE")
+    configure_file("${CVCGL_LIBERATION_FONT_DIR}/../../../doc/liberation-fonts/LICENSE"
+                   "${CMAKE_BINARY_DIR}/share/libcvc/fonts/LICENSE.Liberation" COPYONLY)
+  endif()
+  target_compile_definitions(cvcGL
+                             PRIVATE CVC_GL_LIBERATION_FONT_DIR="${CVCGL_LIBERATION_FONT_DIR}")
+  message(STATUS "cvcGL: Liberation Sans and Mono from ${CVCGL_LIBERATION_FONT_DIR}")
+else()
+  message(STATUS "cvcGL: no liberation-fonts (cvcpkg) -- the UI falls back on DejaVu Sans Mono")
+endif()
+# The fonts in the build tree (the bundled ones, and Liberation's where it was found), for the wasm
+# hosts to embed at /usr/share/libcvc/fonts.
+set(CVCGL_FONT_DIR "${CMAKE_BINARY_DIR}/share/libcvc/fonts" CACHE INTERNAL
+    "cvcGL's fonts, for the wasm hosts to embed at /usr/share/libcvc/fonts")
 
 # ---------------------------------------------------------------------------
 # SDL3 (optional): the input + peripheral seam — keyboard/mouse/gamepad and later

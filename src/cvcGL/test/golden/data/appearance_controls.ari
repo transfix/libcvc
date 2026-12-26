@@ -2,9 +2,11 @@
 # (appearance_gallery_<theme>_<variant>.ari, docs/roadmap/ARIADNE_THEMES.md 5.2, TH3). The gallery's
 # own controls lie below a 960 x 720 frame, so this window puts ImGui's fills beside it: a tab bar,
 # a button, a checked box, a slider, a disabled one, a field, a choice, options, progress, a graph
-# (the chart's first slot) and a table with a selected row (the selection role). The golden seeds
-# gc.field, gc.series and gc.row in its init:. Behind the windows is the host's own backdrop: the
-# main window drawn in the theme's is TH8's (show: theme, 3.7).
+# (the chart's first slot) and a table with a selected row (the selection role); then the fonts
+# (ARIADNE_SPEC.md 10.2): a rich text's code run in the monospace font, and `font:` naming it and
+# a size (the harness pins both fonts). The golden seeds gc.field, gc.series and gc.row in its
+# init:. Behind the windows is the host's own backdrop: the main window drawn in the theme's is
+# TH8's (show: theme, 3.7).
 
 meta:
   name: appearance gallery goldens' controls
@@ -63,3 +65,10 @@ units:
           - text: "row {i}"
           - text: "value {i}"
         selection: gc.row
+      - separator
+      - type: text
+        runs: ["Text with ", {text: "code", style: code}, " in the monospace font"]
+      - text: "font: mono"
+        font: mono
+      - text: "A line at 22 px"
+        font: { size: 22 }

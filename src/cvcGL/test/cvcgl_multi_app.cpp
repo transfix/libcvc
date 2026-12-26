@@ -326,15 +326,16 @@ void test_a_later_app_starts_clean() {
 }
 
 // The UI font settings are the app's: an app that turned the fallback fonts off loads the UI font
-// alone, with its own bold and italic faces where they are beside it (uiFontFace), while another
-// app loads what an untouched app does.
+// alone, with its own bold and italic faces where they are beside it (uiFontFace), and the
+// monospace font with its faces (monoFont), while another app loads what an untouched app does.
 void test_ui_fonts_per_app() {
 #ifndef CVC_ENABLE_IMGUI
   std::printf("SKIP the UI fonts: cvcGL was built without CVC_ENABLE_IMGUI\n");
 #else
   std::printf("== the UI fonts are the app's ==\n");
   int faces = 0; // the UI font's own faces the last call found (none, or up to bold, italic, both)
-  const auto sources = [&faces](cvc::app &app) {
+  int mono = 0;  // the monospace font's faces the last call found, its regular one among them
+  const auto sources = [&faces, &mono](cvc::app &app) {
     ImGuiContext *ctx = ImGui::CreateContext();
     ImGui::SetCurrentContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
@@ -345,17 +346,22 @@ void test_ui_fonts_per_app() {
     faces = 0;
     for (unsigned style = 1; style <= 3; ++style)
       faces += cvc::gl::ImGuiOverlay::uiFontFace(io, style) != nullptr;
+    mono = 0;
+    for (unsigned style = 0; style <= 3; ++style)
+      mono += cvc::gl::ImGuiOverlay::monoFont(io, style) != nullptr;
     ImGui::DestroyContext(ctx);
     return n;
   };
   cvc::app plain, other, untouched;
   cvc::gl::ImGuiOverlay::setUiFontFallbacks(plain, false);
   const int plainSources = sources(plain);
-  const int plainFaces = faces;
+  const int plainFaces = faces, plainMono = mono;
   const int otherSources = sources(other);
-  chk(plainSources == 1 + plainFaces, "fallbacks off: the UI font and its " +
-                                          std::to_string(plainFaces) + " faces alone (" +
-                                          std::to_string(plainSources) + " sources)");
+  chk(plainMono >= 1, "the monospace font is loaded (" + std::to_string(plainMono) + " faces)");
+  chk(plainSources == 1 + plainFaces + plainMono,
+      "fallbacks off: the UI font and its " + std::to_string(plainFaces) +
+          " faces, and the monospace font's " + std::to_string(plainMono) + ", alone (" +
+          std::to_string(plainSources) + " sources)");
   chk(otherSources == sources(untouched) && otherSources >= plainSources,
       "another app keeps the fallbacks on (" + std::to_string(otherSources) + " sources)");
 #endif

@@ -2765,6 +2765,82 @@ void ImGuiBackend::end_disabled() {
   ImGui::EndDisabled();
 #endif
 }
+
+ImFont *ImGuiBackend::family_face(const std::string &family, unsigned style) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiIO &io = ImGui::GetIO();
+  if (family == "ui" || family.empty()) {
+    if (style == 0)
+      return io.FontDefault ? io.FontDefault
+                            : (io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
+    return ImGuiOverlay::uiFontFace(io, style);
+  }
+  if (family == "mono")
+    return ImGuiOverlay::monoFont(io, style);
+  if (m_missingFamilies.count(family) != 0)
+    return nullptr;
+  ImFont *f = ImGuiOverlay::familyFont(io, family, style);
+  if (f == nullptr && style == 0 && !io.Fonts->Locked) {
+    m_missingFamilies.insert(family);
+    std::fprintf(stderr,
+                 "ari: font: no font directory has the family '%s' (fonts/README.md) — drawn in "
+                 "the surrounding font\n",
+                 family.c_str());
+  }
+  return f;
+#else
+  (void)family;
+  (void)style;
+  return nullptr;
+#endif
+}
+
+// ARIADNE_SPEC.md 10.2: the scope's family and style are the widget's where it sets them, else the
+// surrounding scope's. Its face is the family's own for that style, else the nearest it has (bold
+// for bold italic, then upright), else its regular face: a widget is not synthesized, as a rich
+// text's runs are. A family with no face at all keeps the surrounding font, at the new size.
+void ImGuiBackend::begin_font(const cvc::ariadne::WidgetFont &f) {
+#ifdef CVC_ENABLE_IMGUI
+  constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
+  FontScope s = m_fontScopes.empty() ? FontScope{} : m_fontScopes.back();
+  s.pushed = false;
+  if (!f.family.empty())
+    s.family = f.family;
+  if (f.weight != 0)
+    s.style = (s.style & ~kBold) | (f.weight >= 600 ? kBold : 0u);
+  if (f.italic >= 0)
+    s.style = (s.style & ~kItalic) | (f.italic ? kItalic : 0u);
+  ImFont *font = family_face(s.family, s.style);
+  if (!font && s.style == (kBold | kItalic))
+    font = family_face(s.family, kBold);
+  if (!font && s.style != 0)
+    font = family_face(s.family, s.style & kItalic);
+  if (!font && s.style != 0)
+    font = family_face(s.family, 0);
+  float size = 0.0f; // 0: the surrounding size
+  if (f.size.unit == ariadne::Unit::Px)
+    size = f.size.value;
+  else if (f.size.unit == ariadne::Unit::Percent)
+    size = ImGui::GetCurrentContext()->FontSizeBase * f.size.value / 100.0f;
+  if (font || size > 0.0f) {
+    ImGui::PushFont(font, size);
+    s.pushed = true;
+  }
+  m_fontScopes.push_back(std::move(s));
+#else
+  (void)f;
+#endif
+}
+
+void ImGuiBackend::end_font() {
+#ifdef CVC_ENABLE_IMGUI
+  if (m_fontScopes.empty())
+    return;
+  if (m_fontScopes.back().pushed)
+    ImGui::PopFont();
+  m_fontScopes.pop_back();
+#endif
+}
 void ImGuiBackend::set_tooltip(const char *text) {
 #ifdef CVC_ENABLE_IMGUI
   // AllowWhenDisabled: the core emits the tooltip while still inside a begin_disabled() scope
@@ -3077,9 +3153,11 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
 // paragraph is one group, so it is the last item afterwards. Each piece of a link is an item of
 // its own, submitted before the group closes, so it takes the pointer before the paragraph or a
 // clickable card around it; the first piece of each is a stop for keyboard navigation. Bold,
-// italic and both are the UI font's own faces where it has them (ImGuiOverlay::uiFontFace), else
-// synthesized: bold twice, a pixel apart; italic slanted (its glyphs' vertices sheared). Code is
-// on a FrameBg box; a link in TextLink's colour, underlined. A character the face has no glyph for
+// italic and both are the font's own faces where it has them (the UI font's, ImGuiOverlay::
+// uiFontFace, or those of the family a `font:` around it names), else synthesized: bold twice, a
+// pixel apart; italic slanted (its glyphs' vertices sheared). Code is in the monospace font
+// (ImGuiOverlay::monoFont) where there is one, on its baseline, on a FrameBg box; a link in
+// TextLink's colour, underlined. A character the face has no glyph for
 // is a box (for_each_drawable), and the event names the first.
 cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::TextRun> &runs,
                                                     const ariadne::RichTextOptions &o) {
@@ -3107,29 +3185,33 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   if (o.max_width > 0.0f)
     width = std::min(width, ui_px(o.max_width));
   width = std::max(width, fs); // a line holds at least a glyph or two
-  // Each style's face: the UI font's own file for it, else the nearest, what is left synthesized.
-  // Only for the UI font itself: a font a widget pushed has no faces here.
+  // Each style's face: the font's own file for it, else the nearest, what is left synthesized. The
+  // font's faces where it is its family's regular face (the UI font, or a `font:` scope's family);
+  // a face a widget pushed for its weight or style has none here. Code's: the monospace font's.
   struct Face {
     ImFont *font;
     bool bold, italic; // drawn as the face's synthesized
   };
   ImGuiIO &io = ImGui::GetIO();
-  const ImFont *ui_font =
-      io.FontDefault ? io.FontDefault : (io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
   constexpr unsigned kBold = ariadne::text_style::bold, kItalic = ariadne::text_style::italic;
   ImFont *own[4] = {font, nullptr, nullptr, nullptr}; // by bold | italic
-  if (font == ui_font)
+  const std::string family = m_fontScopes.empty() ? "ui" : m_fontScopes.back().family;
+  if (family_face(family, 0) == font)
     for (unsigned st = 1; st < 4; ++st)
-      own[st] = ImGuiOverlay::uiFontFace(io, st);
+      own[st] = family_face(family, st);
+  ImFont *mono[4] = {nullptr, nullptr, nullptr, nullptr};
+  for (unsigned st = 0; st < 4; ++st)
+    mono[st] = ImGuiOverlay::monoFont(io, st);
   const auto face_of = [&](unsigned style) {
     const unsigned st = style & (kBold | kItalic);
-    if (own[st])
-      return Face{own[st], false, false};
-    if (st == (kBold | kItalic) && own[kBold])
-      return Face{own[kBold], false, true};
-    if (st == (kBold | kItalic) && own[kItalic])
-      return Face{own[kItalic], true, false};
-    return Face{font, (st & kBold) != 0, (st & kItalic) != 0};
+    ImFont *const *faces = (style & ariadne::text_style::code) && mono[0] ? mono : own;
+    if (faces[st])
+      return Face{faces[st], false, false};
+    if (st == (kBold | kItalic) && faces[kBold])
+      return Face{faces[kBold], false, true};
+    if (st == (kBold | kItalic) && faces[kItalic])
+      return Face{faces[kItalic], true, false};
+    return Face{faces[0], (st & kBold) != 0, (st & kItalic) != 0};
   };
   const auto width_in = [&](ImFont *f, const char *b, const char *e) {
     return f->CalcTextSizeA(fs, FLT_MAX, 0.0f, b, e).x;
@@ -3249,18 +3331,20 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
       const int vtx0 = dl->VtxBuffer.Size;
       const ImFontBaked *baked = f.font == font ? nullptr : f.font->GetFontBaked(fs);
       const float f_ascent = baked ? baked->Ascent : ascent; // the face's own baseline
+      // Its baseline on the line's: another family's face (code's) has another ascent.
+      const float top = at.y + std::round(ascent - f_ascent);
       float x = at.x;
       for_each_drawable(f.font, p.text, [&](std::string_view s, char32_t missing) {
         const char *b = s.data(), *e = s.data() + s.size();
         const float w = width_in(f.font, b, e);
         if (missing == 0) {
-          dl->AddText(f.font, fs, ImVec2(x, at.y), col, b, e);
+          dl->AddText(f.font, fs, ImVec2(x, top), col, b, e);
           if (f.bold)
-            dl->AddText(f.font, fs, ImVec2(x + bold_dx, at.y), col, b, e);
+            dl->AddText(f.font, fs, ImVec2(x + bold_dx, top), col, b, e);
         } else { // a box from the x-height's top to the baseline, on whole pixels
           const float in = std::max(1.0f, std::floor(w * 0.15f));
-          dl->AddRect(ImVec2(std::round(x + in), std::round(at.y + f_ascent * 0.3f)),
-                      ImVec2(std::round(x + w - in), std::round(at.y + f_ascent)), col, 0.0f, 0,
+          dl->AddRect(ImVec2(std::round(x + in), std::round(top + f_ascent * 0.3f)),
+                      ImVec2(std::round(x + w - in), std::round(top + f_ascent)), col, 0.0f, 0,
                       box_line);
           if (ev.missing_glyph == 0)
             ev.missing_glyph = static_cast<std::uint32_t>(missing);
@@ -3268,7 +3352,7 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
         x += w;
       });
       if (f.italic) { // lean the glyphs right about the baseline
-        const float base_y = at.y + f_ascent;
+        const float base_y = top + f_ascent;
         for (int v = vtx0; v < dl->VtxBuffer.Size; ++v)
           dl->VtxBuffer[v].pos.x += (base_y - dl->VtxBuffer[v].pos.y) * 0.2f;
       }
@@ -4907,6 +4991,7 @@ void ImGuiBackend::begin_frame() {
 #ifdef CVC_ENABLE_IMGUI
   context_menus().begin_frame(); // §5.28 a long press
 #endif
+  m_fontScopes.clear(); // ARIADNE_SPEC.md 10.2 the walk balances them; a frame starts with none
   if (m_saveDialog) { // §5.29 the Save dialog's answer, to the core
     const std::shared_ptr<SaveDialog> d = m_saveDialog;
     std::string path, error;

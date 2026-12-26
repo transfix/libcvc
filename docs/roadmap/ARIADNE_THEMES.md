@@ -291,6 +291,16 @@ chain, and the Appearance section says which family was missing. CV9's bold and 
 (canvas 13.3, item 4) come from the same family's files. A terminal always draws in its own font,
 so the terminals report `fonts: no` (5.1).
 
+Before a theme's `fonts:` applies (TH7), the chains are the host's (TH3). The UI font is the
+system's, else Liberation Sans from cvcpkg's `liberation-fonts` (the browser's, which has no
+system fonts), else the bundled DejaVu Sans Mono. The monospace font, which a rich text's code
+runs are drawn in, is the system's (Consolas, Menlo, DejaVu Sans Mono and the like), else
+Liberation Mono, else DejaVu Sans Mono. A widget's `font:` (ARIADNE_SPEC.md 10.2) names `ui`,
+`mono` or an installed family, with a size, weight and style, for itself and what is inside it.
+A widget that sets none draws in the font around it, and at the top in the UI font. An installed
+family is one whose files are in the font directories (the bundled fonts and the package's),
+looked up by name; a theme package's fonts join them in TH7.
+
 ### 3.6 Dark, light and the system
 
 `mode` is `dark`, `light` or `system`. A theme with both variants shows the one the mode asks for;
@@ -985,7 +995,15 @@ table with a selected row), a picture for each built-in and variant; text on eac
 `arigl-web` lane, `src/arigl/web/test/arigl_web_appearance.mjs` (headless Chrome): the page's
 variables follow the look, and an emulated `prefers-color-scheme` (CDP's
 `Emulation.setEmulatedMedia`) switches the variant under `mode: system`; the new paths join the
-lane's change filter in `ci.yml`.
+lane's change filter in `ci.yml`. The fonts' gaps (3.5): Liberation Sans and Mono from cvcpkg's
+`liberation-fonts` (a dependency of the `cvcgl` recipe, installed beside `arigl-web`'s deps, and
+embedded in the browser hosts), the monospace font (`ImGuiOverlay::setMonoFontPath`, `monoFont`),
+code runs in it, installed families by name (`familyFont`), and the `font:` key on any widget
+(ARIADNE_SPEC.md 10.2: `Backend::begin_font`, a no-op on terminals). Tests:
+`cvcgl_imgui_fonts.cpp`: the monospace font and its faces, a family loaded on first use by its
+name, and the font scopes' family, weight, style, px and percent sizes nesting and unwinding, a
+missing family keeping the font around it; `ariadne_loader_test`'s `FontParses`, each form and
+each warning; `cvcgl_ari_golden` pins the monospace font as it pins the UI font.
 
 **TH4, terminals.** FTXUI's `TermLook`, `terminal: own` and `theme`, the depths, the frames;
 tvision's `App::getPalette`; `ari.html`'s xterm.js theme; OSC 11 and `COLORFGBG`. Tests: FTXUI's
@@ -1015,11 +1033,12 @@ place draws its role's colour on the recording backend; a change of theme recolo
 frame without loading anything again; written colours are unchanged; an unknown word still warns;
 the chart's cache is drawn again after a change of look; the schema test.
 
-**TH7, fonts** (Q5). The theme's fonts in ImGui at run time, `mono` for code runs, CV9's bold and
-italic faces by family, a package's font files, the user's own font file. Tests: a family from a
-package is in the atlas after a change; a missing family warns and keeps today's chain; code runs
-use `mono` (equal advances); a theme from a loose file loads none of its fonts; the time of a
-switch recorded in the PR; `arigl-web` loads a package's font.
+**TH7, fonts** (Q5). The theme's `fonts:` in ImGui at run time over TH3's chains (its `ui` and
+`mono` families, sizes and weights), CV9's bold and italic faces by family, a package's font
+files joining the installed families `font:` names, the user's own font file. Tests: a family
+from a package is in the atlas after a change; a missing family warns and keeps TH3's chain; a
+theme from a loose file loads none of its fonts; the time of a switch recorded in the PR;
+`arigl-web` loads a package's font.
 
 **TH8, the main window and the full looks** (Q4, Q7). `show: theme` (`MainWindowShow::Theme`, its
 schema value and §8.4's text), *Use its background*, SH18b's LOOK refusing `theme`, reduced motion

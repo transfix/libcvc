@@ -24,6 +24,7 @@
 #include <vector>
 
 struct ImGuiContext; // Dear ImGui (global namespace); forward-declared, the header stays imgui-free
+struct ImFont;
 
 namespace cvc {
 class app;
@@ -77,6 +78,10 @@ public:
   int grid_fit_rows() const override; // Layout::fill: the rows that fit (post end_grid)
   void begin_disabled() override; // §4: ImGui::BeginDisabled (greyed, non-interactive)
   void end_disabled() override;
+  // ARIADNE_SPEC.md 10.2 `font:`: ImGui::PushFont of the family's face (ImGuiOverlay's UI font,
+  // monospace font or installed family) for its weight and style, at its size.
+  void begin_font(const cvc::ariadne::WidgetFont &f) override;
+  void end_font() override;
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
   void item_badge(const char *text) override;  // §5.11: a picture's "+3", over it, dimmed
   void push_id(const char *id) override;
@@ -577,6 +582,19 @@ private:
   // them, so each paragraph's links have ids of their own frame after frame.
   int m_richFrame = -1;
   std::unordered_map<unsigned int, int> m_richSeen;
+  // ARIADNE_SPEC.md 10.2 the font scopes open in the walk, innermost last: each one's family ("ui",
+  // "mono" or an installed one), its text_style bits (bold, italic), and whether it pushed an ImGui
+  // font. The families no font directory has, warned of once each.
+  struct FontScope {
+    std::string family = "ui";
+    unsigned style = 0;
+    bool pushed = false;
+  };
+  std::vector<FontScope> m_fontScopes;
+  std::unordered_set<std::string> m_missingFamilies;
+  // The face of `family` for text_style bits `style` (bold 1, italic 2) among the context's fonts:
+  // its own file for exactly that style, or null where it has none (or no such family is loaded).
+  ImFont *family_face(const std::string &family, unsigned style);
   // The GL texture image `name` is published under, uploaded first if it changed, and its size in
   // W x H; 0 when nothing is published under it. Render thread (the GL context current).
   unsigned int image_texture(const char *name, int &W, int &H);

@@ -2428,6 +2428,32 @@ appears: on the first frame it is drawn, and again each time it is drawn after a
 It does not hold the focus. With several in one frame, the last one drawn wins. A backend with no
 keyboard focus ignores it.
 
+#### `font:`
+
+**Schema:** `$defs/font`.
+
+The font the widget and everything inside it are drawn in. Each part the widget leaves out is the
+font around it: the nearest `font:` above it, and at the top the UI font.
+
+- A name is the family: `ui` (the UI font), `mono` (the monospace font, which a rich text's code
+  is drawn in) or an installed family's name, such as `Liberation Sans`. An installed family is
+  one whose files are in the host's font directories: its own fonts, and those of cvcpkg's
+  `liberation-fonts` beside it (Liberation Sans and Liberation Mono). System fonts are not looked
+  up by name.
+- A map takes any of `family:` (a name, as above), `size:` (px at UI size 100 %, or a percent of
+  the size around it, such as `"125%"`), `weight:` (100 to 900, `normal` or `bold`; from 600 the
+  family's bold face) and `style:` (`normal` or `italic`).
+- A face the family has no file for is the nearest it has: bold for bold italic, then upright,
+  then its regular face. A rich text inside it draws its bold and italic runs in the family's own
+  faces where it has them, synthesized where it has not, and its code in the monospace font.
+- A family no font directory has keeps the font around it, at the widget's size; the backend warns
+  once.
+- A value the reader cannot read warns and is left out: a name that is a number (a size is
+  `{size: N}`), a size not above 0, a weight outside 100 to 900, a style other than `normal` or
+  `italic`, or another key. On a custom type `font:` is one of its props, its handler's to read
+  (§10.4), as `background:` is.
+- A terminal draws in its own font and ignores `font:`.
+
 #### `repeat:`
 
 A count, or `{children: KEY}`, worked out every frame. The widget is a template drawn once per

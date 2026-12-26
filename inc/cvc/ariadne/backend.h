@@ -880,6 +880,14 @@ public:
   virtual void begin_disabled() {}
   virtual void end_disabled() {}
 
+  // Font scope (ARIADNE_SPEC.md 10.2 `font:`). The core wraps a widget whose `font:` sets anything,
+  // and its subtree, in begin_font()/end_font(), inside its disabled scope: the backend draws them
+  // in that font, each field the widget leaves unset kept from the scope around it (the UI font
+  // at the top). Balanced like the other begin/end pairs. NO-OP defaults: a terminal draws in its
+  // own font.
+  virtual void begin_font(const WidgetFont &) {}
+  virtual void end_font() {}
+
   // Attach a hover tooltip to the item JUST emitted (§4 read-lane `tooltip`). Called
   // immediately after a widget's primitive. Non-pure NO-OP default so a backend with no
   // tooltip concept still compiles; ImGuiBackend maps it to a hover-gated ImGui::SetTooltip.

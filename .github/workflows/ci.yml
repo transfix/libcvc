@@ -1922,14 +1922,14 @@ jobs:
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$node" src/arigl/web/test/arigl_web_download.mjs --chrome "$chrome"
 
-      - name: Install the recipe's wasm deps, and xterm.js for ari's pages
+      - name: Install the recipe's wasm deps, xterm.js for ari's pages, and the Liberation fonts
         if: steps.paths.outputs.run == 'true'
         run: |
           cvcpkg install-deps cvcpkg/recipes/arigl-web --prefix "$WASM_DEPS" \
             --platform wasm --arch wasm32 --config release --link static --no-fallback-to-source
           # Noarch, so not resolvable from the recipe's (static) wasm deps: the recipe says why.
           cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image \
-            xterm-js-addon-unicode11 \
+            xterm-js-addon-unicode11 liberation-fonts \
             --prefix "$WASM_DEPS" --platform any --config release --link shared --no-fallback-to-source
 
       - name: Build arigl-web (wasm, single-threaded) with the recipe's script
