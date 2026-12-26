@@ -9,7 +9,7 @@ Roadmap: [`CVCGL-UI-DSL-ROADMAP.md` §10](roadmap/CVCGL-UI-DSL-ROADMAP.md#10-tra
 Code: [`inc/cvc/tf/`](../inc/cvc/tf), [`inc/cvc/volume/contour_tree.h`](../inc/cvc/volume/contour_tree.h),
 [`inc/cvc/volume/contour_spectrum.h`](../inc/cvc/volume/contour_spectrum.h),
 [`src/cvc/ariadne/tf_editor_emit.cpp`](../src/cvc/ariadne/tf_editor_emit.cpp),
-[`src/cvcGL/ariadne/tf_editor_imgui.cpp`](../src/cvcGL/ariadne/tf_editor_imgui.cpp),
+[`src/cvc/ariadne/tf_editor_draw.cpp`](../src/cvc/ariadne/tf_editor_draw.cpp),
 [`inc/cvc/gl/ariadne/tf_binding.h`](../inc/cvc/gl/ariadne/tf_binding.h).
 
 ## Contents
@@ -160,10 +160,14 @@ target, so an editor inside a module sees the host's histogram.
 The explicit form `type: tf_editor` wins over the short-form key scan, so a widget written that
 way may carry a `color:` list without becoming a colour picker.
 
-### The ImGui editor
+### The editor
 
-Top to bottom: a 20 px **zoom strip** (the whole axis, two range bars that set the window the
-canvas shows), the **canvas**, and optionally the **contour information** table.
+The core draws it ([`tf_editor_draw.cpp`](../src/cvc/ariadne/tf_editor_draw.cpp)) on the canvas's
+primitives (docs/roadmap/ARIADNE_CANVAS.md 13.2), so ImGui, the browser and a terminal with colour
+draw the same picture. Top to bottom: a 20 px **zoom strip** (the whole axis, two range bars that
+set the window the canvas shows), the **canvas**, the **axis** (the window's ends, and the value
+and opacity under the pointer), the contour spectrum's legend and the overlay status while they
+show, and optionally the **contour information** table.
 
 | on the canvas | |
 |---|---|
@@ -189,12 +193,19 @@ In the browser the demo page keeps the browser's own context menu off the canvas
 
 ### Terminals and other backends
 
-A backend without a native editor (FTXUI / tvision, a test mock) gets one composed from ordinary
-primitives by the core: a raster preview of the ramp and layers (half-block / kitty / Sixel), a
-domain row, a slider row per node (in data units), colour pickers, layer and opacity-cubed
-checkboxes, an overlay-status line, and add / delete / reset buttons. Every edit commits at once;
-reset restores the default lists but keeps the model's domain and resolution, as the ImGui
-editor's does.
+A terminal with colour (FTXUI / tvision: half-blocks, or kitty / Sixel / iTerm pixels) draws the
+same strip, canvas and axis, a strip row, the canvas's rows (10 at the default 160 px) and an axis
+row. The pointer lands on a cell's middle, so the handles take a press within half a cell of them;
+dragging a node or a range bar moves it by whole cells, and the right-click menu offers what needs
+no dialog (Add, Delete, Display, Presets, Opacity cubed, Reset, Reset zoom). Under the picture the
+core composes rows from ordinary primitives: a domain row, a slider row per node (in data units),
+colour pickers, layer and opacity-cubed checkboxes, an overlay-status line, and add / delete /
+reset buttons, which the keyboard reaches. Every row's edit commits at once; reset restores the
+default lists but keeps the model's domain and resolution, as the menu's Reset does.
+
+A backend that draws no canvas (a test mock), or a terminal without colour, gets the whole editor
+composed from those rows, with a raster preview of the ramp and layers above them (the luminance
+ramp, without colour).
 
 ## 5. Overlays: histogram, contour spectrum, contour tree
 

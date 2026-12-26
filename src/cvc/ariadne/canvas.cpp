@@ -2166,6 +2166,7 @@ std::uint64_t canvas_geometry_hash(const std::vector<CanvasPrim> &prims) {
   g.pod(prims.size());
   for (const CanvasPrim &p : prims) {
     g.pod(p.what.index());
+    g.pod(p.clip_to_box);
     if (const auto *f = std::get_if<CanvasFill>(&p.what)) {
       g.list(f->xy);
       g.list(f->rgba);

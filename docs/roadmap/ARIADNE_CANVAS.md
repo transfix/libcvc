@@ -57,7 +57,7 @@ hands each a parsed spec (`ChartSpec`, `HeatmapSpec`, `TfEditorInput`); the back
 returns an event. Their ImGui forms draw straight onto ImGui's window draw list:
 `chart_imgui.cpp` (543 lines; retired in CV8a),
 `heatmap_imgui.cpp` (253; retired in CV8b) and
-[`tf_editor_imgui.cpp`](../../src/cvcGL/ariadne/tf_editor_imgui.cpp) (1282), each inside an
+`tf_editor_imgui.cpp` (1282; retired in CV8c), each inside an
 `ImGui::InvisibleButton` that takes the pointer. Every other backend gets a text form from the base
 class (`chart_emit.cpp`, `heatmap_emit.cpp`), or for the transfer-function editor one composed of
 sliders and colour pickers.
@@ -1300,6 +1300,62 @@ of where ImGui put it, some a px higher (the canvas's baseline is 0.8 em down, t
 little more); the picked outline's outer corners are a shade brighter (its sides overlap there); and
 a terminal's (FTXUI's and tvision's) dim `·` is the muted grey. The golden `heatmap.ari` shows it
 before and after.
+
+*As built, CV8c (2026-12-26).* `tf_editor_draw.cpp` holds `Backend::tf_editor`. It draws the editor
+on three canvases: the zoom strip with the label above it, the editor's canvas (`height:`, 160 px
+by default) inside the right-click menu's area, and an axis line under it. The spectrum's legend,
+the overlay status and the information table follow. The canvas stays the backend's last item
+(`begin_trailer` and `end_trailer`, new), so a document's tooltip, `on_click` and `on_hover` after
+the editor attach to it. The drawing is the old ImGui editor's, ported call by call: rectangles are
+`Hard`, outlines are rings of four rectangles, lines are strokes cut to the canvas, and the ramp's
+segments are gradient rectangles. The handles overhang the canvas by `bleed`. The ramp, histogram
+and overlays are cut at the box (`CanvasPrim::clip_to_box`, new), as ImGui's clip rect cut them,
+since a line's width and antialiasing reach past the edge its centre is cut at.
+
+The pointer goes through `tf::hit_test` and `tf::gesture` as before, on one layout for both
+canvases. ImGui hands `prims_for` the frame's press, drag, release and key (`CanvasEvent::input`),
+so a drag draws in the frame it moves; a terminal's event is applied once the call returns. New on
+the canvas:
+- `CanvasEvent::clicks`: 2 is a double-click (ImGui's own count; a terminal's second press on the
+  same cell within half a second);
+- `CanvasEvent::held`: the press that began on the canvas goes on, so a drag lost while the editor
+  was hidden is released;
+- `CanvasSpec::hover_keys`: Delete and Backspace with the pointer over the canvas. The editor asks
+  for them only while a node is selected, since a terminal takes the key it is given.
+
+New backend calls, each with a default that draws nothing or falls back:
+- `begin_popup`, `end_popup` and `close_popup` (`Capabilities::popups`);
+- `color_picker`: ImGui's `ColorPicker4`, the original colour beside the new one;
+- `begin_tooltip`, `end_tooltip` and `swatch`;
+- `same_line`;
+- `ui_seconds` and `hover_delay`: ImGui's clock and delays (a terminal's: the steady clock).
+
+The editor's state between frames (`TfEditorDraw`: its gesture, selection, menu, dialogs and kept
+drawings) lives in its `TfEditorCache`, one for each place in the tree its key is drawn at. Each
+place gets a slot when it is first drawn and keeps it; the second and later places push it as an
+id, so hiding one editor changes no other's ids. A place no frame drew for 300 frames is
+forgotten, like a chart's or a heatmap's cache. The strip's bar tip is given right after the strip,
+while the strip is the backend's last item, so a terminal shows it over the strip.
+
+In a terminal with colour the picture is laid on cells, and a handle is grabbed half a cell farther
+(`tf::layout::grab_x` and `grab_y`). The menu offers what needs no dialog. The core composes the
+old rows of sliders, pickers and buttons under the picture (`TfEdit::rows`), so the keyboard
+reaches every node. Without colour, and on a backend that draws no canvas, the whole editor is
+composed as before.
+
+`tf_editor_imgui.cpp`, `ImGuiBackend::tf_editor` and its sessions are gone; `Backend::tf_editor`
+stays virtual, as a seam for tests. ImGui fills a `Hard` rectangle with four vertices, as
+`AddRectFilled` does; the canvas, chart and heatmap goldens are unchanged by it. The golden
+`tf_editor.ari` shows two editors, one with every overlay, before and after. The canvases match
+but for a few antialiased px where a handle's outline or a curve crosses another. Two things
+differ: the axis numbers and the legend's names sit a px higher (CV8b's baseline), and the
+information table's columns fit their contents, where ImGui stretched them to the window.
+
+Small differences from before:
+- a menu or dialog edit shows a frame later;
+- the strip's ramp lags a frame while a colour bar is dragged;
+- ImGui's disabled fade is not applied;
+- the file dialog's field is the default width.
 
 **CV9, rich text on every backend** (needs nothing; Q20). The four items of 13.3's first list.
 

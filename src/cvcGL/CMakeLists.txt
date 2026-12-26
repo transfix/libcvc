@@ -1374,8 +1374,9 @@ add_executable(cvcgl_imgui_overlay_keys test/cvcgl_imgui_overlay_keys.cpp)
 target_link_libraries(cvcgl_imgui_overlay_keys PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_overlay_keys COMMAND cvcgl_imgui_overlay_keys)
 
-# The tf_editor transfer-function widget (ImGuiBackend::tf_editor) on a bare ImGui context, driven
-# by synthesized mouse input: drags, adds, deletes, the zoom strip, the context menu, commits.
+# The tf_editor transfer-function widget (the core's, drawn on ImGuiBackend::canvas, CV8c) on a bare
+# ImGui context, driven by synthesized mouse input: drags, adds, deletes, the zoom strip, the
+# context menu, commits.
 add_executable(cvcgl_tf_editor test/cvcgl_tf_editor.cpp)
 target_link_libraries(cvcgl_tf_editor PRIVATE cvcGL)
 add_test(NAME cvcgl_tf_editor COMMAND cvcgl_tf_editor)

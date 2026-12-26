@@ -22,6 +22,7 @@
 #include <cvc/image/image.h>
 #include <cvc/state/state.h>
 #include <cvc/tf/editor.h>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -315,9 +316,10 @@ template <typename List> std::vector<double> positions(const List &nodes) {
 // data units (the isovalue a user reads is the one the renderer uses). The rows are drawn from the
 // model as it was this frame and the edits land on a copy, so a re-sort (an isocontour move) or a
 // delete never shifts the rows under the walk; deletes apply after every row is drawn. Every edit
-// commits at once (a terminal slider commits per step).
+// commits at once (a terminal slider commits per step). `rows_only` (CV8c): under the picture a
+// terminal drew (TfEdit::rows), the rows alone, without the label and the preview.
 TfEdit compose_editor(TfEditorContext &ctx, TfEditorCache &cache, const Widget &w,
-                      const std::string &key, const TfEditorInput &in) {
+                      const std::string &key, const TfEditorInput &in, bool rows_only = false) {
   Backend &b = ctx.backend;
   TfEdit e;
   e.drawn = true;
@@ -328,12 +330,12 @@ TfEdit compose_editor(TfEditorContext &ctx, TfEditorCache &cache, const Widget &
   const double lo = in.lo, hi = in.hi;
   bool edited = false;
 
-  if (!w.label.empty())
+  if (!rows_only && !w.label.empty())
     b.text_line(w.label.c_str());
   // The preview raster: only a backend that shows pixels (a GL window, a kitty/Sixel/half-block
   // terminal) gets one; re-rendered only when what it shows changes.
   const Capabilities caps = b.capabilities();
-  if (caps.bitmap || caps.terminal) {
+  if (!rows_only && (caps.bitmap || caps.terminal)) {
     const std::string name = "tf_editor:" + key;
     const cvc::tf::view &v = in.view;
     char sig[256];
@@ -580,6 +582,7 @@ void emit_tf_editor(TfEditorContext &ctx, const Widget &w) {
   // may show one model (each with its own view and gesture).
   const std::string key = path + "#" + id;
   TfEditorCache &cache = ctx.caches[key];
+  cache.used = ctx.frame;
 
   // The model: seeded when the key is empty (a standalone editor), else whatever the document /
   // realizer / a script put there. A malformed string keeps the last good model and warns once.
@@ -660,9 +663,39 @@ void emit_tf_editor(TfEditorContext &ctx, const Widget &w) {
     in.interval_b = cache.model.isocontours[static_cast<std::size_t>(ib)].id;
   }
 
+  // Each place in the tree the key is drawn at keeps its own drag, selection and menu, and a slot
+  // fixed while it lives: the second and later places push it as an id, so their items are their
+  // own.
+  const auto [at, fresh] = cache.draws.try_emplace(ctx.instance);
+  TfEditorDraw &draw = at->second;
+  if (fresh)
+    draw.slot = cache.next_slot++;
+  draw.used = ctx.frame;
+  in.draw = &draw;
+
   TfEdit e = b.tf_editor(w.label.c_str(), key.c_str(), in);
-  if (!e.drawn)
+  if (!e.drawn) {
     e = compose_editor(ctx, cache, w, key, in);
+  } else if (e.rows) {
+    // A terminal drew the editor's picture: its rows of sliders, pickers and buttons under it, on
+    // the model and view as the picture left them (a drag in flight included). One event reaches
+    // a walk, so the picture and the rows never both edit in one frame.
+    const cvc::tf::model pictured = e.model;
+    TfEditorInput rows = in;
+    if (e.changed)
+      rows.model = &pictured;
+    if (e.view_changed)
+      rows.view = e.view;
+    const TfEdit r = compose_editor(ctx, cache, w, key, rows, true);
+    if (r.committed) {
+      e.model = r.model;
+      e.changed = e.committed = true;
+    }
+    if (r.view_changed) {
+      e.view = r.view;
+      e.view_changed = true;
+    }
+  }
 
   if (e.committed) {
     cvc::tf::model m = e.model;
@@ -708,6 +741,16 @@ void emit_tf_editor(TfEditorContext &ctx, const Widget &w) {
         cvc::tf::overlay_bits_from_csv(read_or<std::string>(ctx.app, req_path, std::string()));
     if ((have | want) != have)
       write<std::string>(ctx.app, req_path, cvc::tf::overlay_bits_to_csv(have | want));
+  }
+}
+
+void sweep_tf_editor_caches(std::unordered_map<std::string, TfEditorCache> &caches,
+                            std::uint64_t frame, std::uint64_t max_age) {
+  for (auto it = caches.begin(); it != caches.end();) {
+    std::map<std::string, TfEditorDraw> &draws = it->second.draws;
+    for (auto d = draws.begin(); d != draws.end();)
+      d = frame - d->second.used > max_age ? draws.erase(d) : std::next(d);
+    it = draws.empty() && frame - it->second.used > max_age ? caches.erase(it) : std::next(it);
   }
 }
 

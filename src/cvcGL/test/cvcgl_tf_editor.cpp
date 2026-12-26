@@ -17,7 +17,8 @@
   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
-// ImGuiBackend::tf_editor on a bare ImGui context (no window, no GL), driven through an Ariadne
+// The tf_editor widget as ImGui draws it (the core's, on ImGuiBackend::canvas and its popups since
+// CV8c) on a bare ImGui context (no window, no GL), driven through an Ariadne
 // Runtime by synthesized mouse and key events, checking what lands in cvc::state: node drags
 // (committed every frame, or once on release with interactive_updates: false), pinned endpoints,
 // an outside write cancelling a drag, the zoom strip, double-click add, Delete, the context menu,

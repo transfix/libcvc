@@ -4460,6 +4460,88 @@ TEST(AriadneFtxui, TfEditorMouseAndKeyEditsCommit) {
   EXPECT_EQ(tf_model(t.app, "tf").isocontours.size(), 2u);
 }
 
+// CV8c: with colour the editor is the core's picture (the zoom strip, the canvas, the axis) in
+// half-blocks, and under it the rows the keyboard edits it with; the label printed once.
+TEST(AriadneFtxui, TfEditorIsAPictureWithItsRowsUnder) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  Term t(group({tf_editor("Transfer", "tf")}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  int lx = 0, ly = 0, dx = 0, dy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Transfer", lx, ly)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "domain: 0 .. 1", dx, dy)) << t.screen;
+  EXPECT_EQ(t.screen.find("Transfer"), t.screen.rfind("Transfer")) << "the label once\n"
+                                                                   << t.screen;
+  // Between the label and the rows: the strip, ten rows of canvas (160 px) and the axis.
+  EXPECT_GE(dy - ly, 12) << t.screen;
+  int blocks = 0;
+  for (std::size_t at = t.screen.find("\xe2\x96\x80"); at != std::string::npos;
+       at = t.screen.find("\xe2\x96\x80", at + 1))
+    ++blocks;
+  EXPECT_GT(blocks, 100) << "the picture in half-blocks\n" << t.screen;
+  for (const char *row : {"colour 2 ", "alpha 2 ", "iso bone ", "[ + isocontour ]", "[ reset ]"})
+    EXPECT_TRUE(t.shows(row)) << row << "\n" << t.screen;
+  EXPECT_EQ(val(t.app, "tf"), tf_sample_model()) << "drawing alone writes nothing";
+}
+
+// CV8c: a double press on the picture's canvas adds an opacity node there (two quick presses on
+// different cells do not); Delete with the pointer over the canvas removes the node it selected,
+// and with nothing selected the key is not the canvas's.
+TEST(AriadneFtxui, TfEditorPictureTakesADoublePressAndDelete) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Color;
+  Term t(group({tf_editor("Transfer", "tf")}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  int lx = 0, ly = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Transfer", lx, ly)) << t.screen;
+  // A cell in the canvas's left third, half way down: empty canvas (the nodes are at 0, 0.25
+  // and 1; the colour bars at 0, 0.5 and 1; bone at 0.6).
+  const int x = lx + 4, y = ly + 6;
+  const std::size_t before = tf_model(t.app, "tf").alpha.size();
+  for (const int px : {x + 6, x}) {
+    t.mouse(TermEvent::Mouse::Press, px, y);
+    t.mouse(TermEvent::Mouse::Release, px, y);
+    t.draw();
+  }
+  ASSERT_EQ(tf_model(t.app, "tf").alpha.size(), before) << "two cells: no double press";
+  for (int k = 0; k < 2; ++k) {
+    t.mouse(TermEvent::Mouse::Press, x, y);
+    t.mouse(TermEvent::Mouse::Release, x, y);
+    t.draw();
+  }
+  cvc::tf::model m = tf_model(t.app, "tf");
+  ASSERT_EQ(m.alpha.size(), before + 1) << t.screen;
+  // The added node is selected: Delete over the canvas removes it.
+  t.mouse(TermEvent::Mouse::Move, x, y);
+  t.draw();
+  EXPECT_TRUE(t.key("Delete"));
+  t.draw();
+  EXPECT_EQ(tf_model(t.app, "tf").alpha.size(), before) << t.screen;
+  EXPECT_FALSE(t.key("Delete")) << "nothing selected: the key goes on to the document";
+}
+
+// CV8c: without colour (NO_COLOR, a monochrome terminal) the editor stays the composed one: its
+// rows and the preview's luminance ramp, no picture.
+TEST(AriadneFtxui, TfEditorOnAMonochromeTerminalIsComposed) {
+  REQUIRE_FTXUI();
+  FtxuiBackend::Options o;
+  o.image_color = FtxuiBackend::Options::ImageColor::Mono;
+  Term t(group({tf_editor("Transfer", "tf")}), o);
+  cvc::state::instance(t.app)("tf").value(tf_sample_model());
+  t.height = 60;
+  t.draw();
+  EXPECT_TRUE(t.shows("Transfer")) << t.screen;
+  EXPECT_TRUE(t.shows("domain: 0 .. 1")) << t.screen;
+  EXPECT_TRUE(t.shows("iso bone ")) << t.screen;
+  EXPECT_EQ(t.screen.find("\xe2\x96\x80"), std::string::npos) << "no half-blocks\n" << t.screen;
+}
+
 // A terminal without colour for pictures: a chart's text form (with colour it is a picture, CV8a;
 // ariadne_canvas_test's AriadneCanvasTerminal cases).
 FtxuiBackend::Options text_charts() {
