@@ -1,0 +1,16 @@
+# desktop_focus.ari — for desktop_focus_test.sh: one window that shows where the keyboard focus is
+# (ariadne.focus_on, docs/roadmap/ARIADNE_SHELL_SH20.md): "window" after a click on it, "main"
+# after a press on the bare desktop, which on tvision must leave no window selected.
+
+meta:
+  name: Desktop focus
+  author: cvc
+  min_libcvc: 4.0.0
+
+windows:
+  - window: Where
+    id: where
+    pos: [16, 32]
+    children:
+      - text: focus
+        bind: ariadne.focus_on

@@ -2373,12 +2373,15 @@ TEST(AriadneFtxuiHosted, KeepsWindowBodiesAndAMenuModel) {
   EXPECT_FALSE(menus[0].items[0].checked);
   EXPECT_TRUE(menus[0].items[1].separator);
   EXPECT_EQ(menus[0].items[2].label, "Quit");
-  // §5.9: the built-in Windows menu reaches the host's menu bar too, ticked while "Win" is open.
+  // §5.9: the built-in Windows menu reaches the host's menu bar too, ticked while "Win" is open,
+  // after SH20's Main view.
   EXPECT_EQ(menus[1].label, "Windows");
-  ASSERT_EQ(menus[1].items.size(), 1u);
-  EXPECT_EQ(menus[1].items[0].label, "Win");
-  EXPECT_TRUE(menus[1].items[0].toggle);
-  EXPECT_TRUE(menus[1].items[0].checked);
+  ASSERT_EQ(menus[1].items.size(), 3u);
+  EXPECT_EQ(menus[1].items[0].label, "Main view");
+  EXPECT_TRUE(menus[1].items[1].separator);
+  EXPECT_EQ(menus[1].items[2].label, "Win");
+  EXPECT_TRUE(menus[1].items[2].toggle);
+  EXPECT_TRUE(menus[1].items[2].checked);
 
   const TermRows rows = t.be.render_window("w", 20, 4);
   ASSERT_EQ(rows.size(), 4u);
@@ -5400,6 +5403,92 @@ TEST(AriadneFtxuiShell, HostedTheHostSaysWhichWindowHasTheFocusAndThePointer) {
   s.be.set_window_focus("", "");
   s.frame();
   EXPECT_EQ(s.get("ariadne.focus"), "") << "the desktop has the focus";
+}
+
+// ARIADNE_SHELL_SH20.md F4a: the focused window closed passes the focus to the window that had it
+// before, as a window manager does.
+TEST(AriadneFtxuiShell, TheFocusedWindowClosedPassesTheFocusOn) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_close", FtxuiBackend::Options{});
+  ASSERT_TRUE(s.until([&] {
+    return s.get("apps.a.status") == "open" && s.get("apps.b.status") == "open" &&
+           s.screen.find("Beta note") != std::string::npos;
+  })) << s.screen;
+  ASSERT_TRUE(s.click("Beta")) << s.screen;
+  ASSERT_TRUE(s.click("Alpha")) << s.screen;
+  ASSERT_EQ(s.get("ariadne.focus"), "includes.a");
+  cvc::state::instance(s.app)("ui.shell.includes.a.tree.Alpha.open").value(0); // its program's
+  ASSERT_TRUE(s.until([&] { return s.screen.find("Alpha note") == std::string::npos; }))
+      << s.screen;
+  ASSERT_TRUE(s.until([&] { return s.get("ariadne.focus") == "includes.b"; }))
+      << s.get("ariadne.focus") << "\n"
+      << s.screen;
+  EXPECT_EQ(s.get("ariadne.focus_on"), "window");
+}
+
+// SH20 F3 hosted (tvision): a press over no window asks the host to select none
+// (take_main_view_focus, once), and the host's move to no window keeps the main view's focus.
+TEST(AriadneFtxuiShell, HostedAMainViewPressAsksTheHostToSelectNoWindow) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_hosted_main", hosted_opts());
+  std::string beta;
+  ASSERT_TRUE(s.until([&] {
+    for (const FtxuiBackend::HostedWindow &w : s.be.hosted_windows())
+      if (w.title == "Beta")
+        beta = w.id;
+    return !beta.empty();
+  })) << s.get("apps.b.error");
+  s.be.set_window_focus(beta, "");
+  s.frame();
+  ASSERT_EQ(s.get("ariadne.focus"), "includes.b");
+  s.art.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonDown), 90, 30, 0, 0, 1, 1);
+  s.art.post_pointer(static_cast<int>(InputEvent::Kind::MouseButtonUp), 90, 30, 0, 0, 1, 1);
+  bool asked = false;
+  for (int i = 0; i < 20 && !asked; ++i) {
+    s.frame();
+    asked = s.be.take_main_view_focus();
+  }
+  EXPECT_TRUE(asked) << "the host is asked to select no window";
+  EXPECT_FALSE(s.be.take_main_view_focus()) << "once";
+  EXPECT_EQ(s.get("ariadne.focus"), "");
+  EXPECT_EQ(s.get("ariadne.focus_on"), "main");
+  s.be.set_window_focus("", "");
+  s.frame();
+  s.frame();
+  EXPECT_EQ(s.get("ariadne.focus_on"), "main") << "the host's answer keeps it";
+  EXPECT_EQ(s.get("includes.a.clicks") + s.get("includes.b.clicks"), "") << "over no window";
+}
+
+// SH20 F2 an application asking for attention has the mark beside its name in the bar, outside
+// the title: its menu opens by the same title.
+TEST(AriadneFtxuiShell, TheAttentionMarkIsDrawnBesideTheName) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_attention", FtxuiBackend::Options{});
+  ASSERT_TRUE(s.until([&] {
+    return s.get("apps.a.status") == "open" && s.get("apps.b.status") == "open" &&
+           s.screen.find("Beta note") != std::string::npos;
+  })) << s.screen;
+  ASSERT_TRUE(s.click("Beta")) << s.screen; // input since Alpha opened, none of Alpha's
+  cvc::state::instance(s.app)("ui.shell.includes.a.tree.Alpha.raise").value(1); // its own raise
+  ASSERT_TRUE(s.until([&] { return s.get("ariadne.apps.a.attention") == "1"; })) << s.screen;
+  EXPECT_EQ(s.get("ariadne.focus"), "includes.b") << "lifted without the focus";
+  const std::string bar = s.screen.substr(0, s.screen.find('\n'));
+  const bool marked =
+      bar.find("Alpha\xE2\x80\xA2") != std::string::npos || bar.find("Alpha*") != std::string::npos;
+  EXPECT_TRUE(marked) << bar;
+  EXPECT_EQ(bar.find("Beta\xE2\x80\xA2"), std::string::npos) << bar;
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(bar, "Alpha", x, y)) << bar;
+  s.route(TermEvent::mouse_event(TermEvent::Mouse::Press, x, 0));
+  s.route(TermEvent::mouse_event(TermEvent::Mouse::Release, x, 0));
+  s.frame();
+  EXPECT_NE(s.screen.find("Quit Alpha"), std::string::npos) << "its menu opened\n" << s.screen;
 }
 
 // ---- ARIADNE_SHELL.md 4.7, 4.5 what a mounted document adds, and Permissions... ---------------

@@ -2637,6 +2637,13 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         rt.app_runtime().set_warning_listener({});
       }
     } unhook{rt};
+    // ARIADNE_SHELL_SH20.md F7 the main view's camera takes keys only while the main view has the
+    // keyboard focus (for the application it shows, or the document), and no modal prompt shows.
+    ui.setKeyGate([&rt] { return !rt.app_runtime().runtime().main_view_has_keys(); });
+    struct Ungate {
+      cvc::gl::ImGuiOverlay &ui;
+      ~Ungate() { ui.setKeyGate({}); }
+    } ungate{ui};
 
     // Input the VTK interactor does not carry: touch navigation, SDL's keys and pointer (the
     // documents' on_key / on_pointer), and the OS signals trapped below. Fed before the drain, so

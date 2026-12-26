@@ -10,7 +10,10 @@
 //     same graph, the same clock, never realized again;
 //   - putting the other application in the main view sends the first back to its window;
 //   - giving the main view back draws the document's own main view again;
-//   - closing the application in front lets the main view go.
+//   - closing the application in front lets the main view go;
+//   - (ARIADNE_SHELL_SH20.md F7) the main view's camera takes keys only while the main view has the
+//     keyboard focus, with arigl's key gate: not while b's window has it, again after a press on
+//     the main view, and not while a message box shows.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
 #include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
@@ -18,6 +21,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/input.h>
 #include <cvc/core/app.h>
 #include <cvc/core/scene_clocks.h>
 #include <cvc/core/world_clock.h>
@@ -32,6 +37,7 @@
 #include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
+#include <imgui_internal.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,6 +48,7 @@
 #include <vtkRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkRenderer.h>
+#include <vtkSmartPointer.h>
 
 namespace fs = std::filesystem;
 using cvcgl_test::check;
@@ -78,6 +85,9 @@ struct Host {
   std::unique_ptr<cvc::gl::SceneGraph> sg;
   std::unique_ptr<cvc::gl::SceneRenderer> view;
   std::unique_ptr<cvc::gl::CameraController> cam;
+  // The main view's interactor (offscreen there is none): one that runs no loop, as a window's
+  // would be, made before the overlay, which takes its events first.
+  vtkSmartPointer<vtkGenericRenderWindowInteractor> iren;
   std::unique_ptr<cvc::gl::ImGuiOverlay> ui;
   explicit Host(const char *prefix) {
     app.properties("system.log_verbosity", "0");
@@ -86,6 +96,8 @@ struct Host {
     view = std::make_unique<cvc::gl::SceneRenderer>(*sg, kWidth, kHeight, true, "main");
     view->setBackground(0.0, 0.0, 0.0);
     cam = std::make_unique<cvc::gl::CameraController>(*view);
+    iren = vtkSmartPointer<vtkGenericRenderWindowInteractor>::New();
+    iren->SetRenderWindow(view->renderWindow());
     ui = std::make_unique<cvc::gl::ImGuiOverlay>(*view);
     if (!ui->enabled())
       return;
@@ -234,10 +246,8 @@ int main() {
   check(reddish(pixel(vm, kProbeX, kProbeY)), "the main view shows a's scene (its red box)",
         str(pixel(vm, kProbeX, kProbeY)));
   check(vb.textured() && tree(sb + ".ariadne.scene").value() == "1", "b stays in its window");
-  // The main view's interactor turns a's camera, not the host's. Offscreen there is none: the host
-  // camera is attached to one that runs no loop, as a window's would be.
-  vtkNew<vtkGenericRenderWindowInteractor> iren;
-  iren->SetRenderWindow(h.view->renderWindow());
+  // The main view's interactor turns a's camera, not the host's.
+  vtkGenericRenderWindowInteractor *iren = h.iren;
   h.cam->attach(iren);
   check(h.cam->inputTarget() == &va.camera(), "attached, it still hands its input to a's camera");
   {
@@ -249,6 +259,57 @@ int main() {
     check(va.camera().orbitDistance() < d0, "a wheel over the main view zooms a's camera",
           std::to_string(d0) + " -> " + std::to_string(va.camera().orbitDistance()));
     check(std::fabs(h.cam->orbitDistance() - host0) < 1e-9, "and not the host's");
+  }
+
+  // ── SH20 F7: the camera takes keys only while the main view has the focus ────────────────────
+  const auto key = [&](bool down) {
+    iren->SetKeyEventInformation(0, 0, 'w', 1, "w");
+    iren->InvokeEvent(down ? vtkCommand::KeyPressEvent : vtkCommand::KeyReleaseEvent);
+  };
+  {
+    h.ui->setKeyGate([&rt] { return !rt.app_runtime().runtime().main_view_has_keys(); });
+    // A press as arigl posts it: the overlay (ImGui) first, then the document, marked ui when ImGui
+    // wanted the pointer there; at (x, y) from the window's top left. ImGui takes its queued input
+    // a little at a time (it trickles events: the keys before it hold the press back a frame or
+    // two), so the frames run until one has seen the press where it was; its answer is read then,
+    // as arigl reads the answer of a frame that saw the pointer.
+    const auto press = [&](int x, int y) {
+      iren->SetEventPosition(x, kHeight - 1 - y);
+      iren->InvokeEvent(vtkCommand::MouseMoveEvent);
+      iren->InvokeEvent(vtkCommand::LeftButtonPressEvent);
+      const ImGuiIO &io = h.ui->imguiContext()->IO;
+      for (int i = 0; i < 10 && !(io.MouseDown[0] && io.MousePos.x == static_cast<float>(x)); ++i)
+        rt.step(kDt);
+      cvc::ariadne::InputEvent e;
+      e.kind = cvc::ariadne::InputEvent::Kind::MouseButtonDown;
+      e.button = 1;
+      e.x = static_cast<float>(x);
+      e.y = static_cast<float>(y);
+      e.ui = h.ui->wantsMouse();
+      rt.post_input(e);
+      iren->InvokeEvent(vtkCommand::LeftButtonReleaseEvent);
+      for (int i = 0; i < 3; ++i)
+        rt.step(kDt);
+    };
+    cvc::ariadne::Runtime &core = rt.app_runtime().runtime();
+    check(core.focus() == "shell.includes.a" && core.focus_on_main(),
+          "a put in front has the focus on the main view", core.focus());
+    key(true);
+    check(va.camera().keyHeld("w"), "W reaches a's camera");
+    key(false);
+    press(700, 470); // b's window, in its title bar
+    check(core.focus() == "shell.includes.b" && !core.focus_on_main(),
+          "b's window clicked: b's focus", core.focus());
+    key(true);
+    check(!va.camera().keyHeld("w"), "W does not move a's camera");
+    key(false);
+    press(kProbeX, kProbeY);
+    check(core.focus() == "shell.includes.a" && core.focus_on_main(),
+          "a press on the main view: a's again", core.focus());
+    key(true);
+    check(va.camera().keyHeld("w"), "W reaches a's camera again");
+    key(false);
+    h.ui->setKeyGate({});
   }
   // Where the zoom's glide comes to rest.
   Pose moved = pose(va);
@@ -306,6 +367,22 @@ int main() {
   check(views.front().empty() && h.cam->inputTarget() == nullptr,
         "the main view's pointer is the host camera's again");
   check(main && main->GetDraw() == 1, "the shell's own main view draws again");
+
+  // ── SH20 F7: with a message box up the camera takes no key ──────────────────────────────────
+  rt.run_program("(app-view \"b\" \"main\")");
+  for (int i = 0; i < 4; ++i)
+    rt.step(kDt);
+  h.ui->setKeyGate([&rt] { return !rt.app_runtime().runtime().main_view_has_keys(); });
+  key(true);
+  check(vb.camera().keyHeld("w"), "b in front: W reaches its camera");
+  key(false);
+  rt.run_program("(message-box \"Sure?\")"); // left up: the test ends with it
+  for (int i = 0; i < 4; ++i)
+    rt.step(kDt);
+  key(true);
+  check(!vb.camera().keyHeld("w"), "with a message box up W does not");
+  key(false);
+  h.ui->setKeyGate({});
   return cvcgl_test::finish("cvcgl_ariadne_main_view");
 #endif
 }

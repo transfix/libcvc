@@ -1457,6 +1457,13 @@ struct FtxuiBackend::Impl {
   // the focused widget's, else the one last clicked or raised; hosted, the host's, as is the
   // window under the pointer (standalone that is the window at ptr_x, ptr_y).
   std::string focus_win, host_hover;
+  // ARIADNE_SHELL_SH20.md 5.4 the windows drawn this walk and the last; hosted, the Runtime's ask
+  // for no window (take_main_view_focus), the host's move to no window (main_view_focused), and
+  // the windows the host closed lately (by the walk it closed them in), whose "" is not one.
+  std::set<std::string> drawn_now, drawn_last;
+  bool main_focus_asked = false, main_focused_once = false;
+  std::map<std::string, long> host_closed;
+  bool attention_next = false;  // begin_menu_with: the next menu title gets the attention mark
   long walks = 0;               // walks finished (hosted menus join from the second)
   std::string background;       // the published image drawn behind everything ("" = none)
   cvc::image background_scaled; // that image resampled to the screen's cells
@@ -3047,10 +3054,18 @@ void FtxuiBackend::begin_frame() {
   m.have_tracks = false;
   m.have_columns = false;
   m.gfx_walk.clear();
+  m.drawn_now.clear();
 }
 
 void FtxuiBackend::end_frame() {
   Impl &m = *m_;
+  // SH20 F4a a focused window this walk did not draw keeps no focus: the Runtime's successor
+  // takes it.
+  if (!m.opt.hosted && !m.focus_win.empty() && !m.drawn_now.count(m.focus_win))
+    m.focus_win.clear();
+  m.drawn_last = m.drawn_now;
+  for (auto c = m.host_closed.begin(); c != m.host_closed.end();)
+    c = m.walks > c->second + 2 ? m.host_closed.erase(c) : std::next(c);
   // An unbalanced walk (a backend throw mid-tree) leaves frames open; fold them into the root so
   // the screen still shows what was emitted.
   while (m.stack.size() > 1) {
@@ -3148,11 +3163,14 @@ bool FtxuiBackend::begin_menu(const char *label) {
     ++m.ctx_depth;
     return true;
   }
+  const bool attention = std::exchange(m.attention_next, false); // SH20 begin_menu_with
+  // Its mark, after the title and outside it: the title is what the menu is keyed by.
+  const std::string mark = !attention ? std::string() : unicode_glyphs() ? "\xE2\x80\xA2" : "*";
   if (m.top().type == Impl::Frame::Type::Menubar && m.opt.hosted) {
     // Hosted: every menu is "open" to the walk, so its items are emitted (and so can be activated)
     // and recorded into the model; nothing is drawn.
     const std::string mid = std::string("menu|") + label;
-    m.walk.menus.push_back(HostedMenu{label, {}});
+    m.walk.menus.push_back(HostedMenu{label, {}, attention});
     Impl::Frame f;
     f.type = Impl::Frame::Type::Menu;
     f.id = mid;
@@ -3164,9 +3182,9 @@ bool FtxuiBackend::begin_menu(const char *label) {
     const std::string mid = std::string("menu|") + label;
     m.walk.menu_titles.push_back(mid);
     m.claim_ids(mid);                                // §13 a menu's title stands for it
-    m.top().bar_cols += fx::string_width(label) + 2; // the tray's room is what the titles leave
-    const bool open = m.open_menu == mid;
-    fx::Element t = fx::text(std::string(" ") + label + " ");
+    m.top().bar_cols += fx::string_width(label) + 2 + fx::string_width(mark); // the tray's room
+    const bool open = m.open_menu == mid; // is what the titles leave
+    fx::Element t = fx::text(std::string(" ") + label + mark + " ");
     if (!open)
       t = t | fx::inverted; // the bar is inverted; the open menu's title stands out by NOT being
     m.add(t | fx::reflect(m.boxes[mid]));
@@ -3196,7 +3214,7 @@ bool FtxuiBackend::begin_menu(const char *label) {
       m.sub_focus_first = true;
     }
     const bool open = m.open_subs.size() > depth && m.open_subs[depth] == id;
-    fx::Element el = fx::text(std::string(" ") + label + " \xE2\x96\xB8 "); // U+25B8
+    fx::Element el = fx::text(std::string(" ") + label + mark + " \xE2\x96\xB8 "); // U+25B8
     if (m.has_focus(id) || open)
       el = el | fx::inverted;
     m.leaf(id, true, el);
@@ -3214,12 +3232,12 @@ bool FtxuiBackend::begin_menu(const char *label) {
   }
   // A submenu, or a menu outside the bar: an always-open list under a header line. Hosted, a
   // submenu's title goes into the model, and its items after it, one deeper.
-  m.add(fx::text(std::string(label) + " ▸") | fx::bold);
+  m.add(fx::text(std::string(label) + mark + " ▸") | fx::bold);
   Impl::Frame f;
   f.type = Impl::Frame::Type::InlineMenu;
   if (m.opt.hosted && !m.cur_menu.empty()) {
     HostedMenuItem sub;
-    sub.label = label;
+    sub.label = attention ? std::string(label) + " " + mark : std::string(label);
     sub.submenu = true;
     m.hosted_add(std::move(sub));
     ++m.hosted_depth;
@@ -3580,6 +3598,7 @@ bool FtxuiBackend::begin_window(const char *title, const char *id, const Size &s
                                 float /*border*/, bool *p_open) {
   Impl &m = *m_;
   const std::string wid = id ? id : title;
+  m.drawn_now.insert(wid);
   Impl::Win &w = m.windows[wid];
   const bool fresh = !w.placed;
   // §11.4 apply-once seed: the persisted geometry (or the authored pos) places the window the
@@ -6147,8 +6166,35 @@ bool FtxuiBackend::feed_window(Runtime &rt, const std::string &id, const TermEve
 }
 
 void FtxuiBackend::set_window_focus(const std::string &focused, const std::string &hovered) {
-  m_->focus_win = focused;
-  m_->host_hover = hovered;
+  Impl &m = *m_;
+  // SH20 F3 the host moved its focus off a window it drew last walk to none, by the user's act (a
+  // press on its desktop): a press on the main view. Not after that window closed.
+  if (focused.empty() && !m.focus_win.empty() && m.drawn_last.count(m.focus_win) &&
+      !m.host_closed.count(m.focus_win))
+    m.main_focused_once = true;
+  m.focus_win = focused;
+  m.host_hover = hovered;
+}
+
+bool FtxuiBackend::take_main_view_focus() { return std::exchange(m_->main_focus_asked, false); }
+
+void FtxuiBackend::focus_main_view() {
+  Impl &m = *m_;
+  if (m.opt.hosted) { // the host selects no window, then says so (set_window_focus)
+    m.main_focus_asked = true;
+    return;
+  }
+  m.focus_win.clear();
+  m.set_focus(""); // the field it leaves commits on the next walk
+}
+
+bool FtxuiBackend::main_view_focused() { return std::exchange(m_->main_focused_once, false); }
+
+bool FtxuiBackend::begin_menu_with(const char *label, const MenuItemLook &look) {
+  m_->attention_next = look.attention;
+  const bool open = begin_menu(label);
+  m_->attention_next = false;
+  return open;
 }
 
 void FtxuiBackend::activate_menu_item(Runtime &rt, const std::string &item_id) {
@@ -6163,6 +6209,7 @@ void FtxuiBackend::activate_menu_item(Runtime &rt, const std::string &item_id) {
 void FtxuiBackend::close_window(Runtime &rt, const std::string &id) {
   Impl &m = *m_;
   m.close_win = id;
+  m.host_closed[id] = m.walks; // SH20 its "" after is no press on the desktop
   rt.render();
   m.end_event();
 }
@@ -6746,6 +6793,12 @@ FtxuiBackend::RunExit FtxuiBackend::run(AppRuntime &, const RunOptions &) { retu
 void FtxuiBackend::forward_to_document(AppRuntime &, const TermEvent &) const {}
 void FtxuiBackend::post_taken(Runtime &, const TermEvent &) const {}
 void FtxuiBackend::set_window_focus(const std::string &, const std::string &) {}
+bool FtxuiBackend::take_main_view_focus() { return false; }
+void FtxuiBackend::focus_main_view() {}
+bool FtxuiBackend::main_view_focused() { return false; }
+bool FtxuiBackend::begin_menu_with(const char *label, const MenuItemLook &) {
+  return begin_menu(label);
+}
 bool FtxuiBackend::reports_focus() const { return false; }
 bool FtxuiBackend::window_focused() const { return false; }
 bool FtxuiBackend::window_hovered() const { return false; }

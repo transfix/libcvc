@@ -664,7 +664,8 @@ struct ImGuiOverlay::Impl {
   std::string clipboardText; // the last paste, handed to ImGui (Platform_GetClipboardTextFn)
   bool visible = true;  // caller intent
   CameraController *cam = nullptr;
-  bool hadKeyboard = false; // for the rising edge of WantCaptureKeyboard
+  bool hadKeyboard = false;      // for the rising edge of WantCaptureKeyboard (or the key gate's)
+  std::function<bool()> keyGate; // setKeyGate: the keys are elsewhere
   bool cmdDown = false;     // ImGui's shortcut key on a Mac (Cmd) at the last key event
   // Where the windows drawn last frame are (x0 y0 x1 y1 each, ImGui's pixels): a press there is
   // the UI's, though ImGui hears of the pointer only in its next frame.
@@ -1096,18 +1097,18 @@ struct ImGuiOverlay::Impl {
 
     const bool keyEvent = (eid == vtkCommand::KeyPressEvent || eid == vtkCommand::KeyReleaseEvent ||
                            eid == vtkCommand::CharEvent);
-    // Rising edge of "UI owns the keyboard": drop the camera's held keys so a
-    // key released while the UI has focus can't leave it drifting.
-    const bool wantsKeys = io.WantCaptureKeyboard;
+    // Rising edge of "UI owns the keyboard" (or of the key gate's "the keys are elsewhere"): drop
+    // the camera's held keys so a key released while the UI has focus can't leave it drifting.
+    const bool wantsKeys = io.WantCaptureKeyboard || (keyGate && keyGate());
     if (cam && wantsKeys && !hadKeyboard) // ... and of the one it hands its input to
       (cam->inputTarget() ? cam->inputTarget() : cam)->releaseHeldKeys();
     hadKeyboard = wantsKeys;
-    // Swallow the event only when ImGui actually wants it — otherwise the
-    // CameraController must keep receiving everything it always did. A press
+    // Swallow the event only when ImGui actually wants it, or the keys are elsewhere — otherwise
+    // the CameraController must keep receiving everything it always did. A press
     // on a window is ImGui's even before its next frame has seen the pointer
     // get there (a quick move and click): it is where ImGui will take it.
     if (keyEvent)
-      return io.WantCaptureKeyboard;
+      return wantsKeys;
     const bool press = eid == vtkCommand::LeftButtonPressEvent ||
                        eid == vtkCommand::RightButtonPressEvent ||
                        eid == vtkCommand::MiddleButtonPressEvent;
@@ -1315,6 +1316,9 @@ void ImGuiOverlay::setDrawCallback(std::function<void()> draw) { m_impl->draw = 
 void ImGuiOverlay::setSceneDrawCallback(std::function<void()> draw) {
   m_impl->sceneDraw = std::move(draw);
 }
+void ImGuiOverlay::setKeyGate(std::function<bool()> keysElsewhere) {
+  m_impl->keyGate = std::move(keysElsewhere);
+}
 ImGuiContext *ImGuiOverlay::imguiContext() const { return m_impl->ctx; }
 
 void ImGuiOverlay::setUiScale(float scale) {
@@ -1439,6 +1443,7 @@ void ImGuiOverlay::setUiFontMemory(cvc::app &, const void *, int, bool) {}
 ImFont *ImGuiOverlay::uiFontFace(ImGuiIO &, unsigned) { return nullptr; }
 void ImGuiOverlay::setDrawCallback(std::function<void()>) {}
 void ImGuiOverlay::setSceneDrawCallback(std::function<void()>) {}
+void ImGuiOverlay::setKeyGate(std::function<bool()>) {}
 ImGuiContext *ImGuiOverlay::imguiContext() const { return nullptr; }
 // Every method in this block exists so consumers never need an #ifdef (see the
 // file header). attachCamera was the one omission: the nav demos call it

@@ -1773,6 +1773,12 @@ void ImGuiBackend::focus_next_window() {
 // the active field) stays with the window that had it.
 void ImGuiBackend::raise_next_window() { m_lift = true; }
 
+// ARIADNE_SHELL_SH20.md 5.4 the main view takes the focus: ImGui's focused window is cleared at the
+// next begin_frame, inside ImGui's frame and before any Begin, so no Ariadne window reports it
+// until a click (or focus_next_window) gives it to one.
+void ImGuiBackend::focus_main_view() { m_focusMain = true; }
+void ImGuiBackend::next_window_unfocused() { m_unfocused = true; }
+
 bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne::Size &size,
                                 float border, bool *p_open) {
   int pushes = 0;
@@ -1786,6 +1792,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_modal = false;
   const bool lift = m_lift; // raise_next_window
   m_lift = false;
+  const bool unfocused = m_unfocused; // SH20 next_window_unfocused
+  m_unfocused = false;
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
   std::string name = title;
   name += "###";
@@ -2127,7 +2135,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // maximized state (above, and after Begin).
   const ImGuiWindowFlags flags = ImGuiWindowFlags_HorizontalScrollbar |
                                  (!maximized && fits ? ImGuiWindowFlags_AlwaysAutoResize : 0) |
-                                 (resizable ? 0 : ImGuiWindowFlags_NoResize);
+                                 (resizable ? 0 : ImGuiWindowFlags_NoResize) |
+                                 (unfocused ? ImGuiWindowFlags_NoFocusOnAppearing : 0);
   // §5.8 a drag of a fitting window's edge or corner (fit_grips), going on: the size the pointer
   // gives it. Begun on a frame the window still fitted, it is the user's size from the next.
   if (m_fitDrag.grip != 0 && m_fitDrag.window == id) {
@@ -3730,20 +3739,31 @@ bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuIte
 #endif
 }
 
-// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column.
+// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column; and
+// (ARIADNE_SHELL_SH20.md F2) the attention mark, a dot after its label, outside the label.
 bool ImGuiBackend::begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
 #ifdef CVC_ENABLE_IMGUI
   int W = 0, H = 0;
   const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
-  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+  const bool drawn = (tex != 0 && W > 0 && H > 0) || !look.letter.empty();
+  if (!drawn && !look.attention)
     return begin_menu(label);
   // The row's window's draw list, taken before BeginMenuEx: open, it makes the popup the window
   // drawn into. The icon goes over the row's highlight, as menu_item_with's does.
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImDrawList *dl = ImGui::GetWindowDrawList();
-  const bool open = ImGui::BeginMenuEx(label, menu_icon_room().c_str());
+  const bool in_bar = ImGui::GetCurrentWindow()->DC.LayoutType == ImGuiLayoutType_Horizontal;
+  const bool open = ImGui::BeginMenuEx(label, drawn ? menu_icon_room().c_str() : nullptr);
   probe_menu_item(label);
-  draw_menu_look(dl, at, tex, W, H, look.letter);
+  const ImRect row(GImGui->LastItemData.Rect);
+  if (drawn)
+    draw_menu_look(dl, at, tex, W, H, look.letter);
+  if (look.attention) { // in the bar, in the gap after its title; in a menu, before its arrow
+    const float r = std::max(2.0f, ImGui::GetFontSize() * 0.17f);
+    const float x = in_bar ? row.Max.x + r + 1.0f : row.Max.x - ImGui::GetFontSize() * 1.25f - r;
+    dl->AddCircleFilled(ImVec2(x, row.Min.y + r + 2.0f), r,
+                        ImGui::GetColorU32(ImGuiCol_PlotHistogram));
+  }
   return open;
 #else
   (void)look;
@@ -4895,6 +4915,13 @@ bool ImGuiBackend::ask_save_path(const cvc::ariadne::SavePathRequest &req,
 void ImGuiBackend::begin_frame() {
 #ifdef CVC_ENABLE_IMGUI
   context_menus().begin_frame(); // §5.28 a long press
+  if (m_focusMain) { // SH20 focus_main_view, unless a modal prompt's shade holds the focus
+    m_focusMain = false;
+    const ImGuiWindow *shade =
+        ImGui::GetCurrentContext() ? ImGui::FindWindowByName(kModalShade) : nullptr;
+    if (ImGui::GetCurrentContext() != nullptr && !(shade && shade->WasActive))
+      ImGui::FocusWindow(nullptr);
+  }
 #endif
   if (m_saveDialog) { // §5.29 the Save dialog's answer, to the core
     const std::shared_ptr<SaveDialog> d = m_saveDialog;

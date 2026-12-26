@@ -143,6 +143,13 @@ public:
   bool window_focused() const override;
   bool window_hovered() const override;
   bool item_has_keyboard() const override;
+  // ARIADNE_SHELL_SH20.md 5.4 the main view takes the focus: no window keeps it, the focused field
+  // blurred (committed); hosted, the host is asked (take_main_view_focus). main_view_focused: once,
+  // after the host moved its focus off a drawn window to no window (its desktop).
+  void focus_main_view() override;
+  bool main_view_focused() override;
+  // SH20 F2 an application's menu marked for attention: the mark after its title, outside it.
+  bool begin_menu_with(const char *label, const MenuItemLook &look) override;
   void next_window_resizable(bool resizable) override; // hosted: the host's frame resizes it
   // §5.32 a modal window opens near the middle of the screen and stays at the front, with the
   // keyboard (hosted: the host raises it each frame).
@@ -411,6 +418,7 @@ public:
   struct HostedMenu {
     std::string label;
     std::vector<HostedMenuItem> items;
+    bool attention = false; // SH20 F2 its application waits for the focus: a mark after its label
   };
   // §5.22 one of the tray's icons. A button's `id` is an item the host activates
   // (activate_menu_item); a menu's items are activated the same way.
@@ -477,6 +485,9 @@ public:
   // The window the host's keyboard focus is in and the one under its pointer ("" its desktop,
   // outside every window), for window_focused and window_hovered (4.6).
   void set_window_focus(const std::string &focused, const std::string &hovered);
+  // ARIADNE_SHELL_SH20.md 5.4: true once after the Runtime gave the main view the focus, for the
+  // host to select no window (tvision: its desktop).
+  bool take_main_view_focus();
   // The host's screen size in cells, which percent sizes resolve against.
   void set_screen_size(int width, int height);
 

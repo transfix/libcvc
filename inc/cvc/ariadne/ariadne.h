@@ -270,8 +270,11 @@ public:
   // one with the focus, the pointer to the one whose window it is over (ARIADNE_SHELL.md 4.6). An
   // event the host's UI took (InputEvent::ui) goes only there, never to the document's own.
   void post_input(const InputEvent &ev);
-  // The host's window lost the keyboard focus: the keys post_input saw go down and not up are let
-  // go, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6). Host thread.
+  // The host's window lost the keyboard focus (ARIADNE_SHELL_SH20.md F6): no focus moves inside
+  // the document, and every key post_input saw go down and not up is let go: the document's on_key:
+  // and the application its press went to receive its release (as post_input posts it), a hold of
+  // Escape ends, and ariadne.input.keys is emptied at the next drain (ARIADNE_CANVAS.md 13.6).
+  // Host thread, outside a pump.
   void post_focus_lost();
 
   // A listener of the document's input events and signals besides its on_key:/on_pointer:/
@@ -514,9 +517,21 @@ public:
   // (SceneAdapter::show_front) and marks it there (<sub>.ariadne.scene is "main").
   std::string front_scope() const;
   // ... while the host draws it in the main view (its <sub>.ariadne.scene is "main"): the main
-  // window then draws nothing (ariadne.main_window.shows is "front"), keys and the pointer over the
-  // main view go to it, and Escape held for a second sends it back to its window.
+  // window then draws nothing (ariadne.main_window.shows is "front"), the pointer over the main
+  // view goes to it, keys too while the main view has the focus for it (ARIADNE_SHELL_SH20.md, spec
+  // §6.1), and Escape held for a second sends it back to its window.
   std::string front_scene() const;
+  // ARIADNE_SHELL_SH20.md, spec §6.1 the keyboard focus: the focused application's sub-prefix (""
+  // for the document: its own windows, the reader's prompts, the main view with nothing in front
+  // or with no application); whether the focus is on the main view; whether `scope` is in the
+  // focused application (for the document: not in any mounted one). Host thread.
+  std::string focus() const;
+  bool focus_on_main() const;
+  bool has_focus(const std::string &scope) const;
+  // F7: whether the main view's camera takes keys now: the main view has the focus, for the
+  // application it shows (or the document, with none), and no modal prompt shows. Computed once a
+  // frame; safe to read from any thread (a VTK observer's).
+  bool main_view_has_keys() const;
   // Whether that adapter's renderer runs the GLSL a document gives its scene (the gl.scene.shaders
   // capability; SceneAdapter::runs_shaders). AppRuntime sets it with set_scene_capable().
   void set_scene_shaders(bool on);

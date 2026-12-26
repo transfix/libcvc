@@ -610,6 +610,113 @@ drain left. There are three exceptions, all writes the walk makes itself:
 holes are torn down. Then `mounts:` are reconciled with their slots, and the tree is drawn.
 Read-lane expressions (§7.5) are evaluated as their widgets are drawn.
 
+### 6.1 The focus
+
+A running document has one keyboard focus. It is on one of the document's windows or on the main
+view, never on both; while an application with no window open holds it (rule 1), it is on no
+window. The *focused application* is the mounted application (§4.4) whose window has the focus,
+the application that holds it on no window (rule 1), or, while the main view has it, the *front
+application* (`front:`, §8.4). It is the document itself for the document's own windows, for the
+reader's own prompts, and for the main view with nothing in front. The main view may also have the
+focus with no application: after `(app-focus "")` (§11.7), and when rule 2 or 4 leaves the focus
+there while the front application waits for attention. A mounted document receives key-downs
+(`keys:`, `on_key:`) and interrupts (`on_signal:`) only while its application is the focused one
+(§8.3); a key-up goes where its key-down went. The document's own `on_key:` sees every key.
+
+**The stack**, from the bottom:
+
+- the main view;
+- windows, in the backend's order;
+- the reader's sheet and its question about an asked token (§4.4) or about an application's
+  request to change what the main window shows. They stay above every window and take the focus as
+  they open, but block nothing: a click elsewhere moves the focus, and the reader keeps them above
+  the window that takes it;
+- the *modal prompts*: a modal window (`modal:`, §10.3), a `message_box:` or `file_dialog:`
+  (§10.3) or the verbs that open one (§11.7), and the reader's file picker;
+- menus, notices and the host's own panels, which never take the focus.
+
+The focus moves as in a click-to-focus window manager:
+
+1. **The user's act gives the focus.** An application the user puts in front takes the focus on
+   the main view, and no window keeps it. These acts count: the application menu's *Show in the
+   main view*; *Allow* on the notice that asks; and the document's own choices, which are the
+   user's because the document is the window manager: `(app-view AS "main")`, a value its
+   programs write to `front:`, a `load:`'s `view: main` and a `mounts:` entry's `view`. An
+   application the user raises takes the focus in its windows, which come forward, the last one
+   raised holding it. These acts count: *Bring to front*, a window picked in the Windows menu,
+   *Show in a window*, `(app-view AS "window")`, an entry's `view: window`, and `(app-focus AS)`.
+   An application in front with no window open takes the focus on the main view instead; one
+   neither in front nor with a window open takes it on no window. The Windows menu's *Main view*
+   gives the main view the focus.
+2. **An application's own request does not take the focus.** A `(app-request-view "main")`
+   granted without the user (the `override` is `always`, or the user allowed an earlier request in
+   the run) puts the application in front. It takes the focus as well only if it has the focus
+   already, the user's own input to it came within the last second, the user has given no input
+   to anything since it opened, or the main view had the focus with nothing in front. Otherwise
+   the focus stays where it was, and the application asks for attention: the reader writes
+   `ariadne.apps.<key>.attention` as `1` (`<key>` is the application's key in the reader's
+   application mirror, guide §5.25) and marks its menu, until it gets the focus, leaves the front
+   or quits. The same holds for a mounted application's own windows. While it has no focus and
+   none of these holds, a window of its own that is raised (`tree.<id>.raise`, whoever writes it,
+   or a maximize) comes forward without the focus, a window it opens opens without it, and a modal
+   window it opens is held, neither drawn nor blocking, until it gets the focus; each asks for
+   attention. An application that such a request displaces from the main view keeps the focus, if
+   it had it, in its windows (rule 4).
+3. **A click focuses what it lands on.** A press on a window focuses and raises that window. A
+   press on the main view, with any button, over no window, that the host's UI did not take, puts
+   the focus on the main view, whatever window held it: the front application gets it, or the
+   document with nothing in front. The main view is not raised; windows stay over it. Of a press
+   on the main view and a press on a window, the later one wins. The press is still input: it
+   reaches the front application's `on_pointer:` and main canvas, and the document's
+   `on_pointer:`. A press the host's UI took (a menu, the menu bar, a notification, a panel of the
+   host's) moves no focus, and a key it took reaches an application only while one of that
+   application's windows has the focus.
+4. **What goes passes the focus on.** The reader orders the windows, the main view and each
+   application that held the focus on no window (rule 1) by when they last had the focus, a window
+   that never had it after those that did. When the focused window closes or stops being drawn,
+   the first in that order that is still there gets the focus: a window still drawn, of an
+   application still running; an application still running, again on no window; or the main view,
+   as by a press (rule 3) but for no application while the front application waits for attention.
+   When the application that has the focus on the main view leaves the front, by Escape held,
+   *Show in a window*, `(app-request-view "window")`, an `override` set to `never`, a withdrawn
+   grant or another application put in front by a request, its windows come forward with the
+   focus, its scene's window as it comes back, as a window leaving full screen keeps the focus;
+   with none, it passes the focus on as a closed window does. An application that quits, closes,
+   stops or is unmounted passes the focus on in the same way, itself and the applications in it
+   left out, the main view they held included. `ariadne.focus` never names an application that is
+   not running. A frame that shows a picture or a video full screen instead of the windows
+   (`fullscreen:`, §10.3) moves no focus.
+5. **A modal prompt holds the focus.** A modal prompt takes the focus as it opens. While one
+   shows, no application receives a key or an interrupt, except the application whose own modal
+   window is the top prompt, which is the focused application then; the user raising that
+   application (rule 1) focuses its modal window. A raise brings a window forward behind the
+   prompt, without the focus. The user's other acts of rule 1 are kept, and so is an
+   application's own raise that rule 2 lets take the focus, the last one winning. When the last
+   modal prompt closes, the act kept takes effect; with none, the focus goes back to what had it
+   before the prompt opened, moved by rule 4 if its application left the front meanwhile, or
+   passes on by rule 4 if that has gone. Escape held still sends the front application back while
+   a prompt shows. `app-open` naming an application already open is its requester's request: it
+   is raised behind a sheet, a question or a modal prompt without the focus, and is not kept for
+   later (§11.7).
+6. **The host's window.** When the host's own window loses the system's focus, or a browser page
+   is hidden, no focus moves inside the document. Every held key is let go: the document's
+   `on_key:` and the application that received each key's press receive its release, and a hold
+   of Escape ends.
+
+**What the reader writes.** In the document's scope, `ariadne.focus` holds the focused
+application's scope relative to the document (`includes.<as>`), or `""` for the document, and
+`ariadne.focus_on` is `main`, `window` or `none` (rule 1's application with no window open). In
+every document's own scope, the outermost document's and each running mounted document's,
+`ariadne.focused` is `1` while that document is the focused application and `0` otherwise; in the
+outermost document's scope, `1` means that no application has the focus. While one of the
+reader's prompts has the focus, `ariadne.focus` is `""`; while a modal window has it, the
+window's document is focused. Each leaf is written when it changes.
+
+**Order.** A change of focus that a verb makes takes effect before the next drain routes keys
+(§6); one that a menu item makes takes effect by the end of the frame after the click, once that
+frame's drain has routed the keys posted before it. A press on the main view moves the focus
+before the keys posted after it are routed; a press on a window moves it by the end of that frame.
+
 ## 7. Programs and state paths
 
 ### 7.1 The bind rule
@@ -879,10 +986,11 @@ that matches queues the action's `on:` for the next drain (§6).
 
 A fragment's `keys:` are read only when its mount holds `delegate.keys` (§11.9). They are then its
 own: its bindings' keys are at `keys.<id>` in its mount's scope, written there only where unset,
-and a key-down that matches queues the action's `on:` in that scope. A key-down reaches a fragment
-only while its application has the focus, no text field outside it has the keyboard, and no
-binding of the document, or of a mount around it, has the key. Without the token they warn and
-are ignored. **Guide:** §5.3, §6.3.
+and a key-down that matches queues the action's `on:` in that scope. A key-down reaches a
+fragment only while its application has the focus (§6.1), no modal prompt but its own shows, no
+text field outside it has the keyboard, and no binding of the document, or of a mount around it,
+has the key. A key the host's UI took reaches it only while one of its own windows has the focus.
+Without the token they warn and are ignored. **Guide:** §5.3, §6.3.
 
 #### `state:`
 
@@ -967,11 +1075,14 @@ runs in its mount's scope, as an action rather than a resident, once for each ke
 application gets (`keys:` says which key-downs; a key-up goes where its key-down went). Without
 the token it warns and is ignored.
 
-- `ariadne.input.keys` holds the keys held now, by the names `on_key:` gets, in the order they went
-  down, as a JSON list (`["Left","Space"]`, `[]` for none) that `(json-parse ...)` reads. It is
-  written in the document's scope and each ticking mount's, when it changes, whether or not there
-  is an `on_key:`. A key the host's UI took is not held; a repeat is not a second key; the host
-  saying its window lost the focus lets every key go.
+- `ariadne.input.keys` holds the keys held now, by the names `on_key:` gets, in the order they
+  went down, as a JSON list (`["Left","Space"]`, `[]` for none) that `(json-parse ...)` reads. It
+  is written when it changes, whether or not there is an `on_key:`. The document's scope always
+  has it. A ticking mount's scope has it only while its application has the focus (§6.1), holds
+  `delegate.keys`, no modal prompt but its own shows and no text field outside it has the keyboard
+  (`keys:` above, without its bindings' check): it is written the keys held as that starts, and
+  `[]` once as it stops. A key the host's UI took is not held, and a repeat is not a second key.
+  When the host says its window lost the focus, every key is let go (§6.1, rule 6).
 
 **Guide:** §2.3, §6.3.
 
@@ -994,7 +1105,8 @@ is read only when its mount holds `delegate.signals`, which `{delegate.signals: 
 to the signals it lists. It then runs in its mount's scope, as an action rather than a resident,
 for each such signal passed on to it. A document with no `on_signal:` of its own passes on each
 signal the host receives: an interrupt (`SIGINT`, `SIGQUIT`) to the application that has the
-focus, any other signal to every application. A document with one passes signals on itself, with
+focus (§6.1), and to none while a modal prompt that is not its own shows; any other signal to every
+application. A document with one passes signals on itself, with
 `app-signal` (§11.7). Without the token it warns and is ignored. **Guide:** §2.3, §6.3.
 
 #### `tests:`
@@ -1096,11 +1208,14 @@ Whether the menu bar folds its menus into one: `auto` (when they do not fit), `n
 
 **Schema:** `$defs/widget_list`. **When:** load step 7.
 
-A list of widgets, normally windows. Nothing makes an item a window but its own type. A window
-with no `pos:` is placed in a column, in document order; which window is in front is the
-backend's, and a click, the Windows menu or `tree.<id>.raise` raises one. A window's identity is
-its `id:`, else its title; its open state, geometry and maximized state are kept at
-`tree.<id>.*`. **Guide:** §5.8, §5.9.
+A list of widgets, normally windows. Nothing makes an item a window but its own type. A window with
+no `pos:` is placed in a column, in document order; which window is in front is the backend's. A
+click, the Windows menu or `tree.<id>.raise` raises one and gives it the focus (§6.1): a
+`tree.<id>.raise` of a mounted application's window, whoever writes it, gives the focus only as §6.1
+rule 2 allows (a document gives the focus with `(app-focus AS)`), and while a modal prompt shows, a
+raised window comes forward behind it without the focus. A window's identity is its `id:`, else its
+title; its open state, geometry and maximized state are kept at `tree.<id>.*`. **Guide:** §5.8,
+§5.9.
 
 #### `overlays:`
 
@@ -1237,11 +1352,13 @@ before anything is fetched. A theme that is refused reads as `default`.
 
 The state key that names the application in the main view (its mount id), empty for none. It is
 written by a granted `(app-request-view "main")`, by `(app-view ...)`, by the application menu's
-*Show in the main view* and *Show in a window*, by a `load:`'s `view: main` and a `mounts:` entry's
-`view`, and emptied by Escape held for a second. It names only an open application whose scene the
-host draws: any other is emptied at the next frame, the reason posted. That application's scene
-is drawn in the main view, in place of the document's and of the main window. Only the outermost
-document's counts. **Guide:** §5.31, §6.8.
+*Show in the main view* and *Show in a window*, by a `load:`'s `view: main` and a `mounts:`
+entry's `view`, and emptied by Escape held for a second. It names only an open application whose
+scene the host draws: any other is emptied at the next frame, the reason posted. That application,
+the *front application*, has its scene drawn in the main view, in place of the document's and of
+the main window. It takes the focus on the main view when the user put it there, and when its own
+request did, only as §6.1 rule 2 allows. When it leaves with the focus on the main view, its
+windows take it (§6.1, rule 4). Only the outermost document's counts. **Guide:** §5.31, §6.8.
 
 #### `contributes:`
 
@@ -3158,12 +3275,16 @@ identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window o
   `maximized:` is the state while that key holds nothing: `true`, `false` (the default), or
   `phone`, maximized only where the view is a phone's (under 500 logical px on its short side).
   Another value warns. A window that becomes maximized comes to the front.
-- **Raise.** A `1` written to `tree.<id>.raise` brings the window to the front, once; the reader
-  empties the key.
+- **Raise.** A `1` written to `tree.<id>.raise` brings the window to the front, once, with the
+  focus (§6.1); the reader empties the key. A raise of a mounted application's window, whoever
+  writes it, gives the focus only as §6.1 rule 2 allows (a document gives the focus with
+  `(app-focus AS)`), and while a modal prompt shows the window comes forward behind it.
 - **`modal:`** (default false): while the window is open, every other window of the document, its
-  menu bar and its main view are drawn disabled, and the window comes to the front the frame it
-  opens. Of several open, the one opened last takes the input. One of the Runtime's dialogs
-  (`message_box:`, `file_dialog:`) is over it.
+  menu bar and its main view are drawn disabled, and the window comes to the front with the focus
+  the frame it opens (§6.1, rule 5). A mounted application's comes only when that application has
+  the focus or §6.1 rule 2 allows; until then it is held, not drawn. Of several open, the one
+  opened last takes the input. One of the Runtime's dialogs (`message_box:`, `file_dialog:`) is
+  over it.
 - `frame: {border}` is the border's width in px. `background:` and `context_menu:` are §10.2's.
 - A repeated window is listed in the Windows menu once per instance, under the title that
   instance shows.
@@ -5143,9 +5264,9 @@ from them `app-close`, `app-view`, `app-focus` and `app-signal` are a `Permissio
 | `app-open` | uri [as [args]] | the mount id | no `mounts:` slot (`RuntimeError`); `as` not an id (`ValueError`); `args` not a dict | sandbox-safe |
 | `app-close` | as | true when the entry existed | no slot | sandbox-safe |
 | `app-info` | uri | `{ok uri name description icons}`, `icons` a list of `{src size}`; `{ok: false, error}` when it cannot be read | | sandbox-safe |
-| `app-request-view` | `"main"` or `"window"` | `"granted"`, `"asked"` or `"refused"` | | `request.main_view` for `"main"`, from a mount; sandbox-safe |
-| `app-view` | as, `"main"` or `"window"` | true | no `front:` key; `"main"` for an application with no scene, or on a host without `gl.scene` (`RuntimeError`) | sandbox-safe |
-| `app-focus` | as, `""` for none | true; the focus moves at the next drain | `as` not an id | |
+| `app-request-view` | `"main"` or `"window"` | `"granted"`, `"asked"` or `"refused"`; a grant puts it in front, with the focus only as §6.1 rule 2 allows | | `request.main_view` for `"main"`, from a mount; sandbox-safe |
+| `app-view` | as, `"main"` or `"window"` | true; at the next drain the application takes the focus, on the main view for `"main"` and in its windows for `"window"` (§6.1, rules 1 and 4) | no `front:` key; `"main"` for an application with no scene, or on a host without `gl.scene` (`RuntimeError`) | sandbox-safe |
+| `app-focus` | as, `""` for none | true; at the next drain the application takes the focus and its open windows come forward (§6.1, rule 1); `""` gives the main view the focus with no application. While a modal prompt shows, the windows come forward behind it and the focus moves when it closes, unless the application owns the top modal window, which then takes the focus (§6.1, rule 5) | `as` not an id | |
 | `app-signal` | as name | true | empty `name`; `as` not an id | the target's `delegate.signals`; without it the signal is dropped |
 
 - `app-request-view` from the document's own program is `"granted"` and does nothing; `"window"`

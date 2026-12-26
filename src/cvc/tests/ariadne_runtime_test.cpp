@@ -8438,8 +8438,10 @@ TEST(AriadneRuntime, WindowsMenuJoinsTheDocumentsOwnMenuOfThatName) {
                       window_with_id("Beta", "b", true)}));
   rt2.render();
   EXPECT_EQ(std::count(mb2.log.begin(), mb2.log.end(), "begin_menu:Windows"), 2);
-  EXPECT_FALSE(mb2.saw("separator"));
-  EXPECT_LT(log_index(mb2, "menu_action:Quit"), log_index(mb2, "toggle:Beta"));
+  // ARIADNE_SHELL_SH20.md F1 the bar's own begins with Main view and its separator: no other.
+  EXPECT_EQ(std::count(mb2.log.begin(), mb2.log.end(), "separator"), 1);
+  EXPECT_LT(log_index(mb2, "menu_action:Quit"), log_index(mb2, "menu_action:Main view"));
+  EXPECT_LT(log_index(mb2, "menu_action:Main view"), log_index(mb2, "toggle:Beta"));
 }
 
 TEST(AriadneRuntime, WindowsMenuCanBePlacedOrTurnedOff) {
@@ -9789,7 +9791,8 @@ TEST(AriadneRuntime, SH19_TheWindowsMenuIsGroupedPerApplication) {
   for (int i = windows + 1; i < static_cast<int>(mb.log.size()) && mb.log[i] != "end_menu"; ++i)
     if (mb.log[i].rfind("toggle:", 0) == 0 || mb.log[i].rfind("menu_action:", 0) == 0)
       in.push_back(mb.log[i]);
-  const std::vector<std::string> want{"toggle:Main",
+  const std::vector<std::string> want{"menu_action:Main view", // ARIADNE_SHELL_SH20.md F1
+                                      "toggle:Main",
                                       "menu_action:Lab",
                                       "toggle:Bench",
                                       "menu_action:Lab \xE2\x80\xBA Tools",

@@ -22,6 +22,7 @@
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/doc_link.h>
 #include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/input.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/principal.h>
@@ -55,6 +56,17 @@ struct LogBackend : Backend {
   std::string click, raise_next;
   int disabled = 0, frame = 0;
   bool lifts = true;
+  // ARIADNE_SHELL_SH20.md 5.7: when `reports`, the window titled `focused` says it has the focus,
+  // as ImGui's do; focus_next_window makes the next window begun that one, focus_main_view none
+  // (logged "main").
+  bool reports = false, focused_now = false;
+  std::string focused;
+  bool reports_focus() const override { return reports; }
+  bool window_focused() const override { return focused_now; }
+  void focus_main_view() override {
+    log.emplace_back("main");
+    focused.clear();
+  }
   Capabilities capabilities() const override {
     Capabilities c;
     c.windows = true;
@@ -77,7 +89,10 @@ struct LogBackend : Backend {
     log.push_back(std::string("window:") + t);
     if (!raise_next.empty())
       raised.push_back(std::to_string(frame) + ":" + raise_next + ":" + t);
+    if (raise_next == "focus")
+      focused = t;
     raise_next.clear();
+    focused_now = reports && !focused.empty() && focused == t;
     return true;
   }
   void end_window() override { log.emplace_back("/window"); }
@@ -893,10 +908,35 @@ TEST(AriadneOpeningRequest, WithAPromptShowingTheMatchIsRaisedBehindIt) {
   EXPECT_TRUE(s.be.saw("window:Sure")) << "still showing\n" << s.be.all();
   EXPECT_EQ(s.be.raised_since(mark), "focus:Sure\n|\nlift:Plain")
       << "the prompt took the keys as it opened, and the match was raised without them";
-  EXPECT_EQ(focus_of(s), focus) << "the keys stay";
+  EXPECT_EQ(focus_of(s), "") << "the prompt's (ARIADNE_SHELL_SH20.md F0)";
   s.be.click = "OK";
   ASSERT_TRUE(pump_until(s.rt(), [&] { return answered; }));
   EXPECT_EQ(peek(s.app, "ui.shell.answer"), "OK");
+  pump(s.rt(), 2);
+  EXPECT_EQ(focus_of(s), focus) << "and back when it closes (F5)";
+}
+
+// ARIADNE_SHELL_SH20.md F0 a click on the feed's window while the sheet shows gives the feed the
+// focus, and the sheet is lifted back over it, without the focus, so it keeps asking.
+TEST(AriadneOpeningRequest, AClickWhileTheSheetShowsMovesTheFocus) {
+  Opening s("sh20_sheet_click");
+  s.be.reports = true;
+  ASSERT_EQ(s.open("feed", s.uri("feed.ari"), true), "open");
+  ASSERT_EQ(s.open("keys", s.uri("keys.ari")), "asking") << s.entry("keys", "error");
+  ASSERT_TRUE(s.sheet_up());
+  const std::string sheet = s.be.starting("window:Open ").substr(std::string("window:").size());
+  const std::size_t mark = s.be.raised.size();
+  s.be.focused = "Feed";
+  InputEvent click;
+  click.kind = InputEvent::Kind::MouseButtonDown;
+  click.ui = true;
+  s.rt().post_input(click);
+  pump(s.rt(), 3);
+  EXPECT_EQ(focus_of(s), "includes.feed");
+  EXPECT_NE(s.be.raised_since(mark).find("lift:" + sheet), std::string::npos)
+      << s.be.raised_since(mark);
+  EXPECT_TRUE(s.sheet_up());
+  EXPECT_EQ(s.entry("keys", "status"), "asking");
 }
 
 // ── links: the badge, trusted publishers ────────────────────────────────────────────────────────
@@ -1322,7 +1362,16 @@ TEST(AriadneOpeningTerminal, InFtxuiTheMatchIsRaisedBehindTheSheetWhichKeepsTheF
   EXPECT_EQ(be.focused, "Open Keys?") << "and it keeps the focus";
   // With the focus in the feed when the request comes, it stays there: nothing behind the sheet
   // takes it, the sheet included.
-  put(t.app, "ui.shell.includes.feed.tree.Feed.raise", "1"); // the feed in front, with the focus
+  // The shell gives the feed the focus (ARIADNE_SHELL_SH20.md F1): the feed's own raise would lift
+  // it without the focus unless its last press was within the second (F2).
+  bool focused = false;
+  LaneProcess p;
+  p.program = "(app-focus \"feed\")";
+  p.name = "focus";
+  p.done = [&](const std::string &) { focused = true; };
+  rt.start_process(std::move(p));
+  ASSERT_TRUE(term_until(rt, [&] { return focused; }, draw)) << screen;
+  rt.drain(); // the request is taken in the drain after the program's end
   put(t.app, "ui.shell.includes.feed.front", "");
   draw();
   draw();

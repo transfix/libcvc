@@ -1605,3 +1605,31 @@ int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+// ARIADNE_SHELL_SH20.md F8 (section 6): a sandboxed application's program reads its own
+// ariadne.focused in its process: the shell's write crosses into the child's copy.
+TEST_F(OwnProcessShell, FocusedIsReadInTheChild) {
+  start();
+  const fs::path doc = write_doc(dir, "apps/seer.ari", R"(meta: { name: Seer, min_libcvc: "0.0.0" }
+state: { seen: "" }
+on_tick: |
+  (state-set "seen" (if (is-null (state-get "ariadne.focused")) "" (state-get "ariadne.focused")))
+root:
+  - window: Seer
+    id: main
+    children:
+      - text: seeing
+)");
+  open("seer", doc);
+  ASSERT_TRUE(pump_until([&] { return status("seer") == "open"; })) << error("seer");
+  ASSERT_TRUE(process("seer")) << "in its own process";
+  const auto focus = [&](const std::string &as) {
+    bool ended = false;
+    art->run_program("(app-focus \"" + as + "\")", [&](const std::string &) { ended = true; });
+    return pump_until([&] { return ended; });
+  };
+  ASSERT_TRUE(focus("seer"));
+  EXPECT_TRUE(pump_until([&] { return key("seer", "seen") == "1"; }, 20000)) << key("seer", "seen");
+  ASSERT_TRUE(focus(""));
+  EXPECT_TRUE(pump_until([&] { return key("seer", "seen") == "0"; }, 20000)) << key("seer", "seen");
+}
