@@ -471,7 +471,7 @@ PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
         return len(self.poses)
 
     def pose(self, rank):
-        """The pose of that rank (1 the best), or None."""
+        """The pose whose rank (F2Dock's, not GB-Rerank's new_rank) is that, or None."""
         for p in self.poses:
             if p.rank == rank:
                 return p
