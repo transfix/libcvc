@@ -607,7 +607,7 @@ TEST(AriadneDocArgs, LoaderRejectsAMalformedSpec) {
   ASSERT_TRUE(ok.ok) << ok.error;
   EXPECT_TRUE(ok.has_args_block);
   ASSERT_EQ(ok.args.size(), 1u);
-  EXPECT_EQ(ok.args[0].type, ArgSpec::Type::Bool);
+  EXPECT_EQ(ok.args[0].type, ArgSpec::Type::Boolean);
 }
 
 // ── the arguments on the tree ───────────────────────────────────────────────────────────────────

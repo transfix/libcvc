@@ -24,7 +24,7 @@ enum class MainWindowShow { Scene, Image, Video, Color, Gradient };
 // centred, the colour around it ("Fit"); fill: stretched to the area ("Stretch"); tile: at its own
 // size, repeated from the top left; center: at its own size, centred.
 enum class MainWindowFit { Cover, Contain, Fill, Tile, Center };
-enum class MainWindowOverride { Never, Ask, Always };
+enum class MainWindowOverride { Never, Ask, Allow };
 
 // The two colours a gradient has when none are given: #2b3a55 down to #0b0f18, a dark blue sky to
 // near black.

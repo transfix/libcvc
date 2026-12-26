@@ -76,8 +76,8 @@ cvc::image placeholder_image(int box_w, int box_h, Shape shape, bool failed);
 // takes 16:9 (1:1 for a circle) until the picture's own aspect is known.
 int placeholder_height(int box_w, int box_h, Shape shape);
 
-enum class Status { Loading, Ready, Failed };
-const char *status_name(Status s); // "loading" | "ready" | "failed"
+enum class LoadStatus { Loading, Ready, Failed };
+const char *status_name(LoadStatus s); // "loading" | "ready" | "failed"
 
 struct ImageRequest {
   std::string uri;
@@ -118,7 +118,7 @@ struct Animation {
 };
 
 struct ImageView {
-  Status status = Status::Loading;
+  LoadStatus status = LoadStatus::Loading;
   // The name the raster is published under (Backend::set_image): stable for the request, a hash
   // of the URI, the credential's name and the box, so it holds no token.
   std::string name;

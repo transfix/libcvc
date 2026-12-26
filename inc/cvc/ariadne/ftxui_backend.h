@@ -95,8 +95,8 @@ public:
     // The colours the terminal shows. An RGB colour (a widget's `color:`, a group's fill, §5.26; a
     // border's) is drawn as the nearest of them. Auto asks the terminal (FTXUI reads COLORTERM and
     // TERM); the others say, for a host that knows better and for a test. TvisionBackend lays out
-    // at TrueColor, and tvision draws each colour as the nearest the terminal has.
-    enum class Palette { Auto, TrueColor, Colors256, Colors16 };
+    // at Rgb24, and tvision draws each colour as the nearest the terminal has.
+    enum class Palette { Auto, Rgb24, Colors256, Colors16 };
     Palette palette = Palette::Auto;
   };
 

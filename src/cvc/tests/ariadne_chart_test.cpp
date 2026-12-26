@@ -453,7 +453,7 @@ TEST(AriadneChart, TimeTicksOnANiceStep) {
             (std::vector<std::string>{"14:00:00", "14:00:10", "14:00:20", "14:00:30", "14:00:40",
                                       "14:00:50", "14:01:00"}));
   EXPECT_TRUE(chart_time_ticks(kT, kT, u, 8).empty()) << "no span";
-  EXPECT_TRUE(chart_time_ticks(kT, kT + kHour, ChartTime::None, 8).empty());
+  EXPECT_TRUE(chart_time_ticks(kT, kT + kHour, ChartTime::Off, 8).empty());
   EXPECT_TRUE(chart_time_ticks(0.0, 1e300, u, 8).empty()) << "not a time";
 }
 
@@ -471,9 +471,9 @@ TEST(AriadneChart, TimeTextsAndRanges) {
   EXPECT_EQ(chart_time_named(" UTC "), ChartTime::Utc);
   EXPECT_EQ(chart_time_named("Local"), ChartTime::Local);
   EXPECT_EQ(chart_time_named("true"), ChartTime::Utc);
-  EXPECT_EQ(chart_time_named("none"), ChartTime::None);
-  EXPECT_EQ(chart_time_named(""), ChartTime::None);
-  EXPECT_EQ(chart_time_named("0"), ChartTime::None);
+  EXPECT_EQ(chart_time_named("none"), ChartTime::Off);
+  EXPECT_EQ(chart_time_named(""), ChartTime::Off);
+  EXPECT_EQ(chart_time_named("0"), ChartTime::Off);
 }
 
 // Edge times: the epoch, before it, far after it and beyond any time. UTC is plain arithmetic; the
@@ -552,7 +552,7 @@ TEST(AriadneChart, TheTextChartOnATimeAxis) {
   EXPECT_EQ(l[3], "cursor: Dec 08 14:45 UTC");
   d.be.lines.clear();
   put(d.app, "doc.view.zone", "none");
-  EXPECT_EQ(d.frame().x_time, ChartTime::None);
+  EXPECT_EQ(d.frame().x_time, ChartTime::Off);
   ASSERT_FALSE(d.be.lines.empty());
   EXPECT_EQ(d.be.lines[0], "Requests a second (time (UTC) 1.797e+09..1.797e+09)");
 }

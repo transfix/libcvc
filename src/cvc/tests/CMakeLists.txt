@@ -1629,6 +1629,53 @@ target_link_libraries(x11_macro_headers_test
     GTest::gtest
     GTest::gtest_main
 )
+# x11_macro_headers_test includes every public Ariadne header (and, with cvcGL, every public cvcGL
+# header) after X11's headers. The lists are written here from inc/ at configure time, and
+# CONFIGURE_DEPENDS re-globs at build time, so a header added later is checked without an edit.
+# A list file is rewritten only when it changes, so the test does not rebuild on every configure.
+function(cvc_x11_write_list path)
+  list(JOIN ARGN "\n" _text)
+  set(_text "${_text}\n")
+  set(_old "")
+  if(EXISTS "${path}")
+    file(READ "${path}" _old)
+  endif()
+  if(NOT _old STREQUAL _text)
+    file(WRITE "${path}" "${_text}")
+  endif()
+endfunction()
+set(_x11_dir "${CMAKE_CURRENT_BINARY_DIR}/x11_macro_headers")
+file(GLOB_RECURSE _x11_ariadne CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}/inc"
+     "${PROJECT_SOURCE_DIR}/inc/cvc/ariadne/*.h")
+list(SORT _x11_ariadne)
+list(TRANSFORM _x11_ariadne REPLACE "^(.+)$" "#include <\\1>")
+cvc_x11_write_list("${_x11_dir}/x11_macro_headers_ariadne.inc" ${_x11_ariadne})
+target_include_directories(x11_macro_headers_test PRIVATE "${_x11_dir}")
+if(CVC_BUILD_CVCGL)
+  # cvcGL's headers come after the VTK headers they include, as in VTK's X11 render window
+  # (x11_macro_headers_gl_test.cpp says why). Those VTK includes are read at configure time: a
+  # local tree picks up a new one at its next configure; CI configures afresh every run.
+  file(GLOB_RECURSE _x11_gl CONFIGURE_DEPENDS RELATIVE "${PROJECT_SOURCE_DIR}/inc"
+       "${PROJECT_SOURCE_DIR}/inc/cvc/gl/*.h")
+  list(SORT _x11_gl)
+  set(_x11_vtk "")
+  foreach(_h IN LISTS _x11_gl)
+    file(STRINGS "${PROJECT_SOURCE_DIR}/inc/${_h}" _h_vtk
+         REGEX "^[ \t]*#[ \t]*include[ \t]*<vtk[^>]*>")
+    foreach(_line IN LISTS _h_vtk)
+      string(REGEX REPLACE "^[ \t]*#[ \t]*include[ \t]*(<vtk[^>]*>).*$" "#include \\1"
+             _line "${_line}")
+      list(APPEND _x11_vtk "${_line}")
+    endforeach()
+  endforeach()
+  list(REMOVE_DUPLICATES _x11_vtk)
+  list(SORT _x11_vtk)
+  list(TRANSFORM _x11_gl REPLACE "^(.+)$" "#include <\\1>")
+  cvc_x11_write_list("${_x11_dir}/x11_macro_headers_gl_vtk.inc" ${_x11_vtk})
+  cvc_x11_write_list("${_x11_dir}/x11_macro_headers_gl.inc" ${_x11_gl})
+  target_sources(x11_macro_headers_test PRIVATE x11_macro_headers_gl_test.cpp)
+  target_link_libraries(x11_macro_headers_test PRIVATE cvcGL)
+endif()
 
 target_link_libraries(state_test
   PRIVATE

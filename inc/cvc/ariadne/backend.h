@@ -201,8 +201,8 @@ struct TfEdit {
 enum class ChartLine { Solid, Dashed, Dotted, Points };
 enum class ChartMarkerKind { Best, Elbow, Plateau, Note };
 // A time x axis (`x_time:`): every x (the series', the markers', the cursor's) is Unix seconds,
-// shown as a time in UTC or in the local zone. None: plain numbers.
-enum class ChartTime { None, Utc, Local };
+// shown as a time in UTC or in the local zone. Off: plain numbers.
+enum class ChartTime { Off, Utc, Local };
 struct ChartSeries {
   std::string label;
   std::vector<double> x, y;   // one x for each y; a y that is not finite is a gap in the line
@@ -225,7 +225,7 @@ struct ChartSpec {
   bool log_y = false;
   ChartLegend legend = ChartLegend::Top;
   std::string x_label;
-  ChartTime x_time = ChartTime::None; // x is Unix seconds, ticked and read out as times
+  ChartTime x_time = ChartTime::Off; // x is Unix seconds, ticked and read out as times
   double cursor = 0.0; // the play-head's x, when has_cursor
   bool has_cursor = false;
   bool pick = false;     // a click picks the nearest x of a shown series (ChartEvent)

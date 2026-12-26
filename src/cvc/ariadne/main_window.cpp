@@ -130,7 +130,7 @@ const char *main_window_override_name(MainWindowOverride o) {
     return "never";
   case MainWindowOverride::Ask:
     return "ask";
-  case MainWindowOverride::Always:
+  case MainWindowOverride::Allow:
     return "always";
   }
   return "ask";
@@ -173,7 +173,7 @@ bool parse_main_window_fit(std::string_view s, MainWindowFit &out) {
 bool parse_main_window_override(std::string_view s, MainWindowOverride &out) {
   const std::string t = lower_trim(s);
   for (MainWindowOverride v :
-       {MainWindowOverride::Never, MainWindowOverride::Ask, MainWindowOverride::Always})
+       {MainWindowOverride::Never, MainWindowOverride::Ask, MainWindowOverride::Allow})
     if (t == main_window_override_name(v)) {
       out = v;
       return true;
