@@ -1,0 +1,25 @@
+# arigl drawing the room's vehicles from its relay: block (relay: entities: true, ARIADNE.md
+# §9.8.3) without joining the room: the ctest arisrv_vehicles_watch_arigl_<scheme> runs it with
+# `arigl snapshot --relay URL` against arisrv running vehicles_watch_server.ari, and arigl's log
+# says how many of the room's entities it draws ("relay: drawing 4 of the room's entities"). The
+# document waits for the join, lets it run 120 frames (6 s at snapshot's 20 frames a second) for
+# the relay to list this host as a watcher (its ~1 s link pass) and the vehicles to play out, and
+# quits 0. A frame budget it runs out of before the join quits 1.
+meta: { name: an arigl client that draws the room's vehicles, min_libcvc: 4.0.23 }
+relay: { room: ctest, entities: true }
+init: |
+  (state-set "t.frames" 0)
+  (state-set "t.joined" 0)
+on_tick: |
+  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
+  (if (= (state-get "relay.status") "joined")
+      (state-set "t.joined" (+ 1 (int (state-get "t.joined")))))
+  (if (and (= (int (state-get "t.joined")) 0) (> (int (state-get "t.frames")) 900))
+      (begin
+        (print (str-concat "vehicles_watch: gave up waiting for the join, relay.status "
+                           (str (state-get "relay.status"))))
+        (quit 1)))
+  (if (> (int (state-get "t.joined")) 120)
+      (begin
+        (print "vehicles_watch: ok")
+        (quit 0)))

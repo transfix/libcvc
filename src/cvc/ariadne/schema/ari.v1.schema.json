@@ -365,7 +365,8 @@
             "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
             "ca": {"$ref": "#/$defs/string", "description": "grpcs://: the CA file the relay's certificate chains to."},
             "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
-            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."}
+            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."},
+            "entities": {"$ref": "#/$defs/flag", "description": "Draw the room's entities (its vehicles) without joining the room, in a host that draws (default false). The document's own relay: block only: a mounted application's joins without them, and says so."}
           },
           "patternProperties": {"^x-": true},
           "additionalProperties": false

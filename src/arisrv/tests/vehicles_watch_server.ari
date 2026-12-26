@@ -1,0 +1,20 @@
+# The relay's document for the ctest arisrv_vehicles_watch_arigl_<scheme>: vehicles_doc.ari's world
+# (four rovers driven by nav@1) without its (quit 0), so the relay runs it until the test stops it.
+# Its client, vehicles_watch_client.ari, draws the four from its relay: block (entities: true).
+meta: { name: arisrv vehicles to watch, min_libcvc: 3.7.12 }
+requires: [relay, scene.physics]
+world:
+  vehicles:
+    archetypes:
+      rover: { plant: kinematic, vehicle: roboracer, controllers: [nav@1] }
+    start:
+      - { archetype: rover, count: 4 }
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [80, 80, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static

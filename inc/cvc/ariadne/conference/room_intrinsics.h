@@ -146,8 +146,9 @@ bool room_remove(cvc::app &app, const std::string &room_id, const std::string &p
 // marks it left, room_leave) or when reap finds it marked left while it still holds a connection
 // (a document's (room-leave)), and removed from the room tree (room_remove) once it has been away
 // GRACE without joining again. A connection back after a drop (a reconnect keeps its pid) starts
-// a new wait, so the client has the whole grace to join again. Owned by the relay's loop; not
-// thread-safe.
+// a new wait, so the client has the whole grace to join again. A watcher (room_watch) that holds
+// its connection is not away either: it never joins, and its node holds its watch leaf. Owned by
+// the relay's loop; not thread-safe.
 class room_departures {
 public:
   using clock = std::chrono::steady_clock;
@@ -156,9 +157,10 @@ public:
   // PID's connection ended at NOW (a later departure restarts its wait).
   void left(const std::string &pid, clock::time_point now) { _left[pid] = away{now, false}; }
   // At NOW, given CONNECTED (the pids that hold a connection): note each participant of ROOM-ID
-  // marked left that is not noted yet; forget each one present again; start a new wait for one
-  // whose connection is back; and remove from the room tree each one whose wait is over. The
-  // removed pids, in pid order. Call it periodically (arisrv: about once a second).
+  // marked left that is not noted yet; forget each one present again, or connected and watching;
+  // start a new wait for one whose connection is back; and remove from the room tree each one
+  // whose wait is over. The removed pids, in pid order. Call it periodically (arisrv: about once
+  // a second).
   std::vector<std::string> reap(cvc::app &app, const std::string &room_id,
                                 const std::set<std::string> &connected, clock::time_point now);
   std::size_t waiting() const { return _left.size(); }
@@ -178,6 +180,19 @@ private:
 // so the (room-roster) verb and tests both call it. Returns them in pid order; empty when the room
 // has no present participants or does not exist in this app's tree yet.
 std::vector<room_participant> room_roster(cvc::app &app, const std::string &room_id);
+
+// PID watches ROOM-ID's entities without being in it (ON), or no longer does: its own leaf
+// <participant>.watch.entities = "1" ("0" off), written so it replicates, as room_join writes
+// presence. It writes no presence, so the roster never lists PID and the server holon never
+// spawns it; a relay sends it the room's entities alone (room_pose_relay::set_watchers). A relay
+// removes the leaf with the rest of the node once the watcher's connection has been gone the
+// grace (room_departures), so a client writes it again on every join.
+void room_watch(cvc::app &app, const std::string &room_id, const std::string &pid, bool on);
+
+// The watchers of ROOM-ID: each pid whose watch.entities is "1" and that is not present
+// (presence.joined != "1": a present one is a participant), in pid order. Empty when there are
+// none or the room does not exist in this app's tree yet.
+std::vector<std::string> room_watchers(cvc::app &app, const std::string &room_id);
 
 // ----------------
 // Bridged users (docs/roadmap/ARIADNE_CHAT.md, "Bridged users")

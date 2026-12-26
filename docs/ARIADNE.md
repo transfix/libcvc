@@ -10947,6 +10947,7 @@ relay:
   ca: certs/ops-ca.pem                # grpcs://: the CA (default: gRPC's roots)
   subscribe: [cyprov]                 # the published namespaces to mirror
   optional: true                      # runs without the relay too (default false)
+  entities: true                      # draws the room's vehicles (default false)
 ```
 
 - **With a token** (`env:NAME`, `file:PATH`), the host joins at the document's load, before its
@@ -10995,6 +10996,37 @@ relay:
   means).
 - A subscribed namespace lands at its own path and is linked read-only under the document's root,
   so `cyprov.projects.acme` binds as any of the document's state.
+- **The room's entities** (`entities: true`). A host that draws a 3D view (`arigl` in a window,
+  its offscreen `snapshot` and `test`, and `arigl-web`) draws the vehicles the relay's own
+  document runs (`arisrv --doc` with a `world:`, ARIADNE_WORLDS.md section 18.4), moving as the
+  relay drives them, without joining the room: the host is in no one's roster and has no avatar.
+  - The session marks itself a watcher of the room (its participant's `watch.entities` leaf), and
+    the relay sends it every entity's pose on the pose stream, the same stream a conference
+    client gets. It writes the leaf again on every join, so a reconnect or a relay that restarted
+    sends them again; while the link is down the vehicles are not drawn.
+  - Each is drawn as a conference client draws it: the model its look names, from this host's
+    own copy, or a box in its colour when the host has no copy. A vehicle is the node
+    `entity_<id>` in the main scene (past 32 of them they are drawn at scale under
+    `room_entities`, the nearest 8 as nodes of their own), with its name floating over it in the
+    main view only.
+  - The relay sends a watcher every entity, wherever it is, at the rate it sends a participant
+    the entities near it: the cost grows with the world's vehicles (12 are cheap, thousands are
+    not). There is no area of interest for a watcher yet.
+  - Nothing is drawn beside `arigl`'s conference mode (the block is not joined there; the
+    conference draws the room), nor while a world link (`relay-open ... world: #t`) is up, which
+    draws the same vehicles in its own view; the block's view comes back when the link closes.
+    A link to the block's own room shares its replica of the room, which goes as the link closes:
+    the block's session then dials its relay again for the room (`relay: dialing again for room
+    <room>'s tree ...`), and the vehicles return after the new join.
+  - A host that draws no 3D view (`ari`, `arix`, `arigl` in a terminal) says once
+    `relay: entities: this host draws no entities` and joins as before. Only the document's own
+    block draws them: a mounted application's block with `entities:` joins and says
+    `relay: <name>: entities: is for the document's own relay: block; ...` (so does a document
+    `arigl` runs as the shell's application under `$CVC_ARIGL_GALLERY`).
+  - The first frame that draws any, `arigl` logs `relay: drawing N of the room's entities`.
+  - Not in yet: following a vehicle by its name (callsign) from a viewport's `track:`, and tags
+    on the vehicles' nodes, so a viewport's `show:` and `override:` (a map's own scale for them)
+    cannot single them out.
 - **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
   transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
   `state:` and `init:`, and left as it closes. Where the connection comes from follows its

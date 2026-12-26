@@ -16,6 +16,7 @@
 // C++ verb + arisrv hosting are the live-integration follow-on): just the mapping
 // and that it rides the existing conf.rooms.* replication.
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -2270,4 +2271,88 @@ TEST(HolonSyncTest, APickedPersonIsItsBodyOnTheRelayAndEachClient) {
     tp.unregister_shard(s);
     s->detach();
   }
+}
+
+// A host with no room holon (a relay_session watching the room's entities) takes the entities
+// alone from its pose stream: each entity sample to the playout, a participant's skipped, a gone
+// entity let go, and a snapshot out of step refused whole.
+TEST(HolonSyncTest, TheEntitiesAloneArePlayedOutFromTheStream) {
+  const auto at = [](double x) {
+    body_state s;
+    s.position = vec3{x, 0.0, 0.75};
+    s.linear_velocity = vec3{2.0, 0.0, 0.0};
+    return s;
+  };
+  const auto subject = [](const std::string &pid, const body_state &s) {
+    cvc::ariadne::pose_subject p;
+    p.pid = pid;
+    p.state = s;
+    return p;
+  };
+  cvc::ariadne::pose_stream_encoder enc;
+  cvc::ariadne::pose_stream_decoder dec;
+  cvc::ariadne::entity_playout playout;
+  // A keyframe naming a participant and two entities: the two entities are applied.
+  cvc::pose_snapshot snap = enc.encode(
+      10, {subject("ann", at(0.0)), subject("~e1", at(5.0)), subject("~e2", at(9.0))}, 120);
+  enc.commit();
+  EXPECT_EQ(cvc::ariadne::apply_pose_snapshot(playout, dec, snap), 2u);
+  EXPECT_EQ(playout.shown(), (std::vector<std::uint64_t>{1, 2}));
+  EXPECT_FALSE(playout.playout().has_participant("ann")) << "a participant: skipped";
+  // ~e2 leaves the stream (its gone), ~e1 moves on.
+  snap = enc.encode(14, {subject("ann", at(0.5)), subject("~e1", at(5.5))}, 120);
+  enc.commit();
+  EXPECT_EQ(cvc::ariadne::apply_pose_snapshot(playout, dec, snap), 1u);
+  EXPECT_EQ(playout.shown(), (std::vector<std::uint64_t>{1})) << "the gone entity let go";
+  // A snapshot that is not the next one (the one before it never arrived): refused, nothing
+  // applied.
+  enc.encode(18, {subject("~e1", at(6.0))}, 120);
+  enc.commit();
+  snap = enc.encode(22, {subject("~e1", at(6.5)), subject("~e3", at(1.0))}, 120);
+  enc.commit();
+  EXPECT_EQ(cvc::ariadne::apply_pose_snapshot(playout, dec, snap), 0u);
+  EXPECT_EQ(playout.shown(), (std::vector<std::uint64_t>{1}));
+}
+
+// A watcher (room_watch) marks only its own watch leaf: no presence, so the roster never lists it,
+// and room_watchers does until it stops watching or joins. A relay keeps its node while it holds
+// its connection, and removes it once the watcher has been gone the grace.
+TEST(HolonSyncTest, AWatcherIsListedApartFromTheRoster) {
+  namespace conf = cvc::ariadne::conference;
+  cvc::app app;
+  const std::string room = "convoy";
+  EXPECT_TRUE(conf::room_watchers(app, room).empty()) << "no room yet";
+  conf::room_join(app, room, "ann");
+  conf::room_watch(app, room, "host", true);
+  EXPECT_EQ(conf::room_watchers(app, room), std::vector<std::string>{"host"});
+  const std::vector<conf::room_participant> roster = conf::room_roster(app, room);
+  ASSERT_EQ(roster.size(), 1u);
+  EXPECT_EQ(roster[0].pid, "ann") << "the watcher is no participant";
+  // A participant that also watches is a participant.
+  conf::room_watch(app, room, "ann", true);
+  EXPECT_EQ(conf::room_watchers(app, room), std::vector<std::string>{"host"});
+  conf::room_watch(app, room, "host", false);
+  EXPECT_TRUE(conf::room_watchers(app, room).empty()) << "off";
+  conf::room_watch(app, room, "host", true);
+
+  // Its connection drops (the relay marks it left) and comes back: it never joins, but while it
+  // holds its connection and watches, its node stays.
+  using clock = conf::room_departures::clock;
+  conf::room_departures departures(std::chrono::seconds(10));
+  const clock::time_point t0 = clock::now();
+  conf::room_leave(app, room, "host");
+  departures.left("host", t0);
+  EXPECT_EQ(conf::room_watchers(app, room), std::vector<std::string>{"host"})
+      << "presence 0 is not present";
+  EXPECT_TRUE(departures.reap(app, room, {"host"}, t0 + std::chrono::seconds(1)).empty());
+  EXPECT_EQ(departures.waiting(), 0u) << "back on its connection and watching: not away";
+  EXPECT_TRUE(departures.reap(app, room, {"host"}, t0 + std::chrono::seconds(30)).empty());
+  EXPECT_EQ(conf::room_watchers(app, room), std::vector<std::string>{"host"});
+  // Gone for good: removed after the grace, watch leaf and all.
+  conf::room_leave(app, room, "host");
+  departures.left("host", t0 + std::chrono::seconds(40));
+  EXPECT_TRUE(departures.reap(app, room, {}, t0 + std::chrono::seconds(45)).empty());
+  EXPECT_EQ(departures.reap(app, room, {}, t0 + std::chrono::seconds(51)),
+            std::vector<std::string>{"host"});
+  EXPECT_TRUE(conf::room_watchers(app, room).empty());
 }
