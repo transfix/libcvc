@@ -641,6 +641,9 @@ struct MenuItemLook {
   // (drawn dimmed, or in parentheses).
   std::string shortcut;
   bool shortcut_shadowed = false;
+  // ARIADNE_SHELL_SH20.md F2 the application waits for the focus: a mark drawn beside the label,
+  // never in it (the label stays what a menu is keyed by).
+  bool attention = false;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
@@ -811,8 +814,11 @@ public:
   // after begin_window: whether the window just begun has the keyboard focus, and whether the
   // pointer is over it. item_has_keyboard is asked right after a text field (input_text,
   // message_input): whether it holds the keyboard now, being typed into. reports_focus: the backend
-  // answers window_focused, so a frame in which the focus leaves every window takes it off every
-  // application; a backend that does not (the default) leaves the focus where (app-focus) put it.
+  // answers window_focused, so the window that takes the focus (a click, its keyboard switching)
+  // takes it for its application. A frame in which no window reports it moves nothing by itself
+  // (a menu, the host's own UI): only a press on the main view, or the focused window going, does
+  // (ARIADNE_SHELL_SH20.md F3, F4). A backend that does not report (the default) leaves the focus
+  // where the Runtime puts it.
   virtual bool reports_focus() const { return false; }
   virtual bool window_focused() const { return false; }
   virtual bool window_hovered() const { return false; }
@@ -827,6 +833,19 @@ public:
   // sheet or prompt that is showing (ARIADNE_SHELL.md 4.12), then raises that sheet again. Default
   // no-op: a backend with no raise of its own short of the focus leaves the window where it is.
   virtual void raise_next_window() {}
+  // ARIADNE_SHELL_SH20.md, spec §6.1 the main view takes the keyboard focus: from the next frame no
+  // window has it, until one takes it (a click, focus_next_window). Default no-op.
+  virtual void focus_main_view() {}
+  // F1 an application holds the keyboard focus on no window (none of its own is open): no window
+  // has it, as for focus_main_view, and no field of the main view's own either, since keys go to
+  // that application. Default: focus_main_view.
+  virtual void focus_no_window() { focus_main_view(); }
+  // True once after the host moved its focus to no window by the user's act (hosted FTXUI, its
+  // host saying so): a press on the main view (F3). The Runtime reads it once a frame.
+  virtual bool main_view_focused() { return false; }
+  // The NEXT window begun does not take the focus as it appears (F2: a window an application
+  // opens without the focus). Default no-op: a backend whose new windows take no focus.
+  virtual void next_window_unfocused() {}
 
   virtual void push_id(const char *id) = 0;
   virtual void pop_id() = 0;

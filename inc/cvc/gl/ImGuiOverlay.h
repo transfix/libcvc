@@ -139,6 +139,12 @@ public:
   // so draw into ImGui::GetBackgroundDrawList() and the UI's windows cover it.
   void setSceneDrawCallback(std::function<void()> draw);
 
+  // Whether the keys are elsewhere now (ARIADNE_SHELL_SH20.md F7: arigl's main view has not the
+  // keyboard focus): while it says so the attached camera gets no key event, as while ImGui wants
+  // the keyboard, and as it starts saying so the camera's held keys are let go. Asked on each VTK
+  // event; none set, the keys are the camera's whenever ImGui does not want them.
+  void setKeyGate(std::function<bool()> keysElsewhere);
+
   // The overlay's Dear ImGui context (nullptr if libcvc was built without
   // CVC_ENABLE_IMGUI or setup failed). The overlay CREATES the context inside
   // libcvc, so a program in ANOTHER binary module (a demo .exe that links its own

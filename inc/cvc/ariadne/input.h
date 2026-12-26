@@ -44,8 +44,9 @@ struct InputEvent {
   // The host's UI took it: a key while a window has the keyboard, the pointer over a window
   // (arigl: what ImGui wants). Never the document's own on_key:/on_pointer:, its keys: bindings or
   // the tap; only a mounted application's that holds delegate.keys or delegate.pointer and has the
-  // focus or the window (docs/roadmap/ARIADNE_SHELL.md 4.6). A host that drops what its UI takes
-  // leaves it false.
+  // focus or the window (docs/roadmap/ARIADNE_SHELL.md 4.6). Such a key reaches only the
+  // application whose own window has the backend's focus (ARIADNE_SHELL_SH20.md F3). A host that
+  // drops what its UI takes leaves it false.
   bool ui = false;
 
   // The event kind as a stable lowercase string, used as the "kind" field of the delivered dict

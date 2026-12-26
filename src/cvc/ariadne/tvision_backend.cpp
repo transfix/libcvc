@@ -458,6 +458,11 @@ struct Host {
   // its popup is up now (its own event loop runs then; the redraw tick still syncs).
   long context_shown = 0;
   bool in_context = false;
+  // ARIADNE_SHELL_SH20.md 5.4 the main view has the focus: tell_focus reports no window. Set by the
+  // Runtime's ask (take_main_view_focus) and by a press on the bare desktop; cleared as tvision
+  // selects a window (a click on one, a raise's select(), its own reselection).
+  bool main_focus = false;
+  TView *seen_current = nullptr;
   std::chrono::steady_clock::time_point last_sync{};
   std::chrono::steady_clock::time_point burst_start{};
   int burst = 0;
@@ -505,7 +510,12 @@ struct Host {
   void tell_focus() {
     TDeskTop *desk = TProgram::deskTop;
     std::string focused, hovered;
-    if (auto *w = dynamic_cast<ContentWindow *>(desk->current))
+    if (desk->current != seen_current) { // tvision selected another window
+      seen_current = desk->current;
+      if (dynamic_cast<ContentWindow *>(desk->current))
+        main_focus = false;
+    }
+    if (auto *w = dynamic_cast<ContentWindow *>(desk->current); w && !main_focus)
       focused = w->id;
     const TPoint at = desk->makeLocal(mouse);
     for (TView *v = desk->first(); v && hovered.empty(); v = v->nextView())
@@ -538,6 +548,8 @@ struct Host {
     be.set_screen_size(desk->size.x, desk->size.y);
     tell_focus();
     rt.render();
+    if (be.take_main_view_focus()) // SH20 the Runtime gave the main view the focus
+      main_focus = true;
     dirty = false;
     last_sync = std::chrono::steady_clock::now();
 
@@ -563,8 +575,10 @@ struct Host {
         TRect r(win->origin.x, win->origin.y, win->origin.x + want.x, win->origin.y + want.y);
         win->locate(r);
       }
-      if (hw.raise) // picked in the Windows menu, or raised by the document (tree.<id>.raise)
+      if (hw.raise) { // picked in the Windows menu, or raised by the document (tree.<id>.raise)
         it->second->select();
+        main_focus = false;
+      }
       if (ContentWindow *win = it->second; ((win->flags & wfGrow) != 0) != hw.resizable) {
         win->flags ^= wfGrow; // a new document made it resizable, or not
         win->frame->drawView();
@@ -577,6 +591,7 @@ struct Host {
         win->frame->drawView();
       }
     }
+    TView *const current_was = desk->current;
     for (auto it = windows.begin(); it != windows.end();) {
       if (seen.count(it->first)) {
         ++it;
@@ -584,6 +599,12 @@ struct Host {
       }
       TObject::destroy(it->second); // the document stopped drawing it (e.g. closed)
       it = windows.erase(it);
+    }
+    // SH20 F4a the current window went and tvision selected another: its pick, not the user's. No
+    // window is reported until the Runtime's successor is raised (or the main view kept).
+    if (desk->current != current_was) {
+      seen_current = desk->current;
+      main_focus = true;
     }
 
     // Widgets outside every window live on a view just in front of the desktop's background.
@@ -659,7 +680,7 @@ struct Host {
     const std::vector<FtxuiBackend::HostedMenu> menus = be.hosted_menus();
     std::string sig;
     for (const auto &m : menus) {
-      sig += m.label + '\x1f';
+      sig += m.label + (m.attention ? "!" : "") + '\x1f';
       for (const auto &i : m.items)
         sig += i.id + (i.checked ? "+" : "-") + std::to_string(i.depth) + i.label + '\x1e';
     }
@@ -673,8 +694,13 @@ struct Host {
       // collapsed bar's, §5.23) has no such key.
       const unsigned char c0 = m.label.empty() ? 0 : static_cast<unsigned char>(m.label[0]);
       const char hot = c0 >= 0x80 ? 0 : static_cast<char>(std::toupper(c0));
-      auto *sub = new TSubMenu(hot ? "~" + m.label.substr(0, 1) + "~" + m.label.substr(1) : m.label,
-                               hot ? TKey(hot, kbAltShift) : TKey(kbNoKey));
+      // SH20 F2 an application waiting for the focus: the mark after its title.
+      const std::string mark = !m.attention          ? std::string()
+                               : be.unicode_glyphs() ? " \xE2\x80\xA2"
+                                                     : " *";
+      auto *sub = new TSubMenu(
+          (hot ? "~" + m.label.substr(0, 1) + "~" + m.label.substr(1) : m.label) + mark,
+          hot ? TKey(hot, kbAltShift) : TKey(kbNoKey));
       TMenuItem **inner = &sub->subMenu->items;
       std::size_t k = 0;
       menu_items_of(m.items, k, 0, cmAriMenuBase, menu_items, inner);
@@ -695,7 +721,7 @@ struct Host {
       return;
     int used = 1; // TMenuBar draws " Title " from its second column
     for (const FtxuiBackend::HostedMenu &m : be.hosted_menus())
-      used += strwidth(m.label) + 2;
+      used += strwidth(m.label) + 2 + (m.attention ? 2 : 0);
     const int room = bar->size.x - used - 1;
     const int n = static_cast<int>(icons.size());
     int fit = 0, w = 0;
@@ -1024,6 +1050,30 @@ void App::getEvent(TEvent &ev) {
   TApplication::getEvent(ev);
   if (ev.what & evMouse)
     host_.mouse = ev.mouse.where; // the tray's tooltip follows the pointer (§5.22)
+  // ARIADNE_SHELL_SH20.md F3 a press on the bare desktop puts the focus on the main view; one on a
+  // window, on that window. The menu bar and the status line are the host's: they move nothing, and
+  // so are a menu's, the tray's and a context menu's boxes over the desktop, which their own loop
+  // (execView) puts in front of it: the press is the desktop's only when the desktop is the
+  // application's frontmost view under it, and no other view's loop runs.
+  const TView *top = TopView();
+  TView *under = nullptr;
+  if (ev.what == evMouseDown && deskTop)
+    for (TView *v = first(); v && !under; v = v->nextView())
+      if ((v->state & sfVisible) && v->getBounds().contains(makeLocal(ev.mouse.where)))
+        under = v;
+  if (ev.what == evMouseDown && deskTop && under == deskTop && (top == nullptr || top == this)) {
+    const TPoint at = deskTop->makeLocal(ev.mouse.where);
+    if (deskTop->getExtent().contains(at)) {
+      bool over = false;
+      for (TView *v = deskTop->first(); v && !over; v = v->nextView())
+        over = dynamic_cast<ContentWindow *>(v) && (v->state & sfVisible) &&
+               v->getBounds().contains(at);
+      host_.main_focus = !over;
+      if (!over) // the Runtime hears it, whatever window tvision reported before (none too)
+        host_.be.main_view_pressed();
+      host_.dirty = true;
+    }
+  }
   if (ev.what == evKeyDown &&
       (ev.keyDown.keyCode == kbCtrlC || ev.keyDown.charScan.charCode == '\x1c')) {
     host_.interrupt(ev.keyDown.keyCode == kbCtrlC ? "SIGINT" : "SIGQUIT");

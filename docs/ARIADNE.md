@@ -8949,11 +8949,21 @@ value split at spaces (and, for
     `delegate.keys` (its `on_key:`, and its `keys:` bindings at its own `keys.<id>`; the release
     goes where the press went). None goes to an application while a text field outside it has the
     keyboard (`Backend::item_has_keyboard`), nor while the Keys window waits for a key;
-  - the focus is the application whose window has it (`Backend::window_focused`: in ImGui the
-    focused window; in FTXUI the window holding the focused widget, else the one last clicked or
-    raised; in tvision the desktop's current window): it moves off every application when the
-    focus goes to the document's own window or to none. A program of the document's sets it with `(app-focus AS)`, until the focused window
-    changes. The document reads it at `ariadne.focus` (`includes.<id>`, "" for none);
+  - the focus moves as in a click-to-focus window manager (spec §6.1, ARIADNE_SHELL.md 4.6 *The
+    focus*): (1) what the user puts in front takes the focus on the main view, and what the user
+    raises (*Bring to front*, the Windows menu, *Show in a window*, `(app-view AS ...)`,
+    `(app-focus AS)`) takes it in its windows; (2) an application's own request, raise or new
+    window takes it only right after its own input or when the user has done nothing since it
+    opened, and otherwise asks for attention (`ariadne.apps.<key>.attention`, its menu marked);
+    (3) a click focuses the window it lands on (`Backend::window_focused`: in ImGui the focused
+    window; in FTXUI the window holding the focused widget, else the one last clicked or raised;
+    in tvision the desktop's current window), a press on the main view over no window focuses the
+    main view, and a press the host's UI took (a menu, a notice) moves nothing; (4) what goes, a
+    window closed or an application quit, passes the focus to what had it before; (5) a modal
+    prompt holds the focus and gives it back as it closes; (6) the host's window losing the
+    system's focus lets every key go. The document reads it at `ariadne.focus` (`includes.<id>`,
+    "" for the document), `ariadne.focus_on` (`main`, `window` or `none`), and each document at
+    its own `ariadne.focused` (`1` while it is the focused application);
   - the pointer over an application's window (`Backend::window_hovered`) goes to its
     `on_pointer:` when it holds `delegate.pointer`; a button's moves and release go where it went
     down. Over the main view it goes to the front application's (*The main view*, below), and a
@@ -8966,7 +8976,8 @@ value split at spaces (and, for
 
   A host whose UI takes an event (arigl, where ImGui wants it; `ari`, where FTXUI or tvision
   used it) posts it with `InputEvent::ui`: never the document's own, it can still reach the
-  application that has the focus or the window.
+  application that has the focus or the window. A key the host's UI took reaches an application
+  only while one of that application's windows has the focus.
   A static `load:` granted the tokens takes input the same way, focused by `(app-focus <its as>)`.
 
 **The verbs.** A document's own programs open and close entries in its first `mounts:` slot:
@@ -9230,11 +9241,12 @@ time; another put there sends the one before back to its window.
   request is refused, a `load:`'s `view: main` is warned about, and the main window keeps its
   colour; an application without a scene is refused the same way, naming why. A `front:` written
   to any other is emptied at the next frame, the reason posted.
-- **Focus.** A press on the main view that no window takes gives the keyboard focus to the front
-  application; `ariadne.scene_focus` names the scene a host's scene settings act on (arigl's
-  Settings: shadows, grid, axes, box): after a press on the main view the front application's
-  (`includes.<id>`; "" the document's own), and an application's whose window takes the focus
-  while its scene is drawn. Opening a menu moves neither.
+- **Focus.** The user putting an application in front gives it the keyboard focus, and so does a
+  press on the main view that no window takes; a request granted without the user takes it only as
+  spec §6.1 rule 2 allows, and otherwise asks for attention. `ariadne.scene_focus` names the scene a
+  host's scene settings act on (arigl's Settings: shadows, grid, axes, box): after a press on the
+  main view the front application's (`includes.<id>`; "" the document's own), and an application's
+  whose window takes the focus while its scene is drawn. Opening a menu moves neither.
 
 **Principals and budgets.** Every mount runs as a principal, from where its bytes came: `local`
 for a `cvc://` or `state://` document and for a local file that is the document's catalog's,
