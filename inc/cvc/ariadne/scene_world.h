@@ -395,6 +395,10 @@ public:
   // does. Either may be null (no grid yet, no terrain); a grid is made once per world revision.
   void vehicle_ground(std::shared_ptr<const cvc::nav::world_grid> &grid,
                       std::shared_ptr<const cvc::height_field> &terrain);
+  // The surfaces of that terrain's cells by id (its geometry's surface registry): the names of the
+  // world materials add_world_geometry made of them (a robot's ground friction, avatar_humanoid::
+  // terrain_surfaces). Empty without a generated world's terrain.
+  std::vector<std::string> terrain_surfaces();
   // The world on made again with `seed`, when it is a generated world this world runs (from_scene)
   // and that is not its seed now: each of its generated_world nodes' seed key is set (exactly:
   // world::world_seed_text) and its request key asks for a new world, which the next sync() makes.

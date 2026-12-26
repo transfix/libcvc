@@ -54,6 +54,8 @@ void validate(const mujoco_robot_options &o) {
     throw cvc::physics_error("mujoco_robot: kp and kd must be finite and >= 0");
   if (o.terrain && o.floor.empty())
     throw cvc::physics_error("mujoco_robot: a terrain needs the floor geom it replaces");
+  if (o.contact_slots < 0 || o.contact_slots > 64)
+    throw cvc::physics_error("mujoco_robot: contact_slots must be 0 to 64");
   for (const mujoco_joint_setting &j : o.joints) {
     if (j.joint.empty())
       throw cvc::physics_error("mujoco_robot: a joint setting names no joint");
@@ -102,6 +104,7 @@ detail::mujoco_grid grid_of(const cvc::height_field &f) {
     if (!std::isfinite(h))
       throw cvc::physics_error("mujoco_robot: the terrain has holes (NaN), which MuJoCo's height "
                                "fields cannot have");
+  g.cells.assign(f.cell_materials().begin(), f.cell_materials().end());
   return g;
 }
 #endif
@@ -363,6 +366,10 @@ quat mujoco_robot::body_rotation(int b) const {
   check_index(b, bodies(), "body");
   return _e->body_rotation(b);
 }
+vec3 mujoco_robot::body_com(int b) const {
+  check_index(b, bodies(), "body");
+  return _e->body_com(b);
+}
 
 std::vector<double> mujoco_robot::actuator_forces() const { return _e->actuator_forces(); }
 std::vector<mujoco_contact> mujoco_robot::contacts() const { return _e->contacts(); }
@@ -404,6 +411,105 @@ void mujoco_robot::move_base(const vec3 &by, double turn) {
 #else
   (void)by, (void)turn;
 #endif
+}
+
+// --- contact slots ------------------------------------------------------------------------------
+
+namespace {
+bool finite(const quat &q) {
+  return std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) &&
+         (q.w != 0.0 || q.x != 0.0 || q.y != 0.0 || q.z != 0.0);
+}
+} // namespace
+
+int mujoco_robot::contact_slots() const { return _e->slots(); }
+
+void mujoco_robot::set_slot(int k, const mujoco_slot &s) {
+  if (k < 0 || k >= _e->slots())
+    throw std::out_of_range("mujoco_robot: no contact slot " + std::to_string(k));
+  if (!finite(s.position) || !finite(s.rotation) || !finite(s.com) || !finite(s.velocity) ||
+      !finite(s.spin) || !finite(s.inertia_rotation) || std::isnan(s.mass) ||
+      !(std::isfinite(s.inertia.x) && std::isfinite(s.inertia.y) && std::isfinite(s.inertia.z)))
+    throw cvc::physics_error("mujoco_robot: a slot's frame, inertia and motion must be finite");
+  bool any = false;
+  for (const mujoco_slot_geom &g : s.geoms) {
+    if (g.shape == mujoco_slot_shape::none)
+      continue;
+    any = true;
+    if (!finite(g.position) || !finite(g.rotation) || !std::isfinite(g.friction) ||
+        g.friction < 0.0)
+      throw cvc::physics_error("mujoco_robot: a slot geom's frame must be finite and its "
+                               "friction >= 0");
+    if (g.shape == mujoco_slot_shape::model) {
+      if (g.geom < 0 || g.geom >= geoms() || geom_body(g.geom) == 0 ||
+          body_name(geom_body(g.geom)).rfind("cvc_slot_", 0) == 0)
+        throw cvc::physics_error("mujoco_robot: a slot geom of the model's names no geom of the "
+                                 "robot's");
+      continue;
+    }
+    const bool box = g.shape == mujoco_slot_shape::box;
+    const bool round =
+        g.shape == mujoco_slot_shape::capsule || g.shape == mujoco_slot_shape::cylinder;
+    if (!(g.size.x > 0.0) || !std::isfinite(g.size.x) ||
+        ((box || round) && !(g.size.y > 0.0 && std::isfinite(g.size.y))) ||
+        (box && !(g.size.z > 0.0 && std::isfinite(g.size.z))))
+      throw cvc::physics_error("mujoco_robot: a slot geom's size must be finite and > 0");
+  }
+  if (!any)
+    throw cvc::physics_error("mujoco_robot: a slot needs a geom");
+  guarded([&] { _e->set_slot(k, s); });
+}
+
+void mujoco_robot::clear_slot(int k) {
+  if (k < 0 || k >= _e->slots())
+    throw std::out_of_range("mujoco_robot: no contact slot " + std::to_string(k));
+  _e->clear_slot(k);
+}
+
+void mujoco_robot::clear_slots() {
+  for (int k = 0; k < _e->slots(); ++k)
+    if (_e->slot_active(k))
+      _e->clear_slot(k);
+}
+
+bool mujoco_robot::slot_active(int k) const {
+  if (k < 0 || k >= _e->slots())
+    throw std::out_of_range("mujoco_robot: no contact slot " + std::to_string(k));
+  return _e->slot_active(k);
+}
+
+mujoco_slot_push mujoco_robot::slot_push(int k) const {
+  if (k < 0 || k >= _e->slots())
+    throw std::out_of_range("mujoco_robot: no contact slot " + std::to_string(k));
+  return _e->slot_push(k);
+}
+
+mujoco_slot_state mujoco_robot::slot_state(int k) const {
+  if (k < 0 || k >= _e->slots())
+    throw std::out_of_range("mujoco_robot: no contact slot " + std::to_string(k));
+  return _e->slot_state(k);
+}
+
+mujoco_link mujoco_robot::link(int b) const {
+  check_index(b, bodies(), "body");
+  return guarded([&] { return _e->link(b); });
+}
+
+void mujoco_robot::bounds(vec3 &lo, vec3 &hi) const { _e->bounds(lo, hi); }
+
+void mujoco_robot::set_ground_friction(const std::vector<double> &mu) {
+  for (double v : mu)
+    if (!std::isnan(v) && !(std::isfinite(v) && v >= 0.0))
+      throw cvc::physics_error("mujoco_robot: a ground friction must be NaN (the model's) or "
+                               "finite and >= 0");
+  _e->set_ground_friction(mu);
+  _ground_mu = mu;
+}
+
+const std::vector<double> &mujoco_robot::ground_friction() const { return _ground_mu; }
+
+double mujoco_robot::ground_friction_at(double x, double y) const {
+  return _e->ground_friction_at(x, y);
 }
 
 mujoco_trial_result run_mujoco_trial(const mujoco_trial_options &t) {

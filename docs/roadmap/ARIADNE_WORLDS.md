@@ -2912,14 +2912,30 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     robot's best ground (docs/MUJOCO.md). A height field with holes or of more than 2048 x 2048
     samples is not taken: the floor then. A new ground (a switch, a Regenerate) rebuilds the
     robots on it, and a start off the terrain's extent is held to it.
+  - It meets the world's dynamic and kinematic bodies (a vehicle's chassis, a prop, another
+    avatar's box) and the other robots in its own MuJoCo, through its contact slots
+    (`avatar_humanoid::contact_slots`, the controller's `contact_slots` param, 12 by default;
+    docs/MUJOCO.md "Contact with the world"): each drive puts the nearest into slots, each as its
+    shape, mass and inertia, moving as it moves (another robot's links as their own geoms with
+    their apparent masses, once a tick, by the robot that drives first), and what the robot's
+    contacts gave each comes back as an impulse (`physics::world::add_outside_contact`, which the
+    step reports as a contact, so a vehicle's plant takes it) or, for another robot, a push on
+    its links over its next drive. So the coupling is two-way, body against body: a car knocks
+    the robot over and goes on with the robot's share of its momentum gone, the robot pushes a
+    crate along with its own hands and shins, and two robots push each other.
   - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its
-    model, 33 kg), standing 0.15 m over the feet so it does not rub the ground, set where the
-    robot is at each drive. What touched it in the last step (the world's contact events, which
-    a world reporting none reports from its first robot on) changed its velocity; that change,
-    less gravity's, is an impulse on the robot's torso, spread over the drive's MuJoCo steps.
-    So the coupling is two-way: a car knocks the robot over and goes on with the robot's share of
-    its momentum gone, a wall stops it, and two robots push each other. The water does not push
-    the proxy (the robot has no swimming).
+    model), standing 0.15 m over the feet so it does not rub the ground, set where the robot is
+    at each drive, meeting only the static bodies (`world::set_meets_moving`). What touched it in
+    the last step (the world's contact events, which a world reporting none reports from its
+    first robot on) changed its velocity; that change, less gravity's, is an impulse on the
+    robot's torso, spread over the drive's MuJoCo steps: a wall stops it. With `contact_slots` 0
+    the proxy meets everything that way. The water does not push the proxy (the robot has no
+    swimming).
+  - Its feet slide on the terrain's own friction: `avatar_humanoid::terrain_surfaces` names the
+    world material of each of the terrain's cell surfaces (the holon gives them with the terrain:
+    a generated world's surface classes, the statics geometry's, a terrain body's own material),
+    and each MuJoCo step every collision geom of the robot takes the friction that material has
+    now for the cell under it (docs/MUJOCO.md "Ground friction").
   - A drive maps the intent with mjchar's `from_intent` (`humanoid_command`): the move is turned
     into the robot's heading frame and cut to max_vx and max_vy; the turn is k_yaw times the
     wrapped error to the intent's facing, cut to max_wz.

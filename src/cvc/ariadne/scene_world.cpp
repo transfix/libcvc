@@ -1982,6 +1982,19 @@ void SceneWorld::vehicle_ground(std::shared_ptr<const cvc::nav::world_grid> &gri
   terrain = made ? made->terrain() : nullptr;
 }
 
+std::vector<std::string> SceneWorld::terrain_surfaces() {
+  std::shared_ptr<const cvc::nav::world_grid> grid;
+  std::shared_ptr<const cvc::world::world_geometry> made;
+  ground_of_world_on(grid, made);
+  std::vector<std::string> out;
+  if (!made || !made->terrain())
+    return out;
+  const cvc::world::surface_registry &r = made->surfaces();
+  for (std::size_t s = 0; s < r.size(); ++s)
+    out.push_back(r[static_cast<std::uint16_t>(s)].name);
+  return out;
+}
+
 std::vector<std::string> SceneWorld::generated_nodes() const {
   std::vector<std::string> out;
   for (const std::unique_ptr<GeneratedWorldRuntime> &g : _impl->generated)

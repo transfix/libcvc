@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -288,10 +289,28 @@ avatar_swim avatar_swim_of(const std::map<std::string, double> &params);
 // HUMANOID@1 (ARIADNE_WORLDS.md section 18.12; docs/MUJOCO.md, "Walking"): every avatar is a
 // Unitree G1 walking in MuJoCo (cvc::physics::g1_walker: unitree_rl_gym's policy on the Menagerie's
 // G1), on its own MuJoCo ground (the world's terrain, or a floor at its feet), and its body in this
-// world is a proxy: a dynamic box of the robot's mass, set where the robot is at each drive. The
-// proxy meets what moves in Jolt with the robot's mass, and what a touch did to its velocity in the
-// last step comes back to the robot as a push on its torso (two-way contact: a car knocks it over,
-// a wall stops it). A drive turns the intent into a velocity command (humanoid_command), and the
+// world is a proxy: a dynamic box of the robot's mass, set where the robot is at each drive.
+//
+// CONTACT (docs/MUJOCO.md, "Contact with the world"), both ways. Each drive puts the bodies near
+// the robot into its MuJoCo contact slots (avatar_humanoid::contact_slots): each dynamic or
+// kinematic body of the world (a car's chassis, a prop, another avatar's box) as its shape (a
+// sphere, else its box about its centre of mass), its mass and inertia, moving as it moves, and
+// each link of another robot that has not driven yet this tick as its own geoms with its apparent
+// mass and inertia. MuJoCo steps the robot and those bodies together, so the robot meets each with
+// its own feet, hands and torso and its true inertia: it stops a light box or is stopped by it,
+// stands on it, is knocked over by a car. What the robot's contacts did to each body comes back as
+// an impulse: on a world body now (physics::world::add_outside_contact, which the step reports as
+// the body's contact, so a vehicle's plant takes it), on another robot's links over its next drive.
+// A kinematic body does not give. The proxy then meets only the world's static bodies (a wall, a
+// building), and what such a touch did to its velocity in the last step comes back to the robot as
+// a push on its torso. With contact_slots 0 the proxy meets everything that way, a box.
+//
+// GROUND FRICTION: with the terrain's surfaces named (avatar_humanoid::terrain_surfaces), each
+// collision geom of the robot slides on the friction of the world material of the terrain's cell
+// under it (the material's friction now: a rain's wetness too), and keeps the model's own off the
+// terrain, on a cell of the default material, and without names.
+//
+// A drive turns the intent into a velocity command (humanoid_command), and the
 // robot takes the 2 ms MuJoCo steps the world's time has reached, so the policy keeps its 2 ms step
 // and 20 ms control period on any holon rate. A robot that falls stands up again where it fell (the
 // policy cannot get up).
@@ -319,10 +338,17 @@ struct avatar_humanoid {
   // a plane, raised to the height of the feet each robot is stood on (a flat world is best given
   // so: see docs/MUJOCO.md).
   std::shared_ptr<const cvc::height_field> terrain;
+  // Its terrain's surfaces by id (the cells' cell_materials), each the name of the world material
+  // it is in the world the avatars are in ("" for one that is none): what its ground friction
+  // reads. Empty: the model's frictions everywhere. The holon gives it with the terrain.
+  std::vector<std::string> terrain_surfaces;
+  // The bodies it can meet in MuJoCo at once (the controller's `contact_slots` param, up to 64):
+  // the nearest each drive. 0: none, the proxy meets everything as a box.
+  int contact_slots = 12;
   bool operator==(const avatar_humanoid &) const = default;
 };
-// Its knobs from a controller's params (max_vx, max_vy, max_wz, k_yaw, charge: each one left out
-// keeps its default), on; the model is the host's to set.
+// Its knobs from a controller's params (max_vx, max_vy, max_wz, k_yaw, charge, contact_slots: each
+// one left out keeps its default), on; the model is the host's to set.
 avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params);
 // mjchar's from_intent: a One World intent (a move in the world's frame, m/s, and an absolute
 // facing) as the walker's command (forward, left, yaw rate) for a robot heading `heading`: the
@@ -551,6 +577,20 @@ public:
   // robot. Throw std::out_of_range for an unknown pid.
   struct humanoid_state;
   std::shared_ptr<const humanoid_state> save_humanoid(const std::string &pid) const;
+  // humanoid@1: what a robot's last drive did through its contact slots, one entry per body it
+  // touched: a world body's id (and 0 for robot), or another robot's pid and its MuJoCo body; the
+  // impulse its contacts gave it (N s, world), their largest total force in one MuJoCo step (N),
+  // and their contact steps. Empty for an avatar without a robot. Throws std::out_of_range for an
+  // unknown pid.
+  struct robot_touch {
+    std::uint32_t body = 0;
+    std::string robot;
+    int link = -1;
+    cvc::physics::vec3 impulse;
+    double peak_force = 0.0;
+    int contacts = 0;
+  };
+  std::vector<robot_touch> robot_touches(const std::string &pid) const;
   bool restore_humanoid(const std::string &pid, const humanoid_state &s,
                         const cvc::physics::body_state &feet);
   // A kinematic avatar: arrive at this feet pose by the end of the next step.
@@ -606,6 +646,18 @@ private:
     cvc::physics::vec3 proxy_velocity;
     std::vector<std::uint32_t> touching;
     bool touched = false;
+    // Its contact slots: the world tick of its last drive (another robot that drives after it in
+    // the same tick leaves it out of its slots: the pair is resolved once), what other robots'
+    // drives did to its MuJoCo bodies since its last (by body: impulse, and its moment about the
+    // world's origin), and what its last drive did (robot_touches).
+    std::uint64_t drive_tick = ~std::uint64_t{0};
+    std::map<int, std::pair<cvc::physics::vec3, cvc::physics::vec3>> queued;
+    std::vector<robot_touch> touches;
+    // What it overlapped when it was stood somewhere afresh (a stand-up after a fall, a place, a
+    // new robot): world bodies and other robots it leaves out of its slots until they part, as
+    // MuJoCo cannot push apart bodies set into each other.
+    std::set<std::uint32_t> ghosts;
+    std::set<std::string> ghost_robots;
     // Its own kind (set_kind), null for the world's.
     std::shared_ptr<const avatar_kind> own;
   };
@@ -644,6 +696,18 @@ private:
   // humanoid@1's drive: the push from the last step, the command, the steps the time has reached,
   // the proxy after the robot.
   void drive_humanoid(avatar &a, const avatar_intent &in);
+  // What robot A meets in its contact slots over the coming STEPS MuJoCo steps (each slot's
+  // body), set into them; and after the steps, what it did to each, given back.
+  struct slot_use;
+  std::vector<slot_use> fill_slots(avatar &a, int steps);
+  void give_back(avatar &a, const std::vector<slot_use> &used);
+  // Robot A stood somewhere afresh: what overlaps it now becomes its ghosts.
+  void ghost_overlaps(avatar &a);
+  // Robot A's ground friction from its kind's terrain_surfaces and the world's materials now.
+  void ground_friction(avatar &a);
+  // The world's materials by name, kept while their count stays (materials are never removed).
+  std::map<std::string, std::uint32_t> _material_names;
+  std::size_t _material_count = 0;
   void add_avatar_material();
   // Remove every avatar's body and create it again (statics untouched, so the order stays
   // statics-then-avatars), each from its feet state.
