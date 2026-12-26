@@ -144,6 +144,16 @@ private:
 
 PickedFiles &picked_files(cvc::app &app);
 
+// A picked file as a URI, for what takes a URI and not a handle (a video: or audio: widget, a
+// recording speech.transcribe reads): "picked://N/<name>" for the handle "file:N", its name
+// percent-encoded. The "picked" scheme reads it whole, up to kPickedUriMax; natively only (in a
+// browser the page's File is read with file-read). It names the file as long as the handle does.
+constexpr std::uint64_t kPickedUriMax = 1024ull << 20;
+std::string picked_uri(const std::string &handle, const std::string &name);
+// Register the "picked" scheme on `app` (again: a no-op). file-pick and file_dialog do, as they
+// hand out handles.
+void register_picked_uri_handler(cvc::app &app);
+
 } // namespace ariadne
 } // namespace cvc
 

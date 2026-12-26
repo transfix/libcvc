@@ -19532,7 +19532,8 @@ void Runtime::Impl::bind_backend_verbs(
 
 namespace {
 
-// {handle name size type}: a picked file as a program sees it; never its path or its bytes.
+// {handle name size type uri}: a picked file as a program sees it; never its path or its bytes. Its
+// uri ("picked://N/name") is for what takes a URI: a video: or audio: widget, speech.transcribe.
 cvc::state_exec::value_t file_dict(const std::string &handle, const FileSource &f) {
   namespace se = cvc::state_exec;
   return se::make_dict({
@@ -19540,6 +19541,7 @@ cvc::state_exec::value_t file_dict(const std::string &handle, const FileSource &
       {"name", se::value_t(f.name())},
       {"size", se::value_t(static_cast<int64_t>(f.size()))},
       {"type", se::value_t(f.type())},
+      {"uri", se::value_t(picked_uri(handle, f.name()))},
   });
 }
 
@@ -19714,6 +19716,7 @@ cvc::state_exec::value_t picked_list(cvc::app &app,
   if (table.size() + files.size() > PickedFiles::kMaxFiles)
     throw std::runtime_error(verb + ": the app holds " + std::to_string(PickedFiles::kMaxFiles) +
                              " files already; (file-forget H) some first");
+  register_picked_uri_handler(app); // each file's uri
   std::vector<se::value_t> out;
   for (const std::shared_ptr<FileSource> &f : files)
     if (f)
@@ -20147,6 +20150,7 @@ void Runtime::Impl::emit_dialog_widget(const Widget &w) {
         std::string handle;
         if (error.empty() && !files.empty() && files.front()) {
           handle = picked_files(app).add(files.front());
+          register_picked_uri_handler(app);
           if (handle.empty())
             warn_once("ari: a file_dialog's file was not kept: the app holds " +
                       std::to_string(PickedFiles::kMaxFiles) +

@@ -110,6 +110,7 @@
 #include <cvc/core/process.h> // self_path: the examples' catalog beside arigl (--shell)
 #include <cvc/gl/playback/audio_output.h> // open_audio_output_pull: the output's device
 #include <cvc/media/player.h> // cvcMedia's FFmpeg + SDL3 player for video: / audio:
+#include <cvc/media/speech_decoder.h>
 #include <cvc/media/voice_mixer.h> // the mix the output's device pulls
 #include <cvc/net/browser.h>
 #include <filesystem> // --shell: the shell document and its catalog
@@ -2164,6 +2165,7 @@ void setup_media(cvc::app &app, const ari::HostOptions &o) {
   cvc::ariadne::media::register_browser_player(app); // arigl-web: the page's <video> / <audio>
 #else
   cvc::media::register_ariadne_player(app);
+  cvc::media::register_speech_decoder(app); // speech.transcribe of MP3, Ogg, a video's sound ...
 #endif
   if (!o.media_play.empty()) {
     cvc::ariadne::media::PlayPolicy policy = cvc::ariadne::media::PlayPolicy::Auto;

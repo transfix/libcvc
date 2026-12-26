@@ -14,10 +14,16 @@
 // scheduler: a recording transcribed, text spoken to the speakers, a clip and a stream, a picked
 // file's text, live listening on a mic stream, and the lists, capabilities and choices.
 
+#include "local_http_server.h"
+
+#include <atomic>
 #include <boost/any.hpp>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
@@ -38,8 +44,11 @@
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/process.h>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -80,6 +89,23 @@ sp::pcm two_sounds() {
 }
 
 // ---- helpers ----
+
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+  _putenv_s(name, value);
+#else
+  setenv(name, value, 1);
+#endif
+}
+
+// The engines a developer has installed are not this test's: its providers are the fake and the
+// stand-ins below.
+class NoNativeEngines : public ::testing::Environment {
+public:
+  void SetUp() override { set_env("CVC_SPEECH_NATIVE", "0"); }
+};
+::testing::Environment *const kNoNativeEngines =
+    ::testing::AddGlobalTestEnvironment(new NoNativeEngines);
 
 TEST(SpeechAudio, ResamplingKeepsLengthAndLoudness) {
   std::vector<float> in;
@@ -570,7 +596,7 @@ TEST_F(SpeechForms, WhatCantBeTranscribedSaysWhy) {
           "\"https://example.org/a.wav\")))))"),
       "");
   EXPECT_NE(key("r.mp3").find("is not a WAV file"), std::string::npos) << key("r.mp3");
-  EXPECT_NE(key("r.mp3").find("SP1"), std::string::npos) << key("r.mp3");
+  EXPECT_NE(key("r.mp3").find("no decoder for other formats"), std::string::npos) << key("r.mp3");
   EXPECT_NE(key("r.stream").find("speech-listen"), std::string::npos) << key("r.stream");
   EXPECT_NE(key("r.gone").find("no picked file file:99"), std::string::npos) << key("r.gone");
   EXPECT_NE(key("r.param").find("unknown parameter 'modle'"), std::string::npos) << key("r.param");
@@ -587,6 +613,68 @@ TEST_F(SpeechForms, WhatCantBeTranscribedSaysWhy) {
   EXPECT_NE(key("r.none").find("no speech provider in this host"), std::string::npos)
       << key("r.none");
   EXPECT_EQ(key("speech.provider"), "");
+}
+
+// A stand-in for the host's decoder: "FAKE" files hold two_sounds(), given 0.1 s a step.
+class fake_decoder : public sp::audio_decoder {
+public:
+  bool step(std::vector<float> &out) override {
+    const std::size_t n = std::min<std::size_t>(1600, _all.samples.size() - _at);
+    out.insert(out.end(), _all.samples.begin() + _at, _all.samples.begin() + _at + n);
+    _at += n;
+    ++steps;
+    return _at < _all.samples.size();
+  }
+  int rate() const override { return 16000; }
+  double duration() const override { return _all.seconds(); }
+  int steps = 0;
+
+private:
+  sp::pcm _all = two_sounds();
+  std::size_t _at = 0;
+};
+
+TEST_F(SpeechForms, AnotherFormatIsDecodedByTheHostsDecoder) {
+  svc().set_decoder([](std::string bytes, std::string &why) -> std::unique_ptr<sp::audio_decoder> {
+    if (bytes.rfind("FAKE", 0) != 0) {
+      why = "not FAKE audio";
+      return nullptr;
+    }
+    return std::make_unique<fake_decoder>();
+  });
+  const std::string fake = add_file("talk.fake", "FAKE sound", "audio/x-fake");
+  const std::string mp3 = add_file("song.mp3", "ID3\x04 not really", "audio/mpeg");
+  EXPECT_EQ(run_to_end("(let ((r (speech.transcribe (dict \"file\" \"" + fake +
+                       "\"))))"
+                       "  (state-set \"r.text\" (get-attr r \"text\"))"
+                       "  (state-set \"r.duration\" (get-attr r \"duration\")))"
+                       "(state-set \"r.mp3\" (try (speech.transcribe (dict \"file\" \"" +
+                       mp3 + "\")) (catch (Exception e) (get-attr e \"message\"))))"),
+            "");
+  EXPECT_EQ(key("r.text"), "sound 1 sound 2");
+  EXPECT_NEAR(std::stod(key("r.duration")), 1.6, 0.001);
+  EXPECT_NE(key("r.mp3").find("song.mp3 (audio/mpeg) could not be read as sound: not FAKE audio"),
+            std::string::npos)
+      << key("r.mp3");
+}
+
+TEST_F(SpeechForms, APickedFileIsAlsoAUri) {
+  const std::string h = add_file("talk & notes.wav", sp::wav_bytes(two_sounds()), "audio/wav");
+  cvc::ariadne::register_picked_uri_handler(app);
+  const std::string uri = cvc::ariadne::picked_uri(h, "talk & notes.wav");
+  EXPECT_EQ(uri, "picked://" + h.substr(5) + "/talk%20%26%20notes.wav");
+  const cvc::ariadne::UriResult r = cvc::ariadne::resolve(app, uri);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.content, sp::wav_bytes(two_sounds()));
+  EXPECT_EQ(run_to_end("(state-set \"r.text\" (get-attr (speech.transcribe (dict \"uri\" \"" + uri +
+                       "\")) \"text\"))"),
+            "");
+  EXPECT_EQ(key("r.text"), "sound 1 sound 2");
+  cvc::ariadne::picked_files(app).forget(h);
+  const cvc::ariadne::UriResult gone = cvc::ariadne::resolve(app, uri);
+  EXPECT_FALSE(gone.ok);
+  EXPECT_NE(gone.error.find("forgotten"), std::string::npos) << gone.error;
+  EXPECT_FALSE(cvc::ariadne::resolve(app, "picked://x/y").ok);
 }
 
 TEST_F(SpeechForms, TextIsSpokenToAClipAndHeardBack) {
@@ -890,6 +978,388 @@ TEST(SpeechHost, ADocumentsActionsGetTheFormsUnderItsOwnRoot) {
   ASSERT_NE(v, nullptr);
   EXPECT_EQ(std::get<std::string>(se::field(*v, "uri")->v), "speech://clip/1");
   EXPECT_EQ(std::get<std::int64_t>(se::field(*v, "pieces")->v), 2);
+}
+
+// ---- the native provider, against stand-ins for its engines ----
+
+namespace fs = std::filesystem;
+
+// A prefix holding the files the native provider looks for (empty: the stand-ins never read them).
+struct ModelPrefix {
+  fs::path root;
+  ModelPrefix() {
+    root = fs::temp_directory_path() /
+           ("cvc-speech-test-" + std::to_string(steady::now().time_since_epoch().count()));
+    // Sizes in the order "auto" should take them (smallest first, with no GPU).
+    const std::pair<const char *, std::size_t> files[] = {
+        {"share/whisper-cpp/models/ggml-base.en.bin", 10},
+        {"share/whisper-cpp/models/ggml-small.bin", 20},
+        {"share/whisper-cpp/models/ggml-silero-v6.2.0.bin", 1},
+        {"share/whisper-cpp/models/ggml-parakeet-tdt-0.6b-v3-q8_0.bin", 1},
+        {"share/audio-cpp/models/Kokoro-82M-GGUF/kokoro-82m-q8_0.gguf", 1}};
+    for (const auto &[rel, bytes] : files) {
+      const fs::path f = root / rel;
+      fs::create_directories(f.parent_path());
+      std::ofstream(f, std::ios::binary) << std::string(bytes, 'm');
+    }
+  }
+  ~ModelPrefix() {
+    std::error_code ec;
+    fs::remove_all(root, ec);
+  }
+};
+
+// whisper-server's answers: it heard "Hello there." and then only a marker for silence.
+cvc_test::LocalHttpServer::Reply whisper_reply(const cvc_test::LocalHttpServer::Request &q) {
+  cvc_test::LocalHttpServer::Reply r;
+  if (q.method == "GET" && q.target == "/health") {
+    r.body = "{\"status\":\"ok\"}";
+  } else if (q.method == "POST" && q.target == "/load") {
+    r.body = "Load was successful!";
+  } else if (q.method == "POST" && q.target == "/inference") {
+    if (q.body.find("RIFF") == std::string::npos ||
+        q.body.find("verbose_json") == std::string::npos) {
+      r.status = 400;
+      r.body = "Invalid request";
+      return r;
+    }
+    r.headers = {"Content-Type: application/json"};
+    r.body = R"({"task":"transcribe","language":"english","duration":2.0,)"
+             R"("text":" Hello there. [BLANK_AUDIO]","segments":[)"
+             R"({"id":0,"start":0.25,"end":1.25,"text":" Hello there.","no_speech_prob":0.01},)"
+             R"({"id":1,"start":1.25,"end":2.0,"text":" [BLANK_AUDIO]","no_speech_prob":0.4}]})";
+  } else {
+    r.status = 404;
+    r.body = "File Not Found";
+  }
+  return r;
+}
+
+// audiocpp_server's: a WAV at 24 kHz for each piece, or its error for one it refuses.
+cvc_test::LocalHttpServer::Reply tts_reply(const cvc_test::LocalHttpServer::Request &q) {
+  cvc_test::LocalHttpServer::Reply r;
+  if (q.method == "GET" && q.target == "/health") {
+    r.body = "{\"status\":\"ok\",\"backend\":\"cpu\"}";
+  } else if (q.method == "POST" && q.target == "/v1/audio/speech") {
+    if (q.body.find("\"input\":\"fail\"") != std::string::npos) {
+      r.status = 500;
+      r.headers = {"Content-Type: application/json"};
+      r.body = R"({"error":{"message":"engine on fire","type":"server_error"}})";
+      return r;
+    }
+    sp::pcm a;
+    a.rate = 24000;
+    tone(a.samples, a.rate, 0.5, 200.0, 0.3f);
+    r.headers = {"Content-Type: audio/wav"};
+    r.body = sp::wav_bytes(a);
+  } else {
+    r.status = 404;
+  }
+  return r;
+}
+
+template <class S> std::vector<sp::event> run(S &s, double limit_s = 20.0) {
+  std::vector<sp::event> evs;
+  const auto t0 = steady::now();
+  while (!s.pump(4, evs)) {
+    if (std::chrono::duration<double>(steady::now() - t0).count() > limit_s) {
+      ADD_FAILURE() << "the session never ended";
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return evs;
+}
+
+TEST(SpeechNative, NothingInstalledIsNoProvider) {
+  ModelPrefix empty;
+  fs::remove_all(empty.root / "share");
+  sp::native_options o;
+  o.roots = {empty.root.string()};
+  EXPECT_EQ(sp::make_native_provider(o), nullptr);
+  // Models without an engine to run them are not enough either.
+  ModelPrefix models;
+  o.roots = {models.root.string()};
+  EXPECT_EQ(sp::make_native_provider(o), nullptr);
+}
+
+TEST(SpeechNative, ItListsTheInstalledModelsByTheirPackagesNames) {
+  ModelPrefix prefix;
+  cvc_test::LocalHttpServer asr(whisper_reply), tts(tts_reply);
+  sp::native_options o;
+  o.roots = {prefix.root.string()};
+  o.asr_url = asr.origin();
+  o.tts_url = tts.origin();
+  const auto p = sp::make_native_provider(o);
+  ASSERT_NE(p, nullptr);
+  EXPECT_EQ(p->name(), "native");
+  EXPECT_TRUE(p->local());
+  const std::vector<sp::model_info> asr_models = p->models("asr");
+  ASSERT_EQ(asr_models.size(), 2u) << "no VAD or Parakeet file is a transcription model";
+  EXPECT_EQ(asr_models[0].id, "base-en"); // the smaller first
+  EXPECT_EQ(asr_models[0].languages, std::vector<std::string>{"en"});
+  EXPECT_EQ(asr_models[1].id, "small");
+  EXPECT_TRUE(asr_models[1].languages.empty()) << "any language";
+  EXPECT_EQ(asr_models[1].tier, "medium");
+  const std::vector<sp::model_info> tts_models = p->models("tts");
+  ASSERT_EQ(tts_models.size(), 1u);
+  EXPECT_EQ(tts_models[0].id, "kokoro-82m-q8-0");
+  EXPECT_EQ(tts_models[0].voices.size(), 28u) << "English voices only, in the English model";
+  const std::vector<sp::voice_info> voices = p->voices("kokoro-82m-q8-0");
+  ASSERT_FALSE(voices.empty());
+  EXPECT_EQ(voices[0].id, "af_heart");
+  EXPECT_EQ(voices[0].name, "Heart (American English, female)");
+  EXPECT_EQ(voices[0].language, "en-us");
+  const se::value_t caps = p->caps();
+  EXPECT_EQ(std::get<std::string>(se::field(caps, "asr-engine")->v), "whisper.cpp");
+  EXPECT_TRUE(std::get<bool>(se::field(caps, "live")->v));
+}
+
+TEST(SpeechNative, ARecordingIsSentWholeAndItsSegmentsCome) {
+  ModelPrefix prefix;
+  cvc_test::LocalHttpServer asr(whisper_reply);
+  sp::native_options o;
+  o.roots = {prefix.root.string()};
+  o.asr_url = asr.origin();
+  const auto p = sp::make_native_provider(o);
+  ASSERT_NE(p, nullptr);
+  EXPECT_TRUE(p->models("tts").empty()) << "no speech engine: no speech models";
+  sp::transcribe_request r;
+  r.model = "small";
+  r.audio = two_sounds();
+  auto s = p->transcribe(r);
+  const std::vector<sp::event> evs = run(*s);
+  std::vector<sp::segment> segs;
+  for (const sp::event &e : evs) {
+    ASSERT_NE(e.kind, sp::event::type::error) << e.text;
+    if (e.kind == sp::event::type::final)
+      segs.insert(segs.end(), e.segments.begin(), e.segments.end());
+  }
+  ASSERT_EQ(segs.size(), 1u) << "the silence marker is not speech";
+  EXPECT_EQ(segs[0].text, "Hello there.");
+  EXPECT_DOUBLE_EQ(segs[0].start, 0.25);
+  ASSERT_FALSE(evs.empty());
+  EXPECT_EQ(evs.back().kind, sp::event::type::done);
+  EXPECT_EQ(evs.back().language, "en") << "the engine's language name, as a code";
+  // The model was switched to the one asked for, and the form fields went with the audio.
+  const auto reqs = asr.requests();
+  ASSERT_GE(reqs.size(), 2u);
+  EXPECT_EQ(reqs[0].target, "/load");
+  EXPECT_NE(reqs[0].body.find("ggml-small.bin"), std::string::npos);
+  EXPECT_EQ(reqs[1].target, "/inference");
+  EXPECT_NE(reqs[1].body.find("name=\"language\""), std::string::npos);
+
+  r.options = se::make_dict({{"beam-size", se::value_t(3)}, {"prompt", se::value_t("Ariadne")}});
+  auto s2 = p->transcribe(r);
+  run(*s2);
+  EXPECT_NE(asr.requests().back().body.find("name=\"beam_size\""), std::string::npos);
+  r.options = se::make_dict({{"loud", se::value_t(true)}});
+  EXPECT_THROW(p->transcribe(r), std::invalid_argument);
+  r.options = se::value_t();
+  r.model = "large-v3";
+  EXPECT_THROW(p->transcribe(r), std::invalid_argument) << "not installed";
+}
+
+TEST(SpeechNative, LiveAudioIsSentAsUtterancesWithTheirTimes) {
+  ModelPrefix prefix;
+  cvc_test::LocalHttpServer asr(whisper_reply);
+  sp::native_options o;
+  o.roots = {prefix.root.string()};
+  o.asr_url = asr.origin();
+  const auto p = sp::make_native_provider(o);
+  ASSERT_NE(p, nullptr);
+  sp::listen_request r;
+  r.model = "base-en";
+  auto s = p->listen(r);
+  std::vector<float> audio;
+  tone(audio, 16000, 1.0, 0.0, 0.0f);   // quiet
+  tone(audio, 16000, 2.5, 300.0, 0.3f); // an utterance: partials while it is heard
+  tone(audio, 16000, 1.0, 0.0, 0.0f);   // its end
+  std::vector<sp::event> evs;
+  for (std::size_t at = 0; at < audio.size(); at += 1600) { // 100 ms a feed
+    s->feed(audio.data() + at, std::min<std::size_t>(1600, audio.size() - at));
+    s->pump(4, evs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  s->finish();
+  const std::vector<sp::event> rest = run(*s);
+  evs.insert(evs.end(), rest.begin(), rest.end());
+  std::size_t finals = 0;
+  for (const sp::event &e : evs) {
+    ASSERT_NE(e.kind, sp::event::type::error) << e.text;
+    if (e.kind == sp::event::type::final) {
+      ++finals;
+      EXPECT_EQ(e.text, "Hello there.");
+      ASSERT_EQ(e.segments.size(), 1u);
+      // The utterance began at 1.0 s, sent with 0.3 s from before it; the engine's 0.25 s is
+      // from the start of what it was sent.
+      EXPECT_NEAR(e.segments[0].start, 1.0 - 0.3 + 0.25, 0.03);
+    }
+  }
+  EXPECT_EQ(finals, 1u);
+  EXPECT_EQ(evs.back().kind, sp::event::type::done);
+  // The .en model is not told a language, and nothing was sent for the quiet alone.
+  for (const auto &q : asr.requests())
+    if (q.target == "/inference")
+      EXPECT_EQ(q.body.find("name=\"language\""), std::string::npos);
+}
+
+TEST(SpeechNative, TextIsSpokenWithTheVoicesLanguage) {
+  ModelPrefix prefix;
+  cvc_test::LocalHttpServer tts(tts_reply);
+  sp::native_options o;
+  o.roots = {prefix.root.string()};
+  o.tts_url = tts.origin();
+  const auto p = sp::make_native_provider(o);
+  ASSERT_NE(p, nullptr);
+  EXPECT_TRUE(p->models("asr").empty());
+  sp::say_request r;
+  r.model = "kokoro-82m-q8-0";
+  r.voice = "bf_emma";
+  r.text = "Good \"morning\".";
+  auto s = p->speak(r);
+  const std::vector<sp::event> evs = run(*s);
+  std::size_t samples = 0;
+  for (const sp::event &e : evs) {
+    ASSERT_NE(e.kind, sp::event::type::error) << e.text;
+    if (e.kind == sp::event::type::audio) {
+      EXPECT_EQ(e.rate, 24000) << "the rate the WAV says";
+      samples += e.audio.size();
+    }
+  }
+  EXPECT_EQ(samples, 12000u);
+  const std::string body = tts.requests().back().body;
+  EXPECT_NE(body.find(R"("voice":"bf_emma")"), std::string::npos) << body;
+  EXPECT_NE(body.find(R"("language":"en-gb")"), std::string::npos) << body;
+  const std::string input = "\"input\":\"Good \\\"morning\\\".\""; // the quotes escaped
+  EXPECT_NE(body.find(input), std::string::npos) << body;
+
+  r.voice = "zz_nobody";
+  EXPECT_THROW(p->speak(r), std::invalid_argument);
+  r.voice.clear();
+  r.text = "fail";
+  auto f = p->speak(r);
+  const std::vector<sp::event> err = run(*f);
+  ASSERT_FALSE(err.empty());
+  EXPECT_EQ(err.back().kind, sp::event::type::error);
+  EXPECT_EQ(err.back().text, "kokoro-82m-q8-0: engine on fire");
+}
+
+// The real engines, where CVC_SPEECH_TEST_PREFIX names cvcpkg prefixes (';' between them on
+// Windows, ':' elsewhere) with whisper-cpp, audio-cpp and a model of each: a sentence the first
+// voice model speaks is transcribed whole by the first transcription model, then fed to it live,
+// 20 ms at a time, as a microphone gives it, with 2 s of quiet before and 1.5 s after; it is heard
+// as partial lines, then one final line with the sentence's words. The whole one comes first so the
+// engine is running: a large model's first load can outlast the sentence, and a partial is not sent
+// once its utterance has ended. Skipped without it: no engine is in a build tree.
+TEST(SpeechNative, RealEnginesHearSpeechLive) {
+  const char *roots = std::getenv("CVC_SPEECH_TEST_PREFIX");
+  if (!roots || !*roots)
+    GTEST_SKIP() << "CVC_SPEECH_TEST_PREFIX names no prefix with the engines";
+  sp::native_options o;
+#ifdef _WIN32
+  const char sep = ';';
+#else
+  const char sep = ':';
+#endif
+  for (std::string rest = roots; !rest.empty();) {
+    const std::size_t at = rest.find(sep);
+    o.roots.push_back(rest.substr(0, at));
+    rest = at == std::string::npos ? std::string() : rest.substr(at + 1);
+  }
+  const auto p = sp::make_native_provider(o);
+  ASSERT_NE(p, nullptr) << "no engine with a model in " << roots;
+  ASSERT_FALSE(p->models("tts").empty());
+  ASSERT_FALSE(p->models("asr").empty());
+
+  sp::say_request say;
+  say.model = p->models("tts").front().id;
+  say.text = "The quick brown fox jumps over the lazy dog.";
+  auto spoken = p->speak(say);
+  std::vector<float> speech;
+  int rate = 0;
+  for (const sp::event &e : run(*spoken, 120.0)) {
+    ASSERT_NE(e.kind, sp::event::type::error) << e.text;
+    if (e.kind == sp::event::type::audio) {
+      rate = e.rate;
+      speech.insert(speech.end(), e.audio.begin(), e.audio.end());
+    }
+  }
+  ASSERT_GT(rate, 0);
+  speech = sp::resample(speech, rate, sp::kEngineRate);
+
+  sp::transcribe_request whole;
+  whole.model = p->models("asr").front().id;
+  whole.audio.rate = sp::kEngineRate;
+  whole.audio.samples = speech;
+  auto file = p->transcribe(whole);
+  for (const sp::event &e : run(*file, 120.0))
+    ASSERT_NE(e.kind, sp::event::type::error) << e.text;
+
+  std::vector<float> audio(sp::kEngineRate * 2, 0.0f); // 2 s of quiet, the sentence, 1.5 s more
+  audio.insert(audio.end(), speech.begin(), speech.end());
+  audio.insert(audio.end(), sp::kEngineRate * 3 / 2, 0.0f);
+
+  sp::listen_request r;
+  r.model = whole.model;
+  auto s = p->listen(r);
+  std::vector<sp::event> evs;
+  for (std::size_t at = 0; at < audio.size(); at += 320) {
+    s->feed(audio.data() + at, std::min<std::size_t>(320, audio.size() - at));
+    s->pump(4, evs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  s->finish();
+  const std::vector<sp::event> rest = run(*s, 120.0);
+  evs.insert(evs.end(), rest.begin(), rest.end());
+  std::string heard;
+  std::size_t finals = 0, partials = 0;
+  for (const sp::event &e : evs) {
+    ASSERT_NE(e.kind, sp::event::type::error) << e.text;
+    if (e.kind == sp::event::type::partial)
+      ++partials;
+    if (e.kind == sp::event::type::final) {
+      ++finals;
+      heard += e.text;
+      ASSERT_FALSE(e.segments.empty());
+      EXPECT_NEAR(e.segments.front().start, 2.0, 0.6) << "where the sentence began";
+    }
+  }
+  std::string lower = heard;
+  for (char &c : lower)
+    c = char(std::tolower(static_cast<unsigned char>(c)));
+  for (const char *w : {"quick", "brown", "fox", "lazy", "dog"})
+    EXPECT_NE(lower.find(w), std::string::npos) << "'" << w << "' in: " << heard;
+  EXPECT_EQ(finals, 1u) << heard;
+  EXPECT_GE(partials, 1u) << "a partial line while it was heard";
+  std::printf("heard live (%s, %s; %zu partials): %s\n", say.model.c_str(), r.model.c_str(),
+              partials, heard.c_str());
+}
+
+TEST(SpeechNative, AnEngineThatCannotBeReachedSaysWhy) {
+  ModelPrefix prefix;
+  sp::native_options o;
+  o.roots = {prefix.root.string()};
+  {
+    cvc_test::LocalHttpServer gone(whisper_reply);
+    o.asr_url = gone.origin(); // closed when the request is made
+  }
+  const auto p = sp::make_native_provider(o);
+  ASSERT_NE(p, nullptr);
+  sp::transcribe_request r;
+  r.model = "base-en";
+  r.audio = two_sounds();
+  auto s = p->transcribe(r);
+  const std::vector<sp::event> evs = run(*s, 30.0);
+  ASSERT_FALSE(evs.empty());
+  EXPECT_EQ(evs.back().kind, sp::event::type::error);
+  EXPECT_NE(evs.back().text.find("whisper-server"), std::string::npos) << evs.back().text;
+  // A cancelled request ends at once, whatever the engine is doing.
+  auto c = p->transcribe(r);
+  c->cancel();
+  std::vector<sp::event> none;
+  EXPECT_TRUE(c->pump(1, none));
+  EXPECT_TRUE(none.empty());
 }
 
 } // namespace

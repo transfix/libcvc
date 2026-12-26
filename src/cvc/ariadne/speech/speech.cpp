@@ -637,6 +637,16 @@ std::shared_ptr<provider> speech_service::find_provider(const std::string &name)
   return nullptr;
 }
 
+void speech_service::set_decoder(audio_decoder_factory f) {
+  std::lock_guard<std::mutex> lk(_mu);
+  _decoder = std::move(f);
+}
+
+audio_decoder_factory speech_service::decoder() const {
+  std::lock_guard<std::mutex> lk(_mu);
+  return _decoder;
+}
+
 std::vector<model_info> speech_service::models(const std::string &task) const {
   std::vector<model_info> out;
   for (const auto &p : providers())

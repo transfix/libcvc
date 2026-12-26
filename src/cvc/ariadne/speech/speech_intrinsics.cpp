@@ -407,9 +407,9 @@ private:
 
 class transcribe_stepper {
 public:
-  transcribe_stepper(input in, choice c, transcribe_request req)
+  transcribe_stepper(input in, choice c, transcribe_request req, audio_decoder_factory decoder)
       : _reader(std::move(in), kRecordingMax, "speech.transcribe"), _choice(std::move(c)),
-        _req(std::move(req)) {}
+        _req(std::move(req)), _decoder(std::move(decoder)) {}
 
   bool step(std::size_t budget) {
     if (_phase == kReading) {
@@ -419,7 +419,8 @@ public:
       return false;
     }
     if (_phase == kDecoding) {
-      decode();
+      if (!decode(budget))
+        return false;
       _sess = _choice.chosen->transcribe(std::move(_req));
       _phase = kTranscribing;
       return false;
@@ -446,7 +447,10 @@ public:
     case kReading:
       return 0.2 * _reader.progress();
     case kDecoding:
-      return 0.2;
+      return 0.2 + (_dec && _dec->duration() > 0
+                        ? 0.1 * std::min(1.0, static_cast<double>(_req.audio.samples.size()) /
+                                                  kEngineRate / _dec->duration())
+                        : 0.0);
     default:
       return 0.2 + 0.8 * (_sess ? _sess->progress() : 0.0);
     }
@@ -473,33 +477,80 @@ public:
   }
 
 private:
-  void decode() {
+  // The recording as 16 kHz mono in _req.audio: a clip or a WAV file at once, another format a
+  // number of packets a step through the host's decoder. True once it is all there.
+  bool decode(std::size_t budget) {
+    if (_dec) {
+      std::vector<float> mono, out;
+      const std::size_t n = std::max<std::size_t>(1, budget / 16);
+      for (std::size_t i = 0; i < n; ++i) {
+        mono.clear();
+        const bool more = _dec->step(mono);
+        out.clear();
+        _rs->push(mono.data(), mono.size(), out);
+        _req.audio.samples.insert(_req.audio.samples.end(), out.begin(), out.end());
+        if (_req.audio.samples.size() > kDecodedMax)
+          throw std::runtime_error("speech.transcribe: " + recording_name() +
+                                   " is longer than this host transcribes at once (" +
+                                   std::to_string(kDecodedMax / kEngineRate / 3600) + " hours)");
+        if (!more) {
+          _duration = static_cast<double>(_req.audio.samples.size()) / kEngineRate;
+          if (_req.audio.samples.empty())
+            throw std::runtime_error("speech.transcribe: " + recording_name() +
+                                     " has no sound in it");
+          _dec.reset();
+          return true;
+        }
+      }
+      return false;
+    }
     input &in = _reader.in();
     pcm audio;
+    _req_language = _req.language;
     if (in.clip) {
       audio = std::move(*in.clip);
     } else {
-      const std::string bytes = _reader.take();
-      if (!looks_like_wav(bytes))
-        throw std::runtime_error(
-            "speech.transcribe: " + (in.name.empty() ? std::string("the recording") : in.name) +
-            (in.type.empty() ? std::string() : " (" + in.type + ")") +
-            " is not a WAV file; this host reads WAV recordings (other formats come with the "
-            "host's decoder, ARIADNE_SPEECH SP1)");
+      std::string bytes = _reader.take();
+      if (!looks_like_wav(bytes)) {
+        if (!_decoder)
+          throw std::runtime_error("speech.transcribe: " + recording_name() +
+                                   " is not a WAV file; this host reads WAV recordings only (it "
+                                   "has no decoder for other formats)");
+        std::string why;
+        _dec = _decoder(std::move(bytes), why);
+        if (!_dec)
+          throw std::runtime_error("speech.transcribe: " + recording_name() +
+                                   " could not be read as sound: " + why);
+        _rs = std::make_unique<resampler>(_dec->rate(), kEngineRate);
+        _req.audio.rate = kEngineRate;
+        _req.audio.samples.clear();
+        return false;
+      }
       std::string why;
       if (!read_wav(bytes, audio, &why))
         throw std::runtime_error("speech.transcribe: " + why);
     }
     _duration = audio.seconds();
-    _req_language = _req.language;
     _req.audio.rate = kEngineRate;
     _req.audio.samples = resample(audio.samples, audio.rate, kEngineRate);
+    return true;
   }
 
+  std::string recording_name() {
+    const input &in = _reader.in();
+    return (in.name.empty() ? std::string("the recording") : in.name) +
+           (in.type.empty() ? std::string() : " (" + in.type + ")");
+  }
+
+  // The most decoded sound kept (16 kHz mono floats): 4 hours, 900 MiB.
+  static constexpr std::size_t kDecodedMax = static_cast<std::size_t>(4) * 3600 * kEngineRate;
   enum phase_t { kReading, kDecoding, kTranscribing };
   reader _reader;
   choice _choice;
   transcribe_request _req;
+  audio_decoder_factory _decoder;
+  std::unique_ptr<audio_decoder> _dec;
+  std::unique_ptr<resampler> _rs;
   std::string _req_language;
   phase_t _phase = kReading;
   std::unique_ptr<session> _sess;
@@ -521,8 +572,8 @@ job_start transcribe_make(const job_call &c) {
   req.language = string_param(form, ps, "language");
   req.options = options_param(form, ps);
   const std::string subject = in.name.empty() ? std::string("audio") : in.name;
-  std::shared_ptr<result_job<se::value_t>> job(make_result_job(
-      std::make_unique<transcribe_stepper>(std::move(in), std::move(ch), std::move(req))));
+  std::shared_ptr<result_job<se::value_t>> job(make_result_job(std::make_unique<transcribe_stepper>(
+      std::move(in), std::move(ch), std::move(req), speech_service::for_app(c.app()).decoder())));
   job_start js;
   js.job = job;
   js.result = [job] { return job->take_result(); };
@@ -1309,6 +1360,12 @@ void register_speech_intrinsics(cvc::app &app) {
   if (const char *fake = std::getenv("CVC_SPEECH_FAKE"); fake && std::string(fake) == "1")
     if (!svc.find_provider("fake"))
       svc.add_provider(make_fake_provider());
+  // The engines installed beside the host or on CVC_SPEECH_PREFIX (SP1); CVC_SPEECH_NATIVE=0 leaves
+  // them out (tests that want the fake provider alone).
+  if (const char *native = std::getenv("CVC_SPEECH_NATIVE"); !native || std::string(native) != "0")
+    if (!svc.find_provider("native"))
+      if (std::shared_ptr<provider> p = make_native_provider())
+        svc.add_provider(std::move(p));
   register_uri_handler(app, "speech", [&app](const Uri &u, const std::string &) {
     UriResult r;
     const std::optional<pcm> clip = speech_service::for_app(app).clip(u.raw);
