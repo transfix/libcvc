@@ -12,6 +12,7 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/frame_rate.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h>
@@ -3111,4 +3112,326 @@ TEST(MainWindowRelay, TheHostChecksTheRelaysOriginAndCredential) {
     else
       EXPECT_EQ(why, "") << c.policy;
   }
+}
+
+// ---- the main view's frame rate (ARIADNE_SHELL.md 4.14, the main window's fps leaf) ------------
+// Joe (2026-12-26): the shell's display settings have an FPS checkbox, and while it is on the live
+// frame rate of the main rendering shows in the top-right corner, in a monospace font. It is
+// measured on the host's frame clock (Runtime::set_frame_clock pins it here), drawn by the backend
+// over the main window and under every window, takes no input, and is kept across runs with the
+// rest of shell.settings.
+
+namespace {
+
+// The meter driven at `hz` for `seconds` after `t`; the time it ends at. `readings` counts the
+// frames that read the rate again.
+double run_meter(FrameRateMeter &m, double t, double hz, double seconds, int *readings = nullptr) {
+  const int n = static_cast<int>(std::lround(seconds * hz));
+  for (int i = 1; i <= n; ++i)
+    if (m.tick(t + i / hz) && readings)
+      ++*readings;
+  return t + n / hz;
+}
+
+// A RecordingBackend that keeps each frame's frame-rate text, and ticks the checkbox labelled
+// `tick` once.
+struct RateBackend : RecordingBackend {
+  std::vector<std::string> rates; // this frame's draw_frame_rate calls
+  std::string tick;
+  void begin_frame() override {
+    RecordingBackend::begin_frame();
+    rates.clear();
+  }
+  void draw_frame_rate(const std::string &text) override { rates.push_back(text); }
+  BoolEdit checkbox(const char *label, bool value) override {
+    BoolEdit e = RecordingBackend::checkbox(label, value);
+    if (!tick.empty() && tick == label) {
+      tick.clear();
+      e.changed = e.committed = true;
+      e.value = !value;
+    }
+    return e;
+  }
+};
+
+// `n` frames drawn back to back at `hz` on the pinned frame clock, after `t`; the time after them.
+double frames_at(Runtime &rt, double t, double hz, int n) {
+  for (int i = 0; i < n; ++i) {
+    t += 1.0 / hz;
+    rt.set_frame_clock(t);
+    rt.render();
+  }
+  return t;
+}
+
+// The screen's rows, and a row's column at a byte of it (each glyph one cell, as these are).
+std::vector<std::string> screen_rows(const std::string &screen) {
+  std::vector<std::string> rows;
+  std::size_t at = 0;
+  while (at <= screen.size()) {
+    const std::size_t nl = screen.find('\n', at);
+    rows.push_back(screen.substr(at, nl == std::string::npos ? std::string::npos : nl - at));
+    if (nl == std::string::npos)
+      break;
+    at = nl + 1;
+  }
+  return rows;
+}
+int column_at(const std::string &row, std::size_t byte) {
+  int col = 0;
+  for (std::size_t i = 0; i < byte && i < row.size(); ++i)
+    col += (static_cast<unsigned char>(row[i]) & 0xC0) != 0x80 ? 1 : 0;
+  return col;
+}
+
+} // namespace
+
+TEST(MainWindowFrameRate, TheMeterReadsTheFrameClockAFewTimesASecond) {
+  FrameRateMeter m;
+  EXPECT_FALSE(m.measured());
+  EXPECT_EQ(frame_rate_text(m), "   -- fps");
+  EXPECT_EQ(frame_rate_value(m), "");
+  EXPECT_FALSE(m.tick(10.0)) << "the first frame starts the count";
+  int readings = 0;
+  double t = run_meter(m, 10.0, 60.0, 2.0, &readings);
+  ASSERT_TRUE(m.measured());
+  EXPECT_NEAR(m.fps(), 60.0, 1e-6);
+  EXPECT_EQ(frame_rate_text(m), " 60.0 fps");
+  EXPECT_EQ(frame_rate_value(m), "60.0");
+  EXPECT_GE(readings, 7) << "four readings a second";
+  EXPECT_LE(readings, 8) << "not one a frame";
+
+  // Down to 30 a second: it follows, smoothed (not there at the first reading), and settles.
+  t = run_meter(m, t, 30.0, 0.25);
+  EXPECT_LT(m.fps(), 60.0);
+  EXPECT_GT(m.fps(), 40.0) << "smoothed: not there at once";
+  t = run_meter(m, t, 30.0, 1.0);
+  EXPECT_NEAR(m.fps(), 30.0, 3.0) << "most of the way in a second";
+  t = run_meter(m, t, 30.0, 5.0);
+  EXPECT_EQ(frame_rate_text(m), " 30.0 fps");
+
+  // An uneven clock, frames 1/50 and 1/70 s apart in turn (58.3 a second): steady readings.
+  double lo = 1e9, hi = 0.0;
+  for (int i = 0; i < 600; ++i) {
+    t += i % 2 ? 1.0 / 70.0 : 1.0 / 50.0;
+    if (m.tick(t) && i > 300) {
+      lo = std::min(lo, m.fps());
+      hi = std::max(hi, m.fps());
+    }
+  }
+  EXPECT_NEAR(lo, 58.33, 1.5);
+  EXPECT_NEAR(hi, 58.33, 1.5);
+
+  // A frame two seconds late (a stall), right after a reading: read as it is, not smoothed away.
+  while (!m.tick(t += 1.0 / 60.0)) {
+  }
+  ASSERT_TRUE(m.tick(t + 2.0));
+  t += 2.0;
+  EXPECT_NEAR(m.fps(), 0.5, 1e-9);
+  EXPECT_EQ(frame_rate_text(m), "  0.5 fps");
+
+  // A pinned clock that does not move counts nothing; one set back starts afresh.
+  EXPECT_FALSE(m.tick(t));
+  EXPECT_FALSE(m.tick(t - 5.0));
+  EXPECT_FALSE(m.measured());
+  t = run_meter(m, t - 5.0, 120.0, 0.5);
+  EXPECT_EQ(frame_rate_value(m), "120.0");
+  EXPECT_EQ(frame_rate_text(m), "120.0 fps");
+}
+
+// The leaf turns it on and off; it reads the frame clock the host pins, measured while it was off
+// too; and the mirror is the Runtime's: a document's write to it is put back at the next frame.
+TEST(MainWindowFrameRate, TheFpsLeafDrawsTheRateAndMirrorsIt) {
+  const TempPath dir("ariadne_main_window_fps");
+  const fs::path doc = write_doc(dir, "desk.ari",
+                                 "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
+                                 "  bind: desk.mw\n  show: color\nroot:\n  - text: hello\n");
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  RateBackend be;
+  art.set_backend(be);
+  ASSERT_TRUE(art.load(doc.string()).empty());
+  Runtime &rt = art.runtime();
+  const std::string mirror = "ui.desk.ariadne.main_window.fps";
+  double t = frames_at(rt, 100.0, 60.0, 30);
+  EXPECT_TRUE(be.rates.empty()) << "off by default";
+  EXPECT_EQ(cvc::state::instance(app).findDescendant(mirror), nullptr) << "nothing mirrored";
+
+  put(app, "ui.desk.desk.mw.fps", "1");
+  t = frames_at(rt, t, 60.0, 1);
+  ASSERT_EQ(be.rates.size(), 1u) << "once a frame";
+  EXPECT_EQ(be.rates[0], " 60.0 fps") << "measured while it was off, so read at once";
+  EXPECT_EQ(peek(app, mirror), "60.0");
+  put(app, mirror, "999");
+  t = frames_at(rt, t, 60.0, 1);
+  EXPECT_EQ(peek(app, mirror), "60.0") << "a document's write is put back";
+
+  // At 20 frames a second it follows down to 20, never past it.
+  for (int i = 0; i < 120; ++i) {
+    t = frames_at(rt, t, 20.0, 1);
+    ASSERT_EQ(be.rates.size(), 1u);
+    const double shown = std::stod(be.rates[0]);
+    EXPECT_GE(shown, 19.95);
+    EXPECT_LE(shown, 60.05);
+  }
+  EXPECT_EQ(be.rates[0], " 20.0 fps");
+  EXPECT_EQ(peek(app, mirror), "20.0");
+
+  put(app, "ui.desk.desk.mw.fps", "0");
+  t = frames_at(rt, t, 20.0, 1);
+  EXPECT_TRUE(be.rates.empty()) << "off";
+  EXPECT_EQ(peek(app, mirror), "") << "the mirror emptied";
+  put(app, "ui.desk.desk.mw.fps", "true"); // as a program writes a bool
+  t = frames_at(rt, t, 20.0, 1);
+  EXPECT_EQ(be.rates.size(), 1u);
+  fs::remove_all(dir);
+}
+
+// FTXUI: at the right end of the row below the menu bar; a window over that corner hides it; a
+// right-click on it opens the document's own menu over the main view, so the click was the main
+// view's. tvision: at the right end of its desktop's top row.
+TEST(MainWindowFrameRate, ATerminalDrawsItTopRightUnderTheWindowsAndItTakesNoClicks) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const TempPath dir("ariadne_main_window_fps_term");
+  const std::string head = "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
+                           "  bind: desk.mw\n  show: color\n  color: \"0.2,0.6,0.3\"\n";
+  const fs::path doc = write_doc(dir, "desk.ari", head + R"(menubar:
+  - menu: File
+    items:
+      - { menu_item: Quit, on: (state-set "quit" "1") }
+context_menu:
+  id: scene
+  items:
+    - { menu_item: Spawn here, on: (state-set "spawned" "1") }
+windows:
+  - window: Note
+    id: note
+    closable: true
+    pos: [320, 0]
+    size: [160, 64]
+    children:
+      - text: note text
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.desk");
+  FtxuiBackend be;
+  art.set_backend(be);
+  ASSERT_TRUE(art.load(doc.string()).empty());
+  Runtime &rt = art.runtime();
+  put(app, "ui.desk.desk.mw.fps", "1");
+  double t = 0.0;
+  std::string screen;
+  const auto draw = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      t += 1.0 / 20.0;
+      rt.set_frame_clock(t);
+      screen = be.render_to_string(rt, 60, 16);
+      art.drain();
+    }
+    return screen_rows(screen);
+  };
+  std::vector<std::string> rows = draw(12);
+  ASSERT_GE(rows.size(), 2u) << screen;
+  EXPECT_EQ(rows[0].find("fps"), std::string::npos) << "not on the menu bar\n" << screen;
+  EXPECT_EQ(rows[1].find("fps"), std::string::npos) << "under the window there\n" << screen;
+  EXPECT_NE(rows[1].find("Note"), std::string::npos) << screen;
+
+  put(app, "ui.desk.tree.note.open", "0");
+  rows = draw(2);
+  ASSERT_GE(rows.size(), 2u) << screen;
+  const std::size_t at = rows[1].find(" 20.0 fps");
+  ASSERT_NE(at, std::string::npos) << screen;
+  EXPECT_EQ(column_at(rows[1], at + 9), 60) << "its last cell the screen's last\n" << screen;
+  EXPECT_EQ(rows[0].find("fps"), std::string::npos) << screen;
+
+  // A right-click on its digits opens the main view's own menu: it took nothing.
+  const int x = column_at(rows[1], at) + 2;
+  be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, x, 1, 3));
+  be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, x, 1, 3));
+  rows = draw(1);
+  int mx = -1, my = -1;
+  for (std::size_t r = 0; r < rows.size() && my < 0; ++r)
+    if (const std::size_t b = rows[r].find("Spawn here"); b != std::string::npos) {
+      mx = column_at(rows[r], b) + 1;
+      my = static_cast<int>(r);
+    }
+  ASSERT_GE(my, 0) << "the document's menu opened\n" << screen;
+  be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, mx, my));
+  be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, mx, my));
+  ASSERT_TRUE(term_until(be, rt, 60, 16, [&] { return peek(app, "ui.desk.spawned") == "1"; }))
+      << screen;
+
+  if (TvisionBackend::available()) {
+    cvc::app app2;
+    AppRuntime art2(app2, "ui.desk");
+    TvisionBackend tv;
+    art2.set_backend(tv);
+    const fs::path bare = write_doc(dir, "bare.ari", head + "root:\n  - text: hi\n");
+    ASSERT_TRUE(art2.load(bare.string()).empty());
+    put(app2, "ui.desk.desk.mw.fps", "1");
+    for (int i = 1; i <= 12; ++i) {
+      art2.runtime().set_frame_clock(i / 20.0);
+      tv.render_to_string(art2.runtime(), 40, 10);
+    }
+    const TermRows desk = tv.render_window("", 40, 10);
+    ASSERT_FALSE(desk.empty());
+    std::string top;
+    for (const TermCell &c : desk[0])
+      top += c.ch.empty() ? std::string() : c.ch;
+    EXPECT_EQ(top.substr(top.size() - 9), " 20.0 fps") << "the desktop's top row: '" << top << "'";
+  }
+  fs::remove_all(dir);
+}
+
+// The real shell.ari: its Settings window has the FPS checkbox with the main window's options;
+// ticking it shows the rate, and the choice is kept across runs (shell.settings is saved:).
+TEST(MainWindowFrameRate, TheShellsFpsCheckboxShowsItAndIsKeptAcrossRuns) {
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const TempPath dir("ariadne_main_window_fps_shell");
+  const fs::path catalog = write_doc(dir, "apps.json", R"({"demos": []})");
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  const auto run = [&](bool tick, std::vector<std::string> &rates, std::string &box) {
+    cvc::app app;
+    AppRuntime art(app, "ui.shell");
+    art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+    RateBackend be;
+    art.set_backend(be);
+    art.set_settings_store(store);
+    art.set_document_args({"--catalog", catalog.string()}, "ari run shell.ari", true);
+    for (const std::string &w : art.load(shell.string()))
+      ADD_FAILURE() << "load warning: " << w;
+    Runtime &rt = art.runtime();
+    put(app, "ui.shell.tree.settings.open", "1");
+    double t = frames_at(rt, 1.0, 30.0, 3);
+    for (const std::string &c : be.checkboxes)
+      if (c.rfind("FPS=", 0) == 0)
+        box = c;
+    if (tick) {
+      EXPECT_TRUE(be.rates.empty()) << "off until it is ticked";
+      be.tick = "FPS";
+      t = frames_at(rt, t, 30.0, 1);
+      art.drain();
+    }
+    t = frames_at(rt, t, 30.0, 12);
+    rates = be.rates;
+    if (tick)
+      EXPECT_EQ(art.save_settings(), "");
+  };
+  std::vector<std::string> rates;
+  std::string box;
+  run(true, rates, box);
+  EXPECT_EQ(box, "FPS=0") << "in the Settings window, off";
+  ASSERT_EQ(rates.size(), 1u) << "ticked, it shows";
+  EXPECT_EQ(rates[0], " 30.0 fps");
+  rates.clear();
+  box.clear();
+  run(false, rates, box);
+  EXPECT_EQ(box, "FPS=1") << "kept for the next run";
+  ASSERT_EQ(rates.size(), 1u) << "and shown from its start";
+  EXPECT_EQ(rates[0], " 30.0 fps");
+  fs::remove_all(dir);
 }

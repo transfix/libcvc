@@ -1173,7 +1173,9 @@ What the main window shows behind every window: `show:` is `scene` (the default)
 `color` or `gradient`. Images and videos take a `fit:` (`cover`, `contain`, `fill`, `tile`,
 `center`); a gradient takes `colors:` and an `angle:`. With `bind:`, each field is a leaf of that
 state subtree and the literal fields are its defaults; `override:` (`never`, `ask`, `always`)
-answers an application's request to take the main window over. A host draws what its capabilities
+answers an application's request to take the main window over. The bound leaf `fps` (`1`/`0`,
+the user's; no literal field) shows the main view's frame rate at the main window's top right, and
+`ariadne.main_window.fps` holds it, read-only, while it shows. A host draws what its capabilities
 allow and shows the colour in place of the rest. Only the outermost document's counts: a
 fragment's warns and is ignored. **Guide:** §5.31.
 

@@ -306,6 +306,11 @@ public:
   // picture placed for its fit, in half-blocks, or in real pixels on a kitty, Sixel or iTerm
   // terminal. A scene, or a terminal without colour, draws none (the host's background shows).
   void draw_main_window(const MainWindowDraw &mw) override;
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate, in the top-right cells below the menu bar (a
+  // hosted backend: the desktop's top row), over the main window and under every window and menu,
+  // on cells cleared to the terminal's own colours. It takes no input. A terminal's frame is a
+  // repaint, at most RunOptions::fps a second.
+  void draw_frame_rate(const std::string &text) override;
   // The screen size in cells, as of the last frame drawn (or set_screen_size).
   int screen_width() const;
   int screen_height() const;

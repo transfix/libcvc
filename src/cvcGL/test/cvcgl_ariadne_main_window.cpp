@@ -13,12 +13,16 @@
 //   - a picture by URI, as the Settings page leaves one: a file URI as a browser writes it, and a
 //     link on the host's network; and a video from a file's path, its player reading the file;
 //   - back to `scene`, the main view draws again;
-//   - a window still draws over the main window.
+//   - a window still draws over the main window;
+//   - the frame rate (the `fps` leaf, ARIADNE_SHELL.md 4.14): over the main view at its top right
+//     below the menu bar, in the monospace face, reading the frame clock (fixed: 30 a second), and
+//     the pointer over it is the main view's.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
 #include "../../cvc/tests/temp_path.h"
 #include "local_http_server.h"
 #include "streaming_test_util.h"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -40,6 +44,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <imgui.h>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -481,6 +486,72 @@ int main() {
         std::to_string(red_pixels(f)));
   check(h.view->renderer()->GetDraw() != 0 && h.cam->pointerEnabled(),
         "scene again: its renderer draws and the camera takes the pointer");
+
+  // The frame rate over the main view (the `fps` leaf). The frame clock goes by frame()'s dt here,
+  // so it reads 30 a second. Its text is the only bright thing in the top strip of the black scene,
+  // at its right end below the menu bar, and the pointer over it is not the UI's.
+  ImGui::SetCurrentContext(h.ui->imguiContext());
+  ImGuiIO &io = ImGui::GetIO();
+  ImFont *mono = cvc::gl::ImGuiOverlay::uiMonoFont(io);
+  check(mono != nullptr, "fps: the UI has a monospace face");
+  if (mono) {
+    const auto adv = [&](const char *c) { return mono->CalcTextSizeA(16.0f, 1e9f, 0.0f, c).x; };
+    check(adv("1") == adv("8") && adv("8") == adv(".") && adv(".") == adv("f"),
+          "fps: its face is monospace",
+          std::to_string(adv("1")) + " " + std::to_string(adv("8")) + " " +
+              std::to_string(adv(".")));
+  }
+  const auto bright = [&](const cvcgl_test::Frame &fr, int x0, int y0, int x1, int y1, int *left,
+                          int *right, int *top) {
+    int n = 0;
+    for (int y = y0; y < y1; ++y)
+      for (int x = x0; x < x1; ++x) {
+        const unsigned char *p = px(fr, x, y);
+        if (p[0] > 150 && p[1] > 150 && p[2] > 150) {
+          ++n;
+          if (left)
+            *left = std::min(*left, x);
+          if (right)
+            *right = std::max(*right, x);
+          if (top)
+            *top = std::min(*top, y);
+        }
+      }
+    return n;
+  };
+  // The menu bar's height (0 without one), and what it shows at its right end: unchanged by this.
+  const int bar = static_cast<int>(ImGui::GetMainViewport()->WorkPos.y);
+  f = frames(2);
+  const int on_bar = bright(f, cx, 0, kWidth, bar, nullptr, nullptr, nullptr);
+  check(bright(f, cx, bar, kWidth, bar + 60, nullptr, nullptr, nullptr) == 0,
+        "fps: off, nothing at the top right");
+  rt.set_fixed_clock(true);
+  set("fps", "1");
+  f = frames(20);
+  check(tree("desk.ariadne.main_window.fps").value() == "30.0",
+        "fps: the mirror reads the frame clock", tree("desk.ariadne.main_window.fps").value());
+  int left = kWidth, right = 0, top = kHeight;
+  const int lit = bright(f, cx, bar, kWidth, bar + 60, &left, &right, &top);
+  check(lit > 40, "fps: its text at the top right", std::to_string(lit));
+  check(right >= kWidth - 40 && left >= kWidth - 260, "fps: at the right end",
+        std::to_string(left) + ".." + std::to_string(right));
+  check(bright(f, cx, 0, kWidth, bar, nullptr, nullptr, nullptr) == on_bar,
+        "fps: not on the menu bar");
+  check(bright(f, 260, bar, cx, bar + 60, nullptr, nullptr, nullptr) == 0,
+        "fps: nothing else along the top");
+  check(red_pixels(f) > 5000, "fps: the main view still draws under it");
+  io.AddMousePosEvent(static_cast<float>(right - 4), static_cast<float>(top + 4));
+  f = frames(2);
+  check(!io.WantCaptureMouse, "fps: the pointer over it is the main view's");
+  io.AddMousePosEvent(60.0f, 90.0f);
+  f = frames(2);
+  check(io.WantCaptureMouse, "fps: (a window takes the pointer, for contrast)");
+  io.AddMousePosEvent(-1.0f, -1.0f);
+  set("fps", "0");
+  f = frames(2);
+  check(bright(f, cx, bar, kWidth, bar + 60, nullptr, nullptr, nullptr) == 0,
+        "fps: off again, gone");
+  check(tree("desk.ariadne.main_window.fps").value().empty(), "fps: the mirror emptied");
   std::error_code ec;
   fs::remove_all(dir, ec);
   return cvcgl_test::finish("cvcgl_ariadne_main_window");
