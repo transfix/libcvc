@@ -50,11 +50,13 @@ depends:
       version: "==4.0.23"
     - name: sdl3
     - name: ffmpeg-lgpl
+      version: "==7.1.2+cvc.4"
   runtime:
     - name: libcvc
       version: "==4.0.23"
     - name: sdl3
     - name: ffmpeg-lgpl
+      version: "==7.1.2+cvc.4"
   host_tools:
     - cmake
     - ninja

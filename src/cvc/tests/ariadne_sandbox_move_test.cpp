@@ -972,14 +972,10 @@ TEST_F(Move, AMoveStartsTheSandboxAnOpenStarts) {
     const std::vector<std::string> caps = s.process()->hello().capabilities;
     EXPECT_NE(std::find(caps.begin(), caps.end(), ca::kSandboxPlayersCapability), caps.end())
         << ::testing::PrintToString(caps);
-    // 4.7 (SH17e-1): ari-sandbox-media goes without the win32k lockdown on Windows (its FFmpeg
-    // imports user32, until cvcpkg's ffmpeg-lgpl cvc.4), so it is not confined there and its
-    // application keeps "not isolated"; elsewhere it is confined as ari-sandbox is.
-#if defined(_WIN32)
-    const bool confined = false;
-#else
+    // 4.7 (SH17e-1): ari-sandbox-media is confined as ari-sandbox is, the win32k lockdown on
+    // Windows included (cvcpkg's ffmpeg-lgpl 7.1.2+cvc.4 imports neither user32, gdi32 nor ole32),
+    // so its application is "not isolated" only where the platform does not confine.
     const bool confined = ca::sandbox_processes_confined();
-#endif
     EXPECT_EQ(s.process()->confined(), confined);
     const std::string badge = confined ? "" : "not isolated";
     EXPECT_TRUE(s.pump_until([&] { return val(s.app, "ui.shell.apps.boxed.badge") == badge; }))
@@ -1013,8 +1009,7 @@ TEST_F(Move, ABinaryFromAnotherBuildFallsBackForAnOpenAndAMove) {
     ASSERT_TRUE(s.process());
     ASSERT_TRUE(s.process()->wait(ca::SandboxState::running, 30.0)) << s.process()->reason();
     EXPECT_EQ(s.process()->hello().build_id, ca::sandbox_build_id());
-    // 4.7 (SH17e): confined by its fallback's own plan, the win32k lockdown included where it
-    // applies (ari-sandbox-media goes without it; ari-sandbox does not).
+    // 4.7 (SH17e): confined by its fallback's own plan, the win32k lockdown included on Windows.
     EXPECT_EQ(s.process()->confined(), ca::sandbox_processes_confined());
     const std::string said = posted(s.app, "is from another build");
     EXPECT_TRUE(contains(said, other)) << said;

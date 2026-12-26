@@ -2,9 +2,9 @@
 // (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d-7b): what its FFmpeg decodes there equals what the
 // same decoder gives here, picture for picture and sample for sample, and a player made with its
 // route (PlayerSource::feed) opens, plays, seeks and ends on it. On Windows the process runs with
-// SH17e's token, job and mitigations, but not the win32k lockdown (its FFmpeg imports user32 and
-// gdi32), so it is not confined(): cvcpkg's ffmpeg-lgpl fix flips that in a follow-up. It loads
-// FFmpeg in its warm-up, before the rest applies: after that it can load no library
+// SH17e's token, job and mitigations, win32k lockdown included (cvcpkg's ffmpeg-lgpl 7.1.2+cvc.4
+// imports neither user32, gdi32 nor ole32), so it is confined(). It loads FFmpeg in its warm-up,
+// before its token and the job's limits hold: after that it can load no library
 // (src/cvcMedia/CMakeLists.txt).
 #include <algorithm>
 #include <chrono>
@@ -114,7 +114,7 @@ int main() {
   chk(std::find(caps.begin(), caps.end(), ca::kSandboxPlayersCapability) != caps.end(),
       "its Hello names players");
 #if defined(_WIN32)
-  chk(!p->confined(), "without the win32k lockdown it is not confined (until ffmpeg-lgpl's fix)");
+  chk(p->confined(), "it is confined, win32k lockdown included");
   const std::vector<std::string> mods = p->modules();
   std::string ff;
   for (const std::string &m : mods)

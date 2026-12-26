@@ -144,6 +144,7 @@ depends:
     # which keeps the LGPL's terms. No wasm build exists or is wanted: the pages play through the
     # browser's own <video> / <audio>.
     - name: ffmpeg-lgpl
+      version: "==7.1.2+cvc.4"
       platforms: [linux, macos, windows, freebsd, openbsd, netbsd]
   runtime:
     # cvcGL's public interface links cvc::cvc and the VTK modules.
@@ -158,6 +159,7 @@ depends:
     - name: sdl3
     # cvcMedia's FFmpeg libraries (private, shared): loaded at run time.
     - name: ffmpeg-lgpl
+      version: "==7.1.2+cvc.4"
       platforms: [linux, macos, windows, freebsd, openbsd, netbsd]
   host_tools:
     - cmake

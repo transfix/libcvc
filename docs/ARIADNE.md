@@ -9184,27 +9184,26 @@ processes.max    the most such processes at once (16); past it, a document is re
   titles and in its application menu, as the badge above is shown. On Windows the shell confines
   each process it starts ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md) 4.7, SH17e): a
   token that opens no file, socket or other process, a job that holds one process and no
-  clipboard, and no code made at run time; an application whose process plays media
-  (`ari-sandbox-media`) keeps the badge there until that process can also run without win32k's
-  system calls. On Linux (x86-64 and aarch64) a seccomp filter lets it read and write what it was
-  given, allocate memory it cannot run, make threads and signal itself, and nothing more; it
-  starts in namespaces of its own with an empty root where the kernel makes them, and otherwise
-  Landlock refuses it every file. The shell checks that before the application's first byte
-  reaches the process, so entries there have no badge; a process that fails the check stops the
-  application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use the
-  application's memory cap beyond what it used as it started; past that it stops, *killed: out of
-  memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
+  clipboard, no code made at run time and no win32k system calls, for a process that plays media
+  (`ari-sandbox-media`) as for any other. On Linux (x86-64 and aarch64) a seccomp filter lets it
+  read and write what it was given, allocate memory it cannot run, make threads and signal itself,
+  and nothing more; it starts in namespaces of its own with an empty root where the kernel makes
+  them, and otherwise Landlock refuses it every file. The shell checks that before the application's
+  first byte reaches the process, so entries there have no badge; a process that fails the check
+  stops the application, *ari-sandbox could not be confined (&lt;what&gt;)*. There a process may use
+  the application's memory cap beyond what it used as it started; past that it stops, *killed: out
+  of memory (past its N MiB)* on Windows, *out of memory (past its N MiB): an allocation failed* on
   Linux. Where the user's systemd delegates the shell a cgroup scope (a desktop session's does),
   each Linux process runs in a cgroup of its own, without swap, its threads and CPU capped: there
-  the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past
-  its N MiB)*. On macOS a sandbox profile refuses the process every file, the network, other
-  processes and the system's services, and the shell checks it the same way. macOS sets no
-  memory limit of its own, so the shell reads the process's memory four times a second and stops
-  it past its cap, *killed: out of memory (past its N MiB)*. A macOS process the shell left
-  running when it ended (it ignored its closed pipe) is stopped when the shell next starts one.
-  Elsewhere no platform confines the process yet, so every entry with a process of its own
-  says so: from its first process, from each one it gets when opened again,
-  and, for one moved out, from its move. `own` stays off by default until then.
+  the kernel kills it past its cap, whatever allocated the memory, *killed: out of memory (past its
+  N MiB)*. On macOS a sandbox profile refuses the process every file, the network, other processes
+  and the system's services, and the shell checks it the same way. macOS sets no memory limit of its
+  own, so the shell reads the process's memory four times a second and stops it past its cap,
+  *killed: out of memory (past its N MiB)*. A macOS process the shell left running when it ended (it
+  ignored its closed pipe) is stopped when the shell next starts one. Elsewhere no platform confines
+  the process yet, so every entry with a process of its own says so: from its first process, from
+  each one it gets when opened again, and, for one moved out, from its move. `own` stays off by
+  default until then.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one

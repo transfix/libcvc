@@ -828,7 +828,7 @@ WinPlan::~WinPlan() {
     }
 }
 
-bool plan(const std::wstring &binary_stem, WinPlan &out, std::string &why) {
+bool plan(WinPlan &out, std::string &why) {
   Handle self;
   if (!OpenProcessToken(GetCurrentProcess(),
                         TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
@@ -891,14 +891,12 @@ bool plan(const std::wstring &binary_stem, WinPlan &out, std::string &why) {
     why = "its warm-up's token: " + last_error();
     return false;
   }
-  out.win32k = binary_stem != L"ari-sandbox-media";
-  out.mitigations[0] = PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON |
+  out.mitigations[0] = PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON |
+                       PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_ON |
                        PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON |
                        PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_ALWAYS_ON |
                        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON |
                        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_LOW_LABEL_ALWAYS_ON;
-  if (out.win32k)
-    out.mitigations[0] |= PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON;
   out.child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
   return true;
 }
@@ -963,7 +961,7 @@ bool set_job_memory(HANDLE job, std::uint64_t bytes, std::string &why) {
   return true;
 }
 
-bool seal_and_check(HANDLE process, DWORD pid, HANDLE job, bool win32k, std::string &why) {
+bool seal_and_check(HANDLE process, DWORD pid, HANDLE job, std::string &why) {
   // Its integrity, lowered now that its warm-up is over (plan: low was for its loader).
   Handle token;
   if (!OpenProcessToken(process, TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, &token.h)) {
@@ -1058,8 +1056,8 @@ bool seal_and_check(HANDLE process, DWORD pid, HANDLE job, bool win32k, std::str
     why = "it may make dynamic code";
     return false;
   }
-  if (win32k && (!policy_of(process, ProcessSystemCallDisablePolicy, calls) ||
-                 !calls.DisallowWin32kSystemCalls)) {
+  if (!policy_of(process, ProcessSystemCallDisablePolicy, calls) ||
+      !calls.DisallowWin32kSystemCalls) {
     why = "it may make win32k system calls";
     return false;
   }

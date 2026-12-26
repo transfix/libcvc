@@ -1071,7 +1071,7 @@ jobs:
           # the libavformat behind libcvcMedia.so; with LD_LIBRARY_PATH unset, as for xvfb and mesa
           # below (cvcpkg's own Python would load $PY's libz and then overwrite it: SIGBUS). Named
           # outright (src/cvcMedia/CMakeLists.txt), so no host FFmpeg can stand in for it.
-          env -u LD_LIBRARY_PATH cvcpkg install ffmpeg-lgpl --prefix "$PY" --config release --link shared
+          env -u LD_LIBRARY_PATH cvcpkg install ffmpeg-lgpl==7.1.2+cvc.4 --prefix "$PY" --config release --link shared
           FFMPEG_ARGS=("-DCVC_FFMPEG_INCLUDE_DIR=$PY/include")
           for lib in avformat avcodec swscale swresample avutil; do
             FFMPEG_ARGS+=("-DCVC_FFMPEG_${lib}_LIBRARY=$PY/lib/lib$lib.so")
@@ -1336,7 +1336,7 @@ jobs:
           DEPS="${{ steps.libcvc-deps.outputs.path }}"
           if [ -z "$DEPS" ]; then DEPS="${LIBCVC_DEPS_PREFIX:-$HOME/libcvc-deps}"; fi
           MEDIA="$GITHUB_WORKSPACE/prefix-ari-media"
-          env -u LD_LIBRARY_PATH cvcpkg install sdl3 ffmpeg-lgpl --prefix "$MEDIA" --config release --link shared
+          env -u LD_LIBRARY_PATH cvcpkg install sdl3 ffmpeg-lgpl==7.1.2+cvc.4 --prefix "$MEDIA" --config release --link shared
           export CVC_SOURCE_DIR="$GITHUB_WORKSPACE"
           export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build-ari-media"
           export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-ari-media"
@@ -1936,7 +1936,7 @@ jobs:
           # (see the Linux step). In a prefix of its own, named outright and kept off
           # CMAKE_PREFIX_PATH: it carries its own zlib, libpng and the like.
           $ffmpeg = "$env:GITHUB_WORKSPACE/prefix-ffmpeg"
-          cvcpkg install ffmpeg-lgpl --prefix "$ffmpeg" --config release --link shared
+          cvcpkg install ffmpeg-lgpl==7.1.2+cvc.4 --prefix "$ffmpeg" --config release --link shared
           $ffmpegFwd = $ffmpeg -replace '\\', '/'
           $ffmpegArgs = @("-DCVC_FFMPEG_INCLUDE_DIR=$ffmpegFwd/include")
           foreach ($lib in @('avformat', 'avcodec', 'swscale', 'swresample', 'avutil')) {
@@ -2225,7 +2225,7 @@ jobs:
           DEPS="${{ steps.libcvc-deps.outputs.path }}"
           if [ -z "$DEPS" ]; then DEPS="${LIBCVC_DEPS_PREFIX:-$HOME/libcvc-deps}"; fi
           MEDIA="$GITHUB_WORKSPACE/prefix-ari-media"
-          cvcpkg install sdl3 ffmpeg-lgpl --prefix "$MEDIA" --config release --link shared
+          cvcpkg install sdl3 ffmpeg-lgpl==7.1.2+cvc.4 --prefix "$MEDIA" --config release --link shared
           export CVC_SOURCE_DIR="$GITHUB_WORKSPACE"
           export CVC_BUILD_DIR="$GITHUB_WORKSPACE/build-ari-media"
           export CVC_INSTALL_DIR="$GITHUB_WORKSPACE/stage-ari-media"
@@ -2440,7 +2440,7 @@ jobs:
           SDL3="$GITHUB_WORKSPACE/prefix-sdl3-cvcgl"
           cvcpkg install sdl3 --prefix "$SDL3" --platform macos --config release --link shared
           FFMPEG="$GITHUB_WORKSPACE/prefix-ffmpeg-cvcgl"
-          cvcpkg install ffmpeg-lgpl --prefix "$FFMPEG" --platform macos --config release --link shared
+          cvcpkg install ffmpeg-lgpl==7.1.2+cvc.4 --prefix "$FFMPEG" --platform macos --config release --link shared
           FFMPEG_ARGS=("-DCVC_FFMPEG_INCLUDE_DIR=$FFMPEG/include")
           for lib in avformat avcodec swscale swresample avutil; do
             f="$FFMPEG/lib/lib$lib.dylib"
@@ -3039,7 +3039,7 @@ jobs:
           $sdl3   = "$env:GITHUB_WORKSPACE/prefix-ari-media-sdl3"
           $ffmpeg = "$env:GITHUB_WORKSPACE/prefix-ffmpeg"
           cvcpkg install sdl3 --prefix "$sdl3" --config release --link shared
-          cvcpkg install ffmpeg-lgpl --prefix "$ffmpeg" --config release --link shared
+          cvcpkg install ffmpeg-lgpl==7.1.2+cvc.4 --prefix "$ffmpeg" --config release --link shared
           $env:CVC_SOURCE_DIR = "$env:GITHUB_WORKSPACE"
           $env:CVC_BUILD_DIR = "$env:GITHUB_WORKSPACE/build-ari-media"
           $env:CVC_INSTALL_DIR = "$env:GITHUB_WORKSPACE/stage-ari-media"
