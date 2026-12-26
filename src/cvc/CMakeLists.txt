@@ -508,6 +508,7 @@ set(SOURCE_FILES
   state/state_exec/channel_flow.cpp
   state/state_exec/stdio_binding.cpp
   state/state_exec/fd_terminal.cpp
+  state/state_exec/stdio_edge.cpp
   state/state_exec/exec_router.cpp
   state/state_exec/exec_control.cpp
   state/state_exec/intrinsics.cpp

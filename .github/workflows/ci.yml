@@ -3327,6 +3327,8 @@ jobs:
               state_exec_scheduler_test: OK ] SchedulerStop.HZ14_StopFromAnotherThreadEndsRun
               state_exec_async_test: OK ] AsyncSchedulerStop.HZ14_StopFromAnotherThreadEndsSyncRun
               test_pycvc_state_exec_sched.py: ok: test_hz14_stop_from_another_thread
+              stdio_edge_test: OK ] StdioEdge.ShutdownWithTheReaderBlockedOnStdinReturns
+              stdio_edge_test: OK ] StdioEdge.StopReaderEndsABlockedReadAndReadsNoMore
           # No vptr check: it references the typeinfo of every polymorphic class it checks.
           # Jolt is built without RTTI, as are the two libcvc files that subclass its classes
           # (src/cvc/CMakeLists.txt), so that typeinfo exists nowhere and libcvc.so fails to
@@ -3423,6 +3425,7 @@ jobs:
               ariadne_runtime_test state_lifetime_stress_test stream_test net_ws_client_test
               net_engine_test state_exec_coordinator_test state_exec_stackless_evaluator_test
               state_exec_router_test state_exec_stress_test state_exec_moves_test
+              stdio_edge_test
             cxx_runs: |
               ariadne_runtime_test: CVC_EXEC_THREADS=4 --gtest_filter=-AppLockManager.*
               state_exec_stackless_evaluator_test: --gtest_filter=NativeSite.*
@@ -3448,6 +3451,7 @@ jobs:
         state_exec_gaps_test state_exec_advanced_integration_test state_exec_deep_data_test
         state_exec_bench_test state_exec_groups_test exec_pool_test stream_test net_ws_client_test
         state_exec_router_test state_exec_stress_test state_exec_moves_test
+        stdio_edge_test
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test
