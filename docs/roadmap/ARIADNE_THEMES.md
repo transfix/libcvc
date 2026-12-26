@@ -200,7 +200,10 @@ unlike a document's `color:`), and no state keys. Its C++ name is `ui_theme`
 Opened on its own, a theme document shows itself: `arigl slate.ari` and `ari run slate.ari` draw
 the appearance gallery (`cvc://components/appearance_gallery.ari`, every widget kind once) in it for
 that run, and save nothing (Q15, TH2). An author sees a theme as they write it this way, or draws
-any document in it with `--appearance slate.ari`.
+any document in it with `--appearance slate.ari`. The gallery names every role with its value in
+a pair that reads: a colour text is drawn in, in itself on the window; a colour drawn behind
+text, as a chip of it in the colour section 9 checks on it (`text` on a surface, each `on_`
+colour on its tone), so a role the colour of the window is still seen (TH3).
 
 ### 3.2 Colour roles
 
