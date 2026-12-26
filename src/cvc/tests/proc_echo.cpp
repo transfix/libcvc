@@ -15,7 +15,7 @@
 //   echo            copy stdin to stdout until EOF
 //   count           read stdin to EOF and print how many bytes came
 //   out N / err N   write N bytes ('x') to stdout / stderr
-//   print TEXT      write TEXT and a newline to stdout
+//   print TEXT      write TEXT (UTF-8, on Windows too) and a newline to stdout
 //   argv            write every argument after this one to stdout, each ended by a NUL, and stop
 //   argv-narrow     as argv, but as a C main() gets them: on Windows in the ANSI code page, which
 //                   Windows makes from the command line by best-fit conversion
@@ -92,11 +92,33 @@ std::string utf8_of(const wchar_t *w) {
 } // namespace
 
 int main(int argc, char **argv) {
+  char **const narrow_argv = argv;
+  const int narrow_argc = argc;
 #if defined(_WIN32)
   _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT); // no dialog, no error report
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
   _setmode(_fileno(stderr), _O_BINARY);
+  // main's argv is in the ANSI code page: every argument as Windows split the command line, in
+  // UTF-8, so `print` and `argv` write what the caller passed. argv-narrow keeps main's.
+  std::vector<std::string> utf8;
+  std::vector<char *> utf8_argv;
+  int wargc = 0;
+  if (LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+    for (int k = 0; k < wargc; ++k) {
+      const int wn = static_cast<int>(wcslen(wargv[k]));
+      const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[k], wn, nullptr, 0, nullptr, nullptr);
+      std::string u(static_cast<std::size_t>(n), '\0');
+      WideCharToMultiByte(CP_UTF8, 0, wargv[k], wn, u.data(), n, nullptr, nullptr);
+      utf8.push_back(std::move(u));
+    }
+    LocalFree(wargv);
+    for (std::string &u : utf8)
+      utf8_argv.push_back(u.data());
+    utf8_argv.push_back(nullptr);
+    argc = static_cast<int>(utf8.size());
+    argv = utf8_argv.data();
+  }
 #endif
   for (int i = 1; i < argc; ++i) {
     const std::string op = argv[i];
@@ -129,27 +151,12 @@ int main(int argc, char **argv) {
       std::printf("%s\n", t);
       std::fflush(stdout);
     } else if (op == "argv") {
-#if defined(_WIN32)
-      // main's argv is in the ANSI code page: read the command line as Windows split it, in UTF-8.
-      int wargc = 0;
-      LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
-      for (int k = i + 1; wargv && k < wargc; ++k) {
-        const int wn = static_cast<int>(wcslen(wargv[k]));
-        const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[k], wn, nullptr, 0, nullptr, nullptr);
-        std::string u(static_cast<std::size_t>(n), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, wargv[k], wn, u.data(), n, nullptr, nullptr);
-        write_all(stdout, u.c_str(), u.size() + 1);
-      }
-      if (wargv)
-        LocalFree(wargv);
-#else
       for (int k = i + 1; k < argc; ++k)
         write_all(stdout, argv[k], std::strlen(argv[k]) + 1);
-#endif
       return 0;
-    } else if (op == "argv-narrow") { // main's own argv, the same split as argv's
-      for (int k = i + 1; k < argc; ++k)
-        write_all(stdout, argv[k], std::strlen(argv[k]) + 1);
+    } else if (op == "argv-narrow") { // the same split, so the same index
+      for (int k = i + 1; k < narrow_argc; ++k)
+        write_all(stdout, narrow_argv[k], std::strlen(narrow_argv[k]) + 1);
       return 0;
     } else if (op == "env") {
       const char *name = arg();
