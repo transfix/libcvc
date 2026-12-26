@@ -1581,6 +1581,9 @@ struct FtxuiBackend::Impl {
   // the windows the host closed lately (by the walk it closed them in), whose "" is not one.
   std::set<std::string> drawn_now, drawn_last;
   bool main_focus_asked = false, main_focused_once = false;
+  // SH20 the host took the Runtime's ask for the main view: its report of no window that follows
+  // is its answer, not the user's press.
+  bool main_answer_due = false;
   std::map<std::string, long> host_closed;
   bool attention_next = false;  // begin_menu_with: the next menu title gets the attention mark
   long walks = 0;               // walks finished (hosted menus join from the second)
@@ -6787,24 +6790,33 @@ bool FtxuiBackend::feed_window(Runtime &rt, const std::string &id, const TermEve
 void FtxuiBackend::set_window_focus(const std::string &focused, const std::string &hovered) {
   Impl &m = *m_;
   // SH20 F3 the host moved its focus off a window it drew last walk to none, by the user's act (a
-  // press on its desktop): a press on the main view. Not after that window closed.
+  // press on its desktop): a press on the main view. Not after that window closed, nor as the
+  // host's answer to the Runtime's own ask (focus_main_view).
   if (focused.empty() && !m.focus_win.empty() && m.drawn_last.count(m.focus_win) &&
-      !m.host_closed.count(m.focus_win))
+      !m.host_closed.count(m.focus_win) && !m.main_answer_due)
     m.main_focused_once = true;
+  if (focused.empty() || focused != m.focus_win)
+    m.main_answer_due = false; // answered (no window), or the host picked a window since
   m.focus_win = focused;
   m.host_hover = hovered;
 }
 
-bool FtxuiBackend::take_main_view_focus() { return std::exchange(m_->main_focus_asked, false); }
+bool FtxuiBackend::take_main_view_focus() {
+  const bool asked = std::exchange(m_->main_focus_asked, false);
+  m_->main_answer_due = m_->main_answer_due || asked;
+  return asked;
+}
 
 void FtxuiBackend::focus_main_view() {
   Impl &m = *m_;
-  if (m.opt.hosted) { // the host selects no window, then says so (set_window_focus)
+  // The field it leaves commits on the next walk; keys typed after reach no window's field. Hosted,
+  // the host selects no window, then says so (set_window_focus).
+  m.set_focus("");
+  if (m.opt.hosted) {
     m.main_focus_asked = true;
     return;
   }
   m.focus_win.clear();
-  m.set_focus(""); // the field it leaves commits on the next walk
 }
 
 bool FtxuiBackend::main_view_focused() { return std::exchange(m_->main_focused_once, false); }

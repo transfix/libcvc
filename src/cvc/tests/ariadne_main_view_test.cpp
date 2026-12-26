@@ -43,6 +43,8 @@ namespace {
 // the menu titled `click_in`, when that is set), and the button labelled `press`. It says which
 // window has the focus as ImGui does: `focus`, by title ("" none); focus_next_window makes the
 // next window begun the focused one, and focus_main_view leaves none (ARIADNE_SHELL_SH20.md 5.7).
+// With `focus_appearing`, a window begun that was not begun the frame before takes the focus, as
+// ImGui's does unless it is begun unfocused (NoFocusOnAppearing).
 struct RecordingBackend : Backend {
   std::vector<MainWindowDraw> drawn;
   std::vector<std::string> windows, items, marked;
@@ -52,6 +54,8 @@ struct RecordingBackend : Backend {
   // "main" for focus_main_view.
   std::vector<std::string> log;
   bool focus_next = false, lift_next = false, unfocused_next = false;
+  bool focus_appearing = false;
+  std::set<std::string> begun_before; // the windows begun the frame before
   std::vector<std::string> menu_stack;
   // §5.13 a picture's full screen: `picture` clicks the next one that opens it, `leave` exits.
   bool picture = false, leave = false, in_view = false;
@@ -67,6 +71,7 @@ struct RecordingBackend : Backend {
   }
   void begin_frame() override {
     drawn.clear();
+    begun_before = std::set<std::string>(windows.begin(), windows.end());
     windows.clear();
     items.clear();
     marked.clear();
@@ -105,6 +110,8 @@ struct RecordingBackend : Backend {
       log.push_back(std::string("lift:") + title);
     if (unfocused_next)
       log.push_back(std::string("unfocused:") + title);
+    if (focus_appearing && !focus_next && !unfocused_next && !begun_before.count(title))
+      focus = title; // it appeared: ImGui focuses it
     focus_next = lift_next = unfocused_next = false;
     focused_now = !focus.empty() && focus == title;
     return true;
@@ -1125,5 +1132,137 @@ TEST(AriadneMainView, APictureFullScreenKeepsItsApplicationsFocus) {
   s.be.leave = true;
   ASSERT_TRUE(s.until([&] { return s.be.has_window("Pictures"); }));
   s.frame();
+  EXPECT_EQ(s.focus(), "includes.b");
+}
+
+// F2 applies as a window opens: an application's modal window showing stays under a modal prompt
+// the shell opens over it (spec §10.3 modal:), and asks for no attention; it has the focus again
+// when the prompt closes.
+TEST(AriadneMainView, AModalWindowShowingStaysUnderAPrompt) {
+  Shell s("ariadne_main_view_sh20_modal_under", true, kKeyShellDoc);
+  ASSERT_TRUE(s.open_keys("a"));
+  s.click_window("a");
+  ASSERT_EQ(s.focus(), "includes.a");
+  ASSERT_EQ(s.run_in("a", "(state-set \"ask\" \"1\")"), "");
+  ASSERT_TRUE(s.until([&] { return s.be.has_window("Confirm"); }));
+  s.start("(state-set \"answer\" (message-box \"Sure?\"))");
+  ASSERT_TRUE(s.until([&] { return s.be.has_window("Message"); }));
+  for (int i = 0; i < 5; ++i) {
+    s.frame();
+    EXPECT_TRUE(s.be.has_window("Confirm")) << "under the prompt, frame " << i;
+  }
+  EXPECT_NE(s.attention("a"), "1");
+  s.be.press = "OK";
+  ASSERT_TRUE(s.until([&] { return peek(s.app, "ui.shell.answer") == "OK"; }));
+  ASSERT_TRUE(s.until([&] { return s.focus() == "includes.a"; })) << s.focus();
+  EXPECT_TRUE(s.be.has_window("Confirm"));
+}
+
+// F2 an application's scene window coming back as it leaves the front (Escape held) is not a
+// window it opens: it comes back behind, and asks for no attention.
+TEST(AriadneMainView, TheSceneWindowComingBackAsksForNoAttention) {
+  Shell s("ariadne_main_view_sh20_scene_back", true, kKeyShellDoc);
+  ASSERT_TRUE(s.open_keys("a"));
+  ASSERT_TRUE(s.open_keys("b"));
+  s.click_window("b");
+  s.key("X"); // input since a opened
+  s.frame();
+  EXPECT_EQ(s.ask("a"), "granted");
+  ASSERT_TRUE(s.until([&] { return s.attention("a") == "1"; }));
+  ASSERT_TRUE(s.until([&] { return s.scene_of("a") == "main"; }));
+  InputEvent down;
+  down.kind = InputEvent::Kind::KeyDown;
+  down.key = "Escape";
+  InputEvent up = down;
+  up.kind = InputEvent::Kind::KeyUp;
+  s.be.log.clear();
+  s.rt().post_input(down);
+  for (const double t : {10.0, 10.5, 11.1}) {
+    s.rt().set_frame_clock(t);
+    s.frame();
+  }
+  ASSERT_TRUE(s.until([&] { return s.scene_of("a") == "1"; }));
+  for (int i = 0; i < 3; ++i)
+    s.frame();
+  EXPECT_EQ(s.front(), "");
+  EXPECT_TRUE(s.be.logged("unfocused:a")) << "back behind";
+  EXPECT_EQ(s.focus(), "includes.b");
+  EXPECT_EQ(s.attention("a"), "0");
+  EXPECT_FALSE(s.marked("a"));
+  s.rt().post_input(up);
+  s.rt().set_frame_clock(std::nullopt);
+}
+
+// F2 a load: with no menubar: of its own is no application (§5.25) but a module, part of the
+// application that loads it: its modal window, opened by that application's program while it has
+// the focus, shows.
+TEST(AriadneMainView, ALoadedComponentIsPartOfItsApplication) {
+  Shell s("ariadne_main_view_sh20_component", true, kKeyShellDoc);
+  write_doc(s.dir, "part.ari", R"(meta: { name: Part, min_libcvc: "0.0.0" }
+windows:
+  - window: Part sure
+    id: sure
+    modal: true
+    visible_when: (= (state-get "ask") "1")
+    children:
+      - text: Sure?
+)");
+  std::string doc = kKeyApp;
+  doc.replace(doc.find("{who}"), 5, "a");
+  doc += "  - load: part.ari\n    as: n\n";
+  ASSERT_TRUE(s.open("a", write_doc(s.dir, "keys_a.ari", doc).generic_string()));
+  ASSERT_TRUE(s.until([&] { return s.scene_of("a") == "1"; }));
+  s.click_window("a");
+  ASSERT_EQ(s.focus(), "includes.a");
+  ASSERT_EQ(s.run_in("a", "(state-set \"includes.n.ask\" \"1\")"), "");
+  ASSERT_TRUE(s.until([&] { return s.be.has_window("Part sure"); }, 10));
+  EXPECT_NE(s.attention("a"), "1");
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.a_n.attention"), "");
+}
+
+// F4 the windows come back after a picture's full screen as they were: the window that had the
+// focus has it again, and the main view keeps it, though the backend focuses each window as it
+// appears (as ImGui does).
+TEST(AriadneMainView, WindowsComingBackAfterFullScreenKeepTheFocus) {
+  Shell s("ariadne_main_view_sh20_fullscreen_back", true, kKeyShellDoc);
+  ASSERT_TRUE(s.open("a", s.picture_uri));
+  ASSERT_TRUE(s.until([&] { return s.be.has_window("Pictures"); }));
+  ASSERT_TRUE(s.open_keys("b"));
+  s.be.focus_appearing = true;
+  const auto full_screen_and_back = [&] {
+    s.be.picture = true;
+    EXPECT_TRUE(s.until([&] { return !s.be.has_window("Pictures"); })) << "full screen";
+    s.frame();
+    s.be.leave = true;
+    EXPECT_TRUE(s.until([&] { return s.be.has_window("Pictures"); })) << "back";
+    for (int i = 0; i < 3; ++i)
+      s.frame();
+  };
+  for (const std::string title : {"Pictures", "b"}) {
+    s.click_window(title);
+    const std::string had = title == "b" ? "includes.b" : "includes.a";
+    ASSERT_EQ(s.focus(), had);
+    full_screen_and_back();
+    EXPECT_EQ(s.focus(), had) << title;
+    EXPECT_EQ(s.focus_on(), "window") << title;
+  }
+  s.press_main();
+  ASSERT_EQ(s.focus_on(), "main");
+  full_screen_and_back();
+  EXPECT_EQ(s.focus_on(), "main");
+}
+
+// F8 an application restarted without the focus has ariadne.focused 0 again, as its subtree is
+// made again.
+TEST(AriadneMainView, ARestartedApplicationIsWrittenUnfocused) {
+  Shell s("ariadne_main_view_sh20_restart", true, kKeyShellDoc);
+  ASSERT_TRUE(s.open_keys("a"));
+  ASSERT_TRUE(s.open_keys("b"));
+  s.click_window("b");
+  ASSERT_EQ(peek(s.app, s.sub("a") + ".ariadne.focused"), "0");
+  s.be.click = "Restart a";
+  ASSERT_TRUE(s.until([&] { return s.be.click.empty(); }));
+  EXPECT_TRUE(s.until([&] { return peek(s.app, s.sub("a") + ".ariadne.focused") == "0"; }))
+      << "written again";
   EXPECT_EQ(s.focus(), "includes.b");
 }

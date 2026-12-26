@@ -2482,6 +2482,27 @@ TEST(AriadneFtxuiHosted, InputGoesToTheWindowItIsFedFor) {
   EXPECT_EQ(val(t.app, "one"), "1");
 }
 
+// SH20 F0 hosted: the main view given the focus leaves no field focused: keys fed for the window
+// the host still has current type into no field of it.
+TEST(AriadneFtxuiHosted, TheMainViewsFocusLeavesNoFieldFocused) {
+  REQUIRE_FTXUI();
+  Term t(group({window("A", {input_text("User", "user")})}), hosted_opts());
+  t.be.render_window("A", 30, 4);
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Tab"));
+  for (const char c : std::string("ab"))
+    t.be.feed_window(t.rt, "A", TermEvent::text_event(std::string(1, c)));
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Return"));
+  t.draw();
+  ASSERT_EQ(val(t.app, "user"), "ab");
+  t.be.focus_main_view(); // as the Runtime does
+  t.draw();
+  t.be.render_window("A", 30, 4);
+  t.be.feed_window(t.rt, "A", TermEvent::text_event("c"));
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Return"));
+  t.draw();
+  EXPECT_EQ(val(t.app, "user"), "ab") << "no field has the keys";
+}
+
 // §5.10 on the tvision desktop: Enter in a window's field presses that window's default button.
 TEST(AriadneFtxuiHosted, EnterInAFieldPressesItsWindowsDefault) {
   REQUIRE_FTXUI();
@@ -5461,6 +5482,42 @@ TEST(AriadneFtxuiShell, HostedAMainViewPressAsksTheHostToSelectNoWindow) {
   s.frame();
   EXPECT_EQ(s.get("ariadne.focus_on"), "main") << "the host's answer keeps it";
   EXPECT_EQ(s.get("includes.a.clicks") + s.get("includes.b.clicks"), "") << "over no window";
+}
+
+// SH20 F1 hosted (tvision): the host's answer to the Runtime's own ask for the main view is no
+// press on it. An application given the focus with no window of its own open keeps it.
+TEST(AriadneFtxuiShell, HostedTheHostsAnswerToTheRuntimesAskIsNoPress) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_hosted_answer", hosted_opts());
+  const auto id_of = [&](const std::string &title) {
+    for (const FtxuiBackend::HostedWindow &w : s.be.hosted_windows())
+      if (w.title == title)
+        return w.id;
+    return std::string();
+  };
+  ASSERT_TRUE(s.until([&] { return !id_of("Alpha").empty() && !id_of("Beta").empty(); }));
+  s.be.set_window_focus(id_of("Beta"), "");
+  s.frame();
+  ASSERT_EQ(s.get("ariadne.focus"), "includes.b");
+  cvc::state::instance(s.app)("ui.shell.includes.a.tree.Alpha.open").value(0);
+  ASSERT_TRUE(s.until([&] { return id_of("Alpha").empty(); }));
+  bool ended = false;
+  s.art.run_program("(app-focus \"a\")", [&](const std::string &) { ended = true; });
+  ASSERT_TRUE(s.until([&] { return ended && s.get("ariadne.focus") == "includes.a"; }));
+  EXPECT_EQ(s.get("ariadne.focus_on"), "none");
+  bool asked = false; // the host takes the ask, then says its focus is on no window
+  for (int i = 0; i < 20 && !asked; ++i) {
+    s.frame();
+    asked = s.be.take_main_view_focus();
+  }
+  ASSERT_TRUE(asked);
+  s.be.set_window_focus("", "");
+  for (int i = 0; i < 3; ++i)
+    s.frame();
+  EXPECT_EQ(s.get("ariadne.focus"), "includes.a") << "the answer is no press on the main view";
+  EXPECT_EQ(s.get("ariadne.focus_on"), "none");
 }
 
 // SH20 F2 an application asking for attention has the mark beside its name in the bar, outside

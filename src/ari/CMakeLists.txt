@@ -536,13 +536,14 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/wheel_scroll_test.sh" $<TARGET_FILE:ari>
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wheel_scroll.ari" ${_backend})
       set_tests_properties(ari_run_wheel_scroll_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-      # ARIADNE_SHELL_SH20.md F3 (tests/desktop_focus.ari): a click on a window gives it the focus,
-      # and a press on the bare desktop gives it to the main view, leaving no window focused.
+      # ARIADNE_SHELL_SH20.md F3, F4 (tests/desktop_focus.ari): a click on a window gives it the
+      # focus, a press on the bare desktop gives it to the main view, leaving no window focused, a
+      # menu's item over the desktop moves none, and a closing window passes it back.
       add_test(NAME ari_run_desktop_focus_${_backend}
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_focus_test.sh" $<TARGET_FILE:ari>
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_focus.ari" ${_backend})
       set_tests_properties(ari_run_desktop_focus_${_backend} PROPERTIES SKIP_RETURN_CODE 77
-                           TIMEOUT 60)
+                           TIMEOUT 90)
       # A right-click menu (§5.30, tests/context_menu.ari) opened by the key a terminal sends for
       # Shift+F10, worked with Down, Enter and Esc; an item runs with the menu's event. tvision
       # only: tvision draws the menu itself, while FTXUI's is the document's own tests: (ari

@@ -4495,6 +4495,12 @@ struct Runtime::Impl {
   void activate_main(const std::string &sub);
   int activate_app(const std::string &sub);
   bool may_take_focus(const std::string &sub) const;
+  // F2 the application a scope's input and windows count for: app_of's, but a load: that is no
+  // application (it has no menubar: of its own, §5.25) is a module, part of the application (or
+  // document) that loads it.
+  std::string focus_app_of(const std::string &scope) const;
+  std::set<std::string> load_components_; // those load:s' scopes
+  bool fullscreen_was_ = false;           // F4 the frame before this one was the fullscreen view's
   void pass_focus_on(const std::string &gone, bool quit);
   void follow_front();
   bool takes_keys_now(const std::string &sub) const;
@@ -4502,6 +4508,7 @@ struct Runtime::Impl {
   bool drawn_last(const std::string &raise_path) const; // the window drew in the last whole frame
   void take_focus_window(const FocusWin &w); // F4 a window of the history (or kept) gets it
   void lift_prompt_over();                   // F0 the sheet or the ask back over the windows
+  bool is_prompt_raise(const std::string &raise_path) const; // the sheet's or the ask's raise key
   void forget_focus_of(const std::string &sub);
   void write_focus_leaves();
   // ARIADNE_SHELL.md 4.9 (SH19) application `scope`'s open windows raised, as its Bring to front
@@ -6285,10 +6292,13 @@ void Runtime::Impl::emit_node(const Widget &w) {
       break; // closed -> skip the geometry seed + body entirely
     // ARIADNE_SHELL_SH20.md F2 its application, and whether that one may take the focus now: a
     // mounted application without the focus, and without the user's recent act, may not (the
-    // document's own windows are the window manager's, always).
-    const std::string wapp = app_of(current_prefix());
+    // document's own windows are the window manager's, always). F2 applies as a window opens: one
+    // drawn in the last whole frame is showing already.
+    const std::string wapp = focus_app_of(current_prefix());
     const bool held_back = !wapp.empty() && !may_take_focus(wapp);
-    if (w.modal && held_back) { // F2 its modal window waits for its focus: not drawn, not blocking
+    const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();
+    const bool showing = last_frame_windows_.count(backend_id) != 0;
+    if (w.modal && held_back && !showing) { // F2 its modal window waits for its focus to open
       attention_.insert(wapp);
       break;
     }
@@ -6387,11 +6397,22 @@ void Runtime::Impl::emit_node(const Widget &w) {
       lift = true;
       pending_ = {PendingAct::Kind::Window, raise_path};
     }
-    const std::string backend_id = scope_stack.empty() ? id : id + "@" + current_prefix();
-    // F2 a window it opens without the focus opens behind, asking for attention.
-    if (!raise && held_back && !last_frame_windows_.count(backend_id)) {
+    // F2 a window it opens without the focus opens behind, asking for attention. Its scene's window
+    // is the Runtime's (it shows as the application leaves the main view): it asks for nothing.
+    if (!raise && held_back && !showing) {
       b.next_window_unfocused();
-      attention_.insert(wapp);
+      if (scope_stack.empty() || id != kSceneWindowId)
+        attention_.insert(wapp);
+    }
+    // F4 the windows coming back after the fullscreen view: the one the Runtime treats as focused
+    // takes the focus again, and the others come back without it (a backend would focus each as it
+    // appears).
+    if (!raise && !lift && fullscreen_was_ && showing && !w.modal) {
+      if (!modal_active() && focus_on_ == FocusOn::Window && focus_window_ &&
+          focus_window_->raise_path == raise_path)
+        raise = true;
+      else
+        b.next_window_unfocused();
     }
     if (raise)
       b.focus_next_window();
@@ -8894,6 +8915,16 @@ void Runtime::Impl::plan_windows_menu() {
   windows_menu = std::move(p);
   mounts_widgets_ = std::move(mounts);
   load_grants_ = std::move(loads);
+  // SH20 F2 a load: that is no application (§5.25: one with a menubar: of its own is) is a module
+  // of the application or document that loads it.
+  load_components_.clear();
+  for (const auto &[inner, g] : load_grants_) {
+    bool application = false;
+    for (const WindowsMenuPlan::App &a : windows_menu.apps)
+      application = application || a.scope == inner;
+    if (!application)
+      load_components_.insert(inner);
+  }
   shares_of_ = std::move(shares);
   scene_plan_ = std::move(scene_plan);
 }
@@ -13147,7 +13178,8 @@ void Runtime::Impl::note_input(const std::string &scope) {
   const std::string a = app_of(scope);
   if (a.empty())
     return;
-  input_at_[a] = frame_t; // SH20 F2 (b), on the frame clock (host thread)
+  if (const std::string f = focus_app_of(scope); !f.empty())
+    input_at_[f] = frame_t; // SH20 F2 (b), on the frame clock (host thread)
   std::lock_guard<std::mutex> lock(open_gate_->m);
   open_gate_->input[a] = std::chrono::steady_clock::now();
 }
@@ -13428,6 +13460,8 @@ void Runtime::Impl::end_frame_focus() {
   keyboard_scope_ = std::move(frame_keyboard_);
   const bool fullscreen = fullscreen_frame_;
   fullscreen_frame_ = false;
+  const bool came_back = fullscreen_was_ && !fullscreen; // the first whole frame after it
+  fullscreen_was_ = fullscreen;
   if (!fullscreen) {
     last_frame_windows_ = std::move(frame_windows_);
     frame_windows_.clear();
@@ -13487,6 +13521,13 @@ void Runtime::Impl::end_frame_focus() {
         pass_focus_on(std::string(), false);
       }
     }
+    // F4 the windows came back after the fullscreen view without the focus (the walk); with the
+    // focus on none of them, the backend is told so again, as it may pick one once its fullscreen
+    // window has gone.
+    if (came_back && focus_on_ != FocusOn::Window && backend) {
+      backend->focus_main_view();
+      main_view_told_ = true;
+    }
     // 4. A press on the main view not routed yet, with no press the host took after it; or the
     // host's own report that its focus went to no window.
     const bool host_main = host_said_main && focus_on_ != FocusOn::Main;
@@ -13522,11 +13563,7 @@ void Runtime::Impl::end_frame_focus() {
         push_focus({FocusOn::Window, *reported});
         if (!reported->app.empty() && mount_scene_drawn(reported->app))
           scene_focus_ = reported->app; // the Settings follow a window whose scene is drawn
-        const std::string sheet =
-            resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise");
-        const std::string ask =
-            resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise");
-        if (reported->raise_path != sheet && reported->raise_path != ask)
+        if (!is_prompt_raise(reported->raise_path))
           lift_prompt_over(); // F0 the sheet or the ask back over the window that took it
         took = true;
       }
@@ -15329,7 +15366,13 @@ void Runtime::Impl::take_focus_window(const FocusWin &w) {
   focused_app_ = w.app;
   attention_.erase(w.app);
   push_focus({FocusOn::Window, w});
-  lift_prompt_over();
+  if (!is_prompt_raise(w.raise_path))
+    lift_prompt_over(); // F0 the sheet or the ask back over it, not over itself
+}
+
+bool Runtime::Impl::is_prompt_raise(const std::string &raise_path) const {
+  return raise_path == resolve_bind(prefix, std::string("tree.") + kSheetWindowId + ".raise") ||
+         raise_path == resolve_bind(prefix, std::string("tree.") + kAskWindowId + ".raise");
 }
 
 int Runtime::Impl::activate_app(const std::string &sub) {
@@ -15411,6 +15454,15 @@ bool Runtime::Impl::may_take_focus(const std::string &sub) const {
       o != opened_serial_.end() && o->second == input_serial_.load())
     return true; // (c) no input to anything since it opened
   return focus_on_ == FocusOn::Main && focused_app_.empty() && last_front_.empty(); // (d)
+}
+
+std::string Runtime::Impl::focus_app_of(const std::string &scope) const {
+  std::string a = app_of(scope);
+  while (!a.empty() && load_components_.count(a) != 0) {
+    const std::size_t dot = a.rfind('.');
+    a = dot == std::string::npos ? std::string() : app_of(a.substr(0, dot));
+  }
+  return a;
 }
 
 void Runtime::Impl::pass_focus_on(const std::string &gone, bool quit) {
@@ -15522,6 +15574,10 @@ void Runtime::Impl::forget_focus_of(const std::string &sub) {
     e = path_under(e->first, sub) ? input_at_.erase(e) : std::next(e);
   for (auto e = mount_keys_text_.begin(); e != mount_keys_text_.end();)
     e = path_under(e->first, sub) ? mount_keys_text_.erase(e) : std::next(e);
+  // F8 what its ariadne.focused leaves were last written: a restart drops its subtree, and the walk
+  // makes it again, so they are written again.
+  for (auto e = focused_written_.begin(); e != focused_written_.end();)
+    e = path_under(e->first, sub) ? focused_written_.erase(e) : std::next(e);
   if (pending_.kind != PendingAct::Kind::Nothing && pending_.kind != PendingAct::Kind::Window &&
       !pending_.what.empty() && path_under(pending_.what, sub))
     pending_ = PendingAct();
@@ -18517,7 +18573,7 @@ void Runtime::Impl::write_frame_clock() {
   // ARIADNE_SHELL_SH20.md F7 a mount's: the keys held while it takes keys now, else [] (written
   // once as it stops); each when it differs from what it last got, which starts as [], so a mount
   // that never takes keys is never written.
-  static const std::string none = "[]";
+  const std::string none = "[]";
   for (const auto &[sub_prefix, t] : mount_ticks_) {
     if (move_holds(sub_prefix)) // SH17f held while frozen for a move
       continue;

@@ -334,6 +334,20 @@ int main() {
   check(same(moved, pose(va)), "a's camera kept what the main view did to it");
   check(bluish(pixel(vm, kProbeX, kProbeY)), "the main view shows b's scene (its blue box)",
         str(pixel(vm, kProbeX, kProbeY)));
+  // SH20 F2 a's scene window came back as a left the main view: behind, without ImGui's focus,
+  // asking for nothing; b, put there by the shell, has the focus on the main view (F1).
+  const auto nav_name = [&] {
+    const ImGuiWindow *nav = h.ui->imguiContext()->NavWindow;
+    return std::string(nav ? nav->Name : "-");
+  };
+  {
+    cvc::ariadne::Runtime &core = rt.app_runtime().runtime();
+    check(core.focus() == sb && core.focus_on_main(), "b in front has the focus on the main view",
+          core.focus());
+    check(nav_name().find("@" + sa) == std::string::npos,
+          "a's scene window came back without ImGui's focus", nav_name());
+    check(tree("shell.ariadne.apps.a.attention").value() != "1", "a asks for no attention");
+  }
 
   // ── the world went on, the same one ─────────────────────────────────────────────────────────
   views.scene("mount:" + sa, slot);
@@ -350,6 +364,15 @@ int main() {
   check(tree("shell.front").value().empty(), "front: is empty");
   check(views.front().empty() && h.cam->inputTarget() == nullptr, "nothing is in front");
   check(tree(sb + ".ariadne.scene").value() == "1" && vb.textured(), "b is back in its window");
+  {
+    // SH20 F4b b had the focus on the main view: its scene window comes back with it, raised by
+    // the Runtime, and ImGui's focus is in it.
+    cvc::ariadne::Runtime &core = rt.app_runtime().runtime();
+    check(core.focus() == sb && !core.focus_on_main(), "b keeps the focus, in its window",
+          core.focus());
+    check(nav_name().find("ariadne_scene@" + sb) != std::string::npos,
+          "ImGui's focus is in b's scene window", nav_name());
+  }
   check(main && main->GetDraw() == 1, "the shell's own main view draws again");
   check(near(pixel(vm, kProbeX, kProbeY), 0, 0, 0), "the main view shows the shell's own again",
         str(pixel(vm, kProbeX, kProbeY)));

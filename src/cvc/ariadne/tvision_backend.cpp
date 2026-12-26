@@ -591,6 +591,7 @@ struct Host {
         win->frame->drawView();
       }
     }
+    TView *const current_was = desk->current;
     for (auto it = windows.begin(); it != windows.end();) {
       if (seen.count(it->first)) {
         ++it;
@@ -598,6 +599,12 @@ struct Host {
       }
       TObject::destroy(it->second); // the document stopped drawing it (e.g. closed)
       it = windows.erase(it);
+    }
+    // SH20 F4a the current window went and tvision selected another: its pick, not the user's. No
+    // window is reported until the Runtime's successor is raised (or the main view kept).
+    if (desk->current != current_was) {
+      seen_current = desk->current;
+      main_focus = true;
     }
 
     // Widgets outside every window live on a view just in front of the desktop's background.
@@ -1044,8 +1051,17 @@ void App::getEvent(TEvent &ev) {
   if (ev.what & evMouse)
     host_.mouse = ev.mouse.where; // the tray's tooltip follows the pointer (§5.22)
   // ARIADNE_SHELL_SH20.md F3 a press on the bare desktop puts the focus on the main view; one on a
-  // window, on that window. The menu bar and the status line are the host's: they move nothing.
-  if (ev.what == evMouseDown && deskTop) {
+  // window, on that window. The menu bar and the status line are the host's: they move nothing, and
+  // so are a menu's, the tray's and a context menu's boxes over the desktop, which their own loop
+  // (execView) puts in front of it: the press is the desktop's only when the desktop is the
+  // application's frontmost view under it, and no other view's loop runs.
+  const TView *top = TopView();
+  TView *under = nullptr;
+  if (ev.what == evMouseDown && deskTop)
+    for (TView *v = first(); v && !under; v = v->nextView())
+      if ((v->state & sfVisible) && v->getBounds().contains(makeLocal(ev.mouse.where)))
+        under = v;
+  if (ev.what == evMouseDown && deskTop && under == deskTop && (top == nullptr || top == this)) {
     const TPoint at = deskTop->makeLocal(ev.mouse.where);
     if (deskTop->getExtent().contains(at)) {
       bool over = false;

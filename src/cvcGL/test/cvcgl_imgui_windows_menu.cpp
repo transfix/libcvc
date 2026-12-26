@@ -256,8 +256,10 @@ int main() {
 
   {
     // SH20: the main view and the windows take the focus from each other.
-    Session s(ari::group({ari::menubar({ari::menu("File", {ari::menu_action("Quit", "quit")})}),
-                          panel("Alpha", "alpha"), panel("Beta", "beta")}));
+    Session s(ari::group(
+        {ari::menubar({ari::menu("File", {ari::menu_action("Note", "(state-set \"noted\" \"1\")"),
+                                          ari::menu_action("Quit", "quit")})}),
+         panel("Alpha", "alpha"), panel("Beta", "beta")}));
     const ImVec2 voidp(900.0f, 650.0f); // over no window
     const ImGuiWindow *a = window_of("alpha"), *b = window_of("beta");
     // Half a second over no window between clicks: two on one title bar within ImGui's
@@ -321,6 +323,34 @@ int main() {
     chk(s.rt.focus_on_main() && GImGui->NavWindow == nullptr,
         "a click on a window and a press on the main view after it, in one frame: the main view");
 
+    // The other order in one frame: a press on the main view, then a click on Beta that ImGui
+    // took: the later, the click, wins.
+    apart();
+    {
+      ari::InputEvent main;
+      main.kind = ari::InputEvent::Kind::MouseButtonDown;
+      main.button = 1;
+      s.rt.post_input(main);
+      ari::InputEvent took;
+      took.kind = ari::InputEvent::Kind::MouseButtonDown;
+      took.button = 1;
+      took.ui = true;
+      s.rt.post_input(took);
+      ImGuiIO &io = ImGui::GetIO();
+      const ImVec2 bt = s.title_of("beta");
+      io.AddMousePosEvent(bt.x, bt.y);
+      io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+      io.DeltaTime = 1.0f / 60.0f;
+      ImGui::NewFrame();
+      s.rt.render();
+      ImGui::Render();
+      io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    }
+    s.frame(voidp, false);
+    s.frame(voidp, false);
+    chk(!s.rt.focus_on_main() && GImGui->NavWindow == b,
+        "a press on the main view and a click on a window after it, in one frame: the window");
+
     // The menu bar takes no focus: Beta keeps it through a menu opened and closed.
     apart();
     s.press_at(s.title_of("beta"));
@@ -334,6 +364,19 @@ int main() {
             (GImGui->NavWindow == b ||
              (GImGui->NavWindow && std::strcmp(GImGui->NavWindow->Name, "##MainMenuBar") == 0)),
         "the menu bar and the menu closing move no focus");
+    // A menu's item clicked (the bell's notice is one, in the same bar): it runs, and moves none.
+    apart();
+    s.press_at(s.title_of("beta"));
+    chk(s.click("File") && s.click("Note"), "File > Note clicked");
+    for (int i = 0; i < 3; ++i) {
+      s.rt.drain(); // its program runs
+      s.frame(voidp, false);
+    }
+    chk(cvc::state::instance(s.app)("ui.noted").value() == "1", "the item ran");
+    chk(!s.rt.focus_on_main() &&
+            (GImGui->NavWindow == b ||
+             (GImGui->NavWindow && std::strcmp(GImGui->NavWindow->Name, "##MainMenuBar") == 0)),
+        "a menu's item clicked moves no focus");
 
     // Windows > Main view: the main view has the focus.
     chk(s.click("Windows"), "open the Windows menu");
