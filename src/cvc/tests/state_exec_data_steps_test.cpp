@@ -1486,6 +1486,23 @@ private:
   value_t result_;
 };
 
+// RAII: deferral off in `cx`'s data step, as ScriptSlice::call_now turns it off around its call.
+struct no_defer {
+  detail::data_step_scope *scope;
+  bool was;
+  explicit no_defer(exec_context *cx)
+      : scope(cx ? cx->data : nullptr), was(scope && scope->defer_allowed()) {
+    if (scope)
+      scope->allow_defer(false);
+  }
+  ~no_defer() {
+    if (scope)
+      scope->allow_defer(was);
+  }
+  no_defer(const no_defer &) = delete;
+  no_defer &operator=(const no_defer &) = delete;
+};
+
 // The processes `sched` lists whose parent is `pid`.
 std::size_t children_of(const scheduler_base &sched, int pid) {
   std::size_t n = 0;
@@ -1498,8 +1515,9 @@ std::size_t children_of(const scheduler_base &sched, int pid) {
 // A job's step that forks the process stepping, through the fork native or the scheduler's own
 // fork (a host's code calling it), finds that process's top frame waiting on the job, which the
 // copy could not finish: the child would finish the call with 0 and run the rest of the program
-// a second time. fork refuses there, in the job's first step and in a later one, and in a
-// generator's body (a job's step too), and makes no child.
+// a second time. fork refuses there, in the job's first step and in a later one, in a job run to
+// completion where deferral is off, and in a generator's body (a job's step too, or a host native
+// advancing it with generator_next), and makes no child.
 template <class Sched>
 void expect_no_fork_inside_a_data_job(Sched &sched, cvc::state &root,
                                       const std::function<void()> &run) {
@@ -1533,6 +1551,26 @@ void expect_no_fork_inside_a_data_job(Sched &sched, cvc::state &root,
     return run_data_job(a.context(), std::make_unique<calling_job>(
                                          call, static_cast<int>(std::get<int64_t>(a[0].v))));
   });
+  // (nodefer-fork-in-job) and (nodefer-ask-fork-in-job): the same jobs with deferral off, as
+  // ScriptSlice::call_now turns it off around the call it makes, so run_data_job runs them to
+  // completion here (run_to_completion; the asked-for call is call_here's).
+  builtins::register_fn(env, "nodefer-fork-in-job", [fork](call_args a) {
+    auto call = [fork](exec_context &cx) {
+      detail::native_nesting level(cx, "nodefer-fork-in-job");
+      return std::get<native_fn>(fork.v)(call_args(std::span<const value_t>(), &cx));
+    };
+    const no_defer off(a.context());
+    return run_data_job(a.context(), std::make_unique<calling_job>(call, 0));
+  });
+  builtins::register_fn(env, "nodefer-ask-fork-in-job", [fork](call_args a) {
+    const no_defer off(a.context());
+    return run_data_job(a.context(), std::make_unique<calling_job>(0, fork));
+  });
+  // (host-next g): a host native advancing a DSL generator itself, through generator_next.
+  builtins::register_fn(env, "host-next", [](call_args a) {
+    std::optional<value_t> v = generator_next(*a.context(), *std::get<generator_ptr>(a[0].v));
+    return v ? std::move(*v) : nil_value();
+  });
 
   struct probe {
     std::string key;
@@ -1545,9 +1583,14 @@ void expect_no_fork_inside_a_data_job(Sched &sched, cvc::state &root,
       {"native2", "(fork-in-job 2)", refused},
       {"ask0", "(ask-fork-in-job 0)", refused},
       {"ask2", "(ask-fork-in-job 2)", refused},
+      {"nodefer_native", "(nodefer-fork-in-job)", refused},
+      {"nodefer_ask", "(nodefer-ask-fork-in-job)", refused},
+      // Only sched0 reaches the schedulers' data_jobs check: in sched2's later step the older
+      // waits_on_data_work check refuses first (state.data_work still names the job).
       {"sched0", "(sched-fork-in-job 0)", value_t(int64_t{-1})},
       {"sched2", "(sched-fork-in-job 2)", value_t(int64_t{-1})},
       {"generator", "(next (generator (lambda () (yield (fork)))))", refused},
+      {"host_next", "(host-next (generator (lambda () (yield (fork)))))", refused},
   };
   for (const probe &p : probes) {
     SCOPED_TRACE(p.call);
