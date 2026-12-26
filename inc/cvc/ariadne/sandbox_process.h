@@ -226,6 +226,12 @@ struct SandboxOptions {
   // false: this shell starts no sandbox process, and runs sandboxed documents in its own process,
   // "not isolated" (SH17-Q9). A build without protobuf has it false; a test sets it to see that.
   bool available = sandbox_processes_available();
+  // SH17e-6: whether the platform confines the processes this shell starts
+  // (sandbox_processes_confined()). Where it does, a slot's processes.own is on by default, and a
+  // document refused when it would run not isolated may start a process, to be checked at its
+  // Hello. A test sets it to stand for the platform it is not on; only a build with the tests
+  // (CVC_BUILD_TESTS: CVC_SANDBOX_TEST_HOOKS) reads it, and any other takes the platform's answer.
+  bool platform_confines = sandbox_processes_confined();
 };
 
 class SandboxLauncher;

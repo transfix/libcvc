@@ -356,8 +356,10 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
   unless the entry's own `background` is `run` or `hold`: `run` (the default), `hold`, or
   `{ bind: <key> }`, read each frame, where a key holding `hold`, `1` or `true` means `hold` and
   anything else `run`. Any other value warns and means `run`.
-- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`,
-  a flag, is off by default; `max:`, 0 to 127 (16 by default), is the most such processes at once.
+- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`
+  is a flag or `confined`, the default: on where the reader's platform confines the processes it
+  starts, off elsewhere. `refuse_unconfined:`, a flag, off by default, refuses an entry that would
+  run not isolated (below). `max:`, 0 to 127 (16 by default), is the most such processes at once.
   With `bind:`, each is read from that key's leaf of the same name each time an entry opens, and
   the written field is only the default for a leaf that holds no such value. It applies to an
   entry that runs sandboxed in a slot whose own document runs as `local`: what a sandboxed document
@@ -443,6 +445,10 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
     isolated* on its badge.
   - A reader that cannot start such processes opens the entry in its own process, sandboxed as
     any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
+  - With `refuse_unconfined` on, an entry that would be badged *not isolated* is refused instead,
+    its `error` saying why: before its process starts where the reader starts none or its platform
+    confines none, and when its process answers where that process is not confined. Nothing of
+    its document runs. An entry with `own` off is not badged, so not refused.
   - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
     process; a field that cannot be read keeps its default.
 

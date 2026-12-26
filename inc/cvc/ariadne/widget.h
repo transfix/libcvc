@@ -1033,11 +1033,17 @@ struct OpeningSpec {
 // from a file or the network runs in an OS process of its own (a sandbox process), and how many of
 // those may run at once. `bind` names the subtree read each time one opens (the shell's
 // shell.settings.processes); the literal fields are the defaults for the leaves it does not hold.
-//   own   1: such a document opens only once its sandbox process has started and answered
+//   own   1: such a document opens only once its sandbox process has started and answered; 0: it
+//         runs in the shell's process; `confined` (the default, SH17e-6, SH17-Q10): 1 where the
+//         platform confines the processes the shell starts (sandbox_processes_confined()), else 0
+//   refuse_unconfined  1: such a document that would run not isolated (SH17-Q9: its process is
+//         not confined, or the shell starts none) is refused instead, saying why
 //   max   the most sandbox processes at once (SH17-Q19: 16); past it, one is refused
 struct ProcessesSpec {
+  enum class Own { off, on, confined };
   std::string bind;
-  bool own = false;
+  Own own = Own::confined;
+  bool refuse_unconfined = false;
   int max = 16;
 };
 struct MountsSpec {

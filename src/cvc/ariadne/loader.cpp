@@ -5134,13 +5134,15 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     }
     spec->opening = std::move(o);
   }
-  // processes: { bind: <key>, own: bool, max: int } (ARIADNE_SHELL_SH17.md 4.2, SH17a): whether a
-  // top-level document from a file or the network runs in a process of its own, and how many may.
+  // processes: { bind: <key>, own: bool | confined, refuse_unconfined: bool, max: int }
+  // (ARIADNE_SHELL_SH17.md 4.2, SH17a; SH17e-6): whether a top-level document from a file or the
+  // network runs in a process of its own, whether one that would run not isolated is refused, and
+  // how many may.
   if (const YAML::Node pr = n["processes"]) {
     auto p = std::make_shared<ProcessesSpec>();
     if (!pr.IsMap()) {
-      ctx.warn("ari: mounts: processes: is a map ({ bind: <key>, own, max }) — documents run in "
-               "this process");
+      ctx.warn("ari: mounts: processes: is a map ({ bind: <key>, own, refuse_unconfined, max }) — "
+               "documents run in this process");
     } else {
       for (const auto &kv : pr) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
@@ -5151,19 +5153,29 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
           p->bind = v.Scalar();
         } else if (key == "own" && v.IsScalar() &&
                    (v.Scalar() == "true" || v.Scalar() == "false" || v.Scalar() == "1" ||
+                    v.Scalar() == "0" || v.Scalar() == "confined")) {
+          p->own = v.Scalar() == "confined"                    ? ProcessesSpec::Own::confined
+                   : v.Scalar() == "true" || v.Scalar() == "1" ? ProcessesSpec::Own::on
+                                                               : ProcessesSpec::Own::off;
+        } else if (key == "refuse_unconfined" && v.IsScalar() &&
+                   (v.Scalar() == "true" || v.Scalar() == "false" || v.Scalar() == "1" ||
                     v.Scalar() == "0")) {
-          p->own = v.Scalar() == "true" || v.Scalar() == "1";
+          p->refuse_unconfined = v.Scalar() == "true" || v.Scalar() == "1";
         } else if (key == "max" && v.IsScalar()) {
           try {
             p->max = std::clamp(std::stoi(v.Scalar()), 0, 127);
           } catch (const std::exception &) {
             ctx.warn("ari: mounts: processes: max: is a whole number — 16");
           }
-        } else if (key == "bind" || key == "own") {
+        } else if (key == "bind" || key == "own" || key == "refuse_unconfined") {
           ctx.warn("ari: mounts: processes: " + key +
-                   (key == "bind" ? ": is a state key" : ": is true or false") + " — ignored");
+                   (key == "bind"  ? ": is a state key"
+                    : key == "own" ? ": is true, false or confined"
+                                   : ": is true or false") +
+                   " — ignored");
         } else {
-          ctx.warn("ari: mounts: processes: '" + key + "' is not one of bind, own, max — ignored");
+          ctx.warn("ari: mounts: processes: '" + key +
+                   "' is not one of bind, own, refuse_unconfined, max — ignored");
         }
       }
     }

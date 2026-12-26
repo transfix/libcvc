@@ -9057,9 +9057,23 @@ literal fields are the defaults for the leaves its `bind:` subtree does not hold
 opens:
 
 ```
-processes.own    1: such a document runs with a process of its own (off by default)
-processes.max    the most such processes at once (16); past it, a document is refused, naming it
+processes.own                1: such a document runs with a process of its own; 0: in the
+                             shell's; confined (the default): 1 where the platform confines the
+                             processes the shell starts, 0 elsewhere
+processes.refuse_unconfined  1: such a document that would run not isolated is refused (off by
+                             default)
+processes.max                the most such processes at once (16); past it, a document is
+                             refused, naming it
 ```
+
+The shell's Settings window shows them under *Sandboxed documents*: *Run each in a process of its
+own* (*Where this computer can isolate it*, *Always*, *Never*), *Refuse documents that would run not
+isolated*, and the limit. `confined` is a value of its own, not the platform's answer written down,
+so a platform whose confinement arrives turns it on. The earlier Settings had a checkbox here,
+which wrote its default, `0`, the first time it was drawn, so a kept `0` was nobody's choice: the
+first load with kept settings reads a kept `0` as `confined`, once, and keeps the mark
+`processes.own_migrated` beside it, so a `0` chosen after that (*Never*) stays. That only ever
+moves toward isolation. A value the host sets before the load (`--set`) is the host's.
 
 - **Opening.** The entry is `starting` until its process has started and answered: nothing of the
   document runs before then, its `init:` included. A process that fails to start, or stops before
@@ -9195,9 +9209,20 @@ processes.max    the most such processes at once (16); past it, a document is re
   memory limit of its own, so the shell reads the process's memory four times a second and stops
   it past its cap, *killed: out of memory (past its N MiB)*. A macOS process the shell left
   running when it ended (it ignored its closed pipe) is stopped when the shell next starts one.
-  Elsewhere no platform confines the process yet, so every entry with a process of its own
-  says so: from its first process, from each one it gets when opened again,
-  and, for one moved out, from its move. `own` stays off by default until then.
+  Elsewhere no platform confines the process yet, so every entry with a process of its own says
+  so: from its first process, from each one it gets when opened again, and, for one moved out,
+  from its move. `own`'s default, `confined`, follows that: on where the platform confines the
+  process as above, off elsewhere ([ARIADNE_SHELL_SH17.md](roadmap/ARIADNE_SHELL_SH17.md)
+  SH17-Q10, SH17e-6).
+- **Refused instead.** With `refuse_unconfined` on, a document that would run not isolated is
+  refused, in its entry's `error` and the feed's *Not opened* notice, saying why and naming the
+  setting (*... and the shell refuses documents that would run not isolated (its Refuse documents
+  that would run not isolated setting)*). It is refused before its process starts where this shell
+  starts none (*this shell starts no process of its own for it*) or the platform confines none
+  (*this platform does not confine the processes the shell starts*), and at its process's `Hello`
+  where that process is not confined (*its process is not confined (ari-sandbox-media)*): either
+  way before any of it runs. It is read when a document opens; one already running keeps running.
+  With `own` 0 a document runs in the shell's process unbadged, as chosen, and is not refused.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one

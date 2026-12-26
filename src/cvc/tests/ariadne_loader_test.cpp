@@ -9823,7 +9823,7 @@ root:
   ASSERT_NE(m, nullptr);
   ASSERT_TRUE(m->mounts && m->mounts->opening && m->mounts->processes);
   EXPECT_EQ(m->mounts->opening->open, "catalog");
-  EXPECT_TRUE(m->mounts->processes->own);
+  EXPECT_EQ(m->mounts->processes->own, ProcessesSpec::Own::on);
   const LoadResult bad = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
 root:
   - mounts: apps
