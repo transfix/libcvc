@@ -7317,7 +7317,7 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
                ": a key that is not a name — left out");
       continue;
     }
-    const std::string key = kv.first.Scalar();
+    std::string key = kv.first.Scalar();
     // A leading '/' is the app root (§7.1), so only a top-level key may start with one; and no
     // segment may be empty (a.b..c, a trailing dot).
     const std::string seg = key[0] == '/' ? key.substr(1) : key;
@@ -7328,10 +7328,17 @@ void collect_state(Ctx &ctx, const YAML::Node &n, const std::string &at, const s
       continue;
     }
     // ARIADNE_SHELL.md 4.12 a sandboxed document writes nothing at the app root (the shell's keys).
+    // Its own action caps, asked for as /ariadne.limits.action_max_* (each one key), are kept in
+    // its own scope, where a mounted document's are read (ARIADNE_SPEC.md 7.5).
     if (key[0] == '/' && ctx.sandbox) {
-      ctx.warn("ari: " + where + "state: " +
-               sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
-      continue;
+      if (key == "/ariadne.limits.action_max_steps" || key == "/ariadne.limits.action_max_time" ||
+          key == "/ariadne.limits.action_max_memory") {
+        key = seg;
+      } else {
+        ctx.warn("ari: " + where + "state: " +
+                 sandbox_root_refusal(ctx.sandbox->principal, key, "write") + " — left out");
+        continue;
+      }
     }
     const std::string path = at.empty() ? key : at + "." + key;
     const YAML::Node &v = kv.second;

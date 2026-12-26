@@ -325,10 +325,10 @@ is loaded when it opens, as a `load:` fragment is, with its own version gate (§
 `requires:` check (§5.1). An entry that is refused is not mounted; the document goes on. A
 document has at most 256 mounts open, nested at most 32 deep.
 
-Each child of the slot's state key is an entry, which the document's programs write: its `uri`,
-the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `grants`, `catalog`,
-`background` and `view` (the guide's §6.8 lists them all). A key that a slot's field names with
-`bind:` is resolved in the slot's scope.
+Each child of the slot's state key is an entry, which the document's programs write: its `uri`, the
+document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `grants`, `catalog`,
+`background`, `view` and `limits` (§7.5) (the guide's §6.8 lists them all). A key that a slot's
+field names with `bind:` is resolved in the slot's scope.
 
 - **`allow:`** is the URI prefixes that may be mounted: one, a list, or `{ bind: <key> }`, the
   key's children's values, or else its own value, read each time an entry opens. Absent or empty,
@@ -701,8 +701,20 @@ Programs run in one of two lanes.
 - An action has the full environment (§11), but for `init:`, which runs before the runtime starts
   and so lacks the runtime's own verbs (§11.1). Its writes are confined to its scope (§7.3), and a
   pointer handler gets an `event` dict.
-- Each action runs under a budget: by default 5,000 steps, 0.1 s and 4 MiB. `init:` gets
-  10,000,000 steps and 5 s. A host MAY change these.
+- Each action runs under a budget: by default 5,000 steps, 0.1 s and 4 MiB; 0 lifts a cap.
+  `init:` gets 10,000,000 steps and 5 s.
+- The outermost document's budget is the application's settings `ariadne.limits.action_max_steps`,
+  `ariadne.limits.action_max_time` (seconds) and `ariadne.limits.action_max_memory` (bytes), at its
+  root. A host sets them, and so may that document's `state:` (§8.3). Each is read as an action
+  starts, and one that is not a number that size keeps its default.
+- A mounted document's budget is its outer document's: that of the document whose `mounts:` slot
+  opened it. The outer document gives it others with the entry's leaves `limits.action_max_steps`,
+  `limits.action_max_time` and `limits.action_max_memory`. With the leaf `limits.own_max.<cap>` it
+  lets the mounted document set that cap itself: the mounted document's own `ariadne.limits.<cap>`,
+  in its scope, is then its cap, held to the leaf's value. The entry's leaves are in the outer
+  document's scope, which a sandboxed document cannot write (§4.4). Whatever they say, no cap is
+  more than the outer document's, so no document gives a mount of its own more than it has.
+- A `load:` fragment's actions run under its document's budget.
 - An action MAY wait (on a message, a timer, a network reply); it then resumes in a later drain.
 - An action that is a bare name, not a program, is handed to the host's handler of that name. A
   name the host does not handle does nothing.
@@ -893,7 +905,10 @@ Starting values for state keys: a map of paths to literal values, written under 
 scope (§7.1) just before `init:` runs, on every load and reload.
 
 - A map's keys are path segments joined by dots. A key MAY hold dots itself. A top-level key
-  starting with `/` is from the application's root; no other key may start with `/`.
+  starting with `/` is from the application's root; no other key may start with `/`. A fragment's
+  or a mounted document's `/ariadne.limits.action_max_steps`, `/ariadne.limits.action_max_time` and
+  `/ariadne.limits.action_max_memory` are written in its own scope instead, where they ask for its
+  own budget (§7.5).
 - A scalar is written as written (§2.2): `paused: 0` writes `0`, `ready: true` writes `true`.
 - A list of scalars is written as its items joined by commas.
 - A key with no value writes `""`.

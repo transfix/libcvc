@@ -255,9 +255,17 @@ per-activation caps (`action_max_steps`, `action_max_time` and `action_max_memor
 | time cap | tree setting `ariadne.limits.action_max_time` | `0.1 s` by default; `0` = no limit |
 | memory budget | tree setting `ariadne.limits.action_max_memory` | `4 MiB` by default; `0` = no limit |
 
-The settings are read on every submission, from the app's tree: they are the host's, outside any
-document's prefix, so a document can't raise its own. A missing or unparsable value keeps the
-default.
+The settings are read on every submission. At the app's root they are the outermost document's
+caps: the host's, or that document's own `state:` (`/ariadne.limits.action_max_steps: 0`). A
+mounted document runs under its outer document's caps (`Runtime::Impl::action_caps`): the outer
+document gives it others with its entry's leaves `limits.action_max_steps`, `limits.action_max_time`
+and `limits.action_max_memory`, and lets it set its own, up to a most, with
+`limits.own_max.<cap>`: the mounted document's own `ariadne.limits.<cap>` (in its `state:`, or
+written by its programs) then counts, held to that most (§6.8). No cap is ever more than the outer
+document's, so a document cannot give a mount of its own, or itself mounted again, more than it
+has. A fragment's or a mounted document's `/ariadne.limits.action_max_*` seed is written in its own
+scope, never at the root, and a `load:` fragment's actions run under its document's caps. A missing
+or unparsable value keeps the default.
 
 The step and time caps cover the action's async calls (§10.1; developer guide, "Async
 Functions"): a call's run time and CPU time count against the time cap, and its CPU time as steps
@@ -8858,6 +8866,10 @@ shell.apps.<id>.catalog           1: one of the document's catalog, run as `loca
 shell.apps.<id>.budget.steps      its budget, when not its principal's default (below)
 shell.apps.<id>.budget.time
 shell.apps.<id>.budget.memory
+shell.apps.<id>.limits.action_max_steps   its actions' caps, when not the slot's document's
+shell.apps.<id>.limits.action_max_time      own (§2.2; never more than those)
+shell.apps.<id>.limits.action_max_memory
+shell.apps.<id>.limits.own_max.<cap>      the most it may set that cap to itself (§2.2)
 shell.apps.<id>.background        run or hold: its world while its scene is drawn nowhere
 shell.apps.<id>.grants            the grant tokens it gets, picked from the slot's (below)
 shell.apps.<id>.argv              its command line (§5.6)
@@ -13005,9 +13017,9 @@ document's host verbs, functions (§6.6) and limits, save time. A running app gi
 step cap still stops a runaway. `--action-time S` sets it: `0.1` holds a document to what an app
 allows, and `0` lifts it.
 
-The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §7.4), which a
-document cannot raise for its actions. A test that needs more (a long computation checked in one
-go, where an app would spread it over its ticks) says so itself, with the map form of its entry:
+The step cap is an app's too: 5000 steps (`ariadne.limits.action_max_steps`, §2.2). A test that
+needs more (a long computation checked in one go, where an app would spread it over its ticks)
+says so itself, with the map form of its entry:
 its program in `run:` and its cap in `max_steps:` (a whole number, `0` for none):
 
 ```yaml

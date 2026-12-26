@@ -805,8 +805,11 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
 // Write a `state:` block's seeds (LoadResult::state_seeds, a mount's Widget::state_seeds; §5.3),
 // each at resolve_bind(prefix, path), in order: the same keys an init: `(state-set path value)`
 // would write. Call it just before run_init, so init: reads the seeds and may override them, and
-// like init's they win over a widget's def:.
-void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds);
+// like init's they win over a widget's def:. `nested`: the seeds are a load: fragment's or a
+// mounts: entry's, whose /ariadne.limits.action_max_* is written in its own scope, not at the root
+// (§7.5).
+void seed_state(cvc::app &app, const std::string &prefix, const StateSeeds &seeds,
+                bool nested = false);
 
 // ---------------------------------------------------------------------------
 // Host-contributed state_exec intrinsics for the PROGRAM lanes (init: and a program `on:` action).
