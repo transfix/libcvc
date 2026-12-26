@@ -1895,6 +1895,201 @@ TEST(MainWindowTerminal, TvisionDrawsTheCanvasAsItsDesktop) {
   fs::remove_all(dir);
 }
 
+namespace {
+
+// ARIADNE_CANVAS.md 5.2 an application whose main_window: shows a canvas: home a square over
+// columns 50..69 and rows 15..20 of an 80 x 24 terminal (one unit a px, 8 x 16 a cell), well away
+// from what the shell and it draw at the top left.
+const char *const kDeskApp = R"(meta: { name: Desk, min_libcvc: "0.0.0" }
+requires:
+  - {name: request.main_view, optional: true}
+main_window:
+  show: canvas
+  color: "#203040"
+  canvas:
+    bind: icons
+    pick: picked
+    on_click: |
+      (state-set "clicked" (str-concat "+" (get-attr event "shape")))
+state:
+  icons:
+    shapes:
+      home: { kind: rect, x: 400, y: 240, w: 160, h: 96, fill: "#ff0000" }
+root:
+  - text: desk app
+)";
+
+// A shell in a terminal (FTXUI: no gl.scene) with the desk in its slot as `desk`, the slot
+// granting request.main_view unless `slot` says otherwise. Its Settings window is closed.
+struct TermShell {
+  fs::path dir;
+  cvc::app app;
+  AppRuntime art{app, "ui.shell"};
+  FtxuiBackend be{[] {
+    FtxuiBackend::Options o;
+    o.palette = FtxuiBackend::Options::Palette::TrueColor;
+    return o;
+  }()};
+  explicit TermShell(const std::string &name, const std::string &app_doc,
+                     const std::string &slot = kGrantingSlot)
+      : dir(cvc_test::own_temp_path(name)) {
+    fs::remove_all(dir);
+    const fs::path shell = write_doc(dir, "shell.ari", std::string(kShellDoc) + slot);
+    uri = write_doc(dir, "desk.ari", app_doc).generic_string();
+    art.set_backend(be);
+    art.load(shell.string());
+    put(app, "ui.shell.tree.Settings.open", "0");
+  }
+  ~TermShell() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  Runtime &rt() { return art.runtime(); }
+  std::string draw(bool ansi = false) {
+    be.render_to_string(rt(), 80, 24);
+    rt().drain();
+    return be.render_to_string(rt(), 80, 24, ansi);
+  }
+  template <class Pred> bool until(Pred pred) { return term_until(be, rt(), 80, 24, pred); }
+  bool open() {
+    put(app, "ui.shell.shell.apps.desk.uri", uri);
+    return until([&] { return peek(app, "ui.shell.shell.apps.desk.status") == "open"; });
+  }
+  std::string ask(const std::string &to = "main") {
+    const std::string how = run_in(rt(), "ui.shell.includes.desk",
+                                   "(state-set \"answer\" (app-request-view \"" + to + "\"))");
+    return how.empty() ? peek(app, "ui.shell.includes.desk.answer") : how;
+  }
+  std::string front() { return peek(app, "ui.shell.shell.front"); }
+  std::string clicked() { return peek(app, "ui.shell.includes.desk.clicked"); }
+  void click(int x, int y) {
+    be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Press, x, y, 1));
+    be.deliver(art, TermEvent::mouse_event(TermEvent::Mouse::Release, x, y, 1));
+  }
+  std::string uri;
+};
+
+// The desk in front of `s` (granted under always), its square clicked over no window: what its
+// on_click: wrote, and the pick it named.
+std::string desk_in_front_and_clicked(TermShell &s) {
+  if (!s.open())
+    return "not open: " + peek(s.app, "ui.shell.shell.apps.desk.status");
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  if (const std::string got = s.ask(); got != "granted")
+    return "asked: " + got;
+  if (!s.until([&] { return s.front() == "desk"; }))
+    return "not in front";
+  s.click(60, 18); // (484, 296): home
+  if (!s.until([&] { return !s.clicked().empty(); }))
+    return "no click ran";
+  return s.clicked() + " " + peek(s.app, "ui.shell.includes.desk.picked");
+}
+
+} // namespace
+
+// ARIADNE_CANVAS.md 5.2 an application with a main canvas and request.main_view goes in front on
+// a host without gl.scene (FTXUI) and draws there, its colour for the shell's, and its click runs
+// its own on_click: in its scope; Escape held for a second puts it back in its window.
+TEST(MainWindowFrontCanvas, ItGoesInFrontInATerminalAndEscapeHeldPutsItBack) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  TermShell s("ariadne_main_window_front_canvas", kDeskApp);
+  EXPECT_EQ(desk_in_front_and_clicked(s), "+home home");
+  const std::string ansi = s.draw(/*ansi=*/true);
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "front");
+  EXPECT_GE(runs_coloured(ansi, "32;48;64"), 20) << "its colour, behind every row";
+  EXPECT_GE(runs_coloured(ansi, "255;0;0"), 6) << "its square";
+  EXPECT_EQ(peek(s.app, "ui.shell.shell.apps.desk.view"), "main");
+
+  // Escape held for a second: back in its window, and the shell's own main window again.
+  InputEvent down;
+  down.kind = InputEvent::Kind::KeyDown;
+  down.key = "Escape";
+  InputEvent up = down;
+  up.kind = InputEvent::Kind::KeyUp;
+  const auto at = [&](double t) {
+    s.rt().set_frame_clock(t);
+    s.draw();
+  };
+  at(100.0);
+  s.rt().post_input(down);
+  at(100.1); // the hold counts from the first frame that sees it down
+  at(100.6);
+  EXPECT_EQ(s.front(), "desk") << "under a second";
+  at(101.15);
+  EXPECT_EQ(s.front(), "") << "held a second";
+  s.rt().post_input(up);
+  at(101.5);
+  s.rt().set_frame_clock(std::nullopt);
+  const std::string after = s.draw(/*ansi=*/true);
+  EXPECT_EQ(runs_coloured(after, "32;48;64"), 0) << "its canvas is gone";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
+  EXPECT_TRUE(s.until([&] { return peek(s.app, "ui.shell.shell.apps.desk.view") == "window"; }));
+}
+
+// Without request.main_view it is refused, as a scene's application is: nobody is asked and the
+// shell's main window stays.
+TEST(MainWindowFrontCanvas, WithoutTheTokenItIsRefused) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  TermShell s("ariadne_main_window_front_canvas_ungranted", kDeskApp, "");
+  ASSERT_TRUE(s.open());
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  EXPECT_EQ(s.ask(), "refused");
+  EXPECT_EQ(s.front(), "");
+  s.draw();
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
+}
+
+// Its pictures' load state is its own: a picture that fails to load, while it is in front, reads
+// failed in its scope's ariadne.main_window.status, with why, and never in the shell's.
+TEST(MainWindowFrontCanvas, ItsPicturesLoadStateIsItsOwn) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  std::string doc = kDeskApp;
+  const std::size_t at = doc.find("root:");
+  ASSERT_NE(at, std::string::npos);
+  doc.insert(
+      at, "      gone: { kind: image, x: 0, y: 0, w: 40, h: 40, src: \"file://no_such.png\" }\n");
+  TermShell s("ariadne_main_window_front_canvas_status", doc);
+  ASSERT_TRUE(s.open());
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  ASSERT_EQ(s.ask(), "granted");
+  ASSERT_TRUE(s.until([&] { return s.front() == "desk"; }));
+  const std::string own = "ui.shell.includes.desk.ariadne.main_window.";
+  EXPECT_TRUE(s.until([&] { return peek(s.app, own + "status") == "failed"; }))
+      << "its status: " << peek(s.app, own + "status");
+  EXPECT_FALSE(peek(s.app, own + "error").empty()) << "why it failed";
+  EXPECT_NE(peek(s.app, "ui.shell.ariadne.main_window.status"), "failed") << "not the shell's";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.error"), "");
+}
+
+// The front canvas's state is each runtime's own: two shells on two threads, in both orders, each
+// with its desk in front, each clicking its own square (named apart).
+TEST(MainWindowFrontCanvas, TwoAppsEachPutTheirOwnInFrontOnTheirOwnThread) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  std::string other = kDeskApp;
+  const std::size_t at = other.find("home:");
+  ASSERT_NE(at, std::string::npos);
+  other.replace(at, 5, "house:");
+  const auto run = [](const std::string &doc, const std::string &tag) {
+    TermShell s("ariadne_main_window_front_canvas_" + tag, doc);
+    return desk_in_front_and_clicked(s);
+  };
+  for (int order = 0; order < 2; ++order) {
+    const std::string first = order == 0 ? std::string(kDeskApp) : other;
+    const std::string second = order == 0 ? other : std::string(kDeskApp);
+    std::string got1, got2;
+    std::thread t1([&] { got1 = run(first, "a" + std::to_string(order)); });
+    std::thread t2([&] { got2 = run(second, "b" + std::to_string(order)); });
+    t1.join();
+    t2.join();
+    EXPECT_EQ(got1, order == 0 ? "+home home" : "+house house") << "order " << order;
+    EXPECT_EQ(got2, order == 0 ? "+house house" : "+home home") << "order " << order;
+  }
+}
+
 // The real shell.ari in a terminal (ari on FTXUI): it loads without a warning, its Settings window
 // shows the Main window page and the override, an open application's own page is in it, in its
 // scope, and the page says when the host shows the colour in place of what was chosen.

@@ -7816,14 +7816,20 @@ main_window:
   composed again only when what it shows, its picture or the screen's size changes. **tvision**, an
   FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
 - **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
-  are ignored with a warning: it changes what the main window shows only by taking it over.
+  are ignored with a warning: it changes what the main window shows only by taking it over. The
+  one exception is a `main_window:` that says `show: canvas`: it is what the main view shows while
+  that application is in front, in place of its scene (its `bind:` and its canvas's keys its own,
+  its handlers run in its scope, with no `delegate.pointer` needed: they are its own canvas's;
+  its `on_pointer:` still needs the token). While it is in front, its pictures' load state goes to
+  its own `ariadne.main_window.status` and `.error`, never to the document's.
 
 **Taking the main window over.** `front: <key>` names the key that holds the application in the
 main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an
 application takes the main window over: the main view then draws that application's scene, in
 place of the document's and of the default main window (§6.8, *The main view*). Only an open
 application whose scene this host draws can be named: any other `front:` names is emptied at the
-next frame, with the reason posted, and the verbs below refuse it by name.
+next frame, with the reason posted, and the verbs below refuse it by name. An application with a
+main canvas (above) can be named on any host with colour, a terminal too.
 
 - **`(app-request-view "main")`**, from an application's own programs, asks for it, and returns
   `granted`, `asked` or `refused`. It asks only if it holds `request.main_view` (its `requires:`
@@ -9216,11 +9222,13 @@ time; another put there sends the one before back to its window.
   entry's `view` (when written): the user's choices, which the `override` setting never sends
   back. An application asks with `(app-request-view "main")` (§5.31). Escape held for a second
   sends the front application back to its window, whatever anything binds.
-- **What can be in front.** Only an open application whose scene this host draws: on a host
-  without `gl.scene` (`ari` on FTXUI or tvision) none, so `app-view` throws naming `gl.scene`, a
-  request is refused, a `load:`'s `view: main` is warned about, and the main window keeps its
-  colour; an application without a scene is refused the same way, naming why. A `front:` written
-  to any other is emptied at the next frame, the reason posted.
+- **What can be in front.** An open application whose scene this host draws, or one whose
+  `main_window:` shows a canvas (§5.31), which every host with colour draws. On a host without
+  `gl.scene` (`ari` on FTXUI or tvision) only the latter, so for any other `app-view` throws
+  naming `gl.scene`, a request is refused, a `load:`'s `view: main` is warned about, and the main
+  window keeps its colour; an application with neither is refused the same way, naming why. A
+  `front:` written to any other is emptied at the next frame, the reason posted. Escape held,
+  *Show in a window* and the `override` setting work for a canvas as they do for a scene.
 - **Focus.** A press on the main view that no window takes gives the keyboard focus to the front
   application; `ariadne.scene_focus` names the scene a host's scene settings act on (arigl's
   Settings: shadows, grid, axes, box): after a press on the main view the front application's

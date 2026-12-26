@@ -4817,6 +4817,13 @@ CVC_ARI_NOINLINE void open_mount(Ctx &ctx, const YAML::Node &n, const std::strin
 // §12 the mount, `w`, around its parsed fragment (its child): its id, scope and name, the scripts
 // and requirements the fragment carries for the Runtime, the holes and channels the mount grants,
 // and the needs the fragment declares. The fragment's warnings go to the host document's.
+// docs/roadmap/ARIADNE_CANVAS.md 5.2 a mounted fragment's main_window: that says show: canvas: read
+// (MountScene::main_window), as what the main view shows while its application is in front.
+bool mounted_main_canvas(const YAML::Node &frag) {
+  const YAML::Node mw = frag.IsMap() ? frag["main_window"] : YAML::Node();
+  return mw && mw.IsMap() && mw["show"] && mw["show"].IsScalar() && mw["show"].Scalar() == "canvas";
+}
+
 CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::string &uri,
                                    const YAML::Node &frag, Ctx &sub, Widget &w) {
   for (const std::string &m : sub.warnings)
@@ -4945,9 +4952,10 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
   w.grants = std::move(grants);
   // ARIADNE_SHELL.md 4.14 the main window is the outermost document's too: a module changes what
   // it shows only by taking it over (app-request-view). Its settings pages are its own, shown in
-  // the Settings window of the document that loads it while it runs.
+  // the Settings window of the document that loads it while it runs. A main_window: that shows a
+  // canvas is read (ARIADNE_CANVAS.md 5.2): what the main view shows while it is in front.
   for (const char *k : {"main_window", "front"})
-    if (frag.IsMap() && frag[k])
+    if (frag.IsMap() && frag[k] && !(std::string(k) == "main_window" && mounted_main_canvas(frag)))
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
   // 4.13 (SH16) what is kept across runs is the outermost document's to say: its applications'
@@ -5262,8 +5270,9 @@ void resolve_mount_arg_data(Ctx &ctx, const std::string &uri, const MountCommand
 }
 
 // ARIADNE_SHELL.md 4.3 what fragment `frag` carries besides its widgets, parsed in its own context
-// `sub`: its scene:, scenes:, data: and assets:, and the load: node's view: and in_background:
-// (its keys: are its grants', finish_mount). Null when the fragment has none of them.
+// `sub`: its scene:, scenes:, data: and assets:, its main_window: when it shows a canvas, and the
+// load: node's view: and in_background: (its keys: are its grants', finish_mount). Null when the
+// fragment has none of them.
 CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const YAML::Node &n,
                                                                const std::string &uri,
                                                                const YAML::Node &frag, Ctx &sub,
@@ -5294,7 +5303,11 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
     else
       ctx.warn("ari: load '" + uri + "': in_background: is run or hold — it runs");
   }
-  if (!ms->has_scene() && ms->data.empty())
+  // ARIADNE_CANVAS.md 5.2 its main canvas, in its own context (its bind: and its canvas's are its
+  // own keys).
+  if (mounted_main_canvas(frag))
+    ms->main_window = parse_main_window(sub, frag["main_window"]);
+  if (!ms->has_scene() && ms->data.empty() && !ms->main_window)
     return nullptr;
   return ms;
 }
