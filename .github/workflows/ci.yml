@@ -3223,7 +3223,16 @@ jobs:
   # appended as SAN_REQUIRED_S1A is.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    # A pull request from a branch of this repository runs these lanes on its self-hosted sanitizer
+    # runners (label libcvc-noble: two incus containers on prettyhatemachine, Ubuntu 24.04 with
+    # gcc 13 and clang 18, 8 CPUs and 16 GiB each, below the host's own work in CPU priority) while
+    # the repository variable LIBCVC_SELF_HOSTED, a comma-separated list of lane families with no
+    # spaces, names `sanitizers`. On the account's hosted runners they queued 10-15 hours
+    # (2026-12-20: the hosted pool ran its 40 jobs all day). Pushes (master, ci/full/**, tags) and
+    # pull requests from forks keep ubuntu-24.04; a fork's workflows also wait for approval (all
+    # external contributors). Emptying the variable puts the lanes back on hosted runners without
+    # a commit. The job's name, the check branch protection requires, is the same on both.
+    runs-on: ${{ (contains(format(',{0},', vars.LIBCVC_SELF_HOSTED), ',sanitizers,') && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux", "X64", "libcvc-noble"]') || 'ubuntu-24.04' }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -4061,15 +4070,55 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The dependency prefix: fetch-cvcpkg's default, $HOME/libcvc-deps, on a hosted runner, which
+      # starts each job with an empty home; $RUNNER_TEMP's on a self-hosted one, whose home outlives
+      # the job (the runner empties $RUNNER_TEMP before each), so no job builds against what an
+      # earlier one installed.
       - name: Fetch cvcpkg
         id: libcvc-deps
         uses: ./.github/actions/fetch-cvcpkg
         with:
           build_type: Release
           link: shared
+          prefix: ${{ runner.environment == 'self-hosted' && format('{0}/libcvc-deps', runner.temp) || '' }}
 
       - name: Install build tools (cvcpkg)
         uses: ./.github/actions/cvcpkg-build-tools
+        with:
+          tools: ${{ runner.environment == 'self-hosted' && 'cmake ninja pkg-config ccache' || 'cmake ninja pkg-config' }}
+
+      # A self-hosted runner keeps a compiler cache between jobs, in the directory its environment
+      # names in LIBCVC_CCACHE_DIR (/ccache, a volume both sanitizer runners mount). A hosted runner
+      # has none and builds without one, as before. The build took 37-56 of these lanes' 49-107
+      # minutes on hosted runners (2026-12-20). Each lane's flags differ, so the three share the
+      # directory but not entries. Both runners build in the same paths (the checkout, and
+      # $RUNNER_TEMP's dependency prefixes), so each hits what the other compiled.
+      #   No CCACHE_BASEDIR: ccache would rewrite the absolute paths under it to relative ones,
+      #     __FILE__ among them, and the tests that find their data beside their source
+      #     (path(__FILE__).parent_path(), e.g. LocksModel.PythonTraces) would look for it relative
+      #     to the repository root that run.sh runs them from.
+      #   CCACHE_COMPILERCHECK=content: the compiler's contents, not its mtime, so a reinstalled
+      #     gcc or clang of the same build keeps the cache.
+      #   CCACHE_STATSLOG: this job's hits and misses alone (the directory's own counters are
+      #     every job's), shown after the build.
+      - name: Set up the compiler cache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${LIBCVC_CCACHE_DIR:-}" ]; then
+            echo "This runner names no LIBCVC_CCACHE_DIR: building without a compiler cache."
+            exit 0
+          fi
+          {
+            echo "CCACHE_DIR=$LIBCVC_CCACHE_DIR"
+            echo "CCACHE_NOHASHDIR=1"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=${LIBCVC_CCACHE_MAXSIZE:-50G}"
+            echo "CCACHE_STATSLOG=$RUNNER_TEMP/ccache-stats.log"
+            echo "SAN_CCACHE=1"
+          } >> "$GITHUB_ENV"
+          ccache --version | sed -n 1p
 
       # Its own prefix, as in pycvc-linux: the interpreter bundle's zlib, openssl and friends must
       # not shadow the deps bundle's.
@@ -4083,9 +4132,19 @@ jobs:
           echo "PY_PREFIX=$py_prefix" >> "$GITHUB_ENV"
 
       # ubuntu-24.04's kernel randomizes mmap with 32 bits, more than gcc 13's sanitizer runtimes
-      # can map around ("FATAL: ThreadSanitizer: unexpected memory mapping").
+      # can map around ("FATAL: ThreadSanitizer: unexpected memory mapping"). A hosted runner
+      # narrows it to 28 bits for its whole VM. A self-hosted runner is a container, which can't
+      # set the host kernel's sysctl, and the host keeps its own: there, whatever runs a sanitized
+      # program (the TSan check, the build, the suites) runs under `setarch -R`, with randomization
+      # off for those processes alone. SAN_NO_ASLR is that prefix, empty on a hosted runner.
       - name: Narrow mmap randomization for the sanitizer runtimes
-        run: sudo sysctl vm.mmap_rnd_bits=28
+        shell: bash
+        run: |
+          if [ "${{ runner.environment }}" = self-hosted ]; then
+            echo "SAN_NO_ASLR=setarch $(uname -m) -R" >> "$GITHUB_ENV"
+          else
+            sudo sysctl vm.mmap_rnd_bits=28
+          fi
 
       # clang-tsan: the runner's clang must link -fsanitize=thread. Its runtime ships in
       # libclang-rt-<major>-dev, installed for that clang if the image lacks it.
@@ -4102,7 +4161,7 @@ jobs:
             sudo apt-get install -y "libclang-rt-$major-dev"
             clang -fsanitize=thread "$RUNNER_TEMP/tsan_check.c" -o "$RUNNER_TEMP/tsan_check"
           fi
-          "$RUNNER_TEMP/tsan_check"
+          ${SAN_NO_ASLR:-} "$RUNNER_TEMP/tsan_check"
           # The leg's --gcc-install-dir must name an installed gcc 13 (its libstdc++).
           test -d /usr/lib/gcc/x86_64-linux-gnu/13 ||
             { echo "::error::/usr/lib/gcc/x86_64-linux-gnu/13 is missing"; exit 1; }
@@ -4124,6 +4183,9 @@ jobs:
           compilers=()
           if [ -n "${{ matrix.cc }}" ]; then
             compilers=(-DCMAKE_C_COMPILER="${{ matrix.cc }}" -DCMAKE_CXX_COMPILER="${{ matrix.cxx }}")
+          fi
+          if [ -n "${SAN_CCACHE:-}" ]; then
+            compilers+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
           fi
           cmake -B build -G Ninja "${compilers[@]}" \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -4148,7 +4210,19 @@ jobs:
           SAN_CXX_TESTS: ${{ matrix.cxx_tests || env.SAN_CXX_TESTS }}
         # -k 0: build on past a failing object, so one run lists every error (a new compiler leg
         # such as clang-tsan otherwise shows them one push at a time).
-        run: cmake --build build --parallel --target $SAN_CXX_TESTS state_exec_bench pycvc -- -k 0
+        run: ${SAN_NO_ASLR:-} cmake --build build --parallel --target $SAN_CXX_TESTS state_exec_bench pycvc -- -k 0
+
+      - name: Compiler cache statistics (self-hosted)
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: |
+          # Reports only: an older ccache without --show-log-stats does not fail the lane.
+          if [ -n "${SAN_CCACHE:-}" ] && [ -f "${CCACHE_STATSLOG:-}" ]; then
+            ccache --show-log-stats -v || true
+          fi
+          if [ -n "${SAN_CCACHE:-}" ]; then
+            ccache --show-stats || true
+          fi
 
       - name: Run the suites under ${{ matrix.name }}
         shell: bash
@@ -4170,7 +4244,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S3C }}
             ${{ env.SAN_REQUIRED_S2C }}
             ${{ env.SAN_REQUIRED_NET }}
-        run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
+        run: ${SAN_NO_ASLR:-} bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
       - name: Upload the sanitizer logs
         if: always()
