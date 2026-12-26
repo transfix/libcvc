@@ -1995,6 +1995,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/color_value.h)
 # roles, their derivation, the look resolved, contrast, the terminal mappings.
 list(APPEND SOURCE_FILES ariadne/ui_theme.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/ui_theme.h)
+# The look in the core (ARIADNE_THEMES.md section 4, TH2): appearance: leaves, the theme catalogue,
+# the mirror.
+list(APPEND SOURCE_FILES ariadne/appearance.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/appearance.h)
 # ARIADNE_SHELL.md 4.9 applications' icons: meta.icons, a menu item's icon:, the size drawn.
 list(APPEND SOURCE_FILES ariadne/app_icons.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)

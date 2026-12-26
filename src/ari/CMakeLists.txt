@@ -774,6 +774,7 @@ if(EMSCRIPTEN)
     target_link_options(${target} PRIVATE
       "--embed-file=${CVC_ARI_WASM_DOC}@/${_ari_doc_name}"
       "--embed-file=${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components@/usr/share/libcvc/ariadne/components"
+      "--embed-file=${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/themes@/usr/share/libcvc/ariadne/themes"
       -sJSPI
       -sALLOW_MEMORY_GROWTH=1
       -sSTACK_SIZE=2097152

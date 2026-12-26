@@ -1986,6 +1986,77 @@ windows:
   EXPECT_TRUE(pic.background.color.set);
 }
 
+// ARIADNE_SPEC.md 10.2 `font:` on any widget: a family's name, or a map of family, size (px at UI
+// size 100 %, or a percent), weight (100 to 900, normal or bold) and style. What it can't read
+// warns and stays unset, so the widget keeps the font around it.
+TEST(AriadneLoader, FontParses) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"ari(
+meta: { min_libcvc: "0.0.0" }
+windows:
+  - window: W
+    font: Liberation Sans
+    children:
+      - type: group
+        font: mono
+        children:
+          - text: inside
+      - type: group
+        font: { size: 24, weight: bold, style: italic }
+      - type: group
+        font: { family: ui, size: "50%", weight: 300, style: normal }
+      - type: group
+        font: { size: -3, weight: heavy, style: oblique, colour: red }
+      - text: sized
+        font: 20
+      - text: plain
+)ari");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *win = find(r.root, Kind::Window);
+  ASSERT_NE(win, nullptr);
+  EXPECT_EQ(win->font.family, "Liberation Sans");
+  EXPECT_FALSE(win->font.size.is_set());
+  ASSERT_EQ(win->children.size(), 6u);
+  const WidgetFont &mono = win->children[0].font;
+  EXPECT_EQ(mono.family, "mono");
+  EXPECT_FALSE(win->children[0].children[0].font.any()); // inherited at draw time, not copied
+  const WidgetFont &big = win->children[1].font;
+  EXPECT_TRUE(big.family.empty());
+  EXPECT_EQ(big.size.unit, Unit::Px);
+  EXPECT_FLOAT_EQ(big.size.value, 24.0f);
+  EXPECT_EQ(big.weight, 700);
+  EXPECT_EQ(big.italic, 1);
+  const WidgetFont &half = win->children[2].font;
+  EXPECT_EQ(half.family, "ui");
+  EXPECT_EQ(half.size.unit, Unit::Percent);
+  EXPECT_FLOAT_EQ(half.size.value, 50.0f);
+  EXPECT_EQ(half.weight, 300);
+  EXPECT_EQ(half.italic, 0);
+  EXPECT_FALSE(win->children[3].font.any());
+  EXPECT_TRUE(has_warning(r, "font size: '-3' is not px above 0"));
+  EXPECT_TRUE(has_warning(r, "font weight: 'heavy' is not 100 to 900"));
+  EXPECT_TRUE(has_warning(r, "font style: 'oblique' is not normal or italic"));
+  EXPECT_TRUE(has_warning(r, "font: has no key 'colour'"));
+  EXPECT_FALSE(win->children[4].font.any());
+  EXPECT_TRUE(has_warning(r, "font: '20' is not a family's name"));
+  EXPECT_FALSE(win->children[5].font.any());
+  EXPECT_EQ(loader_warnings(r).size(), 5u) << ::testing::PrintToString(r.warnings);
+  // The schema (where it is built) reports the bad ones, and nothing about the forms it takes.
+  const auto schema_at = [&r](const std::string &prefix) {
+    for (const SchemaIssue &i : r.schema_issues)
+      if (i.pointer.rfind(prefix, 0) == 0)
+        return true;
+    return false;
+  };
+  if (have_jsonschema()) {
+    EXPECT_TRUE(schema_at("/windows/0/children/3/font"));
+    EXPECT_TRUE(schema_at("/windows/0/children/4/font"));
+    for (const char *ok : {"/windows/0/font", "/windows/0/children/0/font",
+                           "/windows/0/children/1/font", "/windows/0/children/2/font"})
+      EXPECT_FALSE(schema_at(ok)) << ok << ": " << ::testing::PrintToString(r.warnings);
+  }
+}
+
 TEST(AriadneLoader, BareScalarsAndLiteralVsBoundText) {
   SKIP_WITHOUT_YAML();
   LoadResult r = fresh_load(R"(

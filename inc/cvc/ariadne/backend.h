@@ -44,6 +44,9 @@ class app;
 class image;
 namespace ariadne {
 
+struct UiLook;        // appearance.h / ui_theme.h: the look a backend draws with
+struct UiLookSupport; // ... and what it does with one
+
 struct BoolEdit {
   bool changed = false;
   bool committed = false;
@@ -685,6 +688,14 @@ public:
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
 
+  // docs/roadmap/ARIADNE_THEMES.md 4.2 the look to draw with: called before begin_frame, on the
+  // first frame and then only when the look changes (the theme, the variant, an override, the
+  // system's mode). Default: nothing, so the backend keeps its own look.
+  virtual void apply_ui_look(const UiLook &look);
+  // 5.1 what this backend does with a look, mirrored to ariadne.appearance.honours. Default:
+  // nothing of it.
+  virtual UiLookSupport ui_look_support() const;
+
   // ARIADNE_SHELL.md 4.14 a titled section of a settings window (an application's page): true when
   // its content is to be drawn now, closed with end_section(). The default draws a rule and the
   // title and is always open; ImGui draws a collapsing header, open at first.
@@ -874,6 +885,14 @@ public:
   // BeginDisabled()/EndDisabled().
   virtual void begin_disabled() {}
   virtual void end_disabled() {}
+
+  // Font scope (ARIADNE_SPEC.md 10.2 `font:`). The core wraps a widget whose `font:` sets anything,
+  // and its subtree, in begin_font()/end_font(), inside its disabled scope: the backend draws them
+  // in that font, each field the widget leaves unset kept from the scope around it (the UI font
+  // at the top). Balanced like the other begin/end pairs. NO-OP defaults: a terminal draws in its
+  // own font.
+  virtual void begin_font(const WidgetFont &) {}
+  virtual void end_font() {}
 
   // Attach a hover tooltip to the item JUST emitted (§4 read-lane `tooltip`). Called
   // immediately after a widget's primitive. Non-pure NO-OP default so a backend with no

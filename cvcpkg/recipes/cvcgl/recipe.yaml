@@ -145,6 +145,11 @@ depends:
     # browser's own <video> / <audio>.
     - name: ffmpeg-lgpl
       platforms: [linux, macos, windows, freebsd, openbsd, netbsd]
+    # Liberation Sans and Mono (noarch, share/fonts/truetype/liberation): the UI font where the
+    # system has none and the monospace font after the system's (src/cvcGL/fonts/README.md). The
+    # build tree takes a copy; src/cvcGL/CMakeLists.txt finds it under the deps prefix.
+    - name: liberation-fonts
+      platforms: [linux, macos, windows, freebsd, openbsd, netbsd]
   runtime:
     # cvcGL's public interface links cvc::cvc and the VTK modules.
     - name: libcvc
@@ -158,6 +163,9 @@ depends:
     - name: sdl3
     # cvcMedia's FFmpeg libraries (private, shared): loaded at run time.
     - name: ffmpeg-lgpl
+      platforms: [linux, macos, windows, freebsd, openbsd, netbsd]
+    # The overlay's UI and monospace fonts, found beside cvcGL in the same prefix.
+    - name: liberation-fonts
       platforms: [linux, macos, windows, freebsd, openbsd, netbsd]
   host_tools:
     - cmake

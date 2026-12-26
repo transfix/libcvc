@@ -387,6 +387,14 @@ catalog:
     args: { title: Network cache, id: http_cache }   # defaults
     verbs: [http_cache.clear]
     note: "arigl puts it in every document, opened from Settings > Network cache...; Clear is the bare action http_cache.clear, which AppRuntime handles (uri_http_cache.h: clear_http_cache)"
+  - component: appearance_gallery
+    file: appearance_gallery.ari
+    unit: appearance_gallery
+    nodes: []
+    binds: "<prefix>.ariadne.appearance.{theme,variant,status,error,roles.<role>,contrast.<pair>} (the look the runtime mirrors), <prefix>.{id}.* (its sample controls)"
+    for: "the look in use: every colour role drawn in itself with its #rrggbb, the controls drawn in the look, and the contrast of text, links and the focus ring (docs/roadmap/ARIADNE_THEMES.md 3.1)"
+    args: { title: Appearance, id: appearance_gallery }   # defaults
+    note: "a theme document opened on its own runs this file in that theme (ari run slate.ari); ari run cvc://components/appearance_gallery.ari --appearance sand shows an installed one"
   - component: shell
     file: shell.ari
     nodes: []

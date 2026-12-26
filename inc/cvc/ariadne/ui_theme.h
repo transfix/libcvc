@@ -138,7 +138,13 @@ struct UiMetrics {
   std::optional<float> window_rounding, control_rounding, window_border, control_border, indent,
       scrollbar;
   std::optional<std::array<float, 2>> window_padding, control_padding, spacing, inner_spacing;
+  bool operator==(const UiMetrics &) const = default;
 };
+// Section 3.4's metric `name` from text ("8", or "8,4" for a pair), clamped as a theme's is. False
+// for a name that is no metric or a value that does not parse (`m` is left as it was).
+bool set_ui_metric(UiMetrics &m, std::string_view name, std::string_view text);
+// The metrics' names, in section 3.4's order.
+std::vector<std::string> ui_metric_names();
 
 // Section 3.5: one font role. `files` paths are absolute once read (inside the theme's
 // directory); `file` is a user's override only.
@@ -148,9 +154,11 @@ struct UiFont {
   std::optional<int> weight;
   std::string regular, bold, italic, bold_italic;
   std::string file;
+  bool operator==(const UiFont &) const = default;
 };
 struct UiFonts {
   UiFont ui, mono;
+  bool operator==(const UiFonts &) const = default;
 };
 
 // A colour a terminal draws: its own foreground or background, one of its indexed colours (0..15
@@ -182,6 +190,7 @@ struct UiTerminalColors {
   UiColor foreground, background, cursor;
   std::array<UiColor, 16> palette{};
   std::string frame, frame_focused; // rounded, light, heavy, double; "" for the default
+  bool operator==(const UiTerminalColors &) const = default;
 };
 
 // Section 3.9.
@@ -333,6 +342,7 @@ struct UiLook {
   UiMetrics metrics;
   UiFonts fonts;
   float scale = 1.0f;
+  bool scale_chosen = false; // a `scale` leaf gave it (Q1); else the host's own size stands
   std::array<TermColor, kUiRoleCount> ansi{}; // each role at 16 colours (section 3.8)
   UiTerminalColors terminal;
   UiColor ink, paper; // section 3.9 (paper transparent when the theme gives none)
@@ -340,6 +350,7 @@ struct UiLook {
   std::map<std::string, UiColor> imgui;
   std::vector<std::string> warnings; // the floor's, for the Appearance section
   UiColor role(UiRole r) const { return roles[static_cast<std::size_t>(r)]; }
+  bool operator==(const UiLook &) const = default;
 };
 
 // Section 4.2: `theme`'s variant for `mode` (system: the host's, else the theme's
@@ -348,6 +359,10 @@ struct UiLook {
 // background override that leaves the theme's text under it), the UI's size.
 UiLook resolve_ui_look(const UiTheme &theme, UiMode mode, const UiOverrides &overrides,
                        const UiHostFacts &host);
+
+// Each role as it is seen (section 9): composited over what lies behind it, background over black,
+// the title bars over background, an on_ role over its fill, every other role over surface.
+std::array<UiColor, kUiRoleCount> ui_opaque_roles(const std::array<UiColor, kUiRoleCount> &roles);
 
 // ---- terminals ----------------------------------------------------------------------------------
 

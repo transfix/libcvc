@@ -63,6 +63,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"},
         "main_window": {"$ref": "#/$defs/main_window"},
         "theme": {"$ref": "#/$defs/theme", "description": "A UI theme: a document holding only meta: and theme: is one (docs/roadmap/ARIADNE_THEMES.md 3.1)."},
+        "appearance": {"$ref": "#/$defs/appearance"},
         "front": {
           "$ref": "#/$defs/string",
           "description": "The state key that names the application in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, 4.14)."
@@ -823,6 +824,25 @@
         }
       ]
     },
+    "font": {
+      "description": "The font the widget and its subtree are drawn in (ARIADNE_SPEC.md 10.2): a family's name (ui, mono or an installed family), or a map.",
+      "anyOf": [
+        {"$ref": "#/$defs/string"},
+        {
+          "type": "object",
+          "properties": {
+            "family": {"$ref": "#/$defs/string", "description": "ui, mono or an installed family's name."},
+            "size": {
+              "description": "px at UI size 100 %, or a percent of the surrounding size.",
+              "anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "string", "pattern": "^[0-9]*\\.?[0-9]+%$"}]
+            },
+            "weight": {"anyOf": [{"type": "number", "minimum": 100, "maximum": 900}, {"enum": ["normal", "regular", "bold"]}]},
+            "style": {"enum": ["normal", "italic"]}
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
     "runs": {
       "description": "Rich text: a list of runs (a string, or { text, style, href, on_click, tooltip }), or a state path / expression giving one.",
       "anyOf": [
@@ -895,7 +915,8 @@
         "on_drag_start": {"$ref": "#/$defs/program"},
         "on_drag_end": {"$ref": "#/$defs/program"},
         "on_hover_end": {"$ref": "#/$defs/program"},
-        "hover": {"enum": ["highlight", "none"]}
+        "hover": {"enum": ["highlight", "none"]},
+        "font": {"$ref": "#/$defs/font"}
       }
     },
     "context_menu": {
@@ -928,7 +949,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -948,7 +969,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -964,7 +985,7 @@
         "collapse": {"$ref": "#/$defs/collapse"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -980,7 +1001,7 @@
         "children": {"$ref": "#/$defs/widget_list"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1030,7 +1051,7 @@
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1041,7 +1062,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"app_menus": {"$ref": "#/$defs/label", "description": "Ignored: the menu is the one it is in."}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1057,7 +1078,7 @@
         "on": {"$ref": "#/$defs/w_menu_item/properties/on"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1068,7 +1089,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"windows_menu": {"$ref": "#/$defs/label", "description": "The widget's label."}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1090,7 +1111,7 @@
         "auth": {"$ref": "#/$defs/string", "description": "Credentials for an icon by URL."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1126,7 +1147,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1162,7 +1183,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1186,7 +1207,7 @@
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1209,7 +1230,7 @@
         "on": {"$ref": "#/$defs/program", "description": "A state_exec program run after the answer is written."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1230,7 +1251,7 @@
         "on": {"$ref": "#/$defs/program", "description": "A state_exec program run after the handle is written."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1248,7 +1269,7 @@
         "glyphs": {"enum": ["braille", "ascii"]}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1268,7 +1289,7 @@
         "overlay": {"$ref": "#/$defs/scalar", "description": "The caption over the bar."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1289,7 +1310,7 @@
         "height": {"type": "number", "exclusiveMinimum": 0}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1339,7 +1360,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1382,9 +1403,50 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
+      "additionalProperties": false
+    },
+    "appearance": {
+      "type": "object",
+      "description": "The look the document is drawn in (docs/roadmap/ARIADNE_THEMES.md 4.1): the literal fields are the defaults for the leaves of the bind: subtree, read again when it changes. Only the outermost document's counts.",
+      "properties": {
+        "bind": {"$ref": "#/$defs/string", "description": "The state subtree its leaves are read from (shell.settings.appearance)."},
+        "theme": {"$ref": "#/$defs/string", "description": "An installed theme's id; here, also a theme document's URI, relative to this document or cvc://, never http(s) (ARIADNE_THEMES.md Q16)."},
+        "mode": {"enum": ["dark", "light", "system"]},
+        "terminal": {"enum": ["own", "theme"]},
+        "scale": {"type": "number", "minimum": 0.5, "maximum": 3, "description": "The UI's size."},
+        "colors": {
+          "type": "object",
+          "description": "Overrides of colour roles (ARIADNE_THEMES.md 3.2).",
+          "patternProperties": {"^(background|surface|raised|title|title_active|text|muted|border|control|accent|on_accent|selection|focus|link|info|success|warning|error|on_info|on_success|on_warning|on_error|code|scrim|c0|c1|c2|c3|c4|c5|c6|c7)$": {"$ref": "#/$defs/theme_color"}, "^x-": true},
+          "additionalProperties": false
+        },
+        "metrics": {"$ref": "#/$defs/theme_metrics"},
+        "fonts": {
+          "type": "object",
+          "properties": {
+            "ui": {"$ref": "#/$defs/appearance_font"},
+            "mono": {"$ref": "#/$defs/appearance_font"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "appearance_font": {
+      "type": "object",
+      "description": "An override of one font role (ARIADNE_THEMES.md 3.5): file is a font file the user picked.",
+      "properties": {
+        "family": {"$ref": "#/$defs/string"},
+        "size": {"type": "number"},
+        "weight": {"type": "number"},
+        "file": {"$ref": "#/$defs/string"}
+      },
+      "patternProperties": {"^x-": true},
       "additionalProperties": false
     },
     "w_canvas": {
@@ -1452,7 +1514,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1798,7 +1860,7 @@
         "section": {"enum": ["applications", "main_window"]}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1891,7 +1953,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1921,7 +1983,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1974,7 +2036,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -1996,7 +2058,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2022,7 +2084,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2050,7 +2112,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2079,7 +2141,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2109,7 +2171,7 @@
         "color": {"$ref": "#/$defs/option_colors"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2139,7 +2201,7 @@
         "color": {"$ref": "#/$defs/option_colors"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2165,7 +2227,7 @@
         "values": {"type": "array", "items": {"$ref": "#/$defs/scalar"}}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2194,7 +2256,7 @@
         "on_remove": {"$ref": "#/$defs/program"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2218,7 +2280,7 @@
         "password": {"$ref": "#/$defs/flag"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2239,7 +2301,7 @@
         "wrap": {"$ref": "#/$defs/flag"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2267,7 +2329,7 @@
         "on_change": {"$ref": "#/$defs/program"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2291,7 +2353,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2333,7 +2395,7 @@
         "interval": {"$ref": "#/$defs/string"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2357,7 +2419,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2385,7 +2447,7 @@
         "save": {"$ref": "#/$defs/flag", "description": "false: no Save image... in the picture's context menu (§5.29)."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2417,7 +2479,7 @@
         "save": {"$ref": "#/$defs/flag", "description": "false: no Save video... in the picture's context menu (§5.29)."}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2448,7 +2510,7 @@
         "muted": {"$ref": "#/$defs/flag"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2471,7 +2533,7 @@
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2482,7 +2544,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"separator": {}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2567,7 +2629,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2578,7 +2640,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2589,7 +2651,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2600,7 +2662,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2611,7 +2673,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {"context_menu": {"$ref": "#/$defs/context_menu"}},
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2632,7 +2694,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2668,7 +2730,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2931,7 +2993,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false
@@ -2977,7 +3039,7 @@
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false,
@@ -3051,7 +3113,7 @@
         }
       },
       "patternProperties": {
-        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover|font)$": true,
         "^x-": true
       },
       "additionalProperties": false,

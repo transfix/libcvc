@@ -210,6 +210,16 @@ struct Extent {
   bool is_set() const { return unit != Unit::Auto; }
 };
 
+// ARIADNE_SPEC.md 10.2 `font:` the font a widget and everything inside it are drawn in. Each field
+// left unset keeps the font around it (the UI font at the top).
+struct WidgetFont {
+  std::string family; // "ui", "mono" or an installed family's name; "" the surrounding one
+  Extent size;        // Px: px at UI size 100 %; Percent: of the surrounding size; Auto: kept
+  int weight = 0;     // 100 to 900, bold from 600; 0 kept
+  int italic = -1;    // 1 italic, 0 upright; -1 kept
+  bool any() const { return !family.empty() || size.is_set() || weight != 0 || italic >= 0; }
+};
+
 // A §3.0.3b size or track value as text: "50%" (or a bare 0<v<1 fraction) a percent, "", "auto"
 // or 0 auto (fit), any other number px. Text that is no number is auto. The loader reads a
 // document's sizes with it, and a table its columns' widths from state (columns: {bind}).
@@ -362,6 +372,7 @@ struct TextRunSpec {
 struct MountsSpec;     // Kind::Mounts's slot, below
 struct MountScene;     // a mount's scene and datasets (mount_scene.h)
 struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct AppearanceSpec; // a document's appearance: block (appearance.h)
 struct Contributions;  // what a document's contributes: adds, below
 struct Shares;         // what a document's shares: names, below
 
@@ -714,6 +725,9 @@ struct WidgetNode {
   // §5.12 a Window / Group's background picture (any() false: none).
   Background background;
 
+  // ARIADNE_SPEC.md 10.2 `font:` (any() false: the surrounding font).
+  WidgetFont font;
+
   // §5.13 Kind::Video / Kind::Audio: `src` (a URI, or a computed expression giving one) and
   // `media_auth` name the source; img_size / img_h / img_fit the picture's box; `bind` the state
   // prefix its player reports to and takes playing / seek / muted from; `poster` a picture (a URI)
@@ -887,6 +901,9 @@ struct WidgetNode {
   // without one) and its `front:` key, which names the application in the main view.
   std::shared_ptr<const MainWindowSpec> main_window;
   std::string front;
+  // docs/roadmap/ARIADNE_THEMES.md 4.1, on the document's root only: its `appearance:` block (null
+  // without one), the look the Runtime resolves when its leaves change.
+  std::shared_ptr<const AppearanceSpec> appearance;
   // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
   // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
   // menus of the document that loads it, 4.7), and the settings its `shares:` names for the

@@ -18,7 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cvc/ariadne/ariadne.h> // has_widget_type (custom-widget load-time check)
+#include <cvc/ariadne/appearance.h> // appearance: (ARIADNE_THEMES.md 4.1)
+#include <cvc/ariadne/ariadne.h>    // has_widget_type (custom-widget load-time check)
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/doc_coverage.h> // ACV-4 what a load read, with coverage on
 #include <cvc/ariadne/fmt.h>          // kClewProgramBlocks: the blocks dsl: clew writes in clew
@@ -119,7 +120,7 @@ constexpr const char *kBuiltinBlocks[] = {
     "requires",     "keys",      "windows_menu", "tests",         "functions",     "data",
     "assets",       "scenes",    "clock",        "menu_collapse", "notifications", "prototypes",
     "context_menu", "state",     "main_window",  "front",         "contributes",   "shares",
-    "saved",        "app_menus", "dsl",          "theme"};
+    "saved",        "app_menus", "dsl",          "theme",         "appearance"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -2241,6 +2242,130 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
   return spec;
 }
 
+// docs/roadmap/ARIADNE_THEMES.md 4.1 `appearance:` on the outermost document: `bind:`, the state
+// subtree its leaves are read from, and the literal fields, as leaves (appearance.h), the defaults
+// for leaves the subtree does not hold. A literal `theme:` may name a theme document by URI,
+// relative to this document or cvc://, never http(s) (Q16).
+CVC_ARI_NOINLINE std::shared_ptr<const AppearanceSpec> parse_appearance(Ctx &ctx,
+                                                                        const YAML::Node &n) {
+  auto spec = std::make_shared<AppearanceSpec>();
+  spec->base = ctx.base_dir;
+  if (!n.IsMap()) {
+    ctx.warn("ari: appearance: must be a map (theme:, mode:, terminal:, scale:, colors:, "
+             "metrics:, fonts:, bind:) — ignored");
+    return spec;
+  }
+  const auto ext = [](const std::string &k) { return k.rfind("x-", 0) == 0; }; // ignored
+  const auto key_of = [](const YAML::Node &k) { return k.IsScalar() ? k.Scalar() : std::string(); };
+  // A value as a leaf's text: a scalar, or [x, y] as "x,y".
+  const auto text_of = [](const YAML::Node &v) -> std::string {
+    if (v.IsScalar())
+      return v.Scalar();
+    if (v.IsSequence() && v.size() == 2 && v[0].IsScalar() && v[1].IsScalar())
+      return v[0].Scalar() + "," + v[1].Scalar();
+    return std::string();
+  };
+  const auto put = [&](const std::string &leaf, const YAML::Node &v) {
+    const std::string t = text_of(v);
+    if (t.empty())
+      ctx.warn("ari: appearance: " + leaf + " must be a value — ignored");
+    else
+      spec->defaults.emplace_back(leaf, t);
+  };
+  for (const auto &kv : n) {
+    const std::string key = key_of(kv.first);
+    const YAML::Node v = kv.second;
+    if (ext(key))
+      continue;
+    if (key == "bind") {
+      spec->bind = v.IsScalar() ? v.Scalar() : std::string();
+      if (spec->bind.empty() || spec->bind.front() == '(') {
+        ctx.warn("ari: appearance: bind: needs a state key (bind: shell.settings.appearance)");
+        spec->bind.clear();
+      }
+    } else if (key == "theme") {
+      const std::string t = v.IsScalar() ? v.Scalar() : std::string();
+      const std::string scheme =
+          t.find("://") == std::string::npos ? std::string() : t.substr(0, t.find("://"));
+      if (scheme == "http" || scheme == "https")
+        ctx.warn("ari: appearance: theme: " + t +
+                 " is refused: a theme is read from a file or cvc://, never the network "
+                 "(ARIADNE_THEMES.md Q16)");
+      else
+        put(key, v);
+    } else if (key == "mode" || key == "terminal" || key == "scale") {
+      put(key, v);
+    } else if (key == "colors") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: appearance: colors: must be a map of roles — ignored");
+        continue;
+      }
+      for (const auto &c : v) {
+        const std::string role = key_of(c.first);
+        if (ext(role))
+          continue;
+        if (ui_role_from_name(role))
+          put("colors." + role, c.second);
+        else
+          ctx.warn("ari: appearance: colors: has no role '" + role + "' — ignored");
+      }
+    } else if (key == "metrics") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: appearance: metrics: must be a map — ignored");
+        continue;
+      }
+      const std::vector<std::string> names = ui_metric_names();
+      for (const auto &m : v) {
+        const std::string name = key_of(m.first);
+        if (ext(name))
+          continue;
+        if (std::find(names.begin(), names.end(), name) != names.end())
+          put("metrics." + name, m.second);
+        else
+          ctx.warn("ari: appearance: metrics: has no metric '" + name + "' — ignored");
+      }
+    } else if (key == "fonts") {
+      if (!v.IsMap()) {
+        ctx.warn("ari: appearance: fonts: is { ui, mono } — ignored");
+        continue;
+      }
+      for (const auto &f : v) {
+        const std::string role = key_of(f.first);
+        if (ext(role))
+          continue;
+        if ((role != "ui" && role != "mono") || !f.second.IsMap()) {
+          ctx.warn("ari: appearance: fonts: " + role +
+                   " is not ui: or mono: { family, size, weight, file } — ignored");
+          continue;
+        }
+        for (const auto &fk : f.second) {
+          const std::string k = key_of(fk.first);
+          if (k == "family" || k == "size" || k == "weight" || k == "file")
+            put("fonts." + role + "." + k, fk.second);
+          else if (!ext(k))
+            ctx.warn("ari: appearance: fonts: " + role + ": has no key '" + k + "' — ignored");
+        }
+      }
+    } else {
+      ctx.warn("ari: appearance: has no key '" + key + "' — ignored");
+    }
+  }
+  // The literal fields must make sense on their own: a bad one warns once, here.
+  std::vector<std::string> warns;
+  (void)appearance_from_leaves(
+      nullptr,
+      [&](std::string_view leaf) {
+        for (const auto &[k, t] : spec->defaults)
+          if (k == leaf)
+            return t;
+        return std::string();
+      },
+      &warns);
+  for (std::string &w : warns)
+    ctx.warn("ari: " + w);
+  return spec;
+}
+
 // docs/roadmap/ARIADNE_SHELL.md 4.14 `contributes:` (a document's or a fragment's): its `settings:`
 // pages, each `{ page, section, children }` (widgets of its own) or `{ page, section, root, ... }`
 // (a settings: widget over subtrees of its own; filter:, groups:, search: as that widget takes
@@ -3399,6 +3524,69 @@ void parse_background(Ctx &ctx, const YAML::Node &n, Widget &w) {
     ctx.warn("ari: background: has no src:, bind: or color: — nothing to draw");
 }
 
+// ARIADNE_SPEC.md 10.2 `font:` a family's name, or a map of family, size, weight and style. A
+// value that is not one warns and is left unset, so the widget keeps the font around it.
+void parse_font(Ctx &ctx, const YAML::Node &n, Widget &w) {
+  WidgetFont &f = w.font;
+  if (n.IsScalar()) {
+    double size = 0.0;
+    if (n.Scalar().empty() || number_into(n, size))
+      ctx.warn("ari: font: '" + n.Scalar() +
+               "' is not a family's name (a size is {size: N}) — ignored");
+    else
+      f.family = n.Scalar();
+    return;
+  }
+  if (!n.IsMap()) {
+    ctx.warn("ari: font: must be a family's name or a map (family, size, weight, style) — ignored");
+    return;
+  }
+  for (const auto &kv : n) {
+    const std::string k = kv.first.Scalar();
+    const YAML::Node v = kv.second;
+    const std::string s = v.IsScalar() ? v.Scalar() : std::string();
+    double x = 0.0;
+    if (k == "family") {
+      if (s.empty() || number_into(v, x))
+        ctx.warn("ari: font family: is a family's name (ui, mono or an installed one) — ignored");
+      else
+        f.family = s;
+    } else if (k == "size") {
+      if (!s.empty() && s.back() == '%') {
+        const YAML::Node pct(s.substr(0, s.size() - 1));
+        if (number_into(pct, x) && x > 0.0)
+          f.size = Extent{Unit::Percent, static_cast<float>(x)};
+        else
+          ctx.warn("ari: font size: '" + s + "' is not a percent above 0 — ignored");
+      } else if (number_into(v, x) && x > 0.0) {
+        f.size = Extent{Unit::Px, static_cast<float>(x)};
+      } else {
+        ctx.warn("ari: font size: '" + s + "' is not px above 0 or a percent — ignored");
+      }
+    } else if (k == "weight") {
+      if (s == "normal" || s == "regular")
+        f.weight = 400;
+      else if (s == "bold")
+        f.weight = 700;
+      else if (number_into(v, x) && x >= 100.0 && x <= 900.0)
+        f.weight = static_cast<int>(x);
+      else
+        ctx.warn("ari: font weight: '" + s + "' is not 100 to 900, normal or bold — ignored");
+    } else if (k == "style") {
+      if (s == "normal")
+        f.italic = 0;
+      else if (s == "italic")
+        f.italic = 1;
+      else
+        ctx.warn("ari: font style: '" + s + "' is not normal or italic — ignored");
+    } else {
+      ctx.warn("ari: font: has no key '" + k + "' (family, size, weight, style) — ignored");
+    }
+  }
+  if (n.size() == 0)
+    ctx.warn("ari: font: {} sets nothing — ignored");
+}
+
 // §5.9 a window's `maximized:`, the maximize it starts with until the user picks: true, false, or
 // phone (maximized only where the view is a phone's).
 std::string start_maximized(Ctx &ctx, const YAML::Node &n, const std::string &label) {
@@ -3442,6 +3630,9 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
   // A custom type's background: is one of its props, its handler's to read (ARIADNE_SPEC.md 10.4).
   if (has(n, "background") && w.kind != Kind::Custom)
     parse_background(ctx, n["background"], w);
+  // Its font: too; on any other widget the font it and its subtree are drawn in (10.2).
+  if (has(n, "font") && w.kind != Kind::Custom)
+    parse_font(ctx, n["font"], w);
   // §5.26 a colour, written here or computed each frame. The other kinds that take a `color:`
   // key (the colour picker, whose label it is, a tf_editor, a custom type) read their own.
   if (has(n, "color") && (w.kind == Kind::Text || w.kind == Kind::Radio || w.kind == Kind::Button ||
@@ -4903,6 +5094,10 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     if (frag.IsMap() && frag[k])
       ctx.warn("ari: load '" + uri + "': the fragment's " + k +
                ": is ignored — the main window is the outermost document's");
+  // ARIADNE_THEMES.md 4.1 (Q11) so is the look: the shell's, never a module's.
+  if (frag.IsMap() && frag["appearance"])
+    ctx.warn("ari: load '" + uri +
+             "': the fragment's appearance: is ignored — the look is the outermost document's");
   // 4.13 (SH16) what is kept across runs is the outermost document's to say, and its
   // applications': a mounts: entry's saved: keys are kept with its record, under its principal
   // and its document (transfix/libcvc#2030). A load: module's keys are its document's.
@@ -7945,6 +8140,9 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
   if (doc.IsMap()) { // ARIADNE_SHELL.md 4.14 its main window, its front key, its own pages
     if (doc["main_window"])
       r.root.main_window = parse_main_window(ctx, doc["main_window"]);
+    // docs/roadmap/ARIADNE_THEMES.md 4.1 its look, read by the Runtime when it changes
+    if (doc["appearance"])
+      r.root.appearance = parse_appearance(ctx, doc["appearance"]);
     // docs/roadmap/ARIADNE_THEMES.md 3.1 (Q15): theme: is a theme document's block, a document
     // that holds only meta: and theme:, which read_ui_theme reads and nothing loads. In any other
     // document the block is ignored. dsl: is no block (a theme has no programs for it, and

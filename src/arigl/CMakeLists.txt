@@ -589,9 +589,11 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 endif()
 
 if(EMSCRIPTEN)
-  # cvcGL's fallback fonts (src/cvcGL/fonts): a browser has no system fonts for ImGui, so each
-  # browser host embeds them where an install keeps them (<prefix>/share/libcvc/fonts), and the
-  # overlay finds them there: DejaVu Sans Mono as the UI font, Twemoji's colour emoji under it.
+  # cvcGL's fonts (src/cvcGL/fonts, and cvcpkg's liberation-fonts where the deps prefix has it): a
+  # browser has no system fonts for ImGui, so each browser host embeds them where an install keeps
+  # them (<prefix>/share/libcvc/fonts), and the overlay finds them there: Liberation Sans as the UI
+  # font (DejaVu Sans Mono without the package), Liberation Mono for code, Twemoji's colour emoji
+  # under them.
   set(_arigl_font_embed "")
   if(CVCGL_FONT_DIR AND EXISTS "${CVCGL_FONT_DIR}/Twemoji.Mozilla.ttf")
     set(_arigl_font_embed "--embed-file=${CVCGL_FONT_DIR}@/usr/share/libcvc/fonts")
@@ -630,9 +632,12 @@ if(EMSCRIPTEN)
   # The component library the document imports (cvc://components/...: its Users and Chat windows),
   # embedded where an install keeps it, as arigl-web does.
   set(_cyprty_components "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components")
-  file(GLOB_RECURSE _cyprty_component_files CONFIGURE_DEPENDS "${_cyprty_components}/*.ari")
+  file(GLOB_RECURSE _cyprty_component_files CONFIGURE_DEPENDS "${_cyprty_components}/*.ari"
+       "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/themes/*.ari")
+  # The built-in UI themes beside them (cvc://themes/..., docs/roadmap/ARIADNE_THEMES.md 7.1).
   target_link_options(cyprty PRIVATE
                       "--embed-file=${_cyprty_components}@/usr/share/libcvc/ariadne/components"
+                      "--embed-file=${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/themes@/usr/share/libcvc/ariadne/themes"
                       ${_arigl_font_embed})
   target_compile_definitions(cyprty PRIVATE CVC_ARIGL_COMPONENT_DIR="/usr/share/libcvc/ariadne")
   # Relink (re-embed) whenever the baked document or a component changes; otherwise a .ari-only
@@ -673,7 +678,11 @@ if(EMSCRIPTEN)
     list(APPEND _arigl_wasm_link -sPTHREAD_POOL_SIZE=6)
   endif()
   set(_arigl_components "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components")
-  file(GLOB_RECURSE _arigl_component_files CONFIGURE_DEPENDS "${_arigl_components}/*.ari")
+  # The built-in UI themes (cvc://themes/..., docs/roadmap/ARIADNE_THEMES.md 7.1), beside the
+  # components wherever a page carries them.
+  set(_arigl_themes "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/themes")
+  file(GLOB_RECURSE _arigl_component_files CONFIGURE_DEPENDS "${_arigl_components}/*.ari"
+       "${_arigl_themes}/*.ari")
 
   # In the examples' browser gallery (examples/web), arigl is the gallery's Ariadne app: every
   # .ari demo there is arigl opened on its document (<gallery>/arigl/?doc=<name>), and its Demos
@@ -690,13 +699,15 @@ if(EMSCRIPTEN)
       # --preload-file with --embed-file, and the datasets are too big to embed in the module.
       "--preload-file=${_arigl_examples}/ariadne/documents@/ariadne/documents"
       "--preload-file=${_arigl_components}@/components"
+      "--preload-file=${_arigl_themes}@/themes"
       ${_arigl_wasm_link})
     if(EXISTS "${_arigl_examples}/data") # the FEM gallery's datasets
       target_link_options(arigl PRIVATE "--preload-file=${_arigl_examples}/data@/data")
     endif()
     # Re-embed when a document or component changes.
     file(GLOB_RECURSE _arigl_embedded CONFIGURE_DEPENDS
-         "${_arigl_examples}/ariadne/documents/*.ari" "${_arigl_components}/*.ari")
+         "${_arigl_examples}/ariadne/documents/*.ari" "${_arigl_components}/*.ari"
+         "${_arigl_themes}/*.ari")
     set_property(TARGET arigl APPEND PROPERTY LINK_DEPENDS ${_arigl_embedded})
     if(COMMAND cvcgl_wasm_app)
       cvcgl_wasm_app(arigl)
@@ -722,6 +733,7 @@ if(EMSCRIPTEN)
         "--preload-file=${_arigl_examples}/ariadne/documents@/ariadne/documents"
         "--preload-file=${_arigl_examples}/ariadne/terminal@/ariadne/terminal"
         "--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components@/components"
+        "--preload-file=${_arigl_themes}@/themes"
         -sJSPI
         -sALLOW_MEMORY_GROWTH=1
         -sMAXIMUM_MEMORY=4GB
@@ -746,6 +758,7 @@ if(EMSCRIPTEN)
     # download.
     target_link_options(arigl PRIVATE
       "--embed-file=${_arigl_components}@/usr/share/libcvc/ariadne/components"
+      "--embed-file=${_arigl_themes}@/usr/share/libcvc/ariadne/themes"
       ${_arigl_font_embed} ${_arigl_wasm_link})
     target_compile_definitions(arigl PRIVATE
                                CVC_ARIGL_COMPONENT_DIR="/usr/share/libcvc/ariadne")
@@ -807,6 +820,7 @@ if(EMSCRIPTEN)
       endif()
       target_link_options(ariglx PRIVATE
         "--embed-file=${_arigl_components}@/usr/share/libcvc/ariadne/components"
+        "--embed-file=${_arigl_themes}@/usr/share/libcvc/ariadne/themes"
         ${_arigl_font_embed} ${_ariglx_wasm_link} -sINITIAL_MEMORY=67108864)
       target_compile_definitions(ariglx PRIVATE
                                  CVC_ARIGL_COMPONENT_DIR="/usr/share/libcvc/ariadne")

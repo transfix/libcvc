@@ -35,6 +35,7 @@
 #include <cvc/gl/ariadne/stream_node.h>            // register_stream_node_type: type: stream
 #include <cvc/gl/ariadne/stream_texture_binding.h> // StreamTextureBinding (gl-bind-stream sink)
 #include <cvc/gl/ariadne/stream_verbs.h>     // StreamBindingSink / register_gl_stream_intrinsics
+#include <cvc/gl/ariadne/ui_theme_imgui.h>   // ui_page_look: the page's variables (5.3)
 #include <cvc/state/state.h>                 // cvc::state::instance: <prefix>.ariadne.scene
 #include <cvc/state/state_exec/intrinsics.h> // document_scope::slot
 #include <memory>
@@ -46,6 +47,9 @@
 #include <vector>
 #include <vtkRenderWindow.h> // (fullscreen ON): the window covers the screen
 #include <vtkRenderer.h>     // the scene background: a gradient reaches the renderer directly
+#if defined(CVC_ENABLE_SDL) && !defined(__EMSCRIPTEN__)
+#include <SDL3/SDL.h> // SDL_GetSystemTheme: the system's dark or light (ARIADNE_THEMES.md 5.2)
+#endif
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #ifdef CVC_ENABLE_SDL
@@ -76,6 +80,29 @@ EM_JS(int, cvcgl_canvas_fullscreen, (const char *selector, int on), {
 });
 EM_JS(int, cvcgl_canvas_is_fullscreen, (), {
   return document.fullscreenElement || document.webkitFullscreenElement ? 1 : 0;
+});
+// docs/roadmap/ARIADNE_THEMES.md 5.3: the page's CSS variables ("--bg=#171a1f;--fg=...") and its
+// color-scheme, from the look.
+EM_JS(void, cvcgl_page_look, (const char *vars, const char *scheme), {
+  var root = typeof document !== 'undefined' ? document.documentElement : null;
+  if (!root)
+    return;
+  var list = UTF8ToString(vars).split(';');
+  for (var i = 0; i < list.length; i++) {
+    var eq = list[i].indexOf('=');
+    if (eq > 0)
+      root.style.setProperty(list[i].slice(0, eq), list[i].slice(eq + 1));
+  }
+  root.style.colorScheme = UTF8ToString(scheme);
+});
+// The system's dark or light, as the page's prefers-color-scheme has it: 1 dark, 2 light, 0 when
+// the browser cannot tell. The query is made once and read each frame (it follows the system).
+EM_JS(int, cvcgl_page_prefers_dark, (), {
+  if (typeof window === 'undefined' || !window.matchMedia)
+    return 0;
+  if (!Module.cvcglDarkQuery)
+    Module.cvcglDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  return Module.cvcglDarkQuery.matches ? 1 : 2;
 });
 // clang-format on
 #endif
@@ -867,6 +894,15 @@ AriRuntime::AriRuntime(SceneRenderer &view, CameraController &cam, ImGuiOverlay 
   // declared before app_rt_, so the Runtime it points at is destroyed first.
   app_rt_.set_backend(backend_);
   backend_.install(app_rt_.runtime(), *overlay_);
+#ifdef __EMSCRIPTEN__
+  // docs/roadmap/ARIADNE_THEMES.md 5.3: the page follows the look (its loading screen and error
+  // lines), and the page's prefers-color-scheme is the system's mode (frame()).
+  backend_.set_tells_system_mode(true);
+  backend_.set_ui_look_handler([](const ari::UiLook &look) {
+    const UiPageLook page = ui_page_look(look);
+    cvcgl_page_look(ui_page_vars_text(page).c_str(), page.color_scheme.c_str());
+  });
+#endif
   // The scene prefix is the document's (arigl), and the camera, touch, lighting, HUD and settings
   // subscribers under it run on this, the render thread: the document is never pumped on a worker
   // (STATE_EXEC_THREADED.md 4.8, S1-Q6). Before any load().
@@ -1160,6 +1196,7 @@ void AriRuntime::frame(double dt_seconds) {
   view_->processUIEvents(); // VTK interactor -> ImGui (widget input + camera nav)
   if (inputPump_)
     inputPump_(); // the host's own input, delivered this frame
+  pollSystemAppearance();
   cam_->update(moveDt);
   static_cast<GlSceneAdapter *>(scene_.get())->set_tick_dt(fixedClock_ ? dt_seconds : -1.0);
   if (fixedClock_) { // the UI's frame clock (a spinner) advances by dt too
@@ -1169,6 +1206,25 @@ void AriRuntime::frame(double dt_seconds) {
   app_rt_.drain(); // queued Ariadne actions + scheduler slice + (via the adapter) scene sync/tick
   adapter->step_local_user(moveDt); // the user in the world it stepped: their keys, the camera
   views_->update(moveDt); // what each viewport widget's view leaves out, and its camera
+}
+
+// docs/roadmap/ARIADNE_THEMES.md 5.2: the system's dark or light, for `mode: system`: the page's
+// prefers-color-scheme in a browser, SDL3's system theme once its video is up. Told only when
+// known, so a host that tells it some other way keeps its word; the runtime does nothing until it
+// changes.
+void AriRuntime::pollSystemAppearance() {
+  int sys = 0; // 1 dark, 2 light
+#if defined(__EMSCRIPTEN__)
+  sys = cvcgl_page_prefers_dark();
+#elif defined(CVC_ENABLE_SDL)
+  if (SDL_WasInit(SDL_INIT_VIDEO) != 0) {
+    backend_.set_tells_system_mode(true);
+    const SDL_SystemTheme t = SDL_GetSystemTheme();
+    sys = t == SDL_SYSTEM_THEME_DARK ? 1 : (t == SDL_SYSTEM_THEME_LIGHT ? 2 : 0);
+  }
+#endif
+  if (sys != 0)
+    app_rt_.set_system_appearance(sys == 1 ? "dark" : "light");
 }
 
 const ari::world_rules *AriRuntime::walk_rules() const {
