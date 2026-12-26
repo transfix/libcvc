@@ -12,6 +12,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <signal.h>
+#endif
 
 namespace {
 
@@ -220,6 +223,73 @@ TEST(NetWsClient, TwoThreadsSendingOnOneConnectionSendWholeMessages) {
     letters.insert(message[0]);
   }
   EXPECT_EQ(letters, (std::set<char>{'a', 'b'}));
+}
+
+#ifndef _WIN32
+// SIGPIPE at its default disposition and unblocked on this thread (and on the threads it starts),
+// as a host that doesn't ignore it has it: a SIGPIPE delivered ends the process. Put back after.
+class DefaultSigpipe {
+public:
+  DefaultSigpipe() {
+    struct sigaction dfl {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGPIPE, &dfl, &old_action_);
+    sigset_t pipe;
+    sigemptyset(&pipe);
+    sigaddset(&pipe, SIGPIPE);
+    pthread_sigmask(SIG_UNBLOCK, &pipe, &old_mask_);
+  }
+  ~DefaultSigpipe() {
+    pthread_sigmask(SIG_SETMASK, &old_mask_, nullptr);
+    sigaction(SIGPIPE, &old_action_, nullptr);
+  }
+
+private:
+  struct sigaction old_action_ {};
+  sigset_t old_mask_;
+};
+#endif
+
+// A peer that goes in the middle of a large send fails the send, and the process lives with SIGPIPE
+// at its default disposition: every libcurl call that may write holds SIGPIPE off its thread (a
+// libcurl before 7.87 with OpenSSL writes a wss:// socket without MSG_NOSIGNAL). A libcurl that
+// sends with MSG_NOSIGNAL, as it does on every ws:// socket, raises none here, held or not: this
+// pins the contract, and that the mask is left as it was.
+TEST(NetWsClient, APeerThatResetsMidSendFailsTheSendAndTheProcessLives) {
+  REQUIRE_WS_BACKEND();
+#ifndef _WIN32
+  DefaultSigpipe dfl;
+#endif
+  LocalWsServer server([](LocalWsServer::Stream &ws) {
+    // The first bytes of the client's message, then a FIN and a reset (SO_LINGER 0), while the rest
+    // of it, far more than the socket buffers hold, is still to go. A reset after the FIN makes the
+    // client's next write fail with EPIPE, the error that raises SIGPIPE, not ECONNRESET.
+    boost::asio::ip::tcp::socket &s = ws.next_layer();
+    char head[1024];
+    s.read_some(boost::asio::buffer(head));
+    s.shutdown(boost::asio::ip::tcp::socket::shutdown_send);
+    s.set_option(boost::asio::socket_base::linger(true, 0));
+    s.close();
+  });
+  auto c = cvc::net::ws_connect(server.url("/"), {});
+  ASSERT_TRUE(c);
+  std::string error;
+  EXPECT_FALSE(c->send_text(std::string(16u << 20, 'p'), &error));
+  EXPECT_FALSE(error.empty());
+  auto e = c->recv(10);
+  ASSERT_TRUE(e);
+  EXPECT_EQ(e->kind, WsEvent::Kind::Close);
+  EXPECT_FALSE(c->open());
+  EXPECT_FALSE(c->send_text("late", &error));
+  c.reset(); // the destructor's close and cleanup
+#ifndef _WIN32
+  sigset_t mask, pending;
+  pthread_sigmask(SIG_SETMASK, nullptr, &mask);
+  EXPECT_EQ(sigismember(&mask, SIGPIPE), 0) << "SIGPIPE was left blocked";
+  sigpending(&pending);
+  EXPECT_EQ(sigismember(&pending, SIGPIPE), 0) << "a SIGPIPE was left pending";
+#endif
 }
 
 // The handshake's Sec-WebSocket-Protocol line, or "" when it has none.
