@@ -32,6 +32,8 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/state/relay_streams.h>
 #include <deque>
@@ -3874,6 +3876,36 @@ TEST(StateTransportWsTest, AWssRelaysUntrustedCertificateIsRefusedWithTheReason)
   }
   EXPECT_TRUE(proxy.request_lines().empty()) << "no request went past the TLS handshake";
   EXPECT_EQ(relay.connection_count(), 0u);
+  relay.stop();
+}
+
+// Where libcurl's TLS can't take a CA from memory, a dial with the relay's own CA fails, saying
+// why, before anything reaches the relay: it never verifies against the default roots instead.
+// ctest state_transport_ws_gnutls_ca runs it with the system's GnuTLS libcurl in place of the
+// build's (with_gnutls_curl.py); a GnuTLS libcurl that does take one must keep it the CA alone.
+TEST(StateTransportWsTest, AWssDialWithItsOwnCaFailsWhereLibcurlCantTakeIt) {
+  if (!std::getenv("CVC_TEST_CURL_CANT_TAKE_CA"))
+    GTEST_SKIP() << "run by ctest state_transport_ws_gnutls_ca (with_gnutls_curl.py)";
+  WSS_OR_SKIP();
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc::state_transport_ws relay;
+  relay.start("127.0.0.1:0", "S", "C");
+  WssProxy proxy(id, port_of(relay.listen_address()), "/relay-ws");
+  cvc::state_transport_ws c;
+  c.set_tls_config({id.ca_pem});
+  if (!c.connect_to_peer(wss_url(proxy, "/relay-ws"), std::chrono::milliseconds(5000))) {
+    EXPECT_NE(c.dial_error().find("can't verify against a relay's own CA; dial grpcs://"),
+              std::string::npos)
+        << c.dial_error();
+    EXPECT_TRUE(proxy.request_lines().empty()) << "it failed before it connected";
+  } else {
+    std::printf("this libcurl takes a CA from memory: checking it is the CA alone\n");
+    c.stop();
+    cvc::state_transport_ws other;
+    other.set_tls_config({cvc_test::make_localhost_identity().ca_pem});
+    EXPECT_FALSE(
+        other.connect_to_peer(wss_url(proxy, "/relay-ws"), std::chrono::milliseconds(5000)));
+  }
   relay.stop();
 }
 

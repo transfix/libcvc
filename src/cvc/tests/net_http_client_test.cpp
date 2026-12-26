@@ -24,6 +24,11 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef CVC_HTTP_TEST_TLS
+#include "local_https_server.h" // the own-CA cases' server and certificates
+
+#include <cstdlib>
+#endif
 
 using cvc::net::HttpRequest;
 using cvc::net::HttpResponse;
@@ -457,3 +462,71 @@ TEST(NetCurlBackend, ACancelledRequestStopsItsTransfer) {
   early.cancelled = [] { return true; };
   EXPECT_EQ(cvc::net::send(app, early).error, "cvc::net: cancelled");
 }
+
+#ifdef CVC_HTTP_TEST_TLS
+// ── A client's own CA (make_http_client's ca_pem) ──
+
+namespace {
+cvc_test::LocalHttpsServer::Handler answer_ok() {
+  return [](const cvc_test::LocalHttpsServer::Request &) {
+    cvc_test::LocalHttpsServer::Reply r;
+    r.body = "ok";
+    return r;
+  };
+}
+} // namespace
+
+// Its CA is the CA alone: a server it signed answers, and one signed by another CA is refused.
+TEST(NetCurlBackend, AClientsOwnCaIsTheCaAlone) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "no HTTP backend";
+  if (std::getenv("CVC_TEST_CURL_CANT_TAKE_CA"))
+    GTEST_SKIP() << "this libcurl can't take a CA from memory (the next case's run)";
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc_test::LocalHttpsServer server(id, answer_ok());
+  cvc::net::HttpRequest req;
+  req.url = server.url("/own");
+  std::string why;
+  const std::unique_ptr<cvc::net::HttpClient> own = cvc::net::make_http_client({id.ca_pem}, &why);
+  ASSERT_TRUE(own) << why;
+  const cvc::net::HttpResponse r = own->send(req);
+  EXPECT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.status, 200);
+  EXPECT_EQ(r.body, "ok");
+  const std::unique_ptr<cvc::net::HttpClient> other =
+      cvc::net::make_http_client({cvc_test::make_localhost_identity().ca_pem}, &why);
+  ASSERT_TRUE(other) << why;
+  EXPECT_FALSE(other->send(req).ok) << "another CA's client trusts nothing this one signed";
+  EXPECT_EQ(server.asked("/own"), 1u);
+}
+
+// Where libcurl's TLS can't take a CA from memory, a request with the client's own CA fails,
+// saying why, and is never made: it never verifies against the default bundle instead. ctest
+// net_http_client_gnutls_ca runs it with the system's GnuTLS libcurl (with_gnutls_curl.py); a
+// GnuTLS libcurl that does take one must keep it the CA alone.
+TEST(NetCurlBackend, AClientsOwnCaIsRefusedWhereLibcurlCantTakeIt) {
+  if (!std::getenv("CVC_TEST_CURL_CANT_TAKE_CA"))
+    GTEST_SKIP() << "run by ctest net_http_client_gnutls_ca (with_gnutls_curl.py)";
+  ASSERT_TRUE(cvc::net::have_http_backend());
+  const cvc_test::TlsIdentity id = cvc_test::make_localhost_identity();
+  cvc_test::LocalHttpsServer server(id, answer_ok());
+  cvc::net::HttpRequest req;
+  req.url = server.url("/own");
+  std::string why;
+  const std::unique_ptr<cvc::net::HttpClient> own = cvc::net::make_http_client({id.ca_pem}, &why);
+  ASSERT_TRUE(own) << why;
+  const cvc::net::HttpResponse r = own->send(req);
+  if (!r.ok) {
+    EXPECT_NE(r.error.find("can't verify against the client's own CA certificates"),
+              std::string::npos)
+        << r.error;
+    EXPECT_EQ(server.asked("/own"), 0u) << "no request was made";
+  } else {
+    std::printf("this libcurl takes a CA from memory: checking it is the CA alone\n");
+    const std::unique_ptr<cvc::net::HttpClient> other =
+        cvc::net::make_http_client({cvc_test::make_localhost_identity().ca_pem}, &why);
+    ASSERT_TRUE(other) << why;
+    EXPECT_FALSE(other->send(req).ok);
+  }
+}
+#endif // CVC_HTTP_TEST_TLS

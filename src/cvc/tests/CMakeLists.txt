@@ -1354,6 +1354,13 @@ target_link_libraries(net_http_client_test
     GTest::gtest
     GTest::gtest_main
 )
+# Its own-CA cases serve https with a certificate made as they run (local_https_server.h, OpenSSL);
+# without libssl they are left out.
+find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  target_link_libraries(net_http_client_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  target_compile_definitions(net_http_client_test PRIVATE CVC_HTTP_TEST_TLS=1)
+endif()
 
 target_link_libraries(ariadne_data_test
   PRIVATE
@@ -4498,6 +4505,34 @@ if(TARGET state_transport_grpc_test)
 endif()
 if(TARGET state_transport_ws_test)
   cvc_discover_tests(state_transport_ws_test)
+endif()
+# A libcurl whose TLS can't take a CA from memory (transfix/libcvc#2098): with the system's GnuTLS
+# libcurl in place of the build's (with_gnutls_curl.py; Linux, through LD_LIBRARY_PATH), a wss://
+# dial and an https request with a CA of their own fail, saying why, and never verify against the
+# default roots instead. A machine without that libcurl skips, unless CVC_REQUIRE_WSS (CI's
+# lanes, on Ubuntu, where git's libcurl3t64-gnutls is it).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+  if(NOT Python3_EXECUTABLE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+  endif()
+  if(Python3_EXECUTABLE)
+    set(_gnutls_tests)
+    set(_with_gnutls "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/with_gnutls_curl.py")
+    if(CVC_REQUIRE_WSS)
+      list(APPEND _with_gnutls --require) # no GnuTLS libcurl fails the run
+    endif()
+    if(TARGET state_transport_ws_test)
+      add_test(NAME state_transport_ws_gnutls_ca
+               COMMAND ${_with_gnutls} $<TARGET_FILE:state_transport_ws_test>
+                       --gtest_filter=*CantTakeIt*)
+      list(APPEND _gnutls_tests state_transport_ws_gnutls_ca)
+    endif()
+    add_test(NAME net_http_client_gnutls_ca
+             COMMAND ${_with_gnutls} $<TARGET_FILE:net_http_client_test> --gtest_filter=*CantTakeIt*)
+    list(APPEND _gnutls_tests net_http_client_gnutls_ca)
+    set_tests_properties(${_gnutls_tests} PROPERTIES TIMEOUT 120
+                         SKIP_REGULAR_EXPRESSION "no GnuTLS libcurl on this machine")
+  endif()
 endif()
 if(TARGET call_rooms_relay_test)
   cvc_discover_tests(call_rooms_relay_test)
