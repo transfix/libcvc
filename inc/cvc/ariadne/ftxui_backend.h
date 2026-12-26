@@ -148,6 +148,9 @@ public:
   // (take_main_view_focus). main_view_focused: once, after the host moved its focus off a drawn
   // window to no window (its desktop), or said its main view was pressed (main_view_pressed).
   void focus_main_view() override;
+  // F1 an application on no window: as focus_main_view, and every field blurred, the main view's
+  // own too, so the keys go to that application.
+  void focus_no_window() override;
   bool main_view_focused() override;
   // SH20 F2 an application's menu marked for attention: the mark after its title, outside it.
   bool begin_menu_with(const char *label, const MenuItemLook &look) override;

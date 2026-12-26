@@ -6823,6 +6823,11 @@ void FtxuiBackend::focus_main_view() {
   m.focus_win.clear();
 }
 
+void FtxuiBackend::focus_no_window() {
+  m_->set_focus(""); // every field: the keys are the application's (F1)
+  focus_main_view();
+}
+
 bool FtxuiBackend::main_view_focused() { return std::exchange(m_->main_focused_once, false); }
 
 void FtxuiBackend::main_view_pressed() { m_->main_focused_once = true; }
@@ -7452,6 +7457,7 @@ void FtxuiBackend::post_taken(Runtime &, const TermEvent &) const {}
 void FtxuiBackend::set_window_focus(const std::string &, const std::string &) {}
 bool FtxuiBackend::take_main_view_focus() { return false; }
 void FtxuiBackend::focus_main_view() {}
+void FtxuiBackend::focus_no_window() {}
 bool FtxuiBackend::main_view_focused() { return false; }
 void FtxuiBackend::main_view_pressed() {}
 bool FtxuiBackend::begin_menu_with(const char *label, const MenuItemLook &) {

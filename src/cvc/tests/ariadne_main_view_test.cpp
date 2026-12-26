@@ -1253,6 +1253,56 @@ windows:
   EXPECT_FALSE(s.marked("a"));
 }
 
+// F1 a load:'s scene window that takes the focus takes the Settings' scene (ariadne.scene_focus)
+// for that load:, though the focus rules count a load: with no menubar: as part of what loads it.
+TEST(AriadneMainView, ALoadsSceneWindowTakesTheSettingsScene) {
+  const std::string doc =
+      std::string(kShellDoc) + "  - load: scene.ari\n    as: st\n    args: { who: st }\n";
+  Shell s("ariadne_main_view_sh20_load_scene", true, doc);
+  ASSERT_TRUE(s.until([&] { return s.scene_of("st") == "1"; }));
+  ASSERT_TRUE(s.open_scene("a"));
+  s.click_window("a");
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.scene_focus"), "includes.a");
+  s.click_window("st");
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.scene_focus"), "includes.st");
+  EXPECT_EQ(s.focus(), "") << "the document's: st is part of it";
+}
+
+// F2 a load: holding delegate.keys with no menubar: takes the keys while it has the focus, but for
+// F2 it is part of the application that loads it, which has the menu its mark would show on: its
+// modal window, opened by that application's program while it has the focus, shows and takes it.
+TEST(AriadneMainView, AKeyTakingLoadIsItsLoadersForF2) {
+  Shell s("ariadne_main_view_sh20_keys_load", true, kKeyShellDoc);
+  write_doc(s.dir, "editor.ari", R"(meta: { name: Editor, min_libcvc: "0.0.0" }
+requires: [delegate.keys]
+on_key: |
+  (if (= (get-attr event "kind") "key_down") (state-set "typed" (get-attr event "key")) #f)
+windows:
+  - window: Editor
+    id: editor
+    modal: true
+    visible_when: (= (state-get "open") "1")
+    children:
+      - text: editing
+)");
+  std::string doc = kKeyApp;
+  doc.replace(doc.find("{who}"), 5, "a");
+  doc += "  - load: editor.ari\n    as: ed\n    grants: [delegate.keys]\n";
+  ASSERT_TRUE(s.open("a", write_doc(s.dir, "keys_a.ari", doc).generic_string()));
+  ASSERT_TRUE(s.until([&] { return s.scene_of("a") == "1"; }));
+  s.click_window("a");
+  s.key("X"); // input since it opened
+  s.frame();
+  ASSERT_EQ(s.focus(), "includes.a");
+  ASSERT_EQ(s.run_in("a", "(state-set \"includes.ed.open\" \"1\")"), "");
+  ASSERT_TRUE(s.until([&] { return s.be.has_window("Editor"); }, 10)) << "held back";
+  EXPECT_NE(s.attention("a"), "1");
+  ASSERT_TRUE(s.until([&] { return s.focus() == "includes.a.includes.ed"; })) << s.focus();
+  s.key("K");
+  EXPECT_TRUE(s.until([&] { return peek(s.app, s.sub("a") + ".includes.ed.typed") == "K"; }))
+      << "the keys are its own";
+}
+
 // F0 after a picture's full screen the window that takes the focus again comes back under the
 // opening sheet, which is still asking: the sheet is lifted back over it in the same frame.
 TEST(AriadneMainView, TheSheetStaysOverAWindowComingBackFromFullScreen) {
@@ -1293,6 +1343,7 @@ root:
   s.click_window(pictures);
   ASSERT_EQ(s.focus(), "includes.a");
   ASSERT_TRUE(s.until([&] { return s.be.logged("lift:" + sheet); })) << "lifted over it";
+  s.be.focus_appearing = true; // as ImGui focuses a window that appears
   s.be.picture = true;
   ASSERT_TRUE(s.until([&] { return !s.be.has_window(pictures); })) << "full screen";
   s.frame();
@@ -1306,6 +1357,11 @@ root:
   ASSERT_LT(at("focus:" + pictures), n) << "it takes the focus again";
   EXPECT_LT(at("focus:" + pictures), at("lift:" + sheet)) << "and the sheet comes back over it";
   EXPECT_LT(at("lift:" + sheet), n);
+  EXPECT_LT(at("unfocused:" + sheet), n) << "without the focus";
+  for (int i = 0; i < 3; ++i)
+    s.frame();
+  EXPECT_EQ(s.focus(), "includes.a") << "the window keeps the focus";
+  EXPECT_EQ(s.focus_on(), "window");
   EXPECT_EQ(peek(s.app, "ui.shell.shell.apps.p.status"), "asking");
 }
 

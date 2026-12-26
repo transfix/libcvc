@@ -5323,7 +5323,9 @@ struct TypistShell {
   FtxuiBackend be;
   AppRuntime art{app, "ui.shell"};
   std::string screen;
-  TypistShell(const std::string &name, FtxuiBackend::Options opts) : be(opts) {
+  TypistShell(const std::string &name, FtxuiBackend::Options opts,
+              const char *shell_doc = kTypistShell)
+      : be(opts) {
     dir = cvc_test::own_temp_path(name);
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
@@ -5331,7 +5333,7 @@ struct TypistShell {
       std::ofstream(dir / file, std::ios::binary) << text;
       return (dir / file).generic_string();
     };
-    const std::string shell = write("shell.ari", kTypistShell);
+    const std::string shell = write("shell.ari", shell_doc);
     const std::string alpha = write("alpha.ari", typist_doc("Alpha", "[16, 64]"));
     const std::string beta = write("beta.ari", typist_doc("Beta", "[400, 64]"));
     art.set_backend(be);
@@ -5563,6 +5565,48 @@ TEST(AriadneFtxuiShell, HostedTheHostsAnswerToTheRuntimesAskIsNoPress) {
   ASSERT_NO_FATAL_FAILURE(focus_a_on_no_window(s));
   EXPECT_EQ(s.get("ariadne.focus"), "includes.a") << "the answer is no press on the main view";
   EXPECT_EQ(s.get("ariadne.focus_on"), "none");
+}
+
+// SH20 F1 an application given the focus on no window of its own takes the keys: the main view's
+// own field (the shell's Search, outside every window) that had them is blurred, not kept as when
+// the main view takes the focus.
+TEST(AriadneFtxuiShell, AnApplicationOnNoWindowTakesTheKeysFromTheMainViewsField) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_no_window_keys", FtxuiBackend::Options{},
+                R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - input_text: Search
+    bind: search
+  - mounts: apps
+    grants: [delegate.keys, delegate.pointer]
+)");
+  ASSERT_TRUE(s.until([&] {
+    return s.get("apps.a.status") == "open" && s.screen.find("Alpha note") != std::string::npos;
+  })) << s.get("apps.a.error")
+      << s.screen;
+  int x = 0, y = 0;
+  const std::size_t bar = s.screen.find('\n');
+  ASSERT_TRUE(find_cell(s.screen.substr(bar + 1), "Search: [", x, y)) << s.screen;
+  s.route(TermEvent::mouse_event(TermEvent::Mouse::Press, x + 9, y + 1));
+  s.route(TermEvent::mouse_event(TermEvent::Mouse::Release, x + 9, y + 1));
+  s.frame();
+  for (const char c : std::string("ab"))
+    s.route(TermEvent::text_event(std::string(1, c)));
+  s.route(TermEvent::key_event("Return"));
+  ASSERT_TRUE(s.until([&] { return s.get("search") == "ab"; })) << s.screen;
+  cvc::state::instance(s.app)("ui.shell.includes.a.tree.Alpha.open").value(0);
+  ASSERT_TRUE(s.until([&] { return s.screen.find("Alpha note") == std::string::npos; }));
+  bool ended = false;
+  s.art.run_program("(app-focus \"a\")", [&](const std::string &) { ended = true; });
+  ASSERT_TRUE(s.until([&] { return ended && s.get("ariadne.focus") == "includes.a"; }));
+  ASSERT_EQ(s.get("ariadne.focus_on"), "none");
+  s.route(TermEvent::text_event("x"));
+  EXPECT_TRUE(s.until([&] { return s.get("includes.a.typed") == "X"; }))
+      << "typed: " << s.get("includes.a.typed") << "\n"
+      << s.screen;
+  EXPECT_EQ(s.get("search"), "ab");
 }
 
 // SH20 F3 hosted (tvision): after that answer the host reports no window already, and a press on

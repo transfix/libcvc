@@ -836,6 +836,10 @@ public:
   // ARIADNE_SHELL_SH20.md, spec §6.1 the main view takes the keyboard focus: from the next frame no
   // window has it, until one takes it (a click, focus_next_window). Default no-op.
   virtual void focus_main_view() {}
+  // F1 an application holds the keyboard focus on no window (none of its own is open): no window
+  // has it, as for focus_main_view, and no field of the main view's own either, since keys go to
+  // that application. Default: focus_main_view.
+  virtual void focus_no_window() { focus_main_view(); }
   // True once after the host moved its focus to no window by the user's act (hosted FTXUI, its
   // host saying so): a press on the main view (F3). The Runtime reads it once a frame.
   virtual bool main_view_focused() { return false; }
