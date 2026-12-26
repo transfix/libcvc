@@ -6187,14 +6187,8 @@ or passed to `apply`, so it only warns; `requires:` is the authoritative list. A
 
 ## 12. Where libcvc 4.0.23 differs
 
-Each is a defect in libcvc, to be fixed in the code; a difference found later is listed here too,
-until it is fixed.
-
-- **Flags in `world:`** (§8.6). libcvc reads a flag in the block, other than `spawns: near:`, only
-  as `true`, `yes`, `on` or `1`, or `false`, `no`, `off` or `0`, in lower case: another spelling
-  §2.2 allows (`True`, `Y`, `n`) is an error, and the block is not taken.
-- **`vehicles: ~`** (§8.6). libcvc refuses a null `vehicles:` as a value of the wrong kind, and the
-  block is not taken.
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 
