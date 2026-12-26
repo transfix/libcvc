@@ -11048,7 +11048,12 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
       return refuse(no->cls, no->message);
   std::vector<se::value_t> values;
   try {
-    const se::value_t list = se::decode_cbor(args->data, cbor_symbols());
+    // SH17d-10 a reference to one of its data's outputs reads as the store's payload.
+    std::optional<SandboxOutputLookup> outputs;
+    se::cbor_options o = cbor_symbols();
+    if (slot.replica)
+      o.handles = &outputs.emplace(*slot.replica);
+    const se::value_t list = se::decode_cbor(args->data, o);
     const auto *items = std::get_if<se::list_ptr>(&list.v);
     if (!items || !*items)
       throw std::invalid_argument("not a list");

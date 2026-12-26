@@ -38,21 +38,30 @@
 //     The child sends none back: the shell takes no "links" from it, and the gate judges the writes
 //     it makes through them where they land (mount_write_gate.h);
 //   - a dataset its documents bound (SH17d-9: <scope>.data.<name>, a link to the store's node
-//     data.<key>, outside the mount) has its status, error and progress in the child's replica,
-//     under its entry, so a program there reads them as it would in process: in the snapshot at
-//     open, and each time the store changes one (pump). They are the shell's: the gate refuses the
-//     child's writes to them, and a refused one is answered with the store's value. One the store
-//     no longer has, or a dataset no longer bound, goes from the child. Nothing else of the store
-//     crosses: its outputs, its other keys and the entry's own value stay the shell's.
+//     data.<key>, outside the mount) has its status, error, progress and rev in the child's
+//     replica, under its entry, so a program there reads them as it would in process: in the
+//     snapshot at open, and each time the store changes one (pump). They are the shell's: the gate
+//     refuses the child's writes to them, and a refused one is answered with the store's value. One
+//     the store no longer has, or a dataset no longer bound, goes from the child;
+//   - so does each of its outputs (SH17d-10: a decoder's, or one data-put made), by name and
+//     never itself: <entry>.<item> has the output's value (its name) and, on data(), a
+//     SandboxDataOutput, the reference the shell gave the child for it. A program there finds it
+//     with state-data-get as in process, and a host call it passes it to crosses it back by
+//     reference (a call's arguments are at most 64 KiB of CBOR, so no output could cross itself),
+//     for the shell to put the store's own payload in its place (output). A data-put of one, as
+//     volume_filters' on_tick does, copies an output under another name inside the store. Nothing
+//     else of the store crosses: its other keys and the entry's own value stay the shell's.
 //
 // Host thread for everything but the counters.
 #ifndef CVC_ARIADNE_SANDBOX_REPLICA_H
 #define CVC_ARIADNE_SANDBOX_REPLICA_H
 
+#include <boost/any.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cvc/ariadne/mount_write_gate.h>
 #include <cvc/state/state_exec/types.h>
+#include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport.h>
 #include <map>
 #include <memory>
@@ -62,6 +71,7 @@
 namespace cvc {
 class app;
 class state_cluster_shard;
+class state_codec_registry;
 } // namespace cvc
 
 namespace cvc::ariadne {
@@ -84,6 +94,27 @@ constexpr std::size_t kSandboxLinksPerMessage = 256; // a "links" message's entr
 struct SandboxDataset {
   std::string path, node;
   bool operator==(const SandboxDataset &) const = default;
+};
+
+// SH17d-10 one of a dataset's outputs, as the child holds it on <entry>.<item>'s data(): the id the
+// shell gave it, unique within the replica. It crosses the pipe under kSandboxDataOutputType's
+// codec (register_sandbox_codecs) and a host call's arguments as a handle (SandboxOutputHandles).
+struct SandboxDataOutput {
+  std::uint64_t id = 0;
+  bool operator==(const SandboxDataOutput &) const = default;
+};
+inline constexpr char kSandboxDataOutputType[] = "cvc::ariadne::SandboxDataOutput";
+
+// The child's shard decodes what the replica sends with a shard's own codecs and these: a
+// SandboxDataOutput. A sandbox process calls it on its replica's shard when the shell opens it.
+void register_sandbox_codecs(cvc::state_codec_registry &registry);
+
+// The child's handle table for a host call's arguments: a SandboxDataOutput crosses as its id, and
+// any other host object does not cross. It gives no object back (get: none).
+class SandboxOutputHandles final : public cvc::state_exec::cbor_handles {
+public:
+  std::uint64_t put(const cvc::state_exec::data_object_ptr &obj) override;
+  cvc::state_exec::data_object_ptr get(std::uint64_t handle) const override;
 };
 
 // A "links" control message: the links to make (or make again, changed) and the link nodes to
@@ -139,9 +170,13 @@ public:
   std::vector<SandboxLink> links() const;
   // SH17d-9 the datasets bound under the mount. Each one whose entry is a link to its store node
   // now, and is no settings hole and lies under no hole and no link the child holds, has its
-  // status, error and progress (kDatasetStatusLeaves, those the store has) in the child's replica,
-  // under the entry.
+  // status, error, progress and rev (kDatasetStatusLeaves, those the store has) and (SH17d-10) its
+  // outputs by reference in the child's replica, under the entry.
   void set_datasets(std::vector<SandboxDataset> datasets);
+  // SH17d-10 the store's payload, as the store has it now, of the output of one of its datasets
+  // that `id` names (the reference the child holds for it): empty for an id that names none now.
+  // On the shell's thread.
+  boost::any output(std::uint64_t id) const;
 
   // Each frame, on the shell's thread: the child's admitted writes, at most `max` (applied, or
   // refused and answered), and the refusals the pipe made since (answered); then the shell's own
@@ -164,6 +199,20 @@ public:
 
 private:
   std::unique_ptr<Impl> m_;
+};
+
+// SH17d-10 the shell's handle table for a host call's arguments from `replica`'s process: a handle
+// is the reference to one of its data's outputs (SandboxReplica::output), and reads as a data
+// object of the store's payload, as state-data-get gives it in process. It gives no handle (put
+// throws): no data object crosses back.
+class SandboxOutputLookup final : public cvc::state_exec::cbor_handles {
+public:
+  explicit SandboxOutputLookup(const SandboxReplica &replica) : replica_(replica) {}
+  std::uint64_t put(const cvc::state_exec::data_object_ptr &obj) override;
+  cvc::state_exec::data_object_ptr get(std::uint64_t handle) const override;
+
+private:
+  const SandboxReplica &replica_;
 };
 
 } // namespace cvc::ariadne
