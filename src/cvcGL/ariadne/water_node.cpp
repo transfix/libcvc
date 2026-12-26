@@ -212,6 +212,9 @@ const char *const kWaterCommonDec =
     "uniform highp float uHalfTexel; uniform highp float uWaveAmp; uniform highp float uLevel;\n"
     "uniform highp vec3 uFade; uniform highp float uWaves; uniform highp float uNearHalf;\n"
     "uniform highp vec3 uCamPos;\n"
+    // the near grid's inner spacing and its origin (the far grid's is 0), and the share of its
+    // reach the far grid's normal keeps (adaptive quality's, wFarK)
+    "uniform highp float uCell; uniform highp vec3 uCenter; uniform highp float uFarReach;\n"
     // The plane's pattern (node_frame.h): where the frame's origin is in each cascade's tile
     // (uTileOff0..2, metres, wrapped into the tile) and in the noise's (uPatOff.xy, wrapped into
     // +-kNoisePeriod / 2), all 0 on an unanchored water; and under a tangent plane the body's
@@ -311,6 +314,24 @@ const char *const kWaterCommonFuncs =
     "float wBend(vec2 p){ return uBend.x*p.x*p.x + uBend.y*p.y*p.y + uBend.z*p.x*p.y; }\n"
     "vec2 wBendGrad(vec2 p){\n"
     "  return vec2(2.0*uBend.x*p.x + uBend.z*p.y, 2.0*uBend.y*p.y + uBend.z*p.x);\n"
+    "}\n"
+    // The far grid's cascade weights at distance dist: the middle cascade fades out by 3 near,
+    // the long one and the swell by 10 near, both nearer at adaptive quality's lower tiers
+    // (uFarReach); the short one is never in its normal. What fades goes to the sun's lobe
+    // (oUnresolvedMss). The near grid's normal takes them toward its edge, so the two match there.
+    "vec3 wFarK(float dist){\n"
+    "  float r = max(uFarReach, 0.1);\n"
+    "  return vec3(1.0 - smoothstep(uNearHalf, max(10.0*r, 1.01)*uNearHalf, dist),\n"
+    "              1.0 - smoothstep(uNearHalf, max(3.0*r, 1.01)*uNearHalf, dist), 0.0);\n"
+    "}\n"
+    // What is left of the near grid's own detail (its displacement, its short cascade, its foam's
+    // detail) at edge, the larger of |x| and |y| over uNearHalf from its origin: all of it within
+    // three quarters of the way, none from its last ring's last cells in (4 uCell across), in the
+    // middle of which the far grid gives way (uCutMin, uCutMax). Where the two overlap both are
+    // flat and shade alike, so neither the handover nor the overlap shows.
+    "float wNearFade(float edge){\n"
+    "  float e1 = 1.0 - 4.0*uCell/max(uNearHalf, 1e-3);\n"
+    "  return 1.0 - smoothstep(0.75*e1, e1, edge);\n"
     "}\n"
     // cascade c's tile offset at the frame's origin (the plane's pattern)
     "vec2 wTileOff(int c){\n"
@@ -424,18 +445,16 @@ const char *const kWaterVsDec = "//VTK::PositionVC::Dec\n"
                                 "out vec3 vWaterN;\n"
                                 "out float vWaterJac;\n"
                                 "out float vShoreBreak;\n"
-                                "out vec3 vWaterK;\n" // each cascade's weight (depth, grid edge)
+                                "out vec3 vWaterK;\n"     // each cascade's weight in the normal
                                 "out float vWaterGust;\n" // the gust and the current, per vertex
                                 "out vec2 vWaterCur;\n"
-                                "uniform highp float uCell;\n"
-                                "uniform highp vec3 uCenter;\n"
                                 // the near grid's rings: the inner spacing uCell out to uRing.x,
                                 // twice it to uRing.y, four times it past; and where the short
                                 // cascade has faded out (water.lod_waves, m from the camera)
                                 "uniform highp vec3 uRing; uniform highp float uLodWaves;\n";
 // The cascades and the swell, each faded by the depth under it and, on the near grid, toward its
 // edge; the sideways move capped by the shore distance (sea_surface::displacement on the CPU); the
-// wake's height on top.
+// wake's height on top. Toward the edge the normal's weights become the far grid's, not nothing.
 const char *const kWaterVsImpl =
     "  vec4 dispMC = vertexMC;\n"
     "  vec2 w = vertexMC.xy + uCenter.xy;\n"
@@ -451,33 +470,42 @@ const char *const kWaterVsImpl =
     "cvc_front_ratio(w);\n"
     "  vWaterGust = gust;\n"
     "  vWaterCur = owFlow;\n"
-    "  vec3 k = vec3(0.0);\n"
+    "  vec3 k = vec3(0.0), kn = vec3(0.0);\n"
     "  vec4 od = vec4(0.0, 0.0, 0.0, 1.0), osl = vec4(0.0);\n"
     "  vWaterN = vec3(0.0, 0.0, 1.0);\n"
     // The far grid stays flat (its normal is the fragment's): none of the near grid's reads.
     "  if (uWaves > 0.5) {\n"
-    "    float ke = 1.0 - smoothstep(0.75, 1.0, edge);\n"
+    "    float ke = wNearFade(edge);\n"
     // the vertex's own spacing: the ring it is in
     "    float r = max(abs(vertexMC.x), abs(vertexMC.y));\n"
     "    float sp = r <= uRing.x + 1e-3 ? uCell : (r <= uRing.y + 1e-3 ? 2.0*uCell : 4.0*uCell);\n"
     "    vec4 c0 = oCoast(0, w);\n" // (shore distance, depth)
-    // each cascade's weight: the depth's fade, the grid's edge, and the wind's fetch and gust
-    "    k = ke * depthW(c0.g) * owWindW(w, gust);\n"
+    // each cascade's weight: the depth's fade and the wind's fetch and gust (kw), and in the
+    // displacement the grid's edge
+    "    vec3 kw = depthW(c0.g) * owWindW(w, gust);\n"
+    "    float dc = length(w - uCamPos.xy);\n"
+    "    k = ke * kw;\n"
     // the short cascade's metre-long waves fade out with distance from the camera (and are not
     // read); a negative uLodWaves leaves them out (adaptive quality's two cascades)
-    "    k.z *= uLodWaves > 0.0 ? 1.0 - smoothstep(0.6*uLodWaves, uLodWaves, length(w - "
-    "uCamPos.xy))"
-    " : 0.0;\n"
+    "    k.z *= uLodWaves > 0.0 ? 1.0 - smoothstep(0.6*uLodWaves, uLodWaves, dc) : 0.0;\n"
     "    od = wSum(w, k);\n"
+    // The normal's weights: the displacement's inside; where it fades toward the edge, the far
+    // grid's at the same distance (wFarK) in its place, so the two grids' normals are the same
+    // where the far one takes over. Fading them with the displacement left the edge flat and
+    // rough against the far grid's waves: a darker band and a glittering line at the handover.
+    // The short cascade, which the far grid never has, still fades with its waves.
+    "    vec3 kf = wFarK(dc);\n"
+    "    kn = vec3(kw.xy*mix(kf.xy, vec2(1.0), ke), k.z);\n"
     // the swell at its true size: uWaveAmp scales the cascades only, so the shore layer's breaking
     // cap holds at any wave height
     "    osl = ke * oShoreLayer(w);\n"
     // the swell's normal from differences half the vertex's spacing either way (1 m on the inner
-    // ring); the cascades' slopes are the fragment's (wSlope), which no vertex spacing limits
-    "    float e = max(1.0, 0.5*sp);\n"
+    // ring), weighted toward the edge as the far grid's is (wFarNormal); the cascades' slopes are
+    // the fragment's (wSlope), which no vertex spacing limits
+    "    float e = max(1.0, 0.5*sp), ks = mix(kf.x, 1.0, ke);\n"
     "    vec2 ex = vec2(e, 0.0), ey = vec2(0.0, e);\n"
-    "    float hx = ke*(oShoreEta(w+ex) - oShoreEta(w-ex));\n"
-    "    float hy = ke*(oShoreEta(w+ey) - oShoreEta(w-ey));\n"
+    "    float hx = ks*(oShoreEta(w+ex) - oShoreEta(w-ex));\n"
+    "    float hy = ks*(oShoreEta(w+ey) - oShoreEta(w-ey));\n"
     "    vWaterN = normalize(vec3(-hx/(2.0*e), -hy/(2.0*e), 1.0));\n"
     "    vec2 dh = vec2(od.x, od.z) + osl.yz;\n"
     "    float dlim = 0.8*max(c0.r, 0.0), dlen = length(dh);\n"
@@ -495,7 +523,7 @@ const char *const kWaterVsImpl =
     "  vWaterRest = w;\n"
     "  vWaterJac = od.w;\n"
     "  vShoreBreak = osl.w;\n"
-    "  vWaterK = k;\n";
+    "  vWaterK = kn;\n";
 
 const char *const kWaterFsDec =
     "//VTK::Normal::Dec\n"
@@ -516,7 +544,7 @@ const char *const kWaterFsDec =
     // at (water.lod_foam, water.lod_shade); the wind (the roughness, the windrows).
     "uniform highp sampler2D uFoamTex; uniform highp float uFoamOn;\n"
     "uniform highp float uFoamDetail; uniform highp float uFoamCover;\n"
-    "uniform highp float uLodFoam; uniform highp float uLodShade; uniform highp float uFarReach;\n"
+    "uniform highp float uLodFoam; uniform highp float uLodShade;\n"
     "uniform highp float uFoamReach;\n"
     "uniform highp float uWindU; uniform highp vec3 uWindDir;\n"
     // The cascades' slope layers (OceanCascades::slopes(): layer c cascade c's (dh/dx, dh/dy),
@@ -554,15 +582,6 @@ const char *const kWaterFsFuncs =
     "  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);\n"
     "  return mix(mix(whash(i),whash(i+vec2(1,0)),f.x),\n"
     "             mix(whash(i+vec2(0,1)),whash(i+vec2(1,1)),f.x), f.y);\n"
-    "}\n"
-    // The far grid's cascade weights at distance dist: the middle cascade fades out by 3 near,
-    // the long one and the swell by 10 near, both nearer at adaptive quality's lower tiers
-    // (uFarReach); the short one is never in its normal. What fades goes to the sun's lobe
-    // (oUnresolvedMss).
-    "vec3 wFarK(float dist){\n"
-    "  float r = max(uFarReach, 0.1);\n"
-    "  return vec3(1.0 - smoothstep(uNearHalf, max(10.0*r, 1.01)*uNearHalf, dist),\n"
-    "              1.0 - smoothstep(uNearHalf, max(3.0*r, 1.01)*uNearHalf, dist), 0.0);\n"
     "}\n"
     // The far grid's swell normal at the fragment, the difference's step growing with distance
     // (1 + 0.004 dist), weighted by wFarK's; the cascades' slopes are wSlope's.
@@ -634,17 +653,19 @@ const char *const kWaterFsLight =
     // bend taken out: the level follows the body)
     "  vec2 wPat = vWaterRest + uPatOff.xy;\n"
     "  float wRise = vWaterPos.z - uLevel + wBend(vWaterRest);\n"
+    // The pixel's footprint on the water (m), from the derivatives, taken before any branch or
+    // discard (a neighbour discarded leaves them undefined: at the far grid's cut, a dotted line of
+    // wrong normals): the geometric mean of its axes, the minor one at least a sixteenth of the
+    // major (ABYSSAL's).
+    "  vec2 fdx = dFdx(vWaterRest), fdy = dFdy(vWaterRest);\n"
+    "  float fpA = length(fdx), fpB = length(fdy), fpMaj = max(fpA, fpB);\n"
+    "  float fp = sqrt(fpMaj*max(min(fpA, fpB), fpMaj/16.0));\n"
     "  float depthF = oDepth(vWaterRest);\n"
     "  if (depthF < -0.25) discard;\n" // dry ground: the terrain draws there
     "  if (any(lessThan(vWaterRest, uClipMin.xy)) || any(greaterThan(vWaterRest, uClipMax.xy))) "
     "discard;\n"
     "  if (all(greaterThan(vWaterRest, uCutMin.xy)) && all(lessThan(vWaterRest, uCutMax.xy))) "
     "discard;\n"
-    // The pixel's footprint on the water (m), from the derivatives, taken before any branch: the
-    // geometric mean of its axes, the minor one at least a sixteenth of the major (ABYSSAL's).
-    "  vec2 fdx = dFdx(vWaterRest), fdy = dFdy(vWaterRest);\n"
-    "  float fpA = length(fdx), fpB = length(fdy), fpMaj = max(fpA, fpB);\n"
-    "  float fp = sqrt(fpMaj*max(min(fpA, fpB), fpMaj/16.0));\n"
     "  float dist = length(uCamPos - vWaterPos);\n"
     "  float distXY = length(uCamPos.xy - vWaterRest);\n"
     // a hull keeps the water out (after the derivatives above, taken before any branch)
@@ -676,11 +697,14 @@ const char *const kWaterFsLight =
     "  N = normalize(vec3(N.xy/max(N.z, 1e-3) + wBendGrad(vWaterRest), 1.0));\n"
     "  vec3 Vd = normalize(uCamPos - vWaterPos);\n"
     // The persistent foam and its bubbles: the stronger long cascade's, each faded as its waves
-    // fade (vWaterK), carved into windrows (cvc::ocean::foam_look).
-    "  float fd = uFoamDetail*(1.0 - smoothstep(0.6*uLodFoam, uLodFoam, distXY));\n"
+    // fade (vWaterK), carved into windrows (cvc::ocean::foam_look). On the near grid its detail
+    // is gone by the edge, as the waves' height is (wNearFade): the far grid draws the mean cover.
+    "  vec2 nq = abs(vWaterRest - uCenter.xy) / max(uNearHalf, 1e-3);\n"
+    "  float nf = uWaves > 0.5 ? wNearFade(max(nq.x, nq.y)) : 1.0;\n"
+    "  float fd = nf*uFoamDetail*(1.0 - smoothstep(0.6*uLodFoam, uLodFoam, distXY));\n"
     // its reads reach a share of that at adaptive quality's lower tiers (uFoamReach: 1 at full)
     "  float pr = uLodFoam*uFoamReach;\n"
-    "  float fdp = pr > 0.0 ? uFoamDetail*(1.0 - smoothstep(0.6*pr, pr, distXY)) : 0.0;\n"
+    "  float fdp = pr > 0.0 ? nf*uFoamDetail*(1.0 - smoothstep(0.6*pr, pr, distXY)) : 0.0;\n"
     "  float pf = 0.0, bub = 0.0;\n"
     "  if (uFoamOn > 0.5 && fdp > 0.0) {\n"
     "    int fn = int(0.5/uHalfTexel + 0.5);\n"
@@ -2274,8 +2298,9 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
     rt.placed = true;
     near->setPosition(rt.cx, rt.cy, 0.0);
     near->setShaderUniform3f("uCenter", static_cast<float>(rt.cx), static_cast<float>(rt.cy), 0.0f);
-    // the far grid gives way just inside the near grid's edge, where its waves have faded out
-    const float h = static_cast<float>(0.97 * rt.nearHalf);
+    // the far grid gives way halfway across the near grid's last cells (4 cells across), where the
+    // near grid is flat and its normal is the far grid's (wNearFade)
+    const float h = static_cast<float>(rt.nearHalf - 2.0 * rt.cell);
     far->setShaderUniform3f("uCutMin", static_cast<float>(rt.cx) - h, static_cast<float>(rt.cy) - h,
                             0.0f);
     far->setShaderUniform3f("uCutMax", static_cast<float>(rt.cx) + h, static_cast<float>(rt.cy) + h,

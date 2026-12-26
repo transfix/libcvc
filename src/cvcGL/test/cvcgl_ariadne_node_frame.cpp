@@ -10,6 +10,7 @@
 //     has moved (the waves' pattern stays the plane's);
 //   - a flat sea and deck against the same under an earth-sized tangent plane (a WGS 84 globe,
 //     unit the equatorial radius, anchor: tangent), the camera 300 m over the sea.
+// And the open sea's own handover: its waves the same either side of the near grid's edge.
 // Each pair under both poly-data mappers (VTK's, and the low-memory one WebGL2 uses). Without a
 // renderer that rasterises, the pictures are skipped (and said so) and the rest still runs.
 
@@ -131,14 +132,17 @@ struct Shot {
   std::vector<unsigned char> rgb;
   std::vector<std::string> warnings;
   bool drawn = false;
+  int w = kW, h = kH;
 };
 using Stages = std::vector<std::pair<Camera, int>>;
 template <class Inspect>
 Shot shoot(cvc::app &app, const std::string &name, const Scene &scene, const Stages &stages,
-           Inspect inspect) {
+           Inspect inspect, int w = kW, int h = kH) {
   Shot out;
+  out.w = w;
+  out.h = h;
   SceneGraph sg(app, name);
-  SceneRenderer view(sg, kW, kH, /*offscreen=*/true, "main");
+  SceneRenderer view(sg, w, h, /*offscreen=*/true, "main");
   auto realized = cvc::gl::ariadne::realize_scene(sg, scene, name, &out.warnings);
   sg.processEvents();
   view.setBackground(0.55, 0.66, 0.80);
@@ -208,12 +212,12 @@ void census(const Shot &s, int &sea, int &cloud) {
 // CVC_NODE_FRAME_DUMP=<dir> writes each pair as <dir>/<n>a.ppm and <n>b.ppm, to look at.
 void dump(const Shot &s, const std::string &name) {
   const char *dir = std::getenv("CVC_NODE_FRAME_DUMP");
-  if (!dir || s.rgb.size() != std::size_t(kW) * kH * 3)
+  if (!dir || s.rgb.size() != std::size_t(s.w) * s.h * 3)
     return;
   if (FILE *f = std::fopen((std::string(dir) + "/" + name + ".ppm").c_str(), "wb")) {
-    std::fprintf(f, "P6\n%d %d\n255\n", kW, kH);
-    for (int y = kH - 1; y >= 0; --y) // frameRGB is bottom-up
-      std::fwrite(&s.rgb[std::size_t(y) * kW * 3], 1, std::size_t(kW) * 3, f);
+    std::fprintf(f, "P6\n%d %d\n255\n", s.w, s.h);
+    for (int y = s.h - 1; y >= 0; --y) // frameRGB is bottom-up
+      std::fwrite(&s.rgb[std::size_t(y) * s.w * 3], 1, std::size_t(s.w) * 3, f);
     std::fclose(f);
   }
 }
@@ -712,6 +716,82 @@ void pictures(cvc::app &app, const char *mapper) {
   }
 }
 
+// How alike the waves are either side of the near grid's front edge, `edge` m ahead of a camera
+// looking along -y over the plane: each row's texture is its mean |dL/dx| (L the luminance, of 1)
+// across the columns the edge spans; the rows just in front of the edge over those just behind it.
+double edge_texture(const Shot &s, const Camera &c, double edge) {
+  const V3 f = unit(add(c.focal, mul(c.eye, -1.0)));
+  const V3 r = unit(cross(f, c.up)), u = cross(r, f);
+  const double t = std::tan(25.0 * kPi / 180.0); // half of shoot's 50 degrees
+  // where a point on the plane lands: its column from the left, its row from the bottom
+  // (frameRGB's order)
+  auto at = [&](V3 p, double &col, double &row) {
+    const V3 d = add(p, mul(c.eye, -1.0));
+    const double z = dot(d, f);
+    col = s.w / 2.0 + dot(d, r) / z / t * s.h / 2.0;
+    row = s.h / 2.0 + dot(d, u) / z / t * s.h / 2.0;
+  };
+  double xa, xb, row, rowB;
+  at({c.eye[0] - 0.8 * edge, c.eye[1] - edge, 0.0}, xa, row);
+  at({c.eye[0] + 0.8 * edge, c.eye[1] - edge, 0.0}, xb, rowB);
+  const int c0 = std::max(int(std::min(xa, xb)), s.w / 8);
+  const int c1 = std::min(int(std::max(xa, xb)), s.w - s.w / 8);
+  auto lum = [&](int x, int y) {
+    const unsigned char *p = &s.rgb[(std::size_t(y) * s.w + x) * 3];
+    return (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) / 255.0;
+  };
+  auto texture = [&](int y0, int y1) {
+    double sum = 0.0;
+    int n = 0;
+    for (int y = std::max(y0, 0); y < std::min(y1, s.h); ++y)
+      for (int x = c0; x + 1 < c1; ++x, ++n)
+        sum += std::fabs(lum(x + 1, y) - lum(x, y));
+    return n ? sum / n : 0.0;
+  };
+  // in front of the edge is nearer the camera: lower in the picture, so the rows below it
+  const int e = int(std::lround(row)), n = std::max(4, s.h / 48);
+  return texture(e - 3 - n, e - 3) / std::max(texture(e + 2, e + 2 + n), 1e-9);
+}
+
+// 4. The open sea's handover from its near grid to its far one (water_node.cpp's wNearFade), from
+// 90 m up toward a low sun's glint and from 1 km: the waves go on across the near grid's edge.
+// Its normal used to fade out with its height toward the edge, leaving a flat, rough band there
+// against the far grid's waves (in front of the edge a tenth to a third of the texture behind it).
+void handover(cvc::app &app, const char *mapper) {
+  std::printf("== the near grid's edge (%s mapper) ==\n", mapper);
+  constexpr int w = 512, h = 384;
+  // near: 400 at the default 192 cells: the grid's half rounds up to whole steps of its coarsest
+  // ring (4 cells)
+  const double q = 4.0 * 800.0 / 191.0, edge = q * std::ceil(400.0 / q);
+  struct View {
+    const char *what;
+    double up, ahead, sunEl;
+  };
+  for (const View &v : {View{"90 m up toward a low sun's glint", 90.0, 600.0, 10.0},
+                        View{"1 km up", 1000.0, 500.0, 25.0}}) {
+    Frame f;
+    f.sunAz = 0.0; // toward -y, ahead
+    f.sunEl = v.sunEl;
+    f.extra = {{"near", "400"}};
+    Scene scene = sea_and_sky(f, false);
+    for (auto &[k, val] : scene.nodes.front().props.entries)
+      if (k == "cells")
+        val = scalar("192");
+    const Camera c{{0.0, 0.0, v.up}, {0.0, -v.ahead, 0.0}, {0, 0, 1}, 1.0, 30000.0};
+    const Shot s = shoot(
+        app, std::string("nfe_") + mapper + (v.up > 500.0 ? "k" : "m"), scene, {{c, 6}},
+        [](SceneGraph &, SceneRenderer &) {}, w, h);
+    if (!s.drawn) {
+      std::printf("     (skipped: this build did not rasterise)\n");
+      return;
+    }
+    dump(s, std::string("edge_") + (v.up > 500.0 ? "k" : "m"));
+    const double k = edge_texture(s, c, edge);
+    std::printf("     %s: in front of the edge %.2f of the texture behind it\n", v.what, k);
+    chk(k > 0.7 && k < 1.5, std::string(v.what) + ": the waves go on across the near grid's edge");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -723,9 +803,11 @@ int main() {
   cvc::gl::setLowMemoryMapperPolicy(app, cvc::gl::LowMemoryMapperPolicy::Off);
   pictures(app, "VTK's");
   planet(app, "VTK's");
+  handover(app, "VTK's");
   cvc::gl::setLowMemoryMapperPolicy(app, cvc::gl::LowMemoryMapperPolicy::Force);
   pictures(app, "the low-memory");
   planet(app, "the low-memory");
+  handover(app, "the low-memory");
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
   return fails ? 1 : 0;
 }

@@ -2418,11 +2418,14 @@ depth, and no point moves sideways more than 0.8 of the way to the shore. A grid
 way from the camera (`cells` vertices a side) is displaced by the cascades and the swell, and moves
 with the camera by whole cells. A flat grid over the ground (`far_cells` a side) draws the rest
 and gives way inside the near one; its normal is the long waves' and the swell's, per fragment,
-fading out by ten times `near`. Both shade as a Fresnel sea with shallows tinted by depth and
-whitecaps where the waves fold. The long waves' folds leave foam that thins over `foam_decay`
-seconds (2.5; 0: the whitecaps alone), carved into streaks downwind as it ages; the whitecaps and
-this foam together cover Monahan's share of the sea for the wind (`whitecaps` scales it;
-`foam_bias` at 0 or above fixes the whitecaps' threshold), both thresholds found off the frame.
+fading out by ten times `near`. Toward its edge the near grid's waves flatten while its normal
+takes the far grid's, and the far grid gives way across its last cells, where the two are flat
+and shade alike: the handover does not show from any height. Both shade as a Fresnel sea with
+shallows tinted by depth and whitecaps where the waves fold. The long waves' folds leave foam that
+thins over `foam_decay` seconds (2.5; 0: the whitecaps alone), carved into streaks downwind as it
+ages; the whitecaps and this foam together cover Monahan's share of the sea for the wind
+(`whitecaps` scales it; `foam_bias` at 0 or above fixes the whitecaps' threshold), both thresholds
+found off the frame.
 The shading near the camera (O5) is a GGX sun on the roughness the waves the mesh cannot carry give
 it (from the wind), with Fresnel softening as it roughens, light through backlit crests and the
 bubbles a breaker leaves; past `lod_shade` metres (1500) it gives way to the plain Fresnel sea.
