@@ -1,0 +1,173 @@
+# appearance_gallery.ari: the appearance gallery (docs/roadmap/ARIADNE_THEMES.md 3.1, TH2). It shows
+# the look in use: each colour role as it is seen (its name drawn in it, with its #rrggbb), the
+# controls drawn in the look, and section 9's contrast ratios. It reads only what the runtime
+# mirrors under ariadne.appearance (4.3):
+#
+#   ariadne.appearance.theme, .variant, .status, .error   the theme drawn, and why not when it failed
+#   ariadne.appearance.roles.<role>                       each role, composited, as #rrggbb
+#   ariadne.appearance.contrast.<pair>                    text on surface, focus against surface ...
+#
+# A theme document opened on its own is drawn in it: `ari run slate.ari` runs this gallery in that
+# theme for that run, mounting nothing of the theme's and saving nothing (Q15). Run alone it shows
+# the look its appearance: block gives (default), or the one --appearance names:
+#
+#     ari run cvc://components/appearance_gallery.ari --appearance sand
+#
+# Its window is also a unit, for a document of its own (the Appearance section's preview, TH5):
+#
+#     import: cvc://components/appearance_gallery.ari
+#     windows:
+#       - include: appearance_gallery
+#
+# Args (every one has a default, so a bare include works):
+#   title  the window's title (default Appearance)
+#   id     the instance id: the window's geometry and its controls' values persist under
+#          tree.<id> and <id> (default appearance_gallery)
+
+meta:
+  name: Appearance gallery
+  description: Every colour role of the look in use, the controls drawn in it, and its contrast
+  min_libcvc: 4.0.22
+
+# A look of its own when run alone (default, unless --appearance names another), so the runtime
+# mirrors it.
+appearance: {}
+
+units:
+  appearance_role:
+    args: { role: text }
+    text: "{role}"
+    bind: ariadne.appearance.roles.{role}
+    color:
+      bind: ariadne.appearance.roles.{role}
+
+  appearance_ratio:
+    args: { pair: text_on_surface, label: text on surface }
+    text: "{label}"
+    bind: ariadne.appearance.contrast.{pair}
+
+  appearance_gallery:
+    args: { title: Appearance, id: appearance_gallery }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: Theme
+        bind: ariadne.appearance.theme
+      - text: Variant
+        bind: ariadne.appearance.variant
+      - text: Not shown
+        bind: ariadne.appearance.error
+        visible_when: '(= (state-get "ariadne.appearance.status") "failed")'
+      - separator
+      - text: Surfaces
+      - include: appearance_role
+        args: { role: background }
+      - include: appearance_role
+        args: { role: surface }
+      - include: appearance_role
+        args: { role: raised }
+      - include: appearance_role
+        args: { role: title }
+      - include: appearance_role
+        args: { role: title_active }
+      - include: appearance_role
+        args: { role: border }
+      - include: appearance_role
+        args: { role: control }
+      - include: appearance_role
+        args: { role: selection }
+      - include: appearance_role
+        args: { role: code }
+      - include: appearance_role
+        args: { role: scrim }
+      - separator
+      - text: Text and accents
+      - include: appearance_role
+        args: { role: text }
+      - include: appearance_role
+        args: { role: muted }
+      - include: appearance_role
+        args: { role: accent }
+      - include: appearance_role
+        args: { role: on_accent }
+      - include: appearance_role
+        args: { role: focus }
+      - include: appearance_role
+        args: { role: link }
+      - separator
+      - text: Status
+      - include: appearance_role
+        args: { role: info }
+      - include: appearance_role
+        args: { role: success }
+      - include: appearance_role
+        args: { role: warning }
+      - include: appearance_role
+        args: { role: error }
+      - include: appearance_role
+        args: { role: on_info }
+      - include: appearance_role
+        args: { role: on_success }
+      - include: appearance_role
+        args: { role: on_warning }
+      - include: appearance_role
+        args: { role: on_error }
+      - separator
+      - text: The chart's slots
+      - include: appearance_role
+        args: { role: c0 }
+      - include: appearance_role
+        args: { role: c1 }
+      - include: appearance_role
+        args: { role: c2 }
+      - include: appearance_role
+        args: { role: c3 }
+      - include: appearance_role
+        args: { role: c4 }
+      - include: appearance_role
+        args: { role: c5 }
+      - include: appearance_role
+        args: { role: c6 }
+      - include: appearance_role
+        args: { role: c7 }
+      - separator
+      - text: Controls
+      - button: A button
+        on: '(state-set "{id}.pressed" "1")'
+        tooltip: "a button in the look's accent"
+      - checkbox: A checkbox
+        bind: "{id}.check"
+        def: true
+      - slider_float: A slider
+        bind: "{id}.slider"
+        lo: 0.0
+        hi: 1.0
+        def: 0.4
+      - input_text: A field
+        bind: "{id}.field"
+      - combo: A choice
+        bind: "{id}.choice"
+        options: [One, Two, Three]
+        def: One
+      - radio: Options
+        bind: "{id}.radio"
+        options: [one, two, three]
+      - progress: Progress
+        bind: "{id}.slider"
+      - separator
+      - text: Contrast (section 9)
+      - include: appearance_ratio
+        args: { pair: text_on_surface, label: text on surface }
+      - include: appearance_ratio
+        args: { pair: muted_on_surface, label: muted on surface }
+      - include: appearance_ratio
+        args: { pair: link_on_surface, label: link on surface }
+      - include: appearance_ratio
+        args: { pair: text_on_selection, label: text on selection }
+      - include: appearance_ratio
+        args: { pair: on_accent_on_accent, label: on_accent on accent }
+      - include: appearance_ratio
+        args: { pair: focus_against_surface, label: focus against surface }
+
+windows:
+  - include: appearance_gallery

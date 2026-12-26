@@ -63,6 +63,7 @@
         "context_menu": {"$ref": "#/$defs/context_menu"},
         "main_window": {"$ref": "#/$defs/main_window"},
         "theme": {"$ref": "#/$defs/theme", "description": "A UI theme: a document holding only meta: and theme: is one (docs/roadmap/ARIADNE_THEMES.md 3.1)."},
+        "appearance": {"$ref": "#/$defs/appearance"},
         "front": {
           "$ref": "#/$defs/string",
           "description": "The state key that names the application in the main view (docs/roadmap/ARIADNE_SHELL.md 4.4, 4.14)."
@@ -1385,6 +1386,47 @@
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
         "^x-": true
       },
+      "additionalProperties": false
+    },
+    "appearance": {
+      "type": "object",
+      "description": "The look the document is drawn in (docs/roadmap/ARIADNE_THEMES.md 4.1): the literal fields are the defaults for the leaves of the bind: subtree, read again when it changes. Only the outermost document's counts.",
+      "properties": {
+        "bind": {"$ref": "#/$defs/string", "description": "The state subtree its leaves are read from (shell.settings.appearance)."},
+        "theme": {"$ref": "#/$defs/string", "description": "An installed theme's id; here, also a theme document's URI, relative to this document or cvc://, never http(s) (ARIADNE_THEMES.md Q16)."},
+        "mode": {"enum": ["dark", "light", "system"]},
+        "terminal": {"enum": ["own", "theme"]},
+        "scale": {"type": "number", "minimum": 0.5, "maximum": 3, "description": "The UI's size."},
+        "colors": {
+          "type": "object",
+          "description": "Overrides of colour roles (ARIADNE_THEMES.md 3.2).",
+          "patternProperties": {"^(background|surface|raised|title|title_active|text|muted|border|control|accent|on_accent|selection|focus|link|info|success|warning|error|on_info|on_success|on_warning|on_error|code|scrim|c0|c1|c2|c3|c4|c5|c6|c7)$": {"$ref": "#/$defs/theme_color"}, "^x-": true},
+          "additionalProperties": false
+        },
+        "metrics": {"$ref": "#/$defs/theme_metrics"},
+        "fonts": {
+          "type": "object",
+          "properties": {
+            "ui": {"$ref": "#/$defs/appearance_font"},
+            "mono": {"$ref": "#/$defs/appearance_font"}
+          },
+          "patternProperties": {"^x-": true},
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": {"^x-": true},
+      "additionalProperties": false
+    },
+    "appearance_font": {
+      "type": "object",
+      "description": "An override of one font role (ARIADNE_THEMES.md 3.5): file is a font file the user picked.",
+      "properties": {
+        "family": {"$ref": "#/$defs/string"},
+        "size": {"type": "number"},
+        "weight": {"type": "number"},
+        "file": {"$ref": "#/$defs/string"}
+      },
+      "patternProperties": {"^x-": true},
       "additionalProperties": false
     },
     "w_canvas": {

@@ -2161,6 +2161,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   // check): the owner-only file natively, localStorage in the browser.
   if (o.command == "run" && o.saved_settings)
     rt.app_runtime().set_settings_store(ari::default_settings_store(o.settings_dir));
+  if (!o.appearance.empty()) // ARIADNE_THEMES.md TH2 this run's look, the user's settings untouched
+    rt.app_runtime().set_appearance(o.appearance);
   gla::register_gl_basics(app);
   gla::register_streaming(app);
   gla::register_window_widgets(rt.backend(), app);
@@ -2922,6 +2924,8 @@ int run_terminal(const ari::HostOptions &o, [[maybe_unused]] const Scripting &sc
   // ARIADNE_SHELL.md 4.13 a run keeps what the document's saved: names, as in a window.
   if (o.command == "run" && o.saved_settings)
     rt.set_settings_store(ari::default_settings_store(o.settings_dir));
+  if (!o.appearance.empty()) // ARIADNE_THEMES.md TH2 this run's look, the user's settings untouched
+    rt.set_appearance(o.appearance);
   gla::register_gl_basics(app);
   gla::register_streaming(app);
   seed_synthetic_cam(app, prefix);

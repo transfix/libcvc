@@ -362,6 +362,7 @@ struct TextRunSpec {
 struct MountsSpec;     // Kind::Mounts's slot, below
 struct MountScene;     // a mount's scene and datasets (mount_scene.h)
 struct MainWindowSpec; // a document's main_window: block (main_window.h)
+struct AppearanceSpec; // a document's appearance: block (appearance.h)
 struct Contributions;  // what a document's contributes: adds, below
 struct Shares;         // what a document's shares: names, below
 
@@ -887,6 +888,9 @@ struct WidgetNode {
   // without one) and its `front:` key, which names the application in the main view.
   std::shared_ptr<const MainWindowSpec> main_window;
   std::string front;
+  // docs/roadmap/ARIADNE_THEMES.md 4.1, on the document's root only: its `appearance:` block (null
+  // without one), the look the Runtime resolves when its leaves change.
+  std::shared_ptr<const AppearanceSpec> appearance;
   // ... on the document's root and on a mount wrapper: what its `contributes:` adds (its settings
   // pages, which an `app_settings:` widget shows while it runs; items for the menus and right-click
   // menus of the document that loads it, 4.7), and the settings its `shares:` names for the

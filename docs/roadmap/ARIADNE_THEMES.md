@@ -901,7 +901,8 @@ not each other; TH5 needs TH2 (and shows more once TH3 and TH4 are in); TH7 need
 TH5; TH9 needs TH5. Every phase runs its tests in two `cvc::app`s with different themes (both
 orders, on threads) where it adds state of its own. The spec's and schema's entries move in with
 the code that reads them, as canvas 8 explains. The phases follow the settled answers (section 12,
-and 15.3 for Q14 to Q18) and offer no choice among them. TH1 starts only when Joe says to.
+and 15.3 for Q14 to Q18) and offer no choice among them. Joe started TH1 ("Yes, start TH1") and
+TH2 ("start TH2") on 2026-12-21.
 
 **TH1, the theme model** (GL-free; no UI). `inc/cvc/ariadne/ui_theme.h`,
 `src/cvc/ariadne/ui_theme.cpp`: `read_ui_theme`, which reads a theme document within its caps
