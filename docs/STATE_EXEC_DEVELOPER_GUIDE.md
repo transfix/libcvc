@@ -2568,8 +2568,36 @@ message bus delivers it to any subscribers on that path.
 ;; Send with an explicit content type
 (msg-send "myapp.events.data" "{\"key\": \"value\"}" "application/json")
 
+;; Send any value that is data: an int, a float, a symbol, a list, a dict, nested as deep as 64
+(msg-send "myapp.events.count" 42)
+(msg-send "myapp.events.batch" (list 1 2.5 (quote done) (dict "name" "a" "tags" (list "x" "y"))))
+
 ;; msg-send returns a dict: {status: "delivered", path: "myapp.events.updates"}
 ```
+
+**What `msg-send` can send.** Any value that is data: nil, a bool, an int, a float, a string,
+bytes, a symbol, and lists and dicts of them. A receiver gets the value with its type (below). How
+it goes on the state tree's message bus depends on the type:
+
+| Payload | On the state bus | Default content type |
+|---|---|---|
+| a string | the text (`state_message::string_value`) | `text/plain` |
+| bytes | the bytes (`state_message::bytes`) | `application/octet-stream` |
+| anything else | its CBOR in `bytes` ([`value_cbor.h`](../inc/cvc/state/state_exec/value_cbor.h), symbols as themselves: tag 39) | `application/cbor` |
+
+The bus's wire frame stays the protobuf `Message` of `proto/state_transport.proto`; only its
+`bytes_payload` holds CBOR. A content type given as the third argument replaces the default, but a
+value sent as CBOR must keep a type that says so: `application/cbor` or one ending in `+cbor`
+(`application/x-scores+cbor`), else `msg-send` raises a `ValueError` and sends nothing.
+
+A closure, a native function, a generator or a host object is not data: `msg-send` raises a
+`TypeError` that names it, with "(nested in a list)" or "(nested in a dict)" when it sits inside
+one, and sends nothing. A list or dict nested deeper than 64 levels, or one that holds itself, is a
+`ValueError`.
+
+**A receiver gets a copy.** A list or dict a receiver gets is the one its CBOR decodes to, not the
+sender's: changing either afterwards does not change the other, whichever execution group each runs
+in. A string, bytes and the other values cannot be changed in place, so they are not copied.
 
 **What `msg-send` returns.** `{status, path}`, where `status` is the state tree's side of the send
 (`sendMessage`, the cluster message bus): `"delivered"` when a cluster shard is attached and took
@@ -2688,6 +2716,17 @@ Key points:
 - Each `msg-send` from DSL generates a unique message ID automatically
 - The callback fires synchronously inside `admit()` — keep it fast
 - Unsubscribe when done to avoid dangling references
+- A message whose `content_type` is `application/cbor` (or ends in `+cbor`) holds a DSL value that
+  was neither a string nor bytes. Read it back with `decode_cbor`, symbols on:
+
+  ```cpp
+  #include <cvc/state/state_exec/value_cbor.h>
+  namespace se = cvc::state_exec;
+  const std::string wire(m.bytes.begin(), m.bytes.end());
+  se::value_t v = se::decode_cbor(wire, se::cbor_options{nullptr, /*symbols=*/true});
+  ```
+
+  The state bus hands messages to C++ subscribers like this one only; no DSL `msg-recv` reads it.
 
 ### Receiving Messages (DSL)
 
@@ -2701,6 +2740,12 @@ specified path.  If a message is already queued, it returns immediately.
 ;; msg is a dict — extract the payload
 (get-attr msg "payload")
 ```
+
+The message is the envelope `{status, path, content_type, payload}`. `payload` is the value sent,
+with its type: a string, bytes, an int, a float, a symbol, a list or a dict. A list or dict is a
+copy (see [Sending Messages](#sending-messages-dsl)). `content_type` is the one the send gave or
+defaulted to; for a value other than a string or bytes it says how the value crossed the state bus
+(`application/cbor`), not what the receiver has to decode: the payload is already the value.
 
 Resolution order when `msg-recv` is called:
 1. **Inbox** — if the process has buffered messages, pops the front one

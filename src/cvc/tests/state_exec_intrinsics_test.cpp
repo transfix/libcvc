@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_exec/async_host.h> // HZ-4: a future
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -27,6 +28,9 @@
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/state_inspect.h> // SDK-8
 #include <cvc/state/state_exec/stdlib.h>
+#include <cvc/state/state_exec/value_cbor.h> // msg-send: a value on the state bus
+#include <cvc/state/state_message.h>
+#include <cvc/state/state_message_bus.h>
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
@@ -1376,6 +1380,171 @@ TEST_F(MsgSendIntrinsicsTest, SendStringDeliversTextEnvelope) {
   ASSERT_NE(pl, nullptr);
   ASSERT_NE(std::get_if<std::string>(&pl->v), nullptr);
   EXPECT_EQ(std::get<std::string>(pl->v), "hello");
+}
+
+// msg-send carries any value that is data, not only a string or bytes: a receiver's payload is the
+// value sent, with its type, and the envelope says application/cbor (how it crossed the state bus).
+class MsgSendValueTest : public MsgSendIntrinsicsTest {
+protected:
+  // Send `v` on `ch`, then receive it there: the payload, and the content type beside it.
+  value_t round_trip(const std::string &ch, const value_t &v, std::string *content_type = nullptr) {
+    call("msg-send", {ch, v});
+    const value_t got = call("msg-recv", {ch});
+    const dict_ptr *d = std::get_if<dict_ptr>(&got.v);
+    EXPECT_NE(d, nullptr);
+    if (!d)
+      return value_t();
+    if (content_type) {
+      const value_t *ct = dict_field(*d, "content_type");
+      *content_type = ct ? std::get<std::string>(ct->v) : std::string();
+    }
+    const value_t *pl = dict_field(*d, "payload");
+    EXPECT_NE(pl, nullptr);
+    return pl ? *pl : value_t();
+  }
+
+  // The dsl_error msg-send raises for `args`, by class and message.
+  std::pair<std::string, std::string> refusal(std::vector<value_t> args) {
+    try {
+      call("msg-send", std::move(args));
+    } catch (const dsl_error &e) {
+      return {e.class_name(), e.what()};
+    }
+    ADD_FAILURE() << "msg-send did not raise";
+    return {};
+  }
+};
+
+TEST_F(MsgSendValueTest, IntStaysInt) {
+  std::string ct;
+  const value_t got = round_trip("msg.int", value_t(int64_t{42}), &ct);
+  ASSERT_TRUE(std::holds_alternative<int64_t>(got.v)) << got.type_name();
+  EXPECT_EQ(std::get<int64_t>(got.v), 42);
+  EXPECT_EQ(ct, "application/cbor");
+  EXPECT_EQ(proc->message_count, 1u);
+}
+
+TEST_F(MsgSendValueTest, FloatStaysFloat) {
+  const value_t got = round_trip("msg.float", value_t(2.0));
+  ASSERT_TRUE(std::holds_alternative<double>(got.v)) << got.type_name(); // 2.0 is not the int 2
+  EXPECT_EQ(std::get<double>(got.v), 2.0);
+  const value_t neg = round_trip("msg.float", value_t(-0.125));
+  ASSERT_TRUE(std::holds_alternative<double>(neg.v));
+  EXPECT_EQ(std::get<double>(neg.v), -0.125);
+}
+
+TEST_F(MsgSendValueTest, SymbolStaysSymbol) {
+  const value_t got = round_trip("msg.sym", value_t(symbol{"ready"}));
+  ASSERT_TRUE(std::holds_alternative<symbol>(got.v)) << got.type_name();
+  EXPECT_EQ(std::get<symbol>(got.v).name, "ready");
+}
+
+TEST_F(MsgSendValueTest, NilAndBoolCross) {
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(round_trip("msg.nil", value_t()).v));
+  const value_t f = round_trip("msg.bool", value_t(false));
+  ASSERT_TRUE(std::holds_alternative<bool>(f.v));
+  EXPECT_FALSE(std::get<bool>(f.v));
+}
+
+// A list holding a dict holding a list, with every kind of data in it: the receiver gets an equal
+// value, and a copy: the sender changing its list afterwards changes nothing the receiver holds.
+TEST_F(MsgSendValueTest, NestedListAndDictArriveEqualAndCopied) {
+  const value_t inner = make_list({value_t(true), value_t(), value_t(symbol{"s"})});
+  const value_t dict = make_dict({{"n", value_t(int64_t{-7})},
+                                  {"x", value_t(1.5)},
+                                  {"inner", inner},
+                                  {"raw", make_bytes(std::string("\x00\xff", 2))}});
+  const value_t sent = make_list({value_t(int64_t{1}), value_t(std::string("two")), dict});
+  std::string ct;
+  const value_t got = round_trip("msg.nested", sent, &ct);
+  EXPECT_EQ(ct, "application/cbor");
+  EXPECT_TRUE(values_equal(got, sent)) << got.type_name();
+
+  const list_ptr &sent_list = std::get<list_ptr>(sent.v);
+  const list_ptr *got_list = std::get_if<list_ptr>(&got.v);
+  ASSERT_NE(got_list, nullptr);
+  EXPECT_NE(got_list->get(), sent_list.get());
+  const dict_ptr &got_dict = std::get<dict_ptr>((**got_list)[2].v);
+  EXPECT_NE(got_dict.get(), std::get<dict_ptr>(dict.v).get());
+  const value_t *raw = dict_field(got_dict, "raw");
+  ASSERT_NE(raw, nullptr);
+  ASSERT_TRUE(std::holds_alternative<bytes_value>(raw->v)); // bytes inside stay bytes
+  EXPECT_EQ(std::get<bytes_value>(raw->v).data, std::string("\x00\xff", 2));
+
+  sent_list->push_back(value_t(int64_t{4}));
+  std::get<list_ptr>(inner.v)->clear();
+  EXPECT_EQ((*got_list)->size(), 3u);
+  const value_t *got_inner = dict_field(got_dict, "inner");
+  ASSERT_NE(got_inner, nullptr);
+  EXPECT_EQ(std::get<list_ptr>(got_inner->v)->size(), 3u);
+}
+
+// A closure is not data: msg-send raises a TypeError that names it, and sends nothing.
+TEST_F(MsgSendValueTest, ClosureIsRefusedByName) {
+  const value_t fn(std::make_shared<closure>());
+  const auto [cls, msg] = refusal({std::string("msg.fn"), fn});
+  EXPECT_EQ(cls, "TypeError");
+  EXPECT_NE(msg.find("msg-send: a closure can't be sent"), std::string::npos) << msg;
+
+  const auto [cls2, msg2] =
+      refusal({std::string("msg.fn"), make_list({value_t(int64_t{1}), make_dict({{"f", fn}})})});
+  EXPECT_EQ(cls2, "TypeError");
+  EXPECT_NE(msg2.find("a closure (nested in a dict) can't be sent"), std::string::npos) << msg2;
+
+  EXPECT_EQ(proc->message_count, 0u);
+  const value_t pending = call("msg-pending", {std::string("msg.fn")});
+  EXPECT_EQ(std::get<int64_t>(pending.v), 0);
+}
+
+// A list that holds itself is too deep to send: a ValueError, not a hang.
+TEST_F(MsgSendValueTest, SelfHoldingListIsRefused) {
+  const value_t loop = make_list({value_t(int64_t{1})});
+  std::get<list_ptr>(loop.v)->push_back(loop);
+  const auto [cls, msg] = refusal({std::string("msg.loop"), loop});
+  std::get<list_ptr>(loop.v)->clear(); // break the cycle, so the list is freed
+  EXPECT_EQ(cls, "ValueError");
+  EXPECT_NE(msg.find("nested deeper than"), std::string::npos) << msg;
+}
+
+// A value sent as CBOR keeps a content type that says CBOR: application/cbor, or a +cbor type.
+TEST_F(MsgSendValueTest, ContentTypeOfAValueSaysCbor) {
+  const value_t d = make_dict({{"a", value_t(int64_t{1})}});
+  std::string ct;
+  call("msg-send", {std::string("msg.ct"), d, std::string("application/x-scores+cbor")});
+  const value_t got = call("msg-recv", {std::string("msg.ct")});
+  const value_t *ctv = dict_field(std::get<dict_ptr>(got.v), "content_type");
+  ASSERT_NE(ctv, nullptr);
+  EXPECT_EQ(std::get<std::string>(ctv->v), "application/x-scores+cbor");
+
+  const auto [cls, msg] = refusal({std::string("msg.ct"), d, std::string("application/json")});
+  EXPECT_EQ(cls, "ValueError");
+  EXPECT_NE(msg.find("not 'application/json'"), std::string::npos) << msg;
+}
+
+// On the state bus a value goes as its CBOR, in the bytes field, labelled application/cbor; a host
+// subscriber reads it back with decode_cbor (symbols on). A string still goes as text.
+TEST_F(MsgSendValueTest, StateBusCarriesCbor) {
+  cvc::state_cluster_shard shard(app_ctx, "alpha", "node_1");
+  shard.attach();
+  std::vector<cvc::state_message> seen;
+  const auto sub = shard.message_bus().subscribe(
+      "bus", [&seen](const cvc::state_message &m) { seen.push_back(m); });
+
+  const value_t sent = make_dict({{"k", value_t(symbol{"v"})}, {"n", value_t(int64_t{3})}});
+  const value_t r = call("msg-send", {std::string("bus.values"), sent});
+  EXPECT_EQ(std::get<std::string>(dict_field(std::get<dict_ptr>(r.v), "status")->v), "delivered");
+  call("msg-send", {std::string("bus.values"), std::string("plain")});
+  shard.message_bus().unsubscribe(sub);
+  shard.detach();
+
+  ASSERT_EQ(seen.size(), 2u);
+  EXPECT_EQ(seen[0].content_type, "application/cbor");
+  EXPECT_TRUE(seen[0].string_value.empty());
+  const std::string wire(seen[0].bytes.begin(), seen[0].bytes.end());
+  EXPECT_TRUE(values_equal(decode_cbor(wire, cbor_options{nullptr, true}), sent));
+  EXPECT_EQ(seen[1].content_type, "text/plain");
+  EXPECT_EQ(seen[1].string_value, "plain");
+  EXPECT_TRUE(seen[1].bytes.empty());
 }
 
 TEST_F(MsgSendIntrinsicsTest, WrongArgCount) {
