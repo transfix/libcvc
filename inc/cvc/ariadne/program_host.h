@@ -86,6 +86,11 @@ struct ProgramContext {
   // answers from, taken when the context is made; null: the document's own scope. Its children's
   // too.
   std::shared_ptr<const std::set<std::string>> held;
+  // ARIADNE_STDIO.md 5.10: it runs no program, so the hooks bind no proc-* verb and has? says false
+  // for them: a guest's activation (LaneProcess::no_programs), a load whose mount was never
+  // registered (a repeated load:'s instance, which holds no grant of its own), and every child
+  // either starts. Worked out where the context is made, on the host thread; its children's too.
+  bool no_programs = false;
   // ARIADNE_SHELL.md 4.12 a sandboxed program's channel policy (ictx.channels points at it), kept
   // as long as the context; null for a local one, which uses its host's.
   std::shared_ptr<const cvc::state_exec::channel_policy> sandbox_channels;
@@ -154,7 +159,7 @@ public:
                std::shared_ptr<const NotifyScope> notify,
                std::shared_ptr<cvc::state_exec::frame_account> account,
                std::shared_ptr<const std::set<std::string>> held,
-               cvc::state_exec::exec_group *group);
+               cvc::state_exec::exec_group *group, bool no_programs = false);
 
   // A context's environment: the intrinsics, the hooks' fill for `group`, the sandbox (confine)
   // and has?, which says false for every verb the sandbox refuses.
@@ -177,11 +182,11 @@ public:
   // fields, its channel policy and resource scope, and its spawn context. Nothing is read by
   // path, so it is safe on the pumping thread. `group` is where the parent runs (its environment
   // is filled for it), and each child it and its forks start is pushed onto `record`, which
-  // outlives them.
+  // outlives them. `held` and `no_programs` are the parent context's.
   cvc::state_exec::spawn_setup spawn_child(const cvc::state_exec::intrinsics_context &parent,
                                            std::shared_ptr<const NotifyScope> notify,
                                            std::shared_ptr<const std::set<std::string>> held,
-                                           cvc::state_exec::exec_group *group,
+                                           bool no_programs, cvc::state_exec::exec_group *group,
                                            std::vector<int> *record);
 
   // The names the intrinsics bind (make_default_environment's own scope and register_intrinsics),

@@ -502,11 +502,13 @@ struct SandboxPrograms::Impl {
     }
     filling_init = false;
     // A child it spawns or forks runs in a context of its own made from its parent's, reaped once
-    // it ends; init:'s children get init:'s verbs, as in the shell's init lane.
-    ctx->ictx.spawn_context = [this, init, notify = ctx->notify](const se::intrinsics_context &p) {
+    // it ends; init:'s children get init:'s verbs, as in the shell's init lane, and its mark
+    // (ProgramContext::no_programs).
+    ctx->ictx.spawn_context = [this, init, notify = ctx->notify,
+                               no = ctx->no_programs](const se::intrinsics_context &p) {
       filling_init = init;
       try {
-        se::spawn_setup s = programs->spawn_child(p, notify, nullptr, nullptr, &children);
+        se::spawn_setup s = programs->spawn_child(p, notify, nullptr, no, nullptr, &children);
         filling_init = false;
         return s;
       } catch (...) {

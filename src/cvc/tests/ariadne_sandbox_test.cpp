@@ -576,7 +576,7 @@ TEST(AriadneSandbox, AProgramHostConfinesAProgramWithoutARuntime) {
   {
     const std::shared_ptr<ProgramContext> pc = context(box);
     const se::spawn_setup child =
-        host.spawn_child(pc->ictx, pc->notify, pc->held, nullptr, &children);
+        host.spawn_child(pc->ictx, pc->notify, pc->held, pc->no_programs, nullptr, &children);
     EXPECT_TRUE(contains(run_env(child.env, box, "(host-verb)"), "PermissionError: host-verb"));
   }
   // A local scope keeps what its host binds.
