@@ -2254,6 +2254,63 @@ TEST_F(CvcCliTest, ExecSaysWhatErrorEndedTheScript) {
   EXPECT_NE(std::string::npos, caught.output.find("7")) << caught.output;
 }
 
+// A script that waits for a message nothing can send ends, saying which process waits for what,
+// with exit status 1; a child's uncaught error is said too. (Both once left cvc exec asleep for
+// good, with nothing said: the child's error was the reason the parent's message never came.)
+TEST_F(CvcCliTest, ExecEndsWhenNothingCanWakeTheScript) {
+  const auto write = [&](const std::string &name, const std::string &body) {
+    std::ofstream f(path(name), std::ios::binary);
+    f << body;
+    return path(name);
+  };
+  auto alone =
+      cvc("exec -f " + write("alone.clew", "print \"before\"\nprint (msg-recv \"nobody\")\n"));
+  EXPECT_EQ(1, alone.exit_code) << alone.output;
+  EXPECT_NE(std::string::npos, alone.output.find("before")) << alone.output;
+  EXPECT_NE(std::string::npos, alone.output.find("waits for msg nobody, and nothing can wake it"))
+      << alone.output;
+
+  // The child fails before it sends; the parent waits for it. (`k <- fork`, without the
+  // parentheses, would bind the function, not call it.)
+  auto child = cvc("exec -f " + write("child.clew", "k <- (fork)\n"
+                                                    "if k == 0\n"
+                                                    "  error \"child fails\"\n"
+                                                    "  print (msg-recv \"r\")\n"));
+  EXPECT_EQ(1, child.exit_code) << child.output;
+  EXPECT_NE(std::string::npos, child.output.find("failed: ")) << child.output;
+  EXPECT_NE(std::string::npos, child.output.find("child fails")) << child.output;
+  EXPECT_NE(std::string::npos, child.output.find("waits for msg r")) << child.output;
+
+  // A child left waiting once the script is done is said, but the script's end is the status.
+  auto left = cvc("exec -f " + write("left.clew", "if (fork) == 0\n"
+                                                  "  msg-recv \"jobs\"\n"
+                                                  "  print \"done\"\n"));
+  EXPECT_EQ(0, left.exit_code) << left.output;
+  EXPECT_NE(std::string::npos, left.output.find("done")) << left.output;
+  EXPECT_NE(std::string::npos, left.output.find("waits for msg jobs")) << left.output;
+}
+
+// A child that sleeps before it sends is waited for, and one that kills itself once it has sent
+// is not reported: the run ends when its processes do, with nothing on stderr.
+TEST_F(CvcCliTest, ExecWaitsForASleepingSender) {
+  const std::string file = path("sender.clew");
+  {
+    std::ofstream f(file, std::ios::binary);
+    f << "if (fork) == 0\n"
+         "  begin\n"
+         "    (sleep 0.05)\n"
+         "    for i (range 3)\n"
+         "      msg-send \"r\" (str i)\n"
+         "    (kill (self-pid))\n"
+         "  print (collections.map (collect (range 3)) "
+         "(lambda (i) (msg-recv \"r\")[\"payload\"]))\n";
+  }
+  auto r = cvc("exec -f " + file);
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("(\"0\" \"1\" \"2\")")) << r.output;
+  EXPECT_EQ(std::string::npos, r.output.find("cvc exec:")) << r.output;
+}
+
 // A script reads and writes this app's state tree, with @path and the state intrinsics, from an
 // expression or a file, in either dialect. (It once had no state functions at all.)
 TEST_F(CvcCliTest, ExecReadsAndWritesTheStateTree) {
