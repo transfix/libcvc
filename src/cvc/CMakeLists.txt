@@ -194,6 +194,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/core/server_clock.h
   ../../inc/cvc/core/job_intrinsics.h
   ../../inc/cvc/core/process.h
+  ../../inc/cvc/core/proc_policy.h
   ../../inc/cvc/core/text.h
   ../../inc/cvc/core/thread_pool.h
   ../../inc/cvc/core/thread_class.h
@@ -368,6 +369,7 @@ set(SOURCE_FILES
   core/notify.cpp
   core/job_intrinsics.cpp
   core/process.cpp
+  core/proc_policy.cpp
   core/text.cpp
   core/thread_pool.cpp
   core/thread_class.cpp
@@ -2466,6 +2468,24 @@ if(CVC_ENABLE_RTC)
   endif()
   target_compile_definitions(cvc PUBLIC CVC_ENABLE_RTC)
   message(STATUS "cvc::net: WebRTC fast lane ENABLED")
+endif()
+
+# cvc::process::run (core/process.cpp, ARIADNE_STDIO.md 6.5.1): pipe2 makes a pipe close-on-exec at
+# once where there is one (Linux, the BSDs, Haiku from R1/beta6); closefrom closes a child's
+# descriptors where there is one (the BSDs). Haiku's closefrom is libbsd's alone, which libcvc does
+# not link, so it is not looked for there.
+if(UNIX AND NOT EMSCRIPTEN)
+  include(CheckCXXSymbolExists)
+  check_cxx_symbol_exists(pipe2 "unistd.h;fcntl.h" CVC_HAVE_PIPE2)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    check_cxx_symbol_exists(closefrom "unistd.h" CVC_HAVE_CLOSEFROM)
+  endif()
+  if(CVC_HAVE_PIPE2)
+    target_compile_definitions(cvc PRIVATE CVC_HAVE_PIPE2)
+  endif()
+  if(CVC_HAVE_CLOSEFROM)
+    target_compile_definitions(cvc PRIVATE CVC_HAVE_CLOSEFROM)
+  endif()
 endif()
 
 # Device keys (state_device_key.h): a device proves its id with an Ed25519 key the relay pins on
