@@ -15,6 +15,7 @@
 #include <boost/shared_ptr.hpp>
 #include <cstring> // std::strcmp — document_scope's cross-module-stable type tag compare
 #include <cvc/state/state.h> // cvc::pin_vector
+#include <cvc/state/state_exec/channel_flow.h> // channel_policy::flow
 #include <cvc/state/state_exec/types.h>
 #include <functional>
 #include <memory>
@@ -84,6 +85,13 @@ struct channel_policy {
   // says.
   std::string sandbox;
   std::function<bool(const std::string &channel)> own_hash;
+  /// The capacities and full policies its document declared (IO-1, channel_flow.h), by
+  /// scheduler key (resolve_channel_key of the document's root and the declared name). The
+  /// Runtime declares them at the document's home when it loads (Runtime::set_channel_flow); a
+  /// msg-send, msg-close or msg-stats on such a key declares it too (scheduler_base::
+  /// declare_channel), where its home was not known then.
+  /// Empty for a document that declares none: its msg-* take today's path.
+  std::vector<std::pair<std::string, channel_flow_policy>> flow;
 };
 
 // A per-DOCUMENT resource scope, threaded through intrinsics_context by a non-owning pointer. The
@@ -339,6 +347,11 @@ void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &c
 // suspended, or if this is a top-level call with no enclosing frame to receive the delivered value
 // (which would otherwise leave a done-and-waiting zombie).
 value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch);
+/// The same for `verb`'s receive (msg-recv's): once nothing is queued, a channel that was closed
+/// (IO-1, channel_flow.h) gives nil after a `done` close, and after any other code raises
+/// RuntimeError "<verb>: <code>: <reason>" with `code` and `reason`, instead of parking.
+value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch,
+                        const char *verb);
 
 // §13.8 futures — a future handle is a tagged one-key dict {"__future__": "<reply-channel>"} (a
 // dict_ptr; NO new value_t alternative, so no codec/serialization ripple). An async producer such

@@ -909,6 +909,28 @@ bool expire_await(evaluator_state &st) {
   return true;
 }
 
+bool raise_at_park(evaluator_state &st, value_t exc) {
+  if (st.stack.empty())
+    return false;
+  eval_frame &top = st.stack.back();
+  if (top.phase == eval_phase::await_call) {
+    // The call raises: its frame becomes a raise of `exc`, as (raise e) once e is evaluated.
+    top.phase = eval_phase::raise_value;
+    top.index = 0;
+    top.results.assign(1, std::move(exc));
+    top.extra_vals.clear();
+    top.extra_strs.clear();
+    top.extra_lists.clear();
+    return true;
+  }
+  // The placeholder stays in `top`, which the raise unwinds.
+  environment_ptr env = top.env;
+  push_new_frame(st.stack, value_t(), std::move(env));
+  st.stack.back().phase = eval_phase::raise_value;
+  st.stack.back().results.push_back(std::move(exc));
+  return true;
+}
+
 value_t detail::make_awaitable_handle(std::shared_ptr<awaitable> a) {
   auto obj = std::make_shared<data_object>();
   obj->type_name = kAwaitableType;
@@ -2646,10 +2668,14 @@ void stackless_evaluator::step_await_call(evaluator_state &state, eval_frame &fr
   const std::string function = frame.extra_strs[await_function];
   const std::shared_ptr<detail::awaitable> awaited = detail::awaitable_of(frame.extra_vals[0]);
   const std::vector<std::pair<std::string, value_t>> fields = {{"function", value_t(function)}};
-  if (frame.index == 2)
+  const bool on_channel = frame.extra_vals[0].is_nil();
+  if (frame.index == 2) {
+    // A parked sender's wait (IO-1) is timed only by its process's time limit: the cap's own end.
+    if (on_channel && function == "msg-send")
+      throw wait_time_limit_exceeded("msg-send: the time limit ran out while it waited for room");
     throw dsl_error("TimeoutError", function + ": no result within the time it was given", "async",
                     fields);
-  const bool on_channel = frame.extra_vals[0].is_nil();
+  }
   if (frame.index == 0 && !on_channel && !(awaited && awaited->finished()))
     // Stepped while it waits: a process restored from a snapshot, whose call is gone.
     throw dsl_error("RuntimeError",

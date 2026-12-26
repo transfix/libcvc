@@ -1,0 +1,70 @@
+# channel_flow.ari — a channel's capacity, full policy and end in a document (IO-1,
+# docs/roadmap/ARIADNE_STDIO.md 5.3), as ari_channel_flow: the channels: block's capacity: and
+# full:, (msg-close ...) and (msg-stats ...). Each test is one action, which never waits here: a
+# sender parked on a full `wait` channel needs a second program to make room, and
+# state_exec_channel_flow_test and ariadne_runtime_test's AriadneChannelFlow cases cover it.
+
+meta:
+  name: Channel flow
+  author: cvc
+  min_libcvc: 4.0.23
+
+channels:
+  - channel: jobs
+    capacity: 2
+    full: refuse
+  - channel: log
+    capacity: 1
+  - channel: blobs
+    capacity: 4B
+    full: refuse
+  - channel: done
+  - channel: failed
+
+windows:
+  - window: Channels
+    children:
+      - text: Channel flow
+
+tests:
+  refuse_returns_full_once_the_channel_is_full: |
+    (msg-send "jobs" "a")
+    (msg-send "jobs" "b")
+    (set r (msg-send "jobs" "c"))
+    (assert (= (get-attr r "status") "error") (str r))
+    (assert (= (get-attr r "reason") "full") (str r))
+    (set s (msg-stats "jobs"))
+    (assert (= (get-attr s "queued") 2) (str s))
+    (assert (= (get-attr s "refused") 1) (str s))
+    (assert (= (get-attr s "capacity") 2) (str s))
+    (assert (= (get-attr s "full") "refuse") (str s))
+    (assert (get-attr s "declared") (str s))
+  drop_keeps_its_cap_and_counts_what_it_drops: |
+    (msg-send "log" "a")
+    (msg-send "log" "b")
+    (set s (msg-stats "log"))
+    (assert (= (get-attr s "queued") 1) (str s))
+    (assert (= (get-attr s "dropped") 1) (str s))
+    (assert (= (get-attr s "full") "drop") (str s))
+  a_byte_capacity_counts_payload_bytes: |
+    (msg-send "blobs" "abc")
+    (set r (msg-send "blobs" "de"))
+    (assert (= (get-attr r "reason") "full") (str r))
+    (set s (msg-stats "blobs"))
+    (assert (= (get-attr s "unit") "bytes") (str s))
+    (assert (= (get-attr s "bytes") 3) (str s))
+  a_done_close_is_drained_then_gives_nil: |
+    (msg-send "done" "last")
+    (assert (msg-close "done") "it was open")
+    (assert (not (msg-close "done")) "closed already")
+    (assert (= (get-attr (msg-recv "done") "payload") "last"))
+    (assert (is-null (msg-recv "done")) "drained")
+    (assert (= (get-attr (msg-send "done" "late") "reason") "closed"))
+    (set s (msg-stats "done"))
+    (assert (get-attr s "closed") (str s))
+    (assert (= (get-attr s "code") "done") (str s))
+  another_code_raises_its_code_and_reason: |
+    (msg-close "failed" "error" "it broke")
+    (set got (try (msg-recv "failed") (catch (RuntimeError e) e)))
+    (assert (= (get-attr got "code") "error") (str got))
+    (assert (= (get-attr got "reason") "it broke") (str got))
