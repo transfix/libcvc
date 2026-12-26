@@ -88,8 +88,8 @@ struct mujoco_joint_setting {
 // box of even density with no geoms (it touches nothing), so only the robot's mass, its centre and
 // its inertia change. A G1's battery is one (g1_walker_options::battery).
 struct mujoco_payload {
-  std::string body; // the body it rides on
-  std::string name; // its own body's name, new to the model
+  std::string body;  // the body it rides on
+  std::string name;  // its own body's name, new to the model
   double mass = 0.0; // kg
   vec3 pos;          // its centre, in BODY's frame (m)
   vec3 half;         // the box's half extents (m), for its inertia

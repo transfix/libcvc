@@ -781,9 +781,9 @@ TEST(G1Walker, WalksOffFromStandingAndStandsAgain) {
 
 // mjchar's tracking grid: 10 s each, the heading-frame velocity averaged over the last 6 s.
 // The G1 weighs what Unitree gives (35 kg) with its battery in the torso (g1_battery), which the
-// Menagerie's 33.341142 kg model leaves out; a battery of 0 kg leaves the model as it is. The battery
-// rides with the torso (a body welded there) and touches nothing. The gait tests here (standing,
-// walking, the 1 m/s run, turning, pushes, height fields, random commands) all carry it.
+// Menagerie's 33.341142 kg model leaves out; a battery of 0 kg leaves the model as it is. The
+// battery rides with the torso (a body welded there) and touches nothing. The gait tests here
+// (standing, walking, the 1 m/s run, turning, pushes, height fields, random commands) all carry it.
 TEST(G1Walker, WeighsWhatAG1WithItsBatteryWeighs) {
   NEED_WALKER();
   g1_walker g1(g1_on(nullptr));

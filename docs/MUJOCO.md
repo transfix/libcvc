@@ -249,14 +249,29 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
     and 1 rad/s. The pair matters: the policy's steps chatter at 25 Hz, pitching the pelvis at 2
     to 3 rad/s one way and then the other. After a walk that moment comes within 1.4 to 4.7 s of
     the stop (12 stops measured).
-  - Stopped, the gait clock pauses and the policy is not run. Over 0.3 s the legs ease
-    (smoothstep) from the policy's last targets to the stance they stopped in, each foot turned
-    flat by its ankle, and their gains from the policy's to the stand gains (kp 300 at the hips,
-    400 at the knee, 600 at the ankles; kd 40, 60, 80). Not the stand pose itself: a march leaves
-    the feet a few cm off it, and servos aiming the legs at the pose with the feet planted push
-    the body over. Not the policy's gains either: about the ankles the body's weight topples it
-    with m g h, some 240 N m per rad, against the policy's two ankles' 80; softer stand gains, or
-    less damping, leave it rocking on its ankles.
+  - Stopped, the gait clock pauses and the policy is not run. Over 0.3 s (smoothstep) the legs'
+    gains ease from the policy's to the stand gains (kp 300 at the hips, 400 at the knee, 600 at
+    the ankles; kd 40, 60, 80), and the servos come to hold the stance the legs stopped in, each
+    foot turned flat by its ankle. Not the stand pose itself: a march leaves the feet a few cm off
+    it, and servos aiming the legs at the pose with the feet planted push the body over. Not the
+    policy's gains either: about the ankles the body's weight topples it with m g h, some 240 N m
+    per rad, against the policy's two ankles' 80; softer stand gains, or less damping, leave it
+    rocking on its ankles.
+  - The ease keeps each leg's torque continuous. Its target is the stance plus the policy's lead at
+    the stop (its last target less the leg's angle) times (1 - s) kp_policy / kp(s), so kp(s)
+    times the offset goes from the policy's torque to the stance's. Until 2026-12-26 the ease
+    blended the targets themselves, from the policy's last to the stance: mid-ease the stand's
+    gains (15 times the policy's at the ankles) met most of the policy's lead, a jolt that pitched
+    the body some 5 degrees. Measured over 8 stops, each after 3 s of walking, with the push wake
+    off (so only the stance holds the body):
+
+    | | Stances that toppled, 33.3 kg | at 35 kg | Stops re-woken (wake on), 35 kg | Worst time to a 2 s still stand, 35 kg |
+    |---|---|---|---|---|
+    | Targets blended | 1 of 8 | 3 of 8 | 7 | 11.6 s |
+    | Torque continuous | 0 of 8 | 0 of 8 | 0 | 5.4 s |
+
+    Doubling the ankles' damping (kd 160) added nothing to the torque-continuous ease, and alone
+    it toppled 5 of 8 at 35 kg; a slower ease (0.6 s) of the blended targets fell.
   - A command past 0.1 m/s or 0.25 rad/s wakes it (wider than the quiet band: hysteresis), and so
     does a push that moves the pelvis faster than 0.2 m/s or turns it faster than 1 rad/s, once it
     has stood 0.4 s past the ease. Awake, the policy starts from a fresh memory with its clock at
@@ -321,25 +336,26 @@ targets are within 9.4e-16 rad (the test allows 1e-12 and 1e-9 rad).
 **Walking in libcvc's MuJoCo.** Windows x86_64, MSVC 19.44 Release, MuJoCo 4.0.0 from cvcpkg, on
 the Menagerie's floor plane, as mjchar's bench runs (mujoco-characters
 `docs/evidence/walk/bench_g1-rlgym.json`, Python MuJoCo 4.0.0 on Windows). The runs are not the
-same bits as mjchar's, since the two MuJoCo builds differ, but they come out alike:
+same bits as mjchar's, since the two MuJoCo builds differ, but they come out alike. Ours carry the
+G1's battery (35 kg) since 2026-12-26; mjchar's model is the Menagerie's 33.3 kg:
 
 | Test | `physics_g1_walk_test` | mjchar |
 |---|---|---|
 | Standing at a zero command, 3 s from the start | stands (the stand mode): moves 0.015 m as it settles in the first second, then not at all; no turn. Without the stand mode it marches: 0.139 m, −0.065 rad | marches: 0.144 m, −0.063 rad |
-| Walking off from standing and stopping again (forward, turning, back and sideways, 3 s each) | no fall; standing again 2.6 to 4.2 s after each stop | |
-| 11 steady commands, 10 s each, the last 6 s averaged | within 0.025 m/s and 0.031 rad/s | within 0.023 m/s and 0.014 rad/s |
-| Random commands for 10 min (`CVC_G1_RANDOM_MINUTES=10`; the test runs 2) | 0 falls; 192 commands; per-command RMS error 0.164, 0.084 m/s, 0.072 rad/s; 318 m walked | 0 falls; 200 commands; 0.175, 0.092, 0.074; 320 m |
+| Walking off from standing and stopping again (forward, turning, back and sideways, 3 s each) | no fall; standing again 1.4 to 4.6 s after each stop | |
+| 11 steady commands, 10 s each, the last 6 s averaged | within 0.042 m/s and 0.025 rad/s | within 0.023 m/s and 0.014 rad/s |
+| Random commands for 10 min (`CVC_G1_RANDOM_MINUTES=10`; the test runs 2) | 0 falls; 192 commands; per-command RMS error 0.181, 0.091 m/s, 0.087 rad/s; 315 m walked | 0 falls; 200 commands; 0.175, 0.092, 0.074; 320 m |
 | 10 N s pushes on the torso (0.1 s), 8 directions | survived from all of them, standing (in the stand mode: the push wakes it) and walking at 0.5 m/s | the same |
-| Cost | 10 min of walking in 32 s (19 times real time): 1.07 ms per 20 ms control period | |
+| Cost | 10 min of walking in 29 s (21 times real time): 0.97 ms per 20 ms control period | |
 
 **On a height field** (`WalksOnAHeightField`, a flat field in place of the floor) it tracks as on
-the plane (0.494 m/s for 0.5, 0.511 rad/s for 0.5), walks a minute of random commands without a
+the plane (0.527 m/s for 0.5, 0.501 rad/s for 0.5), walks a minute of random commands without a
 fall, and survives the pushes standing. It recovers from a little less while walking: of the
-10 N s pushes at 0.5 m/s given at seven moments from 2.8 s to 3.4 s, it survived 51 of 56,
-against 56 of 56 on the plane. MuJoCo collides the feet with the field cell by cell (each cell's
-two triangles as prisms), and near the cells' edges a foot's contact normal tilts a little off
-vertical: walking at 0.5 m/s, the mean |n.z| is 0.99879, where the plane's is exactly 1. So a flat
-world is better given to the robot as the model's floor.
+10 N s pushes at 0.5 m/s given at seven moments from 2.8 s to 3.4 s, it survived 51 of 56 (at
+33.3 kg, before the battery), against 56 of 56 on the plane. MuJoCo collides the feet with the
+field cell by cell (each cell's two triangles as prisms), and near the cells' edges a foot's
+contact normal tilts a little off vertical: walking at 0.5 m/s, the mean |n.z| is 0.99879, where
+the plane's is exactly 1. So a flat world is better given to the robot as the model's floor.
 
 A flat field's elevation range in MuJoCo (its hfield `size[2]`) is now 1 mm instead of 1 m. The
 surface is the same, but the field's bounding box no longer reaches a metre up, so only the geoms
