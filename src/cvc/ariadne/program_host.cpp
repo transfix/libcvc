@@ -19,6 +19,8 @@
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/scheduler_base.h>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace cvc::ariadne {
@@ -239,9 +241,10 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
           });
   // ... and at most kSandboxMaxProcesses of them live at once (spawn-opts too, IO-2: its "stdio"
   // channels are checked as the sandbox's msg verbs check them).
-  for (const std::string &verb : se::spawn_verbs()) {
-    if (se::is_isolated_spawn_verb(verb))
+  for (const std::string_view name : se::spawn_verbs()) {
+    if (se::is_isolated_spawn_verb(name))
       continue; // refused below
+    const std::string verb(name);
     if (se::native_fn fn = core_fn(verb.c_str()))
       se::builtins::register_fn(env, verb, [fn, c, mine, principal, verb](se::call_args args) {
         if (c->sched) {
@@ -261,9 +264,10 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
   // the cap above and the process verbs' own scheduler. Bound before the intrinsic exists, so a
   // core name of that name never reaches a sandboxed program.
   // spawn-isolated-opts (IO-2) alike.
-  for (const std::string &verb : se::spawn_verbs()) {
-    if (!se::is_isolated_spawn_verb(verb))
+  for (const std::string_view name : se::spawn_verbs()) {
+    if (!se::is_isolated_spawn_verb(name))
       continue;
+    const std::string verb(name);
     se::builtins::register_fn(env, verb, [principal, verb](se::call_args) -> se::value_t {
       throw se::dsl_error("PermissionError", verb + ": not allowed in a sandbox (" + principal +
                                                  "; ARIADNE_SHELL.md 4.12)");

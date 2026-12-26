@@ -122,10 +122,7 @@ std::size_t message_bytes(const value_t &msg) noexcept {
   return payload_length(msg);
 }
 
-const channel_end &released_end() noexcept {
-  static const channel_end end{"gone", "the channel was released"};
-  return end;
-}
+channel_end released_end() { return {"gone", "the channel was released"}; }
 
 std::string send_wait_key(const std::string &key) { return key + "#send"; }
 

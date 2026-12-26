@@ -150,8 +150,9 @@ namespace detail {
 std::size_t message_bytes(const value_t &msg) noexcept;
 
 /// The end a print parked on a key raises with when the key's state is released under it
-/// (release_channels): gone, "the channel was released".
-const channel_end &released_end() noexcept;
+/// (release_channels): gone, "the channel was released". Made at each call: no process-wide
+/// state (tools/singleton_scan).
+channel_end released_end();
 
 /// The key a sender parked on `key` waits on as a receiver: `key` + "#send".
 std::string send_wait_key(const std::string &key);

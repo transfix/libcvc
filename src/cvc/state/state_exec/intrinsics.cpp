@@ -1,4 +1,5 @@
 #include <algorithm> // §12 enforce_channel_policy: std::find over the declared/global channel lists
+#include <array>
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/lexical_cast.hpp>
@@ -2699,18 +2700,19 @@ native_fn make_stdio_print(intrinsics_context *ctx, stdio_name which, print_sink
 // Registration
 // ---------------------------------------------------------------------------
 
-const std::vector<std::string> &spawn_verbs() {
-  static const std::vector<std::string> verbs = {"spawn", "spawn-opts", "fork", "spawn-isolated",
-                                                 "spawn-isolated-opts"};
-  return verbs;
+namespace {
+// constexpr, so read-only data with no guard: no process-wide state (tools/singleton_scan).
+constexpr std::array<std::string_view, 5> kSpawnVerbs = {"spawn", "spawn-opts", "fork",
+                                                         "spawn-isolated", "spawn-isolated-opts"};
+} // namespace
+
+std::span<const std::string_view> spawn_verbs() noexcept { return kSpawnVerbs; }
+
+bool is_spawn_verb(std::string_view name) noexcept {
+  return std::find(kSpawnVerbs.begin(), kSpawnVerbs.end(), name) != kSpawnVerbs.end();
 }
 
-bool is_spawn_verb(const std::string &name) {
-  const std::vector<std::string> &v = spawn_verbs();
-  return std::find(v.begin(), v.end(), name) != v.end();
-}
-
-bool is_isolated_spawn_verb(const std::string &name) {
+bool is_isolated_spawn_verb(std::string_view name) noexcept {
   return name == "spawn-isolated" || name == "spawn-isolated-opts";
 }
 
