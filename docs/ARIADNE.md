@@ -2603,7 +2603,9 @@ by hand), `quality.target_fps`, and what the loop writes: `quality.tier` (0, eve
 least), `quality.scale` (0.5 to 1: how far out each tier's detail is drawn) and `quality.frame_ms`
 (the last window's mean frame time). A tier comes back after a calm spell. Only drawing changes,
 never the physics, so a run is the same at every tier. On a fixed clock (`arigl snapshot`, a test)
-the loop does not run and everything draws at tier 0. The water reads them (its `quality` key
+the loop does not run and everything draws at tier 0. Nor does it out of sight (a browser page in a
+background tab draws nothing, §9.8.3): its tier waits for it to be seen.
+The water reads them (its `quality` key
 overrides): tier 1 draws the full shading and the persistent foam to half their distance and the
 wake's window at half its reach (64 m), and half the spray to half its reach; 2 also the shading to
 a quarter, the short cascade and the far grid's waves to half, and no persistent foam (the
@@ -11065,8 +11067,12 @@ relay:
     as arirov's `rov_here` every 5 s. After a tab has been hidden 5 min, Chrome wakes its timers
     only once a minute. A message on a relay link then wakes the next frame, at most once a
     second, and a relay probes each link every 2 s.
-  - **Not its pictures.** The browser shows none of its frames. On a link its voices go on and
-    its camera pauses (§9.8.11).
+  - **Not its pictures.** The browser shows none of its frames, and the page draws none: a hidden
+    page's frame runs its document, its links and its voices and skips the draw, which is most
+    of a frame's work (`AriRuntime::set_seen`). Shown again, its next frame draws. The adaptive
+    quality loop (`quality.*`) sits out the hidden frames, whose pace is the browser's, so the
+    page comes back at the tier it left. On a link its voices go on and its camera pauses
+    (§9.8.11).
 - **Conference mode first.** In `arigl`, `CVC_ARIADNE_RELAY` (its conference client) holds
   the link to the relay when it is set: a `relay:` block is then read and not joined, and
   `--relay` is ignored, with a note.

@@ -35,8 +35,10 @@
 // hidden it asks the relay for quiet (Ping.quiet_ms), its document keeps running when Chrome holds
 // its timers to one wake a minute (run here after 10 s hidden, not 5 min), and with its main
 // thread held for 13 s it neither closes its link nor dials again; shown, it ends its ask
-// (quiet_ms 0). That a relay honours the ask is state_transport_ws_test's (CI's arisrv is the
-// catalog's, which may not): this relay runs with --idle-timeout-s 60, so only the page is tested.
+// (quiet_ms 0). Hidden, it draws nothing (no WebGL draw or clear while its document ticks), and
+// shown, it draws again. That a relay honours the ask is state_transport_ws_test's (CI's arisrv is
+// the catalog's, which may not): this relay runs with --idle-timeout-s 60, so only the page is
+// tested.
 //
 // The browser gate (docs/roadmap/WASM_JSPI_EXCEPTIONS.md, JX4): with WebAssembly.Suspending deleted
 // before the page's own script runs, as in a browser without JSPI, each page must show the browsers
@@ -292,15 +294,22 @@ function relayProxy(r, req, socket, head, tap) {
   socket.on('close', end);
 }
 // /apps/hidden/ (--arisrv): a page whose tab goes to the background. Its document joins room ctest
-// through /apps/hidden-relay and counts its ticks. Its relay is an arisrv of its own that reaps
-// only after 60 s, so the page's link is what is tested.
+// through /apps/hidden-relay, counts its ticks and shows a floor. Its relay is an arisrv of its own
+// that reaps only after 60 s, so the page's link is what is tested.
 const HIDDEN_CONFIG = JSON.stringify({
   src: 'hidden.ari',
   flags: ['--relay', '{ws_origin}/apps/hidden-relay', '--relay-room', 'ctest'],
 });
 const HIDDEN_DOC = 'meta: { name: hidden }\nrelay:\n  subscribe: [hid]\n' +
                    'init: (state-set "ticks" "0")\n' +
-                   'on_tick: (state-set "ticks" (str (+ 1 (int (state-get "ticks")))))\n';
+                   'on_tick: (state-set "ticks" (str (+ 1 (int (state-get "ticks")))))\n' +
+                   'scene:\n  nodes:\n    - node: floor\n      source: { plane: { size: 10 } }\n';
+// The page's WebGL draws and clears, counted (window.__draws): a hidden page makes none.
+const DRAWS = 'window.__draws = 0; for (const C of [window.WebGLRenderingContext, ' +
+              'window.WebGL2RenderingContext]) if (C) for (const m of ["clear", "drawArrays", ' +
+              '"drawElements", "drawArraysInstanced", "drawElementsInstanced", ' +
+              '"drawRangeElements"]) { const f = C.prototype[m]; if (f) C.prototype[m] = ' +
+              'function() { ++window.__draws; return f.apply(this, arguments); }; }';
 // What the page sent its relay: each Ping's quiet_ms and when (ms since the epoch), and its close
 // frames; with the relay's sockets (upgrades, open).
 const hiddenRelay = {proc: null, ws: 0, lines: [], upgrades: 0, open: 0, pings: [], closes: 0};
@@ -1008,6 +1017,11 @@ async function driveHidden(page) {
             'the page joins room ctest'))
     return report();
   const shown = await state();
+  const draws = () => page.evaluate('window.__draws').then(Number);
+  const drawsShown = await draws();
+  await sleep(1000);
+  if (!step(await draws() > drawsShown, 'shown, it draws', 'no WebGL draw in 1 s'))
+    return report();
   const t = await chrome.browser.send(
       'Target.createTarget', {url: 'about:blank', browserContextId: page.browserContextId}, 10000);
   const hider = t && t.result && t.result.targetId;
@@ -1020,11 +1034,13 @@ async function driveHidden(page) {
   // Past the 10 s Chrome waits (here) before it holds a hidden page's chained timers to one wake a
   // minute: the page's frames then run on its relay's messages (its Pings, every 2 s).
   await sleep(Math.max(0, hiddenAt + 14000 - Date.now()));
-  const ticks0 = Number((await state()).ticks || 0);
+  const ticks0 = Number((await state()).ticks || 0), draws0 = await draws();
   await sleep(10000);
-  const ticks = Number((await state()).ticks || 0) - ticks0;
+  const ticks = Number((await state()).ticks || 0) - ticks0, drawn = (await draws()) - draws0;
   step(ticks >= 3, `hidden for 14 s, its document still runs: ${ticks} tick(s) in 10 s`,
        'needs 3');
+  step(drawn === 0, 'hidden, it draws nothing',
+       `${drawn} WebGL draw(s) and clear(s) in those 10 s`);
   // Its main thread held for 13 s (no timer, no message, no answer to a probe), as a browser holds
   // a hidden page's for seconds at a time, past the page's own 10 s for a silent link. (Not frozen
   // with Page.setWebLifecycleState: Chrome closes a frozen page's WebSockets.)
@@ -1044,6 +1060,9 @@ async function driveHidden(page) {
   if (!step(await until(async () => (await visibility()) === 'visible', 10000),
             'in front again, the page is shown'))
     return report();
+  const drawsBack = await draws();
+  step(await until(async () => (await draws()) > drawsBack, 10000), 'shown, it draws again',
+       'no WebGL draw in 10 s');
   const ended = await until(() => asked(shownAt, false), 10000);
   await sleep(3000);
   const first = r.pings.find(p => p.at >= shownAt && p.quiet === 0);
@@ -1060,6 +1079,7 @@ if (ARISRV && HAS_WS) {
       hiddenRelay.pings = [];
       hiddenRelay.upgrades = hiddenRelay.closes = 0;
     },
+    inject: DRAWS,
     check: v => v.state === 'running',
     drive: driveHidden,
   });

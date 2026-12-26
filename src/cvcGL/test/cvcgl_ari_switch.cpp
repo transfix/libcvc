@@ -21,6 +21,10 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <vtkCallbackCommand.h>
+#include <vtkCommand.h>
+#include <vtkNew.h>
+#include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
 
 using cvc::gl::SceneGraph;
@@ -173,6 +177,44 @@ scene:
   slow_frames(2.6);
   chk(q("quality.tier").value<double>() == 0.0,
       "quality.adaptive 0 holds the tier where it is set, however slow the frames");
+
+  // Out of sight (set_seen(false): a browser page in a background tab), a step runs the frame --
+  // the document ticks -- and draws nothing, and the quality loop sits out its frames however slow.
+  std::printf("== out of sight: the document runs, nothing is drawn, the tier holds ==\n");
+  rt.load(write_doc("cvcgl_ari_switch_d.ari", "meta: {min_libcvc: 3.4.0}\n"
+                                              "init: (state-set \"ticks\" \"0\")\n"
+                                              "on_tick: (state-set \"ticks\" (str (+ 1 (int "
+                                              "(state-get \"ticks\")))))\n"
+                                              "scene:\n"
+                                              "  nodes:\n"
+                                              "    - node: floor\n"
+                                              "      source: { plane: { size: 10 } }\n"));
+  int draws = 0;
+  vtkNew<vtkCallbackCommand> counter;
+  counter->SetClientData(&draws);
+  counter->SetCallback(
+      [](vtkObject *, unsigned long, void *n, void *) { ++*static_cast<int *>(n); });
+  view.renderWindow()->AddObserver(vtkCommand::EndEvent, counter);
+  q("quality.adaptive").value(1.0);
+  q("quality.tier").value(0.0);
+  rt.step(1.0 / 30.0);
+  chk(draws > 0, "in sight, a step draws");
+  rt.set_seen(false);
+  chk(!rt.seen(), "set_seen(false): out of sight");
+  const int drawn = draws;
+  const int ticks0 = std::stoi(q("ticks").value<std::string>());
+  const std::string window1 = q("quality.frame_ms").value<std::string>();
+  slow_frames(3.2); // as above, where these frames dropped tiers
+  chk(draws == drawn, "out of sight, steps draw nothing");
+  chk(std::stoi(q("ticks").value<std::string>()) >= ticks0 + 10,
+      "out of sight, the document's on_tick runs each step");
+  chk(q("quality.tier").value<double>() == 0.0 &&
+          q("quality.frame_ms").value<std::string>() == window1,
+      "out of sight, slow frames close no quality window and drop no tier");
+  rt.set_seen(true);
+  rt.step(1.0 / 30.0);
+  chk(draws > drawn, "in sight again, a step draws");
+  view.renderWindow()->RemoveObserver(counter);
 
   view.close();
   std::printf("cvcgl_ari_switch: %s\n", fails ? "FAILED" : "PASSED");
