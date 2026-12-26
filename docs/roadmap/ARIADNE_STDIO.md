@@ -1020,7 +1020,8 @@ ship before channels gain ends and back-pressure (IO-P1: "Run to completion firs
     - WASM guests. A guest's activation runs in a process of its own, marked so that it has no
       `proc-*` verb and `has?` says false for them, and every child it spawns gets the mark. An
       exported call runs the guest's calls in the calling program's own process instead, so
-      there `spawn` and `spawn-isolated` are refused by name, as the `proc-*` verbs are. A
+      there `spawn`, `spawn-isolated` and `fork` are refused by name, as the `proc-*` verbs are
+      (a fork child would be a copy of that process, going on with the program's code). A
       function of the document's that runs a program, which the guest may call (its
       `imports:`), still runs it there. So does a document's Python console (`console: true`),
       which is such a function.
