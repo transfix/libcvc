@@ -84,6 +84,7 @@
 #include <cvc/state/state_device_key.h> // device-key pins (trust on first use)
 #include <cvc/state/state_identity.h>   // valid_room_token
 #include <cvc/state/state_stream_transport_grpc.h>
+#include <cvc/state/state_tls_identity.h> // --tls-cert/--tls-key, reloaded while the planes serve
 #include <cvc/state/state_transport_grpc.h>
 #if CVC_ENABLE_WS
 #include <cvc/state/state_transport_ws.h> // browser (wasm) clients join over WebSocket, bridged to gRPC
@@ -102,7 +103,7 @@
 #include <cvc/state/state_exec/exceptions.h> // set_field: a call's principal
 #include <cvc/state/state_exec/types.h>
 #include <cvc/world/generated_world.h> // server.regenerate's params
-#include <filesystem>                  // --call-keys: the file's time, for a reload
+#include <filesystem>                  // --call-keys, --tls-cert: the files' times, for a reload
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
@@ -122,7 +123,7 @@
 #include <unistd.h>   // write, STDERR_FILENO
 #endif
 #ifndef _WIN32
-#include <pthread.h> // --call-keys: SIGHUP reloads them, taken by a sigwait thread
+#include <pthread.h> // SIGHUP reloads --call-keys and --tls-cert, taken by a sigwait thread
 #endif
 
 namespace {
@@ -323,7 +324,13 @@ int main(int argc, char **argv) {
   //   --tls-cert PATH            serve the gRPC planes (state and media) over TLS, with the
   //   --tls-key PATH             certificate chain and private key in these PEM files (both or
   //                              neither): native clients dial grpcs://host:port. The WebSocket
-  //                              listener stays plain: a reverse proxy terminates TLS for browsers
+  //                              listener stays plain: a reverse proxy terminates TLS for browsers.
+  //                              Both are read again on SIGHUP and when either file changes
+  //                              (checked each 10 s), so a renewed certificate needs no restart:
+  //                              new handshakes take the new pair, and open connections keep
+  //                              theirs. A pair that does not load (a file that cannot be read or
+  //                              does not parse, or a key that is not the certificate's) keeps the
+  //                              pair in use, with a line saying why
   // Call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1; not an S7 switch). TX.WTF signs a call
   // token for each member of a call (an EdDSA JWT, cvc/net/call_token.h); a connection presenting
   // one (gRPC: authorization: Bearer cvc-call.<jwt>; WebSocket: the cvc-call.<jwt> subprotocol) is
@@ -743,8 +750,7 @@ int main(int argc, char **argv) {
     }
   }
   // Call rooms (ARIADNE_CALLS.md §2.2): the keys' file must be one arisrv can read and parse, with
-  // the issuer and audience the tokens must name. Read again on SIGHUP, which a relay with call
-  // rooms blocks now, before any thread starts, so only its sigwait thread (below) takes it.
+  // the issuer and audience the tokens must name. Read again on SIGHUP (below).
   long callMaxMembers = 8, callRoomsMax = 64, callGraceS = 30, callKbps = 1500;
   if (!check_count("--call-max-members", callMaxMembersArg, callMaxMembers) ||
       !check_count("--call-rooms-max", callRoomsMaxArg, callRoomsMax) ||
@@ -787,12 +793,6 @@ int main(int argc, char **argv) {
       return 2;
     }
     callKeys = std::move(*keys);
-#ifndef _WIN32
-    sigset_t hup;
-    sigemptyset(&hup);
-    sigaddset(&hup, SIGHUP);
-    pthread_sigmask(SIG_BLOCK, &hup, nullptr);
-#endif
   } else if (!callIssuer.empty() || !callAudience.empty()) {
     std::fprintf(stderr, "arisrv: --call-issuer and --call-audience go with --call-keys\n");
     return 2;
@@ -802,6 +802,16 @@ int main(int argc, char **argv) {
                  room.c_str());
     return 2;
   }
+#ifndef _WIN32
+  // SIGHUP reads --call-keys and --tls-cert/--tls-key again. A relay with either blocks it now,
+  // before any thread starts, so only its sigwait thread (below) takes it.
+  if (callKeysFlag || tlsCertFlag || tlsKeyFlag) {
+    sigset_t hup;
+    sigemptyset(&hup);
+    sigaddset(&hup, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &hup, nullptr);
+  }
+#endif
   long streamMax = 0, streamWindowMax = 0, streamQueueMax = 0, streamOpens = 0, streamChunkMax = 0;
   if (!check_count("--stream-max", streamMaxArg, streamMax) ||
       !check_count("--stream-window-max", streamWindowMaxArg, streamWindowMax) ||
@@ -1031,27 +1041,36 @@ int main(int argc, char **argv) {
   }
   if (guestAsked)
     roomToken = cvc::guest_password_bearer(guestPassword);
-  // The gRPC planes' certificate chain and key (--tls-cert, --tls-key): both, readable, or arisrv
-  // stops here rather than serve in the clear.
-  std::string tlsCertPem, tlsKeyPem;
+  // The gRPC planes' certificate chain and key (--tls-cert, --tls-key): both, readable, a pair
+  // that loads, or arisrv stops here rather than serve in the clear. The planes serve the pair
+  // tlsIdentity holds, which SIGHUP and a change to either file replace (below).
+  const auto slurp = [](const std::string &path, std::string &out) {
+    std::ifstream in(path, std::ios::binary);
+    if (path.empty() || !in)
+      return false;
+    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+  };
+  std::shared_ptr<cvc::state_tls_identity> tlsIdentity;
   if (tlsCertFlag || tlsKeyFlag) {
     if (!tlsCertFlag || !tlsKeyFlag) {
       std::fprintf(stderr, "arisrv: --tls-cert and --tls-key go together\n");
       return 2;
     }
-    const auto slurp = [](const std::string &path, std::string &out) {
-      std::ifstream in(path, std::ios::binary);
-      if (path.empty() || !in)
-        return false;
-      out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-      return !out.empty();
-    };
-    if (!slurp(tlsCert, tlsCertPem)) {
+    std::string certPem, keyPem;
+    if (!slurp(tlsCert, certPem) || certPem.empty()) {
       std::fprintf(stderr, "arisrv: --tls-cert: cannot read '%s'\n", tlsCert.c_str());
       return 2;
     }
-    if (!slurp(tlsKey, tlsKeyPem)) {
+    if (!slurp(tlsKey, keyPem) || keyPem.empty()) {
       std::fprintf(stderr, "arisrv: --tls-key: cannot read '%s'\n", tlsKey.c_str());
+      return 2;
+    }
+    tlsIdentity = std::make_shared<cvc::state_tls_identity>();
+    std::string why;
+    if (tlsIdentity->update(certPem, keyPem, &why) == cvc::state_tls_identity::outcome::refused) {
+      std::fprintf(stderr, "arisrv: --tls-cert '%s' and --tls-key '%s' do not load: %s\n",
+                   tlsCert.c_str(), tlsKey.c_str(), why.c_str());
       return 2;
     }
   }
@@ -1701,8 +1720,9 @@ int main(int argc, char **argv) {
   state_tp.set_call_gate(callRooms);
   state_tp.set_media_shaper(shape);
   state_tp.set_stream_relay(streams);
-  if (!tlsCertPem.empty())
-    state_tp.set_tls_config({tlsCertPem, tlsKeyPem, std::string(), false, false});
+  if (tlsIdentity)
+    state_tp.set_tls_config(
+        {std::string(), std::string(), std::string(), false, false, tlsIdentity});
   state_tp.start(stateListen, nodeId, "conf");
   state_tp.set_relay(true);
   cvc::state_cluster_shard shard(app, "conf", nodeId);
@@ -1758,8 +1778,8 @@ int main(int argc, char **argv) {
   // router).
   cvc::stream_transport_grpc media_tp;
   cvc::ariadne::stream::stream_relay relay(app, media_tp);
-  if (!tlsCertPem.empty())
-    media_tp.set_tls_config({tlsCertPem, tlsKeyPem, std::string(), false});
+  if (tlsIdentity)
+    media_tp.set_tls_config({std::string(), std::string(), std::string(), false, tlsIdentity});
   media_tp.start(mediaListen);
 
   // Media hub: a protocol-agnostic router fans each received media_frame between every transport
@@ -1879,9 +1899,14 @@ int main(int argc, char **argv) {
   calls->add_transport(&ws_tp);
 #endif
   calls->set_result_max(static_cast<std::size_t>(callResultMax));
-  if (!tlsCertPem.empty())
-    std::printf("[arisrv] gRPC planes over TLS (--tls-cert %s): native clients dial grpcs://\n",
-                tlsCert.c_str());
+  // A pair's expiry, for the log ("unknown" in a build that does not check a pair).
+  const auto not_after = [](const std::shared_ptr<const cvc::state_tls_identity::pair> &p) {
+    return p && !p->not_after.empty() ? p->not_after : std::string("unknown");
+  };
+  if (tlsIdentity)
+    std::printf("[arisrv] gRPC planes over TLS (--tls-cert %s, notAfter %s): native clients dial "
+                "grpcs://\n",
+                tlsCert.c_str(), not_after(tlsIdentity->current()).c_str());
 
   install_crash_trace();
   route_signals();
@@ -3243,32 +3268,37 @@ int main(int argc, char **argv) {
     std::printf("[arisrv] serving room '%s': it steps from now\n", room.c_str());
     std::fflush(stdout);
   }
-  // --call-keys again on SIGHUP, which a thread waits for (it was blocked before any thread
-  // started), and when the file changes, checked each 10 s. A file that does not parse keeps the
-  // keys there were.
-  std::atomic<bool> callKeysAsked{false}, callKeysStop{false};
-  std::thread callKeysHup;
+  // --call-keys and --tls-cert/--tls-key again on SIGHUP, which a thread waits for (it was blocked
+  // before any thread started), and when a file changes, checked each 10 s. One SIGHUP reads them
+  // all. A file that does not parse keeps the keys there were, and a pair that does not load the
+  // pair in use.
+  std::atomic<bool> hupAsked{false}, hupStop{false};
+  std::thread hupThread;
 #ifndef _WIN32
-  if (callRooms)
-    callKeysHup = std::thread([&callKeysAsked, &callKeysStop] {
+  if (callRooms || tlsIdentity)
+    hupThread = std::thread([&hupAsked, &hupStop] {
       sigset_t hup;
       sigemptyset(&hup);
       sigaddset(&hup, SIGHUP);
-      while (!callKeysStop.load()) {
+      while (!hupStop.load()) {
         int sig = 0;
-        if (sigwait(&hup, &sig) == 0 && !callKeysStop.load())
-          callKeysAsked.store(true);
+        if (sigwait(&hup, &sig) == 0 && !hupStop.load())
+          hupAsked.store(true);
       }
     });
 #endif
-  const auto call_keys_stamp = [&callKeysFile] {
+  // A file's time and size, which a change moves on (a file that cannot be read: none).
+  const auto file_stamp = [](const std::string &path) {
     std::error_code ec;
-    const auto t = std::filesystem::last_write_time(callKeysFile, ec);
-    const std::uintmax_t n = ec ? 0 : std::filesystem::file_size(callKeysFile, ec);
+    const auto t = std::filesystem::last_write_time(path, ec);
+    const std::uintmax_t n = ec ? 0 : std::filesystem::file_size(path, ec);
     return std::make_pair(ec ? std::filesystem::file_time_type{} : t, n);
   };
+  const auto call_keys_stamp = [&] { return file_stamp(callKeysFile); };
+  const auto tls_stamp = [&] { return std::make_pair(file_stamp(tlsCert), file_stamp(tlsKey)); };
   auto callKeysSeen = callRooms ? call_keys_stamp() : decltype(call_keys_stamp()){};
-  auto callKeysCheck = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  auto tlsSeen = tlsIdentity ? tls_stamp() : decltype(tls_stamp()){};
+  auto reloadCheck = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   const auto reload_call_keys = [&](const char *why) {
     std::ifstream in(callKeysFile, std::ios::binary);
     std::string error = "cannot read it";
@@ -3285,17 +3315,53 @@ int main(int argc, char **argv) {
     }
     std::fflush(stdout);
   };
+  // The planes' next handshakes take the new pair; their open connections keep theirs.
+  const auto reload_tls = [&](const char *why) {
+    std::string certPem, keyPem, error;
+    cvc::state_tls_identity::outcome o = cvc::state_tls_identity::outcome::refused;
+    if (!slurp(tlsCert, certPem))
+      error = "cannot read '" + tlsCert + "'";
+    else if (!slurp(tlsKey, keyPem))
+      error = "cannot read '" + tlsKey + "'";
+    else
+      o = tlsIdentity->update(certPem, keyPem, &error);
+    const std::string day = not_after(tlsIdentity->current());
+    if (o == cvc::state_tls_identity::outcome::taken)
+      std::printf("[arisrv] tls: %s: --tls-cert reloaded (notAfter %s)\n", why, day.c_str());
+    else if (o == cvc::state_tls_identity::outcome::unchanged)
+      std::printf("[arisrv] tls: %s: --tls-cert unchanged (notAfter %s)\n", why, day.c_str());
+    else
+      std::printf("[arisrv] tls: %s: --tls-cert and --tls-key not taken (%s); the pair in use "
+                  "stays (notAfter %s)\n",
+                  why, error.c_str(), day.c_str());
+    std::fflush(stdout);
+  };
   while (relay_running()) {
+    const bool hup = hupAsked.exchange(false);
+    bool check = false;
+    if (const auto t = std::chrono::steady_clock::now(); !hup && t >= reloadCheck) {
+      reloadCheck = t + std::chrono::seconds(10);
+      check = true;
+    }
     if (callRooms) {
-      if (callKeysAsked.exchange(false)) {
+      if (hup) {
         callKeysSeen = call_keys_stamp();
         reload_call_keys("SIGHUP");
-      } else if (const auto t = std::chrono::steady_clock::now(); t >= callKeysCheck) {
-        callKeysCheck = t + std::chrono::seconds(10);
-        if (const auto stamp = call_keys_stamp(); stamp != callKeysSeen) {
-          callKeysSeen = stamp;
-          reload_call_keys("the file changed");
-        }
+      } else if (const auto stamp = check ? call_keys_stamp() : callKeysSeen;
+                 stamp != callKeysSeen) {
+        callKeysSeen = stamp;
+        reload_call_keys("the file changed");
+      }
+    }
+    // The files' times are read before the files, so a write that ends after the read moves them
+    // on again and is read at the next check.
+    if (tlsIdentity) {
+      if (hup) {
+        tlsSeen = tls_stamp();
+        reload_tls("SIGHUP");
+      } else if (const auto stamp = check ? tls_stamp() : tlsSeen; stamp != tlsSeen) {
+        tlsSeen = stamp;
+        reload_tls("the file changed");
       }
     }
     // Reap ghosts (~every second): a peer gone without closing its connection (a tab that
@@ -3699,10 +3765,10 @@ int main(int argc, char **argv) {
     wait_room_step();
   }
 #ifndef _WIN32
-  if (callKeysHup.joinable()) {
-    callKeysStop.store(true);
-    pthread_kill(callKeysHup.native_handle(), SIGHUP); // its sigwait takes it, and it ends
-    callKeysHup.join();
+  if (hupThread.joinable()) {
+    hupStop.store(true);
+    pthread_kill(hupThread.native_handle(), SIGHUP); // its sigwait takes it, and it ends
+    hupThread.join();
   }
 #endif
 #ifdef CVC_ARIADNE_PYTHON

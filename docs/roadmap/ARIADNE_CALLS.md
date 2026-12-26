@@ -246,9 +246,10 @@ section left open, as CR1 settled it:
   bytes are the call's. A program's say on a call would be a later `@host.call_admit`.
 - **The room's name** `call-<call>` is not a C identifier. The tree takes it; a document reads it by
   a string path. With `--call-keys`, `--room` may not be a `call-*` name.
-- **SIGHUP** is blocked, and taken by a thread that reloads the keys, only with `--call-keys`;
-  without it SIGHUP ends arisrv as before. The file is also checked for a change each 10 s; on
-  Windows that is the only reload.
+- **SIGHUP** is blocked, and taken by a thread that reloads the keys, only with `--call-keys`
+  (or `--tls-cert`, whose pair one SIGHUP reloads too: transfix/libcvc#1656); without either,
+  SIGHUP ends arisrv as before. The file is also checked for a change each 10 s; on Windows that
+  is the only reload.
 
 ## 3. CR2: media on any relay link
 

@@ -3401,6 +3401,25 @@ if(TARGET state_transport_grpc_test)
   list(APPEND TEST_TARGETS state_transport_grpc_test)
 endif()
 
+# arisrv's --tls-cert reload (state_tls_identity.h): which pairs the identity takes, and both gRPC
+# planes serving a replaced pair to new handshakes while open connections keep theirs. Its
+# certificates are OpenSSL's, made as it runs.
+if(CVC_ENABLE_GRPC)
+  find_package(OpenSSL QUIET COMPONENTS Crypto)
+  if(TARGET OpenSSL::Crypto)
+    add_executable(state_tls_identity_test state_tls_identity_test.cpp)
+    target_link_libraries(state_tls_identity_test
+      PRIVATE
+        cvc
+        OpenSSL::Crypto
+        GTest::gtest
+        GTest::gtest_main
+    )
+    target_compile_features(state_tls_identity_test PRIVATE cxx_std_17)
+    list(APPEND TEST_TARGETS state_tls_identity_test)
+  endif()
+endif()
+
 if(TARGET state_transport_ws_test)
   target_link_libraries(state_transport_ws_test
     PRIVATE
@@ -4476,6 +4495,9 @@ if(NOT WIN32)
 endif()
 if(TARGET state_transport_grpc_test)
   cvc_discover_tests(state_transport_grpc_test)
+endif()
+if(TARGET state_tls_identity_test)
+  cvc_discover_tests(state_tls_identity_test)
 endif()
 if(TARGET state_transport_ws_test)
   cvc_discover_tests(state_transport_ws_test)

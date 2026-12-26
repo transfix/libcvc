@@ -71,6 +71,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/relay_streams.h
   ../../inc/cvc/state/state_identity.h
   ../../inc/cvc/state/state_device_key.h
+  ../../inc/cvc/state/state_tls_identity.h
   ../../inc/cvc/state/state_distributed_metrics.h
   ../../inc/cvc/state/state_delegation_manager.h
   ../../inc/cvc/state/state_distributed_admin.h
@@ -587,6 +588,7 @@ set(SOURCE_FILES
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
+  state/state_tls_identity.cpp
   state/state_distributed_metrics.cpp
   state/state_delegation_manager.cpp
   state/state_distributed_admin.cpp
@@ -1892,6 +1894,7 @@ if(_cvc_frame_messages)
     list(APPEND SOURCE_FILES
       state/state_transport_grpc.cpp
       state/state_stream_transport_grpc.cpp
+      state/grpc_server_tls.cpp
       ariadne/stream/stream_bridge.cpp
       ariadne/stream/stream_relay.cpp
       ariadne/conference/room_media_intrinsics.cpp

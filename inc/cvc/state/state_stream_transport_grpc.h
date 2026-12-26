@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cvc/core/namespace.h>
+#include <cvc/state/state_tls_identity.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -115,11 +116,14 @@ public:
   // require_client_auth=true makes the server require a client certificate that
   // chains to root_ca_pem (mutual TLS). A client (open_channel) uses TLS when
   // root_ca_pem is set. Set before start(); the server captures it there.
+  // An identity that holds a pair is served in place of server_cert_pem/
+  // server_key_pem, each new handshake taking the pair it holds then.
   struct tls_config {
     std::string server_cert_pem;
     std::string server_key_pem;
     std::string root_ca_pem;
     bool require_client_auth = false;
+    std::shared_ptr<state_tls_identity> identity;
   };
   void set_tls_config(tls_config cfg);
 

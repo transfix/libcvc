@@ -11019,6 +11019,15 @@ relay:
 - **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
   TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
   TLS for browsers, and the native client has no `wss://` yet.
+  - **A renewed certificate needs no restart.** The pair is read again on SIGHUP and when either
+    file changes (checked each 10 s; on Windows that is the only reload), so a renewal's hook sends
+    the relay SIGHUP (`kill -HUP PID`, or `systemctl kill --signal=HUP UNIT` where the relay is the
+    unit's only process) instead of restarting it. New handshakes get the new pair, and connections
+    already open keep theirs, so no one is dropped. The relay names the new certificate's expiry:
+    `[arisrv] tls: SIGHUP: --tls-cert reloaded (notAfter 2027-02-27)`. A pair that does not load (a
+    file that cannot be read or does not parse, or a key that is not the certificate's) keeps the
+    pair in use, and the line says why. A change caught half written is refused this way and taken
+    at the next check. One SIGHUP reloads `--call-keys` too.
 - **Listen addresses and IPv6.** `--state-listen`, `--media-listen`, `--ws-listen` and
   `--lane-listen` take `ADDR:PORT`, an IPv6 address in brackets. The defaults (`0.0.0.0:7700`
   to `0.0.0.0:7703`) are IPv4 only. `[::]:PORT` is IPv4 and IPv6 on that port: gRPC and the
