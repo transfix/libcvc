@@ -149,10 +149,15 @@ void register_segmentation_intrinsics(se::environment_ptr env, se::intrinsics_co
 
 void install_segmentation_intrinsics(cvc::app &app) {
   cvc::app *const a = &app;
+  // host_only, as audited (STATE_EXEC_THREADED.md 4.9's provider table), for skeleton.compute's
+  // reasons (skeleton_intrinsics.cpp): the job forms schedule their sliced task on group 0's
+  // scheduler from the calling step, and -start writes its node keys through raw walks.
   ariadne::register_action_intrinsics(
-      app, "cvc.segment", [a](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+      app, "cvc.segment",
+      [a](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
         register_segmentation_intrinsics(std::move(env), ictx, *a);
-      });
+      },
+      se::provider_affinity::host_only);
 }
 
 } // namespace cvc
