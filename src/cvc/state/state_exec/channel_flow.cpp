@@ -100,6 +100,13 @@ value_t channel_closed_error(const char *verb, const channel_end &end) {
                                   {{"code", value_t(end.code)}, {"reason", value_t(reason)}}));
 }
 
+value_t stdio_refused_error(const char *verb, const std::string &key) {
+  const char *which = std::string_view(verb) == "eprint" ? "stderr" : "stdout";
+  return exception_from(
+      dsl_error("RuntimeError", std::string(verb) + ": its " + which + " ('" + key +
+                                    "') is full and refuses more (full: refuse)"));
+}
+
 namespace detail {
 
 namespace {

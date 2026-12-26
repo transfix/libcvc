@@ -2034,15 +2034,19 @@ bool async_scheduler::release_channel(const std::string &key) {
   if (!remote_waiters_.empty())
     if (const auto r = remote_waiters_.find(key); r != remote_waiters_.end() && !r->second.empty())
       return false; // one in another group waits on it
+  bool paced = false;
   if (!channels_.empty())
     if (detail::channel_table::entry *e = channels_.find(key)) {
       prune_senders(*e, key);
       if (!e->senders.empty())
         return false;
+      paced = !e->pacing.empty();
       channels_.erase(key);
     }
   if (pending_messages_.erase(key) > 0 && routing_on())
     pending_changed_.note(key, 0); // for the next publish (MS-11)
+  if (paced)
+    admit_all_tees(); // IO-1b: a released copy paces no more
   return true;
 }
 
@@ -2053,7 +2057,8 @@ int async_scheduler::deliver_past_capacity(const std::string &key, const value_t
   const detail::channel_table::entry *e = channels_.empty() ? nullptr : channels_.find(key);
   if (!e || !e->policy || e->closed)
     return deliver_home(key, msg, false, /*tee=*/true);
-  return deliver_home(key, msg, /*uncapped=*/true, /*tee=*/false); // queued whatever the room (IO-Q3 (a))
+  // Queued whatever the room (IO-Q3 (a)), and copied as what it took (IO-1b).
+  return deliver_home(key, msg, /*uncapped=*/true, /*tee=*/true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2176,8 +2181,8 @@ bool async_scheduler::admit_head(const std::string &key) {
     if (next.admit)
       next.admit(next.msg, next.reply);
     deliver_home(key, next.msg, /*uncapped=*/true, /*tee=*/true);
-    if (p)
-      wake_with(*p, next.reply);
+    if (p) // a symbol reply (print's, IO-2) gives nil
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
     return true;
   }
   // A `drop` or `refuse` primary that filled while its sender waited for a copy's room (a host's
@@ -2188,11 +2193,17 @@ bool async_scheduler::admit_head(const std::string &key) {
       next.admit(next.msg, next.reply);
     ++e->dropped;
     ingress_counts_.pending_dropped.fetch_add(1, std::memory_order_relaxed);
-    if (p)
-      wake_with(*p, next.reply);
+    if (p) // a print's line dropped by a full `drop` stdout gives nil, as one made now would
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
   } else {
     ++e->refused;
-    if (p)
+    if (const auto *verb = p ? std::get_if<symbol>(&next.reply.v) : nullptr) {
+      // IO-2: a print refused by a full `refuse` stdout raises, as one made now would.
+      p->recv_path.reset();
+      p->recv_deadline.reset();
+      raise_at_park(p->state, stdio_refused_error(verb->name.c_str(), key));
+      procs_.set_status(*p, process_status::ready);
+    } else if (p)
       wake_with(*p, make_dict({{"status", value_t(std::string("error"))},
                                {"path", field(next.reply, "path") ? *field(next.reply, "path")
                                                                   : value_t(std::string())},

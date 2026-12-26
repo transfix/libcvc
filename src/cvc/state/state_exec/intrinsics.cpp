@@ -2196,10 +2196,9 @@ value_t send_on_bound(intrinsics_context *ctx, call_args args, const std::string
     park_pid = ctx->sched->current_pid();
     if (park_pid < 0 || !can_await(args.context()))
       throw dsl_error("RuntimeError",
-                      "msg-send: '" + path +
-                          "' is full and waits for room (full: wait), and a send here can't "
-                          "wait (in a generator's body, a native function's call, or a lane "
-                          "that never parks)");
+                      "msg-send: " + why_send_waits(*ctx->sched, key, path, payload.size()) +
+                          ", and a send here can't wait (in a generator's body, a native "
+                          "function's call, or a lane that never parks)");
   }
   count_message(ctx, payload.size());
   value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
@@ -2244,8 +2243,7 @@ void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b
     throw dsl_exception(channel_closed_error(verb, end ? *end : channel_end{"done", {}}));
   }
   if (gate == send_gate::full)
-    throw dsl_error("RuntimeError", std::string(verb) + ": its " + to_string(which) + " ('" + key +
-                                        "') is full and refuses more (full: refuse)");
+    throw dsl_exception(stdio_refused_error(verb, key));
   value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                 {"path", value_t(key)},
                                 {"content_type", value_t(std::string("text/plain"))},

@@ -118,6 +118,11 @@ struct channel_end {
 /// fields `code` and `reason`, the shape room-stream's raise has.
 value_t channel_closed_error(const char *verb, const channel_end &end);
 
+/// What a print (or eprint) raises when its stdout (stderr), `key`, is full and refuses more
+/// (IO-2): at the call, or once parked behind a tee copy's room (IO-1b) if the key filled
+/// meanwhile.
+value_t stdio_refused_error(const char *verb, const std::string &key);
+
 /// What a program's send on a key comes to (scheduler_base::check_send).
 enum class send_gate : std::uint8_t {
   open,   ///< send it as today (a receiver waits, it fits, or `drop`: the delivery counts it)

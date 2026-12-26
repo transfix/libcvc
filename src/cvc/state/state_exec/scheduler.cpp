@@ -1728,14 +1728,18 @@ std::size_t scheduler::release_channels(const std::string &prefix) {
 bool scheduler::release_channel(const std::string &key) {
   if (procs_.receivers_on(key) > 0 || procs_.receivers_on(detail::send_wait_key(key)) > 0)
     return false; // a process waits on it, to receive or to send
+  bool paced = false;
   if (!channels_.empty())
     if (detail::channel_table::entry *e = channels_.find(key)) {
       prune_senders(*e, key);
       if (!e->senders.empty())
         return false;
+      paced = !e->pacing.empty();
       channels_.erase(key);
     }
   pending_messages_.erase(key);
+  if (paced)
+    admit_all_tees(); // IO-1b: a released copy paces no more
   return true;
 }
 
@@ -1750,6 +1754,8 @@ int scheduler::deliver_past_capacity(const std::string &key, const value_t &msg)
   pending_messages_[key].push(msg);
   flow->bytes += bytes;
   ++flow->sent;
+  if (!flow->policy->copies.empty())
+    tee_out(*flow->policy, msg); // IO-1b: what it took, copied
   return 0;
 }
 
@@ -1849,19 +1855,25 @@ bool scheduler::admit_head(const std::string &key) {
     if (next.admit) // its state-bus send, now that it is admitted
       next.admit(next.msg, next.reply);
     deliver_local(key, next.msg, /*tee=*/true);
-    if (p)
-      wake_with(*p, next.reply);
+    if (p) // a symbol reply (print's, IO-2) gives nil
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
     return true;
   }
   if (e->policy->full == channel_full::drop) {
     if (next.admit)
       next.admit(next.msg, next.reply);
     ++e->dropped;
-    if (p)
-      wake_with(*p, next.reply);
+    if (p) // a print's line dropped by a full `drop` stdout gives nil, as one made now would
+      wake_with(*p, std::holds_alternative<symbol>(next.reply.v) ? value_t() : next.reply);
   } else {
     ++e->refused;
-    if (p)
+    if (const auto *verb = p ? std::get_if<symbol>(&next.reply.v) : nullptr) {
+      // IO-2: a print refused by a full `refuse` stdout raises, as one made now would.
+      p->recv_path.reset();
+      p->recv_deadline.reset();
+      raise_at_park(p->state, stdio_refused_error(verb->name.c_str(), key));
+      procs_.set_status(*p, process_status::ready);
+    } else if (p)
       wake_with(*p, make_dict({{"status", value_t(std::string("error"))},
                                {"path", field(next.reply, "path") ? *field(next.reply, "path")
                                                                   : value_t(std::string())},
