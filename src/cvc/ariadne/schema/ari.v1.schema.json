@@ -1761,11 +1761,11 @@
     },
     "contributes": {
       "type": "object",
-      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): its settings pages. menus: and context_menus: are not built yet (SH9).",
+      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): settings: its settings pages (extend.settings, SH18); menus: items by the title of the menu they join, or a lower-case key by its id (extend.menubar), and context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items: (SH9). Alone, the document adds them to its own menus and app_settings:.",
       "properties": {
         "settings": {"type": "array", "items": {"$ref": "#/$defs/settings_page"}},
-        "menus": {},
-        "context_menus": {}
+        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
+        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}}
       },
       "patternProperties": {"^x-": true},
       "additionalProperties": false
@@ -3115,17 +3115,6 @@
           "additionalProperties": false
         }
       ]
-    },
-    "contributes": {
-      "type": "object",
-      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7): menus: items by the title of the menu they join (extend.menubar), context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items:. Alone, the document adds them to its own menus. settings: is SH18's.",
-      "properties": {
-        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
-        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
-        "settings": {"type": "array", "items": {"type": "object"}}
-      },
-      "patternProperties": {"^x-": true},
-      "additionalProperties": false
     },
     "shares": {
       "type": "object",
