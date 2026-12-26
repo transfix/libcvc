@@ -9,6 +9,8 @@
 #include "pycvc_value.h" // the shared value_t <-> Python conversion
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno> // EAGAIN, for a raw stream that would block
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -27,6 +29,7 @@
 #include <cvc/state/state_exec/lock_manager.h> // the app's lock manager (Exec::lock_query)
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h> // kPumpedElsewhereError
+#include <cvc/state/state_exec/stdio_pump.h> // Exec.run's stdin, stdout and stderr (IO-2c)
 #include <cvc/state/state_exec/stdlib.h>    // the Exec's random_stream
 #include <cvc/state/state_exec/types.h>
 #include <deque>
@@ -144,6 +147,358 @@ python_exception take_py_exception(const std::string &what) {
   return python_exception(what + ": " + msg, type_name, std::move(held));
 }
 
+// IO-2c (docs/roadmap/ARIADNE_STDIO.md 5.2, 5.4, IO-Q10): Exec.run's stdin, stdout and stderr. A
+// run binds its programs to three keys of its own (a closed stdin stays closed, IO-1), and a pump
+// on run()'s thread, the GIL held, feeds stdin from the caller's source as the programs read it
+// and writes what they print to the caller's streams: between slices, and before each registered
+// function's call (call_python), so a program's print and the function's own print keep their
+// order. The keys are released when run() returns.
+struct run_stdio {
+  run_stdio(scheduler_base &sched, stdio_pump::keys_t keys)
+      : sched(sched), pump(sched, std::move(keys)) {}
+  ~run_stdio() { Py_XDECREF(in_iter); } // the GIL is held: run() returns to Python
+
+  scheduler_base &sched;
+  stdio_pump pump;
+  PyObject *in = nullptr;  // run()'s caller holds the three for the call; None is null here
+  PyObject *out = nullptr; // null: sys.stdout at each write
+  PyObject *err = nullptr; // null: sys.stderr at each write
+  PyObject *in_iter = nullptr;
+  int pid = -1;             // the run's program: once it has ended, stdin is asked no more
+  std::deque<value_t> held; // read from `in`, not yet fed
+  bool in_read = false;     // `in` has nothing more
+  bool in_closed = false;
+  bool writing = false;       // a stream's write is running (it may call back into Python)
+  std::exception_ptr failure; // a stream or `in` raised: run() kills its program and raises it
+};
+
+// An Exec's run() whose output a function it registered writes out first (call_python), so a
+// program's print and the function's own keep their order. The Exec holds it, and so does each
+// function its register_fn makes. Not a thread_local: no process-wide state
+// (tools/singleton_scan). Only the run's thread writes the run's output: a function called on
+// another thread (a child in another group) finds `thread` isn't its own and never reads `now`,
+// which only the run's thread touches.
+struct run_output {
+  run_stdio *now = nullptr;              // the run's, while it runs
+  std::atomic<std::thread::id> thread{}; // the run's thread, while it runs
+  run_stdio *mine() const { return thread.load() == std::this_thread::get_id() ? now : nullptr; }
+};
+
+bool payload_is_bytes(const value_t &msg) {
+  if (std::holds_alternative<bytes_value>(msg.v))
+    return true;
+  if (const auto *d = std::get_if<dict_ptr>(&msg.v); d && *d)
+    for (const auto &[k, v] : **d)
+      if (k == "payload")
+        return std::holds_alternative<bytes_value>(v.v);
+  return false;
+}
+
+// Text from a program as Python text: UTF-8, with any byte that isn't as a lone surrogate
+// (surrogateescape), so it encodes back to the same bytes.
+PyObject *py_text(const std::string &s) {
+  return PyUnicode_DecodeUTF8(s.data(), static_cast<Py_ssize_t>(s.size()), "surrogateescape");
+}
+
+// Whether `o` is an instance of io.<base>.
+bool io_instance(PyObject *o, const char *base) {
+  PyObject *io = PyImport_ImportModule("io");
+  if (io == nullptr) {
+    PyErr_Clear();
+    return false;
+  }
+  PyObject *cls = PyObject_GetAttrString(io, base);
+  Py_DECREF(io);
+  const int is = cls != nullptr ? PyObject_IsInstance(o, cls) : -1;
+  Py_XDECREF(cls);
+  if (is < 0)
+    PyErr_Clear();
+  return is > 0;
+}
+
+// Whether `o` is a binary stream (io.BufferedIOBase or io.RawIOBase: io.BytesIO,
+// sys.stdout.buffer, a file opened 'wb'), whose write() takes bytes only.
+bool binary_stream(PyObject *o) {
+  return io_instance(o, "BufferedIOBase") || io_instance(o, "RawIOBase");
+}
+
+// `data` to a binary stream's `write`. A raw stream (io.RawIOBase: sys.stdout.buffer under
+// python -u, a file opened with buffering=0) may take only part of a write and say how much, as a
+// Windows console's does past about 32 KiB: the rest is written until all of it is. One that takes
+// nothing (None: it would block) raises BlockingIOError, as a BufferedWriter over it would, rather
+// than losing the message. False, the Python error set, when a write raised.
+bool write_bytes(PyObject *stream, PyObject *write, const std::string &data) {
+  const bool raw = io_instance(stream, "RawIOBase");
+  std::size_t at = 0;
+  for (;;) {
+    PyObject *arg =
+        PyBytes_FromStringAndSize(data.data() + at, static_cast<Py_ssize_t>(data.size() - at));
+    PyObject *r = arg != nullptr ? PyObject_CallFunctionObjArgs(write, arg, nullptr) : nullptr;
+    Py_XDECREF(arg);
+    if (r == nullptr)
+      return false;
+    if (!raw || at == data.size()) {
+      Py_DECREF(r);
+      return true;
+    }
+    Py_ssize_t took = 0;
+    if (r != Py_None) {
+      took = PyNumber_AsSsize_t(r, PyExc_OverflowError); // as BufferedWriter reads it
+      if (took == -1 && PyErr_Occurred()) {
+        Py_DECREF(r);
+        return false;
+      }
+    }
+    Py_DECREF(r);
+    const std::size_t left = data.size() - at;
+    if (took < 0 || static_cast<std::size_t>(took) > left) {
+      PyErr_Format(PyExc_OSError, "raw write() returned invalid length %zd (should be 0 to %zu)",
+                   took, left);
+      return false;
+    }
+    if (took == 0) {
+      const std::string why = "a raw stream took " + std::to_string(at) + " of " +
+                              std::to_string(data.size()) + " bytes and would block";
+      if (PyObject *e = Py_BuildValue("(isn)", EAGAIN, why.c_str(), static_cast<Py_ssize_t>(at))) {
+        PyErr_SetObject(PyExc_BlockingIOError, e);
+        Py_DECREF(e);
+      }
+      return false;
+    }
+    at += static_cast<std::size_t>(took);
+    if (at == data.size())
+      return true;
+  }
+}
+
+// One stdout or stderr message to `target`: a stream's write() (a bytes message to its .buffer
+// where it has one, after flushing its text; every message as its bytes to a binary stream), or a
+// callable's call. False, the Python error set, when it raised. The caller holds `target`.
+bool write_py(PyObject *target, const value_t &msg, bool binary) {
+  const std::string data = stdio_payload(msg);
+  const bool bytes = payload_is_bytes(msg);
+  PyObject *write = PyObject_GetAttrString(target, "write");
+  if (write != nullptr && binary) {
+    const bool ok = write_bytes(target, write, data);
+    Py_DECREF(write);
+    return ok;
+  }
+  if (write == nullptr) {
+    PyErr_Clear();
+    PyObject *arg =
+        bytes ? PyBytes_FromStringAndSize(data.data(), static_cast<Py_ssize_t>(data.size()))
+              : py_text(data);
+    if (arg == nullptr)
+      return false;
+    PyObject *r = PyObject_CallFunctionObjArgs(target, arg, nullptr);
+    Py_DECREF(arg);
+    Py_XDECREF(r);
+    return r != nullptr;
+  }
+  if (bytes) {
+    if (PyObject *buffer = PyObject_GetAttrString(target, "buffer")) {
+      PyObject *bwrite = PyObject_GetAttrString(buffer, "write");
+      if (bwrite != nullptr) {
+        Py_DECREF(write);
+        if (PyObject *f = PyObject_CallMethod(target, "flush", nullptr))
+          Py_DECREF(f); // its text first, so the two keep their order
+        else
+          PyErr_Clear();
+        const bool ok = write_bytes(buffer, bwrite, data); // raw under python -u
+        Py_DECREF(bwrite);
+        Py_DECREF(buffer);
+        return ok;
+      }
+      Py_DECREF(buffer);
+    }
+    PyErr_Clear(); // no .buffer (a StringIO, a notebook's stream): the bytes as text
+  }
+  PyObject *arg = py_text(data);
+  PyObject *r = arg != nullptr ? PyObject_CallFunctionObjArgs(write, arg, nullptr) : nullptr;
+  Py_XDECREF(arg);
+  Py_DECREF(write);
+  Py_XDECREF(r);
+  return r != nullptr;
+}
+
+// Write out what the run's programs printed, stdout then stderr. True when anything was taken.
+// A stream that raises keeps its exception for run(), and its channel closes `error`, so a print
+// after it raises in the program until run() ends it.
+bool write_run_output(run_stdio &s) {
+  if (s.writing)
+    return false; // a stream's write called a registered function: no nested write
+  s.writing = true;
+  bool moved = false;
+  for (const stdio_name n : {stdio_name::out, stdio_name::err}) {
+    while (s.pump.pending(n)) {
+      const std::vector<value_t> msgs = s.pump.drain(n, kStdioCapacityBytes);
+      moved = true;
+      PyObject *target = n == stdio_name::out ? s.out : s.err;
+      if (target == nullptr)
+        target = PySys_GetObject(n == stdio_name::out ? "stdout" : "stderr"); // borrowed
+      if (s.failure || target == nullptr || target == Py_None) {
+        s.pump.note_lost(msgs.size()); // nowhere to write them (pythonw has no sys.stdout)
+        continue;
+      }
+      // Held for the batch: a write() may rebind sys.stdout, dropping the stream's last other
+      // reference.
+      Py_INCREF(target);
+      const bool binary = !PyCallable_Check(target) && binary_stream(target);
+      for (const value_t &m : msgs)
+        if (!write_py(target, m, binary)) {
+          const char *who = n == stdio_name::out ? "Exec.run: stdout" : "Exec.run: stderr";
+          s.failure = std::make_exception_ptr(take_py_exception(who));
+          s.pump.close_out(n, "error", std::string(who) + " raised");
+          break;
+        }
+      Py_DECREF(target);
+    }
+  }
+  s.writing = false;
+  return moved;
+}
+
+// A stdin item as a message: a str's UTF-8 (surrogateescape), bytes as bytes. False, a TypeError
+// set, for anything else.
+bool stdin_item(PyObject *item, std::deque<value_t> &held) {
+  if (PyUnicode_Check(item)) {
+    PyObject *b = PyUnicode_AsEncodedString(item, "utf-8", "surrogateescape");
+    if (b == nullptr)
+      return false;
+    held.push_back(value_t(std::string(PyBytes_AS_STRING(b), PyBytes_GET_SIZE(b))));
+    Py_DECREF(b);
+    return true;
+  }
+  if (PyBytes_Check(item) || PyByteArray_Check(item)) {
+    const char *p = PyBytes_Check(item) ? PyBytes_AS_STRING(item) : PyByteArray_AS_STRING(item);
+    const Py_ssize_t n = PyBytes_Check(item) ? PyBytes_GET_SIZE(item) : PyByteArray_GET_SIZE(item);
+    held.push_back(make_bytes(std::string(p, static_cast<std::size_t>(n))));
+    return true;
+  }
+  PyErr_Format(PyExc_TypeError, "Exec.run: stdin gave a %s; its items must be str or bytes",
+               Py_TYPE(item)->tp_name);
+  return false;
+}
+
+// Whether `in` is read an item at a time (an iterable, not a str or bytes): its next item may
+// block (input(), a terminal, a queue), so it is asked only while a program waits on stdin.
+bool stdin_is_iterable(const run_stdio &s) {
+  return s.in != nullptr && !PyUnicode_Check(s.in) && !PyBytes_Check(s.in) &&
+         !PyByteArray_Check(s.in);
+}
+
+// Read the next messages from `in`: all of a str or bytes at once (lines; 64 KiB chunks), or an
+// iterable's next item, one at a time, so a generator (or input()) is asked only as the program
+// reads.
+void read_stdin(run_stdio &s) {
+  if (s.in == nullptr) {
+    s.in_read = true; // no input: read-line gives nil
+    return;
+  }
+  if (PyUnicode_Check(s.in)) {
+    PyObject *b = PyUnicode_AsEncodedString(s.in, "utf-8", "surrogateescape");
+    if (b == nullptr) {
+      s.failure = std::make_exception_ptr(take_py_exception("Exec.run: stdin"));
+      return;
+    }
+    const std::string_view all(PyBytes_AS_STRING(b), static_cast<std::size_t>(PyBytes_GET_SIZE(b)));
+    std::size_t at = 0;
+    while (at < all.size()) {
+      std::size_t end = all.find('\n', at);
+      end = end == std::string_view::npos ? all.size() : end + 1;
+      if (end - at > kStdioCapacityBytes) {
+        // A longer line is cut, as an edge cuts it, but between characters: the text is a str's,
+        // so each piece stays text a strict stream can write.
+        end = at + kStdioCapacityBytes;
+        for (int back = 0; back < 3 && (static_cast<unsigned char>(all[end]) & 0xC0) == 0x80;
+             ++back)
+          --end;
+      }
+      s.held.push_back(value_t(std::string(all.substr(at, end - at))));
+      at = end;
+    }
+    Py_DECREF(b);
+    s.in_read = true;
+    return;
+  }
+  if (PyBytes_Check(s.in) || PyByteArray_Check(s.in)) {
+    const char *p = PyBytes_Check(s.in) ? PyBytes_AS_STRING(s.in) : PyByteArray_AS_STRING(s.in);
+    const auto n = static_cast<std::size_t>(PyBytes_Check(s.in) ? PyBytes_GET_SIZE(s.in)
+                                                                : PyByteArray_GET_SIZE(s.in));
+    for (std::size_t at = 0; at < n; at += kStdioCapacityBytes)
+      s.held.push_back(make_bytes(std::string(p + at, std::min(kStdioCapacityBytes, n - at))));
+    s.in_read = true;
+    return;
+  }
+  if (s.in_iter == nullptr && (s.in_iter = PyObject_GetIter(s.in)) == nullptr) {
+    s.failure = std::make_exception_ptr(take_py_exception("Exec.run: stdin"));
+    return;
+  }
+  PyObject *item = PyIter_Next(s.in_iter);
+  if (item == nullptr) {
+    if (PyErr_Occurred())
+      s.failure = std::make_exception_ptr(take_py_exception("Exec.run: stdin"));
+    else
+      s.in_read = true;
+    return;
+  }
+  const bool ok = stdin_item(item, s.held);
+  Py_DECREF(item);
+  if (!ok)
+    s.failure = std::make_exception_ptr(take_py_exception("Exec.run: stdin"));
+}
+
+// Whether the run's program has ended: its stdin is asked no more.
+bool run_program_ended(const run_stdio &s) {
+  if (s.pid < 0)
+    return false;
+  const std::optional<process_info> info = s.sched.get_process_info(s.pid);
+  return !info || is_finished(info->status);
+}
+
+// One pass of the pump: the output written, then stdin read and fed while a program uses it and it
+// has room. The output goes first, so a prompt reaches its stream before stdin is asked for the
+// answer (a driver that waits for the prompt before it answers would wait for good). True when
+// anything moved.
+bool pump_run_stdio(run_stdio &s) {
+  bool moved = write_run_output(s);
+  if (!s.in_closed && !s.failure && !run_program_ended(s) && s.pump.stdin_used()) {
+    if (s.sched.channel_closed(s.pump.key(stdio_name::in)) != nullptr) {
+      s.in_closed = true; // a program closed its stdin: read no more
+      s.held.clear();
+    } else {
+      // The next message is read only once stdin holds none for the program, and an iterable's
+      // next item only while a process waits on stdin (never ahead of a read, never after the
+      // last one).
+      if (s.held.empty() && !s.in_read && !s.pump.pending(stdio_name::in) &&
+          (!stdin_is_iterable(s) ||
+           s.sched.get_channel_stats(s.pump.key(stdio_name::in)).receivers > 0))
+        read_stdin(s);
+      if (!s.held.empty() && s.pump.feed(s.held) > 0)
+        moved = true;
+      if (s.held.empty() && s.in_read && !s.failure) {
+        s.pump.end_stdin();
+        s.in_closed = true;
+        moved = true;
+      }
+    }
+  }
+  return moved;
+}
+
+// Whether `o` can take a program's output: a stream with write(), or a callable.
+bool can_write_to(PyObject *o) {
+  if (PyCallable_Check(o))
+    return true;
+  PyObject *w = PyObject_GetAttrString(o, "write");
+  if (w == nullptr) {
+    PyErr_Clear();
+    return false;
+  }
+  Py_DECREF(w);
+  return true;
+}
+
 // Call the held Python callable with `args`, ACQUIRING THE GIL for the duration.
 // Safe from ANY thread (the scheduler thread for a sync fn, a pool worker for an
 // async fn): PyGILState_Ensure creates/binds a thread state and blocks until the
@@ -157,13 +512,15 @@ python_exception take_py_exception(const std::string &what) {
 // `with_call` the callable gets its pycvc.async_call handle before the arguments.
 value_t call_python(const std::shared_ptr<PyObject> &holder, std::span<const value_t> args,
                     const std::string &what, bool want_result = true, async_call *call = nullptr,
-                    bool with_call = false, exec_context *ctx = nullptr,
-                    bool with_context = false) {
+                    bool with_call = false, exec_context *ctx = nullptr, bool with_context = false,
+                    const run_output *run_out = nullptr) {
   const auto wait_start = std::chrono::steady_clock::now();
   PyGILState_STATE gil = PyGILState_Ensure();
   if (call != nullptr)
     call->add_wait(
         std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_start).count());
+  else if (run_stdio *s = run_out != nullptr ? run_out->mine() : nullptr)
+    write_run_output(*s); // IO-2c: the program's prints before the function's own
   PyObject *pyargs = values_to_py_tuple(args); // nullptr (error set) if an arg can't convert
   // The context handle given to a with_context callable: it holds `ctx` until the call returns.
   std::shared_ptr<call_context> context;
@@ -645,12 +1002,11 @@ spawn_setup spawn_child_of(const std::shared_ptr<const child_natives> &from,
   }
   return spawn_setup{std::move(env), std::move(child), {}, false};
 }
-} // namespace
 
-// A SYNCHRONOUS DSL native_fn: it runs inline on the thread stepping the scheduler (Exec::run's,
-// or the caller of a wrapped scheduler's run/step, which release the GIL; call_python retakes it).
-native_fn python_native_fn(const std::string &who, const std::string &name, PyObject *callable,
-                           bool with_context) {
+// python_native_fn's function; with `out`, an Exec's (register_fn), which writes out the Exec's
+// run's output before each call.
+native_fn make_python_native_fn(const std::string &who, const std::string &name, PyObject *callable,
+                                bool with_context, std::shared_ptr<const run_output> out) {
   if (callable == nullptr || !PyCallable_Check(callable))
     throw std::invalid_argument(who + ": '" + name + "' is not callable");
   if (is_coroutine_function(callable))
@@ -658,9 +1014,18 @@ native_fn python_native_fn(const std::string &who, const std::string &name, PyOb
                                 "' is an async def — use Exec.register_async_coro");
   std::shared_ptr<PyObject> holder = own_callable(callable);
   const std::string what = "python DSL fn '" + name + "'";
-  return [what, holder, with_context](call_args args) -> value_t {
-    return call_python(holder, args, what, true, nullptr, false, args.context(), with_context);
+  return [what, holder, with_context, out = std::move(out)](call_args args) -> value_t {
+    return call_python(holder, args, what, true, nullptr, false, args.context(), with_context,
+                       out.get());
   };
+}
+} // namespace
+
+// A SYNCHRONOUS DSL native_fn: it runs inline on the thread stepping the scheduler (Exec::run's,
+// or the caller of a wrapped scheduler's run/step, which release the GIL; call_python retakes it).
+native_fn python_native_fn(const std::string &who, const std::string &name, PyObject *callable,
+                           bool with_context) {
+  return make_python_native_fn(who, name, callable, with_context, nullptr);
 }
 
 void python_on_complete::operator()(value_t result) const {
@@ -758,6 +1123,10 @@ struct Exec::ExecImpl {
   // and the test-only quiesce delay (CVC_PYCVC_TEST_QUIESCE_DELAY_MS, read at construction).
   double idle_timeout = 60.0;
   int test_quiesce_delay_ms = 0;
+  // The runs so far, which name each run's stdin, stdout and stderr keys (IO-2c).
+  std::uint64_t stdio_runs = 0;
+  // The active run()'s output, which register_fn's functions write out before their own (IO-2c).
+  std::shared_ptr<run_output> run_out = std::make_shared<run_output>();
 
   // The priority calls (docs/STATE_EXEC_LOCKS.md 7.4). control_mutex stands in for the pump
   // token: the scheduler is touched only by the thread of the active run() or, with none active,
@@ -1021,7 +1390,8 @@ Exec::~Exec() {
 
 void Exec::register_fn(const std::string &name, PyObject *callable, bool with_context) {
   check_pump_thread(impl_->sched);
-  native_fn fn = python_native_fn("pycvc.Exec.register_fn", name, callable, with_context);
+  native_fn fn =
+      make_python_native_fn("pycvc.Exec.register_fn", name, callable, with_context, impl_->run_out);
   if (impl_->child_fns) // its spawn set's children bind it too (S3-Q13)
     impl_->child_fns->fns.push_back({name, fn, {}});
   builtins::register_fn(impl_->natives, name, std::move(fn));
@@ -1110,7 +1480,8 @@ void Exec::register_async_coro(const std::string &name, PyObject *coro_fn) {
                           });
 }
 
-std::string Exec::run(const std::string &src, const std::string &dialect) {
+std::string Exec::run(const std::string &src, const std::string &dialect, PyObject *in_obj,
+                      PyObject *out_obj, PyObject *err_obj) {
   // How src is written (docs/CLEW.md), checked before anything is started.
   parse_options read;
   if (dialect == "clew")
@@ -1118,6 +1489,26 @@ std::string Exec::run(const std::string &src, const std::string &dialect) {
   else if (dialect != "sexp")
     throw bad_dialect("Exec.run: unknown dialect \"" + dialect +
                       "\": expected \"sexp\" or \"clew\"");
+  // stdin, stdout and stderr (IO-2c), checked too; None is the default.
+  const auto given = [](PyObject *o) { return o != nullptr && o != Py_None ? o : nullptr; };
+  PyObject *const in_src = given(in_obj);
+  PyObject *const out_to = given(out_obj);
+  PyObject *const err_to = given(err_obj);
+  for (PyObject *o : {out_to, err_to})
+    if (o != nullptr && !can_write_to(o))
+      throw bad_stdio(std::string("Exec.run: ") + (o == out_to ? "stdout" : "stderr") +
+                      " must be a stream (with write) or a callable, not " + Py_TYPE(o)->tp_name);
+  if (in_src != nullptr && !PyUnicode_Check(in_src) && !PyBytes_Check(in_src) &&
+      !PyByteArray_Check(in_src)) {
+    PyObject *it = PyObject_GetIter(in_src);
+    if (it == nullptr) {
+      PyErr_Clear();
+      throw bad_stdio(std::string("Exec.run: stdin must be None, a str, bytes, or an iterable of "
+                                  "str or bytes, not ") +
+                      Py_TYPE(in_src)->tp_name);
+    }
+    Py_DECREF(it);
+  }
   ExecImpl *const impl = impl_.get();
   // One Exec is driven by ONE thread. A registered fn/coro that calls back into run() (or a second
   // thread, or a kernel while this run() quiesces) would corrupt the shared scheduler + asyncio
@@ -1181,10 +1572,30 @@ std::string Exec::run(const std::string &src, const std::string &dialect) {
   opts.name = "pycvc";
   opts.env = impl_->env;
   opts.dialect = read.dialect;
+  // IO-2c: the run's programs print to out_to (sys.stdout) and read stdin from in_src, through
+  // keys of this run's own, released when it returns (after its reap, below).
+  const std::string stdio_key = "pycvc.run." + std::to_string(++impl->stdio_runs) + ".";
+  run_stdio stdio(sched, {stdio_key + "stdin", stdio_key + "stdout", stdio_key + "stderr"});
+  stdio.in = in_src;
+  stdio.out = out_to;
+  stdio.err = err_to;
+  opts.stdio = stdio.pump.binding();
+  struct stdio_scope {
+    run_output &out; // this Exec's: a second run() of it raises before here
+    run_stdio &s;
+    ~stdio_scope() {
+      out.thread.store(std::thread::id());
+      out.now = nullptr;
+      s.pump.release();
+    }
+  } stdio_on{*impl->run_out, stdio};
+  impl->run_out->now = &stdio;
+  impl->run_out->thread.store(std::this_thread::get_id());
   // A syntax error is read inside the process (parser.step_tokens) and surfaces below as the
   // killed process's exit error; with step_tokens = 0 on the tree, execute() throws it here
   // instead (nothing to clean up yet). Either way run() raises with the parse error's message.
   const int pid = sched.execute(src, opts);
+  stdio.pid = pid;
 
   // Drive the private scheduler to completion. A purely synchronous program finishes in the first
   // slice; a program that parks (await / an async fn) yields, and the pump waits for a kernel to
@@ -1222,6 +1633,15 @@ std::string Exec::run(const std::string &src, const std::string &dialect) {
       // Coroutine leg: step the asyncio loop a bounded slice and deliver any completed
       // coroutine's result to its parked process (GIL held here). A no-op when no coroutine is
       // pending, so a coro-free Exec is unaffected.
+      // IO-2c: stdin fed as the programs read it, and what they printed written out, before the
+      // coroutines run, so their prints keep their order too. A stream or stdin that raised ends
+      // the run with its exception.
+      pump_run_stdio(stdio);
+      if (stdio.failure) {
+        sched.kill(pid);
+        failure = stdio.failure;
+        break;
+      }
       const bool coros_waited =
           drive_coros(impl_->loop, impl_->pending_coros, host, kCoroSliceSeconds);
       result = sched.get_result(pid);

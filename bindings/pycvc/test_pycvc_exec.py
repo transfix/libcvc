@@ -8,6 +8,9 @@ exception is contained (surfaced as a run() error, not a crash). Because the
 Exec shares the app's state tree, DSL <-> Python <-> state all interoperate.
 """
 
+import contextlib
+import io
+import sys
 import threading
 import time
 
@@ -612,6 +615,312 @@ def test_exec_pool_close_and_calls_during_a_batch():
         assert inner.run_all(["(+ 1 1)"]) == ["2"]
     finally:
         inner.close()
+
+
+# ── stdin, stdout and stderr (IO-2c, docs/roadmap/ARIADNE_STDIO.md 5.2) ──
+
+
+def test_print_goes_to_sys_stdout():
+    ex = pycvc.Exec(pycvc.make_app())
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert ex.run('(begin (print "hello") (print 42) 1)') == "1"
+    assert buf.getvalue() == '"hello"\n42\n'  # print shows a string quoted, as it always has
+
+
+def test_print_to_a_callback():
+    ex = pycvc.Exec(pycvc.make_app())
+    got = []
+    assert ex.run('(begin (print "a") (msg-send "stdout" "raw") 2)', stdout=got.append) == "2"
+    assert got == ['"a"\n', "raw"]
+
+
+def test_eprint_to_sys_stderr():
+    ex = pycvc.Exec(pycvc.make_app())
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        ex.run('(begin (print "to out") (eprint "to err") 0)')
+    assert out.getvalue() == '"to out"\n'
+    assert err.getvalue() == '"to err"\n'
+
+
+def test_bytes_go_to_a_streams_buffer():
+    ex = pycvc.Exec(pycvc.make_app())
+    ex.register_fn("raw", lambda: b"\x00\xff\n")
+    raw = io.BytesIO()
+    text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+    ex.run('(begin (print "text") (msg-send "stdout" (raw)) 0)', stdout=text)
+    text.flush()
+    assert raw.getvalue() == b'"text"\n\x00\xff\n'
+    # A stream with no .buffer gets the bytes as text, each byte UTF-8 can't take escaped.
+    plain = io.StringIO()
+    ex.run('(msg-send "stdout" (raw))', stdout=plain)
+    assert plain.getvalue().encode("utf-8", "surrogateescape") == b"\x00\xff\n"
+
+
+def test_stdin_iterable_feeds_read_line_then_nil():
+    ex = pycvc.Exec(pycvc.make_app())
+    got = ex.run("(json-encode (list (read-line) (read-line) (read-line)))", stdin=["one\n", "two\n"])
+    assert got == '["one\\n","two\\n",null]', got
+
+
+def test_stdin_str_is_read_as_lines():
+    ex = pycvc.Exec(pycvc.make_app())
+    got = ex.run("(json-encode (list (read-line) (read-line) (read-line)))", stdin="a\nb")
+    assert got == '["a\\n","b",null]', got
+
+
+def test_no_stdin_is_at_its_end():
+    ex = pycvc.Exec(pycvc.make_app())
+    assert ex.run("(json-encode (list (read-line)))") == "[null]"
+
+
+def test_stdin_is_asked_only_as_the_program_reads():
+    ex = pycvc.Exec(pycvc.make_app())
+    asked = []
+
+    def lines():
+        for i in range(1000):
+            asked.append(i)
+            yield "line %d\n" % i
+
+    assert ex.run("(begin (read-line) (read-line))", stdin=lines()) == "line 1\n"
+    assert asked == [0, 1], asked  # what it read: none ahead, none after its last read
+
+
+def test_stdin_is_not_asked_once_the_program_has_ended():
+    # An item asked after the program's last read would block (a terminal, input(), a queue)
+    # with the program's last prints still unwritten, and the item would be lost.
+    ex = pycvc.Exec(pycvc.make_app())
+    got = []
+
+    def lines():
+        yield "bob\n"
+        raise AssertionError("asked after the program's last read-line")
+
+    assert ex.run('(begin (print (read-line)) "done")', stdin=lines(), stdout=got.append) == "done"
+    assert got == ['"bob\n"\n'], got
+
+
+def test_a_prompt_is_written_before_stdin_is_asked():
+    # An expect-style driver: its stdin waits for the prompt before it answers.
+    ex = pycvc.Exec(pycvc.make_app())
+    got = []
+
+    def answers():
+        assert got == ['"name?"\n'], got  # the prompt came first
+        yield "bob\n"
+        assert got == ['"name?"\n'], got
+
+    out = ex.run('(begin (print "name?") (read-line))', stdin=answers(), stdout=got.append)
+    assert out == "bob\n", out
+
+
+def test_a_binary_stream_gets_bytes():
+    # io.BytesIO, sys.stdout.buffer, a file opened 'wb': each message as its bytes.
+    ex = pycvc.Exec(pycvc.make_app())
+    ex.register_fn("raw", lambda: b"\x00\xff\n")
+    b = io.BytesIO()
+    ex.run('(begin (print "text") (msg-send "stdout" (raw)) 0)', stdout=b)
+    assert b.getvalue() == b'"text"\n\x00\xff\n', b.getvalue()
+
+
+class _Trickle(io.RawIOBase):
+    """A raw stream that takes at most `most` bytes a call, as a Windows console's raw stream
+    (python -u) or a pipe's FileIO may: its write returns how many it took, or None (it would
+    block) when `most` is None."""
+
+    def __init__(self, most):
+        super().__init__()
+        self.most = most
+        self.data = bytearray()
+        self.calls = 0
+
+    def writable(self):
+        return True
+
+    def write(self, b):
+        self.calls += 1
+        if self.most is None:
+            return None
+        n = min(len(b), self.most)
+        self.data += bytes(b[:n])
+        return n
+
+
+def test_a_raw_stream_that_takes_part_of_a_write_gets_the_rest():
+    ex = pycvc.Exec(pycvc.make_app())
+    ex.register_fn("raw", lambda: b"\x00\xff" * 20 + b"\n")
+    line = "x" * 100
+    raw = _Trickle(7)
+    assert ex.run('(begin (print "%s") (msg-send "stdout" (raw)) 0)' % line, stdout=raw) == "0"
+    assert bytes(raw.data) == b'"' + line.encode() + b'"\n' + b"\x00\xff" * 20 + b"\n", bytes(raw.data)
+    assert raw.calls > 2, raw.calls
+
+    # A text stream whose .buffer is raw (sys.stdout under python -u): its bytes messages too.
+    class Text:
+        def __init__(self):
+            self.buffer = _Trickle(7)
+            self.text = []
+
+        def write(self, s):
+            self.text.append(s)
+            return len(s)
+
+        def flush(self):
+            pass
+
+    text = Text()
+    assert ex.run('(begin (print "a") (msg-send "stdout" (raw)) 0)', stdout=text) == "0"
+    assert "".join(text.text) == '"a"\n', text.text
+    assert bytes(text.buffer.data) == b"\x00\xff" * 20 + b"\n", bytes(text.buffer.data)
+
+
+def test_a_raw_stream_that_would_block_fails_run():
+    # None from a raw write means it took nothing and would block: run() raises rather than
+    # losing the message, as a BufferedWriter over the same stream would.
+    ex = pycvc.Exec(pycvc.make_app())
+    try:
+        ex.run('(begin (print "x") 1)', stdout=_Trickle(None))
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("a raw stream that would block must end run() with BlockingIOError")
+    assert ex.run("(+ 1 1)") == "2"
+
+
+def test_a_long_str_line_is_cut_between_characters():
+    # 30000 euro signs are 90000 bytes, and 65536 is not a multiple of 3: a cut at 64 KiB would
+    # split a character, and its pieces would be lone surrogates a strict encode refuses.
+    ex = pycvc.Exec(pycvc.make_app())
+    line = "\u20ac" * 30000 + "\n"
+    got = []
+
+    def strict(s):
+        s.encode("utf-8")  # raises on a lone surrogate
+        got.append(s)
+
+    src = '(begin (msg-send "stdout" (read-line)) (msg-send "stdout" (read-line)) 0)'
+    assert ex.run(src, stdin=line, stdout=strict) == "0"
+    assert len(got) == 2 and "".join(got) == line, [len(g) for g in got]
+
+
+def test_a_write_that_rebinds_sys_stdout_keeps_its_stream():
+    # The stream is held for the batch: a write() that drops sys.stdout's reference to it (its
+    # only one) doesn't free it under the next write.
+    ex = pycvc.Exec(pycvc.make_app())
+    lines = []
+    saved = sys.stdout
+
+    class Rebinds:
+        def write(self, s):
+            lines.append(s)
+            sys.stdout = io.StringIO()
+
+        def flush(self):
+            pass
+
+    sys.stdout = Rebinds()
+    try:
+        ex.run("(begin (print 1) (print 2) (print 3) 0)")
+    finally:
+        sys.stdout = saved
+    assert lines == ["1\n", "2\n", "3\n"], lines
+
+
+def test_more_than_64KiB_of_prints_parks_and_drains():
+    ex = pycvc.Exec(pycvc.make_app())
+    got = []
+    src = """(begin
+      (set line "") (set i 0)
+      (while (< i 10) (begin (set line (str-concat line "0123456789")) (set i (+ i 1))))
+      (set i 0)
+      (while (< i 3000) (begin (print (str-concat i " " line)) (set i (+ i 1))))
+      "done")"""
+    assert ex.run(src, stdout=got.append) == "done"
+    assert len(got) == 3000
+    assert got[0].startswith('"0 ') and got[-1].startswith('"2999 ')
+    assert sum(len(g) for g in got) > 3 * 65536
+
+
+def test_a_raising_callback_fails_run():
+    ex = pycvc.Exec(pycvc.make_app())
+
+    def sink(text):
+        raise ValueError("the sink is full")
+
+    try:
+        ex.run('(begin (print "x") (print "y") 1)', stdout=sink)
+    except ValueError as e:
+        assert "the sink is full" in str(e)
+    else:
+        raise AssertionError("a stream that raises must end run() with its exception")
+    assert ex.run("(+ 1 1)") == "2"  # the Exec still works
+
+
+def test_two_runs_do_not_share_a_closed_stdin():
+    ex = pycvc.Exec(pycvc.make_app())
+    assert ex.run('(begin (msg-close "stdin") (json-encode (list (read-line))))', stdin=["x\n"]) == "[null]"
+    assert ex.run("(read-line)", stdin=["y\n"]) == "y\n"
+
+
+def test_dsl_print_and_python_print_keep_their_order():
+    ex = pycvc.Exec(pycvc.make_app())
+    ex.register_fn("py-say", lambda s: print(s) or True)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        ex.run('(begin (print "a") (py-say "b") (print "c") 0)')
+    assert buf.getvalue() == '"a"\nb\n"c"\n', buf.getvalue()
+
+
+def test_a_run_nested_in_another_execs_function_keeps_both_orders():
+    # Each Exec's functions write out its own run's prints first: the outer run's "a1" before its
+    # function runs the inner Exec, whose prints and function keep their order, then "a2".
+    inner = pycvc.Exec(pycvc.make_app())
+    inner.register_fn("py-say", lambda s: print(s) or True)
+    outer = pycvc.Exec(pycvc.make_app())
+    outer.register_fn("py-inner", lambda: inner.run('(begin (print "b1") (py-say "b2") (print "b3") 0)'))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        outer.run('(begin (print "a1") (py-inner) (print "a2") 0)')
+    assert buf.getvalue() == '"a1"\n"b1"\nb2\n"b3"\n"a2"\n', buf.getvalue()
+
+
+def test_runs_on_two_threads_each_write_their_own_output_first():
+    # Two Execs run at once on two threads, each printing to a stream of its own that its
+    # function writes to as well: each stream gets its own run's lines, in order, and no other's.
+    n = 20
+    results = {}
+
+    def run(tag, gate):
+        ex = pycvc.Exec(pycvc.make_app())
+        out = io.StringIO()
+        ex.register_fn("py-mark", lambda i: out.write("%s.m%d\n" % (tag, i)) and True)
+        gate.wait()
+        for i in range(n):
+            ex.run('(begin (print "%s.p%d") (py-mark %d) (print "%s.q%d") 0)' % (tag, i, i, tag, i), stdout=out)
+        results[tag] = out.getvalue()
+
+    gate = threading.Barrier(2)
+    threads = [threading.Thread(target=run, args=(t, gate)) for t in ("x", "y")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for tag in ("x", "y"):
+        want = "".join('"%s.p%d"\n%s.m%d\n"%s.q%d"\n' % (tag, i, tag, i, tag, i) for i in range(n))
+        assert results[tag] == want, (tag, results[tag][:200])
+
+
+def test_stdio_values_it_cant_use_raise_type_error():
+    ex = pycvc.Exec(pycvc.make_app())
+    for kw in ({"stdout": 42}, {"stderr": object()}, {"stdin": 42}):
+        try:
+            ex.run("1", **kw)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("%r must raise TypeError" % (kw,))
 
 
 if __name__ == "__main__":
