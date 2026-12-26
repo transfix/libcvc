@@ -2360,11 +2360,11 @@ sum  ;; => 30  (10 + 10 + 10)
 @@@ script src/cvc/tests/state_exec_types_test.cpp:83
 (1 ("a" "b"))
 @@@ script src/cvcGL/test/cvcgl_media_audio.cpp:50
-(if (= (state-get "cap.done") "1") #f  (begin    (stream-capture-audio      (get-attr (stream-open (dict "id" "mic" "codec" "f32"                                   "rate" 48000 "ch" 1 "frames_per_chunk" 256)) "token")      (dict "rate" 48000 "ch" 1 "frames" 256            "mix" (list (dict "tone" (dict "hz" 440))                          (dict "tone" (dict "hz" 660)))))    (state-set "cap.done" "1")))
+(if (= (state-get "cap.done") "1") nil  (begin    (stream-capture-audio      (get-attr (stream-open (dict "id" "mic" "codec" "f32"                                   "rate" 48000 "ch" 1 "frames_per_chunk" 256)) "token")      (dict "rate" 48000 "ch" 1 "frames" 256            "mix" (list (dict "tone" (dict "hz" 440))                          (dict "tone" (dict "hz" 660)))))    (state-set "cap.done" "1")))
 @@@ script src/cvcGL/test/cvcgl_media_capture.cpp:52
-(if (= (state-get "cap.done") "1") #f  (begin    (stream-capture-camera      (get-attr (stream-open (dict "id" "cam" "w" 64 "h" 48)) "token")      (dict "synthetic" #t "w" 64 "h" 48 "hz" 240))    (state-set "cap.done" "1")))
+(if (= (state-get "cap.done") "1") nil  (begin    (stream-capture-camera      (get-attr (stream-open (dict "id" "cam" "w" 64 "h" 48)) "token")      (dict "synthetic" #t "w" 64 "h" 48 "hz" 240))    (state-set "cap.done" "1")))
 @@@ script src/cvcGL/test/cvcgl_media_play.cpp:52
-(if (= (state-get "play.done") "1") #f  (begin    (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1                       "frames_per_chunk" 256 "subscriber_depth" 8))    (stream-capture-audio "streams.mic"                          (dict "rate" 48000 "ch" 1 "frames" 256 "tone" (dict "hz" 440)))    (stream-play-audio "streams.mic")    (state-set "play.done" "1")))
+(if (= (state-get "play.done") "1") nil  (begin    (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1                       "frames_per_chunk" 256 "subscriber_depth" 8))    (stream-capture-audio "streams.mic"                          (dict "rate" 48000 "ch" 1 "frames" 256 "tone" (dict "hz" 440)))    (stream-play-audio "streams.mic")    (state-set "play.done" "1")))
 @@@ script src/cvcGL/test/cvcgl_stream_bind.cpp:63
 (begin  (set h (gl-bind-stream "screen" "streams.cam0"))  (state-set "ok" (get-attr h "ok"))  (state-set "node" (get-attr h "node"))  (state-set "token" (get-attr h "token"))  (state-set "done" "1"))
 @@@ script src/cvcGL/test/cvcgl_stream_bind.cpp:81

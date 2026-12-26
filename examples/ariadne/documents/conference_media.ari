@@ -57,7 +57,7 @@ windows:
 # init: lane), so the pipeline is opened here, ONCE, guarded by a state flag. After this runs, the
 # stream_view above binds `streams.selfcam` and the speaker player drains `streams.selfmic`.
 on_tick: |
-  (if (= (state-get "started") "1") #f
+  (if (= (state-get "started") "1") nil
     (begin
       (state-set "started" "1")
       ; ── video: unless the host opened a REAL camera (ariadne_conference --camera sets cam_live=1
@@ -65,7 +65,7 @@ on_tick: |
       ; synthetic producer (headless) and stash its token. The stream_view widget binds cam_token
       ; either way — the host's camera token, or this synthetic one. expected_subscribers covers the
       ; widget (+ headroom); synthetic w/h MUST match the open w/h or start_producer rejects frames.
-      (if (= (state-get "cam_live") "1") #f
+      (if (= (state-get "cam_live") "1") nil
         (begin
           (set cam (stream-open (dict "id" "selfcam" "codec" "rgba8" "w" 640 "h" 480
                                       "expected_subscribers" 3)))

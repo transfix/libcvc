@@ -4,6 +4,8 @@
 // request on the worker that sends it and taken out of the reply there, so no value_t (and so no
 // program variable, state node or log line) ever holds one.
 
+#include "net_sockets.h" // the net-* verbs (TCP and TLS sockets)
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -297,7 +299,9 @@ void parse_capture(const se::value_t &v, RequestAuth &auth) {
 
 // Apply an options dict onto `req`: "query" (dict -> percent-encoded query string appended to the
 // URL), "headers" (dict or list), "body" (string or bytes -> raw body), "form" (dict ->
-// x-www-form-urlencoded body + a default Content-Type unless the caller set one). Unknown keys are
+// x-www-form-urlencoded body + a default Content-Type unless the caller set one), "max_bytes" (an
+// int of 1 or more: a reply whose body, decoded, is longer fails, ok false; at most the host's own
+// cap, HttpRequest's 64 MiB). Unknown keys are
 // ignored (forward-compatible: json/timeout/... may come later); "auth", "capture_auth" and
 // credential values go to `auth`. A misuse (options not a dict, a wrong value type, or both "body"
 // and "form") throws a clear error; the verb runs on the scheduler thread, so this surfaces as an
@@ -320,6 +324,19 @@ void apply_http_options(cvc::net::HttpRequest &req, const se::value_t &opts, Req
       auth.use = credential_name(kv.second, "auth");
     else if (kv.first == "capture_auth")
       parse_capture(kv.second, auth);
+    else if (kv.first == "max_bytes") {
+      std::int64_t n = 0;
+      if (const std::int64_t *i = std::get_if<std::int64_t>(&kv.second.v))
+        n = *i;
+      else if (const double *d = std::get_if<double>(&kv.second.v);
+               d && *d == static_cast<double>(static_cast<std::int64_t>(*d)))
+        n = static_cast<std::int64_t>(*d);
+      else
+        throw std::runtime_error("http request 'max_bytes' option must be an integer");
+      if (n < 1)
+        throw std::runtime_error("http request 'max_bytes' option must be 1 or more");
+      req.max_bytes = std::min<std::size_t>(req.max_bytes, static_cast<std::uint64_t>(n));
+    }
   }
   if (headers)
     collect_headers(*headers, req.headers, auth);
@@ -917,8 +934,8 @@ UploadPlan build_upload(std::span<const se::value_t> args, cvc::app &app, const 
     if (!dp)
       throw std::runtime_error("http-upload: the options are a dict");
     for (const auto &[key, v] : **dp) {
-      if (key == "query" || key == "headers" || key == "auth") {
-        http_opts.emplace_back(key, v);
+      if (key == "query" || key == "headers" || key == "auth" || key == "max_bytes") {
+        http_opts.emplace_back(key, v); // max_bytes: the reply's body
       } else if (key == "method") {
         method = upload_text(v, "method");
       } else if (key == "as") {
@@ -1520,13 +1537,14 @@ void register_net_verbs(const std::shared_ptr<se::environment> &env, const NetAc
     if (!is_live(access))
       throw std::runtime_error(std::string(verb) + ": the host has turned the network off");
   };
-  // (net-allowed? URL): whether a request to URL may be made here.
+  // (net-allowed? URL): whether a request to URL may be made here (through `allow https://*`
+  // too, which then reaches public addresses only).
   se::builtins::register_fn(env, "net-allowed?",
                             [access, live](std::span<const se::value_t> args) -> se::value_t {
                               live("net-allowed?");
                               const std::string url = arg_string(args, 0);
                               if (access.policy)
-                                return se::value_t(access.policy->allows_url(url));
+                                return se::value_t(access.policy->allows_request(url));
                               return se::value_t(cvc::net::parse_origin(url).has_value());
                             });
   if (!access.credentials)
@@ -2319,8 +2337,11 @@ void register_net_intrinsics(cvc::app &app, NetAccess base, NetAccessFor for_sco
   // that runs on a worker (a spawned child's) asks the app for nothing.
   WsTable &ws_table = app.slot<WsTable>();
   OpenUrlLimit &open_limit = app.slot<OpenUrlLimit>();
+  // The app's TCP and TLS sockets (net_socket_intrinsics.cpp), where the build has them.
+  const bool have_sockets = have_socket_verbs();
+  SocketTable *sockets = have_sockets ? &socket_table(app) : nullptr;
   // The handlers keep the app by reference: its providers and its pool go before it does.
-  auto requests = [&app, &ws_table, have_http, have_ws, base, access_for,
+  auto requests = [&app, &ws_table, sockets, have_http, have_ws, base, access_for,
                    io](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
     if (!is_live(base))
       return; // the host turned the network off: later programs do not get the verbs
@@ -2384,7 +2405,8 @@ void register_net_intrinsics(cvc::app &app, NetAccess base, NetAccessFor for_sco
             if (const std::string *u = std::get_if<std::string>(&args[0].v)) {
               const std::string scheme = parse_uri(*u).scheme;
               std::string why;
-              if ((scheme == "http" || scheme == "https") && !own_policy->allows_url(*u, &why)) {
+              if ((scheme == "http" || scheme == "https") &&
+                  !own_policy->allows_request(*u, &why)) {
                 UriResult refused;
                 refused.canonical = *u;
                 refused.error = "fetch: " + why;
@@ -2400,6 +2422,10 @@ void register_net_intrinsics(cvc::app &app, NetAccess base, NetAccessFor for_sco
     // (ws-*) — WebSocket clients, where this build has a backend (libcurl with ws, a browser).
     if (have_ws)
       register_ws_verbs(env, *host, ws_table, access, io);
+
+    // (net-*) — TCP and TLS sockets, natively (not in a browser, which has no sockets).
+    if (sockets)
+      register_socket_verbs(env, *host, *sockets, app, access, ictx.root_path, io);
 
     register_net_verbs(env, access);
   };

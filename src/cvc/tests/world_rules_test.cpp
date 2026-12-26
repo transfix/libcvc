@@ -917,7 +917,9 @@ TEST(RoomRulesTest, AControllersPolicyRoundTrips) {
   r.controllers.back().policy = {};
   r.controllers.back().policy.max_speed = 0.9;
   rc::write_room_rules(app, "r", r, 120);
-  const ca::avatar_controller *g2 = rc::read_room_rules(app, "r").find_controller("humanoid@1");
+  // Keep the rules read back: find_controller points into them.
+  const ca::world_rules back2 = rc::read_room_rules(app, "r");
+  const ca::avatar_controller *g2 = back2.find_controller("humanoid@1");
   ASSERT_NE(g2, nullptr);
   EXPECT_EQ(g2->policy, r.controllers.back().policy);
 }

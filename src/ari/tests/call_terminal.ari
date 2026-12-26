@@ -50,7 +50,7 @@ windows:
 init: (state-set "call.title" "Call with Bob and Cy")
 
 on_tick: |
-  (if (state-exists "call.state") #f
+  (if (state-exists "call.state") nil
       (call-join "call" "wss://relay.test" "TOKEN"
                  (dict "media" "audio" "keys" "{\"keys\": []}" "issuer" "https://txwtf.test")))
   (call-step "call")

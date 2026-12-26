@@ -472,8 +472,9 @@ TEST(StateExecPrinter, EachAtomReadsBackAsItself) {
   }
   const std::string nan = se::print_source(se::value_t(std::nan("")));
   EXPECT_TRUE(std::isnan(std::get<double>(se::parse(nan).v))) << nan;
-  // #f reads as nil, as the reader reads every #f.
+  // #f reads back as the bool false.
   EXPECT_EQ(se::print_source(se::value_t(false)), "#f");
+  EXPECT_TRUE(se::values_equal(se::parse("#f"), se::value_t(false)));
 }
 
 // Strict, the printer refuses what wouldn't read back as itself. Not strict, it writes it as
