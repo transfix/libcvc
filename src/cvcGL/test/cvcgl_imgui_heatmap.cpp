@@ -3,7 +3,8 @@
 // atlas where it samples one, blended over), and the test reads the colours back. Each cell is
 // filled with the ramp's colour at its value (clamped outside the ramp), a marked cell has a
 // triangle in the mark's colour in its top-right corner, the picked cell is outlined, hovering a
-// cell shows its tip in a tooltip, and a click on a cell writes the pick.
+// cell shows its tip in a tooltip, a click on a cell writes the pick, and at a UI scale that puts a
+// cell's edge on half a px the cells' edges are still whole px, as ImGui's AddRectFilled drew them.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -284,6 +285,35 @@ int main() {
                   static_cast<int>(tc.z * 255), 3),
       "the picked cell is outlined (" + s.canvas.text(edge.x, edge.y) + ")");
   cell_is(0, 2, 0, 160, 0, "its inside keeps its colour");
+
+  // At a UI scale of 1.25 (a display at 125%) a cell is 37.5 px and the pitch 40, so a cell's edge
+  // falls on half a px. ImGui's AddRectFilled drew cells unantialiased, each px the cell's or not
+  // by its centre: across row 0 every px is a cell's colour or the window's, none a blend of the
+  // two, and cells that touch would leave no seam. (No cell picked: its outline is antialiased,
+  // as AddRect drew it, and lies in the gap.)
+  st("ui.sel.row").value("-1");
+  st("ui.sel.col").value("-1");
+  ImGui::GetStyle().FontScaleDpi = 1.25f;
+  for (int f = 0; f < 3; ++f)
+    s.frame();
+  {
+    const ImVec2 q = s.be.origin;
+    const float y = q.y + 0.5f * 37.5f, step = 40.0f;
+    int bg[3];
+    s.canvas.at(q.x + step - 1.0f, y, bg); // in the gap after (0, 0)
+    const int cells[3][3] = {{200, 0, 0}, {220, 80, 0}, {0, 160, 0}};
+    int blends = 0;
+    std::string first;
+    for (float x = q.x; x < q.x + 3.0f * step - 2.5f; x += 1.0f) {
+      bool ok = s.canvas.is(x, y, bg[0], bg[1], bg[2], 2);
+      for (const auto &c : cells)
+        ok = ok || s.canvas.is(x, y, c[0], c[1], c[2], 2);
+      if (!ok && blends++ == 0)
+        first = s.canvas.text(x, y) + " at x " + std::to_string(x - q.x);
+    }
+    chk(blends == 0, "at 1.25 each px of a row is a cell's or the window's, no blend (" +
+                         std::to_string(blends) + (blends ? ", first " + first : "") + ")");
+  }
 
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

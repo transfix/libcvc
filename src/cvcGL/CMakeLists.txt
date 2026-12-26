@@ -1309,11 +1309,20 @@ add_test(NAME cvcgl_imgui_spinner COMMAND cvcgl_imgui_spinner)
 add_executable(cvcgl_imgui_chart test/cvcgl_imgui_chart.cpp)
 target_link_libraries(cvcgl_imgui_chart PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_chart COMMAND cvcgl_imgui_chart)
-# ImGuiBackend's heatmap, by its pixels (its draw data rasterized in the test): the ramp's colours,
-# a mark's corner, the hover tooltip and the picked cell's outline (a bare ImGui context, no GL).
+# The heatmap on ImGuiBackend's canvas (the core's, CV8b), by its pixels (its draw data rasterized
+# in the test): the ramp's colours, a mark's corner, the hover tooltip and the picked cell's
+# outline (a bare ImGui context, no GL).
 add_executable(cvcgl_imgui_heatmap test/cvcgl_imgui_heatmap.cpp)
 target_link_libraries(cvcgl_imgui_heatmap PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_heatmap COMMAND cvcgl_imgui_heatmap)
+# ImGuiBackend's canvas, by its pixels (its draw data rasterized in the test, pictures sampled as
+# the renderer's sampler callbacks say): each kind of shape, a gradient's ends, a hairline at two
+# scales, a turned text, sampling per picture, a click naming a shape, the draw calls a run of one
+# picture and a sprite batch take, and a canvas past 65,535 vertices drawn whole by a renderer with
+# no base vertex once ImGuiVtxSplit has split it (a bare ImGui context, no GL).
+add_executable(cvcgl_imgui_canvas test/cvcgl_imgui_canvas.cpp)
+target_link_libraries(cvcgl_imgui_canvas PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_canvas COMMAND cvcgl_imgui_canvas)
 # ImGuiBackend's settings editor: a slider dragged writes its key, a reset puts its default back,
 # and a text field applies on Enter only (a bare ImGui context, no GL).
 add_executable(cvcgl_imgui_settings test/cvcgl_imgui_settings.cpp)

@@ -103,8 +103,9 @@ the ImGui context exists (`ui_font_settings`), at `FontSizeBase` 16. ImGui 1.92'
   colour from ImGui's style (`ImGuiCol_TextLink` for links, 3012), but fixes a few: the tray
   badge's tones (blue, amber and red, `kTone` at 1301) and the dark backdrops behind pictures and
   labels. A layout's `border_color` is pushed over the table's border colours (2278). The chart's
-  slots are a light and a dark set, picked by the luminance of `ImGuiCol_WindowBg`
-  ([`chart_imgui.cpp`](../../src/cvcGL/ariadne/chart_imgui.cpp) 60-82, `kLight` and `kDark`).
+  slots are a light and a dark set (`kUiSlotsLight` and `kUiSlotsDark` in
+  [`ui_theme.h`](../../inc/cvc/ariadne/ui_theme.h)), picked by the luminance of `ImGuiCol_WindowBg`
+  (`ImGuiBackend::ui_rgba`, [`canvas_imgui.cpp`](../../src/cvcGL/ariadne/canvas_imgui.cpp)).
 - **FTXUI** ([`ftxui_backend.cpp`](../../src/cvc/ariadne/ftxui_backend.cpp)) draws in the
   terminal's own foreground and background, shows focus and selection `inverted` (26 sites), and
   fixes a few colours: links cyan (424), code runs on the 256-colour greys 23 and 37 (415), the tray

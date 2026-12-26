@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cvc/ariadne/canvas.h>
 #include <cvc/ariadne/color_value.h>
 #include <cvc/ariadne/rich_text.h> // CV1b: a text's paragraph, a run's style
@@ -2126,6 +2127,103 @@ std::vector<CanvasPrim> canvas_prims_in_box(const std::vector<CanvasPrim> &prims
     }
   }
   return out;
+}
+
+namespace {
+
+// FNV-1a over bytes, eight at a time where it can.
+struct GeometryHash {
+  std::uint64_t h = 0xcbf29ce484222325ull;
+  void bytes(const void *p, std::size_t n) {
+    const unsigned char *s = static_cast<const unsigned char *>(p);
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      std::uint64_t v;
+      std::memcpy(&v, s + i, 8);
+      h = (h ^ v) * 0x100000001b3ull;
+      h ^= h >> 29;
+    }
+    for (; i < n; ++i)
+      h = (h ^ s[i]) * 0x100000001b3ull;
+  }
+  template <class T> void pod(const T &v) { bytes(&v, sizeof v); }
+  template <class T> void list(const std::vector<T> &v) {
+    pod(v.size());
+    if (!v.empty())
+      bytes(v.data(), v.size() * sizeof(T));
+  }
+  void str(const std::string &s) {
+    pod(s.size());
+    bytes(s.data(), s.size());
+  }
+  void color(const CanvasColor &c) { pod(c.r), pod(c.g), pod(c.b), pod(c.a); }
+};
+
+} // namespace
+
+std::uint64_t canvas_geometry_hash(const std::vector<CanvasPrim> &prims) {
+  GeometryHash g;
+  g.pod(prims.size());
+  for (const CanvasPrim &p : prims) {
+    g.pod(p.what.index());
+    if (const auto *f = std::get_if<CanvasFill>(&p.what)) {
+      g.list(f->xy);
+      g.list(f->rgba);
+      g.pod(f->contours.size());
+      for (const std::vector<float> &c : f->contours)
+        g.list(c);
+      g.pod(static_cast<int>(f->rule));
+      g.color(f->color);
+      g.pod(f->edge);
+      g.pod(f->gradient);
+      if (f->gradient) {
+        g.pod(f->grad.angle);
+        g.pod(f->grad.colors.size());
+        for (const CanvasColor &c : f->grad.colors)
+          g.color(c);
+        g.list(f->grad.at);
+        g.pod(f->gt[0]), g.pod(f->gt[1]), g.pod(f->gt[2]);
+      }
+    } else if (const auto *s = std::get_if<CanvasStroke>(&p.what)) {
+      g.list(s->xy);
+      g.pod(s->closed);
+      g.pod(s->width_px);
+      g.pod(s->rgba);
+    } else if (const auto *t = std::get_if<CanvasText>(&p.what)) {
+      g.pod(t->x), g.pod(t->y), g.pod(t->size_px), g.pod(t->rgba);
+      g.pod(static_cast<int>(t->anchor)), g.pod(static_cast<int>(t->baseline));
+      g.str(t->text);
+      g.pod(t->angle);
+      g.pod(t->box_x), g.pod(t->box_y), g.pod(t->box_w), g.pod(t->box_h);
+      g.pod(t->pieces.size());
+      for (const CanvasTextPiece &k : t->pieces) {
+        g.str(k.text);
+        g.pod(k.x), g.pod(k.y), g.pod(k.w), g.pod(k.size_px), g.pod(k.line_y), g.pod(k.line_h);
+        g.pod(k.rgba), g.pod(k.style), g.pod(k.link);
+      }
+      g.pod(t->links.size());
+      for (const std::string &l : t->links)
+        g.str(l);
+    } else if (const auto *im = std::get_if<CanvasImage>(&p.what)) {
+      g.str(im->image);
+      g.bytes(im->quad, sizeof im->quad);
+      g.bytes(im->uv, sizeof im->uv);
+      g.pod(im->opacity);
+      g.pod(static_cast<int>(im->fit));
+      g.pod(im->clip_given);
+      g.bytes(im->clip, sizeof im->clip);
+      g.pod(im->cols), g.pod(im->rows), g.pod(im->frame), g.pod(im->nearest);
+    } else if (const auto *sp = std::get_if<CanvasSprites>(&p.what)) {
+      g.str(sp->image);
+      g.list(sp->quads);
+      g.list(sp->frames);
+      g.list(sp->alphas);
+      g.pod(sp->clip_given);
+      g.bytes(sp->clip, sizeof sp->clip);
+      g.pod(sp->cols), g.pod(sp->rows), g.pod(sp->nearest);
+    }
+  }
+  return g.h ? g.h : 1;
 }
 
 // ── hit testing ─────────────────────────────────────────────────────────────────────────────────

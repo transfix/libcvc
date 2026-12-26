@@ -1679,6 +1679,23 @@ jobs:
               || { echo "::error::the wasm ari snapshot is missing '$want'"; exit 1; }
           done
 
+      - name: Draw a canvas from the wasm ari under node
+        # CV3 (docs/roadmap/ARIADNE_CANVAS.md): tests/canvas_terminal.ari's canvas as half-blocks
+        # and its text as cells, not the text form, and a click on the text picks it, as the
+        # ctest ari_canvas_terminal checks natively.
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node="$JSPI_NODE"
+          "$node" build-wasm/bin/ari.js snapshot --graphics color --width 40 --height 10 \
+            --click Kitchen /tests/canvas_terminal.ari | tee canvas.txt
+          for want in "▀▀▀▀▀▀▀▀▀▀" "Kitchen" "Picked: kitchen"; do
+            grep -qF "$want" canvas.txt \
+              || { echo "::error::the wasm ari canvas snapshot is missing '$want'"; exit 1; }
+          done
+          if grep -qF "canvas 160x64," canvas.txt; then
+            echo "::error::the wasm ari drew the canvas's text form"; exit 1
+          fi
+
       - name: Make requests from the wasm ari under node
         # The page's network path: the fetch backend (node's fetch behind an XMLHttpRequest shim)
         # under the single-threaded build's inline verbs. tests/net_probe.ari signs in (two tokens
@@ -1821,15 +1838,18 @@ jobs:
   # must be the shortcut key (arigl_web_mac_keys.mjs); a picture's Save image...
   # and (save-url) must download the file (arigl_web_save.mjs); still pictures must be decoded by
   # the page's cvc-image-worker.js, turned by EXIF there, and by stb on a page without it
-  # (arigl_web_pictures.mjs). Two mounted applications with
+  # (arigl_web_pictures.mjs); a canvas must draw its shapes in WebGL2 and a click on one name it,
+  # 2000 sprites' frame time is printed, and ari's page must show the canvas
+  # (arigl_web_canvas.mjs). Two mounted applications with
   # relays must each join, mirror and call through their own connection (transfix/libcvc#1683),
   # against the catalog's arisrv. Two relay: documents must send the page's mic and camera on
   # their link, and the voice be heard with either tab hidden (arigl_web_links.mjs, CR2c).
   # xterm.js for ari's page comes from the prefix's xterm-js packages when installed, else the
   # pinned npm download. Only when the pages, their document loader, the clipboard, the overlay's
   # keys, the recipe, how a viewport widget's view draws (it draws into a WebGL2 framebuffer of its
-  # own: the orthoslicer's and volume_grid's slice views), the media on a link or this file
-  # changed: it builds libcvc and cvcGL for wasm.
+  # own: the orthoslicer's and volume_grid's slice views), the canvas (its core and ImGui's drawing
+  # of it, with the split of a frame's draw lists past 16-bit indices), the media on a link or this
+  # file changed: it builds libcvc and cvcGL for wasm.
   arigl-web:
     name: arigl-web shell + ari page (wasm, headless Chrome)
     runs-on: ubuntu-24.04
@@ -1879,7 +1899,10 @@ jobs:
                    src/arisrv/tests/mounted_apps \
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
                    src/cvcGL/Clipboard.cpp src/cvcGL/ariadne/ImGuiBackend.cpp \
-                   inc/cvc/gl/ariadne/ImGuiBackend.h src/cvc/ariadne/components/shell.ari \
+                   inc/cvc/gl/ariadne/ImGuiBackend.h src/cvcGL/ariadne/canvas_imgui.cpp \
+                   src/cvcGL/ariadne/imgui_text.h src/cvcGL/ImGuiVtxSplit.cpp \
+                   inc/cvc/gl/ImGuiVtxSplit.h inc/cvc/ariadne/canvas.h src/cvc/ariadne/canvas.cpp \
+                   src/cvc/ariadne/canvas_emit.cpp src/cvc/ariadne/components/shell.ari \
                    examples/ariadne/documents/apps/counter.ari \
                    examples/ariadne/documents/json_feed.ari \
                    src/cvcGL/ImGuiOverlay.cpp src/cvcGL/ImGuiKeyNames.h src/cvcGL/SdlWindow.cpp \
@@ -1996,6 +2019,14 @@ jobs:
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$node" src/arigl/web/test/arigl_web_pictures.mjs --web stage-arigl-web/share/arigl-web \
             --chrome "$chrome"
+
+      - name: A canvas drawn, picked and timed in headless Chrome, and in ari's page
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_canvas.mjs --web stage-arigl-web/share/arigl-web \
+            --docset src/cvc/tests/data/ariadne_docset --chrome "$chrome"
 
       # Media on a relay: link in the page (ARIADNE_CALLS.md §3.2, CR2c): two relay: documents send
       # the browser's fake mic and camera with link: "relay" through the catalog's arisrv, and the

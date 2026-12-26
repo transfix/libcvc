@@ -262,6 +262,21 @@ using CanvasStyledMeasure =
 // 0.6 em a character (UTF-8 code points) by 1.2 em: what the core assumes without a backend's.
 std::array<float, 2> canvas_measure_default(const std::string &text, float size_px);
 
+// How a backend that draws vectors (ImGui, the browser) finishes a fill's edge. A terminal's
+// rasterizer ignores it.
+enum class CanvasEdge : std::uint8_t {
+  // A shape's: its triangles, then a one-px antialiased line along each contour of an opaque fill.
+  Line,
+  // Each contour filled as ImGui fills a convex polygon, antialiased within half a px either side
+  // of its edge (each contour must be convex): a fixed widget's marks and its picked outline, as
+  // ImGui's AddTriangleFilled and AddRect drew them (CV8b).
+  Convex,
+  // Its triangles alone, unantialiased: each px the fill's or not by its centre, so an edge is
+  // sharp at any scale and fills that touch leave no seam: a fixed widget's cells, bars and hovered
+  // outline (CV8b; ImGui drew the cells and bars with AddRectFilled).
+  Hard,
+};
+
 // A filled area: triangles with a colour at each vertex, and what drew them (its outline under
 // its rule and its paint) for the rasterizer and an antialiased edge.
 struct CanvasFill {
@@ -274,6 +289,9 @@ struct CanvasFill {
   bool gradient = false;
   CanvasGradient grad;
   double gt[3] = {0, 0, 0};
+  // Its edge (CanvasEdge). A gradient's triangles are drawn as they are, with no edge, unless it
+  // is Line.
+  CanvasEdge edge = CanvasEdge::Line;
 };
 // A hairline: one px wide at any scale.
 struct CanvasStroke {
@@ -430,6 +448,10 @@ private:
 std::vector<CanvasPrim> canvas_prims_in_box(const std::vector<CanvasPrim> &prims,
                                             const CanvasAffine &view_map);
 
+// A hash of everything a backend draws from the primitives (CanvasSpec::revision): equal for equal
+// primitives, and never 0. A backend keeps what it made from them while it stays.
+std::uint64_t canvas_geometry_hash(const std::vector<CanvasPrim> &prims);
+
 // ── hit testing (section 3.7) ───────────────────────────────────────────────────────────────────
 
 struct CanvasHit {
@@ -462,11 +484,16 @@ using CanvasImageLookup =
 // top first) over `background`: fills under their rule with an exact coverage at each pixel
 // (16 sub-scanlines, exact across), hairlines one px wide, pictures sampled at their nearest
 // texel. Texts are left to the caller (a terminal draws them as cells). w and h are clamped to
-// 1..4096; past a budget of work the rest is left out, with one warning in `*warns`.
+// 1..4096 (canvas_raster_side); past a budget of work (edges visited a sub-scanline, pixels
+// composited: 2^27, or `max_work` when it is less, a frame's worth for a UI thread) the rest is
+// left out, with one warning in `*warns`.
 std::vector<std::uint8_t> rasterize_canvas(const std::vector<CanvasPrim> &prims, int w, int h,
                                            const CanvasColor &background,
                                            const CanvasImageLookup &images = {},
-                                           std::vector<std::string> *warns = nullptr);
+                                           std::vector<std::string> *warns = nullptr,
+                                           std::size_t max_work = 0);
+// The largest side rasterize_canvas draws, px.
+constexpr int canvas_raster_side = 4096;
 
 // ── pieces, for tests and the rasterizer ────────────────────────────────────────────────────────
 

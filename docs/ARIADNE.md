@@ -656,9 +656,11 @@ A `plot:` widget is read-only too: a line graph of the comma-separated numbers a
 path or a computed expression), oldest first, between `lo` and `hi`. Leave them out (or give
 `lo` >= `hi`) and the range is fitted to the numbers. The text at `overlay` is its caption, and
 `height` its height in pixels (default 60). The host keeps the series (the conference's Avatar
-window plots the history `avatar_panel` publishes). ImGui draws a line plot that reads out the
-value under the mouse; a backend with none gets a text sparkline of the last 32 numbers with the
-newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
+window plots the history `avatar_panel` publishes). The core draws it on the canvas's primitives,
+so every backend that draws a canvas draws it the same: ImGui and the browser the line's width
+with its label after it, a terminal with colour a picture under its label. The value nearest the
+pointer is read out. A backend that draws no picture (a terminal without colour) gets a text
+sparkline of the last 32 numbers with the newest and the range (`[ _.-=+*#] 12.3 (1..30)`).
 
 A `chart:` widget draws curves to read a run by: several series, each with its own x, bands, gaps,
 markers, a log y axis and a play-head. It is read-only, beside `plot:` (which is unchanged), and a
@@ -717,14 +719,18 @@ cursor: Dec 08 14:45 UTC
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.
-- **ImGui** draws the axes and their ticks, the bands under the lines, the markers and the cursor,
-  and a legend for two or more series: clicking an entry hides or shows its series (the backend
-  keeps which, per chart). Hovering shows a crosshair and each shown series at its point nearest
-  the pointer, with its band. The canvas is the widget's item, so `tooltip:` and `on_click:` attach
-  to it.
-- **A terminal** (FTXUI, tvision; any backend without a chart of its own) prints a heading with the
-  x range (the time range on a time axis), one 32-column sparkline for each series on the shared axes (a space where a column has
-  no finite value), its newest value and its range, then a line for each marker and the cursor:
+- **Every backend that draws a canvas** draws the chart the core lays out on the canvas's
+  primitives: the axes and their ticks, the bands under the lines, the markers and the cursor, and
+  a legend for two or more series (on top, a line of its own; `legend: right`, a column beside the
+  plot). Clicking an entry hides or shows its series (the Runtime keeps which, per chart). Hovering
+  shows a crosshair and each shown series at its point nearest the pointer, with its band. ImGui
+  and the browser draw it natively; a terminal with colour (FTXUI, tvision, xterm.js) as a
+  picture with its texts as cells, where a click on a legend name and `pick:` work too. The canvas
+  is the widget's item, so `tooltip:` and `on_click:` attach to it.
+- **A terminal without colour** (and any backend that draws no picture) prints a heading with the
+  x range (the time range on a time axis), one 32-column sparkline for each series on the shared
+  axes (a space where a column has no finite value), its newest value and its range, then a line
+  for each marker and the cursor:
 
 ```text
 Loss (log y; step 0..4000)
@@ -784,24 +790,28 @@ with `(has? "heatmap")`. The cells come from a subtree at `bind`:
   to one of its ancestors' own values, moves the read lane's write generation for it. Until one
   does, a frame reads nothing but the pick's two keys. A subtree reached through a `link:` hole is
   read every frame, because a write to the link's target is signalled under the target's path.
-  `HeatmapSpec::revision` moves with each read, so a backend can keep what it derives from the
-  cells until then.
-- **ImGui** draws the column labels centred above their columns (cut to a cell's width), the row
-  labels right-aligned at the left, the cells and their text (black or white, whichever reads on
-  the cell), the marks, an outline round the picked cell and a fainter one round the hovered cell,
-  and the legend: the ramp as a bar with its stops' values, under the grid (as wide as it, at
-  least 120 px) or at its right (as tall as it, the high values up). The whole widget is one item,
-  so the tooltip attaches to it.
-- **A terminal** (FTXUI, tvision) draws each cell as columns on the ramp's colour, as wide as the
-  widest text (2 to 8), one column apart when `gap` > 0, and one row tall. A mark ends the cell in
-  `◥` (`*` without block glyphs) in the mark's colour, a cell with no value is a dim `·`, and the
-  picked cell's text is bold and underlined. The legend is a bar of colour under the grid with the
-  stops' values below it (a terminal has no room beside it, so `right` draws there too). The
-  pointer's cell is the hovered one, with its tooltip on the tooltip line. With a `pick:` or an
-  `on_click:`, the heatmap takes focus (Tab, a click). The arrows move a cursor cell, drawn
-  inverted, which is then the hovered one, and Enter or Space clicks it. Without its colours (the
-  cells and the bar are coloured spaces, the bar drawn here as `█`), the test's 2 x 2 heatmap
-  with a ramp from 0 to 20, a marked "ok" cell and a cell with no value is:
+  The drawing the core builds from the cells is kept until the next read, or until the heatmap's
+  look, legend, sizes or picked cell change.
+- **Every backend that draws a canvas** draws the heatmap the core lays out on the canvas's
+  primitives. ImGui and the browser draw it natively: the column labels centred above their
+  columns (cut to a cell's width), the row labels right-aligned at the left, the cells and their
+  text (black or white, whichever reads on the cell), the marks, an outline round the picked cell
+  and a fainter one round the hovered cell, and the legend: the ramp as a bar with its stops'
+  values, under the grid (as wide as it, at least 120 px) or at its right (as tall as it, the high
+  values up). A text on a cell smaller than a line is drawn as tall as the cell. The canvas is
+  the widget's one item, so the tooltip attaches to it.
+- **A terminal with colour** (FTXUI, tvision, xterm.js) draws it as a picture laid out on whole
+  cells, as cells whatever its graphics, its texts as cells. Each cell is columns on the ramp's
+  colour, as wide as the widest text (2 to 8), one column apart when `gap` > 0, and one row tall;
+  a row label past 32 columns is cut. A mark ends the cell in `◥` (`*`
+  without block glyphs) in the mark's colour, a cell with no value is a grey `·`, and the picked
+  cell's text is bold and underlined. The legend is a bar of colour under the grid with the stops'
+  values below it (a terminal has no room beside it, so `right` draws there too). The pointer's
+  cell is the hovered one, with its tooltip on the tooltip line. With a `pick:` or an `on_click:`,
+  the canvas takes focus (Tab, a click). The arrows move a cursor cell, drawn inverted, which is
+  then the hovered one, and Enter or Space clicks it. Without its colours (the cells and the bar
+  are coloured spaces, the bar drawn here as `█`), the test's 2 x 2 heatmap with a ramp from 0 to
+  20, a marked "ok" cell and a cell with no value is:
 
 ```text
 Links
@@ -812,9 +822,10 @@ b      ·
   0      10     20
 ```
 
-- **Any other backend** prints the label, a line of column labels, then a line for each row: its
-  label and each cell's text (else its value), `*` after a marked one and `.` for no value. With a
-  legend, a last line lists the stops (`legend: 0 #c0392b, 12.5 #e6a23c, 25 #27ae60`).
+- **A terminal without colour** (and any backend that draws no picture) prints the label, a line
+  of column labels, then a line for each row: its label and each cell's text (else its value), `*`
+  after a marked one and `.` for no value. With a legend, a last line lists the stops
+  (`legend: 0 #c0392b, 12.5 #e6a23c, 25 #27ae60`). It takes no pointer or keys.
 
 A `settings:` widget edits every key under a state subtree, so a panel of settings needs no
 widget per key. Each key's editor comes from its metadata: the comment and properties a binding
@@ -5304,7 +5315,9 @@ has loaded, or when it failed, nothing is drawn behind the content.
     40%, and the text is drawn in the terminal's own foreground unless the document coloured it.
     So text stays readable on any picture. Pixel protocols can't put text over pixels (Kitty's
     pictures are themselves cells, and Sixel and iTerm draw over the cells), so `behind` is
-    half-blocks whatever `--graphics` says.
+    half-blocks whatever `--graphics` says. A canvas's `background:` is not a container's: it is
+    the bottom of the canvas's own picture (§5.33), in pixels where the terminal has them, and its
+    texts' cells are left out of the picture.
   - **`banner`** draws the picture as a row `banner_rows` tall above the content instead, at full
     strength, and in Kitty, Sixel or iTerm pixels where the terminal has them (from the second
     frame, once the row's width is known).
@@ -8159,8 +8172,13 @@ to `at`. An application in a sandbox gets at most 2000 writes a frame through th
 
 **Speed.** The canvas reads again only the shapes that were written since the last frame, and
 builds again only those whose drawing changed: a shape whose `translate` alone changed is moved,
-not built again. Without a canvas of its own a backend draws the text form: the label, its size
-and count, and a line for each shape with a `tip` or a text, which picks that shape.
+not built again. A terminal (FTXUI, tvision's windows, `ari.html`) draws it as a picture,
+rasterized again only when what it shows changed: half-blocks, two pixels a cell, or the
+terminal's own pixels with kitty, Sixel or iTerm. Its texts are cells, in their styles, each line
+on the row it is hit on; a column is 8 canvas px and a row as many as keep a px square (16 on a
+cell twice as tall as wide). A press is hit at its cell's middle. Without colour, or with
+`terminal: text`, a backend draws the text form: the label, its size and count, and a line for
+each shape with a `tip` or a text, which picks that shape.
 
 ## 6. Composition: include / import / load
 
