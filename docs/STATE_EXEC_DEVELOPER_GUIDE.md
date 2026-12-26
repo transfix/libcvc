@@ -4458,6 +4458,20 @@ creates a deadlock:
 Always pair with a producer (another spawned process or the host)
 or check `msg-pending` first.
 
+A host's `run()` waits on purpose: a C++ host or pycvc may `post_message` or
+`post_control` from another thread, so an unbounded synchronous `run()` keeps
+waiting for that or for `stop()`, asleep
+([How the Schedulers Pick, Wait and Forget](#how-the-schedulers-pick-wait-and-forget)).
+`cvc exec` has no other thread, so nothing outside can ever send. It runs with a
+step bound it never reaches, which ends the run once only processes waiting with
+no time limit are left. It then says on stderr which process waits for what
+(`cvc exec: process 1 waits for msg nobody, and nothing can wake it`), and exits
+with status 1 if the script's own process is one of them. A forked child that
+fails is said too, as `cvc exec: process 2 failed: RuntimeError: ...`. A child
+killed by a limit is said the same way, but a kill the program asked for with
+`(kill pid)` is not. Neither changes the exit status. Before this, a child that
+failed before it sent left its parent waiting for good, with nothing said.
+
 ### 12.8 `sleep` Granularity Depends on the Scheduler Tick
 
 `sleep` records a wake-up time and suspends the process.  The process

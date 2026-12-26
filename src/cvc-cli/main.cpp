@@ -3449,8 +3449,11 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
 
   int pid = sched.execute(script, opts);
 
-  // Run the scheduler to completion
-  auto results = sched.run();
+  // Run the scheduler until no process can go on. The step bound is never reached: it is there
+  // because a bounded run() returns as soon as only processes waiting with no time limit are left
+  // (scheduler.h). An unbounded one would wait for a post or a stop() from another thread, which
+  // this command never makes, so a msg-recv that nothing sends to would wait forever.
+  sched.run_steps(std::numeric_limits<uint64_t>::max());
   auto result = sched.get_result(pid);
   if (result) {
     std::string output = cvc::state_exec::to_string(*result);
@@ -3466,6 +3469,29 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     if (cvc::state_exec::write_shard(coverage_dir, shard, &error).empty())
       std::cerr << "cvc exec: coverage: " << error << "\n";
   }
+  // The script's other processes (its forks): an error one didn't catch, or a limit that killed
+  // it, is said on stderr as the script's own is, but leaves the exit status alone. A kill that a
+  // program asked for ((kill pid)) is not reported.
+  const std::vector<cvc::state_exec::process_info> procs = sched.list_processes();
+  for (const cvc::state_exec::process_info &p : procs) {
+    if (p.pid == pid || !p.exit_error)
+      continue;
+    if (p.status == cvc::state_exec::process_status::failed)
+      std::cerr << "cvc exec: process " << p.pid << " failed: " << *p.exit_error << "\n";
+    else if (p.status == cvc::state_exec::process_status::killed &&
+             *p.exit_error != "killed_by_user" && *p.exit_error != "SIGKILL")
+      std::cerr << "cvc exec: process " << p.pid << " was killed: " << *p.exit_error << "\n";
+  }
+  // Then each process the run left waiting (for a message or a lock, with no time limit), which
+  // nothing could wake: the script's own one means it never finished, and the exit status is 1.
+  bool script_waits = false;
+  for (const cvc::state_exec::process_info &p : procs) {
+    if (p.status != cvc::state_exec::process_status::waiting)
+      continue;
+    std::cerr << "cvc exec: process " << p.pid << " waits for "
+              << p.waiting_on.value_or(std::string("something")) << ", and nothing can wake it\n";
+    script_waits = script_waits || p.pid == pid;
+  }
   // An error the script didn't catch, or a limit that killed it: said on stderr, and the exit
   // status is 1.
   if (info && (info->status == cvc::state_exec::process_status::failed ||
@@ -3478,7 +3504,7 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
               << "\n";
     return 1;
   }
-  return 0;
+  return script_waits ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------

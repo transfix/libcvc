@@ -2431,6 +2431,28 @@ TEST(SchedulerIdleTest, AStepBoundedRunWithStepsToSpareWaitsForTheSleeper) {
   EXPECT_LT(thread_cpu_seconds() - cpu0, 0.5 * wall) << "run() spun while the process slept";
 }
 
+// A step bound the run never reaches, given only so that it ends once nothing can wake what is
+// left (cvc exec's): the run waits for a sleeper, as an unbounded one does, then returns with a
+// message waiter still waiting, where an unbounded run would wait for a post or a stop().
+TEST(SchedulerIdleTest, AnUnreachableStepBoundWaitsForSleepersThenLeavesTheMessageWaiters) {
+  scheduler sched;
+  const int sleeper = sched.execute(std::string("(begin 1 2 7)"));
+  const int waiter = sched.execute(std::string("(begin 1 2 3)"));
+  sched.step();
+  sched.step();
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(sched.sleep(sleeper, 0.1));
+  ASSERT_TRUE(sched.receive_message(waiter, "nobody.sends"));
+  sched.run_steps(std::numeric_limits<uint64_t>::max());
+  const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  ASSERT_TRUE(sched.get_result(sleeper).has_value());
+  EXPECT_EQ(std::get<int64_t>(sched.get_result(sleeper)->v), 7);
+  EXPECT_GE(wall, 0.1) << "the sleeper ran before its deadline";
+  EXPECT_LT(wall, 5.0) << "the run waited on for the message waiter";
+  EXPECT_EQ(sched.get_process_info(waiter)->status, process_status::waiting);
+  EXPECT_EQ(sched.get_process_info(waiter)->waiting_on, "msg nobody.sends");
+}
+
 TEST(SchedulerIdleTest, RunStepsTakesTheStepsRunDoesWithoutTheResults) {
   scheduler a, b;
   for (scheduler *s : {&a, &b})
