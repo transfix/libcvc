@@ -114,6 +114,9 @@ struct state_link_report {
   std::string remote_device_key;
   double age_s = 0.0;         // since the connection opened
   double idle_s = 0.0;        // since the last inbound frame
+  // The silence the peer last asked this end to allow (Ping.quiet_ms: a hidden browser page), in
+  // seconds, before this end's own limit; 0 when it asks for none.
+  double quiet_s = 0.0;
   state_link_stats::counters stats;
   // A call connection's member (state_call_gate.h), once it has joined its call's room; null for
   // any other link.

@@ -255,6 +255,10 @@ int main(int argc, char **argv) {
   //                              closes, so its participant departs (default 10; 0 = never). Every
   //                              link is probed each 2 s, so only a peer gone without closing (a
   //                              crash behind NAT, a suspended phone) is silent that long
+  //   --idle-quiet-max-s N       the longest silence a WebSocket client may ask to be allowed
+  //                              (Ping.quiet_ms) in place of --idle-timeout-s: a browser page
+  //                              asks while it is hidden, as the browser may then hold it for
+  //                              seconds at a time (default 120; 0 = no client's ask counts)
   //   --scene default|large      the world the room starts in: cvc://worlds/default.ari (the 20 m
   //                              room) or cvc://worlds/large.ari (a 100 m plane of LOD meshes).
   //                              A --doc whose document has a scene: is the world instead
@@ -477,7 +481,8 @@ int main(int argc, char **argv) {
   bool devicePinsFlag = false; // --device-pins was given (even with no path)
   std::string adaptArg = "on", videoMaxArg = "full", videoFloorArg = "thumb", viewerKbpsArg = "0";
   std::string aoiVideoMaxArg = "0", mediaStallArg = "40", mediaDelayArg = "100",
-              admissionHoldArg = "2000", leaveGraceArg, idleTimeoutArg = "10";
+              admissionHoldArg = "2000", leaveGraceArg, idleTimeoutArg = "10",
+              idleQuietMaxArg = "120";
   std::string laneListen, laneAdvertise, laneMediaArg = "off";
   std::string avatarEnergyArg, avatarEmptyArg; // "": the world's
   std::string simHzArg;                        // --sim-hz ("": the world's)
@@ -558,6 +563,8 @@ int main(int argc, char **argv) {
       leaveGraceFlag = true;
     } else if (!std::strcmp(a, "--idle-timeout-s"))
       idleTimeoutArg = next("");
+    else if (!std::strcmp(a, "--idle-quiet-max-s"))
+      idleQuietMaxArg = next("");
     else if (!std::strcmp(a, "--scene")) {
       scene = next("default");
       sceneFlag = true;
@@ -705,13 +712,15 @@ int main(int argc, char **argv) {
        !check_choice("--avatar-empty", avatarEmptyArg, {"rest", "stop"})))
     return 2;
   long aoiVideoMaxN = 0, mediaStallMs = 40, mediaDelayMs = 100, admissionHoldMs = 2000,
-       leaveGraceS = -1, idleTimeoutS = 10; // leaveGraceS -1: the document's, else 300
+       leaveGraceS = -1, idleTimeoutS = 10, // leaveGraceS -1: the document's, else 300
+      idleQuietMaxS = 120;
   if (!check_count("--aoi-video-max", aoiVideoMaxArg, aoiVideoMaxN) ||
       !check_count("--media-stall-ms", mediaStallArg, mediaStallMs) ||
       !check_count("--media-delay-ms", mediaDelayArg, mediaDelayMs) ||
       !check_count("--admission-hold-ms", admissionHoldArg, admissionHoldMs) ||
       (leaveGraceFlag && !check_count("--leave-grace-s", leaveGraceArg, leaveGraceS)) ||
-      !check_count("--idle-timeout-s", idleTimeoutArg, idleTimeoutS))
+      !check_count("--idle-timeout-s", idleTimeoutArg, idleTimeoutS) ||
+      !check_count("--idle-quiet-max-s", idleQuietMaxArg, idleQuietMaxS))
     return 2;
   long viewerKbps = 0, callResultMax = 0, clientsMax = 0, clientLogMax = 0;
   if (!check_count("--viewer-kbps-max", viewerKbpsArg, viewerKbps) ||
@@ -1735,6 +1744,7 @@ int main(int argc, char **argv) {
   ws_tp.set_relay_requires_interest(relayGate); // as on the gRPC side, both legs of the bridge
   ws_tp.set_backfill_on_connect(!trimJournal);
   ws_tp.set_admission_hold(std::chrono::milliseconds(holdMs));
+  ws_tp.set_max_quiet(std::chrono::seconds(idleQuietMaxS)); // a hidden page's ask, up to this
   ws_tp.set_inbound_gate(bindGate);
   ws_tp.set_auth_config({roomToken, std::string()});
 #ifdef CVC_ARIADNE_PYTHON

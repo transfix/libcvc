@@ -149,7 +149,39 @@ public:
   // never seen for such a ghost; the Ping/Pong probe keeps a quiet live one from looking idle. Call
   // periodically. In a browser it closes and deletes a silent link's socket, so its client dials
   // again. Returns how many connections were erased this call.
+  //
+  // A peer that asked for a quiet allowance (below) is kept until it has been silent for the larger
+  // of `timeout` and its ask, the ask taken up to max_quiet(). In a browser, a link is judged only
+  // by time the page itself ran: while the page is hidden (and for kShownGraceS after it is shown
+  // again) the page's own ask stands in for `timeout`, and a call that comes more than
+  // kStalledS after the one before it (the page was held, so its link's messages may still be
+  // waiting for it) only notes the time.
   std::size_t reap_idle(std::chrono::milliseconds timeout) override;
+
+  // Quiet allowances (Ping.quiet_ms). A browser holds a hidden page's main thread, which answers
+  // this transport's Pings, for seconds at a time (its timers are throttled and its frames come
+  // late), so a hidden page asks its relay to take it as alive through a longer silence, and the
+  // relay keeps its link. The ask rides each Ping (the link probe must be on: ping_interval > 0);
+  // a changed ask is sent at once.
+  //   set_quiet_allowance: what this end asks its peers to allow from now on (0: nothing). In a
+  //     browser the transport also asks for kHiddenQuiet by itself while its page is hidden
+  //     (document.hidden, checked each pump_all), and the larger ask is sent.
+  //   set_max_quiet: the most a peer's ask extends reap_idle's timeout on this end (default
+  //     kDefaultMaxQuiet; 0 honours no ask). arisrv's --idle-quiet-max-s.
+  static constexpr std::chrono::milliseconds kHiddenQuiet{std::chrono::hours(1)};
+  static constexpr std::chrono::milliseconds kDefaultMaxQuiet{std::chrono::minutes(2)};
+  static constexpr double kShownGraceS = 10.0;
+  static constexpr double kStalledS = 2.5;
+  void set_quiet_allowance(std::chrono::milliseconds quiet);
+  std::chrono::milliseconds quiet_allowance() const noexcept {
+    return std::chrono::milliseconds(_quiet_ask_ms.load(std::memory_order_relaxed));
+  }
+  void set_max_quiet(std::chrono::milliseconds max) noexcept {
+    _max_quiet_ms.store(max.count() > 0 ? max.count() : 0, std::memory_order_relaxed);
+  }
+  std::chrono::milliseconds max_quiet() const noexcept {
+    return std::chrono::milliseconds(_max_quiet_ms.load(std::memory_order_relaxed));
+  }
 
   // Relay reliability: bring EVERY connection up to date with the current shard snapshot (not just
   // a new one, the way admit does). A client-to-client live re-fan is single-shot with no retry, so
@@ -476,6 +508,18 @@ private:
   void ping_loop();
   std::atomic<std::int64_t> _next_ping_ns{0};
   std::atomic<bool> _ping_started{false};
+
+  // Quiet allowances (set_quiet_allowance, set_max_quiet). _quiet_ask_ms is the host's ask; the
+  // ask sent is the larger of it and, in a browser, the hidden page's (_hidden_ask_ms, from
+  // note_page_visibility at each pump_all). _shown_at_ns is when a hidden page was seen shown
+  // again, and _last_reap_ns when reap_idle last ran (a browser's stall check).
+  std::uint32_t quiet_ask_ms() const noexcept;
+  void note_page_visibility();
+  std::atomic<std::int64_t> _quiet_ask_ms{0};
+  std::atomic<std::int64_t> _hidden_ask_ms{0};
+  std::atomic<std::int64_t> _max_quiet_ms{kDefaultMaxQuiet.count()};
+  std::atomic<std::int64_t> _shown_at_ns{0};
+  std::atomic<std::int64_t> _last_reap_ns{0};
 
   struct impl;
   std::unique_ptr<impl> _impl;

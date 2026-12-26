@@ -11086,6 +11086,27 @@ relay:
   names the relay with `"flags": ["--relay", "{ws_origin}/<path>"]` and takes a room token from
   the URL's fragment (`"fragment_env": {"token": "CVC_ARIADNE_ROOM_TOKEN"}`), or the document
   signs in and joins with `token: oidc:NAME`.
+- **A page in a background tab** keeps its relay links (libcvc 4.0.24). The browser may hold a
+  hidden page's main thread for seconds at a time. In Chrome the page then answered its relay's
+  link probes 4 to 9 s late, in bursts, and a relay closes a link silent for 10 s
+  (`arisrv --idle-timeout-s`). What a hidden page keeps:
+  - **Its links.** Hidden, the page asks each relay for quiet: its link probes carry
+    `Ping.quiet_ms` (an hour), and once it is shown again they ask for none. arisrv honours the
+    ask in place of `--idle-timeout-s`, up to `--idle-quiet-max-s` (120 s by default; 0 honours
+    none). So a hidden page that never answers again (its laptop closed) departs after 2 min, not
+    10 s. A relay from libcvc 4.0.23 or before takes no ask, and still closes a hidden page's
+    link once it falls 10 s silent.
+  - **Its own patience.** The page itself closes a link that has sent it nothing for 10 s, and
+    dials again. While it is hidden, and for its first 10 s shown again, it waits an hour
+    instead. A frame that runs more than 2.5 s after the last one closes nothing: the browser
+    held the page, so the silence was the page's own.
+  - **Its document.** Hidden, the page's frames run about once a second (the browser's hold on
+    its timers), and `on_tick` with them. So do a document's `room-call-async` heartbeats, such
+    as arirov's `rov_here` every 5 s. After a tab has been hidden 5 min, Chrome wakes its timers
+    only once a minute. A message on a relay link then wakes the next frame, at most once a
+    second, and a relay probes each link every 2 s.
+  - **Not its pictures.** The browser shows none of its frames. On a link its voices go on and
+    its camera pauses (§9.8.11).
 - **Conference mode first.** In `arigl`, `CVC_ARIADNE_RELAY` (its conference client) holds
   the link to the relay when it is set: a `relay:` block is then read and not joined, and
   `--relay` is ignored, with a note.
