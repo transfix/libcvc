@@ -242,8 +242,9 @@ focus in its windows (F4); with no window of its own, the main view keeps the fo
 application (F0) until the user's next act. Under `override: ask`, the user's *Allow* is F1.
 
 The same test applies to a mounted application's own windows (a `load:` with no `menubar:` of its
-own is part of the application that loads it: section 9, finding 7). While it has no focus and fails
-the test, as each window opens (one already showing stays as it is: section 9, finding 6):
+own and no `delegate.keys` is part of the application that loads it: section 9, finding 7). While it
+has no focus and fails the test, as each window opens (one already showing stays as it is: section
+9, finding 6):
 
 - a raise of one of its windows (`tree.<id>.raise` in its scope, whoever writes it, or a maximize,
   which brings the window forward) lifts the window without the focus;
@@ -1031,24 +1032,25 @@ beside its input pump (master:src/arigl/main.cpp:2644-2665).
 - **FTXUI (ari).** It reports `focus_win` (master:src/cvc/ariadne/ftxui_backend.cpp:1459, 2729,
   3629, 3702-3707). A click outside every window already clears it and reaches the document unmarked
   (2793-2795). `focus_main_view()`, unhosted, clears `focus_win` and calls `set_focus("")`, which
-  blurs and commits the focused field (1954-1964); hosted, it asks the host
-  (`take_main_view_focus()`). A `focus_win` naming a window not drawn this frame is cleared at the
-  frame's end, so the Runtime's successor takes over. `main_view_focused()` is true once after the
-  host's `set_window_focus("", ...)` replaces a window that was drawn in the last frame (6149-6152);
-  a `""` that follows the focused window's close is not one, and F4a's successor takes over, nor is
-  the host's answer to the Runtime's own ask (section 9, finding 8). FTXUI gets its own
-  `begin_menu_with`, which draws the attention mark after the title in the bar and the cascade,
-  outside the title it keys open menus by (its `##` handling is partial, 5027-5028).
-  `next_window_unfocused()` does nothing: a window FTXUI opens takes no focus.
+  blurs and commits the focused field (1954-1964), a window's field only (section 9, finding 14);
+  hosted, it asks the host (`take_main_view_focus()`). A `focus_win` naming a window not drawn this
+  frame is cleared at the frame's end, so the Runtime's successor takes over. `main_view_focused()`
+  is true once after the host's `set_window_focus("", ...)` replaces a window that was drawn in the
+  last frame (6149-6152); a `""` that follows the focused window's close is not one, and F4a's
+  successor takes over, nor is the host's answer to the Runtime's own ask (section 9, finding 8).
+  FTXUI gets its own `begin_menu_with`, which draws the attention mark after the title in the bar
+  and the cascade, outside the title it keys open menus by (its `##` handling is partial,
+  5027-5028). `next_window_unfocused()` does nothing: a window FTXUI opens takes no focus.
 - **tvision (hosting FTXUI).** It reports `desk->current`
   (master:src/cvc/ariadne/tvision_backend.cpp:503-516). A `main_focus` flag, set by
   `take_main_view_focus()` and by a press its background took (483-500, 589-598), makes `tell_focus`
   report no window; tvision selecting a window (a click it used, `hw.raise`'s `select()` at 566-567)
   clears it, but its reselection as a sync destroys the current window does not (section 9, finding
-  11), and a press counts only when the App is the top view (finding 12). Hosted `raise_next_window`
-  still does nothing (`raise_behind` is false, master:src/cvc/ariadne/ftxui_backend.cpp:3020), so a
-  raise behind a prompt leaves the window where it is, as transfix/libcvc#2042 already says. The
-  attention mark is FTXUI's, in tvision's menu bar.
+  11), and a press counts only when the App is the top view (finding 12), and reaches the Runtime
+  whatever tvision reported before (finding 15). Hosted `raise_next_window` still does nothing
+  (`raise_behind` is false, master:src/cvc/ariadne/ftxui_backend.cpp:3020), so a raise behind a
+  prompt leaves the window where it is, as transfix/libcvc#2042 already says. The attention mark is
+  FTXUI's, in tvision's menu bar.
 - **Terminals.** On master nothing can be in front on one (shell doc 350-352), so F1's main-view
   half, F4b and F7's camera do not arise there; F3 to F6 apply as on any host. CV6 brings a canvas
   in front to terminals, and SH20b its tests (5.8).
@@ -1372,9 +1374,9 @@ resolved here:
 ## 9. Found in the build
 
 The build (transfix/libcvc#2134) found five places where this design was wrong or silent (1-5), and
-its review found eight more (6-13). Each was fixed in the code to the rules of section 3, and the
-places above that they change point here. Where the design was silent (6-8), the fix follows its
-evident intent.
+its review found eight more (6-13). A check of those fixes found two more (14, 15) and corrected 7,
+8, 10 and 13. Each was fixed in the code to the rules of section 3, and the places above that they
+change point here. Where the design was silent (6-8, 14, 15), the fix follows its evident intent.
 
 1. **The focus history starts with the main view.** 5.3's Impl state did not say what
    `focus_history_` holds at start. Empty, it never holds the focus every document starts with, the
@@ -1419,14 +1421,17 @@ evident intent.
    entry. So a component's modal window, opened by its own application's program while that
    application had the focus, never showed, and its plain window asked for attention; on master
    both opened with the focus. A `load:` with a `menubar:` of its own is an application (guide
-   §5.25, as the Windows menu lists it); any other is a module of the application or document that
-   loads it, and F2 counts its windows and its input as that one's (`focus_app_of`).
+   §5.25, as the Windows menu lists it), and so is one that holds `delegate.keys`, since keys go to
+   the focused application (ARIADNE_SHELL.md 4.6); any other is a module of the application or
+   document that loads it. The focus rules count its windows, its input, its attention mark and its
+   place in the history as that one's (`focus_app_of`): a click on its window gives that
+   application the focus and clears its mark.
 8. **The host's answer to the Runtime's own ask is no press.** Hosted in tvision, FTXUI answers
    `focus_main_view` by reporting no window (`set_window_focus("")`) after a window was drawn, and
    F3 read that as a press on the main view: `(app-focus)` of an application with no window open
    ended on `main`, not `none`. The answer due after the Runtime's own ask is not the user's
-   (`main_answer_due`), and a hosted `focus_main_view` blurs FTXUI's focused field, as it does
-   unhosted, so typing no longer reaches it.
+   (`main_answer_due`), and a hosted `focus_main_view` blurs FTXUI's focused field in a window, as
+   it does unhosted, so typing no longer reaches it (a field of the main view's own keeps it: 14).
 9. **The scene window coming back asks for no attention.** When an application leaves the main
    view (F4b), its scene window comes back, and F2 counted it as a window the application opens:
    with another application focused, it asked for attention that nothing cleared. The scene window
@@ -1435,6 +1440,8 @@ evident intent.
     reappears, so after the full-screen view the last one drawn had ImGui's focus, against F4. In
     the first frame after it, the window with the Runtime's focus is raised and the others are
     begun unfocused; with the focus not on a window, the backend is told `focus_main_view` again.
+    The window raised with the focus lifts the sheet and the ask back over it, as taking the focus
+    does (F0).
 11. **tvision's own reselection is not the user's pick.** 5.4 counted a close's reselection among
     what clears `main_focus`. When a sync destroys the current window, tvision selects another;
     clearing the flag then reported that window, and F4a's pass-on to the main view ended on it.
@@ -1446,3 +1453,17 @@ evident intent.
 13. **The tmux test starts from the main view.** On tvision a window opens selected, so test 30's
     click on its window proved nothing. The test presses the bare desktop first, then clicks the
     window, and adds a menu's item over the desktop (12) and the focused window closing (11).
+    Before its first press it waits for the focus the document starts with (tvision: the window it
+    selects as it inserts it; FTXUI: the main view): a press before tvision's first report of that
+    window raced it.
+14. **The main view's own field keeps the focus.** Item 8's blur took the focus from a field drawn
+    outside every window too. On tvision such a field is on the desktop's background view; a press
+    on it gives the main view the focus (F3), and `focus_main_view`, answering that press, blurred
+    the field just clicked, so keys reached no field. Giving the main view the focus blurs a
+    window's field only; a field of the main view's own keeps it.
+15. **The host says when its main view is pressed.** F3's press on the main view reached the
+    Runtime only as the host's move from a drawn window to none. On tvision a press on the bare
+    desktop feeds nothing to the document, so once the host had reported no window already (an
+    application given the focus with no window of its own, F1), no press could take the focus to the
+    main view. tvision tells the backend of every press on its desktop (`main_view_pressed`),
+    whatever it reported before.
