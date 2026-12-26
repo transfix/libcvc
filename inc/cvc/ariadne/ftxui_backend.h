@@ -35,7 +35,7 @@
 // 8x16) and converts back when it reports geometry (window_geometry, grid_tracks, item_pointer). A
 // layout persisted under one backend therefore stays meaningful under the other. The terminal's
 // REAL cell size in pixels (terminal_graphics()) is only a rasterizer parameter for the pixel image
-// modes; it never changes the layout.
+// modes; it never changes the layout, except a canvas's rows (canvas()), which keep its px square.
 //
 // Optional: compiled with the real FTXUI only when libcvc is built with it (CVC_ARIADNE_FTXUI, via
 // find_package(ftxui)); otherwise every method is an inert stub and available() is false, so libcvc
@@ -188,6 +188,20 @@ public:
   // with a pick or an on_click it takes focus, the arrows move a cursor cell and Enter or Space
   // clicks it.
   HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec) override;
+  // Kind::Canvas (docs/roadmap/ARIADNE_CANVAS.md, CV3): the shapes as a picture of the box's cells
+  // (half-blocks, or Kitty / Sixel / iTerm2 pixels), rasterized again only when what it shows
+  // changed and only in a walk that is drawn; its texts as cells over it, upright. The box's px: a
+  // column is cell_px_w px and a row as many as keep a px square on the screen (cell_px_w times the
+  // real cell's height over its width), so a circle stays round; the pointer, a press, a drag and
+  // the release over it are reported in those px. A mono terminal and `terminal: text` keep the
+  // core's text form.
+  CanvasEvent canvas(const char *label, const CanvasSpec &spec) override;
+  // A text's width: its cells, cell_px_w px each; a line is a canvas row.
+  std::array<float, 2> measure_text(const std::string &text, float size_px) const override;
+  float canvas_text_size() const override;    // a row at line height 1.2
+  void text_rgb(float rgb[3]) const override; // a grey that draws in the terminal's own colour
+  // How many times a canvas was rasterized (a test's counter: an unchanged one is not).
+  std::uint64_t canvas_rasters() const;
   // Kind::Table: a header in bold. A sortable one is a stop in Tab order: a click, or Enter or
   // Space while it has focus (it is inverted then), sorts by it.
   bool table_header(const std::string &label, int dir, bool sortable) override;

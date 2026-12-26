@@ -366,8 +366,10 @@ TEST_F(StateTreeIntrinsicsTest, AtomicUpdatesKeepATypeTheValueFits) {
   call("state-swap", {std::string("c.b"), std::string("0")});
   EXPECT_EQ(type_of("c.b"), "bool");
   call("state-swap", {std::string("c.b"), value_t(true)});
-  EXPECT_EQ(root("c.b").value(), "true");
-  EXPECT_EQ(type_of("c.b"), "std::string") << "#t stores as true, not a bool's 1";
+  EXPECT_EQ(root("c.b").value(), "1") << "#t on a bool node stores its 1";
+  EXPECT_EQ(type_of("c.b"), "bool");
+  call("state-swap", {std::string("c.b"), std::string("true")});
+  EXPECT_EQ(type_of("c.b"), "std::string") << "the text true is text: only a bool takes 1";
 
   root("c.u").value(5u);
   EXPECT_TRUE(std::get<bool>(
@@ -382,6 +384,41 @@ TEST_F(StateTreeIntrinsicsTest, AtomicUpdatesKeepATypeTheValueFits) {
   call("state-swap", {std::string("c.s"), std::string("7")});
   call("state-swap", {std::string("c.s"), std::string("8")});
   EXPECT_EQ(type_of("c.s"), "std::string") << "text stays text";
+}
+
+// A bool in state-cas and state-swap takes the form the node's type keeps it in: 1 or 0 on a bool
+// node, which stays a bool, and true or false on a text node, as state-set stores it.
+TEST_F(StateTreeIntrinsicsTest, AtomicBoolsTakeTheNodesForm) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  const auto type_of = [&](const char *path) { return root(path).valueTypeName(); };
+  const auto cas = [&](const char *path, value_t expected, value_t desired) {
+    return std::get<bool>(
+        call("state-cas", {std::string(path), std::move(expected), std::move(desired)}).v);
+  };
+  root("f.b").value(false);
+  ASSERT_EQ(type_of("f.b"), "bool");
+  EXPECT_TRUE(cas("f.b", value_t(false), value_t(true))) << "#f matches a bool node's 0";
+  EXPECT_EQ(root("f.b").value(), "1");
+  EXPECT_EQ(type_of("f.b"), "bool");
+  EXPECT_FALSE(cas("f.b", value_t(false), value_t(true))) << "it holds 1 now";
+  EXPECT_TRUE(cas("f.b", value_t(true), value_t(false)));
+  EXPECT_EQ(root("f.b").value(), "0");
+  EXPECT_EQ(type_of("f.b"), "bool");
+  EXPECT_EQ(std::get<std::string>(call("state-swap", {std::string("f.b"), value_t(true)}).v), "0");
+  EXPECT_EQ(root("f.b").value(), "1");
+  EXPECT_EQ(type_of("f.b"), "bool");
+
+  // On a text node a bool is true or false, as state-set stores it.
+  root("f.t").value(std::string("false"));
+  EXPECT_TRUE(cas("f.t", value_t(false), value_t(true)));
+  EXPECT_EQ(root("f.t").value(), "true");
+  EXPECT_EQ(type_of("f.t"), "std::string");
+
+  // A node whose type doesn't take a bool becomes text, as for any value its type doesn't take.
+  root("f.i").value(3);
+  call("state-swap", {std::string("f.i"), value_t(true)});
+  EXPECT_EQ(root("f.i").value(), "true");
+  EXPECT_EQ(type_of("f.i"), "std::string");
 }
 
 TEST(StateInspect, TypedValueText) {

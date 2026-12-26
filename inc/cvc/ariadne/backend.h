@@ -494,7 +494,9 @@ struct CanvasSpec {
   std::unordered_map<std::string, std::string> pictures;
   bool has_background = false;
   Backdrop background;        // spec §10.2's, behind the shapes (fills the box)
-  std::uint64_t revision = 0; // moves when, and only when, the geometry changed
+  // canvas_geometry_hash of the prims: it moves when, and only when, what they draw changed (a
+  // shape that follows a link moves it only when its value did). Compare it, never order it.
+  std::uint64_t revision = 0;
   bool interactive = false;   // a handler, pick: or pointer: wants the pointer
   CanvasTerminal terminal = CanvasTerminal::Picture; // what a terminal draws
   int selected = -1; // the shape pick: names (an index into geo->shapes), -1 none
@@ -521,6 +523,8 @@ struct CanvasEvent {
   bool drag_ended = false;          // the press ended this frame
   int button = 0;                   // from 1; 0 for none
   int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
+  // What went wrong drawing it, for the core to warn of once: the rasterizer ran out of work.
+  std::string warning;
 };
 
 // A rich text run's style (§5.20 `runs:`), bits of TextRun::style. A backend draws what it can of

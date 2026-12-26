@@ -19,6 +19,11 @@
 //   batch      one sprites batch of 10,000 instances, its `at` written once a frame and read
 //              back through the state tree (the write, the read, the build, the map into px)
 //   paragraph  a text of 1000 runs wrapped at 400 px, laid out anew each frame
+//   raster     the coverage rasterizer as a terminal runs it when a canvas changed (CV3): the
+//              still shapes, and a sprites batch of 10,000, mapped into a box and rasterized with
+//              a terminal's budget at its sizes: 80 x 48 (half-blocks, 80 x 24 cells), 800 x 480
+//              (Kitty, 10 x 20 px cells), 1448 x 724 (Kitty's million-pixel cap) and 1920 x 1080
+//              (Sixel, which has no cap); at most 20 frames each
 //
 //   canvas_bench [--frames N] [--smoke]
 //
@@ -27,6 +32,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/canvas.h>
@@ -266,6 +272,89 @@ int paragraph(int frames, int count) {
   return 0;
 }
 
+int raster(int frames, int count, int sprites) {
+  std::vector<CanvasShape> shapes;
+  for (int i = 0; i < count; ++i)
+    shapes.push_back(mixed(i));
+  std::string at;
+  for (int i = 0; i < sprites; ++i)
+    at += num((i % 100) * 6.0) + "," + num((i / 100) * 6.0) + " ";
+  const std::vector<CanvasShape> batch = {parsed("s", {{"kind", "sprites"},
+                                                       {"src", "sheet"},
+                                                       {"sheet", "4,2"},
+                                                       {"w", "8"},
+                                                       {"h", "8"},
+                                                       {"frames", "0 1 2 3 4 5 6 7"},
+                                                       {"at", at}})};
+  // The sheet: 4 x 2 cells of 8 x 8 px, a checker of two colours.
+  std::vector<std::uint8_t> sheet(32 * 16 * 4);
+  for (int y = 0; y < 16; ++y)
+    for (int x = 0; x < 32; ++x) {
+      std::uint8_t *p = &sheet[static_cast<std::size_t>(y * 32 + x) * 4];
+      const bool on = ((x / 4) + (y / 4)) % 2 == 0;
+      p[0] = on ? 230 : 40;
+      p[1] = 120;
+      p[2] = on ? 40 : 230;
+      p[3] = 255;
+    }
+  const CanvasImageLookup lookup = [&](const std::string &name, int &w, int &h,
+                                       const std::uint8_t *&px) {
+    if (name != "sheet")
+      return false;
+    w = 32;
+    h = 16;
+    px = sheet.data();
+    return true;
+  };
+  struct Box {
+    const char *what;
+    int w, h;
+  };
+  const Box boxes[] = {{"half-blocks", 80, 48},
+                       {"kitty", 800, 480},
+                       {"kitty cap", 1448, 724},
+                       {"sixel", 1920, 1080}};
+  const std::size_t budget = std::size_t(1) << 24; // FtxuiBackend's: a frame's worth
+  frames = std::min(frames, 20);
+  for (const Box &b : boxes) {
+    const CanvasAffine map = canvas_view_map(static_cast<float>(b.w), static_cast<float>(b.h),
+                                             {0, 0, 640, 640}, CanvasFit::Contain, false);
+    CanvasBuildOptions opt;
+    opt.px_per_unit = map.max_scale();
+    std::vector<std::string> warns;
+    const CanvasGeometry still_g = build_canvas(shapes, opt, warns);
+    const CanvasGeometry batch_g = build_canvas(batch, opt, warns);
+    if (!warns.empty())
+      return fail(warns.front().c_str());
+    const struct {
+      const char *what;
+      const CanvasGeometry *g;
+    } cases[] = {{"shapes", &still_g}, {"sprites", &batch_g}};
+    for (const auto &c : cases) {
+      Times into, ras;
+      bool cut = false;
+      for (int f = 0; f < frames; ++f) {
+        Clock::time_point t0 = Clock::now();
+        const std::vector<CanvasPrim> prims = canvas_prims_in_box(c.g->prims, map);
+        into.ms.push_back(ms_since(t0));
+        std::vector<std::string> w;
+        t0 = Clock::now();
+        const std::vector<std::uint8_t> px =
+            rasterize_canvas(prims, b.w, b.h, CanvasColor{0, 0, 0, 0}, lookup, &w, budget);
+        ras.ms.push_back(ms_since(t0));
+        cut = cut || !w.empty();
+        if (px.size() != static_cast<std::size_t>(b.w) * b.h * 4)
+          return fail("raster: the picture is not the box's size");
+      }
+      std::printf("raster: %d %s at %d x %d (%s), %d frames%s\n", c.g == &still_g ? count : sprites,
+                  c.what, b.w, b.h, b.what, frames, cut ? ", cut short at the budget" : "");
+      into.print("into px");
+      ras.print("raster");
+    }
+  }
+  return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -288,5 +377,6 @@ int main(int argc, char **argv) {
   bad += moved(frames, 2000 / k);
   bad += batch(frames, 10000 / k);
   bad += paragraph(frames, 1000 / k);
+  bad += raster(frames, 4096 / k, 10000 / k);
   return bad == 0 ? 0 : 1;
 }

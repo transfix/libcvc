@@ -3933,8 +3933,12 @@ in the drawing's own units and the shape under it.
 - No `bind:` warns, and the widget draws a line saying so. A `fit:`, `terminal:`, `size:`,
   `fill:` or `view:` not known warns, and the default applies. A leaf that does not parse warns
   once and takes its default; a geometry leaf that does not parse leaves its shape out.
-- `terminal:` is `picture` (the default) or `text`. Without a canvas of its own, the backend
-  draws its text form: the label, `canvas WxH, N shapes`, then a line per shape with a `tip` or a
+- `terminal:` is `picture` (the default) or `text`. The terminal backends draw `picture` as
+  the core's raster of it: half-blocks, or the terminal's pixels (kitty, Sixel, iTerm), its
+  texts as cells, a column 8 px and a row as many px as keep a px square; a cell nothing was
+  drawn in shows what is under the canvas, and a press is hit at its cell's middle. With `text`,
+  on a terminal without colour, or on a backend without a canvas of its own, the backend draws
+  the text form: the label, `canvas WxH, N shapes`, then a line per shape with a `tip` or a
   `text`, at most 32, then `... and N more`; with a handler, `pick:` or `pointer:`, each line is a
   button that picks its shape.
 
