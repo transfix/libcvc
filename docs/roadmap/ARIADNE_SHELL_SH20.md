@@ -242,9 +242,9 @@ focus in its windows (F4); with no window of its own, the main view keeps the fo
 application (F0) until the user's next act. Under `override: ask`, the user's *Allow* is F1.
 
 The same test applies to a mounted application's own windows (a `load:` with no `menubar:` of its
-own and no `delegate.keys` is part of the application that loads it: section 9, finding 7). While it
-has no focus and fails the test, as each window opens (one already showing stays as it is: section
-9, finding 6):
+own is part of the application that loads it here, whether or not it holds `delegate.keys`: section
+9, finding 7). While it has no focus and fails the test, as each window opens (one already showing
+stays as it is: section 9, finding 6):
 
 - a raise of one of its windows (`tree.<id>.raise` in its scope, whoever writes it, or a maximize,
   which brings the window forward) lifts the window without the focus;
@@ -754,6 +754,9 @@ application in front gets every rule with no more code.
 
 - `focus_main_view()`: from the next frame no window has the keyboard focus, until a window takes
   it (a click, `focus_next_window`).
+- `focus_no_window()`: an application holds the focus on no window (F1): as `focus_main_view()`,
+  and no field of the main view's own keeps it either. Its default calls `focus_main_view()`
+  (section 9, finding 14).
 - `main_view_focused()`: true once after the host moved its focus to no window by the user's act
   (hosted FTXUI's host saying so). Read once a frame.
 - `next_window_unfocused()`: the next window begun does not take the focus as it appears.
@@ -842,8 +845,8 @@ backend (F0).
   the sheet or the ask showing, it also lifts that over the windows it raised, its raise path in
   `raise_behind_` so it takes no focus, as `bring_to_front`'s behind mode does (14903-14906). With
   nothing raised, `activate_main(sub)` when `sub` is the front, else `focus_on_ = None` with
-  `focused_app_ = sub`, `backend->focus_main_view()`, `sub` erased from `attention_` and `None`
-  (with `sub`) pushed on the history.
+  `focused_app_ = sub`, `backend->focus_no_window()` (section 9, finding 14), `sub` erased from
+  `attention_` and `None` (with `sub`) pushed on the history.
 - `may_take_focus(sub)`: F2's four conditions, from `OpenGate::input` and
   `OpenGate::kInputWindow` (master:src/cvc/ariadne/ariadne.cpp:1932-1958, 1947, 1957),
   `opened_serial_[sub] == input_serial_`, and `focus_on_ == Main` with `focused_app_` and
@@ -855,7 +858,7 @@ backend (F0).
   `focus_window_`, with `focus_on_ = Window` and `focused_app_` its application, which leaves
   `attention_`, and the sheet or the ask showing is lifted over it as `activate_app` lifts it; a
   `None` entry sets `focus_on_ = None` and `focused_app_` to its application and calls
-  `backend->focus_main_view()` (`activate_main` instead, when that application is the front); `Main`
+  `backend->focus_no_window()` (`activate_main` instead, when that application is the front); `Main`
   calls `activate_main` for the front application, or for none while it is in `attention_`. With
   nothing left, `activate_main` likewise. Called after `release_front` and the process's close,
   never before.
@@ -904,9 +907,9 @@ backend (F0).
    in which this `end_frame_focus` called `focus_main_view()` (`activate_main`, or a move to no
    window): the backend drops its window focus only from the next frame. Taking it sets
    `focus_on_ = Window`, `focus_window_ = R`, `focused_app_ = app_of(R)`, pushes `R` on the history,
-   clears its application's attention, and moves `scene_focus_` as now (13243-13246). While the
-   sheet or the ask shows and `R` is not it, the sheet or the ask is lifted back over `R` (its raise
-   path into `raise_behind_`).
+   clears its application's attention, and moves `scene_focus_` as now (13243-13246), to the
+   window's own mount (section 9, finding 7). While the sheet or the ask shows and `R` is not it,
+   the sheet or the ask is lifted back over `R` (its raise path into `raise_behind_`).
 6. With `focus_on_` `Window` and no window taken in step 5: while `focus_window_` is still drawn,
    nothing changes (F3: the host's UI took the focus, or the backend reports none); once it is not
    drawn and no raise of it that the Runtime wrote is still waiting, `pass_focus_on("")` (F4a). With
@@ -1033,11 +1036,12 @@ beside its input pump (master:src/arigl/main.cpp:2644-2665).
   3629, 3702-3707). A click outside every window already clears it and reaches the document unmarked
   (2793-2795). `focus_main_view()`, unhosted, clears `focus_win` and calls `set_focus("")`, which
   blurs and commits the focused field (1954-1964), a window's field only (section 9, finding 14);
-  hosted, it asks the host (`take_main_view_focus()`). A `focus_win` naming a window not drawn this
-  frame is cleared at the frame's end, so the Runtime's successor takes over. `main_view_focused()`
-  is true once after the host's `set_window_focus("", ...)` replaces a window that was drawn in the
-  last frame (6149-6152); a `""` that follows the focused window's close is not one, and F4a's
-  successor takes over, nor is the host's answer to the Runtime's own ask (section 9, finding 8).
+  `focus_no_window()` blurs any field first. Hosted, it asks the host (`take_main_view_focus()`). A
+  `focus_win` naming a window not drawn this frame is cleared at the frame's end, so the Runtime's
+  successor takes over. `main_view_focused()` is true once after the host's
+  `set_window_focus("", ...)` replaces a window that was drawn in the last frame (6149-6152); a `""`
+  that follows the focused window's close is not one, and F4a's successor takes over, nor is the
+  host's answer to the Runtime's own ask (section 9, finding 8).
   FTXUI gets its own `begin_menu_with`, which draws the attention mark after the title in the bar
   and the cascade, outside the title it keys open menus by (its `##` handling is partial,
   5027-5028). `next_window_unfocused()` does nothing: a window FTXUI opens takes no focus.
@@ -1375,8 +1379,9 @@ resolved here:
 
 The build (transfix/libcvc#2134) found five places where this design was wrong or silent (1-5), and
 its review found eight more (6-13). A check of those fixes found two more (14, 15) and corrected 7,
-8, 10 and 13. Each was fixed in the code to the rules of section 3, and the places above that they
-change point here. Where the design was silent (6-8, 14, 15), the fix follows its evident intent.
+8, 10 and 13; a second check corrected 7, 10 and 14 again. Each was fixed in the code to the rules
+of section 3, and the places above that they change point here. Where the design was silent (6-8,
+14, 15), the fix follows its evident intent.
 
 1. **The focus history starts with the main view.** 5.3's Impl state did not say what
    `focus_history_` holds at start. Empty, it never holds the focus every document starts with, the
@@ -1416,16 +1421,21 @@ change point here. Where the design was silent (6-8, 14, 15), the fix follows it
    Decided every frame, another application's prompt, which takes the focus, hid a modal window
    that was already showing and set attention on its application. F2 applies as a window opens: a
    window drawn in the last whole frame is showing, and is neither held back nor marked.
-7. **A `load:` that is no application is part of the one that loads it.** F2 counts the focus and
-   the input per application, and `app_of` returns the innermost `load:` as well as a `mounts:`
-   entry. So a component's modal window, opened by its own application's program while that
-   application had the focus, never showed, and its plain window asked for attention; on master
-   both opened with the focus. A `load:` with a `menubar:` of its own is an application (guide
-   §5.25, as the Windows menu lists it), and so is one that holds `delegate.keys`, since keys go to
-   the focused application (ARIADNE_SHELL.md 4.6); any other is a module of the application or
-   document that loads it. The focus rules count its windows, its input, its attention mark and its
-   place in the history as that one's (`focus_app_of`): a click on its window gives that
-   application the focus and clears its mark.
+7. **A `load:` with no menu is part of the one that loads it.** F2 counts the focus and the input
+   per application, and `app_of` returns the innermost `load:` as well as a `mounts:` entry. So a
+   component's modal window, opened by its own application's program while that application had
+   the focus, never showed, and its plain window asked for attention; on master both opened with
+   the focus. A `load:` with a `menubar:` of its own is an application (guide §5.25, as the Windows
+   menu lists it). Any other is part of the application or document that loads it for F2: its
+   input, whether its window may take the focus as it opens, and its attention mark are that one's,
+   the nearest with a menu that can show the mark (`attention_app_of`). The keys are another
+   matter: one that holds `delegate.keys` takes them while its window has the focus, since keys go
+   to the focused application (ARIADNE_SHELL.md 4.6), so the focus and its place in the history are
+   its own; one that holds none counts as its loader's there too (`focus_app_of`). Either way a
+   click on its window clears its loader's mark. The Settings' scene (`ariadne.scene_focus`) stays
+   the scene whose window took the focus (5.3 step 5): a click on a `load:`'s scene window gives
+   the Settings that `load:`'s scene, not its loader's. `FocusWin` carries the window's own mount
+   (`own`, `app_of`) for it next to its application.
 8. **The host's answer to the Runtime's own ask is no press.** Hosted in tvision, FTXUI answers
    `focus_main_view` by reporting no window (`set_window_focus("")`) after a window was drawn, and
    F3 read that as a press on the main view: `(app-focus)` of an application with no window open
@@ -1441,7 +1451,8 @@ change point here. Where the design was silent (6-8, 14, 15), the fix follows it
     the first frame after it, the window with the Runtime's focus is raised and the others are
     begun unfocused; with the focus not on a window, the backend is told `focus_main_view` again.
     The window raised with the focus lifts the sheet and the ask back over it, as taking the focus
-    does (F0).
+    does (F0); lifted, they are begun unfocused too, or ImGui would give them the focus as they
+    reappear.
 11. **tvision's own reselection is not the user's pick.** 5.4 counted a close's reselection among
     what clears `main_focus`. When a sync destroys the current window, tvision selects another;
     clearing the flag then reported that window, and F4a's pass-on to the main view ended on it.
@@ -1460,7 +1471,11 @@ change point here. Where the design was silent (6-8, 14, 15), the fix follows it
     outside every window too. On tvision such a field is on the desktop's background view; a press
     on it gives the main view the focus (F3), and `focus_main_view`, answering that press, blurred
     the field just clicked, so keys reached no field. Giving the main view the focus blurs a
-    window's field only; a field of the main view's own keeps it.
+    window's field only; a field of the main view's own keeps it. Giving an application the focus
+    on no window (F1: `activate_app` with no window of its own, `pass_focus_on` to a `None` entry,
+    and the re-tell after the full-screen view with the focus on none) is another call,
+    `focus_no_window()`, which blurs every field, the main view's own too, so the keys go to that
+    application. Its default calls `focus_main_view()`.
 15. **The host says when its main view is pressed.** F3's press on the main view reached the
     Runtime only as the host's move from a drawn window to none. On tvision a press on the bare
     desktop feeds nothing to the document, so once the host had reported no window already (an
