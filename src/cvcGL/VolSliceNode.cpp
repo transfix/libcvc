@@ -526,7 +526,9 @@ bool VolSliceNode::localEyeAndView(vtkRenderer *renderer, double eye[3], double 
   double cp[4] = {0.0, 0.0, 0.0, 1.0}, fp[4] = {0.0, 0.0, 0.0, 1.0};
   cam->GetPosition(cp);
   cam->GetFocalPoint(fp);
-  if (vtkMatrix4x4 *w = getWorldTransform()) {
+  // (getWorldTransform() hands back a copy: held here, not as a raw pointer to a temporary that
+  // is gone by the next line)
+  if (const vtkSmartPointer<vtkMatrix4x4> w = getWorldTransform()) {
     vtkNew<vtkMatrix4x4> inv;
     vtkMatrix4x4::Invert(w, inv);
     inv->MultiplyPoint(cp, cp);
@@ -607,7 +609,7 @@ void VolSliceNode::depthSortSliceProps(vtkRenderer *renderer,
     const cvc::bounding_box bb = n->getBoundingBox();
     double c[4] = {(bb.minx + bb.maxx) * 0.5, (bb.miny + bb.maxy) * 0.5, (bb.minz + bb.maxz) * 0.5,
                    1.0};
-    if (vtkMatrix4x4 *w = n->getWorldTransform())
+    if (const vtkSmartPointer<vtkMatrix4x4> w = n->getWorldTransform()) // a copy: held
       w->MultiplyPoint(c, c);
     const double d = (c[0] - pos[0]) * dop[0] + (c[1] - pos[1]) * dop[1] + (c[2] - pos[2]) * dop[2];
     order.push_back({d, n});

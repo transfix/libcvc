@@ -1131,6 +1131,14 @@ add_test(NAME cvcgl_ariadne_realize COMMAND cvcgl_ariadne_realize)
 # Its own budget, as cvcgl_ewave's and cvcgl_volren_node's, so only a real hang fails.
 set_tests_properties(cvcgl_ariadne_realize PROPERTIES TIMEOUT 1200)
 
+# The water and the cloud_sky in a frame and units not theirs (ariadne/node_frame.h): a node's
+# transform, metres_per_unit and anchor (camera, tangent), checked by the numbers and by pictures
+# that must match their untransformed twins, under both poly-data mappers.
+add_executable(cvcgl_ariadne_node_frame test/cvcgl_ariadne_node_frame.cpp)
+target_link_libraries(cvcgl_ariadne_node_frame PRIVATE cvcGL)
+add_test(NAME cvcgl_ariadne_node_frame COMMAND cvcgl_ariadne_node_frame)
+set_tests_properties(cvcgl_ariadne_node_frame PROPERTIES TIMEOUT 900)
+
 # Ariadne §5.4 repeat: on a scene node: copies made and taken as the count (a number, a key, a
 # read-lane expression) changes, with RealizedScene's lists kept in step. Part 2 runs a document in
 # AriRuntime and skips without an ImGui overlay unless CVC_REQUIRE_RENDER=1.

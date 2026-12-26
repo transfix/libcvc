@@ -2126,7 +2126,10 @@ under its id in the document's scope, or under `keys:`. It is drawn as its hull,
 
 A deck of drifting, slowly changing L-system cumulus over its `ground:` node's extent: the nearest
 clouds as volumes, the rest as distance slices. It shades the ground and its `receivers:`. It seeds
-the `sky.*` keys. With a scene wind (§9.11) it drifts with the wind. **Guide:** §5.4.
+the `sky.*` keys. With a scene wind (§9.11) it drifts with the wind. It is drawn in metres on its
+node's plane: `metres_per_unit:` is the metres in one of the node's units, and `anchor:` (`none`,
+`camera`, or `tangent` with `radii:`, which lays the deck's shells on that ellipsoid) keeps its
+patch under the camera, its sun then the scene's light. Its group carries its id; its volumes and slices are under it. **Guide:** §5.4.
 
 #### `type: contour_lab`
 
@@ -2276,10 +2279,14 @@ another `volume_slice` node's (`volume_of:`). It seeds `<node>.slice.*`. **Guide
 
 The sea over everything below `level` on a ground: wave cascades for the wind, a swell following
 the coast, foam, and the swash on the beach. Its ground is its `ground:` node (a `generated_world`
-or a heightfield); without one it warns and draws nothing. Its `world:`, as on any node, makes it
-one of that scene world's nodes (§9.11), and does not name its ground. It seeds the `water.*` keys.
-With `body:` it is also one fluid field in the physics world, the same sea, so bodies float on the
-waves drawn. It runs without a renderer too. **Guide:** §5.4.
+or a heightfield); a `ground:` that names none warns and draws nothing, and without `ground:` it
+is the open sea, `depth` metres deep. Its `world:`, as on any node, makes it one of that scene
+world's nodes (§9.11), and does not name its ground. It seeds the `water.*` keys. It is drawn in
+metres on its node's plane: `metres_per_unit:` is the metres in one of the node's units, and the
+open sea's `anchor:` (`none`, `camera`, or `tangent` with `radii:`, which lays the sea on that
+ellipsoid) keeps its patch under the camera. With `body:` (on a ground, in the world's metres) it is also one fluid field in the
+physics world, the same sea, so bodies float on the waves drawn. It runs without a renderer too.
+**Guide:** §5.4.
 
 #### `type: wave_sea`
 

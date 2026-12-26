@@ -35,6 +35,9 @@ uniform vec3 sprayCam; uniform float sprayTime; uniform vec4 sprayWind; uniform 
 uniform vec4 sprayTiles; uniform vec4 sprayFold; uniform vec4 sprayGrid;
 uniform vec4 sprayWeight[64]; uniform vec3 sprayPulse;
 uniform float sprayPixel; uniform vec3 spraySun; uniform float sprayCrest; uniform vec3 sprayDrift;
+// The plane's pattern at the frame's origin (the water's uTileOff0..2 and uPatOff): the cascades'
+// tile offsets (sprayOffA.xy, .zw, sprayOffB.xy) and the gusts' noise's (sprayOffB.zw).
+uniform vec4 sprayOffA; uniform vec4 sprayOffB;
 out vec2 vSprayUv; out float vSprayFade; out float vSprayThin; out float vSprayMu;
 // Dave Hoskins' Hash without Sine (hash31), MIT.
 vec3 sprayHash(float n) {
@@ -65,6 +68,7 @@ float sprayWeightAt(vec2 p) {
 // Cascade c's Jacobian at world p: the texel nearest p in its tile (the water's wTexel).
 float sprayJac(int c, vec2 p, float tileM) {
   float fn = sprayTiles.w;
+  p += c == 0 ? sprayOffA.xy : (c == 1 ? sprayOffA.zw : sprayOffB.xy);
   vec2 f = floor(p * (fn / tileM) + 0.5);
   f -= fn * floor(f / fn);
   return texelFetch(sprayDisp, ivec2(int(f.x) + c * int(fn), int(f.y)), 0).w;
@@ -105,7 +109,7 @@ const char *const kVsImpl = R"(  float id = vertexMC.z;
     // its wind: the mean wind times the gust where and when it rose (the gusts' pattern then is
     // now's carried back upwind, and the whole wind's pulse then), so one wind for its whole
     // flight; and how much spray that wind tears off (9 to 20 m/s)
-    float gust = cvc_wind_gust_at(p0 + sprayDrift.xy * age, 0.0, sprayPulseAt(age));
+    float gust = cvc_wind_gust_at(p0 + sprayOffB.zw + sprayDrift.xy * age, 0.0, sprayPulseAt(age));
     vec3 W = vec3(sprayWind.xy * gust, 0.0);
     float share = smoothstep(9.0, 20.0, length(sprayWind.xy) * gust);
     // what breaks: the whitecaps' fold at its spawn point now, or at the crest it left, carried on
