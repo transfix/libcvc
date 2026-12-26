@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cvc/core/app.h>
@@ -17,6 +18,7 @@
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/generator.h>
 #include <cvc/state/state_exec/heap.h>
+#include <cvc/state/state_exec/parser.h> // detail::read_token: int and float read text
 #include <cvc/state/state_exec/stdlib.h>
 #include <cvc/state/state_exec/utf8.h> // SE-1: (length "...") counts codepoints for a string
 #include <iostream>
@@ -418,21 +420,20 @@ value_t builtin_ne(call_args args) {
 // String
 // ---------------------------------------------------------------------------
 
-value_t builtin_str_concat(call_args args) {
-  if (std::any_of(args.begin(), args.end(), is_compound))
-    return run_data_job(args.context(),
-                        make_concat_job({args.begin(), args.end()}, "", "str-concat"));
+// `parts` joined: a string as its raw text, anything else as to_string() prints it. `who` names the
+// builtin in an allocation-limit error.
+static value_t concat_parts(std::span<const value_t> parts, exec_context *ctx, const char *who) {
+  if (std::any_of(parts.begin(), parts.end(), is_compound))
+    return run_data_job(ctx, make_concat_job({parts.begin(), parts.end()}, "", who));
   // The same string may be passed many times, so the result can outgrow every argument: check
   // each part against the allocation limit before appending it.
   std::string result;
-  const auto add = [&result, &args](const std::string &part) {
-    eval_alloc_check(args.context(),
-                     result.size() > SIZE_MAX - part.size() ? SIZE_MAX
-                                                            : result.size() + part.size(),
-                     "str-concat");
+  const auto add = [&result, ctx, who](const std::string &part) {
+    eval_alloc_check(
+        ctx, result.size() > SIZE_MAX - part.size() ? SIZE_MAX : result.size() + part.size(), who);
     result += part;
   };
-  for (auto &a : args) {
+  for (auto &a : parts) {
     if (auto *s = std::get_if<std::string>(&a.v))
       add(*s); // raw string, no quoting
     else
@@ -441,11 +442,71 @@ value_t builtin_str_concat(call_args args) {
   return value_t{std::move(result)};
 }
 
+value_t builtin_str_concat(call_args args) {
+  return concat_parts(args.span(), args.context(), "str-concat");
+}
+
+// (str x): x as text. A string is itself, so (str (str s)) is s; a number prints as the reader
+// reads it back, so (int (str n)) is n and (float (str x)) is x; a bool is #t or #f, which
+// (bool ...) reads back. A list or dict prints as print shows it, its strings quoted. Until
+// 2026-12 a string came back quoted too; (unparse s) still gives that form.
 value_t builtin_str(call_args args) {
   expect_exact(args, 1, "str");
+  if (std::holds_alternative<std::string>(args[0].v))
+    return args[0];
   if (is_compound(args[0]))
     return run_data_job(args.context(), make_print_job(args[0]));
   return value_t{to_string(args[0])};
+}
+
+// (str-fmt format arg...): `format` with each %N (N decimal digits) replaced by argument N,
+// counted from 0, as str writes it (a string as its text). %% is a %, and a % not followed by a
+// digit stays as written, so "50%" needs no escape. A marker past the last argument is a
+// ValueError; an argument no marker names is left out.
+value_t builtin_str_fmt(call_args args) {
+  if (args.empty())
+    throw dsl_error("TypeError", "str-fmt: expected a format string and its arguments");
+  const auto *format = std::get_if<std::string>(&args[0].v);
+  if (!format)
+    throw dsl_error("TypeError",
+                    "str-fmt: the format must be a string, not " + args[0].type_name());
+  const std::size_t given = args.size() - 1;
+  std::vector<value_t> parts;
+  std::string text;
+  const std::string &f = *format;
+  for (std::size_t i = 0; i < f.size();) {
+    if (f[i] != '%' || i + 1 == f.size()) {
+      text += f[i++];
+      continue;
+    }
+    if (f[i + 1] == '%') {
+      text += '%';
+      i += 2;
+      continue;
+    }
+    std::size_t end = i + 1;
+    while (end < f.size() && f[end] >= '0' && f[end] <= '9')
+      ++end;
+    if (end == i + 1) { // a % with no digit after it
+      text += f[i++];
+      continue;
+    }
+    std::size_t n = 0;
+    const auto [ptr, ec] = std::from_chars(f.data() + i + 1, f.data() + end, n);
+    if (ec != std::errc{} || n >= given)
+      throw dsl_error("ValueError", "str-fmt: " + f.substr(i, end - i) + " names argument " +
+                                        f.substr(i + 1, end - i - 1) + ", but " +
+                                        std::to_string(given) +
+                                        (given == 1 ? " was given" : " were given"));
+    if (!text.empty())
+      parts.emplace_back(std::move(text));
+    text.clear();
+    parts.push_back(args[1 + n]);
+    i = end;
+  }
+  if (!text.empty() || parts.empty())
+    parts.emplace_back(std::move(text));
+  return concat_parts(parts, args.context(), "str-fmt");
 }
 
 std::string percent_encode(const std::string &s) {
@@ -505,21 +566,72 @@ value_t builtin_url_decode(std::span<const value_t> args) {
   return value_t{percent_decode(s ? *s : to_string(args[0]))};
 }
 
+// The number `text` reads as, for (int s) and (float s): the whole text but for spaces around it,
+// in the reader's number syntax (0x, 0o and 0b, exponents, inf and nan), except that leading
+// zeros are decimal ("08" is 8, as Python's int("08") is), since text is often a date or a time.
+// Anything else is a ValueError naming `who` and the `kind` asked for.
+static value_t read_number_from_text(const std::string &text, const char *who, const char *kind) {
+  const auto space = [](char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+  };
+  std::size_t b = 0, e = text.size();
+  while (b < e && space(text[b]))
+    ++b;
+  while (e > b && space(text[e - 1]))
+    --e;
+  const std::string_view t(text.data() + b, e - b);
+  const auto refuse = [&](const std::string &why) -> value_t {
+    throw dsl_error("ValueError", std::string(who) + ": cannot convert string \"" + text +
+                                      "\" to " + kind + (why.empty() ? "" : ": " + why));
+  };
+  if (t.empty())
+    return refuse("");
+  const std::size_t sign = t[0] == '+' || t[0] == '-' ? 1 : 0;
+  const std::string_view body = t.substr(sign);
+  if (!body.empty() &&
+      std::all_of(body.begin(), body.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+    int64_t n = 0;
+    const char *first = t[0] == '+' ? body.data() : t.data(); // from_chars takes no '+'
+    const auto [ptr, ec] = std::from_chars(first, t.data() + t.size(), n);
+    if (ec == std::errc{} && ptr == t.data() + t.size())
+      return value_t{n};
+  }
+  value_t number;
+  std::string why;
+  switch (detail::read_token(t, &number, &why)) {
+  case detail::token_reading::number:
+    return number;
+  case detail::token_reading::refused:
+    return refuse(why);
+  case detail::token_reading::symbol:
+    break;
+  }
+  return refuse("");
+}
+
+// A float as an int, truncated toward zero; nan, an infinity or a value outside the int range is
+// a ValueError (the cast is undefined in C++).
+static value_t float_to_int(double d, const char *who) {
+  if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
+    throw dsl_error("ValueError", std::string(who) + ": " + format_number_shortest(d) +
+                                      " is outside the int range");
+  return value_t{static_cast<int64_t>(d)};
+}
+
 value_t builtin_int(std::span<const value_t> args) {
   expect_exact(args, 1, "int");
   auto &a = args[0];
   if (auto *i = std::get_if<int64_t>(&a.v))
     return a;
   if (auto *d = std::get_if<double>(&a.v))
-    return value_t{static_cast<int64_t>(*d)};
+    return float_to_int(*d, "int");
   if (auto *b = std::get_if<bool>(&a.v))
     return value_t{int64_t{*b ? 1 : 0}};
   if (auto *s = std::get_if<std::string>(&a.v)) {
-    try {
-      return value_t{static_cast<int64_t>(std::stoll(*s))};
-    } catch (...) {
-      throw dsl_error("ValueError", "int: cannot convert string \"" + *s + "\" to integer");
-    }
+    value_t n = read_number_from_text(*s, "int", "integer");
+    if (const auto *d = std::get_if<double>(&n.v))
+      return float_to_int(*d, "int");
+    return n;
   }
   throw dsl_error("TypeError", "int: cannot convert " + a.type_name() + " to integer");
 }
@@ -534,17 +646,18 @@ value_t builtin_float(std::span<const value_t> args) {
   if (auto *b = std::get_if<bool>(&a.v))
     return value_t{*b ? 1.0 : 0.0};
   if (auto *s = std::get_if<std::string>(&a.v)) {
-    try {
-      return value_t{std::stod(*s)};
-    } catch (...) {
-      throw dsl_error("ValueError", "float: cannot convert string \"" + *s + "\" to float");
-    }
+    value_t n = read_number_from_text(*s, "float", "float");
+    if (const auto *i = std::get_if<int64_t>(&n.v))
+      return value_t{static_cast<double>(*i)};
+    return n;
   }
   throw dsl_error("TypeError", "float: cannot convert " + a.type_name() + " to float");
 }
 
 // (bool x): x as a bool, as C converts a value: the bool false for nil, false, 0, 0.0, "", b"",
-// an empty list and an empty dict, and true for every other value.
+// an empty list and an empty dict, and true for every other value. A string that spells a bool
+// as the reader does is that bool, so (bool (str b)) is b: "#t" and "true" are true, "#f" and
+// "false" are false.
 value_t builtin_bool(std::span<const value_t> args) {
   expect_exact(args, 1, "bool");
   const value_t &a = args[0];
@@ -556,8 +669,11 @@ value_t builtin_bool(std::span<const value_t> args) {
     return value_t{*i != 0};
   if (const auto *d = std::get_if<double>(&a.v))
     return value_t{*d != 0.0};
-  if (const auto *s = std::get_if<std::string>(&a.v))
+  if (const auto *s = std::get_if<std::string>(&a.v)) {
+    if (*s == "#f" || *s == "false")
+      return value_t{false};
     return value_t{!s->empty()};
+  }
   if (const auto *b = std::get_if<bytes_value>(&a.v))
     return value_t{!b->data.empty()};
   if (const auto *l = std::get_if<list_ptr>(&a.v))
@@ -1312,6 +1428,7 @@ environment_ptr builtins::make_default_environment() {
 
   // String / conversion
   register_fn(env, "str-concat", builtin_str_concat);
+  register_fn(env, "str-fmt", builtin_str_fmt);
   register_fn(env, "str", builtin_str);
   register_fn(env, "url-encode", builtin_url_encode);
   register_fn(env, "url-decode", builtin_url_decode);

@@ -89,14 +89,16 @@ functions: |
   (defun exec-console-error (e)
     (str-concat (get-attr (get-attr e "__class__") "__name__") ": " (get-attr e "message")))
   ; The program entry RUN (its state key) runs as: RUN.source parsed in RUN.dialect and
-  ; evaluated, its value printed into RUN.value, or its exception into RUN.error, then RUN.status.
-  ; The entry's text is never spliced into the program, so nothing in it can change what the
-  ; program around it does.
+  ; evaluated, its value printed into RUN.value (a string as the reader reads it, in quotes; str
+  ; gives a string's own text), or its exception into RUN.error, then RUN.status. The entry's
+  ; text is never spliced into the program, so nothing in it can change what the program around
+  ; it does.
   (defun exec-console-program (run)
     (str-concat
       "(try (begin (state-set \"" run ".value\""
-      " (str (eval (parse (state-get \"" run ".source\")"
+      " (let ((v (eval (parse (state-get \"" run ".source\")"
       " (state-get \"" run ".dialect\")))))"
+      " (if (is-string v) (unparse v) (str v))))"
       " (state-set \"" run ".status\" \"done\"))"
       " (catch (e) (state-set \"" run ".error\""
       " (str-concat (get-attr (get-attr e \"__class__\") \"__name__\") \": \""

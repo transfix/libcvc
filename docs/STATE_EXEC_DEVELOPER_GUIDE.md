@@ -252,7 +252,8 @@ In the clew dialect, `x <- v` on a line reads as `(<- x v)`
 **Comparison:** `<`, `>`, `<=`, `>=`, `=`, `!=` (`<` and the rest by exact value, an int against a
 float too, and false with NaN)
 **Logic:** `not`, `and`, `or`
-**String:** `str` (convert to string), `str-concat`, `url-encode`, `url-decode`
+**String:** `str` (convert to string), `str-concat`, `str-fmt` ([below](#type-conversion)),
+`url-encode`, `url-decode`
 **JSON:** `json-parse`, `json-encode` ([below](#json))
 **Code:** `parse` (text to code; `(parse text "clew")` reads clew, [CLEW.md](CLEW.md)), `unparse`
 (code to text that reads back, as s-expressions or clew: `(unparse code "clew")`;
@@ -320,9 +321,11 @@ function alike. A DSL function runs as the program's own frames on the same eval
 - `false` and `#f` are the bool false, and `nil` is no value: `(= #f nil)` is false, and
   `(is-null #f)` is false. A condition takes both as false (`if`, `when`, `and`, `or`, `not`),
   and so does `(bool x)`. Until 2026-12 the reader read `#f` and `false` as nil.
-- `str` prints its argument as `print` would, so a string comes back quoted: `(str "abc")` is
-  `"\"abc\""`. To join text, pass the strings to `str-concat` as they are:
-  `(str-concat "id=" s)`.
+- `str` of a string is the string itself: `(str "abc")` is `"abc"`. Until 2026-12 it came back
+  quoted, as `print` shows it; `(unparse s)` still gives that form. A list's strings print quoted
+  either way: `(str (list "a"))` is `"(\"a\")"`.
+- `(int s)` and `(float s)` read the whole string: `(int "12abc")` is a `ValueError`. Until 2026-12
+  they read what they could, so it was 12, and `(int "0xFF")` was 0.
 - `/` always gives a float: `(/ 7 2)` is `3.5`, and `(/ 6 3)` is the float 2 (`is-float` is true;
   it prints as `2`). For a whole quotient use `(math.floor (/ 7 2))` (`3`, an int) or
   `(int (/ 7 2))`, which truncates toward zero; `%` is the remainder.
@@ -341,12 +344,29 @@ function alike. A DSL function runs as the program's own frames on the same eval
 ;; Convert to integer — truncates floats, parses strings
 (int 3.7)       ;; => 3
 (int "123")     ;; => 123
+(int "0xFF")    ;; => 255: the reader's number syntax (0x, 0o, 0b, exponents)
+(int " 42\n")   ;; => 42: spaces around the number are skipped
+(int "08")      ;; => 8: leading zeros are decimal in text (a date's or a time's part)
+(int "2.5")     ;; => 2, as (int 2.5)
 (int true)      ;; => 1
 
 ;; Convert to float — widens integers, parses strings
 (float 5)       ;; => 5.0
 (float "3.14")  ;; => 3.14
+(float "inf")   ;; => inf
 (float true)    ;; => 1.0
+
+;; Convert to bool — as C does, and a bool's own text reads back as that bool
+(bool 0)        ;; => #f
+(bool "")       ;; => #f
+(bool "#f")     ;; => #f  ("false" too; any other non-empty string is #t)
+(bool (list))   ;; => #f
+
+;; Convert to string — a string is itself; anything else prints as the reader reads it back
+(str 42)        ;; => "42"
+(str 0.1)       ;; => "0.1": a float's shortest exact text
+(str #f)        ;; => "#f"
+(str "abc")     ;; => "abc"
 
 ;; Type predicates
 (is-int 42)       ;; => true
@@ -357,7 +377,25 @@ function alike. A DSL function runs as the program's own frames on the same eval
 (is-string 42)    ;; => false
 ```
 
-Conversion errors throw a runtime error (e.g., `(int "abc")` fails).
+Conversion errors throw a runtime error (e.g., `(int "abc")` fails, and so does `(int nan)` or
+an int of a float outside the int range).
+
+Text goes through `str` and back unchanged: `(int (str n))` is `n`, `(float (str x))` is `x`
+(NaN aside, which equals nothing), `(bool (str b))` is `b`, and `(str (str s))` is `s`.
+
+`(str-fmt format arg...)` puts its arguments into `format` at `%0`, `%1` and on (counted from 0,
+as `nth` counts), each as `str` writes it:
+
+```lisp
+(str-fmt "%0 of %1 (%2%%)" 3 4 75)   ;; => "3 of 4 (75%)"
+(str-fmt "%1, %0" "Ada" "Lovelace")  ;; => "Lovelace, Ada"
+(str-fmt "50% done")                 ;; => "50% done"
+```
+
+`%%` is a `%`, and a `%` not followed by a digit stays as written. A marker can repeat, and an
+argument no marker names is left out. A marker past the last argument is a `ValueError`. The
+markers don't use braces: a `.ari` template replaces `{name}` with its `include:` arguments
+before the program is read.
 
 #### JSON
 

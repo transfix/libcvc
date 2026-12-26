@@ -286,6 +286,77 @@ TEST_F(BuiltinsTest, StrConcat) {
 
 TEST_F(BuiltinsTest, Str) { EXPECT_EQ(std::get<std::string>(call("str", {int64_t{42}}).v), "42"); }
 
+TEST_F(BuiltinsTest, StrOfAStringIsTheString) {
+  // Until 2026-12 (str "abc") was "\"abc\"", and a quote inside wasn't escaped.
+  EXPECT_EQ(std::get<std::string>(call("str", {std::string("abc")}).v), "abc");
+  EXPECT_EQ(std::get<std::string>(call("str", {std::string("a\"b")}).v), "a\"b");
+  EXPECT_EQ(std::get<std::string>(call("str", {std::string("")}).v), "");
+  // A list's strings still print quoted, as print shows them.
+  EXPECT_EQ(std::get<std::string>(call("str", {make_list({value_t{std::string("a")}})}).v),
+            "(\"a\")");
+  EXPECT_EQ(std::get<std::string>(call("str", {value_t{}}).v), "nil");
+  EXPECT_EQ(std::get<std::string>(call("str", {true}).v), "#t");
+  EXPECT_EQ(std::get<std::string>(call("str", {false}).v), "#f");
+}
+
+// (T (str x)) is x for each scalar type T: int, float, bool and string.
+TEST_F(BuiltinsTest, StrRoundTripsThroughEachCast) {
+  for (const int64_t n : {int64_t{0}, int64_t{42}, int64_t{-7}, std::numeric_limits<int64_t>::max(),
+                          std::numeric_limits<int64_t>::min()})
+    EXPECT_EQ(std::get<int64_t>(call("int", {call("str", {n})}).v), n) << n;
+  for (const double d :
+       {0.0, 0.1, 2.0, -2.5e-8, 1e21, 1234567.5, 1.0 / 3, 5e-324,
+        std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()})
+    EXPECT_EQ(std::get<double>(call("float", {call("str", {d})}).v), d) << d;
+  EXPECT_TRUE(std::isnan(std::get<double>(
+      call("float", {call("str", {std::numeric_limits<double>::quiet_NaN()})}).v)));
+  for (const bool b : {true, false})
+    EXPECT_EQ(std::get<bool>(call("bool", {call("str", {b})}).v), b) << b;
+  for (const char *t : {"", "abc", "a \"b\"", "#f", "  spaced  "})
+    EXPECT_EQ(std::get<std::string>(call("str", {call("str", {std::string(t)})}).v), t) << t;
+}
+
+TEST_F(BuiltinsTest, StrFmtPutsItsArgumentsAtTheirMarkers) {
+  const auto fmt = [&](std::vector<value_t> args) {
+    return std::get<std::string>(call("str-fmt", std::move(args)).v);
+  };
+  EXPECT_EQ(fmt({std::string("%0 of %1 (%2%%)"), int64_t{3}, int64_t{4}, int64_t{75}}),
+            "3 of 4 (75%)");
+  // Each argument as str writes it: a string as its text, a float in its shortest form.
+  EXPECT_EQ(fmt({std::string("%1, %0"), std::string("Ada"), std::string("Lovelace")}),
+            "Lovelace, Ada");
+  EXPECT_EQ(fmt({std::string("[%0]"), 0.1 + 0.2}), "[0.30000000000000004]");
+  EXPECT_EQ(fmt({std::string("%0|%0"), true}), "#t|#t");
+  EXPECT_EQ(fmt({std::string("%0"), make_list({value_t{int64_t{1}}, value_t{std::string("x")}})}),
+            "(1 \"x\")");
+  // A % with no digit after it stays as written; %% is one %.
+  EXPECT_EQ(fmt({std::string("50% done, 100%")}), "50% done, 100%");
+  EXPECT_EQ(fmt({std::string("%%0 is %0"), int64_t{9}}), "%0 is 9");
+  EXPECT_EQ(fmt({std::string("")}), "");
+  EXPECT_EQ(fmt({std::string("no markers"), int64_t{1}}), "no markers");
+  // Several digits name one argument.
+  std::vector<value_t> eleven{std::string("%10%1")};
+  for (int64_t i = 0; i < 11; ++i)
+    eleven.emplace_back(i);
+  EXPECT_EQ(fmt(eleven), "101");
+}
+
+TEST_F(BuiltinsTest, StrFmtRefusesAMarkerWithNoArgumentAndANonStringFormat) {
+  const auto why = [&](std::vector<value_t> args) {
+    try {
+      call("str-fmt", std::move(args));
+    } catch (const std::exception &e) {
+      return std::string(e.what());
+    }
+    return std::string("no error");
+  };
+  EXPECT_NE(why({std::string("%0 and %2"), int64_t{1}, int64_t{2}}).find("%2 names argument 2"),
+            std::string::npos);
+  EXPECT_NE(why({std::string("%0")}).find("0 were given"), std::string::npos);
+  EXPECT_NE(why({int64_t{5}}).find("must be a string"), std::string::npos);
+  EXPECT_NE(why({}).find("str-fmt"), std::string::npos);
+}
+
 TEST_F(BuiltinsTest, StrWritesAFloatInItsShortestRoundTripForm) {
   // A float prints as the shortest text that reads back as it, not six significant digits:
   // (str 1234567.5) was "1.23457e+06".
@@ -327,6 +398,54 @@ TEST_F(BuiltinsTest, IntFromInt) { EXPECT_EQ(std::get<int64_t>(call("int", {int6
 
 TEST_F(BuiltinsTest, IntBadStringThrows) {
   EXPECT_THROW(call("int", {std::string("abc")}), std::runtime_error);
+}
+
+// (int s) and (float s) read the whole text, but for spaces around it, in the reader's number
+// syntax; leading zeros are decimal.
+TEST_F(BuiltinsTest, IntAndFloatReadTheReadersNumbers) {
+  const auto i = [&](const char *t) { return std::get<int64_t>(call("int", {std::string(t)}).v); };
+  const auto f = [&](const char *t) { return std::get<double>(call("float", {std::string(t)}).v); };
+  EXPECT_EQ(i("0xFF"), 255);
+  EXPECT_EQ(i("-0x10"), -16);
+  EXPECT_EQ(i("0o17"), 15);
+  EXPECT_EQ(i("0b101"), 5);
+  EXPECT_EQ(i("08"), 8); // a date's or a time's part: decimal, as Python's int("08")
+  EXPECT_EQ(i("-007"), -7);
+  EXPECT_EQ(i("+5"), 5);
+  EXPECT_EQ(i(" 42\n"), 42);
+  EXPECT_EQ(i("2.5"), 2); // as (int 2.5)
+  EXPECT_EQ(i("-2.5"), -2);
+  EXPECT_EQ(i("1e3"), 1000);
+  EXPECT_EQ(f("0x10"), 16.0);
+  EXPECT_EQ(f("1e3"), 1000.0);
+  EXPECT_EQ(f("  2.5 "), 2.5);
+  EXPECT_EQ(f("017"), 17.0);
+  EXPECT_EQ(f("-inf"), -std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(std::isnan(f("nan")));
+}
+
+TEST_F(BuiltinsTest, IntAndFloatRefuseTextThatIsntAllANumber) {
+  // Until 2026-12 they read what they could: (int "12abc") was 12, (int "0xFF") 0.
+  for (const char *t : {"12abc", "", "   ", "0xZZ", "1 2", "abc", "0x", "--1", "1.5.2"}) {
+    EXPECT_THROW(call("int", {std::string(t)}), std::runtime_error) << t;
+    EXPECT_THROW(call("float", {std::string(t)}), std::runtime_error) << t;
+  }
+  try {
+    call("int", {std::string("0xZZ")});
+    ADD_FAILURE() << "no error";
+  } catch (const std::exception &e) {
+    EXPECT_NE(std::string(e.what()).find("\"0xZZ\""), std::string::npos) << e.what();
+  }
+}
+
+TEST_F(BuiltinsTest, IntRefusesAFloatOutsideItsRange) {
+  // The C++ cast is undefined there; it was used as is until 2026-12.
+  for (const double d : {std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity(), 1e19, -1e19})
+    EXPECT_THROW(call("int", {d}), std::runtime_error) << d;
+  EXPECT_THROW(call("int", {std::string("1e30")}), std::runtime_error);
+  EXPECT_EQ(std::get<int64_t>(call("int", {-9223372036854775808.0}).v),
+            std::numeric_limits<int64_t>::min());
 }
 
 TEST_F(BuiltinsTest, FloatFromString) {
@@ -504,13 +623,13 @@ TEST_F(BuiltinsTest, Apply) {
 
 TEST_F(BuiltinsTest, DefaultEnvironmentHasAllBuiltins) {
   std::vector<std::string> expected = {
-      "+",          "-",           "*",       "/",          "%",          "<",        ">",
-      "<=",         ">=",          "=",       "!=",         "str-concat", "str",      "list",
-      "car",        "cdr",         "cons",    "nth",        "set-nth",    "length",   "append",
-      "slice",      "del-nth",     "dict",    "get-attr",   "set-attr",   "del-attr", "send",
-      "apply",      "is-null",     "is-list", "type-of",    "print",      "not",      "and",
-      "or",         "generator",   "next",    "generator?", "gen-done?",  "range",    "collect",
-      "json-parse", "json-encode", "parse",   "unparse",
+      "+",       "-",          "*",           "/",       "%",          "<",         ">",
+      "<=",      ">=",         "=",           "!=",      "str-concat", "str",       "list",
+      "str-fmt", "car",        "cdr",         "cons",    "nth",        "set-nth",   "length",
+      "append",  "slice",      "del-nth",     "dict",    "get-attr",   "set-attr",  "del-attr",
+      "send",    "apply",      "is-null",     "is-list", "type-of",    "print",     "not",
+      "and",     "or",         "generator",   "next",    "generator?", "gen-done?", "range",
+      "collect", "json-parse", "json-encode", "parse",   "unparse",
   };
   for (auto &name : expected) {
     EXPECT_NE(env->lookup(name), nullptr) << "missing: " << name;
@@ -1083,12 +1202,13 @@ TEST(BoolBuiltin, FalseIsNotNilAndBoolConvertsAsC) {
   EXPECT_EQ(std::get<int64_t>(run("(if nil 1 2)").v), 2);
   is("(not #f)", true);
   is("(not nil)", true);
-  // (bool x): false for nil, false, 0, 0.0, "", b"", an empty list and an empty dict.
-  for (const char *x :
-       {"nil", "#f", "false", "0", "0.0", "-0.0", "\"\"", "b\"\"", "(list)", "(dict)"})
+  // (bool x): false for nil, false, 0, 0.0, "", b"", an empty list and an empty dict, and for
+  // the texts "#f" and "false", the reader's two spellings of false ((str #f) is "#f").
+  for (const char *x : {"nil", "#f", "false", "0", "0.0", "-0.0", "\"\"", "b\"\"", "(list)",
+                        "(dict)", "\"#f\"", "\"false\""})
     is(std::string("(bool ") + x + ")", false);
-  for (const char *x : {"#t", "1", "-1", "0.5", "nan", "\"0\"", "\"false\"", "b\"\\x00\"",
-                        "(list nil)", "(dict \"k\" nil)", "'x", "bool"})
+  for (const char *x : {"#t", "1", "-1", "0.5", "nan", "\"0\"", "\"no\"", "\"False\"", "\"#t\"",
+                        "\"true\"", "b\"\\x00\"", "(list nil)", "(dict \"k\" nil)", "'x", "bool"})
     is(std::string("(bool ") + x + ")", true);
   EXPECT_THROW(run("(bool)"), std::exception);
   EXPECT_THROW(run("(bool 1 2)"), std::exception);
