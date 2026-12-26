@@ -9478,6 +9478,8 @@ planted link's writability, which `wire_holes` set from the mode.
 channels:
   - telemetry                      # bare name — private to this document
   - { channel: alerts, global: true }   # reachable app-root as /alerts
+  - { channel: jobs, capacity: 256, full: wait }    # a writer waits for room (§8.3)
+  - { channel: frames, capacity: 4MiB, full: drop } # bytes; the oldest stay, the newest drop
 lint:
   channels: strict                 # strict | warn | off  (default: strict when a channels: block is present)
   quiet: false
@@ -9503,6 +9505,84 @@ Both key off `lint.channels`:
 > not its `shared` flag (`shared` is documentation/intent for what a mount *may* be
 > granted; `global` is what actually lives at app-root). The reference host and
 > `AriRuntime` both key on `global`.
+
+### 8.3 Capacity, full policy and end
+
+A channel holds what is sent to it until a receiver takes it. Without a policy it holds 1024
+messages and drops a message past that, as it always has, and keeps no other state. A
+`channels:` entry with `capacity:` or `full:` gives it a policy
+([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §8.1, §11.6; [`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h)):
+
+- `capacity:` counts messages, or payload bytes with a unit (`64KiB`). An empty channel takes any
+  one message, so a large one still passes, alone.
+- `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
+  `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
+  until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action
+  waits at most what is left of `ariadne.limits.action_max_time`, then it ends as the time limit
+  ends an action (`time_limit_exceeded`), so a writer nobody reads can't hold the action lane.
+- `(msg-close ch [code [reason]])` ends a channel, with `room-stream-close`'s codes. Receivers
+  drain what was queued; then `msg-recv` gives nil after `done` and raises `RuntimeError` with the
+  code and reason after any other code. A close wakes every program waiting on the channel, in
+  any execution group, and a later send gives `{status "error" reason "closed"}`. A reload or an
+  unload of the document opens its channels again.
+- `(msg-stats ch)` gives the queue, the policy, the counts (sent, dropped, refused, waited) and
+  the end.
+
+A document's policies are declared when it loads, to the scheduler that keeps its channels, the
+one of the document's group (a `global:` channel's, the app root's). So a channel its programs
+only receive on, or that only the host posts to, holds its policy from the load. Only a program's
+send is refused or made to wait. A host's
+post, or a send from another execution group, can't wait, so on a full channel it is dropped and
+counted. A document whose channels have a policy or an end can't be moved to another process
+yet (SH17's move refuses it, naming the channel): carrying them is the codec part of IO-1
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 6.2).
+
+### 8.4 stdin, stdout and stderr
+
+`stdin`, `stdout` and `stderr` are reserved channel names
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.1, 5.2;
+[`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). A strict channel policy and the
+load-time lint take them without a `channels:` entry.
+
+Each process may carry a **binding** for the three names. A process with none keeps today's path:
+`print` goes to the print queue under a full-screen UI, else to stdout; `eprint` alike, else to
+stderr; `(read-line)` gives nil; and the three names are ordinary channels under the document's
+root. The documents' own processes have none yet: the host edge that gives them one is IO-3. A
+program binds a child with **`(spawn-opts opts script)`** or
+**`(spawn-isolated-opts opts script)`**, `opts` a dict:
+
+```lisp
+(spawn-opts (dict "stdio" (dict "stdout" "out") "name" "worker") "(print 42)")
+(get-attr (msg-recv "out") "payload")   ; "42\n"
+```
+
+- `"stdio"` maps each name to `"inherit"` (the default, also nil), `"null"`, a stdio name of the
+  caller's of the same direction (`"stderr" "stdout"`), a key `(stdio)` gave, or a channel the
+  caller could use that way, checked as `msg-send` (for `stdout`, `stderr`) or `msg-recv` (for
+  `stdin`) check it: its scope, a strict policy, the sandbox, and no `#` name. A channel granted
+  read-only may be a child's `stdin`, never its `stdout` or `stderr`, and stays read-only there:
+  the child's `(msg-close "stdin")` raises `PermissionError`, as the grantee's own close of it
+  does, and so does a grandchild's that takes it on as its `stdin`.
+- `"name"` and `"priority"` are `spawn`'s; `spawn-isolated-opts` takes `"args"` too. Any other
+  option raises `ValueError`.
+- `spawn`, `spawn-isolated` and `fork` copy the caller's binding. `(stdio)` gives it as a dict:
+  each name's key, `"null"`, or nil for a name that keeps today's path.
+
+Through a bound name:
+
+- `print` sends its line, with its newline, as one `text/plain` message; `eprint` to `stderr`.
+  On a full `wait` channel the program waits, as `msg-send` does; where it can't wait (a
+  generator's body) the line goes past the capacity. On a closed channel `print` raises
+  `RuntimeError` with the close's code and reason.
+- `(read-line)` gives the next `stdin` message's payload, waits for one, gives nil after a `done`
+  close and raises after any other.
+- `msg-send` on `stdout` sends raw text or bytes, on the scheduler only (no state node). `stdout`
+  and `stderr` are send-only and `stdin` receive-only: the other verbs raise `PermissionError`.
+  `msg-close` and `msg-stats` take all three.
+- A `"null"` name discards what is sent and is at its end for a receive (`read-line` gives nil).
+
+A sandboxed document's `spawn-opts` counts against its process cap, and `spawn-isolated-opts` is
+refused, as `spawn-isolated` is. A process with a binding can't be moved to another process yet.
 
 ---
 
@@ -11837,7 +11917,8 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   outside the sandbox's range: the shell's or another application's. At most 64 of its processes may
   be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose child would run
   in another group, outside that cap, raises a `PermissionError` ("spawn-isolated: not allowed in a
-  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false.
+  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false. So are
+  `(spawn-isolated-opts)` and its `has?`.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`

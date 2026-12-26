@@ -805,14 +805,26 @@ has `channels:`. **Guide:** §8.
 
 **Schema:** `$defs/document/properties/channels`. **When:** load steps 5 and 11; start step 7.
 
-The message channels the document's programs use: each a name, or `{channel, shared, global}`.
+The message channels the document's programs use: each a name, or `{channel, shared, global,
+capacity, full}`.
 
 - At load, every program of the document (`init:`, the residents, `tests:`, `functions:`, key
   bindings and widget handlers) is checked for a channel it does not declare. Under `strict` a
   use refuses the load; under `warn` it warns; under `off` it warns unless `quiet`.
-- At run time, a program's `msg-send`, `msg-recv` and `msg-pending` on an undeclared channel
-  fail. Channels starting with `#` (the runtime's own), declared globals and channels a mount
-  grants are always allowed.
+- At run time, a program's `msg-send`, `msg-recv`, `msg-pending`, `msg-close` and `msg-stats` on
+  an undeclared channel fail. Channels starting with `#` (the runtime's own), declared globals and
+  channels a mount grants are always allowed.
+- `capacity:` is how much the channel holds: a whole number of messages (`256`, at most
+  1,048,576), or of payload bytes with a unit, `B`, `KiB`, `MiB` or `GiB` (`64KiB`, at most
+  1 GiB). `full:` is what a program's send finds when the channel is full: `drop` (the message is
+  dropped and counted), `refuse` (the send gives `{status "error" path reason "full"}`) or `wait`
+  (the sender waits for room). Either one gives the channel a policy, whose other half is the
+  undeclared rule's: 1024 messages, `drop`. A bad value of either warns, and the entry's whole
+  policy is left out, the good half too: the channel is declared with none. A `global:` entry's
+  policy is the application-root channel's. A document that uses `capacity:` or `full:` sets
+  `meta.min_libcvc` to a release that has them (one after 4.0.23): a reader older than that
+  doesn't know them, and its sends would never refuse or wait. §11.6 says what a send, a receive and a close
+  do with a policy.
 
 A document with no `channels:` is not checked. **Guide:** §8.
 
@@ -4719,6 +4731,10 @@ The built-in classes:
   (retitle it, write its clipboard, clear it). To a pipe or a file the line goes as it is.
 - While a host's full-screen UI owns standard output (`ari run`), the line goes to the host's log
   instead, escaped, and is counted and listed when the UI closes (ARIADNE.md §2.4).
+- `(eprint x…)` is `print` to standard error: the same line, escaped when standard error is a
+  terminal, and to the host's log under a full-screen UI.
+- A process whose `stdout` (or `stderr`, for `eprint`) is bound (§11.6, "stdin, stdout and
+  stderr") sends the line there instead, newline included, as one `text/plain` message.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §2,
 "Built-in Functions", "Exceptions";
@@ -4992,6 +5008,8 @@ Each reads and writes one node with no other write between: not another program,
 | `(msg-send ch payload [content-type])` | sends `payload` (a string or bytes) on channel `ch`; gives `{status path}` |
 | `(msg-recv ch)` | the next message on `ch`, waiting for one if none is queued |
 | `(msg-pending ch)` | how many messages wait on `ch`, an int |
+| `(msg-close ch [code [reason]])` | ends `ch`; `#t` when it was open, `#f` when it was closed already |
+| `(msg-stats ch)` | `ch`'s queue, policy, counts and end, a dict |
 
 - A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
   with a leading `/` is the application's (a declared global); any other is private to the
@@ -5009,6 +5027,83 @@ Each reads and writes one node with no other write between: not another program,
   that group published at the end of its last pump.
 - A program that is a single `msg-recv` call, standing in no other form, is an error: the call
   needs a form around it to take its value.
+- **A channel's capacity and full policy** (§8.1's `capacity:` and `full:`). A channel declares
+  none unless its entry gives one, and then keeps 1024 messages and drops a message past that.
+  When a `msg-send` finds no receiver waiting and no room:
+  - `drop` drops the message and counts it, and the send gives `{status path}` as usual;
+  - `refuse` gives `{status "error" path reason "full"}`, and nothing is sent;
+  - `wait` makes the sender wait, behind any sender already waiting, until a receive makes room
+    or the channel closes. `(ps)` shows such a sender waiting on `send <channel>`. A program with
+    a time limit (an action's `ariadne.limits.action_max_time`) waits at most what is left of it,
+    and then it ends as the time limit ends a program (`time_limit_exceeded`), which no `try`
+    catches.
+
+  A channel that is empty takes any one message, so a message larger than a byte capacity still
+  passes, alone. A document's policies hold from its load, at the execution group that keeps its
+  channels, whoever uses them: a channel it only receives on, or that only the host posts to, holds
+  its policy too. Only a program's send is refused or made to wait: a host's post, or a send from
+  another execution group, is dropped and counted when the channel is full.
+- **A channel's end** (`msg-close`). The code is one of `room-stream-close`'s: `done` (the
+  default), `refused`, `flow`, `gone`, `limit` or `error`; any other is a `ValueError`. A
+  runtime channel (`#`) can't be closed. After a close:
+  - receivers still take what was queued;
+  - then `msg-recv` gives nil after `done`, and after any other code raises `RuntimeError`
+    `msg-recv: <code>: <reason>`, with the fields `code` and `reason` (`the stream ended` when
+    the close gave none, as `room-stream-read`'s);
+  - every program waiting on the channel wakes, in another execution group too: a receiver as
+    above, a waiting sender with `{status "error" path reason "closed"}`, its message dropped;
+  - a send gives `{status "error" path reason "closed"}`.
+
+  A refused send's `path` is the channel as the program named it. `msg-close` of a channel whose
+  home is another execution group is a `RuntimeError`. A document's own channels open again,
+  with no policy until declared, when it is loaded again or unloaded: an end or a policy doesn't
+  outlive its document. A `global:` channel's stays.
+- `msg-stats` gives `queued`, `bytes` (the queued payloads' bytes), `capacity`, `unit`
+  (`"messages"` or `"bytes"`), `full`, `declared`, `closed`, `code` and `reason` (nil while
+  open); a channel with a policy or an end adds `sent`, `dropped`, `refused`, `waited` and
+  `senders` (waiting now). A channel whose home is another execution group gives `remote #t` and
+  only its `queued`, as `msg-pending` does.
+- A document with a channel that has a policy or an end, or a program waiting to send, can't be
+  moved to another process yet ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) SH17's move): the
+  move is refused, naming the channel.
+
+#### stdin, stdout and stderr
+
+`stdin`, `stdout` and `stderr` are reserved channel names: a `channels:` policy and its lint take
+them undeclared ([ARIADNE.md](ARIADNE.md) §8.4). A process may carry a **binding** that points
+each at a channel, or at `null`. A process without one keeps today's path for all three, and the
+document's own processes have none yet.
+
+| Call | Result |
+|---|---|
+| `(read-line)` | the next `stdin` message's payload, waiting for one; nil at `stdin`'s end, or with no binding |
+| `(stdio)` | `{stdin stdout stderr}`: each name's channel key, `"null"`, or nil for a name that keeps today's path |
+| `(spawn-opts opts source)` | `spawn`, with `opts` a dict: `stdio`, `name`, `priority` |
+| `(spawn-isolated-opts opts source)` | `spawn-isolated`, with `opts` a dict: `stdio`, `name`, `priority`, `args` |
+
+- `spawn`, `spawn-isolated` and `fork` copy the caller's binding. `opts`' `stdio` is a dict that
+  maps a name to `"inherit"` (the default; nil too), `"null"`, the caller's own `stdin`,
+  `stdout` or `stderr` of the same direction, a key `(stdio)` gave, or a channel name. A channel
+  name is checked as `msg-send` (for `stdout` and `stderr`) or `msg-recv` (for `stdin`) checks
+  it: an undeclared channel under a policy is a `RuntimeError`, a `/` channel in a sandbox and a
+  read-only grant as `stdout` or `stderr` are a `PermissionError`, and a `#` channel is a
+  `ValueError`. A name that is not one of the three, an option that is not listed, or a slot of
+  the other direction raises too. A child of `spawn-isolated-opts` bound to a channel runs beside
+  its parent, never in a spawn group.
+- Through a bound name, `print` and `eprint` send one `text/plain` message a line. On a full
+  `wait` channel the program waits, as `msg-send` does; where it can't (a generator's body), the
+  line goes past the capacity. On a closed channel they raise `RuntimeError` with the close's
+  `code` and `reason`, a program already waiting there included.
+- `read-line` raises `RuntimeError` with the code and reason after a close other than `done`,
+  and where a program cannot wait with nothing queued (a generator's body).
+- Through a bound name `msg-send` on `stdout` or `stderr` sends on the channel alone, with no
+  state node; `msg-recv` and `msg-pending` on them, and `msg-send` on `stdin`, are a
+  `PermissionError`. A `null` name takes a send and drops it (`{status "delivered"}`), gives nil
+  to a receive and 0 to `msg-pending`; `msg-close` of it gives `#f`, and `msg-stats` gives
+  `null #t`.
+- A process with a binding can't be moved to another process yet. A sandboxed program's
+  `spawn-opts` counts against its 64 processes, and its `spawn-isolated-opts` is a
+  `PermissionError`.
 
 #### Waiting
 
@@ -5063,8 +5158,9 @@ Each reads and writes one node with no other write between: not another program,
 - A sandboxed program sees only its scope's processes in its own execution group, and has at most 64
   live ones. Its `kill`, `pause`, `resume`, `set-priority` and `get-priority` of another's process
   are a `PermissionError`, and of a pid its group does not have give false (nil for `get-priority`),
-  or a `PermissionError` where the host knows the pid is another's. Its `spawn-isolated` is a
-  `PermissionError`, and `(has? "spawn-isolated")` is false.
+  or a `PermissionError` where the host knows the pid is another's. Its `spawn-isolated` and
+  `spawn-isolated-opts` are a `PermissionError`, and `(has? "spawn-isolated")` and
+  `(has? "spawn-isolated-opts")` are false.
 
 #### Time and budgets
 

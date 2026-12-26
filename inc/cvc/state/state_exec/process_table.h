@@ -194,6 +194,11 @@ public:
   /// caller resets their recv_path and readies them (set_status), which updates the rest. A
   /// bad_alloc hands over none.
   void take_receivers(const std::string &path, std::vector<process *> &out);
+  /// How many processes wait on `path` (the receiver index, no scan): IO-1's check_send.
+  std::size_t receivers_on(const std::string &path) const {
+    const auto it = bucket_of_.find(path);
+    return it == bucket_of_.end() ? 0 : buckets_[it->second].procs.size();
+  }
   /// Move the frame waiters to `out` likewise; the caller clears awaiting_frame and readies them.
   void take_awaiting(std::vector<process *> &out);
 

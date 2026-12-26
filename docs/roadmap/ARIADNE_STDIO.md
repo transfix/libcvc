@@ -10,7 +10,18 @@ the facts were gathered.*
 `proc-run`'s IO-P1 to IO-P7 (8.1) and IO-P8 to IO-P10 (8.2). Two answers went past the
 recommendations: a DSL `tee:` (IO-Q9, designed in 5.5.1) and an OS `proc-run` now (IO-Q15, 5.10).
 Section 9 adds their phases. Nothing about `proc-run` is open. IO-0 is #1987 and #1988, and this
-document is IO-0c; nothing else is built. The prior-art survey is
+document is IO-0c. On 2026-12-24 Joe chose IO-Q14 (b): IO-1's scheduler part now, its codec part
+after MC.9-MC.11. The scheduler part (`msg-close`, `capacity:` and `full:`, the parked sender,
+`msg-stats`) is built ([ARIADNE.md](../ARIADNE.md) §8.3,
+[`channel_flow.h`](../../inc/cvc/state/state_exec/channel_flow.h)); until the codec part, a move
+refuses a process or family with channel state. IO-2's core is built too: the binding
+([`stdio_binding.h`](../../inc/cvc/state/state_exec/stdio_binding.h)), `spawn-opts` and
+`spawn-isolated-opts` (IO-Q1 (a)), `(stdio)`, `print` and `eprint` through it, `read-line`, and the
+scheduler-thread core of an edge ([`stdio_pump.h`](../../inc/cvc/state/state_exec/stdio_pump.h);
+[ARIADNE.md](../ARIADNE.md) §8.4). Its open questions took the recommended defaults
+(`stdio-defaults-2026-12-25`), which Joe may still change. The `cvc exec` and pycvc edges are
+IO-2b and IO-2c; until IO-3, a document's own processes have no binding, so 5.1's first bullet
+waits for it. The prior-art survey is
 [ARIADNE_STDIO_CATALOGUE.md](ARIADNE_STDIO_CATALOGUE.md). The plan is tracked in the
 `ariadne-stdio` workstream.*
 
@@ -1235,7 +1246,10 @@ a `room-call`'s arguments. So under arisrv:
   - IO-9a's calls need nothing new: a call in flight is already refused.
 - **Sequencing.** These edit `state_value_codec.*` and `async_scheduler.cpp`, which MC.9-MC.11
   are about to change. So IO-1 and IO-2 start after MC.9-MC.11 merge, or take only the
-  scheduler part first and the codec part after (IO-Q14).
+  scheduler part first and the codec part after (IO-Q14). Joe chose the scheduler part first
+  (IO-Q14 (b), 2026-12-24). IO-1's scheduler part goes ahead of MC.9-MC.11, and the two snapshot
+  items above come with its codec part, after them. Until then a move refuses a process or family
+  with a channel policy, an end or a parked sender.
 
 ### 6.3 WASM guests under `poll(budget)`
 
@@ -1409,7 +1423,7 @@ is in the last column. Fourteen are the recommendation. IO-Q9 and IO-Q15 go furt
 | **IO-Q11** | Terminal control characters (F1) | (a) escape them toward a terminal unless the outermost document runs with `--stdio-raw`, and pass bytes unchanged to pipes and files; (b) escape them toward a terminal always; (c) leave them | **(a)**, and as IO-0, before the rest | (a) |
 | **IO-Q12** | WASM guests | (a) WASI fds 0-2 on the binding, parking as a `PendingImport`, after W-1; (b) keep the stubs | **(a)** | (a) |
 | **IO-Q13** | Relay | (a) clients get none; the server document's goes to the labelled log; a stream bridge later (IO-7); (b) also let clients read a server document's stdout | **(a)** | (a) |
-| **IO-Q14** | Order against MC.9-MC.11 | (a) IO-1 and IO-2 after MC.9-MC.11 merge; (b) the scheduler part now and the codec part after; (c) ahead of them | **(a)**, since Joe's order puts MC.9-MC.11 next | (a) |
+| **IO-Q14** | Order against MC.9-MC.11 | (a) IO-1 and IO-2 after MC.9-MC.11 merge; (b) the scheduler part now and the codec part after; (c) ahead of them | **(a)**, since Joe's order puts MC.9-MC.11 next | (a), moved to **(b)** on 2026-12-24: "Start IO-1 now" |
 | **IO-Q15** | Descriptors in general | (a) capability handles bound to channels, files and sockets later, no OS child processes; (b) an OS `proc-run` now | **(a)**, sized when asked | **(b)**, with (a) for files and sockets later: `proc-run` now (5.10, 8.1) |
 | **IO-Q16** | Where it is tracked | (a) this new workstream, `ariadne-stdio`; (b) inside state-exec-lang or libcvc | **(a)** | (a) |
 
@@ -1458,7 +1472,7 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
 |---|---|---|---|
 | **IO-0** | The two gaps, two PRs. (a) F2: a test that a module granted a channel `ro` can't send on it, then `resolve_channel` honours the mode. (b) F1: a test that a document's `print` of ESC under `ari run` reaches the screen, then the S3 escaping on a terminal and print routed to the log under a full-screen UI (IO-Q10, IO-Q11). Also F3's two stale lines | IO-Q7, IO-Q10, IO-Q11 | 2-4 |
 | **IO-0c** | The spec: this design as `docs/roadmap/ARIADNE_STDIO.md` in libcvc, with each answer to section 8 | Joe's answers | 1-2 |
-| **IO-1** | Channels gain `msg-close`, capacity and `full:` policies, the parked sender in both schedulers, `msg-stats`, and the codec carrying them. A/B of the msg rows | MC.9-MC.11 (IO-Q14) | 6-9 |
+| **IO-1** | Channels gain `msg-close`, capacity and `full:` policies, the parked sender in both schedulers, `msg-stats`, and the codec carrying them. A/B of the msg rows | the codec part only: MC.9-MC.11 (IO-Q14 (b), 2026-12-24) | 6-9 |
 | **IO-1b** | `tee:` on `channels:` (5.5.1): copies on declared channels and on link holes; `wait` copies admitted with the primary; per-target drops in `msg-stats`; the 8-copy cap; the codec carrying the list. It needs no A/B of its own if the undeclared path is unchanged, which review checks | IO-1 | 2-3 |
 | **IO-2** | The per-process binding: spawn inheritance and options, `(stdio)`, `print` to `stdout`, `eprint`, `read-line`. The `cvc exec` and pycvc edges (pycvc's `print` to `sys.stdout` falls out). Tests: `cvc exec` filters bytes unchanged, gives EOF, and handles EPIPE, on Linux and Windows | IO-1 | 5-7 |
 | **IO-3** | The Ariadne edge: `ari run --headless`; reader and writer threads; the full-screen rule; the arigl, arix and arisrv labels; the Windows console and pipe paths; browser builds. CI: `printf ... \| ari run --headless cat.ari \| ...` on the three platforms | IO-2 | 6-9 |
@@ -1488,7 +1502,8 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
 **Work in flight this must not collide with:**
 
 - **state-exec-perf.** MC.9-MC.11 come next, in `state_value_codec.*`, `async_scheduler.cpp`
-  and `exec_coordinator.*`. IO-1 and IO-2 wait for them (IO-Q14). Locks L5-L7 follow and touch
+  and `exec_coordinator.*`. IO-1's scheduler part goes ahead of them and its codec part waits for
+  them (IO-Q14 (b), 2026-12-24); IO-2 follows IO-1. Locks L5-L7 follow and touch
   `lock_home.*`, which this doesn't.
 - **SH17 (shell).**
   - Open: SH17d-8b (#1960), SH17e-1 (#1942) and SH17e-2 (#1943), then SH17g.

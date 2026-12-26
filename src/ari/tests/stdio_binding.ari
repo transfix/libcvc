@@ -1,0 +1,63 @@
+# stdio_binding.ari — a process's stdin, stdout and stderr (IO-2, docs/roadmap/ARIADNE_STDIO.md
+# 5.1, 5.2), as ari_stdio_binding: spawn-opts and its stdio dict, (stdio), print and eprint to a
+# bound channel, read-line, the null binding and the direction rules. `ari test` installs no edge,
+# so a test's own process keeps today's path; each test binds a child with spawn-opts and reads
+# what it sent. state_exec_stdio_test covers both schedulers, the edge's core and parking.
+
+meta:
+  name: Stdio binding
+  author: cvc
+  min_libcvc: 4.0.23
+
+channels:
+  - out
+  - err
+
+windows:
+  - window: Stdio
+    children:
+      - text: Stdio binding
+
+tests:
+  spawn_opts_sends_a_childs_print_to_a_channel: |
+    (spawn-opts (dict "stdio" (dict "stdout" "out") "name" "printer") "(print 1 \"two\")")
+    (assert (= (get-attr (msg-recv "out") "payload") "1 \"two\"\n"))
+  spawn_opts_sends_a_childs_eprint_to_its_stderr: |
+    (spawn-opts (dict "stdio" (dict "stderr" "err")) "(eprint \"bad\")")
+    (set m (msg-recv "err"))
+    (assert (= (get-attr m "payload") "\"bad\"\n") (str m))
+    (assert (= (get-attr m "content_type") "text/plain") (str m))
+  a_raw_msg_send_on_stdout_keeps_its_bytes: |
+    (spawn-opts (dict "stdio" (dict "stdout" "out")) "(msg-send \"stdout\" \"no newline\")")
+    (assert (= (get-attr (msg-recv "out") "payload") "no newline"))
+  null_stdout_discards: |
+    (spawn-opts (dict "stdio" (dict "stdout" "null" "stderr" "err"))
+      "(begin (print 2) (msg-send \"stdout\" \"x\") (eprint \"after\"))")
+    (assert (= (get-attr (msg-recv "err") "payload") "\"after\"\n"))
+    (assert (= (msg-pending "out") 0))
+  null_stdin_is_at_its_end: |
+    (spawn-opts (dict "stdio" (dict "stdin" "null" "stdout" "out"))
+      "(msg-send \"stdout\" (json-encode (list (read-line) (msg-pending \"stdin\"))))")
+    (assert (= (get-attr (msg-recv "out") "payload") "[null,0]"))
+  read_line_is_nil_without_an_edge: |
+    (assert (is-null (read-line)))
+  stdio_dict_names_the_binding: |
+    (set s (stdio))
+    (assert (is-null (get-attr s "stdout")) (str s))
+    (spawn-opts (dict "stdio" (dict "stdout" "out" "stdin" "null"))
+      "(let ((s (stdio))) (msg-send \"stdout\" (str-concat (get-attr s \"stdin\") \" \" (get-attr s \"stdout\"))))")
+    (set got (get-attr (msg-recv "out") "payload"))
+    (assert (string.starts-with got "null ") got)
+    (assert (string.ends-with got "channels.out") got)
+  a_child_passes_its_binding_on: |
+    (spawn-opts (dict "stdio" (dict "stdout" "out"))
+      "(spawn-opts (dict \"stdio\" (stdio)) \"(print 3)\")")
+    (assert (= (get-attr (msg-recv "out") "payload") "3\n"))
+  a_bound_stdout_is_send_only: |
+    (spawn-opts (dict "stdio" (dict "stdout" "out" "stderr" "err"))
+      "(eprint (try (begin (msg-recv \"stdout\") \"allowed\") (catch (PermissionError e) \"refused\")))")
+    (assert (= (get-attr (msg-recv "err") "payload") "\"refused\"\n"))
+  spawn_opts_refuses_a_runtime_channel: |
+    (set r (try (begin (spawn-opts (dict "stdio" (dict "stdout" "x#1")) "1") "spawned")
+                (catch (ValueError e) "refused")))
+    (assert (= r "refused") r)

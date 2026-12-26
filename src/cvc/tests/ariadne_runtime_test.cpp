@@ -18739,8 +18739,10 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   Runtime &rt = shell.rt();
   ASSERT_TRUE(shell.opened());
   std::string sbx = "pending", loc = "pending", doc = "pending";
-  const std::string program = "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" "
-                              "\"no\")) (spawn-isolated \"(+ 1 2)\"))";
+  const std::string program =
+      "(begin (state-set \"has\" (if (has? \"spawn-isolated\") \"yes\" \"no\"))"
+      " (state-set \"has_opts\" (if (has? \"spawn-isolated-opts\") \"yes\" \"no\"))"
+      " (spawn-isolated \"(+ 1 2)\"))";
   ASSERT_TRUE(rt.run_program_in_mount("sbx", program, [&](const std::string &h) { sbx = h; }));
   ASSERT_TRUE(rt.run_program_in_mount("loc", program, [&](const std::string &h) { loc = h; }));
   rt.run_program(program, [&](const std::string &h) { doc = h; });
@@ -18749,18 +18751,22 @@ TEST(AriadneIsolatedDocs, PA05_SandboxRefusesSpawnIsolated) {
   EXPECT_NE(sbx.find("PermissionError"), std::string::npos) << sbx;
   EXPECT_NE(sbx.find("not allowed in a sandbox"), std::string::npos) << sbx;
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has"), "no");
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbx.has_opts"), "no"); // IO-2's spawn-isolated-opts too
+  EXPECT_EQ(peek(app, "docs.pa5.includes.loc.has_opts"), "yes");
   EXPECT_EQ(loc.find("PermissionError"), std::string::npos) << loc;
   EXPECT_EQ(doc.find("PermissionError"), std::string::npos) << doc;
   // A sandboxed entry's init: (the init lane's own has?).
   const fs::path init_doc =
       write_doc(shell.dir, "init.ari", R"(meta: { name: Init, min_libcvc: "0.0.0" }
-init: (state-set "init_has" (if (has? "spawn-isolated") "yes" "no"))
+init: (begin (state-set "init_has_opts" (if (has? "spawn-isolated-opts") "yes" "no"))
+             (state-set "init_has" (if (has? "spawn-isolated") "yes" "no")))
 root:
   - text: init
 )");
   cvc::state::instance(app)("docs.pa5.apps.sbi.uri").value(init_doc.generic_string());
   ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "docs.pa5.includes.sbi.init_has").empty(); }));
   EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has"), "no");
+  EXPECT_EQ(peek(app, "docs.pa5.includes.sbi.init_has_opts"), "no");
 }
 
 // PA-6 (S3d.1): a stream an action opened in an action group posts there; when the document turns
@@ -21122,4 +21128,232 @@ TEST(AriadneIsolatedDocs, F2_ASandboxCannotSetOrGetPriorityAcrossGroups) {
   EXPECT_EQ(info->priority, before->priority) << "the sandbox changed the target's priority";
   EXPECT_EQ(info->status, se::process_status::waiting);
   EXPECT_EQ(target_how, "pending");
+}
+
+// ===========================================================================
+// IO-1 (docs/roadmap/ARIADNE_STDIO.md 5.3, 6.1): a document's channels: capacity and full policy
+// hold for its programs, and the action lane's time cap bounds a sender parked on a full `wait`
+// channel.
+// ===========================================================================
+
+namespace {
+
+// (why r): a msg-send reply's reason, or "ok" when it has none (its status is the state bus's).
+const std::string kWhy =
+    "(defun why (r) (try (get-attr r \"reason\") (catch (KeyError e) \"ok\")))";
+
+// Run `program` as an action and drain until it ends: "" when it finished, else why not.
+std::string run_to_end(AppRuntime &art, const std::string &program, int seconds = 20) {
+  bool ended = false;
+  std::string how = "timed out";
+  art.run_program("(begin " + kWhy + " " + program + ")", [&](const std::string &h) {
+    ended = true;
+    how = h;
+  });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  while (!ended && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    if (!ended)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return how;
+}
+
+std::string flow_value(cvc::app &app, const std::string &path) {
+  return cvc::state::instance(app)(path).value();
+}
+
+const char *kFlowDoc = "meta: {min_libcvc: 3.4.0}\n"
+                       "channels:\n"
+                       "  - channel: jobs\n"
+                       "    capacity: 1\n"
+                       "    full: refuse\n"
+                       "  - channel: pipe\n"
+                       "    capacity: 1\n"
+                       "    full: wait\n"
+                       "  - channel: bus\n"
+                       "    global: true\n"
+                       "    capacity: 4B\n"
+                       "    full: refuse\n"
+                       "  - free\n"
+                       "root:\n  - text: flow\n";
+
+} // namespace
+
+TEST(AriadneChannelFlow, ADocumentsCapacityAndFullPolicyHoldForItsPrograms) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.flow");
+  art.load(doc.string());
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (msg-send "jobs" "1")
+    (state-set "jobs" (get-attr (msg-send "jobs" "2") "reason"))
+    (msg-send "free" "1")
+    (state-set "free" (why (msg-send "free" "2")))
+    (msg-send "/bus" "abcd")
+    (state-set "bus" (get-attr (msg-send "/bus" "e") "reason"))
+    (let ((s (msg-stats "jobs")))
+      (state-set "stats" (json-encode (list (get-attr s "declared") (get-attr s "capacity")
+                                            (get-attr s "full") (get-attr s "refused")))))
+    (state-set "free_declared" (if (get-attr (msg-stats "free") "declared") "yes" "no"))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.jobs"), "full");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.free"), "ok");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.bus"), "full");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.stats"), R"([true,1,"refuse",1])");
+  EXPECT_EQ(flow_value(app, "ui.docs.flow.free_declared"), "no");
+}
+
+TEST(AriadneChannelFlow, AnActionParkedOnAFullWaitChannelGoesOnOnceAnotherReceives) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_wait.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(10.0);
+  AppRuntime art(app, "ui.docs.flowwait");
+  art.load(doc.string());
+  bool sender_ended = false;
+  std::string sender_how = "running";
+  art.run_program("(begin " + kWhy + R"(
+    (msg-send "pipe" "1")
+    (state-set "second" (why (msg-send "pipe" "2")))))",
+                  [&](const std::string &h) {
+                    sender_ended = true;
+                    sender_how = h;
+                  });
+  for (int i = 0; i < 50; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_FALSE(sender_ended) << "the second send waits for room: " << sender_how;
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (set a (get-attr (msg-recv "pipe") "payload"))
+    (set b (get-attr (msg-recv "pipe") "payload"))
+    (state-set "got" (str-concat a b))))"),
+            "");
+  for (int i = 0; i < 500 && !sender_ended; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(sender_how, "");
+  EXPECT_EQ(flow_value(app, "ui.docs.flowwait.got"), "12");
+  EXPECT_EQ(flow_value(app, "ui.docs.flowwait.second"), "ok");
+}
+
+TEST(AriadneChannelFlow, TheActionLanesTimeCapBoundsASenderNobodyReads) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_cap.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(0.3);
+  AppRuntime art(app, "ui.docs.flowcap");
+  art.load(doc.string());
+  const auto t0 = std::chrono::steady_clock::now();
+  // D3 (a default Joe can override): the wait ends the action as its time cap ends one, which a
+  // try around the send can't catch.
+  const std::string how = run_to_end(art, R"((begin
+    (msg-send "pipe" "1")
+    (try (msg-send "pipe" "2") (catch (TimeoutError e) "caught"))
+    (state-set "after" "sent")))");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_NE(how.find("time_limit_exceeded"), std::string::npos) << how;
+  EXPECT_LT(took, 10.0);
+  EXPECT_NE(flow_value(app, "ui.docs.flowcap.after"), "sent");
+}
+
+namespace {
+
+const char *kHostFedDoc = "meta: {min_libcvc: 3.4.0}\n"
+                          "channels:\n"
+                          "  - channel: events\n"
+                          "    capacity: 2\n"
+                          "    full: drop\n"
+                          "root:\n  - text: fed\n";
+
+// The host posts five messages to the document's `events` channel, at the scheduler that keeps
+// it, before any program of the document uses it; then a program reads its stats and receives
+// the first (a host's post is the message itself, with no envelope).
+void post_five_then_read(cvc::app &app, AppRuntime &art, const std::string &prefix) {
+  namespace se = cvc::state_exec;
+  se::exec_group *const g = art.runtime().isolated_group();
+  se::async_scheduler &home = g ? g->sched() : app.exec_scheduler();
+  for (int i = 1; i <= 5; ++i)
+    home.post_message(prefix + ".channels.events", se::value_t(std::to_string(i)));
+  for (int i = 0; i < 5; ++i)
+    art.drain();
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (let ((s (msg-stats "events")))
+      (state-set "stats" (json-encode (list (get-attr s "declared") (get-attr s "queued")
+                                            (get-attr s "dropped")))))
+    (state-set "first" (msg-recv "events"))))"),
+            "");
+}
+
+} // namespace
+
+// A document's policy holds from its load, for a channel its programs only receive on: the host's
+// posts past its capacity are dropped and counted there, not queued under the undeclared rule.
+TEST(AriadneChannelFlow, APolicyHoldsFromTheLoadForAChannelOnlyReceivedOn) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_fed.ari");
+  std::ofstream(doc) << kHostFedDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.fed");
+  art.load(doc.string());
+  post_five_then_read(app, art, "ui.docs.fed");
+  EXPECT_EQ(flow_value(app, "ui.docs.fed.stats"), "[true,2,3]");
+  EXPECT_EQ(flow_value(app, "ui.docs.fed.first"), "1");
+}
+
+// The same in a document with a group of its own: its placement, decided after the load, moves its
+// policies to that group, which keeps its channels.
+TEST(AriadneChannelFlow, APolicyHoldsAtTheGroupTheDocumentIsPlacedIn) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_fed_iso.ari");
+  std::ofstream(doc) << kHostFedDoc;
+  cvc::app app;
+  isolate_documents(app, 2);
+  AppRuntime art(app, "ui.docs.fediso");
+  art.load(doc.string());
+  art.drain();
+  ASSERT_NE(art.runtime().isolated_group(), nullptr) << art.runtime().isolation_reason();
+  post_five_then_read(app, art, "ui.docs.fediso");
+  EXPECT_EQ(flow_value(app, "ui.docs.fediso.stats"), "[true,2,3]");
+  EXPECT_EQ(flow_value(app, "ui.docs.fediso.first"), "1");
+}
+
+// Unloading a document releases its channels' state in the scheduler that outlives it (group 0):
+// its policies, ends and counts go with it. A global channel's is the app's, and stays.
+TEST(AriadneChannelFlow, UnloadingADocumentReleasesItsChannelsState) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  namespace se = cvc::state_exec;
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_flow_gone.ari");
+  std::ofstream(doc) << kFlowDoc;
+  cvc::app app;
+  const std::string jobs = "ui.docs.flowgone.channels.jobs";
+  const std::string pipe = "ui.docs.flowgone.channels.pipe";
+  {
+    AppRuntime art(app, "ui.docs.flowgone");
+    art.load(doc.string());
+    EXPECT_EQ(run_to_end(art, R"((msg-close "pipe" "gone" "left"))"), "");
+    ASSERT_TRUE(app.exec_scheduler().get_channel_stats(jobs).declared) << "declared at the load";
+    ASSERT_TRUE(app.exec_scheduler().get_channel_stats(pipe).closed);
+  }
+  EXPECT_FALSE(app.exec_scheduler().get_channel_stats(jobs).state);
+  EXPECT_FALSE(app.exec_scheduler().get_channel_stats(pipe).state);
+  EXPECT_TRUE(app.exec_scheduler().get_channel_stats("bus").declared) << "a global's stays";
 }

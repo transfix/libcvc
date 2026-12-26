@@ -683,6 +683,24 @@ TEST_F(CoordinatorTest, AMigrationWhoseSendThrowsResumesItsProcess) {
   c.stop();
 }
 
+// IO-1: a process whose chroot has channel state (a policy, an end or a parked sender) is not
+// migrated, since the process codec carries none of it yet (channel_flow.h): the migration fails,
+// and the process runs on here.
+TEST_F(CoordinatorTest, AProcessWithChannelStateIsNotMigrated) {
+  coord.start();
+  execute_options opts;
+  opts.root_path = "doc";
+  const int pid = sched.execute(std::string("(while #t nil)"), opts);
+  ASSERT_EQ(sched.close_channel("doc.channels.out", "done", ""), 1);
+  EXPECT_NE(sched.channel_move_refusal(pid), "");
+  EXPECT_TRUE(coord.migrate(pid, "node-B").success); // requested
+  sched.step();
+  EXPECT_EQ(sched.get_process_info(pid)->status, process_status::ready);
+  auto s = coord.stats();
+  EXPECT_EQ(s.migrations_failed, 1u);
+  EXPECT_EQ(s.migrations_initiated, 0u);
+}
+
 // A sent migration whose source process can't be killed: its kill is made to throw before it
 // kills, by marking the scheduler's thread as running an async kernel from the send on (every
 // scheduler mutator refuses a kernel). The entry tries the kill once more, then leaves the process

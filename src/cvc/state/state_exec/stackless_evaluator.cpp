@@ -804,11 +804,17 @@ struct step_depth_guard {
 
 // An await_call frame keeps
 //   extra_strs  = {the channel its process waits on, the function's name, "retry" or "",
-//                  the retried call's slot or ""},
+//                  the retried call's slot or "", and the field it projects when it has one},
 //   extra_vals  = {the handle of what it waits for (nil: a channel)},
 //   extra_lists = {the call's arguments},
 // and index 0 while it waits, 1 once delivered to (results = {what was}), 2 once timed out.
-enum await_slot_index : std::size_t { await_channel, await_function, await_retry, await_item };
+enum await_slot_index : std::size_t {
+  await_channel,
+  await_function,
+  await_retry,
+  await_item,
+  await_project
+};
 
 void begin_await(eval_frame &frame, detail::await_request r) {
   frame.phase = eval_phase::await_call;
@@ -819,6 +825,8 @@ void begin_await(eval_frame &frame, detail::await_request r) {
   frame.extra_strs = {std::move(r.channel), std::move(r.function),
                       r.retry ? std::string("retry") : std::string(),
                       r.slot ? std::to_string(*r.slot) : std::string()};
+  if (!r.project.empty()) // IO-2 (read-line): only a call that projects pays for the slot
+    frame.extra_strs.push_back(std::move(r.project));
   frame.extra_env = nullptr;
   if (r.ready) {
     frame.results.assign(1, std::move(*r.ready));
@@ -906,6 +914,28 @@ bool expire_await(evaluator_state &st) {
   if (st.stack.empty() || st.stack.back().phase != eval_phase::await_call)
     return false;
   st.stack.back().index = 2;
+  return true;
+}
+
+bool raise_at_park(evaluator_state &st, value_t exc) {
+  if (st.stack.empty())
+    return false;
+  eval_frame &top = st.stack.back();
+  if (top.phase == eval_phase::await_call) {
+    // The call raises: its frame becomes a raise of `exc`, as (raise e) once e is evaluated.
+    top.phase = eval_phase::raise_value;
+    top.index = 0;
+    top.results.assign(1, std::move(exc));
+    top.extra_vals.clear();
+    top.extra_strs.clear();
+    top.extra_lists.clear();
+    return true;
+  }
+  // The placeholder stays in `top`, which the raise unwinds.
+  environment_ptr env = top.env;
+  push_new_frame(st.stack, value_t(), std::move(env));
+  st.stack.back().phase = eval_phase::raise_value;
+  st.stack.back().results.push_back(std::move(exc));
   return true;
 }
 
@@ -2646,10 +2676,14 @@ void stackless_evaluator::step_await_call(evaluator_state &state, eval_frame &fr
   const std::string function = frame.extra_strs[await_function];
   const std::shared_ptr<detail::awaitable> awaited = detail::awaitable_of(frame.extra_vals[0]);
   const std::vector<std::pair<std::string, value_t>> fields = {{"function", value_t(function)}};
-  if (frame.index == 2)
+  const bool on_channel = frame.extra_vals[0].is_nil();
+  if (frame.index == 2) {
+    // A parked sender's wait (IO-1) is timed only by its process's time limit: the cap's own end.
+    if (on_channel && function == "msg-send")
+      throw wait_time_limit_exceeded("msg-send: the time limit ran out while it waited for room");
     throw dsl_error("TimeoutError", function + ": no result within the time it was given", "async",
                     fields);
-  const bool on_channel = frame.extra_vals[0].is_nil();
+  }
   if (frame.index == 0 && !on_channel && !(awaited && awaited->finished()))
     // Stepped while it waits: a process restored from a snapshot, whose call is gone.
     throw dsl_error("RuntimeError",
@@ -2697,6 +2731,18 @@ void stackless_evaluator::step_await_call(evaluator_state &state, eval_frame &fr
     return;
   }
   value_t value = awaited ? awaited->outcome() : std::move(frame.results[0]);
+  if (frame.extra_strs.size() > await_project && !frame.extra_strs[await_project].empty())
+    if (const auto *d = std::get_if<dict_ptr>(&value.v)) {
+      // IO-2 (await_request::project): the field of what was delivered, nil when it has none.
+      value_t field;
+      if (*d)
+        for (const auto &[k, v] : **d)
+          if (k == frame.extra_strs[await_project]) {
+            field = v;
+            break;
+          }
+      value = std::move(field);
+    }
   pop_frame(state, std::move(value));
 }
 

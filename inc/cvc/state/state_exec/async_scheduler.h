@@ -128,7 +128,9 @@ enum class move_refusal : std::uint8_t {
   owner_closing,  ///< its owner's gate is closing (pool.kill_owner)
   shared,         ///< the isolation walk refused it (any verdict but isolated)
   target_closed,  ///< the target refused the post (routed out, destroying, or not a group)
-  unwritable      ///< Stage M: the codec refused to write it (a closure generator)
+  unwritable,     ///< Stage M: the codec refused to write it (a closure generator)
+  channel_flow    ///< IO-1: a parked sender, or a channel with a policy or an end, that a move
+                  ///< can't carry until the codec part of IO-1 (channel_flow.h)
 };
 /// "none", "unknown", "not ready", ..., "shared", "target closed".
 std::string to_string(move_refusal r);
@@ -166,6 +168,8 @@ struct family_check {
   /// checks); shared (the isolation walk: any verdict but isolated).
   /// unwritable: the codec refused to write the family (snapshot_family: a closure generator;
   /// the message says where).
+  /// channel_flow: a member parked as a sender, or waiting on a key with IO-1 state, or a key
+  /// under key_roots has such state (channel_flow.h): the codec carries none of it yet.
   move_refusal what = move_refusal::none;
   int pid = -1;        ///< the member refused (current: the process being stepped)
   int outsider = -1;   ///< shared: the process outside the family that reaches it, if one does
@@ -390,6 +394,9 @@ public:
   /// give it `msg` as deliver_to_receivers gives a waiter its message, ready it, and return true;
   /// else false (stale). Scheduler thread.
   bool deliver_to(int pid, std::uint64_t seq, const std::string &key, const value_t &msg);
+  /// IO-1: as deliver_to, for a key its home closed with an end other than done: the wait raises
+  /// `error` at its receive instead of getting a message.
+  bool raise_to(int pid, std::uint64_t seq, const std::string &key, const value_t &error);
 
   /// The ingress cap (S2-Q10): the capped entries (send entries and host post_message posts) the
   /// ingress may hold undrained; 0: none. The tree's state_exec.groups.ingress_cap, else 65536; a
@@ -617,6 +624,21 @@ public:
   /// Max messages queued per path when no receiver waits (0 = unlimited).
   std::size_t max_pending_messages = 1024;
 
+  // --- Channel flow (IO-1: channel_flow.h) ---
+  // A key's state lives at its home: declare_channel and close_channel refuse a key homed in
+  // another group, and get_channel_stats gives such a key's published count (remote).
+  bool declare_channel(const std::string &key, const channel_flow_policy &policy) override;
+  send_gate check_send(const std::string &key, std::size_t bytes) override;
+  bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                   std::optional<double> seconds, send_admit_fn admit) override;
+  int close_channel(const std::string &key, const std::string &code,
+                    const std::string &reason) override;
+  std::size_t release_channels(const std::string &prefix) override;
+  bool release_channel(const std::string &key) override;
+  int deliver_past_capacity(const std::string &key, const value_t &msg) override;
+  const channel_end *channel_closed(const std::string &key) const override;
+  channel_stats get_channel_stats(const std::string &key) const override;
+
   /// THREAD-SAFE ingress: post a message from ANY thread (e.g. an app.computePool()
   /// worker that finished the async work a `(msg-recv "path")` action is parked on).
   /// The message is queued under a lock and delivered on the scheduler's own thread at
@@ -705,7 +727,9 @@ public:
   /// since the snapshot is delivered as a watch event. A call it was waiting for can't resume: the
   /// call raises RuntimeError when the process runs. Returns the pid.
   int restore(process_ptr proc);
-  /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid.
+  /// Snapshot process `pid` into `node` (encode_process). False for an unknown pid, and (IO-1) for
+  /// a sender parked on a full channel or a receiver waiting on a key with a policy or an end,
+  /// which the codec can't carry yet: can_snapshot names why.
   bool snapshot(int pid, cvc::state &node) const;
   /// Restore a snapshot(): restore_with(node, env_for) with an env_for that returns `natives`
   /// alone (rebind_natives over every decoded scope, not only the frames'). Pass the environment
@@ -1075,6 +1099,36 @@ private:
   /// Per-path FIFO for messages sent when no receiver is waiting (mirrors sync scheduler). A deque:
   /// a requeue goes to its front (S2b.4).
   std::unordered_map<std::string, std::deque<value_t>> pending_messages_;
+  /// IO-1: the keys with a policy or an end (channel_flow.h). Empty, every message path takes
+  /// today's way after one check.
+  detail::channel_table channels_;
+  // After a message of `bytes` payload bytes left `key`'s queue: admit the senders parked on it
+  // that fit now, in the order they parked.
+  void channel_popped(const std::string &key, std::size_t bytes);
+  // Drop the senders parked on `key` that no longer wait there (timed out, killed, restarted).
+  void prune_senders(detail::channel_table::entry &e, const std::string &key);
+  // Whether `p` waits as the sender parked on `key`.
+  bool parked_sender(const process &p, const std::string &key) const;
+  // Why `p` can't be snapshotted for its channels (a stdio binding, a parked sender, or a
+  // receiver waiting on a key with a policy or an end), or empty: snapshot(pid) and can_snapshot
+  // share it, so the two refuse alike.
+  std::string channel_wait_refusal(const process &p) const;
+  // Wake `p`, waiting on a channel, with `v` as what its wait gives.
+  void wake_with(process &p, const value_t &v);
+  // Wake `p`, waiting on a channel, raising `error` at its receive (an end other than done).
+  void raise_with(process &p, const value_t &error);
+  // Wake the senders parked on `key` with the closed reply, or a print's raise with `end`
+  // (IO-2); their messages are dropped.
+  void wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
+                           const std::string &key, const channel_end &end);
+  // The remote waiters this home recorded on `key`, answered with its end (end_answer).
+  void end_remote_waiters(const std::string &key, const value_t &answer);
+  // A deliver of `key`'s end to the wait (pid, seq) of group `to`: nil after done, else the
+  // close's error, which its receiver raises. Never requeued: a stale one is dropped.
+  void post_end(const std::string &key, const group_ref &to, int pid, std::uint64_t seq,
+                const value_t &answer);
+  // What a receive of a closed `e` gives once it is drained: nil after done, else the error.
+  static value_t end_answer(const detail::channel_table::entry &e);
 
   /// The ordered ingress (S2b.1; exec_router.h): post_message's messages, post_control's commands
   /// and router entries in one queue, applied in post order by a drain, after the lock port's posts

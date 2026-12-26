@@ -452,7 +452,9 @@ published_process async_scheduler::make_row(const process &p, clock::time_point 
     if (p.lock_waiting)
       r.waits_on = "lock /" + detail::lock_home::waiting_key(p);
     else if (p.recv_path)
-      r.waits_on = "msg " + *p.recv_path;
+      r.waits_on = detail::is_send_wait_key(*p.recv_path) // IO-1: a sender parked on a full key
+                       ? "send " + p.recv_path->substr(0, p.recv_path->size() - 5)
+                       : "msg " + *p.recv_path;
     else if (p.wake_time)
       r.waits_on = "sleep";
     else if (p.awaiting_frame)

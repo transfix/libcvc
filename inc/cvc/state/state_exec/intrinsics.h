@@ -15,12 +15,17 @@
 #include <boost/shared_ptr.hpp>
 #include <cstring> // std::strcmp — document_scope's cross-module-stable type tag compare
 #include <cvc/state/state.h> // cvc::pin_vector
+#include <cvc/state/state_exec/builtins.h>     // print_sink (make_stdio_print)
+#include <cvc/state/state_exec/channel_flow.h> // channel_policy::flow
+#include <cvc/state/state_exec/stdio_binding.h> // stdio_ptr (IO-2)
 #include <cvc/state/state_exec/types.h>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -84,6 +89,13 @@ struct channel_policy {
   // says.
   std::string sandbox;
   std::function<bool(const std::string &channel)> own_hash;
+  /// The capacities and full policies its document declared (IO-1, channel_flow.h), by
+  /// scheduler key (resolve_channel_key of the document's root and the declared name). The
+  /// Runtime declares them at the document's home when it loads (Runtime::set_channel_flow); a
+  /// msg-send, msg-close or msg-stats on such a key declares it too (scheduler_base::
+  /// declare_channel), where its home was not known then.
+  /// Empty for a document that declares none: its msg-* take today's path.
+  std::vector<std::pair<std::string, channel_flow_policy>> flow;
 };
 
 // A per-DOCUMENT resource scope, threaded through intrinsics_context by a non-owning pointer. The
@@ -259,6 +271,18 @@ static_assert(std::is_aggregate_v<intrinsics_context>); // hosts may brace-initi
 /// context per process and injects intrinsics before execution begins.
 void register_intrinsics(environment_ptr env, intrinsics_context *ctx);
 
+/// The verbs that start a child process: spawn, spawn-opts, fork, spawn-isolated and
+/// spawn-isolated-opts. A host that confines who starts children (a sandbox's process cap and its
+/// refusal of an isolated child, has?'s answers, a guest that may not start programs) takes the
+/// names from here, so a new spawn verb can't be missed. A constant table: no process-wide state
+/// (tools/singleton_scan).
+std::span<const std::string_view> spawn_verbs() noexcept;
+/// Whether `name` is one of spawn_verbs().
+bool is_spawn_verb(std::string_view name) noexcept;
+/// Whether `name` is a spawn verb whose child runs in another group (spawn-isolated,
+/// spawn-isolated-opts), which a sandbox refuses.
+bool is_isolated_spawn_verb(std::string_view name) noexcept;
+
 /// The spawn_context callback for a host that registers the plain intrinsics: each child gets a
 /// context copying the parent's (scheduler, async host, root, chroot, identity, channel policy,
 /// document, lock fields and this callback, so grandchildren get one too) and
@@ -339,6 +363,11 @@ void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &c
 // suspended, or if this is a top-level call with no enclosing frame to receive the delivered value
 // (which would otherwise leave a done-and-waiting zombie).
 value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch);
+/// The same for `verb`'s receive (msg-recv's): once nothing is queued, a channel that was closed
+/// (IO-1, channel_flow.h) gives nil after a `done` close, and after any other code raises
+/// RuntimeError "<verb>: <code>: <reason>" with `code` and `reason`, instead of parking.
+value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch,
+                        const char *verb);
 
 // §13.8 futures — a future handle is a tagged one-key dict {"__future__": "<reply-channel>"} (a
 // dict_ptr; NO new value_t alternative, so no codec/serialization ripple). An async producer such
@@ -348,6 +377,31 @@ value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std
 // shared convention so producers and consumers never disagree on the tag.
 value_t make_future(const std::string &channel);
 std::optional<std::string> future_channel_of(const value_t &v);
+
+// IO-2 (stdio_binding.h; docs/roadmap/ARIADNE_STDIO.md 5.1, 5.2): the process's stdin, stdout and
+// stderr. register_intrinsics binds print, eprint, read-line, (stdio), spawn-opts and
+// spawn-isolated-opts.
+
+/// The binding as (stdio) gives it: {stdin stdout stderr}, each its key, "null", or nil for a
+/// name that keeps today's path. Nil for every name when `b` is null.
+value_t stdio_dict(const stdio_ptr &b);
+
+/// A child's binding from spawn-opts' "stdio" dict `opt`, over `parent` (the caller's). Each
+/// name takes "inherit" (the default: the caller's slot), "null", or a channel the caller could
+/// use that way: a name msg-send (stdout, stderr) or msg-recv (stdin) would accept from the
+/// caller, checked as they check it (its scope, its grants, the sandbox and a strict channel
+/// policy; no '#' name), or a key of the caller's own binding of the same direction, so (stdio)
+/// passed back works and widens nothing (S2). A stdio name passes the caller's slot of that name,
+/// for a slot of the same direction. Anything else raises ValueError or PermissionError. Null
+/// when every slot keeps today's path.
+stdio_ptr parse_spawn_stdio(intrinsics_context *ctx, const value_t &opt, const stdio_ptr &parent,
+                            const char *who);
+
+/// A `print` (stdio_name::out) or `eprint` (err) native for a host that binds its own print by
+/// name over register_intrinsics' (Ariadne's capture): for a process whose slot is bound it sends
+/// the line there, as register_intrinsics' does; for one whose slot keeps today's path it hands
+/// the line to `unbound`.
+native_fn make_stdio_print(intrinsics_context *ctx, stdio_name which, print_sink unbound);
 
 namespace detail {
 /// The shortest text that reads back as `d`, in std::to_chars(char*, char*, double)'s exact form:

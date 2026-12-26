@@ -120,9 +120,9 @@ More `compare` rules, for gates:
   (on `native.state_get`, `native.state_set` and `sched.watch_poll`; `lock.uncontended` always had
   it) and `writes` (on `sched.watch_poll`), with Stage 1 `base` (on `sched.single.*`'s async
   points), with Stage S `slice_steps` (on `sched.single.*`'s and `limits.*`'s async points), and
-  with Stage 2a `pump` and `shape` (on `mt.groups`). Every point ran at `policy=rr`, `locks=none`,
-  `chroot=0`, `writes=none`, `base=own`, `slice_steps=1`, `pump=fork_join` and `shape=even` before
-  them. A param at its implicit default is left out of the match, so a
+  with Stage 2a `pump` and `shape` (on `mt.groups`), and with IO-1 `flow` (on `msg.*`). Every
+  point ran at `policy=rr`, `locks=none`, `chroot=0`, `writes=none`, `base=own`, `slice_steps=1`,
+  `pump=fork_join`, `shape=even` and `flow=none` before them. A param at its implicit default is left out of the match, so a
   record from an older binary (no such param) and one at the default are the same point.
   (`sched.single.*`'s `driver` key was there before Stage 1 gave it the value `group`: its records
   carry `driver=spin`.)
@@ -604,6 +604,13 @@ frames.
   pycvc's `Exec`s run for a program without `with-lock`, and `app::exec_scheduler()` too when the
   app's manager is shared. A plain `ari` run makes it `single`, attached on one thread: the
   async `locks=private` shape. Any other value is skipped, with a line saying so.
+
+`msg.*` has a third, `flow` (IO-1, docs/roadmap/ARIADNE_STDIO.md 5.3): `none` (the default) leaves
+the scheduler's channel table empty, as every document without `capacity:` or `full:` does;
+`other` declares a policy for one channel the programs never use (`bench.other`), so each send,
+delivery and pop on the undeclared channels they do use looks the table up. Any other value is
+skipped. `compare run.jsonl run.jsonl --pair flow=none:other` is what a document with one declared
+channel costs the rest.
 
 Sweep them with `--size policy=rr,priority_rr` or `--size locks=none,shared`, and compare the two
 sides of a sweep with `compare --pair` ("Runner options"; L3's gate is under "lock.cross_thread",

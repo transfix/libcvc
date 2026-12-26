@@ -162,6 +162,11 @@ value_t builtin_print(call_args args);
 /// Where a print line goes: the line, without its newline.
 using print_sink = std::function<void(std::string line)>;
 
+/// print's line from `args` (each as to_string prints it, a space between), handed to `sink`
+/// once it is whole. A compound argument is printed by the concat data job, so a deep one is
+/// sliced a node a step, and `sink` runs in the job's `then`. The call's value.
+value_t print_line(call_args args, print_sink sink);
+
 /// A `print` native that makes its line as builtin_print does (the same rendering, and the same
 /// data job for a compound argument) and hands it to `sink` in place of stdout. A host binds it
 /// over the builtin by name in a program's environment (builtins::register_fn) to take the
@@ -173,6 +178,19 @@ native_fn make_print(print_sink sink);
 /// program's text never drives the terminal (the ariadne-stdio design's S3). To a pipe or a file
 /// it goes as it is.
 void print_to_stdout(std::string line, bool raw = false);
+
+/// (eprint x ...) with no binding (IO-2): print's line to stderr (print_to_stderr). A process
+/// whose stderr is bound sends it there instead (the intrinsic, register_intrinsics).
+value_t builtin_eprint(call_args args);
+
+/// print_to_stdout for stderr: `line` and a newline in one write holding stderr's lock, escaped
+/// when stderr is a terminal and `raw` is false.
+void print_to_stderr(std::string line, bool raw = false);
+
+/// Whether `fd` (0, 1 or 2) is a terminal. On Windows a console, not merely a character device:
+/// `_isatty` is true for NUL too (design 6.5), so it asks GetFileType and GetConsoleMode. Asked
+/// at each call: a host may redirect a stream while it runs.
+bool fd_is_terminal(int fd);
 
 /// `text` with each control character written as \xNN, two lowercase hex digits a byte: the C0
 /// controls except tab and newline (and a carriage return just before a newline), DEL, the C1

@@ -2084,6 +2084,9 @@ host (docs/STATE_EXEC_THREADED.md 4.15):
 
 - With no spawn context, the child gets the bare builtins: no intrinsics, so `(state-get ...)`
   in the child is a `NameError`. This is what a context built by hand gets unless it sets one.
+  A child whose stdio is bound (IO-2: a parent's binding, or `spawn-opts`' `"stdio"`) gets
+  `make_spawn_context()`'s instead, as `spawn-isolated`'s does, since the bare builtins' `print`
+  never reads a binding.
 - With a spawn context (`intrinsics_context::spawn_context`), the callback gives the child its
   environment and a context of its own. The child's process keeps that context alive until the
   process is reaped. Ariadne's actions, residents and init scripts, pycvc's `Exec` and
@@ -2724,6 +2727,72 @@ blocking:
     (set msg (msg-recv "events.data"))
     (print "no messages yet"))
 ```
+
+### A Channel's End, Capacity and Full Policy
+
+A channel keeps no state of its own until a host declares a policy for it
+(`scheduler_base::declare_channel`, which an Ariadne document's `channels:` entry with `capacity:`
+or `full:` does) or a program closes it. Until then it keeps 1024 messages and drops one past
+that, as before. The rules are in
+[`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h) and
+[ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6; in short:
+
+```lisp
+;; A producer ends its channel; receivers drain it, then msg-recv gives nil.
+(msg-send "jobs" "last")
+(msg-close "jobs")                       ; #t: it was open
+(msg-recv "jobs")                        ; the envelope of "last"
+(msg-recv "jobs")                        ; nil: done and drained
+
+;; Any other code makes the drained receive raise, with the code and reason.
+(msg-close "feed" "gone" "the upstream left")
+(try (msg-recv "feed")
+  (catch (RuntimeError e) (get-attr e "code")))  ; "gone"
+
+;; What a channel holds and has done.
+(msg-stats "jobs")  ; {queued bytes capacity unit full declared closed code reason ...}
+```
+
+With a policy, a send that finds no room is dropped and counted (`drop`), refused with
+`{status "error" reason "full"}` (`refuse`), or waits (`wait`): the sender parks on the key
+`<channel>#send`, which `(ps)` shows as `send <channel>`, until a receive makes room or the
+channel closes. A process with `max_time` waits at most what is left of it, then it is killed
+`time_limit_exceeded`, as the cap kills one between steps: its await frame throws
+`wait_time_limit_exceeded` (an `evaluation_timeout`, so no `try` catches it). Both schedulers do this: `cvc exec` and the coordinator's `scheduler`, and
+`async_scheduler`. Neither a snapshot nor a migration carries channel state yet, so both refuse a
+process that has some (`move_refusal::channel_flow`, `scheduler::channel_move_refusal`).
+
+### stdin, stdout and stderr (a Process's Binding)
+
+A process may carry a **stdio binding** (`process::stdio`, `execute_options::stdio`;
+[`stdio_binding.h`](../inc/cvc/state/state_exec/stdio_binding.h)). Null, the default, is today's
+path: `print` writes to stdout, `eprint` to stderr, `(read-line)` gives nil, and the names
+`stdin`, `stdout` and `stderr` are ordinary channels. A binding points each name at a scheduler
+key (a channel slot), at `null`, or leaves it on today's path (a host slot). Through a channel
+slot `print` sends its line, newline included, as one `text/plain` envelope; `eprint` to
+`stderr`'s; `read-line` receives on `stdin`'s and gives the payload; and the `msg-*` verbs
+resolve the name to the key before the chroot. `stdout` and `stderr` are send-only and `stdin`
+receive-only through a bound name. `spawn`, `spawn-isolated` and `fork` copy the binding;
+`(spawn-opts opts script)` and `(spawn-isolated-opts opts script)` override it per name; `(stdio)`
+gives it as a dict ([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6).
+
+```lisp
+(spawn-opts (dict "stdio" (dict "stdout" "out")) "(print 1 2)")
+(get-attr (msg-recv "out") "payload")   ; "1 2\n"
+```
+
+A host gives its programs stdio with a `stdio_pump`
+([`stdio_pump.h`](../inc/cvc/state/state_exec/stdio_pump.h)) over three keys it owns: it sets
+`pump.binding()` on the processes it starts, and between slices, on the scheduler's thread, feeds
+what it has read (`feed`, which never posts into a full stdin, so nothing is dropped), ends
+stdin at its input's end (`end_stdin`), and drains stdout and stderr up to its writer's room
+(`drain`), each pop admitting a parked `print`. The keys get design 6.4's policies at a program's
+first use of each name, not before: stdin and stdout `wait`, stderr `drop`, 64 KiB each. A slow
+consumer leaves stdout full and `print` waits; a consumer that leaves (`close_out(stdout, "gone")`)
+makes the next `print` raise. `stdin_used()` says when a program has asked for input, so an edge
+reads none it wasn't asked for.
+
+A process with a binding can't be snapshotted or migrated yet (`move_refusal::channel_flow`).
 
 ### Sleeping
 

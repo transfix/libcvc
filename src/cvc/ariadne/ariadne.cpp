@@ -1823,7 +1823,8 @@ int spawn_groups_on(cvc::state &root) {
 }
 
 // The channels a program names statically: the string-literal first argument of each (msg-send
-// ...), (msg-recv ...) and (msg-pending ...), as the loader's channel lint reads them. The walk
+// ...), (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...), as the loader's
+// channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
 void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
   namespace se = cvc::state_exec;
@@ -1835,7 +1836,8 @@ void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string>
     const std::vector<se::value_t> &l = **lp;
     if (l.size() >= 2)
       if (const auto *head = std::get_if<se::symbol>(&l[0].v))
-        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending")
+        if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
+            head->name == "msg-close" || head->name == "msg-stats")
           if (const auto *s = std::get_if<std::string>(&l[1].v))
             out.push_back(*s);
     stack.emplace_back(&l, 0);
@@ -2385,10 +2387,13 @@ struct Runtime::Impl {
   // (finish_context, the name probe): host_proxied in an `any` group, as they are elsewhere
   // (null: group 0, the init lane). `host` is the program's async host (ictx.host), which
   // (file-pick) parks it on.
-  // `scope` is the program's (its root_path): what it saves is fetched as its principal.
+  // `scope` is the program's (its root_path): what it saves is fetched as its principal. `ictx` is
+  // the program's context, which print and eprint ask for the running process's stdio binding
+  // (IO-2): it outlives the env's natives.
   void install_host_verbs(const std::shared_ptr<cvc::state_exec::environment> &env,
                           cvc::state_exec::exec_group *group, cvc::state_exec::async_host &host,
-                          const NotifyScope &notify, const std::string &scope) const;
+                          const NotifyScope &notify, const std::string &scope,
+                          cvc::state_exec::intrinsics_context &ictx) const;
   // §10.8 (file-pick): whether a picker is open (one at a time), and the Runtime's own "Open
   // file" window, drawn by render() where the host has no picker. Shared with the verb, as a
   // program may outlive this Runtime. Drawn and opened on the drawing thread; `cancel` is set by a
@@ -3051,6 +3056,13 @@ struct Runtime::Impl {
                                           cvc::state_exec::intrinsics_context &)> &fill) const;
   // The scheduler the document's processes run on now: its group's, or group 0's.
   cvc::state_exec::async_scheduler &current_sched();
+  // IO-1: the scheduler key every key of the document's own channels is under (empty for a
+  // document at the app's root, whose every key is its own): what a load or an unload releases.
+  std::string channel_flow_prefix() const;
+  // IO-1: declare the document's capacity:/full: policies (channel_policy_.flow) at its home,
+  // current_sched(), as soon as that is known: a channel its programs only receive on, or only the
+  // host or another group sends to, holds its policy too. Host thread, outside a pump.
+  void declare_flows();
   // S3d: the document's group, the action group or (S3b) the spawn group whose scheduler is
   // `sched`; null for group 0 or a scheduler that is none of them (spawn_child's). Any thread,
   // while the groups are not being made or retired (the host thread does that outside a pump).
@@ -5371,7 +5383,8 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         if (!who.local() && !core_names().count(n) && !sandbox_verb_allowed(who, n) &&
             has_function(n))
           return false;
-        if (!who.local() && n == "spawn-isolated") // refused in a sandbox (sandbox_env, S3d.2)
+        if (!who.local() &&
+            cvc::state_exec::is_isolated_spawn_verb(n)) // refused in a sandbox (sandbox_env, S3d.2)
           return false;
         return has_in_init(n); // not the runtime's verbs, which init: lacks
       },
@@ -10831,7 +10844,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   for (const std::string &n : universe) {
     // An action's has?: the program's, less what the sandbox refuses (ProgramHost::finish).
     const bool denied = sandboxed && ((verb_set.count(n) && !sandbox_verb_allowed(who, n)) ||
-                                      n == "spawn-isolated");
+                                      cvc::state_exec::is_isolated_spawn_verb(n));
     if (!denied && has(n))
       yes.push_back(n);
     // init:'s, as run_mount_init answers it.
@@ -10840,7 +10853,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
       in_init = held ? held->count(n) != 0 : held_alone(n);
     else if (sandboxed && !core.count(n) && !sandbox_verb_allowed(who, n) && has_function(n))
       in_init = false;
-    else if (sandboxed && n == "spawn-isolated")
+    else if (sandboxed && cvc::state_exec::is_isolated_spawn_verb(n))
       in_init = false;
     else
       in_init = has_in_init(n);
@@ -15553,6 +15566,15 @@ Runtime::Impl::~Impl() {
     kill_and_reap(*sched, "tearing down");
   for (const auto &ag : action_groups_)
     kill_and_reap(ag->group->sched(), "tearing down");
+  // IO-1: its channels' policies, ends and counts go with it. Its group's go with the group; group
+  // 0's would outlive it, for every other document's sends there to look up.
+  if (!group_)
+    try {
+      if (cvc::state_exec::async_scheduler *s0 = app.exec_scheduler_probe())
+        s0->release_channels(channel_flow_prefix());
+    } catch (const std::exception &e) {
+      teardown_note("tearing down", "releasing its channels' state", e.what());
+    }
   // Last the groups, which the app's frames stop pumping first: each one's own teardown (S1.5)
   // kills and reaps whatever is left, before channel_policy_ and doc_scope_ go, which its
   // processes' contexts point at; the action groups, then the document's; then any retired group,
@@ -15638,6 +15660,22 @@ std::vector<int> Runtime::Impl::own_pids() const {
 
 cvc::state_exec::async_scheduler &Runtime::Impl::current_sched() {
   return group_ ? group_->sched() : app.exec_scheduler();
+}
+
+std::string Runtime::Impl::channel_flow_prefix() const {
+  return prefix.empty() ? std::string() : cvc::state_exec::resolve_channel_key(prefix, "");
+}
+
+void Runtime::Impl::declare_flows() {
+  if (channel_policy_.flow.empty())
+    return;
+  // The first policy declared for a key holds. A key the document's group doesn't keep (a
+  // global one, when the document has a group of its own) is declared at group 0, which keeps the
+  // app root's keys; a key neither keeps is declared by its first use at its home (declare_flow).
+  cvc::state_exec::async_scheduler &sched = current_sched();
+  for (const auto &[key, policy] : channel_policy_.flow)
+    if (!sched.declare_channel(key, policy) && group_)
+      app.exec_scheduler().declare_channel(key, policy);
 }
 
 cvc::state_exec::exec_group *
@@ -15752,6 +15790,7 @@ void Runtime::Impl::ensure_placement(bool submitting) {
                                           spawn_groups_.size() == spawns_wanted
                                     : !group_;
   if (!stays) {
+    const bool left_group0 = !group_; // IO-1: its channels' state was kept there
     // Where its programs and streams were (null: nothing ran yet).
     se::async_scheduler *const from = group_            ? &group_->sched()
                                       : used_scheduler_ ? &app.exec_scheduler()
@@ -15886,6 +15925,17 @@ void Runtime::Impl::ensure_placement(bool submitting) {
       retired_groups_.push_back(RetiredGroup{std::move(old_group), std::move(taken),
                                              std::move(old_actions), std::move(old_spawns),
                                              std::move(old_set)});
+    }
+    // IO-1: its channels' policies and ends are kept at its home. What it had in group 0 goes
+    // when it leaves (an old group's goes with that group), and its policies are declared at the
+    // new home before anything runs there.
+    try {
+      if (left_group0 && group_)
+        if (se::async_scheduler *s0 = app.exec_scheduler_probe())
+          s0->release_channels(channel_flow_prefix());
+      declare_flows();
+    } catch (const std::exception &e) {
+      teardown_note("moving", "declaring its channels' policies at its new home", e.what());
     }
   }
   // Why a document stays in group 0 is logged when the reason changes (a new document's, or a
@@ -16202,7 +16252,7 @@ ProgramHost::Hooks Runtime::Impl::program_hooks() {
   hooks.fill = [this](ProgramContext &ac, cvc::state_exec::exec_group *group) {
     install_providers(app, ac.env, ac.ictx, group);
     bind_own_intrinsics(ac.env, ac.ictx, group);
-    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path);
+    install_host_verbs(ac.env, group, *ac.ictx.host, *ac.notify, ac.ictx.root_path, ac.ictx);
     bind_remote_processes(ac.env); // SH17c the out-of-process applications' processes too
   };
   hooks.has = [this](const ProgramContext &ac, cvc::state_exec::exec_group *group) {
@@ -16252,23 +16302,36 @@ Runtime::Impl::sandbox_env(const cvc::state_exec::environment_ptr &env,
 void Runtime::Impl::install_host_verbs(const cvc::state_exec::environment_ptr &env,
                                        cvc::state_exec::exec_group *group,
                                        cvc::state_exec::async_host &host, const NotifyScope &notify,
-                                       const std::string &scope) const {
+                                       const std::string &scope,
+                                       cvc::state_exec::intrinsics_context &ictx) const {
   namespace se = cvc::state_exec;
-  // print (the ariadne-stdio design, IO-Q10): to the Runtime's print queue while the host captures
-  // it, its full-screen UI owning stdout, else to stdout as the builtin writes it. Thread-safe, so
-  // it binds as it is in every group; it is a core name, so a sandboxed program keeps it.
-  se::builtins::register_fn(env, "print", se::make_print([q = print_queue](std::string line) {
-                              if (!q->on.load(std::memory_order_relaxed)) {
-                                se::print_to_stdout(std::move(line));
-                                return;
-                              }
-                              const std::lock_guard<std::mutex> lock(q->m);
-                              q->lines.push_back(std::move(line));
-                              if (q->lines.size() > Runtime::kPrintLines) {
-                                q->lines.pop_front();
-                                ++q->dropped;
-                              }
-                            }));
+  // print and eprint (the ariadne-stdio design, IO-Q10, IO-2): a process whose stdout or stderr
+  // is bound (spawn-opts) sends its line there; any other prints to the Runtime's print queue
+  // while the host captures it, its full-screen UI owning the terminal, else to stdout or stderr
+  // as the builtins write. Thread-safe, so they bind as they are in every group; they are core
+  // names, so a sandboxed program keeps them.
+  const auto queued = [q = print_queue](se::print_sink otherwise) -> se::print_sink {
+    return [q, otherwise = std::move(otherwise)](std::string line) {
+      if (!q->on.load(std::memory_order_relaxed)) {
+        otherwise(std::move(line));
+        return;
+      }
+      const std::lock_guard<std::mutex> lock(q->m);
+      q->lines.push_back(std::move(line));
+      if (q->lines.size() > Runtime::kPrintLines) {
+        q->lines.pop_front();
+        ++q->dropped;
+      }
+    };
+  };
+  se::builtins::register_fn(
+      env, "print", se::make_stdio_print(&ictx, se::stdio_name::out, queued([](std::string line) {
+        se::print_to_stdout(std::move(line));
+      })));
+  se::builtins::register_fn(
+      env, "eprint", se::make_stdio_print(&ictx, se::stdio_name::err, queued([](std::string line) {
+        se::print_to_stderr(std::move(line));
+      })));
   // The file verbs bind into the env as they are, in every group (bind_file_verbs): (file-info)
   // and (file-forget) are thread-safe, and (file-pick) is async, which a host_proxied wrapper
   // could not park; it opens its picker on the host thread itself.
@@ -18022,7 +18085,7 @@ void Runtime::Impl::load_names() const {
     install_providers(app, env, ictx, group_.get());
     bind_own_intrinsics(env, ictx, group_.get());
     collect(env, init_found);
-    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path);
+    install_host_verbs(env, group_.get(), *ictx.host, notify, ictx.root_path, ictx);
     collect(env, found);
   });
   found.insert("has?"); // bound per program (bind_has), not by a provider
@@ -18294,6 +18357,30 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->channel_policy_.enforce = strict;
   m_->channel_policy_.quiet = quiet;
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
+}
+
+void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+  // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
+  // is its app-root key. Every action and resident context reads it through channel_policy_.
+  namespace se = cvc::state_exec;
+  // A load: the document's own channels start again, open and undeclared (a reload takes its new
+  // policies; a close does not outlive its document), as its unload (~Impl) leaves them. What is
+  // queued stays. A global's state is the app's, and stays; a document at the app's root has no
+  // prefix, and every key is its own.
+  m_->current_sched().release_channels(m_->channel_flow_prefix());
+  std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  for (const ChannelFlow &f : flows) {
+    se::channel_flow_policy p;
+    if (f.capacity != 0)
+      p.capacity = f.capacity;
+    p.bytes = f.capacity != 0 && f.capacity_bytes;
+    if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
+      p.full = *full;
+    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+  }
+  m_->channel_policy_.flow = std::move(out);
+  // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
+  m_->declare_flows();
 }
 
 void Runtime::post_input(const InputEvent &ev) {
