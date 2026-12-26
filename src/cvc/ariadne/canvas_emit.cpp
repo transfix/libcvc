@@ -537,7 +537,9 @@ CanvasEmitted emit_canvas(CanvasContext &ctx, const Widget &w) {
       if (is_expr(tip))
         tip = ctx.eval_or_literal(tip);
     }
-    if (!tip.empty())
+    if (!tip.empty() && ctx.show_tooltip)
+      ctx.show_tooltip(tip); // with the widget's options (§10.2)
+    else if (!tip.empty())
       ctx.backend.set_tooltip(tip.c_str());
   }
   out.over = over;

@@ -106,6 +106,8 @@ struct CanvasContext {
   std::function<void(const std::string &)> warn_once; // a de-duplicated diagnostic
   std::unordered_map<std::string, CanvasCache> &caches;
   std::uint64_t frame = 0;
+  // §10.2 shows a tooltip with the widget's options (`tooltip:` as a map); empty: set_tooltip.
+  std::function<void(const std::string &)> show_tooltip;
   std::string instance;  // this instance's place in the tree (its id:, or the walk's key)
   bool disabled = false; // fires nothing
   bool has_background = false;

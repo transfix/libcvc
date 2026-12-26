@@ -7952,6 +7952,126 @@ windows:
   EXPECT_EQ(b->tooltip, "run the thing");
 }
 
+// §10.2 `tooltip:` as a map: text: is the tooltip, and the rest how it looks.
+TEST(AriadneReactive, TooltipMapParsesItsOptions) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+windows:
+  - window: W
+    children:
+      - button: Go
+        tooltip:
+          text: (concat 'run ' name)
+          width: 320
+          max_width: 40%
+          max_height: 200
+          font: {family: Inter, size: 18, weight: 600}
+          color: "#ff0000"
+          background: [0, 0, 1]
+          border: {bind: edge}
+          padding: [8, 4]
+          image: {src: pic, bind: pic_key, auth: tok, status: pic_status}
+          x-note: anyone's
+      - button: Plain
+        tooltip: {text: just words}
+      - button: Bare
+        tooltip:
+          image: https://example.com/a.png
+          border: none
+          padding: 6
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *b = find(r.root, Kind::Button, "Go");
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(b->tooltip, "(concat 'run ' name)");
+  const TooltipSpec &sp = b->tooltip_spec;
+  const TooltipOptions &o = sp.look;
+  EXPECT_TRUE(sp.any());
+  EXPECT_FLOAT_EQ(o.width.value, 320.0f);
+  EXPECT_FALSE(o.width.percent);
+  EXPECT_FLOAT_EQ(o.max_width.value, 40.0f);
+  EXPECT_TRUE(o.max_width.percent);
+  EXPECT_FLOAT_EQ(o.max_height.value, 200.0f);
+  EXPECT_FALSE(o.height.set());
+  EXPECT_EQ(o.font_family, "Inter");
+  EXPECT_FLOAT_EQ(o.font_size, 18.0f);
+  EXPECT_EQ(o.font_weight, 600);
+  ASSERT_TRUE(o.color.set);
+  EXPECT_FLOAT_EQ(o.color.rgb[0], 1.0f);
+  EXPECT_FLOAT_EQ(o.color.rgb[2], 0.0f);
+  ASSERT_TRUE(o.background.set);
+  EXPECT_FLOAT_EQ(o.background.rgb[2], 1.0f);
+  EXPECT_FALSE(o.border.set); // read each frame, from its key
+  EXPECT_FALSE(sp.border_src.empty());
+  EXPECT_FALSE(o.no_border);
+  EXPECT_FLOAT_EQ(o.pad_x, 8.0f);
+  EXPECT_FLOAT_EQ(o.pad_y, 4.0f);
+  EXPECT_EQ(sp.image_src, "pic");
+  EXPECT_EQ(sp.image_bind, "pic_key");
+  EXPECT_EQ(sp.image_auth, "tok");
+  EXPECT_EQ(sp.image_status, "pic_status");
+  EXPECT_FALSE(has_warning(r, "tooltip")) << "x- keys are anyone's";
+
+  // text: alone is the tooltip as a scalar is: no options.
+  const Widget *plain = find(r.root, Kind::Button, "Plain");
+  ASSERT_NE(plain, nullptr);
+  EXPECT_EQ(plain->tooltip, "just words");
+  EXPECT_FALSE(plain->tooltip_spec.any());
+
+  // A picture with no text is a tooltip.
+  const Widget *bare = find(r.root, Kind::Button, "Bare");
+  ASSERT_NE(bare, nullptr);
+  EXPECT_TRUE(bare->tooltip.empty());
+  EXPECT_EQ(bare->tooltip_spec.image_src, "https://example.com/a.png");
+  EXPECT_TRUE(bare->tooltip_spec.look.no_border);
+  EXPECT_FLOAT_EQ(bare->tooltip_spec.look.pad_x, 6.0f);
+  EXPECT_FLOAT_EQ(bare->tooltip_spec.look.pad_y, 6.0f);
+}
+
+// §10.2 a key it does not know, or a value that does not read, warns and is left out; the rest
+// of the tooltip stands. One with neither text: nor image: is no tooltip.
+TEST(AriadneReactive, TooltipMapWarnsOfWhatItCannotRead) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+windows:
+  - window: W
+    children:
+      - button: Go
+        tooltip:
+          text: hi
+          colour: red
+          max_width: 140%
+          width: wide
+          font: {size: 200, style: italic}
+          padding: [1, 2, 3]
+          border: nope
+      - button: Empty
+        tooltip: {width: 300}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip has no key 'colour'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip max_width:"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip width:"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip font size:"));
+  EXPECT_TRUE(has_warning(r, "font: has no key 'style'"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip padding:"));
+  EXPECT_TRUE(has_warning(r, "'Go' tooltip border:"));
+  const Widget *b = find(r.root, Kind::Button, "Go");
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(b->tooltip, "hi");
+  EXPECT_FALSE(b->tooltip_spec.look.max_width.set());
+  EXPECT_FALSE(b->tooltip_spec.look.width.set());
+  EXPECT_FLOAT_EQ(b->tooltip_spec.look.font_size, 0.0f);
+  EXPECT_LT(b->tooltip_spec.look.pad_x, 0.0f);
+  EXPECT_FALSE(b->tooltip_spec.look.border.set);
+
+  EXPECT_TRUE(has_warning(r, "'Empty' tooltip has neither text: nor image:"));
+  const Widget *e = find(r.root, Kind::Button, "Empty");
+  ASSERT_NE(e, nullptr);
+  EXPECT_TRUE(e->tooltip.empty());
+  EXPECT_FALSE(e->tooltip_spec.any());
+}
+
 TEST(AriadneReactive, VisibleWhenOnCustomWidgetIsConsumedNotAProp) {
   SKIP_WITHOUT_YAML();
   // visible_when is a common field for EVERY kind, custom included — it must be captured

@@ -355,7 +355,9 @@ public:
 
 // §10.2 a tooltip too long for the status line: word-wrapped to the screen's columns
 // (FtxuiBackend::tooltip_rows) on the rows just above the line, in its colours, at most half the
-// screen. It takes no input: the pointer's events go on to what is under it.
+// screen. A tooltip with options is drawn there too, from the cells FTXUI renders for it
+// (FtxuiBackend::render_tooltip): its colours, frame and picture. It takes no input: the pointer's
+// events go on to what is under it.
 class TipView : public TView {
 public:
   explicit TipView(const TRect &r) : TView(r) {}
@@ -364,8 +366,12 @@ public:
     for (int y = 0; y < size.y; ++y) {
       TDrawBuffer b;
       b.moveChar(0, ' ', c, static_cast<ushort>(size.x));
-      if (y < static_cast<int>(rows.size()))
+      if (!cells.empty()) {
+        if (y < static_cast<int>(cells.size()))
+          draw_cells(b, cells[static_cast<std::size_t>(y)], c);
+      } else if (y < static_cast<int>(rows.size())) {
         b.moveStr(1, rows[static_cast<std::size_t>(y)], c);
+      }
       writeLine(0, static_cast<short>(y), static_cast<short>(size.x), 1, b);
     }
   }
@@ -374,11 +380,35 @@ public:
       return;
     hide(); // out of the way, so the group finds the view under the pointer
     owner->TGroup::handleEvent(ev);
-    if (!rows.empty()) // still wanted (the event may have changed the focus)
+    if (shown()) // still wanted (the event may have changed the focus)
       show();
   }
-  std::vector<std::string> rows; // empty while hidden
+  bool shown() const { return !rows.empty() || !cells.empty(); }
+  std::vector<std::string> rows; // empty while hidden or drawn from cells
   std::string text;              // what they wrap
+  TermRows cells;                // a tooltip with options' cells, else empty
+
+private:
+  // One row of cells in their colours over the status line's (`normal`), as ContentView draws a
+  // window's: a wide glyph is drawn whole across the cells after it, which are empty.
+  void draw_cells(TDrawBuffer &b, const std::vector<TermCell> &row, TColorAttr normal) {
+    for (int x = 0; x < size.x && x < static_cast<int>(row.size()); ++x) {
+      const TermCell &t = row[static_cast<std::size_t>(x)];
+      if (t.ch.empty())
+        continue;
+      TColor fg = sgr_color(t.fg, normal.getForeground());
+      TColor bg = sgr_color(t.bg, normal.getBackground());
+      if (t.inverted)
+        std::swap(fg, bg);
+      const ushort style =
+          (t.bold ? slBold : 0) | (t.italic ? slItalic : 0) | (t.underlined ? slUnderline : 0);
+      int n = 1;
+      while (x + n < size.x && x + n < static_cast<int>(row.size()) &&
+             row[static_cast<std::size_t>(x + n)].ch.empty())
+        ++n;
+      b.moveStr(static_cast<ushort>(x), t.ch, TColorAttr(fg, bg, style), static_cast<ushort>(n));
+    }
+  }
 };
 
 // §5.22 the tray, over the right end of the menu bar's row, where tvision's own demo puts its
@@ -643,16 +673,21 @@ struct Host {
       if (tip.empty() && tray && (tray->state & sfVisible))
         if (const FtxuiBackend::HostedTrayIcon *t = tray->at(mouse))
           tip = t->tooltip; // the tray icon under the pointer
-      if (tip.empty())
+      // §10.2 whether it is a widget's tooltip with options
+      bool styled = false;
+      if (tip.empty()) {
         tip = be.tooltip();
-      // §10.2 one that does not fit the line goes above it, wrapped, and the line shows none.
-      const bool fits = tip.find('\n') == std::string::npos &&
+        styled = be.tooltip_styled();
+      }
+      // §10.2 one that does not fit the line goes above it, wrapped, and the line shows none; so
+      // does one with options, drawn as they say.
+      const bool fits = !styled && tip.find('\n') == std::string::npos &&
                         static_cast<int>(strwidth(tip.c_str())) <= status->hint_cols();
       if ((fits ? tip : std::string()) != status->tip) {
         status->tip = fits ? tip : std::string();
         status->drawView();
       }
-      sync_tip(fits ? std::string() : tip);
+      sync_tip(fits ? std::string() : tip, styled);
     }
     for (auto &[id, w] : windows)
       w->content->drawView();
@@ -793,15 +828,20 @@ struct Host {
     tray->drawView();
   }
 
-  // §10.2 the tooltip too long for the status line (empty: none), on the rows above it.
-  void sync_tip(const std::string &text) {
+  // §10.2 the tooltip too long for the status line (empty: none), on the rows above it; or, when
+  // `styled`, the widget's tooltip with options, from its cells (render_tooltip), as wide as they.
+  void sync_tip(const std::string &text, bool styled = false) {
     const TStatusLine *line = TProgram::statusLine;
-    if (text.empty() || !line) {
-      if (tip_view && !tip_view->rows.empty()) {
+    const auto hide_tip = [&] {
+      if (tip_view && tip_view->shown()) {
         tip_view->rows.clear();
         tip_view->text.clear();
+        tip_view->cells.clear();
         tip_view->hide();
       }
+    };
+    if ((text.empty() && !styled) || !line) {
+      hide_tip();
       return;
     }
     const int cols = line->size.x;
@@ -810,13 +850,28 @@ struct Host {
       tip_view = new TipView(TRect(0, 0, 1, 1));
       TProgram::application->insert(tip_view); // over the desktop's windows
     }
-    if (tip_view->text == text && !tip_view->rows.empty() && tip_view->size.x == cols)
-      return;
-    tip_view->text = text;
-    tip_view->rows = FtxuiBackend::tooltip_rows(text, std::max(1, cols - 2), most,
-                                                be.unicode_glyphs() ? "\xE2\x80\xA6" : "...");
-    const int n = static_cast<int>(tip_view->rows.size());
-    const TRect r(line->origin.x, line->origin.y - n, line->origin.x + cols, line->origin.y);
+    int n = 0, w = cols;
+    if (styled) { // drawn again each sync: its colours and picture may follow state
+      tip_view->cells = be.render_tooltip(cols, most);
+      tip_view->rows.clear();
+      tip_view->text.clear();
+      if (tip_view->cells.empty()) {
+        hide_tip();
+        return;
+      }
+      n = static_cast<int>(tip_view->cells.size());
+      w = static_cast<int>(tip_view->cells.front().size());
+    } else {
+      if (tip_view->text == text && !tip_view->rows.empty() && tip_view->cells.empty() &&
+          tip_view->size.x == cols)
+        return;
+      tip_view->cells.clear();
+      tip_view->text = text;
+      tip_view->rows = FtxuiBackend::tooltip_rows(text, std::max(1, cols - 2), most,
+                                                  be.unicode_glyphs() ? "\xE2\x80\xA6" : "...");
+      n = static_cast<int>(tip_view->rows.size());
+    }
+    const TRect r(line->origin.x, line->origin.y - n, line->origin.x + w, line->origin.y);
     if (r != tip_view->getBounds())
       tip_view->changeBounds(r);
     tip_view->show();

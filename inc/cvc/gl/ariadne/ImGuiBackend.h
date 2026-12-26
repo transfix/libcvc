@@ -79,6 +79,7 @@ public:
   void begin_disabled() override; // §4: ImGui::BeginDisabled (greyed, non-interactive)
   void end_disabled() override;
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
+  void set_tooltip_styled(const char *text, const ariadne::TooltipOptions &o) override; // §10.2
   void item_badge(const char *text) override;  // §5.11: a picture's "+3", over it, dimmed
   void push_id(const char *id) override;
   void pop_id() override;
@@ -144,6 +145,7 @@ public:
   int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item
+  bool item_shows_tooltip() override; // §10.2
   bool item_visible() override; // §5.13 autoplay: ImGui::IsItemVisible() on the last item
   // §5.11 size: "N%": GetContentRegionAvail().x in the document's px; in a window that fits its
   // content, at least `at_least`.

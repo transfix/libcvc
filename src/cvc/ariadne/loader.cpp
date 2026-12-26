@@ -3399,6 +3399,135 @@ void parse_background(Ctx &ctx, const YAML::Node &n, Widget &w) {
     ctx.warn("ari: background: has no src:, bind: or color: — nothing to draw");
 }
 
+// §10.2 one of a tooltip's sizes: px (a number, 0 or more), or "N%" of the screen (0 to 100).
+bool tooltip_extent(const YAML::Node &v, TooltipExtent &out) {
+  if (!v || !v.IsScalar())
+    return false;
+  std::string s = v.Scalar();
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+    s.pop_back();
+  const bool percent = !s.empty() && s.back() == '%';
+  if (percent)
+    s.pop_back();
+  if (s.empty())
+    return false;
+  char *end = nullptr;
+  const double d = std::strtod(s.c_str(), &end);
+  if (end != s.c_str() + s.size() || !std::isfinite(d) || d < 0.0 || (percent && d > 100.0))
+    return false;
+  out.value = static_cast<float>(d);
+  out.percent = percent;
+  return true;
+}
+
+// §10.2 `tooltip:` written as a map: `text:` (Widget::tooltip, text or an expression) and how the
+// tooltip looks (Widget::tooltip_spec). A key not known, or a value that does not read, warns, and
+// that key is left out. A map with neither text: nor image: is no tooltip.
+void parse_tooltip(Ctx &ctx, const YAML::Node &t, Widget &w) {
+  TooltipSpec &sp = w.tooltip_spec;
+  TooltipOptions &o = sp.look;
+  const std::string where = "ari: '" + w.label + "' tooltip ";
+  const auto bad = [&](const std::string &key, const std::string &is) {
+    ctx.warn(where + key + ": is " + is + " — left out");
+  };
+  for (const auto &kv : t) {
+    const std::string k = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+    const YAML::Node v = kv.second;
+    if (k == "text") {
+      if (v.IsScalar())
+        w.tooltip = v.Scalar();
+      else
+        bad(k, "text, or an expression");
+    } else if (k == "width" || k == "height" || k == "max_width" || k == "max_height") {
+      TooltipExtent &e = k == "width"       ? o.width
+                         : k == "height"    ? o.height
+                         : k == "max_width" ? o.max_width
+                                            : o.max_height;
+      if (!tooltip_extent(v, e))
+        bad(k, "px (0 or more) or \"N%\" of the screen");
+    } else if (k == "font") {
+      if (!v.IsMap()) {
+        bad(k, "a map of family:, size: and weight:");
+        continue;
+      }
+      for (const auto &f : v) {
+        const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+        double d = 0.0;
+        if (fk == "family") {
+          if (f.second.IsScalar())
+            o.font_family = f.second.Scalar();
+          else
+            bad("font family", "a font's name");
+        } else if (fk == "size") {
+          if (number_into(f.second, d) && d >= 6.0 && d <= 96.0)
+            o.font_size = static_cast<float>(d);
+          else
+            bad("font size", "px, 6 to 96");
+        } else if (fk == "weight") {
+          if (number_into(f.second, d) && d >= 100.0 && d <= 900.0)
+            o.font_weight = static_cast<int>(std::lround(d));
+          else
+            bad("font weight", "100 to 900");
+        } else if (fk.rfind("x-", 0) != 0) {
+          ctx.warn(where + "font: has no key '" + fk + "' (family, size, weight) — ignored");
+        }
+      }
+    } else if (k == "color" || k == "background") {
+      ItemColor &c = k == "color" ? o.color : o.background;
+      std::string &src = k == "color" ? sp.color_src : sp.background_src;
+      if (!one_color(v, c, src))
+        bad(k, kColorForms);
+    } else if (k == "border") {
+      if (v.IsScalar() && v.Scalar() == "none")
+        o.no_border = true;
+      else if (!one_color(v, o.border, sp.border_src))
+        bad(k, std::string(kColorForms) + ", or none");
+    } else if (k == "padding") {
+      double d = 0.0;
+      float xy[2] = {0.0f, 0.0f};
+      if (number_into(v, d))
+        xy[0] = xy[1] = static_cast<float>(d);
+      else if (!(v.IsSequence() && v.size() == 2 && numbers_into(v, 2, xy))) {
+        bad(k, "px, one number or [x, y], each 0 to 64");
+        continue;
+      }
+      if (xy[0] < 0.0f || xy[0] > 64.0f || xy[1] < 0.0f || xy[1] > 64.0f) {
+        bad(k, "px, one number or [x, y], each 0 to 64");
+        continue;
+      }
+      o.pad_x = xy[0];
+      o.pad_y = xy[1];
+    } else if (k == "image") {
+      if (v.IsScalar()) {
+        sp.image_src = v.Scalar();
+      } else if (v.IsMap()) {
+        sp.image_src = str(v, "src");
+        sp.image_bind = str(v, "bind");
+        sp.image_auth = str(v, "auth");
+        sp.image_status = str(v, "status");
+        for (const auto &f : v) {
+          const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
+          if (fk != "src" && fk != "bind" && fk != "auth" && fk != "status" &&
+              fk.rfind("x-", 0) != 0)
+            ctx.warn(where + "image: has no key '" + fk + "' (src, bind, auth, status) — ignored");
+        }
+        if (sp.image_src.empty() && sp.image_bind.empty())
+          bad(k, "a picture: a URI or a published image's name, or a map with src: or bind:");
+      } else {
+        bad(k, "a picture: a URI or a published image's name, or a map with src: or bind:");
+      }
+    } else if (k.rfind("x-", 0) != 0) {
+      ctx.warn(where + "has no key '" + k +
+               "' (text, width, height, max_width, max_height, font, color, background, border, "
+               "padding, image) — ignored");
+    }
+  }
+  if (w.tooltip.empty() && sp.image_src.empty() && sp.image_bind.empty()) {
+    ctx.warn(where + "has neither text: nor image: — no tooltip");
+    sp = TooltipSpec();
+  }
+}
+
 // §5.9 a window's `maximized:`, the maximize it starts with until the user picks: true, false, or
 // phone (maximized only where the view is a phone's).
 std::string start_maximized(Ctx &ctx, const YAML::Node &n, const std::string &label) {
@@ -3431,7 +3560,9 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
     w.enabled_when = str(n, "enabled_when");
   if (has(n, "disabled_when"))
     w.disabled_when = str(n, "disabled_when");
-  if (has(n, "tooltip"))
+  if (const YAML::Node t = n["tooltip"]; t && t.IsMap())
+    parse_tooltip(ctx, t, w); // §10.2 text: and the tooltip's options
+  else if (has(n, "tooltip"))
     w.tooltip = str(n, "tooltip"); // literal, or a computed expr (starts with '(')
   if (has(n, "autofocus"))
     w.autofocus = flag(n, "autofocus", false);

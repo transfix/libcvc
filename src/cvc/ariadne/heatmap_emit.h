@@ -63,6 +63,8 @@ struct HeatmapContext {
   std::function<void(const std::string &)> warn_once; // a de-duplicated diagnostic
   std::unordered_map<std::string, HeatmapCache> &caches;
   std::uint64_t frame = 0;
+  // §10.2 shows a tooltip with the widget's options (`tooltip:` as a map); empty: set_tooltip.
+  std::function<void(const std::string &)> show_tooltip;
 };
 
 // Emit one Kind::Heatmap widget. True when a cell was clicked this frame.

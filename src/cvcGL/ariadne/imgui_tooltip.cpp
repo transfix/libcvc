@@ -118,6 +118,84 @@ void end() {
   ImGui::EndTooltip();
 }
 
+void show_styled(const char *s, const Style &st) {
+  const std::string body = s ? s : "";
+  if (body.empty() && !(st.image_size.x > 0.0f && st.image_size.y > 0.0f))
+    return;
+  // The style first: the font and padding size the text and the window, the colours draw them.
+  int colours = 0, vars = 0;
+  if (st.font_size > 0.0f)
+    ImGui::PushFont(nullptr, st.font_size);
+  if (st.has_padding) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, st.padding);
+    ++vars;
+  }
+  if (st.no_border) {
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+    ++vars;
+  } else if (st.has_border) {
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize,
+                        std::max(1.0f, ImGui::GetStyle().PopupBorderSize));
+    ImGui::PushStyleColor(ImGuiCol_Border, st.border);
+    ++vars;
+    ++colours;
+  }
+  if (st.has_fill) {
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, st.fill);
+    ++colours;
+  }
+  if (st.has_text) {
+    ImGui::PushStyleColor(ImGuiCol_Text, st.text);
+    ++colours;
+  }
+  const ImRect outer = allowed();
+  const ImVec2 pad = ImGui::GetStyle().WindowPadding;
+  const float gap = ImGui::GetStyle().ItemSpacing.y;
+  const float most_w =
+      st.max_width > 0.0f ? std::min(st.max_width, outer.GetWidth()) : outer.GetWidth();
+  const float most_h =
+      st.max_height > 0.0f ? std::min(st.max_height, outer.GetHeight()) : outer.GetHeight();
+  const float fixed_w = st.width > 0.0f ? std::min(st.width, most_w) : 0.0f;
+  const float fixed_h = st.height > 0.0f ? std::min(st.height, most_h) : 0.0f;
+  const float wrap = std::max(1.0f, (fixed_w > 0.0f ? fixed_w : most_w) - 2.0f * pad.x);
+  const float room_h = (fixed_h > 0.0f ? fixed_h : most_h) - 2.0f * pad.y;
+  const ImVec2 text =
+      body.empty() ? ImVec2(0.0f, 0.0f) : ImGui::CalcTextSize(body.c_str(), nullptr, false, wrap);
+  // The picture: no larger than its own size, the inner width, or the height the text leaves.
+  ImVec2 picture(0.0f, 0.0f);
+  if (st.image_size.x > 0.0f && st.image_size.y > 0.0f) {
+    const float left = room_h - (body.empty() ? 0.0f : text.y + gap);
+    const float k =
+        std::min({1.0f, wrap / st.image_size.x, std::max(0.0f, left) / st.image_size.y});
+    if (k * st.image_size.x >= 1.0f && k * st.image_size.y >= 1.0f)
+      picture = ImVec2(std::floor(st.image_size.x * k), std::floor(st.image_size.y * k));
+  }
+  const bool has_picture = picture.x > 0.0f;
+  const ImVec2 content(std::max(text.x, picture.x),
+                       picture.y + (has_picture && !body.empty() ? gap : 0.0f) + text.y);
+  const ImVec2 size(fixed_w > 0.0f ? fixed_w : std::min(content.x + 2.0f * pad.x, most_w),
+                    fixed_h > 0.0f ? fixed_h : std::min(content.y + 2.0f * pad.y, most_h));
+  place(size);
+  if (fixed_w > 0.0f || fixed_h > 0.0f)
+    ImGui::SetNextWindowSize(ImVec2(fixed_w, fixed_h)); // 0 on an axis: fitted to the content
+  ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(most_w, most_h));
+  if (ImGui::BeginTooltipEx(ImGuiTooltipFlags_OverridePrevious, ImGuiWindowFlags_NoScrollbar)) {
+    if (has_picture) {
+      if (st.image)
+        ImGui::Image(st.image, picture);
+      else
+        ImGui::Dummy(picture);
+    }
+    if (!body.empty())
+      text(body.c_str(), wrap);
+    ImGui::EndTooltip();
+  }
+  ImGui::PopStyleColor(colours);
+  ImGui::PopStyleVar(vars);
+  if (st.font_size > 0.0f)
+    ImGui::PopFont();
+}
+
 } // namespace fit_tip
 } // namespace gl
 } // namespace cvc

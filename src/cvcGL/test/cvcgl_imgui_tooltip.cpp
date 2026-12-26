@@ -3,6 +3,9 @@
 // rests: by each corner and each edge of the screen, and in the middle with a tooltip taller than
 // the screen. A short tooltip is as ImGui always drew it: as wide as its text, beside the pointer.
 //
+// A tooltip with options (`tooltip:` as a map): kept to its max_width:, with its padding and fill,
+// and a picture scaled down to fit the width, never enlarged.
+//
 // The check that failed before the wrap: "all of its text is inside its window". ImGui drew a long
 // tooltip's text on one line and clipped it at the viewport's edge. And for the tooltip taller than
 // the screen, "inside the viewport": with no side of the pointer to go on, ImGui put it just below
@@ -46,6 +49,11 @@ struct RecordingBackend : cvc::gl::ImGuiBackend {
     const std::string t = text ? text : "";
     items[t.substr(0, t.find(' '))] = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
     ImGuiBackend::set_tooltip(text);
+  }
+  void set_tooltip_styled(const char *text, const ari::TooltipOptions &o) override {
+    const std::string t = text ? text : "";
+    items[t.substr(0, t.find(' '))] = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+    ImGuiBackend::set_tooltip_styled(text, o);
   }
 };
 
@@ -111,10 +119,14 @@ std::string words(const char *first, int n) {
   return s + " ends here.";
 }
 
-// A window holding one checkbox with `tip`, at (x, y).
-ari::Widget spot(const char *id, float x, float y, const std::string &label, std::string tip) {
+// A window holding one checkbox with `tip` (and its options), at (x, y).
+ari::Widget spot(const char *id, float x, float y, const std::string &label, std::string tip,
+                 const ari::TooltipOptions &look = {}) {
   ari::Widget c = ari::checkbox(label, std::string("ui.") + id);
   c.tooltip = std::move(tip);
+  c.tooltip_spec.look = look;
+  if (!look.image.empty())
+    c.tooltip_spec.image_src = look.image;
   ari::Widget w = ari::window(id, {c});
   w.id = id;
   w.has_pos = true;
@@ -150,7 +162,30 @@ int main() {
     wins.push_back(spot(s.id, s.x, s.y, std::string("long tooltip ") + s.id, words(s.id, 25)));
   wins.push_back(spot("SHORT", 400.0f, 200.0f, "short tooltip", "SHORT tip"));
   wins.push_back(spot("TALL", 400.0f, 430.0f, "tall tooltip", words("TALL", 400)));
+  // With options: a long one kept to 300 px, its padding 12 px, its fill red, no border; and two
+  // with a picture, one 400 x 200 kept to 240 px, one 32 x 16 that it is not enlarged past.
+  ari::TooltipOptions narrow;
+  narrow.max_width.value = 300.0f;
+  narrow.pad_x = narrow.pad_y = 12.0f;
+  narrow.background.set = true;
+  narrow.background.rgb[0] = 1.0f;
+  narrow.no_border = true;
+  wins.push_back(spot("NARROW", 100.0f, 120.0f, "narrow tooltip", words("NARROW", 12), narrow));
+  ari::TooltipOptions pic;
+  pic.max_width.value = 240.0f;
+  pic.image = "wide";
+  wins.push_back(spot("PIC", 100.0f, 480.0f, "picture tooltip", "PIC caption", pic));
+  ari::TooltipOptions small;
+  small.image = "small";
+  wins.push_back(spot("SMALL", 700.0f, 200.0f, "small picture", "SMALL", small));
   Session s(ari::group(std::move(wins)));
+  {
+    const std::vector<unsigned char> px(400 * 200 * 3, 128);
+    s.be.set_image("wide", cvc::image(400, 200, cvc::image::pixel_format::RGB,
+                                      cvc::image::data_type::u8, px.data()));
+    s.be.set_image("small", cvc::image(32, 16, cvc::image::pixel_format::RGB,
+                                       cvc::image::data_type::u8, px.data()));
+  }
 
   const ImGuiStyle &st = ImGui::GetStyle();
   const ImVec2 pad = st.WindowPadding;
@@ -219,6 +254,52 @@ int main() {
             "), cut there, its lines as wide as the window (text " +
             (t ? str(t->ContentSize) : "") + ")");
     chk(t && !t->ScrollbarY, "with no scroll bar");
+  }
+
+  // §10.2 with options: no wider than max_width:, its padding and fill, every line inside it.
+  {
+    const ImRect item = s.be.items["NARROW"];
+    const ImVec2 at(item.Min.x + 3.0f, item.GetCenter().y);
+    s.rest(at);
+    ImGuiWindow *t = s.tooltip();
+    const ImRect r = t ? ImRect(t->Pos, t->Pos + t->SizeFull) : ImRect();
+    chk(t && r.GetWidth() <= 300.5f && r.GetWidth() > 250.0f,
+        "max_width: 300 keeps a long tooltip to 300 px (" + str(r) + ")");
+    chk(t && std::fabs(t->WindowPadding.x - 12.0f) < 0.5f &&
+            std::fabs(t->WindowPadding.y - 12.0f) < 0.5f,
+        "with its padding (" + (t ? str(t->WindowPadding) : "none") + ")");
+    chk(t && t->ContentSize.x <= t->SizeFull.x - 24.0f + 1.0f && t->ContentSize.y > 2.5f * line,
+        "its text wrapped inside it (text " + (t ? str(t->ContentSize) : "") + ")");
+    chk(t && allowed.Contains(r), "inside the viewport");
+    chk(t && t->WindowBorderSize == 0.0f, "border: none");
+    const ImU32 red = ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 0.0f, 0.0f, 1.0f));
+    chk(t && t->DrawList->VtxBuffer.Size > 0 && t->DrawList->VtxBuffer[0].col == red,
+        "its fill is the background: colour");
+  }
+  // The picture: scaled down to the width inside 240 px, its shape kept, above the text.
+  {
+    const ImRect item = s.be.items["PIC"];
+    const ImVec2 at(item.Min.x + 3.0f, item.GetCenter().y);
+    s.rest(at);
+    ImGuiWindow *t = s.tooltip();
+    const float wrap = 240.0f - 2.0f * pad.x;
+    const float pic_h = std::floor(200.0f * wrap / 400.0f);
+    const float want_h = pic_h + st.ItemSpacing.y + line;
+    chk(t && t->SizeFull.x <= 240.5f && std::fabs(t->ContentSize.x - std::floor(wrap)) < 1.5f,
+        "a wide picture is scaled to the tooltip's width (" + (t ? str(t->ContentSize) : "") + ")");
+    chk(t && std::fabs(t->ContentSize.y - want_h) < 1.5f,
+        "its shape kept, the text below it (height " + (t ? str(t->ContentSize) : "") + ", want " +
+            std::to_string(want_h) + ")");
+  }
+  {
+    const ImRect item = s.be.items["SMALL"];
+    const ImVec2 at(item.Min.x + 3.0f, item.GetCenter().y);
+    s.rest(at);
+    ImGuiWindow *t = s.tooltip();
+    const float want_w = std::max(32.0f, ImGui::CalcTextSize("SMALL").x);
+    chk(t && std::fabs(t->ContentSize.x - want_w) < 1.5f &&
+            std::fabs(t->ContentSize.y - (16.0f + st.ItemSpacing.y + line)) < 1.5f,
+        "a small picture is never enlarged (" + (t ? str(t->ContentSize) : "") + ")");
   }
 
   std::printf("%s\n", failures ? "FAILED" : "PASSED");

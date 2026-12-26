@@ -404,7 +404,9 @@ bool emit_heatmap(HeatmapContext &ctx, const Widget &w) {
     } else {
       tip = cache.tips[static_cast<std::size_t>(e.row) * spec.cols + e.col];
     }
-    if (!tip.empty())
+    if (!tip.empty() && ctx.show_tooltip)
+      ctx.show_tooltip(tip); // with the widget's options (§10.2)
+    else if (!tip.empty())
       ctx.backend.set_tooltip(tip.c_str());
   }
   if (e.clicked && valid(e.click_row, e.click_col)) {

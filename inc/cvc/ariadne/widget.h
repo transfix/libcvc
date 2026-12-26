@@ -18,6 +18,7 @@
 #include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/canvas.h>      // CanvasView, CanvasFit: a canvas's units (Kind::Canvas)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
+#include <cvc/ariadne/tooltip_options.h> // TooltipSpec: `tooltip:` as a map (§10.2)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
 #include <exception>
 #include <memory>
@@ -506,6 +507,9 @@ struct WidgetNode {
   // §4 read-lane: a hover tooltip. A literal string, OR (if it starts with '(') a computed
   // expression re-evaluated each frame. Empty = no tooltip.
   std::string tooltip;
+  // §10.2 `tooltip:` written as a map: its options beyond `text:` (which is `tooltip`). any()
+  // false: none, and the tooltip is drawn as text alone.
+  TooltipSpec tooltip_spec;
 
   // Kind::TrayIcon: the badge's tone, "info" (default), "warn" or "error", or an expression that
   // gives one each frame.
