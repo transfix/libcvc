@@ -126,6 +126,8 @@ public:
     std::shared_ptr<state_tls_identity> identity;
   };
   void set_tls_config(tls_config cfg);
+  // Whether the server start() made serves TLS (its tls_config's pair or identity).
+  bool serves_tls() const noexcept { return _serves_tls.load(); }
 
   // Server-push handler (see open_handler_func). Set before start(). When set,
   // a client channel whose first frame has flag_open switches that channel to
@@ -188,6 +190,7 @@ private:
 
   tls_config _tls;
   bool _tls_set = false;
+  std::atomic<bool> _serves_tls{false};
 };
 
 } // namespace cvc

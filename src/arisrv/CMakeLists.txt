@@ -924,14 +924,14 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_tls_reload_client>
                      --tls "${_srv_tests}/tls" --call-keys "${_srv_tests}/call_keys.json"
                      ${_tls_reload_ws})
-    set_tests_properties(arisrv_tls_reload PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    set_tests_properties(arisrv_tls_reload PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     if(TARGET arisrvx)
       add_test(NAME arisrvx_tls_reload
                COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/tls_reload.py"
                        --relay $<TARGET_FILE:arisrvx>
                        --client $<TARGET_FILE:arisrv_tls_reload_client> --tls "${_srv_tests}/tls"
                        --call-keys "${_srv_tests}/call_keys.json" ${_tls_reload_ws})
-      set_tests_properties(arisrvx_tls_reload PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+      set_tests_properties(arisrvx_tls_reload PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     endif()
   endif()
 endif()

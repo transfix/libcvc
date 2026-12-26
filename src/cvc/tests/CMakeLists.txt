@@ -3416,6 +3416,12 @@ if(CVC_ENABLE_GRPC)
         GTest::gtest_main
     )
     target_compile_features(state_tls_identity_test PRIVATE cxx_std_17)
+    # The library loads a pair into an SSL context where it has libssl (src/cvc/CMakeLists.txt):
+    # its case runs where the same find_package finds it.
+    find_package(OpenSSL QUIET COMPONENTS SSL Crypto)
+    if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
+      target_compile_definitions(state_tls_identity_test PRIVATE CVC_TLS_TEST_SSL=1)
+    endif()
     list(APPEND TEST_TARGETS state_tls_identity_test)
   endif()
 endif()

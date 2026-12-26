@@ -311,6 +311,7 @@ void stream_transport_grpc::start(const std::string &listen_addr) {
                                                    _tls.require_client_auth)
                : grpc_tls::server_credentials{grpc::InsecureServerCredentials(), nullptr};
   _impl->tls_keep = creds.keep;
+  _serves_tls.store(creds.tls);
   builder.AddListeningPort(listen_addr, creds.credentials, &bound_port);
   builder.RegisterService(_impl->service.get());
   _impl->server = builder.BuildAndStart();

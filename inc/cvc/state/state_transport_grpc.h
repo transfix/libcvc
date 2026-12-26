@@ -123,6 +123,8 @@ public:
   // Phase 5: must be called BEFORE start() / connect_to_peer().
   void set_tls_config(tls_config cfg);
   void set_auth_config(auth_config cfg);
+  // Whether the server start() made serves TLS (its tls_config's pair or identity).
+  bool serves_tls() const noexcept { return _serves_tls.load(); }
 
   // Bind a gRPC server listening at `listen_addr`. The address is in
   // gRPC's URI form ("host:port"), e.g. "127.0.0.1:0" for an
@@ -500,6 +502,7 @@ private:
 
   tls_config _tls;
   bool _tls_set = false;
+  std::atomic<bool> _serves_tls{false};
   auth_config _auth;
 
   mutable std::mutex _shards_mu;

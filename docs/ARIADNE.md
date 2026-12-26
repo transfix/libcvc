@@ -11025,9 +11025,15 @@ relay:
     unit's only process) instead of restarting it. New handshakes get the new pair, and connections
     already open keep theirs, so no one is dropped. The relay names the new certificate's expiry:
     `[arisrv] tls: SIGHUP: --tls-cert reloaded (notAfter 2027-02-27)`. A pair that does not load (a
-    file that cannot be read or does not parse, or a key that is not the certificate's) keeps the
-    pair in use, and the line says why. A change caught half written is refused this way and taken
-    at the next check. One SIGHUP reloads `--call-keys` too.
+    file that cannot be read or does not parse, a key that is not the certificate's, a certificate
+    outside its dates, or one OpenSSL refuses as gRPC would) keeps the pair in use, and the line
+    says why. A change to the files is taken once two checks in a row see them the same, so a pair
+    being written is not read half done; SIGHUP reads them at once. A refused pair is tried again at
+    each check, and said again only when the reason changes. At start a pair outside its dates is
+    served with a warning, so the rest of the relay runs until a renewal replaces it. One SIGHUP
+    reloads `--call-keys` too. With a reload, `--state-listen` and `--media-listen` should name one
+    address or a wildcard: gRPC 1.68 can race a handshake with a reload across the sockets of a name
+    that resolves to several addresses (`localhost`), and arisrv warns at start when one does.
 - **Listen addresses and IPv6.** `--state-listen`, `--media-listen`, `--ws-listen` and
   `--lane-listen` take `ADDR:PORT`, an IPv6 address in brackets. The defaults (`0.0.0.0:7700`
   to `0.0.0.0:7703`) are IPv4 only. `[::]:PORT` is IPv4 and IPv6 on that port: gRPC and the

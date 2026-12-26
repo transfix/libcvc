@@ -2491,6 +2491,10 @@ endif()
 if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
   set_property(SOURCE net/net_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS CVC_NET_HAVE_TLS=1)
   set_property(GLOBAL PROPERTY CVC_NET_HAVE_TLS ON) # net_engine_test's TLS cases
+  # state_tls_identity (arisrv's --tls-cert reload) loads a new pair into an SSL_CTX, as gRPC
+  # will, before it is taken.
+  set_property(SOURCE state/state_tls_identity.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                                                                   CVC_TLS_IDENTITY_SSL=1)
   target_link_libraries(cvc PRIVATE OpenSSL::SSL)
   list(APPEND CVC_PRIVATE_LINK_PACKAGES OpenSSL)
   message(STATUS "cvc::net: connection engine TLS ENABLED (OpenSSL ${OPENSSL_VERSION})")

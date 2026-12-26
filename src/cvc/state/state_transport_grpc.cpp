@@ -913,6 +913,7 @@ void state_transport_grpc::start(const std::string &listen_addr, const std::stri
                                                    _tls.require_client_auth)
                : grpc_tls::server_credentials{grpc::InsecureServerCredentials(), nullptr};
   _impl->tls_keep = creds.keep;
+  _serves_tls.store(creds.tls);
   // Raise the message-size limits from the ~4 MiB gRPC default so large binary payloads round-trip
   // (see kMaxGrpcMessageBytes); the client channel below sets the matching caps.
   builder.SetMaxReceiveMessageSize(kMaxGrpcMessageBytes);
@@ -2255,8 +2256,7 @@ std::vector<state_link_report> state_transport_grpc::link_reports() const {
     r.transport = "grpc";
     r.connection = c->serial;
     r.remote_address = c->peer_address;
-    r.secure =
-        c->accepted && _tls_set && !_tls.server_cert_pem.empty() && !_tls.server_key_pem.empty();
+    r.secure = c->accepted && _serves_tls.load();
     if (const std::string *pid = c->peer_id()) {
       r.remote_node_id = *pid;
       r.remote_device_id = c->remote_device_id;

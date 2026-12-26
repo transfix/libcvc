@@ -28,11 +28,13 @@ namespace cvc {
 // handshake uses the pair the identity holds then. A connection already open keeps the pair it
 // was made with until it closes, so nothing is dropped.
 //
-// update() takes a new pair only when it loads: the chain and the key both parse, and the key is
-// the first certificate's. Otherwise the pair held stays, and `why` says what was wrong. The
-// checks are OpenSSL's (libcrypto). A build without it (checks_available() false) takes any pair
-// whose two parts are not empty, unchecked and with no expiry. gRPC then refuses a pair that does
-// not load and keeps serving the one it had.
+// update() takes a new pair only when it loads: the chain and the key both parse, the key is the
+// first certificate's, that certificate is within its dates (unless `dates::any`), and the pair
+// loads into an SSL context as gRPC's TLS loads it (libssl's own checks, its security level's
+// among them). Otherwise the pair held stays, and `why` says what was wrong. The checks are
+// OpenSSL's (libcrypto, and libssl where the build has it). A build without OpenSSL
+// (checks_available() false) takes any pair whose two parts are not empty, unchecked and with no
+// expiry. gRPC then refuses a pair that does not load and keeps serving the one it had.
 //
 // Thread-safe.
 class state_tls_identity {
@@ -49,13 +51,19 @@ public:
     refused,   // the pair does not load: `why` says why, and the pair held stays
   };
 
+  // What a certificate outside its dates (not valid yet, or expired) gets.
+  enum class dates {
+    current, // it is refused
+    any,     // it is taken: a server that must start with the pair it has, and says so
+  };
+
   // Whether this build checks a pair (OpenSSL's libcrypto).
   static bool checks_available() noexcept;
 
   // CERT_PEM and KEY_PEM checked as update() checks them: the pair, with its expiry, or nullopt
   // with WHY.
   static std::optional<pair> check(const std::string &cert_pem, const std::string &key_pem,
-                                   std::string *why = nullptr);
+                                   std::string *why = nullptr, dates d = dates::current);
 
   // An identity that holds no pair until update() first takes one.
   state_tls_identity() = default;
@@ -64,7 +72,7 @@ public:
   state_tls_identity &operator=(const state_tls_identity &) = delete;
 
   outcome update(const std::string &cert_pem, const std::string &key_pem,
-                 std::string *why = nullptr);
+                 std::string *why = nullptr, dates d = dates::current);
 
   // The pair held (nullptr before one is taken), and its generation: 0 before the first, one more
   // with each pair taken.

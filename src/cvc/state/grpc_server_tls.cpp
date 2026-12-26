@@ -19,6 +19,7 @@
 #include <grpc/grpc_security_constants.h>
 #include <grpcpp/security/server_credentials.h>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 
 // A pair that changes while the server runs goes through gRPC's certificate config fetcher
@@ -26,6 +27,17 @@
 // connection's handshake starts, and on RELOAD_NEW builds the new handshakes' SSL context from the
 // config it returns. Handshakes already done are not touched. The server makes one security
 // connector for each listening port, and so one sequence of calls, which is what `served` follows.
+//
+// A window in gRPC 1.68 (ssl_security_connector.cc, the server connector's add_handshakers): the
+// fetch and a new pair's handshaker factory swap happen under the connector's lock, but the
+// factory is then read without it to make the connection's handshaker. Two connections accepted
+// at once on different threads can therefore meet a swap: one frees the factory the other is
+// about to use. Accepts on one listening socket run one at a time, so a port bound to one socket
+// cannot hit it: one address, or a wildcard (0.0.0.0:7700, [::]:7700), which gRPC binds as one
+// dual-stack socket where the system allows it. A port whose name resolves to several addresses
+// (localhost: 127.0.0.1 and ::1), each its own socket, can, during a reload.
+// arisrv warns about such an address. The fix is gRPC's (a patched 1.68, or the provider below on
+// 1.80).
 //
 // Not grpc::experimental::TlsServerCredentials: the gRPC that libcvc builds with (1.68) gives it
 // only a static provider or FileWatcherCertificateProvider, which reads the files on a timer of its
@@ -62,8 +74,12 @@ grpc_ssl_certificate_config_reload_status fetch(void *user_data,
   if (generation == f->served)
     return GRPC_SSL_CERTIFICATE_CONFIG_RELOAD_UNCHANGED;
   const grpc_ssl_pem_key_cert_pair pair{p->key_pem.c_str(), p->cert_pem.c_str()};
+  // gRPC's debug builds check that a fetched config names client roots (a DCHECK in
+  // try_replace_server_handshaker_factory). With no client CA the server's own chain stands in:
+  // it requests no client certificate, so the roots are never used.
   *config = grpc_ssl_server_certificate_config_create(
-      f->root_ca_pem.empty() ? nullptr : f->root_ca_pem.c_str(), &pair, 1); // copies the strings
+      f->root_ca_pem.empty() ? p->cert_pem.c_str() : f->root_ca_pem.c_str(), &pair,
+      1); // copies the strings
   if (!*config)
     return GRPC_SSL_CERTIFICATE_CONFIG_RELOAD_FAIL;
   f->served = generation;
@@ -83,7 +99,9 @@ server_credentials make_server_credentials(const std::shared_ptr<state_tls_ident
                                            const std::string &root_ca_pem,
                                            bool require_client_auth) {
   server_credentials out;
-  if (identity && identity->current()) {
+  if (identity) {
+    if (!identity->current())
+      throw std::runtime_error("grpc_tls: a TLS identity that holds no certificate and key");
     auto f = std::make_shared<fetcher>();
     f->identity = identity;
     f->root_ca_pem = root_ca_pem;
@@ -93,6 +111,7 @@ server_credentials make_server_credentials(const std::shared_ptr<state_tls_ident
     out.credentials = std::make_shared<fetched_credentials>(
         grpc_ssl_server_credentials_create_with_options(options)); // takes the options
     out.keep = std::move(f);
+    out.tls = true;
     return out;
   }
   if (!cert_pem.empty() && !key_pem.empty()) {
@@ -101,6 +120,7 @@ server_credentials make_server_credentials(const std::shared_ptr<state_tls_ident
     if (!root_ca_pem.empty())
       opts.pem_root_certs = root_ca_pem;
     out.credentials = grpc::SslServerCredentials(opts);
+    out.tls = true;
     return out;
   }
   out.credentials = grpc::InsecureServerCredentials();

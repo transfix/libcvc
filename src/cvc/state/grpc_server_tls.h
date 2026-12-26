@@ -27,11 +27,13 @@ struct server_credentials {
   // What the credentials' certificate callback reads. gRPC holds no reference to it, so the
   // transport keeps it until its server is gone.
   std::shared_ptr<void> keep;
+  bool tls = false; // the server's connections are TLS (a link report's `secure`)
 };
 
-// IDENTITY's pair when it holds one, read again at each new handshake. Otherwise CERT_PEM and
-// KEY_PEM, fixed, when both are given. Otherwise no TLS. ROOT_CA_PEM is the client certificates'
-// CA, required when REQUIRE_CLIENT_AUTH (mutual TLS).
+// IDENTITY's pair, read again at each new handshake, when an identity is given: one that holds no
+// pair throws std::runtime_error, never falling back to the fixed pair or to plaintext. Otherwise
+// CERT_PEM and KEY_PEM, fixed, when both are given. Otherwise no TLS. ROOT_CA_PEM is the client
+// certificates' CA, required when REQUIRE_CLIENT_AUTH (mutual TLS).
 server_credentials make_server_credentials(const std::shared_ptr<state_tls_identity> &identity,
                                            const std::string &cert_pem, const std::string &key_pem,
                                            const std::string &root_ca_pem,

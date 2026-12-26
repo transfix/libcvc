@@ -26,6 +26,7 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -38,21 +39,28 @@ struct test_cert {
   std::string cert_pem, key_pem;
 };
 
-// A self-signed P-256 certificate for localhost and 127.0.0.1, running to NOT_AFTER
-// (YYYYMMDDHHMMSSZ).
-test_cert make_cert(const std::string &cn, const char *not_after) {
+// A self-signed certificate for localhost and 127.0.0.1, valid from NOT_BEFORE (an hour ago when
+// null) to NOT_AFTER (YYYYMMDDHHMMSSZ), on a P-256 key, or an RSA one of RSA_BITS.
+test_cert make_cert(const std::string &cn, const char *not_after, const char *not_before = nullptr,
+                    int rsa_bits = 0) {
   static long serial = 1;
   test_cert out;
   EVP_PKEY *key = nullptr;
-  EVP_PKEY_CTX *kc = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+  EVP_PKEY_CTX *kc = EVP_PKEY_CTX_new_id(rsa_bits ? EVP_PKEY_RSA : EVP_PKEY_EC, nullptr);
   EVP_PKEY_keygen_init(kc);
-  EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kc, NID_X9_62_prime256v1);
+  if (rsa_bits)
+    EVP_PKEY_CTX_set_rsa_keygen_bits(kc, rsa_bits);
+  else
+    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kc, NID_X9_62_prime256v1);
   EVP_PKEY_keygen(kc, &key);
   EVP_PKEY_CTX_free(kc);
   X509 *x = X509_new();
   X509_set_version(x, 2);
   ASN1_INTEGER_set(X509_get_serialNumber(x), serial++);
-  X509_gmtime_adj(X509_getm_notBefore(x), -3600);
+  if (not_before)
+    ASN1_TIME_set_string_X509(X509_getm_notBefore(x), not_before);
+  else
+    X509_gmtime_adj(X509_getm_notBefore(x), -3600);
   ASN1_TIME_set_string_X509(X509_getm_notAfter(x), not_after);
   X509_set_pubkey(x, key);
   X509_NAME *name = X509_get_subject_name(x);
@@ -143,6 +151,36 @@ TEST(StateTlsIdentity, TakesAPairThatLoadsAndNamesItsExpiry) {
   EXPECT_EQ(chain->not_after, "2099-12-31");
 }
 
+// A certificate outside its dates is refused, unless the caller takes any dates (arisrv at start).
+TEST(StateTlsIdentity, RefusesACertificateOutsideItsDatesUnlessAnyDatesAreTaken) {
+  using dates = cvc::state_tls_identity::dates;
+  const test_cert expired = make_cert("old", "20200102030405Z", "20190102030405Z");
+  const test_cert early = make_cert("new", "21010101000000Z", "21000615000000Z");
+  std::string why;
+  EXPECT_FALSE(cvc::state_tls_identity::check(expired.cert_pem, expired.key_pem, &why));
+  EXPECT_EQ(why, "the certificate expired on 2020-01-02");
+  EXPECT_FALSE(cvc::state_tls_identity::check(early.cert_pem, early.key_pem, &why));
+  EXPECT_EQ(why, "the certificate is not valid until 2100-06-15");
+
+  cvc::state_tls_identity id;
+  ASSERT_EQ(id.update(cert_a().cert_pem, cert_a().key_pem), outcome::taken);
+  EXPECT_EQ(id.update(expired.cert_pem, expired.key_pem, &why), outcome::refused);
+  EXPECT_EQ(id.current()->cert_pem, cert_a().cert_pem);
+  EXPECT_EQ(id.update(expired.cert_pem, expired.key_pem, &why, dates::any), outcome::taken) << why;
+  EXPECT_EQ(id.current()->not_after, "2020-01-02");
+}
+
+#if defined(CVC_TLS_TEST_SSL)
+// What libssl refuses to load is refused here, before gRPC would refuse it and keep the old pair
+// while arisrv said it reloaded: a key below the security level (RSA 512: "ee key too small").
+TEST(StateTlsIdentity, RefusesAPairThatAnSslContextWouldNotLoad) {
+  const test_cert weak = make_cert("weak", "20991231235959Z", nullptr, 512);
+  std::string why;
+  EXPECT_FALSE(cvc::state_tls_identity::check(weak.cert_pem, weak.key_pem, &why));
+  EXPECT_EQ(why.rfind("the certificate does not load: ", 0), 0u) << why;
+}
+#endif
+
 TEST(StateTlsIdentity, RefusesAPairThatDoesNotLoadAndKeepsThePairItHeld) {
   cvc::state_tls_identity id;
   ASSERT_EQ(id.update(cert_a().cert_pem, cert_a().key_pem), outcome::taken);
@@ -223,6 +261,19 @@ TEST(StateTlsIdentity, TheStatePlaneServesANewPairToNewHandshakesAndKeepsOpenLin
   before.say("1");
   ASSERT_TRUE(heard("before", "1"));
   const std::size_t links = server.connection_count();
+  // The link is TLS, and says so (rcon over TLS from another host rests on it).
+  EXPECT_TRUE(server.serves_tls());
+  EXPECT_FALSE(before.t.serves_tls()); // the client's own server has no pair
+  const auto accepted_secure = [&] {
+    std::size_t n = 0;
+    for (const auto &r : server.link_reports())
+      if (r.accepted) {
+        EXPECT_TRUE(r.secure) << "connection " << r.connection;
+        ++n;
+      }
+    return n;
+  };
+  EXPECT_GE(accepted_secure(), 1u);
 
   ASSERT_EQ(id->update(cert_b().cert_pem, cert_b().key_pem), outcome::taken);
 
@@ -238,6 +289,7 @@ TEST(StateTlsIdentity, TheStatePlaneServesANewPairToNewHandshakesAndKeepsOpenLin
   before.say("2");
   EXPECT_TRUE(heard("before", "2")) << "the link made under the old pair was dropped";
   EXPECT_GE(server.connection_count(), links + 1);
+  EXPECT_GE(accepted_secure(), 2u);
 
   server.unregister_shard(&server_shard);
   server.stop();
@@ -253,6 +305,7 @@ TEST(StateTlsIdentity, TheMediaPlaneServesANewPairToNewHandshakesAndKeepsOpenCha
   server.set_tls_config({std::string(), std::string(), std::string(), false, id});
   server.start("127.0.0.1:0");
   ASSERT_TRUE(server.is_running());
+  EXPECT_TRUE(server.serves_tls());
   const std::string target = by_name(server.listen_address());
 
   const auto echoes = [](media::channel &ch, std::uint64_t seq) {
@@ -283,4 +336,22 @@ TEST(StateTlsIdentity, TheMediaPlaneServesANewPairToNewHandshakesAndKeepsOpenCha
   before->close();
   after->close();
   server.stop();
+}
+
+// An identity that holds no pair never serves: neither the fixed pair beside it nor plaintext.
+TEST(StateTlsIdentity, AnIdentityWithNoPairStartsNoServer) {
+  auto empty = std::make_shared<cvc::state_tls_identity>();
+  cvc::state_transport_grpc state;
+  state.set_tls_config({cert_a().cert_pem, cert_a().key_pem, std::string(), false, false, empty});
+  EXPECT_THROW(state.start("127.0.0.1:0", "S", "C"), std::runtime_error);
+  EXPECT_FALSE(state.serves_tls());
+  cvc::stream_transport_grpc media;
+  media.set_tls_config({cert_a().cert_pem, cert_a().key_pem, std::string(), false, empty});
+  EXPECT_THROW(media.start("127.0.0.1:0"), std::runtime_error);
+  EXPECT_FALSE(media.is_running());
+
+  cvc::state_transport_grpc plain;
+  plain.start("127.0.0.1:0", "P", "C");
+  EXPECT_FALSE(plain.serves_tls());
+  plain.stop();
 }
