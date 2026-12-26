@@ -3086,6 +3086,11 @@ int async_scheduler::fork(int pid) {
   // child without it is whole, unless the measurement runs on top of such work.
   if (waits_on_data_work(parent.state))
     return -1;
+  // Nor the work a job does in its own step (a native's job forking the process stepping, or a
+  // generator's body): the job lives on the native stack, not in the state, and the call at the
+  // top of the stack waits on it.
+  if (pid == current_pid() && evaluator_.context().data_jobs > 0)
+    return -1;
   // A holder can't fork: the child would run inside sections it doesn't hold (design 5.11).
   if (parent.locks && !parent.locks->holds.empty())
     return -1;

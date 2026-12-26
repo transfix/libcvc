@@ -296,6 +296,21 @@ private:
   exec_context &ctx_;
 };
 
+/// RAII: a data job steps in `ctx`, or makes a call it asked for (exec_context::data_jobs).
+/// Whoever steps a job arms it: run_data_job, run_to_completion and the stackless evaluator's
+/// data steps. A native call the job makes from its own step (a host's script slice calling a
+/// function, a generator's body) runs under it too.
+class data_job_running {
+public:
+  explicit data_job_running(exec_context &ctx) noexcept : ctx_(ctx) { ++ctx.data_jobs; }
+  ~data_job_running() { --ctx_.data_jobs; }
+  data_job_running(const data_job_running &) = delete;
+  data_job_running &operator=(const data_job_running &) = delete;
+
+private:
+  exec_context &ctx_;
+};
+
 /// A native call's deep-data job left to run after the call returned (see run_data_job).
 struct deferred_data_job {
   std::unique_ptr<data_job> job;

@@ -85,6 +85,9 @@ inline std::optional<value_t> generator_next(exec_context &ctx, generator &gen) 
   // the evaluation deadline (a no-op when none is armed) rather than looping forever.
   gen.state.yielded = false;
   detail::native_nesting level(ctx, "generator"); // a nested evaluator
+  // The call advancing it waits on the body, as on a data job's step (make_generator_job's
+  // stepping is armed by whoever runs the job): a fork in the body refuses.
+  const detail::data_job_running running(ctx);
   while (!gen.state.done && !gen.state.yielded) {
     eval_deadline_check(&ctx, "generator");
     try {

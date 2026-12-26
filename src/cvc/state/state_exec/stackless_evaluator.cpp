@@ -958,7 +958,11 @@ bool stackless_evaluator::step_data(evaluator_state &state) {
     if (!call) {
       const std::size_t before = job.nodes();
       job.bind(&cx);
-      const bool finished = job.step(slicing ? data->remaining() : 0);
+      bool finished;
+      {
+        const detail::data_job_running running(cx);
+        finished = job.step(slicing ? data->remaining() : 0);
+      }
       count_data_nodes(&cx, job.nodes() - before);
       if (finished)
         break;
@@ -980,6 +984,7 @@ bool stackless_evaluator::step_data(evaluator_state &state) {
     await_slot parked(cx);
     state.native_site = "native"; // a function the job called: no call site at hand (S2a.7)
     {
+      const detail::data_job_running running(cx);
       native_call_scope scope(cx, data, waiting_env(state, *work));
       value = (*fn)(call_args(call->args, &cx));
     }

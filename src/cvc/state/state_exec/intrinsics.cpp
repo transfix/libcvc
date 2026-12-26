@@ -1190,19 +1190,27 @@ value_t intrinsic_spawn_isolated(intrinsics_context *ctx, call_args args) {
       [place = std::move(place)](value_t copy) mutable { return place(std::move(copy)); });
 }
 
-value_t intrinsic_fork(intrinsics_context *ctx, std::span<const value_t> args) {
+value_t intrinsic_fork(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 0, "fork");
   require_sched(ctx, "fork");
   // The running process forks (td B28): its context's pid only when no step runs (a host's
   // context, as pycvc's and Ariadne's, has a placeholder pid).
   int pid = ctx->sched->current_pid();
-  if (pid < 0)
+  const bool stepping = pid >= 0;
+  if (!stepping)
     pid = ctx->pid;
   // Inside with-lock the child would run in sections it doesn't hold (design 5.11). The mirror is
   // read directly: asking for the home would make one for a scheduler that never locked.
   if (const process_ptr &p = ctx->sched->current_process(); p && detail::lock_home::holds_locks(*p))
     throw dsl_error("LockError", "fork: not inside with-lock", "dsl",
                     {{"reason", value_t(std::string("fork"))}});
+  // Inside a data job's step (a native's job calling fork on the native stack, as a host's script
+  // slice can, or a generator's body): the running process's top frame waits on that job, which
+  // a child could not finish, so the child would finish the call with 0 and run the rest of the
+  // program a second time. The schedulers refuse it too (fork returns -1); this says why.
+  if (const exec_context *cx = args.context(); stepping && cx && cx->data_jobs > 0)
+    throw dsl_error("RuntimeError", "fork: not inside a native function's data job", "dsl",
+                    {{"reason", value_t(std::string("data-job"))}});
   int child = ctx->sched->fork(pid);
   if (child >= 0 && ctx->on_child)
     ctx->on_child(child);
