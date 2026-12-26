@@ -4359,9 +4359,31 @@
     },
     "n_cloud_sky": {
       "type": "object",
-      "description": "type: cloud_sky: a deck of drifting, slowly changing L-system cumulus over a ground node's extent, the nearest clouds as volumes and the rest as distance slices, shading the ground and its receivers. Its props seed the sky.* keys sky_controls and a weather node drive live (cvcGL lsystem_nodes.cpp).",
+      "description": "type: cloud_sky: a deck of drifting, slowly changing L-system cumulus over a ground node's extent, the nearest clouds as volumes and the rest as distance slices, shading the ground and its receivers, in metres on its node's plane (metres_per_unit, anchor). Its props seed the sky.* keys sky_controls and a weather node drive live (cvcGL lsystem_nodes.cpp).",
       "allOf": [{"$ref": "#/$defs/node_custom"}],
       "properties": {
+        "metres_per_unit": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "The metres in one of the node's own units (its transform's, after its parents'): the deck's metres are drawn at 1 / metres_per_unit of them, so a scene in km says 1000 and a globe whose unit is the equatorial radius 6378137; default 1."
+        },
+        "anchor": {
+          "enum": ["none", "camera", "tangent"],
+          "description": "Where its metres are on the node: none (default), its z = 0 about its origin; camera, that plane with its origin following the camera's foot on it (anchor_step at a time); tangent, the plane tangent to the ellipsoid radii at the camera's sub-point, x east and y north of the node's +z pole. An anchored deck covers area round the camera, not its ground's extent."
+        },
+        "radii": {
+          "oneOf": [
+            {"type": "number", "exclusiveMinimum": 0},
+            {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 3, "maxItems": 3}
+          ],
+          "description": "anchor: tangent: the body's semi-axes in the node's units (one number: a sphere); default 1."
+        },
+        "anchor_step": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "m: how far the camera's sub-point goes before an anchor follows it; default 500."
+        },
+
         "ground": {
           "$ref": "#/$defs/scalar",
           "description": "The id of the height-field node whose extent the deck covers (followed live) and whose meshes take its shade; default terrain."
@@ -4373,7 +4395,7 @@
         },
         "area": {
           "type": "number",
-          "description": "m: a fixed half-width to cover in place of the ground's extent; default the ground's, else half, else extent."
+          "description": "m: a fixed half-width to cover in place of the ground's extent (an anchored deck's, round the camera's foot); default the ground's, else half, else extent."
         },
         "half": {
           "type": "number",
@@ -4397,11 +4419,11 @@
         "seed": {"type": "number", "description": "The clouds' seed; default 20."},
         "sun_az": {
           "type": "number",
-          "description": "Degrees: the sun's azimuth the clouds are lit from and cast along, used only without a light rig; default -52."
+          "description": "Degrees: the sun's azimuth the clouds are lit from and cast along, used only without a light rig and on a node whose axes are the world's (a turned or tangent deck takes the scene's light); default -52."
         },
         "sun_el": {
           "type": "number",
-          "description": "Degrees: the sun's elevation, used only without a light rig; default 34."
+          "description": "Degrees: the sun's elevation, used only as sun_az is; default 34."
         },
         "near": {
           "type": "number",
@@ -6171,17 +6193,42 @@
     },
     "n_water": {
       "type": "object",
-      "description": "type: water: the GPU FFT sea over everything below level on a ground (ground: a generated_world or a height-field node): three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray. With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
+      "description": "type: water: the GPU FFT sea over everything below level on a ground (ground: a generated_world or a height-field node), or without one the open sea: three wind cascades and a swell following the coast, foam, the swash on the beach and optional spray, in metres on its node's plane (metres_per_unit, anchor). With body: it is also one fluid field in the scene's physics world, the same sea on the CPU (cvcGL water_node.cpp; core scene_water.cpp).",
       "allOf": [{"$ref": "#/$defs/node_custom"}],
       "properties": {
         "ground": {
           "$ref": "#/$defs/scalar",
-          "description": "The id of the generated_world or height-field node whose ground it fills. world: is the scene world the water is in, not its ground."
+          "description": "The id of the generated_world or height-field node whose ground it fills (read in the water's own metres). Without one the water is the open sea, depth metres deep. world: is the scene world the water is in, not its ground."
+        },
+        "depth": {
+          "type": "number",
+          "description": "m: the open sea's still-water depth everywhere (no ground:); default 1000."
+        },
+        "metres_per_unit": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "The metres in one of the node's own units (its transform's, after its parents'): the water's metres are drawn at 1 / metres_per_unit of them, so a scene in km says 1000 and a globe whose unit is the equatorial radius 6378137; default 1."
+        },
+        "anchor": {
+          "enum": ["none", "camera", "tangent"],
+          "description": "Where its metres are on the node: none (default), its z = 0 about its origin; camera, that plane with its origin following the camera's foot on it (anchor_step at a time); tangent, the plane tangent to the ellipsoid radii at the camera's sub-point, x east and y north of the node's +z pole. Only for the open sea (no ground:)."
+        },
+        "radii": {
+          "oneOf": [
+            {"type": "number", "exclusiveMinimum": 0},
+            {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}, "minItems": 3, "maxItems": 3}
+          ],
+          "description": "anchor: tangent: the body's semi-axes in the node's units (one number: a sphere); default 1."
+        },
+        "anchor_step": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "m: how far the camera's sub-point goes before an anchor follows it; default 500."
         },
         "level": {"type": "number", "description": "m: the still-water level; default 0."},
         "outer": {
           "type": "number",
-          "description": "m the sea goes past the ground's rim when the whole rim is under water; default 6000."
+          "description": "m the sea goes past the ground's rim when the whole rim is under water, or the open sea's far grid each way round the camera; default 6000."
         },
         "swash": {
           "type": "number",

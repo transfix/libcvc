@@ -34,6 +34,8 @@
 // GeometryNode/VolumeNode (+ a per-frame tick). The procedural generation itself lives in
 // cvc::lsys.
 
+#include "node_frame.h" // where the deck is: its node's frame, units and anchor
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -546,6 +548,7 @@ constexpr double CLOUD_DRIFT = CLOUD_SKY_DRIFT; // m/s along the wind at drift 1
 constexpr double CLOUD_MORPH_S = 30.0; // seconds per variant change at morph 1
 constexpr double CLOUD_EMPTY = 0.22;
 constexpr double SUN_AZ = -52.0, SUN_EL = 34.0;
+constexpr double SUN_STEP = 0.5; // degrees a frame's sun moves before the maps are lit again
 constexpr double SHADE_FLOOR =
     0.2;                           // the shade: floor + (1 - floor) e^(-k tau), on the direct light
 constexpr double SHADE_GAIN = 4.0; // the shade's optical depth over the volume's (see shade_k)
@@ -598,10 +601,11 @@ const char *CLOUD_INPUTS = "cloud_sky"; // the shared shader inputs' key on a me
 const char *LIGHT_SUM = "vec4(ambientColor + diffuse + specular, opacity)";
 
 // A receiver: the deck's shade at the base-plane point of the fragment's sun ray, on the direct
-// light. cloudVCWC = view -> world, cloudXf = (wind x, wind y, 1 / period, deck base),
-// cloudSunR = sun.xy / sun.z. The shade is re-composited every REFRESH frames as the clouds
-// change; it crossfades from the last composite (cloudShadePrev) to the newest over the frames
-// to the next (cloudShadeMix 0 -> 1), so the shadows change shape smoothly instead of jumping.
+// light. cloudVCWC = view -> the deck's frame (its metres, node_frame.h, whatever the receiver's
+// own frame), cloudXf = (wind x, wind y, 1 / period, deck base), cloudSunR = sun.xy / sun.z. The
+// shade is re-composited every REFRESH frames as the clouds change; it crossfades from the last
+// composite (cloudShadePrev) to the newest over the frames to the next (cloudShadeMix 0 -> 1), so
+// the shadows change shape smoothly instead of jumping.
 //
 // The storms (F2): up to MAX_STORMS discs, cloudStormK = (centre x, y, radius, intensity), the
 // field cvc::world::weather's (the intensity over a disc's core, half its radius, falling to 0 at
@@ -633,7 +637,8 @@ float cloudStormAt(vec2 p) {
 // rain that soak the ground, the seconds it takes to dry by 1/e), all weather seconds;
 // cloudWetAk = (a recent storm's centre now, its rain radius, 0) and cloudWetBk = (its motion,
 // metres a weather second, weather seconds since its birth, to its end: negative once gone);
-// cloudFogC = (the fog's colour, its density per metre).
+// cloudFogC = (the fog's colour, its density per metre; cloudFogM's m metres of it). Every point
+// here is in the deck's frame (node_frame.h), metres.
 std::string rainGlsl() {
   std::string s = "uniform vec4 cloudRainK;\nuniform vec4 cloudFogC;\nuniform vec4 cloudFlash;\n";
   for (int k = 0; k < MAX_STORMS; ++k)
@@ -673,9 +678,9 @@ float cloudWet(vec2 p) {
   return max(max(cloudWetOne(p, cloudWetA0, cloudWetB0), cloudWetOne(p, cloudWetA1, cloudWetB1)),
              max(cloudWetOne(p, cloudWetA2, cloudWetB2), cloudWetOne(p, cloudWetA3, cloudWetB3)));
 }
-vec3 cloudFog(vec3 col, vec3 pVC) {
+vec3 cloudFogM(vec3 col, float m) { // m metres of it
   if (cloudFogC.w <= 0.0) return col;
-  return mix(col, cloudFogC.rgb, 1.0 - exp(-cloudFogC.w * length(pVC)));
+  return mix(col, cloudFogC.rgb, 1.0 - exp(-cloudFogC.w * m));
 }
 // A lightning flash's light at world point w (O20): cloudFlash = (the strike under the cloud base,
 // its brightness), falling off over about a kilometre.
@@ -687,6 +692,13 @@ float cloudFlashAt(vec3 w) {
 )";
   return s;
 }
+
+// A receiver's view position in the deck's frame (its metres, node_frame.h: cloudVCWC is view ->
+// that frame), and the fog over the metres from the eye to it, whatever the receiver's own frame.
+const char *const RECEIVER_GLSL =
+    R"(vec3 cloudPlane(vec3 pVC) { return (cloudVCWC * vec4(pVC, 1.0)).xyz; }
+vec3 cloudFog(vec3 col, vec3 pVC) { return cloudFogM(col, length((cloudVCWC * vec4(pVC, 0.0)).xyz)); }
+)";
 
 // The receivers' lighting (SHADE_SUM): the ambient under the storms' overcast and the direct light
 // through the deck's shade (O18), then the wet ground (O19: darker, and glossy, a sheen of the sky
@@ -775,7 +787,7 @@ float cloudShade(vec3 pVC) {
          "float cloudAmbient(vec3 pVC) {\n  if (cloudShadeOn <= 0.0) return 1.0;\n"
          "  vec3 w = (cloudVCWC * vec4(pVC, 1.0)).xyz;\n  return 1.0 - " +
          std::to_string(AMB_DROP) + " * cloudStormAt(w.xy);\n}\n" + rainGlsl() + rainConsts() +
-         LIT_GLSL;
+         RECEIVER_GLSL + LIT_GLSL;
 }
 const char *const SHADE_SUM =
     "cloudLit(ambientColor, diffuse, specular, opacity, vertexVC.xyz, diffuseColor)";
@@ -794,9 +806,9 @@ const char *const SHADE_SUM =
 std::string rampGlsl(); // the colour ramp the near volumes look up (skyTransfer), in GLSL
 std::string shellDec() {
   // VolSliceNode's sample shader (setSampleShader): the far opacity is its volume
-  // (volsliceVolumeTex, repeating across the pattern), volsliceMC the fragment's world point (the
-  // node is unmoved), volsliceEye / volsliceView the camera and volsliceGrowth the slab's depth
-  // over its slice's distance.
+  // (volsliceVolumeTex, repeating across the pattern), volsliceMC the fragment's point in the
+  // deck's frame (the slices are under it, unmoved: node_frame.h), volsliceEye / volsliceView the
+  // camera there and volsliceGrowth the slab's depth over its slice's distance.
   std::string s = R"(uniform vec4 cloudXf;
 uniform vec4 cloudFar;
 uniform vec4 cloudFarZ;
@@ -915,7 +927,7 @@ CLOUD_CUTS  for (int i = 0; i < CLOUD_SAMPLES; ++i) {
   a *= 1.0 - smoothstep(cloudFar.z, cloudFar.w, length(w.xy - cloudFar.xy));
   if (!shafts)
     a *= cut;
-  return vec4(cloudFog(c, w - e), a);
+  return vec4(cloudFogM(c, length(w - e)), a);
 }
 )";
   std::string cuts;
@@ -1032,6 +1044,13 @@ private:
 struct SkyRT {
   cvc::app *app = nullptr;
   std::string id;
+  // Where the deck is (node_frame.h): every place below is in its frame's metres. The pattern
+  // (its cells, its shade, its far opacity) is the plane's, so at the frame's origin it is offset
+  // by the plane's coordinate there, wrapped by its period (patX, patY); the sky's keys' points
+  // (the storms, the rain, a flash) are the plane's too, the frame's once less where.pattern. The
+  // near volumes' opacity unit follows the frame's scale (unitScale: world units a metre).
+  NodeFrame where;
+  double patX = 0.0, patY = 0.0, unitScale = 1.0;
   std::unique_ptr<cvc::world::cloud_layer> layer;
   std::string driftKey, morphKey, shadowKey, evolveKey, oroKey;
   // F1, the live sky: coverage and the wind's heading (sky.*), and the sun: the light rig's key
@@ -1117,14 +1136,15 @@ struct SkyRT {
   bool shadeWas = false;
 };
 
-// The world xy of a cell's cloud: its pattern centre moved by the wind, the periodic copy nearest
-// the camera (held to the far slices' box, where the pattern is drawn).
+// The xy of a cell's cloud in the deck's frame: its pattern centre moved by the wind and by the
+// plane's offset at the frame's origin, the periodic copy nearest the camera (held to the far
+// slices' box, where the pattern is drawn).
 void cloudCentre(const SkyRT &r, const cvc::world::cloud_cell &c, double &wx, double &wy) {
   const double P = r.layer->period_m();
   const double rx = std::clamp(r.camX, r.ox - r.farReach, r.ox + r.farReach);
   const double ry = std::clamp(r.camY, r.oy - r.farReach, r.oy + r.farReach);
-  wx = c.cx + r.driftX;
-  wy = c.cy + r.driftY;
+  wx = c.cx + r.driftX - r.patX;
+  wy = c.cy + r.driftY - r.patY;
   wx += P * std::round((rx - wx) / P);
   wy += P * std::round((ry - wy) / P);
 }
@@ -1502,8 +1522,12 @@ bool stepComposite(Composite &c, long f, double morph, bool now, std::size_t cel
 // strongly windward flanks gather cloud: 0 none, 1 the default), fade (seconds a cloud takes to
 // come or go), darkness (0..1, the ramp's storm end; live: sky.darkness), fog (a haze of the
 // scene's own, its density per km; live: sky.fog; the rain, sky.rain and sky.rain_k from a weather
-// node, thickens it) and deck_threading (how a
-// storm deck is built off the frame: automatic, cooperative or threaded).
+// node, thickens it), deck_threading (how a storm deck is built off the frame: automatic,
+// cooperative or threaded) and where it is (node_frame.h): metres_per_unit (every length above is
+// metres, drawn at 1 / metres_per_unit of the node's units), anchor (none, camera or tangent with
+// radii: the deck laid over `area` round the camera's foot, its pattern carried as the anchor
+// moves) and anchor_step. On a turned node or a tangent plane its sun is the scene's light, in its
+// frame.
 // Live keys besides the props' (F1, F2): sky.coverage, sky.wind_az, sky.base / sky.top (a deck
 // deeper than the props' is a storm deck of cumulonimbus, built off the frame), sky.darkness and
 // sky.storms (storm discs, "x y r intensity; ...", which a weather node writes).
@@ -1514,6 +1538,16 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
   cvc::app &app0 = sg.appContext();
   rt->app = &app0;
   rt->id = n.id;
+  // Where the deck is (node_frame.h): its group takes the node's transform (and its visible:),
+  // the volumes and the slices go under the group's frame, in the plane's metres. An anchored deck
+  // covers its area round the camera, not a ground's extent.
+  rt->where.read(n, "cloud_sky", warnings);
+  std::shared_ptr<GraphicsNode> group = rt->where.build(sg, parent, n.id);
+  std::shared_ptr<GraphicsNode> frameNode = rt->where.frame.lock();
+  if (!group || !frameNode)
+    return group;
+  group->setContributesToSceneBounds(false);
+  const bool anchored = rt->where.anchor != NodeFrame::Anchor::none;
   // How a storm deck is built off the frame (a sliced task): automatic (on the pool where there
   // are threads, else a share a frame), cooperative (always a share a frame, as single-threaded
   // wasm builds it) or threaded.
@@ -1522,7 +1556,7 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
   else if (t == "threaded")
     rt->deckThreading = cvc::sliced_threading::threaded;
   const std::string ground = n.props.str("ground").empty() ? "terrain" : n.props.str("ground");
-  if (const auto it = out.height_fields.find(ground); it != out.height_fields.end())
+  if (const auto it = out.height_fields.find(ground); it != out.height_fields.end() && !anchored)
     rt->ground = it->second;
   cvc::world::cloud_layer_params p;
   p.seed = static_cast<std::uint64_t>(n.props.num("seed", 20.0));
@@ -1586,26 +1620,21 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
   rt->lightK = std::max(0.0, n.props.num("light_k", LIGHT_GAIN * 1.1 / unit));
   rt->farK = 1.1 * rt->layer->opacity_max() / unit;
 
-  // The near volumes: the first carries the node's id. Each spans one cloud's map, placed each
+  // The near volumes, <id>_near0 .. under the frame. Each spans one cloud's map, placed each
   // frame where the wind has taken its cloud; hidden while it draws none.
   const int nearCount = std::clamp(int(n.props.num("near", double(NEAR_CLOUDS))), 1, MAX_NEAR);
   const std::vector<float> empty(std::size_t(SKY_N) * SKY_N * SKY_NZ, 0.0f);
-  std::shared_ptr<GraphicsNode> first;
   for (int k = 0; k < nearCount; ++k) {
-    const std::string id = k == 0 ? n.id : n.id + "_near" + std::to_string(k);
+    const std::string id = n.id + "_near" + std::to_string(k);
     cvc::volume vol(app0, reinterpret_cast<const unsigned char *>(empty.data()),
                     cvc::dimension(SKY_N, SKY_N, SKY_NZ), cvc::Float,
                     cvc::bounding_box(-p.extent, -p.extent, p.base, p.extent, p.extent, p.top));
-    std::shared_ptr<GraphicsNode> gn =
-        parent ? parent->createChild<VolumeNode>(id, vol) : sg.addGraphics(id, vol);
-    auto vnode = std::dynamic_pointer_cast<VolumeNode>(gn);
+    auto vnode = frameNode->createChild<VolumeNode>(id, vol);
     if (!vnode) {
       if (warnings)
         warnings->push_back("ari: cloud_sky '" + n.id + "': could not create a VolumeNode");
-      return gn;
+      return group;
     }
-    if (k == 0)
-      first = gn;
     // Out of the scene's bounds (the box the camera frames, and the grid's), still in VTK's for
     // the clipping range: the near volumes go wherever the clouds near the camera are, so in them
     // the box grew as the clouds drifted, and Reset view framed the whole sky, high above the
@@ -1624,12 +1653,12 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     setNearWeight(*rt, rt->near.back());
   }
 
-  // The far slices: a VolSliceNode, drawn translucent over everything the near volumes do not
-  // draw. Its volume (the far opacity) comes with the first composite.
+  // The far slices: a VolSliceNode under the frame, drawn translucent over everything the near
+  // volumes do not draw. Its volume (the far opacity) comes with the first composite.
   rt->inputs = std::make_shared<GeometryNode::ShaderInputs>();
   {
     const std::string id = n.id + "_far";
-    GraphicsNode *pr = parent ? parent : sg.getGraphicsRoot().get();
+    GraphicsNode *pr = frameNode.get();
     auto shells =
         std::make_shared<VolSliceNode>(app0, pr->getState().fullName() + ".children." + id, id);
     // With the volumes: VTK lays every volume over the translucent layer whatever its depth, so
@@ -1661,8 +1690,6 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     shells->setSharedShaderInputs(CLOUD_INPUTS, rt->inputs);
     shells->setVisible(false); // until its opacity is on the GPU
     pr->addGraphicsChild(std::static_pointer_cast<GraphicsNode>(shells));
-    if (!parent)
-      sg.registerGraphics(id, shells);
     rt->shells = shells;
   }
 
@@ -1710,6 +1737,15 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     cvc::world::cloud_layer &L = *r.layer;
     cvc::app &app = *r.app;
     const long f = r.frame++;
+    // The deck's frame for this frame (node_frame.h): the node's transform read, the anchor moved
+    // after the camera, and the near volumes' opacity unit scaled with the frame.
+    r.where.update(ren);
+    if (const double ws = r.where.world_per_metre(); ws != r.unitScale) {
+      r.unitScale = ws;
+      for (SkyRT::Near &v : r.near)
+        if (auto vn = v.node.lock())
+          vn->setOpacityUnitScale(ws);
+    }
 
     // The wind and the morph run on the world clock (Paused freezes them), at the live rates; at
     // the time the scene is drawn at (a relay's, when a client shows one: shown_clock.h).
@@ -1745,9 +1781,33 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
       }
     }
     {
-      const double az = read_key(app, r.sunAzKey, L.params().sun_az);
-      const double el = std::min(89.0, std::max(5.0, read_key(app, r.sunElKey, L.params().sun_el)));
-      if (az != L.params().sun_az || el != L.params().sun_el) {
+      constexpr double kPi = 3.14159265358979323846;
+      double az = read_key(app, r.sunAzKey, L.params().sun_az);
+      double el = std::min(89.0, std::max(5.0, read_key(app, r.sunElKey, L.params().sun_el)));
+      bool relight = az != L.params().sun_az || el != L.params().sun_el;
+      // On a frame whose axes are not the world's (a turned node, a tangent plane) those angles
+      // are the world's: the sun is the scene's light (else the keys' world sun), brought into the
+      // frame, and the maps are lit again once it has moved SUN_STEP degrees there (a camera going
+      // round a globe turns the plane under the sun).
+      if (!r.where.plain()) {
+        double w[3] = {std::cos(el * kPi / 180.0) * std::sin(az * kPi / 180.0),
+                       -std::cos(el * kPi / 180.0) * std::cos(az * kPi / 180.0),
+                       std::sin(el * kPi / 180.0)};
+        scene_sun(ren, w);
+        double l[3];
+        r.where.dir(w, l);
+        az = std::atan2(l[0], -l[1]) * 180.0 / kPi;
+        el = std::min(89.0, std::max(5.0, std::asin(std::clamp(l[2], -1.0, 1.0)) * 180.0 / kPi));
+        double sx, sy, sz;
+        L.sun_dir(sx, sy, sz);
+        const double ce = std::cos(el * kPi / 180.0);
+        const double c =
+            std::clamp(ce * std::sin(az * kPi / 180.0) * sx - ce * std::cos(az * kPi / 180.0) * sy +
+                           std::sin(el * kPi / 180.0) * sz,
+                       -1.0, 1.0);
+        relight = std::acos(c) * 180.0 / kPi > SUN_STEP;
+      }
+      if (relight) {
         L.set_sun(az, el);
         r.fresh = true;
       }
@@ -1868,6 +1928,10 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
       if (*d < 0.0)
         *d += P;
     }
+    // The plane's coordinate at the frame's origin, in the pattern (cloudCentre, cloudXf).
+    r.patX = frame_wrap(r.where.pattern[0], P);
+    r.patY = frame_wrap(r.where.pattern[1], P);
+    const double *planeAt = r.where.pattern; // the sky's keys' points, less this, are the frame's
 
     // The weather: the automaton steps on the world clock at the live rate, over the ground the
     // wind has brought each cell to; its clouds fade in and out.
@@ -1878,9 +1942,10 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     if (!ren || !ren->IsActiveCameraCreated())
       return;
     vtkCamera *cam = ren->GetActiveCamera();
-    double cp[3], fp[3];
-    cam->GetPosition(cp);
-    cam->GetFocalPoint(fp);
+    double eye[3]; // the world's (the renderer's order: orderDeck)
+    cam->GetPosition(eye);
+    double cp[3], fp[3]; // the deck's frame's
+    r.where.camera(ren, cp, fp);
     r.camX = cp[0]; // the near volumes draw the clouds' copies nearest the camera (cloudCentre)
     r.camY = cp[1];
     {
@@ -1936,7 +2001,7 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
       in.f4["cloudCut" + std::to_string(k)] = cut;
     }
     // Once the near clouds are placed (one shown this frame rejoined the renderer at the end).
-    orderDeck(r, ren, cp);
+    orderDeck(r, ren, eye);
 
     // The GPU side: the shade and the far opacity, re-composited a share a frame as the clouds
     // morph (all at once on the first frame and after a new layout).
@@ -2014,13 +2079,9 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     const cvc::world::cloud_layer_params &p = L.params();
     double sx, sy, sz;
     L.sun_dir(sx, sy, sz);
-    vtkNew<vtkMatrix4x4> vcwc;
-    vtkMatrix4x4::Invert(cam->GetModelViewTransformMatrix(), vcwc);
-    std::array<double, 16> &m4 = in.m4["cloudVCWC"];
-    for (int i = 0; i < 4; ++i)
-      for (int j = 0; j < 4; ++j)
-        m4[i * 4 + j] = vcwc->GetElement(i, j);
-    in.f4["cloudXf"] = {float(r.driftX), float(r.driftY), float(1.0 / P), float(p.base)};
+    r.where.view_to_local(ren, in.m4["cloudVCWC"].data()); // view -> the deck's frame
+    in.f4["cloudXf"] = {float(frame_wrap(r.driftX - r.patX, P)),
+                        float(frame_wrap(r.driftY - r.patY, P)), float(1.0 / P), float(p.base)};
     in.f3["cloudSunR"] = {float(sx / sz), float(sy / sz), 0.0f};
     in.f["cloudShadeOn"] = shadeOn && in.tex.count("cloudShadeTex") ? 1.0f : 0.0f;
     in.f4["cloudFar"] = {float(cp[0]), float(cp[1]), float(0.5 * r.farReach), float(r.farReach)};
@@ -2040,8 +2101,8 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     for (int k = 0; k < MAX_STORMS; ++k) {
       std::array<float, 4> d{0.0f, 0.0f, 0.0f, 0.0f};
       if (k < int(r.storms.size()))
-        d = {float(r.storms[k].x), float(r.storms[k].y), float(r.storms[k].r),
-             float(r.storms[k].intensity)};
+        d = {float(r.storms[k].x - planeAt[0]), float(r.storms[k].y - planeAt[1]),
+             float(r.storms[k].r), float(r.storms[k].intensity)};
       in.f4["cloudStorm" + std::to_string(k)] = d;
     }
     // O19, the rain. Its rate at the camera (the strongest storm's, as cloudRainAt), the fog it
@@ -2050,7 +2111,7 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
       const double onset = std::clamp(r.rainK[0], 0.0, 0.999), rmax = std::max(0.0, r.rainK[1]);
       double rainCam = 0.0;
       for (const cvc::world::storm_disc &d : r.storms) {
-        const double dist = std::hypot(cp[0] - d.x, cp[1] - d.y);
+        const double dist = std::hypot(cp[0] + planeAt[0] - d.x, cp[1] + planeAt[1] - d.y);
         const double f =
             d.r > 0.0 ? 1.0 - std::clamp((dist - 0.5 * d.r) / (0.5 * d.r), 0.0, 1.0) : 0.0;
         const double fs = f * f * (3.0 - 2.0 * f); // smoothstep, as the shader's footprint
@@ -2072,8 +2133,11 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
                             float(std::max(0.0, r.rainK[4])), 0.0f};
       for (int k = 0; k < MAX_STORMS; ++k) {
         std::array<float, 8> w{};
-        if (k < int(r.wet.size()))
+        if (k < int(r.wet.size())) {
           w = r.wet[k];
+          w[0] = float(double(w[0]) - planeAt[0]);
+          w[1] = float(double(w[1]) - planeAt[1]);
+        }
         in.f4["cloudWetA" + std::to_string(k)] = {w[0], w[1], w[2], w[3]};
         in.f4["cloudWetB" + std::to_string(k)] = {w[4], w[5], w[6], w[7]};
       }
@@ -2088,12 +2152,12 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
           r.flash = {float(rows[0][0]), float(rows[0][1]), float(rows[0][2]),
                      float(std::max(0.0, rows[0][3]))};
       }
-      in.f4["cloudFlash"] = r.flash;
+      in.f4["cloudFlash"] = {float(double(r.flash[0]) - planeAt[0]),
+                             float(double(r.flash[1]) - planeAt[1]), r.flash[2], r.flash[3]};
       // The sun in view coordinates, for the wet ground's glint.
-      vtkMatrix4x4 *mv = cam->GetModelViewTransformMatrix();
+      const double sl[3] = {sx, sy, sz};
       double sv[3];
-      for (int i = 0; i < 3; ++i)
-        sv[i] = mv->GetElement(i, 0) * sx + mv->GetElement(i, 1) * sy + mv->GetElement(i, 2) * sz;
+      r.where.dir_to_view(ren, sl, sv);
       in.f3["cloudSunVC"] = {float(sv[0]), float(sv[1]), float(sv[2])};
       // The sky's colour goes toward the fog's as it thickens (the scene's background, kept as it
       // was set before the first frame and given back when the rain stops).
@@ -2116,7 +2180,7 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
       ren->SetBackground2(b1);
     }
   });
-  return first;
+  return group;
 }
 
 } // namespace
