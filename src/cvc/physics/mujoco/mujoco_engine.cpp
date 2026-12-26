@@ -26,6 +26,14 @@
 //    it is given), so the geom sits at the lowest height and the field's size[2] is the range.
 //    Its rows run along +y from the minimum y and its columns along +x, and each cell is split
 //    from (r, c) to (r + 1, c + 1), as in cvc::height_field.
+//  - Contact slots (mujoco_robot_options::contact_slots) are free bodies appended after the
+//    robot's, each with kSeats box geoms compiled as placeholders. set_slot rewrites their model
+//    entries in place (geom type, size, mesh, bounds, pose, contact bits, priority, friction; the
+//    body's mass, inertia and its inverse weights) and their qpos and qvel; the collision driver
+//    reads those per step. Their own contact bit (kept off the model's) lets a slot meet the robot
+//    and the ground but no other slot, and they never use a body BVH (body_bvhadr -1), whose
+//    compiled boxes would be the placeholders'. A cleared slot meets nothing and is held at the
+//    origin at rest.
 
 #include "../mujoco_engine.h"
 
@@ -50,6 +58,16 @@ namespace detail {
 namespace {
 
 constexpr const char *kTerrain = "cvc_terrain";
+constexpr const char *kSlot = "cvc_slot_";
+constexpr int kSeats = mujoco_slot_geoms;
+constexpr int kMaxSlots = 64;
+// A slot that does not give (a kinematic body): its mass, kg.
+constexpr double kFixedMass = 1e7;
+// A contact that decides its friction (a slot's geom, a robot geom on the ground's friction) with
+// less than this slides without any: condim 1. MuJoCo's pyramidal cone regularizes its edges by
+// 2 mu^2 R, so near mu = 0 its four edges are one row four times over, unregularized, and the
+// solve runs away (a frictionless car into a G1 did).
+constexpr double kSlideless = 0.02;
 constexpr double kInf = std::numeric_limits<double>::infinity();
 // The depth of the terrain's solid below its lowest point (MuJoCo's hfield size[3]), m.
 constexpr double kTerrainBase = 1.0;
@@ -160,6 +178,57 @@ void add_terrain(mjSpec *s, const std::string &floor, const mujoco_grid &g) {
     mjs_setString(t->material, material.c_str());
 }
 
+// N contact slots after everything else in the world body: free bodies of kSeats box geoms each,
+// with placeholder frames (none the same as its body's, so kinematics always reads their poses)
+// and an inertia off the body's frame for the same reason. They meet nothing until set_slot
+// gives them contact bits. Every keyframe gets each slot's start (at the origin, at rest).
+void add_slots(mjSpec *s, int n) {
+  mjsBody *world = mjs_findBody(s, "world");
+  for (int k = 0; k < n; ++k) {
+    mjsBody *b = mjs_addBody(world, nullptr);
+    mjs_setName(b->element, (std::string(kSlot) + std::to_string(k)).c_str());
+    b->mass = 1.0;
+    b->ipos[0] = 0.01, b->ipos[1] = 0.02, b->ipos[2] = 0.03;
+    b->iquat[0] = 0.9, b->iquat[1] = 0.1, b->iquat[2] = 0.2, b->iquat[3] = 0.3;
+    b->inertia[0] = 0.1, b->inertia[1] = 0.2, b->inertia[2] = 0.3;
+    b->explicitinertial = 1;
+    b->simple = 0;
+    mjsJoint *j = mjs_addFreeJoint(b);
+    j->align = mjALIGNFREE_FALSE;
+    for (int i = 0; i < kSeats; ++i) {
+      mjsGeom *g = mjs_addGeom(b, nullptr);
+      g->type = mjGEOM_BOX;
+      g->size[0] = g->size[1] = g->size[2] = 0.05;
+      g->pos[0] = 0.01 * (i + 1);
+      g->quat[0] = 0.9, g->quat[1] = 0.1, g->quat[2] = 0.2, g->quat[3] = 0.3;
+      g->contype = 0;
+      g->conaffinity = 0;
+      g->condim = 3;
+      g->mass = 0.0;
+      g->density = 0.0;
+      g->group = 5;
+    }
+  }
+  // Each keyframe that gives qpos or qvel gives the slots' too.
+  for (mjsElement *e = mjs_firstElement(s, mjOBJ_KEY); e; e = mjs_nextElement(s, e)) {
+    mjsKey *key = mjs_asKey(e);
+    int nq = 0, nv = 0;
+    const double *q = mjs_getDouble(key->qpos, &nq);
+    const double *v = mjs_getDouble(key->qvel, &nv);
+    if (nq > 0) {
+      std::vector<double> qq(q, q + nq);
+      for (int k = 0; k < n; ++k)
+        qq.insert(qq.end(), {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0});
+      mjs_setDouble(key->qpos, qq.data(), static_cast<int>(qq.size()));
+    }
+    if (nv > 0) {
+      std::vector<double> vv(v, v + nv);
+      vv.resize(vv.size() + 6 * static_cast<std::size_t>(n), 0.0);
+      mjs_setDouble(key->qvel, vv.data(), static_cast<int>(vv.size()));
+    }
+  }
+}
+
 // One single-joint actuator, as this robot drives it.
 struct actuator_info {
   int joint = -1, qpos = -1, qvel = -1;
@@ -179,13 +248,14 @@ struct model_key {
   mujoco_grid grid;
   double floor_height = 0.0, timestep = 0.0;
   bool energy = false;
+  int slots = 0;
 
   bool operator==(const model_key &k) const {
     return model == k.model && text == k.text && floor == k.floor && has_grid == k.has_grid &&
            grid.rows == k.grid.rows && grid.cols == k.grid.cols && grid.x0 == k.grid.x0 &&
            grid.y0 == k.grid.y0 && grid.dx == k.grid.dx && grid.dy == k.grid.dy &&
            grid.heights == k.grid.heights && floor_height == k.floor_height &&
-           timestep == k.timestep && energy == k.energy;
+           timestep == k.timestep && energy == k.energy && slots == k.slots;
   }
 };
 
@@ -215,6 +285,9 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
     k.floor_height = o.floor_height;
   k.timestep = o.timestep;
   k.energy = o.energy;
+  k.slots = o.contact_slots;
+  // The cells are not part of the model (only the ground's friction reads them).
+  k.grid.cells.clear();
 
   static std::mutex mu;
   static std::list<std::pair<model_key, std::shared_ptr<const mjModel>>> kept;
@@ -236,6 +309,8 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
     spec->option.timestep = o.timestep;
   if (o.energy)
     spec->option.enableflags |= mjENBL_ENERGY;
+  if (o.contact_slots > 0)
+    add_slots(spec.get(), o.contact_slots);
   mjModel *m = mj_compile(spec.get(), nullptr);
   if (!m)
     throw std::runtime_error(o.model + ": " + mjs_getError(spec.get()));
@@ -260,6 +335,7 @@ public:
       throw std::runtime_error(o.model + ": MuJoCo could not allocate its data");
     mjModel *m = _m.get();
     mjData *d = _d.get();
+    lay_out_slots(o);
 
     if (m->nout != m->nu || m->nactuator != m->nu)
       throw std::runtime_error(o.model + ": every actuator must have one control and one output");
@@ -332,12 +408,22 @@ public:
       }
     }
     for (int j = 0; j < m->njnt; ++j)
-      if (m->jnt_type[j] == mjJNT_FREE) {
+      if (m->jnt_type[j] == mjJNT_FREE && m->jnt_bodyid[j] < _slot_body0) {
         _free = j;
         break;
       }
-    if (grid)
+    if (grid) {
       _terrain = mj_name2id(m, mjOBJ_GEOM, kTerrain);
+      _grid_rows = grid->rows;
+      _grid_cols = grid->cols;
+      _grid_x0 = grid->x0;
+      _grid_y0 = grid->y0;
+      _grid_dx = grid->dx;
+      _grid_dy = grid->dy;
+      if (grid->cells.size() ==
+          static_cast<std::size_t>(grid->rows - 1) * static_cast<std::size_t>(grid->cols - 1))
+        _cells = grid->cells;
+    }
 
     if (!o.keyframe.empty()) {
       const int key = mj_name2id(m, mjOBJ_KEY, o.keyframe.c_str());
@@ -354,18 +440,19 @@ public:
       _key_height = q[2];
       _key_rotation = {q[3], q[4], q[5], q[6]};
     }
+    park_slots();
     place(ground, o.yaw);
     for (int i = 0; i < m->nu; ++i)
       set_mode(i, o.mode);
     mj_forward(m, d);
     _fresh = true;
     if (energy_on())
-      _books.energy_start = d->energy[0] + d->energy[1];
+      _books.energy_start = robot_energy().total();
     _start = save();
   }
 
-  int nq() const override { return static_cast<int>(_m->nq); }
-  int nv() const override { return static_cast<int>(_m->nv); }
+  int nq() const override { return _nq_robot; }
+  int nv() const override { return _nv_robot; }
   int actuators() const override { return static_cast<int>(_m->nu); }
   int bodies() const override { return static_cast<int>(_m->nbody); }
   int geoms() const override { return static_cast<int>(_m->ngeom); }
@@ -390,7 +477,12 @@ public:
   double force_max(int i) const override { return at(i).fmax; }
   double joint_min(int i) const override { return at(i).joint_limited ? at(i).jmin : -kInf; }
   double joint_max(int i) const override { return at(i).joint_limited ? at(i).jmax : kInf; }
-  double mass() const override { return mj_getTotalmass(_m.get()); }
+  double mass() const override {
+    double sum = 0.0;
+    for (int b = 1; b < _slot_body0; ++b)
+      sum += _m->body_mass[b];
+    return sum;
+  }
   double timestep() const override { return _m->opt.timestep; }
   double time() const override { return _d->time; }
 
@@ -447,9 +539,11 @@ public:
     _v0.assign(d->qvel, d->qvel + nv);
     const int bad = bad_count();
     const bool air = static_cast<bool>(_air);
-    // The air's wrench is this step's only: the pushes as they were given go back when the step
-    // ends, however it ends (a throw too), unless MuJoCo reset the state, which clears them with
-    // or without air. Without this the wrench would stay in xfrc_applied and add up step by step.
+    const bool held = holds_slots();
+    // The air's wrench, and the lift that keeps a weightless slot up, are this step's only: the
+    // pushes as they were given go back when the step ends, however it ends (a throw too), unless
+    // MuJoCo reset the state, which clears them with or without air. Without this the wrench
+    // would stay in xfrc_applied and add up step by step.
     struct put_back {
       engine &e;
       bool on;
@@ -461,9 +555,18 @@ public:
         if (!reset)
           std::copy(e._user.begin(), e._user.end(), e._d->xfrc_applied);
       }
-    } guard{*this, air, bad};
+    } guard{*this, air || held, bad};
+    if (air || held) // the pushes as given, first: what the step puts back, whatever happens after
+      _user.assign(d->xfrc_applied, d->xfrc_applied + 6 * static_cast<std::size_t>(m->nbody));
     if (air)
       push_air();
+    if (held)
+      hold_slots();
+    if (!_mu.empty()) {
+      if (!air) // push_air placed the geoms already
+        mj_kinematics(m, d);
+      ground_friction();
+    }
     mj_step(m, d);
     if (bad_count() != bad)
       throw std::runtime_error("MuJoCo found the state unusable (NaN or a runaway value in qpos, "
@@ -471,6 +574,8 @@ public:
                                std::to_string(d->time));
     book(); // the air's wrench with apply_wrench's, as external work
     read_back();
+    collect_slots();
+    park_idle_slots();
     _fresh = false;
   }
 
@@ -521,7 +626,7 @@ public:
   bool energy_on() const override { return (_m->opt.enableflags & mjENBL_ENERGY) != 0; }
   mujoco_energy energy() override {
     refresh();
-    return {_d->energy[0], _d->energy[1]};
+    return robot_energy();
   }
   mujoco_books books() override {
     mujoco_books b = _books;
@@ -556,6 +661,7 @@ public:
     _books = s.books;
     _forces.clear();
     _contacts.clear();
+    clear_all_slots(); // the model's slots are not in a snapshot: none, and each at rest
     _fresh = false;
   }
   void reset() override { restore(_start); }
@@ -566,7 +672,7 @@ public:
     _fresh = true;
     _books = mujoco_books{};
     if (energy_on())
-      _books.energy_start = _d->energy[0] + _d->energy[1];
+      _books.energy_start = robot_energy().total();
   }
 
   void move_base(const vec3 &by, double turn) override {
@@ -591,6 +697,258 @@ public:
     _contacts.clear(); // the last step's, where it was
     if (energy_on())
       _books.energy_start += energy().total() - e0;
+  }
+
+  // --- contact slots ---------------------------------------------------------------------------
+
+  int slots() const override { return static_cast<int>(_slots.size()); }
+
+  void set_slot(int k, const mujoco_slot &s) override {
+    mjModel *m = _m.get();
+    mjData *d = _d.get();
+    slot_info &si = _slots.at(static_cast<std::size_t>(k));
+    const int b = si.body;
+    // The geoms: each seat's shape, frame and contact parameters.
+    double reach = 0.0; // the farthest any geom reaches from the slot's frame (m)
+    bool any = false;
+    for (int i = 0; i < kSeats; ++i) {
+      const int g = m->body_geomadr[b] + i;
+      const mujoco_slot_geom &sg = s.geoms[i];
+      if (sg.shape == mujoco_slot_shape::none) {
+        idle_geom(g);
+        continue;
+      }
+      any = true;
+      mjtNum *size = m->geom_size + 3 * g, *aabb = m->geom_aabb + 6 * g;
+      std::fill(aabb, aabb + 6, 0.0);
+      std::fill(size, size + 3, 0.0);
+      m->geom_dataid[g] = -1;
+      switch (sg.shape) {
+      case mujoco_slot_shape::box:
+        m->geom_type[g] = mjGEOM_BOX;
+        size[0] = aabb[3] = sg.size.x;
+        size[1] = aabb[4] = sg.size.y;
+        size[2] = aabb[5] = sg.size.z;
+        m->geom_rbound[g] =
+            std::sqrt(sg.size.x * sg.size.x + sg.size.y * sg.size.y + sg.size.z * sg.size.z);
+        break;
+      case mujoco_slot_shape::sphere:
+        m->geom_type[g] = mjGEOM_SPHERE;
+        size[0] = aabb[3] = aabb[4] = aabb[5] = sg.size.x;
+        m->geom_rbound[g] = sg.size.x;
+        break;
+      case mujoco_slot_shape::capsule:
+      case mujoco_slot_shape::cylinder: {
+        const bool capsule = sg.shape == mujoco_slot_shape::capsule;
+        m->geom_type[g] = capsule ? mjGEOM_CAPSULE : mjGEOM_CYLINDER;
+        size[0] = aabb[3] = aabb[4] = sg.size.x;
+        size[1] = sg.size.y;
+        aabb[5] = capsule ? sg.size.y + sg.size.x : sg.size.y;
+        m->geom_rbound[g] = capsule ? sg.size.y + sg.size.x
+                                    : std::sqrt(sg.size.x * sg.size.x + sg.size.y * sg.size.y);
+        break;
+      }
+      case mujoco_slot_shape::model: {
+        const int from = sg.geom;
+        if (from < 0 || from >= m->ngeom || m->geom_bodyid[from] >= _slot_body0 ||
+            m->geom_type[from] == mjGEOM_PLANE || m->geom_type[from] == mjGEOM_HFIELD ||
+            m->geom_type[from] == mjGEOM_SDF)
+          throw std::invalid_argument("a slot geom of the model's must be a robot's convex geom");
+        m->geom_type[g] = m->geom_type[from];
+        m->geom_dataid[g] = m->geom_dataid[from];
+        std::copy(m->geom_size + 3 * from, m->geom_size + 3 * from + 3, size);
+        std::copy(m->geom_aabb + 6 * from, m->geom_aabb + 6 * from + 6, aabb);
+        m->geom_rbound[g] = m->geom_rbound[from];
+        break;
+      }
+      default:
+        break;
+      }
+      mjtNum *pos = m->geom_pos + 3 * g, *gq = m->geom_quat + 4 * g;
+      pos[0] = sg.position.x, pos[1] = sg.position.y, pos[2] = sg.position.z;
+      const quat r = normalized(sg.rotation);
+      gq[0] = r.w, gq[1] = r.x, gq[2] = r.y, gq[3] = r.z;
+      m->geom_sameframe[g] = mjSAMEFRAME_NONE;
+      m->geom_contype[g] = _slot_contype;
+      m->geom_conaffinity[g] = s.ground ? _slot_conaffinity : 0;
+      m->geom_priority[g] = _p_slot;
+      m->geom_condim[g] = sg.friction < kSlideless ? 1 : 3;
+      m->geom_friction[3 * g] = sg.friction;
+      m->geom_margin[g] = 0.0;
+      m->geom_gap[g] = 0.0;
+      reach = std::max(reach, std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]) +
+                                  m->geom_rbound[g]);
+    }
+    if (!any)
+      throw std::invalid_argument("a slot needs a geom");
+    m->body_contype[b] = _slot_contype;
+    m->body_conaffinity[b] = s.ground ? _slot_conaffinity : 0;
+    m->body_margin[b] = 0.0;
+    m->body_bvhadr[b] = -1; // all-to-all: the compiled BVH bounds the placeholders
+
+    // The inertia: as given, else a solid sphere's of its reach; a body that does not give is
+    // heavy enough not to (and weightless).
+    const bool fixed = !(std::isfinite(s.mass) && s.mass > 0.0);
+    const double mass = fixed ? kFixedMass : s.mass;
+    vec3 I = s.inertia;
+    if (fixed || !(I.x > 0.0 && I.y > 0.0 && I.z > 0.0)) {
+      const double r = std::max(reach, 0.05);
+      I = vec3{1.0, 1.0, 1.0} * (0.4 * mass * r * r);
+    }
+    m->body_mass[b] = mass;
+    m->body_subtreemass[0] += mass - m->body_subtreemass[b];
+    m->body_subtreemass[b] = mass;
+    m->body_inertia[3 * b] = I.x, m->body_inertia[3 * b + 1] = I.y,
+                        m->body_inertia[3 * b + 2] = I.z;
+    m->body_ipos[3 * b] = s.com.x, m->body_ipos[3 * b + 1] = s.com.y;
+    m->body_ipos[3 * b + 2] = s.com.z;
+    const quat ir = normalized(s.inertia_rotation);
+    m->body_iquat[4 * b] = ir.w, m->body_iquat[4 * b + 1] = ir.x;
+    m->body_iquat[4 * b + 2] = ir.y, m->body_iquat[4 * b + 3] = ir.z;
+    m->body_sameframe[b] = mjSAMEFRAME_NONE;
+    const double rot = (1.0 / I.x + 1.0 / I.y + 1.0 / I.z) / 3.0, Imean = (I.x + I.y + I.z) / 3.0;
+    m->body_invweight0[2 * b] = 1.0 / mass;
+    m->body_invweight0[2 * b + 1] = rot;
+    for (int i = 0; i < 6; ++i) {
+      m->dof_invweight0[si.dof + i] = i < 3 ? 1.0 / mass : rot;
+      m->dof_M0[si.dof + i] = i < 3 ? mass : Imean;
+    }
+
+    // The state: the frame, and the velocities a free joint takes (its frame's origin's linear
+    // velocity, world, and the spin in the body's axes).
+    const quat q = normalized(s.rotation);
+    mjtNum *qp = d->qpos + si.qpos;
+    qp[0] = s.position.x, qp[1] = s.position.y, qp[2] = s.position.z;
+    qp[3] = q.w, qp[4] = q.x, qp[5] = q.y, qp[6] = q.z;
+    const vec3 com = s.position + rotate(q, s.com);
+    const vec3 w = s.spin, r = s.position - com;
+    const vec3 v =
+        s.velocity + vec3{w.y * r.z - w.z * r.y, w.z * r.x - w.x * r.z, w.x * r.y - w.y * r.x};
+    const vec3 wl = rotate(quat{q.w, -q.x, -q.y, -q.z}, w);
+    mjtNum *qv = d->qvel + si.dof;
+    qv[0] = v.x, qv[1] = v.y, qv[2] = v.z;
+    qv[3] = wl.x, qv[4] = wl.y, qv[5] = wl.z;
+    std::fill(d->qacc_warmstart + si.dof, d->qacc_warmstart + si.dof + 6, 0.0);
+    si.active = true;
+    si.weightless = fixed || s.weightless;
+    si.push = mujoco_slot_push{};
+    si.weight = 0.0;
+    _fresh = false;
+  }
+
+  void clear_slot(int k) override {
+    park(_slots.at(static_cast<std::size_t>(k)));
+    _fresh = false;
+  }
+
+  bool slot_active(int k) const override { return _slots.at(static_cast<std::size_t>(k)).active; }
+
+  mujoco_slot_push slot_push(int k) const override {
+    const slot_info &si = _slots.at(static_cast<std::size_t>(k));
+    mujoco_slot_push p = si.push;
+    if (si.weight > 0.0)
+      p.point = p.point * (1.0 / si.weight);
+    return p;
+  }
+
+  mujoco_slot_state slot_state(int k) override {
+    const slot_info &si = _slots.at(static_cast<std::size_t>(k));
+    refresh();
+    mujoco_slot_state st;
+    const mjtNum *p = _d->xpos + 3 * si.body, *q = _d->xquat + 4 * si.body;
+    st.position = {p[0], p[1], p[2]};
+    st.rotation = {q[0], q[1], q[2], q[3]};
+    mjtNum v[6];
+    mj_objectVelocity(_m.get(), _d.get(), mjOBJ_BODY, si.body, v, 0);
+    st.spin = {v[0], v[1], v[2]};
+    st.velocity = {v[3], v[4], v[5]};
+    return st;
+  }
+
+  mujoco_link link(int b) override {
+    if (b < 1 || b >= _slot_body0)
+      throw std::out_of_range("no robot body " + std::to_string(b));
+    const mjModel *m = _m.get();
+    refresh();
+    mjData *d = _d.get();
+    mujoco_link l;
+    l.body = b;
+    const mjtNum *p = d->xpos + 3 * b, *q = d->xquat + 4 * b, *c = d->xipos + 3 * b;
+    l.position = {p[0], p[1], p[2]};
+    l.rotation = {q[0], q[1], q[2], q[3]};
+    l.com = {c[0], c[1], c[2]};
+    mjtNum v[6];
+    mj_objectVelocity(m, d, mjOBJ_BODY, b, v, 0);
+    l.spin = {v[0], v[1], v[2]};
+    l.velocity = {v[3], v[4], v[5]};
+    // 3 / trace(J M^-1 J^T) for the centre of mass's Jacobian and the body's rotation's.
+    const std::size_t nv = static_cast<std::size_t>(m->nv);
+    _jacp.assign(3 * nv, 0.0);
+    _jacr.assign(3 * nv, 0.0);
+    mj_jacBodyCom(m, d, _jacp.data(), _jacr.data(), b);
+    _x.resize(nv);
+    const auto trace = [&](const std::vector<mjtNum> &J) {
+      double t = 0.0;
+      for (int r = 0; r < 3; ++r) {
+        const mjtNum *row = J.data() + static_cast<std::size_t>(r) * nv;
+        mj_solveM(m, d, _x.data(), row, 1);
+        for (std::size_t i = 0; i < nv; ++i)
+          t += row[i] * _x[i];
+      }
+      return t;
+    };
+    const double tp = trace(_jacp), tr = trace(_jacr);
+    l.mass = tp > 0.0 ? 3.0 / tp : 0.0;
+    l.inertia = tr > 0.0 ? 3.0 / tr : 0.0;
+    for (int g = m->body_geomadr[b]; g < m->body_geomadr[b] + m->body_geomnum[b]; ++g) {
+      if (m->geom_contype[g] == 0 && m->geom_conaffinity[g] == 0)
+        continue;
+      mujoco_slot_geom sg;
+      sg.shape = mujoco_slot_shape::model;
+      sg.geom = g;
+      const mjtNum *gp = m->geom_pos + 3 * g, *gq = m->geom_quat + 4 * g;
+      sg.position = {gp[0], gp[1], gp[2]};
+      sg.rotation = {gq[0], gq[1], gq[2], gq[3]};
+      sg.friction = _friction0[static_cast<std::size_t>(g)];
+      l.geoms.push_back(sg);
+      l.reach = std::max(l.reach, std::sqrt(gp[0] * gp[0] + gp[1] * gp[1] + gp[2] * gp[2]) +
+                                      m->geom_rbound[g]);
+    }
+    return l;
+  }
+
+  void bounds(vec3 &lo, vec3 &hi) override {
+    refresh();
+    const mjModel *m = _m.get();
+    const mjData *d = _d.get();
+    lo = vec3{kInf, kInf, kInf};
+    hi = vec3{-kInf, -kInf, -kInf};
+    for (const int g : _robot_geoms) {
+      const mjtNum *p = d->geom_xpos + 3 * g;
+      const double r = m->geom_rbound[g];
+      lo = {std::min(lo.x, p[0] - r), std::min(lo.y, p[1] - r), std::min(lo.z, p[2] - r)};
+      hi = {std::max(hi.x, p[0] + r), std::max(hi.y, p[1] + r), std::max(hi.z, p[2] + r)};
+    }
+  }
+
+  // --- the ground's friction ---------------------------------------------------------------------
+
+  void set_ground_friction(const std::vector<double> &mu) override {
+    _mu = mu;
+    if (_mu.empty()) { // the model's again, as built
+      mjModel *m = _m.get();
+      for (const int g : _robot_geoms) {
+        m->geom_friction[3 * g] = _friction0[static_cast<std::size_t>(g)];
+        m->geom_priority[g] = _priority0[static_cast<std::size_t>(g)];
+        m->geom_condim[g] = _condim0[static_cast<std::size_t>(g)];
+      }
+    }
+  }
+
+  double ground_friction_at(double x, double y) const override {
+    const int s = surface_at(x, y);
+    return static_cast<std::size_t>(s) < _mu.size() ? _mu[static_cast<std::size_t>(s)]
+                                                    : std::numeric_limits<double>::quiet_NaN();
   }
 
 private:
@@ -625,6 +983,281 @@ private:
       m->actuator_ctrllimited[i] = limited;
       m->actuator_ctrlrange[2 * i] = m->actuator_forcerange[2 * i];
       m->actuator_ctrlrange[2 * i + 1] = m->actuator_forcerange[2 * i + 1];
+    }
+  }
+
+  // --- contact slots ---------------------------------------------------------------------------
+
+  struct slot_info {
+    int body = -1, qpos = -1, dof = -1;
+    bool active = false, weightless = false;
+    mujoco_slot_push push;
+    double weight = 0.0; // the push's point's weights (N s)
+  };
+
+  // Where the slots are in the model, and the contact bits and priorities they and the ground's
+  // friction use; the model's own friction and priority per geom, to go back to.
+  void lay_out_slots(const mujoco_robot_options &o) {
+    const mjModel *m = _m.get();
+    _slot_body0 = m->nbody;
+    _nq_robot = m->nq;
+    _nv_robot = m->nv;
+    if (o.contact_slots > 0) {
+      _slot_body0 = mj_name2id(m, mjOBJ_BODY, (std::string(kSlot) + "0").c_str());
+      if (_slot_body0 < 0 || _slot_body0 + o.contact_slots != m->nbody)
+        throw std::runtime_error("the contact slots are not the model's last bodies");
+      const int j0 = m->body_jntadr[_slot_body0];
+      _nq_robot = m->jnt_qposadr[j0];
+      _nv_robot = m->jnt_dofadr[j0];
+    }
+    int contype = 0, conaffinity = 0, priority = 0;
+    for (int g = 0; g < m->ngeom; ++g) {
+      if (m->geom_bodyid[g] >= _slot_body0)
+        continue;
+      contype |= m->geom_contype[g];
+      conaffinity |= m->geom_conaffinity[g];
+      priority = std::max(priority, m->geom_priority[g]);
+      if (m->geom_bodyid[g] > 0 && (m->geom_contype[g] != 0 || m->geom_conaffinity[g] != 0))
+        _robot_geoms.push_back(g);
+    }
+    _p_robot = priority + 1;
+    _p_slot = priority + 2;
+    _friction0.assign(m->geom_friction, m->geom_friction + 3 * m->ngeom);
+    for (std::size_t g = 0; g < static_cast<std::size_t>(m->ngeom); ++g)
+      _friction0[g] = m->geom_friction[3 * g];
+    _friction0.resize(static_cast<std::size_t>(m->ngeom));
+    _priority0.assign(m->geom_priority, m->geom_priority + m->ngeom);
+    _condim0.assign(m->geom_condim, m->geom_condim + m->ngeom);
+    // A slot's own bit, one no geom of the model has, which the robot's collision geoms take into
+    // their affinity: every slot meets the robot, and no slot meets another. A slot that meets
+    // the ground too takes the model's contype bits as its affinity (the ground's among them).
+    _slot_contype = 0;
+    for (int bit = 0; bit < 31; ++bit)
+      if (!((contype | conaffinity) & (1 << bit))) {
+        _slot_contype = 1 << bit;
+        break;
+      }
+    _slot_conaffinity = contype;
+    if (o.contact_slots > 0 && (_slot_contype == 0 || _slot_conaffinity == 0))
+      throw std::runtime_error("no contact bit is free for the contact slots");
+    if (o.contact_slots > 0) {
+      for (const int g : _robot_geoms) {
+        m->geom_conaffinity[g] |= _slot_contype;
+        m->body_conaffinity[m->geom_bodyid[g]] |= _slot_contype;
+      }
+    }
+    for (int k = 0; k < o.contact_slots; ++k) {
+      slot_info si;
+      si.body = _slot_body0 + k;
+      const int j = m->body_jntadr[si.body];
+      si.qpos = m->jnt_qposadr[j];
+      si.dof = m->jnt_dofadr[j];
+      _slots.push_back(si);
+    }
+    for (const slot_info &si : _slots) { // the general paths for the slots' bodies and dofs
+      _m->body_simple[si.body] = 0;
+      for (int i = 0; i < 6; ++i)
+        _m->dof_simplenum[si.dof + i] = 0;
+    }
+  }
+
+  // Geom g meets nothing, at its body's origin.
+  void idle_geom(int g) {
+    mjModel *m = _m.get();
+    m->geom_type[g] = mjGEOM_BOX;
+    m->geom_dataid[g] = -1;
+    mjtNum *size = m->geom_size + 3 * g, *aabb = m->geom_aabb + 6 * g;
+    size[0] = size[1] = size[2] = 0.01;
+    std::fill(aabb, aabb + 3, 0.0);
+    aabb[3] = aabb[4] = aabb[5] = 0.01;
+    m->geom_rbound[g] = 0.02;
+    std::fill(m->geom_pos + 3 * g, m->geom_pos + 3 * g + 3, 0.0);
+    mjtNum *q = m->geom_quat + 4 * g;
+    q[0] = 1.0, q[1] = q[2] = q[3] = 0.0;
+    m->geom_contype[g] = 0;
+    m->geom_conaffinity[g] = 0;
+  }
+
+  // Slot si without a body: meets nothing, 1 kg at the origin, at rest.
+  void park(slot_info &si) {
+    mjModel *m = _m.get();
+    const int b = si.body;
+    for (int i = 0; i < kSeats; ++i)
+      idle_geom(m->body_geomadr[b] + i);
+    m->body_contype[b] = 0;
+    m->body_conaffinity[b] = 0;
+    m->body_subtreemass[0] += 1.0 - m->body_subtreemass[b];
+    m->body_subtreemass[b] = m->body_mass[b] = 1.0;
+    std::fill(m->body_inertia + 3 * b, m->body_inertia + 3 * b + 3, 0.01);
+    std::fill(m->body_ipos + 3 * b, m->body_ipos + 3 * b + 3, 0.0);
+    mjtNum *iq = m->body_iquat + 4 * b;
+    iq[0] = 1.0, iq[1] = iq[2] = iq[3] = 0.0;
+    m->body_invweight0[2 * b] = 1.0;
+    m->body_invweight0[2 * b + 1] = 100.0;
+    for (int i = 0; i < 6; ++i) {
+      m->dof_invweight0[si.dof + i] = i < 3 ? 1.0 : 100.0;
+      m->dof_M0[si.dof + i] = i < 3 ? 1.0 : 0.01;
+    }
+    si.active = false;
+    si.weightless = false;
+    rest(si);
+  }
+
+  // Slot si at the origin, at rest, its warm start gone.
+  void rest(const slot_info &si) {
+    mjData *d = _d.get();
+    mjtNum *qp = d->qpos + si.qpos;
+    std::fill(qp, qp + 7, 0.0);
+    qp[3] = 1.0;
+    std::fill(d->qvel + si.dof, d->qvel + si.dof + 6, 0.0);
+    std::fill(d->qacc_warmstart + si.dof, d->qacc_warmstart + si.dof + 6, 0.0);
+  }
+
+  void park_slots() {
+    for (slot_info &si : _slots)
+      park(si);
+  }
+  void clear_all_slots() {
+    for (slot_info &si : _slots)
+      park(si);
+  }
+  // After a step: the cleared slots back at rest (gravity moved them).
+  void park_idle_slots() {
+    for (const slot_info &si : _slots)
+      if (!si.active)
+        rest(si);
+  }
+
+  bool holds_slots() const {
+    for (const slot_info &si : _slots)
+      if (si.active && si.weightless)
+        return true;
+    return false;
+  }
+  // Each weightless slot's lift against gravity for the step about to be taken (put back after).
+  void hold_slots() {
+    const mjModel *m = _m.get();
+    mjData *d = _d.get();
+    if (m->opt.disableflags & mjDSBL_GRAVITY)
+      return;
+    for (const slot_info &si : _slots)
+      if (si.active && si.weightless)
+        for (int k = 0; k < 3; ++k)
+          d->xfrc_applied[6 * si.body + k] -= m->body_mass[si.body] * m->opt.gravity[k];
+  }
+
+  // The step just taken's contacts between the robot and each slot, into the slot's push.
+  void collect_slots() {
+    if (_slots.empty())
+      return;
+    const mjModel *m = _m.get();
+    mjData *d = _d.get();
+    const double h = m->opt.timestep;
+    _step_force.assign(_slots.size(), vec3{});
+    for (slot_info &si : _slots)
+      if (si.active)
+        si.push.time += h;
+    for (int c = 0; c < d->ncon; ++c) {
+      const mjContact &k = d->contact[c];
+      if (k.efc_address < 0 || k.geom[0] < 0 || k.geom[1] < 0)
+        continue;
+      const int b0 = m->geom_bodyid[k.geom[0]], b1 = m->geom_bodyid[k.geom[1]];
+      const bool s0 = b0 >= _slot_body0, s1 = b1 >= _slot_body0;
+      if (s0 == s1)
+        continue;
+      const int other = s0 ? b1 : b0;
+      if (m->body_weldid[other] == 0)
+        continue; // the ground's push on the slot is its host's to work out
+      const std::size_t slot = static_cast<std::size_t>((s0 ? b0 : b1) - _slot_body0);
+      slot_info &si = _slots[slot];
+      mjtNum f[6];
+      mj_contactForce(m, d, c, f);
+      const vec3 n{k.frame[0], k.frame[1], k.frame[2]};
+      const vec3 t1{k.frame[3], k.frame[4], k.frame[5]};
+      const vec3 t2{k.frame[6], k.frame[7], k.frame[8]};
+      vec3 F = n * f[0] + t1 * f[1] + t2 * f[2]; // on geom[1]'s body, from geom[0]'s
+      if (s0)
+        F = F * -1.0;
+      const vec3 p{k.pos[0], k.pos[1], k.pos[2]};
+      si.push.impulse = si.push.impulse + F * h;
+      si.push.moment =
+          si.push.moment +
+          vec3{p.y * F.z - p.z * F.y, p.z * F.x - p.x * F.z, p.x * F.y - p.y * F.x} * h;
+      const double w = std::sqrt(F.x * F.x + F.y * F.y + F.z * F.z) * h;
+      si.push.point = si.push.point + p * w;
+      si.weight += w;
+      ++si.push.contacts;
+      _step_force[slot] = _step_force[slot] + F;
+    }
+    for (std::size_t i = 0; i < _slots.size(); ++i) {
+      const vec3 &F = _step_force[i];
+      _slots[i].push.peak_force =
+          std::max(_slots[i].push.peak_force, std::sqrt(F.x * F.x + F.y * F.y + F.z * F.z));
+    }
+  }
+
+  // The robot's own energies: MuJoCo's, less the slots' (their weight's potential and their
+  // motion's kinetic energy; a slot's degrees of freedom are its own, so its kinetic energy is
+  // v^T M v / 2 over them alone). Needs the current state's derived quantities.
+  mujoco_energy robot_energy() {
+    const mjModel *m = _m.get();
+    mjData *d = _d.get();
+    mujoco_energy e{d->energy[0], d->energy[1]};
+    if (_slots.empty())
+      return e;
+    if (!(m->opt.disableflags & mjDSBL_GRAVITY))
+      for (const slot_info &si : _slots)
+        e.potential += m->body_mass[si.body] * (m->opt.gravity[0] * d->xipos[3 * si.body] +
+                                                m->opt.gravity[1] * d->xipos[3 * si.body + 1] +
+                                                m->opt.gravity[2] * d->xipos[3 * si.body + 2]);
+    const std::size_t nv = static_cast<std::size_t>(m->nv);
+    _tmp.assign(nv, 0.0);
+    for (std::size_t i = static_cast<std::size_t>(_nv_robot); i < nv; ++i)
+      _tmp[i] = d->qvel[i];
+    _x.resize(nv);
+    mj_mulM(m, d, _x.data(), _tmp.data());
+    double ke = 0.0;
+    for (std::size_t i = static_cast<std::size_t>(_nv_robot); i < nv; ++i)
+      ke += _tmp[i] * _x[i];
+    e.kinetic -= 0.5 * ke;
+    return e;
+  }
+
+  // The surface id under (x, y): cvc::height_field::cell_of's cell, 0 off the grid or without
+  // cells.
+  int surface_at(double x, double y) const {
+    if (_cells.empty() || _grid_rows < 2 || _grid_cols < 2)
+      return 0;
+    const int crows = _grid_rows - 1, ccols = _grid_cols - 1;
+    const double u = (x - _grid_x0) / _grid_dx, v = (y - _grid_y0) / _grid_dy;
+    if (!(u >= 0.0) || !(v >= 0.0) || u > ccols || v > crows)
+      return 0;
+    const int c = std::min(static_cast<int>(u), ccols - 1);
+    const int r = std::min(static_cast<int>(v), crows - 1);
+    return _cells[static_cast<std::size_t>(r) * static_cast<std::size_t>(ccols) +
+                  static_cast<std::size_t>(c)];
+  }
+
+  // Each collision geom's friction from the ground under its centre (geom_xpos placed for the
+  // step about to be taken), or the model's own.
+  void ground_friction() {
+    mjModel *m = _m.get();
+    const mjData *d = _d.get();
+    for (const int g : _robot_geoms) {
+      const mjtNum *p = d->geom_xpos + 3 * g;
+      const int s = surface_at(p[0], p[1]);
+      const double mu = static_cast<std::size_t>(s) < _mu.size()
+                            ? _mu[static_cast<std::size_t>(s)]
+                            : std::numeric_limits<double>::quiet_NaN();
+      if (std::isfinite(mu)) {
+        m->geom_friction[3 * g] = mu;
+        m->geom_priority[g] = _p_robot;
+        m->geom_condim[g] = mu < kSlideless ? 1 : _condim0[static_cast<std::size_t>(g)];
+      } else {
+        m->geom_friction[3 * g] = _friction0[static_cast<std::size_t>(g)];
+        m->geom_priority[g] = _priority0[static_cast<std::size_t>(g)];
+        m->geom_condim[g] = _condim0[static_cast<std::size_t>(g)];
+      }
     }
   }
 
@@ -685,7 +1318,8 @@ private:
     double deepest = 0.0;
     for (int c = 0; c < d->ncon; ++c) {
       const mjContact &k = d->contact[c];
-      if (k.geom[0] < 0 || k.geom[1] < 0)
+      if (k.geom[0] < 0 || k.geom[1] < 0 || m->geom_bodyid[k.geom[0]] >= _slot_body0 ||
+          m->geom_bodyid[k.geom[1]] >= _slot_body0)
         continue;
       const bool w0 = m->geom_bodyid[k.geom[0]] == 0, w1 = m->geom_bodyid[k.geom[1]] == 0;
       if (w0 != w1)
@@ -706,17 +1340,16 @@ private:
   void push_air() {
     const mjModel *m = _m.get();
     mjData *d = _d.get();
-    // The pushes as given, first: what the step puts back, whatever happens after.
-    _user.assign(d->xfrc_applied, d->xfrc_applied + 6 * static_cast<std::size_t>(m->nbody));
     mj_kinematics(m, d);
     mj_comPos(m, d);
     mj_comVel(m, d);
     _air_geoms.clear();
     for (int g = 0; g < m->ngeom; ++g) {
       const int b = m->geom_bodyid[g];
-      if (m->body_weldid[b] == 0 || m->body_mocapid[b] >= 0 ||
+      if (m->body_weldid[b] == 0 || m->body_mocapid[b] >= 0 || b >= _slot_body0 ||
           (m->geom_contype[g] == 0 && m->geom_conaffinity[g] == 0))
-        continue; // the world's (the terrain), bodies welded to it, mocap bodies, visual geoms
+        continue; // the world's (the terrain), bodies welded to it, mocap bodies, the slots,
+                  // visual geoms
       const mjtNum *box = m->geom_aabb + 6 * g; // centre and half sizes, in the geom's frame
       const mjtNum *R = d->geom_xmat + 9 * g;   // row-major: world = R local
       const mjtNum *p = d->geom_xpos + 3 * g;
@@ -742,7 +1375,7 @@ private:
     _air_wrench.assign(6 * nb, 0.0);
     _air(d->time, _air_geoms, _air_coms, _air_wrench);
     _air_f = _air_t = vec3{};
-    for (std::size_t b = 1; b < nb; ++b) {
+    for (std::size_t b = 1; b < static_cast<std::size_t>(_slot_body0); ++b) {
       const double *w = _air_wrench.data() + 6 * b;
       for (int k = 0; k < 6; ++k)
         d->xfrc_applied[6 * b + k] += w[k];
@@ -772,8 +1405,8 @@ private:
     const std::size_t nv = static_cast<std::size_t>(m->nv);
     const double h = m->opt.timestep;
     _vbar.resize(nv);
-    for (std::size_t i = 0; i < nv; ++i)
-      _vbar[i] = 0.5 * (_v0[i] + d->qvel[i]);
+    for (std::size_t i = 0; i < nv; ++i) // the robot's: a slot's motion is not the robot's work
+      _vbar[i] = i < static_cast<std::size_t>(_nv_robot) ? 0.5 * (_v0[i] + d->qvel[i]) : 0.0;
 
     _books.actuators += h * dot(d->qfrc_actuator, _vbar);
 
@@ -878,6 +1511,21 @@ private:
   std::vector<double> _air_wrench;
   std::vector<mjtNum> _user;
   vec3 _air_f, _air_t;
+  // The contact slots: where they are, their contact bits and priority, and the robot's own size.
+  std::vector<slot_info> _slots;
+  int _slot_body0 = 0, _nq_robot = 0, _nv_robot = 0;
+  int _slot_contype = 0, _slot_conaffinity = 0, _p_robot = 1, _p_slot = 2;
+  std::vector<vec3> _step_force;
+  std::vector<mjtNum> _jacp, _jacr, _x;
+  // The ground's friction: the robot's collision geoms, the model's friction and priority per
+  // geom, the table by surface id, and the terrain's cells.
+  std::vector<int> _robot_geoms;
+  std::vector<mjtNum> _friction0;
+  std::vector<int> _priority0, _condim0;
+  std::vector<double> _mu;
+  std::vector<std::uint16_t> _cells;
+  int _grid_rows = 0, _grid_cols = 0;
+  double _grid_x0 = 0.0, _grid_y0 = 0.0, _grid_dx = 1.0, _grid_dy = 1.0;
 };
 
 } // namespace

@@ -156,6 +156,17 @@ public:
   virtual void add_force_at(body_id id, const vec3 &f, const vec3 &point) = 0;
   virtual void add_torque(body_id id, const vec3 &t) = 0;
   virtual void add_impulse(body_id id, const vec3 &j) = 0;
+  // An angular impulse (N m s, world) about the centre of mass, now (world::add_outside_contact).
+  virtual void add_angular_impulse(body_id id, const vec3 &l) { (void)id, (void)l; }
+  // A dynamic or kinematic body as world::bodies_in gives it (its shape, mass, inertia, centre of
+  // mass, state; not its material and group, which the facade adds), and its world bounding box.
+  // False for a static body, and on a backend without the query.
+  virtual bool outside_view(body_id id, outside_body &o, vec3 &lo, vec3 &hi) const {
+    (void)id, (void)o, (void)lo, (void)hi;
+    return false;
+  }
+  // world::set_meets_moving.
+  virtual void set_meets_moving(body_id id, bool on) { (void)id, (void)on; }
   virtual void move_kinematic(body_id id, const vec3 &p, const quat &q) = 0;
 
   // For the field step (world.cpp), which runs before each step. The body's shape

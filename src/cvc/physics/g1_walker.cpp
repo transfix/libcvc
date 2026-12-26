@@ -49,6 +49,7 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
   r.floor_height = o.floor_height;
   r.timestep = g1_walk_policy::physics_step;
   r.energy = o.energy;
+  r.contact_slots = o.contact_slots;
   r.keyframe = ""; // the model's qpos0, with every joint at the stand pose below
   r.x = o.x;
   r.y = o.y;

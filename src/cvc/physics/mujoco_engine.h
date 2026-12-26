@@ -18,6 +18,7 @@
 #ifndef __CVC_PHYSICS_MUJOCO_ENGINE_H__
 #define __CVC_PHYSICS_MUJOCO_ENGINE_H__
 
+#include <cstdint>
 #include <cvc/physics/mujoco_robot.h>
 #include <functional>
 #include <memory>
@@ -44,11 +45,14 @@ using mujoco_air = std::function<void(double t, const std::vector<mujoco_air_geo
                                       const std::vector<vec3> &coms, std::vector<double> &wrench)>;
 
 // A height field as the engine takes it: sample (r, c) at (x0 + c dx, y0 + r dy), heights
-// row-major, row 0 first, no holes.
+// row-major, row 0 first, no holes; and its cells' surface ids ((rows - 1) x (cols - 1), row-major,
+// as cvc::height_field::cell_materials; empty: none), which only the ground's friction reads (not
+// part of the compiled model).
 struct mujoco_grid {
   int rows = 0, cols = 0;
   double x0 = 0.0, y0 = 0.0, dx = 1.0, dy = 1.0;
   std::vector<float> heights;
+  std::vector<std::uint16_t> cells;
 };
 
 // Where the robot starts: the ground's point under (x, y) and its upward unit normal there.
@@ -130,6 +134,19 @@ public:
   virtual void reset_at(const mujoco_ground &ground, double yaw) = 0;
   // mujoco_robot::move_base.
   virtual void move_base(const vec3 &by, double turn) = 0;
+
+  // Contact slots (mujoco_robot's): k checked by the facade.
+  virtual int slots() const = 0;
+  virtual void set_slot(int k, const mujoco_slot &s) = 0;
+  virtual void clear_slot(int k) = 0;
+  virtual bool slot_active(int k) const = 0;
+  virtual mujoco_slot_push slot_push(int k) const = 0;
+  virtual mujoco_slot_state slot_state(int k) = 0;
+  virtual mujoco_link link(int b) = 0;
+  virtual void bounds(vec3 &lo, vec3 &hi) = 0;
+  // The ground's friction by surface id (mujoco_robot::set_ground_friction), checked by the facade.
+  virtual void set_ground_friction(const std::vector<double> &mu) = 0;
+  virtual double ground_friction_at(double x, double y) const = 0;
 };
 
 // Builds the robot: options' model, with `grid` (null: keep the model's floor) in place of

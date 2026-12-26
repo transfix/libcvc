@@ -122,6 +122,113 @@ struct mujoco_robot_options {
   // Per-joint settings (start angles, joint parameters, servo gains), by name. An unknown joint, or
   // gains for a joint no actuator drives, is refused.
   std::vector<mujoco_joint_setting> joints;
+  // CONTACT SLOTS (docs/MUJOCO.md, "Contact with the world"): this many free bodies of
+  // mujoco_slot_geoms seats each, added to the model after the robot's own, that set_slot shapes
+  // as bodies from outside MuJoCo for the robot to meet (a box or a car of a Jolt world, a link of
+  // another robot). 0 (the default) adds none: the model is the MJCF's. Up to 64.
+  int contact_slots = 0;
+};
+
+// Contact slots: what set_slot gives a slot, and what the robot did to it (slot_push).
+//
+// A slot is a rigid body MuJoCo steps with the robot: a free body of the slot's mass and inertia,
+// shaped by up to mujoco_slot_geoms convex geoms, that meets the robot (and, unless told not to,
+// the ground) and is pushed by it as MuJoCo's solver says. The robot meets it with its true
+// inertia, so it can stop the robot, be pushed aside or be stood on. Its host puts it where its
+// own simulation has the body at the start of the steps it covers, and takes back what the robot
+// did to it (slot_push) as an impulse to apply there. A slot without a body (clear_slot) is parked
+// far away, meets nothing and costs only its six idle degrees of freedom.
+//
+// Everything about slots is outside the robot: mass(), nq() and nv() count the robot alone (qpos()
+// and qvel() hold the slots' coordinates after the robot's), energy() and books() leave the slots
+// out (the contacts book is the contact forces' work on the robot), the wind does not push them,
+// and reset() and restore() clear them.
+constexpr int mujoco_slot_geoms = 4;
+
+enum class mujoco_slot_shape : std::uint8_t {
+  none,     // an unused seat
+  box,      // size: half extents
+  sphere,   // size.x: the radius
+  capsule,  // size.x: the radius, size.y: the half length of its axis (local z)
+  cylinder, // the same as a capsule
+  model,    // this robot's model's geom `geom` (its type, size and mesh): a link of another robot
+            // of the same model
+};
+
+struct mujoco_slot_geom {
+  mujoco_slot_shape shape = mujoco_slot_shape::none;
+  vec3 size;
+  int geom = -1; // shape model: the geom
+  vec3 position; // in the slot's frame
+  quat rotation; // in the slot's frame
+  // Sliding, against what it meets (it decides: its priority is the highest). Below 0.02 it
+  // slides without friction (MuJoCo's condim 1: a cone that narrow is not one MuJoCo can solve).
+  double friction = 1.0;
+};
+
+struct mujoco_slot {
+  // The slot's frame, world.
+  vec3 position;
+  quat rotation;
+  mujoco_slot_geom geoms[mujoco_slot_geoms];
+  // kg; 0 or not finite: it does not give (a kinematic body), its mass taken as 1e7 kg and its
+  // inertia to match, and it is weightless.
+  double mass = 0.0;
+  vec3 com;              // its centre of mass, in the slot's frame
+  vec3 inertia;          // principal moments about it, kg m^2 (0: a solid sphere's of its bound)
+  quat inertia_rotation; // their axes, in the slot's frame
+  vec3 velocity;         // of its centre of mass, world
+  vec3 spin;             // world
+  // Whether gravity pulls it in MuJoCo (a body held up by what MuJoCo does not have, such as a
+  // link of another robot, is better weightless), and whether it meets the ground (the terrain,
+  // or the model's floor) as well as the robot. A body that does not give, or one whose own
+  // ground is elsewhere (another robot's link), is better kept off it: a kinematic body pressed
+  // on the ground drags on its friction as a heavy body would.
+  bool weightless = false;
+  bool ground = true;
+};
+
+// What the robot did to a slot over the steps since it was set: the contact forces' impulse on it
+// (N s, world) and that impulse's moment about the world's origin (N m s), the impulse-weighted
+// point of contact, the contact steps (a contact acting over one step counts once), and the
+// largest total contact force in one step (N).
+struct mujoco_slot_push {
+  vec3 impulse;
+  vec3 moment;
+  vec3 point;
+  int contacts = 0;
+  double peak_force = 0.0;
+  double time = 0.0; // s, over which
+};
+
+// A slot's body as MuJoCo has it (mujoco_robot::slot_state): its frame, and its centre of mass's
+// velocity and its spin, world.
+struct mujoco_slot_state {
+  vec3 position;
+  quat rotation;
+  vec3 velocity;
+  vec3 spin;
+};
+
+// A body of the robot as another robot's slot takes it (mujoco_robot::link): its frame, its
+// centre of mass and that point's velocity, and its apparent mass and moment of inertia there
+// (what a push on that point meets, the robot's joints and the rest of its bodies included,
+// averaged over directions: 3 / trace(J M^-1 J^T) for the point's and the body's rotation's
+// Jacobians J).
+struct mujoco_link {
+  int body = -1;
+  vec3 position; // the body's frame, world
+  quat rotation;
+  vec3 com;             // world
+  vec3 velocity;        // of com, world
+  vec3 spin;            // world
+  double mass = 0.0;    // kg, apparent
+  double inertia = 0.0; // kg m^2, apparent
+  // Its collision geoms (contype or conaffinity not 0) as a slot of a robot of the same model
+  // takes them: shape model, the geom, its pose in the body's frame and its sliding friction; and
+  // how far they reach from the body's frame's origin (m).
+  std::vector<mujoco_slot_geom> geoms;
+  double reach = 0.0;
 };
 
 // One contact over the last step.
@@ -289,9 +396,10 @@ public:
   vec3 base_spin() const;
   // The base's up axis's world z: 1 upright, 0 on its side.
   double base_up_z() const;
-  // Body b's centre (its frame's origin) and rotation now.
+  // Body b's centre (its frame's origin) and rotation now, and its centre of mass.
   vec3 body_position(int b) const;
   quat body_rotation(int b) const;
+  vec3 body_com(int b) const;
 
   // --- the last step -------------------------------------------------------------------------
   // What each actuator applied (N m), and the contacts that acted: empty before the first step
@@ -320,10 +428,43 @@ public:
   // energy it starts from moves with the robot's. Without a free joint, nothing.
   void move_base(const vec3 &by, double turn);
 
+  // --- contact slots (mujoco_robot_options::contact_slots) ------------------------------------
+  int contact_slots() const;
+  // Slot k becomes S from the next step on, its push begun again. Throws std::out_of_range for a
+  // slot that is not there, and cvc::physics_error for a slot without a geom, a model geom that
+  // is not the model's, or values that are not finite.
+  void set_slot(int k, const mujoco_slot &s);
+  void clear_slot(int k);
+  void clear_slots();
+  bool slot_active(int k) const;
+  mujoco_slot_push slot_push(int k) const;
+  // Slot k's body now (MuJoCo's: where the steps since set_slot took it): its frame, and its
+  // centre of mass's velocity and its spin, world.
+  mujoco_slot_state slot_state(int k) const;
+  // Robot body b as a slot of another robot takes it.
+  mujoco_link link(int b) const;
+  // The world bounding box of the robot's collision geoms now.
+  void bounds(vec3 &lo, vec3 &hi) const;
+
+  // --- the ground's friction (docs/MUJOCO.md, "Ground friction") --------------------------------
+  // The sliding friction of the ground by surface id: each step, each collision geom of the robot
+  // takes MU[s] for the surface s of the terrain's cell under its centre (cvc::height_field's
+  // cell_materials; a point off the grid, or a terrain without them, reads surface 0), and keeps
+  // the model's own friction where MU has no finite value for s. A geom given a friction this way
+  // decides its contacts with the ground (MuJoCo's priority), as a slot's geoms decide theirs;
+  // below 0.02 it slides without friction (condim 1), as a slot's geom does.
+  // Empty (the default): the model's frictions everywhere, the robot steps as without this.
+  // Throws cvc::physics_error for a negative value.
+  void set_ground_friction(const std::vector<double> &mu_by_surface);
+  const std::vector<double> &ground_friction() const;
+  // The friction a geom centred at (x, y) takes; NaN where the model's own holds.
+  double ground_friction_at(double x, double y) const;
+
 private:
   std::unique_ptr<detail::mujoco_engine> _e;
   std::shared_ptr<const cvc::height_field> _terrain; // for reset(x, y, yaw)
   double _floor_height = 0.0;                        // ... without one
+  std::vector<double> _ground_mu;                    // set_ground_friction's
 };
 
 // A standing trial, as the tests and `cvc mujoco stand` run it: a robot on a plane that rises

@@ -1131,3 +1131,329 @@ TEST(G1Walker, ItsBodiesStandWhereTheKinematicTreeSays) {
   EXPECT_STREQ(g1_body_name(15), "torso_link");
   EXPECT_EQ(g1_body_name(g1_body_count), nullptr);
 }
+
+// --- contact with the world (docs/MUJOCO.md, "Contact with the world", "Ground friction") ------
+
+namespace {
+
+double norm(const vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
+vec3 cross3(const vec3 &a, const vec3 &b) {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+// Flat ground of two surfaces: 1 west of x = edge, 2 from it on (each cell by its west side).
+std::shared_ptr<cvc::height_field> two_surfaces(double edge, double half = 20.0,
+                                                double cell = 0.5) {
+  const int n = static_cast<int>(std::lround(2.0 * half / cell)) + 1;
+  std::vector<float> h(static_cast<std::size_t>(n) * n, 0.0f);
+  std::vector<cvc::face_material_t> cells(static_cast<std::size_t>(n - 1) * (n - 1));
+  for (int r = 0; r < n - 1; ++r)
+    for (int c = 0; c < n - 1; ++c)
+      cells[static_cast<std::size_t>(r) * (n - 1) + c] = -half + cell * c >= edge - 1e-9 ? 2 : 1;
+  return std::make_shared<cvc::height_field>(n, n, -half, -half, cell, cell, std::move(h),
+                                             std::move(cells));
+}
+
+// A walker standing still for a second (the stand mode).
+void settle(g1_walker &g1) {
+  g1.set_command(0.0, 0.0, 0.0);
+  g1.step(50);
+}
+
+// A box of SIZE half extents, weightless (nothing holds it up but its own flight), at P moving
+// at V.
+mujoco_slot flying_box(const vec3 &p, const vec3 &half, double mass, const vec3 &v) {
+  mujoco_slot s;
+  s.position = p;
+  s.geoms[0].shape = mujoco_slot_shape::box;
+  s.geoms[0].size = half;
+  s.geoms[0].friction = 0.5;
+  s.mass = mass;
+  s.inertia = {mass * (half.y * half.y + half.z * half.z) / 3.0,
+               mass * (half.x * half.x + half.z * half.z) / 3.0,
+               mass * (half.x * half.x + half.y * half.y) / 3.0};
+  s.velocity = v;
+  s.weightless = true;
+  return s;
+}
+
+} // namespace
+
+// Slots left empty: the robot is the same robot (its nq, nv, mass and books are its own), and it
+// walks as without them. Not to the bit: MuJoCo's solver scales its tolerance by the model's
+// dofs and mean inertia, which the slots' parked bodies change, so the two runs part by
+// rounding, and the policy keeps them together.
+TEST(G1Contact, EmptySlotsLeaveTheWalkAsItWas) {
+  NEED_WALKER();
+  std::vector<vec3> path[2];
+  double ms[2] = {0.0, 0.0};
+  int nq[2], nv[2];
+  double mass[2];
+  for (int k = 0; k < 2; ++k) {
+    g1_walker_options o = g1_on(nullptr);
+    o.contact_slots = k ? 16 : 0;
+    g1_walker g1(o);
+    EXPECT_EQ(g1.robot().contact_slots(), o.contact_slots);
+    nq[k] = g1.robot().nq();
+    nv[k] = g1.robot().nv();
+    mass[k] = g1.robot().mass();
+    g1.set_command(0.5, 0.0, 0.2);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 300; ++i) { // 6 s
+      g1.step();
+      path[k].push_back(g1.pelvis_position());
+    }
+    ms[k] =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+        3000.0;
+    EXPECT_FALSE(g1.fallen());
+  }
+  double apart = 0.0;
+  for (std::size_t i = 0; i < path[0].size(); ++i)
+    apart = std::max(apart, norm(path[0][i] - path[1][i]));
+  std::printf("g1 contact: 16 empty slots, 6 s walking: the pelvis %.2e m from the run without; "
+              "%.4f ms a MuJoCo step without, %.4f with\n",
+              apart, ms[0], ms[1]);
+  EXPECT_EQ(nq[0], nq[1]);
+  EXPECT_EQ(nv[0], nv[1]);
+  EXPECT_DOUBLE_EQ(mass[0], mass[1]);
+  EXPECT_LT(apart, 1e-3);
+}
+
+// A 5 kg box thrown at a standing G1's chest at 3 m/s: what the robot's contacts gave the box
+// (slot_push) is the box's change of momentum (it is weightless and meets nothing else). MuJoCo's
+// contacts are critically damped (no restitution), so it does not bounce: it is stopped against
+// the robot and goes on at the robot's speed, and the robot is pushed back.
+TEST(G1Contact, ABoxThrownAtAG1IsStopped) {
+  NEED_WALKER();
+  g1_walker_options o = g1_on(nullptr);
+  o.contact_slots = 4;
+  g1_walker g1(o);
+  settle(g1);
+  mujoco_robot &r = g1.robot();
+  const vec3 p0 = g1.pelvis_position();
+  const double m = 5.0;
+  const vec3 v0{-3.0, 0.0, 0.0};
+  r.set_slot(2, flying_box({p0.x + 0.6, p0.y, p0.z + 0.35}, {0.1, 0.1, 0.1}, m, v0));
+  EXPECT_TRUE(r.slot_active(2));
+  EXPECT_FALSE(r.slot_active(0));
+  g1.step(25); // 0.5 s
+  const mujoco_slot_push push = r.slot_push(2);
+  const mujoco_slot_state s = r.slot_state(2);
+  const vec3 dp = (s.velocity - v0) * m;
+  std::printf(
+      "g1 contact: a 5 kg box at 3 m/s off the chest: %d contact steps, impulse (%.3f, %.3f, "
+      "%.3f) N s, the box's momentum change (%.3f, %.3f, %.3f), peak %.0f N; the pelvis "
+      "%.3f m back\n",
+      push.contacts, push.impulse.x, push.impulse.y, push.impulse.z, dp.x, dp.y, dp.z,
+      push.peak_force, p0.x - g1.pelvis_position().x);
+  ASSERT_GT(push.contacts, 0);
+  EXPECT_GT(push.impulse.x, 10.0) << "at least stopped: 15 N s";
+  EXPECT_LT(norm(push.impulse - dp), 1e-6 * norm(dp) + 1e-9) << "its momentum is what it was given";
+  EXPECT_LT(std::fabs(s.velocity.x), 0.5) << "stopped against the robot";
+  EXPECT_GT(push.peak_force, 100.0);
+  EXPECT_LT(g1.pelvis_position().x, p0.x - 0.01) << "and pushed the robot back";
+  r.clear_slots();
+  EXPECT_FALSE(r.slot_active(2));
+}
+
+// A frictionless car (1200 kg sliding at 6 m/s, its surface ice) into a standing G1: a slot geom
+// under 0.02 friction slides without any (condim 1), as MuJoCo's pyramidal cone cannot be solved
+// that narrow; the steps run, and the car gives the robot its momentum along its line only.
+TEST(G1Contact, AFrictionlessCarHitsAG1) {
+  NEED_WALKER();
+  g1_walker_options o = g1_on(nullptr);
+  o.contact_slots = 1;
+  g1_walker g1(o);
+  settle(g1);
+  mujoco_robot &r = g1.robot();
+  const vec3 p0 = g1.pelvis_position();
+  mujoco_slot car = flying_box({p0.x - 1.4, p0.y, 0.6}, {1.0, 0.9, 0.6}, 1200.0, {6.0, 0.0, 0.0});
+  car.geoms[0].friction = 0.0;
+  car.ground = false; // sliding on ice: held up (weightless) rather than on MuJoCo's floor
+  r.set_slot(0, car);
+  ASSERT_NO_THROW(g1.step(15)); // 0.3 s
+  const mujoco_slot_push push = r.slot_push(0);
+  const mujoco_slot_state s = r.slot_state(0);
+  std::printf("g1 contact: a frictionless 1200 kg car at 6 m/s: %.1f N s on it (%.1f across), peak "
+              "%.0f N, now %.4f m/s; the pelvis thrown %.2f m\n",
+              push.impulse.x, push.impulse.y, push.peak_force, s.velocity.x,
+              g1.pelvis_position().x - p0.x);
+  EXPECT_GT(push.contacts, 0);
+  EXPECT_LT(push.impulse.x, -50.0) << "the robot's mass slowed it";
+  EXPECT_GT(push.impulse.x, -2.0 * 35.0 * 6.0) << "no more than 35 kg bounced at 6 m/s";
+  EXPECT_NEAR(s.velocity.x, 6.0 + push.impulse.x / 1200.0, 1e-6);
+  EXPECT_GT(g1.pelvis_position().x - p0.x, 0.5) << "thrown ahead of it";
+}
+
+// A slot without mass is a kinematic body: it goes on at its velocity whatever it meets, and
+// pushes the robot out of its way.
+TEST(G1Contact, AKinematicSlotDoesNotGive) {
+  NEED_WALKER();
+  g1_walker_options o = g1_on(nullptr);
+  o.contact_slots = 1;
+  g1_walker g1(o);
+  settle(g1);
+  mujoco_robot &r = g1.robot();
+  const vec3 p0 = g1.pelvis_position();
+  mujoco_slot wall = flying_box({p0.x + 0.5, p0.y, 0.6}, {0.05, 1.0, 0.6}, 0.0, {-0.5, 0.0, 0.0});
+  wall.ground = false; // its foot on the floor: through it, as a kinematic body goes
+  r.set_slot(0, wall);
+  g1.step(50); // 1 s
+  const mujoco_slot_state s = r.slot_state(0);
+  std::printf("g1 contact: a kinematic wall at 0.5 m/s: it went %.4f m at %.5f m/s; the pelvis "
+              "%.3f m back, impulse %.1f N s\n",
+              p0.x + 0.5 - s.position.x, -s.velocity.x, p0.x - g1.pelvis_position().x,
+              r.slot_push(0).impulse.x);
+  EXPECT_NEAR(s.position.x, p0.x + 0.5 - 0.5, 1e-3);
+  EXPECT_NEAR(s.velocity.x, -0.5, 1e-4);
+  EXPECT_GT(r.slot_push(0).contacts, 0);
+  EXPECT_LT(g1.pelvis_position().x, p0.x - 0.1) << "the robot moved out of its way";
+}
+
+// The ground's friction is the cell's under each geom: a table by surface id, read where each
+// collision geom's centre is; NaN (or a surface past the table) keeps the model's own.
+TEST(G1Contact, TheGroundFrictionIsTheCellsUnderEachGeom) {
+  NEED_WALKER();
+  g1_walker g1(g1_on(two_surfaces(1.0)));
+  mujoco_robot &r = g1.robot();
+  EXPECT_TRUE(r.ground_friction().empty());
+  EXPECT_TRUE(std::isnan(r.ground_friction_at(0.0, 0.0)));
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  r.set_ground_friction({nan, 0.9, 0.05});
+  EXPECT_DOUBLE_EQ(r.ground_friction_at(0.2, 0.0), 0.9);
+  EXPECT_DOUBLE_EQ(r.ground_friction_at(1.2, -3.0), 0.05);
+  EXPECT_TRUE(std::isnan(r.ground_friction_at(100.0, 0.0))) << "off the grid: surface 0";
+  r.set_ground_friction({nan, 0.9});
+  EXPECT_TRUE(std::isnan(r.ground_friction_at(1.2, 0.0))) << "past the table: the model's";
+  EXPECT_THROW(r.set_ground_friction({0.5, -0.1}), cvc::physics_error);
+  EXPECT_THROW(r.set_ground_friction({std::numeric_limits<double>::infinity()}),
+               cvc::physics_error);
+  r.set_ground_friction({});
+  EXPECT_TRUE(std::isnan(r.ground_friction_at(0.2, 0.0)));
+}
+
+// A G1 walks east at 0.5 m/s from a cell of friction 0.9 (asphalt) onto ones of 0.08 (ice), and
+// the feet's contacts obey Coulomb's law on each: the friction force within mu times the normal
+// force of the cell under the foot, sliding at the limit. On the ice the feet slide where on
+// asphalt they hold, and the robot slips.
+TEST(G1Contact, AG1SlipsWhereTheGroundIsIce) {
+  NEED_WALKER();
+  struct tally {
+    int contacts = 0, at_limit = 0, sliding = 0;
+    double worst = 0.0;         // the largest |F_t| / (mu F_n)
+    double slip = 0.0;          // the mean sliding speed of a loaded contact (m/s)
+    double sliding_ratio = 0.0; // the mean |F_t| / (mu F_n) of the sliding ones
+  };
+  struct outcome {
+    tally grip, ice;
+    bool fell = false;
+    double reached = 0.0;
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const auto walk = [&](double mu_east) {
+    g1_walker g1(g1_on(two_surfaces(1.0)));
+    mujoco_robot &r = g1.robot();
+    r.set_ground_friction({nan, 0.9, mu_east});
+    settle(g1);
+    g1.set_command(0.5, 0.0, 0.0);
+    const int feet[2] = {r.body("left_ankle_roll_link"), r.body("right_ankle_roll_link")};
+    outcome out;
+    for (int i = 0; i < 3500 && !out.fell; ++i) { // 7 s
+      g1.advance(1);
+      out.fell = g1.fallen();
+      out.reached = std::max(out.reached, g1.pelvis_position().x);
+      for (const mujoco_contact &c : r.contacts()) {
+        const int side = c.body[0] == 0 ? 1 : c.body[1] == 0 ? 0 : -1;
+        if (side < 0)
+          continue;
+        const int b = c.body[side];
+        if (b != feet[0] && b != feet[1])
+          continue;
+        const double fn = c.force.x * c.normal.x + c.force.y * c.normal.y + c.force.z * c.normal.z;
+        if (!(fn > 5.0) || std::fabs(c.position.x - 1.0) < 0.03)
+          continue;
+        const vec3 ft = c.force - c.normal * fn;
+        const double mu = r.ground_friction_at(c.position.x, c.position.y);
+        const double ratio = norm(ft) / (mu * std::fabs(fn));
+        const mujoco_link l = r.link(b);
+        vec3 v = l.velocity + cross3(l.spin, c.position - l.com);
+        v = v - c.normal * (v.x * c.normal.x + v.y * c.normal.y + v.z * c.normal.z);
+        tally &t = c.position.x < 1.0 ? out.grip : out.ice;
+        ++t.contacts;
+        t.worst = std::max(t.worst, ratio);
+        if (ratio > 0.98)
+          ++t.at_limit;
+        t.slip += norm(v);
+        if (norm(v) > 0.05) {
+          ++t.sliding;
+          t.sliding_ratio += ratio;
+        }
+      }
+    }
+    for (tally *t : {&out.grip, &out.ice}) {
+      if (t->contacts)
+        t->slip /= t->contacts;
+      if (t->sliding)
+        t->sliding_ratio /= t->sliding;
+    }
+    return out;
+  };
+  const outcome asphalt = walk(0.9), ice = walk(0.08);
+  const auto say = [](const char *run, const char *where, const tally &t) {
+    std::printf("g1 friction: %s, on %s: %d loaded foot contacts, %.1f%% at mu F_n, worst |F_t| = "
+                "%.4f mu F_n, mean slip %.4f m/s, %d sliding over 5 cm/s at %.3f mu F_n\n",
+                run, where, t.contacts, t.contacts ? 100.0 * t.at_limit / t.contacts : 0.0, t.worst,
+                t.slip, t.sliding, t.sliding_ratio);
+  };
+  say("asphalt all the way", "asphalt", asphalt.grip);
+  say("asphalt all the way", "asphalt east", asphalt.ice);
+  say("onto ice", "asphalt", ice.grip);
+  say("onto ice", "ice", ice.ice);
+  std::printf("g1 friction: asphalt all the way: %.2f m%s; onto ice: %.2f m%s\n", asphalt.reached,
+              asphalt.fell ? ", fell" : "", ice.reached, ice.fell ? ", fell" : "");
+  EXPECT_FALSE(asphalt.fell);
+  EXPECT_GT(asphalt.reached, 3.0);
+  ASSERT_GT(ice.ice.contacts, 20) << "it got onto the ice";
+  for (const tally *t : {&asphalt.grip, &asphalt.ice, &ice.grip, &ice.ice})
+    EXPECT_LE(t->worst, 1.0 + 1e-6) << "Coulomb: |F_t| <= mu F_n";
+  EXPECT_GT(ice.ice.sliding_ratio, 0.95) << "a sliding foot is at the limit";
+  EXPECT_GT(ice.ice.slip, 3.0 * asphalt.ice.slip) << "it slips on the ice";
+  const auto limit = [](const tally &t) {
+    return t.contacts ? static_cast<double>(t.at_limit) / t.contacts : 0.0;
+  };
+  EXPECT_GT(limit(ice.ice), 2.0 * limit(asphalt.ice) + 0.05) << "its feet at the limit far more";
+}
+
+// What the slots cost a step: standing, with none, with 16 empty, and with 8 boxes about its
+// feet in them (each resting on the ground, 4 touching a foot).
+TEST(G1Contact, WhatTheSlotsCostAStep) {
+  NEED_WALKER();
+  const auto stand = [](int slots, int boxes) {
+    g1_walker_options o = g1_on(nullptr);
+    o.contact_slots = slots;
+    g1_walker g1(o);
+    settle(g1);
+    mujoco_robot &r = g1.robot();
+    const vec3 p = g1.pelvis_position();
+    for (int k = 0; k < boxes; ++k) {
+      const double a = 2.0 * kPi * k / boxes;
+      const double d = k % 2 ? 0.6 : 0.25;
+      mujoco_slot s = flying_box({p.x + d * std::cos(a), p.y + d * std::sin(a), 0.08},
+                                 {0.08, 0.08, 0.08}, 3.0, {});
+      s.weightless = false;
+      r.set_slot(k, s);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    g1.step(100); // 2 s
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+        1000.0;
+    return std::make_pair(ms, static_cast<int>(r.contacts().size()));
+  };
+  const auto none = stand(0, 0), empty = stand(16, 0), eight = stand(16, 8);
+  std::printf("g1 contact cost, standing: %.4f ms a MuJoCo step without slots (%d contacts), "
+              "%.4f with 16 empty, %.4f with 8 boxes about its feet (%d contacts)\n",
+              none.first, none.second, empty.first, eight.first, eight.second);
+  EXPECT_GT(eight.second, none.second) << "the boxes touch the ground and the feet";
+}

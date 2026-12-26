@@ -88,6 +88,8 @@ struct g1_walker_options {
   double x = 0.0, y = 0.0, yaw = 0.0;
   // MuJoCo's energies (mujoco_robot's books), off by default: a walker rarely needs them.
   bool energy = false;
+  // mujoco_robot_options::contact_slots: bodies from outside MuJoCo it can meet (robot().set_slot).
+  int contact_slots = 0;
   walk_limits limits;
   walk_correction correction;
   // The stand mode (walk_stand): on by default, so a zero command stands still rather than

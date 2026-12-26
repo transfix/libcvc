@@ -112,20 +112,52 @@ std::shared_ptr<const cvc::height_field> robot_terrain(std::shared_ptr<const cvc
 
 // The terrain of SCENE's world on (a generated world's, else a terrain node's body), or without a
 // scene the statics' (a geometry's height field, or a terrain body's): what the robots walk on.
+// SURFACES gets the names of the world materials its cells' surface ids are, where they are known
+// (avatar_humanoid::terrain_surfaces): a geometry's surface registry (add_world_geometry names its
+// materials after it), a terrain body's materials, or a terrain body without cell surfaces' own
+// material; empty otherwise.
 std::shared_ptr<const cvc::height_field> terrain_of(SceneWorld *scene,
-                                                    const std::vector<avatar_static> &statics) {
+                                                    const std::vector<avatar_static> &statics,
+                                                    std::vector<std::string> &surfaces) {
   namespace ph = cvc::physics;
   std::shared_ptr<const cvc::height_field> f;
+  surfaces.clear();
+  const auto names = [](const cvc::world::surface_registry &r) {
+    std::vector<std::string> out;
+    for (std::size_t s = 0; s < r.size(); ++s)
+      out.push_back(r[static_cast<std::uint16_t>(s)].name);
+    return out;
+  };
   if (scene) {
     std::shared_ptr<const cvc::nav::world_grid> grid;
     scene->vehicle_ground(grid, f);
+    if (f)
+      surfaces = scene->terrain_surfaces();
     for (const SceneWorldBody &b : scene->bodies()) {
       if (f)
         break;
       if (b.ground && !b.moves && b.desc)
-        if (const auto *t = std::get_if<ph::terrain>(&b.desc->shape))
+        if (const auto *t = std::get_if<ph::terrain>(&b.desc->shape)) {
           f = t->field;
+          // Its cells' materials are the scene world's (the body's own without cell surfaces).
+          const ph::world &w = scene->world();
+          const std::size_t count = w.material_count();
+          const auto name = [&w, count](std::size_t id) {
+            return id < count ? w.get_material(static_cast<ph::material_id>(id)).name
+                              : std::string();
+          };
+          if (f && f->cell_materials().empty())
+            surfaces = {name(b.desc->material)};
+          else if (t->materials.empty())
+            for (std::size_t s = 0; s < count; ++s)
+              surfaces.push_back(name(s));
+          else
+            for (const ph::material_id id : t->materials)
+              surfaces.push_back(name(id));
+        }
     }
+    if (!robot_terrain(f))
+      surfaces.clear();
     return robot_terrain(f);
   }
   for (const avatar_static &s : statics) {
@@ -135,13 +167,22 @@ std::shared_ptr<const cvc::height_field> terrain_of(SceneWorld *scene,
       continue;
     if (s.type == avatar_static::kind::geometry && s.geometry) {
       for (const cvc::world::geometry_item &it : s.geometry->items())
-        if ((f = it.height_field()))
+        if ((f = it.height_field())) {
+          surfaces = names(s.geometry->surfaces());
           break;
+        }
     } else if (s.type == avatar_static::kind::body && s.body) {
-      if (const auto *t = std::get_if<ph::terrain>(&s.body->shape))
+      if (const auto *t = std::get_if<ph::terrain>(&s.body->shape)) {
         f = t->field;
+        // Its own material, made in the avatars' world under its name (set_statics); a field with
+        // cell surfaces names another world's materials, unknown here.
+        if (f && f->cell_materials().empty() && s.material)
+          surfaces = {s.material->name};
+      }
     }
   }
+  if (!robot_terrain(f))
+    surfaces.clear();
   return robot_terrain(f);
 }
 
@@ -149,7 +190,8 @@ std::shared_ptr<const cvc::height_field> terrain_of(SceneWorld *scene,
 // for any other controller, for a client that predicts with the walker, and where the model cannot
 // be found or run (WHY says which, for the last two).
 avatar_humanoid humanoid_of(const avatar_controller &c, const holon_config &cfg, holon_role role,
-                            std::shared_ptr<const cvc::height_field> terrain, std::string &why) {
+                            std::shared_ptr<const cvc::height_field> terrain,
+                            const std::vector<std::string> &surfaces, std::string &why) {
   if (!(c.kernel == "humanoid" && c.version == 1))
     return {};
   if (role == holon_role::client && !cfg.humanoid_prediction)
@@ -167,6 +209,8 @@ avatar_humanoid humanoid_of(const avatar_controller &c, const holon_config &cfg,
   avatar_humanoid h = avatar_humanoid_of(c.params);
   h.model = dir + "/unitree_g1/scene.xml";
   h.terrain = std::move(terrain);
+  if (h.terrain)
+    h.terrain_surfaces = surfaces;
   return h;
 }
 
@@ -174,7 +218,7 @@ avatar_humanoid humanoid_of(const avatar_controller &c, const holon_config &cfg,
 // swimming and robot (humanoid_of; WHY as there).
 avatar_kind kind_of(const avatar_archetype &a, const world_rules &r, const holon_config &cfg,
                     holon_role role, const std::shared_ptr<const cvc::height_field> &terrain,
-                    std::string &why) {
+                    const std::vector<std::string> &surfaces, std::string &why) {
   const avatar_controller &c = r.controller_of(a);
   avatar_kind k;
   k.body = a.body;
@@ -182,7 +226,7 @@ avatar_kind kind_of(const avatar_archetype &a, const world_rules &r, const holon
   k.walk_speed = controller_walk_speed(c);
   k.run_speed = controller_run_speed(c);
   k.swim = swim_of(c);
-  k.humanoid = humanoid_of(c, cfg, role, terrain, why);
+  k.humanoid = humanoid_of(c, cfg, role, terrain, surfaces, why);
   // A robot this holon does not run: its box stands in, and books none of the robot's energy.
   k.robot_stand_in = c.kernel == "humanoid" && c.version == 1 && !k.humanoid.on;
   k.energy = r.policy_of(c).energy; // its controller's budget, over the room's
@@ -208,9 +252,11 @@ std::string find_mujoco_menagerie(const std::string &given) {
 
 void holon::apply_kinds(avatar_world &w, const world_rules &r, SceneWorld *scene) {
   std::string why;
-  const std::shared_ptr<const cvc::height_field> terrain = terrain_of(scene, _statics_list);
+  std::vector<std::string> surfaces;
+  const std::shared_ptr<const cvc::height_field> terrain =
+      terrain_of(scene, _statics_list, surfaces);
   // The room's person, every avatar's kind but those whose participants picked another.
-  const avatar_kind room = kind_of(r.avatar(), r, _cfg, _role, terrain, why);
+  const avatar_kind room = kind_of(r.avatar(), r, _cfg, _role, terrain, surfaces, why);
   w.set_body(room.body);
   w.set_jump_speed(room.jump_speed);
   w.set_gait(room.walk_speed, room.run_speed);
@@ -231,7 +277,7 @@ void holon::apply_kinds(avatar_world &w, const world_rules &r, SceneWorld *scene
       w.clear_kind(pid);
       continue;
     }
-    avatar_kind k = kind_of(a, r, _cfg, _role, terrain, why);
+    avatar_kind k = kind_of(a, r, _cfg, _role, terrain, surfaces, why);
     try {
       w.set_kind(pid, k);
     } catch (const std::exception &e) { // its robot cannot be made: the box
