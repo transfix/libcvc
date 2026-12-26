@@ -17,6 +17,8 @@
 #ifndef CVC_ARIADNE_HEATMAP_EMIT_H
 #define CVC_ARIADNE_HEATMAP_EMIT_H
 
+#include "heatmap_draw.h"
+
 #include <cstdint>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/widget.h>
@@ -41,6 +43,7 @@ struct HeatmapCache {
   bool row_labels = true, col_labels = true; // the `labels:` they were read with
   std::vector<std::string> tips;             // each cell's `tip`, beside spec.cells
   HeatmapSpec spec;
+  HeatmapDraw draw;       // its drawing and its keyboard's cell (spec.draw, every frame)
   std::uint64_t used = 0; // the frame that last drew it (sweep_heatmap_caches)
 };
 

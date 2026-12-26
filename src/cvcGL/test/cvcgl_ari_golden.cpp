@@ -133,6 +133,9 @@ const GoldenCase kCases[] = {
     // CV8a: the pointer over the first chart's plot: its crosshair, each series' nearest point and
     // the readout, drawn by the core on the canvas's primitives.
     {"charts", {{1, 300.0f, 190.0f, -1, false}}},
+    // CV8b: the pointer on the first heatmap's cell (alpha, bravo): its fainter outline and its
+    // tooltip, with the picked cell's outline beside it.
+    {"heatmap", {{1, 123.0f, 130.0f, -1, false}}},
     // SH17d-8 (ARIADNE_SHELL_SH17.md 4.6): the same two applications, each in a process of its own
     // (processes: own), where their scenes' sources are read and their data decoded; the shell
     // draws them as it does when they run in its own process.

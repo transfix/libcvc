@@ -98,17 +98,14 @@ public:
                                         const cvc::ariadne::RichTextOptions &opts) override;
   void separator() override;
   void progress_bar(const char *label, float fraction, const std::string &overlay) override;
-  // plot: and chart: are the core's (CV8a, chart_draw.cpp): canvases it lays out and this backend
-  // draws as it draws a canvas (canvas_imgui.cpp).
-  // Kind::Heatmap (heatmap_imgui.cpp): the cells, their text, marks and labels, the picked and the
-  // hovered cell outlined, and the legend, on the draw list over one item (the tooltip's).
-  cvc::ariadne::HeatmapEvent heatmap(const char *label,
-                                     const cvc::ariadne::HeatmapSpec &spec) override;
+  // plot:, chart: and heatmap: are the core's (CV8a, chart_draw.cpp; CV8b, heatmap_draw.cpp):
+  // canvases it lays out and this backend draws as it draws a canvas (canvas_imgui.cpp).
   // Kind::Canvas (canvas_imgui.cpp, docs/roadmap/ARIADNE_CANVAS.md section 6): the primitives on
-  // the window's draw list inside one item, the box: fills as triangles with an antialiased edge,
-  // hairlines, texts in their faces (turned where they turn), pictures and sprite batches, each
-  // run of one picture one draw call, sampled as each says. Its texts are measured as it draws
-  // them. The core maps the pointer and hit tests.
+  // the window's draw list inside one item, the box: fills as triangles, their edge as each says
+  // (CanvasEdge: an antialiased line, none, or ImGui's convex fill), hairlines, texts in their
+  // faces (turned where they turn), pictures and sprite batches, each run of one picture one draw
+  // call, sampled as each says. Its texts are measured as it draws them. The core maps the pointer
+  // and hit tests.
   cvc::ariadne::CanvasEvent canvas(const char *label,
                                    const cvc::ariadne::CanvasSpec &spec) override;
   std::array<float, 2> measure_text(const std::string &text, float size_px) const override;

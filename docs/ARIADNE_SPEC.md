@@ -3738,8 +3738,12 @@ A grid of cells from the subtree at `bind:`, each filled by its value from a col
 - No `bind:` warns. `on:` without `pick:` warns: it never runs. A ramp stop that is not
   `[value, colour]`, a `cell_size:` not above 0, a `gap:` below 0, a `legend:` not known and a bad
   `mark_color:` each warn, and the default applies.
-- Without a heatmap of its own, the backend shows the label, a line of column labels, then a line
-  per row with each cell's text (else its value), `*` after a marked cell and `.` for no value.
+- The core lays the heatmap out and draws it on the canvas's primitives (Backend::canvas): in px
+  where the backend has pixels, on whole cells in a terminal, where the canvas takes the
+  keyboard's focus with a `pick:` or an `on_click:` (the arrows move a cell, Enter or Space clicks
+  it). A backend that draws no picture shows the label, a line of column labels, then a line per
+  row with each cell's text (else its value), `*` after a marked cell and `.` for no value, then
+  the legend's stops.
 
 **Guide:** §4.
 

@@ -292,6 +292,7 @@ std::string chart_tick_text(double v);
 // points than its width has columns, drawn the same.
 std::vector<double> chart_thin(const std::vector<double> &xy);
 
+struct HeatmapDraw; // what the core keeps for a heatmap between frames (heatmap_draw.h)
 // What the core hands a backend to draw a heatmap (Kind::Heatmap): `rows` x `cols` cells, row
 // after row, each already coloured from the ramp by the core, so every backend shows the same
 // colours. A cell with no value (`has_value` false) is drawn empty, in the surface's frame colour.
@@ -313,9 +314,12 @@ struct HeatmapSpec {
   float mark_rgb[3] = {1.0f, 1.0f, 1.0f};
   int sel_row = -1, sel_col = -1; // the picked cell, outlined (-1: none)
   bool interactive = false; // a pick or an on_click: a click is wanted (a terminal takes focus)
-  // Moves each time the core reads the cells again (only after a write to the subtree), so a
-  // backend can keep what it derives from them until it does.
+  // Moves each time the core reads the cells again (only after a write to the subtree), so the
+  // drawing built from them is kept until it does.
   std::uint64_t revision = 0;
+  // What the core keeps for this heatmap between frames (its drawing and its keyboard's cell); null
+  // (a spec made by hand): nothing is kept.
+  HeatmapDraw *draw = nullptr;
 };
 // The cell under the pointer this frame (`hovered`), and the one clicked (`clicked`). The core
 // writes a click to the heatmap's `pick:`, runs its on_click / on_hover with the cell, and shows
@@ -325,6 +329,7 @@ struct HeatmapEvent {
   int row = -1, col = -1;
   bool clicked = false;
   int click_row = -1, click_col = -1;
+  std::string warning; // its canvas's (CanvasEvent::warning), warned once
 };
 // The ramp's colour at `v`: mixed between the two stops about it, the end stop's beyond them (a
 // mid grey with no stops). False (and `rgb` untouched) when `v` is not finite.
@@ -506,6 +511,11 @@ struct CanvasEvent {
   bool drag_ended = false;          // the press ended this frame
   int button = 0;                   // from 1; 0 for none
   int shape = -1; // the text form: the shape whose line was clicked (an index into geo->shapes)
+  // A fixed widget's canvas that takes the keyboard (CanvasSpec::focusable, CV8b): whether it has
+  // the focus, and the key it took this frame ("Left", "Right", "Up", "Down", "Return" or
+  // "Space"; "" none).
+  bool focused = false;
+  std::string key;
   // What went wrong drawing it, for the core to warn of once: the rasterizer ran out of work.
   std::string warning;
 };
@@ -550,6 +560,16 @@ struct CanvasSpec {
   // the backend puts a control's (ImGui: at the right, as a slider's; a terminal keeps it above).
   bool line_width = false;
   bool label_beside = false;
+  // CV8b (heatmap:): `focusable`, the canvas takes the keyboard's focus where the backend gives a
+  // canvas one (a terminal: Tab or a press), and the arrows, Enter and Space reach it as
+  // CanvasEvent::key (a document's canvas takes no keys). `bleed`, px the drawing may reach past
+  // the box's edges (a picked cell's outline about its edge). `solid_cells`, the prims are laid
+  // out on whole terminal cells: a terminal draws it as cells whatever its graphics (no pixels to
+  // show), a cell the picture fills with one colour a space on that colour, not a half-block, and
+  // lets it be wider and taller than another canvas (FTXUI: 4096 cells, not 1024).
+  bool focusable = false;
+  float bleed = 0.0f;
+  bool solid_cells = false;
   // CV8a: the prims to draw, asked for once the backend knows this frame's box and the pointer
   // over it (`ev`'s box_w, box_h, hovered, x and y), in place of `prims` and `revision`: so a
   // chart lays its axes out for the box it gets, and draws its crosshair under the pointer with
@@ -574,6 +594,7 @@ namespace text_style {
 constexpr unsigned bold = 1u;
 constexpr unsigned italic = 2u;
 constexpr unsigned code = 4u;
+constexpr unsigned underline = 8u; // a canvas's text (a heatmap's picked cell); no document syntax
 } // namespace text_style
 
 // One piece of a line of text with pictures in it (a `text:` with `emoji:`, §5.11), handed to
@@ -1037,10 +1058,15 @@ public:
   // for the cursor, so every backend has one. Defined in chart_draw.cpp (its text form in
   // chart_emit.cpp).
   virtual ChartEvent chart(const char *label, const ChartSpec &spec);
-  // A heatmap grid (Kind::Heatmap); see HeatmapSpec. Returns the hovered and clicked cells. By
-  // default text: the label, a line of column labels, then a line for each row, its label and
-  // each cell's text (else its value) with `*` after a marked one, `.` for a cell with no value,
-  // then the legend's stops, so every backend has one. Defined in heatmap_emit.cpp.
+  // A heatmap grid (Kind::Heatmap); see HeatmapSpec. Returns the hovered and clicked cells. No
+  // backend draws it itself (CV8b, heatmap_draw.cpp): the core lays out its cells, labels, marks,
+  // outlines and legend as a canvas (in px where the backend has pixels, on whole cells in a
+  // terminal, where the canvas takes the keyboard), hit tests its cells, and where the backend has
+  // pixels draws the hovered cell's outline under the pointer, through Backend::canvas. A warning
+  // from the canvas is the event's. Its text form, where no picture is
+  // drawn: the label, a line of column labels, then a line for each row, its label and each
+  // cell's text (else its value) with `*` after a marked one, `.` for a cell with no value, then
+  // the legend's stops, so every backend has one (heatmap_text_form, heatmap_emit.cpp).
   virtual HeatmapEvent heatmap(const char *label, const HeatmapSpec &spec);
   // A canvas (Kind::Canvas); see CanvasSpec. Returns the pointer over its box this frame. By
   // default the text form (ARIADNE_CANVAS.md 3.6): the label, `canvas WxH, N shapes`, then a line

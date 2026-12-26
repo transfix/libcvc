@@ -2174,6 +2174,7 @@ std::uint64_t canvas_geometry_hash(const std::vector<CanvasPrim> &prims) {
         g.list(c);
       g.pod(static_cast<int>(f->rule));
       g.color(f->color);
+      g.pod(f->edge);
       g.pod(f->gradient);
       if (f->gradient) {
         g.pod(f->grad.angle);

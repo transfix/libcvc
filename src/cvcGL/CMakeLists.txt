@@ -1309,8 +1309,9 @@ add_test(NAME cvcgl_imgui_spinner COMMAND cvcgl_imgui_spinner)
 add_executable(cvcgl_imgui_chart test/cvcgl_imgui_chart.cpp)
 target_link_libraries(cvcgl_imgui_chart PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_chart COMMAND cvcgl_imgui_chart)
-# ImGuiBackend's heatmap, by its pixels (its draw data rasterized in the test): the ramp's colours,
-# a mark's corner, the hover tooltip and the picked cell's outline (a bare ImGui context, no GL).
+# The heatmap on ImGuiBackend's canvas (the core's, CV8b), by its pixels (its draw data rasterized
+# in the test): the ramp's colours, a mark's corner, the hover tooltip and the picked cell's
+# outline (a bare ImGui context, no GL).
 add_executable(cvcgl_imgui_heatmap test/cvcgl_imgui_heatmap.cpp)
 target_link_libraries(cvcgl_imgui_heatmap PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_heatmap COMMAND cvcgl_imgui_heatmap)

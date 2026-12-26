@@ -22,9 +22,12 @@
 // this same code. The label, then one item, the box (an InvisibleButton, which takes the pointer),
 // and in it, clipped to it, the background and the core's primitives in their order:
 //
-// - a fill's triangles as they are, each vertex in its colour, then its outline as an antialiased
-//   one-px line in its colour, so the edge is smooth and the seams between triangles never show
-//   (an opaque fill's only: over a translucent one the line would draw a darker rim);
+// - a fill by its CanvasEdge. Line (a shape's): its triangles as they are, each vertex in its
+//   colour, then its outline as an antialiased one-px line in its colour, so the edge is smooth and
+//   the seams between triangles never show (an opaque fill's only: over a translucent one the line
+//   would draw a darker rim). Hard: its triangles alone, unantialiased, each px the fill's or not,
+//   as AddRectFilled draws. Convex: each contour as AddConvexPolyFilled fills it, antialiased half
+//   a px either side of its edge (a gradient's triangles as they are);
 // - a hairline as ImGui's antialiased polyline;
 // - a text's pieces in their faces (the UI font's own bold and italic where it has them, else
 //   drawn as rich_text draws them), placed from its anchor and turned there by its angle;
@@ -297,11 +300,33 @@ struct Pen {
   }
 
   void fill(const ariadne::CanvasFill &f) {
+    const ImU32 flat = ariadne::canvas_pack(f.color);
+    // A fixed widget's mark or outline (CanvasEdge::Convex, CV8b): each contour as ImGui fills a
+    // convex polygon, antialiased within half a px either side of the edge, its points turned
+    // clockwise (y down) where they run the other way.
+    if (f.edge == ariadne::CanvasEdge::Convex && !f.gradient) { // a flat fill's rgba is its colour
+      for (const std::vector<float> &c : f.contours) {
+        const std::size_t n = c.size() / 2;
+        if (n < 3)
+          continue;
+        pts.resize(n);
+        double area = 0.0;
+        for (std::size_t k = 0; k < n; ++k)
+          pts[k] = to(c[2 * k], c[2 * k + 1]);
+        for (std::size_t k = 0; k < n; ++k) {
+          const ImVec2 &a = pts[k], &b = pts[(k + 1) % n];
+          area += static_cast<double>(a.x) * b.y - static_cast<double>(b.x) * a.y;
+        }
+        if (area < 0.0)
+          std::reverse(pts.begin(), pts.end());
+        dl->AddConvexPolyFilled(pts.data(), static_cast<int>(n), flat);
+      }
+      return;
+    }
     // The triangles: a chunk a reserve, each under 65,536 vertices (ImGui moves to a new vertex
     // offset between reserves where one would pass it).
     constexpr std::size_t kChunk = 8192; // triangles
     const std::size_t verts = f.xy.size() / 2, tris = verts / 3;
-    const ImU32 flat = ariadne::canvas_pack(f.color);
     for (std::size_t t0 = 0; t0 < tris; t0 += kChunk) {
       const std::size_t n = std::min(kChunk, tris - t0);
       dl->PrimReserve(static_cast<int>(3 * n), static_cast<int>(3 * n));
@@ -312,8 +337,9 @@ struct Pen {
       }
     }
     // The edge: an opaque fill's outlines as antialiased one-px lines in its colour (a gradient's
-    // segment by segment, in pieces each in the colour at its middle).
-    if (!(dl->Flags & ImDrawListFlags_AntiAliasedFill))
+    // segment by segment, in pieces each in the colour at its middle); none on a fixed widget's,
+    // whose triangles (CanvasEdge::Hard) cover each px or not, as AddRectFilled's did.
+    if (f.edge != ariadne::CanvasEdge::Line || !(dl->Flags & ImDrawListFlags_AntiAliasedFill))
       return;
     for (const std::vector<float> &c : f.contours) {
       const std::size_t n = c.size() / 2;
@@ -408,7 +434,7 @@ struct Pen {
         if (f.italic) // lean the glyphs right about the baseline
           for (int v = gv0; v < dl->VtxBuffer.Size; ++v)
             dl->VtxBuffer[v].pos.x += (base_y - dl->VtxBuffer[v].pos.y) * 0.2f;
-        if (p.link >= 0) {
+        if (p.link >= 0 || (p.style & ariadne::text_style::underline)) {
           const float uy = std::floor(base_y + std::max(1.0f, fs / 12.0f));
           dl->AddLine(ImVec2(x0, uy), ImVec2(x0 + p.w * s, uy), p.rgba, 1.0f);
         }
@@ -629,7 +655,9 @@ ariadne::CanvasEvent ImGuiBackend::canvas(const char *label, const ariadne::Canv
   }
   ImDrawList *dl = ImGui::GetWindowDrawList();
   const int cmd0 = dl->CmdBuffer.Size, vtx0 = dl->VtxBuffer.Size, idx0 = dl->IdxBuffer.Size;
-  dl->PushClipRect(p0, p1, true);
+  // The box, and as far past it as the drawing may reach (CV8b: a heatmap's picked cell's outline).
+  const float bleed = std::max(spec.bleed, 0.0f) * s;
+  dl->PushClipRect(ImVec2(p0.x - bleed, p0.y - bleed), ImVec2(p1.x + bleed, p1.y + bleed), true);
   if (spec.has_background) {
     int W = 0, H = 0;
     const unsigned int tex =

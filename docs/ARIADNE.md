@@ -790,24 +790,28 @@ with `(has? "heatmap")`. The cells come from a subtree at `bind`:
   to one of its ancestors' own values, moves the read lane's write generation for it. Until one
   does, a frame reads nothing but the pick's two keys. A subtree reached through a `link:` hole is
   read every frame, because a write to the link's target is signalled under the target's path.
-  `HeatmapSpec::revision` moves with each read, so a backend can keep what it derives from the
-  cells until then.
-- **ImGui** draws the column labels centred above their columns (cut to a cell's width), the row
-  labels right-aligned at the left, the cells and their text (black or white, whichever reads on
-  the cell), the marks, an outline round the picked cell and a fainter one round the hovered cell,
-  and the legend: the ramp as a bar with its stops' values, under the grid (as wide as it, at
-  least 120 px) or at its right (as tall as it, the high values up). The whole widget is one item,
-  so the tooltip attaches to it.
-- **A terminal** (FTXUI, tvision) draws each cell as columns on the ramp's colour, as wide as the
-  widest text (2 to 8), one column apart when `gap` > 0, and one row tall. A mark ends the cell in
-  `◥` (`*` without block glyphs) in the mark's colour, a cell with no value is a dim `·`, and the
-  picked cell's text is bold and underlined. The legend is a bar of colour under the grid with the
-  stops' values below it (a terminal has no room beside it, so `right` draws there too). The
-  pointer's cell is the hovered one, with its tooltip on the tooltip line. With a `pick:` or an
-  `on_click:`, the heatmap takes focus (Tab, a click). The arrows move a cursor cell, drawn
-  inverted, which is then the hovered one, and Enter or Space clicks it. Without its colours (the
-  cells and the bar are coloured spaces, the bar drawn here as `█`), the test's 2 x 2 heatmap
-  with a ramp from 0 to 20, a marked "ok" cell and a cell with no value is:
+  The drawing the core builds from the cells is kept until the next read, or until the heatmap's
+  look, legend, sizes or picked cell change.
+- **Every backend that draws a canvas** draws the heatmap the core lays out on the canvas's
+  primitives. ImGui and the browser draw it natively: the column labels centred above their
+  columns (cut to a cell's width), the row labels right-aligned at the left, the cells and their
+  text (black or white, whichever reads on the cell), the marks, an outline round the picked cell
+  and a fainter one round the hovered cell, and the legend: the ramp as a bar with its stops'
+  values, under the grid (as wide as it, at least 120 px) or at its right (as tall as it, the high
+  values up). A text on a cell smaller than a line is drawn as tall as the cell. The canvas is
+  the widget's one item, so the tooltip attaches to it.
+- **A terminal with colour** (FTXUI, tvision, xterm.js) draws it as a picture laid out on whole
+  cells, as cells whatever its graphics, its texts as cells. Each cell is columns on the ramp's
+  colour, as wide as the widest text (2 to 8), one column apart when `gap` > 0, and one row tall;
+  a row label past 32 columns is cut. A mark ends the cell in `◥` (`*`
+  without block glyphs) in the mark's colour, a cell with no value is a grey `·`, and the picked
+  cell's text is bold and underlined. The legend is a bar of colour under the grid with the stops'
+  values below it (a terminal has no room beside it, so `right` draws there too). The pointer's
+  cell is the hovered one, with its tooltip on the tooltip line. With a `pick:` or an `on_click:`,
+  the canvas takes focus (Tab, a click). The arrows move a cursor cell, drawn inverted, which is
+  then the hovered one, and Enter or Space clicks it. Without its colours (the cells and the bar
+  are coloured spaces, the bar drawn here as `█`), the test's 2 x 2 heatmap with a ramp from 0 to
+  20, a marked "ok" cell and a cell with no value is:
 
 ```text
 Links
@@ -818,9 +822,10 @@ b      ·
   0      10     20
 ```
 
-- **Any other backend** prints the label, a line of column labels, then a line for each row: its
-  label and each cell's text (else its value), `*` after a marked one and `.` for no value. With a
-  legend, a last line lists the stops (`legend: 0 #c0392b, 12.5 #e6a23c, 25 #27ae60`).
+- **A terminal without colour** (and any backend that draws no picture) prints the label, a line
+  of column labels, then a line for each row: its label and each cell's text (else its value), `*`
+  after a marked one and `.` for no value. With a legend, a last line lists the stops
+  (`legend: 0 #c0392b, 12.5 #e6a23c, 25 #27ae60`). It takes no pointer or keys.
 
 A `settings:` widget edits every key under a state subtree, so a panel of settings needs no
 widget per key. Each key's editor comes from its metadata: the comment and properties a binding

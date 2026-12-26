@@ -56,7 +56,7 @@ the terminal form of the fixed widgets (section 9).
 hands each a parsed spec (`ChartSpec`, `HeatmapSpec`, `TfEditorInput`); the backend draws and
 returns an event. Their ImGui forms draw straight onto ImGui's window draw list:
 `chart_imgui.cpp` (543 lines; retired in CV8a),
-[`heatmap_imgui.cpp`](../../src/cvcGL/ariadne/heatmap_imgui.cpp) (253) and
+`heatmap_imgui.cpp` (253; retired in CV8b) and
 [`tf_editor_imgui.cpp`](../../src/cvcGL/ariadne/tf_editor_imgui.cpp) (1282), each inside an
 `ImGui::InvisibleButton` that takes the pointer. Every other backend gets a text form from the base
 class (`chart_emit.cpp`, `heatmap_emit.cpp`), or for the transfer-function editor one composed of
@@ -165,8 +165,9 @@ under the pointer; the floor, the door and the name have `hit: none` (3.2).
 | `terminal:` | `picture` or `text`: what a terminal draws (3.6, section 6) | `picture` |
 | the common keys | `id:`, `tooltip:`, `visible_when:`, `repeat:`, `context_menu:`, the pointer handlers (spec §10.2) | |
 
-A canvas takes the keyboard nowhere in this design; a document that wants keys reads them with
-`on_key:` (spec §8.3).
+A document's canvas takes the keyboard nowhere in this design; a document that wants keys reads
+them with `on_key:` (spec §8.3). A fixed widget's canvas may (`CanvasSpec::focusable`, CV8b): a
+terminal heatmap's arrows move its cell, as they did before it was a canvas.
 
 ### 3.2 The display list
 
@@ -1257,6 +1258,48 @@ points a px column, a band's edges the same, and a points series the dots that d
 a dense series stays within the builder's caps. A terminal keeps a stroke wider than a hairline at
 its share of the raster. The three FTXUI text-chart tests now ask for Mono;
 their expected lines are unchanged. The golden `charts.ari` shows both widgets before and after.
+
+*As built, CV8b (2026-12-25).* `heatmap_draw.cpp` holds `Backend::heatmap`. It lays the heatmap out
+in px where the backend has pixels (the numbers `heatmap_imgui.cpp` used), or on whole terminal
+cells where `capabilities().terminal` is set (the numbers the FTXUI grid used: a cell as wide as
+the widest text, 2 to 8 columns, a column apart with a gap; a row label cut at 32 columns), and
+calls `Backend::canvas`. Its texts in a terminal are `CanvasText`s built straight on the cells, so
+a picked cell's underline spans its spaces. `CanvasFill::edge` (`CanvasEdge`) is new. `Hard`:
+ImGui draws the triangles alone, unantialiased, each px the fill's or not by its centre, as
+`AddRectFilled` drew the heatmap's cells and bar, so they are sharp at any UI scale and cells that
+touch leave no seam; the hovered outline is `Hard` too, so its four pieces show no notch where they
+meet. `Convex`: ImGui fills each contour as it fills a convex polygon (`AddConvexPolyFilled`,
+antialiased half a px either side of the edge), as `AddTriangleFilled` and `AddRect` drew the marks
+and the picked outline. A shape's fills keep `Line`, their edge a one-px line
+along each contour. Three
+`CanvasSpec` fields are new: `focusable` (the canvas takes focus and the arrows, Enter and Space,
+reported on `CanvasEvent::key`; FTXUI and tvision read them, ImGui ignores it), `bleed` (px the
+ImGui clip grows by, so the picked cell's ring can reach past the grid's edge) and `solid_cells`
+(the canvas is laid out on whole cells: a terminal draws it as cells whatever its graphics, a cell
+of one colour a space on it, not `▀`, and lets it be 4096 cells wide and tall, not 1024, so a
+256-column heatmap of wide texts fits; per canvas, since other canvases' tests pin `▀`). Each of
+its fills in a terminal is a run of one colour along a row, so the rasterizer's work, a fill's box,
+stays small on a big grid. `text_style::underline` is new, for the picked cell. A text on a cell
+smaller than a line is drawn as tall as the cell (the ImGui drawing clipped it to the cell). The
+core keeps the drawing in `HeatmapCache` (`HeatmapDraw`, one for each bind and label) until the
+cells are read again or the look, sizes, legend, focus or the keyboard's or the picked cell
+change; where the backend has pixels the hovered cell's outline is added on top. The canvas's
+warning is warned once. `heatmap_imgui.cpp`, `ImGuiBackend::heatmap` and `FtxuiBackend::heatmap`
+are gone; `Backend::heatmap` stays virtual, as a seam for tests. Without colour a terminal prints
+the text grid, which takes no pointer or keys (the FTXUI grid took them in monochrome too). The
+pixel layout rounds the row labels' and stops' widths up to whole document px, as `CalcTextSize`
+did in screen px, and draws the stops' ticks half a px in, as `AddLine` did: at a UI scale of 1 the
+cells, marks, bar, ticks and outlines are the pixels ImGui drew. At another scale the grid may
+start a little off where ImGui put it: later by less than a document px (the widths are rounded in
+document px, before the scale) plus less than a screen px (ImGui truncated its inner spacing to
+whole px), or earlier by less than a screen px; its cells are still whole px. The hovered outline
+is a document px wide, so it grows with the UI scale, where ImGui drew it a screen px wide. Small
+differences from before: ImGui's disabled fade is not applied to the picture; a column label longer
+than its cell is cut at a whole character, where ImGui clipped it mid-glyph; a text sits within a px
+of where ImGui put it, some a px higher (the canvas's baseline is 0.8 em down, the font's ascent a
+little more); the picked outline's outer corners are a shade brighter (its sides overlap there); and
+a terminal's (FTXUI's and tvision's) dim `·` is the muted grey. The golden `heatmap.ari` shows it
+before and after.
 
 **CV9, rich text on every backend** (needs nothing; Q20). The four items of 13.3's first list.
 
