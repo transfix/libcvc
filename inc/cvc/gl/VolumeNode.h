@@ -135,6 +135,13 @@ public:
   // setVolume, and each write of the key, sets scalar_opacity_unit_distance from it.
   void setOpacityPerVoxel(bool enabled);
   bool getOpacityPerVoxel() const { return m_opacityPerVoxel; }
+  // The world units in one of the volume's own (1, the default): VTK takes the unit distance in
+  // world units and samples in them, so a volume under a scaled parent keeps its opacity a voxel
+  // only when its unit is scaled with it (the cloud_sky's near volumes, under a frame in metres).
+  // Each setVolume, each write of opacity_per_voxel and each change of the scale sets
+  // scalar_opacity_unit_distance from it.
+  void setOpacityUnitScale(double worldPerUnit);
+  double getOpacityUnitScale() const { return m_opacityUnitScale; }
 
   void setSampleDistance(double value);
   double getSampleDistance() const { return m_sampleDistance; }
@@ -238,6 +245,7 @@ private:
   double m_giReach;
   double m_scatteringAnisotropy;
   bool m_opacityPerVoxel = false;
+  double m_opacityUnitScale = 1.0;         // setOpacityUnitScale
   double m_voxelSpan[3] = {0.0, 0.0, 0.0}; // the volume's voxel sides (XSpan, ...), 0 before one
 
   cvc::state *m_stateNode;

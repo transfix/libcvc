@@ -786,6 +786,13 @@ void VolumeNode::setOpacityPerVoxel(bool enabled) {
   getState("opacity_per_voxel").value(enabled ? 1 : 0);
 }
 
+void VolumeNode::setOpacityUnitScale(double worldPerUnit) {
+  if (!(worldPerUnit > 0.0) || !std::isfinite(worldPerUnit) || worldPerUnit == m_opacityUnitScale)
+    return;
+  m_opacityUnitScale = worldPerUnit;
+  applyOpacityUnit();
+}
+
 void VolumeNode::applyOpacityUnit() {
   double unit = 1.0;
   if (m_opacityPerVoxel) {
@@ -804,6 +811,7 @@ void VolumeNode::applyOpacityUnit() {
     if (d > 0.0)
       unit = d / 100.0;
   }
+  unit *= m_opacityUnitScale; // in world units (setOpacityUnitScale)
   app().log(3, "  ScalarOpacityUnitDistance: " + std::to_string(unit) +
                    (m_opacityPerVoxel ? " (one voxel)" : " (the voxel's diagonal / 100)"));
   m_scalarOpacityUnitDistance = unit;

@@ -26,7 +26,14 @@
 //   - { id: water, type: water, ground: world, level: 0 }
 //
 // What it draws, everything below `level` on the ground (a generated_world's height field, or any
-// height-field node's, `ground:`):
+// height-field node's, `ground:`), or without a ground the open sea, `depth` metres deep everywhere
+// (its far grid `outer` metres round the camera). All of it is in metres on its node's plane
+// (node_frame.h): the node's transform, `metres_per_unit` and `anchor` (none, camera or tangent:
+// the open sea's patch kept under the camera, its waves' pattern carried as the anchor moves; on a
+// tangent plane the sea laid on the body's ellipsoid, the waves along its normal) say where that
+// plane is; its meshes are under
+// the node's group's frame, and the camera, the sun, the view, the wake's window and the spray's
+// grid are taken into its metres each frame.
 //   - near: a grid `near` metres each way from the camera, displaced by three FFT cascades
 //     (OceanCascades: all three in one set of passes, the wind sea's h0 from
 //     cvc::ocean::build_h0) and the swell's shore layer, the waves fading toward the grid's edge.
@@ -125,6 +132,7 @@
 #include "OceanSpray.h"
 #include "OceanWind.h"
 #include "WakeSource.h"
+#include "node_frame.h"
 
 #include <algorithm>
 #include <array>
@@ -185,9 +193,15 @@ namespace ari = cvc::ariadne;
 
 constexpr int kFftN = 256;                            // each cascade's texels a side
 constexpr double kDefaultSun[3] = {0.35, 0.25, 0.90}; // when the renderer has no scene light
+// The noise's pattern (the gusts, the foam's fray, the ripples) is offset by the plane's coordinate
+// wrapped into +-kNoisePeriod / 2 (node_frame.h: an anchored water), so the offset keeps float
+// precision on the GPU (4 mm at worst) and the noise is the unanchored water's within 32 km of the
+// plane's origin, changing once in each 65 km past it.
+constexpr double kNoisePeriod = 65536.0;
 
 // ── shaders: lsystem_coast's ocean (examples/cvcgl/lsystem_coast.cpp), without its swash and boat;
-// the near grid's world origin is uCenter (its node's translation) ───────────────────────────────
+// everything in the frame's metres (node_frame.h), the near grid's origin there uCenter (its
+// node's translation in the frame) ──────────────────────────────────────────────────────────────
 
 // What both stages read: the cascades, the coast (the bed, the shore distance, the shore layer) and
 // the wake. Every uniform says highp, so the two stages' declarations match under WebGL2.
@@ -198,6 +212,13 @@ const char *const kWaterCommonDec =
     "uniform highp float uHalfTexel; uniform highp float uWaveAmp; uniform highp float uLevel;\n"
     "uniform highp vec3 uFade; uniform highp float uWaves; uniform highp float uNearHalf;\n"
     "uniform highp vec3 uCamPos;\n"
+    // The plane's pattern (node_frame.h): where the frame's origin is in each cascade's tile
+    // (uTileOff0..2, metres, wrapped into the tile) and in the noise's (uPatOff.xy, wrapped into
+    // +-kNoisePeriod / 2), all 0 on an unanchored water; and under a tangent plane the body's
+    // surface (uBend, NodeFrame::bend: it lies wBend(p) below the plane, its normal
+    // (wBendGrad(p), 1)), so the sea lies on the ellipsoid; 0 flat.
+    "uniform highp vec3 uTileOff0; uniform highp vec3 uTileOff1; uniform highp vec3 uTileOff2;\n"
+    "uniform highp vec3 uPatOff; uniform highp vec3 uBend;\n"
     // The coast atlas, on the shore grid: its planes side by side, uCoastN columns and uCoastRows
     // rows each. Plane 0 holds (the signed distance to the shore, + offshore; the still water's
     // depth, the level minus the bed, <= 0 on dry ground); with a swell (uSwellOn) plane 1 the
@@ -286,11 +307,20 @@ const char *const kWaterCommonFuncs =
     "smoothstep(0.0,uFade.z,d));\n"
     "}\n"
     "vec3 oDepthW(vec2 p){ return depthW(oDepth(p)); }\n"
-    // cascade c at world w: the texel nearest w (lsystem_coast's oDisp), wrapped into its tile of
-    // the atlas
+    // the body's surface below a tangent plane at p (the frame's metres), and its slope
+    "float wBend(vec2 p){ return uBend.x*p.x*p.x + uBend.y*p.y*p.y + uBend.z*p.x*p.y; }\n"
+    "vec2 wBendGrad(vec2 p){\n"
+    "  return vec2(2.0*uBend.x*p.x + uBend.z*p.y, 2.0*uBend.y*p.y + uBend.z*p.x);\n"
+    "}\n"
+    // cascade c's tile offset at the frame's origin (the plane's pattern)
+    "vec2 wTileOff(int c){\n"
+    "  return c == 0 ? uTileOff0.xy : (c == 1 ? uTileOff1.xy : uTileOff2.xy);\n"
+    "}\n"
+    // cascade c at w (the frame's metres): the texel nearest w (lsystem_coast's oDisp), wrapped
+    // into its tile of the atlas
     "vec4 wTexel(int c, vec2 w, float tile){\n"
     "  float fn = 0.5/uHalfTexel;\n"
-    "  vec2 f = floor(w*(fn/tile) + 0.5);\n"
+    "  vec2 f = floor((w + wTileOff(c))*(fn/tile) + 0.5);\n"
     "  f -= fn*floor(f/fn);\n"
     "  return texelFetch(uDisp, ivec2(int(f.x) + c*int(fn), int(f.y)), 0);\n"
     "}\n"
@@ -409,14 +439,15 @@ const char *const kWaterVsDec = "//VTK::PositionVC::Dec\n"
 const char *const kWaterVsImpl =
     "  vec4 dispMC = vertexMC;\n"
     "  vec2 w = vertexMC.xy + uCenter.xy;\n"
+    "  vec2 wp = w + uPatOff.xy;\n" // the noise's pattern (the gusts', the current's)
     "  float edge = max(abs(vertexMC.x), abs(vertexMC.y)) / max(uNearHalf, 1e-3);\n"
     // the wind (O13), once per vertex of either grid: the current that carries the short cascades
     // (the far grid's fragments read through it too) and the gust (its cat's paws fading out toward
     // the near grid's edge; none on the far grid)
-    "  owFlow = owCurrent(w);\n"
+    "  owFlow = owCurrent(wp);\n"
     // and the storms' gust fronts where this vertex is (F4: the ripples and the cat's paws rise
     // with the wind here over the wind the sea grows toward, as the physics sea's do)
-    "  float gust = cvc_wind_gust(w, uWaves*(1.0 - smoothstep(0.35, 0.8, edge))) * "
+    "  float gust = cvc_wind_gust(wp, uWaves*(1.0 - smoothstep(0.35, 0.8, edge))) * "
     "cvc_front_ratio(w);\n"
     "  vWaterGust = gust;\n"
     "  vWaterCur = owFlow;\n"
@@ -454,6 +485,10 @@ const char *const kWaterVsImpl =
     "    dispMC.xy += dh;\n"
     "    dispMC.z += uWaveAmp*od.y + osl.x + ke*wkVertex(w, sp);\n"
     "  }\n"
+    // On a tangent plane the sea lies on the body: its height (the level and the waves) along the
+    // surface's normal there, the surface wBend below the plane (none on a flat one).
+    "  dispMC.xy += dispMC.z*wBendGrad(w);\n"
+    "  dispMC.z -= wBend(w);\n"
     "  vertexVCVSOutput = MCVCMatrix * dispMC;\n"
     "  gl_Position = MCDCMatrix * dispMC;\n"
     "  vWaterPos = vec3(dispMC.xy + uCenter.xy, dispMC.z);\n"
@@ -545,6 +580,7 @@ const char *const kWaterFsFuncs =
     // as wTexel reads the heights. Read through the current's flow map when the current carries
     // the cascade (adv), with wDisp's two reads and weights.
     "vec2 wSlope1(int c, vec2 p, float tile, float adv, vec2 dpx, vec2 dpy){\n"
+    "  p += wTileOff(c);\n"
     "  vec2 gx = dpx/tile, gy = dpy/tile;\n"
     "  if (adv < 0.5 || uCurrent.x <= 0.0)\n"
     "    return textureGrad(uSlope, vec3(p/tile + uHalfTexel, float(c)), gx, gy).xy;\n"
@@ -568,6 +604,7 @@ const char *const kWaterFsFuncs =
 // a cover and not a wave.
 const char *const kWaterFoamFlow =
     "vec4 oFoamAt(int c, int fn, float tile, vec2 p, float adv){\n"
+    "  p += wTileOff(c);\n"
     "  if (adv < 0.5 || uCurrent.x <= 0.0) return oFoamTile(uFoamTex, c, fn, tile, p);\n"
     "  vec2 q0 = p - owFlow*uFlowTau.x + uFlowOff0.xy*tile;\n"
     "  vec2 q1 = p - owFlow*uFlowTau.y + uFlowOff1.xy*tile;\n"
@@ -593,6 +630,10 @@ const char *const kWaterFoamFlow =
 const char *const kWaterFsLight =
     // The depth at the fragment, from the bed itself: the far grid's cells are metres across.
     "  float sunShade = WATER_SUN_SHADE;\n"
+    // the noise's pattern on the plane, and the height over the still level (a tangent plane's
+    // bend taken out: the level follows the body)
+    "  vec2 wPat = vWaterRest + uPatOff.xy;\n"
+    "  float wRise = vWaterPos.z - uLevel + wBend(vWaterRest);\n"
     "  float depthF = oDepth(vWaterRest);\n"
     "  if (depthF < -0.25) discard;\n" // dry ground: the terrain draws there
     "  if (any(lessThan(vWaterRest, uClipMin.xy)) || any(greaterThan(vWaterRest, uClipMax.xy))) "
@@ -626,11 +667,13 @@ const char *const kWaterFsLight =
     "  float rough = clamp((vWaterGust - 1.0)*3.0, 0.0, 1.0);\n" // none in a steady wind
     "  float rnear = rough*(1.0 - smoothstep(80.0, 300.0, dist));\n"
     "  if (rnear > 0.0) {\n"
-    "    vec3 r1 = cvc_noise(vWaterRest*1.3 + vec2(uTime*0.9, uTime*0.4), 0x9a1u);\n"
-    "    vec3 r2 = cvc_noise(vWaterRest*3.1 - vec2(uTime*0.6, uTime*1.1), 0x9a2u);\n"
+    "    vec3 r1 = cvc_noise(wPat*1.3 + vec2(uTime*0.9, uTime*0.4), 0x9a1u);\n"
+    "    vec3 r2 = cvc_noise(wPat*3.1 - vec2(uTime*0.6, uTime*1.1), 0x9a2u);\n"
     "    wk.xy += rnear*0.06*(1.3*r1.yz + 1.55*r2.yz);\n"
     "  }\n"
     "  N = normalize(vec3(N.xy/max(N.z, 1e-3) - wk.xy, 1.0));\n"
+    // on a tangent plane, the normal is the body's surface's there, tilted by the waves
+    "  N = normalize(vec3(N.xy/max(N.z, 1e-3) + wBendGrad(vWaterRest), 1.0));\n"
     "  vec3 Vd = normalize(uCamPos - vWaterPos);\n"
     // The persistent foam and its bubbles: the stronger long cascade's, each faded as its waves
     // fade (vWaterK), carved into windrows (cvc::ocean::foam_look).
@@ -644,7 +687,7 @@ const char *const kWaterFsLight =
     "    vec4 f0 = oFoamAt(0, fn, uTile0, vWaterRest, uAdvect.x);\n"
     "    vec4 f1 = oFoamAt(1, fn, uTile1, vWaterRest, uAdvect.y);\n"
     "    float F = max(vWaterK.x*f0.r, vWaterK.y*f1.r);\n"
-    "    if (F > 0.2) pf = oFoamLook(F, oWindrow(vWaterRest, uWindDir.xy, fp))*(fdp/fd);\n"
+    "    if (F > 0.2) pf = oFoamLook(F, oWindrow(wPat, uWindDir.xy, fp))*(fdp/fd);\n"
     "    bub = max(vWaterK.x*f0.g, vWaterK.y*f1.g)*fdp;\n"
     "  }\n"
     // The shading: A4 near (sd 1), the O15 model far (sd 0), mixed between. The cascades in the
@@ -653,9 +696,9 @@ const char *const kWaterFsLight =
     "  float sd = 1.0 - smoothstep(0.75*uLodShade, uLodShade, dist);\n"
     "  vec3 col = sd < 1.0 ? oWaterSimple(N, Vd, uSunDir, sunShade) : vec3(0.0);\n"
     "  if (sd > 0.0) {\n"
-    "    vec3 full = oWaterFull(N, Vd, uSunDir, sunShade, vWaterPos.z - uLevel, bub, uWindU, fp,\n"
+    "    vec3 full = oWaterFull(N, Vd, uSunDir, sunShade, wRise, bub, uWindU, fp,\n"
     "                           0.0, vec3(uTile0, uTile1, uTile2), 0.5/uHalfTexel, inN,\n"
-    "                           vWaterRest, fdx, fdy, uWindDir.xy, uTime);\n"
+    "                           wPat, fdx, fdy, uWindDir.xy, uTime);\n"
     "    col = sd >= 1.0 ? full : mix(col, full, sd);\n"
     "  }\n"
     // a ruffled patch (the cat's paws above) mirrors less of the bright sky
@@ -664,20 +707,20 @@ const char *const kWaterFsLight =
 
     // Shallow water is translucent: the bed shows through, fading with the depth under the surface
     // (Beer-Lambert), so the shallows brighten and darken as the waves pass.
-    "  float depthS = vWaterPos.z - uLevel + oDepth(vWaterPos.xy);\n"
+    "  float depthS = wRise + oDepth(vWaterPos.xy);\n"
     "  float clarity = exp(-max(depthS,0.0)*0.20);\n"
     "  vec3 shoal = mix(vec3(0.12,0.46,0.54), vec3(0.66,0.64,0.50), clarity*0.55);\n"
     "  col = mix(col, shoal, clarity*0.85);\n"
     // Whitecaps where the cascades fold (cvc/ocean/whitecaps.h has the threshold's meaning), with
     // the aging foam; far off, the sea's mean cover in their place (no whitecaps in the shallows).
-    "  float fray = 0.65*wnoise(vWaterRest*1.9) + 0.35*wnoise(vWaterRest*4.3 + vec2(17.0, 31.0));\n"
+    "  float fray = 0.65*wnoise(wPat*1.9) + 0.35*wnoise(wPat*4.3 + vec2(17.0, 31.0));\n"
     "  float foam = clamp((uFoamBias - vWaterJac + uFoamFray*(fray - 0.5))/uFoamRamp, 0.0, 1.0);\n"
     "  foam = foam*foam*(3.0-2.0*foam);\n"
     "  float cover = uFoamCover*smoothstep(0.0, uFade.y, depthF);\n"
     "  foam = mix(cover, max(foam, pf), fd);\n"
     // A noisy band at the waterline, washing up and down with the waves: faint on calm water, full
     // where the swell reaches; and the swell's breakers on their crests.
-    "  float nz = wnoise(vWaterPos.xy*0.4 + vec2(uTime*0.6, uTime*0.35));\n"
+    "  float nz = wnoise((vWaterPos.xy + uPatOff.xy)*0.4 + vec2(uTime*0.6, uTime*0.35));\n"
     "  float surf = clamp(0.25 + (uSwellOn > 0.5 ? oCoast(1, vWaterRest).y : 0.0)/0.25, 0.0, "
     "1.0);\n"
     "  float band = 1.0 - smoothstep(0.0, 1.8, abs(depthS));\n"
@@ -704,7 +747,8 @@ std::string water_light(bool shaded) {
         s.replace(at, from.size(), to);
     };
     const std::string normal = "  N = normalize(vec3(N.xy/max(N.z, 1e-3) - wk.xy, 1.0));\n";
-    swap(normal, normal + "  N = cloudRainNormal(vWaterRest, N);\n");
+    // the rings where the sky's rain is: its plane's point under this fragment
+    swap(normal, normal + "  N = cloudRainNormal(cloudPlane(vertexVC.xyz).xy, N);\n");
     swap("float lit = 0.30 + 0.70*NdotL*sunShade;",
          "float lit = 0.30*cloudAmbient(vertexVC.xyz) + 0.70*NdotL*sunShade + "
          "cloudFlashLit(vertexVC.xyz);");
@@ -925,11 +969,21 @@ struct WaterRT {
   bool seaBefore = false; // the old keyframe's h0 is uploaded: the new one's crossfade is ahead
   std::vector<cvc::ocean::h0_field> h0Mix;
   bool ready = false, failed = false;
+  // Where it draws (node_frame.h): the node's frame and units, and its anchor. Its meshes are
+  // under the frame, in its metres; the camera, the sun and the view are brought into them.
+  NodeFrame frame;
+  // The open sea (no ground:): still water `depth` metres deep everywhere, the far grid `outer`
+  // metres round the camera (farG: its centre on the plane, fx, fy: in the frame).
+  bool open = false;
+  double depth = 1000.0;
+  double farG[2] = {0.0, 0.0}, fx = 0.0, fy = 0.0;
+  bool farPlaced = false;
   double level = 0.0, nearHalf = 192.0, cell = 2.0;
   std::size_t hulls = 0;              // the hulls the water keeps out of this frame (tick_hulls)
   double ring1 = 64.0, ring2 = 128.0; // the near grid's rings (ring_coords)
   std::string lodWavesKey;
-  double cx = 0.0, cy = 0.0; // the near grid's centre (whole cells)
+  double cx = 0.0, cy = 0.0;    // the near grid's centre in the frame
+  double nearG[2] = {0.0, 0.0}; // ...and on the plane (whole cells of its pattern)
   bool placed = false;
   // Whether each mesh draws in a cloud_sky's shade (the sky wires receivers on its ticks).
   bool nearShaded = false, farShaded = false;
@@ -1085,24 +1139,13 @@ OceanWind::cascades wind_cascades(const ari::SceneWaterSea &k) {
   return c;
 }
 
-// The renderer's first switched-on scene light, as the direction toward it.
-std::array<double, 3> sun_direction(vtkRenderer *ren) {
-  std::array<double, 3> d{kDefaultSun[0], kDefaultSun[1], kDefaultSun[2]};
-  if (!ren || !ren->GetLights())
-    return d;
-  vtkLightCollection *lights = ren->GetLights();
-  lights->InitTraversal();
-  while (vtkLight *l = lights->GetNextItem()) {
-    if (!l->GetSwitch() || !l->LightTypeIsSceneLight() || l->GetPositional())
-      continue;
-    double p[3], f[3];
-    l->GetPosition(p);
-    l->GetFocalPoint(f);
-    const double v[3] = {p[0] - f[0], p[1] - f[1], p[2] - f[2]};
-    const double len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    if (len > 1e-9)
-      return {v[0] / len, v[1] / len, v[2] / len};
-  }
+// The renderer's first switched-on scene light, as the direction toward it, in the water's frame
+// (node_frame.h; the default sun is the world's too).
+std::array<double, 3> sun_direction(vtkRenderer *ren, const NodeFrame &fr) {
+  double w[3] = {kDefaultSun[0], kDefaultSun[1], kDefaultSun[2]};
+  scene_sun(ren, w);
+  std::array<double, 3> d;
+  fr.dir(w, d.data());
   return d;
 }
 
@@ -1176,8 +1219,8 @@ bool upload_shore(WaterRT &rt, vtkOpenGLRenderWindow *ow, GeometryNode &near, Ge
   const cvc::ocean::shore_grid *g = sh ? sh->grid.get() : nullptr;
   const cvc::ocean::shore_layer *L = sh ? sh->layer.get() : nullptr;
   // The coast atlas (see kWaterCommonDec): plane 0 the shore distance and the still water's depth,
-  // and with a swell the shore layer's two planes beside it. No grid: one texel of open, deep
-  // water (no cap on the sideways move).
+  // and with a swell the shore layer's two planes beside it. No grid: one texel of open water
+  // `depth` metres deep (the open sea's; deep by default), no cap on the sideways move.
   const bool swell = g && L && !L->empty() && L->cols == g->cols && L->rows == g->rows;
   const int cols = g ? g->cols : 1, rows = g ? g->rows : 1, planes = swell ? 3 : 1;
   std::vector<float> atlas(std::size_t(cols) * planes * std::size_t(rows) * 4, 0.0f);
@@ -1194,7 +1237,7 @@ bool upload_shore(WaterRT &rt, vtkOpenGLRenderWindow *ow, GeometryNode &near, Ge
     }
   } else {
     atlas[0] = 1.0e6f;
-    atlas[1] = 1.0e3f;
+    atlas[1] = static_cast<float>(rt.depth);
   }
   rt.swashTex = nullptr;
   if (swell) {
@@ -1282,6 +1325,8 @@ void style_ocean(GeometryNode &g, const WaterRT &rt) {
 
 // Whether the ground's heights are new (the first time, or a regenerated world).
 bool refresh_bed(WaterRT &rt) {
+  if (!rt.ground)
+    return false; // the open sea: its depth is a number
   const std::vector<float> &h = rt.ground->heights();
   if (h.data() == rt.bedData && h.size() == rt.bedSize)
     return false;
@@ -1293,6 +1338,17 @@ bool refresh_bed(WaterRT &rt) {
 // The far grid over the ground, and `outer` metres past it when the rim is sea; the water clipped
 // to the ground's rectangle otherwise. When the rim changed (or the first time).
 void place_far(WaterRT &rt, GeometryNode &far, GeometryNode &near) {
+  if (!rt.ground) { // the open sea: no edge (its far grid follows the camera, place_open_far)
+    if (!rt.rimKnown) {
+      rt.rimKnown = rt.rimSea = true;
+      const float big = 1e30f;
+      for (GeometryNode *g : {&far, &near}) {
+        g->setShaderUniform3f("uClipMin", -big, -big, 0.0f);
+        g->setShaderUniform3f("uClipMax", big, big, 0.0f);
+      }
+    }
+    return;
+  }
   const cvc::height_field &hf = *rt.ground;
   const bool sea = ari::water_rim_is_sea(hf, rt.level);
   const double m = sea ? rt.outer : 0.0;
@@ -1496,6 +1552,9 @@ void follow_shore(cvc::app &app, WaterRT &rt) {
     rt.shore = rt.physics->shore();
     return;
   }
+  if (!rt.ground)
+    return; // the open sea has no coast
+
   const ari::SceneWaterSpec s = spec_of(app, rt);
   const std::vector<double> sig = ari::scene_water_shore_signature(s);
   const bool groundNew = rt.ground->heights().data() != rt.shoreGround;
@@ -1647,10 +1706,9 @@ void tick_hulls(WaterRT &rt, vtkRenderer *ren, RealizedScene &scene,
     double d2, x, y, yaw, hl, hb, top, bottom;
   };
   std::vector<hull> hulls;
-  double cam[3] = {rt.cx, rt.cy, 0.0};
-  if (ren)
-    if (vtkCamera *c = ren->GetActiveCamera())
-      c->GetPosition(cam);
+  // (the camera in the water's frame: a water with body: is drawn in the world's metres)
+  double cam[3] = {rt.cx, rt.cy, 0.0}, focal[3];
+  rt.frame.camera(ren, cam, focal);
   const auto yaw_of = [](const cvc::physics::quat &q) {
     return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
   };
@@ -1771,10 +1829,7 @@ void tick_wake(cvc::app &app, WaterRT &rt, vtkRenderer *ren, RealizedScene &scen
   // Decision D3: the camera's target, the point the view is about; the camera's own place when the
   // target is off past the near grid (a view toward the horizon).
   double tx = rt.cx, ty = rt.cy;
-  if (vtkCamera *c = ren->GetActiveCamera()) {
-    double f[3], e[3];
-    c->GetFocalPoint(f);
-    c->GetPosition(e);
+  if (double f[3], e[3]; rt.frame.camera(ren, e, f)) { // in the water's frame
     const bool close = std::hypot(f[0] - e[0], f[1] - e[1]) < 0.5 * rt.nearHalf;
     tx = close ? f[0] : e[0];
     ty = close ? f[1] : e[1];
@@ -1897,14 +1952,8 @@ void tick_swash(cvc::app &app, WaterRT &rt, vtkRenderer *ren, double t) {
   in.f["uSwashTime"] = float(t);
   in.f["uSwashLevel"] = float(rt.level);
   in.f["uSwashFoam"] = float(std::max(key(app, rt.shoreFoamKey, 1.0), 0.0));
-  if (vtkCamera *cam = ren ? ren->GetActiveCamera() : nullptr) {
-    vtkNew<vtkMatrix4x4> vcwc;
-    vtkMatrix4x4::Invert(cam->GetModelViewTransformMatrix(), vcwc);
-    std::array<double, 16> &m4 = in.m4["uSwashVCWC"];
-    for (int i = 0; i < 4; ++i)
-      for (int j = 0; j < 4; ++j)
-        m4[i * 4 + j] = vcwc->GetElement(i, j);
-  }
+  if (ren && ren->IsActiveCameraCreated()) // view -> the water's frame (its ground's metres)
+    rt.frame.view_to_local(ren, in.m4["uSwashVCWC"].data());
   if (const std::uint64_t tv = rt.sg->treeVersion(); on && tv != rt.swashTree) {
     rt.swashTree = tv;
     if (auto g = rt.sg->getGraphics(rt.groundId))
@@ -1936,8 +1985,8 @@ void tick_spray(cvc::app &app, WaterRT &rt, vtkRenderer *ren, const ari::WaterQu
   const double count = std::floor(rt.sprayCount * std::clamp(q.spray, 0.0, 1.0));
   const bool can = rt.fft && rt.fft->displacement() && rt.cascades.size() >= 2 && strength > 1e-3 &&
                    spec.wind_speed * oceanSprayGustMax(spec.gustiness) > 9.0 && reach >= 2.0 &&
-                   fadeReach >= 2.0 && count >= 1.0 && rt.shore && rt.shore->grid && ren &&
-                   ren->IsActiveCameraCreated();
+                   fadeReach >= 2.0 && count >= 1.0 && (rt.open || (rt.shore && rt.shore->grid)) &&
+                   ren && ren->IsActiveCameraCreated();
   rt.sprayIdle = can ? 0 : std::min(rt.sprayIdle + 1, kSprayIdle + 1); // bounded: no overflow
   if (can && !mesh->isVisible())
     mesh->setVisible(true);
@@ -1971,12 +2020,26 @@ void tick_spray(cvc::app &app, WaterRT &rt, vtkRenderer *ren, const ari::WaterQu
     rt.sprayShore = rt.shore;
     rt.sprayFetch = fetch;
     std::array<float, kSprayGrid * kSprayGrid> w{};
-    oceanSprayWeights(*rt.shore->grid, fetch.get(), fullFetch, cd.fade_m[sc], gx, gy, cell, w);
+    if (rt.open) // deep everywhere, and no coast for a lee
+      w.fill(rt.depth >= cd.fade_m[sc] ? 1.0f : static_cast<float>(rt.depth / cd.fade_m[sc]));
+    else
+      oceanSprayWeights(*rt.shore->grid, fetch.get(), fullFetch, cd.fade_m[sc], gx, gy, cell, w);
     for (int k = 0; k < kSprayWeights; ++k)
       in.f4["sprayWeight[" + std::to_string(k) + "]"] = {w[4 * k], w[4 * k + 1], w[4 * k + 2],
                                                          w[4 * k + 3]};
   }
   in.f4["sprayGrid"] = {float(gx), float(gy), float(cell), 0.0f};
+  // The plane's pattern at the frame's origin (as the water's uTileOff0..2 and uPatOff): the
+  // cascades' tiles and the gusts' noise, so the spray rises where the whitecaps are drawn.
+  {
+    const double *P = rt.frame.pattern;
+    auto off = [&](std::size_t c, int k) {
+      return c < rt.cascades.size() ? float(frame_wrap(P[k], rt.cascades[c].band.tile_m)) : 0.0f;
+    };
+    in.f4["sprayOffA"] = {off(0, 0), off(0, 1), off(1, 0), off(1, 1)};
+    in.f4["sprayOffB"] = {off(2, 0), off(2, 1), float(frame_wrap_centred(P[0], kNoisePeriod)),
+                          float(frame_wrap_centred(P[1], kNoisePeriod))};
+  }
   // The wind sea's crest over the level: half its significant height, as the water draws it.
   if (fadeSpec.wind_speed != rt.sprayHsU || fadeSpec.fetch != rt.sprayHsF) {
     rt.sprayHsU = fadeSpec.wind_speed;
@@ -2023,11 +2086,34 @@ void tick_spray(cvc::app &app, WaterRT &rt, vtkRenderer *ren, const ari::WaterQu
 
 // ── the frame ────────────────────────────────────────────────────────────────────────────────
 
+// The open sea's far grid: `outer` metres round the camera (cam, in the frame), moved by whole
+// cells of the plane's pattern once the camera is a quarter of the way to its edge.
+void place_open_far(WaterRT &rt, GeometryNode &far, const double cam[3]) {
+  const double *P = rt.frame.pattern;
+  const double cell = 2.0 * rt.outer / std::max(rt.farCells - 1, 1);
+  const double qx = std::round((cam[0] + P[0]) / cell) * cell,
+               qy = std::round((cam[1] + P[1]) / cell) * cell;
+  if (!rt.farPlaced || std::abs(qx - rt.farG[0]) > 0.25 * rt.outer ||
+      std::abs(qy - rt.farG[1]) > 0.25 * rt.outer) {
+    rt.farG[0] = qx;
+    rt.farG[1] = qy;
+  }
+  const double fx = rt.farG[0] - P[0], fy = rt.farG[1] - P[1];
+  if (!rt.farPlaced || fx != rt.fx || fy != rt.fy) {
+    rt.fx = fx;
+    rt.fy = fy;
+    rt.farPlaced = true;
+    far.setPosition(fx, fy, 0.0);
+    far.setShaderUniform3f("uCenter", static_cast<float>(fx), static_cast<float>(fy), 0.0f);
+  }
+}
+
 void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
   auto near = rt.near.lock();
   auto far = rt.far.lock();
   if (!near || !far)
     return;
+  rt.frame.update(ren); // the anchor follows the camera; this frame's matrices
   rt.laps.begin(int(key(app, rt.profileKey, 0.0)),
                 ren ? vtkOpenGLRenderWindow::SafeDownCast(ren->GetRenderWindow()) : nullptr);
   if (rt.physics)
@@ -2167,17 +2253,24 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
   follow_foam_calibration(rt);
   rt.laps.lap("thresholds");
 
-  // The near grid follows the camera by whole cells.
-  double cam[3] = {0.0, 0.0, 0.0};
-  if (vtkCamera *c = ren->GetActiveCamera())
-    c->GetPosition(cam);
-  // (by its coarsest ring's spacing, 4 cells, so every ring's vertices land on their own lattice)
+  // The near grid follows the camera (in the water's frame) by whole cells of the plane's pattern
+  // (by its coarsest ring's spacing, 4 cells, so every ring's vertices land on their own lattice
+  // however the anchor moves).
+  double cam[3] = {0.0, 0.0, 0.0}, focal[3];
+  rt.frame.camera(ren, cam, focal);
+  const double *P = rt.frame.pattern;
   const double snap = 4.0 * rt.cell;
-  const double qx = std::round(cam[0] / snap) * snap, qy = std::round(cam[1] / snap) * snap;
-  if (!rt.placed || std::abs(qx - rt.cx) > 0.25 * rt.nearHalf ||
-      std::abs(qy - rt.cy) > 0.25 * rt.nearHalf) {
-    rt.cx = qx;
-    rt.cy = qy;
+  const double qx = std::round((cam[0] + P[0]) / snap) * snap,
+               qy = std::round((cam[1] + P[1]) / snap) * snap;
+  if (!rt.placed || std::abs(qx - rt.nearG[0]) > 0.25 * rt.nearHalf ||
+      std::abs(qy - rt.nearG[1]) > 0.25 * rt.nearHalf) {
+    rt.nearG[0] = qx;
+    rt.nearG[1] = qy;
+  }
+  if (const double cx = rt.nearG[0] - P[0], cy = rt.nearG[1] - P[1];
+      !rt.placed || cx != rt.cx || cy != rt.cy) {
+    rt.cx = cx;
+    rt.cy = cy;
     rt.placed = true;
     near->setPosition(rt.cx, rt.cy, 0.0);
     near->setShaderUniform3f("uCenter", static_cast<float>(rt.cx), static_cast<float>(rt.cy), 0.0f);
@@ -2188,8 +2281,10 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
     far->setShaderUniform3f("uCutMax", static_cast<float>(rt.cx) + h, static_cast<float>(rt.cy) + h,
                             0.0f);
   }
+  if (rt.open)
+    place_open_far(rt, *far, cam);
 
-  const std::array<double, 3> sun = sun_direction(ren);
+  const std::array<double, 3> sun = sun_direction(ren, rt.frame);
   const float amp = static_cast<float>(spec.wave_amp);
   const double fixedBias = key(app, rt.biasKey, -1.0); // >= 0 fixes the threshold by hand
   const float bias = static_cast<float>(
@@ -2233,6 +2328,19 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
   }
   near->setShaderUniformf("uFoamDetail", 1.0f);
   far->setShaderUniformf("uFoamDetail", 0.0f); // the far grid: the mean cover only
+  // The plane's pattern at the frame's origin (none on an unanchored water): each cascade's tile
+  // offset and the noise's, wrapped in double so the GPU keeps them precise; and under a tangent
+  // plane the body's surface (NodeFrame::bend).
+  float tileOff[3][2] = {};
+  for (std::size_t c = 0; c < rt.cascades.size() && c < 3; ++c)
+    for (int k = 0; k < 2; ++k)
+      tileOff[c][k] = static_cast<float>(frame_wrap(P[k], rt.cascades[c].band.tile_m));
+  const float patOff[2] = {static_cast<float>(frame_wrap_centred(P[0], kNoisePeriod)),
+                           static_cast<float>(frame_wrap_centred(P[1], kNoisePeriod))};
+  const bool tangent = rt.frame.anchor == NodeFrame::Anchor::tangent;
+  const float bend[3] = {tangent ? static_cast<float>(rt.frame.bend[0]) : 0.0f,
+                         tangent ? static_cast<float>(rt.frame.bend[1]) : 0.0f,
+                         tangent ? static_cast<float>(rt.frame.bend[2]) : 0.0f};
   for (GeometryNode *g : {near.get(), far.get()}) {
     OceanWind::apply(*g, wind);
     if (rt.foam)
@@ -2260,6 +2368,11 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
     g->setShaderUniformf("uShore", shoreFoam);
     g->setShaderUniformf("uShoreTime", static_cast<float>(t));
     g->setShaderUniformf("uTime", static_cast<float>(t));
+    g->setShaderUniform3f("uTileOff0", tileOff[0][0], tileOff[0][1], 0.0f);
+    g->setShaderUniform3f("uTileOff1", tileOff[1][0], tileOff[1][1], 0.0f);
+    g->setShaderUniform3f("uTileOff2", tileOff[2][0], tileOff[2][1], 0.0f);
+    g->setShaderUniform3f("uPatOff", patOff[0], patOff[1], 0.0f);
+    g->setShaderUniform3f("uBend", bend[0], bend[1], bend[2]);
   }
   rt.laps.lap("uniforms");
   tick_spray(app, rt, ren, q, spec, fadeSpec, cd, wind.wind, bias, ramp, cam, sun, t);
@@ -2270,29 +2383,42 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
 std::shared_ptr<GraphicsNode> realize_water(SceneGraph &sg, const ari::SceneNode &n,
                                             GraphicsNode *parent, RealizedScene &out,
                                             std::vector<std::string> *warnings) {
-  std::shared_ptr<GraphicsNode> group = parent ? parent->createChild(n.id) : sg.addGraphics(n.id);
+  auto rt = std::make_shared<WaterRT>();
+  // Where it draws (node_frame.h): its group takes the node's transform, and its meshes go under
+  // the group's frame, in the plane's metres (metres_per_unit:, anchor:).
+  rt->frame.read(n, "water", warnings);
+  std::shared_ptr<GraphicsNode> group = rt->frame.build(sg, parent, n.id);
+  std::shared_ptr<GraphicsNode> frameNode = rt->frame.frame.lock();
+  if (!group || !frameNode)
+    return group;
   group->setContributesToSceneBounds(false); // the ground frames the view (see the meshes below)
   // Its ground is its ground: node alone; world: makes it one of that scene world's nodes, as on
-  // any node (ARIADNE_SPEC.md 9.6, 9.11).
+  // any node (ARIADNE_SPEC.md 9.6, 9.11). Without one it is the open sea, `depth` metres deep.
   const std::string groundId = n.props.str("ground");
-  auto hf = out.height_fields.find(groundId);
-  if (groundId.empty() || hf == out.height_fields.end() || !hf->second || hf->second->rows() < 2 ||
-      hf->second->cols() < 2) {
-    if (warnings)
-      warnings->push_back(
-          "ari: water '" + n.id + "': " +
-          (groundId.empty() ? std::string("no ground:") : "no height field '" + groundId + "'") +
-          " (ground: names a generated_world or height-field node" +
-          (groundId.empty() && !n.props.str("world").empty()
-               ? "; world: names the scene world the water is in, not its ground)"
-               : ")"));
-    return group;
+  if (!groundId.empty()) {
+    auto hf = out.height_fields.find(groundId);
+    if (hf == out.height_fields.end() || !hf->second || hf->second->rows() < 2 ||
+        hf->second->cols() < 2) {
+      if (warnings)
+        warnings->push_back("ari: water '" + n.id + "': no height field '" + groundId +
+                            "' (ground: names a generated_world or height-field node; without "
+                            "ground: the water is the open sea)");
+      return group;
+    }
+    rt->ground = hf->second;
+    // The coast is the ground's where the ground is: a water on a ground is not anchored.
+    if (rt->frame.anchor != NodeFrame::Anchor::none) {
+      if (warnings)
+        warnings->push_back("ari: water '" + n.id +
+                            "': anchor: is for the open sea (no ground:); none kept");
+      rt->frame.anchor = NodeFrame::Anchor::none;
+    }
   }
+  rt->open = !rt->ground;
+  rt->depth = std::max(n.props.num("depth", 1000.0), 0.01);
   cvc::app &app = sg.appContext();
-  auto rt = std::make_shared<WaterRT>();
   rt->node = n;
   rt->prefix = sg.getStatePrefix();
-  rt->ground = hf->second;
   rt->level = n.props.num("level", 0.0);
   rt->nearHalf = std::max(n.props.num("near", 192.0), 16.0);
   rt->swash = n.props.num("swash", 1.0) != 0.0; // the swash on the ground node's meshes
@@ -2332,14 +2458,22 @@ std::shared_ptr<GraphicsNode> realize_water(SceneGraph &sg, const ari::SceneNode
   rt->tierKey = ari::resolve_bind(pref, "quality.tier"); // the scene's (AriRuntime's loop)
   rt->scaleKey = ari::resolve_bind(pref, "quality.scale");
 
-  const cvc::height_field &g = *rt->ground;
   rt->outer = std::max(n.props.num("outer", 6000.0), 0.0);
   rt->farCells = std::clamp(static_cast<int>(n.props.num("far_cells", 160.0)), 2, 1024);
-  const double m = ari::water_rim_is_sea(g, rt->level) ? rt->outer : 0.0;
-  auto far = std::dynamic_pointer_cast<GeometryNode>(
-      group->createChild<GeometryNode>("far", flat_grid(app, rt->farCells, g.x0() - m, g.y0() - m,
-                                                        g.max_x() + m, g.max_y() + m, rt->level)));
-  auto near = std::dynamic_pointer_cast<GeometryNode>(group->createChild<GeometryNode>(
+  // The far grid: over the ground (and `outer` metres past it when its rim is sea), or the open
+  // sea's `outer` metres round the camera (place_open_far moves it).
+  std::array<double, 4> fe{-rt->outer, -rt->outer, rt->outer, rt->outer};
+  if (rt->ground) {
+    const cvc::height_field &g = *rt->ground;
+    const double m = ari::water_rim_is_sea(g, rt->level) ? rt->outer : 0.0;
+    fe = {g.x0() - m, g.y0() - m, g.max_x() + m, g.max_y() + m};
+  } else if (rt->outer < 1.0) {
+    rt->outer = 1.0;
+    fe = {-1.0, -1.0, 1.0, 1.0};
+  }
+  auto far = std::dynamic_pointer_cast<GeometryNode>(frameNode->createChild<GeometryNode>(
+      "far", flat_grid(app, rt->farCells, fe[0], fe[1], fe[2], fe[3], rt->level)));
+  auto near = std::dynamic_pointer_cast<GeometryNode>(frameNode->createChild<GeometryNode>(
       "near", tensor_grid(app, ring_coords(rt->cell, rt->ring1, rt->ring2, rt->nearHalf),
                           ring_coords(rt->cell, rt->ring1, rt->ring2, rt->nearHalf), rt->level)));
   if (!far || !near) {
@@ -2372,7 +2506,7 @@ std::shared_ptr<GraphicsNode> realize_water(SceneGraph &sg, const ari::SceneNode
   rt->sprayCount = std::clamp(static_cast<int>(n.props.num("spray_count", 8000.0)), 0, 65536);
   if (rt->sprayCount > 0) {
     auto mesh = std::dynamic_pointer_cast<GeometryNode>(
-        group->createChild<GeometryNode>(n.id + "_spray", oceanSprayMesh(app, rt->sprayCount)));
+        frameNode->createChild<GeometryNode>(n.id + "_spray", oceanSprayMesh(app, rt->sprayCount)));
     if (mesh) {
       mesh->setUseBounds(false);
       mesh->setContributesToSceneBounds(false);
@@ -2394,8 +2528,27 @@ std::shared_ptr<GraphicsNode> realize_water(SceneGraph &sg, const ari::SceneNode
   // Its water.sea and the scene's shown_clock, empty: its own sea and time until a host's (OW5q).
   ari::scene_water_seed_follow(app, n, pref);
   // `body:`: the water's field in the scene's physics world, over the same ground (whose shared
-  // height field a regenerated world overwrites in place: the runtime sees its new heights).
-  if (n.body.present) {
+  // height field a regenerated world overwrites in place: the runtime sees its new heights). The
+  // physics is in the world's metres, so the wake and the hulls are drawn on a water that is too:
+  // on a ground, unanchored, unscaled and untransformed.
+  bool metric = rt->frame.mpu == 1.0 && rt->frame.anchor == NodeFrame::Anchor::none;
+  if (n.has_transform)
+    for (int k = 0; k < 3; ++k)
+      metric = metric && n.position[k] == 0.0f && n.rotation[k] == 0.0f && n.scale[k] == 1.0f;
+  if (parent) {
+    const vtkSmartPointer<vtkMatrix4x4> pw = parent->getWorldTransform();
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j)
+        metric = metric && pw->GetElement(i, j) == (i == j ? 1.0 : 0.0);
+  }
+  if (n.body.present && (!rt->ground || !metric)) {
+    if (warnings)
+      warnings->push_back("ari: water '" + n.id + "': body: " +
+                          (!rt->ground ? std::string("wants a ground: (its field is over it)")
+                                       : std::string("wants a water in the world's metres "
+                                                     "(no transform, metres_per_unit or anchor)")) +
+                          "; the sea is drawn without its physics");
+  } else if (n.body.present) {
     std::shared_ptr<const cvc::height_field> ground = rt->ground;
     rt->physics =
         std::make_unique<cvc::ariadne::WaterRuntime>(app, n, pref, [ground]() { return ground; });
