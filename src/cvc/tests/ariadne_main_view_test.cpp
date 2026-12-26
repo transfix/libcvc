@@ -1220,6 +1220,95 @@ windows:
   EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.a_n.attention"), "");
 }
 
+// F2 a component's window opened while another application has the focus asks for attention for
+// the application that loads it, and a click on that window gives that application the focus and
+// clears its mark: the windows, the marks and the focus name the same application.
+TEST(AriadneMainView, AComponentsWindowClickedClearsItsApplicationsMark) {
+  Shell s("ariadne_main_view_sh20_component_mark", true, kKeyShellDoc);
+  write_doc(s.dir, "part.ari", R"(meta: { name: Part, min_libcvc: "0.0.0" }
+windows:
+  - window: Part plain
+    id: plain
+    visible_when: (= (state-get "ask") "1")
+    children:
+      - text: plain
+)");
+  std::string doc = kKeyApp;
+  doc.replace(doc.find("{who}"), 5, "a");
+  doc += "  - load: part.ari\n    as: n\n";
+  ASSERT_TRUE(s.open("a", write_doc(s.dir, "keys_a.ari", doc).generic_string()));
+  ASSERT_TRUE(s.until([&] { return s.scene_of("a") == "1"; }));
+  ASSERT_TRUE(s.open_keys("b"));
+  s.click_window("b");
+  s.key("X"); // input since a opened: a may not take the focus
+  s.frame();
+  ASSERT_EQ(s.focus(), "includes.b");
+  ASSERT_EQ(s.run_in("a", "(state-set \"includes.n.ask\" \"1\")"), "");
+  ASSERT_TRUE(s.until([&] { return s.be.has_window("Part plain"); }, 10));
+  ASSERT_TRUE(s.until([&] { return s.attention("a") == "1"; })) << "a's, not its component's";
+  s.click_window("Part plain");
+  EXPECT_EQ(s.focus(), "includes.a");
+  EXPECT_EQ(s.focus_on(), "window");
+  EXPECT_TRUE(s.until([&] { return s.attention("a") == "0"; })) << s.attention("a");
+  EXPECT_FALSE(s.marked("a"));
+}
+
+// F0 after a picture's full screen the window that takes the focus again comes back under the
+// opening sheet, which is still asking: the sheet is lifted back over it in the same frame.
+TEST(AriadneMainView, TheSheetStaysOverAWindowComingBackFromFullScreen) {
+  Shell s("ariadne_main_view_sh20_fullscreen_sheet", true,
+          R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+front: shell.front
+main_window:
+  bind: shell.settings.main_window
+  show: color
+  override: always
+root:
+  - mounts: shell.apps
+    grants:
+      grant: [extend.tray, extend.settings, request.main_view, delegate.keys]
+      ask: [delegate.pointer]
+    opening: { bind: shell.settings.opening }
+)");
+  // Its windows carry the badge of a document from a file (SH14) after their titles.
+  const auto title = [&](const std::string &starts) {
+    for (const std::string &w : s.be.windows)
+      if (w.rfind(starts, 0) == 0)
+        return w;
+    return std::string();
+  };
+  ASSERT_TRUE(s.open("a", s.picture_uri));
+  ASSERT_TRUE(s.until([&] { return !title("Pictures").empty(); }));
+  const std::string pictures = title("Pictures");
+  const std::string pointer =
+      write_doc(s.dir, "pointer.ari", R"(meta: { name: Pointer, min_libcvc: "0.0.0" }
+requires: [delegate.pointer]
+root:
+  - text: pointer
+)")
+          .generic_string();
+  put(s.app, "ui.shell.shell.apps.p.uri", pointer);
+  ASSERT_TRUE(s.until([&] { return !title("Open Pointer?").empty(); }));
+  const std::string sheet = title("Open Pointer?");
+  s.click_window(pictures);
+  ASSERT_EQ(s.focus(), "includes.a");
+  ASSERT_TRUE(s.until([&] { return s.be.logged("lift:" + sheet); })) << "lifted over it";
+  s.be.picture = true;
+  ASSERT_TRUE(s.until([&] { return !s.be.has_window(pictures); })) << "full screen";
+  s.frame();
+  s.be.log.clear();
+  s.be.leave = true;
+  ASSERT_TRUE(s.until([&] { return s.be.has_window(pictures); })) << "back";
+  const auto at = [&](const std::string &e) {
+    return std::find(s.be.log.begin(), s.be.log.end(), e) - s.be.log.begin();
+  };
+  const auto n = static_cast<std::ptrdiff_t>(s.be.log.size());
+  ASSERT_LT(at("focus:" + pictures), n) << "it takes the focus again";
+  EXPECT_LT(at("focus:" + pictures), at("lift:" + sheet)) << "and the sheet comes back over it";
+  EXPECT_LT(at("lift:" + sheet), n);
+  EXPECT_EQ(peek(s.app, "ui.shell.shell.apps.p.status"), "asking");
+}
+
 // F4 the windows come back after a picture's full screen as they were: the window that had the
 // focus has it again, and the main view keeps it, though the backend focuses each window as it
 // appears (as ImGui does).

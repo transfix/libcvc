@@ -2503,6 +2503,42 @@ TEST(AriadneFtxuiHosted, TheMainViewsFocusLeavesNoFieldFocused) {
   EXPECT_EQ(val(t.app, "user"), "ab") << "no field has the keys";
 }
 
+// SH20 F3 hosted (tvision): a press on a field of the main view's own (on the host's desktop) gives
+// the main view the focus, and the field keeps the keyboard: the main view's taking the focus
+// blurs only a window's field.
+TEST(AriadneFtxuiHosted, APressOnTheMainViewsFieldKeepsItFocused) {
+  REQUIRE_FTXUI();
+  Term t(group({input_text("Note", "note"), window("A", {input_text("User", "user")})}),
+         hosted_opts());
+  ASSERT_TRUE(t.be.hosted_root());
+  t.be.render_window("A", 30, 4);
+  t.be.set_window_focus("A", ""); // the user is in A
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Tab"));
+  for (const char c : std::string("ab"))
+    t.be.feed_window(t.rt, "A", TermEvent::text_event(std::string(1, c)));
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Return"));
+  t.draw();
+  ASSERT_EQ(val(t.app, "user"), "ab");
+  ASSERT_FALSE(t.rt.focus_on_main());
+  // As tvision feeds a press on its desktop's view: App::getEvent says so, tell_focus reports no
+  // window, and the press reaches the field.
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Note: [", x, y)) << t.screen;
+  t.be.main_view_pressed();
+  t.be.set_window_focus("", "");
+  const int fx = x + 7; // in the field, past its label
+  t.be.feed_window(t.rt, "", TermEvent::mouse_event(TermEvent::Mouse::Press, fx, y));
+  t.be.feed_window(t.rt, "", TermEvent::mouse_event(TermEvent::Mouse::Release, fx, y));
+  t.draw();
+  t.draw();
+  EXPECT_TRUE(t.rt.focus_on_main());
+  t.be.feed_window(t.rt, "", TermEvent::text_event("x"));
+  t.be.feed_window(t.rt, "", TermEvent::key_event("Return"));
+  t.draw();
+  EXPECT_EQ(val(t.app, "note"), "x") << "the field clicked has the keys\n" << t.screen;
+  EXPECT_EQ(val(t.app, "user"), "ab");
+}
+
 // §5.10 on the tvision desktop: Enter in a window's field presses that window's default button.
 TEST(AriadneFtxuiHosted, EnterInAFieldPressesItsWindowsDefault) {
   REQUIRE_FTXUI();
@@ -5486,11 +5522,11 @@ TEST(AriadneFtxuiShell, HostedAMainViewPressAsksTheHostToSelectNoWindow) {
 
 // SH20 F1 hosted (tvision): the host's answer to the Runtime's own ask for the main view is no
 // press on it. An application given the focus with no window of its own open keeps it.
-TEST(AriadneFtxuiShell, HostedTheHostsAnswerToTheRuntimesAskIsNoPress) {
-  REQUIRE_FTXUI();
-  if (!AppRuntime::have_yaml())
-    GTEST_SKIP() << "libcvc built without yaml-cpp";
-  TypistShell s("ariadne_ftxui_sh20_hosted_answer", hosted_opts());
+namespace {
+// Hosted (tvision), Beta focused, Alpha closed, then (app-focus "a"): a has the focus on no window
+// of its own, and the host has taken the Runtime's ask for the main view and answered it (its
+// focus on no window).
+void focus_a_on_no_window(TypistShell &s) {
   const auto id_of = [&](const std::string &title) {
     for (const FtxuiBackend::HostedWindow &w : s.be.hosted_windows())
       if (w.title == title)
@@ -5516,8 +5552,33 @@ TEST(AriadneFtxuiShell, HostedTheHostsAnswerToTheRuntimesAskIsNoPress) {
   s.be.set_window_focus("", "");
   for (int i = 0; i < 3; ++i)
     s.frame();
+}
+} // namespace
+
+TEST(AriadneFtxuiShell, HostedTheHostsAnswerToTheRuntimesAskIsNoPress) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_hosted_answer", hosted_opts());
+  ASSERT_NO_FATAL_FAILURE(focus_a_on_no_window(s));
   EXPECT_EQ(s.get("ariadne.focus"), "includes.a") << "the answer is no press on the main view";
   EXPECT_EQ(s.get("ariadne.focus_on"), "none");
+}
+
+// SH20 F3 hosted (tvision): after that answer the host reports no window already, and a press on
+// its bare desktop reaches the Runtime all the same (tvision says so, main_view_pressed): the main
+// view takes the focus.
+TEST(AriadneFtxuiShell, HostedADesktopPressAfterTheAnswerTakesTheMainView) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  TypistShell s("ariadne_ftxui_sh20_hosted_press_after", hosted_opts());
+  ASSERT_NO_FATAL_FAILURE(focus_a_on_no_window(s));
+  ASSERT_EQ(s.get("ariadne.focus_on"), "none");
+  s.be.main_view_pressed();      // App::getEvent's press on the bare desktop
+  s.be.set_window_focus("", ""); // and tell_focus's report, no window as before
+  ASSERT_TRUE(s.until([&] { return s.get("ariadne.focus_on") == "main"; }))
+      << s.get("ariadne.focus") << " " << s.get("ariadne.focus_on");
 }
 
 // SH20 F2 an application asking for attention has the mark beside its name in the bar, outside

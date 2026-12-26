@@ -4,9 +4,11 @@
 # The keyboard focus on a real terminal (docs/roadmap/ARIADNE_SHELL_SH20.md F3, F4): DOC
 # (desktop_focus.ari) runs with `ari run --backend BACKEND` (ftxui or tvision) in a 100x30 tmux
 # pane, and the test types SGR mouse reports at a cell, as a terminal does for a click there.
-#   1. A press on the bare desktop, over no window: ariadne.focus_on is "main" (tvision selects a
-#      window as it opens, so this comes first). On tvision this settles that the desktop's press
-#      reaches the document though tvision keeps a window current.
+#   1. A press on the bare desktop, over no window: ariadne.focus_on is "main". It waits for the
+#      focus the document starts with first: on tvision "window", the one tvision selects as it
+#      inserts it, which the Runtime takes at tvision's next report (a press before that report
+#      would race it); on FTXUI "main". On tvision this settles that the desktop's press reaches
+#      the document though tvision keeps a window current.
 #   2. A click on the window "Where": "window"; the bare desktop again: "main".
 #   3. Where clicked, then the menu Pick and its item Mark it, whose box is over the bare desktop:
 #      the item runs, and the focus stays on the window (a menu moves no focus).
@@ -83,7 +85,10 @@ holds() {
   grep -qF -- "focus: $1" <<<"$(screen)"
 }
 
-wait_for "focus: " && wait_for "Shut" || fail "the windows never opened"
+wait_for "focus: " && wait_for "Shut" && wait_for "Pick" || fail "the windows never opened"
+start=main # the focus the document starts with (step 1)
+if [ "$backend" = tvision ]; then start=window; fi
+wait_for "focus: $start" || fail "the focus never settled where it starts: $start"
 desktop
 wait_for "focus: main" || fail "a press on the bare desktop did not give the main view the focus"
 click_on "focus: "

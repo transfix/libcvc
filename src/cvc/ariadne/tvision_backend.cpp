@@ -1069,6 +1069,8 @@ void App::getEvent(TEvent &ev) {
         over = dynamic_cast<ContentWindow *>(v) && (v->state & sfVisible) &&
                v->getBounds().contains(at);
       host_.main_focus = !over;
+      if (!over) // the Runtime hears it, whatever window tvision reported before (none too)
+        host_.be.main_view_pressed();
       host_.dirty = true;
     }
   }

@@ -6809,9 +6809,13 @@ bool FtxuiBackend::take_main_view_focus() {
 
 void FtxuiBackend::focus_main_view() {
   Impl &m = *m_;
-  // The field it leaves commits on the next walk; keys typed after reach no window's field. Hosted,
-  // the host selects no window, then says so (set_window_focus).
-  m.set_focus("");
+  // A window's field loses the focus, and commits on the next walk; keys typed after reach no
+  // window's field. A field of the main view's own (outside every window: hosted, on the host's
+  // desktop, where a press on it gave the main view the focus) keeps it. Hosted, the host selects
+  // no window, then says so (set_window_focus).
+  const Impl::Item *field = m.focused.empty() ? nullptr : m.find_item(m.last, m.focused);
+  if (!field || !field->win.empty())
+    m.set_focus("");
   if (m.opt.hosted) {
     m.main_focus_asked = true;
     return;
@@ -6820,6 +6824,8 @@ void FtxuiBackend::focus_main_view() {
 }
 
 bool FtxuiBackend::main_view_focused() { return std::exchange(m_->main_focused_once, false); }
+
+void FtxuiBackend::main_view_pressed() { m_->main_focused_once = true; }
 
 bool FtxuiBackend::begin_menu_with(const char *label, const MenuItemLook &look) {
   m_->attention_next = look.attention;
@@ -7447,6 +7453,7 @@ void FtxuiBackend::set_window_focus(const std::string &, const std::string &) {}
 bool FtxuiBackend::take_main_view_focus() { return false; }
 void FtxuiBackend::focus_main_view() {}
 bool FtxuiBackend::main_view_focused() { return false; }
+void FtxuiBackend::main_view_pressed() {}
 bool FtxuiBackend::begin_menu_with(const char *label, const MenuItemLook &) {
   return begin_menu(label);
 }

@@ -4505,8 +4505,9 @@ struct Runtime::Impl {
   int activate_app(const std::string &sub);
   bool may_take_focus(const std::string &sub) const;
   // F2 the application a scope's input and windows count for: app_of's, but a load: that is no
-  // application (it has no menubar: of its own, §5.25) is a module, part of the application (or
-  // document) that loads it.
+  // application (no menubar: of its own, §5.25, and no delegate.keys) is a module, part of the
+  // application (or document) that loads it. The focus rules use it throughout: the windows, the
+  // attention marks, the input and the history all name the same application.
   std::string focus_app_of(const std::string &scope) const;
   std::set<std::string> load_components_; // those load:s' scopes
   bool fullscreen_was_ = false;           // F4 the frame before this one was the fullscreen view's
@@ -4531,7 +4532,7 @@ struct Runtime::Impl {
   std::optional<std::string> hover_scope_, keyboard_scope_;
   void note_window(Backend &b, const std::string &backend_id, const std::string &raise_path) {
     const std::string scope = current_prefix();
-    FocusWin w{backend_id, raise_path, app_of(scope)};
+    FocusWin w{backend_id, raise_path, focus_app_of(scope)};
     if (focus_window_ && focus_window_->raise_path == raise_path)
       focus_window_->backend_id = backend_id; // one the Runtime raised before it was drawn
     bool known = false;
@@ -6415,13 +6416,17 @@ void Runtime::Impl::emit_node(const Widget &w) {
     }
     // F4 the windows coming back after the fullscreen view: the one the Runtime treats as focused
     // takes the focus again, and the others come back without it (a backend would focus each as it
-    // appears).
+    // appears). F0 the sheet and the ask, drawn after the document's windows, are lifted back over
+    // the one that takes it, as when a window takes the focus.
     if (!raise && !lift && fullscreen_was_ && showing && !w.modal) {
       if (!modal_active() && focus_on_ == FocusOn::Window && focus_window_ &&
-          focus_window_->raise_path == raise_path)
+          focus_window_->raise_path == raise_path) {
         raise = true;
-      else
+        if (!is_prompt_raise(raise_path))
+          lift_prompt_over();
+      } else {
         b.next_window_unfocused();
+      }
     }
     if (raise)
       b.focus_next_window();
@@ -8924,11 +8929,12 @@ void Runtime::Impl::plan_windows_menu() {
   windows_menu = std::move(p);
   mounts_widgets_ = std::move(mounts);
   load_grants_ = std::move(loads);
-  // SH20 F2 a load: that is no application (§5.25: one with a menubar: of its own is) is a module
-  // of the application or document that loads it.
+  // SH20 F2 a load: that is no application is a module of the application or document that loads
+  // it. One is an application when it has a menubar: of its own (§5.25) or takes keys of its own
+  // (ARIADNE_SHELL.md 4.6: delegate.keys, which go to the focused application).
   load_components_.clear();
   for (const auto &[inner, g] : load_grants_) {
-    bool application = false;
+    bool application = g && g->holds("delegate.keys");
     for (const WindowsMenuPlan::App &a : windows_menu.apps)
       application = application || a.scope == inner;
     if (!application)
@@ -9052,7 +9058,7 @@ void Runtime::Impl::emit_windows_menu_items() {
       FocusWin w{std::string(), raise_path, std::string()};
       const std::size_t tree =
           raise_path.rfind(std::string(cvc::state::SEPARATOR) + "tree" + cvc::state::SEPARATOR);
-      w.app = app_of(tree == std::string::npos ? std::string() : raise_path.substr(0, tree));
+      w.app = focus_app_of(tree == std::string::npos ? std::string() : raise_path.substr(0, tree));
       for (const auto &[id, drawn] : last_frame_windows_)
         if (drawn.raise_path == raise_path)
           w = drawn;
@@ -18833,7 +18839,8 @@ std::string Runtime::front_scene() const { return m_->front_scene(); }
 std::string Runtime::focus() const { return m_->focused_app_; }
 bool Runtime::focus_on_main() const { return m_->focus_on_ == Impl::FocusOn::Main; }
 bool Runtime::has_focus(const std::string &scope) const {
-  return m_->focused_app_.empty() ? m_->app_of(scope).empty() : path_under(scope, m_->focused_app_);
+  return m_->focused_app_.empty() ? m_->focus_app_of(scope).empty()
+                                  : path_under(scope, m_->focused_app_);
 }
 bool Runtime::main_view_has_keys() const { return m_->main_keys_.load(); }
 void Runtime::set_scene_shaders(bool on) { m_->scene_shaders = on; }
