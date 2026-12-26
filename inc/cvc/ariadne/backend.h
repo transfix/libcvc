@@ -684,6 +684,11 @@ public:
   // the whole window under every window (its colour first, so a picture's margins and a picture not
   // yet loaded show it). Default: nothing, so the main view shows.
   virtual void draw_main_window(const MainWindowDraw &mw) { (void)mw; }
+  // ARIADNE_SHELL.md 4.14 the main view's frame rate (" 60.0 fps", frame_rate.h), once a frame
+  // after draw_main_window while the user's `fps` leaf is on: drawn in the main window's top-right
+  // corner, below the menu bar, in a monospace font, over the main window and under every window
+  // and menu, taking no input. Default: nothing.
+  virtual void draw_frame_rate(const std::string &text) { (void)text; }
 
   // ARIADNE_SHELL.md 4.14 a titled section of a settings window (an application's page): true when
   // its content is to be drawn now, closed with end_section(). The default draws a rule and the

@@ -479,6 +479,20 @@ std::vector<std::string> face_candidates(const std::string &main, unsigned style
   return out;
 }
 
+// ARIADNE_SHELL.md 4.14 the UI's monospace face, the frame-rate overlay's (uiMonoFont), loaded
+// under this name beside the UI font, not merged into it: the bundled DejaVu Sans Mono, else
+// ImGui's own scalable face, which is monospace too.
+const char *const kMonoName = "cvc-ui-mono";
+
+void load_mono_font(ImGuiIO &io) {
+  ImFontConfig cfg;
+  std::snprintf(cfg.Name, sizeof cfg.Name, "%s", kMonoName);
+  const std::string path = detail::bundled_ui_font("DejaVuSansMono.ttf");
+  if (!path.empty() && io.Fonts->AddFontFromFileTTF(path.c_str(), 0.0f, &cfg))
+    return;
+  io.Fonts->AddFontDefaultVector(&cfg);
+}
+
 // The UI font, then (setUiFontFallbacks) the fonts it falls back on, merged under it; then each
 // of its faces found beside it (face_candidates), with the same fallbacks under each.
 // ImGui then rasterises everything with FreeType: a font source can't take another loader than
@@ -491,6 +505,7 @@ void load_ui_font(ImGuiIO &io, const ui_font &font) {
   const std::string main = load_main_font(io, font);
   if (font.fallbacks)
     merge_fallbacks(io, main);
+  load_mono_font(io); // after the UI font's fallbacks, which merge under the font added last
   if (main.empty())
     return;
   for (unsigned style = 1; style <= 3; ++style) {
@@ -1412,6 +1427,15 @@ ImFont *ImGuiOverlay::uiFontFace(ImGuiIO &io, unsigned style) {
   return nullptr;
 }
 
+ImFont *ImGuiOverlay::uiMonoFont(ImGuiIO &io) {
+  if (!io.Fonts)
+    return nullptr;
+  for (ImFont *f : io.Fonts->Fonts)
+    if (f && std::strcmp(f->GetDebugName(), kMonoName) == 0)
+      return f;
+  return nullptr;
+}
+
 void ImGuiOverlay::setUiFontMemory(cvc::app &app, const void *ttf, int len, bool compressed) {
   ui_font_settings &s = app.slot<ui_font_settings>();
   std::lock_guard<std::mutex> lock(s.m);
@@ -1437,6 +1461,7 @@ void ImGuiOverlay::setUiFontFallbacks(cvc::app &, bool) {}
 void ImGuiOverlay::loadUiFonts(cvc::app &, ImGuiIO &) {}
 void ImGuiOverlay::setUiFontMemory(cvc::app &, const void *, int, bool) {}
 ImFont *ImGuiOverlay::uiFontFace(ImGuiIO &, unsigned) { return nullptr; }
+ImFont *ImGuiOverlay::uiMonoFont(ImGuiIO &) { return nullptr; }
 void ImGuiOverlay::setDrawCallback(std::function<void()>) {}
 void ImGuiOverlay::setSceneDrawCallback(std::function<void()>) {}
 ImGuiContext *ImGuiOverlay::imguiContext() const { return nullptr; }

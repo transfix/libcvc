@@ -7730,6 +7730,7 @@ main_window:
 | `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
 | `gradient.angle` | degrees, as CSS's `linear-gradient`: 0 runs from bottom to top, 90 from left to right | 180 |
 | `override` | `never`, `ask`, `always`: whether an application may take the main window over | `ask` |
+| `fps` | `1` / `0`: the main view's frame rate in the main window's top-right corner (below); the user's, never a literal field of the block | `0` |
 
 - **`scene`** leaves the main view to show, as a document without the block has it. A document with
   a `main_window:` and no `scene:` of its own keeps the host's own stage (arigl's grid and axes) as
@@ -7786,6 +7787,15 @@ main_window:
   FTXUI backend in hosted mode, draws it as its desktop (the background body, window `""`).
 - **Only the outermost document's** block is read. A mounted document's `main_window:` and `front:`
   are ignored with a warning: it changes what the main window shows only by taking it over.
+- **The frame rate.** While `fps` is on, the backend draws the main view's frame rate
+  (` 60.0 fps`) at the main window's top right, below the menu bar, in a monospace face: over the
+  main window and the main view, under every window and menu, taking no input
+  (`Backend::draw_frame_rate`). It is measured on the host's frame clock (`Runtime::frame_clock`,
+  one tick a drawn frame, or the time the host pinned), counted over a quarter of a second and
+  smoothed (`FrameRateMeter`, [`frame_rate.h`](../inc/cvc/ariadne/frame_rate.h)), never on a
+  document's ticks. A terminal's frame is a repaint. `ariadne.main_window.fps` holds the number
+  (one decimal, as text) while it is shown, and is empty otherwise; it is read-only: the Runtime
+  puts back any other write at the next frame. A LOOK (`app-set-main-window`) cannot name `fps`.
 
 **Taking the main window over.** `front: <key>` names the key that holds the application in the
 main view, by its id (a `mounts:` entry's `as`, a `load:`'s mount id). Writing it is how an

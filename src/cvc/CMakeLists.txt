@@ -2001,6 +2001,8 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
 # What the main window shows (ARIADNE_SHELL.md 4.14, main_window:): its leaves and its geometry.
 list(APPEND SOURCE_FILES ariadne/main_window.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
+# The main view's frame rate as the main window's fps overlay shows it (ARIADNE_SHELL.md 4.14).
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/frame_rate.h)
 # A canvas's geometry layer (docs/roadmap/ARIADNE_CANVAS.md, CV1): the display list in state,
 # its shapes' geometry, hit testing and a coverage rasterizer. GL-free.
 list(APPEND SOURCE_FILES ariadne/canvas.cpp ariadne/canvas_path.cpp ariadne/canvas_raster.cpp)

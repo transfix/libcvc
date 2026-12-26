@@ -1891,6 +1891,7 @@ The shell's Settings window has a page of its own:
 | *Refuse unsigned documents* | off | an unsigned document from a file or the network is not opened (4.12) |
 | *Main window* | a 3D scene | or a picture, a video, a colour, or a gradient at an angle (4.14) |
 | *Applications may take over the main window* | ask me | or always, or never (4.4, 4.14) |
+| *FPS* | off | the main view's frame rate in the main window's top-right corner (4.14) |
 | Trusted publishers | none | the publishers the user chose to always trust, each removable (4.12) |
 | Each application's *Permissions...* | its defaults | its grants, its budget, and holding its world (4.4, 4.5, 4.11) |
 | Each application's own page | while it runs | the settings it adds when it loads (4.14) |
@@ -2077,6 +2078,7 @@ main_window:
 | `gradient.at.<i>` | where colour `i` sits along the gradient, 0..1 | spread evenly |
 | `gradient.angle` | degrees, as CSS's `linear-gradient` takes them: 0 runs from bottom to top, 90 from left to right | 180 |
 | `override` | `never`, `ask`, `always` | `ask` |
+| `fps` | `1` / `0`: the main view's frame rate in the top-right corner (below) | `0` |
 
 - **Literal.** A document without settings writes the fields in the block itself (`show: gradient`,
   `gradient: { angle: 135, colors: ["#2b3a55", "#0b0f18"] }`) and leaves out `bind:`.
@@ -2098,6 +2100,35 @@ main_window:
 - **Themes** (*designed, not built*): [ARIADNE_THEMES.md](ARIADNE_THEMES.md) adds an *Appearance*
   section above this one (a theme's colours, style and fonts, dark, light or following the system)
   and `show: theme`, the chosen theme's own look for the main window; SH18b's LOOK refuses it too.
+- **The frame rate** (Joe, 2026-12-26: an *FPS* checkbox in the shell's display settings, and the
+  live frame rate of the main rendering in the top right, in a monospace font). `fps` is the
+  user's, as `override` and `change` are: the Settings window has it as *FPS* with the main
+  window's options, it is kept across runs with the rest of `shell.settings`, it is no literal
+  field of the block, and a LOOK cannot name it. While it is on, the backend draws the main view's
+  frame rate (` 60.0 fps`) at the main window's top right, below the menu bar: over the main
+  window and the main view, under every window and menu, taking no input.
+  - *What it measures.* The host's frame clock, `Runtime::frame_clock`: the steady clock read at
+    the top of each `render()`, which a host calls once for each frame it draws (arigl and the
+    browser builds from the main render window's ImGui pass, so once a main-view frame; the
+    terminals once a repaint), or the time the host pinned (`set_frame_clock`: `ari snapshot`, and
+    AriRuntime's fixed clock, which then read their nominal rate). Never a document's ticks or its
+    world's steps. Frames are counted over a quarter of a second, and each count is blended into
+    the shown number with a half-second time constant (`FrameRateMeter`, `frame_rate.h`), so it
+    changes four times a second without flickering; a frame a second or more late is shown as it
+    is, and a clock that goes back starts the count afresh. It is measured whether or not it is
+    shown, so it is right as soon as it is turned on.
+  - *Where.* ImGui (arigl, arigl-web, ariglx-web) draws it on the background draw list, on a plate
+    of the window colour, in the UI's monospace face (`ImGuiOverlay::uiMonoFont`: the bundled
+    DejaVu Sans Mono, loaded beside the UI font and not merged into it, else ImGui's own scalable
+    face, which is monospace too; a context without either draws the UI font with each character
+    in a cell as wide as its widest digit). Themes' `mono` font (ARIADNE_THEMES.md 3.5, TH7) is
+    meant to take that face's place. FTXUI draws it in the cells at the right end of the row
+    below the menu bar, cleared to the terminal's own colours; tvision at the right end of its
+    desktop's top row. A terminal's frame is a repaint, at most `RunOptions::fps` a second (20 by
+    default), so that is the most it reads, and less shows the terminal falling behind.
+  - *The mirror.* `ariadne.main_window.fps` holds the number (one decimal, as text) while it is
+    shown, and is empty otherwise. Only the Runtime writes it: a value written there by anything
+    else is put back at the next frame.
 
 **How each kind is drawn.** The Runtime reads the block once a frame, before the menu bar, into a
 pure description (`MainWindow`, in a new `main_window.h`), resolves its picture, and hands the

@@ -5202,6 +5202,52 @@ void ImGuiBackend::draw_main_window(const cvc::ariadne::MainWindowDraw &mw) {
 #endif
 }
 
+// ARIADNE_SHELL.md 4.14 the main view's frame rate. On the background draw list, so under every
+// window and the menu bar, and in no window, so it takes no input (a click there reaches the main
+// view). At the top right of the work area (below the main menu bar), on a plate of the window
+// colour so it reads over any scene, in the UI's monospace face at the UI's size; where the context
+// has none (a host's own context that loadUiFonts did not fill), in the UI font, each character
+// centred in a cell as wide as its widest digit, so the digits stay put there too.
+void ImGuiBackend::draw_frame_rate(const std::string &text) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiIO &io = ImGui::GetIO();
+  if (text.empty() || io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f)
+    return;
+  ImFont *mono = ImGuiOverlay::uiMonoFont(io);
+  ImFont *font = mono ? mono : ImGui::GetFont();
+  const float size = ImGui::GetFontSize();
+  const auto advance = [&](char c) {
+    const char one[2] = {c, '\0'};
+    return font->CalcTextSizeA(size, FLT_MAX, 0.0f, one).x;
+  };
+  float cell = 0.0f;
+  for (char c = '0'; c <= '9'; ++c)
+    cell = std::max(cell, advance(c));
+  const ImGuiStyle &style = ImGui::GetStyle();
+  const ImGuiViewport *vp = ImGui::GetMainViewport();
+  const ImVec2 pad = style.FramePadding;
+  const float margin = std::floor(style.ItemSpacing.x);
+  const float right = std::floor(vp->WorkPos.x + vp->WorkSize.x - margin);
+  const float top = std::floor(vp->WorkPos.y + margin);
+  const ImVec2 p0(std::floor(right - cell * static_cast<float>(text.size()) - 2.0f * pad.x), top);
+  const ImVec2 p1(right, std::floor(top + size + 2.0f * pad.y));
+  ImDrawList *dl = ImGui::GetBackgroundDrawList();
+  dl->AddRectFilled(p0, p1, ImGui::GetColorU32(ImGuiCol_WindowBg, 0.7f), style.FrameRounding);
+  const ImU32 ink = ImGui::GetColorU32(ImGuiCol_Text);
+  float x = p0.x + pad.x;
+  for (char c : text) {
+    if (c != ' ') {
+      const char one[2] = {c, '\0'};
+      dl->AddText(font, size, ImVec2(std::floor(x + 0.5f * (cell - advance(c))), p0.y + pad.y), ink,
+                  one);
+    }
+    x += cell;
+  }
+#else
+  (void)text;
+#endif
+}
+
 bool ImGuiBackend::begin_section(const char *title, const char *id) {
 #ifdef CVC_ENABLE_IMGUI
   const std::string label = std::string(title ? title : "") + "##" + (id ? id : "");
