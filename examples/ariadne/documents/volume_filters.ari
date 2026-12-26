@@ -65,12 +65,12 @@ functions: |
     (set b (vf-pose "viewers.before.camera.slice"))
     (set k (vf-pose "vf.kept"))
     (if (or (is-null (nth a 2)) (= (nth a 2) "") (is-null (nth b 2)) (= (nth b 2) ""))
-        #f
+        nil
         (if (not (vf-same a k))
             (begin (vf-put-pose "viewers.before.camera.slice" a) (vf-put-pose "vf.kept" a))
             (if (not (vf-same b k))
                 (begin (vf-put-pose "viewers.after.camera.slice" b) (vf-put-pose "vf.kept" b))
-                #f))))
+                nil))))
 
 # Each tick: the CT's volume is kept as original once it is in; the first filter starts; a finished
 # job's result is put back; the After caption names what was put back (or says the CT was read
@@ -78,11 +78,11 @@ functions: |
 on_tick: |
   (if (and (= (state-get "data.ct.status") "ready") (is-null (state-data-get "data.ct.original")))
       (data-put "ct" "original" (state-data-get "data.ct.volume"))
-      #f)
+      nil)
   (if (and (!= (state-get "vf.started") "1") (not (is-null (state-data-get "data.ct.original"))))
       (begin (volume-filters-run "volume_filters" "ct")
              (state-set "vf.started" "1"))
-      #f)
+      nil)
   (volume-filters-step "volume_filters" "ct")
   (set applied (or (state-get "volume_filters.job.applied") ""))
   (if (!= applied (or (state-get "vf.applied") ""))
@@ -92,12 +92,12 @@ on_tick: |
       (if (!= (state-get "data.ct.rev") (or (state-get "vf.rev") ""))
           (begin (state-set "vf.after" "the CT as loaded")
                  (state-set "vf.rev" (state-get "data.ct.rev")))
-          #f))
+          nil))
   (set y (state-get "graphics.root.children.after_c.slice.index"))
   (if (!= y (state-get "graphics.root.children.before_c.slice.index"))
       (begin (state-set "graphics.root.children.before_c.slice.index" y)
              (state-set "graphics.root.children.after_c3d.slice.index" y))
-      #f)
+      nil)
   (vf-sync-views)
 
 menubar:

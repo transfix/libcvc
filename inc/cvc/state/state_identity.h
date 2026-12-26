@@ -11,6 +11,7 @@
 #ifndef __CVC_STATE_IDENTITY_H__
 #define __CVC_STATE_IDENTITY_H__
 
+#include <chrono>
 #include <cvc/core/namespace.h>
 #include <string>
 
@@ -78,6 +79,13 @@ bool valid_reported_address(const std::string &address) noexcept;
 // bracket is not closed or anything but ":port" follows it, or when the port is not a number from
 // 0 to 65535.
 bool split_target(std::string target, std::string &host, std::string &port);
+
+// Whether TARGET (as split_target takes it; a ws:// URL's port is 80 and a wss:// one's 443 when
+// it names none) takes a TCP connection within TIMEOUT: "" when it does, else why not. Blocks
+// for up to TIMEOUT, and longer while the host's name resolves, so a caller with a frame to draw
+// asks it off that thread (arigl's world link, before its session dials). Under Emscripten,
+// always "": a browser has no socket to ask with.
+std::string tcp_answers(const std::string &target, std::chrono::milliseconds timeout);
 
 // ADDRESS with an IPv4-mapped IPv6 address ("::ffff:203.0.113.7", how a dual-stack socket names an
 // IPv4 peer) written as its IPv4 address; any other ADDRESS as it is.

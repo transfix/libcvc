@@ -10,13 +10,16 @@
 //     + response-header capture (the http URI handler tests in ariadne_loader_test cover the
 //     request side; here we prove the response side the cache depends on).
 
+#include <algorithm>
 #include <atomic>
 #include <boost/asio.hpp> // a throwaway localhost server for the live-backend test
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cvc/core/app.h>
 #include <cvc/net/http_client.h>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
@@ -422,6 +425,176 @@ private:
 // asks its progress callback about once a second while it waits), not at the server's delay or
 // the request's timeout, and the reply says it was cancelled. One cancelled before it goes is
 // never made.
+// --- max_bytes: the body cap, as the caller gets the body (#1993) ------------------------------
+
+namespace {
+// Serves each connection with `reply(request)`'s bytes as they are (headers, a body or not, a
+// Content-Length or not), then closes; `hold`, when set, waits that long after the first `split`
+// bytes (the headers) before the rest, so a client that refuses at the headers returns before the
+// body could come. Keeps each request's text.
+class RawServer {
+public:
+  using Reply = std::function<std::string(const std::string &request)>;
+  RawServer(int connections, Reply reply, std::size_t split = 0,
+            std::chrono::milliseconds hold = std::chrono::milliseconds(0))
+      : acceptor_(io_,
+                  boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0)) {
+    port_ = acceptor_.local_endpoint().port();
+    thread_ = std::thread([this, connections, reply, split, hold] {
+      for (int i = 0; i < connections; ++i) {
+        boost::asio::ip::tcp::socket sock(io_);
+        boost::system::error_code ec;
+        acceptor_.accept(sock, ec);
+        if (ec || stop_)
+          return;
+        boost::asio::streambuf buf;
+        boost::asio::read_until(sock, buf, "\r\n\r\n", ec);
+        const std::string request{boost::asio::buffers_begin(buf.data()),
+                                  boost::asio::buffers_end(buf.data())};
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          requests_.push_back(request);
+        }
+        const std::string out = reply(request);
+        const std::size_t first = split ? std::min(split, out.size()) : out.size();
+        boost::asio::write(sock, boost::asio::buffer(out.data(), first), ec);
+        if (first < out.size()) {
+          std::this_thread::sleep_for(hold);
+          boost::asio::write(sock, boost::asio::buffer(out.data() + first, out.size() - first), ec);
+        }
+        sock.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+      }
+    });
+  }
+  ~RawServer() { // a test that ended early leaves the thread in accept: wake it
+    stop_ = true;
+    boost::system::error_code ec;
+    boost::asio::io_context io;
+    boost::asio::ip::tcp::socket poke(io);
+    poke.connect(acceptor_.local_endpoint(ec), ec);
+    if (thread_.joinable())
+      thread_.join();
+  }
+  std::string url(const std::string &path = "/doc") const {
+    return "http://127.0.0.1:" + std::to_string(port_) + path;
+  }
+  std::vector<std::string> requests() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return requests_;
+  }
+
+private:
+  boost::asio::io_context io_;
+  boost::asio::ip::tcp::acceptor acceptor_;
+  unsigned short port_ = 0;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+  std::mutex mu_;
+  std::vector<std::string> requests_;
+};
+
+// A 200 with `body`, a Content-Length or not (then the close ends it).
+std::string reply_with(const std::string &body, bool length,
+                       const std::string &more = std::string()) {
+  return "HTTP/1.1 200 OK\r\nX-Test: kept\r\n" + more +
+         (length ? "Content-Length: " + std::to_string(body.size()) + "\r\n" : std::string()) +
+         "Connection: close\r\n\r\n" + body;
+}
+
+// 4096 'a's, gzipped (Python's gzip.compress(b'a' * 4096, mtime=0)): 40 bytes.
+const std::string kGzipped4096("\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xed\xc1\x01\x0d\x00\x00"
+                               "\x00\xc2\xa0\xac\xef\x5f\xc2\x1e\x0e\x28\x00\x00\x00\xe0\xdd\x00"
+                               "\x73\xdc\x99\x9c\x00\x10\x00\x00",
+                               40);
+} // namespace
+
+TEST(NetCurlBackend, MaxBytesRefusesABodyOneByteOverWithOrWithoutContentLength) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "built without an HTTP backend";
+  cvc::app app;
+  const std::string over(101, 'x'), at(100, 'y');
+  for (const bool length : {true, false}) {
+    RawServer server(2, [&](const std::string &req) {
+      return reply_with(req.find("/over") != std::string::npos ? over : at, length);
+    });
+    HttpRequest req;
+    req.max_bytes = 100;
+    req.url = server.url("/over");
+    HttpResponse r = cvc::net::send(app, req);
+    EXPECT_FALSE(r.ok) << (length ? "with" : "without") << " Content-Length";
+    EXPECT_EQ(r.error, "cvc::net: the body is longer than max_bytes (100 bytes)") << r.error;
+    EXPECT_EQ(r.status, 200) << "its status, as it came";
+    EXPECT_TRUE(header_present(r.headers, "X-Test: kept")) << "its headers, as they came";
+    EXPECT_TRUE(r.body.empty()) << "no part of the body";
+
+    req.url = server.url("/at"); // exactly at the cap
+    r = cvc::net::send(app, req);
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.body, at);
+  }
+}
+
+TEST(NetCurlBackend, MaxBytesRefusesALongerContentLengthBeforeTheBody) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "built without an HTTP backend";
+  cvc::app app;
+  const std::string body(1 << 20, 'z');
+  const std::string out = reply_with(body, true);
+  // The headers go at once; the body would come 3 s later.
+  RawServer server(
+      1, [&](const std::string &) { return out; }, out.size() - body.size(),
+      std::chrono::milliseconds(3000));
+  HttpRequest req;
+  req.url = server.url();
+  req.max_bytes = 1000;
+  const auto t0 = std::chrono::steady_clock::now();
+  const HttpResponse r = cvc::net::send(app, req);
+  const auto took = std::chrono::steady_clock::now() - t0;
+  EXPECT_FALSE(r.ok);
+  EXPECT_EQ(r.error, "cvc::net: the body is longer than max_bytes (1000 bytes)");
+  EXPECT_EQ(r.status, 200);
+  EXPECT_LT(took, std::chrono::milliseconds(2000)) << "it waited for the body";
+
+  // A HEAD's Content-Length promises no body: no refusal.
+  RawServer head(1, [&](const std::string &) {
+    return std::string("HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n");
+  });
+  HttpRequest h;
+  h.url = head.url();
+  h.method = "HEAD";
+  h.max_bytes = 1000;
+  const HttpResponse hr = cvc::net::send(app, h);
+  EXPECT_TRUE(hr.ok) << hr.error;
+}
+
+TEST(NetCurlBackend, BodiesAreDecodedAndMaxBytesCountsTheDecodedBody) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "built without an HTTP backend";
+  cvc::app app;
+  RawServer server(2, [&](const std::string &) {
+    return reply_with(kGzipped4096, true, "Content-Encoding: gzip\r\n");
+  });
+  HttpRequest req;
+  req.url = server.url();
+  req.max_bytes = 5000;
+  HttpResponse r = cvc::net::send(app, req);
+  ASSERT_FALSE(server.requests().empty());
+  std::string asked = server.requests()[0];
+  std::transform(asked.begin(), asked.end(), asked.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (asked.find("gzip") == std::string::npos) // a libcurl without zlib asks for no encoding
+    GTEST_SKIP() << "this libcurl decodes no gzip, so it asks for none: " << asked;
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.body, std::string(4096, 'a')) << "decoded, as a browser's fetch gives it";
+  EXPECT_NE(asked.find("accept-encoding:"), std::string::npos) << asked;
+
+  // 40 bytes on the wire, 4096 decoded: past a cap of 1000.
+  req.max_bytes = 1000;
+  r = cvc::net::send(app, req);
+  EXPECT_FALSE(r.ok);
+  EXPECT_EQ(r.error, "cvc::net: the body is longer than max_bytes (1000 bytes)");
+}
+
 TEST(NetCurlBackend, ACancelledRequestStopsItsTransfer) {
   if (!cvc::net::have_http_backend())
     GTEST_SKIP() << "built without an HTTP backend";

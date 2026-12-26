@@ -472,8 +472,9 @@ TEST(StateExecPrinter, EachAtomReadsBackAsItself) {
   }
   const std::string nan = se::print_source(se::value_t(std::nan("")));
   EXPECT_TRUE(std::isnan(std::get<double>(se::parse(nan).v))) << nan;
-  // #f reads as nil, as the reader reads every #f.
+  // #f reads back as the bool false.
   EXPECT_EQ(se::print_source(se::value_t(false)), "#f");
+  EXPECT_TRUE(se::values_equal(se::parse("#f"), se::value_t(false)));
 }
 
 // Strict, the printer refuses what wouldn't read back as itself. Not strict, it writes it as
@@ -636,6 +637,40 @@ TEST(StateExecConverter, KeepsCommentsInEveryPlace) {
     ASSERT_NO_THROW(again = to_sexp_text(clew)) << sexp << "\n--- clew\n" << clew;
     EXPECT_EQ(to_clew_text(again), clew) << sexp << "\n--- clew\n" << clew;
   }
+}
+
+// Each literal is written as it was, either way: a number in any base or with any digits, #t and
+// true, #f, false and nil, and a string's or byte string's escapes, as an argument, an operand, an
+// index or a path's segment. clew_to_sexp, which an .ari document's clew runs as, keeps them too.
+TEST(StateExecConverter, KeepsEachLiteralAsWritten) {
+  const std::string sexp = "(set mask 0xFF)\n"
+                           "(set mode 0o17)\n"
+                           "(set bits 0b1010)\n"
+                           "(set price 1.50)\n"
+                           "(set big 1e3)\n"
+                           "(set million 1000000.0)\n"
+                           "(f #t true #f false nil)\n"
+                           "(print \"\\x41\\tb\" b\"\\x00\")\n"
+                           "(<- x (+ row[0x1] 0x10))\n"
+                           "(<- @t.{0x2}.v -0x3)\n";
+  const std::string clew = "set mask 0xFF\n"
+                           "set mode 0o17\n"
+                           "set bits 0b1010\n"
+                           "set price 1.50\n"
+                           "set big 1e3\n"
+                           "set million 1000000.0\n"
+                           "f #t true #f false nil\n"
+                           "print \"\\x41\\tb\" b\"\\x00\"\n"
+                           "x <- row[0x1] + 0x10\n"
+                           "@t.{0x2}.v <- -0x3\n";
+  EXPECT_EQ(to_clew_text(sexp), clew);
+  EXPECT_EQ(to_sexp_text(clew), sexp);
+  EXPECT_EQ(se::clew_to_sexp(clew), sexp);
+  // A string written over two lines stays so.
+  EXPECT_EQ(to_clew_text("(print \"a\nb\" 1)"), "print \"a\nb\" 1\n");
+  EXPECT_EQ(to_sexp_text("print \"a\nb\" 1\n"), "(print \"a\nb\" 1)\n");
+  // A path's text is the path's: (ref "a.b") is written @a.b.
+  EXPECT_EQ(to_clew_text("(f (ref \"a.b\"))"), "f @a.b\n");
 }
 
 // The converter checks what it writes: the forms and the comments must read back. A comment the

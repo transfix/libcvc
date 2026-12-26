@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/e2ee_intrinsics.h>
 #include <cvc/ariadne/net_host.h>
@@ -244,6 +245,12 @@ std::string enable_net(cvc::app &app, const NetHostConfig &config) {
     policy->allow(*cvc::net::parse_origin_spec(page));
   if (const std::string bad = check_bindings(*policy, "--net-policy"); !bad.empty())
     return bad;
+#ifdef __EMSCRIPTEN__
+  // allow https://* admits nothing in a browser (its page cannot see the addresses): say so on the
+  // page's console rather than leave the line to look as if it did something.
+  if (const std::string w = cvc::net::browser_policy_warning(*policy); !w.empty())
+    std::fprintf(stderr, "net: %s\n", w.c_str());
+#endif
 
   std::string path;
   if (!config.credential_store.empty()) {

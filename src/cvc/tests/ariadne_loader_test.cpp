@@ -9919,8 +9919,8 @@ windows:
         context_menu: [{ menu_item: X, on: x }]
 )");
   ASSERT_TRUE(r.ok) << r.error;
-  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport, a table, a tree or "
-                        "the document"));
+  EXPECT_TRUE(warned(r, "context_menu: goes on a window, a group, a viewport, a table, a tree, a "
+                        "canvas or the document"));
   EXPECT_FALSE(find(r.root, Kind::Button, "Go")->context_menu);
   // A map with a key it does not take, a scalar, an id that is not a name.
   r = fresh_load(R"(
@@ -10437,7 +10437,7 @@ windows:
   EXPECT_TRUE(panel->background.any());
   std::size_t ignored = 0;
   for (const std::string &m : loader_warnings(r))
-    ignored += m.find("background: is for a window, overlay or group") != std::string::npos;
+    ignored += m.find("background: is for a window, overlay, group or canvas") != std::string::npos;
   EXPECT_EQ(ignored, 1u);
 }
 

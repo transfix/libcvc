@@ -34,15 +34,15 @@ functions: |
   (defun t-pid (name)
     (set found "")
     (for p (room-roster "ctest")
-      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) nil))
     found)
   (defun t-camera () (t-has (str-concat "relay.media." (state-get "t.peer") ".camera")))
   (defun t-mic ()
     (set held #f)
     (set key (str-concat "relay.media." (state-get "t.peer") ".jb.buffered"))
     (if (t-has key)
-        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
-        #f)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) nil))
+        nil)
     held)
   ; The page's default mic and camera, each sent on link "relay".
   (defun t-open-media ()
@@ -51,12 +51,12 @@ functions: |
                                 "expected_subscribers" 2)))
     (set r (stream-capture-audio (get-attr mic "token")
              (dict "device" 0 "rate" 48000 "ch" 1 "frames" 1024 "link" "relay")))
-    (if (not (get-attr r "ok")) (t-say (str-concat "the mic: " (str (get-attr r "error")))) #f)
+    (if (not (get-attr r "ok")) (t-say (str-concat "the mic: " (str (get-attr r "error")))) nil)
     (set cam (stream-open (dict "id" "camera" "codec" "mjpeg" "w" 320 "h" 240 "stride" 1280
                                 "expected_subscribers" 2)))
     (set r (stream-capture-camera (get-attr cam "token")
              (dict "device" 0 "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60 "link" "relay")))
-    (if (not (get-attr r "ok")) (t-say (str-concat "the camera: " (str (get-attr r "error")))) #f))
+    (if (not (get-attr r "ok")) (t-say (str-concat "the camera: " (str (get-attr r "error")))) nil))
 
 init: |
   (state-set "t.peer" "")
@@ -77,11 +77,11 @@ on_tick: |
             (begin
               (state-set "t.peer" pid)
               (state-set "t.phase" "wait"))
-            #f)))
+            nil)))
   (if (t-camera)
       (state-set "t.peer_cam"
                  (state-get (str-concat "relay.media." (state-get "t.peer") ".camera")))
-      #f)
+      nil)
   (if (and (= (state-get "t.phase") "wait") (t-camera)
            (or (= (state-get "args.want") "camera") (t-mic)))
       (begin
