@@ -79,6 +79,7 @@
 #include <cvc/nav/run_log.h>
 #include <cvc/nav/sim_world_trace.h>
 #include <cvc/ph/compose.h>
+#include <cvc/ph/go2_push.h>
 #include <cvc/ph/mechanical.h>
 #include <cvc/ph/microgrid.h>
 #include <cvc/ph/se2_train.h>
@@ -4576,12 +4577,18 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
       "                      laws): fit the skew coupling at --train-n joints, score takeover\n"
       "                      from joint positions at every --test-n, write the fitted arm\n"
       "  leg <out>           a Go2 leg on a test rig dropped onto compliant ground under a foot\n"
-      "                      load: the contact force and the books; writes the system\n\n"
+      "                      load: the contact force and the books; writes the system\n"
+      "  go2-push <model>    the Go2 push study (C-PHAST Fig. 6, native; needs MuJoCo): MuJoCo's\n"
+      "                      Go2 pushed under its stance servos, and the floating Go2's forecast\n"
+      "                      from the measured state, joint by joint, with both energy books;\n"
+      "                      one JSON line per --pushes value, a summary on stderr\n\n"
       "  cvc ph microgrid grid.json --dgus 4 --edges 0-1,1-2,2-3 --line-r 0.3,0.4,0.5\n"
       "  cvc ph simulate grid.json --physical 1,0,1.1,0,0.9,0,1,0,0,0,0 --u "
       "-0.1,1,-0.1,1,-0.1,1,-0.1,1\n");
   std::string op, file, x0s, physical, us, csv, coupling, scheme, edges, line_r, line_l, dgu_kind;
   std::string v_hidden, m_hidden, d_hidden, order, test_n, observer, leg_name;
+  std::string pushes = "0.5,1,1.5,2.25,3", push_axis = "y";
+  double forecast = 0.48;
   int train_n = 4, arm_train = 200, arm_test = 20, arm_steps = 200, context = 5, horizon = 50;
   double load = 20.0, stiffness = 2.0e4, contact_damping = 2.0e5, clearance = 0.02;
   int steps = 100, substeps = 2, local = 1, samples = 100, max_iter = 10, dgus = 4;
@@ -4595,8 +4602,8 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   // clang-format off
   desc.add_options()
     ("help,h", "show help")
-    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm or leg")
-    ("file", po::value<std::string>(&file)->required(), "the system file (microgrid: the one to write)")
+    ("op", po::value<std::string>(&op)->required(), "info, simulate, check, microgrid, train-dgu, arm, leg or go2-push")
+    ("file", po::value<std::string>(&file)->required(), "the system file (microgrid: the one to write; go2-push: the Go2's scene.xml)")
     ("x0", po::value<std::string>(&x0s), "simulate: the start state, comma separated (default zeros)")
     ("physical", po::value<std::string>(&physical), "simulate: the start as every block's efforts instead (a DGU's v and i, a line's i), mapped to its state")
     ("u", po::value<std::string>(&us), "simulate: the inputs, one row held or one row per step (default zeros)")
@@ -4648,7 +4655,10 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
     ("load", po::value<double>(&load)->default_value(20.0), "leg: the foot's load (N, down)")
     ("stiffness", po::value<double>(&stiffness)->default_value(2.0e4), "leg: the ground's stiffness (N/m)")
     ("contact-damping", po::value<double>(&contact_damping)->default_value(2.0e5), "leg: its Hunt-Crossley damping (N s/m per m of compression)")
-    ("clearance", po::value<double>(&clearance)->default_value(0.02), "leg: the foot's height above the ground at the start (m)");
+    ("clearance", po::value<double>(&clearance)->default_value(0.02), "leg: the foot's height above the ground at the start (m)")
+    ("pushes", po::value<std::string>(&pushes)->default_value(pushes), "go2-push: the body's velocity changes (m/s), comma separated")
+    ("axis", po::value<std::string>(&push_axis)->default_value(push_axis), "go2-push: along x or y (lateral, the paper's)")
+    ("forecast", po::value<double>(&forecast)->default_value(forecast), "go2-push: the forecast's horizon (s)");
   // clang-format on
   po::positional_options_description pos;
   pos.add("op", 1).add("file", 1);
@@ -4803,6 +4813,31 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
               << "inputs_outside --substeps 1 --dt " << p.dt << ")\n";
     return 0;
   }
+  if (op == "go2-push") {
+    if (push_axis != "x" && push_axis != "y")
+      throw std::invalid_argument("--axis is x or y, not " + push_axis);
+    cvc::ph::go2_push_options o;
+    o.model = file;
+    o.axis = push_axis == "x" ? 0 : 1;
+    o.horizon = forecast;
+    o.evaluate = std::max(o.evaluate, o.delay + o.horizon);
+    if (!vm["substeps"].defaulted())
+      o.substeps = substeps;
+    for (double p : ph_numbers(pushes, "pushes")) {
+      o.push = p;
+      const cvc::ph::go2_push_result r = cvc::ph::go2_push_study(o);
+      std::cout << cvc::ph::to_json(r) << std::endl;
+      std::cerr << std::setprecision(3) << "go2-push " << push_axis << " " << p << " m/s: MuJoCo "
+                << (r.fell ? "falls at control step " + std::to_string(r.failure_step)
+                           : std::string("recovers"))
+                << "; forecast over " << r.compared << " steps: joints " << r.forecast_rmse
+                << " rad (replay " << r.replay_rmse << "), base " << 1e3 * r.height_error
+                << " mm; failure in the horizon " << r.truth_failure << " / forecast "
+                << r.forecast_failure << "; energy " << r.truth.energy << " / " << r.forecast.energy
+                << " J\n";
+    }
+    return 0;
+  }
   if (op == "leg") {
     const cvc::ph::go2_leg which = cvc::ph::go2_leg_of(leg_name);
     cvc::ph::composite s;
@@ -4852,7 +4887,8 @@ static int cmd_ph(cvc::app &, int argc, char **argv) {
   }
   if (op != "simulate")
     throw std::runtime_error("Unknown ph operation: " + op +
-                             " (use info, simulate, check, microgrid, train-dgu, arm or leg)");
+                             " (use info, simulate, check, microgrid, train-dgu, arm, leg or "
+                             "go2-push)");
   cvc::ph::transition_opts o;
   o.dt = dt;
   o.substeps = substeps;

@@ -97,6 +97,9 @@ struct mujoco_robot_options {
   // z = 0: the start is taken from the ground there. Ignored with a terrain.
   double floor_height = 0.0;
   double timestep = 0.0; // s; 0 keeps the model's (the Go2's is 0.002)
+  // MuJoCo's integrator: "euler", "rk4", "implicit" or "implicitfast"; empty keeps the model's
+  // (the Go2's is Euler). The books are kept for all but RK4 (mujoco_books).
+  std::string integrator;
   // MuJoCo's energies (mjENBL_ENERGY), for energy() and books().
   bool energy = true;
   // The start: the keyframe's joint angles (empty: the model's qpos0), with the floating base at
@@ -293,11 +296,29 @@ public:
   vec3 body_position(int b) const;
   quat body_rotation(int b) const;
 
+  // --- the state as a model sees it --------------------------------------------------------
+  // For checking a model of the robot against MuJoCo (cvc::ph's floating base, floating.h).
+  // set_state puts qpos (nq) and qvel (nv) in, the commands and pushes kept, and begins the books
+  // again from there; the last step's readouts (actuator_forces(), contacts(),
+  // constraint_forces()) are cleared. Throws cvc::physics_error for the wrong sizes or a value
+  // that is not finite.
+  void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel);
+  // MuJoCo's generalized accelerations (nv) at the current state, commands and pushes
+  // (mj_forward: nothing steps): with the constraints (qacc: contacts, joint limits, dry friction)
+  // or without them (qacc_smooth: the bodies and joints alone, a robot in free flight).
+  std::vector<double> accelerations(bool constraints = true) const;
+  // The joint-space inertia at the current state (nv x nv, row-major; mj_fullM), in MuJoCo's
+  // coordinates (a free joint's linear part in world axes, its angular part in body axes).
+  std::vector<double> mass_matrix() const;
+
   // --- the last step -------------------------------------------------------------------------
   // What each actuator applied (N m), and the contacts that acted: empty before the first step
   // and after restore().
   std::vector<double> actuator_forces() const;
   std::vector<mujoco_contact> contacts() const;
+  // The generalized constraint forces that acted over it (qfrc_constraint, nv): contacts, joint
+  // limits and joint friction. Empty before the first step.
+  std::vector<double> constraint_forces() const;
 
   // --- energy --------------------------------------------------------------------------------
   // MuJoCo's own energies of the current state, and the work books. Throw std::logic_error when

@@ -142,6 +142,8 @@ void block_law::kick(double tau, const double *u, double *x) const {
     x[i] += tau * g[i];
 }
 
+double block_law::gate(const double *x) const { return std::max(x[0], 0.0); }
+
 int block_law::local_step(double dt, int nsub, const double *u, double *x,
                           const solve_opts &o) const {
   if (nsub < 1)
@@ -836,7 +838,7 @@ namespace {
 
 // A damper's coefficient at x.
 double damper_c(const composite &s, const port_damper &d, const double *x) {
-  return d.gate < 0 ? d.c : d.c * std::max(x[s.state_offset(d.gate)], 0.0);
+  return d.gate < 0 ? d.c : d.c * s.law(d.gate).gate(x + s.state_offset(d.gate));
 }
 
 // e, y_hat and u_hat = -C y_hat - (dampers) y_hat at x. damped (when non-null) gets the dampers'
@@ -1355,7 +1357,7 @@ std::string describe(const composite &s) {
   for (const port_damper &d : s.dampers()) {
     o << "  damper " << port_name(d.port) << ": " << d.c;
     if (d.gate >= 0)
-      o << " x [" << block_label(s, d.gate) << ".0]+";
+      o << " x gate(" << block_label(s, d.gate) << ")";
     o << "\n";
   }
   if (pairs == 0 && s.dampers().empty())

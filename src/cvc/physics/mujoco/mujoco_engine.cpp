@@ -178,6 +178,7 @@ struct model_key {
   bool has_grid = false;
   mujoco_grid grid;
   double floor_height = 0.0, timestep = 0.0;
+  std::string integrator;
   bool energy = false;
 
   bool operator==(const model_key &k) const {
@@ -185,7 +186,7 @@ struct model_key {
            grid.rows == k.grid.rows && grid.cols == k.grid.cols && grid.x0 == k.grid.x0 &&
            grid.y0 == k.grid.y0 && grid.dx == k.grid.dx && grid.dy == k.grid.dy &&
            grid.heights == k.grid.heights && floor_height == k.floor_height &&
-           timestep == k.timestep && energy == k.energy;
+           timestep == k.timestep && integrator == k.integrator && energy == k.energy;
   }
 };
 
@@ -214,6 +215,7 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
   else
     k.floor_height = o.floor_height;
   k.timestep = o.timestep;
+  k.integrator = o.integrator;
   k.energy = o.energy;
 
   static std::mutex mu;
@@ -234,6 +236,17 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
     raise_floor(spec.get(), o.floor, o.floor_height);
   if (o.timestep > 0.0)
     spec->option.timestep = o.timestep;
+  if (o.integrator == "euler")
+    spec->option.integrator = mjINT_EULER;
+  else if (o.integrator == "rk4")
+    spec->option.integrator = mjINT_RK4;
+  else if (o.integrator == "implicit")
+    spec->option.integrator = mjINT_IMPLICIT;
+  else if (o.integrator == "implicitfast")
+    spec->option.integrator = mjINT_IMPLICITFAST;
+  else if (!o.integrator.empty())
+    throw std::runtime_error("unknown integrator '" + o.integrator +
+                             "' (euler, rk4, implicit, implicitfast)");
   if (o.energy)
     spec->option.enableflags |= mjENBL_ENERGY;
   mjModel *m = mj_compile(spec.get(), nullptr);
@@ -515,8 +528,35 @@ public:
     return {q[0], q[1], q[2], q[3]};
   }
 
+  void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) override {
+    std::copy(qpos.begin(), qpos.end(), _d->qpos);
+    std::copy(qvel.begin(), qvel.end(), _d->qvel);
+    _forces.clear();
+    _contacts.clear();
+    _constraint.clear();
+    _fresh = false;
+    refresh();
+    _books = mujoco_books{};
+    if (energy_on())
+      _books.energy_start = _d->energy[0] + _d->energy[1];
+  }
+  std::vector<double> accelerations(bool constraints) override {
+    _fresh = false; // they depend on the commands and pushes too, which refresh() does not track
+    refresh();
+    const mjtNum *a = constraints ? _d->qacc : _d->qacc_smooth;
+    return std::vector<double>(a, a + _m->nv);
+  }
+  std::vector<double> mass_matrix() override {
+    refresh();
+    const std::size_t nv = static_cast<std::size_t>(_m->nv);
+    std::vector<double> M(nv * nv);
+    mj_fullM(_m.get(), _d.get(), M.data());
+    return M;
+  }
+
   std::vector<double> actuator_forces() const override { return _forces; }
   std::vector<mujoco_contact> contacts() const override { return _contacts; }
+  std::vector<double> constraint_forces() const override { return _constraint; }
 
   bool energy_on() const override { return (_m->opt.enableflags & mjENBL_ENERGY) != 0; }
   mujoco_energy energy() override {
@@ -556,6 +596,7 @@ public:
     _books = s.books;
     _forces.clear();
     _contacts.clear();
+    _constraint.clear();
     _fresh = false;
   }
   void reset() override { restore(_start); }
@@ -833,6 +874,7 @@ private:
     const mjModel *m = _m.get();
     const mjData *d = _d.get();
     _forces.assign(d->actuator_force, d->actuator_force + m->nu);
+    _constraint.assign(d->qfrc_constraint, d->qfrc_constraint + m->nv);
     _contacts.clear();
     for (int c = 0; c < d->ncon; ++c) {
       const mjContact &k = d->contact[c];
@@ -867,7 +909,7 @@ private:
   quat _key_rotation;
   mujoco_books _books;
   mujoco_snapshot _start; // as built, for reset()
-  std::vector<double> _forces;
+  std::vector<double> _forces, _constraint;
   std::vector<mujoco_contact> _contacts;
   std::vector<mjtNum> _v0, _vbar, _tmp, _jv, _warm;
   // The air (set_air): its function, what it reads and gives a step, the pushes kept aside, and
