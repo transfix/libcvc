@@ -1959,7 +1959,11 @@ auto results = sched.run();
 From the DSL, `(fork)` forks the process running it: it returns the child's pid in the parent and
 0 in the child, and the child has the parent's owner, so a host reaping the owner's processes
 (`kill_owner`) reaps it too. Inside `with-lock` it raises `LockError` (the child would run in a
-section it doesn't hold).
+section it doesn't hold). Inside a native function's data job it raises `RuntimeError` with
+`reason` `"data-job"`: a job that calls `fork` from its own step, as a host's script slice can, or
+a generator's body that forks. The call at the top of the process's stack waits on that job, which
+lives on the native stack, so a child could not finish it. Both schedulers' `fork(pid)` return -1
+there too, for a host's code that forks the stepping process from inside a job.
 
 ### Signals
 
@@ -4125,9 +4129,10 @@ read. The document is held to the allocation limit as it grows.
   equality walk. `collections.dict-merge` keeps a key index, so it is linear. Every job polls the
   evaluation deadline (`max_time`) about every 64 nodes, and throws `evaluation_timeout` once it
   has passed.
-- **While a call runs.** Signals and watch events wait until the call is done, and `fork`
-  returns -1. A snapshot taken during it restores to the call's start: the call runs again, and
-  calls its function again from the first element.
+- **While a call runs.** Signals and watch events wait until the call is done. `fork` returns -1
+  in a DSL function the job called, and raises `RuntimeError` (`reason` `"data-job"`) from the
+  job's own step or a native function it called. A snapshot taken during it restores to the
+  call's start: the call runs again, and calls its function again from the first element.
 - **Measured** (`state_exec_bench_test` `StdlibJobThroughput`, 1024-node steps, MSVC Release):
   - about 5-20 ns a node for split, join, replace and sort;
   - about 200-370 ns a node for a 256-byte copy such as `string.encode`, including first-touch
