@@ -17,6 +17,8 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #define IMGUI_DEFINE_MATH_OPERATORS // must precede imgui.h (imgui_internal.h asserts it)
+#include "ariadne/imgui_tooltip.h"  // tooltips that wrap to fit the viewport
+
 #include <imgui.h>
 #include <imgui_internal.h> // ImHashStr: stable per-path key into the context's storage
 #include <stdexcept>
@@ -247,7 +249,7 @@ void StageLightingPanel(StageLighting &rig, bool *open, bool ownWindow) {
     if (ImGui::Button(kPresets[i].label))
       rig.applyPreset(kPresets[i].p);
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("%s", kPresets[i].tip);
+      fit_tip::showf("%s", kPresets[i].tip);
   }
 
   ImGui::Separator();
@@ -259,8 +261,8 @@ void StageLightingPanel(StageLighting &rig, bool *open, bool ownWindow) {
   const int casters = rig.shadowCasterCount();
   ImGui::TextDisabled("%d shadow caster%s", casters, casters == 1 ? "" : "s");
   if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Each shadow-casting light re-renders the whole scene\n"
-                      "depth every bake. Fill and wash cast nothing on purpose.");
+    fit_tip::showf("Each shadow-casting light re-renders the whole scene\n"
+                   "depth every bake. Fill and wash cast nothing on purpose.");
 
   bool giz = rig.gizmosVisible();
   if (ImGui::Checkbox("Show lights", &giz))
@@ -269,10 +271,10 @@ void StageLightingPanel(StageLighting &rig, bool *open, bool ownWindow) {
   // submitted, so below the conditional slider it described the wrong widget
   // whenever gizmos were on.
   if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Draw each light as a fixture, an aim line and its CONE.\n"
-                      "The cone is the shadow-map frustum VTK bakes, so it shows\n"
-                      "exactly what that light can shadow - and whether the map\n"
-                      "is being spent on empty space.");
+    fit_tip::showf("Draw each light as a fixture, an aim line and its CONE.\n"
+                   "The cone is the shadow-map frustum VTK bakes, so it shows\n"
+                   "exactly what that light can shadow - and whether the map\n"
+                   "is being spent on empty space.");
   if (giz)
     SliderLive(rig.appContext(), "Beam alpha", rig.statePath() + ".gizmo_beam_alpha", 0.0, 1.0,
                0.18, "%.2f");
@@ -293,8 +295,8 @@ void StageLightingPanel(StageLighting &rig, bool *open, bool ownWindow) {
     SliderLive(ctx, "Elevation", p + "key_elevation", 5.0, 85.0, 38.0, "%.0f deg");
     SliderLive(ctx, "Cone", p + "key_cone", 8.0, 70.0, 32.0, "%.0f deg");
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("The cone IS the shadow-map frustum.\n"
-                        "Narrower = sharper, because the same map covers less ground.");
+      fit_tip::showf("The cone IS the shadow-map frustum.\n"
+                     "Narrower = sharper, because the same map covers less ground.");
   }
 
   // Per-light switches. This is a DEBUGGING surface: turn lights off one at a
@@ -321,14 +323,14 @@ void StageLightingPanel(StageLighting &rig, bool *open, bool ownWindow) {
   if (ImGui::CollapsingHeader("Look")) {
     SliderLive(ctx, "Environment", p + "env_intensity", 0.0, 1.5, 0.30);
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Shadow-free fill for everything OUTSIDE the cones.\nWater needs this: a "
-                        "highlight can only show where the surface is lit.");
+      fit_tip::showf("Shadow-free fill for everything OUTSIDE the cones.\nWater needs this: a "
+                     "highlight can only show where the surface is lit.");
     SliderLive(ctx, "Ambient", p + "ambient", 0.0, 0.8, 0.22);
     SliderLive(ctx, "Warm key", p + "warm_key", 0.0, 1.0, 0.35);
     SliderDouble(ctx, "Stage radius", p + "stage_radius", 1.0, 500.0, 10.0);
     if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Size of the ACTING AREA, not of the scene.\n"
-                        "Sizing this to the whole scene is what makes shadows mushy.");
+      fit_tip::showf("Size of the ACTING AREA, not of the scene.\n"
+                     "Sizing this to the whole scene is what makes shadows mushy.");
   }
 
   if (ownWindow)
@@ -378,7 +380,7 @@ void SceneMenuItems(SceneGraph &sg, bool *scenePanelOpen, bool *lightingPanelOpe
   if (ImGui::MenuItem("Extent labels", nullptr, &labels, boxes))
     sg.setExtentLabelsVisible(labels);
   if (!boxes && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("Drawn by the bounding boxes - turn those on first.");
+    fit_tip::showf("Drawn by the bounding boxes - turn those on first.");
 
   ImGui::Separator();
   // Master toggle. Ticked when ANY of the four is showing, so clearing it always
@@ -406,7 +408,7 @@ void CameraMenuItems(CameraController &cam, double moveSpeedMax, double moveSpee
   SliderDouble(ctx, "Move speed", p + "move_speed", 1.0, moveSpeedMax, moveSpeedDefault);
   ui::Checkbox(ctx, "Invert pitch", p + "invert_pitch");
   if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Flip vertical look. Applies to fly AND orbit.");
+    fit_tip::showf("Flip vertical look. Applies to fly AND orbit.");
 
   // Read off the controller rather than state: it is the object that acts on the
   // value, and it already publishes every change back to that path.
@@ -414,8 +416,8 @@ void CameraMenuItems(CameraController &cam, double moveSpeedMax, double moveSpee
   if (ImGui::MenuItem("Drag pans", nullptr, &pans))
     cam.setPrimaryDragPans(pans);
   if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Left-drag slides the view instead of turning it.\n"
-                      "The middle button always pans regardless.");
+    fit_tip::showf("Left-drag slides the view instead of turning it.\n"
+                   "The middle button always pans regardless.");
 }
 
 void ScenePanel(SceneGraph &sg, bool *open, bool ownWindow) {
@@ -465,9 +467,9 @@ void ScenePanel(SceneGraph &sg, bool *open, bool ownWindow) {
   if (ImGui::SliderInt("Bake every", &interval, 1, 30))
     sg.setShadowUpdateInterval(interval);
   if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Re-bake the shadow maps every N frames.\n"
-                      "Raise it when the lights and the geometry are both still — the bake"
-                      " is a whole extra scene pass per shadow-casting light.");
+    fit_tip::showf("Re-bake the shadow maps every N frames.\n"
+                   "Raise it when the lights and the geometry are both still — the bake"
+                   " is a whole extra scene pass per shadow-casting light.");
 
   ImGui::Separator();
   ImGui::TextUnformatted("Diagnostic chrome");
@@ -489,13 +491,13 @@ void ScenePanel(SceneGraph &sg, bool *open, bool ownWindow) {
     sg.setExtentLabelsVisible(labels);
   ImGui::EndDisabled();
   if (!boxes && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("Drawn by the bounding boxes - turn those on first.");
+    fit_tip::showf("Drawn by the bounding boxes - turn those on first.");
   bool chrome = sg.diagnosticChromeVisible();
   if (ImGui::Checkbox("All of it", &chrome))
     sg.setDiagnosticChromeVisible(chrome);
   if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Ticked while ANY of the four is showing. Clearing it takes "
-                      "grid, axis, boxes and labels off in one go.");
+    fit_tip::showf("Ticked while ANY of the four is showing. Clearing it takes "
+                   "grid, axis, boxes and labels off in one go.");
 
   if (ownWindow)
     ImGui::End();
@@ -563,7 +565,7 @@ bool CollapsingHeaderOpen(const char *label) { return ImGui::CollapsingHeader(la
 void BeginDisabled(bool disabled) { ImGui::BeginDisabled(disabled); }
 void EndDisabled() { ImGui::EndDisabled(); }
 bool IsItemHovered() { return ImGui::IsItemHovered(); }
-void SetTooltipText(const char *text) { ImGui::SetTooltip("%s", text); }
+void SetTooltipText(const char *text) { fit_tip::showf("%s", text); }
 
 } // namespace ui
 } // namespace gl

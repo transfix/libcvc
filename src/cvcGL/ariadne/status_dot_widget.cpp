@@ -15,6 +15,8 @@
 #include <string>
 
 #ifdef CVC_ENABLE_IMGUI
+#include "imgui_tooltip.h" // tooltips that wrap to fit the viewport
+
 #include <imgui.h>
 #endif
 
@@ -71,7 +73,7 @@ void register_status_dot_widget(ImGuiBackend &backend, cvc::app &app) {
         }
         ImGui::Dummy(ImVec2(d, line)); // its space either way, so the row's cells stay lined up
         if (shown && space != std::string::npos && ImGui::IsItemHovered())
-          ImGui::SetTooltip("%s", current.c_str() + space + 1);
+          fit_tip::show(current.c_str() + space + 1);
         return {};
       });
 #else
