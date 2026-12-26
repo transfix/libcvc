@@ -64,7 +64,7 @@ functions: |
   (defun t-pid (name)
     (set found "")
     (for p (room-roster (state-get "conf.room"))
-      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) nil))
     found)
   ; N bytes that are not all alike: 64 KiB of a pattern, repeated.
   (defun t-data (n)

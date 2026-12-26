@@ -56,13 +56,13 @@ on_tick: |
       (begin (state-set "lab.started" "1")
              (pocket-tunnel-run "pocket_tunnel" "grl" "geometry")
              (secondary-structures-run "secondary_structures" "grl" "geometry"))
-      #f)
+      nil)
   (pocket-tunnel-step "pocket_tunnel" "grl")
   (secondary-structures-step "secondary_structures" "grl")
   (if (and (!= (state-get "lab.framed") "1") (= (state-get "data.grl.status") "ready"))
       (begin (state-set "viewers.main.camera.frame" "-55 -38 -76 60 50 4")
              (state-set "lab.framed" "1"))
-      #f)
+      nil)
 
 menubar:
   - menu: File

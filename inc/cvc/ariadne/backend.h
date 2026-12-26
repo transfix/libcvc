@@ -601,6 +601,7 @@ struct Capabilities {
   bool button_selected = false; // button_with draws a chosen button pressed in: button.selected
   bool context_menu = false;    // begin_context_menu opens right-click menus: ui.context_menu
   bool menu_icon = false;       // menu_item_with draws MenuItemLook's icon or letter: menu.icon
+  bool raise_behind = false;    // raise_next_window raises a window without the focus (4.12)
 };
 
 // §5.30 what a right-click menu (`context_menu:`) is over: an item (a group, a viewport), a
@@ -828,6 +829,11 @@ public:
   // one-shot raise request at tree.<id>.raise (e.g. "click a user -> bring their camera window
   // forward"). Default no-op — a backend with no window z-order ignores it.
   virtual void focus_next_window() {}
+  // Raise the NEXT window to the front WITHOUT the focus: the keys stay with the window that has
+  // them. The core calls it in place of focus_next_window to bring an application forward behind a
+  // sheet or prompt that is showing (ARIADNE_SHELL.md 4.12), then raises that sheet again. Default
+  // no-op: a backend with no raise of its own short of the focus leaves the window where it is.
+  virtual void raise_next_window() {}
 
   virtual void push_id(const char *id) = 0;
   virtual void pop_id() = 0;

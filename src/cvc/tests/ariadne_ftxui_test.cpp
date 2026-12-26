@@ -1535,6 +1535,59 @@ TEST(AriadneFtxui, AWindowThatIsNotResizableKeepsItsSize) {
   EXPECT_EQ(ny, ry) << t.screen;
 }
 
+// ARIADNE_SHELL.md 4.12: a window raised without the focus (raise_next_window, as the core raises
+// an application behind a sheet or prompt) comes to the top of the stack, and the window that had
+// the focus keeps it.
+namespace {
+struct LiftingBackend : FtxuiBackend {
+  std::string lift;    // a window's id to raise once, without the focus
+  std::string focused; // the window the last walk found with the focus
+  bool begin_window(const char *title, const char *id, const Size &size, float border,
+                    bool *p_open) override {
+    if (!lift.empty() && lift == id) {
+      raise_next_window();
+      lift.clear();
+    }
+    const bool shown = FtxuiBackend::begin_window(title, id, size, border, p_open);
+    if (window_focused())
+      focused = id;
+    return shown;
+  }
+};
+} // namespace
+
+TEST(AriadneFtxui, AWindowRaisedWithoutTheFocusLeavesItWhereItWas) {
+  REQUIRE_FTXUI();
+  Widget a = window("Alpha", {text("under it")});
+  a.id = "alpha";
+  Widget b = window("Beta", {text("over it")});
+  b.id = "beta";
+  for (Widget *w : {&a, &b}) { // in the same place, at the same size
+    w->has_pos = true;
+    w->pos_x = 80.0f;
+    w->pos_y = 64.0f;
+    w->size.w = Extent{Unit::Px, 240.0f};
+    w->size.h = Extent{Unit::Px, 96.0f};
+  }
+  cvc::app app;
+  LiftingBackend be;
+  Runtime rt{app, ""};
+  rt.set_backend(&be);
+  rt.set_root(group({a, b}));
+  be.render_to_string(rt, 80, 24);
+  cvc::state::instance(app)("tree.alpha.raise").value(std::string("1")); // with the focus
+  std::string screen = be.render_to_string(rt, 80, 24);
+  ASSERT_NE(screen.find("under it"), std::string::npos) << screen;
+  ASSERT_EQ(screen.find("over it"), std::string::npos) << "Alpha covers Beta\n" << screen;
+  ASSERT_EQ(be.focused, "alpha");
+  be.lift = "beta";
+  be.render_to_string(rt, 80, 24);
+  screen = be.render_to_string(rt, 80, 24);
+  EXPECT_NE(screen.find("over it"), std::string::npos) << "Beta comes over Alpha\n" << screen;
+  EXPECT_EQ(screen.find("under it"), std::string::npos) << screen;
+  EXPECT_EQ(be.focused, "alpha") << "and Alpha keeps the focus";
+}
+
 // §5.9: resized by an edge or a corner, a maximized window is no longer maximized: it keeps the
 // size it was given, where it was drawn.
 TEST(AriadneFtxui, AMaximizedWindowResizedByItsCornerKeepsThatSize) {

@@ -790,7 +790,11 @@ subtree was deleted gets nothing (the clock does not make it again).
 written in the same scopes when it changes, from `post_input`'s key-downs (not a repeat, not a
 key the host's UI took) and key-ups, at most 64. `Runtime::post_focus_lost()` lets every key go;
 no host calls it yet (arigl's `SdlInput` reports no window focus, the terminals see none), so a
-key released in another window stays held there until it is pressed and released again.
+key released in another window stays held there until it is pressed and released again. Once
+SH20 lands, a mount's list follows the focus: it is written the held keys as its application starts
+to take key-downs (it has the focus and holds `delegate.keys`, no modal prompt but its own shows,
+and no text field outside it has the keyboard), then each change, and `[]` once as that stops
+([ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md), rule F7).
 
 Tests: `ariadne_canvas_test.cpp` (the widget, the loader, the text form, two apps on two threads,
 a `repeat:`, a mounted fragment, the context menu, and the clock and keys) and
@@ -988,7 +992,9 @@ machine; times are recorded by `canvas_bench` and in the PRs, not asserted.
 - **Caps.** At most 16384 instances a batch. Each instance is 4 vertices against the canvas's
   262144 (4.4). The picture cap (64) counts distinct pictures, not image shapes as CV1 does, so any
   number of shapes may use 64 sheets.
-- Collisions, physics, sound and key mapping stay the document's. The canvas draws and hit tests.
+- Collisions, physics, sound and key mapping stay the document's, or a kernel the document names
+  (`arena:`, [ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md)), with key mapping through the
+  controller API. The canvas draws and hit tests.
 
 ### 13.6 A game's clock and keys (Q19)
 
@@ -1164,13 +1170,14 @@ becomes the picture, its text form stays. CV8a supersedes CV7's first item.
 - `cvcgl_ari_golden` draws documents from elsewhere in the tree (`kSharedDocuments`), so the
   conformance document has one source for every backend.
 
-**CV10, a game** (needs CV1b, CV4 and CV5). An original example,
-`examples/ariadne/documents/canvas_sparks.ari`: a ship steered by the keys collects sparks and
-dodges debris, all of it drawn from one sheet as a `sprites` batch, using the clock and keys of
-13.6, over the whole window by `main_window: show: canvas`. It is measured at 60 frames a second in
-ImGui and the browser, in process and as a sandboxed copy within the gate's 2000 writes a frame,
-with the frame times and the reference machines in the PR. What the measurements show decides
-whether a faster path for `on_tick:` (Q17 (c)'s buffers, or vector verbs) is designed next.
+**CV10, a game** (needs CV1b, CV4, CV5 and CV6). Replaced 2026-12-25 by
+[ARIADNE_CANVAS_CV10.md](ARIADNE_CANVAS_CV10.md): Tierwall, an original co-operative
+brick-breaker for one to four players, one lane each, with input through the controller API and
+multiplayer on the one-world model; it replaces `canvas_sparks.ari`. CV10's bar stays: measured at
+60 frames a second in ImGui and the browser, in process and as a sandboxed copy within the gate's
+2000 writes a frame, with the frame times and the reference machines in the PR. What the
+measurements show decides whether a faster path for `on_tick:` (Q17 (c)'s buffers, or vector
+verbs) is designed next.
 
 ---
 

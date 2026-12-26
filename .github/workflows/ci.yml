@@ -1684,7 +1684,7 @@ jobs:
         # under the single-threaded build's inline verbs. tests/net_probe.ari signs in (two tokens
         # from one reply), refreshes with a form credential and fetches with the refreshed token
         # against tests/net_probe_server.py, and is refused another origin. No token may reach the
-        # output.
+        # output. The browser build has no net-* socket verbs ("sockets: no").
         if: steps.paths.outputs.run == 'true'
         run: |
           node="$JSPI_NODE"
@@ -1696,7 +1696,7 @@ jobs:
           timeout 120 "$node" --require ./src/ari/tests/xhr-shim.cjs build-wasm/bin/ari.js \
             snapshot --net-allow "$base" --width 140 --height 14 /tests/net_probe.ari \
             --base "$base" 2>&1 | tee probe.txt
-          for want in "device: true" "refresh: true" "me: 200" \
+          for want in "device: true" "refresh: true" "me: 200" "sockets: no" \
                       "https://evil.example is not an origin this host allows" '[redacted]'; do
             grep -qF "$want" probe.txt \
               || { echo "::error::the wasm ari's network check is missing '$want'"; exit 1; }

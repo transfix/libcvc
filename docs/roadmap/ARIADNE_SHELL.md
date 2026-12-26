@@ -1322,6 +1322,12 @@ shell hosts nicotina beside any other application, remote or not.
   credentials and allowlist, never the host's flags or `env:`/`file:` secrets. Each
   application's mirrors are linked under its own scope, its `relay.status` is its own, and
   `room-call` finds its connection by the caller's scope (`room_call_client::for_scope`).
+  - An application whose block says `relay: { optional: true }` (transfix/libcvc#2031) opens
+    whether its relay is there or not. With no URL (and, for a `local` one, no `--relay`), its
+    `relay.status` is `none` and nothing is dialed. A relay its join could not reach is dialed
+    again from the frames, with `unreachable: …` in its status until it joins. Without the key,
+    either one refuses the mount, as before. Its `relay.status` is written as it opens, before
+    its `init:`.
 - **Left for later**: `data:` entries still read over the launcher's allowlist into the one shared
   store (with SH12/SH13's fetching). Keeping a sandboxed program off the other global `#` channels
   is SH12's.
@@ -1603,9 +1609,15 @@ document itself: a mount of nicotina's would be its child, inside its scope. It 
   badge and on any sheet ("opened from nicotina"). The new application is the requester's
   sibling: neither reaches the other's state.
 - `app-open` is an async call (§10): it holds the calling program until the shell knows what the
-  URI is (its media type, then its extension), and returns `{opened kind error}`. `kind` is
+  URI is (its media type, then its extension), and returns `{opened kind error front}`. `kind` is
   `ari`, `aria` or `other`; for `other` nothing is opened, so the requester treats the link as it
   would any other. That way nicotina need not guess from the URL.
+- An application already open on the URI is the answer, and it comes to the front, as
+  *Windows › its group › a window* does: the keys go to it, and its open windows are raised.
+  `front` says so, and is true only when its windows were raised. So a "go there" button does
+  what it says whether or not the other application was open. A sheet or prompt the user is
+  answering keeps the keys: the match is raised behind it, where the host can raise a window
+  without the focus (transfix/libcvc#2029).
 - Without the token, or with no enclosing `mounts:` slot (nicotina run on its own),
   `(has? "request.open")` is false, and nicotina copies the link as it does today. So nicotina
   runs the same in the shell and outside it.
@@ -1686,6 +1698,39 @@ document itself: a mount of nicotina's would be its child, inside its scope. It 
   of the same document) through that slot's `allow:`, `opening:` and sheet. `app-info` returns
   `{ok kind name description icons origin pinned publisher signature size error}`, reading the
   fetched set's `meta:` and running nothing; it is not held to the input rule.
+- **An application already open** (transfix/libcvc#2029). When the requester's slot has an entry
+  on the URI already and its application is running, `pump_open_requests` brings it forward
+  through `Runtime::Impl::bring_to_front`, which the Windows menu's *Bring to front* (4.9, SH19)
+  now calls too. The focus goes to it (`ariadne.focus`; its keys, when it holds
+  `delegate.keys`), each of its open windows has its `tree.<id>.raise` written, and the answer is
+  `{opened #t kind "ari" error "" front #t}` (for an `.ari`). `front` is #t only when windows were
+  raised. When none was, the answer is `{opened #t ... front #f error "not raised: ..."}`, with
+  the reason:
+  - a sheet or prompt is showing and the host cannot raise a window behind one (below);
+  - none of its windows is open;
+  - or the host draws no windows.
+  Every other answer has `front #f` too:
+  - a new entry: the shell writes it and raises nothing, and it opens as any entry does, after its
+    sheet when it asks for more;
+  - an entry whose application is not running (quit with its *Quit*, held on its sheet,
+    refused);
+  - a dropped request: the input rule is checked at the call, before any match is looked for;
+  - and an error.
+  Only the requester's own slot is searched, so a request raises nothing outside it.
+- **Behind a sheet or prompt.** While one shows (`prompt_showing`: the sheet, SH9's or SH18b's
+  ask, a §5.32 dialog, the file picker, or a document's modal window), the match is raised behind
+  it. The focus does not move, and its windows' raise keys are kept in `raise_behind_`.
+  - At the next frame each of those windows is drawn after `Backend::raise_next_window` (new): to
+    the front without the focus. A backend that can do this says so with
+    `Capabilities::raise_behind`. ImGui (arigl, arigl-web) brings the window to the display front
+    with no `SetNextWindowFocus`. FTXUI (`ari`) raises it in its stack and leaves `focus_win`.
+  - The sheet or the ask showing is raised again in the same frame, after every document window.
+    A dialog, the file picker and a modal window go over the rest every frame, as before.
+  - A raise behind that the frame does not draw is dropped then, so it never takes the focus
+    later.
+  - tvision (FTXUI's hosted mode) hears only of a raise with the focus (`HostedWindow::raise`,
+    answered with `select()`), so it has no `raise_behind`. While a sheet or prompt shows, the
+    match stays where it is there, and the answer has `front #f` and its reason.
 - **The shell** (`components/shell.ari`): its slot grants `request.open` beside
   `request.main_view` (each only lets an application *ask*; the shell answers each request), asks
   the user for `delegate.keys`, `delegate.pointer`, `extend.menubar`, `extend.context_menu` and
@@ -1715,7 +1760,14 @@ document itself: a mount of nicotina's would be its child, inside its scope. It 
   as before; `request.open` opens the requester's sibling, named on its badge, neither reaching
   the other's state; a request with no input before it, or with its input over a second before
   the call, is dropped; a non-document comes back `other`; `app-info`; no token is a
-  `PermissionError`; a file outside a sandboxed requester's reach is refused; a trusted publisher
+  `PermissionError`; an application already open in the slot comes to the front with `front` true
+  (a new entry answers `front` false, and one with every window closed `front` false with its
+  reason), not for a request with no input in the last second, not for one open in another slot,
+  and behind the sheet or a prompt without the keys, or not at all, `front` false, on a host that
+  cannot raise behind one; on FTXUI it is raised behind the sheet, which keeps the focus, and on
+  tvision it is not raised and the answer says so (`cvcgl_imgui_app_open_front` does ImGui's, and
+  `cvcgl_imgui_windows_menu` and `ariadne_ftxui_test` each backend's raise without the focus); a
+  file outside a sandboxed requester's reach is refused; a trusted publisher
   opens without the sheet until its asks grow; a requested link is fetched once and opens as its
   origin's principal; two apps keep their own settings, sheets and input; and the real
   `shell.ari` in FTXUI (the sheet answered with a click, the settings page) and tvision's framed
@@ -2290,6 +2342,7 @@ ship drawn under the UI.
 | SH18 | Application settings (4.14): `main_window:` and `MainWindow` (scene, image, video, colour, gradient; cover, contain, fill, tile, centre), `Backend::draw_main_window` (ImGui, the terminals), `SceneAdapter::show_main_view`; `front:`, `(app-request-view)` and the `override` gate (never, ask, always); `contributes: settings:` and `app_settings:`; `shell.ari`'s *Main window* page and its own scene | runtime: the settings round-trip through the state tree (written, read back, copied leaf by leaf to a fresh app, read the same), the literal block's defaults under a bound subtree, a mounted document's block ignored; each kind handed to the backend as written, the picture once loaded, the video's frame; the gate: no token refused, `never` refused, `always` granted, `ask` posts once and Allow grants, `never` sends a requested front application back and leaves one the user put there; an application's page listed while it runs, in its scope, in `main_window` only while it is in front, and gone after Close, Quit and a withdrawn `extend.settings`, its values kept for reopening; cvcGL: each kind's pixels in the main window (a colour, a gradient at 0, 90 and 135 degrees, a picture in each fit, a video frame), the main view not drawn under them; without GL: each kind's fallback on a terminal and none without colour, FTXUI's cells and tvision's desktop for each kind it draws, the real `shell.ari` in FTXUI with its Settings window and an application's page |
 | SH18b | An application changes the main window's look with the user's permission ([ARIADNE_SHELL_SH18b.md](ARIADNE_SHELL_SH18b.md), designed 2026-12-08, agreed with Joe 2026-12-09): `request.main_window`, `(app-set-main-window LOOK)`, the *May change the main window* setting, the question in SH9's asking dialog, the answer under the application's answers key (SH16 keeps it), *Permissions...*'s row, *Put back* | set by that doc's section 7 |
 | SH19 | The Apps menu as the applications' host (4.9, *The Apps menu as the applications' host*; 4.7, *Menus by id*). SH19a: nesting by parent application in every placement, names unique among siblings, `role: app` spliced, the commands last, a mounted document's `quit` quitting it alone. SH19b: `app_menus:`, `app_menu:` and `- app_menus`; `shell.ari`'s Apps-hosted menus and its Settings menu; the Windows menu grouped per application, *Applications* dropped under `app_menus`; a `load:`'s `menu:`; FTXUI's cascading submenus. SH19c: `contributes: menus:` by id with `section:` and `order:`; `shell.ari`'s Help; a menu item's `key:` and the reserved keys; `ariadne.mounted`. SH19d (optional, later): the front application's title | set by 4.9's *Tests*: bar-line goldens in FTXUI and tvision with and without `app_menus`; `ariadne_runtime_test` on the menu tree; the shell's tmux runs through Apps › app › item; the arigl-web smoke |
+| SH20 | The focus follows the front ([ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md), designed 2026-12-25 from Joe's decision that day, by the rules of traditional window managers): whatever the user puts in front takes the focus at once; an application's own request takes it only as that doc's F2 allows and otherwise asks for attention (`ariadne.apps.<key>.attention`); a click focuses what it lands on, the main view included; what goes passes the focus on; a modal prompt holds it; `ariadne.focus_on`, `ariadne.focused` and the Runtime's accessors; held keys and arigl's camera follow the focus; the spec's new §6.1. SH20b, on CV6 once it has merged master: the focus for a canvas in front, tested on a terminal too, and Escape held from a terminal's own keys | set by that doc's sections 5.5 and 5.6, and SH20b's by its 5.8 |
 
 SH11 comes before SH12 to SH15, and before the shell hosts nicotina beside any other
 application. SH13 needs SH1; SH14 needs SH7 and SH13; SH15 needs all of them and SH3. SH16 can

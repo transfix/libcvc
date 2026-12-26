@@ -71,8 +71,8 @@ constituent    ::= source_char - (whitespace | other_space | delimiter | reserve
 delimiter      ::= #x22 | #x27 | #x28 | #x29 | #x2C | #x3B | #x5B | #x5D | #x7B | #x7D
                    /* " ' ( ) , ; [ ] { } */
 reserved       ::= #x5C | #x60                                           /* \ ` */
-boolean        ::= '#t' | 'true'
-nil            ::= '#f' | 'false' | 'nil'
+boolean        ::= '#t' | 'true' | '#f' | 'false'
+nil            ::= 'nil'
 number         ::= integer | decimal_float | float_special
 integer        ::= sign? (dec_integer | radix_integer)
 dec_integer    ::= '0' | [1-9] ('_'? [0-9])*
@@ -367,8 +367,8 @@ running process.
 | `tilde` | the two-element list `(~ datum)` |
 | `text_string`, `raw_text` | `std::string` holding UTF-8 text |
 | `byte_string`, `raw_bytes` | `bytes_value` |
-| `boolean` | `true` |
-| `nil` | nil (`std::monostate`). `#f` and `false` read as nil, not as `bool false` |
+| `boolean` | `bool`: `#t` and `true` are true, `#f` and `false` false |
+| `nil` | nil (`std::monostate`): no value. It is not false, though a condition takes it as false |
 | `integer` | `int64_t` |
 | `decimal_float`, `float_special` | `double` |
 | `symbol` | `symbol` |
@@ -383,7 +383,7 @@ starts a [state reference](#state-references). Nor with a `~` that touches what 
 `~x` is [`(~ x)`](#indexing-and-groups), while a lone `~` is a symbol. The whole token is then
 classified, in this order:
 
-1. `#t` and `true` are `boolean`. `#f`, `false` and `nil` are `nil`.
+1. `#t`, `true`, `#f` and `false` are `boolean`. `nil` is `nil`.
 2. A token that matches `number` exactly is a number.
 3. A token that matches `radix_prefixed` but is not a valid `integer` is an error, for example
    `0x1G`, `0b102`, `#xyz` or `0x`. A typo in a hex literal is reported, not read as a symbol.
@@ -776,7 +776,7 @@ the table below writes), and `cvc exec --print sexp|clew -f FILE` runs it on a s
 | Value | Written |
 |---|---|
 | nil | `nil` |
-| true, false | `#t`, `#f`. The reader reads `#f` as nil. |
+| true, false | `#t`, `#f` |
 | an int | its digits |
 | a float | its shortest round-trip text, with `.0` added when that is only digits: `2.0`, `-0.0`, `1e+21`, `inf`, `nan` |
 | a string | in quotes, with `\"`, `\\`, `\n`, `\t`, `\r`, `\0`, and `\xNN` for any other byte below 0x20 and for 0x7F. Other bytes are written as they are. |
