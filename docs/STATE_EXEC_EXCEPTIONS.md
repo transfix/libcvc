@@ -151,7 +151,7 @@ All 19 are bound in every default environment, and all are read-only (below).
 | Class | Parent | Raised by |
 |---|---|---|
 | `Exception` | | the root; `catch` without a type catches it |
-| `RuntimeError` | `Exception` | `error`; a native failure with no better class |
+| `RuntimeError` | `Exception` | `error`; a native failure with no better class; `(fork)` in a generator's body or a native function's data job, with `reason` `"data-job"` (docs/STATE_EXEC_DEVELOPER_GUIDE.md, "Forking") |
 | `TypeError` | `Exception` | a value of the wrong type; calling a non-function; the wrong number of arguments; a special form used with the wrong shape |
 | `ValueError` | `Exception` | a well-typed but invalid value (`(int "abc")`), `std::invalid_argument` |
 | `NameError` | `Exception` | an undefined symbol |

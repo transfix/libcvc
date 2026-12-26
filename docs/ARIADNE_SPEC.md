@@ -4608,7 +4608,9 @@ keep the built-in.
 - A generator is used once: a value it has given is not given again.
 - An exception raised in a generator's body ends the generator and is raised where it was
   advanced.
-- A generator's body may not use `with-lock`.
+- A generator's body may not use `with-lock`. Its `(fork)` is a `RuntimeError` with `reason`
+  `"data-job"`: the call advancing the generator waits on the body, so a child could not finish
+  it.
 
 #### Objects, apply and send
 
@@ -5051,7 +5053,9 @@ Each reads and writes one node with no other write between: not another program,
   possibly on another thread, and has no document resources there (its `stream-open` and
   `raster-open` fail); elsewhere it runs beside its parent. The parent and the child exchange
   values only by messages and through the state tree.
-- `fork` inside `with-lock` is a `LockError`.
+- `fork` inside `with-lock` is a `LockError`. `fork` in a generator's body, or inside a native
+  function's data job (a host's script slice calling it, say), is a `RuntimeError` with `reason`
+  `"data-job"`. Neither makes a child.
 - A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
   its floor or the caller's is a `PermissionError`.
 - In another execution group, `kill`, `pause`, `resume`, `inspect` and `ps` reach the processes
