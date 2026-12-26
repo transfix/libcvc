@@ -3,10 +3,12 @@
 // rests: by each corner and each edge of the screen, and in the middle with a tooltip taller than
 // the screen. A short tooltip is as ImGui always drew it: as wide as its text, beside the pointer.
 //
-// The check that failed before the wrap: "all of its text is inside its window". ImGui drew a long
-// tooltip's text on one line and clipped it at the viewport's edge. And for the tooltip taller than
-// the screen, "inside the viewport": with no side of the pointer to go on, ImGui put it just below
-// and right of the pointer, past the bottom and right edges.
+// The check that failed before the wrap: "all of its text is inside its window", at each of the
+// eight places. ImGui drew a long tooltip's text on one line and clipped it at the viewport's edge.
+// The tooltip taller than the screen checks the other half of the fix, the move. With the text
+// wrapped but not moved, "inside the viewport" fails. With no side of the pointer to go on, ImGui
+// put it just below and right of the pointer, past the bottom and right edges. Both were checked
+// against the code before the fix on 2026-12-26.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
