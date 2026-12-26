@@ -1379,9 +1379,9 @@ resolved here:
 
 The build (transfix/libcvc#2134) found five places where this design was wrong or silent (1-5), and
 its review found eight more (6-13). A check of those fixes found two more (14, 15) and corrected 7,
-8, 10 and 13; a second check corrected 7, 10 and 14 again. Each was fixed in the code to the rules
-of section 3, and the places above that they change point here. Where the design was silent (6-8,
-14, 15), the fix follows its evident intent.
+8, 10 and 13; a second check corrected 7, 10 and 14 again, and a third 7 once more. Each was fixed
+in the code to the rules of section 3, and the places above that they change point here. Where the
+design was silent (6-8, 14, 15), the fix follows its evident intent.
 
 1. **The focus history starts with the main view.** 5.3's Impl state did not say what
    `focus_history_` holds at start. Empty, it never holds the focus every document starts with, the
@@ -1435,7 +1435,11 @@ of section 3, and the places above that they change point here. Where the design
    click on its window clears its loader's mark. The Settings' scene (`ariadne.scene_focus`) stays
    the scene whose window took the focus (5.3 step 5): a click on a `load:`'s scene window gives
    the Settings that `load:`'s scene, not its loader's. `FocusWin` carries the window's own mount
-   (`own`, `app_of`) for it next to its application.
+   (`own`, `app_of`) for it next to its application. A request for the main view (`follow_front`)
+   goes by the same application, for `may_take_focus` and for the mark: a document's own `load:`
+   with no `menubar:` asks as the document, which may always take the focus, so its request is
+   never held and marks nothing. Marked under its own scope, it would keep a mark that no taking
+   of the focus clears, and a later pass-on to the main view would give it to no application.
 8. **The host's answer to the Runtime's own ask is no press.** Hosted in tvision, FTXUI answers
    `focus_main_view` by reporting no window (`set_window_focus("")`) after a window was drawn, and
    F3 read that as a press on the main view: `(app-focus)` of an application with no window open
