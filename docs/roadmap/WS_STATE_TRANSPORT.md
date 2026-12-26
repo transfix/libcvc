@@ -76,4 +76,7 @@ wake the blocked `accept()`, then joins.
   cyberpcangel.com MVP. This is the remaining end-to-end step and the only one not yet exercised.
 - `request_snapshot` over WS (the conference late-joiner bootstrap) + `fetch_chunk` (blob data plane) + heartbeat.
 - `wss://` (TLS) + bearer-token auth (mirror `state_transport_grpc`'s `tls_config`/`auth_config`).
+  Both are built: `auth_config` carries the room token in the subprotocol, and a native client
+  dials `wss://` through libcurl's TLS under the same Beast WebSocket, with `tls_config`'s CA
+  (transfix/libcvc#2093). The acceptor stays plain; a reverse proxy ends TLS in front of it.
 - Cleanup: extract the Frame codec (duplicated verbatim from `state_transport_grpc.cpp`) into a shared TU.

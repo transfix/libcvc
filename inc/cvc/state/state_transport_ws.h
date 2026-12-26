@@ -55,6 +55,15 @@ using ws_media_frame = media_frame;
 // connect_to_peer() has two client impls selected at compile time — Boost.Beast
 // on native, the browser WebSocket (emscripten/websocket.h) under __EMSCRIPTEN__.
 //
+// wss://. A browser's WebSocket speaks TLS itself. Natively, a client dials a
+// wss:// URL through libcurl (CURLOPT_CONNECT_ONLY): it makes the TCP connection
+// and the TLS session and verifies the server as it does for the host's https://
+// requests (the system's roots, or set_tls_config's CA alone, and the URL's host
+// against the certificate), and the same Beast WebSocket runs over it as over a
+// ws:// socket. The acceptor serves ws:// only: a relay is published on wss://
+// behind a reverse proxy that ends the TLS. dials_wss() says whether this build
+// can, and dial_error() why a dial failed before its upgrade.
+//
 // BUILD. Needs the generated Frame message (protobuf; NOT the gRPC service), so
 // it does not require CVC_ENABLE_GRPC — the proto's MESSAGES are generated for
 // this target even in a grpc-off / wasm build (the gRPC *service* stubs are what
@@ -66,7 +75,8 @@ using ws_media_frame = media_frame;
 // enough to replicate a room tree + room messages between a WS client and the
 // server, and (with relay) across to gRPC clients. DEFERRED to Phase 2, mirroring
 // state_transport_grpc: request_snapshot (the conference late-joiner bootstrap),
-// fetch_chunk (blob data plane), heartbeat, TLS (wss://), and bearer auth.
+// fetch_chunk (blob data plane), heartbeat, and bearer auth. (A client's wss:// is
+// above; a TLS acceptor is not planned.)
 //
 // Lifetime: like the other transports, stop() (or destroy) the transport BEFORE
 // destroying any registered state_cluster_shard, or an in-flight inbound frame
@@ -92,12 +102,31 @@ public:
   std::string listen_address() const;
 
   // ── Client ──
-  // Dial a WebSocket URL ("ws://host:port/path"; "/" path is fine). Opens the
-  // connection, sends Hello, and starts reading inbound frames on a reader
-  // (native: a thread; wasm: the browser event loop). Returns true once the
-  // handshake completes within `timeout`.
+  // Dial a WebSocket URL ("ws://host:port/path" or "wss://host[:port]/path"; "/"
+  // path is fine). Opens the connection, sends Hello, and starts reading inbound
+  // frames on a reader (native: a thread; wasm: the browser event loop). Returns
+  // true once the handshake completes. Natively, a wss:// dial's TLS connection and
+  // its upgrade each have `timeout` (a ws:// dial's sync connect fails fast).
   bool connect_to_peer(const std::string &url,
                        std::chrono::milliseconds timeout = std::chrono::milliseconds(4000));
+
+  // A wss:// relay's certificate, natively: verified against root_ca_pem's certificates (PEM)
+  // alone, as a grpcs:// relay's is (state_transport_grpc::tls_config), or "" for the system's
+  // roots, which the host's https:// requests use. The certificate must name the URL's host (or
+  // address) either way. Set before connect_to_peer(). A browser verifies with its own roots.
+  struct tls_config {
+    std::string root_ca_pem;
+  };
+  void set_tls_config(tls_config cfg) { _tls = std::move(cfg); }
+  // Why the last connect_to_peer() failed before the WebSocket upgrade, where it can say: a
+  // wss:// URL this build cannot dial, or whose TLS connection failed ("the relay's certificate
+  // failed verification: ...", naming an untrusted certificate or one that does not name the
+  // host; "the TLS handshake failed: ..."). "" otherwise: a ws:// URL's failures, and a refused
+  // upgrade, which refusal() says.
+  std::string dial_error() const;
+  // Whether this build dials wss://: a browser's WebSocket, or natively libcurl (7.77 or later,
+  // with TLS) under the WebSocket. Without it a wss:// dial fails, and dial_error() says why.
+  static bool dials_wss();
 
   // Stop the acceptor, close every connection, join reader threads (native).
   void stop();
@@ -399,6 +428,8 @@ public:
   // A dialed connection ended with WHY from the relay (a close frame's reason, a refused upgrade's
   // body): refusal() says it from now on. "" changes nothing.
   void note_refusal(std::string why);
+  // A dial failed before its upgrade, for WHY: dial_error() says it until the next dial.
+  void note_dial_error(std::string why);
   state_read_scope read_scope() const;
   // A scoped connection said who it is (its first Hello): set its read scope, on its reader.
   void on_identified(connection &c);
@@ -534,7 +565,9 @@ private:
   state_read_scope _read_scope;       // under _inbound_gate_mu
   std::shared_ptr<state_call_gate> _call_gate; // under _inbound_gate_mu
   mutable std::mutex _refusal_mu;
-  std::string _refusal; // refusal(), under _refusal_mu
+  std::string _refusal;    // refusal(), under _refusal_mu
+  std::string _dial_error; // dial_error(), under _refusal_mu
+  tls_config _tls;         // set before connect_to_peer()
   std::atomic<std::uint64_t> _calls_refused{0};
   std::atomic<std::uint64_t> _call_media_dropped{0};
   std::atomic<std::uint64_t> _scope_retractions{0};
