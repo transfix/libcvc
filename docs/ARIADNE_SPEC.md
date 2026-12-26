@@ -2603,6 +2603,19 @@ A node's rigid body in the scene's physics world: the motion alone (`dynamic`, `
   so it pushes what it passes, and holds still there until it is given another. A timed pose is
   reached along a straight line over its span, its angles turning the short way; a pose past the
   jump distance (20 m) is taken at once and pushes nothing.
+- **Poses from the document.** A node's kinematic body is given poses by the keys under
+  `<physics>.bodies.<node>.pose`, where `<physics>` is the scene's physics key (`physics` in the
+  document's scope) and `<node>` the node's id. Only a node whose id is one state-key segment has
+  them. They are the node's world pose: `x`, `y` and `z` in metres, all three needed, and
+  `heading`, `pitch` and `roll` in radians, 0 when not given, the rotation Rz(heading)
+  Ry(pitch) Rx(roll); or `matrix`, 16 numbers row-major, in their place, its scale divided out;
+  and `t`, the pose's time in seconds, when it is timed. A value that is not a number counts as
+  not given. The world reads them before each step, and a change is a new pose. A timed pose
+  after a timed one moves from where the body is over the difference of their times; the first,
+  an untimed one, and one whose time is earlier are reached at the end of the next step; one with
+  the last one's time is the same pose. A posed body loses its start velocity. After a restart,
+  and when its world is switched back on, the body starts where the document put it and takes
+  the keys again. A dynamic or static body takes no poses.
 - **Shape.** `auto` (the default) collides with what the node draws: a heightfield as terrain, a box
   or sphere primitive as itself, a plane as a thin slab under it, any other mesh as its convex hull
   (dynamic or kinematic) or itself (static). `box` and `sphere` on another mesh fit its bounds;

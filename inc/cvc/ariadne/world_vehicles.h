@@ -264,6 +264,26 @@ struct entity_pose {
   bool rear_axle = false;
 };
 
+// A body moved to the poses it is given, as entity_pose says: a `pose` entity's chassis, and a
+// scene node's kinematic body (SceneWorld, ARIADNE_SPEC.md `body:`). `from` and `to` are the pose
+// it moves from and the one it moves to (the last taken), `taken` the world tick that one was
+// taken at (the start of the step) and `span` the seconds it moves over (0: it is there).
+struct pose_track {
+  bool has_pose = false;
+  entity_pose from, to;
+  std::uint64_t taken = 0;
+  double span = 0.0;
+  // `given`, from world tick `now`: along the way from where the body is drawn (`drawn`; null: at
+  // `to`) when it is timed after the last and within `jump` m of it, else there at once.
+  void take(const entity_pose &given, const entity_pose *drawn, std::uint64_t now, double jump);
+  // Where it is at world tick `tick` on a world stepping `fixed_dt` s: between its two poses, or
+  // at the last. Its z as given (not finite stays so).
+  entity_pose at(std::uint64_t tick, double fixed_dt) const;
+};
+
+// The rotation Rz(heading) Ry(pitch) Rx(roll) as a quaternion: a pose's.
+cvc::physics::quat pose_quat(double heading, double pitch, double roll);
+
 // One entity's pose in a batch (WorldVehicles::set_poses).
 struct entity_pose_update {
   std::uint64_t id = 0;
