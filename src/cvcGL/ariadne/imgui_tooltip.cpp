@@ -4,6 +4,7 @@
 #include "imgui_tooltip.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <imgui.h>
@@ -159,20 +160,20 @@ void show_styled(const char *s, const Style &st) {
   const float fixed_h = st.height > 0.0f ? std::min(st.height, most_h) : 0.0f;
   const float wrap = std::max(1.0f, (fixed_w > 0.0f ? fixed_w : most_w) - 2.0f * pad.x);
   const float room_h = (fixed_h > 0.0f ? fixed_h : most_h) - 2.0f * pad.y;
-  const ImVec2 text =
+  const ImVec2 words =
       body.empty() ? ImVec2(0.0f, 0.0f) : ImGui::CalcTextSize(body.c_str(), nullptr, false, wrap);
   // The picture: no larger than its own size, the inner width, or the height the text leaves.
   ImVec2 picture(0.0f, 0.0f);
   if (st.image_size.x > 0.0f && st.image_size.y > 0.0f) {
-    const float left = room_h - (body.empty() ? 0.0f : text.y + gap);
+    const float left = room_h - (body.empty() ? 0.0f : words.y + gap);
     const float k =
         std::min({1.0f, wrap / st.image_size.x, std::max(0.0f, left) / st.image_size.y});
     if (k * st.image_size.x >= 1.0f && k * st.image_size.y >= 1.0f)
       picture = ImVec2(std::floor(st.image_size.x * k), std::floor(st.image_size.y * k));
   }
   const bool has_picture = picture.x > 0.0f;
-  const ImVec2 content(std::max(text.x, picture.x),
-                       picture.y + (has_picture && !body.empty() ? gap : 0.0f) + text.y);
+  const ImVec2 content(std::max(words.x, picture.x),
+                       picture.y + (has_picture && !body.empty() ? gap : 0.0f) + words.y);
   const ImVec2 size(fixed_w > 0.0f ? fixed_w : std::min(content.x + 2.0f * pad.x, most_w),
                     fixed_h > 0.0f ? fixed_h : std::min(content.y + 2.0f * pad.y, most_h));
   place(size);

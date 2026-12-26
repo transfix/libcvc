@@ -1863,23 +1863,25 @@ TEST(AriadneFtxui, LongTooltipWrapsToTheTerminal) {
 // §10.2 a tooltip with options, in a terminal: its size in cells (8 x 16 px a cell), its colours
 // in place of the inverse video, a frame in its border colour, padding in whole cells; and with no
 // options, as before (inverse, a cell of margin).
+namespace {
+std::string row_text(const TermRows &rows, std::size_t y); // below
+} // namespace
+
 TEST(AriadneFtxui, AStyledTooltipKeepsToItsSizeAndColours) {
   REQUIRE_FTXUI();
   std::string tip = "Starts here.";
-  for (int i = 0; i < 4; ++i)
+  for (int i = 0; i < 2; ++i) // about 8 rows at 18 columns: within half the screen's 24
     tip += " The quick brown fox jumps over the lazy dog.";
-  tip += " Ends here.";
+  tip += " Finished.";
   Widget c = checkbox("Long", "long");
   c.tooltip = tip;
   TooltipOptions &o = c.tooltip_spec.look;
   o.max_width.value = 24.0f * 8.0f; // 24 cells
-  o.background.set = true;
-  o.background.rgb[2] = 1.0f; // blue
-  o.color.set = true;
-  o.color.rgb[0] = o.color.rgb[1] = 1.0f; // yellow
-  o.border.set = true;
-  o.border.rgb[0] = 1.0f; // red
-  o.pad_x = 16.0f;        // 2 cells
+  // Yellow on blue, in a red frame.
+  o.background = ItemColor{true, {0.0f, 0.0f, 1.0f}};
+  o.color = ItemColor{true, {1.0f, 1.0f, 0.0f}};
+  o.border = ItemColor{true, {1.0f, 0.0f, 0.0f}};
+  o.pad_x = 16.0f; // 2 cells
   o.pad_y = 0.0f;
   FtxuiBackend::Options opts;
   opts.palette = FtxuiBackend::Options::Palette::TrueColor;
@@ -1888,7 +1890,7 @@ TEST(AriadneFtxui, AStyledTooltipKeepsToItsSizeAndColours) {
   t.draw();
   ASSERT_TRUE(t.be.tooltip_styled());
   EXPECT_TRUE(t.shows("Starts here.")) << t.screen;
-  EXPECT_TRUE(t.shows("Ends here.")) << "all of it shows\n" << t.screen;
+  EXPECT_TRUE(t.shows("Finished.")) << "all of it shows\n" << t.screen;
   const TermRows rows = t.be.render_tooltip(80, 12);
   ASSERT_GE(rows.size(), 3u);
   for (const std::vector<TermCell> &r : rows)
@@ -1905,7 +1907,7 @@ TEST(AriadneFtxui, AStyledTooltipKeepsToItsSizeAndColours) {
   EXPECT_NE(rows[1][3].bg.find("48;2;0;0;255"), std::string::npos) << rows[1][3].bg;
   bool ends = false;
   for (std::size_t y = 0; y < rows.size(); ++y)
-    ends = ends || row_text(rows, y).find("Ends here.") != std::string::npos;
+    ends = ends || row_text(rows, y).find("Finished.") != std::string::npos;
   EXPECT_TRUE(ends) << "wrapped inside the frame";
 
   // No options: as before.

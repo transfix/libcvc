@@ -169,8 +169,7 @@ int main() {
   ari::TooltipOptions narrow;
   narrow.max_width.value = 300.0f;
   narrow.pad_x = narrow.pad_y = 12.0f;
-  narrow.background.set = true;
-  narrow.background.rgb[0] = 1.0f;
+  narrow.background = ari::ItemColor{true, {1.0f, 0.0f, 0.0f}};
   narrow.no_border = true;
   wins.push_back(spot("NARROW", 100.0f, 120.0f, "narrow tooltip", words("NARROW", 12), narrow));
   ari::TooltipOptions pic;
