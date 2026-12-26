@@ -175,20 +175,32 @@
 // loop out of step with the display: on a 144 Hz screen frames stay up for one, two or three
 // refreshes unevenly, and the view judders as the mouse turns it. A hidden tab draws no animation
 // frames; there the timer (100 ms, which the browser stretches to about a second) keeps the loop,
-// and the room's link, going.
+// and the document's on_tick and the calls it makes, going. A page hidden for long has its timers
+// held for longer still (Chrome: one wake a minute after 5 minutes), so a hidden page also wakes
+// on its relay links' messages, which the browser does not hold back that way (the relay pings
+// each link every 2 s): state_transport_ws calls Module.cvcNetworkInput on each one, and the wait
+// ends at the first one a second or more after it began.
 // clang-format off: a JavaScript body
 EM_ASYNC_JS(void, arigl_wait_frame, (), {
   await new Promise(function(resolve) {
-    var done = false, timer = 0;
+    var done = false, timer = 0, began = performance.now();
+    var wake = function() {
+      if (performance.now() - began >= 1000)
+        go();
+    };
     var go = function() {
       if (done)
         return;
       done = true;
       clearTimeout(timer);
+      if (Module.cvcNetworkInput === wake)
+        Module.cvcNetworkInput = null;
       resolve();
     };
     timer = setTimeout(go, 100);
     requestAnimationFrame(go);
+    if (typeof document !== 'undefined' && document.hidden)
+      Module.cvcNetworkInput = wake;
   });
 });
 // The page's loading screen's yield while a document loads (cvc/ariadne/web_loading.h): back once

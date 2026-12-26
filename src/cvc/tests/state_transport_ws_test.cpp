@@ -647,9 +647,9 @@ TEST(StateTransportWsTest, LinkProbeMeasuresRoundTripAtBothEnds) {
 }
 
 // A client that sends nothing of its own but still answers the relay's Pings is alive, so the idle
-// reaper keeps it -- the backgrounded-browser-tab case (its WebSocket onmessage still fires and
-// answers, while its timers are throttled). A client that cannot answer is still reaped
-// (RelayReapsIdleConnection).
+// reaper keeps it (a page with nothing to say: its WebSocket onmessage answers). A client that
+// cannot answer is still reaped (RelayReapsIdleConnection), unless it asked for a quiet allowance
+// first (AQuietAllowanceKeepsASilentClientPastTheIdleTimeout: a hidden page the browser holds).
 TEST(StateTransportWsTest, QuietClientAnsweringPingsIsNotReaped) {
   cvc::app aA;
   cvc::state_transport_ws S, tA;
@@ -674,6 +674,143 @@ TEST(StateTransportWsTest, QuietClientAnsweringPingsIsNotReaped) {
   }
   EXPECT_EQ(reaped.load(), 0) << "a client answering Pings is not a ghost";
   EXPECT_EQ(S.connection_count(), 1u);
+  tA.stop();
+  S.stop();
+}
+
+// A hidden browser page asks its relay for a quiet allowance (Ping.quiet_ms): the browser may hold
+// the page, and the WebSocket event that answers the relay's Pings, for seconds at a time. These
+// raw clients send a Hello and one Ping with an ask, then nothing at all (a page the browser holds:
+// no frames, no answers), and the relay's reaper runs with a short timeout.
+namespace {
+std::string varint_field(unsigned field, std::uint64_t v) {
+  std::string out(1, static_cast<char>(field << 3)); // wire type 0
+  for (; v >= 0x80; v >>= 7)
+    out.push_back(static_cast<char>((v & 0x7f) | 0x80));
+  out.push_back(static_cast<char>(v));
+  return out;
+}
+// Frame{ping: Ping{seq: 1, quiet_ms: QUIET}} (Frame.ping = 10; Ping.quiet_ms = 3).
+std::string quiet_ping_frame(std::uint32_t quiet_ms) {
+  return pb_field(10u, varint_field(1, 1) + varint_field(3, quiet_ms));
+}
+struct quiet_relay {
+  cvc::state_transport_ws S;
+  std::atomic<int> closed{0};
+  std::atomic<std::int64_t> closed_at_ms{0};
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+  explicit quiet_relay(std::chrono::milliseconds max_quiet) {
+    S.set_ping_interval(std::chrono::milliseconds(0)); // the raw clients answer nothing anyway
+    S.set_max_quiet(max_quiet);
+    S.start("127.0.0.1:0", "S", "C");
+    S.set_relay(true);
+    S.set_on_connection_closed([this](const std::string &) {
+      closed_at_ms.store(elapsed_ms());
+      closed.fetch_add(1);
+    });
+  }
+  std::int64_t elapsed_ms() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 t0)
+        .count();
+  }
+  // Reap with TIMEOUT every 20 ms until the client is gone or UNTIL_MS since t0 has passed.
+  void reap_until(std::chrono::milliseconds timeout, std::int64_t until_ms) {
+    while (closed.load() == 0 && elapsed_ms() < until_ms) {
+      S.reap_idle(timeout);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+};
+// The raw client: its Hello as node Q, then pings, each an ask; t0 is set after the last.
+void ask_quiet(quiet_relay &r, raw_ws_client &c, std::initializer_list<std::uint32_t> asks) {
+  c.write(hello_frame("Q", "C", ""));
+  for (const std::uint32_t q : asks)
+    c.write(quiet_ping_frame(q));
+  ASSERT_TRUE(wait_until(
+      [&] {
+        const auto links = r.S.link_reports();
+        return links.size() == 1 && links[0].remote_node_id == "Q" &&
+               std::abs(links[0].quiet_s - static_cast<double>(*(asks.end() - 1)) * 1e-3) < 1e-6;
+      },
+      std::chrono::milliseconds(2000)))
+      << "the relay took the last ask";
+  r.t0 = std::chrono::steady_clock::now();
+}
+} // namespace
+
+TEST(StateTransportWsTest, AQuietAllowanceKeepsASilentClientPastTheIdleTimeout) {
+  quiet_relay r(std::chrono::seconds(5));
+  raw_ws_client c(r.S.listen_address());
+  ask_quiet(r, c, {1200});
+  // Silent for 0.8 s against a 150 ms timeout: kept, as the ask says.
+  r.reap_until(std::chrono::milliseconds(150), 800);
+  EXPECT_EQ(r.closed.load(), 0) << "reaped at " << r.closed_at_ms.load() << " ms, inside its ask";
+  EXPECT_EQ(r.S.connection_count(), 1u);
+  // Past the ask it is a ghost like any other.
+  r.reap_until(std::chrono::milliseconds(150), 5000);
+  EXPECT_EQ(r.closed.load(), 1) << "a client silent past its ask is reaped";
+  EXPECT_GE(r.closed_at_ms.load(), 1100) << "kept through most of its ask";
+  r.S.stop();
+}
+
+TEST(StateTransportWsTest, AQuietAllowanceIsCappedByTheRelaysMaxQuiet) {
+  quiet_relay r(std::chrono::milliseconds(500));
+  raw_ws_client c(r.S.listen_address());
+  ask_quiet(r, c, {3600000}); // a hidden page asks for an hour
+  r.reap_until(std::chrono::milliseconds(100), 5000);
+  EXPECT_EQ(r.closed.load(), 1);
+  EXPECT_GE(r.closed_at_ms.load(), 400) << "kept for about the relay's max_quiet";
+  EXPECT_LT(r.closed_at_ms.load(), 3000) << "not for the hour it asked for";
+  r.S.stop();
+}
+
+TEST(StateTransportWsTest, AnAskOfZeroEndsTheQuietAllowance) {
+  quiet_relay r(std::chrono::seconds(30));
+  raw_ws_client c(r.S.listen_address());
+  ask_quiet(r, c, {20000, 0}); // hidden, then shown again
+  r.reap_until(std::chrono::milliseconds(150), 5000);
+  EXPECT_EQ(r.closed.load(), 1);
+  EXPECT_LT(r.closed_at_ms.load(), 3000) << "the timeout again, not the 20 s it asked for before";
+  r.S.stop();
+}
+
+TEST(StateTransportWsTest, AMaxQuietOfZeroHonoursNoAsk) {
+  quiet_relay r(std::chrono::milliseconds(0));
+  raw_ws_client c(r.S.listen_address());
+  ask_quiet(r, c, {20000});
+  r.reap_until(std::chrono::milliseconds(150), 5000);
+  EXPECT_EQ(r.closed.load(), 1);
+  EXPECT_LT(r.closed_at_ms.load(), 3000) << "reaped at the timeout";
+  r.S.stop();
+}
+
+// A client transport's own ask (set_quiet_allowance) rides its Pings, a change at once, and the
+// relay keeps its link through a silence that long.
+TEST(StateTransportWsTest, AClientsQuietAllowanceRidesItsPings) {
+  cvc::app aA;
+  cvc::state_transport_ws S, tA;
+  S.set_ping_interval(std::chrono::milliseconds(0));
+  tA.set_ping_interval(std::chrono::seconds(30)); // the first Ping, then only a changed ask
+  S.start("127.0.0.1:0", "S", "C");
+  S.set_relay(true);
+  cvc::state_cluster_shard sA(aA, "C", "A");
+  sA.attach();
+  tA.register_shard(&sA);
+  ASSERT_TRUE(tA.connect_to_peer(ws(S.listen_address()), std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(wait_identified(S, 1, std::chrono::milliseconds(2000)));
+  const auto quiet_at_relay = [&] {
+    const auto links = S.link_reports();
+    return links.size() == 1 ? links[0].quiet_s : -1.0;
+  };
+  EXPECT_EQ(quiet_at_relay(), 0.0) << "no ask until one is made";
+  tA.set_quiet_allowance(std::chrono::seconds(7));
+  EXPECT_EQ(tA.quiet_allowance(), std::chrono::seconds(7));
+  EXPECT_TRUE(wait_until([&] { return quiet_at_relay() == 7.0; }, std::chrono::milliseconds(2000)))
+      << "a changed ask goes out at once, not at the next 30 s Ping: " << quiet_at_relay();
+  tA.set_quiet_allowance(std::chrono::milliseconds(0));
+  EXPECT_TRUE(wait_until([&] { return quiet_at_relay() == 0.0; }, std::chrono::milliseconds(2000)))
+      << quiet_at_relay();
   tA.stop();
   S.stop();
 }

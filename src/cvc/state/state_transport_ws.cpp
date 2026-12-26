@@ -32,6 +32,7 @@
 #include <cvc/state/state_identity.h> // constant_time_equal
 #include <cvc/state/state_transport_ws.h>
 #include <future>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -53,7 +54,25 @@
 #include <cstdint>
 #include <cstdlib> // std::getenv — CVC_WS_BROADCAST_DEBUG diagnostic gate
 #include <cstring>
+#include <emscripten/em_js.h> // EM_JS: the page's visibility and its wake hook (below)
 #include <emscripten/websocket.h>
+#endif
+
+#ifdef __EMSCRIPTEN__
+// clang-format off: JavaScript bodies
+// Whether the transport's page is hidden (document.hidden; never under node, which has no page):
+// a hidden page asks its relay for a quiet allowance (state_transport_ws::note_page_visibility).
+EM_JS(int, cvc_ws_page_hidden, (), {
+  return (typeof document !== 'undefined' && document.hidden) ? 1 : 0;
+});
+// The page's hook for a message that came in (Module.cvcNetworkInput, when the page sets one):
+// arigl's frame loop wakes a hidden page on it, as the browser may hold a hidden page's timers for
+// a minute (arigl/main.cpp, arigl_wait_frame).
+EM_JS(void, cvc_ws_network_input, (), {
+  if (typeof Module !== 'undefined' && typeof Module.cvcNetworkInput === 'function')
+    Module.cvcNetworkInput();
+});
+// clang-format on
 #endif
 
 namespace cvc {
@@ -560,6 +579,9 @@ public:
   // reaper uses it to drop the ghost. 0 until the first frame; set to "now" when a connection opens
   // so a brand-new, not-yet-speaking client is not reaped.
   std::atomic<std::int64_t> last_rx_ns{0};
+  // The quiet allowance the peer's latest Ping asked for (Ping.quiet_ms; 0: none): reap_idle keeps
+  // the connection through a silence that long, up to the transport's max_quiet().
+  std::atomic<std::uint32_t> peer_quiet_ms{0};
   // Link quality (state_link_stats): traffic both ways + the Ping/Pong round trip. `accepted` marks
   // the server end; opened_ns (steady-clock) is the report's age base, set at registration.
   state_link_stats link;
@@ -1274,6 +1296,7 @@ bool em_ws_on_message(int, const EmscriptenWebSocketMessageEvent *e, void *ud) {
   auto *c = static_cast<state_transport_ws::connection *>(ud);
   if (!e->isText) // frames are binary protobuf
     c->owner->deliver_inbound(c, e->data, e->numBytes);
+  cvc_ws_network_input();
   return true;
 }
 bool em_ws_on_close(int, const EmscriptenWebSocketCloseEvent *e, void *ud) {
@@ -1392,8 +1415,10 @@ void state_transport_ws::deliver_inbound(connection *c, const void *data, std::s
   if (!in.ParseFromArray(data, static_cast<int>(len)))
     return;
   // Link probe: answer a Ping at once (in a browser this runs in the WebSocket onmessage event,
-  // which a backgrounded tab still receives), and measure a Pong against our own clock.
+  // when the browser lets the page run), keep its quiet allowance, and measure a Pong against our
+  // own clock.
   if (in.has_ping()) {
+    c->peer_quiet_ms.store(in.ping().quiet_ms(), std::memory_order_relaxed);
     pb::Frame f;
     f.mutable_pong()->set_seq(in.ping().seq());
     f.mutable_pong()->set_sent_ns(in.ping().sent_ns());
@@ -1881,7 +1906,8 @@ std::size_t state_transport_ws::pump_shard(state_cluster_shard &shard) {
 
 std::size_t state_transport_ws::pump_all() {
 #ifdef __EMSCRIPTEN__
-  send_pings_if_due(); // no ping thread in a browser: the frame pump drives the probe
+  note_page_visibility(); // a hidden page asks its relay for a quiet allowance (kHiddenQuiet)
+  send_pings_if_due();    // no ping thread in a browser: the frame pump drives the probe
 #endif
   std::vector<state_cluster_shard *> snap;
   {
@@ -2082,6 +2108,7 @@ std::vector<state_link_report> state_transport_ws::link_reports() const {
     r.accepted = c->accepted;
     r.age_s = static_cast<double>(now - c->opened_ns) * 1e-9;
     r.idle_s = static_cast<double>(now - c->last_rx_ns.load()) * 1e-9;
+    r.quiet_s = static_cast<double>(c->peer_quiet_ms.load(std::memory_order_relaxed)) * 1e-3;
     r.stats = c->link.read();
     if (c->call && c->call_joined.load(std::memory_order_acquire))
       r.call = c->call;
@@ -2105,6 +2132,7 @@ void state_transport_ws::send_pings_if_due() {
     std::lock_guard<std::mutex> lk(_conns_mu);
     conns = _conns;
   }
+  const std::uint32_t quiet = quiet_ask_ms();
   for (auto &c : conns) {
     // Skip a connection that cannot send yet, and one whose send buffer is badly backed up (the
     // write would block the prober behind it; its RTT would only measure the backlog anyway).
@@ -2113,9 +2141,39 @@ void state_transport_ws::send_pings_if_due() {
     pb::Frame f;
     f.mutable_ping()->set_seq(c->link.next_ping_seq());
     f.mutable_ping()->set_sent_ns(steady_ns());
+    if (quiet != 0)
+      f.mutable_ping()->set_quiet_ms(quiet);
     if (c->try_write(f))
       _sent_frames.fetch_add(1, std::memory_order_relaxed);
   }
+}
+
+std::uint32_t state_transport_ws::quiet_ask_ms() const noexcept {
+  const std::int64_t ask = (std::max)(_quiet_ask_ms.load(std::memory_order_relaxed),
+                                      _hidden_ask_ms.load(std::memory_order_relaxed));
+  return static_cast<std::uint32_t>(
+      (std::min)(ask, static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())));
+}
+
+void state_transport_ws::set_quiet_allowance(std::chrono::milliseconds quiet) {
+  const std::int64_t ms = quiet.count() > 0 ? quiet.count() : 0;
+  // A changed ask goes out with the next Ping, sent at once.
+  if (_quiet_ask_ms.exchange(ms, std::memory_order_relaxed) != ms)
+    _next_ping_ns.store(0, std::memory_order_relaxed);
+}
+
+void state_transport_ws::note_page_visibility() {
+#ifdef __EMSCRIPTEN__
+  // A hidden page asks for kHiddenQuiet; shown again, it asks for nothing (its next Ping, sent at
+  // once, says so) and notes when, for reap_idle's grace.
+  const std::int64_t want = cvc_ws_page_hidden() ? kHiddenQuiet.count() : 0;
+  const std::int64_t had = _hidden_ask_ms.exchange(want, std::memory_order_relaxed);
+  if (had == want)
+    return;
+  if (want == 0)
+    _shown_at_ns.store(steady_ns(), std::memory_order_relaxed);
+  _next_ping_ns.store(0, std::memory_order_relaxed);
+#endif
 }
 
 void state_transport_ws::ping_loop() {
@@ -3232,15 +3290,22 @@ std::size_t state_transport_ws::reap_idle(std::chrono::milliseconds timeout) {
   // 1) Shut down connections gone silent past the timeout. A conference client streams media
   // continuously, so a peer that navigated/reloaded away (its socket not cleanly closed) stops
   // sending; shutdown() wakes its reader's blocked read(), which fires _on_conn_closed (retracting
-  // the ghost) and sets reader_done. Same mechanism stop() uses to interrupt a blocked read.
+  // the ghost) and sets reader_done. Same mechanism stop() uses to interrupt a blocked read. A peer
+  // that asked for a quiet allowance (a hidden browser page) has that long, up to max_quiet().
+  const std::int64_t max_quiet_ns = _max_quiet_ms.load(std::memory_order_relaxed) * 1000000;
   for (auto &c : snap) {
     if (!c || !c->alive.load() || !c->ws)
       continue;
     const std::int64_t last = c->last_rx_ns.load(std::memory_order_relaxed);
-    if (last != 0 && (now - last) > to_ns) {
+    const std::int64_t quiet_ns = (std::min)(
+        static_cast<std::int64_t>(c->peer_quiet_ms.load(std::memory_order_relaxed)) * 1000000,
+        max_quiet_ns);
+    const std::int64_t limit = (std::max)(to_ns, quiet_ns);
+    if (last != 0 && (now - last) > limit) {
       const std::string *pid = c->peer_id();
-      std::fprintf(stderr, "[ws] reaping idle connection node='%s' idle=%.1fs\n",
-                   pid ? pid->c_str() : "", static_cast<double>(now - last) / 1.0e9);
+      std::fprintf(stderr, "[ws] reaping idle connection node='%s' idle=%.1fs%s\n",
+                   pid ? pid->c_str() : "", static_cast<double>(now - last) / 1.0e9,
+                   limit > to_ns ? " (past the quiet it asked for)" : "");
       beast::error_code ec;
       c->ws->next_layer().shutdown(tcp::socket::shutdown_both, ec);
       c->ws->next_layer().close(ec);
@@ -3269,16 +3334,28 @@ std::size_t state_transport_ws::reap_idle(std::chrono::milliseconds timeout) {
   // A browser: close a link silent past the timeout (the relay, or the path to it, gone without
   // closing; the relay pings it every 2 s), so it is no longer a link and its client dials again.
   // The socket is deleted with it, so no callback can reach the connection any more, and it is
-  // swept here. A backgrounded tab still answers the relay's Pings from onmessage, so it is not
-  // silent; a frozen one may find its link stale when it wakes, and the relay will have closed
-  // its end by then.
+  // swept here. The page judges a link only by time it ran itself: a browser holds a hidden page
+  // (and a busy one) for seconds at a time, and the relay's Pings wait in the page's event queue
+  // meanwhile. So while the page is hidden, and for kShownGraceS after it is shown, its own ask
+  // stands in for the timeout (the relay keeps its end as long, up to its own limit); and a call
+  // more than kStalledS after the one before only notes the time, so the messages that came while
+  // the page was held are read before the next call judges the link. A link closed by the relay
+  // meanwhile is the browser's onclose, swept below.
   const std::int64_t now = steady_ns();
-  const std::int64_t to_ns = static_cast<std::int64_t>(timeout.count()) * 1000000;
+  const std::int64_t prev = _last_reap_ns.exchange(now, std::memory_order_relaxed);
+  const bool stalled = prev != 0 && static_cast<double>(now - prev) * 1e-9 > kStalledS;
+  const std::int64_t shown = _shown_at_ns.load(std::memory_order_relaxed);
+  const bool lately_hidden = _hidden_ask_ms.load(std::memory_order_relaxed) != 0 ||
+                             (shown != 0 && static_cast<double>(now - shown) * 1e-9 < kShownGraceS);
+  const std::int64_t to_ns =
+      (std::max)(static_cast<std::int64_t>(timeout.count()),
+                 lately_hidden ? static_cast<std::int64_t>(kHiddenQuiet.count()) : 0) *
+      1000000;
   std::lock_guard<std::mutex> lk(_conns_mu);
   for (auto it = _conns.begin(); it != _conns.end();) {
     connection *c = it->get();
     const std::int64_t last = c ? c->last_rx_ns.load(std::memory_order_relaxed) : 0;
-    if (c && c->alive.load() && c->em_socket >= 0 && last != 0 && now - last > to_ns) {
+    if (!stalled && c && c->alive.load() && c->em_socket >= 0 && last != 0 && now - last > to_ns) {
       std::fprintf(stderr, "[ws] closing a silent link (idle %.1fs)\n",
                    static_cast<double>(now - last) / 1.0e9);
       c->alive.store(false);
