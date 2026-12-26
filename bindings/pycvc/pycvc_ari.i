@@ -97,6 +97,9 @@ static pycvc::python_exception pycvc_ari_take_exception(const char *what) {
 // set_root takes a cvc::ariadne::Widget by value (the programmatic-tree path); not marshallable from
 // Python — the Python surface loads .ari files instead.
 %ignore cvc::gl::ariadne::AriRuntime::set_root;
+// set_scene_extras takes a host's tagged room-entity nodes (scene_tagged.h), which a C++ host
+// draws; Python has no form of them.
+%ignore cvc::gl::ariadne::AriRuntime::set_scene_extras;
 
 // ── the GIL ──────────────────────────────────────────────────────────────────────────────────────
 // A frame runs the document's programs, and they call Python: an on() handler or a function, on
