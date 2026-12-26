@@ -229,6 +229,12 @@ std::string hits = state::instance(app)("stats.hits").updateValue([](const std::
   the new value still fits, so an `int` counter stays an `int` after `state-incr`. The rule runs
   under the node's mutex, so it must not touch the node, and an exception from it leaves the
   node unchanged.
+- **Value forms.** `compareAndSetValue` and `exchangeValue` with a rule also take each text as a
+  `value_form`: `form(old type name)` gives the text to compare or store, worked out under the same
+  hold of the mutex, so it reads the type the update replaces. The DSL's `state-cas` and
+  `state-swap` pass one for a bool: `1` or `0` on a bool node, which so stays a bool, and `true` or
+  `false` on any other. Like a rule, a form must not touch the node, and an exception from it
+  leaves the node unchanged.
 - **Links.** These members write the node a read through a transparent link sees. A writable
   transparent link writes its target, as `value(v)` does, and refuses as it does when a link on
   its chain does not write through (`resolveWriteLink`). A transparent link that is not

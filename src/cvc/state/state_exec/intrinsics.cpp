@@ -122,6 +122,21 @@ std::string atomic_scalar(const value_t &v, const char *name) {
   return coerce_state_string(v);
 }
 
+// The text an atomic native compares or stores for `v`, whose atomic_scalar is `text`, on a node of
+// type `type` (cvc::state::value_form, worked out under the node's mutex). A bool takes the form
+// the node's type keeps it in when that type takes it, as typed <- writes it: 1 or 0 on a bool
+// node, which so stays a bool. Anything else, and a bool on a node whose type doesn't take it, is
+// `text`, which atomic_value_type makes text when it doesn't fit the type.
+std::string atomic_text(const value_t &v, const std::string &text, const std::string &type) {
+  if (!std::holds_alternative<bool>(v.v))
+    return text;
+  try {
+    return typed_value_text(type, text);
+  } catch (const std::exception &) { // not of the type: the node becomes text
+    return text;
+  }
+}
+
 void require_root(const intrinsics_context *ctx, const char *name) {
   if (!ctx->root)
     throw std::runtime_error(std::string(name) + ": no state root bound");
@@ -283,7 +298,8 @@ state_ptr atomic_node(intrinsics_context *ctx, const std::string &path, chain_pi
 // `new` succeeds without writing), else #f. An absent node matches only a nil (or "") expected, and
 // is made only then.
 // Like state-swap and state-incr, a changed node keeps a type the new value still fits
-// (atomic_value_type); otherwise it becomes text.
+// (atomic_value_type); otherwise it becomes text. A bool `expected` or `new` is compared and stored
+// in the node's type's form (atomic_text): #t matches a bool node's 1, and #f stores its 0.
 value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 3, "state-cas");
   require_root(ctx, "state-cas");
@@ -294,18 +310,28 @@ value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> ar
     return value_t(false);
   chain_pins pins(ctx->pin_scratch);
   return value_t(
-      atomic_node(ctx, path, pins)->compareAndSetValue(expected, desired, atomic_value_type));
+      atomic_node(ctx, path, pins)
+          ->compareAndSetValue(
+              [&](const std::string &type) { return atomic_text(args[1], expected, type); },
+              [&](const std::string &type) { return atomic_text(args[2], desired, type); },
+              atomic_value_type));
 }
 
 // (state-swap path new): the value it replaced, nil when the node was absent or "".
-// The node keeps a type the new value still fits (atomic_value_type); otherwise it becomes text.
+// The node keeps a type the new value still fits (atomic_value_type); otherwise it becomes text. A
+// bool is stored in the node's type's form (atomic_text): #t on a bool node stores 1, and the node
+// stays a bool.
 value_t intrinsic_state_swap(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 2, "state-swap");
   require_root(ctx, "state-swap");
   const auto &path = as_string(args[0], "state-swap");
   const std::string desired = atomic_scalar(args[1], "state-swap");
   chain_pins pins(ctx->pin_scratch);
-  std::string old = atomic_node(ctx, path, pins)->exchangeValue(desired, atomic_value_type);
+  std::string old =
+      atomic_node(ctx, path, pins)
+          ->exchangeValue(
+              [&](const std::string &type) { return atomic_text(args[1], desired, type); },
+              atomic_value_type);
   return old.empty() ? nil_value() : value_t(std::move(old));
 }
 

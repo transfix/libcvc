@@ -15,6 +15,16 @@ to M of [ARIADNE_SPEC.md](../ARIADNE_SPEC.md) and spec §N its section; guide N 
 A bare path is in libcvc. Paths and line numbers are at 62bfc9350; implementers re-check each
 before editing.*
 
+*Amended 2026-12-25 after the review of CV4 to CV6 and Joe's decision on the focus, which section 14
+records as Q16: 3.8, 5.2, 5.4, 5.7, 6.2, 8.5, 8.6, 10.3, items 15 and 20 of section 13, Q16, the
+phases' order and BK2 to BK5, sections 16 to 18 and both appendices. SHELL N is
+[ARIADNE_SHELL.md](ARIADNE_SHELL.md); SH20 FN is rule FN of
+[ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md), SH20, the shell's focus design. The amendment's bare
+citations are at 62bfc9350, as the rest's; of the files it cites, master 5084da758 differs only in
+the spec past line 5305 (spec 6126-6127 is master's 6155-6156), in the guide past line 11608 and in
+ARIADNE_CANVAS.md past line 990. Its own (cv6) citations are at 3667be5c4, #2086's head that day,
+which writes a front application's picture status (8.5); the rest's stay at c6e784bc0.*
+
 ## 1. Why
 
 Joe asked for the canvas plan's example game to be a multiplayer one (2026-12-25):
@@ -268,7 +278,9 @@ over and a restart show only once a snapshot confirms them (6.8).
   clock of 3.11) are stored as remaining ticks that do not decrease while paused (7.9).
 - A pause is a control event at a tick (6.4, 7.9). Alone, it takes effect at once (6.10).
 - A single-player game pauses when its window loses focus or its page is hidden, once the host
-  reports it; BK2 makes arigl and arigl-web report it (5.4).
+  reports it; BK2 makes arigl and arigl-web report it (5.4). Mounted, it also pauses when its
+  application loses the focus inside the reader, which it reads from `ariadne.focused` going to 0 in
+  its own scope (SH20 F8).
 
 ### 3.9 Game over
 
@@ -457,7 +469,8 @@ the launch latch, the heartbeat and the focus rule.
 - **Escape is not bound.** Escape held a second sends the front application back to its window
   (spec 1240-1241; `ariadne.cpp:4303, 8298, 18304`; (cv6) canvas 1051, 1059), which is the case of
   a mounted Tierwall in front, and arigl's mouse look gives the mouse back on Escape
-  (`keys.h:43-44`).
+  (`keys.h:43-44`). Sent back, a Tierwall that had the focus on the main view keeps it in its
+  windows, which come forward (SH20 F4); its paddle stops, its canvas no longer shown (5.4).
 
 ### 5.3 Analogue speed
 
@@ -483,17 +496,73 @@ so the proposal, the client's log and the relay's input are the same bits (7.8).
   while a stick moves.
 - **Which scope gets input.** `ariadne.input.keys` is written into the top document's scope always
   (`ariadne.cpp:17850`) and into a mount's only while the mount runs `on_tick:`
-  (`ariadne.cpp:17851-17853`; spec 970-974; `ensure_mount_tick`, `ariadne.cpp:5428-5429`). BK3b
-  writes the keys and the pad leaves into every mount that hosts an arena as well, with or without
-  `on_tick:`; the example runs no `on_tick:` for play (8.2).
+  (`ariadne.cpp:17851-17853`; spec 970-974; `ensure_mount_tick`, `ariadne.cpp:5428-5429`). SH20
+  narrows a mount's list to the focus: it is written only while the mount's application has the
+  focus, holds `delegate.keys` and would take a key-down (no modal prompt but its own shows, and no
+  text field outside it has the keyboard), the held list as it gains the focus and `[]` once as it
+  loses it; the top document's scope still gets every key (SH20 F7). BK3b writes the keys and the
+  pad leaves into every mount that hosts an arena as well, with or without `on_tick:`, by that rule
+  and the gate below; the example runs no `on_tick:` for play (8.2). The pad leaves are BK2's, gated
+  the same way.
 - **Gating.** The arena host reads input only while its document holds `delegate.keys` and has the
-  focus, the rule for a fragment's keys (spec 882-884, 961-968; the shell asks the user for the
-  grant, `src/cvc/ariadne/components/shell.ari:574, 579`). For the main window's canvas the design
-  adds one more condition of its own: the document is in front ((cv6) canvas 1033-1064). The pad
-  leaves are written only into that scope. A background copy's paddles do not move.
+  focus, the rule for a fragment's keys (spec 880-884, 961-968), which SH20 gives held keys too
+  (above). For the main window's canvas the design adds one more condition of its own: that canvas
+  is the one shown ((cv6) canvas 1033-1068). The Runtime writes the pad leaves only into a scope
+  that holds the token and has the focus (BK2), and the arena host reads input only while its canvas
+  is also shown (BK3b), so a background copy's paddles do not move. The keys reach the top
+  document's scope always (`ariadne.cpp:17850`), so this check is what keeps a hidden paddle still.
+  With SH20 the focus reads the same for a mount and for the outermost document, `ariadne.focused`
+  in the document's own scope (SH20 F8). The token and whether its canvas is shown read differently
+  for the two, and the outermost document is never in front: only mounts are planned for the main
+  view (`scene_plan_`, (cv6) `ariadne.cpp:4118-4132`).
+- **Gating a mount.** It holds `delegate.keys` only when its `requires:` lists it and its slot
+  grants it (spec 311-313; SHELL 544), which is why appendix B lists it (6.2); the shell asks the
+  user for it because the document lists it (spec 346-350;
+  `src/cvc/ariadne/components/shell.ari:574, 579`). The host reads what it holds from
+  `Runtime::mounts()` (`MountState::grants`, `inc/cvc/ariadne/ariadne.h:645, 651`). It has the focus
+  while `ariadne.focused` reads 1 in its own scope (SH20 F8); before SH20, while the outermost
+  document's `ariadne.focus` names its application, `includes.<as>` (SHELL 342-344;
+  `ariadne.cpp:13268-13275`). It is in front while `Runtime::front_scope()` is its sub-prefix. That
+  accessor has been public since SH6 (`ariadne.h:511-515`; SHELL 328-329), and since CV6 it names a
+  front application with a main canvas (`settle_front`, (cv6) `ariadne.cpp:14313-14315`), the one
+  the private `Impl::front_canvas()` gives ((cv6) `ariadne.cpp:14279-14289`). BK3b adds no accessor;
+  it corrects `front_scope`'s header comment, which still says it needs a scene ((cv6)
+  `ariadne.h:511-514`).
+  `front_scene()` stays scene-only, and `main_window_shows_scene()` is false whenever the main
+  window shows anything but a scene ((cv6) `ariadne.cpp:18214-18218`), so neither serves. A
+  `processes: own` copy's arena host runs in the child (10.3), which holds only the mount's subtree
+  (`inc/cvc/ariadne/sandbox_replica.h:19`) and no Runtime of the shell's
+  (`inc/cvc/ariadne/sandbox_programs.h:14-20`), so it can read none of this but `ariadne.focused`.
+  For a mount that hosts an arena, the shell's Runtime therefore applies the whole gate where it
+  writes the mount's input: it writes the keys, like the pad leaves, only while the mount passes,
+  and `[]` and empty pad leaves once as it stops passing (BK3b test 16; BK5 test 3).
+- **Gating the outermost document.** It holds `delegate.keys` alone (spec 6126-6127). It has the
+  focus while its `ariadne.focused` reads 1, no application having it (SH20 F8); before SH20, while
+  its `ariadne.focus` is empty. Its canvas is shown while `ariadne.main_window.shows` reads
+  `canvas`; the leaf reads `front` while an application's canvas or scene is in front instead,
+  `color` with no `canvas.bind`, and `none` on a mono terminal ((cv6)
+  `ariadne.cpp:13840, 13850-13851, 13871-13879`). Master has no `show: canvas`
+  (`inc/cvc/ariadne/main_window.h:22`) and its `front_scope()` names scene applications only, so the
+  main window's half of the gate needs CV5 and CV6 (BK3b).
+- **Going in front gives the focus (Q16; SH20).** Today it does not: the menu's *Show in the main
+  view*, the notice's Allow, a granted request, `(app-view)` and `view: main` only write `front:`
+  (`ariadne.cpp:2039-2041, 14200-14210, 14543-14552, 14976-15001`), and the front application gets
+  the focus only from a press on the main view that no window takes (`ariadne.cpp:13235-13242`),
+  which CV6 keeps for a front canvas ((cv6) canvas 1051-1054). Joe decided that whatever is in front
+  gets the input focus, by the rules of traditional window managers, and SH20 makes it so. A
+  Tierwall the user puts in front, by its menu's *Show in the main view*, the Allow on the notice,
+  or the shell's own `(app-view)`, `front:` write or `view: main`, takes the focus on the main view
+  at once, with no click (SH20 F1). One put there by its own request granted without the user
+  (`override` `always`, or allowed earlier in the run) takes it only if it had it already, had input
+  of its own in the last second, nothing had input since it opened, or the main view had it with
+  nothing in front (SH20 F2). Otherwise the focus stays where it was, and the shell marks Tierwall
+  for attention (`ariadne.apps.<key>.attention`) until it gets the focus, which a press on the field
+  gives it (SH20 F3). Sent back by Escape held, it keeps the focus in its windows (SH20 F4; 5.2).
+  When the gate closes, the host proposes a zero intent at once (5.7).
 - **Stuck keys.** No host calls `Runtime::post_focus_lost()` (section 2), so a key released in
   another window stays held. BK2 makes arigl call it when SDL reports focus lost, and arigl-web
-  when the page becomes hidden; the arena host then proposes a zero intent (5.7).
+  when the page becomes hidden; the arena host then proposes a zero intent (5.7). SH20 makes that
+  call also let go of each application's held keys, each receiving its key-up (SH20 F6).
 - **Taps shorter than a frame** never show in the held list (it is written once a frame). At
   60 fps that is a tap under 17 ms, rare on a keyboard; terminals, which post a press and a
   release at once (`src/cvc/ariadne/ftxui_backend.cpp:6495-6511`), are the case it matters for
@@ -501,12 +570,16 @@ so the proposal, the client's log and the relay's input are the same bits (7.8).
 - **Keys the UI takes.** A key the UI takes is never the document's own
   (`ariadne.cpp:18313-18326`), so typing in the join panel's fields (6.11) moves no paddle; BK4
   tests it.
-- **Keys the host also uses.** `ariadne.input.keys` lists every held key, whoever else reads it,
-  and under a window canvas (8.1) the host's camera keys stay live. While the arena has input
-  focus, arigl drops its camera's held keys and keeps them dropped, as it does when a UI overlay
-  takes the keyboard (`inc/cvc/gl/CameraController.h:385-395`). The Controls window marks a row
-  whose keys another shown row also binds. A BK3b test presses A: the paddle moves, the camera
-  does not.
+- **Keys the host also uses.** `ariadne.input.keys` lists every held key, whoever else reads it, and
+  on master the host's camera keys stay live under a window canvas (8.1). SH20 makes arigl's camera
+  take keys only while the main view has the focus with no canvas in front (SH20 F7, and SH20's
+  sections 5.3 and 5.8), which keeps the camera off a mounted copy's keys, and off a standalone
+  arena in a window canvas while that window has the focus. A standalone arena on the main window's
+  canvas is the outermost document's, which has the focus on the main view with nothing in front
+  (SH20 F0), so there SH20 leaves the camera live: BK3b drops the camera's held keys and keeps them
+  dropped while that arena reads input, as when a UI overlay takes the keyboard
+  (`inc/cvc/gl/CameraController.h:385-395`). The Controls window marks a row whose keys another
+  shown row also binds. A BK3b test presses A: the paddle moves, the camera does not.
 
 ### 5.5 Rebinding, as the walk, car and boat are rebound (R3)
 
@@ -599,7 +672,11 @@ The intent keeps its shape and its nine leaves (`holon_sync.cpp:211-225`):
   (`src/arigl/main.cpp:960-965`).
 - **The heartbeat.** While seated, the host proposes its unchanged intent again every 0.5 s, so
   the relay can tell a still player from a stalled one (6.5).
-- **Focus lost or page hidden.** The host proposes a zero intent at once.
+- **Focus lost, page hidden, or 5.4's gate closed.** The host proposes a zero intent at once: when
+  the host's window loses the focus or the page is hidden, and when another application or window
+  takes the focus, the copy leaves the front, or an application goes in front of the outermost
+  document's canvas. Mounted, it learns that the focus left from `ariadne.focused` going to 0 in its
+  own scope (SH20 F8), and its keys go to `[]` then (5.4).
 - **The log** holds what was proposed, not the raw axis, so prediction and authority agree.
 - **Alone,** the intent is written untimed when it changes and `server_pump` runs without advancing,
   as `local_user` does (`local_user.h:12-15`).
@@ -641,10 +718,38 @@ What is different in 2D:
 **The block** (N5; appendix A) declares the kernel by `name@version` (`kind: bricks@1`), the plant
 (`kinematic`; 11.2), the rate, how play starts, the level generator and seed, overrides of the
 kernel's rules, the bots, the controls' group text and the drawing targets (8.2). A document that
-uses it lists `requires: [canvas, arena]`; `arena` is a new capability token in the table that
-holds `gl.scene`, `relay` and their kin (`src/cvc/ariadne/requires.cpp:30-180`), holding wherever
-the arena host is built, so an older build refuses the document plainly. A document with both a
-world to walk and `arena:` runs the world and warns that the arena is ignored.
+uses it lists `arena` in `requires:`; `arena` is a new capability token in the table that holds
+`gl.scene`, `relay` and their kin (`src/cvc/ariadne/requires.cpp:30-180`), holding wherever the
+arena host is built, so an older build refuses the document plainly. A document with both a world
+to walk and `arena:` runs the world and warns that the arena is ignored.
+
+**Grant tokens.** The example's `requires:` also lists `delegate.keys`, and `request.main_view` as
+optional (appendix B):
+
+- **`delegate.keys`, required.** A mount holds a grant token only when its `requires:` asks for it,
+  the defaults `extend.tray` and `extend.settings` apart (spec 311-313; SHELL 544), and the shell
+  asks the user only for tokens a `requires:` lists (spec 346-348; `shell.ari:579`), so without it a
+  mounted copy never passes 5.4's gate. Required, the entry waits at `asking` until the user
+  answers, and a denial refuses it, naming the token (spec 349-350): the copy plays only once
+  allowed. Optional, it would open at once with the user in seat 4 and a paddle that cannot move
+  (spec 350-352). Alone the document holds it (spec 6126-6127; `grant_missing`, (cv6)
+  `src/cvc/ariadne/app_runtime.cpp:1295-1297`). A `load:` asks no one (spec 354), and a `load:` or a
+  slot without `grants:` grants only the defaults (spec 296, 341-342), so a document that loads
+  Tierwall grants it there, and one that mounts it grants it or asks for it.
+- **`request.main_view`, optional.** Only the game's own `(app-request-view "main")`, the join
+  panel's *Main view* button (appendix B), needs it (spec 5146; `request_main_view`,
+  `ariadne.cpp:2025-2027`). The user's *Show in the main view*, the shell's `(app-view)`, a
+  `view: main` and a `front:` the shell writes need no token of the application ((cv6)
+  `ariadne.cpp:9448-9456, 15150-15160`; SHELL 337-341), and each gives it the focus (SH20 F1): CV6's
+  sandbox test puts a desk with no `requires:` in front that way ((cv6)
+  `src/cvc/tests/ariadne_sandbox_canvas_test.cpp:168-186, 437-451`). Required, it would refuse every
+  run alone, since alone a document holds no `request.*` token (spec 6126-6127; (cv6)
+  `app_runtime.cpp:1340-1348`). Alone the request is `"granted"` and does nothing (spec 5151);
+  mounted without the token it is `"refused"`. Granted, it takes the focus on the main view, since
+  the press on the button gave it the focus already (SH20 F2, F3).
+- **`delegate.pointer` is not listed.** A front canvas's `pick:`, `pointer:` and handlers run in the
+  application's scope with no token; only `on_pointer:` needs it ((cv6) canvas 511-513), and the
+  example has none.
 
 The name follows WORLDS §5's `name@version` idea (WORLDS 292). That registry, WD4, is unbuilt
 (WORLDS 808), so `bricks@1` is a known name checked the way `controller_kernel_known` checks its
@@ -1154,8 +1259,27 @@ different layout also changes the `clip`, `sheet` and `draw: frames:` entries, w
 document's data. Paddle and brick sizes are rules, not art, so a skin never moves the physics.
 
 A failed picture draws nothing in ImGui ((cv4) `canvas_imgui.cpp:603-605, 622-625`); the
-document shows a banner when the canvas's `status:` key (spec 3807-3808), or
-`ariadne.main_window.status` for the main window's canvas ((cv5) canvas 992-994), reads `failed`.
+document shows a banner when its pictures' status reads `failed`, read by a relative key that
+holds wherever the document runs:
+
+- **In a window's `canvas:` widget,** the key its `status:` names (spec 3807-3808), the reason at
+  `<key>.error`, written in the document's scope ((cv6) `src/cvc/ariadne/canvas_emit.cpp:419-424`).
+- **Over the main window,** `ariadne.main_window.status`, the reason at `ariadne.main_window.error`,
+  in the document's own scope; the main window's `canvas:` block takes no `status:` ((cv6)
+  `src/cvc/ariadne/loader.cpp:2221-2239`). Run alone, that is the top document's scope ((cv5) canvas
+  992-994). Mounted and in front, it is the mount's sub-prefix, `<sub>.ariadne.main_window.status`,
+  written by the shell's runtime, which draws the front canvas and fetches its pictures under that
+  scope ((cv6) `ariadne.cpp:7768-7785, 13953-13965`), as `ariadne.frame.*` and `ariadne.input.keys`
+  are written in each ticking mount's scope (spec 954-956, 970-974); a `processes: own` copy reads
+  it in its process ((cv6) canvas 1048-1050). The shell's own `ariadne.main_window.status` never
+  carries a front application's pictures: it reads empty while one is in front ((cv6)
+  `ariadne.cpp:13822-13824, 13840`).
+- **CV6 writes it since 3667be5c4,** after this review found that a front application's picture
+  status went nowhere ((cv6) `src/cvc/tests/ariadne_main_window_test.cpp:2044-2065`,
+  `ariadne_sandbox_canvas_test.cpp:475-505`). Only the front canvas's drawing writes it, so it keeps
+  its last value once the copy leaves the front, where its canvas is not drawn; the first frame back
+  in front writes it again.
+
 In the browser the sheet goes in `ariadne.config.json`'s `preload`
 (`docs/CVCGL_WASM.md:537-551, 577`).
 
@@ -1166,6 +1290,12 @@ left, lives top right, the level top centre, the banner in the centre ("Level 2"
 "Game over", "Press launch"), and each lane slot's tag at its left, with "saves 4" on the goalie's.
 Changing `text` rebuilds that shape only (canvas 388-393, 961). ImGui draws it in the UI font's
 faces ((cv4) canvas 834-845); terminals as cells ((cv3) canvas 832-841).
+
+Mounted, "Press launch" shows only while Tierwall has the focus. In front without it (put there by
+its own request while the user worked elsewhere, SH20 F2, or left in front while another window
+took the focus, SH20 F3), the host writes "Click to play" to `banner.text` instead, reading
+`ariadne.focused` in its own scope (SH20 F8), so a player is never told to press a key that goes
+elsewhere; a press on the field gives it the focus (SH20 F3).
 
 ### 8.7 Between steps
 
@@ -1285,10 +1415,16 @@ entry's writes reach the reader's state only under the entry's own subtree (spec
 Whether a sandboxed child's runtime can host the arena host, the local holon and its room is not
 known. **BK3b tests it.** If it cannot, the parent hosting the arena for the mount would keep the
 writes off the gate and so not measure what R12 asks; the bar's sandboxed half then goes to Joe
-before BK4 (Q15). Over the main window the copy needs CV6; until then it draws in a window's
-canvas, which CV2 supports for sandboxed mounts
-(`src/cvc/tests/ariadne_sandbox_canvas_test.cpp:128-167`). In the shell, `delegate.keys` is asked
-of the user (`shell.ari:579`), so the copy plays only after the user allows it.
+before BK4 (Q15). Over the main window the copy needs CV6, which also writes its pictures' load
+state into its scope (8.5); until then it draws in a window's canvas, which CV2 supports for
+sandboxed mounts (`src/cvc/tests/ariadne_sandbox_canvas_test.cpp:128-167`). In the shell,
+`delegate.keys`, which the document requires (6.2), is asked of the user (`shell.ari:579`; spec
+346-350): the entry waits at `asking` until the user answers, so the copy plays only after the user
+allows it, and put in front by the user it has the focus at once (Q16; SH20 F1). The docset's
+`tierwall_sandboxed.ari` grants the token where it mounts the copy
+(`grants: [extend.tray, extend.settings, delegate.keys]`), since the copy is a `mounts:` entry
+(`processes:` is a slot's, spec 359-364), whose slot without `grants:` grants only the defaults
+(spec 296, 341-342), and the bar's runs have no one to answer an `ask:`.
 
 ### 10.4 What is measured, and how
 
@@ -1426,8 +1562,16 @@ BK0 amends `docs/roadmap/ARIADNE_CANVAS.md`:
 12. **CV10's language measurement is kept** as a bench document in BK5.
 13. **Terminals draw the game but are outside the bar,** as CV3's measurements allow.
 14. **Bots run inside the step,** so they are exact on every side and cost no prediction.
-15. **Input to mounts** follows the rule for a fragment's keys: `delegate.keys` while it has the
-    focus, and for the main window's canvas also in front.
+15. **Input to mounts** follows the focus (spec §6.1, which SH20 adds) and the rule for a
+    fragment's keys, which SH20 gives held keys too (SH20 F7): `delegate.keys`, which the document
+    lists in `requires:` (6.2), while it has the focus (`ariadne.focused` reads 1 in its own scope,
+    SH20 F8), and for the main window's canvas also in front (`Runtime::front_scope()` is its
+    sub-prefix; public since SH6, so BK3b adds no accessor). In front, the focus is on the main
+    view, which the user's act of putting it there gives at once and a request granted without the
+    user gives only as SH20 F2 allows (Q16; SH20 F1, F2). **The outermost document** holds the
+    token alone and reads input while no application has the focus (its `ariadne.focused` reads 1;
+    before SH20, its `ariadne.focus` is empty), and for the main window's canvas while
+    `ariadne.main_window.shows` reads `canvas`.
 16. **The kernel owns seats, holds, pause and lanes,** fed by stamped control events, so replays
     and the gate reproduce them.
 17. **Launch is held, not an edge,** with the host's 100 ms latch, so a tap survives the relay's
@@ -1436,10 +1580,15 @@ BK0 amends `docs/roadmap/ARIADNE_CANVAS.md`:
     over.
 19. **One bindings helper for two callers** (N11), so the arena reads controls the way the walk
     does, with no second loader.
+20. **`delegate.keys` required, `request.main_view` optional** (6.2): without the first a mount
+    gets no input, so a copy that cannot have it is refused, naming it, rather than opened with a
+    paddle that cannot move; the second serves only the game's own request, and required it would
+    refuse every run alone.
 
 ## 14. Questions for Joe
 
-Each has a recommendation, (a), and the design above is written to it.
+Each has a recommendation, (a), and the design above is written to it, except Q16, which Joe has
+decided and which is recorded with his answer.
 
 - **Q1. The name.** One web search a name, on 2026-12-25, dropped three: *Bulwark*, the winning
   draft's title, which a published game already carries; *Lanekeep*, another draft's, which a
@@ -1505,16 +1654,29 @@ Each has a recommendation, (a), and the design above is written to it.
   whole. (b) The parent hosts the arena for the mount, and the bar's sandboxed half measures only
   the drawing writes, which then do not cross the gate; CV10 stays open on that half. (c) The
   sandboxed half moves to a later phase, after SH17's work it would need.
+- **Q16. The focus when a mounted Tierwall goes in front. Decided.** Going in front gave no focus:
+  SH6's rule, which CV6 keeps for a front canvas ((cv6) canvas 1051-1054), gave it only on a press
+  on the main view that no window takes (5.4), so a copy put in front by *Show in the main view*
+  while another application had the focus moved by neither key nor pad until the player clicked the
+  field or its window, or picked *Bring to front*. Joe decided on 2026-12-25: "fix all these. In
+  general, whatever is in front should get input focus. Use the same rules as traditional window
+  managers for this". SH20 ([ARIADNE_SHELL_SH20.md](ARIADNE_SHELL_SH20.md)) makes whatever is in
+  front take the input focus, by the rules of a click-to-focus window manager. For Tierwall: the
+  user putting it in front, by *Show in the main view*, the Allow on the notice or the shell's own
+  `(app-view)`, gives it the keys at once, with no click (SH20 F1); its own request granted without
+  the user does not take the focus when the user has moved on to something else, and the shell marks
+  it for attention instead (SH20 F2); and a press on the main view gives it the keys (SH20 F3). 3.8,
+  5.2, 5.4, 5.7, 8.6, item 15 and BK3b to BK5 are written to it.
 
 Q1 binds BK0, BK4 and BK5. Q2 to Q4, Q6 to Q11 and Q14 bind BK1. Q5 binds BK6 and BK7, Q12 BK7,
-Q13 BK8 and Q15 BK4.
+Q13 BK8 and Q15 BK4. Q16, decided, shapes BK3b and BK5, whose focus tests need SH20.
 
 ## 15. Phases
 
 Each phase is one PR from master. BK1 and BK2 depend on nothing unbuilt and not on each other;
-BK3a needs BK1; BK3b needs BK2 and BK3a; BK4 needs BK3b; BK5 needs BK4, CV4, CV5 and CV6; BK6 and
-BK7 need BK4 and not each other, though BK7's browser-pad test uses BK5's page script; BK8 needs
-BK5. Every phase that adds state proves it with two
+BK3a needs BK1; BK3b needs BK2 and BK3a; BK4 needs BK3b; BK5 needs BK4, CV4, CV5, CV6 and SH20;
+BK6 and BK7 need BK4 and not each other, though BK7's browser-pad test uses BK5's page script; BK8
+needs BK5. Every phase that adds state proves it with two
 `cvc::app`s, in both orders and on threads (canvas 693-699), and passes the allowlist ratchet
 (`ci.yml:225-238`). Every `.ari` added passes `ariadne_fmt_test`. The spec's and schema's entries
 move in with the code that reads them (canvas 8). No phase starts until Joe settles the questions
@@ -1580,10 +1742,11 @@ ctest (`src/cvc/tests/fuzz/CMakeLists.txt:23-38`). Bench: `arena_bench`, recorde
 `game_control_schemes()` with `paddle`, `default_control_scheme` searching both lists, the
 `paddle` enumerator. A `Runtime` entry that takes held pad readings by slot and writes
 `ariadne.input.pads.<slot>` and `ariadne.input.pad` (near `write_frame_clock`,
-`ariadne.cpp:17811-17854`) with 5.4's gating. arigl feeds slot 0 from `SdlGamepad`
-(`src/arigl/main.cpp:2666-2678`) through `AriRuntime::set_gamepad`; arigl calls
-`post_focus_lost` when SDL reports focus lost, and arigl-web when the page becomes hidden. The
-browser pad checked by hand and recorded. Tests:
+`ariadne.cpp:17811-17854`) with 5.4's gating: for a mount the rule SH20 gives its held keys (SH20
+F7; until SH20 merges, BK2 applies the same test to master's focus), the leaves emptied once as it
+stops passing. arigl feeds slot 0 from `SdlGamepad` (`src/arigl/main.cpp:2666-2678`) through
+`AriRuntime::set_gamepad`; arigl calls `post_focus_lost` when SDL reports focus lost, and arigl-web
+when the page becomes hidden. The browser pad checked by hand and recorded. Tests:
 
 1. `ControlSchemes.PaddleSchemeHasItsBindings`, beside `EachSchemeHasItsOwnBindings`
    (`src/cvc/tests/holon_sync_test.cpp:1339`); `default_control_schemes()` still returns walk,
@@ -1592,7 +1755,8 @@ browser pad checked by hand and recorded. Tests:
    (positive to the left, as `drive_axes`) for `LeftX-` and `LeftX+` (the pattern at
    `holon_sync_test.cpp:1425-1475`).
 3. A pad reading reaches the focused scope that holds `delegate.keys` as `ariadne.input.pad`,
-   written only when it changes; no other scope gets it.
+   written only when it changes; no other scope gets it, and one that loses the focus gets `{}`
+   once.
 4. Held keys from `ariadne.input.keys` match bindings through `canonical_key`.
 5. Focus loss in arigl, and a hidden page in arigl-web, empty the held keys and the pad leaves.
 6. arigl's Controls rows for a 3D world are unchanged (no paddle rows).
@@ -1619,8 +1783,13 @@ Tests, `arena_world_test.cpp`, against the kernel with no document:
 `.cpp` on the app: resolvers, intents, the latch, the heartbeat, the local room, the bridge; the
 shared bindings helper (N11), with `walk_controls` moved onto it; `AppRuntime::add_keys`
 appending and seeding the arena's Controls rows; the keys and pad leaves written into mounts that
-host an arena; the `arena:` block in `ari.v1.schema.json`, `loader.cpp` and the spec (appendix A
-lands here); the `arena` token in `requires.cpp`. Tests, `arena_host_test.cpp`:
+host an arena; 5.4's gate, which reads `Runtime::front_scope()` and `Runtime::mounts()` and adds no
+accessor, and the fix to `front_scope`'s header comment ((cv6) `ariadne.h:511-514`); the `arena:`
+block in `ari.v1.schema.json`, `loader.cpp` and the spec (appendix A lands here); the `arena` token
+in `requires.cpp`. The focus rules are SH20's (Q16), not BK3b's. The gate's main-window half and
+tests 13, 15 and 16 need CV5 and CV6 on master, and tests 15 and 16 need SH20 too; if they have not
+merged when BK3b starts, those move to BK5, which needs them all. Tests, `arena_host_test.cpp`
+unless another file is named:
 
 1. A document with `arena:` gets a room named `local`, `"you"` in seat 4, level 1 at its digest;
    with `start: attract`, four bots until the first launch press.
@@ -1634,7 +1803,8 @@ lands here); the `arena` token in `requires.cpp`. Tests, `arena_host_test.cpp`:
    rebinding lands at `arena.controls.l1.*`; the host's own list is unchanged; `saved:` keeps the
    rebinding across two loads (the pattern of `ari_run_saved_mounted`, guide 7974-7975).
 7. Pressing A moves the paddle and not arigl's camera; the Controls window marks a clashing row.
-8. A mounted copy with no `on_tick:` gets the keys and pad leaves and moves its paddle.
+8. A mounted copy with no `on_tick:`, holding `delegate.keys` and with the focus, gets the keys and
+   pad leaves and moves its paddle.
 9. **Can a sandboxed child host the arena host, a holon and its room?** A sandboxed
    (`processes: own`) mount of a test document with `arena:` plays a level with bots. A failure
    is recorded in the PR and sends Q15 to Joe before BK4.
@@ -1644,12 +1814,32 @@ lands here); the `arena` token in `requires.cpp`. Tests, `arena_host_test.cpp`:
     world to walk and `arena:` warns and runs the world; a build without the arena host refuses
     `requires: [arena]`.
 12. `walk_controls`' existing tests pass unchanged on the shared helper.
+13. The outermost gate, on a test document with `arena:`, a `front:` key and a mounted application:
+    putting the application in front makes `ariadne.main_window.shows` read `front`, and A then
+    moves no paddle; Escape held brings back `canvas`, and once a press on the field gives the
+    document the focus (SH20 F3), A moves it again. The application's window taking the focus stops
+    it the same way.
+14. A mounted test document with `arena:` that does not hold `delegate.keys` gets no input: one
+    whose slot grants the token but whose `requires:` does not list it, and one that lists it as
+    optional under a slot that withholds it. With the focus, held A moves no paddle and no pad leaf
+    is written into its scope.
+15. SH20 F2 for an arena: a mounted test document with `arena:` and a window, put in front by its
+    own request under `always` while another application's window has the focus, after a key posted
+    since it opened, and with no input of its own: its `ariadne.input.keys` holds no key, the
+    shell's `ariadne.apps.<key>.attention` reads 1 and its `ariadne.focused` 0, its banner reads
+    "Click to play" (8.6), and held A moves no paddle. A press on the field gives it the focus and
+    the keys (SH20 F3), and A moves the paddle.
+16. A mounted copy put in front by *Show in the main view* has `Runtime::front_scope()` as its
+    sub-prefix and moves its paddle on the next held key and pad reading with no press on the field
+    (SH20 F1). Another window taking the focus, or the copy going back to its window, proposes a
+    zero intent at once (5.7). Its `ariadne.input.keys` then reads `[]` and its pad leaves `{}`,
+    once.
 
 **BK4, the example.** `examples/ariadne/documents/canvas_tierwall.ari` (appendix B), with its
-join panel; `tierwall/sheet.png` and the `arena_sheet` tool that makes it;
-`tierwall/tierwall_server.ari` for BK6, loaded and validated here; `main_window: show: canvas` if
-CV5 has merged, a window canvas otherwise; `meta.min_libcvc` set to the version BK3b ships in (at
-least 4.0.24; `CMakeLists.txt:15` is 4.0.23). Tests:
+join panel, its *Main view* button and 6.2's grant tokens in `requires:`; `tierwall/sheet.png` and
+the `arena_sheet` tool that makes it; `tierwall/tierwall_server.ari` for BK6, loaded and validated
+here; `main_window: show: canvas` if CV5 has merged, a window canvas otherwise; `meta.min_libcvc`
+set to the version BK3b ships in (at least 4.0.24; `CMakeLists.txt:15` is 4.0.23). Tests:
 
 1. Its `tests:` block as ctest `ari_canvas_tierwall` (`src/ari/CMakeLists.txt:273-284`): no load
    warnings, seat 4 is `"you"`, level 1's digest, and with `bots: [4]` and automatic launch the
@@ -1659,22 +1849,40 @@ least 4.0.24; `CMakeLists.txt:15` is 4.0.23). Tests:
 3. The fmt round trip.
 4. The checked-in sheet's size and bands match 8.3's table.
 5. Typing in the join panel's fields moves no paddle.
-6. A review step, not a test: the images of levels 1 and 2 are in the PR, checked against 3.12's
+6. Loaded alone, it warns of no grant token, holding `delegate.keys` alone with `request.main_view`
+   optional (spec 6126-6127), and its *Main view* request is `"granted"` and changes nothing (spec
+   5151).
+7. Mounted by a test slot that grants `delegate.keys` and not `request.main_view`, it opens holding
+   `delegate.keys` (its movement is BK3b test 8's and BK5 test 4's), and its *Main view* request is
+   `"refused"` (spec 5146; `ariadne.cpp:2025-2027`). Under a slot with no `grants:` the entry is
+   refused, naming `delegate.keys` (spec 296, 314-316); under one that asks for it, it waits at
+   `asking`, and a denial refuses it (spec 349-350).
+8. A review step, not a test: the images of levels 1 and 2 are in the PR, checked against 3.12's
    list.
 
-**BK5, the bar** (R12; needs CV4, CV5, CV6 and BK4). A golden of the still serve frame through
-`kSharedDocuments` (`src/cvcGL/test/cvcgl_ari_golden.cpp:140-147`); `tierwall_sandboxed.ari` in
-the docset; `arigl_web_tierwall.mjs`; the sheet in the browser's `preload`; the language bench
-document of 10.4; a gallery entry in `examples/web/demos.json` and a terminal catalog entry in
-`examples/ariadne/documents/shell_apps.json`. The measurements of 10.4 in the PR with the
-reference machines, judged against 10.1's exit criterion. Tests:
+**BK5, the bar** (R12; needs CV4, CV5, CV6, SH20 and BK4). A golden of the still serve frame through
+`kSharedDocuments` (`src/cvcGL/test/cvcgl_ari_golden.cpp:140-147`); `tierwall_sandboxed.ari` in the
+docset; `arigl_web_tierwall.mjs`; the sheet in the browser's `preload`; the language bench document
+of 10.4; a gallery entry in `examples/web/demos.json` and a terminal catalog entry in
+`examples/ariadne/documents/shell_apps.json`. The measurements of 10.4 in the PR with the reference
+machines, judged against 10.1's exit criterion. Tests:
 
 1. The golden.
 2. A sandboxed copy stays within the gate's writes a frame (the pattern of
    `AGroupsTranslateAFrameStaysWithinTheGate`, `ariadne_sandbox_canvas_test.cpp:285-297`).
-3. A copy in the background gets no pad leaf and does not move.
-4. The sandboxed copy, whose document runs no `on_tick:`, gets its keys and pad leaves and moves
-   its paddle; a rebinding made in the reader's Controls window moves it by the new key.
+3. A copy in the background gets no pad leaf and holds no key (its `ariadne.input.keys` never
+   written, or `[]` once it stopped passing, 5.4), and does not move.
+4. The sandboxed copy, whose document runs no `on_tick:`, put in front by *Show in the main view*
+   with no press on the field (the docset document has a `front:` key; Q16, SH20 F1), gets its keys
+   and pad leaves and moves its paddle; a rebinding made in the reader's Controls window moves it by
+   the new key.
+5. A mounted copy in front with its sheet missing: `<sub>.ariadne.main_window.status` reads `failed`
+   with a reason at `<sub>.ariadne.main_window.error`, the banner shows, and the shell's own
+   `ariadne.main_window.status` reads empty (8.5); in process, and for the `processes: own` copy
+   read by a program in its process, as CV6's own test reads it.
+6. Mounted with `request.main_view` granted, its *Main view* request is `"asked"` under the
+   override's default, `ask` (SHELL 2079); the notice's Allow puts it in front with the focus (SH20
+   F1), and its paddle moves with no press on the field.
 
 **BK6, together over a relay** (needs BK4). arisrv builds the arena from a server document's
 `arena:` block (next to `src/arisrv/main.cpp:2385-2393`); the room's `arena` rules section;
@@ -1736,7 +1944,6 @@ Tests:
 - Recording games as input traces for users: `input_trace` watches `nav`, `nav_plant`, `run` and
   `world` by default (`docs/INPUT_TRACE.md:86-95`), and nothing records participants' intents
   (`world_trace.h:39-42`).
-- Fixing `ariadne.input.keys`' delivery to unfocused mounts beyond the arena's own gating.
 
 ## 17. Risks
 
@@ -1754,7 +1961,9 @@ Tests:
    `navigator.getGamepads`.
 7. **Stuck keys and short taps:** no host calls `post_focus_lost` yet (BK2 fixes arigl and
    arigl-web); taps under a frame are lost; terminals have no key-ups.
-8. **CV4, CV5 and CV6 are open;** BK5 waits for them, BK4 falls back to a window canvas.
+8. **CV4, CV5 and CV6 are open, and SH20 is designed, not built;** BK5 waits for them, BK4 falls
+   back to a window canvas, and until SH20 lands a copy put in front plays only after a press on the
+   field (5.4). A mounted copy's banner needs the picture status CV6 writes since 3667be5c4 (8.5).
 9. **The name** is cleared only by BK0's search; until then every title-bearing file is BK4's and
    BK5's alone, so a rename stays cheap.
 
@@ -1775,6 +1984,11 @@ Left for the implementer of the phase named:
 - How fast the tree replicates 30 Hz relay writes to clients (BK6).
 - SDL3's gamepad support in arigl-web (BK2).
 - The name in stores and trademark registers (BK0).
+- Whether the shell's `<sub>.ariadne.focused` reaches a `processes: own` copy's process, where its
+  pause and banner read it (3.8, 8.6); the picture status the shell writes in the same scope does
+  ((cv6) `src/cvc/tests/ariadne_sandbox_canvas_test.cpp:475-505`) (BK5, SH20).
+- How ImGui reports the focus after a click in the menu bar or on the bell's notice, which SH20 F3
+  counts as moving none ((cv6) `src/cvcGL/ariadne/ImGuiBackend.cpp:2146`) (BK3b, SH20).
 - The open canvas branches may change before they merge; their citations are at the heads named
   in the preamble.
 - Citations in files that #2074, #2095 and #2100 did not change were read at 02727ef57; a sample
@@ -1805,7 +2019,8 @@ the work (#2074, #2095, #2100), and the citations were moved with it.
 ## Appendix A. Draft specification text: `arena:`
 
 For ARIADNE_SPEC.md §8, moved by BK3b, adjusted to what it builds; `ariadne_schema_test` keeps the
-spec and the schema in step (canvas 8).
+spec and the schema in step (canvas 8). The §6.1 it cites is the focus section SH20 adds to the
+spec.
 
 > #### `arena:`
 >
@@ -1814,8 +2029,9 @@ spec and the schema in step (canvas 8).
 > A 2D game world that a native kernel runs. The host runs it in a local holon, in whole steps on
 > the holon's clock, with the user as a participant. A relay running the document with
 > `arisrv --doc` runs it for its room and publishes it as the room's arena section. A document has
-> at most one `arena:` and lists `arena` in `requires:`. A document that also has a world to walk
-> runs the world, and the reader warns that the arena is ignored.
+> at most one `arena:` and lists `arena` in `requires:`, and `delegate.keys` to take the user's
+> input when it is mounted. A document that also has a world to walk runs the world, and the
+> reader warns that the arena is ignored.
 >
 > - `kind:` the kernel, `name@version`. This build runs `bricks@1`. An unknown kernel is a load
 >   warning naming the kernels the build runs, and the document runs without an arena.
@@ -1844,16 +2060,23 @@ spec and the schema in step (canvas 8).
 >
 > The host keeps `arena.status.*` (`seats`, `score`, `lives`, `level`, `phase`, `digest`) as plain
 > leaves when they change. It reads the user's input only while the document holds `delegate.keys`
-> and has the focus, and writes `ariadne.input.keys` and `ariadne.input.pads.<slot>` into the
-> document's scope whether or not it has `on_tick:`.
+> and has the focus (§6.1), and, when it draws to the main window's canvas, while that canvas is
+> shown. A mounted document holds the token only when its `requires:` lists it and it is granted
+> (§4.4, *Grants*), has the focus while its application is the focused one (§6.1), and is shown
+> while it is in front (`front:`). The outermost document holds the token alone (§11.9), has the
+> focus while no application has it, and is shown while the main window draws its own canvas:
+> `show: canvas` with a `canvas.bind`, on a host with colour, and no application in front
+> (`front:`). The host writes `ariadne.input.keys` and `ariadne.input.pads.<slot>` into the
+> document's scope whether or not it has `on_tick:`, and into a mounted document's only while it
+> passes this gate (`[]` and empty pad leaves once as it stops passing).
 
-And in §6, after `ariadne.input.keys` (spec 970-974):
+And in §8.3's `on_key:`, after `ariadne.input.keys` (spec 970-974):
 
 > `ariadne.input.pads.<slot>` holds, for each pad the host has in a slot, a JSON object of its
 > inputs that are not zero: buttons 1, triggers 0 to 1, sticks -1 to 1, under the names of the
 > Controls window's pad Change. `ariadne.input.pad` is slot 0. Each is written when it changes, in
 > the same scopes as `ariadne.input.keys`, and only into a scope that holds `delegate.keys` and has
-> the focus.
+> the focus (§6.1): the outermost document's while no application has it, a mount's while it does.
 
 And in §11.9's capability tokens (spec 6128-6135): `arena`, "an `arena:` block runs (the arena
 host is built in)".
@@ -1873,7 +2096,13 @@ checked (spec 3743-3820, §10). `min_libcvc` is filled in at BK4 with the versio
 meta:
   name: Tierwall
   min_libcvc: 4.0.24
-requires: [canvas, arena]
+# delegate.keys for its input when mounted; request.main_view, optional, only for the Main view
+# button's own request (6.2).
+requires:
+  - canvas
+  - arena
+  - delegate.keys
+  - {name: request.main_view, optional: true}
 saved: [arena.controls]
 arena:
   kind: bricks@1
@@ -1908,10 +2137,13 @@ main_window:
   show: canvas
   canvas: {bind: game, view: [0, 0, 24, 32], fit: contain, y_up: true}
 # The join panel (BK4 writes it against spec §10): a small window with fields bound to
-# net.endpoint and net.room, and two buttons whose programs are (guide 11430-11433):
+# net.endpoint and net.room, and three buttons whose programs are (guide 11430-11433; spec 5146,
+# 5151):
 #   Join:  (state-set "net.link" (relay-open (state-get "net.endpoint")
 #                                 (dict "room" (state-get "net.room") "world" #t)))
 #   Leave: (relay-close (state-get "net.link"))
+#   Main view: (app-request-view "main"), "granted" and nothing done alone; mounted, the
+#              shell's answer, "refused" without request.main_view
 tests:
   seated_alone: |
     (assert (= (state-get "arena.status.seats.s4") "you"))

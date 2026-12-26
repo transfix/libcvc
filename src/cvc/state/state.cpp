@@ -663,7 +663,8 @@ state &state::assignValue(const std::string &v, const std::string *type, bool ty
 //   Atomic single-node updates: the compare (or the computation) and the assignment under one
 //   hold of the node's mutex (docs/STATE_EXEC_LOCKS.md, 4.4). See the header.
 std::string state::atomicUpdate(
-    const std::function<bool(const std::string &old, std::string &out)> &next,
+    const std::function<bool(const std::string &old, const std::string &old_type, std::string &out)>
+        &next,
     const std::function<std::string(const std::string &, const std::string &)> *rule) {
   boost::this_thread::interruption_point();
 
@@ -701,7 +702,8 @@ std::string state::atomicUpdate(
           boost::str(boost::format("Cannot modify read-only state: %1%") % target->fullName()));
     old = target->_value;
     std::string out;
-    if (next(old, out) && out != old) { // an exception from next leaves the node as it was
+    // An exception from next leaves the node as it was.
+    if (next(old, target->_valueTypeName, out) && out != old) {
       // So does one from the rule: the type is decided before anything is written.
       std::string type = rule ? (*rule)(target->_valueTypeName, out) : std::string("std::string");
       target->_value = std::move(out);
@@ -737,22 +739,32 @@ std::string state::updateValue(const std::function<std::string(const std::string
 
 bool state::compareAndSetValue(const std::string &expected, const std::string &desired,
                                const value_type_rule &rule) {
+  return compareAndSetValue([&](const std::string &) { return expected; },
+                            [&](const std::string &) { return desired; }, rule);
+}
+
+std::string state::exchangeValue(const std::string &desired, const value_type_rule &rule) {
+  return exchangeValue([&](const std::string &) { return desired; }, rule);
+}
+
+bool state::compareAndSetValue(const value_form &expected, const value_form &desired,
+                               const value_type_rule &rule) {
   bool matched = false;
   atomicUpdate(
-      [&](const std::string &old, std::string &out) {
-        matched = old == expected;
+      [&](const std::string &old, const std::string &type, std::string &out) {
+        matched = old == expected(type);
         if (matched)
-          out = desired;
+          out = desired(type);
         return matched;
       },
       rule ? &rule : nullptr);
   return matched;
 }
 
-std::string state::exchangeValue(const std::string &desired, const value_type_rule &rule) {
+std::string state::exchangeValue(const value_form &desired, const value_type_rule &rule) {
   return atomicUpdate(
-      [&](const std::string &, std::string &out) {
-        out = desired;
+      [&](const std::string &, const std::string &type, std::string &out) {
+        out = desired(type);
         return true;
       },
       rule ? &rule : nullptr);
@@ -762,7 +774,7 @@ std::string state::updateValue(const std::function<std::string(const std::string
                                const value_type_rule &rule) {
   std::string result;
   atomicUpdate(
-      [&](const std::string &old, std::string &out) {
+      [&](const std::string &old, const std::string &, std::string &out) {
         out = f(old);
         result = out;
         return true;

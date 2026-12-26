@@ -5477,6 +5477,39 @@ TEST_F(StateAtomicMembers, ATypeRuleWritesThroughAWritableLink) {
   EXPECT_EQ(root("t.v").valueTypeName(), "int") << "the target's type, kept";
 }
 
+// A value form gives each text from the node's type before the update, read under the same hold
+// of the mutex: here a bool node takes 1 and 0 where any other node takes true and false.
+TEST_F(StateAtomicMembers, AValueFormGivesTheTextForTheNodesType) {
+  state &root = state::instance(ctx);
+  state &flag = root("flag");
+  flag.value(true);
+  ASSERT_EQ(flag.valueTypeName(), "bool");
+  const state::value_type_rule keep = [](const std::string &old_type, const std::string &) {
+    return old_type;
+  };
+  std::vector<std::string> seen;
+  const state::value_form truth = [&](const std::string &type) {
+    seen.push_back(type);
+    return std::string(type == "bool" ? "1" : "true");
+  };
+  const state::value_form falsity = [](const std::string &type) {
+    return std::string(type == "bool" ? "0" : "false");
+  };
+  EXPECT_TRUE(flag.compareAndSetValue(truth, falsity, keep));
+  EXPECT_EQ(flag.value(), "0");
+  EXPECT_EQ(flag.valueTypeName(), "bool");
+  EXPECT_FALSE(flag.compareAndSetValue(truth, falsity, keep)) << "0 is not 1";
+  EXPECT_EQ(flag.exchangeValue(truth, keep), "0");
+  EXPECT_EQ(flag.value(), "1");
+  EXPECT_EQ(seen, (std::vector<std::string>{"bool", "bool", "bool"}));
+
+  state &text = root("text");
+  text.value(std::string("x"));
+  EXPECT_EQ(text.exchangeValue(truth, keep), "x");
+  EXPECT_EQ(text.value(), "true");
+  EXPECT_EQ(text.valueTypeName(), "std::string");
+}
+
 // ===========================
 // Typed writes: value<T>() and valueWithType() take text and type together
 // ===========================
