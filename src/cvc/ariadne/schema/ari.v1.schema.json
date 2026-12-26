@@ -281,6 +281,12 @@
                   "full": {
                     "enum": ["drop", "refuse", "wait"],
                     "description": "What a send finds when the channel is full: dropped, refused, or the sender waits."
+                  },
+                  "tee": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/string"},
+                    "maxItems": 8,
+                    "description": "Channels that each get a copy of every message this one takes (one hop, at most 8)."
                   }
                 },
                 "required": ["channel"],

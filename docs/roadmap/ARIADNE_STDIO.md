@@ -14,7 +14,9 @@ document is IO-0c. On 2026-12-24 Joe chose IO-Q14 (b): IO-1's scheduler part now
 after MC.9-MC.11. The scheduler part (`msg-close`, `capacity:` and `full:`, the parked sender,
 `msg-stats`) is built ([ARIADNE.md](../ARIADNE.md) §8.3,
 [`channel_flow.h`](../../inc/cvc/state/state_exec/channel_flow.h)); until the codec part, a move
-refuses a process or family with channel state. The prior-art survey is
+refuses a process or family with channel state. IO-1b's first part, `tee:` on `channels:`, is
+built too ([ARIADNE.md](../ARIADNE.md) §8.4, 5.5.1's last item); its second, copies on link holes,
+waits for Joe. The prior-art survey is
 [ARIADNE_STDIO_CATALOGUE.md](ARIADNE_STDIO_CATALOGUE.md). The plan is tracked in the
 `ariadne-stdio` workstream.*
 
@@ -713,6 +715,27 @@ Joe chose both: observers stay, and documents get a `tee:` key now.
   beside the pending messages (6.2).
 - **Phases.** `tee:` on `channels:` is IO-1b, after IO-1's policies. The `stdio:` form joins
   IO-4 (section 9).
+- **Built: IO-1b's first part** (`tee:` on `channels:`, [ARIADNE.md](../ARIADNE.md) §8.4). It
+  follows the rules above, with these choices (the defaults of 2026-12-25, each Joe's to change):
+  - A copy is made only when the primary takes the message. A message the primary drops or
+    refuses, or a send to a closed primary, makes none.
+  - A host's post, or a send from another exec group, can't park: with a full `wait` copy, the
+    primary takes it as IO-1 says, and the copy is dropped and counted.
+  - A `wait` copy homed in another exec group never paces the sender: it gets its copy there as a
+    routed send, one hop, and takes or drops it by its own policy. A routed copy that its home's
+    ingress refuses is counted there, as any routed send is.
+  - A bad `tee:` (more than 8, the channel itself, a `#` channel, not a list) warns and is ignored
+    whole. Each target is checked again when the document starts, as a program's send to it is,
+    whatever the lint: an undeclared one is left out and named, and so is a sandboxed document's
+    `/x` (S2: the declaring scope's check, made once there). A program that sends on the channel,
+    a sandboxed module through a grant included, gets the copies; its send is never refused for
+    one.
+  - `msg-stats` gives the primary's `copies`; a copy's drops are its target's `dropped`. A sender
+    parked for a copy counts in the primary's `waited`.
+  - Not yet: copies on link holes (a mount's grants); grant direction, which waits for them; a
+    mounted or `load:`ed document's `channels:`, which the loader doesn't read (its `capacity:`
+    and `full:` neither), so its `tee:` does nothing; and the codec, so a move still refuses a
+    document with a policy, copies included.
 
 ### 5.6 Out-of-process sub-apps (SH17)
 
@@ -1466,7 +1489,7 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
 | **IO-0** | The two gaps, two PRs. (a) F2: a test that a module granted a channel `ro` can't send on it, then `resolve_channel` honours the mode. (b) F1: a test that a document's `print` of ESC under `ari run` reaches the screen, then the S3 escaping on a terminal and print routed to the log under a full-screen UI (IO-Q10, IO-Q11). Also F3's two stale lines | IO-Q7, IO-Q10, IO-Q11 | 2-4 |
 | **IO-0c** | The spec: this design as `docs/roadmap/ARIADNE_STDIO.md` in libcvc, with each answer to section 8 | Joe's answers | 1-2 |
 | **IO-1** | Channels gain `msg-close`, capacity and `full:` policies, the parked sender in both schedulers, `msg-stats`, and the codec carrying them. A/B of the msg rows | the codec part only: MC.9-MC.11 (IO-Q14 (b), 2026-12-24) | 6-9 |
-| **IO-1b** | `tee:` on `channels:` (5.5.1): copies on declared channels and on link holes; `wait` copies admitted with the primary; per-target drops in `msg-stats`; the 8-copy cap; the codec carrying the list. It needs no A/B of its own if the undeclared path is unchanged, which review checks | IO-1 | 2-3 |
+| **IO-1b** | `tee:` on `channels:` (5.5.1): copies on declared channels and on link holes; `wait` copies admitted with the primary; per-target drops in `msg-stats`; the 8-copy cap; the codec carrying the list. It needs no A/B of its own if the undeclared path is unchanged, which review checks. Part 1, declared channels, is built (5.5.1's last item); part 2, link holes, waits for Joe; the codec waits with IO-1's | IO-1 | 2-3 |
 | **IO-2** | The per-process binding: spawn inheritance and options, `(stdio)`, `print` to `stdout`, `eprint`, `read-line`. The `cvc exec` and pycvc edges (pycvc's `print` to `sys.stdout` falls out). Tests: `cvc exec` filters bytes unchanged, gives EOF, and handles EPIPE, on Linux and Windows | IO-1 | 5-7 |
 | **IO-3** | The Ariadne edge: `ari run --headless`; reader and writer threads; the full-screen rule; the arigl, arix and arisrv labels; the Windows console and pipe paths; browser builds. CI: `printf ... \| ari run --headless cat.ari \| ...` on the three platforms | IO-2 | 6-9 |
 | **IO-4** | Sub-apps: `stdio:` on `load:` and `mounts:`, lowered to grants with direction; `delegate.stdin`; the schema, `ARIADNE_SPEC.md` and lint; `components/dev/console.ari`; the exec console's per-entry capture; `stdio:`'s `{tee: [...]}` (5.5.1) | IO-2 and IO-1b; after state-exec-lang's T1-4b (#1956), which edits the same loader and schema | 7-9 |
@@ -1542,7 +1565,14 @@ Sizes are engineer-days, for ordering and comparing, as in SH17 and SCOPING.md o
 - **SIGPIPE.** Whether every host already ignores it (6.5 assumes they will). IO-9a's writer
   thread must not die of it in a host that doesn't: it blocks SIGPIPE in its own mask and
   consumes a pending one.
-- **`tee:`'s cost** on large `bytes` messages (5.5.1), measured in IO-1b.
+- **`tee:`'s cost** on large `bytes` messages (5.5.1), measured in IO-1b with `state_exec_bench
+  msg.tee` (2026-12-25, Windows, Release, on a machine busy with other builds: 3 reps, the fastest
+  kept, so a first look, not an A/B). Each copy has its own reader. Sending and reading 2000
+  messages with no copy took 31-33 ms at 16 B and 41-58 ms at 64 KiB. Each copy added about
+  6-10 us a message at 16 B (8 copies: 121 ms sync, 185 ms async) and about 11 us at 64 KiB
+  (8 copies: 215 ms and 237 ms). The channel and its copies were `capacity: 64, full: wait`, so
+  at most 64 messages a channel were held. A text or bytes payload is copied with each copy (a
+  value holds its string or bytes), so held copies hold their own payloads until they are read.
 - **A sandboxed caller's reply.** Whether IO-9a's captured output (1 MiB per stream) fits SH17's
   reply frames. If it doesn't, IO-9c lowers the cap for that caller.
 - **A sandboxed child starting programs.** That the SH17e sandboxes on Linux and macOS forbid it

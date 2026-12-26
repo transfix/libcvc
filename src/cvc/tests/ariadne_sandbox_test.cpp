@@ -2011,6 +2011,83 @@ root:
   fs::remove_all(dir);
 }
 
+// --- IO-1b (tee:) ---
+
+// IO-1b (review io1b-tee-sandbox-2): a document's tee: is checked once, in its own scope, when it
+// loads. A sandboxed module that sends on its parent's teed channel, through the channel its load:
+// granted, gets the parent's copies; its send, close and stats are never refused for them.
+TEST(AriadneSandbox, AModuleSendingThroughAGrantGetsItsParentsCopies) {
+  const TempPath dir("ariadne_sandbox_tee_grant");
+  write_file(dir, "tool.ari", "root:\n  - text: tool\n");
+  const fs::path doc = write_file(dir, "doc.ari",
+                                  "meta: { name: Doc, min_libcvc: \"0.0.0\" }\n"
+                                  "channels:\n"
+                                  "  - {channel: out, tee: [log]}\n"
+                                  "  - {channel: log}\n"
+                                  "root:\n"
+                                  "  - load: tool.ari\n"
+                                  "    as: box\n"
+                                  "    channels: {out: out}\n");
+  cvc::app app;
+  NullBackend be;
+  AppRuntime art(app, "shell");
+  art.set_backend(be);
+  for (const std::string &w : art.load(doc.string()))
+    EXPECT_FALSE(contains(w, "tee")) << w;
+  art.runtime().render(); // wires the load's grant (its channels: link to the parent's `out`)
+  art.runtime().render();
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("file:/tmp/apps")), "");
+  EXPECT_EQ(run_in(art, box, R"((state-set "got"
+      (try (begin (msg-send "out" "x")
+                  (json-encode (list (get-attr (msg-stats "out") "copies"))))
+           (catch (PermissionError e) (get-attr e "message")))))"),
+            "");
+  EXPECT_EQ(val(app, box + ".got"), "[1]");
+  EXPECT_EQ(run_in(art, "shell", R"((state-set "counts"
+      (json-encode (list (msg-pending "out") (msg-pending "log")))))"),
+            "");
+  EXPECT_EQ(val(app, "shell.counts"), "[1,1]") << "the send, and its copy in the parent's log";
+  clear_scope_principal(app, box);
+}
+
+// ... and a sandboxed document's own '/' copy is left out when it loads, named, while its sends
+// and its other copies go on (a sandboxed program never names a '/' channel).
+TEST(AriadneSandbox, ASandboxedDocumentsGlobalCopyIsLeftOutWhenItLoads) {
+  const TempPath dir("ariadne_sandbox_tee_global");
+  const fs::path doc = write_file(dir, "doc.ari",
+                                  "meta: { name: Doc, min_libcvc: \"0.0.0\" }\n"
+                                  "channels:\n"
+                                  "  - {channel: out, tee: [/bus, log]}\n"
+                                  "  - {channel: log}\n"
+                                  "  - {channel: bus, global: true}\n"
+                                  "root:\n"
+                                  "  - text: hi\n");
+  cvc::app app;
+  ASSERT_EQ(set_scope_principal(app, "boxdoc", as("file:/tmp/apps")), "");
+  {
+    NullBackend be;
+    AppRuntime art(app, "boxdoc");
+    art.set_backend(be);
+    std::string warned;
+    for (const std::string &w : art.load(doc.string()))
+      if (contains(w, "tee"))
+        warned += w + "\n";
+    EXPECT_TRUE(contains(warned, "'/bus' is left out")) << warned;
+    EXPECT_TRUE(contains(warned, "file:/tmp/apps")) << warned;
+    EXPECT_FALSE(contains(warned, "'log'")) << warned;
+    EXPECT_EQ(run_in(art, "boxdoc", R"((state-set "got"
+      (try (begin (msg-send "out" "x")
+                  (json-encode (list (msg-pending "out") (msg-pending "log")
+                                     (get-attr (msg-stats "out") "copies"))))
+           (catch (PermissionError e) (get-attr e "message")))))"),
+              "");
+    EXPECT_EQ(val(app, "boxdoc.got"), "[1,1,1]");
+    EXPECT_EQ(app.exec_scheduler().pending_message_count("bus"), 0u);
+  }
+  clear_scope_principal(app, "boxdoc");
+}
+
 // --- S2c (F2) ---
 
 // R2b SF-1, ItSeesAndStopsOnlyItsOwnProcesses' for the priority verbs (S3d.2): since S2c the core

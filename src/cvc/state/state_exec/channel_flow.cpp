@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cvc/state/state_exec/channel_flow.h>
 #include <cvc/state/state_exec/exceptions.h>
+#include <string>
 
 namespace cvc::state_exec {
 
@@ -122,6 +123,25 @@ std::size_t message_bytes(const value_t &msg) noexcept {
   return payload_length(msg);
 }
 
+std::string copies_refusal(const std::string &key, std::span<const std::string> copies) {
+  if (copies.size() > kMaxChannelCopies)
+    return "it has " + std::to_string(copies.size()) + " copies (at most " +
+           std::to_string(kMaxChannelCopies) + ")";
+  for (std::size_t i = 0; i < copies.size(); ++i) {
+    const std::string &c = copies[i];
+    if (c.empty())
+      return "a copy has no key";
+    if (c.find('#') != std::string::npos)
+      return "the copy " + c + " is a runtime key (it has a '#')";
+    if (c == key)
+      return "it copies into itself";
+    if (std::find(copies.begin(), copies.begin() + static_cast<std::ptrdiff_t>(i), c) !=
+        copies.begin() + static_cast<std::ptrdiff_t>(i))
+      return "it copies into " + c + " twice";
+  }
+  return {};
+}
+
 std::string send_wait_key(const std::string &key) { return key + "#send"; }
 
 bool is_send_wait_key(std::string_view key) noexcept {
@@ -150,6 +170,7 @@ void channel_table::park(const std::string &key, parked p) {
     }
   }
   parked_[p.pid] = key;
+  p.seq = ++park_seq_;
   get(key).senders.push_back(std::move(p));
 }
 
@@ -181,7 +202,28 @@ channel_table::take_under(const std::string &prefix) {
       ++it;
     }
   }
+  // IO-1b: a primary taken out copies no more.
+  if (!copiers_.empty())
+    for (const auto &[key, e] : out)
+      if (e.policy)
+        for (const std::string &c : e.policy->copies)
+          if (const auto by = copiers_.find(c); by != copiers_.end()) {
+            std::erase(by->second, key);
+            if (by->second.empty())
+              copiers_.erase(by);
+          }
   return out;
+}
+
+void channel_table::note_copier(const std::string &copy, const std::string &primary) {
+  std::vector<std::string> &by = copiers_[copy];
+  if (std::find(by.begin(), by.end(), primary) == by.end())
+    by.push_back(primary);
+}
+
+const std::vector<std::string> *channel_table::copiers_of(const std::string &copy) const noexcept {
+  const auto it = copiers_.find(copy);
+  return it == copiers_.end() ? nullptr : &it->second;
 }
 
 } // namespace detail

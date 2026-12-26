@@ -9487,6 +9487,7 @@ channels:
   - { channel: alerts, global: true }   # reachable app-root as /alerts
   - { channel: jobs, capacity: 256, full: wait }    # a writer waits for room (§8.3)
   - { channel: frames, capacity: 4MiB, full: drop } # bytes; the oldest stay, the newest drop
+  - { channel: stdout, tee: [telemetry] }           # each message it takes is copied (§8.4)
 lint:
   channels: strict                 # strict | warn | off  (default: strict when a channels: block is present)
   quiet: false
@@ -9543,6 +9544,50 @@ post, or a send from another execution group, can't wait, so on a full channel i
 counted. A document whose channels have a policy or an end can't be moved to another process
 yet (SH17's move refuses it, naming the channel): carrying them is the codec part of IO-1
 ([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 6.2).
+
+### 8.4 Tee
+
+`tee:` names the channels that each get a copy of every message a channel takes, at most 8
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 5.5.1). A log, a monitor or a second reader sees a
+stream without the writer sending it twice:
+
+```yaml
+channels:
+  - { channel: stdout, tee: [stdout_log, /bus] }
+  - { channel: stdout_log, capacity: 256KiB, full: drop } # a log that never holds the writer
+  - { channel: bus, global: true }
+```
+
+- A copy is made when the channel takes the message: when a send queues it or hands it to a
+  receiver, and when a sender that waited for room goes on. A message the channel drops or
+  refuses, and a send to a closed channel, make no copy.
+- Each copy is a message of its own, and goes one hop: a copy target's own `tee:` copies what is
+  sent to it, not the copies it gets.
+- A target's own policy settles its copy. A full `drop` or `refuse` target drops the copy and
+  counts it in its `dropped`, and the send goes on. A full `wait` target paces the channel: the
+  sender waits, as on a full `wait` channel (§8.3), until the channel and each such target have
+  room, and a receive on either makes it. A send that can't wait (in a generator's body) raises a
+  `RuntimeError` that names the full target. Senders waiting on a channel or on its targets go on
+  in the order they began to wait. A full `drop` or `refuse` channel answers at once, as it would
+  with no `tee:`, and makes no copy.
+- A host's post, or a send from another execution group, can't wait: the channel takes it as
+  §8.3 says, and a full `wait` target drops its copy and counts it. A target whose home is another
+  execution group gets its copy there and never makes a sender wait.
+- Each target is checked as a program's send to it would be, whatever `lint.channels` says: a
+  declared channel, or `/x` for a declared global. A target that fails is left out, and a warning
+  names it. More than 8 targets, a `#` channel or the channel itself warn, and the whole `tee:` is
+  ignored. The targets are checked once, in the document's own scope, when it loads: a sandboxed
+  document's `/x` target is left out with a warning, as its programs may not send there. A
+  program that sends on the channel gets its copies, a sandboxed module sending through a
+  `channels:` grant included, and its send is never refused because of a target.
+- Closing a channel closes none of its targets. Closing a `wait` target stops it pacing: the
+  senders it held go on.
+- `(msg-stats ch)` gives `copies`, how many targets the channel copies to.
+
+Each copy is a send of its own, and costs one ([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 10;
+`state_exec_bench msg.tee`). A document mounted or loaded with `load:` has its `channels:` block
+unread, as its `capacity:` and `full:` are, so its `tee:` does nothing yet; and a channel a mount
+grants (§7.3) is not a target yet.
 
 ---
 

@@ -573,6 +573,29 @@ TEST(RouterR, AnUncappedSendGoesPastTheFifosCap) {
   EXPECT_EQ(drain_fifo(s, "k"), (std::vector<std::string>{"a", "b"}));
 }
 
+// IO-1b (channel_flow.h): a send entry is copied at its home, as a local msg-send is; a rehomed one
+// (uncapped: its old home took it, and copied it) or a copy (`copy`: a tee's, one hop, or a
+// restored message) is not copied again.
+TEST(RouterR, IO1b_ASendIsCopiedAtItsHomeButARehomedOneOrACopyIsNot) {
+  se::async_scheduler s;
+  se::channel_flow_policy tee;
+  tee.copies = {"c"};
+  ASSERT_TRUE(s.declare_channel("k", tee));
+  ASSERT_TRUE(s.post_route(entry(route_kind::send, "k", envelope("a"))));
+  s.drain_ingress();
+  EXPECT_EQ(s.pending_message_count("c"), 1u) << "a routed send was not copied at its home";
+  se::detail::route_entry rehomed = entry(route_kind::send, "k", envelope("b"));
+  rehomed.uncapped = true;
+  ASSERT_TRUE(s.post_route(std::move(rehomed)));
+  se::detail::route_entry copy = entry(route_kind::send, "k", envelope("c"));
+  copy.copy = true;
+  ASSERT_TRUE(s.post_route(std::move(copy)));
+  ASSERT_TRUE(s.post_message("k", envelope("d"))); // a host's post: copied
+  s.drain_ingress();
+  EXPECT_EQ(drain_fifo(s, "k"), (std::vector<std::string>{"a", "b", "c", "d"}));
+  EXPECT_EQ(drain_fifo(s, "c"), (std::vector<std::string>{"a", "d"}));
+}
+
 // Islands (S2b.0a): with the router on (a group with a prefix exists), a group that registered no
 // prefix keeps the keys no other group's prefix covers, as today: its own send and receive, and a
 // host's post to it, stay in it, and another island does not see them. A group with a prefix sends
@@ -1957,6 +1980,106 @@ TEST(Router, IO1_MsgStatsElsewhereGivesOnlyItsQueueAndRemote) {
                          "(try (get-attr s \"capacity\") (catch (KeyError e) \"absent\")))))");
   EXPECT_TRUE(rt_settle({&h, &r}));
   EXPECT_EQ(r.outcome(w), R"([0,true,"absent","absent"])");
+}
+
+// IO-1b: a tee at H copies into a key homed in R as a send of its own envelope, delivered there
+// without R's own copies (a copy is one hop).
+TEST(Router, IO1b_ACopyToAKeyHomedInAnotherGroupIsItsOwnEnvelopeAndOneHop) {
+  rt_app a;
+  rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
+  const std::string p = "docs.h.p", c = "docs.r.c", d = "docs.r.d";
+  channel_flow_policy cp;
+  cp.copies = {d};
+  ASSERT_TRUE(r.sched().declare_channel(c, cp));
+  channel_flow_policy pp;
+  pp.copies = {c};
+  ASSERT_TRUE(h.sched().declare_channel(p, pp));
+  const int snd = h.submit(rt_send(p, "x"));
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(h.outcome(snd), "sent");
+  EXPECT_EQ(h.sched().pending_message_count(p), 1u);
+  EXPECT_EQ(r.sched().pending_message_count(c), 1u) << "no copy reached the key's home";
+  EXPECT_EQ(r.sched().pending_message_count(d), 0u) << "the copy was copied on at its home";
+  EXPECT_EQ(h.sched().total_pending_messages(), 1u) << "the copy was queued at the sender";
+  const int w = r.submit("(begin (set m (msg-recv \"" + c +
+                         "\")) (set-attr m \"payload\" \"changed\") (get-attr m \"payload\"))");
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w), "changed");
+  const int w2 = h.submit(rt_recv(p));
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(h.outcome(w2), "x") << "a change to the copy reached the primary's message";
+}
+
+// IO-1b: a `wait` copy homed in another group can't pace the sender (no credit crosses groups):
+// the primary takes the message, and the copy is dropped and counted at its home when full.
+TEST(Router, IO1b_AWaitCopyInAnotherGroupNeverPacesTheSender) {
+  rt_app a;
+  rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
+  const std::string p = "docs.h.p", c = "docs.r.c";
+  ASSERT_TRUE(r.sched().declare_channel(c, {1, false, channel_full::wait}));
+  channel_flow_policy pp;
+  pp.copies = {c};
+  ASSERT_TRUE(h.sched().declare_channel(p, pp));
+  const int snd =
+      h.submit("(begin (msg-send \"" + p + "\" \"1\") (msg-send \"" + p + "\" \"2\") \"sent\")");
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(h.outcome(snd), "sent");
+  EXPECT_EQ(h.sched().pending_message_count(p), 2u);
+  const channel_stats cs = r.sched().get_channel_stats(c);
+  EXPECT_EQ(cs.queued, 1u);
+  EXPECT_EQ(cs.dropped, 1u) << "the second copy is dropped, and counted, at its home";
+}
+
+// IO-1b, and IO-1's remote pop (home_subscribe): a receive in R served from a `wait` copy's queue
+// at H makes room there, and admits the sender parked on the primary for it.
+TEST(Router, IO1b_ARemoteReceiveOnAWaitCopyAdmitsATeeSender) {
+  rt_app a;
+  rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
+  const std::string p = "docs.h.p", c = "docs.h.c";
+  ASSERT_TRUE(h.sched().declare_channel(c, {1, false, channel_full::wait}));
+  channel_flow_policy pp;
+  pp.copies = {c};
+  ASSERT_TRUE(h.sched().declare_channel(p, pp));
+  const int snd =
+      h.submit("(begin (msg-send \"" + p + "\" \"1\") (msg-send \"" + p + "\" \"2\") \"sent\")");
+  h.pump();
+  ASSERT_EQ(h.state(snd), "waiting") << "the second send did not wait for room on its copy";
+  const int w = r.submit(rt_recv(c));
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w), "1");
+  EXPECT_EQ(h.outcome(snd), "sent") << "the remote receive admitted no parked tee sender";
+  EXPECT_EQ(h.sched().pending_message_count(p), 2u);
+  EXPECT_EQ(h.sched().pending_message_count(c), 1u);
+  EXPECT_EQ(h.sched().get_channel_stats(c).bytes, 1u);
+}
+
+// IO-1b (regression check io1b-fix-copiers-homed-elsewhere): a primary declared at group 0 with a
+// `wait` copy homed in group G still paces on that copy once G retires and the copy is declared at
+// group 0, as Ariadne's placement of a document back in group 0 does: a pop on the copy admits the
+// sender parked on the primary.
+TEST(Router, IO1b_AWaitCopyThatMovesToItsPrimarysGroupStillPacesIt) {
+  rt_app a;
+  rt_node g0(a.app);
+  auto g = std::make_unique<rt_node>(a.app, "g", std::vector<std::string>{"docs.g"}, "g");
+  const std::string p = "bus", c = "docs.g.log";
+  channel_flow_policy pp;
+  pp.copies = {c};
+  ASSERT_TRUE(g0.sched().declare_channel(p, pp));
+  ASSERT_FALSE(g0.sched().declare_channel(c, {1, false, channel_full::wait}))
+      << "the copy is homed in G, and declared there";
+  g.reset(); // G retires: its keys are homed at group 0 again
+  ASSERT_TRUE(g0.sched().declare_channel(c, {1, false, channel_full::wait}));
+  const int snd =
+      g0.submit("(begin (msg-send \"" + p + "\" \"1\") (msg-send \"" + p + "\" \"2\") \"sent\")");
+  g0.pump();
+  ASSERT_EQ(g0.state(snd), "waiting") << "the second send did not wait for room on its copy";
+  const int w = g0.submit(rt_recv(c));
+  EXPECT_TRUE(rt_settle({&g0}));
+  EXPECT_EQ(g0.outcome(w), "1");
+  EXPECT_EQ(g0.outcome(snd), "sent")
+      << "a pop on the copy admitted no sender parked on its primary";
+  EXPECT_EQ(g0.sched().pending_message_count(p), 2u);
+  EXPECT_EQ(g0.sched().pending_message_count(c), 1u);
 }
 
 // MS-3: a receive in R on a key homed at H parks the process and subscribes at H; a send from S

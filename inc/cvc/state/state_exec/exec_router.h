@@ -323,6 +323,10 @@ struct route_entry {
   /// send: never refused, never counted, and past max_pending_messages when it finds no waiter (a
   /// rehomed message).
   bool uncapped = false;
+  /// send: IO-1b, a copy a tee made at the primary's home, or a message a family's restore sent on:
+  /// delivered without the key's own copies (a copy is one hop, and a restored message had its
+  /// copies when it was first taken). A send neither this nor uncapped is copied at its home.
+  bool copy = false;
   /// deliver: IO-1, the key's home closed it and its queue is drained: `value` is nil after done
   /// (the receive gives nil), else the close's error, raised at the receive.
   bool ended = false;

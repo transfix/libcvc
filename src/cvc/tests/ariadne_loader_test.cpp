@@ -8109,6 +8109,68 @@ windows: []
   EXPECT_TRUE(has_warning(r, "'other_half'"));
 }
 
+// IO-1b (ARIADNE_STDIO.md 5.5.1): tee:, the channels that get a copy of each message, written as
+// a program names them. A tee alone declares a policy, with the undeclared rule's other half.
+TEST(AriadneChannels, TeeParses) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - {channel: stdout, tee: [stdout_log, /bus]}
+  - {channel: stdout_log, capacity: 256KiB, full: drop}
+  - {channel: bus, global: true}
+  - {channel: pipe, capacity: 4, full: wait, tee: [stdout_log]}
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : loader_warnings(r))
+    EXPECT_EQ(w.find("tee"), std::string::npos) << w;
+  ASSERT_EQ(r.channels.size(), 4u);
+  EXPECT_EQ(r.channels[0].tee, (std::vector<std::string>{"stdout_log", "/bus"}));
+  EXPECT_TRUE(r.channels[0].has_flow()) << "a tee alone declares a policy";
+  EXPECT_EQ(r.channels[0].capacity, 0u);
+  EXPECT_EQ(r.channels[0].full, "");
+  EXPECT_TRUE(r.channels[1].tee.empty());
+  EXPECT_EQ(r.channels[3].tee, (std::vector<std::string>{"stdout_log"}));
+  EXPECT_EQ(r.channels[3].full, "wait");
+}
+
+// A bad tee warns, naming its channel, and is ignored whole: more than 8, not a list, a '#'
+// channel, the channel itself (its own name, or /name for a global), an empty or non-text name.
+// A name given twice is only given once.
+TEST(AriadneChannels, ABadTeeWarnsAndIsIgnored) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+channels:
+  - {channel: nine, tee: [a, b, c, d, e, f, g, h, i]}
+  - {channel: scalar, tee: a}
+  - {channel: hash, tee: [a, "doc#tick"]}
+  - {channel: self, tee: [a, self]}
+  - {channel: gself, global: true, tee: [/gself]}
+  - {channel: blank, tee: [a, ""]}
+  - {channel: nested, tee: [a, [b]]}
+  - {channel: twice, tee: [a, b, a]}
+  - a
+  - b
+  - c
+  - d
+  - e
+  - f
+  - g
+  - h
+  - i
+windows: []
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_GE(r.channels.size(), 8u);
+  for (std::size_t i = 0; i < 7; ++i) {
+    EXPECT_TRUE(r.channels[i].tee.empty()) << r.channels[i].name;
+    EXPECT_FALSE(r.channels[i].has_flow()) << r.channels[i].name;
+    EXPECT_TRUE(has_warning(r, "'" + r.channels[i].name + "' tee")) << r.channels[i].name;
+  }
+  EXPECT_EQ(r.channels[7].tee, (std::vector<std::string>{"a", "b"}));
+  EXPECT_TRUE(has_warning(r, "'twice' tee"));
+}
+
 TEST(AriadneChannels, MountGrantLowersToLinkHole) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("ch_panel.ari", "root: [ { text: hi } ]\n");
@@ -8173,6 +8235,43 @@ windows:
 }
 
 // IO-1: msg-close and msg-stats name a channel too.
+// IO-1b: each tee: target is checked as a program's channel is: a declared channel, or (/x) a
+// declared global.
+TEST(AriadneChannelLint, ATeeTargetMustBeDeclared) {
+  SKIP_WITHOUT_YAML();
+  LoadResult strict = fresh_load(R"(
+channels:
+  - {channel: out, tee: [missing]}
+windows: []
+)");
+  EXPECT_FALSE(strict.ok);
+  EXPECT_NE(strict.error.find("missing"), std::string::npos) << strict.error;
+  LoadResult warn = fresh_load(R"(
+lint: {channels: warn}
+channels:
+  - {channel: out, tee: [missing]}
+windows: []
+)");
+  ASSERT_TRUE(warn.ok) << warn.error;
+  EXPECT_TRUE(has_warning(warn, "missing"));
+  LoadResult not_global = fresh_load(R"(
+channels:
+  - {channel: out, tee: [/bus]}
+  - bus
+windows: []
+)");
+  EXPECT_FALSE(not_global.ok) << "/bus needs bus declared global: true";
+  EXPECT_NE(not_global.error.find("/bus"), std::string::npos) << not_global.error;
+  LoadResult global = fresh_load(R"(
+channels:
+  - {channel: out, tee: [/bus, log]}
+  - {channel: bus, global: true}
+  - log
+windows: []
+)");
+  EXPECT_TRUE(global.ok) << global.error;
+}
+
 TEST(AriadneChannelLint, MsgCloseAndMsgStatsAreChecked) {
   SKIP_WITHOUT_YAML();
   for (const char *verb : {"msg-close", "msg-stats"}) {

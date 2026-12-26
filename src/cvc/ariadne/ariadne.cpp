@@ -18342,7 +18342,7 @@ void Runtime::set_channel_policy(std::vector<std::string> declared, std::vector<
   m_->placement_decided_ = false; // decided again (s-m2); the rules no longer read it (S2-Q16)
 }
 
-void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
+std::vector<std::string> Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // By scheduler key, as a program's msg-* resolves the name (resolve_channel_key): a global's
   // is its app-root key. Every action and resident context reads it through channel_policy_.
   namespace se = cvc::state_exec;
@@ -18352,6 +18352,17 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
   // prefix, and every key is its own.
   m_->current_sched().release_channels(m_->channel_flow_prefix());
   std::vector<std::pair<std::string, se::channel_flow_policy>> out;
+  std::vector<std::string> warnings;
+  // IO-1b: a tee: is checked here, once, in the declaring document's scope, as its programs'
+  // sends are: a sandboxed document's '/' copy is left out. A program that sends on the channel
+  // later, a sandboxed module through a grant included, gets what is kept (declare_flow).
+  const se::channel_policy *checks = &m_->channel_policy_;
+  se::channel_policy boxed;
+  if (const ScopePrincipal who = scope_principal(m_->app, m_->prefix); !who.local()) {
+    boxed = m_->channel_policy_;
+    boxed.sandbox = who.principal;
+    checks = &boxed;
+  }
   for (const ChannelFlow &f : flows) {
     se::channel_flow_policy p;
     if (f.capacity != 0)
@@ -18359,11 +18370,37 @@ void Runtime::set_channel_flow(std::vector<ChannelFlow> flows) {
     p.bytes = f.capacity != 0 && f.capacity_bytes;
     if (const std::optional<se::channel_full> full = se::parse_channel_full(f.full))
       p.full = *full;
-    out.emplace_back(se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name), p);
+    std::string key = se::resolve_channel_key(f.global ? std::string() : m_->prefix, f.name);
+    // IO-1b: tee:, each copy by its key. A copy is checked as a program's send to it is, with
+    // the declaration enforced whatever the lint: one that fails is left out, named.
+    for (const std::string &t : f.tee) {
+      std::string why;
+      std::string to;
+      if (t.find('#') != std::string::npos) {
+        why = "a runtime channel takes no copies";
+      } else {
+        why = se::copy_target_refusal(*checks, t);
+        if (why.empty())
+          to = se::resolve_channel_key(m_->prefix, t);
+        if (why.empty() && to == key)
+          why = "it is the channel itself";
+        if (why.empty() && std::find(p.copies.begin(), p.copies.end(), to) != p.copies.end())
+          why = "it is named already";
+        if (why.empty() && p.copies.size() >= se::kMaxChannelCopies)
+          why = "a channel copies to at most " + std::to_string(se::kMaxChannelCopies);
+      }
+      if (why.empty())
+        p.copies.push_back(std::move(to));
+      else
+        warnings.push_back("ari: channels: '" + f.name + "' tee: the copy to '" + t +
+                           "' is left out: " + why);
+    }
+    out.emplace_back(std::move(key), std::move(p));
   }
   m_->channel_policy_.flow = std::move(out);
   // Declared now at its home, and again at a new one if the placement moves it (ensure_placement).
   m_->declare_flows();
+  return warnings;
 }
 
 void Runtime::post_input(const InputEvent &ev) {

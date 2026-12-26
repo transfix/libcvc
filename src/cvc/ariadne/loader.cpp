@@ -7165,6 +7165,37 @@ std::vector<ChannelDecl> parse_channels(Ctx &ctx, const YAML::Node &c) {
         d.capacity_bytes = false;
         d.full.clear();
       }
+      // IO-1b (ARIADNE_STDIO.md 5.5.1): tee:, the channels that each get a copy of every message
+      // this one takes. A bad tee warns and is ignored whole; a name given twice is kept once.
+      if (const YAML::Node tee = e["tee"]) {
+        const std::string self = d.global ? "/" + d.name : d.name;
+        std::vector<std::string> names;
+        std::string why;
+        if (!tee.IsSequence())
+          why = "is not a list of channels";
+        else if (tee.size() > cvc::state_exec::kMaxChannelCopies)
+          why =
+              "names more than " + std::to_string(cvc::state_exec::kMaxChannelCopies) + " channels";
+        for (std::size_t i = 0; why.empty() && tee.IsSequence() && i < tee.size(); ++i) {
+          const YAML::Node t = tee[i];
+          const std::string n = t.IsScalar() ? t.Scalar() : std::string();
+          if (n.empty())
+            why = "names a channel that is empty or not text";
+          else if (n.find('#') != std::string::npos)
+            why = "names '" + n + "', a runtime channel no program sends on";
+          else if (n == self)
+            why = "names the channel itself";
+          else if (std::find(names.begin(), names.end(), n) != names.end())
+            ctx.warn("ari: channels: '" + d.name + "' tee names '" + n + "' twice — kept once");
+          else
+            names.push_back(n);
+        }
+        if (!why.empty()) {
+          ctx.warn("ari: channels: '" + d.name + "' tee " + why + " — ignored");
+          names.clear();
+        }
+        d.tee = std::move(names);
+      }
     }
     if (std::any_of(out.begin(), out.end(),
                     [&](const ChannelDecl &x) { return x.name == d.name; })) {
@@ -7629,6 +7660,8 @@ void lint_channels(Ctx &ctx, LoadResult &r) {
   for (const KeyBinding &k : r.keys)
     refs_from_script(k.on, refs);
   refs_from_widget(r.root, refs);
+  for (const ChannelDecl &d : r.channels) // IO-1b: each tee: target is a channel the doc sends on
+    refs.insert(refs.end(), d.tee.begin(), d.tee.end());
   for (const std::string &ch : refs) {
     if (ch.find('#') != std::string::npos)
       continue; // a '#'-runtime channel (tick/key/pointer/signal) is never linted

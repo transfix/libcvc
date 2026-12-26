@@ -1903,11 +1903,12 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
     }
     rt_.set_channel_policy(declared, global, lr.lint.channels == LintConfig::Mode::Strict,
                            lr.lint.quiet);
-    std::vector<Runtime::ChannelFlow> flows; // IO-1: capacity: and full:
+    std::vector<Runtime::ChannelFlow> flows; // IO-1: capacity: and full:; IO-1b tee:
     for (const ChannelDecl &c : lr.channels)
       if (c.has_flow())
-        flows.push_back({c.name, c.global, c.capacity, c.capacity_bytes, c.full});
-    rt_.set_channel_flow(std::move(flows));
+        flows.push_back({c.name, c.global, c.capacity, c.capacity_bytes, c.full, c.tee});
+    for (std::string &w : rt_.set_channel_flow(std::move(flows))) // a copy left out, named
+      lr.warnings.push_back(std::move(w));
   } else {
     rt_.set_channel_policy({}, {}, false, false); // a previous document's must not carry over
     rt_.set_channel_flow({});

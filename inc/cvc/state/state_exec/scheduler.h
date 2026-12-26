@@ -543,6 +543,17 @@ private:
   void wake_senders_closed(std::deque<detail::channel_table::parked> &senders,
                            const std::string &key);
   std::size_t queued_bytes(const std::string &key) const;
+  // IO-1b (tee), as async_scheduler's: a delivery that copies (`tee`) once the key took it, or
+  // that doesn't (a copy).
+  int deliver_local(const std::string &path, const value_t &msg, bool tee);
+  detail::channel_table::entry &flow_entry(const std::string &key);
+  bool copy_room(const std::string &key, std::size_t bytes) const;
+  void tee_out(const channel_flow_policy &policy, const value_t &msg);
+  send_gate check_tee_send(detail::channel_table::entry &e, const std::string &key,
+                           std::size_t bytes);
+  bool admit_head(const std::string &key);
+  void admit_tee(const std::string &key);
+  void admit_all_tees();
 
   const process_ptr no_process_; // null: current_process() while none is stepped
 
