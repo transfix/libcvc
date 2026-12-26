@@ -31,7 +31,8 @@ struct server_credentials {
 };
 
 // IDENTITY's pair, read again at each new handshake, when an identity is given: one that holds no
-// pair throws std::runtime_error, never falling back to the fixed pair or to plaintext. Otherwise
+// pair throws std::runtime_error, never falling back to the fixed pair or to plaintext, and so
+// does REQUIRE_CLIENT_AUTH with no ROOT_CA_PEM (no client could be checked). Otherwise
 // CERT_PEM and KEY_PEM, fixed, when both are given. Otherwise no TLS. ROOT_CA_PEM is the client
 // certificates' CA, required when REQUIRE_CLIENT_AUTH (mutual TLS).
 server_credentials make_server_credentials(const std::shared_ptr<state_tls_identity> &identity,

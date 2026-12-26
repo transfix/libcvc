@@ -58,7 +58,8 @@ grpc_ssl_client_certificate_request_type request_type(bool require_client_auth) 
 
 struct fetcher {
   std::shared_ptr<state_tls_identity> identity;
-  std::string root_ca_pem;
+  std::string root_ca_pem;          // the client certificates' CA (mutual TLS)
+  bool require_client_auth = false; // then root_ca_pem is set (make_server_credentials)
   std::mutex mu;
   std::uint64_t served = 0; // the generation of the pair new handshakes use
 };
@@ -75,11 +76,13 @@ grpc_ssl_certificate_config_reload_status fetch(void *user_data,
     return GRPC_SSL_CERTIFICATE_CONFIG_RELOAD_UNCHANGED;
   const grpc_ssl_pem_key_cert_pair pair{p->key_pem.c_str(), p->cert_pem.c_str()};
   // gRPC's debug builds check that a fetched config names client roots (a DCHECK in
-  // try_replace_server_handshaker_factory). With no client CA the server's own chain stands in:
-  // it requests no client certificate, so the roots are never used.
-  *config = grpc_ssl_server_certificate_config_create(
-      f->root_ca_pem.empty() ? p->cert_pem.c_str() : f->root_ca_pem.c_str(), &pair,
-      1); // copies the strings
+  // try_replace_server_handshaker_factory). A server that asks no client for a certificate has no
+  // client CA, so its own chain stands in, never used. Never with mutual TLS: there the roots are
+  // trusted, and the chain's intermediate would admit any client it signed. make_server_credentials
+  // requires the client CA there. The config copies the strings.
+  const std::string &roots =
+      f->require_client_auth || !f->root_ca_pem.empty() ? f->root_ca_pem : p->cert_pem;
+  *config = grpc_ssl_server_certificate_config_create(roots.c_str(), &pair, 1);
   if (!*config)
     return GRPC_SSL_CERTIFICATE_CONFIG_RELOAD_FAIL;
   f->served = generation;
@@ -102,9 +105,13 @@ server_credentials make_server_credentials(const std::shared_ptr<state_tls_ident
   if (identity) {
     if (!identity->current())
       throw std::runtime_error("grpc_tls: a TLS identity that holds no certificate and key");
+    if (require_client_auth && root_ca_pem.empty())
+      throw std::runtime_error(
+          "grpc_tls: a TLS identity that requires client certificates and names no client CA");
     auto f = std::make_shared<fetcher>();
     f->identity = identity;
     f->root_ca_pem = root_ca_pem;
+    f->require_client_auth = require_client_auth;
     grpc_ssl_server_credentials_options *options =
         grpc_ssl_server_credentials_create_options_using_config_fetcher(
             request_type(require_client_auth), fetch, f.get());

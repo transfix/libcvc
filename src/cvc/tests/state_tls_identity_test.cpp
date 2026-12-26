@@ -39,10 +39,11 @@ struct test_cert {
   std::string cert_pem, key_pem;
 };
 
-// A self-signed certificate for localhost and 127.0.0.1, valid from NOT_BEFORE (an hour ago when
-// null) to NOT_AFTER (YYYYMMDDHHMMSSZ), on a P-256 key, or an RSA one of RSA_BITS.
+// A certificate for localhost and 127.0.0.1, valid from NOT_BEFORE (an hour ago when null) to
+// NOT_AFTER (YYYYMMDDHHMMSSZ), on a P-256 key, or an RSA one of RSA_BITS. Self-signed, or signed
+// by ISSUER. Each one may sign others (CA:TRUE).
 test_cert make_cert(const std::string &cn, const char *not_after, const char *not_before = nullptr,
-                    int rsa_bits = 0) {
+                    int rsa_bits = 0, const test_cert *issuer = nullptr) {
   static long serial = 1;
   test_cert out;
   EVP_PKEY *key = nullptr;
@@ -66,10 +67,20 @@ test_cert make_cert(const std::string &cn, const char *not_after, const char *no
   X509_NAME *name = X509_get_subject_name(x);
   X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
                              reinterpret_cast<const unsigned char *>(cn.c_str()), -1, -1, 0);
-  X509_set_issuer_name(x, name);
+  X509 *signer = x;
+  EVP_PKEY *signer_key = key;
+  if (issuer) {
+    BIO *b = BIO_new_mem_buf(issuer->cert_pem.data(), static_cast<int>(issuer->cert_pem.size()));
+    signer = PEM_read_bio_X509(b, nullptr, nullptr, nullptr);
+    BIO_free(b);
+    b = BIO_new_mem_buf(issuer->key_pem.data(), static_cast<int>(issuer->key_pem.size()));
+    signer_key = PEM_read_bio_PrivateKey(b, nullptr, nullptr, nullptr);
+    BIO_free(b);
+  }
+  X509_set_issuer_name(x, X509_get_subject_name(signer));
   X509V3_CTX ctx;
   X509V3_set_ctx_nodb(&ctx);
-  X509V3_set_ctx(&ctx, x, x, nullptr, nullptr, 0);
+  X509V3_set_ctx(&ctx, signer, x, nullptr, nullptr, 0);
   for (const auto &[nid, value] :
        {std::pair<int, const char *>{NID_basic_constraints, "critical,CA:TRUE"},
         {NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1"}}) {
@@ -77,7 +88,11 @@ test_cert make_cert(const std::string &cn, const char *not_after, const char *no
     X509_add_ext(x, ext, -1);
     X509_EXTENSION_free(ext);
   }
-  X509_sign(x, key, EVP_sha256());
+  X509_sign(x, signer_key, EVP_sha256());
+  if (issuer) {
+    X509_free(signer);
+    EVP_PKEY_free(signer_key);
+  }
   const auto pem = [](auto write) {
     BIO *b = BIO_new(BIO_s_mem());
     write(b);
@@ -354,4 +369,47 @@ TEST(StateTlsIdentity, AnIdentityWithNoPairStartsNoServer) {
   plain.start("127.0.0.1:0", "P", "C");
   EXPECT_FALSE(plain.serves_tls());
   plain.stop();
+}
+
+// Mutual TLS from an identity: never without a client CA, and the client CA alone is trusted. A
+// server whose chain is its issuer's (a leaf and the intermediate that signed it, as a
+// fullchain.pem is) must not admit a client certificate that intermediate signed.
+TEST(StateTlsIdentity, MutualTlsTrustsTheClientCaAloneAndNeedsOne) {
+  const test_cert issuer = make_cert("issuer", "20991231235959Z");
+  const test_cert server_leaf = make_cert("server", "20991231235959Z", nullptr, 0, &issuer);
+  auto id = std::make_shared<cvc::state_tls_identity>();
+  std::string why;
+  ASSERT_EQ(id->update(server_leaf.cert_pem + issuer.cert_pem, server_leaf.key_pem, &why),
+            outcome::taken)
+      << why;
+
+  // No client CA: neither plane starts.
+  cvc::state_transport_grpc none;
+  none.set_tls_config({std::string(), std::string(), std::string(), true, false, id});
+  EXPECT_THROW(none.start("127.0.0.1:0", "S", "C"), std::runtime_error);
+  cvc::stream_transport_grpc none_media;
+  none_media.set_tls_config({std::string(), std::string(), std::string(), true, id});
+  EXPECT_THROW(none_media.start("127.0.0.1:0"), std::runtime_error);
+
+  // A client CA of its own: a client it signed joins, one the server's issuer signed does not.
+  const test_cert client_ca = make_cert("client-ca", "20991231235959Z");
+  const test_cert member = make_cert("member", "20991231235959Z", nullptr, 0, &client_ca);
+  const test_cert stranger = make_cert("stranger", "20991231235959Z", nullptr, 0, &issuer);
+  cvc::state_transport_grpc server;
+  server.set_tls_config({std::string(), std::string(), client_ca.cert_pem, true, false, id});
+  server.start("127.0.0.1:0", "S", "C");
+  const std::string target = by_name(server.listen_address());
+  const auto dials = [&](const test_cert &who, const char *node) {
+    cvc::state_transport_grpc c;
+    // The client's own certificate and key, and the CA its server's chain ends at.
+    c.set_tls_config({who.cert_pem, who.key_pem, issuer.cert_pem, true, false, nullptr});
+    c.start("127.0.0.1:0", node, "C");
+    const bool ok = c.connect_to_peer(target, 2000ms);
+    c.stop();
+    return ok;
+  };
+  EXPECT_TRUE(dials(member, "member")) << "a client the client CA signed is refused";
+  EXPECT_FALSE(dials(stranger, "stranger"))
+      << "a client the server's own issuer signed was admitted";
+  server.stop();
 }
