@@ -4369,7 +4369,7 @@
         },
         "anchor": {
           "enum": ["none", "camera", "tangent"],
-          "description": "Where its metres are on the node: none (default), its z = 0 about its origin; camera, that plane with its origin following the camera's foot on it (anchor_step at a time); tangent, the plane tangent to the ellipsoid radii at the camera's sub-point, x east and y north of the node's +z pole. An anchored deck covers area round the camera, not its ground's extent."
+          "description": "Where its metres are on the node: none (default), its z = 0 about its origin; camera, that plane with its origin following the camera's foot on it (anchor_step at a time); tangent, laid on the ellipsoid radii round the camera's sub-point (metres east and north there, heights over the ellipsoid along its normal). An anchored deck covers area round the camera, not its ground's extent."
         },
         "radii": {
           "oneOf": [
@@ -6211,7 +6211,7 @@
         },
         "anchor": {
           "enum": ["none", "camera", "tangent"],
-          "description": "Where its metres are on the node: none (default), its z = 0 about its origin; camera, that plane with its origin following the camera's foot on it (anchor_step at a time); tangent, the plane tangent to the ellipsoid radii at the camera's sub-point, x east and y north of the node's +z pole. Only for the open sea (no ground:)."
+          "description": "Where its metres are on the node: none (default), its z = 0 about its origin; camera, that plane with its origin following the camera's foot on it (anchor_step at a time); tangent, laid on the ellipsoid radii round the camera's sub-point (metres east and north there, heights over the ellipsoid along its normal). Only for the open sea (no ground:)."
         },
         "radii": {
           "oneOf": [

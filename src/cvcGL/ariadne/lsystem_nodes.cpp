@@ -767,6 +767,13 @@ std::string rainConsts() {
          ";\nconst float RING_CELL = " + std::to_string(RING_CELL) + ";\n";
 }
 
+// The deck's shells on a body (anchor: tangent, node_frame.h): the body's surface lies
+// cloudBend.x x^2 + cloudBend.y y^2 + cloudBend.z x y below the deck's plane (NodeFrame::bend; 0
+// on a flat deck), so a point's height over it, which the deck's base and top are, is cloudH.
+const char *const BEND_GLSL = R"(uniform highp vec3 cloudBend;
+float cloudH(vec3 p) { return p.z + cloudBend.x * p.x * p.x + cloudBend.y * p.y * p.y + cloudBend.z * p.x * p.y; }
+)";
+
 std::string shadeDec() {
   return std::string(R"(//VTK::Light::Dec
 uniform highp sampler2D cloudShadeTex;
@@ -776,14 +783,15 @@ uniform mat4 cloudVCWC;
 uniform vec4 cloudXf;
 uniform vec3 cloudSunR;
 uniform float cloudShadeOn;
-float cloudShade(vec3 pVC) {
+)") + BEND_GLSL +
+         R"(float cloudShade(vec3 pVC) {
   if (cloudShadeOn <= 0.0) return 1.0;
   vec3 w = (cloudVCWC * vec4(pVC, 1.0)).xyz;
-  vec2 uv = (w.xy + (cloudXf.w - w.z) * cloudSunR.xy - cloudXf.xy) * cloudXf.z;
+  vec2 uv = (w.xy + (cloudXf.w - cloudH(w)) * cloudSunR.xy - cloudXf.xy) * cloudXf.z;
   float s = mix(texture(cloudShadePrev, uv).r, texture(cloudShadeTex, uv).r, cloudShadeMix);
   return mix(1.0, s, cloudShadeOn);
 }
-)") + stormGlsl() +
+)" + stormGlsl() +
          "float cloudAmbient(vec3 pVC) {\n  if (cloudShadeOn <= 0.0) return 1.0;\n"
          "  vec3 w = (cloudVCWC * vec4(pVC, 1.0)).xyz;\n  return 1.0 - " +
          std::to_string(AMB_DROP) + " * cloudStormAt(w.xy);\n}\n" + rainGlsl() + rainConsts() +
@@ -825,6 +833,39 @@ uniform float cloudLightReach;
 uniform vec4 cloudShaft;
 const int CLOUD_SAMPLES = 6; // a slab's samples at most
 )";
+  s += BEND_GLSL;
+  // The stretch of the ray w + v t over [0, seg] where lo <= cloudH <= hi (one interval holding
+  // all of it; t1 <= t0 for none). cloudH along the ray is A t^2 + B t + C: a line on a flat deck,
+  // a parabola on a body's shells, its roots taken in the stable form.
+  s += R"(void cloudRoots(float A, float B, float C, float seg, inout float t0, inout float t1) {
+  if (abs(A) < 1e-20) {
+    if (abs(B) > 1e-12) {
+      float t = -C / B;
+      if (t >= 0.0 && t <= seg) { t0 = min(t0, t); t1 = max(t1, t); }
+    }
+    return;
+  }
+  float d = B * B - 4.0 * A * C;
+  if (d < 0.0) return;
+  float q = -0.5 * (B + (B < 0.0 ? -sqrt(d) : sqrt(d)));
+  float ra = q / A, rb = abs(q) > 1e-30 ? C / q : ra;
+  if (ra >= 0.0 && ra <= seg) { t0 = min(t0, ra); t1 = max(t1, ra); }
+  if (rb >= 0.0 && rb <= seg) { t0 = min(t0, rb); t1 = max(t1, rb); }
+}
+vec2 cloudSpan(vec3 w, vec3 v, float seg, float lo, float hi) {
+  float A = cloudBend.x * v.x * v.x + cloudBend.y * v.y * v.y + cloudBend.z * v.x * v.y;
+  float B = v.z + 2.0 * (cloudBend.x * w.x * v.x + cloudBend.y * w.y * v.y) +
+            cloudBend.z * (w.x * v.y + w.y * v.x);
+  float C = cloudH(w);
+  float t0 = seg, t1 = 0.0;
+  float f1 = C + (B + A * seg) * seg;
+  if (C >= lo && C <= hi) { t0 = 0.0; t1 = max(t1, 0.0); }
+  if (f1 >= lo && f1 <= hi) { t0 = min(t0, seg); t1 = seg; }
+  cloudRoots(A, B, C - lo, seg, t0, t1);
+  cloudRoots(A, B, C - hi, seg, t0, t1);
+  return vec2(t0, t1);
+}
+)";
   s += "const int CLOUD_LIGHT_SAMPLES = " + std::to_string(LIGHT_SAMPLES) + ";\n";
   s += "const float SKY_DARK = " + std::to_string(SKY_DARK) + ";\n";
   s += "const float UP_K = " + std::to_string(UP_K / FAR_LIGHT) + ";\n";
@@ -848,16 +889,11 @@ vec4 cloudShell(vec3 w) {
   float seg = dot(w - e, volsliceView) * volsliceGrowth / max(dot(v, volsliceView), 0.05);
   // Only the stretch of it inside the deck holds cloud: march that (the slice may lie above or
   // below the deck: FAR_SLAB_REACH).
+  // (heights over the body on its shells, cloudH: the planes' on a flat deck)
   bool shafts = cloudShaft.y > 0.0;
   float floorZ = shafts ? cloudShaft.x : cloudFarZ.x;
-  float t0 = 0.0, t1 = seg;
-  if (abs(v.z) > 1e-5) {
-    float ta = (floorZ - w.z) / v.z, tb = (cloudFarZ.x + 1.0 / cloudFarZ.y - w.z) / v.z;
-    t0 = max(t0, min(ta, tb));
-    t1 = min(t1, max(ta, tb));
-  } else if (w.z < floorZ || w.z > cloudFarZ.x + 1.0 / cloudFarZ.y) {
-    t1 = t0;
-  }
+  vec2 inDeck = cloudSpan(w, v, seg, floorZ, cloudFarZ.x + 1.0 / cloudFarZ.y);
+  float t0 = inDeck.x, t1 = inDeck.y;
   if (t1 <= t0)
     return vec4(0.0);
   float run = t1 - t0;
@@ -880,27 +916,30 @@ CLOUD_CUTS  for (int i = 0; i < CLOUD_SAMPLES; ++i) {
     if (float(i) >= ns)
       break;
     vec3 q = w + v * (t0 + run * (float(i) + 0.5) / ns);
-    if (q.z < cloudFarZ.x) {
+    float qh = cloudH(q);
+    if (qh < floorZ)
+      continue; // under the shafts' floor (a ray dipping through the shells)
+    if (qh < cloudFarZ.x) {
       // A rain shaft (O19): a grey veil as thick as the rain under the storms, thinning to the floor.
       float rain = min(cloudRainAt(q.xy) / RAIN_FULL, 1.5);
       if (rain <= 0.0)
         continue;
-      float ai = 1.0 - exp(-SHAFT_K * rain * smoothstep(floorZ, floorZ + SHAFT_FADE, q.z) * run / ns);
+      float ai = 1.0 - exp(-SHAFT_K * rain * smoothstep(floorZ, floorZ + SHAFT_FADE, qh) * run / ns);
       lit += tr * ai * cloudRamp(0.3, max(dk, 0.6));
       tr *= 1.0 - ai;
       continue;
     }
-    float hz = clamp((q.z - cloudFarZ.x) * cloudFarZ.y, 0.0, 1.0);
+    float hz = clamp((qh - cloudFarZ.x) * cloudFarZ.y, 0.0, 1.0);
     float dq = texture(volsliceVolumeTex, vec3((q.xy - cloudXf.xy) * cloudXf.z, hz)).r;
     if (dq < 0.004)
       continue;
     float tq = 0.0;
     if (cloudSun.w > 0.0) {
-      float len = min(max(0.0, cloudFarZ.x + 1.0 / cloudFarZ.y - q.z) / max(cloudSun.z, 0.05),
+      float len = min(max(0.0, cloudFarZ.x + 1.0 / cloudFarZ.y - qh) / max(cloudSun.z, 0.05),
                       cloudLightReach);
       for (int j = 0; j < CLOUD_LIGHT_SAMPLES; ++j) {
         vec3 r = q + cloudSun.xyz * (len * (float(j) + 0.5) / float(CLOUD_LIGHT_SAMPLES));
-        float hr = clamp((r.z - cloudFarZ.x) * cloudFarZ.y, 0.0, 1.0);
+        float hr = clamp((cloudH(r) - cloudFarZ.x) * cloudFarZ.y, 0.0, 1.0);
         tq += texture(volsliceVolumeTex, vec3((r.xy - cloudXf.xy) * cloudXf.z, hr)).r;
       }
       tq *= len / float(CLOUD_LIGHT_SAMPLES);
@@ -913,7 +952,7 @@ CLOUD_CUTS  for (int i = 0; i < CLOUD_SAMPLES; ++i) {
       float span = 1.0 / cloudFarZ.y, above = 0.0;
       for (int j = 0; j < 2; ++j) {
         float f = j == 0 ? 0.10 : 0.34, wgt = j == 0 ? 0.22 : 0.46;
-        float hu = clamp((q.z + f * span - cloudFarZ.x) * cloudFarZ.y, 0.0, 1.0);
+        float hu = clamp((qh + f * span - cloudFarZ.x) * cloudFarZ.y, 0.0, 1.0);
         above += texture(volsliceVolumeTex, vec3((q.xy - cloudXf.xy) * cloudXf.z, hu)).r * span * wgt;
       }
       l *= 1.0 - SKY_DARK * dk * (1.0 - exp(-UP_K * cloudSun.w * above));
@@ -1051,6 +1090,9 @@ struct SkyRT {
   // near volumes' opacity unit follows the frame's scale (unitScale: world units a metre).
   NodeFrame where;
   double patX = 0.0, patY = 0.0, unitScale = 1.0;
+  // On a tangent plane the body's surface under the deck (NodeFrame::bend; 0 on a flat deck): the
+  // deck's base and top are heights over it, so its clouds lie on curved shells (deckDrop).
+  double bend[3] = {0.0, 0.0, 0.0};
   std::unique_ptr<cvc::world::cloud_layer> layer;
   std::string driftKey, morphKey, shadowKey, evolveKey, oroKey;
   // F1, the live sky: coverage and the wind's heading (sky.*), and the sun: the light rig's key
@@ -1147,6 +1189,11 @@ void cloudCentre(const SkyRT &r, const cvc::world::cloud_cell &c, double &wx, do
   wy = c.cy + r.driftY - r.patY;
   wx += P * std::round((rx - wx) / P);
   wy += P * std::round((ry - wy) / P);
+}
+
+// How far the body's surface is below the deck's plane at (x, y) of its frame (0 on a flat deck).
+double deckDrop(const SkyRT &r, double x, double y) {
+  return r.bend[0] * x * x + r.bend[1] * y * y + r.bend[2] * x * y;
 }
 
 // The ground's centre and half-width (its height field's box).
@@ -1424,11 +1471,12 @@ void assignNear(SkyRT &r, double camx, double camy, double camz, const double fw
     cloudCentre(r, c, wx, wy);
     if (std::fabs(wx - r.ox) > out || std::fabs(wy - r.oy) > out)
       continue;
+    const double cz = zc - deckDrop(r, wx, wy); // on its shell
     double d = std::sqrt((wx - camx) * (wx - camx) + (wy - camy) * (wy - camy) +
-                         (zc - camz) * (zc - camz));
+                         (cz - camz) * (cz - camz));
     if (d > 1.5 * L.params().extent) {
       const double c = std::clamp(
-          ((wx - camx) * fwd[0] + (wy - camy) * fwd[1] + (zc - camz) * fwd[2]) / d, -1.0, 1.0);
+          ((wx - camx) * fwd[0] + (wy - camy) * fwd[1] + (cz - camz) * fwd[2]) / d, -1.0, 1.0);
       const double size = std::asin(std::min(1.0, 1.5 * L.params().extent / d));
       if (std::acos(c) - size > halfView + VIEW_MARGIN)
         d *= OUT_OF_VIEW_FACTOR;
@@ -1740,6 +1788,8 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     // The deck's frame for this frame (node_frame.h): the node's transform read, the anchor moved
     // after the camera, and the near volumes' opacity unit scaled with the frame.
     r.where.update(ren);
+    for (int k = 0; k < 3; ++k)
+      r.bend[k] = r.where.anchor == NodeFrame::Anchor::tangent ? r.where.bend[k] : 0.0;
     if (const double ws = r.where.world_per_metre(); ws != r.unitScale) {
       r.unitScale = ws;
       for (SkyRT::Near &v : r.near)
@@ -1994,8 +2044,35 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
       if (v.cell >= 0) {
         double wx, wy;
         cloudCentre(r, L.cells()[v.cell], wx, wy);
-        if (auto vn = v.node.lock())
-          vn->setPosition(wx, wy, 0.0);
+        if (auto vn = v.node.lock()) {
+          if (r.bend[0] == 0.0 && r.bend[1] == 0.0 && r.bend[2] == 0.0) {
+            vn->setPosition(wx, wy, 0.0);
+          } else {
+            // On the body's shells: the box where the surface is below the plane there, turned
+            // to its normal (a cloud's own few hundred metres are flat to a millimetre).
+            const double gx = 2.0 * r.bend[0] * wx + r.bend[2] * wy;
+            const double gy = 2.0 * r.bend[1] * wy + r.bend[2] * wx;
+            double n[3] = {gx, gy, 1.0}, xa[3] = {1.0, 0.0, -gx};
+            const double nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            const double xl = std::sqrt(xa[0] * xa[0] + xa[2] * xa[2]);
+            for (int i = 0; i < 3; ++i) {
+              n[i] /= nl;
+              xa[i] /= xl;
+            }
+            const double ya[3] = {n[1] * xa[2] - n[2] * xa[1], n[2] * xa[0] - n[0] * xa[2],
+                                  n[0] * xa[1] - n[1] * xa[0]};
+            const double at[3] = {wx, wy, -deckDrop(r, wx, wy)};
+            double m[16] = {0.0};
+            for (int i = 0; i < 3; ++i) {
+              m[i * 4 + 0] = xa[i];
+              m[i * 4 + 1] = ya[i];
+              m[i * 4 + 2] = n[i];
+              m[i * 4 + 3] = at[i];
+            }
+            m[15] = 1.0;
+            vn->setPoseMatrix(m);
+          }
+        }
         cut = {float(wx), float(wy), float(L.params().extent), float(v.weight) / FADE_FRAMES};
       }
       in.f4["cloudCut" + std::to_string(k)] = cut;
@@ -2064,7 +2141,13 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
       // by world position), its box the deck's out to the far reach, which they slice.
       if (auto sh = r.shells.lock()) {
         const cvc::world::cloud_layer_params &lp = L.params();
-        const double zlo = r.shafts ? std::min(lp.base, r.shaftFloor) : lp.base;
+        double zlo = r.shafts ? std::min(lp.base, r.shaftFloor) : lp.base;
+        // (on a body's shells the deck falls away toward the box's corners: the box holds it)
+        double drop = 0.0;
+        for (const double sx : {-1.0, 1.0})
+          for (const double sy : {-1.0, 1.0})
+            drop = std::max(drop, deckDrop(r, r.ox + sx * r.farReach, r.oy + sy * r.farReach));
+        zlo -= drop > 0.0 ? 1.05 * drop + 1.0 : 0.0;
         sh->setVolume(cvc::volume(app, r.far.bytes.data(), cvc::dimension(F, F, lp.far_layers),
                                   cvc::UChar,
                                   cvc::bounding_box(r.ox - r.farReach, r.oy - r.farReach, zlo,
@@ -2090,6 +2173,7 @@ std::shared_ptr<GraphicsNode> realize_cloud_sky(SceneGraph &sg, const ari::Scene
     in.f4["cloudFarZ"] = {float(p.base), float(1.0 / (p.top - p.base)), float(r.farK),
                           float(cp[2])};
     in.f["cloudDark"] = float(r.darkness);
+    in.f3["cloudBend"] = {float(r.bend[0]), float(r.bend[1]), float(r.bend[2])};
     {
       // The march (cloudMarchN, cloudLightReach): a cumulus deck's as before (4 per depth, the
       // light march to the top), a storm deck's finer and its light march cut.

@@ -29,8 +29,9 @@
 // height-field node's, `ground:`), or without a ground the open sea, `depth` metres deep everywhere
 // (its far grid `outer` metres round the camera). All of it is in metres on its node's plane
 // (node_frame.h): the node's transform, `metres_per_unit` and `anchor` (none, camera or tangent:
-// the open sea's patch kept under the camera, its waves' pattern carried as the anchor moves, a
-// tangent plane bent down as the body falls away) say where that plane is; its meshes are under
+// the open sea's patch kept under the camera, its waves' pattern carried as the anchor moves; on a
+// tangent plane the sea laid on the body's ellipsoid, the waves along its normal) say where that
+// plane is; its meshes are under
 // the node's group's frame, and the camera, the sun, the view, the wake's window and the spray's
 // grid are taken into its metres each frame.
 //   - near: a grid `near` metres each way from the camera, displaced by three FFT cascades
@@ -213,10 +214,11 @@ const char *const kWaterCommonDec =
     "uniform highp vec3 uCamPos;\n"
     // The plane's pattern (node_frame.h): where the frame's origin is in each cascade's tile
     // (uTileOff0..2, metres, wrapped into the tile) and in the noise's (uPatOff.xy, wrapped into
-    // +-kNoisePeriod / 2), all 0 on an unanchored water; and a body's curvature under a tangent
-    // plane (uBend, 1 / (2 R) a metre: the sea falls away from the anchor as the body does).
+    // +-kNoisePeriod / 2), all 0 on an unanchored water; and under a tangent plane the body's
+    // surface (uBend, NodeFrame::bend: it lies wBend(p) below the plane, its normal
+    // (wBendGrad(p), 1)), so the sea lies on the ellipsoid; 0 flat.
     "uniform highp vec3 uTileOff0; uniform highp vec3 uTileOff1; uniform highp vec3 uTileOff2;\n"
-    "uniform highp vec3 uPatOff; uniform highp float uBend;\n"
+    "uniform highp vec3 uPatOff; uniform highp vec3 uBend;\n"
     // The coast atlas, on the shore grid: its planes side by side, uCoastN columns and uCoastRows
     // rows each. Plane 0 holds (the signed distance to the shore, + offshore; the still water's
     // depth, the level minus the bed, <= 0 on dry ground); with a swell (uSwellOn) plane 1 the
@@ -305,6 +307,11 @@ const char *const kWaterCommonFuncs =
     "smoothstep(0.0,uFade.z,d));\n"
     "}\n"
     "vec3 oDepthW(vec2 p){ return depthW(oDepth(p)); }\n"
+    // the body's surface below a tangent plane at p (the frame's metres), and its slope
+    "float wBend(vec2 p){ return uBend.x*p.x*p.x + uBend.y*p.y*p.y + uBend.z*p.x*p.y; }\n"
+    "vec2 wBendGrad(vec2 p){\n"
+    "  return vec2(2.0*uBend.x*p.x + uBend.z*p.y, 2.0*uBend.y*p.y + uBend.z*p.x);\n"
+    "}\n"
     // cascade c's tile offset at the frame's origin (the plane's pattern)
     "vec2 wTileOff(int c){\n"
     "  return c == 0 ? uTileOff0.xy : (c == 1 ? uTileOff1.xy : uTileOff2.xy);\n"
@@ -478,7 +485,10 @@ const char *const kWaterVsImpl =
     "    dispMC.xy += dh;\n"
     "    dispMC.z += uWaveAmp*od.y + osl.x + ke*wkVertex(w, sp);\n"
     "  }\n"
-    "  dispMC.z -= uBend*dot(w, w);\n" // a tangent plane follows the body down
+    // On a tangent plane the sea lies on the body: its height (the level and the waves) along the
+    // surface's normal there, the surface wBend below the plane (none on a flat one).
+    "  dispMC.xy += dispMC.z*wBendGrad(w);\n"
+    "  dispMC.z -= wBend(w);\n"
     "  vertexVCVSOutput = MCVCMatrix * dispMC;\n"
     "  gl_Position = MCDCMatrix * dispMC;\n"
     "  vWaterPos = vec3(dispMC.xy + uCenter.xy, dispMC.z);\n"
@@ -623,7 +633,7 @@ const char *const kWaterFsLight =
     // the noise's pattern on the plane, and the height over the still level (a tangent plane's
     // bend taken out: the level follows the body)
     "  vec2 wPat = vWaterRest + uPatOff.xy;\n"
-    "  float wRise = vWaterPos.z - uLevel + uBend*dot(vWaterRest, vWaterRest);\n"
+    "  float wRise = vWaterPos.z - uLevel + wBend(vWaterRest);\n"
     "  float depthF = oDepth(vWaterRest);\n"
     "  if (depthF < -0.25) discard;\n" // dry ground: the terrain draws there
     "  if (any(lessThan(vWaterRest, uClipMin.xy)) || any(greaterThan(vWaterRest, uClipMax.xy))) "
@@ -662,6 +672,8 @@ const char *const kWaterFsLight =
     "    wk.xy += rnear*0.06*(1.3*r1.yz + 1.55*r2.yz);\n"
     "  }\n"
     "  N = normalize(vec3(N.xy/max(N.z, 1e-3) - wk.xy, 1.0));\n"
+    // on a tangent plane, the normal is the body's surface's there, tilted by the waves
+    "  N = normalize(vec3(N.xy/max(N.z, 1e-3) + wBendGrad(vWaterRest), 1.0));\n"
     "  vec3 Vd = normalize(uCamPos - vWaterPos);\n"
     // The persistent foam and its bubbles: the stronger long cascade's, each faded as its waves
     // fade (vWaterK), carved into windrows (cvc::ocean::foam_look).
@@ -2317,17 +2329,18 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
   near->setShaderUniformf("uFoamDetail", 1.0f);
   far->setShaderUniformf("uFoamDetail", 0.0f); // the far grid: the mean cover only
   // The plane's pattern at the frame's origin (none on an unanchored water): each cascade's tile
-  // offset and the noise's, wrapped in double so the GPU keeps them precise; and a tangent plane's
-  // bend.
+  // offset and the noise's, wrapped in double so the GPU keeps them precise; and under a tangent
+  // plane the body's surface (NodeFrame::bend).
   float tileOff[3][2] = {};
   for (std::size_t c = 0; c < rt.cascades.size() && c < 3; ++c)
     for (int k = 0; k < 2; ++k)
       tileOff[c][k] = static_cast<float>(frame_wrap(P[k], rt.cascades[c].band.tile_m));
   const float patOff[2] = {static_cast<float>(frame_wrap_centred(P[0], kNoisePeriod)),
                            static_cast<float>(frame_wrap_centred(P[1], kNoisePeriod))};
-  const float bend = rt.frame.anchor == NodeFrame::Anchor::tangent && rt.frame.curvature_m > 0.0
-                         ? static_cast<float>(0.5 / rt.frame.curvature_m)
-                         : 0.0f;
+  const bool tangent = rt.frame.anchor == NodeFrame::Anchor::tangent;
+  const float bend[3] = {tangent ? static_cast<float>(rt.frame.bend[0]) : 0.0f,
+                         tangent ? static_cast<float>(rt.frame.bend[1]) : 0.0f,
+                         tangent ? static_cast<float>(rt.frame.bend[2]) : 0.0f};
   for (GeometryNode *g : {near.get(), far.get()}) {
     OceanWind::apply(*g, wind);
     if (rt.foam)
@@ -2359,7 +2372,7 @@ void tick_water(cvc::app &app, WaterRT &rt, vtkRenderer *ren) {
     g->setShaderUniform3f("uTileOff1", tileOff[1][0], tileOff[1][1], 0.0f);
     g->setShaderUniform3f("uTileOff2", tileOff[2][0], tileOff[2][1], 0.0f);
     g->setShaderUniform3f("uPatOff", patOff[0], patOff[1], 0.0f);
-    g->setShaderUniformf("uBend", bend);
+    g->setShaderUniform3f("uBend", bend[0], bend[1], bend[2]);
   }
   rt.laps.lap("uniforms");
   tick_spray(app, rt, ren, q, spec, fadeSpec, cd, wind.wind, bias, ramp, cam, sun, t);

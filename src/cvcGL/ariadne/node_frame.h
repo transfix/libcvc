@@ -69,13 +69,19 @@ struct NodeFrame {
   std::weak_ptr<GraphicsNode> node, frame;
   // The anchor: the frame's origin in the node's units and its axes there (the node's own but in
   // tangent mode); the plane's coordinate at it (metres, unwrapped); whether it is placed; how
-  // many times it has moved; in tangent mode the body's radius of curvature there (metres).
+  // many times it has moved.
   double origin[3] = {0.0, 0.0, 0.0};
   double ex[3] = {1.0, 0.0, 0.0}, ey[3] = {0.0, 1.0, 0.0}, ez[3] = {0.0, 0.0, 1.0};
   double pattern[2] = {0.0, 0.0};
   bool placed = false;
   long moves = 0;
-  double curvature_m = 0.0; // 0: flat
+  // In tangent mode the body's surface near the anchor, in the frame's metres: it lies
+  // bend(x, y) = bend[0] x^2 + bend[1] y^2 + bend[2] x y below the plane (its second fundamental
+  // form: bend[0] = k_east / 2, bend[1] = k_north / 2, bend[2] = the east-north twist; a WGS 84
+  // spheroid's 1 / 2N, 1 / 2M and 0), its normal (dbend/dx, dbend/dy, 1). To second order in the
+  // distance from the anchor, which is under a millimetre within 40 km of it on the earth and keeps
+  // float precision where the ellipsoid's own equation, at 6378 km, cannot. 0 elsewhere: flat.
+  double bend[3] = {0.0, 0.0, 0.0};
   // After update(): the frame's metres -> the world, and back.
   vtkNew<vtkMatrix4x4> toWorld, toLocal;
 

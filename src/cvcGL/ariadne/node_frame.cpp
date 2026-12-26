@@ -230,10 +230,21 @@ bool NodeFrame::update(vtkRenderer *ren) {
           ey[i] = north[i];
           ez[i] = up[i];
         }
-        // The body's radius of curvature there, from its Gaussian curvature (metres).
-        const double q = s[0] * s[0] / std::pow(radii[0], 4) + s[1] * s[1] / std::pow(radii[1], 4) +
-                         s[2] * s[2] / std::pow(radii[2], 4);
-        curvature_m = radii[0] * radii[1] * radii[2] * q * mpu;
+        // The surface's second fundamental form there along east and north: for the implicit
+        // sum (x_i / r_i)^2 = 1, II(t, u) = sum t_i u_i / r_i^2 over |x / r^2| (node units), per
+        // metre over metres_per_unit.
+        double g[3] = {s[0] / (radii[0] * radii[0]), s[1] / (radii[1] * radii[1]),
+                       s[2] / (radii[2] * radii[2])};
+        const double gl = std::sqrt(dot3(g, g));
+        auto ii = [&](const double t[3], const double u[3]) {
+          double v = 0.0;
+          for (int i = 0; i < 3; ++i)
+            v += t[i] * u[i] / (radii[i] * radii[i]);
+          return v / (gl * mpu);
+        };
+        bend[0] = 0.5 * ii(ex, ex);
+        bend[1] = 0.5 * ii(ey, ey);
+        bend[2] = ii(ex, ey);
         placed = moved = true;
         ++moves;
       }

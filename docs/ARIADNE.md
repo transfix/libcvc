@@ -2550,11 +2550,27 @@ radius, a map in kilometres, a deck of a ship that rolls.
     stay small enough for the GPU's float precision anywhere on a large plane.
   - `tangent`: the node's origin is a body's centre and `radii` its ellipsoid, in the node's units
     (one number is a sphere; a WGS 84 globe in units of its equatorial radius is
-    `[1, 1, 0.99664718933525]`). The plane is the one tangent to it at the camera's sub-point (the
-    nearest point of the ellipsoid, so its normal points at the camera), x east and y north of the
-    node's +z pole, and moves as `camera` does. The sea bends down away from that point as the body
-    does (by the square of the distance over twice its radius of curvature there), so the patch's
-    edge meets the globe's own sea rather than standing over it.
+    `[1, 1, 0.99664718933525]`). The sea and the deck are laid on that ellipsoid round the camera's
+    sub-point (its nearest point, so the normal there points at the camera). Their coordinates are
+    metres east (x) and north (y) of that point on the plane tangent there, which moves as
+    `camera` does. The surface lies `bend(x, y)` below the plane: the ellipsoid's second fundamental
+    form there (half its curvature east, 1 / 2N on a spheroid, half its curvature north, 1 / 2M, and
+    its twist), so the surface and its normal are the ellipsoid's to second order in the distance.
+    On the earth that is within a millimetre out to 40 km and a few centimetres at 100 km. It keeps
+    float precision where the ellipsoid's own equation, 6378 km out, cannot.
+    - The sea: the still level is `level` metres over the ellipsoid. Each wave's height is along
+      the ellipsoid's normal there and its sideways move along the surface, so the waves wrap the
+      globe and its horizon is the globe's. The shading's normal is the ellipsoid's, tilted by the
+      waves.
+    - The deck: `base` and `top` are heights over the ellipsoid, so the deck is two curved shells.
+      Each near volume sits on them where its cloud is, turned to the normal there; a cloud's few
+      hundred metres are flat to a millimetre. The far slices and the receivers' shade measure
+      every height over the ellipsoid, and a ray's run through the shells is a parabola's. Far
+      clouds sink toward the horizon as on a globe.
+    - The FFT tiles a plane, and no tiling of a plane wraps an ellipsoid without seams, so the
+      waves are only ever drawn round the camera, in that chart. Its east and north turn by under
+      a hundredth of a degree from one anchor to the next, and the anchor moves every
+      `anchor_step` metres.
 - **The pattern stays on the plane.** The waves' tiles, their noise, the foam and the clouds' cells
   are drawn at the plane's own coordinate, which the anchor carries: on `camera` it is the node's
   plane itself; on `tangent` the camera's ground track, east and north carried from each anchor to

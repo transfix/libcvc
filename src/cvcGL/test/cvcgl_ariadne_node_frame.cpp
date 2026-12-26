@@ -473,12 +473,21 @@ void anchors(cvc::app &app) {
       chk(false, "the tangent sea has its near grid");
       return;
     }
-    float bend = 0.0f;
-    if (near && near->shaderUniformf("uBend", bend))
-      chk(bend > 0.5 / 6.40e6 && bend < 0.5 / 6.33e6,
-          "the sea bends away under it as the earth does (1 / 2R, R about 6370 km)");
-    else
+    // The surface under the plane: WGS 84's curvatures there, the prime vertical's east (1 / N)
+    // and the meridian's north (1 / M), and no twist.
+    std::array<float, 3> bend{};
+    if (near->shaderUniform3f("uBend", bend)) {
+      const double s2 = std::pow(std::sin(25.0 * kPi / 180.0), 2);
+      const double Nr = kA / std::sqrt(1.0 - e2 * s2),
+                   Mr = kA * (1.0 - e2) / std::pow(1.0 - e2 * s2, 1.5);
+      std::printf("     bend %.9g %.9g %.3g; 1/2N %.9g, 1/2M %.9g\n", bend[0], bend[1], bend[2],
+                  0.5 / Nr, 0.5 / Mr);
+      chk(std::fabs(bend[0] * 2.0 * Nr - 1.0) < 1e-5 &&
+              std::fabs(bend[1] * 2.0 * Mr - 1.0) < 1e-5 && std::fabs(bend[2]) < 1e-12,
+          "the sea lies on the ellipsoid: its curvature east is 1 / N, north 1 / M, as WGS 84's");
+    } else {
       chk(false, "the near grid carries uBend");
+    }
     std::array<float, 3> t0{};
     near->shaderUniform3f("uTileOff0", t0);
     // 2 km east along the parallel: one move of the anchor, the plane's x carried 2 km.
@@ -499,6 +508,92 @@ void anchors(cvc::app &app) {
     chk(std::fabs(moved - std::fmod(2000.0, 251.0)) < 0.05,
         "the waves' pattern is carried along the ground track as the anchor moves");
   }
+}
+
+// A small planet (a sphere of 20 km: anchor: tangent, radii 1, metres_per_unit 20000), where the
+// curvature shows: from 300 m over its sea, the sea's horizon is acos(R / (R + h)) = 9.87 degrees
+// below eye level, as a sphere's; and the deck's far clouds, on shells over the sphere, sink below
+// eye level past sqrt(2 R (base - h)), 6 km out, which a flat deck 900 m over the camera never
+// does.
+void planet(cvc::app &app, const char *mapper) {
+  std::printf("== a small planet (%s mapper) ==\n", mapper);
+  constexpr double R = 20000.0, h = 300.0;
+  const V3 up{1.0, 0.0, 0.0}, north{0.0, 0.0, 1.0};
+  const V3 eye = mul(up, 1.0 + h / R);
+  const Camera globe{eye, add(eye, mul(north, 1000.0 / R)), up, 1.0 / R, 40000.0 / R};
+  const Camera flat{{0, 0, h}, {0, 1000, h}, {0, 0, 1}, 1.0, 40000.0};
+  Frame fg, ff;
+  fg.extra = {{"anchor", "tangent"}, {"metres_per_unit", num(R)}};
+  fg.radii = {"1"};
+  // The sun high behind the camera, the same in both (on the planet: the light toward -north and
+  // up, turned into the plane it is the props' azimuth 0, elevation 50).
+  ff.sunAz = 0.0;
+  ff.sunEl = 50.0;
+  ff.deckSunAz = fg.deckSunAz = 0.0;
+  ff.deckSunEl = fg.deckSunEl = 50.0;
+  const V3 dW =
+      add(mul(north, -std::cos(50.0 * kPi / 180.0)), mul(up, std::sin(50.0 * kPi / 180.0)));
+  az_el(dW, fg.sunAz, fg.sunEl);
+  // The sea alone: its horizon.
+  const Shot sea = shoot(app, std::string("nfq_s_") + mapper, sea_and_sky(fg, false), {{globe, 4}},
+                         [](SceneGraph &, SceneRenderer &) {});
+  if (!sea.drawn) {
+    std::printf("     (skipped: this build did not rasterise)\n");
+    return;
+  }
+  auto isSea = [&](const Shot &s, int x, int yTop) {
+    const std::size_t p = 3 * (std::size_t(kH - 1 - yTop) * kW + std::size_t(x));
+    const int r = s.rgb[p], g = s.rgb[p + 1], b = s.rgb[p + 2];
+    (void)g;
+    return b > r + 20 && r < 110;
+  };
+  int row = -1;
+  for (int y = 0; y < kH && row < 0; ++y)
+    if (isSea(sea, kW / 2, y))
+      row = y;
+  const double f = (kH / 2) / std::tan(25.0 * kPi / 180.0); // 50 degrees of view, top to bottom
+  const double want = kH / 2 + f * std::tan(std::acos(R / (R + h)));
+  std::printf(
+      "     the sea's horizon at row %d (a sphere's: %.1f; a flat sea's edge 6 km out: %.1f)\n",
+      row, want, kH / 2 + f * (h / 6000.0));
+  chk(row >= 0 && std::fabs(row - want) < 3.0,
+      "the sea's horizon is the sphere's, 9.9 degrees below eye level");
+  // The deck: its far clouds below eye level, over the sea's horizon: the sky's pixels the deck
+  // changes there (against the same scene without it, so its shade on the sea does not count;
+  // faint, as the far clouds fade out with distance).
+  auto low = [&](const Shot &s, const Shot &bare) {
+    int n = 0;
+    if (s.rgb.size() != bare.rgb.size())
+      return -1;
+    for (int y = kH / 2 + 2; y < int(want) - 2; ++y)
+      for (int x = 0; x < kW; ++x) {
+        if (isSea(bare, x, y))
+          continue;
+        const std::size_t p = 3 * (std::size_t(kH - 1 - y) * kW + std::size_t(x));
+        int d = 0;
+        for (int k = 0; k < 3; ++k)
+          d = std::max(d, std::abs(int(s.rgb[p + k]) - int(bare.rgb[p + k])));
+        n += d > 12 ? 1 : 0;
+      }
+    return n;
+  };
+  Scene curved = sea_and_sky(fg, true, 1200, 1500), level = sea_and_sky(ff, true, 1200, 1500);
+  for (Scene *sc : {&curved, &level})
+    for (SceneNode &n : sc->nodes)
+      if (n.type == "cloud_sky")
+        n.props.entries.emplace_back("far_reach", scalar("8000"));
+  const Shot onPlanet = shoot(app, std::string("nfq_c_") + mapper, curved, {{globe, 6}},
+                              [](SceneGraph &, SceneRenderer &) {});
+  const Shot onPlane = shoot(app, std::string("nfq_f_") + mapper, level, {{flat, 6}},
+                             [](SceneGraph &, SceneRenderer &) {});
+  const Shot planeSea = shoot(app, std::string("nfq_p_") + mapper, sea_and_sky(ff, false),
+                              {{flat, 4}}, [](SceneGraph &, SceneRenderer &) {});
+  dump(onPlanet, std::string("planet_") + mapper);
+  const int a = low(onPlanet, sea), b = low(onPlane, planeSea);
+  std::printf(
+      "     cloud pixels between eye level and the horizon: %d on the planet, %d on a plane\n", a,
+      b);
+  chk(a > 100 && b < 10, "on the planet the far clouds sink below eye level, as on shells over it");
 }
 
 void pictures(cvc::app &app, const char *mapper) {
@@ -627,8 +722,10 @@ int main() {
   anchors(app);
   cvc::gl::setLowMemoryMapperPolicy(app, cvc::gl::LowMemoryMapperPolicy::Off);
   pictures(app, "VTK's");
+  planet(app, "VTK's");
   cvc::gl::setLowMemoryMapperPolicy(app, cvc::gl::LowMemoryMapperPolicy::Force);
   pictures(app, "the low-memory");
+  planet(app, "the low-memory");
   std::printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
   return fails ? 1 : 0;
 }
