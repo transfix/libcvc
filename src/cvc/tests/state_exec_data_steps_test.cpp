@@ -1444,6 +1444,153 @@ TEST_F(DataStepsScheduler, NoForkWhileAJobsFunctionRuns) {
   EXPECT_EQ(sched.list_processes().size(), 1u);
 }
 
+namespace {
+
+// A native's data job that makes one call: in its first step, inside the native call that made
+// it, or after `wait` steps that do nothing, in a later step, the evaluator's. Its result is the
+// call's value.
+class calling_job final : public data_job {
+public:
+  // The job's step makes the call itself, on the native stack, as a host's script slice calls a
+  // function it was asked for (Ariadne's ScriptSlice::call_now).
+  calling_job(std::function<value_t(exec_context &)> call, int wait)
+      : make_(std::move(call)), wait_(wait) {}
+  // The job asks for `fn` to be called (take_call), as collections.map asks for its function.
+  calling_job(int wait, value_t fn) : fn_(std::move(fn)), wait_(wait) {}
+
+  bool step(std::size_t) override {
+    if (wait_ > 0) {
+      --wait_;
+      ++nodes_;
+      return false; // as a slice that ran out
+    }
+    if (make_) {
+      result_ = make_(*ctx_);
+      return true;
+    }
+    if (!asked_) {
+      asked_ = true;
+      call_ = call_request{&fn_, {}, "ask-fork-in-job"};
+      return false;
+    }
+    return true;
+  }
+  void call_returned(value_t value) override { result_ = std::move(value); }
+  value_t result() override { return std::move(result_); }
+
+private:
+  std::function<value_t(exec_context &)> make_;
+  value_t fn_;
+  int wait_;
+  bool asked_ = false;
+  value_t result_;
+};
+
+// The processes `sched` lists whose parent is `pid`.
+std::size_t children_of(const scheduler_base &sched, int pid) {
+  std::size_t n = 0;
+  for (const process_info &p : sched.list_processes())
+    if (p.parent_pid == pid)
+      ++n;
+  return n;
+}
+
+// A job's step that forks the process stepping, through the fork native or the scheduler's own
+// fork (a host's code calling it), finds that process's top frame waiting on the job, which the
+// copy could not finish: the child would finish the call with 0 and run the rest of the program
+// a second time. fork refuses there, in the job's first step and in a later one, and in a
+// generator's body (a job's step too), and makes no child.
+template <class Sched>
+void expect_no_fork_inside_a_data_job(Sched &sched, cvc::state &root,
+                                      const std::function<void()> &run) {
+  memory_tracker tracker;
+  intrinsics_context ictx;
+  ictx.sched = &sched;
+  ictx.root = &root;
+  ictx.tracker = &tracker;
+  environment_ptr env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  const value_t fork = *env->lookup("fork");
+  // (fork-in-job wait): the job calls the fork native, a level down, as call_now does.
+  builtins::register_fn(env, "fork-in-job", [fork](call_args a) {
+    auto call = [fork](exec_context &cx) {
+      detail::native_nesting level(cx, "fork-in-job");
+      return std::get<native_fn>(fork.v)(call_args(std::span<const value_t>(), &cx));
+    };
+    return run_data_job(a.context(), std::make_unique<calling_job>(
+                                         call, static_cast<int>(std::get<int64_t>(a[0].v))));
+  });
+  // (ask-fork-in-job wait): the job asks for fork to be called, by run_data_job or the evaluator.
+  builtins::register_fn(env, "ask-fork-in-job", [fork](call_args a) {
+    return run_data_job(a.context(), std::make_unique<calling_job>(
+                                         static_cast<int>(std::get<int64_t>(a[0].v)), fork));
+  });
+  // (sched-fork-in-job wait): the job forks the stepping process through the scheduler.
+  builtins::register_fn(env, "sched-fork-in-job", [&sched](call_args a) {
+    auto call = [&sched](exec_context &) {
+      return value_t(static_cast<int64_t>(sched.fork(sched.current_pid())));
+    };
+    return run_data_job(a.context(), std::make_unique<calling_job>(
+                                         call, static_cast<int>(std::get<int64_t>(a[0].v))));
+  });
+
+  struct probe {
+    std::string key;
+    std::string call;
+    value_t expected;
+  };
+  const value_t refused(std::string("data-job"));
+  const std::vector<probe> probes = {
+      {"native0", "(fork-in-job 0)", refused},
+      {"native2", "(fork-in-job 2)", refused},
+      {"ask0", "(ask-fork-in-job 0)", refused},
+      {"ask2", "(ask-fork-in-job 2)", refused},
+      {"sched0", "(sched-fork-in-job 0)", value_t(int64_t{-1})},
+      {"sched2", "(sched-fork-in-job 2)", value_t(int64_t{-1})},
+      {"generator", "(next (generator (lambda () (yield (fork)))))", refused},
+  };
+  for (const probe &p : probes) {
+    SCOPED_TRACE(p.call);
+    execute_options opts;
+    opts.env = environment::extend(env);
+    const int pid = sched.execute(
+        "(begin (set r (try " + p.call +
+            " (catch (RuntimeError e) (get-attr e \"reason\")))) (state-incr \"fork_in_job." +
+            p.key + "\") r)",
+        opts);
+    run();
+    auto info = sched.get_process_info(pid);
+    ASSERT_TRUE(info);
+    ASSERT_EQ(info->status, process_status::terminated) << info->exit_error.value_or("");
+    EXPECT_EQ(children_of(sched, pid), 0u);
+    EXPECT_EQ(root("fork_in_job." + p.key).value(), "1"); // the rest ran once
+    EXPECT_TRUE(values_equal(*sched.get_result(pid), p.expected))
+        << to_string(*sched.get_result(pid));
+  }
+  // Outside a job the same program forks as before: the child goes on after the call.
+  execute_options opts;
+  opts.env = environment::extend(env);
+  const int pid = sched.execute(
+      std::string("(begin (set c (fork)) (state-incr \"fork_in_job.plain\") c)"), opts);
+  run();
+  EXPECT_EQ(children_of(sched, pid), 1u);
+  EXPECT_EQ(root("fork_in_job.plain").value(), "2");
+}
+
+} // namespace
+
+TEST_F(DataStepsScheduler, NoForkInsideADataJob) {
+  scheduler sched;
+  sched.set_watch_root(&root);
+  expect_no_fork_inside_a_data_job(sched, root, [&sched] { sched.run(); });
+}
+
+TEST_F(DataStepsScheduler, NoForkInsideADataJobAsync) {
+  async_scheduler sched;
+  sched.set_watch_root(&root);
+  expect_no_fork_inside_a_data_job(sched, root, [&sched] { sched.sync_run(); });
+}
+
 TEST_F(DataStepsScheduler, SignalsWaitForDeepWork) {
   root("state_exec.defaults.data.step_nodes").value("4");
   scheduler sched;
