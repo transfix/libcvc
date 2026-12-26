@@ -71,6 +71,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/relay_streams.h
   ../../inc/cvc/state/state_identity.h
   ../../inc/cvc/state/state_device_key.h
+  ../../inc/cvc/state/state_tls_identity.h
   ../../inc/cvc/state/state_distributed_metrics.h
   ../../inc/cvc/state/state_delegation_manager.h
   ../../inc/cvc/state/state_distributed_admin.h
@@ -589,6 +590,7 @@ set(SOURCE_FILES
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
+  state/state_tls_identity.cpp
   state/state_distributed_metrics.cpp
   state/state_delegation_manager.cpp
   state/state_distributed_admin.cpp
@@ -1894,6 +1896,7 @@ if(_cvc_frame_messages)
     list(APPEND SOURCE_FILES
       state/state_transport_grpc.cpp
       state/state_stream_transport_grpc.cpp
+      state/grpc_server_tls.cpp
       ariadne/stream/stream_bridge.cpp
       ariadne/stream/stream_relay.cpp
       ariadne/conference/room_media_intrinsics.cpp
@@ -2490,6 +2493,10 @@ endif()
 if(NOT EMSCRIPTEN AND TARGET OpenSSL::SSL)
   set_property(SOURCE net/net_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS CVC_NET_HAVE_TLS=1)
   set_property(GLOBAL PROPERTY CVC_NET_HAVE_TLS ON) # net_engine_test's TLS cases
+  # state_tls_identity (arisrv's --tls-cert reload) loads a new pair into an SSL_CTX, as gRPC
+  # will, before it is taken.
+  set_property(SOURCE state/state_tls_identity.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                                                                   CVC_TLS_IDENTITY_SSL=1)
   target_link_libraries(cvc PRIVATE OpenSSL::SSL)
   list(APPEND CVC_PRIVATE_LINK_PACKAGES OpenSSL)
   message(STATUS "cvc::net: connection engine TLS ENABLED (OpenSSL ${OPENSSL_VERSION})")

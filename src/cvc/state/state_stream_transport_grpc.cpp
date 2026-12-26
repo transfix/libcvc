@@ -14,6 +14,7 @@
 */
 
 #include "grpc_dns_resolver.h"
+#include "grpc_server_tls.h"
 #include "proto/state_transport.grpc.pb.h"
 #include "proto/state_transport.pb.h"
 
@@ -247,6 +248,7 @@ struct stream_transport_grpc::impl {
   open_handler_func open_handler;
   std::unique_ptr<StreamTransportServiceImpl> service;
   std::unique_ptr<grpc::Server> server;
+  std::shared_ptr<void> tls_keep; // the server's certificate callback reads it (grpc_server_tls.h)
 };
 
 stream_transport_grpc::stream_transport_grpc() : _impl(new impl()) {
@@ -303,21 +305,14 @@ void stream_transport_grpc::start(const std::string &listen_addr) {
   builder.AddChannelArgument("grpc.http2.max_frame_size", 1 * 1024 * 1024);
   builder.AddChannelArgument("grpc.keepalive_permit_without_calls", 1);
   builder.AddChannelArgument("grpc.http2.min_recv_ping_interval_without_data_ms", 5000);
-  std::shared_ptr<grpc::ServerCredentials> server_creds;
-  if (_tls_set && !_tls.server_cert_pem.empty() && !_tls.server_key_pem.empty()) {
-    grpc::SslServerCredentialsOptions opts(
-        _tls.require_client_auth ? GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY
-                                 : GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE);
-    grpc::SslServerCredentialsOptions::PemKeyCertPair pkcp{_tls.server_key_pem,
-                                                           _tls.server_cert_pem};
-    opts.pem_key_cert_pairs.push_back(pkcp);
-    if (!_tls.root_ca_pem.empty())
-      opts.pem_root_certs = _tls.root_ca_pem;
-    server_creds = grpc::SslServerCredentials(opts);
-  } else {
-    server_creds = grpc::InsecureServerCredentials();
-  }
-  builder.AddListeningPort(listen_addr, server_creds, &bound_port);
+  grpc_tls::server_credentials creds =
+      _tls_set ? grpc_tls::make_server_credentials(_tls.identity, _tls.server_cert_pem,
+                                                   _tls.server_key_pem, _tls.root_ca_pem,
+                                                   _tls.require_client_auth)
+               : grpc_tls::server_credentials{grpc::InsecureServerCredentials(), nullptr};
+  _impl->tls_keep = creds.keep;
+  _serves_tls.store(creds.tls);
+  builder.AddListeningPort(listen_addr, creds.credentials, &bound_port);
   builder.RegisterService(_impl->service.get());
   _impl->server = builder.BuildAndStart();
   if (!_impl->server)
@@ -339,6 +334,7 @@ void stream_transport_grpc::stop() {
     _impl->server->Wait();
     _impl->server.reset();
   }
+  _impl->tls_keep.reset(); // after the server: nothing calls its certificate callback now
   _impl->service.reset();
 }
 

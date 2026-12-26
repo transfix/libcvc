@@ -904,4 +904,34 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      -DSTATUS=2 "-DEXPECT1=call-[*] names the call rooms"
                      -P "${_srv_tests}/run_arisrv.cmake")
   endif()
+
+  # --tls-cert and --tls-key replaced while the relay serves (transfix/libcvc#1656):
+  # tests/tls_reload.py starts arisrv with tests/tls' first pair and --call-keys, and
+  # tests/tls_reload_client.cpp's two clients join over grpcs:// and stay. SIGHUP after the files
+  # are replaced, and a change to them with no signal, each give new handshakes on both planes the
+  # new certificate (the relay naming its expiry) and keep the clients' links; the same SIGHUP
+  # reloads --call-keys. A key that is not the certificate's, and a certificate cut short, keep the
+  # pair in use, with a line saying why. arisrvx_tls_reload: the same through arisrvx.
+  if(Python3_EXECUTABLE)
+    add_executable(arisrv_tls_reload_client tests/tls_reload_client.cpp)
+    target_link_libraries(arisrv_tls_reload_client PRIVATE cvc)
+    set(_tls_reload_ws)
+    if(CVC_ENABLE_WS)
+      set(_tls_reload_ws --ws)
+    endif()
+    add_test(NAME arisrv_tls_reload
+             COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/tls_reload.py"
+                     --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_tls_reload_client>
+                     --tls "${_srv_tests}/tls" --call-keys "${_srv_tests}/call_keys.json"
+                     ${_tls_reload_ws})
+    set_tests_properties(arisrv_tls_reload PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    if(TARGET arisrvx)
+      add_test(NAME arisrvx_tls_reload
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/tls_reload.py"
+                       --relay $<TARGET_FILE:arisrvx>
+                       --client $<TARGET_FILE:arisrv_tls_reload_client> --tls "${_srv_tests}/tls"
+                       --call-keys "${_srv_tests}/call_keys.json" ${_tls_reload_ws})
+      set_tests_properties(arisrvx_tls_reload PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    endif()
+  endif()
 endif()
