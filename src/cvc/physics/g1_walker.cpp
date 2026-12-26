@@ -57,6 +57,8 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
   r.rest_on_terrain = true;   // feet on the ground, not dropped onto it
   r.mode = actuator_mode::position;
   r.clamp_targets = s.clamp_targets;
+  if (o.battery.mass != 0.0) // a negative one is refused with the robot's options
+    r.payloads.push_back(o.battery);
   for (int i = 0; i < g1_joint_count; ++i) {
     mujoco_joint_setting j;
     j.joint = g1_joint_name(i);
@@ -79,11 +81,23 @@ constexpr double kElbowB = 0.3942, kWristPitchB = 0.3768;
 // the waist scaled to the same loss at their peak torque.
 constexpr double kArm25B = (kShoulderPitchB + kShoulderRollB + kShoulderYawB + kElbowB) / 4.0;
 constexpr double copper_at(double tau_max) { return kArm25B * (25.0 / tau_max) * (25.0 / tau_max); }
-// The idle draw: 135 W (a G1 standing, Deniz et al.) less the 28.3 W the motors draw here standing
-// in the stand mode (all of it copper: G1Walker.DrawsWhatAG1Draws).
-constexpr double kIdle = 106.7;
+// The idle draw: 135 W (a G1 standing, Deniz et al.) less the 27.8 W the motors draw here standing
+// in the stand mode with its battery (all of it copper: G1Walker.DrawsWhatAG1Draws).
+constexpr double kIdle = 107.2;
 
 } // namespace
+
+mujoco_payload g1_battery() {
+  mujoco_payload b;
+  b.body = "torso_link";
+  b.name = "battery";
+  b.mass = 35.0 - 33.341142; // the G1 with its battery, less the Menagerie's bodies
+  // The torso's shell spans x -0.067 .. 0.084, y -0.108 .. 0.108 and z 0 .. 0.31 m in its frame,
+  // its centre of mass at z 0.185.
+  b.pos = {-0.03, 0.0, 0.15};
+  b.half = {0.03, 0.08, 0.06};
+  return b;
+}
 
 g1_power_model g1_power_unitree() {
   g1_power_model m;

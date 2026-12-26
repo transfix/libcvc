@@ -64,6 +64,12 @@ struct g1_power_model {
 //   at the battery of a G1 standing under Unitree's locomotion controller.
 g1_power_model g1_power_unitree();
 
+// The G1's battery, which the Menagerie's model leaves out: its bodies weigh 33.341142 kg, and
+// Unitree gives the G1 as 35 kg with its battery. So the 1.658858 kg between them rides in the torso
+// (torso_link), where the battery slots in at the back: a 6 x 16 x 12 cm pack in the back half of
+// the torso's shell, at about its centre of mass's height.
+mujoco_payload g1_battery();
+
 // A walker's energy books since it was built (or last reset): J drawn, by line, and the seconds of
 // MuJoCo steps they cover.
 struct g1_energy {
@@ -97,6 +103,9 @@ struct g1_walker_options {
   walk_stand stand;
   // What its motors draw (g1_energy, energy()): the G1's by default.
   g1_power_model power = g1_power_unitree();
+  // Its battery (g1_battery() by default, so it weighs what a G1 weighs): a mass the model leaves
+  // out (mujoco_payload). A mass of 0 leaves the model as the Menagerie has it.
+  mujoco_payload battery = g1_battery();
 };
 
 class g1_walker {

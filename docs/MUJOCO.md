@@ -64,10 +64,10 @@ cvc::physics::mujoco_books b = go2.books(); // the work each force did, and MuJo
 **Compiling.** A robot's model is its MJCF parsed (the meshes it names loaded, collision hulls
 built), its floor given the ground, and compiled: most of what building one costs (about 300 ms
 for the G1). The last four compiled models are kept, by what they were built from (the MJCF's
-path and its own text, the terrain or the floor's height, `timestep` and `energy`), and a robot
-built again from the same copies one with `mj_copyModel` (the same numbers: it steps to the bit
-as a fresh compile). The files the MJCF includes and the meshes it names are taken to stay as
-they were while the process runs; an MJCF rewritten under its name is compiled again.
+path and its own text, the terrain or the floor's height, the payloads, `timestep` and `energy`),
+and a robot built again from the same copies one with `mj_copyModel` (the same numbers: it steps
+to the bit as a fresh compile). The files the MJCF includes and the meshes it names are taken
+to stay as they were while the process runs; an MJCF rewritten under its name is compiled again.
 `mujoco_robot::models_compiled()` counts the models the process has compiled.
 
 **Terrain.** `terrain` replaces the model's `floor` geom with a MuJoCo hfield. The floor's
@@ -229,6 +229,14 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
   per leg, the waist held at kp 200 and the arms at kp 40, armature 0.01, no joint friction,
   targets not clamped to the joints' ranges, a 2 ms step. It starts standing at rest in the stand
   pose, its feet on the ground (`rest_on_terrain`), upright on any slope.
+- **Its battery** (`g1_battery()`, in `g1_walker_options::battery`, on by default). The
+  Menagerie's G1 has no battery: its bodies weigh 33.341142 kg, and Unitree gives the G1 as 35 kg
+  with its battery. So the 1.658858 kg between them is added before the model compiles, as a body
+  of its own welded in the torso (`torso_link`) where the battery slots in at the back: a solid
+  6 x 16 x 12 cm pack centred 3 cm behind and 15 cm over the torso's origin, with no geoms, so it
+  touches nothing (`mujoco_payload`, `mujoco_robot_options::payloads`). The robot then weighs
+  35 kg, and so do its Jolt proxy, the energy's cost of transport and `robot_mass`. A battery of
+  0 kg leaves the model as the Menagerie has it.
 - **The stand mode** (`walk_stand`, in `g1_walker_options::stand`, on by default). The policy was
   trained to step all the time: its 0.8 s gait clock never stops, so at a zero command it marches
   in place (and creeps: 0.14 m in 3 s). With the stand mode the controller stops the policy when
@@ -359,20 +367,20 @@ Unitree publishes no winding resistance or torque constant for the G1's motors. 
 | Shoulder pitch, roll, yaw; elbow; wrist pitch | 0.4184, 0.3563, 0.2799, 0.3942, 0.3768 | Deniz, Vega, Parsons, Auat Cheein, *Identification of a Physics-Based Electrical Power Consumption Model for the Unitree G1 Humanoid Arm*, arXiv 2606.15915 (2026). They fitted P = a τq̇ + b τ² + c\|q̇\| + d q̇² per arm joint, with a = 1 |
 | Wrist roll, wrist yaw | 0.362, 0.3768 | They found no b for these. Wrist roll takes the mean of the 25 N m arm motors; wrist yaw takes wrist pitch's |
 | Legs and waist | 0.362 (25 / τ_max)²: hip pitch and yaw, waist yaw 0.0292; hip roll and knee 0.0117; ankles, waist roll and pitch 0.0905 | A fit, not a measurement: the same copper loss at each motor's peak torque (the Menagerie's force range) as the 25 N m arm motors have at theirs |
-| Idle | 106.7 W | Fitted so that the robot standing in the stand mode draws 135 W, the battery reading the same paper reports for a G1 standing under Unitree's locomotion controller. Of that, 28.3 W is copper (`G1Walker.DrawsWhatAG1Draws`) |
+| Idle | 107.2 W | Fitted so that the robot standing in the stand mode draws 135 W, the battery reading the same paper reports for a G1 standing under Unitree's locomotion controller. Of that, 27.8 W is copper (`G1Walker.DrawsWhatAG1Draws`, at 35 kg with its battery) |
 
-What it draws (`DrawsWhatAG1Draws`, the Menagerie's floor, 5 s after 2 s of settling). The model's
-mass is 33.3 kg. Unitree gives "up to about 2 h" on the G1's 9000 mAh, 46.8 V battery (421 Wh), or
-some 210 W on average:
+What it draws (`DrawsWhatAG1Draws`, the Menagerie's floor, 5 s after 2 s of settling). The robot
+weighs 35 kg with its battery (`g1_battery()`). Unitree gives "up to about 2 h" on the G1's
+9000 mAh, 46.8 V battery (421 Wh), or some 210 W on average:
 
 | | Draw | Motors | Copper | Idle | Peak | On 421 Wh |
 |---|---|---|---|---|---|---|
-| Standing (stand mode) | 135.0 W | 0.0 | 28.3 | 106.7 | 135 W | 3.1 h |
-| Marching in place at a zero command (no stand mode, as before it) | 263.0 W | 66.2 | 90.1 | 106.7 | 424 W | 1.6 h |
-| Walking at 0.8 m/s (4.48 m in 5 s; cost of transport 1.14) | 336.7 W | 108.5 | 121.5 | 106.7 | 582 W | 1.25 h |
+| Standing (stand mode) | 135.0 W | 0.0 | 27.8 | 107.2 | 135 W | 3.1 h |
+| Marching in place at a zero command (no stand mode, as before it) | 268.5 W | 69.1 | 92.2 | 107.2 | 439 W | 1.6 h |
+| Walking at 0.8 m/s (4.52 m in 5 s; cost of transport 1.11) | 345.3 W | 112.7 | 125.4 | 107.2 | 593 W | 1.2 h |
 
-So the stand mode halves what a G1 draws at rest. An hour split between walking at 0.8 m/s and
-standing comes to Unitree's 2 h.
+So the stand mode halves what a G1 draws at rest. Split evenly between walking at 0.8 m/s and
+standing, the battery lasts 1.75 h, near Unitree's 2 h.
 
 **As an avatar** (humanoid@1, `avatar_physics.h`). Each drive books its robot's steps into the
 avatar's ledger as lines of their own: `robot_motors`, `robot_copper` and `robot_idle`. The
@@ -393,11 +401,11 @@ and `robot_mass` is the model's mass, not the rules' body mass.
   line (`ran`, `ran_distance`), which the relay publishes with its other figures.
 - **What that comes to under the room's defaults.** A robot whose controller sets no policy of
   its own has a person's: a 30 kJ battery that refills at 400 W standing still and 300 W walking.
-  Standing (135 W), a G1 refills. Walking at 0.8 m/s (337 W), it runs its battery down by 37 W:
-  13.5 minutes of walking, then it stands for 45 s (refilled at the exhausted 300 W, less its
+  Standing (135 W), a G1 refills. Walking at 0.8 m/s (345 W), it runs its battery down by 45 W:
+  11 minutes of walking, then it stands for 45 s (refilled at the exhausted 300 W, less its
   135 W standing) until a quarter is back. A room sets the robot's own battery and refills
   (`controllers: humanoid@1: policy: energy:`). For example, `{ reserve_max: 120000,
-  refill_run: 300 }` gives a G1 54 minutes of walking, and the walking refill for its run, which
+  refill_run: 300 }` gives a G1 44 minutes of walking, and the walking refill for its run, which
   is only a fast walk (told past 1.05 times its walk_speed, it counts as running). Its state
   follows its command, not its pelvis, which surges past its walk speed within each stride.
 - **A client that doesn't run the robot.** Such a client (no `humanoid_prediction`) has a box

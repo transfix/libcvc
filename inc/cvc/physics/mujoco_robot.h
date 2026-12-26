@@ -84,6 +84,17 @@ struct mujoco_joint_setting {
   double kd = std::numeric_limits<double>::quiet_NaN();
 };
 
+// A mass the MJCF leaves out, riding on one of its bodies: a body of its own welded there, a solid
+// box of even density with no geoms (it touches nothing), so only the robot's mass, its centre and
+// its inertia change. A G1's battery is one (g1_walker_options::battery).
+struct mujoco_payload {
+  std::string body; // the body it rides on
+  std::string name; // its own body's name, new to the model
+  double mass = 0.0; // kg
+  vec3 pos;          // its centre, in BODY's frame (m)
+  vec3 half;         // the box's half extents (m), for its inertia
+};
+
 struct mujoco_robot_options {
   // The MJCF file, e.g. <prefix>/share/mujoco-menagerie/unitree_go2/scene.xml.
   std::string model;
@@ -122,6 +133,9 @@ struct mujoco_robot_options {
   // Per-joint settings (start angles, joint parameters, servo gains), by name. An unknown joint, or
   // gains for a joint no actuator drives, is refused.
   std::vector<mujoco_joint_setting> joints;
+  // Masses the MJCF leaves out (mujoco_payload), added before it compiles. One that names no body
+  // of the model or a name the model has, or whose mass is not finite and > 0, is refused.
+  std::vector<mujoco_payload> payloads;
 };
 
 // One contact over the last step.
