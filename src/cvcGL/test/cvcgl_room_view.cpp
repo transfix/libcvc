@@ -8,7 +8,9 @@
 // room's mesh objects are LOD ladders whose rung follows the camera every frame (one build for one
 // asset, kept across a re-realize; the default room has none), the room's entities are drawn
 // from a client's playout of them (built from their identity, posed, rebuilt on a change, gone
-// when dropped), and teardown removes every node room_view made.
+// when dropped) and addressed by name (the entity:<name> alias, following a rename and a rebuild)
+// and by tag (entity_tagged, with set_entity_tags: the tags plus team<N>), and teardown removes
+// every node and alias room_view made.
 #include "../../cvc/tests/temp_path.h"
 
 #include <chrono>
@@ -630,6 +632,27 @@ int main() {
       std::shared_ptr<cvc::gl::GraphicsNode> group = sg.getGraphics(room_view::entity_node_id(4));
       chk(group && group->findChildByName(room_view::entity_node_id(4) + "_wheel0") != nullptr,
           "drawn as a vehicle: its box look with wheels");
+      // Its name addresses it: the alias a camera's track: follows.
+      chk(room_view::entity_alias("lead") == "entity:lead", "the alias is entity:<name>");
+      chk(sg.aliasTarget("entity:lead") == room_view::entity_node_id(4) &&
+              sg.getGraphics("entity:lead") == group,
+          "entity:lead finds the entity's node");
+      chk(rv.entity_tagged() && rv.entity_tagged()->empty(),
+          "no tags asked for: no tagged node (untagged, in every view)");
+      // Tagged: its node with the tags and its team.
+      rv.set_entity_tags({"entities"});
+      frame();
+      const auto tagged_ok = [&](const std::string &team) {
+        const auto t = rv.entity_tagged();
+        return t && t->size() == 1 && (*t)[0].id == room_view::entity_node_id(4) &&
+               (*t)[0].tags == std::vector<std::string>{"entities", team} &&
+               (*t)[0].node.lock() == sg.getGraphics(room_view::entity_node_id(4));
+      };
+      chk(tagged_ok("team0"), "tagged: entities and team0 (no team set)");
+      lead.team = 2;
+      rs::write_room_entities(app, "ents", {lead});
+      frame();
+      chk(tagged_ok("team2"), "its team changes its team tag");
       // Another colour: built again.
       lead.color = {0.1f, 0.9f, 0.1f};
       rs::write_room_entities(app, "ents", {lead});
@@ -637,16 +660,31 @@ int main() {
       chk(sg.getGraphics(room_view::entity_node_id(4)) != nullptr &&
               sg.getGraphics(room_view::entity_node_id(4)) != group,
           "built again when its identity changes");
+      chk(sg.getGraphics("entity:lead") == sg.getGraphics(room_view::entity_node_id(4)),
+          "the alias finds the node built again");
+      chk(tagged_ok("team2"), "the tagged list holds the node built again");
+      // Renamed: the old name goes, the new one finds it.
+      lead.name = "ALPHA 1";
+      rs::write_room_entities(app, "ents", {lead});
+      frame();
+      chk(sg.getGraphics("entity:lead") == nullptr && sg.aliasTarget("entity:lead").empty() &&
+              sg.getGraphics("entity:ALPHA 1") == sg.getGraphics(room_view::entity_node_id(4)),
+          "renamed: entity:ALPHA 1 finds it, entity:lead nothing");
       // Dropped from the section: gone from the playout and the view.
       rs::write_room_entities(app, "ents", {});
       frame();
       chk(rv.entity_ids().empty() && sg.getGraphics(room_view::entity_node_id(4)) == nullptr,
           "removed when the room drops it");
+      chk(sg.aliasTarget("entity:ALPHA 1").empty() && rv.entity_tagged()->empty(),
+          "its alias and its tagged entry go with it");
       // Back, then torn down with the view.
       rs::write_room_entities(app, "ents", {lead});
       sample(6.0, 0.0);
       frame();
       chk(sg.getGraphics(room_view::entity_node_id(4)) != nullptr, "drawn again when it returns");
+      chk(sg.getGraphics("entity:ALPHA 1") == sg.getGraphics(room_view::entity_node_id(4)) &&
+              tagged_ok("team2"),
+          "and addressed again, by name and by tag");
       // A model look this host does not have: its box.
       lead.look.kind = "file";
       lead.look.path = "NoSuchVehicleModel.glb";
@@ -659,6 +697,7 @@ int main() {
           "a model look the host has not installed: drawn as its box");
     }
     chk(sg.getGraphics(room_view::entity_node_id(4)) == nullptr, "teardown removes it");
+    chk(sg.aliasTarget("entity:ALPHA 1").empty(), "teardown clears its alias");
   }
 
   // ── the local avatar appears at its first pose, without a glide ───────────

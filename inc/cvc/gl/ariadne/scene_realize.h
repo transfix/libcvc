@@ -30,6 +30,7 @@
 #include <cvc/core/world_clock.h>         // tick_scene returns the frame's world_clock::step_result
 #include <cvc/core/world_clock_binding.h> // RealizedScene drives the clock through a binding
 #include <cvc/gl/StageLighting.h>         // RealizedScene owns any StageLighting rigs
+#include <cvc/gl/ariadne/scene_tagged.h>  // RealizedScene::TaggedNode
 #include <cvc/gl/physics_scene_binding.h> // RealizedScene draws its bodies through one
 #include <cvc/lod/select.h>               // RealizeOptions::lod_preset
 #include <cvc/physics/world.h>            // RealizedScene::physics, the scene's world
@@ -245,13 +246,9 @@ struct RealizedScene {
   // type may add entries for the parts it makes: a child of its own, or (subtree false) the node's
   // own props alone, so its children can be in a view its own surface is not (mesh_lab's surface
   // is tagged `surface`, its skeleton children `skeleton`).
-  struct TaggedNode {
-    std::string id;
-    std::vector<std::string> tags;
-    std::weak_ptr<GraphicsNode> node;
-    bool subtree = true; // false: the tags are the node's own props', not its children's
-    std::string on_pick; // the node's on_pick: (realize_node's entry; a part's is empty)
-  };
+  // (scene_tagged.h: a host's own nodes outside the scene, AriRuntime::set_scene_extras, are
+  // listed the same way.)
+  using TaggedNode = SceneTaggedNode;
   std::vector<TaggedNode> nodes;
   // The scene's named cameras (`cameras:`), which viewport widgets bind by id.
   std::vector<cvc::ariadne::SceneCamera> cameras;

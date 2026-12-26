@@ -3,10 +3,42 @@
 # `arigl snapshot --relay URL` against arisrv running vehicles_watch_server.ari, and arigl's log
 # says how many of the room's entities it draws ("relay: drawing 4 of the room's entities"). The
 # document waits for the join, lets it run 120 frames (6 s at snapshot's 20 frames a second) for
-# the relay to list this host as a watcher (its ~1 s link pass) and the vehicles to play out, and
-# quits 0. A frame budget it runs out of before the join quits 1.
+# the relay to list this host as a watcher (its ~1 s link pass) and the vehicles to play out.
+#
+# Then it checks that its viewports address the vehicles as the document's own nodes: the follow
+# view tracks "entity:BRAVO 1", the parked vehicle's name, so its camera looks at where the server
+# document parks it (30, 24; within 4 m, the track's look-up height included), and each view's
+# override: reaches the vehicles by their tags, which the view counts in
+# viewers.<view>.override_nodes: `entities` all four in the minimap, `team1` BRAVO 1 alone in the
+# follow view. It quits 0 once all three hold; a frame budget it runs out of before the join, or
+# 480 frames after it with one of them still false, quits 1 and says what it saw.
 meta: { name: an arigl client that draws the room's vehicles, min_libcvc: 4.0.23 }
 relay: { room: ctest, entities: true }
+windows:
+  - window: Follow
+    id: follow
+    pos: [16, 16]
+    size: [260, 220]
+    children:
+      - type: viewport
+        view: follow
+        mode: track
+        track: "entity:BRAVO 1"
+        override: { team1: { color: [1, 0.2, 0.2] } }
+        width: 240
+        height: 180
+  - window: Minimap
+    id: minimap
+    pos: [300, 16]
+    size: [260, 220]
+    children:
+      - type: viewport
+        view: minimap
+        mode: map
+        show: [entities]
+        override: { entities: { transform: { scale: 14 } } }
+        width: 240
+        height: 180
 init: |
   (state-set "t.frames" 0)
   (state-set "t.joined" 0)
@@ -19,7 +51,32 @@ on_tick: |
         (print (str-concat "vehicles_watch: gave up waiting for the join, relay.status "
                            (str (state-get "relay.status"))))
         (quit 1)))
-  (if (> (int (state-get "t.joined")) 120)
+  ; The run is 1200 frames (--frames): a join too late to be checked says so before it ends.
+  (if (and (> (int (state-get "t.joined")) 0) (< (int (state-get "t.joined")) 121)
+           (> (int (state-get "t.frames")) 1150))
       (begin
-        (print "vehicles_watch: ok")
-        (quit 0)))
+        (print (str-concat "vehicles_watch: gave up: joined only " (str (state-get "t.joined"))
+                           " frames before the run ends"))
+        (quit 1)))
+  (if (> (int (state-get "t.joined")) 120)
+      (let ((fx (state-get "viewers.follow.camera.pose.focal.x"))
+            (fy (state-get "viewers.follow.camera.pose.focal.y"))
+            (tagged (state-get "viewers.minimap.override_nodes"))
+            (team (state-get "viewers.follow.override_nodes"))
+            (dx 100.0) (dy 100.0))
+        (if (and fx fy)
+            (begin
+              (set dx (- (float fx) 30.0))
+              (set dy (- (float fy) 24.0))))
+        (if (and (< (+ (* dx dx) (* dy dy)) 16.0) (= tagged "4") (= team "1"))
+            (begin
+              (print (str-concat "vehicles_watch: track entity:BRAVO 1 looks at " fx ", " fy
+                                 "; override entities reaches " tagged " vehicles, team1 " team))
+              (print "vehicles_watch: ok")
+              (quit 0)))
+        (if (or (> (int (state-get "t.joined")) 600) (> (int (state-get "t.frames")) 1150))
+            (begin
+              (print (str-concat "vehicles_watch: gave up: the follow view looks at " (str fx)
+                                 ", " (str fy) " (BRAVO 1 is at 30, 24); override_nodes: minimap "
+                                 (str tagged) " (want 4), follow " (str team) " (want 1)"))
+              (quit 1)))))
