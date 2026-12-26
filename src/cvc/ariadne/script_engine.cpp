@@ -55,11 +55,14 @@ using steady = std::chrono::steady_clock;
 constexpr const char *kNoPrograms = "a guest never runs programs (ARIADNE_STDIO.md 5.10)";
 
 // What a guest may not call where its calls run in a program's own process (an exported call, a
-// read lane's call_now): a proc-* verb, and spawn and spawn-isolated, whose child would get that
-// process's verbs. An activation's own process (ScriptLane::start) is marked instead
+// read lane's call_now): a proc-* verb; spawn and spawn-isolated, whose child would get that
+// process's verbs; and fork, whose child would be a copy of that process, going on with the
+// program's own code and verbs. (A sliced call's call() of fork finds the call's data work in
+// flight and makes no child, but its call_now() runs fork inside that work, where the scheduler
+// doesn't see it.) An activation's own process (ScriptLane::start) is marked instead
 // (LaneProcess::no_programs), so its children have none.
 bool starts_programs(const std::string &name) {
-  return is_proc_verb(name) || name == "spawn" || name == "spawn-isolated";
+  return is_proc_verb(name) || name == "spawn" || name == "spawn-isolated" || name == "fork";
 }
 
 // ── settings ────────────────────────────────────────────────────────────────────────────────────
@@ -481,7 +484,7 @@ void ScriptSlice::call(std::string function, std::vector<se::value_t> args) {
 
 bool ScriptSlice::call_now(const std::string &function, std::span<const se::value_t> args) {
   if (!env_ || starts_programs(function) || (may_call_ && !(*may_call_)(function)))
-    return false; // a proc-* verb, spawn: call() refuses it (kNoPrograms)
+    return false; // a proc-* verb, spawn, fork: call() refuses it (kNoPrograms)
   const se::value_t *fn = env_->lookup(function);
   const se::native_fn *native = fn ? std::get_if<se::native_fn>(&fn->v) : nullptr;
   if (!native)
@@ -860,7 +863,7 @@ public:
         ActivationRunner::refuse(s, "NameError", s.function_ + ": no such function here");
         return false;
       }
-      if (starts_programs(s.function_)) { // spawn: its child would get this process's verbs
+      if (starts_programs(s.function_)) { // spawn, fork: a child with this process's verbs
         ActivationRunner::refuse(s, "PermissionError", s.function_ + ": " + kNoPrograms);
         return false;
       }
