@@ -23,6 +23,7 @@
 #include <cvc/ariadne/scene_caps.h>
 #include <cvc/ariadne/scene_geometry.h> // SH17d-6 a mount's scene parsed in its process
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
+#include <cvc/ariadne/speech/speech.h> // the speech choices' store
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
 #include <cvc/ariadne/web_loading.h>    // report_loading: a page's loading screen
@@ -2247,6 +2248,9 @@ void AppRuntime::set_settings_store(std::shared_ptr<SettingsStore> store) {
   else
     rt_.set_app_opening(nullptr);
   rt_.set_saved_mounted(kept_->store && kept_->active);
+  // The user's speech choices (models, voice, placement) are kept in the same store, under
+  // "speech", for every document of the app (ARIADNE_SPEECH.md D17).
+  speech::speech_service::for_app(app_).set_prefs_store(kept_->store);
 }
 
 std::string AppRuntime::save_settings() { return keep_settings(true); }
