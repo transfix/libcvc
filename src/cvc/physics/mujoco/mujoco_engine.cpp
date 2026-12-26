@@ -113,6 +113,43 @@ void raise_floor(mjSpec *s, const std::string &floor, double height) {
   mjs_asGeom(fe)->pos[2] += height;
 }
 
+// Weld payload P to its body: a body of its own with a solid box's inertia (even density), and no
+// geoms, so it touches nothing.
+void add_payload(mjSpec *s, const mujoco_payload &p) {
+  mjsBody *parent = mjs_findBody(s, p.body.c_str());
+  if (!parent)
+    throw std::runtime_error("no body named '" + p.body + "' to carry payload '" + p.name + "'");
+  if (mjs_findBody(s, p.name.c_str()))
+    throw std::runtime_error("payload '" + p.name + "': a body already has that name");
+  mjsBody *b = mjs_addBody(parent, nullptr);
+  if (!b || mjs_setName(b->element, p.name.c_str()) != 0)
+    throw std::runtime_error("payload '" + p.name + "': MuJoCo could not add it");
+  b->pos[0] = p.pos.x;
+  b->pos[1] = p.pos.y;
+  b->pos[2] = p.pos.z;
+  b->mass = p.mass;
+  b->ipos[0] = b->ipos[1] = b->ipos[2] = 0.0;
+  b->iquat[0] = 1.0;
+  b->iquat[1] = b->iquat[2] = b->iquat[3] = 0.0;
+  const double k = p.mass / 3.0, x2 = p.half.x * p.half.x, y2 = p.half.y * p.half.y,
+               z2 = p.half.z * p.half.z;
+  b->inertia[0] = k * (y2 + z2);
+  b->inertia[1] = k * (x2 + z2);
+  b->inertia[2] = k * (x2 + y2);
+  b->explicitinertial = 1;
+}
+
+bool same(const vec3 &a, const vec3 &b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+bool same(const std::vector<mujoco_payload> &a, const std::vector<mujoco_payload> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (a[i].body != b[i].body || a[i].name != b[i].name || a[i].mass != b[i].mass ||
+        !same(a[i].pos, b[i].pos) || !same(a[i].half, b[i].half))
+      return false;
+  return true;
+}
+
 // Replace the geom `floor` with an hfield geom holding `g`, in the world body, with the floor's
 // contact and visual parameters.
 void add_terrain(mjSpec *s, const std::string &floor, const mujoco_grid &g) {
@@ -172,20 +209,21 @@ struct actuator_info {
 };
 
 // What a compiled model was built from: the MJCF (its path and its own text), the ground put in
-// its floor's place, and the options that go into the compile.
+// its floor's place, the payloads added to it, and the options that go into the compile.
 struct model_key {
   std::string model, text, floor;
   bool has_grid = false;
   mujoco_grid grid;
   double floor_height = 0.0, timestep = 0.0;
   bool energy = false;
+  std::vector<mujoco_payload> payloads;
 
   bool operator==(const model_key &k) const {
     return model == k.model && text == k.text && floor == k.floor && has_grid == k.has_grid &&
            grid.rows == k.grid.rows && grid.cols == k.grid.cols && grid.x0 == k.grid.x0 &&
            grid.y0 == k.grid.y0 && grid.dx == k.grid.dx && grid.dy == k.grid.dy &&
            grid.heights == k.grid.heights && floor_height == k.floor_height &&
-           timestep == k.timestep && energy == k.energy;
+           timestep == k.timestep && energy == k.energy && same(payloads, k.payloads);
   }
 };
 
@@ -215,6 +253,7 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
     k.floor_height = o.floor_height;
   k.timestep = o.timestep;
   k.energy = o.energy;
+  k.payloads = o.payloads;
 
   static std::mutex mu;
   static std::list<std::pair<model_key, std::shared_ptr<const mjModel>>> kept;
@@ -232,6 +271,8 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
     add_terrain(spec.get(), o.floor, *grid);
   else if (o.floor_height != 0.0)
     raise_floor(spec.get(), o.floor, o.floor_height);
+  for (const mujoco_payload &p : o.payloads)
+    add_payload(spec.get(), p);
   if (o.timestep > 0.0)
     spec->option.timestep = o.timestep;
   if (o.energy)

@@ -389,7 +389,8 @@ void g1_walk_controller::reset() {
   _stood = _standing ? _stand.ease + _stand.settle : 0.0;
   // The policy's last leg targets: the stand pose until it runs.
   std::copy(kServo.pose.begin(), kServo.pose.begin() + g1_leg_joint_count, _legs.begin());
-  _from = _hold = _legs;
+  _hold = _legs;
+  _lead = {};
   _last_v = _last_w = vec3{};
 }
 
@@ -421,7 +422,7 @@ std::uint64_t g1_walk_controller::digest(std::uint64_t h) const {
   h = fnv(h, static_cast<std::uint8_t>(_standing));
   h = fnv(h, _quiet);
   h = fnv(h, _stood);
-  h = fnv(h, _from);
+  h = fnv(h, _lead);
   h = fnv(h, _hold);
   for (const vec3 *v : {&_last_v, &_last_w}) {
     h = fnv(h, v->x);
@@ -506,12 +507,13 @@ g1_joints g1_walk_controller::control(const walk_observation &o) {
     if (quiet && _quiet >= st.after && calm && o.feet_down[0] && o.feet_down[1]) {
       _standing = true;
       _quiet = _stood = 0.0;
-      _from = _legs;
       // The stance it stopped in: the legs' angles now (not the policy's targets, nor the torques
       // they pushed with: mid-step those carry the step on, and the body with it), each foot turned
       // flat on the ground by its ankle (a foot caught on its edge rocks the body).
-      for (int j = 0; j < g1_leg_joint_count; ++j)
+      for (int j = 0; j < g1_leg_joint_count; ++j) {
         _hold[j] = o.q[j];
+        _lead[j] = _legs[j] - o.q[j];
+      }
       const auto poses = g1_body_poses(vec3{}, quat{}, o.q); // the bodies in the pelvis's axes
       const vec3 up{o.pelvis_rotation[6], o.pelvis_rotation[7], o.pelvis_rotation[8]};
       for (int f = 0; f < 2; ++f) {
@@ -527,8 +529,12 @@ g1_joints g1_walk_controller::control(const walk_observation &o) {
     _stood += dt;
     const double s = stand_blend();
     g1_joints targets = kServo.pose;
-    for (int j = 0; j < g1_leg_joint_count; ++j)
-      targets[j] = (1.0 - s) * _from[j] + s * _hold[j]; // the stance itself at the end
+    // Each leg's torque goes from the policy's to the stance's (walk_stand: the ease).
+    for (int j = 0; j < g1_leg_joint_count; ++j) {
+      const double kp0 = kServo.kp[j], kp1 = st.kp[static_cast<std::size_t>(j % 6)];
+      const double kp = (1.0 - s) * kp0 + s * kp1; // as g1_walker::stand_gains sets them
+      targets[j] = _hold[j] + (kp > 0.0 ? (1.0 - s) * kp0 / kp : 0.0) * _lead[j];
+    }
     ++_periods;
     return targets;
   }

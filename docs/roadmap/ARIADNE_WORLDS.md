@@ -2913,7 +2913,7 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     samples is not taken: the floor then. A new ground (a switch, a Regenerate) rebuilds the
     robots on it, and a start off the terrain's extent is held to it.
   - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its
-    model, 33 kg), standing 0.15 m over the feet so it does not rub the ground, set where the
+    model with its battery, 35 kg), standing 0.15 m over the feet so it does not rub the ground, set where the
     robot is at each drive. What touched it in the last step (the world's contact events, which
     a world reporting none reports from its first robot on) changed its velocity; that change,
     less gravity's, is an impulse on the robot's torso, spread over the drive's MuJoCo steps.
@@ -2928,7 +2928,7 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
   - Its energy is its motors' (docs/MUJOCO.md, "Energy", 2026-12-20). What they draw in its
     MuJoCo steps is booked into the avatar's ledger as lines of its own (`robot_motors`,
-    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 337 W walking at
+    `robot_copper`, `robot_idle`), and its power is that draw: 135 W standing, 345 W walking at
     0.8 m/s. Its battery (the reserve) pays the draw, and refills from the room's shared reserve
     as a person's does (section 18.13): the draw comes off both. A robot whose battery runs out
     stands. The controller's `charge: 0` only shows the draw.

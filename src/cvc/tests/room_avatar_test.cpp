@@ -480,7 +480,7 @@ TEST(RoomAvatar, ARobotsDrawRoundTrips) {
   EXPECT_FALSE(conf::read_avatar_robot_energy(app, "r", "A", r)) << "none written yet";
   cvc::ariadne::avatar_energy e;
   EXPECT_EQ(conf::avatar_robot_energy_of(e).drawn(), 0.0) << "a person: no robot";
-  e.robot_mass = 33.34;
+  e.robot_mass = 34.96; // a G1 with its battery is 35 kg
   e.power = 263.4;
   e.ledger.peak_power = 423.6;
   e.ledger.robot_motors = 331.2;
@@ -501,7 +501,7 @@ TEST(RoomAvatar, ARobotsDrawRoundTrips) {
   EXPECT_EQ(r.charged, 12.0);
   EXPECT_DOUBLE_EQ(r.distance, 4.48);
   EXPECT_DOUBLE_EQ(r.time, 5.0);
-  EXPECT_DOUBLE_EQ(r.mass, 33.3);
+  EXPECT_DOUBLE_EQ(r.mass, 35.0);
   EXPECT_EQ(r.drawn(), 331.0 + 451.0 + 534.0);
   EXPECT_EQ(r.ran, 512.0);
   EXPECT_DOUBLE_EQ(r.ran_distance, 1.20);
@@ -561,7 +561,7 @@ TEST(RoomAvatar, ThePanelShowsTheRelaysRobotForAStandIn) {
   r.idle = 1067.0;
   r.distance = 12.0;
   r.time = 10.0;
-  r.mass = 33.3;
+  r.mass = 35.0;
   r.ran = 2100.0;
   r.ran_distance = 5.0;
   r.charged = r.drawn(); // the relay's battery paid it all
@@ -587,8 +587,8 @@ TEST(RoomAvatar, ThePanelShowsTheRelaysRobotForAStandIn) {
   EXPECT_EQ(get("robot.peak"), "582 W");
   EXPECT_EQ(get("robot.drawn"), "2.2 kJ (222 W)");
   EXPECT_EQ(get("robot.charged"), "2.2 kJ from its battery");
-  EXPECT_EQ(get("robot.mass"), "33.3 kg (its model's)");
-  EXPECT_EQ(get("robot.cost"), "0.57 over 12 m");
+  EXPECT_EQ(get("robot.mass"), "35.0 kg (its model's)");
+  EXPECT_EQ(get("robot.cost"), "0.54 over 12 m");
   EXPECT_EQ(get("robot.battery"), "1.9 h on a G1's 421 Wh at this mean");
   EXPECT_EQ(get("robot.ran"), "5 m for 2.1 kJ, 420 J/m");
   EXPECT_EQ(after.ledger.ran, 0.0) << "the box books no run either";
