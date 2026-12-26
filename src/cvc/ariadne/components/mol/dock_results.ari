@@ -208,7 +208,7 @@ units:
             enabled_when: (> (int (or (state-get "{job}.start") "0")) 0)
           - button: "Next >"
             on: (dock-results-more "{job}" "{data}" 1)
-            enabled_when: >-
+            enabled_when: |-
               (< (+ (int (or (state-get "{job}.start") "0"))
                     (int (or (state-get "{job}.poses") "0")))
                  (int (or (state-get "{job}.count") "0")))

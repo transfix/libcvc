@@ -98,9 +98,11 @@ quoted: `"1"` and `1` are the same value, and so are `"true"` and `true`.
 - **A program** (`$defs/program`) is a string holding a state_exec program, whose syntax is
   [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md), or a bare name that a host handles (§7.5).
 - **Clew** ([CLEW.md](CLEW.md)) is the program syntax's other spelling. A text tagged `!clew` is
-  clew, and so are the program blocks of a document whose top-level `dsl:` is `clew`:
-  `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:` and each test of
-  `tests:`. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the load. A reader
+  clew, and so are the programs of a document whose top-level `dsl:` is `clew`: `functions:`,
+  `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`, each test of `tests:`, and each
+  program or predicate field (`on:`, `on_click:`, ..., `visible_when:`) of its widgets, menus,
+  keys and scene nodes. `dsl:` is `sexp` (the default) or `clew`; any other value refuses the
+  load. A reader
   reads each clew text as the s-expressions it reads into, in place, before the schema check
   (§4.1), so everything after reads those. Each file's own `dsl:` governs only that file.
 
@@ -745,9 +747,14 @@ gates the fragment. `test_only`, a flag, marks a library only a test run imports
 
 **Schema:** `$defs/document/properties/dsl`. **When:** load step 3, before the schema check.
 
-How the file's program blocks are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)).
-With `clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`,
-`on_signal:` and each test of `tests:` are clew; a text tagged `!clew` is clew in any file. A
+How the file's programs are written: `sexp` (the default) or `clew` ([CLEW.md](CLEW.md)). With
+`clew`, the texts of `functions:`, `init:`, `on_tick:`, `on_key:`, `on_pointer:`, `on_signal:`
+and each test of `tests:` are clew, and so is each `$defs/program` or `$defs/predicate` field of
+the widgets, menu items, key bindings and scene nodes under the blocks that hold them (`on:`,
+`on_activate:`, `on_add:`, `on_change:`, `on_click:`, `on_drag:`, `on_drag_end:`,
+`on_drag_start:`, `on_expand:`, `on_hover:`, `on_hover_end:`, `on_link:`, `on_pick:`,
+`on_remove:`, `on_select:`, `visible_when:`, `enabled_when:`, `disabled_when:`); a data block
+such as `state:` is read as written. A text tagged `!clew` is clew in any file. A
 reader reads each clew text as the s-expressions it reads into, in place (§2.2), so the schema
 check and everything after read those. Any other value refuses the load. Each file's own `dsl:`
 governs only that file: a library it imports and a fragment it mounts say their own.

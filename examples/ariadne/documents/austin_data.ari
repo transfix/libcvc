@@ -48,11 +48,13 @@ windows:
         bind: data.city.error
       - separator
       - button: The full city (117 MB)
-        on: (data-load "city" "cvcpkg://cy-pca/scene-austin-south" "city_bundle"
-                       "share/cvc-scenes/austin_south")
+        on: |
+          (data-load "city" "cvcpkg://cy-pca/scene-austin-south" "city_bundle"
+                     "share/cvc-scenes/austin_south")
       - button: The small city (10 MB)
-        on: (data-load "city" "cvcpkg://cy-pca/scene-austin-south-small" "city_bundle"
-                       "share/cvc-scenes/austin_south")
+        on: |
+          (data-load "city" "cvcpkg://cy-pca/scene-austin-south-small" "city_bundle"
+                     "share/cvc-scenes/austin_south")
 
 scene:
   chrome: false

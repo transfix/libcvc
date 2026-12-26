@@ -355,7 +355,7 @@ units:
                   (f (if (or (is-null f) (= f "")) 0 (int f))))
               (let ((shown (if (and (> f 0) (< f n)) f n)))
                 (if (> all shown) (string.join (list "and " (str (- all shown)) " more") "") ""))))
-        visible_when: >-
+        visible_when: |-
           (let ((all (state-get "{rows}.total")) (n (state-get "{rows}.count"))
                 (f (state-get "tree.{id}_table.fit")))
             (let ((all (if (or (is-null all) (= all "")) 0 (int all)))

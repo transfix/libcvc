@@ -1146,7 +1146,8 @@ args  windows_menu  tests  functions  data  assets  scenes  prototypes  clock  m
 notifications  context_menu  main_window  front  contributes  dsl
 ```
 
-`dsl:` says how the document's program blocks are written: `sexp`, the default, or `clew`
+`dsl:` says how the document's programs are written, its program blocks and its widgets',
+menus', keys' and scene nodes' handlers and predicates: `sexp`, the default, or `clew`
 ([CLEW.md](CLEW.md#in-an-ari-document)). A text tagged `!clew` is clew in any document.
 `ari fmt --to clew` or `--to sexp` converts a document's programs in place, and `ari fmt` alone
 writes them again in their own dialect ([CLEW.md](CLEW.md#converting-a-file)).
@@ -7957,7 +7958,7 @@ saved: [shell.settings]     # these keys' leaves, and the applications' records,
   ```yaml
   saved: [favorites]
   init: |
-    (if (has? "saved.mounted") #f
+    (if (has? "saved.mounted") nil
         (state-set "note" "Favorites last until you close the app."))
   ```
 
