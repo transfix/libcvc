@@ -517,6 +517,12 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/reopen_refit_test.sh" $<TARGET_FILE:ari>
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/reopen_refit.ari" ${_backend})
       set_tests_properties(ari_run_reopen_refit_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # A tooltip too long for a row (tests/tooltip_wrap.ari, ARIADNE_SPEC.md §10.2): wrapped to
+      # the pane's columns, all of it shown, above tvision's status line; a short one is one row.
+      add_test(NAME ari_run_tooltip_wrap_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooltip_wrap_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooltip_wrap.ari" ${_backend})
+      set_tests_properties(ari_run_tooltip_wrap_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
       # The mouse wheel over a window whose content is taller than it (tests/wheel_scroll.ari),
       # beside the window in front: it scrolls the window under the pointer, and on tvision that
       # window has a scroll bar on its frame.

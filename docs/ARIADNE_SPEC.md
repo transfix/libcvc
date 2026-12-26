@@ -2846,6 +2846,17 @@ that fails to evaluate is shown as written, and the reader does not warn: a tool
 with `(` is more likely text than a broken expression. An empty tooltip is none. A heatmap's
 tooltip is per cell, a canvas's is the hovered shape's, and a table's does nothing (§10.3).
 
+A tooltip fits the screen. The backend wraps it at spaces, keeps the text's own line breaks, and
+cuts a word too long for a line. A tooltip that already fits is drawn as it always was.
+
+- ImGui wraps at the viewport's width, less its margins. Where no side of the pointer has room
+  for the tooltip, ImGui moves it inside the viewport. A tooltip taller than the viewport is cut
+  at its foot.
+- A terminal wraps at its columns, on up to half the screen's rows. When the tooltip needs more,
+  its last row shown ends with an ellipsis. FTXUI's rows end at the screen's last row. tvision
+  keeps a tooltip that fits its status line there, and puts a longer one on the rows just above
+  the line.
+
 #### `autofocus:`
 
 A flag. The widget, or the first widget inside it that can take keyboard focus, takes it when it
