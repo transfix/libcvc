@@ -92,6 +92,7 @@
 namespace cvc {
 
 class app;
+class geometry;
 class height_field;
 
 namespace world {
@@ -205,6 +206,15 @@ swarm_city swarm_city_from_world(const cvc::world::world_geometry &world, int gr
 // last cell's centre), walled at its edge, its prior its occupancy and its phantoms when it has
 // any.
 swarm_city arena_swarm_city(const swarm_arena &arena, int grid);
+
+// The city a swarm draws itself (not a real city's: its data node draws that), as cvcGL's city
+// layer draws it and the scene mirror carries it: its blocks, each building (4-connected component)
+// one height in [1 - vary, 1 + vary] x `height` and a slight tint, only the faces open to the air;
+// and a flat quad under its cells at z, half a cell wider than its bounds all round, its UVs over
+// it (a texel column per cell lies under that cell: the fog texture's).
+cvc::geometry swarm_city_walls(const swarm_city &c, double height, const double rgb[3],
+                               double vary);
+cvc::geometry swarm_city_ground(const swarm_city &c, double z, const double rgb[3]);
 
 class SceneSwarm {
 public:

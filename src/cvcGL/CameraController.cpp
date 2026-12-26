@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>            // std::abs(int): click slop
+#include <cvc/ariadne/camera_rig.h> // camera_model, camera_math: the keys' pose, shared with core
 #include <cvc/ariadne/keys.h> // canonical_key: a binding may use SDL's key names or VTK's
 #include <cvc/gl/CameraController.h>
 #include <cvc/gl/GraphicsNode.h>
@@ -241,35 +242,11 @@ EM_JS(int, cvcgl_pointer_lock_lost, (), {
 
 namespace {
 
-constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+// The camera's model and its vector math are core libcvc's (camera_rig.h): the pose the keys hold
+// and what each mode makes of it, shared with a renderer that has no VTK (CameraRig).
+using namespace cvc::ariadne::camera_math;
+
 constexpr int kClickSlop = 4; // px: farther than this from the press is a drag, not a click
-
-// Map mode looks straight down -z from this height (parallel projection, so the
-// height only places the eye above the content), and never zooms in past this
-// parallel scale.
-constexpr double kMapEyeHeight = 1000.0;
-constexpr double kMinMapScale = 1e-3;
-
-struct Vec3 {
-  double x = 0, y = 0, z = 0;
-};
-inline Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-inline Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-inline Vec3 operator*(Vec3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
-inline double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-inline double length(Vec3 a) { return std::sqrt(dot(a, a)); }
-inline Vec3 cross(Vec3 a, Vec3 b) {
-  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
-}
-inline Vec3 normalize(Vec3 a) {
-  double l = length(a);
-  return l > 1e-12 ? a * (1.0 / l) : Vec3{0, 0, 1};
-}
-// Frame-rate-independent exponential move toward `nw` with time constant `tau`.
-inline Vec3 ema(Vec3 prev, Vec3 nw, double dt, double tau) {
-  double a = tau > 0.0 ? (1.0 - std::exp(-dt / tau)) : 1.0;
-  return prev + (nw - prev) * a;
-}
 
 // Fly's spectator movement, as a Quake spectator moves (CameraController.h, "Fly"). Its numbers
 // are a Quake spectator's over a key's speed: the wish speed is capped at 1.25 of it (500 over
@@ -279,7 +256,6 @@ constexpr double kFlyTickHz = 77.0;       // the step: a frame's time in steps n
 constexpr double kFlyCapOfKey = 1.25;     // the wish speed's cap, over a key's speed
 constexpr double kFlyStopOfKey = 0.25;    // below this share of a key's speed friction is constant
 constexpr double kFlyRestOfKey = 0.0025;  // below this share the eye stops
-constexpr double kFlyDefaultSpeed = 10.0; // a framed scene's key speed at most, metres a second
 
 // One step of `h` seconds: friction on the velocity left from the step before (on all three axes:
 // in proportion to the speed above `stop`, at a constant rate below it, and nothing at all below
@@ -304,84 +280,6 @@ inline Vec3 spectatorStep(Vec3 &vel, Vec3 wish, double cap, double stop, double 
       vel = vel + dir * std::min(accelerate * h * w, missing);
   }
   return vel * h;
-}
-
-// The horizontal basis (north N = yaw-0 forward, east E = yaw-90) derived from an
-// arbitrary world up. For up=+Z this is N=+X, E=+Y (so the Z-up math is unchanged);
-// it generalises predictably to any up (e.g. +Y).
-struct Basis {
-  Vec3 up, N, E;
-};
-inline Basis basisFromUp(Vec3 up) {
-  Vec3 u = normalize(up);
-  // Pick the world axis most perpendicular to u as the forward reference.
-  Vec3 cand;
-  double ax = std::fabs(u.x), ay = std::fabs(u.y), az = std::fabs(u.z);
-  if (ax <= ay && ax <= az)
-    cand = {1, 0, 0};
-  else if (ay <= az)
-    cand = {0, 1, 0};
-  else
-    cand = {0, 0, 1};
-  Vec3 N = normalize(cand - u * dot(cand, u));
-  Vec3 E = normalize(cross(u, N));
-  return {u, N, E};
-}
-inline Vec3 forwardVec(const Basis &b, double yawDeg, double pitchDeg) {
-  double y = yawDeg * kDeg2Rad, p = pitchDeg * kDeg2Rad;
-  return b.N * (std::cos(p) * std::cos(y)) + b.E * (std::cos(p) * std::sin(y)) + b.up * std::sin(p);
-}
-inline Vec3 rightVec(const Basis &b, double yawDeg) {
-  double y = yawDeg * kDeg2Rad;
-  return b.N * std::sin(y) - b.E * std::cos(y);
-}
-inline Vec3 orbitOffset(const Basis &b, double azDeg, double elDeg, double dist) {
-  double a = azDeg * kDeg2Rad, e = elDeg * kDeg2Rad;
-  return (b.N * (std::cos(e) * std::cos(a)) + b.E * (std::cos(e) * std::sin(a)) +
-          b.up * std::sin(e)) *
-         dist;
-}
-// yaw/pitch of a direction in a basis.
-inline void dirToYawPitch(const Basis &b, Vec3 d, double &yawDeg, double &pitchDeg) {
-  d = normalize(d);
-  pitchDeg = std::asin(std::max(-1.0, std::min(1.0, dot(d, b.up)))) / kDeg2Rad;
-  Vec3 h = d - b.up * dot(d, b.up);
-  if (length(h) > 1e-9)
-    yawDeg = std::atan2(dot(h, b.E), dot(h, b.N)) / kDeg2Rad;
-}
-
-// Slice mode looks down one axis (0 x, 1 y, 2 z) with the screen's right and up along two others,
-// VolumeGridRover's views: down z, x right and y up (XY); down y, x right and z up (XZ); down x,
-// z right and y up (ZY). `toEye` points from the view's centre back to the eye.
-inline void sliceBasis(int axis, Vec3 &right, Vec3 &up, Vec3 &toEye) {
-  if (axis == 0) {
-    right = {0, 0, 1};
-    up = {0, 1, 0};
-    toEye = {-1, 0, 0};
-  } else if (axis == 1) {
-    right = {1, 0, 0};
-    up = {0, 0, 1};
-    toEye = {0, -1, 0};
-  } else {
-    right = {1, 0, 0};
-    up = {0, 1, 0};
-    toEye = {0, 0, 1};
-  }
-}
-inline const char *sliceAxisName(int axis) { return axis == 0 ? "x" : axis == 1 ? "y" : "z"; }
-// An axis by name: x | y | z, 0 | 1 | 2, or a view's name (xy z, xz y, zy x); `def` otherwise.
-inline int sliceAxisOf(std::string s, int def) {
-  std::string t;
-  for (char c : s)
-    if (c != ' ')
-      t += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  if (t == "x" || t == "0" || t == "zy" || t == "yz")
-    return 0;
-  if (t == "y" || t == "1" || t == "xz" || t == "zx")
-    return 1;
-  if (t == "z" || t == "2" || t == "xy" || t == "yx")
-    return 2;
-  return def;
 }
 
 } // namespace
@@ -518,38 +416,17 @@ vtkStandardNewMacro(CvcCameraInteractorStyle);
 namespace cvc {
 namespace gl {
 
-struct CameraController::Impl {
+// The pose the keys hold (mode, up, orbit, fly, map, slice, the track and the lens, mirrored to
+// state) is core's camera_model (camera_rig.h), so a renderer with no VTK computes the same pose
+// from the same keys; the input below is this controller's own.
+struct CameraController::Impl : cvc::ariadne::camera_model<CameraController::Mode> {
   bool pointerEnabled = true; // setPointerEnabled: the pointer reaches the camera
-  // config / pose (mirrored to state)
-  Mode mode = Mode::Orbit;
-  Vec3 up{0, 0, 1};
-  Vec3 orbitCenter{0, 0, 0};
-  double orbitDistance = 10.0;
-  double orbitAzimuth = -60.0;
-  double orbitElevation = 30.0;
-  Vec3 flyPos{0, 0, 0};
-  double flyYaw = 0.0, flyPitch = 0.0;
-  // Map pose: the point straight below the eye and the parallel scale (half the
-  // view height, in world units). Map's own pose, as orbit and fly have theirs,
-  // so a trip through another mode comes back to the same map.
-  double mapCenterX = 0.0, mapCenterY = 0.0, mapScale = 10.0;
-  // Slice pose: the axis it looks down (0 x, 1 y, 2 z), the point at the view's centre and the
-  // parallel scale; its own, as Map's. sliceDepth is how far back along the axis the eye stands
-  // (frameSlice puts it past the box framed), not state: a parallel view's eye only has to be in
-  // front of what it shows.
-  int sliceAxis = 2;
-  Vec3 sliceCenter{0, 0, 0};
-  double sliceScale = 10.0;
-  double sliceDepth = 1000.0;
-  double moveSpeed = 5.0, sprintMultiplier = 4.0, sensitivity = 0.25;
+  double sprintMultiplier = 4.0, sensitivity = 0.25;
   bool invertPitch = false, invertYaw = false, pointerCapture = false;
   bool mouseLook = false; // setMouseLookEnabled: in Orbit, the captured pointer turns the view
   // setMouseLookOrbits: mouse look turns the orbit about its centre (a third-person camera behind
   // an avatar) instead of turning the eye where it stands.
   bool lookOrbits = false;
-  double minElevation = -89.0, maxElevation = 89.0; // setOrbitElevationRange
-  bool floorOn = false; // setOrbitFloor: the eye stays above floorHeight + floorClearance
-  double floorHeight = 0.0, floorClearance = 0.25;
   double poseMirrorHz = 15.0;
   // The wheel's zoom eases to its goal (zoomGoal, of the orbit distance or the map scale) with this
   // time constant, in seconds; 0 zooms at once. zoomWrote is the value the easing last wrote, so a
@@ -565,16 +442,6 @@ struct CameraController::Impl {
   // Orbit and Map take the movement keys too (the arrows as well): they slide the view across the
   // ground and Up / Down zoom. A host whose Orbit keys walk an avatar turns it off.
   bool orbitKeys = true;
-  // The bounds frameBounds() last framed: resetView() frames them again when there is no scene to
-  // measure.
-  bool haveHome = false;
-  double home[6] = {0, 0, 0, 0, 0, 0};
-
-  // cinematic track config (mirrored to state "track.*")
-  std::string trackTarget;
-  double trackBack = 55.0, trackHeight = 40.0, trackLookAhead = 0.0, trackLookUp = 3.0;
-  double trackPosTau = 0.15, trackVelTau = 0.40, trackCamTau = 0.55, trackMinSpeed = 0.05;
-
   // Fly's spectator movement (spectatorStep): the rates, per second (state
   // "settings.fly_accelerate" and "settings.fly_friction"), and the eye's velocity, carried from
   // frame to frame.
@@ -608,15 +475,9 @@ struct CameraController::Impl {
   int armedSent = -1;                    // what the page was last told of `armed` (-1: nothing)
   double lockRemX = 0.0, lockRemY = 0.0; // the pointer lock's fractions of a pixel, carried
   double poseMirrorAccum = 0.0;
-  // Map-mode fit: the rect frameMap() was asked to show, the aspect it was last
-  // fitted at, and whether the user has since zoomed (which ends auto-fitting).
-  double mapFitHalfW = 0.0, mapFitHalfH = 0.0, mapFitAspect = 0.0;
-  bool mapFitUserZoomed = false;
-  // The same for Slice (frameSlice), and the wheel's anchor there (mouseWheelAt): the world point
-  // under the pointer, and its offset from the view's centre along the view's right and up in
-  // units of the parallel scale, held while the zoom glides so the point stays under the pointer.
-  double sliceFitHalfW = 0.0, sliceFitHalfH = 0.0, sliceFitAspect = 0.0;
-  bool sliceFitUserZoomed = false;
+  // The wheel's anchor in Slice (mouseWheelAt): the world point under the pointer, and its offset
+  // from the view's centre along the view's right and up in units of the parallel scale, held while
+  // the zoom glides so the point stays under the pointer.
   bool sliceAnchored = false;
   Vec3 sliceAnchor{0, 0, 0};
   double sliceAnchorU = 0.0, sliceAnchorV = 0.0;
@@ -626,18 +487,10 @@ struct CameraController::Impl {
   // state change must reach handleStateChanged there (debug-asserted; STATE_EXEC_THREADED.md
   // 4.8: a document group pumped on a worker would run it on the worker).
   std::thread::id renderThread = std::this_thread::get_id();
-  // track smoothing state (harvested from ChaseCamera)
-  Vec3 trackP, trackPrev, trackV, trackHead, trackEye, trackFocal;
-  bool havP = false, havPrev = false, haveV = false, haveHead = false, haveEye = false;
-  // Phase A: pushed target (sim stream), per-viewport lens, asymmetric widen.
-  Vec3 fedTarget;             // used when trackFed (a pushed position, not a node)
-  bool trackFed = false;      // true => use fedTarget, ignore the scene node
-  double fieldOfView = 0.0;   // 0 = leave VTK default untouched; >0 applied (non-Map)
-  double trackWidenTau = 0.0; // 0 = symmetric follow (bit-identical to before)
-  bool orthographic = false;  // settings.orthographic: parallel projection in Orbit, Fly, Track
-  bool orthoProjection = false;         // applyToCamera() turned parallel projection on for it
-  double clipNear = 0.0, clipFar = 0.0; // settings.clip_near/far: a fixed range (0, 0: fitted)
-  bool fixedClip() const { return clipNear > 0.0 && clipFar > clipNear; }
+  // Phase A: pushed target (sim stream).
+  Vec3 fedTarget;               // used when trackFed (a pushed position, not a node)
+  bool trackFed = false;        // true => use fedTarget, ignore the scene node
+  bool orthoProjection = false; // applyToCamera() turned parallel projection on for it
 
   vtkCamera *camera = nullptr;
   vtkRenderer *renderer = nullptr;
@@ -673,9 +526,6 @@ struct CameraController::Impl {
   bool mirrorValid = false;
   double mirror[kMirrored] = {};
 
-  Basis basis() const { return basisFromUp(up); }
-  // Map and Slice: parallel projection, no rotation.
-  bool parallel() const { return mode == Mode::Map || mode == Mode::Slice; }
   // `k` is a binding: VTK's keysym ("space", "Shift_L") or SDL's name ("Space", "Left Shift"),
   // which the Keys window writes. `held` holds canonical names.
   bool held_has(const std::string &k) const {
@@ -1170,21 +1020,16 @@ CameraController::Mode CameraController::mode() const { return m_impl->mode; }
 // Reset the cinematic smoothing so Track eases in from the current view.
 void CameraController::resetTrack() {
   Impl &s = *m_impl;
-  s.havP = s.havPrev = s.haveV = s.haveHead = false;
+  s.track_clear();
   if (s.parallel()) {
     // The map camera looks straight down, a line of sight no chase view (world up
     // as its view-up) can start from: ease in from the orbit view instead.
-    s.trackFocal = s.orbitCenter;
-    s.trackEye =
-        s.orbitCenter + orbitOffset(s.basis(), s.orbitAzimuth, s.orbitElevation, s.orbitDistance);
-    s.haveEye = true;
+    s.track_from_orbit();
   } else if (s.camera) {
     double e[3], f[3];
     s.camera->GetPosition(e);
     s.camera->GetFocalPoint(f);
-    s.trackEye = {e[0], e[1], e[2]};
-    s.trackFocal = {f[0], f[1], f[2]};
-    s.haveEye = true;
+    s.track_from(e, f);
   } else {
     s.haveEye = false;
   }
@@ -1282,21 +1127,8 @@ void CameraController::setFieldOfView(double degrees) {
 double CameraController::fieldOfView() const { return m_impl->fieldOfView; }
 void CameraController::lookAt(const double eye[3], const double target[3]) {
   Impl &s = *m_impl;
-  const Basis b = s.basis();
-  const Vec3 e{eye[0], eye[1], eye[2]}, t{target[0], target[1], target[2]};
   s.zooming = false; // a glide would carry the distance off the one given
-  s.orbitCenter = t;
-  s.mapCenterX = t.x;
-  s.mapCenterY = t.y;
-  const Vec3 off = e - t;
-  if (length(off) > 1e-9) {
-    s.orbitDistance = length(off);
-    dirToYawPitch(b, off, s.orbitAzimuth, s.orbitElevation);
-    const double lo = std::max(-89.0, s.minElevation), hi = std::min(89.0, s.maxElevation);
-    s.orbitElevation = std::max(lo, std::min(hi, s.orbitElevation));
-    s.flyPos = e;
-    dirToYawPitch(b, t - e, s.flyYaw, s.flyPitch);
-  }
+  s.look_at(eye, target);
   syncConfigToState();
   syncPoseToState();
   applyToCamera();
@@ -1341,25 +1173,14 @@ void CameraController::getUpAxis(double &x, double &y, double &z) const {
 // fitting the width means dividing by the aspect ratio; taking the max of the
 // two fits the whole rect (letterboxed) instead of cropping its sides.
 double CameraController::mapFitScale(double halfHeight, double halfWidth) const {
-  if (halfWidth <= 0.0)
-    return halfHeight;
-  const double aspect = viewportAspect();
-  if (aspect <= 0.0)
-    return halfHeight; // unknown yet: refitMapIfResized() corrects on frame 1
-  return std::max(halfHeight, halfWidth / aspect);
+  // An unknown aspect yet fits the height: refitMapIfResized() corrects on frame 1.
+  return Impl::map_fit_scale(halfHeight, halfWidth, viewportAspect());
 }
 
 // The map pose showing the (2*halfWidth x 2*halfHeight) rect centred on (cx, cy),
 // kept fitted across viewport resizes (refitMapIfResized) until the user zooms.
 void CameraController::fitMap(double cx, double cy, double halfHeight, double halfWidth) {
-  Impl &s = *m_impl;
-  s.mapCenterX = cx;
-  s.mapCenterY = cy;
-  s.mapFitHalfH = halfHeight;
-  s.mapFitHalfW = halfWidth;
-  s.mapFitUserZoomed = false;
-  s.mapScale = std::max(kMinMapScale, mapFitScale(halfHeight, halfWidth));
-  s.mapFitAspect = viewportAspect();
+  m_impl->fit_map(cx, cy, halfHeight, halfWidth, viewportAspect());
 }
 
 void CameraController::frameMap(double cx, double cy, double halfHeight, double halfWidth) {
@@ -1377,23 +1198,8 @@ void CameraController::frameMap(double cx, double cy, double halfHeight, double 
 // across viewport resizes (refitSliceIfResized) until the user zooms. The eye stands back along
 // the axis past the box.
 void CameraController::fitSlice(const double b[6]) {
-  Impl &s = *m_impl;
-  Vec3 right, up, toEye;
-  sliceBasis(s.sliceAxis, right, up, toEye);
-  const Vec3 lo{b[0], b[2], b[4]}, hi{b[1], b[3], b[5]};
-  const Vec3 ext = hi - lo;
-  const double diag = std::max(length(ext), 1e-6);
-  s.sliceCenter = (lo + hi) * 0.5;
-  // Half the box's extent along the view's right and up, with a floor so a flat box frames.
-  const double halfW = std::max(0.5 * std::fabs(dot(ext, right)), 0.05 * diag);
-  const double halfH = std::max(0.5 * std::fabs(dot(ext, up)), 0.05 * diag);
-  s.sliceFitHalfW = halfW;
-  s.sliceFitHalfH = halfH;
-  s.sliceFitUserZoomed = false;
-  s.sliceAnchored = false;
-  s.sliceScale = std::max(kMinMapScale, mapFitScale(halfH, halfW));
-  s.sliceFitAspect = viewportAspect();
-  s.sliceDepth = std::fabs(dot(ext, toEye)) + 2.0 * diag + 1.0;
+  m_impl->sliceAnchored = false;
+  m_impl->fit_slice(b, viewportAspect());
 }
 
 void CameraController::frameSlice(double minX, double minY, double minZ, double maxX, double maxY,
@@ -1478,32 +1284,13 @@ void CameraController::frameBounds(double minX, double minY, double minZ, double
                                    double maxZ) {
   Impl &s = *m_impl;
   const double box[6] = {minX, minY, minZ, maxX, maxY, maxZ};
-  std::copy(box, box + 6, s.home);
-  s.haveHome = true;
-  Vec3 lo{minX, minY, minZ}, hi{maxX, maxY, maxZ};
-  s.orbitCenter = (lo + hi) * 0.5;
-  double diag = length(hi - lo);
-  if (diag < 1e-9)
-    diag = 1.0;
-  s.orbitDistance = diag * 1.1;
-  s.orbitAzimuth = -60.0;
-  s.orbitElevation = 30.0;
-  // Fly's key speed: an eighth of the diagonal a second for a small scene, and at most a Quake
-  // spectator's (kFlyDefaultSpeed, metres a second): an eighth of terrain_lab's 1.7 km diagonal
-  // was 212 m/s, so a tap of a key leapt the eye tens of metres. Sprint and the wheel (in Fly) go
-  // faster.
-  s.moveSpeed = std::min(diag / 8.0, kFlyDefaultSpeed);
+  // The orbit (centred, a 3/4 view), fly's speed and pose (camera_model::frame_orbit), then the
+  // map's footprint and the slice's face fitted to the viewport (frame_flat). Sprint and the wheel
+  // (in Fly) go faster than the speed it sets.
+  s.frame_orbit(box);
   s.flyVel = {0, 0, 0};
-  Basis b = s.basis();
-  s.flyPos = s.orbitCenter + orbitOffset(b, s.orbitAzimuth, s.orbitElevation, s.orbitDistance);
-  dirToYawPitch(b, s.orbitCenter - s.flyPos, s.flyYaw, s.flyPitch);
-  // ...and the map: the box's footprint from straight above, with the same slack
-  // (and a floor, so a flat sliver of a box still frames).
-  fitMap(s.orbitCenter.x, s.orbitCenter.y, std::max(0.55 * (maxY - minY), 0.05 * diag),
-         std::max(0.55 * (maxX - minX), 0.05 * diag));
-  // ...and the slice: the box's face down the slice axis.
-  const double sb[6] = {minX, maxX, minY, maxY, minZ, maxZ};
-  fitSlice(sb);
+  s.frame_flat(box, viewportAspect());
+  s.sliceAnchored = false; // as fitSlice()
   syncConfigToState();
   syncPoseToState();
   applyToCamera();
@@ -1624,43 +1411,8 @@ void CameraController::update(double dtSeconds) {
     bool haveTarget =
         s.trackFed ? (tp3[0] = s.fedTarget.x, tp3[1] = s.fedTarget.y, tp3[2] = s.fedTarget.z, true)
                    : trackedWorldPos(tp3);
-    if (haveTarget) {
-      Vec3 tp{tp3[0], tp3[1], tp3[2]};
-      Basis b = s.basis();
-      double dtc = std::max(dtSeconds, 1e-4);
-      s.trackP = s.havP ? ema(s.trackP, tp, dtc, s.trackPosTau) : tp;
-      s.havP = true;
-      if (s.havPrev) {
-        Vec3 rawv = (s.trackP - s.trackPrev) * (1.0 / dtc);
-        s.trackV = s.haveV ? ema(s.trackV, rawv, dtc, s.trackVelTau) : rawv;
-        s.haveV = true;
-      }
-      s.trackPrev = s.trackP;
-      s.havPrev = true;
-      if (s.haveV) {
-        Vec3 vh = s.trackV - b.up * dot(s.trackV, b.up); // horizontal velocity
-        double sp = length(vh);
-        if (sp >= s.trackMinSpeed) {
-          s.trackHead = vh * (1.0 / sp);
-          s.haveHead = true;
-        }
-      }
-      Vec3 h = s.haveHead ? s.trackHead : b.N; // hold heading (stop-safe)
-      Vec3 teye = s.trackP - h * s.trackBack + b.up * s.trackHeight;
-      Vec3 tlook = s.trackP + h * s.trackLookAhead + b.up * s.trackLookUp;
-      if (s.haveEye) {
-        // Asymmetric easing: a slower tau while the eye falls behind (widening),
-        // dot(teye - eye, heading) < 0. widen_tau == 0 uses cam_tau both ways.
-        double camTau = (s.trackWidenTau > 0.0 && dot(teye - s.trackEye, h) < 0.0) ? s.trackWidenTau
-                                                                                   : s.trackCamTau;
-        s.trackEye = ema(s.trackEye, teye, dtc, camTau);
-        s.trackFocal = ema(s.trackFocal, tlook, dtc, camTau);
-      } else {
-        s.trackEye = teye;
-        s.trackFocal = tlook;
-        s.haveEye = true;
-      }
-    }
+    if (haveTarget)
+      s.track_follow({tp3[0], tp3[1], tp3[2]}, dtSeconds);
   }
   // The wheel's glide: the zoom eases toward its goal in log space (each frame closes the same
   // share of the remaining ratio), and ends at the goal, or when anyone else has set the zoom
@@ -2449,44 +2201,7 @@ void CameraController::applyToCamera() {
 }
 
 void CameraController::getPose(double eye[3], double focal[3], double up[3]) const {
-  Impl &s = *m_impl;
-  Basis b = s.basis();
-  Vec3 e, f, vu = b.up;
-  if (s.mode == Mode::Fly) {
-    e = s.flyPos;
-    f = s.flyPos + forwardVec(b, s.flyYaw, s.flyPitch);
-  } else if (s.mode == Mode::Track) {
-    e = s.trackEye;
-    f = s.trackFocal;
-  } else if (s.mode == Mode::Map) {
-    // Straight down the +z axis, +y up — a north-up map.
-    e = {s.mapCenterX, s.mapCenterY, kMapEyeHeight};
-    f = {s.mapCenterX, s.mapCenterY, 0.0};
-    vu = {0.0, 1.0, 0.0};
-  } else if (s.mode == Mode::Slice) {
-    // Straight down the slice axis from in front of what it shows.
-    Vec3 right, toEye;
-    sliceBasis(s.sliceAxis, right, vu, toEye);
-    f = s.sliceCenter;
-    e = s.sliceCenter + toEye * s.sliceDepth;
-  } else {
-    e = s.orbitCenter + orbitOffset(b, s.orbitAzimuth, s.orbitElevation, s.orbitDistance);
-    f = s.orbitCenter;
-    // Under the floor (setOrbitFloor): slide the eye in along its line of sight until it is just
-    // above it. A centre below the floor is left alone (there is nowhere above it to slide to).
-    const double lo = s.floorHeight + s.floorClearance, ce = dot(f, b.up), ee = dot(e, b.up);
-    if (s.floorOn && ee < lo && ce > lo)
-      e = f + (e - f) * ((ce - lo) / (ce - ee));
-  }
-  eye[0] = e.x;
-  eye[1] = e.y;
-  eye[2] = e.z;
-  focal[0] = f.x;
-  focal[1] = f.y;
-  focal[2] = f.z;
-  up[0] = vu.x;
-  up[1] = vu.y;
-  up[2] = vu.z;
+  m_impl->pose(eye, focal, up);
 }
 
 } // namespace gl
