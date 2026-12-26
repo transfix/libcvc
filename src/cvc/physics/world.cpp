@@ -24,6 +24,7 @@
 #include <cvc/physics/world.h>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -214,7 +215,8 @@ struct world::impl {
     std::uint64_t user_data = 0;
     body_settings settings;
     body_state fixed;
-    std::uint32_t group = 0; // set_collision_group (OW7i)
+    std::uint32_t group = 0;  // set_collision_group (OW7i)
+    bool meets_moving = true; // set_meets_moving
   };
   std::map<std::uint32_t, body_info> bodies;
   // Bumped whenever a static body is added, removed, moved or given a material, so
@@ -222,6 +224,43 @@ struct world::impl {
   std::uint64_t static_version = 0;
   std::shared_ptr<const std::vector<body_snapshot>> static_list;
   std::uint64_t static_list_version = 0;
+  // add_outside_contact's touches for the coming step, by body pair (lower id first), and the
+  // pairs the last step reported.
+  std::map<std::pair<std::uint32_t, std::uint32_t>, contact_event> outside_next;
+  std::set<std::pair<std::uint32_t, std::uint32_t>> outside_last;
+
+  // The outside touches into the step's contact events, as contact reporting asks.
+  void report_outside() {
+    const contact_reporting rep = cfg.contacts;
+    std::set<std::pair<std::uint32_t, std::uint32_t>> now;
+    const auto alive = [this](const std::pair<std::uint32_t, std::uint32_t> &p) {
+      return bodies.count(p.first) != 0 && bodies.count(p.second) != 0;
+    };
+    for (const auto &kv : outside_next) {
+      if (!alive(kv.first))
+        continue;
+      now.insert(kv.first);
+      contact_event e = kv.second;
+      e.type = outside_last.count(kv.first) ? contact_event::kind::persisted
+                                            : contact_event::kind::added;
+      if (rep == contact_reporting::none ||
+          (e.type == contact_event::kind::persisted && rep != contact_reporting::all))
+        continue;
+      contacts.push_back(e);
+    }
+    if (rep != contact_reporting::none)
+      for (const auto &p : outside_last)
+        if (!now.count(p) && alive(p)) {
+          contact_event e;
+          e.type = contact_event::kind::removed;
+          e.body_a.value = p.first;
+          e.body_b.value = p.second;
+          e.outside = true;
+          contacts.push_back(e);
+        }
+    outside_last = std::move(now);
+    outside_next.clear();
+  }
 
   void note_body(body_id id, const body_desc &d) {
     body_info b;
@@ -299,6 +338,7 @@ struct world::impl {
       boats.pre_step(*be, fields, cfg, field_time());
       te0 = std::chrono::steady_clock::now();
       be->step(contacts, r);
+      report_outside();
       te1 = std::chrono::steady_clock::now();
       vehicles.post_step(*be, fields, cfg);
     });
@@ -833,6 +873,94 @@ void world::add_impulse(body_id id, const vec3 &j) {
     throw cvc::physics_error("add_impulse: the impulse must be finite");
   std::lock_guard<std::mutex> lock(_impl->mutex);
   guarded([&] { _impl->be->add_impulse(id, j); });
+}
+
+std::vector<outside_body> world::bodies_in(const vec3 &lo, const vec3 &hi) const {
+  if (!finite(lo) || !finite(hi))
+    throw cvc::physics_error("bodies_in: the box must be finite");
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  std::vector<outside_body> out;
+  guarded([&] {
+    for (const auto &kv : _impl->bodies) {
+      if (kv.second.motion == motion_type::static_)
+        continue;
+      body_id id;
+      id.value = kv.first;
+      outside_body o;
+      vec3 blo, bhi;
+      if (!_impl->be->outside_view(id, o, blo, bhi))
+        continue;
+      if (bhi.x < lo.x || bhi.y < lo.y || bhi.z < lo.z || blo.x > hi.x || blo.y > hi.y ||
+          blo.z > hi.z)
+        continue;
+      o.id = id;
+      o.motion = kv.second.motion;
+      o.material = kv.second.settings.material;
+      o.friction =
+          o.material < _impl->materials.size() ? _impl->materials[o.material].friction : 0.0;
+      o.group = kv.second.group;
+      out.push_back(o);
+    }
+  });
+  return out;
+}
+
+void world::add_outside_contact(body_id id, body_id by, const vec3 &impulse,
+                                const vec3 &angular_impulse, const vec3 &point) {
+  if (!finite(impulse) || !finite(angular_impulse) || !finite(point))
+    throw cvc::physics_error("add_outside_contact: the impulses and the point must be finite");
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  const auto a = _impl->bodies.find(id.value), b = _impl->bodies.find(by.value);
+  if (a == _impl->bodies.end() || b == _impl->bodies.end() || id.value == by.value)
+    throw cvc::physics_error("add_outside_contact: unknown or removed body id " +
+                             std::to_string(a == _impl->bodies.end() ? id.value : by.value));
+  guarded([&] {
+    if (a->second.motion == motion_type::dynamic) {
+      if (impulse.x != 0.0 || impulse.y != 0.0 || impulse.z != 0.0)
+        _impl->be->add_impulse(id, impulse);
+      if (angular_impulse.x != 0.0 || angular_impulse.y != 0.0 || angular_impulse.z != 0.0)
+        _impl->be->add_angular_impulse(id, angular_impulse);
+    }
+  });
+  const bool first = id.value < by.value;
+  const auto key = first ? std::make_pair(id.value, by.value) : std::make_pair(by.value, id.value);
+  contact_event e;
+  e.body_a.value = key.first;
+  e.body_b.value = key.second;
+  const material_id ma = first ? a->second.settings.material : b->second.settings.material;
+  const material_id mb = first ? b->second.settings.material : a->second.settings.material;
+  e.material_a = ma;
+  e.material_b = mb;
+  const std::vector<material> &mats = _impl->materials;
+  if (ma < mats.size() && mb < mats.size())
+    e.friction = mats[ma].friction * mats[mb].friction;
+  e.point = point;
+  // The impulse on `id` points away from `by`: from b toward a when a is `by`.
+  const double n = std::sqrt(impulse.x * impulse.x + impulse.y * impulse.y + impulse.z * impulse.z);
+  if (n > 0.0)
+    e.normal = impulse * ((first ? -1.0 : 1.0) / n);
+  e.outside = true;
+  _impl->outside_next.emplace(key, e);
+}
+
+void world::set_meets_moving(body_id id, bool on) {
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  const auto it = _impl->bodies.find(id.value);
+  if (it == _impl->bodies.end())
+    throw cvc::physics_error("set_meets_moving: unknown or removed body id " +
+                             std::to_string(id.value));
+  if (it->second.motion == motion_type::static_)
+    throw cvc::physics_error("set_meets_moving: a static body meets only the moving ones");
+  if (it->second.meets_moving == on)
+    return;
+  guarded([&] { _impl->be->set_meets_moving(id, on); });
+  it->second.meets_moving = on;
+}
+
+bool world::meets_moving(body_id id) const {
+  std::lock_guard<std::mutex> lock(_impl->mutex);
+  const auto it = _impl->bodies.find(id.value);
+  return it == _impl->bodies.end() || it->second.meets_moving;
 }
 
 void world::move_kinematic(body_id id, const vec3 &p, const quat &q) {

@@ -1723,3 +1723,166 @@ TEST(PhysicsBinding, APublishedBodysSettingsAreKnobs) {
   EXPECT_EQ(w.get_body(crate).material, b.material("ice"));
   EXPECT_EQ(w.get_body(crate).mass, 250.0);
 }
+
+// --- contact with an outside solver (docs/MUJOCO.md, "Contact with the world") ------------------
+
+namespace {
+body_id add_box_at(world &w, const vec3 &at, const vec3 &half, double mass,
+                   motion_type motion = motion_type::dynamic) {
+  body_desc d;
+  d.shape = box{half};
+  d.position = at;
+  d.mass = mass;
+  d.motion = motion;
+  d.allow_sleeping = false;
+  return w.add_body(d);
+}
+} // namespace
+
+// What an outside solver (a robot's MuJoCo) is told of the bodies near it: the dynamic and
+// kinematic ones whose boxes meet the query's, each as one primitive about its centre of mass,
+// with its mass and inertia (none for a kinematic body: it does not give) and its material's
+// friction. The static ones it is not told of.
+TEST(PhysicsWorldOutside, BodiesInSeesWhatMovesNotWhatStands) {
+  REQUIRE_JOLT();
+  world_config c = jolt_config();
+  c.gravity = vec3{0.0, 0.0, 0.0};
+  world w(c);
+  const material_id rubber = w.add_material({"rubber", 0.8f});
+  add_box_at(w, {0.0, 0.0, -0.5}, {10.0, 10.0, 0.5}, 0.0, motion_type::static_);
+  body_desc crate;
+  crate.shape = box{vec3{0.3, 0.2, 0.1}};
+  crate.position = vec3{0.5, 0.0, 0.5};
+  crate.mass = 12.0;
+  crate.material = rubber;
+  crate.linear_velocity = vec3{1.0, 0.0, 0.0};
+  const body_id a = w.add_body(crate);
+  body_desc ball;
+  ball.shape = sphere{0.25};
+  ball.position = vec3{0.0, 1.0, 0.5};
+  ball.mass = 2.0;
+  const body_id b = w.add_body(ball);
+  const body_id k = add_box_at(w, {1.5, 0.0, 0.5}, {0.5, 0.5, 0.5}, 0.0, motion_type::kinematic);
+  add_box_at(w, {8.0, 8.0, 0.5}, {0.5, 0.5, 0.5}, 5.0); // far away
+  const std::vector<outside_body> seen = w.bodies_in({-1.0, -1.0, 0.0}, {1.2, 1.5, 1.0});
+  ASSERT_EQ(seen.size(), 3u) << "the crate, the ball and the kinematic box; not the floor";
+  EXPECT_EQ(seen[0].id, a);
+  EXPECT_EQ(seen[1].id, b);
+  EXPECT_EQ(seen[2].id, k);
+  const outside_body &o = seen[0];
+  EXPECT_EQ(o.motion, motion_type::dynamic);
+  EXPECT_FALSE(o.sphere);
+  EXPECT_NEAR(o.half_extents.x, 0.3, 1e-4);
+  EXPECT_NEAR(o.half_extents.y, 0.2, 1e-4);
+  EXPECT_NEAR(o.half_extents.z, 0.1, 1e-4);
+  EXPECT_NEAR(o.centre.x, 0.5, 1e-6);
+  EXPECT_NEAR(o.com.z, 0.5, 1e-6);
+  EXPECT_NEAR(o.mass, 12.0, 1e-4);
+  { // its principal moments along their axes: the box's I = m (b^2 + c^2) / 12 about each axis
+    const quat &q = o.inertia_rotation;
+    const double R[3][3] = {
+        {1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y - q.w * q.z), 2 * (q.x * q.z + q.w * q.y)},
+        {2 * (q.x * q.y + q.w * q.z), 1 - 2 * (q.x * q.x + q.z * q.z), 2 * (q.y * q.z - q.w * q.x)},
+        {2 * (q.x * q.z - q.w * q.y), 2 * (q.y * q.z + q.w * q.x),
+         1 - 2 * (q.x * q.x + q.y * q.y)}};
+    const double I[3] = {o.inertia.x, o.inertia.y, o.inertia.z};
+    double world[3] = {0.0, 0.0, 0.0}; // the diagonal of R diag(I) R^T
+    for (int a = 0; a < 3; ++a)
+      for (int k = 0; k < 3; ++k)
+        world[a] += R[a][k] * R[a][k] * I[k];
+    EXPECT_NEAR(world[0], 12.0 * (0.4 * 0.4 + 0.2 * 0.2) / 12.0, 1e-3);
+    EXPECT_NEAR(world[1], 12.0 * (0.6 * 0.6 + 0.2 * 0.2) / 12.0, 1e-3);
+    EXPECT_NEAR(world[2], 12.0 * (0.6 * 0.6 + 0.4 * 0.4) / 12.0, 1e-3);
+  }
+  EXPECT_NEAR(o.state.linear_velocity.x, 1.0, 1e-9);
+  EXPECT_EQ(o.material, rubber);
+  EXPECT_NEAR(o.friction, 0.8, 1e-6);
+  EXPECT_TRUE(seen[1].sphere);
+  EXPECT_NEAR(seen[1].radius, 0.25, 1e-6);
+  EXPECT_EQ(seen[2].motion, motion_type::kinematic);
+  EXPECT_EQ(seen[2].mass, 0.0);
+  EXPECT_TRUE(w.bodies_in({20.0, 20.0, 20.0}, {21.0, 21.0, 21.0}).empty());
+}
+
+// An outside solver's contact: the impulse and the angular impulse act on the body at once (its
+// velocity changes by J/m, its spin by I^-1 L), the next step reports the touch as a contact
+// (outside: true), on every step it goes on as contact reporting asks, and removed the step after
+// it stops. A kinematic body is not moved by it.
+TEST(PhysicsWorldOutside, AnOutsideContactPushesTheBodyAndIsReported) {
+  REQUIRE_JOLT();
+  world_config c = jolt_config();
+  c.gravity = vec3{0.0, 0.0, 0.0};
+  c.contacts = contact_reporting::all;
+  world w(c);
+  const body_id crate = add_box_at(w, {0.0, 0.0, 5.0}, {0.5, 0.5, 0.5}, 10.0);
+  const body_id robot = add_box_at(w, {-3.0, 0.0, 5.0}, {0.2, 0.2, 0.6}, 35.0);
+  const body_id wall = add_box_at(w, {0.0, 5.0, 5.0}, {0.5, 0.5, 0.5}, 0.0, motion_type::kinematic);
+  // I = m (b^2 + c^2) / 12 = 10 (1 + 1) / 12 about each axis.
+  w.add_outside_contact(crate, robot, {20.0, 0.0, 0.0}, {0.0, 0.0, 10.0 / 6.0}, {-0.5, 0.0, 5.0});
+  EXPECT_NEAR(w.state(crate).linear_velocity.x, 2.0, 1e-9) << "J / m, now";
+  EXPECT_NEAR(w.state(crate).angular_velocity.z, 1.0, 1e-5) << "I^-1 L, now";
+  w.add_outside_contact(wall, robot, {50.0, 0.0, 0.0}, {}, {0.0, 4.5, 5.0});
+  w.step();
+  EXPECT_NEAR(w.state(wall).linear_velocity.x, 0.0, 1e-12) << "a kinematic body does not give";
+  const auto touch = [&w](body_id x, body_id y, contact_event::kind k) {
+    for (const contact_event &e : w.contacts())
+      if (e.outside && e.type == k &&
+          ((e.body_a == x && e.body_b == y) || (e.body_a == y && e.body_b == x)))
+        return true;
+    return false;
+  };
+  EXPECT_TRUE(touch(crate, robot, contact_event::kind::added));
+  EXPECT_TRUE(touch(wall, robot, contact_event::kind::added));
+  for (const contact_event &e : w.contacts())
+    if (e.outside && e.body_a == crate) { // the normal runs a toward b: crate toward robot, -x
+      EXPECT_NEAR(e.normal.x, -1.0, 1e-12);
+      EXPECT_NEAR(e.point.x, -0.5, 1e-12);
+    }
+  w.add_outside_contact(crate, robot, {1.0, 0.0, 0.0}, {}, {-0.5, 0.0, 5.0});
+  w.step();
+  EXPECT_TRUE(touch(crate, robot, contact_event::kind::persisted));
+  EXPECT_TRUE(touch(wall, robot, contact_event::kind::removed));
+  w.step();
+  EXPECT_TRUE(touch(crate, robot, contact_event::kind::removed));
+  w.step();
+  for (const contact_event &e : w.contacts())
+    EXPECT_FALSE(e.outside) << "nothing outside any more";
+  EXPECT_THROW(w.add_outside_contact(crate, crate, {}, {}, {}), cvc::physics_error);
+  EXPECT_THROW(w.add_outside_contact(body_id{9999}, robot, {}, {}, {}), cvc::physics_error);
+  EXPECT_THROW(w.add_outside_contact(crate, robot, {std::nan(""), 0.0, 0.0}, {}, {}),
+               cvc::physics_error);
+}
+
+// A body that meets only the static ones (a robot's proxy, whose robot meets the moving bodies
+// in its own solver): it passes through a moving box and still rests on the floor.
+TEST(PhysicsWorldOutside, ABodyThatMeetsOnlyStaticsPassesThroughWhatMoves) {
+  REQUIRE_JOLT();
+  const auto run = [](bool meets) {
+    world w(jolt_config());
+    const material_id ice = w.add_material({"ice", 0.0f});
+    const body_id floor =
+        add_box_at(w, {0.0, 0.0, -0.5}, {20.0, 20.0, 0.5}, 0.0, motion_type::static_);
+    const body_id proxy = add_box_at(w, {-2.0, 0.0, 0.6}, {0.2, 0.2, 0.6}, 35.0);
+    for (const body_id id : {floor, proxy}) { // sliding without friction
+      body_settings bs = w.get_body(id);
+      bs.material = ice;
+      w.set_body(id, bs);
+    }
+    const body_id crate = add_box_at(w, {0.0, 0.0, 0.5}, {0.5, 0.5, 0.5}, 50.0);
+    EXPECT_TRUE(w.meets_moving(proxy));
+    w.set_meets_moving(proxy, meets);
+    EXPECT_EQ(w.meets_moving(proxy), meets);
+    EXPECT_THROW(w.set_meets_moving(floor, false), cvc::physics_error);
+    body_state s = w.state(proxy);
+    s.linear_velocity = vec3{3.0, 0.0, 0.0};
+    w.set_state(proxy, s);
+    w.step(150); // 1.5 s
+    return std::make_pair(w.state(proxy).position, w.state(crate).position);
+  };
+  const auto [through, crate_left] = run(false);
+  const auto [stopped, crate_hit] = run(true);
+  EXPECT_GT(through.x, 0.6) << "on through the crate";
+  EXPECT_NEAR(through.z, 0.6, 0.05) << "standing on the floor still";
+  EXPECT_NEAR(crate_left.x, 0.0, 1e-6) << "the crate untouched";
+  EXPECT_GT(crate_hit.x, 0.01) << "meeting it, it pushes the crate";
+}

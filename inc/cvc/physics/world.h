@@ -131,6 +131,32 @@ struct contact_event {
   vec3 point;                                     // world metres (not set for removed)
   vec3 normal;                                    // unit, a toward b (not set for removed)
   double depth = 0.0;                             // penetration, metres (not set for removed)
+  // Reported by world::add_outside_contact (a solver outside the world resolved it), not by the
+  // engine: no depth, its point and normal the outside solver's.
+  bool outside = false;
+};
+
+// A dynamic or kinematic body as a solver outside the world meets it (world::bodies_in): an
+// articulated robot that MuJoCo steps (avatar_world, docs/MUJOCO.md "Contact with the world").
+struct outside_body {
+  body_id id;
+  motion_type motion = motion_type::dynamic;
+  body_state state; // as world::state reads it
+  // Its shape as one convex primitive about its centre of mass: a sphere of `radius`, else a box
+  // of half_extents (a hull's, a chassis's or a compound's bounding box about its centre of
+  // mass), centred at `centre` with axes `rotation`, world.
+  bool sphere = false;
+  double radius = 0.0;
+  vec3 half_extents;
+  vec3 centre;
+  quat rotation;
+  double mass = 0.0;     // kg; 0 for a kinematic body (it does not give)
+  vec3 com;              // its centre of mass, world
+  vec3 inertia;          // principal moments about it, kg m^2 (0 for a kinematic body)
+  quat inertia_rotation; // their axes, world
+  material_id material = 0;
+  double friction = 0.0;   // its material's
+  std::uint32_t group = 0; // its collision group
 };
 
 struct ray_hit {
@@ -276,6 +302,33 @@ public:
   void add_torque(body_id id, const vec3 &torque);
   // An impulse (N·s) applied at the centre of mass now.
   void add_impulse(body_id id, const vec3 &impulse);
+
+  // --- contact with an outside solver (docs/MUJOCO.md, "Contact with the world") --------------
+
+  // The dynamic and kinematic bodies (a vehicle's chassis among them; not the static ones) whose
+  // bounding boxes meet the box [lo, hi], world, in id order. Empty on a backend without the
+  // query (the null backend).
+  std::vector<outside_body> bodies_in(const vec3 &lo, const vec3 &hi) const;
+  // A contact a solver outside the world resolved between body `id` and `by` (a body of the
+  // world standing for what the solver moves, such as a robot's proxy) over the coming step: the
+  // impulse it gave `id` (N s, world) through its centre of mass now and the angular impulse
+  // about that centre (N m s), applied now to a dynamic body (a kinematic or static one is not
+  // moved). The next step reports the touch as a contact event between the two (outside: true),
+  // added the first step it is given, persisted while it is given step after step, removed the
+  // step after it is not, as contact reporting asks; a plant that reads the step's contacts
+  // (dyn_chassis) sees it as any other. `point` is where it acted (world). Neither the touch's
+  // record nor the impulses are part of save(). Throws cvc::physics_error for a value that is
+  // not finite or an unknown id.
+  void add_outside_contact(body_id id, body_id by, const vec3 &impulse, const vec3 &angular_impulse,
+                           const vec3 &point);
+  // Whether a dynamic or kinematic body meets the other dynamic and kinematic bodies (the
+  // default) or only the static ones, from the next step on: a body that stands in for something
+  // an outside solver puts in contact with the world (a robot's proxy). Not part of save(), as
+  // the settings are not. The Jolt backend filters; one without the filter leaves it meeting all.
+  // Throws cvc::physics_error for an unknown or static body.
+  void set_meets_moving(body_id id, bool on);
+  // true for an unknown body.
+  bool meets_moving(body_id id) const;
   // Drive a kinematic body so it reaches this pose at the end of the next step. The
   // step moves it at the velocities that take it there in fixed_dt, so it pushes what
   // it passes, and state() reads those velocities after the step. If the step after
