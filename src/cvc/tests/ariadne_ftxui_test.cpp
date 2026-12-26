@@ -1737,6 +1737,130 @@ TEST(AriadneFtxui, TooltipShowsForTheFocusedWidget) {
   EXPECT_TRUE(t.shows("toggles the thing")) << t.screen;
 }
 
+// §10.2 a tooltip on a terminal: word-wrapped to the columns (the space a row breaks at dropped, a
+// word longer than a row cut, wide glyphs two cells), its own line breaks kept, at most the rows it
+// is given, the last of them then ending with the ellipsis. One that fits is one row, as written.
+TEST(AriadneFtxui, TooltipRowsWrapToTheColumns) {
+  using Rows = std::vector<std::string>;
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("toggles the thing", 78, 12, "..."),
+            Rows{"toggles the thing"});
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("the quick brown fox", 10, 12, "..."),
+            (Rows{"the quick", "brown fox"}));
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("one\ntwo three\r\n", 20, 12, "..."),
+            (Rows{"one", "two three"}));
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("abcdefghij", 4, 12, "..."), (Rows{"abcd", "efgh", "ij"}));
+  EXPECT_EQ(FtxuiBackend::tooltip_rows("aa bb cc dd ee ff", 5, 2, "..."), (Rows{"aa bb", "cc..."}));
+  // 日本語の文: two cells a glyph.
+  EXPECT_EQ(FtxuiBackend::tooltip_rows(
+                "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE6\x96\x87", 4, 12, "..."),
+            (Rows{"\xE6\x97\xA5\xE6\x9C\xAC", "\xE8\xAA\x9E\xE3\x81\xAE", "\xE6\x96\x87"}));
+}
+
+// §10.2 a long tooltip wraps to the terminal's columns on the rows that end at its last: all of it
+// shows and no row is wider than the screen, wherever the focused widget is, by each edge. Past
+// half the screen's rows its last row shown ends with the ellipsis. A short one is one row, as it
+// was. The check that failed before the wrap: "its last words show" (it was one row, cut at the
+// screen's right edge).
+TEST(AriadneFtxui, LongTooltipWrapsToTheTerminal) {
+  REQUIRE_FTXUI();
+  std::string tip = "Starts here.";
+  for (int i = 0; i < 10; ++i)
+    tip += " The quick brown fox jumps over the lazy dog.";
+  tip += " Ends here.";
+  struct Place {
+    const char *name;
+    int cols, rows;
+    float x, y; // the window's pos:, px (8 by 16 a cell)
+  };
+  const Place places[] = {{"top left", 80, 24, 0.0f, 16.0f},
+                          {"top right", 80, 24, 56.0f * 8.0f, 16.0f},
+                          {"bottom left", 80, 24, 0.0f, 19.0f * 16.0f},
+                          {"bottom right", 80, 24, 56.0f * 8.0f, 19.0f * 16.0f},
+                          {"wide", 132, 40, 100.0f * 8.0f, 30.0f * 16.0f}};
+  const auto lines = [](const std::string &screen) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= screen.size()) {
+      std::size_t nl = screen.find('\n', start);
+      if (nl == std::string::npos)
+        nl = screen.size();
+      std::string l = screen.substr(start, nl - start);
+      if (!l.empty() && l.back() == '\r')
+        l.pop_back();
+      out.push_back(l);
+      start = nl + 1;
+    }
+    return out;
+  };
+  for (const Place &p : places) {
+    SCOPED_TRACE(p.name);
+    Widget c = checkbox("Long", "long");
+    c.tooltip = tip;
+    Widget w = window("Edge", {c});
+    w.has_pos = true;
+    w.pos_x = p.x;
+    w.pos_y = p.y;
+    Term t(group({w}));
+    t.width = p.cols;
+    t.height = p.rows;
+    t.key("Tab");
+    t.draw();
+    EXPECT_TRUE(t.shows("Starts here.")) << t.screen;
+    EXPECT_TRUE(t.shows("Ends here.")) << "its last words show\n" << t.screen;
+    const std::vector<std::string> rows = lines(t.screen);
+    for (const std::string &r : rows)
+      EXPECT_LE(cvc::text::display_width(r), static_cast<std::size_t>(p.cols)) << r;
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, "Ends here.", x, y));
+    EXPECT_EQ(y, p.rows - 1) << "its last row is the screen's\n" << t.screen;
+    ASSERT_TRUE(find_cell(t.screen, "Starts here.", x, y));
+    EXPECT_EQ(x, 1) << "a cell of margin";
+    EXPECT_GT(p.rows - y, 2) << "on several rows\n" << t.screen;
+  }
+
+  // Narrow and short: half the screen's rows, the last ending with the ellipsis.
+  {
+    Widget c = checkbox("Long", "long");
+    c.tooltip = tip;
+    Term t(group({c}));
+    t.width = 40;
+    t.height = 12;
+    t.key("Tab");
+    t.draw();
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, "Starts here.", x, y)) << t.screen;
+    EXPECT_EQ(y, 12 - 6) << "half the screen's rows\n" << t.screen;
+    const std::vector<std::string> rows = lines(t.screen);
+    ASSERT_GE(rows.size(), 12u);
+    const std::string &last = rows[11];
+    const std::string trimmed = last.substr(0, last.find_last_not_of(' ') + 1);
+    EXPECT_TRUE(trimmed.size() >= 3 &&
+                (trimmed.compare(trimmed.size() - 3, 3, "\xE2\x80\xA6") == 0 ||
+                 trimmed.compare(trimmed.size() - 3, 3, "...") == 0))
+        << "the last row shown ends with the ellipsis\n"
+        << t.screen;
+    for (const std::string &r : rows)
+      EXPECT_LE(cvc::text::display_width(r), 40u) << r;
+  }
+
+  // A short tooltip: one row, at the screen's last row, a cell in.
+  {
+    Widget c = checkbox("A", "a");
+    c.tooltip = "toggles the thing";
+    Term t(group({c}));
+    t.key("Tab");
+    t.draw();
+    int x = 0, y = 0;
+    ASSERT_TRUE(find_cell(t.screen, "toggles the thing", x, y)) << t.screen;
+    EXPECT_EQ(x, 1);
+    EXPECT_EQ(y, t.height - 1);
+    EXPECT_FALSE(
+        find_cell(lines(t.screen)[static_cast<std::size_t>(t.height - 2)], "toggles", x, y))
+        << "one row\n"
+        << t.screen;
+  }
+}
+
 // §5.19 a group with on_click is one item: a click on its text is the group's, a click on its
 // button the button's; Tab reaches the group before its button, Enter fires it, and focus marks it
 // in a gutter column.
