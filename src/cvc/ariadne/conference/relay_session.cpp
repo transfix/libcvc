@@ -173,6 +173,8 @@ std::string relay_join_from_block(const Value &block, const std::string &doc_pat
   } else if (block.is_map()) {
     for (const Value::Entry &e : block.entries) {
       const std::string &k = e.first;
+      if (k.rfind("x-", 0) == 0)
+        continue; // ARIADNE_SPEC.md 2.4 an extension key: the reader ignores it
       if (k != "url" && k != "room" && k != "token" && k != "password" && k != "ca" &&
           k != "subscribe" && k != "optional")
         return "relay: unknown key '" + k +

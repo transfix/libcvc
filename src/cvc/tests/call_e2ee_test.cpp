@@ -21,6 +21,7 @@
 #include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/conference/room_net.h>
 #include <cvc/ariadne/term_graphics.h>
+#include <cvc/ariadne/value.h> // a relay: block
 #include <cvc/core/app.h>
 #include <cvc/net/call_token.h>
 #include <cvc/net/oidc.h>
@@ -709,6 +710,28 @@ TEST(CallE2ee, SealAndOpenAtTheEdges) {
   EXPECT_FALSE(b.e2ee->open(f3)) << "nothing opens after stop()";
   cvc::media_frame f4 = mic_frame("bob_2", 1);
   EXPECT_FALSE(b.e2ee->seal(f4)) << "nor seals";
+}
+
+// ARIADNE_SPEC.md 2.4 and 8.6: a relay: block's x- keys are extension keys, which the reader
+// ignores, as the schema allows them; any other key it does not take is refused.
+TEST(CallE2ee, ARelayBlocksExtensionKeysAreIgnored) {
+  const auto entry = [](const std::string &k, const std::string &v) {
+    cvc::ariadne::Value::Entry e;
+    e.first = k;
+    e.second.scalar = v;
+    return e;
+  };
+  cvc::ariadne::Value block;
+  block.kind = cvc::ariadne::Value::Kind::Map;
+  block.entries = {entry("url", "ws://127.0.0.1:1"), entry("room", "ops"),
+                   entry("x-note", "the lab's relay")};
+  cf::relay_join j;
+  EXPECT_EQ(cf::relay_join_from_block(block, "doc.ari", j), "");
+  EXPECT_EQ(j.url, "ws://127.0.0.1:1");
+  EXPECT_EQ(j.room, "ops");
+  block.entries.push_back(entry("rooom", "ops"));
+  EXPECT_NE(cf::relay_join_from_block(block, "doc.ari", j).find("unknown key 'rooom'"),
+            std::string::npos);
 }
 
 // S2: a call's token on a link that is not a call's is refused before anything is dialed.
