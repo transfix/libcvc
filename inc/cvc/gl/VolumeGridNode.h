@@ -80,7 +80,10 @@
 //                  Right step 1 and PageUp / PageDown 5 in the legacy), segment | stop (the
 //                  Segmentation tab's run, cvc/gl/VolumeGridSegmentation.h; stop also ends a
 //                  tile), and the contours' (VolumeGridContours.h: tile, close_curve, ...; with
-//                  the contours tool the first four act on the contours)
+//                  the contours tool the first four act on the contours). It waits, kept as
+//                  written, for the volume, then (all but stop) for the points and the session
+//                  the node names until data come in at their keys (taken or refused) or none
+//                  will (setSourceComing): a `segment` runs with the seeds it was opened with
 //   grid.segment.* the Segmentation tab: its parameters, rows and info (VolumeGridSegmentation.h)
 //   grid.objects, grid.contour.*, grid.tile.*   the contours' (VolumeGridContours.h)
 //   grid.busy, stoppable, progress, phase, status, stats.work_ms   the §1.9 job keys
@@ -146,6 +149,17 @@ public:
   const std::string &scope() const { return m_scope; }
   // The absolute state path grid.source.<which> ("volume", "points" or "session") names, or "".
   std::string sourcePath(const std::string &which);
+
+  // Whether data may still come at `path` (absolute, as sourcePath gives it), the key of the
+  // points or the session the node names, while no data have come in there. A request waits for
+  // them until data come or this says none will. Unset, they may: a request waits until the key
+  // is written. Asked on the owner thread at the start of a tick, before the keys are read, so
+  // a host whose data say they are done after they are written (a dataset: its outputs, then
+  // "ready") is never asked between the two. Ariadne's realizer sets it: a dataset's output comes
+  // only while the dataset loads.
+  void setSourceComing(std::function<bool(const std::string &path)> coming) {
+    m_sourceComing = std::move(coming);
+  }
 
   // The session as it stands: the session keys, the transfer function and the classes (what
   // grid.session holds).
@@ -218,6 +232,7 @@ private:
   void consumePick();
   void consumePointer();
   void runRequest(const std::string &request);
+  std::string awaitedSource(bool pointsComing, bool sessionComing);
   void cursorFrom(const std::string &base);
   bool voxelOf(const double world[3], std::array<std::int64_t, 3> &ijk) const;
   void rebuildOverlays();
@@ -230,6 +245,10 @@ private:
   std::string m_modelKey; // setModelKey; "" the grid's own <node>.transfer_function
   cvc::followed_key m_followVolume, m_followPoints, m_followSession;
   std::string m_waitingFor; // the status last said the node is waiting for a volume here
+  std::function<bool(const std::string &)> m_sourceComing; // setSourceComing
+  std::string m_pointsIn, m_sessionIn; // the source path data last came in at (taken or refused)
+  bool m_requestHeld = false;          // grid.request waits for a source (awaitedSource)
+  std::string m_heldFor;               // what the status last said a request waits for
   std::string m_volumesSignature; // what grid.volumes was last made from (the entries, their revs)
   bool m_seeded = false;    // the parameter keys have their defaults
   std::string m_sessionSignature;

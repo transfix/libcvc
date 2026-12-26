@@ -58,7 +58,9 @@
 // volume's histogram (for a slice_source read plane by plane, the middle z plane's, over the
 // file's range); it follows the volume as it changes. While a dataset the node follows is loading
 // the scene has work pending (RealizedScene::pending_work), so a host that waits for a settled
-// frame waits for the data.
+// frame waits for the data. A `request:` (grid.request) waits for the volume, then for the points
+// and the session the node names until they come in or their dataset ends without them, and the
+// scene has work pending meanwhile: `request: segment` runs with the seeds the document names.
 
 #ifndef CVC_GL_ARIADNE_VOLUME_GRID_NODES_H
 #define CVC_GL_ARIADNE_VOLUME_GRID_NODES_H
