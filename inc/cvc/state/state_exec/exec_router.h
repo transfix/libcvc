@@ -323,6 +323,9 @@ struct route_entry {
   /// send: never refused, never counted, and past max_pending_messages when it finds no waiter (a
   /// rehomed message).
   bool uncapped = false;
+  /// deliver: IO-1, the key's home closed it and its queue is drained: `value` is nil after done
+  /// (the receive gives nil), else the close's error, raised at the receive.
+  bool ended = false;
   /// adopt: the copies that have not answered yet, and whether one was taken.
   std::uint32_t outstanding = 0;
   bool taken = false;

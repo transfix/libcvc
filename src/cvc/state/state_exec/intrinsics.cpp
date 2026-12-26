@@ -1875,6 +1875,12 @@ std::string resolve_channel(intrinsics_context *ctx, const std::string &channel,
   if (granted_read_only)
     *granted_read_only = false;
   const std::string key = resolve_channel_key(ctx ? ctx->root_path : std::string(), channel);
+  // IO-1: `<key>#send` is where a sender parked on a full channel waits (channel_flow.h): the
+  // scheduler's own, so no program may send, receive, count or close on it.
+  if (detail::is_send_wait_key(key))
+    throw dsl_error("ValueError", "msg-*: '" + channel +
+                                      "' is the key a sender parked on a full channel waits on "
+                                      "(it ends in #send), which only the scheduler uses");
   // Only a private-by-prefix channel (not a '#'-runtime channel, not a '/'-global, non-empty root)
   // can carry a planted grant link; if one is planted, follow it to the granted target's key.
   if (ctx && ctx->root && !ctx->root_path.empty() && channel.find('#') == std::string::npos &&
@@ -1932,7 +1938,28 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
                            "' (add it to the channels: block, or relax lint.channels)");
 }
 
-value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> args) {
+// IO-1 (channel_flow.h): declare `key` to the scheduler when the context's document gave it a
+// capacity or a full policy (channel_policy::flow), before a send, a close or the stats read it.
+// A document that declares none costs one empty() check.
+void declare_flow(intrinsics_context *ctx, const std::string &key) {
+  if (!ctx->channels || ctx->channels->flow.empty())
+    return;
+  for (const auto &[k, policy] : ctx->channels->flow)
+    if (k == key) {
+      ctx->sched->declare_channel(key, policy);
+      return;
+    }
+}
+
+// {status "error" path reason <why>}: a send a channel refused (IO-1: closed or full), or the
+// key's home did (ingress full). `path` is the channel as the program named it.
+value_t refused_send(const std::string &path, const char *why) {
+  return make_dict({{"status", value_t(std::string("error"))},
+                    {"path", value_t(path)},
+                    {"reason", value_t(std::string(why))}});
+}
+
+value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
   expect_min(args, 2, "msg-send");
   require_root(ctx, "msg-send");
   auto &path = as_string(args[0], "msg-send");
@@ -1951,11 +1978,28 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
   std::string content_type = binary ? "application/octet-stream" : "text/plain";
   if (args.size() > 2)
     content_type = as_string(args[2], "msg-send");
-  // The node, made when absent so we can send to it, held with its chain across sendMessage
-  // (which reads its fullName()).
-  chain_pins pins(ctx->pin_scratch);
-  const state_ptr node = make_node(ctx, path, pins.get());
-  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/binary);
+  // IO-1: a channel with a policy or an end answers first. Closed or full (refuse) is refused
+  // before anything is sent on either bus or counted; full (wait) parks the sender below, once
+  // its message is made. A key with neither is open, after one check.
+  send_gate gate = send_gate::open;
+  if (ctx->sched) {
+    declare_flow(ctx, key);
+    gate = ctx->sched->check_send(key, payload.size());
+    if (gate == send_gate::closed)
+      return refused_send(path, "closed");
+    if (gate == send_gate::full)
+      return refused_send(path, "full");
+  }
+  int park_pid = -1;
+  if (gate == send_gate::park) {
+    park_pid = ctx->sched->current_pid();
+    if (park_pid < 0 || !can_await(args.context()))
+      throw dsl_error("RuntimeError",
+                      "msg-send: the channel '" + path +
+                          "' is full and waits for room (full: wait), and a send here can't "
+                          "wait (in a generator's body, a native function's call, or a lane "
+                          "that never parks)");
+  }
   // Update message counters on the currently executing process.
   process *proc = nullptr;
   if (ctx->sched && ctx->sched->current_process())
@@ -1969,6 +2013,61 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, std::span<const value_t> arg
     ctx->proc->message_count++;
     ctx->proc->message_bytes += payload.size();
   }
+  if (park_pid >= 0) {
+    // IO-1: parked behind the room a receive makes. Its message goes on the state bus only once
+    // it is admitted (admit, below), so a bus subscriber never sees one a close, a kill or the
+    // time limit drops. Its msg-send returns {status, path} once the message is queued, or
+    // closed at a close; with a time limit it waits at most what is left of it, and its process
+    // then ends time_limit_exceeded (the action lane's cap, 6.1).
+    //
+    // The node is made now, as a send makes it, and held with its chain and the context's root
+    // until the admission, which may come in another process's step (a data job holds its pins
+    // the same way).
+    auto pins = std::make_shared<cvc::pin_vector>(root_chain(ctx));
+    const state_ptr node = make_node(ctx, path, pins.get());
+    value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
+                                  {"path", value_t(path)},
+                                  {"content_type", value_t(content_type)},
+                                  {"payload", args[1]}}); // original value_t, binary preserved
+    value_t reply =
+        make_dict({{"status", value_t(std::string("delivered"))}, {"path", value_t(path)}});
+    send_admit_fn admit = [node, pins, content_type, binary](value_t &msg, value_t &ack) {
+      std::string status = "error";
+      std::string resolved;
+      try {
+        const value_t *body = field(msg, "payload");
+        const std::string &text = body ? as_string_or_bytes(*body, "msg-send") : std::string();
+        const auto result = node->sendMessage(text, content_type, /*hop_budget=*/64, binary);
+        status = result.status == cvc::state::send_message_result::status_kind::delivered
+                     ? "delivered"
+                     : "error";
+        resolved = result.resolved_path;
+      } catch (const std::exception &) {
+        // The state bus's send failed (an allocation): the scheduler's message still goes, as a
+        // send whose state-bus status is "error" does.
+      }
+      if (!resolved.empty()) {
+        set_field(msg, "path", value_t(resolved));
+        set_field(ack, "path", value_t(resolved));
+      }
+      set_field(msg, "status", value_t(status));
+      set_field(ack, "status", value_t(status));
+    };
+    process *proc_now =
+        ctx->sched->current_process() ? ctx->sched->current_process().get() : nullptr;
+    const std::optional<double> left =
+        proc_now ? proc_now->time_left(std::chrono::steady_clock::now()) : std::nullopt;
+    if (!ctx->sched->park_sender(park_pid, key, std::move(envelope), std::move(reply), left,
+                                 std::move(admit)))
+      throw std::runtime_error("cannot suspend process " + std::to_string(park_pid));
+    request_await(args.context(), {detail::send_wait_key(key), "msg-send", value_t()});
+    return nil_value();
+  }
+  // The node, made when absent so we can send to it, held with its chain across sendMessage
+  // (which reads its fullName()).
+  chain_pins pins(ctx->pin_scratch);
+  const state_ptr node = make_node(ctx, path, pins.get());
+  auto result = node->sendMessage(payload, content_type, /*hop_budget=*/64, /*binary=*/binary);
   const std::string status_str =
       result.status == cvc::state::send_message_result::status_kind::delivered ? "delivered"
                                                                                : "error";
@@ -2027,7 +2126,7 @@ value_t intrinsic_msg_recv(intrinsics_context *ctx, call_args args) {
   else if (ctx->proc)
     proc = ctx->proc.get();
 
-  return park_on_channel(ctx->sched, proc, pid, ch);
+  return park_on_channel(ctx->sched, proc, pid, ch, "msg-recv");
 }
 
 value_t intrinsic_msg_pending(intrinsics_context *ctx, std::span<const value_t> args) {
@@ -2037,6 +2136,76 @@ value_t intrinsic_msg_pending(intrinsics_context *ctx, std::span<const value_t> 
   enforce_channel_policy(ctx, raw, "msg-pending");  // §12 runtime enforcement (strict → throw)
   const std::string ch = resolve_channel(ctx, raw); // §12 chroot-scoped scheduler key
   return value_t(static_cast<int64_t>(ctx->sched->pending_message_count(ch)));
+}
+
+// (msg-close ch [code [reason]]) (IO-1, channel_flow.h): end the channel with room-stream-close's
+// code (done unless given) and reason. Receivers drain what is queued; then msg-recv gives nil
+// after done, and raises RuntimeError with the code and reason after any other code. Every
+// process parked on it wakes, and a later send returns {status "error" reason "closed"}. #t when
+// it was open, #f when it was closed already.
+value_t intrinsic_msg_close(intrinsics_context *ctx, std::span<const value_t> args) {
+  if (args.empty() || args.size() > 3)
+    throw dsl_error("TypeError",
+                    "msg-close: expected 1 to 3 arguments, got " + std::to_string(args.size()));
+  require_sched(ctx, "msg-close");
+  const std::string &raw = as_string(args[0], "msg-close");
+  enforce_channel_policy(ctx, raw, "msg-close");
+  bool granted_read_only = false;
+  const std::string key = resolve_channel(ctx, raw, &granted_read_only);
+  if (granted_read_only)
+    throw dsl_error("PermissionError", "msg-close: the channel '" + raw +
+                                           "' was granted read-only (mode: ro): this document "
+                                           "may receive on it, not close it");
+  if (key.find('#') != std::string::npos)
+    throw dsl_error("ValueError", "msg-close: '" + raw +
+                                      "' is a runtime channel (it has a '#'), which can't be "
+                                      "closed");
+  const std::string code = args.size() > 1 ? as_string(args[1], "msg-close") : "done";
+  if (!is_channel_close_code(code))
+    throw dsl_error("ValueError", "msg-close: the code '" + code +
+                                      "' is not one of done, refused, flow, gone, limit, error");
+  const std::string reason = args.size() > 2 ? as_string(args[2], "msg-close") : std::string();
+  declare_flow(ctx, key);
+  const int r = ctx->sched->close_channel(key, code, reason);
+  if (r < 0)
+    throw dsl_error("RuntimeError", "msg-close: the channel '" + raw +
+                                        "' is kept by another group (its home), so it can't be "
+                                        "closed from here");
+  return value_t(r == 1);
+}
+
+// (msg-stats ch) (IO-1): {queued bytes capacity unit full declared closed code reason}, and
+// {sent dropped refused waited senders} once the channel has a policy or an end; only
+// {queued remote #t} for a key another group keeps.
+value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 1, "msg-stats");
+  require_sched(ctx, "msg-stats");
+  const std::string &raw = as_string(args[0], "msg-stats");
+  enforce_channel_policy(ctx, raw, "msg-stats");
+  const std::string key = resolve_channel(ctx, raw);
+  declare_flow(ctx, key);
+  const channel_stats st = ctx->sched->get_channel_stats(key);
+  const auto count = [](std::uint64_t n) { return value_t(static_cast<int64_t>(n)); };
+  if (st.remote) // its policy and end are at its home: only its queue is known here
+    return make_dict({{"queued", count(st.queued)}, {"remote", value_t(true)}});
+  std::vector<std::pair<std::string, value_t>> out;
+  out.emplace_back("queued", count(st.queued));
+  out.emplace_back("bytes", count(st.bytes));
+  out.emplace_back("capacity", count(st.policy.capacity));
+  out.emplace_back("unit", value_t(std::string(st.policy.bytes ? "bytes" : "messages")));
+  out.emplace_back("full", value_t(std::string(to_string(st.policy.full))));
+  out.emplace_back("declared", value_t(st.declared));
+  out.emplace_back("closed", value_t(st.closed));
+  out.emplace_back("code", st.closed ? value_t(st.end.code) : value_t());
+  out.emplace_back("reason", st.closed ? value_t(st.end.reason) : value_t());
+  if (st.state) {
+    out.emplace_back("sent", count(st.sent));
+    out.emplace_back("dropped", count(st.dropped));
+    out.emplace_back("refused", count(st.refused));
+    out.emplace_back("waited", count(st.waited));
+    out.emplace_back("senders", count(st.senders));
+  }
+  return make_dict(std::move(out));
 }
 
 } // anonymous namespace
@@ -2120,6 +2289,8 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   reg("msg-send", intrinsic_msg_send);
   reg("msg-recv", intrinsic_msg_recv);
   reg("msg-pending", intrinsic_msg_pending);
+  reg("msg-close", intrinsic_msg_close); // IO-1
+  reg("msg-stats", intrinsic_msg_stats); // IO-1
 
   // Locks: with-lock, locks-held, lock-query, %lock-wait; set-priority, get-priority
   // (docs/STATE_EXEC_LOCKS.md)
@@ -2349,6 +2520,11 @@ std::optional<std::string> future_channel_of(const value_t &v) {
 }
 
 value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch) {
+  return park_on_channel(sched, proc, pid, ch, nullptr);
+}
+
+value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std::string &ch,
+                        const char *verb) {
   // A message that arrived before the park is returned without suspending: first the process inbox,
   // then the scheduler's per-channel pending queue.
   if (proc && !proc->inbox.empty()) {
@@ -2358,6 +2534,13 @@ value_t park_on_channel(scheduler_base *sched, process *proc, int pid, const std
   }
   if (const std::optional<value_t> pending = sched->pop_pending_message(ch))
     return *pending;
+  // IO-1: a closed channel, drained, gives nil after done and raises after any other code.
+  if (verb)
+    if (const channel_end *end = sched->channel_closed(ch)) {
+      if (end->code == "done")
+        return nil_value();
+      throw dsl_exception(channel_closed_error(verb, *end));
+    }
 
   // A park needs an ENCLOSING frame to receive the value deliver_to_receivers patches in. During
   // the native call the apply frame is on top of the stack; size 1 means it is the ONLY frame — a

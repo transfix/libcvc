@@ -48,6 +48,31 @@ std::optional<value_t> group_scheduler_ref::pop_pending_message(const std::strin
 std::size_t group_scheduler_ref::pending_message_count(const std::string &path) const {
   return bound_const(group_).pending_message_count(path);
 }
+bool group_scheduler_ref::declare_channel(const std::string &key,
+                                          const channel_flow_policy &policy) {
+  return bound(group_).declare_channel(key, policy);
+}
+send_gate group_scheduler_ref::check_send(const std::string &key, std::size_t bytes) {
+  return bound(group_).check_send(key, bytes);
+}
+bool group_scheduler_ref::park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                                      std::optional<double> seconds, send_admit_fn admit) {
+  return bound(group_).park_sender(pid, key, std::move(msg), std::move(reply), seconds,
+                                   std::move(admit));
+}
+int group_scheduler_ref::close_channel(const std::string &key, const std::string &code,
+                                       const std::string &reason) {
+  return bound(group_).close_channel(key, code, reason);
+}
+std::size_t group_scheduler_ref::release_channels(const std::string &prefix) {
+  return bound(group_).release_channels(prefix);
+}
+const channel_end *group_scheduler_ref::channel_closed(const std::string &key) const {
+  return bound_const(group_).channel_closed(key);
+}
+channel_stats group_scheduler_ref::get_channel_stats(const std::string &key) const {
+  return bound_const(group_).get_channel_stats(key);
+}
 std::vector<process_info> group_scheduler_ref::list_processes() const {
   return bound_const(group_).list_processes();
 }

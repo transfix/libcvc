@@ -63,6 +63,15 @@ public:
   int deliver_to_receivers(const std::string &path, const value_t &msg) override;
   std::optional<value_t> pop_pending_message(const std::string &path) override;
   std::size_t pending_message_count(const std::string &path) const override;
+  bool declare_channel(const std::string &key, const channel_flow_policy &policy) override;
+  send_gate check_send(const std::string &key, std::size_t bytes) override;
+  bool park_sender(int pid, const std::string &key, value_t msg, value_t reply,
+                   std::optional<double> seconds, send_admit_fn admit) override;
+  int close_channel(const std::string &key, const std::string &code,
+                    const std::string &reason) override;
+  std::size_t release_channels(const std::string &prefix) override;
+  const channel_end *channel_closed(const std::string &key) const override;
+  channel_stats get_channel_stats(const std::string &key) const override;
   std::vector<process_info> list_processes() const override;
   std::optional<process_info> get_process_info(int pid) const override;
   scheduler_stats get_stats() const override;

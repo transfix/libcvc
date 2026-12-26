@@ -1889,6 +1889,76 @@ TEST(Router, MS02_ASendWithNoWaiterIsTakenFromTheHomesQueue) {
   EXPECT_EQ(h.sched().pending_message_count(kMsKey), 0u);
 }
 
+// IO-1 (channel_flow.h): a receive in R served from H's queue (home_subscribe) makes room as a
+// local receive does: the sender parked on the key is admitted, and the bytes are counted down.
+TEST(Router, IO1_ARemoteReceiveOfAQueuedMessageAdmitsAParkedSender) {
+  rt_app a;
+  rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
+  ASSERT_TRUE(h.sched().declare_channel(kMsKey, {4, true, channel_full::wait}));
+  const int s1 = h.submit(rt_send(kMsKey, "abcd"));
+  h.pump();
+  ASSERT_EQ(h.outcome(s1), "sent");
+  const int s2 = h.submit(rt_send(kMsKey, "xy"));
+  h.pump();
+  ASSERT_EQ(h.state(s2), "waiting") << "a send past the byte capacity did not park";
+  const int w = r.submit(rt_recv(kMsKey));
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w), "abcd");
+  EXPECT_EQ(h.outcome(s2), "sent") << "the remote receive admitted no parked sender";
+  const channel_stats st = h.sched().get_channel_stats(kMsKey);
+  EXPECT_EQ(st.queued, 1u);
+  EXPECT_EQ(st.bytes, 2u);
+  EXPECT_EQ(st.senders, 0u);
+}
+
+// IO-1: a close at H answers the receivers that subscribed there from other groups, as it wakes
+// its own: nil after done, else a raise with the code and reason; and a receive elsewhere on a
+// drained key closed before it is answered at once.
+TEST(Router, IO1_ACloseReachesReceiversWaitingInOtherGroups) {
+  rt_app a;
+  rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
+  const std::string ended =
+      std::string("(if (is-null (msg-recv \"") + kMsKey + "\")) \"ended\" \"a message\")";
+  const int w1 = r.submit(ended);
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  ASSERT_EQ(r.state(w1), "waiting");
+  ASSERT_EQ(h.sched().close_channel(kMsKey, "done", ""), 1);
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w1), "ended") << "a done close did not reach the remote receiver";
+  const int w2 = r.submit(ended);
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w2), "ended") << "a receive after the close was not answered";
+
+  constexpr char kOther[] = "docs.h.k2";
+  const std::string raised2 = std::string("(try (msg-recv \"") + kOther +
+                              "\") (catch (RuntimeError e) (str-concat (get-attr e \"code\") "
+                              "\":\" (get-attr e \"reason\"))))";
+  const int w3 = r.submit(raised2);
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  ASSERT_EQ(r.state(w3), "waiting");
+  ASSERT_EQ(h.sched().close_channel(kOther, "limit", "too much"), 1);
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w3), "limit:too much");
+  const int w4 = r.submit(raised2);
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w4), "limit:too much");
+}
+
+// IO-1: msg-stats in a group that doesn't keep the key gives what is known there, its queue and
+// remote #t, and none of the home's policy or end (which would read as an open, undeclared one).
+TEST(Router, IO1_MsgStatsElsewhereGivesOnlyItsQueueAndRemote) {
+  rt_app a;
+  rt_node h(a.app, "h", {"docs.h"}, "h"), r(a.app, "r", {"docs.r"}, "r");
+  ASSERT_TRUE(h.sched().declare_channel(kMsKey, {4, false, channel_full::refuse}));
+  ASSERT_EQ(h.sched().close_channel(kMsKey, "gone", "left"), 1);
+  const int w = r.submit(std::string("(let ((s (msg-stats \"") + kMsKey +
+                         "\"))) (json-encode (list (get-attr s \"queued\") (get-attr s \"remote\") "
+                         "(try (get-attr s \"closed\") (catch (KeyError e) \"absent\")) "
+                         "(try (get-attr s \"capacity\") (catch (KeyError e) \"absent\")))))");
+  EXPECT_TRUE(rt_settle({&h, &r}));
+  EXPECT_EQ(r.outcome(w), R"([0,true,"absent","absent"])");
+}
+
 // MS-3: a receive in R on a key homed at H parks the process and subscribes at H; a send from S
 // then reaches H, which delivers it to R: R's process gets it once.
 TEST(Router, MS03_AReceiveElsewhereThenASendIsDeliveredOnce) {

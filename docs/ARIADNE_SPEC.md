@@ -912,14 +912,26 @@ has `channels:`. **Guide:** §8.
 
 **Schema:** `$defs/document/properties/channels`. **When:** load steps 5 and 11; start step 7.
 
-The message channels the document's programs use: each a name, or `{channel, shared, global}`.
+The message channels the document's programs use: each a name, or `{channel, shared, global,
+capacity, full}`.
 
 - At load, every program of the document (`init:`, the residents, `tests:`, `functions:`, key
   bindings and widget handlers) is checked for a channel it does not declare. Under `strict` a
   use refuses the load; under `warn` it warns; under `off` it warns unless `quiet`.
-- At run time, a program's `msg-send`, `msg-recv` and `msg-pending` on an undeclared channel
-  fail. Channels starting with `#` (the runtime's own), declared globals and channels a mount
-  grants are always allowed.
+- At run time, a program's `msg-send`, `msg-recv`, `msg-pending`, `msg-close` and `msg-stats` on
+  an undeclared channel fail. Channels starting with `#` (the runtime's own), declared globals and
+  channels a mount grants are always allowed.
+- `capacity:` is how much the channel holds: a whole number of messages (`256`, at most
+  1,048,576), or of payload bytes with a unit, `B`, `KiB`, `MiB` or `GiB` (`64KiB`, at most
+  1 GiB). `full:` is what a program's send finds when the channel is full: `drop` (the message is
+  dropped and counted), `refuse` (the send gives `{status "error" path reason "full"}`) or `wait`
+  (the sender waits for room). Either one gives the channel a policy, whose other half is the
+  undeclared rule's: 1024 messages, `drop`. A bad value of either warns, and the entry's whole
+  policy is left out, the good half too: the channel is declared with none. A `global:` entry's
+  policy is the application-root channel's. A document that uses `capacity:` or `full:` sets
+  `meta.min_libcvc` to a release that has them (one after 4.0.23): a reader older than that
+  doesn't know them, and its sends would never refuse or wait. §11.6 says what a send, a receive and a close
+  do with a policy.
 
 A document with no `channels:` is not checked. **Guide:** §8.
 
@@ -5117,6 +5129,8 @@ Each reads and writes one node with no other write between: not another program,
 | `(msg-send ch payload [content-type])` | sends `payload` (a string or bytes) on channel `ch`; gives `{status path}` |
 | `(msg-recv ch)` | the next message on `ch`, waiting for one if none is queued |
 | `(msg-pending ch)` | how many messages wait on `ch`, an int |
+| `(msg-close ch [code [reason]])` | ends `ch`; `#t` when it was open, `#f` when it was closed already |
+| `(msg-stats ch)` | `ch`'s queue, policy, counts and end, a dict |
 
 - A channel name resolves as §8.1's `channels:` says: one starting with `#` is the runtime's; one
   with a leading `/` is the application's (a declared global); any other is private to the
@@ -5134,6 +5148,45 @@ Each reads and writes one node with no other write between: not another program,
   that group published at the end of its last pump.
 - A program that is a single `msg-recv` call, standing in no other form, is an error: the call
   needs a form around it to take its value.
+- **A channel's capacity and full policy** (§8.1's `capacity:` and `full:`). A channel declares
+  none unless its entry gives one, and then keeps 1024 messages and drops a message past that.
+  When a `msg-send` finds no receiver waiting and no room:
+  - `drop` drops the message and counts it, and the send gives `{status path}` as usual;
+  - `refuse` gives `{status "error" path reason "full"}`, and nothing is sent;
+  - `wait` makes the sender wait, behind any sender already waiting, until a receive makes room
+    or the channel closes. `(ps)` shows such a sender waiting on `send <channel>`. A program with
+    a time limit (an action's `ariadne.limits.action_max_time`) waits at most what is left of it,
+    and then it ends as the time limit ends a program (`time_limit_exceeded`), which no `try`
+    catches.
+
+  A channel that is empty takes any one message, so a message larger than a byte capacity still
+  passes, alone. A document's policies hold from its load, at the execution group that keeps its
+  channels, whoever uses them: a channel it only receives on, or that only the host posts to, holds
+  its policy too. Only a program's send is refused or made to wait: a host's post, or a send from
+  another execution group, is dropped and counted when the channel is full.
+- **A channel's end** (`msg-close`). The code is one of `room-stream-close`'s: `done` (the
+  default), `refused`, `flow`, `gone`, `limit` or `error`; any other is a `ValueError`. A
+  runtime channel (`#`) can't be closed. After a close:
+  - receivers still take what was queued;
+  - then `msg-recv` gives nil after `done`, and after any other code raises `RuntimeError`
+    `msg-recv: <code>: <reason>`, with the fields `code` and `reason` (`the stream ended` when
+    the close gave none, as `room-stream-read`'s);
+  - every program waiting on the channel wakes, in another execution group too: a receiver as
+    above, a waiting sender with `{status "error" path reason "closed"}`, its message dropped;
+  - a send gives `{status "error" path reason "closed"}`.
+
+  A refused send's `path` is the channel as the program named it. `msg-close` of a channel whose
+  home is another execution group is a `RuntimeError`. A document's own channels open again,
+  with no policy until declared, when it is loaded again or unloaded: an end or a policy doesn't
+  outlive its document. A `global:` channel's stays.
+- `msg-stats` gives `queued`, `bytes` (the queued payloads' bytes), `capacity`, `unit`
+  (`"messages"` or `"bytes"`), `full`, `declared`, `closed`, `code` and `reason` (nil while
+  open); a channel with a policy or an end adds `sent`, `dropped`, `refused`, `waited` and
+  `senders` (waiting now). A channel whose home is another execution group gives `remote #t` and
+  only its `queued`, as `msg-pending` does.
+- A document with a channel that has a policy or an end, or a program waiting to send, can't be
+  moved to another process yet ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) SH17's move): the
+  move is refused, naming the channel.
 
 #### Waiting
 

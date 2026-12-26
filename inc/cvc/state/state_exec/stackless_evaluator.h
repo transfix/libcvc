@@ -309,6 +309,13 @@ bool deliver_await(evaluator_state &st, value_t msg);
 /// TimeoutError. False when the top frame doesn't wait.
 bool expire_await(evaluator_state &st);
 
+/// For the schedulers (IO-1, a channel closed with a code other than done): make the process
+/// parked on top of `st`'s stack raise `exc`, an exception value, at its next step instead of
+/// resuming. An await_call frame raises it at its call; a plain park (msg-recv's nil placeholder
+/// in the frame that called it) raises it from a frame pushed above that one. False when `st` has
+/// no frame.
+bool raise_at_park(evaluator_state &st, value_t exc);
+
 /// Synchronous stackless evaluator (Tier 2 — local contexts only).
 ///
 /// Uses an explicit stack of eval_frame objects instead of the C++ call stack.
