@@ -74,6 +74,10 @@ NodeDataSource prop_data_source(cvc::app &app, const std::string &prefix,
                                 const cvc::ariadne::SceneNode &n, const char *prop,
                                 const char *item, std::vector<std::string> *warnings);
 
+// Whether the dataset at `path` (absolute, through links: data.<name> or a store node) is loading:
+// fetching, unpacking, generating or decoding.
+bool dataset_loading(cvc::app &app, const std::string &path);
+
 // While a dataset among `sources` is loading, the scene has work in flight (out.pending_work), as
 // long as `node` lives.
 void wait_for_datasets(RealizedScene &out, cvc::app &app, std::weak_ptr<GraphicsNode> node,
