@@ -65,12 +65,15 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--relay-room",
                                        "--relay-ca",
                                        "--relay-credential"};
-constexpr const char *kBoolFlags[] = {"--no-mouse", "--ansi", "--net", "--no-browser",
-                                      "--no-saved-settings"};
+constexpr const char *kBoolFlags[] = {
+    "--no-mouse", "--ansi", "--net", "--no-browser", "--no-saved-settings", kProcAllowAnyFlag};
 
 bool is_general_flag(const std::string &a) {
   const std::string name = a.substr(0, a.find('='));
   for (const char *f : kValueFlags)
+    if (name == f)
+      return true;
+  for (const char *f : kProcValueFlags)
     if (name == f)
       return true;
   for (const char *f : kBoolFlags)
@@ -110,6 +113,8 @@ po::options_description describe(const std::vector<std::string> &extra_flags) {
   desc.add_options()("help,h", po::bool_switch());
   for (const char *f : kValueFlags)
     desc.add_options()(f + 2, po::value<std::string>());
+  for (const char *f : kProcValueFlags)
+    desc.add_options()(f + 2, po::value<std::string>());
   for (const char *f : kBoolFlags)
     desc.add_options()(f + 2, po::bool_switch());
   for (const std::string &f : extra_flags)
@@ -134,6 +139,8 @@ bool apply(const po::option &opt, HostOptions &o) {
     o.net.oidc.no_browser = true;
   } else if (a == "--no-saved-settings") {
     o.saved_settings = false;
+  } else if (a == kProcAllowAnyFlag) {
+    o.proc.allow_any = true; // a flag only: never a policy line (proc_host.h)
   } else if (!is_general_flag(a)) {
     o.extra_flags.push_back(a); // one of the runtime's own
   } else if (a == "--fps" || a == "--width" || a == "--height" || a == "--frames") {
@@ -240,6 +247,11 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.exec_policy = value;
+  } else if (a.rfind("--proc-", 0) == 0) {
+    if (std::string why = apply_proc_flag(o.proc, a, value); !why.empty()) {
+      o.error = why;
+      return false;
+    }
   } else if (a == "--python-path") {
     o.python_path.push_back(value);
   } else if (a == "--relay") {
@@ -469,7 +481,8 @@ std::string host_flags_help() {
          "                         (repeatable; pins I like --oidc-issuer)\n"
          "  --oidc-redirect-uri U  a browser page's redirect URI (default: the page's own URL)\n"
          "  --no-browser           never open a browser: sign-in uses a device code, and\n"
-         "                         open-url shows the URL instead\n"
+         "                         open-url shows the URL instead\n" +
+         proc_flags_help() +
          "  --python-path DIR      a scripting host (arix, ariglx): put DIR on the embedded\n"
          "                         Python's sys.path (repeatable)\n"
          "  --relay URL            join the relay at URL (grpc://, grpcs:// or ws://), as a\n"

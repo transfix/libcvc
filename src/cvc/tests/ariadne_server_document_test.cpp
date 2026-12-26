@@ -29,6 +29,7 @@
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/holon.h>  // the relay's holon, which runs the document's world (OW7b)
 #include <cvc/ariadne/loader.h> // LoadResult: the load hook that sets the room's rate
+#include <cvc/ariadne/proc_host.h> // a relay's client never reaches proc-* (IO-9a)
 #include <cvc/ariadne/scene_world.h>
 #include <cvc/ariadne/script_engine.h> // a client guest's engine (client_guests:)
 #include <cvc/ariadne/server_document.h>
@@ -1013,6 +1014,57 @@ TEST(ServerDocumentTest, AClientProgramHasNoWayOut) {
   }
   EXPECT_FALSE(doc.should_close()) << "(quit) is the document's, not a client's";
   EXPECT_EQ(value_at(app, "escaped"), "<absent>");
+}
+
+// ARIADNE_STDIO.md 5.10 (IO-9a, IO-P3): the relay's document runs programs when arisrv allows
+// them, and a client's program never does: not by name, not through apply, not by the name as a
+// string. Each is refused, nothing starts, and the relay runs the next program as before.
+TEST(ServerDocumentTest, AClientProgramNeverReachesProcRun) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("server.ari", R"(meta: { name: proc server, min_libcvc: 3.7.5 }
+server:
+  client_programs: { steps: 2000 }
+on_tick: |
+  (if (is-null (state-get "has"))
+      (state-set "has" (if (has? "proc-run") "yes" "no")))
+)");
+  cvc::app app;
+  ari::ProcHostConfig any;
+  any.allow_any = true; // the widest a host allows: it still never reaches a client
+  ASSERT_EQ(ari::enable_proc(app, any), "");
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  doc.load(path);
+  for (std::uint64_t t = 1; t <= 50 && value_at(app, "ui.docs.arisrv.has") == "<absent>"; ++t)
+    doc.step(t, t / 60.0);
+  EXPECT_EQ(value_at(app, "ui.docs.arisrv.has"), "yes") << "the relay's own document has it";
+
+  const char *const sources[] = {"(proc-run \"proc_echo\" (list \"print\" \"x\"))",
+                                 "(apply proc-run (list \"proc_echo\" (list \"print\" \"x\")))",
+                                 "(apply \"proc-run\" (list \"proc_echo\" (list \"print\" \"x\")))",
+                                 "(proc-run-async \"proc_echo\" (list \"print\" \"x\"))",
+                                 "(has? \"proc-run\")"};
+  int i = 0;
+  for (const char *src : sources) {
+    const auto r = run_client(doc, "p" + std::to_string(i++), src);
+    step_until_done(doc, {r});
+    ASSERT_TRUE(r->done) << src;
+    if (std::string(src).rfind("(has?", 0) == 0) { // a read-lane builtin: it answers, no
+      if (r->outcome.ok)
+        EXPECT_EQ(text(r->outcome.value), "#f") << src;
+      continue;
+    }
+    EXPECT_FALSE(r->outcome.ok) << src << " ran";
+    EXPECT_EQ(r->outcome.code, "failed") << src;
+  }
+  EXPECT_EQ(ari::proc_host_status(app).starts, 0u);
+  const auto after = run_client(doc, "p9", "(+ 1 2)");
+  step_until_done(doc, {after});
+  ASSERT_TRUE(after->done);
+  ASSERT_TRUE(after->outcome.ok) << after->outcome.code << ": " << after->outcome.message;
+  EXPECT_EQ(text(after->outcome.value), "3") << "the relay runs on";
 }
 
 // The refusals: a document that did not opt in, one that has not loaded, a program that does not

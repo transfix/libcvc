@@ -153,6 +153,43 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                    "-DARGS=--doc@@${_srv_tests}/echo_server.ari@@--bind-writes@@off@@${_srv_listen}"
                    -DSTATUS=2 "-DEXPECT1=publishes namespaces, which needs bound writes"
                    -P "${_srv_tests}/run_arisrv.cmake")
+  # proc-run on a relay (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a): the server document runs
+  # proc_echo through a bounded line and a `*` line and is refused a third call; arisrv warns of
+  # the `*` line before it listens and again at shutdown, says programs= in its relay up line, and
+  # logs each start (an unbounded one with its arguments), exit and refusal. --proc-allow-any is
+  # one more warning and programs=any; a --proc-* flag without --doc stops arisrv.
+  if(TARGET proc_echo)
+    set(_echo "$<TARGET_FILE:proc_echo>")
+    add_test(NAME arisrv_doc_proc_run
+             COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                     "-DARGS=--doc@@${_srv_tests}/proc_server.ari@@--set@@ui.docs.arisrv.proc_echo=${_echo}@@--proc-allow@@${_echo} print {word}@@--proc-allow@@${_echo} *@@${_srv_listen}"
+                     -DSTATUS=0
+                     "-DEXPECT1=\\[arisrv\\] WARNING: --proc-allow '[^'\n]*proc_echo[^'\n]* \\*': the server document [^\n]*proc_server\\.ari may run [^\n]* with any arguments; text that clients send can reach them unchecked"
+                     "-DEXPECT2=relay up [^\n]*\\| programs=2 lines, 1 unbounded"
+                     "-DEXPECT3=\\[arisrv\\] proc:1 start [^\n]*proc_echo[^\n]* \\(2 args\\) by ui\\.docs\\.arisrv pid [0-9]+ via [^\n]*print \\{word\\}\n"
+                     "-DEXPECT4=\\[arisrv\\] proc:2 start [^\n]*\\(2 args\\)[^\n]* via [^\n]*proc_echo[^\n]* \\* args: \"print\" \"two words\""
+                     "-DEXPECT5=\\[arisrv\\] proc:1 exit 0 after [0-9]+ ms"
+                     "-DEXPECT6=\\[arisrv\\] proc refused: no-such-tool \\(0 args\\) by ui\\.docs\\.arisrv: "
+                     "-DEXPECT7=proc_server: bounded.*proc_server: two words.*proc_server: refused"
+                     "-DEXPECT8=shutting down \\([^\n]*2 programs run, 1 through unbounded lines\\)"
+                     "-DEXPECT9=WARNING: --proc-allow '[^\n]*\\*'.*WARNING: --proc-allow '[^\n]*\\*'"
+                     -P "${_srv_tests}/run_arisrv.cmake")
+    add_dependencies(arisrv proc_echo)
+  endif()
+  add_test(NAME arisrv_doc_proc_allow_any
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--doc@@${_srv_tests}/quit_code.ari@@--proc-allow-any@@${_srv_listen}"
+                   -DSTATUS=3
+                   "-DEXPECT1=\\[arisrv\\] WARNING: --proc-allow-any: the server document [^\n]*quit_code\\.ari may run any program on this host, with any arguments; text that clients send can reach them unchecked"
+                   "-DEXPECT2=relay up [^\n]*\\| programs=any"
+                   "-DEXPECT3=shutting down \\([^\n]*0 programs run, 0 through unbounded lines\\)"
+                   "-DEXPECT4=WARNING: --proc-allow-any.*WARNING: --proc-allow-any"
+                   -P "${_srv_tests}/run_arisrv.cmake")
+  add_test(NAME arisrv_proc_needs_doc
+           COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                   "-DARGS=--proc-allow@@git status@@${_srv_listen}" -DSTATUS=2
+                   "-DEXPECT1=arisrv: --proc-allow: programs run only from a server document \\(--doc\\)"
+                   "-DREJECT=relay up" -P "${_srv_tests}/run_arisrv.cmake")
   # Clients' guests (client_guests:, G4) need the WebAssembly engine, which only arisrvx carries.
   add_test(NAME arisrv_doc_client_guests_need_arisrvx
            COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>

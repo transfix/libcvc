@@ -7487,6 +7487,23 @@ std::vector<HostRequirement> parse_requires(Ctx &ctx, const YAML::Node &n,
                      " — it cannot be granted (write https://host[:port])");
         }
       }
+      // ARIADNE_STDIO.md 5.10 {name: proc.run, programs: [...]}: the programs, or the host's lines
+      // as written, it asks to run.
+      if (const YAML::Node pg = e["programs"]) {
+        if (req.name != "proc.run")
+          ctx.warn("ari: " + where + "requires: '" + req.name +
+                   "' takes no programs: (only proc.run does) — they are ignored");
+        else if (pg.IsScalar())
+          req.programs.push_back(pg.Scalar());
+        else if (pg.IsSequence())
+          for (const YAML::Node &x : pg)
+            if (x.IsScalar())
+              req.programs.push_back(x.Scalar());
+        for (const std::string &x : req.programs)
+          if (proc_entry(x).empty())
+            ctx.warn("ari: " + where +
+                     "requires: proc.run: an empty program — it cannot be granted");
+      }
     }
     if (req.name.empty()) {
       ctx.warn("ari: " + where + "requires: entry with no name — ignored");
