@@ -935,6 +935,7 @@ AriRuntime::AriRuntime(SceneRenderer &view, CameraController &cam, ImGuiOverlay 
       out.realized = adapter->realized();
       out.source = view_->viewportManager().primary().name();
       out.anchor = false;
+      out.extra = sceneExtras_.lock(); // the host's own nodes in it (set_scene_extras)
       return true;
     }
     const GlSceneAdapter::OtherScene *s = adapter->other_scene(id);
@@ -1262,6 +1263,10 @@ void AriRuntime::set_world_thread(bool on) {
 ari::AppRuntime &AriRuntime::app_runtime() { return app_rt_; }
 cvc::gl::ImGuiBackend &AriRuntime::backend() { return backend_; }
 SceneViews &AriRuntime::views() { return *views_; }
+
+void AriRuntime::set_scene_extras(std::weak_ptr<const std::vector<SceneTaggedNode>> extras) {
+  sceneExtras_ = std::move(extras);
+}
 
 const RealizedScene *AriRuntime::realized() const {
   return static_cast<const GlSceneAdapter *>(scene_.get())->realized();

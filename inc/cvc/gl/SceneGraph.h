@@ -412,7 +412,18 @@ public:
   addGraphics(const std::string &name); // Empty graphics node for hierarchy
   bool hasGraphics(const std::string &name) const;
   void removeGraphics(const std::string &name);
+  // `name`'s node; failing that, the node an alias of that name stands for (setAlias).
   std::shared_ptr<GraphicsNode> getGraphics(const std::string &name);
+  // A second name for a node, which getGraphics resolves only when no node has that name itself:
+  // a camera's track: can follow "entity:ALPHA 1", which room_view keeps pointing at whichever
+  // entity_<id> node carries that name. The alias names the node by its name, not the node, so it
+  // finds a node built again under the same name, and nothing while there is none. It is not a
+  // node: hasGraphics, removeGraphics and getAllGraphics do not see it. Setting an alias again
+  // points it elsewhere; clearAlias drops it (an alias that is not set is no error).
+  void setAlias(const std::string &alias, const std::string &name);
+  void clearAlias(const std::string &alias);
+  // The name `alias` stands for, or "" when it is not set.
+  std::string aliasTarget(const std::string &alias) const;
   std::shared_ptr<GraphicsNode> getGraphicsRoot() { return m_graphicsRoot; }
   std::shared_ptr<GridNode> getGridNode() { return m_gridNode; }
   std::shared_ptr<AxisNode> getAxisNode() { return m_axisNode; }
@@ -663,6 +674,7 @@ private:
   // Multi-object graphics system (includes both geometry and volume graphics)
   std::shared_ptr<GraphicsNode> m_graphicsRoot; // Root node for all graphics
   std::map<std::string, std::shared_ptr<GraphicsNode>> m_graphicsNodes; // Flat lookup by name
+  std::map<std::string, std::string> m_aliases;   // setAlias: alias -> the name it stands for
   std::shared_ptr<NullGraphicNode> m_nullGraphic; // Placeholder when scene is empty
 
   // World-bounds tracking: the grid box GROWS to follow a node that moves out of

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cvc/ariadne/bind.h> // read_or: the main camera's track target
 #include <cvc/ariadne/conference/room_avatar.h>
 #include <cvc/ariadne/conference/room_entities.h>   // the entities' identities and pids
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_roster
@@ -29,6 +30,7 @@
 #include <cvc/physics/pose_tracker.h>    // pose_matrix
 #include <cvc/world/world_geometry.h>    // a ground's terrain
 #include <initializer_list>
+#include <iterator> // std::next
 #include <limits>
 #include <set>
 #include <utility>
@@ -162,6 +164,10 @@ room_view::~room_view() {
     remove_marker(_avatars.begin()->first);
   for (const auto &kv : _entity_built)
     _view.scene().removeGraphics(entity_node_id(kv.first));
+  for (const auto &kv : _entity_aliases) // the names, as far as they still name ours
+    if (_view.scene().aliasTarget(kv.first) == kv.second)
+      _view.scene().clearAlias(kv.first);
+  _entity_tagged->clear(); // a holder of the list (AriRuntime's extras) sees no node of ours
   if (_entity_view && _view.scene().getGraphics(_entity_view->implicit_id()))
     _view.scene().removeGraphics(_entity_view->implicit_id()); // the entities at scale
   // _lod_cache goes with the members: it cancels its queued builds and waits for a running one.
@@ -890,6 +896,7 @@ void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
     _heads.erase(rc::entity_pid(it->first));
     _entity_names.erase(rc::entity_pid(it->first));
     it = _entity_built.erase(it);
+    _entity_dirty = true;
   }
   // The entity view: the room's entities at scale, as a scene draws its own world's.
   if (!_models)
@@ -926,9 +933,17 @@ void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
     _entity_view->set_entities(sg, *_models, infos);
   }
   std::set<std::uint64_t> followed = followed_entity_ids(_app, _prefix);
-  for (const rc::room_entity &e : entities.entities())
+  // The main camera following one by its name (entity_alias) follows it as by its node id.
+  const std::string track = cvc::ariadne::read_or<std::string>(
+      _app, cvc::ariadne::resolve_bind(_prefix, "viewers.main.camera.track.target"), "");
+  const std::string head = entity_alias("");
+  const std::string by_name = track.rfind(head, 0) == 0 ? track.substr(head.size()) : "";
+  for (const rc::room_entity &e : entities.entities()) {
     if (!_self.empty() && e.driver == _self)
       followed.insert(e.id); // the vehicle this client drives
+    if (!by_name.empty() && e.name == by_name)
+      followed.insert(e.id);
+  }
   _entity_view->promote(_view.renderer(), followed);
   for (const std::uint64_t id : shown) {
     rc::room_entity fallback;
@@ -937,8 +952,10 @@ void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
     const rc::room_entity &e = found ? *found : fallback;
     const std::string node = entity_node_id(id);
     if (!_entity_view->drawn_as_node(id)) { // drawn by the entity view's meshes
-      if (_entity_built.erase(id))
+      if (_entity_built.erase(id)) {
         sg.removeGraphics(node);
+        _entity_dirty = true;
+      }
       _entity_posed.erase(id);
       _heads.erase(rc::entity_pid(id));
       _entity_names.erase(rc::entity_pid(id));
@@ -981,6 +998,7 @@ void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
       }
       _entity_built[id] = key;
       _entity_posed.erase(id); // a node built again starts unposed
+      _entity_dirty = true;    // another node: the tagged list holds the old one
     }
     cvc::physics::pose p;
     if (!entities.pose(id, p))
@@ -1011,6 +1029,62 @@ void room_view::update_entities(const cvc::ariadne::entity_playout &entities) {
     _entity_view->pose(k, m);
   }
   _entity_view->draw();
+  sync_entity_addresses(entities);
+}
+
+void room_view::set_entity_tags(std::vector<std::string> tags) {
+  if (tags == _entity_tags)
+    return;
+  _entity_tags = std::move(tags);
+  _entity_dirty = true;
+}
+
+void room_view::sync_entity_addresses(const cvc::ariadne::entity_playout &entities) {
+  namespace rc = cvc::ariadne::conference;
+  SceneGraph &sg = _view.scene();
+  // The names: entity:<name> on each own node's entity_<id> (the lower id of two of one name).
+  std::map<std::string, std::string> aliases;
+  for (const auto &kv : _entity_built) {
+    const rc::room_entity *e = entities.find(kv.first);
+    if (e && !e->name.empty())
+      aliases.emplace(entity_alias(e->name), entity_node_id(kv.first));
+  }
+  for (const auto &kv : _entity_aliases) {
+    const auto now = aliases.find(kv.first);
+    // Gone, or another node's now; cleared only while it still names ours.
+    if ((now == aliases.end() || now->second != kv.second) && sg.aliasTarget(kv.first) == kv.second)
+      sg.clearAlias(kv.first);
+  }
+  for (const auto &kv : aliases)
+    if (sg.aliasTarget(kv.first) != kv.second)
+      sg.setAlias(kv.first, kv.second);
+  _entity_aliases = std::move(aliases);
+  // The tags: each own node's, with its team.
+  for (const auto &kv : _entity_built) {
+    const rc::room_entity *e = entities.find(kv.first);
+    const int team = e ? e->team : 0;
+    const auto was = _entity_teams.find(kv.first);
+    if (was == _entity_teams.end() || was->second != team) {
+      _entity_teams[kv.first] = team;
+      _entity_dirty = true;
+    }
+  }
+  for (auto it = _entity_teams.begin(); it != _entity_teams.end();)
+    it = _entity_built.count(it->first) ? std::next(it) : _entity_teams.erase(it);
+  if (!_entity_dirty)
+    return;
+  _entity_dirty = false;
+  _entity_tagged->clear();
+  if (_entity_tags.empty())
+    return; // untagged: in every view, as before
+  for (const auto &kv : _entity_built) {
+    SceneTaggedNode t;
+    t.id = entity_node_id(kv.first);
+    t.tags = _entity_tags;
+    t.tags.push_back("team" + std::to_string(_entity_teams[kv.first]));
+    t.node = sg.getGraphics(t.id);
+    _entity_tagged->push_back(std::move(t));
+  }
 }
 
 entity_view_stats room_view::entity_stats() const {

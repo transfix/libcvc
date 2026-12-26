@@ -75,6 +75,7 @@
 #include <cvc/ariadne/humanoid_skin.h>          // humanoid_skin: a character over it
 #include <cvc/ariadne/section.h>                // section_stamp
 #include <cvc/gl/ariadne/entity_view.h>         // the entities at scale
+#include <cvc/gl/ariadne/scene_tagged.h>        // entity_tagged: the entities' nodes, tagged
 #include <cvc/lod/select.h>                     // quality_preset
 #include <cvc/physics/types.h>      // vec3
 #include <map>
@@ -226,6 +227,27 @@ public:
   // `room_entities`): one mesh per archetype, the nearest 8 and the one this client drives (or a
   // camera follows) promoted to nodes of their own.
   void update_entities(const cvc::ariadne::entity_playout &entities);
+  // Each entity drawn as a node of its own is addressed by its name too: update_entities keeps
+  // the SceneGraph alias "entity:<name>" (entity_alias, SceneGraph::setAlias) on its
+  // entity_<id> node, so a camera's track: "entity:ALPHA 1" follows that vehicle across the
+  // relay's rebuilds of its world, which give it another id. The alias goes when the node goes
+  // (the entity leaves, or is drawn at scale again) or the entity takes another name; of two
+  // entities with one name, the lower id has it. Past 32 entities, one the main camera's
+  // track.target names this way is promoted to a node of its own, as entity_<id> is.
+  static std::string entity_alias(const std::string &name) { return "entity:" + name; }
+  // The view tags its entities' own nodes carry (default none: they are untagged, in every
+  // viewport, and override: reaches them only by id). With TAGS, each entity_<id> node is listed
+  // in entity_tagged with TAGS plus "team<N>", its team (team0 when it has none set), for a
+  // host to hand to AriRuntime::set_scene_extras: a viewport's show: / hide: and override: then
+  // reach them by tag. The batch drawn at scale (`room_entities`, past 32 of them) is never
+  // tagged: a transform: override would scale the batch, the positions in it too.
+  void set_entity_tags(std::vector<std::string> tags);
+  // The entities' own nodes with their tags ({id: entity_<id>, tags, node}), none without
+  // set_entity_tags; built again when the nodes or their teams change, and emptied when this view
+  // goes (the list outlives it only as long as a holder keeps it).
+  std::shared_ptr<const std::vector<SceneTaggedNode>> entity_tagged() const {
+    return _entity_tagged;
+  }
   // The entities drawn as nodes of their own right now, by id.
   std::vector<std::uint64_t> entity_ids() const;
   // What the entity view drew in the last update_entities.
@@ -353,6 +375,15 @@ private:
   std::map<std::uint64_t, std::string> _entity_built;
   std::map<std::uint64_t, std::array<double, 16>> _entity_posed;
   std::map<std::string, std::string> _entity_names;
+  // Their names as SceneGraph aliases (entity_alias -> entity_<id>), as last set; the tags their
+  // nodes carry, each one's team as tagged, and the tagged list (rebuilt when _entity_dirty).
+  std::map<std::string, std::string> _entity_aliases;
+  std::vector<std::string> _entity_tags;
+  std::map<std::uint64_t, int> _entity_teams;
+  std::shared_ptr<std::vector<SceneTaggedNode>> _entity_tagged =
+      std::make_shared<std::vector<SceneTaggedNode>>();
+  bool _entity_dirty = false;
+  void sync_entity_addresses(const cvc::ariadne::entity_playout &entities);
   // The vehicle models fitted for the entities (made with the first one that has a model look).
   std::shared_ptr<vehicle_model_cache> _models;
   // The entities at scale (entity_view.h), made again when the playout's revision moves.

@@ -426,7 +426,10 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     # A relay: block's entities: true (ARIADNE.md §9.8.3): arisrv runs four vehicles
     # (src/arisrv/tests/vehicles_watch_server.ari), and arigl, joined from its document's block
     # with --relay and never in the room, draws them (relay_entities_view.h): the relay sends a
-    # watcher every entity on the pose stream, and arigl's log says how many it draws.
+    # watcher every entity on the pose stream, and arigl's log says how many it draws. The client
+    # document's viewports address them: one tracks "entity:BRAVO 1" (the parked one, by name)
+    # and looks where it stands, and their override: entries reach them by the tags entities and
+    # team1 (viewers.<view>.override_nodes).
     foreach(_scheme IN LISTS _stream_schemes)
       add_test(NAME arisrv_vehicles_watch_arigl_${_scheme}
                COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
@@ -438,6 +441,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen --relay-arg=127.0.0.1:0
                        --client-only --client-env=SDL_AUDIODRIVER=dummy --timeout 100
                        "--client-expect=relay: drawing 4 of the room's entities"
+                       "--client-expect=vehicles_watch: track entity:BRAVO 1 looks at"
                        "--client-expect=vehicles_watch: ok" --client-arg=--frames
                        --client-arg=1200 --client-arg=--png
                        "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/vehicles_watch_${_scheme}.png"

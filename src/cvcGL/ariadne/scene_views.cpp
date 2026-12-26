@@ -291,6 +291,7 @@ struct SceneViews::View {
   // override: entries in order: a node id, a tag, or "*" (everything), and its look.
   std::vector<std::pair<std::string, Look>> overrides;
   std::vector<Entry> entries; // ... resolved to props, this frame
+  long override_nodes = -1;   // the nodes they reached, as last written (.override_nodes)
   std::unordered_map<vtkProp *, VolumeProp> volumes;
   bool own_eye = true; // its camera is not the main view's
   std::unordered_set<std::string> warned; // override: entries already warned about
@@ -549,6 +550,14 @@ bool in_view(const std::vector<std::string> &tags, const std::vector<std::string
   if (has_any(tags, hide))
     return false;
   return show.empty() || has_any(tags, show);
+}
+
+// The tagged nodes a view of a scene walks for its show: / hide:, override: and framing: its
+// realized scene's, then those the host draws into it itself (SceneSlot::extra). Either is null
+// when there are none.
+using TaggedList = std::vector<RealizedScene::TaggedNode>;
+std::array<const TaggedList *, 2> tagged_lists(const RealizedScene *rs, const TaggedList *extra) {
+  return {rs ? &rs->nodes : nullptr, extra};
 }
 
 void collect(const std::shared_ptr<GraphicsNode> &n, std::unordered_set<vtkProp *> &out,
@@ -855,13 +864,17 @@ void add_shown(const GraphicsNode &n, bool subtree, double out[6], bool &any) {
 // one) is let in but gives no bounds: a view whose nodes wait for their data (a volume_grid's
 // planes, before the app's volume is there) frames once they show. False when none has any.
 // `matched`, when given, counts the nodes let in, with bounds or not.
-bool shown_bounds(const RealizedScene &rs, const std::vector<std::string> &show,
-                  const std::vector<std::string> &hide, double out[6], int *matched = nullptr) {
+bool shown_bounds(const RealizedScene *rs, const TaggedList *extra,
+                  const std::vector<std::string> &show, const std::vector<std::string> &hide,
+                  double out[6], int *matched = nullptr) {
+  const std::array<const TaggedList *, 2> lists = tagged_lists(rs, extra);
   std::vector<std::pair<const GraphicsNode *, bool>> outs; // node, subtree
-  for (const RealizedScene::TaggedNode &t : rs.nodes)
-    if (!t.tags.empty() && !in_view(t.tags, show, hide))
-      if (std::shared_ptr<GraphicsNode> n = t.node.lock())
-        outs.emplace_back(n.get(), t.subtree);
+  for (const TaggedList *list : lists)
+    if (list)
+      for (const RealizedScene::TaggedNode &t : *list)
+        if (!t.tags.empty() && !in_view(t.tags, show, hide))
+          if (std::shared_ptr<GraphicsNode> n = t.node.lock())
+            outs.emplace_back(n.get(), t.subtree);
   const auto left_out = [&outs](const GraphicsNode *n, bool subtree) {
     for (const auto &[o, osub] : outs) {
       if (o == n) {
@@ -877,17 +890,19 @@ bool shown_bounds(const RealizedScene &rs, const std::vector<std::string> &show,
     return false;
   };
   bool any = false;
-  for (const RealizedScene::TaggedNode &t : rs.nodes) {
-    if (t.tags.empty() || !in_view(t.tags, show, hide))
-      continue;
-    std::shared_ptr<GraphicsNode> n = t.node.lock();
-    if (!n || left_out(n.get(), t.subtree))
-      continue;
-    if (matched)
-      ++*matched;
-    if (n->isVisibleInHierarchy())
-      add_shown(*n, t.subtree, out, any);
-  }
+  for (const TaggedList *list : lists)
+    if (list)
+      for (const RealizedScene::TaggedNode &t : *list) {
+        if (t.tags.empty() || !in_view(t.tags, show, hide))
+          continue;
+        std::shared_ptr<GraphicsNode> n = t.node.lock();
+        if (!n || left_out(n.get(), t.subtree))
+          continue;
+        if (matched)
+          ++*matched;
+        if (n->isVisibleInHierarchy())
+          add_shown(*n, t.subtree, out, any);
+      }
   return any;
 }
 
@@ -1621,9 +1636,11 @@ void SceneViews::update(double dt) {
   SceneSlot mainSlot;
   if (scenes_ && scenes_("", mainSlot) && mainSlot.realized && mainSlot.realized->has_main_view) {
     std::unordered_set<vtkProp *> out;
-    for (const RealizedScene::TaggedNode &t : mainSlot.realized->nodes)
-      if (!in_view(t.tags, mainSlot.realized->main_show, mainSlot.realized->main_hide))
-        collect(t.node.lock(), out, t.subtree);
+    for (const TaggedList *list : tagged_lists(mainSlot.realized, mainSlot.extra.get()))
+      if (list)
+        for (const RealizedScene::TaggedNode &t : *list)
+          if (!in_view(t.tags, mainSlot.realized->main_show, mainSlot.realized->main_hide))
+            collect(t.node.lock(), out, t.subtree);
     main_hidden_.assign(out.begin(), out.end());
     if (!main_start_tag_)
       if (vtkRenderer *r = view_->renderer()) {
@@ -1637,7 +1654,7 @@ void SceneViews::update(double dt) {
       double b[6];
       bool ok = false;
       if (!mainSlot.realized->main_show.empty())
-        ok = shown_bounds(*mainSlot.realized, mainSlot.realized->main_show,
+        ok = shown_bounds(mainSlot.realized, mainSlot.extra.get(), mainSlot.realized->main_show,
                           mainSlot.realized->main_hide, b);
       if (!ok)
         if (vtkRenderer *r = view_->renderer()) {
@@ -1710,10 +1727,13 @@ void SceneViews::prepare(View &v, double dt) {
   const RealizedScene *rs = slot.realized;
   // What it leaves out: the tagged nodes its show: / hide: rule out, and the chrome.
   v.hidden.clear();
-  if (rs && (!v.show.empty() || !v.hide.empty()))
-    for (const RealizedScene::TaggedNode &t : rs->nodes)
-      if (!in_view(t.tags, v.show, v.hide))
-        collect(t.node.lock(), v.hidden, t.subtree);
+  const std::array<const TaggedList *, 2> tagged = tagged_lists(rs, slot.extra.get());
+  if (!v.show.empty() || !v.hide.empty())
+    for (const TaggedList *list : tagged)
+      if (list)
+        for (const RealizedScene::TaggedNode &t : *list)
+          if (!in_view(t.tags, v.show, v.hide))
+            collect(t.node.lock(), v.hidden, t.subtree);
   // A slice view leaves out the volume_slice nodes on the other two axes, with their overlays:
   // seen edge-on, each would only draw a line across its own.
   const bool slice_view = v.start.mode == "slice" && v.camera.empty();
@@ -1725,28 +1745,40 @@ void SceneViews::prepare(View &v, double dt) {
   // How it restyles the rest: each override: entry's look on the props of the nodes it names (by
   // id or tag, with their subtrees), in order; a transform applies in the named node's frame.
   v.entries.clear();
+  long reached = 0; // the nodes its entries reach, one per entry and node ("*" not counted)
   for (const auto &o : v.overrides) {
     Entry e;
     e.look = o.second;
     e.all = o.first == "*";
-    if (!e.all && rs)
-      for (const RealizedScene::TaggedNode &t : rs->nodes) {
-        if (t.id != o.first && std::find(t.tags.begin(), t.tags.end(), o.first) == t.tags.end())
-          continue;
-        std::shared_ptr<GraphicsNode> n = t.node.lock();
-        if (!n)
-          continue;
-        std::array<double, 16> frame;
-        identity(frame.data());
-        if (o.second.has_xform)
-          if (vtkSmartPointer<vtkMatrix4x4> w = n->getWorldTransform())
-            std::copy(w->GetData(), w->GetData() + 16, frame.begin());
-        std::unordered_set<vtkProp *> props;
-        collect(n, props, t.subtree);
-        for (vtkProp *p : props)
-          e.props.emplace(p, frame); // an outer named node's frame wins over one inside it
-      }
+    if (!e.all)
+      for (const TaggedList *list : tagged)
+        if (list)
+          for (const RealizedScene::TaggedNode &t : *list) {
+            if (t.id != o.first && std::find(t.tags.begin(), t.tags.end(), o.first) == t.tags.end())
+              continue;
+            std::shared_ptr<GraphicsNode> n = t.node.lock();
+            if (!n)
+              continue;
+            ++reached;
+            std::array<double, 16> frame;
+            identity(frame.data());
+            if (o.second.has_xform)
+              if (vtkSmartPointer<vtkMatrix4x4> w = n->getWorldTransform())
+                std::copy(w->GetData(), w->GetData() + 16, frame.begin());
+            std::unordered_set<vtkProp *> props;
+            collect(n, props, t.subtree);
+            for (vtkProp *p : props)
+              e.props.emplace(p, frame); // an outer named node's frame wins over one inside it
+          }
     v.entries.push_back(std::move(e));
+  }
+  // That count, beside its camera (<scene prefix>.viewers.<view>.override_nodes), when it changes:
+  // a document sees its override: reach what it names (nodes that arrive late, a relay's vehicles).
+  if (!v.overrides.empty() && reached != v.override_nodes) {
+    v.override_nodes = reached;
+    ari::write<std::string>(sg.appContext(),
+                            sg.getStatePrefix() + ".viewers." + v.name + ".override_nodes",
+                            std::to_string(reached));
   }
   // Its volumes, which a view from a camera of its own draws as its own eye needs.
   v.own_eye = v.camera != "main";
@@ -1853,7 +1885,7 @@ void SceneViews::prepare(View &v, double dt) {
       bool wait = false;
       if (!own) {
         int matched = 0;
-        if (v.show.empty() || !rs || !shown_bounds(*rs, v.show, v.hide, b, &matched)) {
+        if (v.show.empty() || !shown_bounds(rs, slot.extra.get(), v.show, v.hide, b, &matched)) {
           wait = matched > 0;
           if (!wait) {
             r->ComputeVisiblePropBounds(b);

@@ -6048,7 +6048,7 @@ windows:
 | `show` | Tags, as a list or one string (`show: "sim debug"`). The view draws the untagged nodes and the nodes that carry one of these tags. When unset, it draws every tag. |
 | `hide` | Tags the view leaves out, whatever `show` says. |
 | `bind` | A state key whose value is the tag list to show (space- or comma-separated), read every frame. Use it for a layers menu: a widget writes the key, and the view follows. |
-| `mode` | Its own camera's mode: `orbit` (the default), `fly`, `map` (top-down, framed on what the view shows), `track` with `track: <node id>`, or `slice` (straight down one axis, below). (`camera: map` and the other mode names still mean the mode.) |
+| `mode` | Its own camera's mode: `orbit` (the default), `fly`, `map` (top-down, framed on what the view shows), `track` with `track: <node id>`, or `slice` (straight down one axis, below). (`camera: map` and the other mode names still mean the mode.) `track:` also takes `entity:<name>`, a vehicle a `relay:` block's `entities: true` draws, by its name (§9.8.3): it follows that vehicle whatever id the relay gives it. |
 | `axis` | With `mode: slice`, the axis it looks down: `x`, `y` or `z`, or a view's name, `xy` (z), `xz` (y) or `zy` (x). `axis: { bind: <key> }` reads it from a state key every frame, so one view follows a switch. Defaults to `z`. |
 | `camera` | Draw from a named camera instead of its own: one the scene declares (`scene: cameras:`, below), or `main`, the main view's. |
 | `scene` | The scene it shows: a `scenes:` entry's name (below). Unset (or `""`): the document's `scene:`. |
@@ -6174,10 +6174,14 @@ untagged mesh_lab's skeleton without its surface, and `hide: [surface]` drops ev
 surface and keeps its skeleton. A view with a `show:` list that names neither leaves a mesh_lab
 out, as it would any tagged node. A view that names tags to show is framed on the nodes it lets
 in, so it waits until one of them has bounds: `show: [skeleton]` is framed on the skeleton once
-the run has made one, not on what else the view held before.
+the run has made one, not on what else the view held before. Nodes the host draws into the scene
+itself carry tags too, and the views treat them as the scene's own: the vehicles a `relay:`
+block's `entities: true` draws are tagged `entities` and `team<N>` (§9.8.3).
 
 **Overrides.** `override:` restyles nodes in one view only. Each entry names a node id, a tag, or
-`"*"` (everything), and sets any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
+`"*"` (everything); a relay's vehicles (§9.8.3) by their node ids (`entity_<id>`) or tags
+(`entities`, `team<N>`), not by `entity:<name>`, which only a camera's `track:` takes. It sets
+any of `drawstyle` (`surface`, `wireframe`, `points`), `opacity`,
 `color`, `line_width` and `point_size` (`material: { color, opacity }` spells the same fields), and
 on a volume `transfer_function` (*Volumes in views*, below).
 What an entry does not set stays as the node has it, its own `material: { opacity }` included
@@ -6196,6 +6200,11 @@ to the ones before it field by field:
 
 An entry with `mode: replace` starts over from the node's own look: the entries before it no longer
 apply to the nodes it covers (`"*"`'s included), and the ones after it add to it as usual.
+
+Each frame the view counts the nodes its entries reach, one for each entry and node it names
+(`"*"` is not counted), and writes the count to `viewers.<view>.override_nodes`, beside its
+camera, when it changes: a document or a test sees an entry reach nodes that arrive later, such
+as a relay's vehicles.
 
 An entry's `transform: { position, rotation, scale }` moves, turns and scales what it covers in
 that view, spelled and composed as a node's `transform:` is (§5.4, Transforms: rotation in
@@ -11009,6 +11018,10 @@ relay:
     `entity_<id>` in the main scene (past 32 of them they are drawn at scale under
     `room_entities`, the nearest 8 as nodes of their own), with its name floating over it in the
     main view only.
+  - Their names, teams and looks are tree state, the room's `conf.rooms.<room>.entities`
+    section; their poses are not. A server program with a read scope (`host.read_scope`, §9.8.5)
+    must let its watchers read that section, or they draw the vehicles unnamed (`~e<id>`), as
+    `team0`, in one colour, and `track: "entity:<name>"` finds none.
   - The relay sends a watcher every entity, wherever it is, at the rate it sends a participant
     the entities near it: the cost grows with the world's vehicles (12 are cheap, thousands are
     not). There is no area of interest for a watcher yet.
@@ -11024,9 +11037,35 @@ relay:
     `relay: <name>: entities: is for the document's own relay: block; ...` (so does a document
     `arigl` runs as the shell's application under `$CVC_ARIGL_GALLERY`).
   - The first frame that draws any, `arigl` logs `relay: drawing N of the room's entities`.
-  - Not in yet: following a vehicle by its name (callsign) from a viewport's `track:`, and tags
-    on the vehicles' nodes, so a viewport's `show:` and `override:` (a map's own scale for them)
-    cannot single them out.
+  - A document addresses them as it does its own nodes:
+    - **By name.** Each vehicle's `entity_<id>` node is also `entity:<name>` (its callsign, as the
+      relay's world names it: `ALPHA 1`), so a viewport follows one with
+      `track: "entity:ALPHA 1"` (or the main camera, `viewers.main.camera.track.target`). The
+      name holds across the relay's rebuilds of its world, which give the vehicle another id.
+      It is an alias of the node, not a node: it finds nothing while that vehicle is not drawn
+      as a node of its own (it has left, or is one of the batch past 32), and the camera waits
+      there until it is. Of two vehicles with one name the lower id has it. Past 32, the one the
+      main camera follows by name is drawn as a node of its own, as `entity_<id>` would be.
+    - **By tag.** Each vehicle's node carries the view tags `entities` and `team<N>`, its team
+      (`team0` when its world sets none), so a viewport's `show:` and `hide:`, its `override:`,
+      and the scene's `main_view:` reach them as they do tagged nodes of the document's scene
+      (§5.18). A map draws them larger with
+      `override: { entities: { transform: { scale: 14 } } }`, and `hide: [team2]` leaves one
+      side out. As for any tagged node, a viewport that names tags to `show:` draws the vehicles
+      only when it names `entities` (or their team) among them. The batch drawn at scale past 32
+      vehicles (`room_entities`) is not tagged: a `transform:` override on it would scale the
+      whole batch, the positions in it too. So past 32, tags reach only the vehicles drawn as
+      nodes of their own (the nearest few, and one a camera follows); every view draws the batch,
+      whatever its `show:` and `hide:`, and no `override:` but `"*"` restyles it (a `"*"`
+      `transform:` scales the positions in it too).
+    - A viewport whose `show:` names only the vehicles' tags is framed once, as any view is: if
+      it is framed before the first vehicle arrives, it is framed on the rest of what it shows.
+      Give a map its framing (`range:`, or a `track:`) when the vehicles may come late.
+    - Their callsigns float over them in the main view, whatever its `main_view:` hides.
+    - `arigl`'s conference mode gives the vehicles it draws their `entity:<name>` names but no
+      tags, so a conference document's `show:` lists draw them as before. A world link (§9.8.10)
+      tags the vehicles it draws only for a document whose `relay:` block asked for
+      `entities: true`.
 - **Mounted applications** (a `mounts:` entry, a shell's catalog; libcvc 4.0.13,
   transfix/libcvc#1683). An application's own `relay:` block is joined as it opens, before its
   `state:` and `init:`, and left as it closes. Where the connection comes from follows its
@@ -11152,9 +11191,12 @@ def scope(principal):                 # sync and quick
   - a delete of each subtree it could read and no longer can (a node above a path it can still
     read stays);
   - then one snapshot of what it can newly read.
-- **Not scoped.** Conference media and avatar poses are link-level, not tree state, so they are not
-  scoped. A blob a client fetches by its digest is not checked either; a client learns a digest
-  only from an entry it may read.
+- **Not scoped.** Conference media and avatar and entity poses are link-level, not tree state, so
+  they are not scoped. The room's entities' names, teams and looks are tree state
+  (`conf.rooms.<room>.entities`): a scope that leaves them out leaves a `relay:` block's
+  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A blob a
+  client fetches by its digest is not checked either; a client learns a digest only from an entry
+  it may read.
 - **Rules.**
   - It needs `host.authenticate`. Without it, a program fails to start, and `arisrvx check` reports
     it.

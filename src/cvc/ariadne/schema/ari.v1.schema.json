@@ -2739,7 +2739,7 @@
         },
         "track": {
           "$ref": "#/$defs/scalar",
-          "description": "With mode: track, the id of the node the camera follows."
+          "description": "With mode: track, the id of the node the camera follows, or entity:<name>, a vehicle a relay: block with entities: true draws, by its name (callsign)."
         },
         "azimuth": {
           "type": "number",
