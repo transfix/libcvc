@@ -5746,8 +5746,9 @@ own command line's argument (§5.6, *A mounted document's own command line*): a 
 mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
-`AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
-`net` in `requires:`.
+`AriRuntime.enable_net_allow([...])` in Python). A relay's server document is no different:
+`arisrv --doc server.ari --net-allow https://cvcpkg.org` (arisrvx too) turns it on for that
+document only. A document that loads from the network lists `net` in `requires:`.
 
 **cvcpkg packages.** For a `cvcpkg://` source the host:
 1. asks the registry (`CVCPKG_URL`, else `https://cvcpkg.org`) for the package's newest
