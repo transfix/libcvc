@@ -992,10 +992,11 @@ gives back as now; `follow_front` does the rest.
 `post_focus_lost` posts, through `post_input`, a `KeyUp` for every key in `keys_held_` (the
 document's `on_key:` sees it, and routing passes it on through `keys_down_`) and a `ui`-marked
 `KeyUp` for every key of `keys_down_` the document never saw. It clears `escape_down_` and
-`escape_since_`, and empties the held list as now. It leaves `pointer_app_`: a button held as the
-window loses the focus still sends its release here, and that is the application's the button went
-down over (spec 8.3, `on_pointer:`; it was cleared until CV10's BK2 gave the call its first host).
-It runs on the host thread, outside a pump, as `post_input` does.
+`escape_since_`, and empties the held list as now. It leaves `pointer_app_`: the release of a
+button held as the window loses the focus is the application's the button went down over, where the
+host hears of it (spec 8.3, `on_pointer:`; it was cleared until CV10's BK2 gave the call its first
+host). A browser page hears nothing of a button let go over another tab, so there the drag lasts
+until the next click. It runs on the host thread, outside a pump, as `post_input` does.
 
 **`write_frame_clock`** (17811-17854). For each ticking mount the text it should hold is
 `keys_held_text_` while `takes_keys_now(sub)`, else `[]`; it is written when it differs from

@@ -1780,10 +1780,12 @@ when the page becomes hidden. The browser pad checked by hand and recorded. Test
   with the keys. SDL's emscripten backend turns the page's blur and `visibilitychange` into the same
   events, so arigl-web needs no script of its own. One it cannot see: SDL takes its browser window
   to have the focus as it makes it, so for a page loaded behind another, `SdlInput::attach` reports
-  the loss and `poll` watches for the page's first focus. A window VTK made
-  (`$CVCGL_SDL_WINDOW=0`) reports neither.
+  the loss, and `poll` watches for the page's first focus and takes SDL's word for none before it. A
+  window VTK made (`$CVCGL_SDL_WINDOW=0`) reports neither.
 - *A drag outlives the window's focus:* `post_focus_lost` no longer forgets which application a
-  button went down over (SH20 5.3 had it do so), so the button's release still reaches it.
+  button went down over (SH20 5.3 had it do so), so the button's release still reaches it. Still to
+  do: SDL's browser backend hears nothing of a button let go over another tab, and holds it down
+  for SDL, ImGui, the camera and the drag alike until the next click.
 - *An unfocused window reads no gamepad at all:* arigl hands `set_gamepad` none, so the walking
   user's stick stops too. SDL drops a gamepad's new presses in the background but keeps one already
   held as it was, which left a held stick walking behind another window.

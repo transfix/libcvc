@@ -250,7 +250,7 @@ bool SdlInput::attach(vtkRenderWindow *host) {
     sdlWindowInteractor_ = iren;
     sdlSink_ = iren->addSink([this](const SDL_Event &e) {
       InputEvent ie;
-      if (to_input(e, ie))
+      if (to_input(e, ie) && !too_early(ie))
         keys_.push_back(std::move(ie));
     });
     focus_at_attach(host->GetGenericWindowId());
@@ -393,7 +393,7 @@ std::vector<InputEvent> SdlInput::poll() {
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
     InputEvent ie;
-    if (to_input(e, ie))
+    if (to_input(e, ie) && !too_early(ie))
       out.push_back(std::move(ie));
   }
 #endif

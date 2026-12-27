@@ -19329,8 +19329,9 @@ void Runtime::post_focus_lost() {
   }
   m_->escape_down_ = false; // a hold of Escape ends
   m_->escape_since_ = -1.0;
-  // A button held stays held (pointer_app_): its release still comes here, and it is the
-  // application's the button went down over.
+  // A button held stays held (pointer_app_): its release, where the host still hears of it, is the
+  // application's the button went down over. A browser page hears nothing of a button let go over
+  // another tab, and the next click ends that drag.
 }
 
 bool Runtime::key_capture_pending() const { return m_->key_capture_pending(); }

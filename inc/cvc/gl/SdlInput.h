@@ -108,6 +108,11 @@ private:
   // the start, so the page's first focus is no event of SDL's, and poll() watches for it.
   bool awaitPageFocus_ = false;
   void focus_at_attach(void *sdlWindow);
+  // Until then SDL's word that the window gained the focus is wrong: it says so as it makes the
+  // window, and again when a page nobody has clicked is uncovered.
+  bool too_early(const InputEvent &e) const {
+    return awaitPageFocus_ && e.kind == InputEvent::Kind::FocusGained;
+  }
 };
 
 } // namespace gl

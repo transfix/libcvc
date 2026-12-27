@@ -16,7 +16,9 @@
 //   4. behind another tab the page is hidden, and both are emptied there; in front again, the
 //      gamepad's readings come back;
 //   5. a page loaded behind another tab, which never had the focus, reads no gamepad until it is
-//      in front.
+//      in front;
+//   6. nor does a page in sight that never had the focus, covered and uncovered again, until it has
+//      it.
 //
 // What the document prints (Module.print) is captured from the console. Exit status 0 when every
 // step passes.
@@ -139,6 +141,8 @@ const pad = {id: 'A pad for a test (STANDARD GAMEPAD)', index: 0, connected: tru
              mapping: 'standard', timestamp: 1, axes: [0, 0, 0, 0],
              buttons: Array.from({length: 17}, () => ({pressed: false, touched: false, value: 0}))};
 navigator.getGamepads = () => [pad, null, null, null];
+if (location.search.includes('unfocused')) // a page in sight beside the window in use
+  document.hasFocus = () => !!window.__focused;
 window.__pad = (axes, buttons) => {
   pad.axes = axes;
   pad.buttons = pad.buttons.map((b, i) => {
@@ -252,6 +256,30 @@ try {
   const got = await until('the stick is read once the page is in front', async () =>
     (first = await held()).endsWith(PUSHED), 15000).catch(() => false);
   step(got, `the stick is read once the page is in front: ${first}`);
+
+  // 6. In sight without the focus, then covered and uncovered.
+  const quiet = async what => {
+    await sleep(1500);
+    const now = await held();
+    step(now !== '' && !now.includes('LeftX'), `${what}: ${now}`);
+  };
+  await page.send('Page.navigate', {url: `${ORIGIN}/pad/?src=main.ari&unfocused`});
+  await until('the page runs its document without the focus', async () =>
+    (await evaluate('window.ariadneWeb && ariadneWeb.state')) === 'running');
+  await evaluate('__pad([-0.5, 0, 0, 0], [0])');
+  await quiet('a page in sight without the focus reads no gamepad');
+  await browser.send('Target.activateTarget', {targetId: other.result.targetId});
+  await until('the unfocused page is hidden', async () =>
+    (await evaluate('document.visibilityState')) === 'hidden', 15000);
+  await browser.send('Target.activateTarget', {targetId: target.id});
+  await page.send('Page.bringToFront');
+  await until('the unfocused page is shown', async () =>
+    (await evaluate('document.visibilityState')) === 'visible', 15000);
+  await quiet('nor once it is uncovered');
+  await evaluate('window.__focused = true, 0');
+  const then = await until('the stick is read once the page has the focus', async () =>
+    (first = await held()).endsWith(PUSHED), 15000).catch(() => false);
+  step(then, `the stick is read once the page has the focus: ${first}`);
 } catch (e) {
   step(false, e.message);
 }
