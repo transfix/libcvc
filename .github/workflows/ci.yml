@@ -3242,7 +3242,7 @@ jobs:
     name: sanitizers / ${{ matrix.name }}
     # A pull request from a branch of this repository runs these lanes on its self-hosted sanitizer
     # runners (label libcvc-noble: two incus containers on prettyhatemachine, Ubuntu 24.04 with
-    # gcc 13 and clang 18, 8 CPUs and 16 GiB each, below the host's own work in CPU priority) while
+    # gcc 13 and clang 18, 8 CPUs and 32 GiB each, below the host's own work in CPU priority) while
     # the repository variable LIBCVC_SELF_HOSTED, a comma-separated list of lane families with no
     # spaces, names `sanitizers`. On the account's hosted runners they queued 10-15 hours
     # (2026-12-20: the hosted pool ran its 40 jobs all day). Pushes (master, ci/full/**, tags) and
