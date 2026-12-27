@@ -54,6 +54,20 @@ endif()
 # canvas_bench (plain main()): the canvas builder's work and time a frame (ARIADNE_CANVAS.md 13.4,
 # CV1b): times printed, never asserted.
 add_executable(canvas_bench canvas_bench.cpp)
+# Tierwall's arena kernel (docs/roadmap/ARIADNE_CANVAS_CV10.md 7.9, BK1): the rules, the step, the
+# codec and the levels. Built without FMA contraction, as the kernel's sources are.
+add_executable(arena_test arena_test.cpp)
+add_executable(arena_levels_test arena_levels_test.cpp)
+if(NOT MSVC)
+  set_source_files_properties(arena_test.cpp arena_levels_test.cpp
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(arena_test.cpp arena_levels_test.cpp
+                              PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+# arena_bench (plain main()): the arena step's time with 8 balls, 96 bricks and 4 paddles, and a
+# 16-step replay (ARIADNE_CANVAS_CV10.md 10.4, BK1): times printed, never asserted.
+add_executable(arena_bench arena_bench.cpp)
 add_executable(ariadne_settings_test ariadne_settings_test.cpp)
 add_executable(ariadne_term_graphics_test ariadne_term_graphics_test.cpp)
 add_executable(ariadne_media_test ariadne_media_test.cpp)
@@ -361,6 +375,8 @@ add_executable(physics_replay_test physics_replay.cpp) # plain main(); see ../CM
 cvc_setup_physics_replay(physics_replay_test)
 add_executable(plant_gate_test plant_gate.cpp) # plain main(), as physics_replay_test
 cvc_setup_physics_replay(plant_gate_test)
+add_executable(arena_gate_test arena_gate_test.cpp) # plain main(), as plant_gate_test
+cvc_setup_physics_replay(arena_gate_test)
 add_executable(world_identity_golden_test world_identity_golden_test.cpp) # plain main()
 cvc_setup_world_golden(world_identity_golden_test)
 add_executable(permissive_libs_test permissive_libs_test.cpp) # plain main(); see ../CMakeLists.txt
@@ -610,6 +626,9 @@ set(TEST_TARGETS
   ariadne_canvas_test
   ariadne_canvas_geometry_test
   canvas_bench
+  arena_test
+  arena_levels_test
+  arena_bench
   ariadne_settings_test
   ariadne_term_graphics_test
   ariadne_media_test
@@ -755,6 +774,7 @@ set(TEST_TARGETS
   physics_parity_test
   physics_replay_test
   plant_gate_test
+  arena_gate_test
   world_identity_golden_test
   permissive_libs_test
   physics_pose_tracker_test
@@ -1221,6 +1241,19 @@ target_link_libraries(ariadne_canvas_geometry_test
     GTest::gtest_main
 )
 target_link_libraries(canvas_bench PRIVATE cvc)
+target_link_libraries(arena_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(arena_levels_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(arena_bench PRIVATE cvc)
 # It reads and (with CVC_UPDATE_GOLDEN=1) writes its goldens in src/cvc/tests/data/canvas-goldens.
 target_compile_definitions(ariadne_canvas_geometry_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
@@ -3924,6 +3957,9 @@ add_test(NAME ariadne_canvas_test_no_color
          COMMAND ariadne_canvas_test --gtest_filter=AriadneCanvasTerminal.*)
 set_tests_properties(ariadne_canvas_test_no_color PROPERTIES ENVIRONMENT "NO_COLOR=1")
 cvc_discover_tests(ariadne_canvas_geometry_test)
+# arena_test's bot runs (test 7) play 10 minutes at 60, 120 and 240 Hz.
+cvc_discover_tests(arena_test PROPERTIES TIMEOUT 900)
+cvc_discover_tests(arena_levels_test)
 cvc_discover_tests(ariadne_settings_test)
 cvc_discover_tests(ariadne_term_graphics_test)
 cvc_discover_tests(ariadne_media_test)
@@ -4552,6 +4588,11 @@ set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS physics_replay_test)
 add_test(NAME plant_gate_test COMMAND plant_gate_test ${CVC_PLANT_GATE_TRACE})
 set_tests_properties(plant_gate_test PROPERTIES SKIP_RETURN_CODE 77)
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS plant_gate_test)
+# arena_gate_test (plain main()): the Tierwall kernel against its checked-in trace, the chain of
+# every step's hash at 60, 120 and 240 Hz every 120 ticks, and copies decoded mid-run
+# (ARIADNE_CANVAS_CV10.md 7.8, BK1). `arena_gate_test --record <trace>` records it.
+add_test(NAME arena_gate_test COMMAND arena_gate_test ${CVC_ARENA_GATE_TRACE})
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS arena_gate_test)
 # world_identity_golden_test (plain main()): every spec in data/world_identity_golden.json makes
 # its recorded id and digests (docs/roadmap/WORLD_IDENTITY.md section 4.4).
 add_test(NAME world_identity_golden_test COMMAND world_identity_golden_test
@@ -4582,6 +4623,10 @@ endif()
 # on a build that did not do what its case expects (ARIADNE_CANVAS.md 13.4, CV1b).
 add_test(NAME canvas_bench_smoke COMMAND canvas_bench --smoke)
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS canvas_bench)
+# arena_bench (plain main()): --smoke runs each case briefly and fails when the scene is not what
+# it claims (8 balls, 4 paddles, 96 bricks, no K-limit stop) (ARIADNE_CANVAS_CV10.md 10.4, BK1).
+add_test(NAME arena_bench_smoke COMMAND arena_bench --smoke)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS arena_bench)
 # relay_world_bench: --smoke runs one small scenario (20 kinematic vehicles, 2 people, 1 s) and
 # fails on implausible numbers, so the bench can't rot between real runs; 77 without yaml-cpp.
 if(TARGET relay_world_bench)

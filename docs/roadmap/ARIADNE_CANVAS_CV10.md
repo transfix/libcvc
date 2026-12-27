@@ -1105,6 +1105,7 @@ starts 5% faster than the last, capped at 80% of the maximum.
   240 Hz; a copy decoded from a snapshot mid-run must step to the same hashes. It is a plain
   `main()`, as `plant_gate_test` is, since googletest has no wasm build
   (`src/cvc/CMakeLists.txt:3792-3796`).
+  *As built, the hashes are pinned as a chain every 120 ticks (15, BK1's as-built note).*
 - **Its wiring in CI.** The physics-wasm job builds a physics-only libcvc with
   `-DCVC_BUILD_TESTS=OFF -DCVC_BUILD_PHYSICS_REPLAY=ON` (`ci.yml:408-416`), builds only the named
   targets (`--target physics_replay_test plant_gate_test`, `ci.yml:420`) and runs each by name
@@ -1169,6 +1170,7 @@ bool decode(std::string_view, state &, std::string *why);       // fuzzed
 - **Bots.** A bot's input is computed in the step from the state: the target is the x where the
   soonest ball coming down to its lane meets its line, side walls folded in by reflection; the
   axis is `clamp((target - x) * gain, -1, 1)` quantized to 64ths.
+  *As built, the bots aim each return at a column instead (15, BK1's as-built note).*
 - **The plant.** `plant: kinematic` selects this step, keeping the shape of
   `plant_host.use(sim, "kinematic" | "humvee")` (`docs/PHYSICS_API.md:1029-1050`), so a Jolt
   plant can be chosen by name later (11.2).
@@ -1755,10 +1757,64 @@ Tests, `arena_test.cpp`:
 17. Four bots and a recorded input script with joins, a leave, a stall and a pause, two levels,
     36,000 ticks, hashed every step against pinned hashes at 60, 120 and 240 Hz; a copy decoded
     mid-run steps to the same hashes; natively, and as wasm in `physics-wasm` with the wiring of
-    7.8.
+    7.8. *As built, the hashes are pinned as a chain every 120 ticks (BK1's as-built note).*
 
 Fuzzers: `fuzz_arena_snapshot` and `fuzz_arena_level` through `cvc_add_fuzzer`, each with its smoke
 ctest (`src/cvc/tests/fuzz/CMakeLists.txt:23-38`). Bench: `arena_bench`, recorded.
+
+*As built, BK1 (2026-12-27):*
+- *Files:* `inc/cvc/ariadne/arena.h`, the whole public API; `src/cvc/ariadne/arena_step.cpp`,
+  `arena_levels.cpp`, `arena_codec.cpp` and `arena_internal.h`; the tests and bench above, and
+  the two fuzzers.
+- *The API at a glance:* `rules` and `build_rules(r, &why)`; `state`, plain and trivially
+  copyable, and `initial_state(r, tick)`; `inputs` (`player_input`, `control_event`) and
+  `step(r, s, in, events)`; `hash(s)`; `encode_dyn`, `encode_bricks` and `decode_leaves` (or the
+  one-string `encode` and `decode`), then `validate_state(r, s, &why)`; `level_for`,
+  `generate_level`, `check_level` and `parse_level_rows`; `make_pid`. All pure; no statics.
+- *Readings:* BK1's three digests are beside this file: `ARIADNE_CANVAS_CV10_BK1_RULES.md` (the
+  step; readings A1-A44), `..._BK1_LEVELS.md` (the generator) and `..._BK1_INFRA.md` (the codec,
+  the gate and the wiring). Their readings are taken as written (`arena.h:19-24`), A9 decided as
+  below. Those that change or extend this design visibly:
+  - a control event carries its pid as text (`pid_text`, at most 63 bytes) and a stamp, and
+    `player_input.player` is the seat number, which the state maps to the pid (A1);
+  - a seat's `launch_used` makes one held press launch or spend the goalie's rescue once (A6);
+  - the initial state is attract (A2); `start: play` is the host stamping a join at once;
+  - a join in attract mode sends every attract bot away, not only the joiner's (A3);
+  - a game over with no player seated restarts itself, so an all-bot game never ends (A4);
+  - an auto pause has `paused_by` 0, and a player seated again starts the countdown (A5);
+  - only joiners answered "full" wait, sorted by pid and capped at 12, and a `watch` frees a
+    seated player's seat at once, with no hold (A26);
+  - `dyn` carries a ring of the last 16 applied control events, never cleared, with a total
+    count, not 6.6's "applied since the last snapshot": `arena_world` must send only the
+    entries newer than the previous snapshot (A34);
+  - `inputs.tick` must be the state's tick + 1, asserted in debug builds (A39);
+  - `bot_gain` is 2.0 (A8);
+  - the speed-up timer of 3.8 and 7.9 does not exist: a ball speeds up by `ball_gain` every
+    `ball_gain_every` brick hits, and a level by `level_gain` (7.7);
+  - a control event's pid is checked as `make_pid` checks it, and any other is ignored;
+  - `build_rules` refuses, beyond the digest's 2.2, `brick_w` or `brick_h` under `2 * ball_r`
+    (a split's balls start at the cell's centre), a held ball past the walls (the goalie's or
+    an upper paddle's half-width under `ball_r`, or under `2 * ball_r` with `serve_balls: 2`),
+    and `level_cap_share` over 1.
+- *The bots aim (A9), replacing 7.9's centring bot* (`arena.h`, `detail::bot_drive`): to the
+  column with the most breakable bricks (ties: nearest the target, then the lower column),
+  `u_aim = dx / (dy * angle_k)` (dx, dy from the target to its lowest breakable brick) clamped
+  to [0.15, 0.75] with the sign of `dx`, and the paddle goes to `target - u_aim * (hw + r)`; the
+  bounds are the rules' `bot_aim_min` and `bot_aim_max`. A centring bot returned balls
+  vertically, and a vertical ball could loop between paddle and ceiling for good.
+- *The gate* checks a trace checked in, `src/cvc/tests/data/arena_gate_trace.json` (about
+  20 KB): each rate's running chain of every step's hash, pinned every 120 ticks, not 7.8's
+  every step's hash (about 2.1 MB). That is spec_infra A8's alternative, which A8 says needs
+  Joe's word; BK1's PR raises it. `--record` writes the trace. A failing run names the first
+  differing window and prints this build's step hashes in it; `--window <hz> <tick>`, run on
+  the recording platform, prints that window's for comparison. Each rate must cover level 2
+  reached, a held seat, pause and countdown, a full answer, every control-event kind, attract
+  again and K counter 0.
+- *Not in BK1:* 9.4's registration of `bricks_levels` with `register_data_generator` (no
+  host); BK3b owns it.
+- *Bench, first numbers* (`arena_bench`, Windows, MSVC Release): a step with 8 balls, 96 bricks
+  and 4 paddles about 0.9 us; decode about 10 us; validate about 2 us; 16 steps about 14 us. So a
+  16-step replay is well under 0.1 ms, as 7.9 estimated.
 
 **BK2, the paddle scheme and the pad as state** (no arena yet). `controls.h` and `controls.cpp`:
 `game_control_schemes()` with `paddle`, `default_control_scheme` searching both lists, the
@@ -1856,6 +1912,8 @@ unless another file is named:
     (SH20 F1). Another window taking the focus, or the copy going back to its window, proposes a
     zero intent at once (5.7). Its `ariadne.input.keys` then reads `[]` and its pad leaves `{}`,
     once.
+17. 9.4's registration: `bricks_levels` per app with `register_data_generator`, wrapping
+    `generate_level`; two apps data-generate levels 1 and 2 and match the pinned digests.
 
 **BK4, the example.** `examples/ariadne/documents/canvas_tierwall.ari` (appendix B), with its
 join panel, its *Main view* button and 6.2's grant tokens in `requires:`; `tierwall/sheet.png` and
