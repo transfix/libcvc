@@ -60,6 +60,9 @@ FORMAT = "cvc-legged-policy/1"
 _GO2_DFS = [f"{leg}_{part}_joint" for leg in ("FL", "FR", "RL", "RR") for part in ("hip", "thigh", "calf")]
 _GO2_BFS = [f"{leg}_{part}_joint" for part in ("hip", "thigh", "calf") for leg in ("FL", "FR", "RL", "RR")]
 
+# Both trainers' Go2s, like Unitree's URDF, give the joints no viscous damping, so the presets set
+# none (the Menagerie's MJCF has 2 N m s/rad); its armature and dry friction stay.
+
 
 def _go2_pose(joints):
     pose = []
@@ -81,7 +84,7 @@ _LEGGED_GYM = {
     "joints": _GO2_DFS,
     "default_pose": _go2_pose(_GO2_DFS),
     "action": {"type": "position", "scale": [0.25], "clip": 100.0},
-    "servo": {"kp": [20.0], "kd": [0.5], "clamp_targets": False},
+    "servo": {"kp": [20.0], "kd": [0.5], "damping": [0.0], "clamp_targets": False},
     "control_period": 0.02,
     "physics_step": 0.005,
     "commands": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},
@@ -108,7 +111,7 @@ _ISAACLAB_FLAT = {
     "joints": _GO2_BFS,
     "default_pose": _go2_pose(_GO2_BFS),
     "action": {"type": "position", "scale": [0.25]},
-    "servo": {"kp": [25.0], "kd": [0.5], "clamp_targets": False},
+    "servo": {"kp": [25.0], "kd": [0.5], "damping": [0.0], "clamp_targets": False},
     "control_period": 0.02,
     "physics_step": 0.005,
     "commands": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},

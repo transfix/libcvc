@@ -41,10 +41,11 @@ constexpr double kKeLine = 0.22;                         // V (line, RMS) s / ra
 const double kKt = 1.5 * kKeLine * std::sqrt(2.0 / 3.0); // N m / A (peak), at the rotor
 constexpr double kGear = 1.0 + 47.0 / 9.0;
 constexpr double kKnee = 45.43 / 23.7;
-// The idle draw: the computers, sensors and drives. Fitted (docs/MUJOCO.md) so that an hour split
-// between standing and trotting at 0.5 m/s draws the 236.8 Wh battery flat in 1.5 h, the middle of
-// Unitree's "about 1 to 2 h".
-constexpr double kIdle = 60.0; // W
+// The idle draw: the computers, sensors and drives. Fitted (docs/MUJOCO.md): under the stand-in, an
+// hour split between standing (motors 7.2 W) and trotting at 0.5 m/s (63.8 W) draws the 236.8 Wh
+// battery flat in 1.5 h, the middle of Unitree's "about 1-2 h". A real Go2's motors may draw more
+// under its own controller, which would leave less for this.
+constexpr double kIdle = 122.0; // W
 
 mujoco_robot_options robot_options(const legged_robot_options &o, const legged_controller &c) {
   if (!legged_robot::available())
@@ -492,9 +493,22 @@ int legged_robot::body_contacts() const {
   return n;
 }
 
+int legged_robot::trunk_contacts() const {
+  int n = 0;
+  for (const mujoco_contact &c : _robot.contacts()) {
+    const bool g0 = c.body[0] == 0, g1 = c.body[1] == 0;
+    if (g0 == g1)
+      continue;
+    const int b = g0 ? c.body[1] : c.body[0];
+    if (b == _base || _robot.body_parent(b) == _base)
+      ++n;
+  }
+  return n;
+}
+
 bool legged_robot::fallen() const {
   const double h = base_height();
-  return !std::isfinite(h) || h < kFallHeight || up_z() < kFallUpZ || body_contacts() > 0;
+  return !std::isfinite(h) || h < kFallHeight || up_z() < kFallUpZ || trunk_contacts() > 0;
 }
 
 double legged_robot::cost_of_transport() const {

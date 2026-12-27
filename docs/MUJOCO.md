@@ -666,17 +666,19 @@ go2.energy().total();                       // J drawn from the battery
 **Outputs.** The base: pose, velocities (world and heading frame), height over the ground under
 it, `up_z`. The joints: angles, speeds, the torques the last step applied, the last commands. The
 feet: down, the ground's force on each (summed over its contacts with the ground), its centre.
-`body_contacts()`: the ground touching anything but a foot. `fallen()`: the base under 0.12 m,
-tilted past 60°, or a part other than a foot on the ground. Energy (below). `save()` / `restore()`
-/ `digest()` replay a run to the bit, pushes and controller included (`Go2Lab.SnapshotsReplay`).
+`body_contacts()`: the ground touching anything but a foot. `trunk_contacts()`: those on the trunk,
+the base or a body hung from it directly (the Go2's hips). `fallen()`: the base under 0.12 m,
+tilted past 60°, or the trunk on the ground. A thigh or shin brushing the ground while the Go2
+catches itself is a stumble, not a fall. Energy (below). `save()` / `restore()` / `digest()` replay
+a run to the bit, pushes and controller included (`Go2Lab.SnapshotsReplay`).
 
 ### The stand-in controller (`go2_gait_controller`)
 
 A hand-written trot, not a trained policy. It runs at 50 Hz, like the policies it stands in for,
 over 10 MuJoCo steps of 2 ms, and its servos hold kp 100, kd 3 (N m/rad, N m s/rad).
 
-- **Stand.** The feet under the hips at 0.27 m (the base settles at @@STAND_H@@ m), placed with
-  the leg's inverse kinematics (`go2_leg_ik`, which matches MuJoCo's model to @@FK_ERR@@ m), plus
+- **Stand.** The feet under the hips at 0.27 m (the base settles at 0.259 m), placed with
+  the leg's inverse kinematics (`go2_leg_ik`, which matches MuJoCo's model to 1e-16 m), plus
   gravity feed-forward: each stance foot's share of m g through the leg's Jacobian, as a target
   offset of J^T f / kp.
 - **Trot.** Diagonal pairs (FL with RR, FR with RL), 0.36 s period, 7 cm swing height. A landing
@@ -689,24 +691,67 @@ over 10 MuJoCo steps of 2 ms, and its servos hold kp 100, kd 3 (N m/rad, N m s/r
   itself by stepping. It goes back to standing once it has been calm (within 0.15 m/s and
   0.3 rad/s of the command) for 0.3 s, with every foot within 4 cm of its stand place.
 - **Range.** vx −0.4 to 0.5 m/s, vy ±0.3 m/s, yaw rate ±1.2 rad/s.
+- **The joints.** The Menagerie gives every Go2 joint 2 N m s/rad of viscous damping. Unitree's
+  URDF gives none, and it lists the hips and thighs at up to 30.1 rad/s (the knees 15.7), where
+  2 N m s/rad would hold a hip near 12 rad/s at full torque. legged_gym and IsaacLab train their
+  Go2s with none. So the stand-in sets it to 0 (`go2_gait_options::joint_damping`; NaN keeps the
+  model's) and keeps the Menagerie's armature (0.01 kg m²) and dry friction (0.2 N m). With the
+  Menagerie's damping, the trot asked for 0.5 m/s made 0.34 m/s, and its motors drew 324 W
+  (in the Python prototype, 190 W of the joints' 225 W went into the damping).
 
 It was tuned in a Python prototype on the same MuJoCo and model, and ported line for line. Tracking
 (`Go2Lab.TracksVelocity`, the mean over 2 s after 3.5 s of ramp and settling):
 
-@@TRACK_TABLE@@
+| Command (forward m/s, left m/s, yaw rad/s) | Mean (forward, left, yaw) | Lowest up_z |
+|---|---|---|
+| (0.4, 0, 0) | (0.399, 0.005, −0.001) | 1.000 |
+| (−0.3, 0, 0) | (−0.299, 0.004, −0.004) | 1.000 |
+| (0, 0, 1.0) | (−0.000, 0.004, 0.997) | 1.000 |
+| (0.3, 0, 0.5) | (0.299, 0.005, 0.497) | 1.000 |
+| (0, 0.2, 0) | (−0.000, 0.204, −0.003) | 1.000 |
 
 ### Push recovery
 
 `Go2Lab.RecoversFromPushes`: the Go2 stands 1 s and is pushed on its base for T ms. It has
 recovered when, after 3 s, it has not fallen and stands upright (up_z > 0.9) at its height
-(base > 0.2 m). It steps to catch itself.
+(base > 0.2 m). It steps to catch itself. A thigh or shin touching down on the way is a stumble,
+not a fall (`fallen()` counts only the trunk).
 
-@@PUSH_TABLE@@
+| Push on the base | Recovered | Lowest up_z | Drift |
+|---|---|---|---|
+| 150 N left, 100 ms | yes | 0.951 | 0.08 m |
+| 150 N right, 100 ms | yes | 0.926 | 0.05 m |
+| 175 N forward, 100 ms | yes | 0.962 | 0.05 m |
+| 250 N backward, 100 ms | yes, stumbling: a thigh or shin touched down | 0.887 | 0.09 m |
+| 60 N left, 500 ms | yes | 0.888 | 0.09 m |
+| 600 N left, 100 ms | no: it falls | | |
 
 The largest push it recovers from (`CVC_LEGGED_MEASURE=1 physics_legged_test
 --gtest_filter=Go2Lab.MeasurePushLimits`, or `examples/legged/go2_lab.py table`; 25 N steps):
 
-@@LIMIT_TABLE@@
+Stepping (the stand-in as it is), newtons:
+
+| Direction | 50 ms | 100 ms | 200 ms | 400 ms |
+|---|---|---|---|---|
+| Left | 450 | 225 | 125 | 75 |
+| Forward | 750 | 200 | 100 | 75 |
+| Backward | 750 | 400 | 200 | 100 |
+
+Standing only (`go2_gait_options::stepping = false`):
+
+| Direction | 50 ms | 100 ms | 200 ms | 400 ms |
+|---|---|---|---|---|
+| Left | 300 | 150 | 75 | 50 |
+| Forward | 425 | 225 | 125 | 75 |
+| Backward | ≥ 800 | 475 | 250 | 125 |
+
+Each cell is the last push before the first one that fails, counting up from 25 N in 25 N steps
+(to 800 N). Past it a push is not sure to fell the robot: forward for 100 ms, 225 and 275 N fell
+it while 250 N and 300–400 N did not, because whether the catch step lands depends on where the
+feet are in the trot when the push wakes it. Stepping widens the margins sideways (225 N against
+150 N for 100 ms) and for short shoves. Backward, and forward for 100 ms or longer, standing
+braced does as well or better: the stand-in's catch step is a crude one, and a trained policy
+should beat both rows.
 
 ### Energy: what the Go2 draws (`legged_power_model`)
 
@@ -721,11 +766,17 @@ path, and `cost_of_transport()` the energy over m g distance.
 |---|---|---|
 | Copper, hips and thighs | 0.117 W/(N m)² | The Go2's joint motor as torn down and measured by Simplexity (phase resistance 0.44 Ω line to line, delta, so 0.22 Ω per star phase; back-EMF 0.22 V s/rad line to line, taken as RMS, so Kt = 1.5 × 0.22 × √(2/3) = 0.269 N m/A at the rotor), behind its 6.22:1 planetary gear (1 + 47/9): b = (3/2) R / Kt² / G² at the joint |
 | Copper, knees | 0.032 W/(N m)² | The same motor behind the knee's further 1.92:1 linkage (the Menagerie's knee range, 45.43 N m against 23.7) |
-| Idle | @@IDLE@@ W | Fitted, not measured: Unitree gives "about 1 to 2 hours" on the Go2's 8000 mAh, 28.8 V battery (236.8 Wh). The idle is what makes an hour split between standing and trotting at 0.5 m/s last 1.5 h |
+| Idle | 122 W | Fitted, not measured: Unitree gives "about 1-2 h" on the Go2's standard battery (8000 mAh at 29.6 V, 236.8 Wh). The idle is what makes an hour split between standing and trotting at 0.5 m/s under the stand-in last 1.5 h. A real Go2's motors may draw more under its own controller, which would leave less for the idle |
 
 What it draws (`Go2Lab.Energy`; the model's mass is 15.2 kg):
 
-@@ENERGY_TABLE@@
+| | Draw | Motors (mechanical + copper) | Idle | Cost of transport |
+|---|---|---|---|---|
+| Standing | 129.2 W | 7.2 W, holding its weight | 122 W | |
+| Trotting at 0.5 m/s (2.55 m in 5 s) | 185.8 W | 63.8 W (41.9 + 21.9) | 122 W | 2.44 (0.84 for the motors alone) |
+
+An hour half standing, half trotting draws 157.5 Wh: the 236.8 Wh battery lasts 1.50 h
+(`Go2Lab.Energy` holds the fit to 1.5 ± 0.1 h).
 
 ### Nav on Go2s (`legged_plant`, `plant_host` "legged:go2")
 
@@ -748,11 +799,17 @@ envelope: 1 m/s² either way, its top speed, 0.5 m/s² sideways, a 0.6 rad lock,
 - **The model.** `plant_host_options::legged.robot.model`, else `unitree_go2/scene.xml` under
   `CVC_MUJOCO_MENAGERIE`. Without MuJoCo in the build, "legged" falls back to the bicycle.
 
-`LeggedPlant.DrivesNavAgents`: @@NAV_RESULT@@
+`LeggedPlant.DrivesNavAgents`: an agent sent from 3 m west of the centre to 6 m east walks
+2.73 m east in 6 s (100 nav ticks of 60 ms, 30 MuJoCo steps each), drawing 1106 J, and nav's
+snapshot puts it where the robot's base is.
 
 ### Timing
 
-@@TIMING@@
+On one core of an Intel Core Ultra 9 185H (MSVC 19.44, Release), trotting at 0.5 m/s: 788 µs a
+control period (10 MuJoCo steps of 2 ms, the stand-in, the energy books), 25× real time
+(`CVC_LEGGED_MEASURE=1`, `Go2Lab.MeasurePushLimits`). The push table above took 55 s.
+`examples/legged/go2_lab.py walk` runs at 30× real time from Python; under a converted
+five-layer MLP policy, 22×.
 
 ## Python (`pycvc.mujoco_robot`)
 

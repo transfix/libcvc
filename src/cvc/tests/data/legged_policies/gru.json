@@ -45,6 +45,9 @@
   "kd": [
    0.5
   ],
+  "damping": [
+   0.0
+  ],
   "clamp_targets": false
  },
  "control_period": 0.02,

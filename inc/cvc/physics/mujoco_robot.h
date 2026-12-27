@@ -223,6 +223,7 @@ public:
   std::string body_name(int b) const;
   std::string geom_name(int g) const;
   int geom_body(int g) const;
+  int body_parent(int b) const; // the world (0) is its own
   // The terrain's geom (-1 when the model's floor was kept).
   int terrain_geom() const;
   // Actuator i's joint (MuJoCo's id) and where its angle is in qpos and its speed in qvel.

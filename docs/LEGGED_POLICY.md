@@ -86,7 +86,7 @@ about 1e-7 (`LeggedPolicy.MatchesTorch`).
  "joints": ["FL_hip_joint", "FR_hip_joint", "..."],
  "default_pose": [0.1, -0.1, "..."],
  "action": {"type": "position", "scale": [0.25], "clip": 100.0},
- "servo": {"kp": [25.0], "kd": [0.5], "armature": [], "damping": [], "frictionloss": [],
+ "servo": {"kp": [25.0], "kd": [0.5], "armature": [], "damping": [0.0], "frictionloss": [],
            "clamp_targets": false},
  "control_period": 0.02,
  "physics_step": 0.005,
@@ -114,8 +114,9 @@ about 1e-7 (`LeggedPolicy.MatchesTorch`).
   `scale × a`, where a is the network's output clipped to ±`clip`. The clipped a is the next
   observation's `last_action`.
 - **`servo`**: the PD gains the robot is built with, and optionally the joints' armature, damping
-  and dry friction as the training model had them (empty: the MJCF's). `clamp_targets` holds
-  targets to the joints' ranges.
+  and dry friction as the training model had them (empty: the MJCF's). The presets set the damping
+  to 0: legged_gym's and IsaacLab's Go2s train with none, and Unitree's URDF gives none, where the
+  Menagerie's MJCF has 2 N m s/rad. `clamp_targets` holds targets to the joints' ranges.
 - **`observation.terms`**, in order. Each takes an optional `scale` (one, or one per element) and
   `clip`, applied in that order; then `observation.clip` applies to the whole.
 

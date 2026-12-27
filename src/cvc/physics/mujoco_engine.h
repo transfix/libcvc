@@ -74,6 +74,7 @@ public:
   virtual std::string body_name(int b) const = 0;
   virtual std::string geom_name(int g) const = 0;
   virtual int geom_body(int g) const = 0;
+  virtual int body_parent(int b) const = 0;
   virtual int terrain_geom() const = 0;
   virtual int actuator_joint(int i) const = 0;
   virtual int actuator_qpos(int i) const = 0;

@@ -66,6 +66,10 @@ struct go2_gait_options {
   double kv = 0.17;             // s: Raibert's gain on the velocity error, about sqrt(h / g)
   double reach = 0.15;          // m: how far from its stand place a foot may land
   double kp = 100.0, kd = 3.0;  // the servos, every joint
+  // The joints' own viscous damping, N m s/rad. Unitree's Go2 URDF gives none, and its hips and
+  // thighs turn at up to 30.1 rad/s, which the Menagerie's 2 N m s/rad would hold near 12; NaN
+  // keeps the model's. The armature and dry friction stay the Menagerie's.
+  double joint_damping = 0.0;
   // The legs carry the body's weight in feed-forward (J^T f / kp on the targets), shared among
   // the feet down; `mass` is the robot's (the Menagerie Go2's by default).
   bool feed_forward = true;

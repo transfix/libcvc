@@ -188,8 +188,11 @@ public:
   std::vector<legged_foot> feet() const;
   // Contacts between the ground and a part that is not a foot over the last step.
   int body_contacts() const;
-  // Down: its base under 0.12 m over the ground, tilted past 60 degrees, or a part other than a
-  // foot on the ground.
+  // Those of them on the trunk: the base, or a body hung from it directly (the Go2's hips). A
+  // thigh or a shin down while it catches itself is a stumble, not a fall.
+  int trunk_contacts() const;
+  // Down: its base under 0.12 m over the ground, tilted past 60 degrees, or its trunk on the
+  // ground.
   bool fallen() const;
   // The ground's height under (x, y): the terrain's (NaN off it), else the floor's.
   double ground_at(double x, double y) const;

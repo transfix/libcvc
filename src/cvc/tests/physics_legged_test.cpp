@@ -117,6 +117,7 @@ std::shared_ptr<const legged_controller> gait(const go2_gait_options &g) {
 // One push trial: stand 1 s, push the base with `force` for `ms`, watch 3 s.
 struct push_result {
   bool fell = false;
+  bool stumbled = false; // a thigh or shin touched the ground on the way
   double min_up = 1.0, up = 1.0, height = 0.0, drift = 0.0;
   bool recovered() const { return !fell && up > 0.9 && height > 0.2; }
 };
@@ -136,6 +137,8 @@ push_result push_trial(const vec3 &force, double ms, bool stepping = true) {
     out.min_up = std::min(out.min_up, r.up_z());
     if (r.fallen())
       out.fell = true;
+    if (r.body_contacts() > 0)
+      out.stumbled = true;
   }
   out.up = r.up_z();
   out.height = r.base_height();
@@ -306,6 +309,8 @@ TEST(Go2Lab, Stands) {
   legged_robot go2(go2_options());
   EXPECT_EQ(go2.joints(), 12);
   EXPECT_EQ(go2.controller().name(), "go2-gait");
+  EXPECT_EQ(go2.controller().servo().damping, std::vector<double>(12, 0.0))
+      << "Unitree's joint damping, not the Menagerie's 2 N m s/rad";
   EXPECT_NEAR(go2.mass(), 15.206, 0.01);
   go2.step(100);
   const std::vector<legged_foot> feet = go2.feet();
@@ -359,23 +364,27 @@ TEST(Go2Lab, TracksVelocity) {
 }
 
 // Push the standing Go2 with N newtons for T ms: it recovers (catching itself with steps), and a
-// push past its limits fells it.
+// push past its limits fells it. The pushes are inside the table's limits (docs/MUJOCO.md); the
+// 250 N backward one makes it stumble, a thigh or shin down, which is not a fall.
 TEST(Go2Lab, RecoversFromPushes) {
   REQUIRE_MUJOCO();
   struct push_t {
     const char *what;
     vec3 force;
     double ms;
+    bool stumbles;
   };
-  for (const push_t &p : {push_t{"150 N left, 100 ms", {0, 150, 0}, 100},
-                          push_t{"150 N right, 100 ms", {0, -150, 0}, 100},
-                          push_t{"250 N forward, 100 ms", {250, 0, 0}, 100},
-                          push_t{"200 N backward, 100 ms", {-200, 0, 0}, 100},
-                          push_t{"60 N left, 500 ms", {0, 60, 0}, 500}}) {
+  for (const push_t &p : {push_t{"150 N left, 100 ms", {0, 150, 0}, 100, false},
+                          push_t{"150 N right, 100 ms", {0, -150, 0}, 100, false},
+                          push_t{"175 N forward, 100 ms", {175, 0, 0}, 100, false},
+                          push_t{"250 N backward, 100 ms", {-250, 0, 0}, 100, true},
+                          push_t{"60 N left, 500 ms", {0, 60, 0}, 500, false}}) {
     const push_result r = push_trial(p.force, p.ms);
-    std::printf("  %-24s recovered %d: min up %.3f, up %.3f, height %.3f, drift %.2f m\n", p.what,
-                r.recovered(), r.min_up, r.up, r.height, r.drift);
+    std::printf("  %-24s recovered %d: min up %.3f, up %.3f, height %.3f, drift %.2f m%s\n", p.what,
+                r.recovered(), r.min_up, r.up, r.height, r.drift, r.stumbled ? ", stumbled" : "");
     EXPECT_TRUE(r.recovered()) << p.what;
+    if (p.stumbles)
+      EXPECT_TRUE(r.stumbled) << p.what << ": a leg touched down, and it still recovered";
   }
   const push_result over = push_trial({0, 600, 0}, 100);
   std::printf("  %-24s fell %d\n", "600 N left, 100 ms", over.fell);
@@ -413,6 +422,9 @@ TEST(Go2Lab, Energy) {
               cot, cot_motor);
   std::printf("  whole run: cost of transport %.2f\n", go2.cost_of_transport());
   EXPECT_NEAR(stand - stand_motor, go2.power_model().idle, 1e-6);
+  const double hours = 236.8 / (0.5 * (stand + trot)); // the idle's fit (docs/MUJOCO.md)
+  std::printf("  an hour half standing, half trotting: the 236.8 Wh battery lasts %.2f h\n", hours);
+  EXPECT_NEAR(hours, 1.5, 0.1);
   EXPECT_GT(stand_motor, 1.0) << "holding its weight costs copper";
   EXPECT_LT(stand_motor, 60.0);
   EXPECT_GT(trot_motor, stand_motor);
@@ -584,13 +596,16 @@ TEST(LeggedPlant, DrivesNavAgents) {
     energy += host.legged()->energy_step(0);
   }
   sim.snapshot(p.data(), nullptr, nullptr, nullptr, nullptr);
-  const double east = (p[0] - x0) / kS;
+  const double east = p[0] - x0; // the snapshot is in world metres
+  EXPECT_NEAR(p[0], host.legged()->robot(0).base_position().x, 1e-3)
+      << "nav sees the robot where it is";
   const cvc::nav::plant_sample s = host.legged()->sample(0);
   std::printf("  on Go2s: agent 0 walked %.2f m east in %.1f s, drew %.0f J; command (%.2f, "
               "%.2f), feet down %d, righted %d\n",
               east, ticks * 0.06, energy, host.legged()->robot_command(0).x,
               host.legged()->robot_command(0).z, s.wheels_down, host.legged()->righted(0));
   EXPECT_GT(east, 1.0) << "the Go2 walked toward its goal";
+  EXPECT_LT(east, 0.5 * ticks * 0.06 + 0.05) << "no faster than its 0.5 m/s";
   EXPECT_GT(energy, 0.0);
   EXPECT_EQ(s.wheels, 4);
   EXPECT_GT(s.up_z, 0.9);

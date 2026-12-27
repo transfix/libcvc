@@ -426,6 +426,7 @@ public:
   std::string body_name(int b) const override { return name_of(_m.get(), mjOBJ_BODY, b); }
   std::string geom_name(int g) const override { return name_of(_m.get(), mjOBJ_GEOM, g); }
   int geom_body(int g) const override { return _m->geom_bodyid[g]; }
+  int body_parent(int b) const override { return _m->body_parentid[b]; }
   int terrain_geom() const override { return _terrain; }
   int actuator_joint(int i) const override { return at(i).joint; }
   int actuator_qpos(int i) const override { return at(i).qpos; }

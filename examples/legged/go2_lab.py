@@ -125,15 +125,20 @@ def main(argv=None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--menagerie", default=os.environ.get("CVC_MUJOCO_MENAGERIE", ""))
     ap.add_argument("--policy", help="a converted checkpoint (cvc-legged-policy/1 JSON)")
+    # The same two after the experiment's name (walk --policy f.json); given there, they win.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--menagerie", default=argparse.SUPPRESS)
+    common.add_argument("--policy", default=argparse.SUPPRESS,
+                        help="a converted checkpoint (cvc-legged-policy/1 JSON)")
     sub = ap.add_subparsers(dest="what", required=True)
-    w = sub.add_parser("walk")
+    w = sub.add_parser("walk", parents=[common])
     w.add_argument("--command", nargs=3, type=float, default=[0.4, 0.0, 0.0], metavar=("VX", "VY", "WZ"))
     w.add_argument("--seconds", type=float, default=6.0)
-    p = sub.add_parser("push")
+    p = sub.add_parser("push", parents=[common])
     p.add_argument("--newtons", type=float, default=150.0)
     p.add_argument("--ms", type=float, default=100.0)
     p.add_argument("--direction", choices=sorted(DIRECTIONS), default="left")
-    t = sub.add_parser("table")
+    t = sub.add_parser("table", parents=[common])
     t.add_argument("--csv")
     args = ap.parse_args(argv)
     if not pycvc.mujoco_available():

@@ -194,6 +194,10 @@ int mujoco_robot::geom_body(int g) const {
   check_index(g, geoms(), "geom");
   return _e->geom_body(g);
 }
+int mujoco_robot::body_parent(int b) const {
+  check_index(b, bodies(), "body");
+  return _e->body_parent(b);
+}
 int mujoco_robot::terrain_geom() const { return _e->terrain_geom(); }
 int mujoco_robot::actuator_joint(int i) const {
   check_index(i, actuators(), "actuator");

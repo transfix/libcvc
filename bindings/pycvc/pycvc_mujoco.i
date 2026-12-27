@@ -215,6 +215,7 @@ public:
   std::string body_name(int b) const { return $self->body_name(b); }
   std::string geom_name(int g) const { return $self->geom_name(g); }
   int geom_body(int g) const { return $self->geom_body(g); }
+  int body_parent(int b) const { return $self->body_parent(b); }
   // The terrain's geom (-1 when the model's floor was kept).
   int terrain_geom() const { return $self->terrain_geom(); }
   // Actuator i's joint, and where its angle is in qpos and its speed in qvel.
@@ -652,6 +653,7 @@ public:
   // Each foot: down, force (the ground's on it, N), position.
   PyObject *feet() const { return pycvc_mujoco::feet_list($self->feet()); }
   int body_contacts() const { return $self->body_contacts(); }
+  int trunk_contacts() const { return $self->trunk_contacts(); }
   bool fallen() const { return $self->fallen(); }
   double ground_at(double x, double y) const { return $self->ground_at(x, y); }
   // The policy's observation now (a converted policy's controller only).

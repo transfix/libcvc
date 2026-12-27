@@ -122,6 +122,8 @@ go2_gait_controller::go2_gait_controller(const go2_gait_options &o) : _o(o) {
     ok = ok && std::isfinite(v) && v > 0.0;
   for (const double v : nonneg)
     ok = ok && std::isfinite(v) && v >= 0.0;
+  ok = ok &&
+       (std::isnan(o.joint_damping) || (std::isfinite(o.joint_damping) && o.joint_damping >= 0.0));
   ok = ok && o.height < kL1 + kL2 && o.period > 2.0 * o.control_period;
   if (!ok)
     throw cvc::physics_error("go2_gait_controller: an option is not finite, out of range, or the "
@@ -136,6 +138,8 @@ go2_gait_controller::go2_gait_controller(const go2_gait_options &o) : _o(o) {
   _servo.mode = actuator_mode::position;
   _servo.kp.assign(go2_joint_count, o.kp);
   _servo.kd.assign(go2_joint_count, o.kd);
+  if (!std::isnan(o.joint_damping))
+    _servo.damping.assign(go2_joint_count, o.joint_damping);
   for (int l = 0; l < go2_leg_count; ++l) {
     const std::array<double, 3> q = go2_leg_ik(l, _nominal[static_cast<std::size_t>(l)]);
     _servo.pose.insert(_servo.pose.end(), q.begin(), q.end());
