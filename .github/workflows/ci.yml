@@ -207,20 +207,50 @@ jobs:
           "$fmt/bin/clang-format" --version
           echo "CVC_FMT=$fmt" >> "$GITHUB_ENV"
 
+      # The base is what the change is judged against: only the lines it changes are checked.
+      # - pull_request: the checkout is the merge commit (refs/pull/N/merge, the PR head merged
+      #   into the base branch as it stood at the event), so the base is its first parent. Not
+      #   pull_request.base.sha: on #2050 that was the merge-base, and a diff from it took in
+      #   every line master gained since, so the PR failed on master's own misformatted lines
+      #   (#2084's), and a rerun of the same merge commit failed the same way.
+      # - push to ci/full/**: the merge-base with the default branch. A twin is judged on its
+      #   branch's own lines, like its PR, however it was pushed: github.event.before (the old
+      #   twin head) took in master's lines whenever the new head merged master.
+      # - push to master or a tag: the commits pushed (github.event.before, else HEAD~1).
+      # `fork` is the base for `git clang-format` on the branch itself, which has no merge commit.
       - name: Determine merge base
         id: base
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT: origin/${{ github.event.repository.default_branch }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="${{ github.event.pull_request.base.sha }}"
-          else
-            # For push events, diff against the previous commit.
-            base="${{ github.event.before }}"
-            # Fallback for the very first push to a new branch.
-            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-              base="HEAD~1"
+          set -euo pipefail
+          if [ "$EVENT" = "pull_request" ]; then
+            if git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+              base=$(git rev-parse 'HEAD^1')
+              fork=$(git merge-base 'HEAD^1' 'HEAD^2')
+            else
+              # Not a merge commit: the PR head itself, judged from its fork point.
+              base=$(git merge-base HEAD "$PR_BASE_SHA")
+              fork=$base
             fi
+          elif [[ "$REF" == refs/heads/ci/full/* ]] && base=$(git merge-base HEAD "$DEFAULT"); then
+            fork=$base
+          else
+            base=$BEFORE
+            # A new branch or tag (no before), or a before that a force-push left unfetched.
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] \
+               || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              base=$(git rev-parse 'HEAD~1')
+            fi
+            fork=$base
           fi
+          echo "Judging the lines changed since $(git log -1 --format='%h (%s)' "$base")."
           echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "fork=$fork" >> "$GITHUB_OUTPUT"
 
       # libcvc keeps no process-wide state: the writable-data allowlist only shrinks. A change may
       # delete its lines, never add one (tools/singleton_scan/ratchet.py). It runs here, not in the
@@ -251,8 +281,8 @@ jobs:
             echo "Formatting OK on changed lines."
             exit 0
           fi
-          echo "::error::clang-format would reformat changed lines. To apply:"
-          echo "  git clang-format $base"
+          echo "::error::clang-format would reformat changed lines. To apply, on the branch:"
+          echo "  git clang-format ${{ steps.base.outputs.fork }}"
           echo
           echo "$out"
           exit 1
