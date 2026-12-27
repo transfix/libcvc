@@ -9,12 +9,14 @@
 #include <cmath>
 #include <cstdlib>
 #include <cvc/core/app.h>
+#include <cvc/geometry/geometry.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_exec/async_host.h> // HZ-4: a future
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/data_kind.h>
 #include <cvc/state/state_exec/detail/lock_home.h> // HZ-4: a lock wait's type name
 #include <cvc/state/state_exec/evaluator.h>
 #include <cvc/state/state_exec/exceptions.h>
@@ -22,6 +24,7 @@
 #include <cvc/state/state_exec/group_scheduler_ref.h> // S3b (I)
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
+#include <cvc/state/state_exec/printer.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/resource_policy.h>
 #include <cvc/state/state_exec/scheduler.h>
@@ -31,6 +34,7 @@
 #include <cvc/state/state_exec/value_cbor.h> // msg-send: a value on the state bus
 #include <cvc/state/state_message.h>
 #include <cvc/state/state_message_bus.h>
+#include <cvc/volume/volume.h>
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
@@ -523,6 +527,66 @@ TEST_F(StateTreeIntrinsicsTest, TransparentLinkReadsThroughData) {
   auto d = call("state-data-get", {std::string("dhole")});
   ASSERT_TRUE(std::holds_alternative<std::string>(d.v));
   EXPECT_EQ(std::get<std::string>(d.v), "dv");
+}
+
+// A volume or a mesh on a node is a value of the language (volumes and meshes as values, V0):
+// type-of names its kind, print and str give its size, and it is named as the verbs that make one
+// name it. Any other host value is a data object, as before.
+TEST_F(StateTreeIntrinsicsTest, AVolumeOrAMeshIsAValue) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("v").data(boost::any(
+      std::make_shared<const cvc::volume>(app_ctx, cvc::dimension(4, 3, 2), cvc::Float)));
+  auto mesh = std::make_shared<cvc::geometry>(app_ctx);
+  mesh->points() = {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}}};
+  mesh->tris().push_back({{0, 1, 2}});
+  mesh->tris().push_back({{0, 1, 3}});
+  mesh->lines().push_back({{0, 3}});
+  root("m").data(boost::any(mesh));
+  root("o").data(boost::any(std::make_shared<const std::vector<int>>(3, 1)));
+  root("n").data(boost::any(std::shared_ptr<const cvc::volume>()));
+
+  const value_t v = call("state-data-get", {std::string("v")});
+  ASSERT_TRUE(std::holds_alternative<data_object_ptr>(v.v));
+  EXPECT_EQ(v.type_name(), "volume");
+  EXPECT_EQ(to_string(v), "#<volume 4x3x2 float>");
+  EXPECT_EQ(std::get<data_object_ptr>(v.v)->type_name, "cvc::volume");
+  EXPECT_EQ(kind_of(*std::get<data_object_ptr>(v.v)), data_kind::volume);
+  // Shared with the node, not copied.
+  EXPECT_EQ(
+      boost::any_cast<std::shared_ptr<const cvc::volume>>(std::get<data_object_ptr>(v.v)->payload),
+      boost::any_cast<std::shared_ptr<const cvc::volume>>(root("v").data()));
+
+  const value_t m = call("state-data-get", {std::string("m")});
+  EXPECT_EQ(m.type_name(), "mesh");
+  EXPECT_EQ(to_string(m), "#<mesh 4 points 1 line 2 tris>");
+  EXPECT_EQ(std::get<data_object_ptr>(m.v)->type_name, "cvc::geometry");
+  auto empty = std::make_shared<data_object>();
+  empty->payload = std::shared_ptr<const cvc::geometry>(std::make_shared<cvc::geometry>());
+  EXPECT_EQ(to_string(value_t(empty)), "#<mesh 0 points>");
+
+  // In a list, as print shows it; the strict printer (ari fmt, state-set) names the kind it
+  // refuses.
+  EXPECT_EQ(to_string(make_list({v, m})), "(#<volume 4x3x2 float> #<mesh 4 points 1 line 2 tris>)");
+  try {
+    (void)print_source(v);
+    ADD_FAILURE() << "a volume was written as text";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_EQ(std::string(e.what()), "a volume can't be written as text");
+  }
+  try {
+    (void)print_source(m);
+    ADD_FAILURE() << "a mesh was written as text";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_EQ(std::string(e.what()), "a mesh can't be written as text");
+  }
+
+  // Any other host value, and a null volume pointer, are data objects as before.
+  for (const char *path : {"o", "n"}) {
+    const value_t o = call("state-data-get", {std::string(path)});
+    ASSERT_TRUE(std::holds_alternative<data_object_ptr>(o.v)) << path;
+    EXPECT_EQ(o.type_name(), "data_object") << path;
+    EXPECT_EQ(to_string(o).rfind("<data_object:", 0), 0u) << to_string(o);
+  }
 }
 
 // A hole on an interior node (an Ariadne `link:` on a subtree): a program chrooted to "mod" reads

@@ -20,6 +20,7 @@
 #include <cvc/state/state_exec/async_scheduler.h> // ps: the caller's group, left out of its merge
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/data_kind.h> // payload_type_name
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/detail/spawn_targets.h>
@@ -538,9 +539,11 @@ value_t intrinsic_state_data_get(intrinsics_context *ctx, call_args args) {
   // is opaque octets backed by std::string, the sanctioned home for HTTP octet-stream bodies).
   if (const std::string *s = boost::any_cast<std::string>(&d))
     return make_bytes(*s);
+  // A volume or a mesh is named as the verbs that make one name it ("cvc::volume",
+  // "cvc::geometry"); type-of names its kind (data_kind.h).
   auto obj = std::make_shared<data_object>();
   obj->payload = d;
-  obj->type_name = d.type().name();
+  obj->type_name = payload_type_name(d);
   return value_t(std::move(obj));
 }
 

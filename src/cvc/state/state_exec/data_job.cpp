@@ -15,6 +15,7 @@
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h> // is_async_future
 #include <cvc/state/state_exec/data_job.h>
+#include <cvc/state/state_exec/data_kind.h>        // data_object_text
 #include <cvc/state/state_exec/detail/lock_home.h> // lock_ops, the lock objects' type names
 #include <cvc/state/state_exec/evaluator.h>        // evaluation_stats
 #include <cvc/state/state_exec/exceptions.h>       // class_chain, field
@@ -173,7 +174,7 @@ private:
           } else if constexpr (std::is_same_v<T, native_fn>)
             out_ += "<native_fn>";
           else if constexpr (std::is_same_v<T, data_object_ptr>)
-            out_ += arg ? "<data_object:" + arg->type_name + ">" : "<data_object:null>";
+            out_ += arg ? data_object_text(*arg) : "<data_object:null>";
           else if constexpr (std::is_same_v<T, generator_ptr>)
             out_ += arg && arg->exhausted ? "<generator:exhausted>" : "<generator>";
           else
