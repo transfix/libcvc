@@ -108,6 +108,9 @@ struct LaneProcess {
   // document: a relay's client's (server_document.h). `extend` binds over them. Empty: the lane's
   // whole environment.
   std::vector<std::string> allow;
+  // A guest's (ScriptLane::start): it runs no program (ARIADNE_STDIO.md 5.10), so neither it nor a
+  // child it starts has a proc-* verb, and has? says false for them, whatever the document holds.
+  bool no_programs = false;
   // Natives of its own, bound in a scope of their own over the lane's environment (or over
   // `allow`'s names of it). `ictx` is the process's intrinsics context, which lives as long as the
   // process.
