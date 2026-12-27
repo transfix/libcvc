@@ -840,6 +840,70 @@ int main() {
           std::fabs(f12[2] - f11[2]) < 1e-9 && dist(f11, f12) > 1.0);
   }
 
+  printf("R. the wheel's notch size (settings.zoom_step)\n");
+  {
+    CameraController zc(ctx, "zs.camera");
+    vtkNew<vtkCamera> zcam;
+    zc.setCamera(zcam);
+    zc.frameBounds(-50, -50, 0, 50, 50, 20);
+    const auto near = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::fabs(b); };
+    check("a notch is a tenth by default, and state says so",
+          zc.zoomStep() == 0.9 && root("zs.camera.settings.zoom_step").value<double>() == 0.9);
+    zc.setZoomSmoothing(0.0); // at once: each notch lands before the check
+    const double d0 = zc.orbitDistance();
+    zc.mouseWheel(1.0);
+    check("0.9: a notch in takes a tenth off the orbit distance",
+          near(zc.orbitDistance(), 0.9 * d0));
+    root("zs.camera.settings.zoom_step").value(0.97);
+    check("a state write sets the step", zc.zoomStep() == 0.97);
+    zc.mouseWheel(2.0);
+    check("0.97: two notches in scale the distance by 0.97^2",
+          near(zc.orbitDistance(), 0.9 * 0.97 * 0.97 * d0));
+    zc.mouseWheel(-1.0);
+    check("and a notch back divides by it", near(zc.orbitDistance(), 0.9 * 0.97 * d0));
+    zc.setZoomStep(0.8);
+    check("setZoomStep writes state",
+          std::fabs(root("zs.camera.settings.zoom_step").value<double>() - 0.8) < 1e-12);
+    root("zs.camera.settings.zoom_step").value(0.1);
+    check("a step under 0.5 is taken as 0.5", zc.zoomStep() == 0.5);
+    root("zs.camera.settings.zoom_step").value(1.5);
+    check("one of 1 or over as a billionth short of 1", zc.zoomStep() == 1.0 - 1e-9);
+    zc.setZoomStep(std::nan(""));
+    check("and one that is not a number is ignored", zc.zoomStep() == 1.0 - 1e-9);
+    // Through the glide, the step as it is at each notch: a document that sizes the notch to where
+    // the eye is (the earth's, by its height) writes the step between notches.
+    zc.setZoomSmoothing(0.15);
+    zc.setZoomStep(0.95);
+    const double g0 = zc.orbitDistance();
+    zc.mouseWheel(1.0);
+    zc.update(1.0 / 60.0);
+    root("zs.camera.settings.zoom_step").value(0.8);
+    check("a step written mid-glide does not end the glide", zc.zooming());
+    zc.mouseWheel(1.0);
+    settle(zc);
+    check("the glide ends at 0.95 then 0.8 of the distance",
+          !zc.zooming() && std::fabs(zc.orbitDistance() - 0.95 * 0.8 * g0) <= 1e-6 * g0);
+    // A small step glides as a large one does (the earth's, 2 km over its ground about its middle):
+    // part of the way in a frame, not the whole notch at once.
+    zc.setZoomStep(1.0 - 8e-6);
+    const double s0 = zc.orbitDistance(), sGoal = s0 * (1.0 - 8e-6);
+    zc.mouseWheel(1.0);
+    zc.update(1.0 / 60.0);
+    const double s1 = zc.orbitDistance();
+    check("a notch of 1 - 8e-6 goes part of the way in a frame",
+          zc.zooming() && s1 < s0 && s1 > sGoal + 1e-3 * (s0 - sGoal));
+    settle(zc);
+    check("and ends at its goal",
+          !zc.zooming() && std::fabs(zc.orbitDistance() - sGoal) <= 1e-3 * (s0 - sGoal));
+    // The map's scale takes the same step.
+    zc.setZoomSmoothing(0.0);
+    zc.setZoomStep(0.75);
+    zc.frameMap(0.0, 0.0, 40.0);
+    zc.mouseWheel(1.0);
+    check("Map: a notch scales the parallel scale by the step",
+          std::fabs(root("zs.camera.map.scale").value<double>() - 30.0) < 1e-9);
+  }
+
   printf("\n%s (%d failures)\n", failures ? "FAILED" : "ALL PASS", failures);
   // cvcGL's state_object / handler-thread teardown races at process exit (a known,
   // harmless issue, independent of the checks above). Hard-exit with the real

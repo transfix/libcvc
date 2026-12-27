@@ -2343,6 +2343,14 @@ Named cameras that viewports draw from with `camera: <id>`. Each is at
 `<scope>.viewers.<id>.camera`, so every view on it moves when any of them does. An entry with no
 id is skipped. A named camera is framed on the whole scene the first time a view shows it.
 
+A camera's wheel scales its zoom (the orbit distance, or the parallel scale in `map` and `slice`)
+by `settings.zoom_step` under its key, 0.9 a notch in and divided by it a notch out, and glides
+there over `settings.zoom_tau` seconds (0.15; 0 lands each notch at once). A program MAY write
+either. `zoom_step` is kept within 0.5 and 1 - 1e-9. A notch during a glide moves the glide's goal
+by the step as it is then, and the glide ends within a hundredth of a notch of its goal (at most
+1e-3 in the log of the zoom). The capability token `camera.zoom_step` (§11.9) holds where the
+camera takes it.
+
 - `mode` is `orbit` (the default), `fly`, `track` (following the node `track:` names), `map` (top
   down) or `slice` (down one axis).
 - `azimuth` and `elevation` (degrees) are where an orbit starts, and `zoom` a factor on the framed
@@ -6212,7 +6220,7 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   mount has a `mounts:` slot to open a document in. The outermost document holds every
   `delegate.*` and `extend.*` token and `net.origin`, and no `access.*` or `request.*` token.
 - **A capability token**, a fact about the host: `gl.scene`, `gl.scene.shaders`, `scene.physics`,
-  `gl.ui.shaders`, `gl.shaders`, `gl.view`, `ui.windows`, `ui.menubar`, `ui.color`,
+  `camera.zoom_step`, `gl.ui.shaders`, `gl.shaders`, `gl.view`, `ui.windows`, `ui.menubar`, `ui.color`,
   `ui.group_click`, `ui.fullscreen`, `ui.maximize`, `ui.context_menu`, `input.mouse`,
   `input.keyboard`, `input.on_change`, `raster.bitmap`, `term`, `term.kitty`, `term.sixel`,
   `net`, `net.auth`, `net.auth.persist`, `image.url`, `image.background`, `image.animated`,

@@ -250,6 +250,20 @@ constexpr int kClickSlop = 4; // px: farther than this from the press is a drag,
 constexpr double kMapEyeHeight = 1000.0;
 constexpr double kMinMapScale = 1e-3;
 
+// A wheel notch scales the zoom (the orbit distance, the map's or the slice's scale) by
+// settings.zoom_step, kept within these: 0.5 halves it at a notch, and the top is a billionth short
+// of 1, since an orbit about a body's middle, close over its ground, takes notches of a few parts
+// in a million (the earth's, 2 km up: 1 - 8e-6 for 2.6% of the height). A value that is not a
+// number leaves the step as it was.
+constexpr double kMinZoomStep = 0.5, kMaxZoomStep = 1.0 - 1e-9;
+inline double zoomStepWithin(double v, double keep) {
+  return std::isfinite(v) ? std::clamp(v, kMinZoomStep, kMaxZoomStep) : keep;
+}
+// Where the wheel's glide ends: this close to its goal, in the log of the zoom. A hundredth of a
+// notch, at most 1e-3 (the default step's, 0.9, is 1.05e-3), so a small step glides as far into
+// its notch as a large one does; a fixed 1e-3 ended a glide of 1 - 8e-6 on its first frame.
+inline double zoomGlideEnd(double step) { return std::min(1e-3, 0.01 * std::fabs(std::log(step))); }
+
 struct Vec3 {
   double x = 0, y = 0, z = 0;
 };
@@ -555,8 +569,11 @@ struct CameraController::Impl {
   // time constant, in seconds; 0 zooms at once. zoomWrote is the value the easing last wrote, so a
   // zoom set by anyone else (a fit, a focus, state) ends it.
   double zoomTau = 0.15;
+  // What a wheel notch scales the zoom by (kMinZoomStep to kMaxZoomStep): "settings.zoom_step".
+  double zoomStep = 0.9;
   bool zooming = false;
   double zoomGoal = 0.0, zoomWrote = 0.0;
+  double zoomEnd = 1e-3; // zoomGlideEnd of the step the last notch took
   // key bindings, in SDL's names (canonical_key matches them with VTK's keysyms)
   std::string kForward = "W", kBackward = "S", kLeft = "A", kRight = "D";
   std::string kUp = "Space", kDown = "Left Ctrl", kToggle = "Tab", kSprint = "Left Shift";
@@ -856,6 +873,7 @@ void CameraController::seedState() {
   getState("settings.primary_drag_steers").value(s.primaryDragSteers ? 1 : 0);
   getState("settings.pose_mirror_hz").value(s.poseMirrorHz);
   getState("settings.zoom_tau").value(s.zoomTau);
+  getState("settings.zoom_step").value(s.zoomStep);
   getState("settings.orbit_keys").value(s.orbitKeys ? 1 : 0);
   getState("keys.forward").value(s.kForward);
   getState("keys.backward").value(s.kBackward);
@@ -969,6 +987,7 @@ void CameraController::readAllFromState() {
   s.primaryDragSteers = i("settings.primary_drag_steers", s.primaryDragSteers ? 1 : 0) != 0;
   s.poseMirrorHz = d("settings.pose_mirror_hz", s.poseMirrorHz);
   s.zoomTau = std::max(0.0, d("settings.zoom_tau", s.zoomTau));
+  s.zoomStep = zoomStepWithin(d("settings.zoom_step", s.zoomStep), s.zoomStep);
   s.orbitKeys = i("settings.orbit_keys", s.orbitKeys ? 1 : 0) != 0;
   s.kForward = str("keys.forward", s.kForward);
   s.kBackward = str("keys.backward", s.kBackward);
@@ -1028,6 +1047,7 @@ void CameraController::syncConfigToState() {
   getState("settings.primary_drag_steers").value(s.primaryDragSteers ? 1 : 0);
   getState("settings.pose_mirror_hz").value(s.poseMirrorHz);
   getState("settings.zoom_tau").value(s.zoomTau);
+  getState("settings.zoom_step").value(s.zoomStep);
   getState("settings.orbit_keys").value(s.orbitKeys ? 1 : 0);
   getState("keys.forward").value(s.kForward);
   getState("keys.backward").value(s.kBackward);
@@ -1674,7 +1694,7 @@ void CameraController::update(double dtSeconds) {
       const double a = 1.0 - std::exp(-std::max(0.0, dtSeconds) / std::max(1e-6, s.zoomTau));
       const double lv = std::log(v), lg = std::log(s.zoomGoal);
       v = std::exp(lv + (lg - lv) * a);
-      if (std::fabs(lg - std::log(v)) < 1e-3) {
+      if (std::fabs(lg - std::log(v)) < s.zoomEnd) {
         v = s.zoomGoal;
         s.zooming = false;
       }
@@ -1932,9 +1952,9 @@ void CameraController::wheelZoom(double steps) {
     return;
   }
   // Zoom = the map's parallel scale (the only 2-D zoom that means anything), else the orbit
-  // distance. A notch moves the goal 10%; with zoomTau > 0, update() eases the zoom to it, so a
-  // run of notches is one smooth glide instead of a jump per notch. A notch during the glide
-  // moves the goal on from where it was headed.
+  // distance. A notch scales the goal by zoomStep (0.9, 10% in); with zoomTau > 0, update() eases
+  // the zoom to it, so a run of notches is one smooth glide instead of a jump per notch. A notch
+  // during the glide moves the goal on from where it was headed, by the step as it is now.
   const bool map = s.mode == Mode::Map, slice = s.mode == Mode::Slice;
   if (map)
     s.mapFitUserZoomed = true; // their framing now — stop auto-fitting on resize
@@ -1942,11 +1962,13 @@ void CameraController::wheelZoom(double steps) {
     s.sliceFitUserZoomed = true;
   double &v = slice ? s.sliceScale : map ? s.mapScale : s.orbitDistance;
   const double from = s.zooming && v == s.zoomWrote ? s.zoomGoal : v;
-  const double goal = std::max(map || slice ? kMinMapScale : 1e-4, from * std::pow(0.9, steps));
+  const double goal =
+      std::max(map || slice ? kMinMapScale : 1e-4, from * std::pow(s.zoomStep, steps));
   if (s.zoomTau > 0.0) {
     s.zooming = true;
     s.zoomGoal = goal;
     s.zoomWrote = v;
+    s.zoomEnd = zoomGlideEnd(s.zoomStep);
     return;
   }
   s.zooming = false;
@@ -1965,6 +1987,11 @@ void CameraController::setZoomSmoothing(double tauSeconds) {
   syncConfigToState();
 }
 double CameraController::zoomSmoothing() const { return m_impl->zoomTau; }
+void CameraController::setZoomStep(double ratio) {
+  m_impl->zoomStep = zoomStepWithin(ratio, m_impl->zoomStep);
+  syncConfigToState();
+}
+double CameraController::zoomStep() const { return m_impl->zoomStep; }
 bool CameraController::zooming() const { return m_impl->zooming; }
 
 void CameraController::dolly(double steps) {
