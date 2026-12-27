@@ -2233,6 +2233,23 @@ TEST_F(CvcCliTest, ExecStepLimitKillsProcess) {
   EXPECT_NE(std::string::npos, r.output.find("cvc exec: ")) << r.output;
 }
 
+// A child the script spawns has the script's caps: under --max-steps 5000 a loop of 100,000
+// rounds is killed at its own 5000th step. It once ran to its end (320,015 steps, uncapped).
+TEST_F(CvcCliTest, ExecASpawnedChildKeepsTheStepLimit) {
+  const std::string file = path("spawns.sx");
+  {
+    std::ofstream f(file);
+    f << "(set c (spawn \"(begin (set i 0) (while (< i 100000) (set i (+ i 1))) i)\"))\n"
+         "(set st \"ready\")\n"
+         "(while (or (= st \"ready\") (= st \"running\"))\n"
+         "  (begin (sleep 0.01) (set st (get-attr (inspect c) \"status\"))))\n"
+         "(print (str-concat \"child: \" st \" \" (str (get-attr (inspect c) \"steps\"))))\n";
+  }
+  auto r = cvc("exec -f " + file + " --max-steps 5000");
+  EXPECT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("child: killed 5000")) << r.output;
+}
+
 // An error the script doesn't catch ends it: what ran before it ran, nothing after it does, the
 // error is on stderr and the exit status is 1. (It once ended the script with no word and 0.)
 TEST_F(CvcCliTest, ExecSaysWhatErrorEndedTheScript) {

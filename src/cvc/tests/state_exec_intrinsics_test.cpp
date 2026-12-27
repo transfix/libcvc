@@ -2795,6 +2795,274 @@ TEST_F(IsolatedSpawn, AChildsAccountIsItsOwn) {
   EXPECT_EQ(result(kids[1]), "#f");
 }
 
+// --- A spawned child's caps (child_options) ---
+//
+// A child has each of its parent's caps as its own, as a forked child does: its steps, run time,
+// step time, memory and messages are counted from nothing, and its async calls are charged at the
+// parent's rate. These cases run on both schedulers and through both spawns (spawn-isolated's
+// fallback, with no spawn set; state_exec_groups_test's SC-1 carries the caps to a set's group).
+// Before, a child had none of them: under `cvc exec --max-steps 5000` a child ran 320,015 steps.
+
+namespace {
+
+// The natives a parent and each child get: (my-caps), the running process's caps as a list
+// (max_steps max_time max_step_time max_memory max_messages max_message_bytes rate), the rate nil
+// when unset; and (spin-for SECONDS), which runs that long unless its step's deadline cuts it.
+void bind_caps_natives(const environment_ptr &env, intrinsics_context *c) {
+  builtins::register_fn(env, "my-caps", [c](std::span<const value_t>) -> value_t {
+    const process_ptr &p = c->sched->current_process();
+    if (!p)
+      return nil_value();
+    return make_list(
+        {value_t(static_cast<int64_t>(p->max_steps)), value_t(p->max_time),
+         value_t(p->max_step_time), value_t(static_cast<int64_t>(p->max_memory)),
+         value_t(static_cast<int64_t>(p->max_messages)),
+         value_t(static_cast<int64_t>(p->max_message_bytes)),
+         p->async_steps_per_cpu_ms ? value_t(*p->async_steps_per_cpu_ms) : nil_value()});
+  });
+  builtins::register_fn(env, "spin-for", [](call_args a) -> value_t {
+    double seconds = 0.0;
+    if (const auto *d = a.size() == 1 ? std::get_if<double>(&a[0].v) : nullptr)
+      seconds = *d;
+    else if (const auto *i = a.size() == 1 ? std::get_if<int64_t>(&a[0].v) : nullptr)
+      seconds = static_cast<double>(*i);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < until)
+      eval_deadline_check(a.context(), "spin-for");
+    return value_t(true);
+  });
+}
+
+// (my-caps)'s list as numbers, -1 for an unset rate; empty for anything else.
+std::vector<double> caps_of(const std::optional<value_t> &v) {
+  std::vector<double> out;
+  const list_ptr *l = v ? std::get_if<list_ptr>(&v->v) : nullptr;
+  if (!l || !*l)
+    return out;
+  for (const value_t &x : **l) {
+    if (const auto *i = std::get_if<int64_t>(&x.v))
+      out.push_back(static_cast<double>(*i));
+    else if (const auto *d = std::get_if<double>(&x.v))
+      out.push_back(*d);
+    else
+      out.push_back(-1.0);
+  }
+  return out;
+}
+
+// `s` as a DSL string literal.
+std::string caps_lit(const std::string &s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '\\' || c == '"')
+      out += '\\';
+    out += c;
+  }
+  return out + "\"";
+}
+
+// Which scheduler runs the parent, and which spawn makes its child.
+struct caps_param {
+  bool async;
+  const char *spawn;
+};
+
+std::string caps_param_name(const ::testing::TestParamInfo<caps_param> &i) {
+  return std::string(i.param.async ? "Async" : "Sync") +
+         (std::string(i.param.spawn) == "spawn" ? "Spawn" : "SpawnIsolated");
+}
+
+} // namespace
+
+class SpawnCaps : public SpawnContext, public ::testing::WithParamInterface<caps_param> {
+protected:
+  async_scheduler async;
+
+  void SetUp() override {
+    SpawnContext::SetUp();
+    if (GetParam().async)
+      ictx.sched = &async;
+    ictx.spawn_context = make_spawn_context(
+        nullptr, [](const environment_ptr &e, intrinsics_context &c) { bind_caps_natives(e, &c); });
+  }
+
+  // A child once every process has ended: its row and its value.
+  struct ran_child {
+    process_info info{};
+    std::optional<value_t> value;
+  };
+
+  // The child `script` that a parent run under `opts` spawns, named "kid".
+  ran_child run_child(const std::string &script, execute_options opts) {
+    env = builtins::make_default_environment();
+    register_intrinsics(env, &ictx);
+    bind_caps_natives(env, &ictx);
+    opts.env = env;
+    const std::string program =
+        std::string("(") + GetParam().spawn + " " + caps_lit(script) + " \"kid\")";
+    std::optional<value_t> parent;
+    if (GetParam().async) {
+      const int pid = async.execute(program, opts);
+      async.sync_run(std::nullopt, 60.0);
+      parent = async.get_result(pid);
+    } else {
+      const int pid = sched.execute(program, opts);
+      sched.run(std::nullopt, 60.0);
+      parent = sched.get_result(pid);
+    }
+    ran_child out;
+    const auto *pid = parent ? std::get_if<int64_t>(&parent->v) : nullptr;
+    if (!pid) {
+      ADD_FAILURE() << "the parent made no child";
+      return out;
+    }
+    const int child = static_cast<int>(*pid);
+    scheduler_base &on = GetParam().async ? static_cast<scheduler_base &>(async) : sched;
+    if (const std::optional<process_info> info = on.get_process_info(child))
+      out.info = *info;
+    else
+      ADD_FAILURE() << "no row for the child " << child;
+    out.value = GetParam().async ? async.get_result(child) : sched.get_result(child);
+    return out;
+  }
+
+  // What ended the child: its exit error, or its value.
+  static std::string how(const ran_child &kid) {
+    if (kid.info.exit_error)
+      return *kid.info.exit_error;
+    return kid.value ? to_string(*kid.value) : std::string("<no value>");
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(BothSchedulersBothSpawns, SpawnCaps,
+                         ::testing::Values(caps_param{false, "spawn"},
+                                           caps_param{false, "spawn-isolated"},
+                                           caps_param{true, "spawn"},
+                                           caps_param{true, "spawn-isolated"}),
+                         caps_param_name);
+
+// The child has each cap its parent has, and a parent with none gives it none. The sync scheduler
+// ignores max_step_time, so none of its processes has one.
+TEST_P(SpawnCaps, TheChildHasItsParentsCaps) {
+  execute_options opts;
+  opts.max_steps = 50000;
+  opts.max_time = 30.0;
+  opts.max_step_time = 5.0;
+  opts.max_memory = std::uint64_t{64} << 20;
+  opts.max_messages = 50;
+  opts.max_message_bytes = 65536;
+  opts.async_steps_per_cpu_ms = 1000.0;
+  const ran_child kid = run_child("(my-caps)", opts);
+  EXPECT_EQ(caps_of(kid.value),
+            (std::vector<double>{50000, 30.0, GetParam().async ? 5.0 : 0.0,
+                                 double(std::uint64_t{64} << 20), 50, 65536, 1000.0}))
+      << how(kid);
+  const ran_child free = run_child("(my-caps)", {});
+  EXPECT_EQ(caps_of(free.value), (std::vector<double>{0, 0, 0, 0, 0, 0, -1})) << how(free);
+}
+
+// cvc exec's case: a parent held to 5000 steps spawns a loop of 100,000 rounds. The child is
+// killed at its own 5000th step, where it ran to its end before.
+TEST_P(SpawnCaps, AChildCannotOutrunTheStepCap) {
+  execute_options opts;
+  opts.max_steps = 5000;
+  const ran_child kid = run_child("(begin (set i 0) (while (< i 100000) (set i (+ i 1))) i)", opts);
+  EXPECT_EQ(kid.info.status, process_status::killed) << how(kid);
+  EXPECT_EQ(kid.info.exit_error.value_or(""), "max_steps_exceeded");
+  EXPECT_LE(kid.info.step_count, 5000u + 16u) << "at most a slice over (Stage S)";
+}
+
+// A loop of 3,000,000 rounds takes far more than 50 ms of running time.
+TEST_P(SpawnCaps, AChildCannotOutrunTheTimeCap) {
+  execute_options opts;
+  opts.max_time = 0.05;
+  const ran_child kid =
+      run_child("(begin (set i 0) (while (< i 3000000) (set i (+ i 1))) i)", opts);
+  EXPECT_EQ(kid.info.status, process_status::killed) << how(kid);
+  EXPECT_EQ(kid.info.exit_error.value_or(""), "time_limit_exceeded");
+}
+
+// One step of 5 s, under a step time cap of 0.25 s (the async scheduler's alone).
+TEST_P(SpawnCaps, AChildCannotOutrunTheStepTimeCap) {
+  if (!GetParam().async)
+    GTEST_SKIP() << "the sync scheduler has no step time cap";
+  execute_options opts;
+  opts.max_step_time = 0.25;
+  const auto t0 = std::chrono::steady_clock::now();
+  const ran_child kid = run_child("(spin-for 5)", opts);
+  EXPECT_EQ(kid.info.status, process_status::killed) << how(kid);
+  EXPECT_EQ(kid.info.exit_error.value_or(""), "time_limit_exceeded");
+  EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), 4.0);
+}
+
+// HeapBudgetTest's program, which keeps more than 256 KiB: killed over the budget, or failed by
+// the allocation limit that the budget sets. Either way it was measured, which only a process
+// with a memory cap is.
+TEST_P(SpawnCaps, AChildCannotOutrunTheMemoryCap) {
+  execute_options opts;
+  opts.max_memory = 256 * 1024;
+  const ran_child kid = run_child("(begin (set keep (list)) (set i 0) (while (< i 60) "
+                                  "(begin (append keep (collections.range 200)) (set i (+ i 1)))) "
+                                  "(length keep))",
+                                  opts);
+  const std::string error = kid.info.exit_error.value_or("");
+  EXPECT_TRUE(error == "memory_limit_exceeded" ||
+              error.find("allocation limit") != std::string::npos)
+      << how(kid);
+  EXPECT_GT(kid.info.heap_measurements, 0u);
+}
+
+// Ten sends under a cap of three, and one send of 500 bytes under a cap of 100.
+TEST_P(SpawnCaps, AChildCannotOutrunTheMessageCaps) {
+  execute_options count;
+  count.max_messages = 3;
+  const ran_child many =
+      run_child("(begin (for i (range 10) (msg-send \"caps.out\" \"x\")) 10)", count);
+  EXPECT_EQ(many.info.status, process_status::killed) << how(many);
+  EXPECT_EQ(many.info.exit_error.value_or(""), "message_limit_exceeded");
+  EXPECT_EQ(many.info.message_count, 3u);
+  execute_options bytes;
+  bytes.max_message_bytes = 100;
+  const ran_child big = run_child("(begin (set s \"\") (for i (range 50) (set s (str-concat s "
+                                  "\"0123456789\"))) (msg-send \"caps.out\" s) 1)",
+                                  bytes);
+  EXPECT_EQ(big.info.status, process_status::killed) << how(big);
+  EXPECT_EQ(big.info.exit_error.value_or(""), "message_bytes_exceeded");
+}
+
+// A forked child copies its parent's caps, the charge rate of its async calls included.
+TEST_F(SpawnContext, AForkedChildKeepsEveryCap) {
+  async_scheduler async;
+  const std::string program = "(begin (set k (fork)) (if (= k 0) (my-caps) k))";
+  const auto start = [&](scheduler_base &s) {
+    ictx.sched = &s;
+    env = builtins::make_default_environment();
+    register_intrinsics(env, &ictx);
+    bind_caps_natives(env, &ictx);
+    execute_options opts;
+    opts.env = env;
+    opts.max_steps = 50000;
+    opts.max_messages = 50;
+    opts.async_steps_per_cpu_ms = 1000.0;
+    return s.execute(program, opts);
+  };
+  const std::vector<double> want{50000, 0, 0, 0, 50, 0, 1000.0};
+  {
+    const int parent = start(sched);
+    sched.run(std::nullopt, 10.0);
+    const std::optional<value_t> child = sched.get_result(parent);
+    ASSERT_TRUE(child && std::holds_alternative<int64_t>(child->v));
+    EXPECT_EQ(caps_of(sched.get_result(static_cast<int>(std::get<int64_t>(child->v)))), want);
+  }
+  {
+    const int parent = start(async);
+    async.sync_run(std::nullopt, 10.0);
+    const std::optional<value_t> child = async.get_result(parent);
+    ASSERT_TRUE(child && std::holds_alternative<int64_t>(child->v));
+    EXPECT_EQ(caps_of(async.get_result(static_cast<int>(std::get<int64_t>(child->v)))), want);
+  }
+}
+
 // make_spawn_context's own default base is frozen and shared by its children, which are movable
 // only with no after_register (MV-1); a host's base is left as it is and its children are not
 // movable; spawn_flags{movable} is the host's promise, whatever the base and hook.

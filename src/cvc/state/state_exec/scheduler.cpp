@@ -1962,6 +1962,7 @@ int scheduler::fork(int pid) {
   child->heap_check_steps = parent.heap_check_steps;
   child->max_messages = parent.max_messages;
   child->max_message_bytes = parent.max_message_bytes;
+  child->async_steps_per_cpu_ms = parent.async_steps_per_cpu_ms; // what its async calls cost
   child->signal_handlers = parent.signal_handlers;
   child->create_time = std::chrono::steady_clock::now();
   child->parent_pid = pid;
