@@ -4153,12 +4153,25 @@ jobs:
       # narrows it to 28 bits for its whole VM. A self-hosted runner is a container, which can't
       # set the host kernel's sysctl, and the host keeps its own: there, whatever runs a sanitized
       # program (the TSan check, the build, the suites) runs under `setarch -R`, with randomization
-      # off for those processes alone. SAN_NO_ASLR is that prefix, empty on a hosted runner.
+      # off for those processes alone.
+      # It runs them on every CPU of its container too (taskset). A self-hosted runner's process can
+      # hold an affinity mask narrower than the container's CPUs, and its jobs inherit it: 3 CPUs
+      # of 8 on 2026-12-27, where exec_pool_test skipped a case these lanes require (three workers
+      # beside the caller: 4 CPUs). Naming every CPU replaces that mask; the kernel keeps to the
+      # container's. SAN_RUN is the whole prefix, empty on a hosted runner.
       - name: Narrow mmap randomization for the sanitizer runtimes
         shell: bash
         run: |
           if [ "${{ runner.environment }}" = self-hosted ]; then
-            echo "SAN_NO_ASLR=setarch $(uname -m) -R" >> "$GITHUB_ENV"
+            run="taskset -c 0-1023 setarch $(uname -m) -R"
+            mask() { "$@" sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status; }
+            echo "The runner's CPUs: $(mask). The lane's: $(mask $run)."
+            cpus=$($run nproc)
+            if [ "$cpus" -lt 4 ]; then
+              echo "::error::this runner gives the lane $cpus CPU(s); its suites need 4"
+              exit 1
+            fi
+            echo "SAN_RUN=$run" >> "$GITHUB_ENV"
           else
             sudo sysctl vm.mmap_rnd_bits=28
           fi
@@ -4178,7 +4191,7 @@ jobs:
             sudo apt-get install -y "libclang-rt-$major-dev"
             clang -fsanitize=thread "$RUNNER_TEMP/tsan_check.c" -o "$RUNNER_TEMP/tsan_check"
           fi
-          ${SAN_NO_ASLR:-} "$RUNNER_TEMP/tsan_check"
+          ${SAN_RUN:-} "$RUNNER_TEMP/tsan_check"
           # The leg's --gcc-install-dir must name an installed gcc 13 (its libstdc++).
           test -d /usr/lib/gcc/x86_64-linux-gnu/13 ||
             { echo "::error::/usr/lib/gcc/x86_64-linux-gnu/13 is missing"; exit 1; }
@@ -4227,7 +4240,7 @@ jobs:
           SAN_CXX_TESTS: ${{ matrix.cxx_tests || env.SAN_CXX_TESTS }}
         # -k 0: build on past a failing object, so one run lists every error (a new compiler leg
         # such as clang-tsan otherwise shows them one push at a time).
-        run: ${SAN_NO_ASLR:-} cmake --build build --parallel --target $SAN_CXX_TESTS state_exec_bench pycvc -- -k 0
+        run: ${SAN_RUN:-} cmake --build build --parallel --target $SAN_CXX_TESTS state_exec_bench pycvc -- -k 0
 
       - name: Compiler cache statistics (self-hosted)
         if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
@@ -4261,7 +4274,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S3C }}
             ${{ env.SAN_REQUIRED_S2C }}
             ${{ env.SAN_REQUIRED_NET }}
-        run: ${SAN_NO_ASLR:-} bash .github/sanitizers/run.sh "${{ matrix.name }}"
+        run: ${SAN_RUN:-} bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
       - name: Upload the sanitizer logs
         if: always()
