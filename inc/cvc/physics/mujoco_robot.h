@@ -170,7 +170,7 @@ constexpr int mujoco_slot_geoms = 4;
 // step's alone (a peak of m v / dt, and a body resting on the robot jittering with it), so the
 // damping ratio is held to mujoco_slot_most_damping t / dt (a step takes out no more than about
 // 40% of the closing speed), and to no less than 1: the least restitution a robot's slots give is
-// mujoco_robot::least_restitution (5% at 2 ms).
+// mujoco_robot::least_restitution (4.8% at 2 ms).
 constexpr double mujoco_slot_contact_time = 0.02; // s
 constexpr double mujoco_slot_most_damping = 0.2;
 double mujoco_contact_restitution(double damping_ratio);
