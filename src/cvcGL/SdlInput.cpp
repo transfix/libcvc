@@ -133,7 +133,7 @@ InputEvent key_event(const SDL_Event &e) {
   return ie;
 }
 
-// An SDL key or pointer event as an InputEvent; false for any other event.
+// An SDL key, pointer or window-focus event as an InputEvent; false for any other event.
 bool to_input(const SDL_Event &e, InputEvent &ie) {
   switch (e.type) {
   case SDL_EVENT_KEY_DOWN:
@@ -166,8 +166,25 @@ bool to_input(const SDL_Event &e, InputEvent &ie) {
     ie.dx = e.wheel.x;
     ie.dy = e.wheel.y;
     return true;
+  case SDL_EVENT_WINDOW_FOCUS_LOST:
+  case SDL_EVENT_WINDOW_HIDDEN: // the browser's page hidden, which may keep the page's focus
+    ie = InputEvent{};
+    ie.kind = InputEvent::Kind::FocusLost;
+    return true;
+  case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    ie = InputEvent{};
+    ie.kind = InputEvent::Kind::FocusGained;
+    return true;
+  case SDL_EVENT_WINDOW_SHOWN: { // ... and shown again: no focus event follows if it kept it
+    SDL_Window *w = SDL_GetWindowFromEvent(&e);
+    if (!w || w != SDL_GetKeyboardFocus())
+      return false;
+    ie = InputEvent{};
+    ie.kind = InputEvent::Kind::FocusGained;
+    return true;
+  }
   default:
-    return false; // quit, window, text, gamepad...: the host's (v1 = keyboard + mouse)
+    return false; // quit, resize, text, gamepad...: the host's
   }
 }
 

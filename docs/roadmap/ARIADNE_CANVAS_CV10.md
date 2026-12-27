@@ -1762,6 +1762,30 @@ when the page becomes hidden. The browser pad checked by hand and recorded. Test
 6. arigl's Controls rows for a 3D world are unchanged (no paddle rows).
 7. Two apps each keep their own pad leaves.
 
+*As built, BK2:*
+
+- *The entry* is `Runtime::post_pad(slot, inputs)`: the host posts a slot's readings every frame,
+  `{}` for no gamepad, and they stand until it posts again. Four slots (`Runtime::kPadSlots`), of
+  which arigl feeds slot 0. A reading is kept to a thousandth, so a resting stick's noise is not a
+  write a frame.
+- *The gate for the outermost document* is that no application has the focus and none has a modal
+  prompt up. `ariadne.input.keys` still reaches it always (SH20 F7), so a game there reads
+  `ariadne.focused` for its keys (5.4).
+- *A slot's leaf is written only where a gamepad was held.* A scope that never had one has no pad
+  leaf, not `{}`, so a reader takes a missing leaf as at rest.
+- *A quit application's leaves are emptied:* a quit keeps its state, and its next run must not start
+  with a stick pushed.
+- *`SdlInput` reports the window's focus* (`InputEvent::Kind::FocusLost`, `FocusGained`), in order
+  with the keys. SDL's emscripten backend turns the page's blur and `visibilitychange` into the same
+  events, so arigl-web needs no script of its own. A window VTK made (`$CVCGL_SDL_WINDOW=0`) reports
+  neither.
+- *An unfocused window reads no gamepad at all:* arigl hands `set_gamepad` none, so the walking
+  user's stick stops too. SDL drops a gamepad's new presses in the background but keeps one already
+  held as it was, which left a held stick walking behind another window.
+- *Tests beyond the list:* `cvcgl_ariadne_gamepad` (SDL's virtual gamepad through `SdlGamepad` and
+  `AriRuntime` to the leaves) and `arigl_web_gamepad.mjs` (test 5's browser half, with the page's
+  `navigator.getGamepads` answered by the test).
+
 **BK3a, the arena under the holon** (core; no document). `holon.h` and `holon.cpp`:
 `attach_arena` and the arena branch at the top of `on_step`; `holon_sync.cpp`: server_pump's
 arena branch (control events from the roster, requests and stalls; no bodies);

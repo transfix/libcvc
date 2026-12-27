@@ -825,6 +825,9 @@ ari::InputEvent to_ari(const cvc::gl::InputEvent &e) {
   case GK::MouseWheel:
     a.kind = AK::MouseWheel;
     break;
+  case GK::FocusLost: // the window's, not the document's: the input pump takes them
+  case GK::FocusGained:
+    break;
   }
   a.key = e.key;
   a.mods = e.mods;
@@ -2650,6 +2653,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     // the document sees them this frame.
     cvc::gl::SdlInput sdl;
     sdl.init();
+    bool window_focused = true; // until SDL says the window (or the browser's page) lost it
     std::string exit_signal;
     ari::host_signals &osSignals = ari::signals_of(app); // trapped while signalRoute (below) lives
     rt.set_input_pump([&] {
@@ -2663,6 +2667,14 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       // release always is the document's, so nothing the document saw go down stays held.
       for (const cvc::gl::InputEvent &e : sdl.poll()) {
         using K = cvc::gl::InputEvent::Kind;
+        if (e.kind == K::FocusLost || e.kind == K::FocusGained) {
+          // Behind another window, or on a hidden page, no key's release comes here and no
+          // gamepad is the document's: all let go (ARIADNE_SHELL_SH20.md F6).
+          window_focused = e.kind == K::FocusGained;
+          if (!window_focused)
+            rt.app_runtime().runtime().post_focus_lost();
+          continue;
+        }
         ari::InputEvent ev = to_ari(e);
         ev.ui =
             (e.kind == K::KeyDown && ui.wantsKeyboard()) ||
@@ -2671,18 +2683,21 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         rt.post_input(ev);
       }
       // The gamepad: its new presses for the Controls window's gamepad Change, and itself for the
-      // room's controls, unless that Change is waiting for one.
+      // room's controls and the document (ariadne.input.pad), unless that Change is waiting for
+      // one or the window has not the focus.
       pad.update();
       for (const std::string &input : pad.pressed())
         rt.app_runtime().runtime().post_pad_press(input);
       cvc::gl::SdlGamepad *active_pad =
-          pad.connected() && !rt.app_runtime().runtime().key_capture_pending() ? &pad : nullptr;
+          pad.connected() && window_focused && !rt.app_runtime().runtime().key_capture_pending()
+              ? &pad
+              : nullptr;
       conf.gamepad(active_pad);
 #if CVC_ENABLE_WS || CVC_ENABLE_GRPC
       if (world_conf)
         world_conf->gamepad(active_pad);
 #endif
-      rt.set_gamepad(active_pad); // the user walking in the world (OW7f)
+      rt.set_gamepad(active_pad); // the user walking in the world (OW7f), and the document
       for (std::string sig = osSignals.take_trapped(); !sig.empty(); sig = osSignals.take_trapped())
         if (!rt.post_signal(sig, "os")) { // no on_signal: the host's default is to stop
           exit_signal = sig;

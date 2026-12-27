@@ -1544,6 +1544,95 @@ TEST(AriadneGrantsRuntime, AMountSeesHeldKeysOnlyWithTheFocus) {
   EXPECT_EQ(keys("t1"), "[]");
 }
 
+// CV10 5.4 a gamepad's readings reach the one scope that has the focus: the document itself while
+// no application has it, else the focused application if it holds delegate.keys. The one that loses
+// it gets {} once, and a modal prompt takes them from every application.
+TEST(AriadneGrantsRuntime, OnlyTheFocusedScopeSeesTheGamepad) {
+  ShellFixture s("ariadne_grants_bk2_pad");
+  Runtime &rt = s.rt();
+  const std::string ticker = write_doc(s.dir, "ticker.ari", kTicker).generic_string();
+  std::string keyless = kTicker;
+  keyless.erase(keyless.find("requires:"), keyless.find("on_tick:") - keyless.find("requires:"));
+  put(s.app, "ui.shell.apps.t1.uri", ticker);
+  put(s.app, "ui.shell.apps.t2.uri", ticker);
+  put(s.app, "ui.shell.apps.t3.uri", write_doc(s.dir, "keyless.ari", keyless).generic_string());
+  const auto pad = [&](const std::string &as) {
+    const std::string at = as.empty() ? "ui.shell" : "ui.shell.includes." + as;
+    const std::string first = peek(s.app, at + ".ariadne.input.pad");
+    EXPECT_EQ(first, peek(s.app, at + ".ariadne.input.pads.0")) << as;
+    return first;
+  };
+  ASSERT_TRUE(pump_until(rt, [&] {
+    return !peek(s.app, "ui.shell.includes.t1.ticks").empty() &&
+           !peek(s.app, "ui.shell.includes.t2.ticks").empty() &&
+           !peek(s.app, "ui.shell.includes.t3.ticks").empty();
+  }));
+  const std::string held = R"({"LeftX":-1})";
+  ASSERT_EQ(run(rt, R"((app-focus "t1"))"), "");
+  pump(rt);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.t1");
+  rt.post_pad(0, {{"LeftX", -1.0}});
+  pump(rt, 2);
+  EXPECT_EQ(pad("t1"), held);
+  EXPECT_EQ(pad("t2"), "") << "never written";
+  EXPECT_EQ(pad(""), "") << "the document gets none while an application has the focus";
+  int cleared = 0;
+  const auto watch = cvc::state::instance(s.app)("ui.shell.includes.t1.ariadne.input.pad")
+                         .valueChanged.connect([&] { ++cleared; });
+  ASSERT_EQ(run(rt, R"((app-focus "t2"))"), "");
+  pump(rt, 4);
+  EXPECT_EQ(pad("t2"), held) << "at once, the stick still held";
+  EXPECT_EQ(pad("t1"), "{}");
+  EXPECT_EQ(cleared, 1) << "{} once";
+  watch.disconnect();
+  // A modal prompt: from every application, and back when it is answered.
+  rt.run_program(R"((state-set "answer" (message-box "Sure?")))", nullptr);
+  ASSERT_TRUE(pump_until(rt, [&] { return drew_window(s.be, "Message"); }));
+  pump(rt, 2);
+  EXPECT_EQ(pad("t2"), "{}") << "the prompt takes them";
+  EXPECT_EQ(pad("t1"), "{}");
+  s.be.press = "OK";
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.answer") == "OK"; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return pad("t2") == held; })) << pad("t2");
+  // An application that does not hold delegate.keys has the focus: nobody gets them.
+  ASSERT_EQ(run(rt, R"((app-focus "t3"))"), "");
+  pump(rt, 2);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.t3");
+  EXPECT_EQ(pad("t2"), "{}");
+  EXPECT_EQ(pad("t3"), "");
+  EXPECT_EQ(pad(""), "");
+  // The focused application quits while the stick is held: whoever has the focus next gets them.
+  ASSERT_EQ(run(rt, R"((app-focus "t2"))"), "");
+  pump(rt, 2);
+  EXPECT_EQ(pad("t2"), held);
+  ASSERT_TRUE(rt.quit_mounted("ui.shell.includes.t2"));
+  pump(rt, 6);
+  const std::string next = peek(s.app, "ui.shell.ariadne.focus");
+  EXPECT_NE(next, "includes.t2");
+  EXPECT_EQ(pad("t2"), "{}") << "a quit application's state keeps no reading for its next run";
+  for (const std::string as : {"t1", "t3", ""})
+    EXPECT_EQ(pad(as) == held, as != "t3" && next == (as.empty() ? "" : "includes." + as))
+        << as << ", focus " << next;
+}
+
+// The document itself gets a gamepad's readings while no application has the focus, and {} once as
+// one takes it, whether or not that one reads them.
+TEST(AriadneGrantsRuntime, TheDocumentSeesTheGamepadWithTheFocus) {
+  ShellFixture s("ariadne_grants_bk2_pad_doc");
+  Runtime &rt = s.rt();
+  ASSERT_TRUE(pump_until(rt, [&] { return s.all_open(); }));
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "");
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focused"), "1");
+  rt.post_pad(0, {{"A", 1.0}});
+  pump(rt, 2);
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.input.pad"), R"({"A":1})");
+  ASSERT_EQ(run(rt, R"((app-focus "a"))"), "");
+  pump(rt, 2);
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.a");
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.input.pad"), "{}");
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.a.ariadne.input.pad"), "") << "it has no on_tick:";
+}
+
 // SH20's focus state is each runtime's: two shells on two threads, each focusing its own
 // application (in both orders), never see the other's.
 TEST(AriadneGrantsRuntime, TwoAppsKeepTheirOwnFocus) {

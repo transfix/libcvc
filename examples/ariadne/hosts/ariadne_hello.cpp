@@ -158,6 +158,9 @@ int main(int argc, char **argv) {
     case GK::MouseWheel:
       a.kind = AK::MouseWheel;
       break;
+    case GK::FocusLost: // the window's: frame_body takes them
+    case GK::FocusGained:
+      break;
     }
     a.key = e.key;
     a.mods = e.mods;
@@ -318,8 +321,12 @@ int main(int argc, char **argv) {
     // this same frame (post_input queues onto the scheduler ingress; drain() drains + pumps).
     if (!sdl.attached() && !offscreen)
       sdl.attach(view.renderWindow()); // once the window and its interactor exist
-    for (const cvc::gl::InputEvent &e : sdl.poll())
-      rt.post_input(to_ari(e));
+    for (const cvc::gl::InputEvent &e : sdl.poll()) {
+      if (e.kind == cvc::gl::InputEvent::Kind::FocusLost)
+        rt.post_focus_lost(); // a key let go in another window sends no release here
+      else if (e.kind != cvc::gl::InputEvent::Kind::FocusGained)
+        rt.post_input(to_ari(e));
+    }
     rt.drain(); // run queued Ariadne action events (incl. program on:) on the host thread
     ari::sync_scene_visibility(app, realized.visibility); // §9 bound `visible:` -> node .visible
     // §9 volren/volslice per-frame service, and the scene clock: a capture advances it by the fixed

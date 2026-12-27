@@ -1396,8 +1396,9 @@ fixed in the code to the rules of section 3, and the places above that they chan
 4. **No host reports that its window lost the system's focus.** F6's first case names SDL's focus
    lost in arigl, but neither `SdlWindow` nor `SdlInput` handles SDL's focus events, and no host
    calls `Runtime::post_focus_lost()`. As 5.3 says, the build makes that call release the keys to
-   the document and the applications (test 24 calls it directly); wiring arigl's SDL window to it,
-   like arigl-web's blur (CV10's BK2) and a terminal's focus-out report, is still to do.
+   the document and the applications (test 24 calls it directly). CV10's BK2 wires arigl's SDL
+   window and arigl-web's page to it (`SdlInput`'s `FocusLost`); a terminal's focus-out report is
+   still to do.
 5. **ImGui keeps its own keyboard focus on its menu bar after a menu closes.** Section 6 left open
    where ImGui puts its focus after a click in the menu bar. With real ImGui (test 32), after a
    menu opens and closes, ImGui's `NavWindow` stays on `##MainMenuBar`, not on the window that had

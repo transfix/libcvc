@@ -1577,6 +1577,13 @@ if(NOT EMSCRIPTEN)
   add_executable(cvcgl_ariadne_main_view test/cvcgl_ariadne_main_view.cpp)
   target_link_libraries(cvcgl_ariadne_main_view PRIVATE cvcGL)
   add_test(NAME cvcgl_ariadne_main_view COMMAND cvcgl_ariadne_main_view)
+  # A gamepad as state (docs/roadmap/ARIADNE_CANVAS_CV10.md 5.4): SDL's virtual gamepad through
+  # SdlGamepad and AriRuntime::set_gamepad to ariadne.input.pad. Exits 77 (skipped) without SDL,
+  # or with a gamepad plugged in.
+  add_executable(cvcgl_ariadne_gamepad test/cvcgl_ariadne_gamepad.cpp)
+  target_link_libraries(cvcgl_ariadne_gamepad PRIVATE cvcGL)
+  add_test(NAME cvcgl_ariadne_gamepad COMMAND cvcgl_ariadne_gamepad)
+  set_tests_properties(cvcgl_ariadne_gamepad PROPERTIES SKIP_RETURN_CODE 77)
   # Not a test: what a frame of a document costs offscreen, CPU and GPU, run by hand
   # (cvcgl_ari_frame_bench doc.ari ...).
   add_executable(cvcgl_ari_frame_bench test/cvcgl_ari_frame_bench.cpp)
@@ -2193,6 +2200,7 @@ cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden 
                         cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
                         cvcgl_ariadne_shell_apps
                         cvcgl_ariadne_main_window cvcgl_ariadne_main_view
+                        cvcgl_ariadne_gamepad
                         cvcgl_ariadne_scenes cvcgl_ariadne_repeat cvcgl_ariadne_animation
                         cvcgl_ariadne_clip
                         cvcgl_ariadne_prototypes cvcgl_ari_record
