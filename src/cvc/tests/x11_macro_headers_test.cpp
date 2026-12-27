@@ -6,7 +6,8 @@
 // (where X11 is available) and then every public Ariadne header: x11_macro_headers_ariadne.inc,
 // which CMake writes from inc/cvc/ariadne at configure time, so a header added later is checked
 // too. x11_macro_headers_gl_test.cpp does the same for cvcGL's headers. Platforms without X11
-// build it without the macros.
+// build it without the macros; where CMake finds X11's headers, x11_macro_headers_required.h stops
+// the build unless their macros are still in effect after every libcvc header.
 //
 // Renamed for this: BorderShow, CanvasPaint::Kind and CanvasHitMode's `None` (now `Off`);
 // ChartTime's `None` (`Off`); ArgSpec::Type's `Bool` (`Boolean`); media::Status (`LoadStatus`);
@@ -33,6 +34,8 @@
 
 #include "x11_macro_headers_ariadne.inc"
 #include <cvc/net/e2ee.h>
+
+#include "x11_macro_headers_required.h"
 // clang-format on
 
 #include <cstdio>

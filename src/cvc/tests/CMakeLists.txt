@@ -1676,6 +1676,24 @@ if(CVC_BUILD_CVCGL)
   target_sources(x11_macro_headers_test PRIVATE x11_macro_headers_gl_test.cpp)
   target_link_libraries(x11_macro_headers_test PRIVATE cvcGL)
 endif()
+# Where CMake finds an X11 header (Linux, and emscripten's sysroot), the test requires it: the
+# macros it defines must be in effect after every libcvc header (x11_macro_headers_required.h),
+# so a build that lost X11 from the include path fails instead of passing unchecked. macOS is
+# left out: its builds do not use X11, and a Homebrew libx11 need not be on the include path.
+if(UNIX AND NOT APPLE)
+  foreach(_x11_h IN ITEMS X Xlib Xutil)
+    string(TOUPPER "${_x11_h}" _x11_id)
+    find_path(CVC_X11_${_x11_id}_H_DIR "X11/${_x11_h}.h"
+              DOC "Where x11_macro_headers_test requires <X11/${_x11_h}.h> from")
+    if(CVC_X11_${_x11_id}_H_DIR)
+      target_compile_definitions(x11_macro_headers_test PRIVATE CVC_X11_REQUIRE_${_x11_id}_H)
+      message(STATUS "x11_macro_headers_test: requires <X11/${_x11_h}.h> "
+                     "(found in ${CVC_X11_${_x11_id}_H_DIR})")
+    else()
+      message(STATUS "x11_macro_headers_test: <X11/${_x11_h}.h> not found, not required")
+    endif()
+  endforeach()
+endif()
 
 target_link_libraries(state_test
   PRIVATE

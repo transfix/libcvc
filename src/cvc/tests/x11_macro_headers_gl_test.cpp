@@ -24,6 +24,8 @@
 #endif
 
 #include "x11_macro_headers_gl.inc"
+
+#include "x11_macro_headers_required.h"
 // clang-format on
 
 TEST(X11MacroHeaders, CvcGlHeadersParseAfterX11) {
