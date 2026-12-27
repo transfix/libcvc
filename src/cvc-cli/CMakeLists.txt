@@ -143,10 +143,15 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _here)
       file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cvc_exec_proc_cmd_$<CONFIG>.bat"
            CONTENT "@\"$<TARGET_FILE_DIR:cvc-cli>\"\\$<TARGET_FILE_NAME:cvc-cli> exec --proc-allow \"${_echo} env {word}\" --proc-env \"CVC_PROC_MSG=say \"\"hi there\"\"\" -e \"(str-concat \"\"got:\"\" (get-attr (proc-run \"\"${_echo}\"\" (list \"\"env\"\" \"\"CVC_PROC_MSG\"\")) \"\"stdout\"\"))\"\r\n")
+      # The batch file is the test's command, and Windows runs it through cmd itself. Not
+      # `cmd /c FILE`: CTest starts cmd as C:/Windows/System32/cmd.exe, unquoted, and cmd reads
+      # /Windows and /System32 on its own command line as switches and stops.
       add_test(NAME cvc_exec_proc_cmd_quoting
-               COMMAND cmd /c "${_here}\\cvc_exec_proc_cmd_$<CONFIG>.bat")
+               COMMAND "${_here}\\cvc_exec_proc_cmd_$<CONFIG>.bat")
+      # One or two characters before "hi" ('"', or '""' under older C runtime rules). CMake's
+      # regular expressions have no {m,n}, so it is "..?".
       set_tests_properties(cvc_exec_proc_cmd_quoting PROPERTIES PASS_REGULAR_EXPRESSION
-        "got:say .{1,2}hi there")
+        "got:say ..?hi there")
       # The refusals need a code page that best-fits as 1252 does, read from the build machine's
       # registry (its tests run there): U+FF0D as '-' and 日本, 中国 both as '??' in 874 and
       # 1250-1258; U+3000 as ' ' in 1250, 1252 and 1254 only. Elsewhere (932, 936, 949, 950,
