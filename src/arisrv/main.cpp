@@ -67,6 +67,7 @@
 #include <cvc/ariadne/host_cli.h>        // --set KEY=VALUE, as ari and arigl take it
 #include <cvc/ariadne/host_signals.h>    // SIGINT and SIGTERM stop this app's relay
 #include <cvc/ariadne/loader.h>          // load_file: the stock world documents
+#include <cvc/ariadne/net_host.h>        // --net-allow: the server document's network
 #include <cvc/ariadne/scene_world.h>     // the server document's world (its vehicles)
 #include <cvc/ariadne/server_document.h> // --doc: the server document and what it publishes
 #include <cvc/ariadne/stream/stream_relay.h>
@@ -430,6 +431,13 @@ int main(int argc, char **argv) {
   //                              stops the relay with that exit status; requires: [relay] holds
   //                              only there. --set is applied before the seeds and the document
   //                              (WD0 in ARIADNE_WORLDS.md moves it last). Unset: no document
+  //   --net-allow ORIGIN         let the server document reach ORIGIN, scheme://host[:port], as
+  //                              ari's flag does (net_host.h): its data: sources (a cvcpkg://
+  //                              package from https://cvcpkg.org) and its http verbs. Repeatable;
+  //                              needs --doc. Off by default: a relay's document reaches no
+  //                              network. Clients' programs and guests never get the network
+  //   --net-policy FILE          ... with FILE's allow and credential lines (repeatable;
+  //                              needs --doc)
   // Python (arisrvx only; docs/roadmap/ARIADNE_SCRIPTING_HOSTS.md §6.5; stock arisrv refuses them):
   //   --python PATH              run the Python program at PATH beside the relay, on a script
   //                              thread of its own with an asyncio loop (pycvc.ariadne). It starts
@@ -488,6 +496,7 @@ int main(int argc, char **argv) {
   std::string simHzArg;                        // --sim-hz ("": the world's)
   std::string entityAoiArg;                    // --entity-aoi-m ("": the document's, else 250)
   std::string menagerieArg;                    // --mujoco-menagerie ("": find_mujoco_menagerie's)
+  cvc::ariadne::NetHostConfig docNet;          // --net-allow, --net-policy: the --doc's network
   bool sceneFlag = false; // --scene was given (a --doc with a scene: is the world instead)
   bool leaveGraceFlag = false; // --leave-grace-s was given (it overrides the document's)
   std::string docPath;
@@ -611,6 +620,12 @@ int main(int argc, char **argv) {
     else if (!std::strcmp(a, "--doc")) {
       docFlag = true;
       docPath = next("");
+    } else if (!std::strcmp(a, "--net-allow")) {
+      docNet.allow.push_back(next(""));
+      docNet.enabled = true;
+    } else if (!std::strcmp(a, "--net-policy")) {
+      docNet.policy_files.push_back(next(""));
+      docNet.enabled = true;
     } else if (!std::strcmp(a, "--python")) {
       pythonFlags.push_back(a);
       pythonScript = next("");
@@ -1087,6 +1102,20 @@ int main(int argc, char **argv) {
   cvc::app app;
   if (!menagerieArg.empty()) // the documents' worlds take it too (world_worker::options)
     app.properties(cvc::ariadne::kMujocoMenagerieProperty, menagerieArg);
+  // The server document's network, before it is read: its data: sources and http verbs reach the
+  // --net-allow origins only. It is this app's, which runs the document; clients' programs and
+  // guests run default-deny, with no network verbs (ServerDocument::run_client_program).
+  if (docNet.enabled) {
+    if (!docFlag) {
+      std::fprintf(stderr, "arisrv: --net-allow and --net-policy are the --doc's network: give "
+                           "a --doc\n");
+      return 2;
+    }
+    if (const std::string error = cvc::ariadne::enable_net(app, docNet); !error.empty()) {
+      std::fprintf(stderr, "arisrv: %s\n", error.c_str());
+      return 2;
+    }
+  }
   // What stops the relay: a SIGINT or SIGTERM once signals are routed here (route_signals, below),
   // a server document that fails or quits, or an arisrvx Python program that ends. The flag is
   // this app's (host_signals.h); the route is what lets a signal handler reach it.
@@ -3347,6 +3376,7 @@ int main(int argc, char **argv) {
         cvc::ariadne::write_intent(app, room, nid, cvc::ariadne::avatar_intent{});
         shaper.forget_viewer(nid);
         shaper.forget_publisher(nid);
+        pose_relay.forget(nid); // a connection back on its pid starts its stream with a keyframe
         if (laneRelay)
           laneRelay->forget(nid);
         departures.left(nid, std::chrono::steady_clock::now());
@@ -3413,6 +3443,20 @@ int main(int argc, char **argv) {
       std::set<std::string> present;
       for (const auto &p : cvc::ariadne::conference::room_roster(app, room))
         present.insert(p.pid);
+      // The room's watchers (room_watch: a relay: document's host drawing the room's entities),
+      // each one only while a link holds its pid, as a participant's leaves come only from the
+      // link that holds it: the pose relay sends each its own stream of the entities.
+      std::set<std::string> watchers;
+      {
+        std::set<std::string> held;
+        for (const cvc::state_link_report &r : links)
+          if (r.holds_id && !r.call)
+            held.insert(r.remote_node_id);
+        for (std::string &pid : cvc::ariadne::conference::room_watchers(app, room))
+          if (held.count(pid))
+            watchers.insert(std::move(pid));
+        pose_relay.set_watchers(std::vector<std::string>(watchers.begin(), watchers.end()));
+      }
       for (const cvc::state_link_report &r : links) {
         const auto it = rates.find(cvc::state_link_rate_meter::key_of(r));
         const double in_kbps = it == rates.end() ? 0.0 : it->second.in_bps * 8.0 / 1000.0;
@@ -3428,7 +3472,13 @@ int main(int argc, char **argv) {
           continue;
         }
         // A participant's per-link leaves come from the link holding its pid only (bound writes):
-        // another connection claiming it is not that participant.
+        // another connection claiming it is not that participant. A watcher's link sets only its
+        // pose snapshot rate.
+        if (r.holds_id && watchers.count(r.remote_node_id)) {
+          if (r.stats.rtt_ms >= 0.0)
+            pose_relay.set_rtt(r.remote_node_id, r.stats.rtt_ms);
+          continue;
+        }
         if (!r.holds_id || !present.count(r.remote_node_id))
           continue;
         if (publish)
