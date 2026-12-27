@@ -11534,10 +11534,12 @@ that joins relays has these verbs (ari, arigl, arigl-web):
     - The room draws none of its scene (objects, lights, lighting rig, background): the relay
       built it from this same document, so the document draws it all, once. Until the room says
       which document it runs (its `world_source`), the room draws no scene at all; a server
-      program's read scope must send `world_source` with the scene (§9.8.5). A room that has
-      drawn its scene keeps drawing it, even when it comes to run the document (a relay started
-      again with it): taking it down would take the window's own lighting rig and background
-      with it. The gallery loading another document compares the room with that one.
+      program's read scope must send `world_source` with the scene (§9.8.5). This is decided
+      until the room first draws its scene, then kept: a room that has drawn its scene goes on
+      drawing it, even when it comes to run the window's document (a relay started again with
+      it, or the gallery switching to it), since taking it down would take the window's own
+      lighting rig and background with it. The gallery switching to another document while the
+      room runs the last one draws the world again and puts its pause back.
     - The terrain, the sea and the rest of the document's scene stay the document's own.
     - Follow a vehicle during the link with `track: "entity:<name>"` (the room's): a
       `vehicle_<id>` track follows the document's hidden copy.

@@ -280,10 +280,11 @@ windows:
   - window: Map
     id: map_win
     pos: [20, 20]
-    size: [300, 560]
+    size: [300, 680]
     children:
       - { type: viewport, view: map, width: 260, height: 220 }
       - { type: viewport, view: nostatic, hide: [static], width: 260, height: 220 }
+      - { type: viewport, view: slow, refresh_hz: 0.05, width: 120, height: 90 }
 world:
   vehicles:
     archetypes:
@@ -1075,7 +1076,7 @@ int main() {
       rt.step(kDt);
     rs = rt.realized();
     const bool have = rs && rs->vehicle_markers.size() >= 8 && sg.getGraphics("entities") &&
-                      vm.hasViewport("map") && vm.hasViewport("nostatic");
+                      vm.hasViewport("map") && vm.hasViewport("nostatic") && vm.hasViewport("slow");
     check(have, "hidden world: 8 vehicles have nodes, the rest a layer, and the views are there");
     if (have) {
       cvc::gl::Viewport &map = vm.viewport("map"), &nostatic = vm.viewport("nostatic");
@@ -1147,12 +1148,25 @@ int main() {
       check(peek.draws > 0 && peek.most == in_main,
             "hidden world: drawn, the main view's draw holds its vehicles",
             std::to_string(peek.most) + " props in " + std::to_string(peek.draws) + " draws");
+
+      // A throttled view (refresh_hz: 0.05) shows its last pixels between draws: hiding the world
+      // draws it at once, not 20 s on.
+      cvc::gl::Viewport &slow = vm.viewport("slow");
+      for (int f = 0; f < 3; ++f)
+        rt.step(kDt);
+      const long slow0 = slow.draws();
+      for (int f = 0; f < 3; ++f)
+        rt.step(kDt);
+      const long slow_idle = slow.draws() - slow0;
       peek.draws = 0;
       peek.most = 0;
-
       rt.set_world_hidden(true);
       for (int f = 0; f < 4; ++f)
         rt.step(kDt);
+      const long slow_hid = slow.draws() - slow0 - slow_idle;
+      check(slow_idle == 0 && slow_hid >= 1,
+            "hidden world: a throttled view draws at once when the world is hidden",
+            std::to_string(slow_idle) + " draws idle, " + std::to_string(slow_hid) + " after");
       check(peek.draws > 0 && peek.most == 0,
             "hidden world: the main view's draw holds none of them",
             std::to_string(peek.most) + " props in " + std::to_string(peek.draws) + " draws");
@@ -1172,6 +1186,8 @@ int main() {
       rt.set_world_hidden(false);
       for (int f = 0; f < 4; ++f)
         rt.step(kDt);
+      check(slow.draws() > slow0 + slow_idle + slow_hid,
+            "hidden world: ... and again when it is drawn again");
       check(!rt.world_hidden() && rt.views().world_hidden_nodes() == 0 &&
                 in(map.renderer()) == in_map && !has_prop(nostatic.renderer(), ground),
             "hidden world: drawn again, the map draws its vehicles and hide: still holds");

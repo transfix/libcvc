@@ -2569,6 +2569,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     if (world_conf)
       world_conf->set_host_document(handover.sha256);
     if (handover.paused && !same_world()) {
+      // The pause is state (<prefix>.sim.paused) the load keeps: put back what it was.
+      rt.app_runtime().pause_world(handover.was_paused);
       rt.set_world_hidden(false);
       handover.paused = false;
       handover.hidden_said = false;

@@ -242,7 +242,7 @@ int main() {
   // (set_host_document): the relay built the scene from that document, so the host draws all of
   // it, an unnamed light (the relay's light_1) included. Decided at each update until the room
   // first draws its scene: while it has no world_source no scene is drawn, and once it has drawn
-  // one it keeps it, so no rig or background is ever drawn and then taken down.
+  // one that decision is kept, so a drawn scene is never taken down to leave it to the host.
   {
     SceneGraph sg(app, "room_host_doc");
     SceneRenderer view(sg, 128, 128, /*offscreen=*/true, "main");

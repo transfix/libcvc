@@ -200,7 +200,8 @@ public:
   void set_host_document(const std::string &sha256) {
     if (sha256 != _host_sha256) {
       _host_sha256 = sha256;
-      _realized_stamp = {};
+      if (!_drew_scene) // decided again at the next update(); a drawn scene is not touched
+        _realized_stamp = {};
     }
   }
   // Whether the room's scene is the host's own document's, which the room does not draw
@@ -388,7 +389,7 @@ private:
   bool _self_visible = true; // set_self_visible
   std::string _host_sha256;  // set_host_document
   bool _host_draws_scene = false; // host_draws_scene: the room's scene is the host's document's
-  bool _drew_scene = false;       // the room has drawn its scene: it keeps drawing it
+  bool _drew_scene = false;       // the room has drawn its scene: the host decision is kept
   std::set<std::string> _riders; // set_riders
   std::string _prompt;           // set_prompt
   double _prompt_progress = 0.0;

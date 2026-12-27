@@ -242,8 +242,9 @@ void room_view::sync_scene() {
   const cvc::ariadne::section_stamp stamp = rs::scene_stamp(_app, _room);
   // Whose scene it is (set_host_document): the host's own document's, which the host draws.
   // Decided before the room draws anything, and kept once it has drawn: taking a drawn scene
-  // down takes the window's own rig lights with it (a rig's lights go by fixed names) and
-  // leaves the room's background, so a room that has drawn its scene goes on drawing it.
+  // down to leave it to the host would take the window's own rig lights with it (a rig's lights
+  // go by fixed names) and leave the room's background, so a room that has drawn its scene goes
+  // on drawing it (realized again when it changes, as any room's).
   bool host = false;
   if (!_host_sha256.empty() && !_drew_scene) {
     rs::room_world_source src;

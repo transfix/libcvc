@@ -2898,13 +2898,18 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
           scene (`prepare`). No node's flag or key changes, so turning it off restores exactly,
           and a vehicle promoted while hidden is never drawn. The water cuts no hulls for them.
         - `room_view::set_host_document` (set when the link's view is made, before its first
-          pump): at each scene sync the room compares its `world_source` SHA-256 with the
-          document's. The same: it realizes none of its scene (the relay is the scene's only
-          writer and built it from that document). No `world_source` yet: no scene. Decided
-          until the room first realizes its scene, then kept: a room rig is never realized and
-          then taken down, which would take the window's own rig lights with it (they share
-          names) and leave the room's background. arigl's gallery re-hashes the document it
-          switches to (`document_switched`), and a room no longer running it unhides the world.
+          pump, and again when arigl's gallery switches document): at each scene sync the room
+          compares its `world_source` SHA-256 with the document's. The same: it realizes none of
+          its scene (the relay is the scene's only writer and built it from that document). No
+          `world_source` yet: no scene. That decision is made until the room first realizes its
+          scene, then kept, so the room never takes a realized scene down to leave it to the
+          window (which would take the window's own rig lights with it: they share names; and
+          leave the room's background). A room that later comes to run the window's document
+          (a relay restarted with it, or the gallery switching to it) goes on drawing its scene
+          over the window's. A revision of the room's scene realizes it again, as any room's
+          does (the rig-name collision below).
+        - arigl's gallery re-hashes the document it switches to (`document_switched`); a room
+          no longer running it unhides the world and puts the pause back as it was.
         - Throttled viewports (`refresh_hz`) draw at once when the world is hidden or shown.
         - arigl's log says how many entity nodes it hid once the room draws its own entities,
           and that they are drawn again.
