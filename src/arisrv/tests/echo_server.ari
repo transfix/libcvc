@@ -10,4 +10,4 @@ init: |
   (state-set "own.note" "the server's own")
 on_tick: |
   (state-incr "own.steps")
-  (if (>= (state-incr "echo.ticks") 5) (quit 0) #f)
+  (if (>= (state-incr "echo.ticks") 5) (quit 0) nil)

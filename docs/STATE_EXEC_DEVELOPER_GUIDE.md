@@ -114,9 +114,9 @@ The full syntax (literals, escapes, Unicode rules) is specified in
 | Float | `3.14`, `1e-5` | `double` |
 | String | `"hello"` | `std::string` |
 | Bytes | `b"\x00\xff"` | `bytes_value` |
-| Boolean | `true`, `#t` (`false` and `#f` read as nil) | `bool` |
+| Boolean | `true`, `#t`, `false`, `#f` | `bool` |
 | Symbol | `x`, `my-func` | `symbol` |
-| Nil | `nil`, `false`, `#f` | `std::monostate` |
+| Nil | `nil` | `std::monostate` |
 | List | `(1 2 3)` | `list_ptr` |
 
 ### Special Forms
@@ -201,7 +201,7 @@ node named `p`). `@` must touch what follows it. In an `.ari` field, YAML refuse
 **Typed state.** `state-put` writes text and type together, where `state-set` stores text. A
 node keeps its type when the new value fits it: an int in an integer or float node, a float in
 a float node, a bool in a `bool` node, a one-character string in a `char` node. In a `bool`
-node, nil (which `false` and `#f` read as) is false. Otherwise the node takes the value's own
+node, nil is false too. Otherwise the node takes the value's own
 type:
 
 - an int is `int`, or `int64` beyond an `int`;
@@ -263,7 +263,7 @@ float too, and false with NaN)
 To join lists, `(collections.flatten (list a b))` ([below](#module-collections-13-functions)).
 **Dict:** `dict`, `get-attr`, `set-attr`, `del-attr`
 **Type:** `is-null`, `is-list`, `type-of`, `generator?`, `is-int`, `is-float`, `is-string`
-**Conversion:** `int` (to integer), `float` (to float)
+**Conversion:** `int` (to integer), `float` (to float), `bool` (to a bool, as C converts)
 **I/O:** `print`
 **Generator:** `generator`, `next`, `range`, `collect`, `gen-done?`
 **OOP:** `send` (method dispatch), `apply`
@@ -317,7 +317,9 @@ function alike. A DSL function runs as the program's own frames on the same eval
 
 - `and` and `or` short-circuit: `(and (net-auth-has? "txwtf") (load-home))` runs `load-home` only
   with a credential. Until 2026-10 they were plain functions and evaluated every argument.
-- `false` and `#f` read as nil, and `(not true)` is the bool false. Both are falsy.
+- `false` and `#f` are the bool false, and `nil` is no value: `(= #f nil)` is false, and
+  `(is-null #f)` is false. A condition takes both as false (`if`, `when`, `and`, `or`, `not`),
+  and so does `(bool x)`. Until 2026-12 the reader read `#f` and `false` as nil.
 - `str` prints its argument as `print` would, so a string comes back quoted: `(str "abc")` is
   `"\"abc\""`. To join text, pass the strings to `str-concat` as they are:
   `(str-concat "id=" s)`.
@@ -399,7 +401,7 @@ document is read or written a slice per step.
   generator or data object, and a `ValueError` for `nan` or an infinity, or a list or dict that
   contains itself. A value held twice is written twice. The indent is `true` (2 spaces), `nil`
   or 0 (compact), or 1 to 10 spaces.
-- **`false` reads as nil** in source, and nil encodes as `null`. The bool false is `(not true)`.
+- **`false` and `#f` encode as `false`**, and nil as `null`.
 - **Limits.** What `json-parse` builds and what `json-encode` writes are held to the per-call
   allocation limit (`limits.max_alloc_bytes`, a `MemoryError` past it).
 
@@ -2516,6 +2518,11 @@ the host.
 - **`nil`.** A `nil` `expected` matches a node that is absent or `""`. A `nil` new value stores
   `""`. Other scalars are compared and stored as `state-set` stores them (`10` as `"10"`). A list
   or dict is a `TypeError`.
+- **Types.** A typed node keeps its type when the new text is that type's stored form, so an
+  `int` counter stays an `int` after `state-incr`; otherwise it becomes text. A bool is compared
+  and stored in the form the node's type keeps it in, as `<-` writes it: `#t` is `1` on a bool
+  node, so `(state-swap "ui.dark" #t)` keeps a bool node a bool and `(state-cas "ui.dark" #f #t)`
+  matches its `0`. On a text node a bool is `"true"` or `"false"`, as `state-set` stores it.
 - **`state-incr`.** It reads the node's text as a DSL number (the parser's rules: the whole text
   an integer, else a float). An absent or empty node is 0. Anything else is a `ValueError`, and
   the node is left as it was. An int plus an int (the default delta is 1) stays an int, and an
@@ -2759,6 +2766,23 @@ channel closes. A process with `max_time` waits at most what is left of it, then
 `wait_time_limit_exceeded` (an `evaluation_timeout`, so no `try` catches it). Both schedulers do this: `cvc exec` and the coordinator's `scheduler`, and
 `async_scheduler`. Neither a snapshot nor a migration carries channel state yet, so both refuse a
 process that has some (`move_refusal::channel_flow`, `scheduler::channel_move_refusal`).
+
+A policy's `copies` (`channel_flow_policy::copies`, an Ariadne `tee:`) are the scheduler keys that
+each get a copy of every message the channel takes: one `detail::copy_envelope` per copy, one hop
+(a copy is delivered without its target's own copies), made when the channel queues or hands over
+the message and when a parked sender is admitted. Declare the targets' own policies before the
+channel's: a full `wait` target in the same scheduler (or exec group) paces the channel, so
+`check_send` parks the sender until the channel and each such target have room, and a receive or a
+close on any of them re-runs admission, oldest parked sender first across the channel and the
+targets it paces (`channel_table::entry::pacing`, `parked::seq`). The table remembers which
+channels copy into a target (`note_copier`, `copiers_of`), wherever the target is homed, so a
+target's state that is released and made again, or a target whose key is homed here since (a
+document placed back in this group), still paces them, with no walk over the other keys. Every
+other full target drops its copy and counts it. A target homed in another exec group gets its copy
+as a routed send (`route_entry::copy`) and never paces while it is homed there. `declare_channel` refuses more than `kMaxChannelCopies`, a
+copy to the channel itself or a `#` key (`detail::copies_refusal`); a host checks a target against
+its own rules first, once, in the declaring scope (`copy_target_refusal`), and the scheduler never
+checks a copy against the sender's.
 
 ### stdin, stdout and stderr (a Process's Binding)
 

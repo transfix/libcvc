@@ -124,6 +124,21 @@ std::string atomic_scalar(const value_t &v, const char *name) {
   return coerce_state_string(v);
 }
 
+// The text an atomic native compares or stores for `v`, whose atomic_scalar is `text`, on a node of
+// type `type` (cvc::state::value_form, worked out under the node's mutex). A bool takes the form
+// the node's type keeps it in when that type takes it, as typed <- writes it: 1 or 0 on a bool
+// node, which so stays a bool. Anything else, and a bool on a node whose type doesn't take it, is
+// `text`, which atomic_value_type makes text when it doesn't fit the type.
+std::string atomic_text(const value_t &v, const std::string &text, const std::string &type) {
+  if (!std::holds_alternative<bool>(v.v))
+    return text;
+  try {
+    return typed_value_text(type, text);
+  } catch (const std::exception &) { // not of the type: the node becomes text
+    return text;
+  }
+}
+
 void require_root(const intrinsics_context *ctx, const char *name) {
   if (!ctx->root)
     throw std::runtime_error(std::string(name) + ": no state root bound");
@@ -285,7 +300,8 @@ state_ptr atomic_node(intrinsics_context *ctx, const std::string &path, chain_pi
 // `new` succeeds without writing), else #f. An absent node matches only a nil (or "") expected, and
 // is made only then.
 // Like state-swap and state-incr, a changed node keeps a type the new value still fits
-// (atomic_value_type); otherwise it becomes text.
+// (atomic_value_type); otherwise it becomes text. A bool `expected` or `new` is compared and stored
+// in the node's type's form (atomic_text): #t matches a bool node's 1, and #f stores its 0.
 value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 3, "state-cas");
   require_root(ctx, "state-cas");
@@ -296,18 +312,28 @@ value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> ar
     return value_t(false);
   chain_pins pins(ctx->pin_scratch);
   return value_t(
-      atomic_node(ctx, path, pins)->compareAndSetValue(expected, desired, atomic_value_type));
+      atomic_node(ctx, path, pins)
+          ->compareAndSetValue(
+              [&](const std::string &type) { return atomic_text(args[1], expected, type); },
+              [&](const std::string &type) { return atomic_text(args[2], desired, type); },
+              atomic_value_type));
 }
 
 // (state-swap path new): the value it replaced, nil when the node was absent or "".
-// The node keeps a type the new value still fits (atomic_value_type); otherwise it becomes text.
+// The node keeps a type the new value still fits (atomic_value_type); otherwise it becomes text. A
+// bool is stored in the node's type's form (atomic_text): #t on a bool node stores 1, and the node
+// stays a bool.
 value_t intrinsic_state_swap(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 2, "state-swap");
   require_root(ctx, "state-swap");
   const auto &path = as_string(args[0], "state-swap");
   const std::string desired = atomic_scalar(args[1], "state-swap");
   chain_pins pins(ctx->pin_scratch);
-  std::string old = atomic_node(ctx, path, pins)->exchangeValue(desired, atomic_value_type);
+  std::string old =
+      atomic_node(ctx, path, pins)
+          ->exchangeValue(
+              [&](const std::string &type) { return atomic_text(args[1], desired, type); },
+              atomic_value_type);
   return old.empty() ? nil_value() : value_t(std::move(old));
 }
 
@@ -2018,12 +2044,24 @@ void enforce_channel_policy(intrinsics_context *ctx, const std::string &channel,
 
 // IO-1 (channel_flow.h): declare `key` to the scheduler when the context's document gave it a
 // capacity or a full policy (channel_policy::flow), before a send, a close or the stats read it.
-// A document that declares none costs one empty() check.
+// A document that declares none costs one empty() check. IO-1b: its copies' own policies go
+// first, so a `wait` copy no program has named yet paces the first send. The copies were checked
+// once, in the declaring document's scope, when it loaded (Runtime::set_channel_flow): a program
+// that sends here, a sandboxed one through a grant included, gets them, and its send is never
+// refused for one.
 void declare_flow(intrinsics_context *ctx, const std::string &key) {
   if (!ctx->channels || ctx->channels->flow.empty())
     return;
-  for (const auto &[k, policy] : ctx->channels->flow)
+  const auto &flow = ctx->channels->flow;
+  for (const auto &[k, policy] : flow)
     if (k == key) {
+      for (const std::string &c : policy.copies) {
+        for (const auto &[ck, cp] : flow)
+          if (ck == c) {
+            ctx->sched->declare_channel(c, cp);
+            break;
+          }
+      }
       ctx->sched->declare_channel(key, policy);
       return;
     }
@@ -2035,6 +2073,30 @@ value_t refused_send(const std::string &path, const char *why) {
   return make_dict({{"status", value_t(std::string("error"))},
                     {"path", value_t(path)},
                     {"reason", value_t(std::string(why))}});
+}
+
+// Why a send of `bytes` on `key` (`path` as the program named it) waits. IO-1b's default 12:
+// for a channel with tee: copies, which one is full, by its key, or the senders parked before it;
+// any other channel is full itself (IO-1's D6b text).
+std::string why_send_waits(const scheduler_base &sched, const std::string &key,
+                           const std::string &path, std::size_t bytes) {
+  const std::string full = "the channel '" + path + "' is full and waits for room (full: wait)";
+  const channel_stats ps = sched.get_channel_stats(key);
+  if (ps.policy.copies.empty())
+    return full;
+  const auto no_room = [bytes](const channel_stats &s) {
+    if (s.closed || !s.declared || s.policy.full != channel_full::wait || s.queued == 0)
+      return false;
+    return s.policy.bytes ? s.bytes + bytes > s.policy.capacity : s.queued >= s.policy.capacity;
+  };
+  if (no_room(ps))
+    return full;
+  for (const std::string &c : ps.policy.copies)
+    if (no_room(sched.get_channel_stats(c)))
+      return "the channel '" + path + "' copies (tee:) into '" + c +
+             "', which is full and waits for room (full: wait)";
+  return "senders parked before this one wait on the channel '" + path +
+         "' (full: wait, here or in a tee: copy)";
 }
 
 // ---------------------------------------------------------------------------
@@ -2134,10 +2196,9 @@ value_t send_on_bound(intrinsics_context *ctx, call_args args, const std::string
     park_pid = ctx->sched->current_pid();
     if (park_pid < 0 || !can_await(args.context()))
       throw dsl_error("RuntimeError",
-                      "msg-send: '" + path +
-                          "' is full and waits for room (full: wait), and a send here can't "
-                          "wait (in a generator's body, a native function's call, or a lane "
-                          "that never parks)");
+                      "msg-send: " + why_send_waits(*ctx->sched, key, path, payload.size()) +
+                          ", and a send here can't wait (in a generator's body, a native "
+                          "function's call, or a lane that never parks)");
   }
   count_message(ctx, payload.size());
   value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
@@ -2182,8 +2243,7 @@ void send_line(intrinsics_context *ctx, exec_context *cx, const stdio_binding &b
     throw dsl_exception(channel_closed_error(verb, end ? *end : channel_end{"done", {}}));
   }
   if (gate == send_gate::full)
-    throw dsl_error("RuntimeError", std::string(verb) + ": its " + to_string(which) + " ('" + key +
-                                        "') is full and refuses more (full: refuse)");
+    throw dsl_exception(stdio_refused_error(verb, key));
   value_t envelope = make_dict({{"status", value_t(std::string("delivered"))},
                                 {"path", value_t(key)},
                                 {"content_type", value_t(std::string("text/plain"))},
@@ -2310,10 +2370,9 @@ value_t intrinsic_msg_send(intrinsics_context *ctx, call_args args) {
     park_pid = ctx->sched->current_pid();
     if (park_pid < 0 || !can_await(args.context()))
       throw dsl_error("RuntimeError",
-                      "msg-send: the channel '" + path +
-                          "' is full and waits for room (full: wait), and a send here can't "
-                          "wait (in a generator's body, a native function's call, or a lane "
-                          "that never parks)");
+                      "msg-send: " + why_send_waits(*ctx->sched, key, path, payload.size()) +
+                          ", and a send here can't wait (in a generator's body, a native "
+                          "function's call, or a lane that never parks)");
   }
   // Update message counters on the currently executing process.
   process *proc = nullptr;
@@ -2556,6 +2615,7 @@ value_t intrinsic_msg_stats(intrinsics_context *ctx, std::span<const value_t> ar
   out.emplace_back("capacity", count(st.policy.capacity));
   out.emplace_back("unit", value_t(std::string(st.policy.bytes ? "bytes" : "messages")));
   out.emplace_back("full", value_t(std::string(to_string(st.policy.full))));
+  out.emplace_back("copies", count(st.policy.copies.size())); // IO-1b: its tee's
   out.emplace_back("declared", value_t(st.declared));
   out.emplace_back("closed", value_t(st.closed));
   out.emplace_back("code", st.closed ? value_t(st.end.code) : value_t());
@@ -3012,6 +3072,31 @@ void enforce_sandbox_channel(const intrinsics_context *ctx, const std::string &c
   if (root.empty() || channel.size() <= root.size() || channel.compare(0, root.size(), root) != 0 ||
       channel[root.size()] != cvc::state::SEPARATOR[0])
     refuse("is outside its scope");
+}
+
+std::string copy_target_refusal(const channel_policy &policy, const std::string &channel) {
+  // The checks msg-send makes of the channel a program names, with the declaration enforced.
+  channel_policy p;
+  p.enforce = true;
+  p.declared = policy.declared;
+  p.global = policy.global;
+  p.sandbox = policy.sandbox;
+  p.own_hash = policy.own_hash;
+  intrinsics_context ctx;
+  ctx.channels = &p;
+  try {
+    enforce_sandbox_channel(&ctx, channel, /*resolved=*/false, "tee");
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+  try {
+    enforce_channel_policy(&ctx, channel, "tee");
+  } catch (const std::exception &) {
+    return !channel.empty() && channel.front() == '/'
+               ? "'" + channel + "' is not a declared global (declare it with global: true)"
+               : "'" + channel + "' is not a declared channel (declare it in channels:)";
+  }
+  return {};
 }
 
 value_t make_future(const std::string &channel) {

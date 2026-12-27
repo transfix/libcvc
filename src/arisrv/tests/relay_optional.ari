@@ -1,0 +1,45 @@
+# A relay: block that says it is optional (relay_session.h; ARIADNE.md §9.8.3,
+# transfix/libcvc#2031): the document runs whether its relay is there or not. The ctests run it
+# with `ari test` (src/arisrv/CMakeLists.txt):
+# - arisrv_relay_optional_none: no URL and no --relay. The host warns once, relay.status is "none"
+#   from the load, before init:, and room-call raises unavailable, as after a lost relay.
+# - arisrv_relay_optional_late (tests/relay_after.py): --relay to a port nothing listens on yet.
+#   The host warns, relay.status says the relay is unreachable and room-call raises unavailable;
+#   then the harness starts a relay there, the host dials it again and joins, and the relay (stock
+#   arisrv, which runs no functions) answers the call itself.
+# - arisrv_relay_optional_joined: a relay that is there is joined at the load, before init:.
+meta: { name: an optional relay, min_libcvc: 4.0.21 }
+relay: { room: ctest, optional: true }
+init: |
+  (let ((s (state-get "relay.status")))
+    (assert (not (is-null s)) "relay.status is set before init:")
+    (print (str-concat "relay_optional: at init relay.status " s)))
+  (state-set "t.said" "")
+on_tick: |
+  (let ((s (state-get "relay.status")))
+    (if (not (= (state-get "t.said") s))
+        (begin
+          (state-set "t.said" s)
+          (print (str-concat "relay_optional: relay.status " s))
+          (if (or (= s "none") (string.starts-with s "unreachable: "))
+              (let ((m (try (begin (room-call "echo" 1) (list "answered" ""))
+                            (catch (RuntimeError e)
+                              (list (get-attr e "code") (get-attr e "message"))))))
+                (assert (= (nth m 0) "unavailable") m)
+                (assert (string.contains (nth m 1) "has joined no relay") m)
+                (print "relay_optional: room-call is unavailable")
+                (if (= s "none") (quit 0) #f))
+              (if (= s "joined")
+                  (let ((m (try (begin (room-call "echo" 1) (list "answered" ""))
+                                (catch (RuntimeError e)
+                                  (list (get-attr e "code") (get-attr e "message"))))))
+                    (assert (= (nth m 0) "unavailable") m)
+                    (assert (string.contains (nth m 1) "arisrvx --python") m)
+                    (print (str-concat "relay_optional: joined, relay.joins "
+                                       (state-get "relay.joins")
+                                       ", and the relay answered the call"))
+                    (quit 0))
+                  #f)))
+        #f))
+root:
+  - text: '(str (state-get "relay.status"))'

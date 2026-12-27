@@ -497,7 +497,7 @@ units:
 functions: |
   ; ── join the room once, as conf.self ──
   (defun conference-join ()
-    (if (= (state-get "joined") "1") #f
+    (if (= (state-get "joined") "1") nil
       (begin
         (state-set "joined" "1")
         (state-set "name_error" "") ; no name conflict yet (the web client's launch name is random)
@@ -534,7 +534,7 @@ functions: |
 
   ; ── open my mic (first, so audio needs no camera) then my camera, once joined, ONCE ──
   (defun conference-media-open ()
-    (if (or (not (= (state-get "joined") "1")) (= (state-get "media.opened") "1")) #f
+    (if (or (not (= (state-get "joined") "1")) (= (state-get "media.opened") "1")) nil
       (begin
         (state-set "media.opened" "1")
         (state-set "cam_on" "1") ; on/off toggles start ON (streams open unmuted)
@@ -582,8 +582,8 @@ functions: |
                 (begin
                   (state-set "joined.name" (get-attr p "name"))
                   (state-set "conf.self" (get-attr p "name")))
-                #f))
-          #f)
+                nil))
+          nil)
       (conference-name-change-step)))
 
   (defun conference-name-change-step ()
@@ -596,7 +596,7 @@ functions: |
           (if (and (not (= (get-attr p "pid") (state-get "self.pid")))
                    (= (get-attr p "name") want))
               (set taken #t)
-              #f))
+              nil))
         (if taken
             (state-set "name_error" (str-concat "name '" want "' is taken; pick another"))
             (begin
@@ -608,7 +608,7 @@ functions: |
 
   ; ── device switch: re-capture when the user picks a different camera / mic (real devices only) ──
   (defun conference-devices-step ()
-    (if (or (= (state-get "cam_synthetic") "1") (not (= (state-get "media.opened") "1"))) #f
+    (if (or (= (state-get "cam_synthetic") "1") (not (= (state-get "media.opened") "1"))) nil
       (begin
         (if (and (not (= (state-get "cam.want_device") ""))
                  (not (= (state-get "cam.want_device") (state-get "cam.cur_device"))))
@@ -616,14 +616,14 @@ functions: |
               (stream-capture-camera (state-get "cam_token")
                 (dict "device" (int (state-get "cam.want_device")) "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60))
               (state-set "cam.cur_device" (state-get "cam.want_device")))
-            #f)
+            nil)
         (if (and (not (= (state-get "mic.want_device") ""))
                  (not (= (state-get "mic.want_device") (state-get "mic.cur_device"))))
             (begin
               (stream-capture-audio (state-get "mic_token")
                 (dict "device" (int (state-get "mic.want_device")) "rate" 48000 "ch" 1 "frames" 1024))
               (state-set "mic.cur_device" (state-get "mic.want_device")))
-            #f))))
+            nil))))
 
   ; ── my avatar: once the relay's catalog has arrived, show the current look in the pickers (the
   ;    defaults until you choose); after that, write a changed pick. room-set-avatar checks it
@@ -636,12 +636,12 @@ functions: |
         ; write a list only when it changes: an options list rewritten every tick is re-read
         ; every frame, and a picker that drops out for a frame closes its open popup
         (set colors (string.join (room-avatar-options (state-get "conf.room") "color") "\n"))
-        (if (= colors (state-get "avatar.colors")) #f (state-set "avatar.colors" colors))
+        (if (= colors (state-get "avatar.colors")) nil (state-set "avatar.colors" colors))
         (set wear (string.join (room-avatar-options (state-get "conf.room") "accessory") "\n"))
-        (if (= wear (state-get "avatar.accessories")) #f (state-set "avatar.accessories" wear))
+        (if (= wear (state-get "avatar.accessories")) nil (state-set "avatar.accessories" wear))
         (set look (room-avatar (state-get "room.token")))
         (if (= (state-get "avatar.sent.color") "")
-          (if (= (get-attr look "color") "") #f
+          (if (= (get-attr look "color") "") nil
             (begin
               (state-set "avatar.color" (get-attr look "color"))
               (state-set "avatar.accessory" (get-attr look "accessory"))
@@ -654,22 +654,22 @@ functions: |
                                (state-get "avatar.color") (state-get "avatar.accessory"))
               (state-set "avatar.sent.color" (state-get "avatar.color"))
               (state-set "avatar.sent.accessory" (state-get "avatar.accessory")))
-            #f))
+            nil))
         (set kinds (string.join (room-archetypes (state-get "conf.room")) "\n"))
-        (if (= kinds (state-get "avatar.archetypes")) #f (state-set "avatar.archetypes" kinds))
+        (if (= kinds (state-get "avatar.archetypes")) nil (state-set "avatar.archetypes" kinds))
         (set body (room-archetype (state-get "room.token")))
         (if (= (state-get "avatar.sent.archetype") "")
-          (if (= (get-attr body "archetype") "") #f
+          (if (= (get-attr body "archetype") "") nil
             (begin
               (state-set "avatar.archetype" (get-attr body "archetype"))
               (state-set "avatar.sent.archetype" (get-attr body "archetype"))))
-          (if (= (state-get "avatar.archetype") (state-get "avatar.sent.archetype")) #f
+          (if (= (state-get "avatar.archetype") (state-get "avatar.sent.archetype")) nil
             (begin
               (room-set-archetype (state-get "room.token") (state-get "avatar.archetype"))
               (state-set "avatar.sent.archetype" (state-get "avatar.archetype")))))
         (set note (if (get-attr body "ok") "" (str-concat "Not that body: " (get-attr body "why"))))
-        (if (= note (state-get "avatar.archetype_note")) #f (state-set "avatar.archetype_note" note)))
-      #f))
+        (if (= note (state-get "avatar.archetype_note")) nil (state-set "avatar.archetype_note" note)))
+      nil))
 
   ; ── everything the baseline app has, in order: the Users rows (room_users.ari) and the Chat
   ;    window (chat.ari) last ──

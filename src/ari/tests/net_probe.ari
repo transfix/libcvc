@@ -2,7 +2,8 @@
 #   ari snapshot --net-allow BASE /tests/net_probe.ari --base BASE
 # against net_probe_server.py. It signs in (two tokens from one reply), refreshes with the refresh
 # token as a form credential, fetches with the refreshed token, and is refused another origin. The
-# document never holds a token.
+# document never holds a token. It also says whether the net-* socket verbs are there, which a
+# browser build (no sockets) lacks.
 meta:
   name: Ariadne net probe
   min_libcvc: 3.7.4
@@ -20,6 +21,8 @@ windows:
         bind: (state-get "probe.me")
       - text: "evil"
         bind: (state-get "probe.evil")
+      - text: "sockets"
+        bind: (state-get "probe.sockets")
       - text: "body"
         bind: (state-get "probe.body")
 init: (state-set "probe.started" "")
@@ -27,6 +30,7 @@ on_tick: |
   (if (= (state-get "probe.started") "")
     (begin
       (state-set "probe.started" "1")
+      (state-set "probe.sockets" (if (has? "net-connect") "yes" "no"))
       (set base (state-get "args.base"))
       (set d (http-request "POST" (str-concat base "/v1/auth/device/token")
                (dict "capture_auth" (list (dict "name" "probe" "field" "access_token")

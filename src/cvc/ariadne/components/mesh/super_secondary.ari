@@ -72,7 +72,7 @@ functions: |
   ; JOB.params.* seeded from the table the first time.
   (defun super-secondary-seed (job)
     (set v (state-get (str-concat job ".params.cocone_phi")))
-    (if (or (is-null v) (= v "")) (super-secondary-defaults job) #f))
+    (if (or (is-null v) (= v "")) (super-secondary-defaults job) nil))
   ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
   (defun super-secondary-run (job source item)
     (super-secondary-seed job)
@@ -94,7 +94,7 @@ functions: |
       (begin
         (data-put result "segment" (nth segs k))
         (state-set (str-concat job ".view.put") (str k)))
-      #f))
+      nil))
   ; From on_tick: once the run JOB last started is done, its geometries as RESULT's outputs
   ; `segments`, `segment` and `watertight`, and its counts under JOB.info.* (info.features: the
   ; segments returned, a line each, the largest first). JOB.stored names the last run taken in.
@@ -123,13 +123,13 @@ functions: |
                   (set rank (+ rank 1))
                   (set lines (if (= lines "") (super-secondary-feature rank f)
                                  (str-concat lines "\n" (super-secondary-feature rank f)))))
-                #f))
+                nil))
             (state-set (str-concat job ".info.features") lines)
             (set w "")
             (for line (get-attr r "warnings")
               (set w (if (= w "") line (str-concat w "; " line))))
             (state-set (str-concat job ".info.warnings") w))
-          #f))
+          nil))
       ; The Segment slider moved since the last put: put the segment it names.
       (if (and (not (is-null pid)) (!= pid "")
                (= (state-get (str-concat job ".busy")) "0")
@@ -138,8 +138,8 @@ functions: |
                    (state-get (str-concat job ".view.put"))))
         (begin
           (set r (state-data-get (str-concat job ".result")))
-          (if r (super-secondary-put-segment job result r) #f))
-        #f)))
+          (if r (super-secondary-put-segment job result r) nil))
+        nil)))
 
 units:
   super_secondary:

@@ -325,6 +325,106 @@ TYPED_TEST(StdioBinding, PrintThatCannotParkIsQueuedPastTheCapacity) {
   EXPECT_EQ(this->take(kOut), std::vector<std::string>{"3\n"});
 }
 
+// --- print on a stdout that copies (IO-1b's tee: x IO-2) ---
+
+const std::string kLog = "edge.log";
+
+TYPED_TEST(StdioBinding, APrintParkedBehindAFullTeeCopyGivesNilWhenAdmitted) {
+  // stdout copies into a full `wait` log: print waits for the log's room, and once admitted gives
+  // nil, as a print admitted by stdout's own room does. The line reaches both.
+  ASSERT_TRUE(this->sched.declare_channel(kLog, {1, false, channel_full::wait}));
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {8, false, channel_full::wait, {kLog}}));
+  const int pid = this->start(R"S((begin (print 1) (if (is-null (print 2)) "nil" "not nil")))S",
+                              edge_binding());
+  this->run();
+  ASSERT_EQ(this->status(pid), process_status::waiting) << this->text(pid);
+  EXPECT_EQ(this->pop_n(kLog, 1), std::vector<std::string>{"1\n"}); // room: print 2 goes on
+  this->run();
+  EXPECT_EQ(this->text(pid), "nil");
+  EXPECT_EQ(this->take(kOut), (std::vector<std::string>{"1\n", "2\n"}));
+  EXPECT_EQ(this->take(kLog), std::vector<std::string>{"2\n"});
+}
+
+TYPED_TEST(StdioBinding, APrintParkedBehindATeeCopyRaisesIfARefusingStdoutFilled) {
+  // print 2 waits for the log's room; meanwhile a host's post fills stdout, which refuses a full
+  // send. When the log has room, print 2 raises as a print to that full stdout would.
+  ASSERT_TRUE(this->sched.declare_channel(kLog, {1, false, channel_full::wait}));
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {2, false, channel_full::refuse, {kLog}}));
+  const int pid = this->start(R"S((try (begin (print 1) (print 2) "printed")
+    (catch (RuntimeError e) (get-attr e "message"))))S",
+                              edge_binding());
+  this->run();
+  ASSERT_EQ(this->status(pid), process_status::waiting) << this->text(pid);
+  this->sched.deliver_to_receivers(kOut, line_msg(kOut, "host\n"));
+  EXPECT_EQ(this->pop_n(kLog, 1), std::vector<std::string>{"1\n"});
+  this->run();
+  EXPECT_EQ(this->text(pid), "print: its stdout ('" + kOut +
+                                 "') is full and refuses more (full: "
+                                 "refuse)");
+  EXPECT_EQ(this->take(kOut), (std::vector<std::string>{"1\n", "host\n"}));
+}
+
+TYPED_TEST(StdioBinding, APrintParkedBehindATeeCopyGivesNilIfADroppingStdoutFilled) {
+  // As above with a stdout that drops a full send: print 2's line is dropped, and print gives
+  // nil, as a print to that full stdout would.
+  ASSERT_TRUE(this->sched.declare_channel(kLog, {1, false, channel_full::wait}));
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {2, false, channel_full::drop, {kLog}}));
+  const int pid = this->start(R"S((begin (print 1) (if (is-null (print 2)) "nil" "not nil")))S",
+                              edge_binding());
+  this->run();
+  ASSERT_EQ(this->status(pid), process_status::waiting) << this->text(pid);
+  this->sched.deliver_to_receivers(kOut, line_msg(kOut, "host\n"));
+  EXPECT_EQ(this->pop_n(kLog, 1), std::vector<std::string>{"1\n"});
+  this->run();
+  EXPECT_EQ(this->text(pid), "nil");
+  EXPECT_EQ(this->take(kOut), (std::vector<std::string>{"1\n", "host\n"}));
+}
+
+TYPED_TEST(StdioBinding, APrintPastTheCapacityIsCopied) {
+  // A generator's print can't park, so it goes past a full stdout's capacity (IO-Q3 (a)): stdout
+  // took it, so its copy is made too.
+  ASSERT_TRUE(this->sched.declare_channel(kLog, {8, false, channel_full::drop}));
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {1, false, channel_full::wait, {kLog}}));
+  const int pid = this->start(R"S((begin
+    (print 0)
+    (next (generator (lambda () (begin (print 1) (yield 7)))))
+    "done"))S",
+                              edge_binding());
+  this->run();
+  EXPECT_EQ(this->text(pid), "done");
+  EXPECT_EQ(this->take(kOut), (std::vector<std::string>{"0\n", "1\n"}));
+  EXPECT_EQ(this->take(kLog), (std::vector<std::string>{"0\n", "1\n"}));
+}
+
+TYPED_TEST(StdioBinding, ABoundSendThatCannotWaitNamesTheFullTeeCopy) {
+  // IO-1b's default 12: a send that can't wait names what it would wait for, here the full copy.
+  ASSERT_TRUE(this->sched.declare_channel(kLog, {1, false, channel_full::wait}));
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {8, false, channel_full::wait, {kLog}}));
+  const int pid = this->start(R"S((begin
+    (print 0)
+    (try (next (generator (lambda () (begin (msg-send "stdout" "x") (yield 7)))))
+      (catch (RuntimeError e) (get-attr e "message")))))S",
+                              edge_binding());
+  this->run();
+  EXPECT_NE(this->text(pid).find("copies (tee:) into '" + kLog + "'"), std::string::npos)
+      << this->text(pid);
+}
+
+TYPED_TEST(StdioBinding, ReleasingATeeCopyAdmitsThePrintItHeld) {
+  // A released copy paces no more (IO-1b), whether release_channels or release_channel (a pump's
+  // release of its keys) took its state.
+  ASSERT_TRUE(this->sched.declare_channel(kLog, {1, false, channel_full::wait}));
+  ASSERT_TRUE(this->sched.declare_channel(kOut, {8, false, channel_full::wait, {kLog}}));
+  const int pid = this->start(R"S((begin (print 1) (if (is-null (print 2)) "nil" "not nil")))S",
+                              edge_binding());
+  this->run();
+  ASSERT_EQ(this->status(pid), process_status::waiting) << this->text(pid);
+  EXPECT_TRUE(this->sched.release_channel(kLog));
+  this->run();
+  EXPECT_EQ(this->text(pid), "nil");
+  EXPECT_EQ(this->take(kOut), (std::vector<std::string>{"1\n", "2\n"}));
+}
+
 TYPED_TEST(StdioBinding, AHostsCallToPrintIsQueuedPastTheCapacity) {
   // No process is being stepped: the host's own call can't park either.
   ASSERT_TRUE(this->sched.declare_channel(kOut, {1, false, channel_full::wait}));

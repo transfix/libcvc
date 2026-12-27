@@ -278,7 +278,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   # below, and the HLS demo, whose tests need its scene (arigl_test_command_test runs them).
   ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
                          EXCLUDE tests/grants_component.ari tests/sandbox_component.ari
-                                 tests/sandbox_media.ari
+                                 tests/sandbox_media.ari tests/proc_run.ari
                                  ../../examples/ariadne/documents/hls_surface.ari
                          ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                          OUT_VAR _ari_doc_tests)
@@ -327,6 +327,17 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
                    "-DEXPECT1=Followed: https://example.org/notes"
                    "-DEXPECT2=Pressed: after the link"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+  # CV3 (docs/roadmap/ARIADNE_CANVAS.md) a canvas as the terminal draws it: half-blocks and its
+  # text as cells, not the text form; a click on the text where it is drawn picks it
+  # (tests/canvas_terminal.ari).
+  add_test(NAME ari_canvas_terminal
+           COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                   "-DARGS=snapshot@@--graphics@@color@@--width@@40@@--height@@10@@--click@@Kitchen@@${CMAKE_CURRENT_SOURCE_DIR}/tests/canvas_terminal.ari"
+                   "-DEXPECT1=▀▀▀▀▀▀▀▀▀▀"
+                   "-DEXPECT2=Kitchen"
+                   "-DEXPECT3=Picked: kitchen"
+                   "-DREJECT1=canvas 160x64,"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
   add_test(NAME ari_snapshot_click_missing
            COMMAND ari snapshot --width 60 --height 12 --settle 1 --click "nowhere at all"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/snapshot_click.ari"
@@ -374,6 +385,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   set_tests_properties(ari_docset ari_url_document ${_ari_doc_tests}
                        ari_stubs_library_mounted ari_stubs_refused
                        ari_rich_text ari_rich_text_conformance ari_snapshot_click
+                       ari_canvas_terminal
                        ari_grants_alone ari_grants_mounted
                        ari_sandbox_mounted ${_sh19_bars} PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
@@ -382,6 +394,29 @@ endif()
 # The network flags end to end (ari_net_test.cpp): the built ari, run as a launcher would, against
 # localhost servers (ari_run.h runs it). In-tree only, beside the GTest of the libcvc build, and not in a browser build.
 if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  # proc-run (docs/roadmap/ARIADNE_STDIO.md 5.10, IO-9a; tests/proc_run.ari): the outermost
+  # document runs proc_echo (src/cvc/tests) under --proc-allow lines, and with no --proc-* flag
+  # has no proc-run. proc_echo is the test build's, hence here. Two --proc-env values are outside
+  # Windows' ANSI code page (1252 on CI): 'café 日本' reads 'caf\xe9 ??' in a narrow argv and
+  # 'Łęczyca' plain 'Leczyca', and each must arrive as given.
+  set(_echo "$<TARGET_FILE:proc_echo>")
+  add_test(NAME ari_proc_run
+           COMMAND ari test --set "proc_echo=${_echo}"
+                   --proc-allow "${_echo} print {word}" --proc-allow "${_echo} echo"
+                   --proc-allow "${_echo} exit {int}" --proc-allow "${_echo} sleep {int}"
+                   --proc-allow "${_echo} env {word}" --proc-env CVC_PROC_RUN_TEST=yes
+                   --proc-env "CVC_PROC_RUN_TEXT=café 日本" "--proc-env=CVC_PROC_RUN_JOIN=Łęczyca"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/proc_run.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  add_test(NAME ari_proc_run_off
+           COMMAND ari test "${CMAKE_CURRENT_SOURCE_DIR}/tests/proc_run.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(ari_proc_run ari_proc_run_off PROPERTIES
+                       SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
+  # Without a flag `ari test` fails the document, whose tests call proc-run: the load warns.
+  set_tests_properties(ari_proc_run_off PROPERTIES PASS_REGULAR_EXPRESSION
+                       "calls \\(proc-run \\.\\.\\.\\), which this host does not provide")
+  ari_document_tests_cover(tests/proc_run.ari BY ari_proc_run ari_proc_run_off)
   add_executable(ari_net_test ari_net_test.cpp)
   target_link_libraries(ari_net_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   # The sign-in tests' document and fake browser (tests/oidc_probe.ari, tests/fake_browser.py).
@@ -576,6 +611,13 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
       set_tests_properties(ari_run_file_pick_upload_${_backend} PROPERTIES SKIP_RETURN_CODE 77
         TIMEOUT 60)
     endforeach()
+    # transfix/libcvc#2030 a mounted application's own saved: keys last across runs: the issue's
+    # child.ari alone and mounted under outer.ari, each `ari run --settings-dir DIR` twice, its
+    # count kept in its own file alone, and in outer's record for it mounted
+    # (tests/saved_mounted_test.sh). One backend: what is kept does not depend on it.
+    add_test(NAME ari_run_saved_mounted
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/saved_mounted_test.sh" $<TARGET_FILE:ari>)
+    set_tests_properties(ari_run_saved_mounted PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 endif()
 
@@ -791,7 +833,8 @@ if(EMSCRIPTEN)
     -sEXPORTED_FUNCTIONS=_main,_ftxui_on_resize)
   # CI's network checks (ci.yml, "ari terminal backend (wasm, node)") run tests/net_probe.ari and
   # tests/l4_frames.ari against tests/net_probe_server.py, and tests/l4_ws.ari against
-  # tests/ws_probe_server.py, under node: the documents go into MEMFS at /tests. Off by default, so
+  # tests/ws_probe_server.py, under node, and its canvas check tests/canvas_terminal.ari: the
+  # documents go into MEMFS at /tests. Off by default, so
   # the published page does not carry them.
   option(CVC_ARI_WASM_TEST_DOCS "Embed src/ari/tests at /tests in the wasm ari (CI)" OFF)
   if(CVC_ARI_WASM_TEST_DOCS)
@@ -800,7 +843,8 @@ if(EMSCRIPTEN)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/net_probe.ari"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/oidc_probe.ari"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/l4_frames.ari"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/l4_ws.ari")
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/l4_ws.ari"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/canvas_terminal.ari")
   endif()
   # ari_tvision: the same runner and document on the tvision desktop (movable, overlapping
   # windows, a menu bar and a status line), when libcvc has the tvision backend: on wasm that is

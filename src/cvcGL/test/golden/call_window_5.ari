@@ -11,5 +11,5 @@ windows:
 
 on_tick: |
   (golden-call 5 "audio")
-  (if (state-exists "golden.opened") #f
+  (if (state-exists "golden.opened") nil
       (begin (state-set "golden.opened" "1") (call-code-toggle "call")))

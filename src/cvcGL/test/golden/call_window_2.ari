@@ -14,5 +14,5 @@ windows:
 
 on_tick: |
   (golden-call 2 "audio")
-  (if (state-exists "golden.marked") #f
+  (if (state-exists "golden.marked") nil
       (begin (state-set "golden.marked" "1") (state-set "call.code_seen" "27182 81828 45904 52353")))

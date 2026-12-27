@@ -5878,11 +5878,13 @@ public:
   std::string last_method;
   std::string last_body;
   std::vector<std::string> last_headers;
+  std::size_t last_max_bytes = 0;
   cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
     last_url = req.url;
     last_method = req.method;
     last_body = req.body;
     last_headers = req.headers;
+    last_max_bytes = req.max_bytes;
     ++calls;
     return resp_;
   }
@@ -6255,6 +6257,49 @@ TEST(AriadneNetIntrinsics, HttpGetTransparentReturnsDictNoMsgRecv) {
   EXPECT_EQ(cvc::state::instance(app)("r.status").value(), "200");
   EXPECT_EQ(node_data_string(app, "r.body"), "hi"); // the dict flowed into `set r` transparently
   EXPECT_EQ(fake->calls.load(), 1);                 // one transparent fetch, one transfer
+}
+
+// (http-get URL (dict "max_bytes" N)): the request's body cap, never above the host's own; a cap
+// that is not a positive integer is an error at the call (#1993; the transport's refusal is
+// net_http_client_test's).
+TEST(AriadneNetIntrinsics, MaxBytesCapsTheReplyItAsksFor) {
+  if (!cvc::net::have_http_backend())
+    GTEST_SKIP() << "libcvc built without an HTTP backend";
+  cvc::app app;
+  auto *fake = new CannedHttpClient(http_ok(200, "hi", {"Content-Type: text/plain"}));
+  cvc::net::set_http_client(app, std::unique_ptr<cvc::net::HttpClient>(fake));
+  register_net_intrinsics(app);
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  int runs = 0;
+  const auto run = [&](const std::string &opts) {
+    const std::string done = "r.done" + std::to_string(++runs);
+    rt.set_root(group({button("Go", "(begin"
+                                    "  (state-set \"r.err\" \"\")"
+                                    "  (try (http-get \"http://ex/x\" " +
+                                        opts +
+                                        ")"
+                                        "       (catch (e) (state-set \"r.err\" (get-attr e "
+                                        "\"message\"))))"
+                                        "  (state-set \"" +
+                                        done + "\" \"1\"))")}));
+    mb.button_click = true;
+    rt.render();
+    rt.drain();
+    mb.button_click = false;
+    EXPECT_TRUE(pump_until(rt, [&] { return !cvc::state::instance(app)(done).value().empty(); }));
+    return cvc::state::instance(app)("r.err").value();
+  };
+  EXPECT_EQ(run("(dict \"max_bytes\" 16384)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 16384u);
+  EXPECT_EQ(run("(dict \"max_bytes\" 999999999999)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 64u * 1024u * 1024u) << "never above the host's cap";
+  EXPECT_EQ(run("(dict)"), "");
+  EXPECT_EQ(fake->last_max_bytes, 64u * 1024u * 1024u) << "without it, the host's";
+  EXPECT_NE(run("(dict \"max_bytes\" 0)").find("'max_bytes' option must be 1 or more"),
+            std::string::npos);
+  EXPECT_NE(run("(dict \"max_bytes\" \"16k\")").find("must be an integer"), std::string::npos);
 }
 
 // The ws-* verbs (docs/ARIADNE.md §10.5) against a localhost echo server: connect through a
@@ -15306,7 +15351,7 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
   // Set: text is refused for an int, with the reason; an integer is taken, and the type stays.
   st("ui.doc.insp.draft").value(std::string("lots"));
   ASSERT_EQ(run_to_end(rt, "(state-set \"r\" (state-inspector-apply \"insp\"))"), "");
-  EXPECT_EQ(sval(app, "ui.doc.r"), "") << "#f, which state-set writes as nil does";
+  EXPECT_EQ(sval(app, "ui.doc.r"), "false") << "#f, the bool false";
   EXPECT_NE(sval(app, "ui.doc.insp.error").find("not an integer"), std::string::npos)
       << sval(app, "ui.doc.insp.error");
   EXPECT_EQ(st("ui.doc.rig.gain").value(), "3");
@@ -21311,4 +21356,166 @@ TEST(AriadneChannelFlow, UnloadingADocumentReleasesItsChannelsState) {
   EXPECT_FALSE(app.exec_scheduler().get_channel_stats(jobs).state);
   EXPECT_FALSE(app.exec_scheduler().get_channel_stats(pipe).state);
   EXPECT_TRUE(app.exec_scheduler().get_channel_stats("bus").declared) << "a global's stays";
+}
+
+// ===========================================================================
+// IO-1b (docs/roadmap/ARIADNE_STDIO.md 5.5.1): a document's tee: copies what a channel takes into
+// other channels; a `wait` copy paces its sender, and the action lane's cap bounds the wait.
+// ===========================================================================
+
+namespace {
+
+const char *kTeeDoc = "meta: {min_libcvc: 3.4.0}\n"
+                      "channels:\n"
+                      "  - {channel: out, tee: [log, /bus]}\n"
+                      "  - {channel: log, capacity: 8, full: drop}\n"
+                      "  - {channel: bus, global: true}\n"
+                      "  - {channel: paced, tee: [slow]}\n"
+                      "  - {channel: slow, capacity: 1, full: wait}\n"
+                      "root:\n  - text: tee\n";
+
+} // namespace
+
+TEST(AriadneChannelTee, ADocumentsTeeCopiesEachSendOnTheChannel) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.tee");
+  art.load(doc.string());
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (state-set "sent" (why (msg-send "out" "hello")))
+    (state-set "counts" (json-encode (list (msg-pending "out") (msg-pending "log")
+                                           (get-attr (msg-stats "out") "copies"))))
+    (state-set "same" (if (= (get-attr (msg-recv "log") "payload")
+                             (get-attr (msg-recv "out") "payload"))
+                          "same" "differs"))
+    (state-set "bus" (get-attr (msg-recv "/bus") "payload"))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.sent"), "ok");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.counts"), "[1,1,2]");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.same"), "same");
+  EXPECT_EQ(flow_value(app, "ui.docs.tee.bus"), "hello") << "the global copy";
+}
+
+TEST(AriadneChannelTee, AnActionParkedOnAFullWaitCopyGoesOnOnceTheCopyIsRead) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_wait.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
+  AppRuntime art(app, "ui.docs.teewait");
+  art.load(doc.string());
+  bool sender_ended = false;
+  std::string sender_how = "running";
+  art.run_program("(begin " + kWhy + R"(
+    (msg-send "paced" "1")
+    (state-set "second" (why (msg-send "paced" "2")))))",
+                  [&](const std::string &h) {
+                    sender_ended = true;
+                    sender_how = h;
+                  });
+  for (int i = 0; i < 50; ++i) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_FALSE(sender_ended) << "the second send waits for room on its copy: " << sender_how;
+  EXPECT_EQ(run_to_end(art, R"((state-set "got" (get-attr (msg-recv "slow") "payload")))"), "");
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!sender_ended && std::chrono::steady_clock::now() < until) {
+    art.drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(sender_how, "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teewait.got"), "1");
+  EXPECT_EQ(flow_value(app, "ui.docs.teewait.second"), "ok");
+}
+
+TEST(AriadneChannelTee, TheActionLanesTimeCapBoundsASenderAWaitCopyHolds) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_cap.ari");
+  std::ofstream(doc) << kTeeDoc;
+  cvc::app app;
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(0.3);
+  AppRuntime art(app, "ui.docs.teecap");
+  art.load(doc.string());
+  const auto t0 = std::chrono::steady_clock::now();
+  // IO-1's D3: the wait ends the action as its time cap ends one, which a try can't catch.
+  const std::string how = run_to_end(art, R"((begin
+    (msg-send "paced" "1")
+    (try (msg-send "paced" "2") (catch (TimeoutError e) "caught"))
+    (state-set "after" "sent")))");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_NE(how.find("time_limit_exceeded"), std::string::npos) << how;
+  EXPECT_LT(took, 10.0);
+  EXPECT_NE(flow_value(app, "ui.docs.teecap.after"), "sent");
+}
+
+// A host's post to a teed channel that the document's programs only receive on is copied too: the
+// document's policies, copies included, are declared when it loads (IO-1's declare_flows). A host
+// can't wait, so a full `wait` copy drops its copy and counts it (default 2).
+TEST(AriadneChannelTee, AHostPostToATeedChannelOnlyReceivedOnIsCopied) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_fed.ari");
+  std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
+                        "channels:\n"
+                        "  - {channel: in, tee: [in_log, in_slow]}\n"
+                        "  - {channel: in_log}\n"
+                        "  - {channel: in_slow, capacity: 1, full: wait}\n"
+                        "root:\n  - text: fed\n";
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.teefed");
+  art.load(doc.string());
+  namespace se = cvc::state_exec;
+  for (int i = 1; i <= 3; ++i)
+    app.exec_scheduler().post_message("ui.docs.teefed.channels.in", se::value_t(std::to_string(i)));
+  for (int i = 0; i < 5; ++i)
+    art.drain();
+  EXPECT_EQ(run_to_end(art, R"((state-set "counts"
+    (json-encode (list (msg-pending "in") (msg-pending "in_log") (msg-pending "in_slow")
+                       (get-attr (msg-stats "in_slow") "dropped")
+                       (msg-recv "in_log")))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teefed.counts"), R"([3,3,1,2,"1"])");
+}
+
+// The runtime checks each copy as a program's send is checked, whatever the lint mode: with
+// lint.channels: off, a copy into a channel the document did not declare, or into a global it did
+// not declare global, is left out with a warning, and the rest of the tee stands.
+TEST(AriadneChannelTee, ACopyTargetTheDocumentDidNotDeclareIsLeftOutWhateverTheLint) {
+  if (!have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempFiles tmp;
+  const std::filesystem::path doc = tmp.add("ariadne_channel_tee_lint.ari");
+  std::ofstream(doc) << "meta: {min_libcvc: 3.4.0}\n"
+                        "lint: {channels: off}\n"
+                        "channels:\n"
+                        "  - {channel: out, tee: [log, stray, /shell]}\n"
+                        "  - log\n"
+                        "root:\n  - text: tee\n";
+  cvc::app app;
+  AppRuntime art(app, "ui.docs.teelint");
+  const std::vector<std::string> warnings = art.load(doc.string());
+  const auto warned = [&](const std::string &needle) {
+    return std::any_of(warnings.begin(), warnings.end(), [&](const std::string &w) {
+      return w.find(needle) != std::string::npos && w.find("tee") != std::string::npos;
+    });
+  };
+  EXPECT_TRUE(warned("stray")) << "an undeclared copy target was not named";
+  EXPECT_TRUE(warned("/shell")) << "an undeclared global copy target was not named";
+  EXPECT_EQ(run_to_end(art, R"((begin
+    (msg-send "out" "x")
+    (state-set "counts" (json-encode (list (msg-pending "log") (msg-pending "stray")
+                                           (msg-pending "/shell")
+                                           (get-attr (msg-stats "out") "copies"))))))"),
+            "");
+  EXPECT_EQ(flow_value(app, "ui.docs.teelint.counts"), "[1,0,0,1]");
 }
