@@ -600,6 +600,11 @@ TEST_P(LocksSmoke, AStatePathKeyNamesItsPath) {
       << ":timeout @n reads n";
   EXPECT_EQ(as_str(w.run(R"((with-lock @a.b (state-get "a.b")))")), "elsewhere")
       << "the node is left as it was";
+  // lock-query's prefix is a path argument (path_native): @q is "q", not the node's value.
+  w.run(R"((<- @q "elsewhere"))");
+  EXPECT_EQ(to_string(w.run(R"((with-lock "q.k" (length (get-attr (lock-query @q) "held"))))")),
+            "1")
+      << "the lock under q, not under elsewhere";
 }
 
 // ===========================================================================

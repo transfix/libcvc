@@ -248,6 +248,13 @@ void register_job_op(se::environment_ptr env, se::intrinsics_context &ictx, cvc:
           throw std::runtime_error(name + ": the job could not start: " + why);
         return se::value_t(static_cast<std::int64_t>(pid));
       });
+
+  // Each input is a data object or a state path, and -start's last argument is the target path:
+  // @a.b written there is the path, not a read of the node (path_native).
+  const std::uint32_t inputs = op.inputs >= 31 ? 0x7fffffffu : (std::uint32_t{1} << op.inputs) - 1u;
+  se::builtins::mark_path_args(env, op.name, inputs);
+  se::builtins::mark_path_args(env, op.name + "-async", inputs);
+  se::builtins::mark_path_args(env, op.name + "-start", inputs | se::kLastPathArg);
 }
 
 void register_job_intrinsics(se::environment_ptr env, cvc::app &app) {

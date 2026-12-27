@@ -2844,6 +2844,31 @@ cvc::pump_exec_frame(sched, {&sim_lane});
 - On Emscripten without `-pthread`, lanes run their jobs on the pump thread
   inside `pump_exec_frame` (`lane_mode::deferred`).
 
+### State-path arguments (`mark_path_args`)
+
+A native whose argument is a state path declares it, so `@a.b` or `(ref seg ...)` written there
+passes the path `"a.b"` instead of reading the node, and the node need not exist
+([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#state-references)). Bit `i` of the mask marks
+argument `i`; `se::kLastPathArg` marks the last argument, whatever the count (a `-start` target):
+
+```cpp
+se::builtins::register_fn(env, "sim.load", [&](std::span<const se::value_t> args) -> se::value_t {
+  const std::string &path = std::get<std::string>(args[0].v);  // "scenes.a" for (sim.load @scenes.a)
+  return se::value_t(load_scene(path));
+});
+se::builtins::mark_path_args(env, "sim.load", 1);  // argument 0 is a state path
+// Or when registering: se::with_path_args(fn, 1).
+```
+
+- Only what is written directly in the argument changes. A program that wants the node's value
+  there passes any other expression: a variable, `(state-ref "a.b")`, `(or @a.b "x")`.
+- `register_job_op` marks an op's inputs and its `-start` target itself.
+- A wrapper that replaces a bound native keeps its marks:
+  `se::with_path_args(wrapper, se::path_args_of(original))`. `exec_group::install`, Ariadne's
+  read watch and the server document's client-writer gate do.
+- A lint that reads a path from a program's text uses `se::literal_state_path(arg)`: it reads
+  `"a.b"`, `@a.b` and `(ref "a" 3)`, and gives nothing for a computed path.
+
 ### Async Functions (`register_async_fn`)
 
 An **async function** is a native function whose work runs on a host

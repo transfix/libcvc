@@ -3133,6 +3133,77 @@ TEST_P(AssignFormsTest, AnAtPathIsARef) {
   EXPECT_EQ(text_of("@t.nothing"), "nil");
 }
 
+// @path in every state-path argument (Joe, 2026-12-27): written directly where a built-in takes a
+// state path (path_native), @a.b is the path, as "a.b" is, and the node isn't read; anywhere else
+// it reads the node. t.p holds a path, so a read and the path give different answers.
+TEST_P(AssignFormsTest, AnAtPathWhereABuiltInTakesAPathIsThePath) {
+  text_of(R"((begin (<- @t.p "t.i") (<- @t.i 7)))");
+  EXPECT_EQ(text_of("(state-get @t.p)"), R"("t.i")") << "t.p itself, not the node it names";
+  EXPECT_EQ(text_of("(state-exists @no.such)"), "#f") << "no node needed";
+  EXPECT_EQ(text_of(R"((begin (state-set @t.new "x") (state-get "t.new")))"), R"("x")");
+  EXPECT_EQ(text_of(R"((begin (<- i 3) (state-set @t.row.{i} "z") (state-get "t.row.3")))"),
+            R"("z")")
+      << "segments are evaluated";
+  EXPECT_EQ(text_of(R"((begin (<- @t.k "row") (state-set (ref "t" @t.k 4) "w") )"
+                    R"((state-get "t.row.4")))"),
+            R"("w")")
+      << "a segment's @t.k is a read";
+  EXPECT_EQ(text_of(R"((state-get (string.join (list @t.p) "")))"), R"("7")")
+      << "inside another call, a read";
+  EXPECT_EQ(text_of(R"((state-get (or @t.p "t.none")))"), R"("7")")
+      << "the grammar's example: inside another expression, a read";
+  EXPECT_EQ(text_of("(begin (defun g (p) (state-get p)) (g @t.p))"), R"("7")")
+      << "a function of the program's gets the value";
+  EXPECT_EQ(text_of(R"((begin (<- @box "elsewhere") (msg-send @box "hi") )"
+                    R"((list (msg-pending @box) (msg-pending "elsewhere"))))"),
+            "(1 0)")
+      << "a channel is a path argument too";
+}
+
+TEST(PathNative, AMarkIsKeptReplacedAndRead) {
+  const native_fn plain = [](call_args) -> value_t { return value_t(); };
+  EXPECT_EQ(path_args_of(plain), 0u);
+  const native_fn marked = with_path_args(plain, 1);
+  EXPECT_EQ(path_args_of(marked), 1u);
+  EXPECT_EQ(path_args_of(with_path_args(marked, 4)), 4u) << "replaced, not nested";
+  EXPECT_EQ(path_args_of(with_path_args(marked, 0)), 0u) << "0 unmarks";
+  EXPECT_TRUE(is_path_arg(1, 0, 3));
+  EXPECT_FALSE(is_path_arg(1, 1, 3));
+  EXPECT_TRUE(is_path_arg(kLastPathArg, 2, 3)) << "the last, whatever the count";
+  EXPECT_FALSE(is_path_arg(kLastPathArg, 1, 3));
+  environment_ptr env = builtins::make_default_environment();
+  builtins::register_fn(env, "f", plain);
+  builtins::mark_path_args(env, "f", 2);
+  EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup("f")->v)), 2u);
+  builtins::mark_path_args(env, "unbound", 1);
+  EXPECT_EQ(env->lookup("unbound"), nullptr) << "nothing to mark, nothing bound";
+  // The intrinsics declare theirs.
+  scheduler sched;
+  intrinsics_context ictx;
+  ictx.sched = &sched;
+  register_intrinsics(env, &ictx);
+  for (const char *name : {"state-get", "state-set", "state-data-get", "msg-send", "msg-recv",
+                           "state-expire", "lock-query"})
+    EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup(name)->v)), 1u) << name;
+  EXPECT_EQ(path_args_of(std::get<native_fn>(env->lookup("state-unwatch")->v)), 0u)
+      << "a watch id, not a path";
+}
+
+// A lint reads the path a program names in its text: a string, or @a.b / (ref seg ...) whose
+// segments are all written out.
+TEST(PathNative, ALiteralPathIsReadFromAProgramsText) {
+  const auto lit = [](const std::string &src) {
+    return literal_state_path(parse(src)).value_or("<none>");
+  };
+  EXPECT_EQ(lit(R"("a.b")"), "a.b");
+  EXPECT_EQ(lit("@a.b"), "a.b");
+  EXPECT_EQ(lit(R"((ref "t" "row" 3))"), "t.row.3");
+  EXPECT_EQ(lit("@t.row.{i}"), "<none>") << "a computed segment";
+  EXPECT_EQ(lit("@{p}"), "<none>");
+  EXPECT_EQ(lit("(f)"), "<none>");
+  EXPECT_EQ(lit("x"), "<none>");
+}
+
 // The clew sugar (Joe, 2026-12-20; docs/STATE_EXEC_GRAMMAR.md, "Indexing and groups"): x[i] is
 // (at x i), a place as nth and get-attr are; @a.{i} joins its segments; a string is no longer a
 // place, and its error says what to write instead.

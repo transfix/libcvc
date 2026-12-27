@@ -454,17 +454,21 @@ void ServerDocument::start_client(
       const se::native_fn *f = v ? std::get_if<se::native_fn>(&v->v) : nullptr;
       if (!f)
         continue;
+      const std::uint32_t paths = se::path_args_of(*f); // @a.b stays a path (path_native)
       env->set(w.name,
-               se::value_t(se::native_fn([orig = *f, gate, pid, scope, name = std::string(w.name),
-                                          op = w.op](se::call_args a) -> se::value_tag {
-                 const std::string *path = a.empty() ? nullptr : std::get_if<std::string>(&a[0].v);
-                 if (path && !gate->may_write(pid, scope + cvc::state::SEPARATOR + *path, op))
-                   throw se::dsl_error("PermissionError",
-                                       name + ": '" + *path +
-                                           "' is not this client's to write (a key the relay "
-                                           "owns, or not a plain path)");
-                 return orig(a);
-               })));
+               se::value_t(se::with_path_args(
+                   [orig = *f, gate, pid, scope, name = std::string(w.name),
+                    op = w.op](se::call_args a) -> se::value_tag {
+                     const std::string *path =
+                         a.empty() ? nullptr : std::get_if<std::string>(&a[0].v);
+                     if (path && !gate->may_write(pid, scope + cvc::state::SEPARATOR + *path, op))
+                       throw se::dsl_error("PermissionError",
+                                           name + ": '" + *path +
+                                               "' is not this client's to write (a key the relay "
+                                               "owns, or not a plain path)");
+                     return orig(a);
+                   },
+                   paths)));
     }
     env->set(kClientResult, se::value_t(se::native_fn([result](se::call_args a) -> se::value_tag {
                *result = a.empty() ? se::value_t() : a[0];

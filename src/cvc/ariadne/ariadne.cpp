@@ -1514,16 +1514,18 @@ private:
         return;
       }
       se::native_fn inner = *fn;
-      env_->set(name,
-                se::value_t(se::native_fn([this, inner, live](se::call_args args) -> se::value_t {
-                  if (rec_) {
-                    if (live)
-                      rec_->live = true;
-                    else
-                      note_read(args);
-                  }
-                  return inner(args);
-                })));
+      const std::uint32_t paths = se::path_args_of(inner); // @a.b stays a path (path_native)
+      env_->set(name, se::value_t(se::with_path_args(
+                          [this, inner, live](se::call_args args) -> se::value_t {
+                            if (rec_) {
+                              if (live)
+                                rec_->live = true;
+                              else
+                                note_read(args);
+                            }
+                            return inner(args);
+                          },
+                          paths)));
     };
     for (const char *name : {"state-get", "state-exists", "state-children", "state-data-get",
                              "state-json", "state-child-names", "state-info", "state-ref"})
@@ -1822,9 +1824,9 @@ int spawn_groups_on(cvc::state &root) {
   return group_count_on(root, "ariadne.exec.spawn_groups", kMaxSpawnGroups);
 }
 
-// The channels a program names statically: the string-literal first argument of each (msg-send
-// ...), (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...), as the loader's
-// channel lint reads them. The walk
+// The channels a program names statically: the first argument of each (msg-send ...),
+// (msg-recv ...), (msg-pending ...), (msg-close ...) and (msg-stats ...) written as a string or a
+// literal @path (literal_state_path), as the loader's channel lint reads them. The walk
 // keeps its open lists on a heap stack, so any depth the parser accepts is read.
 void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string> &out) {
   namespace se = cvc::state_exec;
@@ -1838,8 +1840,8 @@ void static_channels(const cvc::state_exec::value_t &v, std::vector<std::string>
       if (const auto *head = std::get_if<se::symbol>(&l[0].v))
         if (head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
             head->name == "msg-close" || head->name == "msg-stats")
-          if (const auto *s = std::get_if<std::string>(&l[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = se::literal_state_path(l[1]))
+            out.push_back(std::move(*s));
     stack.emplace_back(&l, 0);
   };
   enter(v);

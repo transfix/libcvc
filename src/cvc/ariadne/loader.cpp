@@ -35,6 +35,7 @@
 #include <cvc/core/sim_tick.h>          // sim_rate_valid: scene: clock: hz
 // §12 channel lint: parse a script (parser.h) and walk its value_t / symbol / list_ptr AST
 // (types.h) for the static msg-* channel references.
+#include <cvc/state/state_exec/builtins.h>     // literal_state_path: a channel written @chan
 #include <cvc/state/state_exec/channel_flow.h> // IO-1: a channels: entry's capacity and full
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/printer.h> // clew_to_sexp: a document's clew fields
@@ -7557,8 +7558,8 @@ void collect_channel_refs(const cvc::state_exec::value_t &v, std::vector<std::st
         if ((head->name == "msg-send" || head->name == "msg-recv" || head->name == "msg-pending" ||
              head->name == "msg-close" || head->name == "msg-stats") &&
             lst.size() >= 2)
-          if (const auto *s = std::get_if<std::string>(&lst[1].v))
-            out.push_back(*s);
+          if (std::optional<std::string> s = cvc::state_exec::literal_state_path(lst[1]))
+            out.push_back(std::move(*s)); // "chan" or @chan
       }
     }
     stack.push_back({&lst, 0});

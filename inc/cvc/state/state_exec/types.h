@@ -279,6 +279,46 @@ private:
   exec_context *ctx_;
 };
 
+/// A native some of whose arguments are state paths (docs/STATE_EXEC_GRAMMAR.md, State
+/// references): bit i of `paths` marks argument i, and kLastPathArg the last argument, whatever
+/// the count. `@a.b` or `(ref seg ...)` written directly in such a position is the path it names:
+/// the evaluators evaluate its segments and pass the joined path, and the node isn't read, so it
+/// need not exist. Anything else there (a variable, a call, an @path inside a call) is evaluated
+/// as usual. Recognized by its type (path_args_of), as a class constructor is; a host marks a
+/// native with with_path_args or builtins::mark_path_args, and a wrapper that replaces a native
+/// keeps its marks with with_path_args(wrapper, path_args_of(original)).
+struct path_native {
+  native_fn fn;
+  std::uint32_t paths = 0;
+  value_tag operator()(call_args args) const { return fn(args); }
+};
+
+/// path_native::paths' mark of the last argument.
+inline constexpr std::uint32_t kLastPathArg = std::uint32_t{1} << 31;
+
+/// The path arguments `fn` declares (path_native::paths), else 0.
+inline std::uint32_t path_args_of(const native_fn &fn) noexcept {
+  const path_native *p = fn.target<path_native>();
+  return p ? p->paths : 0;
+}
+
+/// Whether argument `i` of a call with `n` arguments is a state path under `paths`.
+inline bool is_path_arg(std::uint32_t paths, std::size_t i, std::size_t n) noexcept {
+  return (i < 31 && ((paths >> i) & 1u) != 0) || ((paths & kLastPathArg) != 0 && i + 1 == n);
+}
+
+/// `fn` declaring the path arguments `paths` (replacing any it declared); `fn` itself, unmarked,
+/// for 0.
+inline native_fn with_path_args(native_fn fn, std::uint32_t paths) {
+  if (const path_native *p = fn.target<path_native>()) {
+    native_fn inner = p->fn;
+    fn = std::move(inner);
+  }
+  if (paths == 0)
+    return fn;
+  return native_fn(path_native{std::move(fn), paths});
+}
+
 /// Closure: a lambda body + captured environment.
 struct closure {
   std::vector<symbol> params;

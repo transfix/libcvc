@@ -268,6 +268,10 @@ if @app.count > 10
   `@t.{@cur.key}.v`. What is inside reads as a clew line does, so `@t.row.{+ i 1}` adds.
 - A path that isn't one token is a string, `@"a b"`, and a computed one is a list, `@(f x)`.
 - `@` must touch what follows it: `@ x` is an error.
+- Where a built-in takes a state path, `@x` is the path and nothing is read:
+  `state-get @cfg` is `state-get "cfg"`, and `msg-send @jobs.inbox x` sends to `jobs.inbox`.
+  Inside another expression it reads the node, so `state-get (or @cfg "ui.default")` reads
+  `cfg` first. The grammar lists those arguments.
 - In an `.ari` field, YAML refuses a plain value that starts with `@`. Quote it, as in
   `visible_when: '@ui.flag'`. A value that starts with `(` needs nothing.
 
