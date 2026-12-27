@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G1 in the browser (libcvc g1_web)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #15181c; color: #dde3ea;
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  #view { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #panel { position: absolute; top: 10px; left: 10px; width: 330px; padding: 10px 12px;
+    background: rgba(18, 21, 25, 0.86); border: 1px solid #2c333b; border-radius: 6px; }
+  #panel h1 { font-size: 14px; margin: 0 0 6px; font-weight: 600; }
+  #panel table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  #panel td { padding: 1px 0; vertical-align: top; }
+  #panel td:first-child { color: #93a1af; width: 48%; }
+  #panel .keys { color: #93a1af; margin: 6px 0; }
+  #panel button { background: #2a313a; color: #dde3ea; border: 1px solid #3a434e;
+    border-radius: 4px; padding: 3px 8px; margin: 2px 4px 2px 0; cursor: pointer; font: inherit; }
+  #panel button:hover { background: #343d47; }
+  #gate { margin-top: 6px; white-space: pre-wrap; font: 12px/1.35 ui-monospace, Consolas, monospace; }
+  #status { color: #f0b86e; }
+  kbd { background: #2a313a; border: 1px solid #3a434e; border-radius: 3px; padding: 0 3px; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="panel">
+  <h1>Unitree G1 &middot; MuJoCo in WebAssembly</h1>
+  <div id="status">loading&hellip;</div>
+  <table id="stats"></table>
+  <div class="keys"><kbd>W</kbd><kbd>S</kbd> walk &middot; <kbd>A</kbd><kbd>D</kbd> step aside &middot;
+    <kbd>Q</kbd><kbd>E</kbd> turn &middot; <kbd>Shift</kbd> run &middot; drag to orbit</div>
+  <div>
+    <button id="reset">Stand again</button>
+    <button id="push">Push</button>
+    <button id="bench">Benchmark 60 s</button>
+    <button id="replay">Replay the gate trace</button>
+  </div>
+  <div id="gate"></div>
+</div>
+<!-- g1_web_page.js sets up Module, then loads the module (g1_web.js). -->
+<script src="g1_web_page.js"></script>
+</body>
+</html>

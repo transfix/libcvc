@@ -451,6 +451,15 @@ if(CVC_BUILD_CVCGL AND CVC_BUILD_ARIGL AND TARGET cvcGL)
   add_subdirectory(src/arigl)
 endif()
 
+# ************* g1_web: the G1 walking in a browser by itself (opt-in, Emscripten) *************
+# humanoid@1's robot (the Menagerie's G1 and its walk policy, cvc::physics::g1_walker) as a page of
+# its own, on cvcpkg's wasm `mujoco`: what it costs a browser to run the robot, and how far it goes
+# apart from a native build (src/g1_web/CMakeLists.txt). Needs CVC_WITH_MUJOCO and the Menagerie.
+option(CVC_BUILD_G1_WEB "Build the g1_web page (Emscripten with CVC_WITH_MUJOCO)" OFF)
+if(CVC_BUILD_G1_WEB)
+  add_subdirectory(src/g1_web)
+endif()
+
 # ************* pycvc Python bindings (opt-in) *************
 # Off by default so a plain libcvc build needs neither SWIG nor Python.
 # Enabled by the cvcpkg recipe so the published bundle carries `import pycvc`.

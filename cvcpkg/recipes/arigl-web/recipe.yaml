@@ -11,8 +11,10 @@ recipe:
   description: "arigl-web — the stock browser host for Ariadne (.ari) documents: arigl built to WebAssembly, in share/arigl-web/ (index.html with arigl-web.js and arigl-web.css, arigl.js, arigl.wasm), and in the single-threaded package the terminal runner's pages too (ari.html and ari_tvision.html: the same documents in an xterm.js terminal, on FTXUI or the tvision desktop). It carries no documents of its own. Serve those files from a directory beside your .ari files and open it on ?src=main.ari: the page fetches the document and every file it imports, relative to its URL, before it starts, from the page's own origin unless its ariadne.config.json allows another; the config also gives arigl its host flags. The single-threaded build (wasm) needs no special headers; the threaded one (wasm-mt) needs a cross-origin-isolated page (COOP/COEP)."
   homepage: https://github.com/transfix/libcvc
   # BSD-3-Clause: the module links cvcGL statically, which carries code derived from VTK 9.5.0.
-  # The notices are in THIRD_PARTY_NOTICES.md, shipped beside the page.
-  license: "LGPL-2.1-only AND BSD-3-Clause"
+  # Apache-2.0: MuJoCo, linked in (and BSD-3-Clause again for the Menagerie's G1, shipped beside
+  # the page). The notices are in THIRD_PARTY_NOTICES.md, licenses/mujoco/ (MuJoCo's and those of
+  # what its bundle carries) and mujoco-menagerie/unitree_g1/LICENSE, shipped beside the page.
+  license: "LGPL-2.1-only AND BSD-3-Clause AND Apache-2.0"
   tags: [ui, wasm, web, graphics, vtk, imgui]
 
 # The browser twin of the arigl package: the same program (src/arigl), built by build-wasm.sh with
@@ -117,6 +119,15 @@ depends:
     - name: bzip2
     - name: libxml2
     - name: freetype
+    # humanoid@1's robot (build-wasm.sh): MuJoCo 4, linked in, and the Menagerie's G1, shipped
+    # beside the page. A client then predicts its own G1 with the full model when its page asks
+    # (CVC_HUMANOID_PREDICTION=1), and a page's local holon walks one; a page that does neither
+    # fetches none of the G1's files. mujoco must be 4.0.0+cvc.5 or later, whose wasm miniz has
+    # names of its own (assimp's zip.c defines miniz too); build-wasm.sh checks the installed
+    # archive, since cvcpkg's version ranges ignore +cvc.N. CVC_ARIGL_WEB_MUJOCO=off builds the
+    # page without them.
+    - name: mujoco
+    - name: mujoco-menagerie
   # Nothing at run time: the bundle is finished page files (share/arigl-web/), the libraries above
   # all linked into arigl.wasm. Without this list cvcpkg records the build list as the bundle's
   # required deps, and `cvcpkg install arigl-web` lays the whole static closure (vtk, boost,

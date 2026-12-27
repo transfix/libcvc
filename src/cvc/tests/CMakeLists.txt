@@ -390,6 +390,8 @@ add_executable(plant_gate_test plant_gate.cpp) # plain main(), as physics_replay
 cvc_setup_physics_replay(plant_gate_test)
 add_executable(arena_gate_test arena_gate_test.cpp) # plain main(), as plant_gate_test
 cvc_setup_physics_replay(arena_gate_test)
+add_executable(humanoid_gate_test humanoid_gate.cpp) # plain main(), as plant_gate_test
+cvc_setup_physics_replay(humanoid_gate_test)
 add_executable(world_identity_golden_test world_identity_golden_test.cpp) # plain main()
 cvc_setup_world_golden(world_identity_golden_test)
 add_executable(permissive_libs_test permissive_libs_test.cpp) # plain main(); see ../CMakeLists.txt
@@ -442,6 +444,8 @@ target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR
 # push-recovery table.
 add_executable(physics_legged_test physics_legged_test.cpp)
 target_compile_definitions(physics_legged_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# humanoid_gate_test (the G1 against its trace on this platform) finds the Menagerie the same way.
+target_compile_definitions(humanoid_gate_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # holon_test walks humanoid@1's G1 avatars when it has MuJoCo (skipped without).
 target_compile_definitions(holon_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 target_compile_definitions(holon_sync_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
@@ -804,6 +808,7 @@ set(TEST_TARGETS
   physics_replay_test
   plant_gate_test
   arena_gate_test
+  humanoid_gate_test
   world_identity_golden_test
   permissive_libs_test
   physics_pose_tracker_test
@@ -4892,6 +4897,12 @@ set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS plant_gate_test)
 # (ARIADNE_CANVAS_CV10.md 7.8, BK1). `arena_gate_test --record <trace>` records it.
 add_test(NAME arena_gate_test COMMAND arena_gate_test ${CVC_ARENA_GATE_TRACE})
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS arena_gate_test)
+# humanoid_gate_test (plain main()): the G1 walks the checked-in trace's 60 s schedule and says how
+# far it goes apart from the trace on this platform ([humanoid-gate] line); it requires only that
+# the robot is deterministic in-process and does not fall. 77 is its skip without MuJoCo.
+add_test(NAME humanoid_gate_test COMMAND humanoid_gate_test ${CVC_HUMANOID_GATE_TRACE})
+set_tests_properties(humanoid_gate_test PROPERTIES SKIP_RETURN_CODE 77)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS humanoid_gate_test)
 # world_identity_golden_test (plain main()): every spec in data/world_identity_golden.json makes
 # its recorded id and digests (docs/roadmap/WORLD_IDENTITY.md section 4.4).
 add_test(NAME world_identity_golden_test COMMAND world_identity_golden_test

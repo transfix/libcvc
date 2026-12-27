@@ -65,6 +65,31 @@ fi
 # shellcheck disable=SC1091
 source "${CVC_EMSDK_DIR}/emsdk_env.sh"
 
+# humanoid@1's robot: the page links MuJoCo and ships the Menagerie's G1, from the recipe's mujoco
+# and mujoco-menagerie, as ariglx-web's does (its build-wasm.sh says why the miniz check). On by
+# default; CVC_ARIGL_WEB_MUJOCO=off builds the page without them.
+MUJOCO=OFF
+G1_SRC="$CVC_DEPS_PREFIX/share/mujoco-menagerie/unitree_g1"
+if [[ "${CVC_ARIGL_WEB_MUJOCO:-on}" != "off" ]]; then
+  [[ -d "$CVC_DEPS_PREFIX/lib/cmake/mujoco" && -f "$G1_SRC/scene.xml" ]] || {
+    echo "arigl-web: MuJoCo needs mujoco and mujoco-menagerie for $CVC_PLATFORM in" \
+         "$CVC_DEPS_PREFIX (CVC_ARIGL_WEB_MUJOCO=off builds without them)" >&2
+    exit 1
+  }
+  MINIZ="$CVC_DEPS_PREFIX/lib/mujoco/libminiz.a"
+  NM="${EMSDK}/upstream/bin/llvm-nm"
+  [[ -x "$NM" ]] || { echo "arigl-web: no llvm-nm in the emsdk ($NM)" >&2; exit 1; }
+  if [[ -f "$MINIZ" ]] &&
+     "$NM" -g --defined-only "$MINIZ" |
+       awk '$NF == "mz_adler32" { found = 1 } END { exit !found }'; then
+    echo "arigl-web: $MINIZ defines miniz under its own names, which assimp's zip.c also" \
+         "defines: mujoco 4.0.0+cvc.5 or later renames them (cvcpkg install mujoco)" >&2
+    exit 1
+  fi
+  MUJOCO=ON
+fi
+echo "arigl-web: MuJoCo (humanoid@1's robot) $MUJOCO"
+
 mkdir -p "$CVC_BUILD_DIR"
 emcmake cmake -G Ninja -S "$CVC_SOURCE_DIR" -B "$CVC_BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -90,6 +115,7 @@ emcmake cmake -G Ninja -S "$CVC_SOURCE_DIR" -B "$CVC_BUILD_DIR" \
     -DCVC_BUILD_CVCGL=ON \
     -DCVC_BUILD_EXAMPLES=OFF \
     -DCVC_WASM_PTHREADS="$PTHREADS" \
+    -DCVC_WITH_MUJOCO="$MUJOCO" \
     -DCVC_ENABLE_WS="$WS" \
     -DCVC_ENABLE_GRPC=OFF \
     | tee "$CVC_BUILD_DIR/configure.log"
@@ -104,6 +130,9 @@ WANT=("Ariadne: .ari YAML loader ENABLED"
       "Ariadne: FTXUI terminal backend ENABLED"
       "cvcGL: Dear ImGui overlay ENABLED"
       "cvcGL: SDL3 input/peripheral seam ENABLED")
+if [[ "$MUJOCO" == "ON" ]]; then
+  WANT+=("cvc::physics::mujoco_robot ENABLED")
+fi
 if [[ "$WS" == "ON" ]]; then
   WANT+=("cvc::state: WebSocket transport ENABLED"
          "cvc::physics Jolt backend ENABLED"
@@ -166,6 +195,37 @@ fi
 # The module embeds third-party code (VTK-derived code in cvcGL, BSD-3-Clause; stb, sdf / mtxlib
 # and the DTU .vtk reader in the cvc core) whose notices a binary redistribution must reproduce.
 install -m 644 "$CVC_SOURCE_DIR/THIRD_PARTY_NOTICES.md" "$CVC_SOURCE_DIR/LICENSE" "$WEB/"
+
+# With MuJoCo, the G1 for humanoid@1, as ariglx-web ships it: the Menagerie's scene, its MJCF, the
+# meshes the MJCF names and its LICENSE, in mujoco-menagerie/unitree_g1/, and the list a page
+# config's preload takes (relative to the document, which sits beside the page): a page that runs a
+# G1 (a predicting client, a local holon) preloads them and sets CVC_MUJOCO_MENAGERIE to
+# "{doc_dir}mujoco-menagerie" (docs/MUJOCO.md, "In a browser"). One that runs none fetches none.
+if [[ "$MUJOCO" == "ON" ]]; then
+G1_DST="$WEB/mujoco-menagerie/unitree_g1"
+install -d "$G1_DST/assets"
+install -m 644 "$G1_SRC/scene.xml" "$G1_SRC/g1.xml" "$G1_SRC/LICENSE" "$G1_DST/"
+mapfile -t G1_MESHES < <(grep -o 'file="[^"]*"' "$G1_SRC/g1.xml" | sed 's/^file="//; s/"$//')
+G1_FILES=(scene.xml g1.xml)
+for m in "${G1_MESHES[@]}"; do
+  install -m 644 "$G1_SRC/assets/$m" "$G1_DST/assets/"
+  G1_FILES+=("assets/$m")
+done
+{
+  printf '{"preload": [\n'
+  for i in "${!G1_FILES[@]}"; do
+    sep=','
+    (( i == ${#G1_FILES[@]} - 1 )) && sep=''
+    printf '  "mujoco-menagerie/unitree_g1/%s"%s\n' "${G1_FILES[$i]}" "$sep"
+  done
+  printf '],\n "env": {"CVC_MUJOCO_MENAGERIE": "{doc_dir}mujoco-menagerie"}}\n'
+} > "$WEB/mujoco-menagerie/unitree_g1.preload.json"
+echo "arigl-web: the G1's model, ${#G1_FILES[@]} files, $(du -sb "$G1_DST" | cut -f1) bytes"
+# MuJoCo is linked into the module: its licence and the notices of what its bundle carries
+# (miniz, Qhull, libccd, lodepng, tinyxml2, tinyobjloader), as the mujoco package installs them.
+install -d "$WEB/licenses/mujoco"
+cp -R "$CVC_DEPS_PREFIX/share/licenses/mujoco/." "$WEB/licenses/mujoco/"
+fi
 
 # What a page downloads, raw and compressed as a server would send it. Brotli through the brotli
 # CLI, else the emsdk's node (its zlib has it).
