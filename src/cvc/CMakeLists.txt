@@ -121,6 +121,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/mujoco_robot.h
   ../../inc/cvc/physics/walk_policy.h
   ../../inc/cvc/physics/g1_walker.h
+  ../../inc/cvc/physics/getup_policy.h
   ../../inc/cvc/state/state_hash_partition.h
   ../../inc/cvc/state/distributed_state_session.h
   ../../inc/cvc/state/state_transport.h
@@ -563,6 +564,10 @@ set(SOURCE_FILES
   # the notice in the file) compile to nothing without CVC_WITH_MUJOCO.
   physics/walk_policy.cpp
   physics/g1_rlgym_weights.cpp
+  physics/g1_rough_weights.cpp # trained on from it (tools/walk_policies/gen_g1_trained_weights.py)
+  physics/g1_arms_weights.cpp # and on from that to swing the arms
+  physics/getup_policy.cpp # the G1 getting up after a fall, and its weights
+  physics/g1_getup_weights.cpp
   physics/g1_walker.cpp
   state/state_change_journal.cpp
   state/state_subscription_router.cpp

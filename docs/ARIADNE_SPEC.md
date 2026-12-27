@@ -1596,8 +1596,12 @@ counter-clockwise.
     (0.8 m/s), `climb_height` (0.6 m) and `swim_cost` (0.8), each 0 or more.
   - `humanoid@1` walks a robot: `max_vx` (1 m/s, above 0 and at most 1), `max_vy` (0.5 m/s, from
     0 to 0.5), `max_wz` (1 rad/s, from 0 to 1), `k_yaw` (2, above 0), `walk_speed` (within
-    `max_vx`), `run_speed` (its `max_vx`) and `charge` (its battery pays its motors' draw
-    unless 0).
+    `max_vx`), `run_speed` (its `max_vx`), `charge` (its battery pays its motors' draw
+    unless 0), `walk_policy` (0, unitree_rl_gym's walking network, for flat ground; 1, the one
+    trained over rough and sloped ground; 2, that one swinging its arms as it walks:
+    docs/MUJOCO.md) and `get_up` (0 s, from 0 to 600: how
+    long a fallen robot tries to get up with the get-up network before it stands again where it
+    fell; 0 stands it again at once).
   - `policy:` is the controller's own, over `avatars: policy:`: any of that map's keys, and any
     of `energy:`'s with `power_rest`. A key it leaves out, or gives as `~`, is the room's;
     `policy: ~` and `energy: ~` give back all of theirs. Its avatars move and spend under it, and
