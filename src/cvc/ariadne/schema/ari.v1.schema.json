@@ -271,7 +271,18 @@
                 "properties": {
                   "channel": {"$ref": "#/$defs/string"},
                   "shared": {"$ref": "#/$defs/flag"},
-                  "global": {"$ref": "#/$defs/flag"}
+                  "global": {"$ref": "#/$defs/flag"},
+                  "capacity": {
+                    "anyOf": [
+                      {"type": "integer", "minimum": 1, "maximum": 1048576},
+                      {"type": "string", "pattern": "^\\s*[0-9]+\\s*(B|KiB|MiB|GiB)?\\s*$"}
+                    ],
+                    "description": "How much the channel holds: messages, or bytes with a unit (B, KiB, MiB, GiB)."
+                  },
+                  "full": {
+                    "enum": ["drop", "refuse", "wait"],
+                    "description": "What a send finds when the channel is full: dropped, refused, or the sender waits."
+                  }
                 },
                 "required": ["channel"],
                 "patternProperties": {"^x-": true},
@@ -366,7 +377,8 @@
             "password": {"$ref": "#/$defs/string", "description": "The relay's guest password as env:NAME or file:PATH; not with token:."},
             "ca": {"$ref": "#/$defs/string", "description": "grpcs://: the CA file the relay's certificate chains to."},
             "subscribe": {"$ref": "#/$defs/strings", "description": "The published namespaces to mirror."},
-            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."}
+            "optional": {"$ref": "#/$defs/flag", "description": "Run without the relay when none is named or it can't be joined (default false: the load fails)."},
+            "entities": {"$ref": "#/$defs/flag", "description": "Draw the room's entities (its vehicles) without joining the room, in a host that draws (default false). The document's own relay: block only: a mounted application's joins without them, and says so."}
           },
           "patternProperties": {"^x-": true},
           "additionalProperties": false
@@ -1823,11 +1835,11 @@
     },
     "contributes": {
       "type": "object",
-      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): its settings pages. menus: and context_menus: are not built yet (SH9).",
+      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7, 4.14): settings: its settings pages (extend.settings, SH18); menus: items by the title of the menu they join, or a lower-case key by its id (extend.menubar), and context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items: (SH9). Alone, the document adds them to its own menus and app_settings:.",
       "properties": {
         "settings": {"type": "array", "items": {"$ref": "#/$defs/settings_page"}},
-        "menus": {},
-        "context_menus": {}
+        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
+        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}}
       },
       "patternProperties": {"^x-": true},
       "additionalProperties": false
@@ -3177,17 +3189,6 @@
           "additionalProperties": false
         }
       ]
-    },
-    "contributes": {
-      "type": "object",
-      "description": "What the document adds to the document that loads it (docs/roadmap/ARIADNE_SHELL.md 4.7): menus: items by the title of the menu they join (extend.menubar), context_menus: items by the id of the right-click menu they join (extend.context_menu), each list as a menu's items:. Alone, the document adds them to its own menus. settings: is SH18's.",
-      "properties": {
-        "menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
-        "context_menus": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/widget_list"}}},
-        "settings": {"type": "array", "items": {"type": "object"}}
-      },
-      "patternProperties": {"^x-": true},
-      "additionalProperties": false
     },
     "shares": {
       "type": "object",
