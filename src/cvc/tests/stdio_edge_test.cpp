@@ -25,6 +25,7 @@
 #include <io.h>
 #else
 #include <csignal>
+#include <fcntl.h> // F_SETNOSIGPIPE (macOS, NetBSD)
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -453,6 +454,19 @@ TEST(StdioEdge, AReaderThatLeftMakesStdoutGoneWithoutSigpipe) {
   EXPECT_FALSE(edge.write(stdio_name::out, "dropped\n"));
   EXPECT_GE(edge.lost_bytes(), 8u);
   // Still alive: the SIGPIPE was held in the writer's mask and taken back.
+}
+
+TEST(StdioEdge, StdoutAndStderrRaiseNoSigpipeWhereTheMaskCantHoldIt) {
+#if defined(F_GETNOSIGPIPE)
+  // macOS, NetBSD: a pipe write's SIGPIPE can go to another thread than the writer, past its
+  // mask, so the edge turns SIGPIPE off on both outputs instead.
+  os_pipe in, out, err;
+  stdio_edge edge(pipes(in.r, out.w, err.w));
+  EXPECT_EQ(::fcntl(out.w, F_GETNOSIGPIPE), 1);
+  EXPECT_EQ(::fcntl(err.w, F_GETNOSIGPIPE), 1);
+#else
+  GTEST_SKIP() << "no F_GETNOSIGPIPE: the writer's mask holds SIGPIPE here";
+#endif
 }
 
 TEST(StdioEdge, StderrIsItsOwnQueue) {
