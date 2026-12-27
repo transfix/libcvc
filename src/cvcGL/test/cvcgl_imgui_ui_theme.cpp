@@ -348,6 +348,9 @@ struct Host {
     ui->setPanelsOpen(true);
     ui->setFixedDeltaTime(1.0f / 30.0f);
   }
+  // This executable's ImGui forgets the overlay's context, which goes with the overlay: a
+  // CreateContext after it reads the current context's allocation log.
+  ~Host() { ImGui::SetCurrentContext(nullptr); }
 };
 
 const unsigned char *px(const cvcgl_test::Frame &f, float x, float ydown) {
