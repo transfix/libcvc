@@ -104,19 +104,31 @@ struct Raster {
 
   // The texel at (u, v) of a picture: the nearest, or blended from the four around it.
   void sample(const Picture &p, float u, float v, float out[4]) const {
+    sample(p.w, p.h, u, v, out,
+           [&](int x, int y, int k) { return p.rgba[(y * p.w + x) * 4 + k] / 255.0f; });
+  }
+  // The same of ImGui's atlas, an alpha one white where it is not RGBA. Sampled as a picture is:
+  // the renderer samples it with the sampler the canvas asked for last (linear for lines, fills and
+  // texts), and a 1 px antialiased line's quad, 3 px across, maps its 3 texels onto pixel centres
+  // that fall on their edges, so the nearest texel there is rounding's choice.
+  void sample(const ImTextureData &t, float u, float v, float out[4]) const {
+    sample(t.Width, t.Height, u, v, out, [&](int x, int y, int k) {
+      const unsigned char *px = t.Pixels + (x + y * t.Width) * t.BytesPerPixel;
+      return t.BytesPerPixel == 4 ? px[k] / 255.0f : k < 3 ? 1.0f : px[0] / 255.0f;
+    });
+  }
+  template <class Texel>
+  void sample(int w, int h, float u, float v, float out[4], const Texel &at) const {
     const auto texel = [&](int x, int y, int k) {
-      x = std::clamp(x, 0, p.w - 1);
-      y = std::clamp(y, 0, p.h - 1);
-      return p.rgba[(y * p.w + x) * 4 + k] / 255.0f;
+      return at(std::clamp(x, 0, w - 1), std::clamp(y, 0, h - 1), k);
     };
     if (nearest) {
-      const int x = static_cast<int>(std::floor(u * p.w)),
-                y = static_cast<int>(std::floor(v * p.h));
+      const int x = static_cast<int>(std::floor(u * w)), y = static_cast<int>(std::floor(v * h));
       for (int k = 0; k < 4; ++k)
         out[k] = texel(x, y, k);
       return;
     }
-    const float fx = u * p.w - 0.5f, fy = v * p.h - 0.5f;
+    const float fx = u * w - 0.5f, fy = v * h - 0.5f;
     const int x0 = static_cast<int>(std::floor(fx)), y0 = static_cast<int>(std::floor(fy));
     const float ax = fx - x0, ay = fy - y0;
     for (int k = 0; k < 4; ++k)
@@ -161,14 +173,10 @@ struct Raster {
         const float u = wa * a.uv.x + wb * b.uv.x + wc * c.uv.x;
         const float v = wa * a.uv.y + wb * b.uv.y + wc * c.uv.y;
         if (atlas && atlas->Pixels) {
-          const int tx = std::clamp(static_cast<int>(u * atlas->Width), 0, atlas->Width - 1);
-          const int ty = std::clamp(static_cast<int>(v * atlas->Height), 0, atlas->Height - 1);
-          const unsigned char *t = atlas->Pixels + (tx + ty * atlas->Width) * atlas->BytesPerPixel;
-          if (atlas->BytesPerPixel == 4)
-            for (int k = 0; k < 4; ++k)
-              col[k] *= t[k] / 255.0f;
-          else
-            col[3] *= t[0] / 255.0f;
+          float t[4];
+          sample(*atlas, u, v, t);
+          for (int k = 0; k < 4; ++k)
+            col[k] *= t[k];
         } else if (pic) {
           float t[4];
           sample(*pic, u, v, t);
