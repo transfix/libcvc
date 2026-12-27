@@ -15,7 +15,7 @@
 //   echo            copy stdin to stdout until EOF
 //   count           read stdin to EOF and print how many bytes came
 //   out N / err N   write N bytes ('x') to stdout / stderr
-//   print TEXT      write TEXT and a newline to stdout
+//   print TEXT      write TEXT (UTF-8, on Windows too) and a newline to stdout
 //   argv            write every argument after this one to stdout, each ended by a NUL, and stop
 //   argv-narrow     as argv, but as a C main() gets them: on Windows in the ANSI code page, which
 //                   Windows makes from the command line by best-fit conversion
