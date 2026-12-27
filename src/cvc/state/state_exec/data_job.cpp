@@ -933,6 +933,7 @@ value_t call_here(exec_context &ctx, const data_job::call_request &call) {
 value_t run_to_completion(exec_context *ctx, data_job &job) {
   std::optional<exec_context> own; // a call from outside any state_exec work: a run of its own
   exec_context &c = ctx ? *ctx : own.emplace();
+  const detail::data_job_running running(c); // its steps and the calls it makes
   for (;;) {
     const std::size_t before = job.nodes();
     job.bind(&c);
@@ -983,11 +984,15 @@ value_t run_data_job(exec_context *ctx, std::unique_ptr<data_job> job,
   for (;;) {
     const std::size_t before = job->nodes();
     job->bind(ctx);
-    const bool done = job->step(slicing ? scope->remaining() : 0);
+    bool done;
+    {
+      const detail::data_job_running running(*ctx);
+      done = job->step(slicing ? scope->remaining() : 0);
+    }
     count_data_nodes(ctx, job->nodes() - before);
     if (done) {
       value_t r = job->result();
-      return then ? then(std::move(r)) : r;
+      return then ? then(std::move(r)) : r; // the native call finishing, as if it had no job
     }
     const data_job::call_request *pending = job->pending_call();
     const native_fn *fn = pending ? std::get_if<native_fn>(&pending->fn->v) : nullptr;
@@ -996,6 +1001,7 @@ value_t run_data_job(exec_context *ctx, std::unique_ptr<data_job> job,
     const data_job::call_request call = *job->take_call();
     value_t value;
     {
+      const detail::data_job_running running(*ctx);
       detail::native_nesting level(*ctx, call.who);
       value = (*fn)(call_args(call.args, ctx));
     }
