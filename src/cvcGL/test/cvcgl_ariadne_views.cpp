@@ -22,17 +22,24 @@
 //     quad with it;
 //   - a node the host draws into the scene itself, outside the document's scene: (a relay's
 //     entities), handed over with AriRuntime::set_scene_extras: show: / hide: and override: reach
-//     it by its tags as they do the scene's own, and once its list lapses it is untagged again.
+//     it by its tags as they do the scene's own, and once its list lapses it is untagged again;
+//   - a hidden world (AriRuntime::set_world_hidden): its vehicles, those with nodes of their own
+//     and the rest as copies in their layer's mesh, left out of the main view and of each
+//     viewport, their nodes kept, a view's hide: kept, and drawn again as they were; one promoted
+//     to its own node while hidden is not drawn either.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
 #include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cvc/ariadne/bind.h> // resolve_bind
+#include <cvc/ariadne/bind.h>           // resolve_bind
+#include <cvc/ariadne/scene_world.h>    // the hidden world's vehicles (entities)
+#include <cvc/ariadne/world_vehicles.h> // entity_info
 #include <cvc/core/app.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/gl/CameraController.h>
@@ -47,6 +54,7 @@
 #include <cvc/gl/ariadne/scene_realize.h> // has_scene_node_type
 #include <cvc/gl/ariadne/scene_tagged.h>  // set_scene_extras
 #include <cvc/gl/ariadne/scene_views.h>
+#include <cvc/physics/backend.h> // backend_available: the hidden world needs Jolt
 #include <cvc/state/state.h>
 #include <cvc/volren/raycaster_cuda.h> // raycast_cuda_available
 #include <cvc/volume/volume.h>
@@ -57,10 +65,12 @@
 #include <thread>
 #include <vector>
 #include <vtkActor.h>
+#include <vtkCallbackCommand.h>
 #include <vtkCamera.h>
 #include <vtkCollection.h>
 #include <vtkMapper.h>
 #include <vtkMatrix4x4.h>
+#include <vtkNew.h>
 #include <vtkPiecewiseFunction.h>
 #include <vtkPolyData.h>
 #include <vtkPropCollection.h>
@@ -259,6 +269,39 @@ scene:
   nodes:
     - { node: plain, type: mesh_lab, source: { file: stanford.bunny }, fit: { height: 2 }, target_faces: 1000, transform: { position: [-2, 0, 0] } }
     - { node: lab, type: mesh_lab, tags: [lab], source: { file: stanford.bunny }, fit: { height: 2 }, target_faces: 1000, transform: { position: [2, 0, 0] } }
+)";
+
+// A world of 40 vehicles (more than a layer draws as nodes: the nearest 8 have their own, the rest
+// are copies in the layer's mesh) on a ground tagged static, a viewport of it and one that hides
+// static.
+const char *kWorldDoc = R"(meta: { name: hidden world, min_libcvc: "0.0.0" }
+requires: [scene.physics]
+windows:
+  - window: Map
+    id: map_win
+    pos: [20, 20]
+    size: [300, 560]
+    children:
+      - { type: viewport, view: map, width: 260, height: 220 }
+      - { type: viewport, view: nostatic, hide: [static], width: 260, height: 220 }
+world:
+  vehicles:
+    archetypes:
+      humvee: { vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: city, archetype: humvee, plant: kinematic, count: 40, spawn: opposed, seed: 3,
+          rally: { count: 4 }, policy: builtin, keys: summary }
+scene:
+  clock: {}
+  physics: {}
+  world: { source: square, cell: 4 }
+  nodes:
+    - node: square
+      world: square
+      tags: [static]
+      source: { box: { size: [120, 120, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
 )";
 
 bool has_prop(vtkRenderer *r, vtkProp *p) {
@@ -1008,6 +1051,158 @@ int main() {
                 std::to_string(0.5 * (lo[0] + hi[0])) + ", " +
                 std::to_string(0.5 * (lo[1] + hi[1])) + ", " +
                 std::to_string(0.5 * (lo[2] + hi[2])) + ")");
+    }
+    rt.load(doc.string()); // back to the main document for the teardown below
+    for (int f = 0; f < 3; ++f)
+      rt.step(kDt);
+  }
+
+  // A hidden world (AriRuntime::set_world_hidden, a world link's room drawing the document's
+  // world): its vehicles are left out of the main view and of every viewport of the main scene,
+  // each draw, while their nodes stay as they are; the document's own hide: still holds; turning
+  // it off draws them again as they were.
+  if (cvc::physics::backend_available(cvc::physics::backend::jolt)) {
+    const fs::path world = dir / "world.ari";
+    std::ofstream(world) << kWorldDoc;
+    for (const std::string &w : rt.load(world.string()))
+      check(false, "the world document loads without warnings", w);
+    const cvc::gl::ariadne::RealizedScene *rs = rt.realized();
+    for (int f = 0;
+         f < 400 && rs && (rs->vehicle_markers.size() < 8 || !sg.getGraphics("entities")); ++f)
+      rt.step(kDt);
+    rt.app_runtime().pause_world(true); // still, so the frames compare
+    for (int f = 0; f < 4; ++f)
+      rt.step(kDt);
+    rs = rt.realized();
+    const bool have = rs && rs->vehicle_markers.size() >= 8 && sg.getGraphics("entities") &&
+                      vm.hasViewport("map") && vm.hasViewport("nostatic");
+    check(have, "hidden world: 8 vehicles have nodes, the rest a layer, and the views are there");
+    if (have) {
+      cvc::gl::Viewport &map = vm.viewport("map"), &nostatic = vm.viewport("nostatic");
+      // The vehicles' props: each promoted one's node, and the layer's group (its copies).
+      const auto vehicle_props = [&] {
+        std::vector<vtkProp *> out;
+        for (const auto &[id, chassis] : rs->vehicle_markers)
+          if (std::shared_ptr<cvc::gl::GraphicsNode> n = sg.getGraphics(id))
+            n->collectViewProps(out, true);
+        if (std::shared_ptr<cvc::gl::GraphicsNode> g = sg.getGraphics("entities"))
+          g->collectViewProps(out, true);
+        return out;
+      };
+      std::vector<vtkProp *> vprops = vehicle_props();
+      const auto in = [&vprops](vtkRenderer *r) {
+        std::size_t k = 0;
+        for (vtkProp *p : vprops)
+          k += has_prop(r, p) ? 1 : 0;
+        return k;
+      };
+      vtkProp *ground = prop("square");
+      // A layer's mesh holds more props (its rungs) than a renderer draws: each renderer's own
+      // count while the world is drawn is the baseline.
+      const std::size_t in_main = in(main), in_map = in(map.renderer());
+      std::printf("  hidden world: %zu props, %zu in the main renderer, %zu in the map's\n",
+                  vprops.size(), in_main, in_map);
+      check(in_main > 0 && in_map > 0,
+            "hidden world: drawn, the main view and the map draw its vehicles",
+            std::to_string(in_main) + " and " + std::to_string(in_map) + " props");
+      check(rt.views().world_hidden_nodes() == 0, "hidden world: drawn, nothing is left out");
+      // The pixels of two frames that differ.
+      const auto differ = [&](const std::vector<unsigned char> &a,
+                              const std::vector<unsigned char> &b) {
+        const int W = view.frameWidth(), H = view.frameHeight();
+        long n = 0;
+        if (a.size() != b.size())
+          return -1L;
+        for (int y = 0; y < H; ++y)
+          for (int x = 0; x < W; ++x) {
+            const std::size_t i = (static_cast<std::size_t>(y) * W + x) * 3;
+            n += (std::abs(a[i] - b[i]) + std::abs(a[i + 1] - b[i + 1]) +
+                  std::abs(a[i + 2] - b[i + 2])) > 24
+                     ? 1
+                     : 0;
+          }
+        return n;
+      };
+      const std::vector<unsigned char> drawn = view.frameRGB();
+      // Inside the main renderer's own draw: an observer after the main view's (lower priority)
+      // counts the vehicles' props the draw holds.
+      struct peek_t {
+        const std::vector<vtkProp *> *props;
+        vtkRenderer *r;
+        long draws = 0;
+        std::size_t most = 0;
+      } peek{&vprops, main};
+      vtkNew<vtkCallbackCommand> peeker;
+      peeker->SetClientData(&peek);
+      peeker->SetCallback([](vtkObject *, unsigned long, void *cd, void *) {
+        peek_t &k = *static_cast<peek_t *>(cd);
+        std::size_t n = 0;
+        for (vtkProp *p : *k.props)
+          n += has_prop(k.r, p) ? 1 : 0;
+        k.most = std::max(k.most, n);
+        ++k.draws;
+      });
+      const unsigned long peek_tag = main->AddObserver(vtkCommand::StartEvent, peeker, -1.0f);
+      rt.step(kDt);
+      check(peek.draws > 0 && peek.most == in_main,
+            "hidden world: drawn, the main view's draw holds its vehicles",
+            std::to_string(peek.most) + " props in " + std::to_string(peek.draws) + " draws");
+      peek.draws = 0;
+      peek.most = 0;
+
+      rt.set_world_hidden(true);
+      for (int f = 0; f < 4; ++f)
+        rt.step(kDt);
+      check(peek.draws > 0 && peek.most == 0,
+            "hidden world: the main view's draw holds none of them",
+            std::to_string(peek.most) + " props in " + std::to_string(peek.draws) + " draws");
+      main->RemoveObserver(peek_tag);
+      check(rt.world_hidden() && rt.views().world_hidden_nodes() >= rs->vehicle_markers.size(),
+            "hidden world: its entities' nodes are left out",
+            std::to_string(rt.views().world_hidden_nodes()) + " nodes, " +
+                std::to_string(rs->vehicle_markers.size()) + " vehicles");
+      check(in(map.renderer()) == 0, "hidden world: the map draws none of its vehicles");
+      check(in(main) == in_main,
+            "hidden world: they are back in the main renderer after its draw (nothing removed)",
+            std::to_string(in(main)) + " of " + std::to_string(in_main));
+      check(has_prop(map.renderer(), ground) && !has_prop(nostatic.renderer(), ground),
+            "hidden world: the ground is drawn, and a view's hide: [static] still holds");
+      const long gone = differ(drawn, view.frameRGB());
+      check(gone > 50, "hidden world: the frame changes", std::to_string(gone) + " pixels");
+
+      rt.set_world_hidden(false);
+      for (int f = 0; f < 4; ++f)
+        rt.step(kDt);
+      check(!rt.world_hidden() && rt.views().world_hidden_nodes() == 0 &&
+                in(map.renderer()) == in_map && !has_prop(nostatic.renderer(), ground),
+            "hidden world: drawn again, the map draws its vehicles and hide: still holds");
+      const long back = differ(drawn, view.frameRGB());
+      check(back >= 0 && back <= 20, "hidden world: drawn again, the main view is as it was",
+            std::to_string(back) + " pixels differ");
+
+      // Promoted while hidden: a camera that follows the farthest gives it a node, not drawn.
+      double eye[3];
+      main->GetActiveCamera()->GetPosition(eye);
+      std::string far;
+      double far_d = -1.0;
+      for (const cvc::ariadne::entity_info &e : rs->world->vehicles()->entities())
+        if (const double d = std::hypot(e.x - eye[0], e.y - eye[1]); d > far_d) {
+          far_d = d;
+          far = "vehicle_" + std::to_string(e.id);
+        }
+      rt.set_world_hidden(true);
+      cvc::state::instance(app)(sg.getStatePrefix() + ".viewers.main.camera.track.target")
+          .value(far);
+      for (int f = 0; f < 4; ++f)
+        rt.step(kDt);
+      const bool promoted = !far.empty() && sg.getGraphics(far) != nullptr;
+      vprops = vehicle_props();
+      check(promoted && in(map.renderer()) == 0,
+            "hidden world: one promoted while hidden is not drawn in the map either",
+            far + (promoted ? " has its node" : " has no node"));
+      cvc::state::instance(app)(sg.getStatePrefix() + ".viewers.main.camera.track.target")
+          .value("");
+      rt.set_world_hidden(false);
     }
     rt.load(doc.string()); // back to the main document for the teardown below
     for (int f = 0; f < 3; ++f)

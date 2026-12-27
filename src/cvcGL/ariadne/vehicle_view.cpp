@@ -1442,6 +1442,14 @@ void sync_vehicle_markers(RealizedScene &r, std::vector<std::string> *warnings) 
   }
 }
 
+void world_entity_nodes(const RealizedScene &r, std::vector<std::shared_ptr<GraphicsNode>> &out) {
+  if (r.sg)
+    for (const auto &[id, chassis] : r.vehicle_markers)
+      if (std::shared_ptr<GraphicsNode> n = r.sg->getGraphics(id))
+        out.push_back(std::move(n));
+  entity_view_groups_of(r, out);
+}
+
 void pose_vehicle_wheels(RealizedScene &r) {
   if (!r.world || !r.sg)
     return;

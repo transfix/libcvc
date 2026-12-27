@@ -192,6 +192,14 @@ public:
   // (SceneSlot::extra). Held weakly: they lapse when their owner lets the list go. One list: a
   // later call replaces it; an empty pointer clears it. It stays across load()s.
   void set_scene_extras(std::weak_ptr<const std::vector<SceneTaggedNode>> extras);
+  // The main scene's world's own entities left out of every view: each vehicle's node (its wheels,
+  // model and label with it) and the entity layers (the implicit one, each entity_layer node with
+  // its overlays). A world link's room that runs this document draws them live (arigl). Nothing
+  // about a node changes: the main view and the viewports leave their props out of each draw while
+  // it is on (SceneViews), so turning it off draws them as they are then, and what the document
+  // hid stays hidden. The world steps or holds as its clock says. It stays across load()s.
+  void set_world_hidden(bool hidden);
+  bool world_hidden() const;
 
   // --- diagnostics / capabilities ---
   std::vector<std::string> take_warnings();

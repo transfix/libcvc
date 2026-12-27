@@ -240,9 +240,22 @@ void room_view::clear_scene() {
 
 void room_view::sync_scene() {
   const cvc::ariadne::section_stamp stamp = rs::scene_stamp(_app, _room);
-  if (stamp.same(_realized_stamp))
+  // Whose scene it is (set_host_document): the host's own document's, which the host draws.
+  bool host = false;
+  if (!_host_sha256.empty()) {
+    rs::room_world_source src;
+    if (!rs::read_room_world_source(_app, _room, src))
+      return; // not yet known: no scene until it is
+    host = src.sha256 == _host_sha256;
+  }
+  if (stamp.same(_realized_stamp) && host == _host_draws_scene)
     return;
   clear_scene();
+  _host_draws_scene = host;
+  if (host) {
+    _realized_stamp = stamp;
+    return;
+  }
   cvc::ariadne::Scene scene = rs::read_room_scene(_app, _room);
   for (cvc::ariadne::SceneNode &n : scene.nodes)
     n.id = object_node_id(n.id);

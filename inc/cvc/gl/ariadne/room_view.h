@@ -186,6 +186,26 @@ public:
   // vehicle's, so their markers are hidden (they are in it) and carry no name. Applied from the
   // next update().
   void set_riders(std::set<std::string> pids) { _riders = std::move(pids); }
+  // The document the host draws itself, by the SHA-256 of its bytes (conference::file_sha256): a
+  // world link's. When the room's world_source has the same SHA-256, the relay built the room's
+  // scene from that document (it is the scene's only writer), so the host already draws all of
+  // it: the room draws none of its scene (objects, lights, lighting rigs, background, chrome),
+  // and takes down a scene it drew before. Decided at each update(): while the room has no
+  // world_source yet, no scene is drawn, so the first scene drawn is already the right one
+  // (a rig drawn and then taken down would take the host's own rig lights with it: they share
+  // names). "" (the default): the room draws its scene. Its avatars and entities are drawn
+  // either way.
+  void set_host_document(const std::string &sha256) {
+    if (sha256 != _host_sha256) {
+      _host_sha256 = sha256;
+      _realized_stamp = {};
+    }
+  }
+  // Whether the room's scene is the host's own document's, which the room does not draw
+  // (set_host_document).
+  bool host_draws_scene() const { return _host_draws_scene; }
+  // How many of the room's entities are drawn as nodes of their own now.
+  std::size_t entity_nodes() const { return _entity_built.size(); }
 
   // The get-in prompt (section 18.6) over a vehicle: TEXT ("E  Drive humvee") at world point AT,
   // with a ring that fills as the key is held (PROGRESS in [0, 1]); empty text shows none. Drawn
@@ -364,6 +384,8 @@ private:
   int _motions_age = 0; // frames until the peers' motions are re-read
   bool _have_self = false;
   bool _self_visible = true; // set_self_visible
+  std::string _host_sha256;  // set_host_document
+  bool _host_draws_scene = false; // host_draws_scene: the room's scene is the host's document's
   std::set<std::string> _riders; // set_riders
   std::string _prompt;           // set_prompt
   double _prompt_progress = 0.0;

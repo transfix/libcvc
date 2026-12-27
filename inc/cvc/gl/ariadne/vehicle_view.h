@@ -251,6 +251,12 @@ vehicle_model_status vehicle_look_mesh_of(cvc::app &app, vehicle_model_cache &ca
 // (entity_view.h) has no node of its own unless it is promoted: as the promoted ones change, their
 // nodes come and go, and the others' stay.
 void sync_vehicle_markers(RealizedScene &realized, std::vector<std::string> *warnings);
+// The nodes that draw the scene's world's own entities, as they are now: each vehicle's node
+// (sync_vehicle_markers; its wheels, model and label under it) and the groups its entity view
+// draws under (entity_view_groups_of). Not the document's other nodes, a boat node or a body:
+// node among them. Appended to OUT. What RealizedScene::world_hidden leaves out of the views.
+void world_entity_nodes(const RealizedScene &realized,
+                        std::vector<std::shared_ptr<GraphicsNode>> &out);
 // Each frame after the world steps: a box look's wheels, each where its plant has it
 // (WorldVehicles::wheels): its height on its suspension or the ground under it, the front ones
 // steered, every one rolled. A dynamic4w's four wheels each follow the ground under them. A
