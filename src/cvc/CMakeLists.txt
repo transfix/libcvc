@@ -122,6 +122,10 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/walk_policy.h
   ../../inc/cvc/physics/g1_walker.h
   ../../inc/cvc/physics/getup_policy.h
+  ../../inc/cvc/physics/legged_policy.h
+  ../../inc/cvc/physics/go2_gait.h
+  ../../inc/cvc/physics/legged_robot.h
+  ../../inc/cvc/physics/legged_plant.h
   ../../inc/cvc/state/state_hash_partition.h
   ../../inc/cvc/state/distributed_state_session.h
   ../../inc/cvc/state/state_transport.h
@@ -575,6 +579,11 @@ set(SOURCE_FILES
   physics/getup_policy.cpp # the G1 getting up after a fall, and its weights
   physics/g1_getup_weights.cpp
   physics/g1_walker.cpp
+  # The Go2 lab (docs/LEGGED_POLICY.md): checkpoint-format policies, the stand-in trot, the robot.
+  physics/legged_policy.cpp
+  physics/go2_gait.cpp
+  physics/legged_robot.cpp
+  physics/legged_plant.cpp
   state/state_change_journal.cpp
   state/state_subscription_router.cpp
   state/state_sync_adapter.cpp

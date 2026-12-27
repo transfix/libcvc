@@ -432,6 +432,12 @@ target_compile_definitions(physics_mujoco_robot_test
 # every lane; without CVC_WITH_MUJOCO the constructors refuse and the rest skips.
 add_executable(physics_g1_walk_test physics_g1_walk_test.cpp)
 target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# The Go2 lab (legged_policy.h, go2_gait.h, legged_robot.h, legged_plant.h): the checkpoint format
+# against torch (data/legged_policies, tools/legged_policies) in every lane; the Go2 on the
+# Menagerie's model with CVC_WITH_MUJOCO (skipped without). CVC_LEGGED_MEASURE=1 adds the
+# push-recovery table.
+add_executable(physics_legged_test physics_legged_test.cpp)
+target_compile_definitions(physics_legged_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # holon_test walks humanoid@1's G1 avatars when it has MuJoCo (skipped without).
 target_compile_definitions(holon_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 target_compile_definitions(holon_sync_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
@@ -797,6 +803,7 @@ set(TEST_TARGETS
   physics_dyn_boat_plant_test
   physics_mujoco_robot_test
   physics_g1_walk_test
+  physics_legged_test
   geometry_height_field_test
   world_geometry_test
   nav_world_planes_test
@@ -3463,6 +3470,12 @@ target_link_libraries(physics_g1_walk_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(physics_legged_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(physics_pose_tracker_test
   PRIVATE
@@ -3882,6 +3895,7 @@ target_compile_features(physics_dyn_4w_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_dyn_boat_plant_test PRIVATE cxx_std_17)
 target_compile_features(physics_mujoco_robot_test PRIVATE cxx_std_17)
 target_compile_features(physics_g1_walk_test PRIVATE cxx_std_20)
+target_compile_features(physics_legged_test PRIVATE cxx_std_17)
 target_compile_features(geometry_height_field_test PRIVATE cxx_std_17)
 target_compile_features(world_geometry_test PRIVATE cxx_std_17)
 target_compile_features(nav_world_planes_test PRIVATE cxx_std_17)
@@ -4679,6 +4693,7 @@ cvc_discover_tests(physics_dyn_4w_plant_test)
 cvc_discover_tests(physics_dyn_boat_plant_test)
 cvc_discover_tests(physics_mujoco_robot_test)
 cvc_discover_tests(physics_g1_walk_test)
+cvc_discover_tests(physics_legged_test)
 cvc_discover_tests(geometry_height_field_test)
 cvc_discover_tests(world_geometry_test)
 cvc_discover_tests(nav_world_planes_test)

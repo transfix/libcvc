@@ -69,6 +69,7 @@ public:
   virtual int actuator(const std::string &name) const = 0;
   virtual int body(const std::string &name) const = 0;
   virtual int geom(const std::string &name) const = 0;
+  virtual int joint(const std::string &name) const = 0;
   virtual std::string actuator_name(int i) const = 0;
   virtual std::string body_name(int b) const = 0;
   virtual std::string geom_name(int g) const = 0;
@@ -114,6 +115,7 @@ public:
   virtual vec3 base_spin() = 0;
   virtual vec3 body_position(int b) = 0;
   virtual quat body_rotation(int b) = 0;
+  virtual vec3 geom_position(int g) = 0;
 
   virtual std::vector<double> actuator_forces() const = 0;
   virtual std::vector<mujoco_contact> contacts() const = 0;
