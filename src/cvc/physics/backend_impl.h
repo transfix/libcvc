@@ -165,8 +165,15 @@ public:
     (void)id, (void)o, (void)lo, (void)hi;
     return false;
   }
-  // world::set_meets_moving.
-  virtual void set_meets_moving(body_id id, bool on) { (void)id, (void)on; }
+  // world::set_meets_moving and set_meets_statics: what the body meets now.
+  virtual void set_meets(body_id id, bool moving, bool statics) {
+    (void)id, (void)moving, (void)statics;
+  }
+  // world::static_faces, without friction (the facade adds it); up to `max` into `out`.
+  virtual void static_faces(const vec3 &lo, const vec3 &hi, std::size_t max,
+                            std::vector<static_face> &out) const {
+    (void)lo, (void)hi, (void)max, (void)out;
+  }
   virtual void move_kinematic(body_id id, const vec3 &p, const quat &q) = 0;
 
   // For the field step (world.cpp), which runs before each step. The body's shape

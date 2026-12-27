@@ -21,6 +21,7 @@
 #include <cvc/geometry/height_field.h>
 #include <cvc/physics/flow_velocity.h>
 #include <cvc/physics/g1_walker.h>
+#include <cvc/physics/mujoco_contact.h>
 #include <cvc/physics/world.h>
 #include <cvc/physics/world_geometry.h> // add_world_geometry
 #include <limits>
@@ -71,12 +72,10 @@ constexpr double kProxyClearance = 0.15;
 // (a respawn) can be thrown out faster than any car hits.
 constexpr double kMaxKick = 20.0;
 
-// Contact slots (avatar_world::fill_slots): a body is a candidate when it is within kSlotSkin of
-// the robot's bounding box once each has moved over the drive's steps at its velocity; the world
-// is asked for bodies within kSlotReach plus kSlotSpeed (a fast car's) times that time of it.
-constexpr double kSlotSkin = 0.05;  // m
-constexpr double kSlotReach = 0.3;  // m
-constexpr double kSlotSpeed = 20.0; // m/s
+// Contact slots (avatar_world::fill_slots): another robot's link is a candidate when it is within
+// kSlotSkin of the robot's bounding box once each has moved over the drive's steps at its velocity
+// (the world's bodies: mujoco_contact_options, the same skin).
+constexpr double kSlotSkin = 0.05; // m
 
 double length(const ph::vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
 ph::vec3 cross(const ph::vec3 &a, const ph::vec3 &b) {
@@ -229,6 +228,7 @@ std::uint32_t avatar_world::create_body(avatar &a, const ph::body_state &feet) {
   a.touches.clear();
   a.ghosts.clear();
   a.ghost_robots.clear();
+  a.ghost_boxes.clear();
   const avatar_body &body = kind_of(a).body;
   if (!a.g1)
     return create_avatar(body, feet, a.dynamic, a.mass);
@@ -255,10 +255,12 @@ std::uint32_t avatar_world::create_body(avatar &a, const ph::body_state &feet) {
   d.angular_damping = 0.0;
   d.allow_sleeping = false;
   const ph::body_id id = _world->add_body(d);
-  // A robot that meets the moving bodies in MuJoCo (its contact slots) leaves them to that: its
-  // proxy meets only the static ones.
-  if (a.g1->robot().contact_slots() > 0)
+  // A robot that meets the world in MuJoCo (its contact slots: the moving bodies and the static
+  // ones' surfaces) leaves it to that: its proxy meets nothing.
+  if (a.g1->robot().contact_slots() > 0) {
     _world->set_meets_moving(id, false);
+    _world->set_meets_statics(id, false);
+  }
   return id.value;
 }
 
@@ -1240,7 +1242,9 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   const ph::vec3 push = proxy_push(a);
   const int n = due > g.steps() ? static_cast<int>(due - g.steps()) : 0;
   ground_friction(a);
-  const std::vector<slot_use> used = fill_slots(a, n);
+  ph::mujoco_world_contact wc(*_world, r);
+  wc.self = bid(a.id);
+  fill_slots(a, n, wc);
   std::map<int, std::pair<ph::vec3, ph::vec3>> wrench; // by body: force, torque about its com
   if (n > 0) {
     const double over = 1.0 / (n * h);
@@ -1279,12 +1283,12 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
     a.drives = 0;
     a.queued.clear();
     set_proxy(a);
-    ghost_overlaps(a);
+    ghost_overlaps(a, true);
     return;
   }
   if (!wrench.empty())
     r.clear_wrenches();
-  give_back(a, used);
+  give_back(a, wc);
   const ph::vec3 to = g.pelvis_position();
   book_robot(a, before, g.energy(), std::hypot(to.x - from.x, to.y - from.y));
   // Fallen: it gets up for up to get_up seconds (g1_walker gets it up); past that, or with no
@@ -1302,13 +1306,16 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   set_proxy(a);
 }
 
-void avatar_world::ghost_overlaps(avatar &a) {
+void avatar_world::ghost_overlaps(avatar &a, bool statics) {
   a.ghosts.clear();
   a.ghost_robots.clear();
+  a.ghost_boxes.clear();
   if (!a.g1 || a.g1->robot().contact_slots() <= 0)
     return;
   ph::vec3 lo, hi;
   a.g1->robot().bounds(lo, hi);
+  if (statics) // the statics where it stands: a wall it was set into, until it is out
+    a.ghost_boxes.emplace_back(lo, hi);
   for (const ph::outside_body &o : _world->bodies_in(lo, hi))
     if (o.id.value != a.id)
       a.ghosts.insert(o.id.value);
@@ -1324,41 +1331,31 @@ void avatar_world::ghost_overlaps(avatar &a) {
 
 // --- contact slots (docs/MUJOCO.md, "Contact with the world") ------------------------------------
 
-struct avatar_world::slot_use {
-  int slot = -1;
-  std::uint32_t body = 0;  // a world body, else 0
-  double mass = 0.0;       // its mass (0: it does not give)
-  ph::vec3 com;            // its centre of mass as the drive began
-  avatar *robot = nullptr; // or another robot's body
-  std::string pid;
-  int link = -1;
-};
-
-std::vector<avatar_world::slot_use> avatar_world::fill_slots(avatar &a, int steps) {
-  std::vector<slot_use> used;
+void avatar_world::fill_slots(avatar &a, int steps, ph::mujoco_world_contact &c) {
+  _links.clear();
   ph::mujoco_robot &r = a.g1->robot();
-  const int slots = r.contact_slots();
-  if (slots <= 0 || steps <= 0)
-    return used;
+  if (r.contact_slots() <= 0 || steps <= 0)
+    return;
   const double T = steps * ph::g1_walk_policy::physics_step;
   ph::vec3 lo, hi;
   r.bounds(lo, hi);
   const ph::vec3 v = r.base_velocity();
-  struct candidate {
-    double gap = 0.0;
-    ph::mujoco_slot slot;
-    slot_use use;
-  };
-  std::vector<candidate> found;
 
-  // The world's bodies: not a robot's proxy (the robot is met below, as itself), not one in
-  // another collision group.
-  std::vector<std::uint32_t> proxies;
-  for (const auto &kv : _avatars)
-    if (kv.second.g1)
-      proxies.push_back(kv.second.id);
-  const double reach = kSlotReach + kSlotSpeed * T;
-  const ph::vec3 out{reach, reach, reach};
+  // The robots' proxies are left out (each robot is met as itself, below). A client's peers (the
+  // kinematic avatars it follows) are met as the relay has them: dynamic, of the avatar's mass (a
+  // robot of this one's model, of the model's), and not pushed here (the relay does that).
+  std::set<std::uint32_t> proxies;
+  std::map<std::uint32_t, double> followed; // body: mass
+  const std::string &model = kind_of(a).humanoid.model;
+  for (const auto &kv : _avatars) {
+    const avatar &b = kv.second;
+    if (b.g1) {
+      proxies.insert(b.id);
+    } else if (!b.dynamic) {
+      const avatar_humanoid &bh = kind_of(b).humanoid;
+      followed[b.id] = bh.on && bh.model == model ? r.mass() : b.mass;
+    }
+  }
   const std::uint32_t group = _world->collision_group(bid(a.id));
   if (!a.ghosts.empty()) { // a ghost that overlaps it no more is met again
     std::set<std::uint32_t> still;
@@ -1367,57 +1364,55 @@ std::vector<avatar_world::slot_use> avatar_world::fill_slots(avatar &a, int step
         still.insert(o.id.value);
     a.ghosts = std::move(still);
   }
-  std::string self;
-  for (const auto &kv : _avatars)
-    if (&kv.second == &a)
-      self = kv.first;
-  for (const ph::outside_body &o : _world->bodies_in(lo - out, hi + out)) {
-    if (std::find(proxies.begin(), proxies.end(), o.id.value) != proxies.end() ||
-        !_world->meets_moving(o.id) || a.ghosts.count(o.id.value))
-      continue;
+  // A failed drive's region is left behind once the robot is out of it.
+  a.ghost_boxes.erase(std::remove_if(a.ghost_boxes.begin(), a.ghost_boxes.end(),
+                                     [&](const std::pair<ph::vec3, ph::vec3> &g) {
+                                       return !boxes_meet(lo, hi, g.first, g.second);
+                                     }),
+                      a.ghost_boxes.end());
+  c.keep_body = [&](const ph::outside_body &o, ph::mujoco_slot_candidate &k) {
+    if (proxies.count(o.id.value) || !_world->meets_moving(o.id) || a.ghosts.count(o.id.value))
+      return false;
     if (group != 0 && o.group != 0 && o.group != group)
-      continue;
-    const double radius = o.sphere ? o.radius : length(o.half_extents);
-    const double gap =
-        box_distance(lo, hi, o.centre) - radius - length(o.state.linear_velocity - v) * T;
-    if (gap > kSlotSkin)
-      continue;
-    candidate c;
-    c.gap = gap;
-    ph::mujoco_slot &s = c.slot;
-    s.position = o.centre;
-    s.rotation = o.rotation;
-    ph::mujoco_slot_geom &g = s.geoms[0];
-    if (o.sphere) {
-      g.shape = ph::mujoco_slot_shape::sphere;
-      g.size = {std::max(o.radius, 1e-3), 0.0, 0.0};
-    } else {
-      g.shape = ph::mujoco_slot_shape::box;
-      g.size = {std::max(o.half_extents.x, 1e-3), std::max(o.half_extents.y, 1e-3),
-                std::max(o.half_extents.z, 1e-3)};
+      return false;
+    const auto f = followed.find(o.id.value);
+    if (f != followed.end() && f->second > 0.0) {
+      k.slot.mass = k.mass = f->second;
+      k.slot.ground = true;
+      k.give = false;
     }
-    // Its material against the robot's, a default one: the product rule takes its friction.
-    g.friction = std::max(0.0, o.friction);
-    const ph::quat inv = qconj(o.rotation);
-    s.mass = o.motion == ph::motion_type::dynamic ? o.mass : 0.0;
-    // A kinematic body goes its way, over the ground or through it, as in the world.
-    s.ground = o.motion == ph::motion_type::dynamic;
-    s.com = qrot(inv, o.com - o.centre);
-    s.inertia = o.inertia;
-    s.inertia_rotation = qmul(inv, o.inertia_rotation);
-    s.velocity = o.state.linear_velocity; // of its centre of mass
-    s.spin = o.state.angular_velocity;
-    c.use.body = o.id.value;
-    c.use.mass = s.mass;
-    c.use.com = o.com;
-    found.push_back(c);
-  }
+    return true;
+  };
+  c.keep_static = [&](const ph::static_face &f) {
+    if (a.ghost_boxes.empty())
+      return true;
+    ph::vec3 flo, fhi;
+    if (f.type == ph::static_face::kind::triangle) {
+      flo = {std::min({f.a.x, f.b.x, f.c.x}), std::min({f.a.y, f.b.y, f.c.y}),
+             std::min({f.a.z, f.b.z, f.c.z})};
+      fhi = {std::max({f.a.x, f.b.x, f.c.x}), std::max({f.a.y, f.b.y, f.c.y}),
+             std::max({f.a.z, f.b.z, f.c.z})};
+    } else {
+      const double e = f.type == ph::static_face::kind::sphere ? f.radius : length(f.half_extents);
+      flo = f.centre - ph::vec3{e, e, e};
+      fhi = f.centre + ph::vec3{e, e, e};
+    }
+    for (const auto &g : a.ghost_boxes)
+      if (boxes_meet(flo, fhi, g.first, g.second))
+        return false;
+    return true;
+  };
+  std::vector<ph::mujoco_slot_candidate> found;
+  c.gather(steps, found);
 
   // Other robots that have not driven yet this tick: their links, each with its own geoms, its
   // apparent mass and inertia, held up by the robot's joints (weightless here). Whatever drives
   // later this tick leaves this one out, so each pair is met once a tick.
   const std::uint64_t tick = _world->tick();
-  const std::string &model = kind_of(a).humanoid.model;
+  std::string self;
+  for (const auto &kv : _avatars)
+    if (&kv.second == &a)
+      self = kv.first;
   for (auto &kv : _avatars) {
     avatar &b = kv.second;
     if (&b == &a || !b.g1 || !b.dynamic || b.drive_tick == tick)
@@ -1443,9 +1438,9 @@ std::vector<avatar_world::slot_use> avatar_world::fill_slots(avatar &a, int step
       const double gap = box_distance(lo, hi, l.position) - l.reach - length(l.velocity - v) * T;
       if (gap > kSlotSkin)
         continue;
-      candidate c;
-      c.gap = gap;
-      ph::mujoco_slot &s = c.slot;
+      ph::mujoco_slot_candidate k;
+      k.gap = gap;
+      ph::mujoco_slot &s = k.slot;
       s.position = l.position;
       s.rotation = l.rotation;
       if (same) { // its own geoms, the largest first when there are more than a slot holds
@@ -1467,58 +1462,39 @@ std::vector<avatar_world::slot_use> avatar_world::fill_slots(avatar &a, int step
       s.spin = l.spin;
       s.weightless = true; // held up by its own robot's joints, on its own robot's ground
       s.ground = false;
-      c.use.mass = l.mass;
-      c.use.com = l.com;
-      c.use.robot = &b;
-      c.use.pid = kv.first;
-      c.use.link = body;
-      found.push_back(c);
+      k.mass = l.mass;
+      k.com = l.com;
+      k.give = false; // its push goes to its robot's next drive (give_back)
+      k.tag = static_cast<int>(_links.size());
+      _links.push_back({&b, kv.first, body});
+      found.push_back(k);
     }
   }
-
-  // The nearest, as many as there are slots.
-  std::stable_sort(found.begin(), found.end(),
-                   [](const candidate &x, const candidate &y) { return x.gap < y.gap; });
-  for (std::size_t i = 0; i < found.size() && static_cast<int>(i) < slots; ++i) {
-    r.set_slot(static_cast<int>(i), found[i].slot);
-    found[i].use.slot = static_cast<int>(i);
-    used.push_back(found[i].use);
-  }
-  return used;
+  c.seat(std::move(found));
 }
 
-void avatar_world::give_back(avatar &a, const std::vector<slot_use> &used) {
-  ph::mujoco_robot &r = a.g1->robot();
+void avatar_world::give_back(avatar &a, ph::mujoco_world_contact &c) {
   a.touches.clear();
-  for (const slot_use &u : used) {
-    const ph::mujoco_slot_push p = r.slot_push(u.slot);
-    if (p.contacts == 0)
-      continue;
-    robot_touch t;
-    t.impulse = p.impulse;
-    t.peak_force = p.peak_force;
-    t.contacts = p.contacts;
-    if (u.robot) { // over its next drive, on that body
+  for (const ph::mujoco_world_touch &t : c.give_back()) {
+    robot_touch rt;
+    rt.impulse = t.impulse;
+    rt.point = t.point;
+    rt.peak_force = t.peak_force;
+    rt.contacts = t.contacts;
+    if (t.tag >= 0 && t.tag < static_cast<int>(_links.size())) { // over its next drive, there
+      const link_use &u = _links[static_cast<std::size_t>(t.tag)];
       std::pair<ph::vec3, ph::vec3> &q = u.robot->queued[u.link];
-      q.first = q.first + p.impulse;
-      q.second = q.second + p.moment;
-      t.robot = u.pid;
-      t.link = u.link;
-    } else {
-      ph::vec3 J = p.impulse, L = p.moment - cross(u.com, p.impulse);
-      // A body set into the robot (a respawn) can be thrown out no faster than kMaxKick.
-      const double j = length(J);
-      if (u.mass > 0.0 && j > u.mass * kMaxKick) {
-        const double k = u.mass * kMaxKick / j;
-        J = J * k;
-        L = L * k;
-      }
-      _world->add_outside_contact(bid(u.body), bid(a.id), J, L, p.point);
-      t.body = u.body;
+      q.first = q.first + t.impulse;
+      q.second = q.second + t.moment;
+      rt.robot = u.pid;
+      rt.link = u.link;
+    } else { // world bodies have theirs already (mujoco_world_contact::give_back)
+      rt.body = t.body.value;
+      rt.fixed = t.face;
     }
-    a.touches.push_back(t);
+    a.touches.push_back(rt);
   }
-  r.clear_slots();
+  _links.clear();
 }
 
 void avatar_world::ground_friction(avatar &a) {

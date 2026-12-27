@@ -159,6 +159,23 @@ struct outside_body {
   std::uint32_t group = 0; // its collision group
 };
 
+// A static body's surface near a box (world::static_faces): a box or a sphere as itself, any other
+// shape (a hull, a mesh, a terrain's cells, a compound's parts) as its triangles.
+struct static_face {
+  body_id body;
+  enum class kind : std::uint8_t { box, sphere, triangle };
+  kind type = kind::triangle;
+  vec3 centre;         // box, sphere: world
+  quat rotation;       // box: its axes, world
+  vec3 half_extents;   // box
+  double radius = 0.0; // sphere
+  // triangle: its corners, world, counter-clockwise seen from the side it faces, so
+  // (b - a) x (c - a) points out of the body.
+  vec3 a, b, c;
+  material_id material = 0;
+  double friction = 0.0; // its material's
+};
+
 struct ray_hit {
   body_id body;
   double fraction = 0.0; // along the segment, in [0, 1]
@@ -309,8 +326,16 @@ public:
   // bounding boxes meet the box [lo, hi], world, in id order. Empty on a backend without the
   // query (the null backend).
   std::vector<outside_body> bodies_in(const vec3 &lo, const vec3 &hi) const;
+  // The static bodies' surfaces that meet the box [lo, hi], world: each static body whose bounds
+  // meet it as its box or its sphere, or as those of its triangles the engine finds in the box (a
+  // few that only come near it may be among them), in id order, at most `max` of them (the rest
+  // are left out). For a solver outside the world to meet the statics with (a MuJoCo robot's
+  // contact slots, mujoco_world_contact). Empty on a backend without the query.
+  std::vector<static_face> static_faces(const vec3 &lo, const vec3 &hi,
+                                        std::size_t max = 512) const;
   // A contact a solver outside the world resolved between body `id` and `by` (a body of the
-  // world standing for what the solver moves, such as a robot's proxy) over the coming step: the
+  // world standing for what the solver moves, such as a robot's proxy, or none: an invalid id,
+  // which the event then names as its body_b) over the coming step: the
   // impulse it gave `id` (N s, world) through its centre of mass now and the angular impulse
   // about that centre (N m s), applied now to a dynamic body (a kinematic or static one is not
   // moved). The next step reports the touch as a contact event between the two (outside: true),
@@ -322,13 +347,16 @@ public:
   void add_outside_contact(body_id id, body_id by, const vec3 &impulse, const vec3 &angular_impulse,
                            const vec3 &point);
   // Whether a dynamic or kinematic body meets the other dynamic and kinematic bodies (the
-  // default) or only the static ones, from the next step on: a body that stands in for something
-  // an outside solver puts in contact with the world (a robot's proxy). Not part of save(), as
-  // the settings are not. The Jolt backend filters; one without the filter leaves it meeting all.
-  // Throws cvc::physics_error for an unknown or static body.
+  // default), and whether it meets the static ones (the default too), from the next step on: a
+  // body that stands in for something an outside solver puts in contact with the world (a robot's
+  // proxy) meets only what that solver does not. Not part of save(), as the settings are not. The
+  // Jolt backend filters; one without the filter leaves it meeting all. Throws
+  // cvc::physics_error for an unknown or static body.
   void set_meets_moving(body_id id, bool on);
+  void set_meets_statics(body_id id, bool on);
   // true for an unknown body.
   bool meets_moving(body_id id) const;
+  bool meets_statics(body_id id) const;
   // Drive a kinematic body so it reaches this pose at the end of the next step. The
   // step moves it at the velocities that take it there in fixed_dt, so it pushes what
   // it passes, and state() reads those velocities after the step. If the step after

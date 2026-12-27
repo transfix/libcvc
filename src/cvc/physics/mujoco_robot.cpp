@@ -530,6 +530,10 @@ double mujoco_robot::ground_friction_at(double x, double y) const {
   return _e->ground_friction_at(x, y);
 }
 
+double mujoco_robot::ground_height(double x, double y) const {
+  return _terrain ? _terrain->height(x, y) : _floor_height;
+}
+
 mujoco_trial_result run_mujoco_trial(const mujoco_trial_options &t) {
   if (!(t.duration > 0.0) || !(t.settle >= 0.0) || !(t.push_duration >= 0.0) ||
       !std::isfinite(t.duration) || !std::isfinite(t.settle) || !std::isfinite(t.push_duration))

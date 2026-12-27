@@ -22,9 +22,12 @@
 #include <cstring>
 #include <cvc/algo/wind_field.h>
 #include <cvc/core/exception.h>
+#include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/physics/flow_velocity.h>
+#include <cvc/physics/mujoco_contact.h>
 #include <cvc/physics/mujoco_robot.h>
+#include <cvc/physics/world.h>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
@@ -661,4 +664,207 @@ TEST(MujocoRobotWind, TheWindsPushEndsWithItsStep) {
               still);
   EXPECT_LT(std::fabs(moved - still), 0.01);
   EXPECT_EQ(once.wind_force().x, 0.0);
+}
+
+// --- a robot in a Jolt world, both ways (mujoco_contact.h) -------------------------------------
+//
+// A Go2 standing under its servos in a cvc::physics::world: mujoco_world_contact fills its contact
+// slots with the world's bodies near it before its steps and gives the world back what it did to
+// them after, each world step (10 ms, five of the Go2's 2 ms steps). The world's floor is a static
+// box whose top is the Go2's terrain, so the Go2 meets it in MuJoCo only.
+
+namespace {
+
+#define NEED_MUJOCO_AND_JOLT()                                                                     \
+  do {                                                                                             \
+    NEED_MUJOCO();                                                                                 \
+    if (!backend_available(backend::jolt))                                                         \
+      GTEST_SKIP() << "built without Jolt";                                                        \
+  } while (0)
+
+struct go2_world {
+  world w;
+  mujoco_robot r;
+  std::vector<mujoco_world_touch> touches; // the last tick's
+  explicit go2_world(const mujoco_robot_options &o) : w(config()), r(o) {
+    body_desc floor{box{vec3{10.0, 10.0, 0.5}}, motion_type::static_, {0.0, 0.0, -0.5}};
+    w.add_body(floor);
+  }
+  static world_config config() {
+    world_config c;
+    c.backend = backend::jolt;
+    c.fixed_dt = 0.01;
+    return c;
+  }
+  void tick() {
+    mujoco_world_contact c(w, r);
+    c.fill(5);
+    r.step(5);
+    touches = c.give_back();
+    w.step();
+  }
+  body_id add(const body_desc &d) { return w.add_body(d); }
+};
+
+mujoco_robot_options go2_with_slots() {
+  mujoco_robot_options o = go2_on(plane(0.0));
+  o.contact_slots = 8;
+  return o;
+}
+
+} // namespace
+
+// A 3 kg crate dropped on the Go2's back rests there: what the Go2's back gives it each world
+// step holds it up against the world's gravity, and the Go2's feet carry the crate's weight too.
+TEST(MujocoWorldContact, ACrateDroppedOnAGo2RestsOnItsBack) {
+  NEED_MUJOCO_AND_JOLT();
+  go2_world g(go2_with_slots());
+  for (int k = 0; k < 50; ++k) // settled under its servos
+    g.tick();
+  const int base = g.r.body("base");
+  const vec3 back = g.r.body_position(base);
+  body_desc crate{box{vec3{0.12, 0.08, 0.05}}, motion_type::dynamic, back + vec3{0.0, 0.0, 0.25}};
+  crate.mass = 3.0;
+  crate.allow_sleeping = false;
+  const body_id id = g.add(crate);
+  double lifted = 0.0; // N s up, over the last second
+  for (int k = 0; k < 300; ++k) {
+    g.tick();
+    if (k >= 200)
+      for (const mujoco_world_touch &t : g.touches)
+        if (t.body == id)
+          lifted += t.impulse.z;
+  }
+  const body_state s = g.w.state(id);
+  const vec3 now = g.r.body_position(base);
+  double feet = 0.0; // the terrain's push on the robot now
+  for (const mujoco_contact &c : g.r.contacts()) {
+    if (c.geom[0] == g.r.terrain_geom())
+      feet += c.force.z;
+    else if (c.geom[1] == g.r.terrain_geom())
+      feet -= c.force.z;
+  }
+  const double weight = 3.0 * 9.80665;
+  std::printf("go2 + crate: the crate %.3f m over the base, at %.4f m/s; %.2f N s up in 1 s "
+              "(its weight %.2f N); the base %.4f m lower; the feet carry %.1f N (robot %.1f N)\n",
+              s.position.z - now.z,
+              std::sqrt(s.linear_velocity.x * s.linear_velocity.x +
+                        s.linear_velocity.y * s.linear_velocity.y +
+                        s.linear_velocity.z * s.linear_velocity.z),
+              lifted, weight, back.z - now.z, feet, g.r.mass() * 9.81);
+  EXPECT_GT(s.position.z - now.z, 0.05) << "on its back, not through it";
+  EXPECT_LT(std::fabs(s.linear_velocity.z), 0.05) << "at rest";
+  EXPECT_NEAR(lifted, weight * 1.0, 0.05 * weight) << "its back holds the crate's weight";
+  EXPECT_NEAR(feet, g.r.mass() * 9.81 + weight, 0.05 * (g.r.mass() * 9.81 + weight))
+      << "the feet carry both (one step's forces)";
+  EXPECT_GT(back.z - now.z, 0.0) << "the legs give a little under it";
+}
+
+// A 2 kg ball thrown at the Go2's side at 4 m/s is stopped: what the Go2 gave it is the ball's
+// momentum change in the world, and the Go2 takes the rest of the ball's momentum.
+TEST(MujocoWorldContact, ABallThrownAtAGo2IsStopped) {
+  NEED_MUJOCO_AND_JOLT();
+  go2_world g(go2_with_slots());
+  for (int k = 0; k < 50; ++k)
+    g.tick();
+  const int base = g.r.body("base");
+  const vec3 at = g.r.body_position(base);
+  body_desc ball{sphere{0.08}, motion_type::dynamic, at + vec3{0.0, -0.45, 0.02}};
+  ball.mass = 2.0;
+  ball.linear_velocity = vec3{0.0, 4.0, 0.0};
+  ball.linear_damping = 0.0;
+  ball.allow_sleeping = false;
+  const body_id id = g.add(ball);
+  vec3 given;
+  double changed = 0.0; // the ball's momentum change across, over the ticks the Go2 touched it
+  int contact_steps = 0;
+  double peak = 0.0;
+  for (int k = 0; k < 40; ++k) { // 0.4 s
+    const double before = g.w.state(id).linear_velocity.y;
+    g.tick();
+    bool touched = false;
+    for (const mujoco_world_touch &t : g.touches)
+      if (t.body == id) {
+        given = given + t.impulse;
+        contact_steps += t.contacts;
+        peak = std::max(peak, t.peak_force);
+        touched = true;
+      }
+    if (touched)
+      changed += 2.0 * (g.w.state(id).linear_velocity.y - before);
+  }
+  const vec3 v = g.w.state(id).linear_velocity;
+  const vec3 moved = g.r.body_position(base) - at;
+  std::printf("go2 + ball: %d contact steps, %.3f N s across (the ball's change then %.3f), peak "
+              "%.0f N; the ball at %.3f m/s across; the base %.4f m across\n",
+              contact_steps, given.y, changed, peak, v.y, moved.y);
+  EXPECT_GT(contact_steps, 0);
+  EXPECT_LT(v.y, 1.0) << "stopped";
+  EXPECT_NEAR(given.y, changed, 1e-3 * 8.0) << "what it was given is what it lost";
+  EXPECT_GT(moved.y, 0.005) << "the Go2 pushed aside";
+}
+
+// A static wall of the world holds a Go2 pushed into it on ice: its slots carry the wall (a box
+// as itself; a mesh 4 cm thick by its near face, its far face left out), so the Go2's body meets
+// it in MuJoCo at its face. Without the world's statics in its slots the Go2 slides on through.
+TEST(MujocoWorldContact, AStaticWallHoldsAGo2PushedIntoIt) {
+  NEED_MUJOCO_AND_JOLT();
+  enum class wall_kind { box_wall, thin_mesh, none };
+  struct result {
+    double base = 0.0;  // the base's x at the end
+    double front = 0.0; // the furthest point where it touched the wall
+    int touching = 0;   // world steps
+  };
+  const auto run = [](wall_kind kind) {
+    go2_world g(go2_with_slots());
+    g.r.set_ground_friction({0.1}); // ice: 60 N slides it
+    if (kind == wall_kind::thin_mesh) {
+      // Faces at x = 0.45 (facing -x) and 0.49 (facing +x), 2 m wide, 1 m high.
+      auto m = std::make_shared<cvc::geometry>();
+      for (const double x : {0.45, 0.49})
+        for (const double y : {-1.0, 1.0})
+          for (const double z : {0.0, 1.0})
+            m->points().push_back({{x, y, z}}); // point 4 (x is 0.49) + 2 (y is 1) + (z is 1)
+      m->quads() = {{{0, 1, 3, 2}}, {{6, 7, 5, 4}}};
+      g.add({mesh{m}, motion_type::static_});
+    } else { // its face at 0.45
+      g.add({box{vec3{0.1, 1.0, 0.5}}, motion_type::static_, {0.55, 0.0, 0.5}});
+    }
+    const int base = g.r.body("base");
+    result out;
+    out.front = -1e9;
+    for (int k = 0; k < 150; ++k) { // 1.5 s, a 60 N push along +x from 0.2 s
+      if (k == 20)
+        g.r.apply_wrench(base, {60.0, 0.0, 0.0});
+      mujoco_contact_options o;
+      o.statics = kind != wall_kind::none;
+      mujoco_world_contact c(g.w, g.r, o);
+      c.fill(5);
+      g.r.step(5);
+      g.touches = c.give_back();
+      g.w.step();
+      bool touched = false;
+      for (const mujoco_world_touch &t : g.touches)
+        if (t.face) {
+          out.front = std::max(out.front, t.point.x);
+          touched = true;
+        }
+      out.touching += touched ? 1 : 0;
+    }
+    out.base = g.r.body_position(base).x;
+    return out;
+  };
+  const result held = run(wall_kind::box_wall), thin = run(wall_kind::thin_mesh),
+               through = run(wall_kind::none);
+  std::printf("go2 + wall: pushed 1.3 s at 60 N on ice into a wall whose face is at x = 0.45: a "
+              "box, the base at x = %.3f, touching it at x <= %.3f on %d steps; a mesh 4 cm "
+              "thick, %.3f, at x <= %.3f on %d; without the statics the base at %.3f\n",
+              held.base, held.front, held.touching, thin.base, thin.front, thin.touching,
+              through.base);
+  EXPECT_GT(held.touching, 0);
+  EXPECT_NEAR(held.front, 0.45, 0.02) << "held at the wall's face";
+  EXPECT_GT(thin.touching, 0);
+  EXPECT_NEAR(thin.front, 0.45, 0.02) << "held at the thin wall's near face";
+  EXPECT_NEAR(thin.base, held.base, 0.02) << "as the box holds it";
+  EXPECT_GT(through.base, held.base + 0.2) << "without the wall in MuJoCo it goes on";
 }

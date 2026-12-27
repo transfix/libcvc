@@ -44,6 +44,7 @@ struct world_config;
 class flow_velocity;
 class g1_walker;
 struct g1_energy;
+class mujoco_world_contact;
 } // namespace physics
 namespace ariadne {
 
@@ -296,14 +297,18 @@ avatar_swim avatar_swim_of(const std::map<std::string, double> &params);
 // kinematic body of the world (a car's chassis, a prop, another avatar's box) as its shape (a
 // sphere, else its box about its centre of mass), its mass and inertia, moving as it moves, and
 // each link of another robot that has not driven yet this tick as its own geoms with its apparent
-// mass and inertia. MuJoCo steps the robot and those bodies together, so the robot meets each with
-// its own feet, hands and torso and its true inertia: it stops a light box or is stopped by it,
-// stands on it, is knocked over by a car. What the robot's contacts did to each body comes back as
-// an impulse: on a world body now (physics::world::add_outside_contact, which the step reports as
-// the body's contact, so a vehicle's plant takes it), on another robot's links over its next drive.
-// A kinematic body does not give. The proxy then meets only the world's static bodies (a wall, a
-// building), and what such a touch did to its velocity in the last step comes back to the robot as
-// a push on its torso. With contact_slots 0 the proxy meets everything that way, a box.
+// mass and inertia, and the static bodies' surfaces near it (a wall, a building, a step: a box as
+// itself, a mesh by its faces; not the ground the robot stands on, which MuJoCo has already).
+// MuJoCo steps the robot and those bodies together, so the robot meets each with its own feet,
+// hands and torso and its true inertia: it stops a light box or is stopped by it, stands on it, is
+// knocked over by a car, puts a hand on a wall. What the robot's contacts did to each body comes
+// back as an impulse: on a world body now (physics::world::add_outside_contact, which the step
+// reports as the body's contact, so a vehicle's plant takes it), on another robot's links over its
+// next drive. A kinematic or static body does not give. On a client, a peer's avatar (a kinematic
+// body it only follows) is met as the relay has it, a dynamic body of the avatar's mass, and not
+// pushed. The proxy then meets nothing. With contact_slots 0 the proxy meets everything, a box, and
+// what a touch did to its velocity in the last step comes back to the robot as a push on its
+// torso (physics::mujoco_world_contact does the slots' part for any host).
 //
 // GROUND FRICTION: with the terrain's surfaces named (avatar_humanoid::terrain_surfaces), each
 // collision geom of the robot slides on the friction of the world material of the terrain's cell
@@ -587,15 +592,18 @@ public:
   struct humanoid_state;
   std::shared_ptr<const humanoid_state> save_humanoid(const std::string &pid) const;
   // humanoid@1: what a robot's last drive did through its contact slots, one entry per body it
-  // touched: a world body's id (and 0 for robot), or another robot's pid and its MuJoCo body; the
-  // impulse its contacts gave it (N s, world), their largest total force in one MuJoCo step (N),
+  // touched: a world body's id (and 0 for robot; a static one's for its surfaces, `fixed`), or
+  // another robot's pid and its MuJoCo body; the impulse its contacts gave it (N s, world), where
+  // (their impulse-weighted mean point, world), their largest total force in one MuJoCo step (N),
   // and their contact steps. Empty for an avatar without a robot. Throws std::out_of_range for an
   // unknown pid.
   struct robot_touch {
     std::uint32_t body = 0;
+    bool fixed = false; // a static body's surfaces (the nearest's id in `body`)
     std::string robot;
     int link = -1;
     cvc::physics::vec3 impulse;
+    cvc::physics::vec3 point;
     double peak_force = 0.0;
     int contacts = 0;
   };
@@ -664,9 +672,11 @@ private:
     std::vector<robot_touch> touches;
     // What it overlapped when it was stood somewhere afresh (a stand-up after a fall, a place, a
     // new robot): world bodies and other robots it leaves out of its slots until they part, as
-    // MuJoCo cannot push apart bodies set into each other.
+    // MuJoCo cannot push apart bodies set into each other; after a failed drive, the static ones
+    // too.
     std::set<std::uint32_t> ghosts;
     std::set<std::string> ghost_robots;
+    std::vector<std::pair<cvc::physics::vec3, cvc::physics::vec3>> ghost_boxes;
     // Its own kind (set_kind), null for the world's.
     std::shared_ptr<const avatar_kind> own;
   };
@@ -705,13 +715,21 @@ private:
   // humanoid@1's drive: the push from the last step, the command, the steps the time has reached,
   // the proxy after the robot.
   void drive_humanoid(avatar &a, const avatar_intent &in);
-  // What robot A meets in its contact slots over the coming STEPS MuJoCo steps (each slot's
-  // body), set into them; and after the steps, what it did to each, given back.
-  struct slot_use;
-  std::vector<slot_use> fill_slots(avatar &a, int steps);
-  void give_back(avatar &a, const std::vector<slot_use> &used);
-  // Robot A stood somewhere afresh: what overlaps it now becomes its ghosts.
-  void ghost_overlaps(avatar &a);
+  // What robot A meets in its contact slots over the coming STEPS MuJoCo steps (the world's
+  // bodies and static surfaces near it, other robots' links), set into them through C; and after
+  // the steps, what it did to each, given back.
+  void fill_slots(avatar &a, int steps, cvc::physics::mujoco_world_contact &c);
+  void give_back(avatar &a, cvc::physics::mujoco_world_contact &c);
+  // The other robots' links fill_slots offered (a candidate's tag is its index).
+  struct link_use {
+    avatar *robot = nullptr;
+    std::string pid;
+    int link = -1;
+  };
+  std::vector<link_use> _links;
+  // Robot A stood somewhere afresh: what overlaps it now becomes its ghosts (with STATICS, the
+  // static bodies too).
+  void ghost_overlaps(avatar &a, bool statics = false);
   // Robot A's ground friction from its kind's terrain_surfaces and the world's materials now.
   void ground_friction(avatar &a);
   // The world's materials by name, kept while their count stays (materials are never removed).

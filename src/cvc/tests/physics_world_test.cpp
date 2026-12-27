@@ -1737,6 +1737,9 @@ body_id add_box_at(world &w, const vec3 &at, const vec3 &half, double mass,
   d.allow_sleeping = false;
   return w.add_body(d);
 }
+vec3 cross3(const vec3 &a, const vec3 &b) {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
 } // namespace
 
 // What an outside solver (a robot's MuJoCo) is told of the bodies near it: the dynamic and
@@ -1885,4 +1888,125 @@ TEST(PhysicsWorldOutside, ABodyThatMeetsOnlyStaticsPassesThroughWhatMoves) {
   EXPECT_NEAR(through.z, 0.6, 0.05) << "standing on the floor still";
   EXPECT_NEAR(crate_left.x, 0.0, 1e-6) << "the crate untouched";
   EXPECT_GT(crate_hit.x, 0.01) << "meeting it, it pushes the crate";
+}
+
+// A body that meets neither what moves nor what stands (a robot's proxy, when the robot meets the
+// world in MuJoCo) falls through the floor; one that meets only what moves passes through a static
+// wall but not a crate.
+TEST(PhysicsWorldOutside, ABodyThatMeetsNothingFallsThroughTheFloor) {
+  REQUIRE_JOLT();
+  world w(jolt_config());
+  add_box_at(w, {0.0, 0.0, -0.5}, {20.0, 20.0, 0.5}, 0.0, motion_type::static_);
+  const body_id ghost = add_box_at(w, {0.0, 0.0, 1.0}, {0.2, 0.2, 0.2}, 5.0);
+  const body_id held = add_box_at(w, {3.0, 0.0, 1.0}, {0.2, 0.2, 0.2}, 5.0);
+  EXPECT_TRUE(w.meets_statics(ghost));
+  w.set_meets_moving(ghost, false);
+  w.set_meets_statics(ghost, false);
+  EXPECT_FALSE(w.meets_statics(ghost));
+  EXPECT_FALSE(w.meets_moving(ghost));
+  w.step(100); // 1 s
+  EXPECT_LT(w.state(ghost).position.z, -1.0) << "through the floor";
+  EXPECT_NEAR(w.state(held).position.z, 0.2, 0.02) << "on the floor";
+  EXPECT_TRUE(w.meets_statics(body_id{})) << "an unknown body";
+
+  // Meeting only what moves: through a static wall, stopped by a crate.
+  world_config weightless = jolt_config();
+  weightless.gravity = vec3{0.0, 0.0, 0.0};
+  world v(weightless);
+  add_box_at(v, {1.0, 0.0, 0.5}, {0.1, 2.0, 0.5}, 0.0, motion_type::static_);
+  const body_id a = add_box_at(v, {0.0, 0.0, 0.5}, {0.2, 0.2, 0.2}, 5.0);
+  v.set_meets_statics(a, false);
+  body_state s = v.state(a);
+  s.linear_velocity = vec3{2.0, 0.0, 0.0};
+  v.set_state(a, s);
+  const body_id crate = add_box_at(v, {3.0, 0.0, 0.5}, {0.3, 0.3, 0.3}, 5.0);
+  v.step(80); // 0.8 s: past the wall
+  EXPECT_GT(v.state(a).position.x, 1.3) << "through the wall";
+  v.step(120);
+  EXPECT_GT(v.state(crate).position.x, 3.05) << "the crate pushed";
+}
+
+// What an outside solver is told of the static bodies near it (world::static_faces): a box or a
+// sphere as itself, a mesh by its triangles near the box, each facing out of the body (its
+// corners counter-clockwise seen from outside) with its own surface's material and friction;
+// nothing of the moving bodies, nothing far away.
+TEST(PhysicsWorldOutside, StaticFacesAreBoxesSpheresAndTriangles) {
+  REQUIRE_JOLT();
+  world w(jolt_config());
+  const material_id brick = w.add_material({"brick", 0.7f});
+  const material_id glass = w.add_material({"glass", 0.3f});
+  body_desc wall{box{vec3{0.1, 2.0, 1.5}}, motion_type::static_, {2.0, 0.0, 1.5}};
+  wall.material = brick;
+  const body_id wb = w.add_body(wall);
+  const body_id ball = w.add_body({sphere{0.5}, motion_type::static_, {0.0, 2.0, 0.5}});
+  // A 1 m cube of five quads (open below) at (-2, -2, 0): its top brick (surface 0), its sides
+  // glass (surface 1).
+  auto cube = std::make_shared<cvc::geometry>();
+  for (int z = 0; z < 2; ++z)
+    for (int y = 0; y < 2; ++y)
+      for (int x = 0; x < 2; ++x)
+        cube->points().push_back({{-2.0 + x, -2.0 + y, 1.0 * z}}); // point x + 2 y + 4 z
+  cube->quads() = {{{4, 5, 7, 6}}, {{0, 4, 6, 2}}, {{1, 3, 7, 5}}, {{0, 1, 5, 4}}, {{2, 6, 7, 3}}};
+  cube->face_materials() = {0, 1, 1, 1, 1};
+  const body_id mb = w.add_body({mesh{cube, {brick, glass}}, motion_type::static_});
+  add_box_at(w, {0.0, 0.0, 0.5}, {0.2, 0.2, 0.2}, 5.0); // moving: not a static face
+
+  const std::vector<static_face> all = w.static_faces({-3.0, -3.0, -1.0}, {3.0, 3.0, 3.0});
+  int boxes = 0, spheres = 0, triangles = 0;
+  for (const static_face &f : all) {
+    if (f.type == static_face::kind::box) {
+      ++boxes;
+      EXPECT_EQ(f.body, wb);
+      EXPECT_NEAR(f.centre.x, 2.0, 1e-5);
+      EXPECT_NEAR(f.centre.z, 1.5, 1e-5);
+      EXPECT_NEAR(f.half_extents.x, 0.1, 1e-5);
+      EXPECT_NEAR(f.half_extents.y, 2.0, 1e-5);
+      EXPECT_NEAR(f.half_extents.z, 1.5, 1e-5);
+      EXPECT_EQ(f.material, brick);
+      EXPECT_NEAR(f.friction, 0.7, 1e-6);
+    } else if (f.type == static_face::kind::sphere) {
+      ++spheres;
+      EXPECT_EQ(f.body, ball);
+      EXPECT_NEAR(f.radius, 0.5, 1e-6);
+      EXPECT_NEAR(f.centre.y, 2.0, 1e-6);
+    } else {
+      ++triangles;
+      EXPECT_EQ(f.body, mb);
+      const vec3 n = cross3(f.b - f.a, f.c - f.a);
+      const vec3 mid = (f.a + f.b + f.c) * (1.0 / 3.0);
+      const vec3 out = mid - vec3{-1.5, -1.5, 0.5}; // from the cube's centre
+      EXPECT_GT(n.x * out.x + n.y * out.y + n.z * out.z, 0.0) << "faces out of the cube";
+      const bool top = mid.z > 0.99;
+      EXPECT_EQ(f.material, top ? brick : glass);
+      EXPECT_NEAR(f.friction, top ? 0.7 : 0.3, 1e-6);
+    }
+  }
+  EXPECT_EQ(boxes, 1);
+  EXPECT_EQ(spheres, 1);
+  EXPECT_EQ(triangles, 10) << "five quads, two triangles each";
+  EXPECT_EQ(w.static_faces({-3.0, -3.0, -1.0}, {3.0, 3.0, 3.0}, 3).size(), 3u) << "at most max";
+  EXPECT_TRUE(w.static_faces({20.0, 20.0, 20.0}, {21.0, 21.0, 21.0}).empty());
+  // Only the cube's side near x = -1 (the +x side and the top's edge reach there).
+  for (const static_face &f : w.static_faces({-0.9, -1.9, 0.2}, {-0.8, -1.1, 0.8}))
+    EXPECT_EQ(f.body, mb);
+}
+
+// An outside solver's touch needs no body of the world to stand for it (an invalid `by`): the
+// body is pushed, and the event names it alone.
+TEST(PhysicsWorldOutside, AnOutsideContactNeedsNoBodyOfTheWorld) {
+  REQUIRE_JOLT();
+  world_config c = jolt_config();
+  c.gravity = vec3{0.0, 0.0, 0.0};
+  c.contacts = contact_reporting::all;
+  world w(c);
+  const body_id crate = add_box_at(w, {0.0, 0.0, 0.0}, {0.5, 0.5, 0.5}, 10.0);
+  w.add_outside_contact(crate, body_id{}, {20.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {-0.5, 0.0, 0.0});
+  w.step();
+  EXPECT_NEAR(w.state(crate).linear_velocity.x, 2.0, 2e-3); // less a step of damping
+  ASSERT_EQ(w.contacts().size(), 1u);
+  const contact_event &e = w.contacts()[0];
+  EXPECT_TRUE(e.outside);
+  EXPECT_EQ(e.body_a, crate);
+  EXPECT_FALSE(e.body_b.valid());
+  EXPECT_EQ(e.type, contact_event::kind::added);
 }

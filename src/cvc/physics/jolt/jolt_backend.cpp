@@ -167,21 +167,39 @@ private:
 
 // --- layers ---------------------------------------------------------------------
 
-// A moving body is in `moving`, unless it meets only the static ones (world::set_meets_moving):
-// then `meets_static`, which is in the moving bodies' broad phase layer.
+// A moving body is in `moving`, unless it meets only some (world::set_meets_moving and
+// set_meets_statics): `meets_static` (the static ones only), `meets_moving_only` (the moving ones
+// only) or `meets_none`, each in the moving bodies' broad phase layer, so rays and queries still
+// find it.
 namespace layers {
 constexpr JPH::ObjectLayer non_moving = 0;
 constexpr JPH::ObjectLayer moving = 1;
 constexpr JPH::ObjectLayer meets_static = 2;
+constexpr JPH::ObjectLayer meets_moving_only = 3;
+constexpr JPH::ObjectLayer meets_none = 4;
 constexpr JPH::uint count = 2; // broad phase layers: non_moving and moving
+
+// What a body of layer L meets: the static ones, and the moving ones.
+inline bool meets_statics(JPH::ObjectLayer l) {
+  return l == moving || l == meets_static || l == non_moving;
+}
+inline bool meets_moving(JPH::ObjectLayer l) {
+  return l == moving || l == meets_moving_only || l == non_moving;
+}
+inline bool is_static(JPH::ObjectLayer l) { return l == non_moving; }
 } // namespace layers
 
 class object_pair_filter final : public JPH::ObjectLayerPairFilter {
 public:
   bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
-    if (a == layers::meets_static || b == layers::meets_static)
-      return a == layers::non_moving || b == layers::non_moving;
-    return a == layers::moving || b == layers::moving; // static against static never collides
+    if (layers::is_static(a) && layers::is_static(b))
+      return false; // static against static never collides
+    // Each meets the other as what it is: a static one, or a moving one.
+    const bool a_meets_b =
+        layers::is_static(b) ? layers::meets_statics(a) : layers::meets_moving(a);
+    const bool b_meets_a =
+        layers::is_static(a) ? layers::meets_statics(b) : layers::meets_moving(b);
+    return a_meets_b && b_meets_a;
   }
 };
 
@@ -201,9 +219,9 @@ public:
 class object_vs_broad_phase_filter final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
   bool ShouldCollide(JPH::ObjectLayer layer, JPH::BroadPhaseLayer bp) const override {
-    if (layer == layers::meets_static)
-      return bp == JPH::BroadPhaseLayer(layers::non_moving);
-    return layer == layers::moving || bp == JPH::BroadPhaseLayer(layers::moving);
+    if (bp == JPH::BroadPhaseLayer(layers::non_moving))
+      return !layers::is_static(layer) && layers::meets_statics(layer);
+    return layers::meets_moving(layer);
   }
 };
 
@@ -984,8 +1002,74 @@ public:
     _ps->GetBodyInterface().AddAngularImpulse(alive(id), to_jolt(l));
   }
 
-  void set_meets_moving(body_id id, bool on) override {
-    _ps->GetBodyInterface().SetObjectLayer(alive(id), on ? layers::moving : layers::meets_static);
+  void set_meets(body_id id, bool moving, bool statics) override {
+    const JPH::ObjectLayer l = moving ? (statics ? layers::moving : layers::meets_moving_only)
+                                      : (statics ? layers::meets_static : layers::meets_none);
+    _ps->GetBodyInterface().SetObjectLayer(alive(id), l);
+  }
+
+  void static_faces(const vec3 &lo, const vec3 &hi, std::size_t max,
+                    std::vector<static_face> &out) const override {
+    const JPH::AABox box(JPH::Vec3(to_engine(lo)), JPH::Vec3(to_engine(hi)));
+    JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> found;
+    const JPH::SpecifiedBroadPhaseLayerFilter statics{JPH::BroadPhaseLayer{layers::non_moving}};
+    const JPH::SpecifiedObjectLayerFilter static_layer{layers::non_moving};
+    _ps->GetBroadPhaseQuery().CollideAABox(box, found, statics, static_layer);
+    std::vector<JPH::BodyID> ids(found.mHits.begin(), found.mHits.end());
+    std::sort(ids.begin(), ids.end()); // id order, whatever order the broad phase found them in
+    constexpr int batch = JPH::Shape::cGetTrianglesMinTrianglesRequested;
+    JPH::Float3 corners[3 * batch];
+    const JPH::PhysicsMaterial *mats[batch];
+    for (const JPH::BodyID &jid : ids) {
+      if (out.size() >= max)
+        return;
+      JPH::BodyLockRead lock(_ps->GetBodyLockInterface(), jid);
+      if (!lock.Succeeded() || !lock.GetBody().IsStatic())
+        continue;
+      const JPH::Body &b = lock.GetBody();
+      const JPH::Shape *shape = b.GetShape();
+      static_face f;
+      f.body.value = jid.GetIndexAndSequenceNumber();
+      const JPH::EShapeSubType sub = shape->GetSubType();
+      if (sub == JPH::EShapeSubType::Box || sub == JPH::EShapeSubType::Sphere) {
+        f.material = material_of(b, JPH::SubShapeID());
+        f.centre = from_engine(b.GetCenterOfMassPosition());
+        if (sub == JPH::EShapeSubType::Box) {
+          f.type = static_face::kind::box;
+          f.rotation = from_jolt(b.GetRotation());
+          f.half_extents = from_jolt(static_cast<const JPH::BoxShape *>(shape)->GetHalfExtent());
+        } else {
+          f.type = static_face::kind::sphere;
+          f.radius = static_cast<const JPH::SphereShape *>(shape)->GetRadius();
+        }
+        out.push_back(f);
+        continue;
+      }
+      // Anything else as its triangles in the box (engine space, as the box is).
+      JPH::Shape::GetTrianglesContext ctx;
+      shape->GetTrianglesStart(ctx, box, JPH::Vec3(b.GetCenterOfMassPosition()), b.GetRotation(),
+                               JPH::Vec3::sReplicate(1.0f));
+      f.type = static_face::kind::triangle;
+      for (;;) {
+        const int n = shape->GetTrianglesNext(ctx, batch, corners, mats);
+        if (n <= 0)
+          break;
+        for (int i = 0; i < n; ++i) {
+          if (out.size() >= max)
+            return;
+          const auto at = [&](int k) {
+            const JPH::Float3 &p = corners[3 * i + k];
+            return from_engine(JPH::RVec3(p.x, p.y, p.z));
+          };
+          f.a = at(0);
+          f.b = at(1);
+          f.c = at(2);
+          const cvc_material *m = as_cvc(mats[i]);
+          f.material = m ? m->id : material_id(0);
+          out.push_back(f);
+        }
+      }
+    }
   }
 
   bool outside_view(body_id id, outside_body &o, vec3 &lo, vec3 &hi) const override {

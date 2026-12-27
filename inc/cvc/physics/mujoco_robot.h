@@ -477,6 +477,9 @@ public:
   const std::vector<double> &ground_friction() const;
   // The friction a geom centred at (x, y) takes; NaN where the model's own holds.
   double ground_friction_at(double x, double y) const;
+  // The robot's ground under (x, y): the terrain's height there (NaN off it or over a hole), or
+  // the floor's.
+  double ground_height(double x, double y) const;
 
 private:
   std::unique_ptr<detail::mujoco_engine> _e;
