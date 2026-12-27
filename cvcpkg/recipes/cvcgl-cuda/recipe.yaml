@@ -84,6 +84,10 @@ depends:
     # wasm build exists or is wanted.
     - name: ffmpeg-lgpl
       platforms: [linux, macos, windows]
+    # Liberation Sans and Mono (noarch), the overlay's UI and monospace fonts, as
+    # in cvcgl.
+    - name: liberation-fonts
+      platforms: [linux, macos, windows]
   runtime:
     - name: libcvc-cuda
       version: "==4.0.23"
@@ -94,6 +98,9 @@ depends:
     - name: sdl3
     # cvcMedia's FFmpeg libraries (private, shared): loaded at run time.
     - name: ffmpeg-lgpl
+      platforms: [linux, macos, windows]
+    # The overlay's UI and monospace fonts, found beside cvcGL in the same prefix.
+    - name: liberation-fonts
       platforms: [linux, macos, windows]
   host_tools:
     - cmake
