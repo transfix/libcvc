@@ -2797,7 +2797,8 @@ with its `\n` and cut at 64 KiB, or with `stdin_bytes` as bytes chunks of at mos
 a terminal the writer escapes C0 and C1 controls (S3) unless `raw`, carrying a CR and a cut UTF-8
 sequence between messages; toward a pipe or a file bytes pass unchanged, LF staying LF on
 Windows. A write that fails (EPIPE) marks the output gone, and SIGPIPE is held in the writer's
-own mask. `run_with_stdio(sched, pump, edge)` runs a sync scheduler with both halves until
+own mask (on macOS and NetBSD, whose pipe write's SIGPIPE can go to another thread, stdout and
+stderr get `F_SETNOSIGPIPE` instead). `run_with_stdio(sched, pump, edge)` runs a sync scheduler with both halves until
 nothing is left to run, then writes out what stdout and stderr hold, however long the consumer
 takes: the edge's threads wake it with a posted query, so a full buffer costs no idle wait.
 

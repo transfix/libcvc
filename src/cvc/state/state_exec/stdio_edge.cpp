@@ -508,6 +508,18 @@ stdio_edge::stdio_edge(stdio_edge_options options) : s_(std::make_shared<shared>
   } else {
     s_->wake_pipe[0] = s_->wake_pipe[1] = -1;
   }
+#if defined(__NetBSD__) && !defined(F_SETNOSIGPIPE)
+#error "NetBSD sends a pipe write's SIGPIPE to the whole process: the edge needs F_SETNOSIGPIPE"
+#endif
+#if defined(F_SETNOSIGPIPE)
+  // macOS, NetBSD: a pipe write's SIGPIPE can go to another thread than the writer, past the
+  // writer's mask, and kill the host. No SIGPIPE at all on stdout and stderr: a write to a
+  // reader that left fails with EPIPE, as on Linux (IO-9a's process.cpp does the same). The flag
+  // stays after the edge stops; FreeBSD and Linux have none, and the writer's mask holds it.
+  for (const int fd : {s_->o.out_fd, s_->o.err_fd})
+    if (fd >= 0)
+      (void)::fcntl(fd, F_SETNOSIGPIPE, 1);
+#endif
 #endif
   s_->writer = std::thread(writer_main, s_);
 #else

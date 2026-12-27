@@ -21,7 +21,9 @@
  * - **A consumer that left.** A write that fails (EPIPE, or ERROR_NO_DATA / ERROR_BROKEN_PIPE on
  *   Windows) marks that output gone: its queue is dropped and counted, and the pump closes the
  *   channel `gone`, so the next print raises (IO-Q2 (a)). SIGPIPE is held in the writer thread's
- *   mask and taken back, so a host that doesn't ignore it doesn't die of it.
+ *   mask and taken back, so a host that doesn't ignore it doesn't die of it. On macOS and NetBSD,
+ *   where a pipe write's SIGPIPE can go to another thread, stdout and stderr get F_SETNOSIGPIPE
+ *   instead (kept after the edge stops).
  * - **Shutdown** with the reader blocked in a read: a wake pipe ends its poll on POSIX, and
  *   CancelSynchronousIo its ReadFile on Windows; a reader that still doesn't return is detached,
  *   holding only its own shared state.

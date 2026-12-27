@@ -67,8 +67,12 @@ struct os_pipe {
 };
 
 // Write all of `s`; false when the pipe's reader went away first. SIGPIPE is held in this
-// thread's mask, so a test whose reader leaves fails instead of dying.
+// thread's mask, so a test whose reader leaves fails instead of dying; on macOS and NetBSD, whose
+// pipe write's SIGPIPE can go to another thread, the pipe raises none (as the edge's own).
 bool put(int fd, const std::string &s) {
+#if defined(F_SETNOSIGPIPE)
+  (void)::fcntl(fd, F_SETNOSIGPIPE, 1);
+#endif
 #if !defined(_WIN32)
   sigset_t pipe_set;
   sigemptyset(&pipe_set);
