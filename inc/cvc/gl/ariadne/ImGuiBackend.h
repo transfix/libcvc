@@ -14,6 +14,7 @@
 // (every draw becomes an inert stub, mirroring the cvc::gl::ui:: layer).
 
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/tooltip_options.h>
 #include <cvc/gl/Clipboard.h>
 #include <cvc/image/image.h> // set_image publishes a cvc::image for the Kind::Image raster viewer
 #include <functional>
@@ -79,7 +80,8 @@ public:
   void begin_disabled() override; // §4: ImGui::BeginDisabled (greyed, non-interactive)
   void end_disabled() override;
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
-  void set_tooltip_styled(const char *text, const ariadne::TooltipOptions &o) override; // §10.2
+  // §10.2: a tooltip with its map form's options (size, font, colours, a picture)
+  void set_tooltip_styled(const char *text, const cvc::ariadne::TooltipOptions &o) override;
   void item_badge(const char *text) override;  // §5.11: a picture's "+3", over it, dimmed
   void push_id(const char *id) override;
   void pop_id() override;
