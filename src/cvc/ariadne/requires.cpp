@@ -45,7 +45,7 @@ std::span<const TokenRule> rules() {
       // The viewer's camera is the scene adapter's (cvcGL's CameraController): with no scene there
       // is no camera for the key to size.
       {{"camera.zoom_step", "the viewer camera takes settings.zoom_step, what a wheel notch "
-                            "scales its zoom by (0.5 to 0.999, default 0.9)"},
+                            "scales its zoom by (0.5 to 1 - 1e-9, default 0.9)"},
        [](const HostFacts &f) { return f.scene; }},
       {{"gl.ui.shaders", "the UI itself draws GLSL (shader_canvas): a GL window, not a terminal"},
        [](const HostFacts &f) { return f.caps.glsl; }},
