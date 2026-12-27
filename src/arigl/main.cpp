@@ -2559,6 +2559,21 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
                    rt.views().world_hidden_nodes(), world_conf->room_entity_nodes());
     }
   };
+  // The gallery loaded another document: a world link compares its room's world_source with this
+  // one from now on. A room running the last document no longer runs this one: the world (which
+  // the load made afresh) is drawn again.
+  const auto document_switched = [&](const std::string &doc) {
+    if (conf.active)
+      return;
+    handover.sha256 = cvc::ariadne::conference::file_sha256(doc);
+    if (world_conf)
+      world_conf->set_host_document(handover.sha256);
+    if (handover.paused && !same_world()) {
+      rt.set_world_hidden(false);
+      handover.paused = false;
+      handover.hidden_said = false;
+    }
+  };
   const auto pump_conf = [&] {
     // A world link draws the room's entities in a room_view of its own, under the same node ids
     // and with the overlay's one label callback: the relay: block's view gives them up before the
@@ -2572,6 +2587,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       world_conf->pump();
   };
 #else
+  const auto document_switched = [](const std::string &) {};
   const auto pump_conf = [&] { conf.pump(); };
 #endif
   // $CVC_ARIGL_LOOK=mouse starts in mouse look (the browser page's ?look=mouse), =drag in drag to
@@ -2624,6 +2640,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       rt.app_runtime().set_document_args({}, "arigl run " + next);
       try {
         print_warnings(rt.load(next));
+        document_switched(next);
         register_panels();
         arigl::gallery::show_in_url(next);
       } catch (const std::exception &e) {

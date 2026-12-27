@@ -240,8 +240,9 @@ int main() {
 
   // ── a world link's room that runs the host's own document draws none of its scene ─────
   // (set_host_document): the relay built the scene from that document, so the host draws all of
-  // it, an unnamed light (the relay's light_1) included. Decided at each update: while the room has
-  // no world_source no scene is drawn, so no rig or background is drawn and then taken down.
+  // it, an unnamed light (the relay's light_1) included. Decided at each update until the room
+  // first draws its scene: while it has no world_source no scene is drawn, and once it has drawn
+  // one it keeps it, so no rig or background is ever drawn and then taken down.
   {
     SceneGraph sg(app, "room_host_doc");
     SceneRenderer view(sg, 128, 128, /*offscreen=*/true, "main");
@@ -289,10 +290,25 @@ int main() {
         "no host document: the room draws its scene, its unnamed light and background included");
     rv.set_host_document("abc");
     rv.update(h, 1.0 / 60.0);
-    chk(rv.host_draws_scene() && none_drawn(), "the host's document again: the room's scene goes");
+    chk(!rv.host_draws_scene() && room_scene_drawn() && ren->GetGradientBackground(),
+        "the host's document again after drawing: the room keeps its scene (nothing taken down)");
+  }
+  {
+    SceneGraph sg(app, "room_host_other");
+    SceneRenderer view(sg, 128, 128, /*offscreen=*/true, "main");
+    holon h(holon_role::client);
+    cvc::app relay;
+    cvc::ariadne::Scene doc;
+    doc.nodes = rs::default_scene_objects();
+    rs::write_room_world(relay, "other", rs::room_world_from_scene(doc));
+    ingest_scene(relay, app, "other");
+    rs::write_room_world_source(relay, "other", {"doc.ari", "abc"});
+    ingest_path(relay, app, rs::room_world_source_path("other"));
+    room_view rv(view, app, "other", "A", sg.getStatePrefix());
     rv.set_host_document("another");
     rv.update(h, 1.0 / 60.0);
-    chk(!rv.host_draws_scene() && room_scene_drawn(), "another document: the room draws its scene");
+    chk(!rv.host_draws_scene() && sg.getGraphics("room_ground") != nullptr,
+        "another document: the room draws its scene");
   }
 
   // ── avatars follow the holon; a local correction is eased ────────────────

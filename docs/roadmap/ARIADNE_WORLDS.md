@@ -2900,9 +2900,12 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
         - `room_view::set_host_document` (set when the link's view is made, before its first
           pump): at each scene sync the room compares its `world_source` SHA-256 with the
           document's. The same: it realizes none of its scene (the relay is the scene's only
-          writer and built it from that document), and takes down one it drew. No
-          `world_source` yet: no scene. So a room rig is never realized and then taken down,
-          which would take the window's own rig lights with it (they share names).
+          writer and built it from that document). No `world_source` yet: no scene. Decided
+          until the room first realizes its scene, then kept: a room rig is never realized and
+          then taken down, which would take the window's own rig lights with it (they share
+          names) and leave the room's background. arigl's gallery re-hashes the document it
+          switches to (`document_switched`), and a room no longer running it unhides the world.
+        - Throttled viewports (`refresh_hz`) draw at once when the world is hidden or shown.
         - arigl's log says how many entity nodes it hid once the room draws its own entities,
           and that they are drawn again.
       - Leaving: `room_leave` sent, the session torn down (its scene draw callback and
@@ -2930,8 +2933,8 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
       - ctest `arisrv_world_handover_arigl_<scheme>` (src/arisrv/tests/world_handover.ari, the
         relay's document and arigl's): walk locally, open the world link, the relay has the user
         within a metre of where they stood, the document's world pauses, its four parked
-        vehicles are hidden once the room draws the relay's, `relay-close` puts them back where
-        the relay had them and the vehicles are drawn again.
+        vehicles are hidden from the pause (the log says so once the room draws the relay's),
+        `relay-close` puts them back where the relay had them and the vehicles are drawn again.
       - `cvcgl_ariadne_entities` (world entity nodes): each vehicle's own node and each layer's
         group, nothing else; a vehicle followed comes in with its node.
       - `cvcgl_ariadne_views` (hidden world, 40 vehicles: 8 nodes and a layer of copies): the

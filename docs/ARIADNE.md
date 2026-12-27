@@ -11194,7 +11194,9 @@ def scope(principal):                 # sync and quick
 - **Not scoped.** Conference media and avatar and entity poses are link-level, not tree state, so
   they are not scoped. The room's entities' names, teams and looks are tree state
   (`conf.rooms.<room>.entities`): a scope that leaves them out leaves a `relay:` block's
-  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A blob a
+  `entities: true` drawing nameless vehicles (§9.8.3), so add that prefix to the scope. A world
+  link draws no room scene until it reads the room's `conf.rooms.<room>.world_source` (§9.8.10):
+  a scope that sends the scene sends that too. A blob a
   client fetches by its digest is not checked either; a client learns a digest only from an entry
   it may read.
 - **Rules.**
@@ -11523,14 +11525,19 @@ that joins relays has these verbs (ari, arigl, arigl-web):
     The room's scene, avatars and vehicles are drawn as a conference draws them.
   - **Drawn once.** When the room runs the same document, its world is drawn once, the room's:
     - The document's own world entities are left out of the main view and of every viewport
-      until the user is back: each vehicle with its wheels, model and label, and the entity
-      layers with their overlays. The room draws the relay's live copies.
+      from when the world pauses (the room runs the document) until the user is back: each
+      vehicle with its wheels, model and label, and the entity layers with their overlays. The
+      room draws the relay's live copies.
     - Nothing about them changes: the views leave them out of each draw. Back in the local holon
       they are drawn as they are then, and what the document hid itself (`show:`, `hide:`,
       `visible:`) stays hidden.
     - The room draws none of its scene (objects, lights, lighting rig, background): the relay
       built it from this same document, so the document draws it all, once. Until the room says
-      which document it runs (its `world_source`), the room draws no scene at all.
+      which document it runs (its `world_source`), the room draws no scene at all; a server
+      program's read scope must send `world_source` with the scene (§9.8.5). A room that has
+      drawn its scene keeps drawing it, even when it comes to run the document (a relay started
+      again with it): taking it down would take the window's own lighting rig and background
+      with it. The gallery loading another document compares the room with that one.
     - The terrain, the sea and the rest of the document's scene stay the document's own.
     - Follow a vehicle during the link with `track: "entity:<name>"` (the room's): a
       `vehicle_<id>` track follows the document's hidden copy.

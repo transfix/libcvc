@@ -1652,6 +1652,10 @@ void SceneViews::update(double dt) {
       collect(n, world); // with its subtree: wheels, models, overlay meshes
     world_hidden_.assign(world.begin(), world.end());
   }
+  // A throttled view (refresh_hz) draws at once when the world is hidden or drawn again.
+  const bool hidden_now = haveMain && mainSlot.realized->world_hidden;
+  world_hidden_flipped_ = hidden_now != world_hidden_was_;
+  world_hidden_was_ = hidden_now;
   const bool mainView = haveMain && mainSlot.realized->has_main_view;
   if (mainView || !world.empty()) {
     std::unordered_set<vtkProp *> out = world;
@@ -2115,7 +2119,7 @@ void SceneViews::register_widget() {
           v->vp->setRefreshHz(hz);
         else if (hz > 0.0 && (v->show != show0 || v->hide != hide0 || v->chrome != chrome0 ||
                               v->camera != camera0 || v->shadow_mode != shadow0 || !v->framed ||
-                              !same_overrides(v->overrides, overrides0)))
+                              world_hidden_flipped_ || !same_overrides(v->overrides, overrides0)))
           v->vp->invalidate();
 
         // Its rect: `width` (logical px; the room across when unset) by `height` (3/4 of the

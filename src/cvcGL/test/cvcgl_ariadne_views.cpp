@@ -1156,7 +1156,6 @@ int main() {
       check(peek.draws > 0 && peek.most == 0,
             "hidden world: the main view's draw holds none of them",
             std::to_string(peek.most) + " props in " + std::to_string(peek.draws) + " draws");
-      main->RemoveObserver(peek_tag);
       check(rt.world_hidden() && rt.views().world_hidden_nodes() >= rs->vehicle_markers.size(),
             "hidden world: its entities' nodes are left out",
             std::to_string(rt.views().world_hidden_nodes()) + " nodes, " +
@@ -1196,10 +1195,15 @@ int main() {
       for (int f = 0; f < 4; ++f)
         rt.step(kDt);
       const bool promoted = !far.empty() && sg.getGraphics(far) != nullptr;
-      vprops = vehicle_props();
-      check(promoted && in(map.renderer()) == 0,
-            "hidden world: one promoted while hidden is not drawn in the map either",
-            far + (promoted ? " has its node" : " has no node"));
+      vprops = vehicle_props(); // its node's props too
+      peek.draws = 0;
+      peek.most = 0;
+      rt.step(kDt);
+      check(promoted && in(map.renderer()) == 0 && peek.draws > 0 && peek.most == 0,
+            "hidden world: one promoted while hidden is drawn by neither the main view nor the map",
+            far + (promoted ? " has its node, " : " has no node, ") + std::to_string(peek.most) +
+                " props in the main view's draw");
+      main->RemoveObserver(peek_tag);
       cvc::state::instance(app)(sg.getStatePrefix() + ".viewers.main.camera.track.target")
           .value("");
       rt.set_world_hidden(false);

@@ -399,9 +399,9 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     # world: #t), and the relay has the user where they stood; the document's own world pauses
     # meanwhile, and relay-close puts the user back in the local holon where the relay had them
     # (src/arisrv/tests/world_handover.ari, the relay's document and the client's). While the user
-    # is in the room, arigl hides its world's own parked vehicles once the room draws the relay's,
-    # and draws them again after. relay_pair joins the client to the relay with --relay too: the
-    # world link opens beside that link.
+    # is in the room, arigl hides its world's own parked vehicles (from the pause; the log says so
+    # once the room draws the relay's), and draws them again after. relay_pair joins the client to
+    # the relay with --relay too: the world link opens beside that link.
     foreach(_scheme IN LISTS _stream_schemes)
       add_test(NAME arisrv_world_handover_arigl_${_scheme}
                COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"

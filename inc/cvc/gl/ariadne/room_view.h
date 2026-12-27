@@ -189,12 +189,14 @@ public:
   // The document the host draws itself, by the SHA-256 of its bytes (conference::file_sha256): a
   // world link's. When the room's world_source has the same SHA-256, the relay built the room's
   // scene from that document (it is the scene's only writer), so the host already draws all of
-  // it: the room draws none of its scene (objects, lights, lighting rigs, background, chrome),
-  // and takes down a scene it drew before. Decided at each update(): while the room has no
-  // world_source yet, no scene is drawn, so the first scene drawn is already the right one
-  // (a rig drawn and then taken down would take the host's own rig lights with it: they share
-  // names). "" (the default): the room draws its scene. Its avatars and entities are drawn
-  // either way.
+  // it: the room draws none of its scene (objects, lights, lighting rigs, background, chrome).
+  // Decided at each update() until the room first draws its scene: while the room has no
+  // world_source yet, no scene is drawn, so the first scene drawn is already the right one.
+  // Once it has drawn one it goes on drawing the room's scene, whatever the document: taking it
+  // down would take the host's own rig lights with it (they share names) and leave the room's
+  // background. A server program's read scope must therefore send world_source with the scene
+  // (ARIADNE.md 9.8.5), or the room draws no scene. "" (the default): the room draws its scene.
+  // Its avatars and entities are drawn either way.
   void set_host_document(const std::string &sha256) {
     if (sha256 != _host_sha256) {
       _host_sha256 = sha256;
@@ -386,6 +388,7 @@ private:
   bool _self_visible = true; // set_self_visible
   std::string _host_sha256;  // set_host_document
   bool _host_draws_scene = false; // host_draws_scene: the room's scene is the host's document's
+  bool _drew_scene = false;       // the room has drawn its scene: it keeps drawing it
   std::set<std::string> _riders; // set_riders
   std::string _prompt;           // set_prompt
   double _prompt_progress = 0.0;
