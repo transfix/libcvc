@@ -631,6 +631,15 @@ public:
   using std::runtime_error::runtime_error;
 };
 
+/// A wait that outlived the process's time limit (max_time): a sender parked on a full `wait`
+/// channel (IO-1, channel_flow.h) waits at most its time_left, and its process then ends as the
+/// time cap ends one, time_limit_exceeded, not with a TimeoutError a program could catch and
+/// retry past the cap (ARIADNE_STDIO.md 6.1). Uncatchable, as every evaluation_timeout.
+class wait_time_limit_exceeded : public evaluation_timeout {
+public:
+  using evaluation_timeout::evaluation_timeout;
+};
+
 /// True iff a deadline is armed in `ctx` (null: none) and its budget is spent; each call is a
 /// check of every armed budget. Cheap (one steady-clock read until a budget is half spent).
 bool eval_deadline_expired(exec_context *ctx);

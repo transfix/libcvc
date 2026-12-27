@@ -226,6 +226,7 @@ add_executable(state_exec_priority_test state_exec_priority_test.cpp)
 add_executable(state_exec_locks_model_test state_exec_locks_model_test.cpp
                                            state_exec_lock_table_test.cpp)
 add_executable(state_exec_intrinsics_test state_exec_intrinsics_test.cpp)
+add_executable(state_exec_channel_flow_test state_exec_channel_flow_test.cpp)
 add_executable(state_exec_coordinator_test state_exec_coordinator_test.cpp)
 add_executable(state_exec_bench_test state_exec_bench_test.cpp)
 add_executable(state_exec_integration_test state_exec_integration_test.cpp)
@@ -926,6 +927,7 @@ list(APPEND TEST_TARGETS
   state_exec_locks_model_test
   state_exec_priority_test
   state_exec_intrinsics_test
+  state_exec_channel_flow_test
   state_exec_coordinator_test
   state_exec_bench_test
   state_exec_integration_test
@@ -2811,6 +2813,13 @@ target_link_libraries(state_exec_intrinsics_test
     GTest::gtest_main
 )
 
+target_link_libraries(state_exec_channel_flow_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(state_exec_coordinator_test
   PRIVATE
     cvc
@@ -3637,6 +3646,7 @@ target_compile_features(state_exec_locks_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_locks_model_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_priority_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_intrinsics_test PRIVATE cxx_std_20)
+target_compile_features(state_exec_channel_flow_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_coordinator_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_bench_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_integration_test PRIVATE cxx_std_20)
@@ -3908,6 +3918,11 @@ cvc_discover_tests(ariadne_contributes_test)
 cvc_discover_tests(ariadne_chart_test)
 cvc_discover_tests(ariadne_heatmap_test)
 cvc_discover_tests(ariadne_canvas_test)
+# The terminals' canvas cases again under NO_COLOR (FTXUI then has no colours, read once): a
+# headless draw sets its palette for its own walk, and a press's walk must build what it drew.
+add_test(NAME ariadne_canvas_test_no_color
+         COMMAND ariadne_canvas_test --gtest_filter=AriadneCanvasTerminal.*)
+set_tests_properties(ariadne_canvas_test_no_color PROPERTIES ENVIRONMENT "NO_COLOR=1")
 cvc_discover_tests(ariadne_canvas_geometry_test)
 cvc_discover_tests(ariadne_settings_test)
 cvc_discover_tests(ariadne_term_graphics_test)
@@ -4369,6 +4384,7 @@ cvc_discover_tests(state_exec_locks_test)
 cvc_discover_tests(state_exec_locks_model_test)
 cvc_discover_tests(state_exec_priority_test)
 cvc_discover_tests(state_exec_intrinsics_test)
+cvc_discover_tests(state_exec_channel_flow_test)
 cvc_discover_tests(state_exec_coordinator_test)
 cvc_discover_tests(state_exec_bench_test)
 cvc_discover_tests(state_exec_integration_test)
