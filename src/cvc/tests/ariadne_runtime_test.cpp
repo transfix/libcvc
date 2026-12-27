@@ -20789,7 +20789,10 @@ TEST(AriadneIsolatedDocs, S3bA_IdleCountsTheSpawnGroups) {
   EXPECT_FALSE(art.idle()) << "idle() missed the child's message in the document group's ingress";
   EXPECT_TRUE(frames_until([&] { s3d_frame(app, art); },
                            [&] { return found_value(app, "docs.sa8.got") == "x"; }));
-  // A child that never ends on its own: between frames it is runnable in its spawn group.
+  // A child that never ends on its own: between frames it is runnable in its spawn group. It has
+  // its action's caps (STATE_EXEC_DEVELOPER_GUIDE.md section 7), so the actions here have none.
+  cvc::state::instance(app)("ariadne.limits.action_max_steps").value(std::string("0"));
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(std::string("0"));
   art.run_program("(spawn-isolated \"(begin (set i 0) (while t (set i (+ i 1))))\")",
                   [](const std::string &) {});
   for (int f = 0; f < 2; ++f)
