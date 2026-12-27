@@ -1679,12 +1679,29 @@ jobs:
               || { echo "::error::the wasm ari snapshot is missing '$want'"; exit 1; }
           done
 
+      - name: Draw a canvas from the wasm ari under node
+        # CV3 (docs/roadmap/ARIADNE_CANVAS.md): tests/canvas_terminal.ari's canvas as half-blocks
+        # and its text as cells, not the text form, and a click on the text picks it, as the
+        # ctest ari_canvas_terminal checks natively.
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node="$JSPI_NODE"
+          "$node" build-wasm/bin/ari.js snapshot --graphics color --width 40 --height 10 \
+            --click Kitchen /tests/canvas_terminal.ari | tee canvas.txt
+          for want in "▀▀▀▀▀▀▀▀▀▀" "Kitchen" "Picked: kitchen"; do
+            grep -qF "$want" canvas.txt \
+              || { echo "::error::the wasm ari canvas snapshot is missing '$want'"; exit 1; }
+          done
+          if grep -qF "canvas 160x64," canvas.txt; then
+            echo "::error::the wasm ari drew the canvas's text form"; exit 1
+          fi
+
       - name: Make requests from the wasm ari under node
         # The page's network path: the fetch backend (node's fetch behind an XMLHttpRequest shim)
         # under the single-threaded build's inline verbs. tests/net_probe.ari signs in (two tokens
         # from one reply), refreshes with a form credential and fetches with the refreshed token
         # against tests/net_probe_server.py, and is refused another origin. No token may reach the
-        # output.
+        # output. The browser build has no net-* socket verbs ("sockets: no").
         if: steps.paths.outputs.run == 'true'
         run: |
           node="$JSPI_NODE"
@@ -1696,7 +1713,7 @@ jobs:
           timeout 120 "$node" --require ./src/ari/tests/xhr-shim.cjs build-wasm/bin/ari.js \
             snapshot --net-allow "$base" --width 140 --height 14 /tests/net_probe.ari \
             --base "$base" 2>&1 | tee probe.txt
-          for want in "device: true" "refresh: true" "me: 200" \
+          for want in "device: true" "refresh: true" "me: 200" "sockets: no" \
                       "https://evil.example is not an origin this host allows" '[redacted]'; do
             grep -qF "$want" probe.txt \
               || { echo "::error::the wasm ari's network check is missing '$want'"; exit 1; }
