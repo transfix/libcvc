@@ -48,7 +48,8 @@ void register_skeleton_intrinsics(state_exec::environment_ptr env,
                                   state_exec::intrinsics_context &ictx, cvc::app &app);
 
 // The same for every program lane of `app`'s Ariadne documents: a provider registered on the app
-// under the key "skeleton" (registering again replaces it).
+// under the key "skeleton" (registering again replaces it). Its kind is host_only, so an isolated
+// document of that app is placed in a host group (STATE_EXEC_THREADED.md 4.9 says why).
 void add_skeleton_intrinsics(cvc::app &app);
 
 } // namespace cvc

@@ -33,6 +33,7 @@
 #include <winsock2.h>
 #else
 #include <poll.h>
+#include <signal.h> // SigpipeHeld
 #endif
 #endif
 #endif
@@ -164,6 +165,53 @@ int close_code(const std::string &payload) {
 // libcurl's global init, with the HTTP client's one flag (http_client_curl.cpp).
 void ensure_curl_global() { detail::curl_global_init_once(); }
 
+// SIGPIPE held off this thread for one libcurl call that may write to the socket. The handle has
+// CURLOPT_NOSIGNAL, so libcurl doesn't ignore SIGPIPE itself, and a libcurl before 7.87 (here,
+// 7.86) with OpenSSL hands OpenSSL the socket, which it writes without MSG_NOSIGNAL: a wss:// peer
+// that has gone would end the process (a host does not ignore SIGPIPE). A SIGPIPE the call raised
+// is taken before the mask goes back; one already pending is left. sigpending and sigwait, as macOS
+// has no sigtimedwait. (On Windows there is no SIGPIPE.)
+class SigpipeHeld {
+public:
+#ifndef _WIN32
+  SigpipeHeld() {
+    sigemptyset(&pipe_);
+    sigaddset(&pipe_, SIGPIPE);
+    was_pending_ = pending();
+    pthread_sigmask(SIG_BLOCK, &pipe_, &old_);
+  }
+  ~SigpipeHeld() {
+    if (!was_pending_ && pending()) {
+      int sig = 0;
+      sigwait(&pipe_, &sig);
+    }
+    pthread_sigmask(SIG_SETMASK, &old_, nullptr);
+  }
+#else
+  SigpipeHeld() {}
+#endif
+  SigpipeHeld(const SigpipeHeld &) = delete;
+  SigpipeHeld &operator=(const SigpipeHeld &) = delete;
+
+private:
+#ifndef _WIN32
+  static bool pending() {
+    sigset_t p;
+    sigemptyset(&p);
+    sigpending(&p);
+    return sigismember(&p, SIGPIPE) == 1;
+  }
+  sigset_t pipe_, old_;
+  bool was_pending_ = false;
+#endif
+};
+
+// curl_easy_cleanup, which ends a wss:// connection with a TLS close_notify: a write.
+void cleanup_held(CURL *h) {
+  SigpipeHeld held;
+  curl_easy_cleanup(h);
+}
+
 class CurlWsConnection : public WsConnection {
 public:
   CurlWsConnection(CURL *h, std::size_t max_bytes) : h_(h), max_bytes_(max_bytes) {
@@ -176,7 +224,7 @@ public:
     stop_ = true;
     if (reader_.joinable())
       reader_.join();
-    curl_easy_cleanup(h_);
+    cleanup_held(h_);
   }
 
   std::optional<WsEvent> recv(double timeout_secs,
@@ -231,6 +279,7 @@ private:
       CURLcode rc;
       {
         std::lock_guard<std::mutex> lock(handle_mutex_);
+        SigpipeHeld held;
         rc = curl_ws_send(h_, data + done, len - done, &sent, 0, flags);
       }
       if (rc == CURLE_AGAIN) {
@@ -260,6 +309,7 @@ private:
       CURLcode rc;
       {
         std::lock_guard<std::mutex> lock(handle_mutex_);
+        SigpipeHeld held; // a read may write: a ping's pong, a TLS alert or a key update's answer
         rc = curl_ws_recv(h_, buf, sizeof buf, &n, &meta);
       }
       if (rc == CURLE_AGAIN) {
@@ -679,21 +729,25 @@ std::shared_ptr<WsConnection> connect_compiled(const std::string &url, const WsO
   // wss:// against the system's certificate store, as the http client does (http_client_curl.cpp).
   curl_easy_setopt(h, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
 #endif
-  const CURLcode rc = curl_easy_perform(h);
+  CURLcode rc;
+  {
+    SigpipeHeld held; // the handshake writes (the request, and a wss:// one's TLS handshake)
+    rc = curl_easy_perform(h);
+  }
   curl_slist_free_all(headers); // the handshake is done: curl doesn't read them again
   if (rc != CURLE_OK) {
     long status = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
     set_error(error, std::string("ws: connect failed: ") + curl_easy_strerror(rc) +
                          (status > 0 ? " (HTTP " + std::to_string(status) + ")" : ""));
-    curl_easy_cleanup(h);
+    cleanup_held(h);
     return nullptr;
   }
   if (!opts.protocols.empty() && !server_picked_one(h, opts.protocols)) {
     // A browser fails the connect here too (RFC 6455 4.1); say nothing of what it sent back,
     // which may be an offered credential.
     set_error(error, "ws: connect failed: the server chose none of the subprotocols offered");
-    curl_easy_cleanup(h);
+    cleanup_held(h);
     return nullptr;
   }
   // The handshake is over; from here the reader thread's polls bound each wait instead.

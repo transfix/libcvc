@@ -1516,6 +1516,13 @@ in-process (`pycvc.ServerDocumentRuntime`), and `step_world(n)` steps its world.
   - Python's `logging` goes to stderr in the relay's format, which journald collects under
     systemd.
   - Tracebacks from exports and routes are logged on the server and never sent to clients.
+- **The server document's network.** A relay's document reaches no network unless its launcher
+  says so: `--net-allow ORIGIN` (repeatable) and `--net-policy FILE` turn it on for the `--doc`
+  only, as ari's flags do (`net_host.h`). A `data:` source that is a `cvcpkg://` package needs
+  `--net-allow https://cvcpkg.org`; without it the source fails with "the network is off", and a
+  `scene: world: {source: data}` built on it gets no ground. Clients' programs and guests (§6.3)
+  never get the network, whatever the flags. The Python program's own sockets are not covered by
+  them.
 - **Secrets.** Tokens and keys stay in the environment or in files the application reads. The
   tree, the published subtrees and room-call results never carry them. This is the same rule
   `net_host` follows for documents.

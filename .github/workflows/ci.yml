@@ -1679,6 +1679,23 @@ jobs:
               || { echo "::error::the wasm ari snapshot is missing '$want'"; exit 1; }
           done
 
+      - name: Draw a canvas from the wasm ari under node
+        # CV3 (docs/roadmap/ARIADNE_CANVAS.md): tests/canvas_terminal.ari's canvas as half-blocks
+        # and its text as cells, not the text form, and a click on the text picks it, as the
+        # ctest ari_canvas_terminal checks natively.
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node="$JSPI_NODE"
+          "$node" build-wasm/bin/ari.js snapshot --graphics color --width 40 --height 10 \
+            --click Kitchen /tests/canvas_terminal.ari | tee canvas.txt
+          for want in "▀▀▀▀▀▀▀▀▀▀" "Kitchen" "Picked: kitchen"; do
+            grep -qF "$want" canvas.txt \
+              || { echo "::error::the wasm ari canvas snapshot is missing '$want'"; exit 1; }
+          done
+          if grep -qF "canvas 160x64," canvas.txt; then
+            echo "::error::the wasm ari drew the canvas's text form"; exit 1
+          fi
+
       - name: Make requests from the wasm ari under node
         # The page's network path: the fetch backend (node's fetch behind an XMLHttpRequest shim)
         # under the single-threaded build's inline verbs. tests/net_probe.ari signs in (two tokens

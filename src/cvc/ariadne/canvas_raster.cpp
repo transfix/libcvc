@@ -18,7 +18,7 @@ using namespace canvas_detail;
 namespace {
 
 constexpr int kSub = 16;
-constexpr int kMaxSide = 4096;
+constexpr int kMaxSide = canvas_raster_side;
 // What one rasterization may spend: edges visited a sub-scanline, pixels composited.
 constexpr std::size_t kRasterWork = std::size_t(1) << 27;
 
@@ -204,10 +204,11 @@ private:
 std::vector<std::uint8_t> rasterize_canvas(const std::vector<CanvasPrim> &prims, int w, int h,
                                            const CanvasColor &background,
                                            const CanvasImageLookup &images,
-                                           std::vector<std::string> *warns) {
+                                           std::vector<std::string> *warns, std::size_t max_work) {
   w = std::clamp(w, 1, kMaxSide);
   h = std::clamp(h, 1, kMaxSide);
   Raster r(w, h, background);
+  r.work_ = max_work > 0 ? std::min(max_work, kRasterWork) : kRasterWork;
   // A picture's part (uv, as a CanvasImage's) on a quad, sampled at the nearest texel: the
   // rasterizer's pictures are small, whatever `sampling` says. A texel outside the part is never
   // taken, so cells of a sheet do not bleed into each other.

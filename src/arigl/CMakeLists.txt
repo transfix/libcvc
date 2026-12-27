@@ -423,6 +423,29 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
       set_tests_properties(arisrv_world_handover_arigl_${_scheme} PROPERTIES
                            SKIP_REGULAR_EXPRESSION "built without yaml-cpp")
     endforeach()
+    # A relay: block's entities: true (ARIADNE.md §9.8.3): arisrv runs four vehicles
+    # (src/arisrv/tests/vehicles_watch_server.ari), and arigl, joined from its document's block
+    # with --relay and never in the room, draws them (relay_entities_view.h): the relay sends a
+    # watcher every entity on the pose stream, and arigl's log says how many it draws.
+    foreach(_scheme IN LISTS _stream_schemes)
+      add_test(NAME arisrv_vehicles_watch_arigl_${_scheme}
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
+                       --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arigl>
+                       --client-command snapshot --scheme ${_scheme} --relay-arg=--room
+                       --relay-arg=ctest --relay-arg=--doc
+                       "--relay-arg=${_srv_tests}/vehicles_watch_server.ari"
+                       --relay-arg=--state-listen --relay-arg=127.0.0.1:0 --relay-arg=--media-listen
+                       --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen --relay-arg=127.0.0.1:0
+                       --client-only --client-env=SDL_AUDIODRIVER=dummy --timeout 100
+                       "--client-expect=relay: drawing 4 of the room's entities"
+                       "--client-expect=vehicles_watch: ok" --client-arg=--frames
+                       --client-arg=1200 --client-arg=--png
+                       "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/vehicles_watch_${_scheme}.png"
+                       "--client-arg=${_srv_tests}/vehicles_watch_client.ari")
+      set_tests_properties(arisrv_vehicles_watch_arigl_${_scheme} PROPERTIES
+                           RESOURCE_LOCK cvcgl_gl_context TIMEOUT 120
+                           SKIP_REGULAR_EXPRESSION "built without yaml-cpp;this build has no Jolt")
+    endforeach()
     # Media on a relay: link (ARIADNE_CALLS.md §3.2, CR2b): two arigl clients, not in conference
     # mode, each send a tone mic and a synthetic camera on their documents' relay: link with
     # link: "relay", and each sees the other's camera and voice there
