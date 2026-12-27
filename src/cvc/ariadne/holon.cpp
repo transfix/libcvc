@@ -2208,10 +2208,15 @@ void holon::present_peer(participant &p, double frame_ticks) {
 void holon::world_step_client(const std::string &self, const avatar_intent &in,
                               std::uint64_t tick) {
   world_rules_for(tick);
-  // Peers are kinematic: hold each where it is shown, so we bump into what we see.
+  // Peers are kinematic: hold each where it is shown, so we bump into what we see; a robot's
+  // limbs too, as its joints are shown (avatar_world::set_peer_joints).
   for (const auto &kv : _participants)
-    if (!kv.second.local && _world->has_avatar(kv.first))
+    if (!kv.second.local && _world->has_avatar(kv.first)) {
       _world->move_kinematic(kv.first, display_pose(kv.first));
+      cvc::ariadne::humanoid_pose joints;
+      if (!kv.second.relay_joints.empty() && shown_humanoid_pose(kv.first, joints))
+        _world->set_peer_joints(kv.first, joints);
+    }
   // So are the entities held (hold_entity): each on from where it was shown, along its velocity.
   for (const auto &kv : _held) {
     const held &e = kv.second;

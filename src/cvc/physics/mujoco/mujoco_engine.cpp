@@ -750,6 +750,27 @@ public:
       _books.energy_start += energy().total() - e0;
   }
 
+  void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) override {
+    const double e0 = energy_on() ? energy().total() : 0.0;
+    mjData *d = _d.get();
+    std::copy(qpos.begin(), qpos.end(), d->qpos);
+    if (qvel.empty())
+      std::fill(d->qvel, d->qvel + _nv_robot, 0.0);
+    else
+      std::copy(qvel.begin(), qvel.end(), d->qvel);
+    if (_free >= 0) { // a unit rotation
+      mjtNum *q = d->qpos + _m->jnt_qposadr[_free] + 3;
+      const quat r = normalized(quat{q[0], q[1], q[2], q[3]});
+      q[0] = r.w, q[1] = r.x, q[2] = r.y, q[3] = r.z;
+    }
+    _fresh = false;
+    _contacts.clear();
+    if (energy_on())
+      _books.energy_start += energy().total() - e0;
+  }
+  int base_qpos() const override { return _free < 0 ? -1 : _m->jnt_qposadr[_free]; }
+  int base_qvel() const override { return _free < 0 ? -1 : _m->jnt_dofadr[_free]; }
+
   // --- contact slots ---------------------------------------------------------------------------
 
   int slots() const override { return static_cast<int>(_slots.size()); }
@@ -825,6 +846,7 @@ public:
       m->geom_priority[g] = _p_slot;
       m->geom_condim[g] = sg.friction < kSlideless ? 1 : 3;
       m->geom_friction[3 * g] = sg.friction;
+      set_bounce(g, sg.restitution);
       m->geom_margin[g] = 0.0;
       m->geom_gap[g] = 0.0;
       reach = std::max(reach, std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]) +
@@ -1113,6 +1135,22 @@ private:
   }
 
   // Geom g meets nothing, at its body's origin.
+  // Geom g's contacts as a spring and a damper (MuJoCo's direct reference, solref < 0: stiffness
+  // K dmax^2 and damping B dmax): the spring of MuJoCo's default contact (mujoco_slot_contact_time,
+  // held to two steps, dampratio 1), the damper for restitution E, held as mujoco_robot.h says;
+  // MuJoCo's default impedance.
+  void set_bounce(int g, double e) {
+    mjModel *m = _m.get();
+    const double dt = m->opt.timestep;
+    const double t = std::max(mujoco_slot_contact_time, 2.0 * dt);
+    const double most = std::max(1.0, mujoco_slot_most_damping * t / dt);
+    const double zeta = std::min(mujoco_restitution_damping(std::min(1.0, std::max(0.0, e))), most);
+    m->geom_solref[mjNREF * g] = -1.0 / (t * t);
+    m->geom_solref[mjNREF * g + 1] = -2.0 * zeta / t;
+    static const mjtNum imp[mjNIMP] = {0.9, 0.95, 0.001, 0.5, 2.0};
+    std::copy(imp, imp + mjNIMP, m->geom_solimp + mjNIMP * g);
+  }
+
   void idle_geom(int g) {
     mjModel *m = _m.get();
     m->geom_type[g] = mjGEOM_BOX;

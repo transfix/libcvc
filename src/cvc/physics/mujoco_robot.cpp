@@ -10,12 +10,14 @@
 
 #include "mujoco_engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cvc/core/exception.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/physics/flow_velocity.h>
 #include <cvc/physics/mujoco_robot.h>
 #include <iomanip>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -421,6 +423,21 @@ void mujoco_robot::reset(double x, double y, double yaw) {
 #endif
 }
 
+void mujoco_robot::set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) {
+  if (qpos.size() != static_cast<std::size_t>(nq()) ||
+      (!qvel.empty() && qvel.size() != static_cast<std::size_t>(nv())))
+    throw cvc::physics_error("mujoco_robot: set_state takes nq coordinates and nv velocities");
+  for (const double x : qpos)
+    if (!std::isfinite(x))
+      throw cvc::physics_error("mujoco_robot: a state must be finite");
+  for (const double x : qvel)
+    if (!std::isfinite(x))
+      throw cvc::physics_error("mujoco_robot: a state must be finite");
+  guarded([&] { _e->set_state(qpos, qvel); });
+}
+int mujoco_robot::base_qpos() const { return _e->base_qpos(); }
+int mujoco_robot::base_qvel() const { return _e->base_qvel(); }
+
 void mujoco_robot::move_base(const vec3 &by, double turn) {
 #ifdef CVC_WITH_MUJOCO
   if (!std::isfinite(by.x) || !std::isfinite(by.y) || !std::isfinite(by.z) || !std::isfinite(turn))
@@ -532,6 +549,41 @@ double mujoco_robot::ground_friction_at(double x, double y) const {
 
 double mujoco_robot::ground_height(double x, double y) const {
   return _terrain ? _terrain->height(x, y) : _floor_height;
+}
+
+double mujoco_contact_restitution(double zeta) {
+  constexpr double kPi = 3.14159265358979323846;
+  if (!(zeta >= 0.0))
+    throw std::invalid_argument("mujoco_contact_restitution: the damping ratio must be >= 0");
+  if (std::isinf(zeta))
+    return 0.0;
+  if (std::abs(zeta - 1.0) < 1e-9)
+    return std::exp(-2.0);
+  if (zeta < 1.0)
+    return std::exp(-zeta * (kPi - 2.0 * std::asin(zeta)) / std::sqrt(1.0 - zeta * zeta));
+  return std::exp(-2.0 * zeta * std::acosh(zeta) / std::sqrt(zeta * zeta - 1.0));
+}
+
+double mujoco_restitution_damping(double e) {
+  if (!(e >= 0.0 && e <= 1.0))
+    throw std::invalid_argument("mujoco_restitution_damping: the restitution must be in [0, 1]");
+  if (e <= 0.0)
+    return std::numeric_limits<double>::infinity();
+  if (e >= 1.0)
+    return 0.0;
+  // It falls as the damping grows: halve on the log of the damping ratio.
+  double lo = 1e-9, hi = 1e9;
+  for (int i = 0; i < 200 && hi / lo > 1.0 + 1e-14; ++i) {
+    const double mid = std::sqrt(lo * hi);
+    (mujoco_contact_restitution(mid) > e ? lo : hi) = mid;
+  }
+  return std::sqrt(lo * hi);
+}
+
+double mujoco_robot::least_restitution() const {
+  const double dt = timestep();
+  const double t = std::max(mujoco_slot_contact_time, 2.0 * dt);
+  return mujoco_contact_restitution(std::max(1.0, mujoco_slot_most_damping * t / dt));
 }
 
 mujoco_trial_result run_mujoco_trial(const mujoco_trial_options &t) {

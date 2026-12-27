@@ -155,8 +155,9 @@ struct outside_body {
   vec3 inertia;          // principal moments about it, kg m^2 (0 for a kinematic body)
   quat inertia_rotation; // their axes, world
   material_id material = 0;
-  double friction = 0.0;   // its material's
-  std::uint32_t group = 0; // its collision group
+  double friction = 0.0;    // its material's
+  double restitution = 0.0; // its material's
+  std::uint32_t group = 0;  // its collision group
 };
 
 // A static body's surface near a box (world::static_faces): a box or a sphere as itself, any other
@@ -173,7 +174,8 @@ struct static_face {
   // (b - a) x (c - a) points out of the body.
   vec3 a, b, c;
   material_id material = 0;
-  double friction = 0.0; // its material's
+  double friction = 0.0;    // its material's
+  double restitution = 0.0; // its material's
 };
 
 struct ray_hit {

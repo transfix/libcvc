@@ -2980,9 +2980,13 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     its links over its next drive. So the coupling is two-way, body against body: a car knocks
     the robot over and goes on with the robot's share of its momentum gone, the robot pushes a
     crate along with its own hands and shins, two robots push each other, and a wall stops it at
-    its face. On a client, a peer's avatar (a kinematic body there, moved to the relay's poses)
-    is met as the relay has it: dynamic, of the avatar's mass, not pushed. Any host can couple a
-    MuJoCo robot to its world the same way (`physics::mujoco_world_contact`).
+    its face. Each slot gives back its material's restitution against the robot's (the world's
+    combine rule; Jolt's max by default), at least the 4.8% the 2 ms step leaves (docs/MUJOCO.md
+    "Contact with the world"). On a client, a peer's avatar (a kinematic body there, moved to the
+    relay's poses) is met as the relay has it: dynamic, of the avatar's mass, not pushed; a
+    peer's robot of the client's own model by its links, posed from the relay's joint blocks on
+    a stand-in robot (`avatar_world::set_peer_joints`). Any host can couple a MuJoCo robot to its
+    world the same way (`physics::mujoco_world_contact`).
   - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its model
     with its battery, 35 kg), standing 0.15 m over the feet so it does not rub the ground, set where
     the robot is at each drive, meeting nothing (`world::set_meets_moving` and `set_meets_statics`,

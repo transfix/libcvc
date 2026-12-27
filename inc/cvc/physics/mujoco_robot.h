@@ -159,6 +159,23 @@ struct mujoco_robot_options {
 // and reset() and restore() clear them.
 constexpr int mujoco_slot_geoms = 4;
 
+// A slot's contacts are MuJoCo's spring and damper on the overlap, let go once their force is
+// spent (a contact only pushes): the spring of MuJoCo's default contact (its time constant
+// mujoco_slot_contact_time, held to two steps), the damper set for the slot geom's restitution.
+// mujoco_contact_restitution is the share of the closing speed such a contact gives back for a
+// damping ratio zeta: exp(-zeta (pi - 2 asin zeta) / sqrt(1 - zeta^2)) below 1, exp(-2) at 1,
+// exp(-2 zeta acosh zeta / sqrt(zeta^2 - 1)) above (so a critically damped contact, MuJoCo's
+// default, gives back 13.5%). mujoco_restitution_damping is its inverse (infinite for 0). A
+// damper that takes most of the closing speed out in one step makes the contact's force that
+// step's alone (a peak of m v / dt, and a body resting on the robot jittering with it), so the
+// damping ratio is held to mujoco_slot_most_damping t / dt (a step takes out no more than about
+// 40% of the closing speed), and to no less than 1: the least restitution a robot's slots give is
+// mujoco_robot::least_restitution (5% at 2 ms).
+constexpr double mujoco_slot_contact_time = 0.02; // s
+constexpr double mujoco_slot_most_damping = 0.2;
+double mujoco_contact_restitution(double damping_ratio);
+double mujoco_restitution_damping(double restitution);
+
 enum class mujoco_slot_shape : std::uint8_t {
   none,     // an unused seat
   box,      // size: half extents
@@ -178,6 +195,10 @@ struct mujoco_slot_geom {
   // Sliding, against what it meets (it decides: its priority is the highest). Below 0.02 it
   // slides without friction (MuJoCo's condim 1: a cone that narrow is not one MuJoCo can solve).
   double friction = 1.0;
+  // Bouncing, against what it meets (it decides too): the share of the closing speed along the
+  // normal its contacts give back, 0 to 1, as a material's restitution; no less than
+  // mujoco_robot::least_restitution (above).
+  double restitution = 0.0;
 };
 
 struct mujoco_slot {
@@ -445,9 +466,22 @@ public:
   // with it (the angular is in body axes, and stays). The books take the move as no work: the
   // energy it starts from moves with the robot's. Without a free joint, nothing.
   void move_base(const vec3 &by, double turn);
+  // The robot's coordinates and velocities (nq() and nv() of them, in qpos() and qvel()'s order;
+  // QVEL empty: at rest) set as they are, the slots kept, no step taken: a pose for its kinematics
+  // (link, body_position, bounds), such as a client's stand-in for another's robot. The books take
+  // it as no work, as move_base. Throws cvc::physics_error for the wrong counts or values that are
+  // not finite.
+  void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel = {});
+  // Where the floating base's coordinates are in qpos() (7: its position, then its rotation w, x,
+  // y, z) and its velocities in qvel() (6: linear, world, then angular, body axes); -1 without a
+  // free joint.
+  int base_qpos() const;
+  int base_qvel() const;
 
   // --- contact slots (mujoco_robot_options::contact_slots) ------------------------------------
   int contact_slots() const;
+  // The least restitution a slot's contacts give at this timestep (mujoco_slot_contact_time).
+  double least_restitution() const;
   // Slot k becomes S from the next step on, its push begun again. Throws std::out_of_range for a
   // slot that is not there, and cvc::physics_error for a slot without a geom, a model geom that
   // is not the model's, or values that are not finite.

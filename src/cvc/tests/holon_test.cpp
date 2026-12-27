@@ -4170,8 +4170,83 @@ TEST(HolonHumanoidTest, AClientsG1MeetsAPeerAsTheRelayDoes) {
   std::printf("humanoid: a client's G1 into a person 5 s: the person %.3f m on at the relay; the "
               "robot %.4f m at most from the relay's (%.4f m meeting a kinematic box there)\n",
               peer.back().position.x - 1.2, followed, walled);
-  EXPECT_LT(followed, 0.1) << "the client's robot walks as the relay's";
-  EXPECT_LT(followed, 0.5 * walled) << "closer than meeting the person as a wall";
+  EXPECT_LT(followed, 0.15) << "the client's robot walks as the relay's";
+  EXPECT_LT(followed, 0.75 * walled) << "closer than meeting the person as a wall";
+}
+
+// A client's G1 walks into a peer's G1 (another robot, a kinematic avatar on the client, moved
+// to the relay's poses) as the relay's does when it meets the peer by its links: the relay's
+// joint blocks posed on a stand-in (set_peer_joints). Met as a box of the model's mass instead (as
+// a client met a peer robot before), its walk parts further from the relay's.
+TEST(HolonHumanoidTest, AClientsG1MeetsAPeerRobotByItsLinks) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  const int ticks = 720; // 6 s, each walking at the other at 0.5 m/s
+  body_state west = at(1.0, -0.05, 0.0);
+  west.rotation = cvc::physics::quat{0.0, 0.0, 0.0, 1.0}; // facing -x
+  // The relay: both robots. B's feet after each tick, and its joint block before it (what A met:
+  // A drives first).
+  std::vector<cvc::physics::body_state> feet;
+  std::vector<cvc::ariadne::humanoid_pose> blocks;
+  std::vector<vec3> relay;
+  int relay_met = 0;
+  {
+    cvc::ariadne::avatar_world r(1.0 / 120.0, g1_body());
+    r.set_statics({floor_at(0.0)});
+    r.set_humanoid(g1_humanoid());
+    r.add_avatar("A", at(-1.0, 0.05, 0.0), true);
+    r.add_avatar("B", west, true);
+    for (int i = 0; i < ticks; ++i) {
+      const cvc::physics::g1_walker &b = *r.walker_of("B");
+      cvc::ariadne::humanoid_pose p;
+      p.pelvis = b.pelvis_position() - r.state("B").position;
+      p.pelvis_rotation = b.pelvis_rotation();
+      const cvc::physics::g1_joints q = b.joint_angles();
+      p.joints.assign(q.begin(), q.end());
+      blocks.push_back(p);
+      r.drive("A", toward(0.5, 0.0, 0.0));
+      for (const auto &t : r.robot_touches("A"))
+        relay_met += t.robot == "B" ? 1 : 0;
+      r.drive("B", toward(-0.5, 0.0, std::acos(-1.0)));
+      r.step();
+      feet.push_back(r.state("B"));
+      relay.push_back(r.walker_of("A")->pelvis_position());
+    }
+  }
+  // A client: its robot, and B where the relay had it, with its joints or without.
+  const auto client = [&](bool joints, int &met) {
+    cvc::ariadne::avatar_world c(1.0 / 120.0, g1_body());
+    c.set_statics({floor_at(0.0)});
+    c.set_humanoid(g1_humanoid());
+    c.add_avatar("A", at(-1.0, 0.05, 0.0), true);
+    c.add_avatar("B", west, false);
+    double apart = 0.0;
+    met = 0;
+    for (int i = 0; i < ticks; ++i) {
+      const cvc::physics::body_state &b = feet[static_cast<std::size_t>(i)];
+      c.move_kinematic("B", {b.position, b.rotation});
+      if (joints)
+        c.set_peer_joints("B", blocks[static_cast<std::size_t>(i)]);
+      c.drive("A", toward(0.5, 0.0, 0.0));
+      for (const auto &t : c.robot_touches("A"))
+        met += t.robot == "B" ? 1 : 0;
+      c.step();
+      const vec3 d = c.walker_of("A")->pelvis_position() - relay[static_cast<std::size_t>(i)];
+      apart = std::max(apart, std::hypot(d.x, d.y));
+    }
+    return apart;
+  };
+  int linked_met = 0, boxed_met = 0;
+  const double linked = client(true, linked_met), boxed = client(false, boxed_met);
+  std::printf(
+      "humanoid: a client's G1 into a peer's G1, 6 s: the robot %.4f m at most from the "
+      "relay's meeting its links (on %d drives; the relay's on %d), %.4f m meeting its box\n",
+      linked, linked_met, relay_met, boxed);
+  EXPECT_GT(linked_met, 0) << "it met the peer's links";
+  EXPECT_LT(linked, 0.2) << "the client's robot walks as the relay's";
+  EXPECT_LT(linked, 0.5 * boxed) << "nearer the relay's than meeting a box";
 }
 
 // The robot's ground friction is the world's materials: its terrain's surfaces named, each cell

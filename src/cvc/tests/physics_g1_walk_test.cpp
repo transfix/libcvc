@@ -1638,6 +1638,44 @@ mujoco_slot flying_box(const vec3 &p, const vec3 &half, double mass, const vec3 
 // walks as without them. Not to the bit: MuJoCo's solver scales its tolerance by the model's
 // dofs and mean inertia, which the slots' parked bodies change, so the two runs part by
 // rounding, and the policy keeps them together.
+// A stand-in posed as a walking G1 is (g1_walker::pose, a client's for a peer's robot): every link
+// where the robot's is, with the robot's apparent mass and inertia (they hang on the pose alone),
+// and its velocity where the robot's moves with its pelvis alone (the stand-in's joints are at
+// rest).
+TEST(G1Contact, AStandInPosedAsAG1HasItsLinks) {
+  NEED_WALKER();
+  g1_walker g1(g1_on(nullptr));
+  g1.set_command(0.5, 0.0, 0.3);
+  for (int i = 0; i < 100; ++i) // 2 s, mid-stride
+    g1.step();
+  g1_walker stand_in(g1_on(nullptr));
+  stand_in.pose(g1.pelvis_position(), g1.pelvis_rotation(), g1.joint_angles(),
+                g1.robot().base_velocity());
+  mujoco_robot &a = g1.robot(), &b = stand_in.robot();
+  ASSERT_EQ(a.bodies(), b.bodies());
+  const auto length = [](const vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); };
+  double where = 0.0, mass = 0.0, inertia = 0.0;
+  int links = 0;
+  for (int body = 1; body < a.bodies() - a.contact_slots(); ++body) {
+    const mujoco_link x = a.link(body), y = b.link(body);
+    where = std::max(where, length(x.position - y.position));
+    mass = std::max(mass, std::fabs(x.mass - y.mass) / x.mass);
+    if (x.inertia > 0.0)
+      inertia = std::max(inertia, std::fabs(x.inertia - y.inertia) / x.inertia);
+    EXPECT_EQ(x.geoms.size(), y.geoms.size());
+    ++links;
+  }
+  std::printf("g1 stand-in: %d links, at most %.2e m from the robot's, apparent mass %.2e and "
+              "inertia %.2e off (relative)\n",
+              links, where, mass, inertia);
+  EXPECT_LT(where, 1e-9);
+  EXPECT_LT(mass, 1e-9);
+  EXPECT_LT(inertia, 1e-9);
+  EXPECT_LT(length(b.base_velocity() - a.base_velocity()), 1e-9) << "moving with the pelvis";
+  EXPECT_LT(length(b.base_spin()), 1e-12) << "not turning";
+  EXPECT_LT(length(stand_in.pelvis_position() - g1.pelvis_position()), 1e-12);
+}
+
 TEST(G1Contact, EmptySlotsLeaveTheWalkAsItWas) {
   NEED_WALKER();
   std::vector<vec3> path[2];
@@ -1676,9 +1714,10 @@ TEST(G1Contact, EmptySlotsLeaveTheWalkAsItWas) {
 }
 
 // A 5 kg box thrown at a standing G1's chest at 3 m/s: what the robot's contacts gave the box
-// (slot_push) is the box's change of momentum (it is weightless and meets nothing else). MuJoCo's
-// contacts are critically damped (no restitution), so it does not bounce: it is stopped against
-// the robot and goes on at the robot's speed, and the robot is pushed back.
+// (slot_push) is the box's change of momentum (it is weightless and meets nothing else). Its
+// restitution is 0, so its contacts give back the least the step leaves (mujoco_robot::
+// least_restitution): it is stopped against the robot and goes on near the robot's speed, and the
+// robot is pushed back.
 TEST(G1Contact, ABoxThrownAtAG1IsStopped) {
   NEED_WALKER();
   g1_walker_options o = g1_on(nullptr);

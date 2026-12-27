@@ -899,8 +899,9 @@ std::vector<outside_body> world::bodies_in(const vec3 &lo, const vec3 &hi) const
       o.id = id;
       o.motion = kv.second.motion;
       o.material = kv.second.settings.material;
-      o.friction =
-          o.material < _impl->materials.size() ? _impl->materials[o.material].friction : 0.0;
+      const bool known = o.material < _impl->materials.size();
+      o.friction = known ? _impl->materials[o.material].friction : 0.0;
+      o.restitution = known ? _impl->materials[o.material].restitution : 0.0;
       o.group = kv.second.group;
       out.push_back(o);
     }
@@ -918,8 +919,11 @@ std::vector<static_face> world::static_faces(const vec3 &lo, const vec3 &hi,
     return out;
   guarded([&] { _impl->be->static_faces(lo, hi, max, out); });
   const std::vector<material> &mats = _impl->materials;
-  for (static_face &f : out)
-    f.friction = f.material < mats.size() ? mats[f.material].friction : 0.0;
+  for (static_face &f : out) {
+    const bool known = f.material < mats.size();
+    f.friction = known ? mats[f.material].friction : 0.0;
+    f.restitution = known ? mats[f.material].restitution : 0.0;
+  }
   return out;
 }
 

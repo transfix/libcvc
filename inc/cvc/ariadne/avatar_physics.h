@@ -18,7 +18,8 @@
 
 #include <cstdint>
 #include <cvc/algo/wind_field.h>
-#include <cvc/ariadne/avatar_sim.h> // avatar_intent
+#include <cvc/ariadne/avatar_sim.h>    // avatar_intent
+#include <cvc/ariadne/humanoid_pose.h> // a peer's joint block
 #include <cvc/physics/body.h>
 #include <cvc/physics/field.h> // field_id
 #include <cvc/physics/types.h>
@@ -612,6 +613,14 @@ public:
                         const cvc::physics::body_state &feet);
   // A kinematic avatar: arrive at this feet pose by the end of the next step.
   void move_kinematic(const std::string &pid, const cvc::physics::pose &feet);
+  // CLIENT: a followed peer's robot's joints, its joint block as the relay sent it. A robot of its
+  // model here meets the peer by its links, as the relay meets another robot's: each with its own
+  // geoms, its apparent mass and inertia, posed as the block says on the peer's feet where they
+  // are now (a stand-in robot of the model, posed and never stepped), moving with the feet, and
+  // not pushed (the relay does that). Without a block, or with one of another skeleton or for a
+  // peer of another model, it meets the peer's box. Ignored for a dynamic avatar. Throws
+  // std::out_of_range for an unknown pid.
+  void set_peer_joints(const std::string &pid, const humanoid_pose &pose);
   // A dynamic avatar's mass (kg, > 0) from the next step on, and the water it displaces with it
   // (avatar_displacement); it survives set_statics. A kinematic avatar has no mass (a no-op).
   void set_mass(const std::string &pid, double kg);
@@ -679,6 +688,8 @@ private:
     std::vector<std::pair<cvc::physics::vec3, cvc::physics::vec3>> ghost_boxes;
     // Its own kind (set_kind), null for the world's.
     std::shared_ptr<const avatar_kind> own;
+    // A followed peer's robot's joints (set_peer_joints), null for none.
+    std::shared_ptr<const humanoid_pose> peer_joints;
   };
   const avatar_kind &kind_of(const avatar &a) const { return a.own ? *a.own : _kind; }
   const avatar_energy_policy &energy_of(const avatar &a) const {
@@ -720,13 +731,18 @@ private:
   // the steps, what it did to each, given back.
   void fill_slots(avatar &a, int steps, cvc::physics::mujoco_world_contact &c);
   void give_back(avatar &a, cvc::physics::mujoco_world_contact &c);
-  // The other robots' links fill_slots offered (a candidate's tag is its index).
+  // The other robots' links fill_slots offered (a candidate's tag is its index); a followed peer's
+  // (set_peer_joints) has no robot here to push.
   struct link_use {
     avatar *robot = nullptr;
     std::string pid;
     int link = -1;
   };
   std::vector<link_use> _links;
+  // The stand-in a client poses a followed peer's robot on (set_peer_joints), of model
+  // _puppet_model; never stepped.
+  std::shared_ptr<cvc::physics::g1_walker> _puppet;
+  std::string _puppet_model;
   // Robot A stood somewhere afresh: what overlaps it now becomes its ghosts (with STATICS, the
   // static bodies too).
   void ghost_overlaps(avatar &a, bool statics = false);

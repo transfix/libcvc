@@ -1082,6 +1082,16 @@ void avatar_world::move_kinematic(const std::string &pid, const ph::pose &feet) 
       bid(a.id), feet.position + ph::vec3{0.0, 0.0, 0.5 * kind_of(a).body.height}, feet.rotation);
 }
 
+void avatar_world::set_peer_joints(const std::string &pid, const humanoid_pose &pose) {
+  avatar &a = _avatars.at(pid);
+  if (a.dynamic)
+    return;
+  if (pose.skeleton != "g1" || pose.joints.size() != static_cast<std::size_t>(ph::g1_joint_count))
+    a.peer_joints.reset();
+  else
+    a.peer_joints = std::make_shared<const humanoid_pose>(pose);
+}
+
 void avatar_world::set_mass(const std::string &pid, double kg) {
   avatar &a = _avatars.at(pid);
   if (!a.dynamic || a.g1) // a kinematic box has no mass; a robot's is its model's
@@ -1342,10 +1352,12 @@ void avatar_world::fill_slots(avatar &a, int steps, ph::mujoco_world_contact &c)
   const ph::vec3 v = r.base_velocity();
 
   // The robots' proxies are left out (each robot is met as itself, below). A client's peers (the
-  // kinematic avatars it follows) are met as the relay has them: dynamic, of the avatar's mass (a
-  // robot of this one's model, of the model's), and not pushed here (the relay does that).
+  // kinematic avatars it follows) are met as the relay has them: a robot of this one's model whose
+  // joints the relay sent by its links (below), any other dynamic, of the avatar's mass (a robot
+  // of this one's model, of the model's), and not pushed here (the relay does that).
   std::set<std::uint32_t> proxies;
   std::map<std::uint32_t, double> followed; // body: mass
+  std::vector<std::string> posed;           // peers met by their links
   const std::string &model = kind_of(a).humanoid.model;
   for (const auto &kv : _avatars) {
     const avatar &b = kv.second;
@@ -1353,7 +1365,13 @@ void avatar_world::fill_slots(avatar &a, int steps, ph::mujoco_world_contact &c)
       proxies.insert(b.id);
     } else if (!b.dynamic) {
       const avatar_humanoid &bh = kind_of(b).humanoid;
-      followed[b.id] = bh.on && bh.model == model ? r.mass() : b.mass;
+      const bool same = bh.on && bh.model == model;
+      if (same && b.peer_joints) {
+        proxies.insert(b.id);
+        posed.push_back(kv.first);
+      } else {
+        followed[b.id] = same ? r.mass() : b.mass;
+      }
     }
   }
   const std::uint32_t group = _world->collision_group(bid(a.id));
@@ -1405,32 +1423,10 @@ void avatar_world::fill_slots(avatar &a, int steps, ph::mujoco_world_contact &c)
   std::vector<ph::mujoco_slot_candidate> found;
   c.gather(steps, found);
 
-  // Other robots that have not driven yet this tick: their links, each with its own geoms, its
-  // apparent mass and inertia, held up by the robot's joints (weightless here). Whatever drives
-  // later this tick leaves this one out, so each pair is met once a tick.
-  const std::uint64_t tick = _world->tick();
-  std::string self;
-  for (const auto &kv : _avatars)
-    if (&kv.second == &a)
-      self = kv.first;
-  for (auto &kv : _avatars) {
-    avatar &b = kv.second;
-    if (&b == &a || !b.g1 || !b.dynamic || b.drive_tick == tick)
-      continue;
-    ph::mujoco_robot &rb = b.g1->robot();
-    ph::vec3 blo, bhi;
-    rb.bounds(blo, bhi);
-    if (a.ghost_robots.count(kv.first) || b.ghost_robots.count(self)) {
-      if (boxes_meet(lo, hi, blo, bhi))
-        continue; // set into each other: apart first
-      a.ghost_robots.erase(kv.first);
-      b.ghost_robots.erase(self);
-    }
-    const double sweep = length(rb.base_velocity() - v) * T + kSlotSkin;
-    const ph::vec3 sw{sweep, sweep, sweep};
-    if (!boxes_meet(lo - sw, hi + sw, blo, bhi))
-      continue;
-    const bool same = kind_of(b).humanoid.model == model;
+  // Robot RB's links (its avatar OWNER's, null for a client's stand-in for a peer's robot), each
+  // with its own geoms (SAME: of this robot's model), its apparent mass and inertia, held up by
+  // the robot's joints (weightless here).
+  const auto links = [&](ph::mujoco_robot &rb, bool same, avatar *owner, const std::string &pid) {
     for (int body = 1; body < rb.bodies() - rb.contact_slots(); ++body) {
       ph::mujoco_link l = rb.link(body);
       if (l.geoms.empty() || !(l.mass > 0.0))
@@ -1464,11 +1460,59 @@ void avatar_world::fill_slots(avatar &a, int steps, ph::mujoco_world_contact &c)
       s.ground = false;
       k.mass = l.mass;
       k.com = l.com;
-      k.give = false; // its push goes to its robot's next drive (give_back)
+      k.give = false; // its push goes to its robot's next drive (give_back), if it has one here
       k.tag = static_cast<int>(_links.size());
-      _links.push_back({&b, kv.first, body});
+      _links.push_back({owner, pid, body});
       found.push_back(k);
     }
+  };
+  const auto close_by = [&](ph::mujoco_robot &rb, ph::vec3 &blo, ph::vec3 &bhi) {
+    rb.bounds(blo, bhi);
+    const double sweep = length(rb.base_velocity() - v) * T + kSlotSkin;
+    const ph::vec3 sw{sweep, sweep, sweep};
+    return boxes_meet(lo - sw, hi + sw, blo, bhi);
+  };
+
+  // Other robots that have not driven yet this tick. Whatever drives later this tick leaves this
+  // one out, so each pair is met once a tick.
+  const std::uint64_t tick = _world->tick();
+  std::string self;
+  for (const auto &kv : _avatars)
+    if (&kv.second == &a)
+      self = kv.first;
+  for (auto &kv : _avatars) {
+    avatar &b = kv.second;
+    if (&b == &a || !b.g1 || !b.dynamic || b.drive_tick == tick)
+      continue;
+    ph::mujoco_robot &rb = b.g1->robot();
+    ph::vec3 blo, bhi;
+    rb.bounds(blo, bhi);
+    if (a.ghost_robots.count(kv.first) || b.ghost_robots.count(self)) {
+      if (boxes_meet(lo, hi, blo, bhi))
+        continue; // set into each other: apart first
+      a.ghost_robots.erase(kv.first);
+      b.ghost_robots.erase(self);
+    }
+    if (close_by(rb, blo, bhi))
+      links(rb, kind_of(b).humanoid.model == model, &b, kv.first);
+  }
+
+  // A client's peers of this model whose joints the relay sent: each on the stand-in, posed on its
+  // feet where they are now, moving with them.
+  for (const std::string &pid : posed) {
+    const avatar &b = _avatars.at(pid);
+    const ph::body_state feet = state(pid);
+    if (!_puppet || _puppet_model != model) {
+      _puppet = make_walker(kind_of(a).humanoid, feet);
+      _puppet_model = model;
+    }
+    const humanoid_pose &p = *b.peer_joints;
+    ph::g1_joints q{};
+    std::copy(p.joints.begin(), p.joints.end(), q.begin());
+    _puppet->pose(feet.position + p.pelvis, p.pelvis_rotation, q, feet.linear_velocity);
+    ph::vec3 blo, bhi;
+    if (close_by(_puppet->robot(), blo, bhi))
+      links(_puppet->robot(), true, nullptr, pid);
   }
   c.seat(std::move(found));
 }
@@ -1483,9 +1527,11 @@ void avatar_world::give_back(avatar &a, ph::mujoco_world_contact &c) {
     rt.contacts = t.contacts;
     if (t.tag >= 0 && t.tag < static_cast<int>(_links.size())) { // over its next drive, there
       const link_use &u = _links[static_cast<std::size_t>(t.tag)];
-      std::pair<ph::vec3, ph::vec3> &q = u.robot->queued[u.link];
-      q.first = q.first + t.impulse;
-      q.second = q.second + t.moment;
+      if (u.robot) { // a client's peer's: the relay pushes it
+        std::pair<ph::vec3, ph::vec3> &q = u.robot->queued[u.link];
+        q.first = q.first + t.impulse;
+        q.second = q.second + t.moment;
+      }
       rt.robot = u.pid;
       rt.link = u.link;
     } else { // world bodies have theirs already (mujoco_world_contact::give_back)

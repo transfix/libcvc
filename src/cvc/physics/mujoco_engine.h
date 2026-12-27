@@ -135,8 +135,11 @@ public:
   // reset(), then the base placed over `ground` heading `yaw` as at the start, its books begun
   // again.
   virtual void reset_at(const mujoco_ground &ground, double yaw) = 0;
-  // mujoco_robot::move_base.
+  // mujoco_robot::move_base, set_state (sizes checked by the facade), base_qpos and base_qvel.
   virtual void move_base(const vec3 &by, double turn) = 0;
+  virtual void set_state(const std::vector<double> &qpos, const std::vector<double> &qvel) = 0;
+  virtual int base_qpos() const = 0;
+  virtual int base_qvel() const = 0;
 
   // Contact slots (mujoco_robot's): k checked by the facade.
   virtual int slots() const = 0;

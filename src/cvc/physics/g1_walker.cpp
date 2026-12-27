@@ -343,6 +343,21 @@ g1_joints g1_walker::joint_angles() const {
   return a;
 }
 
+void g1_walker::pose(const vec3 &pelvis, const quat &rotation, const g1_joints &q,
+                     const vec3 &velocity) {
+  std::vector<double> x = _robot.qpos(); // the robot's, then the slots'
+  x.resize(static_cast<std::size_t>(_robot.nq()));
+  std::vector<double> v(static_cast<std::size_t>(_robot.nv()), 0.0);
+  const std::size_t b = static_cast<std::size_t>(_robot.base_qpos()); // the pelvis's free joint
+  const std::size_t bv = static_cast<std::size_t>(_robot.base_qvel());
+  x[b] = pelvis.x, x[b + 1] = pelvis.y, x[b + 2] = pelvis.z;
+  x[b + 3] = rotation.w, x[b + 4] = rotation.x, x[b + 5] = rotation.y, x[b + 6] = rotation.z;
+  for (int i = 0; i < g1_joint_count; ++i)
+    x[static_cast<std::size_t>(_qpos[i])] = q[i];
+  v[bv] = velocity.x, v[bv + 1] = velocity.y, v[bv + 2] = velocity.z;
+  _robot.set_state(x, v);
+}
+
 vec3 g1_walker::pelvis_position() const { return _robot.base_position(); }
 quat g1_walker::pelvis_rotation() const { return _robot.base_rotation(); }
 double g1_walker::time() const { return _robot.time(); }

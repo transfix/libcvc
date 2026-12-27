@@ -832,7 +832,14 @@ off, and never another slot. A mass of 0 is a kinematic body: 1e7 kg, held up, i
 kept off the ground, as an avatar's robot keeps one, it goes its way whatever it meets. A
 weightless slot is held up by a force against gravity (a robot's link, carried by its joints). A
 geom's friction decides its contacts (the slots' priority is the highest); under 0.02 it slides
-without friction (condim 1).
+without friction (condim 1). So does its restitution, the share of the closing speed its contacts
+give back: a slot geom's contact is MuJoCo's spring and damper on the overlap, let go once their
+force is spent (`solref` < 0: the stiffness of MuJoCo's default contact, time constant 0.02 s),
+the damper set for the restitution by that law (`mujoco_contact_restitution` and its inverse
+`mujoco_restitution_damping`: a critically damped contact, MuJoCo's default, gives back 13.5%).
+A damper that takes most of the closing speed out in one step makes the contact's force that
+step's alone (a peak of m v / dt), so it is held where a step takes out about 40% of it: the least
+restitution is `mujoco_robot::least_restitution`, 4.8% at the robots' 2 ms.
 `slot_push(k)` is what the robot's contacts did to it since it was set: their impulse (N s), its
 moment about the world's origin, the mean point of contact, the contact steps, and the largest
 total force in one step. `slot_state(k)` is where MuJoCo took it. The slots are outside the
@@ -862,7 +869,8 @@ their velocities over the steps, as many as there are slots:
 1. The world's dynamic and kinematic bodies near it (`physics::world::bodies_in`: the box its
    geoms fill, grown by 0.3 m and 20 m/s over the steps' time), each as one primitive about its
    centre of mass (a sphere, else its bounding box), its mass and inertia (Jolt's), its velocity
-   and spin, and its material's friction; a dynamic one meets the ground in MuJoCo too, a
+   and spin, and its material's friction and restitution (the restitution against the robot's,
+   0, by the world's rule: Jolt's max by default); a dynamic one meets the ground in MuJoCo too, a
    kinematic one does not.
 2. The static bodies' surfaces within 0.3 m of it (`physics::world::static_faces`): a box or a
    sphere as itself, anything else (a mesh, a hull, a terrain's cells) by its triangles, each a
@@ -871,7 +879,8 @@ their velocities over the steps, as many as there are slots:
    robot's middle (a wall's far side) is left out, so a wall thinner than the slab is met at its
    near face. A triangle that is half of a rectangle (a wall's quad) is met as that rectangle,
    both halves as one; any other as the rectangle about it on its longest side, twice its
-   area. They are kinematic, four to a slot, with their materials' friction. What lies
+   area. They are kinematic, four to a slot, with their materials' friction and restitution.
+   What lies
    on the robot's own ground (within 2 cm of `mujoco_robot::ground_height` at every corner: the
    terrain's cells, a floor) or under it is left out: MuJoCo has that ground already.
 
@@ -909,10 +918,15 @@ box, and what a touch did to its velocity in the last step comes back as a push 
 What the relay runs, a client predicting its own robot runs too, on its own world (the bodies it
 has there). Its peers there are kinematic avatars it moves to the relay's poses; its robot meets
 each as the relay's meets it: a dynamic body of the avatar's mass (a robot of its own model's,
-the model's), on the ground, not pushed (the relay does that). So its replay is the relay's but
-for what its world holds otherwise, and a reconcile takes the relay's. A peer robot is a box
-there, where the relay meets its links. What other robots' drives queued on a robot is cleared
-by a restore.
+the model's), on the ground, not pushed (the relay does that). A peer's robot of its own
+model it meets by its links, as the relay does, once the relay's joint blocks for it have come
+(`avatar_world::set_peer_joints`; the holon gives each as it shows it): a stand-in robot of the
+model, posed and never stepped (`g1_walker::pose`, `mujoco_robot::set_state`), stands on the
+peer's feet where they are as the block says, and its links are taken as the relay takes another
+robot's (their own geoms, their apparent mass and inertia), moving with the feet (the stand-in's
+joints are at rest), not pushed. So its replay is the relay's but for what its world holds
+otherwise, and a reconcile takes the relay's. What other robots' drives queued on a robot is
+cleared by a restore.
 
 Measured (Windows 11, MSVC 14.44, Release; `physics_g1_walk_test`, `physics_mujoco_robot_test`,
 `holon_test`):
@@ -922,46 +936,62 @@ Measured (Windows 11, MSVC 14.44, Release; `physics_g1_walk_test`, `physics_mujo
     without them. Their parked bodies cost about 1.4 times as much per MuJoCo step (0.052 to
     0.072 ms on one run, 0.090 to 0.129 ms on a busier one).
   - Standing, with eight 3 kg boxes in slots about its feet (40 contacts in all, 8 without),
-    a step costs 2.4 to 2.8 times as much: 0.044 to 0.124 ms.
-  - A world tick of a G1 pushing a crate took 0.39 to 0.83 ms over runs.
+    a step costs 2.0 to 2.8 times as much: 0.044 to 0.124 ms, 0.158 to 0.316 on a busy run.
+  - A world tick of a G1 pushing a crate took 0.39 to 0.83 ms over runs (1.2 to 1.7 ms while
+    other builds ran).
   - A G1 walking into a static wall: 0.82 ms a world tick by the wall against 0.61 in the open
-    (1.06 against 0.82 on a busier run).
+    (1.06 against 0.82, and 1.75 against 1.54, on busier runs).
+- **Restitution.** A weightless 1 kg sphere in a slot dropped onto the floor at 2 m/s leaves it
+  at 0.304, 0.625 and 0.912 of that speed for restitutions 0.3, 0.6 and 0.9, and at 0.044 for 0
+  (the least the 2 ms step leaves is 0.048 by the law).
 - **A box thrown at the chest.** A 5 kg box at 3 m/s at a standing G1's chest: the impulse its
-  contacts gave the box (13.70 N s) is the box's change of momentum to 1e-6, with a peak force of
-  931 N. The pelvis goes 0.19 m back. MuJoCo's contacts are critically damped, so the box is
-  stopped, not bounced.
+  contacts gave the box (13.75 N s) is the box's change of momentum to 1e-6, with a peak force of
+  1690 N. The pelvis goes 0.19 m back. Its material's restitution is 0, so it gives back the
+  least: the box is stopped.
 - **A kinematic wall** (a slot of no mass, kept off the ground) at 0.5 m/s goes on at exactly
   0.5 m/s, pushing the robot 0.30 m back.
-- **A frictionless car into a G1.** 1200 kg at 6 m/s: 414 N s on the car, a peak of 18.4 kN,
-  and the robot thrown 1.5 m in 0.3 s. Friction under 0.02 is a frictionless contact (condim 1),
+- **A frictionless car into a G1.** 1200 kg at 6 m/s: 332 N s on the car, a peak of 26.4 kN,
+  and the robot thrown 1.45 m in 0.3 s. Friction under 0.02 is a frictionless contact (condim 1),
   because MuJoCo's pyramidal cone regularizes its edges by 2 mu^2 R, and near mu = 0 that solve
   ran away.
-- **A Humvee into a G1.** The Humvee is a Jolt vehicle coasting at 5 m/s. It ends at 4.19 m/s,
-  against 4.51 m/s alone: 909 N s on the chassis, peak 10.9 kN. The G1 falls and stands again in
-  its path, and is hit again. The vehicle's step reports the touch as a contact.
-- **A crate.** A G1 walking at 0.4 m/s pushes an 8 kg crate (friction 0.4) 1.76 m in 6 s: it
-  touches it on 398 of 720 ticks, giving 148 N s east, peak 603 N, and keeps its feet.
-- **Two G1s.** Walking into each other at 0.5 m/s, their pelvises come no closer than 0.319 m
-  and never cross. The robot that drives first met the pair on 1494 drives and gave the other
-  158.6 N s (peak 522 N); the other never met it in the same tick.
+- **A Humvee into a G1.** The Humvee is a Jolt vehicle coasting at 5 m/s. It ends at 4.26 m/s,
+  against 4.51 m/s alone: 711 N s on the chassis, peak 21.2 kN. The G1 is thrown 7.2 m and falls.
+  The vehicle's step reports the touch as a contact.
+- **A crate.** A G1 walking at 0.4 m/s pushes an 8 kg crate (friction 0.4) 2.67 m in 6 s while
+  walking 3.21 m itself: it touches it on 295 of 720 ticks, giving 148 N s east, peak 888 N, and
+  keeps its feet.
+- **Two G1s.** Walking into each other at 0.5 m/s, their pelvises come no closer than 0.309 m
+  and never cross. The robot that drives first met the pair on 1161 drives and gave the other
+  128.5 N s (peak 1028 N); the other never met it in the same tick.
 - **Walls.** A G1 walking east at 0.6 m/s stops with its pelvis at 1.813 m short of a box wall
   whose face is at 2 m (in the open it walks 4.97 m in the 8 s). A mesh wall there (one quad, its
   two triangles met as one box) stops it at the same 1.813 m: its contacts with the wall lie at
-  x <= 2.002 m, and it gives the wall 134 N s over 247 ticks.
+  x <= 2.001 m, and it gives the wall 137 N s over 252 ticks.
 - **A Go2 in a Jolt world** (`mujoco_world_contact`, no avatar):
-  - A 3 kg crate dropped on its back comes to rest on it (0.108 m over the base, 0.02 m/s). Over
-    the next second its slot gives the crate 29.42 N s up, its weight times the second, and the
-    feet carry 183 N, the robot's 149 N and the crate's 29 N.
-  - A 2 kg ball thrown across it at 4 m/s is stopped (-0.09 m/s after): the impulse the slot gave
-    it, -7.882 N s, is its change of momentum over those ticks; peak 732 N.
+  - A 3 kg crate dropped on its back comes to rest on it (0.108 m over the base, riding it at
+    0.03 m/s as the Go2 sags). Over the next second its slot gives the crate 29.42 N s up, its
+    weight times the second, and the feet carry 178.6 N on the mean of every step, the robot's
+    149.2 N and the crate's 29.4 N.
+  - A 2 kg ball thrown across it at 4 m/s is stopped (-0.06 m/s after): the impulse the slot gave
+    it, -7.885 N s, is its change of momentum over those ticks; peak 1438 N.
+  - A ball of restitution 0.8 thrown at its base at 4 m/s comes off it at 0.36 of the speed it
+    met it at, after 10 ticks touching; of restitution 0, it does not part. The legs give under
+    it, so the robot as a whole gives back less than the contact.
   - Pushed at 60 N on ice (mu 0.1) into a wall whose face is at x = 0.45, it touches the wall at
-    x <= 0.452, a box wall or a mesh wall 4 cm thick alike (its base at 0.113 and 0.114); without
+    x <= 0.451, a box wall or a mesh wall 4 cm thick alike (its base at 0.113); without
     the statics in its slots it slides on to 1.36. Were the mesh wall's far face met too, its slab
     would stand out of the near face: it held the Go2 0.19 m short (touching at x <= 0.263).
 - **A client's G1 and a peer.** A client predicts its G1 walking into a person 1.2 m ahead, the
   person a kinematic avatar there moved to the relay's poses (the person's own drive holds it
-  still at the relay). Its pelvis stays within 0.057 m of the relay's; meeting a kinematic box in
-  the person's place instead, as a client did before, it parts from the relay's by 0.247 m.
+  still at the relay). Its pelvis stays within 0.104 m of the relay's (0.057 m before the slots
+  took restitution); meeting a kinematic box in the person's place instead, it parts from the
+  relay's by 0.193 m.
+- **A client's G1 and a peer's G1.** The two walk into each other at 0.5 m/s; the client has the
+  other robot as a kinematic avatar moved to the relay's poses, with the relay's joint blocks.
+  A stand-in posed from a walking G1's joints has every link where the robot's is, with its
+  apparent mass and inertia, exactly. Meeting the peer by its links, the client's pelvis stays
+  within 0.118 m of the relay's (it met them on 795 drives, the relay on 1161); meeting the peer
+  as a box of the model's mass, as a client did before, it parts by 1.80 m.
 
 ### Ground friction
 
@@ -1069,10 +1099,11 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   other triangle as the rectangle about it (twice its area), a face 0.3 m thick behind it, and
   only from its front. A mesh with many small faces near the robot can fill its slots (four faces to a slot; the
   nearest are met).
-- **A peer robot on a client.** A client meets a peer's robot as a box of the model's mass; the
-  relay meets its links.
-- **Restitution.** MuJoCo's contacts are critically damped (`solref` 0.02, 1): a slot's body
-  never bounces off the robot, whatever its material's restitution in Jolt.
+- **A peer robot's joint speeds on a client.** A client's stand-in for a peer's robot moves with
+  the peer's feet; its limbs are where the joint block puts them, at rest in their joints.
+- **Hard contacts.** MuJoCo's contact is soft (its time constant 0.02 s): it lasts tens of
+  milliseconds, long enough for the robot's own servos to act in it, so a robot as a whole gives
+  back less than its contacts' restitution.
 - **The gym itself.** The binding gives a gym's `reset` / `step` and readouts. A scenario
   registry (push recovery first), observation and reward conventions, and C-PHAST as the
   planning baseline come with the lab.

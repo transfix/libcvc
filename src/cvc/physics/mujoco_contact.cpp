@@ -83,6 +83,20 @@ void corners(const vec3 &centre, const quat &q, const vec3 &half, vec3 (&out)[8]
         out[k++] = centre + qrot(q, vec3{i * half.x, j * half.y, l * half.z});
 }
 
+// A body's restitution against the robot's, as the world combines two (the robot taken as the
+// default material: restitution 0).
+double against_robot(combine_rule rule, double r) {
+  r = std::min(1.0, std::max(0.0, r));
+  switch (rule) {
+  case combine_rule::max:
+    return r;
+  case combine_rule::average:
+    return 0.5 * r;
+  default: // product, min, geometric mean: 0
+    return 0.0;
+  }
+}
+
 // The part of polygon P inside the box [lo, hi] (Sutherland-Hodgman, plane by plane).
 std::vector<vec3> clip(std::vector<vec3> p, const vec3 &lo, const vec3 &hi) {
   for (int axis = 0; axis < 3 && !p.empty(); ++axis)
@@ -176,6 +190,7 @@ void mujoco_world_contact::gather(int steps, std::vector<mujoco_slot_candidate> 
   if (_r.contact_slots() <= 0 || steps <= 0)
     return;
   const double T = steps * _r.timestep();
+  const combine_rule bounce = _w.config().restitution;
   vec3 lo, hi;
   _r.bounds(lo, hi);
   const vec3 v = _r.base_velocity();
@@ -207,6 +222,7 @@ void mujoco_world_contact::gather(int steps, std::vector<mujoco_slot_candidate> 
     }
     // Its material against the robot's: its friction decides (the slots' priority is highest).
     g.friction = std::max(0.0, o.friction);
+    g.restitution = against_robot(bounce, o.restitution);
     const quat inv = qconj(o.rotation);
     s.mass = o.motion == motion_type::dynamic ? o.mass : 0.0;
     // A kinematic body goes its way, over the ground or through it, as in the world.
@@ -254,6 +270,7 @@ void mujoco_world_contact::gather(int steps, std::vector<mujoco_slot_candidate> 
     mujoco_slot &s = c.slot;
     mujoco_slot_geom &g = s.geoms[0];
     g.friction = std::max(0.0, f.friction);
+    g.restitution = against_robot(bounce, f.restitution);
     s.mass = 0.0; // it does not give
     s.ground = false;
     vec3 flo, fhi;
