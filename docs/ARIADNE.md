@@ -5304,7 +5304,9 @@ has loaded, or when it failed, nothing is drawn behind the content.
     40%, and the text is drawn in the terminal's own foreground unless the document coloured it.
     So text stays readable on any picture. Pixel protocols can't put text over pixels (Kitty's
     pictures are themselves cells, and Sixel and iTerm draw over the cells), so `behind` is
-    half-blocks whatever `--graphics` says.
+    half-blocks whatever `--graphics` says. A canvas's `background:` is not a container's: it is
+    the bottom of the canvas's own picture (§5.33), in pixels where the terminal has them, and its
+    texts' cells are left out of the picture.
   - **`banner`** draws the picture as a row `banner_rows` tall above the content instead, at full
     strength, and in Kitty, Sixel or iTerm pixels where the terminal has them (from the second
     frame, once the row's width is known).
@@ -5746,8 +5748,9 @@ own command line's argument (§5.6, *A mounted document's own command line*): a 
 mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
-`AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
-`net` in `requires:`.
+`AriRuntime.enable_net_allow([...])` in Python). A relay's server document is no different:
+`arisrv --doc server.ari --net-allow https://cvcpkg.org` (arisrvx too) turns it on for that
+document only. A document that loads from the network lists `net` in `requires:`.
 
 **cvcpkg packages.** For a `cvcpkg://` source the host:
 1. asks the registry (`CVCPKG_URL`, else `https://cvcpkg.org`) for the package's newest
@@ -8168,8 +8171,13 @@ to `at`. An application in a sandbox gets at most 2000 writes a frame through th
 
 **Speed.** The canvas reads again only the shapes that were written since the last frame, and
 builds again only those whose drawing changed: a shape whose `translate` alone changed is moved,
-not built again. Without a canvas of its own a backend draws the text form: the label, its size
-and count, and a line for each shape with a `tip` or a text, which picks that shape.
+not built again. A terminal (FTXUI, tvision's windows, `ari.html`) draws it as a picture,
+rasterized again only when what it shows changed: half-blocks, two pixels a cell, or the
+terminal's own pixels with kitty, Sixel or iTerm. Its texts are cells, in their styles, each line
+on the row it is hit on; a column is 8 canvas px and a row as many as keep a px square (16 on a
+cell twice as tall as wide). A press is hit at its cell's middle. Without colour, or with
+`terminal: text`, a backend draws the text form: the label, its size and count, and a line for
+each shape with a `tip` or a text, which picks that shape.
 
 ## 6. Composition: include / import / load
 
@@ -9487,6 +9495,8 @@ planted link's writability, which `wire_holes` set from the mode.
 channels:
   - telemetry                      # bare name — private to this document
   - { channel: alerts, global: true }   # reachable app-root as /alerts
+  - { channel: jobs, capacity: 256, full: wait }    # a writer waits for room (§8.3)
+  - { channel: frames, capacity: 4MiB, full: drop } # bytes; the oldest stay, the newest drop
 lint:
   channels: strict                 # strict | warn | off  (default: strict when a channels: block is present)
   quiet: false
@@ -9512,6 +9522,37 @@ Both key off `lint.channels`:
 > not its `shared` flag (`shared` is documentation/intent for what a mount *may* be
 > granted; `global` is what actually lives at app-root). The reference host and
 > `AriRuntime` both key on `global`.
+
+### 8.3 Capacity, full policy and end
+
+A channel holds what is sent to it until a receiver takes it. Without a policy it holds 1024
+messages and drops a message past that, as it always has, and keeps no other state. A
+`channels:` entry with `capacity:` or `full:` gives it a policy
+([ARIADNE_SPEC.md](ARIADNE_SPEC.md) §8.1, §11.6; [`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h)):
+
+- `capacity:` counts messages, or payload bytes with a unit (`64KiB`). An empty channel takes any
+  one message, so a large one still passes, alone.
+- `full: drop` drops a message that finds no room, and counts it; `refuse` gives the sender
+  `{status "error" reason "full"}`; `wait` makes the sender wait, in the order the senders came,
+  until a receive makes room. `(ps)` shows such a sender waiting on `send <channel>`. An action
+  waits at most what is left of `ariadne.limits.action_max_time`, then it ends as the time limit
+  ends an action (`time_limit_exceeded`), so a writer nobody reads can't hold the action lane.
+- `(msg-close ch [code [reason]])` ends a channel, with `room-stream-close`'s codes. Receivers
+  drain what was queued; then `msg-recv` gives nil after `done` and raises `RuntimeError` with the
+  code and reason after any other code. A close wakes every program waiting on the channel, in
+  any execution group, and a later send gives `{status "error" reason "closed"}`. A reload or an
+  unload of the document opens its channels again.
+- `(msg-stats ch)` gives the queue, the policy, the counts (sent, dropped, refused, waited) and
+  the end.
+
+A document's policies are declared when it loads, to the scheduler that keeps its channels, the
+one of the document's group (a `global:` channel's, the app root's). So a channel its programs
+only receive on, or that only the host posts to, holds its policy from the load. Only a program's
+send is refused or made to wait. A host's
+post, or a send from another execution group, can't wait, so on a full channel it is dropped and
+counted. A document whose channels have a policy or an end can't be moved to another process
+yet (SH17's move refuses it, naming the channel): carrying them is the codec part of IO-1
+([ARIADNE_STDIO.md](roadmap/ARIADNE_STDIO.md) 6.2).
 
 ---
 
