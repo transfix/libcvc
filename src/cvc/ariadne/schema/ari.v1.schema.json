@@ -270,7 +270,18 @@
                 "properties": {
                   "channel": {"$ref": "#/$defs/string"},
                   "shared": {"$ref": "#/$defs/flag"},
-                  "global": {"$ref": "#/$defs/flag"}
+                  "global": {"$ref": "#/$defs/flag"},
+                  "capacity": {
+                    "anyOf": [
+                      {"type": "integer", "minimum": 1, "maximum": 1048576},
+                      {"type": "string", "pattern": "^\\s*[0-9]+\\s*(B|KiB|MiB|GiB)?\\s*$"}
+                    ],
+                    "description": "How much the channel holds: messages, or bytes with a unit (B, KiB, MiB, GiB)."
+                  },
+                  "full": {
+                    "enum": ["drop", "refuse", "wait"],
+                    "description": "What a send finds when the channel is full: dropped, refused, or the sender waits."
+                  }
                 },
                 "required": ["channel"],
                 "patternProperties": {"^x-": true},

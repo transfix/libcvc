@@ -2515,6 +2515,11 @@ the host.
 - **`nil`.** A `nil` `expected` matches a node that is absent or `""`. A `nil` new value stores
   `""`. Other scalars are compared and stored as `state-set` stores them (`10` as `"10"`). A list
   or dict is a `TypeError`.
+- **Types.** A typed node keeps its type when the new text is that type's stored form, so an
+  `int` counter stays an `int` after `state-incr`; otherwise it becomes text. A bool is compared
+  and stored in the form the node's type keeps it in, as `<-` writes it: `#t` is `1` on a bool
+  node, so `(state-swap "ui.dark" #t)` keeps a bool node a bool and `(state-cas "ui.dark" #f #t)`
+  matches its `0`. On a text node a bool is `"true"` or `"false"`, as `state-set` stores it.
 - **`state-incr`.** It reads the node's text as a DSL number (the parser's rules: the whole text
   an integer, else a float). An absent or empty node is 0. Anything else is a `ValueError`, and
   the node is left as it was. An int plus an int (the default delta is 1) stays an int, and an
@@ -2724,6 +2729,40 @@ blocking:
     (set msg (msg-recv "events.data"))
     (print "no messages yet"))
 ```
+
+### A Channel's End, Capacity and Full Policy
+
+A channel keeps no state of its own until a host declares a policy for it
+(`scheduler_base::declare_channel`, which an Ariadne document's `channels:` entry with `capacity:`
+or `full:` does) or a program closes it. Until then it keeps 1024 messages and drops one past
+that, as before. The rules are in
+[`channel_flow.h`](../inc/cvc/state/state_exec/channel_flow.h) and
+[ARIADNE_SPEC.md](ARIADNE_SPEC.md) §11.6; in short:
+
+```lisp
+;; A producer ends its channel; receivers drain it, then msg-recv gives nil.
+(msg-send "jobs" "last")
+(msg-close "jobs")                       ; #t: it was open
+(msg-recv "jobs")                        ; the envelope of "last"
+(msg-recv "jobs")                        ; nil: done and drained
+
+;; Any other code makes the drained receive raise, with the code and reason.
+(msg-close "feed" "gone" "the upstream left")
+(try (msg-recv "feed")
+  (catch (RuntimeError e) (get-attr e "code")))  ; "gone"
+
+;; What a channel holds and has done.
+(msg-stats "jobs")  ; {queued bytes capacity unit full declared closed code reason ...}
+```
+
+With a policy, a send that finds no room is dropped and counted (`drop`), refused with
+`{status "error" reason "full"}` (`refuse`), or waits (`wait`): the sender parks on the key
+`<channel>#send`, which `(ps)` shows as `send <channel>`, until a receive makes room or the
+channel closes. A process with `max_time` waits at most what is left of it, then it is killed
+`time_limit_exceeded`, as the cap kills one between steps: its await frame throws
+`wait_time_limit_exceeded` (an `evaluation_timeout`, so no `try` catches it). Both schedulers do this: `cvc exec` and the coordinator's `scheduler`, and
+`async_scheduler`. Neither a snapshot nor a migration carries channel state yet, so both refuse a
+process that has some (`move_refusal::channel_flow`, `scheduler::channel_move_refusal`).
 
 ### Sleeping
 
