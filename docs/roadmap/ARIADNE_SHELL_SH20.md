@@ -399,8 +399,8 @@ or hidden page in arigl-web; a terminal's focus-out report), no focus moves insi
 Every held key is let go: the document's `on_key:` and the application that received each key's
 press receive its release, and a hold of Escape ends. Otherwise the same rules apply on every host.
 A host that reports no key release (a terminal) posts each key as a press and a release together;
-there, Escape held is read from Escape's own auto-repeat, which SH20b builds (5.8). No host reports
-the loss yet, arigl's SDL window included (section 9, finding 4).
+there, Escape held is read from Escape's own auto-repeat, which SH20b builds (5.8). arigl and
+arigl-web report the loss since CV10's BK2; a terminal does not yet (section 9, finding 4).
 
 **Window managers.** X11 sends `FocusOut` and then `KeymapNotify`, and a client lets its keys go on
 `FocusOut`; the window manager's focus inside its screen does not change while another program has
@@ -991,9 +991,11 @@ gives back as now; `follow_front` does the rest.
 **`post_input` and `post_focus_lost`** (18299-18336). `post_input` bumps `input_serial_`.
 `post_focus_lost` posts, through `post_input`, a `KeyUp` for every key in `keys_held_` (the
 document's `on_key:` sees it, and routing passes it on through `keys_down_`) and a `ui`-marked
-`KeyUp` for every key of `keys_down_` the document never saw. It clears `escape_down_`,
-`escape_since_` and `pointer_app_`, and empties the held list as now. It runs on the host thread,
-outside a pump, as `post_input` does.
+`KeyUp` for every key of `keys_down_` the document never saw. It clears `escape_down_` and
+`escape_since_`, and empties the held list as now. It leaves `pointer_app_`: a button held as the
+window loses the focus still sends its release here, and that is the application's the button went
+down over (spec 8.3, `on_pointer:`; it was cleared until CV10's BK2 gave the call its first host).
+It runs on the host thread, outside a pump, as `post_input` does.
 
 **`write_frame_clock`** (17811-17854). For each ticking mount the text it should hold is
 `keys_held_text_` while `takes_keys_now(sub)`, else `[]`; it is written when it differs from
@@ -1393,12 +1395,12 @@ fixed in the code to the rules of section 3, and the places above that they chan
    events, before the frame clock, when the drain moved the focus. Only then: writing them on every
    drain recreated a document subtree that a program had deleted (a runtime test of `sp.doc` caught
    it).
-4. **No host reports that its window lost the system's focus.** F6's first case names SDL's focus
-   lost in arigl, but neither `SdlWindow` nor `SdlInput` handles SDL's focus events, and no host
-   calls `Runtime::post_focus_lost()`. As 5.3 says, the build makes that call release the keys to
-   the document and the applications (test 24 calls it directly). CV10's BK2 wires arigl's SDL
-   window and arigl-web's page to it (`SdlInput`'s `FocusLost`); a terminal's focus-out report is
-   still to do.
+4. **No host reported that its window lost the system's focus.** F6's first case names SDL's focus
+   lost in arigl, but when SH20 was built neither `SdlWindow` nor `SdlInput` handled SDL's focus
+   events, and no host called `Runtime::post_focus_lost()`. As 5.3 says, the build makes that call
+   release the keys to the document and the applications (test 24 calls it directly). CV10's BK2
+   wires arigl's SDL window and arigl-web's page to it (`SdlInput`'s `FocusLost`); a terminal's
+   focus-out report is still to do.
 5. **ImGui keeps its own keyboard focus on its menu bar after a menu closes.** Section 6 left open
    where ImGui puts its focus after a click in the menu bar. With real ImGui (test 32), after a
    menu opens and closes, ImGui's `NavWindow` stays on `##MainMenuBar`, not on the window that had

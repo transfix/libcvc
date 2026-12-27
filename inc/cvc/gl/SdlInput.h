@@ -34,8 +34,9 @@ struct InputEvent {
     MouseWheel,
     // The window lost or gained the system's keyboard focus; no other field. A page the browser
     // hides counts as one that lost it. For the host: on the first it lets every held key go
-    // (cvc::ariadne::Runtime::post_focus_lost), and until the second it reads no gamepad. Only
-    // cvcGL's SDL window and the browser say so: a window VTK made does not.
+    // (cvc::ariadne::Runtime::post_focus_lost), and until the second it reads no gamepad. A window
+    // without the focus as attach() takes it says so first. Only cvcGL's SDL window and the browser
+    // report them: a window VTK made does not.
     FocusLost,
     FocusGained,
   };
@@ -103,6 +104,10 @@ private:
   unsigned long vtkKeyTags_[2] = {0, 0};
   std::vector<std::string> held_; // VTK's keys down, to mark a repeat
   bool attach_vtk_keys(vtkRenderWindow *window);
+  // attach() found the page without the focus: SDL's browser window takes itself to have it from
+  // the start, so the page's first focus is no event of SDL's, and poll() watches for it.
+  bool awaitPageFocus_ = false;
+  void focus_at_attach(void *sdlWindow);
 };
 
 } // namespace gl

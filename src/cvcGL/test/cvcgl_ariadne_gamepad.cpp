@@ -96,7 +96,7 @@ int main() {
     rt.step(1.0 / 60.0);
   };
   const auto at = [&](const char *leaf) {
-    const cvc::state *s =
+    cvc::state *s =
         cvc::state::instance(app).findDescendant(std::string("game.ariadne.input.") + leaf);
     return s ? s->value() : std::string("(none)");
   };

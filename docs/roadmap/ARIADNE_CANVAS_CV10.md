@@ -559,10 +559,10 @@ so the proposal, the client's log and the relay's input are the same bits (7.8).
   for attention (`ariadne.apps.<key>.attention`) until it gets the focus, which a press on the field
   gives it (SH20 F3). Sent back by Escape held, it keeps the focus in its windows (SH20 F4; 5.2).
   When the gate closes, the host proposes a zero intent at once (5.7).
-- **Stuck keys.** No host calls `Runtime::post_focus_lost()` (section 2), so a key released in
-  another window stays held. BK2 makes arigl call it when SDL reports focus lost, and arigl-web
-  when the page becomes hidden; the arena host then proposes a zero intent (5.7). SH20 makes that
-  call also let go of each application's held keys, each receiving its key-up (SH20 F6).
+- **Stuck keys.** Before BK2 no host called `Runtime::post_focus_lost()` (section 2), so a key
+  released in another window stayed held. BK2 makes arigl call it when SDL reports focus lost, and
+  arigl-web when the page becomes hidden; the arena host then proposes a zero intent (5.7). SH20
+  makes that call also let go of each application's held keys, each receiving its key-up (SH20 F6).
 - **Taps shorter than a frame** never show in the held list (it is written once a frame). At
   60 fps that is a tap under 17 ms, rare on a keyboard; terminals, which post a press and a
   release at once (`src/cvc/ariadne/ftxui_backend.cpp:6495-6511`), are the case it matters for
@@ -1766,8 +1766,9 @@ when the page becomes hidden. The browser pad checked by hand and recorded. Test
 
 - *The entry* is `Runtime::post_pad(slot, inputs)`: the host posts a slot's readings every frame,
   `{}` for no gamepad, and they stand until it posts again. Four slots (`Runtime::kPadSlots`), of
-  which arigl feeds slot 0. A reading is kept to a thousandth, so a resting stick's noise is not a
-  write a frame.
+  which arigl feeds slot 0. A reading is kept to a thousandth, so a resting stick's noise makes
+  fewer writes. No dead zone is applied: a scheme has its own (`kStickDead`, 0.15), and a program
+  that reads the leaf applies one itself.
 - *The gate for the outermost document* is that no application has the focus and none has a modal
   prompt up. `ariadne.input.keys` still reaches it always (SH20 F7), so a game there reads
   `ariadne.focused` for its keys (5.4).
@@ -1777,8 +1778,12 @@ when the page becomes hidden. The browser pad checked by hand and recorded. Test
   with a stick pushed.
 - *`SdlInput` reports the window's focus* (`InputEvent::Kind::FocusLost`, `FocusGained`), in order
   with the keys. SDL's emscripten backend turns the page's blur and `visibilitychange` into the same
-  events, so arigl-web needs no script of its own. A window VTK made (`$CVCGL_SDL_WINDOW=0`) reports
-  neither.
+  events, so arigl-web needs no script of its own. One it cannot see: SDL takes its browser window
+  to have the focus as it makes it, so for a page loaded behind another, `SdlInput::attach` reports
+  the loss and `poll` watches for the page's first focus. A window VTK made
+  (`$CVCGL_SDL_WINDOW=0`) reports neither.
+- *A drag outlives the window's focus:* `post_focus_lost` no longer forgets which application a
+  button went down over (SH20 5.3 had it do so), so the button's release still reaches it.
 - *An unfocused window reads no gamepad at all:* arigl hands `set_gamepad` none, so the walking
   user's stick stops too. SDL drops a gamepad's new presses in the background but keeps one already
   held as it was, which left a held stick walking behind another window.
@@ -1983,8 +1988,8 @@ Tests:
    catches it only for paths the scripts reach.
 6. **Browser gamepads** rest on SDL3's Emscripten backend, outside libcvc, or on BK7's
    `navigator.getGamepads`.
-7. **Stuck keys and short taps:** no host calls `post_focus_lost` yet (BK2 fixes arigl and
-   arigl-web); taps under a frame are lost; terminals have no key-ups.
+7. **Stuck keys and short taps:** a terminal does not call `post_focus_lost` (arigl and arigl-web
+   do since BK2); taps under a frame are lost; terminals have no key-ups.
 8. **CV4, CV5 and CV6 are open, and SH20 is designed, not built;** BK5 waits for them, BK4 falls
    back to a window canvas, and until SH20 lands a copy put in front plays only after a press on the
    field (5.4). A mounted copy's banner needs the picture status CV6 writes since 3667be5c4 (8.5).

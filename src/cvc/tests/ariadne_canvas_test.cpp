@@ -915,12 +915,15 @@ TEST(AriadneGameClock, TheGuidesProgramSteersByTheStick) {
   Runtime rt(app, "doc");
   rt.set_backend(&be);
   put(app, "doc.ship.x", "0");
-  rt.set_tick_program(R"((let ((pad (state-get "ariadne.input.pad")))
-  (let ((x (if (is-null pad) null (get-attr (json-parse pad) "LeftX"))))
-    (begin (state-set "ticks" (state-get "ariadne.frame.index"))
-           (state-set "ship.x" (+ (float (state-get "ship.x"))
-                                  (* 120.0 (float (state-get "ariadne.frame.dt"))
-                                     (if (is-null x) 0.0 (float x)))))))))");
+  rt.set_tick_program(R"((begin
+(let ((pad (state-get "ariadne.input.pad")))
+  (let ((x (if (is-null pad)
+               0.0
+               (try (float (get-attr (json-parse pad) "LeftX")) (catch (KeyError e) 0.0)))))
+    (state-set "ship.x" (+ (float (state-get "ship.x"))
+                           (* 120.0 (float (state-get "ariadne.frame.dt"))
+                              (if (< (math.abs x) 0.15) 0.0 x))))))
+(state-set "ticks" (state-get "ariadne.frame.index"))))");
   const auto frame = [&](const std::map<std::string, double> &inputs) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5)); // so frame.dt is not 0
     rt.post_pad(0, inputs);
@@ -930,12 +933,21 @@ TEST(AriadneGameClock, TheGuidesProgramSteersByTheStick) {
   EXPECT_DOUBLE_EQ(frame({}), 0.0);
   EXPECT_DOUBLE_EQ(frame({}), 0.0) << "no gamepad";
   EXPECT_DOUBLE_EQ(frame({{"A", 1.0}}), 0.0) << "a button only";
+  EXPECT_DOUBLE_EQ(frame({{"LeftX", 0.031}}), 0.0) << "a stick that rests off its centre";
   const double right = frame({{"LeftX", 1.0}});
   EXPECT_GT(right, 0.0);
   const double left = frame({{"LeftX", -1.0}});
   EXPECT_LT(left, right);
   EXPECT_DOUBLE_EQ(frame({}), left) << "let go";
-  EXPECT_EQ(get(app, "doc.ticks"), "6") << "every tick ran to its end";
+  EXPECT_EQ(get(app, "doc.ticks"), "7") << "every tick ran to its end";
+  // A tick that raises is given up after a few seconds of frames: this one goes on.
+  for (int i = 0; i < 200; ++i) {
+    rt.post_pad(0, {});
+    rt.drain();
+  }
+  EXPECT_EQ(get(app, "doc.ticks"), "207");
+  EXPECT_GT(frame({{"LeftX", 1.0}}), left);
+  EXPECT_TRUE(rt.take_reactive_warnings().empty());
 }
 
 // A gamepad's leaf is written when it changes, not each frame the host posts it, and never for a

@@ -1591,6 +1591,7 @@ TEST(AriadneGrantsRuntime, OnlyTheFocusedScopeSeesTheGamepad) {
   pump(rt, 2);
   EXPECT_EQ(pad("t2"), "{}") << "the prompt takes them";
   EXPECT_EQ(pad("t1"), "{}");
+  EXPECT_EQ(pad(""), held) << "the prompt is the document's own (SH20 F5)";
   s.be.press = "OK";
   ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.answer") == "OK"; }));
   ASSERT_TRUE(pump_until(rt, [&] { return pad("t2") == held; })) << pad("t2");
@@ -1600,7 +1601,7 @@ TEST(AriadneGrantsRuntime, OnlyTheFocusedScopeSeesTheGamepad) {
   ASSERT_EQ(peek(s.app, "ui.shell.ariadne.focus"), "includes.t3");
   EXPECT_EQ(pad("t2"), "{}");
   EXPECT_EQ(pad("t3"), "");
-  EXPECT_EQ(pad(""), "");
+  EXPECT_EQ(pad(""), "{}") << "since the prompt went";
   // The focused application quits while the stick is held: whoever has the focus next gets them.
   ASSERT_EQ(run(rt, R"((app-focus "t2"))"), "");
   pump(rt, 2);
@@ -1613,6 +1614,46 @@ TEST(AriadneGrantsRuntime, OnlyTheFocusedScopeSeesTheGamepad) {
   for (const std::string as : {"t1", "t3", ""})
     EXPECT_EQ(pad(as) == held, as != "t3" && next == (as.empty() ? "" : "includes." + as))
         << as << ", focus " << next;
+}
+
+// The host's window losing the focus in the middle of a drag takes nothing from the application the
+// button went down over: its release still goes there (spec 8.3, on_pointer:).
+TEST(AriadneGrantsRuntime, ADragOutlivesTheHostWindowsFocus) {
+  std::string shell = kShell;
+  shell.replace(shell.find("delegate.keys"), 13, "delegate.pointer");
+  ShellFixture s("ariadne_grants_bk2_drag", shell);
+  Runtime &rt = s.rt();
+  const fs::path drag = write_doc(s.dir, "drag.ari", R"(meta: { name: Drag, min_libcvc: "0.0.0" }
+requires: [delegate.pointer]
+on_pointer: (state-set "saw" (str-concat (if (is-null (state-get "saw")) "" (state-get "saw"))
+                                         (get-attr event "kind") ";"))
+windows:
+  - window: Drag
+    id: drag
+    children:
+      - text: dragging
+)");
+  put(s.app, "ui.shell.apps.d.uri", drag.generic_string());
+  ASSERT_TRUE(pump_until(rt, [&] { return peek(s.app, "ui.shell.apps.d.status") == "open"; }))
+      << peek(s.app, "ui.shell.apps.d.error");
+  const auto button = [&](InputEvent::Kind kind) {
+    InputEvent ev;
+    ev.kind = kind;
+    ev.button = 1;
+    rt.post_input(ev);
+    pump(rt, 3);
+  };
+  s.be.hovered = "Drag";
+  pump(rt, 2);
+  button(InputEvent::Kind::MouseButtonDown);
+  ASSERT_EQ(peek(s.app, "ui.shell.includes.d.saw"), "mouse_button_down;");
+  rt.post_focus_lost();
+  s.be.hovered.clear(); // released over the main view, with nothing in front
+  pump(rt, 2);
+  button(InputEvent::Kind::MouseButtonUp);
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.d.saw"), "mouse_button_down;mouse_button_up;");
+  button(InputEvent::Kind::MouseButtonDown); // a new press there is not its own
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.d.saw"), "mouse_button_down;mouse_button_up;");
 }
 
 // The document itself gets a gamepad's readings while no application has the focus, and {} once as

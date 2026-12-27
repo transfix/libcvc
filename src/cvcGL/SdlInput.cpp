@@ -189,6 +189,11 @@ bool to_input(const SDL_Event &e, InputEvent &ie) {
 }
 
 #ifdef __EMSCRIPTEN__
+// Whether the page (or an element of a frame in it) has the browser's focus; a hidden one has not.
+bool page_has_focus() {
+  return MAIN_THREAD_EM_ASM_INT({ return document.hasFocus() ? 1 : 0; }) != 0;
+}
+
 // In the browser SDL calls preventDefault() on every key event it queues, which would swallow the
 // keypress the browser makes from a keydown -- the one VTK turns into typed characters for ImGui.
 // A key event a filter drops is not prevented, so the filter keeps the keys for poll() itself:
@@ -248,6 +253,7 @@ bool SdlInput::attach(vtkRenderWindow *host) {
       if (to_input(e, ie))
         keys_.push_back(std::move(ie));
     });
+    focus_at_attach(host->GetGenericWindowId());
     return true;
   }
 #endif
@@ -282,12 +288,36 @@ bool SdlInput::attach(vtkRenderWindow *host) {
   SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, 1);
   window_ = SDL_CreateWindowWithProperties(props);
   SDL_DestroyProperties(props);
-  if (window_)
+  if (window_) {
     SDL_SetEventFilter(keep_keys, &keys_);
+    focus_at_attach(window_);
+  }
   return window_ != nullptr;
 #else
   // A window VTK made (offscreen-capable builds, $CVCGL_SDL_WINDOW=0, or no SDL): its own keys.
   return attach_vtk_keys(host);
+#endif
+}
+
+// A window that lost the focus before this listened (a page clicked away from while its document
+// loads) said so to nobody: it is said here, first.
+void SdlInput::focus_at_attach(void *sdlWindow) {
+#ifdef CVC_ENABLE_SDL
+#ifdef __EMSCRIPTEN__
+  (void)sdlWindow;
+  awaitPageFocus_ = !page_has_focus();
+  const bool lost = awaitPageFocus_;
+#else
+  auto *w = static_cast<SDL_Window *>(sdlWindow);
+  const bool lost = w && !(SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS);
+#endif
+  if (lost) {
+    InputEvent ie;
+    ie.kind = InputEvent::Kind::FocusLost;
+    keys_.push_back(std::move(ie));
+  }
+#else
+  (void)sdlWindow;
 #endif
 }
 
@@ -314,6 +344,14 @@ bool SdlInput::attached() const {
 
 std::vector<InputEvent> SdlInput::poll() {
   std::vector<InputEvent> out;
+#if defined(CVC_ENABLE_SDL) && defined(__EMSCRIPTEN__)
+  if (awaitPageFocus_ && page_has_focus()) {
+    awaitPageFocus_ = false;
+    InputEvent ie;
+    ie.kind = InputEvent::Kind::FocusGained;
+    keys_.push_back(std::move(ie));
+  }
+#endif
   if (sdlWindowInteractor_) { // the window's interactor drained SDL's queue and handed them over
     out.swap(keys_);
     return out;
@@ -364,6 +402,7 @@ std::vector<InputEvent> SdlInput::poll() {
 
 void SdlInput::shutdown() {
   keys_.clear(); // what the detached source still held
+  awaitPageFocus_ = false;
 #ifdef CVC_ENABLE_SDL
   if (sdlWindowInteractor_) {
     auto *iren = static_cast<SdlRenderWindowInteractor *>(sdlWindowInteractor_);

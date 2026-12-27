@@ -339,16 +339,20 @@ key let go elsewhere does not stay held.
 
 `ariadne.input.pad` is the same for the gamepad, where the host reads one (arigl): a JSON object
 of what is pushed now, `{"A":1,"LeftX":-0.5}`, a button 1, a trigger 0 to 1 and a stick -1 to 1,
-left and up below zero. An input that is not there is at rest, and a gamepad nobody has touched
-has no leaf at all, so read it with a default:
+left and up below zero. An input that reads zero is not in it, where `(get-attr)` raises a
+`KeyError`, and a document no gamepad was read for has no leaf at all: give each a default. The
+sticks are as the gamepad reports them, with no dead zone, and a stick at rest may read a few
+hundredths, so take a small push as none:
 
 ```yaml
 on_tick: |
   (let ((pad (state-get "ariadne.input.pad")))
-    (let ((x (if (is-null pad) null (get-attr (json-parse pad) "LeftX"))))
+    (let ((x (if (is-null pad)
+                 0.0
+                 (try (float (get-attr (json-parse pad) "LeftX")) (catch (KeyError e) 0.0)))))
       (state-set "ship.x" (+ (float (state-get "ship.x"))
                              (* 120.0 (float (state-get "ariadne.frame.dt"))
-                                (if (is-null x) 0.0 (float x)))))))
+                                (if (< (math.abs x) 0.15) 0.0 x))))))
 ```
 
 It goes to the document while no application has the focus, or to the application that has it (when

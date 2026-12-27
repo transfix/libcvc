@@ -14,7 +14,9 @@
 //   3. the window's blur empties both, with W and the stick still held, and as it gets the focus
 //      again the gamepad's readings come back and the key's do not (it is up until pressed again);
 //   4. behind another tab the page is hidden, and both are emptied there; in front again, the
-//      gamepad's readings come back.
+//      gamepad's readings come back;
+//   5. a page loaded behind another tab, which never had the focus, reads no gamepad until it is
+//      in front.
 //
 // What the document prints (Module.print) is captured from the console. Exit status 0 when every
 // step passes.
@@ -46,7 +48,7 @@ on_tick: |
   (let ((now (str-concat "in=" (state-get "ariadne.input.keys") " "
                          (state-get "ariadne.input.pad"))))
     (if (= now (state-get "seen"))
-        null
+        nil
         (begin (state-set "seen" now) (print now))))
 windows:
   - window: Gamepad
@@ -230,6 +232,26 @@ try {
   await until('the page is shown', async () =>
     (await evaluate('document.visibilityState')) === 'visible', 15000);
   await becomes(`[] ${PUSHED}`, 'in front again: the stick is back');
+  await release();
+
+  // 5. Loaded behind the other tab, the stick held from the start.
+  await browser.send('Target.activateTarget', {targetId: other.result.targetId});
+  await until('the page is hidden again', async () =>
+    (await evaluate('document.visibilityState')) === 'hidden', 15000);
+  await page.send('Page.navigate', {url: `${ORIGIN}/pad/?src=main.ari&again`});
+  await until('the page runs its document behind the other tab', async () =>
+    (await evaluate('window.ariadneWeb && ariadneWeb.state')) === 'running');
+  await evaluate('__pad([-0.5, 0, 0, 0], [0])');
+  await sleep(4000); // a hidden tab's timers come about once a second
+  const unseen = await held();
+  step(unseen !== '' && !unseen.includes('LeftX'),
+       `a page that never had the focus reads no gamepad: ${unseen}`);
+  await browser.send('Target.activateTarget', {targetId: target.id});
+  await page.send('Page.bringToFront');
+  let first = '';
+  const got = await until('the stick is read once the page is in front', async () =>
+    (first = await held()).endsWith(PUSHED), 15000).catch(() => false);
+  step(got, `the stick is read once the page is in front: ${first}`);
 } catch (e) {
   step(false, e.message);
 }
