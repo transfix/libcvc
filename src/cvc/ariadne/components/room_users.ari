@@ -53,7 +53,7 @@ functions: |
     (if (or (is-null (state-get (str-concat chat ".unread." pid))) (= (state-get (str-concat chat ".unread." pid)) "") (= (state-get (str-concat chat ".unread." pid)) "0")) ""
       (str-concat (state-get (str-concat chat ".unread." pid)) " new")))
   (defun room-users-step (rows room chat)
-    (if (or (is-null room) (= room "")) #f
+    (if (or (is-null room) (= room "")) nil
       (begin
         (state-set "self.talking" (state-get (str-concat "media." (state-get "self.pid") ".talking")))
         ; park each row's local controls, and whether its camera window is open, under its person
@@ -62,7 +62,7 @@ functions: |
         (for i (range (if (or (is-null n) (= n "")) 0 (int n)))
           (begin
             (set opid (state-get (str-concat rows "." i ".pid")))
-            (if (or (is-null opid) (= opid "")) #f
+            (if (or (is-null opid) (= opid "")) nil
               (begin
                 (for k (list "vol" "von" "aon")
                   (state-set (str-concat "ctl." opid "." k) (state-get (str-concat rows "." i "." k))))
@@ -106,7 +106,7 @@ functions: |
         (set bwait (state-get (str-concat rows "_b.wait")))
         (set bwait (if (or (is-null bwait) (= bwait "")) 30 (+ 1 (int bwait))))
         (state-set (str-concat rows "_b.wait") (str bwait))
-        (if (or (= brev (state-get (str-concat rows "_b.rev"))) (< bwait 30)) #f
+        (if (or (= brev (state-get (str-concat rows "_b.rev"))) (< bwait 30)) nil
           (begin
             (state-set (str-concat rows "_b.rev") brev)
             (state-set (str-concat rows "_b.wait") "0")

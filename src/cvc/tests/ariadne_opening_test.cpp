@@ -47,18 +47,25 @@ namespace {
 
 // A backend that draws nothing; the log says what the walk drew ("window:<title>", "text:<line>",
 // "button:<label>", "item:<label>", "name:<label>" for a disabled item). `click` is a button's
-// label to click once, as drawn.
+// label to click once, as drawn. `raised` keeps, across frames, each window the walk brought to
+// the front, as "<frame>:<how>:<title>": `focus` with the keys (focus_next_window), `lift`
+// without them (raise_next_window, which it says it has while `lifts`).
 struct LogBackend : Backend {
-  std::vector<std::string> log;
-  std::string click;
-  int disabled = 0;
+  std::vector<std::string> log, raised;
+  std::string click, raise_next;
+  int disabled = 0, frame = 0;
+  bool lifts = true;
   Capabilities capabilities() const override {
     Capabilities c;
     c.windows = true;
     c.menubar = true;
+    c.raise_behind = lifts;
     return c;
   }
-  void begin_frame() override { log.clear(); }
+  void begin_frame() override {
+    log.clear();
+    ++frame;
+  }
   bool begin_main_menu_bar() override { return true; }
   void end_main_menu_bar() override {}
   bool begin_menu(const char *l) override {
@@ -68,9 +75,14 @@ struct LogBackend : Backend {
   void end_menu() override { log.emplace_back("/menu"); }
   bool begin_window(const char *t, const char *, const Size &, float, bool *) override {
     log.push_back(std::string("window:") + t);
+    if (!raise_next.empty())
+      raised.push_back(std::to_string(frame) + ":" + raise_next + ":" + t);
+    raise_next.clear();
     return true;
   }
   void end_window() override { log.emplace_back("/window"); }
+  void focus_next_window() override { raise_next = "focus"; }
+  void raise_next_window() override { raise_next = "lift"; }
   void push_id(const char *) override {}
   void pop_id() override {}
   bool begin_grid(const Layout &, const char *) override { return true; }
@@ -127,6 +139,20 @@ struct LogBackend : Backend {
     std::string out;
     for (const std::string &e : log)
       out += e + "\n";
+    return out;
+  }
+  // The raises since `mark` (an earlier raised.size()), each "<how>:<title>" on a line of its own,
+  // a frame's in the order the walk met them, and "|" between frames.
+  std::string raised_since(std::size_t mark) const {
+    std::string out, at;
+    for (std::size_t i = mark; i < raised.size(); ++i) {
+      const std::size_t colon = raised[i].find(':');
+      const std::string f = raised[i].substr(0, colon);
+      if (!out.empty())
+        out += f == at ? "\n" : "\n|\n";
+      at = f;
+      out += raised[i].substr(colon + 1);
+    }
     return out;
   }
 };
@@ -249,6 +275,7 @@ functions: |
   (defun ask (uri)
     (set r (app-open uri (dict "from" "posted by @bob")))
     (state-set "opened" (if (get-attr r "opened") "yes" "no"))
+    (state-set "front" (if (get-attr r "front") "yes" "no"))
     (state-set "kind" (get-attr r "kind"))
     (state-set "why" (get-attr r "error")))
   (defun info (uri)
@@ -265,6 +292,8 @@ windows:
         on: (info (state-get "link"))
       - button: Open it later
         on: (begin (sleep 1.3) (ask (state-get "link")))
+      - button: Open it soon
+        on: (begin (sleep 0.3) (ask (state-get "link")))
 )";
 
 struct Opening {
@@ -528,6 +557,7 @@ TEST(AriadneOpeningRequest, TheOpenedApplicationIsTheRequestersSibling) {
   ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "kind").empty(); }))
       << s.in("feed", "why");
   EXPECT_EQ(s.in("feed", "opened"), "yes") << s.in("feed", "why");
+  EXPECT_EQ(s.in("feed", "front"), "no") << "a new entry: the shell raised nothing";
   EXPECT_EQ(s.in("feed", "kind"), "ari");
   ASSERT_TRUE(pump_until(s.rt(), [&] { return s.entry("plain", "status") == "open"; }))
       << s.entry("plain", "status") << " " << s.entry("plain", "error");
@@ -547,8 +577,11 @@ TEST(AriadneOpeningRequest, TheOpenedApplicationIsTheRequestersSibling) {
   EXPECT_EQ(run_in(s.rt(), "ui.shell.includes.plain", "(state-set \"opened\" \"mine\")"), "");
   EXPECT_EQ(s.in("feed", "opened"), "yes");
   EXPECT_EQ(s.in("plain", "opened"), "mine");
-  // Asking for one that is open already opens nothing more.
+  // Asking for one that is open already opens nothing more: it comes to the front.
+  put(s.app, "ui.shell.includes.feed.front", "");
   s.click("Open the link");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }));
+  EXPECT_EQ(s.in("feed", "front"), "yes");
   pump(s.rt(), 5);
   int entries = 0;
   for (const std::string &c : cvc::state::instance(s.app)("ui.shell.apps").childNames())
@@ -684,6 +717,186 @@ root:
   for (const Runtime::MountState &m : s.rt().mounts())
     beside = beside || m.scope == "ui.shell.includes.plain";
   EXPECT_TRUE(beside) << "in the shell's slot, beside the application, not inside it";
+}
+
+// ── request.open: one already open comes to the front (transfix/libcvc#2029) ───────────────────
+
+namespace {
+// The program a test runs in the feed's mount, as a host's: no input of the user's before it.
+std::string ask_program(const std::string &uri) {
+  return "(begin (set r (app-open \"" + uri +
+         "\")) (state-set \"opened\" (if (get-attr r \"opened\") \"yes\" \"no\")) (state-set "
+         "\"front\" (if (get-attr r \"front\") \"yes\" \"no\")) (state-set \"why\" (get-attr r "
+         "\"error\")))";
+}
+std::string focus_of(Opening &s) { return peek(s.app, "ui.shell.ariadne.focus"); }
+} // namespace
+
+// Two catalog applications open at start, as sublevels and nicotina are: the feed asking for the
+// other brings it to the front, as its Bring to front does. The keys go to it, its open windows
+// are raised, and the answer says so; nothing more opens.
+TEST(AriadneOpeningRequest, AnApplicationAlreadyOpenComesToTheFrontAndTheAnswerSaysSo) {
+  Opening s("sh14_front");
+  ASSERT_EQ(s.open("feed", s.uri("feed.ari"), true), "open") << s.entry("feed", "error");
+  ASSERT_EQ(s.open("plain", s.uri("plain.ari"), true), "open") << s.entry("plain", "error");
+  EXPECT_NE(focus_of(s), "includes.plain");
+  put(s.app, "ui.shell.includes.feed.link", s.uri("plain.ari"));
+  const std::size_t mark = s.be.raised.size();
+  s.click("Open the link");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }))
+      << s.in("feed", "why");
+  EXPECT_EQ(s.in("feed", "opened"), "yes") << s.in("feed", "why");
+  EXPECT_EQ(s.in("feed", "front"), "yes");
+  EXPECT_EQ(s.in("feed", "kind"), "ari");
+  EXPECT_EQ(s.in("feed", "why"), "");
+  pump(s.rt(), 3);
+  EXPECT_EQ(s.be.raised_since(mark), "focus:Plain") << "its window, with the keys; not the feed's";
+  EXPECT_EQ(focus_of(s), "includes.plain") << "the keys go to it";
+  int entries = 0;
+  for (const std::string &c : cvc::state::instance(s.app)("ui.shell.apps").childNames())
+    entries += peek(s.app, "ui.shell.apps." + c + ".uri") == s.uri("plain.ari") ? 1 : 0;
+  EXPECT_EQ(entries, 1) << "the entry open on it is the answer";
+  EXPECT_EQ(s.entry("plain", "requested_by"), "") << "and it is left as it was";
+  // With every window of it closed, nothing is raised, and the answer says so.
+  put(s.app, "ui.shell.includes.plain.tree.Plain.open", "0");
+  put(s.app, "ui.shell.includes.feed.front", "");
+  pump(s.rt(), 2);
+  const std::size_t closed = s.be.raised.size();
+  s.click("Open the link");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }));
+  EXPECT_EQ(s.in("feed", "opened"), "yes");
+  EXPECT_EQ(s.in("feed", "front"), "no");
+  EXPECT_TRUE(contains(s.in("feed", "why"), "none of its windows is open")) << s.in("feed", "why");
+  pump(s.rt(), 3);
+  EXPECT_EQ(s.be.raised_since(closed), "");
+}
+
+// The input rule holds as for any request: one with no input of the requester's in the last
+// second is dropped before the shell looks for a match, and nothing is raised.
+TEST(AriadneOpeningRequest, ARequestWithNoInputInTheLastSecondRaisesNothing) {
+  Opening s("sh14_front_dropped");
+  ASSERT_EQ(s.open("feed", s.uri("feed.ari"), true), "open");
+  ASSERT_EQ(s.open("plain", s.uri("plain.ari"), true), "open");
+  const std::string focus = focus_of(s);
+  const std::size_t mark = s.be.raised.size();
+  EXPECT_EQ(run_in(s.rt(), "ui.shell.includes.feed", ask_program(s.uri("plain.ari"))), "");
+  EXPECT_EQ(s.in("feed", "opened"), "no");
+  EXPECT_EQ(s.in("feed", "front"), "no");
+  EXPECT_TRUE(contains(s.in("feed", "why"), "dropped")) << s.in("feed", "why");
+  pump(s.rt(), 5);
+  EXPECT_EQ(s.be.raised_since(mark), "") << "nothing raised";
+  EXPECT_EQ(focus_of(s), focus) << "the keys stay where they were";
+}
+
+// Only an entry of the requester's own slot (the first mounts: slot of the nearest document
+// around it) is a match: one open on the same document in another slot is neither raised nor
+// given the keys, and the request opens a new entry beside the requester, as before.
+TEST(AriadneOpeningRequest, OnlyAnApplicationInTheRequestersSlotIsBroughtToTheFront) {
+  Opening s("sh14_front_slot", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    grants:
+      grant: [extend.tray, extend.settings, request.open]
+      ask: [delegate.keys, net.origin]
+    opening: { bind: settings.opening }
+  - mounts: more
+)");
+  ASSERT_EQ(s.open("feed", s.uri("feed.ari"), true), "open") << s.entry("feed", "error");
+  put(s.app, "ui.shell.more.other.uri", s.uri("plain.ari"));
+  ASSERT_TRUE(pump_until(s.rt(), [&] {
+    return peek(s.app, "ui.shell.more.other.status") == "open";
+  })) << peek(s.app, "ui.shell.more.other.error");
+  pump(s.rt(), 2);
+  const std::string focus = focus_of(s);
+  put(s.app, "ui.shell.includes.feed.link", s.uri("plain.ari"));
+  const std::size_t mark = s.be.raised.size();
+  s.click("Open the link");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }));
+  EXPECT_EQ(s.in("feed", "opened"), "yes") << s.in("feed", "why");
+  EXPECT_EQ(s.in("feed", "front"), "no") << "a new entry, in its own slot";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.entry("plain", "status") == "open"; }))
+      << s.entry("plain", "error");
+  pump(s.rt(), 3);
+  EXPECT_EQ(s.be.raised_since(mark), "") << "the other slot's is not raised";
+  EXPECT_EQ(focus_of(s), focus) << "nor given the keys";
+}
+
+// With the opening sheet showing, the match is raised behind it, without the keys: the sheet is
+// raised again over it in the same frame, and keeps asking.
+TEST(AriadneOpeningRequest, WithTheSheetShowingTheMatchIsRaisedBehindIt) {
+  Opening s("sh14_front_sheet");
+  ASSERT_EQ(s.open("feed", s.uri("feed.ari"), true), "open");
+  ASSERT_EQ(s.open("plain", s.uri("plain.ari"), true), "open");
+  ASSERT_EQ(s.open("keys", s.uri("keys.ari")), "asking") << s.entry("keys", "error");
+  ASSERT_TRUE(s.sheet_up());
+  const std::string sheet = s.be.starting("window:Open ").substr(std::string("window:").size());
+  const std::string focus = focus_of(s);
+  put(s.app, "ui.shell.includes.feed.link", s.uri("plain.ari"));
+  const std::size_t mark = s.be.raised.size();
+  s.click("Open the link");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }));
+  EXPECT_EQ(s.in("feed", "opened"), "yes") << s.in("feed", "why");
+  EXPECT_EQ(s.in("feed", "front"), "yes") << "raised, behind the sheet";
+  pump(s.rt(), 3);
+  EXPECT_EQ(s.be.raised_since(mark), "lift:Plain\nlift:" + sheet)
+      << "both without the keys, the sheet last: over it";
+  EXPECT_EQ(focus_of(s), focus) << "the keys stay";
+  EXPECT_TRUE(s.sheet_up());
+  EXPECT_EQ(s.entry("keys", "status"), "asking");
+}
+
+// A host that cannot raise a window without the focus (tvision's hosted mode) raises nothing
+// behind the sheet: the answer has front #f and says why, and the keys stay where they were.
+TEST(AriadneOpeningRequest, WhereTheHostCannotRaiseBehindTheSheetTheAnswerSaysSo) {
+  Opening s("sh14_front_no_lift");
+  s.be.lifts = false;
+  ASSERT_EQ(s.open("feed", s.uri("feed.ari"), true), "open");
+  ASSERT_EQ(s.open("plain", s.uri("plain.ari"), true), "open");
+  ASSERT_EQ(s.open("keys", s.uri("keys.ari")), "asking") << s.entry("keys", "error");
+  ASSERT_TRUE(s.sheet_up());
+  const std::string focus = focus_of(s);
+  put(s.app, "ui.shell.includes.feed.link", s.uri("plain.ari"));
+  const std::size_t mark = s.be.raised.size();
+  s.click("Open the link");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }));
+  EXPECT_EQ(s.in("feed", "opened"), "yes") << "the entry open on it is still the answer";
+  EXPECT_EQ(s.in("feed", "front"), "no");
+  EXPECT_TRUE(contains(s.in("feed", "why"), "a sheet or prompt is showing")) << s.in("feed", "why");
+  pump(s.rt(), 3);
+  EXPECT_EQ(s.be.raised_since(mark), "") << "nothing raised";
+  EXPECT_EQ(focus_of(s), focus) << "the keys stay";
+  EXPECT_TRUE(s.sheet_up());
+}
+
+// With a prompt showing (a §5.32 message box, over every window), the match is raised behind it,
+// without the keys; the prompt keeps them, and its answer still reaches its program.
+TEST(AriadneOpeningRequest, WithAPromptShowingTheMatchIsRaisedBehindIt) {
+  Opening s("sh14_front_prompt");
+  ASSERT_EQ(s.open("feed", s.uri("feed.ari"), true), "open");
+  ASSERT_EQ(s.open("plain", s.uri("plain.ari"), true), "open");
+  cvc::state::instance(s.app)("ariadne.limits.action_max_time").value(30.0);
+  const std::string focus = focus_of(s);
+  put(s.app, "ui.shell.includes.feed.link", s.uri("plain.ari"));
+  const std::size_t mark = s.be.raised.size();
+  s.click("Open it soon"); // its input now; it asks 0.3 s later
+  // Meanwhile a prompt of the shell's opens.
+  bool answered = false;
+  LaneProcess p;
+  p.program = "(state-set \"answer\" (message-box \"Sure?\" (dict \"title\" \"Sure\")))";
+  p.name = "prompt";
+  p.done = [&](const std::string &) { answered = true; };
+  s.rt().start_process(std::move(p));
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return !s.in("feed", "front").empty(); }));
+  EXPECT_EQ(s.in("feed", "opened"), "yes") << s.in("feed", "why");
+  EXPECT_EQ(s.in("feed", "front"), "yes") << "raised, behind the prompt";
+  pump(s.rt(), 3);
+  EXPECT_TRUE(s.be.saw("window:Sure")) << "still showing\n" << s.be.all();
+  EXPECT_EQ(s.be.raised_since(mark), "focus:Sure\n|\nlift:Plain")
+      << "the prompt took the keys as it opened, and the match was raised without them";
+  EXPECT_EQ(focus_of(s), focus) << "the keys stay";
+  s.be.click = "OK";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return answered; }));
+  EXPECT_EQ(peek(s.app, "ui.shell.answer"), "OK");
 }
 
 // ── links: the badge, trusted publishers ────────────────────────────────────────────────────────
@@ -993,4 +1206,183 @@ TEST(AriadneOpeningTerminal, TheSheetIsAWindowTvisionFrames) {
   EXPECT_EQ(peek(app, "ui.shell.apps.keys.status"), "open")
       << peek(app, "ui.shell.apps.keys.error") << "\n"
       << body;
+}
+
+// transfix/libcvc#2029 on the terminals: the feed asks for the other application while the sheet
+// is showing. Both are the catalog's, at the same place and size; the feed is clicked (in front,
+// with the focus), then the sheet, and the feed's request comes 0.3 s after its click.
+namespace {
+std::string placed(const char *doc, const char *window) {
+  std::string s = doc;
+  const std::string at = std::string("  - window: ") + window + "\n";
+  const std::size_t i = s.find(at);
+  if (i != std::string::npos)
+    s.insert(i + at.size(), "    pos: [960, 320]\n    size: [256, 160]\n");
+  return s;
+}
+
+// FTXUI, noting the title of the window each walk found with the focus.
+struct FocusFtxui : FtxuiBackend {
+  using FtxuiBackend::FtxuiBackend;
+  std::string focused;
+  void begin_frame() override {
+    focused.clear();
+    FtxuiBackend::begin_frame();
+  }
+  bool begin_window(const char *title, const char *id, const Size &size, float border,
+                    bool *p_open) override {
+    const bool shown = FtxuiBackend::begin_window(title, id, size, border, p_open);
+    if (window_focused())
+      focused = title;
+    return shown;
+  }
+};
+
+template <class Pred> bool term_until(Runtime &rt, Pred pred, const std::function<void()> &draw) {
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + seconds(10);
+  while (steady_clock::now() < deadline && !pred()) {
+    draw();
+    rt.drain();
+  }
+  draw();
+  return pred();
+}
+
+struct TermFront {
+  TempDir dir;
+  cvc::app app;
+  AppRuntime art{app, "ui.shell"};
+  explicit TermFront(const std::string &name, Backend &be) : dir(name) {
+    write_doc(dir.path, "feed.ari", placed(kFeed, "Feed"));
+    write_doc(dir.path, "plain.ari", placed(kPlain, "Plain"));
+    write_doc(dir.path, "keys.ari", kKeys);
+    art.set_backend(be);
+    art.load(write_doc(dir.path, "shell.ari", kShell).string());
+    cvc::state::instance(app)("ariadne.limits.action_max_time").value(30.0);
+  }
+  // The plain application, then the feed: the feed's window comes over it. Then the sheet, for a
+  // document that asks for keys.
+  bool open_all(const std::function<void()> &draw) {
+    Runtime &rt = art.runtime();
+    for (const char *as : {"plain", "feed"}) {
+      put(app, std::string("ui.shell.apps.") + as + ".catalog", "1");
+      put(app, std::string("ui.shell.apps.") + as + ".uri",
+          (dir.path / (std::string(as) + ".ari")).generic_string());
+      if (!term_until(rt, [&] { return open(as); }, draw))
+        return false;
+      draw();
+    }
+    put(app, "ui.shell.includes.feed.link", (dir.path / "plain.ari").generic_string());
+    put(app, "ui.shell.apps.keys.uri", (dir.path / "keys.ari").generic_string());
+    return term_until(rt, [&] { return peek(app, "ui.shell.apps.keys.status") == "asking"; }, draw);
+  }
+  std::string in(const std::string &key) { return peek(app, "ui.shell.includes.feed." + key); }
+  bool open(const char *as) {
+    return peek(app, std::string("ui.shell.apps.") + as + ".status") == "open";
+  }
+};
+} // namespace
+
+// FTXUI: the match is raised behind the sheet, over the feed, and the sheet keeps the focus.
+TEST(AriadneOpeningTerminal, InFtxuiTheMatchIsRaisedBehindTheSheetWhichKeepsTheFocus) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  FocusFtxui be{FtxuiBackend::Options{}};
+  TermFront t("sh14_front_ftxui", be);
+  Runtime &rt = t.art.runtime();
+  std::string screen;
+  const auto draw = [&] { screen = be.render_to_string(rt, 160, 40); };
+  ASSERT_TRUE(t.open_all(draw)) << screen;
+  ASSERT_TRUE(term_until(
+      rt, [&] { return screen.find("Open Keys?") != std::string::npos; }, draw))
+      << screen;
+  const auto press = [&](const std::string &label) {
+    int x = 0, y = 0;
+    if (!find_cell(screen, label, x, y))
+      return false;
+    be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, x, y));
+    be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, x, y));
+    draw();
+    return true;
+  };
+  // The feed's window, opened last, is over the plain one's.
+  ASSERT_EQ(screen.find("plain body"), std::string::npos) << screen;
+  ASSERT_TRUE(press("Open it soon")) << screen;
+  ASSERT_NE(screen.find("Open it soon"), std::string::npos) << "the feed in front\n" << screen;
+  ASSERT_TRUE(press("In its own words")) << screen;
+  ASSERT_EQ(be.focused, "Open Keys?") << "the sheet has the focus\n" << screen;
+  ASSERT_TRUE(term_until(rt, [&] { return !t.in("front").empty(); }, draw)) << screen;
+  EXPECT_EQ(t.in("opened"), "yes") << t.in("why");
+  EXPECT_EQ(t.in("front"), "yes") << t.in("why");
+  draw();
+  EXPECT_NE(screen.find("plain body"), std::string::npos) << "raised over the feed\n" << screen;
+  EXPECT_EQ(screen.find("Open it soon"), std::string::npos) << screen;
+  EXPECT_NE(screen.find("Open Keys?"), std::string::npos) << "the sheet still showing\n" << screen;
+  EXPECT_EQ(be.focused, "Open Keys?") << "and it keeps the focus";
+  // With the focus in the feed when the request comes, it stays there: nothing behind the sheet
+  // takes it, the sheet included.
+  put(t.app, "ui.shell.includes.feed.tree.Feed.raise", "1"); // the feed in front, with the focus
+  put(t.app, "ui.shell.includes.feed.front", "");
+  draw();
+  draw();
+  ASSERT_EQ(be.focused, "Feed") << screen;
+  ASSERT_TRUE(press("Open it soon")) << screen;
+  ASSERT_TRUE(term_until(rt, [&] { return !t.in("front").empty(); }, draw)) << screen;
+  EXPECT_EQ(t.in("front"), "yes") << t.in("why");
+  draw();
+  EXPECT_NE(screen.find("plain body"), std::string::npos) << "raised over the feed\n" << screen;
+  EXPECT_EQ(be.focused, "Feed") << "the focus stays where it was";
+}
+
+// tvision (FTXUI hosted) raises a window only by selecting it, which would take the focus from
+// the sheet: the match is not raised, and the answer has front #f and says why.
+TEST(AriadneOpeningTerminal, InTvisionTheMatchIsNotRaisedBehindTheSheetAndTheAnswerSaysSo) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  FtxuiBackend::Options o;
+  o.hosted = true;
+  FtxuiBackend be(o);
+  TermFront t("sh14_front_hosted", be);
+  Runtime &rt = t.art.runtime();
+  bool plain_raised = false;
+  const auto draw = [&] {
+    be.render_to_string(rt, 100, 40);
+    for (const FtxuiBackend::HostedWindow &w : be.hosted_windows())
+      plain_raised = plain_raised || (w.title == "Plain" && w.raise);
+  };
+  const auto window_id = [&](const std::string &title) {
+    for (const FtxuiBackend::HostedWindow &w : be.hosted_windows())
+      if (w.title == title)
+        return w.id;
+    return std::string();
+  };
+  ASSERT_TRUE(t.open_all(draw));
+  ASSERT_TRUE(term_until(rt, [&] { return !window_id("Open Keys?").empty(); }, draw));
+  const std::string feed = window_id("Feed");
+  ASSERT_FALSE(feed.empty());
+  const TermRows rows = be.render_window(feed, 40, 12);
+  int bx = -1, by = -1;
+  for (std::size_t r = 0; r < rows.size() && bx < 0; ++r) {
+    const std::string line = row_text(rows, r);
+    if (const std::size_t at = line.find("Open it soon"); at != std::string::npos) {
+      bx = 0;
+      for (std::size_t i = 0; i < at; ++i)
+        if ((static_cast<unsigned char>(line[i]) & 0xC0) != 0x80)
+          ++bx;
+      by = static_cast<int>(r);
+    }
+  }
+  ASSERT_GE(bx, 0);
+  be.feed_window(rt, feed, TermEvent::mouse_event(TermEvent::Mouse::Press, bx, by));
+  be.feed_window(rt, feed, TermEvent::mouse_event(TermEvent::Mouse::Release, bx, by));
+  plain_raised = false;
+  ASSERT_TRUE(term_until(rt, [&] { return !t.in("front").empty(); }, draw));
+  EXPECT_EQ(t.in("opened"), "yes") << t.in("why");
+  EXPECT_EQ(t.in("front"), "no");
+  EXPECT_TRUE(contains(t.in("why"), "a sheet or prompt is showing")) << t.in("why");
+  draw();
+  draw();
+  EXPECT_FALSE(plain_raised) << "the host was never told to raise it";
+  EXPECT_FALSE(window_id("Open Keys?").empty()) << "the sheet still showing";
 }

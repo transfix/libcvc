@@ -58,15 +58,15 @@ functions: |
   (defun t-tile (name)
     (set found -1)
     (for i (range 0 (if (state-exists "call.n") (int (state-get "call.n")) 0))
-      (if (= (state-get (str-concat "call.tile." (str i) ".name")) name) (set found i) #f))
+      (if (= (state-get (str-concat "call.tile." (str i) ".name")) name) (set found i) nil))
     found)
   (defun t-camera () (t-has (t-link (str-concat "media." (state-get "t.peer") ".camera"))))
   (defun t-mic ()
     (set held #f)
     (set key (t-link (str-concat "media." (state-get "t.peer") ".jb.buffered")))
     (if (t-has key)
-        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
-        #f)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) nil))
+        nil)
     held)
 
 init: |
@@ -110,7 +110,7 @@ on_tick: |
               (state-set "t.peer" (state-get (str-concat "call.tile." (str i) ".pid")))
               (state-set "t.tile" (str i))
               (t-phase "wait"))
-            #f)))
+            nil)))
   (if (and (= (state-get "t.phase") "wait") (t-camera) (t-mic)
            (= (state-get "call.e2ee") "on")
            (t-has (str-concat "call.tile." (state-get "t.tile") ".cam")))
@@ -122,7 +122,7 @@ on_tick: |
   ; three devices while it is there, and the pair's own again once it has gone.
   (if (and (= (state-get "t.phase") "third") (= (state-get "call.code_n") "3"))
       (state-set "t.code3" (state-get "call.code"))
-      #f)
+      nil)
   (if (and (= (state-get "t.phase") "third") (state-exists "t.code3")
            (= (state-get "call.code_n") "2"))
       (begin

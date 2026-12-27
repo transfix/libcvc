@@ -725,6 +725,500 @@ TYPED_TEST(ChannelFlow, AReceiverRestoredOntoAClosedDrainedKeyIsAnsweredAsTheClo
   EXPECT_EQ(this->text(gone2), "gone");
 }
 
+// --- Tee (IO-1b, ARIADNE_STDIO.md 5.5.1): copies of what a channel takes ---
+
+// A policy of `capacity` messages, `full`, copying into `copies` (resolved keys).
+channel_flow_policy tee_flow(std::size_t capacity, channel_full full,
+                             std::vector<std::string> copies = {}) {
+  channel_flow_policy p;
+  p.capacity = capacity;
+  p.full = full;
+  p.copies = std::move(copies);
+  return p;
+}
+
+TYPED_TEST(ChannelFlow, ATeeCopiesEachMessageTheChannelTakes) {
+  const std::string p = this->key("p"), c1 = this->key("c1"), c2 = this->key("c2");
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c1, c2})));
+  const int sender = this->start(R"S((why (msg-send "p" "hello")))S");
+  this->run();
+  EXPECT_EQ(this->text(sender), "ok");
+  for (const std::string &k : {p, c1, c2})
+    EXPECT_EQ(this->sched.pending_message_count(k), 1u) << k;
+  // The whole envelope, path included, and each copy its own: changing one changes no other.
+  const int reader = this->start(R"S((begin
+    (defun env (m) (json-encode (list (get-attr m "status") (get-attr m "path")
+                                      (get-attr m "content_type") (get-attr m "payload"))))
+    (set b (msg-recv "c1"))
+    (set c (msg-recv "c2"))
+    (set-attr b "payload" "changed")
+    (set a (msg-recv "p"))
+    (json-encode (list (get-attr a "payload") (= (env a) (env c))
+                       (get-attr c "payload")))))S");
+  this->run();
+  EXPECT_EQ(this->text(reader), R"(["hello",true,"hello"])");
+  const channel_stats s = this->sched.get_channel_stats(p);
+  EXPECT_EQ(s.sent, 1u);
+  EXPECT_EQ(s.policy.copies.size(), 2u);
+  EXPECT_EQ(this->sched.get_channel_stats(c1).sent, 1u) << "a copy counts as its target's send";
+}
+
+TYPED_TEST(ChannelFlow, ACopyIsOneHop) {
+  const std::string p = this->key("p"), c = this->key("c"), d = this->key("d");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(8, channel_full::drop, {d})));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  this->start(R"S((msg-send "p" "x"))S");
+  this->run();
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(d), 0u) << "a copy was copied on";
+  this->start(R"S((msg-send "c" "y"))S");
+  this->run();
+  EXPECT_EQ(this->sched.pending_message_count(d), 1u) << "c's own sends are still copied";
+}
+
+TYPED_TEST(ChannelFlow, AReceiverWaitingOnACopyTakesIt) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int receiver = this->start(R"S((get-attr (msg-recv "c") "payload"))S");
+  this->run();
+  ASSERT_EQ(this->status(receiver), process_status::waiting);
+  this->start(R"S((msg-send "p" "taken"))S");
+  this->run();
+  EXPECT_EQ(this->text(receiver), "taken");
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u) << "the primary keeps its own";
+  EXPECT_EQ(this->sched.pending_message_count(c), 0u);
+}
+
+TYPED_TEST(ChannelFlow, AFullDropOrRefuseCopyIsDroppedAndCountedAndNeverStopsTheSender) {
+  for (const channel_full f : {channel_full::drop, channel_full::refuse}) {
+    const std::string p = this->key(std::string("p_") + to_string(f));
+    const std::string c = this->key(std::string("c_") + to_string(f));
+    ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, f)));
+    ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+    const int sender = this->start("(json-encode (list (why (msg-send \"" + std::string("p_") +
+                                   to_string(f) + "\" \"1\")) (why (msg-send \"" +
+                                   std::string("p_") + to_string(f) + "\" \"2\"))))");
+    this->run();
+    EXPECT_EQ(this->text(sender), R"(["ok","ok"])") << to_string(f);
+    const channel_stats cs = this->sched.get_channel_stats(c);
+    EXPECT_EQ(cs.queued, 1u) << to_string(f);
+    EXPECT_EQ(cs.dropped, 1u) << to_string(f);
+    EXPECT_EQ(cs.refused, 0u) << to_string(f) << ": a copy is never refused, only dropped";
+    EXPECT_EQ(this->sched.pending_message_count(p), 2u) << to_string(f);
+  }
+}
+
+TYPED_TEST(ChannelFlow, AnUndeclaredCopyTargetKeepsTheDefaultCapAndCountsItsDrops) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(2000, channel_full::drop, {c})));
+  const int pid = this->start(R"S((begin
+    (set i 0)
+    (while (< i 1030) (begin (msg-send "p" "x") (set i (+ i 1))))
+    (let ((s (msg-stats "c")))
+      (json-encode (list (get-attr s "queued") (get-attr s "declared") (get-attr s "dropped")
+                         (get-attr s "sent") (get-attr s "capacity") (get-attr s "full"))))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"([1024,false,6,1024,1024,"drop"])");
+  EXPECT_EQ(this->sched.pending_message_count(p), 1030u);
+}
+
+TYPED_TEST(ChannelFlow, AWaitCopyParksTheSenderAndNeitherChannelGetsItsMessage) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int sender = this->start(R"S((begin
+    (msg-send "p" "1")
+    (why (msg-send "p" "2"))))S");
+  this->run();
+  EXPECT_EQ(this->status(sender), process_status::waiting);
+  EXPECT_EQ(this->waiting_on(sender), "send " + p) << "it waits as a sender on the primary";
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(p).waited, 1u) << "the primary counts the wait";
+  EXPECT_EQ(this->sched.get_channel_stats(p).senders, 1u);
+  const int reader = this->start(R"S((get-attr (msg-recv "c") "payload"))S");
+  this->run();
+  EXPECT_EQ(this->text(reader), "1");
+  EXPECT_EQ(this->text(sender), "ok");
+  EXPECT_EQ(this->sched.pending_message_count(p), 2u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u) << "the admitted send's copy";
+}
+
+TYPED_TEST(ChannelFlow, AWaitPrimaryAndAWaitCopyAreAdmittedTogether) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(1, channel_full::wait, {c})));
+  const int sender = this->start(R"S((begin (msg-send "p" "1") (why (msg-send "p" "2"))))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + p);
+  this->start(R"S((msg-recv "p"))S");
+  this->run();
+  EXPECT_EQ(this->status(sender), process_status::waiting) << "admitted while c was full";
+  EXPECT_EQ(this->sched.pending_message_count(p), 0u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+  this->start(R"S((msg-recv "c"))S");
+  this->run();
+  EXPECT_EQ(this->text(sender), "ok");
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+}
+
+TYPED_TEST(ChannelFlow, ParkedTeeSendersAreAdmittedInTheOrderTheyParked) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  this->start(R"S((msg-send "p" "0"))S");
+  this->run();
+  for (const char *m : {"a", "b", "c"}) {
+    this->start(std::string("(msg-send \"p\" \"") + m + "\")");
+    this->run();
+  }
+  EXPECT_EQ(this->sched.get_channel_stats(p).senders, 3u);
+  const int reader = this->start(R"S((begin
+    (set out "")
+    (set i 0)
+    (while (< i 4)
+      (begin (set out (str-concat out (get-attr (msg-recv "c") "payload"))) (set i (+ i 1))))
+    (set i 0)
+    (while (< i 4)
+      (begin (set out (str-concat out (get-attr (msg-recv "p") "payload"))) (set i (+ i 1))))
+    out))S");
+  this->run();
+  EXPECT_EQ(this->text(reader), "0abc0abc");
+}
+
+// The room a pop makes on a copy target goes to the sender that parked first, whether it parked
+// on the target itself or on a primary that copies into it.
+TYPED_TEST(ChannelFlow, ATeeSenderThatParkedFirstIsAdmittedBeforeTheTargetsOwnSender) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  this->start(R"S((msg-send "c" "0"))S");
+  this->run();
+  const int tee_sender = this->start(R"S((begin (msg-send "p" "a") "a sent"))S");
+  this->run();
+  const int own_sender = this->start(R"S((begin (msg-send "c" "b") "b sent"))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(tee_sender), "send " + p);
+  ASSERT_EQ(this->waiting_on(own_sender), "send " + c);
+  const int reader = this->start(R"S((begin
+    (set a (get-attr (msg-recv "c") "payload"))
+    (set b (get-attr (msg-recv "c") "payload"))
+    (set d (get-attr (msg-recv "c") "payload"))
+    (str-concat a b d)))S");
+  this->run();
+  EXPECT_EQ(this->text(reader), "0ab");
+  EXPECT_EQ(this->text(tee_sender), "a sent");
+  EXPECT_EQ(this->text(own_sender), "b sent");
+}
+
+// A parked sender holds no room: with a tees b and b tees a, both `wait`, one sender on each and
+// a reader that alternates, every message arrives and both senders end.
+TYPED_TEST(ChannelFlow, MutualWaitTeesDoNotDeadlock) {
+  const std::string a = this->key("a"), b = this->key("b");
+  ASSERT_TRUE(this->sched.declare_channel(a, tee_flow(1, channel_full::wait, {b})));
+  ASSERT_TRUE(this->sched.declare_channel(b, tee_flow(1, channel_full::wait, {a})));
+  const int sa = this->start(R"S((begin
+    (msg-send "a" "a1") (msg-send "a" "a2") (msg-send "a" "a3") "a done"))S");
+  const int sb = this->start(R"S((begin
+    (msg-send "b" "b1") (msg-send "b" "b2") (msg-send "b" "b3") "b done"))S");
+  const int reader = this->start(R"S((begin
+    (set n 0)
+    (set i 0)
+    (while (< i 6)
+      (begin (msg-recv "a") (msg-recv "b") (set n (+ n 2)) (set i (+ i 1))))
+    n))S");
+  this->run();
+  EXPECT_EQ(this->text(sa), "a done");
+  EXPECT_EQ(this->text(sb), "b done");
+  const std::optional<value_t> r = this->sched.get_result(reader);
+  ASSERT_TRUE(r.has_value()) << "the reader did not end: " << this->waiting_on(reader);
+  EXPECT_EQ(std::get<int64_t>(r->v), 12);
+  EXPECT_EQ(this->sched.pending_message_count(a), 0u);
+  EXPECT_EQ(this->sched.pending_message_count(b), 0u);
+}
+
+TYPED_TEST(ChannelFlow, ClosingThePrimaryWakesATeeSenderWithClosedAndMakesNoCopy) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int sender = this->start(R"S((begin (msg-send "p" "1") (why (msg-send "p" "2"))))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + p);
+  this->start(R"S((msg-close "p"))S");
+  this->run();
+  EXPECT_EQ(this->text(sender), "closed");
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(c).dropped, 0u);
+}
+
+TYPED_TEST(ChannelFlow, ClosingAWaitCopyStopsItPacing) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int sender = this->start(R"S((begin (msg-send "p" "1") (why (msg-send "p" "2"))))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + p);
+  this->start(R"S((msg-close "c"))S");
+  this->run();
+  EXPECT_EQ(this->text(sender), "ok");
+  EXPECT_EQ(this->sched.pending_message_count(p), 2u);
+  const channel_stats cs = this->sched.get_channel_stats(c);
+  EXPECT_EQ(cs.queued, 1u) << "a close keeps what is queued";
+  EXPECT_EQ(cs.dropped, 1u) << "the copy into the closed channel";
+}
+
+TYPED_TEST(ChannelFlow, ClosingThePrimaryLeavesItsCopiesOpen) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int pid = this->start(R"S((begin
+    (msg-close "p")
+    (json-encode (list (why (msg-send "p" "x")) (why (msg-send "c" "y"))
+                       (get-attr (msg-stats "c") "closed")))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"(["closed","ok",false])");
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+}
+
+TYPED_TEST(ChannelFlow, ARefusedDroppedOrClosedSendMakesNoCopy) {
+  const std::string r = this->key("r"), d = this->key("d"), x = this->key("x");
+  const std::string rc = this->key("rc"), dc = this->key("dc"), xc = this->key("xc");
+  ASSERT_TRUE(this->sched.declare_channel(r, tee_flow(1, channel_full::refuse, {rc})));
+  ASSERT_TRUE(this->sched.declare_channel(d, tee_flow(1, channel_full::drop, {dc})));
+  ASSERT_TRUE(this->sched.declare_channel(x, tee_flow(8, channel_full::drop, {xc})));
+  const int pid = this->start(R"S((begin
+    (msg-close "x")
+    (json-encode (list (why (msg-send "r" "1")) (why (msg-send "r" "2"))
+                       (why (msg-send "d" "1")) (why (msg-send "d" "2"))
+                       (why (msg-send "x" "1"))))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"(["ok","full","ok","ok","closed"])");
+  EXPECT_EQ(this->sched.pending_message_count(rc), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(dc), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(xc), 0u);
+  EXPECT_EQ(this->sched.get_channel_stats(d).dropped, 1u);
+}
+
+// The sender gets the primary's answer: a full `drop` or `refuse` primary drops or refuses at
+// once, whatever room its `wait` copy has, and never parks.
+TYPED_TEST(ChannelFlow, AFullDropOrRefusePrimaryAnswersAtOnceAndNeverParks) {
+  const std::string c = this->key("c"), d = this->key("d"), r = this->key("r");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(d, tee_flow(1, channel_full::drop, {c})));
+  ASSERT_TRUE(this->sched.declare_channel(r, tee_flow(1, channel_full::refuse, {c})));
+  const int pid = this->start(R"S((begin
+    (set a (why (msg-send "d" "1")))
+    (msg-recv "c")
+    (set b (why (msg-send "r" "1")))
+    (json-encode (list a b (why (msg-send "d" "2")) (why (msg-send "r" "2"))))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), R"(["ok","ok","ok","full"])");
+  EXPECT_EQ(this->sched.get_channel_stats(d).dropped, 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(r).refused, 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(d).waited, 0u);
+  EXPECT_EQ(this->sched.get_channel_stats(r).waited, 0u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+}
+
+// A sender parked on a `drop` or `refuse` primary for its `wait` copy, whose primary filled
+// meanwhile (a host's post): once the copy has room, the primary's policy settles it, as a send
+// then would be: dropped and counted (its msg-send gives ok), or refused (full).
+TYPED_TEST(ChannelFlow, ATeeSenderWhosePrimaryFilledMeanwhileIsSettledByThePrimarysPolicy) {
+  for (const channel_full f : {channel_full::drop, channel_full::refuse}) {
+    const std::string name = std::string("p_") + to_string(f);
+    const std::string cname = std::string("c_") + to_string(f);
+    const std::string p = this->key(name), c = this->key(cname);
+    ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+    ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(1, f, {c})));
+    this->start("(begin (msg-send \"" + name + "\" \"1\") (msg-recv \"" + name + "\"))");
+    this->run();
+    ASSERT_EQ(this->sched.pending_message_count(p), 0u);
+    ASSERT_EQ(this->sched.pending_message_count(c), 1u);
+    const int sender = this->start("(why (msg-send \"" + name + "\" \"2\"))");
+    this->run();
+    ASSERT_EQ(this->waiting_on(sender), "send " + p) << to_string(f);
+    EXPECT_EQ(this->sched.deliver_to_receivers(p, value_t(std::string("posted"))), 0);
+    EXPECT_EQ(this->sched.get_channel_stats(c).dropped, 1u) << "the post's copy: c is full";
+    this->start("(msg-recv \"" + cname + "\")");
+    this->run();
+    EXPECT_EQ(this->text(sender), f == channel_full::drop ? "ok" : "full") << to_string(f);
+    const channel_stats ps = this->sched.get_channel_stats(p);
+    EXPECT_EQ(ps.queued, 1u) << to_string(f) << ": the post";
+    EXPECT_EQ(ps.dropped, f == channel_full::drop ? 1u : 0u) << to_string(f);
+    EXPECT_EQ(ps.refused, f == channel_full::refuse ? 1u : 0u) << to_string(f);
+    EXPECT_EQ(this->sched.pending_message_count(c), 0u) << to_string(f) << ": no copy of it";
+  }
+}
+
+// A sender parked for its `wait` copy's room waits at most its time limit, as one parked on its
+// own channel does (IO-1's D3): its process then ends time_limit_exceeded, which no try catches.
+TYPED_TEST(ChannelFlow, ATeeSendersWaitIsBoundedByItsTimeLimit) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  execute_options opts;
+  opts.max_time = 0.3;
+  const int sender = this->start(R"S((begin (msg-send "p" "1")
+    (try (msg-send "p" "2") (catch (TimeoutError e) "caught"))))S",
+                                 opts);
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + p);
+  const auto t0 = std::chrono::steady_clock::now();
+  this->run_until_done(sender, 5.0);
+  const double waited =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_EQ(this->status(sender), process_status::killed);
+  EXPECT_EQ(this->error(sender), "time_limit_exceeded");
+  EXPECT_LT(waited, 3.0);
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(p).senders, 0u);
+}
+
+TYPED_TEST(ChannelFlow, AHostPostIsCopiedAndAFullWaitCopyDropsIt) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  EXPECT_EQ(this->sched.deliver_to_receivers(p, value_t(std::string("a"))), 0);
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+  EXPECT_EQ(this->sched.deliver_to_receivers(p, value_t(std::string("b"))), 0);
+  EXPECT_EQ(this->sched.pending_message_count(p), 2u) << "a host's post never waits";
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+  EXPECT_EQ(this->sched.get_channel_stats(c).dropped, 1u);
+}
+
+TYPED_TEST(ChannelFlow, ADeclarationWithMoreThanEightSelfOrRuntimeCopiesIsRefused) {
+  const std::string p = this->key("p");
+  std::vector<std::string> nine;
+  for (int i = 0; i < 9; ++i)
+    nine.push_back(this->key("c" + std::to_string(i)));
+  EXPECT_FALSE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, nine)));
+  EXPECT_FALSE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {p})));
+  EXPECT_FALSE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {"doc#tick"})));
+  EXPECT_FALSE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {""})));
+  EXPECT_FALSE(this->sched.declare_channel(
+      p, tee_flow(8, channel_full::drop, {this->key("c"), this->key("c")})));
+  EXPECT_FALSE(this->sched.get_channel_stats(p).state) << "a refused declaration makes no state";
+  nine.pop_back();
+  EXPECT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, nine)));
+}
+
+TYPED_TEST(ChannelFlow, TheFirstPolicyHoldsItsCopiesIncluded) {
+  const std::string p = this->key("p"), c = this->key("c"), d = this->key("d");
+  EXPECT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  EXPECT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  EXPECT_FALSE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {d})));
+  EXPECT_FALSE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop)));
+  const channel_stats s = this->sched.get_channel_stats(p);
+  ASSERT_EQ(s.policy.copies.size(), 1u);
+  EXPECT_EQ(s.policy.copies[0], c);
+}
+
+TYPED_TEST(ChannelFlow, MsgStatsCountsAPrimarysCopies) {
+  ASSERT_TRUE(this->sched.declare_channel(
+      this->key("p"), tee_flow(8, channel_full::drop, {this->key("c1"), this->key("c2")})));
+  const int pid = this->start(R"S((json-encode (list (get-attr (msg-stats "p") "copies")
+                                                     (get-attr (msg-stats "c1") "copies")
+                                                     (get-attr (msg-stats "q") "copies"))))S");
+  this->run();
+  EXPECT_EQ(this->text(pid), "[2,0,0]");
+}
+
+// declare_flow declares a copy's own policy before the primary's, so a `wait` copy no program
+// has named yet paces the first send.
+TYPED_TEST(ChannelFlow, ADocumentsTeeDeclaresItsWaitCopyBeforeTheFirstSend) {
+  const std::string p = this->key("p"), c = this->key("c");
+  channel_policy cp;
+  cp.flow = {{p, tee_flow(8, channel_full::drop, {c})}, {c, tee_flow(1, channel_full::wait)}};
+  this->ictx.channels = &cp;
+  const int sender = this->start(R"S((begin (msg-send "p" "1") (why (msg-send "p" "2"))))S");
+  this->run();
+  EXPECT_EQ(this->waiting_on(sender), "send " + p);
+  EXPECT_TRUE(this->sched.get_channel_stats(c).declared);
+  this->start(R"S((msg-recv "c"))S");
+  this->run();
+  EXPECT_EQ(this->text(sender), "ok");
+  this->ictx.channels = nullptr;
+}
+
+// A document's copies are checked once, in the document's own scope, when it loads
+// (Runtime::set_channel_flow; review io1b-tee-sandbox-2). A program that sends on the channel gets
+// them, a sandboxed one through a grant included: its send, close and stats are never refused for
+// a copy outside its own root.
+TYPED_TEST(ChannelFlow, ASandboxedProgramsSendIsCopiedAsItsDocumentDeclared) {
+  const std::string p = this->key("p");
+  channel_policy cp;
+  cp.sandbox = "file:/apps/doc";
+  cp.flow = {{p, tee_flow(8, channel_full::drop, {"shell.log"})}};
+  this->ictx.channels = &cp;
+  const int pid = this->start(R"S((try (json-encode (list (why (msg-send "p" "x"))
+                                                     (get-attr (msg-stats "p") "copies")))
+    (catch (PermissionError e) (get-attr e "message"))))S");
+  this->run();
+  this->ictx.channels = nullptr;
+  EXPECT_EQ(this->text(pid), "[\"ok\",1]");
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count("shell.log"), 1u);
+}
+
+// A copy's state released (its document loaded again) and declared again still paces the primary
+// that copies into it: the table keeps which primaries copy into a key (review io1b-tee-perf-3).
+TYPED_TEST(ChannelFlow, AWaitCopyReleasedAndDeclaredAgainStillPacesItsPrimary) {
+  const std::string p = this->key("p"), c = "g.c";
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int first = this->start(R"S((why (msg-send "p" "1")))S");
+  this->run();
+  EXPECT_EQ(this->text(first), "ok");
+  EXPECT_EQ(this->sched.release_channels("g."), 1u);
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  const int sender = this->start(R"S((why (msg-send "p" "2")))S");
+  this->run();
+  ASSERT_EQ(this->waiting_on(sender), "send " + p) << "the copy still holds the first";
+  this->start(R"S((msg-recv "/g.c"))S");
+  this->run();
+  EXPECT_EQ(this->text(sender), "ok") << "a pop on the copy admits the primary's sender";
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+}
+
+// Default 12 (review io1b-tee-nit-4): a send that can't park because a `wait` copy is full names
+// that copy, whatever declared the policy.
+TYPED_TEST(ChannelFlow, ATeeSendThatCantParkNamesTheFullCopy) {
+  const std::string p = this->key("p"), c = this->key("c");
+  ASSERT_TRUE(this->sched.declare_channel(c, tee_flow(1, channel_full::wait)));
+  ASSERT_TRUE(this->sched.declare_channel(p, tee_flow(8, channel_full::drop, {c})));
+  const int pid = this->start(R"S((begin
+    (msg-send "p" "1")
+    (set g (generator (lambda () (yield (msg-send "p" "2")))))
+    (try (next g) (catch (RuntimeError e) (get-attr e "message")))))S");
+  this->run();
+  EXPECT_NE(this->text(pid).find("'" + c + "'"), std::string::npos) << this->text(pid);
+  EXPECT_EQ(this->text(pid).find("the channel 'p' is full"), std::string::npos) << this->text(pid);
+  EXPECT_EQ(this->sched.pending_message_count(p), 1u);
+  EXPECT_EQ(this->sched.pending_message_count(c), 1u);
+}
+
+// The table keeps which primaries copy into a key, so making a copy's entry reads them, not every
+// entry; a primary's release forgets its copies (review io1b-tee-perf-3).
+TEST(ChannelTable, ItKeepsWhichPrimariesCopyIntoAKeyUntilTheyAreReleased) {
+  detail::channel_table t;
+  t.note_copier("g.c", "doc.channels.p");
+  t.note_copier("g.c", "doc.channels.p");
+  t.note_copier("g.c", "other.channels.q");
+  t.get("doc.channels.p").policy = tee_flow(8, channel_full::drop, {"g.c"});
+  t.get("other.channels.q").policy = tee_flow(8, channel_full::drop, {"g.c"});
+  ASSERT_NE(t.copiers_of("g.c"), nullptr);
+  EXPECT_EQ(*t.copiers_of("g.c"), (std::vector<std::string>{"doc.channels.p", "other.channels.q"}));
+  EXPECT_EQ(t.copiers_of("doc.channels.p"), nullptr);
+  t.take_under("doc.channels.");
+  ASSERT_NE(t.copiers_of("g.c"), nullptr);
+  EXPECT_EQ(*t.copiers_of("g.c"), (std::vector<std::string>{"other.channels.q"}));
+  t.take_under("other.");
+  EXPECT_EQ(t.copiers_of("g.c"), nullptr);
+}
+
 // --- What a move can't carry yet: refused (the codec part of IO-1 follows MC.9-MC.11) ---
 
 TEST(ChannelFlowMoves, ASnapshotRefusesAFamilyWhoseKeysHaveChannelState) {
@@ -838,6 +1332,37 @@ TEST(ChannelFlowMoves, ASnapshotRefusesAReceiverOnAKeyWithStateOutsideItsKeyRoot
   const family_check c = sched.can_snapshot(pids, fo);
   EXPECT_EQ(c.what, move_refusal::channel_flow) << c.message;
   EXPECT_EQ(c.pid, pid);
+}
+
+// IO-1b: a tee makes its copy targets keys with state, so a family whose keys hold only a copy
+// target is refused until the codec carries channel flow.
+TEST(ChannelFlowMoves, ASnapshotRefusesAFamilyWhoseKeysHoldOnlyACopyTarget) {
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  async_scheduler sched;
+  sched.set_watch_root(&tree);
+  memory_tracker tracker;
+  intrinsics_context ictx;
+  ictx.sched = &sched;
+  ictx.tracker = &tracker;
+  ictx.proc = make_process();
+  apply_chroot(ictx, tree, "side");
+  environment_ptr env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  execute_options opts;
+  opts.env = env;
+  const int pid = sched.execute(std::string(R"S((begin (msg-recv "in") 1))S"), opts);
+  sched.sync_run(1000000, 5.0);
+  family_options fo;
+  fo.key_roots = {"side"};
+  const int pids[] = {pid};
+  ASSERT_TRUE(sched.can_snapshot(pids, fo).ok()) << sched.can_snapshot(pids, fo).message;
+  const std::string target = resolve_channel_key("side", "log");
+  ASSERT_TRUE(sched.declare_channel(resolve_channel_key("doc", "out"),
+                                    tee_flow(4, channel_full::drop, {target})));
+  const family_check c = sched.can_snapshot(pids, fo);
+  EXPECT_EQ(c.what, move_refusal::channel_flow) << c.message;
+  EXPECT_NE(c.message.find(target), std::string::npos) << c.message;
 }
 
 } // namespace

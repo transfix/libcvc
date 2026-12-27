@@ -374,6 +374,8 @@ struct Mistake {
 };
 
 const Mistake kMistakes[] = {
+    {"a tee of more than 8", "channels:\n  - {channel: out, tee: [a, b, c, d, e, f, g, h, i]}\n",
+     "/channels/0/tee", "too many items", 0, 0},
     {"a misspelt key",
      "windows:\n  - window: W\n    children:\n      - slider_int: N\n        bnd: n\n",
      "/windows/0/children/0", "unknown key 'bnd'", 5, 9},
@@ -466,6 +468,9 @@ const Mistake kMistakes[] = {
 };
 
 const char *const kValid[] = {
+    // IO-1b: a channel's tee:
+    "channels:\n  - {channel: out, tee: [log, /bus]}\n  - {channel: log, capacity: 64KiB, full: "
+    "drop}\n  - {channel: bus, global: true}\n",
     // a world: block with a controller's own policy, ~ giving a key back to the room
     "world:\n  avatars:\n    archetypes:\n      g1: {body: {mass: 35}, controllers: [humanoid@1]}\n"
     "    policy: {max_speed: 4, energy: {run_cost: 0.4, empty: rest}}\n  controllers:\n"

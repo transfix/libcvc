@@ -71,6 +71,16 @@
 #endif
 #endif
 #endif
+// SH17e-5 (4.7) OpenBSD's pledge and unveil, FreeBSD's capability mode: applied when told
+// --confine, which the launcher does not say there until a BSD CI job runs them (see
+// sandbox_confine.h).
+#if defined(__OpenBSD__)
+#define ARI_SANDBOX_PLEDGE 1
+#include <unistd.h>
+#elif defined(__FreeBSD__)
+#define ARI_SANDBOX_CAPSICUM 1
+#include <sys/capsicum.h>
+#endif
 #if defined(CVC_SH17_PROBES)
 #include <arpa/inet.h>
 #include <csignal>
@@ -727,6 +737,33 @@ bool confine_self([[maybe_unused]] Confinement &c, std::string &why) {
   }
 #pragma clang diagnostic pop
   c.files = "sandbox";
+  return true;
+#elif defined(ARI_SANDBOX_PLEDGE)
+  if (!c.requested)
+    return true;
+  // SH17e-5 (4.7) no file is visible to it: the whole tree unveiled with no permission, then the
+  // unveil locked. Then pledge's "stdio" alone: it keeps the descriptors it has, its memory (none
+  // executable), its threads, the clock and signals to itself. Any other call kills it (SIGABRT).
+  // The unveil comes first: after the pledge it may not call unveil.
+  if (unveil("/", "") != 0 || unveil(nullptr, nullptr) != 0) {
+    why = std::string("unveil: ") + std::strerror(errno);
+    return false;
+  }
+  if (pledge("stdio", nullptr) != 0) {
+    why = std::string("pledge: ") + std::strerror(errno);
+    return false;
+  }
+  return true;
+#elif defined(ARI_SANDBOX_CAPSICUM)
+  if (!c.requested)
+    return true;
+  // SH17e-5 (4.7) capability mode: no global namespace, so no path, no address to connect to and
+  // no other process by its pid; the descriptors it has keep working. It leaves a fork (whose exec
+  // needs a path, refused) and executable memory: the probes will show both where they run.
+  if (cap_enter() != 0) {
+    why = std::string("cap_enter: ") + std::strerror(errno);
+    return false;
+  }
   return true;
 #else
   (void)why;

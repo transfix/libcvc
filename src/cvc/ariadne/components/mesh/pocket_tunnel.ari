@@ -61,7 +61,7 @@ functions: |
   ; JOB.params.* seeded from the table the first time.
   (defun pocket-tunnel-seed (job)
     (set v (state-get (str-concat job ".params.cocone_phi")))
-    (if (or (is-null v) (= v "")) (pocket-tunnel-defaults job) #f))
+    (if (or (is-null v) (= v "")) (pocket-tunnel-defaults job) nil))
   ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
   (defun pocket-tunnel-run (job source item)
     (pocket-tunnel-seed job)
@@ -94,21 +94,21 @@ functions: |
               (state-set (str-concat job ".info." k) (str (get-attr r k))))
             (set shown (list))
             (for f (get-attr r "features")
-              (if (>= (get-attr f "shown") 0) (append shown f) #f))
+              (if (>= (get-attr f "shown") 0) (append shown f) nil))
             (set lines "")
             (for rank (range (length shown))
               (for f shown
                 (if (= (get-attr f "shown") rank)
                   (set lines (if (= lines "") (pocket-tunnel-feature f)
                                  (str-concat lines "\n" (pocket-tunnel-feature f))))
-                  #f)))
+                  nil)))
             (state-set (str-concat job ".info.features") lines)
             (set w "")
             (for line (get-attr r "warnings")
               (set w (if (= w "") line (str-concat w "; " line))))
             (state-set (str-concat job ".info.warnings") w))
-          #f))
-      #f))
+          nil))
+      nil))
 
 units:
   pocket_tunnel:
