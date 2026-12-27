@@ -3155,14 +3155,18 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     that predicts with it), else the relay's blocks played out (above). A newest block 2 s behind
     the holon's clock is from before the rules changed: the box again.
 - **The robot in the browser, measured** (docs/MUJOCO.md, "In a browser").
-  - A 20 ms period (the policy and 10 MuJoCo steps) costs 0.9–1.2 ms in Chrome and 1.5 to 1.8
-    times native under node: 7.6% of a 60 Hz frame. The module is 1.07 MB brotli; the G1's
-    files are 7.1 MB brotli.
+  - A 20 ms period (the policy and 10 MuJoCo steps) costs 0.9–1.2 ms in Chrome (under node, 1.5
+    to 1.8 times native); one robot takes 7.6% of a 60 Hz frame. MuJoCo and the robot add 0.97 MB brotli
+    to arigl-web's 13.2 MB; the G1's files are 7.1 MB brotli more, fetched only by a page that
+    runs the robot.
   - Wasm and native part in the first period's bits, but the walking robot stays within
     2.1e-12 m of itself over 60 s: no build makes a client miss.
   - A client in step with the relay predicts its robot exactly. One that joins as clients do now
     misses by 24.5 mm on the mean, about as much as the box, because its robot walks in another
     phase. Prediction needs the robot's state sent at join first.
+  - Live, arigl-web in Chrome against a local arisrv: the full model missed by 24.2 mm on the
+    mean and was corrected on 1.4% of samples; the box missed by 27.9 mm and was corrected on
+    19.3%.
   - So: replay for other participants' robots, prediction for a page's own, no full in-browser
     simulation.
 - **In a browser** (`cvcpkg/recipes/ariglx-web`, and arigl-web's recipe the same way). A conference page draws a G1 from the relay's

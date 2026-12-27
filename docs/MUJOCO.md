@@ -672,9 +672,10 @@ Three things run the G1 in a browser:
 - **Prediction.** A conference page whose config sets `CVC_HUMANOID_PREDICTION: "1"` (with the
   G1's preload and `CVC_MUJOCO_MENAGERIE`) predicts its own G1 with the full model
   (`holon_config::humanoid_prediction`) rather than the walker's box. `CVC_ARIGL_PREDICTION_LOG:
-  "1"` logs every 10 s how the prediction met the relay's samples (`holon::prediction`): how many
-  were checked against the tick they were predicted for, how many were further off than
-  `reconcile_tol` and corrected, and the error's mean, RMS and largest.
+  "1"` logs every 10 s how the prediction met the relay's samples in those 10 s
+  (`holon::prediction`, then `reset_prediction`): how many were checked against the tick they
+  were predicted for, how many were further off than `reconcile_tol` and corrected, and the
+  error's mean, RMS and largest.
 
 **Measured** (2026-12-27: Windows 11 on 22 logical CPUs shared with other builds; MuJoCo 4.0.0+cvc.5,
 emsdk 5.0.7, node 22.16, Chrome 156):
@@ -696,7 +697,9 @@ and node's 1.39–1.87 ms: wasm costs 1.5 to 1.8 times native.
 - **The download.** `g1_web.wasm` is 3.66 MB (1.40 MB gzip, 1.07 MB brotli) and its JS 67 KB
   (19 KB gzip). The G1's files are larger than the code: 19.7 MB in 37 files (8.7 MB gzip,
   7.1 MB brotli), most of it the 35 STL meshes, which MuJoCo collides with. A precompiled MJB
-  is 80 MB, so it does not help. ⟨arigl-web⟩
+  is 80 MB, so it does not help. arigl-web (single-threaded, built twice from this tree) is
+  3.44 MB larger with MuJoCo and the robot: 60.1 MB against 56.6 MB raw, 20.2 against 18.9 MB
+  gzip, 14.2 against 13.2 MB brotli (6–7% more). A page that runs no robot pays only that.
 - **The bindings.** The package's own JS bindings (`share/mujoco/wasm/mujoco.wasm`) shipped
   3.3 MB of DWARF in a 9.8 MB module until `+cvc.6` (cy-pca/cvcpkg#720) stripped it: 6.5 MB
   (1.27 MB brotli). libcvc does not use them; `g1_web` links `libmujoco.a`.
@@ -764,6 +767,20 @@ holon over a 50 ms link each way for 60 s of turns, stops and a fast stretch, wi
   stepped through the ticks it skips, and from then on it is in another phase of its gait. A
   correction moves only the root, so it stays there, and the full model misses about as much as
   the box.
+- **Live, a browser against a relay.** arigl-web built with MuJoCo (this branch, single-threaded)
+  in Chrome 156, joined to a local native `arisrv` (`--mujoco-menagerie`, a room whose avatars are
+  G1s on humanoid@1) on the same box, walked through 60 s of keys (forward, stop, an arc, back,
+  a turn, forward, a side arc, stop) with `CVC_ARIGL_PREDICTION_LOG=1`:
+
+  | the page predicts with | checked | corrected | mean | largest |
+  |---|---|---|---|---|
+  | the full model | 5283 | 76 (1.4%) | 24.2 mm | 67.5 mm |
+  | the walker's box | 3481 | 673 (19.3%) | 27.9 mm | 97.1 mm |
+
+  The full model's figures are the test's joined ones: a wasm client of a native relay predicts
+  as a native client does. The box's mean error is close, but its misses run further past
+  `reconcile_tol`: it was corrected 14 times as often. Each run's 10 s windows are summed; the
+  page joined, sat for its first window or two and then walked.
 - **So prediction needs the robot's state at join.** The relay would send the joiner its robot's
   `g1_walker::snapshot` (MuJoCo's state and the controller's), or at least the gait's phase, and
   the client would restore it. Not built yet.
@@ -771,9 +788,10 @@ holon over a 50 ms link each way for 60 s of turns, stops and a fast stretch, wi
 ### What the browser should do with the robot
 
 - **Other participants' robots: replay**, as pages do now: the relay's joint blocks, no MuJoCo.
-- **A page's own robot: prediction with the full model**, once a joiner gets the robot's state.
-  It costs 1.2–1.7 ms a period and the download above, and only pages that run the robot pay it.
-  The build does not matter: the floating point keeps wasm and native 1e-12 m apart.
+- **A page's own robot: prediction with the full model.** Even joined as now, it is corrected
+  on 1.4% of samples where the box is on 19%; once a joiner gets the robot's state it should be
+  exact. It costs 1.2–1.7 ms a period and the download above, and only pages that run the robot
+  pay it. The build does not matter: the floating point keeps wasm and native 1e-12 m apart.
 - **Not full in-browser simulation** (a page as the robot's authority, or pages in lockstep).
   The cost would allow it, but lockstep needs equal bits, which builds do not give, and a page
   as authority gives up the relay's checks for no gain the prediction does not already give.
