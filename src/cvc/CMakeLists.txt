@@ -110,6 +110,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/plant_host.h
   ../../inc/cvc/physics/scrub_plant.h
   ../../inc/cvc/physics/pose_tracker.h
+  ../../inc/cvc/physics/pose_binding.h
   ../../inc/cvc/physics/physics_codec.h
   ../../inc/cvc/physics/nav_plant.h
   ../../inc/cvc/physics/nav_eval.h
@@ -542,6 +543,7 @@ set(SOURCE_FILES
   physics/plant_host.cpp
   physics/scrub_plant.cpp
   physics/pose_tracker.cpp
+  physics/pose_binding.cpp
   physics/physics_codec.cpp
   physics/binding_meta.cpp
   physics/nav_plant.cpp
@@ -785,10 +787,13 @@ endforeach()
 # contraction, as for cvc::physics below.
 # So do the models a client predicts its vehicle with (vehicle_kinematics, vehicle_dynamics;
 # ARIADNE_WORLDS.md section 18.7's plant_gate_test holds their kernels to the bit).
+# So does the Tierwall arena's kernel, its levels and its snapshot codec (ARIADNE_CANVAS_CV10.md
+# 7.8, BK1): arena_gate_test checks every step's hash against its trace, natively and as wasm.
 set(_cvc_exact_math_sources algo/det_math.cpp algo/wind_field.cpp ocean/spectrum.cpp ocean/h0.cpp ocean/shore.cpp
                             ocean/fft.cpp ocean/sea_surface.cpp ocean/ewave.cpp
                             ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp
-                            ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp)
+                            ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp
+                            ariadne/arena_step.cpp ariadne/arena_levels.cpp ariadne/arena_codec.cpp)
 if(NOT MSVC)
   set_source_files_properties(${_cvc_exact_math_sources}
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
@@ -1961,6 +1966,9 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_re
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
 list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_socket_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_people.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_media.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/conference/call_rooms.cpp ariadne/conference/relay_links.cpp ariadne/conference/call_frame.cpp ariadne/conference/call_e2ee.cpp ariadne/conference/audio_tone.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/world_people.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/humanoid_pose.cpp ariadne/humanoid_skin.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/canvas_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
+# A viewer's camera from its keys (camera_rig.h): cvcGL's CameraController and a renderer with no
+# cvcGL (an Unreal backend) both drive theirs with it.
+list(APPEND SOURCE_FILES ariadne/camera_rig.cpp)
 # §13 scripted input for a document test and a snapshot: its steps and the player (input_script.h).
 list(APPEND SOURCE_FILES ariadne/input_script.cpp)
 # SH17d-6b procedural nodes' parameter caps for an application in a process of its own
@@ -1997,6 +2005,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/color_value.h)
 # roles, their derivation, the look resolved, contrast, the terminal mappings.
 list(APPEND SOURCE_FILES ariadne/ui_theme.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/ui_theme.h)
+# The look in the core (ARIADNE_THEMES.md section 4, TH2): appearance: leaves, the theme catalogue,
+# the mirror.
+list(APPEND SOURCE_FILES ariadne/appearance.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/appearance.h)
 # ARIADNE_SHELL.md 4.9 applications' icons: meta.icons, a menu item's icon:, the size drawn.
 list(APPEND SOURCE_FILES ariadne/app_icons.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/app_icons.h)
@@ -2007,6 +2019,11 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/main_window.h)
 # its shapes' geometry, hit testing and a coverage rasterizer. GL-free.
 list(APPEND SOURCE_FILES ariadne/canvas.cpp ariadne/canvas_path.cpp ariadne/canvas_raster.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/canvas.h)
+# Tierwall's arena kernel (docs/roadmap/ARIADNE_CANVAS_CV10.md 7.9, BK1): the rules, the step, the
+# level generator and the snapshot codec. GL-free, standard library only; on the exact-math list.
+list(APPEND SOURCE_FILES ariadne/arena_step.cpp ariadne/arena_levels.cpp ariadne/arena_codec.cpp
+                         ariadne/arena_internal.h)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/arena.h)
 # Its raster goldens (src/cvc/tests/data/canvas-goldens) hold on every platform within 1 a
 # channel: no FMA contraction (clang's default on the aarch64 macOS lanes).
 if(NOT MSVC)
@@ -2093,6 +2110,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/term_event.h
   ../../inc/cvc/ariadne/test_spec.h
   ../../inc/cvc/ariadne/scene_adapter.h
+  ../../inc/cvc/ariadne/camera_rig.h
   ../../inc/cvc/ariadne/bind.h
   ../../inc/cvc/ariadne/loader.h
   ../../inc/cvc/ariadne/uri.h
@@ -3801,6 +3819,10 @@ set(CVC_PHYSICS_REPLAY_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/physics_rep
 # plant_gate_test, the determinism gate per vehicle plant as a client runs it (ARIADNE_WORLDS.md
 # sections 5 and 18.7), built and run beside it: its trace, recorded once.
 set(CVC_PLANT_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/plant_gate_trace.json")
+# arena_gate_test, the Tierwall kernel's determinism gate (ARIADNE_CANVAS_CV10.md 7.8, BK1), built
+# and run beside them: its trace, the chain of every step's hash at 60, 120 and 240 Hz every 120
+# ticks, recorded once (`arena_gate_test --record <trace>`).
+set(CVC_ARENA_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/arena_gate_trace.json")
 function(cvc_setup_physics_replay target)
   target_link_libraries(${target} PRIVATE cvc)
   target_compile_features(${target} PRIVATE cxx_std_17)
@@ -3893,6 +3915,8 @@ else()
     cvc_setup_physics_replay(physics_replay_test)
     add_executable(plant_gate_test tests/plant_gate.cpp)
     cvc_setup_physics_replay(plant_gate_test)
+    add_executable(arena_gate_test tests/arena_gate_test.cpp)
+    cvc_setup_physics_replay(arena_gate_test)
   endif()
   if(CVC_BUILD_WORLD_GOLDEN)
     add_executable(world_identity_golden_test tests/world_identity_golden_test.cpp)

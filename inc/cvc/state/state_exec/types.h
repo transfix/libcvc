@@ -424,6 +424,10 @@ public:
   /// counting, and the step path pays one test of this field per list form and decision.
   coverage_shard *coverage = nullptr;
   std::size_t native_depth = 0;            ///< levels of native nesting (detail::native_nesting)
+  /// Data jobs stepping in it now, or making a call they asked for (detail::data_job_running).
+  /// While one is, the stepping process's top frame waits on a job that lives on the native stack,
+  /// not in its state, so fork refuses: a copy of the stack could not finish that call.
+  std::size_t data_jobs = 0;
   detail::await_slot *await = nullptr;     ///< the native call that may park (can_await)
   /// The environment of the frame applying the native call in progress, or null: a call no frame
   /// makes (a host's). The stackless evaluator sets it for each native call it makes, and for
