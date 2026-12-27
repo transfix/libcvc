@@ -13,11 +13,11 @@ code review changed some things since: `build_rules` refuses more than the rules
 control event's pid must pass `make_pid` (at most 63 bytes), and an event whose pid does not is
 neither applied nor logged; the rules digest's A39 contract is asserted in debug builds; and the
 gate takes the infra digest's A8 alternative, each rate's chain of step hashes every 120 ticks,
-pending Joe's word. "The step digest" is the rules digest. Where this file's open readings (Part 4)
-differ from the rules digest's, the rules digest's were built: a control event carries its pid as
-text (rules A1, not A5 here), and the event log is a ring of the last 16, never cleared (rules A34,
-not A11 here). A8's alternative trace is about 20 KB, against 2.1 MB for every step's hash; BK1's PR
-raises it for Joe's word. Code comments cite this file's readings as "spec_infra AN".
+as Joe chose (2026-12-27). "The step digest" is the rules digest. Where this file's open readings
+(Part 4) differ from the rules digest's, the rules digest's were built: a control event carries its
+pid as text (rules A1, not A5 here), and the event log is a ring of the last 16, never cleared
+(rules A34, not A11 here). A8's alternative trace is about 20 KB, against 2.1 MB for every step's
+hash. Code comments cite this file's readings as "spec_infra AN".
 
 Scope: what BK1's implementers need, besides the code, for `arena_codec.cpp`, test item 14 of
 `arena_test.cpp`, `arena_gate_test.cpp` (item 17), `fuzz_arena_snapshot`, `fuzz_arena_level`,
@@ -1054,7 +1054,8 @@ Jolt-free build and in wasm.
   hashes (about 2.1 MB). Alternative that still hashes every step: fold each step's hash into a
   running chain and pin the chain every 120 ticks (900 values), reporting the first differing
   window. The design's "hashed every step against pinned hashes" reads as the literal form; the
-  file size is the reason to ask Joe before choosing the alternative.
+  file size is the reason to ask Joe before choosing the alternative. *Settled: Joe chose the
+  alternative, the chain every 120 ticks (2026-12-27).*
 - **A9. 36,000 ticks at every rate, and two levels.** "two levels, 36,000 ticks ... at 60, 120 and
   240 Hz" (design.md:1733-1734): read as 36,000 ticks at each rate (600 s at 60 Hz, 300 s at 120,
   150 s at 240), with the script's events inside the first 150 s; the gate asserts level 2 is

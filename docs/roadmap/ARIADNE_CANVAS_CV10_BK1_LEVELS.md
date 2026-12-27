@@ -13,7 +13,7 @@ digest's 2.2 lists (`brick_w` or `brick_h` under `2 * ball_r`, a held ball past 
 `level_cap_share` over 1); a control event's pid must pass `make_pid` (at most 63 bytes), and an
 event whose pid does not is neither applied nor logged; the rules digest's A39 contract is asserted
 in debug builds; and the gate takes the infra digest's A8 alternative, each rate's chain of step
-hashes every 120 ticks, pending Joe's word. Its "Not BK1" item, 9.4's registration of
+hashes every 120 ticks, as Joe chose (2026-12-27). Its "Not BK1" item, 9.4's registration of
 `bricks_levels` with `register_data_generator` (section 10, item 15), is BK3b's in the design's
 section 15. `levels_ref.py`, the Python transcription that gave section 9's reference values, was a
 working file and is not in the repository; `arena_levels_test` pins the values the C++ produces,

@@ -13,8 +13,8 @@ the rules digest's 2.2 lists (`brick_w` or `brick_h` under `2 * ball_r`, a held 
 `level_cap_share` over 1); a control event's pid must pass `make_pid` (at most 63 bytes), and an
 event whose pid does not is neither applied nor logged; the rules digest's A39 contract is asserted
 in debug builds; and the gate takes the infra digest's A8 alternative, each rate's chain of step
-hashes every 120 ticks, pending Joe's word. Code comments cite this file's sections as "rules N.M"
-and its readings as "AN".
+hashes every 120 ticks, as Joe chose (2026-12-27). Code comments cite this file's sections as
+"rules N.M" and its readings as "AN".
 
 The source is the Tierwall design, `design.md` (2150 lines), read with Q1 to Q15 settled at (a). A
 citation `(d:N)` or `(d:N-M)` means design.md line N or lines N to M. Repository paths are at master

@@ -1804,8 +1804,8 @@ ctest (`src/cvc/tests/fuzz/CMakeLists.txt:23-38`). Bench: `arena_bench`, recorde
   vertically, and a vertical ball could loop between paddle and ceiling for good.
 - *The gate* checks a trace checked in, `src/cvc/tests/data/arena_gate_trace.json` (about
   20 KB): each rate's running chain of every step's hash, pinned every 120 ticks, not 7.8's
-  every step's hash (about 2.1 MB). That is spec_infra A8's alternative, which A8 says needs
-  Joe's word; BK1's PR raises it. `--record` writes the trace. A failing run names the first
+  every step's hash (about 2.1 MB). That is spec_infra A8's alternative, and Joe chose it
+  (2026-12-27). `--record` writes the trace. A failing run names the first
   differing window and prints this build's step hashes in it; `--window <hz> <tick>`, run on
   the recording platform, prints that window's for comparison. Each rate must cover level 2
   reached, a held seat, pause and countdown, a full answer, every control-event kind, attract
